@@ -34,6 +34,14 @@ static CRC_TABLES: [[u32; 256]; 8] = make_crc_tables();
 
 /// Continue a CRC-32 (IEEE, as used by PNG / zlib). Start with `0`.
 pub(crate) fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    match crate::simd::crc32_update(crc, data) {
+        Some(c) => c,
+        None => crc32_update_table(crc, data),
+    }
+}
+
+/// Portable CRC-32: slicing by eight.
+pub(crate) fn crc32_update_table(crc: u32, data: &[u8]) -> u32 {
     let t = &CRC_TABLES;
     let mut c = !crc;
     let mut chunks = data.chunks_exact(8);

@@ -3,6 +3,7 @@ use fffmpeg_core::registry::MakeFilterFn;
 use fffmpeg_core::{FilterDesc, Registry};
 
 pub mod color;
+mod fast;
 pub mod geom;
 pub mod multi;
 pub mod resample;

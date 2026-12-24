@@ -163,8 +163,7 @@ impl Demuxer for Y4mDemuxer {
         if !line.starts_with(b"FRAME") {
             return Err(Error::invalid("y4m: missing FRAME marker"));
         }
-        let mut data = vec![0u8; self.frame_size];
-        self.input.read_exact(&mut data)?;
+        let data = self.input.read_vec(self.frame_size)?;
         let mut p = Packet::new(0, data);
         p.pts = Some(self.n);
         p.dts = Some(self.n);

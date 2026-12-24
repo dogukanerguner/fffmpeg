@@ -106,6 +106,29 @@ macro_rules! each {
 
 impl AudioData {
     /// Allocate silence.
+    /// Append `other` when it has the same sample format and channel count; hands it back otherwise.
+    pub fn try_append(&mut self, other: AudioData) -> std::result::Result<(), AudioData> {
+        macro_rules! join {
+            ($a:expr, $b:expr, $v:path) => {{
+                if $a.len() != $b.len() {
+                    return Err($v($b));
+                }
+                for (dst, src) in $a.iter_mut().zip($b.iter()) {
+                    dst.extend_from_slice(src);
+                }
+                Ok(())
+            }};
+        }
+        match (self, other) {
+            (AudioData::U8(a), AudioData::U8(b)) => join!(a, b, AudioData::U8),
+            (AudioData::S16(a), AudioData::S16(b)) => join!(a, b, AudioData::S16),
+            (AudioData::S32(a), AudioData::S32(b)) => join!(a, b, AudioData::S32),
+            (AudioData::F32(a), AudioData::F32(b)) => join!(a, b, AudioData::F32),
+            (AudioData::F64(a), AudioData::F64(b)) => join!(a, b, AudioData::F64),
+            (_, other) => Err(other),
+        }
+    }
+
     pub fn new(format: SampleFormat, channels: usize, samples: usize) -> AudioData {
         match format {
             SampleFormat::U8 => AudioData::U8(vec![vec![0x80; samples]; channels]),

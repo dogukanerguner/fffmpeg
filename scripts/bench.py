@@ -147,10 +147,10 @@ def jobs(d):
                  fff_pre=["-c:v", "libopenh264"], ff_pre=["-hwaccel", "none"]))
     J.append(Job("1080p → H.264 software (OpenH264 vs libx264 veryfast)", ["-i", p("v1080.y4m"), "-b:v", "4M"], "osw.mp4", "psnr",
                  p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"]))
-    J.append(Job("720p 8 s → AV1 (rav1e speed 10 vs SVT-AV1 preset 10)", ["-i", p("v720long.y4m"), "-crf", "35"], "oav1.mkv", "psnr", p("v720long.y4m"),
-                 group=v, fff_args=["-c:v", "librav1e", "-speed", "10"], ff_args=["-c:v", "libsvtav1", "-preset", "10"]))
+    J.append(Job("720p 8 s → AV1 (SVT-AV1 preset 10 on both sides)", ["-i", p("v720long.y4m"), "-crf", "35"], "oav1.mkv", "psnr", p("v720long.y4m"),
+                 group=v, fff_args=["-c:v", "libsvtav1", "-preset", "10"], ff_args=["-c:v", "libsvtav1", "-preset", "10"]))
     J.append(Job("720p 8 s → AV1, fffmpeg with -chunks auto", ["-i", p("v720long.y4m"), "-crf", "35"], "oav1c.mkv", "psnr", p("v720long.y4m"), group=v,
-                 fff_args=["-c:v", "librav1e", "-speed", "10", "-chunks", "auto"], ff_args=["-c:v", "libsvtav1", "-preset", "10"]))
+                 fff_args=["-c:v", "libsvtav1", "-preset", "10", "-chunks", "auto"], ff_args=["-c:v", "libsvtav1", "-preset", "10"]))
     J.append(Job("720p → 1080p bicubic upscale (raw)", ["-i", p("v720.y4m"), "-vf", "scale=1920:1080"], "oup.y4m", "psnr-cross", group=v))
     J.append(Job("720p → GIF (fps=10, 480 wide, 3 s)", ["-i", p("v720.y4m"), "-vf", "fps=10,scale=480:-2"], "o.gif", "none", group=v))
     J.append(Job("hstack + crop + hflip (complex graph, 720p)",

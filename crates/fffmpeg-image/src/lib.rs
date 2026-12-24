@@ -17,7 +17,8 @@
 //! `*_pipe` family, `gif`, `apng`.
 //!
 //! Every packet of these codecs is one complete image file.
-#![forbid(unsafe_code)]
+// `unsafe` is confined to the `simd` module (CPU specific kernels with portable twins).
+#![deny(unsafe_code)]
 
 mod apng;
 mod bmp;
@@ -28,6 +29,7 @@ mod png;
 mod pnm;
 mod qoi;
 mod quant;
+mod simd;
 #[cfg(test)]
 mod testutil;
 mod tga;

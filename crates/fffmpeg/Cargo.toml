@@ -1,6 +1,6 @@
 [package]
 name = "fffmpeg"
-description = "FFFmpeg — Fast, Forward, Future: a media toolkit written in Rust with an ffmpeg-compatible command line"
+description = "FFFmpeg — Fast, Forward, Fearless: a media toolkit written in Rust with an ffmpeg-compatible command line"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -39,13 +39,14 @@ fffmpeg-aac = { path = "../fffmpeg-aac", version = "0.1.0", optional = true }
 fffmpeg-codecs-audio = { path = "../fffmpeg-codecs-audio", version = "0.1.0", optional = true }
 fffmpeg-codecs-video = { path = "../fffmpeg-codecs-video", version = "0.1.0", optional = true }
 fffmpeg-videotoolbox = { path = "../fffmpeg-videotoolbox", version = "0.1.0", optional = true }
+fffmpeg-svtav1 = { path = "../fffmpeg-svtav1", version = "0.1.0", optional = true }
 
 [features]
 default = ["native", "bridges", "hardware"]
 # Everything implemented natively in this repository (pure Rust).
 native = ["pcm", "audio", "jpeg", "image", "mp4", "matroska", "formats", "mpegts", "vfilters", "vfx", "afilters", "aac"]
 # Codecs bridged from the Rust ecosystem (some compile bundled C/C++).
-bridges = ["codecs-audio", "codecs-video"]
+bridges = ["codecs-audio", "codecs-video", "svtav1"]
 # Platform hardware codecs (Apple VideoToolbox / AudioToolbox).
 hardware = ["videotoolbox"]
 pcm = ["dep:fffmpeg-pcm"]
@@ -62,6 +63,8 @@ afilters = ["dep:fffmpeg-afilters"]
 aac = ["dep:fffmpeg-aac"]
 codecs-audio = ["dep:fffmpeg-codecs-audio"]
 codecs-video = ["dep:fffmpeg-codecs-video"]
+# SVT-AV1 through the system SvtAv1Enc library (a no-op when the library is not installed).
+svtav1 = ["dep:fffmpeg-svtav1"]
 # Opt-in VP8/VP9 decoders (young third-party crates, not audited): --features vpx-experimental
 vpx-experimental = ["codecs-video", "fffmpeg-codecs-video/vpx-experimental"]
 videotoolbox = ["dep:fffmpeg-videotoolbox"]

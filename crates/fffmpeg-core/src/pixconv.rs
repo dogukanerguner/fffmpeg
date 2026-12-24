@@ -1,15 +1,31 @@
 //! Pixel format conversion (the "swscale" of FFFmpeg, without the scaling).
 //!
-//! Hot paths (8-bit planar YUV ⇄ packed RGB, NV12 ⇄ YUV420P, RGB channel shuffles)
-//! are fixed-point and row-parallel. Everything else goes through a generic
-//! floating point path that supports every [`PixelFormat`].
+//! The common 8-bit pairs never touch floating point:
+//!
+//! * planar YUV ⇄ packed RGB (any of the six 8-bit RGB layouts, 4:2:0 / 4:2:2 /
+//!   4:4:4 and the rarer subsamplings, BT.601 / BT.709 / BT.2020, limited or full range),
+//! * planar YUV ⇄ planar YUV with another chroma subsampling or another range,
+//! * NV12 / NV21 ⇄ YUV420P (and, through it, the pairs above),
+//! * packed RGB channel shuffles, and gray ⇄ RGB / planar YUV.
+//!
+//! They are fixed-point row kernels ([`kernels`], NEON on aarch64 with a
+//! bit-identical scalar twin) driven over row bands; large pictures spread their
+//! bands over the rayon pool. Everything else goes through a generic floating
+//! point path that supports every [`PixelFormat`].
 use crate::error::{Error, Result};
 use crate::frame::{Plane, VideoFrame};
 use crate::pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelFormat, PixelKind};
 use rayon::prelude::*;
 
-/// Below this many pixels the conversion runs on the calling thread.
-const PAR_THRESHOLD: usize = 256 * 256;
+mod kernels;
+use kernels::{Rgb2Yuv, RgbLayout, Yuv2Rgb};
+
+/// Below this many pixels (just above 1920x1080) a conversion runs on the calling
+/// thread: such a picture takes a fraction of a millisecond, less than it costs to
+/// wake workers, and pipelines already convert several frames at once.
+const PAR_THRESHOLD: usize = 1 << 21;
+/// A parallel conversion gives every band at least this many pixels.
+const BAND_PIXELS: usize = 1 << 20;
 
 /// Byte offsets of (R, G, B, A) inside a packed 8-bit RGB pixel and the pixel size.
 pub fn rgb8_layout(fmt: PixelFormat) -> Option<(usize, usize, usize, Option<usize>, usize)> {
@@ -24,9 +40,17 @@ pub fn rgb8_layout(fmt: PixelFormat) -> Option<(usize, usize, usize, Option<usiz
     })
 }
 
+fn layout(fmt: PixelFormat) -> Option<RgbLayout> {
+    rgb8_layout(fmt).map(|(r, g, b, a, bpp)| RgbLayout { r, g, b, a, bpp })
+}
+
 fn is_planar_yuv8(fmt: PixelFormat) -> bool {
     let d = fmt.desc();
     d.kind == PixelKind::PlanarYuv && d.depth == 8 && !d.alpha
+}
+
+fn is_nv8(fmt: PixelFormat) -> bool {
+    matches!(fmt, PixelFormat::Nv12 | PixelFormat::Nv21)
 }
 
 /// Resolve the colour description of the destination.
@@ -52,6 +76,21 @@ fn resolve_dst_color(src: &VideoFrame, dst_fmt: PixelFormat, requested: ColorInf
     c
 }
 
+/// Every plane must hold the rows its format promises.
+fn check_planes(src: &VideoFrame) -> Result<()> {
+    if src.planes.len() < src.format.desc().planes as usize {
+        return Err(Error::invalid("video frame has fewer planes than its format"));
+    }
+    for (i, p) in src.planes.iter().enumerate() {
+        let need = src.format.plane_row_bytes(i, src.width);
+        let rows = src.format.plane_height(i, src.height);
+        if p.stride < need || p.data.len() < p.stride * rows.saturating_sub(1) + need {
+            return Err(Error::invalid("video frame plane is too small for its format"));
+        }
+    }
+    Ok(())
+}
+
 /// Convert `src` to `dst_fmt`, keeping the source colorimetry where it applies
 /// (RGB → YUV produces limited range BT.601, like ffmpeg's default).
 pub fn convert(src: &VideoFrame, dst_fmt: PixelFormat) -> Result<VideoFrame> {
@@ -65,316 +104,330 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         return Err(Error::invalid("cannot convert an empty picture"));
     }
     let color = resolve_dst_color(src, dst_fmt, dst_color);
-    let same_color = !dst_fmt.is_yuv()
-        || !src.format.is_yuv()
-        || (src.color.is_full() == color.is_full() && src.color.matrix.coefficients() == color.matrix.coefficients());
+    let same_matrix = src.color.matrix.coefficients() == color.matrix.coefficients();
+    let same_color =
+        !dst_fmt.is_yuv() || !src.format.is_yuv() || (src.color.is_full() == color.is_full() && same_matrix);
     if src.format == dst_fmt && same_color {
         let mut out = src.clone();
         out.color = color;
         return Ok(out);
     }
+    check_planes(src)?;
+
+    // NV12 / NV21 reach every other fast path through YUV420P.
+    let via_420p = (is_nv8(src.format) && (layout(dst_fmt).is_some() || is_planar_yuv8(dst_fmt)))
+        || (is_nv8(dst_fmt) && (layout(src.format).is_some() || is_planar_yuv8(src.format)));
+    if via_420p && src.format != PixelFormat::Yuv420p && dst_fmt != PixelFormat::Yuv420p {
+        let mid_color = if is_nv8(src.format) { src.color } else { dst_color };
+        let mid = convert_with(src, PixelFormat::Yuv420p, mid_color)?;
+        return convert_with(&mid, dst_fmt, dst_color);
+    }
+
     let mut dst = VideoFrame::new(dst_fmt, src.width, src.height);
     dst.copy_props(src);
     dst.color = color;
-
-    let done = if is_planar_yuv8(src.format) && rgb8_layout(dst_fmt).is_some() {
-        yuv8_to_rgb8(src, &mut dst);
-        true
-    } else if rgb8_layout(src.format).is_some() && is_planar_yuv8(dst_fmt) {
-        rgb8_to_yuv8(src, &mut dst);
-        true
-    } else if rgb8_layout(src.format).is_some() && rgb8_layout(dst_fmt).is_some() {
-        rgb8_shuffle(src, &mut dst);
-        true
-    } else if same_color {
-        match (src.format, dst_fmt) {
-            (PixelFormat::Nv12, PixelFormat::Yuv420p) | (PixelFormat::Nv21, PixelFormat::Yuv420p) => {
-                nv_to_yuv420p(src, &mut dst);
-                true
-            }
-            (PixelFormat::Yuv420p, PixelFormat::Nv12) | (PixelFormat::Yuv420p, PixelFormat::Nv21) => {
-                yuv420p_to_nv(src, &mut dst);
-                true
-            }
-            (s, PixelFormat::Gray8) if is_planar_yuv8(s) && src.color.is_full() => {
-                copy_plane(&src.planes[0], &mut dst.planes[0], src.width, src.height);
-                true
-            }
-            _ => false,
-        }
-    } else {
-        false
-    };
-    if !done {
+    if !convert_fast(src, &mut dst, same_color, same_matrix) {
         let inter = unpack(src)?;
         pack(inter, &mut dst)?;
     }
     Ok(dst)
 }
 
+/// Run the fixed-point path for this pair, if there is one.
+fn convert_fast(src: &VideoFrame, dst: &mut VideoFrame, same_color: bool, same_matrix: bool) -> bool {
+    let (sf, df) = (src.format, dst.format);
+    let (w, h) = (src.width, src.height);
+    match (layout(sf), layout(df)) {
+        (None, Some(dl)) if is_planar_yuv8(sf) => yuv8_to_rgb8(src, dst, dl),
+        (Some(sl), None) if is_planar_yuv8(df) => rgb8_to_yuv8(src, dst, sl),
+        (Some(sl), Some(dl)) => rgb8_shuffle(src, dst, sl, dl),
+        (Some(sl), None) if df == PixelFormat::Gray8 => rgb8_to_gray8(src, dst, sl),
+        (None, Some(dl)) if sf == PixelFormat::Gray8 => {
+            let lut = range_lut(0.0, 255.0, 0.0, 255.0);
+            let stride = dst.planes[0].stride;
+            let sp = &src.planes[0];
+            for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
+                kernels::gray_to_rgb_row(&lut, &sp.data[y * sp.stride..][..w], row, dl);
+            });
+        }
+        _ if is_planar_yuv8(sf) && is_planar_yuv8(df) => {
+            let (s, d) = (sf.desc(), df.desc());
+            let same_grid = (s.log2_cw, s.log2_ch) == (d.log2_cw, d.log2_ch);
+            let simple_grid = s.log2_cw.max(s.log2_ch).max(d.log2_cw).max(d.log2_ch) <= 1;
+            if same_color && simple_grid {
+                yuv8_resample(src, dst);
+            } else if same_matrix && same_grid {
+                yuv8_change_range(src, dst);
+            } else {
+                return false;
+            }
+        }
+        _ if same_color && is_nv8(sf) && df == PixelFormat::Yuv420p => nv_to_yuv420p(src, dst),
+        _ if same_color && sf == PixelFormat::Yuv420p && is_nv8(df) => yuv420p_to_nv(src, dst),
+        _ if is_planar_yuv8(sf) && df == PixelFormat::Gray8 && src.color.is_full() => {
+            copy_plane(&src.planes[0], &mut dst.planes[0], w, h);
+        }
+        _ if is_planar_yuv8(sf) && df == PixelFormat::Gray8 && same_matrix => {
+            let lut = range_lut(16.0, 219.0, 0.0, 255.0);
+            map_plane(&lut, &src.planes[0], &mut dst.planes[0], w, h);
+        }
+        _ if sf == PixelFormat::Gray8 && is_planar_yuv8(df) && same_matrix => {
+            let lut = if dst.color.is_full() {
+                range_lut(0.0, 255.0, 0.0, 255.0)
+            } else {
+                range_lut(0.0, 255.0, 16.0, 219.0)
+            };
+            map_plane(&lut, &src.planes[0], &mut dst.planes[0], w, h);
+            dst.planes[1].data.fill(128);
+            dst.planes[2].data.fill(128);
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn copy_plane(src: &Plane, dst: &mut Plane, row_bytes: usize, rows: usize) {
+    if src.stride == dst.stride && src.data.len() >= dst.stride * rows && dst.data.len() == dst.stride * rows {
+        dst.data.copy_from_slice(&src.data[..dst.stride * rows]);
+        return;
+    }
     for y in 0..rows {
         dst.data[y * dst.stride..y * dst.stride + row_bytes]
             .copy_from_slice(&src.data[y * src.stride..y * src.stride + row_bytes]);
     }
 }
 
-fn for_rows<F>(data: &mut [u8], stride: usize, pixels: usize, f: F)
+/// `dst` = `lut[src]` over a `row_bytes` x `rows` plane.
+fn map_plane(lut: &[u8; 256], src: &Plane, dst: &mut Plane, row_bytes: usize, rows: usize) {
+    let stride = dst.stride;
+    for_bands(&mut dst.data, stride, rows, row_bytes * rows, |y, row| {
+        kernels::lut_row(lut, &src.data[y * src.stride..][..row_bytes], &mut row[..row_bytes]);
+    });
+}
+
+/// The sample mapping of the generic path for one component: normalise with the
+/// source offset / range, scale to the destination's, round and clip. Evaluated
+/// with the same `f32` operations, so a table lookup reproduces it exactly.
+fn range_lut(src_off: f32, src_range: f32, dst_off: f32, dst_range: f32) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    for (i, o) in lut.iter_mut().enumerate() {
+        let v = (i as f32 - src_off) / src_range;
+        *o = (v * dst_range + dst_off + 0.5).clamp(0.0, 255.0) as u8;
+    }
+    lut
+}
+
+/// How many rows each band of a `pixels` large job gets; `height` when the job
+/// should stay on the calling thread. Always a multiple of `align`.
+fn band_rows(height: usize, pixels: usize, align: usize) -> usize {
+    if pixels < PAR_THRESHOLD {
+        return height.next_multiple_of(align);
+    }
+    let bands = (pixels / BAND_PIXELS).clamp(1, rayon::current_num_threads());
+    height.div_ceil(bands).next_multiple_of(align)
+}
+
+/// Call `f(y, row)` for every `stride` long row of `data`, in parallel bands when
+/// the job (`pixels`) is large enough.
+fn for_bands<F>(data: &mut [u8], stride: usize, height: usize, pixels: usize, f: F)
 where
     F: Fn(usize, &mut [u8]) + Sync + Send,
 {
-    if pixels >= PAR_THRESHOLD {
-        data.par_chunks_mut(stride).enumerate().for_each(|(y, row)| f(y, row));
-    } else {
-        data.chunks_mut(stride).enumerate().for_each(|(y, row)| f(y, row));
-    }
-}
-
-#[inline(always)]
-fn clip8(v: i32) -> u8 {
-    v.clamp(0, 255) as u8
-}
-
-/// Fixed point (14 bit) YUV → RGB coefficients.
-struct Yuv2Rgb {
-    yoff: i32,
-    yk: i32,
-    rv: i32,
-    gu: i32,
-    gv: i32,
-    bu: i32,
-}
-
-impl Yuv2Rgb {
-    fn new(color: &ColorInfo) -> Yuv2Rgb {
-        let (kr, kb) = color.matrix.coefficients();
-        let kg = 1.0 - kr - kb;
-        let (ys, cs, yoff): (f64, f64, i32) =
-            if color.is_full() { (1.0, 1.0, 0) } else { (255.0 / 219.0, 255.0 / 224.0, 16) };
-        let s: f64 = 16384.0;
-        Yuv2Rgb {
-            yoff,
-            yk: (ys * s).round() as i32,
-            rv: (cs * 2.0 * (1.0 - kr) * s).round() as i32,
-            gu: (cs * 2.0 * (1.0 - kb) * kb / kg * s).round() as i32,
-            gv: (cs * 2.0 * (1.0 - kr) * kr / kg * s).round() as i32,
-            bu: (cs * 2.0 * (1.0 - kb) * s).round() as i32,
+    let rows = band_rows(height, pixels, 1);
+    let band = |(i, band): (usize, &mut [u8])| {
+        for (r, row) in band.chunks_exact_mut(stride).enumerate() {
+            f(i * rows + r, row);
         }
-    }
-    #[inline(always)]
-    fn rgb(&self, y: u8, u: u8, v: u8) -> (u8, u8, u8) {
-        let c = (y as i32 - self.yoff) * self.yk + 8192;
-        let d = u as i32 - 128;
-        let e = v as i32 - 128;
-        (clip8((c + self.rv * e) >> 14), clip8((c - self.gu * d - self.gv * e) >> 14), clip8((c + self.bu * d) >> 14))
+    };
+    if rows >= height {
+        band((0, data));
+    } else {
+        data.par_chunks_mut(rows * stride).enumerate().for_each(band);
     }
 }
 
-fn yuv8_to_rgb8(src: &VideoFrame, dst: &mut VideoFrame) {
+fn yuv8_to_rgb8(src: &VideoFrame, dst: &mut VideoFrame, lay: RgbLayout) {
     let k = Yuv2Rgb::new(&src.color);
     let d = src.format.desc();
     let (cw, ch) = (d.log2_cw as usize, d.log2_ch as usize);
-    let (ro, go, bo, ao, bpp) = rgb8_layout(dst.format).unwrap();
-    let w = src.width;
+    let (w, h) = (src.width, src.height);
+    let cwidth = src.format.plane_width(1, w);
     let (yp, up, vp) = (&src.planes[0], &src.planes[1], &src.planes[2]);
-    let stride = dst.planes[0].stride;
-    for_rows(&mut dst.planes[0].data, stride, w * src.height, |y, row| {
-        let yrow = &yp.data[y * yp.stride..y * yp.stride + w];
+    let luma = |y: usize| &yp.data[y * yp.stride..][..w];
+    let chroma = |y: usize| {
         let cy = y >> ch;
-        let urow = &up.data[cy * up.stride..];
-        let vrow = &vp.data[cy * vp.stride..];
-        for (x, px) in row[..w * bpp].chunks_exact_mut(bpp).enumerate() {
-            let cx = x >> cw;
-            let (r, g, b) = k.rgb(yrow[x], urow[cx], vrow[cx]);
-            px[ro] = r;
-            px[go] = g;
-            px[bo] = b;
-            if let Some(a) = ao {
-                px[a] = 255;
+        (&up.data[cy * up.stride..][..cwidth], &vp.data[cy * vp.stride..][..cwidth])
+    };
+    let stride = dst.planes[0].stride;
+    // 4:2:0: two rows share a chroma row and are converted together.
+    let pairs = cw == 1 && ch == 1;
+    let rows = band_rows(h, w * h, 2);
+    let band = |(i, band): (usize, &mut [u8])| {
+        for (j, two) in band.chunks_mut(2 * stride).enumerate() {
+            let y = i * rows + 2 * j;
+            let (u, v) = chroma(y);
+            let (row0, row1) = two.split_at_mut(stride);
+            if row1.is_empty() {
+                kernels::yuv_to_rgb_row(&k, luma(y), u, v, cw, row0, lay);
+            } else if pairs {
+                kernels::yuv_to_rgb_row_pair(&k, [luma(y), luma(y + 1)], u, v, [row0, row1], lay);
+            } else {
+                kernels::yuv_to_rgb_row(&k, luma(y), u, v, cw, row0, lay);
+                let (u, v) = chroma(y + 1);
+                kernels::yuv_to_rgb_row(&k, luma(y + 1), u, v, cw, row1, lay);
             }
         }
-    });
-}
-
-/// Fixed point (15 bit) RGB → YUV coefficients.
-struct Rgb2Yuv {
-    yoff: i32,
-    yr: i32,
-    yg: i32,
-    yb: i32,
-    ur: i32,
-    ug: i32,
-    ub: i32,
-    vr: i32,
-    vg: i32,
-    vb: i32,
-}
-
-impl Rgb2Yuv {
-    fn new(color: &ColorInfo) -> Rgb2Yuv {
-        let (kr, kb) = color.matrix.coefficients();
-        let kg = 1.0 - kr - kb;
-        let (ys, cs, yoff) = if color.is_full() { (1.0, 1.0, 0) } else { (219.0 / 255.0, 224.0 / 255.0, 16) };
-        let s = 32768.0;
-        let f = |v: f64| (v * s).round() as i32;
-        Rgb2Yuv {
-            yoff,
-            yr: f(kr * ys),
-            yg: f(kg * ys),
-            yb: f(kb * ys),
-            ur: f(-kr / (2.0 * (1.0 - kb)) * cs),
-            ug: f(-kg / (2.0 * (1.0 - kb)) * cs),
-            ub: f(0.5 * cs),
-            vr: f(0.5 * cs),
-            vg: f(-kg / (2.0 * (1.0 - kr)) * cs),
-            vb: f(-kb / (2.0 * (1.0 - kr)) * cs),
-        }
-    }
-    #[inline(always)]
-    fn y(&self, r: i32, g: i32, b: i32) -> u8 {
-        clip8(((self.yr * r + self.yg * g + self.yb * b + 16384) >> 15) + self.yoff)
-    }
-    #[inline(always)]
-    fn uv(&self, r: i32, g: i32, b: i32) -> (u8, u8) {
-        (
-            clip8(((self.ur * r + self.ug * g + self.ub * b + 16384) >> 15) + 128),
-            clip8(((self.vr * r + self.vg * g + self.vb * b + 16384) >> 15) + 128),
-        )
+    };
+    if rows >= h {
+        band((0, &mut dst.planes[0].data));
+    } else {
+        dst.planes[0].data.par_chunks_mut(rows * stride).enumerate().for_each(band);
     }
 }
 
-fn rgb8_to_yuv8(src: &VideoFrame, dst: &mut VideoFrame) {
+/// The Y, U and V rows of one band.
+type YuvBand<'a> = ((&'a mut [u8], &'a mut [u8]), &'a mut [u8]);
+
+fn rgb8_to_yuv8(src: &VideoFrame, dst: &mut VideoFrame, lay: RgbLayout) {
     let k = Rgb2Yuv::new(&dst.color);
     let d = dst.format.desc();
     let (cw, ch) = (d.log2_cw as usize, d.log2_ch as usize);
-    let (ro, go, bo, _, bpp) = rgb8_layout(src.format).unwrap();
     let (w, h) = (src.width, src.height);
     let sp = &src.planes[0];
-    let bw = 1usize << cw;
     let bh = 1usize << ch;
     let cwidth = dst.format.plane_width(1, w);
     let (ystride, ustride, vstride) = (dst.planes[0].stride, dst.planes[1].stride, dst.planes[2].stride);
-    let mut it = dst.planes.iter_mut();
-    let (py, pu, pv) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+    let rows = band_rows(h, w * h, bh);
+    let src_row = |y: usize| &sp.data[y * sp.stride..][..w * lay.bpp];
+    let [py, pu, pv] = &mut dst.planes[..] else { return };
 
-    let work = |(cy, ((yrows, urow), vrow)): (usize, ((&mut [u8], &mut [u8]), &mut [u8]))| {
-        let y0 = cy * bh;
-        let nrows = yrows.len() / ystride;
-        // luma
-        for r in 0..nrows {
-            let srow = &sp.data[(y0 + r) * sp.stride..(y0 + r) * sp.stride + w * bpp];
-            let yrow = &mut yrows[r * ystride..r * ystride + w];
-            for (px, yo) in srow.chunks_exact(bpp).zip(yrow.iter_mut()) {
-                *yo = k.y(px[ro] as i32, px[go] as i32, px[bo] as i32);
+    // One band: for every chroma row, the luma rows it covers and then the chroma
+    // itself, so that each source row is still in cache when it is read again.
+    let work = |(i, ((yb, ub), vb)): (usize, YuvBand)| {
+        let luma = yb.chunks_mut(ystride * bh);
+        let chroma = ub.chunks_exact_mut(ustride).zip(vb.chunks_exact_mut(vstride));
+        for (c, (yrows, (urow, vrow))) in luma.zip(chroma).enumerate() {
+            let y0 = i * rows + c * bh;
+            let mut block: [&[u8]; 4] = [&[]; 4];
+            let mut n = 0;
+            for (r, yrow) in yrows.chunks_exact_mut(ystride).enumerate() {
+                block[n] = src_row(y0 + r);
+                kernels::rgb_to_y_row(&k, block[n], lay, &mut yrow[..w]);
+                n += 1;
             }
-        }
-        // chroma: average the covered block
-        for cx in 0..cwidth {
-            let x0 = cx * bw;
-            let x1 = (x0 + bw).min(w);
-            let (mut sr, mut sg, mut sb, mut n) = (0i32, 0i32, 0i32, 0i32);
-            for r in 0..nrows.min(bh) {
-                let base = (y0 + r) * sp.stride;
-                for x in x0..x1 {
-                    let px = &sp.data[base + x * bpp..base + x * bpp + bpp];
-                    sr += px[ro] as i32;
-                    sg += px[go] as i32;
-                    sb += px[bo] as i32;
-                    n += 1;
-                }
-            }
-            let half = n / 2;
-            let (u, v) = k.uv((sr + half) / n, (sg + half) / n, (sb + half) / n);
-            urow[cx] = u;
-            vrow[cx] = v;
+            kernels::rgb_to_uv_row(&k, &block[..n], lay, cw, w, &mut urow[..cwidth], &mut vrow[..cwidth]);
         }
     };
-    let ychunk = ystride * bh;
-    if w * h >= PAR_THRESHOLD {
-        py.data
-            .par_chunks_mut(ychunk)
-            .zip(pu.data.par_chunks_mut(ustride))
-            .zip(pv.data.par_chunks_mut(vstride))
-            .enumerate()
-            .for_each(work);
+    if rows >= h {
+        work((0, ((&mut py.data, &mut pu.data), &mut pv.data)));
     } else {
         py.data
-            .chunks_mut(ychunk)
-            .zip(pu.data.chunks_mut(ustride))
-            .zip(pv.data.chunks_mut(vstride))
+            .par_chunks_mut(rows * ystride)
+            .zip(pu.data.par_chunks_mut((rows >> ch) * ustride))
+            .zip(pv.data.par_chunks_mut((rows >> ch) * vstride))
             .enumerate()
             .for_each(work);
     }
 }
 
-fn rgb8_shuffle(src: &VideoFrame, dst: &mut VideoFrame) {
-    let (sr, sg, sb, sa, sbpp) = rgb8_layout(src.format).unwrap();
-    let (dr, dg, db, da, dbpp) = rgb8_layout(dst.format).unwrap();
-    let w = src.width;
+fn rgb8_to_gray8(src: &VideoFrame, dst: &mut VideoFrame, lay: RgbLayout) {
+    let k = Rgb2Yuv::luma_only(&dst.color);
+    let (w, h) = (src.width, src.height);
     let sp = &src.planes[0];
     let stride = dst.planes[0].stride;
-    for_rows(&mut dst.planes[0].data, stride, w * src.height, |y, row| {
-        let srow = &sp.data[y * sp.stride..y * sp.stride + w * sbpp];
-        for (s, d) in srow.chunks_exact(sbpp).zip(row.chunks_exact_mut(dbpp)) {
-            d[dr] = s[sr];
-            d[dg] = s[sg];
-            d[db] = s[sb];
-            if let Some(a) = da {
-                d[a] = match sa {
-                    Some(i) => s[i],
-                    None => 255,
-                };
-            }
-        }
+    for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
+        kernels::rgb_to_y_row(&k, &sp.data[y * sp.stride..][..w * lay.bpp], lay, &mut row[..w]);
     });
+}
+
+fn rgb8_shuffle(src: &VideoFrame, dst: &mut VideoFrame, sl: RgbLayout, dl: RgbLayout) {
+    let (w, h) = (src.width, src.height);
+    let sp = &src.planes[0];
+    let stride = dst.planes[0].stride;
+    for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
+        kernels::shuffle_row(&sp.data[y * sp.stride..][..w * sl.bpp], sl, &mut row[..w * dl.bpp], dl);
+    });
+}
+
+/// Planar YUV to planar YUV with another chroma subsampling (all shifts 0 or 1).
+/// Luma is copied; a chroma sample is the rounded mean of the source samples its
+/// block covers, or the covering source sample when the destination is finer.
+fn yuv8_resample(src: &VideoFrame, dst: &mut VideoFrame) {
+    let (w, h) = (src.width, src.height);
+    let (s, d) = (src.format.desc(), dst.format.desc());
+    copy_plane(&src.planes[0], &mut dst.planes[0], w, h);
+    let scw = src.format.plane_width(1, w);
+    let (dcw, dch) = (dst.format.plane_width(1, w), dst.format.plane_height(1, h));
+    let sch = src.format.plane_height(1, h);
+    for p in 1..3 {
+        let sp = &src.planes[p];
+        let stride = dst.planes[p].stride;
+        let src_row = |y: usize| &sp.data[y * sp.stride..][..scw];
+        for_bands(&mut dst.planes[p].data, stride, dch, w * h, |cy, row| {
+            let row = &mut row[..dcw];
+            // source chroma rows under this destination row
+            let (r0, r1) = match (s.log2_ch, d.log2_ch) {
+                (0, 1) => (2 * cy, (2 * cy + 1).min(sch - 1)),
+                (1, 0) => (cy / 2, cy / 2),
+                _ => (cy, cy),
+            };
+            match (s.log2_cw, d.log2_cw) {
+                (0, 1) if r0 == r1 => kernels::halve_row(&[src_row(r0)], scw, row),
+                (0, 1) => kernels::halve_row(&[src_row(r0), src_row(r1)], scw, row),
+                (1, 0) if r0 == r1 => kernels::double_row(src_row(r0), row),
+                (1, 0) => {
+                    let mut tmp = vec![0u8; scw];
+                    kernels::average_rows(src_row(r0), src_row(r1), &mut tmp);
+                    kernels::double_row(&tmp, row);
+                }
+                _ if r0 == r1 => row.copy_from_slice(src_row(r0)),
+                _ => kernels::average_rows(src_row(r0), src_row(r1), row),
+            }
+        });
+    }
+}
+
+/// Planar YUV to the same layout in the other range (same matrix).
+fn yuv8_change_range(src: &VideoFrame, dst: &mut VideoFrame) {
+    let (w, h) = (src.width, src.height);
+    let (luma, chroma) = if dst.color.is_full() {
+        (range_lut(16.0, 219.0, 0.0, 255.0), range_lut(128.0, 224.0, 128.0, 255.0))
+    } else {
+        (range_lut(0.0, 255.0, 16.0, 219.0), range_lut(128.0, 255.0, 128.0, 224.0))
+    };
+    map_plane(&luma, &src.planes[0], &mut dst.planes[0], w, h);
+    let (cw, ch) = (src.format.plane_width(1, w), src.format.plane_height(1, h));
+    for p in 1..3 {
+        map_plane(&chroma, &src.planes[p], &mut dst.planes[p], cw, ch);
+    }
 }
 
 fn nv_to_yuv420p(src: &VideoFrame, dst: &mut VideoFrame) {
     let (w, h) = (src.width, src.height);
     copy_plane(&src.planes[0], &mut dst.planes[0], w, h);
-    let (cw, chh) = ((w + 1) / 2, (h + 1) / 2);
-    let swap = src.format == PixelFormat::Nv21;
+    let cw = w.div_ceil(2);
     let sp = &src.planes[1];
-    let (us, vs) = (dst.planes[1].stride, dst.planes[2].stride);
-    let (a, b) = dst.planes.split_at_mut(2);
-    let (pu, pv) = (&mut a[1], &mut b[0]);
-    for y in 0..chh {
-        let srow = &sp.data[y * sp.stride..y * sp.stride + cw * 2];
-        let urow = &mut pu.data[y * us..y * us + cw];
-        let vrow = &mut pv.data[y * vs..y * vs + cw];
-        for x in 0..cw {
-            let (c0, c1) = (srow[2 * x], srow[2 * x + 1]);
-            if swap {
-                urow[x] = c1;
-                vrow[x] = c0;
-            } else {
-                urow[x] = c0;
-                vrow[x] = c1;
-            }
-        }
+    let [_, pu, pv] = &mut dst.planes[..] else { return };
+    let (first, second) = if src.format == PixelFormat::Nv21 { (pv, pu) } else { (pu, pv) };
+    let rows = first.data.chunks_exact_mut(first.stride).zip(second.data.chunks_exact_mut(second.stride));
+    for (y, (a, b)) in rows.enumerate() {
+        kernels::deinterleave_row(&sp.data[y * sp.stride..][..cw * 2], &mut a[..cw], &mut b[..cw]);
     }
 }
 
 fn yuv420p_to_nv(src: &VideoFrame, dst: &mut VideoFrame) {
     let (w, h) = (src.width, src.height);
     copy_plane(&src.planes[0], &mut dst.planes[0], w, h);
-    let (cw, chh) = ((w + 1) / 2, (h + 1) / 2);
-    let swap = dst.format == PixelFormat::Nv21;
-    let (pu, pv) = (&src.planes[1], &src.planes[2]);
+    let cw = w.div_ceil(2);
+    let (first, second) = if dst.format == PixelFormat::Nv21 {
+        (&src.planes[2], &src.planes[1])
+    } else {
+        (&src.planes[1], &src.planes[2])
+    };
     let dp = &mut dst.planes[1];
-    for y in 0..chh {
-        let urow = &pu.data[y * pu.stride..y * pu.stride + cw];
-        let vrow = &pv.data[y * pv.stride..y * pv.stride + cw];
-        let drow = &mut dp.data[y * dp.stride..y * dp.stride + cw * 2];
-        for x in 0..cw {
-            if swap {
-                drow[2 * x] = vrow[x];
-                drow[2 * x + 1] = urow[x];
-            } else {
-                drow[2 * x] = urow[x];
-                drow[2 * x + 1] = vrow[x];
-            }
-        }
+    for (y, row) in dp.data.chunks_exact_mut(dp.stride).enumerate() {
+        let (a, b) = (&first.data[y * first.stride..][..cw], &second.data[y * second.stride..][..cw]);
+        kernels::interleave_row(a, b, &mut row[..cw * 2]);
     }
 }
 
@@ -927,5 +980,269 @@ mod tests {
         let n = convert(&convert(&f, PixelFormat::Yuv420p).unwrap(), PixelFormat::Nv12).unwrap();
         let back = convert(&n, PixelFormat::Yuv420p).unwrap();
         assert_eq!(back.planes[1].data, convert(&f, PixelFormat::Yuv420p).unwrap().planes[1].data);
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn byte(&mut self) -> u8 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u8
+        }
+    }
+
+    fn random(fmt: PixelFormat, w: usize, h: usize, seed: u64) -> VideoFrame {
+        let mut rng = Rng(seed | 1);
+        let mut f = VideoFrame::new(fmt, w, h);
+        for p in &mut f.planes {
+            p.data.iter_mut().for_each(|b| *b = rng.byte());
+        }
+        f
+    }
+
+    /// The floating point path, whatever fast path exists for the pair.
+    fn generic(src: &VideoFrame, fmt: PixelFormat, color: ColorInfo) -> VideoFrame {
+        let mut dst = VideoFrame::new(fmt, src.width, src.height);
+        dst.color = resolve_dst_color(src, fmt, color);
+        pack(unpack(src).unwrap(), &mut dst).unwrap();
+        dst
+    }
+
+    fn plane_diff(a: &VideoFrame, b: &VideoFrame) -> i32 {
+        assert_eq!(a.planes.len(), b.planes.len());
+        let diff = |(p, q): (&Plane, &Plane)| {
+            assert_eq!(p.data.len(), q.data.len());
+            p.data.iter().zip(&q.data).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0)
+        };
+        a.planes.iter().zip(&b.planes).map(diff).max().unwrap()
+    }
+
+    /// Odd sizes, sizes below one vector, and one picture large enough for bands.
+    const SIZES: [(usize, usize); 7] = [(1, 1), (2, 3), (5, 2), (17, 9), (33, 18), (131, 67), (2051, 1027)];
+    const YUV: [PixelFormat; 6] = [
+        PixelFormat::Yuv420p,
+        PixelFormat::Yuv422p,
+        PixelFormat::Yuv444p,
+        PixelFormat::Yuv440p,
+        PixelFormat::Yuv411p,
+        PixelFormat::Yuv410p,
+    ];
+    const RGB: [PixelFormat; 6] = [
+        PixelFormat::Rgb24,
+        PixelFormat::Bgr24,
+        PixelFormat::Rgba,
+        PixelFormat::Bgra,
+        PixelFormat::Argb,
+        PixelFormat::Abgr,
+    ];
+
+    #[test]
+    fn yuv_to_rgb_frames_match_the_scalar_formula() {
+        assert!(SIZES.iter().any(|(w, h)| w * h >= PAR_THRESHOLD.max(2 * BAND_PIXELS)), "no size exercises the bands");
+        for (n, &(w, h)) in SIZES.iter().enumerate() {
+            for (m, &yuv) in YUV.iter().enumerate() {
+                let rgb = RGB[(n + m) % RGB.len()];
+                let mut src = random(yuv, w, h, (n * 16 + m) as u64 + 99);
+                src.color.matrix = [ColorMatrix::Bt601, ColorMatrix::Bt709, ColorMatrix::Bt2020][m % 3];
+                src.color.range = if n % 2 == 0 { ColorRange::Limited } else { ColorRange::Full };
+                let got = convert(&src, rgb).unwrap();
+                // reference: the scalar kernel, one row at a time
+                let (k, lay, d) = (Yuv2Rgb::new(&src.color), layout(rgb).unwrap(), yuv.desc());
+                let cwidth = yuv.plane_width(1, w);
+                let mut want = vec![0u8; w * h * lay.bpp];
+                for (y, row) in want.chunks_exact_mut(w * lay.bpp).enumerate() {
+                    let cy = y >> d.log2_ch;
+                    let (yr, ur, vr) = (
+                        &src.planes[0].data[y * w..][..w],
+                        &src.planes[1].data[cy * cwidth..],
+                        &src.planes[2].data[cy * cwidth..],
+                    );
+                    kernels::yuv_to_rgb_row_scalar(&k, yr, ur, vr, d.log2_cw as usize, row, lay, 0);
+                }
+                assert!(got.planes[0].data == want, "{yuv} -> {rgb} {w}x{h}");
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_to_yuv_frames_match_the_scalar_formula() {
+        for (n, &(w, h)) in SIZES.iter().enumerate() {
+            for (m, &yuv) in YUV.iter().enumerate() {
+                let rgb = RGB[(n + 2 * m + 1) % RGB.len()];
+                let src = random(rgb, w, h, (n * 16 + m) as u64 + 7);
+                let color = ColorInfo {
+                    matrix: [ColorMatrix::Bt709, ColorMatrix::Bt601, ColorMatrix::Bt2020][m % 3],
+                    range: if n % 2 == 0 { ColorRange::Full } else { ColorRange::Limited },
+                    ..ColorInfo::UNSPECIFIED
+                };
+                let got = convert_with(&src, yuv, color).unwrap();
+                let (k, lay, d) = (Rgb2Yuv::new(&got.color), layout(rgb).unwrap(), yuv.desc());
+                let (cwidth, cheight) = (yuv.plane_width(1, w), yuv.plane_height(1, h));
+                let src_row = |y: usize| &src.planes[0].data[y * w * lay.bpp..][..w * lay.bpp];
+                let mut want = [vec![0u8; w * h], vec![0u8; cwidth * cheight], vec![0u8; cwidth * cheight]];
+                for (y, row) in want[0].chunks_exact_mut(w).enumerate() {
+                    kernels::rgb_to_y_row_scalar(&k, src_row(y), lay, row, 0);
+                }
+                let [_, wu, wv] = &mut want;
+                for (cy, (ur, vr)) in wu.chunks_exact_mut(cwidth).zip(wv.chunks_exact_mut(cwidth)).enumerate() {
+                    let y0 = cy << d.log2_ch;
+                    let rows: Vec<&[u8]> = (y0..(y0 + (1 << d.log2_ch)).min(h)).map(src_row).collect();
+                    kernels::rgb_to_uv_row_scalar(&k, &rows, lay, d.log2_cw as usize, w, ur, vr, 0);
+                }
+                for p in 0..3 {
+                    assert!(got.planes[p].data == want[p], "{rgb} -> {yuv} {w}x{h} plane {p}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chroma_resampling_is_the_rounded_block_mean() {
+        let family = [PixelFormat::Yuv420p, PixelFormat::Yuv422p, PixelFormat::Yuv444p, PixelFormat::Yuv440p];
+        for (n, &(w, h)) in SIZES[..6].iter().enumerate() {
+            for &sf in &family {
+                for &df in &family {
+                    if sf == df {
+                        continue;
+                    }
+                    let src = random(sf, w, h, n as u64 + 31);
+                    let got = convert(&src, df).unwrap();
+                    assert_eq!(got.planes[0].data, src.planes[0].data);
+                    let (s, d) = (sf.desc(), df.desc());
+                    let (scw, dcw, dch) = (sf.plane_width(1, w), df.plane_width(1, w), df.plane_height(1, h));
+                    for p in 1..3 {
+                        for cy in 0..dch {
+                            for cx in 0..dcw {
+                                // mean over the luma positions of the destination block
+                                let (mut sum, mut cnt) = (0u32, 0u32);
+                                for y in (cy << d.log2_ch)..((cy + 1) << d.log2_ch).min(h) {
+                                    for x in (cx << d.log2_cw)..((cx + 1) << d.log2_cw).min(w) {
+                                        sum += src.planes[p].data[(y >> s.log2_ch) * scw + (x >> s.log2_cw)] as u32;
+                                        cnt += 1;
+                                    }
+                                }
+                                let want = ((sum + cnt / 2) / cnt) as u8;
+                                assert_eq!(
+                                    got.planes[p].data[cy * dcw + cx],
+                                    want,
+                                    "{sf} -> {df} {w}x{h} ({cx}, {cy})"
+                                );
+                            }
+                        }
+                    }
+                    // the floating point path agrees except where a mean is an exact tie
+                    assert!(plane_diff(&got, &generic(&src, df, ColorInfo::UNSPECIFIED)) <= 1, "{sf} -> {df}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_paths_reproduce_the_generic_path() {
+        let limited = ColorInfo { range: ColorRange::Limited, ..ColorInfo::UNSPECIFIED };
+        for (n, &(w, h)) in SIZES[..6].iter().enumerate() {
+            // range changes
+            for fmt in [PixelFormat::Yuv444p, PixelFormat::Yuv420p] {
+                for (from, to) in [(ColorRange::Limited, ColorRange::Full), (ColorRange::Full, ColorRange::Limited)] {
+                    let mut src = random(fmt, w, h, n as u64 + 57);
+                    src.color.range = from;
+                    let color = ColorInfo { range: to, ..ColorInfo::UNSPECIFIED };
+                    let (got, want) = (convert_with(&src, fmt, color).unwrap(), generic(&src, fmt, color));
+                    assert_eq!(got.color, want.color);
+                    // subsampled chroma goes through a float block mean there: allow its noise
+                    let tolerance = if fmt == PixelFormat::Yuv444p { 0 } else { 1 };
+                    assert!(plane_diff(&got, &want) <= tolerance, "{fmt} {from:?} -> {to:?} {w}x{h}");
+                }
+            }
+            // gray
+            let mut yuv = random(PixelFormat::Yuv420p, w, h, n as u64 + 77);
+            yuv.color = limited;
+            let got = convert(&yuv, PixelFormat::Gray8).unwrap();
+            assert_eq!(plane_diff(&got, &generic(&yuv, PixelFormat::Gray8, ColorInfo::UNSPECIFIED)), 0);
+            let gray = random(PixelFormat::Gray8, w, h, n as u64 + 78);
+            for fmt in [PixelFormat::Rgb24, PixelFormat::Bgra, PixelFormat::Yuv420p, PixelFormat::Yuv444p] {
+                for color in [ColorInfo::UNSPECIFIED, ColorInfo::full_range()] {
+                    let (got, want) = (convert_with(&gray, fmt, color).unwrap(), generic(&gray, fmt, color));
+                    assert_eq!(got.color, want.color);
+                    assert_eq!(plane_diff(&got, &want), 0, "gray -> {fmt} {w}x{h}");
+                }
+            }
+            let rgb = random(PixelFormat::Rgb24, w, h, n as u64 + 79);
+            let got = convert(&rgb, PixelFormat::Gray8).unwrap();
+            assert!(plane_diff(&got, &generic(&rgb, PixelFormat::Gray8, ColorInfo::UNSPECIFIED)) <= 1);
+        }
+    }
+
+    #[test]
+    fn semi_planar_goes_through_yuv420p() {
+        for (n, &(w, h)) in SIZES[..6].iter().enumerate() {
+            let yuv = random(PixelFormat::Yuv420p, w, h, n as u64 + 5);
+            let rgb = random(PixelFormat::Rgb24, w, h, n as u64 + 6);
+            for nv in [PixelFormat::Nv12, PixelFormat::Nv21] {
+                let semi = convert(&yuv, nv).unwrap();
+                let (ui, vi) = if nv == PixelFormat::Nv12 { (0, 1) } else { (1, 0) };
+                let cw = w.div_ceil(2);
+                for (i, pair) in semi.planes[1].data.chunks_exact(2).enumerate() {
+                    assert_eq!((pair[ui], pair[vi]), (yuv.planes[1].data[i], yuv.planes[2].data[i]), "{nv} {w}x{h}");
+                }
+                assert_eq!(semi.planes[1].data.len(), 2 * cw * h.div_ceil(2));
+                let back = convert(&semi, PixelFormat::Yuv420p).unwrap();
+                assert_eq!(plane_diff(&back, &yuv), 0);
+                // NV ⇄ RGB and NV ⇄ other planar layouts equal the YUV420P results
+                let a = convert(&semi, PixelFormat::Bgra).unwrap();
+                assert_eq!(plane_diff(&a, &convert(&yuv, PixelFormat::Bgra).unwrap()), 0);
+                let b = convert(&semi, PixelFormat::Yuv444p).unwrap();
+                assert_eq!(plane_diff(&b, &convert(&yuv, PixelFormat::Yuv444p).unwrap()), 0);
+                let full = ColorInfo { range: ColorRange::Full, matrix: ColorMatrix::Bt709, ..ColorInfo::UNSPECIFIED };
+                let c = convert_with(&rgb, nv, full).unwrap();
+                assert_eq!(c.color, convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap().color);
+                let c = convert(&c, PixelFormat::Yuv420p).unwrap();
+                assert_eq!(plane_diff(&c, &convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap()), 0);
+                // and stay within a level of the floating point path
+                assert!(plane_diff(&a, &generic(&semi, PixelFormat::Bgra, ColorInfo::UNSPECIFIED)) <= 1);
+            }
+        }
+    }
+
+    #[test]
+    fn short_planes_are_rejected() {
+        let mut f = random(PixelFormat::Yuv420p, 16, 16, 3);
+        f.planes[2].data.truncate(10);
+        assert!(convert(&f, PixelFormat::Rgb24).is_err());
+        let mut f = random(PixelFormat::Rgb24, 16, 16, 3);
+        f.planes[0].data.pop();
+        assert!(convert(&f, PixelFormat::Yuv420p).is_err());
+        assert!(convert(&f, PixelFormat::Bgra).is_err());
+    }
+
+    #[test]
+    fn padded_strides_are_honoured() {
+        let tight = random(PixelFormat::Yuv420p, 37, 21, 11);
+        let mut padded = tight.clone();
+        for (i, p) in padded.planes.iter_mut().enumerate() {
+            let (rb, rows) = (PixelFormat::Yuv420p.plane_row_bytes(i, 37), PixelFormat::Yuv420p.plane_height(i, 21));
+            let stride = rb + 11;
+            let mut data = vec![0xa5u8; stride * rows];
+            for y in 0..rows {
+                data[y * stride..y * stride + rb].copy_from_slice(&tight.planes[i].data[y * rb..(y + 1) * rb]);
+            }
+            *p = Plane { data, stride };
+        }
+        for fmt in [PixelFormat::Rgb24, PixelFormat::Yuv444p, PixelFormat::Nv12, PixelFormat::Gray8] {
+            let (a, b) = (convert(&tight, fmt).unwrap(), convert(&padded, fmt).unwrap());
+            assert_eq!(plane_diff(&a, &b), 0, "{fmt}");
+        }
+        let rgb = convert(&tight, PixelFormat::Rgba).unwrap();
+        let mut wide = rgb.clone();
+        let stride = 37 * 4 + 8;
+        let mut data = vec![0x5au8; stride * 21];
+        for y in 0..21 {
+            data[y * stride..y * stride + 148].copy_from_slice(&rgb.planes[0].data[y * 148..(y + 1) * 148]);
+        }
+        wide.planes[0] = Plane { data, stride };
+        for fmt in [PixelFormat::Yuv420p, PixelFormat::Bgr24, PixelFormat::Gray8, PixelFormat::Nv21] {
+            assert_eq!(plane_diff(&convert(&rgb, fmt).unwrap(), &convert(&wide, fmt).unwrap()), 0, "{fmt}");
+        }
     }
 }

@@ -3,6 +3,7 @@ use fffmpeg_core::{CodecDesc, CodecId, FormatDesc, Registry, SampleFormat};
 
 pub mod ac3;
 pub mod adts;
+pub mod chunkdec;
 pub mod flac;
 pub mod id3;
 pub mod mp3;

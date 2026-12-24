@@ -369,6 +369,39 @@ fn unfilter(buf: &mut [u8], rb: usize, rows: usize, bpp: usize) -> Result<()> {
     Ok(())
 }
 
+/// Unfilter `rows` rows of `rb + 1` bytes stored back to back in `buf` straight into a
+/// picture plane whose rows are `dstride` bytes apart (the filtered data is left alone).
+/// Runs of Paeth rows - what most encoders emit for true colour pictures - go through
+/// the multi-row kernel.
+fn unfilter_into(buf: &[u8], rb: usize, rows: usize, bpp: usize, dst: &mut [u8], dstride: usize) -> Result<()> {
+    use crate::simd::{unpaeth_rows, PAETH_ROWS};
+    let stride = rb + 1;
+    let zero = vec![0u8; rb];
+    let src_row = |y: usize| &buf[y * stride + 1..(y + 1) * stride];
+    let mut y = 0;
+    while y < rows {
+        let (before, rest) = dst.split_at_mut(y * dstride);
+        let prev: &[u8] = if y == 0 { &zero } else { &before[(y - 1) * dstride..][..rb] };
+        if y + PAETH_ROWS <= rows && (0..PAETH_ROWS).all(|k| buf[(y + k) * stride] == 4) {
+            let mut it = rest.chunks_mut(dstride).map(|r| r.get_mut(..rb));
+            if let (Some(Some(d0)), Some(Some(d1)), Some(Some(d2)), Some(Some(d3))) =
+                (it.next(), it.next(), it.next(), it.next())
+            {
+                let src = [src_row(y), src_row(y + 1), src_row(y + 2), src_row(y + 3)];
+                if unpaeth_rows(src, prev, [d0, d1, d2, d3], bpp) {
+                    y += PAETH_ROWS;
+                    continue;
+                }
+            }
+        }
+        let cur = &mut rest[..rb];
+        cur.copy_from_slice(src_row(y));
+        unfilter_row(buf[y * stride], bpp, cur, prev)?;
+        y += 1;
+    }
+    Ok(())
+}
+
 const ADAM7: [(usize, usize, usize, usize); 7] =
     [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)];
 
@@ -519,6 +552,19 @@ pub(crate) fn decode_parsed(p: &Parsed) -> Result<VideoFrame> {
     if valid < (rb + 1).min(total) && !(h.interlace && valid > 1) {
         return Err(Error::invalid("png: corrupt or missing image data"));
     }
+    let fmt = h.pix_fmt(p.trns.is_some());
+    // 8 bit gray / gray+alpha / RGB / RGBA rows are stored exactly as the picture plane
+    // wants them: reconstruct them in place there.
+    if !h.interlace && !unfiltered && h.depth == 8 && h.color != 3 && p.trns.is_none() {
+        let mut frame = VideoFrame::new(fmt, h.width, h.height);
+        frame.sar = p.sar;
+        let plane = &mut frame.planes[0];
+        if plane.stride >= rb && plane.data.len() >= plane.stride * (h.height - 1) + rb {
+            let rows = (valid / (rb + 1)).min(h.height);
+            unfilter_into(&buf, rb, rows, h.bpp(), &mut plane.data, plane.stride)?;
+            return Ok(frame);
+        }
+    }
     // Normalise to rows `stride` apart, pixels starting `off` bytes into each row.
     let (raw, stride, off) = if h.interlace {
         (deinterlace(h, &mut buf, valid)?, rb, 0)
@@ -529,7 +575,6 @@ pub(crate) fn decode_parsed(p: &Parsed) -> Result<VideoFrame> {
         }
         (buf, rb + 1, 1)
     };
-    let fmt = h.pix_fmt(p.trns.is_some());
     let mut frame = VideoFrame::new(fmt, h.width, h.height);
     frame.sar = p.sar;
     let w = h.width;

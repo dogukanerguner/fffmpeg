@@ -7,6 +7,7 @@
 use fffmpeg_core::{CodecDesc, CodecId, Registry, SampleFormat};
 
 pub mod adts;
+mod bits;
 pub mod decoder;
 pub mod encoder;
 mod huff;
@@ -33,7 +34,9 @@ pub fn register(reg: &mut Registry) {
     });
     reg.add_codec(CodecDesc {
         decoder: Some(decoder::make_decoder),
-        priority: 5,
+        // Above `aac_at` (5): measured about three times faster end to end. Streams this
+        // decoder reports as unsupported (HE-AAC) fall through to the next candidate.
+        priority: 6,
         ..CodecDesc::new(CodecId::Aac, "aac", "AAC (Advanced Audio Coding), native AAC-LC")
     });
 }

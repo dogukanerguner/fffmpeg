@@ -225,7 +225,7 @@ fn output_is_independent_of_thread_count() {
         let mut enc = make_encoder(PixelFormat::Yuv420p, 640, 368, threads, &[("thread_type", tt), ("q", "4")]);
         let pkts = encode_all(enc.as_mut(), &frames);
         assert_eq!(pkts.len(), frames.len());
-        let data: Vec<Vec<u8>> = pkts.into_iter().map(|p| p.data).collect();
+        let data: Vec<Vec<u8>> = pkts.into_iter().map(|mut p| std::mem::take(&mut p.data)).collect();
         match &reference {
             None => reference = Some(data),
             Some(r) => assert!(r == &data, "threads={threads} thread_type={tt} changed the bitstream"),

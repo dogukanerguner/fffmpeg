@@ -1,0 +1,15 @@
+[package]
+name = "fffmpeg-svtav1"
+description = "FFFmpeg: SVT-AV1 encoder bridge (libsvtav1) over the system SvtAv1Enc library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[dependencies]
+fffmpeg-core.workspace = true
+
+[dev-dependencies]
+fffmpeg-codecs-video = { path = "../fffmpeg-codecs-video", version = "0.1.0" }
+fffmpeg-matroska = { path = "../fffmpeg-matroska", version = "0.1.0" }

@@ -12,6 +12,7 @@ use fffmpeg_core::{
     Options, Output, Packet, PixelFormat, ProbeData, Rational, Result, Stream, VideoFrame,
 };
 use std::collections::VecDeque;
+use std::sync::{mpsc, Arc};
 
 // ---------------------------------------------------------------------------------
 // LZW
@@ -158,8 +159,9 @@ impl<'a> SubBlockWriter<'a> {
     }
 }
 
-const HASH_BITS: u32 = 13;
+const HASH_BITS: u32 = 14;
 const HASH_SIZE: usize = 1 << HASH_BITS;
+const FREE: u32 = u32::MAX;
 
 /// Compress `pixels` and append `min_code_size`, the data sub-blocks and the block
 /// terminator to `out`.
@@ -170,8 +172,9 @@ pub(crate) fn lzw_encode(min_code: u8, pixels: &[u8], out: &mut Vec<u8>) {
     let eoi = clear + 1;
     let mask = (clear - 1) as u8;
     let mut w = SubBlockWriter::new(out);
-    let mut keys = vec![0u32; HASH_SIZE];
-    let mut vals = vec![0u16; HASH_SIZE];
+    // Open addressing; an entry is `(prefix code << 8 | pixel) << 12 | code`. A prefix is
+    // always below the newest code, so no entry is all ones: that marks a free slot.
+    let mut table = vec![FREE; HASH_SIZE];
     let mut width = min_code as u32 + 1;
     let mut next = clear + 2;
     w.put(clear, width);
@@ -184,33 +187,32 @@ pub(crate) fn lzw_encode(min_code: u8, pixels: &[u8], out: &mut Vec<u8>) {
     let mut cur = (p0 & mask) as u32;
     for &px in it {
         let px = (px & mask) as u32;
-        let key = (cur << 8 | px) + 1;
-        let mut h = (key.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize;
+        let key = cur << 8 | px;
+        let mut h = ((key + 1).wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize;
         let found = loop {
-            let k = keys[h];
-            if k == key {
-                break Some(vals[h]);
+            let e = table[h];
+            if e >> 12 == key {
+                break Some(e & 0xfff);
             }
-            if k == 0 {
+            if e == FREE {
                 break None;
             }
             h = (h + 1) & (HASH_SIZE - 1);
         };
         if let Some(code) = found {
-            cur = code as u32;
+            cur = code;
             continue;
         }
         w.put(cur, width);
         if next < 4096 {
-            keys[h] = key;
-            vals[h] = next as u16;
+            table[h] = key << 12 | next;
             if next == (1 << width) {
                 width += 1;
             }
             next += 1;
         } else {
             w.put(clear, width);
-            keys.fill(0);
+            table.fill(FREE);
             width = min_code as u32 + 1;
             next = clear + 2;
         }
@@ -723,19 +725,73 @@ pub(crate) const ENC_FORMATS: &[PixelFormat] = &[
     PixelFormat::Gray8,
 ];
 
+/// A picture waiting for the one after it: whether it must clear the canvas afterwards
+/// (disposal 2) is only known once the next picture has been seen.
+struct Held {
+    /// The packet the picture becomes, still without its payload.
+    packet: Packet,
+    picture: Picture,
+    /// The payload for the usual case (nothing to clear), already being encoded.
+    guess: Option<Pending>,
+}
+
+/// Everything one picture's payload depends on. Pictures only refer to the *source*
+/// pixels of their predecessor, never to its encoded form, so they can be encoded
+/// concurrently.
+#[derive(Clone)]
+struct Picture {
+    size: (usize, usize),
+    cur: Arc<Vec<u32>>,
+    /// Previous source picture, `None` when the canvas is cleared / unknown.
+    prev: Option<Arc<Vec<u32>>>,
+    /// The source frame, kept only for the fixed-palette formats.
+    indexed: Option<Arc<VideoFrame>>,
+    transparent: bool,
+    clear_after: bool,
+    dither: bool,
+    colors: usize,
+}
+
+/// A payload that is finished or still being encoded on the thread pool.
+enum Pending {
+    Ready(Vec<u8>),
+    Waiting(mpsc::Receiver<Vec<u8>>),
+}
+
+impl Pending {
+    fn poll(&mut self) -> bool {
+        if let Pending::Waiting(rx) = self {
+            match rx.try_recv() {
+                Ok(data) => *self = Pending::Ready(data),
+                Err(mpsc::TryRecvError::Empty) => return false,
+                // the worker died: `wait` reports it
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        true
+    }
+    fn wait(self) -> Result<Vec<u8>> {
+        match self {
+            Pending::Ready(data) => Ok(data),
+            Pending::Waiting(rx) => rx.recv().map_err(|_| Error::invalid("gif: encoder worker failed")),
+        }
+    }
+}
+
 struct GifEncoder {
     params: CodecParameters,
     time_base: Rational,
     dither: bool,
-    /// Previous source picture as packed RGBA (alpha 0 or 255), `None` when the canvas
-    /// is cleared / unknown.
-    prev: Option<Vec<u32>>,
+    /// Largest palette of a true-colour picture (the transparent entry included).
+    colors: usize,
+    /// Previous source picture, `None` when the canvas is cleared / unknown.
+    prev: Option<Arc<Vec<u32>>>,
     size: (usize, usize),
-    /// The newest picture (and its resolved pixels) is held back one frame: whether it
-    /// must clear the canvas afterwards (disposal 2) is only known once the next
-    /// picture has been seen.
-    held: Option<(VideoFrame, Vec<u32>)>,
-    out: VecDeque<Packet>,
+    held: Option<Held>,
+    /// Encode pictures on the rayon pool, at most `depth` at a time.
+    parallel: bool,
+    depth: usize,
+    queue: VecDeque<(Pending, Packet)>,
     eof: bool,
     count: i64,
 }
@@ -822,186 +878,203 @@ struct Paletted {
     trans: Option<u8>,
 }
 
-impl GifEncoder {
-    /// Fixed-palette sources (pal8 / gray): keep the indices, only remap for transparency.
-    fn palettise_indexed(
-        &self,
-        f: &VideoFrame,
-        cur: &[u32],
-        changed: Option<&[bool]>,
-        rect: (usize, usize, usize, usize),
-        force_trans: bool,
-    ) -> Paletted {
-        let (x0, y0, w, h) = rect;
-        let fw = f.width;
-        let p = &f.planes[0];
-        let mut palette = vec![0u8; 768];
-        if f.format == PixelFormat::Gray8 {
-            for (i, c) in palette.chunks_exact_mut(3).enumerate() {
-                c.fill(i as u8);
-            }
-        } else {
-            for (c, e) in palette.chunks_exact_mut(3).zip(f.planes[1].data.chunks_exact(4)) {
-                c.copy_from_slice(&[e[2], e[1], e[0]]);
-            }
+/// Fixed-palette sources (pal8 / gray): keep the indices, only remap for transparency.
+fn palettise_indexed(
+    f: &VideoFrame,
+    cur: &[u32],
+    changed: Option<&[bool]>,
+    rect: (usize, usize, usize, usize),
+    force_trans: bool,
+) -> Paletted {
+    let (x0, y0, w, h) = rect;
+    let fw = f.width;
+    let p = &f.planes[0];
+    let mut palette = vec![0u8; 768];
+    if f.format == PixelFormat::Gray8 {
+        for (i, c) in palette.chunks_exact_mut(3).enumerate() {
+            c.fill(i as u8);
         }
-        // Which indices are needed for visible, changed pixels?
-        let mut used = [false; 256];
-        let mut need_trans = force_trans;
-        for y in y0..y0 + h {
-            for x in x0..x0 + w {
-                let i = y * fw + x;
-                if cur[i] == 0 || changed.map_or(false, |c| !c[i]) {
-                    need_trans = true;
-                } else {
-                    used[p.data[y * p.stride + x] as usize] = true;
-                }
-            }
+    } else {
+        for (c, e) in palette.chunks_exact_mut(3).zip(f.planes[1].data.chunks_exact(4)) {
+            c.copy_from_slice(&[e[2], e[1], e[0]]);
         }
-        let trans = if need_trans { (0..256).find(|&i| !used[i]).map(|i| i as u8) } else { None };
-        let mut idx = Vec::with_capacity(w * h);
-        for y in y0..y0 + h {
-            for x in x0..x0 + w {
-                let i = y * fw + x;
-                let v = p.data[y * p.stride + x];
-                idx.push(match trans {
-                    Some(t) if cur[i] == 0 || changed.map_or(false, |c| !c[i]) => t,
-                    _ => v,
-                });
-            }
-        }
-        let n = used.iter().rposition(|&u| u).unwrap_or(0).max(trans.unwrap_or(0) as usize) + 1;
-        palette.truncate(n * 3);
-        Paletted { x: x0, y: y0, w, h, idx, palette, trans }
     }
-
-    /// True-colour sources: median-cut palette over the pixels that will be drawn.
-    fn palettise_rgb(
-        &self,
-        fw: usize,
-        cur: &[u32],
-        changed: Option<&[bool]>,
-        rect: (usize, usize, usize, usize),
-        force_trans: bool,
-    ) -> Paletted {
-        let (x0, y0, w, h) = rect;
-        let visible = |i: usize| cur[i] != 0 && changed.map_or(true, |c| c[i]);
-        let at = |k: usize| (y0 + k / w) * fw + x0 + k % w;
-        let mut need_trans = force_trans;
-        for k in 0..w * h {
-            if !visible(at(k)) {
+    // Which indices are needed for visible, changed pixels?
+    let mut used = [false; 256];
+    let mut need_trans = force_trans;
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            let i = y * fw + x;
+            if cur[i] == 0 || changed.map_or(false, |c| !c[i]) {
                 need_trans = true;
-                break;
-            }
-        }
-        let max_colors = if need_trans { 255 } else { 256 };
-        let samples = (0..w * h).map(at).filter(|&i| visible(i)).map(|i| {
-            let c = cur[i].to_le_bytes();
-            [c[0], c[1], c[2]]
-        });
-        let mut q = Quantizer::build(samples, max_colors);
-        let trans = need_trans.then_some(q.palette.len() as u8);
-        let mut idx = vec![trans.unwrap_or(0); w * h];
-        if self.dither && q.palette.len() > 2 {
-            let get = |k: usize| {
-                let i = at(k);
-                visible(i).then(|| {
-                    let c = cur[i].to_le_bytes();
-                    [c[0], c[1], c[2]]
-                })
-            };
-            q.dither(w, h, get, |k, v| idx[k] = v);
-        } else {
-            for (k, o) in idx.iter_mut().enumerate() {
-                let i = at(k);
-                if visible(i) {
-                    let c = cur[i].to_le_bytes();
-                    *o = q.map(c[0], c[1], c[2]);
-                }
-            }
-        }
-        let mut palette: Vec<u8> = q.palette.iter().flatten().copied().collect();
-        if need_trans {
-            palette.extend_from_slice(&[0, 0, 0]);
-        }
-        Paletted { x: x0, y: y0, w, h, idx, palette, trans }
-    }
-
-    /// Returns the packet payload, the key flag, the offset of the GCE flags byte and
-    /// whether the picture has transparent pixels.
-    fn encode(&mut self, f: &VideoFrame, cur: Vec<u32>, clear_after: bool) -> (Vec<u8>, bool) {
-        let (w, h) = (f.width, f.height);
-        if self.size != (w, h) {
-            self.prev = None;
-            self.size = (w, h);
-        }
-        let has_transparency = cur.iter().any(|&c| c == 0);
-        // Frame differencing against the previous picture (only on a known, opaque canvas).
-        let mut rect = (0, 0, w, h);
-        let mut changed: Option<Vec<bool>> = None;
-        if let (Some(prev), false) = (&self.prev, has_transparency) {
-            let mask: Vec<bool> = cur.iter().zip(prev).map(|(a, b)| a != b).collect();
-            let mut x_min = w;
-            let mut x_max = 0;
-            let mut y_min = h;
-            let mut y_max = 0;
-            for (y, row) in mask.chunks_exact(w).enumerate() {
-                if let Some(first) = row.iter().position(|&c| c) {
-                    let last = row.iter().rposition(|&c| c).unwrap();
-                    x_min = x_min.min(first);
-                    x_max = x_max.max(last);
-                    y_min = y_min.min(y);
-                    y_max = y;
-                }
-            }
-            if clear_after {
-                // the whole canvas is wiped after this picture: it must cover all of it
-            } else if x_min > x_max {
-                // nothing changed: a 1x1 transparent update keeps the timing
-                rect = (0, 0, 1, 1);
             } else {
-                rect = (x_min, y_min, x_max - x_min + 1, y_max - y_min + 1);
+                used[p.data[y * p.stride + x] as usize] = true;
             }
-            changed = Some(mask);
         }
-        let key = self.prev.is_none();
-        let indexed = matches!(f.format, PixelFormat::Pal8 | PixelFormat::Gray8);
-        // Decoders clear to "transparent" only when the disposed picture declares a
-        // transparent index (otherwise to the background colour), so force one.
-        let pal = if indexed {
-            self.palettise_indexed(f, &cur, changed.as_deref(), rect, clear_after)
-        } else {
-            self.palettise_rgb(w, &cur, changed.as_deref(), rect, clear_after)
-        };
-        let disposal = if has_transparency || clear_after { 2 } else { 1 };
-        self.prev = if has_transparency { None } else { Some(cur) };
+    }
+    let trans = if need_trans { (0..256).find(|&i| !used[i]).map(|i| i as u8) } else { None };
+    let mut idx = Vec::with_capacity(w * h);
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            let i = y * fw + x;
+            let v = p.data[y * p.stride + x];
+            idx.push(match trans {
+                Some(t) if cur[i] == 0 || changed.map_or(false, |c| !c[i]) => t,
+                _ => v,
+            });
+        }
+    }
+    let n = used.iter().rposition(|&u| u).unwrap_or(0).max(trans.unwrap_or(0) as usize) + 1;
+    palette.truncate(n * 3);
+    Paletted { x: x0, y: y0, w, h, idx, palette, trans }
+}
 
-        let ncol = pal.palette.len() / 3;
-        let mut bits = 1u8;
-        while (1usize << bits) < ncol {
-            bits += 1;
+/// True-colour sources: median-cut palette over the pixels that will be drawn.
+fn palettise_rgb(
+    fw: usize,
+    cur: &[u32],
+    changed: Option<&[bool]>,
+    rect: (usize, usize, usize, usize),
+    force_trans: bool,
+    dither: bool,
+    colors: usize,
+) -> Paletted {
+    let (x0, y0, w, h) = rect;
+    // The pixels that will be drawn, in raster order.
+    let mut samples: Vec<u32> = Vec::with_capacity(w * h);
+    for y in y0..y0 + h {
+        let row = &cur[y * fw + x0..][..w];
+        match changed {
+            None => samples.extend(row.iter().copied().filter(|&c| c != 0)),
+            Some(m) => {
+                let m = &m[y * fw + x0..][..w];
+                samples.extend(row.iter().zip(m).filter(|&(&c, &m)| c != 0 && m).map(|(&c, _)| c));
+            }
         }
-        let mut data = Vec::with_capacity(pal.idx.len() / 2 + 16);
-        lzw_encode(bits.max(2), &pal.idx, &mut data);
-        let screen = Screen { width: w, height: h, bg: pal.trans.unwrap_or(0), gct: Some(&pal.palette) };
-        let image = Image {
-            gce: Some(Gce { disposal, delay: 0, trans: pal.trans }),
-            x: pal.x,
-            y: pal.y,
-            w: pal.w,
-            h: pal.h,
-            interlace: false,
-            lct: None,
-            data: &data,
+    }
+    let need_trans = force_trans || samples.len() != w * h;
+    let max_colors = if need_trans { colors.min(255) } else { colors };
+    let mut q = Quantizer::build_packed(&samples, max_colors);
+    let trans = need_trans.then_some(q.palette.len() as u8);
+    let mut idx = vec![trans.unwrap_or(0); w * h];
+    if dither && q.palette.len() > 2 {
+        let at = |k: usize| (y0 + k / w) * fw + x0 + k % w;
+        let get = |k: usize| {
+            let i = at(k);
+            (cur[i] != 0 && changed.map_or(true, |c| c[i])).then(|| {
+                let c = cur[i].to_le_bytes();
+                [c[0], c[1], c[2]]
+            })
         };
-        (build_packet(&screen, &image), key)
+        q.dither(w, h, get, |k, v| idx[k] = v);
+    } else if samples.len() == w * h {
+        for (o, &c) in idx.iter_mut().zip(&samples) {
+            *o = q.map_sample(c);
+        }
+    } else {
+        for (y, out) in (y0..y0 + h).zip(idx.chunks_exact_mut(w)) {
+            let row = &cur[y * fw + x0..][..w];
+            let mask = changed.map(|m| &m[y * fw + x0..][..w]);
+            for (x, (o, &c)) in out.iter_mut().zip(row).enumerate() {
+                if c != 0 && mask.map_or(true, |m| m[x]) {
+                    *o = q.map_sample(c);
+                }
+            }
+        }
+    }
+    let mut palette: Vec<u8> = q.palette.iter().flatten().copied().collect();
+    if need_trans {
+        palette.extend_from_slice(&[0, 0, 0]);
+    }
+    Paletted { x: x0, y: y0, w, h, idx, palette, trans }
+}
+
+/// Encode one picture into its packet payload.
+fn encode_picture(p: &Picture) -> Vec<u8> {
+    let (w, h) = p.size;
+    let cur = &p.cur[..];
+    // Frame differencing against the previous picture (only on a known, opaque canvas).
+    let mut rect = (0, 0, w, h);
+    let mut changed: Option<Vec<bool>> = None;
+    if let (Some(prev), false) = (&p.prev, p.transparent) {
+        let mask: Vec<bool> = cur.iter().zip(prev.iter()).map(|(a, b)| a != b).collect();
+        let mut x_min = w;
+        let mut x_max = 0;
+        let mut y_min = h;
+        let mut y_max = 0;
+        for (y, row) in mask.chunks_exact(w).enumerate() {
+            if let Some(first) = row.iter().position(|&c| c) {
+                let last = row.iter().rposition(|&c| c).unwrap_or(first);
+                x_min = x_min.min(first);
+                x_max = x_max.max(last);
+                y_min = y_min.min(y);
+                y_max = y;
+            }
+        }
+        if p.clear_after {
+            // the whole canvas is wiped after this picture: it must cover all of it
+        } else if x_min > x_max {
+            // nothing changed: a 1x1 transparent update keeps the timing
+            rect = (0, 0, 1, 1);
+        } else {
+            rect = (x_min, y_min, x_max - x_min + 1, y_max - y_min + 1);
+        }
+        changed = Some(mask);
+    }
+    // Decoders clear to "transparent" only when the disposed picture declares a
+    // transparent index (otherwise to the background colour), so force one.
+    let pal = match &p.indexed {
+        Some(f) => palettise_indexed(f, cur, changed.as_deref(), rect, p.clear_after),
+        None => palettise_rgb(w, cur, changed.as_deref(), rect, p.clear_after, p.dither, p.colors),
+    };
+    let disposal = if p.transparent || p.clear_after { 2 } else { 1 };
+    let ncol = pal.palette.len() / 3;
+    let mut bits = 1u8;
+    while (1usize << bits) < ncol {
+        bits += 1;
+    }
+    let mut data = Vec::with_capacity(pal.idx.len() / 2 + 16);
+    lzw_encode(bits.max(2), &pal.idx, &mut data);
+    let screen = Screen { width: w, height: h, bg: pal.trans.unwrap_or(0), gct: Some(&pal.palette) };
+    let image = Image {
+        gce: Some(Gce { disposal, delay: 0, trans: pal.trans }),
+        x: pal.x,
+        y: pal.y,
+        w: pal.w,
+        h: pal.h,
+        interlace: false,
+        lct: None,
+        data: &data,
+    };
+    build_packet(&screen, &image)
+}
+
+impl GifEncoder {
+    /// Start encoding a picture on the pool.
+    fn spawn(picture: Picture) -> Pending {
+        let (tx, rx) = mpsc::sync_channel(1);
+        rayon::spawn(move || {
+            // the receiver is gone when the result is no longer wanted
+            let _ = tx.send(encode_picture(&picture));
+        });
+        Pending::Waiting(rx)
     }
 
-    fn emit(&mut self, f: &VideoFrame, cur: Vec<u32>, clear_after: bool) {
-        let (data, key) = self.encode(f, cur, clear_after);
-        let mut p = packet_for(f, data, self.time_base, self.params.frame_rate, &mut self.count);
-        p.key = key;
-        self.out.push_back(p);
+    /// Queue the held picture: its dependencies are all known now.
+    fn emit(&mut self, held: Held, clear_after: bool) {
+        let Held { packet, mut picture, guess } = held;
+        let pending = match guess {
+            Some(job) if !clear_after => job,
+            _ => {
+                picture.clear_after = clear_after;
+                if self.parallel {
+                    Self::spawn(picture)
+                } else {
+                    Pending::Ready(encode_picture(&picture))
+                }
+            }
+        };
+        self.queue.push_back((pending, packet));
     }
 }
 
@@ -1020,23 +1093,55 @@ impl Encoder for GifEncoder {
         }
         let cur = resolve(v)?;
         // A picture with holes must not show the previous one through them.
-        let transparent = cur.iter().any(|&c| c == 0);
-        if let Some((prev, prev_cur)) = self.held.take() {
-            self.emit(&prev, prev_cur, transparent);
+        let opaque = matches!(v.format, PixelFormat::Rgb24 | PixelFormat::Bgr24 | PixelFormat::Gray8);
+        let transparent = !opaque && cur.iter().any(|&c| c == 0);
+        if let Some(prev) = self.held.take() {
+            self.emit(prev, transparent);
         }
-        self.held = Some((v.clone(), cur));
+        let mut packet = packet_for(v, Vec::new(), self.time_base, self.params.frame_rate, &mut self.count);
+        let size = (v.width, v.height);
+        if self.size != size {
+            self.prev = None;
+            self.size = size;
+        }
+        let cur = Arc::new(cur);
+        let prev = self.prev.take();
+        packet.key = prev.is_none();
+        self.prev = if transparent { None } else { Some(cur.clone()) };
+        let indexed = matches!(v.format, PixelFormat::Pal8 | PixelFormat::Gray8).then(|| Arc::new(v.clone()));
+        let picture = Picture {
+            size,
+            cur,
+            prev,
+            indexed,
+            transparent,
+            clear_after: false,
+            dither: self.dither,
+            colors: self.colors,
+        };
+        // Nearly every picture is followed by an opaque one: start on that assumption
+        // instead of waiting for the next picture (or the end of the stream).
+        let guess = self.parallel.then(|| Self::spawn(picture.clone()));
+        self.held = Some(Held { packet, picture, guess });
         Ok(())
     }
     fn receive_packet(&mut self) -> Result<Packet> {
-        match self.out.pop_front() {
-            Some(p) => Ok(p),
-            None if self.eof => Err(Error::Eof),
-            None => Err(Error::Again),
+        let full = self.queue.len() >= self.depth;
+        let ready = match self.queue.front_mut() {
+            None => return Err(if self.eof { Error::Eof } else { Error::Again }),
+            // Wait for the oldest picture only when nothing else can be done.
+            Some((job, _)) => self.eof || full || job.poll(),
+        };
+        if !ready {
+            return Err(Error::Again);
         }
+        let (job, mut packet) = self.queue.pop_front().ok_or(Error::Again)?;
+        packet.data = job.wait()?;
+        Ok(packet)
     }
     fn flush(&mut self) -> Result<()> {
-        if let Some((f, cur)) = self.held.take() {
-            self.emit(&f, cur, false);
+        if let Some(held) = self.held.take() {
+            self.emit(held, false);
         }
         self.eof = true;
         Ok(())
@@ -1052,14 +1157,30 @@ pub(crate) fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
             other => return Err(Error::arg(format!("gif: unknown dither mode '{other}' (none, floyd_steinberg)"))),
         },
     };
+    // Fewer colours give smaller files: every picture gets its own palette of this size.
+    let colors = match cfg.options.get_parsed::<usize>("colors")? {
+        None => 256,
+        Some(n) if (2..=256).contains(&n) => n,
+        Some(n) => return Err(Error::arg(format!("gif: colors must be between 2 and 256, not {n}"))),
+    };
+    // Pictures are encoded on the shared pool unless one thread was asked for or this
+    // already is a pool thread (waiting for the pool from inside it could starve it).
+    let threads = match cfg.options.get_parsed::<usize>("threads")? {
+        Some(n) if n > 0 => n.min(rayon::current_num_threads()),
+        _ => rayon::current_num_threads(),
+    };
+    let parallel = threads > 1 && rayon::current_thread_index().is_none();
     Ok(Box::new(GifEncoder {
         params: encoder_params(CodecId::Gif, cfg, ENC_FORMATS),
         time_base: cfg.time_base,
         dither,
+        colors,
         prev: None,
         size: (0, 0),
         held: None,
-        out: VecDeque::new(),
+        parallel,
+        depth: if parallel { 2 * threads } else { 1 },
+        queue: VecDeque::new(),
         eof: false,
         count: 0,
     }))
@@ -1514,6 +1635,50 @@ mod tests {
             let mse: f64 =
                 got.iter().zip(&want).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / got.len() as f64;
             assert!(mse < 200.0, "{dither}: mse {mse}");
+        }
+    }
+
+    #[test]
+    fn colors_option_limits_the_palette() {
+        let f = test_frame(PixelFormat::Rgb24, 160, 120);
+        let full = encode_frames(std::slice::from_ref(&f), &[]);
+        let small = encode_frames(std::slice::from_ref(&f), &[("colors", "16")]);
+        assert!(small[0].data.len() < full[0].data.len());
+        // logical screen descriptor: the low three bits give the global table size
+        assert_eq!(full[0].data[10] & 7, 7);
+        assert_eq!(small[0].data[10] & 7, 3);
+        let (_, fr) = demux_decode(&mux(&small, 160, 120));
+        assert_eq!((fr[0].width, fr[0].height), (160, 120));
+        let mut cfg =
+            EncoderConfig::new(CodecParameters::video(CodecId::Gif, 8, 8, PixelFormat::Rgb24), Rational::new(1, 100));
+        cfg.options.set("colors", "1");
+        assert!(make_encoder(&cfg).is_err());
+    }
+
+    /// Pictures encoded concurrently give exactly the packets of the serial encoder.
+    #[test]
+    fn frame_threads_do_not_change_the_output() {
+        let mut photo: Vec<VideoFrame> = Vec::new();
+        for t in 0..24usize {
+            let mut f = test_frame(PixelFormat::Rgb24, 96, 64);
+            // a moving block over a still picture, and now and then an unchanged picture
+            if t % 5 != 4 {
+                for y in 8..24 {
+                    let o = (y * 96 + 4 + t * 3) * 3;
+                    f.planes[0].data[o..o + 36].fill((t * 10) as u8);
+                }
+            }
+            photo.push(f);
+        }
+        for (frames, dither) in [(photo, "none"), (anim(9, 48, 32, true), "none"), (anim(9, 48, 32, false), "fs")] {
+            let serial = encode_frames(&frames, &[("threads", "1"), ("dither", dither)]);
+            let pooled = encode_frames(&frames, &[("dither", dither)]);
+            assert_eq!(serial.len(), frames.len());
+            assert_eq!(serial.len(), pooled.len());
+            for (a, b) in serial.iter().zip(&pooled) {
+                assert_eq!((a.pts, a.duration, a.key), (b.pts, b.duration, b.key));
+                assert!(a.data == b.data, "payload differs at pts {:?}", a.pts);
+            }
         }
     }
 

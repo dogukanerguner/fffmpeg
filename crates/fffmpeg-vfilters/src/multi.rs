@@ -496,6 +496,9 @@ enum StackKind {
     X,
 }
 
+/// Bytes copied per task when stacking in parallel.
+const STACK_BAND_BYTES: usize = 256 * 1024;
+
 pub struct Stack {
     kind: StackKind,
     n: usize,
@@ -591,7 +594,91 @@ impl Stack {
         }
     }
 
+    /// The inputs cover the output exactly once (no gaps, no overlaps) and sit on the
+    /// chroma grid, so every output byte is a copy of exactly one input byte.
+    fn tiles_exactly(&self, frames: &[VideoFrame]) -> bool {
+        let (hs, vs) = util::chroma_shifts(self.format);
+        let (mx, my) = ((1usize << hs) - 1, (1usize << vs) - 1);
+        if frames.len() != self.pos.len() || util::plane_infos(self.format).len() != self.format.desc().planes as usize
+        {
+            return false;
+        }
+        let mut area = 0usize;
+        for (i, (f, &(x, y))) in frames.iter().zip(&self.pos).enumerate() {
+            if f.format != self.format
+                || (x | f.width) & mx != 0
+                || (y | f.height) & my != 0
+                || x + f.width > self.out_w
+                || y + f.height > self.out_h
+            {
+                return false;
+            }
+            for (g, &(gx, gy)) in frames[..i].iter().zip(&self.pos) {
+                if x < gx + g.width && gx < x + f.width && y < gy + g.height && gy < y + f.height {
+                    return false;
+                }
+            }
+            area += f.width * f.height;
+        }
+        area == self.out_w * self.out_h
+    }
+
+    /// Stack inputs that tile the output: plain row copies, in parallel row bands, into
+    /// a frame that is never zero-filled.
+    fn compose_tiled(&self, frames: &[VideoFrame]) -> VideoFrame {
+        // `tiles_exactly` holds, so the bands below write every byte of every plane.
+        let mut o = util::frame_for_overwrite(self.format, self.out_w, self.out_h, &mut Vec::new());
+        let infos = util::plane_infos(self.format);
+        struct Band<'a> {
+            plane: usize,
+            row0: usize,
+            stride: usize,
+            data: &'a mut [u8],
+        }
+        let mut bands = Vec::new();
+        let mut total = 0usize;
+        for (p, pl) in o.planes.iter_mut().enumerate() {
+            let stride = pl.stride;
+            if stride == 0 {
+                continue;
+            }
+            total += pl.data.len();
+            let rows = (STACK_BAND_BYTES / stride).max(1);
+            for (b, data) in pl.data.chunks_mut(stride * rows).enumerate() {
+                bands.push(Band { plane: p, row0: b * rows, stride, data });
+            }
+        }
+        let copy = |b: Band<'_>| {
+            let info = &infos[b.plane];
+            let row1 = b.row0 + b.data.len() / b.stride;
+            for (f, &(x, y)) in frames.iter().zip(&self.pos) {
+                let sp = &f.planes[b.plane];
+                let dx = (x >> info.hs) * info.px;
+                let dy = y >> info.vs;
+                let rb = self.format.plane_row_bytes(b.plane, f.width);
+                let rows = self.format.plane_height(b.plane, f.height);
+                for r in b.row0.max(dy)..row1.min(dy + rows) {
+                    let s = (r - dy) * sp.stride;
+                    let d = (r - b.row0) * b.stride + dx;
+                    b.data[d..d + rb].copy_from_slice(&sp.data[s..s + rb]);
+                }
+            }
+        };
+        if total < 2 * STACK_BAND_BYTES {
+            bands.into_iter().for_each(copy);
+        } else {
+            util::run_tasks(bands, copy);
+        }
+        o
+    }
+
     fn compose(&self, frames: &[VideoFrame]) -> Result<VideoFrame> {
+        if self.tiles_exactly(frames) {
+            let mut o = self.compose_tiled(frames);
+            o.copy_props(&frames[0]);
+            o.color = frames[0].color;
+            return Ok(o);
+        }
         let mut o = VideoFrame::new(self.format, self.out_w, self.out_h);
         o.copy_props(&frames[0]);
         o.color = frames[0].color;
@@ -2157,5 +2244,22 @@ mod tests {
         let f = reg().make_filter("extractplanes", "a").unwrap();
         assert!(f.accepted_pix_fmts(0).unwrap().contains(&PixelFormat::Yuva420p));
         assert!(!f.accepted_pix_fmts(0).unwrap().contains(&PixelFormat::Yuv420p));
+    }
+    /// The tiled fast path and the generic blit agree, also above the parallel threshold.
+    #[test]
+    fn tiled_stack_equals_blit() {
+        for fmt in [PixelFormat::Yuv420p, PixelFormat::Yuv444p, PixelFormat::Rgb24] {
+            for name in ["hstack", "vstack"] {
+                let a = pattern(fmt, 640, 360, 1);
+                let b = pattern(fmt, 640, 360, 2);
+                let (li, out) = run_n(name, "", &[vec![a.clone()], vec![b.clone()]]);
+                let (w, h) = if name == "hstack" { (1280, 360) } else { (640, 720) };
+                assert_eq!((li[0].width, li[0].height), (w, h));
+                let mut want = VideoFrame::new(fmt, w, h);
+                util::blit(&mut want, &a, 0, 0);
+                util::blit(&mut want, &b, w - 640, h - 360);
+                assert!(out[0].1.to_packed_bytes() == want.to_packed_bytes(), "{name} {fmt}");
+            }
+        }
     }
 }

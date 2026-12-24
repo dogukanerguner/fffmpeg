@@ -1,4 +1,4 @@
-//! # FFFmpeg — Fast, Forward, Future
+//! # FFFmpeg — Fast, Forward, Fearless
 //!
 //! A media toolkit written in Rust with an ffmpeg-compatible command line.
 //! This crate is the engine: it gathers every format, codec and filter into one
@@ -6,6 +6,7 @@
 pub mod chunked;
 pub mod cli;
 pub mod concat;
+pub mod gopdec;
 pub mod graph;
 pub mod lavfi;
 pub mod log;
@@ -81,6 +82,8 @@ fn build_registry() -> Registry {
     fffmpeg_codecs_audio::register(&mut reg);
     #[cfg(feature = "codecs-video")]
     fffmpeg_codecs_video::register(&mut reg);
+    #[cfg(feature = "svtav1")]
+    fffmpeg_svtav1::register(&mut reg);
     #[cfg(feature = "videotoolbox")]
     fffmpeg_videotoolbox::register(&mut reg);
 

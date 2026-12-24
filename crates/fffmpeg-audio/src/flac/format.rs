@@ -4,7 +4,7 @@ use super::{
     STREAMINFO_SIZE,
 };
 use crate::id3;
-use crate::util::{build_vorbis_comment, crc16, parse_vorbis_comment, CRC16, VENDOR};
+use crate::util::{build_vorbis_comment, crc16, crc16_update, parse_vorbis_comment, VENDOR};
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, Demuxer, Error, Input, Metadata, Muxer, Options, Output, Packet, ProbeData,
     Rational, Result, SampleFormat, Stream,
@@ -183,8 +183,10 @@ impl FlacDemuxer {
         //    everything since the frame start is zero (the footer makes it so).
         let cap = self.max_frame_bytes(&hdr).max(64);
         let mut window = 16 << 10;
-        let mut scanned = 0usize;
+        // Candidates before `scanned` have been ruled out; `crc` covers `buf[..crc_len]`.
+        let mut scanned = hdr.header_len + 1;
         let mut crc = 0u16;
+        let mut crc_len = 0usize;
         let info = self.info.clone();
         let end = loop {
             let buf = self.input.peek(window)?;
@@ -192,24 +194,35 @@ impl FlacDemuxer {
             let limit = if at_eof { buf.len() } else { buf.len() - MAX_FRAME_HEADER };
             let mut found = None;
             let mut p = scanned;
+            // Cheap tests first: sync code, then the header with its CRC-8, and only for
+            // those few candidates the CRC-16 of everything before them.
             while p < limit {
-                if crc == 0 && p > hdr.header_len && buf[p] == 0xff && p + 1 < buf.len() && is_sync(0xff, buf[p + 1]) {
-                    if let Ok(h) = parse_frame_header(&buf[p..]) {
-                        if h.matches(&info) {
-                            found = Some(p);
-                            break;
-                        }
+                let Some(step) = find_sync(&buf[p..limit.min(buf.len() - 1) + 1]) else {
+                    p = limit;
+                    break;
+                };
+                p += step;
+                if p >= limit {
+                    p = limit;
+                    break;
+                }
+                if parse_frame_header(&buf[p..]).is_ok_and(|h| h.matches(&info)) {
+                    crc = crc16_update(crc, &buf[crc_len..p]);
+                    crc_len = p;
+                    if crc == 0 {
+                        found = Some(p);
+                        break;
                     }
                 }
-                crc = (crc << 8) ^ CRC16[((crc >> 8) as u8 ^ buf[p]) as usize];
                 p += 1;
             }
-            scanned = p;
+            scanned = p.max(scanned);
             if let Some(e) = found {
                 break e;
             }
             if at_eof {
                 let n = buf.len();
+                crc = crc16_update(crc, &buf[crc_len..n]);
                 // The last frame runs to the end of the file, unless an ID3v1 tag follows.
                 if crc != 0
                     && n > 128 + hdr.header_len
@@ -280,6 +293,27 @@ impl FlacDemuxer {
         }
         Ok(None)
     }
+}
+
+/// Offset of the first `0xff` byte that is followed by the second byte of a frame sync
+/// code. The last byte of `buf` is only looked at as a second byte.
+fn find_sync(buf: &[u8]) -> Option<usize> {
+    let n = buf.len().saturating_sub(1);
+    let mut i = 0;
+    while i < n {
+        // Skip 32 bytes at a time while none of them is 0xff (this loop vectorises).
+        while i + 32 <= n && buf[i..i + 32].iter().fold(0u8, |acc, &b| acc | (b == 0xff) as u8) == 0 {
+            i += 32;
+        }
+        let end = (i + 32).min(n);
+        while i < end {
+            if buf[i] == 0xff && is_sync(0xff, buf[i + 1]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+    }
+    None
 }
 
 impl Demuxer for FlacDemuxer {

@@ -214,6 +214,9 @@ pub struct Scale {
     /// Scalers for the (format, width, height) they were built for.
     key: Option<(PixelFormat, usize, usize)>,
     scalers: Vec<PlaneScaler>,
+    /// Plane buffers of consumed input frames, reused for output frames (no fresh
+    /// pages to fault in when shrinking).
+    pool: Vec<Vec<u8>>,
 }
 
 pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
@@ -263,6 +266,7 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
         out_sar: Rational::new(1, 1),
         key: None,
         scalers: Vec::new(),
+        pool: Vec::new(),
     }))
 }
 
@@ -344,12 +348,15 @@ impl Scale {
         if self.key != Some((src.format, src.width, src.height)) {
             self.build(src.format, src.width, src.height);
         }
-        let mut dst = VideoFrame::new(src.format, self.out_w, self.out_h);
+        // Every scaler writes all rows of its plane (checked below), so the output
+        // needs no initialisation.
+        let mut dst = util::frame_for_overwrite(src.format, self.out_w, self.out_h, &mut self.pool);
         dst.copy_props(src);
         dst.color = src.color;
+        let dst_planes = dst.planes.len();
         let wide = src.format.bytes_per_sample() == 2;
         let maxv = (1u32 << src.format.desc().depth) - 1;
-        let jobs = self
+        let jobs: Vec<crate::resample::Job<'_>> = self
             .scalers
             .iter()
             .zip(src.planes.iter())
@@ -363,6 +370,9 @@ impl Scale {
                 maxv: if wide { maxv } else { 0 },
             })
             .collect();
+        if jobs.len() != dst_planes || !jobs.iter().all(|j| j.covers_plane()) {
+            return Err(Error::invalid("scale: frame does not match the configured scalers"));
+        }
         crate::resample::run_jobs(jobs);
         Ok(dst)
     }
@@ -412,7 +422,15 @@ impl Filter for Scale {
         src.color = self.in_color(src.color);
         let target = self.out_color(src.format, src.color);
         let same_size = src.width == self.out_w && src.height == self.out_h;
-        let mut dst = if same_size { src } else { self.scale_frame(&src)? };
+        let mut dst = if same_size {
+            src
+        } else {
+            let dst = self.scale_frame(&src)?;
+            // Input planes that are large enough serve as output planes of the next frame.
+            let wanted: Vec<usize> = dst.planes.iter().map(|p| p.data.len()).collect();
+            util::recycle_frame(src, &mut self.pool, &wanted);
+            dst
+        };
         if target != dst.color {
             let needs_convert = dst.format.is_yuv()
                 && (target.is_full() != dst.color.is_full()
@@ -532,5 +550,25 @@ mod tests {
         let frames: Vec<VideoFrame> = (0..5).map(|i| pattern(PixelFormat::Rgb24, 20, 10, i)).collect();
         let (_, out) = run1("scale", "40:20", &frames);
         assert_eq!(out.iter().map(|f| f.pts.unwrap()).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
+    }
+    /// Output frames built in recycled input buffers (or in memory that was never
+    /// zeroed) are complete: a stream gives the same pictures as single frames.
+    #[test]
+    fn recycled_buffers_are_fully_overwritten() {
+        for fmt in [PixelFormat::Yuv420p, PixelFormat::Yuv444p, PixelFormat::Rgb24, PixelFormat::Yuv420p10le] {
+            for args in ["128:72", "96:54:flags=lanczos", "384:216", "100:75"] {
+                let frames: Vec<VideoFrame> = (0..4).map(|i| pattern(fmt, 192, 108, i * 3)).collect();
+                let (_, stream) = run1("scale", args, &frames);
+                assert_eq!(stream.len(), frames.len());
+                for (f, got) in frames.iter().zip(&stream) {
+                    let (_, alone) = run1("scale", args, std::slice::from_ref(f));
+                    assert!(got.to_packed_bytes() == alone[0].to_packed_bytes(), "{fmt} {args}");
+                    for (p, pl) in got.planes.iter().enumerate() {
+                        assert_eq!(pl.stride, fmt.plane_row_bytes(p, got.width));
+                        assert_eq!(pl.data.len(), pl.stride * fmt.plane_height(p, got.height));
+                    }
+                }
+            }
+        }
     }
 }

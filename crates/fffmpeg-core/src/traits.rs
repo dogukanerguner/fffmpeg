@@ -62,6 +62,11 @@ pub trait Muxer: Send {
 /// At end of stream call `flush` once, then drain `receive_frame` until `Err(Error::Eof)`.
 pub trait Decoder: Send {
     fn send_packet(&mut self, packet: &Packet) -> Result<()>;
+    /// Same as [`Decoder::send_packet`] for callers that no longer need the packet; decoders
+    /// that can reuse the payload buffer (raw video) override it to avoid a copy.
+    fn send_packet_owned(&mut self, packet: Packet) -> Result<()> {
+        self.send_packet(&packet)
+    }
     /// Returned frames must carry `pts` and `time_base` (normally copied from the packet).
     fn receive_frame(&mut self) -> Result<Frame>;
     /// Signal end of stream.
@@ -107,6 +112,11 @@ pub trait Encoder: Send {
     /// construction.
     fn params(&self) -> &CodecParameters;
     fn send_frame(&mut self, frame: &Frame) -> Result<()>;
+    /// Same as [`Encoder::send_frame`] for callers that no longer need the frame; encoders
+    /// that can reuse its buffers (raw video) override it to avoid a copy.
+    fn send_frame_owned(&mut self, frame: Frame) -> Result<()> {
+        self.send_frame(&frame)
+    }
     /// Returned packets must have `pts`, `dts`, `duration`, `key` and `time_base` set.
     /// `stream_index` is assigned by the caller.
     fn receive_packet(&mut self) -> Result<Packet>;

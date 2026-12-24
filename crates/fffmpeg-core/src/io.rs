@@ -207,8 +207,32 @@ impl Input {
         }
         let mut v = Vec::new();
         v.try_reserve_exact(n).map_err(|_| Error::invalid("allocation too large"))?;
+        // What is already buffered first, then straight from the source into the vector's
+        // spare capacity: large payloads (raw video) are neither zeroed nor copied twice.
+        let take = (self.wend - self.rpos).min(n);
+        v.extend_from_slice(&self.buf[self.rpos..self.rpos + take]);
+        self.rpos += take;
+        if n - v.len() >= IN_BUF && !self.at_eof {
+            self.buf_pos += self.rpos as u64;
+            self.rpos = 0;
+            self.wend = 0;
+            let want = (n - v.len()) as u64;
+            let got = match &mut self.src {
+                Source::File(f) => f.take(want).read_to_end(&mut v),
+                Source::Mem(c) => c.take(want).read_to_end(&mut v),
+                Source::Stream(s) => s.take(want).read_to_end(&mut v),
+                Source::Null => Ok(0),
+            }? as u64;
+            self.buf_pos += got;
+            if got < want {
+                self.at_eof = true;
+                return Err(Error::Eof);
+            }
+            return Ok(v);
+        }
+        let done = v.len();
         v.resize(n, 0);
-        self.read_exact(&mut v)?;
+        self.read_exact(&mut v[done..])?;
         Ok(v)
     }
 

@@ -1,6 +1,6 @@
 # FFFmpeg
 
-**F**ast · **F**orward · **F**uture — a media toolkit written in Rust that speaks the
+**F**ast · **F**orward · **F**earless — a media toolkit written in Rust that speaks the
 `ffmpeg` command line.
 
 ```sh
@@ -74,12 +74,15 @@ hundreds of people; this project covers the common paths and is honest about the
 | Opus | ✓ | ✓ | opus-pure | Rust |
 | ALAC | ✓ | – | Symphonia | Rust |
 | AV1 | ✓ | ✓ | rav1d, rav1e | Rust + assembly |
+| AV1 (encode, when the library is installed) | – | ✓ | SVT-AV1 4.x, found at build time | **C** |
 | WebP | ✓ | ✓ | image-webp | Rust |
 | H.264 (software) | ✓ | ✓ | Cisco OpenH264 | **C++** |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
-So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++) and
-calls Apple's system codecs. `cargo build --no-default-features --features native`
+So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
+Apple's system codecs, and uses the SVT-AV1 shared library for AV1 encoding if the build
+finds one (`brew install svt-av1`; without it AV1 is encoded by rav1e, which is much
+slower; `FFFMPEG_NO_SVTAV1=1` turns the lookup off). `cargo build --no-default-features --features native`
 gives a build with only the code from this repository.
 
 The encoder names `libopus`, `libvorbis` and `libmp3lame` exist for command line
@@ -128,6 +131,10 @@ The usual options work as in ffmpeg: `-i`, `-f`, `-c[:spec]`, `-map`, `-ss`, `-t
   Each chunk starts with a keyframe, so the output is a normal stream.
 * **Order-preserving parallel decoding** for codecs with independent packets (PNG, JPEG,
   FLAC, BMP, TIFF, QOI, …), on by default.
+* **Chunk-parallel audio decoding**: MP3 and AAC files are parsed serially and rendered
+  on all cores.
+* **GOP-parallel software H.264 decoding**: the stream is split at IDR frames and the
+  groups are decoded on all cores (see the limitations for what this costs in memory).
 * **Parallel PNG**: PNG files are compressed in bands on all cores. Files written this way
   carry a small ancillary chunk (`ffBD`) that lets FFFmpeg decode them in parallel too;
   every other PNG reader ignores it.
@@ -146,7 +153,7 @@ Feature groups of the `fffmpeg` crate:
 | Feature | Default | Contents |
 |---|---|---|
 | `native` | ✓ | All containers, filters and the codecs implemented in this repository |
-| `bridges` | ✓ | Third-party codec libraries (Symphonia, Opus, MP3, Vorbis, OpenH264, rav1e, rav1d, WebP) |
+| `bridges` | ✓ | Third-party codec libraries (Symphonia, Opus, MP3, Vorbis, OpenH264, rav1e, rav1d, SVT-AV1 if installed, WebP) |
 | `hardware` | ✓ | VideoToolbox / AudioToolbox on macOS (compiles to nothing elsewhere) |
 | `vpx-experimental` | – | Software VP8 / VP9 decoders. Off by default: the two backing crates are very new and have not been audited |
 
@@ -172,43 +179,49 @@ without printing a single warning".
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the full, generated table (machine,
 versions, wall-clock, CPU time, output size and a correctness check per job).
 
-Measured on an Apple M5 (10 cores) against ffmpeg 8.1.2, best of 5 alternating runs.
-The machine was not idle, and rows moved by up to about ±15 % between two full runs, so
-treat differences smaller than that as a tie.
+Measured on an Apple M5 (10 cores) against ffmpeg 8.1.2, best of 15 alternating runs.
+The machine was not idle, and rows moved by up to about ±15 % between two full runs
+(short jobs by more), so treat differences smaller than that as a tie.
 
-**34 jobs: fffmpeg at least 10 % faster in 14, within ±10 % in 9, at least 10 % slower in 11.**
-Geometric mean speed-up: audio 1.82×, container 1.10×, video 0.73×, overall 1.04×.
+**34 jobs: fffmpeg at least 10 % faster in 27, within ±10 % in 6, at least 10 % slower in 1.**
+Geometric mean speed-up: audio 2.66×, container 1.51×, video 1.41×, overall 1.77×.
 
 | Where FFFmpeg is ahead | ffmpeg | fffmpeg | |
 |---|---:|---:|---:|
-| `loudnorm`, 5 min stereo ¹ | 7.54 s | 0.84 s | 9.0× |
-| WAV → AAC 128k (native encoder vs ffmpeg's native `aac`) | 2.32 s | 0.33 s | 7.0× |
-| WAV → FLAC (bit-exact output) | 0.55 s | 0.18 s | 3.0× |
-| `eq` + `hue` + `unsharp`, 1080p | 0.80 s | 0.33 s | 2.4× |
-| WAV → MP3 128k (rusty_mp3 vs libmp3lame) ² | 1.91 s | 0.87 s | 2.2× |
-| `gblur`, 1080p | 1.41 s | 0.64 s | 2.2× |
-| MJPEG 1080p decode | 0.10 s | 0.05 s | 2.1× |
-| `atempo=1.25` | 0.27 s | 0.14 s | 1.9× |
+| `loudnorm`, 5 min stereo ¹ | 7.05 s | 0.73 s | 9.6× |
+| WAV → AAC 128k (native encoder vs ffmpeg's native `aac`) | 2.05 s | 0.24 s | 8.6× |
+| 1080p → MJPEG | 0.33 s | 0.09 s | 3.6× |
+| MP3 decode | 0.21 s | 0.06 s | 3.6× |
+| WAV → FLAC (bit-exact output) | 0.38 s | 0.11 s | 3.3× |
+| AAC decode | 0.18 s | 0.06 s | 3.1× |
+| `gblur`, 1080p | 1.22 s | 0.39 s | 3.1× |
+| `eq` + `hue` + `unsharp`, 1080p | 0.70 s | 0.24 s | 3.0× |
+| 44.1 → 48 kHz resample | 0.07 s | 0.03 s | 2.7× |
+| WAV → MP3 128k (rusty_mp3 vs libmp3lame) ² | 1.76 s | 0.75 s | 2.3× |
+| `atempo=1.25` | 0.25 s | 0.11 s | 2.2× |
+| PNG decode, MJPEG decode | | | 2.1× |
+| 1080p → 720p scale (bicubic, lanczos) | | | 1.6–1.8× |
+| WAV → Opus (opus-pure vs libopus) ² | 1.40 s | 0.85 s | 1.6× |
+| 720p → GIF ³ | 0.05 s | 0.03 s | 1.6× |
+| Remuxing (MP4 ↔ MKV, MP4 → TS), jobs of about 50 ms | | | 1.4–1.7× |
+| FLAC decode, PNG encode | | | 1.4–1.5× |
+| 1080p → H.264 software (OpenH264 vs libx264 veryfast) ² | 0.63 s | 0.50 s | 1.3× |
 
 | Where ffmpeg is ahead | ffmpeg | fffmpeg | |
 |---|---:|---:|---:|
-| 720p → AV1 (rav1e vs SVT-AV1) ² | 0.38 s | 8.06 s | 0.05× |
-| same, with `-chunks auto` | 0.38 s | 3.28 s | 0.12× |
-| H.264 software decode (OpenH264 vs ffmpeg's decoder) ² | 0.79 s | 8.03 s | 0.10× |
-| 720p → GIF ³ | 0.05 s | 0.08 s | 0.63× |
-| `hstack` + `crop` + `hflip`, 720p | 0.06 s | 0.09 s | 0.72× |
-| MP3 decode, AAC decode, PNG decode, 1080p → 720p scale, MJPEG encode | | | 0.84–0.89× |
+| H.264 software decode (OpenH264 vs ffmpeg's decoder) ² | 0.71 s | 1.76 s | 0.40× |
 
 | A tie | |
 |---|---|
 | Hardware H.264 / HEVC transcoding | 0.99–1.00× — both tools drive the same Apple encoder |
-| Remuxing (MP4 ↔ MKV, MP4 → TS) | 1.07–1.14× on jobs that take 40 ms |
-| FLAC decode, PNG encode, H.264 hardware decode | 1.03–1.05× |
+| AV1 encoding | 1.00× — both tools drive the same SVT-AV1 library and write the same bytes |
+| H.264 hardware decode, EQ + compressor chain, upscale, `hstack` graph | 0.95–1.13× |
 
 ¹ Not the same algorithm: ffmpeg's `loudnorm` resamples to 192 kHz internally, FFFmpeg's works at the input rate.
 The outputs are both valid R128-normalised audio but are not sample-identical.
 ² Different encoders / decoders on the two sides, as labelled. These rows compare what each tool gives you
-by default, not two implementations of the same algorithm; quality and file size differ too (see the full table).
+by default, not two implementations of the same algorithm; quality and file size differ too (see the full table:
+the OpenH264 encode is 1.3 dB below x264 at the same size).
 ³ FFFmpeg computes a palette per frame; ffmpeg's default GIF path uses a fixed palette. FFFmpeg's file is larger.
 
 ## Known limitations
@@ -230,10 +243,16 @@ This list is long on purpose.
 
 **Works, with caveats**
 
-* **Software H.264 decoding is slow**: OpenH264 is single-threaded and about 10× slower than ffmpeg's multi-threaded decoder at 1080p.
+* **Software H.264 decoding is slow**: OpenH264 is single-threaded. FFFmpeg decodes groups of pictures in parallel, which
+  brings it from about 10× to about 2.5× slower than ffmpeg's decoder at 1080p, uses roughly twice the CPU time and can
+  hold up to about 1.5 GiB of decoded frames. Streams with very long GOPs fall back to one thread. On macOS the hardware
+  decoder is used by default, so this only matters with `-c:v libopenh264` before `-i` or on other platforms.
   It is also not bit-exact with ffmpeg on B-frames (differences of at most 3 code values, PSNR ≥ 60 dB).
-* **AV1 encoding is slow**: rav1e is about 20× slower than SVT-AV1 here. `-chunks auto` makes it about 2.5× faster; it does not close the gap.
-* **`scale`** is at parity or slightly behind swscale in the end-to-end benchmark (0.89–0.91×); the upscaling kernel alone measured slower than that.
+* **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
+  library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when
+  many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.
+* **MP3 timestamps** start at 0, where ffmpeg reports a start time of 0.025 s (the decoder delay), so `-ss` on MP3
+  input lands 1105 samples away from ffmpeg's cut.
 * **Colour, blur, deinterlace, keying and drawing filters are 8-bit only.** There are no 10/12/16-bit paths yet;
   higher bit depth input is converted down before these filters.
 * **`bwdif`** is several times slower than ffmpeg's; `yadif` is the faster deinterlacer here.

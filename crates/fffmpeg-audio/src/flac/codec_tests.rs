@@ -491,3 +491,100 @@ fn ffmpeg_decodes_our_files() {
         assert!((dur - 70_000.0 / rate as f64).abs() < 1e-3, "{probe}");
     }
 }
+
+/// The transposed LPC restoration must equal the direct form bit for bit, for every
+/// order, in 32 and 64 bit arithmetic, including wrapping sums and tiny blocks.
+#[test]
+fn lpc_restore_matches_the_direct_form() {
+    use super::decoder::{restore_lpc_direct, restore_lpc_for_tests};
+    let mut seed = 0x1234_5678u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for order in 1..=32usize {
+        for round in 0..24 {
+            let wide = round % 2 == 1;
+            // from tame 16 bit material to values that wrap the accumulator
+            let (amp, cmax) = match round / 2 % 4 {
+                0 => (1 << 8, 1 << 6),
+                1 => (1 << 15, 1 << 11),
+                2 => (1 << 23, 1 << 14),
+                _ => (i32::MAX, 1 << 14),
+            };
+            let len = [order, order + 1, order + 7, 64, 500][round % 5].max(order);
+            let coefs: Vec<i32> = (0..order).map(|_| (next() % (2 * cmax as u32)) as i32 - cmax).collect();
+            let shift = next() % 15;
+            let mut a: Vec<i32> = (0..len).map(|_| (next() as i64 % (2 * amp as i64) - amp as i64) as i32).collect();
+            let mut b = a.clone();
+            restore_lpc_direct(&mut a, &coefs, shift, true);
+            if !wide {
+                // 32 bit accumulation is only used when it cannot overflow; compare it
+                // with the direct 32 bit form (wrapping the same way) instead.
+                a = b.clone();
+                restore_lpc_direct(&mut a, &coefs, shift, false);
+            }
+            restore_lpc_for_tests(&mut b, &coefs, shift, wide);
+            assert_eq!(a, b, "order {order} round {round}");
+        }
+    }
+}
+
+/// Rice codes with long unary parts, all parameters and frame ends: the fast decoding
+/// loop must agree with the encoder for every block.
+#[test]
+fn spiky_residuals_round_trip() {
+    let mut seed = 0x9e37_79b9u32;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for (bits, fmt) in [(16u32, SampleFormat::S16), (24, SampleFormat::S32)] {
+        // mostly tiny values with rare full-scale spikes: small Rice parameters and
+        // unary runs far beyond the fast path's reach
+        let n = 40_000usize;
+        let planes: Vec<Vec<i32>> = (0..2)
+            .map(|_| {
+                (0..n)
+                    .map(|i| {
+                        let r = next();
+                        let small = (r % 5) as i32 - 2;
+                        let v = if r % 97 == 0 {
+                            (next() as i32) >> (32 - bits)
+                        } else {
+                            small * (1 + (i / 9000) as i32 * 40)
+                        };
+                        v << (32 - bits)
+                    })
+                    .collect()
+            })
+            .collect();
+        let data = if bits == 16 {
+            AudioData::S16(planes.iter().map(|p| p.iter().map(|&v| (v >> 16) as i16).collect()).collect())
+        } else {
+            AudioData::S32(planes.clone())
+        };
+        let mut params = CodecParameters::audio(CodecId::Flac, 44100, 2, fmt);
+        params.bits_per_sample = bits;
+        let mut enc = FlacEncoder::new(&EncoderConfig::new(params, Rational::new(1, 44100))).unwrap();
+        let mut frame = AudioFrame::new(data.clone(), 44100);
+        frame.pts = Some(0);
+        enc.send_frame(&Frame::Audio(frame)).unwrap();
+        enc.flush().unwrap();
+        let mut dec = make_decoder(enc.params(), &Options::new()).unwrap();
+        let mut got: Option<AudioData> = None;
+        while let Ok(p) = enc.receive_packet() {
+            dec.send_packet(&p).unwrap();
+            let f = dec.receive_frame().unwrap().into_audio().unwrap();
+            match &mut got {
+                Some(g) => g.append(&f.data).unwrap(),
+                None => got = Some(f.data),
+            }
+        }
+        assert!(got.unwrap() == data, "{bits} bit");
+    }
+}

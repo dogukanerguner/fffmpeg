@@ -383,6 +383,7 @@ dependencies = [
  "fffmpeg-mpegts",
  "fffmpeg-pcm",
  "fffmpeg-raw",
+ "fffmpeg-svtav1",
  "fffmpeg-vfilters",
  "fffmpeg-vfx",
  "fffmpeg-videotoolbox",
@@ -393,6 +394,7 @@ dependencies = [
 name = "fffmpeg-aac"
 version = "0.1.0"
 dependencies = [
+ "fffmpeg-audio",
  "fffmpeg-core",
  "symphonia",
 ]
@@ -417,6 +419,7 @@ dependencies = [
 name = "fffmpeg-codecs-audio"
 version = "0.1.0"
 dependencies = [
+ "fffmpeg-audio",
  "fffmpeg-core",
  "lewton",
  "mp3lame-encoder",
@@ -514,6 +517,15 @@ name = "fffmpeg-raw"
 version = "0.1.0"
 dependencies = [
  "fffmpeg-core",
+]
+
+[[package]]
+name = "fffmpeg-svtav1"
+version = "0.1.0"
+dependencies = [
+ "fffmpeg-codecs-video",
+ "fffmpeg-core",
+ "fffmpeg-matroska",
 ]
 
 [[package]]

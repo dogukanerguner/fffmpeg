@@ -194,6 +194,32 @@ impl VideoFrame {
         out
     }
 
+    /// [`VideoFrame::to_packed_bytes`] that consumes the frame: the first plane's buffer
+    /// becomes the result and only the other planes are appended.
+    pub fn into_packed_bytes(mut self) -> Vec<u8> {
+        let total = self.format.image_size(self.width, self.height);
+        let rb0 = self.format.plane_row_bytes(0, self.width);
+        let size0 = rb0 * self.format.plane_height(0, self.height);
+        if self.planes.is_empty() || self.planes[0].stride != rb0 || self.planes[0].data.len() < size0 {
+            return self.to_packed_bytes();
+        }
+        let mut out = std::mem::take(&mut self.planes[0].data);
+        out.truncate(size0);
+        out.reserve_exact(total.saturating_sub(size0));
+        for (i, p) in self.planes.iter().enumerate().skip(1) {
+            let rb = self.format.plane_row_bytes(i, self.width);
+            let h = self.format.plane_height(i, self.height);
+            if p.stride == rb {
+                out.extend_from_slice(&p.data[..rb * h]);
+            } else {
+                for y in 0..h {
+                    out.extend_from_slice(&p.data[y * p.stride..y * p.stride + rb]);
+                }
+            }
+        }
+        out
+    }
+
     pub fn write_packed(&self, out: &mut Vec<u8>) {
         for (i, p) in self.planes.iter().enumerate() {
             let rb = self.format.plane_row_bytes(i, self.width);
@@ -223,6 +249,35 @@ impl VideoFrame {
             planes.push(Plane { data: data[off..off + size].to_vec(), stride });
             off += size;
         }
+        let mut f = VideoFrame::new(PixelFormat::Gray8, 0, 0);
+        f.format = format;
+        f.width = width;
+        f.height = height;
+        f.planes = planes;
+        Ok(f)
+    }
+
+    /// Like [`VideoFrame::from_packed_bytes`], but takes the buffer: the first plane keeps
+    /// its allocation, so only the remaining planes are copied.
+    pub fn from_packed_vec(format: PixelFormat, width: usize, height: usize, mut data: Vec<u8>) -> Result<VideoFrame> {
+        let need = format.image_size(width, height);
+        if data.len() < need {
+            return Err(Error::invalid(format!("raw picture too small: {} < {}", data.len(), need)));
+        }
+        let n = format.desc().planes as usize;
+        let size0 = format.plane_row_bytes(0, width) * format.plane_height(0, height);
+        let mut rest = Vec::with_capacity(n.saturating_sub(1));
+        let mut off = size0;
+        for p in 1..n {
+            let stride = format.plane_row_bytes(p, width);
+            let size = stride * format.plane_height(p, height);
+            rest.push(Plane { data: data[off..off + size].to_vec(), stride });
+            off += size;
+        }
+        data.truncate(size0);
+        let mut planes = Vec::with_capacity(n);
+        planes.push(Plane { data, stride: format.plane_row_bytes(0, width) });
+        planes.extend(rest);
         let mut f = VideoFrame::new(PixelFormat::Gray8, 0, 0);
         f.format = format;
         f.width = width;

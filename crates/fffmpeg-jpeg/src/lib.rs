@@ -31,6 +31,8 @@ mod decoder;
 mod encoder;
 mod formats;
 mod huff;
+#[doc(hidden)]
+pub mod kernel;
 mod tables;
 
 pub use decoder::{probe_info, ImageInfo};
@@ -337,7 +339,9 @@ impl Encoder for MjpegEncoder {
             let settings = self.settings.clone();
             let pool = self.frame_pool.clone();
             self.par.spawn(move || {
-                let _ = tx.send(encoder::encode_frame(&owned, &settings, true));
+                // One picture per worker: nested row parallelism would let a worker that waits
+                // for its rows pick up a newer picture and delay the oldest one.
+                let _ = tx.send(encoder::encode_frame(&owned, &settings, false));
                 if let Ok(mut p) = pool.lock() {
                     if p.len() < 64 {
                         p.push(owned);

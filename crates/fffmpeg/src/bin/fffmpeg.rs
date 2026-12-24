@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 fn banner() -> String {
     format!(
-        "fffmpeg version {VERSION} — Fast, Forward, Future. Written in Rust.\n  {} formats, {} codecs, {} filters · {} CPU threads\n",
+        "fffmpeg version {VERSION} — Fast, Forward, Fearless. Written in Rust.\n  {} formats, {} codecs, {} filters · {} CPU threads\n",
         registry().formats.len(),
         registry().codecs.len(),
         registry().filters.len(),

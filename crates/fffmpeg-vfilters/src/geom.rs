@@ -173,10 +173,18 @@ impl Filter for Crop {
         self.n += 1;
         let x = (to_int(v[13]).clamp(0, (self.in_w - self.w) as i64)) & self.hmask;
         let y = (to_int(v[14]).clamp(0, (self.in_h - self.h) as i64)) & self.vmask;
+        let mut f = f;
+        let (x, y) = (x as usize, y as usize);
+        // Cropping in place avoids a fresh picture (and its page faults); a copy is
+        // only made when the result is so small that keeping the big buffers alive
+        // downstream would waste memory.
+        let keep = self.w * self.h * 4 >= f.width * f.height;
         let mut o = if self.w == f.width && self.h == f.height {
             f
+        } else if keep && util::crop_in_place(&mut f, x, y, self.w, self.h) {
+            f
         } else {
-            util::crop_frame(&f, x as usize, y as usize, self.w, self.h)
+            util::crop_frame(&f, x, y, self.w, self.h)
         };
         o.sar = self.out_sar;
         out.push((0, Frame::Video(o)));
@@ -367,9 +375,35 @@ fn flip_formats() -> Vec<PixelFormat> {
     util::byte_formats().into_iter().filter(|f| f.desc().kind != PixelKind::PackedYuv).collect()
 }
 
+/// Reverse a row of bytes: 16 bytes from each end are swapped per step.
+#[cfg(target_arch = "aarch64")]
+fn reverse_bytes(row: &mut [u8]) {
+    use core::arch::aarch64::{vextq_u8, vld1q_u8, vrev64q_u8, vst1q_u8};
+    let (mut i, mut j) = (0usize, row.len());
+    let p = row.as_mut_ptr();
+    while j - i >= 32 {
+        // SAFETY: `i + 16 <= j - 16` and `j <= row.len()`, so both 16 byte blocks are
+        // inside the row and do not overlap; both are loaded before either is stored.
+        unsafe {
+            let a = vrev64q_u8(vld1q_u8(p.add(i)));
+            let b = vrev64q_u8(vld1q_u8(p.add(j - 16)));
+            vst1q_u8(p.add(i), vextq_u8::<8>(b, b));
+            vst1q_u8(p.add(j - 16), vextq_u8::<8>(a, a));
+        }
+        i += 16;
+        j -= 16;
+    }
+    row[i..j].reverse();
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn reverse_bytes(row: &mut [u8]) {
+    row.reverse();
+}
+
 fn hflip_row(row: &mut [u8], px: usize) {
     if px == 1 {
-        row.reverse();
+        reverse_bytes(row);
         return;
     }
     let n = row.len() / px;
@@ -392,7 +426,9 @@ pub fn hflip_frame(f: &mut VideoFrame) {
         if rb == 0 || stride == 0 {
             continue;
         }
-        if rb * rows >= PAR_BYTES {
+        // Byte rows are reversed at memory speed; threads only pay off for big planes.
+        let par = if px == 1 { 4 * 1024 * 1024 } else { PAR_BYTES };
+        if rb * rows >= par {
             plane.data.par_chunks_mut(stride).take(rows).for_each(|r| hflip_row(&mut r[..rb], px));
         } else {
             plane.data.chunks_mut(stride).take(rows).for_each(|r| hflip_row(&mut r[..rb], px));
@@ -1284,5 +1320,39 @@ mod tests {
             assert_eq!(li, link_of(&src));
             assert_eq!(out[0].to_packed_bytes(), src.to_packed_bytes());
         }
+    }
+    #[test]
+    fn reverse_bytes_matches_plain_reverse() {
+        for n in [0usize, 1, 2, 15, 16, 31, 32, 33, 47, 48, 63, 64, 65, 100, 641, 1280] {
+            let src: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+            let mut a = src.clone();
+            let mut b = src.clone();
+            reverse_bytes(&mut a);
+            b.reverse();
+            assert_eq!(a, b, "length {n}");
+        }
+    }
+
+    #[test]
+    fn crop_in_place_equals_copy() {
+        for fmt in [PixelFormat::Yuv420p, PixelFormat::Yuv444p, PixelFormat::Rgb24, PixelFormat::Gray8] {
+            for (x, y, w, h) in [(0usize, 0usize, 64usize, 48usize), (16, 8, 32, 24), (0, 4, 62, 30), (2, 0, 40, 48)] {
+                let src = crate::testutil::pattern(fmt, 64, 48, 5);
+                let want = util::crop_frame(&src, x, y, w, h);
+                let mut got = src.clone();
+                assert!(util::crop_in_place(&mut got, x, y, w, h));
+                assert_eq!((got.width, got.height), (w, h));
+                assert_eq!(got.to_packed_bytes(), want.to_packed_bytes(), "{fmt} {x},{y} {w}x{h}");
+                for (p, pl) in got.planes.iter().enumerate() {
+                    assert_eq!(pl.stride, fmt.plane_row_bytes(p, w));
+                    assert_eq!(pl.data.len(), pl.stride * fmt.plane_height(p, h));
+                }
+            }
+        }
+        // A rectangle outside the picture is refused and the frame left alone.
+        let src = crate::testutil::pattern(PixelFormat::Yuv420p, 64, 48, 1);
+        let mut f = src.clone();
+        assert!(!util::crop_in_place(&mut f, 40, 0, 64, 48));
+        assert_eq!(f.to_packed_bytes(), src.to_packed_bytes());
     }
 }

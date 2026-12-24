@@ -1,8 +1,8 @@
 //! Decoder side Huffman tables: two-level lookup built from the packed
 //! `(code << 5) | length` codebooks.
 
+use crate::bits::BitReader;
 use crate::tables::*;
-use fffmpeg_core::bits::BitReader;
 use std::sync::OnceLock;
 
 const FIRST_BITS: u32 = 9;
@@ -60,17 +60,17 @@ impl Vlc {
 
     /// Decode one symbol. Reading past the end yields zero bits; the caller checks
     /// the final position.
-    #[inline]
+    #[inline(always)]
     pub fn decode(&self, r: &mut BitReader) -> u32 {
         let e = self.tab[r.peek(FIRST_BITS) as usize];
         if e & SUB_FLAG == 0 {
-            r.skip((e & 0x7f) as usize);
+            r.consume(e & 0x7f);
             return e >> 8;
         }
-        r.skip(FIRST_BITS as usize);
+        r.consume(FIRST_BITS);
         let sb = e & 0x7f;
         let e2 = self.tab[(e >> 8) as usize + r.peek(sb) as usize];
-        r.skip((e2 & 0x7f) as usize);
+        r.consume(e2 & 0x7f);
         e2 >> 8
     }
 }
@@ -78,6 +78,12 @@ impl Vlc {
 pub struct DecodeTables {
     /// Index 0 = scalefactor book, 1..=11 spectral books.
     pub books: Vec<Vlc>,
+    /// Values of a symbol of the signed quad books 1 and 2 (-1..=1).
+    pub quad_signed: [[i32; 4]; 81],
+    /// Magnitudes of a symbol of the unsigned quad books 3 and 4 (0..=2).
+    pub quad_unsigned: [[i32; 4]; 81],
+    /// Values of a symbol of the signed pair books 5 and 6 (-4..=4).
+    pub pair_signed: [[i32; 2]; 81],
 }
 
 pub fn decode_tables() -> &'static DecodeTables {
@@ -85,7 +91,13 @@ pub fn decode_tables() -> &'static DecodeTables {
     T.get_or_init(|| {
         let all: [&[u32]; 12] =
             [&HCB_SF, &HCB1, &HCB2, &HCB3, &HCB4, &HCB5, &HCB6, &HCB7, &HCB8, &HCB9, &HCB10, &HCB11];
-        DecodeTables { books: all.iter().map(|b| Vlc::new(b)).collect() }
+        let quad = |s: usize| [(s / 27) as i32, (s / 9 % 3) as i32, (s / 3 % 3) as i32, (s % 3) as i32];
+        DecodeTables {
+            books: all.iter().map(|b| Vlc::new(b)).collect(),
+            quad_signed: std::array::from_fn(|s| quad(s).map(|v| v - 1)),
+            quad_unsigned: std::array::from_fn(quad),
+            pair_signed: std::array::from_fn(|s| [(s / 9) as i32 - 4, (s % 9) as i32 - 4]),
+        }
     })
 }
 

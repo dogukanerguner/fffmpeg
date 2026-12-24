@@ -324,7 +324,7 @@ fn registers_encoder_and_decoder() {
     assert!(enc.sample_rates.contains(&44100) && enc.sample_rates.contains(&8000) && enc.sample_rates.contains(&96000));
     assert_eq!(enc.max_channels, 6);
     let dec = reg.decoder(CodecId::Aac).unwrap();
-    assert_eq!((dec.name, dec.priority), ("aac", 5));
+    assert_eq!((dec.name, dec.priority), ("aac", 6));
     // both factories work through the registry types
     let cfg =
         EncoderConfig::new(CodecParameters::audio(CodecId::Aac, 48000, 2, SampleFormat::F32), Rational::new(1, 48000));
@@ -1456,5 +1456,121 @@ fn decodes_ffmpeg_and_audiotoolbox_streams_like_ffmpeg() {
         }
     } else {
         eprintln!("afconvert not found: skipping that part");
+    }
+}
+
+/// Decode ADTS or raw packets with the registered (chunk-parallel) decoder.
+fn decode_registered(
+    params: &CodecParameters,
+    threads: &str,
+    packets: &[Packet],
+) -> (Vec<(Option<i64>, usize)>, Vec<Vec<f32>>) {
+    let mut opts = Options::new();
+    opts.set("threads", threads);
+    let mut dec = crate::decoder::make_decoder(params, &opts).unwrap();
+    let mut pts = Vec::new();
+    let mut out: Vec<Vec<f32>> = Vec::new();
+    let mut take = |f: Frame| {
+        let a = f.into_audio().unwrap();
+        pts.push((a.pts, a.samples()));
+        let AudioData::F32(p) = a.data else { panic!("not f32") };
+        if out.is_empty() {
+            out = vec![Vec::new(); p.len()];
+        }
+        for (o, c) in out.iter_mut().zip(&p) {
+            o.extend_from_slice(c);
+        }
+    };
+    for p in packets {
+        dec.send_packet(p).unwrap();
+        while let Ok(f) = dec.receive_frame() {
+            take(f);
+        }
+    }
+    dec.flush().unwrap();
+    loop {
+        match dec.receive_frame() {
+            Ok(f) => take(f),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    (pts, out)
+}
+
+/// Decoding on several cores must give exactly the samples and timestamps of one
+/// sequential decoder — including the noise substitution bands, whose generator runs
+/// through the whole stream.
+#[test]
+fn parallel_decode_is_bit_identical_to_sequential() {
+    let sr = 44100u32;
+    let x = mix(&mix(&tone_signal(sr, 20.0, 2), &noise_signal(sr, 20.0, 2, 5), 0.3), &click_signal(sr, 20.0, 2), 0.6);
+    let mut streams: Vec<(String, CodecParameters, Vec<Packet>)> = Vec::new();
+    // our encoder, raw packets with an AudioSpecificConfig and priming to remove
+    let e = encode(&x, sr, 128_000);
+    streams.push(("native 128k".into(), e.params.clone(), e.packets.clone()));
+    // ffmpeg's encoder at a low rate (noise substitution, intensity stereo, TNS), ADTS framed
+    if let Some(ffmpeg) = tool("ffmpeg") {
+        let dir = TempDir::new("par");
+        let raw = dir.path("in.f32");
+        std::fs::write(&raw, interleave_bytes(&x)).unwrap();
+        for (name, rate) in [("ff48.aac", "48k"), ("ff128.aac", "128k")] {
+            let f = dir.path(name);
+            let st = Command::new(&ffmpeg)
+                .args(["-hide_banner", "-v", "error", "-y", "-f", "f32le", "-ar", "44100", "-ac", "2", "-i"])
+                .arg(&raw)
+                .args(["-c:a", "aac", "-b:a", rate])
+                .arg(&f)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            let mut pts = 0i64;
+            let packets = split_adts(&std::fs::read(&f).unwrap())
+                .into_iter()
+                .map(|d| {
+                    let mut p = Packet::new(0, d);
+                    p.pts = Some(pts);
+                    p.time_base = Rational::new(1, sr as i64);
+                    pts += 1024;
+                    p
+                })
+                .collect();
+            streams.push((format!("ffmpeg {rate}"), CodecParameters::new(CodecId::Aac), packets));
+        }
+    }
+    for (what, params, packets) in &streams {
+        assert!(packets.len() > 600, "{what}");
+        let (pts_seq, seq) = decode_registered(params, "1", packets);
+        assert_eq!(seq.len(), 2);
+        // the plain sequential decoder agrees, and it met noise bands where expected
+        let mut plain = AacDecoder::new(params, &Options::new()).unwrap();
+        let mut direct = vec![Vec::new(); 2];
+        for p in packets {
+            plain.send_packet(p).unwrap();
+            while let Ok(Frame::Audio(a)) = plain.receive_frame() {
+                let AudioData::F32(pl) = a.data else { panic!() };
+                for (o, c) in direct.iter_mut().zip(&pl) {
+                    o.extend_from_slice(c);
+                }
+            }
+        }
+        assert!(direct == seq, "{what}: threads=1 differs from the plain decoder");
+        if what == "ffmpeg 48k" {
+            assert!(plain.stats.noise_bands > 1000, "{what}: {:?}", plain.stats);
+        }
+        for threads in ["0", "2", "5"] {
+            let (pts_par, par) = decode_registered(params, threads, packets);
+            assert_eq!(pts_par, pts_seq, "{what}: timestamps with threads={threads}");
+            assert!(par == seq, "{what}: samples differ with threads={threads}");
+        }
+    }
+}
+
+#[test]
+fn noise_generator_can_skip_ahead() {
+    let mut s = 0x1f2e3d4cu32;
+    for n in 0..2000u64 {
+        assert_eq!(crate::decoder::noise_skip_for_tests(0x1f2e3d4c, n), s, "{n} steps");
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
     }
 }

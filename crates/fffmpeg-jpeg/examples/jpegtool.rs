@@ -105,7 +105,9 @@ fn main() {
             let mut n = 0usize;
             let mut bytes = 0usize;
             let mut out: Vec<Packet> = Vec::new();
+            let mut best = f64::MAX;
             for it in 0..iters {
+                let ti = Instant::now();
                 for f in &frames {
                     enc.send_frame(f).unwrap();
                     while let Ok(p) = enc.receive_packet() {
@@ -116,6 +118,7 @@ fn main() {
                         }
                     }
                 }
+                best = best.min(ti.elapsed().as_secs_f64() / frames.len() as f64);
             }
             enc.flush().unwrap();
             while let Ok(p) = enc.receive_packet() {
@@ -127,9 +130,10 @@ fn main() {
             }
             let dt = t.elapsed().as_secs_f64();
             println!(
-                "encoded {n} frames in {dt:.3}s = {:.1} fps ({:.3} ms/frame), avg {} bytes",
+                "encoded {n} frames in {dt:.3}s = {:.1} fps ({:.3} ms/frame, best pass {:.3} ms/frame), avg {} bytes",
                 n as f64 / dt,
                 dt * 1e3 / n as f64,
+                best * 1e3,
                 bytes / n.max(1)
             );
             if let Ok(path) = std::env::var("JPEGTOOL_OUT") {

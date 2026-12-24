@@ -1,5 +1,8 @@
 //! Fast MDCT / IMDCT (via an N/4-point complex FFT) and the AAC window shapes.
 //!
+//! The loops are written over separate real / imaginary slices of fixed chunk sizes so
+//! that they compile to NEON / SSE vector code without `unsafe`.
+//!
 //! Conventions follow ISO/IEC 14496-3:
 //! * forward:  `X[k] = 2 · Σ z[n] · cos(2π/N · (n + n0) · (k + ½))`, `n0 = (N/2 + 1)/2`
 //! * inverse:  `x[n] = 2/N · Σ X[k] · cos(2π/N · (n + n0) · (k + ½))`
@@ -8,75 +11,292 @@
 
 use std::f64::consts::PI;
 
-#[derive(Clone, Copy, Default)]
-struct Cpx {
-    re: f32,
-    im: f32,
+/// Butterflies of one FFT stage on `W` consecutive elements: `lo ± hi·w`, with the
+/// complex values split into real and imaginary slices. Everything is loaded before
+/// anything is stored, so the compiler turns this into straight vector code.
+#[inline(always)]
+fn butterflies<const W: usize>(
+    lo_re: &mut [f32],
+    lo_im: &mut [f32],
+    hi_re: &mut [f32],
+    hi_im: &mut [f32],
+    w_re: &[f32],
+    w_im: &[f32],
+) {
+    let (ar, ai): ([f32; W], [f32; W]) = (lo_re.try_into().unwrap(), lo_im.try_into().unwrap());
+    let (br, bi): ([f32; W], [f32; W]) = (hi_re.try_into().unwrap(), hi_im.try_into().unwrap());
+    let (wr, wi): ([f32; W], [f32; W]) = (w_re.try_into().unwrap(), w_im.try_into().unwrap());
+    let mut out = [[0.0f32; W]; 4];
+    for j in 0..W {
+        let tr = br[j] * wr[j] - bi[j] * wi[j];
+        let ti = br[j] * wi[j] + bi[j] * wr[j];
+        out[0][j] = ar[j] + tr;
+        out[1][j] = ai[j] + ti;
+        out[2][j] = ar[j] - tr;
+        out[3][j] = ai[j] - ti;
+    }
+    lo_re.copy_from_slice(&out[0]);
+    lo_im.copy_from_slice(&out[1]);
+    hi_re.copy_from_slice(&out[2]);
+    hi_im.copy_from_slice(&out[3]);
 }
 
-/// In-place radix-2 complex FFT (forward, `exp(-2πi·nk/N)`), power-of-two sizes.
+/// Radix-2 complex FFT (forward, `exp(-2πi·nk/N)`) for power-of-two sizes ≥ 16, on
+/// separate real / imaginary arrays.
 struct Fft {
     n: usize,
-    /// Bit reversal permutation.
-    rev: Vec<u16>,
-    /// Twiddles for every stage, concatenated: stage with half-length `h` stores `h`
-    /// factors `exp(-πi·j/h)`.
-    tw: Vec<Cpx>,
+    /// Bit reversal of `b` over `log2(n) - 2` bits, for b < n/4.
+    rev4: Vec<u16>,
+    /// Twiddles `exp(-πi·j/h)`, j < h, for the stages h = 4, 8, ... n/2, concatenated.
+    tw_re: Vec<f32>,
+    tw_im: Vec<f32>,
+    /// Use the portable stages even where a SIMD version exists (tests).
+    portable: bool,
 }
 
 impl Fft {
     fn new(n: usize) -> Fft {
-        debug_assert!(n.is_power_of_two() && n >= 4);
-        let bits = n.trailing_zeros();
-        let rev = (0..n).map(|i| ((i as u32).reverse_bits() >> (32 - bits)) as u16).collect();
-        let mut tw = Vec::with_capacity(n);
+        assert!(n.is_power_of_two() && n >= 16);
+        let bits = n.trailing_zeros() - 2;
+        let rev4 = (0..n / 4).map(|i| ((i as u32).reverse_bits() >> (32 - bits)) as u16).collect();
+        let (mut tw_re, mut tw_im) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut h = 4;
         while h < n {
             for j in 0..h {
                 let a = -PI * j as f64 / h as f64;
-                tw.push(Cpx { re: a.cos() as f32, im: a.sin() as f32 });
+                tw_re.push(a.cos() as f32);
+                tw_im.push(a.sin() as f32);
             }
             h *= 2;
         }
-        Fft { n, rev, tw }
+        Fft { n, rev4, tw_re, tw_im, portable: false }
     }
 
-    /// `a` must already be in bit-reversed order.
-    fn process(&self, a: &mut [Cpx]) {
+    /// Transform `(in_re, in_im)` (natural order) into `(re, im)`.
+    fn process(&self, in_re: &[f32], in_im: &[f32], re: &mut [f32], im: &mut [f32]) {
         let n = self.n;
-        let a = &mut a[..n];
-        // Stages 1 and 2 merged (radix-4 butterfly without multiplications).
-        for q in a.chunks_exact_mut(4) {
-            let (a0, a1, a2, a3) = (q[0], q[1], q[2], q[3]);
-            let s0 = Cpx { re: a0.re + a1.re, im: a0.im + a1.im };
-            let d0 = Cpx { re: a0.re - a1.re, im: a0.im - a1.im };
-            let s1 = Cpx { re: a2.re + a3.re, im: a2.im + a3.im };
-            let d1 = Cpx { re: a2.re - a3.re, im: a2.im - a3.im };
-            // second stage twiddles: 1 and -i
-            q[0] = Cpx { re: s0.re + s1.re, im: s0.im + s1.im };
-            q[2] = Cpx { re: s0.re - s1.re, im: s0.im - s1.im };
-            // d1 * (-i) = (d1.im, -d1.re)
-            q[1] = Cpx { re: d0.re + d1.im, im: d0.im - d1.re };
-            q[3] = Cpx { re: d0.re - d1.im, im: d0.im + d1.re };
+        let q = n / 4;
+        let (re, im) = (&mut re[..n], &mut im[..n]);
+        // Bit reversal merged with the first two stages (a radix-4 butterfly without
+        // multiplications): the block at 4b takes x[r], x[r + n/2], x[r + n/4], x[r + 3n/4].
+        let (r0, rest) = in_re[..n].split_at(q);
+        let (r1, rest) = rest.split_at(q);
+        let (r2, r3) = rest.split_at(q);
+        let (i0, rest) = in_im[..n].split_at(q);
+        let (i1, rest) = rest.split_at(q);
+        let (i2, i3) = rest.split_at(q);
+        for ((o_re, o_im), &r) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)).zip(&self.rev4) {
+            let r = r as usize & (q - 1);
+            let (s0r, s0i) = (r0[r] + r2[r], i0[r] + i2[r]);
+            let (d0r, d0i) = (r0[r] - r2[r], i0[r] - i2[r]);
+            let (s1r, s1i) = (r1[r] + r3[r], i1[r] + i3[r]);
+            let (d1r, d1i) = (r1[r] - r3[r], i1[r] - i3[r]);
+            // second stage twiddles: 1 and -i;  d1 * (-i) = (d1.im, -d1.re)
+            o_re.copy_from_slice(&[s0r + s1r, d0r + d1i, s0r - s1r, d0r - d1i]);
+            o_im.copy_from_slice(&[s0i + s1i, d0i - d1r, s0i - s1i, d0i + d1r]);
         }
-        let mut h = 4;
-        let mut tw_off = 0;
+        if cfg!(target_arch = "aarch64") && !self.portable {
+            self.stages_simd(re, im);
+        } else {
+            self.stages_portable(re, im);
+        }
+    }
+
+    /// The stages h = 4 .. n/2, one at a time.
+    fn stages_portable(&self, re: &mut [f32], im: &mut [f32]) {
+        let n = self.n;
+        // h = 4: one vector per block
+        let (w_re, w_im) = (&self.tw_re[..4], &self.tw_im[..4]);
+        for (b_re, b_im) in re.chunks_exact_mut(8).zip(im.chunks_exact_mut(8)) {
+            let (lo_re, hi_re) = b_re.split_at_mut(4);
+            let (lo_im, hi_im) = b_im.split_at_mut(4);
+            butterflies::<4>(lo_re, lo_im, hi_re, hi_im, w_re, w_im);
+        }
+        let mut h = 8;
+        let mut off = 4;
         while h < n {
-            let tw = &self.tw[tw_off..tw_off + h];
-            for blk in a.chunks_exact_mut(2 * h) {
-                let (lo, hi) = blk.split_at_mut(h);
-                for ((x, y), w) in lo.iter_mut().zip(hi.iter_mut()).zip(tw.iter()) {
-                    let tr = y.re * w.re - y.im * w.im;
-                    let ti = y.re * w.im + y.im * w.re;
-                    y.re = x.re - tr;
-                    y.im = x.im - ti;
-                    x.re += tr;
-                    x.im += ti;
+            let (w_re, w_im) = (&self.tw_re[off..off + h], &self.tw_im[off..off + h]);
+            for (b_re, b_im) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
+                let (lo_re, hi_re) = b_re.split_at_mut(h);
+                let (lo_im, hi_im) = b_im.split_at_mut(h);
+                let lo = lo_re.chunks_exact_mut(8).zip(lo_im.chunks_exact_mut(8));
+                let hi = hi_re.chunks_exact_mut(8).zip(hi_im.chunks_exact_mut(8));
+                let w = w_re.chunks_exact(8).zip(w_im.chunks_exact(8));
+                for (((lr, li), (hr, hi)), (wr, wi)) in lo.zip(hi).zip(w) {
+                    butterflies::<8>(lr, li, hr, hi, wr, wi);
                 }
             }
-            tw_off += h;
+            off += h;
             h *= 2;
         }
+    }
+
+    /// The stages h = 4 .. n/2 with NEON, two stages per pass over the data.
+    #[cfg(target_arch = "aarch64")]
+    fn stages_simd(&self, re: &mut [f32], im: &mut [f32]) {
+        let n = self.n;
+        let mut h = 4;
+        let mut off = 0;
+        while 2 * h < n {
+            // stage h uses tw[off..off + h], stage 2h the first half of tw[off + h..off + 3h]
+            let w1 = (&self.tw_re[off..off + h], &self.tw_im[off..off + h]);
+            let w2 = (&self.tw_re[off + h..off + 2 * h], &self.tw_im[off + h..off + 2 * h]);
+            neon::radix4(re, im, h, w1, w2);
+            off += 3 * h;
+            h *= 4;
+        }
+        if h < n {
+            neon::radix2(re, im, h, (&self.tw_re[off..off + h], &self.tw_im[off..off + h]));
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    fn stages_simd(&self, re: &mut [f32], im: &mut [f32]) {
+        self.stages_portable(re, im);
+    }
+}
+
+/// NEON butterflies. NEON is part of the AArch64 baseline, so no run-time detection.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::*;
+
+    /// `(a + b·w, a - b·w)` on four complex values.
+    #[inline(always)]
+    unsafe fn butterfly(
+        (ar, ai): (float32x4_t, float32x4_t),
+        (br, bi): (float32x4_t, float32x4_t),
+        (wr, wi): (float32x4_t, float32x4_t),
+    ) -> ((float32x4_t, float32x4_t), (float32x4_t, float32x4_t)) {
+        let tr = vfmsq_f32(vmulq_f32(br, wr), bi, wi);
+        let ti = vfmaq_f32(vmulq_f32(br, wi), bi, wr);
+        ((vaddq_f32(ar, tr), vaddq_f32(ai, ti)), (vsubq_f32(ar, tr), vsubq_f32(ai, ti)))
+    }
+
+    /// One FFT stage with half-length `h` (a multiple of 4) on blocks of `2h`.
+    pub fn radix2(re: &mut [f32], im: &mut [f32], h: usize, w: (&[f32], &[f32])) {
+        let n = re.len();
+        assert!(h >= 4 && h % 4 == 0 && im.len() == n && n % (2 * h) == 0 && w.0.len() == h && w.1.len() == h);
+        // SAFETY: `block + j + h + 3 < n` for every access into `re` / `im` (both `n`
+        // long) and `j + 3 < h` for the twiddles, by the assertion above.
+        unsafe {
+            let (re, im) = (re.as_mut_ptr(), im.as_mut_ptr());
+            for block in (0..n).step_by(2 * h) {
+                for j in (0..h).step_by(4) {
+                    let (p, q) = (block + j, block + j + h);
+                    let a = (vld1q_f32(re.add(p)), vld1q_f32(im.add(p)));
+                    let b = (vld1q_f32(re.add(q)), vld1q_f32(im.add(q)));
+                    let w = (vld1q_f32(w.0.as_ptr().add(j)), vld1q_f32(w.1.as_ptr().add(j)));
+                    let (x, y) = butterfly(a, b, w);
+                    vst1q_f32(re.add(p), x.0);
+                    vst1q_f32(im.add(p), x.1);
+                    vst1q_f32(re.add(q), y.0);
+                    vst1q_f32(im.add(q), y.1);
+                }
+            }
+        }
+    }
+
+    /// The stages with half-lengths `h` and `2h` in one pass over blocks of `4h`.
+    /// `w1[j] = exp(-πi·j/h)` and `w2[j] = exp(-πi·j/2h)` for j < h.
+    pub fn radix4(re: &mut [f32], im: &mut [f32], h: usize, w1: (&[f32], &[f32]), w2: (&[f32], &[f32])) {
+        let n = re.len();
+        assert!(h >= 4 && h % 4 == 0 && im.len() == n && n % (4 * h) == 0);
+        assert!(w1.0.len() == h && w1.1.len() == h && w2.0.len() == h && w2.1.len() == h);
+        // SAFETY: `block + j + 3h + 3 < n` for every access into `re` / `im` (both `n`
+        // long) and `j + 3 < h` for the twiddles, by the assertions above.
+        unsafe {
+            let (re, im) = (re.as_mut_ptr(), im.as_mut_ptr());
+            for block in (0..n).step_by(4 * h) {
+                for j in (0..h).step_by(4) {
+                    let p = [block + j, block + j + h, block + j + 2 * h, block + j + 3 * h];
+                    let a = (vld1q_f32(re.add(p[0])), vld1q_f32(im.add(p[0])));
+                    let b = (vld1q_f32(re.add(p[1])), vld1q_f32(im.add(p[1])));
+                    let c = (vld1q_f32(re.add(p[2])), vld1q_f32(im.add(p[2])));
+                    let d = (vld1q_f32(re.add(p[3])), vld1q_f32(im.add(p[3])));
+                    let w1 = (vld1q_f32(w1.0.as_ptr().add(j)), vld1q_f32(w1.1.as_ptr().add(j)));
+                    let w2 = (vld1q_f32(w2.0.as_ptr().add(j)), vld1q_f32(w2.1.as_ptr().add(j)));
+                    // stage h
+                    let (a, b) = butterfly(a, b, w1);
+                    let (c, d) = butterfly(c, d, w1);
+                    // stage 2h: (a, c) with w2, (b, d) with w2[j + h] = -i·w2[j]
+                    let (a, c) = butterfly(a, c, w2);
+                    let (b, d) = butterfly(b, d, (w2.1, vnegq_f32(w2.0)));
+                    vst1q_f32(re.add(p[0]), a.0);
+                    vst1q_f32(im.add(p[0]), a.1);
+                    vst1q_f32(re.add(p[1]), b.0);
+                    vst1q_f32(im.add(p[1]), b.1);
+                    vst1q_f32(re.add(p[2]), c.0);
+                    vst1q_f32(im.add(p[2]), c.1);
+                    vst1q_f32(re.add(p[3]), d.0);
+                    vst1q_f32(im.add(p[3]), d.1);
+                }
+            }
+        }
+    }
+}
+
+/// The pre- and post-twiddle of the DCT-IV with NEON.
+#[cfg(target_arch = "aarch64")]
+mod twiddle_simd {
+    use core::arch::aarch64::*;
+
+    #[inline(always)]
+    unsafe fn reversed(v: float32x4_t) -> float32x4_t {
+        let r = vrev64q_f32(v);
+        vcombine_f32(vget_high_f32(r), vget_low_f32(r))
+    }
+
+    /// `x[n] = scale · (u[2n] + i·u[m-1-2n]) · w[n]` for n < m/2.
+    pub fn pre(u: &[f32], scale: f32, w: (&[f32], &[f32]), x: (&mut [f32], &mut [f32])) {
+        let m = u.len();
+        let q = m / 2;
+        assert!(m % 16 == 0 && w.0.len() == q && w.1.len() == q && x.0.len() == q && x.1.len() == q);
+        // SAFETY: n + 3 < q indexes the q long slices; u is read at 2n..2n + 8 and at
+        // m - 8 - 2n..m - 2n, both inside 0..m because 2n + 8 <= m.
+        unsafe {
+            let k = vdupq_n_f32(scale);
+            for n in (0..q).step_by(4) {
+                let a = vmulq_f32(vld2q_f32(u.as_ptr().add(2 * n)).0, k);
+                let b = vmulq_f32(reversed(vld2q_f32(u.as_ptr().add(m - 8 - 2 * n)).1), k);
+                let (wr, wi) = (vld1q_f32(w.0.as_ptr().add(n)), vld1q_f32(w.1.as_ptr().add(n)));
+                vst1q_f32(x.0.as_mut_ptr().add(n), vfmsq_f32(vmulq_f32(a, wr), b, wi));
+                vst1q_f32(x.1.as_mut_ptr().add(n), vfmaq_f32(vmulq_f32(a, wi), b, wr));
+            }
+        }
+    }
+
+    /// With `t = x[k] · w[k]`: `out[2k] = Re t`, `out[m-1-2k] = -Im t` for k < m/2.
+    pub fn post(x: (&[f32], &[f32]), w: (&[f32], &[f32]), out: &mut [f32]) {
+        let m = out.len();
+        let q = m / 2;
+        assert!(m % 16 == 0 && w.0.len() == q && w.1.len() == q && x.0.len() == q && x.1.len() == q);
+        // SAFETY: k + 3 < q and j + 3 < q index the q long slices; out is written at
+        // 2k..2k + 8, inside 0..m.
+        unsafe {
+            for k in (0..q).step_by(4) {
+                // even outputs 2k.. come from x[k..], the odd ones in between from
+                // x[q-1-k], x[q-2-k], ...
+                let j = q - 4 - k;
+                let (ar, ai) = (vld1q_f32(x.0.as_ptr().add(k)), vld1q_f32(x.1.as_ptr().add(k)));
+                let (wr, wi) = (vld1q_f32(w.0.as_ptr().add(k)), vld1q_f32(w.1.as_ptr().add(k)));
+                let even = vfmsq_f32(vmulq_f32(ar, wr), ai, wi);
+                let (br, bi) = (vld1q_f32(x.0.as_ptr().add(j)), vld1q_f32(x.1.as_ptr().add(j)));
+                let (vr, vi) = (vld1q_f32(w.0.as_ptr().add(j)), vld1q_f32(w.1.as_ptr().add(j)));
+                let odd = reversed(vnegq_f32(vfmaq_f32(vmulq_f32(br, vi), bi, vr)));
+                vst2q_f32(out.as_mut_ptr().add(2 * k), float32x4x2_t(even, odd));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+mod twiddle_simd {
+    pub fn pre(_: &[f32], _: f32, _: (&[f32], &[f32]), _: (&mut [f32], &mut [f32])) {
+        unreachable!()
+    }
+    pub fn post(_: (&[f32], &[f32]), _: (&[f32], &[f32]), _: &mut [f32]) {
+        unreachable!()
     }
 }
 
@@ -85,49 +305,75 @@ pub struct Mdct {
     m: usize,
     fft: Fft,
     /// `exp(-iπ·n/m)`, n < m/2
-    pre: Vec<Cpx>,
+    pre_re: Vec<f32>,
+    pre_im: Vec<f32>,
     /// `exp(-iπ·(4k+1)/(4m))`, k < m/2
-    post: Vec<Cpx>,
-    buf: Vec<Cpx>,
+    post_re: Vec<f32>,
+    post_im: Vec<f32>,
+    /// Scratch: FFT input and output (real, imaginary), `m/2` each.
+    work: [Vec<f32>; 4],
     fold: Vec<f32>,
+    spec: Vec<f32>,
 }
 
 impl Mdct {
     pub fn new(m: usize) -> Mdct {
         let q = m / 2;
-        let pre = (0..q)
-            .map(|n| {
-                let a = -PI * n as f64 / m as f64;
-                Cpx { re: a.cos() as f32, im: a.sin() as f32 }
-            })
-            .collect();
-        let post = (0..q)
-            .map(|k| {
-                let a = -PI * (4 * k + 1) as f64 / (4 * m) as f64;
-                Cpx { re: a.cos() as f32, im: a.sin() as f32 }
-            })
-            .collect();
-        Mdct { m, fft: Fft::new(q), pre, post, buf: vec![Cpx::default(); q], fold: vec![0.0; m] }
+        let angles = |f: &dyn Fn(usize) -> f64| -> (Vec<f32>, Vec<f32>) {
+            ((0..q).map(|n| f(n).cos() as f32).collect(), (0..q).map(|n| f(n).sin() as f32).collect())
+        };
+        let (pre_re, pre_im) = angles(&|n| -PI * n as f64 / m as f64);
+        let (post_re, post_im) = angles(&|k| -PI * (4 * k + 1) as f64 / (4 * m) as f64);
+        Mdct {
+            m,
+            fft: Fft::new(q),
+            pre_re,
+            pre_im,
+            post_re,
+            post_im,
+            work: std::array::from_fn(|_| vec![0.0; q]),
+            fold: vec![0.0; m],
+            spec: vec![0.0; m],
+        }
     }
 
-    /// DCT-IV of `self.fold` scaled by `scale`, written to `out[..m]`.
-    fn dct4(&mut self, out: &mut [f32], scale: f32) {
+    /// DCT-IV of `u[..m]` scaled by `scale`, written to `out[..m]`.
+    fn dct4(&mut self, u: &[f32], out: &mut [f32], scale: f32) {
         let m = self.m;
-        let q = m / 2;
-        let u = &self.fold[..m];
-        for n in 0..q {
-            let re = u[2 * n] * scale;
-            let im = u[m - 1 - 2 * n] * scale;
-            let w = self.pre[n];
-            self.buf[self.fft.rev[n] as usize] = Cpx { re: re * w.re - im * w.im, im: re * w.im + im * w.re };
+        let (u, out) = (&u[..m], &mut out[..m]);
+        let [in_re, in_im, re, im] = &mut self.work;
+        let simd = cfg!(target_arch = "aarch64") && !self.fft.portable;
+        // x[n] = (u[2n] + i·u[m-1-2n]) · pre[n]
+        if simd {
+            twiddle_simd::pre(u, scale, (&self.pre_re, &self.pre_im), (in_re, in_im));
+        } else {
+            let even = u.chunks_exact(2).map(|c| c[0]);
+            let odd = u.chunks_exact(2).rev().map(|c| c[1]);
+            let pre = self.pre_re.iter().zip(&self.pre_im);
+            for ((((x_re, x_im), a), b), (&w_re, &w_im)) in
+                in_re.iter_mut().zip(in_im.iter_mut()).zip(even).zip(odd).zip(pre)
+            {
+                let (a, b) = (a * scale, b * scale);
+                *x_re = a * w_re - b * w_im;
+                *x_im = a * w_im + b * w_re;
+            }
         }
-        self.fft.process(&mut self.buf);
-        let out = &mut out[..m];
-        for k in 0..q {
-            let t = self.buf[k];
-            let w = self.post[k];
-            out[2 * k] = t.re * w.re - t.im * w.im;
-            out[m - 1 - 2 * k] = -(t.re * w.im + t.im * w.re);
+        self.fft.process(in_re, in_im, re, im);
+        // t = X[k] · post[k];  out[2k] = Re t,  out[m-1-2k] = -Im t
+        if simd {
+            twiddle_simd::post((re, im), (&self.post_re, &self.post_im), out);
+        } else {
+            let post = self.post_re.iter().zip(&self.post_im);
+            for (((y_re, y_im), (&t_re, &t_im)), (&w_re, &w_im)) in
+                in_re.iter_mut().zip(in_im.iter_mut()).zip(re.iter().zip(im.iter())).zip(post)
+            {
+                *y_re = t_re * w_re - t_im * w_im;
+                *y_im = -(t_re * w_im + t_im * w_re);
+            }
+            for ((o, &a), &b) in out.chunks_exact_mut(2).zip(in_re.iter()).zip(in_im.iter().rev()) {
+                o[0] = a;
+                o[1] = b;
+            }
         }
     }
 
@@ -136,28 +382,45 @@ impl Mdct {
         let m = self.m;
         let h = m / 2;
         let z = &z[..2 * m];
+        let mut fold = std::mem::take(&mut self.fold);
         for n in 0..h {
-            self.fold[n] = -z[3 * h - 1 - n] - z[3 * h + n];
-            self.fold[h + n] = z[n] - z[m - 1 - n];
+            fold[n] = -z[3 * h - 1 - n] - z[3 * h + n];
+            fold[h + n] = z[n] - z[m - 1 - n];
         }
-        self.dct4(out, 2.0);
+        self.dct4(&fold, out, 2.0);
+        self.fold = fold;
+    }
+
+    /// Inverse MDCT of `x[..m]` scaled by `gain` into `out[..2m]` (time aliased, not
+    /// yet windowed).
+    pub fn inverse_scaled(&mut self, x: &[f32], out: &mut [f32], gain: f32) {
+        let m = self.m;
+        let h = m / 2;
+        let mut y = std::mem::take(&mut self.spec);
+        self.dct4(x, &mut y, gain / m as f32);
+        let out = &mut out[..2 * m];
+        let (y_lo, y_hi) = y.split_at(h);
+        let (o0, rest) = out.split_at_mut(h);
+        let (o1, rest) = rest.split_at_mut(h);
+        let (o2, o3) = rest.split_at_mut(h);
+        // out[n] = y[h+n],  out[h+n] = -y[m-1-n],  out[m+n] = -y[h-1-n],  out[m+h+n] = -y[n]
+        o0.copy_from_slice(y_hi);
+        for (o, &v) in o1.iter_mut().zip(y_hi.iter().rev()) {
+            *o = -v;
+        }
+        for (o, &v) in o2.iter_mut().zip(y_lo.iter().rev()) {
+            *o = -v;
+        }
+        for (o, &v) in o3.iter_mut().zip(y_lo.iter()) {
+            *o = -v;
+        }
+        self.spec = y;
     }
 
     /// Inverse MDCT of `x[..m]` into `out[..2m]` (time aliased, not yet windowed).
-    /// `tmp` is scratch space of at least `m` samples.
-    pub fn inverse(&mut self, x: &[f32], out: &mut [f32], tmp: &mut [f32]) {
-        let m = self.m;
-        let h = m / 2;
-        self.fold[..m].copy_from_slice(&x[..m]);
-        let y = &mut tmp[..m];
-        self.dct4(y, 1.0 / m as f32);
-        let out = &mut out[..2 * m];
-        for n in 0..h {
-            out[n] = y[h + n];
-            out[h + n] = -y[m - 1 - n];
-            out[m + n] = -y[h - 1 - n];
-            out[m + h + n] = -y[n];
-        }
+    #[cfg(test)]
+    pub fn inverse(&mut self, x: &[f32], out: &mut [f32]) {
+        self.inverse_scaled(x, out, 1.0);
     }
 }
 
@@ -231,6 +494,47 @@ mod tests {
     }
 
     #[test]
+    fn fft_matches_definition_in_both_implementations() {
+        for &n in &[16usize, 32, 64, 128, 512] {
+            let (x_re, x_im) = (noise(n, 21), noise(n, 22));
+            let direct: Vec<(f64, f64)> = (0..n)
+                .map(|k| {
+                    (0..n).fold((0.0, 0.0), |acc, i| {
+                        let a = -2.0 * PI * (i * k % n) as f64 / n as f64;
+                        let (re, im) = (x_re[i] as f64, x_im[i] as f64);
+                        (acc.0 + re * a.cos() - im * a.sin(), acc.1 + re * a.sin() + im * a.cos())
+                    })
+                })
+                .collect();
+            for portable in [false, true] {
+                let mut fft = Fft::new(n);
+                fft.portable = portable;
+                let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
+                fft.process(&x_re, &x_im, &mut re, &mut im);
+                for k in 0..n {
+                    let err = (re[k] as f64 - direct[k].0).abs().max((im[k] as f64 - direct[k].1).abs());
+                    assert!(err < 1e-4 * (n as f64).sqrt(), "n={n} portable={portable} k={k} err={err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_and_portable_transforms_agree() {
+        for &m in &[128usize, 1024] {
+            let x = noise(m, 9);
+            let mut out = [vec![0.0f32; 2 * m], vec![0.0f32; 2 * m]];
+            for (portable, out) in out.iter_mut().enumerate() {
+                let mut mdct = Mdct::new(m);
+                mdct.fft.portable = portable == 1;
+                mdct.inverse(&x, out);
+            }
+            let err = out[0].iter().zip(&out[1]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+            assert!(err < 2e-6, "m={m} err={err}");
+        }
+    }
+
+    #[test]
     fn forward_matches_definition() {
         for &m in &[128usize, 1024] {
             let z = noise(2 * m, 7);
@@ -251,8 +555,7 @@ mod tests {
             let x = noise(m, 3);
             let mut mdct = Mdct::new(m);
             let mut out = vec![0.0; 2 * m];
-            let mut tmp = vec![0.0; m];
-            mdct.inverse(&x, &mut out, &mut tmp);
+            mdct.inverse(&x, &mut out);
             let xr: Vec<f64> = x.iter().map(|&v| v as f64).collect();
             let r = direct_imdct(&xr, m);
             let err = out.iter().zip(&r).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
@@ -275,7 +578,6 @@ mod tests {
             let x = noise(4 * m, 11);
             let mut mdct = Mdct::new(m);
             let mut prev = vec![0.0f32; m];
-            let mut tmp = vec![0.0; m];
             let mut recon = Vec::new();
             for b in 0..3 {
                 let mut z = vec![0.0f32; 2 * m];
@@ -286,7 +588,7 @@ mod tests {
                 let mut c = vec![0.0; m];
                 mdct.forward(&z, &mut c);
                 let mut y = vec![0.0; 2 * m];
-                mdct.inverse(&c, &mut y, &mut tmp);
+                mdct.inverse(&c, &mut y);
                 for n in 0..m {
                     recon.push(prev[n] + y[n] * win[n]);
                     prev[n] = y[m + n] * win[m - 1 - n];
@@ -296,6 +598,41 @@ mod tests {
             for n in m..3 * m {
                 assert!((recon[n] - x[n]).abs() < 1e-4, "n={n} {} {}", recon[n], x[n]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    /// `cargo test --release -p fffmpeg-aac mdct_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mdct_speed() {
+        for m in [1024usize, 128] {
+            let mut mdct = Mdct::new(m);
+            let x: Vec<f32> = (0..m).map(|i| ((i * 7919) % 1000) as f32 - 500.0).collect();
+            let mut out = vec![0.0; 2 * m];
+            let rounds = 200_000 * 128 / m;
+            let t = std::time::Instant::now();
+            let mut acc = 0.0f32;
+            for _ in 0..rounds {
+                mdct.inverse_scaled(std::hint::black_box(&x), &mut out, 1.0);
+                acc += out[5];
+            }
+            let ns = t.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+            println!("imdct {m}: {ns:.0} ns ({acc})");
+            let fft = Fft::new(m / 2);
+            let (ir, ii) = (x[..m / 2].to_vec(), x[m / 2..].to_vec());
+            let (mut re, mut im) = (vec![0.0; m / 2], vec![0.0; m / 2]);
+            let t = std::time::Instant::now();
+            for _ in 0..rounds {
+                fft.process(std::hint::black_box(&ir), &ii, &mut re, &mut im);
+                acc += re[5];
+            }
+            let ns = t.elapsed().as_secs_f64() * 1e9 / rounds as f64;
+            println!("fft {}: {ns:.0} ns ({acc})", m / 2);
         }
     }
 }

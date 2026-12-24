@@ -34,6 +34,19 @@ impl Decoder for RawDecoder {
         self.queue.push_back(Frame::Video(f));
         Ok(())
     }
+    fn send_packet_owned(&mut self, mut packet: Packet) -> Result<()> {
+        let (pts, time_base, duration) = (packet.pts.or(packet.dts), packet.time_base, packet.duration);
+        let data = std::mem::take(&mut packet.data);
+        let mut f = VideoFrame::from_packed_vec(self.fmt, self.params.width, self.params.height, data)?;
+        f.pts = pts;
+        f.time_base = time_base;
+        f.duration = duration;
+        f.key = true;
+        f.color = self.params.color;
+        f.sar = self.params.sar;
+        self.queue.push_back(Frame::Video(f));
+        Ok(())
+    }
     fn receive_frame(&mut self) -> Result<Frame> {
         match self.queue.pop_front() {
             Some(f) => Ok(f),
@@ -85,6 +98,25 @@ impl Encoder for RawEncoder {
         let dur = if f.duration > 0 { rescale(f.duration, f.time_base, self.time_base).max(1) } else { 1 };
         self.next_pts = pts + dur;
         let mut p = Packet::new(0, f.to_packed_bytes());
+        p.pts = Some(pts);
+        p.dts = Some(pts);
+        p.duration = dur;
+        p.time_base = self.time_base;
+        p.key = true;
+        self.queue.push_back(p);
+        Ok(())
+    }
+    fn send_frame_owned(&mut self, frame: Frame) -> Result<()> {
+        let Frame::Video(f) = frame else {
+            return Err(Error::invalid("rawvideo encoder: expected video"));
+        };
+        if Some(f.format) != self.params.pix_fmt || f.width != self.params.width || f.height != self.params.height {
+            return Err(Error::invalid("rawvideo encoder: frame does not match the configured format"));
+        }
+        let pts = f.pts.map(|p| rescale(p, f.time_base, self.time_base)).unwrap_or(self.next_pts);
+        let dur = if f.duration > 0 { rescale(f.duration, f.time_base, self.time_base).max(1) } else { 1 };
+        self.next_pts = pts + dur;
+        let mut p = Packet::new(0, f.into_packed_bytes());
         p.pts = Some(pts);
         p.dts = Some(pts);
         p.duration = dur;
@@ -193,8 +225,7 @@ impl Demuxer for RawDemuxer {
     }
     fn read_packet(&mut self) -> Result<Packet> {
         let pos = self.input.tell();
-        let mut data = vec![0u8; self.frame_size];
-        self.input.read_exact(&mut data)?;
+        let data = self.input.read_vec(self.frame_size)?;
         let mut p = Packet::new(0, data);
         p.pts = Some(self.n);
         p.dts = Some(self.n);

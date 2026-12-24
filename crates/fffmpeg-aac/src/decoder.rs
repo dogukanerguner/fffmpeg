@@ -6,12 +6,22 @@
 //! Packets are raw AAC frames (AudioSpecificConfig in `extradata`) or ADTS frames.
 //! HE-AAC (SBR / PS), Main, SSR, LTP and 960-sample framing are reported as
 //! `Unsupported`.
+//!
+//! [`AacDecoder`] is the sequential decoder. [`make_decoder`] wraps it in
+//! [`fffmpeg_audio::chunkdec`], which decodes chunks of the stream on several cores:
+//! the only state an AAC-LC frame inherits is the overlap-add tail (and window shape)
+//! of the frame before it, so a decoder primed with one frame continues bit-exactly.
+//! The one thing that runs through the whole stream is the noise substitution
+//! generator; how far a frame advances it is known after parsing, so the bitstream pass
+//! ([`ParsedPacket`]) is separate from the synthesis and the generator state at the
+//! start of every chunk is computed by skipping ahead.
 
 use crate::adts::parse_adts;
+use crate::bits::BitReader;
 use crate::mdct::{kbd_window, sine_window, Mdct};
 use crate::tables::{SWB_LONG, SWB_SHORT};
 use crate::vlc::{decode_tables, DecodeTables};
-use fffmpeg_core::bits::BitReader;
+use fffmpeg_audio::chunkdec::{self, ChunkConfig, ChunkedDecoder, Decoded, Kernel, Stage};
 use fffmpeg_core::h26x::AAC_SAMPLE_RATES;
 use fffmpeg_core::{
     rescale, AudioData, AudioFrame, CodecParameters, Decoder, Error, Frame, Options, Packet, Rational, Result,
@@ -102,42 +112,29 @@ struct Pulse {
     amp: [u8; 4],
 }
 
-/// Decoding state of one audio channel.
-struct Channel {
+/// Bitstream contents of one individual_channel_stream.
+struct IcsData {
     info: IcsInfo,
     /// Codebook per band, index `g * 16 + sfb` (short) or `sfb` (long).
     cb: [u8; 128],
     /// Scalefactor, intensity position or noise energy per band.
     sf: [i16; 128],
-    /// Noise generator state at the start of each noise band.
-    noise_seed: [u32; 128],
+    /// Quantised spectrum (pulses applied).
     quant: Vec<i32>,
-    coef: Vec<f32>,
     pulse: Pulse,
     tns: Tns,
-    overlap: Vec<f32>,
-    prev_shape: u8,
-    out: Vec<f32>,
-    /// The channel was written by an element of the current frame.
-    touched: bool,
 }
 
-impl Channel {
-    fn new() -> Channel {
-        Channel {
+impl IcsData {
+    fn new() -> Box<IcsData> {
+        Box::new(IcsData {
             info: IcsInfo::default(),
             cb: [0; 128],
             sf: [0; 128],
-            noise_seed: [0; 128],
             quant: vec![0; FRAME],
-            coef: vec![0.0; FRAME],
             pulse: Pulse::default(),
             tns: Tns::default(),
-            overlap: vec![0.0; FRAME],
-            prev_shape: 0,
-            out: vec![0.0; FRAME],
-            touched: false,
-        }
+        })
     }
 
     #[inline]
@@ -148,6 +145,159 @@ impl Channel {
             sfb
         }
     }
+}
+
+/// Synthesis state of one audio channel.
+struct Channel {
+    /// Noise generator state at the start of each noise band.
+    noise_seed: [u32; 128],
+    coef: Vec<f32>,
+    overlap: Vec<f32>,
+    prev_shape: u8,
+    out: Vec<f32>,
+    /// The channel was written by an element of the current frame.
+    touched: bool,
+}
+
+impl Channel {
+    fn new() -> Channel {
+        Channel {
+            noise_seed: [0; 128],
+            coef: vec![0.0; FRAME],
+            overlap: vec![0.0; FRAME],
+            prev_shape: 0,
+            out: vec![0.0; FRAME],
+            touched: false,
+        }
+    }
+}
+
+/// A syntactic element that produces audio.
+enum Element {
+    /// SCE or LFE into channel `.0`.
+    Single(usize, Box<IcsData>),
+    Pair(Box<PairData>),
+}
+
+struct PairData {
+    /// Output channels; `None` for a pair the channel configuration has no room for
+    /// (it is decoded into scratch channels and dropped).
+    target: Option<(usize, usize)>,
+    common_window: bool,
+    ms_present: u32,
+    ms_used: [bool; 128],
+    a: Box<IcsData>,
+    b: Box<IcsData>,
+}
+
+/// One parsed raw_data_block.
+struct ParsedBlock {
+    /// Sample rate and channel configuration announced by an ADTS header.
+    adts: Option<(u32, u8)>,
+    /// The elements parsed before `error` (if any) struck.
+    elements: Vec<Element>,
+    /// A mono frame in a stream declared stereo: play it on both channels.
+    mono_to_stereo: bool,
+    error: Option<Error>,
+    /// Steps the noise generator takes while the block is synthesised.
+    noise_steps: u64,
+}
+
+/// The first decoding pass over one packet: everything read from the bitstream.
+#[derive(Default)]
+pub struct ParsedPacket {
+    blocks: Vec<ParsedBlock>,
+    /// The packet cannot be decoded beyond `blocks`.
+    error: Option<Error>,
+}
+
+/// Errors are not `Clone`; the decoder only raises these two kinds.
+fn same_error(e: &Error) -> Error {
+    match e {
+        Error::Unsupported(m) => Error::unsupported(m.clone()),
+        Error::InvalidData(m) => Error::invalid(m.clone()),
+        other => Error::invalid(other.to_string()),
+    }
+}
+
+const NOISE_SEED: u32 = 0x1f2e3d4c;
+
+/// The spectrum is in 16 bit sample units; the IMDCT scales the output to ±1.0 (a
+/// power of two, so exactly the samples a separate scaling pass would give).
+const OUTPUT_GAIN: f32 = 1.0 / 32768.0;
+
+#[inline]
+fn noise_next(state: u32) -> u32 {
+    state.wrapping_mul(1664525).wrapping_add(1013904223)
+}
+
+/// The noise generator state after `n` more steps.
+fn noise_skip(mut state: u32, mut n: u64) -> u32 {
+    let (mut mul, mut add) = (1664525u32, 1013904223u32);
+    while n > 0 {
+        if n & 1 == 1 {
+            state = state.wrapping_mul(mul).wrapping_add(add);
+        }
+        add = add.wrapping_mul(mul.wrapping_add(1));
+        mul = mul.wrapping_mul(mul);
+        n >>= 1;
+    }
+    state
+}
+
+#[cfg(test)]
+pub(crate) fn noise_skip_for_tests(state: u32, n: u64) -> u32 {
+    noise_skip(state, n)
+}
+
+/// Is band `bi` of the second channel of a pair filled with the first channel's noise?
+#[inline]
+fn noise_is_correlated(first: &IcsData, ms_present: u32, ms_used: &[bool; 128], bi: usize) -> bool {
+    ms_present != 0 && first.cb[bi] == NOISE_HCB && ms_used[bi]
+}
+
+/// Steps the noise generator takes for one channel. `partner` is the first channel of
+/// a common-window pair with its M/S flags when `d` is the second one.
+fn noise_steps(d: &IcsData, sr_idx: usize, partner: Option<(&IcsData, u32, &[bool; 128])>) -> u64 {
+    let info = d.info;
+    let swb: &[u16] = if info.seq == SEQ_SHORT { SWB_SHORT[sr_idx] } else { SWB_LONG[sr_idx] };
+    let mut steps = 0u64;
+    for g in 0..info.num_groups {
+        for sfb in 0..info.max_sfb {
+            let bi = d.band_index(g, sfb);
+            if d.cb[bi] == NOISE_HCB
+                && !partner.is_some_and(|(p, present, used)| noise_is_correlated(p, present, used, bi))
+            {
+                steps += info.group_len[g] as u64 * (swb[sfb + 1] - swb[sfb]) as u64;
+            }
+        }
+    }
+    steps
+}
+
+/// Read one sign bit for every non-zero magnitude in `mags` and store the signed
+/// values in `out`.
+#[inline(always)]
+fn apply_signs<const N: usize>(r: &mut BitReader, mags: &[i32; N], out: &mut [i32]) {
+    let count = mags.iter().map(|&m| (m != 0) as u32).sum::<u32>();
+    // the sign bits, first one in bit 31
+    let mut bits = ((r.peek(count) as u64) << (32 - count)) as u32;
+    r.consume(count);
+    for (o, &m) in out.iter_mut().zip(mags) {
+        let nz = (m != 0) as u32;
+        let neg = ((bits >> 31) & nz) as i32;
+        *o = (m ^ -neg) + neg;
+        bits <<= nz;
+    }
+}
+
+/// What the bitstream parser needs to know about the stream.
+#[derive(Clone, Copy)]
+struct ParseCtx {
+    sr_idx: usize,
+    tabs: &'static DecodeTables,
+    /// Size of the raw_data_block being decoded.
+    total_bits: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -355,12 +505,18 @@ pub struct AacDecoder {
     windows: [[Vec<f32>; 2]; 2],
     scratch: Vec<f32>,
     scratch2: Vec<f32>,
-    tmp: Vec<f32>,
     random: u32,
-    /// Size of the raw_data_block being decoded.
-    total_bits: usize,
+    /// What the last packet parsed to.
+    #[cfg(test)]
+    last: ParsedPacket,
     // output
     frames: VecDeque<Frame>,
+    stage: AacStage,
+    flushed: bool,
+}
+
+/// Timestamps and removal of the encoder delay (`CodecParameters::initial_padding`).
+struct AacStage {
     skip: usize,
     initial_padding: usize,
     base_pts: i64,
@@ -369,11 +525,16 @@ pub struct AacDecoder {
     anchored: bool,
     first_pts: Option<i64>,
     after_reset: bool,
-    flushed: bool,
 }
 
+/// One frame of priming restores the overlap-add state.
+const CHUNKS: ChunkConfig = ChunkConfig { max_warmup: 1, warmup: |context| context.len(), min_chunk: 8 };
+
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
-    Ok(Box::new(AacDecoder::new(params, opts)?))
+    let (params, opts) = (params.clone(), opts.clone());
+    let stage = AacStage::new(params.initial_padding as usize);
+    let threads = chunkdec::thread_budget(&opts);
+    Ok(Box::new(ChunkedDecoder::new(move || AacDecoder::new(&params, &opts), stage, CHUNKS, threads)?))
 }
 
 impl AacDecoder {
@@ -392,18 +553,11 @@ impl AacDecoder {
             windows: [[sine_window(1024), sine_window(128)], [kbd_window(1024, 4.0), kbd_window(128, 6.0)]],
             scratch: vec![0.0; 2 * FRAME],
             scratch2: vec![0.0; 2 * FRAME],
-            tmp: vec![0.0; FRAME],
-            random: 0x1f2e3d4c,
-            total_bits: 0,
+            random: NOISE_SEED,
+            #[cfg(test)]
+            last: ParsedPacket::default(),
             frames: VecDeque::new(),
-            skip: params.initial_padding as usize,
-            initial_padding: params.initial_padding as usize,
-            base_pts: 0,
-            since: 0,
-            tb: Rational::new(0, 1),
-            anchored: false,
-            first_pts: None,
-            after_reset: false,
+            stage: AacStage::new(params.initial_padding as usize),
             flushed: false,
         };
         if params.extradata.len() >= 2 {
@@ -436,11 +590,10 @@ impl AacDecoder {
         self.set_config(Config { sample_rate, sr_idx: sr_index_for(sample_rate), map });
         Ok(())
     }
+}
 
-    // ------------------------------------------------------------------ parsing
-
-    fn parse_ics_info(&self, r: &mut BitReader) -> Result<IcsInfo> {
-        let cfg = self.cfg.as_ref().unwrap();
+impl ParseCtx {
+    fn ics_info(&self, r: &mut BitReader) -> Result<IcsInfo> {
         r.read(1)?; // ics_reserved_bit
         let seq = r.read(2)? as u8;
         let shape = r.read(1)? as u8;
@@ -459,7 +612,7 @@ impl AacDecoder {
                     info.group_len[info.num_groups - 1] = 1;
                 }
             }
-            if info.max_sfb > SWB_SHORT[cfg.sr_idx].len() - 1 {
+            if info.max_sfb > SWB_SHORT[self.sr_idx].len() - 1 {
                 return Err(Error::invalid("aac: max_sfb exceeds the number of short bands"));
             }
         } else {
@@ -470,24 +623,23 @@ impl AacDecoder {
             if r.read(1)? != 0 {
                 return Err(Error::unsupported("aac: prediction is not part of AAC-LC"));
             }
-            if info.max_sfb > SWB_LONG[cfg.sr_idx].len() - 1 {
+            if info.max_sfb > SWB_LONG[self.sr_idx].len() - 1 {
                 return Err(Error::invalid("aac: max_sfb exceeds the number of long bands"));
             }
         }
         Ok(info)
     }
 
-    /// individual_channel_stream() into channel `c`. `shared` is the ics_info of a
+    /// individual_channel_stream() into `ch`. `shared` is the ics_info of a
     /// common-window pair.
-    fn parse_ics(&mut self, r: &mut BitReader, c: usize, shared: Option<IcsInfo>) -> Result<()> {
+    fn ics(&self, r: &mut BitReader, ch: &mut IcsData, shared: Option<IcsInfo>) -> Result<()> {
         let global_gain = r.read(8)? as i32;
         let info = match shared {
             Some(i) => i,
-            None => self.parse_ics_info(r)?,
+            None => self.ics_info(r)?,
         };
-        let sr_idx = self.cfg.as_ref().unwrap().sr_idx;
+        let sr_idx = self.sr_idx;
         let tabs = self.tabs;
-        let ch = &mut self.chans[c];
         ch.info = info;
         let short = info.seq == SEQ_SHORT;
         let swb: &[u16] = if short { SWB_SHORT[sr_idx] } else { SWB_LONG[sr_idx] };
@@ -630,8 +782,7 @@ impl AacDecoder {
             return Err(Error::unsupported("aac: gain control (SSR) is not supported"));
         }
 
-        // spectral_data
-        ch.quant.fill(0);
+        // spectral_data (`ch.quant` starts out zeroed)
         let mut w0 = 0usize;
         for g in 0..info.num_groups {
             let gl = info.group_len[g] as usize;
@@ -648,69 +799,52 @@ impl AacDecoder {
                     match cb {
                         1 | 2 => {
                             for q in out.chunks_exact_mut(4) {
-                                let s = book.decode(r) as i32;
-                                q[0] = s / 27 - 1;
-                                q[1] = (s / 9) % 3 - 1;
-                                q[2] = (s / 3) % 3 - 1;
-                                q[3] = s % 3 - 1;
+                                let s = book.decode(r) as usize;
+                                q.copy_from_slice(&tabs.quad_signed[s.min(80)]);
                             }
                         }
                         3 | 4 => {
                             for q in out.chunks_exact_mut(4) {
-                                let s = book.decode(r) as i32;
-                                let v = [s / 27, (s / 9) % 3, (s / 3) % 3, s % 3];
-                                for (d, &x) in q.iter_mut().zip(&v) {
-                                    if x != 0 {
-                                        *d = if r.peek(1) != 0 { -x } else { x };
-                                        r.skip(1);
-                                    } else {
-                                        *d = 0;
-                                    }
-                                }
+                                let s = book.decode(r) as usize;
+                                apply_signs(r, &tabs.quad_unsigned[s.min(80)], q);
                             }
                         }
                         5 | 6 => {
                             for q in out.chunks_exact_mut(2) {
+                                let s = book.decode(r) as usize;
+                                q.copy_from_slice(&tabs.pair_signed[s.min(80)]);
+                            }
+                        }
+                        7 | 8 => {
+                            for q in out.chunks_exact_mut(2) {
                                 let s = book.decode(r) as i32;
-                                q[0] = s / 9 - 4;
-                                q[1] = s % 9 - 4;
+                                apply_signs(r, &[s >> 3, s & 7], q);
+                            }
+                        }
+                        9 | 10 => {
+                            for q in out.chunks_exact_mut(2) {
+                                let s = book.decode(r) as i32;
+                                apply_signs(r, &[s / 13, s % 13], q);
                             }
                         }
                         _ => {
-                            let m = match cb {
-                                7 | 8 => 8,
-                                9 | 10 => 13,
-                                _ => 17,
-                            };
                             for q in out.chunks_exact_mut(2) {
                                 let s = book.decode(r) as i32;
-                                let mut v = [s / m, s % m];
-                                let mut neg = [false; 2];
-                                for i in 0..2 {
-                                    if v[i] != 0 {
-                                        neg[i] = r.peek(1) != 0;
-                                        r.skip(1);
-                                    }
-                                }
-                                if cb == ESC_HCB {
-                                    for x in v.iter_mut() {
-                                        if *x == 16 {
-                                            let mut n = 0u32;
-                                            while r.peek(1) != 0 {
-                                                r.skip(1);
-                                                n += 1;
-                                                if n > 8 {
-                                                    return Err(Error::invalid("aac: invalid escape sequence"));
-                                                }
-                                            }
-                                            r.skip(1);
-                                            *x = (1 << (n + 4)) + r.peek(n + 4) as i32;
-                                            r.skip(n as usize + 4);
+                                let v = [s / 17, s % 17];
+                                apply_signs(r, &v, q);
+                                for (x, &m) in q.iter_mut().zip(&v) {
+                                    if m == 16 {
+                                        // escape: N ones, a zero, then N + 4 bits
+                                        let n = (!(r.peek(9) << 23)).leading_zeros();
+                                        if n > 8 {
+                                            return Err(Error::invalid("aac: invalid escape sequence"));
                                         }
+                                        r.consume(n + 1);
+                                        let e = (1 << (n + 4)) + r.peek(n + 4) as i32;
+                                        r.consume(n + 4);
+                                        *x = if *x < 0 { -e } else { e };
                                     }
                                 }
-                                q[0] = if neg[0] { -v[0] } else { v[0] };
-                                q[1] = if neg[1] { -v[1] } else { v[1] };
                             }
                         }
                     }
@@ -742,331 +876,115 @@ impl AacDecoder {
         Ok(())
     }
 
-    /// Inverse quantisation and noise substitution of channel `c`. `partner` is the
-    /// first channel of the pair with its M/S flags when `c` is a second channel.
-    fn dequantise(&mut self, c: usize, partner: Option<(usize, &[bool; 128], u32)>) {
-        let sr_idx = self.cfg.as_ref().unwrap().sr_idx;
-        let dq = dequant();
-        // noise seeds of the partner channel for correlated noise
-        let mut partner_seed = [0u32; 128];
-        let mut partner_noise = [false; 128];
-        if let Some((p, ms_used, ms_present)) = partner {
-            let pch = &self.chans[p];
-            if ms_present != 0 {
-                for bi in 0..128 {
-                    partner_noise[bi] = pch.cb[bi] == NOISE_HCB && ms_used[bi];
-                    partner_seed[bi] = pch.noise_seed[bi];
-                }
-            }
-        }
-        let ch = &mut self.chans[c];
-        let info = ch.info;
-        let short = info.seq == SEQ_SHORT;
-        let swb: &[u16] = if short { SWB_SHORT[sr_idx] } else { SWB_LONG[sr_idx] };
-        ch.coef.fill(0.0);
-        let mut w0 = 0usize;
-        for g in 0..info.num_groups {
-            let gl = info.group_len[g] as usize;
-            for sfb in 0..info.max_sfb {
-                let bi = ch.band_index(g, sfb);
-                let cb = ch.cb[bi];
-                let (lo, hi) = (swb[sfb] as usize, swb[sfb + 1] as usize);
-                if cb == NOISE_HCB {
-                    self.stats.noise_bands += 1;
-                    let mut state = if partner_noise[bi] { partner_seed[bi] } else { self.random };
-                    ch.noise_seed[bi] = state;
-                    let target = pow2_quarter(ch.sf[bi] as i32);
-                    for w in w0..w0 + gl {
-                        let base = if short { w * 128 } else { 0 };
-                        let out = &mut ch.coef[base + lo..base + hi];
-                        let mut energy = 0.0f32;
-                        for v in out.iter_mut() {
-                            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                            *v = state as i32 as f32;
-                            energy += *v * *v;
-                        }
-                        let scale = if energy > 0.0 { target / energy.sqrt() } else { 0.0 };
-                        for v in out.iter_mut() {
-                            *v *= scale;
-                        }
-                    }
-                    if !partner_noise[bi] {
-                        self.random = state;
-                    }
-                } else if cb != ZERO_HCB && cb <= ESC_HCB {
-                    let gain = pow2_quarter(ch.sf[bi] as i32 - 100);
-                    for w in w0..w0 + gl {
-                        let base = if short { w * 128 } else { 0 };
-                        for (v, &q) in ch.coef[base + lo..base + hi].iter_mut().zip(&ch.quant[base + lo..base + hi]) {
-                            let a = q.unsigned_abs() as usize;
-                            let m = if a < 8192 { dq.pow43[a] } else { (a as f32).powf(4.0 / 3.0) };
-                            *v = if q < 0 { -m * gain } else { m * gain };
-                        }
-                    }
-                }
-            }
-            w0 += gl;
-        }
-        // Pulses may sit in bands that carry no codebook data; those have
-        // scalefactor 0 by definition.
-        if ch.pulse.present && !short {
-            let gain = pow2_quarter(-100);
-            for sfb in 0..swb.len() - 1 {
-                if sfb < info.max_sfb && ch.cb[sfb] != ZERO_HCB {
-                    continue;
-                }
-                for k in swb[sfb] as usize..swb[sfb + 1] as usize {
-                    let q = ch.quant[k];
-                    if q != 0 {
-                        let m = (q.unsigned_abs() as f32).powf(4.0 / 3.0) * gain;
-                        ch.coef[k] = if q < 0 { -m } else { m };
-                    }
-                }
-            }
-        }
-    }
-
-    /// M/S and intensity stereo of the pair `(a, b)`.
-    fn stereo(&mut self, a: usize, b: usize, common_window: bool, ms_present: u32, ms_used: &[bool; 128]) {
-        let sr_idx = self.cfg.as_ref().unwrap().sr_idx;
-        let stats = &mut self.stats;
-        let (l, r) = if a < b {
-            let (x, y) = self.chans.split_at_mut(b);
-            (&mut x[a], &mut y[0])
-        } else {
-            let (x, y) = self.chans.split_at_mut(a);
-            (&mut y[0], &mut x[b])
-        };
-        let info = r.info;
-        let short = info.seq == SEQ_SHORT;
-        let swb: &[u16] = if short { SWB_SHORT[sr_idx] } else { SWB_LONG[sr_idx] };
-        let mut w0 = 0usize;
-        for g in 0..info.num_groups {
-            let gl = info.group_len[g] as usize;
-            for sfb in 0..info.max_sfb {
-                let bi = r.band_index(g, sfb);
-                let cb_r = r.cb[bi];
-                let (lo, hi) = (swb[sfb] as usize, swb[sfb + 1] as usize);
-                if cb_r == INTENSITY_HCB || cb_r == INTENSITY_HCB2 {
-                    let mut sign = if cb_r == INTENSITY_HCB { 1.0f32 } else { -1.0 };
-                    if ms_present == 1 && ms_used[bi] {
-                        sign = -sign;
-                    }
-                    stats.intensity_bands += 1;
-                    let scale = sign * pow2_quarter(-(r.sf[bi] as i32));
-                    for w in w0..w0 + gl {
-                        let base = if short { w * 128 } else { 0 };
-                        for (d, &s) in r.coef[base + lo..base + hi].iter_mut().zip(&l.coef[base + lo..base + hi]) {
-                            *d = s * scale;
-                        }
-                    }
-                } else if common_window && ms_present != 0 && ms_used[bi] && l.cb[bi] <= ESC_HCB && cb_r <= ESC_HCB {
-                    stats.ms_bands += 1;
-                    for w in w0..w0 + gl {
-                        let base = if short { w * 128 } else { 0 };
-                        for (x, y) in
-                            l.coef[base + lo..base + hi].iter_mut().zip(r.coef[base + lo..base + hi].iter_mut())
-                        {
-                            let (m, s) = (*x, *y);
-                            *x = m + s;
-                            *y = m - s;
-                        }
-                    }
-                }
-            }
-            w0 += gl;
-        }
-    }
-
-    /// Temporal noise shaping: all-pole filtering along frequency.
-    fn apply_tns(&mut self, c: usize) {
-        let sr_idx = self.cfg.as_ref().unwrap().sr_idx;
-        let ch = &mut self.chans[c];
-        if !ch.tns.present {
-            return;
-        }
-        let info = ch.info;
-        let short = info.seq == SEQ_SHORT;
-        let swb: &[u16] = if short { SWB_SHORT[sr_idx] } else { SWB_LONG[sr_idx] };
-        let num_swb = swb.len() - 1;
-        let max_bands = if short { TNS_MAX_BANDS_SHORT[sr_idx] } else { TNS_MAX_BANDS_LONG[sr_idx] };
-        let limit = max_bands.min(info.max_sfb).min(num_swb);
-        for w in 0..info.num_windows {
-            let base = if short { w * 128 } else { 0 };
-            let mut bottom = num_swb;
-            for f in 0..ch.tns.n_filt[w] as usize {
-                let filt = ch.tns.filt[w][f];
-                let top = bottom;
-                bottom = top.saturating_sub(filt.length as usize);
-                let order = filt.order as usize;
-                if order == 0 {
-                    continue;
-                }
-                self.stats.tns_filters += 1;
-                let start = swb[bottom.min(limit)] as usize;
-                let end = swb[top.min(limit)] as usize;
-                if end <= start {
-                    continue;
-                }
-                let size = end - start;
-                let lpc = &filt.lpc[..order];
-                let spec = &mut ch.coef[base + start..base + end];
-                let mut state = [0.0f32; TNS_MAX_ORDER_LONG];
-                // y[n] = x[n] - sum(lpc[k] * y[n-1-k]); `state` holds the last outputs,
-                // most recent first.
-                let mut run = |x: &mut f32| {
-                    let mut y = *x;
-                    for k in 0..order {
-                        y -= lpc[k] * state[k];
-                    }
-                    for k in (1..order).rev() {
-                        state[k] = state[k - 1];
-                    }
-                    state[0] = y;
-                    *x = y;
-                };
-                if filt.direction {
-                    for i in (0..size).rev() {
-                        run(&mut spec[i]);
-                    }
-                } else {
-                    for v in spec.iter_mut() {
-                        run(v);
-                    }
-                }
-            }
-        }
-    }
-
-    /// IMDCT, windowing and overlap-add of channel `c` into `out`.
-    fn synthesise(&mut self, c: usize) {
-        let ch = &mut self.chans[c];
-        let seq = ch.info.seq;
-        let shape = (ch.info.shape & 1) as usize;
-        let prev = (ch.prev_shape & 1) as usize;
-        let y = &mut self.scratch;
-        let out = &mut ch.out;
-        let ov = &mut ch.overlap;
-        if seq == SEQ_SHORT {
-            let buf = &mut self.scratch2;
-            buf.fill(0.0);
-            let ws_cur = &self.windows[shape][1];
-            let ws_prev = &self.windows[prev][1];
-            for w in 0..8 {
-                self.mdct_short.inverse(&ch.coef[w * 128..(w + 1) * 128], &mut y[..256], &mut self.tmp);
-                let left = if w == 0 { ws_prev } else { ws_cur };
-                let o = 448 + 128 * w;
-                for n in 0..128 {
-                    buf[o + n] += y[n] * left[n];
-                    buf[o + 128 + n] += y[128 + n] * ws_cur[127 - n];
-                }
-            }
-            for n in 0..FRAME {
-                out[n] = ov[n] + buf[n];
-                ov[n] = buf[FRAME + n];
-            }
-        } else {
-            self.mdct_long.inverse(&ch.coef, y, &mut self.tmp);
-            let wl_cur = &self.windows[shape][0];
-            let wl_prev = &self.windows[prev][0];
-            let ws_cur = &self.windows[shape][1];
-            let ws_prev = &self.windows[prev][1];
-            if seq == SEQ_STOP {
-                out[..448].copy_from_slice(&ov[..448]);
-                for n in 0..128 {
-                    out[448 + n] = ov[448 + n] + y[448 + n] * ws_prev[n];
-                }
-                for n in 576..FRAME {
-                    out[n] = ov[n] + y[n];
-                }
-            } else {
-                for n in 0..FRAME {
-                    out[n] = ov[n] + y[n] * wl_prev[n];
-                }
-            }
-            if seq == SEQ_START {
-                ov[..448].copy_from_slice(&y[FRAME..FRAME + 448]);
-                for n in 0..128 {
-                    ov[448 + n] = y[FRAME + 448 + n] * ws_cur[127 - n];
-                }
-                ov[576..].fill(0.0);
-            } else {
-                for n in 0..FRAME {
-                    ov[n] = y[FRAME + n] * wl_cur[FRAME - 1 - n];
-                }
-            }
-        }
-        ch.prev_shape = ch.info.shape;
-        ch.touched = true;
-        self.stats.short_blocks += (seq == SEQ_SHORT) as u64;
-        self.stats.kbd_windows += shape as u64;
-        self.stats.pulse_blocks += ch.pulse.present as u64;
-    }
-
     /// Skip a coupling channel element (its gains are not applied).
-    fn skip_cce(&mut self, r: &mut BitReader) -> Result<()> {
-        // A scratch channel keeps the element from disturbing real channel state.
-        let scratch = self.chans.len();
-        self.chans.push(Channel::new());
-        let result = (|| -> Result<()> {
-            let ind_sw = r.read(1)? != 0;
-            let num_coupled = r.read(3)? as usize;
-            let mut gain_lists = 0;
-            for _ in 0..=num_coupled {
-                gain_lists += 1;
-                let is_cpe = r.read(1)? != 0;
-                r.read(4)?;
-                if is_cpe {
-                    let l = r.read(1)?;
-                    let rr = r.read(1)?;
-                    if l != 0 && rr != 0 {
-                        gain_lists += 1;
-                    }
+    fn skip_cce(&self, r: &mut BitReader) -> Result<()> {
+        let ind_sw = r.read(1)? != 0;
+        let num_coupled = r.read(3)? as usize;
+        let mut gain_lists = 0;
+        for _ in 0..=num_coupled {
+            gain_lists += 1;
+            let is_cpe = r.read(1)? != 0;
+            r.read(4)?;
+            if is_cpe {
+                let l = r.read(1)?;
+                let rr = r.read(1)?;
+                if l != 0 && rr != 0 {
+                    gain_lists += 1;
                 }
             }
-            r.read(4)?; // cc_domain, gain_element_sign, gain_element_scale
-            self.parse_ics(r, scratch, None)?;
-            let ch = &self.chans[scratch];
-            let sf_book = &self.tabs.books[0];
-            for _ in 1..gain_lists {
-                let common = if ind_sw { true } else { r.read(1)? != 0 };
-                if common {
-                    sf_book.decode(r);
-                } else {
-                    for g in 0..ch.info.num_groups {
-                        for sfb in 0..ch.info.max_sfb {
-                            if ch.cb[ch.band_index(g, sfb)] != ZERO_HCB {
-                                sf_book.decode(r);
-                            }
+        }
+        r.read(4)?; // cc_domain, gain_element_sign, gain_element_scale
+        let mut ch = IcsData::new();
+        self.ics(r, &mut ch, None)?;
+        let sf_book = &self.tabs.books[0];
+        for _ in 1..gain_lists {
+            let common = if ind_sw { true } else { r.read(1)? != 0 };
+            if common {
+                sf_book.decode(r);
+            } else {
+                for g in 0..ch.info.num_groups {
+                    for sfb in 0..ch.info.max_sfb {
+                        if ch.cb[ch.band_index(g, sfb)] != ZERO_HCB {
+                            sf_book.decode(r);
                         }
                     }
                 }
             }
-            Ok(())
-        })();
-        self.chans.truncate(scratch);
-        result
+        }
+        Ok(())
     }
 
-    /// Decode one raw_data_block into the channel output buffers.
-    fn decode_raw(&mut self, data: &[u8]) -> Result<()> {
+    /// channel_pair_element() after its instance tag.
+    fn pair(&self, r: &mut BitReader, target: Option<(usize, usize)>) -> Result<Box<PairData>> {
+        let mut pair = Box::new(PairData {
+            target,
+            common_window: r.read(1)? != 0,
+            ms_present: 0,
+            ms_used: [false; 128],
+            a: IcsData::new(),
+            b: IcsData::new(),
+        });
+        let mut shared = None;
+        if pair.common_window {
+            let info = self.ics_info(r)?;
+            pair.ms_present = r.read(2)?;
+            let short = info.seq == SEQ_SHORT;
+            match pair.ms_present {
+                1 => {
+                    for g in 0..info.num_groups {
+                        for sfb in 0..info.max_sfb {
+                            let bi = if short { g * 16 + sfb } else { sfb };
+                            pair.ms_used[bi] = r.read(1)? != 0;
+                        }
+                    }
+                }
+                2 => pair.ms_used = [true; 128],
+                3 => return Err(Error::invalid("aac: reserved ms_mask_present value")),
+                _ => {}
+            }
+            shared = Some(info);
+        }
+        self.ics(r, &mut pair.a, shared)?;
+        self.ics(r, &mut pair.b, shared)?;
+        Ok(pair)
+    }
+}
+
+impl AacDecoder {
+    // ------------------------------------------------------------------ parsing
+
+    /// Parse one raw_data_block. Parsing stops at the first error; the elements before
+    /// it are kept (they are synthesised, as a sequential decoder would have done).
+    fn parse_block(&mut self, data: &[u8], adts: Option<(u32, u8)>) -> ParsedBlock {
+        let mut block = ParsedBlock { adts, elements: Vec::new(), mono_to_stereo: false, error: None, noise_steps: 0 };
         // a truncated frame is corrupt data, not the end of the stream
-        self.decode_block(data).map_err(|e| match e {
+        block.error = self.parse_elements(data, &mut block).err().map(|e| match e {
             Error::Eof => Error::invalid("aac: truncated frame"),
             e => e,
-        })
+        });
+        let sr_idx = self.cfg.as_ref().unwrap().sr_idx;
+        block.noise_steps = block
+            .elements
+            .iter()
+            .map(|e| match e {
+                Element::Single(_, d) => noise_steps(d, sr_idx, None),
+                Element::Pair(p) => {
+                    let partner = if p.common_window { Some((&*p.a, p.ms_present, &p.ms_used)) } else { None };
+                    noise_steps(&p.a, sr_idx, None) + noise_steps(&p.b, sr_idx, partner)
+                }
+            })
+            .sum();
+        block
     }
 
-    fn decode_block(&mut self, data: &[u8]) -> Result<()> {
+    fn parse_elements(&mut self, data: &[u8], block: &mut ParsedBlock) -> Result<()> {
         let mut r = BitReader::new(data);
         let total = data.len() * 8;
-        self.total_bits = total;
+        let cfg = self.cfg.as_ref().unwrap();
+        let ctx = ParseCtx { sr_idx: cfg.sr_idx, tabs: self.tabs, total_bits: total };
+        let map = &cfg.map;
+        let nch = map.channels;
         let (mut n_sce, mut n_cpe, mut n_lfe) = (0usize, 0usize, 0usize);
-        let nch = self.cfg.as_ref().unwrap().map.channels;
-        for ch in self.chans.iter_mut() {
-            ch.touched = false;
-        }
-        let mut mono_to_stereo = None;
         loop {
             if r.bits_left() < 3 {
                 // tolerate a missing END element
@@ -1077,7 +995,6 @@ impl AacDecoder {
                 ID_END => break,
                 ID_SCE | ID_LFE => {
                     let tag = r.read(4)?;
-                    let map = &self.cfg.as_ref().unwrap().map;
                     let kind = if id == ID_SCE { Kind::Sce } else { Kind::Lfe };
                     let mut target = if !map.by_tag.is_empty() {
                         map.by_tag.iter().find(|e| e.0 == kind && e.1 == tag).map(|e| e.2)
@@ -1090,62 +1007,35 @@ impl AacDecoder {
                     {
                         // mono frame in a stream declared stereo: play it on both
                         target = Some(0);
-                        mono_to_stereo = Some(());
+                        block.mono_to_stereo = true;
                     }
                     if id == ID_SCE {
                         n_sce += 1;
                     } else {
                         n_lfe += 1;
                     }
-                    // unknown elements are decoded into a scratch channel and dropped
-                    let scratch = target.is_none() || target.unwrap() >= nch;
-                    let c = if scratch {
-                        self.chans.push(Channel::new());
-                        self.chans.len() - 1
-                    } else {
-                        target.unwrap()
-                    };
-                    let res = self.parse_ics(&mut r, c, None);
-                    if res.is_ok() && !scratch {
-                        self.dequantise(c, None);
-                        self.apply_tns(c);
-                        self.synthesise(c);
+                    let mut ics = IcsData::new();
+                    ctx.ics(&mut r, &mut ics, None)?;
+                    // elements the configuration has no channel for are dropped
+                    if let Some(c) = target.filter(|&c| c < nch) {
+                        block.elements.push(Element::Single(c, ics));
                     }
-                    if scratch {
-                        self.chans.pop();
-                    }
-                    res?;
                 }
                 ID_CPE => {
                     let tag = r.read(4)?;
-                    let map = &self.cfg.as_ref().unwrap().map;
                     let target = if !map.by_tag.is_empty() {
                         map.by_tag.iter().find(|e| e.0 == Kind::Cpe && e.1 == tag).map(|e| (e.2, e.2 + 1))
                     } else {
                         map.cpe.get(n_cpe).copied()
                     };
                     n_cpe += 1;
-                    let scratch = match target {
-                        Some((a, b)) => a >= nch || b >= nch,
-                        None => true,
-                    };
-                    let (a, b) = if scratch {
-                        self.chans.push(Channel::new());
-                        self.chans.push(Channel::new());
-                        (self.chans.len() - 2, self.chans.len() - 1)
-                    } else {
-                        target.unwrap()
-                    };
-                    let res = self.decode_cpe(&mut r, a, b);
-                    if scratch {
-                        self.chans.truncate(self.chans.len() - 2);
-                    }
-                    res?;
+                    let pair = ctx.pair(&mut r, target.filter(|&(a, b)| a < nch && b < nch))?;
+                    block.elements.push(Element::Pair(pair));
                 }
                 ID_CCE => {
                     self.stats.coupling_elements += 1;
                     r.read(4)?;
-                    self.skip_cce(&mut r)?;
+                    ctx.skip_cce(&mut r)?;
                 }
                 ID_DSE => {
                     self.stats.data_elements += 1;
@@ -1192,7 +1082,391 @@ impl AacDecoder {
                 return Err(Error::invalid("aac: frame data exhausted"));
             }
         }
-        if mono_to_stereo.is_some() && self.chans.len() >= 2 && !self.chans[1].touched {
+        Ok(())
+    }
+
+    /// The configuration for packets without an ADTS header when there is no extradata.
+    fn configure_fallback(&mut self) -> Result<()> {
+        if self.cfg.is_some() {
+            return Ok(());
+        }
+        let (rate, channels) = self.fallback;
+        let cfg = match channels {
+            1..=6 => channels as u8,
+            8 => 7,
+            _ => 0,
+        };
+        self.configure_basic(rate, cfg)
+    }
+
+    /// First pass: read everything the packet's bitstream holds.
+    pub fn parse_packet(&mut self, data: &[u8]) -> ParsedPacket {
+        let mut out = ParsedPacket::default();
+        // ADTS framed? The frame lengths must tile the packet exactly.
+        let mut adts = false;
+        let mut off = 0;
+        while off < data.len() {
+            match parse_adts(&data[off..]) {
+                Some(h) if off + h.frame_len <= data.len() => {
+                    adts = true;
+                    off += h.frame_len;
+                }
+                _ => {
+                    adts = false;
+                    break;
+                }
+            }
+        }
+        if !adts {
+            match self.configure_fallback() {
+                Ok(()) => out.blocks.push(self.parse_block(data, None)),
+                Err(e) => out.error = Some(e),
+            }
+            return out;
+        }
+        let mut off = 0;
+        while let Some(h) = parse_adts(&data[off.min(data.len())..]) {
+            let mut announced = None;
+            if !self.cfg_from_extradata {
+                if h.object_type != 2 {
+                    out.error = Some(Error::unsupported(format!(
+                        "aac: audio object type {} is not supported (AAC-LC only)",
+                        h.object_type
+                    )));
+                    return out;
+                }
+                if let Err(e) = self.configure_basic(h.sample_rate, h.channel_config) {
+                    out.error = Some(e);
+                    return out;
+                }
+                announced = Some((h.sample_rate, h.channel_config));
+            }
+            out.blocks.push(self.parse_block(&data[off + h.header_len..off + h.frame_len], announced));
+            off += h.frame_len;
+        }
+        out
+    }
+
+    // ------------------------------------------------------------------ synthesis
+
+    /// Inverse quantisation and noise substitution of channel `c`. `partner` is the
+    /// first channel of a common-window pair with its M/S flags when `c` is the second.
+    fn dequantise(&mut self, c: usize, d: &IcsData, partner: Option<(usize, &IcsData, u32, &[bool; 128])>) {
+        let sr_idx = self.cfg.as_ref().unwrap().sr_idx;
+        let dq = dequant();
+        // noise seeds of the partner channel for correlated noise
+        let mut partner_seed = [0u32; 128];
+        let mut partner_noise = [false; 128];
+        if let Some((p, first, ms_present, ms_used)) = partner {
+            for bi in 0..128 {
+                partner_noise[bi] = noise_is_correlated(first, ms_present, ms_used, bi);
+            }
+            partner_seed = self.chans[p].noise_seed;
+        }
+        let ch = &mut self.chans[c];
+        let info = d.info;
+        let short = info.seq == SEQ_SHORT;
+        let swb: &[u16] = if short { SWB_SHORT[sr_idx] } else { SWB_LONG[sr_idx] };
+        ch.coef.fill(0.0);
+        let mut w0 = 0usize;
+        for g in 0..info.num_groups {
+            let gl = info.group_len[g] as usize;
+            for sfb in 0..info.max_sfb {
+                let bi = d.band_index(g, sfb);
+                let cb = d.cb[bi];
+                let (lo, hi) = (swb[sfb] as usize, swb[sfb + 1] as usize);
+                if cb == NOISE_HCB {
+                    self.stats.noise_bands += 1;
+                    let mut state = if partner_noise[bi] { partner_seed[bi] } else { self.random };
+                    ch.noise_seed[bi] = state;
+                    let target = pow2_quarter(d.sf[bi] as i32);
+                    for w in w0..w0 + gl {
+                        let base = if short { w * 128 } else { 0 };
+                        let out = &mut ch.coef[base + lo..base + hi];
+                        let mut energy = 0.0f32;
+                        for v in out.iter_mut() {
+                            state = noise_next(state);
+                            *v = state as i32 as f32;
+                            energy += *v * *v;
+                        }
+                        let scale = if energy > 0.0 { target / energy.sqrt() } else { 0.0 };
+                        for v in out.iter_mut() {
+                            *v *= scale;
+                        }
+                    }
+                    if !partner_noise[bi] {
+                        self.random = state;
+                    }
+                } else if cb != ZERO_HCB && cb <= ESC_HCB {
+                    let gain = pow2_quarter(d.sf[bi] as i32 - 100);
+                    for w in w0..w0 + gl {
+                        let base = if short { w * 128 } else { 0 };
+                        for (v, &q) in ch.coef[base + lo..base + hi].iter_mut().zip(&d.quant[base + lo..base + hi]) {
+                            let a = q.unsigned_abs() as usize;
+                            let m = if a < 8192 { dq.pow43[a] } else { (a as f32).powf(4.0 / 3.0) };
+                            *v = if q < 0 { -m * gain } else { m * gain };
+                        }
+                    }
+                }
+            }
+            w0 += gl;
+        }
+        // Pulses may sit in bands that carry no codebook data; those have
+        // scalefactor 0 by definition.
+        if d.pulse.present && !short {
+            let gain = pow2_quarter(-100);
+            for sfb in 0..swb.len() - 1 {
+                if sfb < info.max_sfb && d.cb[sfb] != ZERO_HCB {
+                    continue;
+                }
+                for k in swb[sfb] as usize..swb[sfb + 1] as usize {
+                    let q = d.quant[k];
+                    if q != 0 {
+                        let m = (q.unsigned_abs() as f32).powf(4.0 / 3.0) * gain;
+                        ch.coef[k] = if q < 0 { -m } else { m };
+                    }
+                }
+            }
+        }
+    }
+
+    /// M/S and intensity stereo of the pair `(a, b)`.
+    fn stereo(&mut self, (a, b): (usize, usize), pair: &PairData) {
+        let (da, db) = (&*pair.a, &*pair.b);
+        let (common_window, ms_present, ms_used) = (pair.common_window, pair.ms_present, &pair.ms_used);
+        let sr_idx = self.cfg.as_ref().unwrap().sr_idx;
+        let stats = &mut self.stats;
+        let (l, r) = if a < b {
+            let (x, y) = self.chans.split_at_mut(b);
+            (&mut x[a], &mut y[0])
+        } else {
+            let (x, y) = self.chans.split_at_mut(a);
+            (&mut y[0], &mut x[b])
+        };
+        let info = db.info;
+        let short = info.seq == SEQ_SHORT;
+        let swb: &[u16] = if short { SWB_SHORT[sr_idx] } else { SWB_LONG[sr_idx] };
+        let mut w0 = 0usize;
+        for g in 0..info.num_groups {
+            let gl = info.group_len[g] as usize;
+            for sfb in 0..info.max_sfb {
+                let bi = db.band_index(g, sfb);
+                let cb_r = db.cb[bi];
+                let (lo, hi) = (swb[sfb] as usize, swb[sfb + 1] as usize);
+                if cb_r == INTENSITY_HCB || cb_r == INTENSITY_HCB2 {
+                    let mut sign = if cb_r == INTENSITY_HCB { 1.0f32 } else { -1.0 };
+                    if ms_present == 1 && ms_used[bi] {
+                        sign = -sign;
+                    }
+                    stats.intensity_bands += 1;
+                    let scale = sign * pow2_quarter(-(db.sf[bi] as i32));
+                    for w in w0..w0 + gl {
+                        let base = if short { w * 128 } else { 0 };
+                        for (d, &s) in r.coef[base + lo..base + hi].iter_mut().zip(&l.coef[base + lo..base + hi]) {
+                            *d = s * scale;
+                        }
+                    }
+                } else if common_window && ms_present != 0 && ms_used[bi] && da.cb[bi] <= ESC_HCB && cb_r <= ESC_HCB {
+                    stats.ms_bands += 1;
+                    for w in w0..w0 + gl {
+                        let base = if short { w * 128 } else { 0 };
+                        for (x, y) in
+                            l.coef[base + lo..base + hi].iter_mut().zip(r.coef[base + lo..base + hi].iter_mut())
+                        {
+                            let (m, s) = (*x, *y);
+                            *x = m + s;
+                            *y = m - s;
+                        }
+                    }
+                }
+            }
+            w0 += gl;
+        }
+    }
+
+    /// Temporal noise shaping: all-pole filtering along frequency.
+    fn apply_tns(&mut self, c: usize, d: &IcsData) {
+        if !d.tns.present {
+            return;
+        }
+        let sr_idx = self.cfg.as_ref().unwrap().sr_idx;
+        let ch = &mut self.chans[c];
+        let info = d.info;
+        let short = info.seq == SEQ_SHORT;
+        let swb: &[u16] = if short { SWB_SHORT[sr_idx] } else { SWB_LONG[sr_idx] };
+        let num_swb = swb.len() - 1;
+        let max_bands = if short { TNS_MAX_BANDS_SHORT[sr_idx] } else { TNS_MAX_BANDS_LONG[sr_idx] };
+        let limit = max_bands.min(info.max_sfb).min(num_swb);
+        for w in 0..info.num_windows {
+            let base = if short { w * 128 } else { 0 };
+            let mut bottom = num_swb;
+            for f in 0..d.tns.n_filt[w] as usize {
+                let filt = d.tns.filt[w][f];
+                let top = bottom;
+                bottom = top.saturating_sub(filt.length as usize);
+                let order = filt.order as usize;
+                if order == 0 {
+                    continue;
+                }
+                self.stats.tns_filters += 1;
+                let start = swb[bottom.min(limit)] as usize;
+                let end = swb[top.min(limit)] as usize;
+                if end <= start {
+                    continue;
+                }
+                let size = end - start;
+                let lpc = &filt.lpc[..order];
+                let spec = &mut ch.coef[base + start..base + end];
+                let mut state = [0.0f32; TNS_MAX_ORDER_LONG];
+                // y[n] = x[n] - sum(lpc[k] * y[n-1-k]); `state` holds the last outputs,
+                // most recent first.
+                let mut run = |x: &mut f32| {
+                    let mut y = *x;
+                    for k in 0..order {
+                        y -= lpc[k] * state[k];
+                    }
+                    for k in (1..order).rev() {
+                        state[k] = state[k - 1];
+                    }
+                    state[0] = y;
+                    *x = y;
+                };
+                if filt.direction {
+                    for i in (0..size).rev() {
+                        run(&mut spec[i]);
+                    }
+                } else {
+                    for v in spec.iter_mut() {
+                        run(v);
+                    }
+                }
+            }
+        }
+    }
+
+    /// IMDCT, windowing and overlap-add of channel `c` into `out`.
+    fn synthesise(&mut self, c: usize, d: &IcsData) {
+        /// `out[n] = ov[n] + y[n] · w[n]`
+        fn overlap_add(out: &mut [f32], ov: &[f32], y: &[f32], w: &[f32]) {
+            for (((o, &v), &y), &w) in out.iter_mut().zip(ov).zip(y).zip(w) {
+                *o = v + y * w;
+            }
+        }
+        /// `ov[n] = y[n] · w[len-1-n]`
+        fn falling(ov: &mut [f32], y: &[f32], w: &[f32]) {
+            for ((o, &y), &w) in ov.iter_mut().zip(y).zip(w.iter().rev()) {
+                *o = y * w;
+            }
+        }
+        let ch = &mut self.chans[c];
+        let seq = d.info.seq;
+        let shape = (d.info.shape & 1) as usize;
+        let prev = (ch.prev_shape & 1) as usize;
+        let y = &mut self.scratch[..2 * FRAME];
+        let out = &mut ch.out[..FRAME];
+        let ov = &mut ch.overlap[..FRAME];
+        let coef = &ch.coef[..FRAME];
+        if seq == SEQ_SHORT {
+            let buf = &mut self.scratch2[..2 * FRAME];
+            buf.fill(0.0);
+            let ws_cur = &self.windows[shape][1][..128];
+            let ws_prev = &self.windows[prev][1][..128];
+            for w in 0..8 {
+                self.mdct_short.inverse_scaled(&coef[w * 128..(w + 1) * 128], &mut y[..256], OUTPUT_GAIN);
+                let left = if w == 0 { ws_prev } else { ws_cur };
+                let o = 448 + 128 * w;
+                let (rise, fall) = buf[o..o + 256].split_at_mut(128);
+                for ((b, &y), &w) in rise.iter_mut().zip(&y[..128]).zip(left) {
+                    *b += y * w;
+                }
+                for ((b, &y), &w) in fall.iter_mut().zip(&y[128..256]).zip(ws_cur.iter().rev()) {
+                    *b += y * w;
+                }
+            }
+            let (first, second) = buf.split_at(FRAME);
+            for ((o, v), &b) in out.iter_mut().zip(ov.iter()).zip(first) {
+                *o = v + b;
+            }
+            ov.copy_from_slice(second);
+        } else {
+            self.mdct_long.inverse_scaled(coef, y, OUTPUT_GAIN);
+            let (y0, y1) = y.split_at(FRAME);
+            let wl_cur = &self.windows[shape][0][..FRAME];
+            let wl_prev = &self.windows[prev][0][..FRAME];
+            let ws_cur = &self.windows[shape][1][..128];
+            let ws_prev = &self.windows[prev][1][..128];
+            if seq == SEQ_STOP {
+                out[..448].copy_from_slice(&ov[..448]);
+                overlap_add(&mut out[448..576], &ov[448..576], &y0[448..576], ws_prev);
+                for ((o, &v), &y) in out[576..].iter_mut().zip(&ov[576..]).zip(&y0[576..]) {
+                    *o = v + y;
+                }
+            } else {
+                overlap_add(out, ov, y0, wl_prev);
+            }
+            if seq == SEQ_START {
+                ov[..448].copy_from_slice(&y1[..448]);
+                falling(&mut ov[448..576], &y1[448..576], ws_cur);
+                ov[576..].fill(0.0);
+            } else {
+                falling(ov, y1, wl_cur);
+            }
+        }
+        ch.prev_shape = d.info.shape;
+        ch.touched = true;
+        self.stats.short_blocks += (seq == SEQ_SHORT) as u64;
+        self.stats.kbd_windows += shape as u64;
+        self.stats.pulse_blocks += d.pulse.present as u64;
+    }
+
+    /// Synthesise one parsed block into the channel output buffers.
+    fn render_block(&mut self, block: &ParsedBlock) -> Result<()> {
+        match block.adts {
+            Some((rate, chan_config)) => self.configure_basic(rate, chan_config)?,
+            None => self.configure_fallback()?,
+        }
+        for ch in self.chans.iter_mut() {
+            ch.touched = false;
+        }
+        let nch = self.cfg.as_ref().unwrap().map.channels;
+        for element in &block.elements {
+            match element {
+                Element::Single(c, d) => {
+                    if *c >= self.chans.len() {
+                        continue;
+                    }
+                    self.dequantise(*c, d, None);
+                    self.apply_tns(*c, d);
+                    self.synthesise(*c, d);
+                }
+                Element::Pair(pair) => {
+                    // A pair without a place decodes into scratch channels (and still
+                    // steps the noise generator).
+                    let target = pair.target.filter(|&(a, b)| a < nch && b < nch);
+                    let (a, b) = target.unwrap_or_else(|| {
+                        self.chans.push(Channel::new());
+                        self.chans.push(Channel::new());
+                        (self.chans.len() - 2, self.chans.len() - 1)
+                    });
+                    self.dequantise(a, &pair.a, None);
+                    let partner =
+                        if pair.common_window { Some((a, &*pair.a, pair.ms_present, &pair.ms_used)) } else { None };
+                    self.dequantise(b, &pair.b, partner);
+                    self.stereo((a, b), pair);
+                    self.apply_tns(a, &pair.a);
+                    self.apply_tns(b, &pair.b);
+                    self.synthesise(a, &pair.a);
+                    self.synthesise(b, &pair.b);
+                    if target.is_none() {
+                        self.chans.truncate(self.chans.len() - 2);
+                    }
+                }
+            }
+        }
+        if let Some(e) = &block.error {
+            return Err(same_error(e));
+        }
+        if block.mono_to_stereo && self.chans.len() >= 2 && !self.chans[1].touched {
             let (a, b) = self.chans.split_at_mut(1);
             b[0].out.copy_from_slice(&a[0].out);
             b[0].touched = true;
@@ -1207,50 +1481,78 @@ impl AacDecoder {
         Ok(())
     }
 
-    fn decode_cpe(&mut self, r: &mut BitReader, a: usize, b: usize) -> Result<()> {
-        let common_window = r.read(1)? != 0;
-        let mut ms_used = [false; 128];
-        let mut ms_present = 0;
-        let mut shared = None;
-        if common_window {
-            let info = self.parse_ics_info(r)?;
-            ms_present = r.read(2)?;
-            let short = info.seq == SEQ_SHORT;
-            match ms_present {
-                1 => {
-                    for g in 0..info.num_groups {
-                        for sfb in 0..info.max_sfb {
-                            let bi = if short { g * 16 + sfb } else { sfb };
-                            ms_used[bi] = r.read(1)? != 0;
-                        }
-                    }
+    /// Second pass: synthesise a parsed packet. `noise` is the noise generator state
+    /// before it.
+    pub fn render_packet(&mut self, parsed: &ParsedPacket, noise: u32) -> Decoded {
+        self.random = noise;
+        let mut out = Decoded::default();
+        for block in &parsed.blocks {
+            match self.render_block(block) {
+                Ok(()) => {
+                    self.stats.frames += 1;
+                    out.blocks.push(self.take_block());
                 }
-                2 => ms_used = [true; 128],
-                3 => return Err(Error::invalid("aac: reserved ms_mask_present value")),
-                _ => {}
+                Err(e) => out.error = Some(e),
             }
-            shared = Some(info);
         }
-        self.parse_ics(r, a, shared)?;
-        self.parse_ics(r, b, shared)?;
-        self.dequantise(a, None);
-        self.dequantise(b, if common_window { Some((a, &ms_used, ms_present)) } else { None });
-        self.stereo(a, b, common_window, ms_present, &ms_used);
-        self.apply_tns(a);
-        self.apply_tns(b);
-        self.synthesise(a);
-        self.synthesise(b);
-        Ok(())
+        if let Some(e) = &parsed.error {
+            out.error = Some(same_error(e));
+        }
+        out
+    }
+
+    /// The noise generator state after `parsed`, given the state before it.
+    pub fn noise_after(noise: u32, parsed: &ParsedPacket) -> u32 {
+        noise_skip(noise, parsed.blocks.iter().map(|b| b.noise_steps).sum())
     }
 
     /// Quantised spectrum, codebooks and scalefactors of a channel as left by the
     /// last decoded frame.
     #[cfg(test)]
     pub(crate) fn debug_channel(&self, c: usize) -> (&[i32], &[u8; 128], &[i16; 128]) {
-        (&self.chans[c].quant, &self.chans[c].cb, &self.chans[c].sf)
+        let block = self.last.blocks.last().expect("a decoded frame");
+        for e in &block.elements {
+            match e {
+                Element::Single(t, d) if *t == c => return (&d.quant, &d.cb, &d.sf),
+                Element::Pair(p) if p.target.is_some_and(|t| t.0 == c) => return (&p.a.quant, &p.a.cb, &p.a.sf),
+                Element::Pair(p) if p.target.is_some_and(|t| t.1 == c) => return (&p.b.quant, &p.b.cb, &p.b.sf),
+                _ => {}
+            }
+        }
+        panic!("channel {c} was not coded in the last frame");
     }
 
     // ------------------------------------------------------------------ output
+
+    /// The frame held in the channel output buffers (already scaled to ±1.0).
+    fn take_block(&self) -> (AudioData, u32) {
+        let cfg = self.cfg.as_ref().unwrap();
+        let planes: Vec<Vec<f32>> = self.chans[..cfg.map.channels].iter().map(|ch| ch.out.clone()).collect();
+        (AudioData::F32(planes), cfg.sample_rate)
+    }
+
+    /// Forget the overlap-add state.
+    fn reset_state(&mut self) {
+        for ch in self.chans.iter_mut() {
+            ch.overlap.fill(0.0);
+            ch.prev_shape = 0;
+        }
+    }
+}
+
+impl AacStage {
+    fn new(initial_padding: usize) -> AacStage {
+        AacStage {
+            skip: initial_padding,
+            initial_padding,
+            base_pts: 0,
+            since: 0,
+            tb: Rational::new(0, 1),
+            anchored: false,
+            first_pts: None,
+            after_reset: false,
+        }
+    }
 
     fn begin_packet(&mut self, packet: &Packet) {
         if self.after_reset {
@@ -1278,89 +1580,77 @@ impl AacDecoder {
             None => {}
         }
     }
+}
 
-    /// Queue the frame held in the channel output buffers.
-    fn emit(&mut self) {
-        let cfg = self.cfg.as_ref().unwrap();
-        let rate = cfg.sample_rate;
-        let n = FRAME;
-        let drop = self.skip.min(n);
-        self.skip -= drop;
-        let start = self.since + drop as i64;
-        self.since += n as i64;
-        if drop == n {
-            return;
+impl Stage for AacStage {
+    fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>) {
+        self.begin_packet(packet);
+        for (mut data, rate) in blocks {
+            let n = data.samples();
+            let drop = self.skip.min(n);
+            self.skip -= drop;
+            let start = self.since + drop as i64;
+            self.since += n as i64;
+            if drop == n {
+                continue;
+            }
+            if drop > 0 {
+                data.drain_front(drop);
+            }
+            let rate_tb = Rational::new(1, rate as i64);
+            let tb = if self.tb.num > 0 && self.tb.den > 0 { self.tb } else { rate_tb };
+            let mut frame = AudioFrame::new(data, rate);
+            frame.pts = Some(self.base_pts + rescale(start, rate_tb, tb));
+            frame.time_base = tb;
+            out.push_back(Frame::Audio(frame));
         }
-        let planes: Vec<Vec<f32>> = self.chans[..cfg.map.channels]
-            .iter()
-            .map(|ch| ch.out[drop..].iter().map(|&v| v * (1.0 / 32768.0)).collect())
-            .collect();
-        let rate_tb = Rational::new(1, rate as i64);
-        let tb = if self.tb.num > 0 && self.tb.den > 0 { self.tb } else { rate_tb };
-        let mut frame = AudioFrame::new(AudioData::F32(planes), rate);
-        frame.pts = Some(self.base_pts + rescale(start, rate_tb, tb));
-        frame.time_base = tb;
-        self.frames.push_back(Frame::Audio(frame));
+    }
+
+    fn reset(&mut self) {
+        self.anchored = false;
+        self.since = 0;
+        self.after_reset = true;
+    }
+}
+
+impl Kernel for AacDecoder {
+    type Parsed = ParsedPacket;
+    const HAS_CARRY: bool = true;
+    const INITIAL_CARRY: u64 = NOISE_SEED as u64;
+
+    fn reset(&mut self) {
+        self.reset_state();
+    }
+
+    fn parse(&mut self, packet: &Packet) -> ParsedPacket {
+        self.parse_packet(&packet.data)
+    }
+
+    fn carry_after(carry: u64, parsed: &ParsedPacket) -> u64 {
+        AacDecoder::noise_after(carry as u32, parsed) as u64
+    }
+
+    fn render(&mut self, _packet: &Packet, parsed: &ParsedPacket, carry: u64) -> Decoded {
+        self.render_packet(parsed, carry as u32)
     }
 }
 
 impl Decoder for AacDecoder {
     fn send_packet(&mut self, packet: &Packet) -> Result<()> {
-        let data = &packet.data[..];
-        if data.is_empty() {
+        if packet.data.is_empty() {
             return Ok(());
         }
-        self.begin_packet(packet);
-        // ADTS framed? The frame lengths must tile the packet exactly.
-        let mut adts = Vec::new();
-        let mut off = 0;
-        while off < data.len() {
-            match parse_adts(&data[off..]) {
-                Some(h) if off + h.frame_len <= data.len() => {
-                    adts.push((h, off));
-                    off += h.frame_len;
-                }
-                _ => {
-                    adts.clear();
-                    break;
-                }
-            }
+        let parsed = self.parse_packet(&packet.data);
+        let noise = self.random;
+        let d = self.render_packet(&parsed, noise);
+        debug_assert_eq!(self.random, Self::noise_after(noise, &parsed));
+        self.random = Self::noise_after(noise, &parsed);
+        #[cfg(test)]
+        {
+            self.last = parsed;
         }
-        if adts.is_empty() {
-            if self.cfg.is_none() {
-                let (rate, channels) = self.fallback;
-                let cfg = match channels {
-                    1..=6 => channels as u8,
-                    8 => 7,
-                    _ => 0,
-                };
-                self.configure_basic(rate, cfg)?;
-            }
-            self.decode_raw(data)?;
-            self.stats.frames += 1;
-            self.emit();
-            return Ok(());
-        }
-        let mut failure = None;
-        for (h, off) in adts {
-            if !self.cfg_from_extradata {
-                if h.object_type != 2 {
-                    return Err(Error::unsupported(format!(
-                        "aac: audio object type {} is not supported (AAC-LC only)",
-                        h.object_type
-                    )));
-                }
-                self.configure_basic(h.sample_rate, h.channel_config)?;
-            }
-            match self.decode_raw(&data[off + h.header_len..off + h.frame_len]) {
-                Ok(()) => {
-                    self.stats.frames += 1;
-                    self.emit()
-                }
-                Err(e) => failure = Some(e),
-            }
-        }
-        failure.map_or(Ok(()), Err)
+        self.stage.emit(packet, d.blocks, &mut self.frames);
+        d.error.map_or(Ok(()), Err)
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
@@ -1377,14 +1667,9 @@ impl Decoder for AacDecoder {
     }
 
     fn reset(&mut self) {
-        for ch in self.chans.iter_mut() {
-            ch.overlap.fill(0.0);
-            ch.prev_shape = 0;
-        }
+        self.reset_state();
         self.frames.clear();
-        self.anchored = false;
-        self.since = 0;
+        self.stage.reset();
         self.flushed = false;
-        self.after_reset = true;
     }
 }

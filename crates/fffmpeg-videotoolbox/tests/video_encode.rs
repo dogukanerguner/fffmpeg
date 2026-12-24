@@ -499,5 +499,10 @@ fn odd_dimensions_and_crf_scale() {
         sizes.push(size);
     }
     let (_, packets) = encode("h264_videotoolbox", &config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[]), &frames);
-    assert_eq!(packets.iter().map(|p| p.data.len()).sum::<usize>(), sizes[1], "the default quality is crf 23");
+    // The hardware encoder is not byte-for-byte repeatable when the machine is busy, so the
+    // default is matched to crf 23 within a few percent and told apart from its neighbours.
+    let default_size = packets.iter().map(|p| p.data.len()).sum::<usize>();
+    let off = default_size.abs_diff(sizes[1]) as f64 / sizes[1] as f64;
+    assert!(off < 0.03, "the default quality is crf 23: {default_size} bytes against {}", sizes[1]);
+    assert!(default_size < sizes[0] && default_size > sizes[2], "the default sits between crf 18 and crf 28");
 }

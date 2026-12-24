@@ -803,7 +803,7 @@ fn convert_subtitle(_from: CodecId, _to: CodecId, _data: &[u8], _n: u64) -> Resu
 
 impl CopyRoute {
     /// Returns false when the route is finished.
-    fn send(&mut self, pkt: &Packet) -> Result<bool> {
+    fn send(&mut self, pkt: Packet) -> Result<bool> {
         if self.out_stop.load(Ordering::Relaxed) {
             return Ok(false);
         }
@@ -825,7 +825,7 @@ impl CopyRoute {
                 return Ok(false);
             }
         }
-        let mut p = pkt.clone();
+        let mut p = pkt;
         if self.ss_us != 0 {
             let d = rescale(self.ss_us, Rational::MICROS, p.time_base);
             p.pts = p.pts.map(|t| t - d);
@@ -902,10 +902,13 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
         }
         let list = &mut routes[si];
         let mut i = 0;
+        // The last consumer gets the packet itself; only fan-out pays for copies.
+        let mut pkt = Some(pkt);
         while i < list.len() {
+            let Some(p) = (if i + 1 == list.len() { pkt.take() } else { pkt.clone() }) else { break };
             let alive = match &mut list[i] {
-                Route::Decode(tx) => tx.send(pkt.clone()).is_ok(),
-                Route::Copy(c) => c.send(&pkt)?,
+                Route::Decode(tx) => tx.send(p).is_ok(),
+                Route::Copy(c) => c.send(p)?,
             };
             if alive {
                 i += 1;
@@ -1029,8 +1032,71 @@ fn run_decoder(
         !sinks.is_empty()
     };
 
+    // Small audio frames (1024 / 1152 samples) are merged into blocks before they travel on:
+    // one channel hop, graph pass and encoder call per block instead of per codec frame.
+    const AUDIO_BLOCK: usize = 16384;
+    let mut pending: Option<Frame> = None;
+    #[allow(clippy::type_complexity)]
+    fn feed(
+        f: Frame,
+        pending: &mut Option<Frame>,
+        handle: &mut dyn FnMut(Frame, &mut Vec<Sender<Frame>>) -> bool,
+        sinks: &mut Vec<Sender<Frame>>,
+    ) -> bool {
+        let Frame::Audio(a) = f else {
+            return handle(f, sinks);
+        };
+        let a = match pending.take() {
+            Some(Frame::Audio(mut p)) => {
+                let contiguous = p.sample_rate == a.sample_rate
+                    && p.time_base == a.time_base
+                    && match (p.pts, a.pts) {
+                        (Some(pp), Some(ap)) => {
+                            (pp + rescale(
+                                p.samples() as i64,
+                                Rational::new(1, p.sample_rate.max(1) as i64),
+                                p.time_base,
+                            ) - ap)
+                                .abs()
+                                <= 1
+                        }
+                        _ => false,
+                    };
+                if contiguous {
+                    match p.data.try_append(a.data) {
+                        Ok(()) => p,
+                        Err(data) => {
+                            if !handle(Frame::Audio(p), sinks) {
+                                return false;
+                            }
+                            fffmpeg_core::frame::AudioFrame { data, ..a }
+                        }
+                    }
+                } else {
+                    if !handle(Frame::Audio(p), sinks) {
+                        return false;
+                    }
+                    a
+                }
+            }
+            Some(other) => {
+                if !handle(other, sinks) {
+                    return false;
+                }
+                a
+            }
+            None => a,
+        };
+        if a.samples() >= AUDIO_BLOCK {
+            handle(Frame::Audio(a), sinks)
+        } else {
+            *pending = Some(Frame::Audio(a));
+            true
+        }
+    }
+
     'outer: for pkt in rx.iter() {
-        match dec.send_packet(&pkt) {
+        match dec.send_packet_owned(pkt) {
             Ok(()) => {}
             Err(Error::Again) => {}
             Err(e @ (Error::InvalidData(_) | Error::Unsupported(_) | Error::Eof)) => {
@@ -1050,7 +1116,7 @@ fn run_decoder(
             match dec.receive_frame() {
                 Ok(f) => {
                     decoded += 1;
-                    if !handle(f, &mut sinks) {
+                    if !feed(f, &mut pending, &mut handle, &mut sinks) {
                         break 'outer;
                     }
                 }
@@ -1066,6 +1132,14 @@ fn run_decoder(
                 Err(e) => return Err(e),
             }
         }
+        // Nothing queued behind this packet (live or slow input): do not sit on samples.
+        if rx.is_empty() {
+            if let Some(p) = pending.take() {
+                if !handle(p, &mut sinks) {
+                    break 'outer;
+                }
+            }
+        }
     }
     drop(rx);
     if !sinks.is_empty() {
@@ -1074,7 +1148,7 @@ fn run_decoder(
         loop {
             match dec.receive_frame() {
                 Ok(f) => {
-                    if !handle(f, &mut sinks) {
+                    if !feed(f, &mut pending, &mut handle, &mut sinks) {
                         break;
                     }
                 }
@@ -1095,6 +1169,12 @@ fn run_decoder(
             }
         }
     }
+    if let Some(p) = pending.take() {
+        if !sinks.is_empty() {
+            handle(p, &mut sinks);
+        }
+    }
+
     if errors > 5 {
         log_warn!("[{}] {} decoding errors in total", job.label, errors);
     }
@@ -1500,7 +1580,7 @@ fn encode_frame(
         }
     }
     let enc = st.enc.as_mut().unwrap();
-    enc.send_frame(&frame).map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
+    enc.send_frame_owned(frame).map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
     st.frames += 1;
     if job.primary_video {
         shared.frames.fetch_add(1, Ordering::Relaxed);
@@ -1990,8 +2070,19 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     let mut mux_tx: Vec<Sender<MuxMsg>> = Vec::new();
     let mut out_stops: Vec<Arc<AtomicBool>> = Vec::new();
     let mut mux_jobs = Vec::new();
+    // Queue depth by bytes, not only by count: with raw or lightly compressed video a deep
+    // queue is hundreds of megabytes of cold memory, which is slower than a short one that
+    // stays in the cache.
+    let biggest_picture = inputs
+        .iter()
+        .flat_map(|i| i.streams.iter())
+        .filter(|st| st.media_type() == MediaType::Video)
+        .map(|st| st.params.width * st.params.height * 3 / 2)
+        .max()
+        .unwrap_or(0);
+    let mux_cap = if biggest_picture == 0 { 256 } else { ((8 << 20) / biggest_picture).clamp(2, 256) };
     for o in &outputs {
-        let (tx, rx) = bounded::<MuxMsg>(256);
+        let (tx, rx) = bounded::<MuxMsg>(mux_cap);
         let out_stop = Arc::new(AtomicBool::new(false));
         let mut mopts = o.fo.private_options(OUTPUT_KNOWN, None);
         if let Some(v) = o.fo.get("r") {
@@ -2267,9 +2358,15 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     }
 
     // ---- start muxers, graphs, decoders, demuxers ----
+    let (mux_alive_tx, mux_alive_rx) = bounded::<()>(0);
     for (job, rx) in mux_jobs {
         let name = format!("mux:{}", job.url);
-        mux_handles.push(spawn(name, &shared, move |sh| run_muxer(job, rx, sh)));
+        let alive = mux_alive_tx.clone();
+        mux_handles.push(spawn(name, &shared, move |sh| {
+            // Dropped when this muxer ends, however it ends: wakes the progress loop at once.
+            let _alive = alive;
+            run_muxer(job, rx, sh)
+        }));
     }
     for job in graph_jobs {
         let name = format!("filter:{}", job.desc);
@@ -2287,23 +2384,38 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 continue;
             }
             let stream = inp.streams[s].clone();
+            // `-threads N` before `-i` applies to this input's decoders.
+            let dec_threads: usize = inp.opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
             let mut dopts = inp.opts.private_options(INPUT_KNOWN, Some(ident_of(&inp.streams, s)));
-            dopts.set("threads", threads_global.to_string());
+            dopts.set("threads", dec_threads.to_string());
+            // Single-threaded software H.264: decode closed GOPs on several cores.
+            let gop_parallel = |d: &fffmpeg_core::registry::CodecDesc| {
+                dec_threads != 1 && !few_frames && crate::gopdec::is_supported(d.id) && d.name == "libopenh264"
+            };
             let dec = match inp.opts.get_for("c", ident_of(&inp.streams, s)) {
                 Some(name) => {
                     let d = reg
                         .decoder_by_name(name)
                         .ok_or_else(|| Error::not_found(format!("unknown decoder '{name}'")))?;
-                    (d.decoder.unwrap())(&stream.params, &dopts)
+                    if gop_parallel(d) {
+                        crate::gopdec::GopParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, dec_threads)
+                            .map(|p| Box::new(p) as Box<dyn Decoder>)
+                    } else {
+                        (d.decoder.unwrap())(&stream.params, &dopts)
+                    }
                 }
                 None => match reg.decoder(stream.params.codec_id) {
+                    Some(d) if gop_parallel(d) => {
+                        crate::gopdec::GopParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, dec_threads)
+                            .map(|p| Box::new(p) as Box<dyn Decoder>)
+                    }
                     // Packets of these codecs are independent: decode them on several cores, in order.
                     Some(d)
-                        if threads_global != 1
+                        if dec_threads != 1
                             && crate::pardec::is_independent(d.id)
                             && !d.name.contains("videotoolbox") =>
                     {
-                        crate::pardec::ParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, threads_global)
+                        crate::pardec::ParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, dec_threads)
                             .map(|p| Box::new(p) as Box<dyn Decoder>)
                     }
                     // Only a handful of frames wanted (thumbnails): opening a hardware decoder session
@@ -2325,7 +2437,13 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                     stream.params.codec_id
                 )),
             })?;
-            let cap = if stream.media_type() == MediaType::Video { 64 } else { 256 };
+            let cap = if stream.params.codec_id == CodecId::RawVideo {
+                ((6 << 20) / (stream.params.width * stream.params.height * 3 / 2).max(1)).clamp(1, 64)
+            } else if stream.media_type() == MediaType::Video {
+                64
+            } else {
+                256
+            };
             let (tx, rx) = bounded::<Packet>(cap);
             routes[f][s].push(Route::Decode(tx));
             let job = DecJob {
@@ -2354,11 +2472,12 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         None => None,
     };
     let mut last_print = Instant::now();
+    drop(mux_alive_tx);
     loop {
-        if mux_handles.iter().all(|h| h.is_finished()) {
+        // Disconnects the moment the last muxer finishes; no polling delay at the end of a job.
+        if mux_alive_rx.recv_timeout(Duration::from_millis(100)) != Err(crossbeam_channel::RecvTimeoutError::Timeout) {
             break;
         }
-        std::thread::sleep(Duration::from_millis(20));
         if last_print.elapsed() >= Duration::from_millis(500) {
             last_print = Instant::now();
             if stats {

@@ -14,6 +14,15 @@ First public version.
 - Extensions: `-plan` (dry run), `-chunks` (chunk-parallel encoding), order-preserving
   parallel decoding for codecs with independent packets.
 
+### Performance
+- NEON kernels for the JPEG DCT and quantiser, PNG filters, the polyphase scaler and the
+  pixel format converter, with scalar fallbacks that give identical output.
+- Chunk-parallel MP3 and AAC decoding, GOP-parallel software H.264 decoding.
+- AV1 encoding through SVT-AV1 when the library is installed (rav1e otherwise).
+- Audio frames are merged into larger blocks between decoder and filters; raw video packets
+  move through the pipeline without being copied; the muxer wakes as soon as work arrives.
+- GIF encoding runs in parallel and takes a `-colors` option.
+
 ### Containers
 - MP4 / MOV (progressive, faststart, fragmented), Matroska / WebM, MPEG-TS, HLS, AVI, FLV, IVF,
   Ogg, WAV / RF64 / W64, AIFF, AU, CAF, FLAC, MP3, ADTS, AC-3 / E-AC-3, raw H.264 / HEVC / AV1,

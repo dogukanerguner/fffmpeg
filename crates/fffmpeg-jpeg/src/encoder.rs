@@ -10,7 +10,8 @@ use fffmpeg_core::{ColorInfo, ColorMatrix, ColorRange, Error, Options, PixelForm
 use rayon::prelude::*;
 use std::sync::Mutex;
 
-use crate::dct::{aan_scale, fdct_block};
+use crate::dct::aan_scale;
+use crate::kernel::{fdct_quant, RawBlock};
 use crate::tables::*;
 
 /// How the quantisation tables are chosen.
@@ -153,8 +154,12 @@ pub(crate) struct EncSettings {
     pub opts: EncodeOptions,
     /// Quantisation tables (luma, chroma) in natural order.
     qtab: [[u8; 64]; 2],
-    /// Reciprocal tables in the layout produced by [`fdct_block`], AAN scale folded in.
-    recip: [[f32; 64]; 2],
+    /// Reciprocal tables in the layout of the block kernel with the AAN scale folded in:
+    /// luma, chroma for full range samples, then luma, chroma for limited range samples
+    /// (which also fold in the gain of the range expansion).
+    recip: [[f32; 64]; 4],
+    /// The matching DC offsets (the constant part of the range expansion).
+    dc_offset: [f32; 4],
     std_codes: Box<[u32; 1024]>,
     /// Recycled per-picture work buffers (fresh large allocations are surprisingly
     /// expensive when many pictures are encoded concurrently).
@@ -171,18 +176,26 @@ const STD_TABLES: [(&[u8; 16], &[u8]); 4] = [
 impl EncSettings {
     pub(crate) fn new(opts: EncodeOptions) -> EncSettings {
         let qtab = opts.quant_tables();
-        let mut recip = [[0f32; 64]; 2];
-        for t in 0..2 {
+        // Limited ("TV") range -> full range: `full = sample * gain + offset`, relative to
+        // the level shift of 128 that the kernel applies.
+        let gain = [1.0, 1.0, 255.0 / 219.0, 255.0 / 224.0];
+        let offset = [0.0, 0.0, (128.0 - 16.0) * 255.0 / 219.0 - 128.0, 0.0];
+        let mut recip = [[0f32; 64]; 4];
+        let mut dc_offset = [0f32; 4];
+        for t in 0..4 {
+            let q = &qtab[t & 1];
             for n in 0..64 {
                 let (row, col) = (n / 8, n % 8);
-                recip[t][col * 8 + row] = (1.0 / (qtab[t][n] as f64 * aan_scale(col) * aan_scale(row) * 8.0)) as f32;
+                recip[t][col * 8 + row] = (gain[t] / (q[n] as f64 * aan_scale(col) * aan_scale(row) * 8.0)) as f32;
             }
+            // A constant `offset` on all 64 samples adds `64 * offset` to the kernel's DC term.
+            dc_offset[t] = (64.0 * offset[t] / (q[0] as f64 * 8.0)) as f32;
         }
         let mut std_codes = Box::new([0u32; 1024]);
         for (t, (bits, vals)) in STD_TABLES.iter().enumerate() {
             fill_codes(bits, vals, &mut std_codes[t * 256..(t + 1) * 256]);
         }
-        EncSettings { opts, qtab, recip, std_codes, pool: Mutex::new(Vec::new()) }
+        EncSettings { opts, qtab, recip, dc_offset, std_codes, pool: Mutex::new(Vec::new()) }
     }
 }
 
@@ -289,9 +302,9 @@ struct EComp<'a> {
     v: usize,
     /// 0 = luma tables, 1 = chroma tables.
     class: usize,
-    /// `Some((mul, add))`: samples are limited range and are mapped to level shifted
-    /// full range as `sample * mul + add`.
-    range: Option<(f32, f32)>,
+    /// Index of the kernel table: `class`, plus 2 for limited range samples (expanded
+    /// to full range on the fly).
+    table: usize,
 }
 
 #[derive(Default)]
@@ -315,6 +328,7 @@ struct RowBits {
 pub(crate) struct Scratch {
     rows: Vec<RowTokens>,
     bits: Vec<RowBits>,
+    blocks: Vec<QBlock>,
 }
 
 #[inline(always)]
@@ -324,93 +338,55 @@ fn dc_token(class: usize, diff: i32) -> u32 {
     ((class as u32 * 2) << 24) | (s << 16) | bits
 }
 
-/// Fetch an 8x8 block of samples (replicating the last column / row at the picture edge)
-/// and convert it to level shifted f32.
-#[inline(always)]
-fn load_block(c: &EComp, x0: usize, y0: usize) -> [[f32; 8]; 8] {
-    let mut raw = [[0u8; 8]; 8];
-    if x0 + 8 <= c.pw && y0 + 8 <= c.ph {
-        for (y, r) in raw.iter_mut().enumerate() {
-            let o = (y0 + y) * c.stride + x0;
-            r.copy_from_slice(&c.data[o..o + 8]);
-        }
-    } else {
-        for (y, r) in raw.iter_mut().enumerate() {
-            let yy = (y0 + y).min(c.ph - 1);
-            for (x, p) in r.iter_mut().enumerate() {
-                *p = c.data[yy * c.stride + (x0 + x).min(c.pw - 1)];
-            }
-        }
-    }
-    let mut px = [[0f32; 8]; 8];
-    match c.range {
-        None => {
-            for y in 0..8 {
-                for x in 0..8 {
-                    px[y][x] = (raw[y][x] as i32 - 128) as f32;
-                }
-            }
-        }
-        Some((mul, add)) => {
-            // limited ("TV") range -> full range on the fly
-            for y in 0..8 {
-                for x in 0..8 {
-                    px[y][x] = (raw[y][x] as f32 * mul + add).clamp(-128.0, 127.0);
-                }
-            }
-        }
-    }
-    px
+/// A quantised block between the transform and the tokeniser.
+#[derive(Clone, Copy)]
+pub(crate) struct QBlock {
+    /// Non-zero AC coefficients by zigzag position.
+    zz: u64,
+    dc: i32,
+    /// Coefficients in the transposed layout; only meaningful where `zz` has a bit set.
+    q: [i16; 64],
 }
 
-/// Transform, quantise and tokenise one block. Returns the quantised DC.
-#[inline(always)]
-fn tokenize_block(
-    px: &[[f32; 8]; 8],
-    recip: &[f32; 64],
-    bias: f32,
-    pred: &mut i32,
-    class: usize,
-    tokens: &mut Vec<u32>,
-) -> i32 {
-    let f = fdct_block(px);
-    let mut q = [0i16; 64];
-    let mut nz = [0u8; 64];
-    for i in 0..8 {
-        for j in 0..8 {
-            let x = f[i][j] * recip[i * 8 + j];
-            let r = ((x + bias.copysign(x)) as i32).clamp(-1023, 1023);
-            q[i * 8 + j] = r as i16;
-            nz[i * 8 + j] = (r != 0) as u8;
+const EMPTY_BLOCK: QBlock = QBlock { zz: 0, dc: 0, q: [0; 64] };
+
+/// Transform and quantise one row of blocks of a component, left to right.
+/// `y0` is the first sample row; samples beyond the picture replicate its last column / row.
+fn quantize_block_row(c: &EComp, y0: usize, recip: &[f32; 64], dc_offset: f32, bias: f32, out: &mut [QBlock]) {
+    let rows: [&[u8]; 8] = std::array::from_fn(|y| {
+        let o = (y0 + y).min(c.ph - 1) * c.stride;
+        &c.data[o..o + c.pw]
+    });
+    let inside = (c.pw / 8).min(out.len());
+    let (full, edge) = out.split_at_mut(inside);
+    let mut raw: RawBlock = [[0u8; 8]; 8];
+    for (bx, o) in full.iter_mut().enumerate() {
+        let x0 = bx * 8;
+        for (r, row) in raw.iter_mut().zip(rows.iter()) {
+            r.copy_from_slice(&row[x0..x0 + 8]);
         }
+        (o.dc, o.zz) = fdct_quant(&raw, recip, dc_offset, bias, &mut o.q);
     }
-    let dcx = f[0][0] * recip[0];
-    let dc = ((dcx + 0.5f32.copysign(dcx)) as i32).clamp(-1024, 1023);
-    // Non-zero bitmap in block layout, then permuted into zigzag order.
-    let mut nat = 0u64;
-    for r in 0..8 {
-        let w = u64::from_le_bytes([
-            nz[r * 8],
-            nz[r * 8 + 1],
-            nz[r * 8 + 2],
-            nz[r * 8 + 3],
-            nz[r * 8 + 4],
-            nz[r * 8 + 5],
-            nz[r * 8 + 6],
-            nz[r * 8 + 7],
-        ]);
-        nat |= (w.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (r * 8);
+    for (bx, o) in edge.iter_mut().enumerate() {
+        let x0 = (inside + bx) * 8;
+        for (r, row) in raw.iter_mut().zip(rows.iter()) {
+            for (x, p) in r.iter_mut().enumerate() {
+                *p = row[(x0 + x).min(c.pw - 1)];
+            }
+        }
+        (o.dc, o.zz) = fdct_quant(&raw, recip, dc_offset, bias, &mut o.q);
     }
-    nat &= !1;
-    let mut zz = 0u64;
-    while nat != 0 {
-        zz |= 1u64 << ZIGZAG_T_INV[nat.trailing_zeros() as usize];
-        nat &= nat - 1;
-    }
+}
+
+/// Append the tokens of one block: the DC difference, then (run, size) + value bits for
+/// every non-zero AC coefficient, ZRL for runs of 16 zeros and EOB.
+#[inline(always)]
+fn tokenize_block(b: &QBlock, pred: &mut i32, class: usize, tokens: &mut Vec<u32>) {
     tokens.reserve(80);
-    tokens.push(dc_token(class, dc - *pred));
-    *pred = dc;
-    let ac = ((class as u32 * 2 + 1) << 24) as u32;
+    tokens.push(dc_token(class, b.dc - *pred));
+    *pred = b.dc;
+    let ac = (class as u32 * 2 + 1) << 24;
+    let mut zz = b.zz;
     let mut prev = 0u32;
     while zz != 0 {
         let k = zz.trailing_zeros();
@@ -421,7 +397,7 @@ fn tokenize_block(
             tokens.push(ac | (0xF0 << 16));
             run -= 16;
         }
-        let v = q[ZIGZAG_T[k as usize] as usize] as i32;
+        let v = b.q[ZIGZAG_T[k as usize] as usize] as i32;
         let s = 32 - v.unsigned_abs().leading_zeros();
         let bits = (v + (v >> 31)) as u32 & ((1u32 << s) - 1);
         tokens.push(ac | ((run << 4 | s) << 16) | bits);
@@ -429,32 +405,74 @@ fn tokenize_block(
     if prev != 63 {
         tokens.push(ac);
     }
-    dc
 }
 
+/// Symbol statistics of a token list. Four interleaved tables keep consecutive
+/// occurrences of one symbol (very common: EOB after EOB) from waiting on each other.
+fn count_symbols(tokens: &[u32], hist: &mut [u32; 1024]) {
+    let mut h = [[0u32; 1024]; 3];
+    hist.fill(0);
+    let mut chunks = tokens.chunks_exact(4);
+    for c in &mut chunks {
+        hist[(c[0] >> 16) as usize & 1023] += 1;
+        h[0][(c[1] >> 16) as usize & 1023] += 1;
+        h[1][(c[2] >> 16) as usize & 1023] += 1;
+        h[2][(c[3] >> 16) as usize & 1023] += 1;
+    }
+    for &t in chunks.remainder() {
+        hist[(t >> 16) as usize & 1023] += 1;
+    }
+    for t in &h {
+        for (a, b) in hist.iter_mut().zip(t.iter()) {
+            *a += *b;
+        }
+    }
+}
+
+/// Tokenise one MCU row. `blocks` is scratch space.
+#[allow(clippy::too_many_arguments)]
 fn tokenize_row(
     comps: &[EComp],
-    recip: &[[f32; 64]; 2],
+    s: &EncSettings,
     bias: f32,
     my: usize,
     mcux: usize,
     want_hist: bool,
+    blocks: &mut Vec<QBlock>,
     out: &mut RowTokens,
 ) {
     out.tokens.clear();
+    // 1. transform + quantise, one component block row after the other
+    let total: usize = comps.iter().map(|c| c.v * c.h * mcux).sum();
+    if blocks.len() < total {
+        blocks.resize(total, EMPTY_BLOCK);
+    }
+    let mut base = [0usize; 3];
+    let mut at = 0;
+    for (i, c) in comps.iter().enumerate() {
+        base[i] = at;
+        let per_row = c.h * mcux;
+        for by in 0..c.v {
+            let (recip, dc_offset) = (&s.recip[c.table], s.dc_offset[c.table]);
+            quantize_block_row(c, (my * c.v + by) * 8, recip, dc_offset, bias, &mut blocks[at..at + per_row]);
+            at += per_row;
+        }
+    }
+    // 2. tokens in MCU order
     let mut pred = [0i32; 3];
+    for i in 0..comps.len() {
+        out.first_dc[i] = blocks[base[i]].dc;
+    }
     for mx in 0..mcux {
         for (i, c) in comps.iter().enumerate() {
-            let rc = &recip[c.class];
+            if mx == 0 {
+                out.first_tok[i] = out.tokens.len();
+            }
+            let per_row = c.h * mcux;
             for by in 0..c.v {
-                for bx in 0..c.h {
-                    let px = load_block(c, (mx * c.h + bx) * 8, (my * c.v + by) * 8);
-                    if mx == 0 && by == 0 && bx == 0 {
-                        out.first_tok[i] = out.tokens.len();
-                        out.first_dc[i] = tokenize_block(&px, rc, bias, &mut pred[i], c.class, &mut out.tokens);
-                    } else {
-                        tokenize_block(&px, rc, bias, &mut pred[i], c.class, &mut out.tokens);
-                    }
+                let o = base[i] + by * per_row + mx * c.h;
+                for b in &blocks[o..o + c.h] {
+                    tokenize_block(b, &mut pred[i], c.class, &mut out.tokens);
                 }
             }
         }
@@ -462,10 +480,7 @@ fn tokenize_row(
     out.last_dc = pred;
     if want_hist {
         let mut hist = out.hist.take().unwrap_or_else(|| Box::new([0u32; 1024]));
-        hist.fill(0);
-        for &t in &out.tokens {
-            hist[(t >> 16) as usize & 1023] += 1;
-        }
+        count_symbols(&out.tokens, &mut hist);
         out.hist = Some(hist);
     }
 }
@@ -491,48 +506,127 @@ fn emit_row(tokens: &[u32], codes: &[u32; 1024], out: &mut RowBits) {
 }
 
 /// Final byte stream writer: MSB first, inserts a zero byte after every 0xFF.
+///
+/// Bits are collected in `acc` and moved to the output a whole word at a time: the
+/// caller may `add` up to 56 bits between two calls of `flush`.
 struct StuffWriter {
+    /// Output buffer; only the first `pos` bytes are valid (the rest is headroom).
     out: Vec<u8>,
+    pos: usize,
     acc: u64,
+    /// Number of pending bits at the low end of `acc` (0..=7 after a flush).
     n: u32,
 }
 
 impl StuffWriter {
+    /// Continue after the bytes already in `out`.
+    fn new(mut out: Vec<u8>) -> StuffWriter {
+        let pos = out.len();
+        let room = out.capacity().max(pos + 64);
+        out.resize(room, 0);
+        StuffWriter { out, pos, acc: 0, n: 0 }
+    }
+
     #[inline(always)]
-    fn put(&mut self, v: u32, bits: u32) {
-        self.acc = (self.acc << bits) | v as u64;
+    fn add(&mut self, v: u64, bits: u32) {
+        self.acc = (self.acc << bits) | v;
         self.n += bits;
-        if self.n >= 32 {
-            self.n -= 32;
-            let x = (self.acc >> self.n) as u32;
-            let y = !x;
-            if y.wrapping_sub(0x0101_0101) & !y & 0x8080_8080 == 0 {
-                self.out.extend_from_slice(&x.to_be_bytes());
-            } else {
-                for b in x.to_be_bytes() {
-                    self.out.push(b);
-                    if b == 0xFF {
-                        self.out.push(0);
-                    }
+    }
+
+    /// Move all complete bytes to the output.
+    #[inline(always)]
+    fn flush(&mut self) {
+        debug_assert!(self.n < 64);
+        // The pending bits left aligned; everything below them is zero.
+        let x = (self.acc << (63 - self.n)) << 1;
+        let bytes = (self.n >> 3) as usize;
+        self.n &= 7;
+        if self.pos + 16 > self.out.len() {
+            self.grow();
+        }
+        let y = !x;
+        if y.wrapping_sub(0x0101_0101_0101_0101) & !y & 0x8080_8080_8080_8080 == 0 {
+            // No 0xFF anywhere: store the whole word, keep the complete bytes.
+            self.out[self.pos..self.pos + 8].copy_from_slice(&x.to_be_bytes());
+            self.pos += bytes;
+        } else {
+            for &b in &x.to_be_bytes()[..bytes] {
+                self.out[self.pos] = b;
+                self.pos += 1;
+                if b == 0xFF {
+                    self.out[self.pos] = 0;
+                    self.pos += 1;
                 }
             }
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let len = self.out.len();
+        self.out.resize(len + len / 2 + 4096, 0);
+    }
+
+    #[inline(always)]
+    fn put(&mut self, v: u32, bits: u32) {
+        self.add(v as u64, bits);
+        self.flush();
+    }
+
     /// Pad with one bits to the next byte boundary and write everything out.
     fn align(&mut self) {
+        self.flush();
         let pad = (8 - self.n % 8) % 8;
         if pad > 0 {
             self.put((1u32 << pad) - 1, pad);
         }
-        while self.n >= 8 {
-            self.n -= 8;
-            let b = (self.acc >> self.n) as u8;
-            self.out.push(b);
-            if b == 0xFF {
-                self.out.push(0);
-            }
+    }
+
+    /// Append raw bytes (markers); the stream must be byte aligned.
+    fn raw(&mut self, bytes: &[u8]) {
+        debug_assert_eq!(self.n, 0);
+        while self.pos + bytes.len() + 16 > self.out.len() {
+            self.grow();
         }
+        self.out[self.pos..self.pos + bytes.len()].copy_from_slice(bytes);
+        self.pos += bytes.len();
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.align();
+        self.out.truncate(self.pos);
+        self.out
+    }
+}
+
+/// Per symbol `(code << size) << 8 | (code length + size)`: everything the bit writer
+/// needs to append a token's code and value bits in one step.
+fn emit_table(codes: &[u32; 1024]) -> Box<[u64; 1024]> {
+    let mut t = Box::new([0u64; 1024]);
+    for (sym, (e, &c)) in t.iter_mut().zip(codes.iter()).enumerate() {
+        let size = sym as u32 & 15;
+        *e = (((c >> 8) as u64) << size) << 8 | ((c & 0xff) + size) as u64;
+    }
+    t
+}
+
+/// Entropy code a token list straight into the final stream.
+fn emit_tokens(tokens: &[u32], table: &[u64; 1024], wr: &mut StuffWriter) {
+    // Two tokens are at most 2 * 27 bits: they fit the accumulator next to the (up to
+    // seven) bits left over from the previous flush.
+    let mut pairs = tokens.chunks_exact(2);
+    for p in &mut pairs {
+        let e0 = table[(p[0] >> 16) as usize & 1023];
+        let e1 = table[(p[1] >> 16) as usize & 1023];
+        wr.add((e0 >> 8) | (p[0] & 0xffff) as u64, (e0 & 0xff) as u32);
+        wr.add((e1 >> 8) | (p[1] & 0xffff) as u64, (e1 & 0xff) as u32);
+        wr.flush();
+    }
+    for &t in pairs.remainder() {
+        let e = table[(t >> 16) as usize & 1023];
+        wr.add((e >> 8) | (t & 0xffff) as u64, (e & 0xff) as u32);
+        wr.flush();
     }
 }
 
@@ -628,15 +722,10 @@ fn encode_with_scratch(frame: &VideoFrame, s: &EncSettings, parallel: bool, scra
         if p.stride < pw || p.data.len() < p.stride * (ph - 1) + pw {
             return Err(Error::arg("mjpeg: frame plane is smaller than the picture"));
         }
-        let range = if !limited {
-            None
-        } else if i == 0 {
-            Some((255.0 / 219.0, -16.0 * 255.0 / 219.0 - 128.0))
-        } else {
-            Some((255.0 / 224.0, -128.0 * 255.0 / 224.0))
-        };
         let (ch, cv) = if i == 0 { (hs, vs) } else { (1, 1) };
-        comps.push(EComp { data: &p.data, stride: p.stride, pw, ph, h: ch, v: cv, class: (i > 0) as usize, range });
+        let class = (i > 0) as usize;
+        let table = class + 2 * limited as usize;
+        comps.push(EComp { data: &p.data, stride: p.stride, pw, ph, h: ch, v: cv, class, table });
     }
     let mcux = w.div_ceil(8 * hs);
     let mcuy = h.div_ceil(8 * vs);
@@ -650,16 +739,16 @@ fn encode_with_scratch(frame: &VideoFrame, s: &EncSettings, parallel: bool, scra
     let bias = s.opts.ac_rounding.clamp(0.0, 0.5);
     scratch.rows.resize_with(mcuy, RowTokens::default);
     scratch.bits.resize_with(mcuy, RowBits::default);
-    let Scratch { rows, bits } = scratch;
-    let make_row = |(my, r): (usize, &mut RowTokens)| {
+    let Scratch { rows, bits, blocks } = scratch;
+    let make_row = |blocks: &mut Vec<QBlock>, (my, r): (usize, &mut RowTokens)| {
         r.tokens.clear();
         r.tokens.reserve(per_row_guess);
-        tokenize_row(comps, &s.recip, bias, my, mcux, optimal, r);
+        tokenize_row(comps, s, bias, my, mcux, optimal, blocks, r);
     };
     if parallel {
-        rows.par_iter_mut().enumerate().for_each(make_row);
+        rows.par_iter_mut().enumerate().for_each_init(Vec::new, make_row);
     } else {
-        rows.iter_mut().enumerate().for_each(make_row);
+        rows.iter_mut().enumerate().for_each(|r| make_row(blocks, r));
     }
 
     // 2. DC prediction across row boundaries + statistics
@@ -707,14 +796,25 @@ fn encode_with_scratch(frame: &VideoFrame, s: &EncSettings, parallel: bool, scra
     }
     let codes: &[u32; 1024] = if optimal { &opt_codes } else { &s.std_codes };
 
-    // 4. entropy code the rows
-    let emit = |(r, b): (&RowTokens, &mut RowBits)| emit_row(&r.tokens, codes, b);
-    if parallel {
+    // 4. entropy code the rows (in parallel: every row into its own bit buffer)
+    let payload: usize = if parallel {
+        let emit = |(r, b): (&RowTokens, &mut RowBits)| emit_row(&r.tokens, codes, b);
         rows.par_iter().zip(bits.par_iter_mut()).for_each(emit);
+        bits.iter().map(|b| b.words.len() * 4 + 4).sum()
     } else {
-        rows.iter().zip(bits.iter_mut()).for_each(emit);
-    }
-    let payload: usize = bits.iter().map(|b| b.words.len() * 4 + 4).sum();
+        if optimal {
+            // Exact size of the entropy coded data before byte stuffing.
+            let nbits: u64 = hist
+                .iter()
+                .zip(codes.iter())
+                .enumerate()
+                .map(|(sym, (&n, &c))| n as u64 * ((c & 0xff) + (sym as u32 & 15)) as u64)
+                .sum();
+            (nbits / 8) as usize + 8
+        } else {
+            rows.iter().map(|r| r.tokens.len()).sum::<usize>()
+        }
+    };
 
     // 5. headers + concatenation
     let mut out = Vec::with_capacity(payload + payload / 32 + 1024);
@@ -766,23 +866,30 @@ fn encode_with_scratch(frame: &VideoFrame, s: &EncSettings, parallel: bool, scra
     sos.extend_from_slice(&[0, 63, 0]);
     push_segment(&mut out, 0xDA, &sos);
 
-    let mut wr = StuffWriter { out, acc: 0, n: 0 };
+    let mut wr = StuffWriter::new(out);
+    let table = if parallel { None } else { Some(emit_table(codes)) };
     let mut rst = 0u8;
-    for (my, b) in bits.iter().enumerate() {
+    for my in 0..mcuy {
         if my > 0 && is_restart(my) {
             wr.align();
-            wr.out.extend_from_slice(&[0xFF, 0xD0 + (rst & 7)]);
+            wr.raw(&[0xFF, 0xD0 + (rst & 7)]);
             rst = rst.wrapping_add(1);
         }
-        for &word in &b.words {
-            wr.put(word, 32);
-        }
-        if b.tail_bits > 0 {
-            wr.put(b.tail, b.tail_bits);
+        match &table {
+            // Straight from the tokens into the final stream.
+            Some(table) => emit_tokens(&rows[my].tokens, table, &mut wr),
+            None => {
+                let b = &bits[my];
+                for &word in &b.words {
+                    wr.put(word, 32);
+                }
+                if b.tail_bits > 0 {
+                    wr.put(b.tail, b.tail_bits);
+                }
+            }
         }
     }
-    wr.align();
-    let mut out = wr.out;
+    let mut out = wr.finish();
     out.extend_from_slice(&[0xFF, 0xD9]);
     Ok(out)
 }
@@ -817,11 +924,48 @@ mod tests {
 
     #[test]
     fn stuffing_writer() {
-        let mut w = StuffWriter { out: Vec::new(), acc: 0, n: 0 };
+        let mut w = StuffWriter::new(vec![7]);
         w.put(0xFF, 8);
         w.put(0x1, 3);
         w.put(0xFFFF_FFFF, 32);
-        w.align();
-        assert_eq!(w.out, vec![0xFF, 0, 0x3F, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0]);
+        assert_eq!(w.finish(), vec![7, 0xFF, 0, 0x3F, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0]);
+        // long runs without and with stuffing, in every bit phase, across buffer growth
+        for phase in 0..8u32 {
+            let mut w = StuffWriter::new(Vec::new());
+            let mut want = Vec::new();
+            w.put(0, phase);
+            let (mut acc, mut n) = (0u64, phase);
+            for i in 0..20_000u32 {
+                let (v, bits) = match i % 5 {
+                    0 => (0xFFFF, 16),
+                    1 => (i & 0x7ff, 11),
+                    2 => (0x1FF_FFFF, 27),
+                    3 => (i & 1, 1),
+                    _ => (0, 5),
+                };
+                w.add(v as u64, bits);
+                if i % 2 == 1 {
+                    w.flush();
+                }
+                acc = (acc << bits) | v as u64;
+                n += bits;
+                while n >= 8 {
+                    n -= 8;
+                    let b = (acc >> n) as u8;
+                    want.push(b);
+                    if b == 0xFF {
+                        want.push(0);
+                    }
+                }
+            }
+            if n > 0 {
+                let b = ((acc << (8 - n)) as u8) | (0xFF >> n);
+                want.push(b);
+                if b == 0xFF {
+                    want.push(0);
+                }
+            }
+            assert_eq!(w.finish(), want, "phase {phase}");
+        }
     }
 }

@@ -355,6 +355,239 @@ pub fn blit(dst: &mut VideoFrame, src: &VideoFrame, x: usize, y: usize) {
     }
 }
 
+/// Run `f` over every task, sharing them with the thread pool. The calling thread takes
+/// part in the work, so a frame never waits for a pool thread to wake up.
+///
+/// Every worker starts in a region of its own and walks forward over the tasks,
+/// claiming the ones nobody took: a worker handles neighbouring tasks in order (which
+/// lets `f` keep per-thread state between them), and one that runs on a slow core or
+/// woke up late simply ends up with fewer tasks.
+pub fn run_tasks<T: Send>(tasks: Vec<T>, f: impl Fn(T) + Sync) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    let n = tasks.len();
+    let helpers = rayon::current_num_threads().min(n).saturating_sub(1);
+    if helpers == 0 {
+        tasks.into_iter().for_each(f);
+        return;
+    }
+    // A task belongs to whoever flips its flag first, so its mutex is never contended.
+    let slots: Vec<(AtomicBool, Mutex<Option<T>>)> =
+        tasks.into_iter().map(|t| (AtomicBool::new(false), Mutex::new(Some(t)))).collect();
+    let joined = AtomicUsize::new(0);
+    let left = AtomicUsize::new(n);
+    let worker = || {
+        let first = joined.fetch_add(1, Ordering::Relaxed) % (helpers + 1) * n / (helpers + 1);
+        for k in 0..n {
+            if left.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            let (taken, slot) = &slots[(first + k) % n];
+            if taken.load(Ordering::Relaxed) || taken.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            left.fetch_sub(1, Ordering::Relaxed);
+            let task = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(t) = task {
+                f(t);
+            }
+        }
+    };
+    share_with_pool(&worker, helpers);
+}
+
+/// Call `f` on the current thread and, concurrently, on up to `helpers` pool threads.
+/// `f` must hand out its own work and return when none is left (see [`run_tasks`]).
+///
+/// Unlike a `rayon` scope this does not wait for pool threads that have not started
+/// `f` by the time the caller's own call returns: under load some helpers show up
+/// long after a frame's few hundred microseconds of work are done, and waiting for
+/// each of them to find that out would cost more than they contribute.
+fn share_with_pool(f: &(dyn Fn() + Sync), helpers: usize) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// The borrowed job with its lifetime erased.
+    struct JobRef(*const (dyn Fn() + Sync));
+    // SAFETY: the pointee is `Sync`; `Withdraw` below keeps it alive while it is used.
+    unsafe impl Send for JobRef {}
+    unsafe impl Sync for JobRef {}
+    /// Bit 0 of `state`: the call is closed, no helper may enter any more. The other
+    /// bits count the helpers currently running the job.
+    const CLOSED: usize = 1;
+    const HELPER: usize = 2;
+    struct Call {
+        job: JobRef,
+        state: AtomicUsize,
+        panicked: AtomicBool,
+        caller: std::thread::Thread,
+    }
+    /// Closes the call and waits for the helpers inside it, also when unwinding.
+    struct Withdraw<'a>(&'a Call);
+    impl Drop for Withdraw<'_> {
+        fn drop(&mut self) {
+            self.0.state.fetch_or(CLOSED, Ordering::AcqRel);
+            // Helpers still inside are finishing a task: usually a few microseconds.
+            let mut spins = 0u32;
+            while self.0.state.load(Ordering::Acquire) != CLOSED {
+                if spins < 4000 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else {
+                    // The last helper to leave a closed call wakes the caller.
+                    std::thread::park();
+                }
+            }
+        }
+    }
+
+    if helpers == 0 {
+        return f();
+    }
+    // SAFETY: only the lifetime changes. A helper dereferences the pointer strictly
+    // between registering in `state` (refused once CLOSED is set) and leaving it
+    // again, and `Withdraw` sets CLOSED and waits until no helper is registered before
+    // this function returns or unwinds — so the pointer is never used after `f` is gone.
+    let job =
+        JobRef(unsafe { std::mem::transmute::<*const (dyn Fn() + Sync + '_), *const (dyn Fn() + Sync + 'static)>(f) });
+    let call = Arc::new(Call {
+        job,
+        state: AtomicUsize::new(0),
+        panicked: AtomicBool::new(false),
+        caller: std::thread::current(),
+    });
+    let guard = Withdraw(&call);
+    for _ in 0..helpers {
+        let call = Arc::clone(&call);
+        rayon::spawn(move || {
+            let mut cur = call.state.load(Ordering::Acquire);
+            loop {
+                if cur & CLOSED != 0 {
+                    return;
+                }
+                match call.state.compare_exchange_weak(cur, cur + HELPER, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => break,
+                    Err(now) => cur = now,
+                }
+            }
+            // SAFETY: see above — the call was open when this helper registered.
+            if catch_unwind(AssertUnwindSafe(|| unsafe { (*call.job.0)() })).is_err() {
+                call.panicked.store(true, Ordering::Release);
+            }
+            if call.state.fetch_sub(HELPER, Ordering::AcqRel) - HELPER == CLOSED {
+                call.caller.unpark();
+            }
+        });
+    }
+    f();
+    drop(guard);
+    if call.panicked.load(Ordering::Acquire) {
+        panic!("a video filter worker panicked");
+    }
+}
+
+/// `n` bytes with unspecified contents, for buffers that are overwritten completely
+/// before anything reads them. Skipping the zero fill matters for full frames: zeroed
+/// megabyte-sized blocks come back from the allocator as untouched pages and every
+/// one of them faults on first use.
+pub fn bytes_for_overwrite(n: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(n);
+    // SAFETY: the capacity is `n` and `u8` has no invalid values or destructor; callers
+    // write every byte before the buffer is read (see the call sites).
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        v.set_len(n)
+    };
+    v
+}
+
+/// A frame with tight strides whose pixels are unspecified: the caller must overwrite
+/// every plane completely. Plane buffers are taken from `pool` when one fits (its
+/// previous contents are as good as anything else).
+pub fn frame_for_overwrite(format: PixelFormat, width: usize, height: usize, pool: &mut Vec<Vec<u8>>) -> VideoFrame {
+    let mut f = VideoFrame::new(format, 0, 0);
+    f.width = width;
+    f.height = height;
+    for (p, plane) in f.planes.iter_mut().enumerate() {
+        let stride = format.plane_row_bytes(p, width);
+        let n = stride * format.plane_height(p, height);
+        // The smallest pooled buffer that is large enough, unless it would pin far more
+        // memory than the plane needs.
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| buffer_fits(b.len(), b.capacity(), n))
+            .min_by_key(|(_, b)| b.capacity())
+            .map(|(i, _)| i);
+        plane.data = match best {
+            Some(i) => {
+                let mut b = pool.swap_remove(i);
+                b.truncate(n);
+                b
+            }
+            None => bytes_for_overwrite(n),
+        };
+        plane.stride = stride;
+    }
+    f
+}
+
+/// A pooled buffer of `len` bytes (capacity `cap`) can serve a plane of `n` bytes: it
+/// is large enough and does not pin far more memory than the plane needs.
+fn buffer_fits(len: usize, cap: usize, n: usize) -> bool {
+    len >= n && cap <= n.saturating_mul(4).max(1 << 16)
+}
+
+/// Give the plane buffers of a frame that is no longer needed to `pool`, as far as
+/// they can serve planes of the sizes in `wanted`; the rest is freed. The pool is
+/// bounded to two frames' worth of buffers.
+pub fn recycle_frame(f: VideoFrame, pool: &mut Vec<Vec<u8>>, wanted: &[usize]) {
+    for p in f.planes {
+        let useful = wanted.iter().any(|&n| n != 0 && buffer_fits(p.data.len(), p.data.capacity(), n));
+        if useful && pool.len() < 2 * wanted.len() {
+            pool.push(p.data);
+        }
+    }
+}
+
+/// Cut the rectangle `(x, y, w, h)` out of `f` without allocating: the rows are moved
+/// to the front of their planes, which become tightly packed. Returns false (leaving
+/// the frame untouched) when the rectangle does not fit the planes.
+pub fn crop_in_place(f: &mut VideoFrame, x: usize, y: usize, w: usize, h: usize) -> bool {
+    let infos = plane_infos(f.format);
+    let n = infos.len().min(f.planes.len());
+    let geom = |p: usize| {
+        let info = &infos[p];
+        ((x >> info.hs) * info.px, y >> info.vs, f.format.plane_row_bytes(p, w), f.format.plane_height(p, h))
+    };
+    for p in 0..n {
+        let (sx, sy, rb, rows) = geom(p);
+        let pl = &f.planes[p];
+        if rb == 0 || rows == 0 || sx + rb > pl.stride || pl.data.len() < (sy + rows - 1) * pl.stride + sx + rb {
+            return false;
+        }
+    }
+    for p in 0..n {
+        let (sx, sy, rb, rows) = geom(p);
+        let pl = &mut f.planes[p];
+        let stride = pl.stride;
+        if sx != 0 || sy != 0 || stride != rb {
+            // Row `r` moves towards the start of the buffer, so going top-down never
+            // overwrites a row that is still to be moved.
+            for r in 0..rows {
+                let o = (sy + r) * stride + sx;
+                pl.data.copy_within(o..o + rb, r * rb);
+            }
+        }
+        pl.data.truncate(rb * rows);
+        pl.stride = rb;
+    }
+    f.width = w;
+    f.height = h;
+    true
+}
+
 /// Copy the rectangle `(x, y, w, h)` of `src` into a new frame (properties copied).
 pub fn crop_frame(src: &VideoFrame, x: usize, y: usize, w: usize, h: usize) -> VideoFrame {
     let mut out = VideoFrame::new(src.format, w, h);
@@ -445,4 +678,79 @@ pub fn tight(f: VideoFrame) -> VideoFrame {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Every task runs exactly once, on whichever thread, and `run_tasks` only returns
+    /// when all of them are finished — thousands of times in a row.
+    #[test]
+    fn run_tasks_runs_everything_once() {
+        for round in 0..3000usize {
+            let n = 1 + round % 37;
+            let mut cells = vec![0u32; n];
+            let calls = AtomicUsize::new(0);
+            let tasks: Vec<(usize, &mut u32)> = cells.iter_mut().enumerate().collect();
+            run_tasks(tasks, |(i, cell)| {
+                *cell += i as u32 + 1;
+                calls.fetch_add(1, Ordering::Relaxed);
+            });
+            assert_eq!(calls.load(Ordering::Relaxed), n);
+            assert!(cells.iter().enumerate().all(|(i, c)| *c == i as u32 + 1), "round {round}");
+        }
+    }
+
+    /// Pool threads do join in when the tasks take long enough for them to arrive.
+    #[test]
+    fn run_tasks_uses_the_pool() {
+        if rayon::current_num_threads() < 2 {
+            return;
+        }
+        let ids = std::sync::Mutex::new(std::collections::HashSet::new());
+        run_tasks((0..64usize).collect(), |_| {
+            ids.lock().unwrap().insert(std::thread::current().id());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        });
+        assert!(ids.lock().unwrap().len() >= 2);
+    }
+
+    #[test]
+    fn run_tasks_propagates_panics() {
+        let r = std::panic::catch_unwind(|| {
+            run_tasks((0..64usize).collect(), |i| {
+                if i == 40 {
+                    panic!("boom");
+                }
+            })
+        });
+        assert!(r.is_err());
+        // The pool still works afterwards.
+        let done = AtomicUsize::new(0);
+        run_tasks((0..64usize).collect(), |_| {
+            done.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(done.load(Ordering::Relaxed), 64);
+    }
+
+    #[test]
+    fn pooled_frames() {
+        let mut pool = vec![vec![1u8; 100], vec![2u8; 5000], vec![3u8; 30]];
+        let f = frame_for_overwrite(PixelFormat::Gray8, 10, 10, &mut pool);
+        // The 100 byte buffer fits exactly; the others stay.
+        assert_eq!((f.planes[0].data.len(), f.planes[0].stride), (100, 10));
+        assert!(f.planes[0].data.iter().all(|v| *v == 1));
+        assert_eq!(pool.len(), 2);
+        let g = frame_for_overwrite(PixelFormat::Gray8, 20, 20, &mut pool);
+        assert_eq!(g.planes[0].data.len(), 400);
+        assert!(g.planes[0].data.iter().all(|v| *v == 2));
+        // Only buffers that can serve a wanted plane are kept, up to two frames' worth.
+        let mut pool = Vec::new();
+        recycle_frame(VideoFrame::new(PixelFormat::Yuv420p, 64, 64), &mut pool, &[1024, 256, 256]);
+        assert_eq!(pool.len(), 3);
+        recycle_frame(VideoFrame::new(PixelFormat::Yuv420p, 8, 8), &mut pool, &[1024, 256, 256]);
+        assert_eq!(pool.len(), 3);
+    }
 }

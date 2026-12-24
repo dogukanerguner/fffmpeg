@@ -161,6 +161,45 @@ fn mp3_matches_ffmpeg() {
     }
 }
 
+/// Chunk-parallel decoding (the default) must not change a single sample or timestamp
+/// compared with one sequential decoder (`threads=1`), whatever the reach of the bit
+/// reservoir.
+#[test]
+fn mpa_parallel_decode_is_bit_identical_to_sequential() {
+    need_ffmpeg!();
+    let dir = TempDir::new("mpa_par");
+    let cases: [(&str, u16, u32, &[&str], CodecId); 7] = [
+        ("par_cbr_192k.mp3", 2, 44100, &["-c:a", "libmp3lame", "-b:a", "192k"], CodecId::Mp3),
+        ("par_cbr_32k_mono.mp3", 1, 48000, &["-c:a", "libmp3lame", "-b:a", "32k"], CodecId::Mp3),
+        ("par_vbr_joint.mp3", 2, 44100, &["-c:a", "libmp3lame", "-q:a", "6", "-joint_stereo", "1"], CodecId::Mp3),
+        ("par_lsf_16k.mp3", 1, 22050, &["-c:a", "libmp3lame", "-b:a", "16k"], CodecId::Mp3),
+        ("par_lsf_8k.mp3", 1, 16000, &["-c:a", "libmp3lame", "-b:a", "8k"], CodecId::Mp3),
+        ("par_mpeg25_8k.mp3", 1, 8000, &["-c:a", "libmp3lame", "-b:a", "8k"], CodecId::Mp3),
+        ("par_layer2.mp2", 2, 48000, &["-c:a", "mp2", "-b:a", "128k"], CodecId::Mp2),
+    ];
+    for (name, channels, rate, args, codec) in cases {
+        let path = gen(&dir, name, channels, rate, 20.0, args);
+        let (packets, ..) = mpa_packets(&std::fs::read(&path).unwrap(), 1105);
+        let mut params = CodecParameters::audio(codec, rate, channels, SampleFormat::F32);
+        params.initial_padding = 1105;
+        let reg = registry();
+        let mut one = Options::new();
+        one.set("threads", "1");
+        let mut sequential = reg.make_decoder(&params, &one).unwrap();
+        let expected = decode_all(sequential.as_mut(), &packets);
+        assert_eq!(expected.errors, 0, "{name}");
+        for threads in ["0", "2", "7"] {
+            let mut opts = Options::new();
+            opts.set("threads", threads);
+            let mut parallel = reg.make_decoder(&params, &opts).unwrap();
+            let got = decode_all(parallel.as_mut(), &packets);
+            assert_eq!(got.errors, 0, "{name}");
+            assert_eq!(got.pts_list, expected.pts_list, "{name}: timestamps with threads={threads}");
+            assert!(got.data == expected.data, "{name}: samples differ with threads={threads}");
+        }
+    }
+}
+
 #[test]
 fn mp2_matches_ffmpeg_and_layer_is_taken_from_the_stream() {
     need_ffmpeg!();
