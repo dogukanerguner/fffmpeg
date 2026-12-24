@@ -695,9 +695,11 @@ fn mp4_with_trailing_moov_over_http() {
     // moov at the end: the reader seeks with range requests instead of downloading twice.
     let url = srv.url("/tail.mp4");
     let ours = packets(FFFPROBE, &url);
+    // (our requests only: taken before ffprobe fetches the same URL, whose request count
+    // depends on the ffmpeg version)
+    let reqs = srv.requests_for("/tail.mp4");
     assert_same_packets(&ours, &local, "mp4 (moov at end) over http vs local");
     assert_same_packets(&ours, &packets("ffprobe", &url), "mp4 over http vs ffprobe");
-    let reqs = srv.requests_for("/tail.mp4");
     assert!(reqs.iter().all(|r| r.header("range").is_some()));
     assert!(
         reqs.len() <= 4,

@@ -356,7 +356,8 @@ mod tests {
         let text = "ffconcat version 1.0\n# comment\nfile 'a b.mp4'\nduration 2.5\nfile /abs/c\\'d.mkv\ninpoint 1\noutpoint 00:00:03\n";
         let e = parse_list(text, Path::new("/base")).unwrap();
         assert_eq!(e.len(), 2);
-        assert_eq!(e[0].path, "/base/a b.mp4");
+        // (joined with the platform's separator: `/base\a b.mp4` on Windows)
+        assert_eq!(e[0].path, Path::new("/base").join("a b.mp4").to_string_lossy());
         assert_eq!(e[0].duration_us, Some(2_500_000));
         assert_eq!(e[1].path, "/abs/c'd.mkv");
         assert_eq!((e[1].inpoint_us, e[1].outpoint_us), (Some(1_000_000), Some(3_000_000)));

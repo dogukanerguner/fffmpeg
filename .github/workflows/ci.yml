@@ -26,7 +26,8 @@ jobs:
       - name: Build
         run: cargo build --workspace --release
       - name: Test
-        run: cargo test --workspace --release
+        # --no-fail-fast: one run shows every failing test binary, not just the first
+        run: cargo test --workspace --release --no-fail-fast
 
   pure-rust:
     name: pure Rust build (no bridges, no hardware)

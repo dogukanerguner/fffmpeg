@@ -53,10 +53,17 @@ fn check_file(dir: &TempDir, src: &str, tag: &str) {
     for (x, y) in a.streams().iter().zip(b.streams()) {
         assert_eq!(x.params.codec_id, y.params.codec_id);
         assert!(x.params.extradata == y.params.extradata, "{src}: extradata of stream {}", x.index);
-        assert_eq!(x.params.initial_padding, y.params.initial_padding);
+        assert_eq!(x.params.initial_padding, y.params.initial_padding, "{src}: initial padding of stream {}", x.index);
         assert_eq!(x.params.frame_rate, y.params.frame_rate);
         assert_eq!((x.params.sample_rate, x.params.channels), (y.params.sample_rate, y.params.channels));
-        assert_eq!(x.params.bits_per_sample, y.params.bits_per_sample);
+        // (ffmpeg before 7.0 stores FFV1 in the VfW mapping, whose BITMAPINFOHEADER has a bit
+        // count; the native V_FFV1 mapping we write has no such field)
+        let vfw_only = x.params.media_type == MediaType::Video
+            && x.params.codec_id == CodecId::Ffv1
+            && y.params.bits_per_sample == 0;
+        if !vfw_only {
+            assert_eq!(x.params.bits_per_sample, y.params.bits_per_sample, "{src}: bit depth of stream {}", x.index);
+        }
     }
     let (pa, pb) = (read_all(&mut a), read_all(&mut b));
     for (x, y) in pa.iter().zip(&pb) {
@@ -353,7 +360,20 @@ fn seeking() {
 
     for f in [&src, &ours, &piped, &live, &ours_live, &ours_reserved] {
         let mut d = open(f);
-        for (target_ms, want_key_ms) in [
+        // Key frames of the video stream as ffprobe sees them. ffmpeg 7+ stores the AAC
+        // priming as CodecDelay, so every file starts at 0 and the key frames sit on the
+        // 2 s grid of the table below. Older versions store the priming as a negative
+        // audio timestamp, which a stream copy to a pipe shifts away: there the whole
+        // file (key frames included) is 23 ms late.
+        let keys: Vec<i64> =
+            ffprobe_packets(f).iter().filter(|p| p.stream == 0 && p.key).filter_map(|p| p.pts).collect();
+        let shift = keys[0];
+        assert!((0..=24).contains(&shift), "{f}: first key frame at {shift} ms");
+        if shift != 0 {
+            eprintln!("{f}: starts at {shift} ms (ffmpeg without AAC CodecDelay); expecting shifted key frames");
+        }
+        assert!(keys.iter().enumerate().all(|(i, k)| *k == i as i64 * 2000 + shift), "{f}: key frames {keys:?}");
+        for (target_ms, grid_key_ms) in [
             (0, 0),
             (1, 0),
             (1999, 0),
@@ -364,6 +384,11 @@ fn seeking() {
             (19_990, 18_000),
             (500_000, 18_000),
         ] {
+            // the last key frame at or before the target (the first one when there is none)
+            let want_key_ms = keys.iter().rev().find(|k| **k <= target_ms).copied().unwrap_or(keys[0]);
+            if shift == 0 {
+                assert_eq!(want_key_ms, grid_key_ms, "{f}: key frame for {target_ms} ms");
+            }
             let got = after_seek(&mut d, target_ms * 1000);
             let video =
                 got.iter().find(|p| p.0 == 0).unwrap_or_else(|| panic!("{f}: no video after seek to {target_ms}"));
