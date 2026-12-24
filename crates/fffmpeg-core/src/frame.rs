@@ -294,11 +294,28 @@ pub struct AudioFrame {
     /// Timestamp of the first sample in `time_base` units.
     pub pts: Option<i64>,
     pub time_base: Rational,
+    /// Speaker positions as an ffmpeg channel mask (see `sample::channel_mask_names`);
+    /// 0 = unknown, the default layout of the channel count is assumed.
+    pub channel_mask: u64,
+    /// Mix levels the stream recommends for a downmix: centre, surround, LFE (AC-3).
+    pub downmix: Option<[f32; 3]>,
+    /// Gain that is still to be applied if the samples pass through an integer sample
+    /// format: the normalisation of a channel mixing matrix, which (like ffmpeg) is
+    /// only applied then. 1.0 = none.
+    pub int_gain: f32,
 }
 
 impl AudioFrame {
     pub fn new(data: AudioData, sample_rate: u32) -> AudioFrame {
-        AudioFrame { data, sample_rate, pts: None, time_base: Rational::new(1, sample_rate.max(1) as i64) }
+        AudioFrame {
+            data,
+            sample_rate,
+            pts: None,
+            time_base: Rational::new(1, sample_rate.max(1) as i64),
+            channel_mask: 0,
+            downmix: None,
+            int_gain: 1.0,
+        }
     }
     pub fn silence(format: SampleFormat, channels: usize, samples: usize, sample_rate: u32) -> AudioFrame {
         AudioFrame::new(AudioData::new(format, channels, samples), sample_rate)

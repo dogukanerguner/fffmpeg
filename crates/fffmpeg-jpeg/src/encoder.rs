@@ -353,6 +353,34 @@ const EMPTY_BLOCK: QBlock = QBlock { zz: 0, dc: 0, q: [0; 64] };
 /// Transform and quantise one row of blocks of a component, left to right.
 /// `y0` is the first sample row; samples beyond the picture replicate its last column / row.
 fn quantize_block_row(c: &EComp, y0: usize, recip: &[f32; 64], dc_offset: f32, bias: f32, out: &mut [QBlock]) {
+    #[cfg(target_arch = "x86_64")]
+    if fffmpeg_core::cpu::tier() >= fffmpeg_core::cpu::Tier::Avx2 {
+        // SAFETY: the tier says that the running CPU supports AVX2.
+        return unsafe { quantize_block_row_avx2(c, y0, recip, dc_offset, bias, out) };
+    }
+    quantize_block_row_with(c, y0, recip, dc_offset, bias, out, fdct_quant)
+}
+
+/// [`quantize_block_row`] compiled for AVX2, so that the block kernel of that tier is
+/// inlined into the loop over the blocks (one dispatch per row of blocks).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn quantize_block_row_avx2(c: &EComp, y0: usize, recip: &[f32; 64], dc_offset: f32, bias: f32, out: &mut [QBlock]) {
+    quantize_block_row_with(c, y0, recip, dc_offset, bias, out, |raw, recip, dc_offset, bias, q| {
+        crate::kernel::fdct_quant_avx2(raw, recip, dc_offset, bias, q)
+    })
+}
+
+#[inline(always)]
+fn quantize_block_row_with(
+    c: &EComp,
+    y0: usize,
+    recip: &[f32; 64],
+    dc_offset: f32,
+    bias: f32,
+    out: &mut [QBlock],
+    kernel: impl Fn(&RawBlock, &[f32; 64], f32, f32, &mut [i16; 64]) -> (i32, u64),
+) {
     let rows: [&[u8]; 8] = std::array::from_fn(|y| {
         let o = (y0 + y).min(c.ph - 1) * c.stride;
         &c.data[o..o + c.pw]
@@ -365,7 +393,7 @@ fn quantize_block_row(c: &EComp, y0: usize, recip: &[f32; 64], dc_offset: f32, b
         for (r, row) in raw.iter_mut().zip(rows.iter()) {
             r.copy_from_slice(&row[x0..x0 + 8]);
         }
-        (o.dc, o.zz) = fdct_quant(&raw, recip, dc_offset, bias, &mut o.q);
+        (o.dc, o.zz) = kernel(&raw, recip, dc_offset, bias, &mut o.q);
     }
     for (bx, o) in edge.iter_mut().enumerate() {
         let x0 = (inside + bx) * 8;
@@ -374,7 +402,7 @@ fn quantize_block_row(c: &EComp, y0: usize, recip: &[f32; 64], dc_offset: f32, b
                 *p = row[(x0 + x).min(c.pw - 1)];
             }
         }
-        (o.dc, o.zz) = fdct_quant(&raw, recip, dc_offset, bias, &mut o.q);
+        (o.dc, o.zz) = kernel(&raw, recip, dc_offset, bias, &mut o.q);
     }
 }
 

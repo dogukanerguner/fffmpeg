@@ -1,0 +1,97 @@
+# Head-to-head benchmark against the distribution's ffmpeg on GitHub's Linux runners,
+# x86-64 and AArch64. The numbers in the README come from an Apple M5; this workflow is
+# where the Linux figures come from. Shared runners are noisy (2-4 vCPUs, neighbours on
+# the same host), so read the result as an order of magnitude, not as a lab measurement.
+#
+# Run it by hand (Actions -> Bench -> Run workflow) or wait for the weekly run. The
+# report is written to the job summary and uploaded as the artifact `bench-<arch>`.
+name: Bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Runs per job (the best wall-clock time counts)
+        required: false
+        default: "5"
+      only:
+        description: Only jobs whose name contains this text (empty = all)
+        required: false
+        default: ""
+  schedule:
+    # Mondays 03:17 UTC
+    - cron: "17 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  bench:
+    name: bench (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.arch }}
+      - name: Install ffmpeg and optional build inputs
+        run: |
+          sudo apt-get update
+          # ffmpeg / ffprobe: the opponent and the referee. nasm: lets the bundled
+          # OpenH264 build its x86 assembly (it builds without, only slower).
+          sudo apt-get install -y ffmpeg nasm pkg-config
+          # SVT-AV1: the bridge needs the 4.x ABI. An older distribution package makes
+          # the build disable the bridge with a warning, and the benchmark then lists
+          # the AV1 jobs as skipped.
+          sudo apt-get install -y libsvtav1enc-dev || echo "libsvtav1enc-dev is not available"
+          pkg-config --modversion SvtAv1Enc || true
+      - name: Describe the machine
+        run: |
+          uname -srm
+          nproc
+          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Core|Flags|Features' || true
+          ffmpeg -hide_banner -version | head -n 1
+      - name: Build (release)
+        run: cargo build --release -p fffmpeg
+      - name: Benchmark
+        env:
+          RUNS: ${{ github.event.inputs.runs || '5' }}
+          ONLY: ${{ github.event.inputs.only || '' }}
+        run: |
+          case "$RUNS" in ''|*[!0-9]*) echo "runs must be a number"; exit 1 ;; esac
+          python3 scripts/bench.py --runs "$RUNS" --only "$ONLY" \
+            --out "bench-${{ matrix.arch }}.md" --json "bench-${{ matrix.arch }}.json" \
+            --note "GitHub-hosted runner (${{ matrix.os }}), shared hardware: timings are noisy."
+      - name: Report
+        if: always()
+        run: |
+          if [ -f "bench-${{ matrix.arch }}.md" ]; then
+            cat "bench-${{ matrix.arch }}.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The benchmark did not produce a report." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.arch }}
+          path: |
+            bench-${{ matrix.arch }}.md
+            bench-${{ matrix.arch }}.json
+          if-no-files-found: warn

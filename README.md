@@ -39,7 +39,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | MP4 / MOV / M4A / 3GP (progressive, faststart, fragmented) | ✓ | ✓ |
 | Matroska / WebM | ✓ | ✓ |
 | MPEG-TS, M2TS | ✓ | ✓ |
-| HLS (MPEG-TS segments, local playlists) | ✓ | ✓ |
+| HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS segments) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
@@ -59,6 +59,9 @@ hundreds of people; this project covers the common paths and is honest about the
 |---|---|---|
 | FLAC | ✓ | ✓ |
 | AAC-LC | ✓ | ✓ |
+| HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
+| H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
+| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | — |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
@@ -76,7 +79,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | AV1 | ✓ | ✓ | rav1d, rav1e | Rust + assembly |
 | AV1 (encode, when the library is installed) | – | ✓ | SVT-AV1 4.x, found at build time | **C** |
 | WebP | ✓ | ✓ | image-webp | Rust |
-| H.264 (software) | ✓ | ✓ | Cisco OpenH264 | **C++** |
+| H.264 (software encoder; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -117,6 +120,32 @@ The usual options work as in ffmpeg: `-i`, `-f`, `-c[:spec]`, `-map`, `-ss`, `-t
 `-stats`, `-benchmark`, and pass-through of codec / muxer private options (`-crf`,
 `-preset`, `-movflags`, `-hls_time`, …).
 
+#### Network input
+
+`-i` (and `fffprobe`, concat lists, HLS playlists) accepts `http://` and `https://` URLs. The client is
+pure Rust (TLS by rustls with the bundled Mozilla root certificates), keeps connections alive, follows
+redirects, seeks with HTTP range requests (an MP4 with its index at the end is read without downloading
+it twice) and resumes a dropped connection at the byte where it stopped. ffmpeg's option names apply,
+before `-i`:
+
+| option | effect |
+|---|---|
+| `-rw_timeout <µs>` (`-timeout`) | Socket connect / read / write timeout. A stalled server ends in an I/O error instead of a hang. Default: none for reads, 30 s to connect. |
+| `-user_agent`, `-referer`, `-headers "K: V\r\n…"`, `-cookies` | Request headers. The default `User-Agent` is `fffmpeg/<version>`. |
+| `-reconnect 1` | Reconnect on any read error, timeouts included, with exponential back-off. `0`: never. Unset: up to 3 attempts after a dropped connection. |
+| `-reconnect_streamed 1` | Also reconnect streams the server cannot resume by range (live streams continue from the live point). |
+| `-reconnect_delay_max <s>`, `-reconnect_max_retries <n>` | Bounds for the above (default 120 s). |
+| `-seekable -1/0/1`, `-http_persistent 0/1`, `-http_proxy URL` | Range seeking auto / off / forced; keep-alive (default on); proxy. |
+| `-live_start_index <n>` | HLS live: first segment, counted from the end when negative (default −3). |
+| `-max_reload <n>`, `-seg_max_retry <n>` | HLS live: idle playlist reloads before the stream is considered over (default 3); extra attempts per segment (default 0, a failing segment is skipped with a warning). |
+| `-hls_variant <n>` | HLS: play variant *n* of a master playlist instead of the highest `BANDWIDTH` (FFFmpeg extension). |
+| `-fflags +discardcorrupt` | Drop packets assembled across lost or erroneous MPEG-TS packets (continuity counter jumps, `transport_error_indicator`, truncated PES). |
+
+`-fflags +genpts/+igndts/+nobuffer`, `-err_detect`, `-allowed_extensions`, `-protocol_whitelist` and
+`-multiple_requests` are accepted for command line compatibility and have no effect. HLS input plays one
+variant (plus the default alternate audio rendition of its group) rather than exposing every variant as a
+program; timestamps stay continuous across `EXT-X-DISCONTINUITY`. TLS certificates are always verified.
+
 `fffprobe` supports `-show_format`, `-show_streams`, `-show_packets`, `-show_chapters`,
 `-show_entries`, `-select_streams`, `-count_packets` and the `default`, `json`, `csv`,
 `flat` and `compact` writers.
@@ -133,8 +162,6 @@ The usual options work as in ffmpeg: `-i`, `-f`, `-c[:spec]`, `-map`, `-ss`, `-t
   FLAC, BMP, TIFF, QOI, …), on by default.
 * **Chunk-parallel audio decoding**: MP3 and AAC files are parsed serially and rendered
   on all cores.
-* **GOP-parallel software H.264 decoding**: the stream is split at IDR frames and the
-  groups are decoded on all cores (see the limitations for what this costs in memory).
 * **Parallel PNG**: PNG files are compressed in bands on all cores. Files written this way
   carry a small ancillary chunk (`ffBD`) that lets FFFmpeg decode them in parallel too;
   every other PNG reader ignores it.
@@ -158,8 +185,17 @@ Feature groups of the `fffmpeg` crate:
 | `vpx-experimental` | – | Software VP8 / VP9 decoders. Off by default: the two backing crates are very new and have not been audited |
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
-hardware codecs are macOS-only, so on other platforms H.264 uses OpenH264 and there is no
-HEVC or ProRes codec yet.
+hardware codecs are macOS-only, so on other platforms H.264 is decoded by the native decoder and
+encoded by OpenH264, and there is no HEVC or ProRes codec yet.
+
+SIMD: on AArch64 the NEON kernels are compiled in unconditionally. On x86-64 the binary
+is built for the baseline (SSE2) and carries SSSE3, SSE4.1 (+PCLMULQDQ) and AVX2 versions
+of the kernels; the best tier the CPU supports is detected once at start-up, so one
+binary runs on any x86-64 machine and no `-C target-cpu` flag is needed. All tiers
+produce identical output. `FFFMPEG_SIMD=scalar|sse2|ssse3|sse4.1|avx2` caps the tier
+(for debugging, or to reproduce what an older CPU runs). The bundled OpenH264 builds its
+x86 assembly when `nasm` is on the PATH; rav1e / rav1d assembly on x86 is opt-in
+(`--features fffmpeg-codecs-video/asm`, also needs `nasm`).
 
 ## Testing
 
@@ -183,39 +219,55 @@ Measured on an Apple M5 (10 cores) against ffmpeg 8.1.2, best of 15 alternating 
 The machine was not idle, and rows moved by up to about ±15 % between two full runs
 (short jobs by more), so treat differences smaller than that as a tie.
 
-**34 jobs: fffmpeg at least 10 % faster in 27, within ±10 % in 6, at least 10 % slower in 1.**
-Geometric mean speed-up: audio 2.66×, container 1.51×, video 1.41×, overall 1.77×.
+**These numbers are from one Apple Silicon machine and say nothing certain about x86.**
+The hand-written kernels exist for both architectures: NEON on AArch64, and on x86-64
+SSE2 / SSSE3 / AVX2 versions picked at run time from what the CPU supports (JPEG
+DCT + quantiser, PNG Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`,
+the pixel format converter and the audio resampler; see [Building](#building)). Every
+tier is tested to give the same bytes as the portable code, but how fast FFFmpeg is next
+to ffmpeg on an x86-64 Linux server has not been published here yet: the `Bench`
+workflow (`.github/workflows/bench.yml`, run by hand or weekly) runs this same benchmark
+on GitHub's x86-64 and AArch64 Linux runners and attaches the table to the run. Until
+its results are checked into `docs/`, measure on your own hardware with
+`python3 scripts/bench.py` before relying on any ratio above. There is no hardware codec
+path on Linux (no VAAPI / NVENC / QSV), so the hardware rows do not apply there and
+H.264 runs in software.
+
+**39 jobs: fffmpeg at least 10 % faster in 32, within ±10 % in 7, at least 10 % slower in none.**
+Geometric mean speed-up: audio 2.58×, container 1.51×, video 1.47×, overall 1.89×.
 
 | Where FFFmpeg is ahead | ffmpeg | fffmpeg | |
 |---|---:|---:|---:|
-| `loudnorm`, 5 min stereo ¹ | 7.05 s | 0.73 s | 9.6× |
-| WAV → AAC 128k (native encoder vs ffmpeg's native `aac`) | 2.05 s | 0.24 s | 8.6× |
-| 1080p → MJPEG | 0.33 s | 0.09 s | 3.6× |
+| `loudnorm`, 5 min stereo ¹ | 7.02 s | 0.75 s | 9.4× |
+| WAV → AAC 128k (native encoder vs ffmpeg's native `aac`) | 2.04 s | 0.24 s | 8.6× |
+| AC-3 5.1 decode / E-AC-3 5.1 decode | 0.30 s / 0.29 s | 0.08 s | 3.6× / 3.5× |
 | MP3 decode | 0.21 s | 0.06 s | 3.6× |
-| WAV → FLAC (bit-exact output) | 0.38 s | 0.11 s | 3.3× |
-| AAC decode | 0.18 s | 0.06 s | 3.1× |
-| `gblur`, 1080p | 1.22 s | 0.39 s | 3.1× |
-| `eq` + `hue` + `unsharp`, 1080p | 0.70 s | 0.24 s | 3.0× |
-| 44.1 → 48 kHz resample | 0.07 s | 0.03 s | 2.7× |
-| WAV → MP3 128k (rusty_mp3 vs libmp3lame) ² | 1.76 s | 0.75 s | 2.3× |
-| `atempo=1.25` | 0.25 s | 0.11 s | 2.2× |
-| PNG decode, MJPEG decode | | | 2.1× |
-| 1080p → 720p scale (bicubic, lanczos) | | | 1.6–1.8× |
-| WAV → Opus (opus-pure vs libopus) ² | 1.40 s | 0.85 s | 1.6× |
-| 720p → GIF ³ | 0.05 s | 0.03 s | 1.6× |
-| Remuxing (MP4 ↔ MKV, MP4 → TS), jobs of about 50 ms | | | 1.4–1.7× |
-| FLAC decode, PNG encode | | | 1.4–1.5× |
-| 1080p → H.264 software (OpenH264 vs libx264 veryfast) ² | 0.63 s | 0.50 s | 1.3× |
+| HE-AAC v1 decode | 0.26 s | 0.07 s | 3.5× |
+| 1080p → MJPEG | 0.35 s | 0.10 s | 3.4× |
+| WAV → FLAC (bit-exact output) | 0.38 s | 0.12 s | 3.3× |
+| `gblur`, 1080p | 1.40 s | 0.44 s | 3.2× |
+| AAC-LC decode | 0.15 s | 0.05 s | 2.9× |
+| `eq` + `hue` + `unsharp`, 1080p | 0.84 s | 0.34 s | 2.5× |
+| 44.1 → 48 kHz resample | 0.07 s | 0.03 s | 2.5× |
+| WAV → MP3 128k (rusty_mp3 vs libmp3lame) ² | 1.74 s | 0.75 s | 2.3× |
+| `atempo=1.25` | 0.25 s | 0.11 s | 2.3× |
+| PNG decode | 0.17 s | 0.08 s | 2.0× |
+| AC-3 5.1 → stereo 16 kHz WAV, thumbnail from a seek | | | 1.9× |
+| WAV → Opus (opus-pure vs libopus) ², MJPEG decode | | | 1.7× |
+| Remuxing (MP4 ↔ MKV, MP4 → TS), jobs of about 40 ms; 720p → GIF ³ | | | 1.4–1.7× |
+| FLAC decode, PNG encode, 1080p → 720p scale (bicubic, lanczos) | | | 1.35–1.5× |
+| 1080p → H.264 software (OpenH264 vs libx264 veryfast) ² | 0.56 s | 0.43 s | 1.3× |
+| **H.264 1080p software decode, one thread** (bit-exact output) | 3.65 s | 3.09 s | 1.18× |
+| **H.264 1080p software decode, all cores** (bit-exact output) | 0.74 s | 0.65 s | 1.14× |
+| HE-AAC v2 decode, EQ + compressor chain | | | 1.1× |
 
-| Where ffmpeg is ahead | ffmpeg | fffmpeg | |
-|---|---:|---:|---:|
-| H.264 software decode (OpenH264 vs ffmpeg's decoder) ² | 0.71 s | 1.76 s | 0.40× |
+There is no job in this list where ffmpeg is at least 10 % ahead.
 
 | A tie | |
 |---|---|
-| Hardware H.264 / HEVC transcoding | 0.99–1.00× — both tools drive the same Apple encoder |
-| AV1 encoding | 1.00× — both tools drive the same SVT-AV1 library and write the same bytes |
-| H.264 hardware decode, EQ + compressor chain, upscale, `hstack` graph | 0.95–1.13× |
+| Hardware H.264 / HEVC transcoding | 1.00× — both tools drive the same Apple encoder |
+| AV1 encoding | 0.97–1.01× — both tools drive the same SVT-AV1 library |
+| AudioToolbox AAC encode, upscale, `hstack` graph | 1.00–1.09× |
 
 ¹ Not the same algorithm: ffmpeg's `loudnorm` resamples to 192 kHz internally, FFFmpeg's works at the input rate.
 The outputs are both valid R128-normalised audio but are not sample-identical.
@@ -230,24 +282,31 @@ This list is long on purpose.
 
 **Missing entirely**
 
-* Network protocols: no `http://`, `rtmp://`, `rtsp://`, `srt://`, `udp://` input or output. Files and pipes only.
+* Network protocols: **input** over `http://` and `https://` works (see *Network input* above), including
+  HLS playlists (VOD and live, AES-128). Everything else is missing: no `rtmp://`, `rtsp://`, `srt://`,
+  `udp://` / `rtp://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2, and no network
+  **output** of any kind (outputs are files and pipes only; the HLS muxer writes to disk).
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
-  encoders, no AC-3 / E-AC-3 / DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
-  no VP8/VP9 encoder; no 10-bit H.264; no HE-AAC (SBR/PS) — the AAC-LC core is decoded at half rate;
-  no interlaced H.264 in the software decoder.
+  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no AC-3 /
+  E-AC-3 encoder (decoding is native; E-AC-3 enhanced coupling is not supported, as in ffmpeg);
+  no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
+  monochrome (4:0:0) H.264 is not decoded.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
-* No `-hwaccel` selection logic: on macOS the hardware codecs are simply preferred; elsewhere there is no hardware path.
+* `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
+  HEVC and ProRes always use VideoToolbox. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
 * Two-pass rate control (`-pass`), `-copyts`, `-vsync`/`-fps_mode` modes other than the default, `-attach`, `-dump_attachment`.
 
 **Works, with caveats**
 
-* **Software H.264 decoding is slow**: OpenH264 is single-threaded. FFFmpeg decodes groups of pictures in parallel, which
-  brings it from about 10× to about 2.5× slower than ffmpeg's decoder at 1080p, uses roughly twice the CPU time and can
-  hold up to about 1.5 GiB of decoded frames. Streams with very long GOPs fall back to one thread. On macOS the hardware
-  decoder is used by default, so this only matters with `-c:v libopenh264` before `-i` or on other platforms.
-  It is also not bit-exact with ffmpeg on B-frames (differences of at most 3 code values, PSNR ≥ 60 dB).
+* **Native H.264 decoder**: frame-threaded, bit-exact with ffmpeg on the test corpus at every thread count, and
+  faster than ffmpeg's decoder in the benchmark above. It holds about 1.6× the memory of ffmpeg's at 10 threads
+  (184 MB against 113 MB at 1080p). Interlaced streams (field pictures, MBAFF and
+  mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
+  1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
+  does not take (10-bit, 4:2:2 / 4:4:4, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
+  not bit-exact with ffmpeg on B-frames.
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
   library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when
   many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.
@@ -280,7 +339,7 @@ crates/
   fffmpeg-core/           data model, traits, registry, I/O, bit readers, pixel conversion, expressions
   fffmpeg/                the engine: CLI parsing, filter graph, threaded pipeline, fffmpeg + fffprobe binaries
   fffmpeg-mp4, -matroska, -mpegts, -formats, -audio, -pcm, -image, -jpeg, -raw     containers + native codecs
-  fffmpeg-aac             native AAC-LC encoder / decoder
+  fffmpeg-aac             native AAC-LC encoder, AAC-LC / HE-AAC / HE-AAC v2 decoder
   fffmpeg-vfilters, -vfx, -afilters                                              filters
   fffmpeg-codecs-audio, -codecs-video, -videotoolbox                             bridges
 docs/ARCHITECTURE.md      the contracts between the crates
@@ -294,6 +353,9 @@ thread per stage — demux, decode, filter graph, encode, mux — connected by b
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
+
+The SBR tables of the HE-AAC decoder (QMF window, noise table, Huffman tables) are the values of
+ISO/IEC 14496-3 and were transcribed from the Apache-2.0 licensed libxaac table sources.
 
 Third-party libraries keep their own licenses (MPL-2.0 for Symphonia, BSD for OpenH264,
 rav1e, rav1d, opus-pure and vorbis-enc). OpenH264 is compiled from source; if you

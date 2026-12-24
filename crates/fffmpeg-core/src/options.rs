@@ -9,6 +9,26 @@ pub struct Options(pub Vec<(String, String)>);
 /// Metadata tags (title, artist, ...). Lookup is case-insensitive.
 pub type Metadata = Options;
 
+/// Is `name` switched on in an ffmpeg flags value (`+genpts+discardcorrupt`, `nobuffer`,
+/// `+a-b`)? The last mention wins.
+pub fn flag_enabled(flags: &str, name: &str) -> bool {
+    let mut on = false;
+    let mut sign = '+';
+    let mut cur = String::new();
+    for c in flags.chars().chain(std::iter::once('+')) {
+        if c == '+' || c == '-' {
+            if cur.trim() == name {
+                on = sign == '+';
+            }
+            cur.clear();
+            sign = c;
+        } else {
+            cur.push(c);
+        }
+    }
+    on
+}
+
 impl Options {
     pub fn new() -> Self {
         Options(Vec::new())
@@ -163,6 +183,15 @@ pub fn unescape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flags() {
+        assert!(flag_enabled("+discardcorrupt", "discardcorrupt"));
+        assert!(flag_enabled("discardcorrupt", "discardcorrupt"));
+        assert!(flag_enabled("+genpts+discardcorrupt+nobuffer", "discardcorrupt"));
+        assert!(!flag_enabled("+genpts", "discardcorrupt"));
+        assert!(!flag_enabled("+discardcorrupt-discardcorrupt", "discardcorrupt"));
+        assert!(!flag_enabled("", "x"));
+    }
     #[test]
     fn parse_opts() {
         let o = Options::parse("w=640:h=480:expr='a:b'", ':');

@@ -1,0 +1,19 @@
+[package]
+name = "fffmpeg-net"
+description = "FFFmpeg: HTTP/HTTPS input and the HLS demuxer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true
+aes = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
+
+[features]
+default = ["http"]
+# The HTTP/HTTPS client (own HTTP/1.1 transport, TLS by rustls). Without it only local
+# playlists can be read.
+http = ["dep:rustls", "dep:webpki-roots"]

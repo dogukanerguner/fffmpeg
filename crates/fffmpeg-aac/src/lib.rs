@@ -1,9 +1,11 @@
-//! Native, pure-Rust AAC-LC codec for FFFmpeg.
+//! Native, pure-Rust AAC codec for FFFmpeg.
 //!
 //! * encoder `aac`: AAC-LC, 1–6 channels, 8–96 kHz, CBR/ABR with bit reservoir or
 //!   constant-quality VBR (`q`), block switching, M/S stereo.
 //! * decoder `aac`: AAC-LC, up to 8 channels, with M/S, intensity stereo, PNS, TNS,
-//!   pulse data and both window shapes. HE-AAC is reported as unsupported.
+//!   pulse data and both window shapes; HE-AAC (spectral band replication, per
+//!   element, also multichannel) and HE-AAC v2 (parametric stereo). Raw frames with an
+//!   AudioSpecificConfig, ADTS and LOAS / LATM.
 use fffmpeg_core::{CodecDesc, CodecId, Registry, SampleFormat};
 
 pub mod adts;
@@ -11,8 +13,13 @@ mod bits;
 pub mod decoder;
 pub mod encoder;
 mod huff;
+mod latm;
 mod mdct;
+mod ps;
 mod psy;
+mod sbr;
+mod sbr_dsp;
+mod sbr_tables;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -35,7 +42,7 @@ pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         decoder: Some(decoder::make_decoder),
         // Above `aac_at` (5): measured about three times faster end to end. Streams this
-        // decoder reports as unsupported (HE-AAC) fall through to the next candidate.
+        // decoder reports as unsupported fall through to the next candidate.
         priority: 6,
         ..CodecDesc::new(CodecId::Aac, "aac", "AAC (Advanced Audio Coding), native AAC-LC")
     });

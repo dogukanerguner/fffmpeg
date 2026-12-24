@@ -1,11 +1,19 @@
-//! AAC-LC decoder (ISO/IEC 14496-3 subpart 4): raw_data_block parsing with SCE, CPE,
+//! AAC decoder (ISO/IEC 14496-3 subpart 4): raw_data_block parsing with SCE, CPE,
 //! LFE, CCE (parsed, coupling not applied), DSE, PCE and FIL elements; section,
 //! scalefactor and spectral decoding; pulse data, M/S, intensity stereo, perceptual
 //! noise substitution, TNS; IMDCT with block switching and sine / KBD windows.
 //!
-//! Packets are raw AAC frames (AudioSpecificConfig in `extradata`) or ADTS frames.
-//! HE-AAC (SBR / PS), Main, SSR, LTP and 960-sample framing are reported as
-//! `Unsupported`.
+//! HE-AAC: the SBR payload of every element is taken from the fill elements and
+//! rendered by [`crate::sbr_dsp`] at twice the core rate, a mono core with parametric
+//! stereo ([`crate::ps`]) as two channels. SBR is signalled by the
+//! AudioSpecificConfig (object types 5 and 29, or the backward compatible extension)
+//! or found in the first frame (implicit signalling, as in ADTS). A stream with a
+//! single channel and SBR is played as stereo whether it carries parametric stereo
+//! or not, as ffmpeg plays it.
+//!
+//! Packets are raw AAC frames (AudioSpecificConfig in `extradata`), ADTS frames or
+//! LOAS frames (LATM, as in MPEG-TS). Main, SSR, LTP, 960-sample framing and
+//! down-sampled SBR are reported as `Unsupported`.
 //!
 //! [`AacDecoder`] is the sequential decoder. [`make_decoder`] wraps it in
 //! [`fffmpeg_audio::chunkdec`], which decodes chunks of the stream on several cores:
@@ -15,10 +23,20 @@
 //! generator; how far a frame advances it is known after parsing, so the bitstream pass
 //! ([`ParsedPacket`]) is separate from the synthesis and the generator state at the
 //! start of every chunk is computed by skipping ahead.
+//!
+//! SBR adds state that runs through the stream in the bitstream (delta coded
+//! envelopes, headers). That part is a third pass between the two, the [`Linker`]:
+//! every packet is linked once, in stream order, by whichever chunk decoder gets to
+//! it, and the result travels with the parsed packet. The signal state of SBR reaches
+//! a few frames back and no further, so chunks primed with four frames continue
+//! bit-exactly. Parametric stereo does not have that property (see [`AutoDecoder`]).
 
 use crate::adts::parse_adts;
 use crate::bits::BitReader;
+use crate::latm::{self, copy_bits, LatmState};
 use crate::mdct::{kbd_window, sine_window, Mdct};
+use crate::sbr::{self, SbrBits, SbrFrame, SbrPayload};
+use crate::sbr_dsp::SbrSynth;
 use crate::tables::{SWB_LONG, SWB_SHORT};
 use crate::vlc::{decode_tables, DecodeTables};
 use fffmpeg_audio::chunkdec::{self, ChunkConfig, ChunkedDecoder, Decoded, Kernel, Stage};
@@ -27,7 +45,7 @@ use fffmpeg_core::{
     rescale, AudioData, AudioFrame, CodecParameters, Decoder, Error, Frame, Options, Packet, Rational, Result,
 };
 use std::collections::VecDeque;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 const FRAME: usize = 1024;
 const SEQ_START: u8 = 1;
@@ -48,6 +66,7 @@ const ID_DSE: u32 = 4;
 const ID_PCE: u32 = 5;
 const ID_END: u32 = 7;
 
+const EXT_DYNAMIC_RANGE: u32 = 0xb;
 const EXT_SBR_DATA: u32 = 0xd;
 const EXT_SBR_DATA_CRC: u32 = 0xe;
 
@@ -174,8 +193,8 @@ impl Channel {
 
 /// A syntactic element that produces audio.
 enum Element {
-    /// SCE or LFE into channel `.0`.
-    Single(usize, Box<IcsData>),
+    /// SCE or LFE (`.2`) into channel `.0`.
+    Single(usize, Box<IcsData>, bool),
     Pair(Box<PairData>),
 }
 
@@ -196,6 +215,10 @@ struct ParsedBlock {
     adts: Option<(u32, u8)>,
     /// The elements parsed before `error` (if any) struck.
     elements: Vec<Element>,
+    /// The SBR extension payload that follows each element.
+    sbr: Vec<Option<SbrPayload>>,
+    /// The stream configuration the block was parsed with.
+    stream: StreamKey,
     /// A mono frame in a stream declared stereo: play it on both channels.
     mono_to_stereo: bool,
     error: Option<Error>,
@@ -209,6 +232,201 @@ pub struct ParsedPacket {
     blocks: Vec<ParsedBlock>,
     /// The packet cannot be decoded beyond `blocks`.
     error: Option<Error>,
+    /// Hash of the SBR payloads (identifies the packet to the linker).
+    fingerprint: u64,
+    linker: Option<Arc<Linker>>,
+    /// The SBR parameters of the packet, once its place in the stream is known.
+    linked: OnceLock<Arc<Linked>>,
+}
+
+/// What the SBR bitstream state depends on besides the payloads.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct StreamKey {
+    core_rate: u32,
+    core_channels: usize,
+    /// Signalling of the AudioSpecificConfig: -1 unknown, 0 absent, 1 present.
+    sbr: i8,
+    ps: i8,
+    ext_rate: u32,
+}
+
+/// SBR state of one block after linking.
+struct LinkedBlock {
+    /// The block is rendered through the SBR tool (twice the samples).
+    sbr: bool,
+    /// The single channel of the stream is played as (parametric) stereo.
+    stereo: bool,
+    /// Per element of the block.
+    frames: Vec<Option<SbrFrame>>,
+}
+
+#[derive(Default)]
+pub struct Linked {
+    blocks: Vec<LinkedBlock>,
+}
+
+/// The sequential part of SBR decoding: the bitstream state of every element, and
+/// whether the stream uses SBR at all. Packets are linked in stream order, each one
+/// once; the results of the most recent ones are kept for decoders that are primed
+/// with packets right before their chunk.
+pub struct Linker {
+    state: Mutex<LinkState>,
+}
+
+struct LinkState {
+    next_seq: u32,
+    recent: VecDeque<(u32, u64, Arc<Linked>)>,
+    ignore_sbr: bool,
+    /// A stream that started without SBR may switch it on after a configuration change.
+    rearm: bool,
+    key: Option<StreamKey>,
+    sbr: i8,
+    ps: i8,
+    ext_rate: u32,
+    /// The first frame with audio has been seen: implicit signalling is settled.
+    locked: bool,
+    /// By first output channel of the element.
+    slots: Vec<Option<Box<SbrBits>>>,
+}
+
+const RECENT_LINKS: usize = 512;
+
+impl Linker {
+    fn new(ignore_sbr: bool, rearm: bool) -> Linker {
+        Linker {
+            state: Mutex::new(LinkState {
+                next_seq: 0,
+                recent: VecDeque::new(),
+                ignore_sbr,
+                rearm,
+                key: None,
+                sbr: -1,
+                ps: -1,
+                ext_rate: 0,
+                locked: false,
+                slots: Vec::new(),
+            }),
+        }
+    }
+
+    /// The SBR parameters of the packet with sequence number `seq`.
+    fn link(&self, seq: u32, parsed: &ParsedPacket) -> Arc<Linked> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = st.recent.iter().rev().find(|r| r.0 == seq && r.1 == parsed.fingerprint) {
+            return hit.2.clone();
+        }
+        let behind = st.next_seq.wrapping_sub(seq);
+        if behind != 0 && behind <= 64 {
+            // An old packet whose result is gone (it is being decoded for priming
+            // only): leave the stream state alone.
+            let blocks = parsed.blocks.iter().map(|b| st.concealed(b)).collect();
+            return Arc::new(Linked { blocks });
+        }
+        if behind != 0 {
+            st.recent.clear();
+        }
+        let linked = Arc::new(Linked { blocks: parsed.blocks.iter().map(|b| st.link_block(b)).collect() });
+        st.recent.push_back((seq, parsed.fingerprint, linked.clone()));
+        if st.recent.len() > RECENT_LINKS {
+            st.recent.pop_front();
+        }
+        st.next_seq = seq.wrapping_add(1);
+        linked
+    }
+}
+
+impl LinkState {
+    fn configure(&mut self, key: StreamKey) {
+        if self.key == Some(key) {
+            return;
+        }
+        let first = self.key.is_none();
+        self.key = Some(key);
+        self.slots.clear();
+        if !first && !self.rearm && self.sbr != 1 {
+            // settled without SBR for good
+            return;
+        }
+        self.sbr = if self.ignore_sbr { 0 } else { key.sbr };
+        self.ext_rate = key.ext_rate;
+        self.ps = if key.core_channels > 1 || self.sbr == 0 {
+            0
+        } else if self.sbr == 1 && key.ps == -1 {
+            1
+        } else {
+            key.ps
+        };
+        self.locked = false;
+    }
+
+    fn slot(&mut self, c: usize, rate: u32) -> &mut SbrBits {
+        if self.slots.len() <= c {
+            self.slots.resize_with(c + 1, || None);
+        }
+        let slot = &mut self.slots[c];
+        if slot.as_ref().is_none_or(|s| s.sample_rate() != rate) {
+            *slot = Some(Box::new(SbrBits::new(rate)));
+        }
+        slot.as_mut().unwrap()
+    }
+
+    fn link_block(&mut self, b: &ParsedBlock) -> LinkedBlock {
+        self.configure(b.stream);
+        let key = b.stream;
+        let rate = 2 * key.core_rate;
+        for (el, payload) in b.elements.iter().zip(&b.sbr) {
+            let (Some(payload), Some((c, id))) = (payload, el.sbr_slot()) else { continue };
+            if self.ignore_sbr || self.sbr == 0 {
+                continue;
+            }
+            if self.sbr == -1 && self.locked {
+                // implicit SBR that first shows up after the first frame is not used
+                continue;
+            }
+            if self.ps == -1 && !self.locked && key.core_channels == 1 {
+                self.ps = 1;
+            }
+            self.sbr = 1;
+            if self.ext_rate == 0 {
+                self.ext_rate = rate;
+            }
+            let ps_allowed = self.ps != 0;
+            self.slot(c, rate).extension(payload, id, ps_allowed);
+        }
+        let on = self.sbr == 1;
+        let stereo = on && self.ps == 1 && key.core_channels == 1;
+        let frames = b
+            .elements
+            .iter()
+            .map(|el| match el.sbr_slot() {
+                Some((c, id)) if on => Some(self.slot(c, rate).frame(id, stereo)),
+                _ => None,
+            })
+            .collect();
+        if !b.elements.is_empty() {
+            self.locked = true;
+        }
+        LinkedBlock { sbr: on, stereo, frames }
+    }
+
+    /// A block whose SBR data is not available: upsampling only.
+    fn concealed(&self, b: &ParsedBlock) -> LinkedBlock {
+        let on = self.sbr == 1 && self.key == Some(b.stream);
+        let stereo = on && self.ps == 1 && b.stream.core_channels == 1;
+        let frames =
+            b.elements.iter().map(|el| el.sbr_slot().filter(|_| on).map(|_| sbr::off_frame().clone())).collect();
+        LinkedBlock { sbr: on, stereo, frames }
+    }
+}
+
+impl Element {
+    /// First output channel and element type, for elements that are played.
+    fn sbr_slot(&self) -> Option<(usize, i8)> {
+        match self {
+            Element::Single(c, _, lfe) => Some((*c, if *lfe { sbr::ID_LFE } else { sbr::ID_SCE })),
+            Element::Pair(p) => p.target.map(|(a, _)| (a, sbr::ID_CPE)),
+        }
+    }
 }
 
 /// Errors are not `Clone`; the decoder only raises these two kinds.
@@ -346,9 +564,15 @@ impl ChannelMap {
 
 /// Parsed AudioSpecificConfig.
 struct Config {
+    /// Rate of the AAC-LC core.
     sample_rate: u32,
     sr_idx: usize,
     map: ChannelMap,
+    /// SBR / PS signalling of the AudioSpecificConfig: -1 unknown, 0 absent, 1 present.
+    sbr: i8,
+    ps: i8,
+    /// Output rate with SBR, when signalled.
+    ext_rate: u32,
 }
 
 fn sr_index_for(rate: u32) -> usize {
@@ -411,7 +635,18 @@ fn parse_pce(r: &mut BitReader) -> Result<ChannelMap> {
 }
 
 fn parse_asc(asc: &[u8], ignore_sbr: bool) -> Result<Config> {
-    let mut r = BitReader::new(asc);
+    parse_asc_bits(&mut BitReader::new(asc), true, ignore_sbr)
+}
+
+/// Read an AudioSpecificConfig of unknown length (as LATM embeds it), leaving the
+/// reader right after it.
+pub(crate) fn audio_specific_config_bits(r: &mut BitReader) -> Result<()> {
+    parse_asc_bits(r, false, false).map(|_| ())
+}
+
+/// `sync_extension`: the config ends with the data, so backward compatible SBR / PS
+/// signalling may follow the core configuration.
+fn parse_asc_bits(r: &mut BitReader, sync_extension: bool, ignore_sbr: bool) -> Result<Config> {
     let read_aot = |r: &mut BitReader| -> Result<u32> {
         let a = r.read(5)?;
         Ok(if a == 31 { 32 + r.read(6)? } else { a })
@@ -424,19 +659,22 @@ fn parse_asc(asc: &[u8], ignore_sbr: bool) -> Result<Config> {
             AAC_SAMPLE_RATES.get(idx).copied().ok_or_else(|| Error::invalid("aac: reserved sampling frequency index"))
         }
     };
-    let mut aot = read_aot(&mut r)?;
-    let mut rate = read_rate(&mut r)?;
+    let mut aot = read_aot(r)?;
+    let mut rate = read_rate(r)?;
     let chan_config = r.read(4)? as u8;
-    if aot == 5 || aot == 29 {
+    let (mut sbr, mut ps, mut ext_rate) = (-1i8, -1i8, 0u32);
+    // (object type 29 followed by this bit pattern is an old MP3onMP4 draft, not PS)
+    if aot == 5 || (aot == 29 && !(r.peek(3) & 0x03 != 0 && r.peek(9) & 0x3f == 0)) {
         // explicit hierarchical signalling: the extension rate and the core object follow
-        if !ignore_sbr {
-            return Err(Error::unsupported("aac: HE-AAC (SBR/PS) is not supported by the native decoder"));
+        if aot == 29 {
+            ps = 1;
         }
-        let _ext_rate = read_rate(&mut r)?;
-        aot = read_aot(&mut r)?;
+        sbr = 1;
+        ext_rate = read_rate(r)?;
+        aot = read_aot(r)?;
     }
     if aot != 2 {
-        return Err(Error::unsupported(format!("aac: audio object type {aot} is not supported (AAC-LC only)")));
+        return Err(Error::unsupported(format!("aac: audio object type {aot} is not supported (AAC-LC, HE-AAC)")));
     }
     if rate == 0 {
         return Err(Error::invalid("aac: zero sample rate"));
@@ -452,7 +690,7 @@ fn parse_asc(asc: &[u8], ignore_sbr: bool) -> Result<Config> {
         let _extension_flag = r.read(1)?;
     }
     let map = if chan_config == 0 {
-        parse_pce(&mut r)?
+        parse_pce(r)?
     } else {
         ChannelMap::for_config(chan_config)
             .ok_or_else(|| Error::unsupported(format!("aac: channel configuration {chan_config} is not supported")))?
@@ -460,17 +698,76 @@ fn parse_asc(asc: &[u8], ignore_sbr: bool) -> Result<Config> {
     if map.channels == 0 || map.channels > 64 {
         return Err(Error::invalid("aac: invalid channel count"));
     }
-    // backward compatible SBR signalling
-    if r.bits_left() >= 16 && r.peek(11) == 0x2b7 {
-        r.skip(11);
-        if read_aot(&mut r)? == 5 && r.read(1)? != 0 && !ignore_sbr {
-            return Err(Error::unsupported("aac: HE-AAC (SBR) is not supported by the native decoder"));
+    // backward compatible explicit signalling: a sync extension after the core config
+    if sbr != 1 && sync_extension {
+        while r.bits_left() > 15 {
+            if r.peek(11) != 0x2b7 {
+                r.skip(1);
+                continue;
+            }
+            r.skip(11);
+            if read_aot(r)? == 5 {
+                sbr = r.read(1)? as i8;
+                if sbr == 1 {
+                    ext_rate = read_rate(r)?;
+                    if ext_rate == rate {
+                        sbr = -1;
+                    }
+                }
+            }
+            if r.bits_left() > 11 && r.read(11)? == 0x548 {
+                ps = r.read(1)? as i8;
+            }
+            break;
         }
+    }
+    if sbr == 0 || map.channels > 1 {
+        ps = 0;
+    }
+    if ignore_sbr {
+        sbr = 0;
+        ps = 0;
+    }
+    if sbr == 1 && ext_rate <= rate {
+        return Err(Error::unsupported("aac: down-sampled SBR is not supported"));
     }
     if rate > 192_000 {
         rate = 192_000;
     }
-    Ok(Config { sample_rate: rate, sr_idx: sr_index_for(rate), map })
+    Ok(Config { sample_rate: rate, sr_idx: sr_index_for(rate), map, sbr, ps, ext_rate })
+}
+
+/// Skip dynamic_range_info() (after the extension type).
+fn skip_dynamic_range(r: &mut BitReader) -> Result<()> {
+    let mut bands = 1;
+    if r.read(1)? != 0 {
+        r.read(8)?; // pce_instance_tag, reserved
+    }
+    if r.read(1)? != 0 {
+        // excluded channels, 7 at a time
+        let mut n = 0;
+        loop {
+            r.read(7)?;
+            n += 7;
+            if n >= 57 || r.read(1)? == 0 {
+                break;
+            }
+        }
+    }
+    if r.read(1)? != 0 {
+        bands += r.read(4)?;
+        r.read(4)?; // interpolation scheme
+        for _ in 0..bands {
+            r.read(8)?;
+        }
+    }
+    if r.read(1)? != 0 {
+        r.read(8)?; // program reference level
+    }
+    for _ in 0..bands {
+        r.read(8)?;
+    }
+    Ok(())
 }
 
 /// Counters of the coding tools met while decoding (diagnostics and tests).
@@ -484,6 +781,11 @@ pub struct ToolStats {
     pub noise_bands: u64,
     pub tns_filters: u64,
     pub pulse_blocks: u64,
+    /// Frames rendered through the SBR tool, and those of them with parametric stereo.
+    pub sbr_frames: u64,
+    pub ps_frames: u64,
+    /// Elements whose high band was reconstructed (not just upsampled).
+    pub sbr_hf_elements: u64,
     pub fill_elements: u64,
     pub data_elements: u64,
     pub coupling_elements: u64,
@@ -496,7 +798,6 @@ pub struct AacDecoder {
     /// Configuration came from `extradata` (ADTS headers are then ignored).
     cfg_from_extradata: bool,
     fallback: (u32, u16),
-    ignore_sbr: bool,
     tabs: &'static DecodeTables,
     chans: Vec<Channel>,
     mdct_long: Mdct,
@@ -506,6 +807,13 @@ pub struct AacDecoder {
     scratch: Vec<f32>,
     scratch2: Vec<f32>,
     random: u32,
+    linker: Arc<Linker>,
+    /// Packets linked by this decoder itself (sequential use).
+    seq: u32,
+    /// SBR signal state by first output channel of the element.
+    sbr_synth: Vec<Option<Box<SbrSynth>>>,
+    /// Output of the SBR tool: 2048 samples per channel.
+    sbr_out: Vec<Vec<f32>>,
     /// What the last packet parsed to.
     #[cfg(test)]
     last: ParsedPacket,
@@ -518,6 +826,11 @@ pub struct AacDecoder {
 /// Timestamps and removal of the encoder delay (`CodecParameters::initial_padding`).
 struct AacStage {
     skip: usize,
+    /// `skip` still counts samples at the rate of the stream parameters.
+    skip_at_param_rate: bool,
+    /// Sample rate the container announced (0 = unknown); the encoder delay is given
+    /// in samples at that rate, which for SBR streams may be the core coder's.
+    param_rate: u32,
     initial_padding: usize,
     base_pts: i64,
     since: i64,
@@ -527,25 +840,327 @@ struct AacStage {
     after_reset: bool,
 }
 
-/// One frame of priming restores the overlap-add state.
-const CHUNKS: ChunkConfig = ChunkConfig { max_warmup: 1, warmup: |context| context.len(), min_chunk: 8 };
+/// One frame of priming restores the overlap-add state of AAC-LC.
+const CHUNKS_LC: ChunkConfig = ChunkConfig { max_warmup: 1, warmup: |context| context.len(), min_chunk: 8 };
+
+/// With SBR the state reaches further back: the envelope adjuster of a frame uses the
+/// subband samples and gains of the frame before it, whose analysis needs the core
+/// output of the one before that, which overlaps with a third. Four frames of priming
+/// leave one to spare.
+const CHUNKS_SBR: ChunkConfig = ChunkConfig { max_warmup: 4, warmup: |context| context.len(), min_chunk: 12 };
 
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
-    let (params, opts) = (params.clone(), opts.clone());
-    let stage = AacStage::new(params.initial_padding as usize);
-    let threads = chunkdec::thread_budget(&opts);
-    Ok(Box::new(ChunkedDecoder::new(move || AacDecoder::new(&params, &opts), stage, CHUNKS, threads)?))
+    // fails here for configurations the decoder does not support
+    let probe = AacDecoder::new(params, opts)?;
+    Ok(Box::new(AutoDecoder {
+        params: params.clone(),
+        opts: opts.clone(),
+        probe: Some(probe),
+        probe_seq: 0,
+        held: Vec::new(),
+        inner: None,
+        latm: None,
+        started: false,
+        retired: VecDeque::new(),
+        flushed: false,
+    }))
+}
+
+/// Picks the decoding strategy when the stream shows what it is:
+///
+/// * AAC-LC: chunks on all cores, primed with one frame;
+/// * HE-AAC: the same with four frames of priming;
+/// * HE-AAC with parametric stereo: sequential. The decorrelator of that tool is a
+///   recursive filter; no finite priming restores its state exactly, and chunked
+///   output must not differ from sequential output.
+///
+/// A stream with SBR and a single core channel may or may not carry parametric
+/// stereo, and its configuration rarely says. Its packets are held back until the
+/// first SBR header has been read (a few frames at most, [`PROBE_PACKETS`] at worst):
+/// parametric stereo data comes with it or not at all.
+///
+/// It also takes LOAS / LATM framing apart (MPEG-TS stream type 0x11), whose stream
+/// configuration travels in band.
+struct AutoDecoder {
+    params: CodecParameters,
+    opts: Options,
+    probe: Option<AacDecoder>,
+    probe_seq: u32,
+    /// Packets waiting for the strategy to be picked.
+    held: Vec<Packet>,
+    inner: Option<Box<dyn Decoder>>,
+    /// `Some` for a LOAS stream.
+    latm: Option<LatmState>,
+    started: bool,
+    /// Frames of a decoder that was replaced after a configuration change.
+    retired: VecDeque<Frame>,
+    flushed: bool,
+}
+
+/// Packets a mono HE-AAC stream may be held back for before it is decoded
+/// sequentially without having shown an SBR header.
+const PROBE_PACKETS: usize = 48;
+
+enum Plan {
+    Wait,
+    Go { sbr: bool, sequential: bool },
+}
+
+impl AutoDecoder {
+    /// Look at the next packet of a stream whose decoder is not built yet.
+    fn plan(&mut self, packet: &Packet) -> Result<Plan> {
+        let ignore_sbr = self.opts.get_bool("ignore_sbr", false);
+        if self.probe.is_none() {
+            self.probe = Some(AacDecoder::new(&self.params, &self.opts)?);
+            self.probe_seq = 0;
+        }
+        let probe = self.probe.as_mut().unwrap();
+        let parsed = probe.parse_packet(&packet.data);
+        probe.link(&parsed, self.probe_seq);
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        let Some(cfg) = &probe.cfg else {
+            return Ok(Plan::Go { sbr: false, sequential: false });
+        };
+        let waiting = !self.held.is_empty();
+        let mono = cfg.map.channels == 1;
+        let sbr =
+            !ignore_sbr && (waiting || cfg.sbr == 1 || parsed.blocks.iter().any(|b| b.sbr.iter().any(|p| p.is_some())));
+        if !(sbr && mono) {
+            return Ok(Plan::Go { sbr, sequential: false });
+        }
+        if cfg.ps == 1 {
+            return Ok(Plan::Go { sbr, sequential: true });
+        }
+        let frames = || parsed.linked.get().into_iter().flat_map(|l| &l.blocks).flat_map(|b| b.frames.iter().flatten());
+        if frames().any(|f| f.ps_data) {
+            return Ok(Plan::Go { sbr, sequential: true });
+        }
+        if frames().any(|f| f.start) {
+            // SBR data without parametric stereo: a plain mono stream
+            return Ok(Plan::Go { sbr, sequential: false });
+        }
+        if self.held.len() + 1 >= PROBE_PACKETS {
+            return Ok(Plan::Go { sbr, sequential: true });
+        }
+        Ok(Plan::Wait)
+    }
+
+    /// Build the decoder and hand it the packets that were held back.
+    fn build(&mut self, sbr: bool, sequential: bool) -> Result<()> {
+        let ignore_sbr = self.opts.get_bool("ignore_sbr", false);
+        self.probe = None;
+        let threads = if sequential { 1 } else { chunkdec::thread_budget(&self.opts) };
+        let chunks = if sbr { CHUNKS_SBR } else { CHUNKS_LC };
+        // A stream that starts as AAC-LC is primed for AAC-LC only: it stays that.
+        let linker = Arc::new(Linker::new(ignore_sbr, sbr));
+        let (params, opts) = (self.params.clone(), self.opts.clone());
+        let stage = AacStage::new(&params);
+        let make = move || AacDecoder::with_linker(&params, &opts, linker.clone());
+        let mut inner: Box<dyn Decoder> = Box::new(ChunkedDecoder::new(make, stage, chunks, threads)?);
+        let mut result = Ok(());
+        for p in std::mem::take(&mut self.held) {
+            if let Err(e) = inner.send_packet(&p) {
+                result = result.and(Err(e));
+            }
+        }
+        self.inner = Some(inner);
+        result
+    }
+
+    /// Stop waiting: decode what was held back (sequentially, nothing is known).
+    fn settle(&mut self) -> Result<()> {
+        if self.inner.is_none() && !self.held.is_empty() {
+            return self.build(true, true);
+        }
+        Ok(())
+    }
+
+    fn send_raw(&mut self, packet: &Packet) -> Result<()> {
+        let mut held = Ok(());
+        if self.inner.is_none() {
+            match self.plan(packet)? {
+                Plan::Wait => {
+                    self.held.push(packet.clone());
+                    return Ok(());
+                }
+                Plan::Go { sbr, sequential } => {
+                    held = self.build(sbr, sequential);
+                    if self.inner.is_none() {
+                        return held;
+                    }
+                }
+            }
+        }
+        self.inner.as_mut().unwrap().send_packet(packet).and(held)
+    }
+
+    /// Let the current decoder finish and keep its frames.
+    fn retire(&mut self) {
+        let _ = self.settle();
+        if let Some(mut old) = self.inner.take() {
+            let _ = old.flush();
+            while let Ok(f) = old.receive_frame() {
+                self.retired.push_back(f);
+            }
+        }
+        self.probe = None;
+    }
+
+    fn send_loas(&mut self, packet: &Packet) -> Result<()> {
+        let Some(elements) = latm::loas_frames(&packet.data) else {
+            return Err(Error::invalid("aac: broken LOAS framing"));
+        };
+        let mut result = Ok(());
+        let mut first = true;
+        for element in elements {
+            let state = self.latm.as_mut().unwrap();
+            let frames = match state.mux_element(element) {
+                Ok(f) => f,
+                Err(e) => {
+                    result = Err(e);
+                    continue;
+                }
+            };
+            if !state.asc.is_empty() && state.asc != self.params.extradata {
+                let asc = state.asc.clone();
+                self.retire();
+                self.params.extradata = asc;
+            }
+            for data in frames {
+                if data.is_empty() {
+                    continue;
+                }
+                let mut raw = packet.clone();
+                raw.data = data;
+                if !first {
+                    // the frames of one packet follow each other
+                    raw.pts = None;
+                    raw.dts = None;
+                }
+                first = false;
+                if let Err(e) = self.send_raw(&raw) {
+                    result = Err(e);
+                }
+            }
+        }
+        result
+    }
+}
+
+impl Decoder for AutoDecoder {
+    fn send_packet(&mut self, packet: &Packet) -> Result<()> {
+        if packet.data.is_empty() {
+            return Ok(());
+        }
+        if !self.started {
+            self.started = true;
+            if latm::loas_frames(&packet.data).is_some() {
+                self.latm = Some(LatmState::default());
+            }
+        }
+        if self.latm.is_some() {
+            self.send_loas(packet)
+        } else {
+            self.send_raw(packet)
+        }
+    }
+
+    fn receive_frame(&mut self) -> Result<Frame> {
+        if let Some(f) = self.retired.pop_front() {
+            return Ok(f);
+        }
+        match &mut self.inner {
+            Some(inner) => inner.receive_frame(),
+            None if self.flushed => Err(Error::Eof),
+            None => Err(Error::Again),
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.flushed = true;
+        let held = self.settle();
+        match &mut self.inner {
+            Some(inner) => inner.flush().and(held),
+            None => held,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.flushed = false;
+        self.retired.clear();
+        self.held.clear();
+        if self.inner.is_none() {
+            self.probe = None;
+        }
+        if let Some(inner) = &mut self.inner {
+            inner.reset();
+        }
+    }
+}
+
+/// What a stream is, as far as its configuration and first packet tell: the facts a
+/// prober reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// MPEG-4 audio object type of the stream minus one: 1 = LC, 4 = HE-AAC,
+    /// 28 = HE-AAC v2.
+    pub profile: i32,
+    /// Output sample rate.
+    pub sample_rate: u32,
+    /// Output channels.
+    pub channels: u16,
+}
+
+/// Inspect a stream the way the decoder will treat it. `extradata` is the
+/// AudioSpecificConfig (may be empty for ADTS and LOAS), `first_packet` the first
+/// packet of the stream. Implicitly signalled SBR only shows in the packet.
+pub fn stream_info(params: &CodecParameters, first_packet: &[u8]) -> Result<StreamInfo> {
+    let mut params = params.clone();
+    let mut packet = first_packet.to_vec();
+    if let Some(elements) = latm::loas_frames(first_packet) {
+        let mut state = LatmState::default();
+        let frames = state.mux_element(elements[0])?;
+        if state.asc.is_empty() {
+            return Err(Error::invalid("aac: no LATM stream configuration in the first packet"));
+        }
+        params.extradata = state.asc;
+        packet = frames.into_iter().next().unwrap_or_default();
+    }
+    let mut dec = AacDecoder::new(&params, &Options::new())?;
+    let parsed = dec.parse_packet(&packet);
+    let cfg = dec.cfg.as_ref().ok_or_else(|| Error::invalid("aac: no stream configuration"))?;
+    dec.link(&parsed, 0);
+    let block = parsed.linked.get().and_then(|l| l.blocks.first());
+    let sbr = block.map_or(cfg.sbr == 1, |b| b.sbr);
+    let stereo = block.map_or(cfg.sbr == 1 && cfg.map.channels == 1 && cfg.ps != 0, |b| b.stereo);
+    let ps_data = block.is_some_and(|b| b.frames.iter().flatten().any(|f| f.ps.is_some()));
+    let profile = if !sbr {
+        1
+    } else if cfg.ps == 1 || ps_data || (stereo && cfg.sbr != 1) {
+        28
+    } else {
+        4
+    };
+    Ok(StreamInfo {
+        profile,
+        sample_rate: if sbr { 2 * cfg.sample_rate } else { cfg.sample_rate },
+        channels: if stereo { 2 } else { cfg.map.channels as u16 },
+    })
 }
 
 impl AacDecoder {
     pub fn new(params: &CodecParameters, opts: &Options) -> Result<AacDecoder> {
+        let ignore_sbr = opts.get_bool("ignore_sbr", false);
+        Self::with_linker(params, opts, Arc::new(Linker::new(ignore_sbr, true)))
+    }
+
+    fn with_linker(params: &CodecParameters, opts: &Options, linker: Arc<Linker>) -> Result<AacDecoder> {
         let ignore_sbr = opts.get_bool("ignore_sbr", false);
         let mut d = AacDecoder {
             stats: ToolStats::default(),
             cfg: None,
             cfg_from_extradata: false,
             fallback: (params.sample_rate, params.channels),
-            ignore_sbr,
             tabs: decode_tables(),
             chans: Vec::new(),
             mdct_long: Mdct::new(1024),
@@ -554,10 +1169,14 @@ impl AacDecoder {
             scratch: vec![0.0; 2 * FRAME],
             scratch2: vec![0.0; 2 * FRAME],
             random: NOISE_SEED,
+            linker,
+            seq: 0,
+            sbr_synth: Vec::new(),
+            sbr_out: Vec::new(),
             #[cfg(test)]
             last: ParsedPacket::default(),
             frames: VecDeque::new(),
-            stage: AacStage::new(params.initial_padding as usize),
+            stage: AacStage::new(params),
             flushed: false,
         };
         if params.extradata.len() >= 2 {
@@ -587,7 +1206,7 @@ impl AacDecoder {
         }
         let map = ChannelMap::for_config(chan_config)
             .ok_or_else(|| Error::unsupported(format!("aac: channel configuration {chan_config} is not supported")))?;
-        self.set_config(Config { sample_rate, sr_idx: sr_index_for(sample_rate), map });
+        self.set_config(Config { sample_rate, sr_idx: sr_index_for(sample_rate), map, sbr: -1, ps: -1, ext_rate: 0 });
         Ok(())
     }
 }
@@ -956,7 +1575,23 @@ impl AacDecoder {
     /// Parse one raw_data_block. Parsing stops at the first error; the elements before
     /// it are kept (they are synthesised, as a sequential decoder would have done).
     fn parse_block(&mut self, data: &[u8], adts: Option<(u32, u8)>) -> ParsedBlock {
-        let mut block = ParsedBlock { adts, elements: Vec::new(), mono_to_stereo: false, error: None, noise_steps: 0 };
+        let cfg = self.cfg.as_ref().unwrap();
+        let stream = StreamKey {
+            core_rate: cfg.sample_rate,
+            core_channels: cfg.map.channels,
+            sbr: cfg.sbr,
+            ps: cfg.ps,
+            ext_rate: cfg.ext_rate,
+        };
+        let mut block = ParsedBlock {
+            adts,
+            elements: Vec::new(),
+            sbr: Vec::new(),
+            stream,
+            mono_to_stereo: false,
+            error: None,
+            noise_steps: 0,
+        };
         // a truncated frame is corrupt data, not the end of the stream
         block.error = self.parse_elements(data, &mut block).err().map(|e| match e {
             Error::Eof => Error::invalid("aac: truncated frame"),
@@ -967,7 +1602,7 @@ impl AacDecoder {
             .elements
             .iter()
             .map(|e| match e {
-                Element::Single(_, d) => noise_steps(d, sr_idx, None),
+                Element::Single(_, d, _) => noise_steps(d, sr_idx, None),
                 Element::Pair(p) => {
                     let partner = if p.common_window { Some((&*p.a, p.ms_present, &p.ms_used)) } else { None };
                     noise_steps(&p.a, sr_idx, None) + noise_steps(&p.b, sr_idx, partner)
@@ -985,6 +1620,8 @@ impl AacDecoder {
         let map = &cfg.map;
         let nch = map.channels;
         let (mut n_sce, mut n_cpe, mut n_lfe) = (0usize, 0usize, 0usize);
+        // the element an SBR payload belongs to: the one right before it
+        let mut last_element: Option<usize> = None;
         loop {
             if r.bits_left() < 3 {
                 // tolerate a missing END element
@@ -1018,7 +1655,11 @@ impl AacDecoder {
                     ctx.ics(&mut r, &mut ics, None)?;
                     // elements the configuration has no channel for are dropped
                     if let Some(c) = target.filter(|&c| c < nch) {
-                        block.elements.push(Element::Single(c, ics));
+                        block.elements.push(Element::Single(c, ics, id == ID_LFE));
+                        block.sbr.push(None);
+                        last_element = Some(block.elements.len() - 1);
+                    } else {
+                        last_element = None;
                     }
                 }
                 ID_CPE => {
@@ -1030,7 +1671,9 @@ impl AacDecoder {
                     };
                     n_cpe += 1;
                     let pair = ctx.pair(&mut r, target.filter(|&(a, b)| a < nch && b < nch))?;
+                    last_element = pair.target.map(|_| block.elements.len());
                     block.elements.push(Element::Pair(pair));
+                    block.sbr.push(None);
                 }
                 ID_CCE => {
                     self.stats.coupling_elements += 1;
@@ -1058,9 +1701,6 @@ impl AacDecoder {
                     parse_pce(&mut r)?;
                 }
                 _ => {
-                    if r.bits_left() < 8 {
-                        return Err(Error::invalid("aac: truncated fill element"));
-                    }
                     self.stats.fill_elements += 1;
                     let mut count = r.read(4)? as usize;
                     if count == 15 {
@@ -1070,11 +1710,30 @@ impl AacDecoder {
                         if r.bits_left() < count * 8 {
                             return Err(Error::invalid("aac: truncated fill element"));
                         }
-                        let ext = r.peek(4);
-                        if (ext == EXT_SBR_DATA || ext == EXT_SBR_DATA_CRC) && !self.ignore_sbr {
-                            return Err(Error::unsupported("aac: HE-AAC (SBR) is not supported by the native decoder"));
+                        // extension payloads; only dynamic range data can be followed by another
+                        let end = r.position() + count * 8;
+                        while r.position() + 4 <= end {
+                            let ext = r.read(4)?;
+                            if ext == EXT_DYNAMIC_RANGE {
+                                skip_dynamic_range(&mut r)?;
+                                if r.position() > end {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if ext == EXT_SBR_DATA || ext == EXT_SBR_DATA_CRC {
+                                if let Some(i) = last_element {
+                                    let bits = end - r.position();
+                                    block.sbr[i] = Some(SbrPayload {
+                                        data: copy_bits(data, r.position(), bits),
+                                        bits,
+                                        crc: ext == EXT_SBR_DATA_CRC,
+                                    });
+                                }
+                            }
+                            break;
                         }
-                        r.skip(count * 8);
+                        r.seek(end);
                     }
                 }
             }
@@ -1101,6 +1760,19 @@ impl AacDecoder {
 
     /// First pass: read everything the packet's bitstream holds.
     pub fn parse_packet(&mut self, data: &[u8]) -> ParsedPacket {
+        let mut out = self.parse_blocks(data);
+        let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ data.len() as u64;
+        for payload in out.blocks.iter().flat_map(|b| b.sbr.iter().flatten()) {
+            for &byte in &payload.data {
+                hash = (hash ^ byte as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        out.fingerprint = hash;
+        out.linker = Some(self.linker.clone());
+        out
+    }
+
+    fn parse_blocks(&mut self, data: &[u8]) -> ParsedPacket {
         let mut out = ParsedPacket::default();
         // ADTS framed? The frame lengths must tile the packet exactly.
         let mut adts = false;
@@ -1420,7 +2092,7 @@ impl AacDecoder {
     }
 
     /// Synthesise one parsed block into the channel output buffers.
-    fn render_block(&mut self, block: &ParsedBlock) -> Result<()> {
+    fn render_block(&mut self, block: &ParsedBlock, linked: Option<&LinkedBlock>) -> Result<()> {
         match block.adts {
             Some((rate, chan_config)) => self.configure_basic(rate, chan_config)?,
             None => self.configure_fallback()?,
@@ -1431,7 +2103,7 @@ impl AacDecoder {
         let nch = self.cfg.as_ref().unwrap().map.channels;
         for element in &block.elements {
             match element {
-                Element::Single(c, d) => {
+                Element::Single(c, d, _) => {
                     if *c >= self.chans.len() {
                         continue;
                     }
@@ -1478,7 +2150,74 @@ impl AacDecoder {
                 ch.overlap.fill(0.0);
             }
         }
+        if let Some(linked) = linked.filter(|l| l.sbr) {
+            self.render_sbr(block, linked);
+        }
         Ok(())
+    }
+
+    /// Run the channel outputs of a block through the SBR tool into `sbr_out`.
+    fn render_sbr(&mut self, block: &ParsedBlock, linked: &LinkedBlock) {
+        let nch = self.chans.len();
+        let planes = if linked.stereo { 2 } else { nch };
+        if self.sbr_out.len() != planes {
+            self.sbr_out = vec![vec![0.0; 2 * FRAME]; planes];
+        }
+        if self.sbr_synth.len() < nch {
+            self.sbr_synth.resize_with(nch, || None);
+        }
+        let mut done = [false; 64];
+        for (element, frame) in block.elements.iter().zip(&linked.frames) {
+            let Some(frame) = frame else { continue };
+            self.stats.sbr_hf_elements += frame.start as u64;
+            match element {
+                Element::Single(c, _, _) => {
+                    let c = *c;
+                    if c >= nch || done[c] {
+                        continue;
+                    }
+                    let synth = self.sbr_synth[c].get_or_insert_with(|| Box::new(SbrSynth::new()));
+                    if linked.stereo {
+                        let (l, r) = self.sbr_out.split_at_mut(1);
+                        synth.mono_to_stereo(frame, &self.chans[c].out, [&mut l[0], &mut r[0]]);
+                        self.stats.ps_frames += frame.ps.is_some() as u64;
+                    } else {
+                        synth.mono(frame, &self.chans[c].out, &mut self.sbr_out[c]);
+                    }
+                    done[c] = true;
+                }
+                Element::Pair(pair) => {
+                    let Some((a, b)) = pair.target.filter(|&(a, b)| a < nch && b < nch && a != b) else { continue };
+                    if linked.stereo || done[a] || done[b] {
+                        continue;
+                    }
+                    let synth = self.sbr_synth[a].get_or_insert_with(|| Box::new(SbrSynth::new()));
+                    let (lo, hi) = (a.min(b), a.max(b));
+                    let (x, y) = self.sbr_out.split_at_mut(hi);
+                    let (out_lo, out_hi) = (&mut x[lo], &mut y[0]);
+                    let out: [&mut [f32]; 2] = if a < b { [out_lo, out_hi] } else { [out_hi, out_lo] };
+                    synth.pair(frame, [&self.chans[a].out, &self.chans[b].out], out);
+                    done[a] = true;
+                    done[b] = true;
+                }
+            }
+        }
+        if linked.stereo {
+            return;
+        }
+        // channels no element wrote are upsampled
+        for c in 0..nch {
+            if done[c] {
+                continue;
+            }
+            if c == 1 && block.mono_to_stereo && done[0] {
+                let (a, b) = self.sbr_out.split_at_mut(1);
+                b[0].copy_from_slice(&a[0]);
+                continue;
+            }
+            let synth = self.sbr_synth[c].get_or_insert_with(|| Box::new(SbrSynth::new()));
+            synth.mono(sbr::off_frame(), &self.chans[c].out, &mut self.sbr_out[c]);
+        }
     }
 
     /// Second pass: synthesise a parsed packet. `noise` is the noise generator state
@@ -1486,11 +2225,15 @@ impl AacDecoder {
     pub fn render_packet(&mut self, parsed: &ParsedPacket, noise: u32) -> Decoded {
         self.random = noise;
         let mut out = Decoded::default();
-        for block in &parsed.blocks {
-            match self.render_block(block) {
+        let linked = parsed.linked.get().cloned();
+        for (i, block) in parsed.blocks.iter().enumerate() {
+            let linked = linked.as_ref().and_then(|l| l.blocks.get(i));
+            match self.render_block(block, linked) {
                 Ok(()) => {
                     self.stats.frames += 1;
-                    out.blocks.push(self.take_block());
+                    let sbr = linked.is_some_and(|l| l.sbr);
+                    self.stats.sbr_frames += sbr as u64;
+                    out.blocks.push(self.take_block(sbr));
                 }
                 Err(e) => out.error = Some(e),
             }
@@ -1513,7 +2256,7 @@ impl AacDecoder {
         let block = self.last.blocks.last().expect("a decoded frame");
         for e in &block.elements {
             match e {
-                Element::Single(t, d) if *t == c => return (&d.quant, &d.cb, &d.sf),
+                Element::Single(t, d, _) if *t == c => return (&d.quant, &d.cb, &d.sf),
                 Element::Pair(p) if p.target.is_some_and(|t| t.0 == c) => return (&p.a.quant, &p.a.cb, &p.a.sf),
                 Element::Pair(p) if p.target.is_some_and(|t| t.1 == c) => return (&p.b.quant, &p.b.cb, &p.b.sf),
                 _ => {}
@@ -1525,8 +2268,11 @@ impl AacDecoder {
     // ------------------------------------------------------------------ output
 
     /// The frame held in the channel output buffers (already scaled to ±1.0).
-    fn take_block(&self) -> (AudioData, u32) {
+    fn take_block(&self, sbr: bool) -> (AudioData, u32) {
         let cfg = self.cfg.as_ref().unwrap();
+        if sbr {
+            return (AudioData::F32(self.sbr_out.clone()), 2 * cfg.sample_rate);
+        }
         let planes: Vec<Vec<f32>> = self.chans[..cfg.map.channels].iter().map(|ch| ch.out.clone()).collect();
         (AudioData::F32(planes), cfg.sample_rate)
     }
@@ -1537,13 +2283,23 @@ impl AacDecoder {
             ch.overlap.fill(0.0);
             ch.prev_shape = 0;
         }
+        self.sbr_synth.clear();
+    }
+
+    /// Give `parsed` its place in the stream: the SBR parameters of a packet depend on
+    /// the packets before it.
+    fn link(&self, parsed: &ParsedPacket, seq: u32) {
+        parsed.linked.get_or_init(|| self.linker.link(seq, parsed));
     }
 }
 
 impl AacStage {
-    fn new(initial_padding: usize) -> AacStage {
+    fn new(params: &CodecParameters) -> AacStage {
+        let initial_padding = params.initial_padding as usize;
         AacStage {
             skip: initial_padding,
+            skip_at_param_rate: true,
+            param_rate: params.sample_rate,
             initial_padding,
             base_pts: 0,
             since: 0,
@@ -1559,6 +2315,7 @@ impl AacStage {
             self.after_reset = false;
             if let (Some(p), Some(first)) = (packet.pts, self.first_pts) {
                 self.skip = if p <= first { self.initial_padding } else { 0 };
+                self.skip_at_param_rate = true;
             }
         }
         match packet.pts {
@@ -1586,6 +2343,12 @@ impl Stage for AacStage {
     fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>) {
         self.begin_packet(packet);
         for (mut data, rate) in blocks {
+            if self.skip_at_param_rate {
+                self.skip_at_param_rate = false;
+                if self.param_rate > 0 && rate != self.param_rate {
+                    self.skip = (self.skip as u64 * rate as u64 / self.param_rate as u64) as usize;
+                }
+            }
             let n = data.samples();
             let drop = self.skip.min(n);
             self.skip -= drop;
@@ -1626,11 +2389,18 @@ impl Kernel for AacDecoder {
         self.parse_packet(&packet.data)
     }
 
+    /// The carry is the packet's sequence number (high half) and the noise generator
+    /// state (low half).
     fn carry_after(carry: u64, parsed: &ParsedPacket) -> u64 {
-        AacDecoder::noise_after(carry as u32, parsed) as u64
+        let seq = (carry >> 32) as u32;
+        if let Some(linker) = &parsed.linker {
+            parsed.linked.get_or_init(|| linker.link(seq, parsed));
+        }
+        (seq.wrapping_add(1) as u64) << 32 | AacDecoder::noise_after(carry as u32, parsed) as u64
     }
 
     fn render(&mut self, _packet: &Packet, parsed: &ParsedPacket, carry: u64) -> Decoded {
+        self.link(parsed, (carry >> 32) as u32);
         self.render_packet(parsed, carry as u32)
     }
 }
@@ -1641,6 +2411,8 @@ impl Decoder for AacDecoder {
             return Ok(());
         }
         let parsed = self.parse_packet(&packet.data);
+        self.link(&parsed, self.seq);
+        self.seq = self.seq.wrapping_add(1);
         let noise = self.random;
         let d = self.render_packet(&parsed, noise);
         debug_assert_eq!(self.random, Self::noise_after(noise, &parsed));

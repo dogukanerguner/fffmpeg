@@ -5,6 +5,7 @@
 //! [`Registry`] that ties implementations together.
 pub mod bits;
 pub mod codec_id;
+pub mod cpu;
 pub mod error;
 pub mod expr;
 pub mod frame;

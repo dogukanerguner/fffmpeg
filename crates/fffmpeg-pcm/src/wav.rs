@@ -55,6 +55,8 @@ pub(crate) struct WaveFormat {
     pub avg_bytes: u32,
     pub block_align: u16,
     pub bits: u16,
+    /// Speaker mask of WAVE_FORMAT_EXTENSIBLE (0 when absent).
+    pub channel_mask: u32,
     pub extra: Vec<u8>,
 }
 
@@ -85,6 +87,7 @@ pub(crate) fn parse_fmt(d: &[u8], be: bool) -> Result<WaveFormat> {
         avg_bytes: r32(8),
         block_align: r16(12),
         bits: if d.len() >= 16 { r16(14) } else { 8 },
+        channel_mask: 0,
         extra: Vec::new(),
     };
     if d.len() >= 18 {
@@ -95,6 +98,7 @@ pub(crate) fn parse_fmt(d: &[u8], be: bool) -> Result<WaveFormat> {
             // valid bits (2), channel mask (4), then the sub-format GUID, which starts
             // with the classic format tag.
             f.tag = u16::from_le_bytes([extra[6], extra[7]]);
+            f.channel_mask = u32::from_le_bytes([extra[2], extra[3], extra[4], extra[5]]);
             extra = &extra[22..];
         }
         f.extra = extra.to_vec();
@@ -175,6 +179,9 @@ pub(crate) fn fmt_to_params(f: &WaveFormat, be: bool) -> Result<CodecParameters>
         }
     };
     p.codec_tag = f.tag as u32;
+    if f.channel_mask.count_ones() == ch as u32 {
+        p.channel_mask = f.channel_mask as u64;
+    }
     Ok(p)
 }
 

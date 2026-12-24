@@ -98,6 +98,9 @@ fn parse_list(text: &str, base: &Path) -> Result<Vec<Entry>> {
                 let p = Path::new(&name);
                 let path = if p.is_absolute() || name.contains("://") {
                     name.clone()
+                } else if fffmpeg_core::io::is_network_url(&base.to_string_lossy()) {
+                    // A list fetched over the network: entries are relative to its URL.
+                    format!("{}/{}", base.to_string_lossy().trim_end_matches('/'), name)
                 } else {
                     base.join(p).to_string_lossy().into_owned()
                 };
@@ -190,8 +193,14 @@ impl ConcatDemuxer {
 
 pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
     let list = input.name().to_string();
-    let text = std::fs::read_to_string(&list).map_err(Error::Io)?;
-    let base = Path::new(&list).parent().map(Path::to_path_buf).unwrap_or_default();
+    let text = if fffmpeg_core::io::is_network_url(&list) {
+        String::from_utf8_lossy(&Input::open_with(&list, options)?.read_up_to(4 << 20)?).into_owned()
+    } else {
+        std::fs::read_to_string(&list).map_err(Error::Io)?
+    };
+    // For a URL this is everything up to the last '/', query string removed.
+    let dir_of = list.split(['?', '#']).next().unwrap_or(&list);
+    let base = Path::new(dir_of).parent().map(Path::to_path_buf).unwrap_or_default();
     let entries = parse_list(&text, &base)?;
     let mut d = ConcatDemuxer {
         entries,

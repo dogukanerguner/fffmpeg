@@ -31,6 +31,9 @@ pub fn describe_stream(file: usize, s: &Stream) -> String {
         let _ = write!(line, "({l})");
     }
     let _ = write!(line, ": {}: {}", capitalize(p.media_type.name()), p.codec_id.name());
+    if let Some(profile) = profile_name(s) {
+        let _ = write!(line, " ({profile})");
+    }
     match p.media_type {
         MediaType::Video => {
             if let Some(f) = p.pix_fmt {
@@ -71,7 +74,7 @@ pub fn describe_stream(file: usize, s: &Stream) -> String {
                 let _ = write!(line, ", {} Hz", p.sample_rate);
             }
             if p.channels > 0 {
-                let _ = write!(line, ", {}", channel_layout_name(p.channels));
+                let _ = write!(line, ", {}", layout_name(p));
             }
             if let Some(f) = p.sample_fmt {
                 let _ = write!(line, ", {}", f.name());
@@ -159,12 +162,105 @@ pub fn dump_input(index: usize, url: &str, format: &FormatDesc, d: &dyn Demuxer)
             if c.title.is_empty() { String::new() } else { format!(" ({})", c.title) }
         );
     }
-    for s in d.streams() {
+    for s in &refined_streams(url, format, d) {
         out.push_str(&describe_stream(index, s));
         let md: Metadata = s.metadata.clone();
         dump_metadata(&mut out, &md, "    ");
     }
     out
+}
+
+/// ffmpeg's profile number of E-AC-3 with Dolby Atmos.
+const EAC3_PROFILE_ATMOS: i32 = 30;
+
+/// Name of a stream's profile: AAC (MPEG-4 audio object type minus one), E-AC-3.
+fn profile_name(s: &Stream) -> Option<&'static str> {
+    use fffmpeg_core::CodecId;
+    match (s.params.codec_id, s.params.profile?) {
+        (CodecId::Aac, 0) => Some("Main"),
+        (CodecId::Aac, 1) => Some("LC"),
+        (CodecId::Aac, 2) => Some("SSR"),
+        (CodecId::Aac, 3) => Some("LTP"),
+        (CodecId::Aac, 4) => Some("HE-AAC"),
+        (CodecId::Aac, 28) => Some("HE-AACv2"),
+        (CodecId::Eac3, EAC3_PROFILE_ATMOS) => Some("Dolby Digital Plus + Dolby Atmos"),
+        _ => None,
+    }
+}
+
+/// Layout name of an audio stream: its channel mask when known, else by count.
+fn layout_name(p: &fffmpeg_core::CodecParameters) -> String {
+    if p.channel_mask != 0 && p.channel_mask.count_ones() == p.channels as u32 {
+        fffmpeg_core::sample::channel_mask_layout_name(p.channel_mask)
+    } else {
+        channel_layout_name(p.channels)
+    }
+}
+
+/// The streams of `d` with what only the first packets tell filled in: an AAC stream
+/// that signals SBR / parametric stereo implicitly looks like plain AAC-LC at half the
+/// sample rate until its first frame is read. For that the file is opened a second
+/// time, so only regular files are examined.
+pub fn refined_streams(url: &str, format: &FormatDesc, d: &dyn Demuxer) -> Vec<Stream> {
+    use fffmpeg_core::CodecId;
+    let mut streams = d.streams().to_vec();
+    // codecs whose first packet says more than the container
+    let wanted = |s: &Stream| match s.params.codec_id {
+        CodecId::Aac => cfg!(feature = "aac"),
+        CodecId::Ac3 | CodecId::Eac3 => cfg!(feature = "ac3"),
+        _ => false,
+    };
+    let mut todo = streams.iter().filter(|s| wanted(s)).count();
+    if todo == 0 || !std::path::Path::new(url).is_file() {
+        return streams;
+    }
+    let options = fffmpeg_core::Options::new();
+    let Ok((_, mut second)) = crate::pipeline::open_demuxer(crate::registry(), url, Some(format.name), &options) else {
+        return streams;
+    };
+    let mut seen = vec![false; streams.len()];
+    for _ in 0..2000 {
+        if todo == 0 {
+            break;
+        }
+        let packet = match second.read_packet() {
+            Ok(p) => p,
+            Err(fffmpeg_core::Error::Again) => continue,
+            Err(_) => break,
+        };
+        let i = packet.stream_index;
+        if i >= streams.len() || seen[i] || !wanted(&streams[i]) || packet.data.is_empty() {
+            continue;
+        }
+        seen[i] = true;
+        todo -= 1;
+        #[cfg(feature = "aac")]
+        if streams[i].params.codec_id == CodecId::Aac {
+            if let Ok(info) = fffmpeg_aac::decoder::stream_info(&streams[i].params, &packet.data) {
+                let p = &mut streams[i].params;
+                p.profile = Some(info.profile);
+                p.sample_rate = info.sample_rate;
+                p.channels = info.channels;
+            }
+        }
+        #[cfg(feature = "ac3")]
+        if matches!(streams[i].params.codec_id, CodecId::Ac3 | CodecId::Eac3) {
+            // the channel layout (5.1(side), 7.1 with a dependent substream), Atmos
+            if let Some(info) = fffmpeg_ac3::decoder::stream_info(&packet.data) {
+                let p = &mut streams[i].params;
+                p.channels = info.channels as u16;
+                p.channel_mask = info.channel_mask;
+                p.sample_rate = info.sample_rate;
+                if p.bit_rate == 0 || info.bit_rate as u64 > p.bit_rate {
+                    p.bit_rate = info.bit_rate as u64;
+                }
+                if info.atmos {
+                    p.profile = Some(EAC3_PROFILE_ATMOS);
+                }
+            }
+        }
+    }
+    streams
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -229,6 +325,9 @@ pub fn stream_section(s: &Stream) -> Section {
     sec.i("index", s.index as i64);
     sec.s("codec_name", p.codec_id.name());
     sec.s("codec_long_name", p.codec_id.long_name());
+    if let Some(profile) = profile_name(s) {
+        sec.s("profile", profile);
+    }
     sec.s("codec_type", p.media_type.name());
     sec.s("codec_tag_string", tag_string(p.codec_tag));
     sec.s("codec_tag", format!("0x{:04x}", p.codec_tag));
@@ -262,7 +361,7 @@ pub fn stream_section(s: &Stream) -> Section {
             sec.s("sample_rate", p.sample_rate.to_string());
             sec.i("channels", p.channels as i64);
             if p.channels > 0 {
-                sec.s("channel_layout", channel_layout_name(p.channels));
+                sec.s("channel_layout", layout_name(p));
             }
             sec.i("bits_per_sample", p.bits_per_sample as i64);
         }

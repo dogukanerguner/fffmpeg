@@ -1,0 +1,11 @@
+[package]
+name = "fffmpeg-ac3"
+description = "FFFmpeg: Native AC-3 and E-AC-3 (Dolby Digital / Dolby Digital Plus) decoders"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true
+fffmpeg-audio = { path = "../fffmpeg-audio", version = "0.1.0" }

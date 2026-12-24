@@ -17,10 +17,14 @@ pub(crate) trait Framing: Send + 'static {
     fn sample_rate(h: &Self::Header) -> u32;
     /// Do both headers belong to the same stream?
     fn compatible(a: &Self::Header, b: &Self::Header) -> bool;
-    /// The frame `h` continues the packet started by the previous frame.
+    /// The frame `h` continues the packet started by the previous frame. Such a frame
+    /// never starts a packet: one without its leading frame is skipped.
     fn continues_packet(_h: &Self::Header) -> bool {
         false
     }
+    /// A frame cut short by the end of the stream is still delivered (as ffmpeg's
+    /// parsers do for these codecs; the decoder conceals it).
+    const KEEP_TRUNCATED: bool = false;
     /// Bytes to strip from the start of each frame to get the packet payload.
     fn payload_offset(_h: &Self::Header) -> usize {
         0
@@ -88,7 +92,7 @@ fn sync<F: Framing>(input: &mut Input, like: Option<&F::Header>, max_scan: u64) 
         let mut hit = None;
         for pos in 0..usable {
             let Some(h) = F::parse(&buf[pos..]) else { continue };
-            if like.is_some_and(|l| !F::compatible(l, &h)) {
+            if like.is_some_and(|l| !F::compatible(l, &h)) || F::continues_packet(&h) {
                 continue;
             }
             let chain = chain_len::<F>(buf, pos, need);
@@ -205,10 +209,23 @@ impl<F: Framing> Demuxer for FramedDemuxer<F> {
     }
 
     fn read_packet(&mut self) -> Result<Packet> {
-        let h = self.next_header()?;
+        let mut h = self.next_header()?;
+        while F::continues_packet(&h) {
+            // its leading frame was lost
+            self.input.skip(F::frame_size(&h) as u64)?;
+            h = self.next_header()?;
+        }
         self.note_index();
         let pos = self.input.tell();
-        let mut frame = self.input.read_vec(F::frame_size(&h))?;
+        let mut size = F::frame_size(&h);
+        if F::KEEP_TRUNCATED {
+            let left = self.input.peek(size)?.len();
+            if left < F::HEADER_LEN {
+                return Err(Error::Eof);
+            }
+            size = size.min(left);
+        }
+        let mut frame = self.input.read_vec(size)?;
         let skip = F::payload_offset(&h).min(frame.len());
         if skip > 0 {
             frame.drain(..skip);
@@ -220,7 +237,11 @@ impl<F: Framing> Demuxer for FramedDemuxer<F> {
                 break;
             }
             let Some(n) = F::parse(buf).filter(F::continues_packet) else { break };
-            match self.input.read_vec(F::frame_size(&n)) {
+            let mut size = F::frame_size(&n);
+            if F::KEEP_TRUNCATED {
+                size = size.min(self.input.peek(size)?.len());
+            }
+            match self.input.read_vec(size) {
                 Ok(more) => frame.extend_from_slice(&more),
                 Err(_) => break,
             }

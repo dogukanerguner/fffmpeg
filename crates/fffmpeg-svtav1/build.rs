@@ -63,8 +63,21 @@ fn locate() -> Option<(Vec<PathBuf>, String)> {
         }
         println!("cargo:warning=fffmpeg-svtav1: SVTAV1_LIB_DIR does not contain libSvtAv1Enc");
     }
+    // Everything below inspects the build machine. When cross compiling, its libraries
+    // are for the wrong target (they would only fail at link time), so only an explicit
+    // `SVTAV1_LIB_DIR` counts unless pkg-config was set up for the target.
+    let cross = std::env::var("HOST").ok() != std::env::var("TARGET").ok();
+    if cross
+        && std::env::var_os("PKG_CONFIG_ALLOW_CROSS").is_none()
+        && std::env::var_os("PKG_CONFIG_SYSROOT_DIR").is_none()
+    {
+        return None;
+    }
     if let Some(found) = from_pkg_config() {
         return Some(found);
+    }
+    if cross {
+        return None;
     }
     if let Some(prefix) = run("brew", &["--prefix", "svt-av1"]) {
         if let Some(found) = from_prefix(Path::new(&prefix)) {
@@ -79,6 +92,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SVTAV1_LIB_DIR");
     println!("cargo:rerun-if-env-changed=SVTAV1_VERSION");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_ALLOW_CROSS");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_SYSROOT_DIR");
     println!("cargo:rerun-if-env-changed=FFFMPEG_NO_SVTAV1");
     println!("cargo:rustc-check-cfg=cfg(have_svtav1)");
     if std::env::var_os("FFFMPEG_NO_SVTAV1").is_some_and(|v| !v.is_empty() && v != "0") {

@@ -241,6 +241,21 @@ struct RemixFilter {
     make: Box<dyn Fn(usize) -> Result<Remix> + Send>,
     remix: Option<Remix>,
     who: &'static str,
+    /// `achannels`: the matrix follows the layout and the mix levels of the frames.
+    adaptive: Option<Adaptive>,
+}
+
+/// The frame driven part of `achannels`.
+struct Adaptive {
+    /// Matrix (not normalised) and its normalisation gain for input channel names and
+    /// mix levels signalled by the stream.
+    make: Box<dyn Fn(&[String], Option<[f32; 3]>) -> (Remix, f32) + Send>,
+    /// Normalise in the filter (`normalize=1`), never (`0`) or leave it to the
+    /// conversion to an integer sample format like ffmpeg (`auto`).
+    normalize: Option<bool>,
+    /// `(channels, mask, levels)` the current matrix was made for, and its gain.
+    key: Option<(usize, u64, Option<[f32; 3]>)>,
+    gain: f32,
 }
 
 impl Filter for RemixFilter {
@@ -260,10 +275,36 @@ impl Filter for RemixFilter {
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let mut a = into_f32(frame)?;
+        if let Some(ad) = self.adaptive.as_mut() {
+            let key = (a.channels(), a.channel_mask, a.downmix);
+            if ad.key != Some(key) {
+                let named = fffmpeg_core::sample::channel_mask_names(a.channel_mask);
+                let names: Vec<String> = if named.len() == a.channels() && !named.contains(&"?") {
+                    named.iter().map(|s| s.to_string()).collect()
+                } else {
+                    input_names(a.channels(), None)?
+                };
+                let (mut remix, gain) = (ad.make)(&names, a.downmix);
+                ad.gain = gain;
+                if ad.normalize == Some(true) {
+                    for g in remix.matrix.iter_mut().flatten() {
+                        *g *= gain;
+                    }
+                }
+                self.remix = Some(remix);
+                ad.key = Some(key);
+            }
+        }
         let r = self.remix.as_ref().ok_or_else(|| Error::invalid("filter not configured"))?;
         if !r.is_identity() || a.channels() != r.outputs() {
             let mixed = r.apply(planes(&a));
             a.data = fffmpeg_core::AudioData::F32(mixed);
+            // the output has the default layout of the target; the levels are used up
+            a.channel_mask = 0;
+            a.downmix = None;
+            if let Some(ad) = self.adaptive.as_ref().filter(|ad| ad.normalize.is_none()) {
+                a.int_gain *= ad.gain;
+            }
         }
         out.push((0, Frame::Audio(a)));
         Ok(())
@@ -279,20 +320,64 @@ fn make_achannels(o: &Options) -> Result<Box<dyn Filter>> {
     let target = o.string(&["channels", "channel_layout", "cl", "ac"], "stereo");
     let out_names =
         layout_channels(&target).ok_or_else(|| Error::arg(format!("achannels: unknown channel layout '{target}'")))?;
-    let normalize = o.flag(&["normalize"], true);
+    // normalize: 1 (default) = scale the matrix so that no output can clip, 0 = never,
+    // auto = like ffmpeg's implicit conversion: only if the samples pass through an
+    // integer format. The filter then leaves the gain in `AudioFrame::int_gain` for
+    // whoever converts the samples; the engine uses this for `-ac`. Filters after this
+    // one that build new frames drop the pending gain, so it is not the default.
+    let normalize = match o.raw(&["normalize"]) {
+        Some("auto") => None,
+        _ => Some(o.flag(&["normalize"], true)),
+    };
+    let given = |names: &[&str]| o.raw(names).is_some();
+    let explicit = (
+        given(&["clev", "center_mix_level"]),
+        given(&["slev", "surround_mix_level"]),
+        given(&["lfe", "lfe_mix_level"]),
+    );
     let lv = MixLevels {
         center: o.num_in(&["clev", "center_mix_level"], FRAC_1_SQRT_2, -32.0, 32.0)?,
         surround: o.num_in(&["slev", "surround_mix_level"], FRAC_1_SQRT_2, -32.0, 32.0)?,
         lfe: o.num_in(&["lfe", "lfe_mix_level"], 0.0, -32.0, 32.0)?,
     };
     let in_layout = o.raw(&["in_channel_layout", "icl"]).map(|s| s.to_string());
+    let (out_a, in_a) = (out_names.clone(), in_layout.clone());
+    let adaptive = Adaptive {
+        make: Box::new(move |names, levels| {
+            // an explicit input layout and explicit levels win over what the frames say
+            let names: Vec<String> = match in_a.as_deref().and_then(layout_channels) {
+                Some(l) if l.len() == names.len() => l,
+                _ => names.to_vec(),
+            };
+            let mut lv = lv;
+            if let Some([c, s, l]) = levels {
+                if !explicit.0 {
+                    lv.center = c as f64;
+                }
+                if !explicit.1 {
+                    lv.surround = s as f64;
+                }
+                if !explicit.2 {
+                    lv.lfe = l as f64;
+                }
+            }
+            let m = default_matrix(&names, &out_a, &lv, false);
+            let max = m.iter().map(|r| r.iter().map(|g| g.abs()).sum::<f64>()).fold(0.0, f64::max);
+            let gain = if max > 1.0 { (1.0 / max) as f32 } else { 1.0 };
+            (Remix::new(m, names.len()), gain)
+        }),
+        normalize,
+        key: None,
+        gain: 1.0,
+    };
     Ok(Box::new(RemixFilter {
         who: "achannels",
         remix: None,
         make: Box::new(move |nin| {
             let inl = input_names(nin, in_layout.as_deref())?;
-            Ok(Remix::new(default_matrix(&inl, &out_names, &lv, normalize), nin))
+            Ok(Remix::new(default_matrix(&inl, &out_names, &lv, normalize == Some(true)), nin))
         }),
+        adaptive: Some(adaptive),
     }))
 }
 
@@ -408,6 +493,7 @@ fn make_pan(o: &Options) -> Result<Box<dyn Filter>> {
     let spec = parse_pan(&spec)?;
     Ok(Box::new(RemixFilter {
         who: "pan",
+        adaptive: None,
         remix: None,
         make: Box::new(move |nin| {
             let inl = input_names(nin, None)?;
@@ -444,6 +530,7 @@ fn make_channelmap(o: &Options) -> Result<Box<dyn Filter>> {
     let layout = o.raw(&["channel_layout"]).map(|s| s.to_string());
     Ok(Box::new(RemixFilter {
         who: "channelmap",
+        adaptive: None,
         remix: None,
         make: Box::new(move |nin| {
             let inl = input_names(nin, None)?;
@@ -873,6 +960,63 @@ mod tests {
         assert_eq!(y.planes[0], x[0]);
         assert!(y.planes[2].iter().all(|v| *v == 0.0));
         assert_eq!(y.link.unwrap().channels, 6);
+    }
+
+    #[test]
+    fn achannels_follows_the_frames() {
+        use fffmpeg_core::{AudioData, AudioFrame, Frame};
+        let x = chans(6, 256);
+        let mix = |args: &str, mask: u64, levels: Option<[f32; 3]>, input: &[Vec<f32>]| {
+            let mut f = registry().make_filter("achannels", args).unwrap();
+            f.configure(&[LinkInfo::audio(48000, 6)]).unwrap();
+            let mut frame = AudioFrame::new(AudioData::F32(input.to_vec()), 48000);
+            frame.channel_mask = mask;
+            frame.downmix = levels;
+            let mut out = Vec::new();
+            f.push(0, Frame::Audio(frame), &mut out).unwrap();
+            let Some((_, Frame::Audio(a))) = out.pop() else { panic!("no frame") };
+            let AudioData::F32(planes) = a.data.clone() else { panic!("not f32") };
+            (planes, a)
+        };
+        let close = |got: &[f32], want: &dyn Fn(usize) -> f64| {
+            for (i, g) in got.iter().enumerate() {
+                assert!((*g as f64 - want(i)).abs() < 1e-6, "sample {i}: {g} vs {}", want(i));
+            }
+        };
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let v = |c: usize, i: usize| x[c][i] as f64;
+        // 5.1(side) with the mix levels of an AC-3 stream, not normalised: ffmpeg's
+        // float output; the pending gain is what integer output is scaled by
+        let (y, a) = mix("2:normalize=auto", 0x60f, Some([0.5946, 0.5, 0.0]), &x);
+        close(&y[0], &|i| v(0, i) + 0.5946 * v(2, i) + 0.5 * v(4, i));
+        close(&y[1], &|i| v(1, i) + 0.5946 * v(2, i) + 0.5 * v(5, i));
+        assert!((a.int_gain as f64 - 1.0 / 2.0946).abs() < 1e-6);
+        assert_eq!((a.channel_mask, a.downmix), (0, None));
+        // the default normalises in the filter and leaves nothing pending
+        let (y, a) = mix("2", 0x60f, Some([0.5946, 0.5, 0.0]), &x);
+        close(&y[0], &|i| (v(0, i) + 0.5946 * v(2, i) + 0.5 * v(4, i)) / 2.0946);
+        assert_eq!(a.int_gain, 1.0);
+        // explicit levels win over those of the stream
+        let (y, _) = mix("2:normalize=0:clev=1:slev=0", 0x60f, Some([0.5946, 0.5, 0.0]), &x);
+        close(&y[0], &|i| v(0, i) + v(2, i));
+        // no mask: the default layout of the count (5.1 with back channels), ITU levels
+        let (y, a) = mix("1:normalize=auto", 0, None, &x);
+        close(&y[0], &|i| s * (v(0, i) + v(1, i)) + v(2, i) + 0.5 * (v(4, i) + v(5, i)));
+        assert!((a.int_gain as f64 - 1.0 / (2.0 * s + 2.0)).abs() < 1e-6);
+        // quad is told apart from 4.0 (FL FR FC BC) by its mask
+        let q = &x[..4];
+        let (y, _) = mix("2:normalize=0", 0x33, None, q);
+        close(&y[0], &|i| v(0, i) + s * v(2, i));
+        let (y, _) = mix("2:normalize=0", 0, None, q);
+        close(&y[0], &|i| v(0, i) + s * v(2, i) + 0.5 * v(3, i));
+        // the layout may change from frame to frame (TV: 5.1 programme, stereo adverts)
+        let mut f = registry().make_filter("achannels", "1:normalize=auto").unwrap();
+        f.configure(&[LinkInfo::audio(48000, 6)]).unwrap();
+        let mut out = Vec::new();
+        for n in [6usize, 2, 6] {
+            f.push(0, Frame::Audio(AudioFrame::new(AudioData::F32(x[..n].to_vec()), 48000)), &mut out).unwrap();
+        }
+        assert!(out.iter().all(|(_, f)| matches!(f, Frame::Audio(a) if a.channels() == 1 && a.samples() == 256)));
     }
 
     #[test]

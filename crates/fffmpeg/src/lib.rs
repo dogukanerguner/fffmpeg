@@ -51,6 +51,49 @@ fn make_anull(_o: &Options) -> Result<Box<dyn Filter>> {
     Ok(Box::new(Passthrough(MediaType::Audio)))
 }
 
+/// Demuxer for the concatenated segments of an HLS playlist: chosen by content.
+#[cfg(feature = "hls")]
+fn hls_segments_open(mut input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
+    use fffmpeg_core::{Error, ProbeData};
+    let name = input.name().to_string();
+    let reg = registry();
+    let mut found = None;
+    // Small probes first: a low bit rate live stream delivers data slowly.
+    for size in [4 * 1024, 64 * 1024, 256 * 1024] {
+        let head = input.peek(size)?;
+        let short = head.len() < size;
+        let candidates = Registry {
+            formats: reg.formats.iter().filter(|f| !f.no_file && f.demuxer.is_some()).cloned().collect(),
+            ..Registry::new()
+        };
+        if let Some((d, score)) = candidates.probe(&ProbeData { buf: head, filename: &name }) {
+            if score > fffmpeg_core::PROBE_EXTENSION || short || size == 256 * 1024 {
+                found = reg.formats.iter().find(|f| f.name == d.name);
+                break;
+            }
+        }
+        if short {
+            break;
+        }
+    }
+    let desc =
+        found.ok_or_else(|| Error::invalid(format!("{name}: could not detect the format of the HLS segments")))?;
+    log_verbose!("hls: segments are '{}'", desc.name);
+    (desc.demuxer.unwrap())(input, opts)
+}
+
+#[cfg(feature = "hls")]
+fn hls_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
+    fffmpeg_net::hls::open(input, opts, hls_segments_open)
+}
+
+#[cfg(feature = "hls")]
+fn net_log(level: u8, msg: &str) {
+    if log::enabled(level) {
+        eprintln!("{msg}");
+    }
+}
+
 fn build_registry() -> Registry {
     let mut reg = Registry::new();
     fffmpeg_raw::register(&mut reg);
@@ -78,6 +121,10 @@ fn build_registry() -> Registry {
     fffmpeg_afilters::register(&mut reg);
     #[cfg(feature = "aac")]
     fffmpeg_aac::register(&mut reg);
+    #[cfg(feature = "ac3")]
+    fffmpeg_ac3::register(&mut reg);
+    #[cfg(feature = "h264")]
+    fffmpeg_h264::register(&mut reg);
     #[cfg(feature = "codecs-audio")]
     fffmpeg_codecs_audio::register(&mut reg);
     #[cfg(feature = "codecs-video")]
@@ -87,6 +134,27 @@ fn build_registry() -> Registry {
     #[cfg(feature = "videotoolbox")]
     fffmpeg_videotoolbox::register(&mut reg);
 
+    #[cfg(feature = "hls")]
+    {
+        // http:// and https:// (when built with `network`) and the full HLS demuxer, which
+        // replaces the local-only one of the mpegts crate.
+        fffmpeg_net::register_protocols();
+        fffmpeg_net::log::set_logger(net_log);
+        match reg.formats.iter_mut().find(|f| f.name == "hls") {
+            Some(f) => {
+                f.probe = Some(fffmpeg_net::hls::probe);
+                f.demuxer = Some(hls_open);
+            }
+            None => reg.add_format(FormatDesc {
+                aliases: &["applehttp"],
+                extensions: &["m3u8"],
+                probe: Some(fffmpeg_net::hls::probe),
+                demuxer: Some(hls_open),
+                no_file: true,
+                ..FormatDesc::new("hls", "Apple HTTP Live Streaming")
+            }),
+        }
+    }
     reg.add_format(FormatDesc {
         probe: Some(concat::probe),
         demuxer: Some(concat::open),

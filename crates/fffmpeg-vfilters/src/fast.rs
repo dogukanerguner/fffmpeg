@@ -22,7 +22,15 @@
 //! are one instruction, `sqrdmlah`. That one accumulates with saturation, so it is only
 //! used when the sum of the absolute coefficients proves that no partial sum can leave
 //! the 16-bit range — then saturating and wrapping adds are the same thing.
+//!
+//! On x86-64 the same passes exist for SSSE3 (`pmulhrsw`, eight samples per step) and
+//! AVX2 (sixteen), selected per row from [`fffmpeg_core::cpu::tier`]. `pmulhrsw` is
+//! `sqrdmulh` without the saturation, which only matters for `-32768 * -32768`; a
+//! filter with a coefficient of -32768 (not something a real kernel produces) is
+//! therefore left to the portable code. CPUs without SSSE3 run the portable form of
+//! the same arithmetic, so the output does not depend on the tier.
 use crate::resample::{AxisFilter, Scratch};
+use fffmpeg_core::cpu::Tier;
 
 /// Rounding doubling multiply returning the high half (the NEON `sqrdmulh`).
 #[inline(always)]
@@ -44,7 +52,7 @@ fn finish<const SH: u32>(acc: i16) -> u8 {
 
 /// One tap of a phase: `d[base + j] * c`, `d` being the de-interleaved source row.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
 struct Tap {
     base: isize,
     c: i16,
@@ -73,6 +81,24 @@ pub struct PeriodicH {
     rdm_h: bool,
     /// The CPU has it.
     rdm_cpu: bool,
+    /// Tier of the x86-64 kernels for this filter ([`Tier::Scalar`]: portable code).
+    #[cfg(target_arch = "x86_64")]
+    tier: Tier,
+    /// Tier of the vertical pass (the process tier).
+    #[cfg(target_arch = "x86_64")]
+    vtier: Tier,
+}
+
+/// The tier the x86-64 kernels may use for a filter with these coefficients: they
+/// multiply without saturation, which differs from `qrdmulh` for a coefficient of
+/// -32768 only.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+fn simd_tier(coefs: &[i16], tier: Tier) -> Tier {
+    if tier >= Tier::Ssse3 && coefs.iter().all(|c| *c != i16::MIN) {
+        tier
+    } else {
+        Tier::Scalar
+    }
 }
 
 /// Partial sums below this magnitude cannot saturate (leaves room for the rounding of
@@ -188,7 +214,38 @@ impl PeriodicH {
                 + taps as i32;
         let rdm_cpu = cpu_has_rdm();
         let rdm_h = rdm_cpu && (bound as i64) < SAT_LIMIT;
-        Some(PeriodicH { p, q, sw, dl, j0, j1, n, taps: all, bound, rdm_h, rdm_cpu })
+        Some(PeriodicH {
+            p,
+            q,
+            sw,
+            dl,
+            j0,
+            j1,
+            n,
+            taps: all,
+            bound,
+            rdm_h,
+            rdm_cpu,
+            #[cfg(target_arch = "x86_64")]
+            tier: simd_tier(&f.coefs, fffmpeg_core::cpu::tier()),
+            #[cfg(target_arch = "x86_64")]
+            vtier: fffmpeg_core::cpu::tier(),
+        })
+    }
+
+    /// Tier of the vertical pass that goes with this filter.
+    #[inline(always)]
+    fn vertical_tier(&self) -> Tier {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // Not `self.tier`: that one is lowered when the horizontal coefficients
+            // rule the kernels out, which says nothing about the vertical ones.
+            self.vtier
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Tier::Scalar
+        }
     }
 
     /// Scratch samples needed by [`PeriodicH::row`]: the de-interleaved source row
@@ -218,6 +275,30 @@ impl PeriodicH {
             }
             h_edges(f, src, out, 0, self.p * self.j0);
             h_edges(f, src, out, self.p * self.j1, dw);
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.tier >= Tier::Ssse3
+            && d.len() >= self.split_len()
+            && out.len() >= dw
+            && self.p * self.j1 <= dw
+            && self.taps.len() == self.p * self.n
+            && self.n > 0
+            && self.j1 - self.j0 >= 8
+        {
+            // SAFETY: as for the NEON path above: `src` is exactly the `sw` samples the
+            // filter was detected for, `d` holds the split row, every tap of the
+            // periods `j0..j1` (at least eight) reads inside its de-interleaved row and
+            // `out` holds `dw >= p * j1` samples. `tier` never exceeds what the CPU
+            // supports (`detect` takes it from `cpu::tier`; the tests only force tiers
+            // of `cpu::available`).
+            unsafe {
+                if self.tier >= Tier::Avx2 {
+                    x86::row_avx2(self, f, src, d, out)
+                } else {
+                    x86::row_ssse3(self, f, src, d, out)
+                }
+            }
             return;
         }
         if d.len() >= self.split_len() && out.len() >= dw {
@@ -296,8 +377,16 @@ fn h_generic(f: &AxisFilter, src: &[u8], out: &mut [i16], i0: usize, i1: usize) 
 /// the rows hold at least `dst.len()` Q7 samples. `q15` tells that the coefficients
 /// were doubled (see [`vtaps`]), `rdm` that the fused multiply-accumulate may be used
 /// (no partial sum can saturate).
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn v_row(ring: &[i16], taps: &[(usize, i16)], q15: bool, rdm: bool, dst: &mut [u8]) {
+    v_row_tier(fffmpeg_core::cpu::tier(), ring, taps, q15, rdm, dst)
+}
+
+/// [`v_row`] on a given tier of the x86-64 kernels (ignored on other targets). `tier`
+/// must not exceed what the CPU supports.
+#[inline]
+fn v_row_tier(tier: Tier, ring: &[i16], taps: &[(usize, i16)], q15: bool, rdm: bool, dst: &mut [u8]) {
     let dw = dst.len();
     if taps.iter().any(|t| t.0 + dw > ring.len()) {
         return;
@@ -315,7 +404,21 @@ fn v_row(ring: &[i16], taps: &[(usize, i16)], q15: bool, rdm: bool, dst: &mut [u
         };
         return;
     }
-    let _ = rdm;
+    #[cfg(target_arch = "x86_64")]
+    if dw >= 16 && tier >= Tier::Ssse3 && taps.iter().all(|t| t.1 != i16::MIN) {
+        let sh = if q15 { 7 } else { 6 };
+        // SAFETY: every tap row holds `dw` samples inside `ring` (checked above), `dst`
+        // holds `dw >= 16` bytes and the CPU supports `tier` (see the contract).
+        unsafe {
+            if tier >= Tier::Avx2 {
+                x86::v_avx2(ring, taps, sh, dst)
+            } else {
+                x86::v_ssse3(ring, taps, sh, dst)
+            }
+        }
+        return;
+    }
+    let _ = (rdm, tier);
     if q15 {
         v_row_scalar::<7>(ring, taps, dst);
     } else {
@@ -418,7 +521,7 @@ pub fn band(
         // A tap contributes at most `|sample| * |coef| / 2^15` (plus half a unit).
         let rdm = per.rdm_cpu && (per.bound as i64 * sum / 32768 + cap as i64) < SAT_LIMIT;
         let Some(drow) = drow.get_mut(..dw) else { return };
-        v_row(&sc.tmp, &sc.vtaps, q15, rdm, drow);
+        v_row_tier(per.vertical_tier(), &sc.tmp, &sc.vtaps, q15, rdm, drow);
     }
     if valid {
         sc.ring_owner = uid;
@@ -721,6 +824,522 @@ mod neon {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    //! SSSE3 and AVX2 forms of the two passes. The kernels are written once over
+    //! [`Lanes`] (eight or sixteen 16-bit lanes) as `#[inline(always)]` code without a
+    //! target feature of its own; the four `#[target_feature]` entry points at the end
+    //! instantiate them, so everything is compiled for the tier of its entry point.
+    //!
+    //! `pmulhrsw` does not saturate: the callers keep coefficients of -32768 away.
+    use super::{cen, qrdmulh, PeriodicH, Tap};
+    use crate::resample::AxisFilter;
+    use core::arch::x86_64::*;
+
+    const fn interleave3_masks() -> [[[u8; 16]; 3]; 3] {
+        // Output word `g` of 24 is element `g / 3` of phase `g % 3`.
+        let mut m = [[[0x80u8; 16]; 3]; 3];
+        let mut g = 0;
+        while g < 24 {
+            let (block, i) = (g / 8, g % 8);
+            let (ph, e) = (g % 3, g / 3);
+            m[block][ph][2 * i] = (2 * e) as u8;
+            m[block][ph][2 * i + 1] = (2 * e + 1) as u8;
+            g += 1;
+        }
+        m
+    }
+    /// `pshufb` masks `[output block][phase]` that interleave three vectors of words.
+    static INTERLEAVE3: [[[u8; 16]; 3]; 3] = interleave3_masks();
+
+    const fn split3_masks() -> [[[u8; 16]; 3]; 3] {
+        // Sample `n` of row `r` is source byte `3 * n + r` of 48.
+        let mut m = [[[0x80u8; 16]; 3]; 3];
+        let mut r = 0;
+        while r < 3 {
+            let mut n = 0;
+            while n < 16 {
+                let g = 3 * n + r;
+                m[r][g / 16][n] = (g % 16) as u8;
+                n += 1;
+            }
+            r += 1;
+        }
+        m
+    }
+    /// `pshufb` masks `[row][source block]` that de-interleave 48 bytes into three rows.
+    static SPLIT3: [[[u8; 16]; 3]; 3] = split3_masks();
+
+    #[inline(always)]
+    unsafe fn mask(m: &[u8; 16]) -> __m128i {
+        _mm_loadu_si128(m.as_ptr() as *const __m128i)
+    }
+
+    /// A vector of 16-bit lanes.
+    trait Lanes: Copy {
+        /// Lanes per vector.
+        const N: usize;
+        unsafe fn zero() -> Self;
+        unsafe fn load(p: *const i16) -> Self;
+        unsafe fn splat(c: i16) -> Self;
+        /// `(a * c + 2^14) >> 15` per lane.
+        unsafe fn mulhrs(self, c: Self) -> Self;
+        unsafe fn add(self, o: Self) -> Self;
+        /// Store `N` periods of `P` phases, interleaved (`P * N` words).
+        unsafe fn store_phases<const P: usize>(out: *mut i16, acc: [Self; P]);
+        /// Round two accumulators (`sh1` holds the shift minus one), saturate to 8 bits
+        /// and store the `2 * N` samples.
+        unsafe fn finish(a0: Self, a1: Self, sh1: __m128i, dp: *mut u8);
+    }
+
+    impl Lanes for __m128i {
+        const N: usize = 8;
+        #[inline(always)]
+        unsafe fn zero() -> Self {
+            _mm_setzero_si128()
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const i16) -> Self {
+            _mm_loadu_si128(p as *const __m128i)
+        }
+        #[inline(always)]
+        unsafe fn splat(c: i16) -> Self {
+            _mm_set1_epi16(c)
+        }
+        #[inline(always)]
+        unsafe fn mulhrs(self, c: Self) -> Self {
+            _mm_mulhrs_epi16(self, c)
+        }
+        #[inline(always)]
+        unsafe fn add(self, o: Self) -> Self {
+            _mm_add_epi16(self, o)
+        }
+        #[inline(always)]
+        unsafe fn store_phases<const P: usize>(out: *mut i16, acc: [Self; P]) {
+            let o = out as *mut __m128i;
+            match P {
+                1 => _mm_storeu_si128(o, acc[0]),
+                2 => {
+                    _mm_storeu_si128(o, _mm_unpacklo_epi16(acc[0], acc[1]));
+                    _mm_storeu_si128(o.add(1), _mm_unpackhi_epi16(acc[0], acc[1]));
+                }
+                3 => {
+                    for (b, m) in INTERLEAVE3.iter().enumerate() {
+                        let v = _mm_or_si128(
+                            _mm_or_si128(_mm_shuffle_epi8(acc[0], mask(&m[0])), _mm_shuffle_epi8(acc[1], mask(&m[1]))),
+                            _mm_shuffle_epi8(acc[2], mask(&m[2])),
+                        );
+                        _mm_storeu_si128(o.add(b), v);
+                    }
+                }
+                _ => {
+                    let (a, b) = (_mm_unpacklo_epi16(acc[0], acc[1]), _mm_unpackhi_epi16(acc[0], acc[1]));
+                    let (c, d) = (_mm_unpacklo_epi16(acc[2], acc[3]), _mm_unpackhi_epi16(acc[2], acc[3]));
+                    _mm_storeu_si128(o, _mm_unpacklo_epi32(a, c));
+                    _mm_storeu_si128(o.add(1), _mm_unpackhi_epi32(a, c));
+                    _mm_storeu_si128(o.add(2), _mm_unpacklo_epi32(b, d));
+                    _mm_storeu_si128(o.add(3), _mm_unpackhi_epi32(b, d));
+                }
+            }
+        }
+        #[inline(always)]
+        unsafe fn finish(a0: Self, a1: Self, sh1: __m128i, dp: *mut u8) {
+            // `(acc + half) >> sh` without leaving 16 bits: shift by one less, add one,
+            // shift once more (the first shift leaves ample headroom for the add).
+            let one = _mm_set1_epi16(1);
+            let r0 = _mm_srai_epi16::<1>(_mm_add_epi16(_mm_sra_epi16(a0, sh1), one));
+            let r1 = _mm_srai_epi16::<1>(_mm_add_epi16(_mm_sra_epi16(a1, sh1), one));
+            let r = _mm_xor_si128(_mm_packs_epi16(r0, r1), _mm_set1_epi8(-128));
+            _mm_storeu_si128(dp as *mut __m128i, r);
+        }
+    }
+
+    impl Lanes for __m256i {
+        const N: usize = 16;
+        #[inline(always)]
+        unsafe fn zero() -> Self {
+            _mm256_setzero_si256()
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const i16) -> Self {
+            _mm256_loadu_si256(p as *const __m256i)
+        }
+        #[inline(always)]
+        unsafe fn splat(c: i16) -> Self {
+            _mm256_set1_epi16(c)
+        }
+        #[inline(always)]
+        unsafe fn mulhrs(self, c: Self) -> Self {
+            _mm256_mulhrs_epi16(self, c)
+        }
+        #[inline(always)]
+        unsafe fn add(self, o: Self) -> Self {
+            _mm256_add_epi16(self, o)
+        }
+        #[inline(always)]
+        unsafe fn store_phases<const P: usize>(out: *mut i16, acc: [Self; P]) {
+            // The interleave is done per 128-bit half: periods 0..8, then 8..16.
+            let mut lo = [_mm_setzero_si128(); P];
+            let mut hi = [_mm_setzero_si128(); P];
+            for ph in 0..P {
+                lo[ph] = _mm256_castsi256_si128(acc[ph]);
+                hi[ph] = _mm256_extracti128_si256::<1>(acc[ph]);
+            }
+            <__m128i as Lanes>::store_phases::<P>(out, lo);
+            <__m128i as Lanes>::store_phases::<P>(out.add(P * 8), hi);
+        }
+        #[inline(always)]
+        unsafe fn finish(a0: Self, a1: Self, sh1: __m128i, dp: *mut u8) {
+            let one = _mm256_set1_epi16(1);
+            let r0 = _mm256_srai_epi16::<1>(_mm256_add_epi16(_mm256_sra_epi16(a0, sh1), one));
+            let r1 = _mm256_srai_epi16::<1>(_mm256_add_epi16(_mm256_sra_epi16(a1, sh1), one));
+            // The pack works per 128-bit half: put the quarters back in order.
+            let r = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi16(r0, r1));
+            _mm256_storeu_si256(dp as *mut __m256i, _mm256_xor_si256(r, _mm256_set1_epi8(-128)));
+        }
+    }
+
+    /// Centre 16 samples and scale them to Q8.
+    #[inline(always)]
+    unsafe fn store16(v: __m128i, dst: *mut i16) {
+        // Flipping the top bit turns the unsigned sample into `s - 128`; as the high
+        // byte of a word over a zero low byte it is scaled by 256.
+        let v = _mm_xor_si128(v, _mm_set1_epi8(-128));
+        let z = _mm_setzero_si128();
+        _mm_storeu_si128(dst as *mut __m128i, _mm_unpacklo_epi8(z, v));
+        _mm_storeu_si128(dst.add(8) as *mut __m128i, _mm_unpackhi_epi8(z, v));
+    }
+
+    /// Wrapping dot product of centred samples and coefficients.
+    ///
+    /// # Safety
+    /// `s` and `c` must have the same length; no coefficient is -32768.
+    #[inline(always)]
+    unsafe fn dot(s: &[u8], c: &[i16]) -> i16 {
+        let n = s.len();
+        let (sp, cp) = (s.as_ptr(), c.as_ptr());
+        let z = _mm_setzero_si128();
+        let flip = _mm_set1_epi8(-128);
+        let mut acc = z;
+        let mut k = 0;
+        while k + 8 <= n {
+            let x = _mm_unpacklo_epi8(z, _mm_xor_si128(_mm_loadl_epi64(sp.add(k) as *const __m128i), flip));
+            acc = _mm_add_epi16(acc, _mm_mulhrs_epi16(x, _mm_loadu_si128(cp.add(k) as *const __m128i)));
+            k += 8;
+        }
+        // The lanes are added modulo 2^16, like the scalar wrapping adds.
+        let a = _mm_add_epi16(acc, _mm_srli_si128::<8>(acc));
+        let a = _mm_add_epi16(a, _mm_srli_si128::<4>(a));
+        let a = _mm_add_epi16(a, _mm_srli_si128::<2>(a));
+        let mut sum = _mm_cvtsi128_si32(a) as i16;
+        while k < n {
+            sum = sum.wrapping_add(qrdmulh(cen(*sp.add(k)), *cp.add(k)));
+            k += 1;
+        }
+        sum
+    }
+
+    /// Outputs `i0..i1` of a horizontal pass (the few at both ends of a row that do not
+    /// follow the periodic pattern).
+    #[inline(always)]
+    unsafe fn edges(f: &AxisFilter, src: &[u8], out: &mut [i16], i0: usize, i1: usize) {
+        let taps = f.taps;
+        for i in i0..i1.min(out.len()) {
+            let o = f.offs[i] as usize;
+            let (Some(s), Some(c)) = (src.get(o..o + taps), f.coefs.get(i * taps..(i + 1) * taps)) else { continue };
+            out[i] = dot(s, c);
+        }
+    }
+
+    /// De-interleave `src` into `q` rows of `dl` centred Q8 samples: `d[r * dl + n] =
+    /// cen(src[q * n + r])`.
+    ///
+    /// # Safety
+    /// `d` must hold `q * dl` samples and `dl >= ceil(src.len() / q)`.
+    #[inline(always)]
+    unsafe fn split(src: &[u8], q: usize, dl: usize, d: &mut [i16]) {
+        let sw = src.len();
+        let (s, dp) = (src.as_ptr(), d.as_mut_ptr());
+        let blocks = sw / (16 * q);
+        let ld = |p: *const u8| _mm_loadu_si128(p as *const __m128i);
+        match q {
+            1 => {
+                for b in 0..blocks {
+                    store16(ld(s.add(16 * b)), dp.add(16 * b));
+                }
+            }
+            2 => {
+                let low = _mm_set1_epi16(0x00ff);
+                for b in 0..blocks {
+                    let (v0, v1) = (ld(s.add(32 * b)), ld(s.add(32 * b + 16)));
+                    let even = _mm_packus_epi16(_mm_and_si128(v0, low), _mm_and_si128(v1, low));
+                    let odd = _mm_packus_epi16(_mm_srli_epi16::<8>(v0), _mm_srli_epi16::<8>(v1));
+                    store16(even, dp.add(16 * b));
+                    store16(odd, dp.add(dl + 16 * b));
+                }
+            }
+            3 => {
+                for b in 0..blocks {
+                    let v = [ld(s.add(48 * b)), ld(s.add(48 * b + 16)), ld(s.add(48 * b + 32))];
+                    for (r, m) in SPLIT3.iter().enumerate() {
+                        let row = _mm_or_si128(
+                            _mm_or_si128(_mm_shuffle_epi8(v[0], mask(&m[0])), _mm_shuffle_epi8(v[1], mask(&m[1]))),
+                            _mm_shuffle_epi8(v[2], mask(&m[2])),
+                        );
+                        store16(row, dp.add(r * dl + 16 * b));
+                    }
+                }
+            }
+            _ => {
+                // Bytes `r, r + 4, r + 8, r + 12` of every block to its low four bytes.
+                let pick =
+                    _mm_setr_epi8(0, 4, 8, 12, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128);
+                for b in 0..blocks {
+                    let v = [ld(s.add(64 * b)), ld(s.add(64 * b + 16)), ld(s.add(64 * b + 32)), ld(s.add(64 * b + 48))];
+                    for r in 0..4 {
+                        let m = _mm_add_epi8(pick, _mm_set1_epi8(r as i8));
+                        let lo = _mm_unpacklo_epi32(_mm_shuffle_epi8(v[0], m), _mm_shuffle_epi8(v[1], m));
+                        let hi = _mm_unpacklo_epi32(_mm_shuffle_epi8(v[2], m), _mm_shuffle_epi8(v[3], m));
+                        store16(_mm_unpacklo_epi64(lo, hi), dp.add(r * dl + 16 * b));
+                    }
+                }
+            }
+        }
+        for i in blocks * 16 * q..sw {
+            *dp.add((i % q) * dl + i / q) = cen(*s.add(i));
+        }
+    }
+
+    /// The periodic part of a row for `P` phases of `N` taps: straight-line code per
+    /// block of periods, coefficients and row pointers hoisted. Needs `j1 - j0 >= V::N`.
+    #[inline(always)]
+    unsafe fn h_fixed<V: Lanes, const P: usize, const N: usize>(per: &PeriodicH, d: *const i16, out: *mut i16) {
+        let taps: &[Tap] = &per.taps;
+        let mut rows = [[d; N]; P];
+        let mut cs = [[V::zero(); N]; P];
+        for ph in 0..P {
+            for k in 0..N {
+                rows[ph][k] = d.offset(taps[ph * N + k].base);
+                cs[ph][k] = V::splat(taps[ph * N + k].c);
+            }
+        }
+        let (j0, j1) = (per.j0, per.j1);
+        let mut j = j0;
+        loop {
+            if j + V::N > j1 {
+                if j >= j1 {
+                    break;
+                }
+                j = j1 - V::N;
+            }
+            let mut acc = [V::zero(); P];
+            for ph in 0..P {
+                let mut a = V::load(rows[ph][0].add(j)).mulhrs(cs[ph][0]);
+                for k in 1..N {
+                    a = a.add(V::load(rows[ph][k].add(j)).mulhrs(cs[ph][k]));
+                }
+                acc[ph] = a;
+            }
+            V::store_phases::<P>(out.add(P * j), acc);
+            j += V::N;
+        }
+    }
+
+    /// Any number of phases and taps. Needs `j1 - j0 >= V::N`.
+    #[inline(always)]
+    unsafe fn h_any<V: Lanes>(per: &PeriodicH, d: *const i16, out: *mut i16) {
+        let (p, n) = (per.p, per.n);
+        let (j0, j1) = (per.j0, per.j1);
+        let mut j = j0;
+        loop {
+            if j + V::N > j1 {
+                if j >= j1 {
+                    break;
+                }
+                j = j1 - V::N;
+            }
+            let mut acc = [V::zero(); 4];
+            for (a, taps) in acc.iter_mut().zip(per.taps.chunks_exact(n)).take(p) {
+                for t in taps {
+                    *a = a.add(V::load(d.offset(t.base + j as isize)).mulhrs(V::splat(t.c)));
+                }
+            }
+            match p {
+                1 => V::store_phases::<1>(out.add(j), [acc[0]]),
+                2 => V::store_phases::<2>(out.add(2 * j), [acc[0], acc[1]]),
+                3 => V::store_phases::<3>(out.add(3 * j), [acc[0], acc[1], acc[2]]),
+                _ => V::store_phases::<4>(out.add(4 * j), acc),
+            }
+            j += V::N;
+        }
+    }
+
+    macro_rules! h_dispatch {
+        ($v:ty, $per:ident, $dp:ident, $op:ident; $($n:literal),*) => {
+            match ($per.p, $per.n) {
+                $((1, $n) => h_fixed::<$v, 1, $n>($per, $dp, $op),)*
+                $((2, $n) => h_fixed::<$v, 2, $n>($per, $dp, $op),)*
+                $((3, $n) => h_fixed::<$v, 3, $n>($per, $dp, $op),)*
+                $((4, $n) => h_fixed::<$v, 4, $n>($per, $dp, $op),)*
+                _ => h_any::<$v>($per, $dp, $op),
+            }
+        };
+    }
+
+    /// Vertical pass for `N` taps, `2 * V::N` samples per step. Needs
+    /// `dst.len() >= 2 * V::N`.
+    #[inline(always)]
+    unsafe fn v_fixed<V: Lanes, const N: usize>(ring: *const i16, taps: &[(usize, i16)], sh: i32, dst: &mut [u8]) {
+        let dw = dst.len();
+        let dp = dst.as_mut_ptr();
+        let mut rows = [ring; N];
+        let mut cs = [V::zero(); N];
+        for k in 0..N {
+            rows[k] = ring.add(taps[k].0);
+            cs[k] = V::splat(taps[k].1);
+        }
+        let sh1 = _mm_cvtsi32_si128(sh - 1);
+        let step = 2 * V::N;
+        let mut x = 0;
+        loop {
+            if x + step > dw {
+                if x >= dw {
+                    break;
+                }
+                x = dw - step;
+            }
+            let mut a0 = V::load(rows[0].add(x)).mulhrs(cs[0]);
+            let mut a1 = V::load(rows[0].add(x + V::N)).mulhrs(cs[0]);
+            for k in 1..N {
+                a0 = a0.add(V::load(rows[k].add(x)).mulhrs(cs[k]));
+                a1 = a1.add(V::load(rows[k].add(x + V::N)).mulhrs(cs[k]));
+            }
+            V::finish(a0, a1, sh1, dp.add(x));
+            x += step;
+        }
+    }
+
+    /// Any number of taps. Needs `dst.len() >= 2 * V::N`.
+    #[inline(always)]
+    unsafe fn v_any<V: Lanes>(rp: *const i16, taps: &[(usize, i16)], sh: i32, dst: &mut [u8]) {
+        let dw = dst.len();
+        let dp = dst.as_mut_ptr();
+        let sh1 = _mm_cvtsi32_si128(sh - 1);
+        let step = 2 * V::N;
+        let mut x = 0;
+        loop {
+            if x + step > dw {
+                if x >= dw {
+                    break;
+                }
+                x = dw - step;
+            }
+            let mut a0 = V::zero();
+            let mut a1 = V::zero();
+            for t in taps {
+                let c = V::splat(t.1);
+                a0 = a0.add(V::load(rp.add(t.0 + x)).mulhrs(c));
+                a1 = a1.add(V::load(rp.add(t.0 + x + V::N)).mulhrs(c));
+            }
+            V::finish(a0, a1, sh1, dp.add(x));
+            x += step;
+        }
+    }
+
+    macro_rules! v_dispatch {
+        ($v:ty, $rp:ident, $taps:ident, $sh:ident, $dst:ident; $($n:literal),*) => {
+            match $taps.len() {
+                0 => {}
+                $($n => v_fixed::<$v, $n>($rp, $taps, $sh, $dst),)*
+                _ => v_any::<$v>($rp, $taps, $sh, $dst),
+            }
+        };
+    }
+
+    /// Horizontal pass of one row: split, periodic part, edges.
+    ///
+    /// # Safety
+    /// The CPU supports SSSE3. `src` is the row the filter was detected for, `d` holds
+    /// `per.split_len()` samples, `out` holds `f.offs.len() >= p * j1` samples,
+    /// `j1 - j0 >= 8`, `per.taps` holds `p * n` taps with `n > 0` and no coefficient
+    /// of `f` is -32768.
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn row_ssse3(per: &PeriodicH, f: &AxisFilter, src: &[u8], d: &mut [i16], out: &mut [i16]) {
+        split(src, per.q, per.dl, d);
+        let (dp, op) = (d.as_ptr(), out.as_mut_ptr());
+        h_dispatch!(__m128i, per, dp, op; 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        edges(f, src, out, 0, per.p * per.j0);
+        edges(f, src, out, per.p * per.j1, f.offs.len());
+    }
+
+    /// [`row_ssse3`] with sixteen periods per step.
+    ///
+    /// # Safety
+    /// As [`row_ssse3`], and the CPU supports AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn row_avx2(per: &PeriodicH, f: &AxisFilter, src: &[u8], d: &mut [i16], out: &mut [i16]) {
+        split(src, per.q, per.dl, d);
+        let (dp, op) = (d.as_ptr(), out.as_mut_ptr());
+        if per.j1 - per.j0 >= 16 {
+            h_dispatch!(__m256i, per, dp, op; 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        } else {
+            h_any::<__m128i>(per, dp, op);
+        }
+        edges(f, src, out, 0, per.p * per.j0);
+        edges(f, src, out, per.p * per.j1, f.offs.len());
+    }
+
+    /// Vertical pass of one row, rounding shift `sh` (6 or 7).
+    ///
+    /// # Safety
+    /// The CPU supports SSSE3, `dst.len() >= 16`, every tap row holds `dst.len()`
+    /// samples inside `ring` and no coefficient is -32768.
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn v_ssse3(ring: &[i16], taps: &[(usize, i16)], sh: i32, dst: &mut [u8]) {
+        let rp = ring.as_ptr();
+        v_dispatch!(__m128i, rp, taps, sh, dst; 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+    }
+
+    /// [`v_ssse3`] with 32 samples per step.
+    ///
+    /// # Safety
+    /// As [`v_ssse3`], and the CPU supports AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn v_avx2(ring: &[i16], taps: &[(usize, i16)], sh: i32, dst: &mut [u8]) {
+        let rp = ring.as_ptr();
+        if dst.len() >= 32 {
+            v_dispatch!(__m256i, rp, taps, sh, dst; 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+        } else if !taps.is_empty() {
+            v_any::<__m128i>(rp, taps, sh, dst)
+        }
+    }
+
+    /// One `pmulhrsw` and one rounding shift, for the tests of the scalar helpers.
+    #[cfg(test)]
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn probe(a: i16, c: i16, acc: i16, sh: i32) -> (i16, u8) {
+        let m = _mm_cvtsi128_si32(_mm_mulhrs_epi16(_mm_set1_epi16(a), _mm_set1_epi16(c))) as i16;
+        let mut out = [0u8; 16];
+        <__m128i as Lanes>::finish(
+            _mm_set1_epi16(acc),
+            _mm_set1_epi16(acc),
+            _mm_cvtsi32_si128(sh - 1),
+            out.as_mut_ptr(),
+        );
+        (m, out[0])
+    }
+
+    /// [`probe`]'s rounding shift on the 256-bit lanes.
+    #[cfg(test)]
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn probe_avx2(acc: i16, sh: i32) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let v = _mm256_set1_epi16(acc);
+        <__m256i as Lanes>::finish(v, v, _mm_cvtsi32_si128(sh - 1), out.as_mut_ptr());
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,20 +1405,34 @@ mod tests {
         assert!(PeriodicH::detect(&mut f, 640, 640).is_none());
     }
 
+    /// Run the horizontal pass of `per` on tier `t` of the x86-64 kernels (a no-op on
+    /// other targets, whose kernels are selected at compile time).
+    fn force(per: &mut PeriodicH, t: Tier) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            per.tier = t;
+        }
+        let _ = (per, t);
+    }
+
     /// The SIMD horizontal pass equals the portable per-output dot product bit for bit.
     #[test]
     fn horizontal_matches_portable() {
         for (n, k) in KERNELS.into_iter().enumerate() {
             for (sw, dw) in SIZES {
                 let mut f = build_axis(sw, dw, k, 0.5, 0.5, true);
-                let per = PeriodicH::detect(&mut f, sw, dw).unwrap();
+                let mut per = PeriodicH::detect(&mut f, sw, dw).unwrap();
                 let src = noise(sw, (sw * 31 + dw + n) as u32);
                 let mut d = vec![0i16; per.split_len()];
                 let mut fast = vec![0i16; dw];
                 let mut slow = vec![0i16; dw];
-                per.row(&f, &src, &mut d, &mut fast);
                 h_generic(&f, &src, &mut slow, 0, dw);
-                assert_eq!(fast, slow, "{k:?} {sw}->{dw}");
+                for t in fffmpeg_core::cpu::available() {
+                    force(&mut per, t);
+                    fast.fill(0);
+                    per.row(&f, &src, &mut d, &mut fast);
+                    assert_eq!(fast, slow, "{k:?} {sw}->{dw} {t:?}");
+                }
                 // The code other targets run for the periodic part.
                 let mut portable = slow.clone();
                 portable[per.p * per.j0..per.p * per.j1].fill(0);
@@ -814,9 +1447,13 @@ mod tests {
                             let neg = f.coefs[i * f.taps + t] < 0;
                             src[f.offs[i] as usize + t] = if neg != flip { 255 } else { 0 };
                         }
-                        per.row(&f, &src, &mut d, &mut fast);
                         h_generic(&f, &src, &mut slow, 0, dw);
-                        assert_eq!(fast, slow, "{k:?} {sw}->{dw} extreme output {i}");
+                        for t in fffmpeg_core::cpu::available() {
+                            force(&mut per, t);
+                            fast.fill(0);
+                            per.row(&f, &src, &mut d, &mut fast);
+                            assert_eq!(fast, slow, "{k:?} {sw}->{dw} extreme output {i} {t:?}");
+                        }
                     }
                 }
             }
@@ -845,6 +1482,31 @@ mod tests {
                 v_row(&ring, &taps, true, false, &mut fast);
                 v_row_scalar::<7>(&ring, &taps, &mut slow);
                 assert_eq!(fast, slow, "{ntaps} taps, width {dw}, Q15");
+                // Every tier of the x86-64 kernels, also on the extremes of the sample
+                // range and with a coefficient of -32768 (which they must hand to the
+                // portable code: `-32768 * -32768` saturates).
+                let mut edge = ring.clone();
+                for (i, v) in edge.iter_mut().enumerate() {
+                    if i % 3 != 0 {
+                        *v = if i % 2 == 0 { i16::MIN } else { i16::MAX };
+                    }
+                }
+                let mut min_taps = taps.clone();
+                min_taps[ntaps / 2].1 = i16::MIN;
+                for t in fffmpeg_core::cpu::available() {
+                    for (r, tp) in [(&ring, &taps), (&edge, &taps), (&edge, &min_taps), (&ring, &min_taps)] {
+                        for q15 in [false, true] {
+                            fast.fill(0);
+                            v_row_tier(t, r, tp, q15, false, &mut fast);
+                            if q15 {
+                                v_row_scalar::<7>(r, tp, &mut slow);
+                            } else {
+                                v_row_scalar::<6>(r, tp, &mut slow);
+                            }
+                            assert_eq!(fast, slow, "{ntaps} taps, width {dw}, {t:?}, Q15 {q15}");
+                        }
+                    }
+                }
                 if !cpu_has_rdm() {
                     continue;
                 }
@@ -882,6 +1544,52 @@ mod tests {
             };
             assert_eq!(finish::<6>(acc), (q6 as u8) ^ 0x80, "{acc}");
             assert_eq!(finish::<7>(acc), (q7 as u8) ^ 0x80, "{acc}");
+        }
+    }
+
+    /// A coefficient of -32768 keeps a filter off the x86-64 kernels, whose multiply
+    /// does not saturate.
+    #[test]
+    fn unsaturated_multiply_is_ruled_out() {
+        for t in Tier::ALL {
+            assert_eq!(simd_tier(&[1, -32768, 5], t), Tier::Scalar);
+            assert_eq!(simd_tier(&[1, -32767, 32767], t), if t >= Tier::Ssse3 { t } else { Tier::Scalar });
+        }
+        assert_eq!(qrdmulh(-32768, -32768), 32767);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn scalar_helpers_match_the_instructions() {
+        let accs = [
+            -32768i16, -16448, -16384, -8224, -8192, -65, -64, -33, -32, -31, 0, 31, 32, 63, 64, 8095, 8096, 8160,
+            16191, 16192, 32767,
+        ];
+        if fffmpeg_core::cpu::detected() >= Tier::Ssse3 {
+            for (a, c) in
+                [(-32768i16, 16384i16), (32767, 32767), (12345, -4321), (-1, 1), (255, 16384), (-32768, 32767)]
+            {
+                // SAFETY: the CPU supports SSSE3 (checked above).
+                let (m, _) = unsafe { x86::probe(a, c, 0, 6) };
+                assert_eq!(qrdmulh(a, c), m, "{a} * {c}");
+            }
+            // The one product the instruction does not saturate.
+            // SAFETY: as above.
+            assert_eq!(unsafe { x86::probe(-32768, -32768, 0, 6) }.0, -32768);
+            for acc in accs.into_iter().chain((-32768..=32767).step_by(7)) {
+                // SAFETY: as above.
+                let (q6, q7) = unsafe { (x86::probe(0, 0, acc, 6).1, x86::probe(0, 0, acc, 7).1) };
+                assert_eq!(finish::<6>(acc), q6, "{acc}");
+                assert_eq!(finish::<7>(acc), q7, "{acc}");
+            }
+        }
+        if fffmpeg_core::cpu::detected() >= Tier::Avx2 {
+            for acc in accs.into_iter().chain((-32768..=32767).step_by(7)) {
+                // SAFETY: the CPU supports AVX2 (checked above).
+                let (q6, q7) = unsafe { (x86::probe_avx2(acc, 6), x86::probe_avx2(acc, 7)) };
+                assert_eq!(q6, [finish::<6>(acc); 32], "{acc}");
+                assert_eq!(q7, [finish::<7>(acc); 32], "{acc}");
+            }
         }
     }
 }

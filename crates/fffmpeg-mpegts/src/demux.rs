@@ -2,6 +2,7 @@
 use crate::es::{self, find_start_code};
 use crate::psi::{self, Pmt, PmtStream, SectionBuf};
 use fffmpeg_core::h26x;
+use fffmpeg_core::options::flag_enabled;
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, Demuxer, Error, Input, MediaType, Metadata, Options, Packet, ProbeData,
     Rational, Result, Stream,
@@ -297,6 +298,12 @@ struct Es {
     first_pts: Option<i64>,
     end_ts: Option<i64>,
     wait_key: bool,
+    // ---- error tracking (`-fflags +discardcorrupt`) ----
+    /// Transport packets of this PID were lost or flagged erroneous since the last emitted
+    /// packet: the data being assembled is incomplete.
+    damaged: bool,
+    /// Drop packets assembled from damaged data instead of passing them on.
+    discard_corrupt: bool,
 }
 
 impl Es {
@@ -323,6 +330,8 @@ impl Es {
             first_pts: None,
             end_ts: None,
             wait_key: false,
+            damaged: false,
+            discard_corrupt: false,
         }
     }
 
@@ -342,6 +351,7 @@ impl Es {
         self.last_dts = None;
         self.next_ts = None;
         self.wait_key = false;
+        self.damaged = false;
     }
 
     fn start_pes(&mut self, h: &PesHead, pos: u64, rai: bool, cx: &mut Ctx) {
@@ -358,6 +368,10 @@ impl Es {
     fn push(&mut self, payload: &[u8], pusi: bool, rai: bool, pos: u64, cx: &mut Ctx) {
         let mut data = payload;
         if pusi {
+            if self.state == PesState::Payload && self.pes_left.is_some_and(|l| l > 0) {
+                // The previous PES ended before its declared length.
+                self.damaged = true;
+            }
             if self.framing == Framing::Sniff && !self.buf.is_empty() {
                 self.sniff(cx, true);
                 if !matches!(self.framing, Framing::Sniff | Framing::Whole) {
@@ -558,6 +572,9 @@ impl Es {
     fn finish_packet(&mut self, mut pkt: Packet, cx: &mut Ctx) {
         pkt.stream_index = self.stream;
         pkt.time_base = TS_TIME_BASE;
+        if std::mem::take(&mut self.damaged) && self.discard_corrupt {
+            return;
+        }
         if self.wait_key {
             if !pkt.key {
                 return;
@@ -1323,6 +1340,7 @@ pub struct TsDemuxer {
     start_ts: Option<i64>,
     /// Duration known to a wrapper (HLS playlists).
     pub(crate) forced_duration_us: Option<i64>,
+    discard_corrupt: bool,
 }
 
 pub fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
@@ -1330,7 +1348,10 @@ pub fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
 }
 
 impl TsDemuxer {
-    pub fn new(mut input: Input, _opts: &Options) -> Result<TsDemuxer> {
+    pub fn new(mut input: Input, opts: &Options) -> Result<TsDemuxer> {
+        // `-fflags +discardcorrupt`: drop packets assembled across lost / erroneous
+        // transport packets (ffmpeg's AV_PKT_FLAG_CORRUPT + AVFMT_FLAG_DISCARD_CORRUPT).
+        let discard_corrupt = opts.get("fflags").is_some_and(|f| flag_enabled(f, "discardcorrupt"));
         let head = input.peek(64 * 1024)?;
         let (psize, start, _) = detect_packet_size(head)
             .ok_or_else(|| Error::invalid("not an MPEG transport stream (no sync bytes found)"))?;
@@ -1365,6 +1386,7 @@ impl TsDemuxer {
             duration_us: None,
             start_ts: None,
             forced_duration_us: None,
+            discard_corrupt,
         };
         d.probe_streams()?;
         d.estimate_duration();
@@ -1419,11 +1441,15 @@ impl TsDemuxer {
     #[inline]
     fn process(&mut self, pkt: &[u8], pos: u64) {
         let b1 = pkt[1];
-        if b1 & 0x80 != 0 {
-            return;
-        }
         let pid = (((b1 & 0x1F) as usize) << 8) | pkt[2] as usize;
         let kind = self.pids[pid];
+        if b1 & 0x80 != 0 {
+            // transport_error_indicator: the packet is unusable and its PID has a hole now.
+            if let PidKind::Es(i) = kind {
+                self.es[i as usize].damaged = true;
+            }
+            return;
+        }
         if kind == PidKind::None {
             return;
         }
@@ -1455,6 +1481,10 @@ impl TsDemuxer {
                 if cc == es.last_cc && !disc {
                     // Duplicate packet.
                     return;
+                }
+                if es.last_cc != 0xFF && !disc && cc != (es.last_cc + 1) & 0x0F {
+                    // Continuity counter jump: transport packets were lost.
+                    es.damaged = true;
                 }
                 es.last_cc = cc;
                 let mut cx = Ctx {
@@ -1549,7 +1579,9 @@ impl TsDemuxer {
                 st.metadata.set("program", pmt.program.to_string());
             }
             self.pids[pid] = PidKind::Es(self.es.len() as u16);
-            self.es.push(Es::new(self.streams.len(), framing));
+            let mut es = Es::new(self.streams.len(), framing);
+            es.discard_corrupt = self.discard_corrupt;
+            self.es.push(es);
             self.es_pids.push(s.pid);
             self.streams.push(st);
         }

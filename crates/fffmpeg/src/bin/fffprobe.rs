@@ -111,7 +111,7 @@ fn run() -> Result<(), Error> {
         show_packets |= e.has("packet");
         show_chapters |= e.has("chapter");
     }
-    let streams = demuxer.streams().to_vec();
+    let streams = probe::refined_streams(&url, desc, demuxer.as_ref());
     let mut sections: Vec<Section> = Vec::new();
     let mut counts = vec![0u64; streams.len()];
     if show_packets || count_packets {

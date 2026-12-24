@@ -10,14 +10,14 @@ Speed-up > 1 means fffmpeg finished sooner. The *check* column is measured with 
 
 ## Summary
 
-* 34 jobs ran with both tools; 0 failed in fffmpeg, 0 failed in ffmpeg.
-* fffmpeg was at least 10 % faster in **27**, within ±10 % in **6**, and at least 10 % slower in **1**.
-* Geometric mean of the speed-up over all jobs: **1.77×**.
-  * Audio: 2.66× over 12 jobs
+* 39 jobs ran with both tools; 0 failed in fffmpeg, 0 failed in ffmpeg.
+* fffmpeg was at least 10 % faster in **32**, within ±10 % in **7**, and at least 10 % slower in **0**.
+* Geometric mean of the speed-up over all jobs: **1.89×**.
+  * Audio: 2.58× over 17 jobs
   * Container: 1.51× over 3 jobs
-  * Video: 1.41× over 19 jobs
-* Largest wins: loudnorm (EBU R128), 44.1 kHz out (9.61×); WAV → AAC (m4a, 128k) (8.59×); 1080p → MJPEG (q=3) (3.63×).
-* Largest losses: H.264 software decode (OpenH264 vs ffmpeg h264) (0.40×); H.264 1080p decode → null (0.95×); H.264 → H.264 720p + AAC (hardware) (0.99×).
+  * Video: 1.47× over 19 jobs
+* Largest wins: loudnorm (EBU R128), 44.1 kHz out (9.40×); WAV → AAC (m4a, 128k) (8.56×); AC-3 5.1 → WAV decode (3.61×).
+* Largest losses: 720p 8 s → AV1, fffmpeg with -chunks auto (0.97×); H.264 → HEVC 1080p (hardware) (1.00×); hstack + crop + hflip (complex graph, 720p) (1.00×).
 
 The geometric mean mixes very different jobs and depends on which jobs are in the list;
 read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and are noisy.
@@ -27,47 +27,52 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 
 | Job | ffmpeg | fffmpeg | Speed-up | CPU ffmpeg / fffmpeg | Output ffmpeg / fffmpeg | Check |
 |---|---:|---:|---:|---:|---:|---|
-| WAV → FLAC (5 min stereo) | 0.381 s | 0.114 s | **3.33×** | 0.45 / 0.48 s | 25.3 MiB / 24.8 MiB | bit-exact ✓ |
-| FLAC → WAV decode | 0.072 s | 0.049 s | **1.47×** | 0.40 / 0.28 s | 54.9 MiB / 54.9 MiB | bit-exact ✓ |
-| WAV 44.1k → 48k resample | 0.067 s | 0.025 s | **2.71×** | 0.11 / 0.05 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
-| MP3 → WAV decode | 0.205 s | 0.058 s | **3.55×** | 0.39 / 0.36 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
-| WAV → AAC (m4a, 128k) | 2.051 s | 0.239 s | **8.59×** | 2.20 / 0.27 s | 4.6 MiB / 4.6 MiB | valid ✓ (300.01 s, ffmpeg 300.00 s) |
-| WAV → AAC, Apple AudioToolbox both sides | 1.289 s | 1.157 s | **1.11×** | 1.41 / 1.20 s | 4.6 MiB / 4.3 MiB | valid ✓ (300.01 s, ffmpeg 300.01 s) |
-| WAV → MP3 128k (rusty_mp3 vs libmp3lame) | 1.763 s | 0.754 s | **2.34×** | 1.91 / 0.79 s | 4.6 MiB / 4.6 MiB | valid ✓ (300.01 s, ffmpeg 300.00 s) |
-| WAV → Opus 96k (opus-pure vs libopus) | 1.395 s | 0.851 s | **1.64×** | 1.55 / 0.91 s | 3.3 MiB / 3.3 MiB | valid ✓ (300.01 s, ffmpeg 300.01 s) |
-| AAC (m4a) → WAV decode | 0.176 s | 0.057 s | **3.12×** | 0.45 / 0.31 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.01 s, ffmpeg 300.01 s) |
-| atempo=1.25 | 0.248 s | 0.114 s | **2.18×** | 0.33 / 0.17 s | 43.9 MiB / 43.9 MiB | valid ✓ (240.00 s, ffmpeg 240.00 s) |
-| loudnorm (EBU R128), 44.1 kHz out | 7.045 s | 0.733 s | **9.61×** | 7.11 / 1.05 s | 50.5 MiB / 50.5 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
-| EQ + compressor chain | 0.296 s | 0.270 s | **1.10×** | 0.40 / 0.32 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| WAV → FLAC (5 min stereo) | 0.378 s | 0.115 s | **3.30×** | 0.44 / 0.48 s | 25.3 MiB / 24.8 MiB | bit-exact ✓ |
+| FLAC → WAV decode | 0.073 s | 0.050 s | **1.46×** | 0.40 / 0.28 s | 54.9 MiB / 54.9 MiB | bit-exact ✓ |
+| WAV 44.1k → 48k resample | 0.065 s | 0.026 s | **2.47×** | 0.10 / 0.05 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| MP3 → WAV decode | 0.207 s | 0.058 s | **3.55×** | 0.38 / 0.36 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| WAV → AAC (m4a, 128k) | 2.040 s | 0.238 s | **8.56×** | 2.18 / 0.28 s | 4.6 MiB / 4.6 MiB | valid ✓ (300.01 s, ffmpeg 300.00 s) |
+| WAV → AAC, Apple AudioToolbox both sides | 1.273 s | 1.168 s | **1.09×** | 1.41 / 1.21 s | 4.6 MiB / 4.3 MiB | valid ✓ (300.01 s, ffmpeg 300.01 s) |
+| WAV → MP3 128k (rusty_mp3 vs libmp3lame) | 1.738 s | 0.752 s | **2.31×** | 1.90 / 0.79 s | 4.6 MiB / 4.6 MiB | valid ✓ (300.01 s, ffmpeg 300.00 s) |
+| WAV → Opus 96k (opus-pure vs libopus) | 1.386 s | 0.805 s | **1.72×** | 1.54 / 0.84 s | 3.3 MiB / 3.3 MiB | valid ✓ (300.01 s, ffmpeg 300.01 s) |
+| AAC (m4a) → WAV decode | 0.154 s | 0.053 s | **2.88×** | 0.36 / 0.32 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.01 s, ffmpeg 300.01 s) |
+| atempo=1.25 | 0.247 s | 0.108 s | **2.29×** | 0.32 / 0.15 s | 43.9 MiB / 43.9 MiB | valid ✓ (240.00 s, ffmpeg 240.00 s) |
+| loudnorm (EBU R128), 44.1 kHz out | 7.016 s | 0.747 s | **9.40×** | 7.10 / 1.08 s | 50.5 MiB / 50.5 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| EQ + compressor chain | 0.296 s | 0.264 s | **1.12×** | 0.41 / 0.32 s | 54.9 MiB / 54.9 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| AC-3 5.1 → WAV decode | 0.301 s | 0.083 s | **3.61×** | 0.51 / 0.56 s | 164.8 MiB / 164.8 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| E-AC-3 5.1 → WAV decode | 0.288 s | 0.083 s | **3.47×** | 0.48 / 0.55 s | 164.8 MiB / 164.8 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| AC-3 5.1 → stereo 16 kHz WAV (speech-to-text style) | 0.285 s | 0.153 s | **1.86×** | 0.65 / 0.85 s | 18.3 MiB / 18.3 MiB | valid ✓ (300.00 s, ffmpeg 300.00 s) |
+| HE-AAC v1 (m4a) → WAV decode | 0.260 s | 0.074 s | **3.52×** | 0.37 / 0.46 s | 55.0 MiB / 55.0 MiB | valid ✓ (300.12 s, ffmpeg 300.12 s) |
+| HE-AAC v2 (m4a) → WAV decode | 0.257 s | 0.225 s | **1.14×** | 0.37 / 0.29 s | 55.0 MiB / 55.0 MiB | valid ✓ (300.12 s, ffmpeg 300.12 s) |
 
 ## Container
 
 | Job | ffmpeg | fffmpeg | Speed-up | CPU ffmpeg / fffmpeg | Output ffmpeg / fffmpeg | Check |
 |---|---:|---:|---:|---:|---:|---|
-| MP4 → MKV remux (-c copy) | 0.045 s | 0.026 s | **1.73×** | 0.05 / 0.03 s | 42.2 MiB / 42.2 MiB | decodes identically ✓ |
-| MKV → MP4 remux (-c copy) | 0.042 s | 0.029 s | **1.46×** | 0.05 / 0.03 s | 42.2 MiB / 42.2 MiB | decodes identically ✓ |
-| MP4 → MPEG-TS remux (-c copy) | 0.065 s | 0.048 s | **1.37×** | 0.08 / 0.05 s | 43.6 MiB / 43.6 MiB | decodes identically ✓ |
+| MP4 → MKV remux (-c copy) | 0.045 s | 0.027 s | **1.66×** | 0.05 / 0.03 s | 42.2 MiB / 42.2 MiB | decodes identically ✓ |
+| MKV → MP4 remux (-c copy) | 0.038 s | 0.027 s | **1.43×** | 0.04 / 0.03 s | 42.2 MiB / 42.2 MiB | decodes identically ✓ |
+| MP4 → MPEG-TS remux (-c copy) | 0.040 s | 0.028 s | **1.46×** | 0.05 / 0.03 s | 43.6 MiB / 43.6 MiB | decodes identically ✓ |
 
 ## Video
 
 | Job | ffmpeg | fffmpeg | Speed-up | CPU ffmpeg / fffmpeg | Output ffmpeg / fffmpeg | Check |
 |---|---:|---:|---:|---:|---:|---|
-| H.264 1080p decode → null | 0.735 s | 0.776 s | **0.95×** | 5.89 / 0.45 s | – | – |
-| 1080p → 720p bicubic scale (raw) | 0.166 s | 0.103 s | **1.62×** | 0.78 / 0.60 s | 395.5 MiB / 395.5 MiB | PSNR vs ffmpeg output: 79.363343 dB |
-| 1080p → 720p lanczos scale (raw) | 0.187 s | 0.105 s | **1.79×** | 0.98 / 0.68 s | 395.5 MiB / 395.5 MiB | PSNR vs ffmpeg output: 77.746720 dB |
-| 1080p → MJPEG (q=3) | 0.327 s | 0.090 s | **3.63×** | 2.58 / 0.58 s | 29.8 MiB / 29.8 MiB | PSNR 27.469796 dB (ffmpeg 27.471585 dB) |
-| MJPEG 1080p decode → raw | 0.097 s | 0.046 s | **2.09×** | 0.14 / 0.14 s | 178.0 MiB / 178.0 MiB | PSNR vs ffmpeg output: 77.067270 dB |
-| 1080p → PNG sequence (30 frames) | 0.143 s | 0.103 s | **1.38×** | 1.04 / 0.68 s | 6.2 MiB / 6.0 MiB | differs from ffmpeg's RGB conversion |
-| PNG sequence decode → raw | 0.094 s | 0.045 s | **2.10×** | 0.48 / 0.21 s | 89.0 MiB / 89.0 MiB | PSNR vs ffmpeg output: 54.245090 dB |
-| eq + hue + unsharp filters (1080p) | 0.698 s | 0.236 s | **2.96×** | 2.86 / 1.64 s | 889.9 MiB / 889.9 MiB | PSNR vs ffmpeg output: 43.879759 dB |
-| gblur sigma=3 (1080p) | 1.215 s | 0.392 s | **3.10×** | 4.78 / 2.89 s | 889.9 MiB / 889.9 MiB | PSNR vs ffmpeg output: 109.044961 dB |
-| H.264 → H.264 720p + AAC (hardware) | 3.381 s | 3.406 s | **0.99×** | 8.83 / 3.51 s | 29.7 MiB / 29.1 MiB | valid ✓ (60.00 s, ffmpeg 60.00 s) |
-| H.264 → HEVC 1080p (hardware) | 6.982 s | 7.003 s | **1.00×** | 4.87 / 0.70 s | 36.0 MiB / 35.6 MiB | PSNR 42.994770 dB (ffmpeg 42.870041 dB) |
-| H.264 software decode (OpenH264 vs ffmpeg h264) | 0.712 s | 1.760 s | **0.40×** | 5.79 / 11.83 s | – | – |
-| 1080p → H.264 software (OpenH264 vs libx264 veryfast) | 0.633 s | 0.496 s | **1.28×** | 4.05 / 1.38 s | 4.8 MiB / 4.8 MiB | PSNR 39.433769 dB (ffmpeg 40.697533 dB) |
-| 720p 8 s → AV1 (SVT-AV1 preset 10 on both sides) | 0.364 s | 0.363 s | **1.00×** | 2.36 / 2.33 s | 3.4 MiB / 3.4 MiB | PSNR 27.744536 dB (ffmpeg 27.744536 dB) |
-| 720p 8 s → AV1, fffmpeg with -chunks auto | 0.404 s | 0.405 s | **1.00×** | 2.45 / 2.89 s | 3.4 MiB / 3.4 MiB | PSNR 28.005085 dB (ffmpeg 27.744536 dB) |
-| 720p → 1080p bicubic upscale (raw) | 0.066 s | 0.059 s | **1.12×** | 0.23 / 0.22 s | 267.0 MiB / 267.0 MiB | PSNR vs ffmpeg output: 67.951480 dB |
-| 720p → GIF (fps=10, 480 wide, 3 s) | 0.052 s | 0.033 s | **1.56×** | 0.12 / 0.11 s | 240.6 KiB / 356.5 KiB | – |
-| hstack + crop + hflip (complex graph, 720p) | 0.045 s | 0.040 s | **1.13×** | 0.13 / 0.17 s | 118.7 MiB / 118.7 MiB | PSNR vs ffmpeg output: inf dB |
-| thumbnail: seek 30 s → 1 JPEG | 0.048 s | 0.039 s | **1.21×** | 0.09 / 0.04 s | 76.2 KiB / 98.4 KiB | – |
+| H.264 1080p software decode → null (all cores) | 0.741 s | 0.653 s | **1.14×** | 5.76 / 5.22 s | – | – |
+| 1080p → 720p bicubic scale (raw) | 0.166 s | 0.123 s | **1.35×** | 0.78 / 0.60 s | 395.5 MiB / 395.5 MiB | PSNR vs ffmpeg output: 79.363343 dB |
+| 1080p → 720p lanczos scale (raw) | 0.225 s | 0.152 s | **1.48×** | 1.09 / 0.78 s | 395.5 MiB / 395.5 MiB | PSNR vs ffmpeg output: 77.746720 dB |
+| 1080p → MJPEG (q=3) | 0.348 s | 0.101 s | **3.43×** | 2.58 / 0.64 s | 29.8 MiB / 29.8 MiB | PSNR 27.469796 dB (ffmpeg 27.471585 dB) |
+| MJPEG 1080p decode → raw | 0.101 s | 0.059 s | **1.71×** | 0.15 / 0.16 s | 178.0 MiB / 178.0 MiB | PSNR vs ffmpeg output: 77.067270 dB |
+| 1080p → PNG sequence (30 frames) | 0.160 s | 0.112 s | **1.43×** | 1.06 / 0.70 s | 6.2 MiB / 6.0 MiB | differs from ffmpeg's RGB conversion |
+| PNG sequence decode → raw | 0.166 s | 0.083 s | **2.01×** | 0.56 / 0.25 s | 89.0 MiB / 89.0 MiB | PSNR vs ffmpeg output: 54.245090 dB |
+| eq + hue + unsharp filters (1080p) | 0.843 s | 0.340 s | **2.48×** | 2.98 / 1.75 s | 889.9 MiB / 889.9 MiB | PSNR vs ffmpeg output: 43.879759 dB |
+| gblur sigma=3 (1080p) | 1.400 s | 0.436 s | **3.21×** | 5.11 / 2.97 s | 889.9 MiB / 889.9 MiB | PSNR vs ffmpeg output: 109.044961 dB |
+| H.264 → H.264 720p + AAC (hardware) | 3.378 s | 3.362 s | **1.00×** | 8.38 / 6.80 s | 29.7 MiB / 29.1 MiB | valid ✓ (60.00 s, ffmpeg 60.00 s) |
+| H.264 → HEVC 1080p (hardware) | 6.974 s | 6.961 s | **1.00×** | 4.65 / 3.53 s | 36.0 MiB / 35.6 MiB | PSNR 42.994770 dB (ffmpeg 42.870041 dB) |
+| H.264 1080p software decode → null (one thread) | 3.651 s | 3.085 s | **1.18×** | 3.69 / 3.16 s | – | – |
+| 1080p → H.264 software (OpenH264 vs libx264 veryfast) | 0.556 s | 0.432 s | **1.29×** | 3.51 / 1.14 s | 4.8 MiB / 4.8 MiB | PSNR 39.433769 dB (ffmpeg 40.697533 dB) |
+| 720p 8 s → AV1 (SVT-AV1 preset 10 on both sides) | 0.328 s | 0.323 s | **1.01×** | 2.22 / 2.24 s | 3.4 MiB / 3.4 MiB | PSNR 27.744536 dB (ffmpeg 27.744536 dB) |
+| 720p 8 s → AV1, fffmpeg with -chunks auto | 0.343 s | 0.352 s | **0.97×** | 2.29 / 2.83 s | 3.4 MiB / 3.4 MiB | PSNR 28.005085 dB (ffmpeg 27.744536 dB) |
+| 720p → 1080p bicubic upscale (raw) | 0.079 s | 0.074 s | **1.07×** | 0.21 / 0.23 s | 267.0 MiB / 267.0 MiB | PSNR vs ffmpeg output: 67.951480 dB |
+| 720p → GIF (fps=10, 480 wide, 3 s) | 0.046 s | 0.028 s | **1.63×** | 0.10 / 0.10 s | 240.6 KiB / 356.5 KiB | – |
+| hstack + crop + hflip (complex graph, 720p) | 0.047 s | 0.046 s | **1.00×** | 0.13 / 0.20 s | 118.7 MiB / 118.7 MiB | PSNR vs ffmpeg output: inf dB |
+| thumbnail: seek 30 s → 1 JPEG | 0.044 s | 0.023 s | **1.87×** | 0.08 / 0.06 s | 76.2 KiB / 98.4 KiB | – |

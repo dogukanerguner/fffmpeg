@@ -15,7 +15,7 @@ pub struct Vlc {
 }
 
 impl Vlc {
-    fn new(book: &[u32]) -> Vlc {
+    pub(crate) fn new(book: &[u32]) -> Vlc {
         let first = 1usize << FIRST_BITS;
         let mut tab = vec![0u32; first];
         // longest code below each first-level prefix

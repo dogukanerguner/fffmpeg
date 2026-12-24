@@ -83,7 +83,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn seek(&mut self, bit: usize) {
+    pub fn seek(&mut self, bit: usize) {
         self.pos = bit >> 3;
         self.acc = 0;
         self.n = 0;

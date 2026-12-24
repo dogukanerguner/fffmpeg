@@ -46,6 +46,47 @@ impl SampleFormat {
     }
 }
 
+/// Names of the channels of an ffmpeg channel mask, in stream order (bit n = channel
+/// id n: FL FR FC LFE BL BR FLC FRC BC SL SR TC TFL TFC TFR TBL TBC TBR ...). Bits
+/// without a name here are reported as `?`.
+pub fn channel_mask_names(mask: u64) -> Vec<&'static str> {
+    const NAMES: [&str; 18] = [
+        "FL", "FR", "FC", "LFE", "BL", "BR", "FLC", "FRC", "BC", "SL", "SR", "TC", "TFL", "TFC", "TFR", "TBL", "TBC",
+        "TBR",
+    ];
+    (0..64).filter(|b| mask >> b & 1 != 0).map(|b| NAMES.get(b).copied().unwrap_or("?")).collect()
+}
+
+/// ffmpeg's name of a channel mask (`5.1(side)`, `7.1`, ...), or the names of its
+/// channels joined with `+`.
+pub fn channel_mask_layout_name(mask: u64) -> String {
+    let name = match mask {
+        0x4 => "mono",
+        0x3 => "stereo",
+        0xb => "2.1",
+        0x7 => "3.0",
+        0x103 => "3.0(back)",
+        0x107 => "4.0",
+        0x33 => "quad",
+        0x603 => "quad(side)",
+        0xf => "3.1",
+        0x37 => "5.0",
+        0x607 => "5.0(side)",
+        0x10f => "4.1",
+        0x3f => "5.1",
+        0x60f => "5.1(side)",
+        0x707 => "6.0",
+        0x70f => "6.1",
+        0x13f => "6.1(back)",
+        0x637 => "7.0",
+        0x63f => "7.1",
+        0xff => "7.1(wide)",
+        0x6cf => "7.1(wide-side)",
+        _ => return channel_mask_names(mask).join("+"),
+    };
+    name.to_string()
+}
+
 /// Human readable layout name for a channel count (`mono`, `stereo`, `5.1`, ...).
 pub fn channel_layout_name(channels: u16) -> String {
     match channels {

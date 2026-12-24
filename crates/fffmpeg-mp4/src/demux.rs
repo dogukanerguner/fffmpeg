@@ -217,9 +217,14 @@ impl Mp4Demuxer {
             return Ok(false);
         }
         let pos = self.next_box;
-        if self.input.seek(pos).is_err() {
-            self.scan_done = true;
-            return Ok(false);
+        match self.input.seek(pos) {
+            Ok(()) => {}
+            // A failing source (network timeout, ...) is not the end of the file.
+            Err(Error::Io(e)) => return Err(Error::Io(e)),
+            Err(_) => {
+                self.scan_done = true;
+                return Ok(false);
+            }
         }
         let hdr = self.input.peek(16)?.to_vec();
         if hdr.len() < 8 {
@@ -282,6 +287,9 @@ impl Mp4Demuxer {
                     _ => {
                         if self.have_moov {
                             self.parse_moof(&body, pos);
+                            if !self.input.is_seekable() {
+                                self.skip_over_mdat()?;
+                            }
                             return Ok(true);
                         }
                     }
@@ -299,6 +307,32 @@ impl Mp4Demuxer {
             _ => {}
         }
         Ok(false)
+    }
+
+    /// Streaming input, right after a `moof`: the samples of the following `mdat` are read
+    /// before the next call to [`Self::step`], and the stream cannot go back to the `mdat`
+    /// header afterwards. Account for the box now so that scanning resumes behind it.
+    fn skip_over_mdat(&mut self) -> Result<()> {
+        let hdr = self.input.peek(16)?;
+        if hdr.len() < 8 || &hdr[4..8] != b"mdat" {
+            return Ok(());
+        }
+        let size = match u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) {
+            0 => None,
+            1 if hdr.len() >= 16 => {
+                let mut a = [0u8; 8];
+                a.copy_from_slice(&hdr[8..16]);
+                Some(u64::from_be_bytes(a))
+            }
+            1 => None,
+            n => Some(n as u64),
+        };
+        match size.and_then(|s| self.next_box.checked_add(s)) {
+            Some(end) => self.next_box = end,
+            // Extends to the end of the stream: nothing follows.
+            None => self.scan_done = true,
+        }
+        Ok(())
     }
 
     fn parse_ftyp(&mut self, b: &[u8]) {

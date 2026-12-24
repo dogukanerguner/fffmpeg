@@ -70,6 +70,8 @@ pub struct RawEncoder {
     queue: VecDeque<Packet>,
     eof: bool,
     next_pts: i64,
+    /// Emit packets without the picture bytes (set for the null muxer).
+    discard: bool,
 }
 
 pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
@@ -80,7 +82,15 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         params.bit_rate =
             (fmt.image_size(params.width, params.height) as f64 * 8.0 * params.frame_rate.as_f64()) as u64;
     }
-    Ok(Box::new(RawEncoder { params, time_base: cfg.time_base, queue: VecDeque::new(), eof: false, next_pts: 0 }))
+    let discard = cfg.options.get("discard").is_some_and(|v| v != "0");
+    Ok(Box::new(RawEncoder {
+        params,
+        time_base: cfg.time_base,
+        queue: VecDeque::new(),
+        eof: false,
+        next_pts: 0,
+        discard,
+    }))
 }
 
 impl Encoder for RawEncoder {
@@ -97,7 +107,7 @@ impl Encoder for RawEncoder {
         let pts = f.pts.map(|p| rescale(p, f.time_base, self.time_base)).unwrap_or(self.next_pts);
         let dur = if f.duration > 0 { rescale(f.duration, f.time_base, self.time_base).max(1) } else { 1 };
         self.next_pts = pts + dur;
-        let mut p = Packet::new(0, f.to_packed_bytes());
+        let mut p = Packet::new(0, if self.discard { Vec::new() } else { f.to_packed_bytes() });
         p.pts = Some(pts);
         p.dts = Some(pts);
         p.duration = dur;
@@ -116,7 +126,8 @@ impl Encoder for RawEncoder {
         let pts = f.pts.map(|p| rescale(p, f.time_base, self.time_base)).unwrap_or(self.next_pts);
         let dur = if f.duration > 0 { rescale(f.duration, f.time_base, self.time_base).max(1) } else { 1 };
         self.next_pts = pts + dur;
-        let mut p = Packet::new(0, f.into_packed_bytes());
+        // `discard`: only timestamps are wanted (null output), the picture is dropped here.
+        let mut p = Packet::new(0, if self.discard { Vec::new() } else { f.into_packed_bytes() });
         p.pts = Some(pts);
         p.dts = Some(pts);
         p.duration = dur;

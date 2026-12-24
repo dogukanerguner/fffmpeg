@@ -9,6 +9,7 @@
 //!
 //! with `N` = 2048 (long) or 256 (short) and `N/2` coefficients.
 
+use fffmpeg_core::cpu::Tier;
 use std::f64::consts::PI;
 
 /// Butterflies of one FFT stage on `W` consecutive elements: `lo ± hi·w`, with the
@@ -41,9 +42,45 @@ fn butterflies<const W: usize>(
     hi_im.copy_from_slice(&out[3]);
 }
 
+/// The DCT-IV twiddles on the tier [`Fft::x86_tier`] picked.
+#[cfg(target_arch = "x86_64")]
+mod x86_twiddle {
+    use super::{x86, Tier};
+
+    pub fn pre(tier: Tier, u: &[f32], scale: f32, w: (&[f32], &[f32]), x: (&mut [f32], &mut [f32])) {
+        if tier == Tier::Avx2 {
+            // SAFETY: `Fft::x86_tier` returns this tier only on a CPU with AVX2.
+            unsafe { x86::pre_avx2(u, scale, w, x) }
+        } else {
+            x86::pre_sse2(u, scale, w, x)
+        }
+    }
+
+    pub fn post(tier: Tier, x: (&[f32], &[f32]), w: (&[f32], &[f32]), out: &mut [f32]) {
+        if tier == Tier::Avx2 {
+            // SAFETY: as above.
+            unsafe { x86::post_avx2(x, w, out) }
+        } else {
+            x86::post_sse2(x, w, out)
+        }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+mod x86_twiddle {
+    use super::Tier;
+
+    pub fn pre(_: Tier, _: &[f32], _: f32, _: (&[f32], &[f32]), _: (&mut [f32], &mut [f32])) {
+        unreachable!()
+    }
+    pub fn post(_: Tier, _: (&[f32], &[f32]), _: (&[f32], &[f32]), _: &mut [f32]) {
+        unreachable!()
+    }
+}
+
 /// Radix-2 complex FFT (forward, `exp(-2πi·nk/N)`) for power-of-two sizes ≥ 16, on
 /// separate real / imaginary arrays.
-struct Fft {
+pub(crate) struct Fft {
     n: usize,
     /// Bit reversal of `b` over `log2(n) - 2` bits, for b < n/4.
     rev4: Vec<u16>,
@@ -52,10 +89,12 @@ struct Fft {
     tw_im: Vec<f32>,
     /// Use the portable stages even where a SIMD version exists (tests).
     portable: bool,
+    /// x86-64: the instruction set the kernels use ([`fffmpeg_core::cpu::tier`]).
+    tier: Tier,
 }
 
 impl Fft {
-    fn new(n: usize) -> Fft {
+    pub(crate) fn new(n: usize) -> Fft {
         assert!(n.is_power_of_two() && n >= 16);
         let bits = n.trailing_zeros() - 2;
         let rev4 = (0..n / 4).map(|i| ((i as u32).reverse_bits() >> (32 - bits)) as u16).collect();
@@ -69,11 +108,11 @@ impl Fft {
             }
             h *= 2;
         }
-        Fft { n, rev4, tw_re, tw_im, portable: false }
+        Fft { n, rev4, tw_re, tw_im, portable: false, tier: fffmpeg_core::cpu::tier() }
     }
 
     /// Transform `(in_re, in_im)` (natural order) into `(re, im)`.
-    fn process(&self, in_re: &[f32], in_im: &[f32], re: &mut [f32], im: &mut [f32]) {
+    pub(crate) fn process(&self, in_re: &[f32], in_im: &[f32], re: &mut [f32], im: &mut [f32]) {
         let n = self.n;
         let q = n / 4;
         let (re, im) = (&mut re[..n], &mut im[..n]);
@@ -95,11 +134,70 @@ impl Fft {
             o_re.copy_from_slice(&[s0r + s1r, d0r + d1i, s0r - s1r, d0r - d1i]);
             o_im.copy_from_slice(&[s0i + s1i, d0i - d1r, s0i - s1i, d0i + d1r]);
         }
-        if cfg!(target_arch = "aarch64") && !self.portable {
+        if self.portable {
+            self.stages_portable(re, im);
+        } else if cfg!(target_arch = "aarch64") {
             self.stages_simd(re, im);
+        } else if cfg!(target_arch = "x86_64") {
+            self.stages_x86(re, im);
         } else {
             self.stages_portable(re, im);
         }
+    }
+
+    /// The tier of the x86-64 kernels in use: `None` for the portable code.
+    fn x86_tier(&self) -> Option<Tier> {
+        if !cfg!(target_arch = "x86_64") || self.portable || self.tier == Tier::Scalar {
+            None
+        } else if self.tier >= Tier::Avx2 && fffmpeg_core::cpu::detected() >= Tier::Avx2 {
+            Some(Tier::Avx2)
+        } else {
+            Some(Tier::Sse2)
+        }
+    }
+
+    /// The stages h = 4 .. n/2 with SSE2 or AVX2, two stages per pass over the data.
+    /// Every value is computed with the operations of [`Fft::stages_portable`] in the
+    /// same order (no fused multiply-add): the results are the same bits.
+    #[cfg(target_arch = "x86_64")]
+    fn stages_x86(&self, re: &mut [f32], im: &mut [f32]) {
+        let Some(tier) = self.x86_tier() else {
+            return self.stages_portable(re, im);
+        };
+        let n = self.n;
+        let tw = |off: usize, len: usize| (&self.tw_re[off..off + len], &self.tw_im[off..off + len]);
+        let mut h = 4;
+        let mut off = 0;
+        if tier == Tier::Avx2 {
+            // the stage of four wide blocks on its own, then eight values at a time
+            x86::radix2_sse2(re, im, 4, tw(0, 4));
+            h = 8;
+            off = 4;
+            while 2 * h < n {
+                // SAFETY: the running CPU supports AVX2 (`x86_tier` checked).
+                unsafe { x86::radix4_avx2(re, im, h, tw(off, h), tw(off + h, 2 * h)) };
+                off += 3 * h;
+                h *= 4;
+            }
+            if h < n {
+                // SAFETY: as above.
+                unsafe { x86::radix2_avx2(re, im, h, tw(off, h)) };
+            }
+            return;
+        }
+        while 2 * h < n {
+            x86::radix4_sse2(re, im, h, tw(off, h), tw(off + h, 2 * h));
+            off += 3 * h;
+            h *= 4;
+        }
+        if h < n {
+            x86::radix2_sse2(re, im, h, tw(off, h));
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    fn stages_x86(&self, re: &mut [f32], im: &mut [f32]) {
+        self.stages_portable(re, im);
     }
 
     /// The stages h = 4 .. n/2, one at a time.
@@ -236,6 +334,286 @@ mod neon {
     }
 }
 
+/// SSE2 and AVX2 kernels: the butterflies of the FFT and the twiddles of the DCT-IV.
+/// SSE2 is part of the x86-64 baseline; the AVX2 functions are only called when the
+/// CPU has it. None uses fused multiply-add: every result has the bits of the
+/// portable code.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use core::arch::x86_64::*;
+
+    /// `(a + b·w, a - b·w)` on four complex values.
+    #[inline(always)]
+    unsafe fn butterfly(
+        (ar, ai): (__m128, __m128),
+        (br, bi): (__m128, __m128),
+        (wr, wi): (__m128, __m128),
+    ) -> ((__m128, __m128), (__m128, __m128)) {
+        let tr = _mm_sub_ps(_mm_mul_ps(br, wr), _mm_mul_ps(bi, wi));
+        let ti = _mm_add_ps(_mm_mul_ps(br, wi), _mm_mul_ps(bi, wr));
+        ((_mm_add_ps(ar, tr), _mm_add_ps(ai, ti)), (_mm_sub_ps(ar, tr), _mm_sub_ps(ai, ti)))
+    }
+
+    /// `(a + b·w, a - b·w)` on eight complex values.
+    #[inline(always)]
+    unsafe fn butterfly8(
+        (ar, ai): (__m256, __m256),
+        (br, bi): (__m256, __m256),
+        (wr, wi): (__m256, __m256),
+    ) -> ((__m256, __m256), (__m256, __m256)) {
+        let tr = _mm256_sub_ps(_mm256_mul_ps(br, wr), _mm256_mul_ps(bi, wi));
+        let ti = _mm256_add_ps(_mm256_mul_ps(br, wi), _mm256_mul_ps(bi, wr));
+        ((_mm256_add_ps(ar, tr), _mm256_add_ps(ai, ti)), (_mm256_sub_ps(ar, tr), _mm256_sub_ps(ai, ti)))
+    }
+
+    /// One FFT stage with half-length `h` (a multiple of 4) on blocks of `2h`.
+    pub fn radix2_sse2(re: &mut [f32], im: &mut [f32], h: usize, w: (&[f32], &[f32])) {
+        let n = re.len();
+        assert!(h >= 4 && h % 4 == 0 && im.len() == n && n % (2 * h) == 0 && w.0.len() == h && w.1.len() == h);
+        // SAFETY: `block + j + h + 3 < n` for every access into `re` / `im` (both `n`
+        // long) and `j + 3 < h` for the twiddles, by the assertion above.
+        unsafe {
+            let (re, im) = (re.as_mut_ptr(), im.as_mut_ptr());
+            for block in (0..n).step_by(2 * h) {
+                for j in (0..h).step_by(4) {
+                    let (p, q) = (block + j, block + j + h);
+                    let a = (_mm_loadu_ps(re.add(p)), _mm_loadu_ps(im.add(p)));
+                    let b = (_mm_loadu_ps(re.add(q)), _mm_loadu_ps(im.add(q)));
+                    let w = (_mm_loadu_ps(w.0.as_ptr().add(j)), _mm_loadu_ps(w.1.as_ptr().add(j)));
+                    let (x, y) = butterfly(a, b, w);
+                    _mm_storeu_ps(re.add(p), x.0);
+                    _mm_storeu_ps(im.add(p), x.1);
+                    _mm_storeu_ps(re.add(q), y.0);
+                    _mm_storeu_ps(im.add(q), y.1);
+                }
+            }
+        }
+    }
+
+    /// The stages with half-lengths `h` and `2h` in one pass over blocks of `4h`.
+    /// `w1[j] = exp(-πi·j/h)` for j < h and `w2[j] = exp(-πi·j/2h)` for j < 2h (the
+    /// second half is read from the table, as the portable code reads it).
+    pub fn radix4_sse2(re: &mut [f32], im: &mut [f32], h: usize, w1: (&[f32], &[f32]), w2: (&[f32], &[f32])) {
+        let n = re.len();
+        assert!(h >= 4 && h % 4 == 0 && im.len() == n && n % (4 * h) == 0);
+        assert!(w1.0.len() == h && w1.1.len() == h && w2.0.len() == 2 * h && w2.1.len() == 2 * h);
+        // SAFETY: `block + j + 3h + 3 < n` for every access into `re` / `im` (both `n`
+        // long), `j + 3 < h` for `w1` and `j + h + 3 < 2h` for `w2`, by the assertions.
+        unsafe {
+            let (re, im) = (re.as_mut_ptr(), im.as_mut_ptr());
+            for block in (0..n).step_by(4 * h) {
+                for j in (0..h).step_by(4) {
+                    let p = [block + j, block + j + h, block + j + 2 * h, block + j + 3 * h];
+                    let a = (_mm_loadu_ps(re.add(p[0])), _mm_loadu_ps(im.add(p[0])));
+                    let b = (_mm_loadu_ps(re.add(p[1])), _mm_loadu_ps(im.add(p[1])));
+                    let c = (_mm_loadu_ps(re.add(p[2])), _mm_loadu_ps(im.add(p[2])));
+                    let d = (_mm_loadu_ps(re.add(p[3])), _mm_loadu_ps(im.add(p[3])));
+                    let w1 = (_mm_loadu_ps(w1.0.as_ptr().add(j)), _mm_loadu_ps(w1.1.as_ptr().add(j)));
+                    let w2a = (_mm_loadu_ps(w2.0.as_ptr().add(j)), _mm_loadu_ps(w2.1.as_ptr().add(j)));
+                    let w2b = (_mm_loadu_ps(w2.0.as_ptr().add(j + h)), _mm_loadu_ps(w2.1.as_ptr().add(j + h)));
+                    // stage h
+                    let (a, b) = butterfly(a, b, w1);
+                    let (c, d) = butterfly(c, d, w1);
+                    // stage 2h
+                    let (a, c) = butterfly(a, c, w2a);
+                    let (b, d) = butterfly(b, d, w2b);
+                    _mm_storeu_ps(re.add(p[0]), a.0);
+                    _mm_storeu_ps(im.add(p[0]), a.1);
+                    _mm_storeu_ps(re.add(p[1]), b.0);
+                    _mm_storeu_ps(im.add(p[1]), b.1);
+                    _mm_storeu_ps(re.add(p[2]), c.0);
+                    _mm_storeu_ps(im.add(p[2]), c.1);
+                    _mm_storeu_ps(re.add(p[3]), d.0);
+                    _mm_storeu_ps(im.add(p[3]), d.1);
+                }
+            }
+        }
+    }
+
+    /// [`radix2_sse2`] eight values at a time; `h` is a multiple of 8.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn radix2_avx2(re: &mut [f32], im: &mut [f32], h: usize, w: (&[f32], &[f32])) {
+        let n = re.len();
+        assert!(h >= 8 && h % 8 == 0 && im.len() == n && n % (2 * h) == 0 && w.0.len() == h && w.1.len() == h);
+        // SAFETY: `block + j + h + 7 < n` for every access into `re` / `im` (both `n`
+        // long) and `j + 7 < h` for the twiddles, by the assertion above.
+        unsafe {
+            let (re, im) = (re.as_mut_ptr(), im.as_mut_ptr());
+            for block in (0..n).step_by(2 * h) {
+                for j in (0..h).step_by(8) {
+                    let (p, q) = (block + j, block + j + h);
+                    let a = (_mm256_loadu_ps(re.add(p)), _mm256_loadu_ps(im.add(p)));
+                    let b = (_mm256_loadu_ps(re.add(q)), _mm256_loadu_ps(im.add(q)));
+                    let w = (_mm256_loadu_ps(w.0.as_ptr().add(j)), _mm256_loadu_ps(w.1.as_ptr().add(j)));
+                    let (x, y) = butterfly8(a, b, w);
+                    _mm256_storeu_ps(re.add(p), x.0);
+                    _mm256_storeu_ps(im.add(p), x.1);
+                    _mm256_storeu_ps(re.add(q), y.0);
+                    _mm256_storeu_ps(im.add(q), y.1);
+                }
+            }
+        }
+    }
+
+    /// [`radix4_sse2`] eight values at a time; `h` is a multiple of 8.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn radix4_avx2(re: &mut [f32], im: &mut [f32], h: usize, w1: (&[f32], &[f32]), w2: (&[f32], &[f32])) {
+        let n = re.len();
+        assert!(h >= 8 && h % 8 == 0 && im.len() == n && n % (4 * h) == 0);
+        assert!(w1.0.len() == h && w1.1.len() == h && w2.0.len() == 2 * h && w2.1.len() == 2 * h);
+        // SAFETY: `block + j + 3h + 7 < n` for every access into `re` / `im` (both `n`
+        // long), `j + 7 < h` for `w1` and `j + h + 7 < 2h` for `w2`, by the assertions.
+        unsafe {
+            let (re, im) = (re.as_mut_ptr(), im.as_mut_ptr());
+            for block in (0..n).step_by(4 * h) {
+                for j in (0..h).step_by(8) {
+                    let p = [block + j, block + j + h, block + j + 2 * h, block + j + 3 * h];
+                    let a = (_mm256_loadu_ps(re.add(p[0])), _mm256_loadu_ps(im.add(p[0])));
+                    let b = (_mm256_loadu_ps(re.add(p[1])), _mm256_loadu_ps(im.add(p[1])));
+                    let c = (_mm256_loadu_ps(re.add(p[2])), _mm256_loadu_ps(im.add(p[2])));
+                    let d = (_mm256_loadu_ps(re.add(p[3])), _mm256_loadu_ps(im.add(p[3])));
+                    let w1 = (_mm256_loadu_ps(w1.0.as_ptr().add(j)), _mm256_loadu_ps(w1.1.as_ptr().add(j)));
+                    let w2a = (_mm256_loadu_ps(w2.0.as_ptr().add(j)), _mm256_loadu_ps(w2.1.as_ptr().add(j)));
+                    let w2b = (_mm256_loadu_ps(w2.0.as_ptr().add(j + h)), _mm256_loadu_ps(w2.1.as_ptr().add(j + h)));
+                    let (a, b) = butterfly8(a, b, w1);
+                    let (c, d) = butterfly8(c, d, w1);
+                    let (a, c) = butterfly8(a, c, w2a);
+                    let (b, d) = butterfly8(b, d, w2b);
+                    _mm256_storeu_ps(re.add(p[0]), a.0);
+                    _mm256_storeu_ps(im.add(p[0]), a.1);
+                    _mm256_storeu_ps(re.add(p[1]), b.0);
+                    _mm256_storeu_ps(im.add(p[1]), b.1);
+                    _mm256_storeu_ps(re.add(p[2]), c.0);
+                    _mm256_storeu_ps(im.add(p[2]), c.1);
+                    _mm256_storeu_ps(re.add(p[3]), d.0);
+                    _mm256_storeu_ps(im.add(p[3]), d.1);
+                }
+            }
+        }
+    }
+
+    /// `x[n] = (scale·u[2n] + i·scale·u[m-1-2n]) · w[n]` for n < m/2.
+    pub fn pre_sse2(u: &[f32], scale: f32, w: (&[f32], &[f32]), x: (&mut [f32], &mut [f32])) {
+        let m = u.len();
+        let q = m / 2;
+        assert!(m % 16 == 0 && w.0.len() == q && w.1.len() == q && x.0.len() == q && x.1.len() == q);
+        // SAFETY: n + 3 < q indexes the q long slices; u is read at 2n..2n + 8 and at
+        // m - 8 - 2n..m - 2n, both inside 0..m because 2n + 8 <= m.
+        unsafe {
+            let k = _mm_set1_ps(scale);
+            for n in (0..q).step_by(4) {
+                let (v0, v1) = (_mm_loadu_ps(u.as_ptr().add(2 * n)), _mm_loadu_ps(u.as_ptr().add(2 * n + 4)));
+                // u[2n], u[2n + 2], u[2n + 4], u[2n + 6]
+                let a = _mm_mul_ps(_mm_shuffle_ps::<0b10_00_10_00>(v0, v1), k);
+                let t = m - 8 - 2 * n;
+                let (t0, t1) = (_mm_loadu_ps(u.as_ptr().add(t)), _mm_loadu_ps(u.as_ptr().add(t + 4)));
+                // u[t + 7], u[t + 5], u[t + 3], u[t + 1]
+                let b = _mm_mul_ps(_mm_shuffle_ps::<0b01_11_01_11>(t1, t0), k);
+                let (wr, wi) = (_mm_loadu_ps(w.0.as_ptr().add(n)), _mm_loadu_ps(w.1.as_ptr().add(n)));
+                _mm_storeu_ps(x.0.as_mut_ptr().add(n), _mm_sub_ps(_mm_mul_ps(a, wr), _mm_mul_ps(b, wi)));
+                _mm_storeu_ps(x.1.as_mut_ptr().add(n), _mm_add_ps(_mm_mul_ps(a, wi), _mm_mul_ps(b, wr)));
+            }
+        }
+    }
+
+    /// With `t = x[k] · w[k]`: `out[2k] = Re t`, `out[m-1-2k] = -Im t` for k < m/2.
+    pub fn post_sse2(x: (&[f32], &[f32]), w: (&[f32], &[f32]), out: &mut [f32]) {
+        let m = out.len();
+        let q = m / 2;
+        assert!(m % 16 == 0 && w.0.len() == q && w.1.len() == q && x.0.len() == q && x.1.len() == q);
+        // SAFETY: k + 3 < q and j + 3 < q index the q long slices; out is written at
+        // 2k..2k + 8, inside 0..m.
+        unsafe {
+            let sign = _mm_set1_ps(-0.0);
+            for k in (0..q).step_by(4) {
+                // even outputs 2k.. come from x[k..], the odd ones in between from
+                // x[q-1-k], x[q-2-k], ...
+                let j = q - 4 - k;
+                let (ar, ai) = (_mm_loadu_ps(x.0.as_ptr().add(k)), _mm_loadu_ps(x.1.as_ptr().add(k)));
+                let (wr, wi) = (_mm_loadu_ps(w.0.as_ptr().add(k)), _mm_loadu_ps(w.1.as_ptr().add(k)));
+                let even = _mm_sub_ps(_mm_mul_ps(ar, wr), _mm_mul_ps(ai, wi));
+                let (br, bi) = (_mm_loadu_ps(x.0.as_ptr().add(j)), _mm_loadu_ps(x.1.as_ptr().add(j)));
+                let (vr, vi) = (_mm_loadu_ps(w.0.as_ptr().add(j)), _mm_loadu_ps(w.1.as_ptr().add(j)));
+                let odd = _mm_xor_ps(_mm_add_ps(_mm_mul_ps(br, vi), _mm_mul_ps(bi, vr)), sign);
+                let odd = _mm_shuffle_ps::<0b00_01_10_11>(odd, odd);
+                _mm_storeu_ps(out.as_mut_ptr().add(2 * k), _mm_unpacklo_ps(even, odd));
+                _mm_storeu_ps(out.as_mut_ptr().add(2 * k + 4), _mm_unpackhi_ps(even, odd));
+            }
+        }
+    }
+
+    /// [`pre_sse2`] eight values at a time.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn pre_avx2(u: &[f32], scale: f32, w: (&[f32], &[f32]), x: (&mut [f32], &mut [f32])) {
+        let m = u.len();
+        let q = m / 2;
+        assert!(m % 32 == 0 && w.0.len() == q && w.1.len() == q && x.0.len() == q && x.1.len() == q);
+        // SAFETY: n + 7 < q indexes the q long slices; u is read at 2n..2n + 16 and at
+        // m - 16 - 2n..m - 2n, both inside 0..m because 2n + 16 <= m.
+        unsafe {
+            let k = _mm256_set1_ps(scale);
+            let reverse = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+            for n in (0..q).step_by(8) {
+                let (v0, v1) = (_mm256_loadu_ps(u.as_ptr().add(2 * n)), _mm256_loadu_ps(u.as_ptr().add(2 * n + 8)));
+                // per 128 bit lane: v0 even, v1 even; the lanes are put in order after
+                let a = _mm256_shuffle_ps::<0b10_00_10_00>(v0, v1);
+                let a = _mm256_castpd_ps(_mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_castps_pd(a)));
+                let a = _mm256_mul_ps(a, k);
+                let t = m - 16 - 2 * n;
+                let (t0, t1) = (_mm256_loadu_ps(u.as_ptr().add(t)), _mm256_loadu_ps(u.as_ptr().add(t + 8)));
+                let b = _mm256_shuffle_ps::<0b11_01_11_01>(t0, t1);
+                let b = _mm256_castpd_ps(_mm256_permute4x64_pd::<0b11_01_10_00>(_mm256_castps_pd(b)));
+                // u[t + 15], u[t + 13], ... u[t + 1]
+                let b = _mm256_mul_ps(_mm256_permutevar8x32_ps(b, reverse), k);
+                let (wr, wi) = (_mm256_loadu_ps(w.0.as_ptr().add(n)), _mm256_loadu_ps(w.1.as_ptr().add(n)));
+                _mm256_storeu_ps(x.0.as_mut_ptr().add(n), _mm256_sub_ps(_mm256_mul_ps(a, wr), _mm256_mul_ps(b, wi)));
+                _mm256_storeu_ps(x.1.as_mut_ptr().add(n), _mm256_add_ps(_mm256_mul_ps(a, wi), _mm256_mul_ps(b, wr)));
+            }
+        }
+    }
+
+    /// [`post_sse2`] eight values at a time.
+    ///
+    /// # Safety
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn post_avx2(x: (&[f32], &[f32]), w: (&[f32], &[f32]), out: &mut [f32]) {
+        let m = out.len();
+        let q = m / 2;
+        assert!(m % 32 == 0 && w.0.len() == q && w.1.len() == q && x.0.len() == q && x.1.len() == q);
+        // SAFETY: k + 7 < q and j + 7 < q index the q long slices; out is written at
+        // 2k..2k + 16, inside 0..m.
+        unsafe {
+            let sign = _mm256_set1_ps(-0.0);
+            let reverse = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+            for k in (0..q).step_by(8) {
+                let j = q - 8 - k;
+                let (ar, ai) = (_mm256_loadu_ps(x.0.as_ptr().add(k)), _mm256_loadu_ps(x.1.as_ptr().add(k)));
+                let (wr, wi) = (_mm256_loadu_ps(w.0.as_ptr().add(k)), _mm256_loadu_ps(w.1.as_ptr().add(k)));
+                let even = _mm256_sub_ps(_mm256_mul_ps(ar, wr), _mm256_mul_ps(ai, wi));
+                let (br, bi) = (_mm256_loadu_ps(x.0.as_ptr().add(j)), _mm256_loadu_ps(x.1.as_ptr().add(j)));
+                let (vr, vi) = (_mm256_loadu_ps(w.0.as_ptr().add(j)), _mm256_loadu_ps(w.1.as_ptr().add(j)));
+                let odd = _mm256_xor_ps(_mm256_add_ps(_mm256_mul_ps(br, vi), _mm256_mul_ps(bi, vr)), sign);
+                let odd = _mm256_permutevar8x32_ps(odd, reverse);
+                // interleave: the unpacks work per 128 bit lane
+                let lo = _mm256_unpacklo_ps(even, odd);
+                let hi = _mm256_unpackhi_ps(even, odd);
+                _mm256_storeu_ps(out.as_mut_ptr().add(2 * k), _mm256_permute2f128_ps::<0x20>(lo, hi));
+                _mm256_storeu_ps(out.as_mut_ptr().add(2 * k + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+            }
+        }
+    }
+}
+
 /// The pre- and post-twiddle of the DCT-IV with NEON.
 #[cfg(target_arch = "aarch64")]
 mod twiddle_simd {
@@ -338,13 +716,21 @@ impl Mdct {
     }
 
     /// DCT-IV of `u[..m]` scaled by `scale`, written to `out[..m]`.
-    fn dct4(&mut self, u: &[f32], out: &mut [f32], scale: f32) {
+    pub(crate) fn dct4(&mut self, u: &[f32], out: &mut [f32], scale: f32) {
         let m = self.m;
         let (u, out) = (&u[..m], &mut out[..m]);
         let [in_re, in_im, re, im] = &mut self.work;
         let simd = cfg!(target_arch = "aarch64") && !self.fft.portable;
+        // x86-64: the twiddles need whole vectors (m a multiple of 16, of 32 for AVX2)
+        let x86 = match self.fft.x86_tier() {
+            Some(Tier::Avx2) if m % 32 == 0 => Some(Tier::Avx2),
+            Some(_) if m % 16 == 0 => Some(Tier::Sse2),
+            _ => None,
+        };
         // x[n] = (u[2n] + i·u[m-1-2n]) · pre[n]
-        if simd {
+        if let Some(tier) = x86 {
+            x86_twiddle::pre(tier, u, scale, (&self.pre_re, &self.pre_im), (in_re, in_im));
+        } else if simd {
             twiddle_simd::pre(u, scale, (&self.pre_re, &self.pre_im), (in_re, in_im));
         } else {
             let even = u.chunks_exact(2).map(|c| c[0]);
@@ -360,7 +746,9 @@ impl Mdct {
         }
         self.fft.process(in_re, in_im, re, im);
         // t = X[k] · post[k];  out[2k] = Re t,  out[m-1-2k] = -Im t
-        if simd {
+        if let Some(tier) = x86 {
+            x86_twiddle::post(tier, (re, im), (&self.post_re, &self.post_im), out);
+        } else if simd {
             twiddle_simd::post((re, im), (&self.post_re, &self.post_im), out);
         } else {
             let post = self.post_re.iter().zip(&self.post_im);
@@ -515,6 +903,48 @@ mod tests {
                     let err = (re[k] as f64 - direct[k].0).abs().max((im[k] as f64 - direct[k].1).abs());
                     assert!(err < 1e-4 * (n as f64).sqrt(), "n={n} portable={portable} k={k} err={err}");
                 }
+            }
+        }
+    }
+
+    /// Every x86-64 tier the CPU has gives the bits of the portable code: the FFT, the
+    /// DCT-IV of the QMF bank (64) and both MDCT sizes.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_tiers_are_bit_identical_to_the_portable_code() {
+        let tiers: Vec<&str> = fffmpeg_core::cpu::available().map(|t| t.name()).collect();
+        eprintln!("tiers compared with the portable code: {tiers:?}");
+        for &n in &[16usize, 32, 64, 128, 256, 512] {
+            let (x_re, x_im) = (noise(n, 31), noise(n, 32));
+            let mut want = (vec![0.0f32; n], vec![0.0f32; n]);
+            let mut fft = Fft::new(n);
+            fft.portable = true;
+            fft.process(&x_re, &x_im, &mut want.0, &mut want.1);
+            for tier in fffmpeg_core::cpu::available() {
+                let mut fft = Fft::new(n);
+                fft.tier = tier;
+                let mut got = (vec![0.0f32; n], vec![0.0f32; n]);
+                fft.process(&x_re, &x_im, &mut got.0, &mut got.1);
+                let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+                assert!(same(&got.0, &want.0) && same(&got.1, &want.1), "fft n={n} tier {}", tier.name());
+            }
+        }
+        for &m in &[32usize, 64, 128, 1024] {
+            let x = noise(m, 33);
+            let mut want = vec![0.0f32; m];
+            let mut mdct = Mdct::new(m);
+            mdct.fft.portable = true;
+            mdct.dct4(&x, &mut want, 0.37);
+            for tier in fffmpeg_core::cpu::available() {
+                let mut mdct = Mdct::new(m);
+                mdct.fft.tier = tier;
+                let mut got = vec![0.0f32; m];
+                mdct.dct4(&x, &mut got, 0.37);
+                assert!(
+                    got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "dct4 m={m} tier {}",
+                    tier.name()
+                );
             }
         }
     }

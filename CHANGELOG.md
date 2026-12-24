@@ -15,13 +15,40 @@ First public version.
   parallel decoding for codecs with independent packets.
 
 ### Performance
+- Native H.264 decoder (Baseline / Main / High, progressive and interlaced — field pictures and MBAFF —, 8-bit 4:2:0) with NEON kernels and frame
+  threading; bit-exact with ffmpeg and now the default software decoder. `-hwaccel none|videotoolbox`
+  selects between software and hardware decoding.
 - NEON kernels for the JPEG DCT and quantiser, PNG filters, the polyphase scaler and the
   pixel format converter, with scalar fallbacks that give identical output.
+- x86-64 counterparts of those kernels and of the resampler's filter loop (SSE2 baseline, SSSE3 /
+  SSE4.1 / AVX2 picked at run time, `FFFMPEG_SIMD` caps the tier), bit-identical to the scalar code;
+  CRC-32 by carry-less multiplication; a `Bench` workflow that runs `scripts/bench.py` on x86-64
+  and AArch64 Linux runners, and a benchmark script that skips codecs a platform does not have.
 - Chunk-parallel MP3 and AAC decoding, GOP-parallel software H.264 decoding.
 - AV1 encoding through SVT-AV1 when the library is installed (rav1e otherwise).
 - Audio frames are merged into larger blocks between decoder and filters; raw video packets
   move through the pipeline without being copied; the muxer wakes as soon as work arrives.
 - GIF encoding runs in parallel and takes a `-colors` option.
+
+### Network
+- `http://` and `https://` input everywhere a file is accepted (`-i`, `fffprobe`, concat lists, HLS
+  playlists): own HTTP/1.1 client with keep-alive, redirects, chunked bodies, range-request seeking
+  (falls back to forward-only streaming when the server has no range support), resume after a dropped
+  connection, basic auth from the URL, TLS by rustls. New crate `fffmpeg-net`, cargo feature `network`
+  (on by default).
+- ffmpeg's protocol options: `-rw_timeout`, `-timeout`, `-user_agent`, `-headers`, `-referer`, `-cookies`,
+  `-reconnect`, `-reconnect_streamed`, `-reconnect_delay_max`, `-reconnect_max_retries`, `-seekable`,
+  `-http_persistent`, `-http_proxy`; `-protocols` lists what the build supports.
+- HLS demuxer rewritten: master playlists (highest `BANDWIDTH`, or `-hls_variant N`), alternate audio
+  renditions, MPEG-TS, fragmented MP4 (`EXT-X-MAP`) and packed audio segments, `EXT-X-BYTERANGE`,
+  `EXT-X-KEY` AES-128, `EXT-X-DISCONTINUITY` with continuous output timestamps, VOD seeking by segment,
+  and live playlists (`-live_start_index`, `-max_reload`, `-seg_max_retry`; missing segments are skipped
+  with a warning).
+- `-fflags +discardcorrupt` drops packets damaged by MPEG-TS transport errors (continuity counter jumps,
+  transport error indicator, truncated PES).
+- Fixed: fragmented MP4 read from a non-seekable stream stopped after the first fragment when the
+  source delivered data in small pieces.
+- Not included: rtmp / rtsp / srt / udp, MPEG-DASH, SAMPLE-AES, network output.
 
 ### Containers
 - MP4 / MOV (progressive, faststart, fragmented), Matroska / WebM, MPEG-TS, HLS, AVI, FLV, IVF,
@@ -29,6 +56,13 @@ First public version.
   image sequences, GIF, APNG, YUV4MPEG, raw video, SRT / WebVTT / ASS.
 
 ### Codecs
+- Native HE-AAC and HE-AAC v2 decoding (`fffmpeg-aac`): SBR per element up to 5.1, parametric stereo, implicit and explicit signalling, ADTS and LATM; `fffprobe` reports the `HE-AAC` / `HE-AACv2` profiles.
+- Native AC-3 and E-AC-3 decoders (`fffmpeg-ac3`): all channel modes, 7.1 dependent substreams, AHT, SPX.
+- `-ac N` mixes like ffmpeg: the channel layout of the input (WAV channel masks, AC-3 / E-AC-3
+  layouts such as `5.1(side)`) and the downmix levels of AC-3 / E-AC-3 streams are used, and the
+  matrix is normalised only when the audio passes through an integer sample format.
+- `fffprobe` reports the channel layout, bit rate and Atmos profile of AC-3 / E-AC-3 streams from
+  their first packet; raw streams with an AC-3 core and dependent E-AC-3 frames are read as E-AC-3.
 - Native: FLAC, AAC-LC, PCM family, G.711, ADPCM (IMA WAV, MS), JPEG / MJPEG, PNG, APNG, GIF,
   BMP, PNM, QOI, TGA, TIFF.
 - Bridged: MP3, Vorbis, Opus, ALAC, AV1, WebP (Rust libraries); H.264 via OpenH264 (C++);

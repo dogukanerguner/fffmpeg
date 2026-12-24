@@ -1,0 +1,14 @@
+[package]
+name = "fffmpeg-h264dsp"
+description = "FFFmpeg: H.264 pixel kernels (inverse transforms, motion compensation, weighted prediction, deblocking) with NEON implementations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints.rust]
+# `--cfg ffneon` links FFmpeg's NEON kernels as an optional oracle / benchmark
+# opponent; see tests/support/ffneon.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ffneon)'] }

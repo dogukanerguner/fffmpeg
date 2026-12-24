@@ -71,6 +71,8 @@ pub struct CodecParameters {
     // ---- audio ----
     pub sample_rate: u32,
     pub channels: u16,
+    /// Speaker positions as an ffmpeg channel mask; 0 = the default layout of `channels`.
+    pub channel_mask: u64,
     pub sample_fmt: Option<SampleFormat>,
     /// Bits per coded sample (PCM depth, FLAC depth, ...), 0 if not applicable.
     pub bits_per_sample: u32,
@@ -100,6 +102,7 @@ impl CodecParameters {
             color: ColorInfo::UNSPECIFIED,
             sample_rate: 0,
             channels: 0,
+            channel_mask: 0,
             sample_fmt: None,
             bits_per_sample: 0,
             block_align: 0,

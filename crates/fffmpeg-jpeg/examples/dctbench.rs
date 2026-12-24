@@ -82,7 +82,7 @@ fn main() {
     for (i, r) in recip.iter_mut().enumerate() {
         *r = 1.0 / (8.0 * (3 + i % 7) as f32);
     }
-    for (name, fast) in [("neon/fast", true), ("scalar", false)] {
+    for (name, fast) in [("fast", true), ("scalar", false)] {
         let mut best = f64::MAX;
         let mut sum = 0u64;
         let mut q = [0i16; 64];

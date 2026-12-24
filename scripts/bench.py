@@ -7,6 +7,10 @@ result with ffmpeg as the referee (bit-exact match, or PSNR / size for lossy job
     python3 scripts/bench.py [--runs 3] [--only substring] [--out docs/BENCHMARKS.md]
 
 Inputs are synthesised with ffmpeg into a temp directory, so no media files are needed.
+
+Runs on macOS and Linux. A job that names a codec one of the two tools does not have on
+this machine (for example the Apple VideoToolbox / AudioToolbox codecs on Linux) is
+listed as "skipped: not available on this platform" instead of failing.
 """
 import argparse, hashlib, json, os, platform, re, resource, shutil, subprocess, sys, tempfile, time
 
@@ -64,6 +68,90 @@ def human(n):
         n /= 1024.0
 
 
+SKIPPED = "skipped: not available on this platform"
+_CODECS = {}
+
+
+def codec_names(exe, kind):
+    """Names listed by `exe -encoders` / `-decoders` (kind), or None when the listing cannot be read."""
+    key = (exe, kind)
+    if key not in _CODECS:
+        names = None
+        try:
+            r = subprocess.run([exe, "-hide_banner", "-" + kind], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            lines = r.stdout.decode(errors="replace").splitlines()
+            # Both tools print a legend, a line of dashes, then "<flags> <name> <description>" rows.
+            start = next((i for i, l in enumerate(lines) if l.strip().startswith("---")), None)
+            if r.returncode == 0 and start is not None:
+                names = {l.split()[1] for l in lines[start + 1:] if len(l.split()) >= 2}
+        except OSError:
+            pass
+        _CODECS[key] = names or None
+    return _CODECS[key]
+
+
+def named_codecs(args):
+    """Codec names selected explicitly with -c / -c:v / -c:a / -codec... in an argument list."""
+    args = args or []
+    return [args[i + 1] for i in range(len(args) - 1)
+            if re.fullmatch(r"-(c|codec|[av]codec)(:[^ ]*)?", args[i]) and args[i + 1] != "copy"]
+
+
+def missing_codec(job):
+    """The first explicitly requested codec a tool lacks on this machine ("tool: codec"), or None."""
+    for tool, exe, post, pre in (("ffmpeg", FF, job.ff_args, job.ff_pre), ("fffmpeg", FFF, job.fff_args, job.fff_pre)):
+        # Options before -i select a decoder, options after it an encoder.
+        for kind, args in (("decoders", pre), ("encoders", post)):
+            have = codec_names(exe, kind)
+            for name in named_codecs(args):
+                if have is not None and name not in have:
+                    return "%s: %s" % (tool, name)
+    return None
+
+
+def cpu_model():
+    """Human readable CPU model: sysctl on macOS, /proc/cpuinfo or lscpu on Linux."""
+    cpu = platform.processor() or platform.machine()
+    if platform.system() == "Linux":
+        model = ""
+        try:
+            with open("/proc/cpuinfo") as fh:
+                for line in fh:
+                    # x86 has "model name"; some ARM kernels only "Model" / "Hardware".
+                    if line.lower().startswith(("model name", "hardware", "cpu model")):
+                        model = line.split(":", 1)[1].strip()
+                        if line.lower().startswith("model name"):
+                            break
+        except OSError:
+            pass
+        if not model:
+            try:
+                out = subprocess.run(["lscpu"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode(errors="replace")
+                m = re.search(r"^Model name:\s*(.+)$", out, re.M)
+                model = m.group(1).strip() if m else ""
+            except OSError:
+                pass
+        # The architecture matters when reading the numbers (x86-64 and AArch64 run different kernels).
+        # Virtual machines may report no model at all ("-").
+        return "%s (%s)" % (model, platform.machine()) if model.strip("-? ") else platform.machine()
+    try:
+        cpu = sh(["sysctl", "-n", "machdep.cpu.brand_string"]).stdout.decode().strip() or cpu
+    except Exception:
+        pass
+    return cpu
+
+
+def cpu_simd():
+    """SIMD extensions of the CPU that fffmpeg's kernels can use (Linux only; "" when unknown)."""
+    try:
+        with open("/proc/cpuinfo") as fh:
+            flags = next((l.split(":", 1)[1].split() for l in fh if l.lower().startswith(("flags", "features"))), [])
+    except OSError:
+        return ""
+    want = ("sse2", "ssse3", "sse4_1", "pclmulqdq", "avx2", "fma", "bmi2", "avx512f", "asimd", "asimdrdm", "crc32")
+    return " ".join(f for f in want if f in flags)
+
+
 class Job:
     def __init__(self, name, args, out, verify="none", ref=None, note="", fff_args=None, ff_args=None, group="", fff_pre=None,
                  ff_pre=None):
@@ -96,6 +184,15 @@ def build_inputs(d):
     mk("-i", p("h264.mp4"), "-c", "copy", p("h264.mkv"))
     mk("-i", p("music.wav"), "-c:a", "libmp3lame", "-b:a", "192k", p("music.mp3"))
     mk("-i", p("music.wav"), "-c:a", "flac", p("music.flac"))
+    # 5.1 broadcast-style audio
+    pan = "pan=5.1|FL=FL|FR=FR|FC=0.5*FL+0.5*FR|LFE=0.1*FL|BL=0.7*FR|BR=0.7*FL"
+    mk("-i", p("music.wav"), "-af", pan, "-c:a", "ac3", "-b:a", "448k", p("music51.ac3"))
+    mk("-i", p("music.wav"), "-af", pan, "-c:a", "eac3", "-b:a", "384k", p("music51.eac3"))
+    # HE-AAC needs an encoder that not every ffmpeg build has; the jobs are left out without it.
+    sh([FF, "-v", "error", "-y", "-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "4", "-b:a", "64k", p("music_he.m4a")],
+       check=False)
+    sh([FF, "-v", "error", "-y", "-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "28", "-b:a", "32k",
+        p("music_hev2.m4a")], check=False)
     mk("-i", p("v1080.y4m"), "-frames:v", "60", "-c:v", "mjpeg", "-q:v", "3", p("mjpeg.avi"))
     os.makedirs(p("png_in"), exist_ok=True)
     mk("-i", p("v1080.y4m"), "-frames:v", "30", p("png_in/f_%03d.png"))
@@ -121,12 +218,20 @@ def jobs(d):
     J.append(Job("loudnorm (EBU R128), 44.1 kHz out", ["-i", p("music.wav"), "-af", "loudnorm", "-ar", "44100"], "oln.wav", "duration", group=a))
     J.append(Job("EQ + compressor chain", ["-i", p("music.wav"), "-af", "highpass=f=80,equalizer=f=1000:t=q:w=1:g=3,acompressor"],
                  "oeq.wav", "duration", group=a))
+    J.append(Job("AC-3 5.1 → WAV decode", ["-i", p("music51.ac3")], "oac3.wav", "duration", group=a))
+    J.append(Job("E-AC-3 5.1 → WAV decode", ["-i", p("music51.eac3")], "oeac3.wav", "duration", group=a))
+    J.append(Job("AC-3 5.1 → stereo 16 kHz WAV (speech-to-text style)", ["-i", p("music51.ac3"), "-ac", "2", "-ar", "16000"],
+                 "oac3_16k.wav", "duration", group=a))
+    for name, f in (("HE-AAC v1", "music_he.m4a"), ("HE-AAC v2", "music_hev2.m4a")):
+        if os.path.exists(p(f)) and os.path.getsize(p(f)) > 0:
+            J.append(Job("%s (m4a) → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "duration", group=a, ff_pre=["-c:a", "aac"]))
     c = "Container"
     J.append(Job("MP4 → MKV remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.mkv", "copy", p("h264.mp4"), group=c))
     J.append(Job("MKV → MP4 remux (-c copy)", ["-i", p("h264.mkv"), "-c", "copy"], "o.mp4", "copy", p("h264.mp4"), group=c))
     J.append(Job("MP4 → MPEG-TS remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.ts", "copy", p("h264.mp4"), group=c))
     v = "Video"
-    J.append(Job("H.264 1080p decode → null", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "none", group=v))
+    J.append(Job("H.264 1080p software decode → null (all cores)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "none", group=v,
+                 fff_pre=["-hwaccel", "none"], ff_pre=["-hwaccel", "none"]))
     J.append(Job("1080p → 720p bicubic scale (raw)", ["-i", p("v1080.y4m"), "-vf", "scale=1280:720"], "o720.y4m", "psnr-cross", group=v))
     J.append(Job("1080p → 720p lanczos scale (raw)", ["-i", p("v1080.y4m"), "-vf", "scale=1280:720:flags=lanczos"], "o720l.y4m",
                  "psnr-cross", group=v))
@@ -143,8 +248,8 @@ def jobs(d):
                  "ohw.mp4", "psnr-scaled", p("h264.mp4"), group=v, fff_args=["-c:v", "h264_videotoolbox"], ff_args=["-c:v", "h264_videotoolbox"]))
     J.append(Job("H.264 → HEVC 1080p (hardware)", ["-i", p("h264.mp4"), "-b:v", "5M", "-an"], "ohevc.mp4", "psnr", p("h264.mp4"), group=v,
                  fff_args=["-c:v", "hevc_videotoolbox"], ff_args=["-c:v", "hevc_videotoolbox"]))
-    J.append(Job("H.264 software decode (OpenH264 vs ffmpeg h264)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "none", group=v,
-                 fff_pre=["-c:v", "libopenh264"], ff_pre=["-hwaccel", "none"]))
+    J.append(Job("H.264 1080p software decode → null (one thread)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "none", group=v,
+                 fff_pre=["-hwaccel", "none", "-threads", "1"], ff_pre=["-hwaccel", "none", "-threads", "1"]))
     J.append(Job("1080p → H.264 software (OpenH264 vs libx264 veryfast)", ["-i", p("v1080.y4m"), "-b:v", "4M"], "osw.mp4", "psnr",
                  p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"]))
     J.append(Job("720p 8 s → AV1 (SVT-AV1 preset 10 on both sides)", ["-i", p("v720long.y4m"), "-crf", "35"], "oav1.mkv", "psnr", p("v720long.y4m"),
@@ -163,6 +268,10 @@ def jobs(d):
 
 def run_job(job, d, runs):
     res = {"name": job.name, "group": job.group}
+    miss = missing_codec(job)
+    if miss:
+        res.update({"ffmpeg": None, "fffmpeg": None, "skipped": miss, "check": SKIPPED})
+        return res
     outs, cmds = {}, {}
     for tool, exe, extra, pre in (("ffmpeg", FF, job.ff_args, job.ff_pre), ("fffmpeg", FFF, job.fff_args, job.fff_pre)):
         sub = os.path.join(d, "out_" + tool)
@@ -251,6 +360,9 @@ def main():
             r = run_job(job, d, a.runs)
             results.append(r)
             f, g = r.get("ffmpeg"), r.get("fffmpeg")
+            if r.get("skipped"):
+                print("%-40s %s (%s)" % (r["name"], SKIPPED, r["skipped"]), file=sys.stderr)
+                continue
             line = "%-40s ffmpeg %8s  fffmpeg %8s  %s  %s" % (
                 r["name"], "%.3fs" % f["wall"] if f else "FAIL", "%.3fs" % g["wall"] if g else "FAIL",
                 "%.2fx" % (f["wall"] / g["wall"]) if f and g else "-", r["check"])
@@ -259,18 +371,18 @@ def main():
                 print("    fffmpeg error:", r.get("fffmpeg_err"), file=sys.stderr)
         ffv = sh([FF, "-version"]).stdout.decode().splitlines()[0]
         fffv = sh([FFF, "-version"]).stdout.decode().splitlines()[0]
-        cpu = platform.processor() or platform.machine()
-        try:
-            cpu = sh(["sysctl", "-n", "machdep.cpu.brand_string"]).stdout.decode().strip() or cpu
-        except Exception:
-            pass
+        cpu = cpu_model()
+        simd = cpu_simd()
         md = ["# Benchmarks: fffmpeg vs ffmpeg", "",
               "Generated by `scripts/bench.py` (best wall-clock time of %d runs; CPU = user+sys seconds of that run)." % a.runs, "",
               "* Machine: %s, %d logical cores, %s %s" % (cpu, os.cpu_count(), platform.system(), platform.release()),
+              ] + (["* CPU SIMD extensions: %s" % simd] if simd else []) + [
               "* `%s`" % fffv, "* `%s`" % ffv] + (["* Note: " + a.note] if a.note else []) + ["",
               "Speed-up > 1 means fffmpeg finished sooner. The *check* column is measured with ffmpeg as the referee.", ""]
         # ---- summary ----
         import math
+        skipped = [r for r in results if r.get("skipped")]
+        ran = [r for r in results if not r.get("skipped")]
         both = [r for r in results if r.get("ffmpeg") and r.get("fffmpeg")]
         ratios = [(r, r["ffmpeg"]["wall"] / r["fffmpeg"]["wall"]) for r in both]
         geo = lambda xs: math.exp(sum(math.log(x) for x in xs) / len(xs)) if xs else float("nan")
@@ -279,11 +391,14 @@ def main():
         even = [x for x in ratios if 0.90 < x[1] < 1.10]
         md += ["## Summary", "",
                "* %d jobs ran with both tools; %d failed in fffmpeg, %d failed in ffmpeg." % (
-                   len(both), sum(1 for r in results if not r.get("fffmpeg")), sum(1 for r in results if not r.get("ffmpeg"))),
+                   len(both), sum(1 for r in ran if not r.get("fffmpeg")), sum(1 for r in ran if not r.get("ffmpeg"))),
                "* fffmpeg was at least 10 %% faster in **%d**, within ±10 %% in **%d**, and at least 10 %% slower in **%d**." % (
                    len(faster), len(even), len(slower)),
                "* Geometric mean of the speed-up over all jobs: **%.2f×**." % geo([x[1] for x in ratios])]
-        for g in dict.fromkeys(r["group"] for r in results):
+        if skipped:
+            md.append("* %d jobs were skipped because a codec they name is not available on this platform: %s." % (
+                len(skipped), "; ".join("%s (%s)" % (r["name"], r["skipped"]) for r in skipped)))
+        for g in dict.fromkeys(r["group"] for r in ran):
             md.append("  * %s: %.2f× over %d jobs" % (g, geo([x[1] for x in ratios if x[0]["group"] == g]),
                                                      sum(1 for x in ratios if x[0]["group"] == g)))
         if ratios:
@@ -300,6 +415,9 @@ def main():
                 md += ["", "## %s" % group, "", "| Job | ffmpeg | fffmpeg | Speed-up | CPU ffmpeg / fffmpeg | Output ffmpeg / fffmpeg | Check |",
                        "|---|---:|---:|---:|---:|---:|---|"]
             f, g = r.get("ffmpeg"), r.get("fffmpeg")
+            if r.get("skipped"):
+                md.append("| %s | – | – | – | – | – | %s |" % (r["name"], SKIPPED))
+                continue
             cell = lambda x: "%.3f s" % x["wall"] if x else "failed"
             sp = "**%.2f×**" % (f["wall"] / g["wall"]) if f and g else "–"
             cpu_c = "%.2f / %.2f s" % (f["cpu"], g["cpu"]) if f and g else "–"

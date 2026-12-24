@@ -1,13 +1,30 @@
 //! Row kernels behind the 8-bit fast paths of [`super`].
 //!
-//! Every kernel exists twice: a portable scalar version, which defines the result,
-//! and a NEON version (aarch64) that produces exactly the same bytes. The public
-//! entry points run the vector code over as many whole blocks as fit and finish the
-//! row with the scalar code, so callers never see a difference between the two.
+//! Every kernel exists as a portable scalar version, which defines the result, and
+//! as vector versions that produce exactly the same bytes: NEON on aarch64 (selected
+//! at compile time) and SSE2 / SSSE3 / AVX2 on x86-64 (selected at run time through
+//! [`crate::cpu::tier`]). The public entry points run the vector code over as many
+//! whole blocks as fit and finish the row with the scalar code, so callers never see
+//! a difference between them.
 //!
 //! This is the only module of the crate that contains `unsafe` code. Each vector
 //! kernel checks the slice lengths it is about to touch before its first load.
+use crate::cpu::Tier;
 use crate::pixfmt::ColorInfo;
+
+/// The x86-64 tier the kernels of this process run with; a constant elsewhere (the
+/// NEON kernels do not dispatch at run time).
+#[inline(always)]
+fn level() -> Tier {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::cpu::tier()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Tier::Scalar
+    }
+}
 
 /// Byte positions of the components inside a packed 8-bit RGB pixel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +50,7 @@ pub(super) struct Yuv2Rgb {
     gv: i32,
     bu: i32,
     /// The coefficients fit the 16-bit lanes the vector kernel multiplies with.
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
     simd: bool,
 }
 
@@ -81,7 +98,7 @@ pub(super) struct Rgb2Yuv {
     vr: i32,
     vg: i32,
     vb: i32,
-    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
     simd: bool,
 }
 
@@ -161,11 +178,23 @@ impl Rgb2Yuv {
 /// One row of planar YUV to packed RGB. `u` / `v` are subsampled by `1 << cw`
 /// horizontally; the row is `y.len()` pixels wide.
 pub(super) fn yuv_to_rgb_row(k: &Yuv2Rgb, y: &[u8], u: &[u8], v: &[u8], cw: usize, dst: &mut [u8], lay: RgbLayout) {
+    yuv_to_rgb_row_at(level(), k, y, u, v, cw, dst, lay);
+}
+
+/// [`yuv_to_rgb_row`] on a given x86-64 tier (ignored on other targets).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn yuv_to_rgb_row_at(tier: Tier, k: &Yuv2Rgb, y: &[u8], u: &[u8], v: &[u8], cw: usize, dst: &mut [u8], lay: RgbLayout) {
+    let _ = tier;
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "aarch64")]
     if k.simd && cw <= 1 {
         done = neon::yuv_to_rgb_row(k, y, u, v, cw == 1, dst, lay);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if k.simd && cw <= 1 {
+        done = x86::yuv_to_rgb_row(tier, k, y, u, v, cw == 1, dst, lay);
     }
     yuv_to_rgb_row_scalar(k, y, u, v, cw, dst, lay, done);
 }
@@ -173,12 +202,31 @@ pub(super) fn yuv_to_rgb_row(k: &Yuv2Rgb, y: &[u8], u: &[u8], v: &[u8], cw: usiz
 /// Two rows that share one chroma row (vertically subsampled sources), `cw` being
 /// 1. Same result as two [`yuv_to_rgb_row`] calls.
 pub(super) fn yuv_to_rgb_row_pair(k: &Yuv2Rgb, y: [&[u8]; 2], u: &[u8], v: &[u8], dst: [&mut [u8]; 2], lay: RgbLayout) {
+    yuv_to_rgb_row_pair_at(level(), k, y, u, v, dst, lay);
+}
+
+/// [`yuv_to_rgb_row_pair`] on a given x86-64 tier (ignored on other targets).
+#[inline]
+fn yuv_to_rgb_row_pair_at(
+    tier: Tier,
+    k: &Yuv2Rgb,
+    y: [&[u8]; 2],
+    u: &[u8],
+    v: &[u8],
+    dst: [&mut [u8]; 2],
+    lay: RgbLayout,
+) {
+    let _ = tier;
     let [dst0, dst1] = dst;
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "aarch64")]
     if k.simd {
         done = neon::yuv_to_rgb_row_pair(k, y, u, v, [&mut *dst0, &mut *dst1], lay);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if k.simd {
+        done = x86::yuv_to_rgb_row_pair(tier, k, y, u, v, [&mut *dst0, &mut *dst1], lay);
     }
     yuv_to_rgb_row_scalar(k, y[0], u, v, 1, dst0, lay, done);
     yuv_to_rgb_row_scalar(k, y[1], u, v, 1, dst1, lay, done);
@@ -216,11 +264,22 @@ pub(super) fn yuv_to_rgb_row_scalar(
 
 /// Luma of one packed RGB row; the row is `dst.len()` pixels wide.
 pub(super) fn rgb_to_y_row(k: &Rgb2Yuv, src: &[u8], lay: RgbLayout, dst: &mut [u8]) {
+    rgb_to_y_row_at(level(), k, src, lay, dst);
+}
+
+/// [`rgb_to_y_row`] on a given x86-64 tier (ignored on other targets).
+#[inline]
+fn rgb_to_y_row_at(tier: Tier, k: &Rgb2Yuv, src: &[u8], lay: RgbLayout, dst: &mut [u8]) {
+    let _ = tier;
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "aarch64")]
     if k.simd {
         done = neon::rgb_to_y_row(k, src, lay, dst);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if k.simd {
+        done = x86::rgb_to_y_row(tier, k, src, lay, dst);
     }
     rgb_to_y_row_scalar(k, src, lay, dst, done);
 }
@@ -245,11 +304,32 @@ pub(super) fn rgb_to_uv_row(
     u: &mut [u8],
     v: &mut [u8],
 ) {
+    rgb_to_uv_row_at(level(), k, rows, lay, cw, w, u, v);
+}
+
+/// [`rgb_to_uv_row`] on a given x86-64 tier (ignored on other targets).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rgb_to_uv_row_at(
+    tier: Tier,
+    k: &Rgb2Yuv,
+    rows: &[&[u8]],
+    lay: RgbLayout,
+    cw: usize,
+    w: usize,
+    u: &mut [u8],
+    v: &mut [u8],
+) {
+    let _ = tier;
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "aarch64")]
     if k.simd && cw <= 1 && rows.len() <= 2 {
         done = neon::rgb_to_uv_row(k, rows, lay, cw == 1, w, u, v);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if k.simd && cw <= 1 && rows.len() <= 2 {
+        done = x86::rgb_to_uv_row(tier, k, rows, lay, cw == 1, w, u, v);
     }
     rgb_to_uv_row_scalar(k, rows, lay, cw, w, u, v, done);
 }
@@ -293,11 +373,22 @@ pub(super) fn rgb_to_uv_row_scalar(
 /// `dst[i]` = rounded average of `src[2i]`, `src[2i + 1]` over one or two rows
 /// (the last sample of an odd-width row averages what exists).
 pub(super) fn halve_row(rows: &[&[u8]], w: usize, dst: &mut [u8]) {
+    halve_row_at(level(), rows, w, dst);
+}
+
+/// [`halve_row`] on a given x86-64 tier (ignored on other targets).
+#[inline]
+fn halve_row_at(tier: Tier, rows: &[&[u8]], w: usize, dst: &mut [u8]) {
+    let _ = tier;
     #[allow(unused_mut)]
     let mut done = 0;
     #[cfg(target_arch = "aarch64")]
     if rows.len() <= 2 {
         done = neon::halve_row(rows, w, dst);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if rows.len() <= 2 {
+        done = x86::halve_row(tier, rows, w, dst);
     }
     halve_row_scalar(rows, w, dst, done);
 }
@@ -355,9 +446,18 @@ pub(super) fn double_row(src: &[u8], dst: &mut [u8]) {
 
 /// Split interleaved pairs: `a[i]` = `src[2i]`, `b[i]` = `src[2i + 1]`.
 pub(super) fn deinterleave_row(src: &[u8], a: &mut [u8], b: &mut [u8]) {
+    deinterleave_row_at(level(), src, a, b);
+}
+
+/// [`deinterleave_row`] on a given x86-64 tier (ignored on other targets).
+#[inline]
+fn deinterleave_row_at(tier: Tier, src: &[u8], a: &mut [u8], b: &mut [u8]) {
+    let _ = tier;
     #[cfg(target_arch = "aarch64")]
     let done = neon::deinterleave_row(src, a, b);
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = x86::deinterleave_row(tier, src, a, b);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     for ((s, x), y) in src[done * 2..].chunks_exact(2).zip(a[done..].iter_mut()).zip(b[done..].iter_mut()) {
         *x = s[0];
@@ -367,9 +467,18 @@ pub(super) fn deinterleave_row(src: &[u8], a: &mut [u8], b: &mut [u8]) {
 
 /// Interleave: `dst[2i]` = `a[i]`, `dst[2i + 1]` = `b[i]`.
 pub(super) fn interleave_row(a: &[u8], b: &[u8], dst: &mut [u8]) {
+    interleave_row_at(level(), a, b, dst);
+}
+
+/// [`interleave_row`] on a given x86-64 tier (ignored on other targets).
+#[inline]
+fn interleave_row_at(tier: Tier, a: &[u8], b: &[u8], dst: &mut [u8]) {
+    let _ = tier;
     #[cfg(target_arch = "aarch64")]
     let done = neon::interleave_row(a, b, dst);
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = x86::interleave_row(tier, a, b, dst);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     for ((d, x), y) in dst[done * 2..].chunks_exact_mut(2).zip(&a[done..]).zip(&b[done..]) {
         d[0] = *x;
@@ -379,9 +488,18 @@ pub(super) fn interleave_row(a: &[u8], b: &[u8], dst: &mut [u8]) {
 
 /// Reorder the components of packed RGB pixels (a missing source alpha is opaque).
 pub(super) fn shuffle_row(src: &[u8], sl: RgbLayout, dst: &mut [u8], dl: RgbLayout) {
+    shuffle_row_at(level(), src, sl, dst, dl);
+}
+
+/// [`shuffle_row`] on a given x86-64 tier (ignored on other targets).
+#[inline]
+fn shuffle_row_at(tier: Tier, src: &[u8], sl: RgbLayout, dst: &mut [u8], dl: RgbLayout) {
+    let _ = tier;
     #[cfg(target_arch = "aarch64")]
     let done = neon::shuffle_row(src, sl, dst, dl);
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = x86::shuffle_row(tier, src, sl, dst, dl);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     shuffle_row_scalar(src, sl, dst, dl, done);
 }
@@ -402,6 +520,10 @@ pub(super) fn shuffle_row_scalar(src: &[u8], sl: RgbLayout, dst: &mut [u8], dl: 
 }
 
 /// `dst[i]` = `lut[src[i]]`.
+///
+/// x86-64 has no byte table lookup wider than 16 entries below AVX-512 VBMI; sixteen
+/// `pshufb` selects per block are no faster than the loads of the scalar loop, so
+/// that target stays on the portable code here.
 pub(super) fn lut_row(lut: &[u8; 256], src: &[u8], dst: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     let done = neon::lut_row(lut, src, dst);
@@ -957,6 +1079,987 @@ mod neon {
     }
 }
 
+// ---------------------------------------------------------------------------------
+// x86-64: SSE2 / SSSE3 / AVX2
+// ---------------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    //! Every kernel is written once against [`Simd`], a thin view of the integer
+    //! operations that 128-bit (SSE2, SSSE3) and 256-bit (AVX2) vectors share, and
+    //! instantiated per tier. The 256-bit forms of the pack / unpack / shuffle
+    //! instructions work on each 128-bit half ("lane") separately; the kernels treat
+    //! a vector as one or two lanes throughout and restore the pixel order with
+    //! `fix2` / `fix4` or lane-wise stores where the lanes got interleaved.
+    //!
+    //! All arithmetic is exact integer arithmetic on the same values as the scalar
+    //! code (32-bit sums through `pmaddwd`), so every tier yields the same bytes.
+    use super::{Rgb2Yuv, RgbLayout, Yuv2Rgb};
+    use crate::cpu::Tier;
+    use core::arch::x86_64::*;
+
+    /// # Safety
+    /// Every method executes instructions of the tier its implementor stands for
+    /// (`X`: SSE2, `shuffle8` SSSE3; `Y`: AVX2) and must only be reached on a CPU that
+    /// has them; pointer arguments must be valid for the bytes the method documents.
+    trait Simd: Copy {
+        /// Bytes per vector.
+        const N: usize;
+        unsafe fn zero() -> Self;
+        unsafe fn splat8(v: u8) -> Self;
+        unsafe fn splat16(v: i16) -> Self;
+        unsafe fn splat32(v: i32) -> Self;
+        /// Four 16-bit words repeated over the vector.
+        unsafe fn pat16(w: [i16; 4]) -> Self;
+        /// One 16 byte constant per lane (the second is unused by 128-bit vectors).
+        unsafe fn lanes(m: [[u8; 16]; 2]) -> Self;
+        /// Load / store `N` bytes.
+        unsafe fn load(p: *const u8) -> Self;
+        unsafe fn store(self, p: *mut u8);
+        /// Load / store 16 bytes per lane at `p + o[lane]` (lane 0 first).
+        unsafe fn load_lanes(p: *const u8, o: [usize; 2]) -> Self;
+        unsafe fn store_lanes(self, p: *mut u8, o: [usize; 2]);
+        /// Load `N / 2` bytes, zero extended to 16-bit words in order.
+        unsafe fn load_half16(p: *const u8) -> Self;
+        /// Store the low 8 bytes of every lane as `N / 2` bytes, the lanes interleaved
+        /// in units of two bytes (see `rgb_to_uv`).
+        unsafe fn store_half_pairs(self, p: *mut u8);
+        unsafe fn and(self, o: Self) -> Self;
+        unsafe fn or(self, o: Self) -> Self;
+        unsafe fn add16(self, o: Self) -> Self;
+        unsafe fn sub16(self, o: Self) -> Self;
+        unsafe fn add32(self, o: Self) -> Self;
+        unsafe fn avg16(self, o: Self) -> Self;
+        unsafe fn madd(self, o: Self) -> Self;
+        unsafe fn packs32(self, o: Self) -> Self;
+        unsafe fn packus16(self, o: Self) -> Self;
+        unsafe fn unpacklo8(self, o: Self) -> Self;
+        unsafe fn unpackhi8(self, o: Self) -> Self;
+        unsafe fn unpacklo16(self, o: Self) -> Self;
+        unsafe fn unpackhi16(self, o: Self) -> Self;
+        unsafe fn unpacklo64(self, o: Self) -> Self;
+        unsafe fn unpackhi64(self, o: Self) -> Self;
+        /// Per lane: 32-bit elements 0, 2 of `self` then 0, 2 of `o` (`odd32`: 1, 3).
+        unsafe fn even32(self, o: Self) -> Self;
+        unsafe fn odd32(self, o: Self) -> Self;
+        unsafe fn srl16(self, n: i32) -> Self;
+        unsafe fn sll32(self, n: i32) -> Self;
+        unsafe fn srl32(self, n: i32) -> Self;
+        unsafe fn sra32(self, n: i32) -> Self;
+        /// Per lane: shift right by 8 bytes.
+        unsafe fn bsrl8(self) -> Self;
+        /// Per lane `pshufb`.
+        unsafe fn shuffle8(self, m: Self) -> Self;
+        /// Natural order after one in-lane pack of two vectors.
+        unsafe fn fix2(self) -> Self;
+        /// Natural order after two levels of in-lane packs of four vectors.
+        unsafe fn fix4(self) -> Self;
+    }
+
+    /// 128-bit vectors; `SSSE3` tells whether `shuffle8` may be used (the SSE2 tier
+    /// never reaches it, see `tier_ok`).
+    #[derive(Clone, Copy)]
+    struct X<const SSSE3: bool>(__m128i);
+    #[derive(Clone, Copy)]
+    struct Y(__m256i);
+
+    macro_rules! binops {
+        ($t:ident; $($m:ident = $i:ident),* $(,)?) => {
+            $(#[inline(always)]
+            unsafe fn $m(self, o: Self) -> Self {
+                $t($i(self.0, o.0))
+            })*
+        };
+    }
+
+    impl<const SSSE3: bool> Simd for X<SSSE3> {
+        const N: usize = 16;
+        #[inline(always)]
+        unsafe fn zero() -> Self {
+            X(_mm_setzero_si128())
+        }
+        #[inline(always)]
+        unsafe fn splat8(v: u8) -> Self {
+            X(_mm_set1_epi8(v as i8))
+        }
+        #[inline(always)]
+        unsafe fn splat16(v: i16) -> Self {
+            X(_mm_set1_epi16(v))
+        }
+        #[inline(always)]
+        unsafe fn splat32(v: i32) -> Self {
+            X(_mm_set1_epi32(v))
+        }
+        #[inline(always)]
+        unsafe fn pat16(w: [i16; 4]) -> Self {
+            X(_mm_set_epi16(w[3], w[2], w[1], w[0], w[3], w[2], w[1], w[0]))
+        }
+        #[inline(always)]
+        unsafe fn lanes(m: [[u8; 16]; 2]) -> Self {
+            X(_mm_loadu_si128(m[0].as_ptr().cast()))
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const u8) -> Self {
+            X(_mm_loadu_si128(p.cast()))
+        }
+        #[inline(always)]
+        unsafe fn store(self, p: *mut u8) {
+            _mm_storeu_si128(p.cast(), self.0)
+        }
+        #[inline(always)]
+        unsafe fn load_lanes(p: *const u8, o: [usize; 2]) -> Self {
+            X(_mm_loadu_si128(p.add(o[0]).cast()))
+        }
+        #[inline(always)]
+        unsafe fn store_lanes(self, p: *mut u8, o: [usize; 2]) {
+            _mm_storeu_si128(p.add(o[0]).cast(), self.0)
+        }
+        #[inline(always)]
+        unsafe fn load_half16(p: *const u8) -> Self {
+            X(_mm_unpacklo_epi8(_mm_loadl_epi64(p.cast()), _mm_setzero_si128()))
+        }
+        #[inline(always)]
+        unsafe fn store_half_pairs(self, p: *mut u8) {
+            _mm_storel_epi64(p.cast(), self.0)
+        }
+        binops!(X;
+            and = _mm_and_si128, or = _mm_or_si128, add16 = _mm_add_epi16, sub16 = _mm_sub_epi16,
+            add32 = _mm_add_epi32, avg16 = _mm_avg_epu16, madd = _mm_madd_epi16,
+            packs32 = _mm_packs_epi32, packus16 = _mm_packus_epi16,
+            unpacklo8 = _mm_unpacklo_epi8, unpackhi8 = _mm_unpackhi_epi8,
+            unpacklo16 = _mm_unpacklo_epi16, unpackhi16 = _mm_unpackhi_epi16,
+            unpacklo64 = _mm_unpacklo_epi64, unpackhi64 = _mm_unpackhi_epi64,
+        );
+        #[inline(always)]
+        unsafe fn shuffle8(self, m: Self) -> Self {
+            if SSSE3 {
+                X(_mm_shuffle_epi8(self.0, m.0))
+            } else {
+                unreachable!("pshufb on the SSE2 tier")
+            }
+        }
+        #[inline(always)]
+        unsafe fn even32(self, o: Self) -> Self {
+            X(_mm_castps_si128(_mm_shuffle_ps::<0x88>(_mm_castsi128_ps(self.0), _mm_castsi128_ps(o.0))))
+        }
+        #[inline(always)]
+        unsafe fn odd32(self, o: Self) -> Self {
+            X(_mm_castps_si128(_mm_shuffle_ps::<0xDD>(_mm_castsi128_ps(self.0), _mm_castsi128_ps(o.0))))
+        }
+        #[inline(always)]
+        unsafe fn srl16(self, n: i32) -> Self {
+            X(_mm_srl_epi16(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn sll32(self, n: i32) -> Self {
+            X(_mm_sll_epi32(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn srl32(self, n: i32) -> Self {
+            X(_mm_srl_epi32(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn sra32(self, n: i32) -> Self {
+            X(_mm_sra_epi32(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn bsrl8(self) -> Self {
+            X(_mm_srli_si128::<8>(self.0))
+        }
+        #[inline(always)]
+        unsafe fn fix2(self) -> Self {
+            self
+        }
+        #[inline(always)]
+        unsafe fn fix4(self) -> Self {
+            self
+        }
+    }
+
+    impl Simd for Y {
+        const N: usize = 32;
+        #[inline(always)]
+        unsafe fn zero() -> Self {
+            Y(_mm256_setzero_si256())
+        }
+        #[inline(always)]
+        unsafe fn splat8(v: u8) -> Self {
+            Y(_mm256_set1_epi8(v as i8))
+        }
+        #[inline(always)]
+        unsafe fn splat16(v: i16) -> Self {
+            Y(_mm256_set1_epi16(v))
+        }
+        #[inline(always)]
+        unsafe fn splat32(v: i32) -> Self {
+            Y(_mm256_set1_epi32(v))
+        }
+        #[inline(always)]
+        unsafe fn pat16(w: [i16; 4]) -> Self {
+            Y(_mm256_set_epi16(
+                w[3], w[2], w[1], w[0], w[3], w[2], w[1], w[0], w[3], w[2], w[1], w[0], w[3], w[2], w[1], w[0],
+            ))
+        }
+        #[inline(always)]
+        unsafe fn lanes(m: [[u8; 16]; 2]) -> Self {
+            Y(_mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_loadu_si128(m[0].as_ptr().cast())),
+                _mm_loadu_si128(m[1].as_ptr().cast()),
+            ))
+        }
+        #[inline(always)]
+        unsafe fn load(p: *const u8) -> Self {
+            Y(_mm256_loadu_si256(p.cast()))
+        }
+        #[inline(always)]
+        unsafe fn store(self, p: *mut u8) {
+            _mm256_storeu_si256(p.cast(), self.0)
+        }
+        #[inline(always)]
+        unsafe fn load_lanes(p: *const u8, o: [usize; 2]) -> Self {
+            Y(_mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(_mm_loadu_si128(p.add(o[0]).cast())),
+                _mm_loadu_si128(p.add(o[1]).cast()),
+            ))
+        }
+        #[inline(always)]
+        unsafe fn store_lanes(self, p: *mut u8, o: [usize; 2]) {
+            _mm_storeu_si128(p.add(o[0]).cast(), _mm256_castsi256_si128(self.0));
+            _mm_storeu_si128(p.add(o[1]).cast(), _mm256_extracti128_si256::<1>(self.0));
+        }
+        #[inline(always)]
+        unsafe fn load_half16(p: *const u8) -> Self {
+            Y(_mm256_cvtepu8_epi16(_mm_loadu_si128(p.cast())))
+        }
+        #[inline(always)]
+        unsafe fn store_half_pairs(self, p: *mut u8) {
+            let v = _mm_unpacklo_epi16(_mm256_castsi256_si128(self.0), _mm256_extracti128_si256::<1>(self.0));
+            _mm_storeu_si128(p.cast(), v)
+        }
+        binops!(Y;
+            and = _mm256_and_si256, or = _mm256_or_si256, add16 = _mm256_add_epi16, sub16 = _mm256_sub_epi16,
+            add32 = _mm256_add_epi32, avg16 = _mm256_avg_epu16, madd = _mm256_madd_epi16,
+            packs32 = _mm256_packs_epi32, packus16 = _mm256_packus_epi16,
+            unpacklo8 = _mm256_unpacklo_epi8, unpackhi8 = _mm256_unpackhi_epi8,
+            unpacklo16 = _mm256_unpacklo_epi16, unpackhi16 = _mm256_unpackhi_epi16,
+            unpacklo64 = _mm256_unpacklo_epi64, unpackhi64 = _mm256_unpackhi_epi64,
+            shuffle8 = _mm256_shuffle_epi8,
+        );
+        #[inline(always)]
+        unsafe fn even32(self, o: Self) -> Self {
+            Y(_mm256_castps_si256(_mm256_shuffle_ps::<0x88>(_mm256_castsi256_ps(self.0), _mm256_castsi256_ps(o.0))))
+        }
+        #[inline(always)]
+        unsafe fn odd32(self, o: Self) -> Self {
+            Y(_mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(_mm256_castsi256_ps(self.0), _mm256_castsi256_ps(o.0))))
+        }
+        #[inline(always)]
+        unsafe fn srl16(self, n: i32) -> Self {
+            Y(_mm256_srl_epi16(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn sll32(self, n: i32) -> Self {
+            Y(_mm256_sll_epi32(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn srl32(self, n: i32) -> Self {
+            Y(_mm256_srl_epi32(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn sra32(self, n: i32) -> Self {
+            Y(_mm256_sra_epi32(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn bsrl8(self) -> Self {
+            Y(_mm256_srli_si256::<8>(self.0))
+        }
+        #[inline(always)]
+        unsafe fn fix2(self) -> Self {
+            Y(_mm256_permute4x64_epi64::<0xD8>(self.0))
+        }
+        #[inline(always)]
+        unsafe fn fix4(self) -> Self {
+            Y(_mm256_permutevar8x32_epi32(self.0, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)))
+        }
+    }
+
+    /// Define `$name`: run the generic kernel `$kernel` on the vectors of tier `t`.
+    /// The SSE2 arm runs the 128-bit code without the SSSE3 feature, so callers must
+    /// not select it for work that reaches `shuffle8` (3 byte pixels).
+    macro_rules! tiered {
+        ($name:ident = $kernel:ident [$($c:ident : $ct:ty),*] ($($arg:ident : $ty:ty),*)) => {
+            /// # Safety
+            /// The CPU must support tier `t`; see the kernel for the pointer contract.
+            #[inline]
+            #[allow(clippy::too_many_arguments)]
+            unsafe fn $name<$(const $c: $ct),*>(t: Tier, $($arg: $ty),*) -> usize {
+                #[target_feature(enable = "avx2")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn avx2<$(const $c: $ct),*>($($arg: $ty),*) -> usize {
+                    $kernel::<Y, $($c),*>($($arg),*)
+                }
+                #[target_feature(enable = "ssse3")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn ssse3<$(const $c: $ct),*>($($arg: $ty),*) -> usize {
+                    $kernel::<X<true>, $($c),*>($($arg),*)
+                }
+                match t {
+                    Tier::Avx2 => avx2::<$($c),*>($($arg),*),
+                    Tier::Ssse3 | Tier::Sse41 => ssse3::<$($c),*>($($arg),*),
+                    Tier::Sse2 => $kernel::<X<false>, $($c),*>($($arg),*),
+                    Tier::Scalar => 0,
+                }
+            }
+        };
+    }
+
+    /// The colour components sit at distinct positions inside the pixel.
+    fn layout_ok(l: RgbLayout) -> bool {
+        (l.bpp == 3 || l.bpp == 4)
+            && l.r < l.bpp
+            && l.g < l.bpp
+            && l.b < l.bpp
+            && l.r != l.g
+            && l.g != l.b
+            && l.r != l.b
+    }
+
+    /// The tier can handle the pixel size: 3 byte pixels need `pshufb`.
+    fn tier_ok(t: Tier, bpp: usize) -> bool {
+        t >= Tier::Ssse3 || (t == Tier::Sse2 && bpp == 4)
+    }
+
+    // ---- packed pixel access ----
+
+    /// 3 byte pixels to 4 byte slots: 12 bytes at the start (`SPREAD`) or at the end
+    /// (`SPREAD_END`) of a 16 byte load.
+    const SPREAD: [u8; 16] = [0, 1, 2, 0x80, 3, 4, 5, 0x80, 6, 7, 8, 0x80, 9, 10, 11, 0x80];
+    const SPREAD_END: [u8; 16] = [4, 5, 6, 0x80, 7, 8, 9, 0x80, 10, 11, 12, 0x80, 13, 14, 15, 0x80];
+    /// The reverse: 4 byte slots to 12 bytes at the start / end of the lane.
+    const COMPACT: [u8; 16] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 0x80, 0x80, 0x80, 0x80];
+    const COMPACT_END: [u8; 16] = [0x80, 0x80, 0x80, 0x80, 0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14];
+
+    /// Vector `i` (0..4) of a block of `V::N` packed pixels at `p`, as 4 byte slots in
+    /// pixel order (the fourth byte of a 3 byte pixel's slot is zero).
+    ///
+    /// # Safety
+    /// `p` must be readable for `V::N * BPP` bytes; nothing outside is touched (the
+    /// last 16 byte load of a 3 byte block ends at the end of the block).
+    #[inline(always)]
+    unsafe fn load_px<V: Simd, const BPP: usize>(p: *const u8, i: usize) -> V {
+        if BPP == 4 {
+            return V::load_lanes(p, [i * V::N, i * V::N + 16]);
+        }
+        let per = V::N / 16;
+        let last = 4 * per - 1;
+        let lane = |l: usize| if l == last { (12 * l - 4, SPREAD_END) } else { (12 * l, SPREAD) };
+        let (a, b) = (lane(i * per), lane((i * per + 1).min(last)));
+        V::load_lanes(p, [a.0, b.0]).shuffle8(V::lanes([a.1, b.1]))
+    }
+
+    /// Interleave four byte planes of `V::N` pixels and store them as `BPP` byte pixels
+    /// (plane 3 is dropped for 3 byte pixels).
+    ///
+    /// # Safety
+    /// `p` must be writable for `V::N * BPP` bytes; nothing outside is written.
+    #[inline(always)]
+    unsafe fn store_px<V: Simd, const BPP: usize>(o: [V; 4], p: *mut u8) {
+        let (ab_lo, ab_hi) = (o[0].unpacklo8(o[1]), o[0].unpackhi8(o[1]));
+        let (cd_lo, cd_hi) = (o[2].unpacklo8(o[3]), o[2].unpackhi8(o[3]));
+        // Four pixels per lane; with two lanes, lane 1 holds the pixels 16 further on.
+        let v = [ab_lo.unpacklo16(cd_lo), ab_lo.unpackhi16(cd_lo), ab_hi.unpacklo16(cd_hi), ab_hi.unpackhi16(cd_hi)];
+        if BPP == 4 {
+            for (i, v) in v.into_iter().enumerate() {
+                v.store_lanes(p, [16 * i, 64 + 16 * i]);
+            }
+        } else {
+            // Each lane shrinks to 12 bytes. The 16 byte stores of the first three
+            // spill four zero bytes into the piece that follows, which is stored
+            // later; the last piece is merged with the tail of the third one so that
+            // its store ends exactly at the end of the block.
+            let compact = V::lanes([COMPACT; 2]);
+            let c = [v[0].shuffle8(compact), v[1].shuffle8(compact), v[2].shuffle8(compact)];
+            let tail = c[2].bsrl8().or(v[3].shuffle8(V::lanes([COMPACT_END; 2])));
+            c[0].store_lanes(p, [0, 48]);
+            c[1].store_lanes(p, [12, 60]);
+            c[2].store_lanes(p, [24, 72]);
+            tail.store_lanes(p, [32, 80]);
+        }
+    }
+
+    // ---- YUV → RGB ----
+
+    struct YuvConsts<V> {
+        yk: V,
+        bias: V,
+        kr: V,
+        kg: V,
+        kb: V,
+        bfix: V,
+    }
+
+    /// Chroma contributions to R, G and B for `V::N / 2` samples, as two halves each.
+    #[derive(Clone, Copy)]
+    struct Terms<V> {
+        r: [V; 2],
+        g: [V; 2],
+        b: [V; 2],
+    }
+
+    impl<V: Simd> YuvConsts<V> {
+        #[inline(always)]
+        unsafe fn new(k: &Yuv2Rgb) -> Self {
+            // 32-bit lanes of (U - 128, V - 128) word pairs are multiplied with
+            // (coefficient of U, coefficient of V) word pairs by `pmaddwd`.
+            let pair = |lo: i32, hi: i32| ((hi as u32 & 0xffff) << 16 | (lo as u32 & 0xffff)) as i32;
+            YuvConsts {
+                yk: V::splat32(k.yk),
+                // (y - yoff) * yk + 8192 = y * yk + bias
+                bias: V::splat32(8192 - k.yoff * k.yk),
+                kr: V::splat32(pair(0, k.rv)),
+                kg: V::splat32(pair(-k.gu, -k.gv)),
+                // bu may exceed i16: as a signed word it is bu - 65536, which `bfix`
+                // makes up for by adding d << 16
+                kb: V::splat32(pair(k.bu, 0)),
+                bfix: V::splat32(if k.bu >= 32768 { -1 } else { 0 }),
+            }
+        }
+
+        /// `(y - yoff) * yk + 8192` for `V::N / 2` luma samples held in 16-bit lanes.
+        #[inline(always)]
+        unsafe fn luma(&self, y: V) -> [V; 2] {
+            let z = V::zero();
+            [y.unpacklo16(z).madd(self.yk).add32(self.bias), y.unpackhi16(z).madd(self.yk).add32(self.bias)]
+        }
+
+        #[inline(always)]
+        unsafe fn blue(&self, de: V) -> V {
+            de.madd(self.kb).add32(de.sll32(16).and(self.bfix))
+        }
+
+        /// Chroma terms of `V::N / 2` samples; `d` = U - 128, `e` = V - 128 (16-bit lanes).
+        #[inline(always)]
+        unsafe fn chroma(&self, d: V, e: V) -> Terms<V> {
+            let de = [d.unpacklo16(e), d.unpackhi16(e)];
+            Terms {
+                r: [de[0].madd(self.kr), de[1].madd(self.kr)],
+                g: [de[0].madd(self.kg), de[1].madd(self.kg)],
+                b: [self.blue(de[0]), self.blue(de[1])],
+            }
+        }
+    }
+
+    /// `clip8((luma + term) >> 14)` for the even and the odd pixels, re-interleaved.
+    #[inline(always)]
+    unsafe fn finish<V: Simd>(ce: [V; 2], co: [V; 2], te: [V; 2], to: [V; 2]) -> V {
+        let e = ce[0].add32(te[0]).sra32(14).packs32(ce[1].add32(te[1]).sra32(14));
+        let o = co[0].add32(to[0]).sra32(14).packs32(co[1].add32(to[1]).sra32(14));
+        // per lane: the even pixels in the low 8 bytes, the odd ones in the high 8
+        let eo = e.packus16(o);
+        eo.unpacklo8(eo.unpackhi64(eo))
+    }
+
+    /// `ROWS` rows (1, or 2 sharing one chroma row) of `y[0].len()` pixels.
+    ///
+    /// # Safety
+    /// With `w = y[0].len()`: every `y` row holds `w` samples, `u` and `v` hold `w`
+    /// (`HSUB`: `ceil(w / 2)`) samples, every `dst` pointer is writable for `w * BPP`
+    /// bytes, `lay` passes `layout_ok` and has `BPP` bytes per pixel.
+    #[inline(always)]
+    unsafe fn yuv_to_rgb<V: Simd, const HSUB: bool, const BPP: usize, const ROWS: usize>(
+        k: &Yuv2Rgb,
+        y: [&[u8]; ROWS],
+        u: &[u8],
+        v: &[u8],
+        dst: [*mut u8; ROWS],
+        lay: RgbLayout,
+    ) -> usize {
+        let w = y[0].len();
+        let c = YuvConsts::<V>::new(k);
+        let low_byte = V::splat16(0x00ff);
+        let mid = V::splat16(128);
+        let mut x = 0;
+        // Each iteration reads V::N luma samples at x from every row and V::N / 2
+        // (HSUB) or V::N chroma samples at x / 2 or x, and writes V::N pixels at x.
+        while x + V::N <= w {
+            let (te, to);
+            if HSUB {
+                let d = V::load_half16(u.as_ptr().add(x / 2)).sub16(mid);
+                let e = V::load_half16(v.as_ptr().add(x / 2)).sub16(mid);
+                te = c.chroma(d, e);
+                to = te;
+            } else {
+                let uu = V::load(u.as_ptr().add(x));
+                let vv = V::load(v.as_ptr().add(x));
+                te = c.chroma(uu.and(low_byte).sub16(mid), vv.and(low_byte).sub16(mid));
+                to = c.chroma(uu.srl16(8).sub16(mid), vv.srl16(8).sub16(mid));
+            }
+            for r in 0..ROWS {
+                // even pixels in the low bytes of the 16-bit lanes, odd pixels in the high bytes
+                let yy = V::load(y[r].as_ptr().add(x));
+                let ce = c.luma(yy.and(low_byte));
+                let co = c.luma(yy.srl16(8));
+                let mut out = [V::splat8(255); 4];
+                out[lay.r] = finish(ce, co, te.r, to.r);
+                out[lay.g] = finish(ce, co, te.g, to.g);
+                out[lay.b] = finish(ce, co, te.b, to.b);
+                store_px::<V, BPP>(out, dst[r].add(x * BPP));
+            }
+            x += V::N;
+        }
+        x
+    }
+
+    tiered!(yuv_rows = yuv_to_rgb [HSUB: bool, BPP: usize, ROWS: usize]
+        (k: &Yuv2Rgb, y: [&[u8]; ROWS], u: &[u8], v: &[u8], dst: [*mut u8; ROWS], lay: RgbLayout));
+
+    fn yuv_layout_ok(t: Tier, lay: RgbLayout) -> bool {
+        layout_ok(lay)
+            && tier_ok(t, lay.bpp)
+            && lay.a == if lay.bpp == 4 { Some(6 - lay.r - lay.g - lay.b) } else { None }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn yuv_to_rgb_row(
+        t: Tier,
+        k: &Yuv2Rgb,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        hsub: bool,
+        dst: &mut [u8],
+        lay: RgbLayout,
+    ) -> usize {
+        if !yuv_layout_ok(t, lay) {
+            return 0;
+        }
+        let w = y.len();
+        let cwidth = if hsub { w.div_ceil(2) } else { w };
+        assert!(dst.len() >= w * lay.bpp && u.len() >= cwidth && v.len() >= cwidth);
+        let d = [dst.as_mut_ptr()];
+        // SAFETY: the lengths the kernel relies on are asserted above, the layout was
+        // checked, and `t` comes from `cpu::tier` / `cpu::available`.
+        unsafe {
+            match (hsub, lay.bpp) {
+                (true, 3) => yuv_rows::<true, 3, 1>(t, k, [y], u, v, d, lay),
+                (true, _) => yuv_rows::<true, 4, 1>(t, k, [y], u, v, d, lay),
+                (false, 3) => yuv_rows::<false, 3, 1>(t, k, [y], u, v, d, lay),
+                (false, _) => yuv_rows::<false, 4, 1>(t, k, [y], u, v, d, lay),
+            }
+        }
+    }
+
+    pub(super) fn yuv_to_rgb_row_pair(
+        t: Tier,
+        k: &Yuv2Rgb,
+        y: [&[u8]; 2],
+        u: &[u8],
+        v: &[u8],
+        dst: [&mut [u8]; 2],
+        lay: RgbLayout,
+    ) -> usize {
+        if !yuv_layout_ok(t, lay) {
+            return 0;
+        }
+        let w = y[0].len();
+        let cwidth = w.div_ceil(2);
+        assert!(y[1].len() == w && dst[0].len() >= w * lay.bpp && dst[1].len() >= w * lay.bpp);
+        assert!(u.len() >= cwidth && v.len() >= cwidth);
+        let [d0, d1] = dst;
+        let d = [d0.as_mut_ptr(), d1.as_mut_ptr()];
+        // SAFETY: as in `yuv_to_rgb_row`; the two destination rows are distinct slices.
+        unsafe {
+            if lay.bpp == 3 {
+                yuv_rows::<true, 3, 2>(t, k, y, u, v, d, lay)
+            } else {
+                yuv_rows::<true, 4, 2>(t, k, y, u, v, d, lay)
+            }
+        }
+    }
+
+    // ---- RGB → YUV ----
+
+    /// The coefficients of R, G and B at their slots of a pixel (0 elsewhere).
+    #[inline(always)]
+    unsafe fn by_slot<V: Simd>(lay: RgbLayout, r: i32, g: i32, b: i32) -> V {
+        let mut w = [0i16; 4];
+        w[lay.r] = r as i16;
+        w[lay.g] = g as i16;
+        w[lay.b] = b as i16;
+        V::pat16(w)
+    }
+
+    /// The sum of every two neighbouring 32-bit elements of `a` then of `b`, per lane.
+    #[inline(always)]
+    unsafe fn pair_sums<V: Simd>(a: V, b: V) -> V {
+        a.even32(b).add32(a.odd32(b))
+    }
+
+    /// The rounded luma sums of quarter `i` of the block at `p`, one per 32-bit lane.
+    /// (The helpers of the kernels are functions, not closures: a closure would not be
+    /// inlined before the instructions it calls and would keep them as calls.)
+    #[inline(always)]
+    unsafe fn y_quarter<V: Simd, const SHIFT: i32, const BPP: usize>(p: *const u8, i: usize, kv: V, fix: V) -> V {
+        let zero = V::zero();
+        let px = load_px::<V, BPP>(p, i);
+        let (lo, hi) = (px.unpacklo8(zero), px.unpackhi8(zero));
+        let (mut ml, mut mh) = (lo.madd(kv), hi.madd(kv));
+        if SHIFT == 16 {
+            ml = ml.add32(lo.madd(fix).sll32(16));
+            mh = mh.add32(hi.madd(fix).sll32(16));
+        }
+        pair_sums(ml, mh).add32(V::splat32(1 << (SHIFT - 1))).srl32(SHIFT)
+    }
+
+    /// # Safety
+    /// `src` must hold `dst.len() * BPP` bytes; `lay` passes `layout_ok` with `BPP`
+    /// bytes per pixel; `k.simd` is set and `SHIFT == k.yshift`.
+    #[inline(always)]
+    unsafe fn rgb_to_y<V: Simd, const SHIFT: i32, const BPP: usize>(
+        k: &Rgb2Yuv,
+        src: &[u8],
+        dst: &mut [u8],
+        lay: RgbLayout,
+    ) -> usize {
+        let w = dst.len();
+        // `pmaddwd` multiplies signed words. A 16-bit coefficient of 32768 or more
+        // reads as itself minus 65536; `fix` adds the missing `sample << 16`.
+        let kv = by_slot::<V>(lay, k.yr, k.yg, k.yb);
+        let wrapped = |c: i32| (c >= 32768) as i32;
+        let fix = by_slot::<V>(lay, wrapped(k.yr), wrapped(k.yg), wrapped(k.yb));
+        let off = V::splat16(k.yoff as i16);
+        let mut x = 0;
+        // Each iteration reads src[x * BPP..(x + V::N) * BPP] and writes dst[x..x + V::N].
+        while x + V::N <= w {
+            let p = src.as_ptr().add(x * BPP);
+            let q0 = y_quarter::<V, SHIFT, BPP>(p, 0, kv, fix);
+            let q1 = y_quarter::<V, SHIFT, BPP>(p, 1, kv, fix);
+            let q2 = y_quarter::<V, SHIFT, BPP>(p, 2, kv, fix);
+            let q3 = y_quarter::<V, SHIFT, BPP>(p, 3, kv, fix);
+            let (lo, hi) = (q0.packs32(q1).add16(off), q2.packs32(q3).add16(off));
+            lo.packus16(hi).fix4().store(dst.as_mut_ptr().add(x));
+            x += V::N;
+        }
+        x
+    }
+
+    tiered!(y_row = rgb_to_y [SHIFT: i32, BPP: usize] (k: &Rgb2Yuv, src: &[u8], dst: &mut [u8], lay: RgbLayout));
+
+    pub(super) fn rgb_to_y_row(t: Tier, k: &Rgb2Yuv, src: &[u8], lay: RgbLayout, dst: &mut [u8]) -> usize {
+        if !layout_ok(lay) || !tier_ok(t, lay.bpp) {
+            return 0;
+        }
+        assert!(src.len() >= dst.len() * lay.bpp);
+        // SAFETY: the length is asserted above, the layout was checked, the caller
+        // checked `k.simd`, and `t` comes from `cpu::tier` / `cpu::available`.
+        unsafe {
+            match (k.yshift, lay.bpp) {
+                (16, 3) => y_row::<16, 3>(t, k, src, dst, lay),
+                (16, _) => y_row::<16, 4>(t, k, src, dst, lay),
+                (15, 3) => y_row::<15, 3>(t, k, src, dst, lay),
+                (15, _) => y_row::<15, 4>(t, k, src, dst, lay),
+                _ => 0,
+            }
+        }
+    }
+
+    /// The component sums of quarter `i` of the block at `p0` (plus the one at `p1`)
+    /// as 16-bit words, four per pixel: the first and the second half of every lane.
+    #[inline(always)]
+    unsafe fn uv_words<V: Simd, const BPP: usize>(p0: *const u8, p1: Option<*const u8>, i: usize) -> (V, V) {
+        let zero = V::zero();
+        let px = load_px::<V, BPP>(p0, i);
+        let (mut lo, mut hi) = (px.unpacklo8(zero), px.unpackhi8(zero));
+        if let Some(p1) = p1 {
+            let px = load_px::<V, BPP>(p1, i);
+            lo = lo.add16(px.unpacklo8(zero));
+            hi = hi.add16(px.unpackhi8(zero));
+        }
+        (lo, hi)
+    }
+
+    /// Round the dot products of blocks of `2^log` pixels and divide by the block size.
+    #[inline(always)]
+    unsafe fn uv_scale<V: Simd>(d: V, log: i32) -> V {
+        d.add32(V::splat32(1 << (14 + log))).sra32(15 + log)
+    }
+
+    /// One chroma plane of horizontally halved blocks: `V::N / 2` samples in the low
+    /// 8 bytes of the lanes, ordered as `store_half_pairs` expects. `w` holds the
+    /// words of the four quarters.
+    #[inline(always)]
+    unsafe fn uv_halved<V: Simd>(w: &[(V, V); 4], c: V, log: i32) -> V {
+        // Two blocks per lane and quarter, each as the two halves of its dot product.
+        let h = [
+            w[0].0.unpacklo64(w[0].1).add16(w[0].0.unpackhi64(w[0].1)).madd(c),
+            w[1].0.unpacklo64(w[1].1).add16(w[1].0.unpackhi64(w[1].1)).madd(c),
+            w[2].0.unpacklo64(w[2].1).add16(w[2].0.unpackhi64(w[2].1)).madd(c),
+            w[3].0.unpacklo64(w[3].1).add16(w[3].0.unpackhi64(w[3].1)).madd(c),
+        ];
+        let a = uv_scale(pair_sums(h[0], h[1]), log);
+        let b = uv_scale(pair_sums(h[2], h[3]), log);
+        let s = a.packs32(b).add16(V::splat16(128));
+        s.packus16(s)
+    }
+
+    /// One chroma plane at full horizontal resolution: `V::N` samples in order.
+    #[inline(always)]
+    unsafe fn uv_full<V: Simd>(w: &[(V, V); 4], c: V, log: i32) -> V {
+        let mid = V::splat16(128);
+        let q0 = uv_scale(pair_sums(w[0].0.madd(c), w[0].1.madd(c)), log);
+        let q1 = uv_scale(pair_sums(w[1].0.madd(c), w[1].1.madd(c)), log);
+        let q2 = uv_scale(pair_sums(w[2].0.madd(c), w[2].1.madd(c)), log);
+        let q3 = uv_scale(pair_sums(w[3].0.madd(c), w[3].1.madd(c)), log);
+        q0.packs32(q1).add16(mid).packus16(q2.packs32(q3).add16(mid)).fix4()
+    }
+
+    /// # Safety
+    /// `row0` (and `row1`) must hold `w * BPP` bytes, `u` and `v` `w` (`HSUB`:
+    /// `ceil(w / 2)`) samples; `lay` passes `layout_ok` with `BPP` bytes per pixel.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn rgb_to_uv<V: Simd, const HSUB: bool, const BPP: usize>(
+        k: &Rgb2Yuv,
+        row0: &[u8],
+        row1: Option<&[u8]>,
+        w: usize,
+        u: &mut [u8],
+        v: &mut [u8],
+        lay: RgbLayout,
+    ) -> usize {
+        let ku = by_slot::<V>(lay, k.ur, k.ug, k.ub);
+        let kv = by_slot::<V>(lay, k.vr, k.vg, k.vb);
+        let log = HSUB as i32 + row1.is_some() as i32;
+        let mut x = 0;
+        // Each iteration reads V::N pixels at x from row0 (and row1) and writes
+        // V::N / 2 (HSUB) or V::N samples at x / 2 or x to u and v.
+        while x + V::N <= w {
+            let p0 = row0.as_ptr().add(x * BPP);
+            let p1 = row1.map(|r| r[x * BPP..].as_ptr());
+            let words = [
+                uv_words::<V, BPP>(p0, p1, 0),
+                uv_words::<V, BPP>(p0, p1, 1),
+                uv_words::<V, BPP>(p0, p1, 2),
+                uv_words::<V, BPP>(p0, p1, 3),
+            ];
+            if HSUB {
+                uv_halved(&words, ku, log).store_half_pairs(u.as_mut_ptr().add(x / 2));
+                uv_halved(&words, kv, log).store_half_pairs(v.as_mut_ptr().add(x / 2));
+            } else {
+                uv_full(&words, ku, log).store(u.as_mut_ptr().add(x));
+                uv_full(&words, kv, log).store(v.as_mut_ptr().add(x));
+            }
+            x += V::N;
+        }
+        if HSUB {
+            x / 2
+        } else {
+            x
+        }
+    }
+
+    tiered!(uv_row = rgb_to_uv [HSUB: bool, BPP: usize]
+        (k: &Rgb2Yuv, row0: &[u8], row1: Option<&[u8]>, w: usize, u: &mut [u8], v: &mut [u8], lay: RgbLayout));
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rgb_to_uv_row(
+        t: Tier,
+        k: &Rgb2Yuv,
+        rows: &[&[u8]],
+        lay: RgbLayout,
+        hsub: bool,
+        w: usize,
+        u: &mut [u8],
+        v: &mut [u8],
+    ) -> usize {
+        let (row0, row1) = match rows {
+            [a] => (*a, None),
+            [a, b] => (*a, Some(*b)),
+            _ => return 0,
+        };
+        if !layout_ok(lay) || !tier_ok(t, lay.bpp) {
+            return 0;
+        }
+        let cwidth = if hsub { w.div_ceil(2) } else { w };
+        assert!(row0.len() >= w * lay.bpp && row1.is_none_or(|r| r.len() >= w * lay.bpp));
+        assert!(u.len() >= cwidth && v.len() >= cwidth);
+        // SAFETY: the lengths are asserted above, the layout was checked, the caller
+        // checked `k.simd`, and `t` comes from `cpu::tier` / `cpu::available`.
+        unsafe {
+            match (hsub, lay.bpp) {
+                (true, 3) => uv_row::<true, 3>(t, k, row0, row1, w, u, v, lay),
+                (true, _) => uv_row::<true, 4>(t, k, row0, row1, w, u, v, lay),
+                (false, 3) => uv_row::<false, 3>(t, k, row0, row1, w, u, v, lay),
+                (false, _) => uv_row::<false, 4>(t, k, row0, row1, w, u, v, lay),
+            }
+        }
+    }
+
+    // ---- plane helpers ----
+
+    /// The rounded means of the `V::N / 2` pairs at `a` (2 x 2 blocks with `b`), as words.
+    #[inline(always)]
+    unsafe fn halve_part<V: Simd>(a: *const u8, b: Option<*const u8>) -> V {
+        let low_byte = V::splat16(0x00ff);
+        let s = V::load(a);
+        let (even, odd) = (s.and(low_byte), s.srl16(8));
+        match b {
+            Some(b) => {
+                let t = V::load(b);
+                even.add16(odd).add16(t.and(low_byte)).add16(t.srl16(8)).add16(V::splat16(2)).srl16(2)
+            }
+            None => even.avg16(odd),
+        }
+    }
+
+    /// # Safety
+    /// `a` (and `b`) must hold `w` bytes and `dst` `w / 2`.
+    #[inline(always)]
+    unsafe fn halve<V: Simd>(a: &[u8], b: Option<&[u8]>, w: usize, dst: &mut [u8]) -> usize {
+        let mut x = 0;
+        // Each iteration reads 2 * V::N bytes at x and writes V::N bytes at x / 2.
+        while x + 2 * V::N <= w {
+            let pa = a.as_ptr().add(x);
+            let lo = halve_part::<V>(pa, b.map(|b| b[x..].as_ptr()));
+            let hi = halve_part::<V>(pa.add(V::N), b.map(|b| b[x + V::N..].as_ptr()));
+            lo.packus16(hi).fix2().store(dst.as_mut_ptr().add(x / 2));
+            x += 2 * V::N;
+        }
+        x / 2
+    }
+
+    tiered!(halve_t = halve [] (a: &[u8], b: Option<&[u8]>, w: usize, dst: &mut [u8]));
+
+    pub(super) fn halve_row(t: Tier, rows: &[&[u8]], w: usize, dst: &mut [u8]) -> usize {
+        let (a, b) = match rows {
+            [a] => (*a, None),
+            [a, b] => (*a, Some(*b)),
+            _ => return 0,
+        };
+        assert!(a.len() >= w && b.is_none_or(|r| r.len() >= w) && dst.len() >= w / 2);
+        // SAFETY: the lengths are asserted above; `t` comes from `cpu::tier` /
+        // `cpu::available`; no 3 byte pixels are involved.
+        unsafe { halve_t(t, a, b, w, dst) }
+    }
+
+    /// # Safety
+    /// None beyond the tier: all accesses are bounded by the slice lengths.
+    #[inline(always)]
+    unsafe fn deinterleave<V: Simd>(src: &[u8], a: &mut [u8], b: &mut [u8]) -> usize {
+        let n = a.len().min(b.len()).min(src.len() / 2);
+        let low_byte = V::splat16(0x00ff);
+        let mut x = 0;
+        // Reads src[2x..2x + 2 * V::N], writes a[x..x + V::N] and b[x..x + V::N].
+        while x + V::N <= n {
+            let s0 = V::load(src.as_ptr().add(2 * x));
+            let s1 = V::load(src.as_ptr().add(2 * x + V::N));
+            s0.and(low_byte).packus16(s1.and(low_byte)).fix2().store(a.as_mut_ptr().add(x));
+            s0.srl16(8).packus16(s1.srl16(8)).fix2().store(b.as_mut_ptr().add(x));
+            x += V::N;
+        }
+        x
+    }
+
+    tiered!(deinterleave_t = deinterleave [] (src: &[u8], a: &mut [u8], b: &mut [u8]));
+
+    pub(super) fn deinterleave_row(t: Tier, src: &[u8], a: &mut [u8], b: &mut [u8]) -> usize {
+        // SAFETY: `t` comes from `cpu::tier` / `cpu::available`; no 3 byte pixels.
+        unsafe { deinterleave_t(t, src, a, b) }
+    }
+
+    /// # Safety
+    /// None beyond the tier: all accesses are bounded by the slice lengths.
+    #[inline(always)]
+    unsafe fn interleave<V: Simd>(a: &[u8], b: &[u8], dst: &mut [u8]) -> usize {
+        let n = a.len().min(b.len()).min(dst.len() / 2);
+        let mut x = 0;
+        // Reads a[x..x + V::N] and b[x..x + V::N], writes dst[2x..2x + 2 * V::N].
+        while x + V::N <= n {
+            let (va, vb) = (V::load(a.as_ptr().add(x)), V::load(b.as_ptr().add(x)));
+            let q = dst.as_mut_ptr().add(2 * x);
+            va.unpacklo8(vb).store_lanes(q, [0, 32]);
+            va.unpackhi8(vb).store_lanes(q, [16, 48]);
+            x += V::N;
+        }
+        x
+    }
+
+    tiered!(interleave_t = interleave [] (a: &[u8], b: &[u8], dst: &mut [u8]));
+
+    pub(super) fn interleave_row(t: Tier, a: &[u8], b: &[u8], dst: &mut [u8]) -> usize {
+        // SAFETY: `t` comes from `cpu::tier` / `cpu::available`; no 3 byte pixels.
+        unsafe { interleave_t(t, a, b, dst) }
+    }
+
+    /// Reorder pixels with one `pshufb` per lane. A lane takes four pixels (five when
+    /// both sides have 3 byte pixels); bytes of a 16 byte store that lie past them are
+    /// rewritten by the next step or by the caller's scalar tail, and no store reaches
+    /// past the last pixel both rows have.
+    ///
+    /// # Safety
+    /// SSSE3 or AVX2 as `V` requires; both layouts pass `layout_ok` and any alpha
+    /// position is inside its pixel.
+    #[inline(always)]
+    unsafe fn shuffle<V: Simd>(src: &[u8], sl: RgbLayout, dst: &mut [u8], dl: RgbLayout) -> usize {
+        let per_lane = if sl.bpp == 3 && dl.bpp == 3 { 5 } else { 4 };
+        let (mut mask, mut fill) = ([0x80u8; 16], [0u8; 16]);
+        for j in 0..per_lane {
+            let (s, d) = (j * sl.bpp, j * dl.bpp);
+            mask[d + dl.r] = (s + sl.r) as u8;
+            mask[d + dl.g] = (s + sl.g) as u8;
+            mask[d + dl.b] = (s + sl.b) as u8;
+            if let Some(a) = dl.a {
+                match sl.a {
+                    Some(i) => mask[d + a] = (s + i) as u8,
+                    None => {
+                        mask[d + a] = 0x80;
+                        fill[d + a] = 255;
+                    }
+                }
+            }
+        }
+        let (mask, fill) = (V::lanes([mask; 2]), V::lanes([fill; 2]));
+        let w = (src.len() / sl.bpp).min(dst.len() / dl.bpp);
+        let (s_end, d_end) = (src.len(), w * dl.bpp);
+        let lanes = V::N / 16;
+        let (s_lane, d_lane) = (per_lane * sl.bpp, per_lane * dl.bpp);
+        let step = per_lane * lanes;
+        let mut x = 0;
+        // The last lane's 16 byte load and store start `(lanes - 1) * lane size` in.
+        while x * sl.bpp + (lanes - 1) * s_lane + 16 <= s_end && x * dl.bpp + (lanes - 1) * d_lane + 16 <= d_end {
+            let v = V::load_lanes(src.as_ptr().add(x * sl.bpp), [0, s_lane]);
+            v.shuffle8(mask).or(fill).store_lanes(dst.as_mut_ptr().add(x * dl.bpp), [0, d_lane]);
+            x += step;
+        }
+        x
+    }
+
+    pub(super) fn shuffle_row(t: Tier, src: &[u8], sl: RgbLayout, dst: &mut [u8], dl: RgbLayout) -> usize {
+        #[target_feature(enable = "avx2")]
+        unsafe fn avx2(src: &[u8], sl: RgbLayout, dst: &mut [u8], dl: RgbLayout) -> usize {
+            shuffle::<Y>(src, sl, dst, dl)
+        }
+        #[target_feature(enable = "ssse3")]
+        unsafe fn ssse3(src: &[u8], sl: RgbLayout, dst: &mut [u8], dl: RgbLayout) -> usize {
+            shuffle::<X<true>>(src, sl, dst, dl)
+        }
+        // The scalar code leaves the fourth byte of a pixel without alpha untouched.
+        let alpha_ok = |l: RgbLayout| l.a.is_none_or(|a| a < l.bpp);
+        if !layout_ok(sl) || !layout_ok(dl) || !alpha_ok(sl) || !alpha_ok(dl) || (dl.bpp == 4 && dl.a.is_none()) {
+            return 0;
+        }
+        // SAFETY: the layouts were checked and `t` comes from `cpu::tier` /
+        // `cpu::available`, so the instructions of the selected arm exist.
+        unsafe {
+            match t {
+                Tier::Avx2 => avx2(src, sl, dst, dl),
+                Tier::Ssse3 | Tier::Sse41 => ssse3(src, sl, dst, dl),
+                Tier::Sse2 | Tier::Scalar => 0,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -995,7 +2098,23 @@ mod tests {
         RgbLayout { r: 1, g: 2, b: 3, a: Some(0), bpp: 4 },
         RgbLayout { r: 3, g: 2, b: 1, a: Some(0), bpp: 4 },
     ];
-    const WIDTHS: [usize; 16] = [1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 100, 129, 257];
+    const WIDTHS: [usize; 18] = [1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 100, 129, 257];
+
+    /// The x86-64 tiers this CPU can run, each compared with the scalar code below
+    /// (so the SSE2 and SSSE3 kernels are tested on an AVX2 machine as well). Other
+    /// targets have one fixed vector path, which ignores the tier.
+    fn tiers() -> Vec<Tier> {
+        if cfg!(target_arch = "x86_64") {
+            crate::cpu::available().collect()
+        } else {
+            vec![Tier::Scalar]
+        }
+    }
+
+    #[test]
+    fn default_tier_is_the_best_available() {
+        assert!(tiers().contains(&level()));
+    }
 
     fn colors() -> Vec<ColorInfo> {
         let mut v = Vec::new();
@@ -1037,6 +2156,11 @@ mod tests {
                         yuv_to_rgb_row(&k, &y, &u, &v, cw, &mut fast, lay);
                         yuv_to_rgb_row_scalar(&k, &y, &u, &v, cw, &mut slow, lay, 0);
                         assert_eq!(fast, slow, "{color:?} {lay:?} w={w} cw={cw}");
+                        for t in tiers() {
+                            fast.fill(7);
+                            yuv_to_rgb_row_at(t, &k, &y, &u, &v, cw, &mut fast, lay);
+                            assert_eq!(fast, slow, "{t:?} {color:?} {lay:?} w={w} cw={cw}");
+                        }
                     }
                 }
             }
@@ -1057,7 +2181,13 @@ mod tests {
                     yuv_to_rgb_row_pair(&k, [&y0, &y1], &u, &v, [&mut f0, &mut f1], lay);
                     yuv_to_rgb_row_scalar(&k, &y0, &u, &v, 1, &mut s0, lay, 0);
                     yuv_to_rgb_row_scalar(&k, &y1, &u, &v, 1, &mut s1, lay, 0);
-                    assert_eq!((f0, f1), (s0, s1), "{color:?} {lay:?} w={w}");
+                    assert_eq!((&f0, &f1), (&s0, &s1), "{color:?} {lay:?} w={w}");
+                    for t in tiers() {
+                        f0.fill(7);
+                        f1.fill(7);
+                        yuv_to_rgb_row_pair_at(t, &k, [&y0, &y1], &u, &v, [&mut f0, &mut f1], lay);
+                        assert_eq!((&f0, &f1), (&s0, &s1), "{t:?} {color:?} {lay:?} w={w}");
+                    }
                 }
             }
         }
@@ -1077,6 +2207,11 @@ mod tests {
                         rgb_to_y_row(k, &rows[0], lay, &mut fast);
                         rgb_to_y_row_scalar(k, &rows[0], lay, &mut slow, 0);
                         assert_eq!(fast, slow, "luma {color:?} {lay:?} w={w} shift={}", k.yshift);
+                        for t in tiers() {
+                            fast.fill(7);
+                            rgb_to_y_row_at(t, k, &rows[0], lay, &mut fast);
+                            assert_eq!(fast, slow, "luma {t:?} {color:?} {lay:?} w={w} shift={}", k.yshift);
+                        }
                     }
                     for cw in 0..=2usize {
                         for nrows in 1..=4usize {
@@ -1086,7 +2221,17 @@ mod tests {
                             let (mut su, mut sv) = (vec![9u8; cwidth], vec![9u8; cwidth]);
                             rgb_to_uv_row(&k, &refs, lay, cw, w, &mut fu, &mut fv);
                             rgb_to_uv_row_scalar(&k, &refs, lay, cw, w, &mut su, &mut sv, 0);
-                            assert_eq!((fu, fv), (su, sv), "chroma {color:?} {lay:?} w={w} cw={cw} rows={nrows}");
+                            assert_eq!((&fu, &fv), (&su, &sv), "chroma {color:?} {lay:?} w={w} cw={cw} rows={nrows}");
+                            for t in tiers() {
+                                fu.fill(7);
+                                fv.fill(7);
+                                rgb_to_uv_row_at(t, &k, &refs, lay, cw, w, &mut fu, &mut fv);
+                                assert_eq!(
+                                    (&fu, &fv),
+                                    (&su, &sv),
+                                    "chroma {t:?} {color:?} {lay:?} w={w} cw={cw} rows={nrows}"
+                                );
+                            }
                         }
                     }
                 }
@@ -1121,6 +2266,102 @@ mod tests {
                     shuffle_row(&src, sl, &mut fast, dl);
                     shuffle_row_scalar(&src, sl, &mut slow, dl, 0);
                     assert_eq!(fast, slow, "{sl:?} -> {dl:?} w={w}");
+                    for t in tiers() {
+                        fast.fill(7);
+                        shuffle_row_at(t, &src, sl, &mut fast, dl);
+                        assert_eq!(fast, slow, "{t:?} {sl:?} -> {dl:?} w={w}");
+                        // A destination with room for more pixels than the source has
+                        // (and the reverse): nothing past the common width is written.
+                        let extra = 3;
+                        let mut long = vec![7u8; (w + extra) * dl.bpp];
+                        shuffle_row_at(t, &src, sl, &mut long, dl);
+                        assert_eq!(long[..w * dl.bpp], slow[..], "{t:?} {sl:?} -> {dl:?} w={w} long dst");
+                        assert!(long[w * dl.bpp..].iter().all(|v| *v == 7), "{t:?} {sl:?} -> {dl:?} w={w} overrun");
+                        if w > extra {
+                            let mut short = vec![7u8; (w - extra) * dl.bpp];
+                            shuffle_row_at(t, &src, sl, &mut short, dl);
+                            assert_eq!(
+                                short[..],
+                                slow[..(w - extra) * dl.bpp],
+                                "{t:?} {sl:?} -> {dl:?} w={w} short dst"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The tiers really run vector code (a kernel that silently declined everything
+    /// would pass every comparison with the scalar code).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_tiers_engage() {
+        let color = ColorInfo::UNSPECIFIED;
+        let (ky, kr) = (Yuv2Rgb::new(&color), Rgb2Yuv::new(&color));
+        let w = 64;
+        let src = vec![99u8; w * 4];
+        for t in tiers() {
+            for lay in LAYOUTS {
+                let want = match t {
+                    Tier::Scalar => 0,
+                    Tier::Sse2 if lay.bpp == 3 => 0,
+                    _ => w,
+                };
+                let mut dst = vec![0u8; w * 4];
+                let (mut u, mut v) = (vec![0u8; w], vec![0u8; w]);
+                assert_eq!(x86::yuv_to_rgb_row(t, &ky, &src[..w], &src[..w], &src[..w], false, &mut dst, lay), want);
+                assert_eq!(x86::yuv_to_rgb_row(t, &ky, &src[..w], &src[..w], &src[..w], true, &mut dst, lay), want);
+                let mut pair = vec![0u8; 2 * w * lay.bpp];
+                let (d0, d1) = pair.split_at_mut(w * lay.bpp);
+                let y = [&src[..w], &src[..w]];
+                assert_eq!(x86::yuv_to_rgb_row_pair(t, &ky, y, &src[..w], &src[..w], [d0, d1], lay), want);
+                assert_eq!(x86::rgb_to_y_row(t, &kr, &src, lay, &mut u), want, "{t:?} {lay:?}");
+                assert_eq!(x86::rgb_to_uv_row(t, &kr, &[&src], lay, false, w, &mut u, &mut v), want);
+                assert_eq!(x86::rgb_to_uv_row(t, &kr, &[&src, &src], lay, true, w, &mut u, &mut v), want / 2);
+                let moved = x86::shuffle_row(t, &src[..w * lay.bpp], lay, &mut dst[..w * 4], LAYOUTS[2]);
+                assert_eq!(moved >= w - 16, t >= Tier::Ssse3, "{t:?} {lay:?}");
+            }
+            let plain = if t == Tier::Scalar { 0 } else { w };
+            let (mut a, mut b) = (vec![0u8; w], vec![0u8; w]);
+            assert_eq!(x86::halve_row(t, &[&src[..2 * w]], 2 * w, &mut a), plain);
+            assert_eq!(x86::deinterleave_row(t, &src[..2 * w], &mut a, &mut b), plain);
+            let mut dst = vec![0u8; 2 * w];
+            assert_eq!(x86::interleave_row(t, &a, &b, &mut dst), plain);
+        }
+    }
+
+    /// Rows of every combination of the values where the clips and the rounding of
+    /// the conversions sit, on every tier.
+    #[test]
+    fn extreme_samples_match_scalar() {
+        const EDGE: [u8; 8] = [0, 1, 15, 16, 128, 235, 240, 255];
+        let w = 8 * 8 * 8 + 5;
+        let plane = |f: fn(usize) -> usize| -> Vec<u8> { (0..w).map(|i| EDGE[f(i) % 8]).collect() };
+        let (a, b, c) = (plane(|i| i), plane(|i| i / 8), plane(|i| i / 64));
+        for color in colors() {
+            let (ky, kr, kg) = (Yuv2Rgb::new(&color), Rgb2Yuv::new(&color), Rgb2Yuv::luma_only(&color));
+            for lay in LAYOUTS {
+                let mut rgb: Vec<u8> = vec![77; w * lay.bpp];
+                for (i, px) in rgb.chunks_exact_mut(lay.bpp).enumerate() {
+                    (px[lay.r], px[lay.g], px[lay.b]) = (a[i], b[i], c[i]);
+                }
+                for t in tiers() {
+                    let (mut fast, mut slow) = (vec![7u8; w * lay.bpp], vec![9u8; w * lay.bpp]);
+                    yuv_to_rgb_row_at(t, &ky, &a, &b, &c, 0, &mut fast, lay);
+                    yuv_to_rgb_row_scalar(&ky, &a, &b, &c, 0, &mut slow, lay, 0);
+                    assert_eq!(fast, slow, "{t:?} {color:?} {lay:?}");
+                    for k in [&kr, &kg] {
+                        let (mut fast, mut slow) = (vec![7u8; w], vec![9u8; w]);
+                        rgb_to_y_row_at(t, k, &rgb, lay, &mut fast);
+                        rgb_to_y_row_scalar(k, &rgb, lay, &mut slow, 0);
+                        assert_eq!(fast, slow, "luma {t:?} {color:?} {lay:?} shift={}", k.yshift);
+                    }
+                    let (mut fu, mut fv) = (vec![7u8; w], vec![7u8; w]);
+                    let (mut su, mut sv) = (vec![9u8; w], vec![9u8; w]);
+                    rgb_to_uv_row_at(t, &kr, &[&rgb], lay, 0, w, &mut fu, &mut fv);
+                    rgb_to_uv_row_scalar(&kr, &[&rgb], lay, 0, w, &mut su, &mut sv, 0);
+                    assert_eq!((fu, fv), (su, sv), "chroma {t:?} {color:?} {lay:?}");
                 }
             }
         }
@@ -1137,6 +2378,11 @@ mod tests {
                 halve_row(&refs, w, &mut fast);
                 halve_row_scalar(&refs, w, &mut slow, 0);
                 assert_eq!(fast, slow, "halve w={w} rows={nrows}");
+                for t in tiers() {
+                    let mut tiered = vec![7u8; w.div_ceil(2)];
+                    halve_row_at(t, &refs, w, &mut tiered);
+                    assert_eq!(tiered, slow, "halve {t:?} w={w} rows={nrows}");
+                }
                 for (i, got) in fast.iter().enumerate() {
                     let cols = if 2 * i + 1 < w { 2 } else { 1 };
                     let s: u32 =
@@ -1153,6 +2399,14 @@ mod tests {
             let (mut a, mut b) = (vec![0u8; w], vec![0u8; w]);
             deinterleave_row(&inter, &mut a, &mut b);
             assert_eq!((&a, &b), (&rows[0], &rows[1]));
+            for t in tiers() {
+                let mut tiered = vec![7u8; 2 * w];
+                interleave_row_at(t, &rows[0], &rows[1], &mut tiered);
+                assert_eq!(tiered, inter, "interleave {t:?} w={w}");
+                let (mut a, mut b) = (vec![7u8; w], vec![7u8; w]);
+                deinterleave_row_at(t, &inter, &mut a, &mut b);
+                assert_eq!((&a, &b), (&rows[0], &rows[1]), "deinterleave {t:?} w={w}");
+            }
             let mut dbl = vec![0u8; 2 * w - 1];
             double_row(&rows[0], &mut dbl);
             for (x, d) in dbl.iter().enumerate() {

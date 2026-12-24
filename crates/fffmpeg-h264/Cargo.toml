@@ -1,0 +1,15 @@
+[package]
+name = "fffmpeg-h264"
+description = "FFFmpeg: native H.264 / AVC video decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true
+fffmpeg-h264dsp = { path = "../fffmpeg-h264dsp", version = "0.1.0" }
+
+[dev-dependencies]
+fffmpeg-mp4 = { path = "../fffmpeg-mp4" }
+fffmpeg-formats = { path = "../fffmpeg-formats" }

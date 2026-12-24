@@ -1,0 +1,503 @@
+//! Decoded pictures: padded sample planes plus the motion data later pictures need.
+use fffmpeg_core::{PictureType, Rational};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Rows replicated above and below the luma plane. Motion compensation clamps the
+/// vertical block position so that every read (including the 6-tap filter margins)
+/// stays inside. There is no border left and right: rows are exactly the picture width
+/// apart, the same layout as an output frame, and blocks that reach over the left or
+/// right edge are assembled in a scratch buffer.
+pub const PAD_LUMA: usize = 32;
+/// Rows above and below each chroma plane.
+pub const PAD_CHROMA: usize = 16;
+
+/// A motion vector in quarter luma samples.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Mv {
+    pub x: i16,
+    pub y: i16,
+}
+
+impl Mv {
+    /// Both components as one word, for equality tests.
+    #[inline(always)]
+    pub fn as_u32(self) -> u32 {
+        (self.x as u16 as u32) | ((self.y as u16 as u32) << 16)
+    }
+
+    pub const ZERO: Mv = Mv { x: 0, y: 0 };
+}
+
+/// Not a reference picture.
+pub const REF_NONE: u8 = 0;
+pub const REF_SHORT: u8 = 1;
+pub const REF_LONG: u8 = 2;
+
+/// Progress value of a picture that is completely decoded (borders included).
+pub const DONE: i32 = i32::MAX;
+
+/// A heap array that is only reached through raw pointers, so that one thread can write
+/// parts of it while others read different parts.
+struct RawBuf<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T: Clone> RawBuf<T> {
+    fn new(value: T, len: usize) -> RawBuf<T> {
+        let b = vec![value; len].into_boxed_slice();
+        RawBuf { ptr: Box::into_raw(b) as *mut T, len }
+    }
+}
+
+impl<T> Drop for RawBuf<T> {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` and `len` come from `Box::into_raw` of a boxed slice.
+        unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len))) };
+    }
+}
+
+/// Sample planes and motion data of one picture, shared between the thread that decodes
+/// the picture and the threads that predict from it.
+///
+/// Access protocol: exactly one writer (the job decoding the picture, or the decoder
+/// thread while no job has it). The writer publishes how many luma rows are final with
+/// [`PicBuf::publish`]; other threads only read sample rows below the published count
+/// (chroma: half of it) and motion data of macroblock rows that the count covers, after
+/// having observed the count. Published rows are never written again.
+///
+/// There is one count per field parity. A picture coded as a frame advances both
+/// together, in frame rows. A picture coded as two fields has one writer per field
+/// (they write different rows and different table entries), each advancing the count
+/// of its field, in rows of that field.
+///
+/// Macroblock data is always stored in frame layout: the macroblock at column `x` of
+/// frame macroblock row `r` is entry `r * mb_w + x`. A field macroblock of field row
+/// `k` (in a field picture or in a field macroblock pair) is stored at row `2 * k` for
+/// the top field and `2 * k + 1` for the bottom field.
+pub struct PicBuf {
+    buf: RawBuf<u8>,
+    off: [usize; 3],
+    /// Luma stride.
+    pub ls: usize,
+    /// Chroma stride.
+    pub cs: usize,
+    pub mb_w: usize,
+    pub mb_h: usize,
+    /// Motion vectors, `[list][mb][4x4 block in raster order]`.
+    mv: RawBuf<Mv>,
+    /// Reference indices, `[list][mb][8x8 block]`; negative = list not used.
+    ref_idx: RawBuf<i8>,
+    /// Unique ids of the referenced pictures, same layout as `ref_idx`; -1 = none.
+    ref_id: RawBuf<i32>,
+    mb_type: RawBuf<u16>,
+
+    /// Number of final luma rows per field parity, or [`DONE`].
+    progress: [AtomicI32; 2],
+    /// A thread is (or was) blocked in [`PicBuf::wait`].
+    waiting: AtomicBool,
+    lock: Mutex<()>,
+    cond: Condvar,
+}
+
+// SAFETY: the buffers are plain memory; concurrent use follows the protocol above.
+unsafe impl Send for PicBuf {}
+unsafe impl Sync for PicBuf {}
+
+impl PicBuf {
+    pub fn new(mb_w: usize, mb_h: usize) -> PicBuf {
+        let h = mb_h * 16;
+        let ls = Self::luma_stride(mb_w);
+        let cs = ls / 2;
+        let luma_size = ls * (h + 2 * PAD_LUMA);
+        let chroma_size = cs * (h / 2 + 2 * PAD_CHROMA);
+        let off = [ls * PAD_LUMA, luma_size + cs * PAD_CHROMA, luma_size + chroma_size + cs * PAD_CHROMA];
+        let mbs = mb_w * mb_h;
+        PicBuf {
+            // A few spare bytes behind the last row.
+            buf: RawBuf::new(0u8, luma_size + 2 * chroma_size + 64),
+            off,
+            ls,
+            cs,
+            mb_w,
+            mb_h,
+            mv: RawBuf::new(Mv::ZERO, mbs * 32),
+            ref_idx: RawBuf::new(-1, mbs * 8),
+            ref_id: RawBuf::new(-1, mbs * 8),
+            mb_type: RawBuf::new(0, mbs),
+            progress: [AtomicI32::new(0), AtomicI32::new(0)],
+            waiting: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            cond: Condvar::new(),
+        }
+    }
+
+    /// Distance between luma rows: the picture width, except for pictures narrower than
+    /// the widest block with filter margins that the edge scratch buffer must hold.
+    pub fn luma_stride(mb_w: usize) -> usize {
+        (mb_w * 16).max(32)
+    }
+
+    /// Pointer to sample (0, 0) of plane `p`.
+    #[inline]
+    pub fn plane(&self, p: usize) -> *mut u8 {
+        // SAFETY: offsets are inside `buf` by construction.
+        unsafe { self.buf.ptr.add(self.off[p]) }
+    }
+
+    #[inline]
+    pub fn mv(&self) -> *mut Mv {
+        self.mv.ptr
+    }
+
+    #[inline]
+    pub fn ref_idx(&self) -> *mut i8 {
+        self.ref_idx.ptr
+    }
+
+    #[inline]
+    pub fn ref_id(&self) -> *mut i32 {
+        self.ref_id.ptr
+    }
+
+    #[inline]
+    pub fn mb_type(&self) -> *mut u16 {
+        self.mb_type.ptr
+    }
+
+    /// Number of final luma rows of field `f` ([`DONE`] when it is complete).
+    #[inline]
+    pub fn progress(&self, f: usize) -> i32 {
+        self.progress[f].load(Ordering::SeqCst)
+    }
+
+    /// The smaller of the two counts.
+    #[inline]
+    fn progress_min(&self) -> i32 {
+        self.progress(0).min(self.progress(1))
+    }
+
+    /// Forget the progress of the previous use. Only while no other thread has the picture.
+    pub fn restart(&self) {
+        self.progress[0].store(0, Ordering::SeqCst);
+        self.progress[1].store(0, Ordering::SeqCst);
+        self.waiting.store(false, Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn wake(&self) {
+        // Either this load sees the flag of a thread about to sleep, or that thread's
+        // re-check (made after setting the flag) sees the new progress.
+        if self.waiting.load(Ordering::SeqCst) {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cond.notify_all();
+        }
+    }
+
+    /// Announce that `rows` luma rows of the frame are final (monotonically increasing).
+    #[inline]
+    pub fn publish(&self, rows: i32) {
+        self.progress[0].store(rows, Ordering::SeqCst);
+        self.progress[1].store(rows, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Announce that `rows` luma rows of field `f` are final.
+    #[inline]
+    pub fn publish_field(&self, f: usize, rows: i32) {
+        self.progress[f].store(rows, Ordering::SeqCst);
+        self.wake();
+    }
+
+    /// Block until both counts are at least `need`; returns the smaller one.
+    pub fn wait(&self, need: i32) -> i32 {
+        self.wait_for(|b| b.progress_min(), need)
+    }
+
+    /// Block until at least `need` rows of field `f` are final; returns the progress seen.
+    pub fn wait_field(&self, f: usize, need: i32) -> i32 {
+        self.wait_for(|b| b.progress(f), need)
+    }
+
+    fn wait_for(&self, get: impl Fn(&PicBuf) -> i32, need: i32) -> i32 {
+        for _ in 0..WAIT_SPINS {
+            let p = get(self);
+            if p >= need {
+                return p;
+            }
+            std::hint::spin_loop();
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            self.waiting.store(true, Ordering::SeqCst);
+            let p = get(self);
+            if p >= need {
+                return p;
+            }
+            guard = self.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Row `y` of plane `p`, `len` samples starting at column `x`.
+    ///
+    /// # Safety
+    /// The row must be final (see the access protocol) and inside the plane.
+    pub unsafe fn row(&self, p: usize, x: usize, y: usize, len: usize) -> &[u8] {
+        let stride = if p == 0 { self.ls } else { self.cs };
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts(self.plane(p).add(y * stride + x), len) }
+    }
+
+    /// Fill all planes with a constant (stand-in for missing references).
+    ///
+    /// # Safety
+    /// No other thread may access the picture.
+    pub unsafe fn fill(&self, luma: u8, chroma: u8) {
+        let split = self.ls * (self.mb_h * 16 + 2 * PAD_LUMA);
+        // SAFETY: exclusive access; the ranges are the whole allocations.
+        unsafe {
+            std::ptr::write_bytes(self.buf.ptr, luma, split);
+            std::ptr::write_bytes(self.buf.ptr.add(split), chroma, self.buf.len - split);
+            std::slice::from_raw_parts_mut(self.mv.ptr, self.mv.len).fill(Mv::ZERO);
+            std::slice::from_raw_parts_mut(self.ref_idx.ptr, self.ref_idx.len).fill(-1);
+            std::slice::from_raw_parts_mut(self.ref_id.ptr, self.ref_id.len).fill(-1);
+            std::slice::from_raw_parts_mut(self.mb_type.ptr, self.mb_type.len).fill(0);
+        }
+    }
+
+    /// Overwrite everything with values that depend on `seed` and look like valid data
+    /// (test aid: makes a read of something not yet decoded show up in the output).
+    ///
+    /// # Safety
+    /// No other thread may access the picture.
+    pub unsafe fn poison(&self, seed: u32) {
+        // SAFETY: exclusive access; the ranges are the whole allocations.
+        unsafe {
+            for (i, b) in std::slice::from_raw_parts_mut(self.buf.ptr, self.buf.len).iter_mut().enumerate() {
+                *b = (i as u32).wrapping_mul(2654435761).wrapping_add(seed.wrapping_mul(97)).to_le_bytes()[3];
+            }
+            poison_motion(
+                seed,
+                std::slice::from_raw_parts_mut(self.mv.ptr, self.mv.len),
+                std::slice::from_raw_parts_mut(self.ref_idx.ptr, self.ref_idx.len),
+                std::slice::from_raw_parts_mut(self.ref_id.ptr, self.ref_id.len),
+                std::slice::from_raw_parts_mut(self.mb_type.ptr, self.mb_type.len),
+            );
+        }
+    }
+
+    /// Copy samples and motion data from another picture of the same geometry.
+    ///
+    /// # Safety
+    /// No other thread may access `self`, and `src` must be completely decoded.
+    pub unsafe fn copy_from(&self, src: &PicBuf) {
+        assert!(self.buf.len == src.buf.len && self.mv.len == src.mv.len);
+        // SAFETY: exclusive access to `self`, `src` is final, equal sizes checked above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.buf.ptr, self.buf.ptr, self.buf.len);
+            std::ptr::copy_nonoverlapping(src.mv.ptr, self.mv.ptr, self.mv.len);
+            std::ptr::copy_nonoverlapping(src.ref_idx.ptr, self.ref_idx.ptr, self.ref_idx.len);
+            std::ptr::copy_nonoverlapping(src.ref_id.ptr, self.ref_id.ptr, self.ref_id.len);
+            std::ptr::copy_nonoverlapping(src.mb_type.ptr, self.mb_type.ptr, self.mb_type.len);
+        }
+    }
+
+    /// Luma rows `from..to` (chroma: `from / 2..to / 2`) are final: with row 0 the top
+    /// border is written, with the last row the bottom border.
+    ///
+    /// # Safety
+    /// Only the writer of the picture may call this, for rows that are not published yet.
+    pub unsafe fn extend_rows(&self, from: usize, to: usize) {
+        let h = self.mb_h * 16;
+        for p in 0..3 {
+            let (h, a, b) = if p == 0 { (h, from, to) } else { (h / 2, from / 2, to / 2) };
+            if a >= b {
+                continue;
+            }
+            // SAFETY: as required of the caller.
+            unsafe {
+                if a == 0 {
+                    self.extend_plane(p, false);
+                }
+                if b == h {
+                    self.extend_plane(p, true);
+                }
+            }
+        }
+    }
+
+    /// Write the border above (`bottom` = false) or below plane `p` from its first or
+    /// last row.
+    unsafe fn extend_plane(&self, p: usize, bottom: bool) {
+        let (w, h, stride, pad) = if p == 0 {
+            (self.mb_w * 16, self.mb_h * 16, self.ls, PAD_LUMA)
+        } else {
+            (self.mb_w * 8, self.mb_h * 8, self.cs, PAD_CHROMA)
+        };
+        let base = self.plane(p);
+        // SAFETY: the border rows are inside the padded plane and never published
+        // before this call.
+        unsafe {
+            if bottom {
+                let last = base.add((h - 1) * stride);
+                for i in 1..=pad {
+                    std::ptr::copy_nonoverlapping(last, last.add(i * stride), w);
+                }
+            } else {
+                for i in 1..=pad {
+                    std::ptr::copy_nonoverlapping(base, base.sub(i * stride), w);
+                }
+            }
+        }
+    }
+
+    /// Write the border above the picture; its first row must be final.
+    ///
+    /// # Safety
+    /// Only a writer of the picture may call this, before the row is published.
+    pub unsafe fn extend_top(&self) {
+        for p in 0..3 {
+            // SAFETY: as required of the caller.
+            unsafe { self.extend_plane(p, false) };
+        }
+    }
+
+    /// Write the border below the picture; its last row must be final.
+    ///
+    /// # Safety
+    /// As for [`PicBuf::extend_top`].
+    pub unsafe fn extend_bottom(&self) {
+        for p in 0..3 {
+            // SAFETY: as required of the caller.
+            unsafe { self.extend_plane(p, true) };
+        }
+    }
+
+    /// Stand in for a field that was never decoded: copy the rows of field `present`
+    /// over the rows of the other field and write that field's border.
+    ///
+    /// # Safety
+    /// Field `present` must be final and no thread may be writing the picture.
+    pub unsafe fn fill_missing_field(&self, present: usize) {
+        for p in 0..3 {
+            let (w, h, stride) = if p == 0 {
+                (self.mb_w * 16, self.mb_h * 16, self.ls)
+            } else {
+                (self.mb_w * 8, self.mb_h * 8, self.cs)
+            };
+            let base = self.plane(p);
+            // SAFETY: both rows of each pair are inside the plane; see the contract.
+            unsafe {
+                for y in (0..h).step_by(2) {
+                    let src = base.add((y + present) * stride);
+                    std::ptr::copy_nonoverlapping(src, base.add((y + (present ^ 1)) * stride), w);
+                }
+                self.extend_plane(p, present == 0);
+            }
+        }
+    }
+}
+
+/// Fill motion tables with plausible but wrong data (see [`PicBuf::poison`]).
+pub fn poison_motion(seed: u32, mv: &mut [Mv], ref_idx: &mut [i8], ref_id: &mut [i32], mb_type: &mut [u16]) {
+    for (i, m) in mv.iter_mut().enumerate() {
+        let v = (i as u32).wrapping_mul(40503).wrapping_add(seed);
+        *m = Mv { x: (v % 61) as i16 - 30, y: ((v >> 8) % 61) as i16 - 30 };
+    }
+    ref_idx.fill(0);
+    ref_id.fill(seed as i32 & 0xffff);
+    // Inter 16x16 predicted from list 0.
+    mb_type.fill((1 << 3) | (1 << 12));
+}
+
+/// Iterations of the lock-free check before a waiting thread goes to sleep.
+const WAIT_SPINS: usize = 200;
+
+/// A picture slot of the decoder: the shared buffers plus the bookkeeping that only the
+/// decoder thread touches.
+pub struct Picture {
+    /// Sample and motion storage. Slots that have only held pictures decoded straight
+    /// into their output frame have none.
+    pub buf: Option<Arc<PicBuf>>,
+    /// The output planes of a picture decoded straight into them (without threading).
+    pub planes: Option<Vec<fffmpeg_core::Plane>>,
+    pub mb_w: usize,
+    pub mb_h: usize,
+    /// The decode job of this picture (frame threading only).
+    pub job: Option<Arc<crate::thread::Job>>,
+
+    /// Unique id of this picture (never reused within a decoder instance).
+    pub id: i32,
+    /// Picture order count of the frame: the smaller one of its fields.
+    pub poc: i32,
+    /// Picture order count of the top and bottom field; `i32::MAX` for a field that
+    /// has not been decoded.
+    pub field_poc: [i32; 2],
+    /// Decoded as field pictures (one or two) and not as a frame.
+    pub field_coded: bool,
+    /// Fields marked as used for reference: bit 0 top, bit 1 bottom (`reference` tells
+    /// whether short or long term).
+    pub ref_mask: u8,
+    pub frame_num: i32,
+    /// `FrameNumWrap` / `PicNum` relative to the picture being decoded.
+    pub pic_num: i32,
+    pub long_idx: i32,
+    pub reference: u8,
+    /// Waiting in the output queue.
+    pub output_pending: bool,
+    /// Picture is being decoded.
+    pub busy: bool,
+    pub idr: bool,
+    pub mmco_reset: bool,
+    /// Created to fill a `frame_num` gap or as a stand-in for a missing reference.
+    pub synthetic: bool,
+    /// Decoded before the first recovery point; never output.
+    pub discard: bool,
+    pub pict_type: PictureType,
+    pub pts: Option<i64>,
+    pub duration: i64,
+    pub time_base: Rational,
+    pub crop: [usize; 4],
+}
+
+impl Picture {
+    pub fn new(mb_w: usize, mb_h: usize) -> Picture {
+        Picture {
+            buf: None,
+            planes: None,
+            mb_w,
+            mb_h,
+            job: None,
+            id: -1,
+            poc: 0,
+            field_poc: [0; 2],
+            field_coded: false,
+            ref_mask: 0,
+            frame_num: 0,
+            pic_num: 0,
+            long_idx: -1,
+            reference: REF_NONE,
+            output_pending: false,
+            busy: false,
+            idr: false,
+            mmco_reset: false,
+            synthetic: false,
+            discard: false,
+            pict_type: PictureType::Unknown,
+            pts: None,
+            duration: 0,
+            time_base: Rational::new(1, 25),
+            crop: [0; 4],
+        }
+    }
+
+    /// Not needed by the decoder thread any more and not held by any decode job.
+    pub fn is_free(&self) -> bool {
+        self.reference == REF_NONE
+            && !self.output_pending
+            && !self.busy
+            && self.buf.as_ref().is_none_or(|b| Arc::strong_count(b) == 1)
+    }
+}

@@ -1,10 +1,11 @@
 //! The encoder's per-block kernel: sample load, level shift / range expansion, forward
 //! DCT, quantisation and the zigzag-ordered non-zero bitmap.
 //!
-//! There are two implementations of the same arithmetic: a portable one built on
-//! [`crate::dct::fdct_block`] and a NEON one for AArch64. Every operation is an IEEE
+//! There are several implementations of the same arithmetic: a portable one built on
+//! [`crate::dct::fdct_block`], a NEON one for AArch64 and SSE2 / AVX2 ones for x86-64
+//! (AVX2 is selected at run time, see [`fffmpeg_core::cpu`]). Every operation is an IEEE
 //! single precision add / subtract / multiply (never fused) or an exact integer step, in
-//! the same order in both, so the two produce bit-identical output (see the tests).
+//! the same order in all of them, so they produce bit-identical output (see the tests).
 //!
 //! Samples enter the transform as exact small integers (`sample - 128`). A limited
 //! ("TV") range source is expanded to full range without touching the samples: the DCT
@@ -63,6 +64,19 @@ fn flat_dc(raw: &RawBlock, recip: &[f32; 64], dc_offset: f32) -> Option<i32> {
     Some(round_dc(((raw[0][0] as i32 - 128) * 64) as f32 * recip[0] + dc_offset))
 }
 
+/// Permute a non-zero bitmap from the transposed block layout (bit `i * 8 + j`) into
+/// zigzag order, dropping the DC bit.
+#[inline(always)]
+fn zigzag_bitmap(mut nat: u64) -> u64 {
+    nat &= !1;
+    let mut zz = 0u64;
+    while nat != 0 {
+        zz |= 1u64 << ZIGZAG_T_INV[nat.trailing_zeros() as usize];
+        nat &= nat - 1;
+    }
+    zz
+}
+
 /// Portable implementation of [`fdct_quant`] without the flat block shortcut.
 #[inline(always)]
 pub fn fdct_quant_scalar(
@@ -104,16 +118,12 @@ pub fn fdct_quant_scalar(
         ]);
         nat |= (w.wrapping_mul(0x0102_0408_1020_4080) >> 56) << (r * 8);
     }
-    nat &= !1;
-    let mut zz = 0u64;
-    while nat != 0 {
-        zz |= 1u64 << ZIGZAG_T_INV[nat.trailing_zeros() as usize];
-        nat &= nat - 1;
-    }
+    let zz = zigzag_bitmap(nat);
     (dc, zz)
 }
 
-/// [`fdct_quant`] without the flat block shortcut, on the fastest path of this target.
+/// [`fdct_quant`] without the flat block shortcut, on the fastest path of this target
+/// that needs no run-time dispatch (NEON on AArch64, SSE2 on x86-64).
 #[doc(hidden)]
 #[inline(always)]
 pub fn fdct_quant_fast(raw: &RawBlock, recip: &[f32; 64], dc_offset: f32, bias: f32, q: &mut [i16; 64]) -> (i32, u64) {
@@ -121,9 +131,268 @@ pub fn fdct_quant_fast(raw: &RawBlock, recip: &[f32; 64], dc_offset: f32, bias: 
     {
         neon::fdct_quant(raw, recip, dc_offset, bias, q)
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::fdct_quant_sse2(raw, recip, dc_offset, bias, q)
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
     {
         fdct_quant_scalar(raw, recip, dc_offset, bias, q)
+    }
+}
+
+/// [`fdct_quant`] compiled for AVX2: eight lanes per instruction instead of four.
+/// Callers hoist the tier check out of their block loop and call this from a function
+/// that enables the same target feature, so that it inlines.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub fn fdct_quant_avx2(raw: &RawBlock, recip: &[f32; 64], dc_offset: f32, bias: f32, q: &mut [i16; 64]) -> (i32, u64) {
+    if let Some(dc) = flat_dc(raw, recip, dc_offset) {
+        return (dc, 0);
+    }
+    x86::fdct_quant_avx2(raw, recip, dc_offset, bias, q)
+}
+
+/// The block kernel (without the flat block shortcut) of one specific tier; tiers
+/// without an implementation of their own run the next lower one. `tier` must be
+/// supported by the running CPU (see [`fffmpeg_core::cpu::available`]), otherwise the
+/// call falls back to the best supported tier below it.
+#[doc(hidden)]
+pub fn fdct_quant_tier(
+    tier: fffmpeg_core::cpu::Tier,
+    raw: &RawBlock,
+    recip: &[f32; 64],
+    dc_offset: f32,
+    bias: f32,
+    q: &mut [i16; 64],
+) -> (i32, u64) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use fffmpeg_core::cpu::Tier;
+        let tier = tier.min(fffmpeg_core::cpu::detected());
+        if tier >= Tier::Avx2 {
+            // SAFETY: the running CPU supports AVX2 (`detected` says so).
+            return unsafe { x86::fdct_quant_avx2(raw, recip, dc_offset, bias, q) };
+        }
+        if tier >= Tier::Sse2 {
+            return x86::fdct_quant_sse2(raw, recip, dc_offset, bias, q);
+        }
+    }
+    let _ = tier;
+    fdct_quant_scalar(raw, recip, dc_offset, bias, q)
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    //! SSE2 and AVX2 versions of the block kernel. Same operations in the same order as
+    //! the portable code; the multiply and the add of a product are separate
+    //! instructions (never FMA), which keeps the results bit-identical.
+    //!
+    //! SAFETY (whole module): SSE2 is part of the x86-64 baseline, so its intrinsics
+    //! are always sound to execute; the AVX2 function is only reachable through
+    //! `#[target_feature(enable = "avx2")]` callers. Loads and stores take pointers into
+    //! arrays whose length is fixed by their type (`[f32; 64]`, `[i16; 64]`) at offsets
+    //! `i * 8 .. i * 8 + 8` with `i < 8`.
+    use super::{round_dc, zigzag_bitmap, RawBlock};
+    use core::arch::x86_64::*;
+
+    /// One AAN forward pass across the first index; the same operations in the same
+    /// order as `dct::fdct_pass`, for any vector width.
+    macro_rules! pass {
+        ($d:expr, $add:ident, $sub:ident, $mul:ident, $set1:ident) => {{
+            let d = $d;
+            let t0 = $add(d[0], d[7]);
+            let t7 = $sub(d[0], d[7]);
+            let t1 = $add(d[1], d[6]);
+            let t6 = $sub(d[1], d[6]);
+            let t2 = $add(d[2], d[5]);
+            let t5 = $sub(d[2], d[5]);
+            let t3 = $add(d[3], d[4]);
+            let t4 = $sub(d[3], d[4]);
+            // even part
+            let t10 = $add(t0, t3);
+            let t13 = $sub(t0, t3);
+            let t11 = $add(t1, t2);
+            let t12 = $sub(t1, t2);
+            let o0 = $add(t10, t11);
+            let o4 = $sub(t10, t11);
+            let z1 = $mul($add(t12, t13), $set1(0.707_106_77));
+            let o2 = $add(t13, z1);
+            let o6 = $sub(t13, z1);
+            // odd part
+            let t10 = $add(t4, t5);
+            let t11 = $add(t5, t6);
+            let t12 = $add(t6, t7);
+            let z5 = $mul($sub(t10, t12), $set1(0.382_683_43));
+            let z2 = $add($mul(t10, $set1(0.541_196_1)), z5);
+            let z4 = $add($mul(t12, $set1(1.306_563)), z5);
+            let z3 = $mul(t11, $set1(0.707_106_77));
+            let z11 = $add(t7, z3);
+            let z13 = $sub(t7, z3);
+            [o0, $add(z11, z4), o2, $sub(z13, z2), o4, $add(z13, z2), o6, $sub(z11, z4)]
+        }};
+    }
+
+    #[inline(always)]
+    fn pass4(d: &[__m128; 8]) -> [__m128; 8] {
+        // SAFETY: see the module comment.
+        unsafe { pass!(d, _mm_add_ps, _mm_sub_ps, _mm_mul_ps, _mm_set1_ps) }
+    }
+
+    #[inline(always)]
+    fn transpose4(r0: __m128, r1: __m128, r2: __m128, r3: __m128) -> [__m128; 4] {
+        // SAFETY: see the module comment.
+        unsafe {
+            let t0 = _mm_unpacklo_ps(r0, r1);
+            let t1 = _mm_unpackhi_ps(r0, r1);
+            let t2 = _mm_unpacklo_ps(r2, r3);
+            let t3 = _mm_unpackhi_ps(r2, r3);
+            [_mm_movelh_ps(t0, t2), _mm_movehl_ps(t2, t0), _mm_movelh_ps(t1, t3), _mm_movehl_ps(t3, t1)]
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn fdct_quant_sse2(
+        raw: &RawBlock,
+        recip: &[f32; 64],
+        dc_offset: f32,
+        bias: f32,
+        q: &mut [i16; 64],
+    ) -> (i32, u64) {
+        // SAFETY: see the module comment.
+        unsafe {
+            // ---- load: rows of eight level shifted samples as two f32x4 halves ----
+            let zero = _mm_setzero_si128();
+            let shift = _mm_set1_epi16(128);
+            let mut lo = [_mm_setzero_ps(); 8];
+            let mut hi = [_mm_setzero_ps(); 8];
+            for y in 0..8 {
+                let v = _mm_cvtsi64_si128(i64::from_le_bytes(raw[y]));
+                let s = _mm_sub_epi16(_mm_unpacklo_epi8(v, zero), shift);
+                // sign extend the 16 bit lanes
+                lo[y] = _mm_cvtepi32_ps(_mm_srai_epi32::<16>(_mm_unpacklo_epi16(s, s)));
+                hi[y] = _mm_cvtepi32_ps(_mm_srai_epi32::<16>(_mm_unpackhi_epi16(s, s)));
+            }
+            // ---- vertical pass, transpose, horizontal pass ----
+            let (alo, ahi) = (pass4(&lo), pass4(&hi));
+            let tl = transpose4(alo[0], alo[1], alo[2], alo[3]);
+            let bl = transpose4(alo[4], alo[5], alo[6], alo[7]);
+            let tr = transpose4(ahi[0], ahi[1], ahi[2], ahi[3]);
+            let br = transpose4(ahi[4], ahi[5], ahi[6], ahi[7]);
+            let flo = pass4(&[tl[0], tl[1], tl[2], tl[3], tr[0], tr[1], tr[2], tr[3]]);
+            let fhi = pass4(&[bl[0], bl[1], bl[2], bl[3], br[0], br[1], br[2], br[3]]);
+            // ---- quantise ----
+            let sign = _mm_castsi128_ps(_mm_set1_epi32(i32::MIN));
+            let bias_bits = _mm_set1_ps(f32::from_bits(bias.to_bits() & 0x7fff_ffff));
+            // Clamping before the conversion equals the portable clamp after it (the
+            // conversion truncates towards zero and the limits are integers) and keeps
+            // the conversion in range.
+            let (qmax, qmin) = (_mm_set1_ps(1023.0), _mm_set1_ps(-1023.0));
+            let mut nat = 0u64;
+            let mut dcx = 0f32;
+            for i in 0..8 {
+                let x0 = _mm_mul_ps(flo[i], _mm_loadu_ps(recip.as_ptr().add(i * 8)));
+                let x1 = _mm_mul_ps(fhi[i], _mm_loadu_ps(recip.as_ptr().add(i * 8 + 4)));
+                if i == 0 {
+                    dcx = _mm_cvtss_f32(x0);
+                }
+                // bias with the sign of x (`copysign`)
+                let b0 = _mm_or_ps(_mm_and_ps(x0, sign), bias_bits);
+                let b1 = _mm_or_ps(_mm_and_ps(x1, sign), bias_bits);
+                let i0 = _mm_cvttps_epi32(_mm_max_ps(_mm_min_ps(_mm_add_ps(x0, b0), qmax), qmin));
+                let i1 = _mm_cvttps_epi32(_mm_max_ps(_mm_min_ps(_mm_add_ps(x1, b1), qmax), qmin));
+                let row = _mm_packs_epi32(i0, i1);
+                _mm_storeu_si128(q.as_mut_ptr().add(i * 8).cast(), row);
+                let z = _mm_movemask_epi8(_mm_packs_epi16(_mm_cmpeq_epi16(row, zero), zero)) as u64;
+                nat |= (!z & 0xff) << (i * 8);
+            }
+            (round_dc(dcx + dc_offset), zigzag_bitmap(nat))
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn pass8(d: &[__m256; 8]) -> [__m256; 8] {
+        pass!(d, _mm256_add_ps, _mm256_sub_ps, _mm256_mul_ps, _mm256_set1_ps)
+    }
+
+    /// Transpose eight rows of eight lanes.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn transpose8(r: &[__m256; 8]) -> [__m256; 8] {
+        let t0 = _mm256_unpacklo_ps(r[0], r[1]);
+        let t1 = _mm256_unpackhi_ps(r[0], r[1]);
+        let t2 = _mm256_unpacklo_ps(r[2], r[3]);
+        let t3 = _mm256_unpackhi_ps(r[2], r[3]);
+        let t4 = _mm256_unpacklo_ps(r[4], r[5]);
+        let t5 = _mm256_unpackhi_ps(r[4], r[5]);
+        let t6 = _mm256_unpacklo_ps(r[6], r[7]);
+        let t7 = _mm256_unpackhi_ps(r[6], r[7]);
+        // Within each 128 bit half: columns 0..3 (low half) and 4..7 (high half).
+        let u0 = _mm256_shuffle_ps::<0x44>(t0, t2);
+        let u1 = _mm256_shuffle_ps::<0xEE>(t0, t2);
+        let u2 = _mm256_shuffle_ps::<0x44>(t1, t3);
+        let u3 = _mm256_shuffle_ps::<0xEE>(t1, t3);
+        let u4 = _mm256_shuffle_ps::<0x44>(t4, t6);
+        let u5 = _mm256_shuffle_ps::<0xEE>(t4, t6);
+        let u6 = _mm256_shuffle_ps::<0x44>(t5, t7);
+        let u7 = _mm256_shuffle_ps::<0xEE>(t5, t7);
+        [
+            _mm256_permute2f128_ps::<0x20>(u0, u4),
+            _mm256_permute2f128_ps::<0x20>(u1, u5),
+            _mm256_permute2f128_ps::<0x20>(u2, u6),
+            _mm256_permute2f128_ps::<0x20>(u3, u7),
+            _mm256_permute2f128_ps::<0x31>(u0, u4),
+            _mm256_permute2f128_ps::<0x31>(u1, u5),
+            _mm256_permute2f128_ps::<0x31>(u2, u6),
+            _mm256_permute2f128_ps::<0x31>(u3, u7),
+        ]
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn fdct_quant_avx2(
+        raw: &RawBlock,
+        recip: &[f32; 64],
+        dc_offset: f32,
+        bias: f32,
+        q: &mut [i16; 64],
+    ) -> (i32, u64) {
+        // ---- load: one row of eight level shifted samples per vector ----
+        let shift = _mm256_set1_epi32(128);
+        let mut d = [_mm256_setzero_ps(); 8];
+        for y in 0..8 {
+            let v = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(raw[y])));
+            d[y] = _mm256_cvtepi32_ps(_mm256_sub_epi32(v, shift));
+        }
+        // ---- vertical pass, transpose, horizontal pass ----
+        let f = pass8(&transpose8(&pass8(&d)));
+        // ---- quantise ----
+        let sign = _mm256_castsi256_ps(_mm256_set1_epi32(i32::MIN));
+        let bias_bits = _mm256_set1_ps(f32::from_bits(bias.to_bits() & 0x7fff_ffff));
+        let (qmax, qmin) = (_mm256_set1_ps(1023.0), _mm256_set1_ps(-1023.0));
+        let zero = _mm_setzero_si128();
+        let mut nat = 0u64;
+        let mut dcx = 0f32;
+        for i in 0..8 {
+            // SAFETY: `recip` and `q` hold 64 elements, `i * 8 + 8 <= 64`.
+            let r = unsafe { _mm256_loadu_ps(recip.as_ptr().add(i * 8)) };
+            let x = _mm256_mul_ps(f[i], r);
+            if i == 0 {
+                dcx = _mm256_cvtss_f32(x);
+            }
+            let b = _mm256_or_ps(_mm256_and_ps(x, sign), bias_bits);
+            let iv = _mm256_cvttps_epi32(_mm256_max_ps(_mm256_min_ps(_mm256_add_ps(x, b), qmax), qmin));
+            // The pack works per 128 bit half; gather the two halves' results.
+            let p = _mm256_permute4x64_epi64::<0b00_00_10_00>(_mm256_packs_epi32(iv, iv));
+            let row = _mm256_castsi256_si128(p);
+            // SAFETY: as above.
+            unsafe { _mm_storeu_si128(q.as_mut_ptr().add(i * 8).cast(), row) };
+            let z = _mm_movemask_epi8(_mm_packs_epi16(_mm_cmpeq_epi16(row, zero), zero)) as u64;
+            nat |= (!z & 0xff) << (i * 8);
+        }
+        (round_dc(dcx + dc_offset), zigzag_bitmap(nat))
     }
 }
 
@@ -345,6 +614,23 @@ mod tests {
             let b = fdct_quant_fast(&raw, &recip, dc_offset, bias, &mut qb);
             assert_eq!(a, b, "dc / bitmap differ (iteration {iter})");
             assert_eq!(qa, qb, "coefficients differ (iteration {iter})");
+            // every tier the CPU can run (only the portable one outside x86-64)
+            for tier in fffmpeg_core::cpu::available() {
+                let mut qt = [0i16; 64];
+                let t = fdct_quant_tier(tier, &raw, &recip, dc_offset, bias, &mut qt);
+                assert_eq!(a, t, "dc / bitmap differ ({tier:?}, iteration {iter})");
+                assert_eq!(qa, qt, "coefficients differ ({tier:?}, iteration {iter})");
+                #[cfg(target_arch = "x86_64")]
+                if tier == fffmpeg_core::cpu::Tier::Avx2 {
+                    let mut qv = [0i16; 64];
+                    // SAFETY: `available` only yields tiers the CPU supports.
+                    let v = unsafe { fdct_quant_avx2(&raw, &recip, dc_offset, bias, &mut qv) };
+                    assert_eq!(a, v, "AVX2 entry differs (iteration {iter})");
+                    if flat_dc(&raw, &recip, dc_offset).is_none() {
+                        assert_eq!(qa, qv);
+                    }
+                }
+            }
             let c = fdct_quant(&raw, &recip, dc_offset, bias, &mut qc);
             assert_eq!(a, c, "shortcut differs (iteration {iter})");
             if flat_dc(&raw, &recip, dc_offset).is_none() {

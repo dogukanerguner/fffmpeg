@@ -126,9 +126,11 @@ fn madd(acc: f32, a: f32, b: f32) -> f32 {
     }
 }
 
-/// Dot product with a fixed summation order (16 independent lanes, auto-vectorised).
+/// Dot product with a fixed summation order: 16 independent lanes, then [`hsum`], then
+/// the remainder one sample at a time. This is the portable definition; the x86-64
+/// versions in [`x86`] perform the same operations lane for lane.
 #[inline(always)]
-pub(crate) fn dot(x: &[f32], c: &[f32]) -> f32 {
+fn dot_portable(x: &[f32], c: &[f32]) -> f32 {
     let mut acc = [0.0f32; 16];
     let xc = x.chunks_exact(16);
     let cc = c.chunks_exact(16);
@@ -146,7 +148,7 @@ pub(crate) fn dot(x: &[f32], c: &[f32]) -> f32 {
 }
 
 #[inline(always)]
-fn dot_interp(x: &[f32], c: &[f32], d: &[f32], mu: f32) -> f32 {
+fn dot_interp_portable(x: &[f32], c: &[f32], d: &[f32], mu: f32) -> f32 {
     let mut acc = [0.0f32; 16];
     let xc = x.chunks_exact(16);
     let cc = c.chunks_exact(16);
@@ -162,6 +164,181 @@ fn dot_interp(x: &[f32], c: &[f32], d: &[f32], mu: f32) -> f32 {
         s += a * (b + mu * e);
     }
     s
+}
+
+/// Dot product with a fixed summation order, on the fastest path that needs no
+/// run-time dispatch (SSE2 on x86-64; elsewhere the portable loop, which compilers
+/// vectorise on AArch64).
+#[inline(always)]
+pub(crate) fn dot(x: &[f32], c: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        x86::dot_sse2(x, c)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        dot_portable(x, c)
+    }
+}
+
+/// How [`Bank::run_impl`] evaluates its dot products.
+const KERNEL_PORTABLE: u8 = 0;
+/// The baseline of the target (see [`dot`]).
+const KERNEL_BASE: u8 = 1;
+/// AVX2; only valid inside a function compiled for it.
+#[cfg(target_arch = "x86_64")]
+const KERNEL_AVX2: u8 = 2;
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    //! SSE2 and AVX2 versions of the two dot products. Lane `k` of the sixteen
+    //! accumulators of the portable code lives in lane `k % W` of vector `k / W`; every
+    //! lane sees the same multiply and the same add (separate instructions, no FMA), and
+    //! the final reduction adds the lanes in the order of `hsum`, so the result has the
+    //! same bits as the portable code.
+    //!
+    //! SAFETY (whole module): SSE2 is part of the x86-64 baseline; the AVX2 functions
+    //! are only reachable from functions compiled for AVX2. All loads are unaligned and
+    //! read 16 consecutive floats of a `chunks_exact(16)` chunk.
+    use core::arch::x86_64::*;
+
+    /// `(c0 + c2) + (c1 + c3)` of the four lanes of `c`.
+    #[inline(always)]
+    fn finish(c: __m128) -> f32 {
+        // SAFETY: see the module comment.
+        unsafe {
+            let t = _mm_add_ps(c, _mm_movehl_ps(c, c));
+            _mm_cvtss_f32(_mm_add_ss(t, _mm_shuffle_ps::<1>(t, t)))
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn dot_sse2(x: &[f32], c: &[f32]) -> f32 {
+        let xc = x.chunks_exact(16);
+        let cc = c.chunks_exact(16);
+        let (xr, cr) = (xc.remainder(), cc.remainder());
+        // SAFETY: see the module comment.
+        let mut s = unsafe {
+            let mut acc = [_mm_setzero_ps(); 4];
+            for (a, b) in xc.zip(cc) {
+                let (a, b) = (a.as_ptr(), b.as_ptr());
+                for (k, v) in acc.iter_mut().enumerate() {
+                    *v = _mm_add_ps(*v, _mm_mul_ps(_mm_loadu_ps(a.add(4 * k)), _mm_loadu_ps(b.add(4 * k))));
+                }
+            }
+            finish(_mm_add_ps(_mm_add_ps(acc[0], acc[2]), _mm_add_ps(acc[1], acc[3])))
+        };
+        for (a, b) in xr.iter().zip(cr) {
+            s += a * b;
+        }
+        s
+    }
+
+    #[inline(always)]
+    pub(super) fn dot_interp_sse2(x: &[f32], c: &[f32], d: &[f32], mu: f32) -> f32 {
+        let xc = x.chunks_exact(16);
+        let cc = c.chunks_exact(16);
+        let dc = d.chunks_exact(16);
+        let (xr, cr, dr) = (xc.remainder(), cc.remainder(), dc.remainder());
+        // SAFETY: see the module comment.
+        let mut s = unsafe {
+            let m = _mm_set1_ps(mu);
+            let mut acc = [_mm_setzero_ps(); 4];
+            for ((a, b), e) in xc.zip(cc).zip(dc) {
+                let (a, b, e) = (a.as_ptr(), b.as_ptr(), e.as_ptr());
+                for (k, v) in acc.iter_mut().enumerate() {
+                    let coef = _mm_add_ps(_mm_loadu_ps(b.add(4 * k)), _mm_mul_ps(m, _mm_loadu_ps(e.add(4 * k))));
+                    *v = _mm_add_ps(*v, _mm_mul_ps(_mm_loadu_ps(a.add(4 * k)), coef));
+                }
+            }
+            finish(_mm_add_ps(_mm_add_ps(acc[0], acc[2]), _mm_add_ps(acc[1], acc[3])))
+        };
+        for ((a, b), e) in xr.iter().zip(cr).zip(dr) {
+            s += a * (b + mu * e);
+        }
+        s
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn dot_avx2(x: &[f32], c: &[f32]) -> f32 {
+        let xc = x.chunks_exact(16);
+        let cc = c.chunks_exact(16);
+        let (xr, cr) = (xc.remainder(), cc.remainder());
+        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        for (a, b) in xc.zip(cc) {
+            let (a, b) = (a.as_ptr(), b.as_ptr());
+            // SAFETY: both chunks hold 16 floats.
+            unsafe {
+                a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(a), _mm256_loadu_ps(b)));
+                a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_loadu_ps(a.add(8)), _mm256_loadu_ps(b.add(8))));
+            }
+        }
+        let b = _mm256_add_ps(a0, a1);
+        let mut s = finish(_mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps::<1>(b)));
+        for (a, b) in xr.iter().zip(cr) {
+            s += a * b;
+        }
+        s
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn dot_interp_avx2(x: &[f32], c: &[f32], d: &[f32], mu: f32) -> f32 {
+        let xc = x.chunks_exact(16);
+        let cc = c.chunks_exact(16);
+        let dc = d.chunks_exact(16);
+        let (xr, cr, dr) = (xc.remainder(), cc.remainder(), dc.remainder());
+        let m = _mm256_set1_ps(mu);
+        let (mut a0, mut a1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
+        for ((a, b), e) in xc.zip(cc).zip(dc) {
+            let (a, b, e) = (a.as_ptr(), b.as_ptr(), e.as_ptr());
+            // SAFETY: all three chunks hold 16 floats.
+            unsafe {
+                let c0 = _mm256_add_ps(_mm256_loadu_ps(b), _mm256_mul_ps(m, _mm256_loadu_ps(e)));
+                let c1 = _mm256_add_ps(_mm256_loadu_ps(b.add(8)), _mm256_mul_ps(m, _mm256_loadu_ps(e.add(8))));
+                a0 = _mm256_add_ps(a0, _mm256_mul_ps(_mm256_loadu_ps(a), c0));
+                a1 = _mm256_add_ps(a1, _mm256_mul_ps(_mm256_loadu_ps(a.add(8)), c1));
+            }
+        }
+        let b = _mm256_add_ps(a0, a1);
+        let mut s = finish(_mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps::<1>(b)));
+        for ((a, b), e) in xr.iter().zip(cr).zip(dr) {
+            s += a * (b + mu * e);
+        }
+        s
+    }
+}
+
+/// The two dot products of [`Bank::run_impl`] for kernel `K`.
+#[inline(always)]
+fn dot_k<const K: u8>(x: &[f32], c: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if K == KERNEL_AVX2 {
+        // SAFETY: `KERNEL_AVX2` is only instantiated by `Bank::run_avx2`, which is
+        // compiled for AVX2 and only called when the CPU has it.
+        return unsafe { x86::dot_avx2(x, c) };
+    }
+    if K == KERNEL_PORTABLE {
+        dot_portable(x, c)
+    } else {
+        dot(x, c)
+    }
+}
+
+#[inline(always)]
+fn dot_interp_k<const K: u8>(x: &[f32], c: &[f32], d: &[f32], mu: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if K == KERNEL_AVX2 {
+            // SAFETY: as in `dot_k`.
+            return unsafe { x86::dot_interp_avx2(x, c, d, mu) };
+        }
+        if K != KERNEL_PORTABLE {
+            return x86::dot_interp_sse2(x, c, d, mu);
+        }
+    }
+    dot_interp_portable(x, c, d, mu)
 }
 
 impl Bank {
@@ -218,8 +395,81 @@ impl Bank {
     /// Produce `out.len()` samples for one channel starting at position `(i, p)`;
     /// `row0` is the output index modulo `L`.
     /// `buf[0]` is input sample `buf_start`.
+    ///
+    /// On x86-64 the dot products are SSE2 code, or AVX2 code in a copy of the loop
+    /// compiled for that instruction set when the CPU has it (one dispatch per call,
+    /// not per sample). All of them perform the operations of the portable loop in the
+    /// same order with separate multiplies and adds (never FMA), so the samples are
+    /// bit-identical on every x86-64 CPU.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     fn run(
+        &self,
+        buf: &[f32],
+        buf_start: i64,
+        i: i64,
+        p: u64,
+        row0: usize,
+        l: u64,
+        m: u64,
+        half: usize,
+        out: &mut [f32],
+    ) {
+        self.run_tier(fffmpeg_core::cpu::tier(), buf, buf_start, i, p, row0, l, m, half, out)
+    }
+
+    /// [`Bank::run`] on a given tier: [`Tier::Scalar`](fffmpeg_core::cpu::Tier) is the
+    /// portable loop, the SSE tiers the baseline kernel, AVX2 the AVX2 one (when the
+    /// running CPU supports it, otherwise the baseline).
+    #[allow(clippy::too_many_arguments)]
+    fn run_tier(
+        &self,
+        tier: fffmpeg_core::cpu::Tier,
+        buf: &[f32],
+        buf_start: i64,
+        i: i64,
+        p: u64,
+        row0: usize,
+        l: u64,
+        m: u64,
+        half: usize,
+        out: &mut [f32],
+    ) {
+        use fffmpeg_core::cpu::Tier;
+        #[cfg(target_arch = "x86_64")]
+        if tier >= Tier::Avx2 && fffmpeg_core::cpu::detected() >= Tier::Avx2 {
+            // SAFETY: the running CPU supports AVX2 (`detected` says so).
+            return unsafe { self.run_avx2(buf, buf_start, i, p, row0, l, m, half, out) };
+        }
+        if tier == Tier::Scalar && cfg!(target_arch = "x86_64") {
+            self.run_impl::<KERNEL_PORTABLE>(buf, buf_start, i, p, row0, l, m, half, out)
+        } else {
+            self.run_impl::<KERNEL_BASE>(buf, buf_start, i, p, row0, l, m, half, out)
+        }
+    }
+
+    /// [`Bank::run_impl`] compiled for AVX2, so that the AVX2 dot products inline.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_avx2(
+        &self,
+        buf: &[f32],
+        buf_start: i64,
+        i: i64,
+        p: u64,
+        row0: usize,
+        l: u64,
+        m: u64,
+        half: usize,
+        out: &mut [f32],
+    ) {
+        self.run_impl::<KERNEL_AVX2>(buf, buf_start, i, p, row0, l, m, half, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn run_impl<const K: u8>(
         &self,
         buf: &[f32],
         buf_start: i64,
@@ -240,7 +490,7 @@ impl Bank {
             for o in out.iter_mut() {
                 let b = (i - base0) as usize;
                 let c = &self.coef[row * taps..row * taps + taps];
-                *o = dot(&buf[b..b + taps], c);
+                *o = dot_k::<K>(&buf[b..b + taps], c);
                 row += 1;
                 if row == rows {
                     row = 0;
@@ -262,7 +512,7 @@ impl Bank {
                 let mu = ((scaled % l as u128) as f64 * inv_l) as f32;
                 let c = &self.coef[idx * taps..idx * taps + taps];
                 let d = &self.delta[idx * taps..idx * taps + taps];
-                *o = dot_interp(&buf[b..b + taps], c, d, mu);
+                *o = dot_interp_k::<K>(&buf[b..b + taps], c, d, mu);
                 i += step_i;
                 p += step_p;
                 if p >= l {
@@ -432,6 +682,8 @@ struct AResample {
     cfg: ResampleConfig,
     rs: Option<Resampler>,
     remix: Option<Remix>,
+    /// Pending normalisation gain of the frames passing through (`AudioFrame::int_gain`).
+    int_gain: f32,
     in_rate: u32,
     rate: u32,
     first_pts: Option<i64>,
@@ -478,6 +730,7 @@ fn make_aresample(o: &Options) -> Result<Box<dyn Filter>> {
         cfg: config_from(&o)?,
         rs: None,
         remix: None,
+        int_gain: 1.0,
         in_rate: 0,
         rate: 0,
         first_pts: None,
@@ -495,7 +748,11 @@ impl AResample {
             return;
         }
         let pts = self.first_pts.unwrap_or(0) + before;
-        out.push((0, audio_frame(data, self.rate, Some(pts))));
+        let mut frame = audio_frame(data, self.rate, Some(pts));
+        if let Frame::Audio(a) = &mut frame {
+            a.int_gain = self.int_gain;
+        }
+        out.push((0, frame));
     }
 }
 
@@ -534,8 +791,11 @@ impl Filter for AResample {
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let mut a = into_f32(frame)?;
+        self.int_gain = a.int_gain;
         if let Some(r) = &self.remix {
             a.data = fffmpeg_core::AudioData::F32(r.apply(planes(&a)));
+            a.channel_mask = 0;
+            a.downmix = None;
         }
         let Some(rs) = self.rs.as_mut() else {
             // Same rate: pass through (timestamps untouched unless first_pts was forced).
@@ -706,6 +966,7 @@ impl Filter for AFormat {
             cfg: self.cfg,
             rs: None,
             remix: None,
+            int_gain: 1.0,
             in_rate: 0,
             rate: 0,
             first_pts: None,
@@ -766,6 +1027,61 @@ mod tests {
             e += (*v as f64 - ideal).powi(2);
         }
         10.0 * (e / s).log10()
+    }
+
+    /// The dot products (any length, including the scalar remainder) equal the portable
+    /// definition on every tier.
+    #[test]
+    fn dot_products_match_portable() {
+        for n in [0usize, 1, 15, 16, 17, 31, 32, 33, 80, 95, 96, 250] {
+            let (x, c, d) = (noise(n as u64 + 1, n, 1.0), noise(n as u64 + 99, n, 0.7), noise(n as u64 + 7, n, 0.01));
+            let want = dot_portable(&x, &c);
+            assert_eq!(dot(&x, &c).to_bits(), want.to_bits(), "n {n}");
+            for mu in [0.0f32, 0.3, 0.999] {
+                let wi = dot_interp_portable(&x, &c, &d, mu);
+                assert_eq!(dot_interp_k::<KERNEL_BASE>(&x, &c, &d, mu).to_bits(), wi.to_bits(), "n {n} mu {mu}");
+                #[cfg(target_arch = "x86_64")]
+                if fffmpeg_core::cpu::detected() >= fffmpeg_core::cpu::Tier::Avx2 {
+                    // SAFETY: the CPU supports AVX2.
+                    let (a, b) = unsafe { (x86::dot_avx2(&x, &c), x86::dot_interp_avx2(&x, &c, &d, mu)) };
+                    assert_eq!(a.to_bits(), want.to_bits(), "n {n} avx2");
+                    assert_eq!(b.to_bits(), wi.to_bits(), "n {n} mu {mu} avx2");
+                }
+            }
+        }
+    }
+
+    /// Every SIMD tier of the filter loop yields the bits of the portable build, for the
+    /// exact and the interpolated filter bank.
+    #[test]
+    fn tiers_are_bit_identical() {
+        use fffmpeg_core::cpu::{available, Tier};
+        for (in_rate, out_rate) in [(44100u64, 48000u64), (48000, 44100), (8000, 48000), (48000, 16000), (44100, 44117)]
+        {
+            let g = gcd(in_rate as i64, out_rate as i64) as u64;
+            let (l, m) = (out_rate / g, in_rate / g);
+            let bank = Bank::build(l, m, &ResampleConfig::default());
+            assert_eq!(bank.interpolated, in_rate == 44100 && out_rate == 44117);
+            let half = bank.taps / 2;
+            let n_out = 3000usize;
+            let need = (n_out as u64 * m / l) as usize + bank.taps + 16;
+            let buf = noise(7, need, 0.9);
+            for (i0, p0) in [(0i64, 0u64), (5, l / 3)] {
+                let row0 = if bank.interpolated { 0 } else { (p0 as usize * 7) % bank.phases };
+                let mut want = vec![0f32; n_out];
+                bank.run_tier(Tier::Scalar, &buf, 1 - half as i64, i0, p0, row0, l, m, half, &mut want);
+                assert!(want.iter().any(|v| *v != 0.0));
+                for tier in available() {
+                    let mut got = vec![0f32; n_out];
+                    bank.run_tier(tier, &buf, 1 - half as i64, i0, p0, row0, l, m, half, &mut got);
+                    let same = got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(same, "{in_rate}->{out_rate} {tier:?}");
+                }
+                let mut got = vec![0f32; n_out];
+                bank.run(&buf, 1 - half as i64, i0, p0, row0, l, m, half, &mut got);
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{in_rate}->{out_rate}");
+            }
+        }
     }
 
     #[test]

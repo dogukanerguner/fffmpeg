@@ -17,6 +17,8 @@ use fffmpeg_core::{
 use std::path::PathBuf;
 use std::process::Command;
 
+mod he;
+
 // ------------------------------------------------------------------ helpers
 
 struct Lcg(u32);
@@ -1188,31 +1190,36 @@ fn program_config_in_the_audio_specific_config() {
 }
 
 #[test]
-fn he_aac_and_other_profiles_are_reported_unsupported() {
+fn unsupported_profiles_are_reported() {
     let mk = |asc: &[u8]| {
         let mut p = CodecParameters::new(CodecId::Aac);
         p.extradata = asc.to_vec();
         AacDecoder::new(&p, &Options::new())
     };
-    // AOT 5 (SBR), 24 kHz core, stereo, 48 kHz extension, AOT 2
-    assert!(matches!(mk(&[0x2b, 0x11, 0x88]), Err(Error::Unsupported(_))));
-    // AOT 29 (PS)
-    assert!(matches!(mk(&[0xeb, 0x09, 0x88]), Err(Error::Unsupported(_))));
     // AOT 1 (Main), AOT 4 (LTP)
     assert!(matches!(mk(&aac_make_asc(1, 44100, 2)), Err(Error::Unsupported(_))));
     assert!(matches!(mk(&aac_make_asc(4, 44100, 2)), Err(Error::Unsupported(_))));
-    // LC with backward compatible SBR signalling (sync extension 0x2b7, AOT 5, sbr present)
-    assert!(matches!(mk(&[0x13, 0x10, 0x56, 0xe5, 0x9d, 0x48, 0x80]), Err(Error::Unsupported(_))));
     // 960-sample frames
     assert!(matches!(mk(&[0x12, 0x14]), Err(Error::Unsupported(_))));
-    // plain LC is fine; the SBR configs open when the caller asks for the core only
+    // plain LC is fine, and so are the SBR configurations:
     assert!(mk(&[0x12, 0x10]).is_ok());
+    // AOT 5 (SBR), 24 kHz core, stereo, 48 kHz extension, AOT 2
+    assert!(mk(&[0x2b, 0x11, 0x88]).is_ok());
+    // AOT 29 (PS), 24 kHz core, mono
+    assert!(mk(&[0xeb, 0x09, 0x88]).is_ok());
+    // LC with backward compatible signalling (sync extension 0x2b7, AOT 5, SBR present)
+    assert!(mk(&[0x13, 0x10, 0x56, 0xe5, 0x9d, 0x48, 0x80]).is_ok());
+    // down-sampled SBR (the extension at the core's rate) is not implemented:
+    // AOT 5, 24 kHz core, stereo, 24 kHz extension
+    assert!(matches!(mk(&[0x2b, 0x13, 0x08]), Err(Error::Unsupported(_))));
+    // ... unless the caller asks for the core only
     let mut p = CodecParameters::new(CodecId::Aac);
-    p.extradata = vec![0x2b, 0x11, 0x88];
+    p.extradata = vec![0x2b, 0x13, 0x08];
     let mut o = Options::new();
     o.set("ignore_sbr", "1");
     assert!(AacDecoder::new(&p, &o).is_ok());
-    // SBR payload inside a fill element (implicit signalling) is detected while decoding
+    // an SBR payload in a fill element (implicit signalling) switches the tool on: an
+    // empty frame gives a block at twice the rate
     let mut w = BitWriter::new();
     w.put(3, 6);
     w.put(4, 2);
@@ -1221,7 +1228,7 @@ fn he_aac_and_other_profiles_are_reported_unsupported() {
     w.put(3, 7);
     let frame = w.finish();
     let mut dec = mk(&[0x12, 0x10]).unwrap();
-    assert!(matches!(dec.send_packet(&Packet::new(0, frame)), Err(Error::Unsupported(_))));
+    assert!(dec.send_packet(&Packet::new(0, frame)).is_ok());
 }
 
 #[test]
@@ -1442,17 +1449,19 @@ fn decodes_ffmpeg_and_audiotoolbox_streams_like_ffmpeg() {
             let st = check(&aac, 2, "AudioToolbox");
             assert!(st.short_blocks > 0 && st.tns_filters > 0, "{st:?}");
         }
-        // HE-AAC from AudioToolbox is recognised as such
+        // HE-AAC from AudioToolbox: twice the core's sample rate
         let he = dir.path("he.aac");
         let st = Command::new(&afconvert).args(["-f", "adts", "-d", "aach", "-b", "48000"]).arg(&wav).arg(&he).status();
         if matches!(st, Ok(s) if s.success()) {
             let frames = split_adts(&std::fs::read(&he).unwrap());
             let mut dec = AacDecoder::new(&CodecParameters::new(CodecId::Aac), &Options::new()).unwrap();
-            let unsupported = frames
-                .iter()
-                .take(5)
-                .any(|f| matches!(dec.send_packet(&Packet::new(0, f.clone())), Err(Error::Unsupported(_))));
-            assert!(unsupported, "HE-AAC stream was not detected");
+            let core_rate = parse_adts(&frames[0]).unwrap().sample_rate;
+            for f in frames.iter().take(5) {
+                dec.send_packet(&Packet::new(0, f.clone())).unwrap();
+                let a = dec.receive_frame().unwrap().into_audio().unwrap();
+                assert_eq!((a.sample_rate, a.samples()), (2 * core_rate, 2048));
+            }
+            assert_eq!(dec.stats.sbr_frames, 5);
         }
     } else {
         eprintln!("afconvert not found: skipping that part");

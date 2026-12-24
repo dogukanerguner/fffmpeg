@@ -126,11 +126,13 @@ impl Framing for Ac3 {
         h.sample_rate
     }
     fn compatible(a: &Ac3Header, b: &Ac3Header) -> bool {
-        a.eac3 == b.eac3 && a.sample_rate == b.sample_rate
+        // dependent E-AC-3 frames also extend an AC-3 core (7.1 on Blu-ray)
+        a.sample_rate == b.sample_rate && (a.eac3 == b.eac3 || a.dependent || b.dependent)
     }
     fn continues_packet(h: &Ac3Header) -> bool {
         h.dependent
     }
+    const KEEP_TRUNCATED: bool = true;
     fn params(h: &Ac3Header) -> CodecParameters {
         let id = if h.eac3 { CodecId::Eac3 } else { CodecId::Ac3 };
         let mut p = CodecParameters::audio(id, h.sample_rate, h.channels, SampleFormat::F32);
@@ -140,19 +142,68 @@ impl Framing for Ac3 {
     }
 }
 
+/// An AC-3 core with dependent E-AC-3 frames: handled as E-AC-3, like ffmpeg does.
+struct Hybrid;
+
+impl Framing for Hybrid {
+    type Header = Ac3Header;
+    const HEADER_LEN: usize = Ac3::HEADER_LEN;
+    const KEEP_TRUNCATED: bool = true;
+    fn parse(buf: &[u8]) -> Option<Ac3Header> {
+        Ac3::parse(buf)
+    }
+    fn frame_size(h: &Ac3Header) -> usize {
+        Ac3::frame_size(h)
+    }
+    fn samples(h: &Ac3Header) -> u32 {
+        Ac3::samples(h)
+    }
+    fn sample_rate(h: &Ac3Header) -> u32 {
+        Ac3::sample_rate(h)
+    }
+    fn compatible(a: &Ac3Header, b: &Ac3Header) -> bool {
+        Ac3::compatible(a, b)
+    }
+    fn continues_packet(h: &Ac3Header) -> bool {
+        Ac3::continues_packet(h)
+    }
+    fn params(h: &Ac3Header) -> CodecParameters {
+        let mut p = Ac3::params(h);
+        p.codec_id = CodecId::Eac3;
+        p
+    }
+}
+
+/// Does the buffer start with an AC-3 frame that is followed by a dependent E-AC-3
+/// frame? Dependent frames in front (a stream cut inside an access unit) are skipped.
+fn is_hybrid(mut buf: &[u8]) -> bool {
+    while let Some(h) = Ac3::parse(buf).filter(|h| h.dependent) {
+        buf = buf.get(h.frame_size..).unwrap_or(&[]);
+    }
+    let Some(first) = Ac3::parse(buf).filter(|h| !h.eac3) else { return false };
+    buf.get(first.frame_size..).and_then(Ac3::parse).is_some_and(|h| h.dependent && h.sample_rate == first.sample_rate)
+}
+
 /// Content probe for AC-3.
 pub fn probe(p: &ProbeData) -> u32 {
+    if is_hybrid(p.buf) {
+        return 0;
+    }
     probe_score::<Ac3>(p.buf, |h| !h.eac3)
 }
 
-/// Content probe for E-AC-3.
+/// Content probe for E-AC-3 (independent frames, or an AC-3 core with dependent frames).
 pub fn probe_eac3(p: &ProbeData) -> u32 {
-    probe_score::<Ac3>(p.buf, |h| h.eac3)
+    let hybrid = is_hybrid(p.buf);
+    probe_score::<Ac3>(p.buf, |h| !h.dependent && (h.eac3 || hybrid))
 }
 
-/// Demuxer factory (AC-3 and E-AC-3): one syncframe per packet, dependent E-AC-3
-/// substreams appended to their independent frame.
-pub fn open(input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
+/// Demuxer factory (AC-3 and E-AC-3): one access unit per packet, that is a syncframe
+/// with the dependent E-AC-3 frames that follow it.
+pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
+    if is_hybrid(input.peek(8192)?) {
+        return Ok(Box::new(FramedDemuxer::<Hybrid>::open(input)?));
+    }
     Ok(Box::new(FramedDemuxer::<Ac3>::open(input)?))
 }
 
@@ -262,6 +313,56 @@ mod tests {
         }
         d.seek(10 * 1536 * 1_000_000 / 48000 + 1000).unwrap();
         assert_eq!(d.read_packet().unwrap().pts, Some(10 * 1536));
+    }
+
+    #[test]
+    fn ac3_core_with_dependent_frames() {
+        // AC-3 core (128 bytes: 48 kHz, 32 kbit/s, bsid 8, 2/0) followed by a dependent
+        // E-AC-3 frame (32 bytes), as on Blu-ray 7.1 tracks
+        let core = |tag: u8| {
+            let mut f = vec![tag; 128];
+            f[..8].copy_from_slice(&[0x0b, 0x77, 0, 0, 0x00, 0x40, 0x40, 0x00]);
+            f
+        };
+        let dependent = |tag: u8| {
+            let mut f = vec![tag; 32];
+            f[..6].copy_from_slice(&[0x0b, 0x77, 0x40, 15, 0x34, 0x80]);
+            f
+        };
+        // the stream starts on a dependent frame whose core is missing
+        let mut raw = dependent(99);
+        for i in 0..20u8 {
+            raw.extend_from_slice(&core(i));
+            raw.extend_from_slice(&dependent(100 + i));
+        }
+        // ... and ends inside a dependent frame
+        raw.truncate(raw.len() - 10);
+        assert_eq!(probe(&ProbeData { buf: &raw[32..], filename: "x" }), 0);
+        assert_eq!(probe_eac3(&ProbeData { buf: &raw[32..], filename: "x" }), 90);
+        for start in [0, 32] {
+            let mut d = open(Input::from_memory(raw[start..].to_vec(), "x.eac3"), &Options::new()).unwrap();
+            assert_eq!(d.streams()[0].params.codec_id, CodecId::Eac3);
+            let packets = read_all(d.as_mut());
+            assert_eq!(packets.len(), 20, "start {start}");
+            for (i, p) in packets.iter().enumerate() {
+                let at = 32 + i * 160;
+                assert_eq!(p.data, raw[at..(at + 160).min(raw.len())], "packet {i}");
+                assert_eq!(p.pts, Some(i as i64 * 1536));
+            }
+        }
+        // a core frame cut short is kept as well
+        raw.truncate(raw.len() - 60);
+        let mut d = open(Input::from_memory(raw.clone(), "x.eac3"), &Options::new()).unwrap();
+        let packets = read_all(d.as_mut());
+        assert_eq!(packets.len(), 20);
+        assert_eq!(packets[19].data.len(), 160 - 70);
+        // plain AC-3 keeps its truncated last frame too and stays AC-3
+        let mut plain: Vec<u8> = (0..10u8).flat_map(core).collect();
+        plain.truncate(plain.len() - 50);
+        let mut d = open(Input::from_memory(plain, "x.ac3"), &Options::new()).unwrap();
+        assert_eq!(d.streams()[0].params.codec_id, CodecId::Ac3);
+        let packets = read_all(d.as_mut());
+        assert_eq!((packets.len(), packets[9].data.len()), (10, 78));
     }
 
     #[test]

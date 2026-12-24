@@ -328,6 +328,7 @@ pub struct PcmDecoder {
     channels: usize,
     sample_rate: u32,
     frame_bytes: usize,
+    channel_mask: u64,
     leftover: Vec<u8>,
     clock: DecClock,
     queue: VecDeque<Frame>,
@@ -343,6 +344,7 @@ pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn
         channels,
         sample_rate,
         frame_bytes: bytes * channels,
+        channel_mask: params.channel_mask,
         leftover: Vec::new(),
         clock: DecClock::new(sample_rate),
         queue: VecDeque::new(),
@@ -354,6 +356,7 @@ impl PcmDecoder {
     fn emit(&mut self, data: AudioData) {
         let n = data.samples();
         let mut frame = AudioFrame::new(data, self.sample_rate);
+        frame.channel_mask = self.channel_mask;
         self.clock.stamp(&mut frame, n);
         self.queue.push_back(Frame::Audio(frame));
     }

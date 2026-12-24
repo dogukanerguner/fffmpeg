@@ -1,15 +1,18 @@
 //! The two kernels of this crate that use CPU specific instructions, each with a
 //! portable twin that produces the same result:
 //!
-//! * CRC-32 with the ARMv8 CRC instructions;
-//! * PNG Paeth reconstruction of several rows at once with NEON.
+//! * CRC-32 with the ARMv8 CRC instructions, or by carry-less multiplication
+//!   (PCLMULQDQ, selected at run time) on x86-64;
+//! * PNG Paeth reconstruction of several rows at once with NEON or SSE2.
 //!
 //! This is the only module of the crate that contains `unsafe` code. Every `unsafe`
 //! block only executes instructions of a target feature that the `cfg` guarding it
-//! proves to be statically enabled; all memory access goes through bounds checked slices.
+//! proves to be statically enabled, or that was detected on the running CPU; all memory
+//! access goes through bounds checked slices.
 #![allow(unsafe_code)]
 
-/// Continue a CRC-32 (IEEE) with hardware support. `None` when this build has none.
+/// Continue a CRC-32 (IEEE) with hardware support. `None` when this build / CPU / input
+/// length has none.
 #[inline]
 pub(crate) fn crc32_update(crc: u32, data: &[u8]) -> Option<u32> {
     #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
@@ -30,10 +33,100 @@ pub(crate) fn crc32_update(crc: u32, data: &[u8]) -> Option<u32> {
         }
         Some(!c)
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if clmul::available() {
+            clmul::crc32_update(crc, data)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "crc"), target_arch = "x86_64")))]
     {
         let _ = (crc, data);
         None
+    }
+}
+
+/// CRC-32 by folding with carry-less multiplications (V. Gopal et al., "Fast CRC
+/// Computation for Generic Polynomials Using PCLMULQDQ Instruction", Intel 2009): four
+/// 128 bit lanes are folded over the input 64 bytes at a time, then reduced to 32 bits
+/// with a Barrett reduction.
+#[cfg(target_arch = "x86_64")]
+mod clmul {
+    use core::arch::x86_64::*;
+
+    /// Shortest input the folding handles.
+    const MIN: usize = 64;
+
+    /// Whether the running CPU has the instructions (and `FFFMPEG_SIMD` allows them).
+    #[inline]
+    pub(super) fn available() -> bool {
+        fffmpeg_core::cpu::tier() >= fffmpeg_core::cpu::Tier::Sse41 && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+
+    /// `None` for inputs shorter than 64 bytes. The caller checked [`available`].
+    #[inline]
+    pub(super) fn crc32_update(crc: u32, data: &[u8]) -> Option<u32> {
+        if data.len() < MIN {
+            return None;
+        }
+        let (blocks, tail) = data.split_at(data.len() & !15);
+        // SAFETY: `available` detected PCLMULQDQ and SSE4.1 on the running CPU.
+        let c = unsafe { fold(!crc, blocks) };
+        Some(crate::zlib::crc32_update_table(!c, tail))
+    }
+
+    #[inline(always)]
+    fn load(block: &[u8]) -> __m128i {
+        let b: [u8; 16] = block.try_into().unwrap_or([0; 16]);
+        // SAFETY: SSE2 is part of the x86-64 baseline; the pointer covers 16 bytes.
+        unsafe { _mm_loadu_si128(b.as_ptr().cast()) }
+    }
+
+    /// Fold `data` (a multiple of 16 bytes, at least 64) into the raw (not inverted)
+    /// CRC state `c` and return the new raw state.
+    #[target_feature(enable = "pclmulqdq,sse4.1")]
+    fn fold(c: u32, data: &[u8]) -> u32 {
+        // x^(n) mod P for the fold distances, bit reflected (see the paper).
+        let k1k2 = _mm_set_epi64x(0x0001_c6e4_1596, 0x0001_5444_2bd4);
+        let k3k4 = _mm_set_epi64x(0x0000_ccaa_009e, 0x0001_7519_97d0);
+        let k5 = _mm_set_epi64x(0, 0x0001_63cd_6124);
+        let poly = _mm_set_epi64x(0x0001_f701_1641, 0x0001_db71_0641);
+        let fold1 = |x: __m128i, k: __m128i, next: __m128i| -> __m128i {
+            let lo = _mm_clmulepi64_si128::<0x00>(x, k);
+            let hi = _mm_clmulepi64_si128::<0x11>(x, k);
+            _mm_xor_si128(_mm_xor_si128(hi, lo), next)
+        };
+        let mut quads = data.chunks_exact(64);
+        let Some(first) = quads.next() else { return c };
+        let mut x1 = _mm_xor_si128(load(&first[0..16]), _mm_cvtsi32_si128(c as i32));
+        let mut x2 = load(&first[16..32]);
+        let mut x3 = load(&first[32..48]);
+        let mut x4 = load(&first[48..64]);
+        for q in &mut quads {
+            x1 = fold1(x1, k1k2, load(&q[0..16]));
+            x2 = fold1(x2, k1k2, load(&q[16..32]));
+            x3 = fold1(x3, k1k2, load(&q[32..48]));
+            x4 = fold1(x4, k1k2, load(&q[48..64]));
+        }
+        // four lanes into one, then the remaining single blocks
+        x1 = fold1(x1, k3k4, x2);
+        x1 = fold1(x1, k3k4, x3);
+        x1 = fold1(x1, k3k4, x4);
+        for b in quads.remainder().chunks_exact(16) {
+            x1 = fold1(x1, k3k4, load(b));
+        }
+        // 128 -> 64 bits
+        let mask = _mm_setr_epi32(-1, 0, -1, 0);
+        let t = _mm_clmulepi64_si128::<0x10>(x1, k3k4);
+        x1 = _mm_xor_si128(_mm_srli_si128::<8>(x1), t);
+        let t = _mm_srli_si128::<4>(x1);
+        x1 = _mm_xor_si128(_mm_clmulepi64_si128::<0x00>(_mm_and_si128(x1, mask), k5), t);
+        // Barrett reduction to 32 bits
+        let t = _mm_and_si128(_mm_clmulepi64_si128::<0x10>(_mm_and_si128(x1, mask), poly), mask);
+        x1 = _mm_xor_si128(x1, _mm_clmulepi64_si128::<0x00>(t, poly));
+        _mm_extract_epi32::<1>(x1) as u32
     }
 }
 
@@ -55,28 +148,30 @@ pub(crate) const PAETH_ROWS: usize = 4;
 /// when this build / pixel size has no fast path.
 #[inline]
 pub(crate) fn unpaeth_rows(src: [&[u8]; PAETH_ROWS], above: &[u8], dst: [&mut [u8]; PAETH_ROWS], bpp: usize) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    #[cfg(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
     {
-        neon::unpaeth_rows(src, above, dst, bpp)
+        wavefront::unpaeth_rows(src, above, dst, bpp)
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(not(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")))]
     {
         let _ = (src, above, dst, bpp);
         false
     }
 }
 
+/// The vector primitives of the wavefront: eight byte lanes in a NEON `uint8x8_t`.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-mod neon {
-    use super::PAETH_ROWS as K;
+mod lanes {
     use core::arch::aarch64::*;
+
+    pub(super) type V = uint8x8_t;
 
     /// `x + paeth(a, b, c)` on eight byte lanes, without widening: with
     /// `pa = |b - c|` and `pb = |a - c|`, `pc = |(a - c) + (b - c)|` is `pa + pb` when
     /// both differences have the same sign and `|pa - pb|` otherwise. The saturating
     /// add is exact enough: a `pc` over 255 only needs to compare above `pa` and `pb`.
     #[inline(always)]
-    fn paeth_px(a: uint8x8_t, b: uint8x8_t, c: uint8x8_t, x: uint8x8_t) -> uint8x8_t {
+    pub(super) fn paeth_px(a: uint8x8_t, b: uint8x8_t, c: uint8x8_t, x: uint8x8_t) -> uint8x8_t {
         // SAFETY: NEON is statically enabled (see the `cfg` on this module).
         unsafe {
             let pa = vabd_u8(b, c);
@@ -90,32 +185,81 @@ mod neon {
     }
 
     #[inline(always)]
-    fn from_u64(v: u64) -> uint8x8_t {
+    pub(super) fn from_u64(v: u64) -> uint8x8_t {
         // SAFETY: NEON is statically enabled (see the `cfg` on this module).
         unsafe { vcreate_u8(v) }
     }
 
     #[inline(always)]
-    fn to_u64(v: uint8x8_t) -> u64 {
+    pub(super) fn to_u64(v: uint8x8_t) -> u64 {
         // SAFETY: NEON is statically enabled (see the `cfg` on this module).
         unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(v)) }
     }
+}
+
+/// The vector primitives of the wavefront: eight byte lanes in the low half of an SSE2
+/// register (SSE2 is part of the x86-64 baseline, so there is nothing to detect; wider
+/// vectors would not help, a pixel is at most four bytes and the rows are dependency
+/// chains).
+#[cfg(target_arch = "x86_64")]
+mod lanes {
+    use core::arch::x86_64::*;
+
+    pub(super) type V = __m128i;
+
+    /// `x + paeth(a, b, c)` on byte lanes, without widening; the same derivation as the
+    /// NEON version, with the unsigned comparisons expressed through `min` / `max`.
+    #[inline(always)]
+    pub(super) fn paeth_px(a: __m128i, b: __m128i, c: __m128i, x: __m128i) -> __m128i {
+        // SAFETY: SSE2 is always available on x86-64.
+        unsafe {
+            let abd = |p: __m128i, q: __m128i| _mm_or_si128(_mm_subs_epu8(p, q), _mm_subs_epu8(q, p));
+            let ge = |p: __m128i, q: __m128i| _mm_cmpeq_epi8(_mm_max_epu8(p, q), p);
+            let le = |p: __m128i, q: __m128i| _mm_cmpeq_epi8(_mm_min_epu8(p, q), p);
+            let sel = |m: __m128i, t: __m128i, f: __m128i| _mm_or_si128(_mm_and_si128(m, t), _mm_andnot_si128(m, f));
+            let pa = abd(b, c);
+            let pb = abd(a, c);
+            let same = _mm_cmpeq_epi8(ge(a, c), ge(b, c));
+            let pc = sel(same, _mm_adds_epu8(pa, pb), abd(pa, pb));
+            let take_a = _mm_and_si128(le(pa, pb), le(pa, pc));
+            let b_or_c = sel(le(pb, pc), b, c);
+            _mm_add_epi8(x, sel(take_a, a, b_or_c))
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn from_u64(v: u64) -> __m128i {
+        // SAFETY: SSE2 is always available on x86-64.
+        unsafe { _mm_cvtsi64_si128(v as i64) }
+    }
+
+    #[inline(always)]
+    pub(super) fn to_u64(v: __m128i) -> u64 {
+        // SAFETY: SSE2 is always available on x86-64.
+        unsafe { _mm_cvtsi128_si64(v) as u64 }
+    }
+}
+
+#[cfg(any(all(target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64"))]
+mod wavefront {
+    use super::lanes::{from_u64, paeth_px, to_u64, V};
+    use super::PAETH_ROWS as K;
 
     /// Load eight bytes; the lanes past the pixel hold the following bytes (harmless).
     #[inline(always)]
-    fn load8(row: &[u8], o: usize) -> uint8x8_t {
+    fn load8(row: &[u8], o: usize) -> V {
         let b: [u8; 8] = row[o..o + 8].try_into().unwrap_or([0; 8]);
         from_u64(u64::from_le_bytes(b))
     }
 
     #[inline(always)]
-    fn store4(row: &mut [u8], o: usize, v: uint8x8_t) {
+    fn store4(row: &mut [u8], o: usize, v: V) {
         row[o..o + 4].copy_from_slice(&(to_u64(v) as u32).to_le_bytes());
     }
 
     /// Load exactly `bpp` bytes.
     #[inline(always)]
-    fn load_exact(row: &[u8], o: usize, bpp: usize) -> uint8x8_t {
+    fn load_exact(row: &[u8], o: usize, bpp: usize) -> V {
         let mut t = [0u8; 8];
         t[..bpp].copy_from_slice(&row[o..o + bpp]);
         from_u64(u64::from_le_bytes(t))
@@ -133,8 +277,8 @@ mod neon {
         src: &[&[u8]; K],
         above: &[u8],
         dst: &mut [&mut [u8]; K],
-        left: &mut [uint8x8_t; K],
-        above_left: &mut [uint8x8_t; K],
+        left: &mut [V; K],
+        above_left: &mut [V; K],
     ) {
         for k in (0..K).rev() {
             if k > i || i - k >= w {
@@ -213,12 +357,41 @@ mod tests {
     fn hardware_crc_matches_the_table() {
         let mut st = 3u64;
         let data: Vec<u8> = (0..5000).map(|_| rng(&mut st) as u8).collect();
-        for (start, len) in [(0usize, 0usize), (0, 1), (1, 7), (3, 8), (0, 31), (5, 32), (2, 33), (0, 5000), (17, 4099)]
-        {
+        for (start, len) in [
+            (0usize, 0usize),
+            (0, 1),
+            (1, 7),
+            (3, 8),
+            (0, 31),
+            (5, 32),
+            (2, 33),
+            (1, 63),
+            (3, 64),
+            (0, 65),
+            (7, 80),
+            (2, 127),
+            (9, 128),
+            (4, 144),
+            (1, 255),
+            (0, 5000),
+            (17, 4099),
+        ] {
             let d = &data[start..start + len];
             let want = crate::zlib::crc32_update_table(0x1234_5678, d);
-            if let Some(got) = crc32_update(0x1234_5678, d) {
+            let got = crc32_update(0x1234_5678, d);
+            if let Some(got) = got {
                 assert_eq!(got, want, "start {start} len {len}");
+            }
+            // the carry-less multiplication path runs wherever the CPU has it
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(got.is_some(), clmul::available() && len >= 64, "start {start} len {len}");
+            // every split of the input into two calls gives the same value
+            for cut in [0usize, 1, 15, 16, 63, 64, 65, 127, 128, 1000] {
+                if cut > len {
+                    continue;
+                }
+                let first = crate::zlib::crc32_update(0x1234_5678, &d[..cut]);
+                assert_eq!(crate::zlib::crc32_update(first, &d[cut..]), want, "start {start} len {len} cut {cut}");
             }
         }
     }

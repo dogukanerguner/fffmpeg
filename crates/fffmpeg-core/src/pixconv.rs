@@ -8,8 +8,8 @@
 //! * NV12 / NV21 ⇄ YUV420P (and, through it, the pairs above),
 //! * packed RGB channel shuffles, and gray ⇄ RGB / planar YUV.
 //!
-//! They are fixed-point row kernels ([`kernels`], NEON on aarch64 with a
-//! bit-identical scalar twin) driven over row bands; large pictures spread their
+//! They are fixed-point row kernels ([`kernels`]: NEON on aarch64, SSE2 / SSSE3 /
+//! AVX2 on x86-64, each with a bit-identical scalar twin) driven over row bands; large pictures spread their
 //! bands over the rayon pool. Everything else goes through a generic floating
 //! point path that supports every [`PixelFormat`].
 use crate::error::{Error, Result};

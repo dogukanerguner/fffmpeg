@@ -3,14 +3,54 @@
 //! [`Input`] is a buffered reader that works on files, memory and non-seekable
 //! streams (stdin / pipes). [`Output`] is the matching writer.
 use crate::error::{Error, Result};
+use crate::options::Options;
 use std::fs::File;
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::sync::RwLock;
 
 enum Source {
     File(File),
     Mem(Cursor<Vec<u8>>),
     Stream(Box<dyn Read + Send + Sync>),
+    /// A seekable reader that is not a local file (HTTP with range requests, ...).
+    Seekable(Box<dyn ReadSeek>),
     Null,
+}
+
+/// A seekable byte source provided by a protocol handler.
+pub trait ReadSeek: Read + Seek + Send + Sync {}
+impl<T: Read + Seek + Send + Sync> ReadSeek for T {}
+
+/// Opens a URL of a registered scheme. The options carry protocol settings
+/// (`rw_timeout`, `user_agent`, `headers`, ...); unknown keys must be ignored.
+pub type ProtocolOpenFn = fn(url: &str, options: &Options) -> Result<Input>;
+
+static PROTOCOLS: RwLock<Vec<(&'static str, ProtocolOpenFn)>> = RwLock::new(Vec::new());
+
+/// Register a handler for `scheme://` URLs (`http`, `https`, ...). Later registrations win.
+pub fn register_protocol(scheme: &'static str, open: ProtocolOpenFn) {
+    let mut g = PROTOCOLS.write().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(s, _)| *s != scheme);
+    g.push((scheme, open));
+}
+
+/// The schemes that have a registered handler.
+pub fn registered_protocols() -> Vec<&'static str> {
+    PROTOCOLS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(s, _)| *s).collect()
+}
+
+/// The scheme of a URL (`https` for `https://host/x`), lower-cased. `None` for plain paths.
+pub fn url_scheme(url: &str) -> Option<String> {
+    let (scheme, _) = url.split_once("://")?;
+    let ok = !scheme.is_empty()
+        && scheme.as_bytes()[0].is_ascii_alphabetic()
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    ok.then(|| scheme.to_ascii_lowercase())
+}
+
+/// Is this a URL served by a network protocol (anything with a scheme other than `file`)?
+pub fn is_network_url(url: &str) -> bool {
+    url_scheme(url).is_some_and(|s| s != "file")
 }
 
 /// Buffered, optionally seekable byte source.
@@ -41,12 +81,30 @@ impl Input {
         Input { src, buf: vec![0u8; IN_BUF], rpos: 0, wend: 0, buf_pos: 0, seekable, size, name, at_eof: false }
     }
 
-    /// Open a file, or stdin for `-` / `pipe:0`.
+    /// Open a file, stdin for `-` / `pipe:0`, or a URL of a registered protocol.
     pub fn open(url: &str) -> Result<Input> {
+        Input::open_with(url, &Options::new())
+    }
+
+    /// Like [`Input::open`], passing protocol options (`rw_timeout`, `user_agent`, ...) to
+    /// the protocol handler. Local files ignore them.
+    pub fn open_with(url: &str, options: &Options) -> Result<Input> {
         if is_pipe_url(url) {
             return Ok(Input::from_reader(Box::new(io::stdin()), "pipe:0"));
         }
-        let path = url.strip_prefix("file:").unwrap_or(url);
+        if let Some(scheme) = url_scheme(url).filter(|s| s != "file") {
+            let handler = {
+                let g = PROTOCOLS.read().unwrap_or_else(|e| e.into_inner());
+                g.iter().find(|(s, _)| *s == scheme).map(|(_, f)| *f)
+            };
+            return match handler {
+                Some(open) => open(url, options),
+                None => {
+                    Err(Error::unsupported(format!("{url}: the '{scheme}' protocol is not available in this build")))
+                }
+            };
+        }
+        let path = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(url);
         let f = File::open(path).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("{path}: {e}"))))?;
         let meta = f.metadata()?;
         let regular = meta.is_file();
@@ -56,6 +114,11 @@ impl Input {
     pub fn from_memory(data: Vec<u8>, name: &str) -> Input {
         let size = data.len() as u64;
         Input::with_source(Source::Mem(Cursor::new(data)), true, Some(size), name.to_string())
+    }
+
+    /// Wrap a seekable reader that is not a local file. `size` is the total length when known.
+    pub fn from_seekable(r: Box<dyn ReadSeek>, size: Option<u64>, name: &str) -> Input {
+        Input::with_source(Source::Seekable(r), true, size, name.to_string())
     }
 
     /// Wrap a non-seekable stream.
@@ -95,6 +158,7 @@ impl Input {
                 Source::File(f) => f.read(dst),
                 Source::Mem(c) => c.read(dst),
                 Source::Stream(s) => s.read(dst),
+                Source::Seekable(s) => s.read(dst),
                 Source::Null => Ok(0),
             };
             match r {
@@ -138,6 +202,11 @@ impl Input {
         Ok(&self.buf[self.rpos..self.rpos + n])
     }
 
+    /// The bytes already buffered ahead of the read position (no I/O).
+    pub fn buffered(&self) -> &[u8] {
+        &self.buf[self.rpos..self.wend]
+    }
+
     /// True when no more bytes can be read.
     pub fn is_eof(&mut self) -> bool {
         matches!(self.peek(1), Ok(b) if b.is_empty())
@@ -160,6 +229,7 @@ impl Input {
                         Source::File(f) => f.read(out),
                         Source::Mem(c) => c.read(out),
                         Source::Stream(s) => s.read(out),
+                        Source::Seekable(s) => s.read(out),
                         Source::Null => Ok(0),
                     };
                     match r {
@@ -221,6 +291,7 @@ impl Input {
                 Source::File(f) => f.take(want).read_to_end(&mut v),
                 Source::Mem(c) => c.take(want).read_to_end(&mut v),
                 Source::Stream(s) => s.take(want).read_to_end(&mut v),
+                Source::Seekable(s) => s.take(want).read_to_end(&mut v),
                 Source::Null => Ok(0),
             }? as u64;
             self.buf_pos += got;
@@ -347,6 +418,9 @@ impl Input {
             }
             Source::Mem(c) => {
                 c.seek(SeekFrom::Start(pos))?;
+            }
+            Source::Seekable(s) => {
+                s.seek(SeekFrom::Start(pos))?;
             }
             _ => return Err(Error::unsupported("seek")),
         }

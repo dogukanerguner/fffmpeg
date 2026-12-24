@@ -676,10 +676,16 @@ impl PlaneScaler {
         let ch = ch.max(1);
         let mut h = build_axis(sw, dw, kernel, pos.0, pos.1, true);
         let v = build_axis(sh, dh, kernel, pos.2, pos.3, false);
-        // The periodic path pays off through its NEON kernels; its portable form (kept
-        // as the bit-exact reference in the tests) is slower than the generic code
-        // below, so other targets stay on the generic path.
-        let fast = if ch == 1 && cfg!(target_arch = "aarch64") { PeriodicH::detect(&mut h, sw, dw) } else { None };
+        // The periodic path pays off through its NEON and SSSE3 / AVX2 kernels; its
+        // portable form (kept as the bit-exact reference in the tests) is slower than
+        // the generic code below, so other targets stay on the generic path. On x86-64
+        // the choice does not depend on the CPU: one without SSSE3 runs the portable
+        // form, so that every tier produces the same picture.
+        let fast = if ch == 1 && cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+            PeriodicH::detect(&mut h, sw, dw)
+        } else {
+            None
+        };
         let mode = if h.identity && v.identity {
             Mode::Copy
         } else if h.identity {

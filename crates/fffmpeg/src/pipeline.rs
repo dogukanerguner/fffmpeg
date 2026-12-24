@@ -159,13 +159,29 @@ pub fn open_demuxer(
     if let Some(name) = forced_format {
         let desc =
             reg.demuxer_by_name(name).ok_or_else(|| Error::not_found(format!("unknown input format '{name}'")))?;
-        let input = if desc.no_file { Input::null(url) } else { Input::open(url)? };
+        let input = if desc.no_file { Input::null(url) } else { Input::open_with(url, options)? };
         let d = (desc.demuxer.unwrap())(input, options).map_err(|e| annotate(url, e))?;
         return Ok((desc, d));
     }
-    match Input::open(url) {
+    if fffmpeg_core::io::is_network_url(url) {
+        // A playlist URL is fetched by its own demuxer: do not download it twice for probing.
+        if let Some((desc, score)) = reg.probe(&ProbeData { buf: &[], filename: url }) {
+            if desc.no_file && score >= fffmpeg_core::PROBE_EXTENSION {
+                let d = (desc.demuxer.unwrap())(Input::null(url), options).map_err(|e| annotate(url, e))?;
+                return Ok((desc, d));
+            }
+        }
+    }
+    match Input::open_with(url, options) {
         Ok(mut input) => {
-            let head = input.peek(256 * 1024).map(|b| b.to_vec()).unwrap_or_default();
+            // A source that fails while probing (stalled or dropped connection) still gets
+            // probed with what arrived; with nothing at all the I/O error is the answer.
+            let peeked = input.peek(256 * 1024).map(|b| b.to_vec());
+            let head = match peeked {
+                Ok(b) => b,
+                Err(e) if input.buffered().is_empty() => return Err(e),
+                Err(_) => input.buffered().to_vec(),
+            };
             let (desc, _score) = reg.probe(&ProbeData { buf: &head, filename: url }).ok_or_else(|| {
                 Error::invalid(format!("{url}: could not detect the input format (use -f to force one)"))
             })?;
@@ -721,13 +737,15 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
             }
         }
         MediaType::Audio => {
+            // channels first: the mixer sees the layout and the downmix levels of the
+            // decoded frames, and a downmix leaves fewer channels to resample
+            if let Some(c) = fo.get_for("ac", id) {
+                let n: u16 = c.parse().map_err(|_| Error::arg(format!("invalid channel count '{c}'")))?;
+                parts.push(format!("achannels={n}:normalize=auto"));
+            }
             if let Some(r) = fo.get_for("ar", id) {
                 let hz = parse_size(r).ok_or_else(|| Error::arg(format!("invalid sample rate '{r}'")))?;
                 parts.push(format!("aresample={hz}"));
-            }
-            if let Some(c) = fo.get_for("ac", id) {
-                let n: u16 = c.parse().map_err(|_| Error::arg(format!("invalid channel count '{c}'")))?;
-                parts.push(format!("achannels={n}"));
             }
             if let Some(v) = fo.get_for("vol", id) {
                 let n: f64 = v.parse().map_err(|_| Error::arg(format!("invalid volume '{v}'")))?;
@@ -1574,6 +1592,24 @@ fn encode_frame(
             st.last_pts = Some(pts);
         }
         Frame::Audio(a) => {
+            // A channel mixing matrix is normalised only when the audio passes through
+            // an integer format (ffmpeg's rule: integer output, or 8 / 16 bit input).
+            if a.int_gain != 1.0 {
+                let integer =
+                    !st.sample_fmt.is_float() || matches!(src_fmt, Some(SampleFormat::U8 | SampleFormat::S16));
+                if integer {
+                    let gain = a.int_gain;
+                    let mut data = std::mem::replace(&mut a.data, fffmpeg_core::AudioData::F32(Vec::new()))
+                        .convert(SampleFormat::F32);
+                    if let fffmpeg_core::AudioData::F32(planes) = &mut data {
+                        for v in planes.iter_mut().flatten() {
+                            *v *= gain;
+                        }
+                    }
+                    a.data = data;
+                }
+                a.int_gain = 1.0;
+            }
             if a.format() != st.sample_fmt {
                 a.data = a.data.convert(st.sample_fmt);
             }
@@ -2312,6 +2348,10 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                     let forced_rate = o.fo.get_for("r", st.ident).and_then(Rational::parse).filter(|r| r.is_valid());
                     let sample_fmt_req = o.fo.get_for("sample_fmt", st.ident).and_then(SampleFormat::from_name);
                     let threads = o.fo.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
+                    // The null muxer throws the picture away: do not pack it into a packet first.
+                    if o.format.name == "null" && enc.name == "rawvideo" {
+                        options.set("discard", "1");
+                    }
                     let job = EncJob {
                         label: format!("out#{}:{}/{}", o.index, si, enc.name),
                         out_index: si,
@@ -2388,7 +2428,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
             let dec_threads: usize = inp.opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
             let mut dopts = inp.opts.private_options(INPUT_KNOWN, Some(ident_of(&inp.streams, s)));
             dopts.set("threads", dec_threads.to_string());
-            // Single-threaded software H.264: decode closed GOPs on several cores.
+            // Single-threaded software H.264 (OpenH264): decode closed GOPs on several cores.
+            // The native "h264" decoder threads by frame itself and takes `threads` directly.
             let gop_parallel = |d: &fffmpeg_core::registry::CodecDesc| {
                 dec_threads != 1 && !few_frames && crate::gopdec::is_supported(d.id) && d.name == "libopenh264"
             };
@@ -2404,10 +2445,32 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                         (d.decoder.unwrap())(&stream.params, &dopts)
                     }
                 }
-                None => match reg.decoder(stream.params.codec_id) {
+                None => match {
+                    // `-hwaccel none` keeps to software decoders, `-hwaccel videotoolbox` / `auto`
+                    // asks for the hardware one; without the option the registry's order decides.
+                    let id = stream.params.codec_id;
+                    let is_hw = |c: &&fffmpeg_core::registry::CodecDesc| c.name.contains("videotoolbox");
+                    let all = || reg.codecs.iter().filter(move |c| c.id == id && c.decoder.is_some());
+                    match inp.opts.get("hwaccel") {
+                        Some("none") => {
+                            all().filter(|c| !is_hw(c)).max_by_key(|c| c.priority).or_else(|| reg.decoder(id))
+                        }
+                        Some(_) => all().filter(is_hw).max_by_key(|c| c.priority).or_else(|| reg.decoder(id)),
+                        None => reg.decoder(id),
+                    }
+                } {
                     Some(d) if gop_parallel(d) => {
-                        crate::gopdec::GopParallelDecoder::new(d.decoder.unwrap(), &stream.params, &dopts, dec_threads)
-                            .map(|p| Box::new(p) as Box<dyn Decoder>)
+                        match crate::gopdec::GopParallelDecoder::new(
+                            d.decoder.unwrap(),
+                            &stream.params,
+                            &dopts,
+                            dec_threads,
+                        ) {
+                            Ok(p) => Ok(Box::new(p) as Box<dyn Decoder>),
+                            // This decoder cannot handle the stream: let the registry try the others.
+                            Err(Error::Unsupported(_)) => reg.make_decoder(&stream.params, &dopts),
+                            Err(e) => Err(e),
+                        }
                     }
                     // Packets of these codecs are independent: decode them on several cores, in order.
                     Some(d)
@@ -2427,9 +2490,31 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                         .max_by_key(|c| c.priority)
                         .and_then(|c| (c.decoder.unwrap())(&stream.params, &dopts).ok())
                         .map_or_else(|| reg.make_decoder(&stream.params, &dopts), Ok),
-                    _ => reg.make_decoder(&stream.params, &dopts),
+                    // The chosen decoder first; the registry's fallback chain when it declines the stream.
+                    Some(d) => match (d.decoder.unwrap())(&stream.params, &dopts) {
+                        Err(Error::Unsupported(_)) => reg.make_decoder(&stream.params, &dopts),
+                        r => r,
+                    },
+                    None => reg.make_decoder(&stream.params, &dopts),
                 },
             }
+            .or_else(|e| {
+                // Last resort on macOS: the system's own software decoder (interlaced H.264 and
+                // other streams that neither the hardware nor our decoders take).
+                let user_chose = inp.opts.get_for("c", ident_of(&inp.streams, s)).is_some();
+                let vt = reg
+                    .codecs
+                    .iter()
+                    .find(|c| c.id == stream.params.codec_id && c.decoder.is_some() && c.name.contains("videotoolbox"));
+                match (e, vt) {
+                    (Error::Unsupported(m), Some(vt)) if !user_chose => {
+                        let mut o = dopts.clone();
+                        o.set("allow_sw", "1");
+                        (vt.decoder.unwrap())(&stream.params, &o).map_err(|_| Error::Unsupported(m))
+                    }
+                    (e, _) => Err(e),
+                }
+            })
             .map_err(|e| match e {
                 Error::NotFound(m) => Error::NotFound(format!("stream #{f}:{s}: {m}")),
                 other => Error::InvalidData(format!(

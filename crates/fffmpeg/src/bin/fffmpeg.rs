@@ -49,9 +49,22 @@ Per file (place before the file they apply to):
   -stream_loop N, -re, -itsoffset T           input looping / realtime / offset
   Any other `-option value` is passed to the (de)muxer and codecs (crf, preset, g, movflags ...).
 
+Network input (http://, https://, HLS playlists; before -i):
+  -rw_timeout USEC        socket read / write timeout in microseconds (error when exceeded)
+  -user_agent STR, -referer URL, -headers \"K: V\\r\\n...\", -cookies STR
+  -reconnect 1            reconnect on read errors, including timeouts
+  -reconnect_streamed 1   also for streams without range support
+  -reconnect_delay_max S  give up when the back-off delay exceeds S seconds
+  -seekable -1|0|1        range request seeking: auto / never / always
+  -http_persistent 0|1    keep connections alive (default 1)
+  -live_start_index N     HLS live: start N segments from the end (default -3)
+  -max_reload N           HLS live: idle playlist reloads before giving up (default 3)
+  -hls_variant N          HLS: play variant N of the master playlist (default: highest bandwidth)
+  -fflags +discardcorrupt drop packets damaged by transport stream errors
+
 Information:
   -version  -formats  -demuxers  -muxers  -codecs  -encoders  -decoders
-  -filters  -pix_fmts  -sample_fmts  -h
+  -filters  -pix_fmts  -sample_fmts  -protocols  -h
 
 Examples:
   fffmpeg -i in.mov out.mp4
@@ -121,6 +134,17 @@ fn list(cl: &CommandLine) -> Option<String> {
                 d.long_name
             );
         }
+        return Some(s);
+    }
+    if cl.global_flag("protocols") {
+        let mut input = vec!["file", "pipe"];
+        input.extend(fffmpeg_core::io::registered_protocols());
+        input.sort_unstable();
+        s.push_str("Supported file protocols:\nInput:\n");
+        for p in input {
+            let _ = writeln!(s, "  {p}");
+        }
+        s.push_str("Output:\n  file\n  pipe\n");
         return Some(s);
     }
     if cl.global_flag("filters") {

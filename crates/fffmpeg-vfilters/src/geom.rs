@@ -396,7 +396,83 @@ fn reverse_bytes(row: &mut [u8]) {
     row[i..j].reverse();
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+/// Reverse a row of bytes with the best kernel of the running CPU.
+#[cfg(target_arch = "x86_64")]
+fn reverse_bytes(row: &mut [u8]) {
+    reverse_bytes_tier(fffmpeg_core::cpu::tier(), row)
+}
+
+/// [`reverse_bytes`] on a given tier, which must not exceed what the CPU supports.
+#[cfg(target_arch = "x86_64")]
+fn reverse_bytes_tier(tier: fffmpeg_core::cpu::Tier, row: &mut [u8]) {
+    use fffmpeg_core::cpu::Tier;
+    if row.len() < 32 || tier < Tier::Ssse3 {
+        row.reverse();
+    } else if tier >= Tier::Avx2 {
+        // SAFETY: the CPU supports AVX2 (the caller's contract).
+        unsafe { x86_reverse::avx2(row) }
+    } else {
+        // SAFETY: the CPU supports SSSE3 (the caller's contract).
+        unsafe { x86_reverse::ssse3(row) }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_reverse {
+    use core::arch::x86_64::*;
+
+    /// Swap reversed 16 byte blocks from both ends of `row[i..j]`, then reverse the
+    /// middle.
+    #[inline(always)]
+    unsafe fn tail(row: &mut [u8], mut i: usize, mut j: usize) {
+        let p = row.as_mut_ptr();
+        let rev = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        while j - i >= 32 {
+            // SAFETY: `i + 16 <= j - 16` and `j <= row.len()`, so both 16 byte blocks
+            // are inside the row and do not overlap; both are loaded before either is
+            // stored.
+            let a = _mm_shuffle_epi8(_mm_loadu_si128(p.add(i) as *const __m128i), rev);
+            let b = _mm_shuffle_epi8(_mm_loadu_si128(p.add(j - 16) as *const __m128i), rev);
+            _mm_storeu_si128(p.add(i) as *mut __m128i, b);
+            _mm_storeu_si128(p.add(j - 16) as *mut __m128i, a);
+            i += 16;
+            j -= 16;
+        }
+        row[i..j].reverse();
+    }
+
+    /// # Safety
+    /// The CPU supports SSSE3.
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn ssse3(row: &mut [u8]) {
+        tail(row, 0, row.len());
+    }
+
+    /// # Safety
+    /// The CPU supports AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn avx2(row: &mut [u8]) {
+        let (mut i, mut j) = (0usize, row.len());
+        let p = row.as_mut_ptr();
+        let rev = _mm256_setr_epi8(
+            15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        );
+        while j - i >= 64 {
+            // SAFETY: `i + 32 <= j - 32` and `j <= row.len()`: two disjoint 32 byte
+            // blocks inside the row, both loaded before either is stored. The shuffle
+            // reverses each 128-bit half, the permute swaps the halves.
+            let a = _mm256_shuffle_epi8(_mm256_loadu_si256(p.add(i) as *const __m256i), rev);
+            let b = _mm256_shuffle_epi8(_mm256_loadu_si256(p.add(j - 32) as *const __m256i), rev);
+            _mm256_storeu_si256(p.add(i) as *mut __m256i, _mm256_permute4x64_epi64::<0b01_00_11_10>(b));
+            _mm256_storeu_si256(p.add(j - 32) as *mut __m256i, _mm256_permute4x64_epi64::<0b01_00_11_10>(a));
+            i += 32;
+            j -= 32;
+        }
+        tail(row, i, j);
+    }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn reverse_bytes(row: &mut [u8]) {
     row.reverse();
 }
@@ -1330,6 +1406,18 @@ mod tests {
             reverse_bytes(&mut a);
             b.reverse();
             assert_eq!(a, b, "length {n}");
+        }
+        // Every tier of the x86-64 kernels, every length around their block sizes.
+        #[cfg(target_arch = "x86_64")]
+        for t in fffmpeg_core::cpu::available() {
+            for n in (0usize..200).chain([255, 256, 257, 641, 1280]) {
+                let src: Vec<u8> = (0..n).map(|i| (i * 7 + 3) as u8).collect();
+                let mut a = src.clone();
+                let mut b = src.clone();
+                reverse_bytes_tier(t, &mut a);
+                b.reverse();
+                assert_eq!(a, b, "length {n} {t:?}");
+            }
         }
     }
 
