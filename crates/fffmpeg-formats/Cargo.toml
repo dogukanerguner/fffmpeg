@@ -1,0 +1,10 @@
+[package]
+name = "fffmpeg-formats"
+description = "FFFmpeg: AVI, FLV, IVF, raw H.264/HEVC and subtitle formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true

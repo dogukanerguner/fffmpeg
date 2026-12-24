@@ -1,0 +1,10 @@
+[package]
+name = "fffmpeg-videotoolbox"
+description = "FFFmpeg: Apple VideoToolbox / AudioToolbox hardware codecs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true

@@ -1,0 +1,677 @@
+//! Buffered byte I/O used by demuxers and muxers.
+//!
+//! [`Input`] is a buffered reader that works on files, memory and non-seekable
+//! streams (stdin / pipes). [`Output`] is the matching writer.
+use crate::error::{Error, Result};
+use std::fs::File;
+use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+
+enum Source {
+    File(File),
+    Mem(Cursor<Vec<u8>>),
+    Stream(Box<dyn Read + Send + Sync>),
+    Null,
+}
+
+/// Buffered, optionally seekable byte source.
+pub struct Input {
+    src: Source,
+    buf: Vec<u8>,
+    /// Read cursor inside `buf`.
+    rpos: usize,
+    /// End of valid data inside `buf`.
+    wend: usize,
+    /// Stream offset of `buf[0]`.
+    buf_pos: u64,
+    seekable: bool,
+    size: Option<u64>,
+    name: String,
+    at_eof: bool,
+}
+
+const IN_BUF: usize = 128 * 1024;
+
+/// Is this URL the standard input / output pipe?
+pub fn is_pipe_url(url: &str) -> bool {
+    matches!(url, "-" | "pipe:" | "pipe:0" | "pipe:1" | "/dev/stdin" | "/dev/stdout")
+}
+
+impl Input {
+    fn with_source(src: Source, seekable: bool, size: Option<u64>, name: String) -> Input {
+        Input { src, buf: vec![0u8; IN_BUF], rpos: 0, wend: 0, buf_pos: 0, seekable, size, name, at_eof: false }
+    }
+
+    /// Open a file, or stdin for `-` / `pipe:0`.
+    pub fn open(url: &str) -> Result<Input> {
+        if is_pipe_url(url) {
+            return Ok(Input::from_reader(Box::new(io::stdin()), "pipe:0"));
+        }
+        let path = url.strip_prefix("file:").unwrap_or(url);
+        let f = File::open(path).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("{path}: {e}"))))?;
+        let meta = f.metadata()?;
+        let regular = meta.is_file();
+        Ok(Input::with_source(Source::File(f), regular, regular.then_some(meta.len()), url.to_string()))
+    }
+
+    pub fn from_memory(data: Vec<u8>, name: &str) -> Input {
+        let size = data.len() as u64;
+        Input::with_source(Source::Mem(Cursor::new(data)), true, Some(size), name.to_string())
+    }
+
+    /// Wrap a non-seekable stream.
+    pub fn from_reader(r: Box<dyn Read + Send + Sync>, name: &str) -> Input {
+        Input::with_source(Source::Stream(r), false, None, name.to_string())
+    }
+
+    /// An input with no bytes: for demuxers that do not read a single file (lavfi, image sequences).
+    pub fn null(name: &str) -> Input {
+        Input::with_source(Source::Null, false, Some(0), name.to_string())
+    }
+
+    /// The URL / file name this input was opened with.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn is_seekable(&self) -> bool {
+        self.seekable
+    }
+    /// Total size in bytes, when known.
+    pub fn size(&self) -> Option<u64> {
+        self.size
+    }
+    /// Current read position.
+    pub fn tell(&self) -> u64 {
+        self.buf_pos + self.rpos as u64
+    }
+    /// Bytes left until the end, when the size is known.
+    pub fn remaining(&self) -> Option<u64> {
+        self.size.map(|s| s.saturating_sub(self.tell()))
+    }
+
+    fn raw_read(&mut self, out_start: usize) -> io::Result<usize> {
+        let dst = &mut self.buf[out_start..];
+        loop {
+            let r = match &mut self.src {
+                Source::File(f) => f.read(dst),
+                Source::Mem(c) => c.read(dst),
+                Source::Stream(s) => s.read(dst),
+                Source::Null => Ok(0),
+            };
+            match r {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+
+    /// Make sure at least `n` bytes are buffered (fewer only at EOF). Returns the available count.
+    fn fill(&mut self, n: usize) -> Result<usize> {
+        let avail = self.wend - self.rpos;
+        if avail >= n {
+            return Ok(avail);
+        }
+        // compact
+        if self.rpos > 0 {
+            self.buf.copy_within(self.rpos..self.wend, 0);
+            self.buf_pos += self.rpos as u64;
+            self.wend -= self.rpos;
+            self.rpos = 0;
+        }
+        if self.buf.len() < n {
+            self.buf.resize(n.next_power_of_two().max(IN_BUF), 0);
+        }
+        while self.wend < n && !self.at_eof {
+            let got = self.raw_read(self.wend)?;
+            if got == 0 {
+                self.at_eof = true;
+                break;
+            }
+            self.wend += got;
+        }
+        Ok(self.wend - self.rpos)
+    }
+
+    /// Look at the next `n` bytes without consuming them. Shorter at EOF.
+    pub fn peek(&mut self, n: usize) -> Result<&[u8]> {
+        let avail = self.fill(n)?;
+        let n = n.min(avail);
+        Ok(&self.buf[self.rpos..self.rpos + n])
+    }
+
+    /// True when no more bytes can be read.
+    pub fn is_eof(&mut self) -> bool {
+        matches!(self.peek(1), Ok(b) if b.is_empty())
+    }
+
+    /// Read up to `out.len()` bytes; 0 means EOF.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let avail = self.wend - self.rpos;
+        if avail == 0 {
+            // Large reads bypass the buffer.
+            if out.len() >= IN_BUF && !self.at_eof {
+                self.buf_pos += self.rpos as u64;
+                self.rpos = 0;
+                self.wend = 0;
+                let r = loop {
+                    let r = match &mut self.src {
+                        Source::File(f) => f.read(out),
+                        Source::Mem(c) => c.read(out),
+                        Source::Stream(s) => s.read(out),
+                        Source::Null => Ok(0),
+                    };
+                    match r {
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        other => break other?,
+                    }
+                };
+                if r == 0 {
+                    self.at_eof = true;
+                }
+                self.buf_pos += r as u64;
+                return Ok(r);
+            }
+            if self.fill(1)? == 0 {
+                return Ok(0);
+            }
+        }
+        let avail = self.wend - self.rpos;
+        let n = avail.min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.rpos..self.rpos + n]);
+        self.rpos += n;
+        Ok(n)
+    }
+
+    /// Fill `out` completely or fail with [`Error::Eof`].
+    pub fn read_exact(&mut self, out: &mut [u8]) -> Result<()> {
+        let mut done = 0;
+        while done < out.len() {
+            let n = self.read(&mut out[done..])?;
+            if n == 0 {
+                return Err(Error::Eof);
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Read exactly `n` bytes into a new vector ([`Error::Eof`] if short).
+    pub fn read_vec(&mut self, n: usize) -> Result<Vec<u8>> {
+        // Guard against absurd allocations from corrupt size fields.
+        if let Some(rem) = self.remaining() {
+            if self.seekable && n as u64 > rem {
+                return Err(Error::Eof);
+            }
+        }
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| Error::invalid("allocation too large"))?;
+        v.resize(n, 0);
+        self.read_exact(&mut v)?;
+        Ok(v)
+    }
+
+    /// Read up to `n` bytes (shorter at EOF).
+    pub fn read_up_to(&mut self, n: usize) -> Result<Vec<u8>> {
+        let mut v = vec![0u8; n];
+        let mut done = 0;
+        while done < n {
+            let r = self.read(&mut v[done..])?;
+            if r == 0 {
+                break;
+            }
+            done += r;
+        }
+        v.truncate(done);
+        Ok(v)
+    }
+
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut tmp = vec![0u8; IN_BUF];
+        loop {
+            let n = self.read(&mut tmp)?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        Ok(out)
+    }
+
+    /// Read bytes up to and including `delim` (at most `max` bytes). Empty at EOF.
+    pub fn read_until(&mut self, delim: u8, max: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        while out.len() < max {
+            if self.rpos == self.wend && self.fill(1)? == 0 {
+                break;
+            }
+            let chunk = &self.buf[self.rpos..self.wend];
+            let limit = chunk.len().min(max - out.len());
+            match chunk[..limit].iter().position(|&b| b == delim) {
+                Some(i) => {
+                    out.extend_from_slice(&chunk[..=i]);
+                    self.rpos += i + 1;
+                    break;
+                }
+                None => {
+                    out.extend_from_slice(&chunk[..limit]);
+                    self.rpos += limit;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read a text line without the trailing `\n` / `\r\n`. `None` at EOF.
+    pub fn read_line(&mut self) -> Result<Option<String>> {
+        let mut raw = self.read_until(b'\n', 1 << 20)?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+        }
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+    }
+
+    /// Skip `n` bytes forward.
+    pub fn skip(&mut self, n: u64) -> Result<()> {
+        let avail = (self.wend - self.rpos) as u64;
+        if n <= avail {
+            self.rpos += n as usize;
+            return Ok(());
+        }
+        if self.seekable {
+            return self.seek(self.tell() + n);
+        }
+        let mut left = n - avail;
+        self.rpos = self.wend;
+        while left > 0 {
+            let got = self.fill(1)?;
+            if got == 0 {
+                return Err(Error::Eof);
+            }
+            let take = (got as u64).min(left) as usize;
+            self.rpos += take;
+            left -= take as u64;
+        }
+        Ok(())
+    }
+
+    /// Seek to an absolute position. Non-seekable inputs only support positions
+    /// still inside the buffer, or forward skips.
+    pub fn seek(&mut self, pos: u64) -> Result<()> {
+        let buf_end = self.buf_pos + self.wend as u64;
+        if pos >= self.buf_pos && pos <= buf_end {
+            self.rpos = (pos - self.buf_pos) as usize;
+            return Ok(());
+        }
+        if !self.seekable {
+            if pos > buf_end {
+                return self.skip(pos - self.tell());
+            }
+            return Err(Error::unsupported(format!("cannot seek backwards in non-seekable input '{}'", self.name)));
+        }
+        match &mut self.src {
+            Source::File(f) => {
+                f.seek(SeekFrom::Start(pos))?;
+            }
+            Source::Mem(c) => {
+                c.seek(SeekFrom::Start(pos))?;
+            }
+            _ => return Err(Error::unsupported("seek")),
+        }
+        self.buf_pos = pos;
+        self.rpos = 0;
+        self.wend = 0;
+        self.at_eof = false;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn read_u8(&mut self) -> Result<u8> {
+        if self.rpos < self.wend {
+            let b = self.buf[self.rpos];
+            self.rpos += 1;
+            return Ok(b);
+        }
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+    #[inline]
+    fn arr<const N: usize>(&mut self) -> Result<[u8; N]> {
+        if self.wend - self.rpos >= N {
+            let mut a = [0u8; N];
+            a.copy_from_slice(&self.buf[self.rpos..self.rpos + N]);
+            self.rpos += N;
+            return Ok(a);
+        }
+        let mut a = [0u8; N];
+        self.read_exact(&mut a)?;
+        Ok(a)
+    }
+    pub fn read_tag(&mut self) -> Result<[u8; 4]> {
+        self.arr::<4>()
+    }
+    pub fn read_u16be(&mut self) -> Result<u16> {
+        Ok(u16::from_be_bytes(self.arr()?))
+    }
+    pub fn read_u16le(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.arr()?))
+    }
+    pub fn read_i16be(&mut self) -> Result<i16> {
+        Ok(i16::from_be_bytes(self.arr()?))
+    }
+    pub fn read_i16le(&mut self) -> Result<i16> {
+        Ok(i16::from_le_bytes(self.arr()?))
+    }
+    pub fn read_u24be(&mut self) -> Result<u32> {
+        let a: [u8; 3] = self.arr()?;
+        Ok(u32::from_be_bytes([0, a[0], a[1], a[2]]))
+    }
+    pub fn read_u24le(&mut self) -> Result<u32> {
+        let a: [u8; 3] = self.arr()?;
+        Ok(u32::from_le_bytes([a[0], a[1], a[2], 0]))
+    }
+    pub fn read_u32be(&mut self) -> Result<u32> {
+        Ok(u32::from_be_bytes(self.arr()?))
+    }
+    pub fn read_u32le(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.arr()?))
+    }
+    pub fn read_i32be(&mut self) -> Result<i32> {
+        Ok(i32::from_be_bytes(self.arr()?))
+    }
+    pub fn read_i32le(&mut self) -> Result<i32> {
+        Ok(i32::from_le_bytes(self.arr()?))
+    }
+    pub fn read_u64be(&mut self) -> Result<u64> {
+        Ok(u64::from_be_bytes(self.arr()?))
+    }
+    pub fn read_u64le(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.arr()?))
+    }
+    pub fn read_i64be(&mut self) -> Result<i64> {
+        Ok(i64::from_be_bytes(self.arr()?))
+    }
+    pub fn read_i64le(&mut self) -> Result<i64> {
+        Ok(i64::from_le_bytes(self.arr()?))
+    }
+    pub fn read_f32be(&mut self) -> Result<f32> {
+        Ok(f32::from_be_bytes(self.arr()?))
+    }
+    pub fn read_f32le(&mut self) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.arr()?))
+    }
+    pub fn read_f64be(&mut self) -> Result<f64> {
+        Ok(f64::from_be_bytes(self.arr()?))
+    }
+    pub fn read_f64le(&mut self) -> Result<f64> {
+        Ok(f64::from_le_bytes(self.arr()?))
+    }
+}
+
+impl Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        Input::read(self, buf).map_err(to_io)
+    }
+}
+
+impl Seek for Input {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::Current(d) => self.tell() as i128 + d as i128,
+            SeekFrom::End(d) => match self.size {
+                Some(s) => s as i128 + d as i128,
+                None => return Err(io::Error::new(io::ErrorKind::Unsupported, "size unknown")),
+            },
+        };
+        if target < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+        }
+        Input::seek(self, target as u64).map_err(to_io)?;
+        Ok(self.tell())
+    }
+}
+
+fn to_io(e: Error) -> io::Error {
+    match e {
+        Error::Io(e) => e,
+        Error::Eof => io::Error::new(io::ErrorKind::UnexpectedEof, "eof"),
+        other => io::Error::new(io::ErrorKind::Other, other.to_string()),
+    }
+}
+
+enum Sink {
+    File(BufWriter<File>),
+    Mem(Cursor<Vec<u8>>),
+    Stream(Box<dyn Write + Send>),
+    Null,
+}
+
+/// Buffered, optionally seekable byte sink.
+pub struct Output {
+    sink: Sink,
+    pos: u64,
+    /// Highest position written so far.
+    end: u64,
+    seekable: bool,
+    name: String,
+}
+
+impl Output {
+    /// Create (truncate) a file, or use stdout for `-` / `pipe:1`.
+    pub fn create(url: &str) -> Result<Output> {
+        if is_pipe_url(url) {
+            let w = BufWriter::with_capacity(256 * 1024, io::stdout());
+            return Ok(Output {
+                sink: Sink::Stream(Box::new(w)),
+                pos: 0,
+                end: 0,
+                seekable: false,
+                name: "pipe:1".into(),
+            });
+        }
+        let path = url.strip_prefix("file:").unwrap_or(url);
+        let f = File::create(path).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("{path}: {e}"))))?;
+        let seekable = f.metadata().map(|m| m.is_file()).unwrap_or(false);
+        Ok(Output {
+            sink: Sink::File(BufWriter::with_capacity(1 << 20, f)),
+            pos: 0,
+            end: 0,
+            seekable,
+            name: url.to_string(),
+        })
+    }
+
+    /// In-memory output; retrieve the bytes with [`Output::into_memory`].
+    pub fn memory() -> Output {
+        Output { sink: Sink::Mem(Cursor::new(Vec::new())), pos: 0, end: 0, seekable: true, name: "memory".into() }
+    }
+
+    pub fn from_writer(w: Box<dyn Write + Send>, name: &str) -> Output {
+        Output { sink: Sink::Stream(w), pos: 0, end: 0, seekable: false, name: name.to_string() }
+    }
+
+    /// Discards everything. For muxers that manage their own files (image sequences, HLS).
+    pub fn null(name: &str) -> Output {
+        Output { sink: Sink::Null, pos: 0, end: 0, seekable: false, name: name.to_string() }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn is_seekable(&self) -> bool {
+        self.seekable
+    }
+    /// Current write position.
+    pub fn tell(&self) -> u64 {
+        self.pos
+    }
+    /// Total bytes in the output so far (highest position written).
+    pub fn len(&self) -> u64 {
+        self.end
+    }
+    pub fn is_empty(&self) -> bool {
+        self.end == 0
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        match &mut self.sink {
+            Sink::File(f) => f.write_all(data)?,
+            Sink::Mem(c) => c.write_all(data)?,
+            Sink::Stream(s) => s.write_all(data)?,
+            Sink::Null => {}
+        }
+        self.pos += data.len() as u64;
+        if self.pos > self.end {
+            self.end = self.pos;
+        }
+        Ok(())
+    }
+
+    /// Seek to an absolute position (seekable outputs only).
+    pub fn seek(&mut self, pos: u64) -> Result<()> {
+        if pos == self.pos {
+            return Ok(());
+        }
+        match &mut self.sink {
+            Sink::File(f) if self.seekable => {
+                f.seek(SeekFrom::Start(pos))?;
+            }
+            Sink::Mem(c) => {
+                c.seek(SeekFrom::Start(pos))?;
+            }
+            _ => return Err(Error::unsupported(format!("output '{}' is not seekable", self.name))),
+        }
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// Seek to the end of everything written so far.
+    pub fn seek_end(&mut self) -> Result<()> {
+        self.seek(self.end)
+    }
+
+    pub fn flush(&mut self) -> Result<()> {
+        match &mut self.sink {
+            Sink::File(f) => f.flush()?,
+            Sink::Mem(_) | Sink::Null => {}
+            Sink::Stream(s) => s.flush()?,
+        }
+        Ok(())
+    }
+
+    /// For [`Output::memory`] outputs: the written bytes.
+    pub fn into_memory(self) -> Option<Vec<u8>> {
+        match self.sink {
+            Sink::Mem(c) => Some(c.into_inner()),
+            _ => None,
+        }
+    }
+
+    pub fn put_u8(&mut self, v: u8) -> Result<()> {
+        self.write(&[v])
+    }
+    pub fn put_tag(&mut self, t: &[u8; 4]) -> Result<()> {
+        self.write(t)
+    }
+    pub fn put_u16be(&mut self, v: u16) -> Result<()> {
+        self.write(&v.to_be_bytes())
+    }
+    pub fn put_u16le(&mut self, v: u16) -> Result<()> {
+        self.write(&v.to_le_bytes())
+    }
+    pub fn put_u24be(&mut self, v: u32) -> Result<()> {
+        self.write(&v.to_be_bytes()[1..])
+    }
+    pub fn put_u24le(&mut self, v: u32) -> Result<()> {
+        self.write(&v.to_le_bytes()[..3])
+    }
+    pub fn put_u32be(&mut self, v: u32) -> Result<()> {
+        self.write(&v.to_be_bytes())
+    }
+    pub fn put_u32le(&mut self, v: u32) -> Result<()> {
+        self.write(&v.to_le_bytes())
+    }
+    pub fn put_u64be(&mut self, v: u64) -> Result<()> {
+        self.write(&v.to_be_bytes())
+    }
+    pub fn put_u64le(&mut self, v: u64) -> Result<()> {
+        self.write(&v.to_le_bytes())
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Output::write(self, buf).map_err(to_io)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Output::flush(self).map_err(to_io)
+    }
+}
+
+impl Seek for Output {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => self.end as i128 + d as i128,
+        };
+        if target < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+        }
+        Output::seek(self, target as u64).map_err(to_io)?;
+        Ok(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn input_basics() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+        let mut i = Input::from_memory(data.clone(), "mem");
+        assert_eq!(i.peek(4).unwrap(), &[0, 1, 2, 3]);
+        assert_eq!(i.read_u32be().unwrap(), 0x00010203);
+        i.skip(200_000).unwrap();
+        assert_eq!(i.tell(), 200_004);
+        assert_eq!(i.read_u8().unwrap(), data[200_004]);
+        i.seek(10).unwrap();
+        assert_eq!(i.read_u16le().unwrap(), 0x0b0a);
+        i.seek(299_999).unwrap();
+        assert_eq!(i.read_u8().unwrap(), data[299_999]);
+        assert!(i.read_u8().unwrap_err().is_eof());
+    }
+    #[test]
+    fn non_seekable() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
+        let mut i = Input::from_reader(Box::new(Cursor::new(data.clone())), "pipe");
+        assert_eq!(i.peek(16).unwrap().len(), 16);
+        i.seek(4).unwrap();
+        assert_eq!(i.read_u8().unwrap(), 4);
+        i.seek(250_000).unwrap();
+        assert_eq!(i.read_u8().unwrap(), data[250_000]);
+        assert!(i.seek(0).is_err());
+    }
+    #[test]
+    fn output_mem() {
+        let mut o = Output::memory();
+        o.put_u32be(0).unwrap();
+        o.write(b"abcd").unwrap();
+        o.seek(0).unwrap();
+        o.put_u32be(8).unwrap();
+        o.seek_end().unwrap();
+        o.put_u8(1).unwrap();
+        assert_eq!(o.into_memory().unwrap(), vec![0, 0, 0, 8, b'a', b'b', b'c', b'd', 1]);
+    }
+}

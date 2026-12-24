@@ -1,0 +1,358 @@
+//! The `concat` demuxer: plays a list of files as one continuous input.
+//!
+//! ```text
+//! ffconcat version 1.0
+//! file 'part1.mp4'
+//! file 'part2.mp4'
+//! inpoint 2.5
+//! outpoint 10
+//! duration 7.5
+//! ```
+//! All files must have the same streams (same codecs, in the same order), exactly as
+//! with ffmpeg. Relative paths are resolved against the directory of the list file.
+use fffmpeg_core::rational::parse_time;
+use fffmpeg_core::registry::ProbeData;
+use fffmpeg_core::traits::Demuxer;
+use fffmpeg_core::{rescale, Error, Input, Metadata, Options, Packet, Rational, Result, Stream};
+use std::path::Path;
+
+struct Entry {
+    path: String,
+    duration_us: Option<i64>,
+    inpoint_us: Option<i64>,
+    outpoint_us: Option<i64>,
+}
+
+struct Open {
+    demuxer: Box<dyn Demuxer>,
+    /// Timestamp (µs, in the file's own timeline) that maps to the start of this entry.
+    origin_us: i64,
+    time_bases: Vec<Rational>,
+    /// Largest packet end seen, relative to `origin_us`.
+    seen_end_us: i64,
+}
+
+pub struct ConcatDemuxer {
+    entries: Vec<Entry>,
+    streams: Vec<Stream>,
+    metadata: Metadata,
+    options: Options,
+    current: usize,
+    open: Option<Open>,
+    /// Start of the current entry on the output timeline.
+    offset_us: i64,
+    total_us: Option<i64>,
+}
+
+pub fn probe(p: &ProbeData) -> u32 {
+    if p.buf.starts_with(b"ffconcat version") {
+        100
+    } else {
+        0
+    }
+}
+
+fn unquote(s: &str) -> String {
+    let s = s.trim();
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => quoted = !quoted,
+            '\\' if !quoted => {
+                if let Some(n) = chars.next() {
+                    out.push(n);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_list(text: &str, base: &Path) -> Result<Vec<Entry>> {
+    let mut entries: Vec<Entry> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("ffconcat") {
+            continue;
+        }
+        let (key, value) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let time = |v: &str| {
+            parse_time(v.trim()).ok_or_else(|| Error::invalid(format!("concat list line {}: bad time '{v}'", n + 1)))
+        };
+        let last = |entries: &mut Vec<Entry>| -> Result<usize> {
+            if entries.is_empty() {
+                Err(Error::invalid(format!("concat list line {}: '{key}' without a preceding 'file'", n + 1)))
+            } else {
+                Ok(entries.len() - 1)
+            }
+        };
+        match key {
+            "file" => {
+                let name = unquote(value);
+                if name.is_empty() {
+                    return Err(Error::invalid(format!("concat list line {}: empty file name", n + 1)));
+                }
+                let p = Path::new(&name);
+                let path = if p.is_absolute() || name.contains("://") {
+                    name.clone()
+                } else {
+                    base.join(p).to_string_lossy().into_owned()
+                };
+                entries.push(Entry { path, duration_us: None, inpoint_us: None, outpoint_us: None });
+            }
+            "duration" => {
+                let i = last(&mut entries)?;
+                entries[i].duration_us = Some(time(value)?);
+            }
+            "inpoint" => {
+                let i = last(&mut entries)?;
+                entries[i].inpoint_us = Some(time(value)?);
+            }
+            "outpoint" => {
+                let i = last(&mut entries)?;
+                entries[i].outpoint_us = Some(time(value)?);
+            }
+            // accepted and ignored
+            "stream" | "exact_stream_id" | "file_packet_metadata" | "file_packet_meta" | "option" | "chapter" => {}
+            other => return Err(Error::invalid(format!("concat list line {}: unknown directive '{other}'", n + 1))),
+        }
+    }
+    if entries.is_empty() {
+        return Err(Error::invalid("concat list contains no 'file' entries"));
+    }
+    Ok(entries)
+}
+
+impl ConcatDemuxer {
+    fn open_entry(&self, i: usize) -> Result<Open> {
+        let e = &self.entries[i];
+        let (_, mut demuxer) = crate::pipeline::open_demuxer(crate::registry(), &e.path, None, &self.options)?;
+        let start = crate::probe::container_start_us(demuxer.as_ref()).unwrap_or(0);
+        let origin_us = match e.inpoint_us {
+            Some(inp) => {
+                let _ = demuxer.seek(start + inp);
+                start + inp
+            }
+            None => start,
+        };
+        let time_bases = demuxer.streams().iter().map(|s| s.time_base).collect();
+        Ok(Open { demuxer, origin_us, time_bases, seen_end_us: 0 })
+    }
+
+    /// Length of entry `i` on the output timeline, if it can be known without reading it.
+    fn planned_len(e: &Entry, d: &dyn Demuxer) -> Option<i64> {
+        if let Some(d) = e.duration_us {
+            return Some(d);
+        }
+        let inp = e.inpoint_us.unwrap_or(0);
+        match (e.outpoint_us, d.duration()) {
+            (Some(out), _) => Some((out - inp).max(0)),
+            (None, Some(dur)) => Some((dur - inp).max(0)),
+            _ => None,
+        }
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        let open = self.open.take().ok_or(Error::Eof)?;
+        let e = &self.entries[self.current];
+        let len = Self::planned_len(e, open.demuxer.as_ref())
+            .unwrap_or(open.seen_end_us)
+            .max(if e.duration_us.is_some() { 0 } else { open.seen_end_us });
+        self.offset_us += len;
+        self.current += 1;
+        if self.current >= self.entries.len() {
+            return Err(Error::Eof);
+        }
+        let next = self.open_entry(self.current)?;
+        if next.demuxer.streams().len() < self.streams.len() {
+            return Err(Error::invalid(format!(
+                "{}: has {} streams but the first file has {}",
+                self.entries[self.current].path,
+                next.demuxer.streams().len(),
+                self.streams.len()
+            )));
+        }
+        for (a, b) in self.streams.iter().zip(next.demuxer.streams()) {
+            if a.params.codec_id != b.params.codec_id {
+                return Err(Error::invalid(format!(
+                    "{}: stream {} is {} but the first file has {} there (all files of a concat list must match)",
+                    self.entries[self.current].path, a.index, b.params.codec_id, a.params.codec_id
+                )));
+            }
+        }
+        self.open = Some(next);
+        Ok(())
+    }
+}
+
+pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
+    let list = input.name().to_string();
+    let text = std::fs::read_to_string(&list).map_err(Error::Io)?;
+    let base = Path::new(&list).parent().map(Path::to_path_buf).unwrap_or_default();
+    let entries = parse_list(&text, &base)?;
+    let mut d = ConcatDemuxer {
+        entries,
+        streams: Vec::new(),
+        metadata: Metadata::new(),
+        options: options.clone(),
+        current: 0,
+        open: None,
+        offset_us: 0,
+        total_us: None,
+    };
+    // Total duration: needs every file's length. Opening is cheap for indexed containers.
+    let mut total = Some(0i64);
+    let mut first = None;
+    for i in 0..d.entries.len() {
+        match d.open_entry(i) {
+            Ok(o) => {
+                total = match (total, Self_::planned(&d.entries[i], o.demuxer.as_ref())) {
+                    (Some(t), Some(l)) => Some(t + l),
+                    _ => None,
+                };
+                if i == 0 {
+                    first = Some(o);
+                }
+            }
+            Err(e) if i == 0 => return Err(e),
+            Err(_) => total = None,
+        }
+        if total.is_none() && i > 0 {
+            break;
+        }
+    }
+    let first = first.unwrap();
+    d.metadata = first.demuxer.metadata().clone();
+    d.streams = first
+        .demuxer
+        .streams()
+        .iter()
+        .map(|s| {
+            let mut s = s.clone();
+            s.start_time = Some(0);
+            s.duration = total.map(|t| rescale(t, Rational::MICROS, s.time_base));
+            s.nb_frames = None;
+            s
+        })
+        .collect();
+    d.total_us = total;
+    d.open = Some(first);
+    Ok(Box::new(d))
+}
+
+/// Small indirection so `open` can call the associated helper before `Self` exists.
+struct Self_;
+impl Self_ {
+    fn planned(e: &Entry, d: &dyn Demuxer) -> Option<i64> {
+        ConcatDemuxer::planned_len(e, d)
+    }
+}
+
+impl Demuxer for ConcatDemuxer {
+    fn streams(&self) -> &[Stream] {
+        &self.streams
+    }
+    fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+    fn duration(&self) -> Option<i64> {
+        self.total_us
+    }
+    fn read_packet(&mut self) -> Result<Packet> {
+        loop {
+            let Some(open) = self.open.as_mut() else { return Err(Error::Eof) };
+            let e = &self.entries[self.current];
+            match open.demuxer.read_packet() {
+                Ok(mut p) => {
+                    let si = p.stream_index;
+                    if si >= self.streams.len() {
+                        continue;
+                    }
+                    let src_tb = if p.time_base.is_valid() { p.time_base } else { open.time_bases[si] };
+                    let dst_tb = self.streams[si].time_base;
+                    let rel = |t: i64| rescale(t, src_tb, Rational::MICROS) - open.origin_us;
+                    let ts = p.dts.or(p.pts).map(rel);
+                    if let (Some(t), Some(out)) = (ts, e.outpoint_us) {
+                        if t >= out - e.inpoint_us.unwrap_or(0) {
+                            // Past the out point: this entry is finished once every stream got there;
+                            // dropping the packet is enough because the next ones are later still.
+                            if self.streams[si].params.codec_id.media_type()
+                                == self.streams[0].params.codec_id.media_type()
+                            {
+                                match self.advance() {
+                                    Ok(()) => continue,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let shift = self.offset_us - open.origin_us;
+                    let conv = |t: i64| rescale(rescale(t, src_tb, Rational::MICROS) + shift, Rational::MICROS, dst_tb);
+                    // Keep exact timestamps when no rescaling is involved.
+                    let exact = src_tb == dst_tb;
+                    let d = rescale(shift, Rational::MICROS, dst_tb);
+                    p.pts = p.pts.map(|t| if exact { t + d } else { conv(t) });
+                    p.dts = p.dts.map(|t| if exact { t + d } else { conv(t) });
+                    if !exact {
+                        p.duration = rescale(p.duration, src_tb, dst_tb);
+                    }
+                    p.time_base = dst_tb;
+                    if let Some(t) = ts {
+                        let end = t + rescale(p.duration.max(0), dst_tb, Rational::MICROS);
+                        if end > open.seen_end_us {
+                            open.seen_end_us = end;
+                        }
+                    }
+                    return Ok(p);
+                }
+                Err(Error::Again) => continue,
+                Err(Error::Eof) => self.advance()?,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fn seek(&mut self, ts_us: i64) -> Result<()> {
+        // Find the entry that contains ts (needs known lengths for all entries before it).
+        let mut offset = 0i64;
+        let mut target = self.entries.len() - 1;
+        for i in 0..self.entries.len() {
+            let o = self.open_entry(i)?;
+            let len = Self::planned_len(&self.entries[i], o.demuxer.as_ref())
+                .ok_or_else(|| Error::unsupported("cannot seek in a concat list whose file durations are unknown"))?;
+            if ts_us < offset + len || i == self.entries.len() - 1 {
+                target = i;
+                let mut o = o;
+                o.demuxer.seek(o.origin_us + (ts_us - offset).max(0))?;
+                self.open = Some(o);
+                break;
+            }
+            offset += len;
+        }
+        self.current = target;
+        self.offset_us = offset;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_parsing() {
+        let text = "ffconcat version 1.0\n# comment\nfile 'a b.mp4'\nduration 2.5\nfile /abs/c\\'d.mkv\ninpoint 1\noutpoint 00:00:03\n";
+        let e = parse_list(text, Path::new("/base")).unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].path, "/base/a b.mp4");
+        assert_eq!(e[0].duration_us, Some(2_500_000));
+        assert_eq!(e[1].path, "/abs/c'd.mkv");
+        assert_eq!((e[1].inpoint_us, e[1].outpoint_us), (Some(1_000_000), Some(3_000_000)));
+        assert!(parse_list("duration 3\n", Path::new("")).is_err());
+        assert!(parse_list("# nothing\n", Path::new("")).is_err());
+        assert!(parse_list("bogus x\n", Path::new("")).is_err());
+    }
+}

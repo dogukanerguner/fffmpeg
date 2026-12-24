@@ -1,0 +1,2161 @@
+//! Multi-stream filters: split, overlay, hstack, vstack, xstack, blend, concat,
+//! interleave, tile, alphamerge, alphaextract, extractplanes.
+use crate::color::parse_color;
+use crate::util::{self, get, plane_infos};
+use fffmpeg_core::expr::Expr;
+use fffmpeg_core::pixconv;
+use fffmpeg_core::{
+    rescale, AudioFrame, ColorInfo, ColorRange, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options,
+    PixelFormat, PixelKind, Rational, Result, VideoFrame,
+};
+use rayon::prelude::*;
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+
+const PAR_PIXELS: usize = 256 * 256;
+
+/// Compare the presentation times of two timestamps in different time bases.
+fn cmp_ts(a: i64, atb: Rational, b: i64, btb: Rational) -> Ordering {
+    let l = a as i128 * atb.num as i128 * btb.den as i128;
+    let r = b as i128 * btb.num as i128 * atb.den as i128;
+    l.cmp(&r)
+}
+fn cmp_frames(a: &VideoFrame, b: &VideoFrame) -> Ordering {
+    cmp_ts(a.pts.unwrap_or(0), a.time_base, b.pts.unwrap_or(0), b.time_base)
+}
+
+// ------------------------------------------------------------------ split
+
+pub struct Split {
+    n: usize,
+}
+
+pub fn make_split(o: &Options) -> Result<Box<dyn Filter>> {
+    let n = util::get_i64(o, &["outputs"], 2)?;
+    if !(1..=1024).contains(&n) {
+        return Err(Error::arg("split: outputs must be in 1..1024"));
+    }
+    Ok(Box::new(Split { n: n as usize }))
+}
+
+impl Filter for Split {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video; self.n]
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let inp = inputs.first().ok_or_else(|| Error::arg("split: missing input"))?;
+        Ok(vec![inp.clone(); self.n])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        for i in 0..self.n - 1 {
+            out.push((i, frame.clone()));
+        }
+        out.push((self.n - 1, frame));
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ two-input frame sync
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum EofAction {
+    Repeat,
+    EndAll,
+    Pass,
+}
+
+fn parse_eof_action(o: &Options) -> Result<(EofAction, bool)> {
+    let mut action = match get(o, &["eof_action"]).unwrap_or("repeat") {
+        "repeat" | "0" => EofAction::Repeat,
+        "endall" | "1" => EofAction::EndAll,
+        "pass" | "2" => EofAction::Pass,
+        v => return Err(Error::arg(format!("invalid eof_action '{v}'"))),
+    };
+    if !util::get_bool(o, &["repeatlast"], true) && action == EofAction::Repeat {
+        action = EofAction::Pass;
+    }
+    Ok((action, util::get_bool(o, &["shortest"], false)))
+}
+
+/// Pairs every frame of the main input with the latest frame of the secondary input
+/// whose timestamp is not later (ffmpeg's "framesync" for two inputs).
+struct DualSync {
+    main: VecDeque<VideoFrame>,
+    sec: VecDeque<VideoFrame>,
+    /// The secondary frame currently in effect.
+    cur: Option<VideoFrame>,
+    eof: [bool; 2],
+    action: EofAction,
+    shortest: bool,
+    done: bool,
+}
+
+impl DualSync {
+    fn new(action: EofAction, shortest: bool) -> DualSync {
+        DualSync {
+            main: VecDeque::new(),
+            sec: VecDeque::new(),
+            cur: None,
+            eof: [false; 2],
+            action,
+            shortest,
+            done: false,
+        }
+    }
+    fn reset(&mut self) {
+        self.main.clear();
+        self.sec.clear();
+        self.cur = None;
+        self.eof = [false; 2];
+        self.done = false;
+    }
+    fn push(&mut self, pad: usize, f: VideoFrame) {
+        if self.done {
+            return;
+        }
+        if pad == 0 {
+            self.main.push_back(f);
+        } else {
+            self.sec.push_back(f);
+        }
+    }
+    /// Next main frame that can be processed, and whether `cur` applies to it.
+    fn pop(&mut self) -> Option<(VideoFrame, bool)> {
+        if self.done {
+            return None;
+        }
+        let Some(m) = self.main.front() else {
+            if self.eof[0] {
+                self.done = true;
+            }
+            return None;
+        };
+        while self.sec.front().map_or(false, |s| cmp_frames(s, m) != Ordering::Greater) {
+            self.cur = self.sec.pop_front();
+        }
+        if self.sec.is_empty() {
+            if !self.eof[1] {
+                return None; // the next secondary frame decides
+            }
+            // The secondary stream is over: is the main frame past its last frame?
+            let past = self.cur.as_ref().map_or(true, |c| cmp_frames(c, m) == Ordering::Less);
+            if past {
+                if self.shortest || self.action == EofAction::EndAll {
+                    self.done = true;
+                    self.main.clear();
+                    return None;
+                }
+                if self.action == EofAction::Pass {
+                    self.cur = None;
+                }
+            }
+        }
+        let m = self.main.pop_front().unwrap();
+        Some((m, self.cur.is_some()))
+    }
+    fn is_done(&self) -> bool {
+        self.done || (self.eof[0] && self.main.is_empty())
+    }
+}
+
+// ------------------------------------------------------------------ overlay
+
+const OVERLAY_VARS: &[&str] =
+    &["main_w", "W", "main_h", "H", "overlay_w", "w", "overlay_h", "h", "x", "y", "hsub", "vsub", "n", "pos", "t"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum OvFormat {
+    Yuv420,
+    Yuv422,
+    Yuv444,
+    Rgb,
+    Gbrp,
+    Auto,
+}
+
+pub struct Overlay {
+    xexpr: Expr,
+    yexpr: Expr,
+    eval_frame: bool,
+    format: OvFormat,
+    sync: DualSync,
+    vars: [f64; 15],
+    n: u64,
+    main_fmt: PixelFormat,
+    pos: (i64, i64),
+}
+
+pub fn make_overlay(o: &Options) -> Result<Box<dyn Filter>> {
+    let format = match get(o, &["format"]).unwrap_or("yuv420") {
+        "yuv420" | "yuv420p10" => OvFormat::Yuv420,
+        "yuv422" | "yuv422p10" => OvFormat::Yuv422,
+        "yuv444" | "yuv444p10" => OvFormat::Yuv444,
+        "rgb" => OvFormat::Rgb,
+        "gbrp" => OvFormat::Gbrp,
+        "auto" => OvFormat::Auto,
+        v => return Err(Error::arg(format!("overlay: invalid format '{v}'"))),
+    };
+    let eval_frame = match get(o, &["eval"]).unwrap_or("frame") {
+        "frame" | "1" => true,
+        "init" | "0" => false,
+        v => return Err(Error::arg(format!("overlay: invalid eval '{v}'"))),
+    };
+    let (action, shortest) = parse_eof_action(o)?;
+    Ok(Box::new(Overlay {
+        xexpr: Expr::parse(get(o, &["x"]).unwrap_or("0"), OVERLAY_VARS)?,
+        yexpr: Expr::parse(get(o, &["y"]).unwrap_or("0"), OVERLAY_VARS)?,
+        eval_frame,
+        format,
+        sync: DualSync::new(action, shortest),
+        vars: [f64::NAN; 15],
+        n: 0,
+        main_fmt: PixelFormat::Yuv420p,
+        pos: (0, 0),
+    }))
+}
+
+fn overlay_main_formats(f: OvFormat) -> Vec<PixelFormat> {
+    use PixelFormat::*;
+    match f {
+        OvFormat::Yuv420 => vec![Yuv420p, Yuva420p],
+        OvFormat::Yuv422 => vec![Yuv422p, Yuva422p],
+        OvFormat::Yuv444 => vec![Yuv444p, Yuva444p],
+        OvFormat::Rgb => vec![Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr],
+        OvFormat::Gbrp => vec![Gbrp, Gbrap],
+        OvFormat::Auto => {
+            vec![
+                Yuv420p, Yuva420p, Yuv422p, Yuva422p, Yuv444p, Yuva444p, Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr, Gbrp,
+                Gbrap,
+            ]
+        }
+    }
+}
+
+/// The alpha-carrying format an overlay picture must have for a given main format.
+fn overlay_format_for(main: PixelFormat) -> PixelFormat {
+    use PixelFormat::*;
+    match main {
+        Yuv420p | Yuva420p => Yuva420p,
+        Yuv422p | Yuva422p => Yuva422p,
+        Yuv444p | Yuva444p => Yuva444p,
+        Gbrp | Gbrap => Gbrap,
+        _ => Rgba,
+    }
+}
+
+#[inline(always)]
+fn blend8(d: u8, s: u8, a: u8) -> u8 {
+    let t = d as u32 * (255 - a as u32) + s as u32 * a as u32 + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+/// Blend `ov` (which carries alpha) onto `main` with its top-left corner at `(x, y)`.
+pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
+    if ov.width == 0 || ov.height == 0 {
+        return;
+    }
+    // Intersection in main picture coordinates.
+    let (mw, mh) = (main.width as i64, main.height as i64);
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + ov.width as i64).min(mw);
+    let y1 = (y + ov.height as i64).min(mh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let (ox, oy) = ((x0 - x) as usize, (y0 - y) as usize); // first overlay pixel used
+    let (x0, y0, w, h) = (x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+    let par = w * h >= PAR_PIXELS;
+    let md = main.format.desc();
+    if matches!(md.kind, PixelKind::PlanarYuv | PixelKind::PlanarRgb) {
+        let (hs, vs) =
+            if md.kind == PixelKind::PlanarYuv { (md.log2_cw as usize, md.log2_ch as usize) } else { (0, 0) };
+        if ov.planes.len() < 4 || main.planes.len() < 3 {
+            return;
+        }
+        let (oplanes, ostride_a) = (&ov.planes, ov.planes[3].stride);
+        let alpha = &ov.planes[3].data;
+        let nplanes = main.planes.len();
+        for p in 0..nplanes.min(4) {
+            let sub = md.kind == PixelKind::PlanarYuv && (p == 1 || p == 2);
+            let (phs, pvs) = if sub { (hs, vs) } else { (0, 0) };
+            // Plane rectangle.
+            let px0 = x0 >> phs;
+            let py0 = y0 >> pvs;
+            let pw = ((x0 + w + (1 << phs) - 1) >> phs) - px0;
+            let ph = ((y0 + h + (1 << pvs) - 1) >> pvs) - py0;
+            let (sox, soy) = (ox >> phs, oy >> pvs);
+            let src = &oplanes[p.min(oplanes.len() - 1)];
+            let (sdata, sstride) = (&src.data, src.stride);
+            let dp = &mut main.planes[p];
+            let dstride = dp.stride;
+            let ow = ov.width;
+            let oh = ov.height;
+            let row = |(r, drow): (usize, &mut [u8])| {
+                let d = &mut drow[px0..px0 + pw];
+                let ay = ((soy + r) << pvs).min(oh - 1);
+                let Some(a0) = alpha.get(ay * ostride_a..ay * ostride_a + ow) else { return };
+                if sox >= ow {
+                    return;
+                }
+                if p == 3 {
+                    // Destination alpha: a + da * (1 - a).
+                    for (dv, &a) in d.iter_mut().zip(&a0[sox..]) {
+                        *dv = blend8(*dv, 255, a);
+                    }
+                    return;
+                }
+                let Some(s) = sdata.get((soy + r) * sstride + sox..) else { return };
+                if phs == 0 && pvs == 0 {
+                    for ((dv, &sv), &a) in d.iter_mut().zip(s).zip(&a0[sox..]) {
+                        *dv = blend8(*dv, sv, a);
+                    }
+                } else {
+                    // Average the alpha over the chroma sample's footprint.
+                    let ay1 = (ay + pvs).min(oh - 1);
+                    let Some(a1) = alpha.get(ay1 * ostride_a..ay1 * ostride_a + ow) else { return };
+                    for (i, (dv, &sv)) in d.iter_mut().zip(s).enumerate() {
+                        let ax = ((sox + i) << phs).min(ow - 1);
+                        let ax1 = (ax + phs).min(ow - 1);
+                        let a = (a0[ax] as u32 + a0[ax1] as u32 + a1[ax] as u32 + a1[ax1] as u32 + 2) >> 2;
+                        *dv = blend8(*dv, sv, a as u8);
+                    }
+                }
+            };
+            if par {
+                dp.data[py0 * dstride..].par_chunks_mut(dstride).take(ph).enumerate().for_each(row);
+            } else {
+                dp.data[py0 * dstride..].chunks_mut(dstride).take(ph).enumerate().for_each(row);
+            }
+        }
+        return;
+    }
+    // Packed RGB.
+    let (Some(ml), Some(ol)) = (pixconv::rgb8_layout(main.format), pixconv::rgb8_layout(ov.format)) else { return };
+    let Some(oa) = ol.3 else { return };
+    let (mpx, opx) = (ml.4, ol.4);
+    let dp = &mut main.planes[0];
+    let dstride = dp.stride;
+    let sp = &ov.planes[0];
+    let row = |(r, drow): (usize, &mut [u8])| {
+        let d = &mut drow[x0 * mpx..(x0 + w) * mpx];
+        let s = &sp.data[(oy + r) * sp.stride + ox * opx..];
+        for (dpx, spx) in d.chunks_exact_mut(mpx).zip(s.chunks_exact(opx)) {
+            let a = spx[oa];
+            dpx[ml.0] = blend8(dpx[ml.0], spx[ol.0], a);
+            dpx[ml.1] = blend8(dpx[ml.1], spx[ol.1], a);
+            dpx[ml.2] = blend8(dpx[ml.2], spx[ol.2], a);
+            if let Some(ma) = ml.3 {
+                dpx[ma] = blend8(dpx[ma], 255, a);
+            }
+        }
+    };
+    if par {
+        dp.data[y0 * dstride..].par_chunks_mut(dstride).take(h).enumerate().for_each(row);
+    } else {
+        dp.data[y0 * dstride..].chunks_mut(dstride).take(h).enumerate().for_each(row);
+    }
+}
+
+impl Overlay {
+    fn eval_pos(&mut self, t: f64) {
+        let v = &mut self.vars;
+        v[12] = self.n as f64;
+        v[14] = t;
+        v[8] = f64::NAN;
+        v[9] = f64::NAN;
+        v[8] = self.xexpr.eval(v);
+        v[9] = self.yexpr.eval(v);
+        v[8] = self.xexpr.eval(v);
+        let d = self.main_fmt.desc();
+        let (hs, vs) = if d.kind == PixelKind::PlanarYuv { (d.log2_cw as u32, d.log2_ch as u32) } else { (0, 0) };
+        let fix = |f: f64, s: u32| -> i64 {
+            let i = if f.is_nan() { 0 } else { f.clamp(-1e9, 1e9) as i64 };
+            (i >> s) << s
+        };
+        self.pos = (fix(v[8], hs), fix(v[9], vs));
+    }
+
+    fn process(&mut self, out: &mut FilterOutput) -> Result<()> {
+        while let Some((mut m, with)) = self.sync.pop() {
+            util::check_frame(&m, "overlay")?;
+            if m.format != self.main_fmt && !overlay_main_formats(OvFormat::Auto).contains(&m.format) {
+                return Err(Error::unsupported(format!("overlay: unsupported main pixel format {}", m.format)));
+            }
+            if with {
+                let ov = self.sync.cur.as_ref().unwrap();
+                if self.eval_frame || self.n == 0 {
+                    let v = &mut self.vars;
+                    v[4] = ov.width as f64;
+                    v[5] = v[4];
+                    v[6] = ov.height as f64;
+                    v[7] = v[6];
+                    let t = util::frame_time(&m);
+                    self.eval_pos(t);
+                }
+                let ov = self.sync.cur.as_ref().unwrap();
+                if ov.format == overlay_format_for(m.format)
+                    || (pixconv::rgb8_layout(m.format).is_some() && ov.format.has_alpha())
+                {
+                    overlay_frame(&mut m, ov, self.pos.0, self.pos.1);
+                }
+            }
+            self.n += 1;
+            out.push((0, Frame::Video(m)));
+        }
+        Ok(())
+    }
+}
+
+impl Filter for Overlay {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video, MediaType::Video]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn accepted_pix_fmts(&self, pad: usize) -> Option<Vec<PixelFormat>> {
+        use PixelFormat::*;
+        if pad == 0 {
+            return Some(overlay_main_formats(self.format));
+        }
+        Some(match self.format {
+            OvFormat::Yuv420 => vec![Yuva420p],
+            OvFormat::Yuv422 => vec![Yuva422p],
+            OvFormat::Yuv444 => vec![Yuva444p],
+            OvFormat::Rgb => vec![Rgba, Bgra, Argb, Abgr],
+            OvFormat::Gbrp => vec![Gbrap],
+            OvFormat::Auto => vec![Yuva420p, Yuva422p, Yuva444p, Rgba, Bgra, Argb, Abgr, Gbrap],
+        })
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        if inputs.len() != 2 {
+            return Err(Error::arg("overlay: needs a main and an overlay input"));
+        }
+        let (m, o) = (&inputs[0], &inputs[1]);
+        if m.width == 0 || m.height == 0 || o.width == 0 || o.height == 0 {
+            return Err(Error::arg("overlay: inputs have no size"));
+        }
+        self.main_fmt = m.pix_fmt;
+        let d = m.pix_fmt.desc();
+        let v = &mut self.vars;
+        *v = [f64::NAN; 15];
+        v[0] = m.width as f64;
+        v[1] = v[0];
+        v[2] = m.height as f64;
+        v[3] = v[2];
+        v[4] = o.width as f64;
+        v[5] = v[4];
+        v[6] = o.height as f64;
+        v[7] = v[6];
+        v[10] = (1u32 << d.log2_cw) as f64;
+        v[11] = (1u32 << d.log2_ch) as f64;
+        self.n = 0;
+        self.sync.reset();
+        self.eval_pos(0.0);
+        Ok(vec![m.clone()])
+    }
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let mut f = frame.into_video()?;
+        if pad == 1 {
+            util::check_frame(&f, "overlay")?;
+            // Whatever arrives, bring it to the alpha format matching the main picture.
+            let want = overlay_format_for(self.main_fmt);
+            let ok = f.format == want
+                || (want == PixelFormat::Rgba && pixconv::rgb8_layout(f.format).map_or(false, |l| l.3.is_some()));
+            if !ok {
+                f = pixconv::convert(&f, want)?;
+            }
+            f = util::tight(f);
+        }
+        self.sync.push(pad.min(1), f);
+        self.process(out)
+    }
+    fn input_eof(&mut self, pad: usize, out: &mut FilterOutput) -> Result<()> {
+        self.sync.eof[pad.min(1)] = true;
+        self.process(out)
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        self.sync.eof = [true, true];
+        self.process(out)
+    }
+    fn is_done(&self) -> bool {
+        self.sync.is_done()
+    }
+}
+
+// ------------------------------------------------------------------ hstack / vstack / xstack
+
+#[derive(Clone, Copy, PartialEq)]
+enum StackKind {
+    H,
+    V,
+    X,
+}
+
+pub struct Stack {
+    kind: StackKind,
+    n: usize,
+    shortest: bool,
+    layout: Option<String>,
+    grid: Option<(usize, usize)>,
+    fill: Option<[u8; 4]>,
+    pos: Vec<(usize, usize)>,
+    out_w: usize,
+    out_h: usize,
+    format: PixelFormat,
+    queues: Vec<VecDeque<VideoFrame>>,
+    last: Vec<Option<VideoFrame>>,
+    eof: Vec<bool>,
+    done: bool,
+}
+
+fn make_stack(o: &Options, kind: StackKind) -> Result<Box<dyn Filter>> {
+    let mut n = util::get_i64(o, &["inputs"], 2)?;
+    let grid = match o.get("grid") {
+        None => None,
+        Some(g) => {
+            let (c, r) = g
+                .split_once('x')
+                .and_then(|(c, r)| Some((c.trim().parse::<usize>().ok()?, r.trim().parse::<usize>().ok()?)))
+                .filter(|(c, r)| *c > 0 && *r > 0 && c * r <= 1024)
+                .ok_or_else(|| Error::arg(format!("xstack: invalid grid '{g}'")))?;
+            if !o.contains("inputs") {
+                n = (c * r) as i64;
+            }
+            Some((c, r))
+        }
+    };
+    if !(2..=1024).contains(&n) && !(n == 1 && kind == StackKind::X) {
+        return Err(Error::arg("stack: inputs must be at least 2"));
+    }
+    let fill = match o.get("fill") {
+        None | Some("none") => None,
+        Some(c) => Some(parse_color(c)?),
+    };
+    let n = n as usize;
+    Ok(Box::new(Stack {
+        kind,
+        n,
+        shortest: util::get_bool(o, &["shortest"], false),
+        layout: o.get("layout").map(|s| s.to_string()),
+        grid,
+        fill,
+        pos: Vec::new(),
+        out_w: 0,
+        out_h: 0,
+        format: PixelFormat::Yuv420p,
+        queues: vec![VecDeque::new(); n],
+        last: vec![None; n],
+        eof: vec![false; n],
+        done: false,
+    }))
+}
+pub fn make_hstack(o: &Options) -> Result<Box<dyn Filter>> {
+    make_stack(o, StackKind::H)
+}
+pub fn make_vstack(o: &Options) -> Result<Box<dyn Filter>> {
+    make_stack(o, StackKind::V)
+}
+pub fn make_xstack(o: &Options) -> Result<Box<dyn Filter>> {
+    make_stack(o, StackKind::X)
+}
+
+/// Parse one xstack coordinate: `0`, `w0`, `w0+w1`, `h0+120`, ...
+fn xstack_coord(s: &str, inputs: &[LinkInfo]) -> Result<usize> {
+    let mut total = 0usize;
+    for term in s.split('+') {
+        let t = term.trim();
+        let bad = || Error::arg(format!("xstack: invalid layout term '{t}'"));
+        let v = if let Some(i) = t.strip_prefix('w') {
+            inputs.get(i.parse::<usize>().map_err(|_| bad())?).ok_or_else(bad)?.width
+        } else if let Some(i) = t.strip_prefix('h') {
+            inputs.get(i.parse::<usize>().map_err(|_| bad())?).ok_or_else(bad)?.height
+        } else {
+            t.parse::<usize>().map_err(|_| bad())?
+        };
+        total = total.checked_add(v).ok_or_else(bad)?;
+    }
+    Ok(total)
+}
+
+impl Stack {
+    fn name(&self) -> &'static str {
+        match self.kind {
+            StackKind::H => "hstack",
+            StackKind::V => "vstack",
+            StackKind::X => "xstack",
+        }
+    }
+
+    fn compose(&self, frames: &[VideoFrame]) -> Result<VideoFrame> {
+        let mut o = VideoFrame::new(self.format, self.out_w, self.out_h);
+        o.copy_props(&frames[0]);
+        o.color = frames[0].color;
+        if self.kind == StackKind::X {
+            match self.fill {
+                Some(c) => {
+                    let fill = util::fill_color(self.format, &o.color, c);
+                    util::fill_frame(&mut o, &fill);
+                }
+                None => o.fill_black(),
+            }
+        }
+        for (f, &(x, y)) in frames.iter().zip(&self.pos) {
+            if f.format == self.format {
+                util::blit(&mut o, f, x, y);
+            } else {
+                let c = pixconv::convert(f, self.format)?;
+                util::blit(&mut o, &c, x, y);
+            }
+        }
+        Ok(o)
+    }
+
+    fn process(&mut self, out: &mut FilterOutput) -> Result<()> {
+        loop {
+            if self.done {
+                return Ok(());
+            }
+            let ended: Vec<bool> = (0..self.n).map(|i| self.eof[i] && self.queues[i].is_empty()).collect();
+            if ended.iter().all(|e| *e) || (self.shortest && ended.iter().any(|e| *e)) {
+                self.done = true;
+                self.queues.iter_mut().for_each(|q| q.clear());
+                return Ok(());
+            }
+            // Every input needs a frame: a fresh one, or its last one once it has ended.
+            let ready = (0..self.n).all(|i| !self.queues[i].is_empty() || (ended[i] && self.last[i].is_some()));
+            if !ready {
+                // An input that ended without ever producing a frame can never be shown.
+                if (0..self.n).any(|i| ended[i] && self.last[i].is_none()) {
+                    self.done = true;
+                }
+                return Ok(());
+            }
+            let mut frames = Vec::with_capacity(self.n);
+            // Timing follows the first input that still delivers frames.
+            let mut lead = None;
+            for i in 0..self.n {
+                match self.queues[i].pop_front() {
+                    Some(f) => {
+                        lead.get_or_insert(i);
+                        frames.push(f);
+                    }
+                    None => frames.push(self.last[i].take().unwrap()),
+                }
+            }
+            let lead = lead.unwrap_or(0);
+            let mut o = self.compose(&frames)?;
+            o.pts = frames[lead].pts;
+            o.time_base = frames[lead].time_base;
+            o.duration = frames[lead].duration;
+            for (i, f) in frames.into_iter().enumerate() {
+                self.last[i] = Some(f);
+            }
+            out.push((0, Frame::Video(o)));
+        }
+    }
+}
+
+impl Filter for Stack {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video; self.n]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
+        Some(util::byte_formats())
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let name = self.name();
+        if inputs.len() != self.n {
+            return Err(Error::arg(format!("{name}: expected {} inputs, got {}", self.n, inputs.len())));
+        }
+        if inputs.iter().any(|l| l.width == 0 || l.height == 0) {
+            return Err(Error::arg(format!("{name}: inputs have no size")));
+        }
+        self.format = inputs[0].pix_fmt;
+        if !util::byte_formats().contains(&self.format) {
+            return Err(Error::unsupported(format!("{name}: unsupported pixel format {}", self.format)));
+        }
+        let mut pos = Vec::with_capacity(self.n);
+        match self.kind {
+            StackKind::H => {
+                let mut x = 0;
+                for l in inputs {
+                    if l.height != inputs[0].height {
+                        return Err(Error::arg(format!(
+                            "hstack: input heights differ ({} vs {})",
+                            l.height, inputs[0].height
+                        )));
+                    }
+                    pos.push((x, 0));
+                    x += l.width;
+                }
+            }
+            StackKind::V => {
+                let mut y = 0;
+                for l in inputs {
+                    if l.width != inputs[0].width {
+                        return Err(Error::arg(format!(
+                            "vstack: input widths differ ({} vs {})",
+                            l.width, inputs[0].width
+                        )));
+                    }
+                    pos.push((0, y));
+                    y += l.height;
+                }
+            }
+            StackKind::X => {
+                if let Some((cols, rows)) = self.grid {
+                    if cols * rows != self.n {
+                        return Err(Error::arg("xstack: grid size does not match the number of inputs"));
+                    }
+                    let mut y = 0;
+                    for r in 0..rows {
+                        let mut x = 0;
+                        for c in 0..cols {
+                            let l = &inputs[r * cols + c];
+                            pos.push((x, y));
+                            x += l.width;
+                        }
+                        y += inputs[r * cols].height;
+                    }
+                } else {
+                    let layout = match &self.layout {
+                        Some(l) => l.clone(),
+                        None if self.n == 2 => "0_0|w0_0".to_string(),
+                        None => return Err(Error::arg("xstack: a layout or grid is required for more than 2 inputs")),
+                    };
+                    let cells: Vec<&str> = layout.split('|').collect();
+                    if cells.len() != self.n {
+                        return Err(Error::arg("xstack: layout does not describe every input"));
+                    }
+                    for cell in cells {
+                        let (xs, ys) = cell
+                            .split_once('_')
+                            .ok_or_else(|| Error::arg(format!("xstack: invalid layout cell '{cell}'")))?;
+                        pos.push((xstack_coord(xs, inputs)?, xstack_coord(ys, inputs)?));
+                    }
+                }
+            }
+        }
+        // Keep positions on the chroma grid.
+        let (hs, vs) = util::chroma_shifts(self.format);
+        for p in pos.iter_mut() {
+            p.0 = (p.0 >> hs) << hs;
+            p.1 = (p.1 >> vs) << vs;
+        }
+        let w = pos.iter().zip(inputs).map(|(p, l)| p.0 + l.width).max().unwrap_or(0);
+        let h = pos.iter().zip(inputs).map(|(p, l)| p.1 + l.height).max().unwrap_or(0);
+        let (w, h) = util::check_dims(w as i64, h as i64, name)?;
+        self.out_w = w;
+        self.out_h = h;
+        self.pos = pos;
+        self.queues.iter_mut().for_each(|q| q.clear());
+        self.last.iter_mut().for_each(|l| *l = None);
+        self.eof.iter_mut().for_each(|e| *e = false);
+        self.done = false;
+        let mut out = inputs[0].clone();
+        out.width = w;
+        out.height = h;
+        Ok(vec![out])
+    }
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let f = frame.into_video()?;
+        util::check_frame(&f, self.name())?;
+        if pad >= self.n {
+            return Err(Error::arg("stack: no such input"));
+        }
+        if !self.done {
+            self.queues[pad].push_back(f);
+        }
+        self.process(out)
+    }
+    fn input_eof(&mut self, pad: usize, out: &mut FilterOutput) -> Result<()> {
+        if pad < self.n {
+            self.eof[pad] = true;
+        }
+        self.process(out)
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        self.eof.iter_mut().for_each(|e| *e = true);
+        self.process(out)
+    }
+    fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+// ------------------------------------------------------------------ blend
+
+const BLEND_MODES: &[&str] = &[
+    "normal",
+    "addition",
+    "grainmerge",
+    "and",
+    "average",
+    "burn",
+    "darken",
+    "difference",
+    "grainextract",
+    "divide",
+    "dodge",
+    "exclusion",
+    "freeze",
+    "glow",
+    "hardlight",
+    "hardmix",
+    "heat",
+    "lighten",
+    "linearlight",
+    "multiply",
+    "multiply128",
+    "negation",
+    "or",
+    "overlay",
+    "phoenix",
+    "pinlight",
+    "reflect",
+    "screen",
+    "softlight",
+    "subtract",
+    "vividlight",
+    "xor",
+    "extremity",
+    "softdifference",
+    "geometric",
+    "harmonic",
+    "bleach",
+    "stain",
+    "interpolate",
+    "hardoverlay",
+];
+
+/// The blend function `f(top, bottom)` of a mode, on 0..255 values.
+fn blend_fn(mode: &str, a: i32, b: i32) -> i32 {
+    let (af, bf) = (a as f64, b as f64);
+    let burn = |a: i32, b: i32| if a == 0 { a } else { (255 - ((255 - b) << 8) / a).max(0) };
+    let dodge = |a: i32, b: i32| if a == 255 { a } else { ((b << 8) / (255 - a)).min(255) };
+    let v = match mode {
+        "normal" => a,
+        "addition" => a + b,
+        "grainmerge" => a + b - 128,
+        "and" => a & b,
+        "average" => (a + b) / 2,
+        "burn" => burn(a, b),
+        "darken" => a.min(b),
+        "difference" => (a - b).abs(),
+        "grainextract" => 128 + a - b,
+        "divide" => {
+            if b == 0 {
+                255
+            } else {
+                255 * a / b
+            }
+        }
+        "dodge" => dodge(a, b),
+        "exclusion" => a + b - 2 * a * b / 255,
+        "freeze" => {
+            if b == 0 {
+                0
+            } else {
+                255 - (255 - a) * (255 - a) / b
+            }
+        }
+        "glow" => {
+            if a == 255 {
+                a
+            } else {
+                b * b / (255 - a)
+            }
+        }
+        "hardlight" => {
+            if b < 128 {
+                2 * (a * b / 255)
+            } else {
+                255 - 2 * ((255 - a) * (255 - b) / 255)
+            }
+        }
+        "hardmix" => {
+            if a < 255 - b {
+                0
+            } else {
+                255
+            }
+        }
+        "heat" => {
+            if a == 0 {
+                0
+            } else {
+                255 - (255 - b) * (255 - b) / a
+            }
+        }
+        "lighten" => a.max(b),
+        "linearlight" => {
+            if b < 128 {
+                b + 2 * a - 255
+            } else {
+                b + 2 * (a - 128)
+            }
+        }
+        "multiply" => a * b / 255,
+        "multiply128" => ((af - 128.0) * bf / 32.0 + 128.0).clamp(0.0, 255.0) as i32,
+        "negation" => 255 - (255 - a - b).abs(),
+        "or" => a | b,
+        "overlay" => {
+            if a < 128 {
+                2 * (a * b / 255)
+            } else {
+                255 - 2 * ((255 - a) * (255 - b) / 255)
+            }
+        }
+        "phoenix" => a.min(b) - a.max(b) + 255,
+        "pinlight" => {
+            if b < 128 {
+                a.min(2 * b)
+            } else {
+                a.max(2 * (b - 128))
+            }
+        }
+        "reflect" => {
+            if b == 255 {
+                b
+            } else {
+                a * a / (255 - b)
+            }
+        }
+        "screen" => 255 - (255 - a) * (255 - b) / 255,
+        "softlight" => a * a / 255 + 2 * (b * (a * (255 - a) / 255) / 255),
+        "subtract" => a - b,
+        "vividlight" => {
+            if a < 128 {
+                burn(2 * a, b)
+            } else {
+                dodge(2 * (a - 128), b)
+            }
+        }
+        "xor" => a ^ b,
+        "extremity" => (255 - a - b).abs(),
+        "softdifference" => {
+            if a > b {
+                if b == 255 {
+                    0
+                } else {
+                    (a - b) * 255 / (255 - b)
+                }
+            } else if b == 0 {
+                0
+            } else {
+                (b - a) * 255 / b
+            }
+        }
+        "geometric" => (af * bf).sqrt().round() as i32,
+        "harmonic" => {
+            if a == 0 && b == 0 {
+                0
+            } else {
+                2 * a * b / (a + b)
+            }
+        }
+        "bleach" => ((255 - b) + (255 - a) - 255) & 255,
+        "stain" => (2 * 255 - a - b) & 255,
+        "interpolate" => {
+            let pi = std::f64::consts::PI;
+            (255.0 * (2.0 - (af * pi / 255.0).cos() - (bf * pi / 255.0).cos()) * 0.25).round() as i32
+        }
+        "hardoverlay" => {
+            if a == 255 {
+                255
+            } else if a > 128 {
+                255 * b / (2 * 255 - 2 * a)
+            } else {
+                2 * a * b / 255
+            }
+        }
+        _ => a,
+    };
+    v.clamp(0, 255)
+}
+
+/// Blend table for one plane: `lut[(top << 8) | bottom]`, or `None` for "keep top".
+fn blend_lut(mode: &str, opacity: f64) -> Option<Vec<u8>> {
+    if mode == "normal" && opacity >= 1.0 {
+        return None;
+    }
+    let mut lut = vec![0u8; 65536];
+    for a in 0..256i32 {
+        for b in 0..256i32 {
+            let v = if mode == "normal" {
+                a as f64 * opacity + b as f64 * (1.0 - opacity)
+            } else {
+                a as f64 + (blend_fn(mode, a, b) - a) as f64 * opacity
+            };
+            lut[((a << 8) | b) as usize] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(lut)
+}
+
+pub struct Blend {
+    modes: [String; 4],
+    opacity: [f64; 4],
+    luts: Vec<Option<Vec<u8>>>,
+    sync: DualSync,
+    format: PixelFormat,
+    size: (usize, usize),
+}
+
+fn blend_formats() -> Vec<PixelFormat> {
+    util::byte_formats().into_iter().filter(|f| f.desc().depth == 8).collect()
+}
+
+pub fn make_blend(o: &Options) -> Result<Box<dyn Filter>> {
+    if ["all_expr", "c0_expr", "c1_expr", "c2_expr", "c3_expr"].iter().any(|k| o.contains(k)) {
+        return Err(Error::unsupported("blend: per-pixel expressions (*_expr) are not supported"));
+    }
+    let all_mode = get(o, &["all_mode"]).unwrap_or("normal").to_string();
+    let all_opacity = util::get_f64(o, &["all_opacity"], 1.0)?;
+    let mut modes: [String; 4] = Default::default();
+    let mut opacity = [1.0; 4];
+    for i in 0..4 {
+        let m = o.get(&format!("c{i}_mode")).unwrap_or(&all_mode).to_string();
+        if !BLEND_MODES.contains(&m.as_str()) {
+            return Err(Error::arg(format!("blend: unknown mode '{m}'")));
+        }
+        modes[i] = m;
+        opacity[i] = util::get_f64(o, &[&format!("c{i}_opacity")], all_opacity)?.clamp(0.0, 1.0);
+    }
+    let (action, shortest) = parse_eof_action(o)?;
+    Ok(Box::new(Blend {
+        modes,
+        opacity,
+        luts: Vec::new(),
+        sync: DualSync::new(action, shortest),
+        format: PixelFormat::Yuv420p,
+        size: (0, 0),
+    }))
+}
+
+impl Blend {
+    fn process(&mut self, out: &mut FilterOutput) -> Result<()> {
+        while let Some((mut top, with)) = self.sync.pop() {
+            if with {
+                let bottom = self.sync.cur.as_ref().unwrap();
+                if top.format != bottom.format || (top.width, top.height) != (bottom.width, bottom.height) {
+                    return Err(Error::invalid("blend: the two inputs must have the same size and pixel format"));
+                }
+                let n = top.format.desc().planes as usize;
+                for p in 0..n.min(top.planes.len()) {
+                    let Some(lut) = self.luts.get(p).and_then(|l| l.as_ref()) else { continue };
+                    let rb = top.format.plane_row_bytes(p, top.width);
+                    let rows = top.format.plane_height(p, top.height);
+                    let (tp, bp) = (&mut top.planes[p], &bottom.planes[p]);
+                    let (ts, bs) = (tp.stride, bp.stride);
+                    let row = |(y, trow): (usize, &mut [u8])| {
+                        let brow = &bp.data[y * bs..y * bs + rb];
+                        for (t, &b) in trow[..rb].iter_mut().zip(brow) {
+                            *t = lut[((*t as usize) << 8) | b as usize];
+                        }
+                    };
+                    if rb * rows >= PAR_PIXELS {
+                        tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
+                    } else {
+                        tp.data.chunks_mut(ts).take(rows).enumerate().for_each(row);
+                    }
+                }
+            }
+            out.push((0, Frame::Video(top)));
+        }
+        Ok(())
+    }
+}
+
+impl Filter for Blend {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video, MediaType::Video]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
+        Some(blend_formats())
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        if inputs.len() != 2 {
+            return Err(Error::arg("blend: needs two inputs"));
+        }
+        let (a, b) = (&inputs[0], &inputs[1]);
+        if (a.width, a.height) != (b.width, b.height) || a.width == 0 || a.height == 0 {
+            return Err(Error::arg(format!(
+                "blend: input sizes differ ({}x{} vs {}x{})",
+                a.width, a.height, b.width, b.height
+            )));
+        }
+        if !blend_formats().contains(&a.pix_fmt) {
+            return Err(Error::unsupported(format!("blend: unsupported pixel format {}", a.pix_fmt)));
+        }
+        self.format = a.pix_fmt;
+        self.size = (a.width, a.height);
+        let planes = a.pix_fmt.desc().planes as usize;
+        // Packed formats have one plane holding every component: one mode for all.
+        self.luts = (0..planes).map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)])).collect();
+        self.sync.reset();
+        Ok(vec![a.clone()])
+    }
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let mut f = frame.into_video()?;
+        util::check_frame(&f, "blend")?;
+        if f.format != self.format {
+            f = pixconv::convert(&f, self.format)?;
+        }
+        if (f.width, f.height) != self.size {
+            return Err(Error::invalid("blend: frame size differs from the configured input"));
+        }
+        self.sync.push(pad.min(1), f);
+        self.process(out)
+    }
+    fn input_eof(&mut self, pad: usize, out: &mut FilterOutput) -> Result<()> {
+        self.sync.eof[pad.min(1)] = true;
+        self.process(out)
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        self.sync.eof = [true, true];
+        self.process(out)
+    }
+    fn is_done(&self) -> bool {
+        self.sync.is_done()
+    }
+}
+
+// ------------------------------------------------------------------ concat
+
+pub struct Concat {
+    n: usize,
+    v: usize,
+    a: usize,
+    cur: usize,
+    /// Start of the current segment in the output, microseconds.
+    offset_us: i64,
+    /// Latest end time seen in the current segment, microseconds.
+    seg_end_us: i64,
+    pending: Vec<VecDeque<Frame>>,
+    eof: Vec<bool>,
+    /// Default frame duration per video input pad (microseconds).
+    default_dur_us: Vec<i64>,
+    out_rates: Vec<u32>,
+}
+
+pub fn make_concat(o: &Options) -> Result<Box<dyn Filter>> {
+    let n = util::get_i64(o, &["n"], 2)?;
+    let v = util::get_i64(o, &["v"], 1)?;
+    let a = util::get_i64(o, &["a"], 0)?;
+    if !(1..=1024).contains(&n) || !(0..=64).contains(&v) || !(0..=64).contains(&a) || v + a == 0 {
+        return Err(Error::arg("concat: invalid n / v / a"));
+    }
+    let (n, v, a) = (n as usize, v as usize, a as usize);
+    let pads = n * (v + a);
+    Ok(Box::new(Concat {
+        n,
+        v,
+        a,
+        cur: 0,
+        offset_us: 0,
+        seg_end_us: 0,
+        pending: vec![VecDeque::new(); pads],
+        eof: vec![false; pads],
+        default_dur_us: vec![40_000; pads],
+        out_rates: Vec::new(),
+    }))
+}
+
+impl Concat {
+    fn per_seg(&self) -> usize {
+        self.v + self.a
+    }
+
+    fn emit(&mut self, idx: usize, pad: usize, frame: Frame, out: &mut FilterOutput) {
+        match frame {
+            Frame::Video(mut f) => {
+                let start = f.pts.map(|p| rescale(p, f.time_base, Rational::MICROS)).unwrap_or(self.seg_end_us);
+                let dur = if f.duration > 0 {
+                    rescale(f.duration, f.time_base, Rational::MICROS)
+                } else {
+                    self.default_dur_us[pad]
+                };
+                self.seg_end_us = self.seg_end_us.max(start + dur);
+                f.pts = Some(start + self.offset_us);
+                f.duration = dur;
+                f.time_base = Rational::MICROS;
+                out.push((idx, Frame::Video(f)));
+            }
+            Frame::Audio(mut f) => {
+                let sr = f.sample_rate.max(1);
+                let tb = Rational::new(1, sr as i64);
+                let start = f.pts.map(|p| rescale(p, f.time_base, Rational::MICROS)).unwrap_or(self.seg_end_us);
+                let dur = rescale(f.samples() as i64, tb, Rational::MICROS);
+                self.seg_end_us = self.seg_end_us.max(start + dur);
+                let out_tb = Rational::new(1, self.out_rates.get(idx - self.v).copied().unwrap_or(sr).max(1) as i64);
+                let base = f
+                    .pts
+                    .map(|p| rescale(p, f.time_base, out_tb))
+                    .unwrap_or_else(|| rescale(start, Rational::MICROS, out_tb));
+                f.pts = Some(base + rescale(self.offset_us, Rational::MICROS, out_tb));
+                f.time_base = out_tb;
+                out.push((idx, Frame::Audio(f)));
+            }
+        }
+    }
+
+    /// Move on while every pad of the current segment has ended.
+    fn advance(&mut self, out: &mut FilterOutput) {
+        let per = self.per_seg();
+        while self.cur < self.n && (0..per).all(|i| self.eof[self.cur * per + i]) {
+            self.offset_us += self.seg_end_us;
+            self.seg_end_us = 0;
+            self.cur += 1;
+            if self.cur < self.n {
+                for i in 0..per {
+                    let pad = self.cur * per + i;
+                    while let Some(f) = self.pending[pad].pop_front() {
+                        self.emit(i, pad, f, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Filter for Concat {
+    fn inputs(&self) -> Vec<MediaType> {
+        let mut v = Vec::with_capacity(self.n * self.per_seg());
+        for _ in 0..self.n {
+            v.extend(std::iter::repeat(MediaType::Video).take(self.v));
+            v.extend(std::iter::repeat(MediaType::Audio).take(self.a));
+        }
+        v
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        let mut v = vec![MediaType::Video; self.v];
+        v.extend(std::iter::repeat(MediaType::Audio).take(self.a));
+        v
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let per = self.per_seg();
+        if inputs.len() != self.n * per {
+            return Err(Error::arg(format!("concat: expected {} inputs, got {}", self.n * per, inputs.len())));
+        }
+        let mut outs = Vec::with_capacity(per);
+        self.out_rates.clear();
+        for i in 0..per {
+            let first = &inputs[i];
+            let want = if i < self.v { MediaType::Video } else { MediaType::Audio };
+            for s in 0..self.n {
+                let l = &inputs[s * per + i];
+                if l.media != want {
+                    return Err(Error::arg(format!("concat: input {} has the wrong media type", s * per + i)));
+                }
+                if i < self.v {
+                    if (l.width, l.height) != (first.width, first.height) {
+                        return Err(Error::arg(format!(
+                            "concat: segment {s} video size {}x{} differs from {}x{} (scale the inputs first)",
+                            l.width, l.height, first.width, first.height
+                        )));
+                    }
+                    let fr =
+                        if l.frame_rate.num > 0 && l.frame_rate.den > 0 { l.frame_rate } else { Rational::new(25, 1) };
+                    self.default_dur_us[s * per + i] = rescale(1, fr.inv(), Rational::MICROS).max(1);
+                } else if (l.sample_rate, l.channels) != (first.sample_rate, first.channels) {
+                    return Err(Error::arg(format!(
+                        "concat: segment {s} audio format differs from the first segment (resample the inputs first)"
+                    )));
+                }
+            }
+            let mut o = first.clone();
+            if i < self.v {
+                o.time_base = Rational::MICROS;
+            } else {
+                o.time_base = Rational::new(1, first.sample_rate.max(1) as i64);
+                self.out_rates.push(first.sample_rate.max(1));
+            }
+            outs.push(o);
+        }
+        self.cur = 0;
+        self.offset_us = 0;
+        self.seg_end_us = 0;
+        self.pending.iter_mut().for_each(|q| q.clear());
+        self.eof.iter_mut().for_each(|e| *e = false);
+        Ok(outs)
+    }
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let per = self.per_seg();
+        if pad >= self.n * per {
+            return Err(Error::arg("concat: no such input"));
+        }
+        let (seg, idx) = (pad / per, pad % per);
+        if (idx < self.v) != frame.is_video() {
+            return Err(Error::invalid("concat: frame of the wrong media type"));
+        }
+        match seg.cmp(&self.cur) {
+            Ordering::Less => {} // its segment is already over
+            Ordering::Equal => self.emit(idx, pad, frame, out),
+            Ordering::Greater => self.pending[pad].push_back(frame),
+        }
+        Ok(())
+    }
+    fn input_eof(&mut self, pad: usize, out: &mut FilterOutput) -> Result<()> {
+        if pad < self.eof.len() {
+            self.eof[pad] = true;
+        }
+        self.advance(out);
+        Ok(())
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        self.eof.iter_mut().for_each(|e| *e = true);
+        self.advance(out);
+        Ok(())
+    }
+    fn is_done(&self) -> bool {
+        self.cur >= self.n
+    }
+}
+
+// ------------------------------------------------------------------ interleave
+
+pub struct Interleave {
+    n: usize,
+    queues: Vec<VecDeque<VideoFrame>>,
+    eof: Vec<bool>,
+}
+
+pub fn make_interleave(o: &Options) -> Result<Box<dyn Filter>> {
+    let n = util::get_i64(o, &["nb_inputs", "n"], 2)?;
+    if !(1..=1024).contains(&n) {
+        return Err(Error::arg("interleave: invalid number of inputs"));
+    }
+    let n = n as usize;
+    Ok(Box::new(Interleave { n, queues: vec![VecDeque::new(); n], eof: vec![false; n] }))
+}
+
+impl Interleave {
+    fn process(&mut self, out: &mut FilterOutput) {
+        loop {
+            // A frame can go out once every input that is still running has one queued.
+            if (0..self.n).any(|i| self.queues[i].is_empty() && !self.eof[i]) {
+                return;
+            }
+            let mut best: Option<usize> = None;
+            for i in 0..self.n {
+                let Some(f) = self.queues[i].front() else { continue };
+                if best.map_or(true, |b| cmp_frames(f, self.queues[b].front().unwrap()) == Ordering::Less) {
+                    best = Some(i);
+                }
+            }
+            match best {
+                Some(i) => out.push((0, Frame::Video(self.queues[i].pop_front().unwrap()))),
+                None => return,
+            }
+        }
+    }
+}
+
+impl Filter for Interleave {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video; self.n]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        if inputs.len() != self.n {
+            return Err(Error::arg(format!("interleave: expected {} inputs, got {}", self.n, inputs.len())));
+        }
+        self.queues.iter_mut().for_each(|q| q.clear());
+        self.eof.iter_mut().for_each(|e| *e = false);
+        Ok(vec![inputs[0].clone()])
+    }
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        if pad >= self.n {
+            return Err(Error::arg("interleave: no such input"));
+        }
+        self.queues[pad].push_back(frame.into_video()?);
+        self.process(out);
+        Ok(())
+    }
+    fn input_eof(&mut self, pad: usize, out: &mut FilterOutput) -> Result<()> {
+        if pad < self.n {
+            self.eof[pad] = true;
+        }
+        self.process(out);
+        Ok(())
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        self.eof.iter_mut().for_each(|e| *e = true);
+        self.process(out);
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ tile
+
+pub struct Tile {
+    cols: usize,
+    rows: usize,
+    nb_frames: usize,
+    margin: usize,
+    padding: usize,
+    rgba: [u8; 4],
+    cell: (usize, usize),
+    out: (usize, usize),
+    canvas: Option<VideoFrame>,
+    count: usize,
+}
+
+pub fn make_tile(o: &Options) -> Result<Box<dyn Filter>> {
+    let layout = get(o, &["layout"]).unwrap_or("6x5");
+    let (cols, rows) =
+        util::parse_video_size(layout).map_err(|_| Error::arg(format!("tile: invalid layout '{layout}'")))?;
+    if cols * rows > 65536 {
+        return Err(Error::arg("tile: layout is too large"));
+    }
+    let nb = util::get_i64(o, &["nb_frames"], 0)?;
+    if nb < 0 || nb as usize > cols * rows {
+        return Err(Error::arg("tile: nb_frames must not exceed the layout size"));
+    }
+    if util::get_i64(o, &["overlap"], 0)? != 0 || util::get_i64(o, &["init_padding"], 0)? != 0 {
+        return Err(Error::unsupported("tile: overlap / init_padding are not supported"));
+    }
+    let margin = util::get_i64(o, &["margin"], 0)?;
+    let padding = util::get_i64(o, &["padding"], 0)?;
+    if !(0..=1024).contains(&margin) || !(0..=1024).contains(&padding) {
+        return Err(Error::arg("tile: margin / padding must be in 0..1024"));
+    }
+    Ok(Box::new(Tile {
+        cols,
+        rows,
+        nb_frames: if nb == 0 { cols * rows } else { nb as usize },
+        margin: margin as usize,
+        padding: padding as usize,
+        rgba: parse_color(get(o, &["color"]).unwrap_or("black"))?,
+        cell: (0, 0),
+        out: (0, 0),
+        canvas: None,
+        count: 0,
+    }))
+}
+
+impl Tile {
+    fn finish(&mut self, out: &mut FilterOutput) {
+        if let Some(c) = self.canvas.take() {
+            out.push((0, Frame::Video(c)));
+        }
+        self.count = 0;
+    }
+}
+
+impl Filter for Tile {
+    crate::geom::one_in_one_out!();
+    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
+        Some(util::byte_formats())
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let inp = inputs.first().ok_or_else(|| Error::arg("tile: missing input"))?;
+        if inp.width == 0 || inp.height == 0 {
+            return Err(Error::arg("tile: input has no size"));
+        }
+        // Margins and paddings must sit on the chroma grid.
+        let (hs, vs) = util::chroma_shifts(inp.pix_fmt);
+        let align = |v: usize, s: u32| (v >> s) << s;
+        let (mx, my) = (align(self.margin, hs), align(self.margin, vs));
+        let (px, py) = (align(self.padding, hs), align(self.padding, vs));
+        self.cell = (inp.width + px, inp.height + py);
+        let w = 2 * mx + self.cols * inp.width + (self.cols - 1) * px;
+        let h = 2 * my + self.rows * inp.height + (self.rows - 1) * py;
+        let (w, h) = util::check_dims(w as i64, h as i64, "tile")?;
+        self.out = (w, h);
+        self.canvas = None;
+        self.count = 0;
+        let mut out = inp.clone();
+        out.width = w;
+        out.height = h;
+        if inp.frame_rate.num > 0 {
+            out.frame_rate = Rational::new(inp.frame_rate.num, inp.frame_rate.den * self.nb_frames as i64).reduced();
+        }
+        Ok(vec![out])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let f = frame.into_video()?;
+        util::check_frame(&f, "tile")?;
+        if !util::byte_formats().contains(&f.format) || self.out.0 == 0 {
+            return Err(Error::unsupported(format!("tile: unsupported pixel format {}", f.format)));
+        }
+        if self.canvas.as_ref().map_or(false, |c| c.format != f.format) {
+            self.finish(out);
+        }
+        if self.canvas.is_none() {
+            let mut c = VideoFrame::new(f.format, self.out.0, self.out.1);
+            c.copy_props(&f);
+            c.color = f.color;
+            c.duration = f.duration * self.nb_frames as i64;
+            let fill = util::fill_color(f.format, &f.color, self.rgba);
+            util::fill_frame(&mut c, &fill);
+            self.canvas = Some(c);
+        }
+        let (hs, vs) = util::chroma_shifts(f.format);
+        let (col, row) = (self.count % self.cols, self.count / self.cols);
+        let x = ((self.margin >> hs) << hs) + col * self.cell.0;
+        let y = ((self.margin >> vs) << vs) + row * self.cell.1;
+        util::blit(self.canvas.as_mut().unwrap(), &f, x, y);
+        self.count += 1;
+        if self.count >= self.nb_frames {
+            self.finish(out);
+        }
+        Ok(())
+    }
+    fn input_eof(&mut self, _pad: usize, out: &mut FilterOutput) -> Result<()> {
+        self.finish(out);
+        Ok(())
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        self.finish(out);
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ alphaextract / alphamerge
+
+fn alpha_formats() -> Vec<PixelFormat> {
+    use PixelFormat::*;
+    vec![Yuva420p, Yuva422p, Yuva444p, Rgba, Bgra, Argb, Abgr, Gbrap, Ya8]
+}
+
+/// Byte offset of the alpha sample inside a packed pixel and the pixel size.
+fn packed_alpha(fmt: PixelFormat) -> Option<(usize, usize)> {
+    if fmt == PixelFormat::Ya8 {
+        return Some((1, 2));
+    }
+    pixconv::rgb8_layout(fmt).and_then(|l| l.3.map(|a| (a, l.4)))
+}
+
+pub struct AlphaExtract;
+
+pub fn make_alphaextract(_o: &Options) -> Result<Box<dyn Filter>> {
+    Ok(Box::new(AlphaExtract))
+}
+
+impl Filter for AlphaExtract {
+    crate::geom::one_in_one_out!();
+    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
+        Some(alpha_formats())
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let inp = inputs.first().ok_or_else(|| Error::arg("alphaextract: missing input"))?;
+        let mut out = inp.clone();
+        out.pix_fmt = PixelFormat::Gray8;
+        out.color = ColorInfo { range: ColorRange::Full, ..inp.color };
+        Ok(vec![out])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let f = frame.into_video()?;
+        util::check_frame(&f, "alphaextract")?;
+        let mut g = VideoFrame::new(PixelFormat::Gray8, f.width, f.height);
+        g.copy_props(&f);
+        g.color = ColorInfo { range: ColorRange::Full, ..f.color };
+        let w = f.width;
+        if let Some((ao, px)) = packed_alpha(f.format) {
+            let sp = &f.planes[0];
+            for (y, drow) in g.planes[0].data.chunks_exact_mut(w).enumerate() {
+                let srow = &sp.data[y * sp.stride..y * sp.stride + w * px];
+                for (d, s) in drow.iter_mut().zip(srow.chunks_exact(px)) {
+                    *d = s[ao];
+                }
+            }
+        } else if f.format.has_alpha() && f.planes.len() >= 4 && f.format.bytes_per_sample() == 1 {
+            let sp = &f.planes[3];
+            for (y, drow) in g.planes[0].data.chunks_exact_mut(w).enumerate() {
+                drow.copy_from_slice(&sp.data[y * sp.stride..y * sp.stride + w]);
+            }
+        } else {
+            return Err(Error::unsupported(format!("alphaextract: pixel format {} has no alpha", f.format)));
+        }
+        out.push((0, Frame::Video(g)));
+        Ok(())
+    }
+}
+
+pub struct AlphaMerge {
+    sync: DualSync,
+    format: PixelFormat,
+}
+
+fn alphamerge_formats() -> Vec<PixelFormat> {
+    use PixelFormat::*;
+    vec![Yuva420p, Yuva422p, Yuva444p, Rgba, Bgra, Argb, Abgr, Gbrap]
+}
+
+/// The alpha-capable format closest to `fmt`.
+fn with_alpha(fmt: PixelFormat) -> PixelFormat {
+    use PixelFormat::*;
+    match fmt {
+        f if alphamerge_formats().contains(&f) => f,
+        Yuv420p | Nv12 | Nv21 | Yuv410p | Yuv411p => Yuva420p,
+        Yuv422p | Yuyv422 | Uyvy422 => Yuva422p,
+        Yuv444p | Yuv440p => Yuva444p,
+        Bgr24 => Bgra,
+        Gbrp => Gbrap,
+        f if f.is_yuv() => Yuva444p,
+        _ => Rgba,
+    }
+}
+
+pub fn make_alphamerge(o: &Options) -> Result<Box<dyn Filter>> {
+    let (action, shortest) = parse_eof_action(o)?;
+    Ok(Box::new(AlphaMerge { sync: DualSync::new(action, shortest), format: PixelFormat::Yuva420p }))
+}
+
+impl AlphaMerge {
+    fn process(&mut self, out: &mut FilterOutput) -> Result<()> {
+        while let Some((mut m, with)) = self.sync.pop() {
+            if with {
+                let a = self.sync.cur.as_ref().unwrap();
+                if (a.width, a.height) != (m.width, m.height) {
+                    return Err(Error::invalid("alphamerge: the alpha input must have the size of the main input"));
+                }
+                let w = m.width;
+                let ap = &a.planes[0];
+                if let Some((ao, px)) = packed_alpha(m.format) {
+                    let mp = &mut m.planes[0];
+                    let ms = mp.stride;
+                    for (y, drow) in mp.data.chunks_mut(ms).take(a.height).enumerate() {
+                        let arow = &ap.data[y * ap.stride..y * ap.stride + w];
+                        for (d, &s) in drow.chunks_exact_mut(px).zip(arow) {
+                            d[ao] = s;
+                        }
+                    }
+                } else if m.planes.len() >= 4 {
+                    let mp = &mut m.planes[3];
+                    let ms = mp.stride;
+                    for (y, drow) in mp.data.chunks_mut(ms).take(a.height).enumerate() {
+                        drow[..w].copy_from_slice(&ap.data[y * ap.stride..y * ap.stride + w]);
+                    }
+                }
+            }
+            out.push((0, Frame::Video(m)));
+        }
+        Ok(())
+    }
+}
+
+impl Filter for AlphaMerge {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video, MediaType::Video]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn accepted_pix_fmts(&self, pad: usize) -> Option<Vec<PixelFormat>> {
+        if pad == 0 {
+            Some(alphamerge_formats())
+        } else {
+            Some(vec![PixelFormat::Gray8])
+        }
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        if inputs.len() != 2 {
+            return Err(Error::arg("alphamerge: needs a main and an alpha input"));
+        }
+        let (m, a) = (&inputs[0], &inputs[1]);
+        if (m.width, m.height) != (a.width, a.height) || m.width == 0 || m.height == 0 {
+            return Err(Error::arg(format!(
+                "alphamerge: input frame sizes do not match ({}x{} vs {}x{})",
+                m.width, m.height, a.width, a.height
+            )));
+        }
+        self.format = with_alpha(m.pix_fmt);
+        self.sync.reset();
+        let mut out = m.clone();
+        out.pix_fmt = self.format;
+        Ok(vec![out])
+    }
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let mut f = frame.into_video()?;
+        util::check_frame(&f, "alphamerge")?;
+        if pad == 0 {
+            if f.format != self.format {
+                f = pixconv::convert(&f, self.format)?;
+            }
+        } else if f.format != PixelFormat::Gray8 {
+            let full = ColorInfo { range: ColorRange::Full, ..ColorInfo::UNSPECIFIED };
+            f = pixconv::convert_with(&f, PixelFormat::Gray8, full)?;
+        }
+        self.sync.push(pad.min(1), f);
+        self.process(out)
+    }
+    fn input_eof(&mut self, pad: usize, out: &mut FilterOutput) -> Result<()> {
+        self.sync.eof[pad.min(1)] = true;
+        self.process(out)
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        self.sync.eof = [true, true];
+        self.process(out)
+    }
+    fn is_done(&self) -> bool {
+        self.sync.is_done()
+    }
+}
+
+// ------------------------------------------------------------------ extractplanes
+
+pub struct ExtractPlanes {
+    /// Requested planes as letters (y u v a r g b), in output order.
+    planes: Vec<char>,
+}
+
+pub fn make_extractplanes(o: &Options) -> Result<Box<dyn Filter>> {
+    let spec = get(o, &["planes"]).unwrap_or("r");
+    let mut planes = Vec::new();
+    for p in spec.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        match p {
+            "y" | "u" | "v" | "a" | "r" | "g" | "b" => planes.push(p.chars().next().unwrap()),
+            _ => return Err(Error::arg(format!("extractplanes: unknown plane '{p}'"))),
+        }
+    }
+    let yuv = planes.iter().any(|c| "yuv".contains(*c));
+    let rgb = planes.iter().any(|c| "rgb".contains(*c));
+    if planes.is_empty() || (yuv && rgb) {
+        return Err(Error::arg("extractplanes: select planes of one colour family (y+u+v+a or r+g+b+a)"));
+    }
+    Ok(Box::new(ExtractPlanes { planes }))
+}
+
+impl ExtractPlanes {
+    fn plane_index(fmt: PixelFormat, c: char) -> Option<usize> {
+        let d = fmt.desc();
+        match (d.kind, c) {
+            (PixelKind::PlanarYuv, 'y') | (PixelKind::Gray, 'y') => Some(0),
+            (PixelKind::PlanarYuv, 'u') => Some(1),
+            (PixelKind::PlanarYuv, 'v') => Some(2),
+            (PixelKind::PlanarYuv, 'a') | (PixelKind::PlanarRgb, 'a') if d.alpha => Some(3),
+            (PixelKind::PlanarRgb, 'g') => Some(0),
+            (PixelKind::PlanarRgb, 'b') => Some(1),
+            (PixelKind::PlanarRgb, 'r') => Some(2),
+            _ => None,
+        }
+    }
+    fn out_format(fmt: PixelFormat) -> PixelFormat {
+        if fmt.bytes_per_sample() == 2 {
+            PixelFormat::Gray16le
+        } else {
+            PixelFormat::Gray8
+        }
+    }
+}
+
+impl Filter for ExtractPlanes {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video; self.planes.len()]
+    }
+    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
+        Some(
+            PixelFormat::ALL
+                .iter()
+                .copied()
+                .filter(|f| f.desc().planes > 1 || *f == PixelFormat::Gray8 || *f == PixelFormat::Gray16le)
+                .filter(|f| self.planes.iter().all(|c| Self::plane_index(*f, *c).is_some()))
+                .collect(),
+        )
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let inp = inputs.first().ok_or_else(|| Error::arg("extractplanes: missing input"))?;
+        let mut outs = Vec::new();
+        for &c in &self.planes {
+            let p = Self::plane_index(inp.pix_fmt, c)
+                .ok_or_else(|| Error::arg(format!("extractplanes: pixel format {} has no '{c}' plane", inp.pix_fmt)))?;
+            let mut o = inp.clone();
+            o.pix_fmt = Self::out_format(inp.pix_fmt);
+            o.width = inp.pix_fmt.plane_width(p, inp.width);
+            o.height = inp.pix_fmt.plane_height(p, inp.height);
+            outs.push(o);
+        }
+        Ok(outs)
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let f = frame.into_video()?;
+        util::check_frame(&f, "extractplanes")?;
+        let infos = plane_infos(f.format);
+        for (i, &c) in self.planes.iter().enumerate() {
+            let p = Self::plane_index(f.format, c).ok_or_else(|| {
+                Error::unsupported(format!("extractplanes: pixel format {} has no '{c}' plane", f.format))
+            })?;
+            let (w, h) = (f.format.plane_width(p, f.width), f.format.plane_height(p, f.height));
+            let mut g = VideoFrame::new(Self::out_format(f.format), w, h);
+            g.copy_props(&f);
+            g.color = f.color;
+            let rb = w * infos[p].px;
+            let sp = &f.planes[p];
+            if rb > 0 {
+                for (y, drow) in g.planes[0].data.chunks_exact_mut(rb).enumerate() {
+                    drow.copy_from_slice(&sp.data[y * sp.stride..y * sp.stride + rb]);
+                }
+            }
+            out.push((i, Frame::Video(g)));
+        }
+        Ok(())
+    }
+}
+
+/// Build an F32 audio frame (used by tests and callers that feed `concat`).
+pub fn audio_frame_f32(channels: Vec<Vec<f32>>, sample_rate: u32, pts: i64) -> AudioFrame {
+    let mut f = AudioFrame::new(fffmpeg_core::AudioData::F32(channels), sample_rate);
+    f.pts = Some(pts);
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::*;
+
+    fn g(v: u8, pts: i64) -> VideoFrame {
+        gray(&[&[v, v], &[v, v]], pts)
+    }
+    fn vals(frames: &[(usize, VideoFrame)]) -> Vec<u8> {
+        frames.iter().map(|(_, f)| f.planes[0].data[0]).collect()
+    }
+
+    #[test]
+    fn split_duplicates() {
+        let frames = vec![g(1, 0), g(2, 1)];
+        let (links, out) = run_n("split", "", &[frames.clone()]);
+        assert_eq!(links.len(), 2);
+        assert_eq!(
+            out.iter().map(|(p, f)| (*p, f.planes[0].data[0])).collect::<Vec<_>>(),
+            vec![(0, 1), (1, 1), (0, 2), (1, 2)]
+        );
+        let f = reg().make_filter("split", "5").unwrap();
+        assert_eq!(f.outputs().len(), 5);
+        let (links, out) = run_n("split", "outputs=3", &[frames]);
+        assert_eq!((links.len(), out.len()), (3, 6));
+    }
+
+    #[test]
+    fn overlay_alpha_blends() {
+        let main = flat(PixelFormat::Rgb24, 4, 4, [0, 0, 0, 255]);
+        let mut ov = flat(PixelFormat::Rgba, 2, 2, [200, 100, 50, 255]);
+        // Second column half transparent, bottom row fully transparent.
+        for px in ov.planes[0].data.chunks_exact_mut(4).enumerate() {
+            let (i, p) = px;
+            p[3] = if i >= 2 {
+                0
+            } else if i == 1 {
+                128
+            } else {
+                255
+            };
+        }
+        let (li, out) = run_n("overlay", "x=1:y=2:format=rgb", &[vec![main.clone()], vec![ov.clone()]]);
+        assert_eq!(li[0].pix_fmt, PixelFormat::Rgb24);
+        let o = &out[0].1;
+        let px = |x: usize, y: usize| o.planes[0].data[(y * 4 + x) * 3..(y * 4 + x) * 3 + 3].to_vec();
+        assert_eq!(px(0, 0), vec![0, 0, 0]);
+        assert_eq!(px(1, 2), vec![200, 100, 50]);
+        assert_eq!(px(2, 2), vec![100, 50, 25]);
+        assert_eq!(px(1, 3), vec![0, 0, 0]);
+        // Expressions and clipping: bottom-right corner, partly outside.
+        let (_, out) = run_n("overlay", "main_w-overlay_w+1:H-h:format=rgb", &[vec![main.clone()], vec![ov.clone()]]);
+        let o = &out[0].1;
+        assert_eq!(o.planes[0].data[(2 * 4 + 3) * 3], 200);
+        // Negative offsets.
+        let (_, out) = run_n("overlay", "-1:0:format=rgb", &[vec![main.clone()], vec![ov]]);
+        assert_eq!(out[0].1.planes[0].data[0], 100);
+    }
+
+    #[test]
+    fn overlay_yuv420_opaque_and_transparent() {
+        let main = flat(PixelFormat::Yuv420p, 8, 8, [0, 0, 0, 255]);
+        let ov = flat(PixelFormat::Yuva420p, 4, 4, [255, 0, 0, 255]);
+        let (_, out) = run_n("overlay", "2:2", &[vec![main.clone()], vec![ov.clone()]]);
+        let o = &out[0].1;
+        assert_eq!(o.format, PixelFormat::Yuv420p);
+        assert_eq!(o.planes[0].data[2 * 8 + 2], 81);
+        assert_eq!(o.planes[0].data[0], 16);
+        assert_eq!((o.planes[1].data[4 + 1], o.planes[2].data[4 + 1]), (90, 240));
+        assert_eq!(o.planes[1].data[0], 128);
+        // A fully transparent overlay changes nothing.
+        let mut clear = ov.clone();
+        clear.planes[3].data.fill(0);
+        let (_, out) = run_n("overlay", "2:2", &[vec![main.clone()], vec![clear]]);
+        assert_eq!(out[0].1.to_packed_bytes(), main.to_packed_bytes());
+        // An RGBA overlay is converted on the fly.
+        let rgba = flat(PixelFormat::Rgba, 4, 4, [255, 0, 0, 255]);
+        let (_, out) = run_n("overlay", "x=2:y=2:format=auto", &[vec![main.clone()], vec![rgba]]);
+        assert!((out[0].1.planes[0].data[2 * 8 + 2] as i32 - 81).abs() <= 2);
+        // Positions snap to the chroma grid.
+        let (_, out) = run_n("overlay", "3:3", &[vec![main], vec![ov]]);
+        assert_eq!(out[0].1.planes[0].data[2 * 8 + 2], 81);
+    }
+
+    #[test]
+    fn overlay_sync_and_eof_actions() {
+        let main: Vec<VideoFrame> = (0..6)
+            .map(|i| {
+                let mut f = flat(PixelFormat::Rgb24, 2, 2, [0, 0, 0, 255]);
+                f.pts = Some(i);
+                f
+            })
+            .collect();
+        // Overlay frames at pts 2 and 4 with different colours.
+        let mk = |v: u8, pts: i64| {
+            let mut f = flat(PixelFormat::Rgba, 2, 2, [v, v, v, 255]);
+            f.pts = Some(pts);
+            f
+        };
+        let ov = vec![mk(50, 2), mk(90, 4)];
+        let reds = |out: &[(usize, VideoFrame)]| out.iter().map(|(_, f)| f.planes[0].data[0]).collect::<Vec<_>>();
+        let (_, out) = run_n("overlay", "format=rgb", &[main.clone(), ov.clone()]);
+        // Before the first overlay frame the main picture passes untouched; the last one repeats.
+        assert_eq!(reds(&out), vec![0, 0, 50, 50, 90, 90]);
+        assert_eq!(out.iter().map(|(_, f)| f.pts.unwrap()).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
+        let (_, out) = run_n("overlay", "format=rgb:eof_action=pass", &[main.clone(), ov.clone()]);
+        assert_eq!(reds(&out), vec![0, 0, 50, 50, 90, 0]);
+        let (_, out) = run_n("overlay", "format=rgb:eof_action=endall", &[main.clone(), ov.clone()]);
+        assert_eq!(reds(&out), vec![0, 0, 50, 50, 90]);
+        let (_, out) = run_n("overlay", "format=rgb:shortest=1", &[main.clone(), ov.clone()]);
+        assert_eq!(reds(&out), vec![0, 0, 50, 50, 90]);
+        // x can follow n.
+        let wide: Vec<VideoFrame> = (0..3)
+            .map(|i| {
+                let mut f = flat(PixelFormat::Rgb24, 4, 1, [0, 0, 0, 255]);
+                f.pts = Some(i);
+                f
+            })
+            .collect();
+        let dot: Vec<VideoFrame> = (0..3)
+            .map(|i| {
+                let mut f = flat(PixelFormat::Rgba, 1, 1, [255, 255, 255, 255]);
+                f.pts = Some(i);
+                f
+            })
+            .collect();
+        let (_, out) = run_n("overlay", "x=n:format=rgb", &[wide, dot]);
+        for (i, (_, f)) in out.iter().enumerate() {
+            let lit: Vec<usize> = (0..4).filter(|x| f.planes[0].data[x * 3] == 255).collect();
+            assert_eq!(lit, vec![i]);
+        }
+    }
+
+    #[test]
+    fn stacks() {
+        let a = gray(&[&[1, 2], &[3, 4]], 0);
+        let b = gray(&[&[5, 6], &[7, 8]], 0);
+        let (li, out) = run_n("hstack", "", &[vec![a.clone()], vec![b.clone()]]);
+        assert_eq!((li[0].width, li[0].height), (4, 2));
+        assert_eq!(out[0].1.planes[0].data, vec![1, 2, 5, 6, 3, 4, 7, 8]);
+        let (li, out) = run_n("vstack", "inputs=2", &[vec![a.clone()], vec![b.clone()]]);
+        assert_eq!((li[0].width, li[0].height), (2, 4));
+        assert_eq!(out[0].1.planes[0].data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let (li, out) = run_n("hstack", "inputs=3", &[vec![a.clone()], vec![b.clone()], vec![a.clone()]]);
+        assert_eq!(li[0].width, 6);
+        assert_eq!(out[0].1.planes[0].data[..6], [1, 2, 5, 6, 1, 2]);
+        let (li, out) = run_n(
+            "xstack",
+            "inputs=4:layout=0_0|w0_0|0_h0|w0_h0",
+            &[vec![a.clone()], vec![b.clone()], vec![b.clone()], vec![a.clone()]],
+        );
+        assert_eq!((li[0].width, li[0].height), (4, 4));
+        assert_eq!(out[0].1.planes[0].data, vec![1, 2, 5, 6, 3, 4, 7, 8, 5, 6, 1, 2, 7, 8, 3, 4]);
+        let (_, grid) =
+            run_n("xstack", "grid=2x2", &[vec![a.clone()], vec![b.clone()], vec![b.clone()], vec![a.clone()]]);
+        assert_eq!(grid[0].1.planes[0].data, out[0].1.planes[0].data);
+        // Gaps are filled.
+        let (li, out) = run_n("xstack", "layout=0_0|w0+2_0:fill=white", &[vec![a.clone()], vec![b.clone()]]);
+        assert_eq!(li[0].width, 6);
+        assert_eq!(out[0].1.planes[0].data[..6], [1, 2, 255, 255, 5, 6]);
+        // Mismatched sizes are rejected.
+        let tall = gray(&[&[1, 2], &[3, 4], &[5, 6]], 0);
+        let mut f = reg().make_filter("hstack", "").unwrap();
+        assert!(f.configure(&[link_of(&a), link_of(&tall)]).is_err());
+    }
+
+    #[test]
+    fn stack_lengths() {
+        let long: Vec<VideoFrame> = (0..4).map(|i| g(10 + i as u8, i)).collect();
+        let short: Vec<VideoFrame> = (0..2).map(|i| g(50 + i as u8, i)).collect();
+        // Without `shortest` the ended input repeats its last frame.
+        let (_, out) = run_n("hstack", "", &[long.clone(), short.clone()]);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out.iter().map(|(_, f)| f.planes[0].data[2]).collect::<Vec<_>>(), vec![50, 51, 51, 51]);
+        assert_eq!(out.iter().map(|(_, f)| f.pts.unwrap()).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        let (_, out) = run_n("hstack", "shortest=1", &[long, short]);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn blend_modes() {
+        let top = gray(&[&[100, 200], &[0, 255]], 0);
+        let bottom = gray(&[&[50, 100], &[30, 10]], 0);
+        let run =
+            |args: &str| run_n("blend", args, &[vec![top.clone()], vec![bottom.clone()]]).1[0].1.planes[0].data.clone();
+        assert_eq!(run(""), vec![100, 200, 0, 255]);
+        assert_eq!(run("all_mode=normal:all_opacity=0.5"), vec![75, 150, 15, 133]);
+        assert_eq!(run("all_mode=addition"), vec![150, 255, 30, 255]);
+        assert_eq!(run("all_mode=average"), vec![75, 150, 15, 132]);
+        assert_eq!(run("all_mode=multiply"), vec![19, 78, 0, 10]);
+        assert_eq!(run("all_mode=screen"), vec![131, 222, 30, 255]);
+        assert_eq!(run("all_mode=difference"), vec![50, 100, 30, 245]);
+        assert_eq!(run("all_mode=darken"), vec![50, 100, 0, 10]);
+        assert_eq!(run("all_mode=lighten"), vec![100, 200, 30, 255]);
+        assert_eq!(run("all_mode=subtract"), vec![50, 100, 0, 245]);
+        assert_eq!(run("all_mode=overlay"), vec![38, 189, 0, 255]);
+        assert_eq!(run("all_mode=xor"), vec![100 ^ 50, 200 ^ 100, 30, 255 ^ 10]);
+        assert_eq!(run("all_mode=addition:all_opacity=0.5"), vec![125, 228, 15, 255]);
+        for m in BLEND_MODES {
+            let v = run(&format!("all_mode={m}"));
+            assert_eq!(v.len(), 4, "{m}");
+        }
+        assert!(reg().make_filter("blend", "all_mode=bogus").is_err());
+        assert!(reg().make_filter("blend", "all_expr=A").is_err());
+        // Per-plane modes.
+        let t = flat(PixelFormat::Yuv444p, 2, 2, [255, 255, 255, 255]);
+        let b = flat(PixelFormat::Yuv444p, 2, 2, [0, 0, 0, 255]);
+        let (_, out) = run_n("blend", "c0_mode=darken:c1_mode=normal", &[vec![t], vec![b]]);
+        assert_eq!(out[0].1.planes[0].data[0], 16);
+        assert_eq!(out[0].1.planes[1].data[0], 128);
+    }
+
+    #[test]
+    fn concat_video_rewrites_timestamps() {
+        let seg = |base: u8| -> Vec<VideoFrame> { (0..3).map(|i| g(base + i as u8, i)).collect() };
+        let (links, out) = run_n("concat", "n=3", &[seg(0), seg(10), seg(20)]);
+        assert_eq!(links[0].time_base, Rational::MICROS);
+        assert_eq!(vals(&out), vec![0, 1, 2, 10, 11, 12, 20, 21, 22]);
+        let pts: Vec<i64> = out.iter().map(|(_, f)| f.pts.unwrap()).collect();
+        assert_eq!(pts, (0..9).map(|i| i * 40_000).collect::<Vec<_>>());
+        assert!(out.iter().all(|(_, f)| f.time_base == Rational::MICROS));
+        // Segments of different size are refused.
+        let mut f = reg().make_filter("concat", "").unwrap();
+        let big = gray(&[&[1, 2, 3]], 0);
+        assert!(f.configure(&[link_of(&seg(0)[0]), link_of(&big)]).is_err());
+    }
+
+    #[test]
+    fn concat_video_and_audio() {
+        let mut f = reg().make_filter("concat", "n=2:v=1:a=1").unwrap();
+        assert_eq!(f.inputs(), vec![MediaType::Video, MediaType::Audio, MediaType::Video, MediaType::Audio]);
+        assert_eq!(f.outputs(), vec![MediaType::Video, MediaType::Audio]);
+        let v = link_of(&g(0, 0));
+        let a = LinkInfo::audio(1000, 2);
+        let outs = f.configure(&[v.clone(), a.clone(), v, a]).unwrap();
+        assert_eq!(outs[1].time_base, Rational::new(1, 1000));
+        let audio = |val: f32, pts: i64| Frame::Audio(audio_frame_f32(vec![vec![val; 40], vec![val; 40]], 1000, pts));
+        let mut out = Vec::new();
+        // Segment 1 frames arrive before segment 0 has finished: they must wait.
+        f.push(2, Frame::Video(g(9, 0)), &mut out).unwrap();
+        f.push(3, audio(0.9, 0), &mut out).unwrap();
+        assert!(out.is_empty());
+        f.push(0, Frame::Video(g(1, 0)), &mut out).unwrap();
+        f.push(1, audio(0.1, 0), &mut out).unwrap();
+        f.push(0, Frame::Video(g(2, 1)), &mut out).unwrap();
+        f.push(1, audio(0.2, 40), &mut out).unwrap();
+        f.push(1, audio(0.3, 80), &mut out).unwrap();
+        assert_eq!(out.len(), 5);
+        f.input_eof(0, &mut out).unwrap();
+        assert_eq!(out.len(), 5);
+        f.input_eof(1, &mut out).unwrap();
+        // Segment 0 lasted 120 ms (the audio is longer than the 80 ms of video).
+        assert_eq!(out.len(), 7);
+        let (pad, fr) = &out[5];
+        assert_eq!((*pad, fr.pts(), fr.time_base()), (0, Some(120_000), Rational::MICROS));
+        let (pad, fr) = &out[6];
+        assert_eq!((*pad, fr.pts(), fr.time_base()), (1, Some(120), Rational::new(1, 1000)));
+        f.push(3, audio(0.8, 40), &mut out).unwrap();
+        assert_eq!(out[7].1.pts(), Some(160));
+        assert!(!f.is_done());
+        f.input_eof(2, &mut out).unwrap();
+        f.input_eof(3, &mut out).unwrap();
+        assert!(f.is_done());
+        // Audio samples pass through untouched.
+        match &out[1].1 {
+            Frame::Audio(a) => assert_eq!(a.data, fffmpeg_core::AudioData::F32(vec![vec![0.1; 40], vec![0.1; 40]])),
+            _ => panic!("expected audio"),
+        }
+    }
+
+    #[test]
+    fn interleave_orders_by_time() {
+        let a: Vec<VideoFrame> = [0, 2, 4].iter().map(|&p| g(p as u8, p)).collect();
+        let b: Vec<VideoFrame> = [1, 3, 5, 6].iter().map(|&p| g(p as u8, p)).collect();
+        let (_, out) = run_n("interleave", "", &[a, b]);
+        assert_eq!(vals(&out), vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn tile_layouts() {
+        let frames: Vec<VideoFrame> = (1..=5).map(|i| g(i as u8, i)).collect();
+        let (li, out) = run1("tile", "2x2", &frames);
+        assert_eq!((li.width, li.height), (4, 4));
+        assert_eq!(li.frame_rate, Rational::new(25, 4));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].planes[0].data, vec![1, 1, 2, 2, 1, 1, 2, 2, 3, 3, 4, 4, 3, 3, 4, 4]);
+        assert_eq!(out[0].pts, Some(1));
+        // The last, incomplete tile is padded with the background colour.
+        assert_eq!(out[1].planes[0].data, vec![5, 5, 0, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let (li, out) = run1("tile", "layout=2x1:margin=1:padding=2:color=white", &frames[..2]);
+        assert_eq!((li.width, li.height), (8, 4));
+        assert_eq!(out[0].planes[0].data[8..16], [255, 1, 1, 255, 255, 2, 2, 255]);
+        assert_eq!(out[0].planes[0].data[..8], [255; 8]);
+        let (_, out) = run1("tile", "3x1:nb_frames=2", &frames[..4]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].planes[0].data[..6], [1, 1, 2, 2, 0, 0]);
+    }
+
+    #[test]
+    fn alpha_round_trip() {
+        let mut rgba = pattern(PixelFormat::Rgba, 4, 4, 3);
+        rgba.pts = Some(0);
+        let (li, a) = run1("alphaextract", "", &[rgba.clone()]);
+        assert_eq!(li.pix_fmt, PixelFormat::Gray8);
+        let want: Vec<u8> = rgba.planes[0].data.chunks_exact(4).map(|p| p[3]).collect();
+        assert_eq!(a[0].planes[0].data, want);
+        // Wipe the alpha, then merge it back.
+        let mut opaque = rgba.clone();
+        opaque.planes[0].data.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+        let (li, out) = run_n("alphamerge", "", &[vec![opaque], vec![a[0].clone()]]);
+        assert_eq!(li[0].pix_fmt, PixelFormat::Rgba);
+        assert_eq!(out[0].1.planes[0].data, rgba.planes[0].data);
+        // Planar: yuv420p main gets an alpha plane.
+        let yuv = pattern(PixelFormat::Yuv420p, 4, 4, 0);
+        let mask = gray(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12], &[13, 14, 15, 16]], 0);
+        let (li, out) = run_n("alphamerge", "", &[vec![yuv.clone()], vec![mask.clone()]]);
+        assert_eq!(li[0].pix_fmt, PixelFormat::Yuva420p);
+        assert_eq!(out[0].1.planes[3].data, mask.planes[0].data);
+        assert_eq!(out[0].1.planes[0].data, yuv.planes[0].data);
+        let (_, back) = run1("alphaextract", "", &[out[0].1.clone()]);
+        assert_eq!(back[0].planes[0].data, mask.planes[0].data);
+    }
+
+    #[test]
+    fn extractplanes_outputs() {
+        let yuv = pattern(PixelFormat::Yuv420p, 8, 4, 1);
+        let (links, out) = run_n("extractplanes", "y+u+v", &[vec![yuv.clone()]]);
+        assert_eq!(links.len(), 3);
+        assert_eq!((links[1].width, links[1].height, links[1].pix_fmt), (4, 2, PixelFormat::Gray8));
+        for (pad, f) in &out {
+            assert_eq!(f.planes[0].data, yuv.planes[*pad].data);
+        }
+        let gbr = pattern(PixelFormat::Gbrp, 4, 4, 2);
+        let (_, out) = run_n("extractplanes", "planes=r", &[vec![gbr.clone()]]);
+        assert_eq!(out[0].1.planes[0].data, gbr.planes[2].data);
+        assert!(reg().make_filter("extractplanes", "y+r").is_err());
+        let f = reg().make_filter("extractplanes", "a").unwrap();
+        assert!(f.accepted_pix_fmts(0).unwrap().contains(&PixelFormat::Yuva420p));
+        assert!(!f.accepted_pix_fmts(0).unwrap().contains(&PixelFormat::Yuv420p));
+    }
+}

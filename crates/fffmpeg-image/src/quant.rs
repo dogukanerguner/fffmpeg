@@ -1,0 +1,305 @@
+//! Colour quantisation for the GIF encoder: median cut over a 15-bit histogram,
+//! nearest-colour mapping with a lazily filled cache and optional Floyd–Steinberg
+//! error diffusion.
+
+use std::collections::HashMap;
+
+const BINS: usize = 1 << 15;
+const UNKNOWN: u16 = 0xffff;
+
+#[inline(always)]
+fn bin_of(r: u8, g: u8, b: u8) -> usize {
+    ((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3)
+}
+
+struct Bin {
+    count: u32,
+    sum: [u32; 3],
+}
+
+/// A palette plus the machinery to map colours onto it.
+pub(crate) struct Quantizer {
+    pub palette: Vec<[u8; 3]>,
+    cache: Vec<u16>,
+    /// Set when the picture has no more colours than the palette: exact, lossless mapping.
+    exact: Option<HashMap<u32, u8>>,
+}
+
+struct BoxRange {
+    start: usize,
+    end: usize,
+    /// Axis with the largest weighted variance and that variance (the split priority).
+    axis: usize,
+    score: f64,
+}
+
+fn eval_box(order: &[u16], bins: &[Bin], start: usize, end: usize) -> BoxRange {
+    let mut n = 0f64;
+    let mut s = [0f64; 3];
+    let mut s2 = [0f64; 3];
+    for &i in &order[start..end] {
+        let b = &bins[i as usize];
+        let c = b.count as f64;
+        n += c;
+        for k in 0..3 {
+            let v = b.sum[k] as f64 / c;
+            s[k] += v * c;
+            s2[k] += v * v * c;
+        }
+    }
+    let mut axis = 0;
+    let mut score = -1.0;
+    // Perceptual-ish channel weights (green matters most).
+    let wgt = [0.6, 1.0, 0.4];
+    for k in 0..3 {
+        let var = (s2[k] - s[k] * s[k] / n.max(1.0)) * wgt[k];
+        if var > score {
+            score = var;
+            axis = k;
+        }
+    }
+    if end - start < 2 {
+        score = -1.0;
+    }
+    BoxRange { start, end, axis, score }
+}
+
+impl Quantizer {
+    /// Build a palette of at most `max_colors` entries from `(r, g, b)` samples.
+    pub(crate) fn build(pixels: impl Iterator<Item = [u8; 3]>, max_colors: usize) -> Quantizer {
+        let mut bins: Vec<Bin> = (0..BINS).map(|_| Bin { count: 0, sum: [0; 3] }).collect();
+        let max_colors = max_colors.clamp(1, 256);
+        // Track the exact colour set while it still fits the palette.
+        let mut exact: Option<HashMap<u32, u8>> = Some(HashMap::with_capacity(512));
+        let mut exact_list: Vec<[u8; 3]> = Vec::new();
+        let mut last = u32::MAX;
+        for [r, g, b] in pixels {
+            let key = u32::from_le_bytes([r, g, b, 0]);
+            if key != last {
+                last = key;
+                if let Some(m) = &mut exact {
+                    if !m.contains_key(&key) {
+                        if m.len() >= max_colors {
+                            exact = None;
+                        } else {
+                            m.insert(key, exact_list.len() as u8);
+                            exact_list.push([r, g, b]);
+                        }
+                    }
+                }
+            }
+            let e = &mut bins[bin_of(r, g, b)];
+            e.count += 1;
+            e.sum[0] += r as u32;
+            e.sum[1] += g as u32;
+            e.sum[2] += b as u32;
+        }
+        if let Some(m) = exact {
+            if exact_list.is_empty() {
+                exact_list.push([0, 0, 0]);
+            }
+            return Quantizer { palette: exact_list, cache: Vec::new(), exact: Some(m) };
+        }
+        let mut order: Vec<u16> = (0..BINS as u32).filter(|&i| bins[i as usize].count > 0).map(|i| i as u16).collect();
+        let mut boxes: Vec<BoxRange> = Vec::with_capacity(max_colors);
+        if !order.is_empty() {
+            boxes.push(eval_box(&order, &bins, 0, order.len()));
+        }
+        while boxes.len() < max_colors && !boxes.is_empty() {
+            // Split the box with the largest error.
+            let (bi, _) = boxes
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.score.partial_cmp(&b.1.score).unwrap_or(std::cmp::Ordering::Equal))
+                .unwrap();
+            if boxes[bi].score <= 0.0 {
+                break;
+            }
+            let BoxRange { start, end, axis, .. } = boxes[bi];
+            let slice = &mut order[start..end];
+            slice.sort_unstable_by_key(|&i| {
+                let b = &bins[i as usize];
+                (b.sum[axis] as u64 * 256 / b.count as u64) as u32
+            });
+            let total: u64 = slice.iter().map(|&i| bins[i as usize].count as u64).sum();
+            let mut acc = 0u64;
+            let mut cut = 1;
+            for (k, &i) in slice.iter().enumerate() {
+                acc += bins[i as usize].count as u64;
+                if acc * 2 >= total {
+                    cut = k + 1;
+                    break;
+                }
+            }
+            let cut = cut.clamp(1, slice.len() - 1);
+            let a = eval_box(&order, &bins, start, start + cut);
+            let b = eval_box(&order, &bins, start + cut, end);
+            boxes[bi] = a;
+            boxes.push(b);
+        }
+        let mut palette = Vec::with_capacity(boxes.len().max(1));
+        let cache = vec![UNKNOWN; BINS];
+        for bx in boxes.iter() {
+            let mut n = 0u64;
+            let mut s = [0u64; 3];
+            for &i in &order[bx.start..bx.end] {
+                let b = &bins[i as usize];
+                n += b.count as u64;
+                for k in 0..3 {
+                    s[k] += b.sum[k] as u64;
+                }
+            }
+            let n = n.max(1);
+            palette.push([((s[0] + n / 2) / n) as u8, ((s[1] + n / 2) / n) as u8, ((s[2] + n / 2) / n) as u8]);
+        }
+        if palette.is_empty() {
+            palette.push([0, 0, 0]);
+        }
+        let mut q = Quantizer { palette, cache, exact: None };
+        // Lloyd (k-means) refinement over the histogram bins: two update rounds, then
+        // the final assignment doubles as the colour cache for every bin that occurs.
+        let mean = |b: &Bin| {
+            let c = b.count;
+            [((b.sum[0] + c / 2) / c) as i32, ((b.sum[1] + c / 2) / c) as i32, ((b.sum[2] + c / 2) / c) as i32]
+        };
+        for round in 0..3 {
+            let mut acc = vec![(0u64, [0u64; 3]); q.palette.len()];
+            for &i in &order {
+                let b = &bins[i as usize];
+                let m = mean(b);
+                let pi = q.nearest(m[0], m[1], m[2]);
+                q.cache[i as usize] = pi;
+                let a = &mut acc[pi as usize];
+                a.0 += b.count as u64;
+                for k in 0..3 {
+                    a.1[k] += b.sum[k] as u64;
+                }
+            }
+            if round == 2 {
+                break;
+            }
+            for (p, (n, s)) in q.palette.iter_mut().zip(&acc) {
+                if *n > 0 {
+                    *p = [((s[0] + n / 2) / n) as u8, ((s[1] + n / 2) / n) as u8, ((s[2] + n / 2) / n) as u8];
+                }
+            }
+        }
+        q
+    }
+
+    fn nearest(&self, r: i32, g: i32, b: i32) -> u16 {
+        let mut best = 0;
+        let mut best_d = i32::MAX;
+        for (i, p) in self.palette.iter().enumerate() {
+            let dr = r - p[0] as i32;
+            let dg = g - p[1] as i32;
+            let db = b - p[2] as i32;
+            let d = dr * dr * 3 + dg * dg * 5 + db * db * 2;
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        best as u16
+    }
+
+    /// Palette index for a colour.
+    #[inline]
+    pub(crate) fn map(&mut self, r: u8, g: u8, b: u8) -> u8 {
+        if let Some(m) = &self.exact {
+            if let Some(&i) = m.get(&u32::from_le_bytes([r, g, b, 0])) {
+                return i;
+            }
+            return self.nearest(r as i32, g as i32, b as i32) as u8;
+        }
+        let bin = bin_of(r, g, b);
+        let c = self.cache[bin];
+        if c != UNKNOWN {
+            return c as u8;
+        }
+        // Evaluate at the centre of the bin so the cache entry is valid for all of it.
+        let c = self.nearest((r as i32 & !7) + 4, (g as i32 & !7) + 4, (b as i32 & !7) + 4);
+        self.cache[bin] = c;
+        c as u8
+    }
+
+    /// Map a whole picture with Floyd–Steinberg dithering. `get(i)` returns the colour of
+    /// pixel `i` or `None` for pixels that must not be touched; `put(i, idx)` stores the result.
+    pub(crate) fn dither(
+        &mut self,
+        width: usize,
+        height: usize,
+        get: impl Fn(usize) -> Option<[u8; 3]>,
+        mut put: impl FnMut(usize, u8),
+    ) {
+        let mut cur = vec![[0i32; 3]; width + 2];
+        let mut next = vec![[0i32; 3]; width + 2];
+        for y in 0..height {
+            for x in 0..width {
+                let i = y * width + x;
+                let Some(px) = get(i) else {
+                    cur[x + 1] = [0; 3];
+                    continue;
+                };
+                let e = cur[x + 1];
+                let v = [
+                    (px[0] as i32 + (e[0] + 8) / 16).clamp(0, 255),
+                    (px[1] as i32 + (e[1] + 8) / 16).clamp(0, 255),
+                    (px[2] as i32 + (e[2] + 8) / 16).clamp(0, 255),
+                ];
+                let idx = self.map(v[0] as u8, v[1] as u8, v[2] as u8);
+                put(i, idx);
+                let p = self.palette[idx as usize];
+                for k in 0..3 {
+                    let err = v[k] - p[k] as i32;
+                    cur[x + 2][k] += err * 7;
+                    next[x][k] += err * 3;
+                    next[x + 1][k] += err * 5;
+                    next[x + 2][k] += err;
+                }
+            }
+            std::mem::swap(&mut cur, &mut next);
+            next.iter_mut().for_each(|e| *e = [0; 3]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_when_few_colours() {
+        let cols = [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [10, 20, 30]];
+        let px: Vec<[u8; 3]> = (0..1000).map(|i| cols[i % 4]).collect();
+        let mut q = Quantizer::build(px.iter().copied(), 256);
+        assert_eq!(q.palette.len(), 4);
+        for c in cols {
+            let i = q.map(c[0], c[1], c[2]);
+            assert_eq!(q.palette[i as usize], c);
+        }
+    }
+
+    #[test]
+    fn respects_limit_and_is_close() {
+        let px: Vec<[u8; 3]> = (0..65536u32).map(|i| [(i & 255) as u8, (i >> 8) as u8, ((i * 7) >> 5) as u8]).collect();
+        for max in [2usize, 16, 255, 256] {
+            let mut q = Quantizer::build(px.iter().copied(), max);
+            assert!(q.palette.len() <= max && !q.palette.is_empty());
+            if max >= 255 {
+                let mut err = 0u64;
+                for p in &px {
+                    let i = q.map(p[0], p[1], p[2]) as usize;
+                    let c = q.palette[i];
+                    err += (0..3).map(|k| (p[k] as i64 - c[k] as i64).pow(2) as u64).sum::<u64>();
+                }
+                let mse = err as f64 / (px.len() * 3) as f64;
+                assert!(mse < 200.0, "mse {mse}");
+            }
+        }
+        let mut q = Quantizer::build(px.iter().copied(), 64);
+        let mut out = vec![0u8; 256 * 256];
+        q.dither(256, 256, |i| Some(px[i]), |i, v| out[i] = v);
+        assert!(out.iter().all(|&v| (v as usize) < q.palette.len()));
+    }
+}

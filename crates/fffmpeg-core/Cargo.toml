@@ -1,0 +1,10 @@
+[package]
+name = "fffmpeg-core"
+description = "Core types, traits and utilities for FFFmpeg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rayon.workspace = true

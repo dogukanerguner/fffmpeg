@@ -1,0 +1,66 @@
+[package]
+name = "fffmpeg-codecs-audio"
+description = "FFFmpeg: Audio codec bridges (MP3, AAC, Vorbis, ALAC, Opus)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["symphonia", "lewton", "opus", "mp3-encoder", "vorbis-encoder"]
+
+# Decoders bridged from the Symphonia project (pure Rust, MPL-2.0):
+# mp3 / mp2 / mp1, aac (LC), vorbis (mono / stereo), alac and low-priority
+# flac / pcm / adpcm fallbacks.
+symphonia = [
+    "dep:symphonia-core",
+    "dep:symphonia-bundle-mp3",
+    "dep:symphonia-codec-aac",
+    "dep:symphonia-codec-vorbis",
+    "dep:symphonia-codec-alac",
+    "dep:symphonia-bundle-flac",
+    "dep:symphonia-codec-pcm",
+    "dep:symphonia-codec-adpcm",
+]
+# Let Symphonia use rustfft's SIMD kernels for its (I)MDCTs (pulls in rustfft).
+symphonia-simd = ["symphonia", "symphonia-core/opt-simd"]
+
+# Vorbis decoding through `lewton` (pure Rust, MIT OR Apache-2.0). Used for streams with
+# more than two channels, which Symphonia 0.6.1 decodes incorrectly, and for all Vorbis
+# streams when the `symphonia` feature is off.
+lewton = ["dep:lewton"]
+
+# Opus decoder + `libopus` encoder through `opus-pure` (pure Rust, BSD-3-Clause, no dependencies).
+opus = ["dep:opus-pure"]
+
+# MP3 encoder `rusty_mp3` (pure Rust, Apache-2.0, no dependencies).
+mp3-encoder = ["dep:rusty_mp3"]
+
+# Vorbis encoder `libvorbis` through `vorbis-enc`, a pure-Rust port of aoTuV
+# (BSD-3-Clause, no dependencies).
+vorbis-encoder = ["dep:vorbis-enc"]
+
+# OPTIONAL, NOT DEFAULT: the LAME MP3 encoder (`libmp3lame`). This compiles the bundled
+# LAME C sources with the system C compiler and links them statically.
+# LAME is licensed under the LGPL: a binary built with this feature must comply with
+# the LGPL (v2 or later for LAME itself; the `mp3lame-encoder` wrapper is LGPL-3.0).
+lame = ["dep:mp3lame-encoder"]
+
+[dependencies]
+fffmpeg-core.workspace = true
+
+symphonia-core = { version = "0.6.1", optional = true, default-features = false }
+symphonia-bundle-mp3 = { version = "0.6.1", optional = true, default-features = false, features = ["mp1", "mp2", "mp3"] }
+symphonia-codec-aac = { version = "0.6.1", optional = true, default-features = false }
+symphonia-codec-vorbis = { version = "0.6.1", optional = true, default-features = false }
+symphonia-codec-alac = { version = "0.6.1", optional = true, default-features = false }
+symphonia-bundle-flac = { version = "0.6.1", optional = true, default-features = false }
+symphonia-codec-pcm = { version = "0.6.1", optional = true, default-features = false }
+symphonia-codec-adpcm = { version = "0.6.1", optional = true, default-features = false }
+
+lewton = { version = "0.10.2", optional = true, default-features = false }
+
+opus-pure = { version = "0.2.7", optional = true, default-features = false }
+rusty_mp3 = { version = "1.7.1", optional = true, default-features = false }
+vorbis-enc = { version = "0.1.2", optional = true, default-features = false }
+mp3lame-encoder = { version = "0.3.0", optional = true, default-features = false }

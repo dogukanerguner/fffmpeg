@@ -1,0 +1,220 @@
+//! AVI, FLV, IVF, raw H.264 / HEVC / AV1 / MPEG video elementary streams, subtitle
+//! files (SubRip, WebVTT, ASS) and the checksum muxers (`framemd5`, `framecrc`, ...).
+use fffmpeg_core::{CodecId, FormatDesc, Registry};
+
+pub mod ass;
+pub mod av1;
+pub mod avi;
+pub mod es;
+pub mod flv;
+pub mod hash;
+pub mod ivf;
+pub mod mpa;
+pub mod nalu;
+pub mod srt;
+pub mod subtitles;
+#[cfg(test)]
+mod tests;
+pub mod util;
+pub mod webvtt;
+
+/// Register everything this crate provides.
+pub fn register(reg: &mut Registry) {
+    reg.add_format(FormatDesc {
+        extensions: &["avi"],
+        probe: Some(avi::probe),
+        demuxer: Some(avi::open),
+        muxer: Some(avi::create),
+        default_video: CodecId::Mpeg4,
+        default_audio: CodecId::Mp3,
+        codecs: &[
+            CodecId::Mpeg4,
+            CodecId::H264,
+            CodecId::Hevc,
+            CodecId::Mjpeg,
+            CodecId::RawVideo,
+            CodecId::Png,
+            CodecId::Mpeg1Video,
+            CodecId::Mpeg2Video,
+            CodecId::Vp8,
+            CodecId::Vp9,
+            CodecId::Av1,
+            CodecId::DvVideo,
+            CodecId::HuffYuv,
+            CodecId::FfvHuff,
+            CodecId::Ffv1,
+            CodecId::UtVideo,
+            CodecId::Fffv,
+            CodecId::Mp3,
+            CodecId::Mp2,
+            CodecId::Aac,
+            CodecId::Ac3,
+            CodecId::Dts,
+            CodecId::Flac,
+            CodecId::Vorbis,
+            CodecId::PcmS16le,
+            CodecId::PcmU8,
+            CodecId::PcmS24le,
+            CodecId::PcmS32le,
+            CodecId::PcmF32le,
+            CodecId::PcmF64le,
+            CodecId::PcmAlaw,
+            CodecId::PcmMulaw,
+            CodecId::AdpcmMs,
+            CodecId::AdpcmImaWav,
+        ],
+        ..FormatDesc::new("avi", "AVI (Audio Video Interleaved)")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["flv"],
+        probe: Some(flv::probe),
+        demuxer: Some(flv::open),
+        muxer: Some(flv::create),
+        default_video: CodecId::H264,
+        default_audio: CodecId::Aac,
+        codecs: &[
+            CodecId::H264,
+            CodecId::Hevc,
+            CodecId::Av1,
+            CodecId::Vp9,
+            CodecId::Vp8,
+            CodecId::Flv1,
+            CodecId::Aac,
+            CodecId::Mp3,
+            CodecId::PcmS16le,
+            CodecId::PcmU8,
+            CodecId::PcmAlaw,
+            CodecId::PcmMulaw,
+            CodecId::Speex,
+            CodecId::Opus,
+            CodecId::Flac,
+            CodecId::Ac3,
+            CodecId::Eac3,
+        ],
+        global_header: true,
+        ..FormatDesc::new("flv", "FLV (Flash Video)")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["ivf"],
+        probe: Some(ivf::probe),
+        demuxer: Some(ivf::open),
+        muxer: Some(ivf::create),
+        default_video: CodecId::Vp9,
+        codecs: &[CodecId::Vp8, CodecId::Vp9, CodecId::Av1],
+        ..FormatDesc::new("ivf", "On2 IVF")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["obu"],
+        probe: Some(av1::probe),
+        demuxer: Some(av1::open),
+        muxer: Some(av1::create),
+        default_video: CodecId::Av1,
+        codecs: &[CodecId::Av1],
+        ..FormatDesc::new("obu", "AV1 low overhead OBU")
+    });
+
+    // Raw elementary video streams.
+    reg.add_format(FormatDesc {
+        extensions: &["h264", "264", "avc"],
+        probe: Some(es::probe_h264),
+        demuxer: Some(es::open_h264),
+        muxer: Some(es::create_h264),
+        default_video: CodecId::H264,
+        codecs: &[CodecId::H264],
+        ..FormatDesc::new("h264", "raw H.264 video")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["hevc", "h265", "265"],
+        probe: Some(es::probe_hevc),
+        demuxer: Some(es::open_hevc),
+        muxer: Some(es::create_hevc),
+        default_video: CodecId::Hevc,
+        codecs: &[CodecId::Hevc],
+        ..FormatDesc::new("hevc", "raw HEVC video")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["m4v"],
+        probe: Some(es::probe_m4v),
+        demuxer: Some(es::open_m4v),
+        ..FormatDesc::new("m4v", "raw MPEG-4 video")
+    });
+    // Like ffmpeg, a `.m4v` output file name means MP4; the raw muxer needs `-f m4v`.
+    reg.add_format(FormatDesc {
+        muxer: Some(es::create_m4v),
+        default_video: CodecId::Mpeg4,
+        codecs: &[CodecId::Mpeg4],
+        ..FormatDesc::new("m4v", "raw MPEG-4 video")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["m1v", "m2v", "mpv"],
+        probe: Some(es::probe_mpegvideo),
+        demuxer: Some(es::open_mpegvideo),
+        ..FormatDesc::new("mpegvideo", "raw MPEG video")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["m1v"],
+        muxer: Some(es::create_mpeg1video),
+        default_video: CodecId::Mpeg1Video,
+        codecs: &[CodecId::Mpeg1Video],
+        ..FormatDesc::new("mpeg1video", "raw MPEG-1 video")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["m2v"],
+        muxer: Some(es::create_mpeg2video),
+        default_video: CodecId::Mpeg2Video,
+        codecs: &[CodecId::Mpeg2Video],
+        ..FormatDesc::new("mpeg2video", "raw MPEG-2 video")
+    });
+
+    // Subtitle files.
+    const TEXT_SUBS: &[CodecId] = &[CodecId::Subrip, CodecId::WebVtt, CodecId::Ass, CodecId::MovText, CodecId::Text];
+    reg.add_format(FormatDesc {
+        aliases: &["subrip"],
+        extensions: &["srt"],
+        probe: Some(srt::probe),
+        demuxer: Some(srt::open),
+        muxer: Some(srt::create),
+        default_subtitle: CodecId::Subrip,
+        codecs: TEXT_SUBS,
+        ..FormatDesc::new("srt", "SubRip subtitle")
+    });
+    reg.add_format(FormatDesc {
+        aliases: &["vtt"],
+        extensions: &["vtt"],
+        probe: Some(webvtt::probe),
+        demuxer: Some(webvtt::open),
+        muxer: Some(webvtt::create),
+        default_subtitle: CodecId::WebVtt,
+        codecs: TEXT_SUBS,
+        ..FormatDesc::new("webvtt", "WebVTT subtitle")
+    });
+    reg.add_format(FormatDesc {
+        aliases: &["ssa"],
+        extensions: &["ass", "ssa"],
+        probe: Some(ass::probe),
+        demuxer: Some(ass::open),
+        muxer: Some(ass::create),
+        default_subtitle: CodecId::Ass,
+        codecs: TEXT_SUBS,
+        ..FormatDesc::new("ass", "SSA (SubStation Alpha) subtitle")
+    });
+
+    // Checksum and discard muxers.
+    let hashers: [(&'static str, &'static str, fffmpeg_core::registry::CreateMuxerFn); 7] = [
+        ("framemd5", "Per-frame MD5 testing", hash::create_framemd5),
+        ("framecrc", "framecrc testing", hash::create_framecrc),
+        ("framehash", "Per-frame hash testing", hash::create_framehash),
+        ("md5", "MD5 testing", hash::create_md5),
+        ("crc", "CRC testing", hash::create_crc),
+        ("hash", "Hash testing", hash::create_hash),
+        ("null", "raw null video", hash::create_null),
+    ];
+    for (name, long_name, create) in hashers {
+        reg.add_format(FormatDesc {
+            muxer: Some(create),
+            default_video: CodecId::RawVideo,
+            default_audio: CodecId::PcmS16le,
+            ..FormatDesc::new(name, long_name)
+        });
+    }
+}

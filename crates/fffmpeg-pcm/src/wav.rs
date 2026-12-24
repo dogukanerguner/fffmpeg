@@ -1,0 +1,893 @@
+//! RIFF/WAVE (`wav`, including RIFX, RF64 and BW64) and Sony Wave64 (`w64`).
+use crate::adpcm;
+use crate::common::{audio_stream, default_channel_mask, pcm_params, single_audio, text, Chunker};
+use fffmpeg_core::{
+    rescale, CodecId, CodecParameters, Demuxer, Error, Input, Metadata, Muxer, Options, Output, Packet, ProbeData,
+    Rational, Result, SampleFormat, Stream,
+};
+
+const TAG_PCM: u16 = 0x0001;
+const TAG_MS_ADPCM: u16 = 0x0002;
+const TAG_FLOAT: u16 = 0x0003;
+const TAG_ALAW: u16 = 0x0006;
+const TAG_MULAW: u16 = 0x0007;
+const TAG_IMA_ADPCM: u16 = 0x0011;
+const TAG_MP2: u16 = 0x0050;
+const TAG_MP3: u16 = 0x0055;
+const TAG_EXTENSIBLE: u16 = 0xFFFE;
+
+/// Tail of the `KSDATAFORMAT_SUBTYPE_*` GUIDs (after the 16-bit format tag and two zero bytes).
+const GUID_TAIL: [u8; 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71];
+
+/// RIFF INFO chunk ids and the metadata keys they map to (first match wins when writing).
+const INFO_TAGS: &[(&[u8; 4], &str)] = &[
+    (b"INAM", "title"),
+    (b"IART", "artist"),
+    (b"IPRD", "album"),
+    (b"IPRT", "track"),
+    (b"ITRK", "track"),
+    (b"ICRD", "date"),
+    (b"IGNR", "genre"),
+    (b"ICMT", "comment"),
+    (b"ICOP", "copyright"),
+    (b"ISFT", "encoder"),
+    (b"ITCH", "encoded_by"),
+    (b"ILNG", "language"),
+    (b"IKEY", "keywords"),
+    (b"ISBJ", "subject"),
+    (b"IMED", "medium"),
+    (b"IARL", "archival_location"),
+    (b"ISMP", "timecode"),
+    (b"IENG", "engineer"),
+    (b"ISRC", "source"),
+];
+
+// ---------------------------------------------------------------------------------
+// WAVEFORMATEX
+// ---------------------------------------------------------------------------------
+
+/// A parsed `fmt ` chunk.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct WaveFormat {
+    pub tag: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub avg_bytes: u32,
+    pub block_align: u16,
+    pub bits: u16,
+    pub extra: Vec<u8>,
+}
+
+pub(crate) fn parse_fmt(d: &[u8], be: bool) -> Result<WaveFormat> {
+    if d.len() < 14 {
+        return Err(Error::invalid("wav: fmt chunk is too short"));
+    }
+    let r16 = |at: usize| {
+        let b = [d[at], d[at + 1]];
+        if be {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        }
+    };
+    let r32 = |at: usize| {
+        let b = [d[at], d[at + 1], d[at + 2], d[at + 3]];
+        if be {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
+    };
+    let mut f = WaveFormat {
+        tag: r16(0),
+        channels: r16(2),
+        sample_rate: r32(4),
+        avg_bytes: r32(8),
+        block_align: r16(12),
+        bits: if d.len() >= 16 { r16(14) } else { 8 },
+        extra: Vec::new(),
+    };
+    if d.len() >= 18 {
+        let cb = r16(16) as usize;
+        let rest = &d[18..];
+        let mut extra = &rest[..cb.min(rest.len())];
+        if f.tag == TAG_EXTENSIBLE && extra.len() >= 22 {
+            // valid bits (2), channel mask (4), then the sub-format GUID, which starts
+            // with the classic format tag.
+            f.tag = u16::from_le_bytes([extra[6], extra[7]]);
+            extra = &extra[22..];
+        }
+        f.extra = extra.to_vec();
+    }
+    Ok(f)
+}
+
+pub(crate) fn fmt_to_params(f: &WaveFormat, be: bool) -> Result<CodecParameters> {
+    if f.channels == 0 {
+        return Err(Error::invalid("wav: zero channels"));
+    }
+    if f.sample_rate == 0 {
+        return Err(Error::invalid("wav: zero sample rate"));
+    }
+    let ch = f.channels;
+    let sr = f.sample_rate;
+    let pcm = |le: CodecId, b: CodecId| pcm_params(if be { b } else { le }, sr, ch);
+    let mut p = match f.tag {
+        TAG_PCM => {
+            let mut p = match f.bits.div_ceil(8) {
+                1 => pcm_params(CodecId::PcmU8, sr, ch)?,
+                2 => pcm(CodecId::PcmS16le, CodecId::PcmS16be)?,
+                3 => pcm(CodecId::PcmS24le, CodecId::PcmS24be)?,
+                4 => pcm(CodecId::PcmS32le, CodecId::PcmS32be)?,
+                _ => return Err(Error::unsupported(format!("wav: {}-bit PCM", f.bits))),
+            };
+            p.bits_per_sample = f.bits as u32;
+            p
+        }
+        TAG_FLOAT => match f.bits {
+            32 => pcm(CodecId::PcmF32le, CodecId::PcmF32be)?,
+            64 => pcm(CodecId::PcmF64le, CodecId::PcmF64be)?,
+            _ => return Err(Error::unsupported(format!("wav: {}-bit float PCM", f.bits))),
+        },
+        TAG_ALAW => pcm_params(CodecId::PcmAlaw, sr, ch)?,
+        TAG_MULAW => pcm_params(CodecId::PcmMulaw, sr, ch)?,
+        TAG_MS_ADPCM | TAG_IMA_ADPCM => {
+            let id = if f.tag == TAG_MS_ADPCM { CodecId::AdpcmMs } else { CodecId::AdpcmImaWav };
+            if f.bits != 4 && f.bits != 0 {
+                return Err(Error::unsupported(format!("wav: {id} with {} bits per sample", f.bits)));
+            }
+            let spb = adpcm::block_samples(id, f.block_align as usize, ch as usize);
+            if spb < 2 {
+                return Err(Error::invalid(format!("wav: {id} block size {} is too small", f.block_align)));
+            }
+            let mut p = CodecParameters::audio(id, sr, ch, SampleFormat::S16);
+            p.bits_per_sample = 4;
+            p.block_align = f.block_align as u32;
+            p.frame_size = spb as u32;
+            p.bit_rate = sr as u64 * f.block_align as u64 * 8 / spb as u64;
+            p.extradata = f.extra.clone();
+            p
+        }
+        tag => {
+            let id = match tag {
+                TAG_MP2 => CodecId::Mp2,
+                TAG_MP3 => CodecId::Mp3,
+                0x00FF | 0x1600 | 0x1602 | 0x706D | 0x4143 | 0xA106 => CodecId::Aac,
+                0x2000 => CodecId::Ac3,
+                0x2001 => CodecId::Dts,
+                0xF1AC => CodecId::Flac,
+                0x0160 => CodecId::Wmav1,
+                0x0161 => CodecId::Wmav2,
+                0x0045 => CodecId::AdpcmG726,
+                0xA109 => CodecId::Speex,
+                _ => return Err(Error::unsupported(format!("wav: format tag 0x{tag:04x}"))),
+            };
+            let mut p = CodecParameters::new(id);
+            p.sample_rate = sr;
+            p.channels = ch;
+            p.bits_per_sample = f.bits as u32;
+            p.block_align = f.block_align as u32;
+            p.bit_rate = f.avg_bytes as u64 * 8;
+            if !matches!(id, CodecId::Mp2 | CodecId::Mp3) {
+                p.extradata = f.extra.clone();
+            }
+            p
+        }
+    };
+    p.codec_tag = f.tag as u32;
+    Ok(p)
+}
+
+/// What the muxers need to know about the stream they are writing.
+struct MuxFormat {
+    fmt: Vec<u8>,
+    tag: u16,
+    block_align: u64,
+    block_samples: u64,
+}
+
+fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
+    use CodecId::*;
+    let ch = p.channels as u32;
+    let sr = p.sample_rate;
+    let (tag, bits): (u16, u16) = match p.codec_id {
+        PcmU8 => (TAG_PCM, 8),
+        PcmS16le => (TAG_PCM, 16),
+        PcmS24le => (TAG_PCM, 24),
+        PcmS32le => (TAG_PCM, 32),
+        PcmF32le => (TAG_FLOAT, 32),
+        PcmF64le => (TAG_FLOAT, 64),
+        PcmAlaw => (TAG_ALAW, 8),
+        PcmMulaw => (TAG_MULAW, 8),
+        AdpcmImaWav => (TAG_IMA_ADPCM, 4),
+        AdpcmMs => (TAG_MS_ADPCM, 4),
+        Mp3 => (TAG_MP3, 0),
+        id => return Err(Error::unsupported(format!("wav muxer: codec '{id}' is not supported"))),
+    };
+    let mut extra = Vec::new();
+    let mut block_samples = 1u64;
+    let (block_align, avg_bytes): (u32, u64) = match p.codec_id {
+        AdpcmImaWav | AdpcmMs => {
+            let ba = if p.block_align != 0 { p.block_align } else { adpcm::DEFAULT_BLOCK };
+            let spb = adpcm::block_samples(p.codec_id, ba as usize, ch as usize) as u64;
+            if spb < 2 || ba > 65535 {
+                return Err(Error::arg(format!("wav muxer: invalid {} block size {ba}", p.codec_id)));
+            }
+            block_samples = spb;
+            if p.codec_id == AdpcmMs {
+                extra = if p.extradata.len() == 32 { p.extradata.clone() } else { adpcm::ms_extradata(spb as u32) };
+            } else {
+                extra.extend_from_slice(&(spb.min(65535) as u16).to_le_bytes());
+            }
+            (ba, sr as u64 * ba as u64 / spb)
+        }
+        Mp3 => {
+            let ba: u32 = if sr <= 28000 { 576 } else { 1152 };
+            // MPEGLAYER3WAVEFORMAT: wID, fdwFlags, nBlockSize, nFramesPerBlock, nCodecDelay
+            extra.extend_from_slice(&1u16.to_le_bytes());
+            extra.extend_from_slice(&2u32.to_le_bytes());
+            extra.extend_from_slice(&(ba as u16).to_le_bytes());
+            extra.extend_from_slice(&1u16.to_le_bytes());
+            extra.extend_from_slice(&1393u16.to_le_bytes());
+            block_samples = 0;
+            (ba, p.bit_rate / 8)
+        }
+        _ => {
+            let ba = ch * bits as u32 / 8;
+            (ba, sr as u64 * ba as u64)
+        }
+    };
+    if block_align > 65535 || ch > 65535 {
+        return Err(Error::arg("wav muxer: too many channels"));
+    }
+    let linear = tag == TAG_PCM || tag == TAG_FLOAT;
+    let extensible = linear && (ch > 2 || sr > 48000 || bits > 16);
+    let mut f = Vec::with_capacity(40);
+    f.extend_from_slice(&(if extensible { TAG_EXTENSIBLE } else { tag }).to_le_bytes());
+    f.extend_from_slice(&(ch as u16).to_le_bytes());
+    f.extend_from_slice(&sr.to_le_bytes());
+    f.extend_from_slice(&(avg_bytes.min(u32::MAX as u64) as u32).to_le_bytes());
+    f.extend_from_slice(&(block_align as u16).to_le_bytes());
+    f.extend_from_slice(&bits.to_le_bytes());
+    if extensible {
+        f.extend_from_slice(&22u16.to_le_bytes());
+        f.extend_from_slice(&bits.to_le_bytes());
+        f.extend_from_slice(&default_channel_mask(ch as u16).to_le_bytes());
+        f.extend_from_slice(&tag.to_le_bytes());
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(&GUID_TAIL);
+    } else if tag != TAG_PCM {
+        f.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        f.extend_from_slice(&extra);
+        if f.len() % 2 == 1 {
+            f.push(0);
+        }
+    }
+    Ok(MuxFormat { fmt: f, tag, block_align: block_align as u64, block_samples })
+}
+
+// ---------------------------------------------------------------------------------
+// MPEG audio framing (MP2 / MP3 inside WAV)
+// ---------------------------------------------------------------------------------
+
+/// Parse an MPEG audio frame header: `(frame bytes, samples per frame)`.
+fn mpeg_frame(h: &[u8]) -> Option<(usize, u32)> {
+    if h.len() < 4 || h[0] != 0xFF || h[1] & 0xE0 != 0xE0 {
+        return None;
+    }
+    let ver = (h[1] >> 3) & 3; // 0 = 2.5, 2 = 2, 3 = 1
+    let layer = 4 - ((h[1] >> 1) & 3); // 1..=3
+    let br_idx = (h[2] >> 4) as usize;
+    let sr_idx = ((h[2] >> 2) & 3) as usize;
+    if ver == 1 || layer == 4 || br_idx == 0 || br_idx == 15 || sr_idx == 3 {
+        return None;
+    }
+    const V1: [[u32; 14]; 3] = [
+        [32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448],
+        [32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384],
+        [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    ];
+    const V2: [[u32; 14]; 2] = [
+        [32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256],
+        [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    ];
+    let v1 = ver == 3;
+    let kbps = if v1 { V1[layer as usize - 1][br_idx - 1] } else { V2[if layer == 1 { 0 } else { 1 }][br_idx - 1] };
+    let sr = [44100u32, 48000, 32000][sr_idx]
+        >> (if v1 {
+            0
+        } else if ver == 2 {
+            1
+        } else {
+            2
+        });
+    let pad = ((h[2] >> 1) & 1) as u32;
+    let (len, samples) = match layer {
+        1 => ((12 * kbps * 1000 / sr + pad) * 4, 384),
+        2 => (144 * kbps * 1000 / sr + pad, 1152),
+        _ if v1 => (144 * kbps * 1000 / sr + pad, 1152),
+        _ => (72 * kbps * 1000 / sr + pad, 576),
+    };
+    Some((len as usize, samples))
+}
+
+// ---------------------------------------------------------------------------------
+// demuxer
+// ---------------------------------------------------------------------------------
+
+enum Mode {
+    /// PCM frames / ADPCM blocks.
+    Blocks,
+    /// One MPEG audio frame per packet; the value is the running sample count.
+    Mpeg(i64),
+    /// Opaque compressed bytes.
+    Raw,
+}
+
+pub struct WavDemuxer {
+    streams: Vec<Stream>,
+    metadata: Metadata,
+    ck: Chunker,
+    mode: Mode,
+}
+
+pub fn probe(p: &ProbeData) -> u32 {
+    let b = p.buf;
+    if b.len() < 12 || &b[8..12] != b"WAVE" {
+        return 0;
+    }
+    match &b[..4] {
+        b"RIFF" => 99,
+        b"RIFX" | b"RF64" | b"BW64" => 100,
+        _ => 0,
+    }
+}
+
+fn parse_info(d: &[u8], be: bool, meta: &mut Metadata) {
+    let mut at = 0;
+    while at + 8 <= d.len() {
+        let id = [d[at], d[at + 1], d[at + 2], d[at + 3]];
+        let sz = [d[at + 4], d[at + 5], d[at + 6], d[at + 7]];
+        let size = if be { u32::from_be_bytes(sz) } else { u32::from_le_bytes(sz) } as usize;
+        at += 8;
+        let end = at.saturating_add(size).min(d.len());
+        let value = text(&d[at..end]);
+        if !value.is_empty() {
+            let key = match INFO_TAGS.iter().find(|(t, _)| **t == id) {
+                Some((_, k)) => (*k).to_string(),
+                None => String::from_utf8_lossy(&id).trim().to_string(),
+            };
+            if !key.is_empty() && meta.get_ci(&key).is_none() {
+                meta.set(key, value);
+            }
+        }
+        at = end + (size & 1);
+    }
+}
+
+/// Build the demuxer once the format and the payload location are known.
+fn finish_open(
+    mut input: Input,
+    fmt: &WaveFormat,
+    be: bool,
+    data_start: u64,
+    mut data_end: Option<u64>,
+    fact: u64,
+    metadata: Metadata,
+) -> Result<Box<dyn Demuxer>> {
+    let params = fmt_to_params(fmt, be)?;
+    // Clamp to the real file size; an unknown ("streaming") size means "to the end".
+    match (data_end, input.size()) {
+        (Some(e), Some(size)) if e > size => data_end = Some(size.max(data_start)),
+        (None, Some(size)) => data_end = Some(size.max(data_start)),
+        _ => {}
+    }
+    input.seek(data_start)?;
+    let sr = params.sample_rate as u64;
+    let mode = match params.codec_id {
+        id if id.is_pcm() || matches!(id, CodecId::AdpcmImaWav | CodecId::AdpcmMs) => Mode::Blocks,
+        CodecId::Mp2 | CodecId::Mp3 => Mode::Mpeg(0),
+        _ => Mode::Raw,
+    };
+    let mut ck = Chunker::new(input, data_start, data_end, &params);
+    let total = match mode {
+        Mode::Blocks => {
+            let t = ck.total_samples();
+            match t {
+                // `fact` trims the padding of the last ADPCM block.
+                Some(n) if ck.block_samples > 1 && fact > 0 && fact < n => Some(fact),
+                Some(n) => Some(n),
+                None if fact > 0 && fact != 0xFFFF_FFFF => Some(fact),
+                None => None,
+            }
+        }
+        _ => {
+            // Compressed payload: byte granular, packets of about 4 KiB in whole blocks.
+            let ba = ck.block;
+            ck.block = 1;
+            ck.packet_blocks = if ba >= 4096 { ba } else { 4096 / ba * ba };
+            if fact > 0 && fact != 0xFFFF_FFFF {
+                Some(fact)
+            } else {
+                match (data_end, params.bit_rate) {
+                    (Some(e), br) if br > 0 => Some(((e - data_start) as u128 * 8 * sr as u128 / br as u128) as u64),
+                    _ => None,
+                }
+            }
+        }
+    };
+    let stream = audio_stream(params, total);
+    Ok(Box::new(WavDemuxer { streams: vec![stream], metadata, ck, mode }))
+}
+
+pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
+    let magic = input.read_tag()?;
+    let be = &magic == b"RIFX";
+    if !matches!(&magic, b"RIFF" | b"RIFX" | b"RF64" | b"BW64") {
+        return Err(Error::invalid("wav: missing RIFF header"));
+    }
+    input.skip(4)?;
+    if &input.read_tag()? != b"WAVE" {
+        return Err(Error::invalid("wav: not a WAVE file"));
+    }
+    let r32 = |i: &mut Input| if be { i.read_u32be() } else { i.read_u32le() };
+
+    let mut fmt: Option<WaveFormat> = None;
+    let mut ds64_data: Option<u64> = None;
+    let mut ds64_samples = 0u64;
+    let mut fact = 0u64;
+    let mut data: Option<(u64, Option<u64>)> = None;
+    let mut metadata = Metadata::new();
+
+    loop {
+        let (id, size) = match (input.read_tag(), r32(&mut input)) {
+            (Ok(id), Ok(size)) => (id, size as u64),
+            _ => break,
+        };
+        let body = input.tell();
+        let step: Result<()> = (|| {
+            match &id {
+                b"ds64" if size >= 24 => {
+                    input.skip(8)?;
+                    ds64_data = Some(input.read_u64le()?);
+                    ds64_samples = input.read_u64le()?;
+                }
+                b"fmt " if fmt.is_none() => {
+                    if size > 1 << 20 {
+                        return Err(Error::invalid("wav: fmt chunk is too large"));
+                    }
+                    fmt = Some(parse_fmt(&input.read_vec(size as usize)?, be)?);
+                }
+                b"fact" if size >= 4 => fact = r32(&mut input)? as u64,
+                b"LIST" if (4..=1 << 24).contains(&size) => {
+                    if &input.read_tag()? == b"INFO" {
+                        let d = input.read_vec(size as usize - 4)?;
+                        parse_info(&d, be, &mut metadata);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })();
+        if &id == b"data" && data.is_none() {
+            let len = match size {
+                0xFFFF_FFFF => ds64_data.filter(|&n| n != 0 && n != u64::MAX),
+                0 => None,
+                n => Some(n),
+            };
+            data = Some((body, len.map(|n| body.saturating_add(n))));
+            // Look for chunks behind the audio (metadata, or a late fmt) when that is cheap.
+            let after = len.map(|n| body.saturating_add(n).saturating_add(n & 1));
+            match (after, input.size()) {
+                (Some(a), Some(total)) if input.is_seekable() && a.saturating_add(8) <= total => {
+                    if input.seek(a).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        if let Err(e) = step {
+            if data.is_some() {
+                break; // damaged trailing chunks do not matter
+            }
+            return Err(match e {
+                Error::Eof => Error::invalid("wav: truncated header"),
+                e => e,
+            });
+        }
+        // Move to the next chunk (chunks are word aligned).
+        let next = body.saturating_add(size).saturating_add(size & 1);
+        if next < input.tell() || input.seek(next).is_err() {
+            break;
+        }
+    }
+
+    let fmt = fmt.ok_or_else(|| Error::invalid("wav: no fmt chunk"))?;
+    let (start, end) = data.ok_or_else(|| Error::invalid("wav: no data chunk"))?;
+    if fact == 0xFFFF_FFFF || (fact == 0 && ds64_samples != 0) {
+        fact = if ds64_samples == u64::MAX { 0 } else { ds64_samples };
+    }
+    finish_open(input, &fmt, be, start, end, fact, metadata)
+}
+
+impl WavDemuxer {
+    fn read_mpeg(&mut self, mut samples: i64) -> Result<Packet> {
+        let ck = &mut self.ck;
+        let mut skipped = 0u32;
+        loop {
+            let left = ck.end.map_or(u64::MAX, |e| e.saturating_sub(ck.pos));
+            if left < 4 {
+                return Err(Error::Eof);
+            }
+            let head = ck.input.peek(4)?;
+            if head.len() < 4 {
+                return Err(Error::Eof);
+            }
+            if let Some((len, n)) = mpeg_frame(head) {
+                let pos = ck.pos;
+                let data = ck.read_bytes(len)?;
+                ck.pos += data.len() as u64;
+                let mut pkt = Packet::new(0, data);
+                pkt.pts = Some(samples);
+                pkt.dts = pkt.pts;
+                pkt.duration = n as i64;
+                pkt.time_base = ck.time_base;
+                pkt.key = true;
+                pkt.pos = Some(pos);
+                samples += n as i64;
+                self.mode = Mode::Mpeg(samples);
+                return Ok(pkt);
+            }
+            ck.input.skip(1)?;
+            ck.pos += 1;
+            skipped += 1;
+            if skipped > 1 << 20 {
+                return Err(Error::invalid("wav: no MPEG audio frame found"));
+            }
+        }
+    }
+}
+
+impl Demuxer for WavDemuxer {
+    fn streams(&self) -> &[Stream] {
+        &self.streams
+    }
+    fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+    fn read_packet(&mut self) -> Result<Packet> {
+        match self.mode {
+            Mode::Blocks => self.ck.read_packet(),
+            Mode::Mpeg(samples) => self.read_mpeg(samples),
+            Mode::Raw => {
+                let offset = self.ck.pos - self.ck.start;
+                let mut pkt = self.ck.read_packet()?;
+                let p = &self.streams[0].params;
+                pkt.duration = 0;
+                pkt.pts =
+                    (p.bit_rate > 0).then(|| (offset as u128 * 8 * p.sample_rate as u128 / p.bit_rate as u128) as i64);
+                pkt.dts = pkt.pts;
+                Ok(pkt)
+            }
+        }
+    }
+    fn seek(&mut self, ts_us: i64) -> Result<()> {
+        if !self.ck.input.is_seekable() {
+            return Err(Error::unsupported("wav: input is not seekable"));
+        }
+        match self.mode {
+            Mode::Blocks => self.ck.seek(ts_us),
+            _ => {
+                let p = &self.streams[0].params;
+                if p.bit_rate == 0 {
+                    return Err(Error::unsupported("wav: cannot seek without a bit rate"));
+                }
+                let ts = ts_us.max(0) as u64;
+                let block = self.ck.block as u64;
+                let mut off = (ts as u128 * p.bit_rate as u128 / 8_000_000) as u64 / block * block;
+                if let Some(e) = self.ck.end.or(self.ck.input.size()) {
+                    off = off.min(e.saturating_sub(self.ck.start));
+                }
+                let samples = (off as u128 * 8 * p.sample_rate as u128 / p.bit_rate as u128) as i64;
+                self.ck.seek_abs(self.ck.start + off)?;
+                if let Mode::Mpeg(_) = self.mode {
+                    self.mode = Mode::Mpeg(samples);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// muxer
+// ---------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rf64 {
+    Never,
+    Auto,
+    Always,
+}
+
+struct MuxState {
+    fmt: MuxFormat,
+    sample_rate: u32,
+    fact_pos: Option<u64>,
+    size_pos: u64,
+    bytes: u64,
+    duration: i64,
+}
+
+impl MuxState {
+    fn samples(&self) -> u64 {
+        match self.fmt.block_samples {
+            1 => self.bytes / self.fmt.block_align.max(1),
+            0 => self.duration.max(0) as u64,
+            spb => {
+                let full = self.bytes.div_ceil(self.fmt.block_align.max(1)) * spb;
+                // packet durations know how much of the last block is padding
+                if self.duration > 0 && (self.duration as u64) <= full && full - (self.duration as u64) < spb {
+                    self.duration as u64
+                } else {
+                    full
+                }
+            }
+        }
+    }
+    fn packet(&mut self, out: &mut Output, packet: &Packet) -> Result<()> {
+        out.write(&packet.data)?;
+        self.bytes += packet.data.len() as u64;
+        self.duration += rescale(packet.duration, packet.time_base, Rational::new(1, self.sample_rate as i64));
+        Ok(())
+    }
+}
+
+pub struct WavMuxer {
+    out: Output,
+    rf64: Rf64,
+    st: Option<MuxState>,
+}
+
+pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
+    let rf64 = match opts.get("rf64") {
+        None | Some("never") | Some("0") => Rf64::Never,
+        Some("auto") | Some("-1") => Rf64::Auto,
+        Some("always") | Some("1") => Rf64::Always,
+        Some(v) => return Err(Error::arg(format!("wav muxer: invalid value '{v}' for option 'rf64'"))),
+    };
+    Ok(Box::new(WavMuxer { out, rf64, st: None }))
+}
+
+fn not_started() -> Error {
+    Error::invalid("muxer: write_header was not called")
+}
+
+impl Muxer for WavMuxer {
+    fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
+        let s = single_audio(streams, "wav")?;
+        let fmt = build_fmt(&s.params)?;
+        let out = &mut self.out;
+        let seekable = out.is_seekable();
+        out.put_tag(b"RIFF")?;
+        out.put_u32le(0xFFFF_FFFF)?;
+        out.put_tag(b"WAVE")?;
+        if self.rf64 != Rf64::Never && seekable {
+            // Room for a ds64 chunk, should the file outgrow 4 GiB.
+            out.put_tag(b"JUNK")?;
+            out.put_u32le(28)?;
+            out.write(&[0u8; 28])?;
+        }
+        out.put_tag(b"fmt ")?;
+        out.put_u32le(fmt.fmt.len() as u32)?;
+        out.write(&fmt.fmt)?;
+        let mut fact_pos = None;
+        if fmt.tag != TAG_PCM && seekable {
+            out.put_tag(b"fact")?;
+            out.put_u32le(4)?;
+            fact_pos = Some(out.tell());
+            out.put_u32le(0)?;
+        }
+        let mut info = Vec::new();
+        let mut used: Vec<&[u8; 4]> = Vec::new();
+        for (k, v) in metadata.iter() {
+            let Some((tag, _)) = INFO_TAGS.iter().find(|(_, key)| key.eq_ignore_ascii_case(k)) else { continue };
+            if v.is_empty() || used.contains(tag) || v.len() > 1 << 20 {
+                continue;
+            }
+            used.push(tag);
+            info.extend_from_slice(*tag);
+            info.extend_from_slice(&(v.len() as u32 + 1).to_le_bytes());
+            info.extend_from_slice(v.as_bytes());
+            info.push(0);
+            if info.len() % 2 == 1 {
+                info.push(0);
+            }
+        }
+        if !info.is_empty() {
+            out.put_tag(b"LIST")?;
+            out.put_u32le(info.len() as u32 + 4)?;
+            out.put_tag(b"INFO")?;
+            out.write(&info)?;
+        }
+        out.put_tag(b"data")?;
+        let size_pos = out.tell();
+        out.put_u32le(0xFFFF_FFFF)?;
+        self.st = Some(MuxState { fmt, sample_rate: s.params.sample_rate, fact_pos, size_pos, bytes: 0, duration: 0 });
+        Ok(())
+    }
+
+    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        self.st.as_mut().ok_or_else(not_started)?.packet(&mut self.out, packet)
+    }
+
+    fn write_trailer(&mut self) -> Result<()> {
+        let st = self.st.as_mut().ok_or_else(not_started)?;
+        let out = &mut self.out;
+        if st.bytes % 2 == 1 {
+            out.put_u8(0)?;
+        }
+        if out.is_seekable() {
+            let total = out.tell();
+            let samples = st.samples();
+            let big = total - 8 > u32::MAX as u64;
+            let rf64 = self.rf64 == Rf64::Always || (self.rf64 == Rf64::Auto && big);
+            if rf64 {
+                out.seek(0)?;
+                out.put_tag(b"RF64")?;
+                out.put_u32le(0xFFFF_FFFF)?;
+                out.seek(12)?;
+                out.put_tag(b"ds64")?;
+                out.put_u32le(28)?;
+                out.put_u64le(total - 8)?;
+                out.put_u64le(st.bytes)?;
+                out.put_u64le(samples)?;
+                out.put_u32le(0)?;
+                if let Some(p) = st.fact_pos {
+                    out.seek(p)?;
+                    out.put_u32le(0xFFFF_FFFF)?;
+                }
+            } else {
+                out.seek(4)?;
+                out.put_u32le((total - 8).min(u32::MAX as u64) as u32)?;
+                if let Some(p) = st.fact_pos {
+                    out.seek(p)?;
+                    out.put_u32le(samples.min(u32::MAX as u64) as u32)?;
+                }
+                out.seek(st.size_pos)?;
+                out.put_u32le(st.bytes.min(u32::MAX as u64) as u32)?;
+            }
+            out.seek_end()?;
+        }
+        out.flush()
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Wave64
+// ---------------------------------------------------------------------------------
+
+const W64_TAIL_RIFF: [u8; 12] = [0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00];
+const W64_TAIL: [u8; 12] = [0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A];
+/// Sizes written while the real ones are unknown (they stay on non-seekable outputs).
+const W64_UNKNOWN_RIFF: u64 = u64::MAX;
+const W64_UNKNOWN_DATA: u64 = i64::MAX as u64;
+
+fn w64_guid(tag: &[u8; 4]) -> [u8; 16] {
+    let mut g = [0u8; 16];
+    g[..4].copy_from_slice(tag);
+    g[4..].copy_from_slice(if tag == b"riff" { &W64_TAIL_RIFF } else { &W64_TAIL });
+    g
+}
+
+pub fn probe_w64(p: &ProbeData) -> u32 {
+    let b = p.buf;
+    if b.len() >= 40 && b[..16] == w64_guid(b"riff") && b[24..40] == w64_guid(b"wave") {
+        100
+    } else {
+        0
+    }
+}
+
+pub fn open_w64(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
+    let mut g = [0u8; 16];
+    input.read_exact(&mut g)?;
+    if g != w64_guid(b"riff") {
+        return Err(Error::invalid("w64: missing riff GUID"));
+    }
+    input.skip(8)?;
+    input.read_exact(&mut g)?;
+    if g != w64_guid(b"wave") {
+        return Err(Error::invalid("w64: missing wave GUID"));
+    }
+    let mut fmt: Option<WaveFormat> = None;
+    let mut fact = 0u64;
+    loop {
+        if input.read_exact(&mut g).is_err() {
+            return Err(Error::invalid("w64: no data chunk"));
+        }
+        let size = input.read_u64le().map_err(|_| Error::invalid("w64: truncated chunk header"))?;
+        let body = input.tell();
+        let len = size.saturating_sub(24);
+        if g == w64_guid(b"data") {
+            let fmt = fmt.ok_or_else(|| Error::invalid("w64: data chunk before fmt chunk"))?;
+            let end = (size >= 24 && size < 1 << 62).then(|| body.saturating_add(len));
+            return finish_open(input, &fmt, false, body, end, fact, Metadata::new());
+        }
+        if size < 24 {
+            return Err(Error::invalid("w64: invalid chunk size"));
+        }
+        if g == w64_guid(b"fmt ") {
+            if len > 1 << 20 {
+                return Err(Error::invalid("w64: fmt chunk is too large"));
+            }
+            fmt = Some(parse_fmt(&input.read_vec(len as usize)?, false)?);
+        } else if g == w64_guid(b"fact") && len >= 8 {
+            fact = input.read_u64le()?;
+        }
+        // chunks are aligned to 8 bytes
+        let next = body.saturating_add(len.saturating_add(7) & !7);
+        input.seek(next).map_err(|_| Error::invalid("w64: truncated file"))?;
+    }
+}
+
+pub struct W64Muxer {
+    out: Output,
+    st: Option<MuxState>,
+}
+
+pub fn create_w64(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
+    Ok(Box::new(W64Muxer { out, st: None }))
+}
+
+impl Muxer for W64Muxer {
+    fn write_header(&mut self, streams: &[Stream], _metadata: &Metadata) -> Result<()> {
+        let s = single_audio(streams, "w64")?;
+        let fmt = build_fmt(&s.params)?;
+        let out = &mut self.out;
+        out.write(&w64_guid(b"riff"))?;
+        out.put_u64le(W64_UNKNOWN_RIFF)?;
+        out.write(&w64_guid(b"wave"))?;
+        out.write(&w64_guid(b"fmt "))?;
+        out.put_u64le(24 + fmt.fmt.len() as u64)?;
+        out.write(&fmt.fmt)?;
+        let pad = (8 - fmt.fmt.len() % 8) % 8;
+        out.write(&[0u8; 8][..pad])?;
+        let mut fact_pos = None;
+        if fmt.tag != TAG_PCM {
+            out.write(&w64_guid(b"fact"))?;
+            out.put_u64le(32)?;
+            fact_pos = Some(out.tell());
+            out.put_u64le(0)?;
+        }
+        out.write(&w64_guid(b"data"))?;
+        let size_pos = out.tell();
+        out.put_u64le(W64_UNKNOWN_DATA)?;
+        self.st = Some(MuxState { fmt, sample_rate: s.params.sample_rate, fact_pos, size_pos, bytes: 0, duration: 0 });
+        Ok(())
+    }
+    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        self.st.as_mut().ok_or_else(not_started)?.packet(&mut self.out, packet)
+    }
+    fn write_trailer(&mut self) -> Result<()> {
+        let st = self.st.as_mut().ok_or_else(not_started)?;
+        let out = &mut self.out;
+        let pad = ((8 - st.bytes % 8) % 8) as usize;
+        out.write(&[0u8; 8][..pad])?;
+        if out.is_seekable() {
+            let total = out.tell();
+            out.seek(16)?;
+            out.put_u64le(total)?;
+            if let Some(p) = st.fact_pos {
+                out.seek(p)?;
+                out.put_u64le(st.samples())?;
+            }
+            out.seek(st.size_pos)?;
+            out.put_u64le(24 + st.bytes)?;
+            out.seek_end()?;
+        }
+        out.flush()
+    }
+}

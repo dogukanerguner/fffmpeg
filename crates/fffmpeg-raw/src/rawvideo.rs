@@ -1,0 +1,238 @@
+//! The `rawvideo` codec and the headerless `rawvideo` container.
+use fffmpeg_core::rational::rescale;
+use fffmpeg_core::traits::{Decoder, Demuxer, Encoder, EncoderConfig, Muxer};
+use fffmpeg_core::{
+    CodecId, CodecParameters, ColorRange, Error, Frame, Input, Metadata, Options, Output, Packet, PixelFormat,
+    Rational, Result, Stream, VideoFrame,
+};
+use std::collections::VecDeque;
+
+pub struct RawDecoder {
+    params: CodecParameters,
+    fmt: PixelFormat,
+    queue: VecDeque<Frame>,
+    eof: bool,
+}
+
+pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn Decoder>> {
+    let fmt = params.pix_fmt.ok_or_else(|| Error::invalid("rawvideo: pixel format unknown"))?;
+    if params.width == 0 || params.height == 0 {
+        return Err(Error::invalid("rawvideo: picture size unknown"));
+    }
+    Ok(Box::new(RawDecoder { params: params.clone(), fmt, queue: VecDeque::new(), eof: false }))
+}
+
+impl Decoder for RawDecoder {
+    fn send_packet(&mut self, packet: &Packet) -> Result<()> {
+        let mut f = VideoFrame::from_packed_bytes(self.fmt, self.params.width, self.params.height, &packet.data)?;
+        f.pts = packet.pts.or(packet.dts);
+        f.time_base = packet.time_base;
+        f.duration = packet.duration;
+        f.key = true;
+        f.color = self.params.color;
+        f.sar = self.params.sar;
+        self.queue.push_back(Frame::Video(f));
+        Ok(())
+    }
+    fn receive_frame(&mut self) -> Result<Frame> {
+        match self.queue.pop_front() {
+            Some(f) => Ok(f),
+            None if self.eof => Err(Error::Eof),
+            None => Err(Error::Again),
+        }
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.eof = true;
+        Ok(())
+    }
+    fn reset(&mut self) {
+        self.queue.clear();
+        self.eof = false;
+    }
+}
+
+pub struct RawEncoder {
+    params: CodecParameters,
+    time_base: Rational,
+    queue: VecDeque<Packet>,
+    eof: bool,
+    next_pts: i64,
+}
+
+pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
+    let mut params = cfg.params.clone();
+    params.codec_id = CodecId::RawVideo;
+    let fmt = params.pix_fmt.ok_or_else(|| Error::arg("rawvideo encoder: pixel format not set"))?;
+    if params.frame_rate.is_valid() {
+        params.bit_rate =
+            (fmt.image_size(params.width, params.height) as f64 * 8.0 * params.frame_rate.as_f64()) as u64;
+    }
+    Ok(Box::new(RawEncoder { params, time_base: cfg.time_base, queue: VecDeque::new(), eof: false, next_pts: 0 }))
+}
+
+impl Encoder for RawEncoder {
+    fn params(&self) -> &CodecParameters {
+        &self.params
+    }
+    fn send_frame(&mut self, frame: &Frame) -> Result<()> {
+        let Frame::Video(f) = frame else {
+            return Err(Error::invalid("rawvideo encoder: expected video"));
+        };
+        if Some(f.format) != self.params.pix_fmt || f.width != self.params.width || f.height != self.params.height {
+            return Err(Error::invalid("rawvideo encoder: frame does not match the configured format"));
+        }
+        let pts = f.pts.map(|p| rescale(p, f.time_base, self.time_base)).unwrap_or(self.next_pts);
+        let dur = if f.duration > 0 { rescale(f.duration, f.time_base, self.time_base).max(1) } else { 1 };
+        self.next_pts = pts + dur;
+        let mut p = Packet::new(0, f.to_packed_bytes());
+        p.pts = Some(pts);
+        p.dts = Some(pts);
+        p.duration = dur;
+        p.time_base = self.time_base;
+        p.key = true;
+        self.queue.push_back(p);
+        Ok(())
+    }
+    fn receive_packet(&mut self) -> Result<Packet> {
+        match self.queue.pop_front() {
+            Some(p) => Ok(p),
+            None if self.eof => Err(Error::Eof),
+            None => Err(Error::Again),
+        }
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.eof = true;
+        Ok(())
+    }
+}
+
+/// Parse `WxH` or a named size (`hd720`, `vga`, ...).
+pub fn parse_size(s: &str) -> Option<(usize, usize)> {
+    let named = match s {
+        "sqcif" => (128, 96),
+        "qcif" => (176, 144),
+        "cif" => (352, 288),
+        "4cif" => (704, 576),
+        "qqvga" => (160, 120),
+        "qvga" => (320, 240),
+        "vga" => (640, 480),
+        "svga" => (800, 600),
+        "xga" => (1024, 768),
+        "uxga" => (1600, 1200),
+        "sxga" => (1280, 1024),
+        "wvga" => (852, 480),
+        "wxga" => (1366, 768),
+        "ntsc" => (720, 480),
+        "pal" => (720, 576),
+        "hd480" => (852, 480),
+        "nhd" => (640, 360),
+        "qhd" => (960, 540),
+        "hd720" => (1280, 720),
+        "hd1080" => (1920, 1080),
+        "2k" => (2048, 1080),
+        "2kflat" => (1998, 1080),
+        "2kscope" => (2048, 858),
+        "4k" => (4096, 2160),
+        "uhd2160" | "4kuhd" => (3840, 2160),
+        "uhd4320" | "8k" => (7680, 4320),
+        _ => (0, 0),
+    };
+    if named.0 > 0 {
+        return Some(named);
+    }
+    let (w, h) = s.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some((w, h))
+}
+
+pub struct RawDemuxer {
+    input: Input,
+    streams: Vec<Stream>,
+    meta: Metadata,
+    frame_size: usize,
+    n: i64,
+}
+
+pub fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
+    let size = opts
+        .get("video_size")
+        .or(opts.get("s"))
+        .ok_or_else(|| Error::arg("rawvideo input needs -video_size WxH (or -s)"))?;
+    let (w, h) = parse_size(size).ok_or_else(|| Error::arg(format!("invalid video size '{size}'")))?;
+    let fmt_name = opts.get("pixel_format").or(opts.get("pix_fmt")).unwrap_or("yuv420p");
+    let (fmt, full) =
+        PixelFormat::parse(fmt_name).ok_or_else(|| Error::arg(format!("unknown pixel format '{fmt_name}'")))?;
+    let rate_s = opts.get("framerate").or(opts.get("r")).unwrap_or("25");
+    let rate = Rational::parse(rate_s).filter(|r| r.is_valid()).ok_or_else(|| Error::arg("invalid frame rate"))?;
+    let mut params = CodecParameters::video(CodecId::RawVideo, w, h, fmt);
+    params.frame_rate = rate;
+    if full {
+        params.color.range = ColorRange::Full;
+    }
+    let frame_size = fmt.image_size(w, h);
+    params.bit_rate = (frame_size as f64 * 8.0 * rate.as_f64()) as u64;
+    let mut st = Stream::new(0, params, rate.inv());
+    if let Some(total) = input.size() {
+        let frames = total / frame_size.max(1) as u64;
+        st.nb_frames = Some(frames);
+        st.duration = Some(frames as i64);
+    }
+    st.start_time = Some(0);
+    Ok(Box::new(RawDemuxer { input, streams: vec![st], meta: Metadata::new(), frame_size, n: 0 }))
+}
+
+impl Demuxer for RawDemuxer {
+    fn streams(&self) -> &[Stream] {
+        &self.streams
+    }
+    fn metadata(&self) -> &Metadata {
+        &self.meta
+    }
+    fn read_packet(&mut self) -> Result<Packet> {
+        let pos = self.input.tell();
+        let mut data = vec![0u8; self.frame_size];
+        self.input.read_exact(&mut data)?;
+        let mut p = Packet::new(0, data);
+        p.pts = Some(self.n);
+        p.dts = Some(self.n);
+        p.duration = 1;
+        p.time_base = self.streams[0].time_base;
+        p.key = true;
+        p.pos = Some(pos);
+        self.n += 1;
+        Ok(p)
+    }
+    fn seek(&mut self, ts_us: i64) -> Result<()> {
+        let tb = self.streams[0].time_base;
+        let n = fffmpeg_core::rational::rescale_floor(ts_us, Rational::MICROS, tb).max(0);
+        self.input.seek(n as u64 * self.frame_size as u64)?;
+        self.n = n;
+        Ok(())
+    }
+}
+
+pub struct RawMuxer {
+    out: Output,
+}
+
+pub fn create(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
+    Ok(Box::new(RawMuxer { out }))
+}
+
+impl Muxer for RawMuxer {
+    fn write_header(&mut self, streams: &[Stream], _metadata: &Metadata) -> Result<()> {
+        if streams.len() != 1 || streams[0].params.codec_id != CodecId::RawVideo {
+            return Err(Error::arg("the rawvideo muxer takes exactly one rawvideo stream"));
+        }
+        Ok(())
+    }
+    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        self.out.write(&packet.data)
+    }
+    fn write_trailer(&mut self) -> Result<()> {
+        self.out.flush()
+    }
+}

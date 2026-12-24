@@ -1,0 +1,10 @@
+[package]
+name = "fffmpeg-mp4"
+description = "FFFmpeg: MP4 / MOV / M4A demuxer and muxer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true

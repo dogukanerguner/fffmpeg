@@ -1,0 +1,23 @@
+[package]
+name = "fffmpeg-vfx"
+description = "FFFmpeg: Video colour, effect and drawing filters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["colour", "effects", "blur", "fields", "palette", "draw"]
+# Module groups (all on by default; split so that a group can be built/tested alone).
+colour = []
+effects = []
+blur = []
+fields = []
+palette = []
+draw = ["dep:fontdue"]
+
+[dependencies]
+fffmpeg-core.workspace = true
+rayon.workspace = true
+# TrueType/OpenType rasteriser (pure Rust) for drawtext=fontfile=...
+fontdue = { version = "0.9", optional = true }

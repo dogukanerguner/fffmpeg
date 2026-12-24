@@ -1,0 +1,174 @@
+//! Ordered string dictionaries: used for codec/format options and for metadata.
+use crate::error::{Error, Result};
+use std::str::FromStr;
+
+/// An ordered key/value dictionary (keys are case-sensitive for options).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Options(pub Vec<(String, String)>);
+
+/// Metadata tags (title, artist, ...). Lookup is case-insensitive.
+pub type Metadata = Options;
+
+impl Options {
+    pub fn new() -> Self {
+        Options(Vec::new())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
+    }
+    /// Case-sensitive lookup.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+    /// Case-insensitive lookup (metadata).
+    pub fn get_ci(&self, key: &str) -> Option<&str> {
+        self.0.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+    }
+    pub fn contains(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+    /// Insert or replace. An empty value removes the key (ffmpeg semantics for metadata).
+    pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        let value = value.into();
+        if let Some(e) = self.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+            e.1 = value;
+        } else {
+            self.0.push((key, value));
+        }
+    }
+    pub fn remove(&mut self, key: &str) -> Option<String> {
+        let i = self.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(key))?;
+        Some(self.0.remove(i).1)
+    }
+    /// Typed lookup. `Ok(None)` when absent, `Err` when present but unparsable.
+    pub fn get_parsed<T: FromStr>(&self, key: &str) -> Result<Option<T>> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(v) => v
+                .trim()
+                .parse::<T>()
+                .map(Some)
+                .map_err(|_| Error::arg(format!("invalid value '{v}' for option '{key}'"))),
+        }
+    }
+    pub fn get_or<T: FromStr>(&self, key: &str, default: T) -> T {
+        self.get(key).and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+    }
+    /// Boolean option: "1", "true", "yes", "on" are true.
+    pub fn get_bool(&self, key: &str, default: bool) -> bool {
+        match self.get(key) {
+            None => default,
+            Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on" | "y"),
+        }
+    }
+    /// Merge `other` into self (other wins).
+    pub fn extend(&mut self, other: &Options) {
+        for (k, v) in &other.0 {
+            self.set(k.clone(), v.clone());
+        }
+    }
+    /// Parse `k=v:k2=v2` (separator configurable). `\` escapes the next char, single quotes quote.
+    pub fn parse(s: &str, pair_sep: char) -> Options {
+        let mut out = Options::new();
+        for part in split_escaped(s, pair_sep) {
+            if part.is_empty() {
+                continue;
+            }
+            match part.split_once('=') {
+                Some((k, v)) => out.0.push((k.trim().to_string(), unescape(v))),
+                None => out.0.push((part.trim().to_string(), String::new())),
+            }
+        }
+        out
+    }
+}
+
+/// Parse a bitrate / size like `128k`, `2M`, `1.5M`, `96000`.
+pub fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let s = s.strip_suffix('B').or_else(|| s.strip_suffix('b')).unwrap_or(s);
+    let (num, mul) = if let Some(r) = s.strip_suffix("Ki") {
+        (r, 1024.0)
+    } else if let Some(r) = s.strip_suffix("Mi") {
+        (r, 1024.0 * 1024.0)
+    } else if let Some(r) = s.strip_suffix("Gi") {
+        (r, 1024.0 * 1024.0 * 1024.0)
+    } else if let Some(r) = s.strip_suffix(['k', 'K']) {
+        (r, 1e3)
+    } else if let Some(r) = s.strip_suffix('M') {
+        (r, 1e6)
+    } else if let Some(r) = s.strip_suffix('G') {
+        (r, 1e9)
+    } else {
+        (s, 1.0)
+    };
+    let v: f64 = num.parse().ok()?;
+    if v < 0.0 {
+        return None;
+    }
+    Some((v * mul).round() as u64)
+}
+
+/// Split on `sep`, honouring `\` escapes and single quotes. Escapes are preserved in the pieces.
+pub fn split_escaped(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = s.chars();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            cur.push(c);
+            if let Some(n) = chars.next() {
+                cur.push(n);
+            }
+        } else if c == '\'' {
+            quoted = !quoted;
+            cur.push(c);
+        } else if c == sep && !quoted {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Remove `\` escapes and single quotes.
+pub fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.trim().chars();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if c == '\\' && !quoted {
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+        } else if c == '\'' {
+            quoted = !quoted;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parse_opts() {
+        let o = Options::parse("w=640:h=480:expr='a:b'", ':');
+        assert_eq!(o.get("w"), Some("640"));
+        assert_eq!(o.get("expr"), Some("a:b"));
+        assert_eq!(parse_size("128k"), Some(128_000));
+        assert_eq!(parse_size("1.5M"), Some(1_500_000));
+    }
+}

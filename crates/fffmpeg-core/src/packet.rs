@@ -1,0 +1,184 @@
+//! Compressed data units and stream descriptions.
+use crate::codec_id::{CodecId, MediaType};
+use crate::options::Metadata;
+use crate::pixfmt::{ColorInfo, PixelFormat};
+use crate::rational::{rescale, Rational};
+use crate::sample::SampleFormat;
+
+/// A chunk of compressed data belonging to one stream (usually one frame).
+#[derive(Clone, Debug, Default)]
+pub struct Packet {
+    pub stream_index: usize,
+    pub data: Vec<u8>,
+    /// Presentation timestamp in `time_base` units.
+    pub pts: Option<i64>,
+    /// Decode timestamp in `time_base` units.
+    pub dts: Option<i64>,
+    /// Duration in `time_base` units (0 = unknown).
+    pub duration: i64,
+    pub time_base: Rational,
+    /// Keyframe / sync sample.
+    pub key: bool,
+    /// Byte position in the source, when known.
+    pub pos: Option<u64>,
+}
+
+impl Packet {
+    pub fn new(stream_index: usize, data: Vec<u8>) -> Packet {
+        Packet { stream_index, data, time_base: Rational::MICROS, ..Default::default() }
+    }
+    /// Rescale all timestamps to a new time base.
+    pub fn rescale_ts(&mut self, to: Rational) {
+        if self.time_base.den == 0 || (self.time_base.num == to.num && self.time_base.den == to.den) {
+            self.time_base = to;
+            return;
+        }
+        self.pts = self.pts.map(|t| rescale(t, self.time_base, to));
+        self.dts = self.dts.map(|t| rescale(t, self.time_base, to));
+        self.duration = rescale(self.duration, self.time_base, to);
+        self.time_base = to;
+    }
+    /// dts if present, otherwise pts.
+    pub fn dts_or_pts(&self) -> Option<i64> {
+        self.dts.or(self.pts)
+    }
+    pub fn pts_or_dts(&self) -> Option<i64> {
+        self.pts.or(self.dts)
+    }
+}
+
+/// Everything needed to open a decoder for a stream, or describing an encoder's output.
+#[derive(Clone, Debug)]
+pub struct CodecParameters {
+    pub media_type: MediaType,
+    pub codec_id: CodecId,
+    /// Container specific FourCC / tag (0 = none).
+    pub codec_tag: u32,
+    /// Out-of-band codec configuration (avcC, AudioSpecificConfig, STREAMINFO, ...).
+    pub extradata: Vec<u8>,
+    /// Bits per second, 0 if unknown.
+    pub bit_rate: u64,
+    pub profile: Option<i32>,
+    pub level: Option<i32>,
+    // ---- video ----
+    pub width: usize,
+    pub height: usize,
+    pub pix_fmt: Option<PixelFormat>,
+    /// Nominal frame rate (0/1 = unknown / variable).
+    pub frame_rate: Rational,
+    pub sar: Rational,
+    pub color: ColorInfo,
+    // ---- audio ----
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub sample_fmt: Option<SampleFormat>,
+    /// Bits per coded sample (PCM depth, FLAC depth, ...), 0 if not applicable.
+    pub bits_per_sample: u32,
+    /// Bytes per block for block based audio (WAV nBlockAlign), 0 if n/a.
+    pub block_align: u32,
+    /// Samples per packet for fixed-frame codecs, 0 if variable / unknown.
+    pub frame_size: u32,
+    /// Samples to discard at the start of the decoded stream (encoder delay).
+    pub initial_padding: u32,
+}
+
+impl CodecParameters {
+    pub fn new(codec_id: CodecId) -> CodecParameters {
+        CodecParameters {
+            media_type: codec_id.media_type(),
+            codec_id,
+            codec_tag: 0,
+            extradata: Vec::new(),
+            bit_rate: 0,
+            profile: None,
+            level: None,
+            width: 0,
+            height: 0,
+            pix_fmt: None,
+            frame_rate: Rational::ZERO,
+            sar: Rational::new(1, 1),
+            color: ColorInfo::UNSPECIFIED,
+            sample_rate: 0,
+            channels: 0,
+            sample_fmt: None,
+            bits_per_sample: 0,
+            block_align: 0,
+            frame_size: 0,
+            initial_padding: 0,
+        }
+    }
+    pub fn video(codec_id: CodecId, width: usize, height: usize, pix_fmt: PixelFormat) -> CodecParameters {
+        let mut p = CodecParameters::new(codec_id);
+        p.media_type = MediaType::Video;
+        p.width = width;
+        p.height = height;
+        p.pix_fmt = Some(pix_fmt);
+        p
+    }
+    pub fn audio(codec_id: CodecId, sample_rate: u32, channels: u16, sample_fmt: SampleFormat) -> CodecParameters {
+        let mut p = CodecParameters::new(codec_id);
+        p.media_type = MediaType::Audio;
+        p.sample_rate = sample_rate;
+        p.channels = channels;
+        p.sample_fmt = Some(sample_fmt);
+        p
+    }
+    pub fn is_video(&self) -> bool {
+        self.media_type == MediaType::Video
+    }
+    pub fn is_audio(&self) -> bool {
+        self.media_type == MediaType::Audio
+    }
+}
+
+/// Stream disposition flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Disposition {
+    pub default: bool,
+    pub forced: bool,
+    /// Cover art / single attached picture.
+    pub attached_pic: bool,
+}
+
+/// One elementary stream of a container.
+#[derive(Clone, Debug)]
+pub struct Stream {
+    pub index: usize,
+    /// Container level stream id (track id, PID, ...).
+    pub id: u64,
+    pub params: CodecParameters,
+    /// Unit of packet timestamps for this stream.
+    pub time_base: Rational,
+    /// First timestamp in `time_base` units.
+    pub start_time: Option<i64>,
+    /// Duration in `time_base` units.
+    pub duration: Option<i64>,
+    pub nb_frames: Option<u64>,
+    pub metadata: Metadata,
+    pub disposition: Disposition,
+}
+
+impl Stream {
+    pub fn new(index: usize, params: CodecParameters, time_base: Rational) -> Stream {
+        Stream {
+            index,
+            id: index as u64,
+            params,
+            time_base,
+            start_time: None,
+            duration: None,
+            nb_frames: None,
+            metadata: Metadata::new(),
+            disposition: Disposition::default(),
+        }
+    }
+    pub fn media_type(&self) -> MediaType {
+        self.params.media_type
+    }
+    pub fn duration_secs(&self) -> Option<f64> {
+        self.duration.map(|d| d as f64 * self.time_base.as_f64())
+    }
+    pub fn language(&self) -> Option<&str> {
+        self.metadata.get_ci("language")
+    }
+}

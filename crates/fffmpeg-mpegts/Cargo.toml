@@ -1,0 +1,10 @@
+[package]
+name = "fffmpeg-mpegts"
+description = "FFFmpeg: MPEG-TS demuxer and muxer, HLS output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true

@@ -1,0 +1,703 @@
+//! Mux → demux round trips that need no external tools.
+use fffmpeg_core::rational::Rational;
+use fffmpeg_core::{
+    Chapter, CodecId, CodecParameters, Demuxer, Error, Input, Metadata, Muxer, Options, Output, Packet, PixelFormat,
+    SampleFormat, Stream,
+};
+use fffmpeg_mp4::{Mp4Demuxer, Mp4Muxer};
+
+fn avcc() -> Vec<u8> {
+    // High profile 320x240 SPS/PPS as produced by x264 (content is opaque to the container).
+    let sps: &[u8] = &[
+        0x67, 0x64, 0x00, 0x0d, 0xac, 0xd9, 0x41, 0x41, 0xfb, 0x01, 0x10, 0x00, 0x00, 0x03, 0x00, 0x10, 0x00, 0x00,
+        0x03, 0x03, 0xc0, 0xf1, 0x42, 0x99, 0x60,
+    ];
+    let pps: &[u8] = &[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0];
+    let mut v = vec![1, 0x64, 0x00, 0x0d, 0xff, 0xe1];
+    v.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    v.extend_from_slice(sps);
+    v.push(1);
+    v.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    v.extend_from_slice(pps);
+    v
+}
+
+fn video_stream(index: usize) -> Stream {
+    let mut p = CodecParameters::video(CodecId::H264, 320, 240, PixelFormat::Yuv420p);
+    p.extradata = avcc();
+    Stream::new(index, p, Rational::new(1, 30))
+}
+
+fn aac_stream(index: usize) -> Stream {
+    let mut p = CodecParameters::audio(CodecId::Aac, 44100, 2, SampleFormat::F32);
+    p.extradata = vec![0x12, 0x10];
+    p.frame_size = 1024;
+    Stream::new(index, p, Rational::new(1, 44100))
+}
+
+fn payload(seed: usize, len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i.wrapping_mul(31).wrapping_add(seed.wrapping_mul(17)) % 251) as u8).collect()
+}
+
+/// 60 video frames with an IBBP pattern (pts != dts, first dts negative) and matching audio.
+fn av_packets() -> Vec<Packet> {
+    let mut v = Vec::new();
+    // display order of decode index i within groups: I P B B P B B ...
+    for i in 0..60i64 {
+        // closed GOPs of 30: I, then (P B B) groups, the last two frames in order
+        let j = i % 30;
+        let pts = if j == 0 || j >= 28 {
+            i
+        } else if (j - 1) % 3 == 0 {
+            i + 2
+        } else {
+            i - 1
+        };
+        v.push(Packet {
+            stream_index: 0,
+            data: payload(i as usize, 200 + (i as usize * 37) % 300),
+            pts: Some(pts),
+            dts: Some(i - 2),
+            duration: 1,
+            time_base: Rational::new(1, 30),
+            key: i % 30 == 0,
+            pos: None,
+        });
+    }
+    for i in 0..87i64 {
+        v.push(Packet {
+            stream_index: 1,
+            data: payload(1000 + i as usize, 150 + (i as usize * 13) % 90),
+            pts: Some(i * 1024 - 1024),
+            dts: Some(i * 1024 - 1024),
+            duration: 1024,
+            time_base: Rational::new(1, 44100),
+            key: true,
+            pos: None,
+        });
+    }
+    // interleave by dts in seconds
+    v.sort_by(|a, b| {
+        let ta = a.dts.unwrap() as f64 * a.time_base.as_f64();
+        let tb = b.dts.unwrap() as f64 * b.time_base.as_f64();
+        ta.partial_cmp(&tb).unwrap()
+    });
+    v
+}
+
+fn mux(
+    streams: &[Stream],
+    packets: &[Packet],
+    name: &str,
+    opts: &[(&str, &str)],
+    meta: &Metadata,
+    chapters: &[Chapter],
+) -> Vec<u8> {
+    let mut o = Options::new();
+    for (k, v) in opts {
+        o.set(*k, *v);
+    }
+    // `Output::memory()` is named "memory": go through a named writer to select mov / m4a.
+    let out = Output::memory();
+    let _ = name;
+    let mut m = Mp4Muxer::new(out, &o).unwrap();
+    m.set_chapters(chapters);
+    m.write_header(streams, meta).unwrap();
+    for p in packets {
+        m.write_packet(p).unwrap();
+    }
+    m.write_trailer().unwrap();
+    m.into_output().into_memory().unwrap()
+}
+
+fn demux(data: Vec<u8>) -> (Mp4Demuxer, Vec<Packet>) {
+    let mut d = Mp4Demuxer::new(Input::from_memory(data, "mem.mp4"), &Options::new()).unwrap();
+    let mut v = Vec::new();
+    loop {
+        match d.read_packet() {
+            Ok(p) => v.push(p),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    (d, v)
+}
+
+/// Compare per stream: payload, key flag and timestamps (in seconds, exact rationals).
+fn assert_same(src: &[Packet], got: &[Packet], nstreams: usize) {
+    for s in 0..nstreams {
+        let a: Vec<&Packet> = src.iter().filter(|p| p.stream_index == s).collect();
+        let b: Vec<&Packet> = got.iter().filter(|p| p.stream_index == s).collect();
+        assert_eq!(a.len(), b.len(), "stream {s} packet count");
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x.data, y.data, "stream {s} packet {i} payload");
+            assert_eq!(x.key, y.key, "stream {s} packet {i} key");
+            let same = |p: i64, q: i64| {
+                p as i128 * x.time_base.num as i128 * y.time_base.den as i128
+                    == q as i128 * y.time_base.num as i128 * x.time_base.den as i128
+            };
+            assert!(
+                same(x.pts.unwrap(), y.pts.unwrap()),
+                "stream {s} packet {i} pts {:?} vs {:?} ({} / {})",
+                x.pts,
+                y.pts,
+                x.time_base,
+                y.time_base
+            );
+            assert!(same(x.dts.unwrap(), y.dts.unwrap()), "stream {s} packet {i} dts {:?} vs {:?}", x.dts, y.dts);
+            assert!(same(x.duration, y.duration), "stream {s} packet {i} duration {} vs {}", x.duration, y.duration);
+        }
+    }
+}
+
+#[test]
+fn progressive_roundtrip() {
+    let streams = [video_stream(0), aac_stream(1)];
+    let packets = av_packets();
+    let data = mux(&streams, &packets, "x.mp4", &[], &Metadata::new(), &[]);
+    assert_eq!(&data[4..8], b"ftyp");
+    assert_eq!(&data[8..12], b"isom");
+    let (d, got) = demux(data);
+    assert_same(&packets, &got, 2);
+    let st = d.streams();
+    assert_eq!(st.len(), 2);
+    assert_eq!(st[0].params.codec_id, CodecId::H264);
+    assert_eq!(st[0].params.extradata, avcc());
+    assert_eq!((st[0].params.width, st[0].params.height), (320, 240));
+    assert_eq!(st[0].params.frame_rate, Rational::new(30, 1));
+    assert_eq!(st[0].nb_frames, Some(60));
+    assert_eq!(st[0].start_time, Some(0));
+    assert_eq!(st[1].params.codec_id, CodecId::Aac);
+    assert_eq!(st[1].params.extradata, vec![0x12, 0x10]);
+    assert_eq!((st[1].params.sample_rate, st[1].params.channels), (44100, 2));
+    assert_eq!(st[1].params.initial_padding, 1024);
+    assert_eq!(st[1].nb_frames, Some(87));
+    // 60 frames at 30 fps
+    assert_eq!(d.duration(), Some(2_000_000));
+}
+
+#[test]
+fn fragmented_roundtrips() {
+    let streams = [video_stream(0), aac_stream(1)];
+    let packets = av_packets();
+    for flags in [
+        "frag_keyframe+empty_moov",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "frag_keyframe+separate_moof",
+        "frag_every_frame",
+        "cmaf",
+        "dash",
+    ] {
+        let data = mux(&streams, &packets, "x.mp4", &[("movflags", flags)], &Metadata::new(), &[]);
+        // moov must precede the first moof, and an mfra index must end the file
+        let moov = data.windows(4).position(|w| w == b"moov").unwrap();
+        let moof = data.windows(4).position(|w| w == b"moof").unwrap();
+        assert!(moov < moof, "{flags}");
+        assert_eq!(&data[data.len() - 12..data.len() - 8], b"mfro", "{flags}");
+        let (d, got) = demux(data.clone());
+        assert_same(&packets, &got, 2);
+        assert_eq!(d.streams()[1].params.initial_padding, 1024, "{flags}");
+
+        // The same bytes through a pipe (non-seekable) give the same packets.
+        let mut piped =
+            Mp4Demuxer::new(Input::from_reader(Box::new(std::io::Cursor::new(data)), "pipe"), &Options::new()).unwrap();
+        // (order may differ: without seeking, packets come strictly in file order)
+        let mut from_pipe = Vec::new();
+        let mut last_pos = 0;
+        loop {
+            match piped.read_packet() {
+                Ok(p) => {
+                    assert!(p.pos.unwrap() >= last_pos, "{flags}: pipe reading must be monotonic");
+                    last_pos = p.pos.unwrap();
+                    from_pipe.push(p);
+                }
+                Err(Error::Eof) => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_same(&got, &from_pipe, 2);
+        assert!(piped.seek(0).is_err());
+    }
+    // frag_duration: 0.5 s fragments → at least 4 moofs for 2 s
+    let data = mux(&streams, &packets, "x.mp4", &[("frag_duration", "500000")], &Metadata::new(), &[]);
+    assert!(data.windows(4).filter(|w| *w == b"moof").count() >= 4);
+    let (_, got) = demux(data);
+    assert_same(&packets, &got, 2);
+}
+
+#[test]
+fn non_seekable_output_falls_back_to_fragments() {
+    use std::sync::{Arc, Mutex};
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let out = Output::from_writer(Box::new(Sink(buf.clone())), "pipe:1");
+    let streams = [video_stream(0), aac_stream(1)];
+    let packets = av_packets();
+    let mut m = Mp4Muxer::new(out, &Options::new()).unwrap();
+    m.write_header(&streams, &Metadata::new()).unwrap();
+    for p in &packets {
+        m.write_packet(p).unwrap();
+    }
+    m.write_trailer().unwrap();
+    let data = buf.lock().unwrap().clone();
+    assert!(data.windows(4).any(|w| w == b"moof"));
+    let (_, got) = demux(data);
+    assert_same(&packets, &got, 2);
+}
+
+#[test]
+fn late_start_and_exact_offsets() {
+    // Video starts 1/15 s late: not representable in milliseconds, must still be exact.
+    let streams = [video_stream(0), aac_stream(1)];
+    let mut packets = av_packets();
+    for p in packets.iter_mut().filter(|p| p.stream_index == 0) {
+        p.pts = p.pts.map(|t| t + 4);
+        p.dts = p.dts.map(|t| t + 4);
+    }
+    for flags in ["", "frag_keyframe+empty_moov"] {
+        let opts: Vec<(&str, &str)> = if flags.is_empty() { vec![] } else { vec![("movflags", flags)] };
+        let (d, got) = demux(mux(&streams, &packets, "x.mp4", &opts, &Metadata::new(), &[]));
+        assert_same(&packets, &got, 2);
+        let st = &d.streams()[0];
+        assert_eq!(st.start_time.map(|t| t as f64 * st.time_base.as_f64()), Some(4.0 / 30.0), "{flags}");
+    }
+}
+
+#[test]
+fn audio_priming_from_initial_padding() {
+    // Encoder style: pts starts at 0 and initial_padding says how much to drop.
+    let mut st = aac_stream(0);
+    st.params.initial_padding = 1024;
+    let packets: Vec<Packet> = (0..20i64)
+        .map(|i| Packet {
+            stream_index: 0,
+            data: payload(i as usize, 100),
+            pts: Some(i * 1024),
+            dts: Some(i * 1024),
+            duration: 1024,
+            time_base: Rational::new(1, 44100),
+            key: true,
+            pos: None,
+        })
+        .collect();
+    let (d, got) = demux(mux(&[st], &packets, "x.m4a", &[], &Metadata::new(), &[]));
+    assert_eq!(d.streams()[0].params.initial_padding, 1024);
+    // The edit list moves the first packet to -1024 so that real audio starts at 0.
+    assert_eq!(got[0].pts, Some(-1024));
+    assert_eq!(got.len(), 20);
+    assert_eq!(d.streams()[0].start_time, Some(0));
+}
+
+fn pcm_roundtrip(codec: CodecId, channels: u16, opts: &[(&str, &str)]) -> Result<(), String> {
+    let bits = codec.pcm_bits().unwrap();
+    let block = (bits / 8) as usize * channels as usize;
+    let p = CodecParameters::audio(codec, 48000, channels, SampleFormat::S16);
+    let st = Stream::new(0, p, Rational::new(1, 48000));
+    let mut packets = Vec::new();
+    let mut pts = 0i64;
+    for i in 0..40usize {
+        let frames = 500 + (i * 97) % 1100;
+        packets.push(Packet {
+            stream_index: 0,
+            data: payload(i, frames * block),
+            pts: Some(pts),
+            dts: Some(pts),
+            duration: frames as i64,
+            time_base: Rational::new(1, 48000),
+            key: true,
+            pos: None,
+        });
+        pts += frames as i64;
+    }
+    let mut o = Options::new();
+    for (k, v) in opts {
+        o.set(*k, *v);
+    }
+    let dir =
+        std::env::temp_dir().join(format!("fffmpeg-mp4-pcm-{}-{}-{}", std::process::id(), codec.name(), opts.len()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ext = if opts.iter().any(|(k, _)| *k == "mov") { "mov" } else { "mp4" };
+    let path = dir.join(format!("t.{ext}"));
+    let o2: Options = Options(o.0.iter().filter(|(k, _)| k != "mov").cloned().collect());
+    let result = (|| -> Result<(), String> {
+        let mut m = Mp4Muxer::new(Output::create(path.to_str().unwrap()).map_err(|e| e.to_string())?, &o2)
+            .map_err(|e| e.to_string())?;
+        m.write_header(&[st], &Metadata::new()).map_err(|e| e.to_string())?;
+        for p in &packets {
+            m.write_packet(p).map_err(|e| e.to_string())?;
+        }
+        m.write_trailer().map_err(|e| e.to_string())?;
+        drop(m);
+        let (d, got) = demux(std::fs::read(&path).unwrap());
+        let s = &d.streams()[0];
+        assert_eq!(s.params.codec_id, codec);
+        assert_eq!((s.params.sample_rate, s.params.channels, s.params.bits_per_sample), (48000, channels, bits));
+        assert_eq!(s.params.block_align as usize, block);
+        // Packetisation may differ; the byte stream and its timing must not.
+        let all: Vec<u8> = got.iter().flat_map(|p| p.data.iter().copied()).collect();
+        let want: Vec<u8> = packets.iter().flat_map(|p| p.data.iter().copied()).collect();
+        assert_eq!(all.len(), want.len(), "{codec} {ext}");
+        assert!(all == want, "{codec} {ext} payload");
+        let mut t = 0i64;
+        for p in &got {
+            assert_eq!(p.pts, Some(t), "{codec} {ext}");
+            assert_eq!(p.duration as usize * block, p.data.len());
+            t += p.duration;
+        }
+        assert_eq!(t, pts);
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+#[test]
+fn pcm_flavours() {
+    use CodecId::*;
+    for codec in [PcmS16le, PcmS16be, PcmS24le, PcmS24be, PcmS32le, PcmS32be, PcmF32le, PcmF32be, PcmF64le, PcmF64be] {
+        pcm_roundtrip(codec, 2, &[]).unwrap();
+        pcm_roundtrip(codec, 1, &[("mov", "1")]).unwrap();
+        pcm_roundtrip(codec, 2, &[("movflags", "frag_keyframe+empty_moov")]).unwrap();
+        pcm_roundtrip(codec, 6, &[("mov", "1"), ("movflags", "+faststart")]).unwrap();
+    }
+    for codec in [PcmU8, PcmS8, PcmAlaw, PcmMulaw] {
+        pcm_roundtrip(codec, 2, &[("mov", "1")]).unwrap();
+        // not storable in plain mp4: must be refused with a clear message
+        let err = pcm_roundtrip(codec, 2, &[]).unwrap_err();
+        assert!(err.contains(codec.name()) && err.contains("mp4"), "{err}");
+    }
+}
+
+#[test]
+fn subtitles_metadata_chapters_cover() {
+    let mut v = video_stream(0);
+    v.metadata.set("rotate", "90");
+    v.metadata.set("handler_name", "My Video");
+    let mut a = aac_stream(1);
+    a.metadata.set("language", "tur");
+    let mut s = Stream::new(2, CodecParameters::new(CodecId::MovText), Rational::MILLIS);
+    s.metadata.set("language", "eng");
+    let w = Stream::new(3, CodecParameters::new(CodecId::WebVtt), Rational::MILLIS);
+    let srt = Stream::new(4, CodecParameters::new(CodecId::Subrip), Rational::MILLIS);
+    let mut cover =
+        Stream::new(5, CodecParameters::video(CodecId::Png, 1, 1, PixelFormat::Rgb24), Rational::new(1, 90000));
+    cover.disposition.attached_pic = true;
+    let png = [
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 7, 0, 0, 0, 5, 8,
+        2, 0, 0, 0,
+    ];
+
+    let mut packets = av_packets();
+    let cue = |stream: usize, start: i64, dur: i64, text: &str, tx3g: bool| {
+        let mut data = Vec::new();
+        if tx3g {
+            data.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        }
+        data.extend_from_slice(text.as_bytes());
+        Packet {
+            stream_index: stream,
+            data,
+            pts: Some(start),
+            dts: Some(start),
+            duration: dur,
+            time_base: Rational::MILLIS,
+            key: true,
+            pos: None,
+        }
+    };
+    packets.push(cue(2, 200, 500, "first", true));
+    packets.push(cue(2, 700, 300, "back to back", true));
+    packets.push(cue(2, 1500, 400, "after a gap", true));
+    packets.push(cue(3, 100, 900, "vtt one", false));
+    packets.push(cue(3, 1200, 500, "vtt two", false));
+    packets.push(cue(4, 0, 1000, "plain srt", false));
+    // attached pictures are delivered up front
+    packets.insert(
+        0,
+        Packet {
+            stream_index: 5,
+            data: png.to_vec(),
+            pts: Some(0),
+            dts: Some(0),
+            duration: 0,
+            time_base: Rational::new(1, 90000),
+            key: true,
+            pos: None,
+        },
+    );
+
+    let mut meta = Metadata::new();
+    for (k, val) in [
+        ("title", "A Title"),
+        ("artist", "Somebody"),
+        ("album_artist", "Band"),
+        ("album", "Album"),
+        ("date", "2026"),
+        ("genre", "Electronic"),
+        ("comment", "çok güzel ✓"),
+        ("composer", "C"),
+        ("copyright", "(c)"),
+        ("description", "D"),
+        ("track", "3/12"),
+        ("disc", "1/2"),
+        ("compilation", "1"),
+        ("my_custom_key", "custom value"),
+        ("major_brand", "must not be written"),
+    ] {
+        meta.set(k, val);
+    }
+    let chapters = [
+        Chapter { start_us: 0, end_us: 1_000_000, title: "Intro".into() },
+        Chapter { start_us: 1_000_000, end_us: 2_000_000, title: "Bölüm 2".into() },
+    ];
+    for flags in ["", "frag_keyframe+empty_moov"] {
+        let opts: Vec<(&str, &str)> = if flags.is_empty() { vec![] } else { vec![("movflags", flags)] };
+        let data = mux(
+            &[v.clone(), a.clone(), s.clone(), w.clone(), srt.clone(), cover.clone()],
+            &packets,
+            "x.mp4",
+            &opts,
+            &meta,
+            &chapters,
+        );
+        let (d, got) = demux(data);
+        let st = d.streams();
+        assert_eq!(st.len(), 6, "{flags}");
+        assert_eq!(st[0].metadata.get("rotate"), Some("90"));
+        assert_eq!(st[0].metadata.get("handler_name"), Some("My Video"));
+        assert_eq!(st[1].language(), Some("tur"));
+        assert_eq!(st[2].params.codec_id, CodecId::MovText);
+        assert_eq!(st[2].language(), Some("eng"));
+        assert_eq!(st[3].params.codec_id, CodecId::WebVtt);
+        assert_eq!(st[4].params.codec_id, CodecId::MovText);
+        assert!(st[5].disposition.attached_pic);
+        assert_eq!(st[5].params.codec_id, CodecId::Png);
+        assert_eq!((st[5].params.width, st[5].params.height), (7, 5));
+        let m = d.metadata();
+        for (k, val) in meta.iter().filter(|(k, _)| *k != "major_brand") {
+            assert_eq!(m.get_ci(k), Some(val), "{flags} tag {k}");
+        }
+        assert_eq!(m.get("major_brand"), Some("isom"));
+        assert!(m.get("encoder").unwrap().starts_with("FFFmpeg"));
+        assert_eq!(d.chapters().len(), 2);
+        assert_eq!(d.chapters()[0], chapters[0]);
+        assert_eq!(d.chapters()[1].title, "Bölüm 2");
+        assert_eq!(d.chapters()[1].start_us, 1_000_000);
+
+        // audio / video untouched
+        assert_same(&packets, &got, 2);
+        // tx3g: gaps are filled with empty samples, cue timing preserved
+        let ms = |p: &Packet| (p.pts.unwrap() as f64 * p.time_base.as_f64() * 1000.0).round() as i64;
+        let dur = |p: &Packet| (p.duration as f64 * p.time_base.as_f64() * 1000.0).round() as i64;
+        let subs: Vec<(i64, i64, Vec<u8>)> =
+            got.iter().filter(|p| p.stream_index == 2).map(|p| (ms(p), dur(p), p.data.clone())).collect();
+        let text = |t: &str| {
+            let mut x = (t.len() as u16).to_be_bytes().to_vec();
+            x.extend_from_slice(t.as_bytes());
+            x
+        };
+        assert_eq!(
+            subs,
+            vec![
+                (200, 500, text("first")),
+                (700, 300, text("back to back")),
+                (1000, 500, vec![0, 0]),
+                (1500, 400, text("after a gap")),
+            ],
+            "{flags}"
+        );
+        // WebVTT: empty cues are swallowed by the demuxer, payload is the cue text
+        let vtt: Vec<(i64, i64, Vec<u8>)> =
+            got.iter().filter(|p| p.stream_index == 3).map(|p| (ms(p), dur(p), p.data.clone())).collect();
+        assert_eq!(vtt, vec![(100, 900, b"vtt one".to_vec()), (1200, 500, b"vtt two".to_vec())], "{flags}");
+        let srt_out: Vec<Vec<u8>> = got.iter().filter(|p| p.stream_index == 4).map(|p| p.data.clone()).collect();
+        assert_eq!(srt_out, vec![text("plain srt")]);
+        let pic: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 5).collect();
+        assert_eq!(pic.len(), 1);
+        assert_eq!(pic[0].data, png);
+    }
+}
+
+#[test]
+fn seeking() {
+    let streams = [video_stream(0), aac_stream(1)];
+    let packets = av_packets();
+    for flags in ["", "frag_keyframe+empty_moov"] {
+        let opts: Vec<(&str, &str)> = if flags.is_empty() { vec![] } else { vec![("movflags", flags)] };
+        let data = mux(&streams, &packets, "x.mp4", &opts, &Metadata::new(), &[]);
+        let mut d = Mp4Demuxer::new(Input::from_memory(data, "m.mp4"), &Options::new()).unwrap();
+        // key frames at 0 s and 1 s
+        for (target, want_us) in [
+            (1_500_000i64, 1_000_000i64),
+            (999_000, 0),
+            (1_000_000, 1_000_000),
+            (0, 0),
+            (-5, 0),
+            (50_000_000, 1_000_000),
+        ] {
+            d.seek(target).unwrap();
+            let mut first_video = None;
+            let mut first_audio = None;
+            while first_video.is_none() || first_audio.is_none() {
+                let p = match d.read_packet() {
+                    Ok(p) => p,
+                    Err(Error::Eof) => break,
+                    Err(e) => panic!("{e}"),
+                };
+                let us =
+                    (p.pts.unwrap() as i128 * 1_000_000 * p.time_base.num as i128 / p.time_base.den as i128) as i64;
+                if p.stream_index == 0 && first_video.is_none() {
+                    assert!(p.key, "{flags} seek {target}: first video packet must be a key frame");
+                    first_video = Some(us);
+                } else if p.stream_index == 1 && first_audio.is_none() {
+                    first_audio = Some(us);
+                }
+            }
+            assert_eq!(first_video, Some(want_us), "{flags} seek {target}");
+            let a = first_audio.unwrap();
+            // audio resumes within one frame before the video key frame's decode time
+            assert!(a <= want_us && a > want_us - 100_000, "{flags} seek {target}: audio at {a}");
+        }
+    }
+}
+
+#[test]
+fn rejects_unsupported_codecs_and_bad_options() {
+    let st =
+        Stream::new(0, CodecParameters::audio(CodecId::Vorbis, 44100, 2, SampleFormat::F32), Rational::new(1, 44100));
+    let mut m = Mp4Muxer::new(Output::memory(), &Options::new()).unwrap();
+    let e = m.write_header(&[st], &Metadata::new()).unwrap_err().to_string();
+    assert!(e.contains("vorbis") && e.contains("mp4"), "{e}");
+    let mut o = Options::new();
+    o.set("movflags", "+nonsense");
+    assert!(Mp4Muxer::new(Output::memory(), &o).is_err());
+    assert!(Mp4Muxer::new(Output::memory(), &Options::new()).unwrap().write_header(&[], &Metadata::new()).is_err());
+}
+
+#[test]
+fn never_panics_on_damaged_files() {
+    let streams = [video_stream(0), aac_stream(1)];
+    let packets = av_packets();
+    for flags in ["", "frag_keyframe+empty_moov"] {
+        let opts: Vec<(&str, &str)> = if flags.is_empty() { vec![] } else { vec![("movflags", flags)] };
+        let mut meta = Metadata::new();
+        meta.set("title", "t");
+        let data =
+            mux(&streams, &packets, "x.mp4", &opts, &meta, &[Chapter { start_us: 0, end_us: 5, title: "c".into() }]);
+        let read_all = |bytes: Vec<u8>| {
+            if let Ok(mut d) = Mp4Demuxer::new(Input::from_memory(bytes, "m"), &Options::new()) {
+                let mut n = 0;
+                while d.read_packet().is_ok() {
+                    n += 1;
+                    assert!(n < 100_000);
+                }
+                let _ = d.seek(700_000);
+                let _ = d.read_packet();
+                let _ = d.duration();
+            }
+        };
+        // truncation at every position in the header-heavy regions, coarser elsewhere
+        let step = (data.len() / 600).max(1);
+        for cut in (0..data.len()).step_by(step) {
+            read_all(data[..cut].to_vec());
+        }
+        // deterministic pseudo random corruption
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Where the header boxes live.
+        let moov = data.windows(4).position(|w| w == b"moov").unwrap();
+        for i in 0..3000 {
+            let mut d = data.clone();
+            let n = 1 + (rnd() % 4) as usize;
+            for _ in 0..n {
+                // bias towards the moov / moof structures
+                let pos = if i % 4 != 0 {
+                    moov + (rnd() as usize) % (data.len() - moov).min(4000)
+                } else {
+                    (rnd() as usize) % d.len()
+                };
+                d[pos] = match rnd() % 4 {
+                    0 => 0xff,
+                    1 => 0,
+                    2 => d[pos].wrapping_add(1),
+                    _ => rnd() as u8,
+                };
+            }
+            read_all(d);
+        }
+    }
+}
+
+#[test]
+fn large_box_headers_and_unknown_boxes() {
+    // Rewrite a progressive file so that mdat uses a 64-bit size and junk boxes surround it.
+    let streams = [video_stream(0), aac_stream(1)];
+    let packets = av_packets();
+    let data = mux(&streams, &packets, "x.mp4", &[("movflags", "+faststart")], &Metadata::new(), &[]);
+    // faststart needs a real file; in memory the moov stays at the end.
+    let (_, reference) = demux(data.clone());
+    assert_same(&packets, &reference, 2);
+
+    // Top level layout is ftyp, free, mdat, moov.
+    let mut pos = 0;
+    let mut top = Vec::new();
+    while pos + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        top.push((data[pos + 4..pos + 8].to_vec(), pos, size));
+        pos += size;
+    }
+    let names: Vec<&[u8]> = top.iter().map(|t| t.0.as_slice()).collect();
+    assert_eq!(names, [b"ftyp".as_slice(), b"free", b"mdat", b"moov"]);
+    let (_, free_pos, _) = top[1];
+    let (_, mdat_pos, mdat_size) = top[2];
+    let mut alt = data[..free_pos].to_vec();
+    // free(8) + mdat(8) → mdat with 64-bit size occupying the same 16 bytes: offsets stay valid
+    alt.extend_from_slice(&1u32.to_be_bytes());
+    alt.extend_from_slice(b"mdat");
+    alt.extend_from_slice(&((mdat_size + 8) as u64).to_be_bytes());
+    alt.extend_from_slice(&data[mdat_pos + 8..mdat_pos + mdat_size]);
+    alt.extend_from_slice(&[0, 0, 0, 12, b'j', b'u', b'n', b'k', 1, 2, 3, 4]);
+    alt.extend_from_slice(&[0, 0, 0, 1, b'u', b'u', b'i', b'd', 0, 0, 0, 0, 0, 0, 0, 20, 9, 9, 9, 9]);
+    alt.extend_from_slice(&data[mdat_pos + mdat_size..]);
+    let (_, got) = demux(alt);
+    assert_same(&packets, &got, 2);
+}
+
+#[test]
+fn colour_and_aspect_ratio() {
+    use fffmpeg_core::{ColorInfo, ColorMatrix, ColorRange};
+    let mut v = video_stream(0);
+    v.params.sar = Rational::new(4, 3);
+    v.params.color = ColorInfo { range: ColorRange::Full, matrix: ColorMatrix::Bt709, primaries: 1, transfer: 13 };
+    v.params.bit_rate = 123_456;
+    let packets: Vec<Packet> = av_packets().into_iter().filter(|p| p.stream_index == 0).collect();
+    for opts in [vec![], vec![("movflags", "frag_keyframe+empty_moov")], vec![("brand", "qt  ")]] {
+        let (d, got) = demux(mux(&[v.clone()], &packets, "x.mp4", &opts, &Metadata::new(), &[]));
+        assert_same(&packets, &got, 1);
+        let p = &d.streams()[0].params;
+        assert_eq!(p.sar, Rational::new(4, 3), "{opts:?}");
+        assert_eq!((p.color.matrix, p.color.primaries, p.color.transfer), (ColorMatrix::Bt709, 1, 13), "{opts:?}");
+        if opts.iter().any(|o| o.0 == "brand") {
+            // QuickTime's nclc has no range flag
+            assert_eq!(p.color.range, ColorRange::Unspecified);
+            assert_eq!(d.metadata().get("major_brand"), Some("qt  "));
+        } else {
+            assert_eq!(p.color.range, ColorRange::Full);
+        }
+        assert!(p.bit_rate > 0);
+    }
+}

@@ -1,0 +1,460 @@
+//! A small dependency-free FFT.
+//!
+//! * power-of-two sizes: iterative radix-2 with per-stage twiddle tables,
+//! * any other size: Bluestein's chirp-z algorithm on top of the radix-2 kernel.
+//!
+//! Data is in structure-of-arrays form (separate real / imaginary slices), which lets
+//! the compiler vectorise the butterflies. [`Fft`] works in `f32`, [`Fft64`] in `f64`.
+//!
+//! ```
+//! use fffmpeg_afilters::fft::Fft;
+//! let fft = Fft::new(8);
+//! let mut re = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+//! let mut im = [0.0f32; 8];
+//! fft.forward(&mut re, &mut im);
+//! assert!(re.iter().all(|v| (v - 1.0).abs() < 1e-6));
+//! fft.inverse(&mut re, &mut im);
+//! assert!((re[0] - 1.0).abs() < 1e-6 && re[1].abs() < 1e-6);
+//! ```
+use std::f64::consts::PI;
+
+macro_rules! fft_impl {
+    ($name:ident, $t:ty, $doc:literal) => {
+        #[doc = $doc]
+        #[derive(Clone, Debug)]
+        pub struct $name {
+            n: usize,
+            /// Bit reversal permutation (radix-2 only).
+            rev: Vec<u32>,
+            /// Twiddles of all stages, stage with half-length `h` at `[h-1, 2h-1)`.
+            tw_re: Vec<$t>,
+            tw_im: Vec<$t>,
+            /// Bluestein state for non power-of-two sizes.
+            blue: Option<Box<Bluestein>>,
+        }
+
+        #[doc(hidden)]
+        #[derive(Clone, Debug)]
+        pub struct Bluestein {
+            m: usize,
+            inner: $name,
+            chirp_re: Vec<$t>,
+            chirp_im: Vec<$t>,
+            /// FFT of the (wrapped) conjugate chirp.
+            kern_re: Vec<$t>,
+            kern_im: Vec<$t>,
+        }
+
+        impl $name {
+            /// Plan a transform of `n` points (`n >= 1`, any size).
+            pub fn new(n: usize) -> $name {
+                let n = n.max(1);
+                if n.is_power_of_two() {
+                    let bits = n.trailing_zeros();
+                    let rev =
+                        (0..n as u32).map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (32 - bits) }).collect();
+                    let mut tw_re = Vec::with_capacity(n);
+                    let mut tw_im = Vec::with_capacity(n);
+                    let mut h = 1;
+                    while h < n {
+                        for k in 0..h {
+                            let a = -PI * k as f64 / h as f64;
+                            tw_re.push(a.cos() as $t);
+                            tw_im.push(a.sin() as $t);
+                        }
+                        h *= 2;
+                    }
+                    $name { n, rev, tw_re, tw_im, blue: None }
+                } else {
+                    let m = (2 * n - 1).next_power_of_two();
+                    let inner = $name::new(m);
+                    let mut chirp_re = Vec::with_capacity(n);
+                    let mut chirp_im = Vec::with_capacity(n);
+                    for k in 0..n {
+                        // exp(-i*pi*k^2/n); reduce k^2 mod 2n to keep precision.
+                        let q = ((k as u128 * k as u128) % (2 * n as u128)) as f64;
+                        let a = -PI * q / n as f64;
+                        chirp_re.push(a.cos() as $t);
+                        chirp_im.push(a.sin() as $t);
+                    }
+                    let mut kern_re = vec![0.0 as $t; m];
+                    let mut kern_im = vec![0.0 as $t; m];
+                    for k in 0..n {
+                        kern_re[k] = chirp_re[k];
+                        kern_im[k] = -chirp_im[k];
+                        if k > 0 {
+                            kern_re[m - k] = chirp_re[k];
+                            kern_im[m - k] = -chirp_im[k];
+                        }
+                    }
+                    inner.forward(&mut kern_re, &mut kern_im);
+                    $name {
+                        n,
+                        rev: Vec::new(),
+                        tw_re: Vec::new(),
+                        tw_im: Vec::new(),
+                        blue: Some(Box::new(Bluestein { m, inner, chirp_re, chirp_im, kern_re, kern_im })),
+                    }
+                }
+            }
+
+            /// Transform size.
+            pub fn len(&self) -> usize {
+                self.n
+            }
+            pub fn is_empty(&self) -> bool {
+                false
+            }
+
+            /// In-place forward transform (`X[k] = sum x[n] e^{-2 pi i k n / N}`), unscaled.
+            /// Both slices must hold exactly [`len`](Self::len) values.
+            pub fn forward(&self, re: &mut [$t], im: &mut [$t]) {
+                assert!(re.len() == self.n && im.len() == self.n, "fft: wrong buffer length");
+                match &self.blue {
+                    None => self.radix2(re, im),
+                    Some(b) => b.run(re, im),
+                }
+            }
+
+            /// In-place inverse transform, scaled by `1/N` (so `inverse(forward(x)) == x`).
+            pub fn inverse(&self, re: &mut [$t], im: &mut [$t]) {
+                // ifft(x) = swap(fft(swap(x))) / N
+                self.forward(im, re);
+                let s = 1.0 / self.n as $t;
+                for v in re.iter_mut() {
+                    *v *= s;
+                }
+                for v in im.iter_mut() {
+                    *v *= s;
+                }
+            }
+
+            /// Forward transform of a real signal: copies `x` (zero padded / truncated to
+            /// the transform size) into `re`, clears `im` and transforms.
+            pub fn forward_real(&self, x: &[$t], re: &mut [$t], im: &mut [$t]) {
+                let k = x.len().min(self.n);
+                re[..k].copy_from_slice(&x[..k]);
+                re[k..].fill(0.0);
+                im.fill(0.0);
+                self.forward(re, im);
+            }
+
+            fn radix2(&self, re: &mut [$t], im: &mut [$t]) {
+                let n = self.n;
+                for (i, &j) in self.rev.iter().enumerate() {
+                    let j = j as usize;
+                    if i < j {
+                        re.swap(i, j);
+                        im.swap(i, j);
+                    }
+                }
+                let mut h = 1;
+                // First two stages have trivial twiddles.
+                if n >= 2 {
+                    for (r, i) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
+                        let (a, b) = (r[0], r[1]);
+                        r[0] = a + b;
+                        r[1] = a - b;
+                        let (a, b) = (i[0], i[1]);
+                        i[0] = a + b;
+                        i[1] = a - b;
+                    }
+                    h = 2;
+                }
+                if n >= 4 {
+                    for (r, i) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+                        let (ar, ai, br, bi) = (r[0], i[0], r[2], i[2]);
+                        r[0] = ar + br;
+                        i[0] = ai + bi;
+                        r[2] = ar - br;
+                        i[2] = ai - bi;
+                        // w = -i : t = (bi, -br)
+                        let (ar, ai, br, bi) = (r[1], i[1], r[3], i[3]);
+                        r[1] = ar + bi;
+                        i[1] = ai - br;
+                        r[3] = ar - bi;
+                        i[3] = ai + br;
+                    }
+                    h = 4;
+                }
+                while h < n {
+                    let wr = &self.tw_re[h - 1..2 * h - 1];
+                    let wi = &self.tw_im[h - 1..2 * h - 1];
+                    for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
+                        let (ra, rb) = r.split_at_mut(h);
+                        let (ia, ib) = i.split_at_mut(h);
+                        for k in 0..h {
+                            let tr = rb[k] * wr[k] - ib[k] * wi[k];
+                            let ti = rb[k] * wi[k] + ib[k] * wr[k];
+                            rb[k] = ra[k] - tr;
+                            ib[k] = ia[k] - ti;
+                            ra[k] += tr;
+                            ia[k] += ti;
+                        }
+                    }
+                    h *= 2;
+                }
+            }
+        }
+
+        impl Bluestein {
+            fn run(&self, re: &mut [$t], im: &mut [$t]) {
+                let n = re.len();
+                let m = self.m;
+                let mut ar = vec![0.0 as $t; m];
+                let mut ai = vec![0.0 as $t; m];
+                for k in 0..n {
+                    ar[k] = re[k] * self.chirp_re[k] - im[k] * self.chirp_im[k];
+                    ai[k] = re[k] * self.chirp_im[k] + im[k] * self.chirp_re[k];
+                }
+                self.inner.forward(&mut ar, &mut ai);
+                for k in 0..m {
+                    let (xr, xi) = (ar[k], ai[k]);
+                    ar[k] = xr * self.kern_re[k] - xi * self.kern_im[k];
+                    ai[k] = xr * self.kern_im[k] + xi * self.kern_re[k];
+                }
+                self.inner.inverse(&mut ar, &mut ai);
+                for k in 0..n {
+                    re[k] = ar[k] * self.chirp_re[k] - ai[k] * self.chirp_im[k];
+                    im[k] = ar[k] * self.chirp_im[k] + ai[k] * self.chirp_re[k];
+                }
+            }
+        }
+    };
+}
+
+mod f32_impl {
+    use super::PI;
+    fft_impl!(Fft, f32, "Single precision FFT plan.");
+}
+mod f64_impl {
+    use super::PI;
+    fft_impl!(Fft64, f64, "Double precision FFT plan.");
+}
+pub use f32_impl::Fft;
+pub use f64_impl::Fft64;
+
+/// Window functions (ffmpeg `win_func` names).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Window {
+    Rect,
+    Bartlett,
+    Hann,
+    Hamming,
+    Blackman,
+    Welch,
+    Flattop,
+    BlackmanHarris,
+    BlackmanNuttall,
+    Nuttall,
+    Sine,
+    Lanczos,
+    Gauss,
+    Tukey,
+    Bohman,
+    Parzen,
+    Kaiser,
+}
+
+impl Window {
+    /// Parse an ffmpeg `win_func` name.
+    pub fn from_name(s: &str) -> Option<Window> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "rect" => Window::Rect,
+            "bartlett" => Window::Bartlett,
+            "hann" | "hanning" => Window::Hann,
+            "hamming" => Window::Hamming,
+            "blackman" => Window::Blackman,
+            "welch" => Window::Welch,
+            "flattop" => Window::Flattop,
+            "bharris" => Window::BlackmanHarris,
+            "bnuttall" => Window::BlackmanNuttall,
+            "nuttall" => Window::Nuttall,
+            "sine" => Window::Sine,
+            "lanczos" => Window::Lanczos,
+            "gauss" => Window::Gauss,
+            "tukey" => Window::Tukey,
+            "bohman" => Window::Bohman,
+            "parzen" => Window::Parzen,
+            "kaiser" => Window::Kaiser,
+            _ => return None,
+        })
+    }
+
+    /// The window as `n` coefficients (symmetric form).
+    pub fn coefficients(self, n: usize) -> Vec<f32> {
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![1.0];
+        }
+        let m = (n - 1) as f64;
+        let cosine_sum = |a: &[f64], x: f64| -> f64 {
+            a.iter().enumerate().map(|(k, c)| if k % 2 == 0 { *c } else { -*c } * (2.0 * PI * k as f64 * x).cos()).sum()
+        };
+        (0..n)
+            .map(|i| {
+                let x = i as f64 / m; // 0..1
+                let c = 2.0 * x - 1.0; // -1..1
+                let v = match self {
+                    Window::Rect => 1.0,
+                    Window::Bartlett => 1.0 - c.abs(),
+                    Window::Hann => 0.5 - 0.5 * (2.0 * PI * x).cos(),
+                    Window::Hamming => 0.54 - 0.46 * (2.0 * PI * x).cos(),
+                    Window::Blackman => cosine_sum(&[0.42, 0.5, 0.08], x),
+                    Window::Welch => 1.0 - c * c,
+                    Window::Flattop => cosine_sum(&[0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368], x),
+                    Window::BlackmanHarris => cosine_sum(&[0.35875, 0.48829, 0.14128, 0.01168], x),
+                    Window::BlackmanNuttall => cosine_sum(&[0.3635819, 0.4891775, 0.1365995, 0.0106411], x),
+                    Window::Nuttall => cosine_sum(&[0.355768, 0.487396, 0.144232, 0.012604], x),
+                    Window::Sine => (PI * x).sin(),
+                    Window::Lanczos => sinc(c),
+                    Window::Gauss => (-0.5 * (c / 0.4).powi(2)).exp(),
+                    Window::Tukey => {
+                        let a = 0.5;
+                        if x < a / 2.0 {
+                            0.5 * (1.0 + (2.0 * PI / a * (x - a / 2.0)).cos())
+                        } else if x > 1.0 - a / 2.0 {
+                            0.5 * (1.0 + (2.0 * PI / a * (x - 1.0 + a / 2.0)).cos())
+                        } else {
+                            1.0
+                        }
+                    }
+                    Window::Bohman => {
+                        let a = c.abs();
+                        (1.0 - a) * (PI * a).cos() + (PI * a).sin() / PI
+                    }
+                    Window::Parzen => {
+                        let a = c.abs();
+                        if a <= 0.5 {
+                            1.0 - 6.0 * a * a * (1.0 - a)
+                        } else {
+                            2.0 * (1.0 - a).powi(3)
+                        }
+                    }
+                    Window::Kaiser => kaiser(c, 12.0),
+                };
+                v as f32
+            })
+            .collect()
+    }
+}
+
+/// `sin(pi x) / (pi x)`.
+#[inline]
+pub fn sinc(x: f64) -> f64 {
+    if x.abs() < 1e-9 {
+        1.0
+    } else {
+        let a = PI * x;
+        a.sin() / a
+    }
+}
+
+/// Modified Bessel function of the first kind, order zero.
+pub fn bessel_i0(x: f64) -> f64 {
+    let q = x * x / 4.0;
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let mut k = 1.0;
+    loop {
+        term *= q / (k * k);
+        sum += term;
+        if term < sum * 1e-17 {
+            return sum;
+        }
+        k += 1.0;
+        if k > 500.0 {
+            return sum;
+        }
+    }
+}
+
+/// Kaiser window value at `x` in `[-1, 1]` (0 outside).
+#[inline]
+pub fn kaiser(x: f64, beta: f64) -> f64 {
+    if x.abs() >= 1.0 {
+        return if x.abs() == 1.0 { 1.0 / bessel_i0(beta) } else { 0.0 };
+    }
+    bessel_i0(beta * (1.0 - x * x).sqrt()) / bessel_i0(beta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dft(re: &[f64], im: &[f64]) -> (Vec<f64>, Vec<f64>) {
+        let n = re.len();
+        let mut or = vec![0.0; n];
+        let mut oi = vec![0.0; n];
+        for k in 0..n {
+            for j in 0..n {
+                let a = -2.0 * PI * ((k * j) % n) as f64 / n as f64;
+                or[k] += re[j] * a.cos() - im[j] * a.sin();
+                oi[k] += re[j] * a.sin() + im[j] * a.cos();
+            }
+        }
+        (or, oi)
+    }
+
+    #[test]
+    fn matches_dft_all_sizes() {
+        let mut rng = crate::util::Rng::new(7);
+        for n in [1usize, 2, 3, 4, 5, 7, 8, 12, 16, 17, 30, 64, 100, 127, 128, 257, 480, 1000] {
+            let re: Vec<f64> = (0..n).map(|_| rng.bipolar()).collect();
+            let im: Vec<f64> = (0..n).map(|_| rng.bipolar()).collect();
+            let (er, ei) = dft(&re, &im);
+            let f = Fft64::new(n);
+            let (mut r, mut i) = (re.clone(), im.clone());
+            f.forward(&mut r, &mut i);
+            for k in 0..n {
+                assert!((r[k] - er[k]).abs() < 1e-9 && (i[k] - ei[k]).abs() < 1e-9, "n={n} k={k}");
+            }
+            f.inverse(&mut r, &mut i);
+            for k in 0..n {
+                assert!((r[k] - re[k]).abs() < 1e-10 && (i[k] - im[k]).abs() < 1e-10, "inverse n={n}");
+            }
+            // single precision
+            let f = Fft::new(n);
+            let mut r: Vec<f32> = re.iter().map(|v| *v as f32).collect();
+            let mut i: Vec<f32> = im.iter().map(|v| *v as f32).collect();
+            f.forward(&mut r, &mut i);
+            for k in 0..n {
+                assert!((r[k] as f64 - er[k]).abs() < 2e-3 && (i[k] as f64 - ei[k]).abs() < 2e-3, "f32 n={n} k={k}");
+            }
+        }
+    }
+
+    #[test]
+    fn parseval_and_tone() {
+        let n = 4096;
+        let f = Fft::new(n);
+        let x: Vec<f32> = (0..n).map(|i| (2.0 * PI * 100.0 * i as f64 / n as f64).sin() as f32).collect();
+        let mut re = vec![0.0; n];
+        let mut im = vec![0.0; n];
+        f.forward_real(&x, &mut re, &mut im);
+        let mag = |k: usize| (re[k] * re[k] + im[k] * im[k]).sqrt();
+        assert!((mag(100) - n as f32 / 2.0).abs() < 0.05);
+        assert!(mag(101) < 0.05 && mag(99) < 0.05);
+        let e_t: f64 = x.iter().map(|v| (*v as f64).powi(2)).sum();
+        let e_f: f64 = (0..n).map(|k| (mag(k) as f64).powi(2)).sum::<f64>() / n as f64;
+        assert!((e_t - e_f).abs() / e_t < 1e-5);
+    }
+
+    #[test]
+    fn windows() {
+        let h = Window::Hann.coefficients(9);
+        assert!(h[0].abs() < 1e-7 && (h[4] - 1.0).abs() < 1e-7 && (h[2] - 0.5).abs() < 1e-6);
+        assert!(Window::Rect.coefficients(5).iter().all(|v| *v == 1.0));
+        for w in [Window::Blackman, Window::Hamming, Window::Kaiser, Window::Nuttall, Window::Parzen, Window::Bohman] {
+            let c = w.coefficients(65);
+            assert!((c[32] - 1.0).abs() < 1e-3, "{w:?} centre {}", c[32]);
+            for i in 0..32 {
+                assert!((c[i] - c[64 - i]).abs() < 1e-5, "{w:?} asymmetric");
+            }
+        }
+        assert!((bessel_i0(1.0) - 1.2660658777520084).abs() < 1e-12);
+        assert_eq!(Window::from_name("hanning"), Some(Window::Hann));
+    }
+}

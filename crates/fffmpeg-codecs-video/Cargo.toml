@@ -1,0 +1,45 @@
+[package]
+name = "fffmpeg-codecs-video"
+description = "FFFmpeg: Video codec bridges (H.264, AV1, VP8, VP9, WebP)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Everything in `default` builds with nothing but a C/C++ toolchain (no system
+# libraries, no nasm on aarch64; on x86 the assembly paths are opt-in, see `asm`).
+default = ["openh264", "rav1e", "rav1d", "webp"]
+# VP8 / VP9 decoding is opt-in: both backing crates are very young and have not been audited yet.
+vpx-experimental = ["vp8", "vp9"]
+# H.264 decode + encode: Cisco OpenH264 compiled from the bundled source (BSD-2-Clause).
+openh264 = ["dep:openh264", "dep:openh264-sys2"]
+# AV1 encode: rav1e (pure Rust, BSD-2-Clause).
+rav1e = ["dep:rav1e"]
+# AV1 decode: rav1d, the Rust port of dav1d (BSD-2-Clause), driven through its dav1d C ABI.
+rav1d = ["dep:rav1d", "dep:libc"]
+# VP8 decode: vp8-decoder (pure Rust, no dependencies, (MIT OR Apache-2.0) AND BSD-3-Clause).
+vp8 = ["dep:vp8-decoder"]
+# VP9 decode: filmcraft-vp9 (pure Rust, no unsafe, MIT OR Apache-2.0).
+vp9 = ["dep:filmcraft-vp9"]
+# WebP still images: image-webp (pure Rust, MIT OR Apache-2.0).
+webp = ["dep:image-webp"]
+# x86 / x86_64 only: build the hand-written assembly of rav1e and rav1d. Needs `nasm`
+# on the PATH. (On aarch64 the NEON assembly is always built, with the C compiler.)
+asm = ["rav1e?/asm", "rav1d?/asm"]
+
+[dependencies]
+fffmpeg-core.workspace = true
+openh264 = { version = "0.9.10", optional = true }
+openh264-sys2 = { version = "0.9.10", optional = true }
+libc = { version = "0.2", optional = true }
+rav1e = { version = "0.8.1", optional = true, default-features = false, features = ["threading"] }
+rav1d = { package = "re_rav1d", version = "0.1.3", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+image-webp = { version = "0.2.5", optional = true }
+# Young crates: pinned exactly, every update is a deliberate review.
+vp8-decoder = { version = "=0.1.3", optional = true }
+filmcraft-vp9 = { version = "=0.9.0", optional = true }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rav1e = { version = "0.8.1", optional = true, default-features = false, features = ["threading", "asm"] }
+rav1d = { package = "re_rav1d", version = "0.1.3", optional = true, default-features = false, features = ["bitdepth_8", "bitdepth_16", "asm"] }

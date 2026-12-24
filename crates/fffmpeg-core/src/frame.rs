@@ -1,0 +1,329 @@
+//! Decoded media: video pictures and audio sample blocks.
+use crate::error::{Error, Result};
+use crate::pixfmt::{ColorInfo, PixelFormat};
+use crate::rational::Rational;
+use crate::sample::{AudioData, SampleFormat};
+
+/// One plane of a picture. Rows are `stride` bytes apart; `stride` may exceed the
+/// visible row size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plane {
+    pub data: Vec<u8>,
+    pub stride: usize,
+}
+
+impl Plane {
+    #[inline]
+    pub fn row(&self, y: usize) -> &[u8] {
+        &self.data[y * self.stride..(y + 1) * self.stride]
+    }
+    #[inline]
+    pub fn row_mut(&mut self, y: usize) -> &mut [u8] {
+        &mut self.data[y * self.stride..(y + 1) * self.stride]
+    }
+    pub fn rows(&self) -> std::slice::ChunksExact<'_, u8> {
+        self.data.chunks_exact(self.stride.max(1))
+    }
+    pub fn rows_mut(&mut self) -> std::slice::ChunksExactMut<'_, u8> {
+        self.data.chunks_exact_mut(self.stride.max(1))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PictureType {
+    #[default]
+    Unknown,
+    I,
+    P,
+    B,
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoFrame {
+    pub format: PixelFormat,
+    pub width: usize,
+    pub height: usize,
+    pub planes: Vec<Plane>,
+    /// Presentation timestamp in `time_base` units.
+    pub pts: Option<i64>,
+    /// Duration in `time_base` units (0 = unknown).
+    pub duration: i64,
+    pub time_base: Rational,
+    pub key: bool,
+    pub pict_type: PictureType,
+    pub color: ColorInfo,
+    /// Sample (pixel) aspect ratio; 0/1 or 1/1 = square.
+    pub sar: Rational,
+}
+
+impl VideoFrame {
+    /// Allocate a zero-filled frame with tight strides.
+    pub fn new(format: PixelFormat, width: usize, height: usize) -> VideoFrame {
+        let n = format.desc().planes as usize;
+        let planes = (0..n)
+            .map(|p| {
+                let stride = format.plane_row_bytes(p, width);
+                Plane { data: vec![0u8; stride * format.plane_height(p, height)], stride }
+            })
+            .collect();
+        VideoFrame {
+            format,
+            width,
+            height,
+            planes,
+            pts: None,
+            duration: 0,
+            time_base: Rational::new(1, 25),
+            key: true,
+            pict_type: PictureType::Unknown,
+            color: ColorInfo::UNSPECIFIED,
+            sar: Rational::new(1, 1),
+        }
+    }
+
+    /// Allocate a black frame (correct black for YUV formats).
+    pub fn black(format: PixelFormat, width: usize, height: usize) -> VideoFrame {
+        let mut f = VideoFrame::new(format, width, height);
+        f.fill_black();
+        f
+    }
+
+    pub fn fill_black(&mut self) {
+        use crate::pixfmt::PixelKind::*;
+        let d = self.format.desc();
+        let full = self.color.is_full();
+        let shift = d.depth.saturating_sub(8) as u32;
+        let y_black: u16 = if full { 0 } else { 16 << shift };
+        let c_mid: u16 = 128 << shift;
+        let a_max: u16 = ((1u32 << d.depth) - 1) as u16;
+        let fill = |p: &mut Plane, v: u16, wide: bool| {
+            if wide {
+                for c in p.data.chunks_exact_mut(2) {
+                    c.copy_from_slice(&v.to_le_bytes());
+                }
+            } else {
+                p.data.fill(v as u8);
+            }
+        };
+        let wide = d.depth > 8;
+        match d.kind {
+            PlanarYuv => {
+                for (i, p) in self.planes.iter_mut().enumerate() {
+                    let v = match i {
+                        0 => y_black,
+                        3 => a_max,
+                        _ => c_mid,
+                    };
+                    fill(p, v, wide);
+                }
+            }
+            SemiPlanarYuv => {
+                let (y_v, c_v) =
+                    if self.format == PixelFormat::P010le { (y_black << 6, c_mid << 6) } else { (y_black, c_mid) };
+                fill(&mut self.planes[0], y_v, wide);
+                fill(&mut self.planes[1], c_v, wide);
+            }
+            PackedYuv => {
+                let (yo, _) = if self.format == PixelFormat::Yuyv422 { (0, 1) } else { (1, 0) };
+                for c in self.planes[0].data.chunks_exact_mut(2) {
+                    c[yo] = y_black as u8;
+                    c[1 - yo] = 128;
+                }
+            }
+            Gray => {
+                self.planes[0].data.fill(0);
+                if self.format == PixelFormat::Ya8 {
+                    for c in self.planes[0].data.chunks_exact_mut(2) {
+                        c[1] = 255;
+                    }
+                }
+            }
+            PackedRgb => {
+                self.planes[0].data.fill(0);
+                if d.alpha {
+                    let bps = self.format.bytes_per_sample();
+                    let comps = d.components as usize;
+                    let a_idx = match self.format {
+                        PixelFormat::Argb | PixelFormat::Abgr => 0,
+                        _ => comps - 1,
+                    };
+                    for px in self.planes[0].data.chunks_exact_mut(comps * bps) {
+                        for b in &mut px[a_idx * bps..(a_idx + 1) * bps] {
+                            *b = 0xff;
+                        }
+                    }
+                }
+            }
+            PlanarRgb => {
+                for (i, p) in self.planes.iter_mut().enumerate() {
+                    p.data.fill(if i == 3 { 255 } else { 0 });
+                }
+            }
+            Palette => {
+                self.planes[0].data.fill(0);
+                self.planes[1].data.fill(0);
+                self.planes[1].data[3] = 255;
+            }
+            Mono => {
+                let v = if self.format == PixelFormat::MonoWhite { 0xff } else { 0 };
+                self.planes[0].data.fill(v);
+            }
+        }
+    }
+
+    /// Copy timing / colour properties (not the pixels) from another frame.
+    pub fn copy_props(&mut self, src: &VideoFrame) {
+        self.pts = src.pts;
+        self.duration = src.duration;
+        self.time_base = src.time_base;
+        self.key = src.key;
+        self.pict_type = src.pict_type;
+        self.sar = src.sar;
+        if self.format.is_yuv() == src.format.is_yuv() {
+            self.color = src.color;
+        } else {
+            self.color.primaries = src.color.primaries;
+            self.color.transfer = src.color.transfer;
+        }
+    }
+
+    /// Serialise as tightly packed planes (the rawvideo / yuv4mpeg layout).
+    pub fn to_packed_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.format.image_size(self.width, self.height));
+        self.write_packed(&mut out);
+        out
+    }
+
+    pub fn write_packed(&self, out: &mut Vec<u8>) {
+        for (i, p) in self.planes.iter().enumerate() {
+            let rb = self.format.plane_row_bytes(i, self.width);
+            let h = self.format.plane_height(i, self.height);
+            if p.stride == rb {
+                out.extend_from_slice(&p.data[..rb * h]);
+            } else {
+                for y in 0..h {
+                    out.extend_from_slice(&p.data[y * p.stride..y * p.stride + rb]);
+                }
+            }
+        }
+    }
+
+    /// Build a frame from tightly packed planes (inverse of [`VideoFrame::to_packed_bytes`]).
+    pub fn from_packed_bytes(format: PixelFormat, width: usize, height: usize, data: &[u8]) -> Result<VideoFrame> {
+        let need = format.image_size(width, height);
+        if data.len() < need {
+            return Err(Error::invalid(format!("raw picture too small: {} < {}", data.len(), need)));
+        }
+        let mut off = 0;
+        let n = format.desc().planes as usize;
+        let mut planes = Vec::with_capacity(n);
+        for p in 0..n {
+            let stride = format.plane_row_bytes(p, width);
+            let size = stride * format.plane_height(p, height);
+            planes.push(Plane { data: data[off..off + size].to_vec(), stride });
+            off += size;
+        }
+        let mut f = VideoFrame::new(PixelFormat::Gray8, 0, 0);
+        f.format = format;
+        f.width = width;
+        f.height = height;
+        f.planes = planes;
+        Ok(f)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioFrame {
+    pub data: AudioData,
+    pub sample_rate: u32,
+    /// Timestamp of the first sample in `time_base` units.
+    pub pts: Option<i64>,
+    pub time_base: Rational,
+}
+
+impl AudioFrame {
+    pub fn new(data: AudioData, sample_rate: u32) -> AudioFrame {
+        AudioFrame { data, sample_rate, pts: None, time_base: Rational::new(1, sample_rate.max(1) as i64) }
+    }
+    pub fn silence(format: SampleFormat, channels: usize, samples: usize, sample_rate: u32) -> AudioFrame {
+        AudioFrame::new(AudioData::new(format, channels, samples), sample_rate)
+    }
+    pub fn format(&self) -> SampleFormat {
+        self.data.format()
+    }
+    pub fn channels(&self) -> usize {
+        self.data.channels()
+    }
+    /// Samples per channel.
+    pub fn samples(&self) -> usize {
+        self.data.samples()
+    }
+    /// Duration in `time_base` units.
+    pub fn duration(&self) -> i64 {
+        crate::rational::rescale(
+            self.samples() as i64,
+            Rational::new(1, self.sample_rate.max(1) as i64),
+            self.time_base,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Frame {
+    Video(VideoFrame),
+    Audio(AudioFrame),
+}
+
+impl Frame {
+    pub fn pts(&self) -> Option<i64> {
+        match self {
+            Frame::Video(v) => v.pts,
+            Frame::Audio(a) => a.pts,
+        }
+    }
+    pub fn set_pts(&mut self, pts: Option<i64>) {
+        match self {
+            Frame::Video(v) => v.pts = pts,
+            Frame::Audio(a) => a.pts = pts,
+        }
+    }
+    pub fn time_base(&self) -> Rational {
+        match self {
+            Frame::Video(v) => v.time_base,
+            Frame::Audio(a) => a.time_base,
+        }
+    }
+    /// Change the time base, rescaling pts (and video duration).
+    pub fn rescale_ts(&mut self, tb: Rational) {
+        use crate::rational::rescale;
+        match self {
+            Frame::Video(v) => {
+                v.pts = v.pts.map(|p| rescale(p, v.time_base, tb));
+                v.duration = rescale(v.duration, v.time_base, tb);
+                v.time_base = tb;
+            }
+            Frame::Audio(a) => {
+                a.pts = a.pts.map(|p| rescale(p, a.time_base, tb));
+                a.time_base = tb;
+            }
+        }
+    }
+    pub fn is_video(&self) -> bool {
+        matches!(self, Frame::Video(_))
+    }
+    pub fn is_audio(&self) -> bool {
+        matches!(self, Frame::Audio(_))
+    }
+    pub fn into_video(self) -> Result<VideoFrame> {
+        match self {
+            Frame::Video(v) => Ok(v),
+            _ => Err(Error::invalid("expected a video frame")),
+        }
+    }
+    pub fn into_audio(self) -> Result<AudioFrame> {
+        match self {
+            Frame::Audio(a) => Ok(a),
+            _ => Err(Error::invalid("expected an audio frame")),
+        }
+    }
+}

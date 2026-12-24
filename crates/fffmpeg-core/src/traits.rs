@@ -1,0 +1,222 @@
+//! The plug-in interfaces: demuxers, muxers, decoders, encoders and filters.
+use crate::codec_id::MediaType;
+use crate::error::{Error, Result};
+use crate::frame::Frame;
+use crate::options::{Metadata, Options};
+use crate::packet::{CodecParameters, Packet, Stream};
+use crate::pixfmt::{ColorInfo, PixelFormat};
+use crate::rational::Rational;
+
+/// Splits a container into packets.
+pub trait Demuxer: Send {
+    /// The streams found in the container. Stable after construction.
+    fn streams(&self) -> &[Stream];
+    /// Container level tags.
+    fn metadata(&self) -> &Metadata;
+    /// Total duration in microseconds, when known.
+    fn duration(&self) -> Option<i64> {
+        self.streams()
+            .iter()
+            .filter_map(|s| s.duration.map(|d| crate::rational::rescale(d, s.time_base, Rational::MICROS)))
+            .max()
+    }
+    /// Read the next packet. `Err(Error::Eof)` at the end.
+    /// `packet.time_base` must be set to the stream's time base.
+    fn read_packet(&mut self) -> Result<Packet>;
+    /// Seek so that the next packets are at or before `ts_us` (microseconds), on keyframes
+    /// where possible.
+    fn seek(&mut self, _ts_us: i64) -> Result<()> {
+        Err(Error::unsupported("seeking is not supported by this demuxer"))
+    }
+    /// Chapters, if the container has any.
+    fn chapters(&self) -> &[Chapter] {
+        &[]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chapter {
+    /// Start / end in microseconds.
+    pub start_us: i64,
+    pub end_us: i64,
+    pub title: String,
+}
+
+/// Writes packets into a container.
+pub trait Muxer: Send {
+    /// Declare the streams and write the header. Called exactly once, first.
+    /// Muxers may pick their own packet time base per stream; they must rescale
+    /// incoming packets themselves using `packet.time_base`.
+    fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()>;
+    /// Write one packet. Packets arrive roughly interleaved by dts.
+    fn write_packet(&mut self, packet: &Packet) -> Result<()>;
+    /// Finish the file (indexes, sizes, ...). Called exactly once, last.
+    fn write_trailer(&mut self) -> Result<()>;
+    /// Optional chapters, set before `write_header`.
+    fn set_chapters(&mut self, _chapters: &[Chapter]) {}
+}
+
+/// Turns packets into frames.
+///
+/// Protocol: `send_packet`, then call `receive_frame` until it returns `Err(Error::Again)`.
+/// At end of stream call `flush` once, then drain `receive_frame` until `Err(Error::Eof)`.
+pub trait Decoder: Send {
+    fn send_packet(&mut self, packet: &Packet) -> Result<()>;
+    /// Returned frames must carry `pts` and `time_base` (normally copied from the packet).
+    fn receive_frame(&mut self) -> Result<Frame>;
+    /// Signal end of stream.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Drop all buffered state after a seek.
+    fn reset(&mut self) {}
+}
+
+/// Configuration handed to an encoder factory.
+#[derive(Clone, Debug)]
+pub struct EncoderConfig {
+    /// Desired output: dimensions, pixel format, frame rate, sample rate, channels,
+    /// sample format and `bit_rate` (0 = encoder default).
+    pub params: CodecParameters,
+    /// Time base of the frames that will be sent (and of the packets to produce).
+    pub time_base: Rational,
+    /// Codec private options: `crf`, `preset`, `q` (quality scale), `g` (GOP size),
+    /// `compression_level`, ...
+    pub options: Options,
+    /// The container wants codec headers in `extradata` instead of in-band.
+    pub global_header: bool,
+    /// Worker thread budget (0 = auto).
+    pub threads: usize,
+}
+
+impl EncoderConfig {
+    pub fn new(params: CodecParameters, time_base: Rational) -> EncoderConfig {
+        EncoderConfig { params, time_base, options: Options::new(), global_header: false, threads: 0 }
+    }
+}
+
+/// Turns frames into packets.
+///
+/// Protocol mirrors [`Decoder`]: `send_frame`, drain `receive_packet` until `Again`;
+/// at the end `flush`, then drain until `Eof`.
+///
+/// Audio encoders accept frames of *any* length and do their own buffering into
+/// codec frames.
+pub trait Encoder: Send {
+    /// The parameters of the produced stream (including `extradata`). Valid right after
+    /// construction.
+    fn params(&self) -> &CodecParameters;
+    fn send_frame(&mut self, frame: &Frame) -> Result<()>;
+    /// Returned packets must have `pts`, `dts`, `duration`, `key` and `time_base` set.
+    /// `stream_index` is assigned by the caller.
+    fn receive_packet(&mut self) -> Result<Packet>;
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Format of the data travelling over one filter link.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkInfo {
+    pub media: MediaType,
+    pub time_base: Rational,
+    // video
+    pub width: usize,
+    pub height: usize,
+    pub pix_fmt: PixelFormat,
+    /// 0/1 when unknown / variable.
+    pub frame_rate: Rational,
+    pub sar: Rational,
+    pub color: ColorInfo,
+    // audio (sample format on links is always F32)
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+impl LinkInfo {
+    pub fn video(
+        width: usize,
+        height: usize,
+        pix_fmt: PixelFormat,
+        frame_rate: Rational,
+        time_base: Rational,
+    ) -> LinkInfo {
+        LinkInfo {
+            media: MediaType::Video,
+            time_base,
+            width,
+            height,
+            pix_fmt,
+            frame_rate,
+            sar: Rational::new(1, 1),
+            color: ColorInfo::UNSPECIFIED,
+            sample_rate: 0,
+            channels: 0,
+        }
+    }
+    pub fn audio(sample_rate: u32, channels: u16) -> LinkInfo {
+        LinkInfo {
+            media: MediaType::Audio,
+            time_base: Rational::new(1, sample_rate.max(1) as i64),
+            width: 0,
+            height: 0,
+            pix_fmt: PixelFormat::Yuv420p,
+            frame_rate: Rational::ZERO,
+            sar: Rational::new(1, 1),
+            color: ColorInfo::UNSPECIFIED,
+            sample_rate,
+            channels,
+        }
+    }
+}
+
+/// Frames emitted by a filter: `(output pad, frame)`.
+pub type FilterOutput = Vec<(usize, Frame)>;
+
+/// A node of a filter graph.
+///
+/// Life cycle: construct (from options) → [`Filter::configure`] once → `push` / `pull`
+/// → `input_eof` per pad → `flush`.
+///
+/// Conventions:
+/// * Audio frames on links are always `SampleFormat::F32` (planar storage); the graph
+///   converts at its edges.
+/// * Video frames arrive in one of [`Filter::accepted_pix_fmts`] (the graph inserts a
+///   conversion otherwise).
+/// * Each frame carries its own `pts` / `time_base`; filters should preserve them
+///   unless changing timing is their job.
+pub trait Filter: Send {
+    /// Media type of every input pad. Empty for sources.
+    fn inputs(&self) -> Vec<MediaType>;
+    /// Media type of every output pad. Empty for sinks.
+    fn outputs(&self) -> Vec<MediaType>;
+    /// Pixel formats accepted on video input `pad`. `None` = anything.
+    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
+        None
+    }
+    /// Given the format of each input, set up and return the format of each output.
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>>;
+    /// Consume one frame on input `pad`; append any produced frames to `out`.
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()>;
+    /// Input `pad` will receive no more frames.
+    fn input_eof(&mut self, _pad: usize, _out: &mut FilterOutput) -> Result<()> {
+        Ok(())
+    }
+    /// All inputs are finished: emit whatever is still buffered.
+    fn flush(&mut self, _out: &mut FilterOutput) -> Result<()> {
+        Ok(())
+    }
+    /// Source filters (no inputs): produce the next frame(s). `Err(Error::Eof)` when finished.
+    fn pull(&mut self, _out: &mut FilterOutput) -> Result<()> {
+        Err(Error::Eof)
+    }
+    /// The filter will never produce more output (e.g. `trim` past its end); upstream
+    /// may stop early.
+    fn is_done(&self) -> bool {
+        false
+    }
+    /// Runtime command (`volume`, ...). Optional.
+    fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
+        Err(Error::unsupported("filter does not accept commands"))
+    }
+}

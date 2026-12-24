@@ -1,0 +1,536 @@
+//! The `scale` filter.
+use crate::resample::{Kernel, PlaneScaler, Positions};
+use crate::util::{self, get};
+use fffmpeg_core::expr::Expr;
+use fffmpeg_core::rational::mul_div;
+use fffmpeg_core::{
+    ColorInfo, ColorMatrix, ColorRange, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat,
+    PixelKind, Rational, Result, VideoFrame,
+};
+
+const VARS: &[&str] = &[
+    "in_w", "iw", "in_h", "ih", "out_w", "ow", "out_h", "oh", "a", "sar", "dar", "hsub", "vsub", "ohsub", "ovsub", "n",
+    "t", "pos",
+];
+
+/// Formats the scaler handles natively.
+pub fn scale_formats() -> Vec<PixelFormat> {
+    PixelFormat::ALL
+        .iter()
+        .copied()
+        .filter(|f| {
+            matches!(
+                f.desc().kind,
+                PixelKind::PlanarYuv | PixelKind::Gray | PixelKind::PackedRgb | PixelKind::PlanarRgb
+            )
+        })
+        .collect()
+}
+
+/// Evaluate the `w` / `h` expressions for an input link (ffmpeg semantics; the results
+/// may still be zero or negative — see [`adjust_dims`]).
+pub fn eval_size(wexpr: &str, hexpr: &str, inp: &LinkInfo) -> Result<(i64, i64)> {
+    let (hs, vs) = util::chroma_shifts(inp.pix_fmt);
+    let sar = util::sar_or_one(inp.sar).as_f64();
+    let a = inp.width as f64 / inp.height.max(1) as f64;
+    let mut v = [
+        inp.width as f64,
+        inp.width as f64,
+        inp.height as f64,
+        inp.height as f64,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        f64::NAN,
+        a,
+        sar,
+        a * sar,
+        (1u32 << hs) as f64,
+        (1u32 << vs) as f64,
+        (1u32 << hs) as f64,
+        (1u32 << vs) as f64,
+        0.0,
+        0.0,
+        f64::NAN,
+    ];
+    let we = Expr::parse(wexpr, VARS)?;
+    let he = Expr::parse(hexpr, VARS)?;
+    let w0 = we.eval(&v);
+    let to_dim = |r: f64, input: usize| -> i64 {
+        if r.is_nan() || r.trunc() == 0.0 {
+            input as i64
+        } else {
+            r.trunc().clamp(-1e9, 1e9) as i64
+        }
+    };
+    let w_first = to_dim(w0, inp.width);
+    v[4] = w_first as f64;
+    v[5] = w_first as f64;
+    let h0 = he.eval(&v);
+    if h0.is_nan() {
+        return Err(Error::arg(format!("scale: cannot evaluate height expression '{hexpr}'")));
+    }
+    let h = to_dim(h0, inp.height);
+    v[6] = h as f64;
+    v[7] = h as f64;
+    let w1 = we.eval(&v);
+    if w1.is_nan() {
+        return Err(Error::arg(format!("scale: cannot evaluate width expression '{wexpr}'")));
+    }
+    Ok((to_dim(w1, inp.width), h))
+}
+
+/// Resolve `-1` / `-n` (keep aspect, divisible by n) and `force_original_aspect_ratio`.
+pub fn adjust_dims(
+    mut w: i64,
+    mut h: i64,
+    iw: usize,
+    ih: usize,
+    force_oar: u8,
+    divisible: i64,
+) -> Result<(usize, usize)> {
+    let (iw, ih) = (iw.max(1) as i64, ih.max(1) as i64);
+    let fw = if w < -1 { -w } else { 1 };
+    let fh = if h < -1 { -h } else { 1 };
+    if w < 0 && h < 0 {
+        w = iw;
+        h = ih;
+    }
+    if w < 0 {
+        w = mul_div(h, iw, ih * fw) * fw;
+    }
+    if h < 0 {
+        h = mul_div(w, ih, iw * fh) * fh;
+    }
+    if force_oar != 0 {
+        let tmp_w = mul_div(h, iw, ih);
+        let tmp_h = mul_div(w, ih, iw);
+        let d = divisible.max(1);
+        if force_oar == 1 {
+            w = w.min(tmp_w);
+            h = h.min(tmp_h);
+            if d > 1 {
+                w = w / d * d;
+                h = h / d * d;
+            }
+        } else {
+            w = w.max(tmp_w);
+            h = h.max(tmp_h);
+            if d > 1 {
+                w = (w + d - 1) / d * d;
+                h = (h + d - 1) / d * d;
+            }
+        }
+    }
+    util::check_dims(w, h, "scale")
+}
+
+fn parse_flags(s: &str) -> Result<(Kernel, Option<Kernel>)> {
+    let mut kernel = None;
+    let mut chroma = None;
+    for f in s.split(['+', '|']).map(|f| f.trim()).filter(|f| !f.is_empty()) {
+        match f {
+            "bicublin" => {
+                kernel = Some(Kernel::Bicubic(0.0, 0.6));
+                chroma = Some(Kernel::Bilinear);
+            }
+            // Quality modifiers: this scaler is always "accurate".
+            "accurate_rnd" | "full_chroma_int" | "full_chroma_inp" | "bitexact" | "print_info" | "error_diffusion" => {}
+            _ => match Kernel::from_name(f) {
+                Some(k) => kernel = Some(k),
+                None => return Err(Error::arg(format!("scale: unknown flag '{f}'"))),
+            },
+        }
+    }
+    Ok((kernel.unwrap_or(Kernel::Bicubic(0.0, 0.6)), chroma))
+}
+
+fn parse_range(o: &Options, key: &str) -> Result<ColorRange> {
+    match o.get(key) {
+        None => Ok(ColorRange::Unspecified),
+        Some("auto") => Ok(ColorRange::Unspecified),
+        Some(v) => ColorRange::parse(v).ok_or_else(|| Error::arg(format!("scale: invalid {key} '{v}'"))),
+    }
+}
+
+fn parse_matrix(o: &Options, key: &str) -> Result<ColorMatrix> {
+    match o.get(key) {
+        None => Ok(ColorMatrix::Unspecified),
+        Some("auto") => Ok(ColorMatrix::Unspecified),
+        Some(v) => ColorMatrix::parse(v).ok_or_else(|| Error::arg(format!("scale: invalid {key} '{v}'"))),
+    }
+}
+
+/// Chroma location (in 1/256 luma pixel units, ffmpeg's `*_chr_pos` convention); -513 = unset.
+fn parse_chroma_loc(o: &Options, loc_key: &str, h_key: &str, v_key: &str) -> Result<(i64, i64)> {
+    let mut h = util::get_i64(o, &[h_key], -513)?;
+    let mut v = util::get_i64(o, &[v_key], -513)?;
+    if let Some(l) = o.get(loc_key) {
+        let (lh, lv) = match l {
+            "auto" | "unknown" | "unspecified" => (-513, -513),
+            "left" => (0, 128),
+            "center" => (128, 128),
+            "topleft" => (0, 0),
+            "top" => (128, 0),
+            "bottomleft" => (0, 256),
+            "bottom" => (128, 256),
+            _ => return Err(Error::arg(format!("scale: invalid {loc_key} '{l}'"))),
+        };
+        if lh != -513 {
+            h = lh;
+            v = lv;
+        }
+    }
+    Ok((h, v))
+}
+
+/// Position of a chroma sample centre inside a chroma sample, for subsampling `sub`.
+fn local_pos(pos: i64, sub: u32) -> f64 {
+    let mut p = pos;
+    if p == -1 || p <= -513 {
+        p = (128 << sub) - 128;
+    }
+    p += 128;
+    (p >> sub) as f64 / 256.0
+}
+
+pub struct Scale {
+    wexpr: String,
+    hexpr: String,
+    kernel: Kernel,
+    chroma_kernel: Option<Kernel>,
+    force_oar: u8,
+    divisible: i64,
+    reset_sar: bool,
+    in_range: ColorRange,
+    out_range: ColorRange,
+    in_matrix: ColorMatrix,
+    out_matrix: ColorMatrix,
+    in_chr: (i64, i64),
+    out_chr: (i64, i64),
+    out_w: usize,
+    out_h: usize,
+    out_sar: Rational,
+    /// Scalers for the (format, width, height) they were built for.
+    key: Option<(PixelFormat, usize, usize)>,
+    scalers: Vec<PlaneScaler>,
+}
+
+pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
+    let mut wexpr = get(o, &["w", "width"]).unwrap_or("iw").to_string();
+    let mut hexpr = get(o, &["h", "height"]).unwrap_or("ih").to_string();
+    if let Some(s) = get(o, &["size", "s"]) {
+        let (w, h) = util::parse_video_size(s)?;
+        wexpr = w.to_string();
+        hexpr = h.to_string();
+    } else if get(o, &["h", "height"]).is_none() {
+        // `scale=hd720` / `scale=640x480`: a size given as the first positional argument.
+        if let Ok((w, h)) = util::parse_video_size(&wexpr) {
+            wexpr = w.to_string();
+            hexpr = h.to_string();
+        }
+    }
+    let (kernel, chroma_kernel) = parse_flags(get(o, &["flags", "sws_flags"]).unwrap_or("bicubic"))?;
+    let force_oar = match o.get("force_original_aspect_ratio").map(|s| s.trim()) {
+        None | Some("disable") | Some("0") => 0,
+        Some("decrease") | Some("1") => 1,
+        Some("increase") | Some("2") => 2,
+        Some(v) => return Err(Error::arg(format!("scale: invalid force_original_aspect_ratio '{v}'"))),
+    };
+    let divisible = util::get_i64(o, &["force_divisible_by"], 1)?;
+    if !(1..=256).contains(&divisible) {
+        return Err(Error::arg("scale: force_divisible_by must be in 1..256"));
+    }
+    // Validate the expressions early.
+    Expr::parse(&wexpr, VARS)?;
+    Expr::parse(&hexpr, VARS)?;
+    Ok(Box::new(Scale {
+        wexpr,
+        hexpr,
+        kernel,
+        chroma_kernel,
+        force_oar,
+        divisible,
+        reset_sar: util::get_bool(o, &["reset_sar"], false),
+        in_range: parse_range(o, "in_range")?,
+        out_range: parse_range(o, "out_range")?,
+        in_matrix: parse_matrix(o, "in_color_matrix")?,
+        out_matrix: parse_matrix(o, "out_color_matrix")?,
+        in_chr: parse_chroma_loc(o, "in_chroma_loc", "in_h_chr_pos", "in_v_chr_pos")?,
+        out_chr: parse_chroma_loc(o, "out_chroma_loc", "out_h_chr_pos", "out_v_chr_pos")?,
+        out_w: 0,
+        out_h: 0,
+        out_sar: Rational::new(1, 1),
+        key: None,
+        scalers: Vec::new(),
+    }))
+}
+
+impl Scale {
+    fn in_color(&self, c: ColorInfo) -> ColorInfo {
+        let mut c = c;
+        if self.in_range != ColorRange::Unspecified {
+            c.range = self.in_range;
+        }
+        if self.in_matrix != ColorMatrix::Unspecified {
+            c.matrix = self.in_matrix;
+        }
+        c
+    }
+
+    fn out_color(&self, fmt: PixelFormat, input: ColorInfo) -> ColorInfo {
+        let mut c = input;
+        if fmt.is_yuv() || fmt.is_gray() {
+            if self.out_range != ColorRange::Unspecified {
+                c.range = self.out_range;
+            }
+            if self.out_matrix != ColorMatrix::Unspecified {
+                c.matrix = self.out_matrix;
+            }
+        }
+        c
+    }
+
+    fn build(&mut self, fmt: PixelFormat, sw: usize, sh: usize) {
+        let d = fmt.desc();
+        let (dw, dh) = (self.out_w, self.out_h);
+        self.scalers.clear();
+        match d.kind {
+            PixelKind::PlanarYuv | PixelKind::PlanarRgb => {
+                for p in 0..d.planes as usize {
+                    let chroma = d.kind == PixelKind::PlanarYuv && (p == 1 || p == 2);
+                    let kernel = if chroma { self.chroma_kernel.unwrap_or(self.kernel) } else { self.kernel };
+                    let pos: Positions = if chroma {
+                        (
+                            local_pos(self.in_chr.0, d.log2_cw as u32),
+                            local_pos(self.out_chr.0, d.log2_cw as u32),
+                            local_pos(self.in_chr.1, d.log2_ch as u32),
+                            local_pos(self.out_chr.1, d.log2_ch as u32),
+                        )
+                    } else {
+                        crate::resample::CENTERED
+                    };
+                    self.scalers.push(PlaneScaler::new(
+                        fmt.plane_width(p, sw),
+                        fmt.plane_height(p, sh),
+                        fmt.plane_width(p, dw),
+                        fmt.plane_height(p, dh),
+                        1,
+                        kernel,
+                        pos,
+                    ));
+                }
+            }
+            _ => {
+                self.scalers.push(PlaneScaler::new(
+                    sw,
+                    sh,
+                    dw,
+                    dh,
+                    d.components as usize,
+                    self.kernel,
+                    crate::resample::CENTERED,
+                ));
+            }
+        }
+        self.key = Some((fmt, sw, sh));
+    }
+
+    fn scale_frame(&mut self, src: &VideoFrame) -> Result<VideoFrame> {
+        util::check_frame(src, "scale")?;
+        if !scale_formats().contains(&src.format) {
+            return Err(Error::unsupported(format!("scale: pixel format {} must be converted first", src.format)));
+        }
+        if self.key != Some((src.format, src.width, src.height)) {
+            self.build(src.format, src.width, src.height);
+        }
+        let mut dst = VideoFrame::new(src.format, self.out_w, self.out_h);
+        dst.copy_props(src);
+        dst.color = src.color;
+        let wide = src.format.bytes_per_sample() == 2;
+        let maxv = (1u32 << src.format.desc().depth) - 1;
+        let jobs = self
+            .scalers
+            .iter()
+            .zip(src.planes.iter())
+            .zip(dst.planes.iter_mut())
+            .map(|((scaler, sp), dp)| crate::resample::Job {
+                scaler,
+                src: &sp.data,
+                sstride: sp.stride,
+                dst: &mut dp.data,
+                dstride: dp.stride,
+                maxv: if wide { maxv } else { 0 },
+            })
+            .collect();
+        crate::resample::run_jobs(jobs);
+        Ok(dst)
+    }
+}
+
+impl Filter for Scale {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Video]
+    }
+    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
+        Some(scale_formats())
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let inp = inputs.first().ok_or_else(|| Error::arg("scale: missing input"))?;
+        if inp.width == 0 || inp.height == 0 {
+            return Err(Error::arg("scale: input has no size"));
+        }
+        let (w, h) = eval_size(&self.wexpr, &self.hexpr, inp)?;
+        let (w, h) = adjust_dims(w, h, inp.width, inp.height, self.force_oar, self.divisible)?;
+        self.out_w = w;
+        self.out_h = h;
+        self.out_sar = if self.reset_sar {
+            Rational::new(1, 1)
+        } else if inp.sar.num > 0 && inp.sar.den > 0 {
+            util::reduce_rational(
+                Rational::new((h * inp.width) as i64, (w * inp.height) as i64).reduced().mul(inp.sar.reduced()),
+            )
+        } else {
+            inp.sar
+        };
+        self.key = None;
+        let mut out = inp.clone();
+        out.width = w;
+        out.height = h;
+        out.sar = self.out_sar;
+        out.color = self.out_color(inp.pix_fmt, self.in_color(inp.color));
+        Ok(vec![out])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let mut src = frame.into_video()?;
+        if self.out_w == 0 {
+            return Err(Error::invalid("scale: not configured"));
+        }
+        src.color = self.in_color(src.color);
+        let target = self.out_color(src.format, src.color);
+        let same_size = src.width == self.out_w && src.height == self.out_h;
+        let mut dst = if same_size { src } else { self.scale_frame(&src)? };
+        if target != dst.color {
+            let needs_convert = dst.format.is_yuv()
+                && (target.is_full() != dst.color.is_full()
+                    || target.matrix.coefficients() != dst.color.matrix.coefficients());
+            if needs_convert {
+                dst = fffmpeg_core::pixconv::convert_with(&dst, dst.format, target)?;
+            }
+            dst.color = target;
+        }
+        dst.sar = self.out_sar;
+        out.push((0, Frame::Video(dst)));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::*;
+
+    fn link(w: usize, h: usize) -> LinkInfo {
+        LinkInfo::video(w, h, PixelFormat::Yuv420p, Rational::new(25, 1), Rational::new(1, 25))
+    }
+
+    fn out_size(args: &str, w: usize, h: usize) -> (usize, usize) {
+        let mut f = reg().make_filter("scale", args).unwrap();
+        let o = f.configure(&[link(w, h)]).unwrap();
+        (o[0].width, o[0].height)
+    }
+
+    #[test]
+    fn size_expressions() {
+        assert_eq!(out_size("640:480", 1920, 1080), (640, 480));
+        assert_eq!(out_size("iw/2:ih/2", 1920, 1080), (960, 540));
+        assert_eq!(out_size("w=iw/2:h=-1", 1920, 1080), (960, 540));
+        assert_eq!(out_size("-1:720", 1920, 1080), (1280, 720));
+        assert_eq!(out_size("1280:-2", 1920, 1080), (1280, 720));
+        assert_eq!(out_size("853:-2", 1920, 1080), (853, 480));
+        assert_eq!(out_size("-2:481", 1920, 1080), (856, 481));
+        assert_eq!(out_size("-16:480", 1920, 1080), (848, 480));
+        assert_eq!(out_size("0:0", 1920, 1080), (1920, 1080));
+        assert_eq!(out_size("-1:-1", 1920, 1080), (1920, 1080));
+        assert_eq!(out_size("hd720", 1920, 1080), (1280, 720));
+        assert_eq!(out_size("s=vga", 1920, 1080), (640, 480));
+        assert_eq!(out_size("size=320x200", 1920, 1080), (320, 200));
+        assert_eq!(out_size("4k", 1920, 1080), (4096, 2160));
+        assert_eq!(out_size("w=oh*a:h=360", 1920, 1080), (640, 360));
+        assert_eq!(out_size("ih*dar:ih", 1920, 1080), (1920, 1080));
+        assert_eq!(out_size("1280:1280:force_original_aspect_ratio=decrease", 1920, 1080), (1280, 720));
+        assert_eq!(out_size("1280:1280:force_original_aspect_ratio=increase", 1920, 1080), (2276, 1280));
+        assert_eq!(
+            out_size("1000:1000:force_original_aspect_ratio=decrease:force_divisible_by=16", 1920, 1080),
+            (992, 560)
+        );
+        assert_eq!(out_size("trunc(iw/3/2)*2:trunc(ih/3/2)*2", 1000, 700), (332, 232));
+        assert!(reg().make_filter("scale", "iw*:10").is_err());
+        assert!(reg().make_filter("scale", "10:10:flags=bogus").is_err());
+    }
+
+    #[test]
+    fn sar_follows_ffmpeg() {
+        let mut f = reg().make_filter("scale", "640:640").unwrap();
+        let o = f.configure(&[link(1920, 1080)]).unwrap();
+        assert_eq!(o[0].sar, Rational::new(16, 9));
+        let mut f = reg().make_filter("scale", "640:640:reset_sar=1").unwrap();
+        let o = f.configure(&[link(1920, 1080)]).unwrap();
+        assert_eq!(o[0].sar, Rational::new(1, 1));
+    }
+
+    #[test]
+    fn identity_passes_frames_untouched() {
+        let src = pattern(PixelFormat::Yuv420p, 64, 48, 3);
+        let (_, out) = run1("scale", "iw:ih", &[src.clone()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_packed_bytes(), src.to_packed_bytes());
+        assert_eq!(out[0].pts, src.pts);
+    }
+
+    #[test]
+    fn every_format_and_kernel_scales() {
+        for fmt in scale_formats() {
+            for flags in ["neighbor", "bilinear", "bicubic", "area", "lanczos", "spline", "gauss", "sinc", "bicublin"] {
+                let src = flat(fmt, 34, 26, [200, 100, 50, 255]);
+                let (li, out) = run1("scale", &format!("50:18:flags={flags}"), &[src.clone()]);
+                assert_eq!((li.width, li.height), (50, 18));
+                let o = &out[0];
+                assert_eq!((o.width, o.height, o.format), (50, 18, fmt));
+                // A flat picture stays flat: compare with a flat picture of the new size.
+                let want = flat(fmt, 50, 18, [200, 100, 50, 255]);
+                assert!(o.to_packed_bytes() == want.to_packed_bytes(), "{fmt} {flags}");
+            }
+        }
+    }
+
+    #[test]
+    fn downscale_preserves_mean() {
+        let src = pattern(PixelFormat::Yuv444p, 256, 256, 0);
+        let (_, out) = run1("scale", "64:64:flags=area", &[src.clone()]);
+        let mean =
+            |f: &VideoFrame| f.planes[0].data.iter().map(|v| *v as f64).sum::<f64>() / f.planes[0].data.len() as f64;
+        assert!((mean(&src) - mean(&out[0])).abs() < 0.6);
+    }
+
+    #[test]
+    fn range_conversion() {
+        let mut src = flat(PixelFormat::Yuv420p, 16, 16, [0, 0, 0, 255]);
+        src.color.range = ColorRange::Limited;
+        let (li, out) = run1("scale", "8:8:out_range=pc", &[src]);
+        assert_eq!(li.color.range, ColorRange::Full);
+        assert_eq!(out[0].color.range, ColorRange::Full);
+        assert_eq!(out[0].planes[0].data[0], 0);
+        assert_eq!(out[0].planes[1].data[0], 128);
+    }
+
+    #[test]
+    fn timestamps_preserved() {
+        let frames: Vec<VideoFrame> = (0..5).map(|i| pattern(PixelFormat::Rgb24, 20, 10, i)).collect();
+        let (_, out) = run1("scale", "40:20", &frames);
+        assert_eq!(out.iter().map(|f| f.pts.unwrap()).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
+    }
+}

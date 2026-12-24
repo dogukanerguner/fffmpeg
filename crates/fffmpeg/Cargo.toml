@@ -1,0 +1,67 @@
+[package]
+name = "fffmpeg"
+description = "FFFmpeg — Fast, Forward, Future: a media toolkit written in Rust with an ffmpeg-compatible command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["ffmpeg", "video", "audio", "transcoding", "multimedia"]
+categories = ["multimedia", "command-line-utilities"]
+default-run = "fffmpeg"
+
+[[bin]]
+name = "fffmpeg"
+path = "src/bin/fffmpeg.rs"
+
+[[bin]]
+name = "fffprobe"
+path = "src/bin/fffprobe.rs"
+
+[dependencies]
+fffmpeg-core.workspace = true
+crossbeam-channel = "0.5"
+ctrlc = "3"
+rayon.workspace = true
+fffmpeg-raw = { path = "../fffmpeg-raw", version = "0.1.0" }
+fffmpeg-pcm = { path = "../fffmpeg-pcm", version = "0.1.0", optional = true }
+fffmpeg-audio = { path = "../fffmpeg-audio", version = "0.1.0", optional = true }
+fffmpeg-jpeg = { path = "../fffmpeg-jpeg", version = "0.1.0", optional = true }
+fffmpeg-image = { path = "../fffmpeg-image", version = "0.1.0", optional = true }
+fffmpeg-mp4 = { path = "../fffmpeg-mp4", version = "0.1.0", optional = true }
+fffmpeg-matroska = { path = "../fffmpeg-matroska", version = "0.1.0", optional = true }
+fffmpeg-formats = { path = "../fffmpeg-formats", version = "0.1.0", optional = true }
+fffmpeg-mpegts = { path = "../fffmpeg-mpegts", version = "0.1.0", optional = true }
+fffmpeg-vfilters = { path = "../fffmpeg-vfilters", version = "0.1.0", optional = true }
+fffmpeg-vfx = { path = "../fffmpeg-vfx", version = "0.1.0", optional = true }
+fffmpeg-afilters = { path = "../fffmpeg-afilters", version = "0.1.0", optional = true }
+fffmpeg-aac = { path = "../fffmpeg-aac", version = "0.1.0", optional = true }
+fffmpeg-codecs-audio = { path = "../fffmpeg-codecs-audio", version = "0.1.0", optional = true }
+fffmpeg-codecs-video = { path = "../fffmpeg-codecs-video", version = "0.1.0", optional = true }
+fffmpeg-videotoolbox = { path = "../fffmpeg-videotoolbox", version = "0.1.0", optional = true }
+
+[features]
+default = ["native", "bridges", "hardware"]
+# Everything implemented natively in this repository (pure Rust).
+native = ["pcm", "audio", "jpeg", "image", "mp4", "matroska", "formats", "mpegts", "vfilters", "vfx", "afilters", "aac"]
+# Codecs bridged from the Rust ecosystem (some compile bundled C/C++).
+bridges = ["codecs-audio", "codecs-video"]
+# Platform hardware codecs (Apple VideoToolbox / AudioToolbox).
+hardware = ["videotoolbox"]
+pcm = ["dep:fffmpeg-pcm"]
+audio = ["dep:fffmpeg-audio"]
+jpeg = ["dep:fffmpeg-jpeg"]
+image = ["dep:fffmpeg-image"]
+mp4 = ["dep:fffmpeg-mp4"]
+matroska = ["dep:fffmpeg-matroska"]
+formats = ["dep:fffmpeg-formats"]
+mpegts = ["dep:fffmpeg-mpegts"]
+vfilters = ["dep:fffmpeg-vfilters"]
+vfx = ["dep:fffmpeg-vfx"]
+afilters = ["dep:fffmpeg-afilters"]
+aac = ["dep:fffmpeg-aac"]
+codecs-audio = ["dep:fffmpeg-codecs-audio"]
+codecs-video = ["dep:fffmpeg-codecs-video"]
+# Opt-in VP8/VP9 decoders (young third-party crates, not audited): --features vpx-experimental
+vpx-experimental = ["codecs-video", "fffmpeg-codecs-video/vpx-experimental"]
+videotoolbox = ["dep:fffmpeg-videotoolbox"]

@@ -1,0 +1,107 @@
+//! MP4 / MOV / M4A (ISO base media file format, QuickTime) demuxer and muxer.
+//!
+//! * Demuxer: progressive and fragmented files, edit lists, iTunes / QuickTime
+//!   metadata, chapters, cover art, seeking.
+//! * Muxer: progressive (`moov` at the end), `movflags=+faststart`, and fragmented
+//!   output (`movflags=frag_keyframe+empty_moov...`, `frag_duration`) that also works
+//!   on pipes.
+use fffmpeg_core::{CodecId, FormatDesc, Registry};
+
+pub mod boxes;
+pub mod codec;
+pub mod demux;
+pub mod mux;
+pub mod remux;
+
+pub use demux::Mp4Demuxer;
+pub use mux::Mp4Muxer;
+pub use remux::{remux, RemuxStats};
+
+/// Codecs the muxer can store (the union over the mp4 / mov flavours).
+const CODECS: &[CodecId] = &[
+    CodecId::H264,
+    CodecId::Hevc,
+    CodecId::Av1,
+    CodecId::Vp9,
+    CodecId::Vp8,
+    CodecId::Mpeg4,
+    CodecId::Mpeg2Video,
+    CodecId::Mpeg1Video,
+    CodecId::Mjpeg,
+    CodecId::Png,
+    CodecId::ProRes,
+    CodecId::Aac,
+    CodecId::Mp3,
+    CodecId::Mp2,
+    CodecId::Alac,
+    CodecId::Flac,
+    CodecId::Opus,
+    CodecId::Ac3,
+    CodecId::Eac3,
+    CodecId::AmrNb,
+    CodecId::AmrWb,
+    CodecId::PcmS16le,
+    CodecId::PcmS16be,
+    CodecId::PcmS24le,
+    CodecId::PcmS24be,
+    CodecId::PcmS32le,
+    CodecId::PcmS32be,
+    CodecId::PcmF32le,
+    CodecId::PcmF32be,
+    CodecId::PcmF64le,
+    CodecId::PcmF64be,
+    CodecId::PcmU8,
+    CodecId::PcmS8,
+    CodecId::PcmAlaw,
+    CodecId::PcmMulaw,
+    CodecId::MovText,
+    CodecId::WebVtt,
+    CodecId::Subrip,
+    CodecId::Text,
+];
+
+/// Register everything this crate provides.
+pub fn register(reg: &mut Registry) {
+    reg.add_format(FormatDesc {
+        aliases: &["mov", "m4a", "m4v", "3gp", "3g2", "ipod", "ismv", "mj2", "psp", "f4v"],
+        extensions: &["mp4", "m4a", "m4v", "mov", "3gp", "3g2", "m4b", "f4v"],
+        probe: Some(demux::probe),
+        demuxer: Some(demux::open),
+        muxer: Some(mux::create),
+        default_video: CodecId::H264,
+        default_audio: CodecId::Aac,
+        default_subtitle: CodecId::MovText,
+        codecs: CODECS,
+        global_header: true,
+        ..FormatDesc::new("mp4", "MP4 (MPEG-4 Part 14) / QuickTime MOV")
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fffmpeg_core::ProbeData;
+
+    #[test]
+    fn registration() {
+        let mut reg = Registry::new();
+        register(&mut reg);
+        for name in ["mp4", "mov", "m4a", "m4v", "3gp", "3g2", "ipod", "ismv"] {
+            assert!(reg.demuxer_by_name(name).is_some(), "{name}");
+            assert!(reg.muxer_by_name(name).is_some(), "{name}");
+        }
+        for file in ["a.mp4", "a.m4a", "a.m4v", "a.mov", "a.3gp", "a.3g2", "a.m4b", "a.f4v", "A.MP4"] {
+            assert_eq!(reg.muxer_for_filename(file).map(|f| f.name), Some("mp4"), "{file}");
+        }
+        let f = reg.muxer_by_name("mp4").unwrap();
+        assert!(f.global_header);
+        assert_eq!(
+            (f.default_video, f.default_audio, f.default_subtitle),
+            (CodecId::H264, CodecId::Aac, CodecId::MovText)
+        );
+        assert!(f.supports_codec(CodecId::Hevc) && !f.supports_codec(CodecId::Vorbis));
+        let head = b"\0\0\0\x1cftypisom\0\0\x02\0isomiso2mp41\0\0\0\x08free";
+        let (fmt, score) = reg.probe(&ProbeData { buf: head, filename: "clip.bin" }).unwrap();
+        assert_eq!((fmt.name, score), ("mp4", 100));
+    }
+}

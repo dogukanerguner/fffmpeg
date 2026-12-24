@@ -1,0 +1,39 @@
+//! Native, pure-Rust AAC-LC codec for FFFmpeg.
+//!
+//! * encoder `aac`: AAC-LC, 1–6 channels, 8–96 kHz, CBR/ABR with bit reservoir or
+//!   constant-quality VBR (`q`), block switching, M/S stereo.
+//! * decoder `aac`: AAC-LC, up to 8 channels, with M/S, intensity stereo, PNS, TNS,
+//!   pulse data and both window shapes. HE-AAC is reported as unsupported.
+use fffmpeg_core::{CodecDesc, CodecId, Registry, SampleFormat};
+
+pub mod adts;
+pub mod decoder;
+pub mod encoder;
+mod huff;
+mod mdct;
+mod psy;
+mod tables;
+#[cfg(test)]
+mod tests;
+mod vlc;
+
+/// Sample rates of the MPEG-4 sampling frequency table.
+pub const SAMPLE_RATES: [u32; 13] =
+    [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+/// Register everything this crate provides.
+pub fn register(reg: &mut Registry) {
+    reg.add_codec(CodecDesc {
+        encoder: Some(encoder::make_encoder),
+        sample_fmts: &[SampleFormat::F32],
+        sample_rates: &SAMPLE_RATES,
+        max_channels: 6,
+        priority: 0,
+        ..CodecDesc::new(CodecId::Aac, "aac", "AAC (Advanced Audio Coding), native AAC-LC")
+    });
+    reg.add_codec(CodecDesc {
+        decoder: Some(decoder::make_decoder),
+        priority: 5,
+        ..CodecDesc::new(CodecId::Aac, "aac", "AAC (Advanced Audio Coding), native AAC-LC")
+    });
+}

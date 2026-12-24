@@ -1,0 +1,13 @@
+[package]
+name = "fffmpeg-image"
+description = "FFFmpeg: PNG, GIF, BMP, PNM, QOI, TGA codecs and image sequence formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true
+rayon.workspace = true
+miniz_oxide = "0.8"
+zune-inflate = { version = "0.2", default-features = false, features = ["zlib"] }

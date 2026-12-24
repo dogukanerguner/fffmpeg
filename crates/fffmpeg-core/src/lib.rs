@@ -1,0 +1,37 @@
+//! # fffmpeg-core
+//!
+//! The foundation of FFFmpeg: media types, timestamps, byte/bit I/O, the plug-in
+//! traits ([`Demuxer`], [`Muxer`], [`Decoder`], [`Encoder`], [`Filter`]) and the
+//! [`Registry`] that ties implementations together.
+pub mod bits;
+pub mod codec_id;
+pub mod error;
+pub mod expr;
+pub mod frame;
+pub mod h26x;
+pub mod io;
+pub mod options;
+pub mod packet;
+pub mod pixconv;
+pub mod pixfmt;
+pub mod rational;
+pub mod registry;
+pub mod sample;
+pub mod traits;
+
+pub use codec_id::{CodecId, MediaType};
+pub use error::{Error, Result};
+pub use frame::{AudioFrame, Frame, PictureType, Plane, VideoFrame};
+pub use io::{Input, Output};
+pub use options::{Metadata, Options};
+pub use packet::{CodecParameters, Disposition, Packet, Stream};
+pub use pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelDesc, PixelFormat, PixelKind};
+pub use rational::{rescale, Rational};
+pub use registry::{CodecDesc, FilterDesc, FormatDesc, ProbeData, Registry, PROBE_EXTENSION, PROBE_MAX};
+pub use sample::{AudioData, SampleFormat};
+pub use traits::{Chapter, Decoder, Demuxer, Encoder, EncoderConfig, Filter, FilterOutput, LinkInfo, Muxer};
+
+/// Make a little-endian FourCC from 4 ASCII bytes.
+pub const fn fourcc(tag: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*tag)
+}
