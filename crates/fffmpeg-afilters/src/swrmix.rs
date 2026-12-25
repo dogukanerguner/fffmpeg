@@ -359,29 +359,48 @@ impl SwrMixer {
 
 /// The floating-point kernels, identical for `f32` and `f64` but for the type.
 macro_rules! float_mix {
-    ($name:ident, $t:ty, $coef:ident) => {
+    ($name:ident, $with:ident, $t:ty, $coef:ident) => {
         impl SwrMixer {
             fn $name(&self, p: &[Vec<$t>]) -> Vec<Vec<$t>> {
+                // one copy of the loops per way of multiplying and adding, so that
+                // each is straight-line code the compiler can vectorise
+                if self.order == MixOrder::Contracted {
+                    self.$with::<true>(p)
+                } else {
+                    self.$with::<false>(p)
+                }
+            }
+
+            fn $with<const FUSED: bool>(&self, p: &[Vec<$t>]) -> Vec<Vec<$t>> {
                 let n = p.first().map_or(0, |c| c.len());
                 let ni = self.nb_in;
-                let fused = self.order == MixOrder::Contracted;
                 let c = |o: usize, i: usize| self.$coef[o * ni + i];
                 // `acc + a*b` as the compiler emits it
-                let madd = |acc: $t, a: $t, b: $t| if fused { a.mul_add(b, acc) } else { acc + a * b };
+                let madd = |acc: $t, a: $t, b: $t| if FUSED { a.mul_add(b, acc) } else { acc + a * b };
                 match self.special {
                     Special::SixToTwo | Special::EightToTwo => {
                         let eight = self.special == Special::EightToTwo;
-                        let (mut l, mut r) = (Vec::with_capacity(n), Vec::with_capacity(n));
-                        for k in 0..n {
-                            let t = madd(p[3][k] * c(0, 3), p[2][k], c(0, 2));
-                            let mut a = madd(madd(t, p[0][k], c(0, 0)), p[4][k], c(0, 4));
-                            let mut b = madd(madd(t, p[1][k], c(1, 1)), p[5][k], c(1, 5));
-                            if eight {
-                                a = madd(a, p[6][k], c(0, 6));
-                                b = madd(b, p[7][k], c(1, 7));
+                        let ch = |i: usize| &p[i][..n];
+                        let (fl, fr, fc, lfe, bl, br) = (ch(0), ch(1), ch(2), ch(3), ch(4), ch(5));
+                        let (c00, c11, c02, c03, c04, c15) = (c(0, 0), c(1, 1), c(0, 2), c(0, 3), c(0, 4), c(1, 5));
+                        // One output at a time: a loop that writes one array from a few
+                        // is one the compiler vectorises. The centre and LFE term is
+                        // computed for both, with the same result.
+                        let side = |x: &[$t], cx: $t, y: &[$t], cy: $t| {
+                            let mut v: Vec<$t> = vec![0.0; n];
+                            for k in 0..n {
+                                let t = madd(lfe[k] * c03, fc[k], c02);
+                                v[k] = madd(madd(t, x[k], cx), y[k], cy);
                             }
-                            l.push(a);
-                            r.push(b);
+                            v
+                        };
+                        let (mut l, mut r) = (side(fl, c00, bl, c04), side(fr, c11, br, c15));
+                        if eight {
+                            for (o, i, g) in [(&mut l, 6, c(0, 6)), (&mut r, 7, c(1, 7))] {
+                                for (v, &s) in o.iter_mut().zip(ch(i)) {
+                                    *v = madd(*v, s, g);
+                                }
+                            }
                         }
                         return vec![l, r];
                     }
@@ -401,23 +420,25 @@ macro_rules! float_mix {
                             let (g1, g2) = (c(o, *a), c(o, *b));
                             p[*a].iter().zip(&p[*b]).map(|(&x, &y)| madd(g2 * y, g1, x)).collect()
                         }
-                        Row::Many(ix) => (0..n)
-                            .map(|k| {
-                                let mut v: $t = 0.0;
-                                for &i in ix {
-                                    v = madd(v, p[i][k], c(o, i));
+                        Row::Many(ix) => {
+                            // input by input: every sample still sums its terms in order
+                            let mut v: Vec<$t> = vec![0.0; n];
+                            for &i in ix {
+                                let g = c(o, i);
+                                for (v, &s) in v.iter_mut().zip(&p[i][..n]) {
+                                    *v = madd(*v, s, g);
                                 }
-                                v
-                            })
-                            .collect(),
+                            }
+                            v
+                        }
                     })
                     .collect()
             }
         }
     };
 }
-float_mix!(mix_f32, f32, flt);
-float_mix!(mix_f64, f64, dbl);
+float_mix!(mix_f32, mix_f32_with, f32, flt);
+float_mix!(mix_f64, mix_f64_with, f64, dbl);
 
 #[cfg(test)]
 mod tests {

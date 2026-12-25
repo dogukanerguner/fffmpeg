@@ -335,9 +335,27 @@ struct Kernel<C> {
     phases: i64,
     src_incr: i64,
     dst_incr: i64,
-    dst_incr_div: i64,
     dst_incr_mod: i64,
+    /// What one to four output samples add to a position.
+    steps: [Step; 4],
     order: SumOrder,
+}
+
+/// The distance of a number of output samples: `n * dst_incr / src_incr` phases as
+/// whole input samples, the phases left, and the remainder of the division.
+#[derive(Clone, Copy, Debug, Default)]
+struct Step {
+    samples: usize,
+    index: i64,
+    frac: i64,
+}
+
+impl Step {
+    fn of(n: i64, dst_incr: i64, src_incr: i64, phases: i64) -> Step {
+        let d = n as i128 * dst_incr as i128;
+        let (div, frac) = (d / src_incr as i128, (d % src_incr as i128) as i64);
+        Step { samples: (div / phases as i128) as usize, index: (div % phases as i128) as i64, frac }
+    }
 }
 
 /// Where the next output sample is taken from.
@@ -353,17 +371,30 @@ pub struct Pos {
 }
 
 impl<C> Kernel<C> {
+    /// To the next output sample. `p.index` is below `phases` before and after.
     #[inline(always)]
     fn advance(&self, p: &mut Pos) {
-        p.frac += self.dst_incr_mod;
-        p.index += self.dst_incr_div;
-        if p.frac >= self.src_incr {
-            p.frac -= self.src_incr;
-            p.index += 1;
-        }
-        while p.index >= self.phases {
-            p.sample += 1;
-            p.index -= self.phases;
+        *p = self.ahead(*p, 1);
+    }
+
+    /// The position `n` (1 to 4) output samples after `p`, in one step. Kernels that
+    /// compute several outputs side by side take their positions from the first one:
+    /// stepping from each to the next would be a chain of operations that waits for
+    /// itself. Without branches: which outputs carry is a pattern as long as the
+    /// terms of the ratio.
+    #[inline(always)]
+    fn ahead(&self, p: Pos, n: usize) -> Pos {
+        debug_assert!(p.index < self.phases && p.frac < self.src_incr);
+        let step = &self.steps[n - 1];
+        // both remainders were below their moduli: one subtraction brings them back
+        let frac = p.frac + step.frac;
+        let carry = frac >= self.src_incr;
+        let index = p.index + step.index + carry as i64;
+        let wrap = index >= self.phases;
+        Pos {
+            sample: p.sample + step.samples + wrap as usize,
+            index: if wrap { index - self.phases } else { index },
+            frac: if carry { frac - self.src_incr } else { frac },
         }
     }
 }
@@ -419,25 +450,356 @@ fn run_portable<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], mu
     pos
 }
 
-/// [`run_portable`] compiled for AVX2 + FMA: the lane arithmetic of the x86 orders
-/// becomes 256-bit code and `mul_add` one instruction, with the bits of the portable
-/// build (which calls a software `fma` there).
+/// swresample's x86 kernels with the instructions they use. The portable definition
+/// of the x86 orders ([`SwrSample::dot`]) is lane arithmetic the compiler leaves scalar
+/// (one multiply-add per tap); here a vector of taps is one operation, as in ffmpeg.
+/// The operations and their order are the same, so are the bits.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn run_fma<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], pos: Pos, blend: bool) -> Pos {
-    run_portable(k, src, out, pos, blend)
+mod x86 {
+    use super::{Kernel, Pos};
+    use core::arch::x86_64::*;
+
+    /// Outputs computed side by side. One output is a chain of dependent additions
+    /// (each waits for the one before); several chains in flight are what fills the
+    /// multipliers. Each output keeps its own accumulator and order.
+    const GROUP: usize = 4;
+
+    /// One kernel: `$w` lanes of `$t`, accumulated with `$madd(s, c, acc)`; an
+    /// accumulator becomes 128 bits with `$fold`, two are blended there with
+    /// `$mix(a, b, weight)`, and `$sum4` reduces those of a group. `$part(p, n)` loads
+    /// `n < $w` values and zeros.
+    macro_rules! kernel {
+        ($name:ident, $feat:literal, $t:ty, $w:literal, $zero:ident, $load:ident, $part:ident, $madd:ident, $fold:ident, $mix:ident, $sum4:ident) => {
+            /// # Safety
+            /// The CPU must have the features the function is compiled for.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn $name(k: &Kernel<$t>, src: &[$t], out: &mut [$t], pos: Pos, blend: bool) -> Pos {
+                let (taps, alloc) = (k.taps, k.alloc);
+                let full = taps / $w * $w;
+                let rem = taps - full;
+                // What the pointers below rely on: a phase below `phases` (which
+                // `advance` keeps) has its row, and the next one, inside the bank.
+                assert!(taps <= alloc && pos.index >= 0 && pos.index < k.phases);
+                assert!(k.bank.len() >= (k.phases as usize + 1) * alloc && src.len() >= taps);
+                let last = src.len() - taps;
+                let (bank, x0) = (k.bank.as_ptr(), src.as_ptr());
+                let mut p = pos;
+                let mut groups = out.chunks_exact_mut(GROUP);
+                if blend {
+                    let scale = 1.0 / k.src_incr as $t;
+                    for q in &mut groups {
+                        let (mut at, mut row, mut w) = ([0usize; GROUP], [0usize; GROUP], [0.0; GROUP]);
+                        for j in 0..GROUP {
+                            let pj = if j == 0 { p } else { k.ahead(p, j) };
+                            (at[j], row[j], w[j]) = (pj.sample, pj.index as usize * alloc, pj.frac as $t * scale);
+                        }
+                        p = k.ahead(p, GROUP);
+                        // the windows start in order: the last one bounds them all
+                        assert!(at[GROUP - 1] <= last);
+                        // SAFETY: by the assertions every window has `taps` samples at
+                        // `x`, every row `taps` coefficients at `f` and at `f + alloc`;
+                        // `i + $w <= full <= taps`, the partial loads read `rem`.
+                        unsafe {
+                            let x = [x0.add(at[0]), x0.add(at[1]), x0.add(at[2]), x0.add(at[3])];
+                            let f = [bank.add(row[0]), bank.add(row[1]), bank.add(row[2]), bank.add(row[3])];
+                            let (mut a, mut b) = ([$zero(); GROUP], [$zero(); GROUP]);
+                            let mut i = 0;
+                            while i < full {
+                                for j in 0..GROUP {
+                                    let s = $load(x[j].add(i));
+                                    a[j] = $madd(s, $load(f[j].add(i)), a[j]);
+                                    b[j] = $madd(s, $load(f[j].add(alloc + i)), b[j]);
+                                }
+                                i += $w;
+                            }
+                            if rem != 0 {
+                                for j in 0..GROUP {
+                                    let s = $part(x[j].add(full), rem);
+                                    a[j] = $madd(s, $part(f[j].add(full), rem), a[j]);
+                                    b[j] = $madd(s, $part(f[j].add(alloc + full), rem), b[j]);
+                                }
+                            }
+                            let r = $sum4([
+                                $mix($fold(a[0]), $fold(b[0]), w[0]),
+                                $mix($fold(a[1]), $fold(b[1]), w[1]),
+                                $mix($fold(a[2]), $fold(b[2]), w[2]),
+                                $mix($fold(a[3]), $fold(b[3]), w[3]),
+                            ]);
+                            q.copy_from_slice(&r);
+                        }
+                    }
+                } else {
+                    for q in &mut groups {
+                        let (mut at, mut row) = ([0usize; GROUP], [0usize; GROUP]);
+                        for j in 0..GROUP {
+                            let pj = if j == 0 { p } else { k.ahead(p, j) };
+                            (at[j], row[j]) = (pj.sample, pj.index as usize * alloc);
+                        }
+                        p = k.ahead(p, GROUP);
+                        assert!(at[GROUP - 1] <= last);
+                        // SAFETY: as above, with one filter.
+                        unsafe {
+                            let x = [x0.add(at[0]), x0.add(at[1]), x0.add(at[2]), x0.add(at[3])];
+                            let f = [bank.add(row[0]), bank.add(row[1]), bank.add(row[2]), bank.add(row[3])];
+                            let mut a = [$zero(); GROUP];
+                            let mut i = 0;
+                            while i < full {
+                                for j in 0..GROUP {
+                                    a[j] = $madd($load(x[j].add(i)), $load(f[j].add(i)), a[j]);
+                                }
+                                i += $w;
+                            }
+                            if rem != 0 {
+                                for j in 0..GROUP {
+                                    a[j] = $madd($part(x[j].add(full), rem), $part(f[j].add(full), rem), a[j]);
+                                }
+                            }
+                            let r = $sum4([$fold(a[0]), $fold(a[1]), $fold(a[2]), $fold(a[3])]);
+                            q.copy_from_slice(&r);
+                        }
+                    }
+                }
+                // the last outputs, fewer than a group, by the definition
+                super::run_portable(&super::KernelRef::<$t>(k), src, groups.into_remainder(), p, blend)
+            }
+        };
+    }
+
+    // ----- 128 bits, separate multiplication and addition (SSE / SSE2) -----
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn part_ps(p: *const f32, n: usize) -> __m128 {
+        // SAFETY: the caller's: `n` values at `p`.
+        unsafe {
+            match n {
+                1 => _mm_load_ss(p),
+                2 => _mm_castpd_ps(_mm_load_sd(p as *const f64)),
+                _ => _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd(p as *const f64)), _mm_load_ss(p.add(2))),
+            }
+        }
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn part_pd(p: *const f64, _: usize) -> __m128d {
+        // one value and a zero
+        unsafe { _mm_load_sd(p) }
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn madd_ps(s: __m128, c: __m128, a: __m128) -> __m128 {
+        _mm_add_ps(a, _mm_mul_ps(s, c))
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn keep_ps(a: __m128) -> __m128 {
+        a
+    }
+    /// Per lane `a + (b - a) * w`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn mix_ps(a: __m128, b: __m128, w: f32) -> __m128 {
+        _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(w)))
+    }
+    /// `(a0 + a2) + (a1 + a3)` of each of four vectors.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn sum4_ps(h: [__m128; 4]) -> [f32; 4] {
+        // the sums of the even and of the odd lanes of each, then those of all four
+        // side by side
+        let t = |a: __m128| _mm_add_ps(a, _mm_movehl_ps(a, a));
+        let (u01, u23) = (_mm_unpacklo_ps(t(h[0]), t(h[1])), _mm_unpacklo_ps(t(h[2]), t(h[3])));
+        let r = _mm_add_ps(_mm_movelh_ps(u01, u23), _mm_movehl_ps(u23, u01));
+        let mut out = [0.0f32; 4];
+        // SAFETY: four floats.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), r) };
+        out
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn madd_pd(s: __m128d, c: __m128d, a: __m128d) -> __m128d {
+        _mm_add_pd(a, _mm_mul_pd(s, c))
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn keep_pd(a: __m128d) -> __m128d {
+        a
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn mix_pd(a: __m128d, b: __m128d, w: f64) -> __m128d {
+        _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), _mm_set1_pd(w)))
+    }
+    /// `a0 + a1` of each of four vectors.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn sum4_pd(h: [__m128d; 4]) -> [f64; 4] {
+        let r01 = _mm_add_pd(_mm_unpacklo_pd(h[0], h[1]), _mm_unpackhi_pd(h[0], h[1]));
+        let r23 = _mm_add_pd(_mm_unpacklo_pd(h[2], h[3]), _mm_unpackhi_pd(h[2], h[3]));
+        let mut out = [0.0f64; 4];
+        // SAFETY: four doubles.
+        unsafe {
+            _mm_storeu_pd(out.as_mut_ptr(), r01);
+            _mm_storeu_pd(out.as_mut_ptr().add(2), r23);
+        }
+        out
+    }
+
+    kernel!(f32_sse, "sse2", f32, 4, _mm_setzero_ps, _mm_loadu_ps, part_ps, madd_ps, keep_ps, mix_ps, sum4_ps);
+    kernel!(f64_sse, "sse2", f64, 2, _mm_setzero_pd, _mm_loadu_pd, part_pd, madd_pd, keep_pd, mix_pd, sum4_pd);
+
+    // ----- 256 bits, separate multiplication and addition (AVX) -----
+
+    /// Lanes `< n` selected.
+    static MASK: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
+    static MASK64: [i64; 8] = [-1, -1, -1, -1, 0, 0, 0, 0];
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn part_ps_avx(p: *const f32, n: usize) -> __m256 {
+        // a masked load does not touch (and cannot fault on) what it leaves out
+        unsafe { _mm256_maskload_ps(p, _mm256_loadu_si256(MASK.as_ptr().add(8 - n) as *const __m256i)) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn part_pd_avx(p: *const f64, n: usize) -> __m256d {
+        unsafe { _mm256_maskload_pd(p, _mm256_loadu_si256(MASK64.as_ptr().add(4 - n) as *const __m256i)) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn madd_ps_avx(s: __m256, c: __m256, a: __m256) -> __m256 {
+        _mm256_add_ps(a, _mm256_mul_ps(s, c))
+    }
+    /// The two halves added lane by lane.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn fold_ps(a: __m256) -> __m128 {
+        _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a))
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn madd_pd_avx(s: __m256d, c: __m256d, a: __m256d) -> __m256d {
+        _mm256_add_pd(a, _mm256_mul_pd(s, c))
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn fold_pd(a: __m256d) -> __m128d {
+        _mm_add_pd(_mm256_castpd256_pd128(a), _mm256_extractf128_pd::<1>(a))
+    }
+
+    kernel!(
+        f32_avx,
+        "avx",
+        f32,
+        8,
+        _mm256_setzero_ps,
+        _mm256_loadu_ps,
+        part_ps_avx,
+        madd_ps_avx,
+        fold_ps,
+        mix_ps,
+        sum4_ps
+    );
+    kernel!(
+        f64_avx,
+        "avx",
+        f64,
+        4,
+        _mm256_setzero_pd,
+        _mm256_loadu_pd,
+        part_pd_avx,
+        madd_pd_avx,
+        fold_pd,
+        mix_pd,
+        sum4_pd
+    );
+
+    // ----- 256 bits, fused (FMA3) -----
+
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn madd_ps_fma(s: __m256, c: __m256, a: __m256) -> __m256 {
+        _mm256_fmadd_ps(s, c, a)
+    }
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn mix_ps_fma(a: __m128, b: __m128, w: f32) -> __m128 {
+        _mm_fmadd_ps(_mm_sub_ps(b, a), _mm_set1_ps(w), a)
+    }
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn madd_pd_fma(s: __m256d, c: __m256d, a: __m256d) -> __m256d {
+        _mm256_fmadd_pd(s, c, a)
+    }
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn mix_pd_fma(a: __m128d, b: __m128d, w: f64) -> __m128d {
+        _mm_fmadd_pd(_mm_sub_pd(b, a), _mm_set1_pd(w), a)
+    }
+
+    kernel!(
+        f32_fma,
+        "avx,fma",
+        f32,
+        8,
+        _mm256_setzero_ps,
+        _mm256_loadu_ps,
+        part_ps_avx,
+        madd_ps_fma,
+        fold_ps,
+        mix_ps_fma,
+        sum4_ps
+    );
+    kernel!(
+        f64_fma,
+        "avx,fma",
+        f64,
+        4,
+        _mm256_setzero_pd,
+        _mm256_loadu_pd,
+        part_pd_avx,
+        madd_pd_fma,
+        fold_pd,
+        mix_pd_fma,
+        sum4_pd
+    );
 }
 
-/// Dispatch for the floating-point types on x86-64.
+/// Dispatch for the floating-point types on x86-64: the kernel of the order, where the
+/// CPU has its instructions (an order can be asked for on any CPU; the portable code
+/// computes it everywhere).
 #[cfg(target_arch = "x86_64")]
-#[inline]
-fn run_x86<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], pos: Pos, blend: bool) -> Pos {
-    use fffmpeg_core::cpu::{tier, Tier};
-    if tier() >= Tier::Avx2 {
-        // SAFETY: the tier says the CPU has AVX2 and FMA.
-        return unsafe { run_fma(k, src, out, pos, blend) };
+macro_rules! run_x86 {
+    ($k:expr, $src:expr, $out:expr, $pos:expr, $blend:expr, $sse:ident, $avx:ident, $fma:ident) => {{
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        match $k.0.order {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            SumOrder::X86 { wide: false, fused: false } => unsafe { x86::$sse($k.0, $src, $out, $pos, $blend) },
+            // SAFETY: the features were just detected.
+            SumOrder::X86 { wide: true, fused: false } if avx => unsafe { x86::$avx($k.0, $src, $out, $pos, $blend) },
+            SumOrder::X86 { wide: true, fused: true } if avx && std::arch::is_x86_feature_detected!("fma") => unsafe {
+                x86::$fma($k.0, $src, $out, $pos, $blend)
+            },
+            _ => run_portable($k, $src, $out, $pos, $blend),
+        }
+    }};
+}
+
+/// The sum of products modulo 2^32. Integer addition is associative, so the sum is
+/// formed in eight lanes, which compilers turn into vector code.
+#[inline(always)]
+fn dot_i16(src: &[i16], f: &[i16]) -> i32 {
+    let mut acc = [0i32; 8];
+    let (sc, fc) = (src.chunks_exact(8), f.chunks_exact(8));
+    let mut v = 0i32;
+    for (s, c) in sc.remainder().iter().zip(fc.remainder()) {
+        v = v.wrapping_add(*s as i32 * *c as i32);
     }
-    run_portable(k, src, out, pos, blend)
+    for (s, c) in sc.zip(fc) {
+        for j in 0..8 {
+            acc[j] = acc[j].wrapping_add(s[j] as i32 * c[j] as i32);
+        }
+    }
+    acc.iter().fold(v, |v, a| v.wrapping_add(*a))
 }
 
 impl SwrSample for i16 {
@@ -448,19 +810,12 @@ impl SwrSample for i16 {
     }
     #[inline(always)]
     fn dot(_: SumOrder, src: &[i16], f: &[i16]) -> i16 {
-        let mut v: i32 = 1 << 14;
-        for (s, c) in src.iter().zip(f) {
-            v = v.wrapping_add(*s as i32 * *c as i32);
-        }
+        let v = (1i32 << 14).wrapping_add(dot_i16(src, f));
         (v >> 15).clamp(-32768, 32767) as i16
     }
     #[inline(always)]
     fn dot2(_: SumOrder, src: &[i16], f1: &[i16], f2: &[i16], frac: i64, src_incr: i64) -> i16 {
-        let (mut v, mut v2): (i32, i32) = (1 << 14, 1 << 14);
-        for ((s, a), b) in src.iter().zip(f1).zip(f2) {
-            v = v.wrapping_add(*s as i32 * *a as i32);
-            v2 = v2.wrapping_add(*s as i32 * *b as i32);
-        }
+        let (v, v2) = ((1i32 << 14).wrapping_add(dot_i16(src, f1)), (1i32 << 14).wrapping_add(dot_i16(src, f2)));
         let d = (v2.wrapping_sub(v) as i64 * frac / src_incr) as i32;
         (v.wrapping_add(d) >> 15).clamp(-32768, 32767) as i16
     }
@@ -652,9 +1007,17 @@ impl FastRun for f64 {
     fn fast(k: &KernelRef<'_, f64>, src: &[f64], out: &mut [f64], pos: Pos, blend: bool) -> Pos {
         #[cfg(target_arch = "x86_64")]
         {
-            run_x86(k, src, out, pos, blend)
+            run_x86!(k, src, out, pos, blend, f64_sse, f64_avx, f64_fma)
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            match (k.0.order, blend) {
+                (SumOrder::Neon, false) => neon::run_f64::<true>(k.0, src, out, pos),
+                (SumOrder::NeonUnfused, false) => neon::run_f64::<false>(k.0, src, out, pos),
+                _ => run_portable(k, src, out, pos, blend),
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             run_portable(k, src, out, pos, blend)
         }
@@ -666,17 +1029,15 @@ impl FastRun for f32 {
     fn fast(k: &KernelRef<'_, f32>, src: &[f32], out: &mut [f32], pos: Pos, blend: bool) -> Pos {
         #[cfg(target_arch = "x86_64")]
         {
-            run_x86(k, src, out, pos, blend)
+            run_x86!(k, src, out, pos, blend, f32_sse, f32_avx, f32_fma)
         }
         #[cfg(target_arch = "aarch64")]
         {
-            // the kernel alone when the taps are a multiple of eight; else the order
-            // decides how the rest is added
-            let neon = k.0.order == SumOrder::Neon || (k.0.order == SumOrder::NeonUnfused && k.0.taps % 8 == 0);
-            if !blend && neon && k.0.taps >= 8 {
-                return neon::run_f32(k.0, src, out, pos);
+            match (k.0.order, blend) {
+                (SumOrder::Neon, false) => neon::run_f32::<true>(k.0, src, out, pos),
+                (SumOrder::NeonUnfused, false) => neon::run_f32::<false>(k.0, src, out, pos),
+                _ => run_portable(k, src, out, pos, blend),
             }
-            run_portable(k, src, out, pos, blend)
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
@@ -687,10 +1048,10 @@ impl FastRun for f32 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    //! [`SumOrder::Neon`] for `f32` with one filter, four output samples at a time.
-    //! Each output keeps its own accumulator, fed in the order of
-    //! [`neon_dot_f32`](super::neon_dot_f32), so the result has the same bits; only the
-    //! four dependency chains overlap.
+    //! The NEON orders with one filter, four output samples at a time. Each output
+    //! keeps its own accumulator, fed in the order of
+    //! [`neon_dot_f32`](super::neon_dot_f32) / [`neon_dot_f64`](super::neon_dot_f64), so
+    //! the result has the same bits; only the four dependency chains overlap.
     use super::{Kernel, Pos};
     use core::arch::aarch64::*;
 
@@ -701,20 +1062,23 @@ mod neon {
         unsafe { vpadds_f32(vget_low_f32(vpaddq_f32(a, a))) }
     }
 
-    pub(super) fn run_f32(k: &Kernel<f32>, src: &[f32], out: &mut [f32], mut pos: Pos) -> Pos {
+    /// `FUSED` says how the C code after the kernel adds the taps the kernel leaves.
+    pub(super) fn run_f32<const FUSED: bool>(k: &Kernel<f32>, src: &[f32], out: &mut [f32], mut pos: Pos) -> Pos {
         let (taps, alloc) = (k.taps, k.alloc);
-        let vec = taps & !7;
-        debug_assert!(vec >= 8);
+        // as `neon_dot_f32`: by eight, or one vector of four for short filters
+        let vec = if taps >= 8 { taps & !7 } else { taps & !3 };
         let mut quads = out.chunks_exact_mut(4);
         for q in &mut quads {
             let mut x: [&[f32]; 4] = [&[]; 4];
             let mut c: [&[f32]; 4] = [&[]; 4];
             for j in 0..4 {
-                let row = pos.index as usize * alloc;
-                x[j] = &src[pos.sample..pos.sample + taps];
+                // each from the first: stepping one to the next is a chain
+                let p = if j == 0 { pos } else { k.ahead(pos, j) };
+                let row = p.index as usize * alloc;
+                x[j] = &src[p.sample..p.sample + taps];
                 c[j] = &k.bank[row..row + taps];
-                k.advance(&mut pos);
             }
+            pos = k.ahead(pos, 4);
             // SAFETY: every slice holds `taps >= vec` floats and `i + 4 <= vec`.
             unsafe {
                 let mut acc = [vdupq_n_f32(0.0); 4];
@@ -725,21 +1089,66 @@ mod neon {
                     }
                     i += 4;
                 }
+                let mut r = [0.0f32; 4];
                 for j in 0..4 {
                     let mut v = reduce(acc[j]);
-                    for (s, f) in x[j][vec..].iter().zip(&c[j][vec..]) {
-                        v = s.mul_add(*f, v);
+                    for i in vec..taps {
+                        let (s, f) = (*x[j].get_unchecked(i), *c[j].get_unchecked(i));
+                        v = if FUSED { s.mul_add(f, v) } else { v + s * f };
                     }
-                    q[j] = v;
+                    r[j] = v;
                 }
+                q.copy_from_slice(&r);
             }
         }
-        for o in quads.into_remainder() {
-            let row = pos.index as usize * alloc;
-            *o = super::neon_dot_f32(&src[pos.sample..pos.sample + taps], &k.bank[row..row + taps], true);
-            k.advance(&mut pos);
+        // the last outputs, fewer than four
+        super::run_portable(&super::KernelRef::<f32>(k), src, quads.into_remainder(), pos, false)
+    }
+
+    /// [`SumOrder::Neon`] / [`SumOrder::NeonUnfused`](super::SumOrder::NeonUnfused) for
+    /// `f64` with one filter: the accumulators of the even and of the odd taps are the
+    /// two lanes of a vector (see [`neon_dot_f64`](super::neon_dot_f64)).
+    pub(super) fn run_f64<const FUSED: bool>(k: &Kernel<f64>, src: &[f64], out: &mut [f64], mut pos: Pos) -> Pos {
+        let (taps, alloc) = (k.taps, k.alloc);
+        let pairs = taps & !1;
+        // four at a time, as `run_f32`
+        let mut quads = out.chunks_exact_mut(4);
+        for q in &mut quads {
+            let mut x: [&[f64]; 4] = [&[]; 4];
+            let mut c: [&[f64]; 4] = [&[]; 4];
+            for j in 0..4 {
+                // each from the first: stepping one to the next is a chain
+                let p = if j == 0 { pos } else { k.ahead(pos, j) };
+                let row = p.index as usize * alloc;
+                x[j] = &src[p.sample..p.sample + taps];
+                c[j] = &k.bank[row..row + taps];
+            }
+            pos = k.ahead(pos, 4);
+            // SAFETY: NEON is part of the AArch64 baseline; every slice holds `taps`
+            // values and `i + 2 <= pairs <= taps`.
+            unsafe {
+                let mut acc = [vdupq_n_f64(0.0); 4];
+                let mut i = 0;
+                while i < pairs {
+                    for j in 0..4 {
+                        let (s, f) = (vld1q_f64(x[j].as_ptr().add(i)), vld1q_f64(c[j].as_ptr().add(i)));
+                        acc[j] = if FUSED { vfmaq_f64(acc[j], s, f) } else { vaddq_f64(acc[j], vmulq_f64(s, f)) };
+                    }
+                    i += 2;
+                }
+                let mut r = [0.0f64; 4];
+                for j in 0..4 {
+                    let (mut v, v2) = (vgetq_lane_f64::<0>(acc[j]), vgetq_lane_f64::<1>(acc[j]));
+                    if pairs < taps {
+                        let (s, f) = (*x[j].get_unchecked(pairs), *c[j].get_unchecked(pairs));
+                        v = if FUSED { s.mul_add(f, v) } else { v + s * f };
+                    }
+                    r[j] = v + v2;
+                }
+                q.copy_from_slice(&r);
+            }
         }
-        pos
+        super::run_portable(&super::KernelRef::<f64>(k), src, quads.into_remainder(), pos, false)
     }
 }
 
@@ -841,8 +1250,8 @@ impl<T: SwrSample> SwrResampler<T> {
                 phases,
                 src_incr,
                 dst_incr,
-                dst_incr_div: dst_incr / src_incr,
                 dst_incr_mod: dst_incr % src_incr,
+                steps: [1, 2, 3, 4].map(|n| Step::of(n, dst_incr, src_incr, phases)),
                 order,
             },
             blend_allowed: cfg.linear_interp,
@@ -1186,7 +1595,49 @@ mod tests {
         }
     }
 
-    /// What `T::run` dispatches to (NEON, AVX2 + FMA) against the portable definition.
+    /// Positions several output samples ahead against the definition: `phases` taken
+    /// from `index` while it is not below it, after adding `dst_incr` in units of
+    /// `1 / src_incr` phases.
+    #[test]
+    fn steps_are_repeated_single_steps() {
+        for (a, b) in [(44100, 48000), (48000, 44100), (48000, 16000), (8000, 96000), (44100, 44099), (96000, 7350)] {
+            for c in [SwrConfig::default(), SwrConfig { exact_rational: false, ..SwrConfig::default() }] {
+                let r = SwrResampler::<f32>::new(a, b, 1, &c).unwrap();
+                let k = &r.k;
+                let (mut sample, mut index, mut frac) = (0usize, 0i64, 0i64);
+                let mut p = Pos { sample, index, frac };
+                for n in 0..5000 {
+                    let mut next = (sample, index, frac);
+                    for j in 1..=4 {
+                        // `j` single steps of the definition
+                        let (mut s, mut i, mut f) = (sample, index, frac);
+                        for _ in 0..j {
+                            f += k.dst_incr % k.src_incr;
+                            i += k.dst_incr / k.src_incr;
+                            if f >= k.src_incr {
+                                f -= k.src_incr;
+                                i += 1;
+                            }
+                            while i >= k.phases {
+                                s += 1;
+                                i -= k.phases;
+                            }
+                        }
+                        assert_eq!(k.ahead(p, j), Pos { sample: s, index: i, frac: f }, "{a}->{b} output {n} + {j}");
+                        if j == 1 {
+                            next = (s, i, f);
+                        }
+                    }
+                    (sample, index, frac) = next;
+                    k.advance(&mut p);
+                    assert_eq!(p, Pos { sample, index, frac });
+                }
+            }
+        }
+    }
+
+    /// What `T::run` dispatches to (the NEON and x86 kernels) against the portable
+    /// definition.
     fn fast_is_portable<T: SwrSample + PartialEq + std::fmt::Debug>(x: &[T], a: u32, b: u32, c: &SwrConfig) {
         for order in ORDERS {
             let r = SwrResampler::<T>::with_order(a, b, 1, c, order).unwrap();

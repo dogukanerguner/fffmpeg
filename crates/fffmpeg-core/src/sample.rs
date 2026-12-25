@@ -286,21 +286,18 @@ impl AudioData {
     pub fn convert_swr_blocks(&self, to: SampleFormat, blocks: &[u32], planar: bool) -> AudioData {
         match (self, to) {
             (AudioData::F32(v), SampleFormat::S16) => AudioData::S16(swr_f32_to_s16(v, blocks, planar)),
-            (AudioData::F32(v), SampleFormat::S32) => AudioData::S32(map(v, |s| {
-                // the product is formed in single precision
-                (s * 2147483648.0f32).round_ties_even().clamp(-2147483648.0, 2147483647.0) as i32
-            })),
+            (AudioData::F32(v), SampleFormat::S32) => AudioData::S32(swr_f32_to_s32(v)),
             (AudioData::F32(v), SampleFormat::U8) => {
-                AudioData::U8(map(v, |s| ((s * 128.0f32).round_ties_even() as i64 + 128).clamp(0, 255) as u8))
+                AudioData::U8(map(v, |s| (rint_clamped((s * 128.0f32) as f64, -128.0, 127.0) + 128) as u8))
             }
             (AudioData::F64(v), SampleFormat::S16) => {
-                AudioData::S16(map(v, |s| (s * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16))
+                AudioData::S16(map(v, |s| rint_clamped(s * 32768.0, -32768.0, 32767.0) as i16))
             }
-            (AudioData::F64(v), SampleFormat::S32) => AudioData::S32(map(v, |s| {
-                (s * 2147483648.0).round_ties_even().clamp(-2147483648.0, 2147483647.0) as i32
-            })),
+            (AudioData::F64(v), SampleFormat::S32) => {
+                AudioData::S32(map(v, |s| rint_clamped(s * 2147483648.0, -2147483648.0, 2147483647.0)))
+            }
             (AudioData::F64(v), SampleFormat::U8) => {
-                AudioData::U8(map(v, |s| ((s * 128.0).round_ties_even() as i64 + 128).clamp(0, 255) as u8))
+                AudioData::U8(map(v, |s| (rint_clamped(s * 128.0, -128.0, 127.0) + 128) as u8))
             }
             _ => self.convert(to),
         }
@@ -396,10 +393,115 @@ fn swr_f32_to_s16(planes: &[Vec<f32>], blocks: &[u32], planar: bool) -> Vec<Vec<
             })
             .collect()
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = (blocks, planar, rint);
+        planes.iter().map(|c| x86::f32_to_s16(c)).collect()
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let _ = (blocks, planar);
         map(planes, rint)
+    }
+}
+
+/// `x` rounded to the nearest integer (ties to even) and clipped to `lo..=hi`, which
+/// are integers; 0 for NaN.
+#[doc(hidden)]
+#[inline(always)]
+pub fn rint_clamped(x: f64, lo: f64, hi: f64) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // one instruction where `round_ties_even` is a call into the C library
+        // (rounding instructions are not part of the x86-64 baseline)
+        if x.is_nan() {
+            return 0;
+        }
+        // SAFETY: SSE2 is part of the x86-64 baseline. The conversion rounds as the
+        // rounding mode says, which is to nearest (ties to even) in a Rust program.
+        unsafe { core::arch::x86_64::_mm_cvtsd_si32(core::arch::x86_64::_mm_set_sd(x.clamp(lo, hi))) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        x.round_ties_even().clamp(lo, hi) as i32
+    }
+}
+
+/// `f32` to 32 bits as libswresample does it: the product is formed in single
+/// precision, rounded to the nearest integer (ties to even) and clipped.
+fn swr_f32_to_s32(planes: &[Vec<f32>]) -> Vec<Vec<i32>> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        planes.iter().map(|c| x86::f32_to_s32(c)).collect()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        map(planes, |s| (s * 2147483648.0f32).round_ties_even().clamp(-2147483648.0, 2147483647.0) as i32)
+    }
+}
+
+/// Float to integer conversions with SSE2 (part of the x86-64 baseline): the packed
+/// conversion rounds to the nearest integer, ties to even, where the portable
+/// `round_ties_even` is a call into the C library per sample.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use core::arch::x86_64::*;
+
+    /// `(s · 32768)` rounded and clipped to 16 bits; 0 for NaN.
+    pub(super) fn f32_to_s16(src: &[f32]) -> Vec<i16> {
+        let n = src.len();
+        let mut out = vec![0i16; n];
+        let vec = n & !7;
+        // SAFETY: SSE2 is part of the x86-64 baseline; `i + 8 <= vec <= n` for both
+        // slices.
+        unsafe {
+            let (scale, lo, hi) = (_mm_set1_ps(32768.0), _mm_set1_ps(-32768.0), _mm_set1_ps(32767.0));
+            let conv = |p: *const f32| {
+                let v = _mm_mul_ps(_mm_loadu_ps(p), scale);
+                // NaN becomes 0, then the clip (both bounds are integers, so clipping
+                // before rounding gives what rounding before clipping gives)
+                let v = _mm_and_ps(v, _mm_cmpord_ps(v, v));
+                _mm_cvtps_epi32(_mm_max_ps(_mm_min_ps(v, hi), lo))
+            };
+            let mut i = 0;
+            while i < vec {
+                let p = src.as_ptr().add(i);
+                let packed = _mm_packs_epi32(conv(p), conv(p.add(4)));
+                _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, packed);
+                i += 8;
+            }
+        }
+        for (o, s) in out[vec..].iter_mut().zip(&src[vec..]) {
+            *o = super::rint_clamped((*s * 32768.0) as f64, -32768.0, 32767.0) as i16;
+        }
+        out
+    }
+
+    /// `(s · 2^31)`, formed in single precision, rounded and clipped to 32 bits; 0 for
+    /// NaN.
+    pub(super) fn f32_to_s32(src: &[f32]) -> Vec<i32> {
+        let n = src.len();
+        let mut out = vec![0i32; n];
+        let vec = n & !3;
+        // SAFETY: as above, with `i + 4 <= vec <= n`.
+        unsafe {
+            let scale = _mm_set1_ps(2147483648.0);
+            let mut i = 0;
+            while i < vec {
+                let v = _mm_mul_ps(_mm_loadu_ps(src.as_ptr().add(i)), scale);
+                let v = _mm_and_ps(v, _mm_cmpord_ps(v, v));
+                // out of range converts to 0x8000_0000: right below the range, and
+                // turned into 0x7fff_ffff above it
+                let over = _mm_castps_si128(_mm_cmpge_ps(v, scale));
+                let r = _mm_xor_si128(_mm_cvtps_epi32(v), over);
+                _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, r);
+                i += 4;
+            }
+        }
+        for (o, s) in out[vec..].iter_mut().zip(&src[vec..]) {
+            *o = super::rint_clamped((*s * 2147483648.0f32) as f64, -2147483648.0, 2147483647.0);
+        }
+        out
     }
 }
 
@@ -502,6 +604,57 @@ mod swr_conversion_tests {
         // integers and same-format data pass through the general conversion
         let i = AudioData::S16(vec![vec![1, -2, 3]]);
         assert_eq!(i.convert_swr(SampleFormat::S16, false), i);
+    }
+
+    /// The conversions to integers against their definition (rounding to the nearest
+    /// integer, ties to even, then clipping; NaN is 0), whatever instructions compute
+    /// them: lengths that reach the vector code and its remainder, ties, the limits.
+    #[test]
+    fn swr_rounding_is_the_definition() {
+        let mut x: Vec<f32> = vec![0.0, -0.0, 1.0, -1.0, 0.999_999_94, -0.999_999_94, 1.5, -1.5, 3.0e9, -3.0e9, 1e-9];
+        x.extend([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN, f32::MIN_POSITIVE]);
+        x.extend((-40..40).map(|i| (i as f32 + 0.5) / 32768.0));
+        x.extend((-40..40).map(|i| (i as f32 * 2.0 + 1.0) / 4294967296.0));
+        x.extend((0..3).map(|i| 0.999_969_5 + i as f32 * 1e-6));
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        x.extend((0..997).map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / 8388608.0 - 1.0) * 1.2
+        }));
+        for n in [x.len(), x.len() - 1, x.len() - 5, 9, 3, 1, 0] {
+            let f = &x[..n];
+            let d: Vec<f64> = f.iter().map(|v| *v as f64 * 1.000_000_1).collect();
+            let s32 =
+                |v: f64| if v.is_nan() { 0 } else { v.round_ties_even().clamp(-2147483648.0, 2147483647.0) as i32 };
+            let s16 = |v: f64| s32(v).clamp(-32768, 32767) as i16;
+            match AudioData::F32(vec![f.to_vec()]).convert_swr(SampleFormat::S32, false) {
+                AudioData::S32(p) => {
+                    let want: Vec<i32> = f.iter().map(|v| s32((v * 2147483648.0f32) as f64)).collect();
+                    assert_eq!(p[0], want, "f32 to s32, {n} samples");
+                }
+                _ => panic!(),
+            }
+            match AudioData::F64(vec![d.clone()]).convert_swr(SampleFormat::S32, false) {
+                AudioData::S32(p) => assert_eq!(p[0], d.iter().map(|v| s32(v * 2147483648.0)).collect::<Vec<_>>()),
+                _ => panic!(),
+            }
+            match AudioData::F64(vec![d.clone()]).convert_swr(SampleFormat::S16, false) {
+                AudioData::S16(p) => assert_eq!(p[0], d.iter().map(|v| s16(v * 32768.0)).collect::<Vec<_>>()),
+                _ => panic!(),
+            }
+            // AArch64 follows ffmpeg's NEON code for 16 bits (see the next test)
+            if !cfg!(target_arch = "aarch64") {
+                match AudioData::F32(vec![f.to_vec()]).convert_swr(SampleFormat::S16, false) {
+                    AudioData::S16(p) => {
+                        let want: Vec<i16> = f.iter().map(|v| s16((v * 32768.0f32) as f64)).collect();
+                        assert_eq!(p[0], want, "f32 to s16, {n} samples");
+                    }
+                    _ => panic!(),
+                }
+            }
+        }
     }
 
     /// Blocks of 16 samples and more: on AArch64 ffmpeg's NEON code converts all but

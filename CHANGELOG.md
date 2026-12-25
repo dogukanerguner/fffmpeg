@@ -8,6 +8,8 @@
   Linux AArch64 and macOS arm64, checked in CI. `aresample` gained `ac`, `clev`, `slev`,
   `lfe_mix_level`. Downmix to float output is no longer normalised (as in ffmpeg). A copy-only
   channel matrix keeps 32-bit integers exact (ffmpeg 9.1 behaviour; differs from 8.x).
+- Resampler, mixer and float → integer conversion: explicit SSE2 / AVX / FMA kernels on x86-64 and
+  NEON kernels for double precision and any tap count on AArch64; output unchanged.
 - Fixed: the output `-ss` / `-t` window is counted in samples; `-t` with `-ar` could come out one
   sample short depending on frame boundaries.
 - H.264 decoder: damaged streams now decode identically on every run and thread count (macroblocks
