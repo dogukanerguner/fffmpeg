@@ -116,15 +116,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ffmpeg binutils nasm pkg-config
           sudo apt-get install -y linux-tools-common linux-tools-generic || echo "perf is not available"
-          # Debug symbols of ffmpeg's libraries, so that its profile has function names.
-          codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
-          printf 'deb http://ddebs.ubuntu.com %s main restricted universe multiverse\ndeb http://ddebs.ubuntu.com %s-updates main restricted universe multiverse\n' \
-            "$codename" "$codename" | sudo tee /etc/apt/sources.list.d/ddebs.list
-          sudo apt-get install -y ubuntu-dbgsym-keyring || true
-          sudo apt-get update || true
-          for lib in $(dpkg-query -W -f '${Package}\n' 'libavcodec[0-9]*' 'libavutil[0-9]*' 'libavformat[0-9]*' 2>/dev/null); do
-            sudo apt-get install -y "$lib-dbgsym" || echo "no debug symbols for $lib"
-          done
       - name: Probe
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}

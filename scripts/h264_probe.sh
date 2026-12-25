@@ -37,7 +37,6 @@ build() { # build DIR RUSTFLAGS [SOURCE_DIR]
 root=$(pwd)
 build target/probe ""
 build target/probe-nopf "--cfg h264_no_prefetch"
-build target/probe-exact "--cfg h264_exact_cache_loads"
 # The decoder of the main branch, for comparison in the same run.
 main=""
 if git fetch -q --depth 1 origin main 2>/dev/null && git worktree add -q -f target/main-src FETCH_HEAD 2>/dev/null; then
@@ -82,7 +81,6 @@ for pass in 1 2 3; do
     [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream
     best_of "native ($pass)" "$bin" "$clip" --stream
     best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream
-    best_of "native, exact-width cache loads ($pass)" target/probe-exact/release/examples/decode_bench "$clip" --stream
     best_of "fffmpeg command, -threads 1 ($pass)" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
 done
 for tier in ssse3 sse2 scalar; do
@@ -157,20 +155,6 @@ if [ -n "$perf" ]; then
     sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null 2>&1 || true
     profile decoder "decoder, one thread" "$bin" "$clip" --stream
     profile cli "fffmpeg command, -threads 1" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
-    # ffmpeg by function, for comparison (needs the debug symbols of its libraries).
-    if "$perf" record -e cpu-clock -F 2500 -o "$out/perf.data" ffmpeg -v error -hwaccel none -threads 1 -i "$clip" -an -f null - \
-        >/dev/null 2>"$out/perf-ffmpeg.log"; then
-        "$perf" report -i "$out/perf.data" --stdio --sort dso,symbol 2>/dev/null | grep -v '^$' | cut -c1-160 | head -n 110 >"$out/profile-ffmpeg-symbols.txt"
-        {
-            echo
-            echo "### Profile: ffmpeg, -threads 1 (cpu-clock samples)"
-            echo
-            echo '```'
-            head -n 80 "$out/profile-ffmpeg-symbols.txt"
-            echo '```'
-        } >>"$rep"
-    fi
-    rm -f "$out/perf.data"
 else
     echo >>"$rep"
     echo "perf is not installed: no profile." >>"$rep"
