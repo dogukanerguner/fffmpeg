@@ -200,6 +200,57 @@ selected with `-c:v h264_videotoolbox`.
   carry a small ancillary chunk (`ffBD`) that lets FFFmpeg decode them in parallel too;
   every other PNG reader ignores it.
 
+## Install
+
+**macOS and Linux**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh
+```
+
+**Windows** (PowerShell)
+
+```powershell
+irm https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.ps1 | iex
+```
+
+The installer downloads the prebuilt `fffmpeg` and `fffprobe` of the latest
+[release](https://github.com/dogukanerguner/fffmpeg/releases), verifies the SHA-256 checksum and
+copies the two binaries to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\fffmpeg\bin`). It does
+not use `sudo` or administrator rights and does not edit your `PATH`; if the directory is not on it,
+the installer prints the line to add. Set `FFFMPEG_VERSION=v0.1.0` to install a specific release and
+`FFFMPEG_INSTALL_DIR=/some/dir` to choose the directory. You can also download the archive for your
+platform from the release page and check it against `SHA256SUMS` yourself.
+
+| Platform | Requirements | Not in the prebuilt binary (needs a source build) |
+|---|---|---|
+| macOS, Apple Silicon | macOS 11 or newer (run on 15 and 26 only) | SVT-AV1, libx264 |
+| macOS, Intel | macOS 11 or newer (hardware encode not verified) | SVT-AV1, libx264 |
+| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server only) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+
+The binaries depend on nothing but the operating system (on Linux only glibc, on macOS only system
+frameworks). Two encoders are left out of them on every platform:
+
+* **SVT-AV1** (`libsvtav1`): it is linked from a shared library that a clean machine does not have.
+  The prebuilt binaries encode AV1 with rav1e, which is much slower.
+* **x264** (`libx264`): libx264 is GPL and the prebuilt binaries are MIT / Apache-2.0. They encode
+  H.264 with OpenH264, and with VideoToolbox on macOS. **If you need libx264 output (for example
+  byte-identical streams to ffmpeg's), build from source** on a machine that has x264 installed.
+
+Alpine / musl and other CPU architectures have no prebuilt binary; build from source there.
+
+**From source**
+
+```sh
+cargo install --git https://github.com/dogukanerguner/fffmpeg fffmpeg
+```
+
+This needs a Rust toolchain and a C/C++ compiler, and installs `fffmpeg` and `fffprobe` to
+`~/.cargo/bin`. A source build picks up SVT-AV1 4.x and x264 when they are installed
+(`brew install svt-av1 x264`, or your distribution's development packages).
+
 ## Building
 
 ```sh

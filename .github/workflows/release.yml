@@ -259,7 +259,7 @@ jobs:
           [ "$RUNNER_OS" = Windows ] && exe=.exe
           mkdir -p "stage/$NAME" dist
           cp "target/$TARGET/release/fffmpeg$exe" "target/$TARGET/release/fffprobe$exe" "stage/$NAME/"
-          cp LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "stage/$NAME/"
+          cp LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.md README.md CHANGELOG.md "stage/$NAME/"
           ls -l "stage/$NAME"
           if [ "$RUNNER_OS" = Windows ]; then
             asset="$NAME.zip"
