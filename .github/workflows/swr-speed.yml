@@ -47,6 +47,8 @@ jobs:
           cargo build --release -p fffmpeg
           cp target/release/fffmpeg "$HOME/fffmpeg-main"
           git checkout -q -
+      - name: Kernels
+        run: cargo test --release -p fffmpeg-afilters --lib tmp_bench -- --ignored --nocapture 2>&1 | grep -E "tmpbench|error" || true
       - name: Timings
         run: python3 scripts/swr_speed.py "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
       - name: Comparisons with ffmpeg
@@ -85,6 +87,7 @@ jobs:
           prof -i /tmp/f6.wav -ar 16000
           prof -i /tmp/f6.wav -ar 44100
           prof -i /tmp/f6.wav -ac 2
-          prof -i /tmp/s6.wav -ar 44100
           prof -i /tmp/s6.wav -ar 44099
+          prof -i /tmp/s6.wav -ac 2
+          prof -i /tmp/f6.wav
           prof -i /tmp/a6.ac3 -ac 2 -ar 16000

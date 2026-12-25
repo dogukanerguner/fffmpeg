@@ -457,21 +457,18 @@ mod x86 {
                 let full = taps / $w * $w;
                 let rem = taps - full;
                 let scale = 1.0 / k.src_incr as $t;
-                for q in out.chunks_mut(GROUP) {
-                    let n = q.len();
+                let mut groups = out.chunks_exact_mut(GROUP);
+                for q in &mut groups {
                     // the windows and filters of the group, bounds checked here
                     let mut x = [src.as_ptr(); GROUP];
                     let mut f = [k.bank.as_ptr(); GROUP];
                     let mut w = [0.0; GROUP];
-                    for j in 0..n {
+                    for j in 0..GROUP {
                         let row = pos.index as usize * alloc;
                         x[j] = src[pos.sample..pos.sample + taps].as_ptr();
                         f[j] = k.bank[row..row + if blend { alloc + taps } else { taps }].as_ptr();
                         w[j] = pos.frac as $t * scale;
                         k.advance(&mut pos);
-                    }
-                    for j in n..GROUP {
-                        (x[j], f[j]) = (x[0], f[0]);
                     }
                     // SAFETY: every `x[j]` points to `taps` samples and every `f[j]` to
                     // `taps` coefficients (and to `taps` more at `alloc` when blending);
@@ -497,9 +494,12 @@ mod x86 {
                                     b[j] = $madd(s, $part(f[j].add(alloc + full), rem), b[j]);
                                 }
                             }
-                            for j in 0..n {
-                                q[j] = $blend(a[j], b[j], w[j]);
+                            // all of the group, so that the accumulators stay in registers
+                            let mut r = [0.0; GROUP];
+                            for j in 0..GROUP {
+                                r[j] = $blend(a[j], b[j], w[j]);
                             }
+                            q.copy_from_slice(&r);
                         } else {
                             let mut a = [$zero(); GROUP];
                             let mut i = 0;
@@ -514,13 +514,16 @@ mod x86 {
                                     a[j] = $madd($part(x[j].add(full), rem), $part(f[j].add(full), rem), a[j]);
                                 }
                             }
-                            for j in 0..n {
-                                q[j] = $finish(a[j]);
+                            let mut r = [0.0; GROUP];
+                            for j in 0..GROUP {
+                                r[j] = $finish(a[j]);
                             }
+                            q.copy_from_slice(&r);
                         }
                     }
                 }
-                pos
+                // the last outputs, fewer than a group, by the definition
+                super::run_portable(&super::KernelRef::<$t>(k), src, groups.into_remainder(), pos, blend)
             }
         };
     }
@@ -961,9 +964,9 @@ impl FastRun for f64 {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            match k.0.order {
-                SumOrder::Neon if !blend => neon::run_f64(k.0, src, out, pos, true),
-                SumOrder::NeonUnfused if !blend => neon::run_f64(k.0, src, out, pos, false),
+            match (k.0.order, blend) {
+                (SumOrder::Neon, false) => neon::run_f64::<true>(k.0, src, out, pos),
+                (SumOrder::NeonUnfused, false) => neon::run_f64::<false>(k.0, src, out, pos),
                 _ => run_portable(k, src, out, pos, blend),
             }
         }
@@ -983,13 +986,11 @@ impl FastRun for f32 {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            // the kernel alone when the taps are a multiple of eight; else the order
-            // decides how the rest is added
-            let neon = k.0.order == SumOrder::Neon || (k.0.order == SumOrder::NeonUnfused && k.0.taps % 8 == 0);
-            if !blend && neon && k.0.taps >= 8 {
-                return neon::run_f32(k.0, src, out, pos);
+            match (k.0.order, blend) {
+                (SumOrder::Neon, false) => neon::run_f32::<true>(k.0, src, out, pos),
+                (SumOrder::NeonUnfused, false) => neon::run_f32::<false>(k.0, src, out, pos),
+                _ => run_portable(k, src, out, pos, blend),
             }
-            run_portable(k, src, out, pos, blend)
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
@@ -1014,10 +1015,11 @@ mod neon {
         unsafe { vpadds_f32(vget_low_f32(vpaddq_f32(a, a))) }
     }
 
-    pub(super) fn run_f32(k: &Kernel<f32>, src: &[f32], out: &mut [f32], mut pos: Pos) -> Pos {
+    /// `FUSED` says how the C code after the kernel adds the taps the kernel leaves.
+    pub(super) fn run_f32<const FUSED: bool>(k: &Kernel<f32>, src: &[f32], out: &mut [f32], mut pos: Pos) -> Pos {
         let (taps, alloc) = (k.taps, k.alloc);
-        let vec = taps & !7;
-        debug_assert!(vec >= 8);
+        // as `neon_dot_f32`: by eight, or one vector of four for short filters
+        let vec = if taps >= 8 { taps & !7 } else { taps & !3 };
         let mut quads = out.chunks_exact_mut(4);
         for q in &mut quads {
             let mut x: [&[f32]; 4] = [&[]; 4];
@@ -1038,67 +1040,64 @@ mod neon {
                     }
                     i += 4;
                 }
+                let mut r = [0.0f32; 4];
                 for j in 0..4 {
                     let mut v = reduce(acc[j]);
-                    for (s, f) in x[j][vec..].iter().zip(&c[j][vec..]) {
-                        v = s.mul_add(*f, v);
+                    for i in vec..taps {
+                        let (s, f) = (*x[j].get_unchecked(i), *c[j].get_unchecked(i));
+                        v = if FUSED { s.mul_add(f, v) } else { v + s * f };
                     }
-                    q[j] = v;
+                    r[j] = v;
                 }
+                q.copy_from_slice(&r);
             }
         }
-        for o in quads.into_remainder() {
-            let row = pos.index as usize * alloc;
-            *o = super::neon_dot_f32(&src[pos.sample..pos.sample + taps], &k.bank[row..row + taps], true);
-            k.advance(&mut pos);
-        }
-        pos
+        // the last outputs, fewer than four
+        super::run_portable(&super::KernelRef::<f32>(k), src, quads.into_remainder(), pos, false)
     }
 
     /// [`SumOrder::Neon`] / [`SumOrder::NeonUnfused`](super::SumOrder::NeonUnfused) for
     /// `f64` with one filter: the accumulators of the even and of the odd taps are the
     /// two lanes of a vector (see [`neon_dot_f64`](super::neon_dot_f64)).
-    pub(super) fn run_f64(k: &Kernel<f64>, src: &[f64], out: &mut [f64], mut pos: Pos, fused: bool) -> Pos {
+    pub(super) fn run_f64<const FUSED: bool>(k: &Kernel<f64>, src: &[f64], out: &mut [f64], mut pos: Pos) -> Pos {
         let (taps, alloc) = (k.taps, k.alloc);
         let pairs = taps & !1;
-        // One output is one long chain of dependent operations: four at a time keep
-        // four chains in flight, each with its own accumulator and its own order.
-        let step = |q: &mut [f64], pos: &mut Pos| {
+        // four at a time, as `run_f32`
+        let mut quads = out.chunks_exact_mut(4);
+        for q in &mut quads {
             let mut x: [&[f64]; 4] = [&[]; 4];
             let mut c: [&[f64]; 4] = [&[]; 4];
-            let n = q.len();
-            for j in 0..n {
+            for j in 0..4 {
                 let row = pos.index as usize * alloc;
                 x[j] = &src[pos.sample..pos.sample + taps];
                 c[j] = &k.bank[row..row + taps];
-                k.advance(pos);
+                k.advance(&mut pos);
             }
-            // SAFETY: NEON is part of the AArch64 baseline; the first `n` slices of
-            // both arrays hold `taps` values and `i + 2 <= pairs <= taps`.
+            // SAFETY: NEON is part of the AArch64 baseline; every slice holds `taps`
+            // values and `i + 2 <= pairs <= taps`.
             unsafe {
                 let mut acc = [vdupq_n_f64(0.0); 4];
                 let mut i = 0;
                 while i < pairs {
-                    for j in 0..n {
+                    for j in 0..4 {
                         let (s, f) = (vld1q_f64(x[j].as_ptr().add(i)), vld1q_f64(c[j].as_ptr().add(i)));
-                        acc[j] = if fused { vfmaq_f64(acc[j], s, f) } else { vaddq_f64(acc[j], vmulq_f64(s, f)) };
+                        acc[j] = if FUSED { vfmaq_f64(acc[j], s, f) } else { vaddq_f64(acc[j], vmulq_f64(s, f)) };
                     }
                     i += 2;
                 }
-                for j in 0..n {
+                let mut r = [0.0f64; 4];
+                for j in 0..4 {
                     let (mut v, v2) = (vgetq_lane_f64::<0>(acc[j]), vgetq_lane_f64::<1>(acc[j]));
                     if pairs < taps {
-                        let (s, f) = (x[j][pairs], c[j][pairs]);
-                        v = if fused { s.mul_add(f, v) } else { v + s * f };
+                        let (s, f) = (*x[j].get_unchecked(pairs), *c[j].get_unchecked(pairs));
+                        v = if FUSED { s.mul_add(f, v) } else { v + s * f };
                     }
-                    q[j] = v + v2;
+                    r[j] = v + v2;
                 }
+                q.copy_from_slice(&r);
             }
-        };
-        for q in out.chunks_mut(4) {
-            step(q, &mut pos);
         }
-        pos
+        super::run_portable(&super::KernelRef::<f64>(k), src, quads.into_remainder(), pos, false)
     }
 }
 
@@ -1617,5 +1616,56 @@ mod tests {
         }
         assert_eq!(gcd(48000, 44100), 300);
         assert_eq!(gcd(0, 7), 7);
+    }
+}
+
+#[cfg(test)]
+mod tmpbench {
+    use super::*;
+    fn best(mut f: impl FnMut()) -> f64 {
+        let mut b = f64::MAX;
+        for _ in 0..15 {
+            let t = std::time::Instant::now();
+            f();
+            b = b.min(t.elapsed().as_secs_f64());
+        }
+        b
+    }
+    fn one<T: SwrSample>(name: &str, x: &[T]) {
+        for (a, b) in [(48000, 44100), (48000, 16000), (44100, 48000), (44100, 44099)] {
+            let order = SumOrder::host();
+            let r = SwrResampler::<T>::with_order(a, b, 1, &SwrConfig::default(), order).unwrap();
+            let k = &r.k;
+            let kr = KernelRef::<T>(k);
+            let m = 1000usize;
+            let mut out = vec![T::default(); m];
+            let pos = Pos { sample: 3, index: 0, frac: 0 };
+            for blend in [false, true] {
+                let new = best(|| {
+                    for _ in 0..50 {
+                        T::run(&kr, x, &mut out, pos, blend);
+                    }
+                }) * 1e9
+                    / (50 * m) as f64;
+                let port = best(|| {
+                    for _ in 0..50 {
+                        run_portable(&kr, x, &mut out, pos, blend);
+                    }
+                }) * 1e9
+                    / (50 * m) as f64;
+                println!(
+                    "tmpbench {name} {a}->{b} taps {} {order:?} blend {blend}: new {new:.2} portable {port:.2} ns/out",
+                    k.taps
+                );
+            }
+        }
+    }
+    #[test]
+    #[ignore]
+    fn tmp_bench() {
+        let x: Vec<f32> = (0..1024 * 64).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
+        one::<f32>("f32", &x);
+        one::<f64>("f64", &x.iter().map(|v| *v as f64).collect::<Vec<_>>());
+        one::<i16>("i16", &x.iter().map(|v| (*v * 30000.0) as i16).collect::<Vec<_>>());
     }
 }
