@@ -15,7 +15,8 @@
 # The result needs only glibc itself (libc, libm, libpthread, libdl) and libgcc_s:
 #   * libstdc++ (OpenH264 is C++) is linked statically,
 #   * SVT-AV1 is left out: the bridge links the system's shared library, which a clean
-#     system does not have.
+#     system does not have,
+#   * libx264 is left out: it is GPL.
 set -euo pipefail
 
 TARGET=${1:?usage: build-in-container.sh <target triple>}
@@ -43,6 +44,8 @@ getconf GNU_LIBC_VERSION
 
 # Never link the build machine's SVT-AV1.
 export FFFMPEG_NO_SVTAV1=1
+# Never link libx264 (GPL) into the MIT / Apache-2.0 release binaries.
+export FFFMPEG_NO_X264=1
 # OpenH264 is C++. An empty CXXSTDLIB stops the `cc` crate from asking for the shared
 # libstdc++.so.6; the static libstdc++.a of the container's compiler is linked instead,
 # at the end of the link line. (RUSTFLAGS reaches only the target's crates because
@@ -50,4 +53,7 @@ export FFFMPEG_NO_SVTAV1=1
 export CXXSTDLIB=""
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-l:libstdc++.a"
 
-cargo build --release --locked -p fffmpeg --target "$TARGET" "${FEATURES[@]}"
+# CARGO_LOCKED: "--locked" for a release; the workflow empties it for a dry run of a
+# tree whose Cargo.lock is stale.
+# shellcheck disable=SC2086
+cargo build --release ${CARGO_LOCKED---locked} -p fffmpeg --target "$TARGET" "${FEATURES[@]}"
