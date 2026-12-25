@@ -335,12 +335,27 @@ struct Kernel<C> {
     phases: i64,
     src_incr: i64,
     dst_incr: i64,
-    /// `dst_incr / src_incr` phases per output sample, as whole input samples and the
-    /// phases left.
-    step_samples: usize,
-    step_index: i64,
     dst_incr_mod: i64,
+    /// What one to four output samples add to a position.
+    steps: [Step; 4],
     order: SumOrder,
+}
+
+/// The distance of a number of output samples: `n * dst_incr / src_incr` phases as
+/// whole input samples, the phases left, and the remainder of the division.
+#[derive(Clone, Copy, Debug, Default)]
+struct Step {
+    samples: usize,
+    index: i64,
+    frac: i64,
+}
+
+impl Step {
+    fn of(n: i64, dst_incr: i64, src_incr: i64, phases: i64) -> Step {
+        let d = n as i128 * dst_incr as i128;
+        let (div, frac) = (d / src_incr as i128, (d % src_incr as i128) as i64);
+        Step { samples: (div / phases as i128) as usize, index: (div % phases as i128) as i64, frac }
+    }
 }
 
 /// Where the next output sample is taken from.
@@ -356,18 +371,31 @@ pub struct Pos {
 }
 
 impl<C> Kernel<C> {
-    /// To the next output sample. `p.index` is below `phases` before and after. No
-    /// branches: which outputs carry is a pattern as long as the ratio's terms.
+    /// To the next output sample. `p.index` is below `phases` before and after.
     #[inline(always)]
     fn advance(&self, p: &mut Pos) {
-        debug_assert!(p.index < self.phases);
-        p.frac += self.dst_incr_mod;
-        let carry = (p.frac >= self.src_incr) as i64;
-        p.frac -= self.src_incr & -carry;
-        p.index += self.step_index + carry;
-        let wrap = (p.index >= self.phases) as i64;
-        p.index -= self.phases & -wrap;
-        p.sample += self.step_samples + wrap as usize;
+        *p = self.ahead(*p, 1);
+    }
+
+    /// The position `n` (1 to 4) output samples after `p`, in one step. Kernels that
+    /// compute several outputs side by side take their positions from the first one:
+    /// stepping from each to the next would be a chain of operations that waits for
+    /// itself. Without branches: which outputs carry is a pattern as long as the
+    /// terms of the ratio.
+    #[inline(always)]
+    fn ahead(&self, p: Pos, n: usize) -> Pos {
+        debug_assert!(p.index < self.phases && p.frac < self.src_incr);
+        let step = &self.steps[n - 1];
+        // both remainders were below their moduli: one subtraction brings them back
+        let frac = p.frac + step.frac;
+        let carry = frac >= self.src_incr;
+        let index = p.index + step.index + carry as i64;
+        let wrap = index >= self.phases;
+        Pos {
+            sample: p.sample + step.samples + wrap as usize,
+            index: if wrap { index - self.phases } else { index },
+            frac: if carry { frac - self.src_incr } else { frac },
+        }
     }
 }
 
@@ -462,9 +490,10 @@ mod x86 {
                     for q in &mut groups {
                         let (mut at, mut row, mut w) = ([0usize; GROUP], [0usize; GROUP], [0.0; GROUP]);
                         for j in 0..GROUP {
-                            (at[j], row[j], w[j]) = (p.sample, p.index as usize * alloc, p.frac as $t * scale);
-                            k.advance(&mut p);
+                            let pj = if j == 0 { p } else { k.ahead(p, j) };
+                            (at[j], row[j], w[j]) = (pj.sample, pj.index as usize * alloc, pj.frac as $t * scale);
                         }
+                        p = k.ahead(p, GROUP);
                         // the windows start in order: the last one bounds them all
                         assert!(at[GROUP - 1] <= last);
                         // SAFETY: by the assertions every window has `taps` samples at
@@ -503,9 +532,10 @@ mod x86 {
                     for q in &mut groups {
                         let (mut at, mut row) = ([0usize; GROUP], [0usize; GROUP]);
                         for j in 0..GROUP {
-                            (at[j], row[j]) = (p.sample, p.index as usize * alloc);
-                            k.advance(&mut p);
+                            let pj = if j == 0 { p } else { k.ahead(p, j) };
+                            (at[j], row[j]) = (pj.sample, pj.index as usize * alloc);
                         }
+                        p = k.ahead(p, GROUP);
                         assert!(at[GROUP - 1] <= last);
                         // SAFETY: as above, with one filter.
                         unsafe {
@@ -1042,11 +1072,13 @@ mod neon {
             let mut x: [&[f32]; 4] = [&[]; 4];
             let mut c: [&[f32]; 4] = [&[]; 4];
             for j in 0..4 {
-                let row = pos.index as usize * alloc;
-                x[j] = &src[pos.sample..pos.sample + taps];
+                // each from the first: stepping one to the next is a chain
+                let p = if j == 0 { pos } else { k.ahead(pos, j) };
+                let row = p.index as usize * alloc;
+                x[j] = &src[p.sample..p.sample + taps];
                 c[j] = &k.bank[row..row + taps];
-                k.advance(&mut pos);
             }
+            pos = k.ahead(pos, 4);
             // SAFETY: every slice holds `taps >= vec` floats and `i + 4 <= vec`.
             unsafe {
                 let mut acc = [vdupq_n_f32(0.0); 4];
@@ -1085,11 +1117,13 @@ mod neon {
             let mut x: [&[f64]; 4] = [&[]; 4];
             let mut c: [&[f64]; 4] = [&[]; 4];
             for j in 0..4 {
-                let row = pos.index as usize * alloc;
-                x[j] = &src[pos.sample..pos.sample + taps];
+                // each from the first: stepping one to the next is a chain
+                let p = if j == 0 { pos } else { k.ahead(pos, j) };
+                let row = p.index as usize * alloc;
+                x[j] = &src[p.sample..p.sample + taps];
                 c[j] = &k.bank[row..row + taps];
-                k.advance(&mut pos);
             }
+            pos = k.ahead(pos, 4);
             // SAFETY: NEON is part of the AArch64 baseline; every slice holds `taps`
             // values and `i + 2 <= pairs <= taps`.
             unsafe {
@@ -1216,9 +1250,8 @@ impl<T: SwrSample> SwrResampler<T> {
                 phases,
                 src_incr,
                 dst_incr,
-                step_samples: (dst_incr / src_incr / phases) as usize,
-                step_index: dst_incr / src_incr % phases,
                 dst_incr_mod: dst_incr % src_incr,
+                steps: [1, 2, 3, 4].map(|n| Step::of(n, dst_incr, src_incr, phases)),
                 order,
             },
             blend_allowed: cfg.linear_interp,
@@ -1558,6 +1591,47 @@ mod tests {
                 chunked(&f, a, b, &c, "f32");
                 chunked(&d, a, b, &c, "f64");
                 chunked(&i, a, b, &c, "i16");
+            }
+        }
+    }
+
+    /// Positions several output samples ahead against the definition: `phases` taken
+    /// from `index` while it is not below it, after adding `dst_incr` in units of
+    /// `1 / src_incr` phases.
+    #[test]
+    fn steps_are_repeated_single_steps() {
+        for (a, b) in [(44100, 48000), (48000, 44100), (48000, 16000), (8000, 96000), (44100, 44099), (96000, 7350)] {
+            for c in [SwrConfig::default(), SwrConfig { exact_rational: false, ..SwrConfig::default() }] {
+                let r = SwrResampler::<f32>::new(a, b, 1, &c).unwrap();
+                let k = &r.k;
+                let (mut sample, mut index, mut frac) = (0usize, 0i64, 0i64);
+                let mut p = Pos { sample, index, frac };
+                for n in 0..5000 {
+                    let mut next = (sample, index, frac);
+                    for j in 1..=4 {
+                        // `j` single steps of the definition
+                        let (mut s, mut i, mut f) = (sample, index, frac);
+                        for _ in 0..j {
+                            f += k.dst_incr % k.src_incr;
+                            i += k.dst_incr / k.src_incr;
+                            if f >= k.src_incr {
+                                f -= k.src_incr;
+                                i += 1;
+                            }
+                            while i >= k.phases {
+                                s += 1;
+                                i -= k.phases;
+                            }
+                        }
+                        assert_eq!(k.ahead(p, j), Pos { sample: s, index: i, frac: f }, "{a}->{b} output {n} + {j}");
+                        if j == 1 {
+                            next = (s, i, f);
+                        }
+                    }
+                    (sample, index, frac) = next;
+                    k.advance(&mut p);
+                    assert_eq!(p, Pos { sample, index, frac });
+                }
             }
         }
     }
