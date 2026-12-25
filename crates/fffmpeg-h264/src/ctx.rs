@@ -386,7 +386,7 @@ pub struct Ctx {
     /// Bit position of the RBSP stop bit.
     pub stop_bit: usize,
     pub cabac: Cabac,
-    pub cabac_state: [u8; NUM_CTX],
+    pub cabac_state: [crate::cabac::State; NUM_CTX],
     /// Start and length of the data the CABAC engine was last initialised on.
     pub cabac_base: *const u8,
     pub cabac_len: usize,

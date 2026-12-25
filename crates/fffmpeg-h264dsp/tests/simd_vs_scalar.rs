@@ -1,10 +1,35 @@
-//! Randomised comparison of the NEON kernels against the scalar reference,
-//! including guard-page checks of the documented read margins and checks
-//! that nothing outside the destination block is written.
-#![cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+//! Randomised comparison of the SIMD kernels (NEON on aarch64; on x86-64 every
+//! tier the running CPU supports) against the scalar reference, including
+//! guard-page checks of the documented read margins and checks that nothing
+//! outside the destination block is written.
+#![cfg(all(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    any(target_os = "macos", target_os = "linux", target_os = "windows")
+))]
 #![allow(clippy::needless_range_loop, clippy::type_complexity)]
 
 use fffmpeg_h264dsp::{scalar, Dsp};
+
+/// The kernel tables under test, with a name for messages.
+fn simd_tables() -> Vec<(String, Dsp)> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        vec![("neon".to_string(), Dsp::neon())]
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use fffmpeg_core::cpu::{self, Tier};
+        // SSE4.1 uses the SSSE3 table.
+        let tiers: Vec<Tier> = cpu::available().filter(|t| !matches!(t, Tier::Scalar | Tier::Sse41)).collect();
+        assert!(tiers.contains(&Tier::Sse2));
+        for t in [Tier::Ssse3, Tier::Avx2] {
+            if !tiers.contains(&t) {
+                println!("this CPU has no {}: its kernels are not tested", t.name());
+            }
+        }
+        tiers.into_iter().map(|t| (t.name().to_string(), Dsp::x86(t))).collect()
+    }
+}
 
 // --- deterministic RNG -----------------------------------------------------
 
@@ -52,20 +77,71 @@ impl Rng {
 // --- guard pages -----------------------------------------------------------
 
 mod guard {
-    use std::ffi::c_void;
-    extern "C" {
-        fn mmap(a: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
-        fn mprotect(a: *mut c_void, len: usize, prot: i32) -> i32;
-        fn munmap(a: *mut c_void, len: usize) -> i32;
-        fn getpagesize() -> i32;
+    #[cfg(unix)]
+    mod sys {
+        use std::ffi::c_void;
+        extern "C" {
+            fn mmap(a: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+            fn mprotect(a: *mut c_void, len: usize, prot: i32) -> i32;
+            fn munmap(a: *mut c_void, len: usize) -> i32;
+            fn getpagesize() -> i32;
+        }
+        const PROT_NONE: i32 = 0;
+        const PROT_RW: i32 = 3;
+        const MAP_PRIVATE: i32 = 2;
+        #[cfg(target_os = "macos")]
+        const MAP_ANON: i32 = 0x1000;
+        #[cfg(target_os = "linux")]
+        const MAP_ANON: i32 = 0x20;
+
+        pub unsafe fn page_size() -> usize {
+            getpagesize() as usize
+        }
+        /// Maps `len` bytes read/write.
+        pub unsafe fn map(len: usize) -> *mut u8 {
+            let map = mmap(std::ptr::null_mut(), len, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) as *mut u8;
+            assert!(!map.is_null() && map as isize != -1, "mmap failed");
+            map
+        }
+        /// Makes `len` bytes at `p` inaccessible.
+        pub unsafe fn protect(p: *mut u8, len: usize) {
+            assert_eq!(mprotect(p as *mut c_void, len, PROT_NONE), 0);
+        }
+        pub unsafe fn unmap(p: *mut u8, len: usize) {
+            munmap(p as *mut c_void, len);
+        }
     }
-    const PROT_NONE: i32 = 0;
-    const PROT_RW: i32 = 3;
-    const MAP_PRIVATE: i32 = 2;
-    #[cfg(target_os = "macos")]
-    const MAP_ANON: i32 = 0x1000;
-    #[cfg(target_os = "linux")]
-    const MAP_ANON: i32 = 0x20;
+
+    #[cfg(windows)]
+    mod sys {
+        use std::ffi::c_void;
+        extern "system" {
+            fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
+            fn VirtualProtect(addr: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
+            fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
+        }
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_READWRITE: u32 = 0x04;
+
+        pub unsafe fn page_size() -> usize {
+            4096
+        }
+        pub unsafe fn map(len: usize) -> *mut u8 {
+            let map = VirtualAlloc(std::ptr::null_mut(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!map.is_null(), "VirtualAlloc failed");
+            map
+        }
+        pub unsafe fn protect(p: *mut u8, len: usize) {
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(p as *mut c_void, len, PAGE_NOACCESS, &mut old), 0);
+        }
+        pub unsafe fn unmap(p: *mut u8, _len: usize) {
+            VirtualFree(p as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
 
     /// A read/write region with an inaccessible page directly before `start`
     /// and directly after `end`.
@@ -79,13 +155,12 @@ mod guard {
     impl Guarded {
         pub fn new(min_len: usize) -> Self {
             unsafe {
-                let ps = getpagesize() as usize;
+                let ps = sys::page_size();
                 let pages = min_len.div_ceil(ps);
                 let total = (pages + 2) * ps;
-                let map = mmap(std::ptr::null_mut(), total, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0) as *mut u8;
-                assert!(!map.is_null() && map as isize != -1, "mmap failed");
-                assert_eq!(mprotect(map as *mut c_void, ps, PROT_NONE), 0);
-                assert_eq!(mprotect(map.add((pages + 1) * ps) as *mut c_void, ps, PROT_NONE), 0);
+                let map = sys::map(total);
+                sys::protect(map, ps);
+                sys::protect(map.add((pages + 1) * ps), ps);
                 Guarded { map, total, start: map.add(ps), end: map.add((pages + 1) * ps) }
             }
         }
@@ -104,7 +179,7 @@ mod guard {
     impl Drop for Guarded {
         fn drop(&mut self) {
             unsafe {
-                munmap(self.map as *mut c_void, self.total);
+                sys::unmap(self.map, self.total);
             }
         }
     }
@@ -137,8 +212,14 @@ fn assert_outside_untouched(init: &[u8], got: &[u8], off: usize, w: usize, h: us
 
 #[test]
 fn qpel_all_positions() {
+    for (tier, n) in simd_tables() {
+        println!("qpel_all_positions: {tier}");
+        qpel_all_positions_tier(n);
+    }
+}
+
+fn qpel_all_positions_tier(n: Dsp) {
     let s = Dsp::scalar();
-    let n = Dsp::neon();
     let g = Guarded::new(64 * STRIDE);
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
     let mut tables: Vec<(String, _, _, usize, usize)> = Vec::new();
@@ -180,8 +261,14 @@ fn qpel_all_positions() {
 
 #[test]
 fn chroma_all_fractions() {
+    for (tier, n) in simd_tables() {
+        println!("chroma_all_fractions: {tier}");
+        chroma_all_fractions_tier(n);
+    }
+}
+
+fn chroma_all_fractions_tier(n: Dsp) {
     let s = Dsp::scalar();
-    let n = Dsp::neon();
     let g = Guarded::new(64 * STRIDE);
     let mut rng = Rng(0xC0FF_EE00_1234_5678);
     for (i, &w) in [8usize, 4, 2].iter().enumerate() {
@@ -217,8 +304,14 @@ fn chroma_all_fractions() {
 
 #[test]
 fn weight_full_domain() {
+    for (tier, n) in simd_tables() {
+        println!("weight_full_domain: {tier}");
+        weight_full_domain_tier(n);
+    }
+}
+
+fn weight_full_domain_tier(n: Dsp) {
     let s = Dsp::scalar();
-    let n = Dsp::neon();
     let mut rng = Rng(0xDEAD_BEEF_0BAD_F00D);
     for (i, &w) in [16usize, 8, 4, 2].iter().enumerate() {
         for ld in 0..=7 {
@@ -248,8 +341,14 @@ fn weight_full_domain() {
 
 #[test]
 fn biweight_full_domain() {
+    for (tier, n) in simd_tables() {
+        println!("biweight_full_domain: {tier}");
+        biweight_full_domain_tier(n);
+    }
+}
+
+fn biweight_full_domain_tier(n: Dsp) {
     let s = Dsp::scalar();
-    let n = Dsp::neon();
     let g = Guarded::new(64 * STRIDE);
     let mut rng = Rng(0xFEED_FACE_CAFE_BABE);
     let edge = [-128, -127, -65, -64, -1, 0, 1, 31, 32, 63, 64, 127, 128];
@@ -351,8 +450,14 @@ fn transpose(b: &[i16], n: usize) -> Vec<i16> {
 
 #[test]
 fn idct_matches_on_16bit_domain() {
+    for (tier, n) in simd_tables() {
+        println!("idct_matches_on_16bit_domain: {tier}");
+        idct_matches_on_16bit_domain_tier(n);
+    }
+}
+
+fn idct_matches_on_16bit_domain_tier(n: Dsp) {
     let s = Dsp::scalar();
-    let n = Dsp::neon();
     let mut rng = Rng(0x0123_4567_89AB_CDEF);
     for &size in &[4usize, 8] {
         let nn = size * size;
@@ -431,8 +536,14 @@ fn idct_matches_on_16bit_domain() {
 
 #[test]
 fn idct_dc_any_value() {
+    for (tier, n) in simd_tables() {
+        println!("idct_dc_any_value: {tier}");
+        idct_dc_any_value_tier(n);
+    }
+}
+
+fn idct_dc_any_value_tier(n: Dsp) {
     let s = Dsp::scalar();
-    let n = Dsp::neon();
     let mut rng = Rng(0x1111_2222_3333_4444);
     for &size in &[4usize, 8] {
         let (sf, nf) = if size == 4 { (s.idct4_dc_add, n.idct4_dc_add) } else { (s.idct8_dc_add, n.idct8_dc_add) };
@@ -547,8 +658,14 @@ fn deblock_case(
 
 #[test]
 fn deblock_all() {
+    for (tier, n) in simd_tables() {
+        println!("deblock_all: {tier}");
+        deblock_all_tier(n);
+    }
+}
+
+fn deblock_all_tier(n: Dsp) {
     let s = Dsp::scalar();
-    let n = Dsp::neon();
     let g = Guarded::new(64 * STRIDE);
     let mut rng = Rng(0xABCD_EF01_2345_6789);
     let st = STRIDE as isize;
@@ -662,7 +779,13 @@ fn deblock_all() {
 /// many lines change for typical parameters so a dead mask cannot hide bugs.
 #[test]
 fn deblock_fires() {
-    let n = Dsp::neon();
+    for (tier, n) in simd_tables() {
+        println!("deblock_fires: {tier}");
+        deblock_fires_tier(n);
+    }
+}
+
+fn deblock_fires_tier(n: Dsp) {
     let mut rng = Rng(0x5555_AAAA_5555_AAAA);
     let mut changed = 0usize;
     for _ in 0..2000 {

@@ -847,8 +847,9 @@ pub unsafe fn loop_chroma_intra_h(pix: *mut u8, stride: isize, alpha: i32, beta:
 }
 
 impl Dsp {
-    /// The fastest kernels for the compilation target: `fffmpeg_h264dsp::Dsp::best()`
-    /// (NEON on aarch64) plus this crate's DC transforms.
+    /// The fastest kernels for the compilation target and the running CPU:
+    /// `fffmpeg_h264dsp::Dsp::best()` (NEON on aarch64; AVX2, SSSE3 or SSE2 on x86-64, where
+    /// `FFFMPEG_SIMD` caps the tier) plus this crate's DC transforms.
     pub fn best() -> Dsp {
         let k = fffmpeg_h264dsp::Dsp::best();
         Dsp {

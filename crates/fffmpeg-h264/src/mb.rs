@@ -655,15 +655,22 @@ impl Ctx {
         // The arithmetic decoder works on a local copy for the whole macroblock so that
         // it lives in registers: stores into the coefficient buffers and context
         // states cannot alias a local.
-        let mut engine = self.cabac;
-        let r = self.residual_blocks::<CABAC>(intra, &mut engine);
+        let (r, engine) = self.residual_blocks::<CABAC>(intra, self.cabac);
         if CABAC {
             self.cabac = engine;
         }
         r
     }
 
-    fn residual_blocks<const CABAC: bool>(&mut self, intra: bool, eng: &mut Cabac) -> R<()> {
+    /// The engine is passed and returned by value: a reference to it would force its
+    /// fields into memory after every bin.
+    fn residual_blocks<const CABAC: bool>(&mut self, intra: bool, mut eng: Cabac) -> (R<()>, Cabac) {
+        let r = self.residual_parse::<CABAC>(intra, &mut eng);
+        (r, eng)
+    }
+
+    #[inline(always)]
+    fn residual_parse<const CABAC: bool>(&mut self, intra: bool, eng: &mut Cabac) -> R<()> {
         // SAFETY: the parameter set is kept alive by `self.pps` for the whole slice; the
         // reference is detached only to allow calling `&mut self` parsers below.
         let pps: &crate::ps::Pps = unsafe { &*std::sync::Arc::as_ptr(self.pps.as_ref().ok_or("no active PPS")?) };

@@ -4,11 +4,13 @@
 //! * [`scalar`] is the portable reference, written from the formulas of the
 //!   standard with `i32` intermediates. It favours being obviously correct
 //!   over speed.
-//! * [`neon`] (aarch64 only) is the optimised implementation, bit-exact with
+//! * `neon` (aarch64 only) is the optimised implementation, bit-exact with
 //!   the reference on the domains documented per kernel on [`Dsp`].
+//! * `x86` (x86-64 only) holds the SSE2, SSSE3 and AVX2 implementations, with the same
+//!   guarantee; the tier is chosen at run time (`Dsp::x86`).
 //!
 //! [`Dsp`] is a table of function pointers; [`Dsp::best`] picks the fastest
-//! implementation for the target. The kernels are also public functions /
+//! implementation for the target and the running CPU. The kernels are also public functions /
 //! constant tables inside each module, so a decoder may call them directly.
 //!
 //! Conventions: `dst`/`src`/`pix` point at the top-left sample of the block
@@ -36,6 +38,8 @@
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
 pub mod scalar;
+#[cfg(target_arch = "x86_64")]
+pub mod x86;
 
 /// Inverse transform + add: `(dst, stride, block)`.
 pub type IdctFn = unsafe fn(dst: *mut u8, stride: isize, block: *mut i16);
@@ -214,13 +218,37 @@ impl Dsp {
         }
     }
 
-    /// Fastest implementation for the compilation target.
-    pub const fn best() -> Self {
+    /// The x86-64 kernels of `tier`, lowered to what the running CPU supports:
+    /// the AVX2 table for [`Tier::Avx2`](fffmpeg_core::cpu::Tier::Avx2), the SSSE3
+    /// table for the SSSE3 and SSE4.1 tiers (no kernel has an SSE4.1 variant), the
+    /// SSE2 table for [`Tier::Sse2`](fffmpeg_core::cpu::Tier::Sse2), the reference
+    /// for [`Tier::Scalar`](fffmpeg_core::cpu::Tier::Scalar).
+    #[cfg(target_arch = "x86_64")]
+    pub fn x86(tier: fffmpeg_core::cpu::Tier) -> Self {
+        use fffmpeg_core::cpu::Tier;
+        match tier.min(fffmpeg_core::cpu::detected()) {
+            Tier::Scalar => Self::scalar(),
+            // SAFETY: the tier is not above the detected one, so the CPU has AVX2.
+            Tier::Avx2 => unsafe { x86::avx2::dsp() },
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Tier::Sse2 => unsafe { x86::sse2::dsp() },
+            // SAFETY: the tier is not above the detected one, so the CPU has SSSE3.
+            Tier::Ssse3 | Tier::Sse41 => unsafe { x86::ssse3::dsp() },
+        }
+    }
+
+    /// Fastest implementation for the compilation target and the running CPU. On
+    /// x86-64 this follows `fffmpeg_core::cpu::tier`, so `FFFMPEG_SIMD` caps it.
+    pub fn best() -> Self {
         #[cfg(target_arch = "aarch64")]
         {
             Self::neon()
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self::x86(fffmpeg_core::cpu::tier())
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
             Self::scalar()
         }

@@ -18,6 +18,59 @@ impl Ctx {
         self.cabac.decode(st)
     }
 
+    /// A bin whose context is `a` or, when `second` is set, `b`, where `second` comes
+    /// from the bin just before: both states are loaded while that bin is still being
+    /// decoded and one is selected, instead of loading from an address that is only
+    /// known afterwards.
+    #[inline(always)]
+    fn bin_either(&mut self, a: usize, b: usize, second: bool) -> u32 {
+        debug_assert!(a < self.cabac_state.len() && b < self.cabac_state.len());
+        // SAFETY: every context index used by this module is below NUM_CTX. The reads
+        // are volatile only so that the compiler keeps them as two loads (it would
+        // merge them into one load from the selected address).
+        unsafe {
+            let st = self.cabac_state.as_mut_ptr();
+            let (sa, sb) = (std::ptr::read_volatile(st.add(a)), std::ptr::read_volatile(st.add(b)));
+            let mut state = if second { sb } else { sa };
+            let bin = self.cabac.decode_reg(&mut state);
+            *st.add(if second { b } else { a }) = state;
+            bin
+        }
+    }
+
+    /// Up to `max` bins with context `ctx`, stopping after the first 0; returns the
+    /// number of 1 bins. The state stays in a register for the whole run.
+    #[inline(always)]
+    fn bin_run(&mut self, ctx: usize, max: u32) -> u32 {
+        debug_assert!(ctx < self.cabac_state.len());
+        // SAFETY: every context index used by this module is below NUM_CTX.
+        let st = unsafe { self.cabac_state.get_unchecked_mut(ctx) };
+        let mut state = *st;
+        let mut n = 0;
+        while n < max && self.cabac.decode_reg(&mut state) != 0 {
+            n += 1;
+        }
+        *st = state;
+        n
+    }
+
+    /// `n` bins with context `ctx`, first bin in the lowest bit if `lsb_first`, else
+    /// in the highest. The state stays in a register.
+    #[inline(always)]
+    fn bins(&mut self, ctx: usize, n: u32, lsb_first: bool) -> u32 {
+        debug_assert!(ctx < self.cabac_state.len());
+        // SAFETY: every context index used by this module is below NUM_CTX.
+        let st = unsafe { self.cabac_state.get_unchecked_mut(ctx) };
+        let mut state = *st;
+        let mut v = 0;
+        for i in 0..n {
+            let bin = self.cabac.decode_reg(&mut state);
+            v |= bin << if lsb_first { i } else { n - 1 - i };
+        }
+        *st = state;
+        v
+    }
+
     /// `mb_field_decoding_flag` of a macroblock pair; `left` / `above`: the neighbouring
     /// pair in the same slice is a field pair.
     pub fn cabac_field_flag(&mut self, left: bool, above: bool) -> bool {
@@ -101,9 +154,7 @@ impl Ctx {
             return 1 + self.bin(27 + 5);
         }
         let mut bits = self.bin(27 + 4) << 3;
-        bits |= self.bin(27 + 5) << 2;
-        bits |= self.bin(27 + 5) << 1;
-        bits |= self.bin(27 + 5);
+        bits |= self.bins(27 + 5, 3, false);
         if bits < 8 {
             return bits + 3;
         }
@@ -144,8 +195,7 @@ impl Ctx {
             }
             t += 4;
         }
-        t += 2 * self.bin(39);
-        t += self.bin(39);
+        t += self.bins(39, 2, false);
         t
     }
 
@@ -159,10 +209,7 @@ impl Ctx {
         if self.bin(68) != 0 {
             return None;
         }
-        let mut m = self.bin(69);
-        m |= self.bin(69) << 1;
-        m |= self.bin(69) << 2;
-        Some(m as i8)
+        Some(self.bins(69, 3, true) as i8)
     }
 
     pub fn cabac_chroma_pred_mode(&mut self) -> u8 {
@@ -191,12 +238,13 @@ impl Ctx {
         let mut cbp = 0u32;
         let inc = la(l, 1) + 2 * la(t, 2);
         cbp |= self.bin(73 + inc as usize);
-        let inc = la(cbp, 0) + 2 * la(t, 3);
-        cbp |= self.bin(73 + inc as usize) << 1;
-        let inc = la(l, 3) + 2 * la(cbp, 0);
-        cbp |= self.bin(73 + inc as usize) << 2;
-        let inc = la(cbp, 2) + 2 * la(cbp, 1);
-        cbp |= self.bin(73 + inc as usize) << 3;
+        // From here on the context depends on the bins before.
+        let c = 73 + 2 * la(t, 3) as usize;
+        cbp |= self.bin_either(c + 1, c, cbp & 1 != 0) << 1;
+        let c = 73 + la(l, 3) as usize;
+        cbp |= self.bin_either(c + 2, c, cbp & 1 != 0) << 2;
+        let c = 73 + 2 * la(cbp, 1) as usize;
+        cbp |= self.bin_either(c + 1, c, cbp & 4 != 0) << 3;
 
         // Chroma.
         let ca = if left_pcm { 2 } else { (left_cbp >> 4) & 3 };
@@ -261,13 +309,13 @@ impl Ctx {
         if self.bin(base + inc) == 0 {
             return Ok(0);
         }
+        // Prefix: contexts base + 3, 4, 5, then base + 6 for all further bins.
         let mut v = 1i32;
-        let mut ctx = base + 3;
-        while v < 9 && self.bin(ctx) != 0 {
-            if ctx < base + 6 {
-                ctx += 1;
-            }
+        while v < 4 && self.bin(base + 2 + v as usize) != 0 {
             v += 1;
+        }
+        if v == 4 {
+            v += self.bin_run(base + 6, 5) as i32;
         }
         if v >= 9 {
             let mut k = 3;
@@ -334,31 +382,86 @@ impl Ctx {
         // 436 + 14, 451 + 8 and 426 + 9 for 8x8 blocks of field macroblocks.
         unsafe {
             let last_pos = max_coeff - 1;
-            let mut i = 0;
+            let i = 0usize;
             let mut ended = false;
             if cat == 5 {
-                while i < last_pos {
-                    if cabac.decode(st.get_unchecked_mut(sig + *sig8.get_unchecked(i) as usize)) != 0 {
-                        *index.add(n) = i as u8;
-                        n += 1;
-                        if cabac.decode(st.get_unchecked_mut(last + *LAST_CTX_8X8.get_unchecked(i) as usize)) != 0 {
-                            ended = true;
-                            break;
-                        }
+                // As below, with the contexts looked up per position. Here neighbouring
+                // positions can share a significance context: the state loaded ahead
+                // is then older than the one just updated, which is taken instead.
+                let (sig_st, last_st) = (st.as_mut_ptr().add(sig), st.as_mut_ptr().add(last));
+                let sig_at = |p: usize| sig_st.add(*sig8.get_unchecked(p.min(62)) as usize);
+                let last_at = |p: usize| last_st.add(*LAST_CTX_8X8.get_unchecked(p) as usize);
+                let mut p = i;
+                let mut ctx = sig_at(0);
+                let mut state = *ctx;
+                let mut is_last = 0u32;
+                loop {
+                    let (ctx_last, ctx_sig) = (last_at(p), sig_at(p + 1));
+                    let next_last = std::ptr::read_volatile(ctx_last);
+                    let next_sig = std::ptr::read_volatile(ctx_sig);
+                    let bin = cabac.decode_reg(&mut state);
+                    *ctx = state;
+                    if bin & is_last != 0 {
+                        ended = true;
+                        break;
                     }
-                    i += 1;
+                    let take = bin & !is_last & 1;
+                    *index.add(n) = p as u8;
+                    n += take as usize;
+                    let take = take != 0;
+                    let same = ctx_sig == ctx;
+                    ctx = if take { ctx_last } else { ctx_sig };
+                    state = if take {
+                        next_last
+                    } else if same {
+                        state
+                    } else {
+                        next_sig
+                    };
+                    is_last = take as u32;
+                    p += !take as usize;
+                    if p == last_pos {
+                        break;
+                    }
                 }
             } else {
-                while i < last_pos {
-                    if cabac.decode(st.get_unchecked_mut(sig + i)) != 0 {
-                        *index.add(n) = i as u8;
-                        n += 1;
-                        if cabac.decode(st.get_unchecked_mut(last + i)) != 0 {
-                            ended = true;
-                            break;
-                        }
+                // Whether a coefficient is significant is close to a coin toss, so the
+                // loop does not branch on it. After the bin at position `p` the next
+                // one is either the last flag of `p` (after a 1 significance bin) or
+                // the significance bin of `p + 1`: the states of both are loaded
+                // while the current bin is decoded and one is selected. (Each of
+                // these contexts is used once per block, so a state loaded early is
+                // never stale.) The only branches left are the two ways out.
+                let (sig_st, last_st) = (st.as_mut_ptr().add(sig), st.as_mut_ptr().add(last));
+                let mut p = i;
+                let mut ctx = sig_st;
+                let mut state = *ctx;
+                // 1 while the bin being decoded is a last flag.
+                let mut is_last = 0u32;
+                loop {
+                    // Volatile only so that the two loads are not merged into one load
+                    // from the selected address. `p + 1 <= last_pos`, and one entry past
+                    // the significance contexts of a category is still inside the array.
+                    let next_last = std::ptr::read_volatile(last_st.add(p));
+                    let next_sig = std::ptr::read_volatile(sig_st.add(p + 1));
+                    let bin = cabac.decode_reg(&mut state);
+                    *ctx = state;
+                    if bin & is_last != 0 {
+                        ended = true;
+                        break;
                     }
-                    i += 1;
+                    // A 1 significance bin: record the position, go on to its last flag.
+                    let take = bin & !is_last & 1;
+                    *index.add(n) = p as u8;
+                    n += take as usize;
+                    let take = take != 0;
+                    ctx = if take { last_st.add(p) } else { sig_st.add(p + 1) };
+                    state = if take { next_last } else { next_sig };
+                    is_last = take as u32;
+                    p += !take as usize;
+                    if p == last_pos {
+                        break;
+                    }
                 }
             }
             if !ended {
@@ -366,23 +469,24 @@ impl Ctx {
                 n += 1;
             }
 
+            // Levels, last coefficient first. The context of the first bin of a level
+            // is `abs + min(eq1, 4)` (eq1 = 1 + number of levels equal to 1 so far)
+            // until the first level above 1, and `abs` from then on. Its state is
+            // kept in a local while the context stays the same: selecting a state in
+            // memory by the outcome of the previous level would put that load, and
+            // the forwarding of the store before it, between one level and the next.
             let gt1_max = if cat == 3 { 3 } else { 4 };
-            let mut eq1 = 1usize;
-            let mut gt1 = 0usize;
-            let mut k = n;
-            while k > 0 {
-                k -= 1;
-                let ctx0 = abs + if gt1 != 0 { 0 } else { eq1.min(4) };
-                let mut level;
-                if cabac.decode(st.get_unchecked_mut(ctx0)) == 0 {
-                    level = 1i32;
-                    eq1 += 1;
-                } else {
-                    let ctx = abs + 5 + gt1.min(gt1_max);
-                    level = 2;
-                    while level < 15 && cabac.decode(st.get_unchecked_mut(ctx)) != 0 {
+            // Bins after the first one of a level above 1 (`$gt1` such levels before it).
+            macro_rules! above_one {
+                ($gt1:expr) => {{
+                    // One context for the whole run of bins.
+                    let ctx = st.get_unchecked_mut(abs + 5 + $gt1.min(gt1_max));
+                    let mut state = *ctx;
+                    let mut level = 2i32;
+                    while level < 15 && cabac.decode_reg(&mut state) != 0 {
                         level += 1;
                     }
+                    *ctx = state;
                     if level >= 15 {
                         let mut e = 0;
                         while cabac.bypass() != 0 {
@@ -397,15 +501,57 @@ impl Ctx {
                             level += (cabac.bypass() as i32) << e;
                         }
                     }
-                    gt1 += 1;
+                    level
+                }};
+            }
+            // Sign, dequantisation and store of coefficient `$k` of the significance map.
+            macro_rules! put {
+                ($k:expr, $level:expr) => {{
+                    let level = cabac.bypass_sign($level);
+                    let pos = *scan.add(*index.add($k) as usize) as usize;
+                    *out.add(pos) = if qmul.is_null() {
+                        level as i16
+                    } else {
+                        (level.wrapping_mul(*qmul.add(pos)).wrapping_add(32) >> 6) as i16
+                    };
+                }};
+            }
+            let mut k = n;
+            let mut gt1 = 0usize;
+            // Up to and including the first level above 1.
+            let mut idx = 1usize;
+            let mut cur = *st.get_unchecked(abs + 1);
+            while k > 0 {
+                k -= 1;
+                if cabac.decode_reg(&mut cur) != 0 {
+                    let level = above_one!(0usize);
+                    gt1 = 1;
+                    put!(k, level);
+                    break;
                 }
-                let level = cabac.bypass_sign(level);
-                let pos = *scan.add(*index.add(k) as usize) as usize;
-                *out.add(pos) = if qmul.is_null() {
-                    level as i16
-                } else {
-                    (level.wrapping_mul(*qmul.add(pos)).wrapping_add(32) >> 6) as i16
-                };
+                if idx < 4 {
+                    *st.get_unchecked_mut(abs + idx) = cur;
+                    idx += 1;
+                    cur = *st.get_unchecked(abs + idx);
+                }
+                put!(k, 1);
+            }
+            *st.get_unchecked_mut(abs + idx) = cur;
+            // The rest: one context for all first bins.
+            if k > 0 {
+                let mut first = *st.get_unchecked(abs);
+                while k > 0 {
+                    k -= 1;
+                    let level = if cabac.decode_reg(&mut first) != 0 {
+                        let level = above_one!(gt1);
+                        gt1 += 1;
+                        level
+                    } else {
+                        1
+                    };
+                    put!(k, level);
+                }
+                *st.get_unchecked_mut(abs) = first;
             }
         }
         Ok(n)
