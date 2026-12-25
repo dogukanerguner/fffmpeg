@@ -638,7 +638,12 @@ fn implicit_conversions_match_ffmpeg() {
     r.compare("float to s32", &stereo_f, &[], "s32", true, 120.0);
     r.compare("double to s16", &stereo_d, &[], "s16", true, 105.0);
     r.compare("double to s32", &stereo_d, &[], "s32", true, 120.0);
+    // the output window is counted in samples behind the conversion, whatever frames
+    // the samples arrive in
     r.compare("trimmed and resampled", &long16, &["-t", "0.3", "-ar", "48000"], "s16", true, 105.0);
+    r.compare("trimmed to a fraction", &long16, &["-t", "0.123456", "-ar", "8000"], "s16", true, 105.0);
+    let window = ["-ss", "0.0333", "-t", "0.3", "-ac", "1", "-ar", "22050"];
+    r.compare("seek, trim, downmix, resample", &long16, &window, "s16", true, 105.0);
 
     // loudnorm: up to 192 kHz in front of it, and back down behind it. Off the
     // verified platforms the rounding noise of the resampler passes through the gain

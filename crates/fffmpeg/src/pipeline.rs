@@ -1714,17 +1714,23 @@ fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &S
             Frame::Audio(a) => {
                 let n = a.samples() as i64;
                 let rate = a.sample_rate.max(1) as i64;
-                let rel = t_us - job.ss_us;
+                // The window is counted in samples, its ends rounded to the nearest
+                // one, as ffmpeg's trimming does. (In microseconds the start of a frame
+                // is rounded: at rates whose sample period is no whole number of them
+                // the count would depend on where the frames happen to begin.)
+                let per_sample = Rational::new(1, rate);
+                let start =
+                    rescale(a.pts.unwrap_or(0), tb, per_sample) - rescale(job.ss_us, Rational::MICROS, per_sample);
                 let mut skip = 0;
                 let mut keep = n;
-                if rel < 0 {
-                    skip = ((-rel) * rate + 999_999) / 1_000_000;
+                if start < 0 {
+                    skip = -start;
                     if skip >= n {
                         continue;
                     }
                 }
                 if let Some(e) = job.end_us {
-                    let left = (e - rel) * rate / 1_000_000;
+                    let left = rescale(e, Rational::MICROS, per_sample) - start;
                     if left <= skip {
                         break 'recv;
                     }
