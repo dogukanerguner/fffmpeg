@@ -19,12 +19,13 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, ffmpeg: apt }
-          - { os: ubuntu-latest, ffmpeg: "8.0", asset: "ffmpeg-n8.0-latest-linux64-gpl-8.0" }
+          - { os: ubuntu-24.04, ffmpeg: apt }
           - { os: ubuntu-latest, ffmpeg: "8.1", asset: "ffmpeg-n8.1-latest-linux64-gpl-8.1" }
-          - { os: ubuntu-latest, ffmpeg: "7.1", asset: "ffmpeg-n7.1-latest-linux64-gpl-7.1" }
+          - { os: ubuntu-latest, ffmpeg: "9.1", asset: "ffmpeg-n9.1-latest-linux64-gpl-9.1" }
+          - { os: ubuntu-latest, ffmpeg: master, asset: "ffmpeg-master-latest-linux64-gpl" }
           - { os: ubuntu-24.04-arm, ffmpeg: apt }
-          - { os: ubuntu-24.04-arm, ffmpeg: "8.0", asset: "ffmpeg-n8.0-latest-linuxarm64-gpl-8.0" }
           - { os: ubuntu-24.04-arm, ffmpeg: "8.1", asset: "ffmpeg-n8.1-latest-linuxarm64-gpl-8.1" }
+          - { os: ubuntu-24.04-arm, ffmpeg: "9.1", asset: "ffmpeg-n9.1-latest-linuxarm64-gpl-9.1" }
           - { os: macos-latest, ffmpeg: brew }
     steps:
       - uses: actions/checkout@v4
@@ -54,7 +55,11 @@ jobs:
             sysctl -n machdep.cpu.brand_string || true
           fi
       - name: Library comparisons
-        run: cargo test --release -p fffmpeg-afilters --lib --no-fail-fast -- swr resample loudnorm 2>&1 | grep -v "bit-identical$" | tail -n 300
+        run: |
+          cargo test --release -p fffmpeg-afilters --lib --no-fail-fast -- swr resample loudnorm > lib.log 2>&1 || true
+          grep -v "bit-identical$" lib.log | tail -n 300
+          echo "---- totals ----"
+          echo "bit-identical: $(grep -c 'bit-identical$' lib.log)   other: $(grep 'swrcmp lib' lib.log | grep -v -c 'bit-identical$')"
       - name: Command line comparisons
         if: always()
         run: |

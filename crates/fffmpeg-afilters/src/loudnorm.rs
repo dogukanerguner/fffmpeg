@@ -55,8 +55,11 @@ use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
-/// Whether `a * b + c` is one fused operation (see the [module docs](self)).
-const FUSED: bool = cfg!(target_arch = "aarch64");
+/// Whether `a * b + c` is one fused operation (see the [module docs](self)): where
+/// ffmpeg is built by clang for a CPU with fused multiply-adds, that is on Apple
+/// silicon. GCC, which builds the ffmpeg of Linux distributions, does not contract in
+/// ISO C mode.
+const FUSED: bool = cfg!(all(target_arch = "aarch64", target_vendor = "apple"));
 
 /// `a * b + c` the way the reference's compiler evaluates it on this architecture.
 #[inline(always)]
@@ -2089,6 +2092,9 @@ mod tests {
         assert_eq!(ours.len(), theirs.len(), "{what}: channels");
         for (c, (a, b)) in ours.iter().zip(theirs).enumerate() {
             assert_eq!(a.len(), b.len(), "{what}: channel {c} length");
+            let same = a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            let e: f64 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+            report(&format!("loudnorm core, {what}, channel {c}"), same, -10.0 * (e / a.len().max(1) as f64).log10());
             let mut worst = 0.0f64;
             for (i, (x, y)) in a.iter().zip(b).enumerate() {
                 if EXACT {

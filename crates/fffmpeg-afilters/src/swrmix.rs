@@ -22,22 +22,27 @@ use fffmpeg_core::AudioData;
 /// How the floating-point sums of the mixer round, and which integer kernel runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixOrder {
-    /// swresample's C code as compiled for AArch64, where the compiler contracts
-    /// `a*b + c` into fused multiply-adds.
+    /// swresample's C code as clang compiles it for AArch64 (Apple silicon): `a*b + c`
+    /// contracted into fused multiply-adds.
     Contracted,
-    /// x86-64: separate multiplications and additions (its SSE / AVX kernels and the
-    /// C code agree), and for 16-bit integers the SSE2 kernel on the samples up to
-    /// the last multiple of 16 of each block.
+    /// The C code without contraction, as GCC compiles it (AArch64 Linux): separate
+    /// multiplications and additions.
     Plain,
+    /// x86-64: separate multiplications and additions too (its SSE / AVX kernels and
+    /// the C code agree), and for 16-bit integers the SSE2 kernel on the samples up to
+    /// the last multiple of 16 of each block.
+    X86,
 }
 
 impl MixOrder {
     /// The order ffmpeg's swresample uses on this CPU.
     pub fn host() -> MixOrder {
         if cfg!(target_arch = "x86_64") {
-            MixOrder::Plain
-        } else {
+            MixOrder::X86
+        } else if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
             MixOrder::Contracted
+        } else {
+            MixOrder::Plain
         }
     }
 }
@@ -289,7 +294,7 @@ impl SwrMixer {
             Special::None => {}
         }
         // the SSE2 kernel takes the first `n & !15` samples of a block
-        let vec = if self.order == MixOrder::Plain { n & !15 } else { 0 };
+        let vec = if self.order == MixOrder::X86 { n & !15 } else { 0 };
         let sat = |x: i32| x.clamp(-32768, 32767) as i16;
         self.rows
             .iter()
@@ -447,7 +452,7 @@ mod tests {
     fn integer_kernels() {
         let (a, b) = (s16(&noise(1, 100, 0.9)), s16(&noise(2, 100, 0.9)));
         let data = AudioData::S16(vec![a.clone(), b.clone()]);
-        for order in [MixOrder::Contracted, MixOrder::Plain] {
+        for order in [MixOrder::Contracted, MixOrder::Plain, MixOrder::X86] {
             // two inputs: (c1 a + c2 b + 2^14) >> 15
             let x = SwrMixer::with_order(&[vec![0.5, 0.5]], &names(&ST), &names(&MONO), MixFormat::S16, order);
             let AudioData::S16(y) = x.mix(&data) else { panic!() };
@@ -482,7 +487,7 @@ mod tests {
         let AudioData::S16(y) = x.mix(&data) else { panic!() };
         let portable = |s: i16| ((c * s as i32 + 16384) >> 15).clamp(-32768, 32767) as i16;
         assert!(y[0].iter().zip(&a).all(|(o, i)| *o == portable(*i)));
-        let x = SwrMixer::with_order(&m, &names(&MONO), &names(&MONO), MixFormat::S16, MixOrder::Plain);
+        let x = SwrMixer::with_order(&m, &names(&MONO), &names(&MONO), MixFormat::S16, MixOrder::X86);
         let AudioData::S16(y) = x.mix(&data) else { panic!() };
         let simd = |s: i16| ((((c + 1) >> 1) as i16 as i32 * s as i32 + 8192) >> 14).clamp(-32768, 32767) as i16;
         for k in 0..37 {
@@ -499,7 +504,7 @@ mod tests {
         let mut m = vec![vec![1.0, 0.0, h, 0.3, h, 0.0], vec![0.0, 1.0, h, 0.3, 0.0, h]];
         normalize(&mut m);
         let p: Vec<Vec<f32>> = (0..6).map(|c| noise(10 + c, 500, 0.5)).collect();
-        for order in [MixOrder::Contracted, MixOrder::Plain] {
+        for order in [MixOrder::Contracted, MixOrder::Plain, MixOrder::X86] {
             let x = SwrMixer::with_order(&m, &names(&L51), &names(&ST), MixFormat::F32, order);
             assert_eq!(x.special, Special::SixToTwo);
             // the same matrix for a layout without the special kernel
@@ -549,7 +554,7 @@ mod tests {
                 _ => panic!(),
             }
         };
-        let (a, b) = (run(MixOrder::Contracted), run(MixOrder::Plain));
+        let (a, b) = (run(MixOrder::Contracted), run(MixOrder::X86));
         assert!(max_abs_diff(&a[0], &b[0]) < 2e-7);
         let x = SwrMixer::new(&m, &names(&ST), &names(&MONO), MixFormat::F32);
         assert_eq!((x.inputs(), x.outputs(), x.format()), (2, 1, MixFormat::F32));

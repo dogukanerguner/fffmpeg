@@ -24,8 +24,11 @@
 //!   `n · in_rate / out_rate`; the stream needs no delay compensation.
 //! * **Summation order.** Integer arithmetic is exact. Floating-point sums are not
 //!   associative, so the dot products add in the order of swresample's kernel for the
-//!   CPU at hand ([`SumOrder`]): its NEON / C code on AArch64 (verified bit for bit
-//!   against ffmpeg 8.1 on Apple silicon), its SSE / AVX / FMA3 code on x86-64.
+//!   CPU at hand ([`SumOrder`]): its NEON / C code on AArch64, its SSE / AVX / FMA3
+//!   code on x86-64. Where ffmpeg runs C code, the compiler that built it matters as
+//!   well: clang contracts `a*b + c` into a fused multiply-add where the CPU has one
+//!   (Apple silicon), GCC in ISO C mode does not (the ffmpeg of Linux distributions).
+//!   That reaches the filter itself: one term of the Kaiser window is fused or not.
 //!
 //! Every block of output corresponds to one `swr_convert` call of ffmpeg's `aresample`
 //! when the input arrives in the same frames, which matters for the conversion to
@@ -82,6 +85,10 @@ pub enum SumOrder {
     /// other cases (C code built with contraction): fused multiply-adds, two alternating
     /// accumulators for `f64` with one filter, one accumulator per filter when blending.
     Neon,
+    /// [`SumOrder::Neon`] for an ffmpeg whose C code is compiled without contraction
+    /// (GCC, as on Linux): the NEON kernel is the same; the taps after it, `f64`, and
+    /// blending multiply and add separately, and so does the window of the filter.
+    NeonUnfused,
     /// swresample's x86 kernels: `wide` selects the 256-bit ones (8 `f32` / 4 `f64`
     /// lanes, folded in halves first) over the 128-bit ones (4 / 2 lanes), `fused` the
     /// FMA3 ones. Lanes are reduced as `(a0 + a2) + (a1 + a3)`. Blending happens per
@@ -90,8 +97,9 @@ pub enum SumOrder {
 }
 
 impl SumOrder {
-    /// The order ffmpeg's swresample uses on this CPU: NEON on AArch64 (and on any
-    /// other non-x86 target, where it is as good a definition as any); on x86-64 FMA3
+    /// The order ffmpeg's swresample uses on this CPU: NEON on AArch64, with the C
+    /// code around it contracted on Apple platforms (clang) and not elsewhere (GCC; and
+    /// on any other non-x86 target, where it is as good a definition as any); on x86-64 FMA3
     /// when the CPU has AVX2 and FMA, AVX when it has AVX, otherwise SSE. `FFFMPEG_SIMD`
     /// lowers it like every other kernel choice.
     pub fn host() -> SumOrder {
@@ -106,8 +114,18 @@ impl SumOrder {
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            SumOrder::Neon
+            if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
+                SumOrder::Neon
+            } else {
+                SumOrder::NeonUnfused
+            }
         }
+    }
+
+    /// Whether the C code of that ffmpeg is compiled with contraction (which decides
+    /// one term of the filter's window).
+    fn contracted(self) -> bool {
+        self == SumOrder::Neon
     }
 }
 
@@ -238,7 +256,14 @@ pub(crate) fn bessel_i0(x: f64) -> f64 {
 /// The prototype filter: one row of `taps` values per computed phase (all of them for
 /// an odd phase count, the first half plus one otherwise: the rest are mirror images)
 /// and the normalisation (the sum of phase 0).
-fn prototype(taps: usize, phases: usize, factor: f64, kind: FilterType, beta: f64) -> (Vec<Vec<f64>>, f64) {
+fn prototype(
+    taps: usize,
+    phases: usize,
+    factor: f64,
+    kind: FilterType,
+    beta: f64,
+    contracted: bool,
+) -> (Vec<Vec<f64>>, f64) {
     use std::f64::consts::PI;
     let factor = factor.min(1.0);
     let rows = if phases % 2 == 1 { phases } else { phases / 2 + 1 };
@@ -281,8 +306,9 @@ fn prototype(taps: usize, phases: usize, factor: f64, kind: FilterType, beta: f6
                 }
                 FilterType::Kaiser => {
                     let w = 2.0 * x / (factor * taps as f64 * PI);
-                    // 1 - w² as one fused operation, as ffmpeg's build evaluates it
-                    y *= bessel_i0(beta * (-w).mul_add(w, 1.0).max(0.0).sqrt());
+                    // 1 - w²: one fused operation where ffmpeg's compiler contracts
+                    let u = if contracted { (-w).mul_add(w, 1.0) } else { 1.0 - w * w };
+                    y *= bessel_i0(beta * u.max(0.0).sqrt());
                 }
             }
             *t = y;
@@ -452,7 +478,8 @@ macro_rules! float_sample {
             #[inline(always)]
             fn dot(order: SumOrder, src: &[$t], f: &[$t]) -> $t {
                 match order {
-                    SumOrder::Neon => $neon_dot(src, f),
+                    SumOrder::Neon => $neon_dot(src, f, true),
+                    SumOrder::NeonUnfused => $neon_dot(src, f, false),
                     SumOrder::X86 { wide, fused } => {
                         const N: usize = $narrow;
                         if wide {
@@ -480,6 +507,15 @@ macro_rules! float_sample {
                         // blended in double precision, the product fused into the sum
                         let inv = 1.0 / src_incr as f64;
                         (((v2 - v) as f64) * inv).mul_add(frac as f64, v as f64) as $t
+                    }
+                    SumOrder::NeonUnfused => {
+                        let (mut v, mut v2) = (0.0 as $t, 0.0 as $t);
+                        for ((s, a), b) in src.iter().zip(f1).zip(f2) {
+                            v += *s * *a;
+                            v2 += *s * *b;
+                        }
+                        let inv = 1.0 / src_incr as f64;
+                        (v as f64 + ((v2 - v) as f64) * inv * frac as f64) as $t
                     }
                     SumOrder::X86 { wide, fused } => {
                         const N: usize = $narrow;
@@ -562,9 +598,10 @@ fn hsum<T: Flt, const N: usize>(a: &[T; N]) -> T {
     }
 }
 
-/// [`SumOrder::Neon`] for `f32` with one filter.
+/// [`SumOrder::Neon`] for `f32` with one filter; the taps after the NEON kernel are
+/// C code, `fused` or not.
 #[inline(always)]
-fn neon_dot_f32(src: &[f32], f: &[f32]) -> f32 {
+fn neon_dot_f32(src: &[f32], f: &[f32], fused: bool) -> f32 {
     let n = src.len().min(f.len());
     let vec = if n >= 8 { n & !7 } else { n & !3 };
     let mut acc = [0.0f32; 4];
@@ -575,24 +612,29 @@ fn neon_dot_f32(src: &[f32], f: &[f32]) -> f32 {
     }
     let mut v = (acc[0] + acc[1]) + (acc[2] + acc[3]);
     for (s, c) in src[vec..n].iter().zip(&f[vec..n]) {
-        v = s.mul_add(*c, v);
+        v = if fused { s.mul_add(*c, v) } else { v + *s * *c };
     }
     v
 }
 
-/// [`SumOrder::Neon`] for `f64` with one filter: even taps in one accumulator, odd
-/// taps in the other.
+/// [`SumOrder::Neon`] for `f64` with one filter (C code): even taps in one
+/// accumulator, odd taps in the other.
 #[inline(always)]
-fn neon_dot_f64(src: &[f64], f: &[f64]) -> f64 {
+fn neon_dot_f64(src: &[f64], f: &[f64], fused: bool) -> f64 {
     let (mut v, mut v2) = (0.0f64, 0.0f64);
     let (sc, fc) = (src.chunks_exact(2), f.chunks_exact(2));
     let (sr, fr) = (sc.remainder(), fc.remainder());
     for (s, c) in sc.zip(fc) {
-        v = s[0].mul_add(c[0], v);
-        v2 = s[1].mul_add(c[1], v2);
+        if fused {
+            v = s[0].mul_add(c[0], v);
+            v2 = s[1].mul_add(c[1], v2);
+        } else {
+            v += s[0] * c[0];
+            v2 += s[1] * c[1];
+        }
     }
     if let (Some(s), Some(c)) = (sr.first(), fr.first()) {
-        v = s.mul_add(*c, v);
+        v = if fused { s.mul_add(*c, v) } else { v + *s * *c };
     }
     v + v2
 }
@@ -628,7 +670,10 @@ impl FastRun for f32 {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            if !blend && k.0.order == SumOrder::Neon && k.0.taps >= 8 {
+            // the kernel alone when the taps are a multiple of eight; else the order
+            // decides how the rest is added
+            let neon = k.0.order == SumOrder::Neon || (k.0.order == SumOrder::NeonUnfused && k.0.taps % 8 == 0);
+            if !blend && neon && k.0.taps >= 8 {
                 return neon::run_f32(k.0, src, out, pos);
             }
             run_portable(k, src, out, pos, blend)
@@ -691,7 +736,7 @@ mod neon {
         }
         for o in quads.into_remainder() {
             let row = pos.index as usize * alloc;
-            *o = super::neon_dot_f32(&src[pos.sample..pos.sample + taps], &k.bank[row..row + taps]);
+            *o = super::neon_dot_f32(&src[pos.sample..pos.sample + taps], &k.bank[row..row + taps], true);
             k.advance(&mut pos);
         }
         pos
@@ -760,7 +805,7 @@ impl<T: SwrSample> SwrResampler<T> {
         if (np + 1).saturating_mul(alloc) > 1 << 28 {
             return Err(Error::arg("resampler: filter bank too large (lower phase_shift or filter_size)"));
         }
-        let (tab, norm) = prototype(taps, np, factor, cfg.filter_type, cfg.kaiser_beta);
+        let (tab, norm) = prototype(taps, np, factor, cfg.filter_type, cfg.kaiser_beta, order.contracted());
         let mut bank = vec![T::Coef::default(); (np + 1) * alloc];
         for (ph, row) in tab.iter().enumerate() {
             for (i, v) in row.iter().enumerate() {
@@ -969,8 +1014,9 @@ mod tests {
     use super::*;
     use crate::testutil::{noise, program};
 
-    const ORDERS: [SumOrder; 5] = [
+    const ORDERS: [SumOrder; 6] = [
         SumOrder::Neon,
+        SumOrder::NeonUnfused,
         SumOrder::X86 { wide: false, fused: false },
         SumOrder::X86 { wide: true, fused: false },
         SumOrder::X86 { wide: false, fused: true },
