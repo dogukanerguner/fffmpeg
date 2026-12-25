@@ -93,6 +93,14 @@ fi
     echo '```'
     cargo test --release --target-dir target/probe -p fffmpeg-h264 --test robustness -- --nocapture 2>&1 | grep -E 'checksum|test result|panicked' | cut -c1-200
     echo '```'
+    echo
+    echo "### The same tests as they are on the main branch, three times"
+    echo
+    echo '```'
+    for i in 1 2 3; do
+        (cd target/main-src && cargo test --release --target-dir "$root/target/probe-main" -p fffmpeg-h264 --test robustness 2>&1) | grep -E 'test result|panicked|left:|right:|frame size' | cut -c1-200
+    done
+    echo '```'
 } >>"$rep"
 rm -f "$clip"
 cat "$rep"
