@@ -38,6 +38,7 @@ root=$(pwd)
 build target/probe ""
 build target/probe-nopf "--cfg h264_no_prefetch"
 build target/probe-sig "--cfg h264_sig_rust"
+build target/probe-norc "--cfg h264_no_row_copy"
 # The decoder of the main branch, for comparison in the same run.
 main=""
 if git fetch -q --depth 1 origin main 2>/dev/null && git worktree add -q -f target/main-src FETCH_HEAD 2>/dev/null; then
@@ -95,11 +96,12 @@ done
     echo "| configuration | wall s | CPU s |"
     echo "|---|---|---|"
 } >>"$rep"
-for pass in 1 2; do
+for pass in 1 2 3; do
     best_of "ffmpeg ($pass)" ffmpeg -v error -hwaccel none -i "$clip" -an -f null -
     [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream --threads 0
     best_of "native ($pass)" "$bin" "$clip" --stream --threads 0
     best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream --threads 0
+    best_of "native, frame copied at the end ($pass)" target/probe-norc/release/examples/decode_bench "$clip" --stream --threads 0
     best_of "fffmpeg command ($pass)" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
 done
 

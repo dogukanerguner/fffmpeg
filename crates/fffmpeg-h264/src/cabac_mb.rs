@@ -428,7 +428,8 @@ impl Ctx {
                 // The loop below, in assembly.
                 #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable), not(h264_sig_rust)))]
                 {
-                    n = cabac.significance_map(st.as_mut_ptr().add(sig), st.as_mut_ptr().add(last), last_pos, index);
+                    debug_assert!(last == sig + crate::cabac::LAST_AFTER_SIG);
+                    n = cabac.significance_map(st.as_mut_ptr().add(sig), last_pos, index);
                     ended = true;
                 }
             } else {

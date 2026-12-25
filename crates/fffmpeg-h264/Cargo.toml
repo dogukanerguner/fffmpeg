@@ -17,4 +17,4 @@ fffmpeg-formats = { path = "../fffmpeg-formats" }
 [lints.rust]
 # `--cfg h264_cabac_portable` builds the portable CABAC decision instead of the
 # hand-written one of the target, to compare the two (see scripts/h264_probe.sh).
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(h264_cabac_portable)', 'cfg(h264_no_prefetch)', 'cfg(h264_sig_rust)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(h264_cabac_portable)', 'cfg(h264_no_prefetch)', 'cfg(h264_sig_rust)', 'cfg(h264_no_row_copy)'] }

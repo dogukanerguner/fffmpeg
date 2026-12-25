@@ -12,6 +12,11 @@ use crate::cabac_tables::{CABAC_INIT, RANGE_LPS};
 /// Number of context variables used by frame-coded 4:2:0 streams (ctxIdx 0..=459).
 pub const NUM_CTX: usize = 460;
 
+/// The context of `last_significant_coeff_flag` for a scan position of a 4x4 block
+/// lies this many contexts after that of `significant_coeff_flag` (frame and field
+/// macroblocks, every block category).
+pub const LAST_AFTER_SIG: usize = 61;
+
 const fn build_trans() -> [u8; 256] {
     const LPS_NEXT: [u8; 64] = [
         0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23,
@@ -258,55 +263,57 @@ impl Cabac {
     }
 
     /// The significance map of a block whose contexts follow the scan position
-    /// (everything but 8x8 blocks): `sig` and `last` point at the contexts of
-    /// `significant_coeff_flag` and `last_significant_coeff_flag` for position 0,
+    /// (everything but 8x8 blocks): `sig` points at the context of
+    /// `significant_coeff_flag` for position 0, with that of
+    /// `last_significant_coeff_flag` [`LAST_AFTER_SIG`] states further on, and
     /// `last_pos` is the last scan position. Writes the positions of the significant
     /// coefficients to `index` in increasing order and returns their number.
     ///
     /// One bin per iteration, with no branch on its value: after the bin at position
     /// `p` the next one is the last flag of `p` (after a 1 significance bin) or the
-    /// significance bin of `p + 1`, and context pointer and state are selected.
-    /// Written in assembly because the loop needs every general register: compiled
-    /// from Rust, range, bit count and the states went through the stack for each bin.
+    /// significance bin of `p + 1`. What limits the speed is how soon the state of
+    /// that next bin is known, so both candidates are loaded one bin ahead and, since
+    /// the more probable symbol is known beforehand, arranged as "state after an
+    /// MPS" and "state after an LPS": the comparison of the decision then selects the
+    /// next state directly. Written in assembly because the loop needs every general
+    /// register: compiled from Rust, range, bit count and the states went through
+    /// the stack for each bin.
     ///
     /// # Safety
-    /// `sig` must be valid for `last_pos + 1` states and `last` for `last_pos`,
-    /// `index` for `last_pos + 1` bytes, and `last_pos` must be at least 1.
+    /// `sig` must point into an array of states with `last_pos + 2` states readable
+    /// from `sig` and from `sig + LAST_AFTER_SIG` (the two beyond the contexts of the
+    /// block are loaded and not used), `index` must be valid for `last_pos + 1`
+    /// bytes, and `last_pos` must be at least 1.
     #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable), not(h264_sig_rust)))]
-    #[inline(never)]
-    pub unsafe fn significance_map(
-        &mut self,
-        sig: *mut State,
-        last: *mut State,
-        last_pos: usize,
-        index: *mut u8,
-    ) -> usize {
+    #[inline(always)]
+    pub unsafe fn significance_map(&mut self, sig: *mut State, last_pos: usize, index: *mut u8) -> usize {
         use std::mem::offset_of;
+        let (mut v, mut r, mut avail) = (self.value, self.range, self.avail as u32 as u64);
         let n: usize;
         // SAFETY: memory is read and written only through the pointers of the
-        // contract, `self` and the table of successor states; `rbx` and `rbp`, which
-        // cannot be operands, are saved on the stack and restored, as is the stack
-        // pointer. Registers:
-        //   r9 value, r10 range, r12 bit count, r11 state of the bin, r15 its context,
-        //   r13 position, r14 1 for a last flag, r8 next entry of `index`;
-        //   rax, rbx, rbp, rdi, rcx scratch.
-        // Stack: [rsp] successor table, [rsp + 8] last position, [rsp + 16] `index`,
-        // [rsp + 24] `self`.
+        // contract, `self` (position of the next refill) and the table of successor
+        // states; `rbx` and `rbp`, which cannot be operands, are saved on the stack
+        // and restored, as is the stack pointer. Registers:
+        //   r9 value, r10 range, r12 bit count, r11 state of the bin, r13 context of
+        //   the significance bin of the position, r14 1 for a last flag,
+        //   r15 state of the significance bin of the next position,
+        //   rsi state of the last flag of the position, rdx next state after an LPS,
+        //   r8 next entry of `index`; rax, rbx, rbp, rdi, rcx scratch.
+        // Stack: [rsp] successor table, [rsp + 8] context of the last position,
+        // [rsp + 16] `index`, [rsp + 24] `self`, [rsp + 32] `sig`.
         unsafe {
             std::arch::asm!(
                 "push rbx",
                 "push rbp",
+                "push r13",
                 "push rdi",
                 "push r8",
                 "push rcx",
-                "push r9",
-                "mov r9, qword ptr [rdi + {VALUE}]",
-                "mov r10, qword ptr [rdi + {RANGE}]",
-                "mov r12d, dword ptr [rdi + {AVAIL}]",
-                "xor r13d, r13d",
+                "push rax",
+                "mov r11, qword ptr [r13]",
+                "mov r15, qword ptr [r13 + 8]",
+                "mov rsi, qword ptr [r13 + {LAST}]",
                 "xor r14d, r14d",
-                "mov r15, rsi",
-                "mov r11, qword ptr [rsi]",
                 "2:",
                 // rangeTabLPS for the quarter of the range (its bits 6 and 7).
                 "mov rcx, r10",
@@ -327,6 +334,20 @@ impl Cabac {
                 "shr rdi, 48",
                 "shl rdi, 4",
                 "add rdi, qword ptr [rsp]",
+                // The state of the next bin, after an MPS (r11) and after an LPS
+                // (rdx): the last flag follows a 1 significance bin, which is the MPS
+                // when valMPS is 1; everything else is followed by the significance
+                // bin of the next position.
+                "mov ebp, edi",
+                "shr ebp, 4",
+                "and ebp, 1",
+                "lea ebp, [rbp + r14 * 2]",
+                "mov r11, r15",
+                "mov rdx, r15",
+                "cmp ebp, 1",
+                "cmove r11, rsi",
+                "test ebp, ebp",
+                "cmovz rdx, rsi",
                 // MPS range; one shift when it fell below 256 (top bit clear).
                 "mov rbp, r10",
                 "sub rbp, rax",
@@ -338,16 +359,20 @@ impl Cabac {
                 "cmovs r10, rbp",
                 "setns cl",
                 // LPS when the value is not below the MPS range.
-                "mov r11, qword ptr [rdi]",
                 "sub r9, rbp",
                 "cmovae r10, rax",
-                "cmovae r11, qword ptr [rdi + 8]",
+                "cmovae r11, rdx",
                 "cmovae ecx, ebx",
                 "lea rax, [r9 + rbp]",
                 "cmovb r9, rax",
                 "setae bl",
                 "shl r9, cl",
-                "mov qword ptr [r15], r11",
+                // The new state of the context of this bin.
+                "mov rax, qword ptr [rdi + rbx * 8]",
+                "lea rbp, [r13 + {LAST}]",
+                "test r14d, r14d",
+                "cmovz rbp, r13",
+                "mov qword ptr [rbp], rax",
                 // The bin: valMPS, inverted after an LPS.
                 "shr edi, 4",
                 "and edi, 1",
@@ -359,33 +384,32 @@ impl Cabac {
                 // A 1 last flag ends the map.
                 "test ebx, r14d",
                 "jnz 7f",
-                // Otherwise a 1 is a significance bin: record the position and go on
-                // to its last flag; after a 0 to the significance bin of the next
-                // position. Both states are loaded, one is kept.
-                "mov byte ptr [r8], r13b",
+                // Otherwise a 1 is a significance bin: record the position and stay
+                // for its last flag. After a 0 go on to the next position: the states
+                // loaded ahead are now those of the position after it.
+                "mov rax, r13",
+                "sub rax, qword ptr [rsp + 32]",
+                "shr eax, 3",
+                "mov byte ptr [r8], al",
                 "add r8, rbx",
-                "lea r15, [rsi + r13 * 8 + 8]",
-                "lea rax, [rdx + r13 * 8]",
-                "mov r11, qword ptr [r15]",
                 "test ebx, ebx",
-                "cmovnz r15, rax",
-                "cmovnz r11, qword ptr [rax]",
+                "cmovz r15, qword ptr [r13 + 16]",
+                "cmovz rsi, qword ptr [r13 + {LAST} + 8]",
                 "mov r14d, ebx",
                 "xor ebx, 1",
-                "add r13, rbx",
+                "lea r13, [r13 + rbx * 8]",
                 "cmp r13, qword ptr [rsp + 8]",
                 "jne 2b",
                 // The last position is significant without a flag.
-                "mov byte ptr [r8], r13b",
+                "mov rax, r13",
+                "sub rax, qword ptr [rsp + 32]",
+                "shr eax, 3",
+                "mov byte ptr [r8], al",
                 "inc r8",
                 "7:",
-                "mov rdi, qword ptr [rsp + 24]",
-                "mov qword ptr [rdi + {VALUE}], r9",
-                "mov qword ptr [rdi + {RANGE}], r10",
-                "mov dword ptr [rdi + {AVAIL}], r12d",
                 "mov rax, r8",
                 "sub rax, qword ptr [rsp + 16]",
-                "add rsp, 32",
+                "add rsp, 40",
                 "pop rbp",
                 "pop rbx",
                 "jmp 9f",
@@ -408,27 +432,28 @@ impl Cabac {
                 "add r12d, 32",
                 "jmp 3b",
                 "9:",
-                VALUE = const offset_of!(Cabac, value),
-                RANGE = const offset_of!(Cabac, range),
-                AVAIL = const offset_of!(Cabac, avail),
+                LAST = const LAST_AFTER_SIG * 8,
                 POS = const offset_of!(Cabac, pos),
                 MAX_POS = const offset_of!(Cabac, max_pos),
                 PTR = const offset_of!(Cabac, ptr),
+                inout("r9") v,
+                inout("r10") r,
+                inout("r12") avail,
                 inout("rdi") self as *mut Cabac => _,
-                inout("rsi") sig => _,
-                inout("rdx") last => _,
-                inout("rcx") last_pos => _,
+                inout("r13") sig => _,
+                inout("rcx") sig.add(last_pos) => _,
                 inout("r8") index => _,
-                inout("r9") NEXT.0.as_ptr() => _,
-                out("rax") n,
-                out("r10") _,
+                inout("rax") NEXT.0.as_ptr() => n,
                 out("r11") _,
-                out("r12") _,
-                out("r13") _,
                 out("r14") _,
                 out("r15") _,
+                out("rsi") _,
+                out("rdx") _,
             );
         }
+        self.value = v;
+        self.range = r;
+        self.avail = avail as i32;
         n
     }
 

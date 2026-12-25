@@ -211,22 +211,94 @@ pub unsafe fn finish_frame_planes(planes: &mut [Plane], mb_h: usize, crop: [usiz
     }
 }
 
+/// The visible rectangle of each plane: (first column, first row, width, height).
+fn visible(buf: &PicBuf, crop: [usize; 4]) -> [(usize, usize, usize, usize); 3] {
+    let (w, h) = (buf.mb_w * 16 - crop[0] - crop[1], buf.mb_h * 16 - crop[2] - crop[3]);
+    let c = (crop[0] / 2, crop[2] / 2, w.div_ceil(2), h.div_ceil(2));
+    [(crop[0], crop[2], w, h), c, c]
+}
+
+/// Copy rows `from..to` (counted in the whole plane) of plane `p` of a picture into
+/// the tight plane at `dst`, as far as they are visible.
+///
+/// # Safety
+/// The rows must be final, and `dst` valid for the visible part of the plane.
+unsafe fn copy_rows(buf: &PicBuf, crop: [usize; 4], p: usize, dst: *mut u8, from: usize, to: usize) {
+    let (x0, y0, w, h) = visible(buf, crop)[p];
+    for y in from.max(y0)..to.min(y0 + h) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::ptr::copy_nonoverlapping(buf.row(p, x0, y, w).as_ptr(), dst.add((y - y0) * w), w) };
+    }
+}
+
 /// Copy the visible part of a finished picture into tight planes (reusing the storage
 /// of `planes` when it comes from [`alloc_frame_planes`]: all output planes of a stream
 /// then have the same allocation size, which lets the allocator recycle them).
 pub fn copy_planes(buf: &PicBuf, crop: [usize; 4], planes: &mut Vec<Plane>) {
-    let (w, h) = (buf.mb_w * 16 - crop[0] - crop[1], buf.mb_h * 16 - crop[2] - crop[3]);
-    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    planes.resize_with(3, || Plane { data: Vec::new(), stride: 0 });
-    let dims = [(crop[0], crop[2], w, h), (crop[0] / 2, crop[2] / 2, cw, ch), (crop[0] / 2, crop[2] / 2, cw, ch)];
-    for (i, &(x0, y0, pw, ph)) in dims.iter().enumerate() {
-        let p = &mut planes[i];
-        p.stride = pw;
-        p.data.clear();
-        p.data.reserve(pw * ph);
-        for y in 0..ph {
-            // SAFETY: the caller passes a finished picture; the rows are inside it.
-            p.data.extend_from_slice(unsafe { buf.row(i, x0, y0 + y, pw) });
+    let out = RowOutput::new(buf, crop, planes);
+    // SAFETY: the caller passes a finished picture.
+    unsafe { out.finish(buf, crop, planes) };
+}
+
+/// Tight output planes that receive the rows of a picture as they become final:
+/// copied right after they were written, they come from the cache, which they have
+/// left by the time the whole picture is done.
+#[derive(Clone, Copy)]
+pub struct RowOutput {
+    dst: [*mut u8; 3],
+    /// Rows of each plane copied so far.
+    done: [usize; 3],
+}
+
+impl RowOutput {
+    /// Nowhere to copy to.
+    pub const NONE: RowOutput = RowOutput { dst: [std::ptr::null_mut(); 3], done: [0; 3] };
+
+    /// Make `planes` three empty planes with room for the visible part of `buf`. They
+    /// must not be touched until [`RowOutput::finish`].
+    pub fn new(buf: &PicBuf, crop: [usize; 4], planes: &mut Vec<Plane>) -> RowOutput {
+        planes.resize_with(3, || Plane { data: Vec::new(), stride: 0 });
+        let mut dst = [std::ptr::null_mut(); 3];
+        for (i, &(_, _, w, h)) in visible(buf, crop).iter().enumerate() {
+            let p = &mut planes[i];
+            p.stride = w;
+            p.data.clear();
+            p.data.reserve(w * h);
+            dst[i] = p.data.as_mut_ptr();
+        }
+        RowOutput { dst, done: [0; 3] }
+    }
+
+    /// Luma rows `0..to` (chroma: `0..to / 2`) of `buf` are final: copy the new ones.
+    ///
+    /// # Safety
+    /// As stated, and the planes given to [`RowOutput::new`] are untouched since.
+    pub unsafe fn rows_final(&mut self, buf: &PicBuf, crop: [usize; 4], to: usize) {
+        if self.dst[0].is_null() {
+            return;
+        }
+        for p in 0..3 {
+            let to = if p == 0 { to } else { to / 2 };
+            if to > self.done[p] {
+                // SAFETY: guaranteed by the caller.
+                unsafe { copy_rows(buf, crop, p, self.dst[p], self.done[p], to) };
+                self.done[p] = to;
+            }
+        }
+    }
+
+    /// The picture is finished: copy the remaining rows and give `planes` (those
+    /// given to [`RowOutput::new`]) their length.
+    ///
+    /// # Safety
+    /// As stated.
+    pub unsafe fn finish(mut self, buf: &PicBuf, crop: [usize; 4], planes: &mut [Plane]) {
+        // SAFETY: all rows of a finished picture are final.
+        unsafe { self.rows_final(buf, crop, buf.mb_h * 16) };
+        for (i, &(_, _, w, h)) in visible(buf, crop).iter().enumerate() {
+            debug_assert!(std::ptr::eq(planes[i].data.as_ptr(), self.dst[i]) && planes[i].data.capacity() >= w * h);
+            // SAFETY: all visible rows have been written into the reserved capacity.
+            unsafe { planes[i].data.set_len(w * h) };
         }
     }
 }
@@ -314,6 +386,9 @@ pub struct Ctx {
     pub cur_is_ref: bool,
     /// Luma rows of the current picture that are final and have their borders.
     pub final_rows: usize,
+    /// Where the final rows of the current picture are copied to, and its cropping.
+    pub row_out: RowOutput,
+    pub row_out_crop: [usize; 4],
 
     // ---- per picture macroblock tables ----
     /// Slice number of each macroblock, `u32::MAX` while not decoded.
@@ -530,6 +605,8 @@ impl Ctx {
             open: false,
             cur_is_ref: false,
             final_rows: 0,
+            row_out: RowOutput::NONE,
+            row_out_crop: [0; 4],
             slice_table: Vec::new(),
             qp_tab: Vec::new(),
             cbp_tab: Vec::new(),
@@ -672,7 +749,17 @@ impl Ctx {
         self.cur_mb_type = pic.mb_type();
         self.cur_buf = pic;
         self.cur_is_ref = st.is_ref;
+        self.row_out = RowOutput::NONE;
         self.begin_common(st);
+    }
+
+    /// Copy the rows of the current picture (a frame begun with
+    /// [`Ctx::begin_picture`]) into `out` as they become final. The caller completes
+    /// the copy with [`RowOutput::finish`] on [`Ctx::row_out`] after
+    /// [`Ctx::end_picture`].
+    pub fn set_row_output(&mut self, out: RowOutput, crop: [usize; 4]) {
+        self.row_out = out;
+        self.row_out_crop = crop;
     }
 
     /// Decode the next picture straight into the spare capacity of `planes` (allocated
@@ -871,6 +958,7 @@ impl Ctx {
             let buf = &*self.cur_buf;
             if self.structure == PICT_FRAME {
                 buf.extend_rows(self.final_rows, to);
+                self.row_out.rows_final(buf, self.row_out_crop, to);
                 buf.publish(if last { DONE } else { to as i32 });
             } else {
                 // The border above the frame repeats the first row of the top field, the
