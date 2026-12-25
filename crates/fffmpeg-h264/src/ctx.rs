@@ -401,7 +401,7 @@ pub struct Ctx {
     pub mb_field: bool,
     /// Per list, for luma and chroma: the cache lines (address / 64 of the first row)
     /// of the reference samples prefetched last.
-    pub prefetched: [[[usize; 3]; 2]; 2],
+    pub prefetched: [[[usize; 2]; 2]; 2],
     /// `MB_FIELD` for field macroblocks: merged into the stored macroblock type.
     pub type_or: u16,
     /// Macroblock-adaptive frames: row of the current macroblock pair, and whether the
@@ -576,7 +576,7 @@ impl Ctx {
             mb_y: 0,
             mb_xy: 0,
             mb_field: false,
-            prefetched: [[[0; 3]; 2]; 2],
+            prefetched: [[[0; 2]; 2]; 2],
             type_or: 0,
             pair_y: 0,
             mb_bottom: false,

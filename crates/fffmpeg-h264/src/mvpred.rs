@@ -13,7 +13,7 @@ fn median(a: i16, b: i16, c: i16) -> i16 {
 /// and waits until they have been written to the cache.
 #[inline(always)]
 fn at<T: Copy>(cache: &[T; 40], idx: usize) -> T {
-    if cfg!(h264_plain_cache_loads) {
+    if !cfg!(h264_exact_cache_loads) {
         return cache[idx];
     }
     // SAFETY: a plain read through a valid reference.
