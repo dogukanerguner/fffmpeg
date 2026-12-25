@@ -457,9 +457,12 @@ impl H264Decoder {
             // Jobs still decoding keep their pictures alive on their own.
             self.pics.clear();
         }
+        // Without a bitstream restriction only picture order count type 2 rules out
+        // reordering (Baseline streams reorder too, with several reference frames):
+        // every other stream gets the delay its level allows, as the standard infers.
         self.reorder_depth = if sps.bitstream_restriction {
             sps.num_reorder_frames as usize
-        } else if sps.poc_type == 2 || sps.profile_idc == 66 {
+        } else if sps.poc_type == 2 {
             0
         } else {
             sps.level_dpb_frames() as usize
