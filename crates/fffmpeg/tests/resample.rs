@@ -317,11 +317,13 @@ impl Report {
 }
 
 /// The bound where bit-exactness is not verified: 120 dB, except that 16-bit output
-/// may round a few samples the other way (one step of 2^-15 in every few hundred
-/// samples is 110 dB).
+/// may round samples the other way. That depends on how ffmpeg cuts the stream into
+/// blocks where its conversion to 16 bits does not round like its C code (AArch64):
+/// with ffmpeg 6.1, which reads PCM in other packets, up to a tenth of the samples
+/// of a downmix are one step of 2^-15 off (99 dB).
 fn loose(out_fmt: &str) -> f64 {
     if out_fmt == "s16" {
-        105.0
+        96.0
     } else {
         120.0
     }
