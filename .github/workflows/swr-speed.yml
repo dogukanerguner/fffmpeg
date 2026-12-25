@@ -76,11 +76,11 @@ jobs:
           ffmpeg -v error -y -i /tmp/f6.wav -c:a ac3 -b:a 448k /tmp/a6.ac3
           prof() {
             echo "=== profile: $*"
-            if perf record -e cpu-clock -F 2000 -g -o /tmp/perf.data -- $B -v error -y "$@" /tmp/o.wav > /dev/null 2>&1; then
+            if perf record -e cpu-clock -F 2000 -g -o /tmp/perf.data -- $B -v error -y "$@" /dev/shm/o.wav > /dev/null 2>&1; then
               perf report -i /tmp/perf.data --no-children --percent-limit 1.2 --stdio -g none 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-200 | head -n 40
             else
               echo "(perf unavailable, callgrind)"
-              valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out $B -v error -y "$@" /tmp/o.wav > /dev/null 2>&1 || true
+              valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out $B -v error -y "$@" /dev/shm/o.wav > /dev/null 2>&1 || true
               callgrind_annotate /tmp/cg.out 2>/dev/null | head -n 45 | cut -c1-220
             fi
           }
@@ -91,3 +91,5 @@ jobs:
           prof -i /tmp/s6.wav -ac 2
           prof -i /tmp/f6.wav
           prof -i /tmp/a6.ac3 -ac 2 -ar 16000
+          prof -i /tmp/a6.ac3 -ar 44100
+          prof -i /tmp/f6.wav -ar 96000 -c:a pcm_f32le

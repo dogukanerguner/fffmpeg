@@ -58,9 +58,12 @@ JOBS = [
 
 
 def run(binary, args):
-    out = p("out.wav")
+    # in memory where possible: the disk of a CI runner stalls writes at random
+    out = os.path.join("/dev/shm" if os.path.isdir("/dev/shm") else d, "swr_speed_out.wav")
     best = (1e9, 1e9)
     for _ in range(RUNS):
+        if os.path.exists(out):
+            os.remove(out)
         u0 = resource.getrusage(resource.RUSAGE_CHILDREN)
         t = time.perf_counter()
         r = subprocess.run([binary, "-v", "error", "-y", *args, out])

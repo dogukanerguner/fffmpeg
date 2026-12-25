@@ -467,7 +467,9 @@ mod x86 {
                         let row = pos.index as usize * alloc;
                         x[j] = src[pos.sample..pos.sample + taps].as_ptr();
                         f[j] = k.bank[row..row + if blend { alloc + taps } else { taps }].as_ptr();
-                        w[j] = pos.frac as $t * scale;
+                        if blend {
+                            w[j] = pos.frac as $t * scale;
+                        }
                         k.advance(&mut pos);
                     }
                     // SAFETY: every `x[j]` points to `taps` samples and every `f[j]` to
