@@ -800,6 +800,7 @@ fn cost(row: &[u8]) -> u32 {
     row.iter().map(|&v| (v as i8).unsigned_abs() as u32).sum()
 }
 
+#[inline(always)]
 fn f_sub(cur: &[u8], bpp: usize, out: &mut [u8]) {
     out[..bpp].copy_from_slice(&cur[..bpp]);
     for ((o, &c), &a) in out[bpp..].iter_mut().zip(&cur[bpp..]).zip(cur) {
@@ -807,12 +808,14 @@ fn f_sub(cur: &[u8], bpp: usize, out: &mut [u8]) {
     }
 }
 
+#[inline(always)]
 fn f_up(cur: &[u8], prev: &[u8], out: &mut [u8]) {
     for ((o, &c), &b) in out.iter_mut().zip(cur).zip(prev) {
         *o = c.wrapping_sub(b);
     }
 }
 
+#[inline(always)]
 fn f_avg(cur: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
     for i in 0..bpp {
         out[i] = cur[i].wrapping_sub(prev[i] >> 1);
@@ -822,6 +825,7 @@ fn f_avg(cur: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
     }
 }
 
+#[inline(always)]
 fn f_paeth(cur: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
     for i in 0..bpp {
         out[i] = cur[i].wrapping_sub(prev[i]);
@@ -833,6 +837,19 @@ fn f_paeth(cur: &[u8], prev: &[u8], bpp: usize, out: &mut [u8]) {
 
 /// Filter one row into `out` (`out[0]` is the filter type byte).
 fn filter_row(pred: Pred, cur: &[u8], prev: &[u8], bpp: usize, out: &mut [u8], scratch: &mut [Vec<u8>; 3]) {
+    crate::simd::png_filter_row(fffmpeg_core::cpu::tier(), pred, cur, prev, bpp, out, scratch)
+}
+
+/// The portable row filter; [`filter_row`] runs it compiled for the tier of the CPU.
+#[inline(always)]
+pub(crate) fn filter_row_portable(
+    pred: Pred,
+    cur: &[u8],
+    prev: &[u8],
+    bpp: usize,
+    out: &mut [u8],
+    scratch: &mut [Vec<u8>; 3],
+) {
     let n = cur.len();
     let (ft, body) = out.split_at_mut(1);
     match pred {
@@ -1298,6 +1315,37 @@ pub(crate) fn make_apng_decoder(p: &CodecParameters, _o: &Options) -> Result<Box
 mod tests {
     use super::*;
     use crate::testutil::*;
+
+    /// Every tier the CPU can run filters a row to the same bytes as the portable code.
+    #[test]
+    fn row_filters_match_on_every_tier() {
+        use fffmpeg_core::cpu::{available, Tier};
+        let mut seed = 0x0BAD_5EEDu32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for bpp in [1usize, 2, 3, 4, 6, 8] {
+            for px in [1usize, 2, 5, 11, 16, 33, 100] {
+                let n = bpp * px;
+                // Smooth rows (so that every filter wins somewhere) with some noise.
+                let prev: Vec<u8> = (0..n).map(|i| (i * 3 / bpp) as u8 ^ (rnd() & 3)).collect();
+                let cur: Vec<u8> =
+                    (0..n).map(|i| if px % 2 == 0 { rnd() } else { (i * 5 / bpp) as u8 ^ (rnd() & 7) }).collect();
+                for pred in [Pred::None, Pred::Sub, Pred::Up, Pred::Avg, Pred::Paeth, Pred::Mixed] {
+                    let run = |t: Tier| {
+                        let mut out = vec![0xEE; n + 1];
+                        crate::simd::png_filter_row(t, pred, &cur, &prev, bpp, &mut out, &mut Default::default());
+                        out
+                    };
+                    let want = run(Tier::Scalar);
+                    for t in available() {
+                        assert_eq!(run(t), want, "{t:?} {pred:?} bpp {bpp} n {n}");
+                    }
+                }
+            }
+        }
+    }
 
     fn roundtrip(fmt: PixelFormat, w: usize, h: usize, o: &EncOptions) {
         let f = test_frame(fmt, w, h);

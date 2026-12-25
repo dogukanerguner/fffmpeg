@@ -1,6 +1,7 @@
 //! `hue`: rotate the chroma plane (hue), scale it (saturation) and offset luma (brightness).
 use super::lrint;
 use crate::common::{self, VideoFilter, PAR_THRESHOLD};
+use fffmpeg_core::cpu::{self, Tier};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{Error, Filter, LinkInfo, Options, PixelFormat, Registry, Result, VideoFrame};
 use rayon::prelude::*;
@@ -37,8 +38,8 @@ struct Hue {
 }
 
 /// Rotate/scale one row pair of chroma: 16.16 fixed point around 128.
-#[inline]
-fn rotate_row(u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
+#[inline(always)]
+fn rotate_row_portable(u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
     const RND: i32 = (128 << 16) + (1 << 15);
     for (pu, pv) in u.iter_mut().zip(v.iter_mut()) {
         let a = *pu as i32 - 128;
@@ -46,6 +47,42 @@ fn rotate_row(u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
         *pu = ((c * a - s * b + RND) >> 16).clamp(0, 255) as u8;
         *pv = ((s * a + c * b + RND) >> 16).clamp(0, 255) as u8;
     }
+}
+
+/// [`rotate_row_portable`] compiled for the instruction set of `tier` (capped at what
+/// the CPU supports). The loop is all 32-bit multiplies and clamps, which baseline
+/// x86-64 (SSE2) has no instruction for: `pmulld`, `pminsd` and `packusdw` arrive
+/// with SSE4.1, eight lanes with AVX2. Integer code, so every tier gives the same bytes.
+#[inline]
+fn rotate_row(tier: Tier, u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn avx2(u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
+            rotate_row_portable(u, v, c, s)
+        }
+        #[target_feature(enable = "sse4.1")]
+        fn sse41(u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
+            rotate_row_portable(u, v, c, s)
+        }
+        let tier = tier.min(cpu::detected());
+        if tier >= Tier::Avx2 {
+            // SAFETY: the running CPU supports AVX2 (`cpu::detected` says so).
+            return unsafe { avx2(u, v, c, s) };
+        }
+        if tier >= Tier::Sse41 {
+            // SAFETY: the running CPU supports SSE4.1 (`cpu::detected` says so).
+            return unsafe { sse41(u, v, c, s) };
+        }
+    }
+    let _ = tier;
+    // Not inlined on purpose: as a function of its own the two rows are known not to
+    // overlap (`&mut` arguments), which the interleaved stores need to vectorise.
+    #[inline(never)]
+    fn base(u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
+        rotate_row_portable(u, v, c, s)
+    }
+    base(u, v, c, s)
 }
 
 impl VideoFilter for Hue {
@@ -97,10 +134,11 @@ impl VideoFilter for Hue {
             let (us, vs) = (up[0].stride.max(1), vp[0].stride.max(1));
             // Bands of rows keep the task count low; each band walks its row pairs.
             let rows = common::band_rows(ch);
+            let tier = cpu::tier();
             let band = |(ub, vb): (&mut [u8], &mut [u8])| {
                 for (u, v) in ub.chunks_mut(us).zip(vb.chunks_mut(vs)) {
                     let n = cw.min(u.len()).min(v.len());
-                    rotate_row(&mut u[..n], &mut v[..n], c, s);
+                    rotate_row(tier, &mut u[..n], &mut v[..n], c, s);
                 }
             };
             let (ulen, vlen) = ((us * ch).min(up[0].data.len()), (vs * ch).min(vp[0].data.len()));
@@ -120,6 +158,32 @@ impl VideoFilter for Hue {
 mod tests {
     use crate::testutil::*;
     use fffmpeg_core::PixelFormat;
+
+    #[test]
+    fn every_tier_rotates_like_the_portable_code() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for n in [0, 1, 7, 16, 31, 64, 97, 333] {
+            let (u, v): (Vec<u8>, Vec<u8>) = (0..n).map(|_| (rnd(), rnd())).unzip();
+            for (c, s) in [(78643, 0), (0, 65536), (-46341, 46341), (655360, -655360), (1, -1), (-655360, 655360)] {
+                // The definition, one sample at a time.
+                let rot = |a: u8, b: u8, c: i32, s: i32| {
+                    let (a, b) = (a as i64 - 128, b as i64 - 128);
+                    ((c as i64 * a + s as i64 * b + (128 << 16) + (1 << 15)) >> 16).clamp(0, 255) as u8
+                };
+                let wu: Vec<u8> = u.iter().zip(&v).map(|(a, b)| rot(*a, *b, c, -s)).collect();
+                let wv: Vec<u8> = u.iter().zip(&v).map(|(a, b)| rot(*a, *b, s, c)).collect();
+                for t in fffmpeg_core::cpu::available() {
+                    let (mut gu, mut gv) = (u.clone(), v.clone());
+                    super::rotate_row(t, &mut gu, &mut gv, c, s);
+                    assert_eq!((&gu, &gv), (&wu, &wv), "{t:?} n {n} c {c} s {s}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn identity_and_timestamps() {

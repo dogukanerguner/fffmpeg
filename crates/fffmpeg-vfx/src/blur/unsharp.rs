@@ -5,6 +5,7 @@
 //! 16.16 fixed point.
 use super::{clamp_idx, map_planes, Pool};
 use crate::common::{self, VideoFilter};
+use fffmpeg_core::cpu::{self, Tier};
 use fffmpeg_core::{Error, Filter, Options, PixelFormat, Plane, Registry, Result, VideoFrame};
 use rayon::prelude::*;
 
@@ -107,8 +108,9 @@ impl VideoFilter for Unsharp {
                 mask |= 1 << p;
             }
         }
+        let tier = cpu::tier();
         map_planes(&mut frame, mask, &mut self.pool, |p, w, h, src, dst| {
-            unsharp_plane(src, dst, w, h, params[kind(p)])
+            unsharp_plane(tier, src, dst, w, h, params[kind(p)])
         });
         out.push(frame);
         Ok(())
@@ -135,73 +137,138 @@ struct Scratch {
     acc64: Vec<u64>,
 }
 
-fn unsharp_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, p: Param) {
-    let (sx, sy, amount) = (p.sx, p.sy, p.amount);
-    let kx = binomial(2 * sx);
-    let ky = binomial(2 * sy);
-    let bits = (2 * (sx + sy)) as u32;
-    let wide = bits + 8 > 32;
-    let half32 = if wide { 0 } else { 1u32 << (bits - 1) };
-    let half64 = 1u64 << (bits - 1);
-    let (ss, sdata) = (src.stride, &src.data);
+/// Everything a band of [`unsharp_plane`] needs.
+struct Job<'a> {
+    sdata: &'a [u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    sx: usize,
+    sy: usize,
+    amount: i32,
+    kx: Vec<u32>,
+    ky: Vec<u32>,
+    bits: u32,
+    /// Rows per band.
+    band: usize,
+}
+
+impl Job<'_> {
+    /// Rows `bi * band ..` of the output (`out` holds whole rows).
+    #[inline(always)]
+    fn band_portable(&self, sc: &mut Scratch, bi: usize, out: &mut [u8]) {
+        let Job { sdata, ss, w, h, sx, sy, amount, bits, .. } = *self;
+        let (kx, ky) = (&self.kx, &self.ky);
+        let wide = bits + 8 > 32;
+        let half32 = if wide { 0 } else { 1u32 << (bits - 1) };
+        let half64 = 1u64 << (bits - 1);
+        let y0 = bi * self.band;
+        let rows = out.len() / w;
+        let lo = y0.saturating_sub(sy);
+        let hi = (y0 + rows - 1 + sy).min(h - 1);
+        sc.hs.clear();
+        sc.hs.resize((hi - lo + 1) * w, 0);
+        // Horizontal pass of every source row this band needs.
+        for (i, hrow) in sc.hs.chunks_mut(w).enumerate() {
+            let srow = &sdata[(lo + i) * ss..(lo + i) * ss + w];
+            sc.pad[..sx].fill(srow[0]);
+            sc.pad[sx..sx + w].copy_from_slice(srow);
+            sc.pad[sx + w..].fill(srow[w - 1]);
+            for (k, c) in kx.iter().enumerate() {
+                // (Coefficients by value: a load per sample could alias the stores.)
+                let c = *c;
+                for (a, s) in hrow.iter_mut().zip(&sc.pad[k..k + w]) {
+                    *a += c * *s as u32;
+                }
+            }
+        }
+        let hs = &sc.hs;
+        for (i, drow) in out.chunks_mut(w).enumerate() {
+            let y = (y0 + i) as isize;
+            let srow = &sdata[(y0 + i) * ss..(y0 + i) * ss + w];
+            if !wide {
+                sc.acc.fill(0);
+                for (k, c) in ky.iter().enumerate() {
+                    let r = clamp_idx(y + k as isize - sy as isize, h) - lo;
+                    let c = *c;
+                    for (a, v) in sc.acc.iter_mut().zip(&hs[r * w..r * w + w]) {
+                        *a += c * *v;
+                    }
+                }
+                for ((d, s), a) in drow.iter_mut().zip(srow).zip(sc.acc.iter()) {
+                    let blur = ((*a + half32) >> bits) as i32;
+                    let s = *s as i32;
+                    *d = (s + (((s - blur) * amount) >> 16)).clamp(0, 255) as u8;
+                }
+            } else {
+                sc.acc64.clear();
+                sc.acc64.resize(w, 0);
+                for (k, c) in ky.iter().enumerate() {
+                    let r = clamp_idx(y + k as isize - sy as isize, h) - lo;
+                    let c = *c as u64;
+                    for (a, v) in sc.acc64.iter_mut().zip(&hs[r * w..r * w + w]) {
+                        *a += c * *v as u64;
+                    }
+                }
+                for ((d, s), a) in drow.iter_mut().zip(srow).zip(sc.acc64.iter()) {
+                    let blur = ((*a + half64) >> bits) as i32;
+                    let s = *s as i32;
+                    *d = (s + (((s - blur) * amount) >> 16)).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+
+    /// [`Job::band_portable`] compiled for the instruction set of `tier` (capped at
+    /// what the CPU supports). The loops are 32-bit multiply-accumulates and a clamp,
+    /// for which baseline x86-64 (SSE2) has no instructions: `pmulld`, `pmovzxbd` and
+    /// `pminsd` arrive with SSE4.1, eight lanes with AVX2. Integer code, so every
+    /// tier gives the same bytes.
+    fn run_band(&self, tier: Tier, sc: &mut Scratch, bi: usize, out: &mut [u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            #[target_feature(enable = "avx2")]
+            fn avx2(job: &Job, sc: &mut Scratch, bi: usize, out: &mut [u8]) {
+                job.band_portable(sc, bi, out)
+            }
+            #[target_feature(enable = "sse4.1")]
+            fn sse41(job: &Job, sc: &mut Scratch, bi: usize, out: &mut [u8]) {
+                job.band_portable(sc, bi, out)
+            }
+            let tier = tier.min(cpu::detected());
+            if tier >= Tier::Avx2 {
+                // SAFETY: the running CPU supports AVX2 (`cpu::detected` says so).
+                return unsafe { avx2(self, sc, bi, out) };
+            }
+            if tier >= Tier::Sse41 {
+                // SAFETY: the running CPU supports SSE4.1 (`cpu::detected` says so).
+                return unsafe { sse41(self, sc, bi, out) };
+            }
+        }
+        let _ = tier;
+        self.band_portable(sc, bi, out)
+    }
+}
+
+fn unsharp_plane(tier: Tier, src: &Plane, dst: &mut Plane, w: usize, h: usize, p: Param) {
+    let (sx, sy) = (p.sx, p.sy);
     let band = common::band_rows(h).min(32);
+    let job = Job {
+        sdata: &src.data,
+        ss: src.stride,
+        w,
+        h,
+        sx,
+        sy,
+        amount: p.amount,
+        kx: binomial(2 * sx),
+        ky: binomial(2 * sy),
+        bits: (2 * (sx + sy)) as u32,
+        band,
+    };
     dst.data.par_chunks_mut(band * w).enumerate().for_each_init(
         || Scratch { pad: vec![0u8; w + 2 * sx], hs: Vec::new(), acc: vec![0u32; w], acc64: Vec::new() },
-        |sc, (bi, out)| {
-            let y0 = bi * band;
-            let rows = out.len() / w;
-            let lo = y0.saturating_sub(sy);
-            let hi = (y0 + rows - 1 + sy).min(h - 1);
-            sc.hs.clear();
-            sc.hs.resize((hi - lo + 1) * w, 0);
-            // Horizontal pass of every source row this band needs.
-            for (i, hrow) in sc.hs.chunks_mut(w).enumerate() {
-                let srow = &sdata[(lo + i) * ss..(lo + i) * ss + w];
-                sc.pad[..sx].fill(srow[0]);
-                sc.pad[sx..sx + w].copy_from_slice(srow);
-                sc.pad[sx + w..].fill(srow[w - 1]);
-                for (k, c) in kx.iter().enumerate() {
-                    for (a, s) in hrow.iter_mut().zip(&sc.pad[k..k + w]) {
-                        *a += *c * *s as u32;
-                    }
-                }
-            }
-            let hs = &sc.hs;
-            let hrow = |i: isize| {
-                let y = clamp_idx(i, h) - lo;
-                &hs[y * w..y * w + w]
-            };
-            for (i, drow) in out.chunks_mut(w).enumerate() {
-                let y = (y0 + i) as isize;
-                let srow = &sdata[(y0 + i) * ss..(y0 + i) * ss + w];
-                if !wide {
-                    sc.acc.fill(0);
-                    for (k, c) in ky.iter().enumerate() {
-                        for (a, v) in sc.acc.iter_mut().zip(hrow(y + k as isize - sy as isize)) {
-                            *a += *c * *v;
-                        }
-                    }
-                    for ((d, s), a) in drow.iter_mut().zip(srow).zip(sc.acc.iter()) {
-                        let blur = ((*a + half32) >> bits) as i32;
-                        let s = *s as i32;
-                        *d = (s + (((s - blur) * amount) >> 16)).clamp(0, 255) as u8;
-                    }
-                } else {
-                    sc.acc64.clear();
-                    sc.acc64.resize(w, 0);
-                    for (k, c) in ky.iter().enumerate() {
-                        for (a, v) in sc.acc64.iter_mut().zip(hrow(y + k as isize - sy as isize)) {
-                            *a += *c as u64 * *v as u64;
-                        }
-                    }
-                    for ((d, s), a) in drow.iter_mut().zip(srow).zip(sc.acc64.iter()) {
-                        let blur = ((*a + half64) >> bits) as i32;
-                        let s = *s as i32;
-                        *d = (s + (((s - blur) * amount) >> 16)).clamp(0, 255) as u8;
-                    }
-                }
-            }
-        },
+        |sc, (bi, out)| job.run_band(tier, sc, bi, out),
     );
 }
 
@@ -209,6 +276,33 @@ fn unsharp_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, p: Param) {
 mod tests {
     use super::*;
     use crate::testutil::*;
+
+    /// Every tier the CPU can run gives the bytes of the portable code, for 32-bit and
+    /// 64-bit accumulators, sharpening and blurring.
+    #[test]
+    fn every_tier_matches_portable() {
+        let mut seed = 0x1357_9BDFu32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for (w, h) in [(1, 1), (5, 3), (33, 17), (64, 40), (131, 70)] {
+            let ss = w + 3;
+            let src = Plane { data: (0..ss * h).map(|_| rnd()).collect(), stride: ss };
+            for (sx, sy, amount) in [(2, 2, 65536), (1, 4, -78643), (6, 6, 163840), (11, 11, 327680), (11, 1, -131072)]
+            {
+                let run = |t: Tier| {
+                    let mut dst = Plane { data: vec![0x55; w * h], stride: w };
+                    unsharp_plane(t, &src, &mut dst, w, h, Param { sx, sy, amount });
+                    dst.data
+                };
+                let want = run(Tier::Scalar);
+                for t in cpu::available() {
+                    assert_eq!(run(t), want, "{t:?} {w}x{h} {sx}/{sy} amount {amount}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn binomials() {

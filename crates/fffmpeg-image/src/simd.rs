@@ -11,6 +11,39 @@
 //! access goes through bounds checked slices.
 #![allow(unsafe_code)]
 
+/// [`filter_row_portable`](crate::png::filter_row_portable) compiled for the
+/// instruction set of `tier` (capped at what the running CPU supports). The filters and
+/// their cost are byte loops the compiler vectorises: with AVX2 they run 32 samples per
+/// step and get `pabsb` / `pblendvb`, which the x86-64 baseline (SSE2) lacks. Integer
+/// code, so every tier gives the same bytes.
+pub(crate) fn png_filter_row(
+    tier: fffmpeg_core::cpu::Tier,
+    pred: crate::png::Pred,
+    cur: &[u8],
+    prev: &[u8],
+    bpp: usize,
+    out: &mut [u8],
+    scratch: &mut [Vec<u8>; 3],
+) {
+    use crate::png::filter_row_portable;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::png::Pred;
+        use fffmpeg_core::cpu::{detected, Tier};
+        // The portable function is `#[inline(always)]`: its body is compiled again here.
+        #[target_feature(enable = "avx2")]
+        fn avx2(pred: Pred, cur: &[u8], prev: &[u8], bpp: usize, out: &mut [u8], scratch: &mut [Vec<u8>; 3]) {
+            filter_row_portable(pred, cur, prev, bpp, out, scratch)
+        }
+        if tier.min(detected()) >= Tier::Avx2 {
+            // SAFETY: the running CPU supports AVX2 (`cpu::detected` says so).
+            return unsafe { avx2(pred, cur, prev, bpp, out, scratch) };
+        }
+    }
+    let _ = tier;
+    filter_row_portable(pred, cur, prev, bpp, out, scratch)
+}
+
 /// Continue a CRC-32 (IEEE) with hardware support. `None` when this build / CPU / input
 /// length has none.
 #[inline]
