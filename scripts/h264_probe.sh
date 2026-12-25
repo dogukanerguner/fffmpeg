@@ -37,8 +37,12 @@ build() { # build DIR RUSTFLAGS
 }
 build target/probe "$base_flags"
 build target/probe-portable "$base_flags --cfg h264_cabac_portable"
+RUSTFLAGS="$base_flags" cargo build --release --target-dir target/probe -p fffmpeg >"$out/build-cli.log" 2>&1 ||
+    { tail -n 40 "$out/build-cli.log"; exit 1; }
 bin=target/probe/release/examples/decode_bench
+cli=target/probe/release/fffmpeg
 cp "$bin" "$out/decode_bench"
+cp "$cli" "$out/fffmpeg"
 
 # best_of LABEL CMD...: best user+system and wall time of $runs runs.
 best_of() {
@@ -72,6 +76,7 @@ for pass in 1 2; do
         FFFMPEG_SIMD=$tier best_of "native, $tier ($pass)" "$bin" "$clip" --stream
     done
     best_of "native, avx2, portable CABAC ($pass)" target/probe-portable/release/examples/decode_bench "$clip" --stream
+    best_of "fffmpeg command, -threads 1 ($pass)" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
 done
 {
     echo
@@ -82,6 +87,7 @@ done
 } >>"$rep"
 best_of "ffmpeg" ffmpeg -v error -hwaccel none -i "$clip" -an -f null -
 best_of "native" "$bin" "$clip" --stream --threads 0
+best_of "fffmpeg command" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
 
 for tier in avx2 ssse3 sse2; do
     FFFMPEG_SIMD=$tier target/probe/release/examples/bench >"$out/kernels-$tier.txt" 2>&1 || true
@@ -97,30 +103,38 @@ done
 
 perf=$(ls /usr/lib/linux-tools*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | tail -n 1)
 [ -n "$perf" ] || perf=$(command -v perf || true)
+
+# profile NAME TITLE BINARY ARGS...: cpu-clock samples by symbol and by source line.
+profile() {
+    local name=$1 title=$2 exe=$3
+    shift 2
+    if "$perf" record -e cpu-clock -F 2500 -o "$out/perf.data" "$@" >/dev/null 2>"$out/perf-$name.log"; then
+        "$perf" script -i "$out/perf.data" -F ip 2>/dev/null | awk '{print $1}' | sort | uniq -c | sort -rn >"$out/profile-$name-ips.txt"
+        "$perf" report -i "$out/perf.data" --stdio --sort dso,symbol 2>/dev/null | grep -v '^$' | cut -c1-200 | head -n 70 >"$out/profile-$name-symbols.txt"
+        # Source lines (innermost inlined frame, and the function it was inlined into) of the hottest addresses.
+        head -n 4000 "$out/profile-$name-ips.txt" | python3 scripts/h264_probe_lines.py "$exe" >"$out/profile-$name-lines.txt" 2>"$out/lines-$name.log" || true
+        {
+            echo
+            echo "### Profile: $title (cpu-clock samples)"
+            echo
+            echo '```'
+            head -n 40 "$out/profile-$name-symbols.txt"
+            echo
+            head -n 60 "$out/profile-$name-lines.txt"
+            echo '```'
+        } >>"$rep"
+    else
+        echo >>"$rep"
+        echo "perf record failed ($title): $(tail -n 2 "$out/perf-$name.log" | tr '\n' ' ')" >>"$rep"
+    fi
+    rm -f "$out/perf.data"
+}
+
 if [ -n "$perf" ]; then
     sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null 2>&1 || true
-    for threads in 1; do
-        if "$perf" record -e cpu-clock -F 2500 -o "$out/perf.data" "$bin" "$clip" --stream --threads $threads >/dev/null 2>"$out/perf.log"; then
-            "$perf" script -i "$out/perf.data" -F ip 2>/dev/null | awk '{print $1}' | sort | uniq -c | sort -rn >"$out/profile-ips.txt"
-            "$perf" report -i "$out/perf.data" --stdio --sort symbol 2>/dev/null | grep -v '^$' | head -n 60 >"$out/profile-symbols.txt"
-            # Source lines (innermost inlined frame and the function it was inlined into) of the hottest addresses.
-            head -n 4000 "$out/profile-ips.txt" | python3 scripts/h264_probe_lines.py "$bin" >"$out/profile-lines.txt" 2>"$out/lines.log" || true
-            {
-                echo
-                echo "### Profile (one thread, cpu-clock samples)"
-                echo
-                echo '```'
-                head -n 30 "$out/profile-symbols.txt"
-                echo
-                head -n 70 "$out/profile-lines.txt"
-                echo '```'
-            } >>"$rep"
-        else
-            echo >>"$rep"
-            echo "perf record failed: $(tail -n 2 "$out/perf.log" | tr '\n' ' ')" >>"$rep"
-        fi
-        rm -f "$out/perf.data"
-    done
+    profile decoder "decoder, one thread" "$bin" "$clip" --stream
+    profile cli "fffmpeg command, -threads 1" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
+    profile cli-all "fffmpeg command, all cores" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
 else
     echo >>"$rep"
     echo "perf is not installed: no profile." >>"$rep"
