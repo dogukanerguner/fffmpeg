@@ -378,6 +378,16 @@ impl Graph {
         Ok(())
     }
 
+    /// Tell the filter that feeds audio output `o` which sample format its frames
+    /// will be converted to. Call before [`Graph::configure`].
+    pub fn set_output_sample_format(&mut self, o: usize, fmt: SampleFormat) {
+        for n in &mut self.nodes {
+            if n.out_links.iter().any(|t| matches!(t, Target::Output(x) if *x == o)) {
+                n.filter.set_output_sample_format(fmt);
+            }
+        }
+    }
+
     pub fn is_configured(&self) -> bool {
         self.configured
     }

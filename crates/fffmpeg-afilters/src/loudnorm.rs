@@ -2379,8 +2379,9 @@ mod tests {
             assert_eq!(ours_back.samples(), back.planes[0].len(), "{what}: length at the input rate");
             for c in 0..ch {
                 let p = psnr_db(&r.planes[c], &theirs.planes[c]);
+                let same = r.planes[c].iter().zip(&theirs.planes[c]).all(|(a, b)| a.to_bits() == b.to_bits());
+                report(&format!("loudnorm, {what}, channel {c} at 192 kHz"), same, p);
                 if swr_bit_exact() {
-                    let same = r.planes[c].iter().zip(&theirs.planes[c]).all(|(a, b)| a.to_bits() == b.to_bits());
                     assert!(same, "{what}, channel {c}: not the bits of ffmpeg at 192 kHz ({p:.1} dB)");
                 } else {
                     // rounding noise of the resampler, through the gain of the filter

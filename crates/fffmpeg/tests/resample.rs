@@ -1,12 +1,16 @@
-//! Sample-rate conversion through the `fffmpeg` binary against the system ffmpeg: the
-//! default resampler is libswresample's, so `-ar`, `-af aresample` and the conversions
-//! around `-ac` and `loudnorm` must give ffmpeg's samples.
+//! Sample-rate, channel and sample-format conversion through the `fffmpeg` binary
+//! against the system ffmpeg: the converter is libswresample's, so `-ar`, `-ac`,
+//! `-af aresample` / `aformat` / `pan` and the conversions around `loudnorm` must give
+//! ffmpeg's samples.
 //!
-//! Where that has been verified bit for bit (ffmpeg 8 on AArch64 macOS) the outputs
-//! must be identical. Elsewhere the sample count must be identical and the difference
-//! is bounded: other CPUs sum the filter taps in another order (reproduced from
-//! ffmpeg's kernels, but not verified against an ffmpeg running there) and other C
-//! libraries round the `sin` of the filter design differently.
+//! Where that has been verified bit for bit (see [`oracle`]) the outputs must be
+//! identical. Elsewhere the sample count must be identical and the difference is
+//! bounded.
+//!
+//! Every comparison writes one line to stderr, past the capture of the test harness
+//! (`swrcmp <case>: bit-identical` or the PSNR, the largest difference and the number
+//! of differing samples), and every test a summary line, so that a CI log shows what
+//! an ffmpeg on that machine agrees with.
 //!
 //! Skipped (passing, with a note) without `ffmpeg`.
 use std::path::PathBuf;
@@ -20,7 +24,8 @@ fn ffmpeg_version() -> Option<String> {
         return None;
     }
     let text = String::from_utf8_lossy(&o.stdout).to_string();
-    Some(text.lines().next()?.strip_prefix("ffmpeg version ")?.trim_start_matches('n').to_string())
+    let v = text.lines().next()?.strip_prefix("ffmpeg version ")?.trim_start_matches('n');
+    Some(v.split_whitespace().next()?.to_string())
 }
 
 /// `Some(bit_exact)` when ffmpeg is there.
@@ -30,9 +35,12 @@ fn oracle() -> Option<bool> {
         return None;
     };
     let exact = cfg!(all(target_arch = "aarch64", target_os = "macos")) && v.starts_with("8.");
-    if !exact {
-        eprintln!("ffmpeg {v} on this platform: compared with a bound, not bit for bit");
-    }
+    log(&format!(
+        "swrcmp oracle: ffmpeg {v} on {} {}: {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        if exact { "outputs must be bit-identical" } else { "compared with a bound, not bit for bit" }
+    ));
     Some(exact)
 }
 
@@ -94,6 +102,19 @@ fn signal(kind: &str, rate: u32, n: usize, channel: usize) -> Vec<f64> {
                 .map(|i| 0.7 * (TAU * (20.0 * t(i) + (rate as f64 / 2.0 - 20.0) * t(i) * t(i) / (2.0 * dur))).sin())
                 .collect()
         }
+        // a tone under coloured noise with a slow tremolo: every sample has all its
+        // low bits in play, which is what finds a rounding that differs
+        "noisy" => {
+            let (mut lp, mut lp2) = (0.0, 0.0);
+            (0..n)
+                .map(|i| {
+                    lp += 0.2 * (rng.next() - lp);
+                    lp2 += 0.02 * (rng.next() - lp2);
+                    let trem = 1.0 - 0.35 * (1.0 + (TAU * 0.9 * t(i) + channel as f64).sin());
+                    (0.24 * (TAU * 440.0 * t(i)).sin() + 0.5 * lp + 1.5 * lp2 + 0.05 * rng.next()) * trem
+                })
+                .collect()
+        }
         "impulse" => (0..n).map(|i| if i % 997 == 500 + channel { 0.9 } else { 0.0 }).collect(),
         // square wave at full scale: the worst case for clipping and rounding
         "full" => (0..n).map(|i| if (i / 37 + channel) % 2 == 0 { 1.0 } else { -1.0 }).collect(),
@@ -103,6 +124,11 @@ fn signal(kind: &str, rate: u32, n: usize, channel: usize) -> Vec<f64> {
 
 /// A WAV file of `channels` channels in `fmt` (`s16`, `s32`, `flt`, `dbl`).
 fn write_wav(path: &str, kind: &str, rate: u32, channels: usize, fmt: &str, n: usize) {
+    write_wav_layout(path, kind, rate, channels, 0, fmt, n);
+}
+
+/// [`write_wav`] with a channel mask (`WAVE_FORMAT_EXTENSIBLE`) when `mask` is not 0.
+fn write_wav_layout(path: &str, kind: &str, rate: u32, channels: usize, mask: u32, fmt: &str, n: usize) {
     let planes: Vec<Vec<f64>> = (0..channels).map(|c| signal(kind, rate, n, c)).collect();
     let (tag, bytes): (u16, usize) = match fmt {
         "s16" => (1, 2),
@@ -114,7 +140,7 @@ fn write_wav(path: &str, kind: &str, rate: u32, channels: usize, fmt: &str, n: u
     let mut data = Vec::with_capacity(n * channels * bytes);
     for i in 0..n {
         for p in &planes {
-            let v = p[i];
+            let v = p[i].clamp(-1.0, 1.0);
             match fmt {
                 "s16" => data.extend(((v * 32767.0).round() as i16).to_le_bytes()),
                 "s32" => data.extend(((v * 2147483647.0).round() as i32).to_le_bytes()),
@@ -124,17 +150,26 @@ fn write_wav(path: &str, kind: &str, rate: u32, channels: usize, fmt: &str, n: u
         }
     }
     let block = (channels * bytes) as u16;
+    let fmt_len: u32 = if mask != 0 { 40 } else { 16 };
     let mut f = Vec::new();
     f.extend(b"RIFF");
-    f.extend((36 + data.len() as u32).to_le_bytes());
+    f.extend((20 + fmt_len + data.len() as u32).to_le_bytes());
     f.extend(b"WAVEfmt ");
-    f.extend(16u32.to_le_bytes());
-    f.extend(tag.to_le_bytes());
+    f.extend(fmt_len.to_le_bytes());
+    f.extend((if mask != 0 { 0xfffe } else { tag }).to_le_bytes());
     f.extend((channels as u16).to_le_bytes());
     f.extend(rate.to_le_bytes());
     f.extend((rate * block as u32).to_le_bytes());
     f.extend(block.to_le_bytes());
     f.extend((bytes as u16 * 8).to_le_bytes());
+    if mask != 0 {
+        f.extend(22u16.to_le_bytes());
+        f.extend((bytes as u16 * 8).to_le_bytes());
+        f.extend(mask.to_le_bytes());
+        // KSDATAFORMAT_SUBTYPE_PCM / IEEE_FLOAT
+        f.extend(tag.to_le_bytes());
+        f.extend([0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+    }
     f.extend(b"data");
     f.extend((data.len() as u32).to_le_bytes());
     f.extend(data);
@@ -176,26 +211,75 @@ fn psnr(a: &[u8], b: &[u8], fmt: &str) -> f64 {
     }
 }
 
-/// Run the same arguments through both programs and compare the raw output in
-/// `out_fmt`: identical when `exact`, else the same length and at least `bound` dB.
-fn compare(what: &str, input: &str, args: &[&str], out_fmt: &str, exact: bool, bound: f64) {
-    let (muxer, codec, _) = raw(out_fmt);
-    let mut all = vec!["-v", "error", "-i", input];
-    all.extend_from_slice(args);
-    all.extend_from_slice(&["-c:a", codec, "-f", muxer, "-"]);
-    let (ours, theirs) = (run(FFFMPEG, &all), run("ffmpeg", &all));
-    assert!(!theirs.is_empty(), "{what}: ffmpeg wrote nothing");
-    assert_eq!(ours.len(), theirs.len(), "{what}: sample count");
-    if exact {
-        let differing = ours.iter().zip(&theirs).filter(|(a, b)| a != b).count();
-        assert!(
-            ours == theirs,
-            "{what}: not ffmpeg's bits ({differing} bytes, {:.1} dB)",
-            psnr(&ours, &theirs, out_fmt)
-        );
-    } else {
+/// Write a line to stderr without going through the output capture of the harness.
+fn log(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// The comparisons of one test: logged one by one, judged together at the end so that
+/// one log shows every case.
+struct Report {
+    test: &'static str,
+    exact: bool,
+    total: usize,
+    identical: usize,
+    worst: f64,
+    failures: Vec<String>,
+}
+
+impl Report {
+    fn new(test: &'static str, exact: bool) -> Report {
+        Report { test, exact, total: 0, identical: 0, worst: f64::INFINITY, failures: Vec::new() }
+    }
+
+    /// Run the same arguments through both programs and compare the raw output in
+    /// `out_fmt`: identical when the platform is verified (and `exact`), else the
+    /// same length and at least `bound` dB.
+    fn compare(&mut self, what: &str, input: &str, args: &[&str], out_fmt: &str, exact: bool, bound: f64) {
+        let (muxer, codec, bytes) = raw(out_fmt);
+        let mut all = vec!["-v", "error", "-i", input];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["-c:a", codec, "-f", muxer, "-"]);
+        let (ours, theirs) = (run(FFFMPEG, &all), run("ffmpeg", &all));
+        self.total += 1;
+        if theirs.is_empty() {
+            self.failures.push(format!("{what}: ffmpeg wrote nothing"));
+            return;
+        }
+        if ours.len() != theirs.len() {
+            log(&format!("swrcmp {what}: LENGTH {} samples, ffmpeg {}", ours.len() / bytes, theirs.len() / bytes));
+            self.failures.push(format!("{what}: {} samples, ffmpeg {}", ours.len() / bytes, theirs.len() / bytes));
+            return;
+        }
+        if ours == theirs {
+            self.identical += 1;
+            log(&format!("swrcmp {what}: bit-identical"));
+            return;
+        }
+        let (x, y) = (samples(&ours, out_fmt), samples(&theirs, out_fmt));
+        let differing = x.iter().zip(&y).filter(|(a, b)| a != b).count();
+        let max = x.iter().zip(&y).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
         let p = psnr(&ours, &theirs, out_fmt);
-        assert!(p >= bound, "{what}: PSNR {p:.1} dB against ffmpeg, expected at least {bound}");
+        self.worst = self.worst.min(p);
+        log(&format!("swrcmp {what}: PSNR {p:.1} dB, max diff {max:.3e}, {differing} of {} samples differ", x.len()));
+        if self.exact && exact {
+            self.failures.push(format!("{what}: not ffmpeg's bits ({differing} samples, {p:.1} dB)"));
+        } else if p < bound {
+            self.failures.push(format!("{what}: PSNR {p:.1} dB against ffmpeg, expected at least {bound}"));
+        }
+    }
+
+    fn finish(self) {
+        log(&format!(
+            "swrcmp summary {}: {} of {} bit-identical{} (bit-exactness {})",
+            self.test,
+            self.identical,
+            self.total,
+            if self.worst.is_finite() { format!(", worst PSNR {:.1} dB", self.worst) } else { String::new() },
+            if self.exact { "required" } else { "not required here" }
+        ));
+        assert!(self.failures.is_empty(), "{}:\n{}", self.test, self.failures.join("\n"));
     }
 }
 
@@ -231,16 +315,20 @@ const RATES: [(u32, u32); 13] = [
 #[test]
 fn rate_pairs_match_ffmpeg() {
     let Some(exact) = oracle() else { return };
+    let mut r = Report::new("rate_pairs", exact);
     let d = dir("rates");
     for (a, b) in RATES {
         for fmt in ["s16", "s32", "flt", "dbl"] {
-            let input = d.join(format!("{a}-{fmt}.wav")).to_string_lossy().into_owned();
-            write_wav(&input, "music", a, 2, fmt, a as usize / 4 + 13);
-            let (rate, af) = (b.to_string(), format!("aresample={b}"));
-            compare(&format!("{a} -> {b} {fmt} -ar"), &input, &["-ar", &rate], fmt, exact, loose(fmt));
-            compare(&format!("{a} -> {b} {fmt} -af"), &input, &["-af", &af], fmt, exact, loose(fmt));
+            for kind in ["music", "noisy"] {
+                let input = d.join(format!("{kind}-{a}-{fmt}.wav")).to_string_lossy().into_owned();
+                write_wav(&input, kind, a, 2, fmt, a as usize / 4 + 13);
+                let (rate, af) = (b.to_string(), format!("aresample={b}"));
+                r.compare(&format!("{kind} {a} -> {b} {fmt} -ar"), &input, &["-ar", &rate], fmt, true, loose(fmt));
+                r.compare(&format!("{kind} {a} -> {b} {fmt} -af"), &input, &["-af", &af], fmt, true, loose(fmt));
+            }
         }
     }
+    r.finish();
 }
 
 /// Every pair of input and output sample format: the format swresample works in, and
@@ -248,17 +336,19 @@ fn rate_pairs_match_ffmpeg() {
 #[test]
 fn sample_formats_match_ffmpeg() {
     let Some(exact) = oracle() else { return };
+    let mut r = Report::new("sample_formats", exact);
     let d = dir("formats");
     for (a, b) in [(44100u32, 48000u32), (48000, 16000)] {
         for from in ["s16", "s32", "flt", "dbl"] {
             let input = d.join(format!("{a}-{from}.wav")).to_string_lossy().into_owned();
-            write_wav(&input, "music", a, 2, from, a as usize / 4 + 5);
+            write_wav(&input, "noisy", a, 2, from, a as usize / 4 + 5);
             for to in ["s16", "s32", "flt", "dbl"] {
                 let rate = b.to_string();
-                compare(&format!("{a} -> {b} {from} -> {to}"), &input, &["-ar", &rate], to, exact, loose(to));
+                r.compare(&format!("{a} -> {b} {from} -> {to}"), &input, &["-ar", &rate], to, true, loose(to));
             }
         }
     }
+    r.finish();
 }
 
 /// Mono and 5.1, and material that stresses the edges: speech with pauses, a sweep to
@@ -266,13 +356,15 @@ fn sample_formats_match_ffmpeg() {
 #[test]
 fn layouts_and_signals_match_ffmpeg() {
     let Some(exact) = oracle() else { return };
+    let mut r = Report::new("layouts_and_signals", exact);
     let d = dir("signals");
     for ch in [1usize, 6] {
         for (a, b) in [(48000u32, 44100u32), (44100, 48000), (48000, 16000)] {
             for fmt in ["s16", "flt"] {
                 let input = d.join(format!("{ch}ch-{a}-{fmt}.wav")).to_string_lossy().into_owned();
-                write_wav(&input, "music", a, ch, fmt, a as usize / 4 + 7);
-                compare(&format!("{ch} ch {a} -> {b} {fmt}"), &input, &["-ar", &b.to_string()], fmt, exact, loose(fmt));
+                write_wav(&input, "noisy", a, ch, fmt, a as usize / 4 + 7);
+                let rate = b.to_string();
+                r.compare(&format!("{ch} ch {a} -> {b} {fmt}"), &input, &["-ar", &rate], fmt, true, loose(fmt));
             }
         }
     }
@@ -283,7 +375,7 @@ fn layouts_and_signals_match_ffmpeg() {
                 write_wav(&input, kind, a, 2, fmt, a as usize / 3 + 1);
                 // a clipped square wave differs by whole steps wherever it rounds differently
                 let bound = if kind == "full" { loose(fmt).min(100.0) } else { loose(fmt) };
-                compare(&format!("{kind} {a} -> {b} {fmt}"), &input, &["-ar", &b.to_string()], fmt, exact, bound);
+                r.compare(&format!("{kind} {a} -> {b} {fmt}"), &input, &["-ar", &b.to_string()], fmt, true, bound);
             }
         }
     }
@@ -295,19 +387,21 @@ fn layouts_and_signals_match_ffmpeg() {
         let theirs = run("ffmpeg", &args);
         assert_eq!(theirs.is_empty(), expect_empty, "{n} samples");
         if !expect_empty {
-            compare(&format!("{n} samples"), &input, &["-ar", "48000"], "s16", exact, 100.0);
+            r.compare(&format!("{n} samples"), &input, &["-ar", "48000"], "s16", true, 100.0);
         }
     }
+    r.finish();
 }
 
 /// The options of `aresample` that shape the filter.
 #[test]
 fn options_match_ffmpeg() {
     let Some(exact) = oracle() else { return };
+    let mut r = Report::new("options", exact);
     let d = dir("options");
     for fmt in ["s16", "flt", "dbl"] {
         let input = d.join(format!("in-{fmt}.wav")).to_string_lossy().into_owned();
-        write_wav(&input, "music", 44100, 2, fmt, 12000);
+        write_wav(&input, "noisy", 44100, 2, fmt, 12000);
         for af in [
             "aresample=48000:filter_size=16",
             "aresample=48000:filter_size=64",
@@ -322,7 +416,7 @@ fn options_match_ffmpeg() {
             "aresample=osr=22050:filter_size=20:phase_shift=9",
             "aformat=sample_rates=48000",
         ] {
-            compare(&format!("{af} {fmt}"), &input, &["-af", af], fmt, exact, loose(fmt));
+            r.compare(&format!("{af} {fmt}"), &input, &["-af", af], fmt, true, loose(fmt));
         }
     }
     let input = d.join("in-s16.wav").to_string_lossy().into_owned();
@@ -336,46 +430,168 @@ fn options_match_ffmpeg() {
     // the sharper resampler of earlier versions stays available by name
     let fff = run(FFFMPEG, &["-v", "error", "-i", &input, "-af", "aresample=48000:resampler=fff", "-f", "s16le", "-"]);
     assert_eq!(fff.len() / 4, (12000usize * 48000).div_ceil(44100));
+    r.finish();
 }
 
-/// Conversions ffmpeg inserts by itself: channels together with the rate (`-ac` with
-/// `-ar` is one swresample context that picks the order), the 192 kHz of `loudnorm`
-/// and the way back from it, and float to integer at the end of a filter chain.
+/// Channel conversion, alone and together with the rate (`-ac` with `-ar` is one
+/// swresample context that picks the order of the two): every working format of the
+/// mixer, its kernels for one, two and many inputs per output and for 5.1 / 7.1 to
+/// stereo, and the normalisation for integer output.
+#[test]
+fn mixing_matches_ffmpeg() {
+    let Some(exact) = oracle() else { return };
+    let mut r = Report::new("mixing", exact);
+    let d = dir("mixing");
+    // (name, channels, WAV channel mask, channel counts to convert to)
+    let layouts: [(&str, usize, u32, &[usize]); 5] = [
+        ("mono", 1, 0, &[2]),
+        ("stereo", 2, 0, &[1, 6]),
+        ("5.1", 6, 0x3f, &[2, 1]),
+        ("5.1(side)", 6, 0x60f, &[2]),
+        ("7.1", 8, 0x63f, &[2, 1, 6]),
+    ];
+    for (name, ch, mask, targets) in layouts {
+        for from in ["s16", "s32", "flt", "dbl"] {
+            let input = d.join(format!("{ch}-{mask:x}-{from}.wav")).to_string_lossy().into_owned();
+            write_wav_layout(&input, "noisy", 48000, ch, mask, from, 20011);
+            for ac in targets {
+                for ar in ["", "16000", "44100", "96000"] {
+                    let mut tos = vec![from, "s16", "flt"];
+                    tos.dedup();
+                    for to in tos {
+                        let ac = ac.to_string();
+                        let mut args = vec!["-ac", ac.as_str()];
+                        if !ar.is_empty() {
+                            args.extend(["-ar", ar]);
+                        }
+                        let what =
+                            format!("{name} {from} -ac {ac}{}{ar} -> {to}", if ar.is_empty() { "" } else { " -ar " });
+                        r.compare(&what, &input, &args, to, true, loose(to));
+                    }
+                }
+            }
+        }
+    }
+    r.finish();
+}
+
+/// The speech-to-text shape: stereo to mono at 16 kHz, on a longer noisy signal.
+#[test]
+fn downmix_to_16k_mono_matches_ffmpeg() {
+    let Some(exact) = oracle() else { return };
+    let mut r = Report::new("downmix_to_16k_mono", exact);
+    let d = dir("stt");
+    for (rate, fmt) in [(48000u32, "s16"), (44100, "s16"), (48000, "flt"), (44100, "s32")] {
+        let input = d.join(format!("{rate}-{fmt}.wav")).to_string_lossy().into_owned();
+        write_wav(&input, "noisy", rate, 2, fmt, rate as usize * 4);
+        for to in ["s16", "flt"] {
+            let what = format!("{rate} Hz stereo {fmt} -ar 16000 -ac 1 -> {to}");
+            r.compare(&what, &input, &["-ar", "16000", "-ac", "1"], to, true, loose(to));
+        }
+    }
+    r.finish();
+}
+
+/// Filters that mix channels: `aformat` and `aresample` with a layout are the same
+/// swresample context as `-ac`; `pan` runs one with its own matrix in the sample
+/// format of the link (integers for 8 / 16-bit input).
+#[test]
+fn mixing_filters_match_ffmpeg() {
+    let Some(exact) = oracle() else { return };
+    let mut r = Report::new("mixing_filters", exact);
+    let d = dir("mixfilters");
+    let cases: [(usize, &[&str]); 3] = [
+        (
+            2,
+            &[
+                "aformat=channel_layouts=mono",
+                "aresample=ochl=5.1",
+                "pan=mono|c0=0.5*c0+0.5*c1",
+                "pan=mono|c0=0.3*c0+0.9*c1",
+                "pan=mono|c0=1.7*c0+0.9*c1",
+                "pan=stereo|c0=c1|c1=c0",
+                "pan=stereo|c0=0.37*c0+0.11*c1|c1=0.83*c1",
+                "pan=stereo|c0=1.3*c0|c1=2.5*c1",
+            ],
+        ),
+        (
+            6,
+            &[
+                "aformat=channel_layouts=stereo",
+                "aresample=ochl=stereo",
+                "aresample=ochl=stereo:lfe_mix_level=0.5",
+                "aresample=ochl=mono:lfe_mix_level=0.4:clev=0.6:slev=0.3",
+                "aresample=44100:ochl=stereo:lfe_mix_level=0.5:slev=0.4",
+                "aresample=ochl=quad",
+                "aresample=ochl=3.0",
+                "pan=stereo|c0=c0+0.5*c2+0.3*c4|c1=c1+0.5*c2+0.3*c5",
+                "pan=stereo|c0<c0+c2+c4|c1<c1+c2+c5",
+                "pan=stereo|c0=0.4*c0+0.25*c2+0.2*c3+0.15*c4|c1=0.4*c1+0.25*c2+0.2*c3+0.15*c5",
+                "pan=mono|c0=0.2*c0+0.13*c1+0.31*c2+0.07*c3+0.11*c4+0.09*c5",
+                "pan=5.1|c0=c1|c1=c0|c2=0.5*c2|c3=c3|c4=0.3*c4+0.2*c5|c5=c5",
+            ],
+        ),
+        (
+            8,
+            &[
+                "aformat=channel_layouts=5.1",
+                "aresample=ochl=stereo:lfe_mix_level=0.25",
+                "aresample=ochl=5.1(side)",
+                "aresample=ochl=mono:lfe_mix_level=0.3",
+                "pan=stereo|c0=0.3*c0+0.2*c2+0.1*c3+0.15*c4+0.12*c6|c1=0.3*c1+0.2*c2+0.1*c3+0.15*c5+0.12*c7",
+            ],
+        ),
+    ];
+    for (ch, filters) in cases {
+        for from in ["s16", "s32", "flt", "dbl"] {
+            let input = d.join(format!("{ch}-{from}.wav")).to_string_lossy().into_owned();
+            let mask = [0, 0, 0, 0, 0, 0, 0x3f, 0, 0x63f][ch];
+            write_wav_layout(&input, "noisy", 48000, ch, mask, from, 20011);
+            for af in filters {
+                let mut tos = vec![from, "s16", "flt"];
+                tos.dedup();
+                for to in tos {
+                    r.compare(&format!("{ch} ch {from} {af} -> {to}"), &input, &["-af", af], to, true, loose(to));
+                }
+            }
+        }
+    }
+    r.finish();
+}
+
+/// Conversions ffmpeg inserts by itself: the 192 kHz of `loudnorm` and the way back
+/// from it, float to integer at the end of a filter chain, 8-bit samples.
 #[test]
 fn implicit_conversions_match_ffmpeg() {
     let Some(exact) = oracle() else { return };
+    let mut r = Report::new("implicit_conversions", exact);
     let d = dir("implicit");
     let p = |f: &str| d.join(f).to_string_lossy().into_owned();
-    let (stereo16, stereo_f, mono16, six16, long16) =
-        (p("stereo16.wav"), p("stereo-f.wav"), p("mono16.wav"), p("six16.wav"), p("long16.wav"));
-    write_wav(&stereo16, "speech", 48000, 2, "s16", 14001);
-    write_wav(&stereo_f, "music", 44100, 2, "flt", 14001);
-    write_wav(&mono16, "music", 44100, 1, "s16", 14001);
-    write_wav(&six16, "music", 48000, 6, "s16", 14001);
-    write_wav(&long16, "music", 44100, 2, "s16", 44100 * 4);
+    let (stereo_f, stereo_d, long16) = (p("stereo-f.wav"), p("stereo-d.wav"), p("long16.wav"));
+    write_wav(&stereo_f, "noisy", 44100, 2, "flt", 14001);
+    write_wav(&stereo_d, "noisy", 44100, 2, "dbl", 14001);
+    write_wav(&long16, "noisy", 44100, 2, "s16", 44100 * 4);
 
-    compare("stereo -ac 1 -ar 16000", &stereo16, &["-ac", "1", "-ar", "16000"], "s16", exact, 105.0);
-    compare("mono -ac 2 -ar 48000", &mono16, &["-ac", "2", "-ar", "48000"], "s16", exact, 105.0);
-    compare("5.1 -ac 2 -ar 16000", &six16, &["-ac", "2", "-ar", "16000"], "s16", exact, 105.0);
-    // the mixer rounds its sums differently in the last bit of single precision
-    compare("5.1 -ac 2 -ar 96000", &six16, &["-ac", "2", "-ar", "96000"], "s16", false, 120.0);
-    compare("stereo -ac 1 -ar 16000 float", &stereo16, &["-ac", "1", "-ar", "16000"], "flt", false, 150.0);
+    // float to integers without a resampler in between rounds like swresample too
+    r.compare("float to s16", &stereo_f, &[], "s16", true, 105.0);
+    r.compare("float to s16 after a filter", &stereo_f, &["-af", "volume=0.5"], "s16", true, 105.0);
+    r.compare("float to s32", &stereo_f, &[], "s32", true, 120.0);
+    r.compare("double to s16", &stereo_d, &[], "s16", true, 105.0);
+    r.compare("double to s32", &stereo_d, &[], "s32", true, 120.0);
+    r.compare("trimmed and resampled", &long16, &["-t", "0.3", "-ar", "48000"], "s16", true, 105.0);
 
-    // float to 16 bits without a resampler in between rounds like swresample too
-    compare("float to s16", &stereo_f, &[], "s16", exact, 105.0);
-    compare("float to s16 after a filter", &stereo_f, &["-af", "volume=0.5"], "s16", exact, 105.0);
-    compare("float to s32", &stereo_f, &[], "s32", exact, 120.0);
-
-    // loudnorm: up to 192 kHz in front of it, and back down behind it
+    // loudnorm: up to 192 kHz in front of it, and back down behind it. Off the
+    // verified platforms the rounding noise of the resampler passes through the gain
+    // control of the filter.
     for (what, args, fmt) in [
         ("loudnorm -ar 44100", &["-af", "loudnorm", "-ar", "44100"][..], "s16"),
         ("loudnorm -ar 48000", &["-af", "loudnorm", "-ar", "48000"][..], "flt"),
+        ("loudnorm -ac 1 -ar 16000", &["-af", "loudnorm", "-ac", "1", "-ar", "16000"][..], "s16"),
         ("loudnorm at 192 kHz", &["-af", "loudnorm"][..], "s16"),
         ("loudnorm at 192 kHz, double", &["-af", "loudnorm"][..], "dbl"),
         ("loudnorm,aresample", &["-af", "loudnorm=I=-14:TP=-1:LRA=11,aresample=44100"][..], "s16"),
     ] {
-        // not verified off AArch64 macOS: the rounding noise of the resampler passes
-        // through the gain control of the filter
-        compare(what, &long16, args, fmt, exact, 80.0);
+        r.compare(what, &long16, args, fmt, true, 80.0);
     }
+    r.finish();
 }

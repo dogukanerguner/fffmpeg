@@ -210,6 +210,10 @@ pub trait Filter: Send {
     fn takes_any_sample_format(&self) -> bool {
         false
     }
+    /// Told before `configure` to the audio filter that feeds a graph output: the
+    /// sample format its frames will be converted to (by an encoder). A converter
+    /// uses it the way libswresample uses its output format; most filters ignore it.
+    fn set_output_sample_format(&mut self, _fmt: crate::sample::SampleFormat) {}
     /// Given the format of each input, set up and return the format of each output.
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>>;
     /// Consume one frame on input `pad`; append any produced frames to `out`.

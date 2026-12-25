@@ -768,7 +768,7 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
                 // both at once are one conversion for ffmpeg, which decides whether to
                 // mix or to resample first
                 (Some(n), Some(hz)) => parts.push(format!("aresample={hz}:ac={n}")),
-                (Some(n), None) => parts.push(format!("achannels={n}:normalize=auto")),
+                (Some(n), None) => parts.push(format!("aresample=ac={n}")),
                 (None, Some(hz)) => parts.push(format!("aresample={hz}")),
                 (None, None) => {}
             }
@@ -1279,10 +1279,13 @@ struct GraphJob {
     in_ids: Vec<(usize, usize)>,
     in_rx: Vec<Receiver<Frame>>,
     out_tx: Vec<Sender<EncMsg>>,
+    /// Per output with an audio encoder behind it: the requested sample format and
+    /// the formats the encoder takes.
+    out_fmts: Vec<Option<(Option<SampleFormat>, &'static [SampleFormat])>>,
 }
 
 fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
-    let GraphJob { mut graph, desc, in_streams, in_rx, out_tx, .. } = job;
+    let GraphJob { mut graph, desc, in_streams, in_rx, out_tx, out_fmts, .. } = job;
     let n_in = in_rx.len();
     let mut rx: Vec<Option<Receiver<Frame>>> = in_rx.into_iter().map(Some).collect();
     let mut out_tx: Vec<Option<Sender<EncMsg>>> = out_tx.into_iter().map(Some).collect();
@@ -1337,6 +1340,13 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
         }
     }
     let infos: Vec<LinkInfo> = infos.into_iter().map(|i| i.unwrap()).collect();
+    // A converter at the end of the graph works towards the format of the encoder,
+    // as the conversion ffmpeg inserts there does.
+    for (o, f) in out_fmts.iter().enumerate() {
+        if let (Some((req, accepted)), Some(src)) = (f, src_fmt) {
+            graph.set_output_sample_format(o, choose_sample_fmt(req.unwrap_or(src), accepted));
+        }
+    }
     graph.configure(&infos)?;
     for (o, tx) in out_tx.iter().enumerate() {
         let info = graph.outputs[o].info.clone().ok_or_else(|| Error::invalid("filtergraph output not configured"))?;
@@ -1741,10 +1751,16 @@ fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &S
                         .filter(|r| *r >= a.sample_rate)
                         .min()
                         .unwrap_or_else(|| rates.iter().copied().max().unwrap());
-                    parts.push(format!("aresample={best}"));
+                    parts.push(format!("osr={best}"));
                 }
                 if job.desc.max_channels > 0 && a.channels() as u16 > job.desc.max_channels {
-                    parts.push(format!("achannels={}", job.desc.max_channels));
+                    parts.push(format!("ac={}", job.desc.max_channels));
+                }
+                if !parts.is_empty() {
+                    // one conversion, as in ffmpeg, that knows the format it is for
+                    let want = job.sample_fmt_req.or(src_fmt).unwrap_or(a.format());
+                    parts.push(format!("osf={}", choose_sample_fmt(want, job.desc.sample_fmts).name()));
+                    parts = vec![format!("aresample={}", parts.join(":"))];
                 }
                 if !parts.is_empty() {
                     let desc = parts.join(",");
@@ -2321,7 +2337,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         }
         graph_src.push(if g_inputs.len() == 1 { Some(g_inputs[0]) } else { None });
         enc_rx.push(rxs);
-        graph_jobs.push(GraphJob { graph, desc, in_streams, in_ids: g_inputs.clone(), in_rx, out_tx });
+        let out_fmts = vec![None; out_tx.len()];
+        graph_jobs.push(GraphJob { graph, desc, in_streams, in_ids: g_inputs.clone(), in_rx, out_tx, out_fmts });
     }
 
     // ---- output streams: encoders and copy routes ----
@@ -2388,6 +2405,11 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                             .unwrap_or(0);
                     let forced_rate = o.fo.get_for("r", st.ident).and_then(Rational::parse).filter(|r| r.is_valid());
                     let sample_fmt_req = o.fo.get_for("sample_fmt", st.ident).and_then(SampleFormat::from_name);
+                    if st.media == MediaType::Audio {
+                        if let Some(f) = graph_jobs[graph].out_fmts.get_mut(pad) {
+                            *f = Some((sample_fmt_req, enc.sample_fmts));
+                        }
+                    }
                     let threads = o.fo.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
                     // The null muxer throws the picture away: do not pack it into a packet first.
                     if o.format.name == "null" && enc.name == "rawvideo" {

@@ -155,6 +155,21 @@ pub fn default_layout(channels: usize) -> Vec<&'static str> {
     }
 }
 
+/// Channel names of a frame: those of its layout when it has one, else the default
+/// layout of its channel count (`c0`, `c1`, ... when there is none).
+pub fn frame_channel_names(channels: usize, mask: u64) -> Vec<String> {
+    let named = fffmpeg_core::sample::channel_mask_names(mask);
+    if mask != 0 && named.len() == channels && !named.contains(&"?") {
+        return named.iter().map(|s| s.to_string()).collect();
+    }
+    let d = default_layout(channels);
+    if d.is_empty() {
+        (0..channels).map(|k| format!("c{k}")).collect()
+    } else {
+        d.iter().map(|s| s.to_string()).collect()
+    }
+}
+
 /// Channel names of a named layout (`stereo`, `5.1`, `FL+FR+LFE`, `6c`...).
 pub fn layout_channels(name: &str) -> Option<Vec<String>> {
     let s = |v: &[&str]| Some(v.iter().map(|x| x.to_string()).collect::<Vec<_>>());

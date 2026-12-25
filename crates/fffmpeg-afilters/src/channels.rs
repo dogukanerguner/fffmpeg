@@ -1,11 +1,14 @@
 //! Channel manipulation: `pan`, `channelmap`, `channelsplit`, `join`, `amerge` and the
 //! FFFmpeg-specific `achannels` up/down-mixer (the engine behind `-ac`).
 use crate::mix::Aligner;
+use crate::resample::Internal;
+use crate::swrmix::SwrMixer;
 use crate::util::{
     audio_frame, audio_inputs, default_layout, desc, into_f32, layout_channels, parse_num, planes, split_list,
     take_planes, O,
 };
-use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
+use fffmpeg_core::sample::SampleFormat;
+use fffmpeg_core::{AudioData, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
 use std::f64::consts::FRAC_1_SQRT_2;
 
 // ---------------------------------------------------------------------------------------
@@ -491,10 +494,9 @@ fn make_pan(o: &Options) -> Result<Box<dyn Filter>> {
         }
     }
     let spec = parse_pan(&spec)?;
-    Ok(Box::new(RemixFilter {
-        who: "pan",
-        adaptive: None,
-        remix: None,
+    let outputs = spec.out.len();
+    let out_names = spec.out.clone();
+    Ok(Box::new(Pan {
         make: Box::new(move |nin| {
             let inl = input_names(nin, None)?;
             let mut m = vec![vec![0.0f64; nin]; spec.out.len()];
@@ -515,9 +517,115 @@ fn make_pan(o: &Options) -> Result<Box<dyn Filter>> {
                     }
                 }
             }
-            Ok(Remix::new(m, nin))
+            Ok(m)
         }),
+        out_names,
+        outputs,
+        matrix: Vec::new(),
+        mixer: None,
     }))
+}
+
+/// `pan`: ffmpeg runs a swresample context with the given matrix in the sample format
+/// of the link, so the mixing is swresample's for that format: 16-bit integers for 8
+/// and 16-bit input, single precision for 32-bit integers and floats, double
+/// precision for doubles; and the result is in the format of the input again. A
+/// matrix that only selects channels moves them untouched.
+struct Pan {
+    make: Box<dyn Fn(usize) -> Result<Vec<Vec<f64>>> + Send>,
+    /// Channel names of the output layout.
+    out_names: Vec<String>,
+    outputs: usize,
+    matrix: Vec<Vec<f64>>,
+    /// The mixer and what it was built for.
+    mixer: Option<(SampleFormat, u64, SwrMixer)>,
+}
+
+impl Pan {
+    /// For a matrix of zeros and ones with at most one input per output: that input.
+    fn channel_map(&self) -> Option<Vec<Option<usize>>> {
+        let mut map = Vec::with_capacity(self.matrix.len());
+        for row in &self.matrix {
+            if row.iter().any(|g| *g != 0.0 && *g != 1.0) || row.iter().filter(|g| **g != 0.0).count() > 1 {
+                return None;
+            }
+            map.push(row.iter().position(|g| *g != 0.0));
+        }
+        Some(map)
+    }
+}
+
+/// Planes `map[k]` of `data` (silence for `None`), in the format of `data`.
+fn pick_planes(data: &AudioData, map: &[Option<usize>]) -> AudioData {
+    fn pick<T: Copy + Default>(p: &[Vec<T>], map: &[Option<usize>], silence: T) -> Vec<Vec<T>> {
+        let n = p.first().map_or(0, |c| c.len());
+        map.iter().map(|m| m.and_then(|i| p.get(i).cloned()).unwrap_or_else(|| vec![silence; n])).collect()
+    }
+    match data {
+        AudioData::U8(p) => AudioData::U8(pick(p, map, 128)),
+        AudioData::S16(p) => AudioData::S16(pick(p, map, 0)),
+        AudioData::S32(p) => AudioData::S32(pick(p, map, 0)),
+        AudioData::F32(p) => AudioData::F32(pick(p, map, 0.0)),
+        AudioData::F64(p) => AudioData::F64(pick(p, map, 0.0)),
+    }
+}
+
+impl Filter for Pan {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let i = audio_inputs(inputs, 1, "pan")?;
+        self.matrix = (self.make)(i.channels as usize)?;
+        self.mixer = None;
+        let mut o = i.clone();
+        o.channels = self.outputs as u16;
+        Ok(vec![o])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let mut a = frame.into_audio()?;
+        let fmt = a.format();
+        if let Some(map) = self.channel_map() {
+            a.data = pick_planes(&a.data, &map);
+        } else {
+            if self.mixer.as_ref().is_none_or(|(f, mask, _)| *f != fmt || *mask != a.channel_mask) {
+                let internal = Internal::pick(fmt, fmt, true, true);
+                let names = crate::util::frame_channel_names(a.channels(), a.channel_mask);
+                let mixer = SwrMixer::new(&self.matrix, &names, &self.out_names, internal.mix_format());
+                self.mixer = Some((fmt, a.channel_mask, mixer));
+            }
+            let (_, _, mixer) = self.mixer.as_ref().expect("built above");
+            let internal = Internal::pick(fmt, fmt, true, true);
+            // every frame of ffmpeg is one call of the mixer
+            let n = a.samples();
+            let whole = [n as u32];
+            let blocks: &[u32] =
+                if a.blocks.iter().map(|b| *b as usize).sum::<usize>() == n { &a.blocks } else { &whole };
+            let mut joined: Option<AudioData> = None;
+            let mut at = 0;
+            for len in blocks.iter().map(|b| *b as usize) {
+                let piece = mixer.mix(&crate::resample::to_internal(&a.data, at, len, internal));
+                at += len;
+                match &mut joined {
+                    Some(j) => j.append(&piece)?,
+                    None => joined = Some(piece),
+                }
+            }
+            // back to the format of the link, as swresample's output stage does it
+            a.data = joined.map_or_else(|| a.data.slice(0, 0), |d| d.convert_swr(fmt, true));
+        }
+        // the output has the layout the filter was asked for
+        a.channel_mask = 0;
+        a.downmix = None;
+        out.push((0, Frame::Audio(a)));
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------------------

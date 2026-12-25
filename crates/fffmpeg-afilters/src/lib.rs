@@ -42,6 +42,7 @@ pub mod mix;
 pub mod resample;
 pub mod sources;
 pub mod swr;
+pub mod swrmix;
 pub mod tempo;
 
 pub mod analysis;

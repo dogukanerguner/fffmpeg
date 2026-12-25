@@ -57,9 +57,10 @@ impl Run {
         match f {
             Frame::Audio(a) => {
                 self.rate = a.sample_rate;
-                // filters put out planar f32, or f64 where they compute in double precision
+                // filters put out planar f32; those that keep or choose a sample format
+                // (converters, double precision filters) are compared in f32 all the same
                 let mut a = a;
-                if a.data.format() == fffmpeg_core::SampleFormat::F64 {
+                if a.data.format() != fffmpeg_core::SampleFormat::F32 {
                     a.data = fffmpeg_core::AudioData::F32(a.data.to_f32());
                 }
                 let p = planes(&a);
@@ -421,6 +422,15 @@ pub fn ffmpeg_version() -> Option<(u32, u32)> {
 /// fall back to a bound on the difference.
 pub fn swr_bit_exact() -> bool {
     cfg!(all(target_arch = "aarch64", target_os = "macos")) && ffmpeg_version().is_some_and(|v| v.0 == 8)
+}
+
+/// One line on stderr, past the output capture of the test harness, saying how a
+/// comparison with ffmpeg came out: a CI log then shows what the ffmpeg of that
+/// machine agrees with.
+pub fn report(what: &str, identical: bool, psnr: f64) {
+    use std::io::Write;
+    let verdict = if identical { "bit-identical".to_string() } else { format!("PSNR {psnr:.1} dB") };
+    let _ = writeln!(std::io::stderr().lock(), "swrcmp lib {what}: {verdict}");
 }
 
 /// Peak signal-to-noise ratio in dB of `a` against `b` for a full scale of 1.0; the
