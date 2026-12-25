@@ -129,6 +129,11 @@ cases! {
     deblock_offsets_strong: "mp4", MOTION, 40, "-c:v libx264 -profile:v main -bf 2 -qp 38 -x264-params deblock=6,6";
     // Picture sizes and cropping.
     crop_322x242: "mp4", "testsrc2=s=322x242:r=25", 40, "-c:v libx264 -profile:v high -bf 2";
+    // Cropping on every side (the ffmpeg command crops exactly; libavcodec on its own
+    // would round a left crop down to keep the planes aligned).
+    crop_left_8: "h264", "testsrc2=s=352x288:r=25", 12, "-c:v libx264 -profile:v high -bf 2 -bsf:v h264_metadata=crop_left=8:crop_right=6:crop_top=4:crop_bottom=10";
+    crop_left_72: "h264", "testsrc2=s=352x288:r=25", 12, "-c:v libx264 -profile:v high -bf 2 -bsf:v h264_metadata=crop_left=72:crop_right=2";
+    crop_left_64_mbaff: "h264", "testsrc2=s=352x288:r=50,interlace", 12, "-c:v libx264 -profile:v high -flags +ildct+ilme -bf 2 -bsf:v h264_metadata=crop_left=64:crop_top=8";
     size_16x16: "mp4", "testsrc2=s=16x16:r=25", 40, "-c:v libx264 -profile:v high -bf 2";
     size_18x34: "mp4", "testsrc2=s=18x34:r=25", 12, "-c:v libx264 -profile:v high -bf 2";
     size_1920x1080: "mp4", "testsrc2=s=1920x1080:r=30", 12, "-c:v libx264 -profile:v high -bf 2 -preset fast";

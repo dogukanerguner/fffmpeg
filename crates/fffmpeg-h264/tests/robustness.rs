@@ -1,12 +1,172 @@
-//! Damaged input must produce errors or frames, never a panic, a hang or a frame of
-//! the wrong size. Every test runs under a watchdog, and the rounds alternate between
-//! decoding on the calling thread and frame threading with different thread counts.
+//! Damaged input must produce errors or frames, never a panic, a hang or a frame whose
+//! planes do not fit its size, and the same input must always decode to the same
+//! frames. Every test runs under a watchdog, and the rounds alternate between decoding
+//! on the calling thread and frame threading with different thread counts.
+//!
+//! The damage is pseudo-random with a fixed seed, and every round has its own
+//! generator, derived from the seed, the stream and the round number. A failure names
+//! all three and a checksum of the undamaged stream (the streams are made with the
+//! system's ffmpeg, so they differ between machines). `FFFMPEG_H264_TEST_SEED` selects
+//! another seed, `FFFMPEG_H264_TEST_ONLY=<stream>:<round>` runs one round only, and with `FFFMPEG_H264_TEST_DUMP=<directory>` the input of a failing
+//! round is written there (extradata and packets, each with a 32-bit big-endian length
+//! in front).
 mod common;
 use common::*;
-use fffmpeg_core::{Decoder, Packet};
+use fffmpeg_core::{CodecParameters, Decoder, Packet, VideoFrame};
 use fffmpeg_h264::H264Decoder;
 
 struct Rng(u64);
+
+/// The seed all rounds derive from: `FFFMPEG_H264_TEST_SEED` (decimal or 0x hex), else
+/// a constant.
+fn seed() -> u64 {
+    let Ok(v) = std::env::var("FFFMPEG_H264_TEST_SEED") else { return 0x9e37_79b9_7f4a_7c15 };
+    let v = v.trim();
+    match v.strip_prefix("0x") {
+        Some(h) => u64::from_str_radix(h, 16),
+        None => v.parse(),
+    }
+    .expect("FFFMPEG_H264_TEST_SEED: not a number")
+}
+
+fn fnv(h: u64, data: &[u8]) -> u64 {
+    data.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Checksum of a stream as the decoder gets it.
+fn checksum(params: &CodecParameters, packets: &[Packet]) -> u64 {
+    packets.iter().fold(fnv(0xcbf2_9ce4_8422_2325, &params.extradata), |h, p| fnv(h, &p.data))
+}
+
+/// One decode of damaged input, described well enough to repeat it.
+struct Round<'a> {
+    test: &'a str,
+    stream: &'a str,
+    /// Checksum of the undamaged stream.
+    stream_sum: u64,
+    seed: u64,
+    round: usize,
+    threads: usize,
+    scalar: bool,
+}
+
+impl Round<'_> {
+    /// The generator of this round.
+    fn rng(&self) -> Rng {
+        let mut r = Rng(fnv(self.seed ^ 0x2545_f491_4f6c_dd1d, self.stream.as_bytes()) ^ (self.round as u64) << 32 | 1);
+        for _ in 0..4 {
+            r.next();
+        }
+        r
+    }
+
+    /// `FFFMPEG_H264_TEST_ONLY=<stream>:<round>` runs a single round.
+    fn selected(&self) -> bool {
+        match std::env::var("FFFMPEG_H264_TEST_ONLY") {
+            Ok(only) => only == format!("{}:{}", self.stream, self.round),
+            Err(_) => true,
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "{}: stream {} (checksum {:016x}), round {}, {} threads, {} kernels, seed {:#x}",
+            self.test,
+            self.stream,
+            self.stream_sum,
+            self.round,
+            self.threads,
+            if self.scalar { "scalar" } else { "best" },
+            self.seed
+        )
+    }
+
+    fn decode(
+        &self,
+        params: &CodecParameters,
+        packets: &[Packet],
+        threads: usize,
+        poison: bool,
+    ) -> Option<Vec<VideoFrame>> {
+        let mut dec = H264Decoder::with_threads(params, threads).ok()?;
+        if self.scalar {
+            dec.set_dsp(fffmpeg_h264::dsp::Dsp::scalar());
+        }
+        dec.set_poison(poison);
+        Some(decode_all(&mut dec, packets).0)
+    }
+
+    /// Decode the damaged stream and check what comes out; `size`: the frame size the
+    /// stream must keep. On failure the input is dumped (if asked for) and the test
+    /// fails with the description of the round.
+    fn check(&self, params: &CodecParameters, damaged: &[Packet], max_frames: usize, size: Option<(usize, usize)>) {
+        let run = || -> Result<(), String> {
+            let Some(frames) = self.decode(params, damaged, self.threads, false) else { return Ok(()) };
+            if frames.len() > max_frames {
+                return Err(format!("{} frames from {} packets", frames.len(), damaged.len()));
+            }
+            for (i, f) in frames.iter().enumerate() {
+                let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
+                let fits = f.planes.len() == 3
+                    && f.width > 0
+                    && f.height > 0
+                    && f.planes[0].data.len() == f.width * f.height
+                    && f.planes[1].data.len() == cw * ch
+                    && f.planes[2].data.len() == cw * ch;
+                if !fits {
+                    return Err(format!("frame {i}: planes do not fit {}x{}", f.width, f.height));
+                }
+                if size.is_some_and(|s| s != (f.width, f.height)) {
+                    return Err(format!("frame {i}: size changed to {}x{}", f.width, f.height));
+                }
+            }
+            // The same frames again from one thread, with picture storage that starts
+            // out filled with other data: nothing may depend on thread timing or on
+            // what a buffer held before.
+            let again = self.decode(params, damaged, 1, true).ok_or("no decoder the second time")?;
+            if again.len() != frames.len() {
+                return Err(format!("{} frames, but {} from one thread", frames.len(), again.len()));
+            }
+            for (i, (a, b)) in frames.iter().zip(&again).enumerate() {
+                if (a.width, a.height) != (b.width, b.height) {
+                    return Err(format!(
+                        "frame {i} is {}x{}, but {}x{} from one thread",
+                        a.width, a.height, b.width, b.height
+                    ));
+                }
+                if a.planes.iter().zip(&b.planes).any(|(x, y)| x.data != y.data) {
+                    return Err(format!("frame {i} differs from the one decoded by one thread"));
+                }
+            }
+            Ok(())
+        };
+        let failure = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e,
+            Err(p) => {
+                let text =
+                    p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()));
+                format!("panic: {}", text.unwrap_or_default())
+            }
+        };
+        let mut dumped = String::new();
+        if let Some(dir) = std::env::var_os("FFFMPEG_H264_TEST_DUMP") {
+            let file =
+                std::path::Path::new(&dir).join(format!("{}-{}-round{}.bin", self.test, self.stream, self.round));
+            let mut bytes = Vec::new();
+            for part in std::iter::once(&params.extradata).chain(damaged.iter().map(|p| &p.data)) {
+                bytes.extend_from_slice(&(part.len() as u32).to_be_bytes());
+                bytes.extend_from_slice(part);
+            }
+            let _ = std::fs::create_dir_all(&dir);
+            match std::fs::write(&file, bytes) {
+                Ok(()) => dumped = format!(" (input written to {})", file.display()),
+                Err(e) => dumped = format!(" (could not write {}: {e})", file.display()),
+            }
+        }
+        panic!("{}: {failure}{dumped}", self.describe());
+    }
+}
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -99,12 +259,17 @@ fn damaged_streams() {
         ("mbaff_cavlc.h264", "-c:v libx264 -profile:v main -coder 0 -flags +ildct+ilme -bf 2 -refs 3 -slices 2 -g 10"),
     ];
     let tmp = TempDir::new("robust");
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let seed = seed();
     let mut inputs = Vec::new();
     for (name, enc) in streams {
         let file = tmp.path(name);
         encode(src, 30, &format!("-pix_fmt yuv420p {enc}"), &file).expect("encode");
-        inputs.push((name.to_string(), file, Some((176, 144))));
+        // Parameter sets inside the packets (raw streams) get damaged like everything
+        // else, and a damaged sequence parameter set that still parses changes the
+        // cropping or the picture size from there on, as it does in ffmpeg. Only
+        // streams that carry them outside the packets must keep their frame size.
+        let fixed_size = name.ends_with(".mp4").then_some((176, 144));
+        inputs.push((name.to_string(), file, fixed_size));
     }
     // Field pictures (with and without adaptive frames), when the conformance streams
     // are there.
@@ -120,30 +285,33 @@ fn damaged_streams() {
     }
     for (name, file, size) in inputs {
         let (params, packets) = read_packets(&file);
+        let stream_sum = checksum(&params, &packets);
+        eprintln!("damaged streams: {name}: {} packets, checksum {stream_sum:016x}, seed {seed:#x}", packets.len());
         for round in 0..300 {
+            let info = Round {
+                test: "damaged streams",
+                stream: &name,
+                stream_sum,
+                seed,
+                round,
+                threads: THREADS[round / 5 % 5],
+                scalar: round % 2 == 1,
+            };
+            if !info.selected() {
+                continue;
+            }
+            let mut rng = info.rng();
             let damaged = damage(&packets, &mut rng, round % 5);
             // Every few rounds the parameter sets in the extradata are damaged as well.
             let mut params = params.clone();
-            if round % 7 == 3 && params.extradata.len() > 12 {
+            let extradata_damaged = round % 7 == 3 && params.extradata.len() > 12;
+            if extradata_damaged {
                 for _ in 0..1 + rng.below(3) {
                     let i = 6 + rng.below(params.extradata.len() - 6);
                     params.extradata[i] ^= 1 << rng.below(8);
                 }
             }
-            let Ok(mut dec) = H264Decoder::with_threads(&params, THREADS[round / 5 % 5]) else { continue };
-            if round % 2 == 1 {
-                dec.set_dsp(fffmpeg_h264::dsp::Dsp::scalar());
-            }
-            let (frames, _errors) = decode_all(&mut dec, &damaged);
-            assert!(frames.len() <= packets.len() + 16, "{name}: too many frames");
-            for f in &frames {
-                assert_eq!(f.planes.len(), 3);
-                assert_eq!(f.planes[0].data.len(), f.width * f.height);
-                assert_eq!(f.planes[1].data.len(), f.width.div_ceil(2) * f.height.div_ceil(2));
-                if let (Some(size), true) = (size, round % 7 != 3) {
-                    assert_eq!((f.width, f.height), size, "{name}: frame size changed");
-                }
-            }
+            info.check(&params, &damaged, packets.len() + 16, if extradata_damaged { None } else { size });
         }
     }
 }
@@ -171,16 +339,27 @@ fn random_slice_data() {
         ("mbaff_cavlc.h264", "-c:v libx264 -profile:v main -coder 0 -flags +ildct+ilme -bf 2 -refs 3"),
     ];
     let tmp = TempDir::new("random");
-    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let seed = seed();
     for (name, enc) in streams {
         let file = tmp.path(name);
         encode(src, 12, &format!("-pix_fmt yuv420p {enc}"), &file).expect("encode");
         let (params, packets) = read_packets(&file);
+        let stream_sum = checksum(&params, &packets);
+        eprintln!("random slice data: {name}: {} packets, checksum {stream_sum:016x}, seed {seed:#x}", packets.len());
         for round in 0..1500 {
-            let mut dec = H264Decoder::with_threads(&params, THREADS[round % 5]).expect("decoder");
-            if round % 2 == 1 {
-                dec.set_dsp(fffmpeg_h264::dsp::Dsp::scalar());
+            let info = Round {
+                test: "random slice data",
+                stream: name,
+                stream_sum,
+                seed,
+                round,
+                threads: THREADS[round % 5],
+                scalar: round % 2 == 1,
+            };
+            if !info.selected() {
+                continue;
             }
+            let mut rng = info.rng();
             let mut damaged = packets.clone();
             for p in damaged.iter_mut().skip(1) {
                 if rng.below(2) == 0 {
@@ -194,8 +373,7 @@ fn random_slice_data() {
                     *b = if zero_bias && rng.below(4) != 0 { 0 } else { rng.next() as u8 };
                 }
             }
-            let (frames, _) = decode_all(&mut dec, &damaged);
-            assert!(frames.len() <= packets.len() + 16);
+            info.check(&params, &damaged, packets.len() + 16, None);
         }
     }
 }
@@ -207,7 +385,9 @@ fn garbage_input_is_handled() {
 }
 
 fn garbage_input() {
-    let mut rng = Rng(42);
+    let seed = seed();
+    eprintln!("garbage input: seed {seed:#x}");
+    let mut rng = Rng(seed | 1);
     for round in 0..2000 {
         let mut params = fffmpeg_core::CodecParameters::new(fffmpeg_core::CodecId::H264);
         let n = rng.below(64);

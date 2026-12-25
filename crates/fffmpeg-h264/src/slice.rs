@@ -529,6 +529,10 @@ impl Ctx {
             }
         }
         self.set_mb_structure(field, h.structure == PICT_BOTTOM);
+        if self.decoded_mbs < h.first_mb << self.mbaff as usize {
+            // Macroblocks are missing before this slice (lost or damaged slices).
+            self.fill_missing(h.first_mb);
+        }
         // SAFETY: `rbsp` holds `len` bytes followed by PADDING bytes (checked above) and
         // outlives this call.
         self.br = unsafe { BitReader::new(t.rbsp.as_ptr(), t.len) };
