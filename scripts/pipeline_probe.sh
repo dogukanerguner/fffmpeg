@@ -46,8 +46,10 @@ for threads in 1 0; do
     } >>"$rep"
     ft=(); [ "$threads" = 1 ] && ft=(-threads 1)
     for pass in 1 2 3 4 5 6 7 8; do
-        for k in 0 1 2 3; do
-            case $(((k + pass) % 4)) in
+        for k in 0 1 2 3 4 5; do
+            case $(((k + pass) % 6)) in
+            4) [ -n "$maincli" ] && MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 one "command, main branch, thresholds from the environment ($pass)" "$maincli" -v error -hwaccel none "${ft[@]}" -i "$clip" -an -f null - ;;
+            5) [ -n "$maincli" ] && MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 MALLOC_TOP_PAD_=67108864 one "command, main branch, thresholds and top pad ($pass)" "$maincli" -v error -hwaccel none "${ft[@]}" -i "$clip" -an -f null - ;;
             0) one "decoder ($pass)" "$bin" "$clip" --stream --threads "$threads" ;;
             1) one "command ($pass)" "$cli" -v error -hwaccel none "${ft[@]}" -i "$clip" -an -f null - ;;
             2) [ -n "$maincli" ] && one "command, main branch ($pass)" "$maincli" -v error -hwaccel none "${ft[@]}" -i "$clip" -an -f null - ;;
@@ -60,8 +62,14 @@ perf=$(ls /usr/lib/linux-tools*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | t
 [ -n "$perf" ] || perf=$(command -v perf || true)
 if [ -n "$perf" ]; then
     sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null 2>&1 || true
-    for what in decoder command; do
-        if [ $what = decoder ]; then cmd=("$bin" "$clip" --stream); else cmd=("$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -); fi
+    for what in decoder command "command of the main branch" "command, all cores" "command of the main branch, all cores"; do
+        case $what in
+        decoder) cmd=("$bin" "$clip" --stream) ;;
+        command) cmd=("$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -) ;;
+        "command of the main branch") cmd=("$maincli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -) ;;
+        "command, all cores") cmd=("$cli" -v error -hwaccel none -i "$clip" -an -f null -) ;;
+        *) cmd=("$maincli" -v error -hwaccel none -i "$clip" -an -f null -) ;;
+        esac
         {
             echo
             echo "### $what: counters and samples by thread"
@@ -71,11 +79,20 @@ if [ -n "$perf" ]; then
             "$perf" record -e cpu-clock -F 2500 -o "$out/perf.data" "${cmd[@]}" >/dev/null 2>&1
             "$perf" report -i "$out/perf.data" --stdio --sort comm,dso 2>/dev/null | grep -v '^$' | grep -v '^#' | cut -c1-120 | head -n 30
             echo
-            "$perf" report -i "$out/perf.data" --stdio --sort dso,symbol 2>/dev/null | grep -v '^$' | grep -v '^#' | grep -vE 'fffmpeg_h264|decode_bench ' | cut -c1-150 | head -n 45
+            "$perf" report -i "$out/perf.data" --stdio --sort dso,symbol 2>/dev/null | grep -v '^$' | grep -v '^#' | grep -vE 'fffmpeg_h264|decode_bench ' | grep kernel | cut -c1-110 | head -n 12
             echo '```'
         } >>"$rep"
         rm -f "$out/perf.data"
     done
 fi
+# The streams of the robustness tests on this machine (they are made with ffmpeg here).
+{
+    echo
+    echo "### Robustness test streams"
+    echo
+    echo '```'
+    cargo test --release --target-dir target/probe -p fffmpeg-h264 --test robustness -- --nocapture 2>&1 | grep -E 'checksum|test result|panicked' | cut -c1-200
+    echo '```'
+} >>"$rep"
 rm -f "$clip"
 cat "$rep"
