@@ -38,8 +38,8 @@ if ! command -v cargo >/dev/null 2>&1; then
   . "$HOME/.cargo/env"
 fi
 rustc --version
-gcc --version | head -n 1
-ldd --version | head -n 1
+gcc -dumpfullversion
+getconf GNU_LIBC_VERSION
 
 # Never link the build machine's SVT-AV1.
 export FFFMPEG_NO_SVTAV1=1
