@@ -219,19 +219,32 @@ Measured on an Apple M5 (10 cores) against ffmpeg 8.1.2, best of 15 alternating 
 The machine was not idle, and rows moved by up to about ±15 % between two full runs
 (short jobs by more), so treat differences smaller than that as a tie.
 
-**These numbers are from one Apple Silicon machine and say nothing certain about x86.**
-The hand-written kernels exist for both architectures: NEON on AArch64, and on x86-64
-SSE2 / SSSE3 / AVX2 versions picked at run time from what the CPU supports (JPEG
-DCT + quantiser, PNG Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`,
-the pixel format converter and the audio resampler; see [Building](#building)). Every
-tier is tested to give the same bytes as the portable code, but how fast FFFmpeg is next
-to ffmpeg on an x86-64 Linux server has not been published here yet: the `Bench`
-workflow (`.github/workflows/bench.yml`, run by hand or weekly) runs this same benchmark
-on GitHub's x86-64 and AArch64 Linux runners and attaches the table to the run. Until
-its results are checked into `docs/`, measure on your own hardware with
-`python3 scripts/bench.py` before relying on any ratio above. There is no hardware codec
-path on Linux (no VAAPI / NVENC / QSV), so the hardware rows do not apply there and
-H.264 runs in software.
+**These numbers are from one Apple Silicon machine. On x86-64 the picture is different, and
+worse in two places.** The same benchmark runs on GitHub's Linux runners through the `Bench`
+workflow (`.github/workflows/bench.yml`); the full tables are checked in:
+
+| Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
+|---|---|---|---|---|---|---|
+| Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 32 | 7 | 0 | 1.89× |
+| AMD EPYC 9V74, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 27 | 2 | 3 | 1.74× |
+| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.39× |
+
+**Where FFFmpeg loses on x86-64** (commit `1ea199c`, shared runner, best of 5 runs):
+
+| Job | ffmpeg | FFFmpeg | Speed-up |
+|---|---|---|---|
+| H.264 1080p software decode, one thread | 5.57 s | 10.28 s | 0.54× |
+| H.264 1080p software decode, all cores | 2.52 s | 4.29 s | 0.59× |
+| `gblur sigma=3`, 1080p | 1.00 s | 1.67 s | 0.60× |
+
+The native H.264 decoder and `gblur` have NEON kernels but no x86 ones yet, so on x86-64 they
+run portable code against ffmpeg's hand-written assembly. Until that is fixed, **ffmpeg is the
+faster H.264 software decoder on x86-64**. The other x86 kernels (JPEG DCT + quantiser, PNG
+Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`, the pixel format converter
+and the audio resampler; SSE2 / SSSE3 / AVX2 picked at run time, see [Building](#building))
+are in place and those jobs win. The AArch64 runner's ffmpeg is an older release, so that row
+is not comparable with the other two. There is no hardware codec path on Linux (no VAAPI /
+NVENC / QSV), so the hardware rows do not apply there and H.264 runs in software.
 
 **39 jobs: fffmpeg at least 10 % faster in 32, within ±10 % in 7, at least 10 % slower in none.**
 Geometric mean speed-up: audio 2.58×, container 1.51×, video 1.47×, overall 1.89×.
