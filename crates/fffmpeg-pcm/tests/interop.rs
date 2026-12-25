@@ -305,19 +305,23 @@ fn snr_db(a: &AudioData, b: &AudioData) -> f64 {
     10.0 * (sig / err.max(1.0)).log10()
 }
 
-/// Whether this ffmpeg decodes mono IMA ADPCM (WAV) correctly. ffmpeg 8.0 does not: its
-/// mono path is off by a few units from the second sample of every block on (8.1 and
-/// other decoders agree with the samples below, which follow from the IMA tables). The
-/// probe is one 8 byte block: predictor 0, step index 0, nibbles 7 7 7 7 7 7 3 1.
-fn ffmpeg_decodes_mono_ima_wav(tmp: &TempDir) -> bool {
+/// Whether this ffmpeg decodes IMA ADPCM (WAV) with `ch` channels correctly. ffmpeg 8.0
+/// does not always: its output is off by a few units from the second sample of every
+/// block on (mono on every machine tried, stereo as well on x86-64; 8.1 and other
+/// decoders agree with the samples below, which follow from the IMA tables). The probe
+/// is one block per channel layout: predictor 0, step index 0, nibbles 7 7 7 7 7 7 3 1.
+fn ffmpeg_decodes_ima_wav(tmp: &TempDir, ch: usize) -> bool {
     const WANT: [i16; 9] = [0, 11, 41, 104, 240, 533, 1164, 1797, 2043];
-    let block = [0u8, 0, 0, 0, 0x77, 0x77, 0x77, 0x13];
+    let mut block = vec![0u8; 4 * ch]; // per channel: predictor, step index, reserved
+    for _ in 0..ch {
+        block.extend([0x77, 0x77, 0x77, 0x13]); // 8 samples of one channel
+    }
     let mut fmt = Vec::new();
     fmt.extend(0x11u16.to_le_bytes()); // WAVE_FORMAT_DVI_ADPCM
-    fmt.extend(1u16.to_le_bytes()); // channels
+    fmt.extend((ch as u16).to_le_bytes());
     fmt.extend(8000u32.to_le_bytes()); // sample rate
-    fmt.extend(7111u32.to_le_bytes()); // bytes per second
-    fmt.extend(8u16.to_le_bytes()); // block align
+    fmt.extend((8000 * block.len() as u32 / 9).to_le_bytes()); // bytes per second
+    fmt.extend((block.len() as u16).to_le_bytes()); // block align
     fmt.extend(4u16.to_le_bytes()); // bits per sample
     fmt.extend(2u16.to_le_bytes()); // extra size
     fmt.extend(9u16.to_le_bytes()); // samples per block
@@ -329,18 +333,18 @@ fn ffmpeg_decodes_mono_ima_wav(tmp: &TempDir) -> bool {
     body.extend(9u32.to_le_bytes());
     body.extend(b"data");
     body.extend((block.len() as u32).to_le_bytes());
-    body.extend(block);
+    body.extend(&block);
     let mut file = b"RIFF".to_vec();
     file.extend((body.len() as u32).to_le_bytes());
     file.extend(&body);
-    let path = tmp.path("ima-probe.wav");
+    let path = tmp.path(&format!("ima-probe-{ch}.wav"));
     std::fs::write(&path, file).unwrap();
     let got = ffmpeg_decode(&path, SampleFormat::S16, &[]);
-    let want: Vec<u8> = WANT.iter().flat_map(|s| s.to_ne_bytes()).collect();
+    let want: Vec<u8> = WANT.iter().flat_map(|s| std::iter::repeat_n(s.to_ne_bytes(), ch)).flatten().collect();
     let ok = got == want;
     if !ok {
-        eprintln!("note: this ffmpeg decodes mono adpcm_ima_wav incorrectly (an ffmpeg 8.0 bug);");
-        eprintln!("      skipping the sample-exact comparison with it for mono adpcm_ima_wav");
+        eprintln!("note: this ffmpeg decodes {ch} channel adpcm_ima_wav incorrectly (an ffmpeg 8.0 bug);");
+        eprintln!("      skipping the sample-exact comparison with it for that layout");
     }
     ok
 }
@@ -350,7 +354,7 @@ fn adpcm_decode_matches_ffmpeg() {
     need_ffmpeg!();
     let reg = registry();
     let tmp = TempDir::new("adpcm-r");
-    let mono_ima_ok = ffmpeg_decodes_mono_ima_wav(&tmp);
+    let ima_ok = [ffmpeg_decodes_ima_wav(&tmp, 1), ffmpeg_decodes_ima_wav(&tmp, 2)];
     let n = 50_000;
     for codec in [AdpcmImaWav, AdpcmMs] {
         for container in ["wav", "w64"] {
@@ -387,7 +391,7 @@ fn adpcm_decode_matches_ffmpeg() {
                         let theirs = ffmpeg_decode(&out, SampleFormat::S16, &[]);
                         let ours = native_bytes(&d.data);
                         assert_eq!(ours.len(), theirs.len(), "{what}: sample count");
-                        if codec != AdpcmImaWav || ch != 1 || mono_ima_ok {
+                        if codec != AdpcmImaWav || ima_ok[ch - 1] {
                             let bad = ours.iter().zip(&theirs).position(|(a, b)| a != b);
                             assert!(bad.is_none(), "{what}: first difference at byte {bad:?}");
                         }
@@ -409,7 +413,7 @@ fn adpcm_encode_decodes_in_ffmpeg() {
     need_ffmpeg!();
     let reg = registry();
     let tmp = TempDir::new("adpcm-w");
-    let mono_ima_ok = ffmpeg_decodes_mono_ima_wav(&tmp);
+    let ima_ok = [ffmpeg_decodes_ima_wav(&tmp, 1), ffmpeg_decodes_ima_wav(&tmp, 2)];
     let n = 50_000;
     for codec in [AdpcmImaWav, AdpcmMs] {
         for container in ["wav", "w64"] {
@@ -428,7 +432,7 @@ fn adpcm_encode_decodes_in_ffmpeg() {
                     assert_eq!(d.stream.duration, Some(n as i64), "{what}: fact chunk");
                     let theirs = ffmpeg_decode(&out, SampleFormat::S16, &[]);
                     assert_eq!(native_bytes(&d.data).len(), theirs.len(), "{what}: sample count in ffmpeg");
-                    if codec != AdpcmImaWav || ch != 1 || mono_ima_ok {
+                    if codec != AdpcmImaWav || ima_ok[ch - 1] {
                         assert!(native_bytes(&d.data) == theirs, "{what}: ffmpeg decodes our stream differently");
                     }
                     let snr = snr_db(&src, &d.data.slice(0, n));
