@@ -419,25 +419,232 @@ fn run_portable<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], mu
     pos
 }
 
-/// [`run_portable`] compiled for AVX2 + FMA: the lane arithmetic of the x86 orders
-/// becomes 256-bit code and `mul_add` one instruction, with the bits of the portable
-/// build (which calls a software `fma` there).
+/// swresample's x86 kernels with the instructions they use. The portable definition
+/// of the x86 orders ([`SwrSample::dot`]) is lane arithmetic the compiler leaves scalar
+/// (one multiply-add per tap); here a vector of taps is one operation, as in ffmpeg.
+/// The operations and their order are the same, so are the bits.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-fn run_fma<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], pos: Pos, blend: bool) -> Pos {
-    run_portable(k, src, out, pos, blend)
+mod x86 {
+    use super::{Kernel, Pos};
+    use core::arch::x86_64::*;
+
+    /// The taps of a last, partial vector, padded with zeros.
+    #[inline(always)]
+    fn padded<T: Copy + Default, const W: usize>(s: &[T]) -> [T; W] {
+        let mut a = [T::default(); W];
+        a[..s.len()].copy_from_slice(s);
+        a
+    }
+
+    /// One kernel: `$w` lanes of `$t` in a `$v`, accumulated with `$madd(s, c, acc)`,
+    /// reduced by `$finish(acc)`, or by `$blend(acc1, acc2, weight)` for two filters.
+    macro_rules! kernel {
+        ($name:ident, $feat:literal, $t:ty, $w:literal, $zero:ident, $load:ident, $madd:ident, $finish:ident, $blend:ident) => {
+            /// # Safety
+            /// The CPU must have the features the function is compiled for.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn $name(k: &Kernel<$t>, src: &[$t], out: &mut [$t], mut pos: Pos, blend: bool) -> Pos {
+                let (taps, alloc) = (k.taps, k.alloc);
+                let full = taps / $w * $w;
+                for o in out.iter_mut() {
+                    let x = &src[pos.sample..pos.sample + taps];
+                    let row = pos.index as usize * alloc;
+                    let f1 = &k.bank[row..row + taps];
+                    // SAFETY: `x` and the filters hold `taps` values and `i + $w <= full
+                    // <= taps`; the padded arrays hold `$w`.
+                    unsafe {
+                        let mut a = $zero();
+                        if blend {
+                            let f2 = &k.bank[row + alloc..row + alloc + taps];
+                            let mut b = $zero();
+                            let mut i = 0;
+                            while i < full {
+                                let s = $load(x.as_ptr().add(i));
+                                a = $madd(s, $load(f1.as_ptr().add(i)), a);
+                                b = $madd(s, $load(f2.as_ptr().add(i)), b);
+                                i += $w;
+                            }
+                            if full < taps {
+                                let s = $load(padded::<$t, $w>(&x[full..]).as_ptr());
+                                a = $madd(s, $load(padded::<$t, $w>(&f1[full..]).as_ptr()), a);
+                                b = $madd(s, $load(padded::<$t, $w>(&f2[full..]).as_ptr()), b);
+                            }
+                            *o = $blend(a, b, pos.frac as $t * (1.0 / k.src_incr as $t));
+                        } else {
+                            let mut i = 0;
+                            while i < full {
+                                a = $madd($load(x.as_ptr().add(i)), $load(f1.as_ptr().add(i)), a);
+                                i += $w;
+                            }
+                            if full < taps {
+                                let s = $load(padded::<$t, $w>(&x[full..]).as_ptr());
+                                a = $madd(s, $load(padded::<$t, $w>(&f1[full..]).as_ptr()), a);
+                            }
+                            *o = $finish(a);
+                        }
+                    }
+                    k.advance(&mut pos);
+                }
+                pos
+            }
+        };
+    }
+
+    // ----- 128 bits, separate multiplication and addition (SSE / SSE2) -----
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn madd_ps(s: __m128, c: __m128, a: __m128) -> __m128 {
+        _mm_add_ps(a, _mm_mul_ps(s, c))
+    }
+    /// `(a0 + a2) + (a1 + a3)`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn sum_ps(a: __m128) -> f32 {
+        let t = _mm_add_ps(a, _mm_movehl_ps(a, a));
+        _mm_cvtss_f32(_mm_add_ss(t, _mm_shuffle_ps::<1>(t, t)))
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn blend_ps(a: __m128, b: __m128, w: f32) -> f32 {
+        unsafe { sum_ps(_mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(w)))) }
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn madd_pd(s: __m128d, c: __m128d, a: __m128d) -> __m128d {
+        _mm_add_pd(a, _mm_mul_pd(s, c))
+    }
+    /// `a0 + a1`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn sum_pd(a: __m128d) -> f64 {
+        _mm_cvtsd_f64(_mm_add_sd(a, _mm_unpackhi_pd(a, a)))
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn blend_pd(a: __m128d, b: __m128d, w: f64) -> f64 {
+        unsafe { sum_pd(_mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), _mm_set1_pd(w)))) }
+    }
+
+    kernel!(f32_sse, "sse2", f32, 4, _mm_setzero_ps, _mm_loadu_ps, madd_ps, sum_ps, blend_ps);
+    kernel!(f64_sse, "sse2", f64, 2, _mm_setzero_pd, _mm_loadu_pd, madd_pd, sum_pd, blend_pd);
+
+    // ----- 256 bits, separate multiplication and addition (AVX) -----
+
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn madd_ps_avx(s: __m256, c: __m256, a: __m256) -> __m256 {
+        _mm256_add_ps(a, _mm256_mul_ps(s, c))
+    }
+    /// The two halves added lane by lane.
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn fold_ps(a: __m256) -> __m128 {
+        _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps::<1>(a))
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn sum_ps_avx(a: __m256) -> f32 {
+        unsafe { sum_ps(fold_ps(a)) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn blend_ps_avx(a: __m256, b: __m256, w: f32) -> f32 {
+        unsafe { blend_ps(fold_ps(a), fold_ps(b), w) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn madd_pd_avx(s: __m256d, c: __m256d, a: __m256d) -> __m256d {
+        _mm256_add_pd(a, _mm256_mul_pd(s, c))
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn fold_pd(a: __m256d) -> __m128d {
+        _mm_add_pd(_mm256_castpd256_pd128(a), _mm256_extractf128_pd::<1>(a))
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn sum_pd_avx(a: __m256d) -> f64 {
+        unsafe { sum_pd(fold_pd(a)) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn blend_pd_avx(a: __m256d, b: __m256d, w: f64) -> f64 {
+        unsafe { blend_pd(fold_pd(a), fold_pd(b), w) }
+    }
+
+    kernel!(f32_avx, "avx", f32, 8, _mm256_setzero_ps, _mm256_loadu_ps, madd_ps_avx, sum_ps_avx, blend_ps_avx);
+    kernel!(f64_avx, "avx", f64, 4, _mm256_setzero_pd, _mm256_loadu_pd, madd_pd_avx, sum_pd_avx, blend_pd_avx);
+
+    // ----- 256 bits, fused (FMA3) -----
+
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn madd_ps_fma(s: __m256, c: __m256, a: __m256) -> __m256 {
+        _mm256_fmadd_ps(s, c, a)
+    }
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn blend_ps_fma(a: __m256, b: __m256, w: f32) -> f32 {
+        unsafe {
+            let (a, b) = (fold_ps(a), fold_ps(b));
+            sum_ps(_mm_fmadd_ps(_mm_sub_ps(b, a), _mm_set1_ps(w), a))
+        }
+    }
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn madd_pd_fma(s: __m256d, c: __m256d, a: __m256d) -> __m256d {
+        _mm256_fmadd_pd(s, c, a)
+    }
+    #[inline]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn blend_pd_fma(a: __m256d, b: __m256d, w: f64) -> f64 {
+        unsafe {
+            let (a, b) = (fold_pd(a), fold_pd(b));
+            sum_pd(_mm_fmadd_pd(_mm_sub_pd(b, a), _mm_set1_pd(w), a))
+        }
+    }
+
+    kernel!(f32_fma, "avx,fma", f32, 8, _mm256_setzero_ps, _mm256_loadu_ps, madd_ps_fma, sum_ps_avx, blend_ps_fma);
+    kernel!(f64_fma, "avx,fma", f64, 4, _mm256_setzero_pd, _mm256_loadu_pd, madd_pd_fma, sum_pd_avx, blend_pd_fma);
 }
 
-/// Dispatch for the floating-point types on x86-64.
+/// Dispatch for the floating-point types on x86-64: the kernel of the order, where the
+/// CPU has its instructions (an order can be asked for on any CPU; the portable code
+/// computes it everywhere).
 #[cfg(target_arch = "x86_64")]
-#[inline]
-fn run_x86<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], pos: Pos, blend: bool) -> Pos {
-    use fffmpeg_core::cpu::{tier, Tier};
-    if tier() >= Tier::Avx2 {
-        // SAFETY: the tier says the CPU has AVX2 and FMA.
-        return unsafe { run_fma(k, src, out, pos, blend) };
+macro_rules! run_x86 {
+    ($k:expr, $src:expr, $out:expr, $pos:expr, $blend:expr, $sse:ident, $avx:ident, $fma:ident) => {{
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        match $k.0.order {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            SumOrder::X86 { wide: false, fused: false } => unsafe { x86::$sse($k.0, $src, $out, $pos, $blend) },
+            // SAFETY: the features were just detected.
+            SumOrder::X86 { wide: true, fused: false } if avx => unsafe { x86::$avx($k.0, $src, $out, $pos, $blend) },
+            SumOrder::X86 { wide: true, fused: true } if avx && std::arch::is_x86_feature_detected!("fma") => unsafe {
+                x86::$fma($k.0, $src, $out, $pos, $blend)
+            },
+            _ => run_portable($k, $src, $out, $pos, $blend),
+        }
+    }};
+}
+
+/// The sum of products modulo 2^32. Integer addition is associative, so the sum is
+/// formed in eight lanes, which compilers turn into vector code.
+#[inline(always)]
+fn dot_i16(src: &[i16], f: &[i16]) -> i32 {
+    let mut acc = [0i32; 8];
+    let (sc, fc) = (src.chunks_exact(8), f.chunks_exact(8));
+    let mut v = 0i32;
+    for (s, c) in sc.remainder().iter().zip(fc.remainder()) {
+        v = v.wrapping_add(*s as i32 * *c as i32);
     }
-    run_portable(k, src, out, pos, blend)
+    for (s, c) in sc.zip(fc) {
+        for j in 0..8 {
+            acc[j] = acc[j].wrapping_add(s[j] as i32 * c[j] as i32);
+        }
+    }
+    acc.iter().fold(v, |v, a| v.wrapping_add(*a))
 }
 
 impl SwrSample for i16 {
@@ -448,19 +655,12 @@ impl SwrSample for i16 {
     }
     #[inline(always)]
     fn dot(_: SumOrder, src: &[i16], f: &[i16]) -> i16 {
-        let mut v: i32 = 1 << 14;
-        for (s, c) in src.iter().zip(f) {
-            v = v.wrapping_add(*s as i32 * *c as i32);
-        }
+        let v = (1i32 << 14).wrapping_add(dot_i16(src, f));
         (v >> 15).clamp(-32768, 32767) as i16
     }
     #[inline(always)]
     fn dot2(_: SumOrder, src: &[i16], f1: &[i16], f2: &[i16], frac: i64, src_incr: i64) -> i16 {
-        let (mut v, mut v2): (i32, i32) = (1 << 14, 1 << 14);
-        for ((s, a), b) in src.iter().zip(f1).zip(f2) {
-            v = v.wrapping_add(*s as i32 * *a as i32);
-            v2 = v2.wrapping_add(*s as i32 * *b as i32);
-        }
+        let (v, v2) = ((1i32 << 14).wrapping_add(dot_i16(src, f1)), (1i32 << 14).wrapping_add(dot_i16(src, f2)));
         let d = (v2.wrapping_sub(v) as i64 * frac / src_incr) as i32;
         (v.wrapping_add(d) >> 15).clamp(-32768, 32767) as i16
     }
@@ -652,7 +852,7 @@ impl FastRun for f64 {
     fn fast(k: &KernelRef<'_, f64>, src: &[f64], out: &mut [f64], pos: Pos, blend: bool) -> Pos {
         #[cfg(target_arch = "x86_64")]
         {
-            run_x86(k, src, out, pos, blend)
+            run_x86!(k, src, out, pos, blend, f64_sse, f64_avx, f64_fma)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -666,7 +866,7 @@ impl FastRun for f32 {
     fn fast(k: &KernelRef<'_, f32>, src: &[f32], out: &mut [f32], pos: Pos, blend: bool) -> Pos {
         #[cfg(target_arch = "x86_64")]
         {
-            run_x86(k, src, out, pos, blend)
+            run_x86!(k, src, out, pos, blend, f32_sse, f32_avx, f32_fma)
         }
         #[cfg(target_arch = "aarch64")]
         {

@@ -52,6 +52,7 @@ jobs:
       - name: Comparisons with ffmpeg
         if: always()
         run: |
+          cargo test --release -p fffmpeg-core --lib 2>&1 | grep -E "test result|FAILED|panicked" -A6
           cargo test --release -p fffmpeg-afilters --lib --no-fail-fast -- swr resample loudnorm > lib.log 2>&1 || true
           grep -E "test result|FAILED|panicked" lib.log || true
           echo "library: bit-identical $(grep -c 'bit-identical$' lib.log), other $(grep 'swrcmp lib' lib.log | grep -v -c 'bit-identical$')"
