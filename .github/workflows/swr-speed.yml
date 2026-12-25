@@ -47,8 +47,6 @@ jobs:
           cargo build --release -p fffmpeg
           cp target/release/fffmpeg "$HOME/fffmpeg-main"
           git checkout -q -
-      - name: Kernels
-        run: cargo test --release -p fffmpeg-afilters --lib tmp_bench -- --ignored --nocapture 2>&1 | grep -E "tmpbench|error" || true
       - name: Timings
         run: python3 scripts/swr_speed.py "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
       - name: Comparisons with ffmpeg

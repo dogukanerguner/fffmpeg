@@ -1048,10 +1048,10 @@ impl FastRun for f32 {
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    //! [`SumOrder::Neon`] for `f32` with one filter, four output samples at a time.
-    //! Each output keeps its own accumulator, fed in the order of
-    //! [`neon_dot_f32`](super::neon_dot_f32), so the result has the same bits; only the
-    //! four dependency chains overlap.
+    //! The NEON orders with one filter, four output samples at a time. Each output
+    //! keeps its own accumulator, fed in the order of
+    //! [`neon_dot_f32`](super::neon_dot_f32) / [`neon_dot_f64`](super::neon_dot_f64), so
+    //! the result has the same bits; only the four dependency chains overlap.
     use super::{Kernel, Pos};
     use core::arch::aarch64::*;
 
@@ -1375,7 +1375,10 @@ impl<T: SwrSample> SwrResampler<T> {
         }
         let mut out = vec![vec![T::default(); count]; ch];
         let kr = KernelRef::<T>(k);
-        let end = if ch > 1 && count * k.taps >= 1 << 20 {
+        // Channels in parallel once a call is worth the hand-over: about half a million
+        // multiplications, which a block of a few thousand samples of 5.1 reaches and a
+        // frame of a compressed stream does not.
+        let end = if ch > 1 && ch * count * k.taps >= 1 << 19 {
             let ends: Vec<Pos> =
                 out.par_iter_mut().zip(self.buf.par_iter()).map(|(o, b)| T::run(&kr, b, o, pos, blend)).collect();
             ends[0]
@@ -1636,7 +1639,8 @@ mod tests {
         }
     }
 
-    /// What `T::run` dispatches to (NEON, AVX2 + FMA) against the portable definition.
+    /// What `T::run` dispatches to (the NEON and x86 kernels) against the portable
+    /// definition.
     fn fast_is_portable<T: SwrSample + PartialEq + std::fmt::Debug>(x: &[T], a: u32, b: u32, c: &SwrConfig) {
         for order in ORDERS {
             let r = SwrResampler::<T>::with_order(a, b, 1, c, order).unwrap();
@@ -1708,64 +1712,5 @@ mod tests {
         }
         assert_eq!(gcd(48000, 44100), 300);
         assert_eq!(gcd(0, 7), 7);
-    }
-}
-
-#[cfg(test)]
-mod tmpbench {
-    use super::*;
-    fn best(mut f: impl FnMut()) -> f64 {
-        let mut b = f64::MAX;
-        for _ in 0..15 {
-            let t = std::time::Instant::now();
-            f();
-            b = b.min(t.elapsed().as_secs_f64());
-        }
-        b
-    }
-    fn one<T: SwrSample>(name: &str, x: &[T]) {
-        for (a, b) in [(48000, 44100), (48000, 16000), (44100, 48000), (44100, 44099)] {
-            for order in [
-                SumOrder::host(),
-                SumOrder::X86 { wide: true, fused: false },
-                SumOrder::X86 { wide: false, fused: false },
-            ] {
-                if cfg!(not(target_arch = "x86_64")) && order != SumOrder::host() {
-                    continue;
-                }
-                let r = SwrResampler::<T>::with_order(a, b, 1, &SwrConfig::default(), order).unwrap();
-                let k = &r.k;
-                let kr = KernelRef::<T>(k);
-                let m = 1000usize;
-                let mut out = vec![T::default(); m];
-                let pos = Pos { sample: 3, index: 0, frac: 0 };
-                for blend in [false, true] {
-                    let new = best(|| {
-                        for _ in 0..50 {
-                            T::run(&kr, x, &mut out, pos, blend);
-                        }
-                    }) * 1e9
-                        / (50 * m) as f64;
-                    let port = best(|| {
-                        for _ in 0..50 {
-                            run_portable(&kr, x, &mut out, pos, blend);
-                        }
-                    }) * 1e9
-                        / (50 * m) as f64;
-                    println!(
-                    "tmpbench {name} {a}->{b} taps {} {order:?} blend {blend}: new {new:.2} portable {port:.2} ns/out",
-                    k.taps
-                );
-                }
-            }
-        }
-    }
-    #[test]
-    #[ignore]
-    fn tmp_bench() {
-        let x: Vec<f32> = (0..1024 * 64).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
-        one::<f32>("f32", &x);
-        one::<f64>("f64", &x.iter().map(|v| *v as f64).collect::<Vec<_>>());
-        one::<i16>("i16", &x.iter().map(|v| (*v * 30000.0) as i16).collect::<Vec<_>>());
     }
 }
