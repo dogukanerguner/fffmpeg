@@ -304,13 +304,12 @@ Measured on an Apple M5 (10 cores) against ffmpeg 8.1.2, best of 15 alternating 
 The machine was not idle, and rows moved by up to about ±15 % between two full runs
 (short jobs by more), so treat differences smaller than that as a tie.
 
-**These numbers are from one Apple Silicon machine. On x86-64 the picture is different, and
-worse in two places.** The same benchmark runs on GitHub's Linux runners through the `Bench`
+**The numbers below are from one Apple Silicon machine; x86-64 differs, most of all in H.264 decoding.** The same benchmark runs on GitHub's Linux runners through the `Bench`
 workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
-| Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 32 | 7 | 0 | 1.89× |
+| Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
 | AMD EPYC 7763, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 28 | 4 | 0 | 1.89× |
 | Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.24× |
 
@@ -337,43 +336,43 @@ are in place and those jobs win. The AArch64 runner's ffmpeg is an older release
 is not comparable with the other two. There is no hardware codec path on Linux (no VAAPI /
 NVENC / QSV), so the hardware rows do not apply there and H.264 runs in software.
 
-**39 jobs: fffmpeg at least 10 % faster in 32, within ±10 % in 7, at least 10 % slower in none.**
-Geometric mean speed-up: audio 2.58×, container 1.51×, video 1.47×, overall 1.89×.
+**39 jobs: fffmpeg at least 10 % faster in 34, within ±10 % in 5, at least 10 % slower in none.**
+Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1.87×.
 
 | Where FFFmpeg is ahead | ffmpeg | fffmpeg | |
-|---|---:|---:|---:|
-| `loudnorm`, 5 min stereo ¹ | 7.19 s | 1.22 s | 5.9× |
-| WAV → AAC 128k (native encoder vs ffmpeg's native `aac`) | 2.04 s | 0.24 s | 8.6× |
-| AC-3 5.1 decode / E-AC-3 5.1 decode | 0.30 s / 0.29 s | 0.08 s | 3.6× / 3.5× |
-| MP3 decode | 0.21 s | 0.06 s | 3.6× |
-| HE-AAC v1 decode | 0.26 s | 0.07 s | 3.5× |
+|---|---|---|---|
+| WAV → AAC 128k (native encoder vs ffmpeg's native `aac`) | 2.31 s | 0.29 s | 8.1× |
+| `loudnorm`, 5 min stereo (bit-identical output) ¹ | 7.65 s | 1.36 s | 5.6× |
 | 1080p → MJPEG | 0.35 s | 0.10 s | 3.4× |
-| WAV → FLAC (bit-exact output) | 0.38 s | 0.12 s | 3.3× |
-| `gblur`, 1080p | 1.40 s | 0.44 s | 3.2× |
-| AAC-LC decode | 0.15 s | 0.05 s | 2.9× |
-| `eq` + `hue` + `unsharp`, 1080p | 0.84 s | 0.34 s | 2.5× |
-| 44.1 → 48 kHz resample | 0.07 s | 0.03 s | 2.5× |
-| WAV → MP3 128k (rusty_mp3 vs libmp3lame) ² | 1.74 s | 0.75 s | 2.3× |
-| `atempo=1.25` | 0.25 s | 0.11 s | 2.3× |
-| PNG decode | 0.17 s | 0.08 s | 2.0× |
-| AC-3 5.1 → stereo 16 kHz WAV, thumbnail from a seek | | | 1.9× |
-| WAV → Opus (opus-pure vs libopus) ², MJPEG decode | | | 1.7× |
-| Remuxing (MP4 ↔ MKV, MP4 → TS), jobs of about 40 ms; 720p → GIF ³ | | | 1.4–1.7× |
-| FLAC decode, PNG encode, 1080p → 720p scale (bicubic, lanczos) | | | 1.35–1.5× |
-| 1080p → H.264 software (OpenH264 vs libx264 veryfast) ² | 0.56 s | 0.43 s | 1.3× |
-| **H.264 1080p software decode, one thread** (bit-exact output) | 3.65 s | 3.09 s | 1.18× |
-| **H.264 1080p software decode, all cores** (bit-exact output) | 0.74 s | 0.65 s | 1.14× |
-| HE-AAC v2 decode, EQ + compressor chain | | | 1.1× |
-
-There is no job in this list where ffmpeg is at least 10 % ahead.
+| AC-3 5.1 decode | 0.53 s | 0.16 s | 3.3× |
+| `gblur`, 1080p | 1.27 s | 0.39 s | 3.3× |
+| WAV → FLAC (bit-exact output) | 0.42 s | 0.13 s | 3.2× |
+| MP3 decode | 0.37 s | 0.11 s | 3.2× |
+| HE-AAC v1 decode | 0.29 s | 0.10 s | 3.0× |
+| AAC-LC decode | 0.18 s | 0.07 s | 2.7× |
+| WAV → MP3 128k (rusty_mp3 vs libmp3lame) ² | 2.09 s | 0.82 s | 2.6× |
+| `eq` + `hue` + `unsharp`, 1080p | 0.98 s | 0.40 s | 2.5× |
+| E-AC-3 5.1 decode | 0.38 s | 0.16 s | 2.3× |
+| 44.1 → 48 kHz resample (bit-identical output) | 0.12 s | 0.05 s | 2.2× |
+| `atempo=1.25` | 0.24 s | 0.11 s | 2.2× |
+| MJPEG decode, PNG decode, 1080p → 720p lanczos, thumbnail from a seek | | | 2.0–2.1× |
+| 720p → GIF ³, 1080p → 720p bicubic, WAV → Opus (opus-pure vs libopus) ² | | | 1.7–1.8× |
+| **H.264 1080p software decode, one thread** (bit-exact output) | 3.65 s | 2.47 s | 1.47× |
+| AC-3 5.1 → stereo 16 kHz WAV | 0.33 s | 0.22 s | 1.46× |
+| Remuxing (MP4 ↔ MKV, MP4 → TS), jobs of about 40 ms | | | 1.4–1.7× |
+| FLAC decode, EQ + compressor chain | | | 1.4× |
+| 1080p → H.264 software (OpenH264 vs libx264 veryfast) ², PNG encode | | | 1.25× |
+| **H.264 1080p software decode, all cores** (bit-exact output) | 0.90 s | 0.74 s | 1.22× |
+| AudioToolbox AAC encode, upscale, `hstack` graph | | | 1.12–1.16× |
 
 | A tie | |
 |---|---|
-| Hardware H.264 / HEVC transcoding | 1.00× — both tools drive the same Apple encoder |
-| AV1 encoding | 0.97–1.01× — both tools drive the same SVT-AV1 library |
-| AudioToolbox AAC encode, upscale, `hstack` graph | 1.00–1.09× |
+| Hardware H.264 / HEVC transcoding | 1.00–1.01× — both tools drive the same Apple encoder |
+| AV1 encoding | 1.01–1.02× — both tools drive the same SVT-AV1 library |
+| HE-AAC v2 decode | 1.08× |
+| H.264 encoding with libx264 (not in the table) | a tie — the same library, byte-identical output |
 
-¹ Same algorithm as ffmpeg's `loudnorm` (192 kHz internally) since the filter was rewritten for parity; before that it measured 9.4× with a different algorithm. Measured separately from the table run (best of 7). Output is bit-identical to ffmpeg's in this job (ffmpeg 8.1.2, macOS arm64).
+¹ Same algorithm as ffmpeg's `loudnorm` (192 kHz internally) since the filter was rewritten for parity; before that it measured 9.4× with a different algorithm. Output is bit-identical to ffmpeg's in this job (ffmpeg 8.1.2, macOS arm64).
 The outputs are both valid R128-normalised audio but are not sample-identical.
 ² Different encoders / decoders on the two sides, as labelled. These rows compare what each tool gives you
 by default, not two implementations of the same algorithm; quality and file size differ too (see the full table:
