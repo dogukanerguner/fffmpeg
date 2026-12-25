@@ -13,7 +13,9 @@
 #   every target      default features (native + bridges + hardware + network), built
 #                     with FFFMPEG_NO_SVTAV1=1: SVT-AV1 is left out because the bridge
 #                     links the system's shared library, which a clean machine does not
-#                     have. AV1 is encoded by rav1e.
+#                     have. AV1 is encoded by rav1e. FFFMPEG_NO_X264=1 as well: libx264
+#                     is GPL and must never be linked into these MIT / Apache-2.0
+#                     binaries. H.264 is encoded by OpenH264 (and VideoToolbox on macOS).
 #   x86_64 targets    additionally fffmpeg-codecs-video/asm (rav1e / rav1d assembly) and
 #                     OpenH264's assembly, both built with nasm.
 #   macOS             VideoToolbox / AudioToolbox; links only system libraries and
@@ -133,6 +135,8 @@ jobs:
       NAME: fffmpeg-${{ needs.plan.outputs.version }}-${{ matrix.target }}
       # Never link an SVT-AV1 that happens to be installed on the build machine.
       FFFMPEG_NO_SVTAV1: "1"
+      # Never link libx264: it is GPL, the release binaries are MIT / Apache-2.0.
+      FFFMPEG_NO_X264: "1"
       # "--locked", or empty in a dry run of a tree with a stale Cargo.lock (see plan).
       CARGO_LOCKED: ${{ needs.plan.outputs.locked }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -277,7 +281,7 @@ jobs:
         if: runner.os == 'macOS'
         env:
           EXPECT_ENCODERS: libopenh264 librav1e h264_videotoolbox hevc_videotoolbox aac_at
-          REJECT_ENCODERS: libsvtav1
+          REJECT_ENCODERS: libsvtav1 libx264
         run: |
           sh packaging/smoke-test.sh "unpacked/$NAME"
           # Hardware encoding depends on the runner (a virtual machine): reported, not required.
@@ -292,7 +296,7 @@ jobs:
         if: runner.os == 'Windows'
         env:
           EXPECT_ENCODERS: libopenh264 librav1e
-          REJECT_ENCODERS: libsvtav1 h264_videotoolbox
+          REJECT_ENCODERS: libsvtav1 libx264 h264_videotoolbox
         run: sh packaging/smoke-test.sh "unpacked/$NAME"
 
       - name: Smoke test (Linux, in clean distribution images)
@@ -305,7 +309,7 @@ jobs:
             docker run --rm \
               -v "$PWD/unpacked":/pkg:ro -v "$PWD/packaging":/packaging:ro \
               -e EXPECT_ENCODERS="libopenh264 librav1e" \
-              -e REJECT_ENCODERS="libsvtav1 h264_videotoolbox" \
+              -e REJECT_ENCODERS="libsvtav1 libx264 h264_videotoolbox" \
               "$image" sh /packaging/smoke-test.sh "/pkg/$NAME"
             echo "::endgroup::"
           done
@@ -459,7 +463,7 @@ jobs:
           sh < install.sh
           "$HOME/.local/bin/fffmpeg" -version
           "$HOME/.local/bin/fffprobe" -version
-          EXPECT_ENCODERS="libopenh264 librav1e" sh packaging/smoke-test.sh "$HOME/.local/bin"
+          EXPECT_ENCODERS="libopenh264 librav1e" REJECT_ENCODERS="libsvtav1 libx264" sh packaging/smoke-test.sh "$HOME/.local/bin"
 
       - name: "install.sh: FFFMPEG_VERSION and FFFMPEG_INSTALL_DIR"
         if: runner.os != 'Windows'
@@ -548,7 +552,7 @@ jobs:
 
       - name: Smoke test of the installed Windows binaries
         if: runner.os == 'Windows'
-        run: EXPECT_ENCODERS="libopenh264 librav1e" sh packaging/smoke-test.sh "$RUNNER_TEMP/latest7"
+        run: EXPECT_ENCODERS="libopenh264 librav1e" REJECT_ENCODERS="libsvtav1 libx264" sh packaging/smoke-test.sh "$RUNNER_TEMP/latest7"
 
   release:
     name: publish the GitHub release
