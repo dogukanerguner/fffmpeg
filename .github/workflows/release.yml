@@ -1,0 +1,558 @@
+# Builds the prebuilt binaries and publishes a GitHub release.
+#
+#   * Push a tag `vX.Y.Z` (matching the version in Cargo.toml): builds every target,
+#     tests the packages and the installers, then creates the release with notes taken
+#     from CHANGELOG.md.
+#   * Run by hand (Actions -> Release -> Run workflow, or
+#     `gh workflow run release.yml -f tag=v0.0.0-dryrun`): a dry run. Builds the selected
+#     ref, runs the same tests and uploads the packages as workflow artifacts. It creates
+#     no tag and no release.
+#
+# What the packages contain (see also the Install section of the README):
+#
+#   every target      default features (native + bridges + hardware + network), built
+#                     with FFFMPEG_NO_SVTAV1=1: SVT-AV1 is left out because the bridge
+#                     links the system's shared library, which a clean machine does not
+#                     have. AV1 is encoded by rav1e.
+#   x86_64 targets    additionally fffmpeg-codecs-video/asm (rav1e / rav1d assembly) and
+#                     OpenH264's assembly, both built with nasm.
+#   macOS             VideoToolbox / AudioToolbox; links only system libraries and
+#                     frameworks; deployment target 11.0.
+#   Linux             built in a manylinux_2_28 container: needs glibc >= 2.28 and
+#                     nothing else (libstdc++ is linked statically). See
+#                     packaging/linux/build-in-container.sh for the reasoning.
+#   Windows           MSVC with the C runtime linked statically: no Visual C++
+#                     redistributable needed.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Dry run: version tag to name the packages after (no tag or release is created)"
+        required: true
+        default: v0.0.0-dryrun
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tag=$GITHUB_REF_NAME
+            dry_run=false
+          else
+            tag=$INPUT_TAG
+            dry_run=true
+          fi
+          if ! printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$'; then
+            echo "::error::'$tag' is not a version tag (expected vX.Y.Z)"
+            exit 1
+          fi
+          version=${tag#v}
+          cargo_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$version" != "$cargo_version" ]; then
+            if [ "$dry_run" = true ]; then
+              echo "::notice::dry run: the packages are named $version, the binaries report $cargo_version (Cargo.toml)"
+            else
+              echo "::error::tag $tag does not match the version in Cargo.toml ($cargo_version)"
+              exit 1
+            fi
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "dry_run=$dry_run"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            asm: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            image: quay.io/pypa/manylinux_2_28_x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            asm: true
+    env:
+      TARGET: ${{ matrix.target }}
+      NAME: fffmpeg-${{ needs.plan.outputs.version }}-${{ matrix.target }}
+      # Never link an SVT-AV1 that happens to be installed on the build machine.
+      FFFMPEG_NO_SVTAV1: "1"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install nasm (macOS, x86_64)
+        if: runner.os == 'macOS' && matrix.asm
+        run: |
+          brew install nasm
+          nasm --version
+
+      - name: Install nasm (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install nasm -y --no-progress
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          '/c/Program Files/NASM/nasm.exe' --version
+
+      - name: Build (macOS, Windows)
+        if: runner.os != 'Linux'
+        env:
+          FEATURES: ${{ matrix.asm && '--features fffmpeg-codecs-video/asm' || '' }}
+          # Windows: link the C runtime statically (no vcruntime140.dll needed).
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        run: |
+          nasm --version || true
+          # shellcheck disable=SC2086  # FEATURES is two words or empty
+          cargo build --release --locked -p fffmpeg --target "$TARGET" $FEATURES
+
+      - name: Build (Linux, in a manylinux_2_28 container)
+        if: runner.os == 'Linux'
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm -v "$PWD":/src -w /src -e CARGO_TERM_COLOR "$IMAGE" \
+            packaging/linux/build-in-container.sh "$TARGET"
+          sudo chown -R "$(id -u):$(id -g)" target
+
+      - name: Check library dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          status=0
+          for bin in fffmpeg fffprobe; do
+            f="target/$TARGET/release/$bin"
+            echo "== $bin"
+            ldd "$f"
+            for lib in $(objdump -p "$f" | awk '$1 == "NEEDED" { print $2 }'); do
+              case "$lib" in
+                libc.so.6 | libm.so.6 | libpthread.so.0 | libdl.so.2 | librt.so.1 | libgcc_s.so.1 | ld-linux-x86-64.so.2 | ld-linux-aarch64.so.1) ;;
+                *) echo "::error::$bin needs $lib, which a clean system may not have"; status=1 ;;
+              esac
+            done
+            glibc=$(objdump -T "$f" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -n 1)
+            echo "newest glibc symbol version: $glibc"
+            if [ "$(printf '%s\n' "$glibc" 2.28 | sort -V | tail -n 1)" != 2.28 ]; then
+              echo "::error::$bin needs glibc $glibc (limit: 2.28)"
+              status=1
+            fi
+          done
+          exit $status
+
+      - name: Check library dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          status=0
+          for bin in fffmpeg fffprobe; do
+            f="target/$TARGET/release/$bin"
+            echo "== $bin"
+            file "$f"
+            otool -L "$f"
+            otool -l "$f" | grep -A 4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' | grep -E 'minos|version' || true
+            if otool -L "$f" | tail -n +2 | awk '{ print $1 }' | grep -Ev '^(/usr/lib/|/System/Library/Frameworks/)'; then
+              echo "::error::$bin links a library that is not part of macOS"
+              status=1
+            fi
+          done
+          exit $status
+
+      - name: Check library dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          $bad = $false
+          foreach ($bin in 'fffmpeg.exe', 'fffprobe.exe') {
+            Write-Host "== $bin"
+            $deps = & $dumpbin /nologo /dependents "target\$env:TARGET\release\$bin"
+            $deps | Where-Object { $_ -match '\.dll' } | ForEach-Object { Write-Host $_ }
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') {
+              Write-Host "::error::$bin depends on the Visual C++ / universal C runtime DLLs"
+              $bad = $true
+            }
+          }
+          if ($bad) { exit 1 }
+
+      - name: Package
+        id: package
+        run: |
+          exe=
+          [ "$RUNNER_OS" = Windows ] && exe=.exe
+          mkdir -p "stage/$NAME" dist
+          cp "target/$TARGET/release/fffmpeg$exe" "target/$TARGET/release/fffprobe$exe" "stage/$NAME/"
+          cp LICENSE-MIT LICENSE-APACHE README.md CHANGELOG.md "stage/$NAME/"
+          ls -l "stage/$NAME"
+          if [ "$RUNNER_OS" = Windows ]; then
+            asset="$NAME.zip"
+            (cd stage && 7z a -tzip -mx=9 "../dist/$asset" "$NAME" > /dev/null)
+          else
+            asset="$NAME.tar.gz"
+            tar -C stage -czf "dist/$asset" "$NAME"
+          fi
+          ls -l dist
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+          {
+            echo "### $NAME"
+            echo '```'
+            ls -l "stage/$NAME" dist
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The tests below run the binaries out of the archive that will be published.
+      - name: Unpack the package
+        env:
+          ASSET: ${{ steps.package.outputs.asset }}
+        run: |
+          mkdir unpacked
+          if [ "$RUNNER_OS" = Windows ]; then
+            (cd unpacked && 7z x "../dist/$ASSET" > /dev/null)
+          else
+            tar -C unpacked -xzf "dist/$ASSET"
+          fi
+
+      - name: Smoke test (macOS)
+        if: runner.os == 'macOS'
+        env:
+          EXPECT_ENCODERS: libopenh264 librav1e h264_videotoolbox hevc_videotoolbox aac_at
+          REJECT_ENCODERS: libsvtav1
+        run: |
+          sh packaging/smoke-test.sh "unpacked/$NAME"
+          # Hardware encoding depends on the runner (a virtual machine): reported, not required.
+          if "unpacked/$NAME/fffmpeg" -hide_banner -v error -y -f lavfi -i "testsrc=d=1:s=320x240:r=10" \
+               -c:v h264_videotoolbox "$RUNNER_TEMP/vt.mp4"; then
+            echo "h264_videotoolbox encode: ok"
+          else
+            echo "::warning::h264_videotoolbox encode failed on this runner"
+          fi
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        env:
+          EXPECT_ENCODERS: libopenh264 librav1e
+          REJECT_ENCODERS: libsvtav1 h264_videotoolbox
+        run: sh packaging/smoke-test.sh "unpacked/$NAME"
+
+      - name: Smoke test (Linux, in clean distribution images)
+        if: runner.os == 'Linux'
+        run: |
+          # Bare images: no ffmpeg, no codec libraries, no libstdc++ in some of them.
+          # debian:10 and almalinux:8 carry glibc 2.28, the oldest one supported.
+          for image in debian:10-slim almalinux:8-minimal ubuntu:24.04 fedora:latest; do
+            echo "::group::$image"
+            docker run --rm \
+              -v "$PWD/unpacked":/pkg:ro -v "$PWD/packaging":/packaging:ro \
+              -e EXPECT_ENCODERS="libopenh264 librav1e" \
+              -e REJECT_ENCODERS="libsvtav1 h264_videotoolbox" \
+              "$image" sh /packaging/smoke-test.sh "/pkg/$NAME"
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.target }}
+          path: dist/${{ steps.package.outputs.asset }}
+          if-no-files-found: error
+          compression-level: 0
+
+  assemble:
+    name: checksums, formula, release notes
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint the shell scripts
+        run: shellcheck install.sh packaging/smoke-test.sh packaging/linux/build-in-container.sh
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist
+          ls -l
+          [ "$(find . -maxdepth 1 -type f | wc -l)" -eq 5 ] || { echo "::error::expected 5 packages"; exit 1; }
+          sha256sum fffmpeg-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Homebrew formula
+        run: |
+          # The formula builds from source. A real release points at the tag's tarball;
+          # a dry run has no tag, so it points at the commit instead.
+          if [ "$DRY_RUN" = true ]; then
+            url="https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
+          else
+            url="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$TAG.tar.gz"
+          fi
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/source.tar.gz" "$url"
+          sha=$(sha256sum "$RUNNER_TEMP/source.tar.gz" | cut -d ' ' -f 1)
+          sed -e "s|^  url \".*\"|  url \"$url\"|" -e "s|^  sha256 \".*\"|  sha256 \"$sha\"|" \
+            packaging/homebrew/fffmpeg.rb > formula.rb
+          if [ "$DRY_RUN" = true ]; then
+            # Homebrew cannot read a version out of a commit URL.
+            sed -i "s|^  sha256 \".*\"|&\n  version \"$VERSION\"|" formula.rb
+          fi
+          grep -q "url \"$url\"" formula.rb && grep -q "sha256 \"$sha\"" formula.rb
+          ruby -c formula.rb
+          mkdir extra
+          mv formula.rb extra/fffmpeg.rb
+          cat extra/fffmpeg.rb
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          base=${VERSION%%[-+]*}
+          # The section "## <version> ..." up to the next "## " heading.
+          awk -v v="$base" '
+            /^## / { if (found) exit; n = $2; if (n == v) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            if [ "$DRY_RUN" = true ]; then
+              echo "(dry run: CHANGELOG.md has no section for $base)" > notes.md
+            else
+              echo "::error::CHANGELOG.md has no section '## $base'"
+              exit 1
+            fi
+          fi
+          {
+            echo
+            echo "### Install"
+            echo
+            echo '```sh'
+            echo "curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh    # macOS, Linux"
+            echo "irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex        # Windows (PowerShell)"
+            echo '```'
+            echo
+            echo "The packages below are verified against \`SHA256SUMS\` by the installers. The README lists what each prebuilt binary contains."
+          } >> notes.md
+          mv notes.md extra/notes.md
+          {
+            echo "## Release notes"
+            cat extra/notes.md
+            echo "## SHA256SUMS"
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.plan.outputs.tag }}
+          path: |
+            dist
+            extra
+          if-no-files-found: error
+          compression-level: 0
+
+  installers:
+    name: installer (${{ matrix.os }})
+    needs: [plan, assemble]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      # The installers run against a local stand-in for the GitHub release pages that
+      # serves the packages built above.
+      FFFMPEG_BASE_URL: http://127.0.0.1:8123
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.plan.outputs.tag }}
+          path: bundle
+
+      - name: Start the stand-in release server (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: |
+          nohup python3 packaging/ci/fake-release-server.py bundle/dist "$TAG" 8123 > "$RUNNER_TEMP/server.log" 2>&1 &
+          sleep 2
+          curl -fsS -o /dev/null http://127.0.0.1:8123/download/"$TAG"/SHA256SUMS
+
+      - name: Start the stand-in release server (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process python -ArgumentList 'packaging/ci/fake-release-server.py', 'bundle/dist', $env:TAG, '8123' -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8123/download/$env:TAG/SHA256SUMS" | Out-Null
+
+      - name: "install.sh: latest release, piped into sh, default directory"
+        if: runner.os != 'Windows'
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          sh < install.sh
+          "$HOME/.local/bin/fffmpeg" -version
+          "$HOME/.local/bin/fffprobe" -version
+          EXPECT_ENCODERS="libopenh264 librav1e" sh packaging/smoke-test.sh "$HOME/.local/bin"
+
+      - name: "install.sh: FFFMPEG_VERSION and FFFMPEG_INSTALL_DIR"
+        if: runner.os != 'Windows'
+        run: |
+          FFFMPEG_VERSION="$VERSION" FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/dir with space" sh install.sh
+          "$RUNNER_TEMP/dir with space/fffmpeg" -version
+
+      - name: "install.sh: a wrong checksum installs nothing"
+        if: runner.os != 'Windows'
+        run: |
+          cp bundle/dist/SHA256SUMS "$RUNNER_TEMP/SHA256SUMS.good"
+          sed 's/^[0-9a-f]\{8\}/00000000/' "$RUNNER_TEMP/SHA256SUMS.good" > bundle/dist/SHA256SUMS
+          if FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/bad" sh install.sh; then
+            echo "::error::install.sh accepted a wrong checksum"; exit 1
+          fi
+          [ ! -e "$RUNNER_TEMP/bad/fffmpeg" ]
+          cp "$RUNNER_TEMP/SHA256SUMS.good" bundle/dist/SHA256SUMS
+
+      - name: "install.sh: wget instead of curl"
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          # A PATH that holds the system tools but no curl.
+          mkdir "$RUNNER_TEMP/nocurl"
+          for dir in /usr/bin /bin; do
+            for tool in "$dir"/*; do
+              name=$(basename "$tool")
+              [ "$name" = curl ] || ln -sf "$tool" "$RUNNER_TEMP/nocurl/$name"
+            done
+          done
+          PATH="$RUNNER_TEMP/nocurl" FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/wget" sh install.sh
+          "$RUNNER_TEMP/wget/fffmpeg" -version
+
+      - name: "install.sh: refuses a musl system with a clear message"
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          if docker run --rm --network host -e FFFMPEG_BASE_URL -e FFFMPEG_VERSION="$VERSION" \
+               -v "$PWD/install.sh":/install.sh:ro alpine:3 sh /install.sh > "$RUNNER_TEMP/musl.log" 2>&1; then
+            cat "$RUNNER_TEMP/musl.log"
+            echo "::error::install.sh did not stop on musl"; exit 1
+          fi
+          cat "$RUNNER_TEMP/musl.log"
+          grep -q musl "$RUNNER_TEMP/musl.log"
+
+      - name: "install.ps1: Windows PowerShell 5.1, latest release, default directory"
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\localappdata"
+          # The way `irm ... | iex` runs it.
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          & "$env:LOCALAPPDATA\Programs\fffmpeg\bin\fffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$env:LOCALAPPDATA\Programs\fffmpeg\bin\fffprobe.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: "install.ps1: PowerShell 7, FFFMPEG_VERSION and FFFMPEG_INSTALL_DIR"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:FFFMPEG_VERSION = $env:VERSION
+          $env:FFFMPEG_INSTALL_DIR = "$env:RUNNER_TEMP\dir with space"
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          & "$env:FFFMPEG_INSTALL_DIR\fffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: "install.ps1: PowerShell 7, latest release"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:FFFMPEG_INSTALL_DIR = "$env:RUNNER_TEMP\latest7"
+          ./install.ps1
+          & "$env:FFFMPEG_INSTALL_DIR\fffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: "install.ps1: a wrong checksum installs nothing"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item bundle/dist/SHA256SUMS "$env:RUNNER_TEMP\SHA256SUMS.good"
+          (Get-Content bundle/dist/SHA256SUMS) -replace '^[0-9a-f]{8}', '00000000' | Set-Content bundle/dist/SHA256SUMS
+          $env:FFFMPEG_INSTALL_DIR = "$env:RUNNER_TEMP\bad"
+          $failed = $false
+          try { ./install.ps1 } catch { $failed = $true; Write-Host "refused: $_" }
+          if (-not $failed) { Write-Host '::error::install.ps1 accepted a wrong checksum'; exit 1 }
+          if (Test-Path "$env:RUNNER_TEMP\bad\fffmpeg.exe") { Write-Host '::error::files were installed'; exit 1 }
+
+      - name: Smoke test of the installed Windows binaries
+        if: runner.os == 'Windows'
+        run: EXPECT_ENCODERS="libopenh264 librav1e" sh packaging/smoke-test.sh "$RUNNER_TEMP/latest7"
+
+  release:
+    name: publish the GitHub release
+    if: github.event_name == 'push'
+    needs: [plan, assemble, installers]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.plan.outputs.tag }}
+          path: bundle
+      - name: Create the release
+        run: |
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "FFFmpeg $VERSION" --notes-file bundle/extra/notes.md "${flags[@]}" \
+            bundle/dist/* bundle/extra/fffmpeg.rb
