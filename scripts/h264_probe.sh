@@ -14,8 +14,7 @@ out=$(cd "$out" && pwd)
 rep=$out/report.md
 clip=$out/h264.mp4
 export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
-# A fixed load address, so that sampled addresses are addresses in the file.
-base_flags="-C relocation-model=static"
+base_flags=""
 
 {
     echo "## H.264 decoder probe"
@@ -108,8 +107,17 @@ perf=$(ls /usr/lib/linux-tools*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | t
 profile() {
     local name=$1 title=$2 exe=$3
     shift 2
-    if "$perf" record -e cpu-clock -F 2500 -o "$out/perf.data" "$@" >/dev/null 2>"$out/perf-$name.log"; then
-        "$perf" script -i "$out/perf.data" -F ip 2>/dev/null | awk '{print $1}' | sort | uniq -c | sort -rn >"$out/profile-$name-ips.txt"
+    # Without address space randomisation a position independent executable is loaded
+    # at 0x555555554000: subtracting that gives addresses in the file.
+    if setarch "$(uname -m)" -R "$perf" record -e cpu-clock -F 2500 -o "$out/perf.data" "$@" >/dev/null 2>"$out/perf-$name.log"; then
+        "$perf" script -i "$out/perf.data" -F ip 2>/dev/null | python3 -c '
+import collections, sys
+base, count = 0x555555554000, collections.Counter()
+for line in sys.stdin:
+    a = int(line.split()[0], 16)
+    count[a - base if base <= a < base + (1 << 32) else a] += 1
+for a, c in count.most_common():
+    print(c, format(a, "x"))' >"$out/profile-$name-ips.txt"
         "$perf" report -i "$out/perf.data" --stdio --sort dso,symbol 2>/dev/null | grep -v '^$' | cut -c1-200 | head -n 70 >"$out/profile-$name-symbols.txt"
         # Source lines (innermost inlined frame, and the function it was inlined into) of the hottest addresses.
         head -n 4000 "$out/profile-$name-ips.txt" | python3 scripts/h264_probe_lines.py "$exe" >"$out/profile-$name-lines.txt" 2>"$out/lines-$name.log" || true
