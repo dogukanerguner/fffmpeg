@@ -156,7 +156,7 @@ impl Cabac {
     /// The arithmetic part of a decision: updates range, value and `state` (to
     /// `next[0]` after an MPS, `next[1]` after an LPS) and returns whether the LPS
     /// was decoded (0 / 1) and the number of bits consumed.
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(any(h264_cabac_portable, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[inline(always)]
     fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let e = *state;
@@ -185,7 +185,7 @@ impl Cabac {
     /// compiled from the portable form, the choice between MPS and LPS becomes a
     /// conditional jump, and for the significance flags that jump is close to a coin
     /// toss. Here every result is selected with `cmov`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
     #[inline(always)]
     fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
@@ -258,7 +258,7 @@ impl Cabac {
     /// steps: the MPS range needs at most one shift, which the sign of the
     /// subtraction selects directly, and the successor states are selected from two
     /// values loaded beforehand.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(h264_cabac_portable)))]
     #[inline(always)]
     fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
