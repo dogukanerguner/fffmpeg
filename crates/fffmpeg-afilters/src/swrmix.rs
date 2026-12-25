@@ -365,19 +365,18 @@ macro_rules! float_mix {
                 // one copy of the loops per way of multiplying and adding, so that
                 // each is straight-line code the compiler can vectorise
                 if self.order == MixOrder::Contracted {
-                    self.$with(p, true)
+                    self.$with::<true>(p)
                 } else {
-                    self.$with(p, false)
+                    self.$with::<false>(p)
                 }
             }
 
-            #[inline(always)]
-            fn $with(&self, p: &[Vec<$t>], fused: bool) -> Vec<Vec<$t>> {
+            fn $with<const FUSED: bool>(&self, p: &[Vec<$t>]) -> Vec<Vec<$t>> {
                 let n = p.first().map_or(0, |c| c.len());
                 let ni = self.nb_in;
                 let c = |o: usize, i: usize| self.$coef[o * ni + i];
                 // `acc + a*b` as the compiler emits it
-                let madd = |acc: $t, a: $t, b: $t| if fused { a.mul_add(b, acc) } else { acc + a * b };
+                let madd = |acc: $t, a: $t, b: $t| if FUSED { a.mul_add(b, acc) } else { acc + a * b };
                 match self.special {
                     Special::SixToTwo | Special::EightToTwo => {
                         let eight = self.special == Special::EightToTwo;

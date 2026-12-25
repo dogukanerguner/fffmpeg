@@ -1635,30 +1635,38 @@ mod tmpbench {
     }
     fn one<T: SwrSample>(name: &str, x: &[T]) {
         for (a, b) in [(48000, 44100), (48000, 16000), (44100, 48000), (44100, 44099)] {
-            let order = SumOrder::host();
-            let r = SwrResampler::<T>::with_order(a, b, 1, &SwrConfig::default(), order).unwrap();
-            let k = &r.k;
-            let kr = KernelRef::<T>(k);
-            let m = 1000usize;
-            let mut out = vec![T::default(); m];
-            let pos = Pos { sample: 3, index: 0, frac: 0 };
-            for blend in [false, true] {
-                let new = best(|| {
-                    for _ in 0..50 {
-                        T::run(&kr, x, &mut out, pos, blend);
-                    }
-                }) * 1e9
-                    / (50 * m) as f64;
-                let port = best(|| {
-                    for _ in 0..50 {
-                        run_portable(&kr, x, &mut out, pos, blend);
-                    }
-                }) * 1e9
-                    / (50 * m) as f64;
-                println!(
+            for order in [
+                SumOrder::host(),
+                SumOrder::X86 { wide: true, fused: false },
+                SumOrder::X86 { wide: false, fused: false },
+            ] {
+                if cfg!(not(target_arch = "x86_64")) && order != SumOrder::host() {
+                    continue;
+                }
+                let r = SwrResampler::<T>::with_order(a, b, 1, &SwrConfig::default(), order).unwrap();
+                let k = &r.k;
+                let kr = KernelRef::<T>(k);
+                let m = 1000usize;
+                let mut out = vec![T::default(); m];
+                let pos = Pos { sample: 3, index: 0, frac: 0 };
+                for blend in [false, true] {
+                    let new = best(|| {
+                        for _ in 0..50 {
+                            T::run(&kr, x, &mut out, pos, blend);
+                        }
+                    }) * 1e9
+                        / (50 * m) as f64;
+                    let port = best(|| {
+                        for _ in 0..50 {
+                            run_portable(&kr, x, &mut out, pos, blend);
+                        }
+                    }) * 1e9
+                        / (50 * m) as f64;
+                    println!(
                     "tmpbench {name} {a}->{b} taps {} {order:?} blend {blend}: new {new:.2} portable {port:.2} ns/out",
                     k.taps
                 );
+                }
             }
         }
     }
