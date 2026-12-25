@@ -896,7 +896,7 @@ fn make_aresample(o: &Options) -> Result<Box<dyn Filter>> {
 /// `(s · 2^15)` rounded to the nearest integer (ties to even) and clipped.
 #[inline(always)]
 fn f32_to_i16(s: f32) -> i16 {
-    (s * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16
+    fffmpeg_core::sample::rint_clamped((s * 32768.0) as f64, -32768.0, 32767.0) as i16
 }
 
 /// `n` samples of `data` from `at` in the working format, with the arithmetic of
@@ -944,7 +944,7 @@ pub(crate) fn to_internal(data: &AudioData, at: usize, n: usize, internal: Inter
                 .map(|c| {
                     c[at..end]
                         .iter()
-                        .map(|&s| (s * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16)
+                        .map(|&s| fffmpeg_core::sample::rint_clamped(s * 32768.0, -32768.0, 32767.0) as i16)
                         .collect()
                 })
                 .collect(),
@@ -1090,15 +1090,19 @@ impl AResample {
                 AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64)),
                 AudioData::F64(p) => dst.extend_from_slice(&p[c][at..end]),
             })),
-            Engine::S16(r) => AudioData::S16(r.process_with(n, |c, dst| match data {
-                _ if c >= chs => {}
-                AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| ((s as i16) - 128) << 8)),
-                AudioData::S16(p) => dst.extend_from_slice(&p[c][at..end]),
-                AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| (s >> 16) as i16)),
-                AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| f32_to_i16(s))),
-                AudioData::F64(p) => dst.extend(
-                    p[c][at..end].iter().map(|&s| (s * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16),
-                ),
+            Engine::S16(r) => AudioData::S16(r.process_with(n, |c, dst| {
+                match data {
+                    _ if c >= chs => {}
+                    AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| ((s as i16) - 128) << 8)),
+                    AudioData::S16(p) => dst.extend_from_slice(&p[c][at..end]),
+                    AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| (s >> 16) as i16)),
+                    AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| f32_to_i16(s))),
+                    AudioData::F64(p) => dst.extend(
+                        p[c][at..end]
+                            .iter()
+                            .map(|&s| fffmpeg_core::sample::rint_clamped(s * 32768.0, -32768.0, 32767.0) as i16),
+                    ),
+                }
             })),
         }
     }

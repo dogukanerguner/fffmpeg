@@ -428,66 +428,127 @@ mod x86 {
     use super::{Kernel, Pos};
     use core::arch::x86_64::*;
 
-    /// The taps of a last, partial vector, padded with zeros.
+    /// Outputs computed side by side. One output is a chain of dependent additions
+    /// (each waits for the one before); several chains in flight are what fills the
+    /// multipliers. Each output keeps its own accumulator and order.
+    const GROUP: usize = 4;
+
+    /// The first `n` of the `W` values at `s`, the rest zeros.
     #[inline(always)]
-    fn padded<T: Copy + Default, const W: usize>(s: &[T]) -> [T; W] {
+    unsafe fn padded<T: Copy + Default, const W: usize>(s: *const T, n: usize) -> [T; W] {
         let mut a = [T::default(); W];
-        a[..s.len()].copy_from_slice(s);
+        for (j, a) in a.iter_mut().enumerate().take(n) {
+            // SAFETY: the caller's.
+            *a = unsafe { *s.add(j) };
+        }
         a
     }
 
     /// One kernel: `$w` lanes of `$t` in a `$v`, accumulated with `$madd(s, c, acc)`,
     /// reduced by `$finish(acc)`, or by `$blend(acc1, acc2, weight)` for two filters.
+    /// `$part(p, n)` loads `n < $w` values and zeros.
     macro_rules! kernel {
-        ($name:ident, $feat:literal, $t:ty, $w:literal, $zero:ident, $load:ident, $madd:ident, $finish:ident, $blend:ident) => {
+        ($name:ident, $feat:literal, $t:ty, $w:literal, $zero:ident, $load:ident, $part:ident, $madd:ident, $finish:ident, $blend:ident) => {
             /// # Safety
             /// The CPU must have the features the function is compiled for.
             #[target_feature(enable = $feat)]
             pub(super) unsafe fn $name(k: &Kernel<$t>, src: &[$t], out: &mut [$t], mut pos: Pos, blend: bool) -> Pos {
                 let (taps, alloc) = (k.taps, k.alloc);
                 let full = taps / $w * $w;
-                for o in out.iter_mut() {
-                    let x = &src[pos.sample..pos.sample + taps];
-                    let row = pos.index as usize * alloc;
-                    let f1 = &k.bank[row..row + taps];
-                    // SAFETY: `x` and the filters hold `taps` values and `i + $w <= full
-                    // <= taps`; the padded arrays hold `$w`.
+                let rem = taps - full;
+                let scale = 1.0 / k.src_incr as $t;
+                for q in out.chunks_mut(GROUP) {
+                    let n = q.len();
+                    // the windows and filters of the group, bounds checked here
+                    let mut x = [src.as_ptr(); GROUP];
+                    let mut f = [k.bank.as_ptr(); GROUP];
+                    let mut w = [0.0; GROUP];
+                    for j in 0..n {
+                        let row = pos.index as usize * alloc;
+                        x[j] = src[pos.sample..pos.sample + taps].as_ptr();
+                        f[j] = k.bank[row..row + if blend { alloc + taps } else { taps }].as_ptr();
+                        w[j] = pos.frac as $t * scale;
+                        k.advance(&mut pos);
+                    }
+                    for j in n..GROUP {
+                        (x[j], f[j]) = (x[0], f[0]);
+                    }
+                    // SAFETY: every `x[j]` points to `taps` samples and every `f[j]` to
+                    // `taps` coefficients (and to `taps` more at `alloc` when blending);
+                    // `i + $w <= full <= taps`, and the partial loads read `rem` values
+                    // from `full`.
                     unsafe {
-                        let mut a = $zero();
                         if blend {
-                            let f2 = &k.bank[row + alloc..row + alloc + taps];
-                            let mut b = $zero();
+                            let mut a = [$zero(); GROUP];
+                            let mut b = [$zero(); GROUP];
                             let mut i = 0;
                             while i < full {
-                                let s = $load(x.as_ptr().add(i));
-                                a = $madd(s, $load(f1.as_ptr().add(i)), a);
-                                b = $madd(s, $load(f2.as_ptr().add(i)), b);
+                                for j in 0..GROUP {
+                                    let s = $load(x[j].add(i));
+                                    a[j] = $madd(s, $load(f[j].add(i)), a[j]);
+                                    b[j] = $madd(s, $load(f[j].add(alloc + i)), b[j]);
+                                }
                                 i += $w;
                             }
-                            if full < taps {
-                                let s = $load(padded::<$t, $w>(&x[full..]).as_ptr());
-                                a = $madd(s, $load(padded::<$t, $w>(&f1[full..]).as_ptr()), a);
-                                b = $madd(s, $load(padded::<$t, $w>(&f2[full..]).as_ptr()), b);
+                            if rem != 0 {
+                                for j in 0..GROUP {
+                                    let s = $part(x[j].add(full), rem);
+                                    a[j] = $madd(s, $part(f[j].add(full), rem), a[j]);
+                                    b[j] = $madd(s, $part(f[j].add(alloc + full), rem), b[j]);
+                                }
                             }
-                            *o = $blend(a, b, pos.frac as $t * (1.0 / k.src_incr as $t));
+                            for j in 0..n {
+                                q[j] = $blend(a[j], b[j], w[j]);
+                            }
                         } else {
+                            let mut a = [$zero(); GROUP];
                             let mut i = 0;
                             while i < full {
-                                a = $madd($load(x.as_ptr().add(i)), $load(f1.as_ptr().add(i)), a);
+                                for j in 0..GROUP {
+                                    a[j] = $madd($load(x[j].add(i)), $load(f[j].add(i)), a[j]);
+                                }
                                 i += $w;
                             }
-                            if full < taps {
-                                let s = $load(padded::<$t, $w>(&x[full..]).as_ptr());
-                                a = $madd(s, $load(padded::<$t, $w>(&f1[full..]).as_ptr()), a);
+                            if rem != 0 {
+                                for j in 0..GROUP {
+                                    a[j] = $madd($part(x[j].add(full), rem), $part(f[j].add(full), rem), a[j]);
+                                }
                             }
-                            *o = $finish(a);
+                            for j in 0..n {
+                                q[j] = $finish(a[j]);
+                            }
                         }
                     }
-                    k.advance(&mut pos);
                 }
                 pos
             }
         };
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn part_ps(p: *const f32, n: usize) -> __m128 {
+        unsafe { _mm_loadu_ps(padded::<f32, 4>(p, n).as_ptr()) }
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn part_pd(p: *const f64, _: usize) -> __m128d {
+        // one value and a zero
+        unsafe { _mm_load_sd(p) }
+    }
+    /// Lanes `< n` selected.
+    static MASK: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
+    static MASK64: [i64; 8] = [-1, -1, -1, -1, 0, 0, 0, 0];
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn part_ps_avx(p: *const f32, n: usize) -> __m256 {
+        // a masked load does not touch (and cannot fault on) what it leaves out
+        unsafe { _mm256_maskload_ps(p, _mm256_loadu_si256(MASK.as_ptr().add(8 - n) as *const __m256i)) }
+    }
+    #[inline]
+    #[target_feature(enable = "avx")]
+    unsafe fn part_pd_avx(p: *const f64, n: usize) -> __m256d {
+        unsafe { _mm256_maskload_pd(p, _mm256_loadu_si256(MASK64.as_ptr().add(4 - n) as *const __m256i)) }
     }
 
     // ----- 128 bits, separate multiplication and addition (SSE / SSE2) -----
@@ -526,8 +587,8 @@ mod x86 {
         unsafe { sum_pd(_mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), _mm_set1_pd(w)))) }
     }
 
-    kernel!(f32_sse, "sse2", f32, 4, _mm_setzero_ps, _mm_loadu_ps, madd_ps, sum_ps, blend_ps);
-    kernel!(f64_sse, "sse2", f64, 2, _mm_setzero_pd, _mm_loadu_pd, madd_pd, sum_pd, blend_pd);
+    kernel!(f32_sse, "sse2", f32, 4, _mm_setzero_ps, _mm_loadu_ps, part_ps, madd_ps, sum_ps, blend_ps);
+    kernel!(f64_sse, "sse2", f64, 2, _mm_setzero_pd, _mm_loadu_pd, part_pd, madd_pd, sum_pd, blend_pd);
 
     // ----- 256 bits, separate multiplication and addition (AVX) -----
 
@@ -573,8 +634,30 @@ mod x86 {
         unsafe { blend_pd(fold_pd(a), fold_pd(b), w) }
     }
 
-    kernel!(f32_avx, "avx", f32, 8, _mm256_setzero_ps, _mm256_loadu_ps, madd_ps_avx, sum_ps_avx, blend_ps_avx);
-    kernel!(f64_avx, "avx", f64, 4, _mm256_setzero_pd, _mm256_loadu_pd, madd_pd_avx, sum_pd_avx, blend_pd_avx);
+    kernel!(
+        f32_avx,
+        "avx",
+        f32,
+        8,
+        _mm256_setzero_ps,
+        _mm256_loadu_ps,
+        part_ps_avx,
+        madd_ps_avx,
+        sum_ps_avx,
+        blend_ps_avx
+    );
+    kernel!(
+        f64_avx,
+        "avx",
+        f64,
+        4,
+        _mm256_setzero_pd,
+        _mm256_loadu_pd,
+        part_pd_avx,
+        madd_pd_avx,
+        sum_pd_avx,
+        blend_pd_avx
+    );
 
     // ----- 256 bits, fused (FMA3) -----
 
@@ -605,8 +688,30 @@ mod x86 {
         }
     }
 
-    kernel!(f32_fma, "avx,fma", f32, 8, _mm256_setzero_ps, _mm256_loadu_ps, madd_ps_fma, sum_ps_avx, blend_ps_fma);
-    kernel!(f64_fma, "avx,fma", f64, 4, _mm256_setzero_pd, _mm256_loadu_pd, madd_pd_fma, sum_pd_avx, blend_pd_fma);
+    kernel!(
+        f32_fma,
+        "avx,fma",
+        f32,
+        8,
+        _mm256_setzero_ps,
+        _mm256_loadu_ps,
+        part_ps_avx,
+        madd_ps_fma,
+        sum_ps_avx,
+        blend_ps_fma
+    );
+    kernel!(
+        f64_fma,
+        "avx,fma",
+        f64,
+        4,
+        _mm256_setzero_pd,
+        _mm256_loadu_pd,
+        part_pd_avx,
+        madd_pd_fma,
+        sum_pd_avx,
+        blend_pd_fma
+    );
 }
 
 /// Dispatch for the floating-point types on x86-64: the kernel of the order, where the

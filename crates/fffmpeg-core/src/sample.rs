@@ -288,7 +288,7 @@ impl AudioData {
             (AudioData::F32(v), SampleFormat::S16) => AudioData::S16(swr_f32_to_s16(v, blocks, planar)),
             (AudioData::F32(v), SampleFormat::S32) => AudioData::S32(swr_f32_to_s32(v)),
             (AudioData::F32(v), SampleFormat::U8) => {
-                AudioData::U8(map(v, |s| ((s * 128.0f32).round_ties_even() as i64 + 128).clamp(0, 255) as u8))
+                AudioData::U8(map(v, |s| (rint_clamped((s * 128.0f32) as f64, -128.0, 127.0) + 128) as u8))
             }
             (AudioData::F64(v), SampleFormat::S16) => {
                 AudioData::S16(map(v, |s| rint_clamped(s * 32768.0, -32768.0, 32767.0) as i16))
@@ -297,7 +297,7 @@ impl AudioData {
                 AudioData::S32(map(v, |s| rint_clamped(s * 2147483648.0, -2147483648.0, 2147483647.0)))
             }
             (AudioData::F64(v), SampleFormat::U8) => {
-                AudioData::U8(map(v, |s| ((s * 128.0).round_ties_even() as i64 + 128).clamp(0, 255) as u8))
+                AudioData::U8(map(v, |s| (rint_clamped(s * 128.0, -128.0, 127.0) + 128) as u8))
             }
             _ => self.convert(to),
         }
@@ -407,8 +407,9 @@ fn swr_f32_to_s16(planes: &[Vec<f32>], blocks: &[u32], planar: bool) -> Vec<Vec<
 
 /// `x` rounded to the nearest integer (ties to even) and clipped to `lo..=hi`, which
 /// are integers; 0 for NaN.
+#[doc(hidden)]
 #[inline(always)]
-fn rint_clamped(x: f64, lo: f64, hi: f64) -> i32 {
+pub fn rint_clamped(x: f64, lo: f64, hi: f64) -> i32 {
     #[cfg(target_arch = "x86_64")]
     {
         // one instruction where `round_ties_even` is a call into the C library
