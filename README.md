@@ -226,7 +226,7 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 32 | 7 | 0 | 1.89× |
-| AMD EPYC 9V74, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 28 | 2 | 2 | 1.81× |
+| Intel Xeon Platinum 8573C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 28 | 2 | 2 | 1.81× |
 | Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.43× |
 
 **Where FFFmpeg loses on x86-64** (commit `9fd4a42`, shared runner, best of 5 runs):
@@ -237,7 +237,7 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | H.264 1080p software decode, all cores | 3.34 s | 3.55 s | 0.94× |
 
 The native H.264 decoder got its first SSE2 / SSSE3 / AVX2 kernels in this commit (before them
-it measured 0.55× / 0.59×). They are less tuned than the NEON ones, and **ffmpeg is still the
+it measured 0.55× / 0.59× on an AMD EPYC 9V74 runner; GitHub assigns the CPU model). They are less tuned than the NEON ones, and **ffmpeg is still the
 faster H.264 software decoder on x86-64**; on AArch64 Linux the same job measures 1.42× / 1.44×.
 The third job below 0.9× is a 0.08 s GIF conversion (0.87×), inside the runner's noise.
 (`gblur` was a third loss at 0.60× until it got SSE2 / AVX2 kernels; it now measures 1.30×.)
