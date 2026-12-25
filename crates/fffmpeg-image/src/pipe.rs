@@ -307,9 +307,9 @@ pipe_openers! {
     open_jpeg => Some(CodecId::Mjpeg);
 }
 
-/// `image2pipe` only volunteers for piped input; files go through `image2`.
+/// `image2pipe` only volunteers for piped input (pipes and sockets); files go through `image2`.
 pub(crate) fn probe_any(p: &ProbeData) -> u32 {
-    if !fffmpeg_core::io::is_pipe_url(p.filename) {
+    if !fffmpeg_core::io::is_stream_url(p.filename) {
         return 0;
     }
     match sniff(p.buf) {

@@ -144,7 +144,13 @@ fn list(cl: &CommandLine) -> Option<String> {
         for p in input {
             let _ = writeln!(s, "  {p}");
         }
-        s.push_str("Output:\n  file\n  pipe\n");
+        let mut output = vec!["file", "pipe"];
+        output.extend(fffmpeg_core::io::registered_output_protocols());
+        output.sort_unstable();
+        s.push_str("Output:\n");
+        for p in output {
+            let _ = writeln!(s, "  {p}");
+        }
         return Some(s);
     }
     if cl.global_flag("filters") {

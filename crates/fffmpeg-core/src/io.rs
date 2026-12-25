@@ -48,6 +48,39 @@ pub fn url_scheme(url: &str) -> Option<String> {
     ok.then(|| scheme.to_ascii_lowercase())
 }
 
+/// Opens an output URL of a registered scheme. The options carry protocol settings
+/// (`listen`, `timeout`, `send_buffer_size`, ...); unknown keys must be ignored.
+pub type OutputOpenFn = fn(url: &str, options: &Options) -> Result<Output>;
+
+static OUTPUT_PROTOCOLS: RwLock<Vec<(&'static str, OutputOpenFn)>> = RwLock::new(Vec::new());
+
+/// Register a handler for writing to `scheme://` URLs (`tcp`, `unix`, ...). Later registrations win.
+pub fn register_output_protocol(scheme: &'static str, open: OutputOpenFn) {
+    let mut g = OUTPUT_PROTOCOLS.write().unwrap_or_else(|e| e.into_inner());
+    g.retain(|(s, _)| *s != scheme);
+    g.push((scheme, open));
+}
+
+/// The schemes that have a registered output handler.
+pub fn registered_output_protocols() -> Vec<&'static str> {
+    OUTPUT_PROTOCOLS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(s, _)| *s).collect()
+}
+
+/// Schemes that are also recognised without `//` (`unix:/tmp/sock`, `tcp:host:port`), as
+/// ffmpeg does. The list is closed so that Windows drive letters and odd file names are
+/// never mistaken for a protocol.
+const COLON_SCHEMES: &[&str] = &["unix", "tcp"];
+
+/// The protocol that serves `url`: the scheme of `scheme://...`, or one of the few schemes
+/// that work without the slashes (`unix:path`). `None` for plain paths and `file:`.
+pub fn protocol_of(url: &str) -> Option<String> {
+    if let Some(s) = url_scheme(url) {
+        return (s != "file").then_some(s);
+    }
+    let (scheme, _) = url.split_once(':')?;
+    COLON_SCHEMES.iter().find(|s| s.eq_ignore_ascii_case(scheme)).map(|s| s.to_string())
+}
+
 /// Is this a URL served by a network protocol (anything with a scheme other than `file`)?
 pub fn is_network_url(url: &str) -> bool {
     url_scheme(url).is_some_and(|s| s != "file")
@@ -76,6 +109,13 @@ pub fn is_pipe_url(url: &str) -> bool {
     matches!(url, "-" | "pipe:" | "pipe:0" | "pipe:1" | "/dev/stdin" | "/dev/stdout")
 }
 
+/// Is this URL a byte stream rather than a named local file: the standard pipes, or a URL
+/// of a protocol (`tcp://`, `unix:`, `http://`, ...)? Formats that work on file names
+/// (image sequences) leave such URLs to their piped counterparts.
+pub fn is_stream_url(url: &str) -> bool {
+    is_pipe_url(url) || protocol_of(url).is_some()
+}
+
 impl Input {
     fn with_source(src: Source, seekable: bool, size: Option<u64>, name: String) -> Input {
         Input { src, buf: vec![0u8; IN_BUF], rpos: 0, wend: 0, buf_pos: 0, seekable, size, name, at_eof: false }
@@ -92,7 +132,7 @@ impl Input {
         if is_pipe_url(url) {
             return Ok(Input::from_reader(Box::new(io::stdin()), "pipe:0"));
         }
-        if let Some(scheme) = url_scheme(url).filter(|s| s != "file") {
+        if let Some(scheme) = protocol_of(url) {
             let handler = {
                 let g = PROTOCOLS.read().unwrap_or_else(|e| e.into_inner());
                 g.iter().find(|(s, _)| *s == scheme).map(|(_, f)| *f)
@@ -163,8 +203,26 @@ impl Input {
             };
             match r {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(self.stream_error(e)),
                 other => return other,
             }
+        }
+    }
+
+    /// Give the errors of a raw stream (socket, pipe) a readable form: an expired receive
+    /// timeout arrives as `WouldBlock` or `TimedOut` with a platform-specific text.
+    fn stream_error(&self, e: io::Error) -> io::Error {
+        if !matches!(self.src, Source::Stream(_)) {
+            return e;
+        }
+        match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                io::Error::new(io::ErrorKind::TimedOut, format!("{}: timed out waiting for data", self.name))
+            }
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => {
+                io::Error::new(e.kind(), format!("{}: connection reset by peer", self.name))
+            }
+            _ => e,
         }
     }
 
@@ -234,7 +292,8 @@ impl Input {
                     };
                     match r {
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        other => break other?,
+                        Err(e) => return Err(self.stream_error(e).into()),
+                        Ok(n) => break n,
                     }
                 };
                 if r == 0 {
@@ -293,7 +352,10 @@ impl Input {
                 Source::Stream(s) => s.take(want).read_to_end(&mut v),
                 Source::Seekable(s) => s.take(want).read_to_end(&mut v),
                 Source::Null => Ok(0),
-            }? as u64;
+            };
+            // A failed read leaves what it did deliver in `v`; the stream position is lost
+            // with the error, which ends the input.
+            let got = got.map_err(|e| self.stream_error(e))? as u64;
             self.buf_pos += got;
             if got < want {
                 self.at_eof = true;
@@ -565,8 +627,27 @@ pub struct Output {
 }
 
 impl Output {
-    /// Create (truncate) a file, or use stdout for `-` / `pipe:1`.
+    /// Create (truncate) a file, use stdout for `-` / `pipe:1`, or open a URL of a registered
+    /// output protocol.
     pub fn create(url: &str) -> Result<Output> {
+        Output::create_with(url, &Options::new())
+    }
+
+    /// Like [`Output::create`], passing protocol options (`listen`, `timeout`, ...) to the
+    /// protocol handler. Local files ignore them.
+    pub fn create_with(url: &str, options: &Options) -> Result<Output> {
+        if let Some(scheme) = protocol_of(url) {
+            let handler = {
+                let g = OUTPUT_PROTOCOLS.read().unwrap_or_else(|e| e.into_inner());
+                g.iter().find(|(s, _)| *s == scheme).map(|(_, f)| *f)
+            };
+            return match handler {
+                Some(open) => open(url, options),
+                None => Err(Error::unsupported(format!(
+                    "{url}: the '{scheme}' protocol is not available for output in this build"
+                ))),
+            };
+        }
         if is_pipe_url(url) {
             let w = BufWriter::with_capacity(256 * 1024, io::stdout());
             return Ok(Output {
@@ -760,6 +841,23 @@ mod tests {
         i.seek(250_000).unwrap();
         assert_eq!(i.read_u8().unwrap(), data[250_000]);
         assert!(i.seek(0).is_err());
+    }
+    #[test]
+    fn protocols_of_urls() {
+        assert_eq!(protocol_of("tcp://127.0.0.1:9?listen").as_deref(), Some("tcp"));
+        assert_eq!(protocol_of("TCP://h:9").as_deref(), Some("tcp"));
+        assert_eq!(protocol_of("tcp:h:9").as_deref(), Some("tcp"));
+        assert_eq!(protocol_of("unix:/tmp/s.sock").as_deref(), Some("unix"));
+        assert_eq!(protocol_of("unix:///tmp/s.sock").as_deref(), Some("unix"));
+        assert_eq!(protocol_of("https://example.com/a.mp4").as_deref(), Some("https"));
+        // Plain paths, file: URLs, drive letters and unknown prefixes are not protocols.
+        for path in ["a.mp4", "/tmp/a:b.mp4", "file:a.mp4", "file:///a.mp4", "C:\\v\\a.mp4", "c:/v/a.mp4", "http:a"] {
+            assert_eq!(protocol_of(path), None, "{path}");
+        }
+        assert!(is_stream_url("-") && is_stream_url("pipe:0") && is_stream_url("unix:/x") && !is_stream_url("x.png"));
+        // No handler: a clear error instead of creating a file named like the URL.
+        let err = Output::create("nosuchproto://host/x").err().unwrap();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
     }
     #[test]
     fn output_mem() {

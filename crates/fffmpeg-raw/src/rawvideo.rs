@@ -212,6 +212,9 @@ pub fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     let rate = Rational::parse(rate_s).filter(|r| r.is_valid()).ok_or_else(|| Error::arg("invalid frame rate"))?;
     let mut params = CodecParameters::video(CodecId::RawVideo, w, h, fmt);
     params.frame_rate = rate;
+    // Headerless video says nothing about its pixel shape: unknown, as ffmpeg has it (an
+    // encoder then writes no aspect ratio instead of an explicit 1:1).
+    params.sar = Rational::new(0, 1);
     if full {
         params.color.range = ColorRange::Full;
     }

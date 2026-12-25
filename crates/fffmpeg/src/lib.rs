@@ -131,6 +131,8 @@ fn build_registry() -> Registry {
     fffmpeg_codecs_video::register(&mut reg);
     #[cfg(feature = "svtav1")]
     fffmpeg_svtav1::register(&mut reg);
+    #[cfg(feature = "x264")]
+    fffmpeg_x264::register(&mut reg);
     #[cfg(feature = "videotoolbox")]
     fffmpeg_videotoolbox::register(&mut reg);
 

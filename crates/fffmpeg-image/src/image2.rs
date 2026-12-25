@@ -3,7 +3,7 @@
 //! The demuxer and muxer manage their own files (`FormatDesc::no_file`); the URL is
 //! taken from `Input::name()` / `Output::name()`.
 use crate::{bmp, gif, png, pnm, qoi, tga, tiff};
-use fffmpeg_core::io::is_pipe_url;
+use fffmpeg_core::io::is_stream_url;
 use fffmpeg_core::registry::extension_of;
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, ColorInfo, Demuxer, Error, Input, MediaType, Metadata, Muxer, Options, Output,
@@ -427,7 +427,7 @@ fn parse_framerate(opts: &Options) -> Result<Rational> {
 pub(crate) fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     let url = input.name().to_string();
     let url = url.strip_prefix("file:").unwrap_or(&url).to_string();
-    if is_pipe_url(&url) {
+    if is_stream_url(&url) {
         return Err(Error::arg("image2 reads files; use -f image2pipe for piped images"));
     }
     let fps = parse_framerate(opts)?;
@@ -575,7 +575,7 @@ impl Demuxer for Image2Demuxer {
 
 pub(crate) fn probe(p: &ProbeData) -> u32 {
     let name = p.filename.strip_prefix("file:").unwrap_or(p.filename);
-    if is_pipe_url(name) {
+    if is_stream_url(name) {
         return 0;
     }
     let ext = p.extension();
@@ -649,7 +649,7 @@ struct Image2Muxer {
 pub(crate) fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     let url = out.name().to_string();
     let pattern = url.strip_prefix("file:").unwrap_or(&url).to_string();
-    if is_pipe_url(&pattern) {
+    if is_stream_url(&pattern) {
         return Err(Error::arg("image2 writes files; use -f image2pipe to write images to a pipe"));
     }
     Ok(Box::new(Image2Muxer {

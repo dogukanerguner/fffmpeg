@@ -1,6 +1,6 @@
 [package]
 name = "fffmpeg-net"
-description = "FFFmpeg: HTTP/HTTPS input and the HLS demuxer"
+description = "FFFmpeg: HTTP/HTTPS input, TCP and Unix socket input/output, and the HLS demuxer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,9 +11,16 @@ fffmpeg-core.workspace = true
 aes = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
+socket2 = { version = "0.6", optional = true }
 
 [features]
-default = ["http"]
+default = ["http", "sockets"]
 # The HTTP/HTTPS client (own HTTP/1.1 transport, TLS by rustls). Without it only local
 # playlists can be read.
 http = ["dep:rustls", "dep:webpki-roots"]
+# The tcp:// and unix:// protocols, for input and output.
+sockets = ["dep:socket2"]
+
+[[example]]
+name = "rawsend"
+required-features = ["sockets"]

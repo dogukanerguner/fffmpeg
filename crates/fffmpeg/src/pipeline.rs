@@ -174,9 +174,28 @@ pub fn open_demuxer(
     }
     match Input::open_with(url, options) {
         Ok(mut input) => {
+            // A socket delivers data at the pace of its sender: start with a small probe and
+            // only wait for more while the format is not clear, as ffmpeg does.
+            let mut probe_size = 256 * 1024;
+            if !input.is_seekable() && fffmpeg_core::io::protocol_of(url).is_some() {
+                let mut size = 2048;
+                while size < probe_size {
+                    match input.peek(size) {
+                        Ok(head) if head.len() == size => {
+                            let found = reg.probe(&ProbeData { buf: head, filename: url });
+                            if found.is_some_and(|(_, score)| score > fffmpeg_core::PROBE_EXTENSION) {
+                                probe_size = size;
+                            }
+                        }
+                        // The end of the stream or an error: the full probe below deals with it.
+                        _ => break,
+                    }
+                    size *= 2;
+                }
+            }
             // A source that fails while probing (stalled or dropped connection) still gets
             // probed with what arrived; with nothing at all the I/O error is the answer.
-            let peeked = input.peek(256 * 1024).map(|b| b.to_vec());
+            let peeked = input.peek(probe_size).map(|b| b.to_vec());
             let head = match peeked {
                 Ok(b) => b,
                 Err(e) if input.buffered().is_empty() => return Err(e),
@@ -2126,7 +2145,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 mopts.set("framerate", v);
             }
         }
-        let output = if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create(&o.url)? };
+        let output =
+            if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
         let muxer = (o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?;
         // metadata
         let mut metadata = Metadata::new();

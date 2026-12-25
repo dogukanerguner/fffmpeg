@@ -50,6 +50,12 @@ First public version.
   source delivered data in small pieces.
 - Not included: rtmp / rtsp / srt / udp, MPEG-DASH, SAMPLE-AES, network output.
 
+- `tcp://` and `unix:` for input and output (connect, or accept one connection with `?listen` /
+  `-listen 1`), with ffmpeg's options `timeout`, `rw_timeout`, `listen_timeout`, `recv_buffer_size`,
+  `send_buffer_size`, `tcp_nodelay`, `local_addr`, `local_port`; IPv6 literals; formats are probed
+  incrementally on sockets; raw video frames are read straight from the socket into the frame
+  buffer. `-progress` accepts these URLs too.
+
 ### Containers
 - MP4 / MOV (progressive, faststart, fragmented), Matroska / WebM, MPEG-TS, HLS, AVI, FLV, IVF,
   Ogg, WAV / RF64 / W64, AIFF, AU, CAF, FLAC, MP3, ADTS, AC-3 / E-AC-3, raw H.264 / HEVC / AV1,
@@ -67,6 +73,10 @@ First public version.
   BMP, PNM, QOI, TGA, TIFF.
 - Bridged: MP3, Vorbis, Opus, ALAC, AV1, WebP (Rust libraries); H.264 via OpenH264 (C++);
   H.264 / HEVC / ProRes / AAC via Apple VideoToolbox and AudioToolbox on macOS.
+
+- Optional libx264 bridge (`-c:v libx264`, default H.264 software encoder when the library is
+  installed): coded stream byte-identical to ffmpeg's for the same frames and options. GPL; off
+  with `FFFMPEG_NO_X264=1`.
 
 ### Filters
 - About 175 video filters, audio filters and sources.

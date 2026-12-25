@@ -79,7 +79,8 @@ hundreds of people; this project covers the common paths and is honest about the
 | AV1 | ✓ | ✓ | rav1d, rav1e | Rust + assembly |
 | AV1 (encode, when the library is installed) | – | ✓ | SVT-AV1 4.x, found at build time | **C** |
 | WebP | ✓ | ✓ | image-webp | Rust |
-| H.264 (software encoder; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
+| H.264 (software encoder, when the library is installed) | – | ✓ | libx264, found at build time (**GPL**) | **C** |
+| H.264 (software encoder without libx264; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -150,6 +151,39 @@ program; timestamps stay continuous across `EXT-X-DISCONTINUITY`. TLS certificat
 `-show_entries`, `-select_streams`, `-count_packets` and the `default`, `json`, `csv`,
 `flat` and `compact` writers.
 
+#### Sockets (`tcp://`, `unix:`)
+
+Inputs and outputs can be TCP or Unix domain sockets, connecting or listening, as in ffmpeg:
+`-f rawvideo -pix_fmt rgba -s 1920x1080 -r 60 -i 'tcp://127.0.0.1:9000?listen'`,
+`-f mpegts tcp://host:9000`, `-listen 1 -i unix:/tmp/frames.sock`. They are non-seekable streams
+like a pipe (formats are probed when `-f` is absent). Measured on a loaded M5 over loopback, 1080p
+RGBA frames arrived at about 700–1000 frames/s over TCP for both FFFmpeg and ffmpeg (a tie: the
+kernel copy is the limit), against about 540 through stdin. Options (`-opt` before the URL or
+`?opt=value` in a `tcp://` URL): `listen`, `timeout` (µs; ms for `unix:`), `rw_timeout` (µs),
+`listen_timeout` (ms), `recv_buffer_size`, `send_buffer_size`, `tcp_nodelay`, `local_addr`,
+`local_port`. On macOS a Unix-socket sender should raise its `SO_SNDBUF` (the default 8 KiB limits
+it to about 100 frames/s). Unlike ffmpeg, a connection that is reset or times out mid-stream ends
+with exit status 1 after what arrived has been written. Unix sockets are not available on Windows.
+Sockets have only been run on macOS so far.
+
+#### H.264 encoding with libx264
+
+When libx264 is installed at build time (`brew install x264`, `apt install libx264-dev`),
+`-c:v libx264` — and `-c:v h264` or an MP4 output with no `-c:v`, as in ffmpeg — encodes through
+it with ffmpeg's parameter mapping (`-preset`, `-tune`, `-profile:v`, `-level`, `-crf`, `-qp`,
+`-b:v` / `-maxrate` / `-bufsize`, `-g`, `-bf`, `-refs`, `-x264-params`, `-x264opts`,
+`-force_key_frames`, 8- and 10-bit 4:2:0 / 4:2:2 / 4:4:4). Given the same frames and options the
+coded stream is **byte-identical to ffmpeg 8.1.2's** (about 140 compared cases across presets,
+CRF values, tunes, profiles, pixel formats, sizes, frame rates and MP4 / MKV / MPEG-TS), so frame
+hashes of the output do not change. It is not identical when the thread count differs (an x264
+property: pin `-threads N` across machines), with multi-threaded VBV (x264 itself is not
+deterministic there), or when the command scales or converts pixel formats (our scaler is not
+bit-exact with swscale). Speed is a tie: it is the same library. No two-pass (`-pass`). Only
+macOS arm64 with x264 build 165 has been run. **libx264 is GPL-2.0-or-later: a binary built with
+it and distributed falls under the GPL.** Build with `FFFMPEG_NO_X264=1` (or without the `x264`
+feature) to leave it out; the prebuilt release binaries do. On macOS the hardware encoder is then
+selected with `-c:v h264_videotoolbox`.
+
 ### Things ffmpeg does not have
 
 * **`-plan`** — a dry run: prints the stream mapping and what each stream would be
@@ -180,7 +214,7 @@ Feature groups of the `fffmpeg` crate:
 | Feature | Default | Contents |
 |---|---|---|
 | `native` | ✓ | All containers, filters and the codecs implemented in this repository |
-| `bridges` | ✓ | Third-party codec libraries (Symphonia, Opus, MP3, Vorbis, OpenH264, rav1e, rav1d, SVT-AV1 if installed, WebP) |
+| `bridges` | ✓ | Third-party codec libraries (Symphonia, Opus, MP3, Vorbis, OpenH264, rav1e, rav1d, SVT-AV1 and libx264 if installed, WebP) |
 | `hardware` | ✓ | VideoToolbox / AudioToolbox on macOS (compiles to nothing elsewhere) |
 | `vpx-experimental` | – | Software VP8 / VP9 decoders. Off by default: the two backing crates are very new and have not been audited |
 
@@ -297,10 +331,10 @@ This list is long on purpose.
 
 **Missing entirely**
 
-* Network protocols: **input** over `http://` and `https://` works (see *Network input* above), including
+* Network protocols: **input** over `http://`, `https://`, `tcp://` and `unix:` works (see *Network input* and *Sockets* above), including
   HLS playlists (VOD and live, AES-128). Everything else is missing: no `rtmp://`, `rtsp://`, `srt://`,
-  `udp://` / `rtp://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2, and no network
-  **output** of any kind (outputs are files and pipes only; the HLS muxer writes to disk).
+  `udp://` / `rtp://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2, and network
+  **output** only over `tcp://` and `unix:` (no TLS or HTTP output; the HLS muxer writes to disk).
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no AC-3 /
@@ -373,6 +407,7 @@ The SBR tables of the HE-AAC decoder (QMF window, noise table, Huffman tables) a
 ISO/IEC 14496-3 and were transcribed from the Apache-2.0 licensed libxaac table sources.
 
 Third-party libraries keep their own licenses (MPL-2.0 for Symphonia, BSD for OpenH264,
-rav1e, rav1d, opus-pure and vorbis-enc). OpenH264 is compiled from source; if you
+rav1e, rav1d, opus-pure and vorbis-enc; GPL-2.0-or-later for libx264, which is linked only
+when it is found at build time and makes the resulting binary GPL). OpenH264 is compiled from source; if you
 redistribute binaries that contain an H.264 encoder, patent licensing (MPEG LA / Via LA)
 is your responsibility — Cisco's patent grant covers only the binaries Cisco distributes.

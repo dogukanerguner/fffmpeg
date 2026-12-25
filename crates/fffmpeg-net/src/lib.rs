@@ -2,6 +2,8 @@
 //!
 //! * `http://` / `https://` input: a seekable reader built on HTTP range requests with
 //!   keep-alive, redirects, timeouts and reconnection (feature `http`).
+//! * `tcp://` and `unix://` input and output: plain byte streams over a socket, connecting
+//!   or listening (feature `sockets`).
 //! * The HLS demuxer: master and media playlists, MPEG-TS / fragmented MP4 / packed audio
 //!   segments, AES-128, byte ranges, discontinuities, alternate audio renditions and live
 //!   playlists, for both local files and HTTP.
@@ -9,18 +11,29 @@ pub mod hls;
 #[cfg(feature = "http")]
 pub mod http;
 pub mod log;
+#[cfg(feature = "sockets")]
+pub mod socket;
 pub mod source;
 #[cfg(feature = "http")]
 mod transport;
 pub mod url;
 
-/// Register the `http` and `https` protocols with [`fffmpeg_core::Input::open`].
-/// Without the `http` feature this does nothing.
+/// Register the `http` and `https` protocols with [`fffmpeg_core::Input::open`] (feature
+/// `http`), and `tcp` and `unix` for both input and output (feature `sockets`).
 pub fn register_protocols() {
     #[cfg(feature = "http")]
     {
         fffmpeg_core::io::register_protocol("http", http::open_input);
         fffmpeg_core::io::register_protocol("https", http::open_input);
+    }
+    #[cfg(feature = "sockets")]
+    {
+        use fffmpeg_core::io::{register_output_protocol, register_protocol};
+        register_protocol("tcp", socket::open_tcp_input);
+        register_output_protocol("tcp", socket::open_tcp_output);
+        // Registered everywhere, so that Windows answers "not supported" and not "no such file".
+        register_protocol("unix", socket::open_unix_input);
+        register_output_protocol("unix", socket::open_unix_output);
     }
 }
 
@@ -53,4 +66,11 @@ pub const OPTION_NAMES: &[&str] = &[
     "protocol_whitelist",
     "http_seekable",
     "hls_variant",
+    "listen",
+    "listen_timeout",
+    "recv_buffer_size",
+    "send_buffer_size",
+    "tcp_nodelay",
+    "local_addr",
+    "local_port",
 ];
