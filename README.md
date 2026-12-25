@@ -226,20 +226,20 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 32 | 7 | 0 | 1.89× |
-| AMD EPYC 9V74, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 27 | 2 | 3 | 1.74× |
-| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.39× |
+| AMD EPYC 9V74, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 28 | 2 | 2 | 1.85× |
+| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.41× |
 
-**Where FFFmpeg loses on x86-64** (commit `1ea199c`, shared runner, best of 5 runs):
+**Where FFFmpeg loses on x86-64** (commit `c1aeeb1`, shared runner, best of 5 runs):
 
 | Job | ffmpeg | FFFmpeg | Speed-up |
 |---|---|---|---|
-| H.264 1080p software decode, one thread | 5.57 s | 10.28 s | 0.54× |
-| H.264 1080p software decode, all cores | 2.52 s | 4.29 s | 0.59× |
-| `gblur sigma=3`, 1080p | 1.00 s | 1.67 s | 0.60× |
+| H.264 1080p software decode, one thread | 5.75 s | 10.48 s | 0.55× |
+| H.264 1080p software decode, all cores | 2.56 s | 4.31 s | 0.59× |
 
-The native H.264 decoder and `gblur` have NEON kernels but no x86 ones yet, so on x86-64 they
-run portable code against ffmpeg's hand-written assembly. Until that is fixed, **ffmpeg is the
-faster H.264 software decoder on x86-64**. The other x86 kernels (JPEG DCT + quantiser, PNG
+The native H.264 decoder has NEON kernels but no x86 ones yet, so on x86-64 it
+runs portable code against ffmpeg's hand-written assembly. Until that is fixed, **ffmpeg is the
+faster H.264 software decoder on x86-64**. (`gblur` was a third loss at 0.60× until it got SSE2 / AVX2 kernels; it now measures 1.30×.)
+The other x86 kernels (JPEG DCT + quantiser, PNG
 Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`, the pixel format converter
 and the audio resampler; SSE2 / SSSE3 / AVX2 picked at run time, see [Building](#building))
 are in place and those jobs win. The AArch64 runner's ffmpeg is an older release, so that row
