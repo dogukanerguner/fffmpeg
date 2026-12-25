@@ -119,7 +119,12 @@ jobs:
       - name: Probe
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
-        run: bash scripts/h264_probe.sh probe-out "$RUNS"
+        run: |
+          if [ "${{ github.event.inputs.only }}" = pipeline ]; then
+            bash scripts/pipeline_probe.sh probe-out
+          else
+            bash scripts/h264_probe.sh probe-out "$RUNS"
+          fi
       - name: Report
         if: always()
         run: cat probe-out/report.md >> "$GITHUB_STEP_SUMMARY" || true
