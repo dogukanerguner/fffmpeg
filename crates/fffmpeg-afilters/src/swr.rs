@@ -335,7 +335,10 @@ struct Kernel<C> {
     phases: i64,
     src_incr: i64,
     dst_incr: i64,
-    dst_incr_div: i64,
+    /// `dst_incr / src_incr` phases per output sample, as whole input samples and the
+    /// phases left.
+    step_samples: usize,
+    step_index: i64,
     dst_incr_mod: i64,
     order: SumOrder,
 }
@@ -353,18 +356,18 @@ pub struct Pos {
 }
 
 impl<C> Kernel<C> {
+    /// To the next output sample. `p.index` is below `phases` before and after. No
+    /// branches: which outputs carry is a pattern as long as the ratio's terms.
     #[inline(always)]
     fn advance(&self, p: &mut Pos) {
+        debug_assert!(p.index < self.phases);
         p.frac += self.dst_incr_mod;
-        p.index += self.dst_incr_div;
-        if p.frac >= self.src_incr {
-            p.frac -= self.src_incr;
-            p.index += 1;
-        }
-        while p.index >= self.phases {
-            p.sample += 1;
-            p.index -= self.phases;
-        }
+        let carry = (p.frac >= self.src_incr) as i64;
+        p.frac -= self.src_incr & -carry;
+        p.index += self.step_index + carry;
+        let wrap = (p.index >= self.phases) as i64;
+        p.index -= self.phases & -wrap;
+        p.sample += self.step_samples + wrap as usize;
     }
 }
 
@@ -433,53 +436,44 @@ mod x86 {
     /// multipliers. Each output keeps its own accumulator and order.
     const GROUP: usize = 4;
 
-    /// The first `n` of the `W` values at `s`, the rest zeros.
-    #[inline(always)]
-    unsafe fn padded<T: Copy + Default, const W: usize>(s: *const T, n: usize) -> [T; W] {
-        let mut a = [T::default(); W];
-        for (j, a) in a.iter_mut().enumerate().take(n) {
-            // SAFETY: the caller's.
-            *a = unsafe { *s.add(j) };
-        }
-        a
-    }
-
-    /// One kernel: `$w` lanes of `$t` in a `$v`, accumulated with `$madd(s, c, acc)`,
-    /// reduced by `$finish(acc)`, or by `$blend(acc1, acc2, weight)` for two filters.
-    /// `$part(p, n)` loads `n < $w` values and zeros.
+    /// One kernel: `$w` lanes of `$t`, accumulated with `$madd(s, c, acc)`; an
+    /// accumulator becomes 128 bits with `$fold`, two are blended there with
+    /// `$mix(a, b, weight)`, and `$sum4` reduces those of a group. `$part(p, n)` loads
+    /// `n < $w` values and zeros.
     macro_rules! kernel {
-        ($name:ident, $feat:literal, $t:ty, $w:literal, $zero:ident, $load:ident, $part:ident, $madd:ident, $finish:ident, $blend:ident) => {
+        ($name:ident, $feat:literal, $t:ty, $w:literal, $zero:ident, $load:ident, $part:ident, $madd:ident, $fold:ident, $mix:ident, $sum4:ident) => {
             /// # Safety
             /// The CPU must have the features the function is compiled for.
             #[target_feature(enable = $feat)]
-            pub(super) unsafe fn $name(k: &Kernel<$t>, src: &[$t], out: &mut [$t], mut pos: Pos, blend: bool) -> Pos {
+            pub(super) unsafe fn $name(k: &Kernel<$t>, src: &[$t], out: &mut [$t], pos: Pos, blend: bool) -> Pos {
                 let (taps, alloc) = (k.taps, k.alloc);
                 let full = taps / $w * $w;
                 let rem = taps - full;
-                let scale = 1.0 / k.src_incr as $t;
+                // What the pointers below rely on: a phase below `phases` (which
+                // `advance` keeps) has its row, and the next one, inside the bank.
+                assert!(taps <= alloc && pos.index >= 0 && pos.index < k.phases);
+                assert!(k.bank.len() >= (k.phases as usize + 1) * alloc && src.len() >= taps);
+                let last = src.len() - taps;
+                let (bank, x0) = (k.bank.as_ptr(), src.as_ptr());
+                let mut p = pos;
                 let mut groups = out.chunks_exact_mut(GROUP);
-                for q in &mut groups {
-                    // the windows and filters of the group, bounds checked here
-                    let mut x = [src.as_ptr(); GROUP];
-                    let mut f = [k.bank.as_ptr(); GROUP];
-                    let mut w = [0.0; GROUP];
-                    for j in 0..GROUP {
-                        let row = pos.index as usize * alloc;
-                        x[j] = src[pos.sample..pos.sample + taps].as_ptr();
-                        f[j] = k.bank[row..row + if blend { alloc + taps } else { taps }].as_ptr();
-                        if blend {
-                            w[j] = pos.frac as $t * scale;
+                if blend {
+                    let scale = 1.0 / k.src_incr as $t;
+                    for q in &mut groups {
+                        let (mut at, mut row, mut w) = ([0usize; GROUP], [0usize; GROUP], [0.0; GROUP]);
+                        for j in 0..GROUP {
+                            (at[j], row[j], w[j]) = (p.sample, p.index as usize * alloc, p.frac as $t * scale);
+                            k.advance(&mut p);
                         }
-                        k.advance(&mut pos);
-                    }
-                    // SAFETY: every `x[j]` points to `taps` samples and every `f[j]` to
-                    // `taps` coefficients (and to `taps` more at `alloc` when blending);
-                    // `i + $w <= full <= taps`, and the partial loads read `rem` values
-                    // from `full`.
-                    unsafe {
-                        if blend {
-                            let mut a = [$zero(); GROUP];
-                            let mut b = [$zero(); GROUP];
+                        // the windows start in order: the last one bounds them all
+                        assert!(at[GROUP - 1] <= last);
+                        // SAFETY: by the assertions every window has `taps` samples at
+                        // `x`, every row `taps` coefficients at `f` and at `f + alloc`;
+                        // `i + $w <= full <= taps`, the partial loads read `rem`.
+                        unsafe {
+                            let x = [x0.add(at[0]), x0.add(at[1]), x0.add(at[2]), x0.add(at[3])];
+                            let f = [bank.add(row[0]), bank.add(row[1]), bank.add(row[2]), bank.add(row[3])];
+                            let (mut a, mut b) = ([$zero(); GROUP], [$zero(); GROUP]);
                             let mut i = 0;
                             while i < full {
                                 for j in 0..GROUP {
@@ -496,13 +490,27 @@ mod x86 {
                                     b[j] = $madd(s, $part(f[j].add(alloc + full), rem), b[j]);
                                 }
                             }
-                            // all of the group, so that the accumulators stay in registers
-                            let mut r = [0.0; GROUP];
-                            for j in 0..GROUP {
-                                r[j] = $blend(a[j], b[j], w[j]);
-                            }
+                            let r = $sum4([
+                                $mix($fold(a[0]), $fold(b[0]), w[0]),
+                                $mix($fold(a[1]), $fold(b[1]), w[1]),
+                                $mix($fold(a[2]), $fold(b[2]), w[2]),
+                                $mix($fold(a[3]), $fold(b[3]), w[3]),
+                            ]);
                             q.copy_from_slice(&r);
-                        } else {
+                        }
+                    }
+                } else {
+                    for q in &mut groups {
+                        let (mut at, mut row) = ([0usize; GROUP], [0usize; GROUP]);
+                        for j in 0..GROUP {
+                            (at[j], row[j]) = (p.sample, p.index as usize * alloc);
+                            k.advance(&mut p);
+                        }
+                        assert!(at[GROUP - 1] <= last);
+                        // SAFETY: as above, with one filter.
+                        unsafe {
+                            let x = [x0.add(at[0]), x0.add(at[1]), x0.add(at[2]), x0.add(at[3])];
+                            let f = [bank.add(row[0]), bank.add(row[1]), bank.add(row[2]), bank.add(row[3])];
                             let mut a = [$zero(); GROUP];
                             let mut i = 0;
                             while i < full {
@@ -516,24 +524,30 @@ mod x86 {
                                     a[j] = $madd($part(x[j].add(full), rem), $part(f[j].add(full), rem), a[j]);
                                 }
                             }
-                            let mut r = [0.0; GROUP];
-                            for j in 0..GROUP {
-                                r[j] = $finish(a[j]);
-                            }
+                            let r = $sum4([$fold(a[0]), $fold(a[1]), $fold(a[2]), $fold(a[3])]);
                             q.copy_from_slice(&r);
                         }
                     }
                 }
                 // the last outputs, fewer than a group, by the definition
-                super::run_portable(&super::KernelRef::<$t>(k), src, groups.into_remainder(), pos, blend)
+                super::run_portable(&super::KernelRef::<$t>(k), src, groups.into_remainder(), p, blend)
             }
         };
     }
 
+    // ----- 128 bits, separate multiplication and addition (SSE / SSE2) -----
+
     #[inline]
     #[target_feature(enable = "sse2")]
     unsafe fn part_ps(p: *const f32, n: usize) -> __m128 {
-        unsafe { _mm_loadu_ps(padded::<f32, 4>(p, n).as_ptr()) }
+        // SAFETY: the caller's: `n` values at `p`.
+        unsafe {
+            match n {
+                1 => _mm_load_ss(p),
+                2 => _mm_castpd_ps(_mm_load_sd(p as *const f64)),
+                _ => _mm_movelh_ps(_mm_castpd_ps(_mm_load_sd(p as *const f64)), _mm_load_ss(p.add(2))),
+            }
+        }
     }
     #[inline]
     #[target_feature(enable = "sse2")]
@@ -541,6 +555,71 @@ mod x86 {
         // one value and a zero
         unsafe { _mm_load_sd(p) }
     }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn madd_ps(s: __m128, c: __m128, a: __m128) -> __m128 {
+        _mm_add_ps(a, _mm_mul_ps(s, c))
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn keep_ps(a: __m128) -> __m128 {
+        a
+    }
+    /// Per lane `a + (b - a) * w`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn mix_ps(a: __m128, b: __m128, w: f32) -> __m128 {
+        _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(w)))
+    }
+    /// `(a0 + a2) + (a1 + a3)` of each of four vectors.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn sum4_ps(h: [__m128; 4]) -> [f32; 4] {
+        // the sums of the even and of the odd lanes of each, then those of all four
+        // side by side
+        let t = |a: __m128| _mm_add_ps(a, _mm_movehl_ps(a, a));
+        let (u01, u23) = (_mm_unpacklo_ps(t(h[0]), t(h[1])), _mm_unpacklo_ps(t(h[2]), t(h[3])));
+        let r = _mm_add_ps(_mm_movelh_ps(u01, u23), _mm_movehl_ps(u23, u01));
+        let mut out = [0.0f32; 4];
+        // SAFETY: four floats.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), r) };
+        out
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn madd_pd(s: __m128d, c: __m128d, a: __m128d) -> __m128d {
+        _mm_add_pd(a, _mm_mul_pd(s, c))
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn keep_pd(a: __m128d) -> __m128d {
+        a
+    }
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn mix_pd(a: __m128d, b: __m128d, w: f64) -> __m128d {
+        _mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), _mm_set1_pd(w)))
+    }
+    /// `a0 + a1` of each of four vectors.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn sum4_pd(h: [__m128d; 4]) -> [f64; 4] {
+        let r01 = _mm_add_pd(_mm_unpacklo_pd(h[0], h[1]), _mm_unpackhi_pd(h[0], h[1]));
+        let r23 = _mm_add_pd(_mm_unpacklo_pd(h[2], h[3]), _mm_unpackhi_pd(h[2], h[3]));
+        let mut out = [0.0f64; 4];
+        // SAFETY: four doubles.
+        unsafe {
+            _mm_storeu_pd(out.as_mut_ptr(), r01);
+            _mm_storeu_pd(out.as_mut_ptr().add(2), r23);
+        }
+        out
+    }
+
+    kernel!(f32_sse, "sse2", f32, 4, _mm_setzero_ps, _mm_loadu_ps, part_ps, madd_ps, keep_ps, mix_ps, sum4_ps);
+    kernel!(f64_sse, "sse2", f64, 2, _mm_setzero_pd, _mm_loadu_pd, part_pd, madd_pd, keep_pd, mix_pd, sum4_pd);
+
+    // ----- 256 bits, separate multiplication and addition (AVX) -----
+
     /// Lanes `< n` selected.
     static MASK: [i32; 16] = [-1, -1, -1, -1, -1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0];
     static MASK64: [i64; 8] = [-1, -1, -1, -1, 0, 0, 0, 0];
@@ -555,48 +634,6 @@ mod x86 {
     unsafe fn part_pd_avx(p: *const f64, n: usize) -> __m256d {
         unsafe { _mm256_maskload_pd(p, _mm256_loadu_si256(MASK64.as_ptr().add(4 - n) as *const __m256i)) }
     }
-
-    // ----- 128 bits, separate multiplication and addition (SSE / SSE2) -----
-
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    unsafe fn madd_ps(s: __m128, c: __m128, a: __m128) -> __m128 {
-        _mm_add_ps(a, _mm_mul_ps(s, c))
-    }
-    /// `(a0 + a2) + (a1 + a3)`.
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    unsafe fn sum_ps(a: __m128) -> f32 {
-        let t = _mm_add_ps(a, _mm_movehl_ps(a, a));
-        _mm_cvtss_f32(_mm_add_ss(t, _mm_shuffle_ps::<1>(t, t)))
-    }
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    unsafe fn blend_ps(a: __m128, b: __m128, w: f32) -> f32 {
-        unsafe { sum_ps(_mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), _mm_set1_ps(w)))) }
-    }
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    unsafe fn madd_pd(s: __m128d, c: __m128d, a: __m128d) -> __m128d {
-        _mm_add_pd(a, _mm_mul_pd(s, c))
-    }
-    /// `a0 + a1`.
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    unsafe fn sum_pd(a: __m128d) -> f64 {
-        _mm_cvtsd_f64(_mm_add_sd(a, _mm_unpackhi_pd(a, a)))
-    }
-    #[inline]
-    #[target_feature(enable = "sse2")]
-    unsafe fn blend_pd(a: __m128d, b: __m128d, w: f64) -> f64 {
-        unsafe { sum_pd(_mm_add_pd(a, _mm_mul_pd(_mm_sub_pd(b, a), _mm_set1_pd(w)))) }
-    }
-
-    kernel!(f32_sse, "sse2", f32, 4, _mm_setzero_ps, _mm_loadu_ps, part_ps, madd_ps, sum_ps, blend_ps);
-    kernel!(f64_sse, "sse2", f64, 2, _mm_setzero_pd, _mm_loadu_pd, part_pd, madd_pd, sum_pd, blend_pd);
-
-    // ----- 256 bits, separate multiplication and addition (AVX) -----
-
     #[inline]
     #[target_feature(enable = "avx")]
     unsafe fn madd_ps_avx(s: __m256, c: __m256, a: __m256) -> __m256 {
@@ -610,16 +647,6 @@ mod x86 {
     }
     #[inline]
     #[target_feature(enable = "avx")]
-    unsafe fn sum_ps_avx(a: __m256) -> f32 {
-        unsafe { sum_ps(fold_ps(a)) }
-    }
-    #[inline]
-    #[target_feature(enable = "avx")]
-    unsafe fn blend_ps_avx(a: __m256, b: __m256, w: f32) -> f32 {
-        unsafe { blend_ps(fold_ps(a), fold_ps(b), w) }
-    }
-    #[inline]
-    #[target_feature(enable = "avx")]
     unsafe fn madd_pd_avx(s: __m256d, c: __m256d, a: __m256d) -> __m256d {
         _mm256_add_pd(a, _mm256_mul_pd(s, c))
     }
@@ -627,16 +654,6 @@ mod x86 {
     #[target_feature(enable = "avx")]
     unsafe fn fold_pd(a: __m256d) -> __m128d {
         _mm_add_pd(_mm256_castpd256_pd128(a), _mm256_extractf128_pd::<1>(a))
-    }
-    #[inline]
-    #[target_feature(enable = "avx")]
-    unsafe fn sum_pd_avx(a: __m256d) -> f64 {
-        unsafe { sum_pd(fold_pd(a)) }
-    }
-    #[inline]
-    #[target_feature(enable = "avx")]
-    unsafe fn blend_pd_avx(a: __m256d, b: __m256d, w: f64) -> f64 {
-        unsafe { blend_pd(fold_pd(a), fold_pd(b), w) }
     }
 
     kernel!(
@@ -648,8 +665,9 @@ mod x86 {
         _mm256_loadu_ps,
         part_ps_avx,
         madd_ps_avx,
-        sum_ps_avx,
-        blend_ps_avx
+        fold_ps,
+        mix_ps,
+        sum4_ps
     );
     kernel!(
         f64_avx,
@@ -660,8 +678,9 @@ mod x86 {
         _mm256_loadu_pd,
         part_pd_avx,
         madd_pd_avx,
-        sum_pd_avx,
-        blend_pd_avx
+        fold_pd,
+        mix_pd,
+        sum4_pd
     );
 
     // ----- 256 bits, fused (FMA3) -----
@@ -673,11 +692,8 @@ mod x86 {
     }
     #[inline]
     #[target_feature(enable = "avx,fma")]
-    unsafe fn blend_ps_fma(a: __m256, b: __m256, w: f32) -> f32 {
-        unsafe {
-            let (a, b) = (fold_ps(a), fold_ps(b));
-            sum_ps(_mm_fmadd_ps(_mm_sub_ps(b, a), _mm_set1_ps(w), a))
-        }
+    unsafe fn mix_ps_fma(a: __m128, b: __m128, w: f32) -> __m128 {
+        _mm_fmadd_ps(_mm_sub_ps(b, a), _mm_set1_ps(w), a)
     }
     #[inline]
     #[target_feature(enable = "avx,fma")]
@@ -686,11 +702,8 @@ mod x86 {
     }
     #[inline]
     #[target_feature(enable = "avx,fma")]
-    unsafe fn blend_pd_fma(a: __m256d, b: __m256d, w: f64) -> f64 {
-        unsafe {
-            let (a, b) = (fold_pd(a), fold_pd(b));
-            sum_pd(_mm_fmadd_pd(_mm_sub_pd(b, a), _mm_set1_pd(w), a))
-        }
+    unsafe fn mix_pd_fma(a: __m128d, b: __m128d, w: f64) -> __m128d {
+        _mm_fmadd_pd(_mm_sub_pd(b, a), _mm_set1_pd(w), a)
     }
 
     kernel!(
@@ -702,8 +715,9 @@ mod x86 {
         _mm256_loadu_ps,
         part_ps_avx,
         madd_ps_fma,
-        sum_ps_avx,
-        blend_ps_fma
+        fold_ps,
+        mix_ps_fma,
+        sum4_ps
     );
     kernel!(
         f64_fma,
@@ -714,8 +728,9 @@ mod x86 {
         _mm256_loadu_pd,
         part_pd_avx,
         madd_pd_fma,
-        sum_pd_avx,
-        blend_pd_fma
+        fold_pd,
+        mix_pd_fma,
+        sum4_pd
     );
 }
 
@@ -1201,7 +1216,8 @@ impl<T: SwrSample> SwrResampler<T> {
                 phases,
                 src_incr,
                 dst_incr,
-                dst_incr_div: dst_incr / src_incr,
+                step_samples: (dst_incr / src_incr / phases) as usize,
+                step_index: dst_incr / src_incr % phases,
                 dst_incr_mod: dst_incr % src_incr,
                 order,
             },
