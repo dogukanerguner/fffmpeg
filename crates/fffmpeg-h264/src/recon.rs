@@ -7,20 +7,30 @@ use crate::tables::{BLK_XY, SCAN8};
 /// 4x4 blocks (decoding order) below the first row whose top-right neighbour is already decoded.
 const TOPRIGHT_INNER: u16 = (1 << 2) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 14);
 
-/// Hint that the cache line holding `p` is about to be used. `p` need not point into
-/// an allocation: the hint reads nothing and cannot fault.
+/// Hint that the cache line holding `p` is about to be used (`NEAR`), or will be
+/// used later (the line is then only fetched into an outer cache level). `p` need
+/// not point into an allocation: the hint reads nothing and cannot fault.
 #[inline(always)]
-fn prefetch(p: *const u8) {
+fn prefetch<const NEAR: bool>(p: *const u8) {
     #[cfg(all(target_arch = "x86_64", not(h264_no_prefetch)))]
     // SAFETY: a prefetch has no architectural effect; SSE is part of x86-64.
     #[allow(unused_unsafe)]
     unsafe {
-        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p as *const i8)
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0, _MM_HINT_T1};
+        if NEAR {
+            _mm_prefetch::<{ _MM_HINT_T0 }>(p as *const i8)
+        } else {
+            _mm_prefetch::<{ _MM_HINT_T1 }>(p as *const i8)
+        }
     };
     #[cfg(all(target_arch = "aarch64", not(h264_no_prefetch)))]
     // SAFETY: a prefetch has no architectural effect.
     unsafe {
-        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly))
+        if NEAR {
+            std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly))
+        } else {
+            std::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly))
+        }
     };
     #[cfg(any(h264_no_prefetch, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     let _ = p;
@@ -28,16 +38,17 @@ fn prefetch(p: *const u8) {
 
 /// Prefetch the cache line holding `p` in each of `rows` rows of a plane.
 #[inline(always)]
-fn prefetch_rows(p: *const u8, stride: isize, rows: isize) {
+fn prefetch_rows<const NEAR: bool>(p: *const u8, stride: isize, rows: isize) {
     for r in 0..rows {
-        prefetch(p.wrapping_offset(r * stride));
+        prefetch::<NEAR>(p.wrapping_offset(r * stride));
     }
 }
 
 impl Ctx {
     /// Prefetch the part of the current picture that the macroblocks four to seven
     /// positions further on are written to (macroblocks of one row share cache lines,
-    /// so one call in four (luma) or eight (chroma) is enough), and in B slices the
+    /// so one call in four (luma) or eight (chroma) is enough) and, into the outer
+    /// cache, the same columns of the next macroblock row; in B slices also the
     /// motion of the colocated macroblock three positions further on.
     #[inline(always)]
     pub(crate) fn prefetch_ahead(&self) {
@@ -45,13 +56,23 @@ impl Ctx {
             // Direct prediction reads the vectors of the colocated macroblock (one
             // cache line per macroblock; those of list 0 in nearly all cases).
             let col = self.refs[0][1][0].mv;
-            prefetch(col.wrapping_add((self.mb_xy + 3) * 16) as *const u8);
+            prefetch::<true>(col.wrapping_add((self.mb_xy + 3) * 16) as *const u8);
         }
         if self.mb_x & 3 == 0 {
-            prefetch_rows(self.luma_ptr().wrapping_add(64), self.ls, 16);
+            let below = !cfg!(h264_prefetch_no_rows);
+            let luma = self.luma_ptr();
+            prefetch_rows::<true>(luma.wrapping_add(64), self.ls, 16);
+            if below {
+                prefetch_rows::<false>(luma.wrapping_offset(16 * self.ls), self.ls, 16);
+            }
             if self.mb_x & 7 == 0 {
-                prefetch_rows(self.chroma_ptr(0).wrapping_add(64), self.cs, 8);
-                prefetch_rows(self.chroma_ptr(1).wrapping_add(64), self.cs, 8);
+                for c in 0..2 {
+                    let chroma = self.chroma_ptr(c);
+                    prefetch_rows::<true>(chroma.wrapping_add(64), self.cs, 8);
+                    if below {
+                        prefetch_rows::<false>(chroma.wrapping_offset(8 * self.cs), self.cs, 8);
+                    }
+                }
             }
         }
     }
@@ -60,8 +81,10 @@ impl Ctx {
     /// the motion at cache index `idx` reads, and the cache lines to their right:
     /// with motion that changes little, that is what the next macroblocks read.
     /// Called as soon as the motion is known, so that the samples arrive while the
-    /// residual is parsed. Only a hint: field macroblocks and positions outside the
-    /// picture are not treated specially.
+    /// residual is parsed. The rows below them, which the macroblock row after this
+    /// one reads if its motion is similar, are fetched into the outer cache: they
+    /// have a whole row's time to arrive from memory. Only a hint: field macroblocks
+    /// and positions outside the picture are not treated specially.
     #[inline(always)]
     pub(crate) fn prefetch_ref<const IL: bool>(&mut self, idx: usize) {
         if IL && self.mb_field {
@@ -82,6 +105,9 @@ impl Ctx {
             let luma = planes[0].wrapping_offset((y - 2) * self.ls + x - 2);
             let chroma = (y >> 1) * self.cs + (x >> 1);
             let (cb, cr) = (planes[1].wrapping_offset(chroma), planes[2].wrapping_offset(chroma));
+            // Rows that another thread may still be writing are left alone: asking
+            // for them would take the cache lines away from that thread.
+            let below = !cfg!(h264_prefetch_no_rows) && y + 37 <= self.ref_avail[rs][list][r as usize & 31] as isize;
             // Luma: the line of the block and the two after it, which the block
             // reaches four to eight macroblocks later; a chroma line lasts twice as long.
             for k in 0..if cfg!(h264_prefetch_near) { 2 } else { 3 } {
@@ -90,7 +116,11 @@ impl Ctx {
                 let seen = &mut self.prefetched[list][0];
                 if !seen.contains(&line) {
                     *seen = [seen[1], seen[2], line];
-                    prefetch_rows(luma.wrapping_add(64 * k), self.ls, 21);
+                    let p = luma.wrapping_add(64 * k);
+                    prefetch_rows::<true>(p, self.ls, 21);
+                    if below {
+                        prefetch_rows::<false>(p.wrapping_offset(21 * self.ls), self.ls, 16);
+                    }
                 }
             }
             for k in 0..2 {
@@ -98,8 +128,12 @@ impl Ctx {
                 let seen = &mut self.prefetched[list][1];
                 if !seen.contains(&line) {
                     *seen = [seen[1], seen[2], line];
-                    prefetch_rows(cb.wrapping_add(64 * k), self.cs, 9);
-                    prefetch_rows(cr.wrapping_add(64 * k), self.cs, 9);
+                    for p in [cb.wrapping_add(64 * k), cr.wrapping_add(64 * k)] {
+                        prefetch_rows::<true>(p, self.cs, 9);
+                        if below {
+                            prefetch_rows::<false>(p.wrapping_offset(9 * self.cs), self.cs, 8);
+                        }
+                    }
                 }
             }
         }

@@ -38,6 +38,7 @@ root=$(pwd)
 build target/probe ""
 build target/probe-nopf "--cfg h264_no_prefetch"
 build target/probe-near "--cfg h264_prefetch_near"
+build target/probe-norows "--cfg h264_prefetch_no_rows"
 build target/probe-plain "--cfg h264_plain_cache_loads"
 # The decoder of the main branch, for comparison in the same run.
 main=""
@@ -84,6 +85,7 @@ for pass in 1 2 3; do
     best_of "native ($pass)" "$bin" "$clip" --stream
     best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream
     best_of "native, prefetch two lines ($pass)" target/probe-near/release/examples/decode_bench "$clip" --stream
+    best_of "native, no prefetch of the next row ($pass)" target/probe-norows/release/examples/decode_bench "$clip" --stream
     best_of "native, plain cache loads ($pass)" target/probe-plain/release/examples/decode_bench "$clip" --stream
     best_of "fffmpeg command, -threads 1 ($pass)" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
 done
@@ -102,6 +104,7 @@ for pass in 1 2 3; do
     [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream --threads 0
     best_of "native ($pass)" "$bin" "$clip" --stream --threads 0
     best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream --threads 0
+    best_of "native, no prefetch of the next row ($pass)" target/probe-norows/release/examples/decode_bench "$clip" --stream --threads 0
     best_of "fffmpeg command ($pass)" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
 done
 
