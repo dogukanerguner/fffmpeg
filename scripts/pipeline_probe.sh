@@ -28,12 +28,12 @@ bin=target/probe/release/examples/decode_bench
 cli=target/probe/release/fffmpeg
 one() { # one LABEL CMD...: wall and CPU of a single run
     python3 - "$@" <<'PY' >>"$rep"
-import os, subprocess, sys, time
+import os, resource, subprocess, sys, time
 label, cmd = sys.argv[1], sys.argv[2:]
 t0 = time.time(); c0 = os.times()
 subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 c1 = os.times()
-print(f"| {label} | {time.time() - t0:.3f} | {c1.children_user - c0.children_user:.3f} | {c1.children_system - c0.children_system:.3f} |")
+print(f"| {label} | {time.time() - t0:.3f} | {c1.children_user - c0.children_user:.3f} | {c1.children_system - c0.children_system:.3f} | {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024:.0f} |")
 PY
 }
 for threads in 1 0; do
@@ -41,11 +41,11 @@ for threads in 1 0; do
         echo
         echo "### Single runs in rotating order, decoder threads: $threads (0 = all cores)"
         echo
-        echo "| configuration | wall s | user s | system s |"
-        echo "|---|---|---|---|"
+        echo "| configuration | wall s | user s | system s | peak MiB |"
+        echo "|---|---|---|---|---|"
     } >>"$rep"
     ft=(); [ "$threads" = 1 ] && ft=(-threads 1)
-    for pass in 1 2 3 4 5 6 7 8; do
+    for pass in 1 2 3 4 5 6; do
         for k in 0 1 2 3 4 5; do
             case $(((k + pass) % 6)) in
             4) [ -n "$maincli" ] && MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=268435456 one "command, main branch, thresholds from the environment ($pass)" "$maincli" -v error -hwaccel none "${ft[@]}" -i "$clip" -an -f null - ;;
@@ -92,14 +92,6 @@ fi
     echo
     echo '```'
     cargo test --release --target-dir target/probe -p fffmpeg-h264 --test robustness -- --nocapture 2>&1 | grep -E 'checksum|test result|panicked' | cut -c1-200
-    echo '```'
-    echo
-    echo "### The same tests as they are on the main branch, twelve times"
-    echo
-    echo '```'
-    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        (cd target/main-src && cargo test --release --target-dir "$root/target/probe-main" -p fffmpeg-h264 --test robustness 2>&1) | grep -E 'test result|panicked|left:|right:|frame size' | cut -c1-200
-    done
     echo '```'
 } >>"$rep"
 rm -f "$clip"
