@@ -416,12 +416,19 @@ pub fn ffmpeg_version() -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-/// True where the resampler has been verified to produce the bits of the installed
-/// ffmpeg's libswresample: ffmpeg 8 on AArch64 macOS. Elsewhere (other CPUs sum in
-/// another order, other C libraries round `sin` differently) the comparison tests
-/// fall back to a bound on the difference.
+/// True where the resampler and the mixer have been verified to produce the bits of
+/// the installed ffmpeg's libswresample: ffmpeg 8 and later on macOS / AArch64, Linux /
+/// x86-64 and Linux / AArch64 (its arithmetic depends on the CPU's kernels and on the
+/// compiler that built it, the filter on the C library; see `SumOrder`). Elsewhere the
+/// comparison tests fall back to a bound on the difference.
 pub fn swr_bit_exact() -> bool {
-    cfg!(all(target_arch = "aarch64", target_os = "macos")) && ffmpeg_version().is_some_and(|v| v.0 == 8)
+    let platform = cfg!(any(
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", target_os = "linux"),
+    ));
+    // a development snapshot has no release number: not claimed
+    platform && ffmpeg_version().is_some_and(|v| v.0 >= 8)
 }
 
 /// One line on stderr, past the output capture of the test harness, saying how a

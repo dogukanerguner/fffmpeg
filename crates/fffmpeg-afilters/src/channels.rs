@@ -541,22 +541,8 @@ struct Pan {
     mixer: Option<(SampleFormat, u64, SwrMixer)>,
 }
 
-impl Pan {
-    /// For a matrix of zeros and ones with at most one input per output: that input.
-    fn channel_map(&self) -> Option<Vec<Option<usize>>> {
-        let mut map = Vec::with_capacity(self.matrix.len());
-        for row in &self.matrix {
-            if row.iter().any(|g| *g != 0.0 && *g != 1.0) || row.iter().filter(|g| **g != 0.0).count() > 1 {
-                return None;
-            }
-            map.push(row.iter().position(|g| *g != 0.0));
-        }
-        Some(map)
-    }
-}
-
 /// Planes `map[k]` of `data` (silence for `None`), in the format of `data`.
-fn pick_planes(data: &AudioData, map: &[Option<usize>]) -> AudioData {
+pub(crate) fn pick_planes(data: &AudioData, map: &[Option<usize>]) -> AudioData {
     fn pick<T: Copy + Default>(p: &[Vec<T>], map: &[Option<usize>], silence: T) -> Vec<Vec<T>> {
         let n = p.first().map_or(0, |c| c.len());
         map.iter().map(|m| m.and_then(|i| p.get(i).cloned()).unwrap_or_else(|| vec![silence; n])).collect()
@@ -591,7 +577,7 @@ impl Filter for Pan {
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let mut a = frame.into_audio()?;
         let fmt = a.format();
-        if let Some(map) = self.channel_map() {
+        if let Some(map) = crate::swrmix::copy_only(&self.matrix) {
             a.data = pick_planes(&a.data, &map);
         } else {
             if self.mixer.as_ref().is_none_or(|(f, mask, _)| *f != fmt || *mask != a.channel_mask) {

@@ -34,6 +34,21 @@ pub enum MixOrder {
     X86,
 }
 
+/// For a matrix that only copies channels (every output is one input with a gain of
+/// exactly one, or silent): the input of each output. swresample (from ffmpeg 9.1)
+/// does not count such a matrix as mixing when it chooses its working format, and
+/// `pan` turns it into a channel map.
+pub fn copy_only(matrix: &[Vec<f64>]) -> Option<Vec<Option<usize>>> {
+    let mut map = Vec::with_capacity(matrix.len());
+    for row in matrix {
+        if row.iter().any(|g| *g != 0.0 && *g != 1.0) || row.iter().filter(|g| **g != 0.0).count() > 1 {
+            return None;
+        }
+        map.push(row.iter().position(|g| *g != 0.0));
+    }
+    Some(map)
+}
+
 impl MixOrder {
     /// The order ffmpeg's swresample uses on this CPU.
     pub fn host() -> MixOrder {
@@ -433,6 +448,13 @@ mod tests {
         let mut m = vec![vec![h, 0.0], vec![0.0, h]];
         normalize(&mut m);
         assert_eq!(m[0][0], h);
+    }
+
+    #[test]
+    fn matrices_that_only_copy() {
+        assert_eq!(copy_only(&[vec![0.0, 1.0], vec![1.0, 0.0], vec![0.0, 0.0]]), Some(vec![Some(1), Some(0), None]));
+        assert_eq!(copy_only(&[vec![1.0, 1.0]]), None);
+        assert_eq!(copy_only(&[vec![0.5, 0.0]]), None);
     }
 
     /// Q15 coefficients: the rounding error of one is carried into the next of the row.

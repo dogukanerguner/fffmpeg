@@ -784,6 +784,10 @@ struct State {
     in_fmt: SampleFormat,
     rs: Option<Engine>,
     mixer: Option<SwrMixer>,
+    /// For a matrix that only copies the channels of 32-bit integer samples that stay
+    /// 32-bit integers at the same rate: which input each output channel is (`None`:
+    /// silence). The samples then stay as they are, as without a matrix.
+    map: Option<Vec<Option<usize>>>,
     /// Layout and levels the mixer was built for.
     key: (u64, Option<[f32; 3]>),
 }
@@ -989,10 +993,10 @@ impl AResample {
         self.out_fmt.or(self.hint_fmt).unwrap_or(in_fmt)
     }
 
-    /// The mixer for frames of this layout, or `None` when the channels pass as they
-    /// are. The matrix is swresample's: normalised when the samples end up as
-    /// integers, or are mixed as integers.
-    fn make_mixer(&self, a: &AudioFrame, internal: Internal, in_fmt: SampleFormat) -> Option<SwrMixer> {
+    /// swresample's matrix for frames of this layout with the names of their channels,
+    /// or `None` when the channels pass as they are. It is normalised when the samples
+    /// end up as integers, or are mixed as integers.
+    fn matrix(&self, a: &AudioFrame, in_fmt: SampleFormat) -> Option<(Vec<Vec<f64>>, Vec<String>)> {
         let out = self.out_layout.as_ref()?;
         let names = crate::util::frame_channel_names(a.channels(), a.channel_mask);
         if &names == out {
@@ -1008,28 +1012,55 @@ impl AResample {
             lfe: single(self.levels[2].unwrap_or_else(|| from_frame(2, d.lfe))),
         };
         let mut m = crate::channels::default_matrix(&names, out, &lv, false);
-        if !self.target_fmt(in_fmt).is_float() || internal == Internal::S16 {
+        if !self.target_fmt(in_fmt).is_float() || self.internal == Some(Internal::S16) {
             crate::swrmix::normalize(&mut m);
         }
-        Some(SwrMixer::new(&m, &names, out, internal.mix_format()))
+        Some((m, names))
+    }
+
+    /// Whether the channel map of a matrix that only copies can stand in for the
+    /// mixer: when swresample works in the format of the samples and nothing else
+    /// happens to them, which is 32-bit integers in and out at the same rate (16-bit
+    /// integers are copied by the mixer; every other pair goes through a float format).
+    fn maps(&self, in_fmt: SampleFormat) -> bool {
+        in_fmt == SampleFormat::S32
+            && self.target_fmt(in_fmt) == SampleFormat::S32
+            && self.rate == self.in_rate
+            && self.internal.is_none()
+            && matches!(self.cfg, EngineConfig::Swr(_))
+    }
+
+    /// The mixer for frames of this layout working in `internal`, and the channel map
+    /// to use in its place (see [`State::map`]).
+    fn make_mixer(
+        &self,
+        a: &AudioFrame,
+        internal: Internal,
+        in_fmt: SampleFormat,
+    ) -> (Option<SwrMixer>, Option<Vec<Option<usize>>>) {
+        let (Some((m, names)), Some(out)) = (self.matrix(a, in_fmt), self.out_layout.as_ref()) else {
+            return (None, None);
+        };
+        let map = if self.maps(in_fmt) { crate::swrmix::copy_only(&m) } else { None };
+        (Some(SwrMixer::new(&m, &names, out, internal.mix_format())), map)
     }
 
     /// Set up the stages for the stream that starts with `a`.
     fn start(&mut self, a: &AudioFrame) -> Result<()> {
         let in_fmt = a.format();
-        let rematrix = self
-            .out_layout
-            .as_ref()
-            .is_some_and(|l| l != &crate::util::frame_channel_names(a.channels(), a.channel_mask));
+        // a matrix that only copies channels does not count as mixing when the
+        // working format is chosen (ffmpeg 9.1; before, 32-bit integers that were
+        // only rearranged went through single precision and lost their low bits)
+        let mixing = self.matrix(a, in_fmt).is_some_and(|(m, _)| crate::swrmix::copy_only(&m).is_none());
         let same_rate = self.rate == self.in_rate;
         let internal = match (&self.cfg, self.internal) {
             (EngineConfig::Fff(_), _) => Internal::F32,
             (_, Some(i)) => i,
-            _ => Internal::pick(in_fmt, self.target_fmt(in_fmt), same_rate, rematrix),
+            _ => Internal::pick(in_fmt, self.target_fmt(in_fmt), same_rate, mixing),
         };
         let rs = if same_rate { None } else { Some(self.make_engine(internal)?) };
-        let mixer = self.make_mixer(a, internal, in_fmt);
-        self.st = Some(State { internal, in_fmt, rs, mixer, key: (a.channel_mask, a.downmix) });
+        let (mixer, map) = self.make_mixer(a, internal, in_fmt);
+        self.st = Some(State { internal, in_fmt, rs, mixer, map, key: (a.channel_mask, a.downmix) });
         Ok(())
     }
 
@@ -1167,20 +1198,25 @@ impl Filter for AResample {
         // the layout or the mix levels changed: a new matrix (the resampler goes on)
         if self.st.as_ref().is_some_and(|st| st.key != (a.channel_mask, a.downmix)) {
             let (internal, in_fmt) = self.st.as_ref().map(|st| (st.internal, st.in_fmt)).expect("checked above");
-            let mixer = self.make_mixer(&a, internal, in_fmt);
+            let (mixer, map) = self.make_mixer(&a, internal, in_fmt);
             let st = self.st.as_mut().expect("checked above");
             // the engine was built for one channel count: keep mixing when it needs it
             if mixer.is_some() || self.in_channels == self.out_channels {
                 st.mixer = mixer;
+                st.map = map;
             }
             st.key = (a.channel_mask, a.downmix);
         }
         self.int_gain = a.int_gain;
         let st = self.st.as_mut().expect("set above");
         (self.channel_mask, self.downmix) = if st.mixer.is_some() { (0, None) } else { (a.channel_mask, a.downmix) };
-        if st.rs.is_none() && st.mixer.is_none() {
+        if st.rs.is_none() && (st.mixer.is_none() || st.map.is_some()) {
             // Nothing to do to the samples: pass through (timestamps untouched unless
-            // first_pts was forced).
+            // first_pts was forced), channels rearranged if that is all the matrix does.
+            if let (Some(_), Some(map)) = (&st.mixer, &st.map) {
+                a.data = crate::channels::pick_planes(&a.data, map);
+                (a.channel_mask, a.downmix) = (0, None);
+            }
             if let Some(fp) = self.forced_first_pts {
                 let n = a.samples() as i64;
                 let before = *self.first_pts.get_or_insert(0);

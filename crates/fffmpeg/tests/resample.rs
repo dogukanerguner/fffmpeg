@@ -28,20 +28,53 @@ fn ffmpeg_version() -> Option<String> {
     Some(v.split_whitespace().next()?.to_string())
 }
 
-/// `Some(bit_exact)` when ffmpeg is there.
-fn oracle() -> Option<bool> {
+/// The ffmpeg at hand and what is expected of a comparison with it.
+#[derive(Clone, Copy)]
+struct Oracle {
+    /// Outputs must be bit-identical: the pairs of platform and ffmpeg for which that
+    /// has been verified. libswresample's arithmetic depends on the CPU (its kernels)
+    /// and on the compiler that built it (contraction of `a*b + c`), and the filter on
+    /// the C library; fffmpeg follows what it found on these:
+    ///
+    /// * macOS on Apple silicon (Homebrew build, 8.1),
+    /// * Linux on x86-64 (Ubuntu's 8.0, static builds of 8.1 and 9.1, AMD Zen 3 / 4),
+    /// * Linux on AArch64 (static builds of 8.1 and 9.1, Neoverse N2).
+    ///
+    /// Older versions are compared with a bound: 6.1 on AArch64 resamples 16-bit
+    /// integers with another rounding in some hundredth of the samples.
+    exact: bool,
+    /// From ffmpeg 9.1 on a matrix that only copies channels leaves 32-bit integers
+    /// as they are (before, they went through single precision and lost their low
+    /// bits). fffmpeg does what 9.1 does.
+    copies_keep_s32: bool,
+}
+
+/// `None` (with a note) without ffmpeg.
+fn oracle() -> Option<Oracle> {
     let Some(v) = ffmpeg_version() else {
         eprintln!("ffmpeg not found: skipped");
         return None;
     };
-    let exact = cfg!(all(target_arch = "aarch64", target_os = "macos")) && v.starts_with("8.");
+    // a snapshot of the development branch ("N-130772-g...") counts as the newest
+    let mut numbers = v.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().ok());
+    let (major, minor) = match (v.starts_with('N'), numbers.next().flatten(), numbers.next().flatten()) {
+        (true, _, _) => (u32::MAX, 0),
+        (false, Some(major), minor) => (major, minor.unwrap_or(0)),
+        _ => (0, 0),
+    };
+    let platform = cfg!(any(
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", target_os = "linux"),
+    ));
+    let exact = platform && major >= 8;
     log(&format!(
         "swrcmp oracle: ffmpeg {v} on {} {}: {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         if exact { "outputs must be bit-identical" } else { "compared with a bound, not bit for bit" }
     ));
-    Some(exact)
+    Some(Oracle { exact, copies_keep_s32: (major, minor) >= (9, 1) })
 }
 
 fn dir(name: &str) -> PathBuf {
@@ -314,8 +347,8 @@ const RATES: [(u32, u32); 13] = [
 /// `-ar` and through `-af aresample`.
 #[test]
 fn rate_pairs_match_ffmpeg() {
-    let Some(exact) = oracle() else { return };
-    let mut r = Report::new("rate_pairs", exact);
+    let Some(o) = oracle() else { return };
+    let mut r = Report::new("rate_pairs", o.exact);
     let d = dir("rates");
     for (a, b) in RATES {
         for fmt in ["s16", "s32", "flt", "dbl"] {
@@ -335,8 +368,8 @@ fn rate_pairs_match_ffmpeg() {
 /// its conversions on the way in and out.
 #[test]
 fn sample_formats_match_ffmpeg() {
-    let Some(exact) = oracle() else { return };
-    let mut r = Report::new("sample_formats", exact);
+    let Some(o) = oracle() else { return };
+    let mut r = Report::new("sample_formats", o.exact);
     let d = dir("formats");
     for (a, b) in [(44100u32, 48000u32), (48000, 16000)] {
         for from in ["s16", "s32", "flt", "dbl"] {
@@ -355,8 +388,8 @@ fn sample_formats_match_ffmpeg() {
 /// Nyquist, impulses, and a full-scale square wave that overshoots and clips.
 #[test]
 fn layouts_and_signals_match_ffmpeg() {
-    let Some(exact) = oracle() else { return };
-    let mut r = Report::new("layouts_and_signals", exact);
+    let Some(o) = oracle() else { return };
+    let mut r = Report::new("layouts_and_signals", o.exact);
     let d = dir("signals");
     for ch in [1usize, 6] {
         for (a, b) in [(48000u32, 44100u32), (44100, 48000), (48000, 16000)] {
@@ -396,8 +429,8 @@ fn layouts_and_signals_match_ffmpeg() {
 /// The options of `aresample` that shape the filter.
 #[test]
 fn options_match_ffmpeg() {
-    let Some(exact) = oracle() else { return };
-    let mut r = Report::new("options", exact);
+    let Some(o) = oracle() else { return };
+    let mut r = Report::new("options", o.exact);
     let d = dir("options");
     for fmt in ["s16", "flt", "dbl"] {
         let input = d.join(format!("in-{fmt}.wav")).to_string_lossy().into_owned();
@@ -439,8 +472,8 @@ fn options_match_ffmpeg() {
 /// stereo, and the normalisation for integer output.
 #[test]
 fn mixing_matches_ffmpeg() {
-    let Some(exact) = oracle() else { return };
-    let mut r = Report::new("mixing", exact);
+    let Some(o) = oracle() else { return };
+    let mut r = Report::new("mixing", o.exact);
     let d = dir("mixing");
     // (name, channels, WAV channel mask, channel counts to convert to)
     let layouts: [(&str, usize, u32, &[usize]); 5] = [
@@ -466,7 +499,9 @@ fn mixing_matches_ffmpeg() {
                         }
                         let what =
                             format!("{name} {from} -ac {ac}{}{ar} -> {to}", if ar.is_empty() { "" } else { " -ar " });
-                        r.compare(&what, &input, &args, to, true, loose(to));
+                        // stereo to 5.1 only copies the two channels
+                        let copies = name == "stereo" && ac == "6" && ar.is_empty() && from == "s32" && to == "s32";
+                        r.compare(&what, &input, &args, to, !copies || o.copies_keep_s32, loose(to));
                     }
                 }
             }
@@ -475,11 +510,34 @@ fn mixing_matches_ffmpeg() {
     r.finish();
 }
 
+/// A layout change that only copies channels leaves 32-bit integers as they are
+/// (ffmpeg 9.1 and later; needs no ffmpeg to check).
+#[test]
+fn copied_channels_keep_their_bits() {
+    let d = dir("copies");
+    let input = d.join("stereo-s32.wav").to_string_lossy().into_owned();
+    write_wav(&input, "noisy", 48000, 2, "s32", 5003);
+    let read = |args: &[&str]| -> Vec<i32> {
+        let mut all = vec!["-v", "error", "-i", input.as_str()];
+        all.extend_from_slice(args);
+        all.extend_from_slice(&["-c:a", "pcm_s32le", "-f", "s32le", "-"]);
+        run(FFFMPEG, &all).chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
+    let (plain, wide) = (read(&[]), read(&["-ac", "6"]));
+    assert_eq!(plain.len(), 5003 * 2);
+    assert_eq!(wide.len(), 5003 * 6);
+    assert!(plain.iter().any(|v| v & 0xff != 0), "the input uses its low bits");
+    for (i, (p, w)) in plain.chunks_exact(2).zip(wide.chunks_exact(6)).enumerate() {
+        assert_eq!((w[0], w[1]), (p[0], p[1]), "sample {i}");
+        assert_eq!(&w[2..], &[0; 4], "sample {i}");
+    }
+}
+
 /// The speech-to-text shape: stereo to mono at 16 kHz, on a longer noisy signal.
 #[test]
 fn downmix_to_16k_mono_matches_ffmpeg() {
-    let Some(exact) = oracle() else { return };
-    let mut r = Report::new("downmix_to_16k_mono", exact);
+    let Some(o) = oracle() else { return };
+    let mut r = Report::new("downmix_to_16k_mono", o.exact);
     let d = dir("stt");
     for (rate, fmt) in [(48000u32, "s16"), (44100, "s16"), (48000, "flt"), (44100, "s32")] {
         let input = d.join(format!("{rate}-{fmt}.wav")).to_string_lossy().into_owned();
@@ -497,8 +555,8 @@ fn downmix_to_16k_mono_matches_ffmpeg() {
 /// format of the link (integers for 8 / 16-bit input).
 #[test]
 fn mixing_filters_match_ffmpeg() {
-    let Some(exact) = oracle() else { return };
-    let mut r = Report::new("mixing_filters", exact);
+    let Some(o) = oracle() else { return };
+    let mut r = Report::new("mixing_filters", o.exact);
     let d = dir("mixfilters");
     let cases: [(usize, &[&str]); 3] = [
         (
@@ -551,7 +609,9 @@ fn mixing_filters_match_ffmpeg() {
                 let mut tos = vec![from, "s16", "flt"];
                 tos.dedup();
                 for to in tos {
-                    r.compare(&format!("{ch} ch {from} {af} -> {to}"), &input, &["-af", af], to, true, loose(to));
+                    let copies = *af == "aresample=ochl=5.1" && ch == 2 && from == "s32" && to == "s32";
+                    let what = format!("{ch} ch {from} {af} -> {to}");
+                    r.compare(&what, &input, &["-af", af], to, !copies || o.copies_keep_s32, loose(to));
                 }
             }
         }
@@ -563,8 +623,8 @@ fn mixing_filters_match_ffmpeg() {
 /// from it, float to integer at the end of a filter chain, 8-bit samples.
 #[test]
 fn implicit_conversions_match_ffmpeg() {
-    let Some(exact) = oracle() else { return };
-    let mut r = Report::new("implicit_conversions", exact);
+    let Some(o) = oracle() else { return };
+    let mut r = Report::new("implicit_conversions", o.exact);
     let d = dir("implicit");
     let p = |f: &str| d.join(f).to_string_lossy().into_owned();
     let (stereo_f, stereo_d, long16) = (p("stereo-f.wav"), p("stereo-d.wav"), p("long16.wav"));
