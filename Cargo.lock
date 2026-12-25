@@ -529,6 +529,9 @@ dependencies = [
 [[package]]
 name = "fffmpeg-h264dsp"
 version = "0.1.0"
+dependencies = [
+ "fffmpeg-core",
+]
 
 [[package]]
 name = "fffmpeg-image"
