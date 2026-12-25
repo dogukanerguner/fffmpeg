@@ -854,7 +854,15 @@ impl FastRun for f64 {
         {
             run_x86!(k, src, out, pos, blend, f64_sse, f64_avx, f64_fma)
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        {
+            match k.0.order {
+                SumOrder::Neon if !blend => neon::run_f64(k.0, src, out, pos, true),
+                SumOrder::NeonUnfused if !blend => neon::run_f64(k.0, src, out, pos, false),
+                _ => run_portable(k, src, out, pos, blend),
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             run_portable(k, src, out, pos, blend)
         }
@@ -938,6 +946,52 @@ mod neon {
             let row = pos.index as usize * alloc;
             *o = super::neon_dot_f32(&src[pos.sample..pos.sample + taps], &k.bank[row..row + taps], true);
             k.advance(&mut pos);
+        }
+        pos
+    }
+
+    /// [`SumOrder::Neon`] / [`SumOrder::NeonUnfused`](super::SumOrder::NeonUnfused) for
+    /// `f64` with one filter: the accumulators of the even and of the odd taps are the
+    /// two lanes of a vector (see [`neon_dot_f64`](super::neon_dot_f64)).
+    pub(super) fn run_f64(k: &Kernel<f64>, src: &[f64], out: &mut [f64], mut pos: Pos, fused: bool) -> Pos {
+        let (taps, alloc) = (k.taps, k.alloc);
+        let pairs = taps & !1;
+        // One output is one long chain of dependent operations: four at a time keep
+        // four chains in flight, each with its own accumulator and its own order.
+        let step = |q: &mut [f64], pos: &mut Pos| {
+            let mut x: [&[f64]; 4] = [&[]; 4];
+            let mut c: [&[f64]; 4] = [&[]; 4];
+            let n = q.len();
+            for j in 0..n {
+                let row = pos.index as usize * alloc;
+                x[j] = &src[pos.sample..pos.sample + taps];
+                c[j] = &k.bank[row..row + taps];
+                k.advance(pos);
+            }
+            // SAFETY: NEON is part of the AArch64 baseline; the first `n` slices of
+            // both arrays hold `taps` values and `i + 2 <= pairs <= taps`.
+            unsafe {
+                let mut acc = [vdupq_n_f64(0.0); 4];
+                let mut i = 0;
+                while i < pairs {
+                    for j in 0..n {
+                        let (s, f) = (vld1q_f64(x[j].as_ptr().add(i)), vld1q_f64(c[j].as_ptr().add(i)));
+                        acc[j] = if fused { vfmaq_f64(acc[j], s, f) } else { vaddq_f64(acc[j], vmulq_f64(s, f)) };
+                    }
+                    i += 2;
+                }
+                for j in 0..n {
+                    let (mut v, v2) = (vgetq_lane_f64::<0>(acc[j]), vgetq_lane_f64::<1>(acc[j]));
+                    if pairs < taps {
+                        let (s, f) = (x[j][pairs], c[j][pairs]);
+                        v = if fused { s.mul_add(f, v) } else { v + s * f };
+                    }
+                    q[j] = v + v2;
+                }
+            }
+        };
+        for q in out.chunks_mut(4) {
+            step(q, &mut pos);
         }
         pos
     }

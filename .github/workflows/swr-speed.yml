@@ -61,3 +61,30 @@ jobs:
           grep "swrcmp" cmp.log | grep -v -E "bit-identical$|swrcmp (oracle|summary)" | head -n 200 || true
           echo "cli: bit-identical $(grep 'swrcmp' cmp.log | grep -v oracle | grep -c 'bit-identical$'), other $(grep 'swrcmp' cmp.log | grep -v -c -E 'bit-identical$|swrcmp (oracle|summary)')"
           grep -q "test result: FAILED" cmp.log lib.log && exit 1 || true
+      - name: Profile
+        if: always()
+        run: |
+          CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --release -p fffmpeg 2>&1 | tail -1
+          B=target/release/fffmpeg
+          sudo apt-get install -y valgrind linux-tools-common linux-tools-generic "linux-tools-$(uname -r)" > /dev/null 2>&1 || sudo apt-get install -y valgrind > /dev/null 2>&1 || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
+          pan="pan=5.1|FL=FL|FR=FR|FC=0.5*FL+0.5*FR|LFE=0.1*FL|BL=0.7*FR|BR=0.7*FL"
+          ffmpeg -v error -y -f lavfi -i "anoisesrc=d=120:c=pink:a=0.25:seed=7:r=48000" -af "aformat=channel_layouts=stereo,$pan" -c:a pcm_f32le /tmp/f6.wav
+          ffmpeg -v error -y -i /tmp/f6.wav -c:a pcm_s16le /tmp/s6.wav
+          ffmpeg -v error -y -i /tmp/f6.wav -c:a ac3 -b:a 448k /tmp/a6.ac3
+          prof() {
+            echo "=== profile: $*"
+            if perf record -e cpu-clock -F 2000 -g -o /tmp/perf.data -- $B -v error -y "$@" /tmp/o.wav > /dev/null 2>&1; then
+              perf report -i /tmp/perf.data --no-children --percent-limit 1.2 --stdio -g none 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-200 | head -n 40
+            else
+              echo "(perf unavailable, callgrind)"
+              valgrind --tool=callgrind --callgrind-out-file=/tmp/cg.out $B -v error -y "$@" /tmp/o.wav > /dev/null 2>&1 || true
+              callgrind_annotate /tmp/cg.out 2>/dev/null | head -n 45 | cut -c1-220
+            fi
+          }
+          prof -i /tmp/f6.wav -ar 16000
+          prof -i /tmp/f6.wav -ar 44100
+          prof -i /tmp/f6.wav -ac 2
+          prof -i /tmp/s6.wav -ar 44100
+          prof -i /tmp/s6.wav -ar 44099
+          prof -i /tmp/a6.ac3 -ac 2 -ar 16000
