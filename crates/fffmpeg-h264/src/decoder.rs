@@ -61,6 +61,44 @@ struct Current {
     last_first_mb: usize,
 }
 
+/// What tells the slices of one picture from those of the next.
+#[derive(Clone, Copy)]
+struct PicIdent {
+    structure: u8,
+    frame_num: i32,
+    pps_id: u8,
+    idr: bool,
+    reference: bool,
+    poc_lsb: i32,
+    idr_pic_id: u32,
+}
+
+impl PicIdent {
+    fn of(c: &Current) -> PicIdent {
+        PicIdent {
+            structure: c.structure,
+            frame_num: c.frame_num,
+            pps_id: c.pps_id,
+            idr: c.idr,
+            reference: c.nal_ref_idc != 0,
+            poc_lsb: c.poc_lsb,
+            idr_pic_id: c.idr_pic_id,
+        }
+    }
+
+    /// A slice with header `h` starts another picture than this one.
+    fn differs(&self, h: &SliceHeader, ref_idc: u8, sps: &Sps) -> bool {
+        h.first_mb == 0
+            || self.structure != h.structure
+            || self.frame_num != h.frame_num
+            || self.pps_id != h.pps_id
+            || self.idr != h.idr
+            || self.reference != (ref_idc != 0)
+            || (sps.poc_type == 0 && self.poc_lsb != h.poc_lsb)
+            || (h.idr && self.idr_pic_id != h.idr_pic_id)
+    }
+}
+
 /// A decoded field waiting for the other field of its frame.
 struct FirstField {
     slot: usize,
@@ -93,6 +131,9 @@ pub struct H264Decoder {
     poison: bool,
     pics: Vec<Picture>,
     cur: Option<Current>,
+    /// Without frame threading: the picture that was finished as soon as its last
+    /// macroblock was decoded, until the next picture starts.
+    completed: Option<PicIdent>,
     /// The last picture was a first field: the next one may complete its frame.
     first_field: Option<FirstField>,
     /// Fields that stayed without their second field since the last complete pair.
@@ -160,6 +201,7 @@ impl H264Decoder {
             poison: false,
             pics: Vec::new(),
             cur: None,
+            completed: None,
             first_field: None,
             missing_fields: 0,
             short_refs: Vec::new(),
@@ -666,19 +708,18 @@ impl H264Decoder {
 
         // Does this slice start a new picture?
         let new_picture = match &self.cur {
-            None => true,
-            Some(c) => {
-                h.first_mb == 0
-                    || c.structure != h.structure
-                    || c.frame_num != h.frame_num
-                    || c.pps_id != h.pps_id
-                    || c.idr != h.idr
-                    || (c.nal_ref_idc == 0) != (ref_idc == 0)
-                    || (sps.poc_type == 0 && c.poc_lsb != h.poc_lsb)
-                    || (h.idr && c.idr_pic_id != h.idr_pic_id)
+            None => {
+                if self.completed.is_some_and(|c| !c.differs(&h, ref_idc, &sps)) {
+                    // Only damaged streams have more slices of a picture all of whose
+                    // macroblocks have been decoded: they do not start a picture.
+                    return Err(Error::invalid("H.264: slice of a picture that is already complete"));
+                }
+                true
             }
+            Some(c) => PicIdent::of(c).differs(&h, ref_idc, &sps),
         };
         if new_picture {
+            self.completed = None;
             self.finish_picture();
             self.activate_sps(&sps)?;
             self.start_picture(&h, &sps, recovery && nal_type != 5)?;
@@ -727,6 +768,8 @@ impl H264Decoder {
                 let r = self.ctx.run_slice(&task);
                 self.rbsp = std::mem::take(&mut task.rbsp);
                 if self.ctx.picture_complete() {
+                    // Finished at once, so that the frame can go out with this packet.
+                    self.completed = self.cur.as_ref().map(PicIdent::of);
                     self.finish_picture();
                 }
                 r
@@ -820,8 +863,14 @@ impl H264Decoder {
                     self.pics[slot].poc = self.pics[s].poc;
                     self.pics[slot].field_poc = self.pics[s].field_poc;
                 }
-                // SAFETY: the new slot is not shared.
-                _ => unsafe { self.buf(slot).fill(128, 128) },
+                _ => {
+                    // SAFETY: the new slot is not shared.
+                    unsafe { self.buf(slot).fill(128, 128) };
+                    // As for `fallback_ref`: not what the slot held before.
+                    let p = &mut self.pics[slot];
+                    p.poc = i32::MIN / 2;
+                    p.field_poc = [p.poc; 2];
+                }
             }
             self.buf(slot).publish(DONE);
             self.sliding_window();
@@ -941,6 +990,8 @@ impl H264Decoder {
         let (mb_w, mb_h) = (p.mb_w, p.mb_h);
         let dsp = self.dsp;
         let poison = self.poison;
+        // The cropping of a frame is that of its first field, as in `emit`.
+        let crop = p.crop;
         let job = match self.pool() {
             Some(pool) => {
                 // The output planes are allocated here, on the thread that will also
@@ -952,7 +1003,7 @@ impl H264Decoder {
                 // the output frame.
                 let want = !discard && (!field || second_field);
                 let planes = if direct || want { Some(alloc_frame_planes(mb_w, mb_h)) } else { None };
-                let job = Arc::new(Job::new(buf, mb_w, mb_h, start, want, planes, sps.crop, dsp, poison));
+                let job = Arc::new(Job::new(buf, mb_w, mb_h, start, want, planes, crop, dsp, poison));
                 pool.submit(job.clone());
                 Some(job)
             }
@@ -1550,6 +1601,7 @@ impl Decoder for H264Decoder {
 
     fn reset(&mut self) {
         self.abandon_current();
+        self.completed = None;
         if let Some(pool) = &self.pool {
             pool.cancel_all();
         }

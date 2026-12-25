@@ -337,6 +337,9 @@ pub struct Ctx {
     pub deblock_row: usize,
     /// Number of macroblocks decoded in the current picture.
     pub decoded_mbs: usize,
+    /// Addresses below this one have been given contents if no slice decoded them
+    /// (see `fill_missing`).
+    pub fill_pos: usize,
     /// One past the highest macroblock address decoded in the current picture, in the
     /// unit of `first_mb_in_slice`.
     pub mb_high: usize,
@@ -542,6 +545,7 @@ impl Ctx {
             slices: Vec::new(),
             deblock_row: 0,
             decoded_mbs: 0,
+            fill_pos: 0,
             mb_high: 0,
             mb_addr: 0,
             pps: None,
@@ -740,6 +744,7 @@ impl Ctx {
         self.slice_num = 0;
         self.deblock_row = 0;
         self.decoded_mbs = 0;
+        self.fill_pos = 0;
         self.mb_high = 0;
     }
 
@@ -797,25 +802,39 @@ impl Ctx {
         if !self.open {
             return;
         }
-        self.finish_deblock();
-        if self.cur_buf.is_null() && self.decoded_mbs < self.pic_mbs {
-            self.fill_missing();
+        if self.decoded_mbs < self.pic_mbs {
+            let field = self.structure != PICT_FRAME;
+            self.set_mb_structure(field, self.structure == PICT_BOTTOM);
+            self.fill_missing(usize::MAX);
         }
+        self.finish_deblock();
         self.abandon_picture();
     }
 
-    /// Give the macroblocks that were not decoded defined contents. Used for pictures
-    /// decoded into fresh output planes.
+    /// Give the macroblocks before address `limit` (in the units of `first_mb_in_slice`)
+    /// that no slice has decoded defined contents: samples of value zero and intra
+    /// "motion". Without this they would keep what the picture buffer held before,
+    /// which depends on the order in which buffers are reused. Called before the next
+    /// slice is decoded and before the picture ends, that is before the rows concerned
+    /// are deblocked and published to other threads. The sample geometry must be
+    /// that of the picture (`set_mb_structure`), not of a field macroblock pair.
     #[cold]
-    fn fill_missing(&mut self) {
-        let field = self.structure != PICT_FRAME;
-        self.set_mb_structure(field, self.structure == PICT_BOTTOM);
-        for y in 0..self.pic_rows {
-            for x in 0..self.mb_w {
-                if self.slice_table[self.xy_of(x, y)] != u32::MAX {
-                    continue;
-                }
-                // SAFETY: the macroblock lies inside the current picture.
+    pub fn fill_missing(&mut self, limit: usize) {
+        // A macroblock pair of a macroblock-adaptive frame is two rows of the tables.
+        let pair = self.mbaff as usize;
+        let units = self.pic_mbs >> pair;
+        for u in self.fill_pos..limit.min(units) {
+            let x = u % self.mb_w;
+            let rows = ((u / self.mb_w) << pair)..=((u / self.mb_w) << pair) + pair;
+            // The rows of a field macroblock pair belong to both of its macroblocks:
+            // a pair is kept whole or not at all.
+            if rows.clone().all(|y| self.slice_table[self.xy_of(x, y)] != u32::MAX) {
+                continue;
+            }
+            for y in rows {
+                let xy = self.xy_of(x, y);
+                self.slice_table[xy] = u32::MAX;
+                // SAFETY: the macroblock lies inside the current picture, `xy < mbs`.
                 unsafe {
                     for r in 0..16 {
                         let row = self.cur_planes[0].offset((y * 16 + r) as isize * self.ls + (x * 16) as isize);
@@ -827,9 +846,16 @@ impl Ctx {
                             std::ptr::write_bytes(row, 0, 8);
                         }
                     }
+                    *self.cur_mb_type.add(xy) = MB_I16 | self.type_or;
+                    for list in 0..2 {
+                        *(self.mv_ptr(list, xy) as *mut [Mv; 16]) = [Mv::ZERO; 16];
+                        *(self.ref_idx_ptr(list, xy) as *mut [i8; 4]) = [-1; 4];
+                        *(self.ref_id_ptr(list, xy) as *mut [i32; 4]) = [-1; 4];
+                    }
                 }
             }
         }
+        self.fill_pos = self.fill_pos.max(limit.min(units));
     }
 
     /// Stop working on the current picture as it is.

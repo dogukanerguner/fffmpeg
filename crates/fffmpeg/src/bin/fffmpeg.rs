@@ -177,7 +177,41 @@ fn list(cl: &CommandLine) -> Option<String> {
     None
 }
 
+/// Keep large blocks in the allocator instead of handing them back to the system.
+///
+/// Decoded frames are megabytes each, are allocated by the decoder thread and freed by
+/// the thread that consumes them. With glibc's defaults the free end of the heap is
+/// returned to the kernel whenever it grows past a few frames, and the next frame takes
+/// page faults for memory the process had a moment ago (measured on a 1080p decode:
+/// several percent of the run in page faults and unmapping, in some runs and not in
+/// others). Both thresholds are fixed here, which also stops glibc from adapting them:
+/// blocks up to 32 MiB come from the heap, and the heap is only trimmed when 256 MiB at
+/// its end are free. Settings given in the environment (`MALLOC_..._`) are left alone.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+fn tune_allocator() {
+    use std::ffi::c_int;
+    // From glibc's <malloc.h>.
+    const M_TRIM_THRESHOLD: c_int = -1;
+    const M_MMAP_THRESHOLD: c_int = -3;
+    extern "C" {
+        fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+    if ["MALLOC_TRIM_THRESHOLD_", "MALLOC_MMAP_THRESHOLD_"].iter().any(|v| std::env::var_os(v).is_some()) {
+        return;
+    }
+    // SAFETY: `mallopt` only stores the two limits; it is called before any other
+    // thread exists, and a value it does not accept is ignored (it returns 0).
+    unsafe {
+        mallopt(M_MMAP_THRESHOLD, 32 << 20);
+        mallopt(M_TRIM_THRESHOLD, 256 << 20);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
+fn tune_allocator() {}
+
 fn main() -> ExitCode {
+    tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cl = match CommandLine::parse(&args) {
         Ok(c) => c,

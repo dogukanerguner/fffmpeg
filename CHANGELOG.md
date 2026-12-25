@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Channel mixing (`-ac`, `aformat=channel_layouts`, `aresample=ac=…`, `pan`) now reproduces
+  libswresample's rematrix stage, and `-ac` + `-ar` + the conversion to the encoder's format are one
+  converter. A 1019-case matrix is bit-identical to ffmpeg 9.1 (1017 to ffmpeg 8.x) on Linux x86-64,
+  Linux AArch64 and macOS arm64, checked in CI. `aresample` gained `ac`, `clev`, `slev`,
+  `lfe_mix_level`. Downmix to float output is no longer normalised (as in ffmpeg). A copy-only
+  channel matrix keeps 32-bit integers exact (ffmpeg 9.1 behaviour; differs from 8.x).
+- Fixed: the output `-ss` / `-t` window is counted in samples; `-t` with `-ar` could come out one
+  sample short depending on frame boundaries.
+- H.264 decoder: damaged streams now decode identically on every run and thread count (macroblocks
+  no slice covered are filled, late slices of a finished picture are rejected, out-of-range
+  prediction weights are rejected, size changes from an in-band SPS are followed as ffmpeg does).
+- Linux (glibc): the command sets malloc trim / mmap thresholds at start, which removes most of the
+  page-fault cost of multi-megabyte frames crossing threads (131k–180k → 19k–24k faults per run on
+  the benchmark clip). Skipped when `MALLOC_TRIM_THRESHOLD_` or `MALLOC_MMAP_THRESHOLD_` is set.
+
 ## 0.1.0 — 2026-12-25
 
 First public version.

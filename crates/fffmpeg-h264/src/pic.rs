@@ -376,7 +376,8 @@ impl PicBuf {
     }
 
     /// Stand in for a field that was never decoded: copy the rows of field `present`
-    /// over the rows of the other field and write that field's border.
+    /// (samples and motion) over the rows of the other field and write that field's
+    /// border.
     ///
     /// # Safety
     /// Field `present` must be final and no thread may be writing the picture.
@@ -395,6 +396,23 @@ impl PicBuf {
                     std::ptr::copy_nonoverlapping(src, base.add((y + (present ^ 1)) * stride), w);
                 }
                 self.extend_plane(p, present == 0);
+            }
+        }
+        // The motion of the field goes with its samples: a picture that takes this
+        // one as its colocated picture must not find what the buffer held before.
+        // Macroblock row `r` of a field is row `2 * r + parity` of the tables.
+        let (w, mbs) = (self.mb_w, self.mb_w * self.mb_h);
+        // SAFETY: both rows of each pair are inside the tables; see the contract.
+        unsafe {
+            for r in (0..self.mb_h & !1).step_by(2) {
+                let (src, dst) = ((r + present) * w, (r + (present ^ 1)) * w);
+                std::ptr::copy_nonoverlapping(self.mb_type.ptr.add(src), self.mb_type.ptr.add(dst), w);
+                for list in 0..2 {
+                    let (src, dst) = (list * mbs + src, list * mbs + dst);
+                    std::ptr::copy_nonoverlapping(self.mv.ptr.add(src * 16), self.mv.ptr.add(dst * 16), w * 16);
+                    std::ptr::copy_nonoverlapping(self.ref_idx.ptr.add(src * 4), self.ref_idx.ptr.add(dst * 4), w * 4);
+                    std::ptr::copy_nonoverlapping(self.ref_id.ptr.add(src * 4), self.ref_id.ptr.add(dst * 4), w * 4);
+                }
             }
         }
     }
