@@ -84,7 +84,7 @@ impl Ctx {
     ///
     /// `IL`: the picture is a field or a macroblock-adaptive frame.
     pub fn decode_mb<const CABAC: bool, const IL: bool>(&mut self) -> R<()> {
-        self.prefetch_dst();
+        self.prefetch_ahead();
         let st = self.slice_type;
         let t = if CABAC {
             match st {
@@ -595,7 +595,7 @@ impl Ctx {
 
     /// Decode a skipped macroblock (P_Skip or B_Skip). `find_neighbours` must have run.
     pub fn decode_skip<const IL: bool>(&mut self) {
-        self.prefetch_dst();
+        self.prefetch_ahead();
         let xy = self.mb_xy;
         let aff = IL && self.mbaff;
         self.cbp = 0;

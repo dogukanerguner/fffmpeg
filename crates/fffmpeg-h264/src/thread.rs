@@ -11,7 +11,7 @@
 //! The two fields of a frame are two pictures with a job each, decoding into the same
 //! storage; the second field may predict from the first one like from any other
 //! picture.
-use crate::ctx::{finish_frame_planes, Ctx, PicStart, RowOutput, PICT_FRAME};
+use crate::ctx::{copy_planes, finish_frame_planes, Ctx, PicStart, PICT_FRAME};
 use crate::dsp::Dsp;
 use crate::pic::{PicBuf, DONE};
 use crate::slice::SliceTask;
@@ -195,15 +195,7 @@ fn decode_picture(ctx: &mut Ctx, shared: &Shared, job: &Job, pic: Option<&PicBuf
     ctx.poison = job.poison;
     let mut planes = lock(&job.planes).take();
     match (pic, &mut planes) {
-        (Some(pic), planes) => {
-            ctx.begin_picture(pic, &job.start);
-            // The rows of a field are not consecutive rows of the frame: a frame of
-            // two fields is copied at the end.
-            if job.want_frame && job.start.structure == PICT_FRAME && !cfg!(h264_no_row_copy) {
-                let out = RowOutput::new(pic, job.crop, planes.get_or_insert_default());
-                ctx.set_row_output(out, job.crop);
-            }
-        }
+        (Some(pic), _) => ctx.begin_picture(pic, &job.start),
         (None, Some(planes)) => ctx.begin_frame(planes, job.mb_w, job.mb_h, &job.start),
         (None, None) => return None,
     }
@@ -233,14 +225,7 @@ fn decode_picture(ctx: &mut Ctx, shared: &Shared, job: &Job, pic: Option<&PicBuf
                     // The other field was started before this one; its job always ends.
                     pic.wait_field(2 - job.start.structure as usize, DONE);
                 }
-                let out = if job.start.structure == PICT_FRAME && !cfg!(h264_no_row_copy) {
-                    ctx.row_out
-                } else {
-                    RowOutput::new(pic, job.crop, &mut planes)
-                };
-                // SAFETY: the picture is finished, and `planes` are those the output
-                // was made for above, untouched since.
-                unsafe { out.finish(pic, job.crop, &mut planes) }
+                copy_planes(pic, job.crop, &mut planes)
             }
             // SAFETY: `end_picture` has returned for the picture decoded into `planes`.
             None => unsafe { finish_frame_planes(&mut planes, job.mb_h, job.crop) },

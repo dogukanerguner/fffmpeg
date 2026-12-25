@@ -36,10 +36,17 @@ fn prefetch_rows(p: *const u8, stride: isize, rows: isize) {
 
 impl Ctx {
     /// Prefetch the part of the current picture that the macroblocks four to seven
-    /// positions further on are written to. Macroblocks of one row share cache lines,
-    /// so one call in four (luma) or eight (chroma) is enough.
+    /// positions further on are written to (macroblocks of one row share cache lines,
+    /// so one call in four (luma) or eight (chroma) is enough), and in B slices the
+    /// motion of the colocated macroblock three positions further on.
     #[inline(always)]
-    pub(crate) fn prefetch_dst(&self) {
+    pub(crate) fn prefetch_ahead(&self) {
+        if self.slice_type == SLICE_B {
+            // Direct prediction reads the vectors of the colocated macroblock (one
+            // cache line per macroblock; those of list 0 in nearly all cases).
+            let col = self.refs[0][1][0].mv;
+            prefetch(col.wrapping_add((self.mb_xy + 3) * 16) as *const u8);
+        }
         if self.mb_x & 3 == 0 {
             prefetch_rows(self.luma_ptr().wrapping_add(64), self.ls, 16);
             if self.mb_x & 7 == 0 {
@@ -75,18 +82,22 @@ impl Ctx {
             let luma = planes[0].wrapping_offset((y - 2) * self.ls + x - 2);
             let chroma = (y >> 1) * self.cs + (x >> 1);
             let (cb, cr) = (planes[1].wrapping_offset(chroma), planes[2].wrapping_offset(chroma));
-            for k in 0..2 {
+            // Luma: the line of the block and the two after it, which the block
+            // reaches four to eight macroblocks later; a chroma line lasts twice as long.
+            for k in 0..if cfg!(h264_prefetch_near) { 2 } else { 3 } {
                 // Neighbouring macroblocks mostly ask for the same lines again.
                 let line = (luma as usize >> 6) + k;
                 let seen = &mut self.prefetched[list][0];
                 if !seen.contains(&line) {
-                    *seen = [seen[1], line];
+                    *seen = [seen[1], seen[2], line];
                     prefetch_rows(luma.wrapping_add(64 * k), self.ls, 21);
                 }
+            }
+            for k in 0..2 {
                 let line = (cb as usize >> 6) + k;
                 let seen = &mut self.prefetched[list][1];
                 if !seen.contains(&line) {
-                    *seen = [seen[1], line];
+                    *seen = [seen[1], seen[2], line];
                     prefetch_rows(cb.wrapping_add(64 * k), self.cs, 9);
                     prefetch_rows(cr.wrapping_add(64 * k), self.cs, 9);
                 }

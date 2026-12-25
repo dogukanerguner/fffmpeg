@@ -7,19 +7,32 @@ fn median(a: i16, b: i16, c: i16) -> i16 {
     a.max(b).min(a.min(b).max(c))
 }
 
+/// One entry of a motion cache, loaded with exactly its own width. The entries are
+/// stored one at a time; where the compiler combines the loads of neighbouring
+/// entries into a wider one, that load cannot take its value from the pending stores
+/// and waits until they have been written to the cache.
+#[inline(always)]
+fn at<T: Copy>(cache: &[T; 40], idx: usize) -> T {
+    if cfg!(h264_plain_cache_loads) {
+        return cache[idx];
+    }
+    // SAFETY: a plain read through a valid reference.
+    unsafe { std::ptr::read_volatile(&cache[idx]) }
+}
+
 impl Ctx {
     /// The neighbour "C" (top-right, or top-left when that is not available) of the
     /// partition at cache index `idx` that is `w` blocks wide.
     #[inline(always)]
     fn diagonal<const IL: bool>(&self, list: usize, idx: usize, w: usize) -> (i8, Mv) {
         let rc = &self.ref_cache[list];
-        let c = rc[idx - 8 + w];
+        let c = at(rc, idx - 8 + w);
         if c != REF_UNAVAILABLE {
-            (c, self.mv_cache[list][idx - 8 + w])
+            (c, at(&self.mv_cache[list], idx - 8 + w))
         } else if IL && self.left_mix != 0 && idx >= 20 && idx & 7 == 4 && rc[11] != REF_UNAVAILABLE {
             self.diagonal_left_aff(list, idx)
         } else {
-            (rc[idx - 9], self.mv_cache[list][idx - 9])
+            (at(rc, idx - 9), at(&self.mv_cache[list], idx - 9))
         }
     }
 
@@ -56,8 +69,8 @@ impl Ctx {
     pub fn pred_mv<const IL: bool>(&self, list: usize, idx: usize, w: usize, r: i8) -> Mv {
         let rc = &self.ref_cache[list];
         let mc = &self.mv_cache[list];
-        let (ra, a) = (rc[idx - 1], mc[idx - 1]);
-        let (rb, b) = (rc[idx - 8], mc[idx - 8]);
+        let (ra, a) = (at(rc, idx - 1), at(mc, idx - 1));
+        let (rb, b) = (at(rc, idx - 8), at(mc, idx - 8));
         let (rcc, c) = self.diagonal::<IL>(list, idx, w);
         let matches = (ra == r) as u32 + (rb == r) as u32 + (rcc == r) as u32;
         if matches == 1 {
@@ -137,7 +150,7 @@ impl Ctx {
             let rc = &self.ref_cache[list];
             let (rcc, _) = self.diagonal::<IL>(list, 12, 4);
             // The smallest non-negative index; as unsigned bytes negative values are the largest.
-            let r = (rc[11] as u8).min(rc[4] as u8).min(rcc as u8) as i8;
+            let r = (at(rc, 11) as u8).min(at(rc, 4) as u8).min(rcc as u8) as i8;
             refs[list] = r;
             if r >= 0 {
                 mvs[list] = self.pred_mv::<IL>(list, 12, 4, r);

@@ -12,11 +12,6 @@ use crate::cabac_tables::{CABAC_INIT, RANGE_LPS};
 /// Number of context variables used by frame-coded 4:2:0 streams (ctxIdx 0..=459).
 pub const NUM_CTX: usize = 460;
 
-/// The context of `last_significant_coeff_flag` for a scan position of a 4x4 block
-/// lies this many contexts after that of `significant_coeff_flag` (frame and field
-/// macroblocks, every block category).
-pub const LAST_AFTER_SIG: usize = 61;
-
 const fn build_trans() -> [u8; 256] {
     const LPS_NEXT: [u8; 64] = [
         0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23,
@@ -78,20 +73,15 @@ static EXPANDED: [State; 128] = {
     t
 };
 
-/// Aligned so that bit 4 of the address of an entry of [`NEXT`] is the low bit of
-/// its state number (`valMPS`).
-#[repr(align(64))]
-struct Aligned<T>(T);
-
 /// Per state number: the context variable after an MPS and after an LPS.
-static NEXT: Aligned<[[State; 2]; 128]> = {
+static NEXT: [[State; 2]; 128] = {
     let mut t = [[0; 2]; 128];
     let mut s = 0;
     while s < 128 {
         t[s] = [expand(TRANS[s] as usize), expand(TRANS[128 + s] as usize)];
         s += 1;
     }
-    Aligned(t)
+    t
 };
 
 #[derive(Clone, Copy)]
@@ -157,7 +147,7 @@ impl Cabac {
     pub fn decode_reg(&mut self, state: &mut State) -> u32 {
         let e = *state;
         // The state number is 7 bits wide: the index is inside the table.
-        let (lps, shift) = self.decide(state, &NEXT.0[(e >> 48) as usize & 127]);
+        let (lps, shift) = self.decide(state, &NEXT[(e >> 48) as usize & 127]);
         self.avail -= shift as i32;
         self.refill();
         ((e >> 48) as u32 & 1) ^ lps
@@ -260,201 +250,6 @@ impl Cabac {
         self.value = v;
         *state = e;
         (lps as u32, shift as u32)
-    }
-
-    /// The significance map of a block whose contexts follow the scan position
-    /// (everything but 8x8 blocks): `sig` points at the context of
-    /// `significant_coeff_flag` for position 0, with that of
-    /// `last_significant_coeff_flag` [`LAST_AFTER_SIG`] states further on, and
-    /// `last_pos` is the last scan position. Writes the positions of the significant
-    /// coefficients to `index` in increasing order and returns their number.
-    ///
-    /// One bin per iteration, with no branch on its value: after the bin at position
-    /// `p` the next one is the last flag of `p` (after a 1 significance bin) or the
-    /// significance bin of `p + 1`. What limits the speed is how soon the state of
-    /// that next bin is known, so both candidates are loaded one bin ahead and, since
-    /// the more probable symbol is known beforehand, arranged as "state after an
-    /// MPS" and "state after an LPS": the comparison of the decision then selects the
-    /// next state directly. Written in assembly because the loop needs every general
-    /// register: compiled from Rust, range, bit count and the states went through
-    /// the stack for each bin.
-    ///
-    /// # Safety
-    /// `sig` must point into an array of states with `last_pos + 2` states readable
-    /// from `sig` and from `sig + LAST_AFTER_SIG` (the two beyond the contexts of the
-    /// block are loaded and not used), `index` must be valid for `last_pos + 1`
-    /// bytes, and `last_pos` must be at least 1.
-    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable), not(h264_sig_rust)))]
-    #[inline(always)]
-    pub unsafe fn significance_map(&mut self, sig: *mut State, last_pos: usize, index: *mut u8) -> usize {
-        use std::mem::offset_of;
-        let (mut v, mut r, mut avail) = (self.value, self.range, self.avail as u32 as u64);
-        let n: usize;
-        // SAFETY: memory is read and written only through the pointers of the
-        // contract, `self` (position of the next refill) and the table of successor
-        // states; `rbx` and `rbp`, which cannot be operands, are saved on the stack
-        // and restored, as is the stack pointer. Registers:
-        //   r9 value, r10 range, r12 bit count, r11 state of the bin, r13 context of
-        //   the significance bin of the position, r14 1 for a last flag,
-        //   r15 state of the significance bin of the next position,
-        //   rsi state of the last flag of the position, rdx next state after an LPS,
-        //   r8 next entry of `index`; rax, rbx, rbp, rdi, rcx scratch.
-        // Stack: [rsp] successor table, [rsp + 8] context of the last position,
-        // [rsp + 16] `index`, [rsp + 24] `self`, [rsp + 32] `sig`.
-        unsafe {
-            std::arch::asm!(
-                "push rbx",
-                "push rbp",
-                "push r13",
-                "push rdi",
-                "push r8",
-                "push rcx",
-                "push rax",
-                "mov r11, qword ptr [r13]",
-                "mov r15, qword ptr [r13 + 8]",
-                "mov rsi, qword ptr [r13 + {LAST}]",
-                "xor r14d, r14d",
-                "2:",
-                // rangeTabLPS for the quarter of the range (its bits 6 and 7).
-                "mov rcx, r10",
-                "shr rcx, 58",
-                "and ecx, 0x18",
-                "mov rax, r11",
-                "shr rax, cl",
-                "movzx eax, al",
-                "shl rax, 55",
-                // Its renormalisation shift.
-                "shr ecx, 1",
-                "or ecx, 0x20",
-                "mov rbx, r11",
-                "shr rbx, cl",
-                "and ebx, 7",
-                // The successor states; bit 4 of their address is valMPS.
-                "mov rdi, r11",
-                "shr rdi, 48",
-                "shl rdi, 4",
-                "add rdi, qword ptr [rsp]",
-                // The state of the next bin, after an MPS (r11) and after an LPS
-                // (rdx): the last flag follows a 1 significance bin, which is the MPS
-                // when valMPS is 1; everything else is followed by the significance
-                // bin of the next position.
-                "mov ebp, edi",
-                "shr ebp, 4",
-                "and ebp, 1",
-                "lea ebp, [rbp + r14 * 2]",
-                "mov r11, r15",
-                "mov rdx, r15",
-                "cmp ebp, 1",
-                "cmove r11, rsi",
-                "test ebp, ebp",
-                "cmovz rdx, rsi",
-                // MPS range; one shift when it fell below 256 (top bit clear).
-                "mov rbp, r10",
-                "sub rbp, rax",
-                "mov ecx, ebx",
-                "shl rax, cl",
-                "lea r10, [rbp + rbp]",
-                "xor ecx, ecx",
-                "test rbp, rbp",
-                "cmovs r10, rbp",
-                "setns cl",
-                // LPS when the value is not below the MPS range.
-                "sub r9, rbp",
-                "cmovae r10, rax",
-                "cmovae r11, rdx",
-                "cmovae ecx, ebx",
-                "lea rax, [r9 + rbp]",
-                "cmovb r9, rax",
-                "setae bl",
-                "shl r9, cl",
-                // The new state of the context of this bin.
-                "mov rax, qword ptr [rdi + rbx * 8]",
-                "lea rbp, [r13 + {LAST}]",
-                "test r14d, r14d",
-                "cmovz rbp, r13",
-                "mov qword ptr [rbp], rax",
-                // The bin: valMPS, inverted after an LPS.
-                "shr edi, 4",
-                "and edi, 1",
-                "xor ebx, edi",
-                "sub r12d, ecx",
-                "cmp r12d, 24",
-                "jl 5f",
-                "3:",
-                // A 1 last flag ends the map.
-                "test ebx, r14d",
-                "jnz 7f",
-                // Otherwise a 1 is a significance bin: record the position and stay
-                // for its last flag. After a 0 go on to the next position: the states
-                // loaded ahead are now those of the position after it.
-                "mov rax, r13",
-                "sub rax, qword ptr [rsp + 32]",
-                "shr eax, 3",
-                "mov byte ptr [r8], al",
-                "add r8, rbx",
-                "test ebx, ebx",
-                "cmovz r15, qword ptr [r13 + 16]",
-                "cmovz rsi, qword ptr [r13 + {LAST} + 8]",
-                "mov r14d, ebx",
-                "xor ebx, 1",
-                "lea r13, [r13 + rbx * 8]",
-                "cmp r13, qword ptr [rsp + 8]",
-                "jne 2b",
-                // The last position is significant without a flag.
-                "mov rax, r13",
-                "sub rax, qword ptr [rsp + 32]",
-                "shr eax, 3",
-                "mov byte ptr [r8], al",
-                "inc r8",
-                "7:",
-                "mov rax, r8",
-                "sub rax, qword ptr [rsp + 16]",
-                "add rsp, 40",
-                "pop rbp",
-                "pop rbx",
-                "jmp 9f",
-                // Refill: 32 more bits below those still unread.
-                "5:",
-                "mov rax, qword ptr [rsp + 24]",
-                "mov rdi, qword ptr [rax + {POS}]",
-                "mov rbp, qword ptr [rax + {MAX_POS}]",
-                "cmp rdi, rbp",
-                "cmovb rbp, rdi",
-                "add rdi, 4",
-                "mov qword ptr [rax + {POS}], rdi",
-                "mov rdi, qword ptr [rax + {PTR}]",
-                "mov ebp, dword ptr [rdi + rbp]",
-                "bswap ebp",
-                "mov ecx, 23",
-                "sub ecx, r12d",
-                "shl rbp, cl",
-                "or r9, rbp",
-                "add r12d, 32",
-                "jmp 3b",
-                "9:",
-                LAST = const LAST_AFTER_SIG * 8,
-                POS = const offset_of!(Cabac, pos),
-                MAX_POS = const offset_of!(Cabac, max_pos),
-                PTR = const offset_of!(Cabac, ptr),
-                inout("r9") v,
-                inout("r10") r,
-                inout("r12") avail,
-                inout("rdi") self as *mut Cabac => _,
-                inout("r13") sig => _,
-                inout("rcx") sig.add(last_pos) => _,
-                inout("r8") index => _,
-                inout("rax") NEXT.0.as_ptr() => n,
-                out("r11") _,
-                out("r14") _,
-                out("r15") _,
-                out("rsi") _,
-                out("rdx") _,
-            );
-        }
-        self.value = v;
-        self.range = r;
-        self.avail = avail as i32;
-        n
     }
 
     /// As above, written out for AArch64. The time of a bin is the chain from one
