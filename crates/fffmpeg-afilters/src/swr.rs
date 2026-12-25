@@ -1375,10 +1375,7 @@ impl<T: SwrSample> SwrResampler<T> {
         }
         let mut out = vec![vec![T::default(); count]; ch];
         let kr = KernelRef::<T>(k);
-        // Channels in parallel once a call is worth the hand-over: about half a million
-        // multiplications, which a block of a few thousand samples of 5.1 reaches and a
-        // frame of a compressed stream does not.
-        let end = if ch > 1 && ch * count * k.taps >= 1 << 19 {
+        let end = if ch > 1 && count * k.taps >= 1 << 20 {
             let ends: Vec<Pos> =
                 out.par_iter_mut().zip(self.buf.par_iter()).map(|(o, b)| T::run(&kr, b, o, pos, blend)).collect();
             ends[0]
