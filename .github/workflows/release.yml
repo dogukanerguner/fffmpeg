@@ -57,6 +57,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
       dry_run: ${{ steps.plan.outputs.dry_run }}
+      locked: ${{ steps.plan.outputs.locked }}
     steps:
       - uses: actions/checkout@v4
       - id: plan
@@ -84,7 +85,21 @@ jobs:
               exit 1
             fi
           fi
+          # A release is built with --locked, from exactly the dependency versions in
+          # Cargo.lock (the Homebrew formula builds the tag the same way). A dry run of
+          # a tree whose Cargo.lock is stale still builds, with a warning.
+          locked=--locked
+          if ! cargo metadata --locked --format-version 1 > /dev/null; then
+            if [ "$dry_run" = true ]; then
+              echo "::warning::Cargo.lock is out of date (run cargo check and commit it): a release from this tree would fail. The dry run builds without --locked."
+              locked=
+            else
+              echo "::error::Cargo.lock is out of date: run cargo check and commit Cargo.lock before tagging"
+              exit 1
+            fi
+          fi
           {
+            echo "locked=$locked"
             echo "tag=$tag"
             echo "version=$version"
             echo "dry_run=$dry_run"
@@ -118,6 +133,8 @@ jobs:
       NAME: fffmpeg-${{ needs.plan.outputs.version }}-${{ matrix.target }}
       # Never link an SVT-AV1 that happens to be installed on the build machine.
       FFFMPEG_NO_SVTAV1: "1"
+      # "--locked", or empty in a dry run of a tree with a stale Cargo.lock (see plan).
+      CARGO_LOCKED: ${{ needs.plan.outputs.locked }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v4
@@ -148,15 +165,15 @@ jobs:
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: |
           nasm --version || true
-          # shellcheck disable=SC2086  # FEATURES is two words or empty
-          cargo build --release --locked -p fffmpeg --target "$TARGET" $FEATURES
+          # shellcheck disable=SC2086  # FEATURES and CARGO_LOCKED are options or empty
+          cargo build --release $CARGO_LOCKED -p fffmpeg --target "$TARGET" $FEATURES
 
       - name: Build (Linux, in a manylinux_2_28 container)
         if: runner.os == 'Linux'
         env:
           IMAGE: ${{ matrix.image }}
         run: |
-          docker run --rm -v "$PWD":/src -w /src -e CARGO_TERM_COLOR "$IMAGE" \
+          docker run --rm -v "$PWD":/src -w /src -e CARGO_TERM_COLOR -e CARGO_LOCKED "$IMAGE" \
             packaging/linux/build-in-container.sh "$TARGET"
           sudo chown -R "$(id -u):$(id -g)" target
 

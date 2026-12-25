@@ -50,4 +50,7 @@ export FFFMPEG_NO_SVTAV1=1
 export CXXSTDLIB=""
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-l:libstdc++.a"
 
-cargo build --release --locked -p fffmpeg --target "$TARGET" "${FEATURES[@]}"
+# CARGO_LOCKED: "--locked" for a release; the workflow empties it for a dry run of a
+# tree whose Cargo.lock is stale.
+# shellcheck disable=SC2086
+cargo build --release ${CARGO_LOCKED---locked} -p fffmpeg --target "$TARGET" "${FEATURES[@]}"
