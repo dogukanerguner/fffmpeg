@@ -38,6 +38,7 @@ class Fffmpeg < Formula
   test do
     assert_match version.to_s, shell_output("#{bin}/fffmpeg -version")
     system bin/"fffmpeg", "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=1", "tone.flac"
-    assert_match "flac", shell_output("#{bin}/fffprobe -v error -show_entries stream=codec_name -of csv=p=0 tone.flac")
+    probe = "#{bin}/fffprobe -v error -show_entries stream=codec_name -of csv=p=0 tone.flac"
+    assert_match "flac", shell_output(probe)
   end
 end
