@@ -499,12 +499,11 @@ jobs:
         run: |
           # A PATH that holds the system tools but no curl.
           mkdir "$RUNNER_TEMP/nocurl"
-          for dir in /usr/bin /bin; do
-            for tool in "$dir"/*; do
-              name=$(basename "$tool")
-              [ "$name" = curl ] || ln -sf "$tool" "$RUNNER_TEMP/nocurl/$name"
-            done
+          for tool in /usr/bin/*; do
+            name=$(basename "$tool")
+            if [ "$name" != curl ] && [ ! -d "$tool" ]; then ln -s "$tool" "$RUNNER_TEMP/nocurl/$name"; fi
           done
+          if PATH="$RUNNER_TEMP/nocurl" command -v curl; then echo "::error::curl is still reachable"; exit 1; fi
           PATH="$RUNNER_TEMP/nocurl" FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/wget" sh install.sh
           "$RUNNER_TEMP/wget/fffmpeg" -version
 
