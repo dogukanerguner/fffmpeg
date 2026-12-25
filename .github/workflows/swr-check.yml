@@ -54,6 +54,19 @@ jobs:
           else
             sysctl -n machdep.cpu.brand_string || true
           fi
+      - name: How many samples a trimmed conversion has
+        run: |
+          ffmpeg -v error -f lavfi -i "sine=f=440:r=44100:d=4" -ac 2 -c:a pcm_s16le d.wav
+          n() { echo "$1: $(( $(wc -c) / 4 ))"; }
+          ffmpeg -v error -i d.wav -t 0.3 -ar 48000 -f s16le - | n "-t 0.3 -ar 48000"
+          ffmpeg -v error -cpuflags 0 -i d.wav -t 0.3 -ar 48000 -f s16le - | n "the same with -cpuflags 0"
+          ffmpeg -v error -threads 1 -filter_threads 1 -i d.wav -t 0.3 -ar 48000 -f s16le - | n "the same with one thread"
+          ffmpeg -v error -t 0.3 -i d.wav -ar 48000 -f s16le - | n "-t 0.3 on the input"
+          ffmpeg -v error -i d.wav -af atrim=end_sample=13230,aresample=48000 -f s16le - | n "atrim,aresample"
+          ffmpeg -v error -i d.wav -af aresample=48000,atrim=end_sample=14400 -f s16le - | n "aresample,atrim"
+          ffmpeg -v error -i d.wav -t 0.3 -c:a pcm_s16le -f s16le - | n "-t 0.3 alone"
+          for k in 1 2 3 4 5; do ffmpeg -v error -i d.wav -t 0.3 -ar 48000 -f s16le - | n "again"; done
+          ffmpeg -hide_banner -loglevel debug -i d.wav -t 0.3 -ar 48000 -f null - 2>&1 | grep -E "Parsed_|auto_|trim|aresample|ch:|query_formats|inserted" | head -30 || true
       - name: Library comparisons
         run: |
           cargo test --release -p fffmpeg-afilters --lib --no-fail-fast -- swr resample loudnorm > lib.log 2>&1 || true
