@@ -424,6 +424,13 @@ impl Ctx {
                         break;
                     }
                 }
+            } else if cfg!(all(target_arch = "x86_64", not(h264_cabac_portable), not(h264_sig_rust))) {
+                // The loop below, in assembly.
+                #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable), not(h264_sig_rust)))]
+                {
+                    n = cabac.significance_map(st.as_mut_ptr().add(sig), st.as_mut_ptr().add(last), last_pos, index);
+                    ended = true;
+                }
             } else {
                 // Whether a coefficient is significant is close to a coin toss, so the
                 // loop does not branch on it. After the bin at position `p` the next

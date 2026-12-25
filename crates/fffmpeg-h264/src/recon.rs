@@ -7,7 +7,93 @@ use crate::tables::{BLK_XY, SCAN8};
 /// 4x4 blocks (decoding order) below the first row whose top-right neighbour is already decoded.
 const TOPRIGHT_INNER: u16 = (1 << 2) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 14);
 
+/// Hint that the cache line holding `p` is about to be used. `p` need not point into
+/// an allocation: the hint reads nothing and cannot fault.
+#[inline(always)]
+fn prefetch(p: *const u8) {
+    #[cfg(all(target_arch = "x86_64", not(h264_no_prefetch)))]
+    // SAFETY: a prefetch has no architectural effect; SSE is part of x86-64.
+    #[allow(unused_unsafe)]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p as *const i8)
+    };
+    #[cfg(all(target_arch = "aarch64", not(h264_no_prefetch)))]
+    // SAFETY: a prefetch has no architectural effect.
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) p, options(nostack, preserves_flags, readonly))
+    };
+    #[cfg(any(h264_no_prefetch, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let _ = p;
+}
+
+/// Prefetch the cache line holding `p` in each of `rows` rows of a plane.
+#[inline(always)]
+fn prefetch_rows(p: *const u8, stride: isize, rows: isize) {
+    for r in 0..rows {
+        prefetch(p.wrapping_offset(r * stride));
+    }
+}
+
 impl Ctx {
+    /// Prefetch the part of the current picture that the macroblocks four to seven
+    /// positions further on are written to. Macroblocks of one row share cache lines,
+    /// so one call in four (luma) or eight (chroma) is enough.
+    #[inline(always)]
+    pub(crate) fn prefetch_dst(&self) {
+        if self.mb_x & 3 == 0 {
+            prefetch_rows(self.luma_ptr().wrapping_add(64), self.ls, 16);
+            if self.mb_x & 7 == 0 {
+                prefetch_rows(self.chroma_ptr(0).wrapping_add(64), self.cs, 8);
+                prefetch_rows(self.chroma_ptr(1).wrapping_add(64), self.cs, 8);
+            }
+        }
+    }
+
+    /// Prefetch the reference samples that predicting the current macroblock from
+    /// the motion at cache index `idx` reads, and the cache lines to their right:
+    /// with motion that changes little, that is what the next macroblocks read.
+    /// Called as soon as the motion is known, so that the samples arrive while the
+    /// residual is parsed. Only a hint: field macroblocks and positions outside the
+    /// picture are not treated specially.
+    #[inline(always)]
+    pub(crate) fn prefetch_ref<const IL: bool>(&mut self, idx: usize) {
+        if IL && self.mb_field {
+            return;
+        }
+        let rs = if IL { self.rs } else { 0 };
+        let (px, py) = ((self.mb_x * 16) as isize, (self.mb_y * 16) as isize);
+        let lists = if self.slice_type == SLICE_B { 2 } else { 1 };
+        for list in 0..lists {
+            let r = self.ref_cache[list][idx];
+            if r < 0 {
+                continue;
+            }
+            let planes = self.refs[rs][list][r as usize & 31].planes;
+            let mv = self.mv_cache[list][idx];
+            let (x, y) = (px + (mv.x as isize >> 2), py + (mv.y as isize >> 2));
+            // Rows and columns of the 6-tap filter included; chroma has half the size.
+            let luma = planes[0].wrapping_offset((y - 2) * self.ls + x - 2);
+            let chroma = (y >> 1) * self.cs + (x >> 1);
+            let (cb, cr) = (planes[1].wrapping_offset(chroma), planes[2].wrapping_offset(chroma));
+            for k in 0..2 {
+                // Neighbouring macroblocks mostly ask for the same lines again.
+                let line = (luma as usize >> 6) + k;
+                let seen = &mut self.prefetched[list][0];
+                if !seen.contains(&line) {
+                    *seen = [seen[1], line];
+                    prefetch_rows(luma.wrapping_add(64 * k), self.ls, 21);
+                }
+                let line = (cb as usize >> 6) + k;
+                let seen = &mut self.prefetched[list][1];
+                if !seen.contains(&line) {
+                    *seen = [seen[1], line];
+                    prefetch_rows(cb.wrapping_add(64 * k), self.cs, 9);
+                    prefetch_rows(cr.wrapping_add(64 * k), self.cs, 9);
+                }
+            }
+        }
+    }
+
     #[inline(always)]
     fn luma_ptr(&self) -> *mut u8 {
         // SAFETY: the current macroblock lies inside the picture.

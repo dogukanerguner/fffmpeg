@@ -3,9 +3,10 @@
 #
 #   scripts/h264_probe.sh OUT_DIR [RUNS]
 #
-# Writes OUT_DIR/report.md: decode time of the benchmark clip per SIMD tier and with the
-# portable CABAC decision, against ffmpeg; time per kernel per tier; and, when `perf`
-# works, a sampling profile (OUT_DIR/profile-*.txt, with the binary it refers to).
+# Writes OUT_DIR/report.md: decode time of the benchmark clip against ffmpeg, against the
+# decoder of the main branch and with single changes switched off; time per kernel per
+# SIMD tier; and, when `perf` works, a sampling profile (OUT_DIR/profile-*.txt, with the
+# binaries it refers to).
 set -u
 out=${1:-probe-out}
 runs=${2:-5}
@@ -14,7 +15,6 @@ out=$(cd "$out" && pwd)
 rep=$out/report.md
 clip=$out/h264.mp4
 export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
-base_flags=""
 
 {
     echo "## H.264 decoder probe"
@@ -30,13 +30,21 @@ base_flags=""
 ffmpeg -v error -y -f lavfi -i testsrc2=s=1920x1080:r=30:d=60 -f lavfi -i sine=f=440:d=60 -c:v libx264 -preset veryfast \
     -bf 2 -g 60 -pix_fmt yuv420p -c:a aac -b:a 128k "$clip" || exit 1
 
-build() { # build DIR RUSTFLAGS
-    RUSTFLAGS="$2" cargo build --release --target-dir "$1" -p fffmpeg-h264 --example decode_bench \
-        -p fffmpeg-h264dsp --example bench >"$out/build.log" 2>&1 || { tail -n 40 "$out/build.log"; exit 1; }
+build() { # build DIR RUSTFLAGS [SOURCE_DIR]
+    (cd "${3:-.}" && RUSTFLAGS="$2" cargo build --release --target-dir "$root/$1" -p fffmpeg-h264 --example decode_bench \
+        -p fffmpeg-h264dsp --example bench) >"$out/build.log" 2>&1 || { tail -n 40 "$out/build.log"; exit 1; }
 }
-build target/probe "$base_flags"
-build target/probe-portable "$base_flags --cfg h264_cabac_portable"
-RUSTFLAGS="$base_flags" cargo build --release --target-dir target/probe -p fffmpeg >"$out/build-cli.log" 2>&1 ||
+root=$(pwd)
+build target/probe ""
+build target/probe-nopf "--cfg h264_no_prefetch"
+build target/probe-sig "--cfg h264_sig_rust"
+# The decoder of the main branch, for comparison in the same run.
+main=""
+if git fetch -q --depth 1 origin main 2>/dev/null && git worktree add -q -f target/main-src FETCH_HEAD 2>/dev/null; then
+    build target/probe-main "" target/main-src
+    main=target/probe-main/release/examples/decode_bench
+fi
+cargo build --release --target-dir target/probe -p fffmpeg >"$out/build-cli.log" 2>&1 ||
     { tail -n 40 "$out/build-cli.log"; exit 1; }
 bin=target/probe/release/examples/decode_bench
 cli=target/probe/release/fffmpeg
@@ -68,14 +76,17 @@ PY
     echo "| configuration | wall s | CPU s |"
     echo "|---|---|---|"
 } >>"$rep"
-# Interleaved twice, so that a drifting machine shows.
-for pass in 1 2; do
+# Interleaved several times, so that a drifting machine shows.
+for pass in 1 2 3; do
     best_of "ffmpeg ($pass)" ffmpeg -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
-    for tier in avx2 ssse3 sse2 scalar; do
-        FFFMPEG_SIMD=$tier best_of "native, $tier ($pass)" "$bin" "$clip" --stream
-    done
-    best_of "native, avx2, portable CABAC ($pass)" target/probe-portable/release/examples/decode_bench "$clip" --stream
+    [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream
+    best_of "native ($pass)" "$bin" "$clip" --stream
+    best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream
+    best_of "native, significance loop in Rust ($pass)" target/probe-sig/release/examples/decode_bench "$clip" --stream
     best_of "fffmpeg command, -threads 1 ($pass)" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
+done
+for tier in ssse3 sse2 scalar; do
+    FFFMPEG_SIMD=$tier best_of "native, $tier" "$bin" "$clip" --stream
 done
 {
     echo
@@ -84,9 +95,13 @@ done
     echo "| configuration | wall s | CPU s |"
     echo "|---|---|---|"
 } >>"$rep"
-best_of "ffmpeg" ffmpeg -v error -hwaccel none -i "$clip" -an -f null -
-best_of "native" "$bin" "$clip" --stream --threads 0
-best_of "fffmpeg command" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
+for pass in 1 2; do
+    best_of "ffmpeg ($pass)" ffmpeg -v error -hwaccel none -i "$clip" -an -f null -
+    [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream --threads 0
+    best_of "native ($pass)" "$bin" "$clip" --stream --threads 0
+    best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream --threads 0
+    best_of "fffmpeg command ($pass)" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
+done
 
 for tier in avx2 ssse3 sse2; do
     FFFMPEG_SIMD=$tier target/probe/release/examples/bench >"$out/kernels-$tier.txt" 2>&1 || true
@@ -142,7 +157,6 @@ if [ -n "$perf" ]; then
     sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null 2>&1 || true
     profile decoder "decoder, one thread" "$bin" "$clip" --stream
     profile cli "fffmpeg command, -threads 1" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
-    profile cli-all "fffmpeg command, all cores" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
 else
     echo >>"$rep"
     echo "perf is not installed: no profile." >>"$rep"
