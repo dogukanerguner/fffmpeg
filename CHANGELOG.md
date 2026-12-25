@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 — 2026-12-25
 
 - Channel mixing (`-ac`, `aformat=channel_layouts`, `aresample=ac=…`, `pan`) now reproduces
   libswresample's rematrix stage, and `-ac` + `-ar` + the conversion to the encoder's format are one

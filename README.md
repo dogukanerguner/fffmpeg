@@ -310,25 +310,31 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| AMD EPYC 7763, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 28 | 4 | 0 | 1.89× |
-| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.24× |
+| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 31 | 1 | 0 | 2.18× |
+| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.46× |
 
-**The closest jobs on x86-64** (commit `1b74636`, shared runner, best of 5 runs; GitHub assigns
+**The closest jobs on x86-64** (commit `6431c19`, shared runner, best of 7 runs; GitHub assigns
 the CPU model per run, so compare ratios, not seconds, between runs):
 
 | Job | ffmpeg | FFFmpeg | Speed-up |
 |---|---|---|---|
-| WAV 44.1k → 48k resample (0.1 s job) | 0.106 s | 0.116 s | 0.91× |
-| 720p → GIF (0.1 s job) | 0.103 s | 0.103 s | 1.00× |
-| H.264 1080p software decode, one thread | 6.90 s | 6.63 s | 1.04× |
-| H.264 1080p software decode, all cores | 3.11 s | 2.91 s | 1.07× |
-| `gblur sigma=3`, 1080p | 1.37 s | 1.16 s | 1.18× |
+| 720p → GIF (0.1 s job) | 0.066 s | 0.062 s | 1.06× |
+| H.264 1080p software decode, one thread | 4.33 s | 3.69 s | 1.17× |
+| H.264 1080p software decode, all cores | 2.03 s | 1.71 s | 1.18× |
+| `gblur sigma=3`, 1080p | 0.71 s | 0.50 s | 1.41× |
 
 No job is 10 % or more behind ffmpeg in this run, but **on x86-64 the H.264 software decoder is
-a tie with ffmpeg's, not a win** (1.04–1.09× over three runs on different Xeon / EPYC models),
-where on AArch64 it is 1.35–1.58×. It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2
-kernels and reference prefetching; what remains is CABAC parsing, about 31 % of the time and
-bound by dependency chains. `gblur` went from 0.60× to 1.2–1.3× with its x86 kernels.
+close to ffmpeg's and its margin depends on the CPU model**: 1.02× on a Xeon 8370C, 1.04–1.10× on
+an EPYC 7763 and two other Xeons, 1.17–1.18× on this EPYC 9V45, where on AArch64 it is 1.35–1.65×.
+It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels and reference prefetching;
+what remains is CABAC parsing, about 31 % of the time and bound by dependency chains. `gblur` went
+from 0.60× to 1.2–1.5× with its x86 kernels.
+
+**Known to be behind ffmpeg on x86-64** (not in the job list; measured on an EPYC 9V74 runner,
+ffmpeg 8.0.1): upsampling and double-precision resampling of multichannel float audio — float
+5.1 → 96 kHz 0.75×, double 5.1 → stereo 44.1 kHz 0.73×, float 7.1 → stereo 44.1 kHz 0.87×, float
+stereo 44.1 → 96 kHz 0.94×. Downsampling and 16-bit paths are ahead (5.1 AC-3 → stereo 16 kHz is
+1.68× in the table run).
 The other x86 kernels (JPEG DCT + quantiser, PNG
 Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`, the pixel format converter
 and the audio resampler; SSE2 / SSSE3 / AVX2 picked at run time, see [Building](#building))

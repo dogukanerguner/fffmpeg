@@ -405,7 +405,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fffmpeg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossbeam-channel",
  "ctrlc",
@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-aac"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-audio",
  "fffmpeg-core",
@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-ac3"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-audio",
  "fffmpeg-core",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-afilters"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-codecs-audio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-audio",
  "fffmpeg-core",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-codecs-video"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "filmcraft-vp9",
@@ -505,21 +505,21 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "fffmpeg-formats"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-h264"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "fffmpeg-formats",
@@ -529,14 +529,14 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-h264dsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-image"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "miniz_oxide",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-jpeg"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-matroska"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "miniz_oxide",
@@ -562,21 +562,21 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-mp4"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-mpegts"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes",
  "fffmpeg-core",
@@ -587,21 +587,21 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-pcm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-raw"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-svtav1"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-codecs-video",
  "fffmpeg-core",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-vfilters"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-vfx"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
  "fontdue",
@@ -627,14 +627,14 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-videotoolbox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-x264"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
 ]
