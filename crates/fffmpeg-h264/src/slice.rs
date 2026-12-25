@@ -200,13 +200,22 @@ pub fn parse_slice_header(
                     w.luma = [1 << h.luma_log2_denom, 0];
                     w.chroma = [[1 << h.chroma_log2_denom, 0]; 2];
                     w.luma_flag = br.read1() != 0;
+                    // Weights and offsets are 8-bit values (the kernels rely on it);
+                    // ffmpeg rejects the slice otherwise, too.
+                    let pair = |br: &mut BitReader| -> Result<[i16; 2]> {
+                        let v = [br.se(), br.se()];
+                        if v.iter().any(|v| !(-128..=127).contains(v)) {
+                            return Err(bad("prediction weight out of range"));
+                        }
+                        Ok([v[0] as i16, v[1] as i16])
+                    };
                     if w.luma_flag {
-                        w.luma = [br.se() as i16, br.se() as i16];
+                        w.luma = pair(br)?;
                     }
                     w.chroma_flag = br.read1() != 0;
                     if w.chroma_flag {
                         for c in 0..2 {
-                            w.chroma[c] = [br.se() as i16, br.se() as i16];
+                            w.chroma[c] = pair(br)?;
                         }
                     }
                     // Identity weights are the same as no weighting.
