@@ -287,7 +287,7 @@ Geometric mean speed-up: audio 2.58×, container 1.51×, video 1.47×, overall 1
 
 | Where FFFmpeg is ahead | ffmpeg | fffmpeg | |
 |---|---:|---:|---:|
-| `loudnorm`, 5 min stereo ¹ | 7.02 s | 0.75 s | 9.4× |
+| `loudnorm`, 5 min stereo ¹ | 7.19 s | 1.22 s | 5.9× |
 | WAV → AAC 128k (native encoder vs ffmpeg's native `aac`) | 2.04 s | 0.24 s | 8.6× |
 | AC-3 5.1 decode / E-AC-3 5.1 decode | 0.30 s / 0.29 s | 0.08 s | 3.6× / 3.5× |
 | MP3 decode | 0.21 s | 0.06 s | 3.6× |
@@ -318,7 +318,7 @@ There is no job in this list where ffmpeg is at least 10 % ahead.
 | AV1 encoding | 0.97–1.01× — both tools drive the same SVT-AV1 library |
 | AudioToolbox AAC encode, upscale, `hstack` graph | 1.00–1.09× |
 
-¹ Not the same algorithm: ffmpeg's `loudnorm` resamples to 192 kHz internally, FFFmpeg's works at the input rate.
+¹ Same algorithm as ffmpeg's `loudnorm` (192 kHz internally) since the filter was rewritten for parity; before that it measured 9.4× with a different algorithm. Measured separately from the table run (best of 7). The remaining sample difference in this job comes from the resampler, which is not libswresample.
 The outputs are both valid R128-normalised audio but are not sample-identical.
 ² Different encoders / decoders on the two sides, as labelled. These rows compare what each tool gives you
 by default, not two implementations of the same algorithm; quality and file size differ too (see the full table:
@@ -370,7 +370,14 @@ This list is long on purpose.
   font name, and its output has not been compared with ffmpeg's (the reference build has no `drawtext`).
 * **Per-frame metadata** (`lavfi.psnr.*`, `lavfi.cropdetect.*`, …) is not exported; the analysis filters only log.
 * `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.
-* **Not sample-identical to ffmpeg by design**: `loudnorm`, `afftdn`, `alimiter`, `dynaudnorm` (compress mode),
+* **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear
+  mode at any rate, float output is bit-identical to ffmpeg's and the printed statistics are the same text
+  (verified against ffmpeg 8.1.2 on macOS arm64 only). At other input rates dynamic mode resamples to 192 kHz with
+  FFFmpeg's own resampler instead of libswresample, so samples differ slightly (PSNR 44–87 dB) while integrated
+  loudness, loudness range and peak of the result stay within 0.1 LU / 0.1 dB of ffmpeg's. As with ffmpeg, dynamic
+  mode outputs 192 kHz unless `-ar` or `aresample` follows. One deliberate difference: all-zero input shorter than
+  3 s yields silence where ffmpeg yields NaN samples.
+* **Not sample-identical to ffmpeg by design**: `afftdn`, `alimiter`, `dynaudnorm` (compress mode),
   the audio visualisers, `anoisesrc`, and the test pattern sources (`testsrc`, `testsrc2`, `smptebars`, …) are
   independent implementations with the same options, not clones.
 * **Gapless audio**: packets carry no side data, so encoder delay / padding travels as `initial_padding` plus

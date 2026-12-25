@@ -14,7 +14,8 @@
 //! | [`biquad`] | `lowpass`, `highpass`, `bandpass`, `bandreject`, `allpass`, `equalizer`, `bass`, `lowshelf`, `treble`, `highshelf`, `biquad` |
 //! | [`fireq`] | `firequalizer`, `superequalizer` |
 //! | [`dynamics`] | `acompressor`, `agate`, `alimiter`, `compand`, `dynaudnorm` |
-//! | [`loudness`] | `loudnorm`, `ebur128` |
+//! | [`loudness`] | `ebur128` |
+//! | [`loudnorm`] | `loudnorm` |
 //! | [`analysis`] | `volumedetect`, `astats`, `silencedetect`, `silenceremove` |
 //! | [`effects`] | `aecho`, `chorus`, `flanger`, `aphaser`, `tremolo`, `vibrato`, `stereowiden`, `extrastereo`, `stereotools`, `crystalizer`, `dcshift`, `asoftclip`, `haas` |
 //! | [`denoise`] | `afftdn` |
@@ -45,6 +46,7 @@ pub mod tempo;
 pub mod analysis;
 pub mod dynamics;
 pub mod loudness;
+pub mod loudnorm;
 
 pub mod denoise;
 pub mod effects;
@@ -66,6 +68,7 @@ pub fn register(reg: &mut Registry) {
     analysis::register(reg);
     dynamics::register(reg);
     loudness::register(reg);
+    loudnorm::register(reg);
     denoise::register(reg);
     effects::register(reg);
     vis::register(reg);

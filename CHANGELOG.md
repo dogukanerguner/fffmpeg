@@ -79,6 +79,11 @@ First public version.
   with `FFFMPEG_NO_X264=1`.
 
 ### Filters
+- `loudnorm` rewritten to follow ffmpeg's algorithm: bit-identical float output and identical report
+  text at 192 kHz and in two-pass linear mode; within 0.1 LU / 0.1 dB with resampling. Behaviour
+  changes: dynamic mode now outputs 192 kHz unless `-ar` follows; clips shorter than 3 s get one
+  gain and report `linear`; silence prints `-inf`; `stats_file` is supported. About 5.9× faster than
+  ffmpeg's (was 9.4× with the old, different algorithm).
 - About 175 video filters, audio filters and sources.
 
 See the "Known limitations" section of the README for what is not there yet.

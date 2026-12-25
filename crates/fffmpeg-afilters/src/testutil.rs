@@ -376,6 +376,42 @@ pub struct Oracle {
 /// `extra` are additional output arguments (e.g. `["-ar", "48000"]`).
 /// Returns `None` when ffmpeg is not installed.
 pub fn ffmpeg_filter(af: &str, inputs: &[(u32, &[Vec<f32>])], out_channels: usize, extra: &[&str]) -> Option<Oracle> {
+    let (bytes, stderr) = ffmpeg_raw(af, inputs, extra, "f32le")?;
+    let flat: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    Some(Oracle { planes: fffmpeg_core::sample::deinterleave(&flat, out_channels.max(1)), stderr })
+}
+
+/// [`ffmpeg_filter`] with the output taken as `f64` (for filters that work in double
+/// precision): `(channels, stderr)`.
+pub fn ffmpeg_filter_f64(
+    af: &str,
+    inputs: &[(u32, &[Vec<f32>])],
+    out_channels: usize,
+    extra: &[&str],
+) -> Option<(Vec<Vec<f64>>, String)> {
+    let (bytes, stderr) = ffmpeg_raw(af, inputs, extra, "f64le")?;
+    let ch = out_channels.max(1);
+    let mut planes = vec![Vec::with_capacity(bytes.len() / 8 / ch); ch];
+    for (i, b) in bytes.chunks_exact(8).enumerate() {
+        planes[i % ch].push(f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+    }
+    Some((planes, stderr))
+}
+
+/// `(major, minor)` of the installed ffmpeg; `None` without ffmpeg or for a build whose
+/// version string is not a release number (e.g. a git snapshot).
+pub fn ffmpeg_version() -> Option<(u32, u32)> {
+    let out = Command::new(ffmpeg_path()?).arg("-version").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let v = text.lines().next()?.strip_prefix("ffmpeg version ")?.trim_start_matches('n');
+    let mut parts = v.split(|c: char| !c.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
+    Some((major, minor))
+}
+
+/// The raw output bytes (sample format `fmt`, e.g. `f32le`) and stderr of an ffmpeg run.
+fn ffmpeg_raw(af: &str, inputs: &[(u32, &[Vec<f32>])], extra: &[&str], fmt: &str) -> Option<(Vec<u8>, String)> {
     let ff = ffmpeg_path()?;
     let dir = temp_dir();
     let mut cmd = Command::new(ff);
@@ -398,9 +434,9 @@ pub fn ffmpeg_filter(af: &str, inputs: &[(u32, &[Vec<f32>])], out_channels: usiz
     } else {
         cmd.args(["-af", af]);
     }
-    let outp = dir.join("out.f32");
+    let outp = dir.join(format!("out.{fmt}"));
     cmd.args(extra);
-    cmd.args(["-c:a", "pcm_f32le", "-f", "f32le"]);
+    cmd.args(["-c:a", &format!("pcm_{fmt}"), "-f", fmt]);
     cmd.arg(&outp);
     let res = cmd.output().expect("run ffmpeg");
     let stderr = String::from_utf8_lossy(&res.stderr).to_string();
@@ -410,8 +446,7 @@ pub fn ffmpeg_filter(af: &str, inputs: &[(u32, &[Vec<f32>])], out_channels: usiz
     }
     let bytes = std::fs::read(&outp).expect("read output");
     let _ = std::fs::remove_dir_all(&dir);
-    let flat: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-    Some(Oracle { planes: fffmpeg_core::sample::deinterleave(&flat, out_channels.max(1)), stderr })
+    Some((bytes, stderr))
 }
 
 /// One-input convenience: same rate and channel count out as in.
