@@ -204,6 +204,12 @@ pub trait Filter: Send {
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
         None
     }
+    /// Audio frames reach a filter as planar `f32` unless it says here that it takes
+    /// them in whatever sample format they are in (a resampler works in the format of
+    /// its input, as ffmpeg's does).
+    fn takes_any_sample_format(&self) -> bool {
+        false
+    }
     /// Given the format of each input, set up and return the format of each output.
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>>;
     /// Consume one frame on input `pad`; append any produced frames to `out`.

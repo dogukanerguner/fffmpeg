@@ -1,7 +1,14 @@
-//! Sample-rate conversion: the streaming [`Resampler`] and the `aresample` / `aformat`
-//! filters built on it.
+//! Sample-rate conversion: the `aresample` / `aformat` filters and the streaming
+//! [`Resampler`].
 //!
-//! # Algorithm
+//! `aresample` converts like ffmpeg's by default: the engine is
+//! [`SwrResampler`](crate::swr::SwrResampler), which reproduces libswresample's
+//! resampler (see [`crate::swr`]) in the sample format swresample would work in for
+//! the input at hand. `resampler=fff` selects the [`Resampler`] described below
+//! instead: more taps and a sharper transition, but not ffmpeg's samples.
+//! `resampler=soxr` is refused (libsoxr is not part of this program).
+//!
+//! # The `fff` resampler
 //!
 //! A band-limited polyphase FIR interpolator with a Kaiser-windowed sinc prototype.
 //! The conversion ratio is reduced to `L/M`; output sample `n` sits at input position
@@ -13,7 +20,7 @@
 //! When downsampling the prototype is stretched by `M/L` so that its cut-off follows
 //! the *output* Nyquist frequency. Every phase is normalised to unity DC gain.
 //!
-//! # Default quality
+//! ## Quality
 //!
 //! 80 taps (at the lower of the two rates), Kaiser β = 10.7, −6 dB point at Nyquist:
 //! the response is flat (±0.001 dB) up to 0.91 × Nyquist (20 kHz for 44.1 kHz audio)
@@ -28,10 +35,13 @@
 //! tracked with integers, so the output is bit-identical for any chunking of the input.
 use crate::channels::Remix;
 use crate::fft::{bessel_i0, sinc};
-use crate::util::{audio_frame, audio_inputs, desc, into_f32, layout_channels, planes, pts_in_samples, split_list, O};
+use crate::swr::{FilterType, SwrConfig, SwrResampler};
+use crate::util::{audio_inputs, desc, into_f32, layout_channels, planes, split_list, O};
 use fffmpeg_core::rational::gcd;
 use fffmpeg_core::sample::SampleFormat;
-use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
+use fffmpeg_core::{
+    AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result,
+};
 use rayon::prelude::*;
 
 /// Quality settings of a [`Resampler`].
@@ -674,16 +684,73 @@ pub fn resample_all(input: &[Vec<f32>], in_rate: u32, out_rate: u32, cfg: Resamp
 // aresample
 // ---------------------------------------------------------------------------------------
 
+/// The engine behind an `aresample` instance.
+enum Engine {
+    /// swresample-compatible (the default), in one of its internal sample formats.
+    S16(SwrResampler<i16>),
+    F32(SwrResampler<f32>),
+    F64(SwrResampler<f64>),
+    /// This crate's own 80-tap design (`resampler=fff`).
+    Fff(Resampler),
+}
+
+/// swresample's internal sample formats that can resample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Internal {
+    S16,
+    F32,
+    F64,
+}
+
+impl Internal {
+    /// The format swresample picks for a rate conversion from `input` to `output`:
+    /// 16-bit integers when the two formats have at most three bytes per sample
+    /// together (8 → 8, 8 ↔ 16 bit), otherwise single precision for input of up to
+    /// four bytes per sample and double precision above.
+    fn pick(input: SampleFormat, output: SampleFormat) -> Internal {
+        if input.bytes() + output.bytes() <= 3 {
+            Internal::S16
+        } else if input.bytes() <= 4 {
+            Internal::F32
+        } else {
+            Internal::F64
+        }
+    }
+    fn from_name(s: &str) -> Option<Internal> {
+        match s {
+            "s16" | "s16p" => Some(Internal::S16),
+            "flt" | "fltp" => Some(Internal::F32),
+            "dbl" | "dblp" => Some(Internal::F64),
+            _ => None,
+        }
+    }
+}
+
+/// How an `aresample` converts the rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EngineConfig {
+    Swr(SwrConfig),
+    Fff(ResampleConfig),
+}
+
 /// Rate (and optionally channel) converter shared by `aresample` and `aformat`.
 struct AResample {
     out_rate: Option<u32>,
     /// Requested output layout (channel names), if any.
     out_layout: Option<Vec<String>>,
-    cfg: ResampleConfig,
-    rs: Option<Resampler>,
+    cfg: EngineConfig,
+    /// `osf`: convert the output to this sample format.
+    out_fmt: Option<SampleFormat>,
+    /// `tsf`: force the internal sample format.
+    internal: Option<Internal>,
+    rs: Option<Engine>,
+    channels: usize,
     remix: Option<Remix>,
     /// Pending normalisation gain of the frames passing through (`AudioFrame::int_gain`).
     int_gain: f32,
+    /// Layout and downmix levels of the frames passing through.
+    channel_mask: u64,
+    downmix: Option<[f32; 3]>,
     in_rate: u32,
     rate: u32,
     first_pts: Option<i64>,
@@ -691,14 +758,57 @@ struct AResample {
     done: bool,
 }
 
-fn config_from(o: &O) -> Result<ResampleConfig> {
+fn fff_config_from(o: &O) -> Result<ResampleConfig> {
     let d = ResampleConfig::default();
     Ok(ResampleConfig {
         filter_size: o.int_in(&["filter_size"], d.filter_size as i64, 4, 4096)? as usize,
         phase_shift: o.int_in(&["phase_shift"], d.phase_shift as i64, 4, 15)? as u32,
-        cutoff: o.num_in(&["cutoff"], 0.0, 0.0, 1.0)?,
+        cutoff: o.num_in(&["cutoff", "resample_cutoff"], 0.0, 0.0, 1.0)?,
         kaiser_beta: o.num_in(&["kaiser_beta"], d.kaiser_beta, 2.0, 20.0)?,
     })
+}
+
+fn swr_config_from(o: &O) -> Result<SwrConfig> {
+    let d = SwrConfig::default();
+    let filter_type = match o.raw(&["filter_type"]).map(str::trim) {
+        None | Some("kaiser") | Some("2") => FilterType::Kaiser,
+        Some("blackman_nuttall") | Some("1") => FilterType::BlackmanNuttall,
+        Some("cubic") | Some("0") => FilterType::Cubic,
+        Some(other) => return Err(Error::arg(format!("aresample: unknown filter_type '{other}'"))),
+    };
+    Ok(SwrConfig {
+        filter_size: o.int_in(&["filter_size"], d.filter_size as i64, 0, i32::MAX as i64)? as u32,
+        phase_shift: o.int_in(&["phase_shift"], d.phase_shift as i64, 0, 24)? as u32,
+        linear_interp: o.flag(&["linear_interp"], d.linear_interp),
+        exact_rational: o.flag(&["exact_rational"], d.exact_rational),
+        cutoff: o.num_in(&["cutoff", "resample_cutoff"], 0.0, 0.0, 1.0)?,
+        filter_type,
+        kaiser_beta: o.num_in(&["kaiser_beta"], d.kaiser_beta, 2.0, 16.0)?,
+    })
+}
+
+/// The engine selected by `resampler=` and its options.
+fn config_from(o: &O) -> Result<EngineConfig> {
+    match o.raw(&["resampler"]).map(str::trim) {
+        None | Some("swr") | Some("0") => Ok(EngineConfig::Swr(swr_config_from(o)?)),
+        Some("fff") => Ok(EngineConfig::Fff(fff_config_from(o)?)),
+        Some("soxr") | Some("1") => Err(Error::arg(
+            "aresample: the soxr resampler is not available; use resampler=swr (the default, as ffmpeg) \
+             or resampler=fff (80 taps, sharper)",
+        )),
+        Some(other) => Err(Error::arg(format!("aresample: unknown resampler '{other}' (swr, fff)"))),
+    }
+}
+
+fn sample_fmt_option(o: &O, names: &[&str]) -> Result<Option<SampleFormat>> {
+    match o.raw(names).map(str::trim) {
+        None | Some("none") => Ok(None),
+        Some(n) => {
+            SampleFormat::from_name(n.strip_suffix('p').filter(|b| SampleFormat::from_name(b).is_some()).unwrap_or(n))
+                .map(Some)
+                .ok_or_else(|| Error::arg(format!("aresample: unknown sample format '{n}'")))
+        }
+    }
 }
 
 fn make_aresample(o: &Options) -> Result<Box<dyn Filter>> {
@@ -713,6 +823,10 @@ fn make_aresample(o: &Options) -> Result<Box<dyn Filter>> {
         }
         None => None,
     };
+    // ac=N: the channel count as well, as `-ac N -ar RATE` converts both
+    if let Some(n) = o.raw(&["ac"]) {
+        return make_aswr(&o, rate, n);
+    }
     let out_layout = match o.raw(&["ochl", "out_chlayout", "ocl", "out_channel_layout"]) {
         Some(l) => {
             Some(layout_channels(l).ok_or_else(|| Error::arg(format!("aresample: unknown channel layout '{l}'")))?)
@@ -724,35 +838,126 @@ fn make_aresample(o: &Options) -> Result<Box<dyn Filter>> {
             None => None,
         },
     };
-    Ok(Box::new(AResample {
-        out_rate: rate,
-        out_layout,
-        cfg: config_from(&o)?,
-        rs: None,
-        remix: None,
-        int_gain: 1.0,
-        in_rate: 0,
-        rate: 0,
-        first_pts: None,
-        forced_first_pts: match o.raw(&["first_pts"]) {
-            Some(_) => Some(o.int(&["first_pts"], 0)?),
-            None => None,
-        },
-        done: false,
-    }))
+    let internal = match o.raw(&["tsf", "internal_sample_fmt"]).map(str::trim) {
+        None | Some("none") => None,
+        Some(n) => Some(Internal::from_name(n).ok_or_else(|| {
+            Error::arg(format!("aresample: internal sample format '{n}' is not supported (s16p, fltp, dblp)"))
+        })?),
+    };
+    let mut f = AResample::new(rate, out_layout, config_from(&o)?);
+    f.out_fmt = sample_fmt_option(&o, &["osf", "out_sample_fmt"])?;
+    f.internal = internal;
+    f.forced_first_pts = match o.raw(&["first_pts"]) {
+        Some(_) => Some(o.int(&["first_pts"], 0)?),
+        None => None,
+    };
+    Ok(Box::new(f))
+}
+
+/// `(s · 2^15)` rounded to the nearest integer (ties to even) and clipped.
+#[inline(always)]
+fn f32_to_i16(s: f32) -> i16 {
+    (s * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16
 }
 
 impl AResample {
-    fn emit(&mut self, data: Vec<Vec<f32>>, before: i64, out: &mut FilterOutput) {
-        if data.first().map_or(0, |c| c.len()) == 0 {
+    fn new(out_rate: Option<u32>, out_layout: Option<Vec<String>>, cfg: EngineConfig) -> AResample {
+        AResample {
+            out_rate,
+            out_layout,
+            cfg,
+            out_fmt: None,
+            internal: None,
+            rs: None,
+            channels: 0,
+            remix: None,
+            int_gain: 1.0,
+            channel_mask: 0,
+            downmix: None,
+            in_rate: 0,
+            rate: 0,
+            first_pts: None,
+            forced_first_pts: None,
+            done: false,
+        }
+    }
+
+    fn make_engine(&self, internal: Internal) -> Result<Engine> {
+        let (a, b, ch) = (self.in_rate, self.rate, self.channels);
+        Ok(match (&self.cfg, internal) {
+            (EngineConfig::Fff(c), _) => Engine::Fff(Resampler::new(a, b, ch, *c)?),
+            (EngineConfig::Swr(c), Internal::S16) => Engine::S16(SwrResampler::new(a, b, ch, c)?),
+            (EngineConfig::Swr(c), Internal::F32) => Engine::F32(SwrResampler::new(a, b, ch, c)?),
+            (EngineConfig::Swr(c), Internal::F64) => Engine::F64(SwrResampler::new(a, b, ch, c)?),
+        })
+    }
+
+    /// Run one block through the engine. The input is converted to the working format
+    /// with the arithmetic of swresample's input stage.
+    fn resample(rs: &mut Engine, data: &AudioData, at: usize, n: usize) -> AudioData {
+        let chs = data.channels();
+        let end = at + n;
+        match rs {
+            Engine::Fff(r) => match data {
+                AudioData::F32(p) if n == data.samples() => AudioData::F32(r.process(p)),
+                other => AudioData::F32(r.process(&other.slice(at, n).to_f32())),
+            },
+            Engine::F32(r) => AudioData::F32(r.process_with(n, |c, dst| match data {
+                _ if c >= chs => {}
+                AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| (s as i32 - 128) as f32 * (1.0 / 128.0))),
+                AudioData::S16(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32 * (1.0 / 32768.0))),
+                AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32 * (1.0 / 2147483648.0))),
+                AudioData::F32(p) => dst.extend_from_slice(&p[c][at..end]),
+                AudioData::F64(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32)),
+            })),
+            Engine::F64(r) => AudioData::F64(r.process_with(n, |c, dst| match data {
+                _ if c >= chs => {}
+                AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| (s as i32 - 128) as f64 * (1.0 / 128.0))),
+                AudioData::S16(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64 * (1.0 / 32768.0))),
+                AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64 * (1.0 / 2147483648.0))),
+                AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64)),
+                AudioData::F64(p) => dst.extend_from_slice(&p[c][at..end]),
+            })),
+            Engine::S16(r) => AudioData::S16(r.process_with(n, |c, dst| match data {
+                _ if c >= chs => {}
+                AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| ((s as i16) - 128) << 8)),
+                AudioData::S16(p) => dst.extend_from_slice(&p[c][at..end]),
+                AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| (s >> 16) as i16)),
+                AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| f32_to_i16(s))),
+                AudioData::F64(p) => dst.extend(
+                    p[c][at..end].iter().map(|&s| (s * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16),
+                ),
+            })),
+        }
+    }
+
+    fn output_count(rs: &Engine) -> i64 {
+        match rs {
+            Engine::S16(r) => r.output_count(),
+            Engine::F32(r) => r.output_count(),
+            Engine::F64(r) => r.output_count(),
+            Engine::Fff(r) => r.output_count(),
+        }
+    }
+
+    /// Send on `data`: consecutive output blocks of the lengths in `blocks` (one block
+    /// when empty).
+    fn emit(&mut self, data: AudioData, blocks: Vec<u32>, before: i64, out: &mut FilterOutput) {
+        if data.samples() == 0 || data.channels() == 0 {
             return;
         }
-        let pts = self.first_pts.unwrap_or(0) + before;
-        let mut frame = audio_frame(data, self.rate, Some(pts));
-        if let Frame::Audio(a) = &mut frame {
-            a.int_gain = self.int_gain;
+        let mut a = AudioFrame::new(data, self.rate);
+        a.pts = Some(self.first_pts.unwrap_or(0) + before);
+        a.int_gain = self.int_gain;
+        a.channel_mask = self.channel_mask;
+        a.downmix = self.downmix;
+        // the working format of swresample is planar
+        a.planar_float = true;
+        match self.out_fmt {
+            Some(f) => a.data = a.data.convert_swr_blocks(f, &blocks, true),
+            None => a.blocks = blocks,
         }
-        out.push((0, frame));
+        out.push((0, Frame::Audio(a)));
     }
 }
 
@@ -762,6 +967,9 @@ impl Filter for AResample {
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let i = audio_inputs(inputs, 1, "aresample")?;
@@ -782,23 +990,25 @@ impl Filter for AResample {
                 channels = l.len();
             }
         }
+        self.channels = channels;
+        // The working format follows the first frame; build the usual one now so that
+        // impossible conversions are reported before any data flows.
         self.rs = if self.rate != self.in_rate {
-            Some(Resampler::new(self.in_rate, self.rate, channels, self.cfg)?)
+            Some(self.make_engine(self.internal.unwrap_or(Internal::F32))?)
         } else {
             None
         };
         Ok(vec![LinkInfo::audio(self.rate, channels as u16)])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let mut a = into_f32(frame)?;
-        self.int_gain = a.int_gain;
-        if let Some(r) = &self.remix {
-            a.data = fffmpeg_core::AudioData::F32(r.apply(planes(&a)));
-            a.channel_mask = 0;
-            a.downmix = None;
-        }
-        let Some(rs) = self.rs.as_mut() else {
+        if self.rs.is_none() {
             // Same rate: pass through (timestamps untouched unless first_pts was forced).
+            let mut a = into_f32(frame)?;
+            if let Some(r) = &self.remix {
+                a.data = AudioData::F32(r.apply(planes(&a)));
+                a.channel_mask = 0;
+                a.downmix = None;
+            }
             if let Some(fp) = self.forced_first_pts {
                 let n = a.samples() as i64;
                 let before = *self.first_pts.get_or_insert(0);
@@ -806,9 +1016,20 @@ impl Filter for AResample {
                 a.time_base = fffmpeg_core::Rational::new(1, self.rate as i64);
                 self.first_pts = Some(before + n);
             }
+            if let Some(f) = self.out_fmt {
+                a.data = a.data.convert_swr_blocks(f, &a.blocks, a.planar_float);
+            }
             out.push((0, Frame::Audio(a)));
             return Ok(());
-        };
+        }
+        let mut a = frame.into_audio()?;
+        self.int_gain = a.int_gain;
+        (self.channel_mask, self.downmix) = (a.channel_mask, a.downmix);
+        if let Some(r) = &self.remix {
+            a = into_f32(Frame::Audio(a))?;
+            a.data = AudioData::F32(r.apply(planes(&a)));
+            (self.channel_mask, self.downmix) = (0, None);
+        }
         if self.first_pts.is_none() {
             // Anchor the output clock at the first input timestamp.
             let p = match self.forced_first_pts {
@@ -818,11 +1039,42 @@ impl Filter for AResample {
                 }),
             };
             self.first_pts = Some(p);
+            // the first frame decides the working format, as the link formats do in ffmpeg
+            if self.internal.is_none() && matches!(self.cfg, EngineConfig::Swr(_)) {
+                let want = Internal::pick(a.format(), self.out_fmt.unwrap_or(a.format()));
+                if want != Internal::F32 {
+                    self.rs = Some(self.make_engine(want)?);
+                }
+            }
         }
-        let _ = pts_in_samples(&a);
-        let before = rs.output_count();
-        let data = rs.process(planes(&a));
-        self.emit(data, before, out);
+        let rs = self.rs.as_mut().expect("checked above");
+        let before = Self::output_count(rs);
+        let swr = !matches!(rs, Engine::Fff(_));
+        let n = a.samples();
+        if !swr || a.blocks.len() < 2 || a.blocks.iter().map(|b| *b as usize).sum::<usize>() != n {
+            let data = Self::resample(rs, &a.data, 0, n);
+            self.emit(data, Vec::new(), before, out);
+            return Ok(());
+        }
+        // Several frames in one: each is one call for ffmpeg, with its own output block.
+        let mut joined: Option<AudioData> = None;
+        let mut lens = Vec::with_capacity(a.blocks.len());
+        let mut at = 0;
+        for len in a.blocks.iter().map(|b| *b as usize) {
+            let piece = Self::resample(rs, &a.data, at, len);
+            at += len;
+            if piece.samples() == 0 {
+                continue;
+            }
+            lens.push(piece.samples() as u32);
+            match &mut joined {
+                Some(j) => j.append(&piece)?,
+                None => joined = Some(piece),
+            }
+        }
+        if let Some(data) = joined {
+            self.emit(data, lens, before, out);
+        }
         Ok(())
     }
     fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
@@ -831,11 +1083,102 @@ impl Filter for AResample {
         }
         self.done = true;
         if let Some(rs) = self.rs.as_mut() {
-            let before = rs.output_count();
-            let data = rs.flush();
-            self.emit(data, before, out);
+            let before = Self::output_count(rs);
+            let data = match rs {
+                Engine::S16(r) => AudioData::S16(r.flush()),
+                Engine::F32(r) => AudioData::F32(r.flush()),
+                Engine::F64(r) => AudioData::F64(r.flush()),
+                Engine::Fff(r) => AudioData::F32(r.flush()),
+            };
+            self.emit(data, Vec::new(), before, out);
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// aswr
+// ---------------------------------------------------------------------------------------
+
+/// `aresample=RATE:ac=N`: channel count and sample rate in one conversion, which is
+/// what `-ac N -ar RATE` is for ffmpeg: one swresample context that mixes and resamples in the order it finds
+/// cheaper. The order is visible in the last bits of the samples, so it is followed.
+struct ASwr {
+    mix: Box<dyn Filter>,
+    rs: AResample,
+    resample_first: bool,
+    scratch: FilterOutput,
+}
+
+/// `aresample=RATE:ac=N`.
+fn make_aswr(o: &O, rate: Option<u32>, channels: &str) -> Result<Box<dyn Filter>> {
+    let mix_opts = fffmpeg_core::registry::parse_filter_args(&format!("{channels}:normalize=auto"), &["channels"]);
+    Ok(Box::new(ASwr {
+        mix: crate::channels::make_achannels(&mix_opts)?,
+        rs: AResample::new(rate, None, config_from(o)?),
+        resample_first: false,
+        scratch: Vec::new(),
+    }))
+}
+
+impl ASwr {
+    /// Run the frames in `scratch` through the second stage.
+    fn second(&mut self, out: &mut FilterOutput) -> Result<()> {
+        for (_, f) in std::mem::take(&mut self.scratch) {
+            if self.resample_first {
+                self.mix.push(0, Frame::Audio(into_f32(f)?), out)?;
+            } else {
+                self.rs.push(0, f, out)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Filter for ASwr {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        self.resample_first
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let i = audio_inputs(inputs, 1, "aresample")?;
+        let mixed = self.mix.configure(inputs)?;
+        let out_rate = self.rs.out_rate.unwrap_or(i.sample_rate);
+        // swresample's rule, with its integer and single precision arithmetic: resample
+        // first unless that means resampling more channels for a smaller rate change
+        let ch = mixed[0].channels as i64 / (i.channels as i64).max(1) - 1;
+        self.resample_first =
+            out_rate != i.sample_rate && (ch as f64) < (out_rate as f32 / i.sample_rate as f32) as f64 - 1.0;
+        if self.resample_first {
+            let resampled = self.rs.configure(inputs)?;
+            self.mix.configure(&resampled)
+        } else {
+            self.rs.configure(&mixed)
+        }
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        if self.resample_first {
+            self.rs.push(0, frame, &mut self.scratch)?;
+        } else {
+            self.mix.push(0, frame, &mut self.scratch)?;
+        }
+        self.second(out)
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        if self.resample_first {
+            self.rs.flush(&mut self.scratch)?;
+            self.second(out)?;
+            self.mix.flush(out)
+        } else {
+            self.mix.flush(&mut self.scratch)?;
+            self.second(out)?;
+            self.rs.flush(out)
+        }
     }
 }
 
@@ -937,7 +1280,7 @@ const AFORMAT_POSITIONAL: &[&str] = &["sample_fmts", "sample_rates", "channel_la
 
 struct AFormat {
     spec: AFormatSpec,
-    cfg: ResampleConfig,
+    cfg: EngineConfig,
     inner: Option<AResample>,
 }
 
@@ -952,6 +1295,9 @@ impl Filter for AFormat {
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
     }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let i = audio_inputs(inputs, 1, "aformat")?;
         let rate = self.spec.pick_rate(i.sample_rate);
@@ -960,19 +1306,7 @@ impl Filter for AFormat {
             self.inner = None;
             return Ok(vec![i]);
         }
-        let mut inner = AResample {
-            out_rate: Some(rate),
-            out_layout: layout,
-            cfg: self.cfg,
-            rs: None,
-            remix: None,
-            int_gain: 1.0,
-            in_rate: 0,
-            rate: 0,
-            first_pts: None,
-            forced_first_pts: None,
-            done: false,
-        };
+        let mut inner = AResample::new(Some(rate), layout, self.cfg);
         let o = inner.configure(inputs)?;
         self.inner = Some(inner);
         Ok(o)
@@ -997,7 +1331,7 @@ impl Filter for AFormat {
 pub fn register(reg: &mut Registry) {
     reg.add_filter(desc(
         "aresample",
-        "Resample audio data (band-limited polyphase Kaiser sinc).",
+        "Resample audio data (as libswresample does; resampler=fff for the sharper 80-tap design).",
         "A->A",
         &["sample_rate"],
         make_aresample,
@@ -1108,8 +1442,14 @@ mod tests {
             let n = 30011;
             let x = vec![program(1, a, n), noise(5, n, 0.5)];
             let r = run_chunk_invariant("aresample", &b.to_string(), a, &x);
-            let expect = (n as u64 * b as u64).div_ceil(a as u64) as usize;
-            assert_eq!(r.samples(), expect, "{a}->{b}");
+            // swresample's count: within one sample of the exact ratio
+            let ideal = n as f64 * b as f64 / a as f64;
+            assert!((r.samples() as f64 - ideal).abs() <= 1.0, "{a}->{b}: {} of {ideal}", r.samples());
+            let direct = crate::swr::swr_resample_all(&x, a, b, &SwrConfig::default()).unwrap();
+            assert_eq!(r.planes, direct, "{a}->{b}");
+            // the 80-tap resampler rounds the count up
+            let r = run_chunk_invariant("aresample", &format!("{b}:resampler=fff"), a, &x);
+            assert_eq!(r.samples(), (n as u64 * b as u64).div_ceil(a as u64) as usize, "{a}->{b} fff");
             assert_eq!(r.rate, b);
             assert_eq!(r.frames[0].0, Some(0));
             assert_eq!(r.frames[0].1, fffmpeg_core::Rational::new(1, b as i64));
@@ -1234,24 +1574,89 @@ mod tests {
         }
     }
 
+    /// The default is libswresample's resampler: the samples of ffmpeg's `aresample`,
+    /// bit for bit where that has been verified (see [`swr_bit_exact`]) and to within
+    /// rounding noise anywhere else.
     #[test]
-    fn better_than_swr_default() {
-        // Compare the error of a 16 kHz tone 44.1k -> 48k with ffmpeg's aresample.
+    fn default_is_swresample() {
+        let exact = swr_bit_exact();
+        for (a, b, args) in [
+            (44100u32, 48000u32, ""),
+            (48000, 44100, ""),
+            (48000, 16000, ""),
+            (44100, 16000, ""),
+            (48000, 8000, ""),
+            (22050, 44100, ""),
+            (96000, 48000, ""),
+            (44100, 192000, ""),
+            (192000, 44100, ""),
+            (48000, 47999, ""),
+            (44100, 37123, ""),
+            (44100, 48000, ":filter_size=16"),
+            (44100, 48000, ":filter_size=64:phase_shift=8"),
+            (48000, 44100, ":linear_interp=0"),
+            (48000, 44100, ":exact_rational=0"),
+            (48000, 32000, ":cutoff=0.8"),
+            (44100, 48000, ":kaiser_beta=12"),
+            (44100, 48000, ":precision=28"),
+        ] {
+            let n = a as usize / 3 + 17;
+            let x = vec![program(3, a, n), noise(9, n, 0.9)];
+            let af = format!("aresample={b}{args}");
+            let Some(theirs) = ffmpeg_filter(&af, &[(a, &x)], 2, &[]) else {
+                eprintln!("ffmpeg not found: skipped");
+                return;
+            };
+            let ours = run("aresample", &format!("{b}{args}"), a, &x, Chunk::Fixed(4096));
+            assert_eq!(ours.samples(), theirs.planes[0].len(), "{af} from {a}: sample count");
+            for (c, (o, t)) in ours.planes.iter().zip(&theirs.planes).enumerate() {
+                if exact {
+                    let same = o.iter().zip(t).all(|(x, y)| x.to_bits() == y.to_bits());
+                    assert!(same, "{af} from {a}, channel {c}: not the bits of ffmpeg ({:.1} dB)", psnr_db(o, t));
+                } else {
+                    let p = psnr_db(o, t);
+                    assert!(p >= 120.0, "{af} from {a}, channel {c}: PSNR {p:.1} dB");
+                }
+            }
+        }
+        if !exact {
+            eprintln!("compared with a 120 dB bound: bit-exactness is only verified with ffmpeg 8 on AArch64 macOS");
+        }
+    }
+
+    #[test]
+    fn soxr_is_refused_and_fff_is_kept() {
+        let e = registry().make_filter("aresample", "48000:resampler=soxr").err().expect("soxr must be refused");
+        assert!(e.to_string().contains("soxr"), "{e}");
+        assert!(registry().make_filter("aresample", "48000:resampler=swr").is_ok());
+        assert!(registry().make_filter("aresample", "48000:resampler=bogus").is_err());
+        // resampler=fff: the 80-tap design, closer to the ideal than swresample's default
         let (a, b, f) = (44100u32, 48000u32, 16000.0);
         let x = vec![sine(f, a, a as usize, 0.5)];
-        let Some(theirs) = ffmpeg_filter("aresample=48000", &[(a, &x)], 1, &[]) else { return };
-        let ours = run("aresample", "48000", a, &x, Chunk::Random(2));
-        assert_eq!(ours.samples(), 48000);
-        assert!(theirs.planes[0].len().abs_diff(48000) <= 64, "ffmpeg length {}", theirs.planes[0].len());
-        // swr's phase is aligned the same way (zero-phase), so compare both to the ideal tone
-        let e_ours = tone_error_db(&ours.planes[0], f, b as f64, 0.5, 2000);
-        let e_theirs = tone_error_db(&theirs.planes[0][..47000.min(theirs.planes[0].len())], f, b as f64, 0.5, 2000);
-        eprintln!("16 kHz tone 44.1k->48k: ours {e_ours:.1} dB, swr {e_theirs:.1} dB");
-        assert!(e_ours < e_theirs + 1.0, "ours {e_ours} vs swr {e_theirs}");
-        // and the outputs agree with each other to swr's accuracy
-        let n = 46000;
-        let d = snr_db(&ours.planes[0][2000..n], &theirs.planes[0][2000..n]);
-        assert!(d > 50.0, "agreement with swr only {d} dB");
+        let fff = run("aresample", "48000:resampler=fff", a, &x, Chunk::Random(2));
+        let swr = run("aresample", "48000", a, &x, Chunk::Random(2));
+        assert_eq!(fff.samples(), 48000);
+        let e_fff = tone_error_db(&fff.planes[0], f, b as f64, 0.5, 2000);
+        let e_swr = tone_error_db(&swr.planes[0][..47000], f, b as f64, 0.5, 2000);
+        eprintln!("16 kHz tone 44.1k->48k: fff {e_fff:.1} dB, swr {e_swr:.1} dB");
+        assert!(e_fff < e_swr - 20.0, "fff {e_fff} vs swr {e_swr}");
+        assert!(e_swr < -60.0, "swr {e_swr}");
+    }
+
+    /// `ac=N` converts the channel count in the same filter, in swresample's order.
+    #[test]
+    fn rate_and_channels_together() {
+        let x = vec![noise(1, 9000, 0.4), noise(2, 9000, 0.4)];
+        let r = run_chunk_invariant("aresample", "16000:ac=1", 48000, &x);
+        assert_eq!((r.rate, r.planes.len(), r.samples()), (16000, 1, 3000));
+        let mono = vec![noise(1, 9000, 0.4)];
+        let r = run_chunk_invariant("aresample", "48000:ac=2", 44100, &mono);
+        assert_eq!((r.rate, r.planes.len()), (48000, 2));
+        assert_eq!(r.planes[0], r.planes[1]);
+        // swresample's mono to stereo: the centre at -3 dB in both
+        let plain = run("aresample", "48000", 44100, &mono, Chunk::Whole);
+        let worst = max_abs_diff(&r.planes[0], &plain.planes[0].iter().map(|v| v * 0.707_106_77).collect::<Vec<_>>());
+        assert!(worst < 1e-6, "{worst}");
     }
 
     #[test]

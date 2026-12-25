@@ -38,15 +38,19 @@
 //! double precision and the reports are the same text; that is what the tests demand
 //! there. On other platforms they demand agreement to 10⁻⁹ and reports within 0.01.
 //!
-//! Input at other rates goes through this crate's [`Resampler`] where ffmpeg uses
-//! libswresample (a different filter), so with resampling the samples differ slightly
-//! while loudness, range and peak agree within 0.1 LU / 0.1 dB.
+//! Input at other rates is brought to 192 kHz by the swresample-compatible
+//! [`SwrResampler`] in single precision, which is what ffmpeg's automatic conversion
+//! in front of the filter does for input of up to 32 bits per sample; there the
+//! bit-exactness carries over to resampled input (64-bit float input is resampled in
+//! double precision by ffmpeg and differs in the last bits of single precision).
 //!
 //! One deliberate difference: for all-zero input shorter than 3 s ffmpeg computes
 //! `0 · ∞` and emits NaN samples; this filter emits zeros.
-use crate::resample::{ResampleConfig, Resampler};
-use crate::util::{audio_frame, audio_inputs, desc, into_f32, planes, pts_in_samples, Fifo, O};
-use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Rational, Registry, Result};
+use crate::swr::{SwrConfig, SwrResampler};
+use crate::util::{audio_inputs, desc, into_f32, planes, pts_in_samples, Fifo, O};
+use fffmpeg_core::{
+    AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Rational, Registry, Result,
+};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
@@ -967,8 +971,8 @@ impl Dynamic {
     }
 
     /// Consume buffered input; `eof` when no more will come. Returns the output.
-    fn run(&mut self, eof: bool) -> Vec<Vec<f32>> {
-        let mut produced: Vec<Vec<f32>> = vec![Vec::new(); self.ch];
+    fn run(&mut self, eof: bool) -> Vec<Vec<f64>> {
+        let mut produced: Vec<Vec<f64>> = vec![Vec::new(); self.ch];
         loop {
             match self.phase {
                 Phase::Start => {
@@ -1018,9 +1022,9 @@ impl Dynamic {
         produced
     }
 
-    fn emit(&mut self, n: usize, produced: &mut [Vec<f32>]) {
+    fn emit(&mut self, n: usize, produced: &mut [Vec<f64>]) {
         for (p, o) in produced.iter_mut().zip(&self.out) {
-            p.extend(o[..n].iter().map(|v| *v as f32));
+            p.extend_from_slice(&o[..n]);
         }
         #[cfg(test)]
         for (t, o) in self.tap.iter_mut().zip(&self.out) {
@@ -1029,7 +1033,7 @@ impl Dynamic {
     }
 
     /// Less than 3 s in total: one gain towards the target, limited by the peak target.
-    fn short_input(&mut self, produced: &mut [Vec<f32>]) {
+    fn short_input(&mut self, produced: &mut [Vec<f64>]) {
         let n = self.input.len();
         let src = self.input.pop(n);
         self.meter_in.add_f32(&src);
@@ -1056,7 +1060,7 @@ impl Dynamic {
         self.emit(n, produced);
     }
 
-    fn first_frame(&mut self, produced: &mut [Vec<f32>]) {
+    fn first_frame(&mut self, produced: &mut [Vec<f64>]) {
         let ch = self.ch;
         for c in 0..ch {
             self.delay[c].copy_from_slice(&self.input.chan(c)[..FIRST]);
@@ -1156,7 +1160,7 @@ impl Dynamic {
     }
 
     /// One frame of `n` samples (`HOP`, or less for the last one).
-    fn inner_frame(&mut self, n: usize, produced: &mut [Vec<f32>]) {
+    fn inner_frame(&mut self, n: usize, produced: &mut [Vec<f64>]) {
         self.settle_output();
         self.meter_in.add_f32(&(0..self.ch).map(|c| &self.input.chan(c)[..n]).collect::<Vec<_>>());
         self.gain_frame(n);
@@ -1168,7 +1172,7 @@ impl Dynamic {
 
     /// `hops` whole frames at once: the same results as [`Dynamic::inner_frame`] `hops`
     /// times, but the meters' sums of several frames overlap in time.
-    fn batch(&mut self, hops: usize, produced: &mut [Vec<f32>]) {
+    fn batch(&mut self, hops: usize, produced: &mut [Vec<f64>]) {
         let n = hops * HOP;
         let src: Vec<Vec<f64>> =
             (0..self.ch).map(|c| self.input.chan(c)[..n].iter().map(|v| *v as f64).collect()).collect();
@@ -1211,7 +1215,7 @@ impl Dynamic {
     }
 
     /// The end of the stream: the 2.9 s still in the delay line leave with one gain.
-    fn final_frame(&mut self, produced: &mut [Vec<f32>]) {
+    fn final_frame(&mut self, produced: &mut [Vec<f64>]) {
         self.settle_output();
         let ch = self.ch;
         let total = FIRST - HOP;
@@ -1253,7 +1257,7 @@ impl Dynamic {
         }
         self.meter_out.add(&all);
         for (p, a) in produced.iter_mut().zip(&all) {
-            p.extend(a.iter().map(|v| *v as f32));
+            p.extend_from_slice(a);
         }
         #[cfg(test)]
         for (t, a) in self.tap.iter_mut().zip(&all) {
@@ -1747,7 +1751,7 @@ struct Linear {
 enum Mode {
     Unconfigured,
     Linear(Box<Linear>),
-    Dynamic { resampler: Option<Resampler>, core: Box<Dynamic> },
+    Dynamic { resampler: Option<SwrResampler<f32>>, core: Box<Dynamic> },
 }
 
 struct Loudnorm {
@@ -1762,14 +1766,19 @@ struct Loudnorm {
 }
 
 impl Loudnorm {
-    fn emit(&mut self, ch: Vec<Vec<f32>>, out: &mut FilterOutput) {
+    /// Send on a block of output: double precision, like the samples of ffmpeg's
+    /// filter, so that what follows (a resampler, the encoder) starts from the same
+    /// values.
+    fn emit(&mut self, ch: Vec<Vec<f64>>, out: &mut FilterOutput) {
         let n = ch.first().map_or(0, |c| c.len());
         if n == 0 {
             return;
         }
         let pts = self.first_pts.unwrap_or(0) + self.emitted;
         self.emitted += n as i64;
-        out.push((0, audio_frame(ch, self.out_rate, Some(pts))));
+        let mut a = AudioFrame::new(AudioData::F64(ch), self.out_rate);
+        a.pts = Some(pts);
+        out.push((0, Frame::Audio(a)));
     }
 
     fn make_stats(&mut self) -> Option<LoudnormStats> {
@@ -1821,7 +1830,7 @@ impl Filter for Loudnorm {
             let resampler = if i.sample_rate == WORK_RATE {
                 None
             } else {
-                Some(Resampler::new(i.sample_rate, WORK_RATE, channels, ResampleConfig::default())?)
+                Some(SwrResampler::new(i.sample_rate, WORK_RATE, channels, &SwrConfig::default())?)
             };
             let targets = Targets {
                 i: o.target_i,
@@ -1858,7 +1867,7 @@ impl Filter for Loudnorm {
                     o.extend(s.iter().map(|v| *v as f64 * l.gain));
                 }
                 l.meter_out.add(&l.out);
-                l.out.iter().map(|o| o.iter().map(|v| *v as f32).collect()).collect()
+                l.out.clone()
             }
             Mode::Dynamic { resampler, core } => {
                 match resampler {
@@ -2337,8 +2346,12 @@ mod tests {
         (m.integrated(), m.loudness_range().0, 20.0 * m.true_peak().log10())
     }
 
-    /// Other input rates go through this crate's resampler where ffmpeg uses
-    /// libswresample, so the samples are not the same; the loudness is.
+    /// Other input rates are brought to 192 kHz the way ffmpeg's automatic conversion
+    /// does it (libswresample in single precision), so the samples are ffmpeg's there
+    /// too: bit for bit where the resampler is verified against ffmpeg, within
+    /// rounding noise elsewhere. Back at the input rate ffmpeg resamples the doubles
+    /// of the filter in double precision; the harness hands over single precision,
+    /// which is as close as single precision gets.
     #[test]
     fn resampled_input_lands_where_ffmpeg_does() {
         if !have_ffmpeg() {
@@ -2361,8 +2374,22 @@ mod tests {
                 ffmpeg_filter(&format!("loudnorm={json}"), &[(rate, &input)], ch, &["-ar", &rate.to_string()]).unwrap();
             let (r, st) = run_loudnorm(args, rate, &input, Chunk::Fixed(1024));
             assert_eq!(r.rate, R, "{what}: dynamic mode puts out 192 kHz");
-            assert!(r.samples().abs_diff(theirs.planes[0].len()) <= 1, "{what}: length");
+            assert_eq!(r.samples(), theirs.planes[0].len(), "{what}: length");
             let ours_back = run("aresample", &rate.to_string(), R, &r.planes, Chunk::Fixed(8192));
+            assert_eq!(ours_back.samples(), back.planes[0].len(), "{what}: length at the input rate");
+            for c in 0..ch {
+                let p = psnr_db(&r.planes[c], &theirs.planes[c]);
+                if swr_bit_exact() {
+                    let same = r.planes[c].iter().zip(&theirs.planes[c]).all(|(a, b)| a.to_bits() == b.to_bits());
+                    assert!(same, "{what}, channel {c}: not the bits of ffmpeg at 192 kHz ({p:.1} dB)");
+                } else {
+                    // rounding noise of the resampler, through the gain of the filter
+                    assert!(p >= 80.0, "{what}, channel {c}: PSNR {p:.1} dB at 192 kHz");
+                }
+                let p = psnr_db(&ours_back.planes[c], &back.planes[c]);
+                let bound = if swr_bit_exact() { 110.0 } else { 80.0 };
+                assert!(p >= bound, "{what}, channel {c}: PSNR {p:.1} dB at the input rate");
+            }
             for (name, a, b, rate) in
                 [("192 kHz", &r.planes, &theirs.planes, R), ("input rate", &ours_back.planes, &back.planes, rate)]
             {

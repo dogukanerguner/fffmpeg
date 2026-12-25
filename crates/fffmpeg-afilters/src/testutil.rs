@@ -57,8 +57,13 @@ impl Run {
         match f {
             Frame::Audio(a) => {
                 self.rate = a.sample_rate;
+                // filters put out planar f32, or f64 where they compute in double precision
+                let mut a = a;
+                if a.data.format() == fffmpeg_core::SampleFormat::F64 {
+                    a.data = fffmpeg_core::AudioData::F32(a.data.to_f32());
+                }
                 let p = planes(&a);
-                assert_eq!(a.data.format(), fffmpeg_core::SampleFormat::F32, "filters must output F32");
+                assert_eq!(a.data.format(), fffmpeg_core::SampleFormat::F32, "filters must output F32 or F64");
                 if self.planes.is_empty() {
                     self.planes = vec![Vec::new(); p.len()];
                 }
@@ -408,6 +413,25 @@ pub fn ffmpeg_version() -> Option<(u32, u32)> {
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().and_then(|m| m.parse().ok()).unwrap_or(0);
     Some((major, minor))
+}
+
+/// True where the resampler has been verified to produce the bits of the installed
+/// ffmpeg's libswresample: ffmpeg 8 on AArch64 macOS. Elsewhere (other CPUs sum in
+/// another order, other C libraries round `sin` differently) the comparison tests
+/// fall back to a bound on the difference.
+pub fn swr_bit_exact() -> bool {
+    cfg!(all(target_arch = "aarch64", target_os = "macos")) && ffmpeg_version().is_some_and(|v| v.0 == 8)
+}
+
+/// Peak signal-to-noise ratio in dB of `a` against `b` for a full scale of 1.0; the
+/// lengths must agree.
+pub fn psnr_db(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len(), "lengths differ");
+    let e: f64 = a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum();
+    if e == 0.0 {
+        return f64::INFINITY;
+    }
+    -10.0 * (e / a.len().max(1) as f64).log10()
 }
 
 /// The raw output bytes (sample format `fmt`, e.g. `f32le`) and stderr of an ffmpeg run.

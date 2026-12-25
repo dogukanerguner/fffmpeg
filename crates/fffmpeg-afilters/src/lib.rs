@@ -41,6 +41,7 @@ pub mod fireq;
 pub mod mix;
 pub mod resample;
 pub mod sources;
+pub mod swr;
 pub mod tempo;
 
 pub mod analysis;
@@ -142,6 +143,15 @@ mod tests {
                 for (pad, fr) in &out {
                     assert!(*pad < outs.len(), "{}: bad output pad", d.name);
                     if let fffmpeg_core::Frame::Audio(a) = fr {
+                        // planar f32, or f64 from the filters that work in double precision
+                        let a = &match a.data.format() {
+                            fffmpeg_core::SampleFormat::F64 => {
+                                let mut c = a.clone();
+                                c.data = fffmpeg_core::AudioData::F32(c.data.to_f32());
+                                c
+                            }
+                            _ => a.clone(),
+                        };
                         assert_eq!(a.data.format(), fffmpeg_core::SampleFormat::F32, "{}", d.name);
                         let p = crate::util::planes(a);
                         assert_eq!(

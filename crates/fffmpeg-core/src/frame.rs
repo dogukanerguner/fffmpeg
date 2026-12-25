@@ -303,6 +303,18 @@ pub struct AudioFrame {
     /// format: the normalisation of a channel mixing matrix, which (like ffmpeg) is
     /// only applied then. 1.0 = none.
     pub int_gain: f32,
+    /// When not empty: the frame is several frames merged into one, and these are
+    /// their lengths in samples, in order. ffmpeg would have passed them on one by
+    /// one, which matters where its processing depends on the frame boundaries (the
+    /// output blocks of `aresample`, and the conversion of floating point to 16-bit
+    /// integers, see [`AudioData::convert_swr_blocks`]). A filter that builds new
+    /// frames simply leaves this empty.
+    pub blocks: Vec<u32>,
+    /// ffmpeg would hold these samples in a *planar* floating-point format at this
+    /// point: they come from a decoder that produces one (MP3, AAC, AC-3 ...) or from
+    /// the resampler. Its conversion to 16-bit integers depends on that on AArch64
+    /// (see [`AudioData::convert_swr_blocks`]).
+    pub planar_float: bool,
 }
 
 impl AudioFrame {
@@ -315,6 +327,8 @@ impl AudioFrame {
             channel_mask: 0,
             downmix: None,
             int_gain: 1.0,
+            blocks: Vec::new(),
+            planar_float: false,
         }
     }
     pub fn silence(format: SampleFormat, channels: usize, samples: usize, sample_rate: u32) -> AudioFrame {

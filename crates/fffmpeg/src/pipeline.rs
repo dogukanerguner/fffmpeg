@@ -756,15 +756,21 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
             }
         }
         MediaType::Audio => {
-            // channels first: the mixer sees the layout and the downmix levels of the
-            // decoded frames, and a downmix leaves fewer channels to resample
-            if let Some(c) = fo.get_for("ac", id) {
-                let n: u16 = c.parse().map_err(|_| Error::arg(format!("invalid channel count '{c}'")))?;
-                parts.push(format!("achannels={n}:normalize=auto"));
-            }
-            if let Some(r) = fo.get_for("ar", id) {
-                let hz = parse_size(r).ok_or_else(|| Error::arg(format!("invalid sample rate '{r}'")))?;
-                parts.push(format!("aresample={hz}"));
+            let ac = match fo.get_for("ac", id) {
+                Some(c) => Some(c.parse::<u16>().map_err(|_| Error::arg(format!("invalid channel count '{c}'")))?),
+                None => None,
+            };
+            let ar = match fo.get_for("ar", id) {
+                Some(r) => Some(parse_size(r).ok_or_else(|| Error::arg(format!("invalid sample rate '{r}'")))?),
+                None => None,
+            };
+            match (ac, ar) {
+                // both at once are one conversion for ffmpeg, which decides whether to
+                // mix or to resample first
+                (Some(n), Some(hz)) => parts.push(format!("aresample={hz}:ac={n}")),
+                (Some(n), None) => parts.push(format!("achannels={n}:normalize=auto")),
+                (None, Some(hz)) => parts.push(format!("aresample={hz}")),
+                (None, None) => {}
             }
             if let Some(v) = fo.get_for("vol", id) {
                 let n: f64 = v.parse().map_err(|_| Error::arg(format!("invalid volume '{v}'")))?;
@@ -1015,6 +1021,10 @@ fn run_decoder(
                 next_pts = Some((a.pts.unwrap() + a.duration(), a.time_base));
             }
         }
+        // ffmpeg's decoders of compressed audio produce planar float (PCM is packed)
+        if let Frame::Audio(a) = &mut frame {
+            a.planar_float = a.format() == SampleFormat::F32 && !job.stream.params.codec_id.is_pcm();
+        }
         // trimming (accurate seek / input duration)
         let t_us = rescale(frame.pts().unwrap_or(0), frame.time_base(), Rational::MICROS);
         match &mut frame {
@@ -1100,8 +1110,16 @@ fn run_decoder(
                         _ => false,
                     };
                 if contiguous {
+                    // remember where the frames met: ffmpeg hands them on one by one
+                    let (pn, an) = (p.samples() as u32, a.samples() as u32);
                     match p.data.try_append(a.data) {
-                        Ok(()) => p,
+                        Ok(()) => {
+                            if p.blocks.is_empty() {
+                                p.blocks.push(pn);
+                            }
+                            p.blocks.push(an);
+                            p
+                        }
                         Err(data) => {
                             if !handle(Frame::Audio(p), sinks) {
                                 return false;
@@ -1611,12 +1629,11 @@ fn encode_frame(
             st.last_pts = Some(pts);
         }
         Frame::Audio(a) => {
-            // A channel mixing matrix is normalised only when the audio passes through
-            // an integer format (ffmpeg's rule: integer output, or 8 / 16 bit input).
+            // A channel mixing matrix is normalised only when the audio leaves in an
+            // integer format (swresample's rule; whenever it mixes in integers the
+            // output is an integer format as well).
             if a.int_gain != 1.0 {
-                let integer =
-                    !st.sample_fmt.is_float() || matches!(src_fmt, Some(SampleFormat::U8 | SampleFormat::S16));
-                if integer {
+                if !st.sample_fmt.is_float() {
                     let gain = a.int_gain;
                     let mut data = std::mem::replace(&mut a.data, fffmpeg_core::AudioData::F32(Vec::new()))
                         .convert(SampleFormat::F32);
@@ -1630,8 +1647,12 @@ fn encode_frame(
                 a.int_gain = 1.0;
             }
             if a.format() != st.sample_fmt {
-                a.data = a.data.convert(st.sample_fmt);
+                // The conversion ffmpeg performs at the end of its filter graph (an
+                // automatically inserted aresample): rounded like libswresample, one
+                // block per frame ffmpeg would have seen.
+                a.data = a.data.convert_swr_blocks(st.sample_fmt, &a.blocks, a.planar_float);
             }
+            a.blocks.clear();
         }
     }
     let enc = st.enc.as_mut().unwrap();

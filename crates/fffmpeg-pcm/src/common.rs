@@ -4,8 +4,17 @@ use crate::pcm::pcm_layout;
 use fffmpeg_core::rational::rescale_floor;
 use fffmpeg_core::{CodecId, CodecParameters, Error, Input, MediaType, Packet, Rational, Result, Stream};
 
-/// Sample frames per packet for block based (PCM / ADPCM) payloads.
+/// Sample frames per packet for ADPCM payloads.
 pub(crate) const PACKET_FRAMES: usize = 4096;
+
+/// Sample frames per packet of plain PCM, as ffmpeg's WAV, AU and raw PCM demuxers
+/// cut it: about a tenth of a second, rounded down to a power of two (4096 at 44.1
+/// and 48 kHz, 16384 at 192 kHz, 512 at 8 kHz). The frame boundaries are visible
+/// downstream wherever ffmpeg's processing depends on them (the output blocks of its
+/// resampler), so they are kept the same.
+pub(crate) fn pcm_packet_frames(sample_rate: u32) -> usize {
+    1usize << (sample_rate / 10).max(1).ilog2()
+}
 
 /// Reads a contiguous region of constant-size blocks as packets.
 ///
@@ -34,8 +43,9 @@ impl Chunker {
             }
             _ => 1,
         };
-        // about 4096 frames, but never more than ~1 MiB for absurdly wide frames
-        let packet_blocks = (PACKET_FRAMES / block_samples as usize).min((1 << 20) / block).max(1);
+        // never more than ~1 MiB for absurdly wide frames
+        let frames = if block_samples == 1 { pcm_packet_frames(params.sample_rate) } else { PACKET_FRAMES };
+        let packet_blocks = (frames / block_samples as usize).min((1 << 20) / block).max(1);
         Chunker {
             input,
             start,

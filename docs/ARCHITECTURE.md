@@ -121,7 +121,8 @@ option names) so existing command lines keep working.
 
 ## Filters
 
-* Audio on links is always `SampleFormat::F32`; video arrives in one of
+* Audio on links is `SampleFormat::F32`, except that graph outputs and filters that opt in
+  (`takes_any_sample_format`: `aresample`, `aformat`, `anull`) keep the incoming format and `loudnorm` emits F64; video arrives in one of
   `accepted_pix_fmts` (the graph inserts conversions).
 * Options arrive as an `Options` dictionary; positional arguments are mapped to the
   names listed in `FilterDesc::positional`.

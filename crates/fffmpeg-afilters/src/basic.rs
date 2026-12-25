@@ -32,9 +32,27 @@ fn emit_chunked(mut data: Vec<Vec<f32>>, rate: u32, pts: i64, max: usize, out: &
 // anull / acopy / asplit
 // ---------------------------------------------------------------------------------------
 
+/// `anull` / `acopy`: the frames pass as they are, in whatever sample format they
+/// have (ffmpeg does not convert there either).
 struct ANull;
-impl Dsp for ANull {
-    fn run(&mut self, _ch: &mut [Vec<f32>], _ctx: &Ctx) {}
+
+impl Filter for ANull {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        Ok(vec![audio_inputs(inputs, 1, "anull")?])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        out.push((0, frame));
+        Ok(())
+    }
 }
 
 struct ASplit {
@@ -991,11 +1009,9 @@ impl Filter for ASetNSamples {
 }
 
 pub fn register(reg: &mut Registry) {
-    reg.add_filter(desc("anull", "Pass the source unchanged to the output.", "A->A", &[], |_| {
-        crate::util::simple(ANull)
-    }));
+    reg.add_filter(desc("anull", "Pass the source unchanged to the output.", "A->A", &[], |_| Ok(Box::new(ANull))));
     reg.add_filter(desc("acopy", "Copy the input audio unchanged to the output.", "A->A", &[], |_| {
-        crate::util::simple(ANull)
+        Ok(Box::new(ANull))
     }));
     reg.add_filter(desc("asplit", "Pass on the audio input to N audio outputs.", "A->N", &["outputs"], |o| {
         Ok(Box::new(ASplit { n: O(o).int_in(&["outputs"], 2, 1, 1024)? as usize }))

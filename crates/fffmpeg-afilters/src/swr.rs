@@ -1,0 +1,1216 @@
+//! The default sample-rate converter: a polyphase FIR resampler that reproduces the
+//! output of libswresample's built-in engine (what `ffmpeg -ar` / `aresample` run),
+//! written from its documented behaviour and from experiments against ffmpeg 8.1.
+//!
+//! # What is reproduced
+//!
+//! * **Filter design.** `filter_size` taps (32) at unity ratio, stretched by
+//!   `1 / factor` when downsampling (`factor = min(out_rate · cutoff / in_rate, 1)`,
+//!   `cutoff` 0.97), rounded up to an even count; a Kaiser window (β = 9) on a sinc;
+//!   every phase scaled by the sum of phase 0. The coefficients are computed in `f64`
+//!   with the same operations in the same order and then stored per internal sample
+//!   format: 15-bit fixed point (`i16`), `f32` or `f64`.
+//! * **Phases.** `2^phase_shift` (1024) phases, or with `exact_rational` (the default)
+//!   `out_rate / gcd` phases when that is not more: then every output instant has its
+//!   own filter. Otherwise the two neighbouring phases are blended (`linear_interp`,
+//!   the default) or the lower one is used.
+//! * **Position arithmetic.** Integer phase index plus a remainder in units of
+//!   `1 / src_incr`, stepped exactly like swresample's `dst_incr` / `frac`.
+//! * **Edges.** The first `filter_length` input samples are mirrored around the first
+//!   sample to form the history before the stream; nothing is produced until
+//!   `filter_length + 1` samples have arrived (a shorter stream produces nothing at
+//!   all, as with ffmpeg). At the end half of the remaining samples are mirrored
+//!   behind the last one. Output sample `n` is centred on input position
+//!   `n · in_rate / out_rate`; the stream needs no delay compensation.
+//! * **Summation order.** Integer arithmetic is exact. Floating-point sums are not
+//!   associative, so the dot products add in the order of swresample's kernel for the
+//!   CPU at hand ([`SumOrder`]): its NEON / C code on AArch64 (verified bit for bit
+//!   against ffmpeg 8.1 on Apple silicon), its SSE / AVX / FMA3 code on x86-64.
+//!
+//! Every block of output corresponds to one `swr_convert` call of ffmpeg's `aresample`
+//! when the input arrives in the same frames, which matters for the conversion to
+//! 16-bit integers afterwards (see `fffmpeg_core::sample::AudioData::convert_swr`).
+use fffmpeg_core::{Error, Result};
+use rayon::prelude::*;
+
+/// Window of the prototype filter (`filter_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterType {
+    Cubic,
+    BlackmanNuttall,
+    Kaiser,
+}
+
+/// The resampling options of swresample, with its defaults.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwrConfig {
+    /// Taps per phase at unity ratio.
+    pub filter_size: u32,
+    /// log2 of the phase count.
+    pub phase_shift: u32,
+    /// Blend neighbouring phases when the ratio does not fit the phase count.
+    pub linear_interp: bool,
+    /// Use exactly `out_rate / gcd(in_rate, out_rate)` phases when that is not more
+    /// than `2^phase_shift`.
+    pub exact_rational: bool,
+    /// −6 dB point as a fraction of the lower Nyquist frequency; `0` = 0.97.
+    pub cutoff: f64,
+    pub filter_type: FilterType,
+    pub kaiser_beta: f64,
+}
+
+impl Default for SwrConfig {
+    fn default() -> Self {
+        SwrConfig {
+            filter_size: 32,
+            phase_shift: 10,
+            linear_interp: true,
+            exact_rational: true,
+            cutoff: 0.0,
+            filter_type: FilterType::Kaiser,
+            kaiser_beta: 9.0,
+        }
+    }
+}
+
+/// The order in which a floating-point dot product is summed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SumOrder {
+    /// swresample on AArch64. `f32`, one filter per output: four lanes of fused
+    /// multiply-adds over the taps up to a multiple of eight (of four below eight),
+    /// reduced as `(a0 + a1) + (a2 + a3)`, the remaining taps fused one by one. All
+    /// other cases (C code built with contraction): fused multiply-adds, two alternating
+    /// accumulators for `f64` with one filter, one accumulator per filter when blending.
+    Neon,
+    /// swresample's x86 kernels: `wide` selects the 256-bit ones (8 `f32` / 4 `f64`
+    /// lanes, folded in halves first) over the 128-bit ones (4 / 2 lanes), `fused` the
+    /// FMA3 ones. Lanes are reduced as `(a0 + a2) + (a1 + a3)`. Blending happens per
+    /// lane, before the reduction.
+    X86 { wide: bool, fused: bool },
+}
+
+impl SumOrder {
+    /// The order ffmpeg's swresample uses on this CPU: NEON on AArch64 (and on any
+    /// other non-x86 target, where it is as good a definition as any); on x86-64 FMA3
+    /// when the CPU has AVX2 and FMA, AVX when it has AVX, otherwise SSE. `FFFMPEG_SIMD`
+    /// lowers it like every other kernel choice.
+    pub fn host() -> SumOrder {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use fffmpeg_core::cpu::{detected, tier, Tier};
+            if tier() >= Tier::Avx2 {
+                return SumOrder::X86 { wide: true, fused: true };
+            }
+            let avx = tier() == detected() && std::arch::is_x86_feature_detected!("avx");
+            SumOrder::X86 { wide: avx, fused: false }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            SumOrder::Neon
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// numeric helpers
+// ---------------------------------------------------------------------------------------
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a.abs()
+}
+
+/// Reduce `num / den` to lowest terms; when a term exceeds `max`, the best
+/// approximation with both terms within `max` (continued fractions, with the last
+/// semi-convergent when it is closer). The flag says whether the result is exact.
+fn reduce(num: i64, den: i64, max: i64) -> (i64, i64, bool) {
+    let g = gcd(num, den);
+    let (mut num, mut den) = if g != 0 { (num / g, den / g) } else { (num, den) };
+    let (mut prev, mut cur) = ((0i64, 1i64), (1i64, 0i64));
+    if num <= max && den <= max {
+        return (num, den, true);
+    }
+    while den != 0 {
+        let x = num / den;
+        let rest = num - den * x;
+        let next = (x * cur.0 + prev.0, x * cur.1 + prev.1);
+        if next.0 > max || next.1 > max {
+            let mut x = x;
+            if cur.0 != 0 {
+                x = (max - prev.0) / cur.0;
+            }
+            if cur.1 != 0 {
+                x = x.min((max - prev.1) / cur.1);
+            }
+            if den as i128 * (2 * x as i128 * cur.1 as i128 + prev.1 as i128) > num as i128 * cur.1 as i128 {
+                cur = (x * cur.0 + prev.0, x * cur.1 + prev.1);
+            }
+            return (cur.0, cur.1, false);
+        }
+        prev = cur;
+        cur = next;
+        num = den;
+        den = rest;
+    }
+    (cur.0, cur.1, true)
+}
+
+/// Horner evaluation, highest coefficient last, multiply and add as separate
+/// (unfused) operations.
+fn horner(c: &[f64], x: f64) -> f64 {
+    let mut s = c[c.len() - 1];
+    for v in c[..c.len() - 1].iter().rev() {
+        s *= x;
+        s += *v;
+    }
+    s
+}
+
+/// Modified Bessel function of the first kind, order zero: the minimax rational
+/// approximations of Blair and Edwards (Chalk River Report AECL-4928, 1974), the
+/// ones Boost.Math's `bessel_i0` used and ffmpeg's `av_bessel_i0` evaluates. The same
+/// coefficients and evaluation order are needed to arrive at the same filter.
+pub(crate) fn bessel_i0(x: f64) -> f64 {
+    #[allow(clippy::excessive_precision)]
+    const P1: [f64; 15] = [
+        -2.2335582639474375249e+15,
+        -5.5050369673018427753e+14,
+        -3.2940087627407749166e+13,
+        -8.4925101247114157499e+11,
+        -1.1912746104985237192e+10,
+        -1.0313066708737980747e+08,
+        -5.9545626019847898221e+05,
+        -2.4125195876041896775e+03,
+        -7.0935347449210549190e+00,
+        -1.5453977791786851041e-02,
+        -2.5172644670688975051e-05,
+        -3.0517226450451067446e-08,
+        -2.6843448573468483278e-11,
+        -1.5982226675653184646e-14,
+        -5.2487866627945699800e-18,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const Q1: [f64; 6] = [
+        -2.2335582639474375245e+15,
+        7.8858692566751002988e+12,
+        -1.2207067397808979846e+10,
+        1.0377081058062166144e+07,
+        -4.8527560179962773045e+03,
+        1.0,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const P2: [f64; 7] = [
+        -2.2210262233306573296e-04,
+        1.3067392038106924055e-02,
+        -4.4700805721174453923e-01,
+        5.5674518371240761397e+00,
+        -2.3517945679239481621e+01,
+        3.1611322818701131207e+01,
+        -9.6090021968656180000e+00,
+    ];
+    #[allow(clippy::excessive_precision)]
+    const Q2: [f64; 8] = [
+        -5.5194330231005480228e-04,
+        3.2547697594819615062e-02,
+        -1.1151759188741312645e+00,
+        1.3982595353892851542e+01,
+        -6.0228002066743340583e+01,
+        8.5539563258012929600e+01,
+        -3.1446690275135491500e+01,
+        1.0,
+    ];
+    if x == 0.0 {
+        return 1.0;
+    }
+    let x = x.abs();
+    if x <= 15.0 {
+        let y = x * x;
+        horner(&P1, y) / horner(&Q1, y)
+    } else {
+        let y = 1.0 / x - 1.0 / 15.0;
+        let r = horner(&P2, y) / horner(&Q2, y);
+        x.exp() / x.sqrt() * r
+    }
+}
+
+/// The prototype filter: one row of `taps` values per computed phase (all of them for
+/// an odd phase count, the first half plus one otherwise: the rest are mirror images)
+/// and the normalisation (the sum of phase 0).
+fn prototype(taps: usize, phases: usize, factor: f64, kind: FilterType, beta: f64) -> (Vec<Vec<f64>>, f64) {
+    use std::f64::consts::PI;
+    let factor = factor.min(1.0);
+    let rows = if phases % 2 == 1 { phases } else { phases / 2 + 1 };
+    let center = (taps as i64 - 1) / 2;
+    let mut tab = vec![vec![0.0f64; taps]; rows];
+    let mut norm = 0.0f64;
+    for (ph, row) in tab.iter_mut().enumerate() {
+        // sin(x) of the sinc alternates in sign from tap to tap when the taps are one
+        // period apart; it is computed once per phase then
+        let mut s = if factor == 1.0 {
+            (PI * ph as f64 / phases as f64).sin() * if center & 1 == 1 { 1.0 } else { -1.0 }
+        } else {
+            0.0
+        };
+        for (i, t) in row.iter_mut().enumerate() {
+            let pos = (i as i64 - center) as f64 - ph as f64 / phases as f64;
+            let x = PI * pos * factor;
+            let mut y = if x == 0.0 {
+                1.0
+            } else if factor == 1.0 {
+                s / x
+            } else {
+                x.sin() / x
+            };
+            match kind {
+                FilterType::Cubic => {
+                    let d = -0.5f64;
+                    let x = (pos * factor).abs();
+                    y = if x < 1.0 {
+                        1.0 - 3.0 * x * x + 2.0 * x * x * x + d * (-x * x + x * x * x)
+                    } else {
+                        d * (-4.0 + 8.0 * x - 5.0 * x * x + x * x * x)
+                    };
+                }
+                FilterType::BlackmanNuttall => {
+                    let w = 2.0 * x / (factor * taps as f64);
+                    let t = -w.cos();
+                    y *= 0.3635819 - 0.4891775 * t + 0.1365995 * (2.0 * t * t - 1.0)
+                        - 0.0106411 * (4.0 * t * t * t - 3.0 * t);
+                }
+                FilterType::Kaiser => {
+                    let w = 2.0 * x / (factor * taps as f64 * PI);
+                    // 1 - w² as one fused operation, as ffmpeg's build evaluates it
+                    y *= bessel_i0(beta * (-w).mul_add(w, 1.0).max(0.0).sqrt());
+                }
+            }
+            *t = y;
+            s = -s;
+            if ph == 0 {
+                norm += y;
+            }
+        }
+    }
+    (tab, norm)
+}
+
+// ---------------------------------------------------------------------------------------
+// sample types
+// ---------------------------------------------------------------------------------------
+
+/// A filter bank and the constants of the position arithmetic.
+struct Kernel<C> {
+    /// `(phases + 1) * alloc` coefficients; row `phases` is row 0 moved one tap later
+    /// (the upper neighbour of the last phase when blending).
+    bank: Vec<C>,
+    alloc: usize,
+    taps: usize,
+    phases: i64,
+    src_incr: i64,
+    dst_incr: i64,
+    dst_incr_div: i64,
+    dst_incr_mod: i64,
+    order: SumOrder,
+}
+
+/// Where the next output sample is taken from.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pos {
+    /// First input sample of the filter window, relative to the buffer.
+    sample: usize,
+    /// Phase, `0..phases`.
+    index: i64,
+    /// Remainder of the phase in units of `1 / src_incr`.
+    frac: i64,
+}
+
+impl<C> Kernel<C> {
+    #[inline(always)]
+    fn advance(&self, p: &mut Pos) {
+        p.frac += self.dst_incr_mod;
+        p.index += self.dst_incr_div;
+        if p.frac >= self.src_incr {
+            p.frac -= self.src_incr;
+            p.index += 1;
+        }
+        while p.index >= self.phases {
+            p.sample += 1;
+            p.index -= self.phases;
+        }
+    }
+}
+
+/// A sample type the resampler can work in (swresample's internal formats).
+pub trait SwrSample: Copy + Default + PartialEq + Send + Sync + 'static {
+    /// Type of a filter coefficient.
+    type Coef: Copy + Default + PartialEq + Send + Sync + 'static;
+    /// Store prototype value `v` (already scaled by `1 / norm` in the caller's
+    /// expression `v * scale / norm`).
+    #[doc(hidden)]
+    fn coef(v: f64, norm: f64) -> Self::Coef;
+    /// One output sample from one filter.
+    #[doc(hidden)]
+    fn dot(order: SumOrder, src: &[Self], f: &[Self::Coef]) -> Self;
+    /// One output sample blended from two neighbouring filters.
+    #[doc(hidden)]
+    fn dot2(order: SumOrder, src: &[Self], f1: &[Self::Coef], f2: &[Self::Coef], frac: i64, src_incr: i64) -> Self;
+    /// Fill `out` starting at `pos` with the fastest code for this CPU; the default is
+    /// the portable loop.
+    #[doc(hidden)]
+    fn run(k: &KernelRef<'_, Self>, src: &[Self], out: &mut [Self], pos: Pos, blend: bool) -> Pos {
+        run_portable(k, src, out, pos, blend)
+    }
+}
+
+/// Opaque handle on a filter bank (part of the [`SwrSample`] plumbing).
+#[doc(hidden)]
+pub struct KernelRef<'a, T: SwrSample>(&'a Kernel<T::Coef>);
+
+/// The reference loop: [`SwrSample::dot`] / [`SwrSample::dot2`] per output sample.
+#[inline(always)]
+fn run_portable<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], mut pos: Pos, blend: bool) -> Pos {
+    let k = k.0;
+    let (taps, alloc) = (k.taps, k.alloc);
+    for o in out.iter_mut() {
+        let x = &src[pos.sample..pos.sample + taps];
+        let row = pos.index as usize * alloc;
+        *o = if blend {
+            T::dot2(
+                k.order,
+                x,
+                &k.bank[row..row + taps],
+                &k.bank[row + alloc..row + alloc + taps],
+                pos.frac,
+                k.src_incr,
+            )
+        } else {
+            T::dot(k.order, x, &k.bank[row..row + taps])
+        };
+        k.advance(&mut pos);
+    }
+    pos
+}
+
+/// [`run_portable`] compiled for AVX2 + FMA: the lane arithmetic of the x86 orders
+/// becomes 256-bit code and `mul_add` one instruction, with the bits of the portable
+/// build (which calls a software `fma` there).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+fn run_fma<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], pos: Pos, blend: bool) -> Pos {
+    run_portable(k, src, out, pos, blend)
+}
+
+/// Dispatch for the floating-point types on x86-64.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn run_x86<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], pos: Pos, blend: bool) -> Pos {
+    use fffmpeg_core::cpu::{tier, Tier};
+    if tier() >= Tier::Avx2 {
+        // SAFETY: the tier says the CPU has AVX2 and FMA.
+        return unsafe { run_fma(k, src, out, pos, blend) };
+    }
+    run_portable(k, src, out, pos, blend)
+}
+
+impl SwrSample for i16 {
+    type Coef = i16;
+    fn coef(v: f64, norm: f64) -> i16 {
+        // rounded to single precision first, then to the nearest integer (ties to even)
+        ((v * 32768.0 / norm) as f32).round_ties_even().clamp(-32768.0, 32767.0) as i16
+    }
+    #[inline(always)]
+    fn dot(_: SumOrder, src: &[i16], f: &[i16]) -> i16 {
+        let mut v: i32 = 1 << 14;
+        for (s, c) in src.iter().zip(f) {
+            v = v.wrapping_add(*s as i32 * *c as i32);
+        }
+        (v >> 15).clamp(-32768, 32767) as i16
+    }
+    #[inline(always)]
+    fn dot2(_: SumOrder, src: &[i16], f1: &[i16], f2: &[i16], frac: i64, src_incr: i64) -> i16 {
+        let (mut v, mut v2): (i32, i32) = (1 << 14, 1 << 14);
+        for ((s, a), b) in src.iter().zip(f1).zip(f2) {
+            v = v.wrapping_add(*s as i32 * *a as i32);
+            v2 = v2.wrapping_add(*s as i32 * *b as i32);
+        }
+        let d = (v2.wrapping_sub(v) as i64 * frac / src_incr) as i32;
+        (v.wrapping_add(d) >> 15).clamp(-32768, 32767) as i16
+    }
+}
+
+/// The lane arithmetic shared by `f32` and `f64`; `$w4` is the lane count of the
+/// 128-bit x86 kernels (the 256-bit ones have twice as many).
+macro_rules! float_sample {
+    ($t:ty, $narrow:expr, $neon_dot:ident) => {
+        impl SwrSample for $t {
+            type Coef = $t;
+            fn coef(v: f64, norm: f64) -> $t {
+                (v * 1.0 / norm) as $t
+            }
+            #[inline(always)]
+            fn dot(order: SumOrder, src: &[$t], f: &[$t]) -> $t {
+                match order {
+                    SumOrder::Neon => $neon_dot(src, f),
+                    SumOrder::X86 { wide, fused } => {
+                        const N: usize = $narrow;
+                        if wide {
+                            let a = lanes::<$t, { 2 * N }>(src, f, fused);
+                            let mut h = [0.0; N];
+                            for j in 0..N {
+                                h[j] = a[j] + a[j + N];
+                            }
+                            hsum(&h)
+                        } else {
+                            hsum(&lanes::<$t, N>(src, f, fused))
+                        }
+                    }
+                }
+            }
+            #[inline(always)]
+            fn dot2(order: SumOrder, src: &[$t], f1: &[$t], f2: &[$t], frac: i64, src_incr: i64) -> $t {
+                match order {
+                    SumOrder::Neon => {
+                        let (mut v, mut v2) = (0.0 as $t, 0.0 as $t);
+                        for ((s, a), b) in src.iter().zip(f1).zip(f2) {
+                            v = s.mul_add(*a, v);
+                            v2 = s.mul_add(*b, v2);
+                        }
+                        // blended in double precision, the product fused into the sum
+                        let inv = 1.0 / src_incr as f64;
+                        (((v2 - v) as f64) * inv).mul_add(frac as f64, v as f64) as $t
+                    }
+                    SumOrder::X86 { wide, fused } => {
+                        const N: usize = $narrow;
+                        let (mut a, mut b) = ([0.0 as $t; N], [0.0 as $t; N]);
+                        if wide {
+                            let (wa, wb) =
+                                (lanes::<$t, { 2 * N }>(src, f1, fused), lanes::<$t, { 2 * N }>(src, f2, fused));
+                            for j in 0..N {
+                                a[j] = wa[j] + wa[j + N];
+                                b[j] = wb[j] + wb[j + N];
+                            }
+                        } else {
+                            a = lanes::<$t, N>(src, f1, fused);
+                            b = lanes::<$t, N>(src, f2, fused);
+                        }
+                        let w = frac as $t * (1.0 / src_incr as $t);
+                        for j in 0..N {
+                            let d = b[j] - a[j];
+                            a[j] = if fused { d.mul_add(w, a[j]) } else { a[j] + d * w };
+                        }
+                        hsum(&a)
+                    }
+                }
+            }
+            #[inline]
+            fn run(k: &KernelRef<'_, $t>, src: &[$t], out: &mut [$t], pos: Pos, blend: bool) -> Pos {
+                <$t as FastRun>::fast(k, src, out, pos, blend)
+            }
+        }
+    };
+}
+
+/// Floating-point operations the lane code needs.
+trait Flt: Copy + Default + std::ops::Add<Output = Self> + std::ops::Mul<Output = Self> {
+    fn fma(self, b: Self, acc: Self) -> Self;
+}
+impl Flt for f32 {
+    #[inline(always)]
+    fn fma(self, b: f32, acc: f32) -> f32 {
+        self.mul_add(b, acc)
+    }
+}
+impl Flt for f64 {
+    #[inline(always)]
+    fn fma(self, b: f64, acc: f64) -> f64 {
+        self.mul_add(b, acc)
+    }
+}
+
+/// `W` accumulators over blocks of `W` taps; a short last block is padded with zeros
+/// (swresample pads its filters to the vector width).
+#[inline(always)]
+fn lanes<T: Flt, const W: usize>(src: &[T], f: &[T], fused: bool) -> [T; W] {
+    let mut acc = [T::default(); W];
+    let (sc, fc) = (src.chunks_exact(W), f.chunks_exact(W));
+    let (sr, fr) = (sc.remainder(), fc.remainder());
+    for (s, c) in sc.zip(fc) {
+        for j in 0..W {
+            acc[j] = if fused { s[j].fma(c[j], acc[j]) } else { acc[j] + s[j] * c[j] };
+        }
+    }
+    if !sr.is_empty() {
+        let (mut s, mut c) = ([T::default(); W], [T::default(); W]);
+        s[..sr.len()].copy_from_slice(sr);
+        c[..fr.len()].copy_from_slice(fr);
+        for j in 0..W {
+            acc[j] = if fused { s[j].fma(c[j], acc[j]) } else { acc[j] + s[j] * c[j] };
+        }
+    }
+    acc
+}
+
+/// `(a0 + a2) + (a1 + a3)` of four lanes, `a0 + a1` of two.
+#[inline(always)]
+fn hsum<T: Flt, const N: usize>(a: &[T; N]) -> T {
+    if N == 4 {
+        (a[0] + a[2]) + (a[1] + a[3])
+    } else {
+        a[0] + a[1]
+    }
+}
+
+/// [`SumOrder::Neon`] for `f32` with one filter.
+#[inline(always)]
+fn neon_dot_f32(src: &[f32], f: &[f32]) -> f32 {
+    let n = src.len().min(f.len());
+    let vec = if n >= 8 { n & !7 } else { n & !3 };
+    let mut acc = [0.0f32; 4];
+    for (s, c) in src[..vec].chunks_exact(4).zip(f[..vec].chunks_exact(4)) {
+        for j in 0..4 {
+            acc[j] = s[j].mul_add(c[j], acc[j]);
+        }
+    }
+    let mut v = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for (s, c) in src[vec..n].iter().zip(&f[vec..n]) {
+        v = s.mul_add(*c, v);
+    }
+    v
+}
+
+/// [`SumOrder::Neon`] for `f64` with one filter: even taps in one accumulator, odd
+/// taps in the other.
+#[inline(always)]
+fn neon_dot_f64(src: &[f64], f: &[f64]) -> f64 {
+    let (mut v, mut v2) = (0.0f64, 0.0f64);
+    let (sc, fc) = (src.chunks_exact(2), f.chunks_exact(2));
+    let (sr, fr) = (sc.remainder(), fc.remainder());
+    for (s, c) in sc.zip(fc) {
+        v = s[0].mul_add(c[0], v);
+        v2 = s[1].mul_add(c[1], v2);
+    }
+    if let (Some(s), Some(c)) = (sr.first(), fr.first()) {
+        v = s.mul_add(*c, v);
+    }
+    v + v2
+}
+
+float_sample!(f32, 4, neon_dot_f32);
+float_sample!(f64, 2, neon_dot_f64);
+
+/// The per-CPU fast path of a floating-point type.
+trait FastRun: SwrSample {
+    fn fast(k: &KernelRef<'_, Self>, src: &[Self], out: &mut [Self], pos: Pos, blend: bool) -> Pos;
+}
+
+impl FastRun for f64 {
+    #[inline]
+    fn fast(k: &KernelRef<'_, f64>, src: &[f64], out: &mut [f64], pos: Pos, blend: bool) -> Pos {
+        #[cfg(target_arch = "x86_64")]
+        {
+            run_x86(k, src, out, pos, blend)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            run_portable(k, src, out, pos, blend)
+        }
+    }
+}
+
+impl FastRun for f32 {
+    #[inline]
+    fn fast(k: &KernelRef<'_, f32>, src: &[f32], out: &mut [f32], pos: Pos, blend: bool) -> Pos {
+        #[cfg(target_arch = "x86_64")]
+        {
+            run_x86(k, src, out, pos, blend)
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if !blend && k.0.order == SumOrder::Neon && k.0.taps >= 8 {
+                return neon::run_f32(k.0, src, out, pos);
+            }
+            run_portable(k, src, out, pos, blend)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            run_portable(k, src, out, pos, blend)
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    //! [`SumOrder::Neon`] for `f32` with one filter, four output samples at a time.
+    //! Each output keeps its own accumulator, fed in the order of
+    //! [`neon_dot_f32`](super::neon_dot_f32), so the result has the same bits; only the
+    //! four dependency chains overlap.
+    use super::{Kernel, Pos};
+    use core::arch::aarch64::*;
+
+    /// `(a0 + a1) + (a2 + a3)`.
+    #[inline(always)]
+    fn reduce(a: float32x4_t) -> f32 {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { vpadds_f32(vget_low_f32(vpaddq_f32(a, a))) }
+    }
+
+    pub(super) fn run_f32(k: &Kernel<f32>, src: &[f32], out: &mut [f32], mut pos: Pos) -> Pos {
+        let (taps, alloc) = (k.taps, k.alloc);
+        let vec = taps & !7;
+        debug_assert!(vec >= 8);
+        let mut quads = out.chunks_exact_mut(4);
+        for q in &mut quads {
+            let mut x: [&[f32]; 4] = [&[]; 4];
+            let mut c: [&[f32]; 4] = [&[]; 4];
+            for j in 0..4 {
+                let row = pos.index as usize * alloc;
+                x[j] = &src[pos.sample..pos.sample + taps];
+                c[j] = &k.bank[row..row + taps];
+                k.advance(&mut pos);
+            }
+            // SAFETY: every slice holds `taps >= vec` floats and `i + 4 <= vec`.
+            unsafe {
+                let mut acc = [vdupq_n_f32(0.0); 4];
+                let mut i = 0;
+                while i < vec {
+                    for j in 0..4 {
+                        acc[j] = vfmaq_f32(acc[j], vld1q_f32(x[j].as_ptr().add(i)), vld1q_f32(c[j].as_ptr().add(i)));
+                    }
+                    i += 4;
+                }
+                for j in 0..4 {
+                    let mut v = reduce(acc[j]);
+                    for (s, f) in x[j][vec..].iter().zip(&c[j][vec..]) {
+                        v = s.mul_add(*f, v);
+                    }
+                    q[j] = v;
+                }
+            }
+        }
+        for o in quads.into_remainder() {
+            let row = pos.index as usize * alloc;
+            *o = super::neon_dot_f32(&src[pos.sample..pos.sample + taps], &k.bank[row..row + taps]);
+            k.advance(&mut pos);
+        }
+        pos
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// the streaming converter
+// ---------------------------------------------------------------------------------------
+
+/// Streaming multi-channel sample-rate converter with swresample's behaviour, working
+/// on samples of type `T` (`i16`, `f32` or `f64`). See the [module docs](self).
+pub struct SwrResampler<T: SwrSample> {
+    in_rate: u32,
+    out_rate: u32,
+    k: Kernel<T::Coef>,
+    blend_allowed: bool,
+    /// Phase of the next output; negative until the stream has started.
+    index: i64,
+    frac: i64,
+    started: bool,
+    flushed: bool,
+    /// Per channel: the input not yet consumed. Once started, `buf[c][0]` is the first
+    /// sample under the filter of the next output.
+    buf: Vec<Vec<T>>,
+    n_out: i64,
+}
+
+impl<T: SwrSample> SwrResampler<T> {
+    /// A converter from `in_rate` to `out_rate` for `channels` channels, summing in
+    /// the order of ffmpeg on this CPU.
+    pub fn new(in_rate: u32, out_rate: u32, channels: usize, cfg: &SwrConfig) -> Result<Self> {
+        Self::with_order(in_rate, out_rate, channels, cfg, SumOrder::host())
+    }
+
+    /// [`SwrResampler::new`] with an explicit summation order.
+    pub fn with_order(in_rate: u32, out_rate: u32, channels: usize, cfg: &SwrConfig, order: SumOrder) -> Result<Self> {
+        if in_rate == 0 || out_rate == 0 {
+            return Err(Error::arg("resampler: sample rates must be positive"));
+        }
+        if channels == 0 || channels > 1024 {
+            return Err(Error::arg("resampler: unsupported channel count"));
+        }
+        if cfg.phase_shift > 24 {
+            return Err(Error::arg("resampler: phase_shift must be between 0 and 24"));
+        }
+        let cutoff = if cfg.cutoff != 0.0 { cfg.cutoff } else { 0.97 };
+        let factor = (out_rate as f64 * cutoff / in_rate as f64).min(1.0);
+        if !(factor > 0.0) || cfg.filter_size as f64 / factor > (i32::MAX / 256) as f64 {
+            return Err(Error::arg("resampler: filter length too large"));
+        }
+        let mut phases = 1i64 << cfg.phase_shift;
+        let mut taps = ((cfg.filter_size as f64 / factor).ceil() as i64).max(1);
+        if taps > 1 {
+            taps = (taps + 1) & !1;
+        }
+        if cfg.exact_rational {
+            let exact = out_rate as i64 / gcd(out_rate as i64, in_rate as i64);
+            if exact <= phases {
+                phases = exact;
+            }
+        }
+        let taps = taps as usize;
+        let alloc = (taps + 7) & !7;
+        let np = phases as usize;
+        if (np + 1).saturating_mul(alloc) > 1 << 28 {
+            return Err(Error::arg("resampler: filter bank too large (lower phase_shift or filter_size)"));
+        }
+        let (tab, norm) = prototype(taps, np, factor, cfg.filter_type, cfg.kaiser_beta);
+        let mut bank = vec![T::Coef::default(); (np + 1) * alloc];
+        for (ph, row) in tab.iter().enumerate() {
+            for (i, v) in row.iter().enumerate() {
+                let c = T::coef(*v, norm);
+                bank[ph * alloc + i] = c;
+                if np % 2 == 0 {
+                    // the second half of the phases mirrors the first
+                    bank[(np - ph) * alloc + taps - 1 - i] = c;
+                }
+            }
+        }
+        // one more row: phase 0 one tap later
+        let last = bank[alloc - 1];
+        bank.copy_within(0..alloc - 1, np * alloc + 1);
+        bank[np * alloc] = last;
+
+        let (mut src_incr, mut dst_incr, exact) =
+            reduce(out_rate as i64, in_rate as i64 * phases, (i32::MAX / 2) as i64);
+        if !exact {
+            return Err(Error::arg(format!("resampler: cannot convert {in_rate} Hz to {out_rate} Hz exactly")));
+        }
+        while dst_incr < (1 << 20) && src_incr < (1 << 20) {
+            dst_incr *= 2;
+            src_incr *= 2;
+        }
+        Ok(SwrResampler {
+            in_rate,
+            out_rate,
+            k: Kernel {
+                bank,
+                alloc,
+                taps,
+                phases,
+                src_incr,
+                dst_incr,
+                dst_incr_div: dst_incr / src_incr,
+                dst_incr_mod: dst_incr % src_incr,
+                order,
+            },
+            blend_allowed: cfg.linear_interp,
+            index: -phases * ((taps as i64 - 1) / 2),
+            frac: 0,
+            started: false,
+            flushed: false,
+            buf: vec![Vec::new(); channels],
+            n_out: 0,
+        })
+    }
+
+    pub fn in_rate(&self) -> u32 {
+        self.in_rate
+    }
+    pub fn out_rate(&self) -> u32 {
+        self.out_rate
+    }
+    pub fn channels(&self) -> usize {
+        self.buf.len()
+    }
+    /// Filter taps per output sample.
+    pub fn taps(&self) -> usize {
+        self.k.taps
+    }
+    /// Number of filter phases.
+    pub fn phases(&self) -> usize {
+        self.k.phases as usize
+    }
+    /// True when neighbouring phases are blended (the ratio does not fit the phases).
+    pub fn blends(&self) -> bool {
+        self.blend_allowed && self.k.dst_incr_mod != 0
+    }
+    /// Output samples produced so far.
+    pub fn output_count(&self) -> i64 {
+        self.n_out
+    }
+
+    /// Feed one block (`input[channel][sample]`) and return whatever output is ready:
+    /// what one `swr_convert` call returns for the same input.
+    pub fn process(&mut self, input: &[Vec<T>]) -> Vec<Vec<T>> {
+        let n = input.first().map_or(0, |c| c.len());
+        self.process_with(n, |c, dst| match input.get(c) {
+            Some(i) => dst.extend_from_slice(&i[..n.min(i.len())]),
+            None => {}
+        })
+    }
+
+    /// [`SwrResampler::process`] for input that is converted on the way in: `fill`
+    /// appends the `n` samples of channel `c` to the buffer it is given (fewer are
+    /// padded with silence).
+    pub fn process_with(&mut self, n: usize, mut fill: impl FnMut(usize, &mut Vec<T>)) -> Vec<Vec<T>> {
+        if self.flushed {
+            return vec![Vec::new(); self.buf.len()];
+        }
+        for (c, b) in self.buf.iter_mut().enumerate() {
+            let want = b.len() + n;
+            b.reserve(n);
+            fill(c, b);
+            b.resize(want, T::default());
+        }
+        self.generate()
+    }
+
+    /// Signal the end of the input and return the remaining output.
+    pub fn flush(&mut self) -> Vec<Vec<T>> {
+        if self.flushed {
+            return vec![Vec::new(); self.buf.len()];
+        }
+        self.flushed = true;
+        let have = self.buf[0].len();
+        let mirror = (have.min(self.k.taps) + 1) / 2;
+        for b in self.buf.iter_mut() {
+            for j in 0..mirror {
+                let v = b[have - j - 1];
+                b.push(v);
+            }
+        }
+        self.generate()
+    }
+
+    /// Build the history before the stream by mirroring around the first sample and
+    /// move to the window of the first output.
+    fn start(&mut self) {
+        let taps = self.k.taps;
+        let mut first = taps as i64;
+        while self.index < 0 {
+            first -= 1;
+            self.index += self.k.phases;
+        }
+        let first = first as usize; // of the stream that begins with `taps` mirrored samples
+        for b in self.buf.iter_mut() {
+            let head: Vec<T> = (1..=taps - first).rev().map(|n| b[n]).collect();
+            b.splice(0..0, head);
+        }
+        self.started = true;
+    }
+
+    fn generate(&mut self) -> Vec<Vec<T>> {
+        let ch = self.buf.len();
+        if !self.started {
+            if self.buf[0].len() < self.k.taps + 1 {
+                return vec![Vec::new(); ch];
+            }
+            self.start();
+        }
+        let k = &self.k;
+        let have = self.buf[0].len() as i64;
+        // outputs whose filter window lies inside the buffer
+        let end_index = (1 + have - k.taps as i64) * k.phases;
+        let delta = (end_index - self.index) as i128 * k.src_incr as i128 - self.frac as i128;
+        let count = ((delta + k.dst_incr as i128 - 1) / k.dst_incr as i128).max(0) as usize;
+        if count == 0 {
+            return vec![Vec::new(); ch];
+        }
+        let blend = self.blend_allowed && (self.frac != 0 || k.dst_incr_mod != 0);
+        let mut pos = Pos { sample: 0, index: self.index, frac: self.frac };
+        while pos.index >= k.phases {
+            pos.sample += 1;
+            pos.index -= k.phases;
+        }
+        let mut out = vec![vec![T::default(); count]; ch];
+        let kr = KernelRef::<T>(k);
+        let end = if ch > 1 && count * k.taps >= 1 << 20 {
+            let ends: Vec<Pos> =
+                out.par_iter_mut().zip(self.buf.par_iter()).map(|(o, b)| T::run(&kr, b, o, pos, blend)).collect();
+            ends[0]
+        } else {
+            let mut end = pos;
+            for (o, b) in out.iter_mut().zip(&self.buf) {
+                end = T::run(&kr, b, o, pos, blend);
+            }
+            end
+        };
+        self.index = end.index;
+        self.frac = end.frac;
+        self.n_out += count as i64;
+        for b in self.buf.iter_mut() {
+            b.drain(..end.sample.min(b.len()));
+        }
+        out
+    }
+}
+
+impl<T: SwrSample> Clone for KernelRef<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: SwrSample> Copy for KernelRef<'_, T> {}
+
+/// One-shot conversion of a whole signal.
+pub fn swr_resample_all<T: SwrSample>(
+    input: &[Vec<T>],
+    in_rate: u32,
+    out_rate: u32,
+    cfg: &SwrConfig,
+) -> Result<Vec<Vec<T>>> {
+    let mut r = SwrResampler::<T>::new(in_rate, out_rate, input.len().max(1), cfg)?;
+    let mut out = r.process(input);
+    for (o, t) in out.iter_mut().zip(r.flush()) {
+        o.extend_from_slice(&t);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{noise, program};
+
+    const ORDERS: [SumOrder; 5] = [
+        SumOrder::Neon,
+        SumOrder::X86 { wide: false, fused: false },
+        SumOrder::X86 { wide: true, fused: false },
+        SumOrder::X86 { wide: false, fused: true },
+        SumOrder::X86 { wide: true, fused: true },
+    ];
+
+    fn cfg(f: impl FnOnce(&mut SwrConfig)) -> SwrConfig {
+        let mut c = SwrConfig::default();
+        f(&mut c);
+        c
+    }
+
+    fn to_i16(x: &[f32]) -> Vec<i16> {
+        x.iter().map(|v| (v * 32767.0) as i16).collect()
+    }
+
+    /// The filter of the common conversions, as swresample designs it.
+    #[test]
+    fn filter_dimensions() {
+        let d = SwrConfig::default();
+        for (a, b, taps, phases, blends) in [
+            (44100u32, 48000u32, 32usize, 160usize, false),
+            (48000, 44100, 36, 147, false),
+            (48000, 16000, 100, 1, false),
+            (48000, 8000, 198, 1, false),
+            (22050, 44100, 32, 2, false),
+            (44100, 192000, 32, 640, false),
+            (192000, 44100, 144, 147, false),
+            (96000, 48000, 66, 1, false),
+            (48000, 47999, 34, 1024, true),
+            (44100, 37123, 40, 1024, true),
+        ] {
+            let r = SwrResampler::<f32>::new(a, b, 1, &d).unwrap();
+            assert_eq!((r.taps(), r.phases(), r.blends()), (taps, phases, blends), "{a}->{b}");
+        }
+        // without exact_rational: 2^phase_shift phases, blended
+        let r = SwrResampler::<f32>::new(44100, 48000, 1, &cfg(|c| c.exact_rational = false)).unwrap();
+        assert_eq!((r.taps(), r.phases(), r.blends()), (32, 1024, true));
+        let r = SwrResampler::<f32>::new(44100, 48000, 1, &cfg(|c| c.phase_shift = 6)).unwrap();
+        assert_eq!((r.phases(), r.blends()), (64, true));
+        let r = SwrResampler::<f32>::new(44100, 48000, 1, &cfg(|c| c.linear_interp = false)).unwrap();
+        assert!(!r.blends());
+        let r = SwrResampler::<f64>::new(44100, 48000, 1, &cfg(|c| c.filter_size = 7)).unwrap();
+        assert_eq!(r.taps(), 8, "odd sizes are rounded up");
+        assert!(SwrResampler::<f32>::new(0, 48000, 1, &d).is_err());
+        assert!(SwrResampler::<f32>::new(44100, 48000, 0, &d).is_err());
+    }
+
+    /// Every phase has unity gain at DC (exactly for phase 0, which is the norm).
+    #[test]
+    fn filters_are_normalised() {
+        for (a, b) in [(44100u32, 48000u32), (48000, 44100), (48000, 16000), (48000, 47999)] {
+            let r = SwrResampler::<f64>::new(a, b, 1, &SwrConfig::default()).unwrap();
+            for ph in 0..=r.phases() {
+                let sum: f64 = r.k.bank[ph * r.k.alloc..ph * r.k.alloc + r.k.taps].iter().sum();
+                assert!((sum - 1.0).abs() < 2e-3, "{a}->{b} phase {ph}: {sum}");
+            }
+            let sum: f64 = r.k.bank[..r.k.taps].iter().sum();
+            assert!((sum - 1.0).abs() < 1e-12);
+            let r = SwrResampler::<i16>::new(a, b, 1, &SwrConfig::default()).unwrap();
+            let sum: i32 = r.k.bank[..r.k.taps].iter().map(|c| *c as i32).sum();
+            assert!((sum - 32768).abs() <= r.k.taps as i32 / 2, "{a}->{b}: {sum}");
+        }
+    }
+
+    #[test]
+    fn bessel_matches_its_series() {
+        for x in [0.0, 0.1, 1.0, 3.5, 9.0, 12.0, 15.0, 30.0, 100.0f64] {
+            // I0(x) = sum ((x/2)^k / k!)^2
+            let (mut term, mut sum) = (1.0f64, 1.0f64);
+            for k in 1..400 {
+                term *= (x / 2.0) / k as f64;
+                sum += term * term;
+            }
+            let got = bessel_i0(x);
+            assert!((got / sum - 1.0).abs() < 1e-14, "I0({x}) = {got}, series {sum}");
+        }
+    }
+
+    #[test]
+    fn reduce_is_av_reduce() {
+        assert_eq!(reduce(48000, 44100 * 160, (i32::MAX / 2) as i64), (1, 147, true));
+        assert_eq!(reduce(44100, 48000 * 147, (i32::MAX / 2) as i64), (1, 160, true));
+        assert_eq!(reduce(47999, 48000 * 1024, (i32::MAX / 2) as i64), (47999, 49152000, true));
+        // too large for the limit: the closest fraction below it, flagged as inexact
+        let (n, d, exact) = reduce(1_000_000_007, 3_000_000_019, 1 << 20);
+        assert!(!exact && n <= 1 << 20 && d <= 1 << 20);
+        assert!((n as f64 / d as f64 - 1_000_000_007.0 / 3_000_000_019.0).abs() < 1e-9);
+    }
+
+    /// Start and end of a stream: nothing comes out before `taps + 1` samples are in,
+    /// and the counts are those of ffmpeg 8.1 for the same input lengths.
+    #[test]
+    fn counts_and_edges() {
+        for (a, b, n, want) in [
+            (44100u32, 48000u32, 23694usize, 25790usize),
+            (48000, 16000, 25789, 8596),
+            (48000, 8000, 25789, 4298),
+            (48000, 96000, 25789, 51578),
+            (44100, 192000, 23694, 103158),
+            (44100, 48000, 21, 0),
+            (44100, 48000, 30, 32),
+            (48000, 16000, 60, 0),
+        ] {
+            let x = vec![noise(n as u64, n, 0.5)];
+            let y = swr_resample_all(&x, a, b, &SwrConfig::default()).unwrap();
+            assert_eq!(y[0].len(), want, "{a}->{b} from {n} samples");
+        }
+        let mut r = SwrResampler::<f32>::new(44100, 48000, 2, &SwrConfig::default()).unwrap();
+        let x = vec![noise(1, 32, 0.5), noise(2, 32, 0.5)];
+        assert!(r.process(&x)[0].is_empty(), "32 samples are not enough to start");
+        let y = r.process(&[vec![0.1f32], vec![0.2f32]]);
+        assert!(!y[0].is_empty() && y[0].len() == y[1].len());
+        assert_eq!(r.output_count(), y[0].len() as i64);
+        let tail = r.flush();
+        assert!(!tail[0].is_empty());
+        assert!(r.flush()[0].is_empty(), "flushing twice adds nothing");
+    }
+
+    /// A constant stays the constant: unity gain, and the mirrored edges do not ring.
+    #[test]
+    fn dc_passes_unchanged() {
+        for (a, b) in [(44100u32, 48000u32), (48000, 16000), (48000, 47999), (8000, 44100)] {
+            let y = swr_resample_all(&[vec![0.25f32; 4000]], a, b, &SwrConfig::default()).unwrap();
+            assert!(y[0].iter().all(|v| (v - 0.25).abs() < 1e-3), "{a}->{b} f32");
+            let y = swr_resample_all(&[vec![0.25f64; 4000]], a, b, &SwrConfig::default()).unwrap();
+            assert!(y[0].iter().all(|v| (v - 0.25).abs() < 1e-3), "{a}->{b} f64");
+            let y = swr_resample_all(&[vec![8000i16; 4000]], a, b, &SwrConfig::default()).unwrap();
+            assert!(y[0].iter().all(|v| (*v as i32 - 8000).abs() <= 8), "{a}->{b} i16");
+        }
+    }
+
+    fn chunked<T: SwrSample + PartialEq + std::fmt::Debug>(x: &[Vec<T>], a: u32, b: u32, c: &SwrConfig, what: &str) {
+        let whole = swr_resample_all(x, a, b, c).unwrap();
+        assert!(!whole[0].is_empty());
+        let mut rng = crate::util::Rng::new(a as u64 + b as u64);
+        let mut r = SwrResampler::<T>::new(a, b, x.len(), c).unwrap();
+        let mut got = vec![Vec::new(); x.len()];
+        let (n, mut at) = (x[0].len(), 0);
+        while at < n {
+            let len = ((rng.unit() * 3000.0) as usize).min(n - at);
+            let block: Vec<Vec<T>> = x.iter().map(|p| p[at..at + len].to_vec()).collect();
+            for (g, o) in got.iter_mut().zip(r.process(&block)) {
+                g.extend_from_slice(&o);
+            }
+            at += len;
+        }
+        for (g, o) in got.iter_mut().zip(r.flush()) {
+            g.extend_from_slice(&o);
+        }
+        assert!(got == whole, "{what} {a}->{b}: the output depends on how the input is cut");
+    }
+
+    #[test]
+    fn output_does_not_depend_on_block_sizes() {
+        let lin = cfg(|c| c.exact_rational = false);
+        for (a, b) in [(44100u32, 48000u32), (48000, 44100), (48000, 16000), (48000, 47999), (22050, 44100)] {
+            let n = 20011;
+            let f = vec![program(1, a, n), noise(2, n, 0.8)];
+            let d: Vec<Vec<f64>> = f.iter().map(|p| p.iter().map(|v| *v as f64).collect()).collect();
+            let i: Vec<Vec<i16>> = f.iter().map(|p| to_i16(p)).collect();
+            for c in [SwrConfig::default(), lin] {
+                chunked(&f, a, b, &c, "f32");
+                chunked(&d, a, b, &c, "f64");
+                chunked(&i, a, b, &c, "i16");
+            }
+        }
+    }
+
+    /// What `T::run` dispatches to (NEON, AVX2 + FMA) against the portable definition.
+    fn fast_is_portable<T: SwrSample + PartialEq + std::fmt::Debug>(x: &[T], a: u32, b: u32, c: &SwrConfig) {
+        for order in ORDERS {
+            let r = SwrResampler::<T>::with_order(a, b, 1, c, order).unwrap();
+            let k = &r.k;
+            let room = x.len() as i64 - k.taps as i64 - 8;
+            let n_out = (room as i128 * k.phases as i128 * k.src_incr as i128 / k.dst_incr as i128) as usize;
+            assert!(n_out > 100);
+            let kr = KernelRef::<T>(k);
+            for blend in [false, true] {
+                for pos in
+                    [Pos { sample: 0, index: 0, frac: 0 }, Pos { sample: 3, index: k.phases / 3, frac: k.src_incr / 5 }]
+                {
+                    // odd lengths reach the scalar remainders
+                    for n in [n_out, n_out - 1, n_out - 2, n_out - 3, 1] {
+                        let (mut want, mut got) = (vec![T::default(); n], vec![T::default(); n]);
+                        let end_p = run_portable(&kr, x, &mut want, pos, blend);
+                        let end = T::run(&kr, x, &mut got, pos, blend);
+                        assert_eq!(end, end_p, "{a}->{b} {order:?}");
+                        assert!(got == want, "{a}->{b} {order:?} blend {blend}: fast path differs");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_paths_have_the_bits_of_the_portable_code() {
+        let small = cfg(|c| c.filter_size = 6);
+        let odd = cfg(|c| c.filter_size = 44);
+        for (a, b) in [(44100u32, 48000u32), (48000, 44100), (48000, 16000), (8000, 48000), (48000, 47999)] {
+            let f = noise(a as u64, 6000, 0.9);
+            let d: Vec<f64> = noise(b as u64, 6000, 0.9).iter().map(|v| *v as f64 * 1.000_000_1).collect();
+            let i = to_i16(&f);
+            for c in [SwrConfig::default(), small, odd] {
+                fast_is_portable(&f, a, b, &c);
+                fast_is_portable(&d, a, b, &c);
+                fast_is_portable(&i, a, b, &c);
+            }
+        }
+    }
+
+    /// The summation orders are different roundings of the same sum.
+    #[test]
+    fn orders_agree_to_rounding() {
+        let x = vec![program(5, 44100, 30000)];
+        let d = SwrConfig::default();
+        let run = |o| {
+            let mut r = SwrResampler::<f32>::with_order(44100, 48000, 1, &d, o).unwrap();
+            let mut y = r.process(&x).remove(0);
+            y.extend(r.flush().remove(0));
+            y
+        };
+        let base = run(SumOrder::Neon);
+        for o in ORDERS {
+            let y = run(o);
+            assert_eq!(y.len(), base.len());
+            let worst = y.iter().zip(&base).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 2e-6, "{o:?}: {worst}");
+        }
+    }
+
+    /// Other windows and the plain helpers behave.
+    #[test]
+    fn other_windows() {
+        for ft in [FilterType::Cubic, FilterType::BlackmanNuttall, FilterType::Kaiser] {
+            let c = cfg(|c| c.filter_type = ft);
+            let y = swr_resample_all(&[vec![0.5f32; 3000]], 44100, 48000, &c).unwrap();
+            assert!(y[0].iter().all(|v| (v - 0.5).abs() < 5e-3), "{ft:?}");
+        }
+        assert_eq!(gcd(48000, 44100), 300);
+        assert_eq!(gcd(0, 7), 7);
+    }
+}

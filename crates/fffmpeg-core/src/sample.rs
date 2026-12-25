@@ -262,6 +262,50 @@ impl AudioData {
         }
     }
 
+    /// Convert to another sample format the way libswresample does, for one block of
+    /// samples that ffmpeg would convert in one call (one frame at the end of its
+    /// filter graph, one output block of `aresample`).
+    ///
+    /// Differs from [`AudioData::convert`] only from floating point to integers:
+    /// values are rounded to the nearest integer with ties to even (`lrint`) and
+    /// clipped; from `f64` without a detour through `f32`.
+    ///
+    /// On AArch64 ffmpeg converts `f32` to 16 bits with NEON code that does not round
+    /// like its C code, and uses it for the samples up to the last multiple of 16 of
+    /// each block. It rounds ties upwards; and when the source is planar float
+    /// (`planar`) with more than one channel it does not round at all but truncates
+    /// (`floor(x · 32768)` for all but tiny negative remainders). Both are reproduced
+    /// there, so that the output has the bits of an ffmpeg running on the same kind
+    /// of CPU.
+    pub fn convert_swr(&self, to: SampleFormat, planar: bool) -> AudioData {
+        self.convert_swr_blocks(to, &[], planar)
+    }
+
+    /// [`AudioData::convert_swr`] for several blocks in a row with the given lengths
+    /// (samples after the last listed block form one more block).
+    pub fn convert_swr_blocks(&self, to: SampleFormat, blocks: &[u32], planar: bool) -> AudioData {
+        match (self, to) {
+            (AudioData::F32(v), SampleFormat::S16) => AudioData::S16(swr_f32_to_s16(v, blocks, planar)),
+            (AudioData::F32(v), SampleFormat::S32) => AudioData::S32(map(v, |s| {
+                // the product is formed in single precision
+                (s * 2147483648.0f32).round_ties_even().clamp(-2147483648.0, 2147483647.0) as i32
+            })),
+            (AudioData::F32(v), SampleFormat::U8) => {
+                AudioData::U8(map(v, |s| ((s * 128.0f32).round_ties_even() as i64 + 128).clamp(0, 255) as u8))
+            }
+            (AudioData::F64(v), SampleFormat::S16) => {
+                AudioData::S16(map(v, |s| (s * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16))
+            }
+            (AudioData::F64(v), SampleFormat::S32) => AudioData::S32(map(v, |s| {
+                (s * 2147483648.0).round_ties_even().clamp(-2147483648.0, 2147483647.0) as i32
+            })),
+            (AudioData::F64(v), SampleFormat::U8) => {
+                AudioData::U8(map(v, |s| ((s * 128.0).round_ties_even() as i64 + 128).clamp(0, 255) as u8))
+            }
+            _ => self.convert(to),
+        }
+    }
+
     pub fn to_f32(&self) -> Vec<Vec<f32>> {
         match self {
             AudioData::U8(v) => map(v, |s| (s as f32 - 128.0) / 128.0),
@@ -313,6 +357,68 @@ impl AudioData {
 pub fn f32_to_s16(s: f32) -> i16 {
     (s * 32768.0).round().clamp(-32768.0, 32767.0) as i16
 }
+/// `f32` to 16 bits as libswresample converts blocks of the given lengths (see
+/// [`AudioData::convert_swr_blocks`]).
+fn swr_f32_to_s16(planes: &[Vec<f32>], blocks: &[u32], planar: bool) -> Vec<Vec<i16>> {
+    let rint = |s: f32| (s * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i16;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let rounding = planes.len() == 1 || !planar;
+        let simd = |s: f32| {
+            // to Q31, truncating towards zero and saturating
+            let q = (s as f64 * 2147483648.0) as i32;
+            if rounding {
+                // rounding, saturating narrowing shift
+                ((q as i64 + 0x8000) >> 16).clamp(-32768, 32767) as i16
+            } else {
+                // the upper half of the word
+                (q >> 16) as i16
+            }
+        };
+        planes
+            .iter()
+            .map(|c| {
+                let mut out = Vec::with_capacity(c.len());
+                let mut rest = &c[..];
+                let mut lens = blocks.iter().map(|b| *b as usize);
+                while !rest.is_empty() {
+                    let n = lens.next().unwrap_or(rest.len()).min(rest.len());
+                    let (block, tail) = rest.split_at(n);
+                    let vec = n & !15;
+                    let at = out.len();
+                    out.resize(at + vec, 0);
+                    swr_neon_f32_to_s16(&block[..vec], &mut out[at..], rounding);
+                    debug_assert!(block[..vec].iter().zip(&out[at..]).all(|(&s, &o)| simd(s) == o));
+                    out.extend(block[vec..].iter().map(|&s| rint(s)));
+                    rest = tail;
+                }
+                out
+            })
+            .collect()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (blocks, planar);
+        map(planes, rint)
+    }
+}
+
+/// The arithmetic of ffmpeg's NEON float to 16-bit conversion: to Q31 truncating and
+/// saturating, then the upper half, rounded (saturating) or not. `src.len()` is a
+/// multiple of four.
+#[cfg(target_arch = "aarch64")]
+fn swr_neon_f32_to_s16(src: &[f32], dst: &mut [i16], rounding: bool) {
+    use core::arch::aarch64::*;
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        // SAFETY: NEON is part of the AArch64 baseline; both chunks hold four elements.
+        unsafe {
+            let q = vcvtq_n_s32_f32::<31>(vld1q_f32(s.as_ptr()));
+            let h = if rounding { vqrshrn_n_s32::<16>(q) } else { vshrn_n_s32::<16>(q) };
+            vst1_s16(d.as_mut_ptr(), h);
+        }
+    }
+}
+
 #[inline]
 pub fn f64_to_s32(s: f64) -> i32 {
     (s * 2147483648.0).round().clamp(-2147483648.0, 2147483647.0) as i32
@@ -357,4 +463,96 @@ pub fn deinterleave<T: Copy>(data: &[T], channels: usize) -> Vec<Vec<T>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod swr_conversion_tests {
+    use super::*;
+
+    /// Away from the AArch64 block rule: nearest with ties to even, clipped, and
+    /// doubles without a detour through single precision.
+    #[test]
+    fn rounds_like_lrint() {
+        let step = 1.0 / 32768.0f32;
+        // short blocks (below 16 samples) are converted by the C code on every CPU
+        let x = vec![vec![0.5 * step, 1.5 * step, 2.5 * step, -0.5 * step, -1.5 * step, 1.0, -1.0, 2.0, -2.0, 0.3]];
+        let AudioData::S16(y) = AudioData::F32(x.clone()).convert_swr(SampleFormat::S16, true) else { panic!() };
+        assert_eq!(y[0], [0, 2, 2, 0, -2, 32767, -32768, 32767, -32768, 9830]);
+        // the general conversion rounds halves away from zero
+        let AudioData::S16(z) = AudioData::F32(x).convert(SampleFormat::S16) else { panic!() };
+        assert_eq!(z[0][..5], [1, 2, 3, -1, -2]);
+
+        let d = vec![vec![0.5 / 32768.0, 1.5 / 32768.0, (0.5 + 1e-9) / 32768.0, 1.0, -1.0, 1.0 - 1e-12]];
+        let AudioData::S16(y) = AudioData::F64(d.clone()).convert_swr(SampleFormat::S16, false) else { panic!() };
+        assert_eq!(y[0], [0, 2, 1, 32767, -32768, 32767]);
+        let AudioData::S32(y) = AudioData::F64(d).convert_swr(SampleFormat::S32, false) else { panic!() };
+        assert_eq!(y[0][3..], [i32::MAX, i32::MIN, 2147483647]);
+        let AudioData::S32(y) =
+            AudioData::F32(vec![vec![1.0, -1.0, 0.25, 3.0e-10]]).convert_swr(SampleFormat::S32, false)
+        else {
+            panic!()
+        };
+        assert_eq!(y[0], [i32::MAX, i32::MIN, 1 << 29, 1]);
+        let AudioData::U8(y) =
+            AudioData::F32(vec![vec![0.0, 1.0, -1.0, 0.5 / 128.0, 1.5 / 128.0]]).convert_swr(SampleFormat::U8, false)
+        else {
+            panic!()
+        };
+        assert_eq!(y[0], [128, 255, 0, 128, 130]);
+        // integers and same-format data pass through the general conversion
+        let i = AudioData::S16(vec![vec![1, -2, 3]]);
+        assert_eq!(i.convert_swr(SampleFormat::S16, false), i);
+    }
+
+    /// Blocks of 16 samples and more: on AArch64 ffmpeg's NEON code converts all but
+    /// the last `len % 16` samples of every block, truncating when the source is
+    /// planar with several channels and rounding halves up otherwise; other CPUs round
+    /// to nearest even throughout.
+    #[test]
+    fn blocks_follow_the_cpu_of_ffmpeg() {
+        let step = 1.0 / 32768.0f32;
+        let plane: Vec<f32> = (0..40).map(|i| (i as f32 + 0.75) * step * if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let halves: Vec<f32> = (0..40).map(|i| (i as f32 + 0.5) * step).collect();
+        let s16 = |d: AudioData| match d {
+            AudioData::S16(p) => p,
+            _ => panic!(),
+        };
+        let nearest = |v: f32| (v * 32768.0).round_ties_even() as i16;
+        let stereo = AudioData::F32(vec![plane.clone(), halves.clone()]);
+        let y = s16(stereo.convert_swr_blocks(SampleFormat::S16, &[20, 20], true));
+        let z = s16(stereo.convert_swr_blocks(SampleFormat::S16, &[], true));
+        let packed = s16(stereo.convert_swr_blocks(SampleFormat::S16, &[], false));
+        let mono = s16(AudioData::F32(vec![halves.clone()]).convert_swr_blocks(SampleFormat::S16, &[], true));
+        for i in 0..40 {
+            let floor = (plane[i] * 32768.0).floor() as i16;
+            if cfg!(target_arch = "aarch64") {
+                // two blocks of 20: 16 by NEON, 4 by the C code; one block of 40: 32 and 8
+                assert_eq!(y[0][i], if i % 20 < 16 { floor } else { nearest(plane[i]) }, "sample {i}");
+                assert_eq!(z[0][i], if i < 32 { floor } else { nearest(plane[i]) }, "sample {i}");
+                // rounding variants: halves go up
+                let up = if i < 32 { i as i16 + 1 } else { nearest(halves[i]) };
+                assert_eq!(packed[1][i], up, "sample {i}");
+                assert_eq!(mono[0][i], up, "sample {i}");
+            } else {
+                for got in [y[0][i], z[0][i], packed[0][i]] {
+                    assert_eq!(got, nearest(plane[i]), "sample {i}");
+                }
+                assert_eq!(mono[0][i], nearest(halves[i]), "sample {i}");
+            }
+        }
+        // extremes saturate either way
+        let wild = vec![f32::INFINITY, f32::NEG_INFINITY, 1.0, -1.0, 0.999_99, -0.999_99, 3.0, -3.0];
+        let wild: Vec<f32> = wild.iter().cycle().take(64).copied().collect();
+        for planar in [false, true] {
+            let y = s16(AudioData::F32(vec![wild.clone(), wild.clone()]).convert_swr(SampleFormat::S16, planar));
+            for (i, v) in y[0].iter().enumerate() {
+                match i % 8 {
+                    0 | 2 | 6 => assert_eq!(*v, 32767),
+                    1 | 3 | 7 => assert_eq!(*v, -32768),
+                    4 => assert!(*v >= 32766),
+                    _ => assert!(*v <= -32767),
+                }
+            }
+        }
+    }
 }

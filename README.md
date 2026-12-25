@@ -373,7 +373,7 @@ There is no job in this list where ffmpeg is at least 10 % ahead.
 | AV1 encoding | 0.97–1.01× — both tools drive the same SVT-AV1 library |
 | AudioToolbox AAC encode, upscale, `hstack` graph | 1.00–1.09× |
 
-¹ Same algorithm as ffmpeg's `loudnorm` (192 kHz internally) since the filter was rewritten for parity; before that it measured 9.4× with a different algorithm. Measured separately from the table run (best of 7). The remaining sample difference in this job comes from the resampler, which is not libswresample.
+¹ Same algorithm as ffmpeg's `loudnorm` (192 kHz internally) since the filter was rewritten for parity; before that it measured 9.4× with a different algorithm. Measured separately from the table run (best of 7). Output is bit-identical to ffmpeg's in this job (ffmpeg 8.1.2, macOS arm64).
 The outputs are both valid R128-normalised audio but are not sample-identical.
 ² Different encoders / decoders on the two sides, as labelled. These rows compare what each tool gives you
 by default, not two implementations of the same algorithm; quality and file size differ too (see the full table:
@@ -427,11 +427,21 @@ This list is long on purpose.
 * `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.
 * **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear
   mode at any rate, float output is bit-identical to ffmpeg's and the printed statistics are the same text
-  (verified against ffmpeg 8.1.2 on macOS arm64 only). At other input rates dynamic mode resamples to 192 kHz with
-  FFFmpeg's own resampler instead of libswresample, so samples differ slightly (PSNR 44–87 dB) while integrated
-  loudness, loudness range and peak of the result stay within 0.1 LU / 0.1 dB of ffmpeg's. As with ffmpeg, dynamic
+  (verified against ffmpeg 8.1.2 on macOS arm64 only). At other input rates the input is brought to 192 kHz by the
+  swresample-compatible resampler, so the output stays bit-identical to ffmpeg's, also after `-ar` / `aresample`
+  (same verification; on other platforms expected within rounding noise, not verified bit for bit). As with ffmpeg, dynamic
   mode outputs 192 kHz unless `-ar` or `aresample` follows. One deliberate difference: all-zero input shorter than
   3 s yields silence where ffmpeg yields NaN samples.
+* **Resampling** (`-ar`, `aresample`, `aformat`) reproduces libswresample's default resampler (32 taps, Kaiser
+  β = 9, cutoff 0.97, exact-rational phases; options `filter_size`, `phase_shift`, `linear_interp`,
+  `exact_rational`, `cutoff`, `filter_type`, `kaiser_beta`). Sample counts equal ffmpeg's, and a 200-case matrix
+  (11 rate pairs, mono / stereo / 5.1, s16 / s32 / float / double) is bit-identical to ffmpeg 8.1.2 on macOS
+  arm64, including ffmpeg's arm64 float → 16-bit rounding. **On x86-64 this is not verified against ffmpeg**:
+  the same summation orders are implemented, and the tests there require equal sample counts and ≥ 105–120 dB.
+  Not bit-identical: a rate change combined with a channel downmix (`-ac 1 -ar 16000` from stereo measured 4
+  samples of 240 000 off by one LSB; 5.1 → stereo similar), u8 → float and s16 → u8 with a rate change, and `-t`
+  together with `-ar` (one sample, one LSB). `resampler=soxr` is an error; `resampler=fff` selects the previous
+  80-tap resampler (sharper, not ffmpeg's samples).
 * **Not sample-identical to ffmpeg by design**: `afftdn`, `alimiter`, `dynaudnorm` (compress mode),
   the audio visualisers, `anoisesrc`, and the test pattern sources (`testsrc`, `testsrc2`, `smptebars`, …) are
   independent implementations with the same options, not clones.

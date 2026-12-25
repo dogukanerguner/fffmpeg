@@ -499,7 +499,13 @@ impl Graph {
                 }
             }
             Frame::Audio(mut a) => {
-                if a.format() != SampleFormat::F32 {
+                // Filters work on planar f32 unless they ask for the frames as they are;
+                // what leaves the graph keeps its format (the encoder converts it).
+                let keep = match t {
+                    Target::Node(n, _) => self.nodes[n].filter.takes_any_sample_format(),
+                    _ => true,
+                };
+                if !keep && a.format() != SampleFormat::F32 {
                     a.data = AudioData::F32(a.data.to_f32());
                 }
                 Ok(Frame::Audio(a))

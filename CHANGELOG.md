@@ -79,8 +79,14 @@ First public version.
   with `FFFMPEG_NO_X264=1`.
 
 ### Filters
+- The default resampler now reproduces libswresample's (bit-identical to ffmpeg 8.1.2 on macOS arm64
+  for a 200-case matrix; x86-64 unverified). Sample counts now equal ffmpeg's (one fewer than before
+  for e.g. 48k → 16k). `-ac` with `-ar` follows swresample's order; downmix to float output is no
+  longer normalised for 8/16-bit input; float → integer at the encoder rounds like swresample; PCM
+  demuxers cut packets like ffmpeg's. `resampler=fff` keeps the previous 80-tap resampler;
+  `resampler=soxr` is an error.
 - `loudnorm` rewritten to follow ffmpeg's algorithm: bit-identical float output and identical report
-  text at 192 kHz and in two-pass linear mode; within 0.1 LU / 0.1 dB with resampling. Behaviour
+  text at 192 kHz and in two-pass linear mode; bit-identical with resampling too (macOS arm64). Behaviour
   changes: dynamic mode now outputs 192 kHz unless `-ar` follows; clips shorter than 3 s get one
   gain and report `linear`; silence prints `-inf`; `stats_file` is supported. About 5.9× faster than
   ffmpeg's (was 9.4× with the old, different algorithm).

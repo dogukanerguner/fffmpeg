@@ -158,7 +158,11 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         _ => {}
     }
     input.seek(start).map_err(|_| Error::invalid("caf: truncated file"))?;
-    let ck = Chunker::new(input, start, end, &params);
+    let mut ck = Chunker::new(input, start, end, &params);
+    if ck.block_samples == 1 {
+        // ffmpeg's CAF demuxer reads 4096 bytes of PCM at a time
+        ck.packet_blocks = (4096 / ck.block).max(1);
+    }
     let stream = audio_stream(params, ck.total_samples());
     Ok(Box::new(CafDemuxer { streams: vec![stream], metadata, ck }))
 }

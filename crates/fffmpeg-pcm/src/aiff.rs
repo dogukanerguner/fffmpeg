@@ -204,6 +204,9 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     if comm.block_samples > 1 {
         ck.block_samples = comm.block_samples;
         ck.packet_blocks = 64;
+    } else {
+        // ffmpeg's AIFF demuxer reads 4096 bytes of PCM at a time
+        ck.packet_blocks = (4096 / ck.block).max(1);
     }
     let stream = audio_stream(comm.params, ck.total_samples());
     Ok(Box::new(AiffDemuxer { streams: vec![stream], metadata, ck }))

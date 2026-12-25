@@ -315,7 +315,7 @@ impl Filter for RemixFilter {
 // achannels
 // ---------------------------------------------------------------------------------------
 
-fn make_achannels(o: &Options) -> Result<Box<dyn Filter>> {
+pub(crate) fn make_achannels(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
     let target = o.string(&["channels", "channel_layout", "cl", "ac"], "stereo");
     let out_names =

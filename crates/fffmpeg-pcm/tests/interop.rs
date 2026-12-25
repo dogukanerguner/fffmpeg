@@ -63,7 +63,15 @@ fn ffmpeg_writes_we_read(container: &str, ext: &str, codecs: &[CodecId], channel
             let p = &d.stream.params;
             assert_eq!((p.codec_id, p.sample_rate, p.channels as usize), (codec, RATE, ch), "{what}");
             assert_eq!(d.stream.duration, Some(n as i64), "{what}");
-            assert_eq!(d.packets, n.div_ceil(4096), "{what}");
+            // the packets are cut where ffmpeg's demuxers cut them: WAV, AU and W64 by
+            // time (4096 samples at this rate), AIFF and CAF by 4096 bytes
+            let probe = std::process::Command::new(ffprobe_path().unwrap())
+                .args(["-v", "error", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+                .arg(&out)
+                .output()
+                .unwrap();
+            let theirs: usize = String::from_utf8_lossy(&probe.stdout).trim().trim_end_matches(',').parse().unwrap();
+            assert_eq!(d.packets, theirs, "{what}: packet count");
             assert_eq!(d.data.samples(), n, "{what}");
             let theirs = ffmpeg_decode(&out, src.format(), &[]);
             assert!(native_bytes(&d.data) == theirs, "{what}: decoded samples differ from ffmpeg");
