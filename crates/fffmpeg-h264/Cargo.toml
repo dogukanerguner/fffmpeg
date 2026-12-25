@@ -13,3 +13,9 @@ fffmpeg-h264dsp = { path = "../fffmpeg-h264dsp", version = "0.1.0" }
 [dev-dependencies]
 fffmpeg-mp4 = { path = "../fffmpeg-mp4" }
 fffmpeg-formats = { path = "../fffmpeg-formats" }
+
+[lints.rust]
+# For comparisons (see scripts/h264_probe.sh): `--cfg h264_cabac_portable` builds the
+# portable CABAC decision instead of the hand-written one of the target,
+# `--cfg h264_no_prefetch` leaves out the prefetch hints.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(h264_cabac_portable)', 'cfg(h264_no_prefetch)'] }

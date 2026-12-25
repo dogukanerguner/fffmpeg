@@ -156,7 +156,7 @@ impl Cabac {
     /// The arithmetic part of a decision: updates range, value and `state` (to
     /// `next[0]` after an MPS, `next[1]` after an LPS) and returns whether the LPS
     /// was decoded (0 / 1) and the number of bits consumed.
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(any(h264_cabac_portable, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[inline(always)]
     fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let e = *state;
@@ -185,14 +185,15 @@ impl Cabac {
     /// compiled from the portable form, the choice between MPS and LPS becomes a
     /// conditional jump, and for the significance flags that jump is close to a coin
     /// toss. Here every result is selected with `cmov`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
     #[inline(always)]
     fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
         let (lps, shift): (u64, u64);
         // SAFETY: the code reads the two words `next` points to and nothing else in
-        // memory; it writes only the registers named below (`rcx` holds the shift
-        // counts).
+        // memory; it writes only the registers named below. It is written to need few
+        // of them (x86-64 has 15, and the loops around a decision have state of their
+        // own): `rcx` is shift count, scratch and finally the number of bits consumed.
         unsafe {
             std::arch::asm!(
                 // rangeTabLPS for the quarter of the range (its bits 6 and 7).
@@ -217,33 +218,31 @@ impl Cabac {
                 "mov ecx, {t:e}",
                 "shl {a}, cl",
                 "lea {r}, [{rm} + {rm}]",
-                "xor {sh:e}, {sh:e}",
-                "xor {lps:e}, {lps:e}",
+                "xor {x:e}, {x:e}",
                 "test {rm}, {rm}",
                 "cmovs {r}, {rm}",
-                "setns {sh:l}",
-                // LPS when the value is not below the MPS range.
+                "setns {x:l}",
+                // LPS when the value is not below the MPS range. `x` is the MPS shift
+                // until it has been copied, then the LPS flag.
                 "mov {e}, qword ptr [{np}]",
-                "mov {d}, {v}",
-                "sub {d}, {rm}",
-                "cmovae {v}, {d}",
+                "mov rcx, {v}",
+                "sub rcx, {rm}",
+                "cmovae {v}, rcx",
                 "cmovae {r}, {a}",
-                "cmovae {sh:e}, {t:e}",
                 "cmovae {e}, qword ptr [{np} + 8]",
-                "setae {lps:l}",
-                "mov ecx, {sh:e}",
+                "mov ecx, {x:e}",
+                "cmovae ecx, {t:e}",
+                "setae {x:l}",
                 "shl {v}, cl",
                 np = in(reg) next.as_ptr(),
                 r = inout(reg) r,
                 v = inout(reg) v,
                 e = inout(reg) e,
-                sh = out(reg) shift,
-                lps = out(reg) lps,
+                x = out(reg) lps,
                 a = out(reg) _,
                 rm = out(reg) _,
                 t = out(reg) _,
-                d = out(reg) _,
-                out("rcx") _,
+                out("rcx") shift,
                 options(pure, readonly, nostack),
             );
         }
@@ -258,7 +257,7 @@ impl Cabac {
     /// steps: the MPS range needs at most one shift, which the sign of the
     /// subtraction selects directly, and the successor states are selected from two
     /// values loaded beforehand.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(h264_cabac_portable)))]
     #[inline(always)]
     fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);

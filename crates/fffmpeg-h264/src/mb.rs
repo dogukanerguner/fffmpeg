@@ -84,6 +84,7 @@ impl Ctx {
     ///
     /// `IL`: the picture is a field or a macroblock-adaptive frame.
     pub fn decode_mb<const CABAC: bool, const IL: bool>(&mut self) -> R<()> {
+        self.prefetch_ahead();
         let st = self.slice_type;
         let t = if CABAC {
             match st {
@@ -516,6 +517,7 @@ impl Ctx {
             }
         }
 
+        self.prefetch_ref::<IL>(12);
         self.cbp = self.read_cbp::<CABAC, IL>(false)?;
         if self.cbp & 15 != 0 && self.transform_8x8_mode && no_sub8x8 {
             let f = if CABAC { self.cabac_transform_8x8_flag() } else { self.br.read1() != 0 };
@@ -593,6 +595,7 @@ impl Ctx {
 
     /// Decode a skipped macroblock (P_Skip or B_Skip). `find_neighbours` must have run.
     pub fn decode_skip<const IL: bool>(&mut self) {
+        self.prefetch_ahead();
         let xy = self.mb_xy;
         let aff = IL && self.mbaff;
         self.cbp = 0;
@@ -607,6 +610,7 @@ impl Ctx {
             }
             self.mb_type = MB_DIRECT | MB_SKIP;
             self.pred_direct::<IL>(15);
+            self.prefetch_ref::<IL>(12);
             self.recon_inter::<IL>();
             self.write_back_common();
             self.nnz_tab[xy] = [0; 24];
@@ -635,6 +639,7 @@ impl Ctx {
             let rs = if IL { self.rs } else { 0 };
             self.mv_cache[0][12] = mv;
             self.ref_cache[0][12] = 0;
+            self.prefetch_ref::<IL>(12);
             // SAFETY: reference 0 exists in every P slice; `xy` is inside the picture.
             unsafe {
                 self.mc_part::<IL>(12, 0, 0, 4, 4);
