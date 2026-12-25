@@ -253,6 +253,41 @@ pub fn min_psnr(a: &[VideoFrame], b: &[VideoFrame]) -> f64 {
     a.iter().zip(b).map(|(x, y)| psnr(x, y)).fold(f64::INFINITY, f64::min)
 }
 
+/// The samples of every plane of `f` except a border of `mx` samples left and right and
+/// `my` rows top and bottom (of each plane, whatever its subsampling).
+pub fn interior_bytes(f: &VideoFrame, mx: usize, my: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, plane) in f.planes.iter().enumerate() {
+        let (w, h) = (f.format.plane_width(i, f.width), f.format.plane_height(i, f.height));
+        let row = f.format.plane_row_bytes(i, f.width);
+        let skip = mx * (row / w.max(1));
+        if h <= 2 * my || row <= 2 * skip {
+            continue;
+        }
+        for y in my..h - my {
+            out.extend_from_slice(&plane.row(y)[skip..row - skip]);
+        }
+    }
+    out
+}
+
+/// [`min_psnr`] over the interior of the frames (see [`interior_bytes`]).
+pub fn min_interior_psnr(a: &[VideoFrame], b: &[VideoFrame], mx: usize, my: usize) -> f64 {
+    assert_eq!(a.len(), b.len(), "clips have different lengths");
+    let one = |x: &VideoFrame, y: &VideoFrame| {
+        assert_eq!((x.format, x.width, x.height), (y.format, y.width, y.height), "psnr: frames differ in shape");
+        let (p, q) = (interior_bytes(x, mx, my), interior_bytes(y, mx, my));
+        assert!(!p.is_empty(), "nothing left to compare inside a {mx}x{my} border");
+        let sse: u64 = p.iter().zip(&q).map(|(p, q)| ((*p as i64 - *q as i64).pow(2)) as u64).sum();
+        if sse == 0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 * p.len() as f64 / sse as f64).log10()
+        }
+    };
+    a.iter().zip(b).map(|(x, y)| one(x, y)).fold(f64::INFINITY, f64::min)
+}
+
 // ---------------------------------------------------------------------------------------
 // ffmpeg oracle
 // ---------------------------------------------------------------------------------------
@@ -271,6 +306,38 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// `(major, minor)` of the system ffmpeg. `None` without ffmpeg and for builds that do not
+/// carry a release number (git snapshots, which are newer than any release we care about).
+pub fn ffmpeg_version() -> Option<(u32, u32)> {
+    static VERSION: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = Command::new(ffmpeg_path()?).arg("-version").stderr(Stdio::null()).output().ok()?;
+        // "ffmpeg version 8.0.1-3ubuntu2 Copyright ...", "ffmpeg version n8.1.2-..."
+        let text = String::from_utf8_lossy(&out.stdout);
+        let word = text.strip_prefix("ffmpeg version ")?.split_whitespace().next()?;
+        let mut nums = word.trim_start_matches('n').split(|c: char| !c.is_ascii_digit());
+        let major = nums.next()?.parse().ok()?;
+        let minor = nums.next()?.parse().ok()?;
+        Some((major, minor))
+    })
+}
+
+/// True when the system ffmpeg is a release older than `major.minor`.
+pub fn ffmpeg_older_than(major: u32, minor: u32) -> bool {
+    ffmpeg_version().is_some_and(|v| v < (major, minor))
+}
+
+/// Filters ffmpeg implements in vf_convolution.c (`roberts` too, but its 2x2 kernel never
+/// reaches the right or bottom edge).
+const CONVOLUTION_FAMILY: [&str; 5] = ["convolution", "sobel", "prewitt", "kirsch", "scharr"];
+
+/// A file path as the value of a filter option. `:` separates options and `\\` escapes
+/// there, so a Windows path is written with forward slashes and an escaped drive colon
+/// (`C\\:/Windows/Fonts/arial.ttf`), exactly as it has to be for ffmpeg.
+pub fn arg_path(p: impl AsRef<std::path::Path>) -> String {
+    p.as_ref().to_string_lossy().replace('\\', "/").replace(':', "\\:")
 }
 
 /// A unique scratch directory under the system temp dir, removed on drop.
@@ -357,6 +424,14 @@ pub fn compare_with_ffmpeg(name: &str, args: &str, vf: &str, frames: &[VideoFram
         .into_iter()
         .map(|f| if f.format == theirs[0].format { f } else { pixconv::convert(&f, theirs[0].format).unwrap() })
         .collect();
+    // ffmpeg before 8.1 repeats the edge sample at the right and bottom edges of
+    // vf_convolution filters, where 8.1 (and every version at the left and top edges)
+    // mirrors. We follow 8.1; against an older ffmpeg only the samples no kernel (up to
+    // 7x7) can reach from those edges are comparable.
+    if CONVOLUTION_FAMILY.contains(&name) && ffmpeg_older_than(8, 1) {
+        eprintln!("note: ffmpeg older than 8.1: comparing {name}={args} without a 4 sample border");
+        return Some(min_interior_psnr(&ours, &theirs, 4, 4));
+    }
     Some(min_psnr(&ours, &theirs))
 }
 

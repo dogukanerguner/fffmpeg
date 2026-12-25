@@ -59,6 +59,37 @@ pub fn ffmpeg_errors(args: &[&str]) -> String {
     s
 }
 
+/// What ffmpeg complains about when it decodes `file` (addresses removed, so that two
+/// files can be compared).
+pub fn decode_errors(file: &str) -> String {
+    strip_addresses(&ffmpeg_errors(&["-i", file, "-f", "null", "-"]))
+}
+
+/// `[opus @ 0x5604019817c0] ...` -> `[opus] ...`
+pub fn strip_addresses(raw: &str) -> String {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(i) = rest.find(" @ 0x") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + 5..];
+        rest = &tail[tail.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(tail.len())..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A copy of `src` (a file ffmpeg wrote) decodes as cleanly as `src` itself. Normally
+/// that means "without any complaint"; some ffmpeg builds complain about their own
+/// output (8.0's Opus decoder rejects packets of its own libopus encoder), and then the
+/// copy must produce exactly the same complaints and nothing else.
+pub fn assert_decodes_like(dst: &str, src: &str) {
+    let (want, got) = (decode_errors(src), decode_errors(dst));
+    if !want.is_empty() {
+        eprintln!("note: this ffmpeg reports errors on its own file {src}: {}", want.trim_end());
+    }
+    assert_eq!(got, want, "{src}: ffmpeg reported other errors on the copy {dst} than on the source");
+}
+
 pub fn ffprobe(args: &[&str]) -> String {
     let out = Command::new("ffprobe").args(["-v", "error"]).args(args).output().unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()

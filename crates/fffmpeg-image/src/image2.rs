@@ -298,10 +298,23 @@ fn has_glob_chars(s: &str) -> bool {
 }
 
 /// Expand a glob pattern (wildcards allowed in every path component), sorted.
+///
+/// On Windows the backslash separates path components (as in `C:\\frames\\f_*.png`), so it
+/// cannot escape a wildcard there; the results use forward slashes, which Windows accepts.
 pub(crate) fn glob(pattern: &str) -> Vec<String> {
-    let absolute = pattern.starts_with('/');
-    let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
-    let mut bases: Vec<String> = vec![if absolute { "/".to_string() } else { String::new() }];
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    let absolute = pattern.starts_with(is_sep);
+    // `\\\\server\\share\\...` keeps its double separator
+    let unc = cfg!(windows) && pattern.chars().take_while(|c| is_sep(*c)).count() == 2;
+    let comps: Vec<&str> = pattern.split(is_sep).filter(|c| !c.is_empty()).collect();
+    let root = if unc {
+        "//"
+    } else if absolute {
+        "/"
+    } else {
+        ""
+    };
+    let mut bases: Vec<String> = vec![root.to_string()];
     for (ci, comp) in comps.iter().enumerate() {
         let last = ci + 1 == comps.len();
         let mut next = Vec::new();

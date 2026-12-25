@@ -411,7 +411,7 @@ mod tests {
         let b = distorted(&a);
         let dir = TempDir::new("cmp");
         let path = dir.path("psnr.log");
-        let (c, _) = drive(Metric::Psnr, &format!("stats_file={}", path.display()), &a, &b);
+        let (c, _) = drive(Metric::Psnr, &format!("stats_file={}", crate::testutil::arg_path(&path)), &a, &b);
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
@@ -489,7 +489,7 @@ mod tests {
                 };
                 let dir = TempDir::new("cmpours");
                 let path = dir.path("ours.log");
-                let (c, _) = drive(metric, &format!("stats_file={}", path.display()), &a, &b);
+                let (c, _) = drive(metric, &format!("stats_file={}", crate::testutil::arg_path(&path)), &a, &b);
                 let ours = c.summary().unwrap();
                 eprintln!("{fmt} ours:   {ours}\n{fmt} ffmpeg: {summary}");
                 lines_agree(&ours, &summary, tol);

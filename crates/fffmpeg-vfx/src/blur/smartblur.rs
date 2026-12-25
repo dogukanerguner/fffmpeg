@@ -308,7 +308,11 @@ mod tests {
         let frames = clip(PixelFormat::Yuv420p, 160, 120, 2);
         for args in ["", "lr=2.5:ls=0.7", "lr=1.5:ls=-0.8", "lr=3:ls=1:lt=6", "lr=2:ls=1:lt=-8:cr=1:cs=0.5:ct=3"] {
             let vf = if args.is_empty() { "smartblur".to_string() } else { format!("smartblur={args}") };
-            assert_matches_ffmpeg("smartblur", args, &vf, &frames, 60.0);
+            // ffmpeg blurs with libswscale, whose x86 assembly rounds differently from its C
+            // code (which we follow and which other architectures run): there single samples
+            // are off by one, and the measured PSNR drops from ~75 dB to just below 60 dB.
+            let min = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) { 50.0 } else { 60.0 };
+            assert_matches_ffmpeg("smartblur", args, &vf, &frames, min);
         }
     }
 }

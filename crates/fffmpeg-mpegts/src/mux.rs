@@ -899,7 +899,8 @@ impl TsWriter {
             && (pending + size > self.pes_payload_size
                 || dts - st.payload_dts >= self.max_audio_delay
                 || dts < st.payload_dts
-                || (codec == CodecId::Opus && st.opus_samples + opus_samples > 5760))
+                // (like ffmpeg: a PES packet stays below 120 ms of Opus, i.e. five 20 ms frames)
+                || (codec == CodecId::Opus && st.opus_samples + opus_samples >= 5760))
         {
             self.flush_stream(idx, out)?;
         }

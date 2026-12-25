@@ -780,7 +780,7 @@ mod tests {
         let dir = TempDir::new("drawtext");
         let path = dir.path("text.txt");
         std::fs::write(&path, "Merhaba dünya\nİkinci satır\n").unwrap();
-        let arg = format!("textfile={}:fontsize=20:fontcolor=white", path.display());
+        let arg = format!("textfile={}:fontsize=20:fontcolor=white", crate::testutil::arg_path(&path));
         let a = run_ok("drawtext", &arg, vec![f.clone()]);
         let b = run_ok("drawtext", "text='Merhaba dünya\nİkinci satır':fontsize=20:fontcolor=white", vec![f.clone()]);
         assert!(same_pixels(&a[0], &b[0]));
@@ -842,7 +842,8 @@ mod tests {
         assert!(run("drawtext", "text=%{nosuchfunction}:expansion=none", vec![f]).is_ok());
     }
 
-    fn system_font() -> Option<&'static str> {
+    /// A system TrueType font, written as a filter option value (see `arg_path`).
+    fn system_font() -> Option<String> {
         [
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/Library/Fonts/Arial Unicode.ttf",
@@ -854,6 +855,7 @@ mod tests {
         ]
         .into_iter()
         .find(|p| std::path::Path::new(p).exists())
+        .map(crate::testutil::arg_path)
     }
 
     #[test]

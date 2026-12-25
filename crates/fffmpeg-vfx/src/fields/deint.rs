@@ -640,12 +640,22 @@ mod tests {
                     };
                     let ours = run_ok("bwdif", &args, frames.clone());
                     assert_eq!(ours.len(), theirs.len(), "bwdif={args}: frame count");
-                    for (i, (o, t)) in ours.iter().zip(&theirs).enumerate() {
-                        assert!(
-                            same_pixels(o, t),
-                            "bwdif={args} {fmt} {w}x{h}: frame {i} differs ({:.2} dB)",
-                            psnr(o, t)
+                    // ffmpeg before 8.1 filters the rows next to the top and bottom edge of the
+                    // first and of the last frame differently. We follow 8.1; against an older
+                    // ffmpeg those two frames are compared without their 4 edge rows.
+                    let old = crate::testutil::ffmpeg_older_than(8, 1);
+                    if old {
+                        eprintln!(
+                            "note: ffmpeg older than 8.1: bwdif={args}: edge rows of the first/last frame skipped"
                         );
+                    }
+                    for (i, (o, t)) in ours.iter().zip(&theirs).enumerate() {
+                        let same = if old && (i == 0 || i == ours.len() - 1) {
+                            crate::testutil::interior_bytes(o, 0, 4) == crate::testutil::interior_bytes(t, 0, 4)
+                        } else {
+                            same_pixels(o, t)
+                        };
+                        assert!(same, "bwdif={args} {fmt} {w}x{h}: frame {i} differs ({:.2} dB)", psnr(o, t));
                     }
                 }
             }

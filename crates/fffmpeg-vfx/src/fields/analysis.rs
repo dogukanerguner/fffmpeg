@@ -547,11 +547,13 @@ mod tests {
             .output()
             .unwrap();
         assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
-        let tag = format!("[Parsed_{name}_");
+        // The lines carry the filter instance name, `[Parsed_blackdetect_0 @ 0x...]`; ffmpeg
+        // 8.0 logs some of them (blackdetect) with the bare filter name, `[blackdetect @ 0x...]`.
+        let tags = [format!("[Parsed_{name}_"), format!("[{name} @ ")];
         Some(
             String::from_utf8_lossy(&res.stderr)
                 .lines()
-                .filter(|l| l.starts_with(&tag))
+                .filter(|l| tags.iter().any(|t| l.starts_with(t)))
                 .filter_map(|l| l.split_once("] ").map(|x| x.1.trim_end().to_string()))
                 .collect(),
         )

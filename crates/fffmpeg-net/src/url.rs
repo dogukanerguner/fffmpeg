@@ -70,9 +70,19 @@ pub fn resolve(base: &str, reference: &str) -> String {
     if p.is_absolute() {
         return reference.to_string();
     }
-    match std::path::Path::new(base).parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join(p).to_string_lossy().into_owned(),
-        _ => reference.to_string(),
+    if p.has_root() {
+        // Windows only: `/x` or `\x` without a drive stays on the drive of the base.
+        return match std::path::Path::new(base).parent() {
+            Some(dir) => dir.join(p).to_string_lossy().into_owned(),
+            None => reference.to_string(),
+        };
+    }
+    // The reference replaces the file name of the base. It is spliced in as text, so that
+    // a playlist's `sub/seg.ts` keeps its forward slashes on every platform (Windows
+    // accepts both separators, also mixed).
+    match base.rfind(|c: char| c == '/' || (cfg!(windows) && c == '\\')) {
+        Some(i) => format!("{}{reference}", &base[..=i]),
+        None => reference.to_string(),
     }
 }
 

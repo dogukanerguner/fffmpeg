@@ -39,8 +39,7 @@ fn check_file(dir: &TempDir, src: &str, tag: &str) {
         .unwrap_or_else(|e| panic!("{src}: remux failed: {e}"));
     assert_eq!(stats.packets as usize, n);
     // ffmpeg accepts and decodes the copy without complaints
-    let errors = ffmpeg_errors(&["-i", &dst, "-f", "null", "-"]);
-    assert!(errors.is_empty(), "{src}: ffmpeg reported errors on the remuxed file: {errors}");
+    assert_decodes_like(&dst, src);
     // packet level identity as seen by ffmpeg
     assert_eq!(copy_framemd5(src), copy_framemd5(&dst), "{src}: framemd5 of the stream copy differs");
     // (a BCP 47 language is stored as LanguageBCP47 + its ISO 639-2 code, which is what ffprobe shows)
@@ -56,7 +55,7 @@ fn check_file(dir: &TempDir, src: &str, tag: &str) {
         assert_eq!(x.params.initial_padding, y.params.initial_padding, "{src}: initial padding of stream {}", x.index);
         assert_eq!(x.params.frame_rate, y.params.frame_rate);
         assert_eq!((x.params.sample_rate, x.params.channels), (y.params.sample_rate, y.params.channels));
-        // (ffmpeg before 7.0 stores FFV1 in the VfW mapping, whose BITMAPINFOHEADER has a bit
+        // (older ffmpeg (6.1) stores FFV1 in the VfW mapping, whose BITMAPINFOHEADER has a bit
         // count; the native V_FFV1 mapping we write has no such field)
         let vfw_only = x.params.media_type == MediaType::Video
             && x.params.codec_id == CodecId::Ffv1
@@ -360,11 +359,11 @@ fn seeking() {
 
     for f in [&src, &ours, &piped, &live, &ours_live, &ours_reserved] {
         let mut d = open(f);
-        // Key frames of the video stream as ffprobe sees them. ffmpeg 7+ stores the AAC
+        // Key frames of the video stream as ffprobe sees them. ffmpeg 8.1 stores the AAC
         // priming as CodecDelay, so every file starts at 0 and the key frames sit on the
-        // 2 s grid of the table below. Older versions store the priming as a negative
-        // audio timestamp, which a stream copy to a pipe shifts away: there the whole
-        // file (key frames included) is 23 ms late.
+        // 2 s grid of the table below. Older versions (seen with 6.1 and 8.0) store the
+        // priming as a negative audio timestamp, which a stream copy to a pipe shifts away:
+        // there the whole file (key frames included) is 23 ms late.
         let keys: Vec<i64> =
             ffprobe_packets(f).iter().filter(|p| p.stream == 0 && p.key).filter_map(|p| p.pts).collect();
         let shift = keys[0];
@@ -498,7 +497,9 @@ fn live_streams_and_pipes() {
             .unwrap();
         child.stdin.take().unwrap().write_all(&bytes).unwrap();
         let res = child.wait_with_output().unwrap();
-        assert!(res.status.success() && res.stderr.is_empty(), "{}", String::from_utf8_lossy(&res.stderr));
+        // (no complaints, except those this ffmpeg has about its own file: see assert_decodes_like)
+        let complaints = strip_addresses(&String::from_utf8_lossy(&res.stderr));
+        assert!(res.status.success() && complaints == decode_errors(&src), "{complaints}");
     }
 }
 
@@ -686,7 +687,7 @@ fn foreign_time_bases_and_options() {
         m.write_packet(&p).unwrap();
     }
     m.write_trailer().unwrap();
-    assert!(ffmpeg_errors(&["-i", &dst, "-f", "null", "-"]).is_empty());
+    assert_decodes_like(&dst, &src);
     assert_eq!(copy_framemd5(&src), copy_framemd5(&dst));
     assert_eq!(open(&dst).doc_type(), "webm");
     // clusters are at most 400 ms long: at least 7 of them in 3 s
