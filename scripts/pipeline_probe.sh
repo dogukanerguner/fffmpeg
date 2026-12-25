@@ -94,10 +94,10 @@ fi
     cargo test --release --target-dir target/probe -p fffmpeg-h264 --test robustness -- --nocapture 2>&1 | grep -E 'checksum|test result|panicked' | cut -c1-200
     echo '```'
     echo
-    echo "### The same tests as they are on the main branch, three times"
+    echo "### The same tests as they are on the main branch, twelve times"
     echo
     echo '```'
-    for i in 1 2 3; do
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
         (cd target/main-src && cargo test --release --target-dir "$root/target/probe-main" -p fffmpeg-h264 --test robustness 2>&1) | grep -E 'test result|panicked|left:|right:|frame size' | cut -c1-200
     done
     echo '```'
