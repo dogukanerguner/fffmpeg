@@ -37,8 +37,9 @@ jobs:
             macOS)
               if [ "$(uname -m)" = x86_64 ]; then
                 # no bottle for Intel: a static build of the current release
-                curl -sfL -o ff.zip "https://evermeet.cx/ffmpeg/getrelease/zip"
+                curl -sfL -o ff.zip "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip"
                 mkdir -p "$HOME/ff/bin" && unzip -o -q ff.zip -d "$HOME/ff/bin" && rm ff.zip
+                chmod +x "$HOME/ff/bin/ffmpeg"
                 echo "$HOME/ff/bin" >> "$GITHUB_PATH"
               else
                 brew install ffmpeg
