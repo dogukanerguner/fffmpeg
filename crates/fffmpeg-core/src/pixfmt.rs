@@ -42,6 +42,8 @@ pub enum PixelFormat {
     Bgra,
     Argb,
     Abgr,
+    /// `Bgra` without a meaning of the fourth byte.
+    Bgr0,
     Rgb48le,
     Rgba64le,
     // planar RGB (plane order G, B, R [, A])
@@ -123,6 +125,7 @@ impl PixelFormat {
             Bgra,
             Argb,
             Abgr,
+            Bgr0,
             Rgb48le,
             Rgba64le,
             Gbrp,
@@ -182,6 +185,7 @@ impl PixelFormat {
             Bgra => d("bgra", PackedRgb, 1, 4, 8, 0, 0, true, 32),
             Argb => d("argb", PackedRgb, 1, 4, 8, 0, 0, true, 32),
             Abgr => d("abgr", PackedRgb, 1, 4, 8, 0, 0, true, 32),
+            Bgr0 => d("bgr0", PackedRgb, 1, 3, 8, 0, 0, false, 32),
             Rgb48le => d("rgb48le", PackedRgb, 1, 3, 16, 0, 0, false, 48),
             Rgba64le => d("rgba64le", PackedRgb, 1, 4, 16, 0, 0, true, 64),
             Gbrp => d("gbrp", PlanarRgb, 3, 3, 8, 0, 0, false, 24),
@@ -294,7 +298,7 @@ impl PixelFormat {
                 Gray16le | Ya8 => width * 2,
                 _ => width,
             },
-            PixelKind::PackedRgb => width * (d.components as usize) * self.bytes_per_sample(),
+            PixelKind::PackedRgb => width * (d.bpp as usize / 8),
             PixelKind::Palette => {
                 if plane == 0 {
                     width

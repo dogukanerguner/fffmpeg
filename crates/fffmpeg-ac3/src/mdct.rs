@@ -216,11 +216,19 @@ impl Mdct {
                 out[2 * k + 1] = second[k] * (-1.0 / 256.0);
             }
         } else {
+            // u[m] = -s[383 - m] - s[384 + m], u[128 + m] = s[m] - s[255 - m]
             let u = &mut self.u;
-            for m in 0..128 {
-                u[m] = -s(383 - m) - s(384 + m);
-                u[128 + m] = s(m) - s(255 - m);
+            let x: &[f32; 512] = x[..512].try_into().unwrap();
+            let (w, u) = (&w[..], &mut u[..]);
+            for m in (0..128).step_by(4) {
+                let (a, b) = (Native::at(x, 380 - m).rev(), Native::at(x, 384 + m));
+                let (wa, wb) = (Native::at(w, 128 + m), Native::at(w, 124 - m).rev());
+                a.mul(wa).neg().sub(b.mul(wb)).put(u, m);
+                let (a, b) = (Native::at(x, m), Native::at(x, 252 - m).rev());
+                let (wa, wb) = (Native::at(w, m), Native::at(w, 252 - m).rev());
+                a.mul(wa).sub(b.mul(wb)).put(u, 128 + m);
             }
+            let u: &[f32; 256] = (&*u).try_into().unwrap();
             self.long.run::<Native, 256, 128, 32>(u, out, &mut self.tmp);
             for o in out.iter_mut() {
                 *o *= -1.0 / 512.0;

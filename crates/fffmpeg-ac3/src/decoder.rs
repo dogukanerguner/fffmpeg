@@ -372,6 +372,12 @@ pub fn stream_info(data: &[u8]) -> Option<StreamInfo> {
 
 /// Timestamps: frames continue from the last packet that had a pts.
 pub struct Ac3Stage {
+    /// Encoder delay the container signals, and how much of it is still to be dropped.
+    padding: usize,
+    skip: usize,
+    /// pts of the first packet: a seek back to it brings the delay back.
+    first_pts: Option<i64>,
+    after_reset: bool,
     base_pts: i64,
     since: i64,
     tb: Rational,
@@ -387,8 +393,20 @@ pub struct Ac3Stage {
 const MAX_LOST_EXTENSION: u32 = 8;
 
 impl Ac3Stage {
-    pub fn new() -> Ac3Stage {
-        Ac3Stage { base_pts: 0, since: 0, tb: Rational::new(0, 1), anchored: false, extended: None, lost: 0 }
+    /// `padding`: samples of encoder delay at the start of the stream.
+    pub fn new(padding: usize) -> Ac3Stage {
+        Ac3Stage {
+            padding,
+            skip: padding,
+            first_pts: None,
+            after_reset: false,
+            base_pts: 0,
+            since: 0,
+            tb: Rational::new(0, 1),
+            anchored: false,
+            extended: None,
+            lost: 0,
+        }
     }
 
     /// A 7.1 stream whose dependent frame was lost (damaged or cut off) decodes to its
@@ -425,13 +443,17 @@ impl Ac3Stage {
 
 impl Default for Ac3Stage {
     fn default() -> Self {
-        Self::new()
+        Self::new(0)
     }
 }
 
 impl Stage for Ac3Stage {
     fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>) {
         if let Some(pts) = packet.pts {
+            let first = *self.first_pts.get_or_insert(pts);
+            if std::mem::take(&mut self.after_reset) {
+                self.skip = if pts <= first { self.padding } else { 0 };
+            }
             self.base_pts = pts;
             self.since = 0;
             self.tb = packet.time_base;
@@ -443,8 +465,17 @@ impl Stage for Ac3Stage {
             self.anchored = true;
         }
         let info = stream_info(&packet.data);
-        for (data, rate) in blocks {
+        for (mut data, rate) in blocks {
             let n = data.samples() as i64;
+            let drop = self.skip.min(n as usize);
+            self.skip -= drop;
+            if drop as i64 == n {
+                self.since += n;
+                continue;
+            }
+            if drop > 0 {
+                data.drain_front(drop);
+            }
             let rate_tb = Rational::new(1, rate.max(1) as i64);
             let tb = if self.tb.num > 0 && self.tb.den > 0 { self.tb } else { rate_tb };
             let mut frame = AudioFrame::new(data, rate);
@@ -453,7 +484,7 @@ impl Stage for Ac3Stage {
                 frame.downmix = Some(info.downmix);
                 self.pad_lost_extension(&mut frame, info.dependent);
             }
-            frame.pts = Some(self.base_pts + rescale(self.since, rate_tb, tb));
+            frame.pts = Some(self.base_pts + rescale(self.since + drop as i64, rate_tb, tb));
             frame.time_base = tb;
             self.since += n;
             out.push_back(Frame::Audio(frame));
@@ -462,6 +493,7 @@ impl Stage for Ac3Stage {
 
     fn reset(&mut self) {
         self.anchored = false;
+        self.after_reset = true;
         self.since = 0;
         self.lost = 0;
     }
@@ -474,8 +506,13 @@ const CHUNKS: ChunkConfig = ChunkConfig { max_warmup: 1, warmup: |context| conte
 ///
 /// Options: `threads` (0 = all cores, 1 = sequential), `dither` (default on),
 /// `crccheck` (default on: frames with a bad CRC are concealed).
-pub fn make_decoder(_params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
+pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     let opts = opts.clone();
     let threads = chunkdec::thread_budget(&opts);
-    Ok(Box::new(ChunkedDecoder::new(move || Ok(Ac3Decoder::new(&opts)), Ac3Stage::new(), CHUNKS, threads)?))
+    Ok(Box::new(ChunkedDecoder::new(
+        move || Ok(Ac3Decoder::new(&opts)),
+        Ac3Stage::new(params.initial_padding as usize),
+        CHUNKS,
+        threads,
+    )?))
 }

@@ -1,9 +1,6 @@
 # Corpus cases that are known to differ from ffmpeg (scripts/compat.py --check ignores them).
 # Regenerate with: python3 scripts/compat.py --write-known. Reasons are in docs/COMPAT.md.
-audio-ac3
-audio-alac
 audio-amerge-ac2
-audio-map-channel-split
 audio-ogg-default
 audio-vorbis-q
 cli-benchmark
@@ -87,7 +84,6 @@ vn-vfrdet
 vn-vfrdet-vfr
 vn-xfade-distance
 web-crf-lossless
-web-ffv1
 web-hevc
 web-mkv
 web-webm-vp9

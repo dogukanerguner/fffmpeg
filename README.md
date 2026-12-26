@@ -58,24 +58,27 @@ hundreds of people; this project covers the common paths and is honest about the
 | Codec | Decode | Encode |
 |---|---|---|
 | FLAC | ✓ | ✓ |
+| ALAC encoder (16 / 20 / 24 / 32 bit, up to 8 channels) | – | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
 | H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
-| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | — |
+| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | AC-3 |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
 | PNG, APNG, GIF, BMP, PNM family, QOI, TGA, TIFF | ✓ | ✓ |
+| MP2 encoder (MPEG-1 / MPEG-2 layer II, 16 to 48 kHz, mono and stereo) | – | ✓ |
+| FFV1 versions 0, 1 and 3 (Golomb and range coder, 8 to 16 bit, YUV / gray / RGB with alpha; threaded by slice) | ✓ | ✓ |
 | Raw video | ✓ | ✓ |
 
 **Bridged from third-party libraries** (FFFmpeg provides the glue, not the codec):
 
 | Codec | Decode | Encode | Library | Language |
 |---|---|---|---|---|
-| MP3 / MP2 / MP1 | ✓ | MP3 | Symphonia, rusty_mp3 | Rust |
+| MP3 / MP2 / MP1 (the MP2 encoder is ours) | ✓ | MP3 | Symphonia, rusty_mp3 | Rust |
 | Vorbis | ✓ | ✓ | Symphonia, lewton, vorbis-enc | Rust |
 | Opus | ✓ | ✓ | opus-pure | Rust |
-| ALAC | ✓ | – | Symphonia | Rust |
+| ALAC (decoder; the encoder is ours) | ✓ | – | Symphonia | Rust |
 | AV1 | ✓ | ✓ | rav1d, rav1e | Rust + assembly |
 | AV1 (encode, when the library is installed) | – | ✓ | SVT-AV1 4.x, found at build time | **C** |
 | WebP | ✓ | ✓ | image-webp | Rust |
@@ -489,10 +492,11 @@ This list is long on purpose.
   **output** only over `tcp://` and `unix:` (no TLS or HTTP output; the HLS muxer writes to disk).
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
-  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no AC-3 /
+  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no
   E-AC-3 encoder (decoding is native; E-AC-3 enhanced coupling is not supported, as in ffmpeg);
   no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
-  monochrome (4:0:0) H.264 is not decoded.
+  monochrome (4:0:0) H.264 is not decoded. FFV1 has no version 4 (experimental in ffmpeg), no two-pass
+  statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
   HEVC and ProRes always use VideoToolbox. There is no hardware path on Linux or Windows.
@@ -528,8 +532,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **Default encoders**: where ffmpeg picks its native `aac`, macOS builds pick AudioToolbox (`aac_at`); the
   priming is 2112 samples instead of 1024 and files are a packet longer. `-c:a aac` gives the native
   encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
-  AC-3, which has no encoder here). FLAC files come out a few percent larger than ffmpeg's.
-* **Missing encoders that scripts ask for by name**: `ffv1`, `alac`, `ac3`, `libvpx` / `libvpx-vp9`,
+  AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
+* **Missing encoders that scripts ask for by name**: `libvpx` / `libvpx-vp9`,
   `mpeg4`, `mpeg2video`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
@@ -542,6 +546,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 
 **Works, with caveats**
 
+* **ALAC with more than six channels**: the format has one layout per channel count (6.1(back), 7.1(wide)). The
+  usual 7.1 is stored as it is, all eight channels lossless, with its side pair in the front-centre pair's place;
+  ffmpeg mixes such input down to 6.1 instead. ffmpeg's CAF demuxer drops the end of the last packet of ALAC files,
+  its own included.
 * **Native H.264 decoder**: frame-threaded, bit-exact with ffmpeg on the test corpus at every thread count, and
   faster than ffmpeg's decoder in the benchmark above. It holds about 1.6× the memory of ffmpeg's at 10 threads
   (184 MB against 113 MB at 1080p). Interlaced streams (field pictures, MBAFF and
