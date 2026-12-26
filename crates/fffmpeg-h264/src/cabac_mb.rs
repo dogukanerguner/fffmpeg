@@ -32,8 +32,10 @@ impl Ctx {
             let st = self.cabac_state.as_mut_ptr();
             let (sa, sb) = (std::ptr::read_volatile(st.add(a)), std::ptr::read_volatile(st.add(b)));
             let mut state = if second { sb } else { sa };
-            let bin = self.cabac.decode_reg(&mut state);
+            let mut eng = self.cabac.local();
+            let bin = eng.decode_reg(&mut state);
             *st.add(if second { b } else { a }) = state;
+            self.cabac.store(&eng);
             bin
         }
     }
@@ -46,11 +48,13 @@ impl Ctx {
         // SAFETY: every context index used by this module is below NUM_CTX.
         let st = unsafe { self.cabac_state.get_unchecked_mut(ctx) };
         let mut state = *st;
+        let mut eng = self.cabac.local();
         let mut n = 0;
-        while n < max && self.cabac.decode_reg(&mut state) != 0 {
+        while n < max && eng.decode_reg(&mut state) != 0 {
             n += 1;
         }
         *st = state;
+        self.cabac.store(&eng);
         n
     }
 
@@ -62,12 +66,14 @@ impl Ctx {
         // SAFETY: every context index used by this module is below NUM_CTX.
         let st = unsafe { self.cabac_state.get_unchecked_mut(ctx) };
         let mut state = *st;
+        let mut eng = self.cabac.local();
         let mut v = 0;
         for i in 0..n {
-            let bin = self.cabac.decode_reg(&mut state);
+            let bin = eng.decode_reg(&mut state);
             v |= bin << if lsb_first { i } else { n - 1 - i };
         }
         *st = state;
+        self.cabac.store(&eng);
         v
     }
 
