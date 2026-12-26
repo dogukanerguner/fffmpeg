@@ -863,9 +863,15 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
         nb_read_frames: None,
         nb_read_packets: None,
         extradata: p.extradata.clone(),
-        start_skip: 0,
+        start_skip: if p.media_type == MediaType::Audio
+            && matches!(format.name, "mp4" | "mov" | "ogg" | "matroska" | "webm")
+        {
+            p.initial_padding as i64
+        } else {
+            0
+        },
         audio_end: None,
-        discard_at_end: false,
+        discard_at_end: p.codec_id == CodecId::Opus && matches!(format.name, "matroska" | "webm"),
         trim_last_duration: false,
         frame_samples: if p.codec_id == CodecId::Aac && p.profile.is_some_and(|x| x == 4 || x == 28) {
             2048

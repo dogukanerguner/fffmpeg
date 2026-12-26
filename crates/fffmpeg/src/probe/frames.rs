@@ -14,6 +14,8 @@ pub struct PacketSide {
     /// The whole packet lies before the start of the stream (`D` flag).
     pub discard: bool,
     pub ts_stream_id: Option<i64>,
+    /// Presentation time the demuxer knows where ffmpeg's does not: the order of the frames.
+    pub order: Option<i64>,
 }
 
 /// Per stream state of the packet reader.
@@ -23,6 +25,31 @@ pub struct PacketState {
     /// Samples still to skip at the start of the stream.
     start_skip: i64,
     last_pos: Option<u64>,
+    /// The last presentation times, sorted: ffmpeg derives missing decoding times from them.
+    pts_buffer: Vec<Option<i64>>,
+}
+
+const ADTS_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+/// The ADTS header ffmpeg's demuxers leave on an AAC frame of these containers.
+fn adts_header(s: &StreamInfo, payload: usize) -> Option<[u8; 7]> {
+    let aot: u8 = s.mime.as_deref()?.strip_prefix("mp4a.40.")?.parse().ok()?;
+    let aot = if aot == 5 || aot == 29 { 2 } else { aot };
+    let rate = ADTS_RATES.iter().position(|r| *r == s.sample_rate)? as u8;
+    let len = payload + 7;
+    if !(1..=4).contains(&aot) || len >= 1 << 13 || s.channels > 7 {
+        return None;
+    }
+    let ch = s.channels as u8;
+    Some([
+        0xff,
+        0xf1,
+        ((aot - 1) << 6) | (rate << 2) | (ch >> 2),
+        ((ch & 3) << 6) | (len >> 11) as u8,
+        (len >> 3) as u8,
+        (((len & 7) as u8) << 5) | 0x1f,
+        0xfc,
+    ])
 }
 
 fn samples_to_ts(samples: i64, s: &StreamInfo) -> i64 {
@@ -46,13 +73,20 @@ fn ts_to_samples(ts: i64, s: &StreamInfo) -> i64 {
 
 impl PacketState {
     pub fn new(s: &StreamInfo, format: &str) -> PacketState {
-        PacketState { format: format.to_string(), first: true, start_skip: s.start_skip, last_pos: None }
+        PacketState {
+            format: format.to_string(),
+            first: true,
+            start_skip: s.start_skip,
+            last_pos: None,
+            pts_buffer: vec![None; s.has_b_frames.clamp(0, 16) as usize + 1],
+        }
     }
 
     pub fn after_seek(&mut self) {
         self.first = false;
         self.start_skip = 0;
         self.last_pos = None;
+        self.pts_buffer.iter_mut().for_each(|t| *t = None);
     }
 
     /// The packet as ffmpeg's demuxer delivers it, and its side data.
@@ -62,6 +96,39 @@ impl PacketState {
             p.rescale_ts(s.time_base);
         }
         p.time_base = s.time_base;
+        match self.format.as_str() {
+            "h264" | "hevc" | "m4v" | "mpegvideo" => {
+                side.order = p.pts;
+                p.pts = None;
+                p.dts = None;
+            }
+            "avi" => p.pos = p.pos.map(|x| x + 8),
+            "yuv4mpegpipe" => p.pos = p.pos.map(|x| x + 6),
+            "png_pipe" | "bmp_pipe" | "webp_pipe" | "tiff_pipe" | "ppm_pipe" | "pgm_pipe" | "pbm_pipe" | "pam_pipe"
+            | "qoi_pipe" => p.pos = p.pos.or(Some(0)),
+            "aac" | "mpegts" if s.codec_id == CodecId::Aac => {
+                let bare = !(p.data.len() > 2 && p.data[0] == 0xff && p.data[1] & 0xf6 == 0xf0);
+                if let (true, Some(h)) = (bare, adts_header(s, p.data.len())) {
+                    let mut data = Vec::with_capacity(p.data.len() + 7);
+                    data.extend_from_slice(&h);
+                    data.extend_from_slice(&p.data);
+                    p.data = data;
+                }
+            }
+            _ => {}
+        }
+        if s.media == MediaType::Video && p.dts.is_none() && p.pts.is_some() {
+            // the decoding time of a frame is the presentation time of the frame that
+            // leaves the reorder buffer when it enters
+            let b = &mut self.pts_buffer;
+            b[0] = p.pts;
+            let mut i = 0;
+            while i + 1 < b.len() && b[i] > b[i + 1] {
+                b.swap(i, i + 1);
+                i += 1;
+            }
+            p.dts = b[0];
+        }
         if s.media == MediaType::Audio {
             let first = std::mem::replace(&mut self.first, false);
             if first && self.start_skip > 0 {
@@ -74,19 +141,21 @@ impl PacketState {
                     side.discard = true;
                 }
             }
-            if let Some(end) = s.audio_end {
-                if let Some(pts) = p.pts {
-                    let pkt_end = pts + p.duration;
-                    if p.duration > 0 && pkt_end > end && pts < end && s.discard_at_end {
-                        let discard = ts_to_samples(pkt_end - end, s);
-                        if discard > 0 {
-                            let skip = side.skip_samples.map_or(0, |(k, _)| k);
-                            side.skip_samples = Some((skip, discard));
-                            if s.trim_last_duration {
-                                p.duration = end - pts;
-                            }
-                        }
-                    }
+            // samples the container cuts off the end of the stream
+            if s.discard_at_end && p.duration > 0 {
+                let nominal = match s.codec_id {
+                    CodecId::Opus => samples_to_ts(opus_samples(&p.data), s),
+                    _ => p.duration,
+                };
+                let cut = match (s.audio_end, p.pts) {
+                    (Some(end), Some(pts)) if pts < end && pts + nominal > end => pts + nominal - end,
+                    (None, _) if nominal > p.duration => nominal - p.duration,
+                    _ => 0,
+                };
+                let discard = ts_to_samples(cut, s);
+                if discard > 0 {
+                    let skip = side.skip_samples.map_or(0, |(k, _)| k);
+                    side.skip_samples = Some((skip, discard));
                 }
             }
         }
@@ -129,6 +198,7 @@ pub struct FrameOut {
     pub sub_format: i64,
     pub sub_end_display: i64,
     pub sub_rects: i64,
+    order: Option<i64>,
 }
 
 /// Turns the packets of one stream into the frames ffmpeg's decoder would output.
@@ -170,6 +240,9 @@ impl FrameMaker {
             pict_type: if p.key { 'I' } else { 'P' },
             ..Default::default()
         };
+        if s.codec_id == CodecId::Gif {
+            return f;
+        }
         for sd in &s.side_data {
             if let SideData::DisplayMatrix(m) = sd {
                 f.side_data.push(SideData::DisplayMatrix(*m));
@@ -257,12 +330,13 @@ impl FrameMaker {
                 if side.discard {
                     return Vec::new();
                 }
-                let f = self.video_frame(p, s);
+                let mut f = self.video_frame(p, s);
                 if self.skip_nokey && !f.key {
                     return Vec::new();
                 }
+                f.order = p.pts.or(side.order);
                 // keep the frames ordered by presentation time; the earliest leaves first
-                let at = self.pending.iter().position(|q| q.pts > f.pts).unwrap_or(self.pending.len());
+                let at = self.pending.iter().position(|q| q.order > f.order).unwrap_or(self.pending.len());
                 self.pending.insert(at, f);
                 if self.pending.len() > self.delay {
                     let mut out = self.pending.remove(0);
@@ -284,7 +358,9 @@ impl FrameMaker {
                         samples -= skip;
                         let shift = samples_to_ts(skip, s);
                         pts = pts.map(|t| t + shift);
-                        duration = samples_to_ts(samples, s);
+                        if duration >= shift {
+                            duration -= shift;
+                        }
                     }
                     if discard > 0 && discard < samples {
                         samples -= discard;
@@ -306,6 +382,10 @@ impl FrameMaker {
                 }]
             }
             MediaType::Subtitle => {
+                // an empty sample ends the previous cue
+                if s.codec_id == CodecId::MovText && p.data.len() <= 2 {
+                    return Vec::new();
+                }
                 let ms = |t: i64| {
                     let num = t as i128 * s.time_base.num as i128 * 1000;
                     (num / s.time_base.den.max(1) as i128) as i64
@@ -333,6 +413,23 @@ impl FrameMaker {
     }
 }
 
+/// Samples (at 48 kHz) an Opus packet decodes to, from its TOC byte.
+fn opus_samples(data: &[u8]) -> i64 {
+    let Some(toc) = data.first() else { return 0 };
+    let config = toc >> 3;
+    let frame = match config {
+        0..=11 => [480, 960, 1920, 2880][(config & 3) as usize],
+        12..=15 => [480, 960][(config & 1) as usize],
+        _ => [120, 240, 480, 960][(config & 3) as usize],
+    };
+    let count = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => data.get(1).map_or(0, |b| (b & 0x3f) as i64),
+    };
+    frame * count
+}
+
 /// Decoded samples per packet.
 fn packet_samples(p: &Packet, s: &StreamInfo) -> i64 {
     match s.codec_id {
@@ -351,6 +448,7 @@ fn packet_samples(p: &Packet, s: &StreamInfo) -> i64 {
         }
         CodecId::Mp2 => 1152,
         CodecId::Ac3 => 1536,
+        CodecId::Opus => opus_samples(&p.data),
         _ if s.frame_samples > 0 => s.frame_samples,
         _ => ts_to_samples(p.duration, s),
     }

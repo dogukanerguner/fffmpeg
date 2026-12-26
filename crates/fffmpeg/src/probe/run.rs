@@ -263,19 +263,19 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
                 c.sel.show_all(Sec::Error);
             }
             "show_format" => c.sel.show_all(Sec::Format),
-            "show_frames" => c.sel.show_all(Sec::Frame),
-            "show_packets" => c.sel.show_all(Sec::Packet),
-            "show_programs" => c.sel.show_all(Sec::Program),
-            "show_stream_groups" => c.sel.show_all(Sec::StreamGroup),
-            "show_streams" => c.sel.show_all(Sec::Stream),
-            "show_chapters" => c.sel.show_all(Sec::Chapter),
+            "show_frames" => c.sel.show_all(Sec::Frames),
+            "show_packets" => c.sel.show_all(Sec::Packets),
+            "show_programs" => c.sel.show_all(Sec::Programs),
+            "show_stream_groups" => c.sel.show_all(Sec::StreamGroups),
+            "show_streams" => c.sel.show_all(Sec::Streams),
+            "show_chapters" => c.sel.show_all(Sec::Chapters),
             "show_program_version" => c.sel.show_all(Sec::ProgramVersion),
-            "show_library_versions" => c.sel.show_all(Sec::LibraryVersion),
+            "show_library_versions" => c.sel.show_all(Sec::LibraryVersions),
             "show_versions" => {
                 c.sel.show_all(Sec::ProgramVersion);
-                c.sel.show_all(Sec::LibraryVersion);
+                c.sel.show_all(Sec::LibraryVersions);
             }
-            "show_pixel_formats" => c.sel.show_all(Sec::PixelFormat),
+            "show_pixel_formats" => c.sel.show_all(Sec::PixelFormats),
             "count_frames" => on(&mut c.count_frames),
             "count_packets" => on(&mut c.count_packets),
             "show_private_data" | "private" => c.no_private = negated,
@@ -864,7 +864,12 @@ fn show_frame(w: &mut Writer, f: &FrameOut, s: &StreamInfo) {
             named(w, "color_primaries", s.color_primaries, "unknown");
             named(w, "color_transfer", s.color_transfer, "unknown");
             named(w, "chroma_location", s.chroma_location, "unspecified");
-            w.opt("alpha_mode", "unspecified");
+            let alpha = matches!(s.pix_fmt.as_deref(), Some("rgba" | "rgba64be" | "ya8" | "ya16be"));
+            if alpha && matches!(s.codec_id, fffmpeg_core::CodecId::Png | fffmpeg_core::CodecId::Apng) {
+                w.str("alpha_mode", "straight");
+            } else {
+                w.opt("alpha_mode", "unspecified");
+            }
         }
         MediaType::Audio => {
             match s.sample_fmt {
@@ -961,6 +966,11 @@ struct Reader<'a> {
     nb_packets: Vec<u64>,
     nb_frames: Vec<u64>,
     cur_ts: Option<i64>,
+    /// MPEG-TS video packets wait for the next one of their stream, as they do in ffmpeg
+    /// where the parser only knows a picture is complete when the next one starts.
+    held: Vec<Option<fffmpeg_core::Packet>>,
+    hold: bool,
+    drained: bool,
 }
 
 impl Reader<'_> {
@@ -969,6 +979,41 @@ impl Reader<'_> {
             self.nb_frames[i] += 1;
             if self.show_frames {
                 show_frame(w, &f, &self.media.streams[i]);
+            }
+        }
+    }
+
+    fn read(&mut self, d: &mut dyn Demuxer) -> fffmpeg_core::Result<fffmpeg_core::Packet> {
+        loop {
+            if self.drained {
+                return match self.held.iter_mut().find_map(|h| h.take()) {
+                    Some(p) => Ok(p),
+                    None => Err(Error::Eof),
+                };
+            }
+            match d.read_packet() {
+                Ok(p) => {
+                    let i = p.stream_index;
+                    let parsed = self.hold
+                        && self.media.streams.get(i).is_some_and(|s| {
+                            s.media == MediaType::Video
+                                && matches!(
+                                    s.codec_id,
+                                    fffmpeg_core::CodecId::H264
+                                        | fffmpeg_core::CodecId::Hevc
+                                        | fffmpeg_core::CodecId::Mpeg2Video
+                                        | fffmpeg_core::CodecId::Mpeg1Video
+                                )
+                        });
+                    if !parsed {
+                        return Ok(p);
+                    }
+                    if let Some(prev) = self.held[i].replace(p) {
+                        return Ok(prev);
+                    }
+                }
+                Err(Error::Eof) => self.drained = true,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -995,6 +1040,8 @@ impl Reader<'_> {
                 dec.reset();
                 self.packet_state[i].after_seek();
             }
+            self.held.iter_mut().for_each(|h| *h = None);
+            self.drained = false;
             start = Some(target);
         }
         let mut end = if iv.end_is_offset { None } else { iv.end };
@@ -1003,7 +1050,7 @@ impl Reader<'_> {
             if w.failed() {
                 break;
             }
-            let p = match d.read_packet() {
+            let p = match self.read(d) {
                 Ok(p) => p,
                 Err(Error::Again) => continue,
                 Err(Error::Eof) => break,
@@ -1182,6 +1229,9 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
             nb_packets: vec![0; n],
             nb_frames: vec![0; n],
             cur_ts: None,
+            held: vec![None; n],
+            hold: media.format.format_name == "mpegts",
+            drained: false,
             media: &mut media,
         };
         if show_frames || show_packets {

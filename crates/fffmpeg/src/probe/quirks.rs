@@ -352,6 +352,8 @@ fn ogg(media: &mut Media, streams: &[Stream]) {
             let pre = st.params.initial_padding as i64;
             if let (Some(d), true) = (s.duration_ts, s.time_base == Rational::new(1, 48000)) {
                 s.duration_ts = Some(d + pre);
+                s.audio_end = Some(d);
+                s.discard_at_end = true;
             }
         }
     }
