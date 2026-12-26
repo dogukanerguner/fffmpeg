@@ -57,6 +57,8 @@ const WAV_CODECS: &[CodecId] = &[
     CodecId::AdpcmImaWav,
     CodecId::AdpcmMs,
     CodecId::Mp3,
+    CodecId::Mp2,
+    CodecId::Ac3,
 ];
 
 /// Register everything this crate provides.

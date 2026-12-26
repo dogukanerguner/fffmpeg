@@ -62,7 +62,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
 | H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
-| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | — |
+| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | AC-3 |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
@@ -442,7 +442,7 @@ This list is long on purpose.
   **output** only over `tcp://` and `unix:` (no TLS or HTTP output; the HLS muxer writes to disk).
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
-  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no AC-3 /
+  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no
   E-AC-3 encoder (decoding is native; E-AC-3 enhanced coupling is not supported, as in ffmpeg);
   no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
   monochrome (4:0:0) H.264 is not decoded.
@@ -481,8 +481,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **Default encoders**: where ffmpeg picks its native `aac`, macOS builds pick AudioToolbox (`aac_at`); the
   priming is 2112 samples instead of 1024 and files are a packet longer. `-c:a aac` gives the native
   encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
-  AC-3, which has no encoder here). FLAC files come out a few percent larger than ffmpeg's.
-* **Missing encoders that scripts ask for by name**: `ffv1`, `ac3`, `libvpx` / `libvpx-vp9`,
+  AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
+* **Missing encoders that scripts ask for by name**: `ffv1`, `libvpx` / `libvpx-vp9`,
   `mpeg4`, `mpeg2video`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it

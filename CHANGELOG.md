@@ -8,6 +8,10 @@ New encoders, written from the published specifications in pure Rust:
   demuxer handle compressed packets now). Smaller files than ffmpeg's encoder at the default setting on the
   music, speech and 5.1 material tried (1.6-11.7 %), on several cores. ALAC streams report their real layout and
   depth.
+- `ac3`: 32 / 44.1 / 48 kHz, mono to 5.1 with LFE, 32-640 kbit/s, with ffmpeg's defaults and metadata
+  options; block switching, rematrixing and (on request) coupling. On music, speech and 5.1 at 64-448
+  kbit/s its SNR is 0.8 dB above ffmpeg's encoder on average. AC-3 and MP2 can be stored in WAV, and the
+  AC-3 decoder drops the encoder delay that MP4 and Matroska signal.
 
 Audio speed and trimming:
 

@@ -273,7 +273,8 @@ fn difficult_signals() {
         let size = round_trip(&x, bits, &[]);
         assert!(size < n * 2 * bits as usize / 8 + 100);
         let hi = (full - 1.0) as i32;
-        let square = |p: usize| (0..n).map(|i| if (i / p).is_multiple_of(2) { hi } else { -hi - 1 }).collect::<Vec<_>>();
+        let square =
+            |p: usize| (0..n).map(|i| if (i / p).is_multiple_of(2) { hi } else { -hi - 1 }).collect::<Vec<_>>();
         round_trip(&[square(1), square(37)], bits, &[]);
         round_trip(&[square(1000), square(1000)], bits, &[]);
     }

@@ -56,8 +56,10 @@ fn fffmpeg(args: &[&str]) {
 fn decode(bin: &str, file: &str, format: &[&str]) -> Vec<u8> {
     // (a WAV without a channel mask has ffmpeg guess the layout, with a warning)
     let level = if file.ends_with(".wav") { "error" } else { "warning" };
-    let (out, err) = run(bin, &[&["-v", level, "-i", file], format, &["-"]].concat());
+    let (out, mut err) = run(bin, &[&["-v", level, "-i", file], format, &["-"]].concat());
     if bin == "ffmpeg" {
+        // said about every elementary stream
+        err = err.lines().filter(|l| !l.contains("Estimating duration from bitrate")).collect();
         assert!(err.trim().is_empty(), "{file}: ffmpeg warns: {err}");
     }
     assert!(!out.is_empty(), "{file}: nothing decoded");
@@ -145,4 +147,98 @@ fn alac_options() {
         assert!(!o.status.success(), "{bad:?} is accepted");
     }
     assert!(probe(FFFPROBE, &d.p("24.m4a"), "stream=bits_per_raw_sample").contains("bits_per_raw_sample=24"));
+}
+
+/// 32-bit float samples of a file, all channels interleaved.
+fn floats(bin: &str, file: &str) -> Vec<f32> {
+    let raw = decode(bin, file, &["-f", "f32le", "-c:a", "pcm_f32le"]);
+    raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+}
+
+/// Signal to noise ratio in dB of `got`, which starts `delay` samples (times channels) late.
+fn snr(want: &[f32], got: &[f32], delay: usize) -> f64 {
+    assert!(got.len() >= want.len() + delay, "{} samples, {} + {delay} expected", got.len(), want.len());
+    let (mut s, mut n) = (0f64, 0f64);
+    for (&a, &b) in want.iter().zip(&got[delay..]) {
+        s += (a as f64).powi(2);
+        n += (a as f64 - b as f64).powi(2);
+    }
+    10.0 * (s / n.max(1e-20)).log10()
+}
+
+/// Something between a tone and noise in every channel, with a few attacks.
+const MIXTURE: &str = "aevalsrc='0.25*sin(2*PI*(100+900*t)*t)+0.1*random(0)*gt(mod(t,0.4),0.3)|\
+     0.25*sin(2*PI*(100+900*t)*t)+0.1*sin(2*PI*2500*t)|0.2*sin(2*PI*3000*t)*lt(mod(t,0.5),0.1)|\
+     0.3*sin(2*PI*60*t)|0.2*sin(2*PI*700*t)+0.02*random(1)|0.2*sin(2*PI*5000*t)':c=5.1:s=48000:d=1.7";
+
+#[test]
+fn ac3_in_every_container() {
+    let Some(d) = Dir::new("ac3") else { return };
+    for (layout, rate, channels) in
+        [("mono", "48000", 1), ("stereo", "44100", 2), ("stereo", "32000", 2), ("5.1", "48000", 6), ("4.1", "48000", 5)]
+    {
+        let wav = d.p("in.wav");
+        let af = format!("aformat=channel_layouts={layout}");
+        ffmpeg(&["-f", "lavfi", "-i", MIXTURE, "-af", &af, "-ar", rate, &wav]);
+        let want = floats("ffmpeg", &wav);
+        for ext in ["ac3", "mp4", "mov", "mkv", "ts", "avi", "nut", "wav"] {
+            let what = format!("{layout} {rate} {ext}");
+            let (ours, theirs) = (d.p(&format!("ours.{ext}")), d.p(&format!("theirs.{ext}")));
+            fffmpeg(&["-i", &wav, "-c:a", "ac3", &ours]);
+            ffmpeg(&["-i", &wav, "-c:a", "ac3", &theirs]);
+            // containers that can signal the encoder delay have it removed
+            let delay = if ["mp4", "mov", "mkv"].contains(&ext) { 0 } else { 256 * channels };
+            let reference = snr(&want, &floats("ffmpeg", &theirs), delay);
+            for bin in ALL {
+                let got = snr(&want, &floats(bin, &ours), delay);
+                assert!(got > reference - 1.0 && got > 14.0, "{what}, {bin}: {got:.1} dB, ffmpeg {reference:.1} dB");
+            }
+            // sizes and times; the end of the last packet is where the input ends, which
+            // ffmpeg gets wrong by the delay in some containers
+            let entries = "stream=codec_name,codec_tag_string,sample_fmt,sample_rate,channels,channel_layout,\
+                           bit_rate,start_pts";
+            assert_eq!(probe("ffprobe", &ours, entries), probe("ffprobe", &theirs, entries), "{what}");
+            // (90 kHz ticks are rounded differently when a frame is not a whole number of them)
+            let times = |f| probe("ffprobe", f, if ext == "ts" { "packet=flags" } else { "packet=pts,dts,flags" });
+            assert_eq!(times(&ours), times(&theirs), "{what}");
+        }
+        let entries = "format=duration";
+        let seconds = |ext: &str| -> f64 {
+            let out = probe("ffprobe", &d.p(&format!("ours.{ext}")), entries);
+            out.lines().find_map(|l| l.strip_prefix("duration=")).unwrap().parse().unwrap()
+        };
+        assert!((seconds("mp4") - 1.7).abs() < 0.0011, "{layout} mp4: {} s", seconds("mp4"));
+        assert!((seconds("mkv") - 1.7).abs() < 0.01, "{layout} mkv: {} s", seconds("mkv"));
+    }
+}
+
+#[test]
+fn ac3_options() {
+    let Some(d) = Dir::new("ac3-options") else { return };
+    let wav = d.p("in.wav");
+    ffmpeg(&["-f", "lavfi", "-i", MIXTURE, &wav]);
+    // the header is the same as ffmpeg's with the same options
+    for options in [
+        &["-dialnorm", "-24", "-copyright", "1", "-original", "0"][..],
+        &["-center_mixlev", "0.707", "-surround_mixlev", "0"],
+        &["-dmix_mode", "ltrt", "-ltrt_cmixlev", "1.0", "-loro_surmixlev", "0.5"],
+        &["-dsurex_mode", "on", "-ad_conv_type", "hdcd"],
+        &["-mixing_level", "95", "-room_type", "large"],
+        &["-b:a", "640k"],
+        &["-b:a", "300k"],
+    ] {
+        let (ours, theirs) = (d.p("ours.ac3"), d.p("theirs.ac3"));
+        fffmpeg(&[&["-i", &wav, "-c:a", "ac3"], options, &[&ours]].concat());
+        ffmpeg(&[&["-i", &wav, "-c:a", "ac3"], options, &[&theirs]].concat());
+        let (a, b) = (std::fs::read(&ours).unwrap(), std::fs::read(&theirs).unwrap());
+        assert_eq!(a.len(), b.len(), "{options:?}");
+        // without the check word; the bit stream information ends in byte 8 at the latest
+        assert_eq!((&a[..2], &a[4..8]), (&b[..2], &b[4..8]), "{options:?}");
+    }
+    for options in [["-dialnorm", "-40"], ["-room_type", "small"], ["-channel_coupling", "7"], ["-no_such", "1"]] {
+        let out = d.p("bad.ac3");
+        let args = [&["-v", "error", "-y", "-i", &wav, "-c:a", "ac3"][..], &options, &[&out]].concat();
+        let o = Command::new(FFFMPEG).args(args).output().unwrap();
+        assert!(!o.status.success(), "{options:?} accepted");
+    }
 }

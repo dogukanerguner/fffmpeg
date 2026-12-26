@@ -39,3 +39,41 @@ ffmpeg -y -i $IN/audio.wav -c:a alac -min_prediction_order 40 out.m4a
 
 @enc-alac-bad-option [enc]
 ffmpeg -y -i $IN/audio.wav -c:a alac -no_such_option 1 out.m4a
+
+# ======================================================================== AC-3
+@enc-ac3-default [enc] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav out.ac3
+
+@enc-ac3-51 [enc] lossy:out.ac3
+ffmpeg -y -i $IN/a51.wav -c:a ac3 -b:a 448k out.ac3
+
+@enc-ac3-mono-low [enc] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -ac 1 -ar 32000 -b:a 64k out.ac3
+
+@enc-ac3-mkv [enc] lossy:out.mkv
+ffmpeg -y -i $IN/a51.wav -c:a ac3 -b:a 640k out.mkv
+
+@enc-ac3-ts [enc] lossy:out.ts
+ffmpeg -y -i $IN/src.mp4 -t 2 -c:v copy -c:a ac3 -b:a 192k out.ts
+
+@enc-ac3-wav [enc] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a ac3 out.wav
+
+@enc-ac3-mov [enc] lossy:out.mov
+ffmpeg -y -i $IN/mjpeg.avi -c:v copy -c:a ac3 -b:a 160k out.mov
+
+@enc-ac3-dialnorm [enc] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -b:a 224k -dialnorm -27 -dsur_mode on out.ac3
+
+@enc-ac3-filter [enc] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav -af "volume=0.5" -acodec ac3 -ab 256k -ar 48000 out.ac3
+
+@enc-ac3-probe [enc] stdout
+ffmpeg -y -loglevel error -i $IN/a51.wav -c:a ac3 out.ac3
+ffprobe -v error -show_entries stream=codec_name,codec_long_name,sample_fmt,sample_rate,channels,channel_layout,bit_rate,duration,start_time -of default out.ac3
+
+@enc-ac3-bad-room [enc]
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -room_type small out.ac3
+
+@enc-ac3-bad-option [enc]
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -no_such_option 1 out.ac3
