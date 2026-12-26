@@ -151,6 +151,7 @@ impl PacketState {
             }
             p.dts = b[0];
         }
+        side.discard = p.discard;
         if s.media == MediaType::Audio {
             let first = std::mem::replace(&mut self.first, false);
             if first && self.start_skip > 0 && (!self.sought || p.pts.is_some_and(|t| t < 0)) {

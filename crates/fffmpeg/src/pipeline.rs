@@ -2057,7 +2057,16 @@ fn run_decoder(
         }
     }
 
+    // Frames that are only decoded because others need them (`Packet::discard`).
+    let mut unseen: std::collections::BTreeSet<i64> = Default::default();
+    let hidden = |f: &Frame, unseen: &mut std::collections::BTreeSet<i64>| {
+        !unseen.is_empty() && f.is_video() && f.pts().is_some_and(|t| unseen.remove(&t))
+    };
+
     'outer: while let Ok(pkt) = rx.recv() {
+        if let (true, Some(t)) = (pkt.discard, pkt.pts) {
+            unseen.insert(t);
+        }
         match dec.send_packet_owned(pkt) {
             Ok(()) => {}
             Err(Error::Again) => {}
@@ -2081,6 +2090,9 @@ fn run_decoder(
             match dec.receive_frame() {
                 Ok(f) => {
                     decoded += 1;
+                    if hidden(&f, &mut unseen) {
+                        continue;
+                    }
                     if !feed(f, &mut pending, &mut handle, &mut sinks) {
                         break 'outer;
                     }
@@ -2118,6 +2130,9 @@ fn run_decoder(
         loop {
             match dec.receive_frame() {
                 Ok(f) => {
+                    if hidden(&f, &mut unseen) {
+                        continue;
+                    }
                     if !feed(f, &mut pending, &mut handle, &mut sinks) {
                         break;
                     }

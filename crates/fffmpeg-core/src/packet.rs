@@ -27,6 +27,9 @@ pub struct Packet {
     /// shortened as well, but a coarse time base (Matroska: 1 ms) cannot say it exactly.
     /// Construct packets with `..Default::default()` so that new fields do not break.
     pub discard_padding: u32,
+    /// Needed to decode what follows, but not to be shown: a frame in front of (or behind)
+    /// the part of the track that an MP4 edit list plays.
+    pub discard: bool,
 }
 
 impl Packet {

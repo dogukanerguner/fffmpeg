@@ -54,6 +54,8 @@ struct Track {
     constant_delta: u32,
     header_duration: u64,
     bitrate_known: bool,
+    /// The timestamps a video track's edit plays, `[start, end)`; frames outside are decoded only.
+    shown: Option<(i64, i64)>,
 }
 
 impl Track {
@@ -512,6 +514,7 @@ impl Mp4Demuxer {
                 constant_delta: 0,
                 header_duration: 0,
                 bitrate_known: true,
+                shown: None,
             });
         }
         Ok(())
@@ -576,6 +579,27 @@ impl Mp4Demuxer {
                 }
             })?;
         let mut samples = samples;
+        // What the edit plays of a video track. The first frame of it is shown at once, also
+        // when the edit begins between two frames (ffmpeg's rule).
+        let mut shown = None;
+        if params.is_video() && !self.fragmented && header_duration > 0 {
+            if let Some(end) = edit_end {
+                let start = media_start.saturating_sub(time_offset);
+                let pts = |s: &Sample| s.dts.saturating_add(s.cto as i64);
+                if let Some(first) = samples.iter().map(pts).filter(|t| *t >= start).min() {
+                    let late = first - start;
+                    if late > 0 {
+                        for s in &mut samples {
+                            s.dts = s.dts.saturating_sub(late);
+                        }
+                    }
+                    shown = Some((start, end));
+                }
+            }
+        }
+        if edit_end.is_some() && !self.fragmented && total_duration > 0 {
+            header_duration = header_duration.min(total_duration);
+        }
         if let (Some(end), false, false) = (edit_end, params.is_video(), self.fragmented) {
             // Like ffmpeg: audio / text past the end of the edit (encoder padding) is not delivered.
             if let Some(cut) = samples.iter().position(|s| s.dts.saturating_add(s.cto as i64) >= end) {
@@ -668,6 +692,7 @@ impl Mp4Demuxer {
             },
             header_duration,
             bitrate_known: entry.bitrate_known,
+            shown,
         });
         self.streams.push(st);
         Ok(())
@@ -693,7 +718,11 @@ impl Mp4Demuxer {
                 st.nb_frames = Some(declared);
             }
             if let Some(min_pts) = t.samples.iter().take(32).map(|s| t.pts(s)).min() {
-                st.start_time = Some(if t.is_audio { min_pts.max(0) } else { min_pts });
+                st.start_time = Some(match t.shown {
+                    Some((start, _)) => start,
+                    None if t.is_audio => min_pts.max(0),
+                    None => min_pts,
+                });
             }
             if st.params.is_video() && t.constant_delta > 0 {
                 let r = Rational::new(t.timescale as i64, t.constant_delta as i64).reduced();
@@ -1107,6 +1136,7 @@ impl Demuxer for Mp4Demuxer {
                 data,
                 pts: Some(t.pts(&s)),
                 dts: Some(s.dts),
+                discard: t.shown.is_some_and(|(start, end)| t.pts(&s) < start || t.pts(&s) >= end),
                 duration: s.duration as i64,
                 time_base: tb,
                 key: s.key,
