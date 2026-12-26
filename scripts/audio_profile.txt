@@ -1,7 +1,5 @@
--i /tmp/as/music.opus /dev/shm/o.wav
--threads 1 -i /tmp/as/music.ogg /dev/shm/o.wav
+-i /tmp/as/music_hev2.m4a /dev/shm/o.wav
+-threads 1 -i /tmp/as/music_hev2.m4a /dev/shm/o.wav
+-i /tmp/as/mono_he.m4a /dev/shm/o.wav
 -threads 1 -i /tmp/as/music_alac.m4a /dev/shm/o.wav
--i /tmp/as/music_alac.m4a /dev/shm/o.wav
--i /tmp/as/music.ogg /dev/shm/o.wav
--i /tmp/as/music51.m4a /dev/shm/o.wav
--i /tmp/as/music.wav /dev/shm/o.flac
+-i /tmp/as/music51.ogg /dev/shm/o.wav

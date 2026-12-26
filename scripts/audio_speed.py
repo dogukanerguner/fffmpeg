@@ -100,6 +100,19 @@ if "codec" in GROUPS or "all" in GROUPS:
         mk("-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "4", "-b:a", "64k", p("music_he.m4a"), check=False)
     have["hev2"] = mk("-i", p("music.wav"), "-c:a", "libfdk_aac", "-profile:a", "aac_he_v2", "-b:a", "32k", p("music_hev2.m4a"), check=False) or \
         mk("-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "28", "-b:a", "32k", p("music_hev2.m4a"), check=False)
+    def fdk(profile, rate, out, src="music.wav"):
+        if os.path.exists(p(out)):
+            return True
+        try:
+            r = subprocess.run(["fdkaac", "-p", str(profile), "-b", rate, "-o", p(out), p(src)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+        except OSError:
+            return False
+        return r.returncode == 0 and os.path.exists(p(out))
+
+    have["he"] = have["he"] or fdk(5, "64k", "music_he.m4a")
+    have["hev2"] = have["hev2"] or fdk(29, "32k", "music_hev2.m4a")
+    have["hemono"] = fdk(5, "40k", "mono_he.m4a", "s1.wav")
     have["opus"] = mk("-i", p("music.wav"), "-c:a", "libopus", "-b:a", "96k", p("music.opus"), check=False)
     have["vorbis"] = mk("-i", p("music.wav"), "-c:a", "libvorbis", "-q:a", "5", p("music.ogg"), check=False)
     have["alac"] = mk("-i", p("music.wav"), "-c:a", "alac", p("music_alac.m4a"), check=False)
@@ -112,7 +125,7 @@ if "codec" in GROUPS or "all" in GROUPS:
     for key, name, f in (("flac", "FLAC decode", "music.flac"), ("flac24", "FLAC 96k/24 decode to s24", "music24.flac"),
                          ("flac6", "FLAC 5.1 decode", "music51.flac"), ("mp3", "MP3 decode", "music.mp3"),
                          ("aac", "AAC-LC decode", "music.m4a"), ("aac6", "AAC-LC 5.1 decode", "music51.m4a"),
-                         ("he", "HE-AAC v1 decode", "music_he.m4a"), ("hev2", "HE-AAC v2 decode", "music_hev2.m4a"),
+                         ("he", "HE-AAC v1 decode", "music_he.m4a"), ("hev2", "HE-AAC v2 decode", "music_hev2.m4a"), ("hemono", "HE-AAC mono decode", "mono_he.m4a"),
                          ("opus", "Opus decode", "music.opus"), ("vorbis", "Vorbis decode", "music.ogg"),
                          ("alac", "ALAC decode", "music_alac.m4a"), ("alac24", "ALAC 96k/24 decode", "music_alac24.m4a"),
                          ("vorbis6", "Vorbis 5.1 decode", "music51.ogg"), ("eac3", "E-AC-3 5.1 decode", "music51.eac3"),

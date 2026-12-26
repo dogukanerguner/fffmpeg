@@ -28,6 +28,7 @@ jobs:
       - name: ffmpeg
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg nasm pkg-config
+          sudo apt-get install -y fdkaac || true
           if [ -n "${{ matrix.asset }}" ]; then
             curl -sfL -o ff.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/${{ matrix.asset }}.tar.xz"
             mkdir -p "$HOME/ff" && tar -xJf ff.tar.xz -C "$HOME/ff" --strip-components=1
@@ -53,7 +54,7 @@ jobs:
       - name: Parallel decoding equals sequential decoding
         if: always()
         run: |
-          for f in music.ogg music_alac.m4a music51.ogg music_alac24.m4a; do
+          for f in music.ogg music_alac.m4a music51.ogg music_alac24.m4a music_he.m4a music_hev2.m4a mono_he.m4a; do
             [ -f /tmp/as/$f ] || continue
             "$HOME/fffmpeg-new" -v error -y -i /tmp/as/$f -f md5 /dev/shm/par.md5
             "$HOME/fffmpeg-new" -v error -y -threads 1 -i /tmp/as/$f -f md5 /dev/shm/seq.md5
