@@ -218,7 +218,8 @@ pub fn parse_color(spec: &str) -> Result<[u8; 4]> {
             if !(0.0..=1.0).contains(&f) {
                 return Err(bad());
             }
-            (f * 255.0).round() as u8
+            // truncated, as in ffmpeg: `@0.5` is 127
+            (f * 255.0) as u8
         };
         rgba[3] = v;
     }

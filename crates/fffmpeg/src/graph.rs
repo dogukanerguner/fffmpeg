@@ -913,6 +913,9 @@ impl Graph {
     /// at a link further down and every filter in between takes the new format too,
     /// the node is asked to deliver that format itself.
     fn negotiate_pix_fmt(&mut self, i: usize, infos: &[LinkInfo]) {
+        if let Some(can) = self.nodes[i].filter.source_pix_fmts().filter(|_| infos.is_empty()) {
+            return self.negotiate_source(i, can);
+        }
         let node = &self.nodes[i];
         if infos.len() != 1 || infos[0].media != MediaType::Video || node.out_links.len() != 1 {
             return;
@@ -958,6 +961,40 @@ impl Graph {
             if want != have {
                 self.nodes[i].filter.negotiate_output_pix_fmt(have, want);
             }
+        }
+    }
+
+    /// Pick the format of a source that can draw in any of `can`: the first one that every
+    /// filter takes up to the next scaler or the next filter with several inputs.
+    fn negotiate_source(&mut self, i: usize, mut can: Vec<PixelFormat>) {
+        let Some(&have) = can.first() else { return };
+        let Some(&(mut t)) = self.nodes[i].out_links.first() else { return };
+        for _ in 0..64 {
+            let accept = match t {
+                Target::None => None,
+                Target::Output(o) => self.outputs[o].accept.clone(),
+                Target::Node(n, pad) => self.nodes[n].filter.accepted_pix_fmts(pad),
+            };
+            if let Some(acc) = accept {
+                let both: Vec<PixelFormat> = can.iter().copied().filter(|f| acc.contains(f)).collect();
+                if both.is_empty() {
+                    break;
+                }
+                can = both;
+            }
+            match t {
+                Target::Node(n, _)
+                    if self.nodes[n].out_links.len() == 1
+                        && self.nodes[n].in_media.len() == 1
+                        && self.nodes[n].name != "scale" =>
+                {
+                    t = self.nodes[n].out_links[0];
+                }
+                _ => break,
+            }
+        }
+        if can[0] != have {
+            self.nodes[i].filter.negotiate_output_pix_fmt(have, can[0]);
         }
     }
 
@@ -1267,6 +1304,13 @@ impl Graph {
         }
         self.queue.push_back(Item::Frame(t, frame));
         self.run()
+    }
+
+    /// Every consumer is gone: filters drop what they hold back.
+    pub fn abandon(&mut self) {
+        for n in self.nodes.iter_mut().filter(|n| !n.finished) {
+            n.filter.abandon();
+        }
     }
 
     /// Signal the end of graph input `i`.

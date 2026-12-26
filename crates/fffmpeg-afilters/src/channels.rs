@@ -763,6 +763,9 @@ struct Join {
     al: Option<Aligner>,
     rate: u32,
     done: bool,
+    /// Every frame so far was 16-bit: the output is then too, so that a conversion that
+    /// follows works on what ffmpeg's would.
+    s16: bool,
     who: &'static str,
 }
 
@@ -776,6 +779,7 @@ fn make_amerge(o: &Options) -> Result<Box<dyn Filter>> {
         al: None,
         rate: 0,
         done: false,
+        s16: true,
         who: "amerge",
     }))
 }
@@ -806,6 +810,7 @@ fn make_join(o: &Options) -> Result<Box<dyn Filter>> {
         al: None,
         rate: 0,
         done: false,
+        s16: true,
         who: "join",
     }))
 }
@@ -836,7 +841,11 @@ impl Join {
                     }
                 });
             }
-            out.push((0, audio_frame(ch, self.rate, pts)));
+            let mut merged = audio_frame(ch, self.rate, pts);
+            if let (true, Frame::Audio(a)) = (self.s16, &mut merged) {
+                a.data = AudioData::S16(a.data.to_s16());
+            }
+            out.push((0, merged));
         }
         // The merged stream ends with its shortest input.
         if (0..self.n_inputs).any(|i| al.finished(i)) {
@@ -848,6 +857,9 @@ impl Join {
 impl Filter for Join {
     fn inputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio; self.n_inputs]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
     }
     /// The inputs share the sample rate, not the layout.
     fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
@@ -936,7 +948,9 @@ impl Filter for Join {
         Ok(vec![o])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let a = into_f32(frame)?;
+        let a = frame.into_audio()?;
+        self.s16 &= a.format() == SampleFormat::S16;
+        let a = into_f32(Frame::Audio(a))?;
         let al = self.al.as_mut().ok_or_else(|| Error::invalid("filter not configured"))?;
         if !self.done {
             al.push(pad, &a)?;

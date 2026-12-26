@@ -446,7 +446,7 @@ pub fn render<T: Sample>(tr: Transition, s: &Pair<'_, T>, dst: &mut [Vec<T>], pr
             fill(dst, w, |p, x, y| {
                 let mut dist = 0.0f32;
                 for q in 0..nb {
-                    let d = (s.a(q, x, y).f() - s.b(q, x, y).f()) / s.max;
+                    let d = s.a(q, x, y).f() / s.max - s.b(q, x, y).f() / s.max;
                     dist += d * d;
                 }
                 let dist = if dist.sqrt() <= pr { 1.0 } else { 0.0 };

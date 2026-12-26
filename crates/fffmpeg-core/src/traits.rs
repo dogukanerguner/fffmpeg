@@ -244,10 +244,19 @@ pub trait Filter: Send {
     fn takes_any_sample_format(&self) -> bool {
         false
     }
+    /// Nobody takes the filter's output any more (`-frames:v` was reached): the input it
+    /// holds back is to be dropped at the end, not worked off.
+    fn abandon(&mut self) {}
     /// Told before `configure` to the audio filter that feeds a graph output: the
     /// sample format its frames will be converted to (by an encoder). A converter
     /// uses it the way libswresample uses its output format; most filters ignore it.
     fn set_output_sample_format(&mut self, _fmt: crate::sample::SampleFormat) {}
+    /// The pixel formats a video source can draw in, the preferred one first. The graph
+    /// picks the first that the filters behind it take (`negotiate_output_pix_fmt` tells
+    /// the source which), so `color=red,format=rgba` never goes through YUV.
+    fn source_pix_fmts(&self) -> Option<Vec<PixelFormat>> {
+        None
+    }
     /// Asked before `configure` of a video filter with one input whose frames would be
     /// converted from `input` to `want` further down the chain: can the filter deliver
     /// `want` itself? A scaler answers yes (ffmpeg's `scale` scales and converts in one

@@ -121,6 +121,17 @@ pub fn make_fps(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Fps {
+    /// The output tick of a timestamp. `start_time` is rounded on both sides, on its own.
+    fn tick(&self, pts: i64, tb: Rational, mode: Round) -> i64 {
+        let (from, to) = match self.start_us {
+            Some(us) => (
+                rescale_rnd(us, Rational::MICROS, tb, self.round),
+                rescale_rnd(us, Rational::MICROS, self.out_tb, self.round),
+            ),
+            None => (0, 0),
+        };
+        rescale_rnd(pts - from, tb, self.out_tb, mode) + to
+    }
     /// Output the pending frame for every tick in `next_out..upto` (consumes it).
     fn emit(&mut self, upto: i64, out: &mut FilterOutput) {
         let Some((f, _)) = self.prev.take() else { return };
@@ -179,14 +190,14 @@ impl Filter for Fps {
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let f = frame.into_video()?;
         let p = match f.pts {
-            Some(pts) => rescale_rnd(pts, f.time_base, self.out_tb, self.round),
+            Some(pts) => self.tick(pts, f.time_base, self.round),
             None => self.prev.as_ref().map_or(0, |(_, p)| p + 1),
         };
         if !self.started {
             self.started = true;
             // First frame: output starts at its timestamp, or at `start_time`.
             self.next_out = match self.start_us {
-                Some(us) => rescale_rnd(us, Rational::MICROS, self.out_tb, Round::Near),
+                Some(us) => rescale_rnd(us, Rational::MICROS, self.out_tb, self.round),
                 None => p,
             };
         } else {

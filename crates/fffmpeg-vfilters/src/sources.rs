@@ -61,6 +61,11 @@ trait Render: Send {
             ColorInfo::UNSPECIFIED
         }
     }
+    /// See [`Filter::source_pix_fmts`].
+    fn formats(&self) -> Option<Vec<PixelFormat>> {
+        None
+    }
+    fn set_format(&mut self, _fmt: PixelFormat) {}
     /// Called once the size is final.
     fn prepare(&mut self, _base: &SrcBase) -> Result<()> {
         Ok(())
@@ -79,6 +84,13 @@ impl<R: Render> Filter for Source<R> {
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Video]
+    }
+    fn source_pix_fmts(&self) -> Option<Vec<PixelFormat>> {
+        self.r.formats()
+    }
+    fn negotiate_output_pix_fmt(&mut self, _input: PixelFormat, want: PixelFormat) -> bool {
+        self.r.set_format(want);
+        self.r.format() == want
     }
     fn configure(&mut self, _inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         self.base.n = 0;
@@ -140,6 +152,7 @@ fn rgb_rect(f: &mut VideoFrame, x: usize, y: usize, w: usize, h: usize, c: [u8; 
 
 struct ColorSrc {
     rgba: [u8; 4],
+    fmt: PixelFormat,
     /// `nullsrc`: ffmpeg leaves the frames untouched, which in practice is all-zero samples.
     null: bool,
     cached: Option<VideoFrame>,
@@ -147,11 +160,43 @@ struct ColorSrc {
 
 impl Render for ColorSrc {
     fn format(&self) -> PixelFormat {
-        if self.rgba[3] == 255 {
-            PixelFormat::Yuv420p
-        } else {
-            PixelFormat::Yuva420p
-        }
+        self.fmt
+    }
+    fn formats(&self) -> Option<Vec<PixelFormat>> {
+        use PixelFormat::*;
+        (!self.null).then(|| {
+            vec![
+                Yuv420p,
+                Rgb24,
+                Bgr24,
+                Yuv422p,
+                Yuv444p,
+                Yuv410p,
+                Yuv411p,
+                Gray8,
+                Nv12,
+                Nv21,
+                Argb,
+                Rgba,
+                Abgr,
+                Bgra,
+                Yuv440p,
+                Yuva420p,
+                Yuva422p,
+                Yuva444p,
+                Yuv420p10le,
+                Yuv422p10le,
+                Yuv444p10le,
+                Gbrp,
+                Gbrap,
+                Yuv420p12le,
+                Yuv422p12le,
+                Yuv444p12le,
+            ]
+        })
+    }
+    fn set_format(&mut self, fmt: PixelFormat) {
+        self.fmt = fmt;
     }
     /// ffmpeg's `color` / `nullsrc` frames carry no colour tags (the samples are BT.601
     /// limited range all the same).
@@ -177,11 +222,14 @@ impl Render for ColorSrc {
 
 pub fn make_color(o: &Options) -> Result<Box<dyn Filter>> {
     let rgba = parse_color(get(o, &["color", "c"]).unwrap_or("black"))?;
-    boxed(parse_base(o, (320, 240))?, ColorSrc { rgba, null: false, cached: None })
+    boxed(parse_base(o, (320, 240))?, ColorSrc { rgba, fmt: PixelFormat::Yuv420p, null: false, cached: None })
 }
 
 pub fn make_nullsrc(o: &Options) -> Result<Box<dyn Filter>> {
-    boxed(parse_base(o, (320, 240))?, ColorSrc { rgba: [0, 0, 0, 255], null: true, cached: None })
+    boxed(
+        parse_base(o, (320, 240))?,
+        ColorSrc { rgba: [0, 0, 0, 255], fmt: PixelFormat::Yuv420p, null: true, cached: None },
+    )
 }
 
 // ------------------------------------------------------------------ static patterns

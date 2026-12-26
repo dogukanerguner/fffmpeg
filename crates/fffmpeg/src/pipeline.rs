@@ -2448,6 +2448,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
             }
         }
         if graph.all_outputs_done() {
+            graph.abandon();
             break;
         }
     }
