@@ -376,7 +376,14 @@ impl VtDecoder {
             Hardware::Require
         };
         if matches!(kind, Kind::Vp9 | Kind::Av1) {
-            hardware_decode_supported(if kind == Kind::Vp9 { kCMVideoCodecType_VP9 } else { kCMVideoCodecType_AV1 });
+            let hw = hardware_decode_supported(if kind == Kind::Vp9 {
+                kCMVideoCodecType_VP9
+            } else {
+                kCMVideoCodecType_AV1
+            });
+            if !hw && hardware == Hardware::Require {
+                return Err(Error::Unsupported(format!("{}: no hardware decoder on this machine", kind.name())));
+            }
         }
         let shared = Arc::new(Shared { state: Mutex::new(State::default()), cond: Condvar::new(), semi_planar });
         let mut dec = VtDecoder {

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- macOS: the AV1 / VP9 hardware-decoder query is made when such a stream is opened instead of at
+  every start; `fffmpeg -version` takes about 8 ms instead of about 20 ms on an M5.
+
 Packaging and installation (no change to the programs' behaviour):
 
 - Static Linux builds: `fffmpeg-<version>-{x86_64,aarch64}-unknown-linux-musl.tar.gz`, linked

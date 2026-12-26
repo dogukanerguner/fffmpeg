@@ -85,20 +85,19 @@ pub fn register(reg: &mut Registry) {
         priority: 10,
         ..CodecDesc::new(CodecId::ProRes, "prores_videotoolbox", "Apple ProRes (VideoToolbox codec)")
     });
-    if vtdec::hardware_decode_supported(ffi::kCMVideoCodecType_AV1) {
-        reg.add_codec(CodecDesc {
-            decoder: Some(vtdec::make_av1),
-            priority: 10,
-            ..CodecDesc::new(CodecId::Av1, "av1_videotoolbox", "AV1 (VideoToolbox hardware decoder)")
-        });
-    }
-    if vtdec::hardware_decode_supported(ffi::kCMVideoCodecType_VP9) {
-        reg.add_codec(CodecDesc {
-            decoder: Some(vtdec::make_vp9),
-            priority: 10,
-            ..CodecDesc::new(CodecId::Vp9, "vp9_videotoolbox", "VP9 (VideoToolbox hardware decoder)")
-        });
-    }
+    // Registered without asking the system: the query costs ~20 ms of every start-up. The
+    // decoders decline (`Unsupported`) on machines without the hardware, and the registry's
+    // fallback chain then picks the software decoder.
+    reg.add_codec(CodecDesc {
+        decoder: Some(vtdec::make_av1),
+        priority: 10,
+        ..CodecDesc::new(CodecId::Av1, "av1_videotoolbox", "AV1 (VideoToolbox hardware decoder)")
+    });
+    reg.add_codec(CodecDesc {
+        decoder: Some(vtdec::make_vp9),
+        priority: 10,
+        ..CodecDesc::new(CodecId::Vp9, "vp9_videotoolbox", "VP9 (VideoToolbox hardware decoder)")
+    });
 
     // ---- audio
     reg.add_codec(CodecDesc {
