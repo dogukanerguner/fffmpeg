@@ -1318,6 +1318,10 @@ impl CopyRoute {
             p.dts = p.dts.map(|t| t - d);
         }
         if let Some((from, to)) = self.sub {
+            if from == CodecId::MovText && p.data.len() >= 2 && p.data[..2] == [0, 0] {
+                // an empty sample only ends the previous cue: it is not an event of its own
+                return Ok(true);
+            }
             p.data = convert_subtitle(from, to, &p.data, self.sub_counter)?;
             self.sub_counter += 1;
         }

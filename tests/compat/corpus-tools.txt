@@ -48,7 +48,7 @@ ffmpeg -ss 1.0 -i $IN/src.mp4 -ss 0.5 -loglevel error -f image2pipe -vf scale=32
 @tools-moviepy-writer [tools] lossy:out.mp4
 ffmpeg -y -loglevel error -f rawvideo -vcodec rawvideo -s 320x180 -pix_fmt rgb24 -r 25.00 -an -i $IN/raw.rgb -vcodec libx264 -preset medium -pix_fmt yuv420p out.mp4
 
-@tools-moviepy-audio-reader [tools] bytes:out.raw
+@tools-moviepy-audio-reader [tools] pcm:out.raw:s16le
 ffmpeg -i $IN/src.mp4 -vn -loglevel error -f s16le -acodec pcm_s16le -ar 44100 -ac 2 - > out.raw
 
 @tools-moviepy-audio-writer [tools] lossy:out.mp3

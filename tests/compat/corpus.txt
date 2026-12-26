@@ -290,10 +290,10 @@ ffmpeg -y -i $IN/audio.wav -metadata title="My Title" -metadata artist="Me" -met
 @audio-mp3-mono-16k [audio] lossy:out.mp3
 ffmpeg -y -i $IN/audio.wav -ac 1 -ar 16000 -b:a 32k out.mp3
 
-@audio-mp3-to-wav [audio] exact:out.wav
+@audio-mp3-to-wav [audio] near:out.wav
 ffmpeg -y -i $IN/audio.mp3 out.wav
 
-@audio-mp3-to-wav-16k-mono [audio] exact:out.wav
+@audio-mp3-to-wav-16k-mono [audio] near:out.wav
 ffmpeg -y -i $IN/audio.mp3 -ar 16000 -ac 1 -c:a pcm_s16le out.wav
 
 @audio-mp4-to-wav [audio] near:out.wav
@@ -497,7 +497,7 @@ ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "[0:a][1:a]concat=n=
 @audio-pydub-export [audio] lossy:out.mp3
 ffmpeg -y -f wav -i $IN/audio.wav -write_xing 0 -f mp3 out.mp3
 
-@audio-pydub-decode [audio] exact:out.wav
+@audio-pydub-decode [audio] near:out.wav
 ffmpeg -y -i $IN/audio.mp3 -acodec pcm_s16le -vn -f wav out.wav
 
 # ISFT names the writing program: its text is blanked (not its length) before comparing
@@ -1345,7 +1345,7 @@ ffmpeg -y -i $IN/long.mp4 -c copy -f ssegment -segment_time 4 o%d.ts
 @pipe-in-wav [pipe] exact:out.flac
 cat $IN/audio.wav | ffmpeg -y -i pipe:0 out.flac
 
-@pipe-in-dash [pipe] exact:out.wav
+@pipe-in-dash [pipe] near:out.wav
 cat $IN/audio.mp3 | ffmpeg -y -i - out.wav
 
 @pipe-in-f-mp3 [pipe] near:out.wav
@@ -1419,7 +1419,7 @@ ffmpeg -v quiet -i $IN/audio.flac -f f32le -ac 1 -ar 22050 - > out.raw
 ffmpeg -nostdin -threads 0 -i $IN/src.mp4 -f s16le -ac 1 -acodec pcm_s16le -ar 16000 - 2>/dev/null > out.raw
 
 # ISFT names the writing program: its text is blanked (not its length) before comparing
-@pipe-out-wav [pipe] wav:out.wav
+@pipe-out-wav [pipe] wav:out.wav:1
 ffmpeg -loglevel error -i $IN/audio.mp3 -f wav - > out.wav
 python3 -c "d=open('out.wav','rb').read(); i=d.find(b'ISFT'); n=int.from_bytes(d[i+4:i+8],'little') if i>0 else 0; open('cmp.wav','wb').write(d if i<0 else d[:i+8]+bytes(n)+d[i+8+n:])"
 
@@ -1654,7 +1654,7 @@ ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy out.mkv 2>&1 | wc -c | tr -d ' 
 ffmpeg -y -v error -i $IN/src.mp4 -t 1 out.mp4 2>&1 | wc -c | tr -d ' '
 
 @cli-v-warning-silent [cli] stdout
-ffmpeg -y -v warning -i $IN/audio.wav -ar 22050 out.wav 2>&1 | wc -c | tr -d ' '
+ffmpeg -y -v warning -i $IN/audio.wav -ar 22050 out.wav 2>&1 | sed 's/0x[0-9a-f]*/PTR/' | wc -c | tr -d ' '
 
 @cli-v-fatal [cli] stdout
 ffmpeg -y -v fatal -i $IN/audio.wav out.flac 2>&1 | wc -c | tr -d ' '

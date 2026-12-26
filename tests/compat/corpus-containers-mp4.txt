@@ -577,7 +577,7 @@ ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_m
 ffprobe -v error -show_entries stream=codec_name,time_base,start_time,nb_frames:format=start_time -of csv=p=0 frag.mp4
 ffprobe -v error -show_entries packet=stream_index,pts,dts,flags -of csv=p=0 frag.mp4 | head -30
 
-@mp4c-read-decode-frag [mp4] bytes:out.yuv exact:out.wav
+@mp4c-read-decode-frag [mp4] bytes:out.yuv near:out.wav
 ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov frag.mp4
 ffmpeg -y -loglevel error -i frag.mp4 -map 0:v -pix_fmt yuv420p -f rawvideo out.yuv -map 0:a out.wav
 

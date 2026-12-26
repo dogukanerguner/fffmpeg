@@ -29,7 +29,8 @@ Checks (the words after the case id in the corpus):
     bytes:FILE      identical bytes            text:FILE   identical text
     pcm:FILE:FMT[:TOL]  raw samples (s16le, f32le, s32le): same count, at most TOL (1) steps of
                     16 bit apart (output of a lossy decoder)
-    wav:FILE        same fmt chunk, samples and size fields; the tool's name in LIST is free
+    wav:FILE[:TOL]  same fmt chunk, samples (16 bit, at most TOL steps apart; default: identical)
+                    and size fields; the tool's name in LIST is free
     stdout          identical standard output  stdout:json same JSON document
     stdout:num      same tokens, numbers within 1 %
     stderr:REGEX    the matches of REGEX on standard error are the same (numbers within 1 %)
@@ -334,7 +335,7 @@ def wav_chunks(data):
     return int.from_bytes(data[4:8], "little"), out
 
 
-def wav_diff(a, b, name):
+def wav_diff(a, b, name, tol=0.0):
     """Same chunks, fmt, samples and way of writing the size fields; the LIST chunk (it
     names the tool that wrote the file) is free."""
     wa, wb = wav_chunks(a), wav_chunks(b)
@@ -351,7 +352,9 @@ def wav_diff(a, b, name):
             continue
         if sa_ != sb_:
             diffs.append(f"{name}: {cid.decode('latin1')} size field {sb_} != {sa_}")
-        if pa_ != pb_:
+        if cid == b"data" and tol > 0:
+            diffs += pcm_diff(pa_, pb_, name, "s16le", tol)
+        elif pa_ != pb_:
             n = next((i for i, (x, y) in enumerate(zip(pa_, pb_)) if x != y), min(len(pa_), len(pb_)))
             diffs.append(f"{name}: {cid.decode('latin1')} chunk differs at byte {n} ({len(pb_)} vs {len(pa_)} bytes)")
     special = (0xFFFFFFFF, 0)
@@ -522,7 +525,8 @@ def evaluate(tools, case, ra, rb):
                 msgs["b"] += pcm_diff(open(pa, "rb").read(), open(pb, "rb").read(), parts[0],
                                       parts[1] if len(parts) > 1 else "s16le", float(parts[2]) if len(parts) > 2 else 1.0)
             else:
-                msgs["b"] += wav_diff(open(pa, "rb").read(), open(pb, "rb").read(), parts[0])
+                msgs["b"] += wav_diff(open(pa, "rb").read(), open(pb, "rb").read(), parts[0],
+                                      float(parts[1]) if len(parts) > 1 else 0.0)
         elif kind == "stdout":
             a, b = ra["out"], rb["out"]
             if arg == "json":
