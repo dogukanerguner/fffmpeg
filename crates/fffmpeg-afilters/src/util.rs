@@ -515,6 +515,122 @@ pub fn simple<D: Dsp>(dsp: D) -> Result<Box<dyn Filter>> {
 }
 
 // ---------------------------------------------------------------------------------------
+// one-in / one-out processors in double precision
+// ---------------------------------------------------------------------------------------
+
+/// [`Dsp`] for the filters that ffmpeg runs on double precision samples (`dbl` /
+/// `dblp`: the dynamics processors, most modulation effects ...). Integer input is
+/// widened without loss and the result leaves as `f64`, so that the rounding to the
+/// output format happens once, on the same value as in ffmpeg. Wrap with [`double`].
+pub trait Dsp64: Send + 'static {
+    fn setup(&mut self, _rate: u32, _channels: usize) -> Result<()> {
+        Ok(())
+    }
+    fn run(&mut self, ch: &mut [Vec<f64>], ctx: &Ctx);
+    fn tail(&mut self) -> Vec<Vec<f64>> {
+        Vec::new()
+    }
+    fn finish(&mut self) {}
+    fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
+        Err(Error::unsupported("filter does not accept commands"))
+    }
+}
+
+struct Double<D: Dsp64> {
+    dsp: D,
+    rate: u32,
+    pos: i64,
+    next: Option<i64>,
+    mask: u64,
+    done: bool,
+}
+
+/// An audio frame of double precision planes.
+pub fn audio_frame64(ch: Vec<Vec<f64>>, rate: u32, pts: Option<i64>) -> Frame {
+    let mut a = AudioFrame::new(AudioData::F64(ch), rate);
+    a.pts = pts;
+    Frame::Audio(a)
+}
+
+/// The planes of a frame in double precision (lossless for every sample format).
+pub fn into_f64(frame: Frame) -> Result<(AudioFrame, Vec<Vec<f64>>)> {
+    let mut a = frame.into_audio()?;
+    let data = match std::mem::replace(&mut a.data, AudioData::F64(Vec::new())) {
+        AudioData::F64(v) => v,
+        other => other.to_f64(),
+    };
+    a.blocks.clear();
+    Ok((a, data))
+}
+
+impl<D: Dsp64> Filter for Double<D> {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let i = audio_inputs(inputs, 1, "audio filter")?;
+        self.rate = i.sample_rate;
+        self.dsp.setup(i.sample_rate, i.channels as usize)?;
+        Ok(vec![i])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let (mut a, mut data) = into_f64(frame)?;
+        let n = data.first().map_or(0, |c| c.len()) as i64;
+        self.mask = a.channel_mask;
+        a.data = AudioData::F64(Vec::new());
+        let ps = match a.pts {
+            Some(_) => {
+                // (pts_in_samples only looks at the time stamp)
+                pts_in_samples(&a)
+            }
+            None => None,
+        };
+        let ctx = Ctx {
+            rate: self.rate,
+            pos: self.pos,
+            t: pts_secs(&a).unwrap_or(self.pos as f64 / self.rate.max(1) as f64),
+            pts: a.pts,
+            tb: a.time_base,
+        };
+        self.dsp.run(&mut data, &ctx);
+        a.data = AudioData::F64(data);
+        self.pos += n;
+        self.next = Some(ps.unwrap_or(self.next.unwrap_or(0)) + n);
+        out.push((0, Frame::Audio(a)));
+        Ok(())
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.done = true;
+        let tail = self.dsp.tail();
+        if tail.first().map_or(0, |c| c.len()) > 0 {
+            let mut a = AudioFrame::new(AudioData::F64(tail), self.rate);
+            a.pts = Some(self.next.unwrap_or(0));
+            a.channel_mask = self.mask;
+            out.push((0, Frame::Audio(a)));
+        }
+        self.dsp.finish();
+        Ok(())
+    }
+    fn command(&mut self, name: &str, arg: &str) -> Result<()> {
+        self.dsp.command(name, arg)
+    }
+}
+
+/// Wrap a [`Dsp64`] into a boxed [`Filter`].
+pub fn double<D: Dsp64>(dsp: D) -> Result<Box<dyn Filter>> {
+    Ok(Box::new(Double { dsp, rate: 0, pos: 0, next: None, mask: 0, done: false }))
+}
+
+// ---------------------------------------------------------------------------------------
 // one-in / one-out processors that work in the stream's own sample format
 // ---------------------------------------------------------------------------------------
 
