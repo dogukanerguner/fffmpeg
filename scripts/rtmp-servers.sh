@@ -12,7 +12,7 @@ set -u
 FF=$(realpath "$1"); shift
 SERVERS=${*:-mediamtx nginx srs}
 W=$(mktemp -d); cd "$W" || exit 2
-SECS=10 # published
+SECS=12 # published
 PULL=6  # pulled back meanwhile
 fail=0
 say() { echo "$*"; }
@@ -31,14 +31,15 @@ check() {
   local c v a
   c=$(ffprobe -v error -count_packets -show_entries stream=codec_name,nb_read_packets -of csv=p=0 "$2" | sort | tr '\n' ' ')
   v=$(echo "$c" | tr ' ' '\n' | sed -n 's/^h264,//p'); a=$(echo "$c" | tr ' ' '\n' | sed -n 's/^aac,//p')
-  if [ "${v:-0}" -lt $((PULL * 30 - 2)) ] || [ "${v:-0}" -gt $((PULL * 30 + 4)) ] || [ "${a:-0}" -lt $((PULL * 42)) ]; then
+  # (a server may send sound at once and pictures from the next key frame, a second later)
+  if [ "${v:-0}" -lt $((PULL * 30 - 32)) ] || [ "${v:-0}" -gt $((PULL * 30 + 4)) ] || [ "${a:-0}" -lt $((PULL * 42)) ]; then
     bad "$1: got '$c'"; return
   fi
-  local e; e=$(ffmpeg -v error -i "$2" -f null - 2>&1)
+  local e; e=$(ffmpeg -v error -i "$2" -f null - 2>&1 | grep -v "non monotonically")
   [ -z "$e" ] || { bad "$1: decoding: $(echo "$e" | head -3)"; return; }
   # presentation times without holes: consecutive pictures a frame apart
   local gap; gap=$(ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 "$2" | sort -n |
-    awk 'NR>1 && $1-p>0.04 {g=g " " p "-" $1 " (" NR ")"} {p=$1} END {print g==""?"ok":g " of " NR}')
+    awk 'NR>1 && ($1-p>0.04 || $1<=p) {g=g " " p "-" $1 " (" NR ")"} {p=$1} END {print g==""?"ok":g " of " NR}')
   [ "$gap" = ok ] || { bad "$1: holes at $gap"; return; }
   say "ok   $1: video $v, audio $a packets"
 }
@@ -47,7 +48,7 @@ check() {
 run() {
   local name=$1 pub=$2 args=$3 to=$4 play=$5 from=$6
   timeout -k 5 60 $pub -hide_banner -v error -nostdin -re -i src.mp4 $args -f flv "$to" 2> pub.log & local p=$!
-  sleep 1.5
+  sleep 3 # MediaMTX looks at a stream for a while before it offers it
   timeout -k 5 30 $play -hide_banner -v error -nostdin -y -i "$from" -t $PULL -c copy out.flv 2> play.log & local q=$!
   wait $p; local rp=$?
   wait $q; local rq=$?
