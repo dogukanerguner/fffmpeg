@@ -1310,7 +1310,9 @@ mod tests {
         assert_eq!(d.streams()[0].params.codec_id, CodecId::Flac);
         assert_eq!(d.streams()[0].params.extradata, enc.params.extradata);
         assert_eq!(d.streams()[0].duration, Some(150_000));
-        assert_eq!(d.metadata().get("title"), Some("Ogg FLAC"));
+        // as in ffmpeg the comments belong to the stream, the file has no tags of its own
+        assert_eq!(d.streams()[0].metadata.get_ci("title"), Some("Ogg FLAC"));
+        assert!(d.metadata().is_empty());
         let packets = read_all(d.as_mut());
         assert_eq!(packets.len(), enc.packets.len());
         for (a, b) in packets.iter().zip(&enc.packets) {
@@ -1533,7 +1535,7 @@ mod tests {
             let mut d = open(Input::open(&path).unwrap(), &Options::new()).unwrap();
             let st = d.streams()[0].clone();
             assert_eq!(st.params.codec_id, *codec, "{name}");
-            assert_eq!(d.metadata().get_ci("title"), Some("Interop Test"), "{name}");
+            assert_eq!(st.metadata.get_ci("title"), Some("Interop Test"), "{name}");
             let ours = read_all(d.as_mut());
             let theirs = ffprobe_packets(&path);
             assert_eq!(ours.len(), theirs.len(), "{name}: packet count");
@@ -1557,7 +1559,10 @@ mod tests {
             let remux = dir.path(&format!("re-{name}"));
             let mut meta = Metadata::new();
             meta.set("title", "Remuxed");
-            mux_file(&remux, &[st.clone()], &ours, &meta, &Options::new());
+            // (the stream's own comments would win over the file's)
+            let mut bare = st.clone();
+            bare.metadata = Metadata::new();
+            mux_file(&remux, &[bare], &ours, &meta, &Options::new());
             let again = ffprobe_packets(&remux);
             assert_eq!(again.len(), theirs.len(), "{name}: remuxed packet count");
             for (i, (x, y)) in again.iter().zip(&theirs).enumerate() {
@@ -1731,7 +1736,7 @@ mod tests {
         assert_eq!((a.params.sample_rate, a.params.channels, a.params.frame_size), (16000, 1, 640));
         assert_eq!(a.params.extradata, sp);
         assert_eq!(a.duration, Some(50 * 640));
-        assert_eq!(d.metadata().get("title"), Some("Synthetic"));
+        assert!(d.streams().iter().any(|s| s.metadata.get_ci("title") == Some("Synthetic")));
         let got = read_all(d.as_mut());
         assert_eq!(got.len(), packets.len());
         for (kind, index) in [(0usize, vi), (1, ai)] {

@@ -667,14 +667,16 @@ fn metadata_chapters_dispositions_and_video_properties() {
         assert!(st[1].params.extradata.starts_with(b"OpusHead"));
         // the muxer's own statistics replace stale DURATION tags
         assert_eq!(st[0].metadata.get("DURATION"), Some("00:00:04.000000000"));
-        assert_eq!(st[1].metadata.get("DURATION"), Some("00:00:04.000000000"));
+        // (audio: every timestamp is rounded to a tick before the codec delay, itself in
+        // whole ticks, is added, as ffmpeg does: the last packet ends at 4001 ms)
+        assert_eq!(st[1].metadata.get("DURATION"), Some("00:00:04.001000000"));
         assert_eq!(st[2].metadata.get("DURATION"), Some("00:00:04.400000000"));
         assert_eq!(d.duration(), Some(4_400_000));
         let got = read_all(&mut d);
         assert_eq!(got.len(), packets.len());
         let audio: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 1).collect();
         assert_eq!(audio[0].pts, Some(-7), "CodecDelay is subtracted again");
-        assert_eq!(audio[1].pts, Some(13), "13.5 ms: (pts + delay) is rounded once when writing");
+        assert_eq!(audio[1].pts, Some(14), "13.5 ms is rounded to a tick, then the delay of 6 ticks goes on top");
         assert_eq!(audio[0].duration, 20);
         let subs: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 2).collect();
         assert_eq!(subs.len(), 3);
@@ -728,7 +730,8 @@ fn live_layout_and_cluster_rules() {
     assert_eq!(got[37].pts, Some(3700));
     assert_eq!(d.duration(), Some(50_100_000));
     d.seek(49_000_000).unwrap();
-    assert_eq!(d.read_packet().unwrap().pts, Some(9000));
+    // (every audio packet is a place to start: the last one at or before the target)
+    assert_eq!(d.read_packet().unwrap().pts, Some(9900));
     d.seek(50_050_000).unwrap();
     assert_eq!(d.read_packet().unwrap().pts, Some(50_000));
 
