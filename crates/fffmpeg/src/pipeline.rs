@@ -2237,7 +2237,9 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 shortest: o.fo.flag("shortest"),
                 sparse,
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
-                allow_negative_ts: o.format.name == "mp4",
+                // `dash` keeps timestamps below zero (edit lists); `segment`, `hls` and `tee` move
+                // them in the time bases of the formats they write
+                allow_negative_ts: matches!(o.format.name, "mp4" | "dash" | "tee" | "segment" | "hls"),
                 pts_only: matches!(o.format.name, "matroska" | "webm"),
                 primary: o.index == 0,
                 out_stop: out_stop.clone(),

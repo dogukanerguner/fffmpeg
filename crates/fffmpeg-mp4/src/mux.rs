@@ -31,6 +31,8 @@ struct Flags {
     fragmented: bool,
     frag_keyframe: bool,
     frag_every_frame: bool,
+    /// The caller decides where fragments end (`Mp4Muxer::end_fragment`).
+    frag_custom: bool,
     default_base_moof: bool,
     separate_moof: bool,
     skip_trailer: bool,
@@ -133,7 +135,11 @@ impl Mp4Muxer {
                         flags.fragmented = true;
                         flags.frag_keyframe = true;
                     }
-                    "empty_moov" | "frag_custom" | "delay_moov" | "isml" | "frag_discont" => flags.fragmented = true,
+                    "frag_custom" => {
+                        flags.fragmented = true;
+                        flags.frag_custom = true;
+                    }
+                    "empty_moov" | "delay_moov" | "isml" | "frag_discont" => flags.fragmented = true,
                     "frag_every_frame" => {
                         flags.fragmented = true;
                         flags.frag_every_frame = true;
@@ -218,6 +224,18 @@ impl Mp4Muxer {
     /// Give the output back (after `write_trailer`), e.g. to fetch an in-memory file.
     pub fn into_output(self) -> Output {
         self.out
+    }
+
+    /// For segmenting muxers (HLS fMP4, DASH) that use `movflags=frag_custom`: write
+    /// everything buffered as one fragment (preceded by `ftyp` + `moov` the first time).
+    pub fn end_fragment(&mut self) -> Result<()> {
+        self.flush_fragment()
+    }
+
+    /// For segmenting muxers: continue on another output and get the previous one back
+    /// (an in-memory output holds what was written since the last call).
+    pub fn replace_output(&mut self, out: Output) -> Output {
+        std::mem::replace(&mut self.out, out)
     }
 
     fn container_name(&self) -> &'static str {
@@ -1888,7 +1906,7 @@ impl Muxer for Mp4Muxer {
                     cut = true;
                 }
                 // Without video nothing would ever trigger a cut: default to one second.
-                if !self.has_video && self.flags.frag_duration == 0 && elapsed >= 1_000_000 {
+                if !self.has_video && self.flags.frag_duration == 0 && !self.flags.frag_custom && elapsed >= 1_000_000 {
                     cut = true;
                 }
                 // Keep memory bounded on streams without key frames.

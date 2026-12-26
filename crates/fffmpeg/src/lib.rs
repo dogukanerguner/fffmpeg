@@ -13,6 +13,7 @@ pub mod log;
 pub mod pardec;
 pub mod pipeline;
 pub mod probe;
+pub mod segmux;
 
 pub use fffmpeg_core as core;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
@@ -169,6 +170,7 @@ fn build_registry() -> Registry {
         no_file: true,
         ..FormatDesc::new("lavfi", "Libavfilter-style virtual input (filtergraph of sources)")
     });
+    segmux::register(&mut reg);
     // Built-in pass-through filters so the engine works even without the filter crates.
     if reg.filter("null").is_none() {
         reg.add_filter(FilterDesc {
