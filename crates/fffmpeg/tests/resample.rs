@@ -39,7 +39,9 @@ struct Oracle {
     /// * macOS on Apple silicon (Homebrew build, 8.1),
     /// * Linux on x86-64 (Ubuntu's 8.0, static builds of 8.1 and 9.1, AMD Zen 3 / 4),
     /// * Linux on AArch64 (static builds of 8.1 and 9.1, Neoverse N2),
-    /// * Windows on x86-64 (a MinGW build of 8.1, AMD Zen 4).
+    /// * Windows on x86-64 (a MinGW build of 8.1, AMD Zen 4),
+    /// * macOS on x86-64 (a static build of 9.1 by Apple clang, Intel Coffee Lake;
+    ///   no 8.x was at hand there, so only 9.1 and later are held to it).
     ///
     /// Older versions are compared with a bound: 6.1 on AArch64 resamples 16-bit
     /// integers with another rounding in some hundredth of the samples.
@@ -69,7 +71,8 @@ fn oracle() -> Option<Oracle> {
         all(target_arch = "aarch64", target_os = "linux"),
         all(target_arch = "x86_64", target_os = "windows"),
     ));
-    let exact = platform && major >= 8;
+    let intel_mac = cfg!(all(target_arch = "x86_64", target_os = "macos"));
+    let exact = (platform && major >= 8) || (intel_mac && (major, minor) >= (9, 1));
     log(&format!(
         "swrcmp oracle: ffmpeg {v} on {} {}: {}",
         std::env::consts::OS,
