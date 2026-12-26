@@ -174,7 +174,10 @@ impl PacketState {
                     (None, _) if nominal > p.duration => nominal - p.duration,
                     _ => 0,
                 };
-                let discard = ts_to_samples(cut, s);
+                let discard = match s.end_discard {
+                    Some(exact) if cut > 0 => exact,
+                    _ => ts_to_samples(cut, s),
+                };
                 if discard > 0 {
                     let skip = side.skip_samples.map_or(0, |(k, _)| k);
                     side.skip_samples = Some((skip, discard));
@@ -232,6 +235,10 @@ pub struct FrameMaker {
     nal_length_size: usize,
     annexb: bool,
     reskip: i64,
+    hevc_pps: super::hevc::Pps,
+    /// Unregistered user data in the configuration record: ffmpeg's HEVC decoder attaches
+    /// it to every frame.
+    hevc_user_data: bool,
 }
 
 impl FrameMaker {
@@ -256,7 +263,34 @@ impl FrameMaker {
                     | CodecId::Mpeg2Video
                     | CodecId::Mpeg1Video
             );
-        FrameMaker { delay, pending: Vec::new(), skip_nokey, nal_length_size, annexb, reskip: 0 }
+        let mut maker = FrameMaker {
+            delay,
+            pending: Vec::new(),
+            skip_nokey,
+            nal_length_size,
+            annexb,
+            reskip: 0,
+            hevc_pps: Default::default(),
+            hevc_user_data: false,
+        };
+        if s.codec_id == CodecId::Hevc {
+            use super::hevc;
+            match hevc::Config::parse(&s.extradata) {
+                Some(cfg) => {
+                    maker.annexb = false;
+                    maker.nal_length_size = cfg.nal_length_size;
+                    if let Some(pps) = cfg.nals.iter().find(|n| hevc::nal_type(n) == hevc::NAL_PPS) {
+                        maker.hevc_pps = hevc::parse_pps(pps).unwrap_or_default();
+                    }
+                    maker.hevc_user_data = cfg
+                        .nals
+                        .iter()
+                        .any(|n| hevc::nal_type(n) == hevc::NAL_SEI_PREFIX && hevc::sei_types(n).contains(&5));
+                }
+                None => maker.annexb = true,
+            }
+        }
+        maker
     }
 
     /// The decoder is flushed after a seek.
@@ -268,7 +302,7 @@ impl FrameMaker {
         }
     }
 
-    fn video_frame(&self, p: &Packet, s: &StreamInfo) -> FrameOut {
+    fn video_frame(&mut self, p: &Packet, s: &StreamInfo) -> FrameOut {
         let mut f = FrameOut {
             key: p.key,
             pts: p.pts,
@@ -332,6 +366,40 @@ impl FrameMaker {
                 if s.field_order.is_some_and(|o| o != "progressive") {
                     f.interlaced = true;
                     f.top_field_first = s.field_order == Some("tt");
+                }
+            }
+            CodecId::Hevc => {
+                use super::hevc;
+                let nals: Vec<&[u8]> = if self.annexb {
+                    h264::annexb_raw_nals(&p.data).into_iter().map(|(n, _)| n).collect()
+                } else {
+                    fffmpeg_core::h26x::length_prefixed_nals(&p.data, self.nal_length_size).unwrap_or_default()
+                };
+                let mut slice = None;
+                let mut irap = false;
+                // user data of the configuration record stays; a message in the stream is
+                // for its own picture
+                let mut user_data = self.hevc_user_data;
+                for nal in nals {
+                    match hevc::nal_type(nal) {
+                        hevc::NAL_PPS => self.hevc_pps = hevc::parse_pps(nal).unwrap_or(self.hevc_pps),
+                        hevc::NAL_SEI_PREFIX => user_data |= hevc::sei_types(nal).contains(&5),
+                        kind if kind <= 21 && slice.is_none() => {
+                            slice = hevc::slice_type(nal, self.hevc_pps);
+                            irap |= (16..=21).contains(&kind) && slice.is_some();
+                        }
+                        _ => {}
+                    }
+                }
+                f.pict_type = match slice {
+                    Some(0) => 'B',
+                    Some(1) => 'P',
+                    Some(2) => 'I',
+                    _ => f.pict_type,
+                };
+                f.key = irap || (p.key && f.pict_type == 'I');
+                if user_data {
+                    f.side_data.push(SideData::Other("H.26[45] User Data Unregistered SEI message".into()));
                 }
             }
             CodecId::Vp9 => {
@@ -574,4 +642,121 @@ pub fn data_hash(algo: &str, data: &[u8]) -> Option<String> {
 /// Is this a hash `-show_data_hash` can compute?
 pub fn known_hash(algo: &str) -> bool {
     data_hash(algo, &[]).is_some()
+}
+
+/// GIF packets as ffmpeg cuts them: each runs from the end of the previous image (so it
+/// starts with the extensions before its own image), the first from the start of the file
+/// and the last to its end. Our demuxer hands out the image alone.
+pub struct GifPackets {
+    data: Vec<u8>,
+    /// Start of every image descriptor and the end of its data.
+    images: Vec<(usize, usize)>,
+}
+
+impl GifPackets {
+    pub fn read(path: &str) -> Option<GifPackets> {
+        let size = std::fs::metadata(path).ok()?.len();
+        if size > 256 << 20 {
+            return None;
+        }
+        Self::parse(std::fs::read(path).ok()?)
+    }
+
+    pub fn parse(data: Vec<u8>) -> Option<GifPackets> {
+        if data.len() < 13 || !data.starts_with(b"GIF8") {
+            return None;
+        }
+        let table = |flags: u8| if flags & 0x80 != 0 { 3usize << ((flags & 7) + 1) } else { 0 };
+        // past the sub-blocks that start at `at`
+        let skip_blocks = |mut at: usize| loop {
+            let n = *data.get(at)? as usize;
+            at += 1 + n;
+            if n == 0 {
+                return Some(at);
+            }
+        };
+        let mut at = 13 + table(data[10]);
+        let mut images = Vec::new();
+        while let Some(&b) = data.get(at) {
+            match b {
+                0x21 => match skip_blocks(at + 2) {
+                    Some(next) => at = next,
+                    None => break,
+                },
+                0x2c => {
+                    let Some(&flags) = data.get(at + 9) else { break };
+                    match skip_blocks(at + 10 + table(flags) + 1) {
+                        Some(next) => {
+                            images.push((at, next.min(data.len())));
+                            at = next;
+                        }
+                        None => {
+                            images.push((at, data.len()));
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        (!images.is_empty()).then_some(GifPackets { data, images })
+    }
+
+    /// Byte range of the packet whose image descriptor is at `pos`.
+    pub fn range(&self, pos: usize) -> Option<(usize, usize)> {
+        let k = self.images.iter().position(|(start, _)| *start == pos)?;
+        let from = if k == 0 { 0 } else { self.images[k - 1].1 };
+        let to = if k + 1 == self.images.len() { self.data.len() } else { self.images[k].1 };
+        (from < to && to <= self.data.len()).then_some((from, to))
+    }
+
+    pub fn repacket(&self, p: &mut Packet) {
+        if let Some((from, to)) = p.pos.and_then(|pos| self.range(pos as usize)) {
+            p.pos = Some(from as u64);
+            p.data = self.data[from..to].to_vec();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gif_packets_partition_the_file() {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&[2, 0, 2, 0, 0x80, 0, 0]); // 2x2, global table of 2 colours
+        gif.extend_from_slice(&[0, 0, 0, 255, 255, 255]);
+        let image = |gif: &mut Vec<u8>| {
+            gif.extend_from_slice(&[0x21, 0xf9, 4, 0, 10, 0, 0, 0]); // graphic control
+            let at = gif.len();
+            gif.extend_from_slice(&[0x2c, 0, 0, 0, 0, 2, 0, 2, 0, 0]);
+            gif.extend_from_slice(&[2, 2, 0x4c, 0x01, 0]); // code size, one sub-block, end
+            at
+        };
+        let first = image(&mut gif);
+        let second = image(&mut gif);
+        gif.push(0x3b);
+        let len = gif.len();
+        let g = GifPackets::parse(gif).unwrap();
+        assert_eq!(g.images.len(), 2);
+        let (a, b) = g.range(first).unwrap();
+        let (c, d) = g.range(second).unwrap();
+        // the first from the start, the last to the end (trailer included), nothing between
+        assert_eq!((a, b == c, d), (0, true, len));
+        assert_eq!(c, second - 8);
+        assert!(g.range(3).is_none());
+        // truncated or foreign data is no reason to fail
+        assert!(GifPackets::parse(b"GIF89a".to_vec()).is_none());
+        assert!(GifPackets::parse(vec![0; 64]).is_none());
+    }
+
+    #[test]
+    fn opus_packet_durations() {
+        // TOC: config 31 (CELT fullband 20 ms), one frame
+        assert_eq!(opus_samples(&[31 << 3]), 960);
+        // config 0 (SILK narrowband 10 ms), two equal frames
+        assert_eq!(opus_samples(&[1]), 960);
+        assert_eq!(opus_samples(&[]), 0);
+    }
 }

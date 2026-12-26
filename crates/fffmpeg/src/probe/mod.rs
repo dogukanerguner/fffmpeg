@@ -2,6 +2,7 @@
 //! ([`dump_input`]) and everything behind `fffprobe`'s structured output.
 pub mod frames;
 pub mod h264;
+pub mod hevc;
 pub mod info;
 pub mod mp4meta;
 pub mod open;
@@ -82,7 +83,7 @@ fn dump_tags(out: &mut String, tags: &[(String, String)], indent: &str) {
 }
 
 /// One `Stream #0:0...` line, in the words of ffmpeg.
-pub fn describe_stream(file: usize, s: &StreamInfo, show_ids: bool) -> String {
+pub fn describe_stream_info(file: usize, s: &StreamInfo, show_ids: bool) -> String {
     let mut line = format!("  Stream #{}:{}", file, s.index);
     if let (true, Some(id)) = (show_ids, s.id) {
         let _ = write!(line, "[0x{id:x}]");
@@ -220,7 +221,7 @@ pub fn container_start_us(d: &dyn Demuxer) -> Option<i64> {
 }
 
 fn dump_stream(out: &mut String, index: usize, s: &StreamInfo, show_ids: bool) {
-    out.push_str(&describe_stream(index, s, show_ids));
+    out.push_str(&describe_stream_info(index, s, show_ids));
     dump_tags(out, &s.tags, "    ");
     if !s.side_data.is_empty() {
         out.push_str("    Side data:\n");
@@ -390,5 +391,140 @@ pub fn stream_selected(select: Option<&str>, streams: &[Stream], idx: usize) -> 
             let type_index = streams[..idx].iter().filter(|s| s.media_type() == media).count();
             spec_matches(spec, StreamIdent { media, index: idx, type_index })
         }
+    }
+}
+
+fn fmt_rate(r: Rational) -> String {
+    let v = r.as_f64();
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// One line describing a stream from its parameters alone (the streams of an output, which
+/// no demuxer has analyzed). The input banner uses [`describe_stream_info`].
+pub fn describe_stream(file: usize, s: &Stream) -> String {
+    let p = &s.params;
+    let mut line = format!("  Stream #{}:{}", file, s.index);
+    if let Some(l) = s.language() {
+        let _ = write!(line, "({l})");
+    }
+    let _ = write!(line, ": {}: {}", capitalize(p.media_type.name()), p.codec_id.name());
+    if let Some(profile) = profile_name(s) {
+        let _ = write!(line, " ({profile})");
+    }
+    match p.media_type {
+        MediaType::Video => {
+            if let Some(f) = p.pix_fmt {
+                let _ = write!(line, ", {}", f.name());
+                let mut extra = Vec::new();
+                match p.color.range {
+                    fffmpeg_core::ColorRange::Limited => extra.push("tv"),
+                    fffmpeg_core::ColorRange::Full => extra.push("pc"),
+                    fffmpeg_core::ColorRange::Unspecified => {}
+                }
+                if p.color.matrix != fffmpeg_core::ColorMatrix::Unspecified {
+                    extra.push(p.color.matrix.name());
+                }
+                if !extra.is_empty() {
+                    let _ = write!(line, "({})", extra.join(", "));
+                }
+            }
+            if p.width > 0 {
+                let _ = write!(line, ", {}x{}", p.width, p.height);
+                if p.sar.is_valid() && p.height > 0 {
+                    let dar = Rational::new(p.width as i64 * p.sar.num, p.height as i64 * p.sar.den).reduced();
+                    let sar = p.sar.reduced();
+                    let _ = write!(line, " [SAR {}:{} DAR {}:{}]", sar.num, sar.den, dar.num, dar.den);
+                }
+            }
+            if p.bit_rate > 0 {
+                let _ = write!(line, ", {} kb/s", p.bit_rate / 1000);
+            }
+            if p.frame_rate.is_valid() {
+                let _ = write!(line, ", {} fps", fmt_rate(p.frame_rate));
+            }
+            if s.time_base.is_valid() {
+                let _ = write!(line, ", {} tbn", fmt_tbn(s.time_base));
+            }
+        }
+        MediaType::Audio => {
+            if p.sample_rate > 0 {
+                let _ = write!(line, ", {} Hz", p.sample_rate);
+            }
+            if p.channels > 0 {
+                let _ = write!(line, ", {}", layout_name(p));
+            }
+            if let Some(f) = p.sample_fmt {
+                let _ = write!(line, ", {}", f.name());
+            }
+            if p.bit_rate > 0 {
+                let _ = write!(line, ", {} kb/s", p.bit_rate / 1000);
+            }
+        }
+        _ => {}
+    }
+    let mut flags = Vec::new();
+    if s.disposition.default {
+        flags.push("default");
+    }
+    if s.disposition.forced {
+        flags.push("forced");
+    }
+    if s.disposition.attached_pic {
+        flags.push("attached pic");
+    }
+    for f in flags {
+        let _ = write!(line, " ({f})");
+    }
+    line.push('\n');
+    line
+}
+
+fn fmt_tbn(tb: Rational) -> String {
+    let v = tb.inv().as_f64();
+    if v >= 1000.0 && (v / 1000.0).fract() == 0.0 {
+        format!("{}k", (v / 1000.0) as i64)
+    } else {
+        fmt_rate(tb.inv())
+    }
+}
+
+fn profile_name(s: &Stream) -> Option<&'static str> {
+    use fffmpeg_core::CodecId;
+    match (s.params.codec_id, s.params.profile?) {
+        (CodecId::Aac, 0) => Some("Main"),
+        (CodecId::Aac, 1) => Some("LC"),
+        (CodecId::Aac, 2) => Some("SSR"),
+        (CodecId::Aac, 3) => Some("LTP"),
+        (CodecId::Aac, 4) => Some("HE-AAC"),
+        (CodecId::Aac, 28) => Some("HE-AACv2"),
+        (CodecId::Eac3, EAC3_PROFILE_ATMOS) => Some("Dolby Digital Plus + Dolby Atmos"),
+        _ => None,
+    }
+}
+
+/// Layout name of an audio stream: its channel mask when known, else by count.
+fn layout_name(p: &fffmpeg_core::CodecParameters) -> String {
+    if p.channel_mask != 0 && p.channel_mask.count_ones() == p.channels as u32 {
+        fffmpeg_core::sample::channel_mask_layout_name(p.channel_mask)
+    } else {
+        fffmpeg_core::sample::channel_layout_name(p.channels)
+    }
+}
+
+/// ffmpeg's name and long name for one of our demuxers (`mov,mp4,m4a,3gp,3g2,mj2`,
+/// `matroska,webm`): what `Input #0, <name>,` and `-formats` show. A still image file is
+/// listed as `image2`; which pipe demuxer ffmpeg would pick is decided per file.
+pub fn ffmpeg_demuxer_name(format: &FormatDesc) -> (&'static str, &'static str) {
+    match format.name {
+        "mp4" | "mov" => ("mov,mp4,m4a,3gp,3g2,mj2", "QuickTime / MOV"),
+        "matroska" | "webm" => ("matroska,webm", "Matroska / WebM"),
+        "image2" => ("image2", "image2 sequence"),
+        "lavfi" => ("lavfi", "Libavfilter virtual input device"),
+        _ => (format.name, format.long_name),
     }
 }

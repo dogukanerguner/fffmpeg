@@ -1095,3 +1095,160 @@ fn ini_escape(s: &str) -> String {
     }
     o
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Default)]
+    struct Sink(Rc<RefCell<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A format with two tags and two streams (the second with a disposition), in `spec`.
+    fn render(spec: &str, entries: Option<&str>) -> String {
+        let mut sel = Selection::default();
+        match entries {
+            Some(e) => sel.parse_entries(e).unwrap(),
+            None => {
+                sel.show_all(Sec::Streams);
+                sel.show_all(Sec::Format);
+            }
+        }
+        let sink = Sink::default();
+        {
+            let mut w = Writer::new(spec, &sel, ValueOptions::default(), Box::new(sink.clone())).unwrap();
+            w.header(Sec::Root);
+            w.header(Sec::Streams);
+            for (i, name) in ["h264", "aac"].iter().enumerate() {
+                w.header(Sec::Stream);
+                w.int("index", i as i64);
+                w.str("codec_name", name);
+                w.opt("id", "N/A");
+                w.header(Sec::StreamDisposition);
+                w.int("default", 1);
+                w.footer();
+                w.footer();
+            }
+            w.footer();
+            w.header(Sec::Format);
+            w.str("filename", "a b.mp4");
+            w.val("size", 1500, Unit::Byte);
+            w.header(Sec::FormatTags);
+            w.str("title", "x=1, \"y\"");
+            w.footer();
+            w.footer();
+            w.footer();
+            w.flush();
+        }
+        let bytes = sink.0.borrow().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn default_writer_layout() {
+        assert_eq!(
+            render("default", None),
+            "[STREAM]\nindex=0\ncodec_name=h264\nid=N/A\nDISPOSITION:default=1\n[/STREAM]\n\
+             [STREAM]\nindex=1\ncodec_name=aac\nid=N/A\nDISPOSITION:default=1\n[/STREAM]\n\
+             [FORMAT]\nfilename=a b.mp4\nsize=1500\nTAG:title=x=1, \"y\"\n[/FORMAT]\n"
+        );
+        assert_eq!(render("default=nw=1:nk=1", Some("format=size")), "1500\n");
+    }
+
+    #[test]
+    fn compact_and_csv_layout() {
+        assert_eq!(
+            render("compact", None),
+            "stream|index=0|codec_name=h264|id=N/A|disposition:default=1\n\
+             stream|index=1|codec_name=aac|id=N/A|disposition:default=1\n\
+             format|filename=a b.mp4|size=1500|tag:title=x=1, \"y\"\n"
+        );
+        assert_eq!(
+            render("csv", None),
+            "stream,0,h264,N/A,1\nstream,1,aac,N/A,1\nformat,a b.mp4,1500,\"x=1, \"\"y\"\"\"\n"
+        );
+        assert_eq!(render("csv=p=0", Some("stream=codec_name")), "h264\naac\n");
+        assert_eq!(render("csv=p=0:s=x", Some("stream=index,codec_name")), "0xh264\n1xaac\n");
+    }
+
+    #[test]
+    fn flat_and_ini_layout() {
+        assert_eq!(
+            render("flat", None),
+            "streams.stream.0.index=0\nstreams.stream.0.codec_name=\"h264\"\nstreams.stream.0.id=\"N/A\"\n\
+             streams.stream.0.disposition.default=1\n\
+             streams.stream.1.index=1\nstreams.stream.1.codec_name=\"aac\"\nstreams.stream.1.id=\"N/A\"\n\
+             streams.stream.1.disposition.default=1\n\
+             format.filename=\"a b.mp4\"\nformat.size=\"1500\"\nformat.tags.title=\"x=1, \\\"y\\\"\"\n"
+        );
+        assert_eq!(
+            render("ini", Some("format=filename:format_tags")),
+            "# ffprobe output\n\n[format]\nfilename=a b.mp4\n\n[format.tags]\ntitle=x\\=1, \"y\"\n"
+        );
+    }
+
+    #[test]
+    fn json_layout_and_optional_fields() {
+        // `id` is optional: json leaves it out
+        assert_eq!(
+            render("json", Some("stream=index,id:format=size")),
+            "{\n    \"streams\": [\n        {\n            \"index\": 0\n        },\n        {\n            \"index\": 1\n        }\n    ],\n    \"format\": {\n        \"size\": \"1500\"\n    }\n}\n"
+        );
+        assert_eq!(
+            render("json=c=1", Some("stream=index:format=size")),
+            "{\n    \"streams\": [\n        { \"index\": 0 },\n        { \"index\": 1 }\n    ],\n    \"format\": { \"size\": \"1500\" }\n}\n"
+        );
+    }
+
+    #[test]
+    fn xml_layout() {
+        assert_eq!(
+            render("xml", Some("stream=index,codec_name:format=filename:format_tags")),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ffprobe>\n    <streams>\n        <stream index=\"0\" codec_name=\"h264\"/>\n        <stream index=\"1\" codec_name=\"aac\"/>\n    </streams>\n\n    <format filename=\"a b.mp4\">\n        <tags>\n            <tag key=\"title\" value=\"x=1, &quot;y&quot;\"/>\n        </tags>\n    </format>\n</ffprobe>\n"
+        );
+    }
+
+    #[test]
+    fn entries_follow_ffprobe() {
+        let mut sel = Selection::default();
+        // blanks around the parts are ignored; `section=` selects the section with no field
+        sel.parse_entries("stream=codec_name : format=duration").unwrap();
+        assert!(sel.wants(Sec::Stream) && sel.wants(Sec::Format));
+        assert_eq!(sel.parse_entries(":format=duration"), Err(String::new()));
+        assert_eq!(sel.parse_entries("FORMAT=duration"), Err("FORMAT".into()));
+        // `stream` names the streams of programs too
+        let mut sel = Selection::default();
+        sel.parse_entries("stream=index").unwrap();
+        assert!(sel.wants(Sec::ProgramStream));
+    }
+
+    #[test]
+    fn writer_options_are_checked() {
+        let sel = Selection::default();
+        let make = |spec: &str| Writer::new(spec, &sel, ValueOptions::default(), Box::new(Sink::default())).map(|_| ());
+        assert!(make("json=compact=1").is_ok());
+        assert!(make("default=nw=yes:nk=on").is_ok());
+        assert_eq!(make("nosuch").unwrap_err(), "Unknown output format with name 'nosuch'");
+        assert!(make("json=x=1")
+            .unwrap_err()
+            .ends_with("Failed to set option 'x' with value '1' provided to textformat context"));
+        assert!(make("default=nw=2").unwrap_err().contains("Unable to parse \"nw\" option value \"2\" as boolean"));
+        assert!(make("csv=s=ab")
+            .unwrap_err()
+            .ends_with("Item separator 'ab' specified, but must contain a single character"));
+        assert_eq!(bool_opt("TRUE"), Some(true));
+        assert_eq!(bool_opt(" 1"), Some(true));
+        assert_eq!(bool_opt("0x1"), None);
+    }
+}
