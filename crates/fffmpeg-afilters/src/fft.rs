@@ -244,6 +244,18 @@ macro_rules! fft_impl {
                 }
             }
 
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn rev_pairs(&self) -> &[(u32, u32)] {
+                &self.swaps
+            }
+
+            #[cfg(test)]
+            #[allow(dead_code)]
+            pub(crate) fn tune(&mut self, block: usize, pair_below: usize) {
+                (self.block, self.pair_below) = (block, pair_below);
+            }
+
             /// One stage on a block of two halves of `h` values, `h` a multiple of `L`.
             #[inline(always)]
             fn stage<const L: usize>(h: usize, r: &mut [$t], i: &mut [$t], wr: &[$t], wi: &[$t]) {
@@ -606,36 +618,56 @@ mod tests {
     #[test]
     #[ignore]
     fn tmp_bench_fft() {
-        for n in [256usize, 2048, 4096, 16384, 32768, 65536] {
-            let f = Fft::new(n);
+        for n in [256usize, 2048, 4096, 16384, 65536] {
             let mut rng = crate::util::Rng::new(7);
             let re0: Vec<f32> = (0..n).map(|_| rng.bipolar() as f32).collect();
             let (mut re, mut im) = (re0.clone(), re0.clone());
             let reps = (1 << 24) / n;
-            let mut best = [f64::MAX; 2];
+            // (block, pair_below); the first is the reference loop, the second swaps only
+            let variants = [
+                (0, 0),
+                (1, 0),
+                (2048, 1024),
+                (2048, usize::MAX),
+                (1024, 1024),
+                (4096, 1024),
+                (2048, 4096),
+                (1 << 30, 1024),
+            ];
+            let plans: Vec<Fft> = variants
+                .iter()
+                .map(|&(b, p)| {
+                    let mut f = Fft::new(n);
+                    if b > 1 {
+                        f.tune(b, p);
+                    }
+                    f
+                })
+                .collect();
+            let mut best = vec![f64::MAX; variants.len()];
             for _ in 0..5 {
-                for which in 0..2 {
+                for (which, f) in plans.iter().enumerate() {
                     let t = std::time::Instant::now();
                     for _ in 0..reps {
                         re.copy_from_slice(&re0);
                         im.copy_from_slice(&re0);
-                        if which == 0 {
-                            f.radix2_ref(&mut re, &mut im);
-                        } else {
-                            f.forward(&mut re, &mut im);
+                        match which {
+                            0 => f.radix2_ref(&mut re, &mut im),
+                            1 => {
+                                for &(i, j) in f.rev_pairs() {
+                                    re.swap(i as usize, j as usize);
+                                    im.swap(i as usize, j as usize);
+                                }
+                            }
+                            _ => f.forward(&mut re, &mut im),
                         }
                         std::hint::black_box(&mut re);
                     }
                     best[which] = best[which].min(t.elapsed().as_secs_f64() / reps as f64);
                 }
             }
-            eprintln!(
-                "fftbench n={n}: reference {:.2} us ({:.2} ns/point), now {:.2} us ({:.2} ns/point)",
-                best[0] * 1e6,
-                best[0] * 1e9 / n as f64,
-                best[1] * 1e6,
-                best[1] * 1e9 / n as f64
-            );
+            let ns: Vec<String> = best.iter().map(|b| format!("{:.2}", b * 1e9 / n as f64)).collect();
+            eprintln!("fftbench n={n} ns/point: ref {} | swaps {} | b2048,p1024 {} | b2048,pInf {} | b1024,p1024 {} | b4096,p1024 {} | b2048,p4096 {} | bInf,p1024 {}", ns[0], ns[1], ns[2], ns[3], ns[4], ns[5], ns[6], ns[7]);
         }
     }
 
