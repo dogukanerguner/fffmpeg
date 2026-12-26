@@ -7,3 +7,5 @@
 -i /tmp/as/music.wav -af equalizer=f=100:g=3,equalizer=f=1000:g=-3,equalizer=f=8000:g=2 /dev/shm/o.wav
 -i /tmp/as/f6.wav -af equalizer=f=1000:t=q:w=1:g=6 -c:a pcm_f32le /dev/shm/o.wav
 -i /tmp/as/music.wav -af flanger /dev/shm/o.wav
+-i /tmp/as/f6.wav -af volumedetect /dev/shm/o.wav
+-i /tmp/as/music.wav -af superequalizer=1b=2:5b=0.5:12b=3 /dev/shm/o.wav

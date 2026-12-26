@@ -51,11 +51,45 @@ jobs:
         run: cargo test --release -p fffmpeg-afilters --lib tmp_bench -- --ignored --nocapture 2>&1 | grep -a -E "bench|error" || true
       - name: Timings filter
         run: ONLY="silenceremove,acrossfade,firequalizer,superequalizer,volumedetect,atempo,afftdn,equalizer,flanger,channelsplit,asplit,asetrate,volume=0.5,amix,concat" AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py filter "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
+      - name: Same output as main
+        if: always()
+        run: |
+          same() {
+            "$HOME/fffmpeg-main" -v error -y "$@" /dev/shm/cmp_main.wav 2>/dev/null
+            "$HOME/fffmpeg-new" -v error -y "$@" /dev/shm/cmp_new.wav 2>/dev/null
+            if cmp -s /dev/shm/cmp_main.wav /dev/shm/cmp_new.wav; then echo "same: identical  $*"; else echo "same: DIFFERENT  $* ($(ffmpeg -v error -i /dev/shm/cmp_main.wav -i /dev/shm/cmp_new.wav -filter_complex "[0][1]amerge,pan=mono|c0=c0-c2,astats=measure_overall=Peak_level:measure_perchannel=none" -f null - 2>&1 | grep -o "Peak level dB.*" | head -1))"; fi
+          }
+          M=/tmp/as/music.wav
+          same -i $M -af afftdn
+          same -i $M -af afftdn=nr=20:nf=-40:tn=1:gs=3
+          same -i /tmp/as/f6.wav -af afftdn -c:a pcm_f32le
+          same -i $M -af atempo=2
+          same -i $M -af atempo=0.8
+          same -i /tmp/as/f6.wav -af atempo=1.25 -c:a pcm_f32le
+          same -i $M -af silenceremove=start_periods=1:start_threshold=-50dB
+          same -i $M -af silenceremove=start_periods=1:start_duration=0.2:start_threshold=-20dB:start_silence=0.1
+          same -i $M -af silenceremove=stop_periods=-1:stop_duration=0.5:stop_threshold=-50dB
+          same -i $M -af volumedetect
+          same -i /tmp/as/f6.wav -af volumedetect -c:a pcm_f32le
+          same -i /tmp/as/f6.wav -af volumedetect
+          same -i /tmp/as/u2.wav -af volumedetect
+          same -i $M -i $M -filter_complex acrossfade=d=5
+          same -i $M -i /tmp/as/f2.wav -filter_complex acrossfade=d=30:c1=tri:c2=qsin
+          same -i $M -i /tmp/as/f2.wav -filter_complex acrossfade=d=3:o=0
+          same -i /tmp/as/f2.wav -i $M -i $M -filter_complex acrossfade=inputs=3:d=2 -c:a pcm_f32le
+          same -i /tmp/as/s1.wav -i /tmp/as/s1.wav -filter_complex acrossfade=ns=100000
+          same -i $M -af "firequalizer=gain_entry='entry(100,3);entry(1000,-3)'"
+          same -i $M -af superequalizer=1b=2:5b=0.5:12b=3
+          "$HOME/fffmpeg-main" -v error -y -i $M -lavfi showspectrumpic=s=640x360 /dev/shm/sp_main.png || true
+          "$HOME/fffmpeg-new" -v error -y -i $M -lavfi showspectrumpic=s=640x360 /dev/shm/sp_new.png || true
+          cmp -s /dev/shm/sp_main.png /dev/shm/sp_new.png && echo "same: identical  showspectrumpic" || echo "same: DIFFERENT  showspectrumpic"
+          "$HOME/fffmpeg-main" -v info -y -i /tmp/as/f6.wav -af volumedetect -f null - 2>&1 | grep -a volumedetect | md5sum
+          "$HOME/fffmpeg-new" -v info -y -i /tmp/as/f6.wav -af volumedetect -f null - 2>&1 | grep -a volumedetect | md5sum
       - name: Filter tests against ffmpeg
         if: always()
         run: |
           cargo test --release -p fffmpeg-afilters --lib --no-fail-fast > lib.log 2>&1 || true
-          grep -E "test result|FAILED|panicked" lib.log || true
+          grep -E "test result|FAILED|panicked" -A6 lib.log || true
           grep -q "test result: FAILED" lib.log && exit 1 || true
       - name: Profile
         if: always()

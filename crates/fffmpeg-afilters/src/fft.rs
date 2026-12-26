@@ -524,6 +524,42 @@ mod tests {
         (or, oi)
     }
 
+    #[test]
+    #[ignore]
+    fn tmp_bench_fft() {
+        for n in [256usize, 2048, 16384] {
+            let f = Fft::new(n);
+            let mut rng = crate::util::Rng::new(7);
+            let re0: Vec<f32> = (0..n).map(|_| rng.bipolar() as f32).collect();
+            let (mut re, mut im) = (re0.clone(), re0.clone());
+            let reps = (1 << 24) / n;
+            let mut best = [f64::MAX; 2];
+            for _ in 0..5 {
+                for which in 0..2 {
+                    let t = std::time::Instant::now();
+                    for _ in 0..reps {
+                        re.copy_from_slice(&re0);
+                        im.copy_from_slice(&re0);
+                        if which == 0 {
+                            f.radix2_ref(&mut re, &mut im);
+                        } else {
+                            f.forward(&mut re, &mut im);
+                        }
+                        std::hint::black_box(&mut re);
+                    }
+                    best[which] = best[which].min(t.elapsed().as_secs_f64() / reps as f64);
+                }
+            }
+            eprintln!(
+                "fftbench n={n}: reference {:.2} us ({:.2} ns/point), now {:.2} us ({:.2} ns/point)",
+                best[0] * 1e6,
+                best[0] * 1e9 / n as f64,
+                best[1] * 1e6,
+                best[1] * 1e9 / n as f64
+            );
+        }
+    }
+
     /// The fast loops give the bits of the plain ones.
     #[test]
     fn radix2_is_the_reference() {
