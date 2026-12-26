@@ -3496,7 +3496,6 @@ fn run_plan(
                         | "framemd5"
                         | "framehash"
                         | "null"
-                        | "nut"
                         | "hash"
                         | "md5"
                         | "crc"
