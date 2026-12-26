@@ -660,14 +660,13 @@ impl Ctx {
         // The arithmetic decoder works on a local copy for the whole macroblock so that
         // it lives in registers: stores into the coefficient buffers and context
         // states cannot alias a local.
-        #[cfg(target_arch = "x86_64")]
-        if CABAC && self.dsp.bmi {
-            // SAFETY: `Dsp::bmi` is only set when the CPU has BMI1, BMI2 and LZCNT.
-            let (r, engine) = unsafe { self.residual_blocks_bmi(intra, self.cabac) };
-            self.cabac = engine;
-            return r;
-        }
-        let (r, engine) = self.residual_blocks::<CABAC>(intra, self.cabac);
+        // With BMI2 and LZCNT the decisions are coded with them (the instructions are
+        // in assembly blocks; the rest of the function is compiled as always).
+        let (r, engine) = if CABAC && self.dsp.bmi {
+            self.residual_blocks::<CABAC, true>(intra, self.cabac)
+        } else {
+            self.residual_blocks::<CABAC, false>(intra, self.cabac)
+        };
         if CABAC {
             self.cabac = engine;
         }
@@ -675,23 +674,10 @@ impl Ctx {
     }
 
     /// The engine is passed and returned by value: a reference to it would force its
-    /// fields into memory after every bin.
-    fn residual_blocks<const CABAC: bool>(&mut self, intra: bool, eng: Cabac) -> (R<()>, Cabac) {
+    /// fields into memory after every bin. `BMI`: the CPU has BMI2 and LZCNT.
+    fn residual_blocks<const CABAC: bool, const BMI: bool>(&mut self, intra: bool, eng: Cabac) -> (R<()>, Cabac) {
         let mut eng = eng.local();
-        let r = self.residual_parse::<CABAC, false>(intra, &mut eng);
-        (r, eng)
-    }
-
-    /// [`Ctx::residual_blocks`] for CABAC, compiled for processors with BMI1, BMI2 and
-    /// LZCNT (shifts by a variable count are cheaper there).
-    ///
-    /// # Safety
-    /// The CPU must have these three extensions.
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-    unsafe fn residual_blocks_bmi(&mut self, intra: bool, eng: Cabac) -> (R<()>, Cabac) {
-        let mut eng = eng.local();
-        let r = self.residual_parse::<true, true>(intra, &mut eng);
+        let r = self.residual_parse::<CABAC, BMI>(intra, &mut eng);
         (r, eng)
     }
 

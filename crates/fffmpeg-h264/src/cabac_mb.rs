@@ -406,7 +406,7 @@ impl Ctx {
                         break;
                     }
                     let take = bin & !is_last & 1;
-                    *index.add(n) = p as u8;
+                    *index.add(n) = 2 * p as u8;
                     n += take as usize;
                     let take = take != 0;
                     let same = ctx_sig == ctx;
@@ -426,53 +426,58 @@ impl Ctx {
                 }
             } else {
                 // Whether a coefficient is significant is close to a coin toss, so the
-                // loop does not branch on it. After the bin at position `p` the next
-                // one is either the last flag of `p` (after a 1 significance bin) or
-                // the significance bin of `p + 1`: the states of both are loaded
-                // while the current bin is decoded and one is selected. (Each of
-                // these contexts is used once per block, so a state loaded early is
-                // never stale.) The only branches left are the two ways out.
-                let (sig_st, last_st) = (st.as_mut_ptr().add(sig), st.as_mut_ptr().add(last));
-                let mut p = i;
-                let mut ctx = sig_st;
-                let mut state = *ctx;
-                // 1 while the bin being decoded is a last flag.
-                let mut is_last = 0u32;
-                loop {
-                    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
-                    if BMI {
-                        // The same loop, written out for the registers of x86-64.
-                        n = cabac.sig_map_bmi(sig_st, last_st, last_pos, index);
-                        ended = true;
-                        break;
-                    }
-                    // Volatile only so that the two loads are not merged into one load
-                    // from the selected address. `p + 1 <= last_pos`, and one entry past
-                    // the significance contexts of a category is still inside the array.
-                    let next_last = std::ptr::read_volatile(last_st.add(p));
-                    let next_sig = std::ptr::read_volatile(sig_st.add(p + 1));
-                    let bin = cabac.decode_reg_x::<BMI>(&mut state);
-                    *ctx = state;
-                    if bin & is_last != 0 {
-                        ended = true;
-                        break;
-                    }
-                    // A 1 significance bin: record the position, go on to its last flag.
-                    let take = bin & !is_last & 1;
-                    *index.add(n) = p as u8;
-                    n += take as usize;
-                    let take = take != 0;
-                    ctx = if take { last_st.add(p) } else { sig_st.add(p + 1) };
-                    state = if take { next_last } else { next_sig };
-                    is_last = take as u32;
-                    p += !take as usize;
-                    if p == last_pos {
-                        break;
+                // loop does not branch on it. The bins are numbered `q = 2 * p` for
+                // the significance flag of position `p` and `2 * p + 1` for its last
+                // flag, which is also where their contexts are stored (see
+                // `cabac::slot`). After a significance bin of 0 the next bin is
+                // `q + 2`, after a 1 it is `q + 1`, and after a last flag of 0 again
+                // `q + 1`. The states of both are loaded while the current bin is
+                // decoded and one is selected. (Each of these contexts is used once
+                // per block, so a state loaded early is never stale.) The only
+                // branches left are the two ways out.
+                let t = st.as_mut_ptr().add(2 * sig - self.sig_base[0] as usize);
+                #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
+                let done = if BMI {
+                    // The same loop, written out for the registers of x86-64.
+                    n = cabac.sig_map_bmi(t, last_pos, index);
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(all(target_arch = "x86_64", not(h264_cabac_portable))))]
+                let done = false;
+                ended = done;
+                if !done {
+                    let limit = 2 * last_pos;
+                    let mut q = 0usize;
+                    let mut state = *t;
+                    loop {
+                        // Volatile only so that the two loads are not merged into one
+                        // load from the selected address. `q + 2 <= limit + 1`: still
+                        // a context of this or the next category.
+                        let next_1 = std::ptr::read_volatile(t.add(q + 1));
+                        let next_2 = std::ptr::read_volatile(t.add(q + 2));
+                        let bin = cabac.decode_reg_x::<BMI>(&mut state);
+                        *t.add(q) = state;
+                        let is_last = q as u32 & 1;
+                        if bin & is_last != 0 {
+                            ended = true;
+                            break;
+                        }
+                        // A 1 significance bin: record the position.
+                        *index.add(n) = q as u8;
+                        n += bin as usize;
+                        let near = bin | is_last;
+                        state = if near != 0 { next_1 } else { next_2 };
+                        q += 2 - near as usize;
+                        if q == limit {
+                            break;
+                        }
                     }
                 }
             }
             if !ended {
-                *index.add(n) = last_pos as u8;
+                *index.add(n) = 2 * last_pos as u8;
                 n += 1;
             }
 
@@ -515,7 +520,7 @@ impl Ctx {
             macro_rules! put {
                 ($k:expr, $level:expr) => {{
                     let level = cabac.bypass_sign($level);
-                    let pos = *scan.add(*index.add($k) as usize) as usize;
+                    let pos = *scan.add(*index.add($k) as usize >> 1) as usize;
                     *out.add(pos) = if qmul.is_null() {
                         level as i16
                     } else {
