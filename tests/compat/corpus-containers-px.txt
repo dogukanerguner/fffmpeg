@@ -78,3 +78,19 @@ ffprobe -v error -show_entries format_tags -of default=nw=1 $IN/anim.gif
 ffmpeg -y -loglevel error -i $IN/anim.gif -loop 2 two.gif
 ffmpeg -nostdin -loglevel error -ignore_loop 0 -i two.gif -f rawvideo -pix_fmt gray - | wc -c
 ffmpeg -nostdin -loglevel error -ignore_loop 0 -i $IN/anim.gif -frames:v 37 -f rawvideo -pix_fmt gray - | wc -c
+
+# ---- RGB -> gray is swscale's two-stage conversion; image files byte for byte
+@px-rgb-to-gray [pixfmt] bytes:out.raw
+ffmpeg -nostdin -loglevel error -i $IN/img.png -f rawvideo -pix_fmt gray out.raw
+
+@px-image-writers-bytes [pixfmt] bytes:o.bmp bytes:o.ppm bytes:o.pgm bytes:o.pam bytes:o.tga
+ffmpeg -y -loglevel error -i $IN/img.png o.bmp
+ffmpeg -y -loglevel error -i $IN/img.png o.ppm
+ffmpeg -y -loglevel error -i $IN/img.png o.pgm
+ffmpeg -y -loglevel error -i $IN/img.png o.pam
+ffmpeg -y -loglevel error -i $IN/img.png o.tga
+
+# APNG frame delays are written in lowest terms (1/10, not 100/1000)
+@px-apng-delay-fraction [pixfmt] stdout
+ffmpeg -y -loglevel error -i $IN/anim.gif -plays 3 out.apng
+python3 -c "d=open('out.apng','rb').read(); i=d.find(b'fcTL'); print(d[i+24:i+28].hex(), d[d.find(b'acTL')+4:d.find(b'acTL')+12].hex())"

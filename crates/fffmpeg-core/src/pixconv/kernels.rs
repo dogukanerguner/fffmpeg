@@ -176,6 +176,14 @@ impl Yuv2Rgb {
 /// amounts to one rounding with `(1 << 14) + RGB_BIAS`.
 const RGB_BIAS: i32 = 256;
 
+/// swscale's RGB → full-range gray ([`Rgb2Yuv::luma_only`]): the 15-bit limited-range
+/// dot product is brought to 14 bits (`GRAY_BIAS` holds the offset of 16 and the
+/// rounding), and `(x * GRAY_MUL - GRAY_SUB) >> 21` expands that to 0..=255.
+const GRAY_SHIFT: i32 = 9;
+const GRAY_BIAS: i32 = (16 << 15) + RGB_BIAS;
+const GRAY_MUL: i32 = 38156;
+const GRAY_SUB: i32 = 38_035_712;
+
 /// Fixed point RGB → YUV coefficients: 15 bit, or 16-bit luma in [`Rgb2Yuv::luma_only`].
 ///
 /// The 15-bit BT.601 limited-range conversion is swscale's bit for bit: its
@@ -237,6 +245,11 @@ impl Rgb2Yuv {
 
     #[inline(always)]
     fn y(&self, r: i32, g: i32, b: i32) -> u8 {
+        if self.yshift == GRAY_SHIFT {
+            // 14-bit limited-range luma, then its expansion to full range
+            let x = (self.yr * r + self.yg * g + self.yb * b + GRAY_BIAS) >> GRAY_SHIFT;
+            return clip8((x * GRAY_MUL - GRAY_SUB) >> 21);
+        }
         let round = (1 << (self.yshift - 1)) + if self.yshift == 15 { RGB_BIAS } else { 0 };
         clip8(((self.yr * r + self.yg * g + self.yb * b + round) >> self.yshift) + self.yoff)
     }
@@ -260,8 +273,18 @@ impl Rgb2Yuv {
     /// Coefficients for conversions whose whole output is luma (RGB → gray): 16
     /// fraction bits, and the rounding spread so that the three add up to the exact
     /// gain, which keeps gray input exactly gray.
+    ///
+    /// Full-range BT.601 gray is computed the way swscale does, bit for bit: the
+    /// limited-range luma with 14 bits, then the expansion to full range.
     pub(super) fn luma_only(color: &ColorInfo) -> Rgb2Yuv {
         let mut k = Rgb2Yuv::new(color);
+        if color.is_full() && matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601) {
+            (k.yr, k.yg, k.yb) = (8414, 16519, 3208);
+            k.yshift = GRAY_SHIFT;
+            k.yoff = 0;
+            k.simd = true;
+            return k;
+        }
         let (kr, kb) = color.matrix.coefficients();
         let ys = if color.is_full() { 1.0 } else { 219.0 / 255.0 };
         let f = |v: f64| (v * 65536.0).round() as i32;
@@ -1093,6 +1116,8 @@ mod neon {
     pub(super) fn rgb_to_y_row(k: &Rgb2Yuv, src: &[u8], lay: RgbLayout, dst: &mut [u8]) -> usize {
         if k.yshift == 16 {
             by_layout!(lay, rgb_to_y, [16,], (k, src, dst))
+        } else if k.yshift == super::GRAY_SHIFT {
+            by_layout!(lay, rgb_to_y, [9,], (k, src, dst))
         } else {
             by_layout!(lay, rgb_to_y, [15,], (k, src, dst))
         }
@@ -1111,13 +1136,26 @@ mod neon {
         unsafe {
             let (cr, cg, cb) = (vdupq_n_u16(k.yr as u16), vdupq_n_u16(k.yg as u16), vdupq_n_u16(k.yb as u16));
             let off = vdupq_n_u16(k.yoff as u16);
-            let bias = vdupq_n_u32(if SHIFT == 15 { super::RGB_BIAS as u32 } else { 0 });
+            let bias = vdupq_n_u32(match SHIFT {
+                15 => super::RGB_BIAS as u32,
+                super::GRAY_SHIFT => super::GRAY_BIAS as u32,
+                _ => 0,
+            });
+            let (gmul, gsub) = (vdupq_n_u32(super::GRAY_MUL as u32), vdupq_n_u32(super::GRAY_SUB as u32));
+            // the second stage of the gray conversion; its result is in 0..=255
+            let gray = |d: uint32x4_t| -> uint16x4_t {
+                let x = vshrq_n_u32::<{ super::GRAY_SHIFT }>(d);
+                vmovn_u32(vshrq_n_u32::<21>(vsubq_u32(vmulq_u32(x, gmul), gsub)))
+            };
             let half = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| -> uint8x8_t {
                 let (r, g, b) = (vmovl_u8(r), vmovl_u8(g), vmovl_u8(b));
                 let lo = vmlal_u16(bias, vget_low_u16(r), vget_low_u16(cr));
                 let lo = vmlal_u16(lo, vget_low_u16(g), vget_low_u16(cg));
                 let lo = vmlal_u16(lo, vget_low_u16(b), vget_low_u16(cb));
                 let hi = vmlal_high_u16(vmlal_high_u16(vmlal_high_u16(bias, r, cr), g, cg), b, cb);
+                if SHIFT == super::GRAY_SHIFT {
+                    return vqmovn_u16(vcombine_u16(gray(lo), gray(hi)));
+                }
                 let y = vrshrn_high_n_u32::<SHIFT>(vrshrn_n_u32::<SHIFT>(lo), hi);
                 vqmovn_u16(vaddq_u16(y, off))
             };
