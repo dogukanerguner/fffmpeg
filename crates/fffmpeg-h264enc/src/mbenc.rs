@@ -257,7 +257,8 @@ impl<'a> MbEnc<'a> {
         md.cbp = 0;
         match f.slice_type {
             SLICE_I => {
-                let cost = self.encode_intra(md, u32::MAX).unwrap_or(0);
+                let i16 = self.i16_decide();
+                let cost = self.encode_intra(md, i16, u32::MAX).unwrap_or(0);
                 self.cost_sum += cost as u64;
                 self.n_intra += 1;
             }
@@ -272,9 +273,8 @@ impl<'a> MbEnc<'a> {
 
     /// Choose and encode the best intra mode if its cost is below `limit`.
     /// Returns the cost, or `None` when nothing was encoded.
-    pub(crate) fn encode_intra(&mut self, md: &mut MbData, limit: u32) -> Option<u32> {
+    pub(crate) fn encode_intra(&mut self, md: &mut MbData, (m16, c16): (u8, u32), limit: u32) -> Option<u32> {
         let p = self.f.p;
-        let (m16, c16) = self.i16_decide();
         if c16 >= limit && !(p.i4x4 || p.i8x8) {
             return None;
         }

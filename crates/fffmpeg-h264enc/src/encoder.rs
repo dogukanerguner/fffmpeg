@@ -1425,7 +1425,7 @@ mod tests {
         let cases: [(&[(&str, &str)], u64); 6] = [
             (&[("preset", "ultrafast"), ("crf", "23")], 0x5276_8708_0e40_ad30),
             (&[("preset", "superfast"), ("crf", "30")], 0xe0f9_2611_a56d_8612),
-            (&[("preset", "veryfast"), ("crf", "26")], 0x8b85_1f4b_c30c_1112),
+            (&[("preset", "veryfast"), ("crf", "26")], 0x5a68_ca91_983f_09c4),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
                 0x883e_f4b0_af01_bcb0,

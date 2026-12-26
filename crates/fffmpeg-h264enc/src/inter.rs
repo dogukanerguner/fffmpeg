@@ -653,9 +653,9 @@ impl<'a> MbEnc<'a> {
             return;
         }
         // ---- intra
-        let (_, c16) = self.i16_decide();
-        if c16 < best.cost + best.cost / 4 {
-            if let Some(c) = self.encode_intra(md, best.cost) {
+        let i16 = self.i16_decide();
+        if i16.1 < best.cost + best.cost / 4 {
+            if let Some(c) = self.encode_intra(md, i16, best.cost) {
                 self.cost_sum += c as u64;
                 self.n_intra += 1;
                 return;
@@ -725,9 +725,10 @@ impl<'a> MbEnc<'a> {
             self.enc_skip(md, sm);
             win = (self.rd_cost(md), 0);
         }
-        let limit = best.cost.saturating_add(best.cost / 2);
-        let (_, c16) = self.i16_decide();
-        if c16 < limit && self.encode_intra(md, limit).is_some() {
+        // Intra coding is worth a try when its SATD cost comes near (measured).
+        let limit = best.cost.saturating_add(best.cost / if self.f.p.subme <= 3 { 5 } else { 2 });
+        let i16 = self.i16_decide();
+        if i16.1 < limit && self.encode_intra(md, i16, limit).is_some() {
             let j = self.rd_cost(md);
             if j < win.0 {
                 win = (j, 1);
@@ -738,8 +739,7 @@ impl<'a> MbEnc<'a> {
             if win.1 == 0 {
                 self.enc_skip(md, skip.unwrap());
             } else {
-                self.i16_decide();
-                let _ = self.encode_intra(md, limit);
+                let _ = self.encode_intra(md, i16, limit);
             }
         }
         if md.class == SKIP {
@@ -952,9 +952,9 @@ impl<'a> MbEnc<'a> {
             return;
         }
         // ---- intra
-        let (_, c16) = self.i16_decide();
-        if c16 < best.cost {
-            if let Some(c) = self.encode_intra(md, best.cost) {
+        let i16 = self.i16_decide();
+        if i16.1 < best.cost {
+            if let Some(c) = self.encode_intra(md, i16, best.cost) {
                 self.cost_sum += c as u64;
                 self.n_intra += 1;
                 return;
