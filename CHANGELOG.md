@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+Audio speed and trimming:
+
+- Resampler: channels are processed together (x86-64 and AArch64), frames joined by the pipeline are
+  resampled and mixed in one call, explicit 16-bit kernels on x86-64; output unchanged (the
+  1019-case matrix stays bit-identical to ffmpeg).
+- PCM (de)interleaving and double → integer conversion are faster; packets are read without clearing.
+- Audio filters: `firequalizer` / `superequalizer` about 2× faster (their output changes at
+  float-rounding level); `silenceremove`, `volumedetect`, `afftdn`, `atempo` and `flanger` faster
+  with identical output.
+- ALAC, Vorbis and HE-AAC decoding run on several cores (Vorbis with more than two channels on half
+  of them).
+- Input `-ss` / `-t` / `-to` count in samples as ffmpeg does; `-sseof` must be negative; `-to` not
+  behind `-ss` is an error; times are cut at the microsecond; the end of AAC in MP4 follows the edit
+  list; PCM seeks land on the nearest sample.
+- The resample / mix matrix, loudnorm reports and trimming are now also compared with ffmpeg on
+  Windows x86-64 and Intel macOS.
+
 Drop-in compatibility with the ffmpeg / ffprobe command line (measured, see `scripts/compat.py`):
 
 - New: a corpus of 2,396 command lines as scripts and wrappers really run them (shell recipes, and

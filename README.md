@@ -371,11 +371,11 @@ It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels and refe
 what remains is CABAC parsing, about 31 % of the time and bound by dependency chains. `gblur` went
 from 0.60× to 1.2–1.5× with its x86 kernels.
 
-**Known to be behind ffmpeg on x86-64** (not in the job list; measured on an EPYC 9V74 runner,
-ffmpeg 8.0.1): upsampling and double-precision resampling of multichannel float audio — float
-5.1 → 96 kHz 0.75×, double 5.1 → stereo 44.1 kHz 0.73×, float 7.1 → stereo 44.1 kHz 0.87×, float
-stereo 44.1 → 96 kHz 0.94×. Downsampling and 16-bit paths are ahead (5.1 AC-3 → stereo 16 kHz is
-1.68× in the table run).
+**Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
+list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz
+1.5–1.7×, float stereo 44.1 → 96 kHz 1.8–1.9×, with less processor time than ffmpeg (these were
+0.7–1.0× before the kernels processed channels together). Not ahead: Opus decoding (about 1.0×) and
+PCM-to-PCM copies of multichannel float audio (1.1–1.2×, bound by writing the output).
 The other x86 kernels (JPEG DCT + quantiser, PNG
 Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`, the pixel format converter
 and the audio resampler; SSE2 / SSSE3 / AVX2 picked at run time, see [Building](#building))
