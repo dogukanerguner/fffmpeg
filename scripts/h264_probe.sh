@@ -36,7 +36,6 @@ build() { # build DIR RUSTFLAGS [SOURCE_DIR]
 }
 root=$(pwd)
 build target/probe ""
-build target/probe-nopf "--cfg h264_no_prefetch"
 # The decoder of the main branch, for comparison in the same run.
 main=""
 if git fetch -q --depth 1 origin main 2>/dev/null && git worktree add -q -f target/main-src FETCH_HEAD 2>/dev/null; then
@@ -55,7 +54,7 @@ best_of() {
     local label=$1
     shift
     python3 - "$runs" "$label" "$@" <<'PY' >>"$rep"
-import os, subprocess, sys, time
+import os, resource, subprocess, sys, time
 runs, label, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
 best_cpu = best_wall = 1e9
 for _ in range(runs):
@@ -64,7 +63,7 @@ for _ in range(runs):
     c1 = os.times()
     best_wall = min(best_wall, time.time() - t0)
     best_cpu = min(best_cpu, c1.children_user + c1.children_system - c0.children_user - c0.children_system)
-print(f"| {label} | {best_wall:.2f} | {best_cpu:.2f} |")
+print(f"| {label} | {best_wall:.3f} | {best_cpu:.3f} | {resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 1024:.0f} |")
 PY
 }
 
@@ -72,33 +71,33 @@ PY
     echo
     echo "### Decode of the 1080p clip, one thread (best of $runs)"
     echo
-    echo "| configuration | wall s | CPU s |"
-    echo "|---|---|---|"
+    echo "| configuration | wall s | CPU s | peak MiB |"
+    echo "|---|---|---|---|"
 } >>"$rep"
 # Interleaved several times, so that a drifting machine shows.
-for pass in 1 2 3; do
+for pass in 1 2 3 4 5; do
     best_of "ffmpeg ($pass)" ffmpeg -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
     [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream
     best_of "native ($pass)" "$bin" "$clip" --stream
-    best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream
     best_of "fffmpeg command, -threads 1 ($pass)" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
-done
-for tier in ssse3 sse2 scalar; do
-    FFFMPEG_SIMD=$tier best_of "native, $tier" "$bin" "$clip" --stream
 done
 {
     echo
     echo "### All cores"
     echo
-    echo "| configuration | wall s | CPU s |"
-    echo "|---|---|---|"
+    echo "| configuration | wall s | CPU s | peak MiB |"
+    echo "|---|---|---|---|"
 } >>"$rep"
-for pass in 1 2 3; do
+for pass in 1 2 3 4 5; do
     best_of "ffmpeg ($pass)" ffmpeg -v error -hwaccel none -i "$clip" -an -f null -
     [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream --threads 0
     best_of "native ($pass)" "$bin" "$clip" --stream --threads 0
-    best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream --threads 0
     best_of "fffmpeg command ($pass)" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
+done
+for pass in 1 2; do
+    best_of "20 threads: ffmpeg ($pass)" ffmpeg -v error -hwaccel none -threads 20 -i "$clip" -an -f null -
+    [ -n "$main" ] && best_of "20 threads: native, main branch ($pass)" "$main" "$clip" --stream --threads 20
+    best_of "20 threads: native ($pass)" "$bin" "$clip" --stream --threads 20
 done
 
 for tier in avx2 ssse3 sse2; do
@@ -151,13 +150,5 @@ for a, c in count.most_common():
     rm -f "$out/perf.data"
 }
 
-if [ -n "$perf" ]; then
-    sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null 2>&1 || true
-    profile decoder "decoder, one thread" "$bin" "$clip" --stream
-    profile cli "fffmpeg command, -threads 1" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
-else
-    echo >>"$rep"
-    echo "perf is not installed: no profile." >>"$rep"
-fi
 rm -f "$clip"
 cat "$rep"
