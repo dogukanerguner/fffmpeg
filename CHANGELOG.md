@@ -14,8 +14,7 @@ Audio speed and trimming:
 - ALAC, Vorbis and HE-AAC decoding run on several cores (Vorbis with more than two channels on half
   of them).
 - Input `-ss` / `-t` / `-to` count in samples as ffmpeg does; `-sseof` must be negative; `-to` not
-  behind `-ss` is an error; times are cut at the microsecond; the end of AAC in MP4 follows the edit
-  list; PCM seeks land on the nearest sample.
+  behind `-ss` is an error; times are cut at the microsecond; PCM seeks land on the nearest sample.
 - The resample / mix matrix, loudnorm reports and trimming are now also compared with ffmpeg on
   Windows x86-64 and Intel macOS.
 

@@ -1685,16 +1685,16 @@ struct DecJob {
 }
 
 /// The sample behind the last one of a stream whose container says where the
-/// encoded sound ends inside the last frames: MP3 with a LAME tag (the demuxer then
-/// reports the length without the padding and where the sound starts) and AAC in
-/// MP4 with an edit list. A decoder puts out whole frames; ffmpeg discards what lies
-/// behind that end (for the edit list from 9.1 on).
+/// encoded sound ends inside the last frames, for a demuxer that counts in samples:
+/// MP3 with a LAME tag (the length is reported without the padding). A decoder puts
+/// out whole frames; ffmpeg discards what lies behind that end. AAC in MP4 is not
+/// cut at the end of its edit list: ffmpeg 8.1 puts out the whole last frame (9.1
+/// ends at the edit list).
 fn stream_end(st: &Stream, ts_offset_us: i64) -> Option<i64> {
     let p = &st.params;
     let in_samples = st.time_base.num == 1 && st.time_base.den == p.sample_rate as i64;
     let known = match p.codec_id {
         CodecId::Mp3 => st.nb_frames.is_some(),
-        CodecId::Aac => true,
         _ => false,
     };
     if !known || p.initial_padding == 0 || !in_samples {

@@ -101,7 +101,7 @@ struct Report {
     total: usize,
     identical: usize,
     failures: Vec<String>,
-    /// Sample frames ffmpeg is allowed to put out more than fffmpeg (see the AAC
+    /// Sample frames ffmpeg is allowed to put out fewer than fffmpeg (see the AAC
     /// cases of the compressed inputs).
     tail: usize,
 }
@@ -129,9 +129,9 @@ impl Report {
             }
         };
         let frame = 2 * channels;
-        if self.tail > 0 && ours.len() + self.tail * frame == theirs.len() {
+        if self.tail > 0 && ours.len() == theirs.len() + self.tail * frame {
             log(&format!(
-                "audiocmp {what}: same length up to the padding at the end ({} samples, ffmpeg {} more)",
+                "audiocmp {what}: same length up to the padding at the end ({} samples, ffmpeg {} fewer)",
                 ours.len() / frame,
                 self.tail
             ));
@@ -285,13 +285,13 @@ fn time_limits_of_compressed_inputs_match_ffmpeg() {
     if encode(&wav44, &["-c:a", "aac", "-b:a", "128k"], &m4a) {
         // From ffmpeg 9.1 on the stream ends where the edit list of the file says
         // the sound ends; before, what the encoder padded its last frame with came
-        // out as well. fffmpeg ends where 9.1 does, so an older ffmpeg puts out
-        // that many samples more wherever the end of the stream is reached.
+        // out as well. fffmpeg ends where 8.1 does, so ffmpeg 9.1 puts out that
+        // many samples fewer wherever the end of the stream is reached.
         let ours = run(FFFMPEG, &["-v", "error", "-i", &m4a, "-f", "s16le", "-"]).map_or(0, |v| v.len() / 4);
         let theirs = run("ffmpeg", &["-v", "error", "-i", &m4a, "-f", "s16le", "-"]).map_or(0, |v| v.len() / 4);
         log(&format!("audiocmp note: aac in mp4 decodes to {ours} samples, with this ffmpeg to {theirs}"));
-        if ffmpeg_version() < (9, 1) {
-            r.tail = theirs.saturating_sub(ours);
+        if ffmpeg_version() >= (9, 1) {
+            r.tail = ours.saturating_sub(theirs);
             assert!(r.tail < 1024, "more than a frame of padding: {ours} against {theirs} samples");
         }
         r.compare("aac decoded", &["-i", &m4a], 2, false);
@@ -301,11 +301,11 @@ fn time_limits_of_compressed_inputs_match_ffmpeg() {
             let (wav, m4a) = (p(&format!("{seconds}.wav")), p(&format!("{seconds}.m4a")));
             write_wav(Path::new(&wav), 44100, 2, seconds, 0.5);
             if encode(&wav, &["-c:a", "aac", "-b:a", "128k"], &m4a) {
-                if ffmpeg_version() < (9, 1) {
+                if ffmpeg_version() >= (9, 1) {
                     let n = |bin: &str| {
                         run(bin, &["-v", "error", "-i", &m4a, "-f", "s16le", "-"]).map_or(0, |v| v.len() / 4)
                     };
-                    r.tail = n("ffmpeg").saturating_sub(n(FFFMPEG));
+                    r.tail = n(FFFMPEG).saturating_sub(n("ffmpeg"));
                 }
                 r.compare(&format!("aac of {name} decoded"), &["-i", &m4a], 2, false);
             }
