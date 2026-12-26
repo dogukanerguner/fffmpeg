@@ -152,3 +152,21 @@ ffmpeg -y -v error -i $IN/noaudio.mp4 -frames:v 30 -vf "geq=lum='255-lum(X,Y)':e
 
 @flt-geq-no-luma [fcomplex] +anyrc stderr:A luminance or RGB expression is mandatory
 ffmpeg -y -i $IN/noaudio.mp4 -vf "geq=cb=1" -f rawvideo out.yuv
+
+# ------------------------------------------------------------------ scale converts in one pass
+# ffmpeg's scale filter also does the pixel format conversion its chain needs: chroma is
+# scaled straight to the output's layout (not to 4:2:0 and up again).
+@flt-scale-to-png [fcomplex] near:out.png
+ffmpeg -y -v error -i $IN/noaudio.mp4 -vf scale=160:90 -frames:v 1 out.png
+
+@flt-scale-then-flip-png [fcomplex] near:out.png
+ffmpeg -y -v error -i $IN/noaudio.mp4 -vf "hflip,scale=200:-2,vflip" -frames:v 1 out.png
+
+@flt-scale-up-png [fcomplex] near:out.png
+ffmpeg -y -v error -i $IN/noaudio.mp4 -vf scale=960:540:flags=bilinear -frames:v 1 out.png
+
+@flt-scale-to-yuv444 [fcomplex] near:out.y4m
+ffmpeg -y -v error -i $IN/noaudio.mp4 -vf scale=160:90 -frames:v 2 -pix_fmt yuv444p out.y4m
+
+@flt-scale-format-422 [fcomplex] near:out.y4m
+ffmpeg -y -v error -i $IN/noaudio.mp4 -vf "scale=320:180,format=yuv422p" -frames:v 2 out.y4m
