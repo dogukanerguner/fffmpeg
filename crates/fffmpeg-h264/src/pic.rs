@@ -43,57 +43,17 @@ pub const DONE: i32 = i32::MAX;
 struct RawBuf<T> {
     ptr: *mut T,
     len: usize,
-    /// Alignment the memory was allocated with when that was done by hand (`huge`).
-    align: usize,
 }
 
 impl<T: Clone> RawBuf<T> {
     fn new(value: T, len: usize) -> RawBuf<T> {
         let b = vec![value; len].into_boxed_slice();
-        RawBuf { ptr: Box::into_raw(b) as *mut T, len, align: 0 }
-    }
-}
-
-impl RawBuf<u8> {
-    /// Experiment: zeroed bytes aligned to 2 MiB, with a request for huge pages.
-    fn huge(len: usize) -> RawBuf<u8> {
-        if !cfg!(all(target_os = "linux", h264_exp = "thp")) {
-            return RawBuf::new(0, len);
-        }
-        const HUGE: usize = 2 << 20;
-        let layout = std::alloc::Layout::from_size_align(len, HUGE).expect("layout");
-        // SAFETY: the layout has a non-zero size; the result is checked.
-        let ptr = unsafe { std::alloc::alloc(layout) };
-        if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            unsafe extern "C" {
-                fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-            }
-            // SAFETY: the range is the allocation just made; MADV_HUGEPAGE (14) only
-            // changes how the kernel backs it.
-            unsafe { madvise(ptr as *mut std::ffi::c_void, len, 14) };
-        }
-        // SAFETY: `len` bytes were allocated.
-        unsafe { std::ptr::write_bytes(ptr, 0, len) };
-        RawBuf { ptr, len, align: HUGE }
+        RawBuf { ptr: Box::into_raw(b) as *mut T, len }
     }
 }
 
 impl<T> Drop for RawBuf<T> {
     fn drop(&mut self) {
-        if self.align != 0 {
-            // SAFETY: allocated in `huge` with this layout.
-            unsafe {
-                std::alloc::dealloc(
-                    self.ptr as *mut u8,
-                    std::alloc::Layout::from_size_align_unchecked(self.len, self.align),
-                )
-            };
-            return;
-        }
         // SAFETY: `ptr` and `len` come from `Box::into_raw` of a boxed slice.
         unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len))) };
     }
@@ -157,7 +117,7 @@ impl PicBuf {
         let mbs = mb_w * mb_h;
         PicBuf {
             // A few spare bytes behind the last row.
-            buf: RawBuf::huge(luma_size + 2 * chroma_size + 64),
+            buf: RawBuf::new(0u8, luma_size + 2 * chroma_size + 64),
             off,
             ls,
             cs,

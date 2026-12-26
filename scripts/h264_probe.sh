@@ -24,7 +24,6 @@ export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
     lscpu | grep -E 'Model name|^CPU\(s\)' || true
     ffmpeg -hide_banner -version | head -n 1
     rustc --version
-    echo "THP: $(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) defrag: $(cat /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null)"
     echo '```'
 } >"$rep"
 
