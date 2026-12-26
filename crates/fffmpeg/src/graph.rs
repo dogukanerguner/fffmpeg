@@ -587,10 +587,27 @@ fn check_options(filter: &str, opts: &fffmpeg_core::Options, positional: &[&str]
     Ok(())
 }
 
+/// Arguments without a name need a filter that has names for them: ffmpeg finds that out
+/// before it looks whether there is such a filter.
+fn unnamed_option(graph: &str, pf: &ParsedFilter, positional: Option<&[&str]>) -> Option<Error> {
+    let first = pf.args.split(':').next().unwrap_or("");
+    if first.is_empty() || first.contains('=') || !positional.map_or(true, |p| p.is_empty()) {
+        return None;
+    }
+    let rest = graph.split_once(&format!("{}={}", pf.name, pf.args)).map_or("", |(_, r)| r);
+    let c = crate::fail::ctx("AVFilterGraph");
+    Some(Error::arg(format!(
+        "{c} No option name near '{}'\n{c} Error parsing a filter description around: {rest}\n{c} Error parsing \
+         filterchain '{graph}' around: {rest}",
+        pf.args
+    )))
+}
+
 impl Graph {
     /// Build an (unconfigured) graph from a description.
     pub fn parse(desc: &str, reg: &Registry) -> Result<Graph> {
         let chains = parse_graph(desc)?;
+        let whole = desc;
         let mut g = Graph {
             nodes: Vec::new(),
             inputs: Vec::new(),
@@ -614,8 +631,13 @@ impl Graph {
             // output pads of the previous filter in this chain that are still free
             let mut prev_free: Vec<(usize, usize)> = Vec::new();
             for (ci, pf) in chain.iter().enumerate() {
-                let desc =
-                    reg.filter(&pf.name).ok_or_else(|| Error::not_found(format!("no such filter: '{}'", pf.name)))?;
+                let desc = reg.filter(&pf.name).ok_or_else(|| {
+                    unnamed_option(whole, pf, None)
+                        .unwrap_or_else(|| Error::not_found(format!("no such filter: '{}'", pf.name)))
+                })?;
+                if let Some(e) = unnamed_option(whole, pf, Some(desc.positional)) {
+                    return Err(e);
+                }
                 let mut opts = fffmpeg_core::registry::parse_filter_args(&pf.args, desc.positional);
                 // timeline editing is the graph's business
                 let enable = match opts.remove("enable") {

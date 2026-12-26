@@ -429,9 +429,6 @@ impl Mp3Demuxer {
             let end = self.data_end;
             let buf = self.input.peek(8 << 10)?;
             let Some(h) = MpaHeader::parse(buf).filter(|h| h.compatible(&first)) else { break };
-            if end.is_some_and(|e| pos + h.frame_size as u64 > e) {
-                return Err(Error::Eof);
-            }
             // In sync when another frame follows (or the stream ends here).
             let fs = h.frame_size;
             let at_end = buf.len() < fs + 4 || end.is_some_and(|e| pos + fs as u64 + 4 > e);
@@ -476,12 +473,9 @@ impl Demuxer for Mp3Demuxer {
         let h = self.next_header()?;
         self.note_index();
         let pos = self.input.tell();
-        let data = match self.input.read_vec(h.frame_size) {
-            Ok(d) => d,
-            // A truncated last frame is dropped.
-            Err(Error::Eof) => return Err(Error::Eof),
-            Err(e) => return Err(e),
-        };
+        // (what there is of a truncated last frame is handed out, as ffmpeg does)
+        let left = self.data_end.map_or(u64::MAX, |e| e.saturating_sub(pos));
+        let data = self.input.read_up_to(h.frame_size.min(left.min(1 << 20) as usize))?;
         let pts = self.sample_pos * self.scale;
         self.sample_pos += h.samples as i64;
         self.frame_pos += 1;
@@ -1074,15 +1068,16 @@ mod tests {
         raw.truncate(raw.len() - 100); // truncated last frame
         let mut d = open(Input::from_memory(raw.clone(), "junk.mp3"), &Options::new()).unwrap();
         let packets = read_all(d.as_mut());
-        assert_eq!(packets.len(), 59);
-        for (p, f) in packets.iter().zip(&frames) {
+        assert_eq!(packets.len(), 60);
+        assert_eq!(packets[59].data, frames[59][..frames[59].len() - 100]);
+        for (p, f) in packets[..59].iter().zip(&frames) {
             assert_eq!(&p.data, f);
         }
         assert!(open(Input::from_memory(vec![0u8; 5000], "zero.mp3"), &Options::new()).is_err());
         assert!(open(Input::from_memory(vec![0xffu8; 5000], "ff.mp3"), &Options::new()).is_err());
         // Non-seekable input works too.
         let mut d = open(Input::from_reader(Box::new(std::io::Cursor::new(raw)), "pipe"), &Options::new()).unwrap();
-        assert_eq!(read_all(d.as_mut()).len(), 59);
+        assert_eq!(read_all(d.as_mut()).len(), 60);
         assert!(d.seek(0).is_err());
     }
 

@@ -352,6 +352,10 @@ pub struct InputFile {
     soft_seek: bool,
     /// `-noaccurate_seek`: the duration (`-t`) counts from where the seek really landed.
     relative_end: bool,
+    /// Where the file begins, when that is what its timestamps are moved by (no `-copyts`).
+    start_us: i64,
+    /// Copied streams are read up to the duration (`-t`) counted from here.
+    copy_from_us: i64,
 }
 
 impl InputFile {
@@ -428,7 +432,8 @@ pub fn open_demuxer(
                 Err(_) => input.buffered().to_vec(),
             };
             let (desc, _score) = reg.probe(&ProbeData { buf: &head, filename: url }).ok_or_else(|| {
-                Error::invalid(format!("{url}: could not detect the input format (use -f to force one)"))
+                log_verbose!("{url}: could not detect the input format (use -f to force one)");
+                Error::invalid("")
             })?;
             let input = if desc.no_file { Input::null(url) } else { input };
             let d = (desc.demuxer.unwrap())(input, options).map_err(|e| annotate(url, e))?;
@@ -458,7 +463,7 @@ fn annotate(url: &str, e: Error) -> Error {
     }
 }
 
-fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool) -> Result<InputFile> {
+fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool, from_zero: bool) -> Result<InputFile> {
     let mut options = fo.private_options(INPUT_KNOWN, None);
     take_fflags(&mut options, true);
     // Friendly aliases for raw formats.
@@ -558,7 +563,6 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         (None, Some(to)) if to <= ss => {
             return Err(Error::arg(format!("-to value smaller than -ss; aborting ({})", fo.url)));
         }
-        (None, Some(to)) if copyts => Some(to),
         (None, Some(to)) => Some(to - ss),
         _ => None,
     };
@@ -571,10 +575,14 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         streams,
         opts: fo.clone(),
         // `-copyts`: timestamps stay what they are in the file; only `-itsoffset` moves them.
-        ts_offset_us: if copyts { itsoffset } else { -start_us - ss + itsoffset },
+        ts_offset_us: if copyts {
+            itsoffset - if from_zero { start_us } else { 0 }
+        } else {
+            -start_us - ss + itsoffset
+        },
         ss_us: ss,
         end_us,
-        cut_us: if copyts && ss > 0 { start_us + ss } else { 0 },
+        cut_us: if copyts && ss > 0 { ss + if from_zero { 0 } else { start_us } } else { 0 },
         seeking,
         loops,
         readrate: match fo.get("readrate").and_then(|v| v.parse::<f64>().ok()) {
@@ -587,6 +595,8 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         force_rate,
         soft_seek: seek_failed,
         relative_end: ss > 0 && !seeking && !copyts,
+        start_us: if copyts { 0 } else { start_us },
+        copy_from_us: if copyts { ss + if from_zero { 0 } else { start_us } } else { 0 },
     })
 }
 
@@ -844,9 +854,10 @@ fn build_plan(
     let mut used: Vec<Vec<bool>> = inputs.iter().map(|i| vec![false; i.streams.len()]).collect();
     for desc in cl.globals("filter_complex") {
         let graph = Graph::parse(desc, reg).map_err(|e| {
-            note.borrow_mut().tail = Some(format!(
+            let unnamed = crate::fail::detail(&e).is_some_and(|m| m.contains("No option name near"));
+            note.borrow_mut().tail = Some(if unnamed { String::from("Error : {what}") } else { format!(
                 "Failed to set value '{desc}' for option 'filter_complex': {{what}}\nError parsing global options: {{what}}"
-            ));
+            )});
             e
         })?;
         let fc = graphs.len();
@@ -1013,14 +1024,9 @@ fn build_plan(
                     continue;
                 }
                 if sel.is_empty() && !optional {
-                    return Err(bad_map(format!(
-                        "Stream map '{}' matches no streams.\nTo ignore this, add a trailing '?' to the map.",
-                        // (ffmpeg names what follows the stream index, mostly nothing)
-                        match v.split_once(':') {
-                            Some((_, rest)) if rest.parse::<usize>().is_ok() => "",
-                            Some((_, rest)) => rest,
-                            None => "",
-                        }
+                    return Err(bad_map(String::from(
+                        // (what follows the stream specifier would be named here: nothing)
+                        "Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.",
                     )));
                 }
                 for (f, s) in sel {
@@ -1215,7 +1221,10 @@ fn build_plan(
             };
             let Some(plan) = plan else { continue };
             {
-                let name = plan.encoder.map_or("copy", |e| e.name);
+                let name = match plan.encoder.map_or("copy", |e| e.name) {
+                    "rawvideo" if format.name == "null" => "wrapped_avframe",
+                    n => n,
+                };
                 let c = ctx(&format!("{}ost#{oi}:{}/{name}", media.letter(), ident.index));
                 if let Some(line) = bad_stream_option(fo, ident, plan.encoder.is_none(), &c) {
                     say(line, false);
@@ -1252,11 +1261,12 @@ fn build_plan(
         }
         let mut attachments = Vec::new();
         for a in fo.all("attach") {
-            let data = std::fs::read(&a.value).map_err(|e| {
+            let path = a.value.strip_prefix("file:").unwrap_or(&a.value);
+            let data = std::fs::read(path).map_err(|e| {
                 say(format!("{octx} Could not open attachment file {}.", a.value), false);
                 Error::Io(e)
             })?;
-            let name = a.value.rsplit('/').next().unwrap_or(&a.value).to_string();
+            let name = a.value.rsplit(['/', ':']).next().unwrap_or(&a.value).to_string();
             let type_index = streams.iter().filter(|s: &&OutStreamPlan| s.media == MediaType::Attachment).count();
             attachments.push((name, data));
             streams.push(OutStreamPlan {
@@ -1358,6 +1368,15 @@ fn build_plan(
     Ok(Plan { outputs, graphs })
 }
 
+/// The value of `-aspect`: `4:3`, or a number that stands for a ratio of small numbers
+/// (up to 255, as in ffmpeg: `1.333` is 4:3).
+fn aspect_ratio(a: &str) -> Result<Rational> {
+    Rational::parse(&a.replace(':', "/"))
+        .filter(|r| r.is_valid() && r.num > 0)
+        .map(|r| if r.num.max(r.den) > 255 { Rational::from_f64(r.as_f64(), 255) } else { r })
+        .ok_or_else(|| Error::arg(format!("Invalid aspect ratio: {a}")))
+}
+
 /// What is wrong with the options of an output stream, in ffmpeg's words.
 fn bad_stream_option(fo: &FileOpts, id: StreamIdent, copy: bool, c: &str) -> Option<String> {
     if copy && matches!(id.media, MediaType::Video | MediaType::Audio) {
@@ -1424,7 +1443,8 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
                 parts.push(format!("scale=out_color_matrix={m}"));
             }
             if let Some(a) = fo.get_for("aspect", id) {
-                parts.push(format!("setdar={}", a.replace(':', "/")));
+                let dar = aspect_ratio(a)?;
+                parts.push(format!("setdar={}/{}:max=1000000", dar.num, dar.den));
             }
             if parts.is_empty() {
                 parts.push("null".into());
@@ -1781,7 +1801,10 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let n = inp.streams.len();
     let mut done: Vec<bool> = routes.iter().map(|r| r.is_empty()).collect();
     let mut loop_offset_us = 0i64;
-    let mut pass_end_us = 0i64;
+    // the span of the timestamps read so far
+    let (mut pass_start_us, mut pass_end_us) = (i64::MAX, i64::MIN);
+    // the first timestamp of each stream that is not in front of the seek position
+    let mut from_us: Vec<Option<i64>> = vec![None; n];
     let mut loops_left = inp.loops;
     let mut discont = crate::discont::Discontinuity::new(inp.format.name, n);
     let mut clocks: Vec<DecodeClock> = inp.streams.iter().map(DecodeClock::new).collect();
@@ -1807,7 +1830,10 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
                     if loops_left > 0 {
                         loops_left -= 1;
                     }
-                    loop_offset_us = pass_end_us;
+                    if pass_end_us > pass_start_us {
+                        loop_offset_us += pass_end_us - pass_start_us;
+                    }
+                    (pass_start_us, pass_end_us) = (i64::MAX, i64::MIN);
                     continue;
                 }
                 break;
@@ -1878,21 +1904,30 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
         if has_ts {
             let ts = dts_us;
             let first = *first_ts.get_or_insert(ts);
-            let end = ts + rescale(pkt.duration.max(0), pkt.time_base, Rational::MICROS);
-            if end > pass_end_us {
-                pass_end_us = end;
+            let shown = rescale(pkt.pts.or(pkt.dts).unwrap_or(0), pkt.time_base, Rational::MICROS);
+            let length = rescale(pkt.duration.max(0), pkt.time_base, Rational::MICROS);
+            pass_start_us = pass_start_us.min(shown);
+            pass_end_us = pass_end_us.max(shown + length);
+            if shown >= inp.cut_us {
+                from_us[si].get_or_insert(shown);
             }
             if let Some(limit) = inp.end_us {
-                // A stream ends at the first packet whose dts reaches the limit, as in ffmpeg
-                // (decoders then trim to the exact time). Audio is not cut at all when the
-                // limit is less than half a sample (no limit then, see `run_decoder`).
+                // A copied stream ends at the first packet whose dts reaches the limit, as in
+                // ffmpeg; decoded ones are cut to the exact time behind the decoder, so that
+                // reading only has to go far enough for that. Audio is not cut at all when
+                // the limit is less than half a sample (no limit then, see `run_decoder`).
                 let st = &inp.streams[si];
                 let none = st.media_type() == MediaType::Audio
                     && rescale(limit, Rational::MICROS, Rational::new(1, st.params.sample_rate.max(1) as i64)) == 0;
-                let limit = if inp.relative_end { limit + first.min(0) } else { limit };
-                if !none && ts >= limit {
+                let from = if inp.relative_end { first.min(0) } else { inp.copy_from_us };
+                let past_copy = !none && ts >= limit + from;
+                let past_decode = !none && from_us[si].is_some_and(|from| ts >= limit + from + 2 * length);
+                routes[si].retain(|r| match r {
+                    Route::Decode(_) => !past_decode,
+                    Route::Copy(_) => !past_copy,
+                });
+                if routes[si].is_empty() {
                     done[si] = true;
-                    routes[si].clear();
                     continue;
                 }
             }
@@ -2026,6 +2061,7 @@ fn run_decoder(
     let mut next_pts: Option<(i64, Rational)> = None;
     // the first audio sample let through, in samples (input `-t` counts from it)
     let mut audio_first: Option<i64> = None;
+    let mut video_first: Option<i64> = None;
     let mut errors = 0u64;
     let mut decoded = 0u64;
     let frame_dur_us = if job.stream.params.frame_rate.is_valid() {
@@ -2084,7 +2120,9 @@ fn run_decoder(
                 if job.trim_start && t_us < job.cut_us {
                     return true;
                 }
-                if job.end_us.map_or(false, |e| t_us >= e) {
+                // the duration runs from the first picture kept, as in ffmpeg's `trim`
+                let from = *video_first.get_or_insert(t_us);
+                if job.end_us.map_or(false, |e| t_us - from >= e) {
                     return true;
                 }
             }
@@ -3492,6 +3530,8 @@ struct MuxJob {
     primary: bool,
     out_stop: Arc<AtomicI64>,
     size_limit: Option<u64>,
+    /// How long the output file is so far.
+    meter: Arc<std::sync::atomic::AtomicU64>,
     /// `-abort_on empty_output` / `empty_output_stream`.
     abort_empty: bool,
     abort_empty_stream: bool,
@@ -3800,7 +3840,8 @@ impl MuxState {
                 }
             }
             if let Some(limit) = self.job.size_limit {
-                if self.bytes >= limit {
+                // (the payload, and what the container adds to it once that is written)
+                if self.bytes.max(self.job.meter.load(Ordering::Relaxed)) >= limit {
                     self.size_hit = true;
                     self.job.out_stop.store(i64::MIN, Ordering::Relaxed);
                 }
@@ -4052,7 +4093,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     fffmpeg_core::options::watch_options(&passed);
     let mut inputs = Vec::new();
     for (i, fo) in cl.inputs.iter().enumerate() {
-        let inp = open_input(reg, fo, i, cl.global_flag("copyts")).map_err(|e| {
+        let inp = open_input(reg, fo, i, cl.global_flag("copyts"), cl.global_flag("start_at_zero")).map_err(|e| {
             shared.give_up(Failure::open_input(i, &fo.url, &e));
             e
         })?;
@@ -4174,7 +4215,7 @@ fn run_plan(
     cl: &CommandLine,
     reg: &'static Registry,
     shared: &Arc<Shared>,
-    inputs: Vec<InputFile>,
+    mut inputs: Vec<InputFile>,
     plan: Plan,
     started: Instant,
     setup: &std::cell::Cell<usize>,
@@ -4191,6 +4232,27 @@ fn run_plan(
     }
     let Plan { outputs, graphs } = plan;
     let threads_global: usize = cl.global("threads").and_then(|v| v.parse().ok()).unwrap_or(0);
+
+    // Broadcast formats begin anywhere on their clock: time zero is where the first of the
+    // streams that are used begins, not the first of all.
+    for (f, inp) in inputs.iter_mut().enumerate() {
+        // (after a seek the position counts from the beginning of the file)
+        if inp.ss_us != 0 || inp.start_us == 0 || !matches!(inp.format.name, "mpegts" | "mpeg" | "hls") {
+            continue;
+        }
+        let in_graph = |s: usize| graphs.iter().any(|g| g.inputs.contains(&(f, s)));
+        let copied = |s: usize| {
+            let source = Source::Stream { file: f, stream: s };
+            outputs.iter().any(|o| o.streams.iter().any(|st| st.source == source))
+        };
+        let first = (0..inp.streams.len())
+            .filter(|&s| in_graph(s) || copied(s))
+            .filter_map(|s| inp.streams[s].start_time.map(|v| rescale(v, inp.streams[s].time_base, Rational::MICROS)))
+            .min();
+        if let Some(first) = first {
+            inp.ts_offset_us += inp.start_us - first;
+        }
+    }
 
     // ---- channels ----
     let mut routes: Vec<Vec<Vec<Route>>> =
@@ -4248,8 +4310,9 @@ fn run_plan(
                 mopts.set("chapter_timebase_den", "1000000000");
             }
         }
-        let output =
+        let mut output =
             if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
+        let meter = output.meter();
         let muxer = (o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?;
         // metadata
         let mut metadata = Metadata::new();
@@ -4374,6 +4437,7 @@ fn run_plan(
                 primary: o.index == 0,
                 out_stop: out_stop.clone(),
                 size_limit: o.fo.get("fs").and_then(parse_size),
+                meter,
                 abort_empty: abort_on("empty_output"),
                 abort_empty_stream: abort_on("empty_output_stream"),
             },
@@ -4571,9 +4635,7 @@ fn run_plan(
                         params.codec_tag = 0;
                     }
                     if let Some(a) = o.fo.get_for("aspect", st.ident).filter(|_| params.is_video()) {
-                        let dar = Rational::parse(&a.replace(':', "/"))
-                            .filter(|r| r.is_valid())
-                            .ok_or_else(|| Error::arg(format!("Invalid aspect ratio: {a}")))?;
+                        let dar = aspect_ratio(a)?;
                         params.sar =
                             Rational::new(dar.num * params.height as i64, dar.den * params.width as i64).reduced();
                     }
@@ -4604,7 +4666,7 @@ fn run_plan(
                         sub_counter: 0,
                         fix_sub: st.sub_from.is_some() && inputs[file].opts.flag("fix_sub_duration"),
                         held: None,
-                        skip: if o.format.name == "framecrc" && !inputs[file].seeking {
+                        skip: if o.format.name == "framecrc" && inputs[file].ss_us <= 0 {
                             src.params.initial_padding
                         } else {
                             0
@@ -4716,10 +4778,11 @@ fn run_plan(
                             .and_then(|t| <&[u8; 4]>::try_from(t.as_bytes()).ok())
                             .map_or(0, fffmpeg_core::fourcc),
                         per_frame: enc.id.is_pcm()
-                            && matches!(
-                                o.format.name,
-                                "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv"
-                            ),
+                            && (o.fo.get("fs").is_some()
+                                || matches!(
+                                    o.format.name,
+                                    "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv"
+                                )),
                         signal_range: matches!(o.format.name, "matroska" | "webm"),
                         threads,
                         primary_video,
@@ -4800,7 +4863,7 @@ fn run_plan(
             // stream, which behind a seek is somewhere else: the samples it would drop
             // are wanted, and those of a stream that is read from its start after all
             // lie before the seek point and go with everything else there.
-            if inp.seeking && stream.media_type() == MediaType::Audio {
+            if inp.ss_us > 0 && stream.media_type() == MediaType::Audio {
                 let rate = Rational::new(1, stream.params.sample_rate.max(1) as i64);
                 if rescale(inp.ss_us, Rational::MICROS, rate) >= stream.params.initial_padding as i64 {
                     stream.params.initial_padding = 0;
@@ -4925,8 +4988,7 @@ fn run_plan(
             let job = DecJob {
                 label: format!("in#{f}:{s}/{}", stream.params.codec_id),
                 stream,
-                // with an inexact seek the duration is counted by the demuxer alone
-                end_us: if inp.relative_end { None } else { inp.end_us },
+                end_us: inp.end_us,
                 trim_start: inp.seeking,
                 cut_us: inp.cut_us,
                 strict: cl.global_flag("xerror"),

@@ -397,7 +397,11 @@ impl FlvDemuxer {
             self.input.skip(size as u64 + 4)?;
             return Ok(None);
         }
-        let body = self.input.read_vec(size)?;
+        // (a tag cut short by the end of the file is handed out as far as it goes)
+        let body = self.input.read_up_to(size)?;
+        if body.is_empty() && size > 0 {
+            return Err(Error::Eof);
+        }
         // PreviousTagSize; missing after the very last tag of truncated files.
         let _ = self.input.skip(4);
         if kind == TAG_SCRIPT {

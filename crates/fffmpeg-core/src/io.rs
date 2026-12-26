@@ -748,6 +748,8 @@ pub struct Output {
     end: u64,
     seekable: bool,
     name: String,
+    /// Told how long the output is, see [`Output::meter`].
+    meter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Output {
@@ -784,6 +786,7 @@ impl Output {
                 end: 0,
                 seekable: false,
                 name: "pipe:1".into(),
+                meter: None,
             });
         }
         let path = url.strip_prefix("file:").unwrap_or(url);
@@ -795,21 +798,29 @@ impl Output {
             end: 0,
             seekable,
             name: url.to_string(),
+            meter: None,
         })
     }
 
     /// In-memory output; retrieve the bytes with [`Output::into_memory`].
     pub fn memory() -> Output {
-        Output { sink: Sink::Mem(Cursor::new(Vec::new())), pos: 0, end: 0, seekable: true, name: "memory".into() }
+        Output {
+            sink: Sink::Mem(Cursor::new(Vec::new())),
+            pos: 0,
+            end: 0,
+            seekable: true,
+            name: "memory".into(),
+            meter: None,
+        }
     }
 
     pub fn from_writer(w: Box<dyn Write + Send>, name: &str) -> Output {
-        Output { sink: Sink::Stream(w), pos: 0, end: 0, seekable: false, name: name.to_string() }
+        Output { sink: Sink::Stream(w), pos: 0, end: 0, seekable: false, name: name.to_string(), meter: None }
     }
 
     /// Discards everything. For muxers that manage their own files (image sequences, HLS).
     pub fn null(name: &str) -> Output {
-        Output { sink: Sink::Null, pos: 0, end: 0, seekable: false, name: name.to_string() }
+        Output { sink: Sink::Null, pos: 0, end: 0, seekable: false, name: name.to_string(), meter: None }
     }
 
     pub fn name(&self) -> &str {
@@ -830,6 +841,10 @@ impl Output {
     pub fn len(&self) -> u64 {
         self.end
     }
+    /// A counter that follows [`Output::len`], for whoever is not the one that writes.
+    pub fn meter(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.meter.get_or_insert_with(Default::default).clone()
+    }
     pub fn is_empty(&self) -> bool {
         self.end == 0
     }
@@ -844,6 +859,9 @@ impl Output {
         self.pos += data.len() as u64;
         if self.pos > self.end {
             self.end = self.pos;
+            if let Some(m) = &self.meter {
+                m.store(self.end, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok(())
     }
