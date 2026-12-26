@@ -209,14 +209,81 @@ pub fn ts_to_secs(ts: i64, tb: Rational) -> f64 {
     ts as f64 * tb.as_f64()
 }
 
-/// Parse an ffmpeg style duration: `[-][HH:]MM:SS[.m...]`, `S+[.m...]`, or with `ms`/`us`/`s` suffix.
-/// Returns microseconds.
+/// Parse a duration the way ffmpeg does (`av_parse_time` for durations): `[-]HH:MM:SS[.m...]`,
+/// `[-]MM:SS[.m...]` or `[-]S+[.m...]` with an optional `s`, `ms` or `us` after the
+/// seconds form. Returns microseconds.
+///
+/// The fraction is cut after the sixth digit, not rounded: `0.1234567` is 123456 µs
+/// and `1.9999999` is 1999999 µs. With `ms` the digits after the point count
+/// thousandths of a millisecond (`1.5ms` is 1500 µs); with `us` they are dropped.
+///
+/// Forms ffmpeg rejects but earlier versions of this function took (`.5`, `1e-3`,
+/// `90:00`) are still read, as a decimal number of seconds or minutes, rounded to the
+/// microsecond.
 pub fn parse_time(s: &str) -> Option<i64> {
     let s = s.trim();
-    let (neg, s) = match s.strip_prefix('-') {
+    let (neg, body) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s),
     };
+    let us = parse_time_strict(body).or_else(|| parse_time_lenient(body))?;
+    Some(if neg { -us } else { us })
+}
+
+/// Up to `max` leading digits of `s` as a number and the rest; `None` without a digit.
+fn leading_number(s: &str, max: usize) -> Option<(i64, &str)> {
+    let n = s.bytes().take(max).take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return None;
+    }
+    Some((s[..n].parse().ok()?, &s[n..]))
+}
+
+/// `HH:MM:SS` (any number of hours) or `MM:SS`, minutes and seconds of one or two
+/// digits up to 59: the seconds and what follows.
+fn clock(s: &str) -> Option<(i64, &str)> {
+    let field = |s| leading_number(s, 2).filter(|(v, _)| *v <= 59);
+    let hms = || {
+        let (h, r) = leading_number(s, 18)?;
+        let (m, r) = field(r.strip_prefix(':')?)?;
+        let (sec, r) = field(r.strip_prefix(':')?)?;
+        Some((h.checked_mul(3600)? + m * 60 + sec, r))
+    };
+    let ms = || {
+        let (m, r) = field(s)?;
+        let (sec, r) = field(r.strip_prefix(':')?)?;
+        Some((m * 60 + sec, r))
+    };
+    hms().or_else(ms)
+}
+
+fn parse_time_strict(s: &str) -> Option<i64> {
+    let (seconds, rest) = match clock(s) {
+        Some(v) => v,
+        None => leading_number(s.strip_prefix('+').unwrap_or(s), 18)?,
+    };
+    // six digits of the fraction count, further ones are skipped
+    let mut micros = 0i64;
+    let mut rest = rest;
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        let mut unit = 100_000;
+        for d in frac.bytes().take(digits.min(6)) {
+            micros += unit * (d - b'0') as i64;
+            unit /= 10;
+        }
+        rest = &frac[digits..];
+    }
+    let (scale, micros) = match rest {
+        "" | "s" => (1_000_000, micros),
+        "ms" => (1000, micros / 1000),
+        "us" => (1, 0),
+        _ => return None,
+    };
+    seconds.checked_mul(scale)?.checked_add(micros)
+}
+
+fn parse_time_lenient(s: &str) -> Option<i64> {
     let v: f64 = if let Some(r) = s.strip_suffix("ms") {
         r.parse::<f64>().ok()? / 1e3
     } else if let Some(r) = s.strip_suffix("us") {
@@ -236,8 +303,10 @@ pub fn parse_time(s: &str) -> Option<i64> {
     } else {
         s.parse::<f64>().ok()?
     };
-    let us = (v * 1e6).round() as i64;
-    Some(if neg { -us } else { us })
+    if !v.is_finite() || v.abs() > 9.0e12 {
+        return None;
+    }
+    Some((v * 1e6).round() as i64)
 }
 
 /// Format microseconds as `HH:MM:SS.cc`.
@@ -267,5 +336,43 @@ mod tests {
         assert_eq!(parse_time("90"), Some(90_000_000));
         assert_eq!(parse_time("250ms"), Some(250_000));
         assert_eq!(format_time(3_723_500_000), "01:02:03.50");
+    }
+    #[test]
+    fn times_are_cut_at_the_microsecond_like_ffmpeg() {
+        // every value here is what ffmpeg 8.1 makes of the string (seen through the
+        // number of samples `-t` lets through)
+        for (text, us) in [
+            ("0.1234567", 123_456),
+            ("1.9999999", 1_999_999),
+            ("0.0000005", 0),
+            ("0.0000319", 31),
+            ("1.0000115", 1_000_011),
+            ("2.00001", 2_000_010),
+            ("-1.9999999", -1_999_999),
+            ("-0.5", -500_000),
+            ("00:00:01.2345678", 1_234_567),
+            ("0:1.5", 1_500_000),
+            ("00:01", 1_000_000),
+            ("1:2:3", 3_723_000_000),
+            ("100:00:00.25", 360_000_250_000),
+            ("1234567us", 1_234_567),
+            ("1.5us", 1),
+            ("1234.5678ms", 1_234_567),
+            ("1.5ms", 1500),
+            ("0.0009999ms", 0),
+            ("1.5s", 1_500_000),
+            ("+1", 1_000_000),
+            ("3.", 3_000_000),
+            ("  7 ", 7_000_000),
+        ] {
+            assert_eq!(parse_time(text), Some(us), "{text}");
+        }
+        // not ffmpeg's forms, kept from before
+        assert_eq!(parse_time(".5"), Some(500_000));
+        assert_eq!(parse_time("1e-1"), Some(100_000));
+        assert_eq!(parse_time("90:00"), Some(5_400_000_000));
+        for bad in ["", "abc", "1:2:3:4", "1.5x", "1 5", "-", "1.5msx", "nan", "inf"] {
+            assert_eq!(parse_time(bad), None, "{bad}");
+        }
     }
 }

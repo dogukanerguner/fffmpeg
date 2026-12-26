@@ -352,8 +352,18 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         // Constant bit rate assumption.
         stream.duration = Some((b as u128 * 8 * first.sample_rate as u128 / first.bit_rate.max(1) as u128) as i64);
     }
-    if let Some((delay, _)) = vbr.as_ref().and_then(|v| v.delay) {
+    if let Some((delay, padding)) = vbr.as_ref().and_then(|v| v.delay) {
+        // The duration is that of the encoded sound: without the delay at the start
+        // and without the padding at the end, of which a decoder has put out all but
+        // its own delay when the packets end (ffmpeg discards the same samples).
+        if let (Some(f), true) = (frames, padding >= DECODER_DELAY) {
+            let total = f as i64 * first.samples as i64;
+            stream.duration = Some((total - delay as i64 - padding as i64).max(0));
+        }
         stream.params.initial_padding = delay + DECODER_DELAY;
+        // The stream begins behind the priming samples the decoder drops (ffmpeg
+        // reports the same start): `-ss` and `-t` count from there.
+        stream.start_time = Some((delay + DECODER_DELAY) as i64);
     }
     Ok(Box::new(Mp3Demuxer {
         input,
