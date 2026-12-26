@@ -170,7 +170,7 @@ impl Slave {
         if desc.name == "tee" {
             return Err(Error::arg("tee: an output of tee cannot be tee"));
         }
-        self.shifts = !matches!(desc.name, "mp4" | "dash" | "null");
+        self.shifts = !(super::is_mov_family(desc.name) || matches!(desc.name, "dash" | "null"));
         self.pts_only = matches!(desc.name, "matroska" | "webm");
         let mut picked = Vec::new();
         self.map = vec![None; streams.len()];

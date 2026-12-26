@@ -155,6 +155,11 @@ pub(crate) fn inner_format(format: Option<&str>, filename: &str) -> Result<&'sta
     }
 }
 
+/// The MP4 flavours: they keep timestamps below zero (edit lists).
+pub(crate) fn is_mov_family(name: &str) -> bool {
+    matches!(name, "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "f4v" | "ismv")
+}
+
 /// Create a muxer of `desc` writing to `path`.
 pub(crate) fn create_inner(desc: &FormatDesc, path: &str, opts: &Options) -> Result<Box<dyn Muxer>> {
     let out = if desc.no_file { Output::null(path) } else { Output::create(path)? };
@@ -174,7 +179,7 @@ pub(crate) fn muxer_time_base(format: &str, st: &Stream) -> Rational {
     match format {
         "mpegts" => Rational::new(1, 90000),
         "matroska" | "webm" | "flv" => Rational::new(1, 1000),
-        "mp4" => match st.media_type() {
+        "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "f4v" => match st.media_type() {
             MediaType::Audio => audio_tb(st),
             MediaType::Video => {
                 let mut den = st.time_base.den.max(1);

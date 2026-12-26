@@ -425,7 +425,7 @@ impl Muxer for SegmentMuxer {
         self.metadata = metadata.clone();
         self.tbs = streams.iter().map(|s| muxer_time_base(desc.name, s)).collect();
         self.outer = Some(NegShift::new(&self.tbs, false, true));
-        self.inner = Some(NegShift::new(&self.tbs, matches!(desc.name, "matroska" | "webm"), desc.name != "mp4"));
+        self.inner = Some(NegShift::new(&self.tbs, matches!(desc.name, "matroska" | "webm"), !super::is_mov_family(desc.name)));
         self.ref_stream = self.pick_reference(streams)?;
         self.entry.index = self.segment_idx;
         if let Some(path) = &self.list {
