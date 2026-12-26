@@ -1,7 +1,10 @@
 //! Mixing and fading: `amix`, `afade`, `acrossfade`, plus the [`Aligner`] that
 //! time-aligns the inputs of every multi-input filter in this crate.
 use crate::util::{audio_frame, audio_inputs, desc, into_f32, planes, pts_in_samples, Ctx, Dsp, Fifo, O};
-use fffmpeg_core::{AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
+use fffmpeg_core::{
+    AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result,
+};
+use std::collections::VecDeque;
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------------------
@@ -314,15 +317,49 @@ struct ACrossFade {
     c2: usize,
     rate: u32,
     channels: usize,
-    /// Pending data of every input that is not the current one yet.
-    fifos: Vec<Fifo>,
+    /// What every input delivered and was not taken yet.
+    waiting: Vec<Waiting>,
     eof: Vec<bool>,
-    /// The current stream; its last `ns` samples are held back.
-    hold: Fifo,
+    /// The current stream: whole frames as they came, the oldest first, as long as
+    /// fewer than `ns` samples would stay behind without them.
+    hold: VecDeque<AudioFrame>,
+    held: usize,
     cur: usize,
     first_pts: Option<i64>,
     emitted: i64,
     done: bool,
+}
+
+/// Frames of one input of `acrossfade` in the sample format they arrived in.
+#[derive(Default)]
+struct Waiting {
+    frames: VecDeque<AudioFrame>,
+    samples: usize,
+}
+
+impl Waiting {
+    /// Remove and return the first `n` samples (`n <= samples`).
+    fn take(&mut self, n: usize, channels: usize) -> Vec<Vec<f32>> {
+        let mut head = vec![Vec::with_capacity(n); channels];
+        let mut left = n;
+        while left > 0 {
+            let Some(a) = self.frames.pop_front() else { break };
+            let Ok(mut a) = into_f32(Frame::Audio(a)) else { continue };
+            let AudioData::F32(p) = &mut a.data else { continue };
+            let k = left.min(p.first().map_or(0, |c| c.len()));
+            for (h, c) in head.iter_mut().zip(p.iter_mut()) {
+                h.extend_from_slice(&c[..k]);
+                c.drain(..k);
+            }
+            left -= k;
+            self.samples -= k;
+            if p.first().is_some_and(|c| !c.is_empty()) {
+                a.blocks.clear();
+                self.frames.push_front(a);
+            }
+        }
+        head
+    }
 }
 
 fn make_acrossfade(o: &Options) -> Result<Box<dyn Filter>> {
@@ -336,9 +373,10 @@ fn make_acrossfade(o: &Options) -> Result<Box<dyn Filter>> {
         c2: curve_opt(&o, &["curve2", "c2"])?,
         rate: 0,
         channels: 0,
-        fifos: Vec::new(),
+        waiting: Vec::new(),
         eof: Vec::new(),
-        hold: Fifo::new(0),
+        hold: VecDeque::new(),
+        held: 0,
         cur: 0,
         first_pts: None,
         emitted: 0,
@@ -362,54 +400,82 @@ impl ACrossFade {
                 return;
             }
             let last = self.cur + 1 >= self.n_inputs;
-            // Move the current input's data into the hold buffer.
-            if !self.fifos[self.cur].is_empty() {
-                let n = self.fifos[self.cur].len();
-                let data = self.fifos[self.cur].pop(n);
-                self.hold.push(&data);
+            // The frames of the current input pass as they are; only the newest stay,
+            // enough of them to hold the last `ns` samples.
+            while let Some(a) = self.waiting[self.cur].frames.pop_front() {
+                self.held += a.samples();
+                self.hold.push_back(a);
+            }
+            self.waiting[self.cur].samples = 0;
+            while let Some(n) = self.hold.front().map(|f| f.samples()) {
+                if !last && self.held - n < self.ns {
+                    break;
+                }
+                self.held -= n;
+                if let Some(mut a) = self.hold.pop_front().filter(|_| n > 0) {
+                    // untouched, in its own sample format; only the time is ours
+                    a.pts = Some(self.first_pts.unwrap_or(0) + self.emitted);
+                    a.time_base = fffmpeg_core::Rational::new(1, self.rate.max(1) as i64);
+                    self.emitted += n as i64;
+                    out.push((0, Frame::Audio(a)));
+                }
             }
             if last {
-                // Nothing to fade into: pass everything through.
-                let n = self.hold.len();
-                let data = self.hold.pop(n);
-                self.emit(data, out);
+                // Nothing to fade into: everything went through.
                 if self.eof[self.cur] {
                     self.done = true;
                 }
                 return;
-            }
-            // Keep the last `ns` samples back until we know how the stream ends.
-            if self.hold.len() > self.ns {
-                let n = self.hold.len() - self.ns;
-                let data = self.hold.pop(n);
-                self.emit(data, out);
             }
             if !self.eof[self.cur] {
                 return;
             }
             // Current stream ended: we need the head of the next one.
             let nxt = self.cur + 1;
-            if self.fifos[nxt].len() < self.ns && !self.eof[nxt] {
+            if self.waiting[nxt].samples < self.ns && !self.eof[nxt] {
                 return;
             }
-            let tail_n = self.hold.len();
-            let tail = self.hold.pop(tail_n);
+            let tail_n = self.held;
+            let mut tail = vec![Vec::with_capacity(tail_n); self.channels];
+            for f in self.hold.drain(..) {
+                if let Ok(f) = into_f32(Frame::Audio(f)) {
+                    for (t, c) in tail.iter_mut().zip(planes(&f)) {
+                        t.extend_from_slice(c);
+                    }
+                }
+            }
+            self.held = 0;
             let ns = self.ns as f64;
             if self.overlap {
-                let k = tail_n.min(self.fifos[nxt].len()).min(self.ns);
+                let k = tail_n.min(self.waiting[nxt].samples).min(self.ns);
                 // Anything of the tail that cannot overlap goes out unfaded first.
                 let pre = tail_n - k;
                 if pre > 0 {
                     self.emit(tail.iter().map(|c| c[..pre].to_vec()).collect(), out);
                 }
-                let head = self.fifos[nxt].pop(k);
+                let head = self.waiting[nxt].take(k, self.channels);
                 let kf = k.max(1) as f64;
-                let g_out: Vec<f32> = (0..k).map(|i| fade_gain(self.c1, (k - 1 - i) as f64 / kf) as f32).collect();
-                let g_in: Vec<f32> = (0..k).map(|i| fade_gain(self.c2, i as f64 / kf) as f32).collect();
-                let mixed: Vec<Vec<f32>> = (0..self.channels)
-                    .map(|c| (0..k).map(|i| tail[c][pre + i] * g_out[i] + head[c][i] * g_in[i]).collect())
-                    .collect();
-                self.emit(mixed, out);
+                // mixed into the tail, a stretch of gains at a time: a long fade
+                // needs no memory of its own
+                const RUN: usize = 1024;
+                let (mut g_out, mut g_in) = ([0f32; RUN], [0f32; RUN]);
+                for from in (0..k).step_by(RUN) {
+                    let m = RUN.min(k - from);
+                    for (j, (o, i)) in g_out[..m].iter_mut().zip(&mut g_in[..m]).enumerate() {
+                        *o = fade_gain(self.c1, (k - 1 - (from + j)) as f64 / kf) as f32;
+                        *i = fade_gain(self.c2, (from + j) as f64 / kf) as f32;
+                    }
+                    for (t, h) in tail.iter_mut().zip(&head) {
+                        let (t, h) = (&mut t[pre + from..pre + from + m], &h[from..from + m]);
+                        for (((t, h), o), i) in t.iter_mut().zip(h).zip(&g_out[..m]).zip(&g_in[..m]) {
+                            *t = *t * o + h * i;
+                        }
+                    }
+                }
+                for t in &mut tail {
+                    t.drain(..pre);
+                }
+                self.emit(tail, out);
             } else {
                 let k = tail_n.min(self.ns);
                 let pre = tail_n - k;
@@ -430,8 +496,8 @@ impl ACrossFade {
                     })
                     .collect();
                 self.emit(faded, out);
-                let k2 = self.fifos[nxt].len().min(self.ns);
-                let head = self.fifos[nxt].pop(k2);
+                let k2 = self.waiting[nxt].samples.min(self.ns);
+                let head = self.waiting[nxt].take(k2, self.channels);
                 let k2f = k2.max(1) as f64;
                 let faded: Vec<Vec<f32>> = head
                     .iter()
@@ -453,6 +519,10 @@ impl Filter for ACrossFade {
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
     }
+    fn takes_any_sample_format(&self) -> bool {
+        // an input that waits for its turn is kept in the format it has
+        true
+    }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let first = audio_inputs(inputs, self.n_inputs, "acrossfade")?;
         if inputs.iter().any(|i| i.sample_rate != first.sample_rate || i.channels != first.channels) {
@@ -465,21 +535,22 @@ impl Filter for ACrossFade {
                 self.ns = ((d * self.rate as f64).round() as usize).max(1);
             }
         }
-        self.fifos = (0..self.n_inputs).map(|_| Fifo::new(self.channels)).collect();
+        self.waiting = (0..self.n_inputs).map(|_| Waiting::default()).collect();
         self.eof = vec![false; self.n_inputs];
-        self.hold = Fifo::new(self.channels);
         Ok(vec![first])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let a = into_f32(frame)?;
-        if pad >= self.fifos.len() || a.channels() != self.channels {
+        let a = frame.into_audio()?;
+        if pad >= self.waiting.len() || a.channels() != self.channels {
             return Err(Error::invalid("acrossfade: unexpected frame"));
         }
         if pad == 0 && self.first_pts.is_none() {
             self.first_pts = Some(pts_in_samples(&a).unwrap_or(0));
         }
         if pad >= self.cur {
-            self.fifos[pad].push(planes(&a));
+            // as it came: an input whose turn has not come is only kept
+            self.waiting[pad].samples += a.samples();
+            self.waiting[pad].frames.push_back(a);
         }
         self.pump(out);
         Ok(())

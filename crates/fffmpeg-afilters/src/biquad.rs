@@ -94,6 +94,35 @@ impl Biquad {
         self.s1 = s1;
         self.s2 = s2;
     }
+
+    /// [`Biquad::process`] for `N` sections side by side, each on its own block (all of
+    /// one length). A section is a chain of operations in which every sample waits for
+    /// the one before; several chains in flight use the time one of them leaves idle.
+    /// Each section computes what it computes alone.
+    pub fn process_together<const N: usize>(sections: [&mut Biquad; N], blocks: [&mut [f32]; N], mix: f64) {
+        let len = blocks[0].len();
+        assert!(blocks.iter().all(|b| b.len() == len));
+        let c: [Coeffs; N] = std::array::from_fn(|j| sections[j].c);
+        let mut s1: [f64; N] = std::array::from_fn(|j| sections[j].s1);
+        let mut s2: [f64; N] = std::array::from_fn(|j| sections[j].s2);
+        let x: [*mut f32; N] = blocks.map(|b| b.as_mut_ptr());
+        let dry = 1.0 - mix;
+        for k in 0..len {
+            for j in 0..N {
+                // SAFETY: `k < len`, the length of every block; the blocks are apart.
+                let v = unsafe { &mut *x[j].add(k) };
+                let i = *v as f64;
+                let y = c[j].b0 * i + s1[j];
+                s1[j] = c[j].b1 * i - c[j].a1 * y + s2[j];
+                s2[j] = c[j].b2 * i - c[j].a2 * y;
+                *v = if mix == 1.0 { y as f32 } else { (i * dry + y * mix) as f32 };
+            }
+        }
+        for (j, st) in sections.into_iter().enumerate() {
+            st.s1 = if s1[j].abs() < 1e-200 { 0.0 } else { s1[j] };
+            st.s2 = if s2[j].abs() < 1e-200 { 0.0 } else { s2[j] };
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -305,9 +334,31 @@ impl Dsp for BiquadFilter {
             return;
         }
         let mix = self.mix;
-        for ((x, st), en) in ch.iter_mut().zip(self.state.iter_mut()).zip(&self.enabled) {
-            if *en {
-                st.process(x, mix);
+        // up to four channels side by side (see `Biquad::process_together`)
+        let mut todo =
+            ch.iter_mut().zip(self.state.iter_mut()).zip(&self.enabled).filter(|(_, en)| **en).map(|(p, _)| p);
+        loop {
+            let group: Vec<(&mut Vec<f32>, &mut Biquad)> = todo.by_ref().take(4).collect();
+            let mut group = group.into_iter();
+            match group.len() {
+                0 => break,
+                4 => {
+                    let [a, b, c, d] = std::array::from_fn(|_| group.next().unwrap());
+                    Biquad::process_together(
+                        [a.1, b.1, c.1, d.1],
+                        [&mut a.0[..], &mut b.0[..], &mut c.0[..], &mut d.0[..]],
+                        mix,
+                    );
+                }
+                n => {
+                    if n >= 2 {
+                        let [a, b] = std::array::from_fn(|_| group.next().unwrap());
+                        Biquad::process_together([a.1, b.1], [&mut a.0[..], &mut b.0[..]], mix);
+                    }
+                    for (x, st) in group {
+                        st.process(x, mix);
+                    }
+                }
             }
         }
     }
@@ -424,6 +475,38 @@ pub fn register(reg: &mut Registry) {
 mod tests {
     use super::*;
     use crate::testutil::*;
+
+    /// Sections side by side compute what each computes alone, to the bit.
+    #[test]
+    fn together_is_alone() {
+        for mix in [1.0, 0.3] {
+            let cs = [
+                Coeffs::new(1.1, -1.7, 0.8, -1.6, 0.7, 1.0),
+                Coeffs::new(0.2, 0.4, 0.2, -0.5, 0.3, 1.0),
+                Coeffs::new(0.9, -0.9, 0.0, -0.8, 0.0, 1.0),
+                Coeffs::new(1.0, 0.1, -0.2, 0.3, -0.4, 1.0),
+            ];
+            let x: Vec<Vec<f32>> = (0..4).map(|c| noise(c as u64 + 1, 1003, 0.7)).collect();
+            let mut alone = x.clone();
+            let mut st: Vec<Biquad> = cs.iter().map(|c| Biquad::new(*c)).collect();
+            for (s, b) in st.iter_mut().zip(alone.iter_mut()) {
+                s.process(&mut b[..500], mix);
+                s.process(&mut b[500..], mix);
+            }
+            let mut together = x.clone();
+            let mut st2: Vec<Biquad> = cs.iter().map(|c| Biquad::new(*c)).collect();
+            for range in [0..500, 500..1003] {
+                let [s0, s1, s2, s3] = &mut st2[..] else { panic!() };
+                let [b0, b1, b2, b3] = &mut together[..] else { panic!() };
+                Biquad::process_together([s0, s1], [&mut b0[range.clone()], &mut b1[range.clone()]], mix);
+                Biquad::process_together([s2, s3], [&mut b2[range.clone()], &mut b3[range.clone()]], mix);
+            }
+            assert_eq!(alone, together, "mix={mix}");
+            for (a, b) in st.iter().zip(&st2) {
+                assert_eq!((a.s1.to_bits(), a.s2.to_bits()), (b.s1.to_bits(), b.s2.to_bits()));
+            }
+        }
+    }
 
     fn design(kind: Kind, f: f64, w: f64, g: f64) -> Design {
         Design {
