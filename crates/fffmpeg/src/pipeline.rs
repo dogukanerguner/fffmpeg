@@ -2664,7 +2664,10 @@ impl MuxState {
             }
             let mut p = self.queues[i].pop_front().unwrap();
             let Some(fi) = self.final_idx[i] else { continue };
-            if self.shortest_end.map_or(false, |e| t >= e) || self.size_hit {
+            // -shortest: nothing that ends after the shortest stream does
+            let p_end =
+                p.pts_or_dts().map(|v| rescale(v + p.duration.max(0), p.time_base, Rational::MICROS)).unwrap_or(t);
+            if self.shortest_end.map_or(false, |e| p_end > e) || self.size_hit {
                 continue;
             }
             // shift so that timestamps do not start below zero
@@ -2759,6 +2762,9 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
         empty: false,
         ends: vec![None; n],
     };
+    // end (pts + duration, microseconds) of what each stream delivered: with B-frames the
+    // last packets in decoding order are not the last pictures
+    let mut stream_end: Vec<Option<i64>> = vec![None; n];
     for msg in rx.iter() {
         match msg {
             MuxMsg::Ready(i, s) => {
@@ -2769,6 +2775,10 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
             MuxMsg::Packet(p) => {
                 let i = p.stream_index;
                 if i < n {
+                    if let Some(t) = p.pts_or_dts() {
+                        let end = rescale(t + p.duration.max(0), p.time_base, Rational::MICROS);
+                        stream_end[i] = Some(stream_end[i].map_or(end, |e: i64| e.max(end)));
+                    }
                     m.queues[i].push_back(p);
                 }
             }
@@ -2779,7 +2789,8 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
                     let end_of = |p: &Packet| {
                         p.pts_or_dts().map(|t| rescale(t + p.duration.max(0), p.time_base, Rational::MICROS))
                     };
-                    let end = m.queues[i].iter().rev().take(8).filter_map(end_of).max().or(m.ends[i]).or_else(|| {
+                    let queued = m.queues[i].iter().rev().take(8).filter_map(end_of).max();
+                    let end = stream_end[i].or(queued).or(m.ends[i]).or_else(|| {
                         m.last_dts[i]
                             .and_then(|d| m.streams[i].as_ref().map(|s| rescale(d, s.time_base, Rational::MICROS)))
                     });
