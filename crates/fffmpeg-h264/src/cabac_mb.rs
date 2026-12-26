@@ -569,6 +569,29 @@ impl Ctx {
             let mut k = n;
             let mut gt1 = 0usize;
             // Up to and including the first level above 1.
+            #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
+            if BMI && !qmul.is_null() {
+                // The same two loops with the runs of levels of 1 written out for
+                // the registers of x86-64; the levels above 1 are decoded here.
+                let first = st.as_mut_ptr().add(abs);
+                let (hit, at) = cabac.level_ones_bmi(first.add(1), first.add(4), k, index, scan, out, qmul);
+                k = at;
+                if hit {
+                    let level = above_one!(0usize);
+                    gt1 = 1;
+                    put!(k, level);
+                }
+                while k > 0 {
+                    let (hit, at) = cabac.level_ones_bmi(first, first, k, index, scan, out, qmul);
+                    k = at;
+                    if hit {
+                        let level = above_one!(gt1);
+                        gt1 += 1;
+                        put!(k, level);
+                    }
+                }
+                return Ok(n);
+            }
             let mut idx = 1usize;
             let mut cur = *st.get_unchecked(abs + 1);
             while k > 0 {

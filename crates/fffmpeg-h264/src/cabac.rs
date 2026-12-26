@@ -363,6 +363,212 @@ impl Cabac {
         end as usize - index as usize
     }
 
+    /// A run of coefficient levels that are 1, last coefficient first: for
+    /// `k = count - 1, count - 2, ...` decodes the first bin of the level of
+    /// coefficient `k` and, while it is 0, the sign, and stores the dequantised
+    /// coefficient at `out[scan[index[k] >> 1]]`. Stops in front of the sign of the
+    /// first level above 1. Returns whether there was one and the `k` reached (the
+    /// coefficient above 1, or 0 when all are done).
+    ///
+    /// `ctx` is the context of the first bin; after every level of 1 it moves on by
+    /// one, up to `ctx_max` (pass `ctx` itself for a context that stays). The states
+    /// are kept in memory as the Rust loop leaves them. `qmul` holds the factors by
+    /// position; `(factor + 32) >> 6` is stored (negated factor for a negative
+    /// level).
+    ///
+    /// This is the level loop of `cabac_residual` for its common case, with the
+    /// variables in registers of its own choosing, as [`Cabac::sig_map_bmi`].
+    ///
+    /// # Safety
+    /// The CPU must have BMI2 and LZCNT. `count` must not be zero; `index` must hold
+    /// `count` bytes whose halves are valid indices into `scan`, whose entries are
+    /// valid indices into `out` and `qmul`; `ctx..=ctx_max` must be valid states.
+    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn level_ones_bmi(
+        &mut self,
+        ctx: *mut State,
+        ctx_max: *mut State,
+        count: usize,
+        index: *const u8,
+        scan: *const u8,
+        out: *mut i16,
+        qmul: *const i32,
+    ) -> (bool, usize) {
+        let (mut v, mut r, mut avail, mut pos) = (self.value, self.range, self.avail, self.pos);
+        let mut k = count;
+        let hit: u64;
+        // 32 more bits below the ones still there, then on to `$to`.
+        macro_rules! refill {
+            ($to:literal) => {
+                concat!(
+                    "mov rax, qword ptr [rsp + 16]\n",
+                    "mov rdi, qword ptr [rsp + 24]\n",
+                    "cmp rdi, rax\n",
+                    "cmova rdi, rax\n",
+                    "add rax, 4\n",
+                    "mov qword ptr [rsp + 16], rax\n",
+                    "mov rax, qword ptr [rsp + 32]\n",
+                    "mov edi, dword ptr [rax + rdi]\n",
+                    "bswap edi\n",
+                    "mov ecx, 23\n",
+                    "sub ecx, ebp\n",
+                    "shlx rdi, rdi, rcx\n",
+                    "or r8, rdi\n",
+                    "add ebp, 32\n",
+                    "jmp ",
+                    $to
+                )
+            };
+        }
+        // Registers inside the loop:
+        //   r8 value, r9 range, ebp avail, r10 state of the first-bin context,
+        //   r11 that context, r12 the last context, r13 `k`, r14 `index`, rbx `scan`,
+        //   r15 the successor table; rax, rcx, rdx, rsi, rdi scratch.
+        // Stack: [rsp] qmul, +8 out, +16 pos, +24 max_pos, +32 ptr, then the saved
+        //   rbp and rbx.
+        //
+        // The decision and the sign are decoded one after the other and the stream is
+        // refilled once after both: the sign takes one bit, and at least 16 are valid
+        // after a decision. The engine is then in the state the Rust loop reaches by
+        // refilling after each of the two.
+        //
+        // SAFETY: the code reads and writes what the Rust loop does: the states
+        // `ctx..=ctx_max`, the successor table, `index`, `scan`, `qmul`, `out` and
+        // the stream (refills are the ones of `refill`, clamped to `max_pos`). It
+        // pushes 56 bytes and pops them again (the block is not `nostack`), restores
+        // rbx and rbp, and changes no other register than the ones named.
+        unsafe {
+            std::arch::asm!(
+                "push rbx",
+                "push rbp",
+                "push rax",
+                "push rcx",
+                "push rdx",
+                "push rsi",
+                "push rdi",
+                "mov rbx, r15",
+                "lea r15, [rip + {next}]",
+                "mov ebp, r10d",
+                "mov r10, qword ptr [r11]",
+                ".p2align 4",
+                "2:",
+                "dec r13",
+                // rangeTabLPS for the quarter of the range, at the scale of the range.
+                "rorx rcx, r9, 58",
+                "and ecx, 0x18",
+                "shlx rax, r10, rcx",
+                "and rax, qword ptr [rip + {mask}]",
+                // The shift after an LPS.
+                "lzcnt rdx, rax",
+                // MPS: the new range needs one shift when it is below 256.
+                "xor esi, esi",
+                "mov rdi, r9",
+                "sub rdi, rax",
+                "lea r9, [rdi + rdi]",
+                "cmovs r9, rdi",
+                "setns sil",
+                // LPS when the value is not below the MPS range.
+                "mov rcx, r8",
+                "shlx rax, rax, rdx",
+                "sub rcx, rdi",
+                // The state number, for its successors.
+                "movzx edi, r10b",
+                "cmovae r8, rcx",
+                "cmovae r9, rax",
+                "cmovae esi, edx",
+                "mov r10, qword ptr [r15 + rdi*8]",
+                "cmovae r10, qword ptr [r15 + rdi*8 + 1024]",
+                "mov ecx, 0",
+                "setae cl",
+                "shlx r8, r8, rsi",
+                "sub ebp, esi",
+                // bin = valMPS ^ LPS; 1: a level above 1.
+                "xor ecx, edi",
+                "test cl, 1",
+                "jnz 6f",
+                // The context of the next coefficient: one on, up to the last one.
+                // Its state is loaded only when the context changes: a state that
+                // stays is used from the register (a load would have to wait for the
+                // store before it).
+                "mov qword ptr [r11], r10",
+                "lea rax, [r11 + 8]",
+                "cmp rax, r12",
+                "cmova rax, r12",
+                "cmp rax, r11",
+                "cmovne r10, qword ptr [rax]",
+                "mov r11, rax",
+                // The sign: a bypass bin. edx = -1 for a positive level.
+                "mov rax, r9",
+                "shr rax, 1",
+                "mov rcx, r8",
+                "sub rcx, rax",
+                "cmovae r8, rcx",
+                "sbb edx, edx",
+                "add r8, r8",
+                "dec ebp",
+                // The coefficient: the factor of its position, negated for a 1 sign.
+                "movzx eax, byte ptr [r14 + r13]",
+                "shr eax, 1",
+                "movzx eax, byte ptr [rbx + rax]",
+                "mov rcx, qword ptr [rsp]",
+                "mov ecx, dword ptr [rcx + rax*4]",
+                "not edx",
+                "xor ecx, edx",
+                "sub ecx, edx",
+                "add ecx, 32",
+                "sar ecx, 6",
+                "mov rdx, qword ptr [rsp + 8]",
+                "mov word ptr [rdx + rax*2], cx",
+                "cmp ebp, 24",
+                "jl 8f",
+                "3:",
+                "test r13, r13",
+                "jnz 2b",
+                "xor eax, eax",
+                "jmp 7f",
+                "8:",
+                refill!("3b"),
+                "4:",
+                refill!("5f"),
+                // A level above 1: refill as after any decision and leave.
+                "6:",
+                "cmp ebp, 24",
+                "jl 4b",
+                "5:",
+                "mov eax, 1",
+                "7:",
+                "mov qword ptr [r11], r10",
+                "mov r10d, ebp",
+                "mov rdx, qword ptr [rsp + 16]",
+                "add rsp, 40",
+                "pop rbp",
+                "pop rbx",
+                next = sym NEXT,
+                mask = sym RLPS_MASK_MEM,
+                inout("rax") self.ptr => hit,
+                inout("rcx") self.max_pos => _,
+                inout("rdx") pos,
+                inout("rsi") out => _,
+                inout("rdi") qmul => _,
+                inout("r8") v,
+                inout("r9") r,
+                inout("r10") avail,
+                inout("r11") ctx => _,
+                in("r12") ctx_max,
+                inout("r13") k,
+                in("r14") index,
+                inout("r15") scan => _,
+            );
+        }
+        self.value = v;
+        self.range = r;
+        self.avail = avail;
+        self.pos = pos;
+        (hit != 0, k)
+    }
+
     /// The arithmetic part of a decision: updates range, value and `state` and returns
     /// whether the LPS was decoded (0 / 1) and the number of bits consumed.
     #[cfg(any(h264_cabac_portable, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
