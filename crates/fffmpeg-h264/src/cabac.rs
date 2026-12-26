@@ -182,6 +182,184 @@ impl Cabac {
         ((e >> 48) as u32 & 1) ^ lps
     }
 
+    /// The significance map of a residual block whose contexts are numbered by
+    /// position: `significant_coeff_flag` of position `p` uses `sig_st[p]` and
+    /// `last_significant_coeff_flag` uses `last_st[p]`. Writes the positions of the
+    /// non-zero coefficients to `index` in coding order and returns how many there
+    /// are. `last_pos` is the last position of the block (it has no flags of its own).
+    ///
+    /// This is the loop of `cabac_residual` with every variable in a register of
+    /// its own choosing: the compiler, with the state of the caller to keep as well,
+    /// moves several of them through the stack for every bin.
+    ///
+    /// # Safety
+    /// The CPU must have BMI2. `sig_st` and `last_st` must be valid for `last_pos + 1`
+    /// and `last_pos` states, `index` for `last_pos + 1` bytes, and `last_pos` must
+    /// not be zero.
+    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
+    #[inline(always)]
+    pub unsafe fn sig_map_bmi(
+        &mut self,
+        sig_st: *mut State,
+        last_st: *mut State,
+        last_pos: usize,
+        index: *mut u8,
+    ) -> usize {
+        let (mut v, mut r, mut avail, mut pos) = (self.value, self.range, self.avail, self.pos);
+        let end: *mut u8;
+        // Registers inside the loop:
+        //   r8 value, r9 range, ebp avail, r10 state of the bin being decoded,
+        //   r11 / r12 the states of the two bins that can follow it (significance of
+        //   the next position, last flag of this one), r13 position, r14 where the
+        //   next position is written, r15 0 for a significance bin or the distance
+        //   from `sig_st` to `last_st` for a last flag, rbx `sig_st`;
+        //   rax, rcx, rdx, rsi, rdi scratch.
+        // Stack: [rsp] last_pos, +8 distance, +16 last_st, +24 pos, +32 max_pos,
+        //   +40 ptr, then the saved rbp and rbx.
+        //
+        // SAFETY: the code reads the states and stream bytes the Rust loop reads
+        // (refills are the ones of `refill`, clamped to `max_pos`), writes states
+        // `sig_st[..last_pos]`, `last_st[..last_pos]` and at most `last_pos + 1` index
+        // bytes. It pushes 64 bytes and pops them again (the block is not `nostack`),
+        // restores rbx and rbp, and changes no other register than the ones named.
+        unsafe {
+            std::arch::asm!(
+                "push rbx",
+                "push rbp",
+                "push rax",
+                "push rcx",
+                "push rdx",
+                "push rsi",
+                "push rdi",
+                "push r11",
+                "mov rbx, r12",
+                "mov ebp, r10d",
+                "xor r13d, r13d",
+                "xor r15d, r15d",
+                "mov r10, qword ptr [rbx]",
+                ".p2align 4",
+                "2:",
+                // The states of both possible next bins, before this one is known.
+                "mov rdi, qword ptr [rsp + 16]",
+                "mov r11, qword ptr [rbx + r13*8 + 8]",
+                "mov r12, qword ptr [rdi + r13*8]",
+                // rangeTabLPS for the quarter of the range, at the scale of the range.
+                "rorx rcx, r9, 58",
+                "and ecx, 0x18",
+                "shrx rax, r10, rcx",
+                "movzx eax, al",
+                "shl rax, 55",
+                // The shift after an LPS: the 4-bit field of that quarter.
+                "shr ecx, 1",
+                "or ecx, 0x20",
+                "shrx rdx, r10, rcx",
+                "and edx, 7",
+                "mov rcx, r8",
+                "sub rcx, r9",
+                // MPS: the new range needs one shift when it is below 256.
+                "xor esi, esi",
+                "mov rdi, r9",
+                "sub rdi, rax",
+                "lea r9, [rdi + rdi]",
+                "cmovs r9, rdi",
+                "setns sil",
+                // 16 times the state number: the offset of its successors.
+                "mov rdi, r10",
+                "shr rdi, 44",
+                "and edi, 0x7f0",
+                // LPS when value - (range - rangeTabLPS) does not go below zero.
+                "add rcx, rax",
+                "shlx rax, rax, rdx",
+                "cmovc r8, rcx",
+                "cmovc r9, rax",
+                "cmovc esi, edx",
+                "lea rax, [rip + {next}]",
+                "mov rcx, qword ptr [rax + rdi]",
+                "cmovc rcx, qword ptr [rax + rdi + 8]",
+                // `edx` was at most 7: the flag is the whole register.
+                "setc dl",
+                "shlx r8, r8, rsi",
+                // bin = valMPS ^ LPS
+                "shr edi, 4",
+                "xor edx, edi",
+                "and edx, 1",
+                // Store the new state of the context just used.
+                "lea rax, [rbx + r15]",
+                "mov qword ptr [rax + r13*8], rcx",
+                "sub ebp, esi",
+                "cmp ebp, 24",
+                "jl 8f",
+                "3:",
+                // ecx = 1 for a significance bin that is 1.
+                "cmp r15, 1",
+                "sbb ecx, ecx",
+                "and ecx, edx",
+                // A last flag that is 1 ends the map.
+                "cmp edx, ecx",
+                "jne 7f",
+                "mov byte ptr [r14], r13b",
+                "add r14, rcx",
+                // After a 1 significance bin: the last flag of this position.
+                // Otherwise: the significance bin of the next position.
+                "test ecx, ecx",
+                "mov r15d, 0",
+                "cmovnz r15, qword ptr [rsp + 8]",
+                "mov r10, r11",
+                "cmovnz r10, r12",
+                "xor ecx, 1",
+                "add r13, rcx",
+                "cmp r13, qword ptr [rsp]",
+                "jne 2b",
+                // The last position is significant without a flag.
+                "mov byte ptr [r14], r13b",
+                "inc r14",
+                "jmp 7f",
+                // Refill: 32 more bits below the ones still there.
+                "8:",
+                "mov rax, qword ptr [rsp + 24]",
+                "mov rdi, qword ptr [rsp + 32]",
+                "cmp rdi, rax",
+                "cmova rdi, rax",
+                "add rax, 4",
+                "mov qword ptr [rsp + 24], rax",
+                "mov rax, qword ptr [rsp + 40]",
+                "mov edi, dword ptr [rax + rdi]",
+                "bswap edi",
+                "mov ecx, 23",
+                "sub ecx, ebp",
+                "shlx rdi, rdi, rcx",
+                "or r8, rdi",
+                "add ebp, 32",
+                "jmp 3b",
+                "7:",
+                "mov r10d, ebp",
+                "mov rdx, qword ptr [rsp + 24]",
+                "add rsp, 48",
+                "pop rbp",
+                "pop rbx",
+                next = sym NEXT,
+                inout("rax") self.ptr => _,
+                inout("rcx") self.max_pos => _,
+                inout("rdx") pos,
+                inout("rsi") last_st => _,
+                inout("rdi") (last_st as usize).wrapping_sub(sig_st as usize) => _,
+                inout("r8") v,
+                inout("r9") r,
+                inout("r10") avail,
+                inout("r11") last_pos => _,
+                inout("r12") sig_st => _,
+                out("r13") _,
+                inout("r14") index => end,
+                out("r15") _,
+            );
+        }
+        self.value = v;
+        self.range = r;
+        self.avail = avail;
+        self.pos = pos;
+        end as usize - index as usize
+    }
+
     /// The arithmetic part of a decision: updates range, value and `state` (to
     /// `next[0]` after an MPS, `next[1]` after an LPS) and returns whether the LPS
     /// was decoded (0 / 1) and the number of bits consumed.
