@@ -329,11 +329,8 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
                     return Err(fatal(format!("Missing argument for option '{name}'")));
                 };
                 i += 1;
-                // (ffprobe's AVOptions, and the input options FFFmpeg adds, e.g. `-hls_variant`)
-                if !matches!(base, "c" | "codec")
-                    && !AV_OPTIONS.lines().any(|l| l == base)
-                    && !crate::cli::known_option(base)
-                {
+                // (ffprobe's AVOptions, and the one input option FFFmpeg adds)
+                if !matches!(base, "c" | "codec" | "hls_variant") && !AV_OPTIONS.lines().any(|l| l == base) {
                     return Err(fatal(format!("Failed to set value '{v}' for option '{name}': Option not found")));
                 }
                 c.av.set(base, v);

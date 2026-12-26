@@ -180,7 +180,7 @@ fn normalize(name: &str, spec: &str) -> (String, String) {
 /// Every option name the ffmpeg command line knows (generic options and the private
 /// options of its codecs, formats and protocols, as listed by `ffmpeg -h full` of
 /// ffmpeg 8.1), plus FFFmpeg's own. Anything else is "Unrecognized option", as in ffmpeg.
-pub(crate) fn known_option(name: &str) -> bool {
+fn known_option(name: &str) -> bool {
     static NAMES: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
     NAMES
         .get_or_init(|| include_str!("ffmpeg_options.txt").lines().map(str::trim).filter(|l| !l.is_empty()).collect())

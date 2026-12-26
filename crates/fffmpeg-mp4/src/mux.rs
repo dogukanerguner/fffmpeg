@@ -344,8 +344,13 @@ impl Mp4Muxer {
                 }
             }
         }
-        if isml {
-            return Err(Error::unsupported("Smooth Streaming (ismv / isml) output is not supported"));
+        if isml && mode != Mode::Ismv {
+            return Err(Error::unsupported("movflags value 'isml' is not supported outside ismv output"));
+        }
+        if mode == Mode::Ismv {
+            // Smooth Streaming files are always fragmented, one track per fragment.
+            flags.empty_moov = true;
+            flags.separate_moof = true;
         }
         if let Some(d) = opts.get_parsed::<i64>("frag_duration")? {
             flags.frag_duration = d.max(0);
@@ -923,6 +928,7 @@ impl Mp4Muxer {
             let mut patches: Vec<(usize, u64)> = Vec::new();
             let seq = self.sequence;
             let f = self.flags;
+            let ismv = self.mode == Mode::Ismv;
             let mut data_off = 0u64;
             let mut chapter_data: Vec<u8> = Vec::new();
             let chapter_id = self.tracks.iter().map(|t| t.track_id).max().unwrap_or(0) + 1;
@@ -980,7 +986,10 @@ impl Mp4Muxer {
                             w.u32(def_size);
                             w.u32(def_flags);
                         });
-                        w.full(b"tfdt", 1, 0, |w| w.u64(tfdt));
+                        // (Smooth Streaming carries the time in its own box, below.)
+                        if !ismv {
+                            w.full(b"tfdt", 1, 0, |w| w.u64(tfdt));
+                        }
                         let mut rf = 0x1u32;
                         if any_dur {
                             rf |= 0x100;
@@ -1021,6 +1030,18 @@ impl Mp4Muxer {
                                 }
                             }
                         });
+                        if ismv {
+                            // PIFF TfxdBox: absolute time and duration of the fragment.
+                            w.bx(b"uuid", |w| {
+                                w.bytes(&[
+                                    0x6d, 0x1d, 0x9b, 0x05, 0x42, 0xd5, 0x44, 0xe6, 0x80, 0xe2, 0x14, 0x1d, 0xaf, 0xf7,
+                                    0x57, 0xb2,
+                                ]);
+                                w.u32(0x0100_0000);
+                                w.u64(tfdt);
+                                w.u64(durations.iter().map(|d| *d as u64).sum());
+                            });
+                        }
                     });
                     data_off += t.buf.len() as u64;
                 }
@@ -2771,6 +2792,8 @@ impl Muxer for Mp4Muxer {
                 || (p.codec_id == CodecId::MovText && p.extradata.len() < 30);
             let tb = st.time_base.reduced();
             let timescale: u32 = match p.media_type {
+                // Smooth Streaming counts in 100 ns units.
+                _ if self.mode == Mode::Ismv => 10_000_000,
                 MediaType::Audio => {
                     if p.codec_id == CodecId::Opus {
                         48000

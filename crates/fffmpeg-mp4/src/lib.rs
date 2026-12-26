@@ -88,7 +88,8 @@ pub fn register(reg: &mut Registry) {
     reg.add_format(flavour("f4v", "F4V Adobe Flash Video", &["f4v"], mux::create_f4v));
     reg.add_format(flavour("ismv", "ISMV/ISMA (Smooth Streaming)", &["ismv", "isma"], mux::create_ismv));
     reg.add_format(FormatDesc {
-        aliases: &["mov", "m4a", "m4v", "3gp", "3g2", "ipod", "ismv", "mj2", "psp", "f4v"],
+        // (`-f m4v` is ffmpeg's raw MPEG-4 video format, not this one)
+        aliases: &["mov", "m4a", "3gp", "3g2", "ipod", "ismv", "mj2", "psp", "f4v"],
         extensions: &["mp4", "m4a", "m4v", "mov", "3gp", "3g2", "m4b", "f4v", "qt", "ismv", "isma", "mj2"],
         probe: Some(demux::probe),
         demuxer: Some(demux::open),
