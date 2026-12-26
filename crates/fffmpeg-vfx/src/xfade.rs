@@ -293,18 +293,40 @@ pub fn render<T: Sample>(tr: Transition, s: &Pair<'_, T>, dst: &mut [Vec<T>], pr
     match tr {
         Custom => {
             if let Some(e) = custom {
+                // a0..a3 / b0..b3: a plane of the first / second input at (x, y), bilinear
+                // between samples, coordinates held inside the picture.
+                let pix = |second: bool, plane: usize, fx: f64, fy: f64| -> f64 {
+                    if plane >= nb || !fx.is_finite() || !fy.is_finite() {
+                        return 0.0;
+                    }
+                    let at = |x: usize, y: usize| -> f64 {
+                        (if second { s.b(plane, x, y) } else { s.a(plane, x, y) }).f() as f64
+                    };
+                    let x0 = (fx.floor().max(0.0) as usize).min(w.saturating_sub(2));
+                    let y0 = (fy.floor().max(0.0) as usize).min(h.saturating_sub(2));
+                    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+                    let (tx, ty) = ((fx - x0 as f64).clamp(0.0, 1.0), (fy - y0 as f64).clamp(0.0, 1.0));
+                    (1.0 - ty) * ((1.0 - tx) * at(x0, y0) + tx * at(x1, y0))
+                        + ty * ((1.0 - tx) * at(x0, y1) + tx * at(x1, y1))
+                };
                 fill(dst, w, |p, x, y| {
-                    let v = e.eval(&[
-                        x as f64,
-                        y as f64,
-                        w as f64,
-                        h as f64,
-                        s.a(p, x, y).f() as f64,
-                        s.b(p, x, y).f() as f64,
-                        p as f64,
-                        pr as f64,
-                    ]);
-                    T::from_f(v as f32)
+                    let mut st = fffmpeg_core::expr::ExprState::new();
+                    let v = e.eval_full(
+                        &[
+                            x as f64,
+                            y as f64,
+                            w as f64,
+                            h as f64,
+                            s.a(p, x, y).f() as f64,
+                            s.b(p, x, y).f() as f64,
+                            p as f64,
+                            pr as f64,
+                        ],
+                        &mut st,
+                        &mut |f, args| pix(f >= 4, f % 4, args[0], args[1]),
+                    );
+                    // The double is truncated directly (not rounded to float first).
+                    T::from_f(v.trunc() as f32)
                 });
             } else {
                 fill(dst, w, |p, x, y| s.b(p, x, y));
@@ -718,6 +740,10 @@ pub struct XFade {
     format: PixelFormat,
 }
 
+/// Pixel access functions of `expr`, in the order the evaluator reports them.
+const CUSTOM_FUNCS: &[(&str, usize)] =
+    &[("a0", 2), ("a1", 2), ("a2", 2), ("a3", 2), ("b0", 2), ("b1", 2), ("b2", 2), ("b3", 2)];
+
 pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
     check_known("xfade", o, &["transition", "duration", "offset", "expr"])?;
     let transition = parse_transition(opt(o, &["transition"]).unwrap_or("fade"))?;
@@ -728,9 +754,9 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
     }
     let expr = match (transition, opt(o, &["expr"])) {
         (Transition::Custom, None) => return Err(Error::arg("xfade: the custom transition needs 'expr'")),
-        (Transition::Custom, Some(e)) => Some(Expr::parse(e, CUSTOM_VARS).map_err(|e| {
-            Error::arg(format!("xfade: expr: {e} (the pixel access functions a0..b3 are not supported)"))
-        })?),
+        (Transition::Custom, Some(e)) => {
+            Some(Expr::parse_with(e, CUSTOM_VARS, CUSTOM_FUNCS).map_err(|e| Error::arg(format!("xfade: expr: {e}")))?)
+        }
         _ => None,
     };
     Ok(Box::new(XFade {
@@ -1101,8 +1127,10 @@ mod tests {
         Some((bad, worst))
     }
 
-    /// Transitions whose output is identical to ffmpeg's.
-    const EXACT: &[&str] = &["fade", "wipeleft", "wiperight", "wipeup", "wipedown"];
+    /// Transitions whose first frame reads one sample past a row in the reference: that
+    /// one frame cannot be reproduced; every other frame, and every other transition,
+    /// is identical to ffmpeg's.
+    const FIRST_FRAME_DIFFERS: &[&str] = &["slideleft", "slideup", "revealleft", "revealup"];
 
     #[test]
     fn survey_against_ffmpeg() {
@@ -1125,17 +1153,45 @@ mod tests {
     }
 
     #[test]
-    fn exact_transitions_match_ffmpeg() {
-        for name in EXACT {
-            for fmt in [PixelFormat::Gbrp, PixelFormat::Yuv444p] {
-                match against_oracle(name, fmt, 48, 36) {
+    fn transitions_match_ffmpeg() {
+        for (name, _) in TRANSITIONS.iter().skip(1) {
+            for (fmt, w, h) in [(PixelFormat::Gbrp, 48, 36), (PixelFormat::Yuv444p, 37, 50)] {
+                match against_oracle(name, fmt, w, h) {
                     None => {
                         eprintln!("skipping: ffmpeg not found");
                         return;
                     }
-                    Some((bad, worst)) => assert_eq!((bad, worst), (0, 0), "{name} {fmt} differs from ffmpeg"),
+                    Some((bad, worst)) => {
+                        if FIRST_FRAME_DIFFERS.contains(name) {
+                            assert!(bad <= 1, "{name} {fmt}: {bad} frames differ from ffmpeg (max {worst})");
+                        } else {
+                            assert_eq!((bad, worst), (0, 0), "{name} {fmt} differs from ffmpeg");
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_expressions_match_ffmpeg() {
+        for expr in [
+            "if(gt(X/W,P),A,B)",
+            "A*P+B*(1-P)",
+            "if(eq(PLANE,0),b0(W-1-X,Y),if(eq(PLANE,1),b1(W-1-X,Y),b2(W-1-X,Y)))*(1-P)+A*P",
+            "if(lt(Y,H*P),a0(X,H-1-Y),B)",
+        ] {
+            let fmt = PixelFormat::Yuv444p;
+            let a = clip_at(fmt, 48, 36, 14, 0);
+            let b = clip_at(fmt, 48, 36, 16, 40);
+            let args = format!("transition=custom:expr='{expr}':duration=0.4:offset=0.08");
+            let Some(theirs) = oracle(&args, &a, &b) else { return };
+            let mine = ours(&args, &a, &b);
+            assert_eq!(mine.len(), theirs.len());
+            for (i, (m, t)) in mine.iter().zip(theirs.iter()).enumerate() {
+                assert_eq!(max_diff(m, t), 0, "custom '{expr}': frame {i} differs from ffmpeg");
+            }
+        }
+        assert!(make(&fffmpeg_core::registry::parse_filter_args("transition=custom:expr=zz(1)", &[])).is_err());
     }
 }
