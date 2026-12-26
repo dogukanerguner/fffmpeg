@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, rtmp-r1]
+    branches: [main]
   pull_request:
 
 env:
