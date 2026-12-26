@@ -828,18 +828,15 @@ pub fn parse_dec3(d: &[u8]) -> Option<(u32, u16, u32)> {
 
 /// Macintosh language codes 0..=94 as the names ffmpeg reports for them ("" = none).
 const MAC_LANGS: [&str; 95] = [
-    "eng", "fra", "ger", "ita", "dut", "sve", "spa", "dan", "por", "nor", "heb", "jpn", "ara",
-    "fin", "gre", "ice", "mlt", "tur", "hr", "chi", "urd", "hin", "tha", "kor", "lit", "pol", "hun",
-    "est", "lav", "smi", "fo", "per", "rus", "chi", "", "iri", "alb", "ron", "ces", "slk", "slv",
-    "yid", "sr", "mac", "bul", "ukr", "bel", "uzb", "kaz", "aze", "aze", "arm", "geo", "mol", "kir",
-    "tgk", "tuk", "mon", "", "pus", "kur", "kas", "snd", "tib", "nep", "san", "mar", "ben", "asm",
-    "guj", "pa", "ori", "mal", "kan", "tam", "tel", "sin", "bur", "khm", "lao", "vie", "ind", "tgl",
-    "may", "may", "amh", "tir", "orm", "som", "swa", "kin", "run", "nya", "mlg", "epo",
+    "eng", "fra", "ger", "ita", "dut", "sve", "spa", "dan", "por", "nor", "heb", "jpn", "ara", "fin", "gre", "ice",
+    "mlt", "tur", "hr", "chi", "urd", "hin", "tha", "kor", "lit", "pol", "hun", "est", "lav", "smi", "fo", "per",
+    "rus", "chi", "", "iri", "alb", "ron", "ces", "slk", "slv", "yid", "sr", "mac", "bul", "ukr", "bel", "uzb", "kaz",
+    "aze", "aze", "arm", "geo", "mol", "kir", "tgk", "tuk", "mon", "", "pus", "kur", "kas", "snd", "tib", "nep", "san",
+    "mar", "ben", "asm", "guj", "pa", "ori", "mal", "kan", "tam", "tel", "sin", "bur", "khm", "lao", "vie", "ind",
+    "tgl", "may", "may", "amh", "tir", "orm", "som", "swa", "kin", "run", "nya", "mlg", "epo",
 ];
 /// Macintosh language codes from 128 on.
-const MAC_LANGS_HIGH: [&str; 11] = [
-    "wel", "baq", "cat", "lat", "que", "grn", "aym", "tat", "uig", "dzo", "jav",
-];
+const MAC_LANGS_HIGH: [&str; 11] = ["wel", "baq", "cat", "lat", "que", "grn", "aym", "tat", "uig", "dzo", "jav"];
 
 /// Decode an mdhd language field (ISO 639-2/T packed, or a Macintosh language code).
 pub fn language_from_code(code: u16) -> String {

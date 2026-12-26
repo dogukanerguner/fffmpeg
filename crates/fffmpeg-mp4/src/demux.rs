@@ -48,6 +48,8 @@ struct Track {
     data_size: u64,
     total_duration: u64,
     nb_samples: u64,
+    /// Samples the movie header itself describes (ffprobe's frame count).
+    moov_samples: u64,
     header_duration: u64,
     bitrate_known: bool,
 }
@@ -433,17 +435,20 @@ impl Mp4Demuxer {
             self.metadata.set(k, v);
         }
 
-        // Chapter tracks referenced through tref/chap are not exposed as streams.
+        // A text track referenced through tref/chap holds the chapter titles. Like ffprobe,
+        // show it as a data stream (and read the chapters from it).
         let chapter_ids: Vec<u32> = traks.iter().flat_map(|t| t.chap_refs.iter().copied()).collect();
-        for trak in traks {
-            let Some(entry) = trak.stsd.as_ref() else { continue };
+        for mut trak in traks {
+            let Some(entry) = trak.stsd.as_mut() else { continue };
             if chapter_ids.contains(&trak.track_id) && entry.params.media_type != MediaType::Video {
+                entry.params.codec_id = CodecId::BinData;
+                entry.params.media_type = MediaType::Data;
+                entry.params.extradata.clear();
                 if self.chapter_track.is_none() {
                     let ts = trak.timescale.max(1);
                     let (samples, _, _) = build_index(&trak, 0, false)?;
                     self.chapter_track = Some((samples, ts));
                 }
-                continue;
             }
             self.add_track(trak)?;
         }
@@ -476,6 +481,7 @@ impl Mp4Demuxer {
                 data_size: 0,
                 total_duration: 0,
                 nb_samples: 1,
+                moov_samples: 1,
                 header_duration: 0,
                 bitrate_known: true,
             });
@@ -576,7 +582,7 @@ impl Mp4Demuxer {
         let mut st = Stream::new(index, params, Rational::new(1, timescale as i64));
         st.id = trak.track_id as u64;
         st.disposition.default = trak.enabled;
-        if !trak.language.is_empty() && trak.language != "und" {
+        if !trak.language.is_empty() {
             st.metadata.set("language", trak.language.clone());
         }
         if let Some(t) = mac_time(trak.creation_time) {
@@ -624,6 +630,7 @@ impl Mp4Demuxer {
             data_size,
             total_duration,
             nb_samples: nb,
+            moov_samples: nb,
             header_duration,
             bitrate_known: entry.bitrate_known,
         });
@@ -645,8 +652,10 @@ impl Mp4Demuxer {
             if dur > 0 {
                 st.duration = Some(dur.min(i64::MAX as u64) as i64);
             }
-            if t.nb_samples > 0 {
-                st.nb_frames = Some(t.nb_samples);
+            // A fragmented file only declares what its movie header holds.
+            let declared = if self.fragmented { t.moov_samples } else { t.nb_samples };
+            if declared > 0 {
+                st.nb_frames = Some(declared);
             }
             if let Some(min_pts) = t.samples.iter().take(32).map(|s| t.pts(s)).min() {
                 st.start_time = Some(if t.is_audio { min_pts.max(0) } else { min_pts });
@@ -697,9 +706,11 @@ impl Mp4Demuxer {
 
     fn read_chapter_track(&mut self) {
         let Some((samples, ts)) = self.chapter_track.take() else { return };
-        if !self.input.is_seekable() || !self.chapters.is_empty() {
+        if !self.input.is_seekable() {
             return;
         }
+        // The track knows where chapters end; `chpl` only where they start.
+        let mut list: Vec<Chapter> = Vec::new();
         let back = self.input.tell();
         let tb = Rational::new(1, ts as i64);
         for s in samples.iter().take(4096) {
@@ -719,11 +730,14 @@ impl Mp4Demuxer {
                 String::from_utf8_lossy(raw).into_owned()
             };
             let start = s.dts.saturating_add(s.cto as i64);
-            self.chapters.push(Chapter {
+            list.push(Chapter {
                 start_us: rescale(start, tb, Rational::MICROS),
                 end_us: rescale(start.saturating_add(s.duration as i64), tb, Rational::MICROS),
                 title,
             });
+        }
+        if !list.is_empty() {
+            self.chapters = list;
         }
         let _ = self.input.seek(back);
     }
@@ -1117,7 +1131,7 @@ impl Demuxer for Mp4Demuxer {
 // ---------------------------------------------------------------------------------
 
 fn parse_trak(trak: &[u8], is_qt: bool) -> Trak {
-    let mut t = Trak { timescale: 1, language: "und".into(), enabled: true, ..Default::default() };
+    let mut t = Trak { timescale: 1, enabled: true, ..Default::default() };
     t.matrix = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
     for (tag, body, _) in boxes(trak) {
         match &tag {
@@ -1221,7 +1235,14 @@ fn parse_mdia(mdia: &[u8], t: &mut Trak, is_qt: bool) {
                     let d = r.u32().unwrap_or(0);
                     t.duration = if d == u32::MAX { 0 } else { d as u64 };
                 }
-                t.language = codec::language_from_code(r.u16().unwrap_or(0x55c4));
+                // QuickTime's "unspecified" (0x7fff) is no language at all; the packed
+                // ISO `und` is one, and ffprobe shows it.
+                let code = r.u16().unwrap_or(0x7fff);
+                t.language = match codec::language_from_code(code) {
+                    // A Macintosh code without a name, or "unspecified".
+                    l if l == "und" && code != 0x55c4 => String::new(),
+                    l => l,
+                };
             }
             b"minf" => {
                 if let Some(stbl) = find(body, b"stbl") {
@@ -1578,8 +1599,15 @@ fn parse_sample_entry(handler: &[u8; 4], fourcc: [u8; 4], body: &[u8], is_qt: bo
             let mut params = CodecParameters::new(codec);
             params.media_type = media;
             params.codec_tag = fourcc_le(fourcc);
-            if codec == CodecId::MovText && &fourcc == b"tx3g" && body.len() > 8 {
+            let mut bitrate_known = false;
+            if codec == CodecId::MovText && body.len() > 8 {
                 params.extradata = body[8..].to_vec();
+                // A bit rate box may close the description.
+                let n = body.len();
+                if n >= 28 && &body[n - 16..n - 12] == b"btrt" {
+                    params.bit_rate = u32::from_be_bytes([body[n - 4], body[n - 3], body[n - 2], body[n - 1]]) as u64;
+                    bitrate_known = params.bit_rate > 0;
+                }
             }
             if codec == CodecId::DvdSubtitle && body.len() > 8 {
                 if let Some(esds) = find(&body[8..], b"esds") {
@@ -1592,7 +1620,7 @@ fn parse_sample_entry(handler: &[u8; 4], fourcc: [u8; 4], body: &[u8], is_qt: bo
                 params,
                 samples_per_frame: 0,
                 bytes_per_frame: 0,
-                bitrate_known: false,
+                bitrate_known,
                 is_wvtt: codec == CodecId::WebVtt,
                 vendor: None,
                 compressor: String::new(),
@@ -2019,7 +2047,14 @@ fn timecode_text(frame: u32, fps: u32, drop: bool) -> String {
         }
     }
     let (ff, secs) = (n % fps, n / fps);
-    format!("{:02}:{:02}:{:02}{}{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60, if drop { ';' } else { ':' }, ff)
+    format!(
+        "{:02}:{:02}:{:02}{}{:02}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60,
+        if drop { ';' } else { ':' },
+        ff
+    )
 }
 
 fn mac_time(t: u64) -> Option<String> {

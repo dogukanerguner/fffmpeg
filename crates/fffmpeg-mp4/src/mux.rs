@@ -128,11 +128,11 @@ fn parse_movflags(value: &str) -> Result<Vec<&'static str>> {
     };
     while !rest.is_empty() {
         let (sign, body) = match rest.as_bytes()[0] {
-            b'+' | b'|' | b',' => (true, &rest[1..]),
+            b'+' => (true, &rest[1..]),
             b'-' => (false, &rest[1..]),
             _ => (true, rest),
         };
-        let end = body.find(['+', '-', '|', ',']).unwrap_or(body.len());
+        let end = body.find(['+', '-']).unwrap_or(body.len());
         let name = body[..end].trim();
         rest = &body[end..];
         if name.is_empty() {
@@ -224,6 +224,10 @@ struct ChapterTrack {
     /// (file offset, size, start, duration) in milliseconds.
     samples: Vec<(u64, u32, i64, i64)>,
     bytes: u64,
+    /// Fragmented output with an empty movie header: the samples wait for the first fragment.
+    pending: Vec<u8>,
+    /// Offset of the `moof` that carries the samples.
+    moof: Option<u64>,
 }
 
 /// A QuickTime time code track (`-timecode`).
@@ -261,6 +265,8 @@ pub struct Mp4Muxer {
     /// first packet start at 0.
     zero_shift: Option<(i64, u32)>,
     creation_time: u64,
+    /// Fragmented output: payload of the fragment the movie header describes.
+    first_buf: Vec<u8>,
     /// `global_sidx`: (track index, earliest presentation time, duration, size) per fragment.
     sidx_refs: Vec<(usize, u64, u32, u32)>,
     first_moof: u64,
@@ -410,6 +416,7 @@ impl Mp4Muxer {
             sequence: 0,
             zero_shift: None,
             creation_time: 0,
+            first_buf: Vec::new(),
             sidx_refs: Vec::new(),
             first_moof: 0,
         })
@@ -465,7 +472,11 @@ impl Mp4Muxer {
                 } else if f.default_base_moof {
                     *b"iso5"
                 } else if f.negative_cts {
-                    *b"iso4"
+                    if frag {
+                        *b"iso6"
+                    } else {
+                        *b"iso4"
+                    }
                 } else {
                     *b"isom"
                 }
@@ -483,16 +494,11 @@ impl Mp4Muxer {
                         compat.push(*b"iso6");
                     }
                 } else {
+                    compat.push(major);
                     if f.negative_cts {
-                        compat.push(*b"iso4");
                         compat.push(*b"isom");
-                        if self.brand.is_some() {
-                            compat[0] = major;
-                        }
-                    } else {
-                        compat.push(major);
                     }
-                    if frag {
+                    if frag && &major != b"iso6" {
                         compat.push(*b"iso6");
                     }
                     compat.push(*b"iso2");
@@ -506,7 +512,11 @@ impl Mp4Muxer {
                 }
             }
             _ => {
-                compat.extend([major, *b"isom", *b"iso2"]);
+                compat.push(major);
+                if frag {
+                    compat.push(*b"iso6");
+                }
+                compat.extend([*b"isom", *b"iso2"]);
                 if h264 {
                     compat.push(*b"avc1");
                 }
@@ -530,16 +540,26 @@ impl Mp4Muxer {
     fn check_codec(&self, p: &CodecParameters, index: usize) -> Result<()> {
         use CodecId::*;
         let mov = self.mov();
-        let ok = match p.codec_id {
-            H264 | Hevc | Av1 | Vp9 | Mpeg4 | Mjpeg | Png | Mpeg2Video | Mpeg1Video => true,
-            Vp8 | ProRes => mov,
-            Aac | Mp3 | Mp2 | Alac | Flac | Opus | Ac3 | Eac3 => true,
-            AmrNb | AmrWb => mov || matches!(self.mode, Mode::ThreeGp | Mode::ThreeG2),
-            PcmS16le | PcmS16be | PcmS24le | PcmS24be | PcmS32le | PcmS32be | PcmF32le | PcmF32be | PcmF64le
-            | PcmF64be => true,
-            PcmU8 | PcmS8 | PcmAlaw | PcmMulaw => mov,
-            MovText | WebVtt | Subrip | Text => true,
-            _ => false,
+        let ok = match self.mode {
+            // The narrow tables of the device flavours.
+            Mode::Ipod => matches!(p.codec_id, H264 | Hevc | Mpeg4 | Aac | Alac | Ac3 | Eac3 | MovText | Subrip | Text),
+            Mode::ThreeGp | Mode::ThreeG2 => {
+                matches!(p.codec_id, H264 | Mpeg4 | Aac | AmrNb | AmrWb | MovText | Subrip | Text)
+            }
+            Mode::F4v => matches!(p.codec_id, H264 | Aac | Mp3),
+            _ => match p.codec_id {
+                H264 | Hevc | Av1 | Vp9 | Mpeg4 | Mjpeg | Png | Mpeg2Video | Mpeg1Video => true,
+                Vp8 | ProRes => mov,
+                Aac | Mp3 | Mp2 | Alac | Flac | Opus | Ac3 | Eac3 => true,
+                AmrNb | AmrWb => mov,
+                PcmS16le | PcmS16be | PcmS24le | PcmS24be | PcmS32le | PcmS32be | PcmF32le | PcmF32be | PcmF64le
+                | PcmF64be => true,
+                PcmU8 | PcmS8 | PcmAlaw | PcmMulaw => mov,
+                MovText | WebVtt | Subrip | Text => true,
+                // A QuickTime text track (ffmpeg's chapter tracks read back as data streams).
+                BinData => p.codec_tag == fffmpeg_core::fourcc(b"text"),
+                _ => false,
+            },
         };
         if ok {
             Ok(())
@@ -747,7 +767,16 @@ impl Mp4Muxer {
         if data.len() > u32::MAX as usize {
             return Err(Error::invalid("packet too large for mp4"));
         }
-        let pos = if frag { self.tracks[ti].buf.len() as u64 } else { self.out.tell() };
+        // Until the movie header of a fragmented file is out, its first fragment collects
+        // in one buffer, in arrival order: it becomes the `mdat` the header describes.
+        let shared = frag && !self.moov_written && !self.flags.empty_moov && !self.flags.delay_moov;
+        let pos = if shared {
+            self.first_buf.len() as u64
+        } else if frag {
+            self.tracks[ti].buf.len() as u64
+        } else {
+            self.out.tell()
+        };
         let t = &mut self.tracks[ti];
         let mut dts = dts;
         if t.start_dts.is_none() {
@@ -776,7 +805,10 @@ impl Mp4Muxer {
         t.end_pts = t.end_pts.max(dts.saturating_add(cto as i64).saturating_add(duration));
         t.data_size += len as u64;
         t.nb_samples += 1;
-        if frag {
+        if shared {
+            self.first_buf.extend_from_slice(&data[..len]);
+            Ok(())
+        } else if frag {
             t.buf.extend_from_slice(&data[..len]);
             Ok(())
         } else {
@@ -825,19 +857,14 @@ impl Mp4Muxer {
             return Ok(());
         }
         // The first fragment lives in the movie header, as ordinary sample tables.
-        let mut off = 0u64;
-        for t in self.tracks.iter_mut().filter(|t| !t.dropped) {
-            for s in &mut t.samples {
-                s.pos += off;
-            }
-            off += t.buf.len() as u64;
-        }
+        let data = std::mem::take(&mut self.first_buf);
+        let off = data.len() as u64;
         let probe = self.build_moov(0, false, true)?;
         let big = off + 8 > u32::MAX as u64;
         let base = ftyp.len() as u64 + probe.len() as u64 + if big { 16 } else { 8 };
-        let moov = self.build_moov(base, base + off > u32::MAX as u64, true)?;
-        if moov.len() != probe.len() {
-            return Err(Error::invalid("mp4: first fragment is too large for the movie header"));
+        let moov = self.build_moov(base, false, true)?;
+        if base + off > u32::MAX as u64 {
+            return Err(Error::invalid("mp4: the first fragment is too large for the movie header"));
         }
         self.out.write(&moov)?;
         if big {
@@ -848,9 +875,8 @@ impl Mp4Muxer {
             self.out.put_u32be(off as u32 + 8)?;
             self.out.put_tag(b"mdat")?;
         }
-        for t in self.tracks.iter_mut().filter(|t| !t.dropped) {
-            self.out.write(&t.buf)?;
-            t.buf.clear();
+        self.out.write(&data)?;
+        for t in self.tracks.iter_mut() {
             t.samples.clear();
         }
         self.moov_written = true;
@@ -883,6 +909,8 @@ impl Mp4Muxer {
             let seq = self.sequence;
             let f = self.flags;
             let mut data_off = 0u64;
+            let mut chapter_data: Vec<u8> = Vec::new();
+            let chapter_id = self.tracks.iter().map(|t| t.track_id).max().unwrap_or(0) + 1;
             // (track, earliest presentation time, duration) of this fragment.
             let mut refs: Vec<(usize, u64, u32)> = Vec::new();
             w.bx(b"moof", |w| {
@@ -897,7 +925,13 @@ impl Mp4Muxer {
                     let first = t.samples[0];
                     let def_dur = durations[0];
                     let def_size = first.size;
-                    let def_flags = if n > 1 { sflags(&t.samples[1]) } else { sflags(&first) };
+                    // The default is what the second sample has; a lone sample leaves it
+                    // to the kind of track.
+                    let def_flags = match t.samples.get(1) {
+                        Some(s) => sflags(s),
+                        None if audio_like => 0x0200_0000,
+                        None => 0x0101_0000,
+                    };
                     let any_dur = durations.iter().any(|d| *d != def_dur);
                     let any_size = t.samples.iter().any(|s| s.size != def_size);
                     let any_flags = t.samples.iter().skip(1).any(|s| sflags(s) != def_flags);
@@ -906,7 +940,8 @@ impl Mp4Muxer {
                     let neg_cto = f.negative_cts || t.samples.iter().any(|s| s.cto < 0);
                     let tfdt = (first.dts - start).max(0) as u64;
                     let ept = (first.dts + first.cto as i64 - start).max(0) as u64;
-                    t.tfra.push((ept, moof_pos));
+                    // The random access table speaks in stored presentation times.
+                    t.tfra.push(((first.dts + first.cto as i64).max(0) as u64, moof_pos));
                     refs.push((ti, ept, durations.iter().fold(0u32, |a, d| a.saturating_add(*d))));
                     w.bx(b"traf", |w| {
                         let mut tf = 0x38u32;
@@ -948,7 +983,10 @@ impl Mp4Muxer {
                         }
                         w.full(b"trun", neg_cto as u8, rf, |w| {
                             w.u32(n as u32);
-                            patches.push((w.len(), data_off));
+                            // Without a base in tfhd, only the first run counts from the
+                            // moof; the others follow the previous run's data.
+                            let chained = !f.default_base_moof && f.omit_tfhd_offset && !patches.is_empty();
+                            patches.push((w.len(), if chained { u64::MAX } else { data_off }));
                             w.u32(0);
                             if rf & 0x4 != 0 {
                                 w.u32(sflags(&first));
@@ -971,11 +1009,53 @@ impl Mp4Muxer {
                     });
                     data_off += t.buf.len() as u64;
                 }
+                // The chapter text track rides in the first fragment.
+                if let Some(c) = self.chapter_track.as_mut().filter(|c| !c.pending.is_empty() && c.moof.is_none()) {
+                    c.moof = Some(moof_pos);
+                    let (dur0, size0) =
+                        c.samples.first().map_or((0, 0), |s| (s.3.clamp(0, u32::MAX as i64) as u32, s.1));
+                    let any_dur = c.samples.iter().any(|s| s.3 as u32 != dur0);
+                    let any_size = c.samples.iter().any(|s| s.1 != size0);
+                    w.bx(b"traf", |w| {
+                        let tf = if f.default_base_moof { 0x20038u32 } else { 0x39 };
+                        w.full(b"tfhd", 0, tf, |w| {
+                            w.u32(chapter_id);
+                            if tf & 1 != 0 {
+                                w.u64(moof_pos);
+                            }
+                            w.u32(dur0);
+                            w.u32(size0);
+                            w.u32(0x0200_0000);
+                        });
+                        w.full(b"tfdt", 1, 0, |w| w.u64(0));
+                        let rf = 1 | if any_dur { 0x100 } else { 0 } | if any_size { 0x200 } else { 0 };
+                        w.full(b"trun", 0, rf, |w| {
+                            w.u32(c.samples.len() as u32);
+                            patches.push((w.len(), data_off));
+                            w.u32(0);
+                            for s in &c.samples {
+                                if any_dur {
+                                    w.u32(s.3.clamp(0, u32::MAX as i64) as u32);
+                                }
+                                if any_size {
+                                    w.u32(s.1);
+                                }
+                            }
+                        });
+                    });
+                    data_off += c.pending.len() as u64;
+                    chapter_data = std::mem::take(&mut c.pending);
+                    // Keep "written" distinguishable from "nothing to write".
+                    c.pending = Vec::new();
+                }
             });
             let moof_size = w.len() as u64;
             let big = data_off + 8 > u32::MAX as u64;
             let hdr = if big { 16 } else { 8 };
             for (pos, off) in patches {
+                if off == u64::MAX {
+                    continue;
+                }
                 let v = moof_size + hdr + off;
                 if v > i32::MAX as u64 {
                     return Err(Error::invalid("mp4 fragment larger than 2 GiB; use a smaller frag_duration"));
@@ -1012,6 +1092,7 @@ impl Mp4Muxer {
                 t.buf.clear();
                 t.samples.clear();
             }
+            self.out.write(&chapter_data)?;
         }
         self.out.flush()
     }
@@ -1031,7 +1112,12 @@ impl Mp4Muxer {
         let delay = (start_pts as i128 * mts).div_euclid(ts) as i64;
         let mut seg = up(t.pts_duration());
         let tk = if start_pts < 0 { t.end_pts.max(t.end_dts) } else { t.pts_duration() };
-        let track_duration = up(tk.saturating_add(start_pts.max(0)));
+        let track_duration = if self.flags.fragmented && !self.flags.delay_moov {
+            // No edit list: the track lasts as long as its samples decode.
+            up(t.end_dts - start)
+        } else {
+            up(tk.saturating_add(start_pts.max(0)))
+        };
         let (empty, media_time) = if delay > 0 {
             (delay as u64, t.start_cts)
         } else {
@@ -1057,16 +1143,17 @@ impl Mp4Muxer {
             }
         }
         let mts = self.movie_timescale;
-        let chapter_duration = self.chapter_track.as_ref().map_or(0, |c| {
-            c.samples.iter().map(|s| s.2 + s.3).max().unwrap_or(0).max(0) as u64 * mts as u64 / 1000
-        });
+        let chapter_duration = self
+            .chapter_track
+            .as_ref()
+            .map_or(0, |c| c.samples.iter().map(|s| s.2 + s.3).max().unwrap_or(0).max(0) as u64 * mts as u64 / 1000);
         let movie_duration = if tables {
             tracks.iter().map(|(_, t)| self.edit_info(t).3).max().unwrap_or(0).max(chapter_duration)
         } else {
             0
         };
         let mut next_id = self.tracks.iter().map(|t| t.track_id).max().unwrap_or(0) + 1;
-        let chapter_id = self.chapter_track.as_ref().filter(|_| tables).map(|_| {
+        let chapter_id = self.chapter_track.as_ref().map(|_| {
             next_id += 1;
             next_id - 1
         });
@@ -1080,8 +1167,7 @@ impl Mp4Muxer {
             .enumerate()
             .map(|(i, (_, t))| {
                 let ty = t.params.media_type;
-                let any_default =
-                    tracks.iter().any(|(_, o)| o.params.media_type == ty && o.stream.disposition.default);
+                let any_default = tracks.iter().any(|(_, o)| o.params.media_type == ty && o.stream.disposition.default);
                 if any_default {
                     t.stream.disposition.default
                 } else {
@@ -1112,14 +1198,15 @@ impl Mp4Muxer {
                     w.u32(m);
                 }
                 w.zeros(24);
-                w.u32(next_id);
+                // ffmpeg counts only tracks that have samples in the header.
+                w.u32(if tables { next_id } else { 2 });
             });
             for ((ti, t), en) in tracks.iter().zip(&enabled) {
                 let tmcd = self.timecode_track.as_ref().filter(|c| c.video == *ti).and(timecode_id);
                 self.write_trak(w, t, *en, offset_delta, co64, tables, chapter_id, tmcd)?;
             }
             if let (Some(id), Some(c)) = (chapter_id, &self.chapter_track) {
-                self.write_chapter_trak(w, c, id, offset_delta, co64);
+                self.write_chapter_trak(w, c, id, offset_delta, co64, tables);
             }
             if let (Some(id), Some(c)) = (timecode_id, &self.timecode_track) {
                 self.write_timecode_trak(w, c, id, offset_delta, co64);
@@ -1135,6 +1222,13 @@ impl Mp4Muxer {
                             w.u32(0);
                         });
                     }
+                    if let Some(id) = chapter_id {
+                        w.full(b"trex", 0, 0, |w| {
+                            w.u32(id);
+                            w.u32(1);
+                            w.zeros(12);
+                        });
+                    }
                 });
             }
             self.write_udta(w);
@@ -1145,7 +1239,17 @@ impl Mp4Muxer {
 
     /// tkhd: `duration` in movie units.
     #[allow(clippy::too_many_arguments)]
-    fn write_tkhd(&self, w: &mut W, flags: u32, id: u32, duration: u64, alt: u16, volume: u16, m: [i32; 9], wh: (u32, u32)) {
+    fn write_tkhd(
+        &self,
+        w: &mut W,
+        flags: u32,
+        id: u32,
+        duration: u64,
+        alt: u16,
+        volume: u16,
+        m: [i32; 9],
+        wh: (u32, u32),
+    ) {
         let v1 = duration > u32::MAX as u64;
         let ct = self.creation_time;
         w.full(b"tkhd", v1 as u8, flags, |w| {
@@ -1223,8 +1327,11 @@ impl Mp4Muxer {
         let lang = lang.unwrap_or("und");
         if self.mov() {
             codec::language_to_mac_code(lang).unwrap_or(0x7fff)
-        } else {
+        } else if lang.len() == 3 && lang.bytes().all(|c| c.is_ascii_lowercase()) {
             codec::language_to_code(lang)
+        } else {
+            // Not a packable ISO 639-2 code: "unspecified".
+            0x7fff
         }
     }
 
@@ -1257,7 +1364,8 @@ impl Mp4Muxer {
         let start = t.start();
         // ffmpeg's media duration runs to the presentation end of the last packet.
         let media_duration = if tables {
-            let extra = if t.start_pts() <= 0 && t.has_cto && t.min_cto != i32::MAX { t.min_cto.max(0) as i64 } else { 0 };
+            let extra =
+                if t.start_pts() <= 0 && t.has_cto && t.min_cto != i32::MAX { t.min_cto.max(0) as i64 } else { 0 };
             ((t.end_dts - start).max(0) + extra) as u64
         } else {
             0
@@ -1279,6 +1387,8 @@ impl Mp4Muxer {
         } else {
             (0, 0)
         };
+        // QuickTime's own text media: subtitles in .mov, and copied chapter tracks.
+        let qt_text = p.codec_id == CodecId::BinData || (p.media_type == MediaType::Subtitle && self.mov());
         w.bx(b"trak", |w| -> Result<()> {
             let one = 0x10000i32;
             let (wf, hf) = ((disp_w as i32) << 16, (disp_h as i32) << 16);
@@ -1323,7 +1433,7 @@ impl Mp4Muxer {
                 let (handler, default_name): (&[u8; 4], &str) = match p.media_type {
                     MediaType::Video => (b"vide", "VideoHandler"),
                     MediaType::Audio => (b"soun", "SoundHandler"),
-                    _ if p.codec_id == CodecId::WebVtt => (b"text", "SubtitleHandler"),
+                    _ if p.codec_id == CodecId::WebVtt || qt_text => (b"text", "SubtitleHandler"),
                     _ => (b"sbtl", "SubtitleHandler"),
                 };
                 let name = t.stream.metadata.get_ci("handler_name").unwrap_or(default_name);
@@ -1333,6 +1443,7 @@ impl Mp4Muxer {
                         MediaType::Video => w.full(b"vmhd", 0, 1, |w| w.zeros(8)),
                         MediaType::Audio => w.full(b"smhd", 0, 0, |w| w.zeros(4)),
                         _ if p.codec_id == CodecId::WebVtt => w.full(b"sthd", 0, 0, |_| {}),
+                        _ if qt_text => write_gmhd_text(w),
                         _ => w.full(b"nmhd", 0, 0, |_| {}),
                     }
                     self.write_dinf(w);
@@ -1515,7 +1626,7 @@ impl Mp4Muxer {
             }
             _ => None,
         };
-        if let Some((distance, skip)) = roll.filter(|_| n > 0 && !self.flags.fragmented) {
+        if let Some((distance, skip)) = roll.filter(|_| n > 0) {
             w.full(b"sgpd", 1, 0, |w| {
                 w.bytes(b"roll");
                 w.u32(2);
@@ -1583,7 +1694,9 @@ impl Mp4Muxer {
             PcmF32le | PcmF32be | PcmF64le | PcmF64be => &[b"fpcm"],
             PcmS16le | PcmS16be | PcmS24le | PcmS24be | PcmS32le | PcmS32be => &[b"ipcm"],
             WebVtt => &[b"wvtt"],
-            MovText | Subrip | Text => &[b"tx3g"],
+            MovText | Subrip | Text if mov => &[b"text", b"tx3g"],
+            MovText | Subrip | Text => &[b"tx3g", b"text"],
+            BinData => &[b"text"],
             _ => &[],
         }
     }
@@ -1708,12 +1821,13 @@ impl Mp4Muxer {
                     Mpeg1Video => esds(w, 0x6A, 4, &[]),
                     _ => {}
                 }
-                // ffmpeg knows the field order of everything but H.264 and MPEG-4 streams here.
-                if !matches!(p.codec_id, H264 | Mpeg4) {
+                // ffmpeg's encoders declare progressive frames for everything but H.264 and MPEG-4.
+                // (An MJPEG stream copied from AVI has none; one ffmpeg encodes does.)
+                if !matches!(p.codec_id, H264 | Mpeg4 | Mjpeg) {
                     w.bx(b"fiel", |w| w.u16(0x0100));
                 }
                 let c = &p.color;
-                if self.flags.write_colr && (c.primaries != 2 || c.transfer != 2 || c.matrix != ColorMatrix::Unspecified) {
+                if self.flags.write_colr {
                     w.bx(b"colr", |w| {
                         w.bytes(if mov { b"nclc" } else { b"nclx" });
                         w.u16(c.primaries as u16);
@@ -1857,7 +1971,8 @@ impl Mp4Muxer {
                 }
                 if mov {
                     // Channel layout: a layout tag for mono / stereo, else a channel bitmap.
-                    let tagged = matches!(p.codec_id, Aac | Alac) || (pcm_bits.is_some() && !matches!(p.codec_id, PcmAlaw | PcmMulaw));
+                    let tagged = matches!(p.codec_id, Aac | Alac)
+                        || (pcm_bits.is_some() && !matches!(p.codec_id, PcmAlaw | PcmMulaw));
                     let mask = if p.channel_mask != 0 { p.channel_mask } else { default_mask(channels) };
                     let (layout, bitmap) = match channels {
                         1 if tagged => ((100 << 16) | 1, 0),
@@ -1908,21 +2023,21 @@ impl Mp4Muxer {
             return Ok(());
         }
         // Subtitles.
-        if p.codec_id == WebVtt {
+        if p.codec_id == BinData {
+            w.bx(b"text", |w| write_chapter_text_entry(w));
+        } else if p.codec_id == WebVtt {
             w.bx(b"wvtt", |w| {
                 w.zeros(6);
                 w.u16(1);
                 w.bx(b"vttC", |w| w.bytes(b"WEBVTT"));
             });
         } else {
-            w.bx(b"tx3g", |w| {
+            w.bx(&tag, |w| {
                 w.zeros(6);
                 w.u16(1);
                 if p.codec_id == MovText && p.extradata.len() >= 30 {
-                    // Keep the source's description, without a bit rate box of its own.
-                    let x = &p.extradata;
-                    let end = strip_trailing_btrt(x);
-                    w.bytes(&x[..end]);
+                    // The source's description as it is (ffmpeg keeps even its bit rate box).
+                    w.bytes(&p.extradata);
                 } else {
                     // What ffmpeg's mov_text encoder derives from its default style.
                     w.u32(0); // display flags
@@ -1968,6 +2083,9 @@ impl Mp4Muxer {
     }
 
     fn write_udta(&self, w: &mut W) {
+        if self.mode == Mode::Psp {
+            return;
+        }
         let md = |k: &str| self.metadata.get_ci(k).filter(|v| !v.is_empty());
         let encoder = self.encoder_tag();
         let mut body = W::new();
@@ -2168,50 +2286,29 @@ impl Mp4Muxer {
     }
 
     /// The text track ffmpeg writes next to `chpl`: one sample per chapter.
-    fn write_chapter_trak(&self, w: &mut W, c: &ChapterTrack, id: u32, offset_delta: u64, co64: bool) {
+    fn write_chapter_trak(&self, w: &mut W, c: &ChapterTrack, id: u32, offset_delta: u64, co64: bool, tables: bool) {
         let mts = self.movie_timescale as u64;
-        let total = c.samples.iter().map(|s| s.2 + s.3).max().unwrap_or(0).max(0) as u64;
-        let bitrate = if total > 0 { (c.bytes * 8 * 1000 / total).min(u32::MAX as u64) as u32 } else { 0 };
+        let shown = c.samples.iter().map(|s| s.2 + s.3).max().unwrap_or(0).max(0) as u64;
+        let total = if tables { shown } else { 0 };
+        let bitrate = if shown > 0 { (c.bytes * 8 * 1000 / shown).min(u32::MAX as u64) as u32 } else { 0 };
         w.bx(b"trak", |w| {
             let id_m = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
             self.write_tkhd(w, 2, id, total * mts / 1000, 0, 0, id_m, (0, 0));
-            Self::write_edts(w, 0, total * mts / 1000, 0);
+            if !self.flags.fragmented {
+                Self::write_edts(w, 0, total * mts / 1000, 0);
+            }
             w.bx(b"mdia", |w| {
                 self.write_mdhd(w, 1000, total, 0);
                 self.write_hdlr(w, if self.mov() { b"mhlr" } else { &[0; 4] }, b"text", "SubtitleHandler");
                 w.bx(b"minf", |w| {
-                    w.bx(b"gmhd", |w| {
-                        w.full(b"gmin", 0, 0, |w| {
-                            w.u16(0x40);
-                            w.u16(0x8000);
-                            w.u16(0x8000);
-                            w.u16(0x8000);
-                            w.u32(0);
-                        });
-                        w.bx(b"text", |w| {
-                            for m in id_m {
-                                w.i32(m);
-                            }
-                        });
-                    });
+                    write_gmhd_text(w);
                     self.write_dinf(w);
                     w.bx(b"stbl", |w| {
                         w.full(b"stsd", 0, 0, |w| {
                             w.u32(1);
                             w.bx(b"text", |w| {
-                                // The fixed part of ffmpeg's chapter text description.
-                                w.zeros(6);
-                                w.u16(1);
-                                w.u32(1); // display flags
-                                w.zeros(18); // justification, colours, default text box
-                                w.u16(1); // font id
-                                w.zeros(6);
-                                w.bx(b"ftab", |w| {
-                                    w.u16(1);
-                                    w.u16(1);
-                                    w.u8(0);
-                                });
-                                if bitrate > 0 && self.mode == Mode::Mp4 {
+                                write_chapter_text_entry(w);
+                                if bitrate > 0 && tables && self.mode == Mode::Mp4 {
                                     w.bx(b"btrt", |w| {
                                         w.u32(0);
                                         w.u32(bitrate);
@@ -2220,6 +2317,17 @@ impl Mp4Muxer {
                                 }
                             });
                         });
+                        if !tables {
+                            for tag in [b"stts", b"stsc"] {
+                                w.full(tag, 0, 0, |w| w.u32(0));
+                            }
+                            w.full(b"stsz", 0, 0, |w| {
+                                w.u32(0);
+                                w.u32(0);
+                            });
+                            w.full(b"stco", 0, 0, |w| w.u32(0));
+                            return;
+                        }
                         w.full(b"stts", 0, 0, |w| {
                             let pos = w.len();
                             w.u32(0);
@@ -2381,6 +2489,17 @@ impl Mp4Muxer {
                     }
                 });
             }
+            if let Some(moof) = self.chapter_track.as_ref().and_then(|c| c.moof) {
+                let id = self.tracks.iter().map(|t| t.track_id).max().unwrap_or(0) + 1;
+                w.full(b"tfra", 1, 0, |w| {
+                    w.u32(id);
+                    w.u32(0);
+                    w.u32(1);
+                    w.u64(0);
+                    w.u64(moof);
+                    w.bytes(&[1, 1, 1]);
+                });
+            }
             let size = w.len() as u32 + 16;
             w.full(b"mfro", 0, 0, |w| w.u32(size));
         });
@@ -2413,6 +2532,39 @@ impl Mp4Muxer {
     }
 }
 
+/// The generic media header of QuickTime text media.
+fn write_gmhd_text(w: &mut W) {
+    w.bx(b"gmhd", |w| {
+        w.full(b"gmin", 0, 0, |w| {
+            w.u16(0x40);
+            w.u16(0x8000);
+            w.u16(0x8000);
+            w.u16(0x8000);
+            w.u32(0);
+        });
+        w.bx(b"text", |w| {
+            for m in [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000] {
+                w.i32(m);
+            }
+        });
+    });
+}
+
+/// The fixed part of ffmpeg's chapter text description, and its (unnamed) font table.
+fn write_chapter_text_entry(w: &mut W) {
+    w.zeros(6);
+    w.u16(1);
+    w.u32(1); // display flags
+    w.zeros(18); // justification, colours, default text box
+    w.u16(1); // font id
+    w.zeros(6);
+    w.bx(b"ftab", |w| {
+        w.u16(1);
+        w.u16(1);
+        w.u8(0);
+    });
+}
+
 /// A segment index: `refs` are (referenced size, duration) pairs.
 fn write_sidx(w: &mut W, track_id: u32, timescale: u32, ept: u64, first_offset: u64, refs: &[(u32, u32)]) {
     w.full(b"sidx", 1, 0, |w| {
@@ -2425,18 +2577,9 @@ fn write_sidx(w: &mut W, track_id: u32, timescale: u32, ept: u64, first_offset: 
         for (size, dur) in refs.iter().take(0xffff) {
             w.u32(*size & 0x7fff_ffff);
             w.u32(*dur);
-            w.u32(0x9000_0000);
+            w.u32(0x8000_0000);
         }
     });
-}
-
-/// Length of a tx3g description without a trailing `btrt` box.
-fn strip_trailing_btrt(x: &[u8]) -> usize {
-    if x.len() >= 20 && &x[x.len() - 16..x.len() - 12] == b"btrt" && x[x.len() - 20..x.len() - 16] == [0, 0, 0, 20] {
-        x.len() - 20
-    } else {
-        x.len()
-    }
 }
 
 /// ffmpeg's default channel mask for a channel count (WAV order).
@@ -2705,6 +2848,8 @@ impl Muxer for Mp4Muxer {
             self.out.put_tag(b"mdat")?;
             self.write_chapter_samples()?;
             self.write_timecode_sample()?;
+        } else {
+            self.write_chapter_samples()?;
         }
         self.header_written = true;
         Ok(())
@@ -2739,7 +2884,7 @@ impl Muxer for Mp4Muxer {
         let shifting = frag && !self.flags.delay_moov;
         let source_codec = self.tracks[ti].stream.params.codec_id;
         let is_sub = self.tracks[ti].params.media_type == MediaType::Subtitle;
-        let (mut dts, mut pts, duration, key);
+        let (mut dts, mut pts, mut duration, key);
         {
             let neg = self.flags.negative_cts;
             let t = &mut self.tracks[ti];
@@ -2761,6 +2906,18 @@ impl Muxer for Mp4Muxer {
             } else {
                 rescale(packet.duration.max(0), tb, to)
             };
+            // Samples the decoder is to drop from the end of a packet do not play: ffmpeg
+            // stores the shortened duration for AAC and Opus (MP3 keeps whole frames). A
+            // demuxer with a fine time base has shortened the duration already.
+            if packet.discard_padding > 0 && matches!(t.params.codec_id, CodecId::Opus | CodecId::Aac) && duration > 0 {
+                let rate = if t.params.codec_id == CodecId::Opus { 48000 } else { t.params.sample_rate.max(1) as i64 };
+                let cut = mul_div(packet.discard_padding as i64, t.timescale as i64, rate);
+                let nominal = match t.samples.last() {
+                    Some(_) if dts > t.last_dts => duration.max(dts - t.last_dts),
+                    _ => duration,
+                };
+                duration = duration.min((nominal - cut).max(0));
+            }
             key = packet.key || t.params.media_type != MediaType::Video;
             let have_ts = packet.dts.is_some() || packet.pts.is_some();
             if shifting && have_ts {
@@ -2773,10 +2930,11 @@ impl Muxer for Mp4Muxer {
                 let shift = *t.dts_shift.get_or_insert(pts - dts);
                 dts += shift;
             }
-            if shifting && t.start_dts.is_none() && dts > 0 {
+            if shifting && t.start_dts.is_none() && dts > 0 && !is_sub {
                 // No edit list can say that this track starts late: its first sample is
                 // moved to zero and lasts longer instead.
                 t.ts_shift = dts;
+                duration += dts;
                 pts -= dts;
                 dts = 0;
             }
@@ -2790,7 +2948,7 @@ impl Muxer for Mp4Muxer {
             };
             let t = &self.tracks[ti];
             let gap_from = match (t.start_dts, t.sub_end) {
-                (None, _) if dts > 0 && !shifting => Some(0),
+                (None, _) if dts > 0 => Some(0),
                 (Some(_), Some(end)) if dts > end => Some(end),
                 _ => None,
             };
@@ -2808,13 +2966,12 @@ impl Muxer for Mp4Muxer {
 
         if frag {
             let t = &self.tracks[ti];
-            let mut cut = false;
+            // `frag_every_frame`: every packet is a fragment of its own.
+            let mut cut = self.flags.frag_every_frame && self.tracks.iter().any(|t| !t.samples.is_empty());
             if let Some(first) = t.samples.first() {
                 let elapsed = mul_div(dts - first.dts, 1_000_000, t.timescale as i64);
-                let buffered: usize = self.tracks.iter().map(|t| t.buf.len()).sum();
-                if self.flags.frag_every_frame {
-                    cut = true;
-                }
+                let buffered: usize = self.tracks.iter().map(|t| t.buf.len()).sum::<usize>() + self.first_buf.len();
+
                 if self.flags.frag_keyframe && t.params.is_video() && key {
                     cut = true;
                 }
@@ -2829,14 +2986,14 @@ impl Muxer for Mp4Muxer {
                     cut = true;
                 }
             }
-            // The movie header describes every track: wait until each audio / video track
-            // has shown up (bounded, in case one never does).
+            // The movie header describes every track: wait for the ones whose description
+            // comes from their first packet (bounded, in case one never shows up).
             if cut && !self.moov_written {
                 let waiting = self
                     .tracks
                     .iter()
-                    .any(|t| !t.dropped && t.start_dts.is_none() && t.params.media_type != MediaType::Subtitle);
-                let bytes: usize = self.tracks.iter().map(|t| t.buf.len()).sum();
+                    .any(|t| !t.dropped && !t.config_ready && t.params.media_type != MediaType::Subtitle);
+                let bytes: usize = self.tracks.iter().map(|t| t.buf.len()).sum::<usize>() + self.first_buf.len();
                 let longest = self
                     .tracks
                     .iter()
@@ -2896,7 +3053,9 @@ impl Mp4Muxer {
         if self.chapters.is_empty() || !matches!(self.mode, Mode::Mp4 | Mode::Mov | Mode::Ipod) {
             return Ok(());
         }
-        let mut track = ChapterTrack { samples: Vec::new(), bytes: 0 };
+        let frag = self.flags.fragmented;
+        let in_header = frag && !self.flags.empty_moov && !self.flags.delay_moov;
+        let mut track = ChapterTrack { samples: Vec::new(), bytes: 0, pending: Vec::new(), moof: None };
         for c in &self.chapters {
             let title = truncate_utf8(&c.title, 0xffff);
             let mut d = Vec::with_capacity(title.len() + 14);
@@ -2906,9 +3065,22 @@ impl Mp4Muxer {
             d.extend_from_slice(&[0, 0, 0, 12, b'e', b'n', b'c', b'd', 0, 0, 1, 0]);
             let start = c.start_us.max(0) / 1000;
             let end = (c.end_us.max(c.start_us).max(0)) / 1000;
-            track.samples.push((self.out.tell(), d.len() as u32, start, end - start));
+            let pos = if in_header {
+                self.first_buf.len() as u64
+            } else if frag {
+                track.pending.len() as u64
+            } else {
+                self.out.tell()
+            };
+            track.samples.push((pos, d.len() as u32, start, end - start));
             track.bytes += d.len() as u64;
-            self.out.write(&d)?;
+            if in_header {
+                self.first_buf.extend_from_slice(&d);
+            } else if frag {
+                track.pending.extend_from_slice(&d);
+            } else {
+                self.out.write(&d)?;
+            }
         }
         self.chapter_track = Some(track);
         Ok(())
@@ -2935,8 +3107,9 @@ impl Mp4Muxer {
             return Err(Error::arg("timecode: the frame rate of the video stream is not known"));
         }
         let fps = ((rate.num + rate.den / 2) / rate.den).max(1) as u32;
+        // ffmpeg only warns about a time code it cannot parse and writes no track.
         let Some((frames, drop_frame)) = parse_timecode(&text, fps) else {
-            return Err(Error::arg(format!("Unable to parse timecode '{text}', syntax: hh:mm:ss[:;.]ff")));
+            return Ok(());
         };
         let frame_duration = mul_div(t.timescale as i64, rate.den, rate.num).clamp(1, u32::MAX as i64) as u32;
         let pos = self.out.tell();
@@ -3006,7 +3179,10 @@ mod tests {
         assert_eq!(find(s, b"stco").unwrap()[4..8], [0, 0, 0, 1]);
         // AAC: every sample is in a roll group of distance -1
         assert_eq!(find(s, b"sgpd").unwrap(), [1, 0, 0, 0, b'r', b'o', b'l', b'l', 0, 0, 0, 2, 0, 0, 0, 1, 0xff, 0xff]);
-        assert_eq!(find(s, b"sbgp").unwrap(), [0, 0, 0, 0, b'r', b'o', b'l', b'l', 0, 0, 0, 1, 0, 0, 0, 200, 0, 0, 0, 1]);
+        assert_eq!(
+            find(s, b"sbgp").unwrap(),
+            [0, 0, 0, 0, b'r', b'o', b'l', b'l', 0, 0, 0, 1, 0, 0, 0, 200, 0, 0, 0, 1]
+        );
         // The priming packet (pts -1024) is skipped by the edit list: 200 * 1024 samples
         // at 48 kHz are 4266.67 ms; ceil(4266.67) + floor(-21.33) = 4245.
         let elst = find(find(trak(&moov), b"edts").unwrap(), b"elst").unwrap();
@@ -3089,7 +3265,7 @@ mod tests {
         assert_eq!(parse_movflags("+faststart").unwrap(), ["faststart"]);
         assert_eq!(parse_movflags("frag_keyframe+empty_moov").unwrap(), ["frag_keyframe", "empty_moov"]);
         assert_eq!(parse_movflags("frag_keyframe+empty_moov-empty_moov").unwrap(), ["frag_keyframe"]);
-        assert_eq!(parse_movflags("dash|cmaf").unwrap(), ["dash", "cmaf"]);
+        assert!(parse_movflags("dash|cmaf").is_err());
         let e = parse_movflags("bogus").unwrap_err().to_string();
         assert!(e.contains("Unable to parse \"movflags\" option value \"bogus\""), "{e}");
         let with = |flags: &str| {
