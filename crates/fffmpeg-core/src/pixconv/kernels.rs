@@ -59,15 +59,6 @@ pub(crate) enum YuvModel {
     Full,
 }
 
-/// swscale's 16.16 limited-range chroma coefficients (V→R, U→B, U→G, V→G).
-fn sws_coefficients(color: &ColorInfo) -> [i64; 4] {
-    match color.matrix {
-        ColorMatrix::Unspecified | ColorMatrix::Bt601 => [104_597, 132_201, 25_675, 53_279],
-        ColorMatrix::Bt709 => [117_489, 138_438, 13_975, 34_925],
-        ColorMatrix::Bt2020 => [110_013, 140_363, 12_277, 42_626],
-    }
-}
-
 /// Fixed point YUV → RGB coefficients of one [`YuvModel`].
 pub(super) struct Yuv2Rgb {
     pub(super) model: YuvModel,
@@ -90,7 +81,7 @@ pub(super) struct Yuv2Rgb {
 
 impl Yuv2Rgb {
     pub(super) fn new(color: &ColorInfo, model: YuvModel) -> Yuv2Rgb {
-        let [mut crv, mut cbu, mut cgu, mut cgv] = sws_coefficients(color);
+        let [mut crv, mut cbu, mut cgu, mut cgv] = crate::sws::chroma_coefficients(color);
         let full = color.is_full();
         let (yoff, cy16): (i32, i64) = if full { (0, 65536) } else { (16, 65536 * 255 / 219) };
         if full {
@@ -495,80 +486,6 @@ pub(super) fn rgb_to_uv_row_scalar(
 // ---------------------------------------------------------------------------------
 // Plane helpers
 // ---------------------------------------------------------------------------------
-
-/// `dst[i]` = rounded average of `src[2i]`, `src[2i + 1]` over one or two rows
-/// (the last sample of an odd-width row averages what exists).
-pub(super) fn halve_row(rows: &[&[u8]], w: usize, dst: &mut [u8]) {
-    halve_row_at(level(), rows, w, dst);
-}
-
-/// [`halve_row`] on a given x86-64 tier (ignored on other targets).
-#[inline]
-fn halve_row_at(tier: Tier, rows: &[&[u8]], w: usize, dst: &mut [u8]) {
-    let _ = tier;
-    #[allow(unused_mut)]
-    let mut done = 0;
-    #[cfg(target_arch = "aarch64")]
-    if rows.len() <= 2 {
-        done = neon::halve_row(rows, w, dst);
-    }
-    #[cfg(target_arch = "x86_64")]
-    if rows.len() <= 2 {
-        done = x86::halve_row(tier, rows, w, dst);
-    }
-    halve_row_scalar(rows, w, dst, done);
-}
-
-/// Scalar reference of [`halve_row`], starting at output sample `start`.
-pub(super) fn halve_row_scalar(rows: &[&[u8]], w: usize, dst: &mut [u8], start: usize) {
-    let full = w / 2;
-    match rows {
-        [a] => {
-            for (d, s) in dst[start..full].iter_mut().zip(a[start * 2..full * 2].chunks_exact(2)) {
-                *d = ((s[0] as u32 + s[1] as u32 + 1) >> 1) as u8;
-            }
-        }
-        [a, b] => {
-            let it = a[start * 2..full * 2].chunks_exact(2).zip(b[start * 2..full * 2].chunks_exact(2));
-            for (d, (s, t)) in dst[start..full].iter_mut().zip(it) {
-                *d = ((s[0] as u32 + s[1] as u32 + t[0] as u32 + t[1] as u32 + 2) >> 2) as u8;
-            }
-        }
-        _ => {
-            let n = (rows.len() * 2) as u32;
-            for (i, d) in dst[start..full].iter_mut().enumerate() {
-                let x = (start + i) * 2;
-                let s: u32 = rows.iter().map(|r| r[x] as u32 + r[x + 1] as u32).sum();
-                *d = ((s + n / 2) / n) as u8;
-            }
-        }
-    }
-    if w % 2 == 1 {
-        let n = rows.len() as u32;
-        let s: u32 = rows.iter().map(|r| r[w - 1] as u32).sum();
-        dst[full] = ((s + n / 2) / n) as u8;
-    }
-}
-
-/// `dst[i]` = rounded average of `a[i]` and `b[i]`.
-pub(super) fn average_rows(a: &[u8], b: &[u8], dst: &mut [u8]) {
-    for ((d, x), y) in dst.iter_mut().zip(a).zip(b) {
-        *d = ((*x as u16 + *y as u16 + 1) >> 1) as u8;
-    }
-}
-
-/// `dst[2i]` = `dst[2i + 1]` = `src[i]`; `dst` may have an odd length.
-pub(super) fn double_row(src: &[u8], dst: &mut [u8]) {
-    let last = dst.len() / 2;
-    let mut pairs = dst.chunks_exact_mut(2);
-    for (d, s) in (&mut pairs).zip(src) {
-        d[0] = *s;
-        d[1] = *s;
-    }
-    if let [d] = pairs.into_remainder() {
-        *d = src[last];
-    }
-}
 
 /// Split interleaved pairs: `a[i]` = `src[2i]`, `b[i]` = `src[2i + 1]`.
 pub(super) fn deinterleave_row(src: &[u8], a: &mut [u8], b: &mut [u8]) {
@@ -1295,30 +1212,6 @@ mod neon {
 
     // ---- plane helpers ----
 
-    pub(super) fn halve_row(rows: &[&[u8]], w: usize, dst: &mut [u8]) -> usize {
-        let (a, b) = match rows {
-            [a] => (*a, None),
-            [a, b] => (*a, Some(*b)),
-            _ => return 0,
-        };
-        assert!(a.len() >= w && b.is_none_or(|r| r.len() >= w) && dst.len() >= w / 2);
-        let mut x = 0;
-        // SAFETY: each iteration reads 16 bytes at x from the source rows and writes 8
-        // bytes at x / 2; x + 16 <= w keeps that inside the lengths asserted above.
-        unsafe {
-            while x + 16 <= w {
-                let s = vpaddlq_u8(vld1q_u8(a.as_ptr().add(x)));
-                let o = match b {
-                    Some(b) => vrshrn_n_u16::<2>(vpadalq_u8(s, vld1q_u8(b.as_ptr().add(x)))),
-                    None => vrshrn_n_u16::<1>(s),
-                };
-                vst1_u8(dst.as_mut_ptr().add(x / 2), o);
-                x += 16;
-            }
-        }
-        x / 2
-    }
-
     pub(super) fn shuffle_row(src: &[u8], sl: RgbLayout, dst: &mut [u8], dl: RgbLayout) -> usize {
         let ok = |l: RgbLayout| (l.bpp == 3 || l.bpp == 4) && l.r < l.bpp && l.g < l.bpp && l.b < l.bpp;
         if !ok(sl) || !ok(dl) || sl.a.is_some_and(|a| a >= sl.bpp) || dl.a.is_some_and(|a| a >= dl.bpp) {
@@ -1466,7 +1359,6 @@ mod x86 {
         unsafe fn add16(self, o: Self) -> Self;
         unsafe fn sub16(self, o: Self) -> Self;
         unsafe fn add32(self, o: Self) -> Self;
-        unsafe fn avg16(self, o: Self) -> Self;
         unsafe fn madd(self, o: Self) -> Self;
         /// `self & !o`.
         unsafe fn andnot(self, o: Self) -> Self;
@@ -1575,7 +1467,7 @@ mod x86 {
         }
         binops!(X;
             and = _mm_and_si128, or = _mm_or_si128, add16 = _mm_add_epi16, sub16 = _mm_sub_epi16,
-            add32 = _mm_add_epi32, avg16 = _mm_avg_epu16, madd = _mm_madd_epi16,
+            add32 = _mm_add_epi32, madd = _mm_madd_epi16,
             mullo16 = _mm_mullo_epi16, mulhi16 = _mm_mulhi_epi16, mulhiu16 = _mm_mulhi_epu16,
             min16 = _mm_min_epi16, max16 = _mm_max_epi16, cmpgt16 = _mm_cmpgt_epi16,
             cmpeq16 = _mm_cmpeq_epi16, subsu16 = _mm_subs_epu16,
@@ -1704,7 +1596,7 @@ mod x86 {
         }
         binops!(Y;
             and = _mm256_and_si256, or = _mm256_or_si256, add16 = _mm256_add_epi16, sub16 = _mm256_sub_epi16,
-            add32 = _mm256_add_epi32, avg16 = _mm256_avg_epu16, madd = _mm256_madd_epi16,
+            add32 = _mm256_add_epi32, madd = _mm256_madd_epi16,
             mullo16 = _mm256_mullo_epi16, mulhi16 = _mm256_mulhi_epi16, mulhiu16 = _mm256_mulhi_epu16,
             min16 = _mm256_min_epi16, max16 = _mm256_max_epi16, cmpgt16 = _mm256_cmpgt_epi16,
             cmpeq16 = _mm256_cmpeq_epi16, subsu16 = _mm256_subs_epu16,
@@ -2433,51 +2325,6 @@ mod x86 {
 
     // ---- plane helpers ----
 
-    /// The rounded means of the `V::N / 2` pairs at `a` (2 x 2 blocks with `b`), as words.
-    #[inline(always)]
-    unsafe fn halve_part<V: Simd>(a: *const u8, b: Option<*const u8>) -> V {
-        let low_byte = V::splat16(0x00ff);
-        let s = V::load(a);
-        let (even, odd) = (s.and(low_byte), s.srl16(8));
-        match b {
-            Some(b) => {
-                let t = V::load(b);
-                even.add16(odd).add16(t.and(low_byte)).add16(t.srl16(8)).add16(V::splat16(2)).srl16(2)
-            }
-            None => even.avg16(odd),
-        }
-    }
-
-    /// # Safety
-    /// `a` (and `b`) must hold `w` bytes and `dst` `w / 2`.
-    #[inline(always)]
-    unsafe fn halve<V: Simd>(a: &[u8], b: Option<&[u8]>, w: usize, dst: &mut [u8]) -> usize {
-        let mut x = 0;
-        // Each iteration reads 2 * V::N bytes at x and writes V::N bytes at x / 2.
-        while x + 2 * V::N <= w {
-            let pa = a.as_ptr().add(x);
-            let lo = halve_part::<V>(pa, b.map(|b| b[x..].as_ptr()));
-            let hi = halve_part::<V>(pa.add(V::N), b.map(|b| b[x + V::N..].as_ptr()));
-            lo.packus16(hi).fix2().store(dst.as_mut_ptr().add(x / 2));
-            x += 2 * V::N;
-        }
-        x / 2
-    }
-
-    tiered!(halve_t = halve [] (a: &[u8], b: Option<&[u8]>, w: usize, dst: &mut [u8]));
-
-    pub(super) fn halve_row(t: Tier, rows: &[&[u8]], w: usize, dst: &mut [u8]) -> usize {
-        let (a, b) = match rows {
-            [a] => (*a, None),
-            [a, b] => (*a, Some(*b)),
-            _ => return 0,
-        };
-        assert!(a.len() >= w && b.is_none_or(|r| r.len() >= w) && dst.len() >= w / 2);
-        // SAFETY: the lengths are asserted above; `t` comes from `cpu::tier` /
-        // `cpu::available`; no 3 byte pixels are involved.
-        unsafe { halve_t(t, a, b, w, dst) }
-    }
-
     /// # Safety
     /// None beyond the tier: all accesses are bounded by the slice lengths.
     #[inline(always)]
@@ -2867,7 +2714,6 @@ mod tests {
             }
             let plain = if t == Tier::Scalar { 0 } else { w };
             let (mut a, mut b) = (vec![0u8; w], vec![0u8; w]);
-            assert_eq!(x86::halve_row(t, &[&src[..2 * w]], 2 * w, &mut a), plain);
             assert_eq!(x86::deinterleave_row(t, &src[..2 * w], &mut a, &mut b), plain);
             let mut dst = vec![0u8; 2 * w];
             assert_eq!(x86::interleave_row(t, &a, &b, &mut dst), plain);
@@ -2924,25 +2770,6 @@ mod tests {
         let mut rng = Rng(0x5555_aaaa_1234_4321);
         for &w in &WIDTHS {
             let rows: Vec<Vec<u8>> = (0..4).map(|_| rng.bytes(w)).collect();
-            for nrows in 1..=4usize {
-                let refs: Vec<&[u8]> = rows[..nrows].iter().map(|r| r.as_slice()).collect();
-                let (mut fast, mut slow) = (vec![7u8; w.div_ceil(2)], vec![9u8; w.div_ceil(2)]);
-                halve_row(&refs, w, &mut fast);
-                halve_row_scalar(&refs, w, &mut slow, 0);
-                assert_eq!(fast, slow, "halve w={w} rows={nrows}");
-                for t in tiers() {
-                    let mut tiered = vec![7u8; w.div_ceil(2)];
-                    halve_row_at(t, &refs, w, &mut tiered);
-                    assert_eq!(tiered, slow, "halve {t:?} w={w} rows={nrows}");
-                }
-                for (i, got) in fast.iter().enumerate() {
-                    let cols = if 2 * i + 1 < w { 2 } else { 1 };
-                    let s: u32 =
-                        refs.iter().map(|r| r[2 * i..2 * i + cols].iter().map(|v| *v as u32).sum::<u32>()).sum();
-                    let n = (cols * nrows) as u32;
-                    assert_eq!(*got as u32, (s + n / 2) / n, "halve value w={w} rows={nrows} i={i}");
-                }
-            }
             let mut inter = vec![0u8; 2 * w];
             interleave_row(&rows[0], &rows[1], &mut inter);
             for x in 0..w {
@@ -2959,21 +2786,11 @@ mod tests {
                 deinterleave_row_at(t, &inter, &mut a, &mut b);
                 assert_eq!((&a, &b), (&rows[0], &rows[1]), "deinterleave {t:?} w={w}");
             }
-            let mut dbl = vec![0u8; 2 * w - 1];
-            double_row(&rows[0], &mut dbl);
-            for (x, d) in dbl.iter().enumerate() {
-                assert_eq!(*d, rows[0][x / 2]);
-            }
             let lut: [u8; 256] = std::array::from_fn(|i| (i as u8).wrapping_mul(167).wrapping_add(13));
             let mut mapped = vec![0u8; w];
             lut_row(&lut, &rows[2], &mut mapped);
             for x in 0..w {
                 assert_eq!(mapped[x], lut[rows[2][x] as usize]);
-            }
-            let mut avg = vec![0u8; w];
-            average_rows(&rows[0], &rows[1], &mut avg);
-            for x in 0..w {
-                assert_eq!(avg[x] as u32, (rows[0][x] as u32 + rows[1][x] as u32 + 1) / 2);
             }
         }
     }

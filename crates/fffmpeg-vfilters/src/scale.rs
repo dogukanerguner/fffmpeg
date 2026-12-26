@@ -1,8 +1,9 @@
 //! The `scale` filter.
-use crate::resample::{Kernel, PlaneScaler, Positions};
+use crate::resample::{PlaneScaler, Positions};
 use crate::util::{self, get};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::rational::mul_div;
+use fffmpeg_core::sws::{self, Kernel};
 use fffmpeg_core::{
     ColorInfo, ColorMatrix, ColorRange, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat,
     PixelKind, Rational, Result, VideoFrame,
@@ -131,7 +132,7 @@ fn parse_flags(s: &str) -> Result<(Kernel, Option<Kernel>)> {
     for f in s.split(['+', '|']).map(|f| f.trim()).filter(|f| !f.is_empty()) {
         match f {
             "bicublin" => {
-                kernel = Some(Kernel::Bicubic(0.0, 0.6));
+                kernel = Some(Kernel::DEFAULT);
                 chroma = Some(Kernel::Bilinear);
             }
             // Quality modifiers: this scaler is always "accurate".
@@ -142,7 +143,7 @@ fn parse_flags(s: &str) -> Result<(Kernel, Option<Kernel>)> {
             },
         }
     }
-    Ok((kernel.unwrap_or(Kernel::Bicubic(0.0, 0.6)), chroma))
+    Ok((kernel.unwrap_or(Kernel::DEFAULT), chroma))
 }
 
 fn parse_range(o: &Options, key: &str) -> Result<ColorRange> {
@@ -194,6 +195,9 @@ fn local_pos(pos: i64, sub: u32) -> f64 {
     (p >> sub) as f64 / 256.0
 }
 
+/// Input format, size and colorimetry, and the output's colorimetry.
+type SwsKey = (PixelFormat, usize, usize, ColorInfo, ColorInfo);
+
 pub struct Scale {
     wexpr: String,
     hexpr: String,
@@ -215,6 +219,10 @@ pub struct Scale {
     want_fmt: Option<PixelFormat>,
     /// The planar format the planes are scaled into, when it is not the input's.
     mid: Option<PixelFormat>,
+    /// Every pixel of an RGB output gets a chroma value of its own (`full_chroma_int`).
+    full_chroma: bool,
+    /// The scaler for 8-bit pictures and what it was built for.
+    sws: Option<(SwsKey, sws::Scaler)>,
     /// Scalers for the (format, width, height) they were built for.
     key: Option<(PixelFormat, usize, usize)>,
     scalers: Vec<PlaneScaler>,
@@ -237,7 +245,8 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
             hexpr = h.to_string();
         }
     }
-    let (kernel, chroma_kernel) = parse_flags(get(o, &["flags", "sws_flags"]).unwrap_or("bicubic"))?;
+    let flags_text = get(o, &["flags", "sws_flags"]).unwrap_or("bicubic");
+    let (kernel, chroma_kernel) = parse_flags(flags_text)?;
     let force_oar = match o.get("force_original_aspect_ratio").map(|s| s.trim()) {
         None | Some("disable") | Some("0") => 0,
         Some("decrease") | Some("1") => 1,
@@ -270,6 +279,8 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
         out_sar: Rational::new(1, 1),
         want_fmt: None,
         mid: None,
+        full_chroma: flags_text.split(['+', '|']).any(|f| f.trim() == "full_chroma_int"),
+        sws: None,
         key: None,
         scalers: Vec::new(),
         pool: Vec::new(),
@@ -293,19 +304,18 @@ fn yuv_sibling(like: PixelFormat, log2_cw: u8, log2_ch: u8) -> Option<PixelForma
     })
 }
 
-/// What a planar YUV picture is scaled into on its way to `want`, as ffmpeg's results
-/// show: the output's own planes when it is planar YUV of the same family; chroma at
-/// half the output width and full height for packed RGB (which then shares one chroma
-/// sample between two pixels); full-size chroma for planar RGB.
+/// The format a picture is scaled into on its way to `want`: `want` itself where the
+/// 8-bit scaler converts in the same pass, or where both are planar YUV of one family.
 fn mid_format(input: PixelFormat, want: PixelFormat) -> Option<PixelFormat> {
     let (i, w) = (input.desc(), want.desc());
+    if input != want && sws::Scaler::supports(input, want) {
+        return Some(want);
+    }
     if i.kind != PixelKind::PlanarYuv || input == want {
         return None;
     }
     match w.kind {
         PixelKind::PlanarYuv => (yuv_sibling(input, w.log2_cw, w.log2_ch) == Some(want)).then_some(want),
-        PixelKind::PackedRgb if w.depth == 8 && i.depth == 8 => yuv_sibling(input, 1, 0),
-        PixelKind::PlanarRgb if w.depth == 8 && i.depth == 8 => yuv_sibling(input, 0, 0),
         _ => None,
     }
 }
@@ -362,7 +372,7 @@ impl Scale {
                         out_fmt.plane_width(p, dw),
                         out_fmt.plane_height(p, dh),
                         1,
-                        kernel,
+                        kernel.into(),
                         pos,
                     ));
                 }
@@ -374,7 +384,7 @@ impl Scale {
                     dw,
                     dh,
                     d.components as usize,
-                    self.kernel,
+                    self.kernel.into(),
                     crate::resample::CENTERED,
                 ));
             }
@@ -382,8 +392,42 @@ impl Scale {
         self.key = Some((fmt, sw, sh));
     }
 
-    fn scale_frame(&mut self, src: &VideoFrame) -> Result<VideoFrame> {
+    /// Scale (and convert) an 8-bit picture the way swscale does. `None`: the formats or
+    /// the geometry are outside of what [`sws`] covers.
+    fn scale_exact(&mut self, src: &VideoFrame, target: ColorInfo) -> Option<VideoFrame> {
+        let fmt = self.mid.unwrap_or(src.format);
+        if !sws::Scaler::supports(src.format, fmt) {
+            return None;
+        }
+        // another matrix is applied afterwards, in floating point
+        let mut color = target;
+        if src.format.is_yuv() {
+            color.matrix = src.color.matrix;
+        }
+        let key = (src.format, src.width, src.height, src.color, color);
+        if self.sws.as_ref().is_none_or(|(k, _)| *k != key) {
+            let params = sws::Params {
+                kernel: self.kernel,
+                chroma_kernel: self.chroma_kernel,
+                src_chroma: self.in_chr,
+                dst_chroma: self.out_chr,
+                full_chroma: self.full_chroma,
+            };
+            let from = (src.format, src.width, src.height, src.color);
+            self.sws = Some((key, sws::Scaler::new(from, (fmt, self.out_w, self.out_h, color), &params)?));
+        }
+        let (_, scaler) = self.sws.as_ref()?;
+        let mut dst = util::frame_for_overwrite(fmt, self.out_w, self.out_h, &mut self.pool);
+        dst.copy_props(src);
+        dst.color = color;
+        scaler.run(src, &mut dst).then_some(dst)
+    }
+
+    fn scale_frame(&mut self, src: &VideoFrame, target: ColorInfo) -> Result<VideoFrame> {
         util::check_frame(src, "scale")?;
+        if let Some(dst) = self.scale_exact(src, target) {
+            return Ok(dst);
+        }
         if !scale_formats().contains(&src.format) {
             return Err(Error::unsupported(format!("scale: pixel format {} must be converted first", src.format)));
         }
@@ -434,6 +478,11 @@ impl Filter for Scale {
         self.want_fmt = mid_format(input, want).map(|_| want);
         self.want_fmt.is_some()
     }
+    fn negotiate_full_range(&mut self) {
+        if self.out_range == ColorRange::Unspecified {
+            self.out_range = ColorRange::Full;
+        }
+    }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let inp = inputs.first().ok_or_else(|| Error::arg("scale: missing input"))?;
         if inp.width == 0 || inp.height == 0 {
@@ -481,7 +530,7 @@ impl Filter for Scale {
         let mut dst = if same_size {
             src
         } else {
-            let dst = self.scale_frame(&src)?;
+            let dst = self.scale_frame(&src, target)?;
             // Input planes that are large enough serve as output planes of the next frame.
             let wanted: Vec<usize> = dst.planes.iter().map(|p| p.data.len()).collect();
             util::recycle_frame(src, &mut self.pool, &wanted);

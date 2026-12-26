@@ -14,11 +14,13 @@ pub mod h26x;
 pub mod io;
 pub mod options;
 pub mod packet;
+pub mod par;
 pub mod pixconv;
 pub mod pixfmt;
 pub mod rational;
 pub mod registry;
 pub mod sample;
+pub mod sws;
 pub mod traits;
 
 pub use codec_id::{CodecId, MediaType};

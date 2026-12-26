@@ -244,6 +244,10 @@ pub trait Filter: Send {
     fn negotiate_output_pix_fmt(&mut self, _input: PixelFormat, _want: PixelFormat) -> bool {
         false
     }
+    /// Asked together with [`Filter::negotiate_output_pix_fmt`] when the frames are wanted
+    /// in full range (`-pix_fmt yuvj420p`); a filter that can convert does it in the same
+    /// pass, the others leave it to the graph.
+    fn negotiate_full_range(&mut self) {}
     /// Given the format of each input, set up and return the format of each output.
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>>;
     /// Consume one frame on input `pad`; append any produced frames to `out`.

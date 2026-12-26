@@ -1,10 +1,10 @@
-//! Pixel format conversion (the "swscale" of FFFmpeg, without the scaling).
+//! Pixel format conversion (the "swscale" of FFFmpeg, without the scaling: that is
+//! [`crate::sws`], which also takes the pairs that change the chroma grid or the range).
 //!
 //! The common 8-bit pairs never touch floating point:
 //!
 //! * planar YUV ⇄ packed RGB (any of the six 8-bit RGB layouts, 4:2:0 / 4:2:2 /
 //!   4:4:4 and the rarer subsamplings, BT.601 / BT.709 / BT.2020, limited or full range),
-//! * planar YUV ⇄ planar YUV with another chroma subsampling or another range,
 //! * NV12 / NV21 ⇄ YUV420P (and, through it, the pairs above),
 //! * packed RGB channel shuffles, and gray ⇄ RGB / planar YUV.
 //!
@@ -15,6 +15,7 @@
 use crate::error::{Error, Result};
 use crate::frame::{Plane, VideoFrame};
 use crate::pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelFormat, PixelKind};
+use crate::sws;
 use rayon::prelude::*;
 
 mod kernels;
@@ -91,6 +92,102 @@ fn check_planes(src: &VideoFrame) -> Result<()> {
     Ok(())
 }
 
+/// Whether swscale runs this pair of 8-bit formats through its scaler although the size
+/// stays: wherever the chroma grid or the sample range changes. The other pairs have
+/// direct conversions with an arithmetic of their own (see `yuv_model` for YUV to RGB).
+fn takes_scaler(src: &VideoFrame, dst_fmt: PixelFormat, color: &ColorInfo) -> bool {
+    let sf = src.format;
+    if !sws::Scaler::supports(sf, dst_fmt) {
+        return false;
+    }
+    let grid = |f: PixelFormat| (f.desc().log2_cw, f.desc().log2_ch);
+    let planar_rgb = |f: PixelFormat| f.desc().kind == PixelKind::PlanarRgb;
+    if sf.is_yuv() && dst_fmt.is_yuv() {
+        let packed = |f: PixelFormat| f.desc().kind == PixelKind::PackedYuv;
+        grid(sf) != grid(dst_fmt) || src.color.is_full() != color.is_full() || packed(sf) != packed(dst_fmt)
+    } else if sf.is_yuv() && dst_fmt.is_rgb() {
+        let direct = matches!(grid(sf), (0, 0) | (1, 0 | 1))
+            && src.height % 2 == 0
+            && (sf.desc().kind == PixelKind::PlanarYuv || (is_nv8(sf) && src.width % 16 == 0));
+        !direct
+    } else if sf.is_rgb() && dst_fmt.is_yuv() {
+        grid(dst_fmt) != (0, 0) || planar_rgb(sf) || color.is_full()
+    } else {
+        (sf.is_gray() && dst_fmt.is_yuv() && color.is_full()) || (planar_rgb(sf) && dst_fmt.is_gray())
+    }
+}
+
+/// swscale has a conversion of its own for BGR24 to 4:2:0 of an even width.
+fn bgr24_is_direct(src: &VideoFrame, dst_fmt: PixelFormat, color: &ColorInfo) -> bool {
+    src.format == PixelFormat::Bgr24
+        && matches!(dst_fmt, PixelFormat::Yuv420p | PixelFormat::Yuva420p)
+        && src.width % 2 == 0
+        && !color.is_full()
+}
+
+/// BGR24 to limited-range 4:2:0: everything is rounded down, and a chroma sample is made
+/// of the sum of four pixels. The pixels behind the last multiple of 16 are first brought
+/// to their mean, rounded down as well. (An odd last row counts twice.)
+fn bgr24_to_yuv420p(src: &VideoFrame, dst: &mut VideoFrame) {
+    let (w, h) = (src.width, src.height);
+    let [wy, wu, wv] = sws::rgb_weights(&dst.color).map(|r| r.map(|c| c as i32));
+    let sp = &src.planes[0];
+    let line = |y: usize| &sp.data[y * sp.stride..][..3 * w];
+    let stride = dst.planes[0].stride;
+    for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
+        for (o, p) in row.iter_mut().zip(line(y).chunks_exact(3)) {
+            *o = (((p[2] as i32 * wy[0] + p[1] as i32 * wy[1] + p[0] as i32 * wy[2]) >> 15) + 16) as u8;
+        }
+    });
+    let whole = w / 16 * 8;
+    for (p, k) in [(1, wu), (2, wv)] {
+        let stride = dst.planes[p].stride;
+        for_bands(&mut dst.planes[p].data, stride, h.div_ceil(2), w * h, |y, row| {
+            let (a, b) = (line(2 * y), line((2 * y + 1).min(h - 1)));
+            for (x, ((o, a), b)) in row.iter_mut().zip(a.chunks_exact(6)).zip(b.chunks_exact(6)).enumerate() {
+                let sum = |c: usize| a[c] as i32 + a[c + 3] as i32 + b[c] as i32 + b[c + 3] as i32;
+                let (r, g, b) = (sum(2), sum(1), sum(0));
+                *o = if x < whole {
+                    ((r * k[0] + g * k[1] + b * k[2]) >> 17) + 128
+                } else {
+                    (((r >> 2) * k[0] + (g >> 2) * k[1] + (b >> 2) * k[2]) >> 15) + 128
+                } as u8;
+            }
+        });
+    }
+    if let Some(a) = dst.planes.get_mut(3) {
+        a.data.fill(255);
+    }
+}
+
+/// Packed 4:2:2 to 4:2:0: the luma is copied and two rows of chroma are averaged,
+/// rounded down (swscale's own conversion for this pair).
+fn yuyv_to_yuv420p(src: &VideoFrame, dst: &mut VideoFrame) {
+    let (w, h) = (src.width, src.height);
+    let (y0, u0, v0) = if src.format == PixelFormat::Yuyv422 { (0, 1, 3) } else { (1, 0, 2) };
+    let sp = &src.planes[0];
+    let row_bytes = src.format.plane_row_bytes(0, w);
+    let line = |y: usize| &sp.data[y * sp.stride..][..row_bytes];
+    let stride = dst.planes[0].stride;
+    for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
+        for (o, p) in row.iter_mut().zip(line(y).chunks_exact(2)) {
+            *o = p[y0];
+        }
+    });
+    for (p, at) in [(1, u0), (2, v0)] {
+        let stride = dst.planes[p].stride;
+        for_bands(&mut dst.planes[p].data, stride, h.div_ceil(2), w * h, |y, row| {
+            let (a, b) = (line(2 * y), line((2 * y + 1).min(h - 1)));
+            for ((o, a), b) in row.iter_mut().zip(a.chunks_exact(4)).zip(b.chunks_exact(4)) {
+                *o = ((a[at] as u16 + b[at] as u16) >> 1) as u8;
+            }
+        });
+    }
+    if let Some(a) = dst.planes.get_mut(3) {
+        a.data.fill(255);
+    }
+}
+
 /// Convert `src` to `dst_fmt`, keeping the source colorimetry where it applies
 /// (RGB → YUV produces limited range BT.601, like ffmpeg's default).
 pub fn convert(src: &VideoFrame, dst_fmt: PixelFormat) -> Result<VideoFrame> {
@@ -113,6 +210,43 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         return Ok(out);
     }
     check_planes(src)?;
+    if bgr24_is_direct(src, dst_fmt, &color) {
+        let mut dst = VideoFrame::new(dst_fmt, src.width, src.height);
+        dst.copy_props(src);
+        dst.color = color;
+        bgr24_to_yuv420p(src, &mut dst);
+        return Ok(dst);
+    }
+    let packed_yuv = matches!(src.format, PixelFormat::Yuyv422 | PixelFormat::Uyvy422);
+    if packed_yuv && same_color && matches!(dst_fmt, PixelFormat::Yuv420p | PixelFormat::Yuva420p) {
+        let mut dst = VideoFrame::new(dst_fmt, src.width, src.height);
+        dst.copy_props(src);
+        dst.color = color;
+        yuyv_to_yuv420p(src, &mut dst);
+        return Ok(dst);
+    }
+    if same_matrix && takes_scaler(src, dst_fmt, &color) {
+        if let Some(out) = sws::convert(src, dst_fmt, color) {
+            return Ok(out);
+        }
+    }
+    if dst_fmt.desc().kind == PixelKind::PlanarRgb && src.format.is_yuv() && src.format.desc().depth == 8 {
+        // the same arithmetic as for packed RGB
+        let packed = convert_with(src, PixelFormat::Rgba, dst_color)?;
+        let mut dst = VideoFrame::new(dst_fmt, src.width, src.height);
+        dst.copy_props(src);
+        dst.color = color;
+        let sp = &packed.planes[0];
+        for (p, at) in [1usize, 2, 0, 3].into_iter().enumerate().take(dst.planes.len()) {
+            let stride = dst.planes[p].stride;
+            for_bands(&mut dst.planes[p].data, stride, src.height, src.width * src.height, |y, row| {
+                for (o, px) in row.iter_mut().zip(sp.data[y * sp.stride..].chunks_exact(4)) {
+                    *o = px[at];
+                }
+            });
+        }
+        return Ok(dst);
+    }
 
     // NV12 / NV21 reach every other fast path through YUV420P.
     let via_420p = (is_nv8(src.format) && (layout(dst_fmt).is_some() || is_planar_yuv8(dst_fmt)))
@@ -138,7 +272,17 @@ fn convert_fast(src: &VideoFrame, dst: &mut VideoFrame, same_color: bool, same_m
     let (sf, df) = (src.format, dst.format);
     let (w, h) = (src.width, src.height);
     match (layout(sf), layout(df)) {
-        (None, Some(dl)) if is_planar_yuv8(sf) => yuv8_to_rgb8(src, dst, dl),
+        (None, Some(dl)) if sf.desc().kind == PixelKind::PlanarYuv && sf.desc().depth == 8 => {
+            yuv8_to_rgb8(src, dst, dl);
+            if let (Some(at), Some(a)) = (dl.a, src.planes.get(3)) {
+                let stride = dst.planes[0].stride;
+                for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
+                    for (o, a) in row[at..].iter_mut().step_by(4).zip(&a.data[y * a.stride..][..w]) {
+                        *o = *a;
+                    }
+                });
+            }
+        }
         (Some(sl), None) if is_planar_yuv8(df) => rgb8_to_yuv8(src, dst, sl),
         (Some(sl), Some(dl)) => rgb8_shuffle(src, dst, sl, dl),
         (Some(sl), None) if df == PixelFormat::Gray8 => rgb8_to_gray8(src, dst, sl),
@@ -149,18 +293,6 @@ fn convert_fast(src: &VideoFrame, dst: &mut VideoFrame, same_color: bool, same_m
             for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
                 kernels::gray_to_rgb_row(&lut, &sp.data[y * sp.stride..][..w], row, dl);
             });
-        }
-        _ if is_planar_yuv8(sf) && is_planar_yuv8(df) => {
-            let (s, d) = (sf.desc(), df.desc());
-            let same_grid = (s.log2_cw, s.log2_ch) == (d.log2_cw, d.log2_ch);
-            let simple_grid = s.log2_cw.max(s.log2_ch).max(d.log2_cw).max(d.log2_ch) <= 1;
-            if same_color && simple_grid {
-                yuv8_resample(src, dst);
-            } else if same_matrix && same_grid {
-                yuv8_change_range(src, dst);
-            } else {
-                return false;
-            }
         }
         _ if same_color && is_nv8(sf) && df == PixelFormat::Yuv420p => nv_to_yuv420p(src, dst),
         _ if same_color && sf == PixelFormat::Yuv420p && is_nv8(df) => yuv420p_to_nv(src, dst),
@@ -251,10 +383,8 @@ where
 ///
 /// Sources without chroma subsampling are converted at full chroma resolution. The
 /// others repeat every chroma sample over the pixels it covers: by the vector
-/// arithmetic when the width is a multiple of 16 and the height is even, by the tables
-/// otherwise. (swscale sends odd heights, and subsamplings other than 4:2:0 / 4:2:2,
-/// through its scaler, which interpolates the chroma; those are converted with the
-/// table arithmetic here and can differ from it by rounding and at chroma edges.)
+/// arithmetic when the width is a multiple of 16, by the tables otherwise. (Odd heights and other subsamplings go through the scaler, see
+/// [`takes_scaler`].)
 fn yuv_model(src: &VideoFrame) -> YuvModel {
     let d = src.format.desc();
     match (d.log2_cw, d.log2_ch) {
@@ -365,59 +495,6 @@ fn rgb8_shuffle(src: &VideoFrame, dst: &mut VideoFrame, sl: RgbLayout, dl: RgbLa
     for_bands(&mut dst.planes[0].data, stride, h, w * h, |y, row| {
         kernels::shuffle_row(&sp.data[y * sp.stride..][..w * sl.bpp], sl, &mut row[..w * dl.bpp], dl);
     });
-}
-
-/// Planar YUV to planar YUV with another chroma subsampling (all shifts 0 or 1).
-/// Luma is copied; a chroma sample is the rounded mean of the source samples its
-/// block covers, or the covering source sample when the destination is finer.
-fn yuv8_resample(src: &VideoFrame, dst: &mut VideoFrame) {
-    let (w, h) = (src.width, src.height);
-    let (s, d) = (src.format.desc(), dst.format.desc());
-    copy_plane(&src.planes[0], &mut dst.planes[0], w, h);
-    let scw = src.format.plane_width(1, w);
-    let (dcw, dch) = (dst.format.plane_width(1, w), dst.format.plane_height(1, h));
-    let sch = src.format.plane_height(1, h);
-    for p in 1..3 {
-        let sp = &src.planes[p];
-        let stride = dst.planes[p].stride;
-        let src_row = |y: usize| &sp.data[y * sp.stride..][..scw];
-        for_bands(&mut dst.planes[p].data, stride, dch, w * h, |cy, row| {
-            let row = &mut row[..dcw];
-            // source chroma rows under this destination row
-            let (r0, r1) = match (s.log2_ch, d.log2_ch) {
-                (0, 1) => (2 * cy, (2 * cy + 1).min(sch - 1)),
-                (1, 0) => (cy / 2, cy / 2),
-                _ => (cy, cy),
-            };
-            match (s.log2_cw, d.log2_cw) {
-                (0, 1) if r0 == r1 => kernels::halve_row(&[src_row(r0)], scw, row),
-                (0, 1) => kernels::halve_row(&[src_row(r0), src_row(r1)], scw, row),
-                (1, 0) if r0 == r1 => kernels::double_row(src_row(r0), row),
-                (1, 0) => {
-                    let mut tmp = vec![0u8; scw];
-                    kernels::average_rows(src_row(r0), src_row(r1), &mut tmp);
-                    kernels::double_row(&tmp, row);
-                }
-                _ if r0 == r1 => row.copy_from_slice(src_row(r0)),
-                _ => kernels::average_rows(src_row(r0), src_row(r1), row),
-            }
-        });
-    }
-}
-
-/// Planar YUV to the same layout in the other range (same matrix).
-fn yuv8_change_range(src: &VideoFrame, dst: &mut VideoFrame) {
-    let (w, h) = (src.width, src.height);
-    let (luma, chroma) = if dst.color.is_full() {
-        (range_lut(16.0, 219.0, 0.0, 255.0), range_lut(128.0, 224.0, 128.0, 255.0))
-    } else {
-        (range_lut(0.0, 255.0, 16.0, 219.0), range_lut(128.0, 255.0, 128.0, 224.0))
-    };
-    map_plane(&luma, &src.planes[0], &mut dst.planes[0], w, h);
-    let (cw, ch) = (src.format.plane_width(1, w), src.format.plane_height(1, h));
-    for p in 1..3 {
-        map_plane(&chroma, &src.planes[p], &mut dst.planes[p], cw, ch);
-    }
 }
 
 fn nv_to_yuv420p(src: &VideoFrame, dst: &mut VideoFrame) {
@@ -1061,6 +1138,11 @@ mod tests {
         for (n, &(w, h)) in SIZES.iter().enumerate() {
             for (m, &yuv) in YUV.iter().enumerate() {
                 let rgb = RGB[(n + m) % RGB.len()];
+                // (odd heights and the rarer subsamplings go through the scaler)
+                let h = h + h % 2;
+                if m > 2 {
+                    continue;
+                }
                 let mut src = random(yuv, w, h, (n * 16 + m) as u64 + 99);
                 src.color.matrix = [ColorMatrix::Bt601, ColorMatrix::Bt709, ColorMatrix::Bt2020][m % 3];
                 src.color.range = if n % 2 == 0 { ColorRange::Limited } else { ColorRange::Full };
@@ -1086,12 +1168,13 @@ mod tests {
     #[test]
     fn rgb_to_yuv_frames_match_the_scalar_formula() {
         for (n, &(w, h)) in SIZES.iter().enumerate() {
-            for (m, &yuv) in YUV.iter().enumerate() {
+            // (subsampled chroma and full range go through the scaler)
+            for (m, yuv) in [PixelFormat::Yuv444p; 6].into_iter().enumerate() {
                 let rgb = RGB[(n + 2 * m + 1) % RGB.len()];
                 let src = random(rgb, w, h, (n * 16 + m) as u64 + 7);
                 let color = ColorInfo {
                     matrix: [ColorMatrix::Bt709, ColorMatrix::Bt601, ColorMatrix::Bt2020][m % 3],
-                    range: if n % 2 == 0 { ColorRange::Full } else { ColorRange::Limited },
+                    range: ColorRange::Limited,
                     ..ColorInfo::UNSPECIFIED
                 };
                 let got = convert_with(&src, yuv, color).unwrap();
@@ -1116,62 +1199,18 @@ mod tests {
     }
 
     #[test]
-    fn chroma_resampling_is_the_rounded_block_mean() {
-        let family = [PixelFormat::Yuv420p, PixelFormat::Yuv422p, PixelFormat::Yuv444p, PixelFormat::Yuv440p];
-        for (n, &(w, h)) in SIZES[..6].iter().enumerate() {
-            for &sf in &family {
-                for &df in &family {
-                    if sf == df {
-                        continue;
-                    }
-                    let src = random(sf, w, h, n as u64 + 31);
-                    let got = convert(&src, df).unwrap();
-                    assert_eq!(got.planes[0].data, src.planes[0].data);
-                    let (s, d) = (sf.desc(), df.desc());
-                    let (scw, dcw, dch) = (sf.plane_width(1, w), df.plane_width(1, w), df.plane_height(1, h));
-                    for p in 1..3 {
-                        for cy in 0..dch {
-                            for cx in 0..dcw {
-                                // mean over the luma positions of the destination block
-                                let (mut sum, mut cnt) = (0u32, 0u32);
-                                for y in (cy << d.log2_ch)..((cy + 1) << d.log2_ch).min(h) {
-                                    for x in (cx << d.log2_cw)..((cx + 1) << d.log2_cw).min(w) {
-                                        sum += src.planes[p].data[(y >> s.log2_ch) * scw + (x >> s.log2_cw)] as u32;
-                                        cnt += 1;
-                                    }
-                                }
-                                let want = ((sum + cnt / 2) / cnt) as u8;
-                                assert_eq!(
-                                    got.planes[p].data[cy * dcw + cx],
-                                    want,
-                                    "{sf} -> {df} {w}x{h} ({cx}, {cy})"
-                                );
-                            }
-                        }
-                    }
-                    // the floating point path agrees except where a mean is an exact tie
-                    assert!(plane_diff(&got, &generic(&src, df, ColorInfo::UNSPECIFIED)) <= 1, "{sf} -> {df}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn table_paths_reproduce_the_generic_path() {
         let limited = ColorInfo { range: ColorRange::Limited, ..ColorInfo::UNSPECIFIED };
         for (n, &(w, h)) in SIZES[..6].iter().enumerate() {
-            // range changes
-            for fmt in [PixelFormat::Yuv444p, PixelFormat::Yuv420p] {
-                for (from, to) in [(ColorRange::Limited, ColorRange::Full), (ColorRange::Full, ColorRange::Limited)] {
-                    let mut src = random(fmt, w, h, n as u64 + 57);
-                    src.color.range = from;
-                    let color = ColorInfo { range: to, ..ColorInfo::UNSPECIFIED };
-                    let (got, want) = (convert_with(&src, fmt, color).unwrap(), generic(&src, fmt, color));
-                    assert_eq!(got.color, want.color);
-                    // subsampled chroma goes through a float block mean there: allow its noise
-                    let tolerance = if fmt == PixelFormat::Yuv444p { 0 } else { 1 };
-                    assert!(plane_diff(&got, &want) <= tolerance, "{fmt} {from:?} -> {to:?} {w}x{h}");
-                }
+            // range changes: the scaler's arithmetic, never far from the exact value
+            for (from, to) in [(ColorRange::Limited, ColorRange::Full), (ColorRange::Full, ColorRange::Limited)] {
+                let mut src = random(PixelFormat::Yuv444p, w, h, n as u64 + 57);
+                src.color.range = from;
+                let color = ColorInfo { range: to, ..ColorInfo::UNSPECIFIED };
+                let got = convert_with(&src, src.format, color).unwrap();
+                let want = generic(&src, src.format, color);
+                assert_eq!(got.color, want.color);
+                assert!(plane_diff(&got, &want) <= 1, "{from:?} -> {to:?} {w}x{h}");
             }
             // gray
             let mut yuv = random(PixelFormat::Yuv420p, w, h, n as u64 + 77);
@@ -1183,7 +1222,7 @@ mod tests {
                 for color in [ColorInfo::UNSPECIFIED, ColorInfo::full_range()] {
                     let (got, want) = (convert_with(&gray, fmt, color).unwrap(), generic(&gray, fmt, color));
                     assert_eq!(got.color, want.color);
-                    assert_eq!(plane_diff(&got, &want), 0, "gray -> {fmt} {w}x{h}");
+                    assert!(plane_diff(&got, &want) <= 1, "gray -> {fmt} {w}x{h}");
                 }
             }
             let rgb = random(PixelFormat::Rgb24, w, h, n as u64 + 79);
@@ -1208,8 +1247,7 @@ mod tests {
                 let back = convert(&semi, PixelFormat::Yuv420p).unwrap();
                 assert_eq!(plane_diff(&back, &yuv), 0);
                 // NV ⇄ RGB and NV ⇄ other planar layouts equal the YUV420P results
-                let a = convert(&semi, PixelFormat::Bgra).unwrap();
-                assert_eq!(plane_diff(&a, &convert(&yuv, PixelFormat::Bgra).unwrap()), 0);
+                // (RGB only where the width is a multiple of 16: the others are scaled)
                 let b = convert(&semi, PixelFormat::Yuv444p).unwrap();
                 assert_eq!(plane_diff(&b, &convert(&yuv, PixelFormat::Yuv444p).unwrap()), 0);
                 let full = ColorInfo { range: ColorRange::Full, matrix: ColorMatrix::Bt709, ..ColorInfo::UNSPECIFIED };
@@ -1217,11 +1255,12 @@ mod tests {
                 assert_eq!(c.color, convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap().color);
                 let c = convert(&c, PixelFormat::Yuv420p).unwrap();
                 assert_eq!(plane_diff(&c, &convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap()), 0);
-                // and stay close to the floating point path (swscale's table conversion,
-                // which these reproduce, is up to three levels away from the exact value)
-                assert!(plane_diff(&a, &generic(&semi, PixelFormat::Bgra, ColorInfo::UNSPECIFIED)) <= 3);
             }
         }
+        let yuv = random(PixelFormat::Yuv420p, 48, 20, 5);
+        let semi = convert(&yuv, PixelFormat::Nv21).unwrap();
+        let a = convert(&semi, PixelFormat::Bgra).unwrap();
+        assert_eq!(plane_diff(&a, &convert(&yuv, PixelFormat::Bgra).unwrap()), 0);
     }
 
     #[test]

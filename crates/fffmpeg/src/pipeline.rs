@@ -17,7 +17,7 @@ use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
 use fffmpeg_core::traits::{Chapter, Decoder, Demuxer, Encoder, EncoderConfig, LinkInfo, Muxer};
 use fffmpeg_core::{
-    AudioData, CodecId, CodecParameters, Error, Frame, Input, MediaType, Metadata, Options, Output, Packet,
+    AudioData, CodecId, CodecParameters, ColorRange, Error, Frame, Input, MediaType, Metadata, Options, Output, Packet,
     PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
 };
 use std::collections::VecDeque;
@@ -3941,8 +3941,9 @@ fn run_plan(
                 accept = fffmpeg_raw::y4m::Y4M_PIX_FMTS.to_vec();
             }
             if let Some(name) = o.fo.get_for("pix_fmt", st.ident) {
-                let (fmt, _full) =
+                let (fmt, full) =
                     PixelFormat::parse(name).ok_or_else(|| Error::arg(format!("unknown pixel format '{name}'")))?;
+                graph.outputs[pad].full_range = full;
                 if accept.is_empty() || accept.contains(&fmt) {
                     accept = vec![fmt];
                 } else {
@@ -3955,6 +3956,9 @@ fn run_plan(
                     );
                     accept = vec![alt];
                 }
+            }
+            if o.fo.get_for("color_range", st.ident).and_then(ColorRange::parse) == Some(ColorRange::Full) {
+                graph.outputs[pad].full_range = true;
             }
             if !accept.is_empty() {
                 graph.outputs[pad].accept = Some(accept);

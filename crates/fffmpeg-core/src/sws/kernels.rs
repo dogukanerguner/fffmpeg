@@ -1,0 +1,1183 @@
+//! Row kernels of the scaler.
+//!
+//! The portable functions define the results; the NEON, SSSE3 and AVX2 versions compute
+//! the same integers. Intermediate samples have 15 bits (an 8-bit sample times 128),
+//! horizontal weights 14 and vertical weights 12 fractional bits.
+//!
+//! The horizontal pass over 8-bit samples works on four outputs at a time: their taps
+//! lie within 16 source bytes for reductions up to 4:1, so one table lookup collects
+//! four taps of all four. On AArch64 every weight is split into two signed bytes,
+//! `c = 256 h + l`, for the byte dot product instruction; `(256 H + L) >> 7` equals
+//! `2 H + (L >> 7)` exactly. Samples enter it as `s - 128`, which `bias` makes up for.
+use super::filter::Axis;
+use crate::cpu::Tier;
+
+/// Bytes that must be readable behind the last source sample of a row.
+pub const PADDING: usize = 32;
+
+/// A horizontal filter prepared for 8-bit samples.
+#[derive(Clone, Debug)]
+pub struct HFilter8 {
+    /// Outputs of the filter; the tables cover the next multiple of four.
+    dw: usize,
+    /// Groups of four taps.
+    quads: usize,
+    /// First source sample of every block of four outputs (or of every output, see `wide`).
+    base: Vec<u32>,
+    /// Which of the 16 bytes behind the base belong to each output.
+    pick: Vec<[u8; 16]>,
+    /// Weights: per block, per group of taps, four taps of each of the four outputs.
+    coef: Vec<i16>,
+    /// The weights split into bytes: 16 high ones, then 16 low ones, per group of taps.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    split: Vec<[i8; 32]>,
+    /// Sum of the weights of every output (what the offset of 128 contributes).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    bias: Vec<i32>,
+    /// The four outputs of a block span more than 16 samples: every output has a base
+    /// of its own.
+    wide: bool,
+    /// Samples from the first to the last tap of a block.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    span: usize,
+    /// Samples a row must have, [`PADDING`] included.
+    reach: usize,
+    /// The source sample of every output, when all outputs are copies.
+    picks: Option<Picks>,
+}
+
+/// Outputs that are copies of source samples (`neighbor`).
+#[derive(Clone, Debug)]
+pub struct Picks {
+    columns: Vec<u32>,
+    /// Per 16 outputs: a base and the offsets from it, where these stay below 64.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    blocks: Vec<(u32, [u8; 16])>,
+}
+
+impl Picks {
+    fn new(columns: Vec<u32>) -> Picks {
+        let near = |c: &[u32]| c.iter().all(|v| (c[0]..c[0] + 64).contains(v));
+        let blocks = if columns.chunks_exact(16).all(near) {
+            columns.chunks_exact(16).map(|c| (c[0], std::array::from_fn(|k| (c[k] - c[0]) as u8))).collect()
+        } else {
+            Vec::new()
+        };
+        Picks { columns, blocks }
+    }
+
+    /// `out[x] = row[column of x]`
+    pub fn run(&self, row: &[u8], out: &mut [u8]) {
+        #[allow(unused_mut)]
+        let mut done = 0;
+        #[cfg(target_arch = "aarch64")]
+        for ((base, idx), o) in self.blocks.iter().zip(out.chunks_exact_mut(16)) {
+            use core::arch::aarch64::*;
+            let Some(s) = row.get(*base as usize..).and_then(|s| s.first_chunk::<64>()) else { break };
+            // SAFETY: loads of 64 and 16 bytes from arrays of that size, a store of 16
+            // bytes to a slice of that size.
+            unsafe { vst1q_u8(o.as_mut_ptr(), vqtbl4q_u8(vld1q_u8_x4(s.as_ptr()), vld1q_u8(idx.as_ptr()))) };
+            done += 16;
+        }
+        for (o, c) in out[done..].iter_mut().zip(&self.columns[done..]) {
+            *o = row[*c as usize];
+        }
+    }
+}
+
+impl HFilter8 {
+    pub fn new(a: &Axis) -> HFilter8 {
+        let dw = a.pos.len();
+        let quads = a.taps.div_ceil(4);
+        let blocks = dw.div_ceil(4);
+        // outputs behind the last one repeat it
+        let at = |i: usize| i.min(dw - 1);
+        let wide = (0..blocks).any(|b| {
+            let p: [u32; 4] = std::array::from_fn(|k| a.pos[at(4 * b + k)]);
+            let lo = p.iter().min().unwrap();
+            p.iter().max().unwrap() - lo + 4 > 16
+        });
+        let mut f = HFilter8 {
+            dw,
+            quads,
+            base: Vec::new(),
+            pick: Vec::new(),
+            coef: Vec::with_capacity(blocks * quads * 16),
+            split: Vec::with_capacity(blocks * quads),
+            bias: Vec::with_capacity(blocks * 4),
+            wide,
+            span: 0,
+            reach: 0,
+            picks: a.copies.then(|| Picks::new(a.pos.clone())),
+        };
+        for b in 0..blocks {
+            let p: [u32; 4] = std::array::from_fn(|k| a.pos[at(4 * b + k)]);
+            let first = *p.iter().min().unwrap();
+            if wide {
+                f.base.extend(p);
+            } else {
+                f.base.push(first);
+                f.pick.push(std::array::from_fn(|j| (p[j / 4] - first) as u8 + (j % 4) as u8));
+            }
+            for q in 0..quads {
+                let mut split = [0i8; 32];
+                for k in 0..4 {
+                    let row = &a.coef[at(4 * b + k) * a.taps..][..a.taps];
+                    for t in 0..4 {
+                        let c = row.get(4 * q + t).copied().unwrap_or(0);
+                        f.coef.push(c);
+                        let l = c as i8;
+                        split[16 + 4 * k + t] = l;
+                        split[4 * k + t] = ((c as i32 - l as i32) >> 8) as i8;
+                    }
+                }
+                f.split.push(split);
+            }
+            for k in 0..4 {
+                f.bias.push(a.coef[at(4 * b + k) * a.taps..][..a.taps].iter().map(|c| *c as i32).sum());
+            }
+        }
+        let spread = |p: &[u8; 16]| p.iter().max().map_or(0, |m| *m as usize + 1);
+        f.span = f.pick.iter().map(spread).max().unwrap_or(0) + 4 * (quads - 1);
+        f.reach = f.base.iter().max().map_or(0, |b| *b as usize) + 4 * (quads - 1) + 16;
+        f
+    }
+
+    /// The source samples of the outputs, when all of them are copies.
+    pub fn picks(&self) -> Option<&Picks> {
+        self.picks.as_ref()
+    }
+
+    /// Samples the kernels write (the output width rounded up to a multiple of four).
+    pub fn out_len(&self) -> usize {
+        self.dw.next_multiple_of(4)
+    }
+
+    /// Filter `src` (which must be followed by [`PADDING`] readable bytes in the slice).
+    pub fn run(&self, tier: Tier, src: &[u8], out: &mut [i16]) {
+        assert!(out.len() >= self.out_len() && src.len() >= self.reach);
+        let _ = tier;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: the assertion above bounds every load and store: a block reads 16 bytes
+        // from `base + 4 q` and writes four samples of `out`.
+        unsafe {
+            if std::arch::is_aarch64_feature_detected!("i8mm") {
+                neon::h8_dot::<true, 1>(self, [src], [out])
+            } else if std::arch::is_aarch64_feature_detected!("dotprod") {
+                neon::h8_dot::<false, 1>(self, [src], [out])
+            } else {
+                neon::h8_mul(self, src, out)
+            }
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if tier >= Tier::Ssse3 {
+            // SAFETY: as above, and the CPU supports `tier`.
+            unsafe {
+                if tier >= Tier::Avx2 {
+                    x86::h8_avx2(self, src, out)
+                } else {
+                    x86::h8_ssse3(self, src, out)
+                }
+            }
+            return;
+        }
+        #[allow(unreachable_code)]
+        self.run_portable(src, out)
+    }
+
+    /// [`HFilter8::run`] for two rows.
+    pub fn run2(&self, tier: Tier, src: [&[u8]; 2], out: [&mut [i16]; 2]) {
+        let [s0, s1] = src;
+        let [o0, o1] = out;
+        assert!(s0.len().min(s1.len()) >= self.reach && o0.len().min(o1.len()) >= self.out_len());
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            // SAFETY: as in `run`.
+            unsafe {
+                if std::arch::is_aarch64_feature_detected!("i8mm") {
+                    neon::h8_dot::<true, 2>(self, [s0, s1], [o0, o1])
+                } else {
+                    neon::h8_dot::<false, 2>(self, [s0, s1], [o0, o1])
+                }
+            }
+            return;
+        }
+        self.run(tier, s0, o0);
+        self.run(tier, s1, o1);
+    }
+
+    fn run_portable(&self, src: &[u8], out: &mut [i16]) {
+        let q = self.quads;
+        for (b, (o, c)) in out.chunks_exact_mut(4).zip(self.coef.chunks_exact(16 * q)).enumerate() {
+            let mut acc = [0i32; 4];
+            for (qi, c) in c.chunks_exact(16).enumerate() {
+                for (j, &cv) in c.iter().enumerate() {
+                    let at = if self.wide {
+                        self.base[4 * b + j / 4] as usize + j % 4
+                    } else {
+                        self.base[b] as usize + self.pick[b][j] as usize
+                    };
+                    acc[j / 4] += src[at + 4 * qi] as i32 * cv as i32;
+                }
+            }
+            for (o, a) in o.iter_mut().zip(acc) {
+                *o = (a >> 7).min(32767) as i16;
+            }
+        }
+    }
+}
+
+/// Horizontal pass over samples of more than 8 bits (or RGB brought to luma and chroma):
+/// the sums are shifted down by `shift`. `out` receives one sample per output of `a`.
+pub fn h16(tier: Tier, a: &Axis, src: &[i16], shift: u32, out: &mut [i16]) {
+    let _ = tier;
+    #[cfg(target_arch = "x86_64")]
+    if tier >= Tier::Avx2 {
+        // SAFETY: the CPU supports AVX2; the code is the portable one.
+        unsafe { x86::h16_avx2(a, src, shift, out) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if a.taps % 4 == 0 && a.pos.iter().all(|p| *p as usize + a.taps <= src.len()) {
+        // SAFETY: the taps of every output lie inside `src`.
+        unsafe { neon::h16(a, src, shift, out) };
+        return;
+    }
+    h16_portable(a, src, shift, out)
+}
+
+#[inline(always)]
+fn h16_portable(a: &Axis, src: &[i16], shift: u32, out: &mut [i16]) {
+    #[inline(always)]
+    fn fixed<const N: usize>(a: &Axis, src: &[i16], shift: u32, out: &mut [i16]) {
+        for ((o, &p), c) in out.iter_mut().zip(&a.pos).zip(a.coef.chunks_exact(N)) {
+            let c: &[i16; N] = c.try_into().unwrap();
+            let s: &[i16; N] = src[p as usize..p as usize + N].try_into().unwrap();
+            let mut v = 0i32;
+            for k in 0..N {
+                v = v.wrapping_add(s[k] as i32 * c[k] as i32);
+            }
+            *o = (v >> shift).min(32767) as i16;
+        }
+    }
+    match a.taps {
+        1 => fixed::<1>(a, src, shift, out),
+        4 => fixed::<4>(a, src, shift, out),
+        8 => fixed::<8>(a, src, shift, out),
+        12 => fixed::<12>(a, src, shift, out),
+        16 => fixed::<16>(a, src, shift, out),
+        n => {
+            for ((o, &p), c) in out.iter_mut().zip(&a.pos).zip(a.coef.chunks_exact(n)) {
+                let s = &src[p as usize..p as usize + n];
+                let v = s.iter().zip(c).fold(0i32, |v, (s, c)| v.wrapping_add(*s as i32 * *c as i32));
+                *o = (v >> shift).min(32767) as i16;
+            }
+        }
+    }
+}
+
+/// One tap of a vertical filter: a row of intermediate samples and its weight.
+pub type VTap<'a> = (&'a [i16], i16);
+
+/// Vertical pass to 8 bits: `(sum + (dither[x & 7] << 12)) >> 19`, clipped. The plain
+/// rounding is a dither of 64 everywhere.
+pub fn v8(tier: Tier, taps: &[VTap<'_>], dither: &[u8; 8], out: &mut [u8]) {
+    let n = out.len();
+    assert!(!taps.is_empty() && taps.iter().all(|t| t.0.len() >= n));
+    let _ = tier;
+    #[cfg(target_arch = "aarch64")]
+    if n >= 16 {
+        // SAFETY: every row holds the `n >= 16` samples that are read (checked above).
+        unsafe { neon::v8(taps, dither, out) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if n >= 16 && tier >= Tier::Ssse3 {
+        // SAFETY: every row holds `n >= 16` samples and the CPU supports `tier`.
+        unsafe {
+            if tier >= Tier::Avx2 && n >= 32 {
+                x86::v8_avx2(taps, dither, out)
+            } else {
+                x86::v8_ssse3(taps, dither, out)
+            }
+        }
+        return;
+    }
+    v8_portable(taps, dither, out)
+}
+
+fn v8_portable(taps: &[VTap<'_>], dither: &[u8; 8], out: &mut [u8]) {
+    for (x, o) in out.iter_mut().enumerate() {
+        let mut v = (dither[x & 7] as i32) << 12;
+        for (r, c) in taps {
+            v += r[x] as i32 * *c as i32;
+        }
+        *o = (v >> 19).clamp(0, 255) as u8;
+    }
+}
+
+/// Vertical pass to 16 bits: `(sum + round) >> 19`, which fits without clipping.
+pub fn v16(tier: Tier, taps: &[VTap<'_>], round: i32, out: &mut [i16]) {
+    let n = out.len();
+    assert!(!taps.is_empty() && taps.iter().all(|t| t.0.len() >= n));
+    let _ = tier;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: every row holds the samples that are read (checked above).
+    let done = unsafe { neon::v16(taps, round, out) };
+    #[cfg(target_arch = "x86_64")]
+    let done = if tier >= Tier::Avx2 {
+        // SAFETY: the CPU supports AVX2; the code is the portable one.
+        unsafe { x86::v16_avx2(taps, round, out) };
+        n
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let done = 0;
+    v16_portable(taps, round, out, done)
+}
+
+#[inline(always)]
+fn v16_portable(taps: &[VTap<'_>], round: i32, out: &mut [i16], from: usize) {
+    let n = out.len();
+    let mut acc = [0i32; 64];
+    let mut x = from;
+    while x < n {
+        let len = (n - x).min(64);
+        acc[..len].fill(round);
+        for (r, c) in taps {
+            for (a, s) in acc[..len].iter_mut().zip(&r[x..x + len]) {
+                *a += *s as i32 * *c as i32;
+            }
+        }
+        for (o, a) in out[x..x + len].iter_mut().zip(&acc) {
+            *o = (a >> 19) as i16;
+        }
+        x += len;
+    }
+}
+
+/// Vertical pass to 32-bit values: `(sum + round) >> shift`, not clipped.
+pub fn v32(tier: Tier, taps: &[VTap<'_>], round: i32, shift: u32, out: &mut [i32]) {
+    let _ = tier;
+    #[cfg(target_arch = "x86_64")]
+    if tier >= Tier::Avx2 {
+        // SAFETY: the CPU supports AVX2; the code is the portable one.
+        unsafe { x86::v32_avx2(taps, round, shift, out) };
+        return;
+    }
+    v32_portable(taps, round, shift, out)
+}
+
+#[inline(always)]
+fn v32_portable(taps: &[VTap<'_>], round: i32, shift: u32, out: &mut [i32]) {
+    let n = out.len();
+    // blocks that stay in registers or the first level cache
+    let mut x = 0;
+    while x < n {
+        let len = (n - x).min(256);
+        let o = &mut out[x..x + len];
+        o.fill(round);
+        let mut k = 0;
+        while k + 2 <= taps.len() {
+            let ((r0, c0), (r1, c1)) = (taps[k], taps[k + 1]);
+            for ((o, a), b) in o.iter_mut().zip(&r0[x..x + len]).zip(&r1[x..x + len]) {
+                *o += *a as i32 * c0 as i32 + *b as i32 * c1 as i32;
+            }
+            k += 2;
+        }
+        if let Some((r, c)) = taps.get(k) {
+            for (o, a) in o.iter_mut().zip(&r[x..x + len]) {
+                *o += *a as i32 * *c as i32;
+            }
+        }
+        for o in o.iter_mut() {
+            *o >>= shift;
+        }
+        x += len;
+    }
+}
+
+/// Constants of a conversion of pixels that share their chroma in pairs to RGB: a ramp
+/// `(i * step + add) >> 16` entered at the luma plus an offset for the chroma.
+#[derive(Clone, Copy, Debug)]
+pub struct Ramp {
+    /// Fraction of the step (its whole part is 1).
+    pub frac: i16,
+    pub add: i32,
+    /// Offsets per chroma code (V→R, U→G, V→G, U→B), 16.16.
+    pub shift: [i32; 4],
+}
+
+/// `y.len()` pixels to R, G and B; `u` and `v` hold one sample per two pixels.
+pub fn ramp(k: &Ramp, y: &[i16], u: &[u8], v: &[u8], rgb: [&mut [u8]; 3]) {
+    let [r, g, b] = rgb;
+    let n = y.len();
+    assert!(r.len() >= n && g.len() >= n && b.len() >= n && u.len() >= n.div_ceil(2) && v.len() >= n.div_ceil(2));
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: all slices hold the samples of the whole groups of 16 pixels.
+    let done = unsafe { neon::ramp(k, y, u, v, [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()]) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    let offset = |c: u8, i: usize| (((c as i32 * k.shift[i]) >> 16) - (k.shift[i] >> 9)) as i16;
+    let at = |l: i16, o: i16| {
+        let i = (l + o) as i32;
+        (i + ((i * k.frac as i32 + k.add) >> 16)).clamp(0, 255) as u8
+    };
+    for x in done..n {
+        let (u, v) = (u[x / 2], v[x / 2]);
+        r[x] = at(y[x], offset(v, 0));
+        g[x] = at(y[x], offset(u, 1) + offset(v, 2));
+        b[x] = at(y[x], offset(u, 3));
+    }
+}
+
+/// Weights of R, G and B, and what is added before the sum is shifted.
+#[derive(Clone, Copy, Debug)]
+pub struct Weights {
+    pub w: [i16; 3],
+    pub add: i32,
+}
+
+/// Luma or chroma of packed pixels of `N` bytes, `at` the offsets of R, G and B:
+/// `(sum + add) >> 9`, or with `half` for two pixels at a time
+/// `(sums + 2 add) >> 10`.
+pub fn weigh<const N: usize>(px: &[u8], at: [usize; 3], k: Weights, half: bool, out: &mut [i16]) {
+    let pixels = px.len() / N;
+    assert!(out.len() <= if half { pixels.div_ceil(2) } else { pixels });
+    let at = at.map(|a| a.min(N - 1));
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: groups of 16 pixels that lie inside `px`, whose results lie inside `out`.
+    let done = unsafe { neon::weigh::<N>(px, at, k, half, out) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    let [r, g, b] = at;
+    let w = k.w.map(|w| w as i32);
+    if !half {
+        for (o, p) in out[done..].iter_mut().zip(px[done * N..].chunks_exact(N)) {
+            *o = ((p[r] as i32 * w[0] + p[g] as i32 * w[1] + p[b] as i32 * w[2] + k.add) >> 9) as i16;
+        }
+        return;
+    }
+    for (o, p) in out[done..].iter_mut().zip(px[2 * done * N..].chunks(2 * N)) {
+        let q = &p[p.len() - N..];
+        let c = |i: usize| p[i] as i32 + q[i] as i32;
+        *o = ((c(r) * w[0] + c(g) * w[1] + c(b) * w[2] + 2 * k.add) >> 10) as i16;
+    }
+}
+
+/// Interleave rows of components into pixels of 3 or 4 bytes.
+pub fn interleave<const N: usize>(parts: [&[u8]; N], out: &mut [u8]) {
+    let n = parts.iter().map(|p| p.len()).min().unwrap_or(0).min(out.len() / N);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: groups of 16 pixels that lie inside every part and inside `out`.
+    let done = unsafe { neon::interleave::<N>(&parts, n, out.as_mut_ptr()) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let done = 0;
+    for (x, o) in out.chunks_exact_mut(N).enumerate().take(n).skip(done) {
+        for (o, p) in o.iter_mut().zip(&parts) {
+            *o = p[x];
+        }
+    }
+}
+
+/// `min((v * mul + add) >> 14, 32767)`: from one sample range to the other.
+pub fn change_range(row: &mut [i16], mul: i32, add: i32) {
+    for v in row {
+        *v = ((*v as i32 * mul + add) >> 14).min(32767) as i16;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use super::{Axis, HFilter8, Ramp, VTap, Weights};
+    use core::arch::aarch64::*;
+    use core::arch::asm;
+
+    /// `acc + dot(a, b)` over groups of four bytes, `b` signed: `USDOT` with `a` unsigned
+    /// (`MIXED`), else `SDOT` with `a` signed.
+    #[inline(always)]
+    unsafe fn dot<const MIXED: bool>(mut acc: int32x4_t, a: uint8x16_t, b: int8x16_t) -> int32x4_t {
+        if MIXED {
+            asm!(
+                ".arch_extension i8mm",
+                "usdot {0:v}.4s, {1:v}.16b, {2:v}.16b",
+                inout(vreg) acc, in(vreg) a, in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        } else {
+            asm!(
+                ".arch_extension dotprod",
+                "sdot {0:v}.4s, {1:v}.16b, {2:v}.16b",
+                inout(vreg) acc, in(vreg) a, in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        acc
+    }
+
+    /// What the sums of a block start with and how they end: without mixed-sign products
+    /// the samples enter as `s - 128`.
+    #[inline(always)]
+    unsafe fn finish<const MIXED: bool>(hi: int32x4_t, lo: int32x4_t, bias: *const i32) -> int16x4_t {
+        // 2 H + (L >> 7), saturated to 32767 (it cannot fall below -32768)
+        let v = vsraq_n_s32::<7>(vshlq_n_s32::<1>(hi), lo);
+        vqmovn_s32(if MIXED { v } else { vaddq_s32(v, vld1q_s32(bias)) })
+    }
+
+    #[inline(always)]
+    unsafe fn signed<const MIXED: bool>(v: uint8x16_t) -> uint8x16_t {
+        if MIXED {
+            v
+        } else {
+            veorq_u8(v, vdupq_n_u8(0x80))
+        }
+    }
+
+    /// The loop for a number of taps known at compile time, over `R` rows at once (which
+    /// share the loads of the tables). `ONCE`: 16 source bytes hold all taps of a block.
+    #[inline(always)]
+    unsafe fn near<const Q: usize, const ONCE: bool, const MIXED: bool, const R: usize>(
+        f: &HFilter8,
+        src: [*const u8; R],
+        out: [*mut i16; R],
+    ) {
+        let mut cp = f.split.as_ptr() as *const i8;
+        let four = vdupq_n_u8(4);
+        for (b, (base, pick)) in f.base.iter().zip(&f.pick).enumerate() {
+            let at = *base as usize;
+            let mut idx = vld1q_u8(pick.as_ptr());
+            let mut v: [uint8x16_t; R] = core::array::from_fn(|r| signed::<MIXED>(vld1q_u8(src[r].add(at))));
+            let mut hi = [vdupq_n_s32(0); R];
+            let mut lo = [vdupq_n_s32(0); R];
+            for q in 0..Q {
+                if q > 0 {
+                    if ONCE {
+                        idx = vaddq_u8(idx, four);
+                    } else {
+                        v = core::array::from_fn(|r| signed::<MIXED>(vld1q_u8(src[r].add(at + 4 * q))));
+                    }
+                }
+                let (ch, cl) = (vld1q_s8(cp), vld1q_s8(cp.add(16)));
+                cp = cp.add(32);
+                for r in 0..R {
+                    let t = vqtbl1q_u8(v[r], idx);
+                    hi[r] = dot::<MIXED>(hi[r], t, ch);
+                    lo[r] = dot::<MIXED>(lo[r], t, cl);
+                }
+            }
+            for r in 0..R {
+                vst1_s16(out[r].add(4 * b), finish::<MIXED>(hi[r], lo[r], f.bias.as_ptr().add(4 * b)));
+            }
+        }
+    }
+
+    unsafe fn any<const MIXED: bool>(f: &HFilter8, src: *const u8, out: *mut i16) {
+        for (b, c) in f.split.chunks_exact(f.quads).enumerate() {
+            let mut hi = vdupq_n_s32(0);
+            let mut lo = vdupq_n_s32(0);
+            for (q, c) in c.iter().enumerate() {
+                let v = if f.wide {
+                    gather(src, f.base.as_ptr().add(4 * b), q)
+                } else {
+                    vqtbl1q_u8(vld1q_u8(src.add(f.base[b] as usize + 4 * q)), vld1q_u8(f.pick[b].as_ptr()))
+                };
+                let v = signed::<MIXED>(v);
+                hi = dot::<MIXED>(hi, v, vld1q_s8(c.as_ptr()));
+                lo = dot::<MIXED>(lo, v, vld1q_s8(c.as_ptr().add(16)));
+            }
+            vst1_s16(out.add(4 * b), finish::<MIXED>(hi, lo, f.bias.as_ptr().add(4 * b)));
+        }
+    }
+
+    /// Four consecutive source bytes of each output, from four places.
+    #[inline(always)]
+    unsafe fn gather(src: *const u8, base: *const u32, q: usize) -> uint8x16_t {
+        let at = |k: usize| (src.add(*base.add(k) as usize + 4 * q) as *const u32).read_unaligned();
+        let mut v = vdupq_n_u32(at(0));
+        v = vsetq_lane_u32::<1>(at(1), v);
+        v = vsetq_lane_u32::<2>(at(2), v);
+        v = vsetq_lane_u32::<3>(at(3), v);
+        vreinterpretq_u8_u32(v)
+    }
+
+    /// # Safety
+    /// See [`HFilter8::run`]; the CPU must have the dot product extension, and the one
+    /// with mixed signs (i8mm) for `MIXED`.
+    pub unsafe fn h8_dot<const MIXED: bool, const R: usize>(f: &HFilter8, src: [&[u8]; R], out: [&mut [i16]; R]) {
+        let (sp, op) = (src.map(|s| s.as_ptr()), out.map(|o| o.as_mut_ptr()));
+        match (f.wide, f.quads, f.span <= 16) {
+            (false, 1, _) => near::<1, true, MIXED, R>(f, sp, op),
+            (false, 2, true) => near::<2, true, MIXED, R>(f, sp, op),
+            (false, 2, false) => near::<2, false, MIXED, R>(f, sp, op),
+            (false, 3, true) => near::<3, true, MIXED, R>(f, sp, op),
+            (false, 3, false) => near::<3, false, MIXED, R>(f, sp, op),
+            _ => (0..R).for_each(|r| any::<MIXED>(f, sp[r], op[r])),
+        }
+    }
+
+    /// # Safety
+    /// The number of taps is a multiple of four and they all lie inside `src`.
+    pub unsafe fn h16(a: &Axis, src: &[i16], shift: u32, out: &mut [i16]) {
+        let down = vdupq_n_s32(-(shift as i32));
+        let sp = src.as_ptr();
+        let one = |p: u32, c: &[i16]| {
+            let s = sp.add(p as usize);
+            let mut v = vmull_s16(vld1_s16(s), vld1_s16(c.as_ptr()));
+            for k in (4..a.taps).step_by(4) {
+                v = vmlal_s16(v, vld1_s16(s.add(k)), vld1_s16(c.as_ptr().add(k)));
+            }
+            v
+        };
+        let mut c = a.coef.chunks_exact(a.taps);
+        let mut next = |p: u32| c.next().map_or(vdupq_n_s32(0), |c| one(p, c));
+        for (o, p) in out.chunks_mut(4).zip(a.pos.chunks(4)) {
+            let at = |k: usize| p[k.min(p.len() - 1)];
+            let (v0, v1) = (next(at(0)), next(at(1)));
+            let (v2, v3) = (next(at(2)), next(at(3)));
+            let v = vqmovn_s32(vshlq_s32(vpaddq_s32(vpaddq_s32(v0, v1), vpaddq_s32(v2, v3)), down));
+            if o.len() == 4 {
+                vst1_s16(o.as_mut_ptr(), v);
+            } else {
+                let mut last = [0i16; 4];
+                vst1_s16(last.as_mut_ptr(), v);
+                o.copy_from_slice(&last[..o.len()]);
+            }
+        }
+    }
+
+    /// Whole groups of 16 pixels; returns how many pixels.
+    ///
+    /// # Safety
+    /// The slices and pointers hold `y.len()` pixels (`u` and `v` one sample per two).
+    pub unsafe fn ramp(k: &Ramp, y: &[i16], u: &[u8], v: &[u8], out: [*mut u8; 3]) -> usize {
+        let n = y.len() / 16 * 16;
+        let add = vdupq_n_s32(k.add);
+        let offset = |c: uint8x8_t, i: usize| -> int16x8_t {
+            let c = vmovl_u8(c);
+            let half = |c: uint16x4_t| {
+                let p = vmulq_n_s32(vreinterpretq_s32_u32(vmovl_u16(c)), k.shift[i]);
+                vsubq_s32(vshrq_n_s32::<16>(p), vdupq_n_s32(k.shift[i] >> 9))
+            };
+            vcombine_s16(vmovn_s32(half(vget_low_u16(c))), vmovn_s32(half(vget_high_u16(c))))
+        };
+        let at = |l: int16x8_t, o: int16x8_t| -> uint8x8_t {
+            let i = vaddq_s16(l, o);
+            let lo = vshrn_n_s32::<16>(vmlal_n_s16(add, vget_low_s16(i), k.frac));
+            let v = vshrn_high_n_s32::<16>(lo, vmlal_high_n_s16(add, i, k.frac));
+            vqmovun_s16(vqaddq_s16(i, v))
+        };
+        for x in (0..n).step_by(16) {
+            let (l0, l1) = (vld1q_s16(y.as_ptr().add(x)), vld1q_s16(y.as_ptr().add(x + 8)));
+            let (cu, cv) = (vld1_u8(u.as_ptr().add(x / 2)), vld1_u8(v.as_ptr().add(x / 2)));
+            let offsets = [offset(cv, 0), vaddq_s16(offset(cu, 1), offset(cv, 2)), offset(cu, 3)];
+            for (o, d) in offsets.into_iter().zip(out) {
+                let p = vcombine_u8(at(l0, vzip1q_s16(o, o)), at(l1, vzip2q_s16(o, o)));
+                vst1q_u8(d.add(x), p);
+            }
+        }
+        n
+    }
+
+    /// Whole groups of 16 pixels; returns how many results were written.
+    ///
+    /// # Safety
+    /// `px` holds a pixel for every entry of `out` (two with `half`), `at` is below `N`.
+    pub unsafe fn weigh<const N: usize>(px: &[u8], at: [usize; 3], k: Weights, half: bool, out: &mut [i16]) -> usize {
+        let pixels = if half { (out.len() * 2).min(px.len() / N) } else { out.len() } / 16 * 16;
+        let op = out.as_mut_ptr();
+        let sum = |c: [uint16x8_t; 3], add: int32x4_t| {
+            let c = c.map(|c| vreinterpretq_s16_u16(c));
+            let lo = vmlal_n_s16(add, vget_low_s16(c[0]), k.w[0]);
+            let lo = vmlal_n_s16(lo, vget_low_s16(c[1]), k.w[1]);
+            let lo = vmlal_n_s16(lo, vget_low_s16(c[2]), k.w[2]);
+            let hi = vmlal_high_n_s16(add, c[0], k.w[0]);
+            let hi = vmlal_high_n_s16(hi, c[1], k.w[1]);
+            (lo, vmlal_high_n_s16(hi, c[2], k.w[2]))
+        };
+        let add = vdupq_n_s32(if half { 2 * k.add } else { k.add });
+        for x in (0..pixels).step_by(16) {
+            let s = px.as_ptr().add(x * N);
+            let c: [uint8x16_t; 3] = if N == 3 {
+                let v = vld3q_u8(s);
+                at.map(|a| [v.0, v.1, v.2][a])
+            } else {
+                let v = vld4q_u8(s);
+                at.map(|a| [v.0, v.1, v.2, v.3][a])
+            };
+            if half {
+                let (lo, hi) = sum(c.map(|c| vpaddlq_u8(c)), add);
+                vst1q_s16(op.add(x / 2), vshrn_high_n_s32::<10>(vshrn_n_s32::<10>(lo), hi));
+            } else {
+                let (lo, hi) = sum(c.map(|c| vmovl_u8(vget_low_u8(c))), add);
+                vst1q_s16(op.add(x), vshrn_high_n_s32::<9>(vshrn_n_s32::<9>(lo), hi));
+                let (lo, hi) = sum(c.map(|c| vmovl_high_u8(c)), add);
+                vst1q_s16(op.add(x + 8), vshrn_high_n_s32::<9>(vshrn_n_s32::<9>(lo), hi));
+            }
+        }
+        if half {
+            pixels / 2
+        } else {
+            pixels
+        }
+    }
+
+    /// Whole groups of 16 pixels; returns how many pixels.
+    ///
+    /// # Safety
+    /// Every part holds `n` samples and `out` `n * N` bytes.
+    pub unsafe fn interleave<const N: usize>(parts: &[&[u8]; N], n: usize, out: *mut u8) -> usize {
+        if N != 3 && N != 4 {
+            return 0;
+        }
+        for x in (0..n / 16 * 16).step_by(16) {
+            let v = parts.map(|p| vld1q_u8(p.as_ptr().add(x)));
+            if N == 3 {
+                vst3q_u8(out.add(3 * x), uint8x16x3_t(v[0], v[1], v[2]));
+            } else {
+                vst4q_u8(out.add(4 * x), uint8x16x4_t(v[0], v[1], v[2], v[3]));
+            }
+        }
+        n / 16 * 16
+    }
+
+    /// The same with 16-bit multiplies, for CPUs without the dot product extension.
+    ///
+    /// # Safety
+    /// See [`HFilter8::run`].
+    pub unsafe fn h8_mul(f: &HFilter8, src: &[u8], out: &mut [i16]) {
+        let (sp, op) = (src.as_ptr(), out.as_mut_ptr());
+        let n = f.quads;
+        for b in 0..out.len().min(f.out_len()) / 4 {
+            let mut acc = [vdupq_n_s32(0); 4];
+            for q in 0..n {
+                let v = if f.wide {
+                    gather(sp, f.base.as_ptr().add(4 * b), q)
+                } else {
+                    vqtbl1q_u8(vld1q_u8(sp.add(f.base[b] as usize + 4 * q)), vld1q_u8(f.pick[b].as_ptr()))
+                };
+                let c = f.coef.as_ptr().add(16 * (b * n + q));
+                let (s0, s1) = (vmovl_u8(vget_low_u8(v)), vmovl_high_u8(v));
+                let (s0, s1) = (vreinterpretq_s16_u16(s0), vreinterpretq_s16_u16(s1));
+                let (c0, c1) = (vld1q_s16(c), vld1q_s16(c.add(8)));
+                acc[0] = vmlal_s16(acc[0], vget_low_s16(s0), vget_low_s16(c0));
+                acc[1] = vmlal_high_s16(acc[1], s0, c0);
+                acc[2] = vmlal_s16(acc[2], vget_low_s16(s1), vget_low_s16(c1));
+                acc[3] = vmlal_high_s16(acc[3], s1, c1);
+            }
+            let v = vpaddq_s32(vpaddq_s32(acc[0], acc[1]), vpaddq_s32(acc[2], acc[3]));
+            vst1_s16(op.add(4 * b), vqshrn_n_s32::<7>(v));
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn v8_block<const N: usize>(
+        rows: &[*const i16; N],
+        cs: &[int16x4_t; N],
+        d: [int32x4_t; 2],
+        x: usize,
+        dp: *mut u8,
+    ) {
+        let mut acc = [d[0], d[1], d[0], d[1]];
+        for k in 0..N {
+            let (a, b) = (vld1q_s16(rows[k].add(x)), vld1q_s16(rows[k].add(x + 8)));
+            acc[0] = vmlal_lane_s16::<0>(acc[0], vget_low_s16(a), cs[k]);
+            acc[1] = vmlal_high_lane_s16::<0>(acc[1], a, cs[k]);
+            acc[2] = vmlal_lane_s16::<0>(acc[2], vget_low_s16(b), cs[k]);
+            acc[3] = vmlal_high_lane_s16::<0>(acc[3], b, cs[k]);
+        }
+        // >> 19 in two steps, both truncating, with saturation at 0 and 255
+        let lo = vqshrun_high_n_s32::<16>(vqshrun_n_s32::<16>(acc[0]), acc[1]);
+        let hi = vqshrun_high_n_s32::<16>(vqshrun_n_s32::<16>(acc[2]), acc[3]);
+        vst1q_u8(dp.add(x), vqshrn_high_n_u16::<3>(vqshrn_n_u16::<3>(lo), hi));
+    }
+
+    #[inline(always)]
+    unsafe fn v8_fixed<const N: usize>(taps: &[VTap<'_>], d: [int32x4_t; 2], out: &mut [u8]) {
+        let rows: [*const i16; N] = core::array::from_fn(|k| taps[k].0.as_ptr());
+        let cs: [int16x4_t; N] = core::array::from_fn(|k| vdup_n_s16(taps[k].1));
+        let n = out.len();
+        let dp = out.as_mut_ptr();
+        let mut x = 0;
+        while x + 16 <= n {
+            v8_block::<N>(&rows, &cs, d, x, dp);
+            x += 16;
+        }
+        // the rest, overlapping what is done (the dither repeats every eight samples)
+        if x < n {
+            let back = (x + 16 - n).next_multiple_of(8);
+            if x >= back && x - back + 16 >= n {
+                v8_block::<N>(&rows, &cs, d, x - back, dp);
+                x = x - back + 16;
+            }
+            for x in x..n {
+                let mut v = [0i32; 8];
+                vst1q_s32(v.as_mut_ptr(), d[0]);
+                vst1q_s32(v.as_mut_ptr().add(4), d[1]);
+                let mut a = v[x & 7];
+                for (r, c) in taps {
+                    a += *r.as_ptr().add(x) as i32 * *c as i32;
+                }
+                *dp.add(x) = (a >> 19).clamp(0, 255) as u8;
+            }
+        }
+    }
+
+    /// The samples in whole groups of 16; returns how many.
+    ///
+    /// # Safety
+    /// Every row of `taps` holds at least `out.len()` samples.
+    pub unsafe fn v16(taps: &[VTap<'_>], round: i32, out: &mut [i16]) -> usize {
+        let n = out.len() / 16 * 16;
+        for x in (0..n).step_by(16) {
+            let mut acc = [vdupq_n_s32(round); 4];
+            for (r, c) in taps {
+                let (a, b) = (vld1q_s16(r.as_ptr().add(x)), vld1q_s16(r.as_ptr().add(x + 8)));
+                acc[0] = vmlal_n_s16(acc[0], vget_low_s16(a), *c);
+                acc[1] = vmlal_high_n_s16(acc[1], a, *c);
+                acc[2] = vmlal_n_s16(acc[2], vget_low_s16(b), *c);
+                acc[3] = vmlal_high_n_s16(acc[3], b, *c);
+            }
+            let lo = vshrq_n_s16::<3>(vshrn_high_n_s32::<16>(vshrn_n_s32::<16>(acc[0]), acc[1]));
+            let hi = vshrq_n_s16::<3>(vshrn_high_n_s32::<16>(vshrn_n_s32::<16>(acc[2]), acc[3]));
+            vst1q_s16(out.as_mut_ptr().add(x), lo);
+            vst1q_s16(out.as_mut_ptr().add(x + 8), hi);
+        }
+        n
+    }
+
+    #[inline(never)]
+    unsafe fn v8_any(taps: &[VTap<'_>], d: [int32x4_t; 2], out: &mut [u8]) {
+        let n = out.len();
+        let mut acc = [0i32; 64];
+        let mut x = 0;
+        while x < n {
+            let len = (n - x).min(64);
+            for j in (0..len.next_multiple_of(8)).step_by(8) {
+                vst1q_s32(acc.as_mut_ptr().add(j), d[0]);
+                vst1q_s32(acc.as_mut_ptr().add(j + 4), d[1]);
+            }
+            for (r, c) in taps {
+                for (a, s) in acc[..len].iter_mut().zip(&r[x..x + len]) {
+                    *a += *s as i32 * *c as i32;
+                }
+            }
+            for (o, a) in out[x..x + len].iter_mut().zip(&acc) {
+                *o = (a >> 19).clamp(0, 255) as u8;
+            }
+            x += len;
+        }
+    }
+
+    /// # Safety
+    /// Every row of `taps` holds at least `out.len() >= 16` samples.
+    pub unsafe fn v8(taps: &[VTap<'_>], dither: &[u8; 8], out: &mut [u8]) {
+        let w = vmovl_u8(vld1_u8(dither.as_ptr()));
+        let d = [
+            vreinterpretq_s32_u32(vshll_n_u16::<12>(vget_low_u16(w))),
+            vreinterpretq_s32_u32(vshll_high_n_u16::<12>(w)),
+        ];
+        macro_rules! go {
+            ($($n:literal)*) => {
+                match taps.len() {
+                    $($n => v8_fixed::<$n>(taps, d, out),)*
+                    _ => v8_any(taps, d, out),
+                }
+            };
+        }
+        go!(1 2 3 4 5 6 7 8 9 10 11 12)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::{h16_portable, v16_portable, v32_portable, Axis, HFilter8, VTap};
+    use core::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn h16_avx2(a: &Axis, src: &[i16], shift: u32, out: &mut [i16]) {
+        h16_portable(a, src, shift, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn v32_avx2(taps: &[VTap<'_>], round: i32, shift: u32, out: &mut [i32]) {
+        v32_portable(taps, round, shift, out)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn v16_avx2(taps: &[VTap<'_>], round: i32, out: &mut [i16]) {
+        v16_portable(taps, round, out, 0)
+    }
+
+    #[inline(always)]
+    unsafe fn collect(f: &HFilter8, src: *const u8, b: usize, q: usize) -> __m128i {
+        if f.wide {
+            let at =
+                |k: usize| (src.add(*f.base.get_unchecked(4 * b + k) as usize + 4 * q) as *const i32).read_unaligned();
+            _mm_set_epi32(at(3), at(2), at(1), at(0))
+        } else {
+            let v = _mm_loadu_si128(src.add(*f.base.get_unchecked(b) as usize + 4 * q) as *const __m128i);
+            _mm_shuffle_epi8(v, _mm_loadu_si128(f.pick.get_unchecked(b).as_ptr() as *const __m128i))
+        }
+    }
+
+    /// # Safety
+    /// See [`HFilter8::run`]; the CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn h8_avx2(f: &HFilter8, src: &[u8], out: &mut [i16]) {
+        let (sp, op) = (src.as_ptr(), out.as_mut_ptr());
+        let n = f.quads;
+        let mut c = f.coef.as_ptr();
+        for b in 0..f.out_len() / 4 {
+            let mut acc = _mm256_setzero_si256();
+            for q in 0..n {
+                let s = _mm256_cvtepu8_epi16(collect(f, sp, b, q));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(s, _mm256_loadu_si256(c as *const __m256i)));
+                c = c.add(16);
+            }
+            let v = _mm_hadd_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
+            let v = _mm_srai_epi32::<7>(v);
+            _mm_storel_epi64(op.add(4 * b) as *mut __m128i, _mm_packs_epi32(v, v));
+        }
+    }
+
+    /// # Safety
+    /// See [`HFilter8::run`]; the CPU must have SSSE3.
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn h8_ssse3(f: &HFilter8, src: &[u8], out: &mut [i16]) {
+        let (sp, op) = (src.as_ptr(), out.as_mut_ptr());
+        let n = f.quads;
+        let zero = _mm_setzero_si128();
+        let mut c = f.coef.as_ptr();
+        for b in 0..f.out_len() / 4 {
+            let (mut a0, mut a1) = (zero, zero);
+            for q in 0..n {
+                let s = collect(f, sp, b, q);
+                let (s0, s1) = (_mm_unpacklo_epi8(s, zero), _mm_unpackhi_epi8(s, zero));
+                a0 = _mm_add_epi32(a0, _mm_madd_epi16(s0, _mm_loadu_si128(c as *const __m128i)));
+                a1 = _mm_add_epi32(a1, _mm_madd_epi16(s1, _mm_loadu_si128(c.add(8) as *const __m128i)));
+                c = c.add(16);
+            }
+            let v = _mm_srai_epi32::<7>(_mm_hadd_epi32(a0, a1));
+            _mm_storel_epi64(op.add(4 * b) as *mut __m128i, _mm_packs_epi32(v, v));
+        }
+    }
+
+    macro_rules! vertical {
+        ($name:ident, $feature:literal, $step:literal, $reg:ty, $load:ident, $zero:ident, $set:ident, $lo:ident,
+         $hi:ident, $madd:ident, $add:ident, $sra:ident, $packs:ident, $packus:ident, $store:ident, $dither:ident,
+         $fix:expr) => {
+            /// # Safety
+            /// Every row of `taps` holds `out.len()` samples, at least one full step; the
+            /// CPU must have the feature.
+            #[target_feature(enable = $feature)]
+            pub unsafe fn $name(taps: &[VTap<'_>], dither: &[u8; 8], out: &mut [u8]) {
+                let n = out.len();
+                let dp = out.as_mut_ptr();
+                let half = $step / 2;
+                // the dither in the order the interleaved halves come out
+                let (d_lo, d_hi) = $dither(dither);
+                let mut x = 0;
+                loop {
+                    if x + $step > n {
+                        break;
+                    }
+                    let mut acc = [d_lo, d_hi, d_lo, d_hi];
+                    let mut k = 0;
+                    while k < taps.len() {
+                        let (r0, c0) = taps[k];
+                        let (r1, c1) = if k + 1 < taps.len() { taps[k + 1] } else { (r0, 0) };
+                        let c = $set((c0 as u16 as u32 | (c1 as u16 as u32) << 16) as i32);
+                        for h in 0..2 {
+                            let a = $load(r0.as_ptr().add(x + h * half) as *const $reg);
+                            let b = $load(r1.as_ptr().add(x + h * half) as *const $reg);
+                            acc[2 * h] = $add(acc[2 * h], $madd($lo(a, b), c));
+                            acc[2 * h + 1] = $add(acc[2 * h + 1], $madd($hi(a, b), c));
+                        }
+                        k += 2;
+                    }
+                    let a = $packs($sra::<19>(acc[0]), $sra::<19>(acc[1]));
+                    let b = $packs($sra::<19>(acc[2]), $sra::<19>(acc[3]));
+                    $store(dp.add(x) as *mut $reg, $fix($packus(a, b)));
+                    x += $step;
+                }
+                for x in x..n {
+                    let mut v = (dither[x & 7] as i32) << 12;
+                    for (r, c) in taps {
+                        v += *r.get_unchecked(x) as i32 * *c as i32;
+                    }
+                    *dp.add(x) = (v >> 19).clamp(0, 255) as u8;
+                }
+            }
+        };
+    }
+
+    #[inline(always)]
+    unsafe fn dither_sse(d: &[u8; 8]) -> (__m128i, __m128i) {
+        let v = |k: usize| (d[k] as i32) << 12;
+        (_mm_set_epi32(v(3), v(2), v(1), v(0)), _mm_set_epi32(v(7), v(6), v(5), v(4)))
+    }
+
+    #[inline(always)]
+    unsafe fn dither_avx(d: &[u8; 8]) -> (__m256i, __m256i) {
+        // each 128-bit lane holds eight samples: both lanes start at a multiple of eight
+        let v = |k: usize| (d[k] as i32) << 12;
+        (
+            _mm256_set_epi32(v(3), v(2), v(1), v(0), v(3), v(2), v(1), v(0)),
+            _mm256_set_epi32(v(7), v(6), v(5), v(4), v(7), v(6), v(5), v(4)),
+        )
+    }
+
+    vertical!(
+        v8_ssse3,
+        "ssse3",
+        16,
+        __m128i,
+        _mm_loadu_si128,
+        _mm_setzero_si128,
+        _mm_set1_epi32,
+        _mm_unpacklo_epi16,
+        _mm_unpackhi_epi16,
+        _mm_madd_epi16,
+        _mm_add_epi32,
+        _mm_srai_epi32,
+        _mm_packs_epi32,
+        _mm_packus_epi16,
+        _mm_storeu_si128,
+        dither_sse,
+        |v| v
+    );
+    vertical!(
+        v8_avx2,
+        "avx2",
+        32,
+        __m256i,
+        _mm256_loadu_si256,
+        _mm256_setzero_si256,
+        _mm256_set1_epi32,
+        _mm256_unpacklo_epi16,
+        _mm256_unpackhi_epi16,
+        _mm256_madd_epi16,
+        _mm256_add_epi32,
+        _mm256_srai_epi32,
+        _mm256_packs_epi32,
+        _mm256_packus_epi16,
+        _mm256_storeu_si256,
+        dither_avx,
+        |v| _mm256_permute4x64_epi64::<0b11_01_10_00>(v)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::filter::{build, Geometry, Kernel};
+    use super::*;
+    use crate::cpu;
+
+    struct Rng(u32);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+            self.0 >> 8
+        }
+    }
+
+    /// The vector forms of the horizontal pass against the definition.
+    #[test]
+    fn horizontal_kernels_agree() {
+        let mut r = Rng(5);
+        for k in [Kernel::DEFAULT, Kernel::Lanczos(3.0), Kernel::Bilinear, Kernel::Point, Kernel::Spline, Kernel::Area]
+        {
+            for (sw, dw) in [(64, 43), (43, 64), (100, 100), (333, 50), (7, 30), (640, 41), (200, 100), (3, 9)] {
+                let a = build(Geometry { src: sw, dst: dw, src_pos: 64, dst_pos: 128 }, k, 1 << 14, 4).unwrap();
+                let f = HFilter8::new(&a);
+                for extreme in [false, true] {
+                    let mut src: Vec<u8> =
+                        (0..sw).map(|_| if extreme { (r.next() & 1) as u8 * 255 } else { r.next() as u8 }).collect();
+                    let want: Vec<i16> = (0..dw)
+                        .map(|i| {
+                            let v: i32 = (0..a.taps)
+                                .map(|t| src[a.pos[i] as usize + t] as i32 * a.coef[i * a.taps + t] as i32)
+                                .sum();
+                            (v >> 7).min(32767) as i16
+                        })
+                        .collect();
+                    src.resize(sw + PADDING, 77);
+                    let mut out = vec![0i16; f.out_len()];
+                    f.run_portable(&src, &mut out);
+                    assert_eq!(out[..dw], want[..], "{k:?} {sw}->{dw} portable");
+                    for t in cpu::available() {
+                        out.fill(0);
+                        f.run(t, &src, &mut out);
+                        assert_eq!(out[..dw], want[..], "{k:?} {sw}->{dw} {t:?}");
+                        let (mut a, mut b) = (vec![0; f.out_len()], vec![0; f.out_len()]);
+                        let blank = vec![0u8; src.len()];
+                        f.run2(t, [&blank, &src], [&mut a, &mut b]);
+                        assert!(a.iter().all(|v| *v == 0) && b[..dw] == want[..], "{k:?} {sw}->{dw} {t:?} pair");
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        out.fill(0);
+                        unsafe { neon::h8_mul(&f, &src, &mut out) };
+                        assert_eq!(out[..dw], want[..], "{k:?} {sw}->{dw} mul");
+                        if std::arch::is_aarch64_feature_detected!("dotprod") {
+                            out.fill(0);
+                            unsafe { neon::h8_dot::<false, 1>(&f, [&src], [&mut out]) };
+                            assert_eq!(out[..dw], want[..], "{k:?} {sw}->{dw} dot");
+                        }
+                    }
+                    // the 16-bit pass with the same samples and shift gives the same
+                    let wide: Vec<i16> = src.iter().map(|v| *v as i16).collect();
+                    for t in cpu::available() {
+                        h16(t, &a, &wide, 7, &mut out[..dw]);
+                        assert_eq!(out[..dw], want[..], "{k:?} {sw}->{dw} 16 bit {t:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picked_samples() {
+        for (sw, dw) in [(640, 427), (640, 100), (64, 640), (1000, 90), (33, 21), (5, 40)] {
+            let g = Geometry { src: sw, dst: dw, src_pos: 128, dst_pos: 128 };
+            let a = build(g, Kernel::Point, 1 << 14, 4).unwrap();
+            let row: Vec<u8> = (0..sw).map(|x| (x * 7 + x / 256) as u8).collect();
+            let mut out = vec![0u8; dw];
+            HFilter8::new(&a).picks().unwrap().run(&row, &mut out);
+            let want: Vec<u8> = a.pos.iter().map(|c| row[*c as usize]).collect();
+            assert_eq!(out, want, "{sw}->{dw}");
+        }
+    }
+
+    #[test]
+    fn vertical_kernels_agree() {
+        let mut r = Rng(9);
+        let dither = [36, 68, 60, 92, 34, 66, 58, 90];
+        for taps in 1..=18usize {
+            for n in [1usize, 7, 16, 17, 31, 40, 63, 64, 100, 171] {
+                let rows: Vec<Vec<i16>> =
+                    (0..taps).map(|_| (0..n).map(|_| (r.next() % 32768) as i16).collect()).collect();
+                let cs: Vec<i16> = (0..taps).map(|_| (r.next() % 3000) as i16 - 1200).collect();
+                let t: Vec<VTap<'_>> = rows.iter().map(|v| &v[..]).zip(cs.iter().copied()).collect();
+                let mut want = vec![0u8; n];
+                v8_portable(&t, &dither, &mut want);
+                for tier in cpu::available() {
+                    let mut out = vec![0u8; n];
+                    v8(tier, &t, &dither, &mut out);
+                    assert_eq!(out, want, "{taps} taps, {n} samples, {tier:?}");
+                    let mut short = vec![0i16; n];
+                    v16(tier, &t, 1 << 18, &mut short);
+                    let mut wide = vec![0i32; n];
+                    v32(tier, &t, 1 << 18, 19, &mut wide);
+                    for (x, v) in wide.iter().enumerate() {
+                        let e: i32 = t.iter().map(|(r, c)| r[x] as i32 * *c as i32).sum();
+                        assert_eq!(*v, (e + (1 << 18)) >> 19);
+                        assert_eq!(short[x], *v as i16);
+                    }
+                }
+            }
+        }
+    }
+}

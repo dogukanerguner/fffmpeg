@@ -3,7 +3,9 @@ use fffmpeg_core::expr::Expr;
 use fffmpeg_core::flog;
 use fffmpeg_core::pixconv;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
-use fffmpeg_core::{AudioData, Error, Frame, MediaType, PixelFormat, Registry, Result, SampleFormat};
+use fffmpeg_core::{
+    AudioData, ColorInfo, ColorRange, Error, Frame, MediaType, PixelFormat, Registry, Result, SampleFormat,
+};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -430,6 +432,8 @@ pub struct GraphOutput {
     pub info: Option<LinkInfo>,
     /// Restrict the pixel format of this output (encoder constraint).
     pub accept: Option<Vec<PixelFormat>>,
+    /// YUV pictures leave this output in full range (`-pix_fmt yuvj420p`).
+    pub full_range: bool,
     pub eof: bool,
     /// Set by the consumer when it wants no more frames.
     pub closed: bool,
@@ -706,6 +710,7 @@ impl Graph {
                 media: g.nodes[node].out_media[pad],
                 info: None,
                 accept: None,
+                full_range: false,
                 eof: false,
                 closed: false,
             });
@@ -718,6 +723,7 @@ impl Graph {
                 media: g.nodes[node].out_media[pad],
                 info: None,
                 accept: None,
+                full_range: false,
                 eof: false,
                 closed: false,
             });
@@ -761,6 +767,7 @@ impl Graph {
         self.inputs.len() == 1
             && self.outputs.len() == 1
             && self.outputs[0].accept.is_none()
+            && !self.outputs[0].full_range
             && self.nodes.iter().all(|n| n.name == "null")
     }
 
@@ -794,6 +801,9 @@ impl Graph {
                 if info.media == MediaType::Video {
                     if let Some(acc) = &self.outputs[o].accept {
                         info.pix_fmt = choose_pix_fmt(info.pix_fmt, acc);
+                    }
+                    if self.outputs[o].full_range && info.pix_fmt.is_yuv() {
+                        info.color.range = ColorRange::Full;
                     }
                 }
                 self.outputs[o].info = Some(info);
@@ -882,7 +892,11 @@ impl Graph {
         let have = infos[0].pix_fmt;
         let mut between: Vec<(usize, usize)> = Vec::new();
         let mut t = node.out_links[0];
+        let mut full = false;
         let want = loop {
+            if let Target::Output(o) = t {
+                full = self.outputs[o].full_range;
+            }
             let accept: Option<Vec<PixelFormat>> = match t {
                 Target::None => return,
                 Target::Output(o) => self.outputs[o].accept.clone(),
@@ -902,6 +916,7 @@ impl Graph {
                     between.push((n, pad));
                     t = self.nodes[n].out_links[0];
                 }
+                _ if full => break have,
                 _ => return,
             }
         };
@@ -909,7 +924,12 @@ impl Graph {
             .iter()
             .all(|&(n, pad)| self.nodes[n].filter.accepted_pix_fmts(pad).is_none_or(|a| a.contains(&want)));
         if passes {
-            self.nodes[i].filter.negotiate_output_pix_fmt(have, want);
+            if full && want.is_yuv() {
+                self.nodes[i].filter.negotiate_full_range();
+            }
+            if want != have {
+                self.nodes[i].filter.negotiate_output_pix_fmt(have, want);
+            }
         }
     }
 
@@ -1025,7 +1045,13 @@ impl Graph {
                         exp.width, exp.height, v.width, v.height
                     )));
                 }
-                if v.format != exp.pix_fmt {
+                let widen = matches!(t, Target::Output(o) if self.outputs[o].full_range)
+                    && exp.pix_fmt.is_yuv()
+                    && !(v.format.is_yuv() && v.color.is_full());
+                if widen {
+                    let color = ColorInfo { range: ColorRange::Full, ..ColorInfo::UNSPECIFIED };
+                    Ok(Frame::Video(pixconv::convert_with(&v, exp.pix_fmt, color)?))
+                } else if v.format != exp.pix_fmt {
                     Ok(Frame::Video(pixconv::convert(&v, exp.pix_fmt)?))
                 } else {
                     Ok(Frame::Video(v))
