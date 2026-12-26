@@ -141,7 +141,7 @@ pub fn apply(
         }
         "ogg" => ogg(media, streams),
         "mp4" | "mov" => mov(media, path, format),
-        "matroska" | "webm" => matroska(media, scan),
+        "matroska" | "webm" => matroska(media, scan, path),
         "mpegts" => mpegts(media, path, scan),
         "flv" => flv(media, scan),
         "avi" => avi(media, scan),
@@ -600,7 +600,44 @@ fn fill_timings(media: &mut Media, start_us: Option<i64>) {
     }
 }
 
-fn matroska(media: &mut Media, scan: Option<&Scan>) {
+/// The last DiscardPadding of a Matroska file, in nanoseconds: the block group of the final
+/// Opus packet carries it, in the last bytes of the file.
+fn matroska_discard_padding(tail: &[u8]) -> Option<i64> {
+    let at = tail.windows(2).rposition(|w| w == [0x75, 0xa2])?;
+    let size = *tail.get(at + 2)?;
+    let n = (size & 0x7f) as usize;
+    if size & 0x80 == 0 || !(1..=8).contains(&n) {
+        return None;
+    }
+    let bytes = tail.get(at + 3..at + 3 + n)?;
+    let mut v = if bytes[0] & 0x80 != 0 { -1i64 } else { 0 };
+    for b in bytes {
+        v = (v << 8) | *b as i64;
+    }
+    // more than a packet of padding is not padding
+    (v > 0 && v < 120_000_000).then_some(v)
+}
+
+fn tail(path: &str, n: u64) -> Vec<u8> {
+    use std::io::{Seek, SeekFrom};
+    let mut buf = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let len = f.metadata().map_or(0, |m| m.len());
+        if f.seek(SeekFrom::Start(len.saturating_sub(n))).is_ok() {
+            let _ = f.take(n).read_to_end(&mut buf);
+        }
+    }
+    buf
+}
+
+fn matroska(media: &mut Media, scan: Option<&Scan>, path: &str) {
+    if media.streams.iter().filter(|s| s.codec_id == CodecId::Opus).count() == 1 {
+        if let Some(ns) = matroska_discard_padding(&tail(path, 16 << 10)) {
+            for s in media.streams.iter_mut().filter(|s| s.codec_id == CodecId::Opus) {
+                s.end_discard = Some(rescale(ns, 48_000, 1_000_000_000));
+            }
+        }
+    }
     for (i, s) in media.streams.iter_mut().enumerate() {
         s.duration_ts = None;
         s.start_pts = match s.media {
@@ -675,6 +712,8 @@ struct Psi {
     maps: Vec<(i64, i64, Vec<i64>)>,
     /// (program number, provider, name)
     services: Vec<(i64, String, String)>,
+    /// (elementary stream pid, format identifier of its registration descriptor)
+    registrations: Vec<(i64, u32)>,
     packet_size: usize,
 }
 
@@ -751,8 +790,18 @@ fn psi(path: &str) -> Psi {
                 let mut b = body.get(4 + info..).unwrap_or(&[]);
                 let mut pids = Vec::new();
                 while b.len() >= 5 {
-                    pids.push((((b[1] & 0x1f) as i64) << 8) | b[2] as i64);
+                    let es_pid = (((b[1] & 0x1f) as i64) << 8) | b[2] as i64;
+                    pids.push(es_pid);
                     let l = ((b[3] & 0x0f) as usize) << 8 | b[4] as usize;
+                    // a registration descriptor names the format of the stream
+                    let mut d = b.get(5..5 + l).unwrap_or(&[]);
+                    while d.len() >= 2 {
+                        let dl = d[1] as usize;
+                        if let (0x05, Some(tag)) = (d[0], d.get(2..6).filter(|_| dl >= 4)) {
+                            out.registrations.push((es_pid, u32::from_le_bytes([tag[0], tag[1], tag[2], tag[3]])));
+                        }
+                        d = d.get(2 + dl..).unwrap_or(&[]);
+                    }
                     b = b.get(5 + l..).unwrap_or(&[]);
                 }
                 out.maps.push((ext, pcr, pids));
@@ -846,6 +895,11 @@ fn mpegts(media: &mut Media, path: &str, scan: Option<&Scan>) {
             .max();
         if let (Some(a), Some(b)) = (start, end) {
             media.format.duration = Some(b - a);
+        }
+    }
+    for st in &mut media.streams {
+        if let Some((_, tag)) = psi.registrations.iter().find(|(pid, _)| st.id == Some(*pid as u64)) {
+            st.codec_tag = *tag;
         }
     }
     for (num, pmt) in &psi.programs {
@@ -970,4 +1024,59 @@ fn lavfi(media: &mut Media, graph: &str) {
     }
     media.format.bit_rate = media.streams.iter().map(|s| s.bit_rate).sum::<Option<i64>>().filter(|b| *b > 0);
     media.format.bit_rate_fixed = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mp3_frame_headers() {
+        // MPEG-1 layer III, 128 kb/s, 44100 Hz, joint stereo
+        let h = mp3_header(&[0xff, 0xfb, 0x90, 0x64]).unwrap();
+        assert_eq!((h.sample_rate, h.bit_rate, h.samples, h.frame_len, h.xing_at), (44100, 128_000, 1152, 417, 36));
+        // MPEG-2 layer III, 64 kb/s, 22050 Hz, mono
+        let h = mp3_header(&[0xff, 0xf3, 0x80, 0xc4]).unwrap();
+        assert_eq!((h.sample_rate, h.bit_rate, h.samples, h.xing_at), (22050, 64_000, 576, 13));
+        assert!(mp3_header(&[0xff, 0xfb, 0xf0, 0x64]).is_none());
+        assert!(mp3_header(&[0x49, 0x44, 0x33, 0x04]).is_none());
+        assert!(mp3_header(&[0xff]).is_none());
+    }
+
+    #[test]
+    fn raw_video_tags_and_rounding() {
+        assert_eq!(super::super::fourcc_string(raw_video_tag("yuv420p")), "I420");
+        assert_eq!(super::super::fourcc_string(raw_video_tag("rgb24")), "RGB[24]");
+        assert_eq!(raw_video_tag("nosuch"), 0);
+        // 2.5 frames of data are three frames, as ffmpeg rounds its estimate
+        assert_eq!(round_div(576_000 * 8 * 25, 46_080_000), 3);
+        assert_eq!(round_div(1, 0), 0);
+        assert_eq!(rescale(441_000, 44_100, 48_000), 405_169);
+    }
+
+    #[test]
+    fn matroska_discard_padding_is_read_from_the_tail() {
+        // BlockGroup tail: DiscardPadding of 13.5 ms, then a seek head entry
+        let tail = [0xa1, 0x81, 0x00, 0x75, 0xa2, 0x84, 0x00, 0xcd, 0xfe, 0x60, 0x1c, 0x53, 0xbb, 0x6b];
+        assert_eq!(matroska_discard_padding(&tail), Some(13_500_000));
+        assert_eq!(rescale(13_500_000, 48_000, 1_000_000_000), 648);
+        // negative, absurd or cut off values are not used
+        assert_eq!(matroska_discard_padding(&[0x75, 0xa2, 0x82, 0xff, 0x00]), None);
+        assert_eq!(matroska_discard_padding(&[0x75, 0xa2, 0x88, 1, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(matroska_discard_padding(&[0x75, 0xa2, 0x84, 0x00]), None);
+        assert_eq!(matroska_discard_padding(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn piped_input_knows_less() {
+        let mut m = Media::default();
+        m.format.format_name = "mp3".into();
+        m.format.duration = Some(5_000_000);
+        m.format.size = Some(81_177);
+        let mut fd = m.clone();
+        piped(&mut fd, true);
+        assert_eq!((fd.format.size, fd.format.duration), (Some(0), Some(5_000_000)));
+        piped(&mut m, false);
+        assert_eq!((m.format.size, m.format.duration), (None, None));
+    }
 }

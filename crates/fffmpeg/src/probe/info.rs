@@ -112,6 +112,8 @@ pub struct StreamInfo {
     pub audio_end: Option<i64>,
     /// The last packet says how many samples to drop.
     pub discard_at_end: bool,
+    /// Samples the container says to drop from the end (Matroska DiscardPadding), exactly.
+    pub end_discard: Option<i64>,
     /// ... and its duration covers only the samples that stay.
     pub trim_last_duration: bool,
     /// Samples per frame when fixed (0 = from the packet).
@@ -504,6 +506,7 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
     let data: &[u8] = first.map(|f| f.data.as_slice()).unwrap_or(&[]);
     match p.codec_id {
         CodecId::H264 => h264_details(info, s, data, scan_reorder),
+        CodecId::Hevc => hevc_details(info, s, data),
         CodecId::Mjpeg => mjpeg_details(info, data),
         CodecId::Png | CodecId::Apng => png_details(info, data),
         CodecId::Gif => {
@@ -676,6 +679,59 @@ fn h264_details(info: &mut StreamInfo, s: &Stream, first: &[u8], scan_reorder: i
     if !sps.frame_mbs_only {
         info.field_order = Some("tt");
     }
+}
+
+/// HEVC: everything ffprobe shows comes from the sequence parameter set, which is in the
+/// `hvcC` record of the container or, for a raw or transport stream, in the first packet.
+fn hevc_details(info: &mut StreamInfo, s: &Stream, first: &[u8]) {
+    use super::hevc;
+    let p = &s.params;
+    let config = hevc::Config::parse(&p.extradata);
+    let configured = config.is_some();
+    let mut nals: Vec<Vec<u8>> = match config {
+        Some(cfg) => cfg.nals,
+        None => h264::annexb_raw_nals(&p.extradata).into_iter().map(|(n, _)| n.to_vec()).collect(),
+    };
+    if !nals.iter().any(|n| hevc::nal_type(n) == hevc::NAL_SPS) {
+        nals = h264::annexb_raw_nals(first).into_iter().map(|(n, _)| n.to_vec()).collect();
+    }
+    info.private.push(("view_ids_available", String::new()));
+    info.private.push(("view_pos_available", String::new()));
+    let sps = nals.iter().find(|n| hevc::nal_type(n) == hevc::NAL_SPS).and_then(|n| hevc::parse_sps(n).ok());
+    let Some(sps) = sps else { return };
+    info.profile = sps.profile_name().map(str::to_string);
+    info.level = sps.level_idc as i64;
+    info.pix_fmt = sps.pix_fmt();
+    info.has_b_frames = sps.reorder as i64;
+    // the field order is only set from a configuration record
+    info.field_order = match (configured, sps.field_seq) {
+        (false, _) => None,
+        (true, true) => Some("tt"),
+        (true, false) => Some("progressive"),
+    };
+    if sps.coded_width > 0 && sps.coded_height > 0 {
+        info.coded_width = sps.coded_width;
+        info.coded_height = sps.coded_height;
+    }
+    if let Some((n, d)) = sps.sar {
+        info.codec_sar = Some((n as i64, d as i64));
+    }
+    info.color_range = Some(if sps.full_range { "pc" } else { "tv" });
+    if let Some(n) = color_name(&PRIMARIES, sps.primaries) {
+        info.color_primaries = Some(n);
+    }
+    if let Some(n) = color_name(&TRANSFERS, sps.transfer) {
+        info.color_transfer = Some(n);
+    }
+    if let Some(n) = color_name(&MATRICES, sps.matrix) {
+        info.color_space = Some(n);
+    }
+    info.chroma_location = if sps.chroma_format_idc == 1 {
+        let loc = sps.chroma_loc.map_or(1, |l| l as usize + 1);
+        CHROMA_LOCATIONS.get(loc).copied().filter(|_| loc > 0)
+    } else {
+        None
+    };
 }
 
 fn mjpeg_details(info: &mut StreamInfo, data: &[u8]) {
@@ -900,6 +956,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
         audio_end: None,
         discard_at_end: p.codec_id == CodecId::Opus && matches!(format.name, "matroska" | "webm"),
         trim_last_duration: false,
+        end_discard: None,
         frame_samples: if p.codec_id == CodecId::Aac && p.profile.is_some_and(|x| x == 4 || x == 28) {
             2048
         } else {

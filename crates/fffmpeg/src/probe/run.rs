@@ -247,7 +247,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
                 // an optional topic follows
                 return Err(Early::Exit(format!("{USAGE}{HELP}")));
             }
-            "version" => return Err(Early::Exit(format!("fffprobe version {VERSION}\n"))),
+            "version" => return Err(Early::Exit(format!("{}\n", version_line()))),
             "L" | "license" => {
                 return Err(Early::Exit(
                     "fffprobe is free software, licensed under the MIT license or the Apache License 2.0.\n".into(),
@@ -352,6 +352,26 @@ fn stdout_writer(path: Option<&str>) -> Result<Box<dyn std::io::Write>, String> 
             }
         },
         None => Ok(Box::new(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()))),
+    }
+}
+
+/// Started as `ffprobe` (a symlink or a renamed binary)?
+fn runs_as_ffprobe() -> bool {
+    std::env::args_os()
+        .next()
+        .map(std::path::PathBuf::from)
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .is_some_and(|name| name == "ffprobe")
+}
+
+/// Tools find the version in the first line of `-version` (`ffprobe version X.Y`): under
+/// the name `ffprobe` the line has that shape and names the ffmpeg release whose command
+/// line fffprobe follows, with its own version behind it.
+fn version_line() -> String {
+    if runs_as_ffprobe() {
+        format!("ffprobe version {}-fffmpeg-{VERSION} Copyright (c) the FFFmpeg developers", crate::FFMPEG_COMPAT)
+    } else {
+        format!("fffprobe version {VERSION}")
     }
 }
 
@@ -1029,6 +1049,45 @@ fn parse_intervals(spec: &str) -> Result<Vec<Interval>, String> {
     Ok(out)
 }
 
+/// Frame a seek to `us` lands on in ffmpeg's YUV4MPEG demuxer: the timestamp is rounded to
+/// the frame grid and the frame before it is read.
+fn y4m_seek_frame(us: i64, rate: Rational) -> i64 {
+    let den = 1_000_000 * rate.den as i128;
+    ((us as i128 * rate.num as i128 * 2 + den) / (2 * den)) as i64 - 1
+}
+
+/// Index of the event ffmpeg's subtitle queue resumes with for a seek to `ts`: `cues` are
+/// (start, duration) in microseconds, in order. Its search never settles on the last event
+/// of several, and events still showing at the one found are included.
+fn subtitle_seek_index(cues: &[(i64, i64)], ts: i64) -> usize {
+    if cues.is_empty() {
+        return 0;
+    }
+    let (mut lo, mut hi) = (0, cues.len() - 1);
+    while hi > lo + 1 {
+        let mid = (lo + hi) / 2;
+        if cues[mid].0 <= ts {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let mut idx = lo;
+    let selected = cues[idx].0;
+    for i in (0..idx).rev() {
+        let (pts, duration) = cues[i];
+        if duration <= 0 {
+            continue;
+        }
+        if pts > selected - duration {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
 struct Reader<'a> {
     cli: &'a Cli,
     media: &'a mut Media,
@@ -1041,7 +1100,9 @@ struct Reader<'a> {
     nb_packets: Vec<u64>,
     nb_frames: Vec<u64>,
     cur_ts: Option<i64>,
+    skip_packets: usize,
     pcm: bool,
+    gif: Option<frames::GifPackets>,
     /// MPEG-TS video packets wait for the next one of their stream, as they do in ffmpeg
     /// where the parser only knows a picture is complete when the next one starts.
     held: Vec<Option<fffmpeg_core::Packet>>,
@@ -1072,7 +1133,10 @@ impl Reader<'_> {
                 };
             }
             match d.read_packet() {
-                Ok(p) => {
+                Ok(mut p) => {
+                    if let Some(gif) = &self.gif {
+                        gif.repacket(&mut p);
+                    }
                     let i = p.stream_index;
                     let parsed = self.hold
                         && self.media.streams.get(i).is_some_and(|s| {
@@ -1100,6 +1164,7 @@ impl Reader<'_> {
 
     fn interval(&mut self, w: &mut Writer, d: &mut dyn Demuxer, iv: &Interval) -> Result<(), Failure> {
         let mut start = None;
+        self.skip_packets = 0;
         if let Some(s) = iv.start {
             let target = if iv.start_is_offset {
                 match self.cur_ts {
@@ -1117,6 +1182,8 @@ impl Reader<'_> {
                 self.media.format.format_name.as_str(),
                 "h264" | "hevc" | "m4v" | "mpegvideo" | "image2" | "mjpeg"
             );
+            // where the demuxer was really sent
+            let mut landed = target;
             let sought = if unseekable {
                 Err(Failure { code: -1, text: "Operation not permitted".into() })
             } else {
@@ -1133,10 +1200,61 @@ impl Reader<'_> {
                 let f = &self.media.format;
                 let end = f.start_time.unwrap_or(0) + f.duration.unwrap_or(i64::MAX / 2);
                 let audio_only = self.media.streams.iter().all(|s| s.media == MediaType::Audio);
-                let last = audio_only
-                    && exact >= end
+                let last = exact >= end
+                    && audio_only
                     && matches!(f.format_name.as_str(), "mp3" | "flac" | "mov,mp4,m4a,3gp,3g2,mj2");
-                d.seek(if last { end - 1 } else { exact }).map_err(|e| Failure::from_error(&e))
+                let rate = self.media.streams.first().map(|s| s.r_frame_rate).filter(|r| r.num > 0 && r.den > 0);
+                let go = match (f.format_name.as_str(), rate) {
+                    _ if last => end - 1,
+                    // frames are counted from the rounded timestamp, one back
+                    ("yuv4mpegpipe", Some(r)) => {
+                        let frame = (y4m_seek_frame(exact, r)).max(0);
+                        frame * 1_000_000 * r.den / r.num
+                    }
+                    _ => exact,
+                };
+                if last {
+                    landed = go;
+                }
+                let mut done = d.seek(go).map_err(|e| Failure::from_error(&e));
+                match f.format_name.as_str() {
+                    // the length of raw AAC is an estimate: past the last packet, ffmpeg's
+                    // index gives that packet
+                    "aac" if done.is_ok() => {
+                        let _ = d.seek(0);
+                        let (mut n, mut last_start) = (0usize, 0i64);
+                        while let Ok(p) = d.read_packet() {
+                            n += 1;
+                            last_start = info::rescale_near(p.pts.unwrap_or(0), p.time_base);
+                        }
+                        if n > 0 && exact >= last_start {
+                            self.skip_packets = n - 1;
+                            landed = 0;
+                            done = d.seek(0).map_err(|e| Failure::from_error(&e));
+                        } else {
+                            done = d.seek(go).map_err(|e| Failure::from_error(&e));
+                        }
+                    }
+                    // nothing is indexed past the last tag
+                    "flv" if exact >= end => self.skip_packets = usize::MAX,
+                    _ => {}
+                }
+                if done.is_ok() && self.text_subtitles {
+                    // ffmpeg keeps the events of a text subtitle file in a queue and seeks in it
+                    let mut cues = Vec::new();
+                    let _ = d.seek(0);
+                    while let Ok(p) = d.read_packet() {
+                        let us = |t: i64| info::rescale_near(t, p.time_base);
+                        cues.push((us(p.pts.unwrap_or(0)), us(p.duration)));
+                        if cues.len() > 1_000_000 {
+                            break;
+                        }
+                    }
+                    let _ = d.seek(0);
+                    self.skip_packets = subtitle_seek_index(&cues, target);
+                    landed = i64::MIN;
+                }
+                done
             };
             if let Err(f) = sought {
                 log_error!("Could not seek to position {target}: {}", f.text);
@@ -1145,7 +1263,7 @@ impl Reader<'_> {
             let video = self.media.streams.iter().any(|s| s.media == MediaType::Video && !s.hidden);
             for (i, dec) in self.decoders.iter_mut().enumerate() {
                 dec.reset(&self.media.streams[i], &self.media.format.format_name);
-                self.packet_state[i].after_seek(&self.media.streams[i], target, video);
+                self.packet_state[i].after_seek(&self.media.streams[i], landed, video);
             }
             self.held.iter_mut().for_each(|h| *h = None);
             self.drained = false;
@@ -1159,6 +1277,10 @@ impl Reader<'_> {
                 break;
             }
             let p = match self.read(d) {
+                Ok(_) if self.skip_packets > 0 => {
+                    self.skip_packets = self.skip_packets.saturating_sub(1);
+                    continue;
+                }
                 Ok(p) => p,
                 Err(Error::Again) => continue,
                 Err(Error::Eof) => break,
@@ -1464,6 +1586,7 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
             nb_packets: vec![0; n],
             nb_frames: vec![0; n],
             cur_ts: media.format.start_time,
+            skip_packets: 0,
             pcm: desc.name == "wav"
                 || media.streams.first().is_some_and(|s| s.codec_name.starts_with("pcm_")) && media.streams.len() == 1,
             held: vec![None; n],
@@ -1472,6 +1595,7 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
             text_subtitles: matches!(desc.name, "srt" | "ass" | "webvtt" | "subviewer" | "microdvd"),
             wait_video: false,
             raw_aac: desc.name == "aac",
+            gif: (desc.name == "gif").then(|| frames::GifPackets::read(&probe_url)).flatten(),
             aac_rate: vec![0; n],
             media: &mut media,
         };
@@ -1566,4 +1690,106 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
     let _ = std::io::stderr().flush();
     let _ = open_demuxer;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intervals_parse_like_ffprobe() {
+        let one = |s: &str| parse_intervals(s).map(|v| v[0]);
+        assert_eq!(one("10").unwrap(), Interval { start: Some(10_000_000), ..Default::default() });
+        assert_eq!(
+            one("+1.5%+#20").unwrap(),
+            Interval {
+                start: Some(1_500_000),
+                start_is_offset: true,
+                end: Some(20),
+                end_is_offset: true,
+                end_is_count: true
+            }
+        );
+        assert_eq!(one("%0:0:2").unwrap(), Interval { end: Some(2_000_000), ..Default::default() });
+        assert_eq!(parse_intervals("1%2,3%+0.5").unwrap().len(), 2);
+        assert_eq!(
+            parse_intervals("abc").unwrap_err(),
+            "Invalid interval start specification 'abc'\nError parsing read interval #0 'abc'"
+        );
+        assert_eq!(
+            parse_intervals("1,2%x").unwrap_err(),
+            "Invalid interval end/duration specification 'x'\nError parsing read interval #1 '2%x'"
+        );
+        assert_eq!(
+            parse_intervals("").unwrap_err(),
+            "Invalid empty interval specification\nError parsing read interval #0 ''"
+        );
+        // a count that is not a number is reported, and the interval reads nothing
+        assert_eq!(one("%+#x").unwrap().end, Some(0));
+    }
+
+    #[test]
+    fn seeks_land_where_ffmpeg_lands() {
+        // three subtitle events: 0.5 s for 1 s, 2 s for 1.2 s, 3.3 s for 0.6 s
+        let cues = [(500_000, 1_000_000), (2_000_000, 1_200_000), (3_300_000, 600_000)];
+        let at = |ts| subtitle_seek_index(&cues, ts);
+        assert_eq!((at(0), at(1_900_000), at(2_000_000), at(3_400_000), at(99_000_000)), (0, 0, 1, 1, 1));
+        assert_eq!(subtitle_seek_index(&[], 5), 0);
+        assert_eq!(subtitle_seek_index(&[(7, 1)], 0), 0);
+        // an event that still shows when the one found starts is read too
+        assert_eq!(subtitle_seek_index(&[(0, 5_000_000), (1_000_000, 500_000), (9_000_000, 1)], 2_000_000), 0);
+        // 25 fps: 0.05 s is frame 0, 0.06 s frame 1, 1.01 s frame 24, 1.02 s frame 25
+        let fps = Rational::new(25, 1);
+        let frame = |us| y4m_seek_frame(us, fps);
+        assert_eq!((frame(50_000), frame(60_000), frame(1_010_000), frame(1_020_000)), (0, 1, 24, 25));
+        assert_eq!(frame(0), -1);
+    }
+
+    #[test]
+    fn stream_specifiers_parse_like_ffmpeg() {
+        let s = parse_stream_spec("a:m:language:eng").unwrap();
+        assert_eq!(s.media, Some(MediaType::Audio));
+        assert_eq!(s.tag, Some(("language".to_string(), Some("eng".to_string()))));
+        let s = parse_stream_spec("v:1").unwrap();
+        assert_eq!((s.media, s.index), (Some(MediaType::Video), Some(1)));
+        assert_eq!(parse_stream_spec("#0x1e0").unwrap().id, Some(0x1e0));
+        assert_eq!(parse_stream_spec("i:256").unwrap().id, Some(256));
+        assert_eq!(parse_stream_spec("p:1:a").unwrap().program, Some(1));
+        assert!(parse_stream_spec("V").unwrap().no_pictures);
+        assert_eq!(parse_stream_spec("2").unwrap().index, Some(2));
+        assert!(parse_stream_spec("x").is_none());
+        assert!(parse_stream_spec("0:v").is_none());
+        assert!(parse_stream_spec("m:").is_none());
+    }
+
+    #[test]
+    fn bitexact_profiles_are_numbers() {
+        assert_eq!(profile_number("h264", "High"), "100");
+        assert_eq!(profile_number("aac", "LC"), "1");
+        assert_eq!(profile_number("vp9", "Profile 0"), "0");
+        assert_eq!(profile_number("mjpeg", "Baseline"), "192");
+    }
+
+    #[test]
+    fn arguments_are_checked_like_ffprobe() {
+        let parse = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let fail = |a: &[&str]| match parse(a) {
+            Err(Early::Fail(m)) => m,
+            _ => panic!("{a:?} should be rejected"),
+        };
+        assert!(parse(&["-v", "error", "in.mp4", "-show_format", "-of", "json"]).is_ok());
+        assert_eq!(
+            fail(&["a.mp4", "b.mp4"]),
+            "Argument 'b.mp4' provided as input filename, but 'a.mp4' was already specified."
+        );
+        assert_eq!(
+            fail(&["-show_entries", "nosuch=1", "a.mp4"]),
+            "No match for section 'nosuch'\nFailed to set value 'nosuch=1' for option 'show_entries': Invalid argument"
+        );
+        assert_eq!(fail(&["-of"]), "Missing argument for option 'of'");
+        assert!(fail(&["-read_intervals", "1%2%3", "a.mp4"])
+            .starts_with("Invalid interval end/duration specification '2%3'"));
+        // nothing is accepted and ignored
+        assert!(fail(&["-show_log", "16", "a.mp4"]).contains("not supported"));
+    }
 }
