@@ -1131,8 +1131,7 @@ pub(crate) fn encode_with(frame: &VideoFrame, o: &EncOptions, extra: &[u8]) -> R
     {
         // ffmpeg always writes pHYs: the pixel aspect ratio with unit 0, or 0:1
         // when it is unknown (1:1 is written as 1:1, which ffprobe reports).
-        let (n, d) =
-            if frame.sar.is_valid() && frame.sar.num > 0 { (frame.sar.num, frame.sar.den) } else { (0, 1) };
+        let (n, d) = if frame.sar.is_valid() && frame.sar.num > 0 { (frame.sar.num, frame.sar.den) } else { (0, 1) };
         let mut phys = [0u8; 9];
         phys[..4].copy_from_slice(&(n.min(u32::MAX as i64) as u32).to_be_bytes());
         phys[4..8].copy_from_slice(&(d.min(u32::MAX as i64) as u32).to_be_bytes());

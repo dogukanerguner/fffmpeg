@@ -133,57 +133,6 @@ fn rgb_rect(f: &mut VideoFrame, x: usize, y: usize, w: usize, h: usize, c: [u8; 
     }
 }
 
-/// 5x7 bitmap font: digits, ':', '.', '-' and space.
-const FONT: [(char, [u8; 7]); 14] = [
-    ('0', [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110]),
-    ('1', [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110]),
-    ('2', [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111]),
-    ('3', [0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110]),
-    ('4', [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010]),
-    ('5', [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110]),
-    ('6', [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110]),
-    ('7', [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000]),
-    ('8', [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110]),
-    ('9', [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100]),
-    (':', [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000]),
-    ('.', [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00110, 0b00110]),
-    ('-', [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000]),
-    (' ', [0; 7]),
-];
-
-/// Draw text with the built-in font; every font pixel becomes a `scale` x `scale` block.
-fn rgb_text(f: &mut VideoFrame, x: usize, y: usize, scale: usize, text: &str, c: [u8; 3]) {
-    let scale = scale.max(1);
-    for (i, ch) in text.chars().enumerate() {
-        let Some((_, glyph)) = FONT.iter().find(|g| g.0 == ch) else { continue };
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..5 {
-                if bits & (0b10000 >> col) != 0 {
-                    rgb_rect(f, x + (i * 6 + col) * scale, y + row * scale, scale, scale, c);
-                }
-            }
-        }
-    }
-}
-
-/// Hue (0..1) to a fully saturated RGB colour.
-fn hue_rgb(h: f64) -> [u8; 3] {
-    let h = (h.rem_euclid(1.0)) * 6.0;
-    let x = (1.0 - ((h % 2.0) - 1.0).abs()) * 255.0;
-    let x = x.round() as u8;
-    match h as u32 {
-        0 => [255, x, 0],
-        1 => [x, 255, 0],
-        2 => [0, 255, x],
-        3 => [0, x, 255],
-        4 => [x, 0, 255],
-        _ => [255, 0, x],
-    }
-}
-
-const BARS_100: [[u8; 3]; 8] =
-    [[255, 255, 255], [255, 255, 0], [0, 255, 255], [0, 255, 0], [255, 0, 255], [255, 0, 0], [0, 0, 255], [0, 0, 0]];
-
 // ------------------------------------------------------------------ color / nullsrc
 
 struct ColorSrc {
@@ -642,42 +591,285 @@ pub fn make_testsrc(o: &Options) -> Result<Box<dyn Filter>> {
 
 // ------------------------------------------------------------------ testsrc2
 
+/// The 8x16 font of the timestamp box (digits, ':' and '.'), one byte per row, MSB left.
+const TS2_FONT: [(char, [u8; 12]); 12] = [
+    ('.', [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18, 0x18]),
+    ('0', [0, 0, 0x3C, 0x66, 0xC3, 0xC3, 0xDB, 0xDB, 0xC3, 0xC3, 0x66, 0x3C]),
+    ('1', [0, 0, 0x18, 0x38, 0x78, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x7E]),
+    ('2', [0, 0, 0x7C, 0xC6, 0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0xC6, 0xFE]),
+    ('3', [0, 0, 0x7C, 0xC6, 0x06, 0x06, 0x3C, 0x06, 0x06, 0x06, 0xC6, 0x7C]),
+    ('4', [0, 0, 0x0C, 0x1C, 0x3C, 0x6C, 0xCC, 0xFE, 0x0C, 0x0C, 0x0C, 0x1E]),
+    ('5', [0, 0, 0xFE, 0xC0, 0xC0, 0xC0, 0xFC, 0x06, 0x06, 0x06, 0xC6, 0x7C]),
+    ('6', [0, 0, 0x38, 0x60, 0xC0, 0xC0, 0xFC, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C]),
+    ('7', [0, 0, 0xFE, 0xC6, 0x06, 0x06, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x30]),
+    ('8', [0, 0, 0x7C, 0xC6, 0xC6, 0xC6, 0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C]),
+    ('9', [0, 0, 0x7C, 0xC6, 0xC6, 0xC6, 0x7E, 0x06, 0x06, 0x06, 0x0C, 0x78]),
+    (':', [0, 0, 0, 0, 0x18, 0x18, 0, 0, 0, 0x18, 0x18, 0]),
+];
+
+/// `floor(a / b + 1/2)` for `b > 0`.
+fn div_round(a: i128, b: i128) -> i64 {
+    (2 * a + b).div_euclid(2 * b) as i64
+}
+
+/// RGB to limited-range BT.601 Y'CbCr, each component rounded to nearest (exact rational
+/// arithmetic, so no colour depends on floating point).
+fn ts2_yuv(c: [u8; 3]) -> [u8; 3] {
+    let (r, g, b) = (c[0] as i128, c[1] as i128, c[2] as i128);
+    let y = 299 * r + 587 * g + 114 * b; // luma * 1000
+    [
+        (16 + div_round(y * 219, 255_000)) as u8,
+        (128 + div_round((1000 * b - y) * 224, 1772 * 255)) as u8,
+        (128 + div_round((1000 * r - y) * 224, 1402 * 255)) as u8,
+    ]
+}
+
+/// The colour wheel of the moving stripe: 1536 steps around the fully saturated hues.
+fn ts2_hue(p: i64) -> [u8; 3] {
+    let p = p.rem_euclid(1536);
+    let f = (p % 256) as u8;
+    match p / 256 {
+        0 => [255, f, 0],
+        1 => [255 - f, 255, 0],
+        2 => [0, 255, f],
+        3 => [0, 255 - f, 255],
+        4 => [f, 0, 255],
+        _ => [255, 0, 255 - f],
+    }
+}
+
+/// `bg` blended towards `c` with an 8 bit alpha, the way ffmpeg's drawing helpers do.
+#[inline]
+fn ts2_blend(bg: u8, c: u8, a: u32) -> u8 {
+    let a = a as u64 * 0x10203;
+    ((bg as u64 * (0x0101_0101 - a) + c as u64 * a) >> 24) as u8
+}
+
+/// A 4:2:0 picture being drawn (width and height are even).
+struct Ts2Canvas<'a> {
+    w: i64,
+    h: i64,
+    y: &'a mut [u8],
+    u: &'a mut [u8],
+    v: &'a mut [u8],
+    ys: usize,
+    cs: usize,
+}
+
+impl Ts2Canvas<'_> {
+    /// Opaque rectangle; the caller passes chroma aligned (even) coordinates.
+    fn rect(&mut self, x: i64, y: i64, w: i64, h: i64, rgb: [u8; 3]) {
+        let c = ts2_yuv(rgb);
+        let (x0, y0) = (x.max(0), y.max(0));
+        let (x1, y1) = ((x + w).min(self.w), (y + h).min(self.h));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        for yy in y0..y1 {
+            let o = yy as usize * self.ys;
+            self.y[o + x0 as usize..o + x1 as usize].fill(c[0]);
+        }
+        let (cx0, cx1) = ((x0 / 2) as usize, ((x1 + 1) / 2) as usize);
+        for yy in y0 / 2..(y1 + 1) / 2 {
+            let o = yy as usize * self.cs;
+            self.u[o + cx0..o + cx1].fill(c[1]);
+            self.v[o + cx0..o + cx1].fill(c[2]);
+        }
+    }
+
+    /// `rect` grown outwards to even coordinates.
+    fn rect_cover(&mut self, x: i64, y: i64, w: i64, h: i64, rgb: [u8; 3]) {
+        let (x0, y0) = (x & !1, y & !1);
+        let (x1, y1) = ((x + w + 1) & !1, (y + h + 1) & !1);
+        self.rect(x0, y0, x1 - x0, y1 - y0, rgb);
+    }
+
+    /// Blend `rgb` through a `mw` x `mh` alpha mask placed at (`x`, `y`). Luma is blended per
+    /// pixel; a chroma sample takes the sum of the mask values it covers, divided by four.
+    fn mask(&mut self, x: i64, y: i64, mw: i64, mh: i64, alpha: &dyn Fn(i64, i64) -> u32, rgb: [u8; 3]) {
+        let c = ts2_yuv(rgb);
+        let (x1, y1) = ((x + mw).min(self.w), (y + mh).min(self.h));
+        let (x0, y0) = (x.max(0), y.max(0));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        for yy in y0..y1 {
+            let o = yy as usize * self.ys;
+            for xx in x0..x1 {
+                let a = alpha(xx - x, yy - y);
+                if a != 0 {
+                    let p = &mut self.y[o + xx as usize];
+                    *p = ts2_blend(*p, c[0], a);
+                }
+            }
+        }
+        for cy in y0 / 2..(y1 + 1) / 2 {
+            for cx in x0 / 2..(x1 + 1) / 2 {
+                let mut sum = 0;
+                for yy in (2 * cy).max(y0)..(2 * cy + 2).min(y1) {
+                    for xx in (2 * cx).max(x0)..(2 * cx + 2).min(x1) {
+                        sum += alpha(xx - x, yy - y);
+                    }
+                }
+                let a = sum / 4;
+                if a != 0 {
+                    let o = cy as usize * self.cs + cx as usize;
+                    self.u[o] = ts2_blend(self.u[o], c[1], a);
+                    self.v[o] = ts2_blend(self.v[o], c[2], a);
+                }
+            }
+        }
+    }
+}
+
+/// ffmpeg's `testsrc2`, reconstructed from its output: colour bars, a rainbow stripe
+/// wandering up and down, a pulsating grey shape, three trains of squares running round a
+/// square track, blocks of noise, a bouncing violet square and a timestamp box.
 struct TestSrc2 {
+    /// The colour bars (the only static part), drawn once.
     background: Option<VideoFrame>,
 }
 
 impl TestSrc2 {
-    fn draw_background(w: usize, h: usize) -> VideoFrame {
-        let mut f = VideoFrame::new(PixelFormat::Rgb24, w, h);
-        for (i, c) in BARS_100.iter().enumerate() {
-            let x0 = i * w / 8;
-            rgb_rect(&mut f, x0, 0, (i + 1) * w / 8 - x0, h / 4, *c);
+    fn draw(c: &mut Ts2Canvas, rate: Rational, n: i64) {
+        let (w, h) = (c.w, c.h);
+        // Time of the frame as the fraction tn / td.
+        let (tn, td) = (n as i128 * rate.den as i128, rate.num as i128);
+        let m = w.min(h);
+
+        // Rainbow stripe: one 16 pixel high piece per pair of columns.
+        if h >= 64 {
+            let l = h - 16;
+            let y_t = div_round(tn * l as i128, 2 * td);
+            let hue_t = div_round(tn * 128, td);
+            for x in (0..w).step_by(2) {
+                let v = (div_round((x * (h / 2)) as i128, w as i128) + y_t).rem_euclid(2 * l);
+                let y = if v > l { 2 * l - v } else { v };
+                let hue = div_round((x * 1536) as i128, w as i128) + hue_t;
+                c.rect(x, (y + 1) & !1, 2, 16, ts2_hue(hue));
+            }
         }
-        // Four ramps: red, green, blue, grey.
-        let (y0, y1) = (h / 4, h / 2);
-        let band_h = ((y1 - y0) / 4).max(1);
-        let stride = f.planes[0].stride;
-        for (y, row) in f.planes[0].data.chunks_mut(stride).enumerate().take(y1).skip(y0) {
-            let band = ((y - y0) / band_h).min(3);
-            for (x, px) in row[..w * 3].chunks_exact_mut(3).enumerate() {
-                let v = (x * 256 / w.max(1)).min(255) as u8;
-                let c = match band {
-                    0 => [v, 0, 0],
-                    1 => [0, v, 0],
-                    2 => [0, 0, v],
-                    _ => [v, v, v],
+
+        // Grey shape in the lower left quarter: bar, column, cross, square (one second each).
+        if w >= 64 && h >= 64 {
+            let (cx, cy) = (w / 4, h / 2 + h / 4);
+            let frac = tn.rem_euclid(td);
+            let tri = if 2 * frac <= td { 2 * frac } else { 2 * td - 2 * frac };
+            let hw = 4 + div_round((m / 4 - 4) as i128 * tri, td);
+            let grey = [128, 128, 128];
+            let second = tn.div_euclid(td).rem_euclid(4);
+            if second == 0 || second == 2 {
+                c.rect_cover(cx - hw, cy - 8, 2 * hw, 16, grey);
+            }
+            if second == 1 || second == 2 {
+                c.rect_cover(cx - 8, cy - hw, 16, 2 * hw, grey);
+            }
+            if second == 3 {
+                c.rect_cover(cx - hw, cy - hw, 2 * hw, 2 * hw, grey);
+            }
+        }
+
+        // Three trains of squares running round a square track at different speeds.
+        if m >= 64 {
+            let (xc, yc) = (3 * w / 4, h / 4);
+            let d = m / 2 - 16;
+            let (lo, hi) = (-(d / 2), d - d / 2);
+            let count = (d / 32).max(4);
+            // Speeds in sides of the track per second, as fractions.
+            for (rgb, sn, sd) in [([187, 187, 68], 1i128, 16i128), ([187, 68, 187], 1, 4), ([68, 187, 187], 1, 1)] {
+                // Position along the track in sides: (tn * sn) / (td * sd) mod 4.
+                let q = td * sd;
+                let r = (tn * sn).rem_euclid(4 * q);
+                let side = r / q;
+                let along = div_round(d as i128 * (r - side * q), q);
+                let (px, py) = match side {
+                    0 => (lo + along, lo),
+                    1 => (hi, lo + along),
+                    2 => (hi - along, hi),
+                    _ => (lo, hi - along),
                 };
-                px.copy_from_slice(&c);
+                // Round half away from zero.
+                let scale = |v: i64, k: i64| {
+                    let q = (2 * (v * k).abs() + count) / (2 * count);
+                    if v < 0 {
+                        -q
+                    } else {
+                        q
+                    }
+                };
+                for j in 0..count {
+                    let (x, y) = (xc + scale(px, count - j), yc + scale(py, count - j));
+                    c.rect(x & !1, y & !1, 8, 8, rgb);
+                }
             }
         }
-        // Lower half: dark blue-grey with a fine checker strip at the very bottom.
-        rgb_rect(&mut f, 0, y1, w, h - y1, [32, 32, 48]);
-        let ch = (h / 16).max(1);
-        for (y, row) in f.planes[0].data.chunks_mut(stride).enumerate().take(h).skip(h - ch) {
-            for (x, px) in row[..w * 3].chunks_exact_mut(3).enumerate() {
-                let v = if (x + y) % 2 == 0 { 255 } else { 0 };
-                px.copy_from_slice(&[v, v, v]);
+
+        // Noise: a checkerboard of 16x16 blocks whose alpha comes from an LCG seeded with n.
+        {
+            let (x0, y0) = ((5 * w + 4) / 8, (5 * h + 4) / 8);
+            let (x1, y1) = ((7 * w + 4) / 8, (7 * h + 4) / 8);
+            let mut state = n as u32;
+            let mut block = [0u8; 256];
+            let mut y = y0;
+            while y + 16 <= y1 {
+                let mut x = x0;
+                while x + 16 <= x1 {
+                    if (x ^ y) & 16 == 0 {
+                        for a in block.iter_mut() {
+                            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            *a = (state >> 24) as u8;
+                        }
+                        c.mask(x, y, 16, 16, &|i, j| block[(j * 16 + i) as usize] as u32, [0, 255, 128]);
+                    }
+                    x += 16;
+                }
+                y += 16;
             }
+        }
+
+        // Violet square bouncing off the edges.
+        if w >= 16 && h >= 16 {
+            let bounce = |k: i128, span: i64| {
+                let q = td * 233;
+                let r = (tn * k).rem_euclid(2 * q);
+                let r = if r > q { 2 * q - r } else { r };
+                div_round(r * span as i128, q)
+            };
+            let (x, y) = (bounce(55, w - 8), bounce(89, h - 8));
+            c.rect(x & !1, y & !1, 8, 8, [128, 0, 255]);
+        }
+
+        // Timestamp and frame number on a darkened box.
+        c.mask(2, 2, 100, 36, &|_, _| 192, [0, 0, 0]);
+        let ms = div_round(tn * 1000, td);
+        let stamp = format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+        let number = format!("{n:12}");
+        for (text, y) in [(&stamp, 4), (&number, 20)] {
+            for (i, ch) in text.chars().enumerate() {
+                let Some((_, glyph)) = TS2_FONT.iter().find(|g| g.0 == ch) else { continue };
+                let alpha = |x: i64, y: i64| -> u32 {
+                    let row = glyph.get(y as usize).copied().unwrap_or(0);
+                    if row & (0x80 >> x) != 0 {
+                        255
+                    } else {
+                        0
+                    }
+                };
+                c.mask(4 + 8 * i as i64, y, 8, 16, &alpha, [255, 128, 0]);
+            }
+        }
+    }
+
+    fn draw_background(w: usize, h: usize) -> VideoFrame {
+        let mut f = VideoFrame::new(PixelFormat::Yuv420p, w, h);
+        let bars: [[u8; 3]; 6] = [[255, 0, 0], [0, 255, 0], [255, 255, 0], [0, 0, 255], [255, 0, 255], [0, 255, 255]];
+        let (ys, cs) = (f.planes[0].stride, f.planes[1].stride);
+        let [py, pu, pv] = &mut f.planes[..] else { return f };
+        let mut c = Ts2Canvas { w: w as i64, h: h as i64, y: &mut py.data, u: &mut pu.data, v: &mut pv.data, ys, cs };
+        let edge = |i: i64| ((i * w as i64 + 3) / 6 + 1) & !1;
+        for (i, rgb) in bars.iter().enumerate() {
+            let (x0, x1) = (edge(i as i64), edge(i as i64 + 1));
+            c.rect(x0, 0, x1 - x0, h as i64, *rgb);
         }
         f
     }
@@ -687,47 +879,44 @@ impl Render for TestSrc2 {
     fn format(&self) -> PixelFormat {
         PixelFormat::Yuv420p
     }
+    // ffmpeg leaves these frames untagged.
+    fn color(&self) -> ColorInfo {
+        ColorInfo::UNSPECIFIED
+    }
     fn prepare(&mut self, base: &SrcBase) -> Result<()> {
         self.background = Some(Self::draw_background(base.w, base.h));
         Ok(())
     }
     fn render(&mut self, base: &SrcBase, n: i64) -> Result<VideoFrame> {
         let (w, h) = (base.w, base.h);
-        if self.background.is_none() {
-            self.background = Some(Self::draw_background(w, h));
-        }
-        let mut f = self.background.clone().unwrap();
-        let y1 = h / 2;
-        let low_h = h - y1 - (h / 16).max(1);
-        // A square bouncing around the lower half, changing colour as it goes.
-        let size = (low_h / 4).max(2).min(w.max(2) / 2);
-        let bounce = |pos: i64, span: usize| -> usize {
-            if span == 0 {
-                return 0;
-            }
-            let period = 2 * span as i64;
-            let p = pos.rem_euclid(period);
-            (if p > span as i64 { period - p } else { p }) as usize
+        let mut f = match &self.background {
+            Some(b) => b.clone(),
+            None => Self::draw_background(w, h),
         };
-        let bx = bounce(n * 3, w.saturating_sub(size));
-        let by = y1 + bounce(n * 2, low_h.saturating_sub(size));
-        rgb_rect(&mut f, bx, by, size, size, hue_rgb(n as f64 / 100.0));
-        // A vertical line sweeping across the whole picture.
-        let lx = (n * 5).rem_euclid(w.max(1) as i64) as usize;
-        rgb_rect(&mut f, lx, y1, 2.min(w - lx), low_h, [255, 255, 255]);
-        // Timestamp and frame number.
-        let us = n as i128 * 1_000_000 * base.rate.den as i128 / base.rate.num.max(1) as i128;
-        let ms = (us / 1000) as i64;
-        let stamp = format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000);
-        let scale = (w / (12 * 6 + 4)).min(low_h / 20).max(1);
-        rgb_text(&mut f, 2 * scale, y1 + scale, scale, &stamp, [255, 255, 0]);
-        rgb_text(&mut f, 2 * scale, y1 + 9 * scale, scale, &format!("{n}"), [255, 255, 255]);
-        fffmpeg_core::pixconv::convert_with(&f, PixelFormat::Yuv420p, self.color())
+        let (ys, cs) = (f.planes[0].stride, f.planes[1].stride);
+        if let [py, pu, pv] = &mut f.planes[..] {
+            let mut c =
+                Ts2Canvas { w: w as i64, h: h as i64, y: &mut py.data, u: &mut pu.data, v: &mut pv.data, ys, cs };
+            Self::draw(&mut c, base.rate, n);
+        }
+        Ok(f)
     }
 }
 
 pub fn make_testsrc2(o: &Options) -> Result<Box<dyn Filter>> {
-    boxed(parse_base(o, (320, 240))?, TestSrc2 { background: None })
+    let mut base = parse_base(o, (320, 240))?;
+    // `alpha` only shows in formats with an alpha plane; this source produces yuv420p,
+    // where ffmpeg's picture is the same for every value.
+    if let Some(a) = get(o, &["alpha"]) {
+        a.parse::<u8>().map_err(|_| Error::arg(format!("invalid alpha '{a}' (0-255)")))?;
+    }
+    // 4:2:0 needs even dimensions: ffmpeg rounds the requested size down.
+    base.w &= !1;
+    base.h &= !1;
+    if base.w == 0 || base.h == 0 {
+        return Err(Error::arg(format!("Picture size {}x{} is invalid", base.w, base.h)));
+    }
+    boxed(base, TestSrc2 { background: None })
 }
 
 // ------------------------------------------------------------------ mandelbrot
@@ -1103,6 +1292,51 @@ mod tests {
         assert_eq!(frames[0].planes[0].data.len(), 17 * 13 * 3);
         let (_, frames) = pull_all("testsrc", "s=81x3:d=1:decimals=9", 30);
         assert_eq!(frames.len(), 25);
+    }
+
+    /// FNV-1a over the three planes, as written by `-f rawvideo`.
+    fn fnv(f: &VideoFrame) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        for p in &f.planes {
+            for &b in &p.data {
+                h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+        }
+        h
+    }
+
+    /// Frames of ffmpeg 8.1 (`-f lavfi -i testsrc2=... -f rawvideo`), hashed with `fnv`.
+    #[test]
+    fn testsrc2_matches_ffmpeg() {
+        let cases: [(&str, &[(usize, u64)]); 7] = [
+            (
+                "s=320x240:r=25",
+                &[(0, 0x569b5693f60bc29a), (1, 0x28b4822ddb1cb6cd), (37, 0xc815f4552cbfbe6), (113, 0x3d2f4f681ed04fc3)],
+            ),
+            ("s=330x250:r=10", &[(23, 0x58144d5575dc6cfd)]),
+            ("s=100x300:r=30000/1001", &[(2, 0x51b078b82d5843a7), (77, 0xc5ca7d7847630454)]),
+            ("s=64x48:r=10", &[(7, 0x828a6ddd4d54dc69)]),
+            ("s=854x480:r=24", &[(100, 0xbe4fa26d4a6bbb03)]),
+            // Odd sizes are rounded down to even ones.
+            ("s=17x33:r=5", &[(3, 0xd1a2866214e22a93)]),
+            ("s=200x100:r=10", &[(15, 0x7ec8bac5068ea42e)]),
+        ];
+        for (args, want) in cases {
+            let last = want.iter().map(|w| w.0).max().unwrap();
+            let (li, frames) = pull_all("testsrc2", args, last + 1);
+            assert_eq!(li.color.range, ColorRange::Unspecified, "{args}");
+            for (n, hash) in want {
+                assert_eq!(fnv(&frames[*n]), *hash, "{args} frame {n}");
+            }
+        }
+        let (li, _) = pull_all("testsrc2", "s=17x33", 1);
+        assert_eq!((li.width, li.height), (16, 32));
+        assert!(reg().make_filter("testsrc2", "s=1x1").is_err());
+        assert!(reg().make_filter("testsrc2", "alpha=300").is_err());
+        // Tiny pictures: no panic.
+        for s in ["2x2", "2x400", "400x2", "16x16", "62x66", "66x62"] {
+            pull_all("testsrc2", &format!("s={s}"), 30);
+        }
     }
 
     #[test]
