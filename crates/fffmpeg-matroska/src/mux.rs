@@ -249,6 +249,10 @@ impl MatroskaMuxer {
                 let v = ebml::begin_master(b, id::VIDEO);
                 ebml::put_uint(b, id::PIXEL_WIDTH, par.width as u64);
                 ebml::put_uint(b, id::PIXEL_HEIGHT, par.height as u64);
+                if tr.codec == CodecId::RawVideo {
+                    // ffmpeg marks its uncompressed video as progressive (FlagInterlaced = 2).
+                    ebml::put_uint(b, id::FLAG_INTERLACED, 2);
+                }
                 let sar = par.sar;
                 if sar.num > 0 && sar.den > 0 && sar.num != sar.den && par.width > 0 && par.height > 0 {
                     // Display size in pixels with the exact ratio: scale both dimensions by the

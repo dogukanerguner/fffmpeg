@@ -230,7 +230,7 @@ pub(crate) fn parse(data: &[u8], header_only: bool) -> Result<Parsed<'_>> {
                 if body.len() >= 9 {
                     let x = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as i64;
                     let y = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as i64;
-                    if x > 0 && y > 0 && x != y {
+                    if x > 0 && y > 0 {
                         out.sar = Rational::new(x, y).reduced();
                     }
                 }
@@ -1128,10 +1128,14 @@ pub(crate) fn encode_with(frame: &VideoFrame, o: &EncOptions, extra: &[u8]) -> R
     ihdr[8] = depth;
     ihdr[9] = color;
     put_chunk(&mut out, b"IHDR", &ihdr);
-    if frame.sar.is_valid() && frame.sar.num > 0 && frame.sar.num != frame.sar.den {
+    {
+        // ffmpeg always writes pHYs: the pixel aspect ratio with unit 0, or 0:1
+        // when it is unknown (1:1 is written as 1:1, which ffprobe reports).
+        let (n, d) =
+            if frame.sar.is_valid() && frame.sar.num > 0 { (frame.sar.num, frame.sar.den) } else { (0, 1) };
         let mut phys = [0u8; 9];
-        phys[..4].copy_from_slice(&(frame.sar.num.min(u32::MAX as i64) as u32).to_be_bytes());
-        phys[4..8].copy_from_slice(&(frame.sar.den.min(u32::MAX as i64) as u32).to_be_bytes());
+        phys[..4].copy_from_slice(&(n.min(u32::MAX as i64) as u32).to_be_bytes());
+        phys[4..8].copy_from_slice(&(d.min(u32::MAX as i64) as u32).to_be_bytes());
         put_chunk(&mut out, b"pHYs", &phys);
     }
     if color == 3 {
