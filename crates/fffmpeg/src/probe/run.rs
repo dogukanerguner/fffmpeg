@@ -247,7 +247,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
                 // an optional topic follows
                 return Err(Early::Exit(format!("{USAGE}{HELP}")));
             }
-            "version" => return Err(Early::Exit(format!("fffprobe version {VERSION}\n"))),
+            "version" => return Err(Early::Exit(format!("{}\n", version_line()))),
             "L" | "license" => {
                 return Err(Early::Exit(
                     "fffprobe is free software, licensed under the MIT license or the Apache License 2.0.\n".into(),
@@ -352,6 +352,26 @@ fn stdout_writer(path: Option<&str>) -> Result<Box<dyn std::io::Write>, String> 
             }
         },
         None => Ok(Box::new(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()))),
+    }
+}
+
+/// Started as `ffprobe` (a symlink or a renamed binary)?
+fn runs_as_ffprobe() -> bool {
+    std::env::args_os()
+        .next()
+        .map(std::path::PathBuf::from)
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        .is_some_and(|name| name == "ffprobe")
+}
+
+/// Tools find the version in the first line of `-version` (`ffprobe version X.Y`): under
+/// the name `ffprobe` the line has that shape and names the ffmpeg release whose command
+/// line fffprobe follows, with its own version behind it.
+fn version_line() -> String {
+    if runs_as_ffprobe() {
+        format!("ffprobe version {}-fffmpeg-{VERSION} Copyright (c) the FFFmpeg developers", crate::FFMPEG_COMPAT)
+    } else {
+        format!("fffprobe version {VERSION}")
     }
 }
 
