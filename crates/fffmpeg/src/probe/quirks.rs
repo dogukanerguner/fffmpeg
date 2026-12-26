@@ -140,7 +140,7 @@ pub fn apply(
             }
         }
         "ogg" => ogg(media, streams),
-        "mp4" | "mov" => mov(media, path, format),
+        "mp4" | "mov" => mov(media, path, format, scan),
         "matroska" | "webm" => matroska(media, scan, path),
         "mpegts" => mpegts(media, path, scan),
         "flv" => flv(media, scan),
@@ -498,9 +498,20 @@ fn ogg(media: &mut Media, streams: &[Stream]) {
 // ---------------------------------------------------------------------------------------
 // MOV / MP4
 
-fn mov(media: &mut Media, path: &str, format: &FormatDesc) {
+fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) {
     let movie = mp4meta::read(path);
-    for s in &mut media.streams {
+    for (i, s) in media.streams.iter_mut().enumerate() {
+        // the base frame rate is the one all sample durations are multiples of
+        if let (MediaType::Video, Some(sc)) = (s.media, scan) {
+            let tb = sc.first.get(i).and_then(|p| p.as_ref()).map(|p| p.time_base).filter(|tb| tb.is_valid());
+            let step = sc.dts_step.get(i).copied().unwrap_or(0);
+            if let (Some(tb), true) = (tb, step > 0 && s.disposition & super::info::DISP_ATTACHED_PIC == 0) {
+                let rate = Rational::new(tb.den, tb.num * step).reduced();
+                if rate.num > 0 && rate.den > 0 {
+                    s.r_frame_rate = rate;
+                }
+            }
+        }
         if let Some(rot) = remove_tag(&mut s.tags, "rotate").and_then(|r| r.parse::<i32>().ok()) {
             let one = 1 << 16;
             let m = match rot.rem_euclid(360) {
@@ -519,6 +530,10 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc) {
         let quicktime = movie.as_ref().is_some_and(|m| m.quicktime);
         // ffmpeg's order: language, handler_name, vendor_id, encoder, then the rest
         let mut tags = Vec::new();
+        remove_tag(&mut s.tags, "creation_time");
+        if let Some(c) = mp4meta::creation_time(t.created) {
+            tags.push(("creation_time".to_string(), c));
+        }
         let old_lang = remove_tag(&mut s.tags, "language");
         if let Some(l) = t.language.clone().or(old_lang) {
             tags.push(("language".to_string(), l));

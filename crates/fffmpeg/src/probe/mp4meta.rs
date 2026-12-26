@@ -16,6 +16,8 @@ pub struct Track {
     /// Compressor name of a video sample description.
     pub compressor: String,
     pub timescale: u32,
+    /// `mdhd` creation time, seconds since 1904 (0: not set).
+    pub created: u64,
     pub duration: u64,
     pub samples: u64,
     /// Sum of the sample sizes.
@@ -95,10 +97,12 @@ fn track(body: &[u8], quicktime: bool) -> Option<Track> {
     let mdia = boxes(find(&top, b"mdia")?);
     let mdhd = find(&mdia, b"mdhd")?;
     let lang_at = if *mdhd.first()? == 1 {
+        t.created = be64(mdhd, 4)?;
         t.timescale = be32(mdhd, 20)?;
         t.duration = be64(mdhd, 24)?;
         32
     } else {
+        t.created = be32(mdhd, 4)? as u64;
         t.timescale = be32(mdhd, 12)?;
         t.duration = be32(mdhd, 16)? as u64;
         20
@@ -200,4 +204,37 @@ pub fn read(path: &str) -> Option<Movie> {
         pos += size;
     }
     None
+}
+
+/// A QuickTime time (seconds since 1904) as ffmpeg prints it; `None` when it is not set.
+pub fn creation_time(t: u64) -> Option<String> {
+    if t == 0 {
+        return None;
+    }
+    // some writers store Unix time
+    let unix = if t >= 2_082_844_800 { t - 2_082_844_800 } else { t } as i64;
+    let (days, secs) = (unix.div_euclid(86400), unix.rem_euclid(86400));
+    // days since 1970 to a civil date
+    let z = days + 719_468;
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    (1970..=9999)
+        .contains(&y)
+        .then(|| format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.000000Z", secs / 3600, secs / 60 % 60, secs % 60))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn creation_times() {
+        // 2024-01-02 03:04:05 UTC is 1704164645 in Unix time
+        assert_eq!(super::creation_time(1_704_164_645 + 2_082_844_800).as_deref(), Some("2024-01-02T03:04:05.000000Z"));
+        assert_eq!(super::creation_time(0), None);
+        assert_eq!(super::creation_time(2_082_844_800 + 951_782_400).as_deref(), Some("2000-02-29T00:00:00.000000Z"));
+    }
 }
