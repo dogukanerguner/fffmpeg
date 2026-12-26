@@ -18,7 +18,7 @@ use crate::pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelFormat, PixelKind};
 use rayon::prelude::*;
 
 mod kernels;
-use kernels::{Rgb2Yuv, RgbLayout, Yuv2Rgb};
+use kernels::{Rgb2Yuv, RgbLayout, Yuv2Rgb, YuvModel};
 
 /// Below this many pixels (just above 1920x1080) a conversion runs on the calling
 /// thread: such a picture takes a fraction of a millisecond, less than it costs to
@@ -246,8 +246,26 @@ where
     }
 }
 
+/// The conversion swscale applies to an 8-bit planar YUV picture of this geometry when
+/// it only changes the pixel format (what ffmpeg's automatically inserted scaler does).
+///
+/// Sources without chroma subsampling are converted at full chroma resolution. The
+/// others repeat every chroma sample over the pixels it covers: by the vector
+/// arithmetic when the width is a multiple of 16 and the height is even, by the tables
+/// otherwise. (swscale sends odd heights, and subsamplings other than 4:2:0 / 4:2:2,
+/// through its scaler, which interpolates the chroma; those are converted with the
+/// table arithmetic here and can differ from it by rounding and at chroma edges.)
+fn yuv_model(src: &VideoFrame) -> YuvModel {
+    let d = src.format.desc();
+    match (d.log2_cw, d.log2_ch) {
+        (0, 0) => YuvModel::Full,
+        (1, 0 | 1) if src.width % 16 == 0 && src.height % 2 == 0 => YuvModel::Arith,
+        _ => YuvModel::Table,
+    }
+}
+
 fn yuv8_to_rgb8(src: &VideoFrame, dst: &mut VideoFrame, lay: RgbLayout) {
-    let k = Yuv2Rgb::new(&src.color);
+    let k = Yuv2Rgb::new(&src.color, yuv_model(src));
     let d = src.format.desc();
     let (cw, ch) = (d.log2_cw as usize, d.log2_ch as usize);
     let (w, h) = (src.width, src.height);
@@ -1048,7 +1066,7 @@ mod tests {
                 src.color.range = if n % 2 == 0 { ColorRange::Limited } else { ColorRange::Full };
                 let got = convert(&src, rgb).unwrap();
                 // reference: the scalar kernel, one row at a time
-                let (k, lay, d) = (Yuv2Rgb::new(&src.color), layout(rgb).unwrap(), yuv.desc());
+                let (k, lay, d) = (Yuv2Rgb::new(&src.color, yuv_model(&src)), layout(rgb).unwrap(), yuv.desc());
                 let cwidth = yuv.plane_width(1, w);
                 let mut want = vec![0u8; w * h * lay.bpp];
                 for (y, row) in want.chunks_exact_mut(w * lay.bpp).enumerate() {
@@ -1199,8 +1217,9 @@ mod tests {
                 assert_eq!(c.color, convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap().color);
                 let c = convert(&c, PixelFormat::Yuv420p).unwrap();
                 assert_eq!(plane_diff(&c, &convert_with(&rgb, PixelFormat::Yuv420p, full).unwrap()), 0);
-                // and stay within a level of the floating point path
-                assert!(plane_diff(&a, &generic(&semi, PixelFormat::Bgra, ColorInfo::UNSPECIFIED)) <= 1);
+                // and stay close to the floating point path (swscale's table conversion,
+                // which these reproduce, is up to three levels away from the exact value)
+                assert!(plane_diff(&a, &generic(&semi, PixelFormat::Bgra, ColorInfo::UNSPECIFIED)) <= 3);
             }
         }
     }
