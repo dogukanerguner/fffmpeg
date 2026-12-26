@@ -821,7 +821,7 @@ impl VideoFilter for SignalStats {
                 maskv |= *v;
                 let (du, dv) = (*u as f32 - 128.0, *v as f32 - 128.0);
                 let sat = du.hypot(dv) as usize;
-                let hue = ((180.0 / std::f64::consts::PI) * du.atan2(dv) as f64 + 180.0).floor() as i64;
+                let hue = ((du as f64).atan2(dv as f64) * (180.0 / std::f64::consts::PI) + 180.0).floor() as i64;
                 // 360 degrees wraps to 0.
                 let hue = hue.rem_euclid(360) as usize;
                 hsat[sat.min(255)] += 1;
@@ -1137,6 +1137,15 @@ mod tests {
         let out = run_ok("idet", "half_life=5", flat);
         assert_eq!(meta(&out[2], "lavfi.idet.single.current_frame"), Some("undetermined"));
         assert_eq!(meta(&out[2], "lavfi.idet.single.undetermined"), Some("2.63"));
+    }
+
+    #[test]
+    fn signalstats_hue_wraps_at_360_degrees() {
+        // U = 128 with V below 128 is exactly 360 degrees, which ffmpeg reports as 0.
+        let f = solid(PixelFormat::Yuv444p, 16, 16, &[128, 128, 100]);
+        let out = run_ok("signalstats", "", vec![f]);
+        assert_eq!(meta(&out[0], "lavfi.signalstats.HUEMED"), Some("0"));
+        assert_eq!(meta(&out[0], "lavfi.signalstats.HUEAVG"), Some("0"));
     }
 
     #[test]
