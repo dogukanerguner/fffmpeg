@@ -542,7 +542,8 @@ jobs:
       - name: "scoop bucket add, scoop install fffmpeg"
         shell: pwsh
         run: |
-          scoop bucket add fffmpeg "$env:RUNNER_TEMP\bucket-repo"
+          # Scoop takes a URL, not a path: file:///D:/a/_temp/bucket-repo
+          scoop bucket add fffmpeg ("file:///" + ("$env:RUNNER_TEMP\bucket-repo" -replace '\\', '/'))
           if ($LASTEXITCODE -ne 0) { exit 1 }
           scoop install fffmpeg/fffmpeg
           if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -611,8 +612,9 @@ jobs:
       - name: winget uninstall
         shell: pwsh
         run: |
-          winget uninstall --id dogukanerguner.FFFmpeg --disable-interactivity
+          winget uninstall --id dogukanerguner.FFFmpeg --accept-source-agreements --disable-interactivity
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Test-Path "$env:LOCALAPPDATA\Microsoft\WinGet\Links\fffmpeg.exe") { Write-Host '::error::fffmpeg.exe is left behind'; exit 1 }
 
   # cargo binstall: the [package.metadata.binstall] table of crates/fffmpeg/Cargo.toml
   # must lead to the release archives (no compilation).

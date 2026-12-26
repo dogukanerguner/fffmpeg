@@ -218,9 +218,26 @@ The installer downloads the prebuilt `fffmpeg` and `fffprobe` of the latest
 [release](https://github.com/dogukanerguner/fffmpeg/releases), verifies the SHA-256 checksum and
 copies the two binaries to `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\fffmpeg\bin`). It does
 not use `sudo` or administrator rights and does not edit your `PATH`; if the directory is not on it,
-the installer prints the line to add. Set `FFFMPEG_VERSION=v0.1.0` to install a specific release and
+the installer prints the line to add. Set `FFFMPEG_VERSION=v0.1.1` to install a specific release and
 `FFFMPEG_INSTALL_DIR=/some/dir` to choose the directory. You can also download the archive for your
-platform from the release page and check it against `SHA256SUMS` yourself.
+platform from the release page and check it against `SHA256SUMS` yourself. A system without `curl`
+(Alpine) can use `wget -qO- https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh`.
+
+**Other ways to install the same prebuilt binaries**
+
+| | Command | Notes |
+|---|---|---|
+| Homebrew (macOS, Linux) | `brew install dogukanerguner/fffmpeg/fffmpeg` | Installs in seconds, nothing is compiled. `brew install dogukanerguner/fffmpeg/fffmpeg-source` builds from source instead (several minutes) and adds the SVT-AV1 encoder. |
+| Scoop (Windows) | `scoop bucket add fffmpeg https://github.com/dogukanerguner/fffmpeg`<br>`scoop install fffmpeg/fffmpeg` | Or without a bucket: `scoop install https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/bucket/fffmpeg.json` |
+| cargo-binstall | `cargo binstall --git https://github.com/dogukanerguner/fffmpeg fffmpeg` | Downloads the release archive; does not compile. |
+| Debian / Ubuntu | `sudo apt install ./fffmpeg_<version>_amd64.deb` (or `_arm64.deb`) | Releases after 0.1.1. Download the file from the release page. Installs to `/usr/bin`. Needs glibc 2.28 (Debian 10, Ubuntu 20.04, or later). There is no apt repository: updates are a new download. |
+| Fedora / RHEL / openSUSE | `sudo dnf install ./fffmpeg-<version>-1.x86_64.rpm` (or `.aarch64.rpm`) | Releases after 0.1.1. Same contents and limits as the `.deb`. No yum repository. |
+| Container | `docker run --rm -v "$PWD":/work ghcr.io/dogukanerguner/fffmpeg -i in.mp4 out.webm` | Releases after 0.1.1. amd64 and arm64; holds the two static binaries and nothing else (no shell). `fffprobe`: add `--entrypoint fffprobe`. |
+
+The crates are not on crates.io (`cargo install fffmpeg` does not work; use the `--git` forms on this
+page), and FFFmpeg is not in homebrew-core, the Scoop main bucket, winget's community repository or
+any distribution's package repository. A winget manifest is kept in `packaging/winget` and is checked
+in CI with `winget validate` and a local `winget install --manifest`, but it has not been submitted.
 
 | Platform | Requirements | Not in the prebuilt binary (needs a source build) |
 |---|---|---|
@@ -228,18 +245,29 @@ platform from the release page and check it against `SHA256SUMS` yourself.
 | macOS, Intel | macOS 11 or newer (hardware encode not verified) | SVT-AV1, libx264 |
 | Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
 | Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server only) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. Releases after 0.1.1 | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Windows ARM64 | none; there is no native build: the installer and Scoop install the x86-64 build, which Windows runs under emulation (tested on the Windows 11 ARM CI machine) | as Windows x86-64 |
 
 The binaries depend on nothing but the operating system (on Linux only glibc, on macOS only system
-frameworks). Two encoders are left out of them on every platform:
+frameworks). On Linux the installer picks the build by itself: the glibc build where glibc is 2.28 or
+newer, the static build (`*-unknown-linux-musl`, linked statically, with the mimalloc allocator)
+everywhere else; `FFFMPEG_LIBC=musl` or `=gnu` overrides the choice. glibc 2.28 is a real limit: the
+glibc build does not start on glibc 2.27 (Ubuntu 18.04), which CI checks along with the installer
+on Debian 10 to 13, Ubuntu 20.04 to 24.04, Alma 8, Rocky 9, Fedora, openSUSE Leap, Amazon Linux,
+Arch and Alpine.
+
+Two encoders are left out of the prebuilt binaries on every platform:
 
 * **SVT-AV1** (`libsvtav1`): it is linked from a shared library that a clean machine does not have.
-  The prebuilt binaries encode AV1 with rav1e, which is much slower.
+  The prebuilt binaries encode AV1 with rav1e, which is much slower. (The Homebrew formula
+  `fffmpeg-source` links Homebrew's SVT-AV1.)
 * **x264** (`libx264`): libx264 is GPL and the prebuilt binaries are MIT / Apache-2.0. They encode
   H.264 with OpenH264, and with VideoToolbox on macOS. **If you need libx264 output (for example
   byte-identical streams to ffmpeg's), build from source** on a machine that has x264 installed.
 
-Alpine / musl and other CPU architectures have no prebuilt binary; build from source there.
+Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
+Android) have no prebuilt binary; build from source there.
 
 **From source**
 
