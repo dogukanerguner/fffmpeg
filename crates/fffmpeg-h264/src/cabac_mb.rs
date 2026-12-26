@@ -10,12 +10,26 @@ static CBF_BASE: [u16; 5] = [85, 89, 93, 97, 101];
 static ABS_BASE: [u16; 6] = [227, 237, 247, 257, 266, 426];
 
 impl Ctx {
+    /// One decision on `state` with the instructions the CPU has: a test per bin
+    /// (always the same way), for decisions that are shorter with BMI2 and LZCNT.
+    #[inline(always)]
+    fn decide(&mut self, state: &mut crate::cabac::State) -> u32 {
+        if cfg!(target_arch = "x86_64") && self.dsp.bmi {
+            self.cabac.decode_reg_x::<true>(state)
+        } else {
+            self.cabac.decode_reg_x::<false>(state)
+        }
+    }
+
     #[inline(always)]
     fn bin(&mut self, ctx: usize) -> u32 {
         debug_assert!(ctx < self.cabac_state.len());
         // SAFETY: every context index used by this module is below NUM_CTX.
-        let st = unsafe { self.cabac_state.get_unchecked_mut(ctx) };
-        self.cabac.decode(st)
+        let mut state = unsafe { *self.cabac_state.get_unchecked(ctx) };
+        let bin = self.decide(&mut state);
+        // SAFETY: as above.
+        unsafe { *self.cabac_state.get_unchecked_mut(ctx) = state };
+        bin
     }
 
     /// A bin whose context is `a` or, when `second` is set, `b`, where `second` comes
@@ -32,7 +46,7 @@ impl Ctx {
             let st = self.cabac_state.as_mut_ptr();
             let (sa, sb) = (std::ptr::read_volatile(st.add(a)), std::ptr::read_volatile(st.add(b)));
             let mut state = if second { sb } else { sa };
-            let bin = self.cabac.decode_reg(&mut state);
+            let bin = self.decide(&mut state);
             *st.add(if second { b } else { a }) = state;
             bin
         }
@@ -44,13 +58,13 @@ impl Ctx {
     fn bin_run(&mut self, ctx: usize, max: u32) -> u32 {
         debug_assert!(ctx < self.cabac_state.len());
         // SAFETY: every context index used by this module is below NUM_CTX.
-        let st = unsafe { self.cabac_state.get_unchecked_mut(ctx) };
-        let mut state = *st;
+        let mut state = unsafe { *self.cabac_state.get_unchecked(ctx) };
         let mut n = 0;
-        while n < max && self.cabac.decode_reg(&mut state) != 0 {
+        while n < max && self.decide(&mut state) != 0 {
             n += 1;
         }
-        *st = state;
+        // SAFETY: as above.
+        unsafe { *self.cabac_state.get_unchecked_mut(ctx) = state };
         n
     }
 
@@ -60,14 +74,14 @@ impl Ctx {
     fn bins(&mut self, ctx: usize, n: u32, lsb_first: bool) -> u32 {
         debug_assert!(ctx < self.cabac_state.len());
         // SAFETY: every context index used by this module is below NUM_CTX.
-        let st = unsafe { self.cabac_state.get_unchecked_mut(ctx) };
-        let mut state = *st;
+        let mut state = unsafe { *self.cabac_state.get_unchecked(ctx) };
         let mut v = 0;
         for i in 0..n {
-            let bin = self.cabac.decode_reg(&mut state);
+            let bin = self.decide(&mut state);
             v |= bin << if lsb_first { i } else { n - 1 - i };
         }
-        *st = state;
+        // SAFETY: as above.
+        unsafe { *self.cabac_state.get_unchecked_mut(ctx) = state };
         v
     }
 
