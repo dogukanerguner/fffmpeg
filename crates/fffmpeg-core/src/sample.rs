@@ -93,7 +93,7 @@ pub fn channel_layout_name(channels: u16) -> String {
         1 => "mono".into(),
         2 => "stereo".into(),
         3 => "2.1".into(),
-        4 => "quad".into(),
+        4 => "4.0".into(),
         5 => "5.0".into(),
         6 => "5.1".into(),
         7 => "6.1".into(),

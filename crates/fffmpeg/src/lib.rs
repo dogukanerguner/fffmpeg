@@ -6,7 +6,9 @@
 pub mod chunked;
 pub mod cli;
 pub mod concat;
+pub mod discont;
 pub mod fail;
+pub mod gfilters;
 pub mod gopdec;
 pub mod graph;
 pub mod lavfi;
@@ -14,6 +16,7 @@ pub mod log;
 pub mod pardec;
 pub mod pipeline;
 pub mod probe;
+pub mod segmux;
 pub mod vsync;
 
 pub use fffmpeg_core as core;
@@ -175,6 +178,8 @@ fn build_registry() -> Registry {
         no_file: true,
         ..FormatDesc::new("lavfi", "Libavfilter-style virtual input (filtergraph of sources)")
     });
+    segmux::register(&mut reg);
+    gfilters::register(&mut reg);
     // Built-in pass-through filters so the engine works even without the filter crates.
     if reg.filter("null").is_none() {
         reg.add_filter(FilterDesc {
