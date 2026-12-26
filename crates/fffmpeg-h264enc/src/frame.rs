@@ -185,6 +185,9 @@ pub struct ColMotion {
     pub mv: Vec<[i16; 2]>,
     /// Per 8x8 block: reference index belonging to `mv` (-1 = intra).
     pub ref_idx: Vec<i8>,
+    /// Display distance to the picture's first list 0 reference (0 = none); a hint
+    /// for motion search only.
+    pub dist: i64,
 }
 
 /// A reconstructed picture: luma with its three half-sample planes, and chroma.
@@ -213,7 +216,7 @@ impl Recon {
             poc: 0,
             frame_num: 0,
             display: 0,
-            col: ColMotion { mv: vec![[0; 2]; mb_w * mb_h * 16], ref_idx: vec![-1; mb_w * mb_h * 4] },
+            col: ColMotion { mv: vec![[0; 2]; mb_w * mb_h * 16], ref_idx: vec![-1; mb_w * mb_h * 4], dist: 0 },
             avg_qp: 0.0,
             is_idr: false,
         }

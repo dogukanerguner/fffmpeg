@@ -36,7 +36,7 @@ pub fn reorder_frames(p: &Params) -> u32 {
 
 /// Size of the decoded picture buffer the stream needs, in frames.
 pub fn dpb_frames(p: &Params) -> u32 {
-    (p.refs as u32).max(reorder_frames(p)).max(1)
+    (p.refs as u32).max(if p.bframes > 0 { 2 + p.b_pyramid as u32 } else { 1 })
 }
 
 /// Sequence parameter set RBSP.

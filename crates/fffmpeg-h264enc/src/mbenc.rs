@@ -43,6 +43,9 @@ pub struct FrameEnc<'a> {
     pub qp_mb: &'a [u8],
     pub dsp: Dsp,
     pub qt: &'static QuantTables,
+    /// Look-ahead motion vectors (whole samples) per macroblock towards the first
+    /// reference of each list, when known.
+    pub hint: [Option<&'a [[i16; 2]]>; 2],
 }
 
 /// Quantiser parameters of one QP.

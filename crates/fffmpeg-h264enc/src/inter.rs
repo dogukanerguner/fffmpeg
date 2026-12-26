@@ -364,6 +364,7 @@ impl<'a> MbEnc<'a> {
         } else {
             st.dcf.set(mbi, st.dcf.get(mbi) & !1);
         }
+        let direct = (self.f.slice_type == SLICE_B && (md.class == SKIP || md.class == DIRECT)) as u8;
         for y in 0..4 {
             for x in 0..4 {
                 let idx = g.b4(self.mbx * 4 + x, self.mby * 4 + y);
@@ -378,7 +379,7 @@ impl<'a> MbEnc<'a> {
         for y in 0..2 {
             for x in 0..2 {
                 let idx = g.b8(self.mbx * 2 + x, self.mby * 2 + y);
-                st.direct8.set(idx, 0);
+                st.direct8.set(idx, direct);
                 if md.class == SKIP {
                     st.nnzc[0].set(idx, 0);
                     st.nnzc[1].set(idx, 0);
@@ -423,6 +424,39 @@ impl<'a> MbEnc<'a> {
         let cc = self.enc_chroma(md, false);
         md.cbp = cl | (cc << 4);
         md.t8x8 = t8 && cl != 0;
+    }
+
+    /// The look-ahead's vector for this macroblock (quarter samples), scaled to
+    /// reference `r` of `list` by display distance.
+    fn hint_mv(&self, list: usize, r: usize) -> Mv {
+        let f = self.f;
+        let Some(h) = f.hint[list] else { return [0; 2] };
+        let mv = h[self.mby * f.st.g.mb_w + self.mbx];
+        if r == 0 {
+            return [mv[0] * 4, mv[1] * 4];
+        }
+        let d0 = (f.rec.display - f.refs[list][0].display) as i32;
+        let d = (f.rec.display - f.refs[list][r].display) as i32;
+        if d0 == 0 {
+            return [0; 2];
+        }
+        [(mv[0] as i32 * 4 * d / d0).clamp(-8000, 8000) as i16, (mv[1] as i32 * 4 * d / d0).clamp(-8000, 8000) as i16]
+    }
+
+    /// The vector the co-located macroblock of the newest reference used, scaled to
+    /// reference `r` of `list` by display distance.
+    fn col_mv(&self, list: usize, r: usize) -> Mv {
+        let f = self.f;
+        let c = f.refs[list][0];
+        let g = f.st.g;
+        let cref = c.col.ref_idx[(self.mby * 2) * g.mb_w * 2 + self.mbx * 2];
+        if cref < 0 || c.col.dist == 0 {
+            return [0; 2];
+        }
+        let mv = c.col.mv[(self.mby * 4 + 1) * g.mb_w * 4 + self.mbx * 4 + 1];
+        let d = (f.rec.display - f.refs[list][r].display) as i32;
+        let d0 = c.col.dist as i32 * (cref as i32 + 1);
+        [(mv[0] as i32 * d / d0).clamp(-8000, 8000) as i16, (mv[1] as i32 * d / d0).clamp(-8000, 8000) as i16]
     }
 
     /// Search one partition in one reference picture of `list`.
@@ -488,6 +522,9 @@ impl<'a> MbEnc<'a> {
                 st.mv[0].get(idx - g.s4),
                 st.mv[0].get(idx - g.s4 + 4),
                 if r == 0 { pskip } else { mvp },
+                self.hint_mv(0, r),
+                self.col_mv(0, r),
+                st.mv[0].get(idx - g.s4 - 1),
             ];
             let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands);
             let cost = c + lambda * (1 + ref_bits(r, nref));
@@ -603,7 +640,180 @@ impl<'a> MbEnc<'a> {
         true
     }
 
-    pub(crate) fn encode_b(&mut self, _md: &mut MbData) {
-        unimplemented!()
+    /// Spatial direct prediction of the macroblock (clause 8.4.1.2.2): one pair of
+    /// reference indices and a motion vector pair per 8x8 block.
+    fn direct_motion(&self) -> Motion {
+        let f = self.f;
+        let g = f.st.g;
+        let n = [self.neighbours(0, 0, 0, 4), self.neighbours(1, 0, 0, 4)];
+        let minpos = |a: i8, b: i8| if a >= 0 && b >= 0 { a.min(b) } else { a.max(b) };
+        let mut r = [0i8; 2];
+        let mut mvp = [[0i16; 2]; 2];
+        for l in 0..2 {
+            let refs = n[l].0;
+            r[l] = minpos(refs[0], minpos(refs[1], refs[2]));
+        }
+        if r[0] < 0 && r[1] < 0 {
+            r = [0, 0];
+        } else {
+            for l in 0..2 {
+                if r[l] >= 0 {
+                    mvp[l] = self.mvp_median(n[l].0, n[l].1, r[l]);
+                } else {
+                    r[l] = -1;
+                }
+            }
+        }
+        let col = &f.refs[1][0].col;
+        let mut m = Motion { part: PART_8X8, ..Default::default() };
+        let pred = match (r[0] >= 0, r[1] >= 0) {
+            (true, true) => PRED_BI,
+            (true, false) => PRED_L0,
+            _ => PRED_L1,
+        };
+        for b in 0..4 {
+            let (cx, cy) = (3 * (b & 1), 3 * (b >> 1));
+            let cmv = col.mv[(self.mby * 4 + cy) * g.mb_w * 4 + self.mbx * 4 + cx];
+            let cref = col.ref_idx[(self.mby * 2 + (b >> 1)) * g.mb_w * 2 + self.mbx * 2 + (b & 1)];
+            let col_zero = cref == 0 && cmv[0].abs() <= 1 && cmv[1].abs() <= 1;
+            m.pred[b] = pred;
+            for l in 0..2 {
+                m.refi[l][b] = r[l];
+                m.mv[l][b] = if r[l] < 0 || (r[l] == 0 && col_zero) { [0; 2] } else { mvp[l] };
+                m.mvp[l][b] = m.mv[l][b];
+            }
+        }
+        m
+    }
+
+    /// Are all vectors of a candidate inside the limits of their blocks?
+    fn motion_in_range(&self, m: &Motion) -> bool {
+        let p = self.f.p;
+        let np = match m.part {
+            PART_16X16 => 1,
+            PART_8X8 => 4,
+            _ => 2,
+        };
+        (0..np).all(|i| {
+            let (x4, y4, w4, h4) = part_geom(m.part, i);
+            let (lo, hi) = mv_limits(
+                (self.mbx * 16 + x4 * 4) as i32,
+                (self.mby * 16 + y4 * 4) as i32,
+                w4 * 4,
+                h4 * 4,
+                p.mb_w * 16,
+                p.mb_h * 16,
+                p.mv_range_v(),
+            );
+            (0..2).all(|l| {
+                m.refi[l][i] < 0 || (0..2).all(|k| (m.mv[l][i][k] as i32) >= lo[k] && (m.mv[l][i][k] as i32) <= hi[k])
+            })
+        })
+    }
+
+    pub(crate) fn encode_b(&mut self, md: &mut MbData) {
+        let f = self.f;
+        let st = f.st;
+        let g = st.g;
+        let lambda = self.lambda;
+        let direct = self.direct_motion();
+        let direct_ok = self.motion_in_range(&direct);
+        let mut best = Motion { cost: u32::MAX, ..direct };
+        let mut best_class = DIRECT;
+        if direct_ok {
+            self.mc_motion(&direct);
+            if f.p.fast_pskip {
+                let t8 = self.choose_t8();
+                if self.enc_luma_inter(md, t8, true) == 0 && self.chroma_is_zero() {
+                    self.set_motion_all(&direct);
+                    md.class = SKIP;
+                    md.t8x8 = false;
+                    self.finish_inter(md, &direct);
+                    self.n_skip += 1;
+                    return;
+                }
+            }
+            // SAFETY: the macroblock is inside both planes.
+            best.cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) } + lambda;
+        }
+        // ---- 16x16 from each list
+        let idx = g.b4(self.mbx * 4, self.mby * 4);
+        let mut lbest = [(0i8, [0i16; 2], [0i16; 2], u32::MAX); 2];
+        for l in 0..2 {
+            let nref = f.refs[l].len();
+            for r in 0..nref {
+                let mvp = self.part_mvp(l, PART_16X16, 0, r as i8);
+                let cands = [
+                    [0, 0],
+                    st.mv[l].get(idx - 1),
+                    st.mv[l].get(idx - g.s4),
+                    st.mv[l].get(idx - g.s4 + 4),
+                    direct.mv[l][0],
+                    self.hint_mv(l, r),
+                ];
+                let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands);
+                let cost = c + lambda * ref_bits(r, nref);
+                if cost < lbest[l].3 {
+                    lbest[l] = (r as i8, mv, mvp, cost);
+                }
+            }
+            let cost = lbest[l].3 + lambda * 3;
+            if cost < best.cost {
+                best = Motion { part: PART_16X16, pred: [l as u8; 4], cost, ..Default::default() };
+                best.refi = [[-1; 4]; 2];
+                best.refi[l] = [lbest[l].0; 4];
+                best.mv[l] = [lbest[l].1; 4];
+                best.mvp[l] = [lbest[l].2; 4];
+                best_class = INTER;
+            }
+        }
+        // ---- bi-prediction from the two winners
+        {
+            let mut bi = Motion { part: PART_16X16, pred: [PRED_BI; 4], ..Default::default() };
+            for l in 0..2 {
+                bi.refi[l] = [lbest[l].0; 4];
+                bi.mv[l] = [lbest[l].1; 4];
+                bi.mvp[l] = [lbest[l].2; 4];
+            }
+            self.mc_block(
+                0,
+                0,
+                16,
+                16,
+                (f.refs[0][lbest[0].0 as usize], lbest[0].1),
+                Some((f.refs[1][lbest[1].0 as usize], lbest[1].1)),
+            );
+            let mvbits = |l: usize| {
+                crate::bits::se_len(lbest[l].1[0] as i32 - lbest[l].2[0] as i32)
+                    + crate::bits::se_len(lbest[l].1[1] as i32 - lbest[l].2[1] as i32)
+                    + ref_bits(lbest[l].0 as usize, f.refs[l].len())
+            };
+            // SAFETY: the macroblock is inside both planes.
+            bi.cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) }
+                + lambda * (6 + mvbits(0) + mvbits(1));
+            if bi.cost < best.cost {
+                best = bi;
+                best_class = INTER;
+            }
+        }
+        // ---- intra
+        let (_, c16) = self.i16_decide();
+        if c16 < best.cost {
+            if let Some(c) = self.encode_intra(md, best.cost) {
+                self.cost_sum += c as u64;
+                self.n_intra += 1;
+                return;
+            }
+        }
+        self.cost_sum += best.cost as u64;
+        self.set_motion_all(&best);
+        self.mc_motion(&best);
+        self.enc_inter_residual(md);
+        md.class = best_class;
+        if best_class == DIRECT && md.cbp == 0 {
+            md.class = SKIP;
+            self.n_skip += 1;
+        }
+        self.finish_inter(md, &best);
     }
 }

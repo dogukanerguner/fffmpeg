@@ -12,9 +12,14 @@ pub mod encoder;
 pub mod frame;
 pub mod headers;
 pub mod inter;
+pub mod lookahead;
 pub mod me;
 pub mod mbenc;
+pub mod par;
 pub mod pixel;
+#[cfg(target_arch = "aarch64")]
+pub mod pixel_neon;
+pub mod ratecontrol;
 pub mod slice;
 pub mod state;
 pub mod syntax;

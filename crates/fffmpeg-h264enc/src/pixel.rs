@@ -3,290 +3,485 @@
 //!
 //! Every kernel takes raw pointers to the top-left sample of a block and a stride in
 //! bytes, like the kernels of `fffmpeg-h264dsp`. The portable versions here are the
-//! reference; optimised ones (see `simd`) are bit-exact with them.
+//! reference; optimised ones (`pixel_neon`, `pixel_sse2`) are bit-exact with them and are checked
+//! against them by the unit tests.
 use crate::frame::Plane;
 
-/// Copy a `w`x`h` block.
-///
-/// # Safety
-/// Both blocks must be valid for `h` rows of `w` samples and must not overlap.
-#[inline(always)]
-pub unsafe fn copy(dst: *mut u8, ds: usize, src: *const u8, ss: usize, w: usize, h: usize) {
-    for y in 0..h {
-        // SAFETY: guaranteed by the caller.
-        unsafe { std::ptr::copy_nonoverlapping(src.add(y * ss), dst.add(y * ds), w) };
+/// Portable reference implementations.
+pub mod scalar {
+    use super::Plane;
+
+
+    /// Copy a `w`x`h` block.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for `h` rows of `w` samples and must not overlap.
+    #[inline(always)]
+    pub unsafe fn copy(dst: *mut u8, ds: usize, src: *const u8, ss: usize, w: usize, h: usize) {
+        for y in 0..h {
+            // SAFETY: guaranteed by the caller.
+            unsafe { std::ptr::copy_nonoverlapping(src.add(y * ss), dst.add(y * ds), w) };
+        }
+    }
+
+    /// Rounded average of two `w`x`h` blocks that share the stride `ss`.
+    ///
+    /// # Safety
+    /// All three blocks must be valid for `h` rows of `w` samples; `dst` must not overlap the sources.
+    #[inline(always)]
+    pub unsafe fn avg(dst: *mut u8, ds: usize, a: *const u8, b: *const u8, ss: usize, w: usize, h: usize) {
+        for y in 0..h {
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                let (pa, pb) = (std::slice::from_raw_parts(a.add(y * ss), w), std::slice::from_raw_parts(b.add(y * ss), w));
+                let d = std::slice::from_raw_parts_mut(dst.add(y * ds), w);
+                for x in 0..w {
+                    d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as u8;
+                }
+            }
+        }
+    }
+
+    /// Rounded average of two blocks with independent strides (bi-prediction).
+    ///
+    /// # Safety
+    /// As [`avg`].
+    #[inline(always)]
+    pub unsafe fn avg2(dst: *mut u8, ds: usize, a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) {
+        for y in 0..h {
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                let (pa, pb) = (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w));
+                let d = std::slice::from_raw_parts_mut(dst.add(y * ds), w);
+                for x in 0..w {
+                    d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as u8;
+                }
+            }
+        }
+    }
+
+    /// Sum of absolute differences of a `w`x`h` block.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for `h` rows of `w` samples.
+    #[inline(always)]
+    pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+        let mut sum = 0u32;
+        for y in 0..h {
+            // SAFETY: guaranteed by the caller.
+            let (pa, pb) =
+                unsafe { (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w)) };
+            let mut row = 0u32;
+            for x in 0..w {
+                row += (pa[x] as i32 - pb[x] as i32).unsigned_abs();
+            }
+            sum += row;
+        }
+        sum
+    }
+
+    /// Sum of squared differences of a `w`x`h` block.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for `h` rows of `w` samples.
+    #[inline(always)]
+    pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+        let mut sum = 0u32;
+        for y in 0..h {
+            // SAFETY: guaranteed by the caller.
+            let (pa, pb) =
+                unsafe { (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w)) };
+            let mut row = 0u32;
+            for x in 0..w {
+                let d = pa[x] as i32 - pb[x] as i32;
+                row += (d * d) as u32;
+            }
+            sum += row;
+        }
+        sum
+    }
+
+    /// Sum of the absolute values of the 4x4 Hadamard transform of the difference, halved.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for 4 rows of 4 samples.
+    #[inline(always)]
+    pub unsafe fn satd4(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
+        let mut t = [0i32; 16];
+        for y in 0..4 {
+            // SAFETY: guaranteed by the caller.
+            let (pa, pb) = unsafe { (&*(a.add(y * sa) as *const [u8; 4]), &*(b.add(y * sb) as *const [u8; 4])) };
+            let d = [
+                pa[0] as i32 - pb[0] as i32,
+                pa[1] as i32 - pb[1] as i32,
+                pa[2] as i32 - pb[2] as i32,
+                pa[3] as i32 - pb[3] as i32,
+            ];
+            let (s01, d01, s23, d23) = (d[0] + d[1], d[0] - d[1], d[2] + d[3], d[2] - d[3]);
+            t[4 * y] = s01 + s23;
+            t[4 * y + 1] = s01 - s23;
+            t[4 * y + 2] = d01 + d23;
+            t[4 * y + 3] = d01 - d23;
+        }
+        let mut sum = 0u32;
+        for x in 0..4 {
+            let (s01, d01, s23, d23) = (t[x] + t[4 + x], t[x] - t[4 + x], t[8 + x] + t[12 + x], t[8 + x] - t[12 + x]);
+            sum += (s01 + s23).unsigned_abs() + (s01 - s23).unsigned_abs() + (d01 + d23).unsigned_abs() + (d01 - d23).unsigned_abs();
+        }
+        sum >> 1
+    }
+
+    /// SATD of a `w`x`h` block (multiples of 4) as the sum over its 4x4 blocks.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for `h` rows of `w` samples.
+    #[inline(always)]
+    pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+        let mut sum = 0;
+        for y in (0..h).step_by(4) {
+            for x in (0..w).step_by(4) {
+                // SAFETY: guaranteed by the caller.
+                sum += unsafe { satd4(a.add(y * sa + x), sa, b.add(y * sb + x), sb) };
+            }
+        }
+        sum
+    }
+
+    /// Sum of the absolute values of the 8x8 Hadamard transform of the difference,
+    /// normalised like [`satd4`] (`(sum + 2) >> 2`).
+    ///
+    /// # Safety
+    /// Both blocks must be valid for 8 rows of 8 samples.
+    #[inline(always)]
+    pub unsafe fn sa8d8(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
+        let mut t = [[0i32; 8]; 8];
+        #[inline(always)]
+        fn h8(d: [i32; 8]) -> [i32; 8] {
+            let a = [d[0] + d[1], d[0] - d[1], d[2] + d[3], d[2] - d[3], d[4] + d[5], d[4] - d[5], d[6] + d[7], d[6] - d[7]];
+            let b = [a[0] + a[2], a[1] + a[3], a[0] - a[2], a[1] - a[3], a[4] + a[6], a[5] + a[7], a[4] - a[6], a[5] - a[7]];
+            [b[0] + b[4], b[1] + b[5], b[2] + b[6], b[3] + b[7], b[0] - b[4], b[1] - b[5], b[2] - b[6], b[3] - b[7]]
+        }
+        for y in 0..8 {
+            // SAFETY: guaranteed by the caller.
+            let (pa, pb) = unsafe { (&*(a.add(y * sa) as *const [u8; 8]), &*(b.add(y * sb) as *const [u8; 8])) };
+            let mut d = [0i32; 8];
+            for x in 0..8 {
+                d[x] = pa[x] as i32 - pb[x] as i32;
+            }
+            t[y] = h8(d);
+        }
+        let mut sum = 0u32;
+        for x in 0..8 {
+            let col = h8([t[0][x], t[1][x], t[2][x], t[3][x], t[4][x], t[5][x], t[6][x], t[7][x]]);
+            for v in col {
+                sum += v.unsigned_abs();
+            }
+        }
+        (sum + 2) >> 2
+    }
+
+    /// [`sa8d8`] summed over the 8x8 blocks of a `w`x`h` block (multiples of 8).
+    ///
+    /// # Safety
+    /// Both blocks must be valid for `h` rows of `w` samples.
+    #[inline(always)]
+    pub unsafe fn sa8d(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+        let mut sum = 0;
+        for y in (0..h).step_by(8) {
+            for x in (0..w).step_by(8) {
+                // SAFETY: guaranteed by the caller.
+                sum += unsafe { sa8d8(a.add(y * sa + x), sa, b.add(y * sb + x), sb) };
+            }
+        }
+        sum
+    }
+
+    /// Residual `src - pred` of an `N`x`N` block, raster order.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for `N` rows of `N` samples; `out` for `N * N` values.
+    #[inline(always)]
+    pub unsafe fn diff<const N: usize>(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+        for y in 0..N {
+            // SAFETY: guaranteed by the caller.
+            unsafe {
+                let (a, b) = (&*(src.add(y * ss) as *const [u8; N]), &*(pred.add(y * ps) as *const [u8; N]));
+                let o = &mut *(out.add(y * N) as *mut [i16; N]);
+                for x in 0..N {
+                    o[x] = a[x] as i16 - b[x] as i16;
+                }
+            }
+        }
+    }
+
+    /// Sum and sum of squares of a `w`x`h` block (for variance).
+    ///
+    /// # Safety
+    /// The block must be valid for `h` rows of `w` samples.
+    #[inline(always)]
+    pub unsafe fn var_sums(a: *const u8, sa: usize, w: usize, h: usize) -> (u32, u32) {
+        let (mut s, mut ss) = (0u32, 0u32);
+        for y in 0..h {
+            // SAFETY: guaranteed by the caller.
+            let p = unsafe { std::slice::from_raw_parts(a.add(y * sa), w) };
+            for &v in p {
+                s += v as u32;
+                ss += v as u32 * v as u32;
+            }
+        }
+        (s, ss)
+    }
+
+    #[inline(always)]
+    fn tap6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
+        a - 5 * b + 20 * c + 20 * d - 5 * e + f
+    }
+
+    /// Compute rows `y0..y1` of the three half-sample planes from the full-sample plane
+    /// (clause 8.4.2.2.1): `planes[1]` = horizontal half sample to the right of each full
+    /// sample, `planes[2]` = vertical half sample below it, `planes[3]` = the centre.
+    /// All columns from `-(pad - 3)` to `w + pad - 3` are produced.
+    ///
+    /// The full-sample plane must be final and border-extended for rows `y0 - 2 ..= y1 + 2`.
+    pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+        let p = &planes[0];
+        let stride = p.stride as isize;
+        let x0 = -(p.pad as isize - 3);
+        let n = (p.w + 2 * p.pad - 6) as usize;
+        let mut mid = vec![0i16; n + 8];
+        for y in y0..y1 {
+            // SAFETY: the rows `y - 2 ..= y + 3` and the columns `x0 - 2 .. x0 + n + 3` are
+            // inside the padded planes (callers keep `y` within `-(pad - 3) .. h + pad - 3`);
+            // the destination rows are owned by the caller (see `Plane`'s invariant).
+            unsafe {
+                let src = p.at(x0, y) as *const u8;
+                let dh = planes[1].at(x0, y);
+                let dv = planes[2].at(x0, y);
+                let dc = planes[3].at(x0, y);
+                // Vertical filter, kept unrounded for the centre position. Three extra
+                // columns on each side feed the horizontal pass of the centre.
+                for x in -2..n as isize + 3 {
+                    let s = src.offset(x);
+                    let v = tap6(
+                        *s.offset(-2 * stride) as i32,
+                        *s.offset(-stride) as i32,
+                        *s as i32,
+                        *s.offset(stride) as i32,
+                        *s.offset(2 * stride) as i32,
+                        *s.offset(3 * stride) as i32,
+                    );
+                    mid[(x + 2) as usize] = v as i16;
+                }
+                for x in 0..n {
+                    let s = src.add(x);
+                    let h = tap6(
+                        *s.offset(-2) as i32,
+                        *s.offset(-1) as i32,
+                        *s as i32,
+                        *s.offset(1) as i32,
+                        *s.offset(2) as i32,
+                        *s.offset(3) as i32,
+                    );
+                    *dh.add(x) = ((h + 16) >> 5).clamp(0, 255) as u8;
+                    *dv.add(x) = ((mid[x + 2] as i32 + 16) >> 5).clamp(0, 255) as u8;
+                    let c = tap6(
+                        mid[x] as i32,
+                        mid[x + 1] as i32,
+                        mid[x + 2] as i32,
+                        mid[x + 3] as i32,
+                        mid[x + 4] as i32,
+                        mid[x + 5] as i32,
+                    );
+                    *dc.add(x) = ((c + 512) >> 10).clamp(0, 255) as u8;
+                }
+            }
+        }
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+use crate::pixel_neon as simd;
+#[cfg(target_arch = "x86_64")]
+use crate::pixel_sse2 as simd;
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+use scalar as simd;
+
+pub use scalar::{copy, diff};
 
 /// Rounded average of two `w`x`h` blocks that share the stride `ss`.
 ///
 /// # Safety
-/// All three blocks must be valid for `h` rows of `w` samples; `dst` must not overlap the sources.
+/// As [`scalar::avg`].
 #[inline(always)]
 pub unsafe fn avg(dst: *mut u8, ds: usize, a: *const u8, b: *const u8, ss: usize, w: usize, h: usize) {
-    for y in 0..h {
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            let (pa, pb) = (std::slice::from_raw_parts(a.add(y * ss), w), std::slice::from_raw_parts(b.add(y * ss), w));
-            let d = std::slice::from_raw_parts_mut(dst.add(y * ds), w);
-            for x in 0..w {
-                d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as u8;
-            }
-        }
-    }
+    // SAFETY: same contract.
+    unsafe { simd::avg2(dst, ds, a, ss, b, ss, w, h) }
 }
 
-/// Rounded average of two blocks with independent strides (bi-prediction).
+/// Rounded average of two blocks with independent strides.
 ///
 /// # Safety
-/// As [`avg`].
+/// As [`scalar::avg2`].
 #[inline(always)]
 pub unsafe fn avg2(dst: *mut u8, ds: usize, a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) {
-    for y in 0..h {
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            let (pa, pb) = (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w));
-            let d = std::slice::from_raw_parts_mut(dst.add(y * ds), w);
-            for x in 0..w {
-                d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as u8;
-            }
-        }
-    }
+    // SAFETY: same contract.
+    unsafe { simd::avg2(dst, ds, a, sa, b, sb, w, h) }
 }
 
-/// Sum of absolute differences of a `w`x`h` block.
+/// Sum of absolute differences.
 ///
 /// # Safety
-/// Both blocks must be valid for `h` rows of `w` samples.
+/// As [`scalar::sad`].
 #[inline(always)]
 pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
-    let mut sum = 0u32;
-    for y in 0..h {
-        // SAFETY: guaranteed by the caller.
-        let (pa, pb) =
-            unsafe { (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w)) };
-        let mut row = 0u32;
-        for x in 0..w {
-            row += (pa[x] as i32 - pb[x] as i32).unsigned_abs();
-        }
-        sum += row;
-    }
-    sum
+    // SAFETY: same contract.
+    unsafe { simd::sad(a, sa, b, sb, w, h) }
 }
 
-/// Sum of squared differences of a `w`x`h` block.
+/// Sum of squared differences.
 ///
 /// # Safety
-/// Both blocks must be valid for `h` rows of `w` samples.
+/// As [`scalar::ssd`].
 #[inline(always)]
 pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
-    let mut sum = 0u32;
-    for y in 0..h {
-        // SAFETY: guaranteed by the caller.
-        let (pa, pb) =
-            unsafe { (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w)) };
-        let mut row = 0u32;
-        for x in 0..w {
-            let d = pa[x] as i32 - pb[x] as i32;
-            row += (d * d) as u32;
-        }
-        sum += row;
-    }
-    sum
+    // SAFETY: same contract.
+    unsafe { simd::ssd(a, sa, b, sb, w, h) }
 }
 
-/// Sum of the absolute values of the 4x4 Hadamard transform of the difference, halved.
+/// SATD of one 4x4 block.
 ///
 /// # Safety
-/// Both blocks must be valid for 4 rows of 4 samples.
+/// As [`scalar::satd4`].
 #[inline(always)]
 pub unsafe fn satd4(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
-    let mut t = [0i32; 16];
-    for y in 0..4 {
-        // SAFETY: guaranteed by the caller.
-        let (pa, pb) = unsafe { (&*(a.add(y * sa) as *const [u8; 4]), &*(b.add(y * sb) as *const [u8; 4])) };
-        let d = [
-            pa[0] as i32 - pb[0] as i32,
-            pa[1] as i32 - pb[1] as i32,
-            pa[2] as i32 - pb[2] as i32,
-            pa[3] as i32 - pb[3] as i32,
-        ];
-        let (s01, d01, s23, d23) = (d[0] + d[1], d[0] - d[1], d[2] + d[3], d[2] - d[3]);
-        t[4 * y] = s01 + s23;
-        t[4 * y + 1] = s01 - s23;
-        t[4 * y + 2] = d01 + d23;
-        t[4 * y + 3] = d01 - d23;
-    }
-    let mut sum = 0u32;
-    for x in 0..4 {
-        let (s01, d01, s23, d23) = (t[x] + t[4 + x], t[x] - t[4 + x], t[8 + x] + t[12 + x], t[8 + x] - t[12 + x]);
-        sum += (s01 + s23).unsigned_abs() + (s01 - s23).unsigned_abs() + (d01 + d23).unsigned_abs() + (d01 - d23).unsigned_abs();
-    }
-    sum >> 1
+    // SAFETY: same contract.
+    unsafe { simd::satd(a, sa, b, sb, 4, 4) }
 }
 
-/// SATD of a `w`x`h` block (multiples of 4) as the sum over its 4x4 blocks.
+/// SATD of a block as the sum over its 4x4 blocks.
 ///
 /// # Safety
-/// Both blocks must be valid for `h` rows of `w` samples.
+/// As [`scalar::satd`].
 #[inline(always)]
 pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
-    let mut sum = 0;
-    for y in (0..h).step_by(4) {
-        for x in (0..w).step_by(4) {
-            // SAFETY: guaranteed by the caller.
-            sum += unsafe { satd4(a.add(y * sa + x), sa, b.add(y * sb + x), sb) };
-        }
-    }
-    sum
+    // SAFETY: same contract.
+    unsafe { simd::satd(a, sa, b, sb, w, h) }
 }
 
-/// Sum of the absolute values of the 8x8 Hadamard transform of the difference,
-/// normalised like [`satd4`] (`(sum + 2) >> 2`).
+/// 8x8 Hadamard cost summed over the 8x8 blocks of a block.
 ///
 /// # Safety
-/// Both blocks must be valid for 8 rows of 8 samples.
-#[inline(always)]
-pub unsafe fn sa8d8(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
-    let mut t = [[0i32; 8]; 8];
-    #[inline(always)]
-    fn h8(d: [i32; 8]) -> [i32; 8] {
-        let a = [d[0] + d[1], d[0] - d[1], d[2] + d[3], d[2] - d[3], d[4] + d[5], d[4] - d[5], d[6] + d[7], d[6] - d[7]];
-        let b = [a[0] + a[2], a[1] + a[3], a[0] - a[2], a[1] - a[3], a[4] + a[6], a[5] + a[7], a[4] - a[6], a[5] - a[7]];
-        [b[0] + b[4], b[1] + b[5], b[2] + b[6], b[3] + b[7], b[0] - b[4], b[1] - b[5], b[2] - b[6], b[3] - b[7]]
-    }
-    for y in 0..8 {
-        // SAFETY: guaranteed by the caller.
-        let (pa, pb) = unsafe { (&*(a.add(y * sa) as *const [u8; 8]), &*(b.add(y * sb) as *const [u8; 8])) };
-        let mut d = [0i32; 8];
-        for x in 0..8 {
-            d[x] = pa[x] as i32 - pb[x] as i32;
-        }
-        t[y] = h8(d);
-    }
-    let mut sum = 0u32;
-    for x in 0..8 {
-        let col = h8([t[0][x], t[1][x], t[2][x], t[3][x], t[4][x], t[5][x], t[6][x], t[7][x]]);
-        for v in col {
-            sum += v.unsigned_abs();
-        }
-    }
-    (sum + 2) >> 2
-}
-
-/// [`sa8d8`] summed over the 8x8 blocks of a `w`x`h` block (multiples of 8).
-///
-/// # Safety
-/// Both blocks must be valid for `h` rows of `w` samples.
+/// As [`scalar::sa8d`].
 #[inline(always)]
 pub unsafe fn sa8d(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
     let mut sum = 0;
     for y in (0..h).step_by(8) {
         for x in (0..w).step_by(8) {
-            // SAFETY: guaranteed by the caller.
-            sum += unsafe { sa8d8(a.add(y * sa + x), sa, b.add(y * sb + x), sb) };
+            // SAFETY: same contract.
+            sum += unsafe { simd::sa8d8(a.add(y * sa + x), sa, b.add(y * sb + x), sb) };
         }
     }
     sum
 }
 
-/// Residual `src - pred` of an `N`x`N` block, raster order.
+/// Sum and sum of squares of a block.
 ///
 /// # Safety
-/// Both blocks must be valid for `N` rows of `N` samples; `out` for `N * N` values.
-#[inline(always)]
-pub unsafe fn diff<const N: usize>(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
-    for y in 0..N {
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            let (a, b) = (&*(src.add(y * ss) as *const [u8; N]), &*(pred.add(y * ps) as *const [u8; N]));
-            let o = &mut *(out.add(y * N) as *mut [i16; N]);
-            for x in 0..N {
-                o[x] = a[x] as i16 - b[x] as i16;
-            }
-        }
-    }
-}
-
-/// Sum and sum of squares of a `w`x`h` block (for variance).
-///
-/// # Safety
-/// The block must be valid for `h` rows of `w` samples.
+/// As [`scalar::var_sums`].
 #[inline(always)]
 pub unsafe fn var_sums(a: *const u8, sa: usize, w: usize, h: usize) -> (u32, u32) {
-    let (mut s, mut ss) = (0u32, 0u32);
-    for y in 0..h {
-        // SAFETY: guaranteed by the caller.
-        let p = unsafe { std::slice::from_raw_parts(a.add(y * sa), w) };
-        for &v in p {
-            s += v as u32;
-            ss += v as u32 * v as u32;
+    // SAFETY: same contract.
+    unsafe { simd::var_sums(a, sa, w, h) }
+}
+
+/// Rows `y0..y1` of the three half-sample planes; see [`scalar::hpel_filter`].
+pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+    simd::hpel_filter(planes, y0, y1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(n: usize, seed: u32, flat: bool) -> Vec<u8> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                if flat {
+                    if (s >> 20) & 1 == 0 {
+                        0
+                    } else {
+                        255
+                    }
+                } else {
+                    (s >> 24) as u8
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn optimised_kernels_match_the_reference() {
+        for (seed, flat) in [(1u32, false), (2, false), (3, true), (4, true), (5, false)] {
+            let a = noise(64 * 40, seed, flat);
+            let b = noise(64 * 40, seed + 100, flat && seed != 4);
+            for (w, h) in [(16, 16), (16, 8), (8, 16), (8, 8), (8, 4), (4, 8), (4, 4)] {
+                for off in [0usize, 1, 7, 33] {
+                    let (sa, sb) = (64, 48);
+                    // SAFETY: the buffers hold 40 rows of 64 samples; blocks are at most 16x16 at offset < 64.
+                    unsafe {
+                        let (pa, pb) = (a.as_ptr().add(off), b.as_ptr().add(off / 2));
+                        assert_eq!(sad(pa, sa, pb, sb, w, h), scalar::sad(pa, sa, pb, sb, w, h), "sad {w}x{h}");
+                        assert_eq!(ssd(pa, sa, pb, sb, w, h), scalar::ssd(pa, sa, pb, sb, w, h), "ssd {w}x{h}");
+                        assert_eq!(satd(pa, sa, pb, sb, w, h), scalar::satd(pa, sa, pb, sb, w, h), "satd {w}x{h}");
+                        assert_eq!(var_sums(pa, sa, w, h), scalar::var_sums(pa, sa, w, h), "var {w}x{h}");
+                        if w % 8 == 0 && h % 8 == 0 {
+                            assert_eq!(sa8d(pa, sa, pb, sb, w, h), scalar::sa8d(pa, sa, pb, sb, w, h), "sa8d {w}x{h}");
+                        }
+                        let (mut d0, mut d1) = ([0u8; 16 * 16], [0u8; 16 * 16]);
+                        avg2(d0.as_mut_ptr(), 16, pa, sa, pb, sb, w, h);
+                        scalar::avg2(d1.as_mut_ptr(), 16, pa, sa, pb, sb, w, h);
+                        assert_eq!(d0, d1, "avg2 {w}x{h}");
+                        avg(d0.as_mut_ptr(), 16, pa, pa.add(5), sa, w, h);
+                        scalar::avg(d1.as_mut_ptr(), 16, pa, pa.add(5), sa, w, h);
+                        assert_eq!(d0, d1, "avg {w}x{h}");
+                    }
+                }
+            }
+            // SAFETY: 4 rows of 4 samples inside the buffers.
+            unsafe {
+                assert_eq!(satd4(a.as_ptr(), 64, b.as_ptr(), 64), scalar::satd4(a.as_ptr(), 64, b.as_ptr(), 64));
+            }
         }
     }
-    (s, ss)
-}
 
-#[inline(always)]
-fn tap6(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32) -> i32 {
-    a - 5 * b + 20 * c + 20 * d - 5 * e + f
-}
-
-/// Compute rows `y0..y1` of the three half-sample planes from the full-sample plane
-/// (clause 8.4.2.2.1): `planes[1]` = horizontal half sample to the right of each full
-/// sample, `planes[2]` = vertical half sample below it, `planes[3]` = the centre.
-/// All columns from `-(pad - 3)` to `w + pad - 3` are produced.
-///
-/// The full-sample plane must be final and border-extended for rows `y0 - 2 ..= y1 + 2`.
-pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
-    let p = &planes[0];
-    let stride = p.stride as isize;
-    let x0 = -(p.pad as isize - 3);
-    let n = (p.w + 2 * p.pad - 6) as usize;
-    let mut mid = vec![0i16; n + 8];
-    for y in y0..y1 {
-        // SAFETY: the rows `y - 2 ..= y + 3` and the columns `x0 - 2 .. x0 + n + 3` are
-        // inside the padded planes (callers keep `y` within `-(pad - 3) .. h + pad - 3`);
-        // the destination rows are owned by the caller (see `Plane`'s invariant).
-        unsafe {
-            let src = p.at(x0, y) as *const u8;
-            let dh = planes[1].at(x0, y);
-            let dv = planes[2].at(x0, y);
-            let dc = planes[3].at(x0, y);
-            // Vertical filter, kept unrounded for the centre position. Three extra
-            // columns on each side feed the horizontal pass of the centre.
-            for x in -2..n as isize + 3 {
-                let s = src.offset(x);
-                let v = tap6(
-                    *s.offset(-2 * stride) as i32,
-                    *s.offset(-stride) as i32,
-                    *s as i32,
-                    *s.offset(stride) as i32,
-                    *s.offset(2 * stride) as i32,
-                    *s.offset(3 * stride) as i32,
-                );
-                mid[(x + 2) as usize] = v as i16;
-            }
-            for x in 0..n {
-                let s = src.add(x);
-                let h = tap6(
-                    *s.offset(-2) as i32,
-                    *s.offset(-1) as i32,
-                    *s as i32,
-                    *s.offset(1) as i32,
-                    *s.offset(2) as i32,
-                    *s.offset(3) as i32,
-                );
-                *dh.add(x) = ((h + 16) >> 5).clamp(0, 255) as u8;
-                *dv.add(x) = ((mid[x + 2] as i32 + 16) >> 5).clamp(0, 255) as u8;
-                let c = tap6(
-                    mid[x] as i32,
-                    mid[x + 1] as i32,
-                    mid[x + 2] as i32,
-                    mid[x + 3] as i32,
-                    mid[x + 4] as i32,
-                    mid[x + 5] as i32,
-                );
-                *dc.add(x) = ((c + 512) >> 10).clamp(0, 255) as u8;
+    #[test]
+    fn optimised_half_sample_filter_matches_the_reference() {
+        for (seed, flat) in [(7u32, false), (8, true)] {
+            let (w, h, pad) = (48, 32, 48);
+            let mk = || [Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad)];
+            let (mut p, mut q) = (mk(), mk());
+            let data = noise(w * h, seed, flat);
+            p[0].load(&data, w, w, h);
+            q[0].load(&data, w, w, h);
+            p[0].extend_rows(0, h);
+            q[0].extend_rows(0, h);
+            let (y0, y1) = (-(pad as isize - 3), h as isize + pad as isize - 3);
+            hpel_filter(&p, y0, y1);
+            scalar::hpel_filter(&q, y0, y1);
+            for i in 1..4 {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                p[i].store(&mut a, w, h);
+                q[i].store(&mut b, w, h);
+                assert_eq!(a, b, "plane {i}");
+                // The padding is used by motion compensation as well.
+                for y in [y0, -1, h as isize, y1 - 1] {
+                    for x in -(pad as isize - 3)..(w + pad - 3) as isize {
+                        // SAFETY: inside the padded planes.
+                        unsafe { assert_eq!(*p[i].at(x, y), *q[i].at(x, y), "plane {i} at ({x}, {y})") };
+                    }
+                }
             }
         }
     }
