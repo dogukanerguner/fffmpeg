@@ -46,6 +46,9 @@ pub struct FrameEnc<'a> {
     /// Look-ahead motion vectors (whole samples) per macroblock towards the first
     /// reference of each list, when known.
     pub hint: [Option<&'a [[i16; 2]]>; 2],
+    /// What the look-ahead vectors are multiplied by (1 when they were estimated
+    /// towards the reference itself, else the display distance, signed).
+    pub hint_scale: [i32; 2],
     /// Context states the rate estimates of mode decision start from.
     pub ctx: &'a crate::cabac::States,
     pub env: crate::syntax::SliceEnv,
@@ -82,11 +85,6 @@ pub fn qparams(qp: u8, intra: bool) -> Qp {
 /// Weight of one squared quantiser step of error against bits (in 1/256 bit) for
 /// rate-distortion optimised quantisation: `Qstep^2 / lambda`.
 pub(crate) const RDOQ_K: u32 = 1100;
-
-fn rdoq_k() -> u32 {
-    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("FFFH264_RDOQ_K").ok().and_then(|v| v.parse().ok()).unwrap_or(RDOQ_K))
-}
 
 /// Saved luma state of a macroblock, to return to an earlier candidate.
 struct LumaSnap {
@@ -191,7 +189,7 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn quant4(&self, c: &mut [i16; 16], q: &Qp, first: usize, cat: usize) -> u32 {
         let mf = &self.f.qt.mf4[q.m];
         if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, self.f.ctx, rdoq_k())
+            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, self.f.ctx, RDOQ_K)
         } else {
             if first == 0 {
                 pixel::quant16(c, mf, q.bias, q.shift)
@@ -210,7 +208,7 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn quant8(&self, c: &mut [i16; 64], q: &Qp) -> u32 {
         let mf = &self.f.qt.mf8[q.m];
         if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.ctx, rdoq_k())
+            crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.ctx, RDOQ_K)
         } else {
             quant(c, mf, q.bias << 1, q.shift + 1)
         }

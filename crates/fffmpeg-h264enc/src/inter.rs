@@ -499,15 +499,17 @@ impl<'a> MbEnc<'a> {
         let f = self.f;
         let Some(h) = f.hint[list] else { return [0; 2] };
         let mv = h[self.mby * f.st.g.mb_w + self.mbx];
+        let k = 4 * f.hint_scale[list];
+        let (x, y) = (mv[0] as i32 * k, mv[1] as i32 * k);
         if r == 0 {
-            return [mv[0] * 4, mv[1] * 4];
+            return [x.clamp(-8000, 8000) as i16, y.clamp(-8000, 8000) as i16];
         }
         let d0 = (f.rec.display - f.refs[list][0].display) as i32;
         let d = (f.rec.display - f.refs[list][r].display) as i32;
         if d0 == 0 {
             return [0; 2];
         }
-        [(mv[0] as i32 * 4 * d / d0).clamp(-8000, 8000) as i16, (mv[1] as i32 * 4 * d / d0).clamp(-8000, 8000) as i16]
+        [(x * d / d0).clamp(-8000, 8000) as i16, (y * d / d0).clamp(-8000, 8000) as i16]
     }
 
     /// The vector the co-located macroblock of the newest reference used, scaled to

@@ -174,7 +174,7 @@ fn profiles_and_entropy_coders() {
         let (_, db) = encode(&d, &y4m, &src, "o.mp4", &["-profile:v", profile, "-preset", "medium", "-crf", "24"]);
         assert!(db > 34.0, "profile {profile}: PSNR {db:.2} dB is below the floor");
         let p = probe(&d.path("o.mp4"), "stream=profile,has_b_frames,pix_fmt");
-        assert_eq!(p, format!("{name},yuv420p,{b_frames}"), "profile {profile}");
+        assert_eq!(p, format!("{name},{b_frames},yuv420p"), "profile {profile}");
     }
     // CAVLC with the High profile tools, and no B pictures.
     let (_, db) = encode(&d, &y4m, &src, "o.mp4", &["-coder", "cavlc", "-bf", "0", "-crf", "24"]);

@@ -542,7 +542,6 @@ dependencies = [
  "fffmpeg-core",
  "fffmpeg-h264",
  "fffmpeg-h264dsp",
- "rayon",
 ]
 
 [[package]]

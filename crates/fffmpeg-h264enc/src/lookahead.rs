@@ -3,8 +3,8 @@
 //! plus the variance map of adaptive quantisation.
 use crate::frame::{Picture, Plane};
 use crate::par;
+use crate::par::Pool;
 use crate::pixel;
-use rayon::ThreadPool;
 
 const LPAD: usize = 32;
 /// How far (whole low resolution samples) a block may reach outside the picture.
@@ -43,10 +43,19 @@ fn mv_bits(d: i32) -> u32 {
 }
 
 impl LowRes {
-    pub fn new(pool: Option<&ThreadPool>, pic: &Picture, mb_w: usize, mb_h: usize, display: i64, aq: bool) -> LowRes {
+    /// `planes`: the planes of a picture that is no longer needed, to use again.
+    pub fn new(
+        pool: Option<&Pool>,
+        pic: &Picture,
+        mb_w: usize,
+        mb_h: usize,
+        display: i64,
+        aq: bool,
+        planes: Option<[Plane; 4]>,
+    ) -> LowRes {
         let (w, h) = (mb_w * 8, mb_h * 8);
         let l = || Plane::new(w, h, LPAD);
-        let planes = [l(), l(), l(), l()];
+        let planes = planes.unwrap_or_else(|| [l(), l(), l(), l()]);
         let ss = pic.y.stride;
         par::for_each(pool, mb_h, |my| {
             for y in my * 8..my * 8 + 8 {
@@ -288,7 +297,7 @@ impl Search<'_> {
 /// `hint` supplies starting vectors: the list 0 vectors of another estimate, times
 /// a factor per list.
 pub fn estimate(
-    pool: Option<&ThreadPool>,
+    pool: Option<&Pool>,
     cur: &LowRes,
     r0: &LowRes,
     r1: Option<&LowRes>,

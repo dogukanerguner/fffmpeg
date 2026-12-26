@@ -3,7 +3,7 @@ use crate::bits::write_nal;
 use crate::cabac::CabacEncoder;
 use crate::config::{Params, RateControl};
 use crate::deblock::Deblock;
-use crate::frame::{Picture, Recon};
+use crate::frame::{Picture, Plane, Recon};
 use crate::headers::{self, SliceHeader};
 use crate::lookahead::{self, Est, LowRes};
 use crate::mbenc::{FrameEnc, MbEnc, SLICE_B, SLICE_I, SLICE_P};
@@ -60,6 +60,12 @@ pub struct H264Encoder {
     next_pts: i64,
     dpb: Vec<Arc<Recon>>,
     pool: Vec<Recon>,
+    /// Source pictures and look-ahead planes to use again (fresh memory is slow).
+    pics: Vec<Picture>,
+    low_planes: Vec<[Plane; 4]>,
+    /// Look-ahead pictures that were encoded; their planes return to `low_planes`
+    /// once nothing else refers to them.
+    retired: Vec<Arc<LowRes>>,
     frame_num: u32,
     idr_pic_id: u32,
     last_idr_display: i64,
@@ -68,7 +74,7 @@ pub struct H264Encoder {
     eof: bool,
     dump: Option<std::fs::File>,
     verifier: Option<Verifier>,
-    threads: Option<Arc<rayon::ThreadPool>>,
+    threads: Option<Arc<par::Pool>>,
     rc: RateCtl,
     /// The look-ahead estimates costs (needed by some of the enabled tools).
     use_est: bool,
@@ -127,10 +133,7 @@ impl H264Encoder {
         };
         let threads = if nthreads > 1 {
             Some(Arc::new(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(nthreads)
-                    .thread_name(|i| format!("fffh264-{i}"))
-                    .build()
+                par::Pool::new(nthreads)
                     .map_err(|e| Error::invalid(format!("libfffh264: cannot start threads: {e}")))?,
             ))
         } else {
@@ -165,6 +168,9 @@ impl H264Encoder {
             next_pts: 0,
             dpb: Vec::new(),
             pool: Vec::new(),
+            pics: Vec::new(),
+            low_planes: Vec::new(),
+            retired: Vec::new(),
             frame_num: 0,
             idr_pic_id: 0,
             last_idr_display: 0,
@@ -178,7 +184,7 @@ impl H264Encoder {
         })
     }
 
-    fn load(&self, v: &VideoFrame) -> Result<Picture> {
+    fn load(&mut self, v: &VideoFrame) -> Result<Picture> {
         let p = &self.p;
         if v.format != PixelFormat::Yuv420p {
             return Err(Error::unsupported(format!("libfffh264: frame is {}, expected yuv420p", v.format)));
@@ -198,7 +204,7 @@ impl H264Encoder {
                 return Err(Error::invalid(format!("libfffh264: video frame plane {i} is smaller than the picture")));
             }
         }
-        let mut pic = Picture::new(p.mb_w, p.mb_h, 0);
+        let mut pic = self.pics.pop().unwrap_or_else(|| Picture::new(p.mb_w, p.mb_h, 0));
         pic.y.load(&v.planes[0].data, v.planes[0].stride, p.width, p.height);
         pic.u.load(&v.planes[1].data, v.planes[1].stride, p.width / 2, p.height / 2);
         pic.v.load(&v.planes[2].data, v.planes[2].stride, p.width / 2, p.height / 2);
@@ -321,7 +327,26 @@ impl H264Encoder {
         let want_aq = self.p.aq_strength > 0.0 && !matches!(self.p.rc, RateControl::Cqp(_));
         let (mut low, mut adj) = (None, None);
         if self.use_est || want_aq {
-            let l = Arc::new(LowRes::new(self.threads.as_deref(), &pic, self.p.mb_w, self.p.mb_h, display, want_aq));
+            let mut k = 0;
+            while k < self.retired.len() {
+                if Arc::strong_count(&self.retired[k]) == 1 {
+                    if let Ok(l) = Arc::try_unwrap(self.retired.swap_remove(k)) {
+                        self.low_planes.push(l.planes);
+                    }
+                } else {
+                    k += 1;
+                }
+            }
+            let planes = self.low_planes.pop();
+            let l = Arc::new(LowRes::new(
+                self.threads.as_deref(),
+                &pic,
+                self.p.mb_w,
+                self.p.mb_h,
+                display,
+                want_aq,
+                planes,
+            ));
             if self.use_est {
                 if let Some(prev) = &self.last_low {
                     let hint = self.last_adj.as_ref().map(|a| (&**a, [1, 0]));
@@ -335,14 +360,6 @@ impl H264Encoder {
         self.queue.push_back(InFrame { pic, low, adj, ests: Vec::new(), display, pts, duration });
         self.next_display += 1;
         self.process(false)
-    }
-
-    /// Encode what is queued; with `flush`, all of it.
-    fn drain(&mut self, flush: bool) -> Result<()> {
-        match self.threads.clone() {
-            Some(pool) => pool.install(|| self.process(flush)),
-            None => self.process(flush),
-        }
     }
 
     /// Code the pictures that are ready. With `flush`, everything that is queued.
@@ -404,8 +421,14 @@ impl H264Encoder {
                 _ => low.intra_sum,
             };
             if let Some(r0) = &prev_anchor {
+                // The fast presets do without estimates of their B pictures: the cost
+                // towards the previous picture stands in, and so does its motion.
+                let light = !self.p.b_adapt && !self.p.mbtree;
                 for (k, c) in costs.iter_mut().enumerate().take(a) {
-                    *c = self.est(k, r0, Some(&low)).cost;
+                    *c = match &self.queue[k].adj {
+                        Some(adj) if light => adj.cost,
+                        _ => self.est(k, r0, Some(&low)).cost,
+                    };
                 }
             }
         }
@@ -476,17 +499,26 @@ impl H264Encoder {
         let aq = if cqp || self.p.aq_strength <= 0.0 { None } else { inp.low.as_ref().map(|l| &l.aq[..]) };
         let nmb = self.p.mb_w * self.p.mb_h;
         // Look-ahead motion towards the first reference(s), if it was estimated.
+        let mut hint_scale = [1i32; 2];
         let hint: Option<Arc<Est>> = match slice_type {
             SLICE_I => None,
             _ => {
                 let key = (ref_ids[0][0] as i64, ref_ids[1].first().map_or(-1, |&d| d as i64));
                 if key.1 < 0 && key.0 == inp.display - 1 && inp.adj.is_some() {
                     inp.adj.clone()
+                } else if let Some((_, e)) = inp.ests.iter().find(|(k, _)| *k == key) {
+                    Some(e.clone())
+                } else if slice_type == SLICE_B && inp.adj.is_some() {
+                    // No estimate towards these references: scale the motion towards
+                    // the previous picture by the display distances.
+                    hint_scale = [(inp.display - key.0) as i32, (inp.display - key.1) as i32];
+                    inp.adj.clone()
                 } else {
-                    inp.ests.iter().find(|(k, _)| *k == key).map(|(_, e)| e.clone())
+                    None
                 }
             }
         };
+        let scaled_hint = hint_scale != [1; 2];
         let col_dist = if slice_type == SLICE_P { inp.display - ref_ids[0][0] as i64 } else { 0 };
         let mut tries = 0;
         let (rbsp, qp, stats, avg_qp) = loop {
@@ -539,8 +571,9 @@ impl H264Encoder {
                     qt: quant_tables(),
                     hint: [
                         hint.as_ref().map(|e| &e.mv[0][..]),
-                        hint.as_ref().filter(|_| slice_type == SLICE_B).map(|e| &e.mv[1][..]),
+                        hint.as_ref().filter(|_| slice_type == SLICE_B).map(|e| &e.mv[scaled_hint as usize ^ 1][..]),
                     ],
+                    hint_scale,
                     ctx: &ctx,
                     env: crate::syntax::SliceEnv { slice_type, num_ref: hdr.num_ref, t8x8: self.p.t8x8 },
                 };
@@ -561,7 +594,7 @@ impl H264Encoder {
             let avg_qp = qp_sum as f64 / nmb as f64;
             // ---- entropy coding, with the in-loop filter running next to it
             let hpel = self.p.subme > 0;
-            let post = |st: &MbState, rec: &Recon, threads: Option<&rayon::ThreadPool>| {
+            let post = |st: &MbState, rec: &Recon, threads: Option<&par::Pool>| {
                 if self.p.deblock {
                     let db = Deblock {
                         st,
@@ -731,6 +764,8 @@ impl H264Encoder {
             self.verify(&pkt, false)?;
         }
         self.out.push_back(pkt);
+        self.pics.push(inp.pic);
+        self.retired.extend(inp.low);
         Ok(())
     }
 
@@ -817,12 +852,7 @@ impl Encoder for H264Encoder {
         };
         self.next_pts = pts.saturating_add(duration);
         self.pts_fifo.push_back(pts);
-        // Everything below runs on a pool thread, which then takes part in the parallel
-        // sections instead of handing each of them over and sleeping.
-        match self.threads.clone() {
-            Some(pool) => pool.install(|| self.enqueue(pic, pts, duration)),
-            None => self.enqueue(pic, pts, duration),
-        }
+        self.enqueue(pic, pts, duration)
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
@@ -835,7 +865,7 @@ impl Encoder for H264Encoder {
 
     fn flush(&mut self) -> Result<()> {
         if !self.eof {
-            self.drain(true)?;
+            self.process(true)?;
             self.eof = true;
             if self.verifier.is_some() {
                 let dummy = Packet::new(0, Vec::new());
