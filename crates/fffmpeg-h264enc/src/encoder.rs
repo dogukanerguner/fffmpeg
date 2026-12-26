@@ -43,6 +43,8 @@ struct Verifier {
     next: i64,
 }
 
+type LastLook = (Arc<LowRes>, Option<Arc<Est>>);
+
 /// What the entropy coder hands back: the slice data and the CABAC context states
 /// at its end.
 type Coded = (Vec<u8>, Box<crate::cabac::States>);
@@ -144,8 +146,13 @@ pub struct H264Encoder {
     /// The look-ahead estimates costs (needed by some of the enabled tools).
     use_est: bool,
     /// Low resolution version of the picture that arrived last.
-    last_low: Option<Arc<LowRes>>,
-    last_adj: Option<Arc<Est>>,
+    /// The look-ahead data of the picture that arrived last: its low resolution
+    /// version and its estimate against the one before.
+    last: Arc<std::sync::Mutex<Option<LastLook>>>,
+    /// Look-ahead beside the encoding (with three threads or more, unless the delay
+    /// of a few pictures is unwanted), and the pictures that are in it.
+    look_stage: Option<par::Stage<(Picture, Arc<LowRes>, Option<Arc<Est>>)>>,
+    arriving: VecDeque<InFrame>,
     /// Low resolution version and display index of the last coded I or P picture.
     anchor_low: Option<Arc<LowRes>>,
     anchor: Option<i64>,
@@ -212,7 +219,7 @@ impl H264Encoder {
         let rc = RateCtl::new(&p);
         let stage = if threads.is_some() && !rc.needs_bits() {
             Some(
-                par::Stage::new("fffh264-entropy", if nthreads >= 6 { 2 } else { 1 })
+                par::Stage::new("fffh264-entropy", (nthreads / 3).clamp(1, 4))
                     .map_err(|e| Error::invalid(format!("libfffh264: cannot start threads: {e}")))?,
             )
         } else {
@@ -223,12 +230,21 @@ impl H264Encoder {
             || (p.mbtree && !matches!(p.rc, RateControl::Cqp(_)))
             || rc.vbv
             || matches!(p.rc, RateControl::Abr(_));
+        let look_stage = if nthreads >= 3 && !p.zerolatency {
+            Some(
+                par::Stage::new("fffh264-look", 1)
+                    .map_err(|e| Error::invalid(format!("libfffh264: cannot start threads: {e}")))?,
+            )
+        } else {
+            None
+        };
         Ok(H264Encoder {
             threads,
             rc,
             use_est,
-            last_low: None,
-            last_adj: None,
+            last: Default::default(),
+            look_stage,
+            arriving: VecDeque::new(),
             anchor_low: None,
             anchor: None,
             ctx_est: [None, None, None],
@@ -406,9 +422,10 @@ impl H264Encoder {
     /// Queue a picture with its look-ahead data and encode what is ready.
     fn enqueue(&mut self, pic: Picture, pts: i64, duration: i64) -> Result<()> {
         let display = self.next_display;
+        self.next_display += 1;
         let want_aq = self.p.aq_strength > 0.0 && !matches!(self.p.rc, RateControl::Cqp(_));
         let t0 = std::time::Instant::now();
-        let (mut low, mut adj) = (None, None);
+        let mut frame = InFrame { pic, low: None, adj: None, ests: Vec::new(), display, pts, duration };
         if self.use_est || want_aq {
             let mut k = 0;
             while k < self.retired.len() {
@@ -421,30 +438,66 @@ impl H264Encoder {
                 }
             }
             let planes = self.low_planes.pop();
-            let l = Arc::new(LowRes::new(
-                self.threads.as_deref(),
-                &pic,
-                self.p.mb_w,
-                self.p.mb_h,
-                display,
-                want_aq,
-                planes,
-            ));
-            if self.use_est {
-                if let Some(prev) = &self.last_low {
-                    let hint = self.last_adj.as_ref().map(|a| (&**a, [1, 0]));
-                    adj = Some(Arc::new(lookahead::estimate(self.threads.as_deref(), &l, prev, None, hint)));
+            let (mb_w, mb_h, use_est, last) = (self.p.mb_w, self.p.mb_h, self.use_est, self.last.clone());
+            // The low resolution picture and the estimate against the picture before.
+            let look = move |pool: Option<&par::Pool>, pic: &Picture| {
+                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, planes));
+                let mut adj = None;
+                if use_est {
+                    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((prev, prev_adj)) = &*last {
+                        let hint = prev_adj.as_ref().map(|a| (&**a, [1, 0]));
+                        adj = Some(Arc::new(lookahead::estimate(pool, &low, prev, None, hint)));
+                    }
+                    *last = Some((low.clone(), adj.clone()));
                 }
-                self.last_adj = adj.clone();
-                self.last_low = Some(l.clone());
+                (low, adj)
+            };
+            if let Some(stage) = &self.look_stage {
+                // It runs beside the encoding of earlier pictures, which therefore
+                // start a few pictures later: the decisions stay the same.
+                let InFrame { pic, .. } = std::mem::replace(
+                    &mut frame,
+                    InFrame {
+                        pic: Picture::new(0, 0, 0),
+                        low: None,
+                        adj: None,
+                        ests: Vec::new(),
+                        display,
+                        pts,
+                        duration,
+                    },
+                );
+                stage.submit(move || {
+                    let (low, adj) = look(None, &pic);
+                    (pic, low, adj)
+                });
+                self.arriving.push_back(frame);
+                if let Some(t) = &mut self.times {
+                    t[1] += t0.elapsed();
+                }
+                // A group of pictures is encoded in one go when its last one is seen:
+                // with a group's worth of pictures under way here, their look-ahead
+                // falls into the time the group before them takes.
+                return if self.arriving.len() > self.p.bframes + 1 { self.arrived() } else { Ok(()) };
             }
-            low = Some(l);
+            let (low, adj) = look(self.threads.as_deref(), &frame.pic);
+            (frame.low, frame.adj) = (Some(low), adj);
         }
         if let Some(t) = &mut self.times {
             t[1] += t0.elapsed();
         }
-        self.queue.push_back(InFrame { pic, low, adj, ests: Vec::new(), display, pts, duration });
-        self.next_display += 1;
+        self.queue.push_back(frame);
+        self.process(false)
+    }
+
+    /// Take the look-ahead data of the oldest picture under way from the stage and
+    /// let the encoder see the picture.
+    fn arrived(&mut self) -> Result<()> {
+        let Some(mut frame) = self.arriving.pop_front() else { return Ok(()) };
+        let (pic, low, adj) = self.look_stage.as_mut().expect("pictures only wait for a look-ahead stage").collect();
+        (frame.pic, frame.low, frame.adj) = (pic, Some(low), adj);
+        self.queue.push_back(frame);
         self.process(false)
     }
 
@@ -1150,6 +1203,9 @@ impl Encoder for H264Encoder {
     fn flush(&mut self) -> Result<()> {
         if !self.eof {
             let t0 = std::time::Instant::now();
+            while !self.arriving.is_empty() {
+                self.arrived()?;
+            }
             self.process(true)?;
             while !self.pending.is_empty() {
                 self.finish_one()?;
