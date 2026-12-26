@@ -31,6 +31,20 @@ const fn build_trans() -> [[u8; 128]; 2] {
 /// State transition `[is_lps][state]`, state = `pStateIdx << 1 | valMPS`.
 static TRANS: [[u8; 128]; 2] = build_trans();
 
+const fn build_trans2() -> [u8; 256] {
+    let t = build_trans();
+    let mut r = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        r[i] = t[i & 1][i >> 1];
+        i += 1;
+    }
+    r
+}
+
+/// The same, as `[state * 2 + is_lps]`.
+static TRANS2: [u8; 256] = build_trans2();
+
 /// Cost in 1/256 bit of coding a bin: `[pStateIdx][is_lps]`.
 fn entropy() -> &'static [[u16; 2]; 64] {
     static T: OnceLock<[[u16; 2]; 64]> = OnceLock::new();
@@ -208,24 +222,20 @@ impl Default for CabacEncoder {
 impl BinSink for CabacEncoder {
     #[inline(always)]
     fn bin(&mut self, ctx: usize, bin: u32) {
+        // Without a branch on the value of the bin: which way it goes is the very
+        // thing the coder cannot predict, and neither can the processor.
         let s = self.states[ctx] as usize;
         let lps = RANGE_LPS[s >> 1][((self.range >> 6) & 3) as usize] as u32;
-        self.range -= lps;
-        if bin != (s & 1) as u32 {
-            let nb = lps.leading_zeros() - 23;
-            self.low = (self.low + self.range) << nb;
-            self.range = lps << nb;
-            self.states[ctx] = TRANS[1][s];
-            self.bits_left -= nb as i32;
-        } else {
-            self.states[ctx] = TRANS[0][s];
-            if self.range >= 256 {
-                return;
-            }
-            self.low <<= 1;
-            self.range <<= 1;
-            self.bits_left -= 1;
-        }
+        let is_lps = bin ^ (s as u32 & 1);
+        let mask = 0u32.wrapping_sub(is_lps);
+        let mps_range = self.range - lps;
+        self.states[ctx] = TRANS2[s * 2 + is_lps as usize];
+        let range = (lps & mask) | (mps_range & !mask);
+        // The range has nine bits: this many leading ones are missing.
+        let nb = range.leading_zeros() - 23;
+        self.low = (self.low + (mps_range & mask)) << nb;
+        self.range = range << nb;
+        self.bits_left -= nb as i32;
         self.test_write();
     }
 

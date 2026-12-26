@@ -206,41 +206,76 @@ impl Pool {
 
 type StageJob<R> = Box<dyn FnOnce() -> R + Send>;
 
-/// One thread that runs jobs in the order they are handed in, for a stage of work
-/// that must not hold up the caller. The results come back in the same order.
+/// Threads that run jobs for a stage of work that must not hold up the caller. The
+/// results are collected in the order the jobs were handed in.
 pub struct Stage<R: Send + 'static> {
-    jobs: Option<std::sync::mpsc::Sender<StageJob<R>>>,
-    results: std::sync::mpsc::Receiver<std::thread::Result<R>>,
-    thread: Option<JoinHandle<()>>,
+    jobs: Option<std::sync::mpsc::Sender<(u64, StageJob<R>)>>,
+    results: std::sync::mpsc::Receiver<(u64, std::thread::Result<R>)>,
+    threads: Vec<JoinHandle<()>>,
+    submitted: std::cell::Cell<u64>,
+    collected: u64,
+    /// Results that arrived before their turn.
+    early: std::collections::BTreeMap<u64, std::thread::Result<R>>,
 }
 
 impl<R: Send + 'static> Stage<R> {
-    pub fn new(name: &str) -> std::io::Result<Stage<R>> {
-        let (jobs, todo) = std::sync::mpsc::channel::<StageJob<R>>();
+    pub fn new(name: &str, threads: usize) -> std::io::Result<Stage<R>> {
+        let (jobs, todo) = std::sync::mpsc::channel::<(u64, StageJob<R>)>();
+        let todo = Arc::new(Mutex::new(todo));
         let (done, results) = std::sync::mpsc::channel();
-        let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
-            for job in todo {
-                if done.send(catch_unwind(AssertUnwindSafe(job))).is_err() {
+        let mut stage = Stage {
+            jobs: Some(jobs),
+            results,
+            threads: Vec::new(),
+            submitted: std::cell::Cell::new(0),
+            collected: 0,
+            early: std::collections::BTreeMap::new(),
+        };
+        for i in 0..threads.max(1) {
+            let (todo, done) = (todo.clone(), done.clone());
+            let worker = move || loop {
+                // The lock is held while waiting for a job and released before it runs.
+                let next = todo.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((id, job)) = next else { break };
+                if done.send((id, catch_unwind(AssertUnwindSafe(job)))).is_err() {
                     break;
                 }
-            }
-        })?;
-        Ok(Stage { jobs: Some(jobs), results, thread: Some(thread) })
+            };
+            // The threads made so far end through `Drop` if a later one cannot start.
+            stage.threads.push(std::thread::Builder::new().name(format!("{name}-{i}")).spawn(worker)?);
+        }
+        Ok(stage)
     }
 
     /// Queue a job.
     pub fn submit(&self, job: impl FnOnce() -> R + Send + 'static) {
-        // The thread only ends when the sender is gone.
-        let _ = self.jobs.as_ref().expect("the stage is open").send(Box::new(job));
+        let id = self.submitted.get();
+        self.submitted.set(id + 1);
+        // The threads only end when the sender is gone.
+        let _ = self.jobs.as_ref().expect("the stage is open").send((id, Box::new(job)));
     }
 
     /// The result of the oldest job not yet collected; waits for it. A panic of the
     /// job continues here.
-    pub fn collect(&self) -> R {
-        match self.results.recv() {
-            Ok(Ok(r)) => r,
-            Ok(Err(panic)) => resume_unwind(panic),
-            Err(_) => panic!("the stage thread is gone"),
+    pub fn collect(&mut self) -> R {
+        let id = self.collected;
+        assert!(id < self.submitted.get(), "nothing to collect");
+        self.collected += 1;
+        let result = loop {
+            if let Some(r) = self.early.remove(&id) {
+                break r;
+            }
+            match self.results.recv() {
+                Ok((i, r)) if i == id => break r,
+                Ok((i, r)) => {
+                    self.early.insert(i, r);
+                }
+                Err(_) => panic!("the stage threads are gone"),
+            }
+        };
+        match result {
+            Ok(r) => r,
+            Err(panic) => resume_unwind(panic),
         }
     }
 }
@@ -248,7 +283,7 @@ impl<R: Send + 'static> Stage<R> {
 impl<R: Send + 'static> Drop for Stage<R> {
     fn drop(&mut self) {
         self.jobs = None;
-        if let Some(t) = self.thread.take() {
+        for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
@@ -300,9 +335,10 @@ impl Drop for Abort<'_> {
     }
 }
 
-/// Call `f(ctx, x, y)` for every macroblock of a `w`x`h` grid such that `(x, y)` only
-/// runs after `(x - 1, y)` and `(x + 1, y - 1)` (and everything before those) are
-/// done. Every worker makes its own context with `init` and hands it to `done` at the
+/// Call `f(ctx, x, y)` for every macroblock of a grid `w` wide and `sections` times
+/// `section` rows high such that `(x, y)` only runs after `(x - 1, y)` and, unless
+/// `y` is the first row of a section, `(x + 1, y - 1)` (and everything before those)
+/// are done: the sections are pictures that do not depend on each other. Every worker makes its own context with `init` and hands it to `done` at the
 /// end; a context carries nothing from one call of `f` to the next that the result
 /// depends on, because the rows change hands: a worker stays on a row for as long as
 /// the row above allows and then takes the topmost row that has work, so a slow
@@ -314,11 +350,13 @@ impl Drop for Abort<'_> {
 pub fn wavefront<C>(
     pool: Option<&Pool>,
     w: usize,
-    h: usize,
+    section: usize,
+    sections: usize,
     init: impl Fn() -> C + Sync,
     f: impl Fn(&mut C, usize, usize) + Sync,
     done: impl Fn(C) + Sync,
 ) {
+    let h = section * sections;
     let workers = pool.map_or(1, |p| p.threads()).min(h.div_ceil(2)).max(1);
     if workers <= 1 || pool.is_none() {
         let mut c = init();
@@ -340,7 +378,7 @@ pub fn wavefront<C>(
     let wake = Condvar::new();
     // One past the last macroblock of row `y` that may run now.
     let ready = |y: usize| -> usize {
-        if y == 0 {
+        if y.is_multiple_of(section) {
             return w;
         }
         let above = rows[y - 1].done.load(Ordering::Acquire);
@@ -370,7 +408,11 @@ pub fn wavefront<C>(
             }
             first.fetch_max(top, Ordering::Relaxed);
             let mut ran = false;
+            let mut skip = 0;
             for y in top..h {
+                if y < skip {
+                    continue;
+                }
                 let row = &rows[y];
                 let x0 = row.done.load(Ordering::Acquire);
                 if x0 == w {
@@ -379,8 +421,9 @@ pub fn wavefront<C>(
                 // The topmost unfinished row always qualifies once nobody is on it.
                 if ready(y) < (x0 + run).min(w) || row.busy.swap(true, Ordering::Acquire) {
                     if x0 == 0 {
-                        // Nothing below a row that has not started can run.
-                        break;
+                        // Nothing below a row that has not started can run, up to
+                        // the next section.
+                        skip = (y / section + 1) * section;
                     }
                     continue;
                 }
@@ -459,10 +502,10 @@ mod tests {
 
     #[test]
     fn a_stage_returns_results_in_order() {
-        let stage = Stage::new("test").unwrap();
+        let mut stage = Stage::new("test", 3).unwrap();
         for i in 0..20u64 {
             stage.submit(move || {
-                std::thread::sleep(std::time::Duration::from_micros(200 * (i % 3)));
+                std::thread::sleep(std::time::Duration::from_micros(200 * ((20 - i) % 4)));
                 i * i
             });
         }
@@ -486,6 +529,7 @@ mod tests {
                 Some(&pool),
                 w,
                 h,
+                1,
                 || 0usize,
                 |n, x, y| {
                     let mut s = seen.lock().unwrap();
@@ -535,7 +579,7 @@ mod tests {
     fn a_panic_in_a_worker_reaches_the_caller() {
         let pool = Pool::new(3).unwrap();
         let r = catch_unwind(AssertUnwindSafe(|| {
-            wavefront(Some(&pool), 8, 8, || (), |_, x, y| assert!((x, y) != (5, 5), "boom"), |_| ())
+            wavefront(Some(&pool), 8, 8, 1, || (), |_, x, y| assert!((x, y) != (5, 5), "boom"), |_| ())
         }));
         assert!(r.is_err());
         // The pool is still usable.

@@ -274,7 +274,7 @@ impl Params {
             cabac: true,
             t8x8: pi >= 1,
             refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
-            bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
+            bframes: [3, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
             b_adapt: pi >= 2,
             b_pyramid: false,
             keyint: 250,

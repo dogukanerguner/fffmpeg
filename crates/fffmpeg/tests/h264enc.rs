@@ -169,12 +169,15 @@ fn profiles_and_entropy_coders() {
     let d = Dir::new("profiles");
     let (y4m, src) = source(&d, "testsrc2");
     for (profile, name, b_frames) in
-        [("baseline", "Constrained Baseline", "0"), ("main", "Main", "2"), ("high", "High", "2")]
+        [("baseline", "Constrained Baseline", false), ("main", "Main", true), ("high", "High", true)]
     {
         let (_, db) = encode(&d, &y4m, &src, "o.mp4", &["-profile:v", profile, "-preset", "medium", "-crf", "24"]);
         assert!(db > 34.0, "profile {profile}: PSNR {db:.2} dB is below the floor");
-        let p = probe(&d.path("o.mp4"), "stream=profile,has_b_frames,pix_fmt");
-        assert_eq!(p, format!("{name},{b_frames},yuv420p"), "profile {profile}");
+        assert_eq!(probe(&d.path("o.mp4"), "stream=profile,pix_fmt"), format!("{name},yuv420p"), "profile {profile}");
+        // The reorder depth ffprobe reports for the same stream differs between its
+        // versions (1 or 2): only whether there is one is checked.
+        let depth = probe(&d.path("o.mp4"), "stream=has_b_frames");
+        assert_eq!(depth != "0", b_frames, "profile {profile}: has_b_frames {depth}");
     }
     // CAVLC with the High profile tools, and no B pictures.
     let (_, db) = encode(&d, &y4m, &src, "o.mp4", &["-coder", "cavlc", "-bf", "0", "-crf", "24"]);

@@ -47,12 +47,45 @@ struct Verifier {
 /// at its end.
 type Coded = (Vec<u8>, Box<crate::cabac::States>);
 
+/// A picture between the decisions about it as a whole and its entropy coding.
+struct Job {
+    inp: InFrame,
+    slice_type: u8,
+    idr: bool,
+    is_ref: bool,
+    /// Position in coding order.
+    coded: u64,
+    /// Look-ahead cost.
+    cost: u64,
+    /// Macroblock tree QP offsets.
+    tree: Option<Vec<f32>>,
+    rec: Recon,
+    l0: Vec<Arc<Recon>>,
+    l1: Vec<Arc<Recon>>,
+    /// Display indices of the references.
+    ref_ids: [Vec<i32>; 2],
+    /// QP before the adaptive offsets.
+    base_qp: f64,
+    hint: Option<Arc<Est>>,
+    hint_scale: [i32; 2],
+    col_dist: i64,
+    st: Arc<MbState>,
+    qp_mb: Vec<u8>,
+    hdr: SliceHeader,
+    /// Context states the rate estimates start from (none: the initial ones).
+    ctx: Option<Box<crate::cabac::States>>,
+    /// Intra macroblocks, skipped macroblocks, cost.
+    stats: [u64; 3],
+    avg_qp: f64,
+}
+
 /// A picture whose packet is not out yet.
 struct Pending {
     /// Position in coding order.
     coded: u64,
     /// The slice, unless the entropy stage still has it.
     slice: Option<Coded>,
+    st: Arc<MbState>,
     slice_type: u8,
     idr: bool,
     display: i64,
@@ -69,9 +102,9 @@ struct Pending {
 pub struct H264Encoder {
     p: Arc<Params>,
     params: CodecParameters,
-    /// Macroblock state, one for the picture being analysed and one for the picture
-    /// before it, which the entropy stage may still be reading.
-    sts: [Arc<MbState>; 2],
+    /// Macroblock states and quantiser maps that no picture uses at the moment.
+    free_sts: Vec<Arc<MbState>>,
+    free_qp: Vec<Vec<u8>>,
     /// Pictures coded so far.
     coded: u64,
     /// Entropy coding beside the analysis of the next picture (with threads, and
@@ -82,7 +115,6 @@ pub struct H264Encoder {
     /// in `ctx_est` yet.
     ctx_staged: Vec<(u64, u8, Box<crate::cabac::States>)>,
     dsp: Dsp,
-    qp_mb: Vec<u8>,
     queue: VecDeque<InFrame>,
     next_display: i64,
     /// Presentation timestamps of all pictures not yet used as a decode timestamp, display order.
@@ -180,7 +212,7 @@ impl H264Encoder {
         let rc = RateCtl::new(&p);
         let stage = if threads.is_some() && !rc.needs_bits() {
             Some(
-                par::Stage::new("fffh264-entropy")
+                par::Stage::new("fffh264-entropy", if nthreads >= 6 { 2 } else { 1 })
                     .map_err(|e| Error::invalid(format!("libfffh264: cannot start threads: {e}")))?,
             )
         } else {
@@ -202,13 +234,13 @@ impl H264Encoder {
             ctx_est: [None, None, None],
             print_stats: std::env::var_os("FFFH264_STATS").is_some(),
             times: std::env::var_os("FFFH264_TIMES").map(|_| Default::default()),
-            sts: [Arc::new(MbState::new(p.mb_w, p.mb_h)), Arc::new(MbState::new(p.mb_w, p.mb_h))],
+            free_sts: Vec::new(),
+            free_qp: Vec::new(),
             coded: 0,
             stage,
             pending: VecDeque::new(),
             ctx_staged: Vec::new(),
             dsp: Dsp::best(),
-            qp_mb: vec![26; p.mb_w * p.mb_h],
             queue: VecDeque::new(),
             next_display: 0,
             pts_fifo: VecDeque::new(),
@@ -490,32 +522,74 @@ impl H264Encoder {
         self.anchor_low = anchor.low.clone();
         self.anchor = Some(anchor.display);
         self.encode(anchor, slice_type, idr, tree, costs[a])?;
-        for &c in costs.iter().take(a) {
-            let b = self.queue.pop_front().unwrap();
-            self.encode(b, SLICE_B, false, None, c)?;
+        let between: Vec<(InFrame, u64)> =
+            costs.iter().take(a).map(|&c| (self.queue.pop_front().unwrap(), c)).collect();
+        self.encode_independent(between)
+    }
+
+    /// Encode one picture.
+    fn encode(&mut self, inp: InFrame, slice_type: u8, idr: bool, tree: Option<Vec<f32>>, cost: u64) -> Result<()> {
+        let mut job = self.prepare(inp, slice_type, idr, tree, cost)?;
+        let mut tries = 0;
+        let slice = loop {
+            self.set_qp(&mut job);
+            self.analyse(std::slice::from_mut(&mut job));
+            match self.write(&mut job, tries < 4) {
+                Ok(slice) => break slice,
+                Err(step) => {
+                    tries += 1;
+                    job.base_qp = (job.base_qp + step).min(self.p.qmax as f64);
+                }
+            }
+        };
+        self.complete(job, slice)
+    }
+
+    /// Encode pictures that do not depend on each other (the B pictures between two
+    /// anchors), all at once when rate control lets them.
+    fn encode_independent(&mut self, frames: Vec<(InFrame, u64)>) -> Result<()> {
+        if self.rc.needs_bits() || frames.len() < 2 {
+            for (inp, cost) in frames {
+                self.encode(inp, SLICE_B, false, None, cost)?;
+            }
+            return Ok(());
+        }
+        let mut jobs = Vec::with_capacity(frames.len());
+        for (inp, cost) in frames {
+            let mut job = self.prepare(inp, SLICE_B, false, None, cost)?;
+            self.set_qp(&mut job);
+            jobs.push(job);
+        }
+        self.analyse(&mut jobs);
+        for mut job in jobs {
+            let Ok(slice) = self.write(&mut job, false) else { unreachable!("no second attempt was offered") };
+            self.complete(job, slice)?;
         }
         Ok(())
     }
 
-    fn encode(&mut self, inp: InFrame, slice_type: u8, idr: bool, tree: Option<Vec<f32>>, cost: u64) -> Result<()> {
+    /// Everything about a picture that is decided before its macroblocks.
+    fn prepare(&mut self, inp: InFrame, slice_type: u8, idr: bool, tree: Option<Vec<f32>>, cost: u64) -> Result<Job> {
         let is_ref = slice_type != SLICE_B;
-        // At most the picture right before this one stays with the entropy stage: the
-        // one before that used the state this picture is about to overwrite.
-        while self.pending.len() > 1 {
-            self.finish_one()?;
-        }
         let coded = self.coded;
         self.coded += 1;
-        let mut i = 0;
-        while i < self.ctx_staged.len() {
-            if self.ctx_staged[i].0 + 2 <= coded {
-                let (_, t, states) = self.ctx_staged.remove(i);
-                self.ctx_est[t as usize] = Some(states);
-            } else {
-                i += 1;
+        if is_ref {
+            // The rate estimates of this picture and of the B pictures coded after it
+            // start from the contexts of the pictures at least two before it; so those
+            // must be through the entropy stage.
+            while self.pending.len() > 1 {
+                self.finish_one()?;
+            }
+            let mut i = 0;
+            while i < self.ctx_staged.len() {
+                if self.ctx_staged[i].0 + 2 <= coded {
+                    let (_, t, states) = self.ctx_staged.remove(i);
+                    self.ctx_est[t as usize] = Some(states);
+                } else {
+                    i += 1;
+                }
             }
         }
-        let st = self.sts[(coded & 1) as usize].clone();
         if idr {
             for r in self.dpb.drain(..) {
                 if let Ok(r) = Arc::try_unwrap(r) {
@@ -556,7 +630,7 @@ impl H264Encoder {
         let ref_ids: [Vec<i32>; 2] =
             [l0.iter().map(|r| r.display as i32).collect(), l1.iter().map(|r| r.display as i32).collect()];
 
-        // ---- quantisers
+        // ---- quantiser
         let cqp = matches!(self.p.rc, RateControl::Cqp(_));
         let mut base_qp = self.rc.frame_qp(slice_type, cost);
         if slice_type == SLICE_B && !cqp {
@@ -567,8 +641,6 @@ impl H264Encoder {
             base_qp = (base_qp - 6.0 * (self.p.ip_factor as f64).log2() * TREE_IP)
                 .clamp(self.p.qmin as f64, self.p.qmax as f64);
         }
-        let aq = if cqp || self.p.aq_strength <= 0.0 { None } else { inp.low.as_ref().map(|l| &l.aq[..]) };
-        let nmb = self.p.mb_w * self.p.mb_h;
         // Look-ahead motion towards the first reference(s), if it was estimated.
         let mut hint_scale = [1i32; 2];
         let hint: Option<Arc<Est>> = match slice_type {
@@ -589,156 +661,235 @@ impl H264Encoder {
                 }
             }
         };
-        let scaled_hint = hint_scale != [1; 2];
         let col_dist = if slice_type == SLICE_P { inp.display - ref_ids[0][0] as i64 } else { 0 };
-        let mut tries = 0;
-        let (slice, qp, stats, avg_qp) = loop {
-            let t_an = std::time::Instant::now();
-            let mut sum = 0i64;
-            for i in 0..nmb {
-                let mut q = base_qp as f32;
-                if let Some(a) = aq {
-                    q += a[i] * self.p.aq_strength;
-                }
-                if let Some(t) = &tree {
-                    q += t[i];
-                }
-                let q = (q.round() as i32).clamp(self.p.qmin, self.p.qmax);
-                self.qp_mb[i] = q as u8;
-                sum += q as i64;
+        let nmb = self.p.mb_w * self.p.mb_h;
+        let hdr = SliceHeader {
+            slice_type,
+            idr,
+            is_ref,
+            frame_num: self.frame_num,
+            idr_pic_id: self.idr_pic_id,
+            poc_lsb: poc as u32,
+            num_ref: [l0.len().max(1) as u32, l1.len().max(1) as u32],
+            qp: 26,
+            cabac_init_idc: 0,
+        };
+        Ok(Job {
+            st: self.free_sts.pop().unwrap_or_else(|| Arc::new(MbState::new(self.p.mb_w, self.p.mb_h))),
+            qp_mb: self.free_qp.pop().unwrap_or_else(|| vec![26; nmb]),
+            ctx: self.ctx_est[slice_type as usize].clone(),
+            inp,
+            slice_type,
+            idr,
+            is_ref,
+            coded,
+            cost,
+            tree,
+            rec,
+            l0,
+            l1,
+            ref_ids,
+            base_qp,
+            hint,
+            hint_scale,
+            col_dist,
+            hdr,
+            stats: [0; 3],
+            avg_qp: 26.0,
+        })
+    }
+
+    /// The quantiser of every macroblock, from the picture's and the adaptive offsets.
+    fn set_qp(&self, job: &mut Job) {
+        let cqp = matches!(self.p.rc, RateControl::Cqp(_));
+        let aq = if cqp || self.p.aq_strength <= 0.0 { None } else { job.inp.low.as_ref().map(|l| &l.aq[..]) };
+        let mut sum = 0i64;
+        for (i, out) in job.qp_mb.iter_mut().enumerate() {
+            let mut q = job.base_qp as f32;
+            if let Some(a) = aq {
+                q += a[i] * self.p.aq_strength;
             }
-            let qp = ((sum as f64 / nmb as f64).round() as i32).clamp(self.p.qmin, self.p.qmax);
-            let hdr = SliceHeader {
-                slice_type,
-                idr,
-                is_ref,
-                frame_num: self.frame_num,
-                idr_pic_id: self.idr_pic_id,
-                poc_lsb: poc as u32,
-                num_ref: [l0.len().max(1) as u32, l1.len().max(1) as u32],
-                qp,
-                cabac_init_idc: 0,
-            };
-            let stats = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-            // Rate estimates start from where the last picture of this type ended.
-            let ctx = match &self.ctx_est[slice_type as usize] {
+            if let Some(t) = &job.tree {
+                q += t[i];
+            }
+            let q = (q.round() as i32).clamp(self.p.qmin, self.p.qmax);
+            *out = q as u8;
+            sum += q as i64;
+        }
+        job.hdr.qp = ((sum as f64 / job.qp_mb.len() as f64).round() as i32).clamp(self.p.qmin, self.p.qmax);
+    }
+
+    /// Mode decision, prediction, transform and reconstruction of all macroblocks of
+    /// the pictures, which must not refer to each other.
+    fn analyse(&mut self, jobs: &mut [Job]) {
+        let t0 = std::time::Instant::now();
+        let ctxs: Vec<crate::cabac::States> = jobs
+            .iter()
+            .map(|j| match &j.ctx {
+                // Rate estimates start from where an earlier picture of this type ended.
                 Some(c) => **c,
                 None => {
                     let mut c = [0u8; crate::cabac::NUM_CTX];
-                    let variant = if slice_type == SLICE_I { 0 } else { 1 };
-                    crate::cabac::init_states(&mut c, variant, qp);
+                    let variant = if j.slice_type == SLICE_I { 0 } else { 1 };
+                    crate::cabac::init_states(&mut c, variant, j.hdr.qp);
                     c
                 }
-            };
-            {
-                let fe = FrameEnc {
-                    p: &self.p,
-                    st: &st,
-                    slice_type,
-                    src: &inp.pic,
-                    rec: &rec,
-                    refs: [l0.iter().map(|r| &**r).collect(), l1.iter().map(|r| &**r).collect()],
-                    qp_mb: &self.qp_mb,
-                    dsp: self.dsp,
-                    qt: quant_tables(),
-                    hint: [
-                        hint.as_ref().map(|e| &e.mv[0][..]),
-                        hint.as_ref().filter(|_| slice_type == SLICE_B).map(|e| &e.mv[scaled_hint as usize ^ 1][..]),
-                    ],
-                    hint_scale,
-                    ctx: &ctx,
-                    env: crate::syntax::SliceEnv { slice_type, num_ref: hdr.num_ref, t8x8: self.p.t8x8 },
-                };
-                par::wavefront(
-                    self.threads.as_deref(),
-                    self.p.mb_w,
-                    self.p.mb_h,
-                    || MbEnc::new(&fe),
-                    |mb, x, y| mb.encode_mb(x, y),
-                    |mb| {
-                        stats[0].fetch_add(mb.n_intra as u64, Ordering::Relaxed);
-                        stats[1].fetch_add(mb.n_skip as u64, Ordering::Relaxed);
-                        stats[2].fetch_add(mb.cost_sum, Ordering::Relaxed);
-                    },
-                );
-            }
-            let t_post = std::time::Instant::now();
-            let d_an = t_post - t_an;
-            let qp_sum = slice::resolve_qp(&st, qp);
-            let avg_qp = qp_sum as f64 / nmb as f64;
-            // ---- entropy coding, with the in-loop filter running next to it
-            let hpel = self.p.subme > 0;
-            // A picture nothing refers to is only filtered when somebody looks at it.
-            let filter = self.p.deblock && (is_ref || self.dump.is_some() || self.verifier.is_some());
-            let post = |st: &MbState, rec: &Recon, threads: Option<&par::Pool>| {
-                if filter {
-                    let db = Deblock {
-                        st,
-                        rec,
+            })
+            .collect();
+        let stats: Vec<[AtomicU64; 3]> = jobs.iter().map(|_| Default::default()).collect();
+        {
+            let fes: Vec<FrameEnc> = jobs
+                .iter()
+                .zip(&ctxs)
+                .map(|(j, ctx)| {
+                    let scaled = j.hint_scale != [1; 2];
+                    FrameEnc {
+                        p: &self.p,
+                        st: &j.st,
+                        slice_type: j.slice_type,
+                        src: &j.inp.pic,
+                        rec: &j.rec,
+                        refs: [j.l0.iter().map(|r| &**r).collect(), j.l1.iter().map(|r| &**r).collect()],
+                        qp_mb: &j.qp_mb,
                         dsp: self.dsp,
-                        alpha_off: self.p.deblock_alpha * 2,
-                        beta_off: self.p.deblock_beta * 2,
-                        chroma_qp_offset: self.p.chroma_qp_offset,
-                        ref_ids: ref_ids.clone(),
-                    };
-                    par::wavefront(threads, self.p.mb_w, self.p.mb_h, || (), |_, x, y| db.filter_mb(x, y), |_| ());
-                }
-                if is_ref {
-                    rec.extend_borders();
-                    // Without sub-sample refinement every vector is a whole-sample one
-                    // (candidates are rounded before use), so the planes are never read.
-                    if hpel {
-                        let (a, b) = rec.hpel_range();
-                        let rows = (b - a) as usize;
-                        par::for_each(threads, rows.div_ceil(16), |c| {
-                            let y0 = a + (c * 16) as isize;
-                            rec.hpel_rows(y0, (y0 + 16).min(b));
-                        });
+                        qt: quant_tables(),
+                        hint: [
+                            j.hint.as_ref().map(|e| &e.mv[0][..]),
+                            j.hint.as_ref().filter(|_| j.slice_type == SLICE_B).map(|e| &e.mv[scaled as usize ^ 1][..]),
+                        ],
+                        hint_scale: j.hint_scale,
+                        ctx,
+                        env: crate::syntax::SliceEnv {
+                            slice_type: j.slice_type,
+                            num_ref: j.hdr.num_ref,
+                            t8x8: self.p.t8x8,
+                        },
                     }
-                }
-            };
-            let write = |p: &Params, st: &MbState| -> Coded {
-                let mut cabac = CabacEncoder::new();
-                let rbsp = slice::write_slice(p, st, &hdr, &mut cabac);
-                (rbsp, Box::new(cabac.states))
-            };
-            let slice = if self.rc.vbv || self.threads.is_none() {
-                let slice = write(&self.p, &st);
-                let bits = slice.0.len() as u64 * 8;
-                if self.rc.overflows(bits) && tries < 4 && base_qp < self.p.qmax as f64 {
-                    tries += 1;
-                    base_qp = (base_qp + self.rc.retry_step(bits)).min(self.p.qmax as f64);
-                    continue;
-                }
-                post(&st, &rec, self.threads.as_deref());
-                Some(slice)
-            } else if let Some(stage) = &self.stage {
-                let (p, st2) = (self.p.clone(), st.clone());
-                stage.submit(move || {
-                    let mut cabac = CabacEncoder::new();
-                    let rbsp = slice::write_slice(&p, &st2, &hdr, &mut cabac);
-                    (rbsp, Box::new(cabac.states))
-                });
-                post(&st, &rec, self.threads.as_deref());
-                None
-            } else {
-                let pool = self.threads.as_deref().unwrap();
-                let (slice, _) = pool.join(|| write(&self.p, &st), || post(&st, &rec, Some(pool)));
-                Some(slice)
-            };
-            if let Some(t) = &mut self.times {
-                t[2] += d_an;
-                t[3] += t_post.elapsed();
+                })
+                .collect();
+            let h = self.p.mb_h;
+            par::wavefront(
+                self.threads.as_deref(),
+                self.p.mb_w,
+                h,
+                fes.len(),
+                || fes.iter().map(MbEnc::new).collect::<Vec<_>>(),
+                |mbs, x, y| mbs[y / h].encode_mb(x, y % h),
+                |mbs| {
+                    for (mb, s) in mbs.iter().zip(&stats) {
+                        s[0].fetch_add(mb.n_intra as u64, Ordering::Relaxed);
+                        s[1].fetch_add(mb.n_skip as u64, Ordering::Relaxed);
+                        s[2].fetch_add(mb.cost_sum, Ordering::Relaxed);
+                    }
+                },
+            );
+        }
+        for (j, s) in jobs.iter_mut().zip(&stats) {
+            j.stats = [s[0].load(Ordering::Relaxed), s[1].load(Ordering::Relaxed), s[2].load(Ordering::Relaxed)];
+        }
+        if let Some(t) = &mut self.times {
+            t[2] += t0.elapsed();
+        }
+    }
+
+    /// Entropy coding (here, or handed to the entropy stage: then there is no slice
+    /// yet) and the in-loop filter. `Err` is the QP step for another attempt at a
+    /// picture that does not fit the VBV buffer, which is only returned if `retry`.
+    fn write(&mut self, job: &mut Job, retry: bool) -> std::result::Result<Option<Coded>, f64> {
+        let t0 = std::time::Instant::now();
+        let nmb = self.p.mb_w * self.p.mb_h;
+        job.avg_qp = slice::resolve_qp(&job.st, job.hdr.qp) as f64 / nmb as f64;
+        job.rec.avg_qp = job.avg_qp as f32;
+        let (st, rec, hdr, is_ref) = (&job.st, &job.rec, job.hdr, job.is_ref);
+        let hpel = self.p.subme > 0;
+        // A picture nothing refers to is only filtered when somebody looks at it.
+        let filter = self.p.deblock && (is_ref || self.dump.is_some() || self.verifier.is_some());
+        let ref_ids = &job.ref_ids;
+        let post = |threads: Option<&par::Pool>| {
+            if filter {
+                let db = Deblock {
+                    st,
+                    rec,
+                    dsp: self.dsp,
+                    alpha_off: self.p.deblock_alpha * 2,
+                    beta_off: self.p.deblock_beta * 2,
+                    chroma_qp_offset: self.p.chroma_qp_offset,
+                    ref_ids: ref_ids.clone(),
+                };
+                par::wavefront(threads, self.p.mb_w, self.p.mb_h, 1, || (), |_, x, y| db.filter_mb(x, y), |_| ());
             }
-            let stats =
-                [stats[0].load(Ordering::Relaxed), stats[1].load(Ordering::Relaxed), stats[2].load(Ordering::Relaxed)];
-            break (slice, qp, stats, avg_qp);
+            if is_ref {
+                rec.extend_borders();
+                // Without sub-sample refinement every vector is a whole-sample one
+                // (candidates are rounded before use), so the planes are never read.
+                if hpel {
+                    let (a, b) = rec.hpel_range();
+                    let rows = (b - a) as usize;
+                    par::for_each(threads, rows.div_ceil(16), |c| {
+                        let y0 = a + (c * 16) as isize;
+                        rec.hpel_rows(y0, (y0 + 16).min(b));
+                    });
+                }
+            }
         };
+        let write = |p: &Params, st: &MbState| -> Coded {
+            let mut cabac = CabacEncoder::new();
+            let rbsp = slice::write_slice(p, st, &hdr, &mut cabac);
+            (rbsp, Box::new(cabac.states))
+        };
+        let slice = if self.rc.vbv || self.threads.is_none() {
+            let slice = write(&self.p, st);
+            let bits = slice.0.len() as u64 * 8;
+            if retry && self.rc.overflows(bits) && job.base_qp < self.p.qmax as f64 {
+                return Err(self.rc.retry_step(bits));
+            }
+            post(self.threads.as_deref());
+            Some(slice)
+        } else if let Some(stage) = &self.stage {
+            let (p, st2) = (self.p.clone(), st.clone());
+            stage.submit(move || {
+                let mut cabac = CabacEncoder::new();
+                let rbsp = slice::write_slice(&p, &st2, &hdr, &mut cabac);
+                (rbsp, Box::new(cabac.states))
+            });
+            post(self.threads.as_deref());
+            None
+        } else {
+            let pool = self.threads.as_deref().unwrap();
+            let (slice, _) = pool.join(|| write(&self.p, st), || post(Some(pool)));
+            Some(slice)
+        };
+        if let Some(t) = &mut self.times {
+            t[3] += t0.elapsed();
+        }
+        Ok(slice)
+    }
+
+    /// Store the reconstruction and queue the packet of a coded picture.
+    fn complete(&mut self, job: Job, slice: Option<Coded>) -> Result<()> {
+        let Job {
+            inp,
+            slice_type,
+            idr,
+            is_ref,
+            coded,
+            cost,
+            mut rec,
+            l0,
+            l1,
+            col_dist,
+            st,
+            qp_mb,
+            hdr,
+            stats,
+            avg_qp,
+            ..
+        } = job;
         drop((l0, l1));
-        rec.avg_qp = avg_qp as f32;
+        self.free_qp.push(qp_mb);
         let mut hist = [0u32; 8];
         if self.print_stats {
-            for i in 0..nmb {
+            for i in 0..self.p.mb_w * self.p.mb_h {
                 let md = st.mb.at(i);
                 hist[if md.class == INTER {
                     3 + md.part.min(3) as usize
@@ -805,10 +956,11 @@ impl H264Encoder {
         self.pending.push_back(Pending {
             coded,
             slice,
+            st,
             slice_type,
             idr,
             display: inp.display,
-            qp,
+            qp: hdr.qp,
             avg_qp,
             cost,
             stats,
@@ -830,8 +982,10 @@ impl H264Encoder {
         let Some(mut f) = self.pending.pop_front() else { return Ok(()) };
         let (rbsp, states) = match f.slice.take() {
             Some(s) => s,
-            None => self.stage.as_ref().expect("a slice is only missing with an entropy stage").collect(),
+            None => self.stage.as_mut().expect("a slice is only missing with an entropy stage").collect(),
         };
+        // Nobody reads the macroblock state of the picture any more.
+        self.free_sts.push(f.st);
         if self.p.cabac {
             self.ctx_staged.push((f.coded, f.slice_type, states));
         }
