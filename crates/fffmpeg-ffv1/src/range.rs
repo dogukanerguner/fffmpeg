@@ -48,23 +48,75 @@ pub const CONTEXT_SIZE: usize = 32;
 pub type Context = [u8; CONTEXT_SIZE];
 pub const FRESH: Context = [128; CONTEXT_SIZE];
 
-/// Next state for each (state, bit).
+/// The coming state for each (state, bit), and for the encoder what the decision does to
+/// the range: it becomes `(range * factor + round) >> 8`.
 #[derive(Clone)]
-pub struct Transitions([[u8; 2]; 256]);
+pub struct Transitions([[Step; 2]; 256]);
+
+/// `next state | factor << 8 | round << 16`. `round` is 0 for a 1, whose part of the
+/// interval is the upper one, and 255 for a 0.
+pub type Step = u32;
 
 impl Transitions {
     pub fn new(one: &[u8; 256]) -> Transitions {
         let mut t = [[0; 2]; 256];
         for i in 1..256 {
-            t[i] = [one[256 - i].wrapping_neg(), one[i]];
+            // No valid table leads to state 0; a broken one must not stall the coder.
+            let zero = one[256 - i].wrapping_neg().max(1);
+            t[i] = [zero as u32 | (256 - i as u32) << 8 | 255 << 16, one[i].max(1) as u32 | (i as u32) << 8];
         }
-        // States that no valid table leads to; a broken one must not stall the coder.
-        for s in t.iter_mut().flatten() {
-            *s = (*s).max(1);
-        }
+        t[0] = t[1];
         Transitions(t)
     }
 }
+
+/// Put the decisions that make up an integer (3.8.1.2) into `out`; returns their number.
+#[inline(always)]
+pub fn symbol_steps(t: &Transitions, c: &mut Context, v: i32, out: &mut [Step; MAX_STEPS]) -> usize {
+    // Straight code for each usual size: a single jump to predict.
+    match 32 - v.unsigned_abs().leading_zeros() {
+        0 => steps::<0>(t, c, v, out),
+        1 => steps::<1>(t, c, v, out),
+        2 => steps::<2>(t, c, v, out),
+        3 => steps::<3>(t, c, v, out),
+        4 => steps::<4>(t, c, v, out),
+        5 => steps::<5>(t, c, v, out),
+        6 => steps::<6>(t, c, v, out),
+        7 => steps::<7>(t, c, v, out),
+        _ => steps::<LARGE>(t, c, v, out),
+    }
+}
+
+const LARGE: usize = 99;
+
+/// [`symbol_steps`] for a magnitude of `BITS` bits.
+#[inline(always)]
+fn steps<const BITS: usize>(t: &Transitions, c: &mut Context, v: i32, out: &mut [Step; MAX_STEPS]) -> usize {
+    let mut n = 0;
+    let mut put = |state: &mut u8, bit: bool| {
+        let step = t.0[*state as usize][bit as usize];
+        *state = step as u8;
+        out[n % MAX_STEPS] = step;
+        n += 1;
+    };
+    put(&mut c[0], BITS == 0);
+    if BITS > 0 {
+        let a = v.unsigned_abs();
+        let e = if BITS == LARGE { a.ilog2() as usize } else { BITS - 1 };
+        for i in 0..e {
+            put(&mut c[1 + i.min(9)], true);
+        }
+        put(&mut c[1 + e.min(9)], false);
+        for i in (0..e).rev() {
+            put(&mut c[22 + i.min(9)], a >> i & 1 != 0);
+        }
+        put(&mut c[11 + e.min(10)], v < 0);
+    }
+    n
+}
+
+/// A 17-bit number takes 36 decisions.
+pub const MAX_STEPS: usize = 64;
 
 /// Writes binary decisions. The low end of the interval lives in the lower
 /// `16 + pending` bits of `low`; a carry can show up in the bit above them.
@@ -80,33 +132,54 @@ impl RangeEncoder {
         RangeEncoder { low: 0, range: 0xff00, pending: 0, out }
     }
 
-    #[inline(always)]
     pub fn put(&mut self, t: &Transitions, state: &mut u8, bit: bool) {
-        let s = *state as usize;
-        let one = (self.range * s as u32) >> 8;
-        let zero = self.range - one;
-        let mask = (bit as u32).wrapping_neg();
-        self.low += (zero & mask) as u64;
-        let range = zero ^ ((zero ^ one) & mask);
-        *state = t.0[s][bit as usize];
-        let shift = ((range < 256) as u32) << 3;
-        self.range = range << shift;
-        self.low <<= shift;
-        self.pending += shift;
-        if self.pending >= 40 {
-            self.spill();
+        let step = t.0[*state as usize][bit as usize];
+        *state = step as u8;
+        RangeEncoder::run([self], [&[step]]);
+    }
+
+    /// Carry out the decisions of `K` independent streams side by side, as many as there
+    /// are for all of them, and return how many. Each decision has to wait for the range
+    /// the one before it leaves, so several streams at once keep the processor busy.
+    pub fn run<const K: usize>(streams: [&mut RangeEncoder; K], steps: [&[Step]; K]) -> usize {
+        let n = steps.iter().map(|s| s.len()).min().unwrap_or(0);
+        let steps = steps.map(|s| &s[..n]);
+        let mut low = [0; K];
+        let mut range = [0; K];
+        let mut pending = [0; K];
+        for k in 0..K {
+            (low[k], range[k], pending[k]) = (streams[k].low, streams[k].range, streams[k].pending);
         }
+        for i in 0..n {
+            for k in 0..K {
+                let step = steps[k][i];
+                let round = step >> 16;
+                let x = range[k] * (step >> 8 & 255) + round;
+                let below = if round == 0 { range[k] - (x >> 8) } else { 0 };
+                let small = x < 1 << 16;
+                let shift = (small as u32) << 3;
+                range[k] = if small { x & !255 } else { x >> 8 };
+                low[k] = (low[k] + below as u64) << shift;
+                pending[k] += shift;
+                if pending[k] >= 40 {
+                    (low[k], pending[k]) = streams[k].spill(low[k], pending[k]);
+                }
+            }
+        }
+        for k in 0..K {
+            (streams[k].low, streams[k].range, streams[k].pending) = (low[k], range[k], pending[k]);
+        }
+        n
     }
 
     /// Move four bytes out.
-    fn spill(&mut self) {
-        let head = self.low >> (self.pending - 16);
+    fn spill(&mut self, low: u64, pending: u32) -> (u64, u32) {
+        let head = low >> (pending - 16);
         if head >> 32 != 0 {
             self.carry();
         }
         self.out.extend_from_slice(&(head as u32).to_be_bytes());
-        self.pending -= 32;
-        self.low &= (1 << (16 + self.pending)) - 1;
+        (low & ((1 << (pending - 16)) - 1), pending - 32)
     }
 
     #[cold]
@@ -120,25 +193,18 @@ impl RangeEncoder {
     }
 
     /// Write an integer (3.8.1.2).
-    #[inline(always)]
     pub fn put_symbol(&mut self, t: &Transitions, c: &mut Context, v: i32, signed: bool) {
-        if v == 0 {
-            self.put(t, &mut c[0], true);
-            return;
-        }
-        self.put(t, &mut c[0], false);
-        let a = v.unsigned_abs();
-        let e = a.ilog2() as usize;
-        for i in 0..e {
-            self.put(t, &mut c[1 + i.min(9)], true);
-        }
-        self.put(t, &mut c[1 + e.min(9)], false);
-        for i in (0..e).rev() {
-            self.put(t, &mut c[22 + i.min(9)], a >> i & 1 != 0);
-        }
-        if signed {
-            self.put(t, &mut c[11 + e.min(10)], v < 0);
-        }
+        let mut steps = [0; MAX_STEPS];
+        let keep = *c;
+        let n = symbol_steps(t, c, v, &mut steps);
+        let n = if signed || v == 0 {
+            n
+        } else {
+            // without the sign, which comes last
+            c[11..22].copy_from_slice(&keep[11..22]);
+            n - 1
+        };
+        RangeEncoder::run([self], [&steps[..n]]);
     }
 
     pub fn put_unsigned(&mut self, t: &Transitions, c: &mut Context, v: u32) {
@@ -219,7 +285,7 @@ impl<'a> RangeDecoder<'a> {
         let mask = (bit as u32).wrapping_neg();
         self.low -= split & (mask as i32 as i64 as u64);
         let range = zero ^ ((zero ^ one) & mask);
-        *state = t.0[s][bit as usize];
+        *state = t.0[s][bit as usize] as u8;
         let shift = ((range < 256) as u32) << 3;
         self.range = range << shift;
         self.ahead -= shift;

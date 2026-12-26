@@ -77,3 +77,40 @@ ffmpeg -y -i $IN/audio.wav -c:a ac3 -room_type small out.ac3
 
 @enc-ac3-bad-option [enc]
 ffmpeg -y -i $IN/audio.wav -c:a ac3 -no_such_option 1 out.ac3
+
+# --- FFV1 ---
+
+@enc-ffv1-default [enc] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -t 1 -c:v ffv1 -c:a copy out.mkv
+
+@enc-ffv1-archive [enc] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -t 1 -c:v ffv1 -level 3 -coder 1 -context 1 -g 1 -slices 24 -slicecrc 1 -c:a flac out.mkv
+
+@enc-ffv1-10bit [enc] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -pix_fmt yuv422p10le -c:v ffv1 -an out.mkv
+
+@enc-ffv1-avi [enc] exact:out.avi
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -c:v ffv1 -level 1 -an out.avi
+
+@enc-ffv1-mov [enc] exact:out.mov
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -c:v ffv1 -an out.mov
+
+@enc-ffv1-nut [enc] exact:out.nut
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -c:v ffv1 -coder range_def -an out.nut
+
+@enc-ffv1-bgra [enc] exact:out.mkv
+ffmpeg -y -loop 1 -i $IN/logo.png -t 0.5 -pix_fmt bgra -c:v ffv1 out.mkv
+
+@enc-ffv1-gray [enc] exact:out.mkv
+ffmpeg -y -i $IN/raw.y4m -pix_fmt gray -vcodec ffv1 -threads 2 out.mkv
+
+@enc-ffv1-decode [enc] stdout
+ffmpeg -y -loglevel error -i $IN/noaudio.mp4 -t 1 -c:v ffv1 mid.mkv
+ffmpeg -loglevel error -i mid.mkv -f framemd5 -
+
+@enc-ffv1-probe [enc] stdout
+ffmpeg -y -loglevel error -i $IN/noaudio.mp4 -t 1 -c:v ffv1 out.mkv
+ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_name,codec_long_name,pix_fmt,width,height,nb_read_frames,r_frame_rate -of default out.mkv
+
+@enc-ffv1-bad-slices [enc]
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -c:v ffv1 -slices 5 out.mkv

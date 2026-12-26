@@ -198,14 +198,18 @@ impl Ffv1Decoder {
             }
             if broken > 0 {
                 flog::warning("ffv1", &format!("{broken} of {} slices are damaged", pieces.len()));
-                let base = self.last.take().filter(|l| (l.format, l.width) == (frame.format, frame.width));
+                let before = self.queue.iter().rev().find_map(|f| match f {
+                    Ok(Frame::Video(f)) if i > 0 => Some(f.clone()),
+                    _ => None,
+                });
+                let base = before.or(self.last.take()).filter(|l| (l.format, l.width) == (frame.format, frame.width));
                 frame = assemble(f, &pieces, base);
             }
             frame.color = self.params.color;
             if self.params.sar.num > 0 && self.params.sar != Rational::new(1, 1) {
                 frame.sar = self.params.sar;
             }
-            if broken > 0 || i + 1 == frames.len() {
+            if i + 1 == frames.len() {
                 self.last = Some(frame.clone());
             }
             self.queue.push_back(Ok(Frame::Video(frame)));

@@ -85,7 +85,6 @@ vn-vfrdet
 vn-vfrdet-vfr
 vn-xfade-distance
 web-crf-lossless
-web-ffv1
 web-hevc
 web-mkv
 web-webm-vp9

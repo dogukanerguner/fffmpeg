@@ -170,6 +170,11 @@ impl<S: Sample> Rows<S> {
         Rows { data: vec![S::default(); 3 * (width + LEFT + 1)], width, current: 0 }
     }
 
+    /// Forget the rows, for a new slice.
+    pub fn clear(&mut self) {
+        self.data.fill(S::default());
+    }
+
     /// Start a row; returns it with the two rows above it (nearest first). The caller
     /// fills in `row[LEFT..LEFT + width]` and the copy of the last sample behind it.
     pub fn next(&mut self) -> (&mut [S], &[S], &[S]) {
@@ -185,6 +190,13 @@ impl<S: Sample> Rows<S> {
         row[0] = S::default();
         row[1] = above[LEFT];
         (row, above, second)
+    }
+
+    /// The row started last, finished, and the two above it.
+    pub fn current(&self) -> (&[S], &[S], &[S]) {
+        let n = self.width + LEFT + 1;
+        let row = |i: usize| &self.data[(self.current + i) % 3 * n..][..n];
+        (row(0), row(2), row(1))
     }
 }
 

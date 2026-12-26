@@ -243,3 +243,61 @@ fn ac3_options() {
         assert!(!o.status.success(), "{options:?} accepted");
     }
 }
+
+/// Moving gradients and shapes with some noise.
+const PICTURE: &str = "testsrc2=s=256x192:r=10:d=1.5,noise=alls=6:allf=t";
+
+#[test]
+fn ffv1_is_lossless_in_every_container() {
+    let Some(d) = Dir::new("ffv1") else { return };
+    for (format, options) in [
+        ("yuv420p", &["-level", "3", "-slices", "4", "-slicecrc", "1"][..]),
+        ("yuv422p", &["-coder", "range_def", "-context", "1", "-g", "1"]),
+        ("yuv444p10le", &["-g", "4"]),
+        ("yuv420p", &["-level", "1"]),
+        ("gray", &["-coder", "range_tab"]),
+        ("gray16le", &["-slicecrc", "0", "-slices", "6"]),
+        ("bgr0", &["-context", "1"]),
+        ("bgra", &["-coder", "1", "-threads", "1"]),
+    ] {
+        let src = d.p("in.nut");
+        ffmpeg(&["-f", "lavfi", "-i", PICTURE, "-pix_fmt", format, "-c:v", "rawvideo", &src]);
+        // (the unused byte of bgr0 is not coded)
+        let raw = ["-pix_fmt", if format == "bgr0" { "bgr24" } else { format }, "-f", "rawvideo"];
+        let want = decode("ffmpeg", &src, &raw);
+        for ext in ["mkv", "avi", "mov", "mp4", "nut"] {
+            let (ours, theirs) = (d.p(&format!("ours.{ext}")), d.p(&format!("theirs.{ext}")));
+            fffmpeg(&[&["-i", &src, "-c:v", "ffv1"], options, &[&ours]].concat());
+            ffmpeg(&[&["-i", &src, "-c:v", "ffv1"], options, &[&theirs]].concat());
+            for bin in ALL {
+                assert!(decode(bin, &ours, &raw) == want, "{format} {ext}: our file, {bin}");
+            }
+            assert!(decode(FFFMPEG, &theirs, &raw) == want, "{format} {ext}: ffmpeg's file");
+            let entries = "stream=codec_name,codec_tag_string,width,height,pix_fmt,start_pts,duration_ts,r_frame_rate,\
+                           nb_frames,extradata_size,bits_per_raw_sample:format=duration:packet=pts,duration,flags";
+            assert_eq!(probe("ffprobe", &ours, entries), probe("ffprobe", &theirs, entries), "{format} {ext}");
+            let size = |f: &str| std::fs::metadata(f).unwrap().len();
+            assert!(size(&ours) <= size(&theirs) * 101 / 100, "{format} {ext}: {} {}", size(&ours), size(&theirs));
+        }
+    }
+}
+
+#[test]
+fn ffv1_options() {
+    let Some(d) = Dir::new("ffv1-options") else { return };
+    let bad = |args: &[&str]| {
+        let out = d.p("bad.mkv");
+        let args = [&["-v", "error", "-y", "-f", "lavfi", "-i", PICTURE, "-c:v", "ffv1"], args, &[&out]].concat();
+        assert!(!Command::new(FFFMPEG).args(&args).output().unwrap().status.success(), "{args:?} is accepted");
+    };
+    bad(&["-slices", "5"]);
+    bad(&["-level", "4"]);
+    bad(&["-coder", "7"]);
+    bad(&["-no_such_option", "1"]);
+    // other pixel formats are converted, and seeking lands on a key frame
+    let out = d.p("out.mkv");
+    fffmpeg(&["-f", "lavfi", "-i", PICTURE, "-pix_fmt", "nv12", "-c:v", "ffv1", "-g", "5", &out]);
+    let all = decode(FFFMPEG, &out, &["-f", "rawvideo"]);
+    let (late, _) = run(FFFMPEG, &["-v", "error", "-ss", "0.7", "-i", &out, "-f", "rawvideo", "-"]);
+    assert!(all.ends_with(&late) && late.len() == all.len() / 15 * 8, "{} of {}", late.len(), all.len());
+}

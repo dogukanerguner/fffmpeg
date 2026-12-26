@@ -30,6 +30,7 @@ const CODECS: &[CodecId] = &[
     CodecId::Mjpeg,
     CodecId::Png,
     CodecId::ProRes,
+    CodecId::Ffv1,
     CodecId::Aac,
     CodecId::Mp3,
     CodecId::Mp2,
