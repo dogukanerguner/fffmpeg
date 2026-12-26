@@ -288,9 +288,19 @@ fn final_status_line_and_benchmark() {
     assert!(e.contains("KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: "), "{e}");
     assert!(e.contains("bench: utime="), "{e}");
     assert!(e.contains("bench: maxrss="), "{e}");
-    // -nostats hides the line, -stats shows it even at `-v error`
+    // -nostats hides the periodic line but not the last one; -stats shows it even at `-v error`
     let o = run(&["-hide_banner", "-y", "-nostats", "-i", &video, "-c", "copy", &d.path("o.mkv")]);
+    assert_eq!(stderr(&o).matches("frame=").count(), 1, "{}", stderr(&o));
+    let o = run(&["-v", "error", "-nostats", "-y", "-i", &video, "-c", "copy", &d.path("o.mkv")]);
     assert!(!stderr(&o).contains("frame="), "{}", stderr(&o));
+    // audio only: no frame count, and no "L" in front of the size
+    let tone = d.tone();
+    let o = run(&["-hide_banner", "-y", "-i", &tone, &d.path("o.wav")]);
+    assert!(stderr(&o).lines().any(|l| l.starts_with("size=") && l.contains(" time=00:00:01.00 ")), "{}", stderr(&o));
+    // nothing is stored: no size, no bit rate
+    let o = run(&["-hide_banner", "-i", &video, "-f", "null", "-"]);
+    assert!(stderr(&o).contains(" Lsize=N/A time=00:00:04.00 bitrate=N/A "), "{}", stderr(&o));
+    assert!(stderr(&o).contains("muxing overhead: unknown"), "{}", stderr(&o));
     let o = run(&["-v", "error", "-stats", "-y", "-i", &video, "-c", "copy", &d.path("o.mkv")]);
     assert!(stderr(&o).contains("frame=  100 "), "{}", stderr(&o));
 }
@@ -327,22 +337,19 @@ fn output_frame_rate_drops_and_repeats_frames_like_ffmpeg() {
         "{}",
         stderr(&o)
     );
-    // passthrough keeps every frame
+    // passthrough keeps every frame and its timestamp; ffmpeg's MPEG-family encoders then
+    // refuse two frames on one tick ("Invalid pts (1) <= last (1)", status 234), and the
+    // frames encoded before that are in the file
     let out = d.path("pass.mkv");
-    let o = run(&[
-        "-v",
-        "error",
-        "-y",
-        "-i",
-        &video,
-        "-vf",
-        "setpts=0.5*PTS",
-        "-fps_mode",
-        "passthrough",
-        "-c:v",
-        "mjpeg",
-        &out,
-    ]);
+    let pass = |filter: &str, out: &str| {
+        run(&["-v", "error", "-y", "-i", &video, "-vf", filter, "-fps_mode", "passthrough", "-c:v", "mjpeg", out])
+    };
+    let o = pass("setpts=0.5*PTS", &out);
+    assert_eq!(code(&o), 234, "{}", stderr(&o));
+    assert!(stderr(&o).contains("] Invalid pts (1) <= last (1)"), "{}", stderr(&o));
+    assert!(stderr(&o).ends_with("Conversion failed!\n"), "{}", stderr(&o));
+    assert_eq!(video_packets(&out).0, 2);
+    let o = pass("setpts=2*PTS", &out);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
     assert_eq!(video_packets(&out).0, 100);
 }
@@ -421,4 +428,58 @@ fn unused_options_are_reported() {
     let o = run(&["-hide_banner", "-y", "-i", &tone, "-compression_level", "5", &d.path("o.flac")]);
     assert_eq!(code(&o), 0);
     assert!(!stderr(&o).contains("has not been used"), "{}", stderr(&o));
+}
+
+#[test]
+fn shortest_ends_every_stream_where_the_first_one_ends() {
+    let d = Dir::new("shortest");
+    let video = d.video();
+    let tone = d.tone();
+    // one second of audio: 25 of the 100 pictures stay, copied or encoded
+    for codec in ["copy", "mjpeg"] {
+        let out = d.path("o.mkv");
+        let o = run(&[
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            &video,
+            "-i",
+            &tone,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            codec,
+            "-c:a",
+            "pcm_s16le",
+            "-shortest",
+            &out,
+        ]);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        assert_eq!(video_packets(&out).0, 25, "-c:v {codec}");
+    }
+}
+
+#[test]
+fn inexact_seek_and_unsupported_sample_format() {
+    let d = Dir::new("misc");
+    let video = d.video();
+    // -noaccurate_seek: decoding starts where the seek lands (this file has a seek point
+    // every second, so 1.0 for 1.3), -t counts from there, and of the frames in front of
+    // zero one stays: ffmpeg writes 45 frames for this file, not 50
+    let out = d.path("o.mkv");
+    let o =
+        run(&["-v", "error", "-y", "-noaccurate_seek", "-ss", "1.3", "-i", &video, "-t", "2", "-c:v", "mjpeg", &out]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert_eq!(video_packets(&out).0, 45);
+    // a sample format the encoder does not take is an error, not a silent substitution
+    let tone = d.tone();
+    let o = run(&["-v", "error", "-y", "-i", &tone, "-sample_fmt", "s32", &d.path("o.wav")]);
+    assert_eq!(code(&o), 234, "{}", stderr(&o));
+    assert!(stderr(&o).contains("Specified sample format s32 is not supported by the pcm_s16le encoder"));
+    // a container without a default video codec takes the audio only
+    let o = run(&["-v", "error", "-y", "-i", &video, "-i", &tone, &d.path("a.wav")]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
 }

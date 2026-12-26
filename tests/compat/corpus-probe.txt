@@ -1,0 +1,115 @@
+# fffprobe against ffprobe: every writer, every section, on every input of the corpus.
+# Each case loops over the inputs, so one row covers a whole column of the matrix.
+
+@pm-banner-all [probe] stdout
+# the input banner, character for character (addresses of log contexts aside)
+for f in a24.wav a48.wav a51.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus audio.wav black.mp4 chap.mp4 hd.mp4 img.jpg img.png letterbox.mp4 logo.png long.mp4 mjpeg.avi mono16k.wav multi.mkv noaudio.mp4 raw.y4m rot.mp4 src.flv src.h264 src.mkv src.mov src.mp4 src.ts src.webm subs.ass subs.srt subs.vtt tall.mp4 anim.gif; do ffprobe -hide_banner $IN/$f 2>&1 | sed -E 's/0x[0-9a-f]+/PTR/g'; done
+
+@pm-default-all [probe] stdout
+for f in a24.wav a48.wav a51.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus audio.wav black.mp4 chap.mp4 hd.mp4 img.jpg img.png letterbox.mp4 logo.png long.mp4 mjpeg.avi mono16k.wav multi.mkv noaudio.mp4 raw.y4m rot.mp4 src.flv src.h264 src.mkv src.mov src.mp4 src.ts src.webm subs.ass subs.srt subs.vtt tall.mp4 anim.gif; do ffprobe -v error -show_format -show_streams -show_programs -show_chapters $IN/$f; done
+
+@pm-json-all [probe] stdout
+for f in a24.wav a48.wav a51.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus audio.wav black.mp4 chap.mp4 hd.mp4 img.jpg img.png letterbox.mp4 logo.png long.mp4 mjpeg.avi mono16k.wav multi.mkv noaudio.mp4 raw.y4m rot.mp4 src.flv src.h264 src.mkv src.mov src.mp4 src.ts src.webm subs.ass subs.srt subs.vtt tall.mp4 anim.gif; do ffprobe -v error -print_format json -show_format -show_streams -show_programs -show_chapters $IN/$f; done
+
+@pm-json-compact-all [probe] stdout
+for f in audio.flac audio.m4a audio.mp3 audio.opus chap.mp4 img.png mjpeg.avi multi.mkv rot.mp4 src.flv src.mov src.ts src.webm subs.srt anim.gif; do ffprobe -v quiet -of json=compact=1 -show_format -show_streams -show_chapters $IN/$f; done
+
+@pm-xml-all [probe] stdout
+for f in a51.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg chap.mp4 img.jpg mjpeg.avi multi.mkv raw.y4m rot.mp4 src.flv src.h264 src.mkv src.mov src.ts src.webm subs.ass anim.gif; do ffprobe -v error -of xml -show_format -show_streams -show_programs -show_chapters $IN/$f; ffprobe -v error -of xml=q=1 -show_format $IN/$f; done
+
+@pm-flat-ini-all [probe] stdout
+for f in a24.wav audio.aac audio.flac audio.mp3 audio.opus chap.mp4 img.png mjpeg.avi multi.mkv rot.mp4 src.flv src.mov src.ts src.webm subs.vtt anim.gif; do ffprobe -v error -of flat -show_format -show_streams -show_programs -show_chapters $IN/$f; ffprobe -v error -of ini -show_format -show_streams -show_chapters $IN/$f; ffprobe -v error -of flat=s=_:h=0 -show_format $IN/$f; done
+
+@pm-csv-compact-all [probe] stdout
+for f in a24.wav audio.aac audio.flac audio.mp3 audio.opus chap.mp4 img.png mjpeg.avi multi.mkv rot.mp4 src.flv src.mov src.ts src.webm subs.vtt anim.gif; do ffprobe -v error -of csv -show_format -show_streams -show_programs -show_chapters $IN/$f; ffprobe -v error -of compact -show_format -show_streams -show_chapters $IN/$f; ffprobe -v error -of "compact=nk=1:p=0:s=;" -show_format $IN/$f; ffprobe -v error -of csv=s=x:p=0 -show_streams $IN/$f; done
+
+@pm-pretty-all [probe] stdout
+for f in a51.wav audio.aac audio.flac audio.mp3 audio.opus chap.mp4 img.png mjpeg.avi multi.mkv src.flv src.mov src.ts src.webm; do ffprobe -v error -pretty -show_format -show_streams -show_chapters $IN/$f; ffprobe -v error -unit -prefix -show_format -show_streams $IN/$f; ffprobe -v error -sexagesimal -byte_binary_prefix -prefix -show_format -show_streams -of json $IN/$f; done
+
+@pm-duration-nk-all [probe] stdout
+for f in a24.wav a48.wav a51.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus audio.wav black.mp4 chap.mp4 hd.mp4 img.jpg img.png long.mp4 mjpeg.avi mono16k.wav multi.mkv noaudio.mp4 raw.y4m rot.mp4 src.flv src.h264 src.mkv src.mov src.mp4 src.ts src.webm subs.ass subs.srt subs.vtt anim.gif; do ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 $IN/$f; ffprobe -v error -show_entries format=duration,bit_rate,size:stream=duration,bit_rate,nb_frames,start_time -of csv=p=0 $IN/$f; done
+
+@pm-optional-fields [probe] stdout
+for f in audio.wav src.mkv src.mp4 img.png; do for m in always never auto; do ffprobe -v error -show_optional_fields $m -show_format -show_streams -of json $IN/$f; ffprobe -v error -show_optional_fields $m -show_format -show_streams $IN/$f; done; done
+
+@pm-private-bitexact [probe] stdout
+for f in src.ts src.mp4 src.mkv audio.mp3; do ffprobe -v error -noprivate -show_format -show_streams $IN/$f; ffprobe -v error -bitexact -show_format -show_streams $IN/$f; done
+
+@pm-extradata-all [probe] stdout
+for f in a48.wav audio.aac audio.flac audio.m4a audio.mp3 audio.opus chap.mp4 img.jpg mjpeg.avi multi.mkv raw.y4m src.flv src.h264 src.mkv src.mov src.ts src.webm subs.ass subs.srt anim.gif; do ffprobe -v error -show_streams -show_data -show_data_hash sha256 $IN/$f; done
+
+@pm-packets-all [probe] stdout
+for f in a24.wav a51.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus black.mp4 chap.mp4 img.jpg img.png mjpeg.avi multi.mkv noaudio.mp4 raw.y4m rot.mp4 src.flv src.h264 src.mkv src.mov src.mp4 src.ts subs.ass subs.srt subs.vtt; do ffprobe -v error -show_packets $IN/$f; done
+
+@pm-packets-writers [probe] stdout
+for f in audio.m4a audio.opus chap.mp4 multi.mkv src.mp4 src.ts subs.srt; do for w in json flat xml csv ini compact; do ffprobe -v error -show_packets -show_frames -of $w $IN/$f; done; done
+
+@pm-packets-data-hash [probe] stdout
+for f in audio.mp3 audio.opus src.mp4 src.ts src.mkv mjpeg.avi; do ffprobe -v error -show_packets -show_data_hash md5 -of compact $IN/$f; ffprobe -v error -show_packets -show_data_hash crc32 -read_intervals "%+#3" -show_data -of json $IN/$f; done
+
+@pm-frames-all [probe] stdout
+for f in a24.wav a51.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus black.mp4 chap.mp4 img.jpg img.png mjpeg.avi multi.mkv noaudio.mp4 raw.y4m rot.mp4 src.flv src.h264 src.mkv src.mov src.mp4 src.ts subs.ass subs.srt subs.vtt; do ffprobe -v error -show_frames $IN/$f; done
+
+@pm-frames-nokey [probe] stdout
+for f in black.mp4 mjpeg.avi multi.mkv src.flv src.h264 src.mkv src.mov src.mp4 src.ts audio.mp3; do ffprobe -v error -show_frames -skip_frame nokey -of csv $IN/$f; ffprobe -v error -skip_frame nokey -count_frames -count_packets -show_entries stream=nb_read_frames,nb_read_packets -of csv $IN/$f; done
+
+@pm-count-all [probe] stdout
+for f in a24.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus chap.mp4 img.png mjpeg.avi multi.mkv raw.y4m src.flv src.h264 src.mkv src.mov src.ts src.webm subs.srt anim.gif; do ffprobe -v error -count_frames -count_packets -show_streams -show_format -of json $IN/$f; done
+
+@pm-intervals-first-second [probe] stdout
+for f in a24.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus black.mp4 chap.mp4 img.png mjpeg.avi multi.mkv raw.y4m src.flv src.h264 src.mkv src.mov src.mp4 src.ts src.webm subs.srt; do ffprobe -v error -show_frames -show_packets -read_intervals "%+1" -of csv $IN/$f; ffprobe -v error -show_packets -read_intervals "%+#7" -of csv $IN/$f; done
+
+@pm-intervals-seek [probe] stdout
+# a failed seek is reported on standard error and ends the run with status 1
+for f in a24.wav audio.aac audio.flac audio.m4a audio.mp3 audio.ogg audio.opus black.mp4 chap.mp4 multi.mkv src.flv src.h264 src.mkv src.mov src.mp4 src.ts src.webm subs.srt img.png; do ffprobe -v error -show_packets -read_intervals "1%+#5" -of csv $IN/$f 2>&1; echo "rc=$?"; done
+
+@pm-intervals-list [probe] stdout
+for f in a24.wav audio.aac audio.flac audio.m4a audio.mp3 black.mp4 chap.mp4 src.flv src.mkv src.mov src.mp4 subs.srt; do ffprobe -v error -show_frames -read_intervals "1%2,3%+0.5" -of csv $IN/$f; ffprobe -v error -show_entries packet=pts_time,flags -read_intervals "+0.5%1.5,%+#2,2.5" -of csv $IN/$f; done
+
+@pm-intervals-errors [probe] stdout
+for i in abc "1%2%3" "%+#x" "1%x" ",,"; do ffprobe -v error -read_intervals "$i" -show_entries packet=pts -of csv $IN/audio.wav 2>&1 | head -4; done
+
+@pm-entries-forms [probe] stdout
+for e in "stream=codec_name : format=duration" "stream=" ":format=duration" "format" "stream_tags:format_tags=encoder" "stream=index,codec_type:stream_disposition=default" "FORMAT=duration" "format=DURATION" "program_stream=index:program=program_id" "nosuch=1" "stream=codec_name:packet=pts:frame=pts"; do ffprobe -v error -show_entries "$e" -of compact $IN/src.ts 2>&1; echo "rc=$?"; done
+
+@pm-writer-option-errors [probe] stdout
+for o in json=x=1 "compact=s=" csv=s=ab foo default=nw=2 "json=c=1:foo=1" "flat=s=ab" "xml=x=1" "ini=h=0" "csv=nk=0" "csv=escape=none" "compact=e=csv" "default=nk=1:nw=1"; do ffprobe -v error -of "$o" -show_entries format=nb_streams:format_tags $IN/src.mp4 2>&1 | sed -E 's/0x[0-9a-f]+/PTR/g'; echo "rc=$?"; done
+
+@pm-option-errors [probe] stdout
+ffprobe -v error 2>&1; echo "rc=$?"
+ffprobe -v error nope.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -show_error nope.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -show_error -of json nope.mp4 2>&1; echo "rc=$?"
+ffprobe -v error $IN/src.mp4 $IN/src.mkv 2>&1; echo "rc=$?"
+ffprobe -v error -show_entries format=nb_streams -i $IN/src.mp4 -i $IN/src.mkv 2>&1; echo "rc=$?"
+ffprobe -v error -foo bar $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -ac 2 $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -an $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -y $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -t 1 $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -f nosuchfmt $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -show_data_hash foo -show_packets $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -select_streams x -show_streams $IN/src.mp4 2>&1 | sed -E 's/0x[0-9a-f]+/PTR/g'
+ffprobe -v error -select_streams v:5 -show_streams $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -v error -show_entries format=duration -of 2>&1; echo "rc=$?"
+ffprobe -v error -o /nonexistent/dir/x.txt -show_format $IN/src.mp4 2>&1; echo "rc=$?"
+ffprobe -hide_banner -v foo $IN/src.mp4 2>&1; echo "rc=$?"
+
+@pm-sections [probe] stdout
+ffprobe -v error -sections
+
+@pm-raw-formats [probe] stdout
+ffprobe -v error -f s16le -ar 44100 -ch_layout stereo -show_format -show_streams $IN/raw.pcm
+ffprobe -v error -f s16le -ar 44100 -ac 2 -show_entries format=duration $IN/raw.pcm 2>&1; echo "rc=$?"
+ffprobe -v error -f f32le -ar 48000 -ch_layout mono -show_format -show_streams -of json $IN/raw.f32
+ffprobe -v error -f rawvideo -video_size 320x240 -pixel_format yuv420p -framerate 25 -show_format -show_streams $IN/raw.yuv
+
+@pm-pipes [probe] stdout
+# what ffprobe can and cannot know without seeking
+for f in a24.wav audio.aac audio.flac audio.mp3 audio.ogg audio.opus img.jpg img.png multi.mkv src.flv src.h264 src.mkv src.ts src.webm subs.srt; do ffprobe -v error -show_format -show_streams - < $IN/$f; ffprobe -v error -show_entries format=filename,duration,size,bit_rate -of csv -i pipe:0 < $IN/$f; ffprobe -hide_banner pipe: < $IN/$f 2>&1 | sed -E 's/0x[0-9a-f]+/PTR/g'; done
+
+@pm-lavfi [probe] stdout
+for g in "sine=d=1" "testsrc=d=1:s=160x120:r=10" "color=c=red:s=64x64:d=0.5" "anullsrc=d=0.5" "anoisesrc=d=0.25" "testsrc2=d=0.4" "smptebars=d=0.2:s=320x240"; do ffprobe -v error -f lavfi -i "$g" -show_format -show_streams; ffprobe -v error -f lavfi "$g" -show_packets -show_frames -read_intervals "%+#3" -of csv; done
+
+@pm-select-streams [probe] stdout
+for s in v a s v:0 a:1 s:0 0 2 V d t "a:m:language:eng" "m:language:eng" "#0x1" "i:1" u; do ffprobe -v error -select_streams "$s" -show_entries stream=index,codec_type,codec_name -of csv $IN/multi.mkv 2>&1 | sed -E 's/0x[0-9a-f]+/PTR/g'; echo "rc=$?"; done

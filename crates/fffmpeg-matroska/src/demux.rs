@@ -663,12 +663,12 @@ impl MatroskaDemuxer {
         let index = self.streams.len();
         let mut st = Stream::new(index, par, self.time_base);
         st.id = number;
-        if !name.is_empty() {
-            st.metadata.set("title", name);
-        }
         let lang = if language_bcp47.is_empty() { language } else { language_bcp47 };
         if !lang.is_empty() && lang != "und" {
             st.metadata.set("language", lang);
+        }
+        if !name.is_empty() {
+            st.metadata.set("title", name);
         }
         st.disposition.default = flag_default;
         st.disposition.forced = flag_forced;
@@ -857,13 +857,13 @@ impl MatroskaDemuxer {
                 for uid in &set.track_uids {
                     if let Some(i) = self.tracks.iter().position(|t| t.uid == *uid) {
                         for (k, v) in &set.tags {
-                            self.streams[i].metadata.set(k.clone(), v.clone());
+                            self.streams[i].metadata.set_last(k.clone(), v.clone());
                         }
                     }
                 }
             } else if !set.other_target {
                 for (k, v) in set.tags {
-                    self.metadata.set(k, v);
+                    self.metadata.set_last(k, v);
                 }
             }
         }
@@ -935,7 +935,7 @@ impl MatroskaDemuxer {
         Ok(v)
     }
 
-    fn read_block_group(&mut self, size: u64, pos: u64) -> Result<()> {
+    fn read_block_group(&mut self, size: u64) -> Result<()> {
         if size == UNKNOWN_SIZE || size > MAX_BLOCK {
             return Err(Error::invalid("matroska: bad BlockGroup size"));
         }
@@ -955,6 +955,7 @@ impl MatroskaDemuxer {
                     if let Some(prev) = block.take() {
                         self.emit(prev, None, true, 0);
                     }
+                    let pos = self.input.tell();
                     block = self.read_block(sz, pos, false)?;
                 }
                 id::BLOCK_DURATION => duration = Some(self.read_uint(sz)?),
@@ -1098,11 +1099,13 @@ impl MatroskaDemuxer {
         let size = ebml::read_size(&mut self.input)?;
         match eid {
             id::SIMPLE_BLOCK => {
+                // ffmpeg reports where the block's data starts
+                let pos = self.input.tell();
                 if let Some(b) = self.read_block(size, pos, true)? {
                     self.emit(b, None, false, 0);
                 }
             }
-            id::BLOCK_GROUP => self.read_block_group(size, pos)?,
+            id::BLOCK_GROUP => self.read_block_group(size)?,
             id::TIMESTAMP => self.cluster_ts = self.read_uint(size)?.min(MAX_TICKS),
             id::CLUSTER => self.cluster_ts = 0,
             id::SEGMENT => {

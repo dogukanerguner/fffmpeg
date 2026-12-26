@@ -19,8 +19,6 @@ fn banner() -> String {
 }
 
 const HELP: &str = "\
-Usage: fffmpeg [global options] {[input options] -i input}... {[output options] output}...
-
 The command line is compatible with ffmpeg. Common options:
 
 Global:
@@ -216,7 +214,11 @@ fn list(cl: &CommandLine) -> Option<String> {
         if let Some(text) = cl.outputs.first().and_then(|o| topic_help(&o.url)) {
             return Some(text);
         }
-        return Some(format!("{}{}", banner(), HELP));
+        // ffmpeg's first two lines; wrappers look for "usage: ffmpeg" on standard output
+        return Some(format!(
+            "Universal media converter\nusage: {} [options] [[infile options] -i infile]... {{[outfile options] outfile}}...\n\n{HELP}",
+            program_name()
+        ));
     }
     if cl.global_flag("L") || cl.global_flag("license") {
         return Some(String::from(
@@ -346,7 +348,12 @@ fn list(cl: &CommandLine) -> Option<String> {
         return Some(s);
     }
     if cl.global_flag("bsfs") {
+        // The conversions the muxers apply on their own: naming them with -bsf is accepted.
         s.push_str("Bitstream filters:\n");
+        for name in fffmpeg::pipeline::AUTOMATIC_BSFS {
+            s.push_str(name);
+            s.push('\n');
+        }
         return Some(s);
     }
     if cl.global_flag("hwaccels") {
@@ -497,6 +504,10 @@ fn main() -> ExitCode {
         }
     }
     if let Some(text) = list(&cl) {
+        // like ffmpeg: the banner on standard error, the answer on standard output
+        if !cl.global_flag("hide_banner") && !cl.global_flag("version") && log::enabled(log::INFO) {
+            eprint!("{}", banner());
+        }
         print!("{text}");
         return ExitCode::SUCCESS;
     }

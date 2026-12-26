@@ -158,7 +158,7 @@ pub fn audio_codec(tag: u16, bits: u16) -> CodecId {
     }
 }
 
-fn audio_tag(codec: CodecId) -> Option<u16> {
+pub(crate) fn audio_tag(codec: CodecId) -> Option<u16> {
     Some(match codec {
         CodecId::PcmU8 | CodecId::PcmS16le | CodecId::PcmS24le | CodecId::PcmS32le => 0x0001,
         CodecId::PcmF32le | CodecId::PcmF64le => 0x0003,
@@ -180,7 +180,7 @@ fn audio_tag(codec: CodecId) -> Option<u16> {
 }
 
 /// FourCC written for a compressed video codec.
-fn video_tag(p: &CodecParameters) -> Option<[u8; 4]> {
+pub(crate) fn video_tag(p: &CodecParameters) -> Option<[u8; 4]> {
     // Keep the tag of the source when it names the same codec (e.g. XVID, ULY2).
     let own = p.codec_tag.to_le_bytes();
     if p.codec_tag > 0xffff && video_codec(own) == p.codec_id {

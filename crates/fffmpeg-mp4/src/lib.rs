@@ -62,8 +62,30 @@ const CODECS: &[CodecId] = &[
 
 /// Register everything this crate provides.
 pub fn register(reg: &mut Registry) {
+    // The `-f` names that fix the flavour of the file whatever its name is. They come first
+    // so that muxer lookups by name find them; demuxer lookups fall through to `mp4` below.
+    let flavours: [(&'static str, &'static str, &'static [&'static str], fffmpeg_core::registry::CreateMuxerFn); 6] = [
+        ("mov", "QuickTime / MOV", &[], mux::create_mov),
+        ("ipod", "iPod H.264 MP4 (MPEG-4 Part 14)", &[], mux::create_ipod),
+        ("3gp", "3GP (3GPP file format)", &[], mux::create_3gp),
+        ("3g2", "3GP2 (3GPP2 file format)", &[], mux::create_3g2),
+        ("f4v", "F4V Adobe Flash Video", &[], mux::create_f4v),
+        ("ismv", "ISMV/ISMA (Smooth Streaming)", &["ismv", "isma"], mux::create_ismv),
+    ];
+    for (name, long_name, extensions, create) in flavours {
+        reg.add_format(FormatDesc {
+            extensions,
+            muxer: Some(create),
+            default_video: CodecId::H264,
+            default_audio: CodecId::Aac,
+            default_subtitle: CodecId::MovText,
+            codecs: CODECS,
+            global_header: true,
+            ..FormatDesc::new(name, long_name)
+        });
+    }
     reg.add_format(FormatDesc {
-        aliases: &["mov", "m4a", "m4v", "3gp", "3g2", "ipod", "ismv", "mj2", "psp", "f4v"],
+        aliases: &["mov", "m4a", "3gp", "3g2", "ipod", "ismv", "mj2", "f4v"],
         extensions: &["mp4", "m4a", "m4v", "mov", "3gp", "3g2", "m4b", "f4v"],
         probe: Some(demux::probe),
         demuxer: Some(demux::open),
@@ -86,10 +108,15 @@ mod tests {
     fn registration() {
         let mut reg = Registry::new();
         register(&mut reg);
-        for name in ["mp4", "mov", "m4a", "m4v", "3gp", "3g2", "ipod", "ismv"] {
+        for name in ["mp4", "mov", "m4a", "3gp", "3g2", "ipod", "ismv"] {
             assert!(reg.demuxer_by_name(name).is_some(), "{name}");
             assert!(reg.muxer_by_name(name).is_some(), "{name}");
         }
+        // `-f m4v` is the raw MPEG-4 video format, `-f psp` needs boxes this muxer lacks.
+        assert!(reg.muxer_by_name("m4v").is_none() && reg.muxer_by_name("psp").is_none());
+        // The flavour names are muxers of their own, whatever the file is called.
+        assert_eq!(reg.muxer_by_name("mov").map(|f| f.name), Some("mov"));
+        assert_eq!(reg.muxer_for_filename("a.ismv").map(|f| f.name), Some("ismv"));
         for file in ["a.mp4", "a.m4a", "a.m4v", "a.mov", "a.3gp", "a.3g2", "a.m4b", "a.f4v", "A.MP4"] {
             assert_eq!(reg.muxer_for_filename(file).map(|f| f.name), Some("mp4"), "{file}");
         }

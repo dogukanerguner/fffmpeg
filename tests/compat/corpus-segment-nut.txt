@@ -1,0 +1,115 @@
+# NUT, the concat: protocol, format names / extensions (branch compat-segment-nut)
+
+# ======================================================================== nut
+@nut-file-copy [pipe] exact:out.nut
+ffmpeg -y -i $IN/src.mp4 -c copy out.nut
+
+@nut-file-readback [pipe] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy mid.nut
+ffmpeg -y -i mid.nut -c copy out.mp4
+
+@nut-pipe-rawvideo-pcm [pipe] exact:out.nut +nodur
+ffmpeg -loglevel error -i $IN/raw.y4m -i $IN/audio.wav -c:v rawvideo -c:a pcm_s16le -f nut - | ffmpeg -y -loglevel error -f nut -i - -c copy out.nut
+
+@nut-pipe-raw-to-encode [pipe] lossy:out.mp4
+ffmpeg -loglevel error -i $IN/src.mp4 -t 2 -vf scale=320:180 -pix_fmt yuv420p -c:v rawvideo -c:a pcm_s16le -f nut - | ffmpeg -y -loglevel error -i - -c:v libx264 -c:a aac out.mp4
+
+@nut-audio-only-pipe [pipe] exact:out.wav
+ffmpeg -loglevel error -i $IN/audio.wav -c:a pcm_s16le -f nut pipe:1 | ffmpeg -y -loglevel error -i pipe:0 out.wav
+
+@nut-mp3-copy [pipe] exact:out.nut
+ffmpeg -y -i $IN/audio.mp3 -c copy out.nut
+
+@nut-flac-copy-back [pipe] exact:out.flac
+ffmpeg -loglevel error -i $IN/audio.flac -c copy -f nut - | ffmpeg -y -loglevel error -i - -c copy out.flac
+
+@nut-chapters-tags [pipe] exact:out.mkv
+ffmpeg -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -c copy -f nut - | ffmpeg -y -loglevel error -i - -c copy out.mkv
+
+@nut-probe [probe] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy mid.nut
+ffprobe -v error -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels,time_base,r_frame_rate:format=format_name,nb_streams,duration -of default=nw=1 mid.nut
+
+@nut-seek-input [pipe] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy mid.nut
+ffmpeg -y -ss 4 -i mid.nut -t 2 -c copy out.mkv
+
+# ======================================================================== concat: protocol
+@concat-protocol-three [concat] exact:out.mp4
+ffmpeg -y -i "concat:$IN/src.ts|$IN/src.ts|$IN/src.ts" -c copy out.mp4
+
+@concat-protocol-probe [concat] stdout
+ffprobe -v error -show_entries format=format_name,nb_streams -of default=nw=1 "concat:$IN/src.ts|$IN/src.ts"
+
+@concat-protocol-missing [concat]
+ffmpeg -y -loglevel error -i "concat:$IN/src.ts|nope.ts" -c copy out.mp4
+
+@concat-protocol-mp3 [concat] exact:out.wav
+ffmpeg -y -i "concat:$IN/audio.mp3|$IN/audio.mp3" out.wav
+
+# ======================================================================== mp4 on pipes
+@pipe-out-mov-nonseekable [pipe]
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f mov pipe:1 > out.mov
+
+@pipe-out-mp4-faststart-nonseekable [pipe]
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -movflags +faststart -f mp4 - > out.mp4
+
+@pipe-out-mp4-frag-ok [pipe] exact:out.mp4
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov -f mp4 pipe:1 > out.mp4
+
+@pipe-out-ismv [pipe] exact:out.ismv
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f ismv pipe:1 > out.ismv
+
+@format-ismv-file [pipe] exact:out.ismv
+ffmpeg -y -i $IN/src.mp4 -c copy out.ismv
+
+# ======================================================================== format names / small muxers
+@format-lrc-write [subs] stdout
+ffmpeg -y -loglevel error -i $IN/subs.srt out.lrc
+grep '^\[[0-9]' out.lrc
+
+@format-lrc-f [subs] stdout
+ffmpeg -loglevel error -i $IN/subs.srt -f lrc - | grep '^\[[0-9]'
+
+@format-lrc-read [subs] text:out.srt
+printf '[ti:Song]\n[ar:Someone]\n\n[00:01.00]first line\n[00:02.50]second line\n[01:03.25]third\n' > in.lrc
+ffmpeg -y -i in.lrc out.srt
+
+@format-lrc-read-tags [subs] stdout
+printf '[ti:Song]\n[ar:Someone]\n\n[00:01.00]first line\n[00:02.50]second line\n' > in.lrc
+ffprobe -v error -show_entries format=format_name:format_tags=title,artist:stream=codec_name,codec_type -of default=nw=1 in.lrc
+
+@format-data-copy [pipe] bytes:out.bin
+ffmpeg -y -i $IN/src.mp4 -map 0:v -c copy -f data out.bin
+
+@format-data-two-streams [pipe]
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0 -c copy -f data out.bin
+
+@format-null-named-file [pipe] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -f null out.bin
+ffmpeg -loglevel error -i $IN/src.mp4 -f null NUL
+ls
+
+@format-null-dev-null-no-y [pipe]
+ffmpeg -loglevel error -i $IN/src.mp4 -t 1 -f null /dev/null
+
+@format-flv-no-duration-filesize [pipe] stdout exact:out.flv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -flvflags no_duration_filesize out.flv
+LC_ALL=C grep -a -c -e filesize -e duration out.flv
+
+@format-webm-rejects-h264 [pipe]
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy out.webm
+
+@format-f-mov-any-name [pipe] stdout exact:out.bin
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -f mov out.bin
+ffprobe -v error -show_entries format_tags=major_brand -of default=nw=1 out.bin
+
+@format-f-ipod-audio [pipe] stdout
+ffmpeg -y -loglevel error -i $IN/audio.m4a -c copy -f ipod out.bin
+ffprobe -v error -show_entries format_tags=major_brand -of default=nw=1 out.bin
+
+@format-f-m4v-is-raw-mpeg4 [pipe]
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -c:v copy -f m4v out.bin
+
+@format-ext-isma [pipe] probe:out.isma
+ffmpeg -y -i $IN/audio.m4a -c copy out.isma

@@ -181,7 +181,7 @@ pub(crate) fn params_from_head(id: CodecId, head: &[u8]) -> CodecParameters {
 // Pattern handling
 // ---------------------------------------------------------------------------------
 
-/// Expand the first `%d` / `%0Nd` of `pattern` with `n` (`%%` is a literal percent).
+/// Expand every `%d` / `%0Nd` of `pattern` with `n` (`%%` is a literal percent).
 /// `None` when the pattern has no numeric conversion.
 pub(crate) fn expand_pattern(pattern: &str, n: i64) -> Option<String> {
     let b = pattern.as_bytes();
@@ -205,14 +205,11 @@ pub(crate) fn expand_pattern(pattern: &str, n: i64) -> Option<String> {
         while j < b.len() && b[j].is_ascii_digit() {
             j += 1;
         }
-        if !found && j < b.len() && (b[j] == b'd' || b[j] == b'i') {
+        if j < b.len() && (b[j] == b'd' || b[j] == b'i') {
             let spec = &pattern[i + 1..j];
             let width: usize = spec.trim_start_matches('0').parse().unwrap_or(0).min(64);
-            if spec.starts_with('0') {
-                out.push_str(&format!("{n:0width$}"));
-            } else {
-                out.push_str(&format!("{n:width$}"));
-            }
+            // ffmpeg pads with zeros whether or not the width is written with a leading 0
+            out.push_str(&format!("{n:0width$}"));
             found = true;
             i = j + 1;
         } else {
@@ -444,20 +441,18 @@ pub(crate) fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         "none" => Files::Single(url.clone()),
         "default" | "sequence" | "glob_sequence" => {
             if has_pattern(&url) && (pattern_type == "sequence" || !exists(&url)) {
-                let start = match opts.get_parsed::<i64>("start_number")? {
-                    Some(s) => s,
-                    None => {
-                        let range = opts.get_parsed::<i64>("start_number_range")?.unwrap_or(5).max(1);
-                        (0..range).find(|&n| expand_pattern(&url, n).map_or(false, |p| exists(&p))).ok_or_else(
-                            || {
-                                Error::not_found(format!(
-                                    "image2: could not find a file for pattern '{url}' with index in the range 0-{}",
-                                    range - 1
-                                ))
-                            },
-                        )?
-                    }
-                };
+                // The first file is looked for at `start_number` and the `start_number_range - 1`
+                // numbers after it.
+                let first = opts.get_parsed::<i64>("start_number")?.unwrap_or(0);
+                let range = opts.get_parsed::<i64>("start_number_range")?.unwrap_or(5).clamp(1, 1 << 20);
+                let start = (first..first.saturating_add(range))
+                    .find(|&n| expand_pattern(&url, n).map_or(false, |p| exists(&p)))
+                    .ok_or_else(|| {
+                        Error::not_found(format!(
+                            "image2: could not find a file for pattern '{url}' with index in the range {first}-{}",
+                            first.saturating_add(range - 1)
+                        ))
+                    })?;
                 let at = |i: u64| expand_pattern(&url, start + i as i64).map_or(false, |p| exists(&p));
                 if !at(0) {
                     return Err(Error::not_found(format!(
@@ -641,8 +636,15 @@ struct Image2Muxer {
     number: i64,
     update: bool,
     frame_pts: bool,
+    /// The name is a `strftime` template, expanded with the local time of every write.
+    strftime: bool,
+    /// Write to a temporary file and rename it over the target.
+    atomic: bool,
+    /// `-framerate` / `-r` of the output, when given: the unit of `-frame_pts` numbers.
+    rate_opt: Option<Rational>,
+    /// The unit of `-frame_pts` numbers (one frame at the stream's frame rate).
+    pts_unit: Option<Rational>,
     written: u64,
-    warned: bool,
     video_stream: usize,
 }
 
@@ -658,8 +660,11 @@ pub(crate) fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         number: opts.get_parsed::<i64>("start_number")?.unwrap_or(1),
         update: opts.get_bool("update", false),
         frame_pts: opts.get_bool("frame_pts", false),
+        strftime: opts.get_bool("strftime", false),
+        atomic: opts.get_bool("atomic_writing", false),
+        rate_opt: opts.get("framerate").and_then(Rational::parse).filter(|r| r.num > 0 && r.den > 0),
+        pts_unit: None,
         written: 0,
-        warned: false,
         video_stream: 0,
     }))
 }
@@ -670,6 +675,22 @@ impl Muxer for Image2Muxer {
             .iter()
             .position(|s| s.params.is_video())
             .ok_or_else(|| Error::arg("image2 muxer: a video stream is required"))?;
+        // ffmpeg numbers `-frame_pts` files in the encoder's time base, which for a
+        // picture sequence is one frame at the output frame rate.
+        let fr = streams[self.video_stream].params.frame_rate;
+        self.pts_unit = self.rate_opt.or((fr.num > 0 && fr.den > 0).then_some(fr)).map(|r| r.inv());
+        if !self.patterned && !self.update && !self.strftime {
+            // a warning, as in ffmpeg: `-loglevel error` hides it
+            fffmpeg_core::flog::warning(
+                "image2",
+                &format!(
+                    "The specified filename '{}' does not contain an image sequence pattern or a pattern is \
+                     invalid.\nUse a pattern such as %03d for an image sequence or use the -update option (with \
+                     -frames:v 1 if needed) to write a single image.",
+                    self.pattern
+                ),
+            );
+        }
         Ok(())
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
@@ -678,24 +699,33 @@ impl Muxer for Image2Muxer {
         }
         let path = if self.update {
             self.pattern.clone()
+        } else if self.strftime {
+            crate::timefmt::strftime_now(&self.pattern)
         } else if self.patterned {
-            let n = if self.frame_pts { packet.pts_or_dts().unwrap_or(self.number) } else { self.number };
+            let n = if self.frame_pts {
+                match (packet.pts_or_dts(), self.pts_unit) {
+                    (Some(t), Some(unit)) if packet.time_base.num > 0 && packet.time_base.den > 0 => {
+                        rescale(t, packet.time_base, unit)
+                    }
+                    (Some(t), _) => t,
+                    (None, _) => self.number,
+                }
+            } else {
+                self.number
+            };
             expand_pattern(&self.pattern, n).unwrap_or_else(|| self.pattern.clone())
         } else if self.written == 0 {
             self.pattern.clone()
         } else {
-            if !self.warned {
-                eprintln!(
-                    "image2: '{}' does not contain an image sequence pattern; only the first frame was written. \
-                     Use a pattern such as %03d for a sequence, or -update 1 to keep overwriting one file.",
-                    self.pattern
-                );
-                self.warned = true;
-            }
-            return Ok(());
+            return Err(Error::arg(
+                "Cannot write more than one file with the same name. Are you missing the -update option or a \
+                 sequence pattern?",
+            ));
         };
-        let io_err = |e: std::io::Error, p: &str| Error::Io(std::io::Error::new(e.kind(), format!("{p}: {e}")));
-        if self.update {
+        let io_err = |e: std::io::Error, p: &str| {
+            Error::Io(std::io::Error::new(e.kind(), format!("Could not open file : {p}: {e}")))
+        };
+        if self.update || self.atomic {
             // Replace atomically so readers never see a half-written picture.
             let tmp = format!("{path}.tmp");
             std::fs::write(&tmp, &packet.data).map_err(|e| io_err(e, &tmp))?;
@@ -721,7 +751,8 @@ mod tests {
     fn patterns() {
         assert_eq!(expand_pattern("f_%04d.png", 7).as_deref(), Some("f_0007.png"));
         assert_eq!(expand_pattern("f_%d.png", 123).as_deref(), Some("f_123.png"));
-        assert_eq!(expand_pattern("f_%3d.png", 5).as_deref(), Some("f_  5.png"));
+        assert_eq!(expand_pattern("f_%3d.png", 5).as_deref(), Some("f_005.png"));
+        assert_eq!(expand_pattern("a%d_b%02d.png", 4).as_deref(), Some("a4_b04.png"));
         assert_eq!(expand_pattern("100%%_%02d.jpg", 3).as_deref(), Some("100%_03.jpg"));
         assert_eq!(expand_pattern("plain.png", 3), None);
         assert_eq!(expand_pattern("odd%s.png", 3), None);
@@ -839,7 +870,8 @@ mod tests {
         let mut m = create(Output::null(&target), &Options::new()).unwrap();
         m.write_header(std::slice::from_ref(&st), &Metadata::new()).unwrap();
         m.write_packet(&Packet::new(0, b"first".to_vec())).unwrap();
-        m.write_packet(&Packet::new(0, b"second".to_vec())).unwrap();
+        // like ffmpeg: the second picture for the same name is an error
+        assert!(m.write_packet(&Packet::new(0, b"second".to_vec())).is_err());
         m.write_trailer().unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
         let mut o = Options::new();
@@ -849,6 +881,62 @@ mod tests {
         m.write_packet(&Packet::new(0, b"first".to_vec())).unwrap();
         m.write_packet(&Packet::new(0, b"second".to_vec())).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"second");
+    }
+
+    #[test]
+    fn muxer_naming_options() {
+        let dir = TempDir::plain("img2_names");
+        let mut st =
+            Stream::new(0, CodecParameters::video(CodecId::Ppm, 1, 1, PixelFormat::Rgb24), Rational::new(1, 12800));
+        st.params.frame_rate = Rational::new(25, 1);
+        let pkt = |pts: i64| {
+            let mut p = Packet::new(0, format!("p{pts}").into_bytes());
+            p.pts = Some(pts);
+            p.time_base = Rational::new(1, 12800);
+            p
+        };
+        // -frame_pts: numbers are the pts in units of one frame, -start_number is not used
+        let mut o = Options::new();
+        o.set("frame_pts", "1");
+        o.set("start_number", "7");
+        let mut m = create(Output::null(&dir.file("k_%d.ppm")), &o).unwrap();
+        m.write_header(std::slice::from_ref(&st), &Metadata::new()).unwrap();
+        for pts in [0, 12800, 25600] {
+            m.write_packet(&pkt(pts)).unwrap();
+        }
+        for n in [0, 25, 50] {
+            assert!(Path::new(&dir.file(&format!("k_{n}.ppm"))).is_file(), "k_{n}.ppm");
+        }
+        // -framerate (from -r) wins over the stream's rate
+        o.set("framerate", "5");
+        let mut m = create(Output::null(&dir.file("r_%d.ppm")), &o).unwrap();
+        m.write_header(std::slice::from_ref(&st), &Metadata::new()).unwrap();
+        m.write_packet(&pkt(12800)).unwrap();
+        assert!(Path::new(&dir.file("r_5.ppm")).is_file());
+        // -strftime: the template is expanded with the clock, %d is the day of the month,
+        // and writing the same name again is fine
+        let mut o = Options::new();
+        o.set("strftime", "1");
+        let mut m = create(Output::null(&dir.file("s_%Y_%%d.ppm")), &o).unwrap();
+        m.write_header(std::slice::from_ref(&st), &Metadata::new()).unwrap();
+        m.write_packet(&pkt(0)).unwrap();
+        m.write_packet(&pkt(512)).unwrap();
+        let year = crate::timefmt::strftime_now("%Y");
+        assert_eq!(std::fs::read(dir.file(&format!("s_{year}_%d.ppm"))).unwrap(), b"p512");
+        // -atomic_writing leaves no temporary file behind
+        let mut o = Options::new();
+        o.set("atomic_writing", "1");
+        let mut m = create(Output::null(&dir.file("a%d.ppm")), &o).unwrap();
+        m.write_header(std::slice::from_ref(&st), &Metadata::new()).unwrap();
+        m.write_packet(&pkt(0)).unwrap();
+        assert!(Path::new(&dir.file("a1.ppm")).is_file() && !Path::new(&dir.file("a1.ppm.tmp")).exists());
+        // -update keeps the name as written, even with a pattern in it
+        let mut o = Options::new();
+        o.set("update", "1");
+        let mut m = create(Output::null(&dir.file("u%d.ppm")), &o).unwrap();
+        m.write_header(std::slice::from_ref(&st), &Metadata::new()).unwrap();
+        m.write_packet(&pkt(0)).unwrap();
+        assert!(Path::new(&dir.file("u%d.ppm")).is_file());
     }
 
     #[test]

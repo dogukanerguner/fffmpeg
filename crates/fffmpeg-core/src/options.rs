@@ -119,6 +119,16 @@ impl Options {
             self.0.push((key, value));
         }
     }
+    /// Set a tag the way ffmpeg's dictionaries do, order included: an entry whose key differs
+    /// at most in case is dropped, the last entry takes its place, and the new entry (with
+    /// the new spelling) goes to the end.
+    pub fn set_last(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        if let Some(i) = self.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+            self.0.swap_remove(i);
+        }
+        self.0.push((key, value.into()));
+    }
     pub fn remove(&mut self, key: &str) -> Option<String> {
         usage::read(key);
         let i = self.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(key))?;
@@ -239,6 +249,18 @@ pub fn unescape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_last_orders_like_av_dict_set() {
+        let mut m = super::Options::new();
+        for (k, v) in [("title", "t"), ("encoder", "a"), ("MAJOR_BRAND", "isom"), ("ARTIST", "x")] {
+            m.set_last(k, v);
+        }
+        m.set_last("ENCODER", "b");
+        let keys: Vec<&str> = m.iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["title", "ARTIST", "MAJOR_BRAND", "ENCODER"]);
+        assert_eq!(m.get_ci("encoder"), Some("b"));
+    }
+
     use super::*;
     #[test]
     fn flags() {

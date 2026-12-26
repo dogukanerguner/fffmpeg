@@ -5,12 +5,17 @@ use fffmpeg_core::{CodecId, FormatDesc, Registry};
 pub mod ass;
 pub mod av1;
 pub mod avi;
+pub mod data;
 pub mod es;
+pub mod ffmeta;
 pub mod flv;
 pub mod hash;
+pub mod hashes;
 pub mod ivf;
+pub mod lrc;
 pub mod mpa;
 pub mod nalu;
+pub mod nut;
 pub mod srt;
 pub mod subtitles;
 #[cfg(test)]
@@ -70,8 +75,8 @@ pub fn register(reg: &mut Registry) {
         probe: Some(flv::probe),
         demuxer: Some(flv::open),
         muxer: Some(flv::create),
-        default_video: CodecId::H264,
-        default_audio: CodecId::Aac,
+        default_video: CodecId::Flv1,
+        default_audio: CodecId::Mp3,
         codecs: &[
             CodecId::H264,
             CodecId::Hevc,
@@ -93,6 +98,17 @@ pub fn register(reg: &mut Registry) {
         ],
         global_header: true,
         ..FormatDesc::new("flv", "FLV (Flash Video)")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["nut"],
+        probe: Some(nut::probe),
+        demuxer: Some(nut::open),
+        muxer: Some(nut::create),
+        default_video: CodecId::Mpeg4,
+        default_audio: CodecId::Mp3,
+        default_subtitle: CodecId::Ass,
+        codecs: nut::CODECS,
+        ..FormatDesc::new("nut", "NUT")
     });
     reg.add_format(FormatDesc {
         extensions: &["ivf"],
@@ -199,8 +215,29 @@ pub fn register(reg: &mut Registry) {
         ..FormatDesc::new("ass", "SSA (SubStation Alpha) subtitle")
     });
 
+    reg.add_format(FormatDesc {
+        extensions: &["lrc"],
+        probe: Some(lrc::probe),
+        demuxer: Some(lrc::open),
+        muxer: Some(lrc::create),
+        default_subtitle: CodecId::Subrip,
+        codecs: TEXT_SUBS,
+        ..FormatDesc::new("lrc", "LRC lyrics")
+    });
+    reg.add_format(FormatDesc { muxer: Some(data::create), ..FormatDesc::new("data", "raw data") });
+
     // Checksum and discard muxers.
-    let hashers: [(&'static str, &'static str, fffmpeg_core::registry::CreateMuxerFn); 7] = [
+    // Tags and chapters as text. No default codecs: without `-map` nothing but the
+    // metadata is written, as with ffmpeg.
+    reg.add_format(FormatDesc {
+        extensions: &["ffmeta"],
+        probe: Some(ffmeta::probe),
+        demuxer: Some(ffmeta::open),
+        muxer: Some(ffmeta::create),
+        ..FormatDesc::new("ffmetadata", "FFmpeg metadata in text")
+    });
+    let hashers: [(&'static str, &'static str, fffmpeg_core::registry::CreateMuxerFn); 8] = [
+        ("streamhash", "Per-stream hash testing", hash::create_streamhash),
         ("framemd5", "Per-frame MD5 testing", hash::create_framemd5),
         ("framecrc", "framecrc testing", hash::create_framecrc),
         ("framehash", "Per-frame hash testing", hash::create_framehash),
@@ -214,6 +251,8 @@ pub fn register(reg: &mut Registry) {
             muxer: Some(create),
             default_video: CodecId::RawVideo,
             default_audio: CodecId::PcmS16le,
+            // `-f null` never touches its output name (`-`, `/dev/null`, `NUL`, anything).
+            no_file: name == "null",
             ..FormatDesc::new(name, long_name)
         });
     }
