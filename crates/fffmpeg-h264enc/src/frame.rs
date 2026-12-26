@@ -63,6 +63,15 @@ impl<T: Copy> Shared<T> {
         // SAFETY: the index is checked; no concurrent access per the type's invariant.
         unsafe { *self.0[i].get() = v }
     }
+    /// Set the `N` elements from `i` on.
+    #[inline(always)]
+    pub fn set_run<const N: usize>(&self, i: usize, v: T) {
+        let run = &self.0[i..i + N];
+        for c in run {
+            // SAFETY: no concurrent access per the type's invariant.
+            unsafe { *c.get() = v }
+        }
+    }
 }
 
 /// One plane of 8-bit samples with `pad` samples of border on every side.
@@ -203,6 +212,8 @@ pub struct Recon {
     pub col: ColMotion,
     /// Average QP of the picture (for rate control of later pictures).
     pub avg_qp: f32,
+    /// QP rate control gave the picture, before the adaptive offsets.
+    pub rc_qp: f32,
     pub is_idr: bool,
 }
 
@@ -218,6 +229,7 @@ impl Recon {
             display: 0,
             col: ColMotion { mv: vec![[0; 2]; mb_w * mb_h * 16], ref_idx: vec![-1; mb_w * mb_h * 4], dist: 0 },
             avg_qp: 0.0,
+            rc_qp: 0.0,
             is_idr: false,
         }
     }

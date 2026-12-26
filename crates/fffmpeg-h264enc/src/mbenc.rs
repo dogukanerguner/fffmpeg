@@ -25,7 +25,7 @@ pub fn lambda_tab() -> &'static [u32; 52] {
     T.get_or_init(|| {
         let mut t = [0u32; 52];
         for (qp, v) in t.iter_mut().enumerate() {
-            *v = (0.92f64 * 2f64.powf((qp as f64 - 12.0) / 6.0)).round().max(1.0) as u32;
+            *v = (0.92 * crate::fmath::exp2((qp as f64 - 12.0) / 6.0)).round().max(1.0) as u32;
         }
         t
     })
@@ -60,7 +60,7 @@ pub fn lambda2_tab() -> &'static [u32; 52] {
     T.get_or_init(|| {
         let mut t = [0u32; 52];
         for (qp, v) in t.iter_mut().enumerate() {
-            *v = (16.0 * 0.85f64 * 2f64.powf((qp as f64 - 12.0) / 3.0)).round().max(1.0) as u32;
+            *v = (16.0 * 0.85 * crate::fmath::exp2((qp as f64 - 12.0) / 3.0)).round().max(1.0) as u32;
         }
         t
     })
@@ -79,12 +79,12 @@ pub struct Qp {
 pub fn qparams(qp: u8, intra: bool) -> Qp {
     let div6 = qp as u32 / 6;
     let shift = 15 + div6;
-    Qp { m: (qp % 6) as usize, div6, shift, bias: if intra { (1 << shift) / 3 } else { (1 << shift) / 6 } }
+    Qp { m: (qp % 6) as usize, div6, shift, bias: (1u32 << shift) / if intra { 3 } else { 6 } }
 }
 
 /// Weight of one squared quantiser step of error against bits (in 1/256 bit) for
 /// rate-distortion optimised quantisation: `Qstep^2 / lambda`.
-pub(crate) const RDOQ_K: u32 = 1100;
+pub(crate) const RDOQ_K: u32 = 1900;
 
 /// Saved luma state of a macroblock, to return to an earlier candidate.
 struct LumaSnap {

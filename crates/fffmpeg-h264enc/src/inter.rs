@@ -47,15 +47,18 @@ impl<'a> MbEnc<'a> {
     fn neighbours(&self, list: usize, x4: usize, y4: usize, w4: usize) -> ([i8; 3], [Mv; 3]) {
         let st = self.f.st;
         let g = st.g;
-        let idx = g.b4(self.mbx * 4 + x4, self.mby * 4 + y4);
-        let rd = |i4: usize| (st.refi[list].get(g.b4_to_b8(i4)), st.mv[list].get(i4));
-        let a = rd(idx - 1);
-        let b = rd(idx - g.s4);
+        // Bordered position (row / column 0 are the border).
+        let (col, row) = (self.mbx * 4 + x4 + 1, self.mby * 4 + y4 + 1);
+        let rd = |c: usize, r: usize| {
+            (st.refi[list].get(r.div_ceil(2) * g.s8 + c.div_ceil(2)), st.mv[list].get(r * g.s4 + c))
+        };
+        let a = rd(col - 1, row);
+        let b = rd(col, row - 1);
         // Above right: in another macroblock row everything that exists is coded;
         // inside this macroblock only blocks earlier in coding order are.
-        let mut c = if y4 == 0 || x4 + w4 < 4 { rd(idx - g.s4 + w4) } else { (-2, [0; 2]) };
+        let mut c = if y4 == 0 || x4 + w4 < 4 { rd(col + w4, row - 1) } else { (-2, [0; 2]) };
         if c.0 == -2 {
-            c = rd(idx - g.s4 - 1);
+            c = rd(col - 1, row - 1);
         }
         ([a.0, b.0, c.0], [a.1, b.1, c.1])
     }
@@ -105,8 +108,10 @@ impl<'a> MbEnc<'a> {
         let g = st.g;
         for y in y4..y4 + h4 {
             let idx = g.b4(self.mbx * 4 + x4, self.mby * 4 + y);
-            for x in 0..w4 {
-                st.mv[list].set(idx + x, mv);
+            if w4 == 4 {
+                st.mv[list].set_run::<4>(idx, mv);
+            } else {
+                st.mv[list].set_run::<2>(idx, mv);
             }
         }
         for y in y4 / 2..(y4 + h4) / 2 {
@@ -221,6 +226,8 @@ impl<'a> MbEnc<'a> {
         let mut total = 0u32;
         let mut score8 = [0u32; 4];
         let (zs4, zs8) = (f.qt.zsad4[self.qp as usize], f.qt.zsad8[self.qp as usize]);
+        // For the skip test it is enough that they very likely do.
+        let zq = if dry { zs4 * 3 } else { zs4 };
         // SAD of the four 8x8 quadrants: small ones are known to quantise to nothing.
         let mut sad8 = [0u32; 4];
         for (b, s) in sad8.iter_mut().enumerate() {
@@ -282,7 +289,7 @@ impl<'a> MbEnc<'a> {
             for b in 0..4 {
                 let mut score = 0;
                 let mut any = false;
-                if sad8[b] <= zs4 {
+                if sad8[b] <= zq {
                     md.luma[64 * b..64 * b + 64].fill(0);
                     continue;
                 }
@@ -434,25 +441,22 @@ impl<'a> MbEnc<'a> {
             st.dcf.set(mbi, st.dcf.get(mbi) & !1);
         }
         let direct = (self.f.slice_type == SLICE_B && (md.class == SKIP || md.class == DIRECT)) as u8;
+        let skip = md.class == SKIP;
         for y in 0..4 {
-            for x in 0..4 {
-                let idx = g.b4(self.mbx * 4 + x, self.mby * 4 + y);
-                st.i4mode.set(idx, 2);
-                st.mvd[0].set(idx, [0; 2]);
-                st.mvd[1].set(idx, [0; 2]);
-                if md.class == SKIP {
-                    st.nnz.set(idx, 0);
-                }
+            let idx = g.b4(self.mbx * 4, self.mby * 4 + y);
+            st.i4mode.set_run::<4>(idx, 2);
+            st.mvd[0].set_run::<4>(idx, [0; 2]);
+            st.mvd[1].set_run::<4>(idx, [0; 2]);
+            if skip {
+                st.nnz.set_run::<4>(idx, 0);
             }
         }
         for y in 0..2 {
-            for x in 0..2 {
-                let idx = g.b8(self.mbx * 2 + x, self.mby * 2 + y);
-                st.direct8.set(idx, direct);
-                if md.class == SKIP {
-                    st.nnzc[0].set(idx, 0);
-                    st.nnzc[1].set(idx, 0);
-                }
+            let idx = g.b8(self.mbx * 2, self.mby * 2 + y);
+            st.direct8.set_run::<2>(idx, direct);
+            if skip {
+                st.nnzc[0].set_run::<2>(idx, 0);
+                st.nnzc[1].set_run::<2>(idx, 0);
             }
         }
         md.part = m.part;
@@ -766,8 +770,9 @@ impl<'a> MbEnc<'a> {
         for pl in 0..2 {
             // SAFETY: the 8x8 chroma block is inside both planes.
             let s8 = unsafe { pixel::sad(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, 8, 8) };
-            // Every DC value is at most the SAD, every AC coefficient is bounded by `zsad4`.
-            if s8 <= zs4 && (s8 as u64 * mf[0] as u64 + 2 * q.bias as u64) < (1u64 << (q.shift + 1)) {
+            // Every DC value is at most the SAD; AC coefficients of blocks within twice
+            // `zsad4` hardly ever survive.
+            if s8 <= zs4 * 2 && (s8 as u64 * mf[0] as u64 + 2 * q.bias as u64) < (1u64 << (q.shift + 1)) {
                 continue;
             }
             let mut dc = [0i32; 4];
@@ -848,6 +853,10 @@ impl<'a> MbEnc<'a> {
                 m.mv[l][b] = if r[l] < 0 || (r[l] == 0 && col_zero) { [0; 2] } else { mvp[l] };
                 m.mvp[l][b] = m.mv[l][b];
             }
+        }
+        // One motion for all four blocks is predicted (and filtered) in one piece.
+        if (1..4).all(|b| m.mv[0][b] == m.mv[0][0] && m.mv[1][b] == m.mv[1][0]) {
+            m.part = PART_16X16;
         }
         m
     }

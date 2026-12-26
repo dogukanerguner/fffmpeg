@@ -50,6 +50,7 @@ pub mod cabac;
 pub mod config;
 pub mod deblock;
 pub mod encoder;
+pub mod fmath;
 pub mod frame;
 pub mod headers;
 pub mod inter;

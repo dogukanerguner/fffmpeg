@@ -5,12 +5,12 @@ use crate::mbenc::{SLICE_B, SLICE_I};
 
 #[inline]
 pub fn qp2qscale(qp: f64) -> f64 {
-    0.85 * 2f64.powf((qp - 12.0) / 6.0)
+    0.85 * crate::fmath::exp2((qp - 12.0) / 6.0)
 }
 
 #[inline]
 pub fn qscale2qp(q: f64) -> f64 {
-    12.0 + 6.0 * (q / 0.85).log2()
+    12.0 + 6.0 * crate::fmath::log2(q / 0.85)
 }
 
 /// CRF offset that puts the rate of macroblock tree encodes on the usual scale.
@@ -104,8 +104,8 @@ impl RateCtl {
     /// of the picture for its type.
     pub fn frame_qp(&mut self, slice_type: u8, cost: u64) -> f64 {
         let type_off = |s: &RateCtl| match slice_type {
-            SLICE_I => -6.0 * s.ip.log2(),
-            SLICE_B => 6.0 * s.pb.log2(),
+            SLICE_I => -6.0 * crate::fmath::log2(s.ip),
+            SLICE_B => 6.0 * crate::fmath::log2(s.pb),
             _ => 0.0,
         };
         let known = cost;
@@ -121,7 +121,7 @@ impl RateCtl {
                     self.last_qp
                 } else {
                     let rceq = self.rceq(slice_type, cost);
-                    qscale2qp(rceq * qp2qscale(crf as f64) / BASE_CPLX.powf(1.0 - self.qcomp))
+                    qscale2qp(rceq * qp2qscale(crf as f64) / crate::fmath::pow(BASE_CPLX, 1.0 - self.qcomp))
                 }
             }
             RateControl::Abr(_) => {
@@ -170,7 +170,7 @@ impl RateCtl {
             self.cplx_sum = self.cplx_sum * 0.5 + c / self.mbs;
             self.cplx_count = self.cplx_count * 0.5 + 1.0;
         }
-        self.last_rceq = (self.cplx_sum / self.cplx_count).max(1.0).powf(1.0 - self.qcomp);
+        self.last_rceq = crate::fmath::pow((self.cplx_sum / self.cplx_count).max(1.0), 1.0 - self.qcomp);
         self.last_rceq
     }
 
@@ -181,7 +181,7 @@ impl RateCtl {
 
     /// QP increase for another attempt at a picture that came out at `bits`.
     pub fn retry_step(&self, bits: u64) -> f64 {
-        (6.0 * (bits as f64 / (self.fill * 0.8).max(1.0)).log2()).ceil().max(1.0)
+        (6.0 * crate::fmath::log2(bits as f64 / (self.fill * 0.8).max(1.0))).ceil().max(1.0)
     }
 
     /// Account for a coded picture. `qp` is its average QP.

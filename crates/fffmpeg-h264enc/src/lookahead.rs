@@ -35,6 +35,9 @@ pub struct Est {
     pub mode: Vec<u8>,
     /// Motion vectors in half low-resolution samples (= full-resolution samples).
     pub mv: [Vec<[i16; 2]>; 2],
+    /// A vector a good part of the picture moves by that the block search did not find
+    /// from the usual starting points (scrolling, fast pans); zero when there is none.
+    pub global: [i16; 2],
 }
 
 #[inline(always)]
@@ -67,7 +70,7 @@ impl LowRes {
                     let b = std::slice::from_raw_parts(s.add(ss), 2 * w);
                     let d = std::slice::from_raw_parts_mut(planes[0].at(0, y as isize), w);
                     for x in 0..w {
-                        d[x] = ((a[2 * x] as u32 + a[2 * x + 1] as u32 + b[2 * x] as u32 + b[2 * x + 1] as u32 + 2)
+                        d[x] = ((a[2 * x] as u16 + a[2 * x + 1] as u16 + b[2 * x] as u16 + b[2 * x + 1] as u16 + 2)
                             >> 2) as u8;
                     }
                 }
@@ -90,7 +93,7 @@ impl LowRes {
                     let dv = std::slice::from_raw_parts_mut(planes[2].at(-(LPAD as isize - 1), y), n);
                     let dc = std::slice::from_raw_parts_mut(planes[3].at(-(LPAD as isize - 1), y), n);
                     for x in 0..n {
-                        let (p, q, r, t) = (a[x] as u32, a[x + 1] as u32, b[x] as u32, b[x + 1] as u32);
+                        let (p, q, r, t) = (a[x] as u16, a[x + 1] as u16, b[x] as u16, b[x + 1] as u16);
                         dh[x] = ((p + q + 1) >> 1) as u8;
                         dv[x] = ((p + r + 1) >> 1) as u8;
                         dc[x] = ((p + q + r + t + 2) >> 2) as u8;
@@ -118,7 +121,7 @@ impl LowRes {
                                 ss as f32 - (s as f32 * s as f32) / (n * n) as f32
                             };
                             let v = var(&pic.y, x, y, 16) + var(&pic.u, x / 2, y / 2, 8) + var(&pic.v, x / 2, y / 2, 8);
-                            energy_s.set(my * mb_w + mx, (v / 256.0 + 16.0).log2());
+                            energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 16.0) as f64) as f32);
                         }
                     }
                 }
@@ -293,6 +296,77 @@ impl Search<'_> {
     }
 }
 
+/// How far [`global_motion`] looks along each axis, in low resolution samples.
+const GLOBAL_RANGE: i32 = 96;
+
+/// Look for one displacement that many of the badly predicted blocks of `est` (`cur`
+/// predicted from `r`) share: each of a sample of them searches a long way along both
+/// axes, and the vector most of them agree on wins.
+fn global_motion(cur: &LowRes, r: &LowRes, est: &Est) -> Option<[i16; 2]> {
+    let (mb_w, mb_h) = (cur.mb_w, cur.mb_h);
+    let bad = |i: &usize| cur.intra[*i] >= 200 && est.mb_cost[*i] as u32 * 2 > cur.intra[*i] as u32;
+    let count = (0..mb_w * mb_h).filter(bad).count();
+    if count < (mb_w * mb_h / 32).max(8) {
+        return None;
+    }
+    let step = count.div_ceil(32);
+    let stride = cur.planes[0].stride;
+    let mut votes: Vec<([i32; 2], u32)> = Vec::new();
+    let mut asked = 0;
+    for i in (0..mb_w * mb_h).filter(bad).step_by(step) {
+        asked += 1;
+        let (x, y) = (((i % mb_w) * 8) as i32, ((i / mb_w) * 8) as i32);
+        let cp = cur.planes[0].at(x as isize, y as isize) as *const u8;
+        let sad = |mv: [i32; 2]| {
+            let sel = ((mv[1] & 1) * 2 + (mv[0] & 1)) as usize;
+            let p = r.planes[sel].at((x + (mv[0] >> 1)) as isize, (y + (mv[1] >> 1)) as isize);
+            // SAFETY: the caller keeps the block inside the picture.
+            unsafe { pixel::sad(cp, stride, p, stride, 8, 8) }
+        };
+        let zero = sad([0, 0]);
+        let mut best = ([0, 0], zero);
+        for axis in 0..2 {
+            let (pos, len) = if axis == 0 { (x, mb_w as i32 * 8) } else { (y, mb_h as i32 * 8) };
+            let lo = (-GLOBAL_RANGE).max(-pos) * 2;
+            let hi = GLOBAL_RANGE.min(len - 9 - pos) * 2;
+            for d in lo..=hi {
+                let mut mv = [0; 2];
+                mv[axis] = d;
+                let s = sad(mv);
+                if s < best.1 {
+                    best = (mv, s);
+                }
+            }
+        }
+        if best.1 * 2 < zero {
+            match votes.iter_mut().find(|v| v.0 == best.0) {
+                Some(v) => v.1 += 1,
+                None => votes.push((best.0, 1)),
+            }
+        }
+    }
+    let (mv, n) = votes.into_iter().max_by_key(|v| v.1)?;
+    (n * 4 >= asked && n >= 3).then_some([mv[0] as i16, mv[1] as i16])
+}
+
+/// [`estimate`] towards the picture before, with a search for motion that is out of
+/// reach of the block search when the result is poor.
+pub fn estimate_adjacent(pool: Option<&Pool>, cur: &LowRes, prev: &LowRes, prev_est: Option<&Est>) -> Est {
+    let est = estimate(pool, cur, prev, None, prev_est.map(|a| (a, [1, 0])));
+    match global_motion(cur, prev, &est) {
+        Some(global) if global != est.global => {
+            let start = Est { global, ..est };
+            let again = estimate(pool, cur, prev, None, Some((&start, [1, 0])));
+            if again.cost < start.cost {
+                again
+            } else {
+                Est { global: [0; 2], ..start }
+            }
+        }
+        _ => est,
+    }
+}
+
 /// Estimate the cost of `cur` predicted from `r0` (and `r1` for a B picture).
 /// `hint` supplies starting vectors: the list 0 vectors of another estimate, times
 /// a factor per list.
@@ -328,7 +402,7 @@ pub fn estimate(
                 let s = Search { cur: cp, stride, r, x, y, lo, hi, pred: left[l] };
                 // SAFETY: the block is inside the picture; the limits keep references
                 // inside the padding (`LMARGIN` + 8 + 1 <= `LPAD`).
-                let mut cands = [left[l]; 4];
+                let mut cands = [left[l]; 5];
                 if let Some((h, scale)) = hint {
                     let sc = |mv: [i16; 2]| {
                         [
@@ -339,6 +413,7 @@ pub fn estimate(
                     cands[1] = sc(h.mv[0][i]);
                     cands[2] = sc(h.mv[0][(i + mb_w).min(n - 1)]);
                     cands[3] = sc(h.mv[0][(i + 1).min(n - 1)]);
+                    cands[4] = sc(h.global);
                 }
                 let (mv, c) = unsafe { s.run(&cands, if hint.is_some_and(|h| h.1[0] != 1) { 3 } else { 16 }) };
                 mvs[l] = mv;
@@ -373,6 +448,8 @@ pub fn estimate(
         intra_mbs: mode.iter().filter(|&&m| m == 0).count() as u32,
         mb_cost,
         mode,
+        global: hint
+            .map_or([0; 2], |(h, scale)| [0, 1].map(|k| (h.global[k] as i32 * scale[0]).clamp(-2000, 2000) as i16)),
         mv: [(0..n).map(|i| mv_s[0].get(i)).collect(), (0..n).map(|i| mv_s[1].get(i)).collect()],
     }
 }

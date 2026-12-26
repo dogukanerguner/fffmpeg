@@ -50,11 +50,11 @@ fn entropy() -> &'static [[u16; 2]; 64] {
     static T: OnceLock<[[u16; 2]; 64]> = OnceLock::new();
     T.get_or_init(|| {
         let mut t = [[0u16; 2]; 64];
-        let alpha = (0.01875f64 / 0.5).powf(1.0 / 63.0);
+        let alpha = crate::fmath::pow(0.01875 / 0.5, 1.0 / 63.0);
         for (s, e) in t.iter_mut().enumerate() {
-            let p = 0.5 * alpha.powi(s as i32);
-            e[0] = (-(1.0 - p).log2() * 256.0).round().max(1.0) as u16;
-            e[1] = (-p.log2() * 256.0).round() as u16;
+            let p = 0.5 * crate::fmath::pow(alpha, s as f64);
+            e[0] = (-crate::fmath::log2(1.0 - p) * 256.0).round().max(1.0) as u16;
+            e[1] = (-crate::fmath::log2(p) * 256.0).round() as u16;
         }
         t
     })

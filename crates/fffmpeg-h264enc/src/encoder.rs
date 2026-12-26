@@ -174,8 +174,12 @@ pub struct H264Encoder {
     ctx_est: [Option<Box<crate::cabac::States>>; 3],
 }
 
-/// How much of the I picture QP offset remains when the macroblock tree is active.
-const TREE_IP: f64 = 0.0;
+/// Weight of the look-ahead cost of a B picture against that of a P picture: B
+/// pictures are coded coarser and their residual is mostly dropped (measured).
+const B_COST: f64 = 0.7;
+
+/// Strength of the macroblock tree at `qcomp` 0 (measured).
+const TREE_STRENGTH: f32 = 5.0;
 
 pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     Ok(Box::new(H264Encoder::new(cfg)?))
@@ -373,7 +377,7 @@ impl H264Encoder {
         let mut cost = self.est(n, anchor, None).cost;
         let r1 = self.queue[n].low.clone().unwrap();
         for k in 0..n {
-            cost += self.est(k, anchor, Some(&r1)).cost * 83 / 100;
+            cost += (self.est(k, anchor, Some(&r1)).cost as f64 * B_COST) as u64;
         }
         cost
     }
@@ -406,7 +410,7 @@ impl H264Encoder {
             );
             std::mem::swap(&mut prop, &mut next);
         }
-        if a > 0 {
+        if a > 0 && self.p.b_adapt {
             let anchor = self.anchor_low.clone()?;
             let r1 = self.queue[a].low.clone()?;
             for k in 0..a {
@@ -415,14 +419,14 @@ impl H264Encoder {
                 lookahead::propagate(&e, intra, None, [None, Some(&mut prop)], mb_w, mb_h);
             }
         }
-        let strength = 5.0 * (1.0 - self.p.qcomp);
+        let strength = TREE_STRENGTH * (1.0 - self.p.qcomp);
         let intra = &self.queue[a].low.as_ref()?.intra;
         Some(
             prop.iter()
                 .zip(intra)
                 .map(|(&p, &ic)| {
                     let ic = ic.max(1) as f32;
-                    -strength * ((ic + p) / ic).log2()
+                    -strength * crate::fmath::log2(((ic + p) / ic) as f64) as f32
                 })
                 .collect(),
         )
@@ -456,8 +460,7 @@ impl H264Encoder {
                 if use_est {
                     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some((prev, prev_adj)) = &*last {
-                        let hint = prev_adj.as_ref().map(|a| (&**a, [1, 0]));
-                        adj = Some(Arc::new(lookahead::estimate(pool, &low, prev, None, hint)));
+                        adj = Some(Arc::new(lookahead::estimate_adjacent(pool, &low, prev, prev_adj.as_deref())));
                     }
                     *last = Some((low.clone(), adj.clone()));
                 }
@@ -573,7 +576,7 @@ impl H264Encoder {
             if let Some(r0) = &prev_anchor {
                 // The fast presets do without estimates of their B pictures: the cost
                 // towards the previous picture stands in, and so does its motion.
-                let light = !self.p.b_adapt && !self.p.mbtree;
+                let light = !self.p.b_adapt;
                 for (k, c) in costs.iter_mut().enumerate().take(a) {
                     *c = match &self.queue[k].adj {
                         Some(adj) if light => adj.cost,
@@ -698,12 +701,13 @@ impl H264Encoder {
         let cqp = matches!(self.p.rc, RateControl::Cqp(_));
         let mut base_qp = self.rc.frame_qp(slice_type, cost);
         if slice_type == SLICE_B && !cqp {
-            // Follow the quality of the references.
+            // Follow the quality of the references: halfway between the QP their
+            // macroblocks ended up with and the one rate control asked for.
             let avg = (l0[0].avg_qp as f64 + l1[0].avg_qp as f64) / 2.0;
-            base_qp = (avg + 6.0 * (self.p.pb_factor as f64).log2()).clamp(self.p.qmin as f64, self.p.qmax as f64);
-        } else if slice_type == SLICE_I && tree.is_some() {
-            base_qp = (base_qp - 6.0 * (self.p.ip_factor as f64).log2() * TREE_IP)
-                .clamp(self.p.qmin as f64, self.p.qmax as f64);
+            let rcq = (l0[0].rc_qp as f64 + l1[0].rc_qp as f64) / 2.0;
+            let avg = (avg + rcq) / 2.0;
+            base_qp =
+                (avg + 6.0 * crate::fmath::log2(self.p.pb_factor as f64)).clamp(self.p.qmin as f64, self.p.qmax as f64);
         }
         // Look-ahead motion towards the first reference(s), if it was estimated.
         let mut hint_scale = [1i32; 2];
@@ -864,6 +868,7 @@ impl H264Encoder {
         let nmb = self.p.mb_w * self.p.mb_h;
         job.avg_qp = slice::resolve_qp(&job.st, job.hdr.qp) as f64 / nmb as f64;
         job.rec.avg_qp = job.avg_qp as f32;
+        job.rec.rc_qp = job.base_qp as f32;
         let (st, rec, hdr, is_ref) = (&job.st, &job.rec, job.hdr, job.is_ref);
         let hpel = self.p.subme > 0;
         // A picture nothing refers to is only filtered when somebody looks at it.
@@ -1363,9 +1368,87 @@ mod tests {
         }
     }
 
+    /// Every preset with every profile, rate mode, B picture setting and thread count,
+    /// over odd picture sizes and very short sequences.
+    #[test]
+    fn option_matrix() {
+        const RATES: [&[(&str, &str)]; 6] = [
+            &[("crf", "24")],
+            &[("qp", "31")],
+            &[("b", "300000")],
+            &[("b", "200000"), ("maxrate", "200000"), ("bufsize", "100000")],
+            &[("crf", "20"), ("maxrate", "400000"), ("bufsize", "300000")],
+            &[("qp", "0")],
+        ];
+        const SIZES: [(usize, usize); 8] =
+            [(2, 2), (16, 16), (18, 14), (2, 64), (66, 2), (130, 98), (82, 50), (322, 242)];
+        let mut n = 0;
+        for preset in crate::config::PRESETS {
+            for profile in ["baseline", "main", "high"] {
+                for rate in RATES {
+                    for bf in ["0", "3"] {
+                        // Sizes, lengths and thread counts rotate with different periods.
+                        let (w, h) = SIZES[n % 8];
+                        let frames = [1, 2, 9][(n / 8 + n) % 3];
+                        let threads = ["1", "3", "8"][(n / 3) % 3];
+                        n += 1;
+                        let mut o =
+                            vec![("preset", preset), ("profile", profile), ("threads", threads), ("verify", "1")];
+                        o.extend_from_slice(rate);
+                        if bf == "0" || profile != "baseline" {
+                            o.push(("bf", bf));
+                        }
+                        let meta = encode(w, h, frames, &o).1;
+                        assert_eq!(meta.len(), frames, "{w}x{h} {o:?}");
+                        assert!(meta.windows(2).all(|p| p[1].1 > p[0].1), "{w}x{h} {o:?}: dts");
+                        assert!(meta.iter().all(|m| m.1 <= m.0), "{w}x{h} {o:?}: dts <= pts");
+                        if bf == "0" {
+                            assert!(meta.iter().all(|m| m.1 == m.0), "{w}x{h} {o:?}: no reordering");
+                        }
+                    }
+                }
+            }
+        }
+        // Full HD: 1080 is not a multiple of 16.
+        for threads in ["1", "0"] {
+            let o = [("preset", "veryfast"), ("crf", "26"), ("threads", threads), ("verify", "1")];
+            assert_eq!(encode(1920, 1088, 3, &o).1.len(), 3);
+            assert_eq!(encode(1920, 1080, 3, &o).1.len(), 3);
+        }
+    }
+
+    /// The stream is the same on every platform and instruction set: these fingerprints
+    /// hold on x86-64 and arm64, Linux, macOS and Windows. A change that is meant to
+    /// change the stream updates them.
+    #[test]
+    fn the_stream_does_not_depend_on_the_platform() {
+        let cases: [(&[(&str, &str)], u64); 6] = [
+            (&[("preset", "ultrafast"), ("crf", "23")], 0x3182_084c_c902_865e),
+            (&[("preset", "superfast"), ("crf", "30")], 0x8b61_ba00_031b_7f36),
+            (&[("preset", "veryfast"), ("crf", "26")], 0x8b85_1f4b_c30c_1112),
+            (
+                &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
+                0x883e_f4b0_af01_bcb0,
+            ),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x23e3_33f1_eb32_18b2),
+            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xe87a_9e93_503b_ad21),
+        ];
+        let got: Vec<u64> = cases
+            .iter()
+            .map(|(opts, _)| {
+                let mut o = opts.to_vec();
+                o.push(("threads", "1"));
+                let data = encode(178, 146, 20, &o).0;
+                data.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+            })
+            .collect();
+        let want: Vec<u64> = cases.iter().map(|c| c.1).collect();
+        assert_eq!(got, want, "{got:#x?}");
+    }
+
     #[test]
     fn the_stream_does_not_depend_on_the_thread_count() {
-        for preset in ["veryfast", "medium"] {
+        for preset in ["ultrafast", "superfast", "veryfast", "medium", "slower"] {
             let one = encode(160, 128, 10, &[("preset", preset), ("crf", "25"), ("threads", "1")]).0;
             for threads in ["2", "4", "7"] {
                 let many = encode(160, 128, 10, &[("preset", preset), ("crf", "25"), ("threads", threads)]).0;
