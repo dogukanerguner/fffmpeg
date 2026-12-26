@@ -443,3 +443,33 @@ fn bad_options_are_reported() {
         assert!(err.contains(needle), "{opts:?}: the error does not name the problem:\n{err}");
     }
 }
+
+/// `-pass 1` writes the statistics file ffmpeg names (`<prefix>-0.log`), `-pass 2` reads it:
+/// the second pass is the stream ffmpeg makes from the same two commands.
+#[test]
+fn two_pass() {
+    if !ready() {
+        return;
+    }
+    let dir = Dir::new("twopass");
+    let clip = Clip::new(&dir, "yuv420p", "320x240", "25", 40);
+    let mut seen = Vec::new();
+    for (bin, tag) in [(FFFMPEG, "ours"), ("ffmpeg", "theirs")] {
+        let log = dir.path(&format!("{tag}-log"));
+        let out = dir.path(&format!("{tag}.mp4"));
+        let null = dir.path(&format!("{tag}-null.mp4"));
+        for (pass, target) in [("1", &null), ("2", &out)] {
+            let mut args = vec!["-y"];
+            args.extend(clip.input());
+            args.extend(["-c:v", "libx264", "-preset", "fast", "-b:v", "300k", "-threads", "1"]);
+            args.extend(["-pass", pass, "-passlogfile", &log, target.as_str()]);
+            ok(bin, &args);
+        }
+        assert!(std::fs::metadata(format!("{log}-0.log")).is_ok_and(|m| m.len() > 0), "{tag}: no statistics file");
+        seen.push(look(&out));
+    }
+    assert!(seen[0].settings.contains("rc=2pass"), "{}", seen[0].settings);
+    assert_eq!(seen[0].settings, seen[1].settings);
+    assert_eq!(seen[0].packets, seen[1].packets);
+    assert!(seen[0].stream == seen[1].stream, "the second pass differs from ffmpeg's");
+}

@@ -86,7 +86,6 @@ const NO_OPS: &[&str] = &[
 /// warning, never silently. (README, "Known differences", lists them.)
 const NOT_IMPLEMENTED: &[&str] = &[
     "seek_timestamp",
-    "display_rotation",
     "display_hflip",
     "display_vflip",
     "isync",
@@ -96,7 +95,6 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "frame_drop_threshold",
     "autoscale",
     "force_fps",
-    "sws_flags",
     "copy_unknown",
     "benchmark_all",
     "report",
@@ -398,6 +396,7 @@ fn annotate(url: &str, e: Error) -> Error {
 
 fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool) -> Result<InputFile> {
     let mut options = fo.private_options(INPUT_KNOWN, None);
+    take_fflags(&mut options, true);
     // Friendly aliases for raw formats.
     for (short, long) in [
         ("r", "framerate"),
@@ -418,6 +417,29 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         if let Some(name) = fo.get_for("c", ident_of(&streams, i)) {
             if reg.decoder_by_name(name).is_none() {
                 return Err(Error::not_found(format!("Unknown decoder '{name}'")));
+            }
+        }
+    }
+    // `-display_rotation`: the picture is to be shown turned by that angle (counter-clockwise),
+    // whatever the file says. Quarter turns are carried the way the demuxers report them.
+    for i in 0..streams.len() {
+        if streams[i].media_type() != MediaType::Video {
+            continue;
+        }
+        if let Some(v) = fo.get_for("display_rotation", ident_of(&streams, i)) {
+            match v.trim().parse::<f64>() {
+                Ok(deg) if (deg / 90.0).fract() == 0.0 => {
+                    let tag = (360 - (deg as i64).rem_euclid(360)) % 360;
+                    if tag == 0 {
+                        streams[i].metadata.remove("rotate");
+                    } else {
+                        streams[i].metadata.set("rotate", tag.to_string());
+                    }
+                }
+                Ok(_) => log_warn!(
+                    "-display_rotation {v}: only multiples of 90 degrees are implemented; the stream keeps its rotation."
+                ),
+                Err(_) => return Err(Error::arg(format!("Expected number for display_rotation but found: {v}"))),
             }
         }
     }
@@ -1124,7 +1146,11 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
             if let Some(s) = fo.get_for("s", id) {
                 let (w, h) = fffmpeg_raw::rawvideo::parse_size(s)
                     .ok_or_else(|| Error::arg(format!("Invalid frame size: {s}.")))?;
-                parts.push(format!("scale={w}:{h}"));
+                // `-sws_flags` chooses the scaler of `-s`, as it does in ffmpeg
+                match fo.get_for("sws_flags", id) {
+                    Some(flags) => parts.push(format!("scale={w}:{h}:flags={flags}")),
+                    None => parts.push(format!("scale={w}:{h}")),
+                }
             }
             if let Some(r) = fo.get_for("r", id) {
                 // the rate itself is applied in front of the encoder (see `vsync`), as in ffmpeg
@@ -3122,6 +3148,31 @@ fn dict_set(md: &mut Metadata, key: &str, value: &str) {
     }
 }
 
+/// `-fflags`: takes the option out of `opts` and says whether `bitexact` is set. The flags
+/// that describe what happens here anyway are accepted (`genpts`: every packet gets a
+/// timestamp; `flush_packets`, `nobuffer`, `autobsf`: no buffering to switch off, bitstream
+/// filters are always automatic); any other flag is answered with a warning.
+fn take_fflags(opts: &mut Options, input: bool) -> bool {
+    let Some(v) = opts.remove("fflags") else { return false };
+    let mut bitexact = false;
+    let mut rest = v.as_str();
+    while !rest.is_empty() {
+        let off = rest.starts_with('-');
+        rest = rest.trim_start_matches(['+', '-', ',', '|']);
+        let end = rest.find(['+', '-', ',', '|']).unwrap_or(rest.len());
+        let name = &rest[..end];
+        rest = &rest[end..];
+        match name {
+            "" => {}
+            "bitexact" if !input => bitexact = !off,
+            "genpts" | "flush_packets" | "nobuffer" | "autobsf" => {}
+            _ if off => {}
+            other => log_warn!("-fflags {other} is not implemented; the flag is ignored."),
+        }
+    }
+    bitexact
+}
+
 /// ffmpeg's rule for an output file that exists: `-y` overwrites, `-n` gives up, a
 /// terminal is asked, and without one the answer is no. Giving up is not an error for
 /// ffmpeg: it exits with status 0.
@@ -3203,6 +3254,21 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
             shared.give_up(Failure::open_input(i, &fo.url, &e));
             e
         })?;
+        // PCM without a channel mask (plain WAV, raw samples): ffmpeg says which layout it assumes
+        for st in &inp.streams {
+            let p = &st.params;
+            if p.media_type == MediaType::Audio
+                && p.channel_mask == 0
+                && (1..=8).contains(&p.channels)
+                && p.codec_id.name().starts_with("pcm_")
+            {
+                log_warn!(
+                    "{} Guessed Channel Layout: {}",
+                    crate::fail::ctx(&format!("aist#{i}:{}/{}", st.index, p.codec_id.name())),
+                    crate::probe::info::default_layout(p.channels)
+                );
+            }
+        }
         if crate::log::enabled(crate::log::INFO) {
             eprint!("{}", crate::probe::dump_input(i, &inp.url, inp.format, inp.demuxer.as_ref()));
         }
@@ -3323,6 +3389,10 @@ fn run_plan(
         // the output takes nothing past this time (`-shortest`, `-fs`); i64::MAX = no limit
         let out_stop = Arc::new(AtomicI64::new(i64::MAX));
         let mut mopts = o.fo.private_options(OUTPUT_KNOWN, None);
+        if take_fflags(&mut mopts, false) {
+            // the muxers know the flag under its own name
+            mopts.set("bitexact", "1");
+        }
         if let Some(v) = o.fo.get("r") {
             if !mopts.contains("framerate") {
                 mopts.set("framerate", v);
@@ -3363,9 +3433,7 @@ fn run_plan(
             metadata.set("creation_time", if t == "now" { utc_now() } else { t.to_string() });
         }
         // `-bitexact` and `-fflags +bitexact` keep the muxer from naming itself
-        let fflags_bitexact =
-            o.fo.get("fflags")
-                .is_some_and(|v| v.split(['+', ',']).any(|f| f.trim() == "bitexact") && !v.contains("-bitexact"));
+        let fflags_bitexact = mopts.get("bitexact") == Some("1");
         if !o.fo.flag("bitexact") && !fflags_bitexact {
             dict_set(&mut metadata, "encoder", &crate::ident());
         }

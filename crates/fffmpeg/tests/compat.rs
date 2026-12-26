@@ -483,3 +483,71 @@ fn inexact_seek_and_unsupported_sample_format() {
     let o = run(&["-v", "error", "-y", "-i", &video, "-i", &tone, &d.path("a.wav")]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
 }
+
+#[test]
+fn bitexact_flags_rotation_and_guessed_layout() {
+    let d = Dir::new("misc2");
+    let tone = d.tone();
+    // `-fflags +bitexact` keeps the muxer from naming itself, as `-bitexact` does
+    for flag in [&["-fflags", "+bitexact"][..], &["-bitexact"][..], &[][..]] {
+        let out = d.path("t.mov");
+        let mut args = vec!["-y", "-v", "error", "-i", &tone, "-c", "copy"];
+        args.extend_from_slice(flag);
+        args.push(&out);
+        assert_eq!(code(&run(&args)), 0);
+        let o = Command::new(FFFPROBE)
+            .args(["-v", "error", "-show_entries", "format_tags=encoder", "-of", "csv=p=0", &out])
+            .output()
+            .unwrap();
+        assert_eq!(!stdout(&o).trim().is_empty(), flag.is_empty(), "{flag:?}: {}", stdout(&o));
+    }
+    // a WAV without a channel mask: ffmpeg says which layout it assumes, at warning level
+    let o = run(&["-v", "warning", "-i", &tone, "-f", "null", "-"]);
+    let e = stderr(&o);
+    assert!(e.contains("[aist#0:0/pcm_s16le @ 0x") && e.contains("] Guessed Channel Layout: stereo"), "{e}");
+    assert!(stderr(&run(&["-v", "error", "-i", &tone, "-f", "null", "-"])).is_empty());
+    // `-display_rotation 90` in front of an input turns the decoded picture
+    let video = d.video();
+    let raw = d.path("r.yuv");
+    let o = run(&[
+        "-y",
+        "-v",
+        "error",
+        "-display_rotation",
+        "90",
+        "-i",
+        &video,
+        "-frames:v",
+        "1",
+        "-pix_fmt",
+        "gray",
+        "-f",
+        "rawvideo",
+        &raw,
+    ]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let o = Command::new(FFFPROBE)
+        .args(["-v", "error", "-f", "rawvideo", "-pixel_format", "gray", "-video_size", "120x160"])
+        .args(["-show_entries", "format=size", "-of", "csv=p=0", &raw])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&o).trim(), (120 * 160).to_string());
+    // a container that cannot take the stream: ffmpeg's line and status
+    let o = run(&[
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=d=1:s=64x64",
+        "-pix_fmt",
+        "rgb24",
+        "-c:v",
+        "rawvideo",
+        &d.path("x.mkv"),
+    ]);
+    assert_eq!(code(&o), 234, "{}", stderr(&o));
+    assert!(stderr(&o).contains("Could not write header (incorrect codec parameters ?): Invalid argument"));
+    // demuxers are listed under ffmpeg's names
+    let f = stdout(&run(&["-hide_banner", "-formats"]));
+    assert!(f.contains(" D   mov,mp4,m4a,3gp,3g2,mj2 ") && f.contains(" D   matroska,webm "), "{f}");
+}
