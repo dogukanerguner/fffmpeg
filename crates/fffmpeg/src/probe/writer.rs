@@ -304,6 +304,7 @@ pub struct Writer<'a> {
     sel: &'a Selection,
     pub values: ValueOptions,
     levels: Vec<Level>,
+    compact_nested: Vec<bool>,
     nb_packet: usize,
     nb_frame: usize,
     nb_subtitle: usize,
@@ -327,10 +328,14 @@ pub struct Writer<'a> {
 }
 
 fn bool_opt(v: &str) -> Option<bool> {
-    match v {
-        "1" | "true" | "y" | "yes" | "on" => Some(true),
-        "0" | "false" | "n" | "no" | "off" => Some(false),
-        _ => v.parse::<i64>().ok().map(|n| n != 0),
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "y" | "yes" | "on" | "enable" => Some(true),
+        "false" | "n" | "no" | "off" | "disable" => Some(false),
+        _ => match v.trim_start().parse::<i64>() {
+            Ok(0) => Some(false),
+            Ok(1) => Some(true),
+            _ => None,
+        },
     }
 }
 
@@ -389,6 +394,7 @@ impl<'a> Writer<'a> {
             sel,
             values,
             levels: Vec::new(),
+            compact_nested: Vec::new(),
             nb_packet: 0,
             nb_frame: 0,
             nb_subtitle: 0,
@@ -412,7 +418,14 @@ impl<'a> Writer<'a> {
             broken_pipe: false,
         };
         for (k, v) in split_opts(opts) {
-            let flag = || bool_opt(&v).ok_or_else(|| format!("Unable to parse option value \"{v}\" as boolean"));
+            let ctx = format!("[{name} @ {:p}] ", sel as *const Selection);
+            let flag = || {
+                bool_opt(&v).ok_or_else(|| {
+                    format!(
+                        "{ctx}Unable to parse \"{k}\" option value \"{v}\" as boolean\n{ctx}Failed to set option '{k}' with value '{v}' provided to textformat context"
+                    )
+                })
+            };
             let known = match (kind, k.as_str()) {
                 (Kind::Default, "noprint_wrappers" | "nw") => {
                     w.noprint_wrappers = flag()?;
@@ -430,7 +443,9 @@ impl<'a> Writer<'a> {
                         ));
                     }
                     if v.chars().count() != 1 {
-                        return Err(format!("Item separator '{v}' specified, but must contain a single character"));
+                        return Err(format!(
+                            "{ctx}Item separator '{v}' specified, but must contain a single character"
+                        ));
                     }
                     w.sep = v.clone();
                     true
@@ -454,7 +469,9 @@ impl<'a> Writer<'a> {
                 }
                 (Kind::Flat, "sep_char" | "s") => {
                     if v.chars().count() != 1 {
-                        return Err(format!("Item separator '{v}' specified, but must contain a single character"));
+                        return Err(format!(
+                            "{ctx}Item separator '{v}' specified, but must contain a single character"
+                        ));
                     }
                     w.sep = v.clone();
                     true
@@ -587,6 +604,10 @@ impl<'a> Writer<'a> {
                     p.push(':');
                     self.levels[level].prefix = p;
                     self.levels[level].nested = true;
+                    if self.compact_nested.len() <= level {
+                        self.compact_nested.resize(level + 1, false);
+                    }
+                    self.compact_nested[level] = true;
                     // the first field of a nested section continues the line of its parent
                     self.levels[level].nb_item = pn;
                 } else {
@@ -747,6 +768,10 @@ impl<'a> Writer<'a> {
                 }
             }
             Kind::Compact => {
+                // ffprobe never clears its "nested" mark of a depth: once a nested section was
+                // printed there (side data of a packet), later sections of that depth
+                // (the streams of a program) do not end their line
+                let nested = self.compact_nested.get(level).copied().unwrap_or(false);
                 if !nested && !sec.container() && level > 0 {
                     self.put("\n");
                 }

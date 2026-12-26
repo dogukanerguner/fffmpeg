@@ -579,6 +579,8 @@ fn show_stream(w: &mut Writer, cli: &Cli, s: &StreamInfo, in_program: bool, deco
         w.str("codec_long_name", &s.codec_long_name);
     }
     match &s.profile {
+        // `-bitexact` prints the number in place of the name
+        Some(p) if cli.bitexact => w.str("profile", &profile_number(&s.codec_name, p)),
         Some(p) => w.str("profile", p),
         None => w.opt("profile", "unknown"),
     }
@@ -762,7 +764,11 @@ fn show_packet(w: &mut Writer, cli: &Cli, p: &Packet, s: &StreamInfo, side: &Pac
     let dur = (p.duration != 0).then_some(p.duration);
     w.ts("duration", dur);
     w.time("duration_time", dur, tb);
-    w.val("size", s.packet_size.unwrap_or(p.data.len()) as i64, Unit::Byte);
+    let size = match s.sample_bytes {
+        0 => s.packet_size.unwrap_or(p.data.len()),
+        n => p.duration.max(0) as usize * n,
+    };
+    w.val("size", size as i64, Unit::Byte);
     match p.pos {
         Some(pos) => w.str("pos", &pos.to_string()),
         None => w.opt("pos", "N/A"),
@@ -856,7 +862,11 @@ fn show_frame(w: &mut Writer, f: &FrameOut, s: &StreamInfo) {
         None => w.opt("pkt_pos", "N/A"),
     }
     if f.pkt_size > 0 {
-        w.val("pkt_size", s.packet_size.unwrap_or(f.pkt_size) as i64, Unit::Byte);
+        let size = match s.sample_bytes {
+            0 => s.packet_size.unwrap_or(f.pkt_size),
+            n => f.nb_samples.max(0) as usize * n,
+        };
+        w.val("pkt_size", size as i64, Unit::Byte);
     } else {
         w.opt("pkt_size", "N/A");
     }
@@ -970,6 +980,9 @@ impl Interval {
 fn parse_intervals(spec: &str) -> Result<Vec<Interval>, String> {
     let mut out = Vec::new();
     for (n, part) in spec.split(',').enumerate() {
+        if part.is_empty() {
+            return Err(format!("Invalid empty interval specification\nError parsing read interval #{n} ''"));
+        }
         let failed = |why: String| format!("{why}\nError parsing read interval #{n} '{part}'");
         let mut iv = Interval::default();
         let (start, end) = match part.split_once('%') {
@@ -997,6 +1010,7 @@ fn parse_intervals(spec: &str) -> Result<Vec<Interval>, String> {
                 iv.end_is_count = true;
                 iv.end = Some(match count.parse::<i64>() {
                     Ok(c) if c >= 0 => c,
+                    Err(_) if count.is_empty() => 0,
                     // ffprobe reports this and reads nothing in the interval
                     _ => {
                         log_error!("Invalid or negative value '{count}' for duration number of frames");
@@ -1027,6 +1041,7 @@ struct Reader<'a> {
     nb_packets: Vec<u64>,
     nb_frames: Vec<u64>,
     cur_ts: Option<i64>,
+    pcm: bool,
     /// MPEG-TS video packets wait for the next one of their stream, as they do in ffmpeg
     /// where the parser only knows a picture is complete when the next one starts.
     held: Vec<Option<fffmpeg_core::Packet>>,
@@ -1105,7 +1120,23 @@ impl Reader<'_> {
             let sought = if unseekable {
                 Err(Failure { code: -1, text: "Operation not permitted".into() })
             } else {
-                d.seek(target).map_err(|e| Failure::from_error(&e))
+                // PCM is cut at the sample nearest to the target (ffmpeg rounds the timestamp
+                // to the time base of the stream first)
+                let rate = self.media.streams.first().map_or(0, |s| s.sample_rate as i64);
+                let exact = if self.pcm && rate > 0 && target > 0 {
+                    let sample = (target * rate + 500_000) / 1_000_000;
+                    (sample * 1_000_000 + rate - 1) / rate
+                } else {
+                    target
+                };
+                // past the end of an audio file, ffmpeg's index lookup settles on the last frame
+                let f = &self.media.format;
+                let end = f.start_time.unwrap_or(0) + f.duration.unwrap_or(i64::MAX / 2);
+                let audio_only = self.media.streams.iter().all(|s| s.media == MediaType::Audio);
+                let last = audio_only
+                    && exact >= end
+                    && matches!(f.format_name.as_str(), "mp3" | "flac" | "mov,mp4,m4a,3gp,3g2,mj2");
+                d.seek(if last { end - 1 } else { exact }).map_err(|e| Failure::from_error(&e))
             };
             if let Err(f) = sought {
                 log_error!("Could not seek to position {target}: {}", f.text);
@@ -1206,59 +1237,147 @@ impl Reader<'_> {
     }
 }
 
+/// The value ffmpeg stores for a profile it names `name`.
+fn profile_number(codec: &str, name: &str) -> String {
+    let n = match (codec, name) {
+        ("h264", "Baseline") => 66,
+        ("h264", "Constrained Baseline") => 578,
+        ("h264", "Main") => 77,
+        ("h264", "Extended") => 88,
+        ("h264", "High") => 100,
+        ("h264", "High 10") => 110,
+        ("h264", "High 10 Intra") => 2158,
+        ("h264", "High 4:2:2") => 122,
+        ("h264", "High 4:2:2 Intra") => 2170,
+        ("h264", "High 4:4:4") => 144,
+        ("h264", "High 4:4:4 Predictive") => 244,
+        ("h264", "High 4:4:4 Intra") => 2292,
+        ("h264", "CAVLC 4:4:4") => 44,
+        ("aac", "Main") => 0,
+        ("aac", "LC") => 1,
+        ("aac", "SSR") => 2,
+        ("aac", "LTP") => 3,
+        ("aac", "HE-AAC") => 4,
+        ("aac", "LD") => 22,
+        ("aac", "HE-AACv2") => 28,
+        ("aac", "ELD") => 38,
+        ("hevc", "Main") => 1,
+        ("hevc", "Main 10") => 2,
+        ("hevc", "Main Still Picture") => 3,
+        ("hevc", "Rext") => 4,
+        ("mjpeg", "Baseline") => 192,
+        ("mjpeg", "Sequential") => 193,
+        ("mjpeg", "Progressive") => 194,
+        ("mjpeg", "Lossless") => 195,
+        ("mpeg4", "Simple Profile") => 0,
+        ("mpeg4", "Advanced Simple Profile") => 15,
+        ("mpeg2video", "Simple") => 5,
+        ("mpeg2video", "Main") => 4,
+        ("mpeg2video", "High") => 1,
+        ("eac3", "Dolby Digital Plus + Dolby Atmos") => 30,
+        _ => return name.strip_prefix("Profile ").unwrap_or(name).to_string(),
+    };
+    n.to_string()
+}
+
+/// A parsed stream specifier: every part must match, then `index` picks among the matches.
+#[derive(Default)]
+struct StreamSpec {
+    media: Option<MediaType>,
+    no_pictures: bool,
+    program: Option<i64>,
+    id: Option<u64>,
+    tag: Option<(String, Option<String>)>,
+    index: Option<usize>,
+}
+
+fn parse_stream_spec(spec: &str) -> Option<StreamSpec> {
+    let mut out = StreamSpec::default();
+    let mut rest = spec;
+    let number =
+        |v: &str| v.strip_prefix("0x").map_or_else(|| v.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok());
+    while !rest.is_empty() {
+        let (part, tail) = rest.split_once(':').unwrap_or((rest, ""));
+        if part.as_bytes()[0].is_ascii_digit() {
+            // the index ends the specifier
+            out.index = Some(part.parse().ok()?);
+            return tail.is_empty().then_some(out);
+        }
+        rest = tail;
+        match part {
+            "v" | "V" | "a" | "s" | "d" | "t" if out.media.is_none() => {
+                out.media = Some(match part {
+                    "v" | "V" => MediaType::Video,
+                    "a" => MediaType::Audio,
+                    "s" => MediaType::Subtitle,
+                    "d" => MediaType::Data,
+                    _ => MediaType::Attachment,
+                });
+                out.no_pictures = part == "V";
+            }
+            "p" => {
+                let (id, tail) = rest.split_once(':').unwrap_or((rest, ""));
+                out.program = Some(id.parse().ok()?);
+                rest = tail;
+            }
+            "i" => {
+                let (id, tail) = rest.split_once(':').unwrap_or((rest, ""));
+                out.id = Some(number(id)?);
+                rest = tail;
+            }
+            "m" => {
+                let (key, tail) = rest.split_once(':').unwrap_or((rest, ""));
+                if key.is_empty() {
+                    return None;
+                }
+                let (value, tail) = match tail {
+                    "" => (None, ""),
+                    t => {
+                        let (v, t2) = t.split_once(':').unwrap_or((t, ""));
+                        (Some(v.to_string()), t2)
+                    }
+                };
+                out.tag = Some((key.to_string(), value));
+                rest = tail;
+            }
+            "u" => {}
+            _ if part.starts_with('#') => out.id = Some(number(&part[1..])?),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 fn select_streams(spec: Option<&str>, media: &Media) -> Result<Vec<bool>, String> {
     let n = media.streams.len();
     let Some(spec) = spec else { return Ok(vec![true; n]) };
-    let first = spec.split(':').next().unwrap_or("");
-    let valid = matches!(first, "v" | "V" | "a" | "s" | "d" | "t" | "p" | "i" | "m" | "u" | "")
-        || first.parse::<usize>().is_ok();
-    if !valid {
+    let Some(parsed) = parse_stream_spec(spec) else {
         return Err(format!(
             "[{} @ {:p}] Invalid stream specifier: {spec}.",
             media.format.format_name, media as *const Media
         ));
-    }
+    };
     let mut out = vec![false; n];
-    for i in 0..n {
-        let media_type = media.streams[i].media;
-        let type_index = media.streams[..i].iter().filter(|s| s.media == media_type).count();
-        out[i] = match first {
-            "p" => {
-                let id = spec.split(':').nth(1).and_then(|v| v.parse::<i64>().ok());
-                media.programs.iter().any(|p| Some(p.id) == id && p.streams.contains(&i))
-            }
-            "i" => {
-                let v = spec.split(':').nth(1).unwrap_or("");
-                let id =
-                    v.strip_prefix("0x").map_or_else(|| v.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok());
-                media.streams[i].id.is_some() && media.streams[i].id == id
-            }
-            "m" => {
-                let mut it = spec.splitn(3, ':').skip(1);
-                let (k, v) = (it.next().unwrap_or(""), it.next());
-                media.streams[i].tags.iter().any(|(tk, tv)| tk == k && v.map_or(true, |v| v == tv))
-            }
-            "u" => true,
-            "V" => {
-                media_type == MediaType::Video
-                    && media.streams[i].disposition & info::DISP_ATTACHED_PIC == 0
-                    && spec.split(':').nth(1).map_or(true, |n| {
-                        let vi = media.streams[..i]
-                            .iter()
-                            .filter(|s| s.media == MediaType::Video && s.disposition & info::DISP_ATTACHED_PIC == 0)
-                            .count();
-                        n.parse::<usize>().ok() == Some(vi)
-                    })
-            }
-            _ => crate::cli::spec_matches(spec, crate::cli::StreamIdent { media: media_type, index: i, type_index }),
-        };
+    let mut seen = 0;
+    for (i, s) in media.streams.iter().enumerate() {
+        let matches = parsed.media.map_or(true, |m| m == s.media)
+            && !(parsed.no_pictures && s.disposition & info::DISP_ATTACHED_PIC != 0)
+            && parsed.program.map_or(true, |id| media.programs.iter().any(|p| p.id == id && p.streams.contains(&i)))
+            && parsed.id.map_or(true, |id| s.id == Some(id))
+            && parsed.tag.as_ref().map_or(true, |(k, v)| {
+                s.tags.iter().any(|(tk, tv)| tk.eq_ignore_ascii_case(k) && v.as_ref().map_or(true, |v| v == tv))
+            });
+        if matches {
+            out[i] = parsed.index.map_or(true, |want| want == seen);
+            seen += 1;
+        }
     }
     Ok(out)
 }
 
 fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
     let mut options = cli.av.clone();
-    for (short, long) in [("ar", "sample_rate"), ("ch_layout", "channels")] {
+    for (short, long) in [("ch_layout", "channels")] {
         if let Some(v) = options.get(short).map(str::to_string) {
             if !options.contains(long) {
                 let v = if short == "ch_layout" {
@@ -1270,9 +1389,15 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
             }
         }
     }
+    // `-ar` is an option of the decoder: a headerless PCM demuxer keeps its own rate
+    let demux_options = {
+        let mut o = options.clone();
+        o.remove("ar");
+        o
+    };
     let sel = &cli.sel;
     let packets = sel.wants(Sec::Packets) || sel.wants(Sec::Frames) || cli.count_frames || cli.count_packets;
-    let opened = super::open::open(url, cli.format.as_deref(), &options, packets);
+    let opened = super::open::open(url, cli.format.as_deref(), &demux_options, packets);
     let (desc, mut demuxer, probe_url) = match opened {
         Ok(v) => v,
         Err(f) => {
@@ -1281,11 +1406,16 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
         }
     };
     let mut media = info::analyze(&probe_url, desc, demuxer.as_ref(), &options);
+    // nothing was probed when the format was named
+    if cli.format.is_some() && !matches!(media.format.format_name.as_str(), "image2" | "lavfi") {
+        media.format.probe_score = 0;
+    }
     // ffprobe reads `-` through its fd: protocol
-    let url = if url == "-" { "fd:" } else { url };
+    let fd = url == "-";
+    let url = if fd { "fd:" } else { url };
     media.format.filename = url.to_string();
-    if probe_url != url {
-        super::quirks::piped(&mut media);
+    if probe_url != url && !(fd && super::open::stdin_is_file()) {
+        super::quirks::piped(&mut media, fd);
     }
     for (level, text) in &media.warnings {
         if log::enabled(*level) {
@@ -1333,7 +1463,9 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
                 .collect(),
             nb_packets: vec![0; n],
             nb_frames: vec![0; n],
-            cur_ts: None,
+            cur_ts: media.format.start_time,
+            pcm: desc.name == "wav"
+                || media.streams.first().is_some_and(|s| s.codec_name.starts_with("pcm_")) && media.streams.len() == 1,
             held: vec![None; n],
             hold: media.format.format_name == "mpegts",
             drained: false,

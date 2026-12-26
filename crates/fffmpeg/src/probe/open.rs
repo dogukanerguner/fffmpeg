@@ -69,6 +69,11 @@ impl Spool {
     }
 }
 
+/// Is standard input a regular file (`fffprobe - < file`)?
+pub fn stdin_is_file() -> bool {
+    std::fs::metadata("/dev/stdin").is_ok_and(|m| m.is_file())
+}
+
 type Opened = (&'static FormatDesc, Box<dyn Demuxer>, String);
 
 /// Open `url`; the third value is the path that was really opened (a temporary copy for
@@ -85,7 +90,9 @@ pub fn open(url: &str, format: Option<&str>, options: &Options, packets: bool) -
     let mut spool = None;
     let path = if !lavfi && fffmpeg_core::io::is_pipe_url(url) {
         let mut s = Spool::new().map_err(|e| Failure::from_error(&Error::Io(e)))?;
-        s.fill(if packets { None } else { Some(32 * 1024) }).map_err(|e| Failure::from_error(&Error::Io(e)))?;
+        // `-` on a redirected file can seek: it is read like the file itself
+        let whole = packets || (url == "-" && stdin_is_file());
+        s.fill(if whole { None } else { Some(32 * 1024) }).map_err(|e| Failure::from_error(&Error::Io(e)))?;
         let path = s.path.clone();
         spool = Some(s);
         path

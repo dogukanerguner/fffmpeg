@@ -16,6 +16,74 @@ fn head(path: &str, n: usize) -> Vec<u8> {
 }
 
 /// `a * b / c` rounded to nearest.
+fn round_div(a: i128, b: i128) -> i64 {
+    if b <= 0 {
+        return 0;
+    }
+    ((a + b / 2) / b) as i64
+}
+
+/// The tag ffmpeg gives raw video of a pixel format.
+fn raw_video_tag(pix_fmt: &str) -> u32 {
+    let tag: &[u8; 4] = match pix_fmt {
+        "yuv420p" => b"I420",
+        "yuv410p" => b"YUV9",
+        "yuv411p" => b"Y41B",
+        "yuv422p" => b"Y42B",
+        "yuv444p" => b"444P",
+        "yuyv422" => b"YUY2",
+        "uyvy422" => b"UYVY",
+        "gray" => b"Y800",
+        "nv12" => b"NV12",
+        "nv21" => b"NV21",
+        "rgb24" => b"RGB\x18",
+        "bgr24" => b"BGR\x18",
+        "rgba" => b"RGBA",
+        "bgra" => b"BGRA",
+        "argb" => b"ARGB",
+        "abgr" => b"ABGR",
+        "yuv420p10le" => b"Y3\x0b\x0a",
+        "yuv422p10le" => b"Y3\x0a\x0a",
+        "yuv444p10le" => b"Y3\x00\x0a",
+        "gray16le" => b"Y1\x00\x10",
+        _ => return 0,
+    };
+    u32::from_le_bytes(*tag)
+}
+
+/// Headerless PCM: `-sample_rate` and `-ch_layout` are the demuxer's, `-ar` only reaches the
+/// decoder, so with `-ar` alone ffprobe shows that rate over a 44100 Hz time base and
+/// derives the length from the bit rate.
+fn raw_pcm(media: &mut Media, options: &fffmpeg_core::Options) {
+    let size = media.format.size.unwrap_or(0) as i64;
+    media.format.start_time = None;
+    for s in &mut media.streams {
+        s.start_pts = None;
+        let demux_rate = s.sample_rate as i64;
+        if let Some(rate) = options.get("ar").and_then(|v| v.parse::<u32>().ok()).filter(|r| *r > 0) {
+            s.sample_rate = rate;
+        }
+        let bit_rate = s.sample_rate as i64 * s.bits_per_sample.max(8) * s.channels.max(1) as i64;
+        s.bit_rate = Some(bit_rate);
+        if size > 0 && demux_rate > 0 {
+            let ts = round_div(size as i128 * 8 * demux_rate as i128, bit_rate as i128);
+            s.duration_ts = Some(ts);
+            let us = rescale(ts, 1_000_000, demux_rate);
+            media.format.duration = Some(us);
+            if us > 0 {
+                media.format.bit_rate = Some((size as i128 * 8 * 1_000_000 / us as i128) as i64);
+            }
+        }
+        if s.channel_layout.is_none() {
+            s.channel_layout = match (options.get("ch_layout"), s.channels) {
+                (Some(l), _) => Some(l.to_string()),
+                (None, 1) => Some("mono".into()),
+                _ => None,
+            };
+        }
+    }
+}
+
 fn rescale(a: i64, b: i64, c: i64) -> i64 {
     if c <= 0 {
         return 0;
@@ -82,19 +150,23 @@ pub fn apply(
         }
         "hls" => hls(media, path, d),
         "u8" | "s8" | "s16le" | "s16be" | "s24le" | "s24be" | "s32le" | "s32be" | "f32le" | "f32be" | "f64le"
-        | "f64be" | "alaw" | "mulaw" => {
+        | "f64be" | "alaw" | "mulaw" => raw_pcm(media, options),
+        "rawvideo" => {
             let size = media.format.size.unwrap_or(0) as i64;
             for s in &mut media.streams {
-                let block = (s.bits_per_sample / 8).max(1) * s.channels.max(1) as i64;
-                if size > 0 {
-                    s.duration_ts = Some((size + block - 1) / block);
-                    if s.sample_rate > 0 {
-                        media.format.duration =
-                            Some(rescale((size + block - 1) / block, 1_000_000, s.sample_rate as i64));
+                s.codec_tag = raw_video_tag(s.pix_fmt.as_deref().unwrap_or(""));
+                s.field_order = None;
+                let rate = s.r_frame_rate;
+                s.avg_frame_rate = Rational::new(0, 0);
+                // the length comes from the size and the bit rate, rounded to whole frames
+                if let (Some(br), true) = (s.bit_rate.filter(|b| *b > 0), rate.num > 0 && size > 0) {
+                    let frames = round_div(size as i128 * 8 * rate.num as i128, br as i128 * rate.den as i128);
+                    s.duration_ts = Some(frames);
+                    let us = rescale(frames, 1_000_000 * rate.den, rate.num);
+                    media.format.duration = Some(us);
+                    if us > 0 {
+                        media.format.bit_rate = Some((size as i128 * 8 * 1_000_000 / us as i128) as i64);
                     }
-                }
-                if let Some(l) = options.get("ch_layout") {
-                    s.channel_layout = Some(l.to_string());
                 }
             }
         }
@@ -166,10 +238,23 @@ fn estimated(media: &mut Media, d: &dyn Demuxer, name: &str) {
 }
 
 /// The input came through a pipe: what ffmpeg cannot know without seeking.
-pub fn piped(media: &mut Media) {
-    media.format.size = Some(0);
+/// Input that cannot seek. `fd`: read through ffmpeg's `fd:` protocol (`-`), which reports a
+/// size of zero; `pipe:` reports none, and its MP3 reader then skips the Xing header.
+pub fn piped(media: &mut Media, fd: bool) {
+    media.format.size = if fd { Some(0) } else { None };
     let name = media.format.format_name.clone();
-    if matches!(name.as_str(), "mpegts" | "wav" | "ogg" | "aac") {
+    // no size, no estimate; and the frame count of a Xing header cannot be checked
+    let before = media.warnings.len();
+    media.warnings.retain(|(_, text)| !text.ends_with("Estimating duration from bitrate, this may be inaccurate"));
+    let estimated = media.warnings.len() != before;
+    if name == "mp3" && !fd && media.format.duration.is_some() && !estimated {
+        let at = media as *const Media;
+        media.warnings.push((
+            crate::log::WARNING,
+            format!("[mp3 @ {at:p}] invalid concatenated file detected - using bitrate for duration"),
+        ));
+    }
+    if matches!(name.as_str(), "mpegts" | "wav" | "ogg" | "aac") || (name == "mp3" && !fd) {
         for s in &mut media.streams {
             s.duration_ts = None;
         }
@@ -851,9 +936,19 @@ fn lavfi(media: &mut Media, graph: &str) {
                 let rgb = s.pix_fmt.as_deref().is_some_and(|f| {
                     f.starts_with("rgb") || f.starts_with("bgr") || f.starts_with("gbr") || f.starts_with("argb")
                 });
-                if rgb {
-                    s.frame_color = Some(("pc", "gbr"));
-                }
+                // the stream says nothing; frames carry what the source set
+                s.color_range = None;
+                s.color_space = None;
+                let source = graph.split(['=', ',']).next().unwrap_or("").trim();
+                s.frame_color = if rgb {
+                    Some(("pc", "gbr"))
+                } else {
+                    match source {
+                        "smptebars" | "pal75bars" | "pal100bars" => Some(("tv", "bt470bg")),
+                        "smptehdbars" => Some(("tv", "bt709")),
+                        _ => Some(("unknown", "unknown")),
+                    }
+                };
             }
             MediaType::Audio => {
                 if let Some((fmt, name, long, bits)) = match native {
@@ -868,6 +963,7 @@ fn lavfi(media: &mut Media, graph: &str) {
                     s.bits_per_sample = bits;
                     s.bit_rate = Some(s.sample_rate as i64 * s.channels as i64 * bits);
                 }
+                s.sample_bytes = (s.bits_per_sample.max(8) / 8) as usize * s.channels.max(1) as usize;
             }
             _ => {}
         }

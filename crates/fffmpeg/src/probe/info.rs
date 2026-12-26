@@ -72,6 +72,8 @@ pub struct StreamInfo {
     pub frame_color: Option<(&'static str, &'static str)>,
     /// Size of a packet as ffmpeg's demuxer makes it, when it is not the payload's.
     pub packet_size: Option<usize>,
+    /// Bytes of one sample of all channels when packets hold PCM in another form than ours.
+    pub sample_bytes: usize,
     /// The demuxer marks no packet as a key frame.
     pub no_key_flag: bool,
     /// Reference frames, printed once the stream has been decoded.
@@ -852,6 +854,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
         field_order: None,
         frame_color: None,
         packet_size: None,
+        sample_bytes: 0,
         no_key_flag: false,
         refs: 0,
         sample_fmt: None,
