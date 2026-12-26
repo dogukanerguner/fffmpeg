@@ -389,6 +389,9 @@ fn mp3_header(h: &[u8]) -> Option<Mp3Head> {
 
 /// Returns whether the duration had to be estimated from the bit rate.
 fn mp3(media: &mut Media, path: &str) -> bool {
+    for (i, c) in media.chapters.iter_mut().enumerate() {
+        retime_chapter(c, i as i64, Rational::new(1, 1000));
+    }
     let size = media.format.size.unwrap_or(0) as i64;
     let Some(s) = media.streams.first_mut() else { return false };
     let tb = Rational::new(1, 14_112_000);

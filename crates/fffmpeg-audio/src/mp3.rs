@@ -236,6 +236,7 @@ pub struct Mp3Demuxer {
     input: Input,
     /// Attached pictures not yet delivered.
     pending_pics: VecDeque<Packet>,
+    chapters: Vec<fffmpeg_core::Chapter>,
     streams: Vec<Stream>,
     metadata: Metadata,
     first: MpaHeader,
@@ -317,8 +318,9 @@ fn sync(input: &mut Input, like: Option<&MpaHeader>, end: Option<u64>, max_scan:
 /// instead of scanning frame by frame: faster on huge files, approximate timestamps).
 pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     let mut metadata = Metadata::new();
-    let mut pictures = Vec::new();
-    id3::read_id3v2_pictures(&mut input, &mut metadata, Some(&mut pictures))?;
+    let mut extras = id3::Extras::default();
+    id3::read_id3v2_pictures(&mut input, &mut metadata, Some(&mut extras))?;
+    let id3::Extras { pictures, chapters } = extras;
     let first = match sync(&mut input, None, None, 8 << 20) {
         Ok(h) => h,
         Err(Error::Eof) => return Err(Error::invalid("no MPEG audio frame found")),
@@ -400,6 +402,7 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     Ok(Box::new(Mp3Demuxer {
         input,
         landing: None,
+        chapters,
         pending_pics,
         streams,
         metadata,
@@ -459,6 +462,9 @@ impl Mp3Demuxer {
 }
 
 impl Demuxer for Mp3Demuxer {
+    fn chapters(&self) -> &[fffmpeg_core::Chapter] {
+        &self.chapters
+    }
     fn streams(&self) -> &[Stream] {
         &self.streams
     }
@@ -626,6 +632,7 @@ pub struct Mp3Muxer {
     audio_index: usize,
     pic_streams: Vec<(usize, Stream)>,
     pictures: Vec<Option<id3::Picture>>,
+    chapters: Vec<fffmpeg_core::Chapter>,
     /// The ID3v2 tag is written once every picture has arrived; audio waits here.
     started: bool,
     queue: Vec<Packet>,
@@ -681,6 +688,7 @@ fn new_muxer(out: Output, opts: &Options, rich: bool) -> Result<Box<dyn Muxer>> 
         audio_index: 0,
         pic_streams: Vec::new(),
         pictures: Vec::new(),
+        chapters: Vec::new(),
         started: false,
         queue: Vec::new(),
         music_crc: 0,
@@ -769,6 +777,9 @@ impl Mp3Muxer {
 }
 
 impl Muxer for Mp3Muxer {
+    fn set_chapters(&mut self, chapters: &[fffmpeg_core::Chapter]) {
+        self.chapters = chapters.to_vec();
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         let is_audio = |s: &Stream| matches!(s.params.codec_id, CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3);
         let audio: Vec<usize> = (0..streams.len()).filter(|&i| is_audio(&streams[i])).collect();
@@ -852,7 +863,7 @@ impl Mp3Muxer {
         self.started = true;
         if self.rich && self.id3v2_version != 0 {
             let pics: Vec<id3::Picture> = self.pictures.drain(..).flatten().collect();
-            let tag = id3::build_id3v2_pictures(&self.metadata, self.id3v2_version, &pics);
+            let tag = id3::build_id3v2_with(&self.metadata, self.id3v2_version, &pics, &self.chapters);
             self.out.write(&tag)?;
         }
         for p in std::mem::take(&mut self.queue) {

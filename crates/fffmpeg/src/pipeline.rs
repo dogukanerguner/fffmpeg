@@ -464,6 +464,9 @@ fn annotate(url: &str, e: Error) -> Error {
 }
 
 fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool, from_zero: bool) -> Result<InputFile> {
+    if let Some((line, _)) = bad_specifier(fo, "") {
+        return Err(Error::arg(line));
+    }
     let mut options = fo.private_options(INPUT_KNOWN, None);
     take_fflags(&mut options, true);
     // Friendly aliases for raw formats.
@@ -799,6 +802,16 @@ fn cannot_store(format: &str, codec: CodecId, media: MediaType, index: usize) ->
         "ogg" | "oga" | "ogv" | "opus" | "spx" => {
             (format!("Unsupported codec id in stream {index}"), "Invalid argument", 234)
         }
+        "webvtt" | "ass" | "srt" if media == MediaType::Subtitle => {
+            let line = match format {
+                "srt" => format!("Unsupported subtitles codec: {codec}"),
+                f => format!("{f} muxer supports only codec {f} for type subtitle"),
+            };
+            (line, "Invalid argument", 234)
+        }
+        "webvtt" | "ass" | "srt" | "wav" if media != MediaType::Audio || format != "wav" => {
+            (format!("{format} muxer does not support any stream of type {}", media.name()), "Invalid argument", 234)
+        }
         "wav" => (format!("Codec {codec} not supported in WAVE format"), "Function not implemented", 178),
         "avi" => (String::new(), "Operation not permitted", 255),
         "gif" => (String::from("gif muxer supports only codec gif for type video"), "Invalid argument", 234),
@@ -979,6 +992,10 @@ fn build_plan(
             MediaType::Subtitle => fo.flag("sn"),
             MediaType::Data | MediaType::Attachment => fo.flag("dn"),
         };
+        if let Some((line, parsing)) = bad_specifier(fo, &octx) {
+            say(line, parsing);
+            return Err(Error::arg(""));
+        }
         // (source, media, explicit)
         let mut picks: Vec<(Source, MediaType, bool)> = Vec::new();
         let maps = fo.all("map");
@@ -1064,11 +1081,19 @@ fn build_plan(
                 }
                 // ffmpeg only picks a kind of stream the container has a default codec for
                 // (`ffmpeg -i film.mp4 sound.wav` takes the audio and nothing else).
-                let storable = match media {
-                    MediaType::Video => format.default_video != CodecId::Unknown,
-                    MediaType::Audio => format.default_audio != CodecId::Unknown,
-                    _ => true,
-                } || format.guess_codec.is_some_and(|g| g(&fo.url, media).is_some());
+                // Audio files have room for a cover and for no other picture.
+                let covers = media == MediaType::Video && matches!(format.name, "mp3" | "flac");
+                let storable = covers
+                    || match media {
+                        MediaType::Video => format.default_video != CodecId::Unknown,
+                        MediaType::Audio => format.default_audio != CodecId::Unknown,
+                        MediaType::Subtitle => {
+                            format.default_subtitle != CodecId::Unknown
+                                || fo.all("c").iter().any(|o| o.spec == "s" || o.spec.starts_with("s:"))
+                        }
+                        _ => true,
+                    }
+                    || format.guess_codec.is_some_and(|g| g(&fo.url, media).is_some());
                 if !storable {
                     continue;
                 }
@@ -1076,6 +1101,9 @@ fn build_plan(
                 for (f, inp) in inputs.iter().enumerate() {
                     for (s, st) in inp.streams.iter().enumerate() {
                         if st.media_type() != media || used[f][s] || inp.ignores(media) {
+                            continue;
+                        }
+                        if covers && !st.disposition.attached_pic {
                             continue;
                         }
                         let sc = stream_score(st);
@@ -1125,6 +1153,7 @@ fn build_plan(
                     }
                 }
                 match media {
+                    MediaType::Video if matches!(format.name, "mp3" | "flac") => CodecId::Png,
                     MediaType::Video => format.default_video,
                     MediaType::Audio => format.default_audio,
                     MediaType::Subtitle => format.default_subtitle,
@@ -1163,6 +1192,17 @@ fn build_plan(
                         );
                     }
                     Some(OutStreamPlan { source, media, ident, encoder: Some(enc), codec_id: enc.id, sub_from: None })
+                }
+                // The MP4 family takes covers as JPEG or PNG only. (ffmpeg encodes them as
+                // H.264 and then refuses the file.)
+                (MediaType::Video, None)
+                    if matches!(format.name, "mp4" | "mov" | "ipod")
+                        && matches!(source, Source::Stream { file, stream }
+                            if inputs[file].streams[stream].disposition.attached_pic)
+                        && matches!(src_codec, Some(CodecId::Png | CodecId::Mjpeg | CodecId::Bmp)) =>
+                {
+                    let codec_id = src_codec.unwrap_or(CodecId::Png);
+                    Some(OutStreamPlan { source, media, ident, encoder: None, codec_id, sub_from: None })
                 }
                 (MediaType::Video | MediaType::Audio, None) => {
                     let id = default_id();
@@ -1246,7 +1286,15 @@ fn build_plan(
             // ffmpeg copies text subtitles as they are, and MP4 has no place for SubRip
             let foreign_text = requested == Some("copy")
                 && matches!(format.name, "mp4" | "mov" | "ipod" | "3gp" | "3g2")
-                && matches!(plan.codec_id, CodecId::Subrip | CodecId::Text);
+                && matches!(plan.codec_id, CodecId::Subrip | CodecId::Text)
+                || requested == Some("copy")
+                    && media == MediaType::Subtitle
+                    && match format.name {
+                        "webvtt" => plan.codec_id != CodecId::WebVtt,
+                        "ass" => plan.codec_id != CodecId::Ass,
+                        "srt" => !matches!(plan.codec_id, CodecId::Subrip | CodecId::Text),
+                        _ => false,
+                    };
             if foreign_text || !format.supports_codec(plan.codec_id) {
                 if explicit || requested.is_some() {
                     let (mut lines, code) = cannot_store(format.name, plan.codec_id, media, streams.len());
@@ -1407,8 +1455,72 @@ fn bad_stream_option(fo: &FileOpts, id: StreamIdent, copy: bool, c: &str) -> Opt
     if let Some(s) = fo.get_for("s", id).filter(|s| fffmpeg_raw::rawvideo::parse_size(s).is_none()) {
         return Some(format!("{c} Invalid frame size: {s}."));
     }
-    let fmt = fo.get_for("pix_fmt", id).filter(|f| PixelFormat::parse(f).is_none())?;
+    let fmt = fo.get_for("pix_fmt", id).filter(|f| PixelFormat::parse(big_endian(f)).is_none())?;
     Some(format!("{c} Unknown pixel format requested: {fmt}."))
+}
+
+/// The first option whose stream specifier makes no sense: what ffmpeg says about it, and
+/// whether that happens while it reads the options of the file. Specifiers that make sense
+/// but are not supported get a warning.
+fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
+    let mut late = None;
+    for o in &fo.opts {
+        let mut spec = o.spec.as_str();
+        let own = matches!(
+            o.name.as_str(),
+            "c" | "frames"
+                | "disposition"
+                | "r"
+                | "s"
+                | "aspect"
+                | "pix_fmt"
+                | "filter"
+                | "filter_script"
+                | "q"
+                | "tag"
+                | "bsf"
+                | "fps_mode"
+                | "force_key_frames"
+                | "ar"
+                | "ac"
+                | "sample_fmt"
+                | "pass"
+                | "channel_layout"
+        );
+        if o.name == "metadata" {
+            match spec.split_once(':').unwrap_or((spec, "")) {
+                ("s", rest) => spec = rest,
+                ("" | "g" | "c" | "p", _) => continue,
+                (kind, _) => {
+                    late.get_or_insert((format!("{c} Invalid metadata type {kind}."), false));
+                    continue;
+                }
+            }
+        } else if matches!(o.name.as_str(), "map_metadata" | "map_channel" | "map" | "map_chapters") {
+            continue;
+        }
+        if let Some(rest) = crate::cli::spec_garbage(spec) {
+            let line = format!("Trailing garbage at the end of a stream specifier: {rest}");
+            if own {
+                return Some((line, true));
+            }
+            late.get_or_insert((line, false));
+        } else if crate::cli::spec_unsupported(spec) {
+            log_warn!("-{}:{}: this stream specifier is not supported here; the option is ignored.", o.name, o.spec);
+        }
+    }
+    late
+}
+
+/// 16-bit samples are in memory in the order of this program whatever they are called; PNG
+/// stores them big-endian, which is what its ffmpeg names say.
+fn big_endian(name: &str) -> &str {
+    match name {
+        "gray16be" => "gray16le",
+        "rgb48be" => "rgb48le",
+        "rgba64be" => "rgba64le",
+        n => n,
+    }
 }
 
 /// The filters that undo a stream's rotation tag, when automatic rotation applies to it.
@@ -1505,7 +1617,8 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
         for chain in crate::graph::parse_graph(p)? {
             for f in chain {
                 if reg.filter(&f.name).is_none() {
-                    return Err(Error::not_found(format!("no such filter: '{}'", f.name)));
+                    return Err(crate::graph::unnamed_option(p, &f, None)
+                        .unwrap_or_else(|| Error::not_found(format!("no such filter: '{}'", f.name))));
                 }
             }
         }
@@ -1871,6 +1984,12 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
             pkt.pts = pkt.pts.map(|t| t + off);
             pkt.dts = pkt.dts.map(|t| t + off);
         }
+        let cover = inp.streams[si].disposition.attached_pic;
+        if cover {
+            // a cover belongs to the whole file, wherever reading starts
+            let at = Some(rescale(inp.cut_us.max(0), Rational::MICROS, pkt.time_base));
+            (pkt.pts, pkt.dts) = (at, at);
+        }
         if !from_replay {
             discont.apply(&mut pkt, inp.streams[si].media_type());
         }
@@ -1951,7 +2070,7 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
                 }
             }
         }
-        landed[si] |= pkt.pos >= copy_from && pkt.pos.is_some();
+        landed[si] |= cover || pkt.pos >= copy_from && pkt.pos.is_some();
         let list = &mut routes[si];
         let mut i = 0;
         // The last consumer gets the packet itself; only fan-out pays for copies.
@@ -1959,6 +2078,8 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
         while i < list.len() {
             let Some(p) = (if i + 1 == list.len() { pkt.take() } else { pkt.clone() }) else { break };
             let alive = match &mut list[i] {
+                // decoded, it lies in front of a seek position like any frame at zero
+                Route::Decode(_) if cover && inp.ss_us > 0 => true,
                 Route::Decode(_) if inp.key_only && !p.key && inp.streams[si].media_type() == MediaType::Video => true,
                 Route::Decode(tx) => tx.send(Batch::One(p)).is_ok(),
                 Route::Copy(c) => {
@@ -2006,6 +2127,17 @@ fn slice_blocks(blocks: &mut Vec<u32>, start: usize, len: usize) {
         at += b as usize;
     }
     *blocks = kept;
+}
+
+/// The timestamp `pts`, rounded to `tb`, in the finer `unit`: `expected` if that rounds to
+/// it, otherwise the nearest value that does.
+fn count_within(pts: i64, tb: Rational, unit: Rational, expected: Option<i64>) -> i64 {
+    let ratio = tb.as_f64() / unit.as_f64();
+    let (lo, hi) = (((pts as f64 - 0.5) * ratio).floor() as i64, ((pts as f64 + 0.5) * ratio).ceil() as i64);
+    match expected {
+        Some(e) if lo <= hi => e.clamp(lo, hi),
+        _ => rescale(pts, tb, unit),
+    }
 }
 
 /// A share between 0 and 1 as C's `%g` prints it.
@@ -2214,16 +2346,28 @@ fn run_decoder(
     // one channel hop, graph pass and encoder call per block instead of per codec frame.
     const AUDIO_BLOCK: usize = 16384;
     let mut pending: Option<Frame> = None;
+    // where the next audio frame begins going by the samples so far
+    let mut counted: Option<i64> = None;
     #[allow(clippy::type_complexity)]
     fn feed(
         f: Frame,
         pending: &mut Option<Frame>,
+        counted: &mut Option<i64>,
         handle: &mut dyn FnMut(Frame, &mut Vec<BatchTx<Frame>>) -> bool,
         sinks: &mut Vec<BatchTx<Frame>>,
     ) -> bool {
-        let Frame::Audio(a) = f else {
+        let Frame::Audio(mut a) = f else {
             return handle(f, sinks);
         };
+        // A container that counts in milliseconds rounds: as long as the count of the
+        // samples agrees with what it says, that is the better timestamp.
+        let unit = Rational::new(1, a.sample_rate.max(1) as i64);
+        if let Some(pts) = a.pts.filter(|_| a.time_base.is_valid() && a.time_base.as_f64() > unit.as_f64()) {
+            let at = count_within(pts, a.time_base, unit, *counted);
+            *counted = Some(at + a.samples() as i64);
+            a.pts = Some(at);
+            a.time_base = unit;
+        }
         let a = match pending.take() {
             Some(Frame::Audio(mut p)) => {
                 let contiguous = p.sample_rate == a.sample_rate
@@ -2319,7 +2463,7 @@ fn run_decoder(
                     if hidden(&f, &mut unseen) {
                         continue;
                     }
-                    if !feed(f, &mut pending, &mut handle, &mut sinks) {
+                    if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break 'outer;
                     }
                 }
@@ -2360,7 +2504,7 @@ fn run_decoder(
                     if hidden(&f, &mut unseen) {
                         continue;
                     }
-                    if !feed(f, &mut pending, &mut handle, &mut sinks) {
+                    if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break;
                     }
                 }
@@ -4644,8 +4788,8 @@ fn run_plan(
                 accept = fffmpeg_raw::y4m::Y4M_PIX_FMTS.to_vec();
             }
             if let Some(name) = o.fo.get_for("pix_fmt", st.ident) {
-                let (fmt, full) =
-                    PixelFormat::parse(name).ok_or_else(|| Error::arg(format!("unknown pixel format '{name}'")))?;
+                let (fmt, full) = PixelFormat::parse(if enc.id == CodecId::Png { big_endian(name) } else { name })
+                    .ok_or_else(|| Error::arg(format!("unknown pixel format '{name}'")))?;
                 graph.outputs[pad].full_range = full;
                 if accept.is_empty() || accept.contains(&fmt) {
                     accept = vec![fmt];

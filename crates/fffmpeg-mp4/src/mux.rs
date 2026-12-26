@@ -3094,7 +3094,7 @@ impl Muxer for Mp4Muxer {
         if self.flags.fragmented {
             self.flush_fragment()?;
             self.ensure_moov_for_fragments()?;
-            if self.flags.global_sidx && self.flags.dash && !self.sidx_refs.is_empty() {
+            if self.flags.global_sidx && !self.sidx_refs.is_empty() {
                 self.insert_global_sidx()?;
             }
             if !self.flags.skip_trailer {

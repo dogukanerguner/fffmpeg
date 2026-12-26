@@ -526,7 +526,7 @@ impl Muxer for FlacMuxer {
             .collect();
         self.pictures = vec![None; self.pic_streams.len()];
         let streams = &streams[audio[0]..audio[0] + 1];
-        let p = &streams[self.audio_index].params;
+        let p = &streams[0].params;
         let info = match StreamInfo::from_extradata(&p.extradata) {
             Ok(i) => i,
             // No STREAMINFO from the source: describe the stream from its parameters.

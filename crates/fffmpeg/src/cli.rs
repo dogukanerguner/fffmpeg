@@ -313,6 +313,43 @@ pub struct StreamIdent {
 }
 
 /// Does a stream specifier (`v`, `a:1`, `2`, `s`, ``) match a stream?
+/// What is left of a stream specifier behind the part that makes sense.
+pub fn spec_garbage(spec: &str) -> Option<&str> {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let mut rest = spec;
+    let mut kind = false;
+    while !rest.is_empty() {
+        let n = digits(rest);
+        if n > 0 {
+            // an index ends it
+            return Some(&rest[n..]).filter(|r| !r.is_empty());
+        }
+        let (head, tail) = rest.split_once(':').unwrap_or((rest, ""));
+        match head {
+            "v" | "V" | "a" | "s" | "d" | "t" if !kind => {
+                kind = true;
+                rest = tail;
+            }
+            "g" | "p" | "i" if digits(tail) > 0 => rest = tail[digits(tail)..].trim_start_matches(':'),
+            "m" if !tail.is_empty() => return None,
+            "disp" if !tail.is_empty() => rest = tail.split_once(':').map_or("", |t| t.1),
+            "u" => rest = tail,
+            _ if rest.starts_with('#') && rest.len() > 1 => return None,
+            _ => return Some(rest),
+        }
+    }
+    None
+}
+
+/// A stream specifier that is right but says more than [`spec_matches`] knows.
+pub fn spec_unsupported(spec: &str) -> bool {
+    let after_kind = match spec.split_once(':') {
+        Some(("v" | "V" | "a" | "s" | "d" | "t", r)) => r,
+        _ => spec,
+    };
+    ["g:", "p:", "i:", "m:", "disp:", "#"].iter().any(|p| after_kind.starts_with(p))
+}
+
 pub fn spec_matches(spec: &str, id: StreamIdent) -> bool {
     if spec.is_empty() {
         return true;
@@ -333,10 +370,11 @@ pub fn spec_matches(spec: &str, id: StreamIdent) -> bool {
                 return false;
             }
             match parts.next() {
-                None => true,
+                None | Some("" | "u") => true,
                 Some(n) => n.parse::<usize>().map_or(false, |n| n == id.type_index),
             }
         }
+        None if first == "u" => matches!(id.media, MediaType::Video | MediaType::Audio),
         None => first.parse::<usize>().map_or(false, |n| n == id.index),
     }
 }

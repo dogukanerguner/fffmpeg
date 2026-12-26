@@ -136,7 +136,7 @@ impl Failure {
         } else if msg.starts_with("Unknown decoder") || stage != "opening" {
             text.push_str(&format!("{msg}\n"));
         } else {
-            if !msg.is_empty() {
+            if !msg.is_empty() && what != "Protocol not found" {
                 text.push_str(&format!("{c} {msg}\n"));
             }
             if let Some(more) = io_detail(e, url) {

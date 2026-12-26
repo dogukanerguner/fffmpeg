@@ -75,7 +75,6 @@ pub fn register(reg: &mut Registry) {
         muxer: Some(muxer),
         default_video: CodecId::H264,
         default_audio: CodecId::Aac,
-        default_subtitle: CodecId::MovText,
         codecs: CODECS,
         global_header: true,
         ..FormatDesc::new(name, long_name)
@@ -96,7 +95,7 @@ pub fn register(reg: &mut Registry) {
         muxer: Some(mux::create),
         default_video: CodecId::H264,
         default_audio: CodecId::Aac,
-        default_subtitle: CodecId::MovText,
+        // (no default subtitle codec, as in ffmpeg: subtitles go in when asked for)
         codecs: CODECS,
         global_header: true,
         ..FormatDesc::new("mp4", "MP4 (MPEG-4 Part 14) / QuickTime MOV")

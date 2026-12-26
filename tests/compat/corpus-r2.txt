@@ -430,8 +430,8 @@ ffmpeg -y -loglevel error -i $IN/src.flv -c copy -bsf:v h264_mp4toannexb out.ts
 @r2-flv-loop [containers] exact:out.flv
 ffmpeg -y -loglevel error -stream_loop 1 -i $IN/src.mp4 -c copy -f flv out.flv
 
-@r2-flv-tee [containers] exact:a.mkv exact:b.mp4
-ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0 -c copy -flags +global_header -f tee 'a.mkv|b.mp4'
+@r2-flv-tee [containers] lossy:a.mkv lossy:b.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0 -c:v libx264 -c:a aac -flags +global_header -f tee 'a.mkv|b.mp4'
 
 # =========================================================================== image sequences
 @r2-img-start-number [thumb] files
@@ -1670,3 +1670,118 @@ ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v libx264 -b:v 500k -pass 1 -an -f n
 
 @r2-tool-stream-size [tools] stdout
 ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -fs 50000 o.ts; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 o.ts
+
+# ==== covers without being asked, default subtitle streams, stream specifiers, gaps in audio
+@r2-cover-mp3-to-flac [audio] probe:o.flac
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 o.flac
+
+@r2-cover-mp3-to-mp3-vbr [audio] probe:o.mp3
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -q:a 4 o.mp3
+
+@r2-cover-mp3-to-wav [audio] probe:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 o.wav
+
+@r2-cover-mp3-to-mkv-flac [audio] probe:o.mkv
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -c:a flac o.mkv
+
+@r2-cover-mp3-map0-flac [audio] probe:o.flac
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -map 0 o.flac
+
+@r2-cover-mp3-map0-copy-art [audio] probe:o.m4a
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -map 0 -c:a aac -c:v copy o.m4a
+
+@r2-cover-mp3-copy-mkv [audio] probe:o.mkv
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -c copy o.mkv
+
+@r2-cover-mp3-vn [audio] probe:o.flac
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -vn o.flac
+
+@r2-cover-mp3-extract-jpg [audio] probe:o.jpg
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -an -c:v copy o.jpg
+
+@r2-cover-mp3-extract-png [audio] probe:o.png
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -an -vf scale=100:-1 o.png
+
+@r2-cover-mp3-out-ss [audio] probe:o.flac
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -i song.mp3 -ss 1 -t 2 o.flac
+
+@r2-cover-mp3-in-ss [audio] probe:o.flac
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/img.jpg -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic song.mp3 && ffmpeg -y -loglevel error -ss 1 -i song.mp3 o.flac
+
+@r2-cover-film-to-flac [audio] probe:o.flac
+ffmpeg -y -loglevel error -i $IN/src.mp4 o.flac
+
+@r2-cover-film-map0-mp3 [audio] probe:o.mp3
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0 -b:a 128k o.mp3
+
+@r2-defsub-mp4 [subs] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -t 1 o.mp4; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 o.mp4
+
+@r2-defsub-mov [subs] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -t 1 o.mov; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 o.mov
+
+@r2-defsub-webm [subs] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -t 1 o.webm; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 o.webm
+
+@r2-defsub-mkv [subs] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -t 1 o.mkv; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 o.mkv
+
+@r2-defsub-copy-mp4 [subs] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/multi.mkv -c copy o.mp4
+
+@r2-defsub-second-input-copy [subs] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -c copy o.mp4
+
+@r2-defsub-named-codec [subs] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -c copy -c:s mov_text o.mp4
+
+@r2-defsub-map-all-fails [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -i $IN/subs.srt -map 0 -map 1 -c:v copy -c:a copy o.mp4 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-defsub-only-fails [rc] stdout
+ffmpeg -v error -y -i $IN/subs.srt o.mp4 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-copy-srt-into-vtt [rc] stdout
+ffmpeg -v error -y -i $IN/subs.srt -c copy o.vtt 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-copy-video-into-wav [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -map 0:v -c copy o.wav 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-spec-garbage-0 [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -c:q copy o.mp4 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-spec-garbage-1 [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -b:video 1M o.mp4 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-spec-garbage-2 [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -c:v:x copy o.mp4 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-spec-garbage-3 [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -metadata:s:x title=a o.mp4 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-spec-garbage-4 [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -crf:z 20 o.mp4 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-gap-pcm-mkv [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "asetpts='PTS+0.2/TB*gt(N,50000)'" -c:a pcm_s16le o.mkv
+
+@r2-gap-aac-packets [rate] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "asetpts='PTS+0.2/TB*gt(N,50000)'" -c:a aac o.mkv; ffprobe -v error -show_entries packet=pts_time -of csv=p=0 o.mkv
+
+@r2-gap-aselect-packets [rate] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aselect='not(between(t,1,2))'" -c:a aac o.mkv; ffprobe -v error -show_entries packet=pts_time -of csv=p=0 o.mkv
+
+@r2-gap-async-fill [rate] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "asetpts='PTS+0.2/TB*gt(N,50000)',aresample=async=1" o.wav
+
+@r2-gap-async-first-pts [rate] exact:o.wav
+ffmpeg -y -loglevel error -itsoffset 0.4 -i $IN/audio.wav -af aresample=async=1:first_pts=0 o.wav
+
+@r2-gap-async-trim [rate] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "asetpts='PTS-0.2/TB*gt(N,50000)',aresample=async=1" o.wav
+
+@r2-gap-async1000-mkv [rate] near:o.wav
+ffmpeg -y -loglevel error -i $IN/src.mkv -vn -af aresample=async=1000 -c:a pcm_s16le o.wav
+
+@r2-gap-framecrc-ms-clock [rate] stdout
+ffmpeg -v error -i $IN/src.mkv -vn -f framecrc - | cut -d, -f1-4 | grep -v software

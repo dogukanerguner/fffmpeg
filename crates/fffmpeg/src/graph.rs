@@ -605,7 +605,7 @@ fn check_options(filter: &str, opts: &fffmpeg_core::Options, read: &[String]) ->
 
 /// Arguments without a name need a filter that has names for them: ffmpeg finds that out
 /// before it looks whether there is such a filter.
-fn unnamed_option(graph: &str, pf: &ParsedFilter, positional: Option<&[&str]>) -> Option<Error> {
+pub(crate) fn unnamed_option(graph: &str, pf: &ParsedFilter, positional: Option<&[&str]>) -> Option<Error> {
     let first = pf.args.split(':').next().unwrap_or("");
     if first.is_empty() || first.contains('=') || !positional.map_or(true, |p| p.is_empty()) {
         return None;
