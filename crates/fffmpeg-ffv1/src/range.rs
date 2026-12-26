@@ -73,11 +73,12 @@ impl Transitions {
 /// Put the decisions that make up an integer (3.8.1.2) into `out`; returns their number.
 #[inline(always)]
 pub fn symbol_steps(t: &Transitions, c: &mut Context, v: i32, out: &mut [Step; MAX_STEPS]) -> usize {
+    let a = v.unsigned_abs() as usize;
+    if a < 4 {
+        return small_steps(t, c, a, v < 0, out);
+    }
     // Straight code for each usual size: a single jump to predict.
-    match 32 - v.unsigned_abs().leading_zeros() {
-        0 => steps::<0>(t, c, v, out),
-        1 => steps::<1>(t, c, v, out),
-        2 => steps::<2>(t, c, v, out),
+    match 32 - a.leading_zeros() as i32 + 32 {
         3 => steps::<3>(t, c, v, out),
         4 => steps::<4>(t, c, v, out),
         5 => steps::<5>(t, c, v, out),
@@ -85,6 +86,27 @@ pub fn symbol_steps(t: &Transitions, c: &mut Context, v: i32, out: &mut [Step; M
         7 => steps::<7>(t, c, v, out),
         _ => steps::<LARGE>(t, c, v, out),
     }
+}
+
+/// [`symbol_steps`] for `0 <= a < 4` without any jump, because most values are like that
+/// and nobody can tell which comes next: the five decisions that can occur are all
+/// worked out, but those that do not leave no trace.
+#[inline(always)]
+fn small_steps(t: &Transitions, c: &mut Context, a: usize, negative: bool, out: &mut [Step; MAX_STEPS]) -> usize {
+    let mut n = 0;
+    let mut put = |state: &mut u8, bit: bool, real: bool| {
+        let step = t.0[*state as usize][bit as usize];
+        *state = if real { step as u8 } else { *state };
+        out[n % MAX_STEPS] = step;
+        n += real as usize;
+    };
+    let (any, two) = (a > 0, a > 1);
+    put(&mut c[0], !any, true);
+    put(&mut c[1], two, any);
+    put(&mut c[2], false, two);
+    put(&mut c[22], a & 1 != 0, two);
+    put(&mut c[11 + two as usize], negative, any);
+    n
 }
 
 const LARGE: usize = 99;

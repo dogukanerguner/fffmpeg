@@ -239,6 +239,9 @@ def jobs(d):
                  "psnr-cross", group=v))
     J.append(Job("1080p → MJPEG (q=3)", ["-i", p("v1080.y4m"), "-c:v", "mjpeg", "-q:v", "3"], "o.mkv", "psnr", p("v1080.y4m"), group=v,
                  ff_args=["-pix_fmt", "yuvj420p"]))
+    J.append(Job("1080p → FFV1 (lossless)", ["-i", p("v1080.y4m"), "-c:v", "ffv1"], "offv1.mkv", "psnr", p("v1080.y4m"), group=v))
+    J.append(Job("1080p → FFV1, range coder", ["-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def"], "offv1r.mkv", "psnr",
+                 p("v1080.y4m"), group=v))
     J.append(Job("MJPEG 1080p decode → raw", ["-i", p("mjpeg.avi"), "-pix_fmt", "yuv420p"], "omj.y4m", "psnr-cross", group=v))
     J.append(Job("1080p → PNG sequence (30 frames)", ["-i", p("v1080.y4m"), "-frames:v", "30"], "png_out/f_%03d.png", "png", p("v1080.y4m"),
                  group=v))

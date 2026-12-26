@@ -16,8 +16,8 @@ use crate::line::{analyse, use_custom_table, Cell, PlaneAt, Rect, Rows, Sample, 
 use crate::range::{symbol_steps, Context, RangeEncoder, Step, Transitions, FRESH, MAX_STEPS};
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::{
-    CodecId, CodecParameters, ColorRange, Encoder, EncoderConfig, Error, Frame, Options, Packet, PixelFormat, Rational, Result,
-    VideoFrame,
+    CodecId, CodecParameters, ColorRange, Encoder, EncoderConfig, Error, Frame, Options, Packet, PixelFormat, Rational,
+    Result, VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;

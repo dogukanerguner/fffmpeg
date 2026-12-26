@@ -67,6 +67,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
 | PNG, APNG, GIF, BMP, PNM family, QOI, TGA, TIFF | ✓ | ✓ |
+| FFV1 versions 0, 1 and 3 (Golomb and range coder, 8 to 16 bit, YUV / gray / RGB with alpha; threaded by slice) | ✓ | ✓ |
 | Raw video | ✓ | ✓ |
 
 **Bridged from third-party libraries** (FFFmpeg provides the glue, not the codec):
@@ -445,7 +446,8 @@ This list is long on purpose.
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no
   E-AC-3 encoder (decoding is native; E-AC-3 enhanced coupling is not supported, as in ffmpeg);
   no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
-  monochrome (4:0:0) H.264 is not decoded.
+  monochrome (4:0:0) H.264 is not decoded. FFV1 has no version 4 (experimental in ffmpeg), no two-pass
+  statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
   HEVC and ProRes always use VideoToolbox. There is no hardware path on Linux or Windows.
@@ -482,7 +484,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   priming is 2112 samples instead of 1024 and files are a packet longer. `-c:a aac` gives the native
   encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
-* **Missing encoders that scripts ask for by name**: `ffv1`, `libvpx` / `libvpx-vp9`,
+* **Missing encoders that scripts ask for by name**: `libvpx` / `libvpx-vp9`,
   `mpeg4`, `mpeg2video`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
