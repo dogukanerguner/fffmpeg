@@ -2954,18 +2954,6 @@ impl Muxer for Mp4Muxer {
             } else {
                 rescale(packet.duration.max(0), tb, to)
             };
-            // Samples the decoder is to drop from the end of a packet do not play: ffmpeg
-            // stores the shortened duration for AAC and Opus (MP3 keeps whole frames). A
-            // demuxer with a fine time base has shortened the duration already.
-            if packet.discard_padding > 0 && matches!(t.params.codec_id, CodecId::Opus | CodecId::Aac) && duration > 0 {
-                let rate = if t.params.codec_id == CodecId::Opus { 48000 } else { t.params.sample_rate.max(1) as i64 };
-                let cut = mul_div(packet.discard_padding as i64, t.timescale as i64, rate);
-                let nominal = match t.samples.last() {
-                    Some(_) if dts > t.last_dts => duration.max(dts - t.last_dts),
-                    _ => duration,
-                };
-                duration = duration.min((nominal - cut).max(0));
-            }
             key = packet.key || t.params.media_type != MediaType::Video;
             let have_ts = packet.dts.is_some() || packet.pts.is_some();
             if shifting && have_ts {

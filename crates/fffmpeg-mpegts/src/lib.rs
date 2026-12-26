@@ -25,7 +25,7 @@ pub fn register(reg: &mut Registry) {
         muxer: Some(mux::create),
         default_video: CodecId::H264,
         default_audio: CodecId::Aac,
-        codecs: mux::CODECS,
+        // (no list: what has no stream type goes in as private data)
         ..FormatDesc::new("mpegts", "MPEG-TS (MPEG-2 Transport Stream)")
     });
     reg.add_format(FormatDesc {

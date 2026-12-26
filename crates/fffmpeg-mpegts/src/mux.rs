@@ -476,7 +476,15 @@ impl TsWriter {
                 }
                 CodecId::BinData => (0x06, 0xBD),
                 other => {
-                    return Err(Error::unsupported(format!("mpegts: codec '{other}' cannot be muxed into MPEG-TS")));
+                    // stored all the same, as by ffmpeg; few readers will know what it is
+                    fffmpeg_core::flog::warning(
+                        "mpegts",
+                        &format!(
+                            "Stream {}, codec {other}, is muxed as a private data stream and may not be recognized upon reading.",
+                            st.index
+                        ),
+                    );
+                    (0x06, if p.media_type == MediaType::Video { 0xE0 } else { 0xBD })
                 }
             };
             // Opus pre-skip goes into the first control header.

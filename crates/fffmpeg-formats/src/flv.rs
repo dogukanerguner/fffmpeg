@@ -817,7 +817,10 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         let ready = d.video.as_ref().map_or(true, Track::ready) && d.audio.as_ref().map_or(true, Track::ready);
         let all_present = (!want_video || d.video.is_some()) && (!want_audio || d.audio.is_some());
         let any = d.video.is_some() || d.audio.is_some();
-        if any && ready && all_present && (want_video || want_audio || tags >= 64) {
+        // (and until each has a frame, whose time is where the stream starts; not for long,
+        // a stream may stay silent)
+        let started = tags >= 200 || (0..d.streams.len()).all(|i| d.queue.iter().any(|p| p.stream_index == i));
+        if any && ready && all_present && started && (want_video || want_audio || tags >= 64) {
             break;
         }
         if tags >= 4000 || bytes > (32 << 20) {
@@ -829,6 +832,9 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         return Err(Error::invalid("flv: no audio or video found"));
     }
     d.finalize_streams();
+    for (i, st) in d.streams.iter_mut().enumerate() {
+        st.start_time = d.queue.iter().find(|p| p.stream_index == i).and_then(Packet::pts_or_dts);
+    }
     // Packets queued before the frame rate was known get their duration now.
     if d.video_duration > 0 {
         if let Some(v) = d.video.as_ref().map(|t| t.stream) {

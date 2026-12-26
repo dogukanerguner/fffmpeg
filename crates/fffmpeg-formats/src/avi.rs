@@ -389,6 +389,8 @@ struct Track {
     index_sorted: bool,
     /// Next expected index entry.
     cursor: usize,
+    /// Chunks in front of this position were left behind by a seek.
+    resume_pos: u64,
     /// Super index entries: (offset, size).
     super_index: Vec<(u64, u32)>,
     /// A standard index stored directly in the stream header.
@@ -573,6 +575,7 @@ fn parse_strl(list: &[u8], index: usize, main: &MainHeader) -> Option<(Track, St
         index_end: 0,
         index_sorted: true,
         cursor: 0,
+        resume_pos: 0,
         super_index: Vec::new(),
         inline_index: Vec::new(),
         raw: RawKind::AsIs,
@@ -1064,6 +1067,9 @@ impl AviDemuxer {
             // Palette changes and stray index chunks.
             return self.skip_body(size);
         }
+        if pos < self.tracks[i].resume_pos {
+            return self.skip_body(size);
+        }
         let data = self.read_body(size)?;
         let key = self.tracks[i].lookup(pos);
         self.deliver(i, data, pos, key);
@@ -1464,30 +1470,35 @@ impl Demuxer for AviDemuxer {
             for t in self.tracks.iter_mut() {
                 t.cum = 0;
                 t.cursor = 0;
+                t.resume_pos = 0;
             }
             return self.input.seek(self.movi_start);
         };
         let tr = &self.tracks[r];
-        let after = tr.index.partition_point(|e| tr.time_us(e.cum) <= ts_us);
+        // the position is rounded to the nearest chunk
+        let half = tr.time_us(1) / 2;
+        let after = tr.index.partition_point(|e| tr.time_us(e.cum) <= ts_us.saturating_add(half));
         let mut k = after.saturating_sub(1);
         while k > 0 && !tr.index[k].key {
             k -= 1;
         }
         let entry = tr.index[k];
         let time = tr.time_us(entry.cum);
-        let by_time = self.indexed;
+        let mut from = entry.pos;
         for (i, t) in self.tracks.iter_mut().enumerate() {
             let c = if i == r {
                 k
-            } else if by_time || !t.index_sorted {
-                t.index.partition_point(|e| t.time_us(e.cum) < time)
+            } else if self.indexed || t.index_sorted {
+                t.index.partition_point(|e| t.time_us(e.cum) <= time).saturating_sub(1)
             } else {
                 t.index.partition_point(|e| e.pos < entry.pos)
             };
             t.cursor = c;
             t.cum = t.index.get(c).map_or(t.index_end, |e| e.cum);
+            t.resume_pos = t.index.get(c).map_or(entry.pos, |e| e.pos);
+            from = from.min(t.resume_pos);
         }
-        self.input.seek(entry.pos)
+        self.input.seek(from)
     }
 }
 

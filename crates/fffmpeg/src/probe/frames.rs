@@ -168,10 +168,6 @@ impl PacketState {
             if p.discard_padding > 0 {
                 let skip = side.skip_samples.map_or(0, |(k, _)| k);
                 side.skip_samples = Some((skip, p.discard_padding as i64));
-                if self.format == "mp3" {
-                    // ffmpeg's MP3 demuxer leaves the duration of the frame as it is
-                    p.duration += samples_to_ts(p.discard_padding as i64, s);
-                }
             } else if s.discard_at_end && p.duration > 0 {
                 let nominal = match s.codec_id {
                     CodecId::Opus => samples_to_ts(opus_samples(&p.data), s),

@@ -239,7 +239,15 @@ impl MatroskaDemuxer {
                 }
                 if let Some(t) = p.pts.or(p.dts) {
                     seen[p.stream_index] = true;
-                    st.start_time = Some(fffmpeg_core::rescale(t, p.time_base, st.time_base));
+                    // the priming samples are not heard: the stream starts behind them
+                    let skip = match st.params.sample_rate {
+                        0 => 0,
+                        rate => {
+                            let per_sample = Rational::new(1, rate as i64);
+                            fffmpeg_core::rescale(st.params.initial_padding as i64, per_sample, st.time_base)
+                        }
+                    };
+                    st.start_time = Some(fffmpeg_core::rescale(t, p.time_base, st.time_base) + skip);
                 }
             }
             checked = self.queue.len();

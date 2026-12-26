@@ -770,12 +770,13 @@ impl OggDemuxer {
     }
 
     /// Bisect for the last page of logical stream `li` that ends at or before `target`
-    /// (stream time base units). Returns the offset to resume reading from.
-    fn bisect(&mut self, li: usize, target: i64) -> Result<u64> {
+    /// (stream time base units). Returns the offset to resume reading from and where that
+    /// page ends.
+    fn bisect(&mut self, li: usize, target: i64) -> Result<(u64, i64)> {
         let size = self.input.size().unwrap_or(u64::MAX);
         let serial = self.logical[li].serial;
         let (mut lo, mut hi) = (self.data_start, size);
-        let mut best = self.data_start;
+        let mut best = (self.data_start, i64::MIN);
         for _ in 0..64 {
             if hi <= lo {
                 break;
@@ -797,7 +798,7 @@ impl OggDemuxer {
             }
             match hit {
                 Some(p) if self.logical[li].granule_to_ts(p.granule) + self.logical[li].ts_offset <= target => {
-                    best = p.pos;
+                    best = (p.pos, self.logical[li].granule_to_ts(p.granule) + self.logical[li].ts_offset);
                     lo = p.pos + p.len as u64;
                 }
                 _ => hi = mid,
@@ -840,7 +841,7 @@ impl Demuxer for OggDemuxer {
             // Seeking past the end lands on the last packet.
             target = target.min(d - 1).max(0);
         }
-        let mut pos = self.bisect(li, target)?;
+        let (mut pos, mut page_start) = self.bisect(li, target)?;
         if self.logical[li].kind == Kind::Theora {
             // Find the keyframe the target frame depends on and seek again to it.
             self.input.seek(pos)?;
@@ -860,7 +861,7 @@ impl Demuxer for OggDemuxer {
             if let Some(k) = key_frame {
                 if k <= target {
                     target = k.max(0);
-                    pos = self.bisect(li, target)?;
+                    (pos, page_start) = self.bisect(li, target)?;
                 }
             }
         }
@@ -869,16 +870,18 @@ impl Demuxer for OggDemuxer {
         for i in 0..self.logical.len() {
             if i != li && self.logical[i].index.is_some() {
                 let t = rescale(target, ref_tb, self.logical[i].time_base) - self.logical[i].preroll();
-                pos = pos.min(self.bisect(i, t.max(0))?);
+                pos = pos.min(self.bisect(i, t.max(0))?.0);
             }
         }
         self.input.seek(pos)?;
         self.queue.clear();
+        let alone = self.logical.len() == 1;
         for (i, l) in self.logical.iter_mut().enumerate() {
             l.reset_position();
             let t = if i == li { target } else { rescale(target, ref_tb, l.time_base) };
             // Everything that ends before the target (minus decoder pre-roll) is dropped.
-            l.skip_before = Some(t - l.preroll());
+            // (a lone stream is delivered from the start of its page, as by ffmpeg)
+            l.skip_before = Some(if alone { page_start } else { t - l.preroll() });
             l.need_key = l.kind == Kind::Theora;
         }
         Ok(())

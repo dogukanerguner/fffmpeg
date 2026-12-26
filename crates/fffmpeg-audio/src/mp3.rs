@@ -256,6 +256,8 @@ pub struct Mp3Demuxer {
     index: Vec<(u64, i64)>,
     /// Timestamps are exact (false after a TOC based seek).
     exact: bool,
+    /// Position of the frame that holds the target of the last seek.
+    landing: Option<u64>,
 }
 
 /// Find the next frame start at or after the current position: a valid header that is
@@ -397,6 +399,7 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     }
     Ok(Box::new(Mp3Demuxer {
         input,
+        landing: None,
         pending_pics,
         streams,
         metadata,
@@ -482,7 +485,7 @@ impl Demuxer for Mp3Demuxer {
         let pts = self.sample_pos * self.scale;
         self.sample_pos += h.samples as i64;
         self.frame_pos += 1;
-        let mut duration = h.samples as i64;
+        let duration = h.samples as i64;
         let mut discard = 0u32;
         if self.end_trim > 0 {
             let last = match (self.data_end, self.vbr.as_ref().and_then(|v| v.frames)) {
@@ -493,7 +496,6 @@ impl Demuxer for Mp3Demuxer {
             if last {
                 let kept = (duration - self.end_trim).max(1);
                 discard = (duration - kept) as u32;
-                duration = kept;
             }
         }
         Ok(Packet {
@@ -510,7 +512,12 @@ impl Demuxer for Mp3Demuxer {
         })
     }
 
+    fn seek_landing(&self) -> Option<u64> {
+        self.landing
+    }
+
     fn seek(&mut self, ts_us: i64) -> Result<()> {
+        self.landing = None;
         if !self.input.is_seekable() {
             return Err(Error::unsupported("cannot seek in a non-seekable MPEG audio stream"));
         }
@@ -563,21 +570,34 @@ impl Demuxer for Mp3Demuxer {
             self.frame_pos = 0;
             self.sample_pos = 0;
         }
+        self.walk_to(goal)?;
+        // a copy begins with the frame at the target itself
+        let start = (self.input.tell(), self.frame_pos, self.sample_pos);
+        self.walk_to(target)?;
+        self.landing = Some(self.input.tell());
+        self.input.seek(start.0)?;
+        (self.frame_pos, self.sample_pos) = (start.1, start.2);
+        Ok(())
+    }
+}
+
+impl Mp3Demuxer {
+    /// Step over frame headers up to the frame that holds sample `goal`.
+    fn walk_to(&mut self, goal: i64) -> Result<()> {
         loop {
             let h = match self.next_header() {
                 Ok(h) => h,
-                Err(Error::Eof) => break,
+                Err(Error::Eof) => return Ok(()),
                 Err(e) => return Err(e),
             };
             self.note_index();
             if self.sample_pos + h.samples as i64 > goal {
-                break;
+                return Ok(());
             }
             self.input.skip(h.frame_size as u64)?;
             self.sample_pos += h.samples as i64;
             self.frame_pos += 1;
         }
-        Ok(())
     }
 }
 
