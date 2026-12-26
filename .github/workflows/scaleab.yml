@@ -1,0 +1,21 @@
+name: scale A/B (temporary)
+on:
+  push:
+    branches: [compat-r2]
+jobs:
+  ab:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: new}
+      - uses: actions/checkout@v4
+        with: {path: main, ref: main}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg nasm
+      - run: cd new && cargo test --release -p fffmpeg-core sws
+      - run: (cd main && cargo build --release -p fffmpeg --bin fffmpeg) & (cd new && cargo build --release -p fffmpeg --bin fffmpeg); wait
+      - run: lscpu | grep -i "model name"; python3 new/scripts/scaleab_tmp.py $PWD/main/target/release/fffmpeg $PWD/new/target/release/fffmpeg

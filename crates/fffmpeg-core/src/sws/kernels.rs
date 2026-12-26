@@ -44,6 +44,56 @@ pub struct HFilter8 {
     reach: usize,
     /// The source sample of every output, when all outputs are copies.
     picks: Option<Picks>,
+    /// The same filter for AVX2, where the ratio allows it.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pairs: Option<Pairs>,
+}
+
+/// A horizontal filter for eight outputs at a time, whose taps are taken in pairs: the
+/// `n`th pairs of all eight lie within 16 bytes (reductions up to about 2:1), so one
+/// lookup collects them, and the same lookup works for every pair.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct Pairs {
+    /// Pairs per output.
+    n: usize,
+    /// Per block: the first sample, and the bytes behind it (zero extended) of the pairs.
+    blocks: Vec<(u32, [u8; 32])>,
+    /// Weights: per block, per pair, two taps of each of the eight outputs.
+    coef: Vec<[i16; 16]>,
+}
+
+impl Pairs {
+    fn new(a: &Axis) -> Option<Pairs> {
+        // the filters are padded to multiples of four taps: leave out what is always zero
+        let used = (0..a.taps).rev().find(|t| a.coef.chunks_exact(a.taps).any(|row| row[*t] != 0))? + 1;
+        let n = used.div_ceil(2);
+        let whole = a.pos.len() / 8;
+        let mut p = Pairs { n, blocks: Vec::with_capacity(whole), coef: Vec::with_capacity(whole * n) };
+        for (b, pos) in a.pos.chunks_exact(8).enumerate() {
+            let first = *pos.iter().min()?;
+            if pos.iter().any(|v| v - first > 14) {
+                return None;
+            }
+            let mut pick = [0x80u8; 32];
+            for (o, v) in pick.chunks_exact_mut(4).zip(pos) {
+                (o[0], o[2]) = ((v - first) as u8, (v - first) as u8 + 1);
+            }
+            p.blocks.push((first, pick));
+            for q in 0..n {
+                p.coef.push(std::array::from_fn(|j| {
+                    let row = &a.coef[(8 * b + j / 2) * a.taps..][..a.taps];
+                    row.get(2 * q + j % 2).copied().unwrap_or(0)
+                }));
+            }
+        }
+        Some(p)
+    }
+
+    /// Samples a row must have.
+    fn reach(&self) -> usize {
+        self.blocks.iter().map(|b| b.0 as usize).max().map_or(0, |b| b + 2 * (self.n - 1) + 16)
+    }
 }
 
 /// Outputs that are copies of source samples (`neighbor`).
@@ -109,6 +159,7 @@ impl HFilter8 {
             span: 0,
             reach: 0,
             picks: a.copies.then(|| Picks::new(a.pos.clone())),
+            pairs: if cfg!(target_arch = "x86_64") { Pairs::new(a) } else { None },
         };
         for b in 0..blocks {
             let p: [u32; 4] = std::array::from_fn(|k| a.pos[at(4 * b + k)]);
@@ -140,6 +191,7 @@ impl HFilter8 {
         let spread = |p: &[u8; 16]| p.iter().max().map_or(0, |m| *m as usize + 1);
         f.span = f.pick.iter().map(spread).max().unwrap_or(0) + 4 * (quads - 1);
         f.reach = f.base.iter().max().map_or(0, |b| *b as usize) + 4 * (quads - 1) + 16;
+        f.reach = f.reach.max(f.pairs.as_ref().map_or(0, Pairs::reach));
         f
     }
 
@@ -450,7 +502,14 @@ pub fn weigh<const N: usize>(px: &[u8], at: [usize; 3], k: Weights, half: bool, 
     #[cfg(target_arch = "aarch64")]
     // SAFETY: groups of 16 pixels that lie inside `px`, whose results lie inside `out`.
     let done = unsafe { neon::weigh::<N>(px, at, k, half, out) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = if (N == 3 || N == 4) && crate::cpu::tier() >= Tier::Avx2 {
+        // SAFETY: the CPU supports AVX2; `px` and `out` bound the loop.
+        unsafe { x86::weigh::<N>(px, at, k, half, out) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     let [r, g, b] = at;
     let w = k.w.map(|w| w as i32);
@@ -892,7 +951,7 @@ mod neon {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{h16_portable, v16_portable, v32_portable, Axis, HFilter8, VTap};
+    use super::{h16_portable, v16_portable, v32_portable, Axis, HFilter8, VTap, Weights};
     use core::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -908,6 +967,59 @@ mod x86 {
     #[target_feature(enable = "avx2")]
     pub unsafe fn v16_avx2(taps: &[VTap<'_>], round: i32, out: &mut [i16]) {
         v16_portable(taps, round, out, 0)
+    }
+
+    /// [`super::weigh`] for as many samples as whole groups of eight pixels give; returns
+    /// their number.
+    ///
+    /// # Safety
+    /// `N` is 3 or 4 and `at` below `N`, `out` is not longer than `weigh` allows; the CPU
+    /// must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn weigh<const N: usize>(px: &[u8], at: [usize; 3], k: Weights, half: bool, out: &mut [i16]) -> usize {
+        // Four pixels per lane; the components as zero extended words: R and G of every
+        // pixel for one multiplication, B (and nothing) for the other.
+        let mut rg = [0x80u8; 32];
+        let mut b0 = [0x80u8; 32];
+        for i in 0..8 {
+            let p = (i % 4) * N;
+            rg[4 * i] = (p + at[0]) as u8;
+            rg[4 * i + 2] = (p + at[1]) as u8;
+            b0[4 * i] = (p + at[2]) as u8;
+        }
+        let rg = _mm256_loadu_si256(rg.as_ptr() as *const __m256i);
+        let b0 = _mm256_loadu_si256(b0.as_ptr() as *const __m256i);
+        let w_rg = _mm256_set1_epi32((k.w[0] as u16 as u32 | (k.w[1] as u16 as u32) << 16) as i32);
+        let w_b = _mm256_set1_epi32(k.w[2] as u16 as i32);
+        let add = _mm256_set1_epi32(if half { 2 * k.add } else { k.add });
+        let sums = |p: *const u8| {
+            let lo = _mm_loadu_si128(p as *const __m128i);
+            let hi = _mm_loadu_si128(p.add(4 * N) as *const __m128i);
+            let v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+            let a = _mm256_madd_epi16(_mm256_shuffle_epi8(v, rg), w_rg);
+            _mm256_add_epi32(a, _mm256_madd_epi16(_mm256_shuffle_epi8(v, b0), w_b))
+        };
+        // every step makes eight samples of `step` pixels
+        let step = if half { 16 } else { 8 };
+        let mut done = 0;
+        let mut p = 0;
+        // (the last load ends 4 N + 16 bytes behind the start of its eight pixels)
+        while done + 8 <= out.len() && (p + step - 8) * N + 4 * N + 16 <= px.len() {
+            let s = px.as_ptr().add(p * N);
+            let v = if half {
+                // sums of neighbours, in the order 0 1 4 5 2 3 6 7
+                let v = _mm256_hadd_epi32(sums(s), sums(s.add(8 * N)));
+                let v = _mm256_permute4x64_epi64::<0b11_01_10_00>(v);
+                _mm256_srai_epi32::<10>(_mm256_add_epi32(v, add))
+            } else {
+                _mm256_srai_epi32::<9>(_mm256_add_epi32(sums(s), add))
+            };
+            let v = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            _mm_storeu_si128(out.as_mut_ptr().add(done) as *mut __m128i, v);
+            done += 8;
+            p += step;
+        }
+        done
     }
 
     #[inline(always)]
@@ -928,8 +1040,26 @@ mod x86 {
     pub unsafe fn h8_avx2(f: &HFilter8, src: &[u8], out: &mut [i16]) {
         let (sp, op) = (src.as_ptr(), out.as_mut_ptr());
         let n = f.quads;
-        let mut c = f.coef.as_ptr();
-        for b in 0..f.out_len() / 4 {
+        let mut from = 0;
+        if let Some(p) = &f.pairs {
+            for ((base, pick), c) in p.blocks.iter().zip(p.coef.chunks_exact(p.n)) {
+                let pick = _mm256_loadu_si256(pick.as_ptr() as *const __m256i);
+                let mut s = sp.add(*base as usize);
+                let mut acc = _mm256_setzero_si256();
+                for c in c {
+                    let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(s as *const __m128i));
+                    let v = _mm256_shuffle_epi8(v, pick);
+                    acc = _mm256_add_epi32(acc, _mm256_madd_epi16(v, _mm256_loadu_si256(c.as_ptr() as *const __m256i)));
+                    s = s.add(2);
+                }
+                let v = _mm256_srai_epi32::<7>(acc);
+                let v = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                _mm_storeu_si128(op.add(4 * from) as *mut __m128i, v);
+                from += 2;
+            }
+        }
+        let mut c = f.coef.as_ptr().add(16 * n * from);
+        for b in from..f.out_len() / 4 {
             let mut acc = _mm256_setzero_si256();
             for q in 0..n {
                 let s = _mm256_cvtepu8_epi16(collect(f, sp, b, q));
@@ -1136,6 +1266,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn weighted_pixels() {
+        fn check<const N: usize>(r: &mut Rng) {
+            let k = Weights { w: [8414, -16519, 3208], add: (16 << 15) + (1 << 8) };
+            for n in [1usize, 2, 7, 8, 9, 16, 17, 31, 32, 33, 100, 129] {
+                let px: Vec<u8> = (0..n * N).map(|_| r.next() as u8).collect();
+                for at in [[0, 1, 2], [2, 1, 0], [N - 1, N - 2, N - 3]] {
+                    let sum = |x: usize| (0..3).map(|c| px[x * N + at[c]] as i32 * k.w[c] as i32).sum::<i32>();
+                    let mut out = vec![0i16; n];
+                    weigh::<N>(&px, at, k, false, &mut out);
+                    let want: Vec<i16> = (0..n).map(|x| ((sum(x) + k.add) >> 9) as i16).collect();
+                    assert_eq!(out, want, "{n} pixels of {N} bytes {at:?}");
+                    let mut out = vec![0i16; n.div_ceil(2)];
+                    weigh::<N>(&px, at, k, true, &mut out);
+                    let pair = |x: usize| sum(2 * x) + sum((2 * x + 1).min(n - 1));
+                    let want: Vec<i16> = (0..n.div_ceil(2)).map(|x| ((pair(x) + 2 * k.add) >> 10) as i16).collect();
+                    assert_eq!(out, want, "{n} pixels of {N} bytes {at:?} halved");
+                }
+            }
+        }
+        let mut r = Rng(3);
+        check::<3>(&mut r);
+        check::<4>(&mut r);
     }
 
     #[test]

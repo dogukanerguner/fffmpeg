@@ -20,7 +20,7 @@ Drop-in compatibility, second round (`scripts/compat.py`):
   line, cut Matroska files, broken Ogg pages, JPEG scans and GIF images.
 - The default bit rates of MP3 and AAC follow the sample rate and channel count as in
   ffmpeg (MP3 mono at 44.1 kHz: 64 kb/s, was 128; AAC mono: 69 kb/s, was 96).
-- @SUM@
+- Corpus: 2,376 of the 2,397 commands of round one and 553 of 570 new ones do what ffmpeg 8.1.2 does.
 - Scaler: the default bicubic and every other `flags=` value, the pixel format conversions and the
   colour range handling of `scale` compute what swscale computes (8-bit; exceptions in the README).
 - Timing: seeks and stream copies land where ffmpeg's do in MP4, Matroska, MPEG-TS and FLV; edit lists

@@ -3,7 +3,7 @@
 //! exactly like ffmpeg without knowing where it sits in a graph.
 use std::cell::RefCell;
 use std::io::Write;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const QUIET: u8 = 0;
@@ -102,11 +102,19 @@ pub fn verbose(name: &str, text: &str) {
     log(VERBOSE, name, text)
 }
 
+static PARTIAL_INPUT: AtomicBool = AtomicBool::new(false);
+
+/// The input is only the beginning of a stream (fffprobe looks at the first bytes of a
+/// pipe): that it ends early is no damage.
+pub fn set_partial_input(on: bool) {
+    PARTIAL_INPUT.store(on, Ordering::Relaxed);
+}
+
 /// Damage in a file that is read or decoded around it: `[mjpeg @ 0x…] text` at `error`
 /// level, which is how scripts find broken files (`ffmpeg -v error -i file -f null -`).
 /// `name` is ffmpeg's name of the demuxer or decoder.
 pub fn damage(name: &str, text: &str) {
-    if enabled(ERROR) {
+    if enabled(ERROR) && !PARTIAL_INPUT.load(Ordering::Relaxed) {
         let ptr = 0x6000_0100_0000u64 + ((std::process::id() as u64 & 0xfff) << 16);
         out(ERROR, &format!("[{name} @ {ptr:#x}] {text}\n"));
     }

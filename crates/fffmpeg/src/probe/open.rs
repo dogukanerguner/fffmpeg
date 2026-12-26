@@ -93,6 +93,7 @@ pub fn open(url: &str, format: Option<&str>, options: &Options, packets: bool) -
         // `-` on a redirected file can seek: it is read like the file itself
         let whole = packets || (url == "-" && stdin_is_file());
         s.fill(if whole { None } else { Some(32 * 1024) }).map_err(|e| Failure::from_error(&Error::Io(e)))?;
+        fffmpeg_core::flog::set_partial_input(!s.done);
         let path = s.path.clone();
         spool = Some(s);
         path
@@ -116,6 +117,7 @@ pub fn open(url: &str, format: Option<&str>, options: &Options, packets: bool) -
         };
         if let (Some(limit), false) = (more, s.done) {
             s.fill(limit).map_err(|e| Failure::from_error(&Error::Io(e)))?;
+            fffmpeg_core::flog::set_partial_input(!s.done);
             opened = open_demuxer(reg, &path, format, options);
         }
     }
