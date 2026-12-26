@@ -50,6 +50,8 @@ struct Track {
     nb_samples: u64,
     /// Samples the movie header itself describes (ffprobe's frame count).
     moov_samples: u64,
+    /// The one sample duration of a constant rate track (0 = varying).
+    constant_delta: u32,
     header_duration: u64,
     bitrate_known: bool,
 }
@@ -482,6 +484,7 @@ impl Mp4Demuxer {
                 total_duration: 0,
                 nb_samples: 1,
                 moov_samples: 1,
+                constant_delta: 0,
                 header_duration: 0,
                 bitrate_known: true,
             });
@@ -631,6 +634,11 @@ impl Mp4Demuxer {
             total_duration,
             nb_samples: nb,
             moov_samples: nb,
+            // ffmpeg's rule: one stts entry, or two when the second covers a single sample.
+            constant_delta: match trak.stts.as_slice() {
+                [(_, d)] | [(_, d), (1, _)] => *d,
+                _ => 0,
+            },
             header_duration,
             bitrate_known: entry.bitrate_known,
         });
@@ -660,7 +668,12 @@ impl Mp4Demuxer {
             if let Some(min_pts) = t.samples.iter().take(32).map(|s| t.pts(s)).min() {
                 st.start_time = Some(if t.is_audio { min_pts.max(0) } else { min_pts });
             }
-            if st.params.is_video() && t.total_duration > 0 && t.nb_samples > 0 {
+            if st.params.is_video() && t.constant_delta > 0 {
+                let r = Rational::new(t.timescale as i64, t.constant_delta as i64).reduced();
+                if r.num > 0 && r.den > 0 {
+                    st.params.frame_rate = r;
+                }
+            } else if st.params.is_video() && t.total_duration > 0 && t.nb_samples > 0 {
                 let r = Rational::new(
                     (t.nb_samples as i64).saturating_mul(t.timescale as i64),
                     t.total_duration.min(i64::MAX as u64) as i64,

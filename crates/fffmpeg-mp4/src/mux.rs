@@ -818,9 +818,9 @@ impl Mp4Muxer {
 
     /// Duration of sample `i` of a track as the tables store it (decode time deltas; the
     /// last one runs to the end of the track).
-    fn sample_duration(t: &MTrack, i: usize) -> u32 {
+    fn sample_duration(t: &MTrack, i: usize, chunked: bool) -> u32 {
         let s = &t.samples;
-        if t.pcm_frame > 0 {
+        if t.pcm_frame > 0 && chunked {
             return s[i].frames;
         }
         if i + 1 < s.len() {
@@ -919,7 +919,7 @@ impl Mp4Muxer {
                     let t = &mut self.tracks[ti];
                     let n = t.samples.len();
                     let start = t.start();
-                    let durations: Vec<u32> = (0..n).map(|i| Self::sample_duration(t, i)).collect();
+                    let durations: Vec<u32> = (0..n).map(|i| Self::sample_duration(t, i, false)).collect();
                     let audio_like = t.params.media_type != MediaType::Video;
                     let sflags = |s: &MSample| if s.key || audio_like { 0x0200_0000u32 } else { 0x0101_0000 };
                     let first = t.samples[0];
@@ -1571,9 +1571,9 @@ impl Mp4Muxer {
             let mut entries = 0u32;
             let mut i = 0;
             while i < n {
-                let d = Self::sample_duration(t, i);
+                let d = Self::sample_duration(t, i, true);
                 let mut j = i + 1;
-                while j < n && Self::sample_duration(t, j) == d {
+                while j < n && Self::sample_duration(t, j, true) == d {
                     j += 1;
                 }
                 w.u32((j - i) as u32);
@@ -1620,7 +1620,7 @@ impl Mp4Muxer {
         let roll: Option<(i16, usize)> = match t.params.codec_id {
             CodecId::Aac => Some((-1, 0)),
             CodecId::Opus => {
-                let d = Self::sample_duration(t, 0).max(1) as i64;
+                let d = Self::sample_duration(t, 0, true).max(1) as i64;
                 let dist = ((3840 + d - 1) / d).clamp(1, 0x7fff);
                 Some((-(dist as i16), dist as usize))
             }

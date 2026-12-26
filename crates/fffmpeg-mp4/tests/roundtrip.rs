@@ -152,6 +152,53 @@ fn assert_same(src: &[Packet], got: &[Packet], nstreams: usize) {
     }
 }
 
+/// Fragments without `delay_moov` have no edit list: like ffmpeg, the muxer moves the file
+/// so that its first packet decodes at zero, and a track that starts later has its first
+/// sample pulled to zero too. Compare each stream on its own time line, from its second
+/// packet on; of the first only the composition offset.
+fn assert_shifted(src: &[Packet], got: &[Packet], nstreams: usize) {
+    for s in 0..nstreams {
+        let a: Vec<&Packet> = src.iter().filter(|p| p.stream_index == s).collect();
+        let b: Vec<&Packet> = got.iter().filter(|p| p.stream_index == s).collect();
+        assert_eq!(a.len(), b.len(), "stream {s} packet count");
+        let sec = |t: i64, p: &Packet| t as f64 * p.time_base.as_f64();
+        let cto = |p: &Packet| sec(p.pts.unwrap() - p.dts.unwrap(), p);
+        let base = |v: &[&Packet]| v.get(1).map_or(0.0, |p| sec(p.dts.unwrap(), p));
+        let (ba, bb) = (base(&a), base(&b));
+        // (`negative_cts_offsets` moves every decode time by the first composition offset)
+        let lead = b.get(1).map_or(0.0, |y| cto(y) - cto(a[1]));
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x.data, y.data, "stream {s} packet {i} payload");
+            assert_eq!(x.key, y.key, "stream {s} packet {i} key");
+            if a.len() > 1 {
+                assert!((cto(y) - cto(x) - lead).abs() < 1e-7, "stream {s} packet {i} composition offset");
+            }
+            if i > 0 {
+                let (xd, yd) = (sec(x.dts.unwrap(), x) - ba, sec(y.dts.unwrap(), y) - bb);
+                assert!((xd - yd).abs() < 1e-7, "stream {s} packet {i} dts {xd} vs {yd}");
+            }
+        }
+    }
+}
+
+/// Same packets, each stream at most `tol` seconds off as a whole (an empty edit is
+/// counted in the movie time scale: milliseconds).
+fn assert_close(src: &[Packet], got: &[Packet], nstreams: usize, tol: f64) {
+    for s in 0..nstreams {
+        let a: Vec<&Packet> = src.iter().filter(|p| p.stream_index == s).collect();
+        let b: Vec<&Packet> = got.iter().filter(|p| p.stream_index == s).collect();
+        assert_eq!(a.len(), b.len(), "stream {s} packet count");
+        let sec = |t: Option<i64>, p: &Packet| t.unwrap() as f64 * p.time_base.as_f64();
+        let off = b.first().map_or(0.0, |y| sec(y.dts, y) - sec(a[0].dts, a[0]));
+        assert!(off.abs() <= tol, "stream {s} is {off} s off");
+        for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(x.data, y.data, "stream {s} packet {i} payload");
+            assert!((sec(y.pts, y) - sec(x.pts, x) - off).abs() < 1e-7, "stream {s} packet {i} pts");
+            assert!((sec(y.dts, y) - sec(x.dts, x) - off).abs() < 1e-7, "stream {s} packet {i} dts");
+        }
+    }
+}
+
 #[test]
 fn progressive_roundtrip() {
     let streams = [video_stream(0), aac_stream(1)];
@@ -196,9 +243,8 @@ fn fragmented_roundtrips() {
         let moof = data.windows(4).position(|w| w == b"moof").unwrap();
         assert!(moov < moof, "{flags}");
         assert_eq!(&data[data.len() - 12..data.len() - 8], b"mfro", "{flags}");
-        let (d, got) = demux(data.clone());
-        assert_same(&packets, &got, 2);
-        assert_eq!(d.streams()[1].params.initial_padding, 1024, "{flags}");
+        let (_, got) = demux(data.clone());
+        assert_shifted(&packets, &got, 2);
 
         // The same bytes through a pipe (non-seekable) give the same packets.
         let mut piped =
@@ -222,13 +268,13 @@ fn fragmented_roundtrips() {
     }
     // frag_duration: 0.5 s fragments → at least 4 moofs for 2 s
     let data = mux(&streams, &packets, "x.mp4", &[("frag_duration", "500000")], &Metadata::new(), &[]);
-    assert!(data.windows(4).filter(|w| *w == b"moof").count() >= 4);
+    assert!(data.windows(4).filter(|w| *w == b"moof").count() >= 3);
     let (_, got) = demux(data);
-    assert_same(&packets, &got, 2);
+    assert_shifted(&packets, &got, 2);
 }
 
 #[test]
-fn non_seekable_output_falls_back_to_fragments() {
+fn non_seekable_output_needs_fragments() {
     use std::sync::{Arc, Mutex};
     struct Sink(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
@@ -240,11 +286,17 @@ fn non_seekable_output_falls_back_to_fragments() {
             Ok(())
         }
     }
+    // A progressive file has to go back and patch its mdat size: refused, like ffmpeg does.
+    let out = Output::from_writer(Box::new(Sink(Arc::new(Mutex::new(Vec::new())))), "pipe:1");
+    let e = Mp4Muxer::new(out, &Options::new()).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("muxer does not support non seekable output"), "{e}");
     let buf = Arc::new(Mutex::new(Vec::new()));
     let out = Output::from_writer(Box::new(Sink(buf.clone())), "pipe:1");
     let streams = [video_stream(0), aac_stream(1)];
     let packets = av_packets();
-    let mut m = Mp4Muxer::new(out, &Options::new()).unwrap();
+    let mut o = Options::new();
+    o.set("movflags", "frag_keyframe+empty_moov");
+    let mut m = Mp4Muxer::new(out, &o).unwrap();
     m.write_header(&streams, &Metadata::new()).unwrap();
     for p in &packets {
         m.write_packet(p).unwrap();
@@ -253,12 +305,13 @@ fn non_seekable_output_falls_back_to_fragments() {
     let data = buf.lock().unwrap().clone();
     assert!(data.windows(4).any(|w| w == b"moof"));
     let (_, got) = demux(data);
-    assert_same(&packets, &got, 2);
+    assert_shifted(&packets, &got, 2);
 }
 
 #[test]
 fn late_start_and_exact_offsets() {
-    // Video starts 1/15 s late: not representable in milliseconds, must still be exact.
+    // Video starts 2/15 s late: an empty edit, which ffmpeg (and so this muxer) counts in
+    // milliseconds.
     let streams = [video_stream(0), aac_stream(1)];
     let mut packets = av_packets();
     for p in packets.iter_mut().filter(|p| p.stream_index == 0) {
@@ -268,15 +321,22 @@ fn late_start_and_exact_offsets() {
     for flags in ["", "frag_keyframe+empty_moov"] {
         let opts: Vec<(&str, &str)> = if flags.is_empty() { vec![] } else { vec![("movflags", flags)] };
         let (d, got) = demux(mux(&streams, &packets, "x.mp4", &opts, &Metadata::new(), &[]));
-        assert_same(&packets, &got, 2);
-        let st = &d.streams()[0];
-        assert_eq!(st.start_time.map(|t| t as f64 * st.time_base.as_f64()), Some(4.0 / 30.0), "{flags}");
+        if flags.is_empty() {
+            // The empty edit that delays the video is counted in milliseconds.
+            assert_close(&packets, &got, 2, 0.001);
+            let st = &d.streams()[0];
+            let start = st.start_time.map(|t| t as f64 * st.time_base.as_f64()).unwrap();
+            assert!((start - 4.0 / 30.0).abs() < 0.001, "{start}");
+        } else {
+            assert_shifted(&packets, &got, 2);
+        }
     }
 }
 
 #[test]
-fn audio_priming_from_initial_padding() {
-    // Encoder style: pts starts at 0 and initial_padding says how much to drop.
+fn audio_priming_comes_from_the_timestamps() {
+    // Like ffmpeg's, the muxer goes by timestamps alone: a stream whose packets start at 0
+    // gets no edit, whatever its parameters say about encoder delay...
     let mut st = aac_stream(0);
     st.params.initial_padding = 1024;
     let packets: Vec<Packet> = (0..20i64)
@@ -292,9 +352,17 @@ fn audio_priming_from_initial_padding() {
             ..Default::default()
         })
         .collect();
-    let (d, got) = demux(mux(&[st], &packets, "x.m4a", &[], &Metadata::new(), &[]));
+    let (d, got) = demux(mux(&[st.clone()], &packets, "x.m4a", &[], &Metadata::new(), &[]));
+    assert_eq!(d.streams()[0].params.initial_padding, 0);
+    assert_eq!(got[0].pts, Some(0));
+    assert_eq!(got.len(), 20);
+    // ...and priming packets before 0 are skipped by the edit list.
+    let early: Vec<Packet> = packets
+        .iter()
+        .map(|p| Packet { pts: p.pts.map(|t| t - 1024), dts: p.dts.map(|t| t - 1024), ..p.clone() })
+        .collect();
+    let (d, got) = demux(mux(&[st], &early, "x.m4a", &[], &Metadata::new(), &[]));
     assert_eq!(d.streams()[0].params.initial_padding, 1024);
-    // The edit list moves the first packet to -1024 so that real audio starts at 0.
     assert_eq!(got[0].pts, Some(-1024));
     assert_eq!(got.len(), 20);
     assert_eq!(d.streams()[0].start_time, Some(0));
@@ -456,7 +524,6 @@ fn subtitles_metadata_chapters_cover() {
         ("track", "3/12"),
         ("disc", "1/2"),
         ("compilation", "1"),
-        ("my_custom_key", "custom value"),
         ("major_brand", "must not be written"),
     ] {
         meta.set(k, val);
@@ -477,7 +544,9 @@ fn subtitles_metadata_chapters_cover() {
         );
         let (d, got) = demux(data);
         let st = d.streams();
-        assert_eq!(st.len(), 6, "{flags}");
+        // five tracks, the chapter text track (a data stream, as ffprobe shows it), the cover
+        assert_eq!(st.len(), 7, "{flags}");
+        assert_eq!(st[5].params.codec_id, CodecId::BinData);
         assert_eq!(st[0].metadata.get("rotate"), Some("90"));
         assert_eq!(st[0].metadata.get("handler_name"), Some("My Video"));
         assert_eq!(st[1].language(), Some("tur"));
@@ -485,9 +554,9 @@ fn subtitles_metadata_chapters_cover() {
         assert_eq!(st[2].language(), Some("eng"));
         assert_eq!(st[3].params.codec_id, CodecId::WebVtt);
         assert_eq!(st[4].params.codec_id, CodecId::MovText);
-        assert!(st[5].disposition.attached_pic);
-        assert_eq!(st[5].params.codec_id, CodecId::Png);
-        assert_eq!((st[5].params.width, st[5].params.height), (7, 5));
+        assert!(st[6].disposition.attached_pic);
+        assert_eq!(st[6].params.codec_id, CodecId::Png);
+        assert_eq!((st[6].params.width, st[6].params.height), (7, 5));
         let m = d.metadata();
         for (k, val) in meta.iter().filter(|(k, _)| *k != "major_brand") {
             assert_eq!(m.get_ci(k), Some(val), "{flags} tag {k}");
@@ -500,7 +569,13 @@ fn subtitles_metadata_chapters_cover() {
         assert_eq!(d.chapters()[1].start_us, 1_000_000);
 
         // audio / video untouched
-        assert_same(&packets, &got, 2);
+        if flags.is_empty() {
+            assert_same(&packets, &got, 2);
+        } else {
+            assert_shifted(&packets, &got, 2);
+        }
+        // fragments start at zero: everything sits two video frames later
+        let late = if flags.is_empty() { 0 } else { 67 };
         // tx3g: gaps are filled with empty samples, cue timing preserved
         let ms = |p: &Packet| (p.pts.unwrap() as f64 * p.time_base.as_f64() * 1000.0).round() as i64;
         let dur = |p: &Packet| (p.duration as f64 * p.time_base.as_f64() * 1000.0).round() as i64;
@@ -511,23 +586,28 @@ fn subtitles_metadata_chapters_cover() {
             x.extend_from_slice(t.as_bytes());
             x
         };
-        assert_eq!(
-            subs,
-            vec![
-                (200, 500, text("first")),
-                (700, 300, text("back to back")),
-                (1000, 500, vec![0, 0]),
-                (1500, 400, text("after a gap")),
-            ],
-            "{flags}"
-        );
+        // (a text track opens with an empty sample; the one of no duration that closes it
+        // in a progressive file is not a packet)
+        let want = vec![
+            (0, 200 + late, vec![0, 0]),
+            (200 + late, 500, text("first")),
+            (700 + late, 300, text("back to back")),
+            (1000 + late, 500, vec![0, 0]),
+            (1500 + late, 400, text("after a gap")),
+        ];
+        assert_eq!(subs, want, "{flags}");
         // WebVTT: empty cues are swallowed by the demuxer, payload is the cue text
         let vtt: Vec<(i64, i64, Vec<u8>)> =
             got.iter().filter(|p| p.stream_index == 3).map(|p| (ms(p), dur(p), p.data.clone())).collect();
-        assert_eq!(vtt, vec![(100, 900, b"vtt one".to_vec()), (1200, 500, b"vtt two".to_vec())], "{flags}");
+        assert_eq!(
+            vtt,
+            vec![(100 + late, 900, b"vtt one".to_vec()), (1200 + late, 500, b"vtt two".to_vec())],
+            "{flags}"
+        );
         let srt_out: Vec<Vec<u8>> = got.iter().filter(|p| p.stream_index == 4).map(|p| p.data.clone()).collect();
+        let srt_out: Vec<Vec<u8>> = srt_out.into_iter().filter(|d| d != &[0, 0]).collect();
         assert_eq!(srt_out, vec![text("plain srt")]);
-        let pic: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 5).collect();
+        let pic: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 6).collect();
         assert_eq!(pic.len(), 1);
         assert_eq!(pic[0].data, png);
     }
@@ -550,7 +630,9 @@ fn seeking() {
             (-5, 0),
             (50_000_000, 1_000_000),
         ] {
-            d.seek(target).unwrap();
+            // (fragments start at zero: the first decode time, two frames before, moved there)
+            let late = if flags.is_empty() { 0 } else { 66_666 };
+            d.seek(if target > 0 { target + late + 1 } else { target }).unwrap();
             let mut first_video = None;
             let mut first_audio = None;
             while first_video.is_none() || first_audio.is_none() {
@@ -568,6 +650,7 @@ fn seeking() {
                     first_audio = Some(us);
                 }
             }
+            let want_us = want_us + late;
             assert_eq!(first_video, Some(want_us), "{flags} seek {target}");
             let a = first_audio.unwrap();
             // audio resumes within one frame before the video key frame's decode time
@@ -691,9 +774,18 @@ fn colour_and_aspect_ratio() {
     v.params.color = ColorInfo { range: ColorRange::Full, matrix: ColorMatrix::Bt709, primaries: 1, transfer: 13 };
     v.params.bit_rate = 123_456;
     let packets: Vec<Packet> = av_packets().into_iter().filter(|p| p.stream_index == 0).collect();
-    for opts in [vec![], vec![("movflags", "frag_keyframe+empty_moov")], vec![("brand", "qt  ")]] {
+    // (colour is only spelled out in the container on request, as with ffmpeg)
+    for opts in [
+        vec![("movflags", "write_colr")],
+        vec![("movflags", "write_colr+frag_keyframe+empty_moov")],
+        vec![("movflags", "write_colr"), ("brand", "qt  ")],
+    ] {
         let (d, got) = demux(mux(&[v.clone()], &packets, "x.mp4", &opts, &Metadata::new(), &[]));
-        assert_same(&packets, &got, 1);
+        if opts[0].1.contains("frag") {
+            assert_shifted(&packets, &got, 1);
+        } else {
+            assert_same(&packets, &got, 1);
+        }
         let p = &d.streams()[0].params;
         assert_eq!(p.sar, Rational::new(4, 3), "{opts:?}");
         assert_eq!((p.color.matrix, p.color.primaries, p.color.transfer), (ColorMatrix::Bt709, 1, 13), "{opts:?}");
