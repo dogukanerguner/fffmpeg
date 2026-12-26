@@ -6,7 +6,7 @@ use crate::common::{check_known, opt_bool, opt_f64_range, opt_i64_range, yuv8_gr
 use fffmpeg_core::flog;
 use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::rational::ts_to_secs;
-use fffmpeg_core::{ColorRange, LinkInfo, Options, PictureType, PixelFormat, Rational, Result, VideoFrame};
+use fffmpeg_core::{ColorRange, LinkInfo, Options, PictureType, PixelFormat, PixelKind, Rational, Result, VideoFrame};
 use rayon::prelude::*;
 
 /// C's `%.6g`.
@@ -37,10 +37,39 @@ pub fn fmt_g(v: f64) -> String {
     }
 }
 
-/// ffmpeg's `av_ts2timestr`: seconds as `%.6g`, or `NOPTS`.
+/// Seconds as ffmpeg 8 prints timestamps (`pts_time:`, `lavfi.black_start`, ...): six
+/// decimals — five more than the leading zeros for values below one — with trailing zeros
+/// removed: `0`, `0.04`, `4.023203`, `0.0333667`, `12345.712279`.
+pub fn time_str(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    let precision = if v != 0.0 {
+        let log = v.abs().log10().floor();
+        if log < 0.0 {
+            ((-log) as usize + 5).min(60)
+        } else {
+            6
+        }
+    } else {
+        6
+    };
+    let s = format!("{v:.precision$}");
+    let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { &s };
+    if s == "-0" {
+        "0".into()
+    } else {
+        s.to_string()
+    }
+}
+
+/// ffmpeg's `av_ts2timestr`: seconds, or `NOPTS`.
 fn ts_time(ts: Option<i64>, tb: Rational) -> String {
     match ts {
-        Some(t) => fmt_g(ts_to_secs(t, tb)),
+        Some(t) => time_str(ts_to_secs(t, tb)),
         None => "NOPTS".into(),
     }
 }
@@ -169,6 +198,8 @@ pub fn showinfo_lines(f: &VideoFrame, n: u64, checksum: bool) -> (String, String
             PictureType::I => 'I',
             PictureType::P => 'P',
             PictureType::B => 'B',
+            // Intra-only decoders and sources do not label their frames; ffmpeg's do (`I`).
+            PictureType::Unknown if f.key => 'I',
             PictureType::Unknown => '?',
         }
     );
@@ -183,10 +214,16 @@ pub fn showinfo_lines(f: &VideoFrame, n: u64, checksum: bool) -> (String, String
             join(info.stdev.iter().map(|s| format!("{s:.1}")).collect()),
         ));
     }
+    // ffmpeg tags every RGB frame full range / GBR and every grey frame full range.
+    let d = f.format.desc();
+    let rgb = matches!(d.kind, PixelKind::PackedRgb | PixelKind::PlanarRgb | PixelKind::Palette);
+    let gray = matches!(d.kind, PixelKind::Gray | PixelKind::Mono);
+    let range = if (rgb || gray) && f.color.range == ColorRange::Unspecified { "pc" } else { f.color.range.name() };
+    let space = if rgb { "gbr" } else { f.color.matrix.name() };
     let color = format!(
         "color_range:{} color_space:{} color_primaries:{} color_trc:{}",
-        f.color.range.name(),
-        f.color.matrix.name(),
+        range,
+        space,
         primaries_name(f.color.primaries),
         transfer_name(f.color.transfer)
     );
@@ -290,7 +327,12 @@ impl BlackDetect {
         let dur_ts = end - self.start;
         if ts_to_secs(dur_ts, self.tb) >= self.min_duration {
             let (s, e) = (ts_to_secs(self.start, self.tb), ts_to_secs(end, self.tb));
-            let line = format!("black_start:{} black_end:{} black_duration:{}", fmt_g(s), fmt_g(e), fmt_g(e - s));
+            let line = format!(
+                "black_start:{} black_end:{} black_duration:{}",
+                time_str(s),
+                time_str(e),
+                time_str(ts_to_secs(dur_ts, self.tb))
+            );
             if !self.quiet {
                 flog::info("blackdetect", &line);
             }
@@ -336,12 +378,12 @@ impl VideoFilter for BlackDetect {
             if !self.started {
                 self.started = true;
                 self.start = pts;
-                meta_set(&mut frame.metadata, "lavfi.black_start", fmt_g(ts_to_secs(pts, self.tb)));
+                meta_set(&mut frame.metadata, "lavfi.black_start", time_str(ts_to_secs(pts, self.tb)));
             }
         } else if self.started {
             self.started = false;
             self.end_interval(pts);
-            meta_set(&mut frame.metadata, "lavfi.black_end", fmt_g(ts_to_secs(pts, self.tb)));
+            meta_set(&mut frame.metadata, "lavfi.black_end", time_str(ts_to_secs(pts, self.tb)));
         }
         self.last_pts = pts;
         out.push(frame);
@@ -596,6 +638,20 @@ mod tests {
         assert_eq!(fmt_g(0.00001234), "1.234e-05");
         assert_eq!(fmt_g(1.0 / 3.0), "0.333333");
         assert_eq!(fmt_g(-2.5), "-2.5");
+        // ffmpeg 8 time strings (observed on showinfo / blackdetect / metadata).
+        for (v, want) in [
+            (0.0, "0"),
+            (0.04, "0.04"),
+            (4.023203, "4.023203"),
+            (1001.0 / 30000.0, "0.0333667"),
+            (0.000003, "0.000003"),
+            (12345.712279, "12345.712279"),
+            (100000000.0, "100000000"),
+            (-1.466633, "-1.466633"),
+            (10.343667, "10.343667"),
+        ] {
+            assert_eq!(time_str(v), want);
+        }
     }
 
     #[test]
@@ -633,11 +689,11 @@ mod tests {
         assert!(
             line.starts_with("n:   3 pts:      0 pts_time:0       duration:      1 duration_time:0.04    fmt:yuv420p ")
         );
-        assert!(line.contains(" s:4x2 i:P iskey:1 type:? checksum:"));
+        assert!(line.contains(" s:4x2 i:P iskey:1 type:I checksum:"));
         assert!(line.ends_with("mean:[10 20 30] stdev:[0.0 0.0 0.0]"));
         assert_eq!(color, "color_range:unknown color_space:unknown color_primaries:unknown color_trc:unknown");
         let (line, _) = showinfo_lines(&f, 0, false);
-        assert!(line.ends_with("type:? "));
+        assert!(line.ends_with("type:I "));
         let mut np = f.clone();
         np.pts = None;
         assert!(showinfo_lines(&np, 0, false).0.contains("pts:  NOPTS pts_time:NOPTS  "));

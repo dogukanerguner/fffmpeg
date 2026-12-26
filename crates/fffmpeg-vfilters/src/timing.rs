@@ -1047,24 +1047,53 @@ pub fn make_thumbnail(o: &Options) -> Result<Box<dyn Filter>> {
     Ok(Box::new(Thumbnail { n: n as usize, batch: Vec::new() }))
 }
 
-/// 256-bin histogram per plane (up to 3 planes; high byte for 16-bit samples).
+/// Histogram of a frame the way ffmpeg's thumbnail builds it: one set of bins per colour
+/// component (R, G, B of packed RGB; every plane of planar formats, alpha included), with
+/// `1 << depth` bins each.
 fn histogram(f: &VideoFrame) -> Vec<u32> {
-    let planes = (f.format.desc().planes as usize).min(3).min(f.planes.len());
-    let wide = f.format.bytes_per_sample() == 2;
-    let step = if wide { 2 } else { 1 };
-    let mut h = vec![0u32; 256 * planes.max(1)];
-    for p in 0..planes {
-        if f.format == PixelFormat::Pal8 && p == 1 {
-            break;
+    let d = f.format.desc();
+    let depth = (d.depth as usize).clamp(8, 16);
+    let nbins = 1usize << depth;
+    if d.kind == fffmpeg_core::PixelKind::PackedRgb && d.depth == 8 {
+        let bpp = f.format.plane_row_bytes(0, 1).max(3);
+        // Byte offsets of R, G, B inside a pixel.
+        let off: [usize; 3] = match f.format {
+            PixelFormat::Bgr24 | PixelFormat::Bgra => [2, 1, 0],
+            PixelFormat::Argb => [1, 2, 3],
+            PixelFormat::Abgr => [3, 2, 1],
+            _ => [0, 1, 2],
+        };
+        let mut h = vec![0u32; 256 * 3];
+        let Some(pl) = f.planes.first() else { return h };
+        let rb = f.width * bpp;
+        for y in 0..f.height {
+            let Some(row) = pl.data.get(y * pl.stride..y * pl.stride + rb) else { break };
+            for px in row.chunks_exact(bpp) {
+                h[px[off[0]] as usize] += 1;
+                h[256 + px[off[1]] as usize] += 1;
+                h[512 + px[off[2]] as usize] += 1;
+            }
         }
+        return h;
+    }
+    let planes = if f.format == PixelFormat::Pal8 { 1 } else { (d.planes as usize).min(f.planes.len()) };
+    let wide = f.format.bytes_per_sample() == 2;
+    let mut h = vec![0u32; nbins * planes.max(1)];
+    for p in 0..planes {
         let rb = f.format.plane_row_bytes(p, f.width);
         let rows = f.format.plane_height(p, f.height);
         let pl = &f.planes[p];
-        let bins = &mut h[p * 256..(p + 1) * 256];
+        let bins = &mut h[p * nbins..(p + 1) * nbins];
         for y in 0..rows {
             let Some(row) = pl.data.get(y * pl.stride..y * pl.stride + rb) else { break };
-            for &b in row.iter().skip(step - 1).step_by(step) {
-                bins[b as usize] += 1;
+            if wide {
+                for c in row.chunks_exact(2) {
+                    bins[(u16::from_le_bytes([c[0], c[1]]) as usize) & (nbins - 1)] += 1;
+                }
+            } else {
+                for &b in row {
+                    bins[b as usize] += 1;
+                }
             }
         }
     }
@@ -1092,8 +1121,14 @@ impl Thumbnail {
                 best = (i, err);
             }
         }
+        let set = self.batch.len();
         let (f, _) = self.batch.swap_remove(best.0);
         self.batch.clear();
+        let t = f.pts.map_or(f64::NAN, |p| p as f64 * f.time_base.as_f64());
+        fffmpeg_core::flog::info(
+            "thumbnail",
+            &format!("frame id #{} (pts_time={t:.6}) selected from a set of {set} images", best.0),
+        );
         out.push((0, Frame::Video(f)));
     }
 }
@@ -1103,11 +1138,9 @@ impl Filter for Thumbnail {
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let inp = first_input(inputs, "thumbnail")?;
         self.batch.clear();
-        let mut out = inp.clone();
-        if inp.frame_rate.num > 0 {
-            out.frame_rate = Rational::new(inp.frame_rate.num, inp.frame_rate.den * self.n as i64).reduced();
-        }
-        Ok(vec![out])
+        // Like ffmpeg, the output link keeps the input frame rate (the selected frames
+        // keep their timestamps).
+        Ok(vec![inp.clone()])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let f = frame.into_video()?;

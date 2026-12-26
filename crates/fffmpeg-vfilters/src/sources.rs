@@ -1094,9 +1094,10 @@ mod tests {
         assert_eq!(digits(&frames[0]), digits(&frames[24]));
         assert_ne!(digits(&frames[24]), digits(&frames[25]));
         // Decimals make it change every frame and add digits to the left.
-        let (_, frames) = pull_all("testsrc", "decimals=2:d=1", 3);
+        let (_, frames) = pull_all("testsrc", "decimals=2:d=1", 4);
         assert_ne!(digits(&frames[0]), digits(&frames[1]));
-        assert_eq!(px(&frames[1], 228, 94), [255, 255, 255]);
+        assert_eq!(px(&frames[3], 248, 100), [255, 255, 255]); // the "1" of 0.12 s
+        assert_eq!(px(&frames[2], 248, 100), [255, 0, 0]);
         // Too narrow for digits, odd sizes: no panic.
         let (_, frames) = pull_all("testsrc", "s=17x13:d=1", 3);
         assert_eq!(frames[0].planes[0].data.len(), 17 * 13 * 3);

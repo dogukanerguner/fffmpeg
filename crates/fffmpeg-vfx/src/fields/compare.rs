@@ -106,8 +106,9 @@ impl Compare {
         }
     }
 
-    /// C's `%f` as ffmpeg prints the per-frame metadata values.
+    /// The per-frame metadata values: ffmpeg formats them with `%f` from a `float`.
     fn meta_num(v: f64) -> String {
+        let v = v as f32 as f64;
         if v.is_infinite() {
             return if v > 0.0 { "inf".into() } else { "-inf".into() };
         }
