@@ -319,43 +319,56 @@ pub(crate) static ABS_BASE: [usize; 6] = [227, 237, 247, 257, 266, 426];
 /// Significance map and levels of one block (levels in scan order; at least one is non-zero).
 /// Categories: 0 Intra16x16 DC, 1 Intra16x16 AC, 2 luma 4x4, 3 chroma DC, 4 chroma AC, 5 luma 8x8.
 pub fn cabac_block<S: BinSink>(s: &mut S, cat: usize, levels: &[i16]) {
+    if levels.len() <= 16 {
+        cabac_block_n::<S, 16>(s, cat, levels)
+    } else {
+        cabac_block_n::<S, 64>(s, cat, levels)
+    }
+}
+
+/// [`cabac_block`] for blocks of at most `N` levels.
+#[inline(always)]
+fn cabac_block_n<S: BinSink, const N: usize>(s: &mut S, cat: usize, levels: &[i16]) {
     let max = levels.len();
     let mut last = max - 1;
     while levels[last] == 0 {
         last -= 1;
     }
     let (sig, lastb) = (SIG_BASE[cat], LAST_BASE[cat]);
-    let mut nzl = [0i32; 64];
+    // The non-zero levels, in scan order.
+    let mut nzl = [0i16; N];
     let mut n = 0;
-    for i in 0..max {
-        let nz = levels[i] != 0;
-        if i == max - 1 {
-            // The last position is implied.
-            nzl[n] = levels[i] as i32;
-            n += 1;
-            break;
-        }
+    for (i, &l) in levels[..last].iter().enumerate() {
         let (cs, cl) = if cat == 5 {
             (sig + SIG_CTX_8X8[i] as usize, lastb + LAST_CTX_8X8[i] as usize)
         } else {
             (sig + i, lastb + i)
         };
+        let nz = l != 0;
         s.bin(cs, nz as u32);
         if nz {
-            nzl[n] = levels[i] as i32;
+            nzl[n] = l;
             n += 1;
-            s.bin(cl, (i == last) as u32);
-            if i == last {
-                break;
-            }
+            s.bin(cl, 0);
         }
+    }
+    nzl[n] = levels[last];
+    n += 1;
+    // The last position of the block is implied.
+    if last != max - 1 {
+        let (cs, cl) = if cat == 5 {
+            (sig + SIG_CTX_8X8[last] as usize, lastb + LAST_CTX_8X8[last] as usize)
+        } else {
+            (sig + last, lastb + last)
+        };
+        s.bin(cs, 1);
+        s.bin(cl, 1);
     }
     let abs = ABS_BASE[cat];
     let gt1_max = if cat == 3 { 3 } else { 4 };
     let (mut eq1, mut gt1) = (0usize, 0usize);
-    for k in (0..n).rev() {
-        let l = nzl[k];
-        let a = l.unsigned_abs();
+    for &l in nzl[..n].iter().rev() {
+        let a = l.unsigned_abs() as u32;
         let c1 = abs + if gt1 != 0 { 0 } else { (1 + eq1).min(4) };
         if a == 1 {
             s.bin(c1, 0);

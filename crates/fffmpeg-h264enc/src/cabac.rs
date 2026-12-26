@@ -105,24 +105,37 @@ pub trait BinSink {
 }
 
 /// The arithmetic encoder.
+///
+/// `low` collects the code value in 64 bits: its lowest `64 - bits_left` bits are in
+/// use (plus a carry above them), and whenever more than 44 are, the top 32 leave as
+/// one word. A word of all ones is only counted (a later carry would turn it into
+/// zeros); any other word is held back until the next one shows whether a carry
+/// still comes its way.
 pub struct CabacEncoder {
-    low: u32,
+    low: u64,
     range: u32,
     bits_left: i32,
-    buffered_byte: u32,
-    num_buffered: u32,
+    /// The word that is held back.
+    held: u32,
+    /// The held word plus the all-ones words after it (0: nothing is held yet).
+    num_held: u32,
     pub out: Vec<u8>,
     pub states: States,
 }
+
+/// `bits_left` of an empty coder: nine bits of `low` are in use.
+const BITS_START: i32 = 55;
+/// A word is written when `bits_left` falls below this: 45 bits or more are in use.
+const BITS_WRITE: i32 = 20;
 
 impl CabacEncoder {
     pub fn new() -> CabacEncoder {
         CabacEncoder {
             low: 0,
             range: 510,
-            bits_left: 23,
-            buffered_byte: 0xff,
-            num_buffered: 0,
+            bits_left: BITS_START,
+            held: 0xffff_ffff,
+            num_held: 0,
             out: Vec::new(),
             states: [0; NUM_CTX],
         }
@@ -132,64 +145,68 @@ impl CabacEncoder {
     pub fn start(&mut self, out: Vec<u8>, variant: usize, slice_qp: i32) {
         self.low = 0;
         self.range = 510;
-        self.bits_left = 23;
-        self.buffered_byte = 0xff;
-        self.num_buffered = 0;
+        self.bits_left = BITS_START;
+        self.held = 0xffff_ffff;
+        self.num_held = 0;
         self.out = out;
         init_states(&mut self.states, variant, slice_qp);
     }
 
     #[inline(always)]
     fn test_write(&mut self) {
-        if self.bits_left < 12 {
+        if self.bits_left < BITS_WRITE {
             self.write_out();
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn write_out(&mut self) {
-        let lead = self.low >> (24 - self.bits_left);
-        self.bits_left += 8;
-        self.low &= 0xffff_ffffu32 >> self.bits_left;
-        if lead == 0xff {
-            self.num_buffered += 1;
-        } else if self.num_buffered > 0 {
-            let carry = lead >> 8;
-            self.out.push((self.buffered_byte + carry) as u8);
-            self.buffered_byte = lead & 0xff;
-            let fill = ((0xff + carry) & 0xff) as u8;
-            while self.num_buffered > 1 {
-                self.out.push(fill);
-                self.num_buffered -= 1;
+        // The top 32 bits in use, and the carry above them.
+        let lead = self.low >> (32 - self.bits_left);
+        self.bits_left += 32;
+        self.low &= u64::MAX >> self.bits_left;
+        if lead == 0xffff_ffff {
+            self.num_held += 1;
+        } else if self.num_held > 0 {
+            let carry = (lead >> 32) as u32;
+            self.out.extend_from_slice(&self.held.wrapping_add(carry).to_be_bytes());
+            self.held = lead as u32;
+            let fill = 0xffff_ffffu32.wrapping_add(carry).to_be_bytes();
+            while self.num_held > 1 {
+                self.out.extend_from_slice(&fill);
+                self.num_held -= 1;
             }
         } else {
-            self.num_buffered = 1;
-            self.buffered_byte = lead;
+            self.num_held = 1;
+            self.held = lead as u32;
         }
     }
 
     /// Finish the slice after the terminating bin: flush the coder and append the
     /// RBSP stop bit. Returns the byte buffer.
     pub fn finish(&mut self) -> Vec<u8> {
-        if (self.low >> (32 - self.bits_left)) != 0 {
-            self.out.push((self.buffered_byte + 1) as u8);
-            while self.num_buffered > 1 {
-                self.out.push(0);
-                self.num_buffered -= 1;
+        let used = 64 - self.bits_left;
+        if (self.low >> used) != 0 {
+            // A last carry (there is always a held word for it to go to).
+            self.out.extend_from_slice(&self.held.wrapping_add(1).to_be_bytes());
+            while self.num_held > 1 {
+                self.out.extend_from_slice(&[0; 4]);
+                self.num_held -= 1;
             }
-            self.low -= 1 << (32 - self.bits_left);
+            self.low -= 1 << used;
         } else {
-            if self.num_buffered > 0 {
-                self.out.push(self.buffered_byte as u8);
+            if self.num_held > 0 {
+                self.out.extend_from_slice(&self.held.to_be_bytes());
             }
-            while self.num_buffered > 1 {
-                self.out.push(0xff);
-                self.num_buffered -= 1;
+            while self.num_held > 1 {
+                self.out.extend_from_slice(&[0xff; 4]);
+                self.num_held -= 1;
             }
         }
-        // The remaining bits of `low`, then the stop bit, then zero padding.
-        let n = (24 - self.bits_left) as u32;
-        let mut v = ((self.low >> 8) & ((1 << n) - 1)) as u64;
+        // The remaining bits of `low` above its lowest eight, then the stop bit, then
+        // zero padding.
+        let n = (used - 8) as u32;
+        let mut v = (self.low >> 8) & ((1u64 << n) - 1);
         v = (v << 1) | 1;
         let mut n = n + 1;
         while !n.is_multiple_of(8) {
@@ -205,7 +222,7 @@ impl CabacEncoder {
 
     /// Bytes produced so far (approximate: excludes what is still inside the coder).
     pub fn len(&self) -> usize {
-        self.out.len() + self.num_buffered as usize
+        self.out.len() + 4 * self.num_held as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -233,7 +250,7 @@ impl BinSink for CabacEncoder {
         let range = (lps & mask) | (mps_range & !mask);
         // The range has nine bits: this many leading ones are missing.
         let nb = range.leading_zeros() - 23;
-        self.low = (self.low + (mps_range & mask)) << nb;
+        self.low = (self.low + (mps_range & mask) as u64) << nb;
         self.range = range << nb;
         self.bits_left -= nb as i32;
         self.test_write();
@@ -241,10 +258,7 @@ impl BinSink for CabacEncoder {
 
     #[inline(always)]
     fn bypass(&mut self, bin: u32) {
-        self.low <<= 1;
-        if bin != 0 {
-            self.low += self.range;
-        }
+        self.low = (self.low << 1) + (self.range & 0u32.wrapping_sub(bin & 1)) as u64;
         self.bits_left -= 1;
         self.test_write();
     }
@@ -253,7 +267,7 @@ impl BinSink for CabacEncoder {
     fn terminate(&mut self, bin: u32) {
         self.range -= 2;
         if bin != 0 {
-            self.low += self.range;
+            self.low += self.range as u64;
             self.low <<= 7;
             self.range = 2 << 7;
             self.bits_left -= 7;

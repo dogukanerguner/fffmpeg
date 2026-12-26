@@ -45,6 +45,9 @@ struct Verifier {
 
 type LastLook = (Arc<LowRes>, Option<Arc<Est>>);
 
+/// What the look-ahead stage hands back: the picture and its look-ahead data.
+type Looked = (Picture, Arc<LowRes>, Option<Arc<Est>>);
+
 /// What the entropy coder hands back: the slice data and the CABAC context states
 /// at its end.
 type Coded = (Vec<u8>, Box<crate::cabac::States>);
@@ -151,7 +154,7 @@ pub struct H264Encoder {
     last: Arc<std::sync::Mutex<Option<LastLook>>>,
     /// Look-ahead beside the encoding (with three threads or more, unless the delay
     /// of a few pictures is unwanted), and the pictures that are in it.
-    look_stage: Option<par::Stage<(Picture, Arc<LowRes>, Option<Arc<Est>>)>>,
+    look_stage: Option<par::Stage<Looked>>,
     arriving: VecDeque<InFrame>,
     /// Low resolution version and display index of the last coded I or P picture.
     anchor_low: Option<Arc<LowRes>>,

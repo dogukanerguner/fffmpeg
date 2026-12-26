@@ -2,7 +2,7 @@
 //! for P and B pictures, and residual coding with coefficient decimation.
 use crate::bits::ue_len;
 use crate::cabac::CabacCost;
-use crate::frame::{mc_luma, Recon};
+use crate::frame::{mc_luma, ref_ptr, Recon};
 use crate::mbenc::*;
 use crate::me::{mv_limits, MeBlock};
 use crate::pixel;
@@ -160,10 +160,12 @@ impl<'a> MbEnc<'a> {
             match r1 {
                 None => mc_luma(r, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, dst, self.rs),
                 Some((rb, mvb)) => {
+                    // Straight from the planes where the positions are full or half
+                    // sample ones.
                     let t = self.tmp.0.as_mut_ptr();
-                    mc_luma(r, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, t, 16);
-                    mc_luma(rb, px * 4 + mvb[0] as i32, py * 4 + mvb[1] as i32, w, h, t.add(256), 16);
-                    pixel::avg2(dst, self.rs, t, 16, t.add(256), 16, w, h);
+                    let (a, sa) = ref_ptr(r, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, t);
+                    let (b, sb) = ref_ptr(rb, px * 4 + mvb[0] as i32, py * 4 + mvb[1] as i32, w, h, t.add(256));
+                    pixel::avg2(dst, self.rs, a, sa, b, sb, w, h);
                 }
             }
             // Chroma: eighth-sample bilinear interpolation.
