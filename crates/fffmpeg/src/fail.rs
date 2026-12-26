@@ -21,6 +21,10 @@ pub fn ctx(name: &str) -> String {
 }
 
 fn io_parts(e: &std::io::Error) -> (String, u8) {
+    if e.raw_os_error() == Some(1) {
+        // EPERM shares its kind with EACCES
+        return (String::from("Operation not permitted"), 255);
+    }
     let known = match e.kind() {
         ErrorKind::NotFound => Some(("No such file or directory", 2)),
         ErrorKind::PermissionDenied => Some(("Permission denied", 13)),

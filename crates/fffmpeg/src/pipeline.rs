@@ -1764,12 +1764,25 @@ fn run_decoder(
 // Filter graph thread
 // ---------------------------------------------------------------------------------------------
 
+/// The sample aspect ratio a stream enters a graph with. Raw pictures (`-f rawvideo`, a
+/// pipe from a script) have none, and as in ffmpeg it stays unknown: `scale` then does not
+/// invent one to keep a display shape nobody stated. Coded streams without one are square.
+fn graph_sar(sar: Rational, stream: &Stream) -> Rational {
+    if sar.is_valid() {
+        sar
+    } else if stream.params.codec_id == CodecId::RawVideo {
+        Rational::new(0, 1)
+    } else {
+        Rational::new(1, 1)
+    }
+}
+
 fn link_info_from_frame(f: &Frame, stream: &Stream) -> LinkInfo {
     match f {
         Frame::Video(v) => {
             let rate = if stream.params.frame_rate.is_valid() { stream.params.frame_rate } else { Rational::ZERO };
             let mut li = LinkInfo::video(v.width, v.height, v.format, rate, v.time_base);
-            li.sar = if v.sar.is_valid() { v.sar } else { Rational::new(1, 1) };
+            li.sar = graph_sar(v.sar, stream);
             li.color = v.color;
             li
         }
@@ -1786,7 +1799,7 @@ fn link_info_from_params(stream: &Stream) -> Option<LinkInfo> {
     match p.media_type {
         MediaType::Video if p.width > 0 && p.height > 0 && p.pix_fmt.is_some() => {
             let mut li = LinkInfo::video(p.width, p.height, p.pix_fmt.unwrap(), p.frame_rate, stream.time_base);
-            li.sar = if p.sar.is_valid() { p.sar } else { Rational::new(1, 1) };
+            li.sar = graph_sar(p.sar, stream);
             li.color = p.color;
             Some(li)
         }
@@ -3668,12 +3681,10 @@ fn run_plan(
                     let enc = st.encoder.expect("graph outputs are always encoded");
                     let src = graph_src[graph].map(|(f, s)| &inputs[f].streams[s]);
                     let (mut md, disp) = stream_meta(o, st, src);
-                    if let Some((f, s)) = graph_src[graph] {
-                        if autorotate_filters(&inputs[f], s).is_some() {
-                            // the picture has been turned upright
-                            md.remove("rotate");
-                        }
-                    }
+                    // An encoded stream carries no rotation: either the picture has been turned
+                    // upright, or (`-noautorotate`) ffmpeg 8 encodes it as it is stored and
+                    // leaves the display matrix behind.
+                    md.remove("rotate");
                     let mut options = o.fo.private_options(OUTPUT_KNOWN, Some(st.ident));
                     if st.media == MediaType::Video && options.get("pass").is_some() && options.get("stats").is_none() {
                         // ffmpeg's name for the statistics of a two-pass encode
