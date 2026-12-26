@@ -142,6 +142,11 @@ struct Node {
     frames_in: u64,
     /// The inputs have ended but the filter goes on producing (see `Filter::has_tail`).
     tail: bool,
+    /// An inserted converter that keeps the sample format of its input: told on the
+    /// first frame.
+    adopt_fmt: bool,
+    /// The filter goes by ffmpeg's audio frames (`Filter::wants_source_frames`).
+    split_blocks: bool,
 }
 
 /// Filters that support timeline editing (`enable=`) in ffmpeg.
@@ -511,6 +516,41 @@ fn default_layout_name(channels: u16) -> String {
     }
 }
 
+/// The frames ffmpeg would have seen where we carry several merged into one.
+fn split_blocks(a: &fffmpeg_core::AudioFrame) -> Vec<fffmpeg_core::AudioFrame> {
+    let mut parts = Vec::with_capacity(a.blocks.len());
+    let total = a.samples();
+    let mut at = 0usize;
+    let rate_tb = fffmpeg_core::Rational::new(1, a.sample_rate.max(1) as i64);
+    for (i, &len) in a.blocks.iter().enumerate() {
+        let mut len = (len as usize).min(total - at);
+        if i + 1 == a.blocks.len() {
+            len = total - at;
+        }
+        if len == 0 {
+            continue;
+        }
+        let mut part = a.clone();
+        part.data = a.data.slice(at, len);
+        part.blocks = Vec::new();
+        part.pts = a.pts.map(|p| p + fffmpeg_core::rescale(at as i64, rate_tb, a.time_base));
+        parts.push(part);
+        at += len;
+    }
+    parts
+}
+
+/// Until when a frame from a source lasts: the end of an audio frame (less a hair, so
+/// that frames that end together compare equal), the timestamp of a video frame.
+fn frame_end_secs(f: &Frame) -> Option<f64> {
+    match f {
+        Frame::Audio(a) => {
+            a.pts.map(|p| p as f64 * a.time_base.as_f64() + a.samples() as f64 / a.sample_rate.max(1) as f64 - 1e-7)
+        }
+        Frame::Video(_) => frame_secs(f),
+    }
+}
+
 fn frame_secs(f: &Frame) -> Option<f64> {
     f.pts().map(|p| p as f64 * f.time_base().as_f64())
 }
@@ -600,7 +640,10 @@ impl Graph {
                     enable,
                     frames_in: 0,
                     tail: false,
+                    adopt_fmt: false,
+                    split_blocks: false,
                 });
+                g.nodes[idx].split_blocks = g.nodes[idx].filter.wants_source_frames();
                 for (pad, l) in pf.in_labels.iter().enumerate() {
                     open_ins.push((l.clone(), idx, pad));
                 }
@@ -720,7 +763,9 @@ impl Graph {
     /// still has frames to give: keep calling [`Graph::pull_sources`] until every
     /// output is closed.
     pub fn has_tails(&self) -> bool {
-        self.nodes.iter().any(|n| n.tail && !n.finished)
+        self.nodes.iter().enumerate().any(|(i, n)| {
+            !n.finished && (n.tail || (n.in_media.is_empty() && n.filter.is_finite_source())) && !self.node_done(i, 0)
+        })
     }
 
     /// Adapt `info` to what `target` accepts and record it.
@@ -844,6 +889,14 @@ impl Graph {
             if layout_differs {
                 args.push_str(&format!(":ochl={}", default_layout_name(want.channels)));
             }
+            // a filter that works in floating point gets it straight from the converter
+            // (to a planar integer format swresample goes through floating point, which
+            // is what the converter does when it is told nothing)
+            let pref = self.nodes[i].filter.audio_format_pref();
+            let keep_fmt = pref == fffmpeg_core::AudioFormatPref::Input;
+            if pref == fffmpeg_core::AudioFormatPref::Float {
+                args.push_str(":osf=flt");
+            }
             let have = have.clone();
             let desc = self.aresample.clone().expect("checked above");
             let opts = fffmpeg_core::registry::parse_filter_args(&args, desc.positional);
@@ -889,6 +942,8 @@ impl Graph {
                 enable: None,
                 frames_in: 0,
                 tail: false,
+                adopt_fmt: keep_fmt,
+                split_blocks: false,
             });
             self.auto_inserted += 1;
             self.nodes[i].in_info[pad] = None;
@@ -981,9 +1036,27 @@ impl Graph {
                         if self.nodes[n].finished {
                             continue;
                         }
+                        // timeline editing goes by ffmpeg's frames: take a merged one apart
+                        if self.nodes[n].enable.is_some() || self.nodes[n].split_blocks {
+                            if let Frame::Audio(a) = &frame {
+                                if a.blocks.len() > 1 {
+                                    let parts = split_blocks(a);
+                                    for part in parts.into_iter().rev() {
+                                        self.queue.push_front(Item::Frame(t, Frame::Audio(part)));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         let f = self.adapt(t, frame)?;
                         let mut out = std::mem::take(&mut self.scratch);
                         let node = &mut self.nodes[n];
+                        if node.adopt_fmt {
+                            node.adopt_fmt = false;
+                            if let Frame::Audio(a) = &f {
+                                node.filter.set_output_sample_format(a.format());
+                            }
+                        }
                         if let Some(e) = &node.enable {
                             let (w, h) = match &f {
                                 Frame::Video(v) => (v.width as f64, v.height as f64),
@@ -1078,8 +1151,9 @@ impl Graph {
         }
         let t = self.inputs[i].target;
         // filters that outlived their own inputs keep up with the inputs still running
-        if self.tails > 0 {
-            if let Some(secs) = frame_secs(&frame) {
+        // ... and sources cover the whole of an audio frame, not only its start
+        if self.tails > 0 || (matches!(frame, Frame::Audio(_)) && self.has_sources()) {
+            if let Some(secs) = frame_end_secs(&frame) {
                 self.pull_sources_until(secs)?;
             }
         }
@@ -1123,7 +1197,7 @@ impl Graph {
             let node = &mut self.nodes[n];
             match in_ctx(&node.log_ctx, || node.filter.pull(&mut out)) {
                 Ok(()) => {
-                    if let Some(ts) = out.iter().filter_map(|(_, f)| frame_secs(f)).reduce(f64::max) {
+                    if let Some(ts) = out.iter().filter_map(|(_, f)| frame_end_secs(f)).reduce(f64::max) {
                         self.nodes[n].source_time = ts;
                     }
                     self.emit(n, &mut out);
@@ -1390,6 +1464,249 @@ mod tests {
         assert!(!g.input_done(0));
         g.outputs[0].closed = true;
         assert!(g.input_done(0));
+    }
+
+    /// Passes frames on, darkened: to see whether the filter ran.
+    struct Mark;
+    impl Filter for Mark {
+        fn inputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Video]
+        }
+        fn outputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Video]
+        }
+        fn configure(&mut self, i: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+            Ok(i.to_vec())
+        }
+        fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+            let Frame::Video(mut v) = frame else { return Err(Error::invalid("video")) };
+            v.planes[0].data.fill(9);
+            out.push((0, Frame::Video(v)));
+            Ok(())
+        }
+    }
+    /// Repeats its last frame for ever once the input is over.
+    struct Hold {
+        last: Option<Frame>,
+        ended: bool,
+    }
+    impl Filter for Hold {
+        fn inputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Video]
+        }
+        fn outputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Video]
+        }
+        fn configure(&mut self, i: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+            Ok(i.to_vec())
+        }
+        fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+            self.last = Some(frame.clone());
+            out.push((0, frame));
+            Ok(())
+        }
+        fn input_eof(&mut self, _pad: usize, _out: &mut FilterOutput) -> Result<()> {
+            self.ended = true;
+            Ok(())
+        }
+        fn has_tail(&self) -> bool {
+            self.ended && self.last.is_some()
+        }
+        fn pull(&mut self, out: &mut FilterOutput) -> Result<()> {
+            let mut f = self.last.clone().ok_or(Error::Eof)?;
+            f.set_pts(f.pts().map(|p| p + 1));
+            self.last = Some(f.clone());
+            out.push((0, f));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn timeline_enable() {
+        let mut reg = test_registry();
+        // only filters with timeline support in ffmpeg take `enable`
+        reg.add_filter(FilterDesc {
+            name: "negate",
+            description: "",
+            positional: &[],
+            make: |_| Ok(Box::new(Mark)),
+            signature: "",
+        });
+        reg.add_filter(FilterDesc {
+            name: "scale",
+            description: "",
+            positional: &[],
+            make: |_| Ok(Box::new(Mark)),
+            signature: "",
+        });
+        assert!(matches!(Graph::parse("scale=enable='gt(t,1)'", &reg), Err(Error::Unsupported(_))));
+        assert!(Graph::parse("negate=enable='gt(t,'", &reg).is_err());
+        let mut g = Graph::parse("negate=enable='between(t,0.15,0.35)+eq(n,6)'", &reg).unwrap();
+        g.configure(&[info()]).unwrap();
+        for i in 0..8 {
+            g.push(0, frame(i)).unwrap();
+        }
+        let ran: Vec<bool> = g
+            .take_outputs()
+            .into_iter()
+            .map(|(_, f)| matches!(&f, Frame::Video(v) if v.planes[0].data[0] == 9))
+            .collect();
+        assert_eq!(ran, [false, false, true, true, false, false, true, false]);
+    }
+
+    #[test]
+    fn endless_tail_runs_until_the_output_closes() {
+        let mut reg = test_registry();
+        reg.add_filter(FilterDesc {
+            name: "hold",
+            description: "",
+            positional: &[],
+            make: |_| Ok(Box::new(Hold { last: None, ended: false })),
+            signature: "",
+        });
+        let mut g = Graph::parse("hold", &reg).unwrap();
+        g.configure(&[info()]).unwrap();
+        g.push(0, frame(0)).unwrap();
+        assert!(!g.has_tails());
+        g.input_eof(0).unwrap();
+        assert!(g.has_tails() && !g.outputs[0].eof);
+        assert_eq!(g.take_outputs().len(), 1);
+        for _ in 0..5 {
+            assert!(g.pull_sources(None).unwrap());
+        }
+        let out = g.take_outputs();
+        assert_eq!(out.len(), 5);
+        assert_eq!(out[4].1.pts(), Some(5));
+        // the consumer has enough
+        g.outputs[0].closed = true;
+        assert!(!g.has_tails());
+        assert!(!g.pull_sources(None).unwrap());
+        assert!(g.all_outputs_done());
+    }
+
+    /// Audio with a fixed format, and a mixer that insists on equal inputs.
+    struct Tone(u32, u16);
+    impl Filter for Tone {
+        fn inputs(&self) -> Vec<MediaType> {
+            vec![]
+        }
+        fn outputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Audio]
+        }
+        fn configure(&mut self, _i: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+            Ok(vec![LinkInfo::audio(self.0, self.1)])
+        }
+        fn push(&mut self, _pad: usize, _frame: Frame, _out: &mut FilterOutput) -> Result<()> {
+            Err(Error::invalid("source"))
+        }
+    }
+    struct Rate(u32, u16);
+    impl Filter for Rate {
+        fn inputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Audio]
+        }
+        fn outputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Audio]
+        }
+        fn configure(&mut self, _i: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+            Ok(vec![LinkInfo::audio(self.0, self.1)])
+        }
+        fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+            out.push((0, frame));
+            Ok(())
+        }
+    }
+    struct Mix2(bool);
+    impl Filter for Mix2 {
+        fn inputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Audio, MediaType::Audio]
+        }
+        fn outputs(&self) -> Vec<MediaType> {
+            vec![MediaType::Audio]
+        }
+        fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
+            (pad != 0).then_some((0, self.0))
+        }
+        fn configure(&mut self, i: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+            if i[0].sample_rate != i[1].sample_rate || (self.0 && i[0].channels != i[1].channels) {
+                return Err(Error::arg("inputs differ"));
+            }
+            Ok(vec![LinkInfo::audio(i[0].sample_rate, i[0].channels + if self.0 { 0 } else { i[1].channels })])
+        }
+        fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+            out.push((0, frame));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mismatched_audio_inputs_get_a_converter() {
+        let mut reg = test_registry();
+        reg.add_filter(FilterDesc {
+            name: "a44",
+            description: "",
+            positional: &[],
+            make: |_| Ok(Box::new(Tone(44100, 2))),
+            signature: "",
+        });
+        reg.add_filter(FilterDesc {
+            name: "a16",
+            description: "",
+            positional: &[],
+            make: |_| Ok(Box::new(Tone(16000, 1))),
+            signature: "",
+        });
+        reg.add_filter(FilterDesc {
+            name: "mix",
+            description: "",
+            positional: &[],
+            make: |_| Ok(Box::new(Mix2(true))),
+            signature: "",
+        });
+        reg.add_filter(FilterDesc {
+            name: "merge",
+            description: "",
+            positional: &[],
+            make: |_| Ok(Box::new(Mix2(false))),
+            signature: "",
+        });
+        // without an `aresample` in the registry the filter's own check decides
+        let mut g = Graph::parse("a44[a];a16[b];[a][b]mix", &reg).unwrap();
+        assert!(g.configure(&[]).is_err());
+        // a stand-in converter: `aresample=<rate>[:ochl=<layout>][:osf=flt]`
+        reg.add_filter(FilterDesc {
+            name: "aresample",
+            description: "",
+            positional: &["sample_rate"],
+            make: |o| {
+                let ch = match o.get("ochl") {
+                    Some("stereo") => 2,
+                    Some("mono") => 1,
+                    Some(_) => 6,
+                    None => 0,
+                };
+                Ok(Box::new(Rate(o.get_or("sample_rate", 0), ch)))
+            },
+            signature: "",
+        });
+        // the first input decides: rate and layout for a mixer ...
+        let mut g = Graph::parse("a44[a];a16[b];[a][b]mix", &reg).unwrap();
+        g.configure(&[]).unwrap();
+        let o = g.outputs[0].info.clone().unwrap();
+        assert_eq!((o.sample_rate, o.channels), (44100, 2));
+        assert_eq!(g.nodes.len(), 4);
+        let mut g = Graph::parse("a16[a];a44[b];[a][b]mix", &reg).unwrap();
+        g.configure(&[]).unwrap();
+        let o = g.outputs[0].info.clone().unwrap();
+        assert_eq!((o.sample_rate, o.channels), (16000, 1));
+        // ... only the rate where the layouts may differ (the stand-in keeps 0 channels then)
+        let mut g = Graph::parse("a44[a];a16[b];[a][b]merge", &reg).unwrap();
+        g.configure(&[]).unwrap();
+        assert_eq!(g.outputs[0].info.clone().unwrap().sample_rate, 44100);
+        // equal inputs are left alone
+        let mut g = Graph::parse("a44[a];a44[b];[a][b]mix", &reg).unwrap();
+        g.configure(&[]).unwrap();
+        assert_eq!(g.nodes.len(), 3);
     }
 
     #[test]

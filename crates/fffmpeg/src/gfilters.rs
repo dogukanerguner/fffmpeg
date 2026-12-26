@@ -86,7 +86,7 @@ pub fn fmt_g6(v: f64) -> String {
     let sci = format!("{:.5e}", v);
     let (mant, e) = sci.split_once('e').unwrap_or((&sci, "0"));
     let e: i32 = e.parse().unwrap_or(exp);
-    if !(-5..6).contains(&e) {
+    if !(-4..6).contains(&e) {
         let mant = mant.trim_end_matches('0').trim_end_matches('.');
         return format!("{mant}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
     }
@@ -215,6 +215,9 @@ impl Filter for MetadataFilter {
         vec![self.media]
     }
     fn takes_any_sample_format(&self) -> bool {
+        true
+    }
+    fn wants_source_frames(&self) -> bool {
         true
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
@@ -579,6 +582,9 @@ impl Filter for Movie {
     }
     fn push(&mut self, _pad: usize, _frame: Frame, _out: &mut FilterOutput) -> Result<()> {
         Err(Error::invalid("movie: a source has no inputs"))
+    }
+    fn is_finite_source(&self) -> bool {
+        self.loops_left != i64::MAX
     }
     fn pull(&mut self, out: &mut FilterOutput) -> Result<()> {
         if !self.pending.is_empty() {
