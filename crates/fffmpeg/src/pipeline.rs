@@ -1967,6 +1967,11 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     for i in 0..n_in {
         graph.input_eof(i)?;
     }
+    // filters that go on after their inputs (an endless `apad`): until the consumers stop
+    while graph.has_tails() && !graph.all_outputs_done() && !shared.stop.load(Ordering::Relaxed) {
+        graph.pull_sources(None)?;
+        dispatch(&mut graph, &mut out_tx);
+    }
     if has_sources {
         graph.finish_sources()?;
     }
@@ -3009,6 +3014,9 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
         cut: vec![false; n],
         fed: vec![None; n],
     };
+    // end (pts + duration, microseconds) of what each stream delivered: with B-frames the
+    // last packets in decoding order are not the last pictures
+    let mut stream_end: Vec<Option<i64>> = vec![None; n];
     for msg in rx.iter() {
         match msg {
             MuxMsg::Ready(i, s) => {
@@ -3028,6 +3036,10 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
                     m.fed[i] = m.fed[i].max(end);
                 }
                 if i < n {
+                    if let Some(t) = p.pts_or_dts() {
+                        let end = rescale(t + p.duration.max(0), p.time_base, Rational::MICROS);
+                        stream_end[i] = Some(stream_end[i].map_or(end, |e: i64| e.max(end)));
+                    }
                     m.queues[i].push_back(p);
                 }
             }
@@ -3038,9 +3050,9 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
                     let end_of = |p: &Packet| {
                         p.pts_or_dts().map(|t| rescale(t + p.duration.max(0), p.time_base, Rational::MICROS))
                     };
-                    let packets_end = m.queues[i].iter().rev().take(8).filter_map(end_of).max().or(m.ends[i]);
+                    let queued = m.queues[i].iter().rev().take(8).filter_map(end_of).max();
                     // `-shortest` compares what went into the encoders, not their padded output
-                    let end = fed_end.or(packets_end).or_else(|| {
+                    let end = fed_end.or(stream_end[i]).or(queued).or(m.ends[i]).or_else(|| {
                         m.last_dts[i]
                             .and_then(|d| m.streams[i].as_ref().map(|s| rescale(d, s.time_base, Rational::MICROS)))
                     });
@@ -3610,7 +3622,15 @@ fn run_plan(
                         out_stop: out_stops[o.index].clone(),
                         reg,
                     };
-                    let rx = enc_rx[graph][pad].take().expect("graph output consumed twice");
+                    let mut rx = enc_rx[graph][pad].take().expect("graph output consumed twice");
+                    // -frames: hand the frames over one by one, so that the filters see
+                    // exactly one frame more than is encoded, like ffmpeg's (what
+                    // `metadata=print`, `showinfo` ... print depends on it)
+                    if max_frames.is_some() {
+                        let (gtx, grx) = bounded::<EncMsg>(0);
+                        graph_jobs[graph].out_tx[pad] = gtx;
+                        rx = grx;
+                    }
                     let name = format!("enc:{}", job.label);
                     let _ = job.media;
                     handles.push(spawn(name, &shared, move |sh| run_encoder(job, rx, tx, sh)));

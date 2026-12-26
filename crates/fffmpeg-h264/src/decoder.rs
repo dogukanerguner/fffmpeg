@@ -1464,6 +1464,7 @@ impl H264Decoder {
             pict_type: p.pict_type,
             color: self.color,
             sar: self.sar,
+            metadata: None,
         };
         match job {
             Some(job) => self.out.push_back(Output::Pending(job, frame)),

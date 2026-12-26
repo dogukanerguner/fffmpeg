@@ -259,7 +259,13 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
     if extensible {
         f.extend_from_slice(&22u16.to_le_bytes());
         f.extend_from_slice(&bits.to_le_bytes());
-        f.extend_from_slice(&default_channel_mask(ch as u16).to_le_bytes());
+        // the stream's own layout when it has one with the right number of channels
+        let mask = if p.channel_mask != 0 && p.channel_mask.count_ones() == ch && p.channel_mask <= u32::MAX as u64 {
+            p.channel_mask as u32
+        } else {
+            default_channel_mask(ch as u16)
+        };
+        f.extend_from_slice(&mask.to_le_bytes());
         f.extend_from_slice(&tag.to_le_bytes());
         f.extend_from_slice(&[0, 0]);
         f.extend_from_slice(&GUID_TAIL);
