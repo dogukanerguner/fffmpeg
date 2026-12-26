@@ -4,6 +4,7 @@
 //! statement, in the same order, so that the library ends up with exactly the
 //! parameters ffmpeg would give it for the same command line.
 use crate::ffi;
+use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::h26x::{parse_h264_sps, AvcConfig};
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::{
@@ -738,84 +739,6 @@ fn configure(cfg: &EncoderConfig, fmt: PixelFormat, fps: Rational, enc_tb: Ratio
 }
 
 // ---------------------------------------------------------------------------------
-// Forced keyframes
-// ---------------------------------------------------------------------------------
-
-/// ffmpeg's `-force_key_frames`: a list of times, or `expr:` evaluated per picture with
-/// `n`, `n_forced`, `prev_forced_n`, `prev_forced_t` and `t`.
-enum ForcedKeys {
-    None,
-    /// Sorted times in microseconds and the next one to honour.
-    Times(Vec<i64>, usize),
-    Expr {
-        expr: fffmpeg_core::expr::Expr,
-        n: f64,
-        n_forced: f64,
-        prev_forced_n: f64,
-        prev_forced_t: f64,
-        first_pts: Option<i64>,
-    },
-}
-
-impl ForcedKeys {
-    fn parse(opts: &Options) -> Result<ForcedKeys> {
-        let Some(spec) = opt(opts, &["force_key_frames"]) else {
-            return Ok(ForcedKeys::None);
-        };
-        if let Some(text) = spec.strip_prefix("expr:") {
-            let expr = fffmpeg_core::expr::Expr::parse(text, &["n", "n_forced", "prev_forced_n", "prev_forced_t", "t"])
-                .map_err(|e| Error::arg(format!("libx264: invalid force_key_frames expression '{text}': {e}")))?;
-            return Ok(ForcedKeys::Expr {
-                expr,
-                n: 0.0,
-                n_forced: 0.0,
-                prev_forced_n: f64::NAN,
-                prev_forced_t: f64::NAN,
-                first_pts: None,
-            });
-        }
-        let mut times = Vec::new();
-        for item in spec.split(',') {
-            let t = fffmpeg_core::rational::parse_time(item).ok_or_else(|| {
-                Error::unsupported(format!(
-                    "libx264: force_key_frames entry '{item}' is not a time (lists of times and expr: are supported)"
-                ))
-            })?;
-            times.push(t);
-        }
-        times.sort_unstable();
-        Ok(ForcedKeys::Times(times, 0))
-    }
-
-    /// Is the picture stamped `pts` (in `tb`) to be a keyframe?
-    fn wants_key(&mut self, pts: i64, tb: Rational) -> bool {
-        match self {
-            ForcedKeys::None => false,
-            ForcedKeys::Times(times, next) => {
-                let due = times.get(*next).is_some_and(|t| {
-                    i128::from(pts) * i128::from(tb.num) * 1_000_000 >= i128::from(*t) * i128::from(tb.den)
-                });
-                if due {
-                    *next += 1;
-                }
-                due
-            }
-            ForcedKeys::Expr { expr, n, n_forced, prev_forced_n, prev_forced_t, first_pts } => {
-                let t = (pts - *first_pts.get_or_insert(pts)) as f64 * tb.as_f64();
-                let hit = expr.eval(&[*n, *n_forced, *prev_forced_n, *prev_forced_t, t]) != 0.0;
-                if hit {
-                    *prev_forced_n = *n;
-                    *prev_forced_t = t;
-                    *n_forced += 1.0;
-                }
-                *n += 1.0;
-                hit
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------
 // Encoder
 // ---------------------------------------------------------------------------------
 
@@ -993,7 +916,7 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         last_dts: None,
         stamps: VecDeque::new(),
         pending_sei: sei,
-        forced: ForcedKeys::parse(&cfg.options)?,
+        forced: ForcedKeys::parse(&cfg.options, "libx264")?,
         forced_type: if opt_bool(&cfg.options, &["forced-idr", "forced_idr"])? == Some(1) {
             ffi::X264_TYPE_IDR
         } else {
