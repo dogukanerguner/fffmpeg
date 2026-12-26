@@ -515,7 +515,7 @@ impl FlvDemuxer {
                 self.video_duration = (1000.0 / r).round() as i64;
             }
             if let Some(r) = num("videodatarate").filter(|r| *r > 0.0) {
-                p.bit_rate = (r * 1000.0) as u64;
+                p.bit_rate = (r * 1024.0).round() as u64;
             }
             let e = p.extradata.clone();
             match t.codec {
@@ -557,7 +557,7 @@ impl FlvDemuxer {
             let p = &mut self.streams[t.stream].params;
             if let Some(r) = num("audiodatarate").filter(|r| *r > 0.0) {
                 if p.bit_rate == 0 {
-                    p.bit_rate = (r * 1000.0) as u64;
+                    p.bit_rate = (r * 1024.0).round() as u64;
                 }
             }
             let meta_rate = num("audiosamplerate").filter(|r| *r >= 1000.0 && *r <= 768_000.0).map(|r| r as u32);
@@ -1174,7 +1174,7 @@ impl Muxer for FlvMuxer {
             let t = self.tracks.iter().find(|t| t.video);
             amf_number(&mut b, "width", p.width as f64);
             amf_number(&mut b, "height", p.height as f64);
-            amf_number(&mut b, "videodatarate", p.bit_rate as f64 / 1000.0);
+            amf_number(&mut b, "videodatarate", p.bit_rate as f64 / 1024.0);
             count += 3;
             if p.frame_rate.num > 0 && p.frame_rate.den > 0 {
                 amf_number(&mut b, "framerate", p.frame_rate.as_f64());
@@ -1187,7 +1187,7 @@ impl Muxer for FlvMuxer {
         if let Some(s) = audio {
             let p = &s.params;
             let t = self.tracks.iter().find(|t| !t.video);
-            amf_number(&mut b, "audiodatarate", p.bit_rate as f64 / 1000.0);
+            amf_number(&mut b, "audiodatarate", p.bit_rate as f64 / 1024.0);
             amf_number(&mut b, "audiosamplerate", p.sample_rate as f64);
             amf_number(&mut b, "audiosamplesize", if p.codec_id == CodecId::PcmU8 { 8.0 } else { 16.0 });
             amf_bool(&mut b, "stereo", p.channels >= 2);
