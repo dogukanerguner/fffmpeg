@@ -178,7 +178,7 @@ impl CodecId {
             return Some(id);
         }
         Some(match name.to_ascii_lowercase().as_str() {
-            "libx264" | "libx264rgb" | "libopenh264" | "avc" | "avc1" | "h264_videotoolbox" => CodecId::H264,
+            "libx264" | "libx264rgb" | "libopenh264" | "libfffh264" | "avc" | "avc1" | "h264_videotoolbox" => CodecId::H264,
             "libx265" | "h265" | "hvc1" | "hev1" | "hevc_videotoolbox" => CodecId::Hevc,
             "libaom-av1" | "libsvtav1" | "librav1e" | "rav1e" | "libdav1d" | "av01" => CodecId::Av1,
             "libvpx" => CodecId::Vp8,

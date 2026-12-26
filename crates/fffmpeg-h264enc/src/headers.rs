@@ -1,0 +1,242 @@
+//! Parameter sets and slice headers (ITU-T H.264 clauses 7.3.2 and 7.3.3).
+use crate::bits::BitWriter;
+use crate::config::{Params, Profile};
+use crate::mbenc::{SLICE_B, SLICE_I, SLICE_P};
+
+/// Sample aspect ratios with a predefined `aspect_ratio_idc` (Table E-1).
+static SAR_IDC: [(i64, i64); 16] = [
+    (1, 1),
+    (12, 11),
+    (10, 11),
+    (16, 11),
+    (40, 33),
+    (24, 11),
+    (20, 11),
+    (32, 11),
+    (80, 33),
+    (18, 11),
+    (15, 11),
+    (64, 33),
+    (160, 99),
+    (4, 3),
+    (3, 2),
+    (2, 1),
+];
+
+/// Number of frames the decoder has to hold back for output reordering.
+pub fn reorder_frames(p: &Params) -> u32 {
+    if p.bframes == 0 {
+        0
+    } else if p.b_pyramid {
+        2
+    } else {
+        1
+    }
+}
+
+/// Size of the decoded picture buffer the stream needs, in frames.
+pub fn dpb_frames(p: &Params) -> u32 {
+    (p.refs as u32).max(reorder_frames(p)).max(1)
+}
+
+/// Sequence parameter set RBSP.
+pub fn sps(p: &Params) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.put(8, p.profile.idc() as u32);
+    let (set0, set1) = match p.profile {
+        Profile::Baseline => (1, 1),
+        Profile::Main => (0, 1),
+        Profile::High => (0, 0),
+    };
+    w.put(8, (set0 << 7) | (set1 << 6));
+    w.put(8, p.level_idc as u32);
+    w.ue(0);
+    if p.profile == Profile::High {
+        w.ue(1); // chroma_format_idc
+        w.ue(0); // bit_depth_luma_minus8
+        w.ue(0); // bit_depth_chroma_minus8
+        w.put(1, 0); // qpprime_y_zero_transform_bypass_flag
+        w.put(1, 0); // seq_scaling_matrix_present_flag
+    }
+    w.ue(p.log2_max_frame_num() - 4);
+    w.ue(p.poc_type());
+    if p.poc_type() == 0 {
+        w.ue(p.log2_max_poc_lsb() - 4);
+    }
+    w.ue(dpb_frames(p));
+    w.put(1, 0); // gaps_in_frame_num_value_allowed_flag
+    w.ue(p.mb_w as u32 - 1);
+    w.ue(p.mb_h as u32 - 1);
+    w.put(1, 1); // frame_mbs_only_flag
+    w.put(1, 1); // direct_8x8_inference_flag
+    let (cr, cb) = ((p.mb_w * 16 - p.width) / 2, (p.mb_h * 16 - p.height) / 2);
+    if cr != 0 || cb != 0 {
+        w.put(1, 1);
+        w.ue(0);
+        w.ue(cr as u32);
+        w.ue(0);
+        w.ue(cb as u32);
+    } else {
+        w.put(1, 0);
+    }
+    // ---- VUI
+    w.put(1, 1);
+    let sar = p.sar.reduced();
+    if sar.num > 0 && sar.den > 0 {
+        w.put(1, 1);
+        match SAR_IDC.iter().position(|&(n, d)| n == sar.num && d == sar.den) {
+            Some(i) => w.put(8, i as u32 + 1),
+            None => {
+                let (mut n, mut d) = (sar.num, sar.den);
+                while n > 65535 || d > 65535 {
+                    n = (n + 1) / 2;
+                    d = (d + 1) / 2;
+                }
+                w.put(8, 255);
+                w.put(16, n.max(1) as u32);
+                w.put(16, d.max(1) as u32);
+            }
+        }
+    } else {
+        w.put(1, 0);
+    }
+    w.put(1, 0); // overscan_info_present_flag
+    let colour = p.colour_primaries != 2 || p.transfer != 2 || p.matrix != 2;
+    if colour || p.full_range.is_some() {
+        w.put(1, 1);
+        w.put(3, 5); // video_format: unspecified
+        w.put(1, p.full_range.unwrap_or(false) as u32);
+        w.put(1, colour as u32);
+        if colour {
+            w.put(8, p.colour_primaries as u32);
+            w.put(8, p.transfer as u32);
+            w.put(8, p.matrix as u32);
+        }
+    } else {
+        w.put(1, 0);
+    }
+    w.put(1, 0); // chroma_loc_info_present_flag
+    // Timing: one tick is half a frame period.
+    let (mut num, mut den) = (p.fps.den.max(1) as u64, 2 * p.fps.num.max(1) as u64);
+    while num > u32::MAX as u64 || den > u32::MAX as u64 {
+        num = (num + 1) / 2;
+        den = (den + 1) / 2;
+    }
+    w.put(1, 1);
+    w.put(32, num as u32);
+    w.put(32, den as u32);
+    w.put(1, 1); // fixed_frame_rate_flag
+    w.put(1, 0); // nal_hrd_parameters_present_flag
+    w.put(1, 0); // vcl_hrd_parameters_present_flag
+    w.put(1, 0); // pic_struct_present_flag
+    w.put(1, 1); // bitstream_restriction_flag
+    w.put(1, 1); // motion_vectors_over_pic_boundaries_flag
+    w.ue(0); // max_bytes_per_pic_denom
+    w.ue(0); // max_bits_per_mb_denom
+    w.ue(13); // log2_max_mv_length_horizontal
+    w.ue(11); // log2_max_mv_length_vertical
+    w.ue(reorder_frames(p));
+    w.ue(dpb_frames(p));
+    w.trailing();
+    w.into_bytes()
+}
+
+/// Picture parameter set RBSP.
+pub fn pps(p: &Params) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.ue(0);
+    w.ue(0);
+    w.put(1, p.cabac as u32);
+    w.put(1, 0); // bottom_field_pic_order_in_frame_present_flag
+    w.ue(0); // num_slice_groups_minus1
+    w.ue(p.refs.max(1) as u32 - 1);
+    w.ue(0);
+    w.put(1, 0); // weighted_pred_flag
+    w.put(2, 0); // weighted_bipred_idc
+    w.se(0); // pic_init_qp_minus26
+    w.se(0); // pic_init_qs_minus26
+    w.se(p.chroma_qp_offset);
+    w.put(1, 1); // deblocking_filter_control_present_flag
+    w.put(1, 0); // constrained_intra_pred_flag
+    w.put(1, 0); // redundant_pic_cnt_present_flag
+    if p.t8x8 {
+        w.put(1, 1); // transform_8x8_mode_flag
+        w.put(1, 0); // pic_scaling_matrix_present_flag
+        w.se(p.chroma_qp_offset);
+    }
+    w.trailing();
+    w.into_bytes()
+}
+
+/// The fields of a slice header that vary from picture to picture.
+#[derive(Clone, Copy)]
+pub struct SliceHeader {
+    pub slice_type: u8,
+    pub idr: bool,
+    pub is_ref: bool,
+    pub frame_num: u32,
+    pub idr_pic_id: u32,
+    pub poc_lsb: u32,
+    pub num_ref: [u32; 2],
+    pub qp: i32,
+    /// 0..=2 for P / B slices with CABAC.
+    pub cabac_init_idc: u32,
+}
+
+/// Write the slice header; for CABAC the writer is byte aligned afterwards.
+pub fn slice_header(w: &mut BitWriter, p: &Params, h: &SliceHeader) {
+    w.ue(0); // first_mb_in_slice
+    w.ue(match h.slice_type {
+        SLICE_P => 5,
+        SLICE_B => 6,
+        _ => 7,
+    });
+    w.ue(0); // pic_parameter_set_id
+    w.put(p.log2_max_frame_num(), h.frame_num & ((1 << p.log2_max_frame_num()) - 1));
+    if h.idr {
+        w.ue(h.idr_pic_id);
+    }
+    if p.poc_type() == 0 {
+        w.put(p.log2_max_poc_lsb(), h.poc_lsb & ((1 << p.log2_max_poc_lsb()) - 1));
+    }
+    if h.slice_type == SLICE_B {
+        w.put(1, 1); // direct_spatial_mv_pred_flag
+    }
+    if h.slice_type != SLICE_I {
+        let default = [p.refs.max(1) as u32, 1];
+        let over = h.num_ref[0] != default[0] || (h.slice_type == SLICE_B && h.num_ref[1] != default[1]);
+        w.put(1, over as u32);
+        if over {
+            w.ue(h.num_ref[0] - 1);
+            if h.slice_type == SLICE_B {
+                w.ue(h.num_ref[1] - 1);
+            }
+        }
+        w.put(1, 0); // ref_pic_list_modification_flag_l0
+        if h.slice_type == SLICE_B {
+            w.put(1, 0); // ref_pic_list_modification_flag_l1
+        }
+    }
+    if h.is_ref {
+        if h.idr {
+            w.put(1, 0); // no_output_of_prior_pics_flag
+            w.put(1, 0); // long_term_reference_flag
+        } else {
+            w.put(1, 0); // adaptive_ref_pic_marking_mode_flag
+        }
+    }
+    if p.cabac && h.slice_type != SLICE_I {
+        w.ue(h.cabac_init_idc);
+    }
+    w.se(h.qp - 26);
+    if p.deblock {
+        w.ue(0);
+        w.se(p.deblock_alpha);
+        w.se(p.deblock_beta);
+    } else {
+        w.ue(1);
+    }
+    if p.cabac {
+        w.align(true);
+    }
+}

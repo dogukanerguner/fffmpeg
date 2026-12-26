@@ -418,6 +418,7 @@ dependencies = [
  "fffmpeg-core",
  "fffmpeg-formats",
  "fffmpeg-h264",
+ "fffmpeg-h264enc",
  "fffmpeg-image",
  "fffmpeg-jpeg",
  "fffmpeg-matroska",
@@ -532,6 +533,16 @@ name = "fffmpeg-h264dsp"
 version = "0.1.1"
 dependencies = [
  "fffmpeg-core",
+]
+
+[[package]]
+name = "fffmpeg-h264enc"
+version = "0.1.1"
+dependencies = [
+ "fffmpeg-core",
+ "fffmpeg-h264",
+ "fffmpeg-h264dsp",
+ "rayon",
 ]
 
 [[package]]

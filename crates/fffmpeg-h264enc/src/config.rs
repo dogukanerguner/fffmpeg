@@ -1,0 +1,545 @@
+//! Encoder parameters.
+use fffmpeg_core::options::parse_size;
+use fffmpeg_core::{ColorMatrix, ColorRange, EncoderConfig, Error, Options, PixelFormat, Rational, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Baseline,
+    Main,
+    High,
+}
+
+impl Profile {
+    pub fn idc(self) -> u8 {
+        match self {
+            Profile::Baseline => 66,
+            Profile::Main => 77,
+            Profile::High => 100,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RateControl {
+    /// Constant quantiser (the QP of P pictures).
+    Cqp(i32),
+    /// Constant rate factor.
+    Crf(f32),
+    /// Average bitrate in bits per second.
+    Abr(u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MeMethod {
+    Dia,
+    Hex,
+    Umh,
+}
+
+#[derive(Clone, Debug)]
+pub struct Params {
+    pub width: usize,
+    pub height: usize,
+    pub mb_w: usize,
+    pub mb_h: usize,
+    pub fps: Rational,
+    pub time_base: Rational,
+    pub sar: Rational,
+    pub profile: Profile,
+    pub level_idc: u8,
+    pub cabac: bool,
+    pub t8x8: bool,
+    pub refs: usize,
+    pub bframes: usize,
+    pub b_adapt: bool,
+    pub b_pyramid: bool,
+    pub keyint: usize,
+    pub min_keyint: usize,
+    /// Scene cut sensitivity (0 = off).
+    pub scenecut: i32,
+    pub rc: RateControl,
+    pub vbv_maxrate: u64,
+    pub vbv_bufsize: u64,
+    pub qmin: i32,
+    pub qmax: i32,
+    pub ip_factor: f32,
+    pub pb_factor: f32,
+    pub qcomp: f32,
+    pub aq_strength: f32,
+    pub chroma_qp_offset: i32,
+    pub me: MeMethod,
+    pub me_range: i32,
+    /// Sub-sample refinement effort, 0..=9.
+    pub subme: u8,
+    pub p8x8: bool,
+    pub i4x4: bool,
+    pub i8x8: bool,
+    pub b8x8: bool,
+    /// 0 off, 1 final encode, 2 everywhere.
+    pub trellis: u8,
+    pub deblock: bool,
+    pub deblock_alpha: i32,
+    pub deblock_beta: i32,
+    pub fast_pskip: bool,
+    pub threads: usize,
+    /// Frames of look-ahead used for frame type decisions and rate control.
+    pub lookahead: usize,
+    pub mbtree: bool,
+    pub psy: bool,
+    /// Packets are Annex B with in-band parameter sets (else length-prefixed NALs).
+    pub annexb: bool,
+    pub aud: bool,
+    pub zerolatency: bool,
+    pub colour_primaries: u8,
+    pub transfer: u8,
+    pub matrix: u8,
+    pub full_range: Option<bool>,
+    /// Decode every packet with the native decoder and compare with the encoder's
+    /// reconstruction (debugging aid).
+    pub verify: bool,
+    /// Write the reconstructed pictures (display order) to this file.
+    pub dump_recon: Option<String>,
+}
+
+impl Params {
+    pub fn log2_max_frame_num(&self) -> u32 {
+        8
+    }
+    pub fn log2_max_poc_lsb(&self) -> u32 {
+        8
+    }
+    pub fn poc_type(&self) -> u32 {
+        if self.bframes > 0 {
+            0
+        } else {
+            2
+        }
+    }
+}
+
+/// `(level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR in kbit/s, vertical MV range in samples)` (Table A-1).
+pub static LEVELS: [(u8, u32, u32, u32, u32, i32); 19] = [
+    (10, 1485, 99, 396, 64, 64),
+    (11, 3000, 396, 900, 192, 128),
+    (12, 6000, 396, 2376, 384, 128),
+    (13, 11880, 396, 2376, 768, 128),
+    (20, 11880, 396, 2376, 2000, 128),
+    (21, 19800, 792, 4752, 4000, 256),
+    (22, 20250, 1620, 8100, 4000, 256),
+    (30, 40500, 1620, 8100, 10000, 256),
+    (31, 108000, 3600, 18000, 14000, 512),
+    (32, 216000, 5120, 20480, 20000, 512),
+    (40, 245760, 8192, 32768, 20000, 512),
+    (41, 245760, 8192, 32768, 50000, 512),
+    (42, 522240, 8704, 34816, 50000, 512),
+    (50, 589824, 22080, 110400, 135000, 512),
+    (51, 983040, 36864, 184320, 240000, 512),
+    (52, 2073600, 36864, 184320, 240000, 512),
+    (60, 4177920, 139264, 696320, 240000, 512),
+    (61, 8355840, 139264, 696320, 480000, 512),
+    (62, 16711680, 139264, 696320, 800000, 512),
+];
+
+fn opt<'a>(o: &'a Options, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|n| o.get(n)).map(str::trim).filter(|v| !v.is_empty())
+}
+
+fn num<T: std::str::FromStr>(o: &Options, names: &[&str]) -> Result<Option<T>> {
+    match opt(o, names) {
+        None => Ok(None),
+        Some(v) => v
+            .parse::<T>()
+            .map(Some)
+            .map_err(|_| Error::arg(format!("libfffh264: invalid value '{v}' for option '{}'", names[0]))),
+    }
+}
+
+fn flag(o: &Options, names: &[&str]) -> Result<Option<bool>> {
+    match opt(o, names) {
+        None => Ok(None),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(Some(true)),
+            "0" | "false" | "no" | "off" => Ok(Some(false)),
+            _ => Err(Error::arg(format!("libfffh264: invalid value '{v}' for option '{}'", names[0]))),
+        },
+    }
+}
+
+fn bitrate(o: &Options, names: &[&str]) -> Result<Option<u64>> {
+    match opt(o, names) {
+        None => Ok(None),
+        Some(v) => parse_size(v)
+            .map(Some)
+            .ok_or_else(|| Error::arg(format!("libfffh264: invalid bitrate '{v}' for option '{}'", names[0]))),
+    }
+}
+
+pub const PRESETS: [&str; 10] =
+    ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"];
+
+impl Params {
+    /// Build the parameters from an encoder configuration (option names follow ffmpeg's libx264).
+    pub fn from_config(cfg: &EncoderConfig) -> Result<Params> {
+        let (width, height) = (cfg.params.width, cfg.params.height);
+        if width == 0 || height == 0 {
+            return Err(Error::arg("libfffh264: picture size is not set"));
+        }
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err(Error::arg(format!(
+                "libfffh264: width and height must be even for 4:2:0 H.264 (got {width}x{height}); add e.g. -vf scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            )));
+        }
+        if width > 8192 || height > 8192 {
+            return Err(Error::unsupported(format!("libfffh264: {width}x{height} is larger than 8192x8192")));
+        }
+        match cfg.params.pix_fmt {
+            None | Some(PixelFormat::Yuv420p) => {}
+            Some(f) => {
+                return Err(Error::unsupported(format!(
+                    "libfffh264: pixel format {f} is not supported (only yuv420p); add -pix_fmt yuv420p"
+                )))
+            }
+        }
+        // Merge `x264-params` / `x264opts` (key=value:key=value) under the explicit options.
+        let mut merged = Options::new();
+        for key in ["x264opts", "x264-params", "x264_params"] {
+            if let Some(v) = cfg.options.get(key) {
+                for kv in v.split(':') {
+                    let (k, val) = kv.split_once('=').unwrap_or((kv, "1"));
+                    if !k.trim().is_empty() {
+                        merged.set(k.trim(), val.trim());
+                    }
+                }
+            }
+        }
+        merged.extend(&cfg.options);
+        let o = &merged;
+
+        let fps = {
+            let fr = cfg.params.frame_rate;
+            let tb = cfg.time_base;
+            if fr.num > 0 && fr.den > 0 {
+                fr.reduced()
+            } else if tb.num > 0 && tb.den > 0 && (1.0..=240.0).contains(&(tb.den as f64 / tb.num as f64)) {
+                Rational::new(tb.den, tb.num).reduced()
+            } else {
+                Rational::new(25, 1)
+            }
+        };
+        let time_base = if cfg.time_base.num > 0 && cfg.time_base.den > 0 { cfg.time_base } else { Rational::new(fps.den, fps.num) };
+
+        let preset = opt(o, &["preset"]).unwrap_or("medium").to_ascii_lowercase();
+        let pi = PRESETS
+            .iter()
+            .position(|p| *p == preset)
+            .ok_or_else(|| Error::arg(format!("libfffh264: unknown preset '{preset}' ({})", PRESETS.join(", "))))?;
+        let tune = opt(o, &["tune"]).unwrap_or("").to_ascii_lowercase();
+        let mut zerolatency = false;
+        let mut psy = true;
+        let mut tune_aq = None;
+        for t in tune.split([',', '+']).filter(|t| !t.is_empty()) {
+            match t {
+                "zerolatency" => zerolatency = true,
+                "psnr" => {
+                    psy = false;
+                    tune_aq = Some(0.0);
+                }
+                "ssim" => psy = false,
+                "film" | "animation" | "grain" | "stillimage" | "fastdecode" => {}
+                other => {
+                    return Err(Error::arg(format!(
+                        "libfffh264: unknown tune '{other}' (zerolatency, psnr, ssim, film, animation, grain, stillimage, fastdecode)"
+                    )))
+                }
+            }
+        }
+
+        // ---- preset defaults
+        let mut p = Params {
+            width,
+            height,
+            mb_w: width.div_ceil(16),
+            mb_h: height.div_ceil(16),
+            fps,
+            time_base,
+            sar: cfg.params.sar,
+            profile: Profile::High,
+            level_idc: 0,
+            cabac: true,
+            t8x8: pi >= 1,
+            refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
+            bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
+            b_adapt: pi >= 2,
+            b_pyramid: false,
+            keyint: 250,
+            min_keyint: 25,
+            scenecut: 40,
+            rc: RateControl::Crf(23.0),
+            vbv_maxrate: 0,
+            vbv_bufsize: 0,
+            qmin: 0,
+            qmax: 51,
+            ip_factor: 1.4,
+            pb_factor: 1.3,
+            qcomp: 0.6,
+            aq_strength: if pi == 0 { 0.0 } else { 1.0 },
+            chroma_qp_offset: 0,
+            me: [MeMethod::Dia, MeMethod::Dia, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Umh, MeMethod::Umh, MeMethod::Umh][pi],
+            me_range: if pi >= 8 { 24 } else { 16 },
+            subme: [0, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
+            p8x8: pi >= 3,
+            i4x4: pi >= 1,
+            i8x8: pi >= 1,
+            b8x8: pi >= 5,
+            trellis: [0, 0, 0, 0, 0, 1, 2, 2, 2, 2][pi],
+            deblock: true,
+            deblock_alpha: 0,
+            deblock_beta: 0,
+            fast_pskip: true,
+            threads: 0,
+            lookahead: [0, 0, 10, 20, 30, 40, 50, 60, 60, 60][pi],
+            mbtree: pi >= 2,
+            psy,
+            annexb: !cfg.global_header,
+            aud: false,
+            zerolatency,
+            colour_primaries: 2,
+            transfer: 2,
+            matrix: 2,
+            full_range: None,
+            verify: false,
+            dump_recon: None,
+        };
+        if let Some(a) = tune_aq {
+            p.aq_strength = a;
+        }
+
+        // ---- explicit options
+        if let Some(v) = num::<usize>(o, &["refs", "ref"])? {
+            p.refs = v.clamp(1, 16);
+        }
+        if let Some(v) = num::<usize>(o, &["bf", "bframes"])? {
+            p.bframes = v.min(16);
+        }
+        if let Some(v) = num::<i32>(o, &["b_strategy", "b-adapt", "b_adapt"])? {
+            p.b_adapt = v != 0;
+        }
+        if let Some(v) = opt(o, &["b-pyramid", "b_pyramid"]) {
+            p.b_pyramid = !matches!(v, "none" | "0" | "false");
+        }
+        if let Some(v) = num::<usize>(o, &["g", "keyint"])? {
+            p.keyint = v.max(1);
+        }
+        p.min_keyint = num::<usize>(o, &["keyint_min", "min-keyint"])?.unwrap_or((p.keyint / 10).max(1)).clamp(1, p.keyint);
+        if let Some(v) = num::<i32>(o, &["sc_threshold", "scenecut"])? {
+            p.scenecut = v.clamp(0, 100);
+        }
+        if let Some(v) = num::<i32>(o, &["qmin"])? {
+            p.qmin = v.clamp(0, 51);
+        }
+        if let Some(v) = num::<i32>(o, &["qmax"])? {
+            p.qmax = v.clamp(p.qmin, 51);
+        }
+        if let Some(v) = num::<f32>(o, &["i_qfactor", "ipratio"])? {
+            // ffmpeg's i_qfactor is the inverse of x264's ipratio
+            p.ip_factor = if o.contains("ipratio") { v } else { 1.0 / v.max(0.01) }.clamp(1.0, 10.0);
+        }
+        if let Some(v) = num::<f32>(o, &["b_qfactor", "pbratio"])? {
+            p.pb_factor = v.clamp(1.0, 10.0);
+        }
+        if let Some(v) = num::<f32>(o, &["qcomp"])? {
+            p.qcomp = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = num::<i32>(o, &["aq-mode", "aq_mode"])? {
+            if v == 0 {
+                p.aq_strength = 0.0;
+            }
+        }
+        if let Some(v) = num::<f32>(o, &["aq-strength", "aq_strength"])? {
+            p.aq_strength = v.clamp(0.0, 3.0);
+        }
+        if let Some(v) = num::<i32>(o, &["chromaoffset", "chroma-qp-offset"])? {
+            p.chroma_qp_offset = v.clamp(-12, 12);
+        }
+        if let Some(v) = opt(o, &["me_method", "motion-est", "me"]) {
+            p.me = match v.to_ascii_lowercase().as_str() {
+                "dia" | "epzs" => MeMethod::Dia,
+                "hex" => MeMethod::Hex,
+                "umh" | "esa" | "tesa" | "full" => MeMethod::Umh,
+                other => return Err(Error::arg(format!("libfffh264: unknown motion estimation method '{other}' (dia, hex, umh)"))),
+            };
+        }
+        if let Some(v) = num::<i32>(o, &["me_range", "merange"])? {
+            p.me_range = v.clamp(4, 64);
+        }
+        if let Some(v) = num::<u8>(o, &["subq", "subme"])? {
+            p.subme = v.min(9);
+        }
+        if let Some(v) = num::<u8>(o, &["trellis"])? {
+            p.trellis = v.min(2);
+        }
+        if let Some(v) = flag(o, &["8x8dct"])? {
+            p.t8x8 = v;
+        }
+        if let Some(v) = flag(o, &["mbtree"])? {
+            p.mbtree = v;
+        }
+        if let Some(v) = flag(o, &["fast-pskip", "fast_pskip"])? {
+            p.fast_pskip = v;
+        }
+        if let Some(v) = flag(o, &["psy"])? {
+            p.psy = v;
+        }
+        if let Some(v) = num::<usize>(o, &["rc-lookahead", "rc_lookahead"])? {
+            p.lookahead = v.min(250);
+        }
+        if let Some(v) = opt(o, &["partitions"]) {
+            let v = v.to_ascii_lowercase();
+            let all = v == "all";
+            p.p8x8 = all || v.contains("p8x8");
+            p.b8x8 = all || v.contains("b8x8");
+            p.i4x4 = all || v.contains("i4x4");
+            p.i8x8 = all || v.contains("i8x8");
+        }
+        if let Some(v) = opt(o, &["deblock"]) {
+            let mut it = v.split([':', ',']);
+            let a = it.next().and_then(|s| s.trim().parse::<i32>().ok());
+            let b = it.next().and_then(|s| s.trim().parse::<i32>().ok());
+            match (a, b) {
+                (Some(a), b) => {
+                    p.deblock_alpha = a.clamp(-6, 6);
+                    p.deblock_beta = b.unwrap_or(a).clamp(-6, 6);
+                }
+                _ => return Err(Error::arg(format!("libfffh264: invalid deblock setting '{v}' (alpha:beta)"))),
+            }
+        }
+        if let Some(v) = flag(o, &["no-deblock", "nodeblock"])? {
+            p.deblock = !v;
+        }
+        if let Some(v) = flag(o, &["aud"])? {
+            p.aud = v;
+        }
+        p.verify = flag(o, &["verify"])?.unwrap_or(false);
+        p.dump_recon = opt(o, &["dump_recon"]).map(str::to_string);
+
+        // ---- entropy coder and profile
+        let coder = match opt(o, &["coder"]).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("cabac") | Some("ac") | Some("1") => Some(true),
+            Some("cavlc") | Some("vlc") | Some("0") => Some(false),
+            Some(other) => return Err(Error::arg(format!("libfffh264: unknown coder '{other}' (cabac, cavlc)"))),
+            None => None,
+        };
+        if let Some(c) = coder {
+            p.cabac = c;
+        }
+        if let Some(v) = opt(o, &["profile"]) {
+            p.profile = match v.to_ascii_lowercase().as_str() {
+                "baseline" | "constrained_baseline" | "constrained-baseline" | "66" => Profile::Baseline,
+                "main" | "77" => Profile::Main,
+                "high" | "100" => Profile::High,
+                other => {
+                    return Err(Error::unsupported(format!(
+                        "libfffh264: profile '{other}' is not supported (baseline, main, high)"
+                    )))
+                }
+            };
+        }
+        match p.profile {
+            Profile::Baseline => {
+                if coder == Some(true) {
+                    return Err(Error::arg("libfffh264: CABAC is not available in the baseline profile"));
+                }
+                p.cabac = false;
+                p.bframes = 0;
+                p.t8x8 = false;
+            }
+            Profile::Main => p.t8x8 = false,
+            Profile::High => {}
+        }
+        if !p.t8x8 {
+            p.i8x8 = false;
+        }
+        if zerolatency {
+            p.bframes = 0;
+            p.lookahead = 0;
+            p.mbtree = false;
+        }
+        if p.bframes == 0 {
+            p.b_pyramid = false;
+        }
+        if p.keyint == 1 {
+            p.bframes = 0;
+        }
+
+        // ---- rate control
+        let crf = num::<f32>(o, &["crf"])?;
+        let qp = num::<i32>(o, &["qp"])?;
+        p.rc = if let Some(q) = qp {
+            if !(0..=51).contains(&q) {
+                return Err(Error::arg(format!("libfffh264: qp must be within 0..51 (got {q})")));
+            }
+            RateControl::Cqp(q)
+        } else if let Some(c) = crf {
+            if !(0.0..=51.0).contains(&c) {
+                return Err(Error::arg(format!("libfffh264: crf must be within 0..51 (got {c})")));
+            }
+            RateControl::Crf(c)
+        } else if cfg.params.bit_rate > 0 {
+            RateControl::Abr(cfg.params.bit_rate)
+        } else {
+            RateControl::Crf(23.0)
+        };
+        p.vbv_maxrate = bitrate(o, &["maxrate", "vbv-maxrate"])?.unwrap_or(0);
+        p.vbv_bufsize = bitrate(o, &["bufsize", "vbv-bufsize"])?.unwrap_or(0);
+        if o.contains("pass") || o.contains("stats") {
+            return Err(Error::unsupported("libfffh264: two-pass encoding is not supported"));
+        }
+
+        // ---- colour
+        let c = cfg.params.color;
+        p.colour_primaries = if c.primaries == 0 { 2 } else { c.primaries };
+        p.transfer = if c.transfer == 0 { 2 } else { c.transfer };
+        p.matrix = match c.matrix {
+            ColorMatrix::Bt709 => 1,
+            ColorMatrix::Bt601 => 6,
+            ColorMatrix::Bt2020 => 9,
+            ColorMatrix::Unspecified => 2,
+        };
+        p.full_range = match c.range {
+            ColorRange::Full => Some(true),
+            ColorRange::Limited => Some(false),
+            ColorRange::Unspecified => None,
+        };
+
+        // ---- threads
+        let threads = num::<usize>(o, &["threads"])?.unwrap_or(cfg.threads);
+        p.threads =
+            if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads }.clamp(1, 64);
+
+        // ---- level
+        let fs = (p.mb_w * p.mb_h) as u32;
+        let mbps = (fs as f64 * fps.as_f64()).ceil() as u32;
+        let dpb = fs * crate::headers::dpb_frames(&p);
+        let auto = LEVELS.iter().find(|l| mbps <= l.1 && fs <= l.2 && dpb <= l.3).map_or(62, |l| l.0);
+        p.level_idc = match opt(o, &["level"]) {
+            None | Some("auto") | Some("0") => auto,
+            Some(v) => {
+                let idc = match v.parse::<f32>() {
+                    Ok(f) if f < 7.0 => (f * 10.0).round() as u8,
+                    Ok(f) => f as u8,
+                    Err(_) => return Err(Error::arg(format!("libfffh264: unknown level '{v}'"))),
+                };
+                if !LEVELS.iter().any(|l| l.0 == idc) {
+                    return Err(Error::arg(format!("libfffh264: unknown level '{v}'")));
+                }
+                idc
+            }
+        };
+        Ok(p)
+    }
+
+    /// Vertical motion vector limit of the level, in whole samples.
+    pub fn mv_range_v(&self) -> i32 {
+        LEVELS.iter().find(|l| l.0 == self.level_idc).map_or(512, |l| l.5) - 4
+    }
+}

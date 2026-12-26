@@ -1,0 +1,198 @@
+//! In-loop deblocking filter (ITU-T H.264 clause 8.7) for frame macroblocks.
+use crate::frame::Recon;
+use crate::state::*;
+use fffmpeg_h264::tables::{ALPHA, BETA, CHROMA_QP, TC0};
+use fffmpeg_h264dsp::Dsp;
+
+pub struct Deblock<'a> {
+    pub st: &'a MbState,
+    pub rec: &'a Recon,
+    pub dsp: Dsp,
+    /// `slice_alpha_c0_offset_div2 * 2` and `slice_beta_offset_div2 * 2`.
+    pub alpha_off: i32,
+    pub beta_off: i32,
+    pub chroma_qp_offset: i32,
+    /// Picture identity of every reference index, per list.
+    pub ref_ids: [Vec<i32>; 2],
+}
+
+#[inline(always)]
+fn far(a: [i16; 2], b: [i16; 2]) -> bool {
+    (a[0] as i32 - b[0] as i32).abs() >= 4 || (a[1] as i32 - b[1] as i32).abs() >= 4
+}
+
+impl Deblock<'_> {
+    #[inline(always)]
+    fn ref_id(&self, list: usize, i8: usize) -> i32 {
+        let r = self.st.refi[list].get(i8);
+        if r < 0 {
+            -1
+        } else {
+            self.ref_ids[list][r as usize]
+        }
+    }
+
+    /// Boundary strength from motion alone between 4x4 blocks `p` and `q` (indices into
+    /// the 4x4 arrays).
+    #[inline(always)]
+    fn motion_bs(&self, p: usize, q: usize) -> u8 {
+        let st = self.st;
+        let (p8, q8) = (st.g.b4_to_b8(p), st.g.b4_to_b8(q));
+        let (pr0, pr1) = (self.ref_id(0, p8), self.ref_id(1, p8));
+        let (qr0, qr1) = (self.ref_id(0, q8), self.ref_id(1, q8));
+        if !((pr0 == qr0 && pr1 == qr1) || (pr0 == qr1 && pr1 == qr0)) {
+            return 1;
+        }
+        let (p0, p1, q0, q1) = (st.mv[0].get(p), st.mv[1].get(p), st.mv[0].get(q), st.mv[1].get(q));
+        let diff = if pr0 != pr1 {
+            if pr0 == qr0 {
+                far(p0, q0) || far(p1, q1)
+            } else {
+                far(p0, q1) || far(p1, q0)
+            }
+        } else {
+            (far(p0, q0) || far(p1, q1)) && (far(p0, q1) || far(p1, q0))
+        };
+        diff as u8
+    }
+
+    /// Filter all edges of one macroblock. Macroblocks must be filtered in raster order
+    /// (or any order in which the left, above and above-right neighbours come first).
+    pub fn filter_mb(&self, mbx: usize, mby: usize) {
+        let st = self.st;
+        let g = st.g;
+        let mbi = g.mb(mbx, mby);
+        let class = st.class.get(mbi);
+        let intra = is_intra(class);
+        let qp = st.qp.get(mbi) as i32;
+        let t8 = st.t8x8.get(mbi) != 0;
+        let nz = st.nzmask.get(mbi);
+        let (px, py) = ((mbx * 16) as isize, (mby * 16) as isize);
+        let y = self.rec.luma[0].at(px, py);
+        let ys = self.rec.luma[0].stride as isize;
+        let c = [self.rec.u.at(px / 2, py / 2), self.rec.v.at(px / 2, py / 2)];
+        let cs = self.rec.u.stride as isize;
+        let cqp = |q: i32| CHROMA_QP[(q + self.chroma_qp_offset).clamp(0, 51) as usize] as i32;
+        // Inter macroblocks without coefficients and with one motion vector have no
+        // internal edges to filter.
+        let uniform = !intra && nz == 0 && {
+            let i8 = g.b8(mbx * 2, mby * 2);
+            let i4 = g.b4(mbx * 4, mby * 4);
+            let same = |l: usize| {
+                let r = st.refi[l].get(i8);
+                let m = st.mv[l].get(i4);
+                (0..4).all(|k| st.refi[l].get(i8 + (k & 1) + (k >> 1) * g.s8) == r)
+                    && (0..16).all(|k| st.mv[l].get(i4 + (k & 3) + (k >> 2) * g.s4) == m)
+            };
+            same(0) && same(1)
+        };
+        for dir in 0..2usize {
+            let n_mbi = if dir == 0 { mbi - 1 } else { mbi - g.smb };
+            for edge in 0..4usize {
+                if edge > 0 && (uniform || (t8 && edge & 1 == 1)) {
+                    continue;
+                }
+                let mut bs = [0u8; 4];
+                let qp_p;
+                if edge == 0 {
+                    let nclass = st.class.get(n_mbi);
+                    if nclass == UNAVAIL {
+                        continue;
+                    }
+                    qp_p = st.qp.get(n_mbi) as i32;
+                    if intra || is_intra(nclass) {
+                        bs = [4; 4];
+                    }
+                } else {
+                    qp_p = qp;
+                    if intra {
+                        bs = [3; 4];
+                    }
+                }
+                if bs[0] == 0 {
+                    let nnz = if edge == 0 { st.nzmask.get(n_mbi) } else { nz };
+                    for (i, b) in bs.iter_mut().enumerate() {
+                        // Block q is in this macroblock, p across the edge.
+                        let (qx, qy) = if dir == 0 { (edge, i) } else { (i, edge) };
+                        let (pxb, pyb) = if dir == 0 { ((edge + 3) & 3, i) } else { (i, (edge + 3) & 3) };
+                        if (nz >> (qy * 4 + qx)) & 1 != 0 || (nnz >> (pyb * 4 + pxb)) & 1 != 0 {
+                            *b = 2;
+                        } else {
+                            let q = g.b4(mbx * 4 + qx, mby * 4 + qy);
+                            let p = if dir == 0 { q - 1 } else { q - g.s4 };
+                            *b = self.motion_bs(p, q);
+                        }
+                    }
+                    if bs == [0; 4] {
+                        continue;
+                    }
+                }
+                // ---- luma
+                let qpav = (qp_p + qp + 1) >> 1;
+                let ia = (qpav + self.alpha_off).clamp(0, 51) as usize;
+                let ib = (qpav + self.beta_off).clamp(0, 51) as usize;
+                let (alpha, beta) = (ALPHA[ia] as i32, BETA[ib] as i32);
+                if alpha != 0 && beta != 0 {
+                    // SAFETY: the edge and the samples on both sides of it are inside
+                    // the padded plane; `tc` has four entries.
+                    unsafe {
+                        let pix = if dir == 0 { y.add(4 * edge) } else { y.offset(4 * edge as isize * ys) };
+                        if bs[0] == 4 {
+                            if dir == 0 {
+                                (self.dsp.loop_luma_intra_h)(pix, ys, alpha, beta);
+                            } else {
+                                (self.dsp.loop_luma_intra_v)(pix, ys, alpha, beta);
+                            }
+                        } else {
+                            let tc = [
+                                TC0[ia][bs[0] as usize],
+                                TC0[ia][bs[1] as usize],
+                                TC0[ia][bs[2] as usize],
+                                TC0[ia][bs[3] as usize],
+                            ];
+                            if dir == 0 {
+                                (self.dsp.loop_luma_h)(pix, ys, alpha, beta, tc.as_ptr());
+                            } else {
+                                (self.dsp.loop_luma_v)(pix, ys, alpha, beta, tc.as_ptr());
+                            }
+                        }
+                    }
+                }
+                // ---- chroma
+                if edge & 1 == 0 {
+                    let qpav = (cqp(qp_p) + cqp(qp) + 1) >> 1;
+                    let ia = (qpav + self.alpha_off).clamp(0, 51) as usize;
+                    let ib = (qpav + self.beta_off).clamp(0, 51) as usize;
+                    let (alpha, beta) = (ALPHA[ia] as i32, BETA[ib] as i32);
+                    if alpha != 0 && beta != 0 {
+                        for plane in c {
+                            // SAFETY: as for luma.
+                            unsafe {
+                                let pix = if dir == 0 { plane.add(2 * edge) } else { plane.offset(2 * edge as isize * cs) };
+                                if bs[0] == 4 {
+                                    if dir == 0 {
+                                        (self.dsp.loop_chroma_intra_h)(pix, cs, alpha, beta);
+                                    } else {
+                                        (self.dsp.loop_chroma_intra_v)(pix, cs, alpha, beta);
+                                    }
+                                } else {
+                                    let tc = [
+                                        TC0[ia][bs[0] as usize],
+                                        TC0[ia][bs[1] as usize],
+                                        TC0[ia][bs[2] as usize],
+                                        TC0[ia][bs[3] as usize],
+                                    ];
+                                    if dir == 0 {
+                                        (self.dsp.loop_chroma_h)(pix, cs, alpha, beta, tc.as_ptr());
+                                    } else {
+                                        (self.dsp.loop_chroma_v)(pix, cs, alpha, beta, tc.as_ptr());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
