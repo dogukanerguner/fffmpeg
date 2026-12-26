@@ -449,6 +449,8 @@ pub fn open_demuxer(
 
 fn annotate(url: &str, e: Error) -> Error {
     match e {
+        // (ffmpeg says this one without the file name)
+        Error::InvalidData(m) if m == "moov atom not found" => Error::InvalidData(m),
         Error::InvalidData(m) => Error::InvalidData(format!("{url}: {m}")),
         Error::Unsupported(m) => Error::Unsupported(format!("{url}: {m}")),
         Error::Eof => Error::InvalidData(format!("{url}: unexpected end of file")),
@@ -753,12 +755,59 @@ struct PlanNote {
     lines: Vec<String>,
     /// Replaces the closing lines (errors in `-filter_complex`, which belong to no file).
     tail: Option<String>,
+    /// The exit status, where it is not the one of the error's category.
+    code: Option<u8>,
+}
+
+/// What ffmpeg's muxers say to a codec they cannot store, and its exit status.
+fn cannot_store(format: &str, codec: CodecId, media: MediaType, index: usize) -> (Vec<String>, u8) {
+    use crate::fail::ctx;
+    let (line, why, code) = match format {
+        "webm" => (
+            String::from(
+                "Only VP8 or VP9 or AV1 video and Vorbis or Opus audio and WebVTT subtitles are supported for WebM.",
+            ),
+            "Invalid argument",
+            234,
+        ),
+        "mp3" | "flac" => {
+            let name = format.to_ascii_uppercase();
+            (format!("Invalid audio stream. Exactly one {name} audio stream is required."), "Invalid argument", 234)
+        }
+        "ogg" | "oga" | "ogv" | "opus" | "spx" => {
+            (format!("Unsupported codec id in stream {index}"), "Invalid argument", 234)
+        }
+        "wav" => (format!("Codec {codec} not supported in WAVE format"), "Function not implemented", 178),
+        "avi" => (String::new(), "Operation not permitted", 255),
+        "gif" => (String::from("gif muxer supports only codec gif for type video"), "Invalid argument", 234),
+        "adts" => (String::from("adts muxer supports only codec aac for type audio"), "Invalid argument", 234),
+        "h264" | "hevc" | "ac3" | "eac3" => {
+            (format!("{format} muxer does not support any stream of type {}", media.name()), "Invalid argument", 234)
+        }
+        _ => (
+            format!(
+                "Could not find tag for codec {codec} in stream #{index}, codec not currently supported in container"
+            ),
+            "Invalid argument",
+            234,
+        ),
+    };
+    let mut lines = Vec::new();
+    if !line.is_empty() {
+        lines.push(format!("{} {line}", ctx(format)));
+    }
+    lines.push(format!(
+        "{} Could not write header (incorrect codec parameters ?): {why}",
+        ctx(&format!("out#0/{format}"))
+    ));
+    (lines, code)
 }
 
 impl PlanNote {
     fn failure(self, cl: &CommandLine, e: &Error) -> crate::fail::Failure {
         use crate::fail::{describe, detail, Failure};
         let (what, code) = describe(e);
+        let code = self.code.unwrap_or(code);
         let mut lines = self.lines;
         let msg = detail(e).unwrap_or("");
         if lines.is_empty() {
@@ -887,6 +936,15 @@ fn build_plan(
             })?,
         };
         let octx = ctx(&format!("out#{oi}/{}", format.name));
+        for o in fo.all("frames") {
+            if o.value.trim().parse::<f64>().is_err() {
+                let mut n = note.borrow_mut();
+                let spec = if o.spec.is_empty() { String::new() } else { format!(":{}", o.spec) };
+                n.lines.push(format!("Expected number for frames{spec} but found: {}", o.value));
+                n.parsing = true;
+                return Err(Error::arg(""));
+            }
+        }
         let say = |line: String, parsing: bool| {
             let mut n = note.borrow_mut();
             n.lines.push(line);
@@ -957,7 +1015,12 @@ fn build_plan(
                 if sel.is_empty() && !optional {
                     return Err(bad_map(format!(
                         "Stream map '{}' matches no streams.\nTo ignore this, add a trailing '?' to the map.",
-                        m.value
+                        // (ffmpeg names what follows the stream index, mostly nothing)
+                        match v.split_once(':') {
+                            Some((_, rest)) if rest.parse::<usize>().is_ok() => "",
+                            Some((_, rest)) => rest,
+                            None => "",
+                        }
                     )));
                 }
                 for (f, s) in sel {
@@ -1009,6 +1072,19 @@ fn build_plan(
             }
         }
 
+        let no_encoder = |id: StreamIdent| {
+            let c = ctx(&format!("{}ost#{oi}:{}", id.media.letter(), id.index));
+            say(
+                format!(
+                    "{c} Automatic encoder selection failed Default encoder for format {} (codec none) is probably \
+                     disabled. Please choose an encoder manually.",
+                    format.name
+                ),
+                false,
+            );
+            say(format!("{c} Error selecting an encoder"), false);
+            Error::not_found("encoder")
+        };
         let mut streams: Vec<OutStreamPlan> = Vec::new();
         for (source, media, explicit) in picks {
             if disabled(media) {
@@ -1039,8 +1115,17 @@ fn build_plan(
             };
             let plan = match (media, requested) {
                 (_, Some("copy")) => {
-                    let id = src_codec
-                        .ok_or_else(|| Error::arg("streams produced by a filtergraph cannot be stream-copied"))?;
+                    let id = src_codec.ok_or_else(|| {
+                        say(
+                            format!(
+                                "{} Streamcopy requested for output stream fed from a complex filtergraph. Filtering \
+                                 and streamcopy cannot be used together.",
+                                ctx(&format!("{}ost#{oi}:{}", media.letter(), ident.index))
+                            ),
+                            false,
+                        );
+                        Error::arg("")
+                    })?;
                     Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: id, sub_from: None })
                 }
                 (MediaType::Video | MediaType::Audio, Some(name)) => {
@@ -1065,11 +1150,7 @@ fn build_plan(
                     let id = default_id();
                     if id == CodecId::Unknown {
                         if explicit {
-                            return Err(Error::arg(format!(
-                                "the '{}' format cannot store {} streams",
-                                format.name,
-                                media.name()
-                            )));
+                            return Err(no_encoder(ident));
                         }
                         None
                     } else {
@@ -1093,10 +1174,7 @@ fn build_plan(
                     };
                     if target == CodecId::Unknown {
                         if explicit {
-                            return Err(Error::arg(format!(
-                                "the '{}' format cannot store subtitle streams",
-                                format.name
-                            )));
+                            return Err(no_encoder(ident));
                         }
                         None
                     } else if target == src {
@@ -1136,13 +1214,28 @@ fn build_plan(
                 }
             };
             let Some(plan) = plan else { continue };
-            if !format.supports_codec(plan.codec_id) {
+            {
+                let name = plan.encoder.map_or("copy", |e| e.name);
+                let c = ctx(&format!("{}ost#{oi}:{}/{name}", media.letter(), ident.index));
+                if let Some(line) = bad_stream_option(fo, ident, plan.encoder.is_none(), &c) {
+                    say(line, false);
+                    return Err(Error::arg(""));
+                }
+            }
+            // ffmpeg copies text subtitles as they are, and MP4 has no place for SubRip
+            let foreign_text = requested == Some("copy")
+                && matches!(format.name, "mp4" | "mov" | "ipod" | "3gp" | "3g2")
+                && matches!(plan.codec_id, CodecId::Subrip | CodecId::Text);
+            if foreign_text || !format.supports_codec(plan.codec_id) {
                 if explicit || requested.is_some() {
+                    let (mut lines, code) = cannot_store(format.name, plan.codec_id, media, streams.len());
+                    let mut n = note.borrow_mut();
+                    n.tail = lines.pop().map(|l| l.replace("out#0/", &format!("out#{oi}/")));
+                    n.lines.extend(lines);
+                    n.code = Some(code);
                     return Err(Error::arg(format!(
-                        "the '{}' format cannot store '{}' streams{}",
-                        format.name,
-                        plan.codec_id,
-                        if plan.encoder.is_none() { " (stream copy)" } else { "" }
+                        "the '{}' format cannot store '{}' streams",
+                        format.name, plan.codec_id
                     )));
                 }
                 continue;
@@ -1263,6 +1356,28 @@ fn build_plan(
         }
     }
     Ok(Plan { outputs, graphs })
+}
+
+/// What is wrong with the options of an output stream, in ffmpeg's words.
+fn bad_stream_option(fo: &FileOpts, id: StreamIdent, copy: bool, c: &str) -> Option<String> {
+    if copy && matches!(id.media, MediaType::Video | MediaType::Audio) {
+        let f = fo.get_for("filter", id).filter(|f| !f.trim().is_empty())?;
+        return Some(format!(
+            "{c} Filtergraph '{f}' was specified, but codec copy was selected. Filtering and streamcopy cannot be \
+             used together."
+        ));
+    }
+    if id.media != MediaType::Video {
+        return None;
+    }
+    if let Some(r) = fo.get_for("r", id).filter(|r| !Rational::parse(r).is_some_and(|r| r.is_valid())) {
+        return Some(format!("{c} Invalid framerate value: {r}"));
+    }
+    if let Some(s) = fo.get_for("s", id).filter(|s| fffmpeg_raw::rawvideo::parse_size(s).is_none()) {
+        return Some(format!("{c} Invalid frame size: {s}."));
+    }
+    let fmt = fo.get_for("pix_fmt", id).filter(|f| PixelFormat::parse(f).is_none())?;
+    Some(format!("{c} Unknown pixel format requested: {fmt}."))
 }
 
 /// The filters that undo a stream's rotation tag, when automatic rotation applies to it.
@@ -3467,8 +3582,9 @@ impl MuxState {
             // ffmpeg's verdict on a stream the container cannot take: EINVAL, in these words
             Error::Unsupported(m) | Error::InvalidArgument(m) | Error::InvalidData(m) => {
                 let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
+                let own = crate::fail::ctx(&self.job.format_name);
                 Error::arg(format!(
-                    "{c} {m}\n{c} Could not write header (incorrect codec parameters ?): Invalid argument"
+                    "{own} {m}\n{c} Could not write header (incorrect codec parameters ?): Invalid argument"
                 ))
             }
             e => annotate(&self.job.url, e),
@@ -3983,7 +4099,23 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     for o in &plan.outputs {
         // The null muxer writes nowhere: its name (`-`, `/dev/null`, `NUL`) is never a file.
         if !dry_run && o.format.name != "null" {
-            if let Err(f) = confirm_overwrite(&o.url, cl) {
+            let same = |a: &str, b: &str| {
+                let file = |u: &str| std::fs::canonicalize(u.strip_prefix("file:").unwrap_or(u)).ok();
+                file(a).filter(|p| p.is_file()).is_some_and(|p| Some(p) == file(b))
+            };
+            let twin = cl.inputs.iter().position(|i| i.get("f") != Some("lavfi") && same(&i.url, &o.url));
+            let checked = confirm_overwrite(&o.url, cl).and_then(|()| match twin {
+                Some(i) => Err(Failure {
+                    code: 234,
+                    text: format!(
+                        "Output {0} same as Input #{i} - exiting\nError opening output file {0}.\nError opening output \
+                         files: Invalid argument",
+                        o.url
+                    ),
+                }),
+                None => Ok(()),
+            });
+            if let Err(f) = checked {
                 let e = Error::arg(f.text.lines().next().unwrap_or("").to_string());
                 shared.give_up(f);
                 return Err(e);
@@ -3992,6 +4124,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     }
     // From here on a failure while setting up belongs to the output it happens in.
     let setup = std::cell::Cell::new(0usize);
+    let formats: Vec<&str> = plan.outputs.iter().map(|o| o.format.name).collect();
     let r = run_plan(cl, reg, &shared, inputs, plan, started, &setup);
     if r.is_ok() && !dry_run {
         for name in fffmpeg_core::options::unread_options() {
@@ -4009,8 +4142,11 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
             (Error::Io(_), None) => {
                 let o = cl.outputs.get(setup.get());
                 let fmt = o.and_then(|o| o.get("f").map(str::to_string)).unwrap_or_default();
-                let name =
-                    if fmt.is_empty() { format!("out#{}", setup.get()) } else { format!("out#{}/{fmt}", setup.get()) };
+                let name = match formats.get(setup.get()) {
+                    _ if !fmt.is_empty() => format!("out#{}/{fmt}", setup.get()),
+                    Some(f) => format!("out#{}/{f}", setup.get()),
+                    None => format!("out#{}", setup.get()),
+                };
                 let c = crate::fail::ctx(&name);
                 let mut lines: Vec<String> = crate::fail::io_detail(e, o.map_or("", |o| o.url.as_str()))
                     .map(|more| format!("{c} {more}"))
@@ -4895,7 +5031,12 @@ fn run_plan(
         let code = shared.exit_code.load(Ordering::SeqCst);
         shared.give_up(crate::fail::Failure {
             code: if code == 0 { 1 } else { code },
-            text: format!("{msg}\nConversion failed!"),
+            // (a muxer that refuses its streams has said it all, as in ffmpeg)
+            text: if msg.contains("Could not write header") {
+                msg.clone()
+            } else {
+                format!("{msg}\nConversion failed!")
+            },
         });
         return Err(Error::InvalidData(msg));
     }

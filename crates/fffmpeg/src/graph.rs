@@ -64,7 +64,7 @@ pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
             name.truncate(at);
         }
         if name.is_empty() {
-            return Err(Error::arg(format!("missing filter name in filtergraph '{desc}'")));
+            return Err(Error::not_found("no such filter: ''"));
         }
         skip_ws(&mut i);
         let mut args = String::new();
@@ -565,6 +565,28 @@ fn frame_secs(f: &Frame) -> Option<f64> {
     f.pts().map(|p| p as f64 * f.time_base().as_f64())
 }
 
+/// The options of ffmpeg's filters, one filter to a line: `name option option ...`.
+const FILTER_OPTIONS: &str = include_str!("filter_options.txt");
+
+/// An option the filter did not ask for: an error, as in ffmpeg, unless ffmpeg's filter has
+/// it. Then it is something missing here, which must not pass in silence either.
+fn check_options(filter: &str, opts: &fffmpeg_core::Options, positional: &[&str], read: &[String]) -> Result<()> {
+    let given: Vec<String> = opts.iter().map(|(k, _)| k.to_string()).collect();
+    let unread = given.iter().filter(|k| !read.contains(k) && !positional.contains(&k.as_str()));
+    for key in unread {
+        let mut lines = FILTER_OPTIONS.lines().map(|l| l.split(' '));
+        let Some(mut known) = lines.find_map(|mut l| (l.next() == Some(filter)).then_some(l)) else { continue };
+        if !known.any(|k| k == key) {
+            return Err(Error::not_found(format!(
+                "{} Error applying option '{key}' to filter '{filter}': Option not found",
+                crate::fail::ctx("fc#-1")
+            )));
+        }
+        crate::log_warn!("Option '{key}' of filter '{filter}' is not implemented: it is ignored.");
+    }
+    Ok(())
+}
+
 impl Graph {
     /// Build an (unconfigured) graph from a description.
     pub fn parse(desc: &str, reg: &Registry) -> Result<Graph> {
@@ -610,7 +632,11 @@ impl Graph {
                     }
                     None => None,
                 };
-                let filter = (desc.make)(&opts).map_err(|e| match e {
+                let (filter, read) = fffmpeg_core::options::record_options(|| (desc.make)(&opts));
+                if let Some(read) = read {
+                    check_options(&pf.name, &opts, desc.positional, &read)?;
+                }
+                let filter = filter.map_err(|e| match e {
                     Error::NotFound(m) => Error::NotFound(m),
                     other => Error::arg(format!("filter '{}': {}", pf.name, other)),
                 })?;

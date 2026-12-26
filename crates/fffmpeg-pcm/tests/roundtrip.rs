@@ -41,6 +41,10 @@ fn every_container_and_codec_round_trips() {
     meta.set("title", "Round trip");
     for (format, codecs) in formats(&reg) {
         for codec in codecs {
+            if matches!(codec, Aac | Ac3 | Eac3 | Flac | Mp3 | Mp2) {
+                // (WAV takes copies of these; their encoders are in other crates)
+                continue;
+            }
             for ch in [1usize, 2, 5] {
                 if codec == AdpcmMs && ch > 2 {
                     continue;

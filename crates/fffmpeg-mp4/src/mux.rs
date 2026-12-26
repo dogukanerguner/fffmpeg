@@ -585,9 +585,8 @@ impl Mp4Muxer {
             Ok(())
         } else {
             Err(Error::arg(format!(
-                "Could not find tag for codec {} in stream #{index}, codec not currently supported in container ({})",
+                "Could not find tag for codec {} in stream #{index}, codec not currently supported in container",
                 p.codec_id.name(),
-                self.mode.name()
             )))
         }
     }

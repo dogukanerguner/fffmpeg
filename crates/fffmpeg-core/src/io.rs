@@ -239,9 +239,7 @@ impl Input {
             };
             return match handler {
                 Some(open) => open(url, options),
-                None => {
-                    Err(Error::unsupported(format!("{url}: the '{scheme}' protocol is not available in this build")))
-                }
+                None => Err(Error::not_found(format!("{url}: the '{scheme}' protocol is not available in this build"))),
             };
         }
         let path = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(url);
@@ -773,7 +771,7 @@ impl Output {
             };
             return match handler {
                 Some(open) => open(url, options),
-                None => Err(Error::unsupported(format!(
+                None => Err(Error::not_found(format!(
                     "{url}: the '{scheme}' protocol is not available for output in this build"
                 ))),
             };

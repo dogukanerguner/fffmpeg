@@ -58,12 +58,16 @@ pub fn describe(e: &Error) -> (String, u8) {
         Error::Unsupported(_) => (String::from("Not yet implemented in FFFmpeg, patches welcome"), 176),
         Error::NotFound(m) => {
             let l = m.to_ascii_lowercase();
-            let what = if l.contains("encoder") {
+            let what = if l.contains("option not found") {
+                "Option not found"
+            } else if l.contains("encoder") {
                 "Encoder not found"
             } else if l.contains("decoder") {
                 "Decoder not found"
             } else if l.contains("filter") {
                 "Filter not found"
+            } else if l.contains("protocol") {
+                "Protocol not found"
             } else if l.contains("muxer") || l.contains("output format") {
                 return (String::from("Invalid argument"), 234);
             } else if l.contains("demuxer") || l.contains("input format") {
@@ -135,6 +139,9 @@ impl Failure {
                 text.push_str(&format!("{c} {more}\n"));
             }
             text.push_str(&format!("{c} Error opening input: {what}\n"));
+            if what == "Protocol not found" {
+                text.push_str(&format!("{c} Did you mean file:{url}?\n"));
+            }
         }
         text.push_str(&format!("Error {stage} input file {url}.\nError opening input files: {what}"));
         Failure { code, text }

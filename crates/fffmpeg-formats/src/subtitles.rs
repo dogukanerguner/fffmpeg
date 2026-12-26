@@ -430,6 +430,7 @@ fn parse_markup(text: &str, webvtt: bool, out: &mut Vec<Piece>) {
                         // ... and tags nobody knows, which are left out. A mail address in
                         // angle brackets is not a tag.
                         let end = attrs.is_empty() || attrs.starts_with(char::is_whitespace);
+                        let end = end && !rest[1..].starts_with(' ');
                         if (!name.is_empty() && end) || (webvtt && !closing && stamp()) {
                             Some(Vec::new())
                         } else {

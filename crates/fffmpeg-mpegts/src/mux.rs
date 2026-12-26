@@ -1087,8 +1087,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_codec() {
+    fn unsupported_codec_is_private_data() {
         let st = Stream::new(0, fffmpeg_core::CodecParameters::new(CodecId::Vp9), TS_TIME_BASE);
-        assert!(TsWriter::new(&[st], &Metadata::new(), &Options::new()).is_err());
+        // like ffmpeg: what MPEG-TS has no stream type for goes in as private data
+        assert!(TsWriter::new(&[st], &Metadata::new(), &Options::new()).is_ok());
     }
 }

@@ -502,6 +502,8 @@ const SELECT_VARS: &[&str] = &[
 ];
 
 pub struct Select {
+    /// `aselect`: whole audio frames are kept or left out.
+    audio: bool,
     expr: Expr,
     outputs: usize,
     uses_scene: bool,
@@ -550,12 +552,21 @@ fn luma_bytes(f: &VideoFrame, out: &mut Vec<u8>) {
 }
 
 pub fn make_select(o: &Options) -> Result<Box<dyn Filter>> {
+    select(o, false)
+}
+
+pub fn make_aselect(o: &Options) -> Result<Box<dyn Filter>> {
+    select(o, true)
+}
+
+fn select(o: &Options, audio: bool) -> Result<Box<dyn Filter>> {
     let text = get(o, &["expr", "e"]).unwrap_or("1");
     let outputs = util::get_i64(o, &["outputs", "n"], 1)?;
     if !(1..=64).contains(&outputs) {
         return Err(Error::arg("select: outputs must be in 1..64"));
     }
     Ok(Box::new(Select {
+        audio,
         expr: Expr::parse(text, SELECT_VARS)?,
         outputs: outputs as usize,
         uses_scene: text.contains("scene"),
@@ -567,6 +578,73 @@ pub fn make_select(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Select {
+    fn media(&self) -> MediaType {
+        if self.audio {
+            MediaType::Audio
+        } else {
+            MediaType::Video
+        }
+    }
+
+    /// The output the frame at `pts` goes to, `None` for none of them.
+    fn choose(&mut self, pts: Option<i64>, tb: f64) -> Option<usize> {
+        let pts = pts.map_or(f64::NAN, |p| p as f64);
+        let v = &mut self.vars;
+        v[0] = tb;
+        v[1] = pts;
+        v[5] = pts * tb;
+        if v[2].is_nan() {
+            v[2] = pts;
+            v[6] = pts * tb;
+        }
+        let res = self.expr.eval(v);
+        let selected = if res == 0.0 {
+            None
+        } else if res.is_nan() || res < 0.0 {
+            Some(0)
+        } else {
+            Some(((res.ceil() as usize).saturating_sub(1)).min(self.outputs - 1))
+        };
+        v[3] = pts;
+        v[7] = pts * tb;
+        if selected.is_some() {
+            v[4] = pts;
+            v[8] = pts * tb;
+            v[30] = v[28];
+            v[29] += 1.0;
+        }
+        v[28] += 1.0;
+        selected
+    }
+
+    /// The expression is asked for every frame ffmpeg would have seen; several of them
+    /// may travel in one block here.
+    fn push_audio(&mut self, a: fffmpeg_core::AudioFrame, out: &mut FilterOutput) {
+        let whole = [a.samples() as u32];
+        let known = a.blocks.iter().map(|b| *b as usize).sum::<usize>() == a.samples();
+        let blocks = if known { a.blocks.clone() } else { whole.to_vec() };
+        let per_sample = Rational::new(1, a.sample_rate.max(1) as i64);
+        let mut at = 0usize;
+        for n in blocks.into_iter().map(|n| n as usize).filter(|n| *n > 0) {
+            let pts = a.pts.map(|t| t + rescale(at as i64, per_sample, a.time_base));
+            self.vars[31] = 1.0;
+            self.vars[38] = n as f64;
+            if let Some(pad) = self.choose(pts, a.time_base.as_f64()) {
+                self.vars[37] += n as f64;
+                let mut part = fffmpeg_core::AudioFrame::new(a.data.slice(at, n), a.sample_rate);
+                part.pts = pts;
+                part.time_base = a.time_base;
+                part.channel_mask = a.channel_mask;
+                part.downmix = a.downmix;
+                part.int_gain = a.int_gain;
+                part.planar_float = a.planar_float;
+                part.metadata = a.metadata.clone();
+                out.push((pad, Frame::Audio(part)));
+            }
+            at += n;
+        }
+    }
+
     fn scene_score(&mut self, f: &VideoFrame) -> f64 {
         let mut cur = Vec::with_capacity(self.prev_luma.len());
         luma_bytes(f, &mut cur);
@@ -585,10 +663,10 @@ impl Select {
 
 impl Filter for Select {
     fn inputs(&self) -> Vec<MediaType> {
-        vec![MediaType::Video]
+        vec![self.media()]
     }
     fn outputs(&self) -> Vec<MediaType> {
-        vec![MediaType::Video; self.outputs]
+        vec![self.media(); self.outputs]
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let inp = first_input(inputs, "select")?;
@@ -609,26 +687,25 @@ impl Filter for Select {
         v[34] = f64::NAN;
         v[35] = inp.height as f64;
         v[36] = inp.width as f64;
+        if self.audio {
+            v[37] = 0.0;
+            v[39] = inp.sample_rate as f64;
+        }
         self.prev_luma.clear();
         self.prev_mafd = 0.0;
         Ok(vec![inp.clone(); self.outputs])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        if let Frame::Audio(a) = frame {
+            self.push_audio(a, out);
+            return Ok(());
+        }
         let mut f = frame.into_video()?;
         let scene = if self.uses_scene { self.scene_score(&f) } else { 0.0 };
         if self.uses_scene {
             fffmpeg_core::frame::meta_set(&mut f.metadata, "lavfi.scene_score", format!("{scene:.6}"));
         }
-        let tb = f.time_base.as_f64();
-        let pts = f.pts.map_or(f64::NAN, |p| p as f64);
         let v = &mut self.vars;
-        v[0] = tb;
-        v[1] = pts;
-        v[5] = pts * tb;
-        if v[2].is_nan() {
-            v[2] = pts;
-            v[6] = pts * tb;
-        }
         v[9] = match f.pict_type {
             PictureType::I => 1.0,
             PictureType::P => 2.0,
@@ -637,23 +714,7 @@ impl Filter for Select {
         };
         v[31] = f.key as u8 as f64;
         v[33] = scene;
-        let res = self.expr.eval(v);
-        let selected = if res == 0.0 {
-            None
-        } else if res.is_nan() || res < 0.0 {
-            Some(0)
-        } else {
-            Some(((res.ceil() as usize).saturating_sub(1)).min(self.outputs - 1))
-        };
-        v[3] = pts;
-        v[7] = pts * tb;
-        if selected.is_some() {
-            v[4] = pts;
-            v[8] = pts * tb;
-            v[30] = v[28];
-            v[29] += 1.0;
-        }
-        v[28] += 1.0;
+        let selected = self.choose(f.pts, f.time_base.as_f64());
         if let Some(pad) = selected {
             out.push((pad, Frame::Video(f)));
         }

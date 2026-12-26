@@ -1,0 +1,1684 @@
+# Second round: areas the first corpora touched only lightly (subtitles, DASH/HLS options,
+# FLV, image sequences, audio containers and covers, filter graphs with several outputs,
+# chapters, movflags, sync and seek options, errors, broken files, wrapper tools).
+
+# ======================================================== subtitles: soft, copied, converted
+@r2-sub-srt-to-mp4 [subs] exact:out.mp4 stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -map 0 -map 1 -c copy -c:s mov_text out.mp4
+ffmpeg -v error -i out.mp4 -map 0:s -f srt -
+
+@r2-sub-srt-to-mkv-srt [subs] exact:out.mkv stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -map 0:v -map 0:a -map 1 -c copy -c:s srt out.mkv
+ffmpeg -v error -i out.mkv -map 0:s -f srt -
+
+@r2-sub-srt-to-mkv-ass [subs] exact:out.mkv stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -map 0:v -map 0:a -map 1 -c copy -c:s ass out.mkv
+ffmpeg -v error -i out.mkv -map 0:s -f srt -
+
+@r2-sub-srt-to-webvtt [subs] text:out.vtt
+ffmpeg -y -loglevel error -i $IN/subs.srt out.vtt
+
+@r2-sub-srt-to-srt [subs] text:out.srt
+ffmpeg -y -loglevel error -i $IN/subs.srt out.srt
+
+@r2-sub-srt-to-ass-events [subs] stdout
+ffmpeg -v error -i $IN/subs.srt -f ass - | grep -E '^(Dialogue|Format|Style)'
+
+@r2-sub-srt-ss-t [subs] stdout
+ffmpeg -v error -ss 1 -t 2 -i $IN/subs.srt -f srt -
+
+@r2-sub-srt-out-ss [subs] stdout
+ffmpeg -v error -i $IN/subs.srt -ss 2 -f srt -
+
+@r2-sub-ass-to-mp4 [subs] exact:out.mp4 stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.ass -map 0 -map 1 -c copy -c:s mov_text out.mp4
+ffmpeg -v error -i out.mp4 -map 0:s -f srt -
+
+@r2-sub-ass-to-mkv-srt [subs] exact:out.mkv stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.ass -map 0:v -map 0:a -map 1 -c copy -c:s srt out.mkv
+ffmpeg -v error -i out.mkv -map 0:s -f srt -
+
+@r2-sub-ass-to-mkv-ass [subs] exact:out.mkv stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.ass -map 0:v -map 0:a -map 1 -c copy -c:s ass out.mkv
+ffmpeg -v error -i out.mkv -map 0:s -f srt -
+
+@r2-sub-ass-to-webvtt [subs] text:out.vtt
+ffmpeg -y -loglevel error -i $IN/subs.ass out.vtt
+
+@r2-sub-ass-to-srt [subs] text:out.srt
+ffmpeg -y -loglevel error -i $IN/subs.ass out.srt
+
+@r2-sub-ass-to-ass-events [subs] stdout
+ffmpeg -v error -i $IN/subs.ass -f ass - | grep -E '^(Dialogue|Format|Style)'
+
+@r2-sub-ass-ss-t [subs] stdout
+ffmpeg -v error -ss 1 -t 2 -i $IN/subs.ass -f srt -
+
+@r2-sub-ass-out-ss [subs] stdout
+ffmpeg -v error -i $IN/subs.ass -ss 2 -f srt -
+
+@r2-sub-vtt-to-mp4 [subs] exact:out.mp4 stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.vtt -map 0 -map 1 -c copy -c:s mov_text out.mp4
+ffmpeg -v error -i out.mp4 -map 0:s -f srt -
+
+@r2-sub-vtt-to-mkv-srt [subs] exact:out.mkv stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.vtt -map 0:v -map 0:a -map 1 -c copy -c:s srt out.mkv
+ffmpeg -v error -i out.mkv -map 0:s -f srt -
+
+@r2-sub-vtt-to-mkv-ass [subs] exact:out.mkv stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.vtt -map 0:v -map 0:a -map 1 -c copy -c:s ass out.mkv
+ffmpeg -v error -i out.mkv -map 0:s -f srt -
+
+@r2-sub-vtt-to-webvtt [subs] text:out.vtt
+ffmpeg -y -loglevel error -i $IN/subs.vtt out.vtt
+
+@r2-sub-vtt-to-srt [subs] text:out.srt
+ffmpeg -y -loglevel error -i $IN/subs.vtt out.srt
+
+@r2-sub-vtt-to-ass-events [subs] stdout
+ffmpeg -v error -i $IN/subs.vtt -f ass - | grep -E '^(Dialogue|Format|Style)'
+
+@r2-sub-vtt-ss-t [subs] stdout
+ffmpeg -v error -ss 1 -t 2 -i $IN/subs.vtt -f srt -
+
+@r2-sub-vtt-out-ss [subs] stdout
+ffmpeg -v error -i $IN/subs.vtt -ss 2 -f srt -
+
+@r2-sub-mkv-copy-keeps-codec [subs] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.ass -map 0 -map 1 -c:v copy -c:a copy -c:s copy out.mkv
+
+@r2-sub-mkv-default-codec [subs] probe:out.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -c:v copy -c:a copy out.mkv
+
+@r2-sub-mp4-lang-title [subs] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -c copy -c:s mov_text -metadata:s:s:0 language=tur -metadata:s:s:0 title=Turkish out.mp4
+
+@r2-sub-mkv-two-langs [subs] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -i $IN/subs.ass -map 0:v -map 0:a -map 1 -map 2 -c copy -metadata:s:s:0 language=eng -metadata:s:s:1 language=fra out.mkv
+
+@r2-sub-mkv-default-disp [subs] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -map 0 -map 1 -c copy -disposition:s:0 default out.mkv
+
+@r2-sub-mkv-forced-disp [subs] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -map 0 -map 1 -c copy -disposition:s:0 default+forced out.mkv
+
+@r2-sub-mp4-forced-disp [subs] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -map 0 -map 1 -c copy -c:s mov_text -disposition:s:0 forced out.mp4
+
+@r2-sub-extract-first [subs] text:o.srt
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0:s:0 o.srt
+
+@r2-sub-extract-copy [subs] text:o.srt
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0:s:0 -c copy o.srt
+
+@r2-sub-extract-vtt [subs] text:o.vtt
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0:s:0 o.vtt
+
+@r2-sub-extract-mp4-vtt [subs] text:o.vtt
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:s:0 -c:s webvtt o.vtt
+
+@r2-sub-extract-pipe [subs] stdout
+ffmpeg -loglevel error -i $IN/multi.mkv -map 0:s:0 -f webvtt pipe:1
+
+@r2-sub-stdin-srt-vtt [subs] stdout
+cat $IN/subs.srt | ffmpeg -loglevel error -f srt -i pipe:0 -f webvtt pipe:1
+
+@r2-sub-drop-sn [subs] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0 -c copy -sn out.mkv
+
+@r2-sub-mkv-to-mp4-movtext [subs] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0 -c copy -c:s mov_text out.mp4
+
+@r2-sub-mp4-to-mkv-srt [subs] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -map 0:s -c copy -c:s srt out.mkv
+
+@r2-sub-mp4-copy-subs [subs] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -map 0:s -c copy out.mp4
+
+@r2-sub-webm-vtt [subs] exact:out.webm
+ffmpeg -y -loglevel error -i $IN/src.webm -i $IN/subs.vtt -map 0 -map 1 -c copy -c:s webvtt out.webm
+
+@r2-sub-burn-subtitles [subs] smoke
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf subtitles=$IN/subs.srt -c:a copy out.mp4
+
+@r2-sub-burn-ass [subs] smoke
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf ass=$IN/subs.ass -c:a copy out.mp4
+
+@r2-sub-burn-force-style [subs] smoke
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt:force_style='FontSize=24,PrimaryColour=&H00FFFF&'" -c:a copy out.mp4
+
+@r2-sub-itsoffset [subs] stdout
+ffmpeg -v error -itsoffset 1.5 -i $IN/subs.srt -f srt -
+
+@r2-sub-itsoffset-negative [subs] stdout
+ffmpeg -v error -itsoffset -1 -i $IN/subs.srt -f srt -
+
+@r2-sub-metadata-sub-stream [subs] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0:s -c copy -metadata:s:s:0 title=Full o.mkv
+ffprobe -v error -show_entries stream_tags=title,language -of csv o.mkv
+
+@r2-sub-text-tags-srt [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<b>bold</b> and <i>it <u>under</u></i>' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-text-tags-movtext [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<b>bold</b> and <i>it <u>under</u></i>' > a.srt
+ffmpeg -v error -i a.srt -c:s mov_text o.mp4; ffmpeg -v error -i o.mp4 -f srt -
+
+@r2-sub-text-tags-ass [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<b>bold</b> and <i>it <u>under</u></i>' > a.srt
+ffmpeg -v error -i a.srt -f ass - | grep Dialogue
+
+@r2-sub-text-font-srt [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<font color="#ff0000">red</font> <font color="blue" size="20">x</font>' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-text-font-movtext [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<font color="#ff0000">red</font> <font color="blue" size="20">x</font>' > a.srt
+ffmpeg -v error -i a.srt -c:s mov_text o.mp4; ffmpeg -v error -i o.mp4 -f srt -
+
+@r2-sub-text-font-ass [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<font color="#ff0000">red</font> <font color="blue" size="20">x</font>' > a.srt
+ffmpeg -v error -i a.srt -f ass - | grep Dialogue
+
+@r2-sub-text-an-srt [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '{\\an8}top text' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-text-an-movtext [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '{\\an8}top text' > a.srt
+ffmpeg -v error -i a.srt -c:s mov_text o.mp4; ffmpeg -v error -i o.mp4 -f srt -
+
+@r2-sub-text-an-ass [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '{\\an8}top text' > a.srt
+ffmpeg -v error -i a.srt -f ass - | grep Dialogue
+
+@r2-sub-text-entities-srt [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' 'A &amp; B &lt;x&gt;' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-text-entities-movtext [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' 'A &amp; B &lt;x&gt;' > a.srt
+ffmpeg -v error -i a.srt -c:s mov_text o.mp4; ffmpeg -v error -i o.mp4 -f srt -
+
+@r2-sub-text-entities-ass [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' 'A &amp; B &lt;x&gt;' > a.srt
+ffmpeg -v error -i a.srt -f ass - | grep Dialogue
+
+@r2-sub-text-unclosed-srt [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<i>open text' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-text-unclosed-movtext [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<i>open text' > a.srt
+ffmpeg -v error -i a.srt -c:s mov_text o.mp4; ffmpeg -v error -i o.mp4 -f srt -
+
+@r2-sub-text-unclosed-ass [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' '<i>open text' > a.srt
+ffmpeg -v error -i a.srt -f ass - | grep Dialogue
+
+@r2-sub-text-brackets-srt [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' 'a < b and c > d' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-text-brackets-movtext [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' 'a < b and c > d' > a.srt
+ffmpeg -v error -i a.srt -c:s mov_text o.mp4; ffmpeg -v error -i o.mp4 -f srt -
+
+@r2-sub-text-brackets-ass [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:01,500\n%b\n\n' 'a < b and c > d' > a.srt
+ffmpeg -v error -i a.srt -f ass - | grep Dialogue
+
+@r2-sub-crlf-srt [subs] stdout
+printf '1\r\n00:00:00,500 --> 00:00:01,500\r\nline one\r\nline two\r\n\r\n2\r\n00:00:02,000 --> 00:00:03,000\r\nnext\r\n' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-bom-srt [subs] stdout
+printf '\357\273\2771\n00:00:00,500 --> 00:00:01,500\nhello\n' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-dot-millis-srt [subs] stdout
+printf '1\n00:00:00.500 --> 00:00:01.500\nhello\n' > a.srt
+ffmpeg -v error -i a.srt -f srt -
+
+@r2-sub-overlap-fix [subs] stdout
+printf '1\n00:00:00,500 --> 00:00:03,000\none\n\n2\n00:00:02,000 --> 00:00:04,000\ntwo\n\n' > a.srt
+ffmpeg -v error -fix_sub_duration -i a.srt -f srt - | head -3
+
+@r2-sub-ffprobe-srt [subs] stdout
+ffprobe -v error -show_entries packet=pts_time,duration_time,size -of csv $IN/subs.srt
+
+@r2-sub-ffprobe-vtt [subs] stdout
+ffprobe -v error -show_streams -of json $IN/subs.vtt
+
+@r2-sub-ffprobe-ass [subs] stdout
+ffprobe -v error -show_entries stream=codec_name,codec_type,time_base:format=format_name,duration -of json $IN/subs.ass
+
+@r2-sub-count-packets [subs] stdout
+ffprobe -v error -select_streams s -count_packets -show_entries stream=nb_read_packets -of csv=p=0 $IN/multi.mkv
+
+# ==================================================================== DASH and HLS packaging
+@r2-dash-default [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash  out.mpd
+
+@r2-dash-default-readable [segment] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash  out.mpd
+cat $(ls *.m4s out-stream*.mp4 2>/dev/null | grep -E 'init.*0|chunk.*stream0|chunk-0|out-stream0') > v.mp4; ffprobe -v error -count_packets -show_entries stream=codec_name,width,nb_read_packets -of csv v.mp4
+
+@r2-dash-segdur [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -seg_duration 2 out.mpd
+
+@r2-dash-segdur-readable [segment] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -seg_duration 2 out.mpd
+cat $(ls *.m4s out-stream*.mp4 2>/dev/null | grep -E 'init.*0|chunk.*stream0|chunk-0|out-stream0') > v.mp4; ffprobe -v error -count_packets -show_entries stream=codec_name,width,nb_read_packets -of csv v.mp4
+
+@r2-dash-fragdur [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -seg_duration 2 -frag_duration 0.5 out.mpd
+
+@r2-dash-template [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -use_template 1 -use_timeline 1 out.mpd
+
+@r2-dash-no-timeline [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -use_template 1 -use_timeline 0 out.mpd
+
+@r2-dash-list [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -use_template 0 -use_timeline 0 out.mpd
+
+@r2-dash-list-readable [segment] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -use_template 0 -use_timeline 0 out.mpd
+cat $(ls *.m4s out-stream*.mp4 2>/dev/null | grep -E 'init.*0|chunk.*stream0|chunk-0|out-stream0') > v.mp4; ffprobe -v error -count_packets -show_entries stream=codec_name,width,nb_read_packets -of csv v.mp4
+
+@r2-dash-names [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -init_seg_name 'init-$RepresentationID$.m4s' -media_seg_name 'chunk-$RepresentationID$-$Number%05d$.m4s' out.mpd
+
+@r2-dash-names-readable [segment] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -init_seg_name 'init-$RepresentationID$.m4s' -media_seg_name 'chunk-$RepresentationID$-$Number%05d$.m4s' out.mpd
+cat $(ls *.m4s out-stream*.mp4 2>/dev/null | grep -E 'init.*0|chunk.*stream0|chunk-0|out-stream0') > v.mp4; ffprobe -v error -count_packets -show_entries stream=codec_name,width,nb_read_packets -of csv v.mp4
+
+@r2-dash-adaptation [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -adaptation_sets 'id=0,streams=v id=1,streams=a' out.mpd
+
+@r2-dash-single-file [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -single_file 1 out.mpd
+
+@r2-dash-single-file-readable [segment] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -single_file 1 out.mpd
+cat $(ls *.m4s out-stream*.mp4 2>/dev/null | grep -E 'init.*0|chunk.*stream0|chunk-0|out-stream0') > v.mp4; ffprobe -v error -count_packets -show_entries stream=codec_name,width,nb_read_packets -of csv v.mp4
+
+@r2-dash-window [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -window_size 2 -extra_window_size 1 out.mpd
+
+@r2-dash-hls-playlist [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -hls_playlist 1 out.mpd
+
+@r2-dash-streaming [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -streaming 1 -ldash 0 out.mpd
+
+@r2-dash-remove-at-exit [segment] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -remove_at_exit 0 out.mpd
+
+@r2-dash-mpd-attrs [segment] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash out.mpd
+grep -oE '(mimeType|codecs|width|height|frameRate|audioSamplingRate|contentType|startNumber|timescale)="[^"]*"' out.mpd
+
+@r2-dash-mpd-timeline [segment] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash -seg_duration 1 out.mpd
+grep '<S ' out.mpd
+
+@r2-dash-mpd-duration [segment] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -map 0:a -c copy -f dash out.mpd
+grep -oE 'mediaPresentationDuration="[^"]*"|type="[^"]*"|minBufferTime="[^"]*"' out.mpd
+
+@r2-hls-time2 [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 2 out.m3u8
+
+@r2-hls-list0 [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 out.m3u8
+
+@r2-hls-list2 [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 2 out.m3u8
+
+@r2-hls-vod [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_playlist_type vod out.m3u8
+
+@r2-hls-event [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_playlist_type event out.m3u8
+
+@r2-hls-start10 [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -start_number 10 -hls_list_size 0 out.m3u8
+
+@r2-hls-names [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_segment_filename 'v%03d.ts' out.m3u8
+
+@r2-hls-fmp4 [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_segment_type fmp4 out.m3u8
+
+@r2-hls-fmp4-init [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_segment_type fmp4 -hls_fmp4_init_filename i.mp4 out.m3u8
+
+@r2-hls-single [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_flags single_file out.m3u8
+
+@r2-hls-delete [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 1 -hls_delete_threshold 1 -hls_flags delete_segments out.m3u8
+
+@r2-hls-independent [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_flags independent_segments out.m3u8
+
+@r2-hls-omit-endlist [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_flags omit_endlist out.m3u8
+
+@r2-hls-round [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_flags round_durations out.m3u8
+
+@r2-hls-baseurl [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_base_url http://cdn/x/ out.m3u8
+
+@r2-hls-init-time [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_init_time 1 -hls_time 2 -hls_list_size 0 out.m3u8
+
+@r2-hls-allow-cache [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_allow_cache 0 out.m3u8
+
+@r2-hls-discont [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_flags discont_start out.m3u8
+
+@r2-hls-split-time [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 0.5 -hls_list_size 0 -hls_flags split_by_time out.m3u8
+
+@r2-hls-append-list [hls] text:out.m3u8 files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 out.m3u8
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_flags append_list out.m3u8
+
+@r2-hls-from-hls [hls] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 a.m3u8
+ffmpeg -y -loglevel error -i a.m3u8 -c copy out.mp4
+
+@r2-hls-from-fmp4 [hls] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 -hls_segment_type fmp4 a.m3u8
+ffmpeg -y -loglevel error -i a.m3u8 -c copy out.mp4
+
+@r2-hls-allowed-ext [hls] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 a.m3u8
+ffmpeg -y -loglevel error -allowed_extensions ALL -protocol_whitelist file,http,https,tcp,tls,crypto -i a.m3u8 -c copy -bsf:a aac_adtstoasc out.mp4
+
+# ============================================================== FLV as RTMP clients write it
+@r2-flv-rtmp-copy [containers] exact:out.flv
+ffmpeg -y -loglevel error -re -t 1 -i $IN/src.mp4 -c copy -f flv out.flv
+
+@r2-flv-rtmp-x264 [containers] lossy:out.flv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v libx264 -preset veryfast -tune zerolatency -b:v 800k -maxrate 800k -bufsize 1600k -g 50 -pix_fmt yuv420p -c:a aac -b:a 128k -ar 44100 -f flv out.flv
+
+@r2-flv-no-duration [containers] exact:out.flv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -flvflags no_duration_filesize -f flv out.flv
+
+@r2-flv-no-metadata [containers] exact:out.flv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -flvflags no_metadata -f flv out.flv
+
+@r2-flv-keyframe-index [containers] exact:out.flv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -flvflags add_keyframe_index -f flv out.flv
+
+@r2-flv-pipe [containers] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -f flv - | ffprobe -v error -show_entries stream=codec_name:packet=pts,dts,size -of csv -
+
+@r2-flv-pipe-size [containers] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -f flv - | wc -c
+
+@r2-flv-an [containers] exact:out.flv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -c:v copy out.flv
+
+@r2-flv-vn [containers] exact:out.flv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vn -c:a copy out.flv
+
+@r2-flv-mp3-audio [containers] lossy:out.flv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v copy -c:a libmp3lame -ar 44100 out.flv
+
+@r2-flv-to-mp4 [containers] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.flv -c copy -movflags +faststart out.mp4
+
+@r2-flv-to-ts [containers] exact:out.ts
+ffmpeg -y -loglevel error -i $IN/src.flv -c copy -bsf:v h264_mp4toannexb out.ts
+
+@r2-flv-loop [containers] exact:out.flv
+ffmpeg -y -loglevel error -stream_loop 1 -i $IN/src.mp4 -c copy -f flv out.flv
+
+@r2-flv-tee [containers] exact:a.flv exact:b.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0 -c copy -flags +global_header -f tee 'a.flv|b.mp4'
+
+# =========================================================================== image sequences
+@r2-img-start-number [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 5 -start_number 100 f%d.png
+
+@r2-img-start-number-0 [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 3 -start_number 0 f%04d.jpg
+
+@r2-img-in-start-number [thumb] exact:out.mkv
+ffmpeg -y -loglevel error -start_number 5 -i $IN/frames/f_%03d.png -c:v rawvideo -pix_fmt yuv420p out.mkv
+
+@r2-img-in-start-number-range [thumb] exact:out.mkv
+ffmpeg -y -loglevel error -start_number 1 -start_number_range 3 -i $IN/frames/f_%03d.png -frames:v 4 -c:v rawvideo -pix_fmt yuv420p out.mkv
+
+@r2-img-glob [thumb] exact:out.mkv
+ffmpeg -y -loglevel error -framerate 10 -pattern_type glob -i "$IN/frames/f_*.png" -c:v rawvideo -pix_fmt yuv420p out.mkv
+
+@r2-img-glob-jpg [thumb] near:out.mkv
+ffmpeg -y -loglevel error -framerate 12.5 -pattern_type glob -i "$IN/frames/j_*.jpg" -c:v rawvideo -pix_fmt yuv420p out.mkv
+
+@r2-img-update [thumb] files near:last.png
+ffmpeg -y -loglevel error -i $IN/src.mp4 -update 1 last.png
+
+@r2-img-update-fps [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf fps=1 -update 1 live.jpg
+
+@r2-img-single-no-update [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 one.png
+
+@r2-img-two-frames-one-name [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 one.png
+
+@r2-img-frame-pts [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf fps=2 -frame_pts 1 p%d.png
+
+@r2-img-frame-pts-vsync0 [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(mod(n,20))'" -vsync 0 -frame_pts true f%d.jpg
+
+@r2-img-strftime-off [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 -strftime 0 a_%02d.png
+
+@r2-img-every-second [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -r 1 thumb_%02d.jpg
+
+@r2-img-every-second-fps [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf fps=1 -qscale:v 2 thumb_%02d.jpg
+
+@r2-img-keyframes [thumb] files
+ffmpeg -y -loglevel error -skip_frame nokey -i $IN/src.mp4 -vsync vfr key%02d.png
+
+@r2-img-iframes-select [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='eq(pict_type,I)'" -vsync vfr i%02d.png
+
+@r2-img-framerate-r [thumb] exact:out.mkv
+ffmpeg -y -loglevel error -framerate 5 -i $IN/frames/f_%03d.png -r 25 -c:v rawvideo -pix_fmt yuv420p out.mkv
+
+@r2-img-r-input [thumb] exact:out.mkv
+ffmpeg -y -loglevel error -r 5 -i $IN/frames/f_%03d.png -c:v rawvideo -pix_fmt yuv420p out.mkv
+
+@r2-img-loop-t [thumb] exact:out.mkv
+ffmpeg -y -loglevel error -loop 1 -i $IN/img.png -t 1.5 -c:v rawvideo -pix_fmt yuv420p out.mkv
+
+@r2-img-loop-framerate-audio [thumb] exact:out.mkv
+ffmpeg -y -loglevel error -loop 1 -framerate 2 -i $IN/img.png -i $IN/audio.wav -c:v rawvideo -pix_fmt yuv420p -c:a copy -shortest -fflags +shortest out.mkv
+
+@r2-img-bmp [thumb] near:o.bmp
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 o.bmp
+
+@r2-img-tiff [thumb] near:o.tiff
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 o.tiff
+
+@r2-img-ppm [thumb] near:o.ppm
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 o.ppm
+
+@r2-img-pgm-gray [thumb] near:o.pgm
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 -pix_fmt gray o.pgm
+
+@r2-img-image2pipe-png [thumb] stdout
+ffmpeg -v error -i $IN/src.mp4 -frames:v 3 -f image2pipe -c:v png - | ffprobe -v error -f image2pipe -count_frames -show_entries stream=codec_name,width,height,nb_read_frames -of csv -
+
+@r2-img-image2pipe-mjpeg [thumb] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf fps=2 -f image2pipe -c:v mjpeg - | ffprobe -v error -f image2pipe -count_frames -show_entries stream=codec_name,width,height,nb_read_frames -of csv -
+
+@r2-img-cat-pipe-in [thumb] exact:out.mkv
+cat $IN/frames/f_*.png | ffmpeg -y -loglevel error -f image2pipe -framerate 25 -i - -c:v rawvideo -pix_fmt yuv420p out.mkv
+
+@r2-img-missing-seq [rc] stdout
+ffmpeg -v error -i nothere_%03d.png out.mp4; echo $?
+
+@r2-img-gray16 [thumb] probe:o.png
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 -pix_fmt gray16be o.png
+
+@r2-img-rgba [thumb] near:o.png
+ffmpeg -y -loglevel error -i $IN/logo.png -pix_fmt rgba o.png
+
+@r2-img-png-to-jpg [thumb] near:o.jpg:38
+ffmpeg -y -loglevel error -i $IN/img.png -q:v 2 o.jpg
+
+@r2-img-resize-crop [thumb] near:o.png
+ffmpeg -y -loglevel error -i $IN/img.jpg -vf "scale=200:200:force_original_aspect_ratio=increase,crop=200:200" o.png
+
+# ==================================================== audio-only containers, tags and covers
+@r2-aud-m4a-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a aac -b:a 128k -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.m4a
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.m4a
+
+@r2-aud-mp3-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a libmp3lame -q:a 2 -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.mp3
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.mp3
+
+@r2-aud-flac-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav  -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.flac
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.flac
+
+@r2-aud-opus-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/a48.wav -c:a libopus -b:a 64k -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.opus
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.opus
+
+@r2-aud-ogg-flac-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a flac -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.ogg
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.ogg
+
+@r2-aud-mka-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a flac -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.mka
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.mka
+
+@r2-aud-wav-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav  -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.wav
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.wav
+
+@r2-aud-aiff-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav  -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.aiff
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.aiff
+
+@r2-aud-caf-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav  -metadata title='My Song' -metadata artist='Me' -metadata album='Best' -metadata track=3/12 -metadata date=2021 -metadata genre=Rock -metadata comment='hi there' o.caf
+ffprobe -v error -show_entries format_tags=title,artist,album,track,date,genre,comment:stream_tags=title,artist,album,track,date,genre,comment -of default o.caf
+
+@r2-aud-cover-mp3 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -i $IN/img.jpg -map 0:a -map 1 -c copy -id3v2_version 3 -disposition:v:0 attached_pic o.mp3
+ffprobe -v error -show_entries stream=codec_name,codec_type,width,height,duration_ts:stream_disposition=attached_pic -of csv o.mp3
+
+@r2-aud-cover-mp3-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -i $IN/img.png -map 0 -map 1 -c copy -id3v2_version 3 -metadata:s:v title='Album cover' -metadata:s:v comment='Cover (front)' -disposition:v attached_pic o.mp3
+ffprobe -v error -show_entries stream=codec_name:stream_tags:stream_disposition=attached_pic -of json o.mp3
+
+@r2-aud-cover-mp3-extract [meta] bytes:c.jpg
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -i $IN/img.jpg -map 0:a -map 1 -c copy -id3v2_version 3 -disposition:v:0 attached_pic o.mp3
+ffmpeg -y -loglevel error -i o.mp3 -an -c:v copy -f image2 -update 1 c.jpg
+
+@r2-aud-cover-mp3-strip [meta] exact:p.mp3
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -i $IN/img.jpg -map 0:a -map 1 -c copy -id3v2_version 3 -disposition:v:0 attached_pic o.mp3
+ffmpeg -y -loglevel error -i o.mp3 -vn -c:a copy p.mp3
+
+@r2-aud-cover-m4a [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.m4a -i $IN/img.jpg -map 0:a -map 1 -c copy  -disposition:v:0 attached_pic o.m4a
+ffprobe -v error -show_entries stream=codec_name,codec_type,width,height,duration_ts:stream_disposition=attached_pic -of csv o.m4a
+
+@r2-aud-cover-m4a-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.m4a -i $IN/img.png -map 0 -map 1 -c copy  -metadata:s:v title='Album cover' -metadata:s:v comment='Cover (front)' -disposition:v attached_pic o.m4a
+ffprobe -v error -show_entries stream=codec_name:stream_tags:stream_disposition=attached_pic -of json o.m4a
+
+@r2-aud-cover-m4a-extract [meta] bytes:c.jpg
+ffmpeg -y -loglevel error -i $IN/audio.m4a -i $IN/img.jpg -map 0:a -map 1 -c copy  -disposition:v:0 attached_pic o.m4a
+ffmpeg -y -loglevel error -i o.m4a -an -c:v copy -f image2 -update 1 c.jpg
+
+@r2-aud-cover-m4a-strip [meta] exact:p.m4a
+ffmpeg -y -loglevel error -i $IN/audio.m4a -i $IN/img.jpg -map 0:a -map 1 -c copy  -disposition:v:0 attached_pic o.m4a
+ffmpeg -y -loglevel error -i o.m4a -vn -c:a copy p.m4a
+
+@r2-aud-cover-flac [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.flac -i $IN/img.jpg -map 0:a -map 1 -c copy  -disposition:v:0 attached_pic o.flac
+ffprobe -v error -show_entries stream=codec_name,codec_type,width,height,duration_ts:stream_disposition=attached_pic -of csv o.flac
+
+@r2-aud-cover-flac-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.flac -i $IN/img.png -map 0 -map 1 -c copy  -metadata:s:v title='Album cover' -metadata:s:v comment='Cover (front)' -disposition:v attached_pic o.flac
+ffprobe -v error -show_entries stream=codec_name:stream_tags:stream_disposition=attached_pic -of json o.flac
+
+@r2-aud-cover-flac-extract [meta] bytes:c.jpg
+ffmpeg -y -loglevel error -i $IN/audio.flac -i $IN/img.jpg -map 0:a -map 1 -c copy  -disposition:v:0 attached_pic o.flac
+ffmpeg -y -loglevel error -i o.flac -an -c:v copy -f image2 -update 1 c.jpg
+
+@r2-aud-cover-flac-strip [meta] exact:p.flac
+ffmpeg -y -loglevel error -i $IN/audio.flac -i $IN/img.jpg -map 0:a -map 1 -c copy  -disposition:v:0 attached_pic o.flac
+ffmpeg -y -loglevel error -i o.flac -vn -c:a copy p.flac
+
+@r2-aud-id3v1 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -write_id3v1 1 -metadata title=T1 o.mp3
+tail -c 128 o.mp3 | head -c 33 | od -c | head -3
+
+@r2-aud-id3v2-none [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -id3v2_version 0 -write_xing 0 o.mp3
+head -c 3 o.mp3 | od -An -tx1; ffprobe -v error -show_entries format_tags -of json o.mp3
+
+@r2-aud-id3v23-bytes [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a libmp3lame -id3v2_version 3 -metadata title=Ünï o.mp3
+head -c 40 o.mp3 | od -An -c | head -2
+
+@r2-aud-map-metadata-strip [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -map_metadata -1 -c copy o.mp3
+ffprobe -v error -show_entries format_tags -of json o.mp3
+
+@r2-aud-map-metadata-from [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/audio.mp3 -map 0 -map_metadata 1 -c:a aac o.m4a
+ffprobe -v error -show_entries format_tags=title,artist,album -of json o.m4a
+
+@r2-aud-m4b-chapters [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.m4a -i $IN/chapters.txt -map 0 -map_metadata 1 -map_chapters 1 -c copy -f mp4 o.m4b
+ffprobe -v error -show_chapters -of csv o.m4b
+
+@r2-aud-mp3-chapters [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -i $IN/chapters.txt -map 0 -map_chapters 1 -c copy o.mp3
+ffprobe -v error -show_chapters -of csv o.mp3
+
+@r2-aud-ffmetadata-out [meta] stdout
+ffmpeg -v error -i $IN/audio.mp3 -f ffmetadata - | grep -v encoder
+
+@r2-aud-ffmetadata-chapters [meta] stdout
+ffmpeg -v error -i $IN/chap.mp4 -f ffmetadata - | grep -v encoder
+
+@r2-aud-stream-metadata [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata:s:a:0 title=Main -metadata:s:a:0 language=deu -metadata:s:v:0 title=Vid o.mkv
+ffprobe -v error -show_entries stream_tags=title,language -of csv o.mkv
+
+@r2-aud-stream-metadata-mp4 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata:s:a:0 handler_name=Stereo -metadata:s:a:0 language=deu o.mp4
+ffprobe -v error -show_entries stream_tags=handler_name,language -of csv o.mp4
+
+@r2-aud-empty-tag-deletes [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -metadata title= o.mp3
+ffprobe -v error -show_entries format_tags=title,artist -of json o.mp3
+
+@r2-aud-use-metadata-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags use_metadata_tags -metadata custom=yes o.mp4
+ffprobe -v error -show_entries format_tags=custom,title -of json o.mp4
+
+@r2-aud-adts-from-m4a [audio] exact:o.aac
+ffmpeg -y -loglevel error -i $IN/audio.m4a -c:a copy o.aac
+
+@r2-aud-m4a-from-adts [audio] exact:o.m4a
+ffmpeg -y -loglevel error -i $IN/audio.aac -c:a copy o.m4a
+
+@r2-aud-opus-copy-ogg [audio] exact:o.ogg
+ffmpeg -y -loglevel error -i $IN/audio.opus -c:a copy o.ogg
+
+@r2-aud-opus-copy-mka [audio] exact:o.mka
+ffmpeg -y -loglevel error -i $IN/audio.opus -c:a copy o.mka
+
+@r2-aud-opus-copy-webm [audio] exact:o.webm
+ffmpeg -y -loglevel error -i $IN/audio.opus -c:a copy o.webm
+
+@r2-aud-opus-copy-mp4 [audio] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/audio.opus -c:a copy o.mp4
+
+@r2-aud-flac-copy-mka [audio] exact:o.mka
+ffmpeg -y -loglevel error -i $IN/audio.flac -c:a copy o.mka
+
+@r2-aud-flac-copy-ogg [audio] exact:o.oga
+ffmpeg -y -loglevel error -i $IN/audio.flac -c:a copy o.oga
+
+@r2-aud-flac-copy-mp4 [audio] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/audio.flac -c:a copy -strict -2 o.mp4
+
+@r2-aud-mp3-copy-mka [audio] exact:o.mka
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c:a copy o.mka
+
+@r2-aud-mp3-copy-mp4 [audio] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c:a copy o.mp4
+
+@r2-aud-video-to-mp3 [audio] lossy:o.mp3
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vn -ar 44100 -ac 2 -ab 192k -f mp3 o.mp3
+
+@r2-aud-whisper-wav [audio] exact:o.wav
+ffmpeg -y -loglevel error -nostdin -threads 0 -i $IN/src.mp4 -f wav -ac 1 -acodec pcm_s16le -ar 16000 o.wav
+
+@r2-aud-whisper-pipe [audio] stdout
+ffmpeg -nostdin -loglevel error -i $IN/audio.wav -f s16le -ac 1 -acodec pcm_s16le -ar 16000 - | wc -c
+
+@r2-aud-f32le-pipe [audio] stdout
+ffmpeg -loglevel error -i $IN/audio.wav -f f32le -ac 1 -ar 22050 - | wc -c
+
+# =================================================== filter_complex: labels, several outputs
+@r2-fc-split-two-files [fcomplex] exact:a.mkv exact:b.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:v]split=2[x][y];[x]scale=320:180[a];[y]scale=160:90[b]" -map '[a]' -c:v rawvideo -c:a pcm_s16le a.mkv -map '[b]' -c:v rawvideo -c:a pcm_s16le b.mkv
+
+@r2-fc-split-three-one-file [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:v]split=3[a][b][c];[b]hflip[d];[c]vflip[e]" -map '[a]' -map '[d]' -map '[e]' -c:v rawvideo -c:a pcm_s16le -frames:v 10 o.mkv
+
+@r2-fc-asplit-two [fcomplex] exact:a.wav exact:b.wav
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:a]asplit[x][y];[y]volume=0.5[z]" -map '[x]' a.wav -map '[z]' b.wav
+
+@r2-fc-unlabelled-out [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "scale=320:180" -c:v rawvideo -c:a pcm_s16le -frames:v 10 o.mkv
+
+@r2-fc-partial-map-audio-copy [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:v]scale=320:180[v]" -map '[v]' -map 0:a -c:v rawvideo -c:a copy o.mkv
+
+@r2-fc-optional-audio [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/noaudio.mp4 -filter_complex "[0:v]scale=320:180[v]" -map '[v]' -map 0:a? -c:v rawvideo o.mkv
+
+@r2-fc-overlay-logo [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay=W-w-10:H-h-10[v]" -map '[v]' -map 0:a -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-fc-overlay-enable [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "overlay=10:10:enable='between(t,1,2)'" -c:v rawvideo -an o.mkv
+
+@r2-fc-logo-scaled [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1:v]scale=50:-1[l];[0:v][l]overlay=main_w-overlay_w-5:5" -c:v rawvideo -an o.mkv
+
+@r2-fc-hstack [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]hstack=inputs=2[v]" -map '[v]' -c:v rawvideo -frames:v 20 o.mkv
+
+@r2-fc-vstack-shortest [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]vstack=shortest=1[v]" -map '[v]' -c:v rawvideo o.mkv
+
+@r2-fc-xstack4 [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90,split=4[a][b][c][d];[a][b][c][d]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[v]" -map '[v]' -c:v rawvideo -frames:v 10 o.mkv
+
+@r2-fc-pip [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[1:v]scale=iw/4:ih/4[p];[0:v][p]overlay=W-w-10:10[v]" -map '[v]' -map 0:a -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-fc-concat-va [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]" -map '[v]' -map '[a]' -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-fc-trim-concat [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:v]trim=0:1,setpts=PTS-STARTPTS[a];[0:v]trim=2:3,setpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=1:a=0[v]" -map '[v]' -c:v rawvideo o.mkv
+
+@r2-fc-atrim-concat [fcomplex] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -filter_complex "[0:a]atrim=0:1,asetpts=PTS-STARTPTS[a];[0:a]atrim=2.5:3.5,asetpts=PTS-STARTPTS[b];[a][b]concat=n=2:v=0:a=1[o]" -map '[o]' o.wav
+
+@r2-fc-amix [fcomplex] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/audio.flac -filter_complex "amix=inputs=2:duration=first:dropout_transition=2" o.wav
+
+@r2-fc-amix-weights [fcomplex] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/audio.flac -filter_complex "[0][1]amix=inputs=2:weights='1 0.3':normalize=0[a]" -map '[a]' o.wav
+
+@r2-fc-music-volume [fcomplex] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[1:a]volume=0.2,aloop=loop=-1:size=88200[m];[0:a][m]amix=inputs=2:duration=first[a]" -map '[a]' o.wav
+
+@r2-fc-adelay-mix [fcomplex] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[1:a]adelay=1000|1000[d];[0:a][d]amix=inputs=2[a]" -map '[a]' o.wav
+
+@r2-fc-xfade [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=1:offset=3[v]" -map '[v]' -c:v rawvideo o.mkv
+
+@r2-fc-acrossfade [fcomplex] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/audio.flac -filter_complex "acrossfade=d=1:c1=tri:c2=tri" o.wav
+
+@r2-fc-blur-bg [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/tall.mp4 -filter_complex "[0:v]scale=640:360,boxblur=10:1[bg];[0:v]scale=-2:360[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2" -c:v rawvideo -frames:v 10 o.mkv
+
+@r2-fc-drawbox-chain [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:v]drawbox=x=10:y=10:w=100:h=50:color=red@0.5:t=fill,format=yuv420p[v]" -map '[v]' -c:v rawvideo -frames:v 10 o.mkv
+
+@r2-fc-nullsrc-overlay [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "color=black:s=640x480:r=25[bg];[bg][0:v]overlay=0:60:shortest=1[v]" -map '[v]' -c:v rawvideo o.mkv
+
+@r2-fc-aevalsrc-silence [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/noaudio.mp4 -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -shortest -c:v copy -c:a pcm_s16le o.mkv
+
+@r2-fc-script [fcomplex] exact:o.mkv
+echo '[0:v]scale=320:180[v]' > g.txt
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex_script g.txt -map '[v]' -c:v rawvideo -frames:v 5 o.mkv
+
+@r2-fc-slash-file [fcomplex] exact:o.mkv
+echo 'scale=320:180' > g.txt
+ffmpeg -y -loglevel error -i $IN/src.mp4 -/vf g.txt -c:v rawvideo -an -frames:v 5 o.mkv
+
+@r2-fc-lavfi-alias [fcomplex] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -lavfi "[0:v]hflip[v]" -map '[v]' -c:v rawvideo -frames:v 5 o.mkv
+
+@r2-fc-unknown-label [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -filter_complex "[0:v]scale=320:180[v]" -map '[x]' o.mkv; echo $?
+
+@r2-fc-unconnected [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -filter_complex "[0:v][foo]overlay[v]" -map '[v]' o.mkv 2>/dev/null; echo $?
+
+@r2-fc-label-twice [rc] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -filter_complex "[0:v]split[a][b]" -map '[a]' -map '[a]' -f null - 2>/dev/null; echo $?
+
+@r2-fc-variants-abr [fcomplex] lossy:hi.mp4 lossy:lo.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:v]split=2[a][b];[a]scale=640:-2[hi];[b]scale=320:-2[lo]" -map '[hi]' -map 0:a -c:v libx264 -b:v 800k -c:a aac hi.mp4 -map '[lo]' -map 0:a -c:v libx264 -b:v 200k -c:a aac lo.mp4
+
+# ================================================================================== chapters
+@r2-chap-keep-mkv [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -c copy  o.mkv
+ffprobe -v error -show_chapters -of json o.mkv
+
+@r2-chap-keep-mp4 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -c copy  o.mp4
+ffprobe -v error -show_chapters -of json o.mp4
+
+@r2-chap-drop-mkv [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -c copy -map_chapters -1 o.mkv
+ffprobe -v error -show_chapters -of json o.mkv
+
+@r2-chap-drop-mp4 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -c copy -map_chapters -1 o.mp4
+ffprobe -v error -show_chapters -of json o.mp4
+
+@r2-chap-explicit-mkv [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -c copy -map_chapters 0 o.mkv
+ffprobe -v error -show_chapters -of json o.mkv
+
+@r2-chap-explicit-mp4 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -c copy -map_chapters 0 o.mp4
+ffprobe -v error -show_chapters -of json o.mp4
+
+@r2-chap-trim-ss [meta] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/chap.mp4 -map 0:v -map 0:a -c copy o.mkv
+ffprobe -v error -show_entries chapter=start_time,end_time:chapter_tags=title -of csv o.mkv
+
+@r2-chap-trim-to [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -to 1 -map 0:v -map 0:a -c copy o.mkv
+ffprobe -v error -show_entries chapter=start_time,end_time:chapter_tags=title -of csv o.mkv
+
+@r2-chap-metadata-only [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/chapters.txt -map_metadata 1 -codec copy o.mp4
+ffprobe -v error -show_chapters -show_entries format_tags=title -of json o.mp4
+
+@r2-chap-metadata-spec [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -c copy -metadata:c:0 title=Renamed o.mkv
+ffprobe -v error -show_entries chapter_tags=title -of csv o.mkv
+
+# ================================================================================== movflags
+@r2-mov-fragkf-empty [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov o.mp4
+
+@r2-mov-fragkf-empty-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-fragkf-empty-base [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof o.mp4
+
+@r2-mov-fragkf-empty-base-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-fragkf-separate [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+separate_moof o.mp4
+
+@r2-mov-fragkf-separate-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+separate_moof o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-dash [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags dash o.mp4
+
+@r2-mov-dash-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags dash o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-cmaf [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags cmaf o.mp4
+
+@r2-mov-cmaf-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags cmaf o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-faststart [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags +faststart o.mp4
+
+@r2-mov-faststart-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags +faststart o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-fast-frag [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags faststart+frag_keyframe o.mp4
+
+@r2-mov-fast-frag-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags faststart+frag_keyframe o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-omit-tfhd [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+omit_tfhd_offset o.mp4
+
+@r2-mov-omit-tfhd-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+omit_tfhd_offset o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-delay-moov [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+delay_moov o.mp4
+
+@r2-mov-delay-moov-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+delay_moov o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-global-sidx [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+global_sidx o.mp4
+
+@r2-mov-global-sidx-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+global_sidx o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-skip-trailer [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+skip_trailer o.mp4
+
+@r2-mov-skip-trailer-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+skip_trailer o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-negcts [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags negative_cts_offsets o.mp4
+
+@r2-mov-negcts-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags negative_cts_offsets o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-rtphint-off [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags disable_chpl o.mp4
+
+@r2-mov-rtphint-off-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags disable_chpl o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-frag-discont [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+frag_discont o.mp4
+
+@r2-mov-frag-discont-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+frag_discont o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-write-colr [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags write_colr o.mp4
+
+@r2-mov-write-colr-boxes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags write_colr o.mp4
+python3 -c "import struct;d=open('o.mp4','rb').read();i=0;o=[]
+while i+8<=len(d):
+ n,=struct.unpack('>I',d[i:i+4]);o.append(d[i+4:i+8].decode());i+=n or len(d)
+print(o)"
+
+@r2-mov-opt-frag-duration [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -frag_duration 1000000 o.mp4
+
+@r2-mov-opt-min-frag-duration [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe -min_frag_duration 2000000 o.mp4
+
+@r2-mov-opt-frag-size [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -frag_size 50000 o.mp4
+
+@r2-mov-opt-timescale [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -video_track_timescale 90000 o.mp4
+
+@r2-mov-opt-timescale-movie [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movie_timescale 48000 o.mp4
+
+@r2-mov-opt-brand [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -brand mp42 o.mp4
+
+@r2-mov-opt-tmcd-off [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -write_tmcd 0 o.mp4
+
+@r2-mov-opt-editlist-off [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -use_editlist 0 o.mp4
+
+@r2-mov-opt-avoid-neg-zero [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -avoid_negative_ts make_zero o.mp4
+
+@r2-mov-opt-avoid-neg-off [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -avoid_negative_ts disabled o.mp4
+
+@r2-mov-opt-tag-avc3 [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -tag:v avc3 o.mp4
+
+@r2-mov-opt-vtag [mp4] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -vtag avc1 o.mp4
+
+@r2-mov-pipe-frag [mp4] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof -f mp4 - | ffprobe -v error -show_entries packet=pts,dts,size,flags -of csv -
+
+@r2-mov-pipe-nofrag-fails [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -f mp4 - 2>/dev/null | wc -c
+
+@r2-mov-pipe-ismv [mp4] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov -f mov - | ffprobe -v error -show_entries stream=codec_name,codec_tag_string -of csv -
+
+# ======================================================================= frame rate and sync
+@r2-sync-vsync0 [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -vsync 0 -an -c:v rawvideo o.mkv
+
+@r2-sync-vsync1 [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -vsync 1 -an -c:v rawvideo o.mkv
+
+@r2-sync-vsync2 [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -vsync 2 -an -c:v rawvideo o.mkv
+
+@r2-sync-vsync-cfr [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -vsync cfr -an -c:v rawvideo o.mkv
+
+@r2-sync-vsync-vfr [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -vsync vfr -an -c:v rawvideo o.mkv
+
+@r2-sync-vsync-passthrough [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -vsync passthrough -an -c:v rawvideo o.mkv
+
+@r2-sync-fpsmode-cfr [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -fps_mode cfr -an -c:v rawvideo o.mkv
+
+@r2-sync-fpsmode-vfr [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -fps_mode vfr -an -c:v rawvideo o.mkv
+
+@r2-sync-fpsmode-pass [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -fps_mode passthrough -an -c:v rawvideo o.mkv
+
+@r2-sync-fpsmode-auto [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -fps_mode auto -an -c:v rawvideo o.mkv
+
+@r2-sync-fpsmode-spec [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,5),2))'" -fps_mode:v:0 cfr -an -c:v rawvideo o.mkv
+
+@r2-sync-cfr-r [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -r 30 -fps_mode cfr -an -c:v rawvideo o.mkv
+
+@r2-sync-r-in-out [rate] exact:o.mkv
+ffmpeg -y -loglevel error -r 50 -i $IN/src.mp4 -r 25 -an -c:v rawvideo o.mkv
+
+@r2-sync-fpsmax [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/hd.mp4 -fpsmax 25 -an -c:v rawvideo o.mkv
+
+@r2-sync-cfr-mp4 [rate] lossy:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mkv -vsync cfr -r 24000/1001 -c:v libx264 -c:a copy o.mp4
+
+@r2-sync-async1 [rate] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/src.mkv -vn -async 1 -c:a pcm_s16le o.wav
+
+@r2-sync-aresample-async [rate] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/src.mkv -vn -af aresample=async=1 -c:a pcm_s16le o.wav
+
+@r2-sync-aresample-async1000 [rate] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/src.mkv -vn -af aresample=async=1000 -c:a pcm_s16le o.wav
+
+@r2-sync-aresample-first-pts [rate] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/src.mkv -vn -af aresample=async=1:first_pts=0 -c:a pcm_s16le o.wav
+
+@r2-sync-aresample-minhard [rate] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/src.mkv -vn -af aresample=async=1:min_hard_comp=0.100000:first_pts=0 -c:a pcm_s16le o.wav
+
+@r2-sync-async-gap [rate] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aselect='not(between(t,1,2))',aresample=async=1" o.wav
+
+@r2-sync-itsoffset-audio [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -itsoffset 0.5 -i $IN/src.mp4 -map 0:v -map 1:a -c copy o.mkv
+
+@r2-sync-copyts [rate] exact:o.mkv
+ffmpeg -y -loglevel error -copyts -ss 1 -i $IN/src.mp4 -c copy o.mkv
+
+@r2-sync-copyts-zero [rate] exact:o.mkv
+ffmpeg -y -loglevel error -copyts -start_at_zero -ss 1 -i $IN/src.mp4 -c copy o.mkv
+
+@r2-sync-genpts [rate] exact:o.mp4
+ffmpeg -y -loglevel error -fflags +genpts -i $IN/src.ts -c copy o.mp4
+
+@r2-sync-genpts-igndts [rate] exact:o.mp4
+ffmpeg -y -loglevel error -fflags +genpts+igndts -i $IN/src.ts -c copy o.mp4
+
+@r2-sync-setpts-half [rate] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -filter_complex "[0:v]setpts=0.5*PTS[v];[0:a]atempo=2.0[a]" -map '[v]' -map '[a]' -c:v rawvideo -c:a pcm_s16le o.mkv
+
+# =================================================================================== seeking
+@r2-ss-in-0_5 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 0.5 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-out-0_5 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -ss 0.5 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-noacc-0_5 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -noaccurate_seek -ss 0.5 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-copy-0_5 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 0.5 -i $IN/src.mp4 -t 1 -c copy o.mkv
+
+@r2-ss-in-1_02 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 1.02 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-out-1_02 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -ss 1.02 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-noacc-1_02 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -noaccurate_seek -ss 1.02 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-copy-1_02 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 1.02 -i $IN/src.mp4 -t 1 -c copy o.mkv
+
+@r2-ss-in-2 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 2 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-out-2 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -ss 2 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-noacc-2 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -noaccurate_seek -ss 2 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-copy-2 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 2 -i $IN/src.mp4 -t 1 -c copy o.mkv
+
+@r2-ss-in-3_9 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 3.9 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-out-3_9 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -ss 3.9 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-noacc-3_9 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -noaccurate_seek -ss 3.9 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-copy-3_9 [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 3.9 -i $IN/src.mp4 -t 1 -c copy o.mkv
+
+@r2-ss-acc [trim] exact:o.mkv
+ffmpeg -y -loglevel error -accurate_seek -ss 1.5 -i $IN/src.mp4 -c:v rawvideo -an o.mkv
+
+@r2-ss-seek2any [trim] exact:o.mkv
+ffmpeg -y -loglevel error -seek2any 1 -ss 1.5 -i $IN/src.mp4 -c copy -an o.mkv
+
+@r2-ss-sseof [trim] exact:o.mkv
+ffmpeg -y -loglevel error -sseof -1 -i $IN/src.mp4 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-sseof-copy [trim] exact:o.mp4
+ffmpeg -y -loglevel error -sseof -1.5 -i $IN/src.mp4 -c copy o.mp4
+
+@r2-ss-sexagesimal [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 00:00:01.500 -to 00:00:02.500 -i $IN/src.mp4 -c:v rawvideo -an o.mkv
+
+@r2-ss-ms-suffix [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 1500ms -t 500ms -i $IN/src.mp4 -c:v rawvideo -an o.mkv
+
+@r2-ss-us-suffix [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 1500000us -t 0.5 -i $IN/src.mp4 -c:v rawvideo -an o.mkv
+
+@r2-ss-both [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -ss 0.5 -t 1 -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-to-output-after-ss [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -to 2 -c:v rawvideo -an o.mkv
+
+@r2-ss-past-end [rc] stdout
+ffmpeg -v error -y -ss 100 -i $IN/src.mp4 -c copy o.mp4; echo $?; ffprobe -v error -show_entries stream=nb_frames -of csv o.mp4 2>&1 | head -2
+
+@r2-ss-to-before-ss [rc] stdout
+ffmpeg -v error -y -ss 2 -to 1 -i $IN/src.mp4 o.mp4; echo $?
+
+@r2-ss-mkv-copy [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 1.5 -i $IN/src.mkv -c copy o.mkv
+
+@r2-ss-ts-copy [trim] exact:o.ts
+ffmpeg -y -loglevel error -ss 1.5 -i $IN/src.ts -c copy o.ts
+
+@r2-ss-flv-copy [trim] exact:o.mp4
+ffmpeg -y -loglevel error -ss 1.5 -i $IN/src.flv -c copy o.mp4
+
+@r2-ss-mp3 [trim] exact:o.wav
+ffmpeg -y -loglevel error -ss 2 -i $IN/audio.mp3 -t 1 o.wav
+
+@r2-ss-flac [trim] exact:o.wav
+ffmpeg -y -loglevel error -ss 2 -i $IN/audio.flac -t 1 o.wav
+
+@r2-ss-opus [trim] exact:o.wav
+ffmpeg -y -loglevel error -ss 1 -i $IN/audio.opus -t 1 o.wav
+
+@r2-ss-m4a [trim] exact:o.wav
+ffmpeg -y -loglevel error -ss 2 -i $IN/audio.m4a -t 1 o.wav
+
+@r2-ss-aac-adts [trim] exact:o.wav
+ffmpeg -y -loglevel error -ss 2 -i $IN/audio.aac -t 1 o.wav
+
+@r2-ss-webm [trim] exact:o.mkv
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.webm -c:v rawvideo -c:a pcm_s16le o.mkv
+
+@r2-ss-thumb-fast [thumb] near:t.png
+ffmpeg -y -loglevel error -ss 00:00:02 -i $IN/src.mp4 -vframes 1 t.png
+
+@r2-ss-thumb-slow [thumb] near:t.png
+ffmpeg -y -loglevel error -i $IN/src.mp4 -ss 00:00:02 -vframes 1 t.png
+
+# ===================================================================== errors and exit codes
+@r2-rc-missing-input [rc] stdout
+ffmpeg -v error -i nothere.mp4 out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-missing-input-two [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -i nothere.mp4 out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-directory-input [rc] stdout
+mkdir d; ffmpeg -v error -i d out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-empty-file [rc] stdout
+touch e.mp4; ffmpeg -v error -i e.mp4 out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-text-as-mp4 [rc] stdout
+echo hello world > t.mp4; ffmpeg -v error -i t.mp4 out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-unwritable-dir [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy nodir/out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-readonly-file [rc] stdout
+touch o.mp4; chmod 444 o.mp4; ffmpeg -v error -y -i $IN/src.mp4 -c copy o.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-unknown-ext [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 out.xyz 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-no-ext [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 out 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-unknown-format [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -f nosuch out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-unknown-encoder [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -c:v nosuch out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-unknown-audio-encoder [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -c:a nosuch out.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-unknown-filter [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf nosuch=1 -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-bad-filter-option [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf scale=foo=1 -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-unknown-option [rc] stdout
+ffmpeg -v error -nosuchopt 1 -i $IN/src.mp4 -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-unknown-option-out [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -nosuchopt 1 -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-map-missing-stream [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:5 -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-map-missing-file [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 3 -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-map-missing-sub [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:s -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-no-output [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-bad-ss [rc] stdout
+ffmpeg -v error -ss abc -i $IN/src.mp4 -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-bad-t [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 1x -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-bad-r [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -r abc -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-bad-size [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -s 10xx -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-bad-pixfmt [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -pix_fmt nosuch -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-exists-n [rc] stdout
+touch o.mp4; ffmpeg -v error -n -i $IN/src.mp4 -c copy o.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-exists-nostdin [rc] stdout
+touch o.mp4; ffmpeg -v error -nostdin -i $IN/src.mp4 -c copy o.mp4 </dev/null 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-same-file [rc] stdout
+cp $IN/src.mp4 a.mp4; ffmpeg -v error -y -i a.mp4 -c copy a.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-missing-value [rc] stdout
+ffmpeg -v error -i 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-filter-on-copy [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf hflip -c copy o.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-complex-copy [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -filter_complex '[0:v]hflip[v]' -map '[v]' -c copy o.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-only-video-filter-an [rc] stdout
+ffmpeg -v error -i $IN/audio.wav -vf hflip o.wav 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-vn-an [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -vn -an o.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-srt-from-no-subs [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 o.srt 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-wav-two-audio [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:a -map 0:a o.wav 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-mp3-two-audio [rc] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:a -map 0:a -c copy o.mp3 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-protocol-unknown [rc] stdout
+ffmpeg -v error -i nosuch://x/y -f null - 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-missing [rc] stdout
+ffprobe -v error nothere.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-empty [rc] stdout
+touch e; ffprobe -v error e 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-text [rc] stdout
+echo hi there > t.txt; ffprobe -v error -show_format t.txt 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-no-input [rc] stdout
+ffprobe -v error -show_format 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-bad-entry [rc] stdout
+ffprobe -v error -show_entries nosuch=x $IN/src.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-bad-writer [rc] stdout
+ffprobe -v error -of nosuch -show_format $IN/src.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-bad-option [rc] stdout
+ffprobe -v error -nosuch $IN/src.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-two-inputs [rc] stdout
+ffprobe -v error $IN/src.mp4 $IN/src.mkv 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-probe-bad-select [rc] stdout
+ffprobe -v error -select_streams q -show_streams $IN/src.mp4 2>e.txt; echo "rc=$?"; sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g' e.txt
+
+@r2-rc-xerror-ok [rc] exact:o.mkv
+ffmpeg -y -loglevel error -xerror -i $IN/src.mp4 -c copy o.mkv
+
+@r2-rc-err-detect [rc] exact:o.mkv
+ffmpeg -y -loglevel error -err_detect ignore_err -i $IN/src.mp4 -c copy o.mkv
+
+@r2-rc-overwrite-y [rc] exact:o.mkv
+echo x > o.mkv; ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy o.mkv
+
+@r2-rc-abort-on [rc] stdout
+ffmpeg -v error -y -abort_on empty_output -ss 100 -i $IN/src.mp4 o.mp4 2>/dev/null; echo $?
+
+@r2-rc-error-rate [rc] stdout
+head -c 3000 $IN/src.ts > a.ts; head -c 200000 /dev/zero | tr '\0' 'x' >> a.ts; ffmpeg -v quiet -y -i a.ts -f null -; echo $?
+
+# ================================================================ broken and truncated files
+@r2-trunc-probe-mp4 [probe] stdout
+head -c 60000 $IN/src.mp4 > t.mp4
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.mp4; echo $?
+
+@r2-trunc-probe-mkv [probe] stdout
+head -c 60000 $IN/src.mkv > t.mkv
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.mkv; echo $?
+
+@r2-trunc-packets-mkv [probe] stdout
+head -c 60000 $IN/src.mkv > t.mkv
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.mkv | tail -5
+
+@r2-trunc-probe-ts [probe] stdout
+head -c 60000 $IN/src.ts > t.ts
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.ts; echo $?
+
+@r2-trunc-packets-ts [probe] stdout
+head -c 60000 $IN/src.ts > t.ts
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.ts | tail -5
+
+@r2-trunc-probe-flv [probe] stdout
+head -c 60000 $IN/src.flv > t.flv
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.flv; echo $?
+
+@r2-trunc-packets-flv [probe] stdout
+head -c 60000 $IN/src.flv > t.flv
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.flv | tail -5
+
+@r2-trunc-probe-webm [probe] stdout
+head -c 30000 $IN/src.webm > t.webm
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.webm; echo $?
+
+@r2-trunc-packets-webm [probe] stdout
+head -c 30000 $IN/src.webm > t.webm
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.webm | tail -5
+
+@r2-trunc-probe-mp3 [probe] stdout
+head -c 30000 $IN/audio.mp3 > t.mp3
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.mp3; echo $?
+
+@r2-trunc-packets-mp3 [probe] stdout
+head -c 30000 $IN/audio.mp3 > t.mp3
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.mp3 | tail -5
+
+@r2-trunc-probe-flac [probe] stdout
+head -c 30000 $IN/audio.flac > t.flac
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.flac; echo $?
+
+@r2-trunc-packets-flac [probe] stdout
+head -c 30000 $IN/audio.flac > t.flac
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.flac | tail -5
+
+@r2-trunc-probe-wav [probe] stdout
+head -c 100000 $IN/audio.wav > t.wav
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.wav; echo $?
+
+@r2-trunc-packets-wav [probe] stdout
+head -c 100000 $IN/audio.wav > t.wav
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.wav | tail -5
+
+@r2-trunc-probe-opus [probe] stdout
+head -c 20000 $IN/audio.opus > t.opus
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.opus; echo $?
+
+@r2-trunc-packets-opus [probe] stdout
+head -c 20000 $IN/audio.opus > t.opus
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.opus | tail -5
+
+@r2-trunc-probe-m4a [probe] stdout
+head -c 20000 $IN/audio.m4a > t.m4a
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.m4a; echo $?
+
+@r2-trunc-probe-aac [probe] stdout
+head -c 20000 $IN/audio.aac > t.aac
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.aac; echo $?
+
+@r2-trunc-packets-aac [probe] stdout
+head -c 20000 $IN/audio.aac > t.aac
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.aac | tail -5
+
+@r2-trunc-probe-png [probe] stdout
+head -c 10000 $IN/img.png > t.png
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.png; echo $?
+
+@r2-trunc-packets-png [probe] stdout
+head -c 10000 $IN/img.png > t.png
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.png | tail -5
+
+@r2-trunc-probe-jpg [probe] stdout
+head -c 10000 $IN/img.jpg > t.jpg
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.jpg; echo $?
+
+@r2-trunc-packets-jpg [probe] stdout
+head -c 10000 $IN/img.jpg > t.jpg
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.jpg | tail -5
+
+@r2-trunc-probe-gif [probe] stdout
+head -c 10000 $IN/anim.gif > t.gif
+ffprobe -v quiet -show_entries stream=codec_name,codec_type,width,height,sample_rate,channels:format=format_name,nb_streams,size,probe_score -of json t.gif; echo $?
+
+@r2-trunc-packets-gif [probe] stdout
+head -c 10000 $IN/anim.gif > t.gif
+ffprobe -v quiet -show_entries packet=stream_index,pts,size -of csv t.gif | tail -5
+
+@r2-trunc-ts-head [probe] stdout
+tail -c +50000 $IN/src.ts > t.ts
+ffprobe -v quiet -show_entries stream=codec_name,width,height -of csv t.ts
+
+@r2-trunc-mkv-remux [copy] exact:o.mkv
+head -c 60000 $IN/src.mkv > t.mkv
+ffmpeg -y -loglevel error -i t.mkv -c copy o.mkv || true
+
+@r2-trunc-wav-decode [audio] exact:o.wav
+head -c 100001 $IN/audio.wav > t.wav
+ffmpeg -y -loglevel error -i t.wav o.wav
+
+@r2-trunc-flac-decode [audio] exact:o.wav
+head -c 30000 $IN/audio.flac > t.flac
+ffmpeg -v quiet -y -i t.flac o.wav
+
+@r2-trunc-mp3-decode [audio] exact:o.wav
+head -c 30000 $IN/audio.mp3 > t.mp3
+ffmpeg -v quiet -y -i t.mp3 o.wav
+
+@r2-wrong-ext-mp4-mkv [probe] stdout
+cp $IN/src.mp4 a.mkv
+ffprobe -v error -show_entries format=format_name -of csv=p=0 a.mkv
+
+@r2-wrong-ext-mp3-txt [probe] stdout
+cp $IN/audio.mp3 a.txt
+ffprobe -v error -show_entries format=format_name -of csv=p=0 a.txt
+
+@r2-no-ext-png [probe] stdout
+cp $IN/img.png a
+ffprobe -v error -show_entries format=format_name:stream=codec_name,width -of csv=p=0 a
+
+# ======================================================================== what wrappers emit
+@r2-tool-ffmpegpy-basic [tools] lossy:out.mp4
+ffmpeg -i $IN/src.mp4 -filter_complex '[0]hflip[s0]' -map '[s0]' out.mp4 -y
+
+@r2-tool-ffmpegpy-overlay [tools] lossy:out.mp4
+ffmpeg -i $IN/src.mp4 -i $IN/logo.png -filter_complex '[0][1]overlay=eof_action=repeat[s0]' -map '[s0]' out.mp4 -y
+
+@r2-tool-ffmpegpy-trimconcat [tools] lossy:out.mp4
+ffmpeg -i $IN/src.mp4 -filter_complex '[0]split[a][b];[a]trim=end_frame=20:start_frame=10[s0];[b]trim=end_frame=40:start_frame=30[s1];[s0][s1]concat=n=2[s2]' -map '[s2]' out.mp4 -y
+
+@r2-tool-ffmpegpy-rawpipe [tools] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -f rawvideo -pix_fmt rgb24 -vframes 2 pipe: | wc -c
+
+@r2-tool-ffmpegpy-audio-pipe [tools] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -ac 1 -acodec pcm_s16le -ar 16k -f s16le - | wc -c
+
+@r2-tool-ffmpegpy-probe [tools] stdout:json
+ffprobe -show_format -show_streams -of json $IN/src.mp4 2>/dev/null
+
+@r2-tool-ffmpegpy-drawtext-escape [tools] smoke
+ffmpeg -v error -i $IN/src.mp4 -filter_complex "[0]drawtext=text='a\:b':x=10:y=10[s0]" -map '[s0]' -frames:v 2 out.mp4 -y
+
+@r2-tool-fluent-screens [tools] files
+ffmpeg -ss 1 -i $IN/src.mp4 -y -filter_complex 'scale=w=320:h=240[size0]' -vframes 1 -map '[size0]' tn_1.png 2>/dev/null
+
+@r2-tool-fluent-convert [tools] lossy:o.mp4
+ffmpeg -i $IN/src.mp4 -y -acodec aac -b:a 128k -ac 2 -vcodec libx264 -b:v 1000k -r 25 -filter:v 'scale=w=trunc(oh*a/2)*2:h=240' -f mp4 o.mp4 2>/dev/null
+
+@r2-tool-fluent-pad [tools] lossy:o.mp4
+ffmpeg -i $IN/src.mp4 -y -an -vcodec libx264 -filter:v "scale=w='if(gt(a,1.3333333333333333),400,trunc(300*a/2)*2)':h='if(lt(a,1.3333333333333333),300,trunc(400/a/2)*2)',pad=w=400:h=300:x='if(gt(a,1.3333333333333333),0,(400-iw)/2)':y='if(lt(a,1.3333333333333333),0,(300-ih)/2)':color=black" o.mp4 2>/dev/null
+
+@r2-tool-fluent-formats [tools] stdout
+ffmpeg -formats 2>/dev/null | grep -E ' (mp4|matroska|wav|mp3|flac)( |,|$)' | wc -l | tr -d ' ' | sed 's/^0$/none/;s/^[1-9].*/some/'
+
+@r2-tool-fluent-merge [tools] exact:o.mkv
+ffmpeg -i $IN/src.mp4 -i $IN/src2.mp4 -y -filter_complex 'concat=n=2:v=1:a=1' -c:v rawvideo -c:a pcm_s16le o.mkv 2>/dev/null
+
+@r2-tool-ytdlp-merge [tools] exact:o.mp4
+ffmpeg -y -loglevel repeat+info -i file:$IN/noaudio.mp4 -i file:$IN/audio.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.mp4 2>/dev/null
+
+@r2-tool-ytdlp-extract-mp3 [tools] lossy:o.mp3
+ffmpeg -y -loglevel repeat+info -i file:$IN/audio.m4a -vn -acodec libmp3lame -q:a 5.0 -movflags +faststart file:o.mp3 2>/dev/null
+
+@r2-tool-ytdlp-fixup-m4a [tools] exact:o.m4a
+ffmpeg -y -loglevel repeat+info -i file:$IN/audio.m4a -map 0 -dn -ignore_unknown -c copy -f mp4 -movflags +faststart file:o.m4a 2>/dev/null
+
+@r2-tool-ytdlp-fixup-aspect [tools] exact:o.mp4
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -map 0 -dn -ignore_unknown -c copy -aspect 1.333 -movflags +faststart file:o.mp4 2>/dev/null
+
+@r2-tool-ytdlp-embed-metadata [tools] exact:o.mp4
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -map 0 -dn -ignore_unknown -c copy -write_id3v1 1 -metadata title='A video' -metadata date=20210102 -metadata description='long\ntext' -metadata synopsis=x -metadata purl=http://x/y -metadata comment=http://x/y -metadata artist=Uploader -movflags +faststart file:o.mp4 2>/dev/null
+
+@r2-tool-ytdlp-embed-subs [tools] exact:o.mp4
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -i file:$IN/subs.vtt -map 0 -dn -ignore_unknown -c copy -map -0:s -c:s mov_text -map 1:0 -metadata:s:s:0 language=eng -metadata:s:s:0 handler_name=English -metadata:s:s:0 title=English -movflags +faststart file:o.mp4 2>/dev/null
+
+@r2-tool-ytdlp-embed-thumb-mp3 [tools] exact:o.mp3
+ffmpeg -y -loglevel repeat+info -i file:$IN/audio.mp3 -i file:$IN/img.jpg -c copy -map 0:0 -map 1:0 -write_id3v1 1 -id3v2_version 3 -metadata:s:v 'title="Album cover"' -metadata:s:v 'comment=Cover (front)' -movflags +faststart file:o.mp3 2>/dev/null
+
+@r2-tool-ytdlp-embed-thumb-mkv [tools] exact:o.mkv
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mkv -map 0 -dn -ignore_unknown -c copy -attach file:$IN/img.jpg -metadata:s:t mimetype=image/jpeg -metadata:s:t filename=cover.jpg file:o.mkv 2>/dev/null
+
+@r2-tool-ytdlp-hls-dl [tools] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 1 -hls_list_size 0 a.m3u8
+ffmpeg -y -loglevel verbose -i a.m3u8 -c copy -f mp4 -bsf:a aac_adtstoasc file:o.mp4.part 2>/dev/null; mv o.mp4.part o.mp4
+
+@r2-tool-moviepy-read-rgb [tools] stdout
+ffmpeg -i $IN/src.mp4 -loglevel error -f image2pipe -vf scale=320:180 -sws_flags bicubic -pix_fmt rgb24 -vcodec rawvideo - | wc -c
+
+@r2-tool-moviepy-read-audio [tools] stdout
+ffmpeg -i $IN/src.mp4 -loglevel error -f s16le -acodec pcm_s16le -ar 44100 -ac 2 - | wc -c
+
+@r2-tool-moviepy-write [tools] lossy:o.mp4
+ffmpeg -y -loglevel error -f rawvideo -vcodec rawvideo -s 160x120 -pix_fmt rgb24 -r 10.00 -an -i - -vcodec libx264 -preset medium -pix_fmt yuv420p o.mp4 < $IN/raw.rgb
+
+@r2-tool-imageio-read [tools] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -pix_fmt rgb24 -vsync cfr -f image2pipe -loglevel error -vcodec rawvideo - | wc -c
+
+@r2-tool-pydub-import [tools] stdout
+ffmpeg -y -i $IN/audio.mp3 -acodec pcm_s16le -vn -f wav - 2>/dev/null | wc -c
+
+@r2-tool-pydub-export-mp3 [tools] lossy:o.mp3
+ffmpeg -y -f wav -i $IN/audio.wav -b:a 192k -id3v2_version 4 -metadata artist=X -f mp3 o.mp3 2>/dev/null
+
+@r2-tool-pydub-mediainfo [tools] stdout:json
+ffprobe -v info -show_format -show_streams -of json -read_intervals '%+#20' $IN/audio.mp3 2>/dev/null
+
+@r2-tool-librosa-audioread [tools] stdout
+ffmpeg -i $IN/audio.mp3 -f s16le - 2>/dev/null | wc -c
+
+@r2-tool-sox-like-norm [tools] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af 'volume=-3dB,aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=mono' o.wav
+
+@r2-tool-shaka-frag [tools] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -c:v copy -movflags +frag_keyframe+empty_moov+default_base_moof+separate_moof o.mp4
+
+@r2-tool-mse-webm [tools] stdout
+ffmpeg -v error -i $IN/src.webm -c copy -f webm -cluster_size_limit 2M -cluster_time_limit 5100 - | ffprobe -v error -show_entries packet=pts,size -of csv -
+
+@r2-tool-duration-grep [tools] stdout
+ffmpeg -i $IN/src.mp4 2>&1 | grep Duration | awk '{print $2}' | tr -d ,
+
+@r2-tool-dimension-grep [tools] stdout
+ffmpeg -i $IN/src.mp4 2>&1 | grep -oE '[0-9]{3,4}x[0-9]{3,4}' | head -1
+
+@r2-tool-frame-count-null [tools] stdout
+ffmpeg -i $IN/src.mp4 -map 0:v:0 -c copy -f null - 2>&1 | grep -oE 'frame= *[0-9]+' | tail -1
+
+@r2-tool-progress-keys [tools] stdout
+ffmpeg -v error -y -progress pipe:1 -nostats -i $IN/src.mp4 -c copy o.mp4 | cut -d= -f1 | sort -u
+
+@r2-tool-progress-end [tools] stdout
+ffmpeg -v error -y -progress - -nostats -i $IN/src.mp4 -c copy o.mp4 | grep -E '^(frame|out_time|progress)=' | tail -3
+
+@r2-tool-volumedetect [tools] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af volumedetect -vn -sn -dn -f null /dev/null 2>&1 | grep -oE '(mean|max)_volume: .*'
+
+@r2-tool-silencedetect [tools] stdout
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af silencedetect=noise=-30dB:d=0.5 -f null - 2>&1 | grep -oE 'silence_(start|end): [0-9.]+'
+
+@r2-tool-scene-times [tools] stdout
+ffmpeg -hide_banner -i $IN/black.mp4 -filter:v "select='gt(scene,0.3)',showinfo" -f null - 2>&1 | grep -oE 'pts_time:[0-9.]+'
+
+@r2-tool-cropdetect-last [tools] stdout
+ffmpeg -hide_banner -i $IN/letterbox.mp4 -vf cropdetect -f null - 2>&1 | grep -oE 'crop=[0-9:]+' | tail -1
+
+@r2-tool-x264-2pass [tools] lossy:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v libx264 -b:v 500k -pass 1 -an -f null /dev/null && ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v libx264 -b:v 500k -pass 2 -c:a aac o.mp4
+
+@r2-tool-stream-size [tools] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -fs 50000 o.mkv; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 o.mkv

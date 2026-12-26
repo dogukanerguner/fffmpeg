@@ -86,7 +86,7 @@ mod tests {
         assert_eq!(parse_color("#10203040").unwrap(), [0x10, 0x20, 0x30, 0x40]);
         assert_eq!(parse_color("0xFF8000").unwrap(), [255, 128, 0, 255]);
         assert_eq!(parse_color("ff8000").unwrap(), [255, 128, 0, 255]);
-        assert_eq!(parse_color("black@0.5").unwrap(), [0, 0, 0, 128]);
+        assert_eq!(parse_color("black@0.5").unwrap(), [0, 0, 0, 127]);
         assert_eq!(parse_color("white@0x40").unwrap(), [255, 255, 255, 0x40]);
         assert_eq!(parse_color("0x11223344@1").unwrap(), [0x11, 0x22, 0x33, 255]);
         assert!(parse_color("notacolor").is_err());

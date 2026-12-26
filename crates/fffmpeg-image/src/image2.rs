@@ -448,9 +448,12 @@ pub(crate) fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
                 let start = (first..first.saturating_add(range))
                     .find(|&n| expand_pattern(&url, n).map_or(false, |p| exists(&p)))
                     .ok_or_else(|| {
-                        Error::not_found(format!(
-                            "image2: could not find a file for pattern '{url}' with index in the range {first}-{}",
-                            first.saturating_add(range - 1)
+                        Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!(
+                                "Could find no file or sequence with path '{url}' and index in the range {first}-{}",
+                                first.saturating_add(range - 1)
+                            ),
                         ))
                     })?;
                 let at = |i: u64| expand_pattern(&url, start + i as i64).map_or(false, |p| exists(&p));

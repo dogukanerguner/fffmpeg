@@ -495,7 +495,12 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             // As in ffmpeg the banner comes first, unless it is turned off.
-            if !args.iter().any(|a| a == "-hide_banner") {
+            let level = args
+                .windows(2)
+                .filter(|w| matches!(w[0].as_str(), "-v" | "-loglevel"))
+                .filter_map(|w| log::parse_spec(&w[1]).and_then(|s| s.level))
+                .last();
+            if !args.iter().any(|a| a == "-hide_banner") && level.map_or(true, |l| l >= log::INFO) {
                 eprintln!("{}", version_line());
             }
             let f = fffmpeg::fail::Failure::plain(&e);
