@@ -746,6 +746,34 @@ impl Graph {
         Ok(())
     }
 
+    /// Put a chain of filters behind output `o`: what the options of an output file
+    /// (`-s`, `-ar`, ...) ask for on top of a `-filter_complex`.
+    pub fn extend_output(&mut self, o: usize, desc: &str, reg: &Registry) -> Result<()> {
+        let tail = Graph::parse(desc, reg)?;
+        let (&[Target::Node(first, pad)], 1) =
+            (tail.inputs.iter().map(|i| i.target).collect::<Vec<_>>().as_slice(), tail.outputs.len())
+        else {
+            return Err(Error::arg(format!("'{desc}' is not a simple chain of filters")));
+        };
+        let base = self.nodes.len();
+        for mut n in tail.nodes {
+            for t in &mut n.out_links {
+                *t = match *t {
+                    Target::Node(i, p) => Target::Node(base + i, p),
+                    Target::Output(_) => Target::Output(o),
+                    Target::None => Target::None,
+                };
+            }
+            self.nodes.push(n);
+        }
+        for t in self.nodes[..base].iter_mut().flat_map(|n| n.out_links.iter_mut()) {
+            if matches!(t, Target::Output(x) if *x == o) {
+                *t = Target::Node(base + first, pad);
+            }
+        }
+        Ok(())
+    }
+
     /// Tell the filter that feeds audio output `o` which sample format its frames
     /// will be converted to. Call before [`Graph::configure`].
     pub fn set_output_sample_format(&mut self, o: usize, fmt: SampleFormat) {

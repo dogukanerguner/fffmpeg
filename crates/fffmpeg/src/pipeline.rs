@@ -1208,6 +1208,27 @@ fn build_plan(
     // ---- simple graphs for transcoded streams ----
     for out in outputs.iter_mut() {
         for (si, st) in out.streams.iter_mut().enumerate() {
+            if let Source::Graph { graph, pad } = st.source {
+                // Options that filter apply behind a `-filter_complex` as well.
+                note.borrow_mut().out = Some(out.index);
+                if let Some(f) = out.fo.get_for("filter", st.ident).filter(|f| !f.trim().is_empty()) {
+                    return Err(Error::arg(format!(
+                        "{} Filtergraph '{f}' was specified for a stream fed from a complex filtergraph. Simple and \
+                         complex filtering cannot be used together for the same stream.",
+                        ctx(&format!(
+                            "{}ost#{}:{si}/{}",
+                            st.media.letter(),
+                            out.index,
+                            st.encoder.map_or("copy", |e| e.name)
+                        ))
+                    )));
+                }
+                let desc = simple_filter_desc(reg, &out.fo, st.ident, None)?;
+                if desc != "null" && desc != "anull" {
+                    graphs[graph].graph.extend_output(pad, &desc, reg)?;
+                }
+                continue;
+            }
             let Source::Stream { file, stream } = st.source else { continue };
             if st.encoder.is_none() {
                 continue;
