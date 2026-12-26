@@ -49,12 +49,6 @@ jobs:
           git checkout -q -
       - name: Timings swr
         run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py swr "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
-      - name: Timings codec
-        if: always()
-        run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py codec "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
-      - name: Timings filter
-        if: always()
-        run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py filter "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
       - name: Comparisons with ffmpeg
         if: always()
         run: |
