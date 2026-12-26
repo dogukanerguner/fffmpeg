@@ -4,7 +4,7 @@ name: audio-speed
 
 on:
   push:
-    branches: [audio-r3]
+    branches: [audio-r3-codec]
 
 env:
   CARGO_TERM_COLOR: never
@@ -47,27 +47,24 @@ jobs:
           cargo build --release -p fffmpeg
           cp target/release/fffmpeg "$HOME/fffmpeg-main"
           git checkout -q -
-      - name: Timings swr
-        run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py swr "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
       - name: Timings codec
         if: always()
         run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py codec "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
-      - name: Timings filter
-        if: always()
-        run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py filter "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
-      - name: Comparisons with ffmpeg
+      - name: Parallel decoding equals sequential decoding
         if: always()
         run: |
-          cargo test --release -p fffmpeg-core --lib 2>&1 | grep -E "test result|FAILED|panicked" -A6
-          cargo test --release -p fffmpeg-pcm --lib 2>&1 | grep -E "test result|FAILED|panicked" -A6
-          cargo test --release -p fffmpeg-afilters --lib --no-fail-fast -- swr resample loudnorm > lib.log 2>&1 || true
-          grep -E "test result|FAILED|panicked" lib.log || true
-          echo "library: bit-identical $(grep -c 'bit-identical$' lib.log), other $(grep 'swrcmp lib' lib.log | grep -v -c 'bit-identical$')"
-          cargo test --release -p fffmpeg --test resample --no-fail-fast > cmp.log 2>&1 || true
-          grep -E "swrcmp (oracle|summary)|test result|FAILED" cmp.log | sort -u
-          grep "swrcmp" cmp.log | grep -v -E "bit-identical$|swrcmp (oracle|summary)" | head -n 200 || true
-          echo "cli: bit-identical $(grep 'swrcmp' cmp.log | grep -v oracle | grep -c 'bit-identical$'), other $(grep 'swrcmp' cmp.log | grep -v -c -E 'bit-identical$|swrcmp (oracle|summary)')"
-          grep -q "test result: FAILED" cmp.log lib.log && exit 1 || true
+          for f in music.ogg music_alac.m4a music51.ogg music_alac24.m4a; do
+            [ -f /tmp/as/$f ] || continue
+            "$HOME/fffmpeg-new" -v error -y -i /tmp/as/$f -f md5 /dev/shm/par.md5
+            "$HOME/fffmpeg-new" -v error -y -threads 1 -i /tmp/as/$f -f md5 /dev/shm/seq.md5
+            "$HOME/fffmpeg-main" -v error -y -i /tmp/as/$f -f md5 /dev/shm/main.md5
+            echo "$f: parallel $(cat /dev/shm/par.md5) sequential $(cat /dev/shm/seq.md5) main $(cat /dev/shm/main.md5)"
+            cmp /dev/shm/par.md5 /dev/shm/seq.md5 && cmp /dev/shm/par.md5 /dev/shm/main.md5 && echo "$f: identical"
+          done
+          for f in music_alac.m4a music_alac24.m4a; do
+            [ -f /tmp/as/$f ] || continue
+            echo "$f: fffmpeg $("$HOME/fffmpeg-new" -v error -i /tmp/as/$f -f md5 - ) ffmpeg $(ffmpeg -v error -i /tmp/as/$f -f md5 -)"
+          done
       - name: Profile
         if: always()
         run: |

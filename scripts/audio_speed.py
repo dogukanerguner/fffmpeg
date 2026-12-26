@@ -106,17 +106,20 @@ if "codec" in GROUPS or "all" in GROUPS:
     have["eac3"] = mk("-i", p("music.wav"), "-af", pan, "-c:a", "eac3", "-b:a", "384k", p("music51.eac3"), check=False)
     have["mp2"] = mk("-i", p("music.wav"), "-c:a", "mp2", "-b:a", "192k", p("music.mp2"), check=False)
     have["adpcm"] = mk("-i", p("music.wav"), "-c:a", "adpcm_ima_wav", p("music_ima.wav"), check=False)
+    have["vorbis6"] = mk("-i", p("s6.wav"), "-c:a", "libvorbis", "-q:a", "5", p("music51.ogg"), check=False)
+    have["alac24"] = mk("-i", p("music.wav"), "-ar", "96000", "-c:a", "alac", "-sample_fmt", "s32p", p("music_alac24.m4a"), check=False)
     have["s24"] = mk("-i", p("music.wav"), "-c:a", "pcm_s24le", p("s24.wav"), check=False)
     for key, name, f in (("flac", "FLAC decode", "music.flac"), ("flac24", "FLAC 96k/24 decode to s24", "music24.flac"),
                          ("flac6", "FLAC 5.1 decode", "music51.flac"), ("mp3", "MP3 decode", "music.mp3"),
                          ("aac", "AAC-LC decode", "music.m4a"), ("aac6", "AAC-LC 5.1 decode", "music51.m4a"),
                          ("he", "HE-AAC v1 decode", "music_he.m4a"), ("hev2", "HE-AAC v2 decode", "music_hev2.m4a"),
                          ("opus", "Opus decode", "music.opus"), ("vorbis", "Vorbis decode", "music.ogg"),
-                         ("alac", "ALAC decode", "music_alac.m4a"), ("eac3", "E-AC-3 5.1 decode", "music51.eac3"),
+                         ("alac", "ALAC decode", "music_alac.m4a"), ("alac24", "ALAC 96k/24 decode", "music_alac24.m4a"),
+                         ("vorbis6", "Vorbis 5.1 decode", "music51.ogg"), ("eac3", "E-AC-3 5.1 decode", "music51.eac3"),
                          ("mp2", "MP2 decode", "music.mp2"), ("adpcm", "ADPCM IMA decode", "music_ima.wav"),
                          ("s24", "s24 WAV to s16", "s24.wav")):
         if have[key]:
-            job("codec", name, i(f) + (["-c:a", "pcm_s24le"] if key == "flac24" else []))
+            job("codec", name, i(f) + (["-c:a", "pcm_s24le"] if key in ("flac24", "alac24") else []))
     if have["mp3"]:
         job("codec", "MP3 -ar 16000 -ac 1", i("music.mp3") + ["-ar", "16000", "-ac", "1"])
     if have["aac"]:
