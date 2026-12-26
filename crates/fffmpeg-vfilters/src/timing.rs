@@ -716,6 +716,10 @@ pub fn make_loop(o: &Options) -> Result<Box<dyn Filter>> {
     if start < 0 || loops < -1 {
         return Err(Error::arg("loop: invalid start or loop count"));
     }
+    // Measured on ffmpeg 8.1: for start > 0 the looped section begins one frame
+    // before `start` (start=2,size=4 repeats source frames 1..=4; start=1 equals
+    // start=0).
+    let start = (start - 1).max(0);
     Ok(Box::new(Loop {
         loops,
         size,
@@ -1361,9 +1365,12 @@ mod tests {
 
     #[test]
     fn loop_repeats_segment() {
-        let (_, out) = run1("loop", "loop=2:size=2:start=1", &seq(5));
+        // ffmpeg starts the looped section one frame before `start` (start > 0).
+        let (_, out) = run1("loop", "loop=2:size=2:start=2", &seq(5));
         assert_eq!(ids(&out), vec![0, 1, 2, 1, 2, 1, 2, 3, 4]);
         assert_eq!(pts_of(&out), vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        let (_, out) = run1("loop", "loop=1:size=2:start=1", &seq(4));
+        assert_eq!(ids(&out), vec![0, 1, 0, 1, 2, 3]);
         let (_, out) = run1("loop", "1:3", &seq(3));
         assert_eq!(ids(&out), vec![0, 1, 2, 0, 1, 2]);
         assert_eq!(pts_of(&out), vec![0, 1, 2, 3, 4, 5]);
