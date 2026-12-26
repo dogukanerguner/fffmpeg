@@ -1,0 +1,77 @@
+# Temporary: times audio jobs against ffmpeg on x86-64 and AArch64, main and this branch
+# in the same job. Lives on the work branch only.
+name: audio-speed
+
+on:
+  push:
+    branches: [integ-r3-ci]
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  time:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, asset: "" }
+          - { os: ubuntu-24.04-arm, asset: "ffmpeg-n8.1-latest-linuxarm64-gpl-8.1" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ffmpeg
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg nasm pkg-config
+          if [ -n "${{ matrix.asset }}" ]; then
+            curl -sfL -o ff.tar.xz "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/${{ matrix.asset }}.tar.xz"
+            mkdir -p "$HOME/ff" && tar -xJf ff.tar.xz -C "$HOME/ff" --strip-components=1
+            echo "$HOME/ff/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Machine
+        run: |
+          ffmpeg -version | head -1
+          grep -m1 -E 'model name|CPU part' /proc/cpuinfo || true
+          nproc
+      - name: Build this branch and main
+        run: |
+          cargo build --release -p fffmpeg
+          cp target/release/fffmpeg "$HOME/fffmpeg-new"
+          git stash -u || true
+          git checkout -q origin/main
+          cargo build --release -p fffmpeg
+          cp target/release/fffmpeg "$HOME/fffmpeg-main"
+          git checkout -q -
+      - name: Timings swr
+        run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py swr "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
+      - name: Timings codec
+        if: always()
+        run: |
+          sudo apt-get install -y fdkaac > /dev/null 2>&1 || true
+          AUDIO_SPEED_DIR=/tmp/asc python3 scripts/audio_speed_codec.py codec "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
+      - name: Timings filter
+        if: always()
+        run: ONLY="silenceremove,acrossfade,firequalizer,superequalizer,volumedetect,atempo,afftdn,equalizer,bass,lowpass,flanger,channelsplit,asplit,asetrate,volume=0.5,amix,concat" AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py filter "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
+      - name: Filter tests against ffmpeg
+        if: always()
+        run: |
+          cargo test --release -p fffmpeg-afilters --lib --no-fail-fast > all.log 2>&1 || true
+          grep -E "test result|FAILED|panicked" -A6 all.log || true
+      - name: Comparisons with ffmpeg
+        if: always()
+        run: |
+          cargo test --release -p fffmpeg-core --lib 2>&1 | grep -E "test result|FAILED|panicked" -A6
+          cargo test --release -p fffmpeg-pcm --lib 2>&1 | grep -E "test result|FAILED|panicked" -A6
+          cargo test --release -p fffmpeg-afilters --lib --no-fail-fast -- swr resample loudnorm > lib.log 2>&1 || true
+          grep -E "test result|FAILED|panicked" lib.log || true
+          echo "library: bit-identical $(grep -c 'bit-identical$' lib.log), other $(grep 'swrcmp lib' lib.log | grep -v -c 'bit-identical$')"
+          cargo test --release -p fffmpeg --test resample --no-fail-fast > cmp.log 2>&1 || true
+          grep -E "swrcmp (oracle|summary)|test result|FAILED" cmp.log | sort -u
+          grep "swrcmp" cmp.log | grep -v -E "bit-identical$|swrcmp (oracle|summary)" | head -n 200 || true
+          echo "cli: bit-identical $(grep 'swrcmp' cmp.log | grep -v oracle | grep -c 'bit-identical$'), other $(grep 'swrcmp' cmp.log | grep -v -c -E 'bit-identical$|swrcmp (oracle|summary)')"
+          grep -q "test result: FAILED" cmp.log lib.log && exit 1 || true
