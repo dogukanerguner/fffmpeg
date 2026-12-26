@@ -7,6 +7,7 @@ pub mod chunked;
 pub mod cli;
 pub mod concat;
 pub mod discont;
+pub mod fail;
 pub mod gopdec;
 pub mod graph;
 pub mod lavfi;
@@ -15,6 +16,7 @@ pub mod pardec;
 pub mod pipeline;
 pub mod probe;
 pub mod segmux;
+pub mod vsync;
 
 pub use fffmpeg_core as core;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
@@ -22,6 +24,10 @@ use fffmpeg_core::{FilterDesc, FormatDesc, Frame, MediaType, Options, Registry, 
 use std::sync::OnceLock;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The ffmpeg release whose command line, messages and exit statuses FFFmpeg follows.
+/// It is what the version line shows when the program is started under the name `ffmpeg`.
+pub const FFMPEG_COMPAT: &str = "8.1";
 
 /// The string written as `encoder` metadata.
 pub fn ident() -> String {
