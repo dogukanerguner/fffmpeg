@@ -2,6 +2,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const QUIET: u8 = 0;
+pub const FATAL: u8 = 1;
 pub const ERROR: u8 = 2;
 pub const WARNING: u8 = 3;
 pub const INFO: u8 = 4;
@@ -43,11 +44,32 @@ pub fn prefix(l: u8) -> &'static str {
     }
 }
 
+/// The lines ffmpeg prints as fatal rather than as errors.
+const FATAL_LINES: [&str; 7] = [
+    "Error splitting the argument list",
+    "Error parsing global options",
+    "Error opening input files",
+    "Error opening output files",
+    "Error selecting an encoder",
+    "One of -r/-fpsmax was specified",
+    "At least one output file must be specified",
+];
+
 /// Print a (possibly multi-line) message at a level.
 pub fn emit(l: u8, text: &str) {
-    if enabled(l) {
-        for line in text.lines() {
-            eprintln!("{}{line}", prefix(l));
+    for line in text.lines() {
+        // ffmpeg puts the level behind the context: `[in#0 @ 0x…] [error] message`
+        let (context, rest) = match line.split_once("] ").filter(|(c, _)| c.starts_with('[') && c.contains(" @ 0x")) {
+            Some((c, rest)) => (Some(c), rest),
+            None => (None, line),
+        };
+        let l = if l == ERROR && FATAL_LINES.iter().any(|f| rest.starts_with(f)) { FATAL } else { l };
+        if !enabled(l) {
+            continue;
+        }
+        match context {
+            Some(c) => eprintln!("{c}] {}{rest}", prefix(l)),
+            None => eprintln!("{}{line}", prefix(l)),
         }
     }
 }

@@ -636,6 +636,10 @@ impl Output {
     /// Like [`Output::create`], passing protocol options (`listen`, `timeout`, ...) to the
     /// protocol handler. Local files ignore them.
     pub fn create_with(url: &str, options: &Options) -> Result<Output> {
+        if url == "pipe:2" {
+            // `-progress pipe:2`: the standard error stream, unbuffered like ffmpeg's
+            return Ok(Output::from_writer(Box::new(io::stderr()), "pipe:2"));
+        }
         if let Some(scheme) = protocol_of(url) {
             let handler = {
                 let g = OUTPUT_PROTOCOLS.read().unwrap_or_else(|e| e.into_inner());
