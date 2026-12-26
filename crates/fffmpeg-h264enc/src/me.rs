@@ -99,13 +99,21 @@ impl MeBlock<'_> {
         let inside = |x: i32, y: i32| x >= flo[0] && x <= fhi[0] && y >= flo[1] && y <= fhi[1];
         let (mut bx, mut by) = clampf(self.mvp);
         let mut bcost = self.cost_full(bx, by);
+        // Neighbouring blocks mostly agree: every candidate is tried once.
+        let mut tried = [(bx, by); 12];
+        let mut n_tried = 1;
         for &c in cands {
             let (cx, cy) = clampf(c);
-            if (cx, cy) != (bx, by) {
-                let cost = self.cost_full(cx, cy);
-                if cost < bcost {
-                    (bx, by, bcost) = (cx, cy, cost);
-                }
+            if tried[..n_tried].contains(&(cx, cy)) {
+                continue;
+            }
+            if n_tried < tried.len() {
+                tried[n_tried] = (cx, cy);
+                n_tried += 1;
+            }
+            let cost = self.cost_full(cx, cy);
+            if cost < bcost {
+                (bx, by, bcost) = (cx, cy, cost);
             }
         }
         macro_rules! try_pt {
@@ -122,14 +130,19 @@ impl MeBlock<'_> {
         }
         match method {
             MeMethod::Dia => {
+                let mut from = (bx, by);
                 for _ in 0..range {
                     let mut best = (bx, by);
                     for &(dx, dy) in &DIAMOND {
-                        try_pt!(bx + dx, by + dy, best);
+                        // Not back to where the last step came from.
+                        if (bx + dx, by + dy) != from {
+                            try_pt!(bx + dx, by + dy, best);
+                        }
                     }
                     if best == (bx, by) {
                         break;
                     }
+                    from = (bx, by);
                     (bx, by) = best;
                 }
             }
@@ -195,7 +208,8 @@ impl MeBlock<'_> {
         if hpel_iters == 0 {
             return ([mx as i16, my as i16], self.cost_sub(mx, my, true, tmp));
         }
-        let mut bcost = self.cost_sub(mx, my, satd, tmp);
+        // (The SAD at the whole-sample vector is known.)
+        let mut bcost = if satd { self.cost_sub(mx, my, true, tmp) } else { bcost };
         for (step, iters) in [(2, hpel_iters), (1, qpel_iters)] {
             for _ in 0..iters {
                 let mut best = (mx, my);

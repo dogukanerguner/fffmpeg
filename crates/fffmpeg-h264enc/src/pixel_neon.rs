@@ -501,3 +501,90 @@ pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u
         nz
     }
 }
+
+/// # Safety
+/// As `scalar::sub_dct4x4`.
+#[inline(always)]
+pub unsafe fn sub_dct4x4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    // SAFETY: eight rows of eight samples are read from each block and 64 values are
+    // written, as the caller guarantees.
+    unsafe {
+        let fwd = |d: [int16x8_t; 4]| {
+            let a0 = vaddq_s16(d[0], d[3]);
+            let a1 = vaddq_s16(d[1], d[2]);
+            let a2 = vsubq_s16(d[1], d[2]);
+            let a3 = vsubq_s16(d[0], d[3]);
+            [
+                vaddq_s16(a0, a1),
+                vaddq_s16(vshlq_n_s16::<1>(a3), a2),
+                vsubq_s16(a0, a1),
+                vsubq_s16(a3, vshlq_n_s16::<1>(a2)),
+            ]
+        };
+        // Transposes the 4x4 matrices in the low and in the high halves.
+        let transpose = |r: [int16x8_t; 4]| {
+            let t0 = vtrnq_s16(r[0], r[1]);
+            let t1 = vtrnq_s16(r[2], r[3]);
+            let u0 = vtrnq_s32(vreinterpretq_s32_s16(t0.0), vreinterpretq_s32_s16(t1.0));
+            let u1 = vtrnq_s32(vreinterpretq_s32_s16(t0.1), vreinterpretq_s32_s16(t1.1));
+            [
+                vreinterpretq_s16_s32(u0.0),
+                vreinterpretq_s16_s32(u1.0),
+                vreinterpretq_s16_s32(u0.1),
+                vreinterpretq_s16_s32(u1.1),
+            ]
+        };
+        for half in 0..2 {
+            let row = |y: usize| {
+                let y = 4 * half + y;
+                vreinterpretq_s16_u16(vsubl_u8(vld1_u8(src.add(y * ss)), vld1_u8(pred.add(y * ps))))
+            };
+            let v = fwd(transpose(fwd(transpose([row(0), row(1), row(2), row(3)]))));
+            let o = out.add(32 * half);
+            vst1q_s16(o, vcombine_s16(vget_low_s16(v[0]), vget_low_s16(v[1])));
+            vst1q_s16(o.add(8), vcombine_s16(vget_low_s16(v[2]), vget_low_s16(v[3])));
+            vst1q_s16(o.add(16), vcombine_s16(vget_high_s16(v[0]), vget_high_s16(v[1])));
+            vst1q_s16(o.add(24), vcombine_s16(vget_high_s16(v[2]), vget_high_s16(v[3])));
+        }
+    }
+}
+
+/// `scalar::halve_rows` for `n` output samples.
+///
+/// # Safety
+/// `n` is a multiple of 16; `dst` is writable for `n` samples, `a` and `b` readable
+/// for `2 n`.
+#[inline(always)]
+pub unsafe fn halve_rows(dst: *mut u8, a: *const u8, b: *const u8, n: usize) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        for x in (0..n).step_by(16) {
+            let part = |x: usize| {
+                let s = vpadalq_u8(vpaddlq_u8(vld1q_u8(a.add(x))), vld1q_u8(b.add(x)));
+                vrshrn_n_u16::<2>(s)
+            };
+            vst1q_u8(dst.add(x), vcombine_u8(part(2 * x), part(2 * x + 16)));
+        }
+    }
+}
+
+/// `scalar::bilinear_rows` for `n` output samples.
+///
+/// # Safety
+/// `n` is a multiple of 16; the outputs are writable for `n` samples, `a` and `b`
+/// readable for `n + 1`.
+#[inline(always)]
+pub unsafe fn bilinear_rows(dh: *mut u8, dv: *mut u8, dc: *mut u8, a: *const u8, b: *const u8, n: usize) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        for x in (0..n).step_by(16) {
+            let (p, q) = (vld1q_u8(a.add(x)), vld1q_u8(a.add(x + 1)));
+            let (r, t) = (vld1q_u8(b.add(x)), vld1q_u8(b.add(x + 1)));
+            vst1q_u8(dh.add(x), vrhaddq_u8(p, q));
+            vst1q_u8(dv.add(x), vrhaddq_u8(p, r));
+            let lo = vaddq_u16(vaddl_u8(vget_low_u8(p), vget_low_u8(q)), vaddl_u8(vget_low_u8(r), vget_low_u8(t)));
+            let hi = vaddq_u16(vaddl_high_u8(p, q), vaddl_high_u8(r, t));
+            vst1q_u8(dc.add(x), vcombine_u8(vrshrn_n_u16::<2>(lo), vrshrn_n_u16::<2>(hi)));
+        }
+    }
+}

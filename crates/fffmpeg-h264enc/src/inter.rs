@@ -216,7 +216,8 @@ impl<'a> MbEnc<'a> {
 
     /// Transform and quantise the luma residual of an inter macroblock (prediction in
     /// the reconstruction plane), drop blocks that are not worth their bits, and
-    /// (unless `dry`) reconstruct. Returns the luma coded block pattern.
+    /// (unless `dry`) reconstruct. Returns the luma coded block pattern; a `dry` run
+    /// leaves everything else alone and stops as soon as it is known not to be 0.
     pub(crate) fn enc_luma_inter(&mut self, md: &mut MbData, t8: bool, dry: bool) -> u8 {
         let f = self.f;
         let st = f.st;
@@ -290,66 +291,54 @@ impl<'a> MbEnc<'a> {
                 let mut score = 0;
                 let mut any = false;
                 if sad8[b] <= zq {
-                    md.luma[64 * b..64 * b + 64].fill(0);
+                    if !dry {
+                        md.luma[64 * b..64 * b + 64].fill(0);
+                    }
                     continue;
                 }
-                for k in 0..4 {
-                    let z = 4 * b + k;
-                    let (x, y) = (2 * (b & 1) + (k & 1), 2 * (b >> 1) + (k >> 1));
-                    // SAFETY: the 4x4 block is inside both planes.
-                    let s4 = unsafe {
-                        pixel::sad(
-                            self.src[0].add(y * 4 * self.ss + x * 4),
-                            self.ss,
-                            self.rec[0].add(y * 4 * self.rs + x * 4),
-                            self.rs,
-                            4,
-                            4,
-                        )
-                    };
-                    if s4 <= zs4 {
-                        md.luma[16 * z..16 * z + 16].fill(0);
-                        continue;
+                let mut c4 = Al([[0i16; 16]; 4]);
+                // SAFETY: the 8x8 block is inside both planes; `c4` holds 64 values.
+                unsafe {
+                    pixel::sub_dct4x4(
+                        self.src[0].add((b >> 1) * 8 * self.ss + (b & 1) * 8),
+                        self.ss,
+                        self.rec[0].add((b >> 1) * 8 * self.rs + (b & 1) * 8),
+                        self.rs,
+                        c4.0.as_mut_ptr() as *mut i16,
+                    );
+                }
+                for (k, c) in c4.0.iter_mut().enumerate() {
+                    let nz =
+                        if dry { pixel::quant16(c, &f.qt.mf4[q.m], q.bias, q.shift) } else { self.quant4(c, &q, 0, 2) };
+                    let mut lv = [0; 16];
+                    if nz != 0 {
+                        any = true;
+                        lv = zigzag4(c);
+                        score += decimate_score(&lv, &DECIMATE4);
                     }
-                    let mut c = Al([0i16; 16]);
-                    // SAFETY: the 4x4 block is inside both planes.
-                    unsafe {
-                        pixel::sub_dct4(
-                            self.src[0].add(y * 4 * self.ss + x * 4),
-                            self.ss,
-                            self.rec[0].add(y * 4 * self.rs + x * 4),
-                            self.rs,
-                            c.0.as_mut_ptr(),
-                        );
+                    if !dry {
+                        md.luma[64 * b + 16 * k..][..16].copy_from_slice(&lv);
                     }
-                    let nz = if dry {
-                        pixel::quant16(&mut c.0, &f.qt.mf4[q.m], q.bias, q.shift)
-                    } else {
-                        self.quant4(&mut c.0, &q, 0, 2)
-                    };
-                    let lv = &mut md.luma[16 * z..16 * z + 16];
-                    if nz == 0 {
-                        lv.fill(0);
-                        continue;
-                    }
-                    any = true;
-                    for i in 0..16 {
-                        lv[i] = c.0[ZIGZAG4[i] as usize];
-                    }
-                    score += decimate_score(lv, &DECIMATE4);
                 }
                 if any {
                     if score < 4 {
-                        md.luma[64 * b..64 * b + 64].fill(0);
+                        if !dry {
+                            md.luma[64 * b..64 * b + 64].fill(0);
+                        }
                     } else {
                         cbp |= 1 << b;
                         total += score;
+                    }
+                    if dry && total >= 6 {
+                        return cbp;
                     }
                 }
             }
         }
         if cbp != 0 && total < 6 {
-            md.luma.fill(0);
+            if !dry {
+                md.luma.fill(0);
+            }
             cbp = 0;
         }
         if dry {
@@ -777,27 +766,16 @@ impl<'a> MbEnc<'a> {
             }
             let mut dc = [0i32; 4];
             let mut score = 0;
-            for b in 0..4 {
-                let (x, y) = (b & 1, b >> 1);
-                let mut c = Al([0i16; 16]);
-                // SAFETY: the 4x4 chroma block is inside both planes.
-                unsafe {
-                    pixel::sub_dct4(
-                        self.src[1 + pl].add(y * 4 * self.ssc + x * 4),
-                        self.ssc,
-                        self.rec[1 + pl].add(y * 4 * self.rsc + x * 4),
-                        self.rsc,
-                        c.0.as_mut_ptr(),
-                    );
-                }
-                dc[b] = c.0[0] as i32;
-                c.0[0] = 0;
-                if pixel::quant16(&mut c.0, mf, q.bias, q.shift) != 0 {
-                    let mut lv = [0i16; 15];
-                    for k in 1..16 {
-                        lv[k - 1] = c.0[ZIGZAG4[k] as usize];
-                    }
-                    score += decimate_score(&lv, &DECIMATE4);
+            let mut c4 = Al([[0i16; 16]; 4]);
+            // SAFETY: the 8x8 chroma block is inside both planes; `c4` holds 64 values.
+            unsafe {
+                let out = c4.0.as_mut_ptr() as *mut i16;
+                pixel::sub_dct4x4(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, out);
+            }
+            for (c, dc) in c4.0.iter_mut().zip(&mut dc) {
+                *dc = std::mem::take(&mut c[0]) as i32;
+                if pixel::quant16(c, mf, q.bias, q.shift) != 0 {
+                    score += decimate_score(&zigzag4(c)[1..], &DECIMATE4);
                 }
             }
             if score >= 7 {

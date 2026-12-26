@@ -69,10 +69,7 @@ impl LowRes {
                     let a = std::slice::from_raw_parts(s, 2 * w);
                     let b = std::slice::from_raw_parts(s.add(ss), 2 * w);
                     let d = std::slice::from_raw_parts_mut(planes[0].at(0, y as isize), w);
-                    for x in 0..w {
-                        d[x] = ((a[2 * x] as u16 + a[2 * x + 1] as u16 + b[2 * x] as u16 + b[2 * x + 1] as u16 + 2)
-                            >> 2) as u8;
-                    }
+                    pixel::halve_rows(d, a, b);
                 }
             }
         });
@@ -92,12 +89,7 @@ impl LowRes {
                     let dh = std::slice::from_raw_parts_mut(planes[1].at(-(LPAD as isize - 1), y), n);
                     let dv = std::slice::from_raw_parts_mut(planes[2].at(-(LPAD as isize - 1), y), n);
                     let dc = std::slice::from_raw_parts_mut(planes[3].at(-(LPAD as isize - 1), y), n);
-                    for x in 0..n {
-                        let (p, q, r, t) = (a[x] as u16, a[x + 1] as u16, b[x] as u16, b[x + 1] as u16);
-                        dh[x] = ((p + q + 1) >> 1) as u8;
-                        dv[x] = ((p + r + 1) >> 1) as u8;
-                        dc[x] = ((p + q + r + t + 2) >> 2) as u8;
-                    }
+                    pixel::bilinear_rows(dh, dv, dc, a, b);
                 }
             }
         });

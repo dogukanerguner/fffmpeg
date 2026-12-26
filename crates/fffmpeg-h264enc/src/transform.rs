@@ -42,6 +42,69 @@ fn fwd8(x: [i32; 8]) -> [i32; 8] {
     [b0 + b1, b4 + (b7 >> 2), b2 + (b3 >> 1), b5 + (b6 >> 2), b0 - b1, b6 - (b5 >> 2), (b2 >> 1) - b3, (b4 >> 2) - b7]
 }
 
+/// Eight 16-bit lanes: plain arrays that the compiler turns into vector instructions.
+type V8 = [i16; 8];
+
+#[inline(always)]
+fn vadd(a: V8, b: V8) -> V8 {
+    std::array::from_fn(|i| a[i].wrapping_add(b[i]))
+}
+#[inline(always)]
+fn vsub(a: V8, b: V8) -> V8 {
+    std::array::from_fn(|i| a[i].wrapping_sub(b[i]))
+}
+#[inline(always)]
+fn vsra<const N: u32>(a: V8) -> V8 {
+    std::array::from_fn(|i| a[i] >> N)
+}
+
+/// One dimension of the 8x8 forward transform, on eight columns at once. The values of
+/// a residual (within +-255) stay below 2^15 in both passes: each pass gains at most 8.
+#[inline(always)]
+fn fwd8_v(x: [V8; 8]) -> [V8; 8] {
+    let a0 = vadd(x[0], x[7]);
+    let a1 = vadd(x[1], x[6]);
+    let a2 = vadd(x[2], x[5]);
+    let a3 = vadd(x[3], x[4]);
+    let b0 = vadd(a0, a3);
+    let b1 = vadd(a1, a2);
+    let b2 = vsub(a0, a3);
+    let b3 = vsub(a1, a2);
+    let a4 = vsub(x[0], x[7]);
+    let a5 = vsub(x[1], x[6]);
+    let a6 = vsub(x[2], x[5]);
+    let a7 = vsub(x[3], x[4]);
+    let b4 = vadd(vadd(a5, a6), vadd(vsra::<1>(a4), a4));
+    let b5 = vsub(vsub(a4, a7), vadd(vsra::<1>(a6), a6));
+    let b6 = vsub(vadd(a4, a7), vadd(vsra::<1>(a5), a5));
+    let b7 = vadd(vsub(a5, a6), vadd(vsra::<1>(a7), a7));
+    [
+        vadd(b0, b1),
+        vadd(b4, vsra::<2>(b7)),
+        vadd(b2, vsra::<1>(b3)),
+        vadd(b5, vsra::<2>(b6)),
+        vsub(b0, b1),
+        vsub(b6, vsra::<2>(b5)),
+        vsub(vsra::<1>(b2), b3),
+        vsub(vsra::<2>(b4), b7),
+    ]
+}
+
+/// Transpose an 8x8 matrix: three rounds of interleaving the first and second half.
+#[inline(always)]
+fn transpose8(mut m: [V8; 8]) -> [V8; 8] {
+    for _ in 0..3 {
+        let mut t = [[0i16; 8]; 8];
+        for i in 0..4 {
+            let (a, b) = (m[i], m[i + 4]);
+            t[2 * i] = [a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3]];
+            t[2 * i + 1] = [a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7]];
+        }
+        m = t;
+    }
+    m
+}
+
 /// 4x4 forward transform of a residual block (raster order), in place.
 #[inline]
 pub fn fdct4(b: &mut [i16; 16]) {
@@ -61,24 +124,17 @@ pub fn fdct4(b: &mut [i16; 16]) {
 /// 8x8 forward transform of a residual block (raster order), in place.
 #[inline]
 pub fn fdct8(b: &mut [i16; 64]) {
-    let mut t = [0i32; 64];
-    for y in 0..8 {
-        let mut row = [0i32; 8];
-        for x in 0..8 {
-            row[x] = b[8 * y + x] as i32;
-        }
-        t[8 * y..8 * y + 8].copy_from_slice(&fwd8(row));
+    let rows: [V8; 8] = std::array::from_fn(|y| std::array::from_fn(|x| b[8 * y + x]));
+    let r = fwd8_v(transpose8(fwd8_v(transpose8(rows))));
+    for (y, row) in r.iter().enumerate() {
+        b[8 * y..8 * y + 8].copy_from_slice(row);
     }
-    for x in 0..8 {
-        let mut col = [0i32; 8];
-        for y in 0..8 {
-            col[y] = t[8 * y + x];
-        }
-        let r = fwd8(col);
-        for y in 0..8 {
-            b[8 * y + x] = r[y] as i16;
-        }
-    }
+}
+
+/// A 4x4 block in zigzag scan order.
+#[inline(always)]
+pub fn zigzag4(c: &[i16; 16]) -> [i16; 16] {
+    [c[0], c[1], c[4], c[8], c[5], c[2], c[3], c[6], c[9], c[12], c[13], c[10], c[7], c[11], c[14], c[15]]
 }
 
 /// 4x4 Hadamard transform (used for the Intra16x16 luma DC coefficients), no scaling.
@@ -321,6 +377,45 @@ mod tests {
     fn rng(seed: &mut u64) -> u32 {
         *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (*seed >> 33) as u32
+    }
+
+    #[test]
+    fn zigzag4_is_the_table() {
+        let c: [i16; 16] = std::array::from_fn(|i| i as i16);
+        assert_eq!(zigzag4(&c).map(|v| v as usize), fffmpeg_h264::tables::ZIGZAG4.map(|v| v as usize));
+    }
+
+    /// The 16-bit vector form of the 8x8 transform against the scalar definition, on
+    /// random residuals and on those that maximise each coefficient.
+    #[test]
+    fn fdct8_matches_the_reference() {
+        let check = |b: [i16; 64]| {
+            let mut want = b.map(|v| v as i32);
+            for y in 0..8 {
+                let r = fwd8(std::array::from_fn(|x| want[8 * y + x]));
+                want[8 * y..8 * y + 8].copy_from_slice(&r);
+            }
+            for x in 0..8 {
+                let r = fwd8(std::array::from_fn(|y| want[8 * y + x]));
+                (0..8).for_each(|y| want[8 * y + x] = r[y]);
+            }
+            let mut got = b;
+            fdct8(&mut got);
+            assert_eq!(got.map(|v| v as i32), want);
+        };
+        for (u, v) in (0..8).flat_map(|u| (0..8).map(move |v| (u, v))) {
+            let basis = |k: usize, i: usize| (std::f64::consts::PI * ((2 * i + 1) * k) as f64 / 16.0).cos();
+            let b = std::array::from_fn(|i| if basis(v, i / 8) * basis(u, i % 8) >= 0.0 { 255 } else { -255 });
+            check(b);
+            check(b.map(|v: i16| -v));
+        }
+        let mut seed = 5u32;
+        for _ in 0..500 {
+            check(std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 20) as i16 % 256 * if seed & 0x10000 != 0 { 1 } else { -1 }
+            }));
+        }
     }
 
     #[test]

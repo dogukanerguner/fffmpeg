@@ -519,3 +519,100 @@ pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u
         16 - zeros
     }
 }
+
+/// # Safety
+/// As `scalar::sub_dct4x4`.
+#[inline(always)]
+pub unsafe fn sub_dct4x4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    // SAFETY: eight rows of eight samples are read from each block and 64 values are
+    // written, as the caller guarantees; SSE2 is part of the x86-64 baseline.
+    unsafe {
+        let z = _mm_setzero_si128();
+        let fwd = |d: [__m128i; 4]| {
+            let a0 = _mm_add_epi16(d[0], d[3]);
+            let a1 = _mm_add_epi16(d[1], d[2]);
+            let a2 = _mm_sub_epi16(d[1], d[2]);
+            let a3 = _mm_sub_epi16(d[0], d[3]);
+            [
+                _mm_add_epi16(a0, a1),
+                _mm_add_epi16(_mm_slli_epi16::<1>(a3), a2),
+                _mm_sub_epi16(a0, a1),
+                _mm_sub_epi16(a3, _mm_slli_epi16::<1>(a2)),
+            ]
+        };
+        // Transposes the 4x4 matrices in the low and in the high halves.
+        let transpose = |r: [__m128i; 4]| {
+            let (l0, l1) = (_mm_unpacklo_epi16(r[0], r[1]), _mm_unpacklo_epi16(r[2], r[3]));
+            let (h0, h1) = (_mm_unpackhi_epi16(r[0], r[1]), _mm_unpackhi_epi16(r[2], r[3]));
+            let (l01, l23) = (_mm_unpacklo_epi32(l0, l1), _mm_unpackhi_epi32(l0, l1));
+            let (h01, h23) = (_mm_unpacklo_epi32(h0, h1), _mm_unpackhi_epi32(h0, h1));
+            [
+                _mm_unpacklo_epi64(l01, h01),
+                _mm_unpackhi_epi64(l01, h01),
+                _mm_unpacklo_epi64(l23, h23),
+                _mm_unpackhi_epi64(l23, h23),
+            ]
+        };
+        for half in 0..2 {
+            let row = |y: usize| {
+                let y = 4 * half + y;
+                let (a, b) = (load8(src.add(y * ss)), load8(pred.add(y * ps)));
+                _mm_sub_epi16(_mm_unpacklo_epi8(a, z), _mm_unpacklo_epi8(b, z))
+            };
+            let v = fwd(transpose(fwd(transpose([row(0), row(1), row(2), row(3)]))));
+            let o = out.add(32 * half) as *mut __m128i;
+            _mm_storeu_si128(o, _mm_unpacklo_epi64(v[0], v[1]));
+            _mm_storeu_si128(o.add(1), _mm_unpacklo_epi64(v[2], v[3]));
+            _mm_storeu_si128(o.add(2), _mm_unpackhi_epi64(v[0], v[1]));
+            _mm_storeu_si128(o.add(3), _mm_unpackhi_epi64(v[2], v[3]));
+        }
+    }
+}
+
+/// `scalar::halve_rows` for `n` output samples.
+///
+/// # Safety
+/// `n` is a multiple of 16; `dst` is writable for `n` samples, `a` and `b` readable
+/// for `2 n`.
+#[inline(always)]
+pub unsafe fn halve_rows(dst: *mut u8, a: *const u8, b: *const u8, n: usize) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let (low, two) = (_mm_set1_epi16(0xff), _mm_set1_epi16(2));
+        for x in (0..n).step_by(16) {
+            let part = |x: usize| {
+                let pair = |v: __m128i| _mm_add_epi16(_mm_and_si128(v, low), _mm_srli_epi16::<8>(v));
+                let s = _mm_add_epi16(pair(load16(a.add(x))), pair(load16(b.add(x))));
+                _mm_srli_epi16::<2>(_mm_add_epi16(s, two))
+            };
+            _mm_storeu_si128(dst.add(x) as *mut __m128i, _mm_packus_epi16(part(2 * x), part(2 * x + 16)));
+        }
+    }
+}
+
+/// `scalar::bilinear_rows` for `n` output samples.
+///
+/// # Safety
+/// `n` is a multiple of 16; the outputs are writable for `n` samples, `a` and `b`
+/// readable for `n + 1`.
+#[inline(always)]
+pub unsafe fn bilinear_rows(dh: *mut u8, dv: *mut u8, dc: *mut u8, a: *const u8, b: *const u8, n: usize) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let (z, two) = (_mm_setzero_si128(), _mm_set1_epi16(2));
+        for x in (0..n).step_by(16) {
+            let (p, q) = (load16(a.add(x)), load16(a.add(x + 1)));
+            let (r, t) = (load16(b.add(x)), load16(b.add(x + 1)));
+            _mm_storeu_si128(dh.add(x) as *mut __m128i, _mm_avg_epu8(p, q));
+            _mm_storeu_si128(dv.add(x) as *mut __m128i, _mm_avg_epu8(p, r));
+            let sum = |p: __m128i, q: __m128i, r: __m128i, t: __m128i| {
+                let s = _mm_add_epi16(_mm_add_epi16(p, q), _mm_add_epi16(r, t));
+                _mm_srli_epi16::<2>(_mm_add_epi16(s, two))
+            };
+            let lo = |v| _mm_unpacklo_epi8(v, z);
+            let hi = |v| _mm_unpackhi_epi8(v, z);
+            let (l, h) = (sum(lo(p), lo(q), lo(r), lo(t)), sum(hi(p), hi(q), hi(r), hi(t)));
+            _mm_storeu_si128(dc.add(x) as *mut __m128i, _mm_packus_epi16(l, h));
+        }
+    }
+}

@@ -100,15 +100,15 @@ struct LumaSnap {
 /// are cheap to drop. Returns 9 or more when the block must be kept.
 #[inline(always)]
 pub(crate) fn decimate_score(levels: &[i16], tab: &[u8]) -> u32 {
+    if levels.iter().fold(0, |m, l| m | l.unsigned_abs().saturating_sub(1)) != 0 {
+        return 9;
+    }
     let mut score = 0u32;
     let mut run = 0usize;
     for &l in levels {
         if l == 0 {
             run += 1;
         } else {
-            if l.unsigned_abs() > 1 {
-                return 9;
-            }
             score += tab[run.min(tab.len() - 1)] as u32;
             run = 0;
         }
@@ -119,6 +119,26 @@ pub(crate) fn decimate_score(levels: &[i16], tab: &[u8]) -> u32 {
 pub(crate) static DECIMATE4: [u8; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 pub(crate) static DECIMATE8: [u8; 33] =
     [3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0];
+
+/// The directional intra modes worth trying after the best mode so far (the fast
+/// presets try the vertical, horizontal and DC mode first).
+static NEAR: [[bool; 9]; 9] = {
+    let mut t = [[false; 9]; 9];
+    // Vertical: vertical-right, vertical-left; from there the diagonals.
+    t[0][5] = true;
+    t[0][7] = true;
+    t[0][3] = true;
+    // Horizontal: horizontal-down, horizontal-up.
+    t[1][6] = true;
+    t[1][8] = true;
+    t[1][4] = true;
+    t[3][7] = true;
+    t[4][5] = true;
+    t[4][6] = true;
+    t[5][7] = true;
+    t[6][8] = true;
+    t
+};
 
 /// Per-thread macroblock encoder.
 pub struct MbEnc<'a> {
@@ -467,9 +487,7 @@ impl<'a> MbEnc<'a> {
                 lv[..16].fill(0);
                 return 0;
             }
-            for k in 0..16 {
-                lv[k] = c.0[ZIGZAG4[k] as usize];
-            }
+            lv[..16].copy_from_slice(&zigzag4(&c.0));
             dequant4(&mut c.0, &f.qt.v4[q.m], q.div6, false);
             (f.dsp.idct4_add)(dst, self.rs as isize, c.0.as_mut_ptr());
             nz
@@ -529,6 +547,7 @@ impl<'a> MbEnc<'a> {
         let g = st.g;
         let q = qparams(self.qp, true);
         let lambda = self.lambda;
+        let fast = f.p.subme <= 1;
         let mut cost = lambda * 4;
         let mut cbp = 0u8;
         let w4 = g.mb_w * 4;
@@ -556,7 +575,7 @@ impl<'a> MbEnc<'a> {
                         2 => true,
                         _ => top && left,
                     };
-                    if !ok {
+                    if !ok || (mode > 2 && mode != pm && fast && !NEAR[best.0 as usize][mode as usize]) {
                         continue;
                     }
                     pred_nxn::<4>(tmp, 4, mode as u8, &e, top, left);
@@ -597,6 +616,7 @@ impl<'a> MbEnc<'a> {
         let g = st.g;
         let q = qparams(self.qp, true);
         let lambda = self.lambda;
+        let fast = f.p.subme <= 1;
         let mut cost = lambda * 4;
         let mut cbp = 0u8;
         for b in 0..4 {
@@ -628,7 +648,7 @@ impl<'a> MbEnc<'a> {
                         2 => true,
                         _ => top && left,
                     };
-                    if !ok {
+                    if !ok || (mode > 2 && mode != pm && fast && !NEAR[best.0 as usize][mode as usize]) {
                         continue;
                     }
                     pred_nxn::<8>(tmp, 8, mode as u8, &e, top, left);
@@ -673,43 +693,43 @@ impl<'a> MbEnc<'a> {
         let st = f.st;
         let q = qparams(self.qpc(), intra);
         let (mf, v) = (&f.qt.mf4[q.m], &f.qt.v4[q.m]);
-        let mut coef = [[Al([0i16; 16]); 4]; 2];
+        let mut coef = Al([[[0i16; 16]; 4]; 2]);
         let mut dcl = [[0i16; 4]; 2];
         let mut nz = [[0u8; 4]; 2];
         let mut any_ac = false;
         let mut any_dc = 0u8;
         for pl in 0..2 {
             let mut dc = [0i32; 4];
-            for b in 0..4 {
-                let (x, y) = (b & 1, b >> 1);
-                let c = &mut coef[pl][b].0;
-                // SAFETY: the 4x4 chroma block is inside both planes.
-                unsafe {
-                    pixel::sub_dct4(
-                        self.src[1 + pl].add(y * 4 * self.ssc + x * 4),
-                        self.ssc,
-                        self.rec[1 + pl].add(y * 4 * self.rsc + x * 4),
-                        self.rsc,
-                        c.as_mut_ptr(),
-                    );
+            if !intra && !self.rdoq {
+                // SAFETY: the 8x8 chroma block is inside both planes.
+                let sad = unsafe { pixel::sad(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, 8, 8) };
+                // No AC coefficient survives below `zsad4`; the DC values are at most the SAD.
+                if sad <= f.qt.zsad4[self.qpc() as usize]
+                    && (sad as u64 * mf[0] as u64 + 2 * q.bias as u64) < (1u64 << (q.shift + 1))
+                {
+                    continue;
                 }
-                dc[b] = c[0] as i32;
-                c[0] = 0;
+            }
+            // SAFETY: the 8x8 chroma block is inside both planes; a plane's `coef` holds
+            // 64 values.
+            unsafe {
+                let out = coef.0[pl].as_mut_ptr() as *mut i16;
+                pixel::sub_dct4x4(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, out);
+            }
+            for b in 0..4 {
+                let c = &mut coef.0[pl][b];
+                dc[b] = std::mem::take(&mut c[0]) as i32;
                 nz[pl][b] = self.quant4(c, &q, 1, 4) as u8;
             }
             if !intra && nz[pl].iter().any(|&n| n != 0) {
                 // Drop a plane's AC coefficients when they are few and small.
                 let mut score = 0;
                 for b in 0..4 {
-                    let mut lv = [0i16; 15];
-                    for k in 1..16 {
-                        lv[k - 1] = coef[pl][b].0[ZIGZAG4[k] as usize];
-                    }
-                    score += decimate_score(&lv, &DECIMATE4);
+                    score += decimate_score(&zigzag4(&coef.0[pl][b])[1..], &DECIMATE4);
                 }
                 if score < 7 {
                     for b in 0..4 {
-                        coef[pl][b].0 = [0; 16];
+                        coef.0[pl][b] = [0; 16];
                         nz[pl][b] = 0;
                     }
                 }
@@ -737,11 +757,9 @@ impl<'a> MbEnc<'a> {
             let dcq = if any_dc & (2 << pl) != 0 { idct_dequant_chroma_dc(dcl[pl], v[0], q.div6) } else { [0; 4] };
             for b in 0..4 {
                 let (x, y) = (b & 1, b >> 1);
-                let c = &mut coef[pl][b].0;
+                let c = &mut coef.0[pl][b];
                 let lv = &mut md.chroma_ac[pl][b];
-                for k in 1..16 {
-                    lv[k] = c[ZIGZAG4[k] as usize];
-                }
+                lv[1..].copy_from_slice(&zigzag4(c)[1..]);
                 st.nnzc[pl].set(st.g.b8(self.mbx * 2 + x, self.mby * 2 + y), nz[pl][b]);
                 // SAFETY: the 4x4 chroma block is inside the plane.
                 unsafe {

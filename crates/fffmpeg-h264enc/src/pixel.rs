@@ -278,6 +278,36 @@ pub mod scalar {
         a - 5 * b + 20 * c + 20 * d - 5 * e + f
     }
 
+    /// The four 4x4 blocks of an 8x8 block through [`sub_dct4`], in coding order.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for 8 rows of 8 samples, `out` for 64 values.
+    pub unsafe fn sub_dct4x4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+        for b in 0..4 {
+            let (x, y) = (4 * (b & 1), 4 * (b >> 1));
+            // SAFETY: a quarter of the caller's blocks.
+            unsafe { sub_dct4(src.add(y * ss + x), ss, pred.add(y * ps + x), ps, out.add(16 * b)) }
+        }
+    }
+
+    /// Halve two rows: every output sample is the rounded mean of a 2x2 square.
+    pub fn halve_rows(dst: &mut [u8], a: &[u8], b: &[u8]) {
+        for (x, d) in dst.iter_mut().enumerate() {
+            *d = ((a[2 * x] as u16 + a[2 * x + 1] as u16 + b[2 * x] as u16 + b[2 * x + 1] as u16 + 2) >> 2) as u8;
+        }
+    }
+
+    /// Bilinear half-sample rows between row `a` and the row below it, `b`: horizontal,
+    /// vertical and diagonal. `a` and `b` have one sample more than the outputs.
+    pub fn bilinear_rows(dh: &mut [u8], dv: &mut [u8], dc: &mut [u8], a: &[u8], b: &[u8]) {
+        for x in 0..dh.len() {
+            let (p, q, r, t) = (a[x] as u16, a[x + 1] as u16, b[x] as u16, b[x + 1] as u16);
+            dh[x] = ((p + q + 1) >> 1) as u8;
+            dv[x] = ((p + r + 1) >> 1) as u8;
+            dc[x] = ((p + q + r + t + 2) >> 2) as u8;
+        }
+    }
+
     /// Compute rows `y0..y1` of the three half-sample planes from the full-sample plane
     /// (clause 8.4.2.2.1): `planes[1]` = horizontal half sample to the right of each full
     /// sample, `planes[2]` = vertical half sample below it, `planes[3]` = the centre.
@@ -428,6 +458,42 @@ pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, ou
     unsafe { simd::sub_dct4(src, ss, pred, ps, out) }
 }
 
+/// [`sub_dct4`] of the four blocks of an 8x8 block, in coding order.
+///
+/// # Safety
+/// As [`scalar::sub_dct4x4`].
+#[inline(always)]
+pub unsafe fn sub_dct4x4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    // SAFETY: same contract.
+    unsafe { simd::sub_dct4x4(src, ss, pred, ps, out) }
+}
+
+/// See [`scalar::halve_rows`].
+#[inline]
+pub fn halve_rows(dst: &mut [u8], a: &[u8], b: &[u8]) {
+    let n = dst.len();
+    assert!(a.len() >= 2 * n && b.len() >= 2 * n);
+    let done = n & !15;
+    // SAFETY: `done` samples are written and `2 * done` read from each row, all within
+    // the lengths just checked.
+    unsafe { simd::halve_rows(dst.as_mut_ptr(), a.as_ptr(), b.as_ptr(), done) };
+    scalar::halve_rows(&mut dst[done..], &a[2 * done..], &b[2 * done..]);
+}
+
+/// See [`scalar::bilinear_rows`].
+#[inline]
+pub fn bilinear_rows(dh: &mut [u8], dv: &mut [u8], dc: &mut [u8], a: &[u8], b: &[u8]) {
+    let n = dh.len();
+    assert!(dv.len() == n && dc.len() == n && a.len() > n && b.len() > n);
+    let done = n & !15;
+    // SAFETY: `done` samples are written to each output and `done + 1` read from each
+    // row, all within the lengths just checked.
+    unsafe {
+        simd::bilinear_rows(dh.as_mut_ptr(), dv.as_mut_ptr(), dc.as_mut_ptr(), a.as_ptr(), b.as_ptr(), done);
+    }
+    scalar::bilinear_rows(&mut dh[done..], &mut dv[done..], &mut dc[done..], &a[done..], &b[done..]);
+}
+
 /// Quantise sixteen coefficients in place: `level = (|c| * mf + bias) >> shift`,
 /// at most 2047. Returns the number of non-zero levels.
 #[inline(always)]
@@ -522,6 +588,13 @@ mod tests {
                     scalar::sub_dct4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, y.as_mut_ptr());
                 }
                 assert_eq!(x, y, "sub_dct4");
+                let (mut x4, mut y4) = ([0i16; 64], [0i16; 64]);
+                // SAFETY: 8 rows of 64 samples; the block is 8x8 at an offset below 56.
+                unsafe {
+                    sub_dct4x4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, x4.as_mut_ptr());
+                    scalar::sub_dct4x4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, y4.as_mut_ptr());
+                }
+                assert_eq!(x4, y4, "sub_dct4x4");
                 for qp in [0u32, 7, 20, 26, 33, 44, 51] {
                     for extreme in [false, true] {
                         let mut c = x;
@@ -539,6 +612,25 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn look_ahead_kernels_match_the_reference() {
+        for (seed, flat) in [(21u32, false), (22, true)] {
+            let (a, b) = (noise(200, seed, flat), noise(200, seed + 50, flat));
+            for n in [1usize, 15, 16, 17, 47, 64, 99] {
+                let (mut p, mut q) = (vec![0u8; n], vec![0u8; n]);
+                halve_rows(&mut p, &a[1..], &b);
+                scalar::halve_rows(&mut q, &a[1..], &b);
+                assert_eq!(p, q, "halve_rows {n}");
+                let (mut p, mut q) = ([vec![0u8; n], vec![0; n], vec![0; n]], [vec![0u8; n], vec![0; n], vec![0; n]]);
+                let [h, v, c] = &mut p;
+                bilinear_rows(h, v, c, &a[..n + 1], &b[..n + 1]);
+                let [h, v, c] = &mut q;
+                scalar::bilinear_rows(h, v, c, &a[..n + 1], &b[..n + 1]);
+                assert_eq!(p, q, "bilinear_rows {n}");
             }
         }
     }
