@@ -1,8 +1,10 @@
 //! Pass-through analysis filters: `showinfo`, `blackdetect`, `cropdetect`.
 //!
 //! Each filter builds its log line with a plain function / method (unit-testable) and
-//! prints it to stderr with an ffmpeg-style `[name @ fffmpeg]` prefix.
+//! prints it through `fffmpeg_core::flog` (`[Parsed_<name>_<n> @ 0x…]` prefix, `-loglevel`).
 use crate::common::{check_known, opt_bool, opt_f64_range, opt_i64_range, yuv8_gray, VideoFilter};
+use fffmpeg_core::flog;
+use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::rational::ts_to_secs;
 use fffmpeg_core::{ColorRange, LinkInfo, Options, PictureType, PixelFormat, Rational, Result, VideoFrame};
 use rayon::prelude::*;
@@ -207,10 +209,23 @@ impl ShowInfo {
 }
 
 impl VideoFilter for ShowInfo {
+    fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
+        if !self.quiet {
+            // ffmpeg prints both links while the output one is still unset (0/0).
+            flog::info(
+                "showinfo",
+                &format!(
+                    "config in time_base: {}/{}, frame_rate: {}/{}\nconfig out time_base: 0/0, frame_rate: 0/0",
+                    input.time_base.num, input.time_base.den, input.frame_rate.num, input.frame_rate.den
+                ),
+            );
+        }
+        Ok(input.clone())
+    }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let (a, b) = showinfo_lines(&frame, self.n, self.checksum);
         if !self.quiet {
-            eprintln!("[showinfo @ fffmpeg] {a}\n[showinfo @ fffmpeg] {b}");
+            flog::info("showinfo", &format!("{a}\n{b}"));
         }
         self.last = Some((a, b));
         self.n += 1;
@@ -277,7 +292,7 @@ impl BlackDetect {
             let (s, e) = (ts_to_secs(self.start, self.tb), ts_to_secs(end, self.tb));
             let line = format!("black_start:{} black_end:{} black_duration:{}", fmt_g(s), fmt_g(e), fmt_g(e - s));
             if !self.quiet {
-                eprintln!("[blackdetect @ fffmpeg] {line}");
+                flog::info("blackdetect", &line);
             }
             // Bound the memory of very long runs: the lines were already printed.
             if self.lines.len() < 65536 {
@@ -316,14 +331,17 @@ impl VideoFilter for BlackDetect {
         self.tb = frame.time_base;
         let black = count_black(&frame, self.threshold(&frame));
         self.last_ratio = black as f64 / (frame.width * frame.height) as f64;
+        let mut frame = frame;
         if self.last_ratio >= self.pic_th {
             if !self.started {
                 self.started = true;
                 self.start = pts;
+                meta_set(&mut frame.metadata, "lavfi.black_start", fmt_g(ts_to_secs(pts, self.tb)));
             }
         } else if self.started {
             self.started = false;
             self.end_interval(pts);
+            meta_set(&mut frame.metadata, "lavfi.black_end", fmt_g(ts_to_secs(pts, self.tb)));
         }
         self.last_pts = pts;
         out.push(frame);
@@ -507,10 +525,19 @@ impl VideoFilter for CropDetect {
                 a.y
             );
             if !self.quiet {
-                eprintln!("[cropdetect @ fffmpeg] {line}");
+                flog::info("cropdetect", &line);
             }
+            let mut frame = frame;
+            for (k, v) in
+                [("x1", a.x1), ("x2", a.x2), ("y1", a.y1), ("y2", a.y2), ("w", a.w), ("h", a.h), ("x", a.x), ("y", a.y)]
+            {
+                meta_set(&mut frame.metadata, &format!("lavfi.cropdetect.{k}"), v.to_string());
+            }
+            meta_set(&mut frame.metadata, "lavfi.cropdetect.limit", format!("{:.6}", self.limit));
             self.last = Some(a);
             self.last_line = Some(line);
+            out.push(frame);
+            return Ok(());
         }
         out.push(frame);
         Ok(())

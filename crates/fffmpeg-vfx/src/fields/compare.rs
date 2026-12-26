@@ -2,6 +2,7 @@
 //! while per-frame statistics are collected. The summary line is printed at the end.
 use crate::common::{check_frame, check_known, normalize_planes, opt, planar8};
 use crate::metrics;
+use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::{
     Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, PixelKind, Result, VideoFrame,
 };
@@ -105,7 +106,18 @@ impl Compare {
         }
     }
 
-    fn compare(&mut self, main: &VideoFrame, reference: &VideoFrame) -> Result<()> {
+    /// C's `%f` as ffmpeg prints the per-frame metadata values.
+    fn meta_num(v: f64) -> String {
+        if v.is_infinite() {
+            return if v > 0.0 { "inf".into() } else { "-inf".into() };
+        }
+        if v.is_nan() {
+            return "nan".into();
+        }
+        format!("{v:.6}")
+    }
+
+    fn compare(&mut self, main: &mut VideoFrame, reference: &VideoFrame) -> Result<()> {
         let n = self.stats.frames + 1;
         let mut line = format!("n:{n} ");
         match self.metric {
@@ -115,7 +127,11 @@ impl Compare {
                 for &(c, pl) in &self.comps {
                     line.push_str(&format!("mse_{c}:{:.2} ", p.mse[pl]));
                     self.stats.sum[pl] += p.mse[pl];
+                    meta_set(&mut main.metadata, &format!("lavfi.psnr.mse.{c}"), Self::meta_num(p.mse[pl]));
+                    meta_set(&mut main.metadata, &format!("lavfi.psnr.psnr.{c}"), Self::meta_num(p.psnr[pl]));
                 }
+                meta_set(&mut main.metadata, "lavfi.psnr.mse_avg", Self::meta_num(p.mse_avg));
+                meta_set(&mut main.metadata, "lavfi.psnr.psnr_avg", Self::meta_num(p.psnr_avg));
                 line.push_str(&format!("psnr_avg:{:.2} ", p.psnr_avg));
                 for &(c, pl) in &self.comps {
                     line.push_str(&format!("psnr_{c}:{:.2} ", p.psnr[pl]));
@@ -129,7 +145,10 @@ impl Compare {
                 for &(c, pl) in &self.comps {
                     line.push_str(&format!("{c}:{:.6} ", s.ssim[pl]));
                     self.stats.sum[pl] += s.ssim[pl];
+                    meta_set(&mut main.metadata, &format!("lavfi.ssim.{c}"), Self::meta_num(s.ssim[pl]));
                 }
+                meta_set(&mut main.metadata, "lavfi.ssim.All", Self::meta_num(s.all));
+                meta_set(&mut main.metadata, "lavfi.ssim.dB", Self::meta_num(s.all_db()));
                 line.push_str(&format!("All:{:.6} ({:.6})", s.all, s.all_db()));
                 self.stats.sum_all += s.all;
             }
@@ -151,13 +170,13 @@ impl Compare {
             if self.refs.is_empty() && !self.eof[1] {
                 break; // a closer reference frame may still arrive
             }
-            let m = self.main.pop_front().unwrap();
+            let mut m = self.main.pop_front().unwrap();
             if self.cur_ref.is_none() {
                 // Main starts before the reference: pair with the first reference frame.
                 self.cur_ref = self.refs.pop_front();
             }
             if let Some(r) = self.cur_ref.take() {
-                let res = self.compare(&m, &r);
+                let res = self.compare(&mut m, &r);
                 self.cur_ref = Some(r);
                 res?;
             }
@@ -212,7 +231,7 @@ impl Compare {
             self.stats_file = None;
             if let Some(s) = self.summary() {
                 let name = if self.metric == Metric::Psnr { "psnr" } else { "ssim" };
-                eprintln!("[{name} @ fffmpeg] {s}");
+                fffmpeg_core::flog::info(name, &s);
             }
         }
         Ok(())

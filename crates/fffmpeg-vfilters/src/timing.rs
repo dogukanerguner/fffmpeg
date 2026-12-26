@@ -603,8 +603,11 @@ impl Filter for Select {
         Ok(vec![inp.clone(); self.outputs])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let f = frame.into_video()?;
+        let mut f = frame.into_video()?;
         let scene = if self.uses_scene { self.scene_score(&f) } else { 0.0 };
+        if self.uses_scene {
+            fffmpeg_core::frame::meta_set(&mut f.metadata, "lavfi.scene_score", format!("{scene:.6}"));
+        }
         let tb = f.time_base.as_f64();
         let pts = f.pts.map_or(f64::NAN, |p| p as f64);
         let v = &mut self.vars;

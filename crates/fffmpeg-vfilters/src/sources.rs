@@ -188,6 +188,8 @@ const BARS_100: [[u8; 3]; 8] =
 
 struct ColorSrc {
     rgba: [u8; 4],
+    /// `nullsrc`: ffmpeg leaves the frames untouched, which in practice is all-zero samples.
+    null: bool,
     cached: Option<VideoFrame>,
 }
 
@@ -199,6 +201,11 @@ impl Render for ColorSrc {
             PixelFormat::Yuva420p
         }
     }
+    /// ffmpeg's `color` / `nullsrc` frames carry no colour tags (the samples are BT.601
+    /// limited range all the same).
+    fn color(&self) -> ColorInfo {
+        ColorInfo::UNSPECIFIED
+    }
     fn prepare(&mut self, _base: &SrcBase) -> Result<()> {
         self.cached = None;
         Ok(())
@@ -206,8 +213,10 @@ impl Render for ColorSrc {
     fn render(&mut self, base: &SrcBase, _n: i64) -> Result<VideoFrame> {
         if self.cached.is_none() {
             let mut f = VideoFrame::new(self.format(), base.w, base.h);
-            let fill = util::fill_color(self.format(), &self.color(), self.rgba);
-            util::fill_frame(&mut f, &fill);
+            if !self.null {
+                let fill = util::fill_color(self.format(), &BT601_LIMITED, self.rgba);
+                util::fill_frame(&mut f, &fill);
+            }
             self.cached = Some(f);
         }
         Ok(self.cached.clone().unwrap())
@@ -216,11 +225,11 @@ impl Render for ColorSrc {
 
 pub fn make_color(o: &Options) -> Result<Box<dyn Filter>> {
     let rgba = parse_color(get(o, &["color", "c"]).unwrap_or("black"))?;
-    boxed(parse_base(o, (320, 240))?, ColorSrc { rgba, cached: None })
+    boxed(parse_base(o, (320, 240))?, ColorSrc { rgba, null: false, cached: None })
 }
 
 pub fn make_nullsrc(o: &Options) -> Result<Box<dyn Filter>> {
-    boxed(parse_base(o, (320, 240))?, ColorSrc { rgba: [0, 0, 0, 255], cached: None })
+    boxed(parse_base(o, (320, 240))?, ColorSrc { rgba: [0, 0, 0, 255], null: true, cached: None })
 }
 
 // ------------------------------------------------------------------ static patterns
@@ -257,23 +266,54 @@ impl Render for Static {
 
 const BT601_LIMITED: ColorInfo =
     ColorInfo { range: ColorRange::Limited, matrix: ColorMatrix::Bt601, primaries: 2, transfer: 2 };
-const BT709_LIMITED: ColorInfo =
-    ColorInfo { range: ColorRange::Limited, matrix: ColorMatrix::Bt709, primaries: 1, transfer: 1 };
 
-/// Fill a rectangle of any byte format with an RGB colour.
-fn rect(f: &mut VideoFrame, x: usize, y: usize, w: usize, h: usize, c: [u8; 3]) {
-    let fill = util::fill_color(f.format, &f.color, [c[0], c[1], c[2], 255]);
-    util::fill_rect(f, &fill, x, y, w, h);
+/// Fill a rectangle of an 8-bit planar YUV frame with fixed sample values, the way ffmpeg's
+/// bar sources place their patches: the origin is clamped to the last pixel, the size is
+/// clipped to the picture, and the chroma rectangle covers every touched chroma sample.
+fn yuv_bar(f: &mut VideoFrame, x: i64, y: i64, w: i64, h: i64, c: [u8; 3]) {
+    let (fw, fh) = (f.width as i64, f.height as i64);
+    if fw == 0 || fh == 0 {
+        return;
+    }
+    let x = x.clamp(0, fw - 1);
+    let y = y.clamp(0, fh - 1);
+    let w = w.min(fw - x);
+    let h = h.min(fh - y);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let (sx, sy) = util::chroma_shifts(f.format);
+    for (p, v) in c.iter().enumerate() {
+        let (px, py, pw, ph) = if p == 0 {
+            (x, y, w, h)
+        } else {
+            (x >> sx, y >> sy, (w + (1 << sx) - 1) >> sx, (h + (1 << sy) - 1) >> sy)
+        };
+        let plane = &mut f.planes[p];
+        let stride = plane.stride;
+        for row in plane.data.chunks_mut(stride).skip(py as usize).take(ph as usize) {
+            let end = ((px + pw) as usize).min(row.len());
+            if (px as usize) < end {
+                row[px as usize..end].fill(*v);
+            }
+        }
+    }
 }
 
+fn align2(v: i64) -> i64 {
+    (v + 1) & !1
+}
+
+/// `rgbtestsrc`: three horizontal bands with a red, green and blue ramp; the alpha channel
+/// carries the same ramp (ffmpeg's native format is RGBA).
 fn draw_rgbtestsrc(f: &mut VideoFrame) {
     let (w, h) = (f.width, f.height);
     let stride = f.planes[0].stride;
     for (y, row) in f.planes[0].data.chunks_mut(stride).take(h).enumerate() {
         let band = (y * 3 / h.max(1)).min(2);
-        for (x, px) in row[..w * 3].chunks_exact_mut(3).enumerate() {
+        for (x, px) in row[..w * 4].chunks_exact_mut(4).enumerate() {
             let v = (x * 256 / w.max(1)).min(255) as u8;
-            px.copy_from_slice(&[0, 0, 0]);
+            px.copy_from_slice(&[0, 0, 0, v]);
             px[band] = v;
         }
     }
@@ -292,94 +332,154 @@ fn draw_yuvtestsrc(f: &mut VideoFrame) {
     }
 }
 
+// Y, U, V of the patches (BT.601 limited range), as ffmpeg emits them.
+const SMPTE_TOP: [[u8; 3]; 7] =
+    [[180, 128, 128], [162, 44, 142], [131, 156, 44], [112, 72, 58], [84, 184, 198], [65, 100, 212], [35, 212, 114]];
+const SMPTE_MID: [[u8; 3]; 7] =
+    [[35, 212, 114], [19, 128, 128], [84, 184, 198], [19, 128, 128], [131, 156, 44], [19, 128, 128], [180, 128, 128]];
+const YUV_WHITE: [u8; 3] = [235, 128, 128];
+const YUV_BLACK: [u8; 3] = [16, 128, 128];
+const YUV_NEG_I: [u8; 3] = [57, 156, 97];
+const YUV_POS_Q: [u8; 3] = [44, 171, 147];
+const PAL75: [[u8; 3]; 8] = [
+    [235, 128, 128],
+    [162, 44, 142],
+    [131, 156, 44],
+    [112, 72, 58],
+    [84, 184, 198],
+    [65, 100, 212],
+    [35, 212, 114],
+    [16, 128, 128],
+];
+const PAL100: [[u8; 3]; 8] = [
+    [235, 128, 128],
+    [210, 16, 146],
+    [170, 166, 16],
+    [145, 54, 34],
+    [106, 202, 222],
+    [81, 90, 240],
+    [41, 240, 110],
+    [16, 128, 128],
+];
+
 fn draw_smptebars(f: &mut VideoFrame) {
-    let (w, h) = (f.width, f.height);
-    const TOP: [[u8; 3]; 7] =
-        [[191, 191, 191], [191, 191, 0], [0, 191, 191], [0, 191, 0], [191, 0, 191], [191, 0, 0], [0, 0, 191]];
-    const MID: [[u8; 3]; 7] =
-        [[0, 0, 191], [19, 19, 19], [191, 0, 191], [19, 19, 19], [0, 191, 191], [19, 19, 19], [191, 191, 191]];
-    let edge = |i: usize| (i * w / 7 + 1) & !1;
-    let y1 = (h * 2 / 3) & !1;
-    let y2 = (h * 3 / 4) & !1;
+    let (w, h) = (f.width as i64, f.height as i64);
+    let r_w = align2((w + 6) / 7);
+    let r_h = align2(h * 2 / 3);
+    let w_h = align2(h * 3 / 4 - r_h);
+    let p_w = align2(r_w * 5 / 4);
+    let p_h = h - w_h - r_h;
+    let mut x = 0;
     for i in 0..7 {
-        let (x0, x1) = (edge(i), if i == 6 { w } else { edge(i + 1) });
-        rect(f, x0, 0, x1 - x0, y1, TOP[i]);
-        rect(f, x0, y1, x1 - x0, y2 - y1, MID[i]);
+        yuv_bar(f, x, 0, r_w, r_h, SMPTE_TOP[i]);
+        yuv_bar(f, x, r_h, r_w, w_h, SMPTE_MID[i]);
+        x += r_w;
     }
-    // Bottom row: -I, white, +Q, black, PLUGE, black.
-    let p = (w * 5 / 28 + 1) & !1;
-    let bottom: [[u8; 3]; 4] = [[0, 33, 76], [255, 255, 255], [50, 0, 106], [19, 19, 19]];
-    for (i, c) in bottom.iter().enumerate() {
-        rect(f, i * p, y2, p, h - y2, *c);
+    let y = r_h + w_h;
+    let mut x = 0;
+    for c in [YUV_NEG_I, YUV_WHITE, YUV_POS_Q] {
+        yuv_bar(f, x, y, p_w, p_h, c);
+        x += p_w;
     }
-    let x = 4 * p;
-    let s = ((w / 21) + 1) & !1;
-    rect(f, x, y2, s, h - y2, [9, 9, 9]);
-    rect(f, x + s, y2, s, h - y2, [19, 19, 19]);
-    rect(f, x + 2 * s, y2, s, h - y2, [29, 29, 29]);
-    rect(f, x + 3 * s, y2, w.saturating_sub(x + 3 * s), h - y2, [19, 19, 19]);
+    let tmp = 5 * r_w - x;
+    yuv_bar(f, x, y, tmp, p_h, YUV_BLACK);
+    x += tmp;
+    let tmp = align2(r_w / 3);
+    for c in [[7, 128, 128], YUV_BLACK, [24, 128, 128]] {
+        yuv_bar(f, x, y, tmp, p_h, c);
+        x += tmp;
+    }
+    yuv_bar(f, x, y, w - x, p_h, YUV_BLACK);
 }
 
+/// `smptehdbars` (SMPTE RP 219 layout); patch values are BT.709 limited range.
 fn draw_smptehdbars(f: &mut VideoFrame) {
-    let (w, h) = (f.width, f.height);
-    let d = (w / 8 + 1) & !1; // side pillars
-    let c = ((w - 2 * d) / 7) & !1; // one bar
-    let inner = w - 2 * d;
-    let y1 = (h * 7 / 12) & !1;
-    let y2 = (h * 8 / 12) & !1;
-    let y3 = (h * 9 / 12) & !1;
-    const TOP: [[u8; 3]; 7] =
-        [[191, 191, 191], [191, 191, 0], [0, 191, 191], [0, 191, 0], [191, 0, 191], [191, 0, 0], [0, 0, 191]];
+    const GRAY40: [u8; 3] = [104, 128, 128];
+    const GRAY15: [u8; 3] = [49, 128, 128];
+    const TOP: [[u8; 3]; 7] = [
+        [180, 128, 128],
+        [168, 44, 136],
+        [145, 147, 44],
+        [133, 63, 52],
+        [63, 193, 204],
+        [51, 109, 212],
+        [28, 212, 120],
+    ];
+    let (w, h) = (f.width as i64, f.height as i64);
+    let d_w = align2(w / 8);
+    let r_w = align2(((w + 3) / 4 * 3) / 7);
     // Pattern 1.
-    rect(f, 0, 0, d, y1, [102, 102, 102]);
-    for (i, col) in TOP.iter().enumerate() {
-        let x1 = if i == 6 { w - d } else { d + (i + 1) * c };
-        rect(f, d + i * c, 0, x1 - (d + i * c), y1, *col);
+    let r_h = align2(h * 7 / 12);
+    yuv_bar(f, 0, 0, d_w, r_h, GRAY40);
+    let mut x = d_w;
+    for c in TOP {
+        yuv_bar(f, x, 0, r_w, r_h, c);
+        x += r_w;
     }
-    rect(f, w - d, 0, d, y1, [102, 102, 102]);
-    // Pattern 2: 100% cyan, 75% white, 100% blue.
-    rect(f, 0, y1, d, y2 - y1, [0, 255, 255]);
-    rect(f, d, y1, inner, y2 - y1, [191, 191, 191]);
-    rect(f, w - d, y1, d, y2 - y1, [0, 0, 255]);
-    // Pattern 3: 100% yellow, luma ramp, 100% red.
-    rect(f, 0, y2, d, y3 - y2, [255, 255, 0]);
-    let step = 2usize;
-    let mut x = d;
-    while x < w - d {
-        let v = ((x - d) * 255 / inner.max(1)).min(255) as u8;
-        rect(f, x, y2, step.min(w - d - x), y3 - y2, [v, v, v]);
-        x += step;
+    yuv_bar(f, x, 0, w - x, r_h, GRAY40);
+    // Pattern 2: 100% cyan, -I, 75% white, 100% blue.
+    let mut y = r_h;
+    let r_h = align2(h / 12);
+    yuv_bar(f, 0, y, d_w, r_h, [188, 154, 16]);
+    let mut x = d_w;
+    yuv_bar(f, x, y, r_w, r_h, YUV_NEG_I);
+    x += r_w;
+    let tmp = r_w * 6;
+    yuv_bar(f, x, y, tmp, r_h, [180, 128, 128]);
+    x += tmp;
+    yuv_bar(f, x, y, w - x, r_h, [32, 240, 118]);
+    // Pattern 3: 100% yellow, +Q, luma ramp, 100% red.
+    y += r_h;
+    yuv_bar(f, 0, y, d_w, r_h, [219, 16, 138]);
+    let mut x = d_w;
+    yuv_bar(f, x, y, r_w, r_h, YUV_POS_Q);
+    x += r_w;
+    let mut i = 0;
+    while i < tmp {
+        yuv_bar(f, x, y, 2, r_h, [(i * 255 / tmp) as u8, 128, 128]);
+        x += 2;
+        i += 2;
     }
-    rect(f, w - d, y2, d, y3 - y2, [255, 0, 0]);
+    yuv_bar(f, x, y, w - x, r_h, [63, 102, 240]);
     // Pattern 4: 15% grey, black, 100% white, black, PLUGE, black, 15% grey.
-    let hb = h - y3;
-    rect(f, 0, y3, w, hb, [0, 0, 0]);
-    rect(f, 0, y3, d, hb, [38, 38, 38]);
-    let mut x = d + (c * 3 / 2 & !1);
-    rect(f, x, y3, 2 * c, hb, [255, 255, 255]);
-    x += 2 * c + (c * 5 / 6 & !1);
-    let s = (c / 3 + 1) & !1;
-    // -2%, 0, +2%, 0, +4% (the sub-black step cannot be expressed in RGB: it is drawn as black).
-    for (i, v) in [0u8, 0, 5, 0, 10].iter().enumerate() {
-        rect(f, x + i * s, y3, s, hb, [*v, *v, *v]);
+    y += r_h;
+    let ph = h - y;
+    yuv_bar(f, 0, y, d_w, ph, GRAY15);
+    let mut x = d_w;
+    let tmp = align2(r_w * 3 / 2);
+    yuv_bar(f, x, y, tmp, ph, YUV_BLACK);
+    x += tmp;
+    let tmp = r_w * 2;
+    yuv_bar(f, x, y, tmp, ph, YUV_WHITE);
+    x += tmp;
+    let tmp = align2(r_w * 5 / 6);
+    yuv_bar(f, x, y, tmp, ph, YUV_BLACK);
+    x += tmp;
+    let tmp = align2(r_w / 3);
+    for c in [[12, 128, 128], YUV_BLACK, [20, 128, 128], YUV_BLACK, [25, 128, 128]] {
+        yuv_bar(f, x, y, tmp, ph, c);
+        x += tmp;
     }
-    rect(f, w - d, y3, d, hb, [38, 38, 38]);
+    let tmp = d_w + r_w * 7 - x;
+    yuv_bar(f, x, y, tmp, ph, YUV_BLACK);
+    x += tmp;
+    yuv_bar(f, x, y, w - x, ph, GRAY15);
 }
 
-fn draw_pal_bars(f: &mut VideoFrame, level: u8) {
-    let (w, h) = (f.width, f.height);
-    for (i, c) in BARS_100.iter().enumerate() {
-        let x0 = (i * w / 8) & !1;
-        let x1 = if i == 7 { w } else { ((i + 1) * w / 8) & !1 };
-        let c = if i == 0 { [255, 255, 255] } else { c.map(|v| if v == 255 { level } else { 0 }) };
-        rect(f, x0, 0, x1 - x0, h, c);
+fn draw_pal_bars(f: &mut VideoFrame, colors: &[[u8; 3]; 8]) {
+    let (w, h) = (f.width as i64, f.height as i64);
+    let r_w = align2((w + 7) / 8);
+    let mut x = 0;
+    for c in colors {
+        yuv_bar(f, x, 0, r_w, h, *c);
+        x += r_w;
     }
 }
 fn draw_pal75bars(f: &mut VideoFrame) {
-    draw_pal_bars(f, 191)
+    draw_pal_bars(f, &PAL75)
 }
 fn draw_pal100bars(f: &mut VideoFrame) {
-    draw_pal_bars(f, 255)
+    draw_pal_bars(f, &PAL100)
 }
 
 fn make_static(
@@ -392,16 +492,16 @@ fn make_static(
     boxed(parse_base(o, size)?, Static { fmt, color, draw, cached: None })
 }
 pub fn make_rgbtestsrc(o: &Options) -> Result<Box<dyn Filter>> {
-    make_static(o, (320, 240), PixelFormat::Rgb24, ColorInfo::UNSPECIFIED, draw_rgbtestsrc)
+    make_static(o, (320, 240), PixelFormat::Rgba, ColorInfo::UNSPECIFIED, draw_rgbtestsrc)
 }
 pub fn make_yuvtestsrc(o: &Options) -> Result<Box<dyn Filter>> {
-    make_static(o, (320, 240), PixelFormat::Yuv444p, BT601_LIMITED, draw_yuvtestsrc)
+    make_static(o, (320, 240), PixelFormat::Yuv444p, ColorInfo::UNSPECIFIED, draw_yuvtestsrc)
 }
 pub fn make_smptebars(o: &Options) -> Result<Box<dyn Filter>> {
     make_static(o, (320, 240), PixelFormat::Yuv420p, BT601_LIMITED, draw_smptebars)
 }
 pub fn make_smptehdbars(o: &Options) -> Result<Box<dyn Filter>> {
-    make_static(o, (1920, 1080), PixelFormat::Yuv420p, BT709_LIMITED, draw_smptehdbars)
+    make_static(o, (320, 240), PixelFormat::Yuv420p, BT601_LIMITED, draw_smptehdbars)
 }
 pub fn make_pal75bars(o: &Options) -> Result<Box<dyn Filter>> {
     make_static(o, (320, 240), PixelFormat::Yuv420p, BT601_LIMITED, draw_pal75bars)
@@ -412,30 +512,52 @@ pub fn make_pal100bars(o: &Options) -> Result<Box<dyn Filter>> {
 
 // ------------------------------------------------------------------ testsrc
 
+/// `testsrc`: eight colour bars that are inverted inside a centred circle, a hue gradient
+/// that moves by 256 steps per second, and the running time drawn with seven-segment digits.
+/// The geometry was measured on ffmpeg's output; the frames are identical to it.
 struct TestSrc {
     decimals: u32,
     background: Option<VideoFrame>,
 }
 
+/// Seven-segment patterns of the digits 0-9; bits from high to low: top, upper left,
+/// upper right, middle, lower left, lower right, bottom.
+const SEVEN_SEG: [u8; 10] =
+    [0b1110111, 0b0010010, 0b1011101, 0b1011011, 0b0111010, 0b1101011, 0b1101111, 0b1010010, 0b1111111, 0b1111011];
+
+/// One step of the 1536-step hue wheel used by `testsrc`.
+fn testsrc_hue(p: u64) -> [u8; 3] {
+    let p = (p % 1536) as u32;
+    let v = (p % 256) as u8;
+    match p / 256 {
+        0 => [255, v, 0],
+        1 => [255 - v, 255, 0],
+        2 => [0, 255, v],
+        3 => [0, 255 - v, 255],
+        4 => [v, 0, 255],
+        _ => [255, 0, 255 - v],
+    }
+}
+
 impl TestSrc {
     fn draw_background(w: usize, h: usize) -> VideoFrame {
         let mut f = VideoFrame::new(PixelFormat::Rgb24, w, h);
-        // Colour bars on the top half.
-        let h_bars = h / 2;
-        for (i, c) in BARS_100.iter().enumerate() {
-            let x0 = i * w / 8;
-            let x1 = (i + 1) * w / 8;
-            rgb_rect(&mut f, x0, 0, x1 - x0, h_bars, *c);
-        }
-        // Grey ramp.
-        let (y0, y1) = (h * 5 / 8, h * 3 / 4);
         let stride = f.planes[0].stride;
-        for row in f.planes[0].data.chunks_mut(stride).take(y1).skip(y0) {
+        let r = ((w + h) / 4 * 2) as i64;
+        let r2 = r * r;
+        f.planes[0].data.par_chunks_mut(stride).take(h).enumerate().for_each(|(y, row)| {
+            let dy = 2 * y as i64 - h as i64;
             for (x, px) in row[..w * 3].chunks_exact_mut(3).enumerate() {
-                let v = (x * 256 / w.max(1)).min(255) as u8;
-                px.copy_from_slice(&[v, v, v]);
+                let dx = 2 * x as i64 - w as i64;
+                let mut c = x * 8 / w;
+                if dx * dx + dy * dy < r2 {
+                    c = 7 - c;
+                }
+                px[0] = if c & 1 != 0 { 255 } else { 0 };
+                px[1] = if c & 2 != 0 { 255 } else { 0 };
+                px[2] = if c & 4 != 0 { 255 } else { 0 };
             }
-        }
+        });
         f
     }
 }
@@ -454,32 +576,58 @@ impl Render for TestSrc {
             self.background = Some(Self::draw_background(w, h));
         }
         let mut f = self.background.clone().unwrap();
-        // Sliding colour gradient.
-        let (y0, y1) = (h / 2, h * 5 / 8);
         let stride = f.planes[0].stride;
-        let shift = (n.rem_euclid(w.max(1) as i64)) as usize;
+        let (num, den) = (base.rate.num.max(1) as i128, base.rate.den.max(1) as i128);
+        // Hue gradient: rows 3h/4 ..= 3h/4 + h/8.
+        let (y0, y1) = (h * 3 / 4, (h * 3 / 4 + h / 8 + 1).min(h));
         if y1 > y0 {
+            let shift = ((256 * n as i128 * den / num) % 1536) as u64;
+            let (q, rem) = ((1536 / w) as u64, (1536 % w) as u64);
             let mut line = vec![0u8; w * 3];
             for (x, px) in line.chunks_exact_mut(3).enumerate() {
-                px.copy_from_slice(&hue_rgb(((x + shift) % w.max(1)) as f64 / w.max(1) as f64));
+                let x = x as u64;
+                px.copy_from_slice(&testsrc_hue(x * q + x * rem / 1536 + shift));
             }
             for row in f.planes[0].data.chunks_mut(stride).take(y1).skip(y0) {
                 row[..w * 3].copy_from_slice(&line);
             }
         }
-        // Counter: seconds with `decimals` fractional digits, bottom left.
-        let t_num = n as i128 * base.rate.den as i128;
-        let scale_dec = 10i128.pow(self.decimals);
-        let value = t_num * scale_dec / base.rate.num.max(1) as i128;
-        let text = if self.decimals == 0 {
-            format!("{value}")
-        } else {
-            format!("{}.{:0width$}", value / scale_dec, value % scale_dec, width = self.decimals as usize)
-        };
-        let area_h = h - h * 3 / 4;
-        let scale = (area_h * 3 / 4 / 7).max(1);
-        let ty = h * 3 / 4 + (area_h.saturating_sub(7 * scale)) / 2;
-        rgb_text(&mut f, scale, ty, scale, &text, [255, 255, 255]);
+        // Time in seconds (scaled by 10^decimals), seven-segment digits right to left.
+        let s = w / 80;
+        if s > 0 {
+            let mut value = (n as i128 * den * 10i128.pow(self.decimals) / num).max(0);
+            let mut x = ((w - 80 * s) / 2 + 64 * s) as i64;
+            let y = ((h as i64) - 13 * s as i64) / 2;
+            let si = s as i64;
+            let mut rect = |rx: i64, ry: i64, rw: i64, rh: i64, c: [u8; 3]| {
+                let (x0, x1) = (rx.clamp(0, w as i64) as usize, (rx + rw).clamp(0, w as i64) as usize);
+                let (y0, y1) = (ry.clamp(0, h as i64) as usize, (ry + rh).clamp(0, h as i64) as usize);
+                rgb_rect(&mut f, x0, y0, x1 - x0, y1 - y0, c);
+            };
+            const WHITE: [u8; 3] = [255; 3];
+            loop {
+                let m = SEVEN_SEG[(value % 10) as usize];
+                value /= 10;
+                rect(x, y, 8 * si, 13 * si, [0; 3]);
+                for (bit, sx, sy, sw, sh) in [
+                    (64u8, 1, 0, 5, 1),
+                    (32, 0, 1, 1, 5),
+                    (16, 6, 1, 1, 5),
+                    (8, 1, 6, 5, 1),
+                    (4, 0, 7, 1, 5),
+                    (2, 6, 7, 1, 5),
+                    (1, 1, 12, 5, 1),
+                ] {
+                    if m & bit != 0 {
+                        rect(x + sx * si, y + sy * si, sw * si, sh * si, WHITE);
+                    }
+                }
+                x -= 8 * si;
+                if value == 0 {
+                    break;
+                }
+            }
+        }
         Ok(f)
     }
 }
@@ -863,8 +1011,11 @@ mod tests {
         assert!(reg().make_filter("color", "s=0x0").is_err());
         let (li, _) = pull_all("color", "sar=4/3:d=1", 1);
         assert_eq!(li.sar, Rational::new(4, 3));
+        // Like ffmpeg, the frames carry no colour tags, and nullsrc is all zeros.
+        assert_eq!(frames[0].color, ColorInfo::UNSPECIFIED);
         let (_, frames) = pull_all("nullsrc", "s=16x16:d=0.2", 100);
         assert_eq!(frames.len(), 5);
+        assert!(frames[0].planes.iter().all(|p| p.data.iter().all(|v| *v == 0)));
     }
 
     #[test]
@@ -921,22 +1072,36 @@ mod tests {
             let o = (y * f.width + x) * 3;
             [f.planes[0].data[o], f.planes[0].data[o + 1], f.planes[0].data[o + 2]]
         };
-        // Colour bars: white, yellow, ... black.
-        assert_eq!(px(&frames[0], 5, 5), [255, 255, 255]);
-        assert_eq!(px(&frames[0], 60, 5), [255, 255, 0]);
-        assert_eq!(px(&frames[0], 300, 5), [0, 0, 0]);
-        // Grey ramp grows left to right.
-        assert!(px(&frames[0], 10, 160)[0] < px(&frames[0], 300, 160)[0]);
-        // The gradient strip moves, the counter changes once per second.
-        assert_ne!(frames[0].planes[0].data, frames[1].planes[0].data);
-        let digits = |f: &VideoFrame| f.planes[0].data[180 * 320 * 3..].to_vec();
+        // Bars outside the circle: black, red, ..., white; inverted inside it.
+        assert_eq!(px(&frames[0], 5, 5), [0, 0, 0]);
+        assert_eq!(px(&frames[0], 60, 2), [255, 0, 0]);
+        assert_eq!(px(&frames[0], 300, 5), [255, 255, 255]);
+        assert_eq!(px(&frames[0], 60, 100), [0, 255, 255]);
+        assert_eq!((px(&frames[0], 87, 0), px(&frames[0], 88, 0)), ([0, 255, 0], [255, 0, 255]));
+        // The hue gradient (rows 180..=210) moves by 256 steps a second.
+        assert_eq!(px(&frames[0], 0, 180), [255, 0, 0]);
+        assert_eq!(px(&frames[0], 6, 210), [255, 25, 0]);
+        assert_eq!(px(&frames[0], 319, 180), [255, 0, 206]);
+        assert_eq!(px(&frames[1], 0, 180), [255, 10, 0]);
+        assert_eq!(px(&frames[29], 0, 180), [215, 255, 0]);
+        assert_eq!(px(&frames[0], 0, 211), [0, 0, 0]);
+        // Seven-segment seconds counter: black box at x 256..288, y 94..146.
+        assert_eq!(px(&frames[0], 256, 94), [0, 0, 0]);
+        assert_eq!(px(&frames[0], 260, 94), [255, 255, 255]);
+        assert_eq!(px(&frames[0], 262, 119), [0, 0, 0]); // "0" has no middle bar
+        assert_eq!(px(&frames[50], 262, 119), [255, 255, 255]); // "2" has
+        let digits = |f: &VideoFrame| f.planes[0].data[94 * 320 * 3..146 * 320 * 3].to_vec();
         assert_eq!(digits(&frames[0]), digits(&frames[24]));
         assert_ne!(digits(&frames[24]), digits(&frames[25]));
-        assert_ne!(digits(&frames[25]), digits(&frames[50]));
-        // Decimals make it change every frame.
+        // Decimals make it change every frame and add digits to the left.
         let (_, frames) = pull_all("testsrc", "decimals=2:d=1", 3);
-        let digits = |f: &VideoFrame| f.planes[0].data[180 * 320 * 3..].to_vec();
         assert_ne!(digits(&frames[0]), digits(&frames[1]));
+        assert_eq!(px(&frames[1], 228, 94), [255, 255, 255]);
+        // Too narrow for digits, odd sizes: no panic.
+        let (_, frames) = pull_all("testsrc", "s=17x13:d=1", 3);
+        assert_eq!(frames[0].planes[0].data.len(), 17 * 13 * 3);
+        let (_, frames) = pull_all("testsrc", "s=81x3:d=1:decimals=9", 30);
+        assert_eq!(frames.len(), 25);
     }
 
     #[test]
@@ -944,9 +1109,6 @@ mod tests {
         let (li, frames) = pull_all("testsrc2", "d=1", 100);
         assert_eq!((li.pix_fmt, frames.len()), (PixelFormat::Yuv420p, 25));
         assert_ne!(frames[0].planes[0].data, frames[1].planes[0].data);
-        // First bar is white, last is black (limited range luma).
-        assert!(frames[0].planes[0].data[5 * 320 + 5] >= 233);
-        assert!(frames[0].planes[0].data[5 * 320 + 315] <= 18);
         let (li, frames) = pull_all("smptebars", "d=0.1", 10);
         assert_eq!((li.width, li.height, li.pix_fmt), (320, 240, PixelFormat::Yuv420p));
         let f = &frames[0];
@@ -954,19 +1116,37 @@ mod tests {
         assert_eq!(f.planes[0].data[10 * 320 + 10], 180);
         assert_eq!((f.planes[1].data[5 * 160 + 155], f.planes[0].data[10 * 320 + 310]), (212, 35));
         assert_eq!(f.planes[0].data[230 * 320 + 80], 235);
+        // PLUGE: sub-black, black, +4%.
+        assert_eq!(&[f.planes[0].data[230 * 320 + 232], f.planes[0].data[230 * 320 + 250]], &[7, 16]);
+        assert_eq!(f.planes[0].data[230 * 320 + 265], 24);
         assert_eq!(frames[0].planes[0].data, frames[2].planes[0].data);
+        // Sizes too small for the layout clip like ffmpeg (the last column wins).
+        let (_, frames) = pull_all("smptebars", "s=15x8:d=0.04", 10);
+        assert_eq!(
+            &frames[0].planes[0].data[..15],
+            &[180, 180, 180, 180, 162, 162, 162, 162, 131, 131, 131, 131, 112, 112, 35]
+        );
+        assert_eq!(&frames[0].planes[1].data[..8], &[128, 128, 44, 44, 156, 156, 72, 212]);
         let (li, frames) = pull_all("smptehdbars", "d=0.04", 10);
-        assert_eq!((li.width, li.height), (1920, 1080));
-        assert_eq!(li.color.matrix, ColorMatrix::Bt709);
-        assert_eq!(frames[0].planes[0].data[100 * 1920 + 10], 104);
-        assert_eq!(frames[0].planes[0].data[100 * 1920 + 300], 180);
+        assert_eq!((li.width, li.height), (320, 240));
+        assert_eq!(frames[0].planes[0].data[100 * 320 + 10], 104);
+        assert_eq!(frames[0].planes[0].data[100 * 320 + 50], 180);
+        // The luma ramp of pattern 3 and the 100% red after it.
+        let row = &frames[0].planes[0].data[170 * 320..171 * 320];
+        assert_eq!((row[74], row[76], row[78], row[276], row[278]), (0, 2, 5, 252, 63));
+        let (_, frames) = pull_all("smptehdbars", "s=1920x1080:d=0.04", 10);
+        assert_eq!(frames[0].planes[0].data[900 * 1920 + 600], 235);
         let (_, frames) = pull_all("pal100bars", "d=0.04", 10);
         assert_eq!(frames[0].planes[0].data[0], 235);
-        let (_, frames) = pull_all("rgbtestsrc", "s=256x30:d=0.04", 10);
+        assert_eq!(frames[0].planes[0].data[50], 210);
+        let (_, frames) = pull_all("pal75bars", "d=0.04", 10);
+        assert_eq!(frames[0].planes[0].data[50], 162);
+        let (li, frames) = pull_all("rgbtestsrc", "s=256x30:d=0.04", 10);
+        assert_eq!(li.pix_fmt, PixelFormat::Rgba);
         let d = &frames[0].planes[0].data;
-        assert_eq!(&d[200 * 3..200 * 3 + 3], &[200, 0, 0]);
-        assert_eq!(&d[(15 * 256 + 100) * 3..(15 * 256 + 100) * 3 + 3], &[0, 100, 0]);
-        assert_eq!(&d[(29 * 256 + 7) * 3..(29 * 256 + 7) * 3 + 3], &[0, 0, 7]);
+        assert_eq!(&d[200 * 4..200 * 4 + 4], &[200, 0, 0, 200]);
+        assert_eq!(&d[(15 * 256 + 100) * 4..(15 * 256 + 100) * 4 + 4], &[0, 100, 0, 100]);
+        assert_eq!(&d[(29 * 256 + 7) * 4..(29 * 256 + 7) * 4 + 4], &[0, 0, 7, 7]);
         let (li, frames) = pull_all("yuvtestsrc", "s=256x30:d=0.04", 10);
         assert_eq!(li.pix_fmt, PixelFormat::Yuv444p);
         assert_eq!((frames[0].planes[0].data[77], frames[0].planes[1].data[77]), (77, 128));
