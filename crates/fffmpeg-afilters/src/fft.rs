@@ -19,7 +19,7 @@
 use std::f64::consts::PI;
 
 macro_rules! fft_impl {
-    ($name:ident, $t:ty, $doc:literal) => {
+    ($name:ident, $t:ty, $lanes:literal, $wide:literal, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone, Debug)]
         pub struct $name {
@@ -149,18 +149,19 @@ macro_rules! fft_impl {
                 self.forward(re, im);
             }
 
-            /// Decimation in time, two stages a pass: fewer walks over the data, and
-            /// loops over separate slices walked in step, which the compiler turns
-            /// into vector code (eight lanes where the CPU has AVX). Every value goes
-            /// through the same operations in the same order as in the textbook loop
-            /// ([`Self::radix2_ref`] in the tests): the results have the same bits.
+            /// Decimation in time, two stages a pass (half the walks over the data),
+            /// several butterflies at a time: the values are taken out in small
+            /// arrays, which the compiler computes as vectors (twice as wide where the
+            /// CPU has AVX). Every value goes through the same operations in the same
+            /// order as in the textbook loop ([`Self::radix2_ref`] in the tests): the
+            /// results have the same bits.
             fn radix2(&self, re: &mut [$t], im: &mut [$t]) {
                 #[cfg(target_arch = "x86_64")]
                 if std::is_x86_feature_detected!("avx") {
                     // SAFETY: the CPU has AVX.
                     return unsafe { self.radix2_avx(re, im) };
                 }
-                self.radix2_body(re, im)
+                self.radix2_body::<$lanes>(re, im)
             }
 
             /// # Safety
@@ -168,11 +169,12 @@ macro_rules! fft_impl {
             #[cfg(target_arch = "x86_64")]
             #[target_feature(enable = "avx")]
             unsafe fn radix2_avx(&self, re: &mut [$t], im: &mut [$t]) {
-                self.radix2_body(re, im)
+                self.radix2_body::<$wide>(re, im)
             }
 
+            /// `L` butterflies at a time (4 where a stage is shorter than `L`).
             #[inline(always)]
-            fn radix2_body(&self, re: &mut [$t], im: &mut [$t]) {
+            fn radix2_body<const L: usize>(&self, re: &mut [$t], im: &mut [$t]) {
                 let n = self.n;
                 for &(i, j) in &self.swaps {
                     re.swap(i as usize, j as usize);
@@ -198,68 +200,86 @@ macro_rules! fft_impl {
                 let mut h = 4;
                 // an odd stage count: one stage alone, then pairs
                 if h < n && (n / h).trailing_zeros() % 2 == 1 {
-                    let wr = &self.tw_re[h - 1..2 * h - 1];
-                    let wi = &self.tw_im[h - 1..2 * h - 1];
+                    let (wr, wi) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
                     for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
-                        let (ra, rb) = r.split_at_mut(h);
-                        let (ia, ib) = i.split_at_mut(h);
-                        Self::butterflies(ra, rb, ia, ib, wr, wi);
+                        if h % L == 0 {
+                            Self::stage::<L>(h, r, i, wr, wi);
+                        } else {
+                            Self::stage::<4>(h, r, i, wr, wi);
+                        }
                     }
                     h *= 2;
                 }
                 while h < n {
-                    // stages `h` and `2h` on blocks of four quarters
                     let (w1r, w1i) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
                     let (w2r, w2i) = (&self.tw_re[2 * h - 1..4 * h - 1], &self.tw_im[2 * h - 1..4 * h - 1]);
-                    let ((w2ar, w2br), (w2ai, w2bi)) = (w2r.split_at(h), w2i.split_at(h));
                     for (r, i) in re.chunks_exact_mut(4 * h).zip(im.chunks_exact_mut(4 * h)) {
-                        let (r01, r23) = r.split_at_mut(2 * h);
-                        let ((ar, br), (cr, dr)) = (r01.split_at_mut(h), r23.split_at_mut(h));
-                        let (i01, i23) = i.split_at_mut(2 * h);
-                        let ((ai, bi), (ci, di)) = (i01.split_at_mut(h), i23.split_at_mut(h));
-                        let (ar, br, cr, dr) = (&mut ar[..h], &mut br[..h], &mut cr[..h], &mut dr[..h]);
-                        let (ai, bi, ci, di) = (&mut ai[..h], &mut bi[..h], &mut ci[..h], &mut di[..h]);
-                        let (w1r, w1i) = (&w1r[..h], &w1i[..h]);
-                        let (w2ar, w2ai, w2br, w2bi) = (&w2ar[..h], &w2ai[..h], &w2br[..h], &w2bi[..h]);
-                        for k in 0..h {
-                            // stage `h`: (a, b) and (c, d)
-                            let tr = br[k] * w1r[k] - bi[k] * w1i[k];
-                            let ti = br[k] * w1i[k] + bi[k] * w1r[k];
-                            let (b1r, b1i) = (ar[k] - tr, ai[k] - ti);
-                            let (a1r, a1i) = (ar[k] + tr, ai[k] + ti);
-                            let ur = dr[k] * w1r[k] - di[k] * w1i[k];
-                            let ui = dr[k] * w1i[k] + di[k] * w1r[k];
-                            let (d1r, d1i) = (cr[k] - ur, ci[k] - ui);
-                            let (c1r, c1i) = (cr[k] + ur, ci[k] + ui);
-                            // stage `2h`: (a, c) and (b, d)
-                            let vr = c1r * w2ar[k] - c1i * w2ai[k];
-                            let vi = c1r * w2ai[k] + c1i * w2ar[k];
-                            cr[k] = a1r - vr;
-                            ci[k] = a1i - vi;
-                            ar[k] = a1r + vr;
-                            ai[k] = a1i + vi;
-                            let xr = d1r * w2br[k] - d1i * w2bi[k];
-                            let xi = d1r * w2bi[k] + d1i * w2br[k];
-                            dr[k] = b1r - xr;
-                            di[k] = b1i - xi;
-                            br[k] = b1r + xr;
-                            bi[k] = b1i + xi;
+                        if h % L == 0 {
+                            Self::stages::<L>(h, r, i, [w1r, w1i, w2r, w2i]);
+                        } else {
+                            Self::stages::<4>(h, r, i, [w1r, w1i, w2r, w2i]);
                         }
                     }
                     h *= 4;
                 }
             }
 
+            /// One stage on a block of two halves of `h` values, `h` a multiple of `L`.
             #[inline(always)]
-            fn butterflies(ra: &mut [$t], rb: &mut [$t], ia: &mut [$t], ib: &mut [$t], wr: &[$t], wi: &[$t]) {
-                let it = ra.iter_mut().zip(rb.iter_mut()).zip(ia.iter_mut()).zip(ib.iter_mut()).zip(wr).zip(wi);
-                for (((((ar, br), ai), bi), wr), wi) in it {
-                    let tr = *br * *wr - *bi * *wi;
-                    let ti = *br * *wi + *bi * *wr;
-                    *br = *ar - tr;
-                    *bi = *ai - ti;
-                    *ar += tr;
-                    *ai += ti;
+            fn stage<const L: usize>(h: usize, r: &mut [$t], i: &mut [$t], wr: &[$t], wi: &[$t]) {
+                assert!(h % L == 0 && r.len() == 2 * h && i.len() == 2 * h && wr.len() == h && wi.len() == h);
+                let (r, i) = (r.as_mut_ptr(), i.as_mut_ptr());
+                for k in (0..h).step_by(L) {
+                    // SAFETY: by the assertion `k + L <= h`, and every pointer has `h`
+                    // values from its offset on.
+                    unsafe {
+                        let (ar, br) = (ld::<L>(r, k), ld::<L>(r, h + k));
+                        let (ai, bi) = (ld::<L>(i, k), ld::<L>(i, h + k));
+                        let (wr, wi) = (ld::<L>(wr.as_ptr(), k), ld::<L>(wi.as_ptr(), k));
+                        let (tr, ti) = (mul_sub(br, wr, bi, wi), mul_add(br, wi, bi, wr));
+                        st(r, h + k, sub(ar, tr));
+                        st(i, h + k, sub(ai, ti));
+                        st(r, k, add(ar, tr));
+                        st(i, k, add(ai, ti));
+                    }
+                }
+            }
+
+            /// Stages `h` and `2h` on a block of four quarters `a b c d` of `h` values:
+            /// first `(a, b)` and `(c, d)` with the factors `w[0], w[1]`, then `(a, c)`
+            /// and `(b, d)` with the two halves of `w[2], w[3]`.
+            #[inline(always)]
+            fn stages<const L: usize>(h: usize, r: &mut [$t], i: &mut [$t], w: [&[$t]; 4]) {
+                assert!(h % L == 0 && r.len() == 4 * h && i.len() == 4 * h);
+                assert!(w[0].len() == h && w[1].len() == h && w[2].len() == 2 * h && w[3].len() == 2 * h);
+                let (r, i) = (r.as_mut_ptr(), i.as_mut_ptr());
+                let w = w.map(|w| w.as_ptr());
+                for k in (0..h).step_by(L) {
+                    // SAFETY: by the assertions `k + L <= h`, and every pointer has `h`
+                    // values from each of the offsets used.
+                    unsafe {
+                        let (w1r, w1i) = (ld::<L>(w[0], k), ld::<L>(w[1], k));
+                        let (ar, br, cr, dr) =
+                            (ld::<L>(r, k), ld::<L>(r, h + k), ld::<L>(r, 2 * h + k), ld::<L>(r, 3 * h + k));
+                        let (ai, bi, ci, di) =
+                            (ld::<L>(i, k), ld::<L>(i, h + k), ld::<L>(i, 2 * h + k), ld::<L>(i, 3 * h + k));
+                        let (tr, ti) = (mul_sub(br, w1r, bi, w1i), mul_add(br, w1i, bi, w1r));
+                        let (b1r, b1i, a1r, a1i) = (sub(ar, tr), sub(ai, ti), add(ar, tr), add(ai, ti));
+                        let (ur, ui) = (mul_sub(dr, w1r, di, w1i), mul_add(dr, w1i, di, w1r));
+                        let (d1r, d1i, c1r, c1i) = (sub(cr, ur), sub(ci, ui), add(cr, ur), add(ci, ui));
+                        let (w2ar, w2ai) = (ld::<L>(w[2], k), ld::<L>(w[3], k));
+                        let (vr, vi) = (mul_sub(c1r, w2ar, c1i, w2ai), mul_add(c1r, w2ai, c1i, w2ar));
+                        st(r, 2 * h + k, sub(a1r, vr));
+                        st(i, 2 * h + k, sub(a1i, vi));
+                        st(r, k, add(a1r, vr));
+                        st(i, k, add(a1i, vi));
+                        let (w2br, w2bi) = (ld::<L>(w[2], h + k), ld::<L>(w[3], h + k));
+                        let (xr, xi) = (mul_sub(d1r, w2br, d1i, w2bi), mul_add(d1r, w2bi, d1i, w2br));
+                        st(r, 3 * h + k, sub(b1r, xr));
+                        st(i, 3 * h + k, sub(b1i, xi));
+                        st(r, h + k, add(b1r, xr));
+                        st(i, h + k, add(b1i, xi));
+                    }
                 }
             }
 
@@ -323,6 +343,39 @@ macro_rules! fft_impl {
             }
         }
 
+        /// `L` values at `p + k`.
+        ///
+        /// # Safety
+        /// They must be readable.
+        #[inline(always)]
+        unsafe fn ld<const L: usize>(p: *const $t, k: usize) -> [$t; L] {
+            unsafe { p.add(k).cast::<[$t; L]>().read_unaligned() }
+        }
+        /// # Safety
+        /// `L` values at `p + k` must be writable.
+        #[inline(always)]
+        unsafe fn st<const L: usize>(p: *mut $t, k: usize, v: [$t; L]) {
+            unsafe { p.add(k).cast::<[$t; L]>().write_unaligned(v) }
+        }
+        #[inline(always)]
+        fn add<const L: usize>(a: [$t; L], b: [$t; L]) -> [$t; L] {
+            std::array::from_fn(|l| a[l] + b[l])
+        }
+        #[inline(always)]
+        fn sub<const L: usize>(a: [$t; L], b: [$t; L]) -> [$t; L] {
+            std::array::from_fn(|l| a[l] - b[l])
+        }
+        /// `a * b - c * d`, a lane at a time.
+        #[inline(always)]
+        fn mul_sub<const L: usize>(a: [$t; L], b: [$t; L], c: [$t; L], d: [$t; L]) -> [$t; L] {
+            std::array::from_fn(|l| a[l] * b[l] - c[l] * d[l])
+        }
+        /// `a * b + c * d`, a lane at a time.
+        #[inline(always)]
+        fn mul_add<const L: usize>(a: [$t; L], b: [$t; L], c: [$t; L], d: [$t; L]) -> [$t; L] {
+            std::array::from_fn(|l| a[l] * b[l] + c[l] * d[l])
+        }
+
         impl Bluestein {
             fn run(&self, re: &mut [$t], im: &mut [$t]) {
                 let n = re.len();
@@ -351,11 +404,11 @@ macro_rules! fft_impl {
 
 mod f32_impl {
     use super::PI;
-    fft_impl!(Fft, f32, "Single precision FFT plan.");
+    fft_impl!(Fft, f32, 4, 8, "Single precision FFT plan.");
 }
 mod f64_impl {
     use super::PI;
-    fft_impl!(Fft64, f64, "Double precision FFT plan.");
+    fft_impl!(Fft64, f64, 2, 4, "Double precision FFT plan.");
 }
 pub use f32_impl::Fft;
 pub use f64_impl::Fft64;
