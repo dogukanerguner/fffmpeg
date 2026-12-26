@@ -59,7 +59,9 @@ overrides:
     # Debian 10 calls the package libgcc1, later releases libgcc-s1.
     depends: ["libc6 (>= 2.28)", "libgcc-s1 | libgcc1"]
   rpm:
-    depends: ["glibc >= 2.28", "libgcc"]
+    # By capability, not by package name: the package of libgcc_s.so.1 is libgcc on
+    # Fedora / RHEL and libgcc_s1 on openSUSE.
+    depends: ["libc.so.6(GLIBC_2.28)(64bit)", "libgcc_s.so.1()(64bit)"]
 deb:
   compression: xz
 rpm:
