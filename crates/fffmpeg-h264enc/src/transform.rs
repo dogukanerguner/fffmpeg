@@ -315,23 +315,28 @@ pub fn quant_dc(v: i32, mf: u32, bias: u32, shift: u32) -> i32 {
 /// Inverse quantisation of a 4x4 block (flat matrix): `c * V << (qp / 6)`.
 #[inline(always)]
 pub fn dequant4(coef: &mut [i16; 16], v: &[u8; 16], qp_div6: u32, skip_dc: bool) {
-    for i in skip_dc as usize..16 {
-        coef[i] = ((coef[i] as i32 * v[i] as i32) << qp_div6) as i16;
+    // Sixteen bits are enough: the result is what remains modulo 2^16.
+    let dc = coef[0];
+    for i in 0..16 {
+        coef[i] = coef[i].wrapping_mul(v[i] as i16) << qp_div6;
+    }
+    if skip_dc {
+        coef[0] = dc;
     }
 }
 
 /// Inverse quantisation of an 8x8 block (flat matrix).
 #[inline(always)]
 pub fn dequant8(coef: &mut [i16; 64], v: &[u8; 64], qp_div6: u32) {
-    if qp_div6 >= 6 {
+    // `(c * 16 V << (qp / 6) + 32) >> 6`; there is nothing to round from qp 12 on.
+    if qp_div6 >= 2 {
         for i in 0..64 {
-            coef[i] = ((coef[i] as i32 * v[i] as i32 * 16) << (qp_div6 - 6)) as i16;
+            coef[i] = coef[i].wrapping_mul(v[i] as i16) << (qp_div6 - 2);
         }
     } else {
-        let add = 1 << (5 - qp_div6);
-        let sh = 6 - qp_div6;
+        let sh = 2 - qp_div6;
         for i in 0..64 {
-            coef[i] = ((coef[i] as i32 * v[i] as i32 * 16 + add) >> sh) as i16;
+            coef[i] = ((coef[i] as i32 * v[i] as i32 + (1 << (sh - 1))) >> sh) as i16;
         }
     }
 }

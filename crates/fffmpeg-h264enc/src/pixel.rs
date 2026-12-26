@@ -501,6 +501,14 @@ pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u
     simd::quant16(coef, mf, bias, shift)
 }
 
+/// [`quant16`] of an 8x8 block.
+#[inline(always)]
+pub fn quant64(coef: &mut [i16; 64], mf: &[u16; 64], bias: u32, shift: u32) -> u32 {
+    let (c, _) = coef.as_chunks_mut::<16>();
+    let (m, _) = mf.as_chunks::<16>();
+    c.iter_mut().zip(m).map(|(c, m)| quant16(c, m, bias, shift)).sum()
+}
+
 /// SATD of one 4x4 block.
 ///
 /// # Safety
@@ -528,6 +536,14 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
 #[inline(always)]
 pub unsafe fn sa8d(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
     let mut sum = 0;
+    #[cfg(target_arch = "x86_64")]
+    if w == 16 {
+        for y in (0..h).step_by(8) {
+            // SAFETY: same contract.
+            sum += unsafe { simd::sa8d_16x8(a.add(y * sa), sa, b.add(y * sb), sb) };
+        }
+        return sum;
+    }
     for y in (0..h).step_by(8) {
         for x in (0..w).step_by(8) {
             // SAFETY: same contract.
@@ -669,6 +685,40 @@ mod tests {
             // SAFETY: 4 rows of 4 samples inside the buffers.
             unsafe {
                 assert_eq!(satd4(a.as_ptr(), 64, b.as_ptr(), 64), scalar::satd4(a.as_ptr(), 64, b.as_ptr(), 64));
+            }
+        }
+    }
+
+    /// The SSE2 forms that an AVX2 machine does not reach through the dispatch.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_fallbacks_match_the_reference() {
+        let (a, b) = (noise(64 * 24, 31, false), noise(64 * 24, 32, true));
+        for (w, h) in [(16, 16), (16, 8), (8, 16), (8, 8)] {
+            for off in [0usize, 5, 30] {
+                // SAFETY: the buffers hold 24 rows of 64 samples.
+                unsafe {
+                    let (pa, pb) = (a.as_ptr().add(off), b.as_ptr().add(off / 2));
+                    assert_eq!(simd::satd_sse2(pa, 64, pb, 64, w, h), scalar::satd(pa, 64, pb, 64, w, h));
+                    assert_eq!(simd::sa8d8(pa, 64, pb, 64), scalar::sa8d8(pa, 64, pb, 64));
+                }
+            }
+        }
+        let (w, h, pad) = (48, 32, 48);
+        let mk = || [Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad), Plane::new(w, h, pad)];
+        let (mut p, mut q) = (mk(), mk());
+        for x in [&mut p, &mut q] {
+            x[0].load(&noise(w * h, 33, true), w, w, h);
+            x[0].extend_rows(0, h);
+        }
+        simd::hpel_filter_with(&p, -40, h as isize + 40, false);
+        scalar::hpel_filter(&q, -40, h as isize + 40);
+        for i in 1..4 {
+            for y in -40..h as isize + 40 {
+                for x in -(pad as isize - 3)..(w + pad - 3) as isize {
+                    // SAFETY: inside the padded planes.
+                    unsafe { assert_eq!(*p[i].at(x, y), *q[i].at(x, y), "plane {i} at ({x}, {y})") };
+                }
             }
         }
     }

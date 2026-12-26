@@ -265,7 +265,7 @@ impl<'a> MbEnc<'a> {
                 }
                 fdct8(&mut c.0);
                 let nz = if dry {
-                    quant(&mut c.0, &f.qt.mf8[q.m], q.bias << 1, q.shift + 1)
+                    pixel::quant64(&mut c.0, &f.qt.mf8[q.m], q.bias << 1, q.shift + 1)
                 } else {
                     self.quant8(&mut c.0, &q)
                 };
