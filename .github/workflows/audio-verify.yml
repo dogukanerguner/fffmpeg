@@ -45,7 +45,7 @@ jobs:
               *) tar -xJf "ff-$a" -C "$HOME/ff" --strip-components=1 ;;
             esac
             rm -f "ff-$a"
-            echo "$HOME/ff/bin" >> "$GITHUB_PATH"
+            if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$HOME/ff/bin" >> "$GITHUB_PATH"; else echo "$HOME/ff/bin" >> "$GITHUB_PATH"; fi
           fi
       - name: Machine
         run: |
