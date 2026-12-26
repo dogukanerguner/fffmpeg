@@ -398,7 +398,12 @@ fn conformance_streams() {
     let mut fields_split = 0;
     for file in conformance_files(&dir) {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
-        let reference = reference_yuv(&file, &tmp.path("ref.yuv"));
+        // Streams that ffmpeg itself does not decode (the ones with slice groups, which
+        // this decoder refuses too) have no oracle.
+        let Some(reference) = reference_yuv_if_decodable(&file, &tmp.path("ref.yuv")) else {
+            unsupported.push(name);
+            continue;
+        };
         let (params, packets) = read_packets(&file);
         let mut supported = true;
         for threads in [1, 2, 4, 16, 0] {
