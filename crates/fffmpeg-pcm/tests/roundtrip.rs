@@ -28,7 +28,7 @@ fn formats(reg: &Registry) -> Vec<(&'static str, Vec<CodecId>)> {
         .into_iter()
         .map(|f| {
             let d = reg.muxer_by_name(f).unwrap();
-            (d.name, d.codecs.iter().copied().filter(|&c| c != Mp3).collect())
+            (d.name, d.codecs.iter().copied().filter(|&c| c != Mp3 && c != Alac).collect())
         })
         .collect()
 }

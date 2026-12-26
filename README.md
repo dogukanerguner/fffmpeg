@@ -58,6 +58,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | Codec | Decode | Encode |
 |---|---|---|
 | FLAC | ✓ | ✓ |
+| ALAC encoder (16 / 20 / 24 / 32 bit, up to 8 channels) | – | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
 | H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
@@ -75,7 +76,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | MP3 / MP2 / MP1 | ✓ | MP3 | Symphonia, rusty_mp3 | Rust |
 | Vorbis | ✓ | ✓ | Symphonia, lewton, vorbis-enc | Rust |
 | Opus | ✓ | ✓ | opus-pure | Rust |
-| ALAC | ✓ | – | Symphonia | Rust |
+| ALAC (decoder; the encoder is ours) | ✓ | – | Symphonia | Rust |
 | AV1 | ✓ | ✓ | rav1d, rav1e | Rust + assembly |
 | AV1 (encode, when the library is installed) | – | ✓ | SVT-AV1 4.x, found at build time | **C** |
 | WebP | ✓ | ✓ | image-webp | Rust |
@@ -481,7 +482,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   priming is 2112 samples instead of 1024 and files are a packet longer. `-c:a aac` gives the native
   encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3, which has no encoder here). FLAC files come out a few percent larger than ffmpeg's.
-* **Missing encoders that scripts ask for by name**: `ffv1`, `alac`, `ac3`, `libvpx` / `libvpx-vp9`,
+* **Missing encoders that scripts ask for by name**: `ffv1`, `ac3`, `libvpx` / `libvpx-vp9`,
   `mpeg4`, `mpeg2video`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
@@ -494,6 +495,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 
 **Works, with caveats**
 
+* **ALAC with more than six channels**: the format has one layout per channel count (6.1(back), 7.1(wide)). The
+  usual 7.1 is stored as it is, all eight channels lossless, with its side pair in the front-centre pair's place;
+  ffmpeg mixes such input down to 6.1 instead. ffmpeg's CAF demuxer drops the end of the last packet of ALAC files,
+  its own included.
 * **Native H.264 decoder**: frame-threaded, bit-exact with ffmpeg on the test corpus at every thread count, and
   faster than ffmpeg's decoder in the benchmark above. It holds about 1.6× the memory of ffmpeg's at 10 threads
   (184 MB against 113 MB at 1080p). Interlaced streams (field pictures, MBAFF and

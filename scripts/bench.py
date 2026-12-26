@@ -203,6 +203,7 @@ def jobs(d):
     J = []
     a = "Audio"
     J.append(Job("WAV → FLAC (5 min stereo)", ["-i", p("music.wav")], "o.flac", "lossless-audio", p("music.wav"), group=a))
+    J.append(Job("WAV → ALAC (5 min stereo)", ["-i", p("music.wav"), "-c:a", "alac"], "o_alac.m4a", "lossless-audio", p("music.wav"), group=a))
     J.append(Job("FLAC → WAV decode", ["-i", p("music.flac")], "o.wav", "lossless-audio", p("music.wav"), group=a))
     J.append(Job("WAV 44.1k → 48k resample", ["-i", p("music.wav"), "-ar", "48000"], "o48.wav", "duration", group=a))
     J.append(Job("MP3 → WAV decode", ["-i", p("music.mp3")], "omp3.wav", "duration", group=a))

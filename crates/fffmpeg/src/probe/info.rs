@@ -867,6 +867,9 @@ fn layout_of(s: &Stream, format: &str) -> Option<String> {
     if p.channel_mask != 0 && p.channel_mask.count_ones() == p.channels as u32 {
         return Some(fffmpeg_core::sample::channel_mask_layout_name(p.channel_mask));
     }
+    if p.codec_id == CodecId::Alac && (1..=8).contains(&p.channels) {
+        return Some(super::layout_name(p));
+    }
     // Uncompressed audio has no layout of its own: the container must say.
     let raw = p.codec_id.is_pcm() || matches!(p.codec_id, CodecId::AdpcmImaWav | CodecId::AdpcmMs);
     if raw && !matches!(format, "mp4" | "mov" | "matroska" | "webm" | "lavfi" | "caf") {
@@ -1019,6 +1022,10 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
                     if p.bits_per_sample > 0 {
                         info.bits_per_raw_sample = Some(p.bits_per_sample as i64);
                     }
+                }
+                CodecId::Alac => {
+                    // the depth is in the magic cookie
+                    info.bits_per_raw_sample = p.extradata.get(17).filter(|b| **b > 0).map(|b| *b as i64);
                 }
                 CodecId::Opus => info.mime = Some("opus".into()),
                 CodecId::Vorbis => info.mime = Some("vorbis".into()),

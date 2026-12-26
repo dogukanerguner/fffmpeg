@@ -511,6 +511,8 @@ fn profile_name(s: &Stream) -> Option<&'static str> {
 fn layout_name(p: &fffmpeg_core::CodecParameters) -> String {
     if p.channel_mask != 0 && p.channel_mask.count_ones() == p.channels as u32 {
         fffmpeg_core::sample::channel_mask_layout_name(p.channel_mask)
+    } else if p.codec_id == fffmpeg_core::CodecId::Alac && (1..=8).contains(&p.channels) {
+        fffmpeg_core::sample::channel_mask_layout_name(fffmpeg_core::sample::alac_channel_mask(p.channels))
     } else {
         fffmpeg_core::sample::channel_layout_name(p.channels)
     }

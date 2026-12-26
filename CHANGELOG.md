@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+New encoders, written from the published specifications in pure Rust:
+
+- `alac`: 16 / 20 / 24 / 32-bit, mono to 7.1, in MP4 / M4A / MOV / Matroska / CAF (the CAF muxer and
+  demuxer handle compressed packets now). Smaller files than ffmpeg's encoder at the default setting on the
+  music, speech and 5.1 material tried (1.6-11.7 %), on several cores. ALAC streams report their real layout and
+  depth.
+
 Audio speed and trimming:
 
 - Resampler: channels are processed together (x86-64 and AArch64), frames joined by the pipeline are

@@ -158,6 +158,7 @@ pub fn register(reg: &mut Registry) {
             CodecId::PcmF64le,
             CodecId::PcmAlaw,
             CodecId::PcmMulaw,
+            CodecId::Alac,
         ],
         ..FormatDesc::new("caf", "Apple CAF (Core Audio Format)")
     });

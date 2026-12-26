@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 
 /// Samples per channel in every frame but the last.
 pub const BLOCK_SIZE: usize = 4096;
-const MAX_LPC_ORDER: usize = 32;
+pub(crate) const MAX_LPC_ORDER: usize = 32;
 const MAX_PART_ORDER: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,7 +95,7 @@ struct FrameConfig {
 
 /// MSB-first bit writer: every `put` stores the 64 bit accumulator and advances by
 /// the completed bytes, so there is no data dependent branch in the hot path.
-struct BitW {
+pub(crate) struct BitW {
     buf: Vec<u8>,
     /// Bytes completed.
     pos: usize,
@@ -107,7 +107,7 @@ struct BitW {
 
 impl BitW {
     /// Continue after `head` (whole bytes); `capacity` is a size hint in bytes.
-    fn new(mut head: Vec<u8>, capacity: usize) -> BitW {
+    pub(crate) fn new(mut head: Vec<u8>, capacity: usize) -> BitW {
         let pos = head.len();
         head.resize(pos + capacity + 16, 0);
         BitW { buf: head, pos, acc: 0, n: 0 }
@@ -117,9 +117,21 @@ impl BitW {
         let len = self.buf.len();
         self.buf.resize(len * 2 + 64, 0);
     }
+    /// Number of bits written so far.
+    pub(crate) fn bit_len(&self) -> usize {
+        self.pos * 8 + self.n as usize
+    }
+    /// The current position, for [`BitW::rewind`].
+    pub(crate) fn mark(&self) -> (usize, u64, u32) {
+        (self.pos, self.acc, self.n)
+    }
+    /// Forget everything written since `mark`.
+    pub(crate) fn rewind(&mut self, mark: (usize, u64, u32)) {
+        (self.pos, self.acc, self.n) = mark;
+    }
     /// Append the low `bits` (1..=56) bits of `v`; `v` must not have higher bits set.
     #[inline]
-    fn put(&mut self, bits: u32, v: u64) {
+    pub(crate) fn put(&mut self, bits: u32, v: u64) {
         debug_assert!((1..=56).contains(&bits));
         self.acc |= v << (64 - self.n - bits);
         self.n += bits;
@@ -133,7 +145,7 @@ impl BitW {
         self.n &= 7;
     }
     #[inline]
-    fn put_signed(&mut self, bits: u32, v: i32) {
+    pub(crate) fn put_signed(&mut self, bits: u32, v: i32) {
         self.put(bits, (v as u32 as u64) & (u64::MAX >> (64 - bits)));
     }
     fn zeros(&mut self, mut count: u32) {
@@ -146,7 +158,7 @@ impl BitW {
         }
     }
     /// Zero-pad to a byte boundary and return the bytes.
-    fn finish(mut self) -> Vec<u8> {
+    pub(crate) fn finish(mut self) -> Vec<u8> {
         // A partial byte is already stored (zero padded) at `pos`.
         let len = self.pos + (self.n > 0) as usize;
         self.buf.truncate(len);
@@ -163,7 +175,7 @@ fn fold(r: i32) -> u32 {
     ((r << 1) ^ (r >> 31)) as u32
 }
 
-fn folded_sum(res: &[i32]) -> u64 {
+pub(crate) fn folded_sum(res: &[i32]) -> u64 {
     res.iter().map(|&r| fold(r) as u64).sum()
 }
 
@@ -350,7 +362,7 @@ fn diff_pass(src: &[i32], dst: &mut [i32], start: usize) -> u64 {
 
 /// Sum of the absolute second order fixed prediction error (a cheap proxy for the
 /// coded size of a channel).
-fn order2_cost(x: &[i32]) -> u64 {
+pub(crate) fn order2_cost(x: &[i32]) -> u64 {
     if x.len() < 3 {
         return x.iter().map(|v| v.unsigned_abs() as u64).sum();
     }
@@ -383,7 +395,7 @@ fn fixed_residual_wide(x: &[i32], order: usize, out: &mut Vec<i32>) -> bool {
 }
 
 /// Autocorrelation for lags `0..L` of `x[..n]`; `x` must be zero padded by `L` samples.
-fn autocorr<const L: usize>(x: &[f64], n: usize, out: &mut [f64]) {
+pub(crate) fn autocorr<const L: usize>(x: &[f64], n: usize, out: &mut [f64]) {
     let mut acc = [0f64; L];
     for i in 0..n {
         let xi = x[i];
@@ -399,7 +411,7 @@ fn autocorr<const L: usize>(x: &[f64], n: usize, out: &mut [f64]) {
 /// Levinson-Durbin recursion. `coefs[m - 1][..m]` receives the order `m` predictor
 /// (`x[t] ~ sum coefs[j] * x[t - 1 - j]`), `err[m]` its prediction error energy.
 /// Returns the highest usable order.
-fn levinson(
+pub(crate) fn levinson(
     r: &[f64],
     max_order: usize,
     coefs: &mut [[f64; MAX_LPC_ORDER]; MAX_LPC_ORDER],
@@ -504,7 +516,7 @@ fn lpc_residual(x: &[i32], q: &QuantizedLpc, bps: u32, out: &mut Vec<i32>, pred:
 }
 
 /// Tukey window with taper fraction `alpha` over `[start, end)` of an `n` sample block.
-fn tukey_window(n: usize, start: usize, end: usize, alpha: f64) -> Vec<f64> {
+pub(crate) fn tukey_window(n: usize, start: usize, end: usize, alpha: f64) -> Vec<f64> {
     let mut w = vec![0f64; n];
     let len = end.saturating_sub(start);
     if len == 0 {

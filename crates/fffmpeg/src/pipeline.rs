@@ -2528,6 +2528,7 @@ fn create_encoder(
             st.sample_fmt = fmt;
             let mut p = CodecParameters::audio(id, a.sample_rate, a.channels() as u16, fmt);
             p.bit_rate = job.bit_rate;
+            p.channel_mask = a.channel_mask;
             (p, Rational::new(1, a.sample_rate.max(1) as i64))
         }
     };

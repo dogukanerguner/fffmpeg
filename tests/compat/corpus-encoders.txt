@@ -1,0 +1,41 @@
+# Compatibility corpus: ALAC, AC-3, FFV1 and MP2 encoding.
+# Format:  @id [category] checks...   then the shell script, then an empty line.
+# (checks: see the docstring of scripts/compat.py)
+
+# ======================================================================== ALAC
+@enc-alac-mov [enc] exact:out.mov
+ffmpeg -y -i $IN/audio.wav -c:a alac out.mov
+
+@enc-alac-24 [enc] exact:out.m4a
+ffmpeg -y -i $IN/a24.wav -c:a alac out.m4a
+
+@enc-alac-24-to-16 [enc] exact:out.m4a
+ffmpeg -y -i $IN/a48.wav -c:a alac -sample_fmt s16p out.m4a
+
+@enc-alac-mono [enc] exact:out.m4a
+ffmpeg -y -i $IN/mono16k.wav -acodec alac out.m4a
+
+@enc-alac-51-mkv [enc] exact:out.mka
+ffmpeg -y -i $IN/a51.wav -c:a alac out.mka
+
+@enc-alac-orders [enc] exact:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a alac -min_prediction_order 2 -max_prediction_order 12 out.m4a
+
+@enc-alac-level0 [enc] exact:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a alac -compression_level 0 out.m4a
+
+@enc-alac-flac-tags [enc] exact:out.m4a
+ffmpeg -y -i $IN/audio.flac -c:a alac -metadata genre=Test out.m4a
+
+@enc-alac-video-mp4 [enc] exact:out.mp4
+ffmpeg -y -i $IN/mjpeg.avi -c:v copy -c:a alac out.mp4
+
+@enc-alac-probe [enc] stdout
+ffmpeg -y -loglevel error -i $IN/a24.wav -c:a alac out.m4a
+ffprobe -v error -show_entries stream=codec_name,codec_long_name,codec_tag_string,sample_fmt,sample_rate,channels,channel_layout,bits_per_sample,bits_per_raw_sample,start_pts,duration_ts,nb_frames,extradata_size -of default out.m4a
+
+@enc-alac-bad-order [enc] +anyrc
+ffmpeg -y -i $IN/audio.wav -c:a alac -min_prediction_order 40 out.m4a
+
+@enc-alac-bad-option [enc]
+ffmpeg -y -i $IN/audio.wav -c:a alac -no_such_option 1 out.m4a
