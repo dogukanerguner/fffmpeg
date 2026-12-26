@@ -58,7 +58,7 @@ jobs:
             rm -f /dev/shm/cmp_main.wav /dev/shm/cmp_new.wav
             "$HOME/fffmpeg-main" -v error -y "$@" /dev/shm/cmp_main.wav 2>/dev/null || echo "same: main failed  $*"
             "$HOME/fffmpeg-new" -v error -y "$@" /dev/shm/cmp_new.wav 2>/dev/null || echo "same: new failed  $*"
-            if cmp -s /dev/shm/cmp_main.wav /dev/shm/cmp_new.wav; then echo "same: identical  $*"; else echo "same: DIFFERENT  $* ($(ffmpeg -v error -i /dev/shm/cmp_main.wav -i /dev/shm/cmp_new.wav -filter_complex "[0][1]amerge,pan=mono|c0=c0-c2,astats=measure_overall=Peak_level:measure_perchannel=none" -f null - 2>&1 | grep -o "Peak level dB.*" | head -1 || true))"; fi
+            if cmp -s /dev/shm/cmp_main.wav /dev/shm/cmp_new.wav; then echo "same: identical ($(stat -c %s /dev/shm/cmp_new.wav 2>/dev/null) bytes)  $*"; else echo "same: DIFFERENT  $* ($(ffmpeg -v error -i /dev/shm/cmp_main.wav -i /dev/shm/cmp_new.wav -filter_complex "[0][1]amerge,pan=mono|c0=c0-c2,astats=measure_overall=Peak_level:measure_perchannel=none" -f null - 2>&1 | grep -o "Peak level dB.*" | head -1 || true))"; fi
           }
           M=/tmp/as/music.wav
           same -i $M -af afftdn
@@ -70,6 +70,12 @@ jobs:
           same -i $M -af silenceremove=start_periods=1:start_threshold=-50dB
           same -i $M -af silenceremove=start_periods=1:start_duration=0.2:start_threshold=-20dB:start_silence=0.1
           same -i $M -af silenceremove=stop_periods=-1:stop_duration=0.5:stop_threshold=-50dB
+          same -i $M -af silenceremove=stop_periods=1:stop_duration=1:stop_threshold=-40dB
+          same -i $M -af silenceremove=stop_periods=-1:stop_duration=0.1:stop_threshold=-30dB:stop_silence=0.05:detection=peak
+          same -i $M -af silenceremove=stop_periods=-1:stop_duration=0.02:stop_threshold=-18dB
+          same -i $M -af silenceremove=start_periods=1:start_threshold=-40dB:stop_periods=-1:stop_duration=0.2:stop_threshold=-25dB:stop_mode=all:timestamp=copy
+          same -i /tmp/as/f6.wav -af silenceremove=stop_periods=-1:stop_duration=0.05:stop_threshold=-12dB:window=0.05 -c:a pcm_f32le
+          same -i /tmp/as/s1.wav -af silenceremove=stop_periods=-1:stop_duration=0.01:stop_threshold=-10dB:stop_silence=0.005
           same -i $M -af volumedetect
           same -i /tmp/as/f6.wav -af volumedetect -c:a pcm_f32le
           same -i /tmp/as/f6.wav -af volumedetect
