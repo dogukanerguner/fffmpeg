@@ -2832,7 +2832,16 @@ impl MuxState {
         if !self.job.chapters.is_empty() {
             self.job.muxer.set_chapters(&self.job.chapters);
         }
-        self.job.muxer.write_header(&list, &self.job.metadata).map_err(|e| annotate(&self.job.url, e))?;
+        self.job.muxer.write_header(&list, &self.job.metadata).map_err(|e| match e {
+            // ffmpeg's verdict on a stream the container cannot take: EINVAL, in these words
+            Error::Unsupported(m) | Error::InvalidArgument(m) | Error::InvalidData(m) => {
+                let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
+                Error::arg(format!(
+                    "{c} {m}\n{c} Could not write header (incorrect codec parameters ?): Invalid argument"
+                ))
+            }
+            e => annotate(&self.job.url, e),
+        })?;
         self.header_written = true;
         if crate::log::enabled(crate::log::INFO) {
             // what ffmpeg prints once the output is set up
