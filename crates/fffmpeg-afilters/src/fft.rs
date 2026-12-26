@@ -861,6 +861,14 @@ mod tests {
                                     im.swap(i as usize, j as usize);
                                 }
                             }
+                            8 => {
+                                f.forward_scrambled(&mut re, &mut im);
+                                f.inverse_scrambled(&mut re, &mut im);
+                            }
+                            9 => {
+                                f.forward(&mut re, &mut im);
+                                f.inverse(&mut re, &mut im);
+                            }
                             _ => f.forward(&mut re, &mut im),
                         }
                         std::hint::black_box(&mut re);
@@ -869,7 +877,7 @@ mod tests {
                 }
             }
             let ns: Vec<String> = best.iter().map(|b| format!("{:.2}", b * 1e9 / n as f64)).collect();
-            eprintln!("fftbench n={n} ns/point: ref {} | swaps {} | b2048,p1024 {} | b2048,pInf {} | b1024,p1024 {} | b4096,p1024 {} | b2048,p4096 {} | bInf,p1024 {}", ns[0], ns[1], ns[2], ns[3], ns[4], ns[5], ns[6], ns[7]);
+            eprintln!("fftbench n={n} ns/point: ref {} | swaps {} | b2048,p1024 {} | b2048,pInf {} | b1024,p1024 {} | b4096,p1024 {} | b2048,p4096 {} | bInf,p1024 {} | pair scrambled {} | pair ordered {}", ns[0], ns[1], ns[2], ns[3], ns[4], ns[5], ns[6], ns[7], ns[8], ns[9]);
         }
     }
 
