@@ -244,6 +244,8 @@ pub(crate) struct Screen<'a> {
     pub width: usize,
     pub height: usize,
     pub bg: u8,
+    /// Pixel aspect ratio byte (0 = not given).
+    pub aspect: u8,
     /// RGB triples.
     pub gct: Option<&'a [u8]>,
 }
@@ -283,7 +285,7 @@ pub(crate) fn parse_screen(d: &[u8]) -> Result<(Screen<'_>, usize)> {
     } else {
         None
     };
-    Ok((Screen { width, height, bg: d[11], gct }, pos))
+    Ok((Screen { width, height, bg: d[11], aspect: d[12], gct }, pos))
 }
 
 /// End offset of a run of data sub-blocks starting at `pos` (clamped to the data).
@@ -439,17 +441,18 @@ fn skip_terminated(data: &[u8]) -> bool {
     }
 }
 
-fn put_screen(out: &mut Vec<u8>, width: usize, height: usize, bg: u8, gct: Option<&[u8]>) {
+/// `aspect` is the pixel aspect ratio byte: 0 = not given, else `(aspect + 15) / 64`.
+fn put_screen(out: &mut Vec<u8>, width: usize, height: usize, bg: u8, aspect: u8, gct: Option<&[u8]>) {
     out.extend_from_slice(b"GIF89a");
     out.extend_from_slice(&(width as u16).to_le_bytes());
     out.extend_from_slice(&(height as u16).to_le_bytes());
     match gct {
         Some(t) => {
             let b = table_size_bits(t);
-            out.extend_from_slice(&[0x80 | b << 4 | b, bg, 0]);
+            out.extend_from_slice(&[0x80 | b << 4 | b, bg, aspect]);
             put_color_table(out, t);
         }
-        None => out.extend_from_slice(&[0x70, 0, 0]),
+        None => out.extend_from_slice(&[0x70, 0, aspect]),
     }
 }
 
@@ -457,13 +460,27 @@ fn put_screen(out: &mut Vec<u8>, width: usize, height: usize, bg: u8, gct: Optio
 pub(crate) fn build_packet(screen: &Screen, im: &Image) -> Vec<u8> {
     let mut out =
         Vec::with_capacity(im.data.len() + 64 + screen.gct.map_or(0, |t| t.len()) + im.lct.map_or(0, |t| t.len()));
-    put_screen(&mut out, screen.width, screen.height, screen.bg, screen.gct);
+    put_screen(&mut out, screen.width, screen.height, screen.bg, 0, screen.gct);
     if let Some(g) = &im.gce {
         put_gce(&mut out, g);
     }
     put_image(&mut out, im, im.lct);
     out.push(0x3B);
     out
+}
+
+/// The aspect byte ffmpeg writes for a sample aspect ratio: `64 * sar - 15` when that
+/// fits the byte, 0 (not given) otherwise.
+fn aspect_byte(sar: Rational) -> u8 {
+    if sar.num <= 0 || sar.den <= 0 {
+        return 0;
+    }
+    let v = 64 * sar.num as i128 / sar.den as i128 - 15;
+    if (1..=255).contains(&v) {
+        v as u8
+    } else {
+        0
+    }
 }
 
 pub(crate) fn probe_info(d: &[u8]) -> Option<(usize, usize, PixelFormat)> {
@@ -1035,7 +1052,7 @@ fn encode_picture(p: &Picture) -> Vec<u8> {
     }
     let mut data = Vec::with_capacity(pal.idx.len() / 2 + 16);
     lzw_encode(bits.max(2), &pal.idx, &mut data);
-    let screen = Screen { width: w, height: h, bg: pal.trans.unwrap_or(0), gct: Some(&pal.palette) };
+    let screen = Screen { width: w, height: h, bg: pal.trans.unwrap_or(0), aspect: 0, gct: Some(&pal.palette) };
     let image = Image {
         gce: Some(Gce { disposal, delay: 0, trans: pal.trans }),
         x: pal.x,
@@ -1251,9 +1268,9 @@ pub(crate) fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>>
     let (w, h) = if screen.width > 0 && screen.height > 0 { (screen.width, screen.height) } else { (max_w, max_h) };
     check_dims(w, h)?;
     let mut params = CodecParameters::video(CodecId::Gif, w, h, PixelFormat::Bgra);
-    if let Some(&aspect) = data.get(12).filter(|&&a| a != 0) {
-        params.sar = Rational::new(aspect as i64 + 15, 64).reduced();
-    }
+    // 0 = no aspect ratio given (unknown, as ffmpeg reports it).
+    params.sar =
+        if screen.aspect != 0 { Rational::new(screen.aspect as i64 + 15, 64).reduced() } else { Rational::new(0, 1) };
     let n = frames.len() as i64;
     params.frame_rate = if frames.iter().all(|f| f.delay == frames[0].delay) {
         Rational::new(100, frames[0].delay).reduced()
@@ -1406,8 +1423,7 @@ impl GifMuxer {
             let (w, h) = if screen.width > 0 { (screen.width, screen.height) } else { self.stream_size };
             // The first packet's global table becomes the file's global table.
             self.gct = screen.gct.map(|t| t.to_vec());
-            put_screen(&mut buf, w, h, screen.bg, screen.gct);
-            buf[12] = self.aspect;
+            put_screen(&mut buf, w, h, screen.bg, self.aspect, screen.gct);
             if self.loop_count >= 0 {
                 buf.extend_from_slice(&[0x21, 0xFF, 11]);
                 buf.extend_from_slice(b"NETSCAPE2.0");
@@ -1449,14 +1465,7 @@ impl Muxer for GifMuxer {
             )));
         }
         self.stream_size = (video[0].params.width, video[0].params.height);
-        // aspect byte = sar * 64 - 15, when it fits (as ffmpeg's gif muxer)
-        let sar = video[0].params.sar;
-        if sar.is_valid() && sar.num > 0 && sar.den > 0 {
-            let v = sar.num.saturating_mul(64) / sar.den - 15;
-            if (1..=255).contains(&v) {
-                self.aspect = v as u8;
-            }
-        }
+        self.aspect = aspect_byte(video[0].params.sar);
         Ok(())
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
@@ -1499,6 +1508,15 @@ impl Muxer for GifMuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aspect_byte_like_ffmpeg() {
+        assert_eq!(aspect_byte(Rational::new(1, 1)), 0x31);
+        assert_eq!(aspect_byte(Rational::new(0, 1)), 0);
+        assert_eq!(aspect_byte(Rational::new(4, 3)), 70);
+        assert_eq!(aspect_byte(Rational::new(1, 8)), 0);
+        assert_eq!(aspect_byte(Rational::new(100, 1)), 0);
+    }
     use crate::testutil::*;
 
     #[test]
@@ -1863,7 +1881,7 @@ mod tests {
         let gct: Vec<u8> = vec![10, 20, 30, 200, 40, 50, 60, 220, 90, 250, 250, 0];
         let lct: Vec<u8> = (0..8 * 3).map(|i| (i * 29 + 3) as u8).collect();
         let mut out = Vec::new();
-        put_screen(&mut out, sw, sh, 1, global_table.then_some(&gct[..]));
+        put_screen(&mut out, sw, sh, 1, 0, global_table.then_some(&gct[..]));
         out.extend_from_slice(b"\x21\xFE\x05hello\x00"); // comment extension
         let frame = |out: &mut Vec<u8>,
                      gce: Gce,

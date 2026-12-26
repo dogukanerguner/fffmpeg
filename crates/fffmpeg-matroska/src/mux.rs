@@ -261,7 +261,18 @@ impl MatroskaMuxer {
                     ebml::put_uint(b, id::FLAG_INTERLACED, 2);
                 }
                 let sar = par.sar;
-                if sar.num > 0 && sar.den > 0 && sar.num != sar.den && par.width > 0 && par.height > 0 {
+                // ffmpeg writes no display size when the display width rounds to the coded
+                // width (scale=-2:200 of 640x360 has SAR 800:801 and is stored as square).
+                let rounds_to_square = sar.den > 0
+                    && (par.width as i128 * sar.num as i128 + sar.den as i128 / 2) / sar.den as i128
+                        == par.width as i128;
+                if sar.num > 0
+                    && sar.den > 0
+                    && sar.num != sar.den
+                    && par.width > 0
+                    && par.height > 0
+                    && !rounds_to_square
+                {
                     // Display size in pixels with the exact ratio: scale both dimensions by the
                     // smallest factor that makes the width integral (320x240 @ 4:3 -> 1280x720).
                     let wn = par.width as i128 * sar.num as i128;

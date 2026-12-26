@@ -211,6 +211,10 @@ pub struct Scale {
     out_w: usize,
     out_h: usize,
     out_sar: Rational,
+    /// Output format negotiated with the graph (`None`: the input's).
+    want_fmt: Option<PixelFormat>,
+    /// The planar format the planes are scaled into, when it is not the input's.
+    mid: Option<PixelFormat>,
     /// Scalers for the (format, width, height) they were built for.
     key: Option<(PixelFormat, usize, usize)>,
     scalers: Vec<PlaneScaler>,
@@ -264,10 +268,46 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
         out_w: 0,
         out_h: 0,
         out_sar: Rational::new(1, 1),
+        want_fmt: None,
+        mid: None,
         key: None,
         scalers: Vec::new(),
         pool: Vec::new(),
     }))
+}
+
+/// The planar YUV format of `like`'s family (depth, alpha, full-range `yuvj`) with the
+/// given chroma subsampling.
+fn yuv_sibling(like: PixelFormat, log2_cw: u8, log2_ch: u8) -> Option<PixelFormat> {
+    let d = like.desc();
+    let j = like.name().starts_with("yuvj");
+    PixelFormat::ALL.iter().copied().find(|f| {
+        let e = f.desc();
+        e.kind == PixelKind::PlanarYuv
+            && e.depth == d.depth
+            && e.alpha == d.alpha
+            && e.planes == d.planes
+            && e.log2_cw == log2_cw
+            && e.log2_ch == log2_ch
+            && f.name().starts_with("yuvj") == j
+    })
+}
+
+/// What a planar YUV picture is scaled into on its way to `want`, as ffmpeg's results
+/// show: the output's own planes when it is planar YUV of the same family; chroma at
+/// half the output width and full height for packed RGB (which then shares one chroma
+/// sample between two pixels); full-size chroma for planar RGB.
+fn mid_format(input: PixelFormat, want: PixelFormat) -> Option<PixelFormat> {
+    let (i, w) = (input.desc(), want.desc());
+    if i.kind != PixelKind::PlanarYuv || input == want {
+        return None;
+    }
+    match w.kind {
+        PixelKind::PlanarYuv => (yuv_sibling(input, w.log2_cw, w.log2_ch) == Some(want)).then_some(want),
+        PixelKind::PackedRgb if w.depth == 8 && i.depth == 8 => yuv_sibling(input, 1, 0),
+        PixelKind::PlanarRgb if w.depth == 8 && i.depth == 8 => yuv_sibling(input, 0, 0),
+        _ => None,
+    }
 }
 
 impl Scale {
@@ -298,6 +338,8 @@ impl Scale {
     fn build(&mut self, fmt: PixelFormat, sw: usize, sh: usize) {
         let d = fmt.desc();
         let (dw, dh) = (self.out_w, self.out_h);
+        let out_fmt = self.mid.unwrap_or(fmt);
+        let od = out_fmt.desc();
         self.scalers.clear();
         match d.kind {
             PixelKind::PlanarYuv | PixelKind::PlanarRgb => {
@@ -307,9 +349,9 @@ impl Scale {
                     let pos: Positions = if chroma {
                         (
                             local_pos(self.in_chr.0, d.log2_cw as u32),
-                            local_pos(self.out_chr.0, d.log2_cw as u32),
+                            local_pos(self.out_chr.0, od.log2_cw as u32),
                             local_pos(self.in_chr.1, d.log2_ch as u32),
-                            local_pos(self.out_chr.1, d.log2_ch as u32),
+                            local_pos(self.out_chr.1, od.log2_ch as u32),
                         )
                     } else {
                         crate::resample::CENTERED
@@ -317,8 +359,8 @@ impl Scale {
                     self.scalers.push(PlaneScaler::new(
                         fmt.plane_width(p, sw),
                         fmt.plane_height(p, sh),
-                        fmt.plane_width(p, dw),
-                        fmt.plane_height(p, dh),
+                        out_fmt.plane_width(p, dw),
+                        out_fmt.plane_height(p, dh),
                         1,
                         kernel,
                         pos,
@@ -350,7 +392,7 @@ impl Scale {
         }
         // Every scaler writes all rows of its plane (checked below), so the output
         // needs no initialisation.
-        let mut dst = util::frame_for_overwrite(src.format, self.out_w, self.out_h, &mut self.pool);
+        let mut dst = util::frame_for_overwrite(self.mid.unwrap_or(src.format), self.out_w, self.out_h, &mut self.pool);
         dst.copy_props(src);
         dst.color = src.color;
         let dst_planes = dst.planes.len();
@@ -388,6 +430,10 @@ impl Filter for Scale {
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
         Some(scale_formats())
     }
+    fn negotiate_output_pix_fmt(&mut self, input: PixelFormat, want: PixelFormat) -> bool {
+        self.want_fmt = mid_format(input, want).map(|_| want);
+        self.want_fmt.is_some()
+    }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let inp = inputs.first().ok_or_else(|| Error::arg("scale: missing input"))?;
         if inp.width == 0 || inp.height == 0 {
@@ -408,6 +454,16 @@ impl Filter for Scale {
         };
         self.key = None;
         let mut out = inp.clone();
+        // one pass to the format wanted further down, when the picture is resized at all
+        self.mid = None;
+        if let Some(want) = self.want_fmt {
+            if (w, h) != (inp.width, inp.height) {
+                self.mid = mid_format(inp.pix_fmt, want);
+                if self.mid.is_some() {
+                    out.pix_fmt = want;
+                }
+            }
+        }
         out.width = w;
         out.height = h;
         out.sar = self.out_sar;
@@ -439,6 +495,13 @@ impl Filter for Scale {
                 dst = fffmpeg_core::pixconv::convert_with(&dst, dst.format, target)?;
             }
             dst.color = target;
+        }
+        if let (Some(want), false) = (self.want_fmt, same_size) {
+            if self.mid.is_some() && dst.format != want {
+                let mut conv = fffmpeg_core::pixconv::convert(&dst, want)?;
+                conv.copy_props(&dst);
+                dst = conv;
+            }
         }
         dst.sar = self.out_sar;
         out.push((0, Frame::Video(dst)));
@@ -543,6 +606,50 @@ mod tests {
         assert_eq!(out[0].color.range, ColorRange::Full);
         assert_eq!(out[0].planes[0].data[0], 0);
         assert_eq!(out[0].planes[1].data[0], 128);
+    }
+
+    #[test]
+    fn converts_in_one_pass_when_asked() {
+        // a picture whose chroma has detail at the output's resolution: left half one
+        // colour, right half another, in 4:2:0 at 64x32, scaled to 32x16
+        let mut src = VideoFrame::new(PixelFormat::Yuv420p, 64, 32);
+        src.planes[0].data.fill(128);
+        let stride = src.planes[1].stride;
+        for y in 0..16 {
+            for x in 0..32 {
+                src.planes[1].data[y * stride + x] = if x < 16 { 60 } else { 200 };
+            }
+        }
+        src.planes[2].data.fill(128);
+        let run = |want: Option<PixelFormat>| {
+            let mut f = make(&fffmpeg_core::registry::parse_filter_args("32:16", &["w", "h"])).unwrap();
+            let accepted = want.map(|w| f.negotiate_output_pix_fmt(PixelFormat::Yuv420p, w));
+            let out = f.configure(&[link(64, 32)]).unwrap();
+            let mut o = Vec::new();
+            f.push(0, Frame::Video(src.clone()), &mut o).unwrap();
+            let Some((_, Frame::Video(v))) = o.pop() else { panic!("no frame") };
+            assert_eq!(v.format, out[0].pix_fmt);
+            (accepted, v)
+        };
+        let (_, plain) = run(None);
+        assert_eq!(plain.format, PixelFormat::Yuv420p);
+        let (ok, full) = run(Some(PixelFormat::Yuv444p));
+        assert_eq!(ok, Some(true));
+        assert_eq!(full.format, PixelFormat::Yuv444p);
+        // full-size chroma: 32 samples a row, with the edge between samples 15 and 16
+        let row = full.planes[1].row(8);
+        assert!(row[13] < 70 && row[18] > 190, "{:?}", &row[..32]);
+        let (ok, rgb) = run(Some(PixelFormat::Rgb24));
+        assert_eq!(ok, Some(true));
+        assert_eq!((rgb.format, rgb.width, rgb.height), (PixelFormat::Rgb24, 32, 16));
+        // nothing to negotiate for formats the scaler cannot reach in one pass
+        let (ok, v) = run(Some(PixelFormat::Pal8));
+        assert_eq!(ok, Some(false));
+        assert_eq!(v.format, PixelFormat::Yuv420p);
+        // and no conversion when the size stays
+        let mut f = make(&fffmpeg_core::registry::parse_filter_args("64:32", &["w", "h"])).unwrap();
+        assert!(f.negotiate_output_pix_fmt(PixelFormat::Yuv420p, PixelFormat::Rgb24));
+        assert_eq!(f.configure(&[link(64, 32)]).unwrap()[0].pix_fmt, PixelFormat::Yuv420p);
     }
 
     #[test]

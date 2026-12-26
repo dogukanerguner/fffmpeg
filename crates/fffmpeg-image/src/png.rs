@@ -230,7 +230,7 @@ pub(crate) fn parse(data: &[u8], header_only: bool) -> Result<Parsed<'_>> {
                 if body.len() >= 9 {
                     let x = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as i64;
                     let y = u32::from_be_bytes([body[4], body[5], body[6], body[7]]) as i64;
-                    if x > 0 && y > 0 && x != y {
+                    if x > 0 && y > 0 {
                         out.sar = Rational::new(x, y).reduced();
                     }
                 }

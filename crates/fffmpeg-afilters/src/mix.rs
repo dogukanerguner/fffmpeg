@@ -1,7 +1,13 @@
 //! Mixing and fading: `amix`, `afade`, `acrossfade`, plus the [`Aligner`] that
 //! time-aligns the inputs of every multi-input filter in this crate.
-use crate::util::{audio_frame, audio_inputs, desc, into_f32, planes, pts_in_samples, Ctx, Dsp, Fifo, O};
-use fffmpeg_core::{AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
+use crate::util::{
+    audio_frame, audio_inputs, desc, fma64, from_carrier, into_f32, planes, pts_in_samples, to_carrier, Ctx, Fifo,
+    FifoT, FrameDsp, O,
+};
+use fffmpeg_core::{
+    AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result,
+    SampleFormat,
+};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------------------
@@ -237,10 +243,58 @@ fn make_afade(o: &Options) -> Result<Box<dyn Filter>> {
         unity: o.num_in(&["unity"], 1.0, 0.0, 1.0)?,
         counter: 0,
     };
-    crate::util::simple(f)
+    crate::util::native(f)
 }
 
-impl Dsp for AFade {
+/// Scale a frame by per-sample gains the way ffmpeg's `afade` does in each sample
+/// format: the product is formed in double precision and, for integers, truncated
+/// towards zero.
+pub(crate) fn apply_gains(data: &mut AudioData, gains: &[f64]) {
+    match data {
+        AudioData::S16(ch) => {
+            for c in ch.iter_mut() {
+                for (v, g) in c.iter_mut().zip(gains) {
+                    *v = (*v as f64 * g) as i16;
+                }
+            }
+        }
+        AudioData::S32(ch) => {
+            for c in ch.iter_mut() {
+                for (v, g) in c.iter_mut().zip(gains) {
+                    *v = (*v as f64 * g) as i32;
+                }
+            }
+        }
+        AudioData::F32(ch) => {
+            for c in ch.iter_mut() {
+                for (v, g) in c.iter_mut().zip(gains) {
+                    *v = (*v as f64 * g) as f32;
+                }
+            }
+        }
+        AudioData::F64(ch) => {
+            for c in ch.iter_mut() {
+                for (v, g) in c.iter_mut().zip(gains) {
+                    *v *= g;
+                }
+            }
+        }
+        AudioData::U8(_) => {}
+    }
+}
+
+/// Zero a frame (what a gain of exactly 0 produces, without negative zeros).
+fn silence(data: &mut AudioData) {
+    match data {
+        AudioData::U8(ch) => ch.iter_mut().for_each(|c| c.fill(128)),
+        AudioData::S16(ch) => ch.iter_mut().for_each(|c| c.fill(0)),
+        AudioData::S32(ch) => ch.iter_mut().for_each(|c| c.fill(0)),
+        AudioData::F32(ch) => ch.iter_mut().for_each(|c| c.fill(0.0)),
+        AudioData::F64(ch) => ch.iter_mut().for_each(|c| c.fill(0.0)),
+    }
+}
+
+impl FrameDsp for AFade {
     fn setup(&mut self, rate: u32, _channels: usize) -> Result<()> {
         if let Some(t) = self.start_time {
             if t != 0.0 || self.start_sample == 0 {
@@ -254,8 +308,8 @@ impl Dsp for AFade {
         }
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], ctx: &Ctx) {
-        let n = ch.first().map_or(0, |c| c.len()) as i64;
+    fn run(&mut self, a: &mut AudioFrame, ctx: &Ctx) {
+        let n = a.samples() as i64;
         let cur = match ctx.pts {
             Some(p) => fffmpeg_core::rescale(p, ctx.tb, fffmpeg_core::Rational::new(1, ctx.rate.max(1) as i64)),
             None => self.counter,
@@ -275,29 +329,22 @@ impl Dsp for AFade {
             None
         };
         if let Some(g) = flat {
-            if g != 1.0 {
-                let g = g as f32;
-                for c in ch.iter_mut() {
-                    for v in c.iter_mut() {
-                        *v *= g;
-                    }
-                }
+            if g == 0.0 {
+                silence(&mut a.data);
+            } else if g != 1.0 {
+                apply_gains(&mut a.data, &vec![g; n as usize]);
             }
             return;
         }
         let range = self.nb_samples as f64;
         let (curve, sil, uni, out) = (self.curve, self.silence, self.unity, self.out);
-        let gain = |i: i64| -> f32 {
+        let gain = |i: i64| -> f64 {
             let idx = if out { e - (cur + i) } else { cur + i - s };
-            (sil + (uni - sil) * fade_gain(curve, idx as f64 / range)) as f32
+            sil + (uni - sil) * fade_gain(curve, idx as f64 / range)
         };
         // Compute the gain ramp once, apply to every channel.
-        let gains: Vec<f32> = (0..n).map(gain).collect();
-        for c in ch.iter_mut() {
-            for (v, g) in c.iter_mut().zip(&gains) {
-                *v *= g;
-            }
-        }
+        let gains: Vec<f64> = (0..n).map(gain).collect();
+        apply_gains(&mut a.data, &gains);
     }
 }
 
@@ -315,10 +362,14 @@ struct ACrossFade {
     rate: u32,
     channels: usize,
     /// Pending data of every input that is not the current one yet.
-    fifos: Vec<Fifo>,
+    fifos: Vec<FifoT<f64>>,
     eof: Vec<bool>,
     /// The current stream; its last `ns` samples are held back.
-    hold: Fifo,
+    hold: FifoT<f64>,
+    /// Sample format of the stream (that of the first frame); samples are buffered
+    /// as `f64` in the units of that format.
+    fmt: Option<SampleFormat>,
+    mask: u64,
     cur: usize,
     first_pts: Option<i64>,
     emitted: i64,
@@ -338,7 +389,9 @@ fn make_acrossfade(o: &Options) -> Result<Box<dyn Filter>> {
         channels: 0,
         fifos: Vec::new(),
         eof: Vec::new(),
-        hold: Fifo::new(0),
+        hold: FifoT::new(0),
+        fmt: None,
+        mask: 0,
         cur: 0,
         first_pts: None,
         emitted: 0,
@@ -347,14 +400,17 @@ fn make_acrossfade(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl ACrossFade {
-    fn emit(&mut self, ch: Vec<Vec<f32>>, out: &mut FilterOutput) {
+    fn emit(&mut self, ch: Vec<Vec<f64>>, out: &mut FilterOutput) {
         let n = ch.first().map_or(0, |c| c.len());
         if n == 0 {
             return;
         }
         let pts = self.first_pts.unwrap_or(0) + self.emitted;
         self.emitted += n as i64;
-        out.push((0, audio_frame(ch, self.rate, Some(pts))));
+        let mut a = AudioFrame::new(from_carrier(ch, self.fmt.unwrap_or(SampleFormat::F32)), self.rate);
+        a.pts = Some(pts);
+        a.channel_mask = self.mask;
+        out.push((0, Frame::Audio(a)));
     }
     fn pump(&mut self, out: &mut FilterOutput) {
         loop {
@@ -404,16 +460,20 @@ impl ACrossFade {
                 }
                 let head = self.fifos[nxt].pop(k);
                 let kf = k.max(1) as f64;
-                let g_out: Vec<f32> = (0..k).map(|i| fade_gain(self.c1, (k - 1 - i) as f64 / kf) as f32).collect();
-                let g_in: Vec<f32> = (0..k).map(|i| fade_gain(self.c2, i as f64 / kf) as f32).collect();
-                let mixed: Vec<Vec<f32>> = (0..self.channels)
-                    .map(|c| (0..k).map(|i| tail[c][pre + i] * g_out[i] + head[c][i] * g_in[i]).collect())
+                // ffmpeg mixes in double precision (one fused multiply-add where the
+                // CPU has it) and, for integers, truncates towards zero
+                let g_out: Vec<f64> = (0..k).map(|i| fade_gain(self.c1, (k - 1 - i) as f64 / kf)).collect();
+                let g_in: Vec<f64> = (0..k).map(|i| fade_gain(self.c2, i as f64 / kf)).collect();
+                let mixed: Vec<Vec<f64>> = (0..self.channels)
+                    .map(|c| (0..k).map(|i| fma64(tail[c][pre + i], g_out[i], head[c][i] * g_in[i])).collect())
                     .collect();
                 self.emit(mixed, out);
             } else {
                 let k = tail_n.min(self.ns);
                 let pre = tail_n - k;
-                let faded: Vec<Vec<f32>> = tail
+                let integer = matches!(self.fmt, Some(SampleFormat::S16 | SampleFormat::S32));
+                let q = |v: f64| if integer { v.trunc() } else { v };
+                let faded: Vec<Vec<f64>> = tail
                     .iter()
                     .map(|c| {
                         c.iter()
@@ -422,8 +482,7 @@ impl ACrossFade {
                                 if i < pre {
                                     *v
                                 } else {
-                                    *v * fade_gain(self.c1, (k - 1 - (i - pre)) as f64 / ns.min(k as f64).max(1.0))
-                                        as f32
+                                    q(*v * fade_gain(self.c1, (k - 1 - (i - pre)) as f64 / ns.min(k as f64).max(1.0)))
                                 }
                             })
                             .collect()
@@ -433,11 +492,9 @@ impl ACrossFade {
                 let k2 = self.fifos[nxt].len().min(self.ns);
                 let head = self.fifos[nxt].pop(k2);
                 let k2f = k2.max(1) as f64;
-                let faded: Vec<Vec<f32>> = head
+                let faded: Vec<Vec<f64>> = head
                     .iter()
-                    .map(|c| {
-                        c.iter().enumerate().map(|(i, v)| *v * fade_gain(self.c2, i as f64 / k2f) as f32).collect()
-                    })
+                    .map(|c| c.iter().enumerate().map(|(i, v)| q(*v * fade_gain(self.c2, i as f64 / k2f))).collect())
                     .collect();
                 self.emit(faded, out);
             }
@@ -468,21 +525,30 @@ impl Filter for ACrossFade {
                 self.ns = ((d * self.rate as f64).round() as usize).max(1);
             }
         }
-        self.fifos = (0..self.n_inputs).map(|_| Fifo::new(self.channels)).collect();
+        self.fifos = (0..self.n_inputs).map(|_| FifoT::new(self.channels)).collect();
         self.eof = vec![false; self.n_inputs];
-        self.hold = Fifo::new(self.channels);
+        self.hold = FifoT::new(self.channels);
         Ok(vec![first])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let a = into_f32(frame)?;
+        let mut a = frame.into_audio()?;
         if pad >= self.fifos.len() || a.channels() != self.channels {
             return Err(Error::invalid("acrossfade: unexpected frame"));
+        }
+        // the stream keeps the sample format of its first frame
+        let first = if a.format() == SampleFormat::U8 { SampleFormat::S16 } else { a.format() };
+        let fmt = *self.fmt.get_or_insert(first);
+        if a.format() != fmt {
+            a.data = a.data.convert(fmt);
+        }
+        if pad == 0 {
+            self.mask = a.channel_mask;
         }
         if pad == 0 && self.first_pts.is_none() {
             self.first_pts = Some(pts_in_samples(&a).unwrap_or(0));
         }
         if pad >= self.cur {
-            self.fifos[pad].push(planes(&a));
+            self.fifos[pad].push(&to_carrier(&a.data));
         }
         self.pump(out);
         Ok(())
@@ -504,36 +570,23 @@ impl Filter for ACrossFade {
     fn is_done(&self) -> bool {
         self.done
     }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------------------
 // amix
 // ---------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
-struct Ramp {
-    from: f64,
-    to: f64,
-    start: i64,
-    len: i64,
-}
-
-impl Ramp {
-    #[inline]
-    fn at(&self, pos: i64) -> f64 {
-        if pos >= self.start + self.len || self.len <= 0 {
-            self.to
-        } else {
-            self.from + (self.to - self.from) * ((pos - self.start) as f64 / self.len as f64)
-        }
-    }
-}
-
 /// `amix`: mixes N inputs (same sample rate and channel count).
 ///
-/// The inputs are aligned by the pts of their first frames. When an input ends the
-/// remaining inputs are re-normalised with a linear gain ramp of `dropout_transition`
-/// seconds (sample-accurate and independent of frame sizes).
+/// The inputs are aligned by the pts of their first frames. Every input is scaled by
+/// its weight over a common divisor that starts as the sum of all weights. When an
+/// input ends, the divisor walks down to the sum of the remaining weights over
+/// `dropout_transition` seconds, in ffmpeg's way: once per output frame, by that
+/// frame's share of the transition, so the gain is a staircase that follows the
+/// frames (which in turn follow the frames of the inputs).
 struct AMix {
     n_inputs: usize,
     /// 0 longest, 1 shortest, 2 first
@@ -545,7 +598,12 @@ struct AMix {
     channels: usize,
     al: Option<Aligner>,
     active: Vec<bool>,
-    ramps: Vec<Ramp>,
+    /// Sizes of the input frames not yet taken into the mix, per input.
+    queued: Vec<std::collections::VecDeque<usize>>,
+    /// Samples of the frame each input is currently being read from.
+    ready: Vec<usize>,
+    /// The common divisor (single precision, like ffmpeg's).
+    norm: f32,
     done: bool,
 }
 
@@ -568,22 +626,17 @@ fn make_amix(o: &Options) -> Result<Box<dyn Filter>> {
         channels: 0,
         al: None,
         active: vec![true; n],
-        ramps: Vec::new(),
+        queued: vec![Default::default(); n],
+        ready: vec![0; n],
+        norm: 1.0,
         done: false,
     }))
 }
 
 impl AMix {
-    fn target(&self, i: usize) -> f64 {
-        if !self.normalize {
-            return self.weights[i];
-        }
-        let sum: f64 = (0..self.n_inputs).filter(|&k| self.active[k]).map(|k| self.weights[k].abs()).sum();
-        if sum > 0.0 {
-            self.weights[i] / sum
-        } else {
-            0.0
-        }
+    /// Sum of the weights of the inputs still in the mix.
+    fn weight_sum(&self) -> f64 {
+        (0..self.n_inputs).filter(|&k| self.active[k]).map(|k| self.weights[k].abs()).sum()
     }
     fn pump(&mut self, out: &mut FilterOutput) {
         if self.done {
@@ -593,12 +646,9 @@ impl AMix {
         if al.ready() {
             loop {
                 // Inputs that ran dry for good leave the mix.
-                let pos = al.position();
-                let mut changed = false;
                 for i in 0..self.n_inputs {
                     if self.active[i] && al.finished(i) {
                         self.active[i] = false;
-                        changed = true;
                     }
                 }
                 let ended = match self.duration {
@@ -610,18 +660,30 @@ impl AMix {
                     self.done = true;
                     break;
                 }
-                if changed {
-                    let len = (self.transition * self.rate as f64).round() as i64;
-                    for i in 0..self.n_inputs {
-                        if self.active[i] {
-                            let now = self.ramps[i].at(pos);
-                            self.ramps[i] = Ramp { from: now, to: self.target(i), start: pos, len };
-                        }
+                // ffmpeg mixes what the input with the least data has, and that input
+                // gets one frame at a time: the output frames follow the input frames.
+                for i in 0..self.n_inputs {
+                    if self.active[i] && self.ready[i] == 0 {
+                        self.ready[i] = self.queued[i].pop_front().unwrap_or(0);
                     }
                 }
-                let n = (0..self.n_inputs).filter(|&i| self.active[i]).map(|i| al.avail(i)).min().unwrap_or(0);
+                let n = (0..self.n_inputs)
+                    .filter(|&i| self.active[i])
+                    .map(|i| al.avail(i).min(if self.ready[i] == 0 { usize::MAX } else { self.ready[i] }))
+                    .min()
+                    .unwrap_or(0);
                 if n == 0 {
                     break;
+                }
+                if self.normalize {
+                    let target = self.weight_sum() as f32;
+                    if self.norm > target && self.transition > 0.0 {
+                        let mean = self.weights.iter().map(|w| w.abs()).sum::<f64>() / self.n_inputs as f64;
+                        let step = mean / self.transition * n as f64 / self.rate as f64;
+                        self.norm = ((self.norm as f64 - step) as f32).max(target);
+                    } else {
+                        self.norm = target;
+                    }
                 }
                 let pts = al.pts();
                 let mut mix = vec![vec![0.0f32; n]; self.channels];
@@ -629,16 +691,18 @@ impl AMix {
                     if !self.active[i] {
                         continue;
                     }
+                    self.ready[i] = self.ready[i].saturating_sub(n);
                     let data = al.take(i, n);
-                    let r = self.ramps[i];
-                    let ramp_left = (r.start + r.len - pos).clamp(0, n as i64) as usize;
-                    let steady = r.to as f32;
+                    let gain = if !self.normalize {
+                        self.weights[i] as f32
+                    } else if self.norm > 0.0 {
+                        self.weights[i] as f32 / self.norm
+                    } else {
+                        0.0
+                    };
                     for (m, d) in mix.iter_mut().zip(&data) {
-                        for k in 0..ramp_left {
-                            m[k] += d[k] * r.at(pos + k as i64) as f32;
-                        }
-                        for (mv, dv) in m[ramp_left..].iter_mut().zip(&d[ramp_left..]) {
-                            *mv += dv * steady;
+                        for (mv, dv) in m.iter_mut().zip(d) {
+                            *mv += dv * gain;
                         }
                     }
                 }
@@ -657,6 +721,9 @@ impl Filter for AMix {
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
     }
+    fn wants_source_frames(&self) -> bool {
+        true
+    }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let first = audio_inputs(inputs, self.n_inputs, "amix")?;
         if inputs.iter().any(|i| i.sample_rate != first.sample_rate || i.channels != first.channels) {
@@ -667,8 +734,7 @@ impl Filter for AMix {
         self.rate = first.sample_rate;
         self.channels = first.channels as usize;
         self.al = Some(Aligner::new(&vec![self.channels; self.n_inputs], self.rate));
-        self.ramps =
-            (0..self.n_inputs).map(|i| Ramp { from: self.target(i), to: self.target(i), start: 0, len: 0 }).collect();
+        self.norm = self.weight_sum() as f32;
         Ok(vec![first])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
@@ -677,6 +743,9 @@ impl Filter for AMix {
             return Ok(());
         }
         self.al.as_mut().ok_or_else(|| Error::invalid("filter not configured"))?.push(pad, &a)?;
+        if let Some(q) = self.queued.get_mut(pad) {
+            q.push_back(a.samples());
+        }
         self.pump(out);
         Ok(())
     }

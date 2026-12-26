@@ -833,6 +833,7 @@ impl Graph {
                     continue;
                 }
                 let infos: Vec<LinkInfo> = self.nodes[i].in_info.iter().map(|x| x.clone().unwrap()).collect();
+                self.negotiate_pix_fmt(i, &infos);
                 let name = self.nodes[i].name.clone();
                 let node = &mut self.nodes[i];
                 let outs = in_ctx(&node.log_ctx, || node.filter.configure(&infos))
@@ -857,6 +858,49 @@ impl Graph {
         }
         self.configured = true;
         Ok(())
+    }
+
+    /// ffmpeg lets a scaler do the pixel format conversion that its chain needs anyway:
+    /// when the frames of node `i` (one video input, one output) would be converted
+    /// at a link further down and every filter in between takes the new format too,
+    /// the node is asked to deliver that format itself.
+    fn negotiate_pix_fmt(&mut self, i: usize, infos: &[LinkInfo]) {
+        let node = &self.nodes[i];
+        if infos.len() != 1 || infos[0].media != MediaType::Video || node.out_links.len() != 1 {
+            return;
+        }
+        let have = infos[0].pix_fmt;
+        let mut between: Vec<(usize, usize)> = Vec::new();
+        let mut t = node.out_links[0];
+        let want = loop {
+            let accept: Option<Vec<PixelFormat>> = match t {
+                Target::None => return,
+                Target::Output(o) => self.outputs[o].accept.clone(),
+                Target::Node(n, pad) => self.nodes[n].filter.accepted_pix_fmts(pad),
+            };
+            if let Some(acc) = &accept {
+                let c = choose_pix_fmt(have, acc);
+                if c != have {
+                    break c;
+                }
+            }
+            match t {
+                Target::Node(n, pad) if self.nodes[n].out_links.len() == 1 && self.nodes[n].in_media.len() == 1 => {
+                    if between.len() > 64 {
+                        return;
+                    }
+                    between.push((n, pad));
+                    t = self.nodes[n].out_links[0];
+                }
+                _ => return,
+            }
+        };
+        let passes = between
+            .iter()
+            .all(|&(n, pad)| self.nodes[n].filter.accepted_pix_fmts(pad).is_none_or(|a| a.contains(&want)));
+        if passes {
+            self.nodes[i].filter.negotiate_output_pix_fmt(have, want);
+        }
     }
 
     /// ffmpeg's format negotiation for a filter with several audio inputs: where an
