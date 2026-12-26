@@ -1983,7 +1983,12 @@ impl Muxer for AviMuxer {
                                 extra = Cow::Owned(e);
                             }
                             CodecId::Mp2 => {
-                                block_align = frame;
+                                // the bytes of a frame; a smaller number would make readers
+                                // count more than one
+                                block_align = match p.bit_rate {
+                                    0 => frame,
+                                    b => (144 * b).div_ceil(p.sample_rate.max(1) as u64) as u32,
+                                };
                                 bits = 0;
                                 // MPEG1WAVEFORMAT
                                 let mut e = Vec::new();
