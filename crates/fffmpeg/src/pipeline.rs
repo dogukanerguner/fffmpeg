@@ -115,7 +115,7 @@ const NOT_IMPLEMENTED: &[&str] = &[
 
 /// Bitstream filters ffmpeg applies by itself where they are needed, as the muxers here
 /// do: naming them changes nothing.
-const AUTOMATIC_BSFS: &[&str] = &["aac_adtstoasc", "h264_mp4toannexb", "hevc_mp4toannexb", "null"];
+pub const AUTOMATIC_BSFS: &[&str] = &["aac_adtstoasc", "h264_mp4toannexb", "hevc_mp4toannexb", "null"];
 
 /// Say which of the given options do nothing (see [`NOT_IMPLEMENTED`]).
 fn warn_not_implemented(cl: &CommandLine) {
@@ -146,6 +146,7 @@ fn warn_not_implemented(cl: &CommandLine) {
 
 /// Options consumed by the front end for outputs (everything else goes to the muxer / encoders).
 const OUTPUT_KNOWN: &[&str] = &[
+    "passlogfile",
     "f",
     "ss",
     "t",
@@ -3329,7 +3330,11 @@ fn run_plan(
             // `-timestamp now` or a date: the recording time of the file
             metadata.set("creation_time", if t == "now" { utc_now() } else { t.to_string() });
         }
-        if !o.fo.flag("bitexact") {
+        // `-bitexact` and `-fflags +bitexact` keep the muxer from naming itself
+        let fflags_bitexact =
+            o.fo.get("fflags")
+                .is_some_and(|v| v.split(['+', ',']).any(|f| f.trim() == "bitexact") && !v.contains("-bitexact"));
+        if !o.fo.flag("bitexact") && !fflags_bitexact {
             metadata.set("encoder", crate::ident());
         }
         let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
@@ -3564,6 +3569,11 @@ fn run_plan(
                         }
                     }
                     let mut options = o.fo.private_options(OUTPUT_KNOWN, Some(st.ident));
+                    if st.media == MediaType::Video && options.get("pass").is_some() && options.get("stats").is_none() {
+                        // ffmpeg's name for the statistics of a two-pass encode
+                        let prefix = o.fo.get_for("passlogfile", st.ident).unwrap_or("ffmpeg2pass");
+                        options.set("stats", format!("{prefix}-{si}.log"));
+                    }
                     if let Some(q) = o.fo.get_for_default("q", st.ident, MediaType::Video) {
                         options.set("q", q);
                     }
