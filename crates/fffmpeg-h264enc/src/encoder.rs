@@ -12,6 +12,7 @@ use crate::ratecontrol::RateCtl;
 use crate::slice;
 use crate::state::*;
 use crate::transform::quant_tables;
+use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::h26x::AvcConfig;
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, Decoder, Encoder, EncoderConfig, Error, Frame, Packet, PixelFormat, Rational,
@@ -34,6 +35,8 @@ struct InFrame {
     display: i64,
     pts: i64,
     duration: i64,
+    /// The caller wants a key picture here.
+    force_key: bool,
 }
 
 /// Compares the encoder's reconstruction with what the native decoder makes of the packets.
@@ -146,6 +149,8 @@ pub struct H264Encoder {
     verifier: Option<Verifier>,
     threads: Option<Arc<par::Pool>>,
     rc: RateCtl,
+    /// `-force_key_frames`.
+    forced: ForcedKeys,
     /// The look-ahead estimates costs (needed by some of the enabled tools).
     use_est: bool,
     /// Low resolution version of the picture that arrived last.
@@ -244,6 +249,7 @@ impl H264Encoder {
         Ok(H264Encoder {
             threads,
             rc,
+            forced: ForcedKeys::parse(&cfg.options, "libfffh264")?,
             use_est,
             last: Default::default(),
             look_stage,
@@ -317,7 +323,7 @@ impl H264Encoder {
     }
 
     fn key_due(&self, k: usize) -> bool {
-        self.queue[k].display - self.last_idr_display >= self.p.keyint as i64
+        self.queue[k].force_key || self.queue[k].display - self.last_idr_display >= self.p.keyint as i64
     }
 
     /// Is picture `k` of the queue the first of a new scene?
@@ -424,11 +430,12 @@ impl H264Encoder {
 
     /// Queue a picture with its look-ahead data and encode what is ready.
     fn enqueue(&mut self, pic: Picture, pts: i64, duration: i64) -> Result<()> {
+        let force_key = self.forced.wants_key(pts, self.p.time_base);
         let display = self.next_display;
         self.next_display += 1;
         let want_aq = self.p.aq_strength > 0.0 && !matches!(self.p.rc, RateControl::Cqp(_));
         let t0 = std::time::Instant::now();
-        let mut frame = InFrame { pic, low: None, adj: None, ests: Vec::new(), display, pts, duration };
+        let mut frame = InFrame { pic, low: None, adj: None, ests: Vec::new(), display, pts, duration, force_key };
         if self.use_est || want_aq {
             let mut k = 0;
             while k < self.retired.len() {
@@ -469,6 +476,7 @@ impl H264Encoder {
                         display,
                         pts,
                         duration,
+                        force_key,
                     },
                 );
                 stage.submit(move || {
@@ -1395,6 +1403,58 @@ mod tests {
         let small = Params::from_config(&config(320, 240, &[])).unwrap();
         let big = Params::from_config(&config(1920, 1080, &[])).unwrap();
         assert!(small.level_idc < big.level_idc && big.level_idc >= 40, "{} {}", small.level_idc, big.level_idc);
+    }
+
+    #[test]
+    fn x264_parameter_strings_and_limits() {
+        let p = |opts: &[(&str, &str)]| Params::from_config(&config(1920, 1080, opts));
+        let q = p(&[
+            ("crf", "20"),
+            (
+                "x264-params",
+                "keyint=48:min-keyint=12:bframes=2:ref=4:no-mbtree=1:cabac=0:vbv-maxrate=5000:vbv-bufsize=8000:qp=30",
+            ),
+        ])
+        .unwrap();
+        assert_eq!((q.keyint, q.min_keyint, q.bframes, q.refs, q.mbtree, q.cabac), (48, 12, 2, 4, false, false));
+        assert_eq!((q.vbv_maxrate, q.vbv_bufsize), (5_000_000, 8_000_000));
+        assert_eq!(q.rc, RateControl::Cqp(30), "the parameter string wins over -crf");
+        assert_eq!(p(&[("x264-params", "bitrate=1500")]).unwrap().rc, RateControl::Abr(1_500_000));
+        assert!(p(&[("x264-params", "no-deblock")]).is_ok_and(|p| !p.deblock));
+        let e = p(&[("x264-params", "nonsense=3")]).err().unwrap().to_string();
+        assert!(e.contains("nonsense"), "{e}");
+        // The rate limit needs both halves; an average above the maximum comes down to it.
+        assert_eq!(p(&[("maxrate", "2M")]).unwrap().vbv_maxrate, 0);
+        assert_eq!(
+            p(&[("b", "4000000"), ("maxrate", "2M"), ("bufsize", "2M")]).unwrap().rc,
+            RateControl::Abr(2_000_000)
+        );
+        // An explicit level limits the preset's references, not the caller's.
+        assert_eq!(p(&[("preset", "veryslow"), ("level", "4.0")]).unwrap().refs, 4);
+        assert_eq!(p(&[("preset", "veryslow"), ("level", "4.0"), ("refs", "6")]).unwrap().refs, 6);
+        for (k, v) in
+            [("level", "9"), ("crf", "fast"), ("qp", "77"), ("tune", "speed"), ("coder", "huffman"), ("g", "x")]
+        {
+            assert!(p(&[(k, v)]).is_err(), "{k}={v} must be an error");
+        }
+    }
+
+    #[test]
+    fn forced_key_pictures() {
+        for spec in ["0.2,0.36", "expr:gte(n,n_forced*5)"] {
+            let want: &[i64] = if spec.starts_with('e') { &[0, 5, 10, 15] } else { &[0, 5, 9] };
+            for threads in ["1", "4"] {
+                let meta = encode(
+                    64,
+                    48,
+                    20,
+                    &[("preset", "veryfast"), ("force_key_frames", spec), ("threads", threads), ("verify", "1")],
+                )
+                .1;
+                let keys: Vec<i64> = meta.iter().filter(|m| m.2).map(|m| m.0).collect();
+                assert_eq!(keys, want, "{spec}, {threads} threads");
+            }
+        }
     }
 
     #[test]

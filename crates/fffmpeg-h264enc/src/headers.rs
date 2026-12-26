@@ -125,7 +125,7 @@ pub fn sps(p: &Params) -> Vec<u8> {
     w.put(1, 1);
     w.put(32, num as u32);
     w.put(32, den as u32);
-    w.put(1, 1); // fixed_frame_rate_flag
+    w.put(1, 0); // fixed_frame_rate_flag: the timestamps are the caller's
     w.put(1, 0); // nal_hrd_parameters_present_flag
     w.put(1, 0); // vcl_hrd_parameters_present_flag
     w.put(1, 0); // pic_struct_present_flag

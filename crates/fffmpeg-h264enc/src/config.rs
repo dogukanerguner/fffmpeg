@@ -176,6 +176,172 @@ fn bitrate(o: &Options, names: &[&str]) -> Result<Option<u64>> {
     }
 }
 
+/// Say something once per process (an encoder is opened several times by some callers).
+fn warn_once(line: String) {
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 64 && !seen.contains(&line) {
+        eprintln!("{line}");
+        seen.push(line);
+    }
+}
+
+/// ffmpeg names of libx264 options for tools this encoder does not have.
+const NO_EFFECT: [&str; 15] = [
+    "intra-refresh",
+    "nal-hrd",
+    "weightp",
+    "wpredp",
+    "slices",
+    "slice-max-size",
+    "psy-rd",
+    "cplxblur",
+    "b-bias",
+    "noise_reduction",
+    "crf_max",
+    "bluray-compat",
+    "avcintra-class",
+    "ssim",
+    "qblur",
+];
+
+/// Parameter names of `x264-params` / `x264opts` that name one of our options, and
+/// their ffmpeg spelling.
+const X264_NAMES: [(&str, &str); 50] = [
+    ("keyint", "g"),
+    ("min-keyint", "keyint_min"),
+    ("scenecut", "sc_threshold"),
+    ("bframes", "bf"),
+    ("b-adapt", "b_strategy"),
+    ("b-pyramid", "b-pyramid"),
+    ("ref", "refs"),
+    ("frameref", "refs"),
+    ("deblock", "deblock"),
+    ("filter", "deblock"),
+    ("qp", "qp"),
+    ("crf", "crf"),
+    ("bitrate", "bitrate"),
+    ("vbv-maxrate", "maxrate"),
+    ("vbv-bufsize", "bufsize"),
+    ("rc-lookahead", "rc-lookahead"),
+    ("ipratio", "ipratio"),
+    ("ip-factor", "ipratio"),
+    ("pbratio", "pbratio"),
+    ("pb-factor", "pbratio"),
+    ("qcomp", "qcomp"),
+    ("qpmin", "qmin"),
+    ("qp-min", "qmin"),
+    ("qpmax", "qmax"),
+    ("qp-max", "qmax"),
+    ("aq-mode", "aq-mode"),
+    ("aq-strength", "aq-strength"),
+    ("partitions", "partitions"),
+    ("analyse", "partitions"),
+    ("me", "motion-est"),
+    ("merange", "me_range"),
+    ("me-range", "me_range"),
+    ("subme", "subq"),
+    ("subq", "subq"),
+    ("trellis", "trellis"),
+    ("8x8dct", "8x8dct"),
+    ("mbtree", "mbtree"),
+    ("psy", "psy"),
+    ("fast-pskip", "fast-pskip"),
+    ("chroma-qp-offset", "chromaoffset"),
+    ("aud", "aud"),
+    ("threads", "threads"),
+    ("level", "level"),
+    ("profile", "profile"),
+    ("preset", "preset"),
+    ("tune", "tune"),
+    ("colorprim", "color_primaries"),
+    ("transfer", "color_trc"),
+    ("colormatrix", "colorspace"),
+    ("force-cfr", ""),
+];
+
+/// Parameters x264 knows and this encoder has no counterpart for.
+const X264_NO_EFFECT: [&str; 34] = [
+    "annexb",
+    "b-bias",
+    "bluray-compat",
+    "chroma-me",
+    "chromaloc",
+    "constrained-intra",
+    "cplxblur",
+    "crf-max",
+    "cqm",
+    "deadzone-inter",
+    "deadzone-intra",
+    "dct-decimate",
+    "direct",
+    "fps",
+    "fullrange",
+    "intra-refresh",
+    "log",
+    "lookahead-threads",
+    "mixed-refs",
+    "mvrange",
+    "nal-hrd",
+    "nr",
+    "open-gop",
+    "overscan",
+    "psy-rd",
+    "qblur",
+    "qpstep",
+    "ratetol",
+    "sliced-threads",
+    "slices",
+    "stitchable",
+    "sync-lookahead",
+    "videoformat",
+    "weightp",
+];
+
+/// Merge `x264opts` and `x264-params` (`key=value:key=value`) over the other options:
+/// as in ffmpeg, what these strings say wins. A name x264 does not have is an error.
+fn merge_x264_strings(from: &Options, to: &mut Options) -> Result<()> {
+    for list in ["x264opts", "x264-params", "x264_params"].iter().filter_map(|k| from.get(k)) {
+        for item in list.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            // A bare name is a switch.
+            let (key, value) = item.split_once('=').map_or((item, "1"), |(k, v)| (k.trim(), v.trim()));
+            let key = key.replace('_', "-");
+            let (key, value) = match key.strip_prefix("no-") {
+                Some("deblock") => ("no-deblock", if value == "0" { "0" } else { "1" }),
+                Some(k) => (k, if value == "0" { "1" } else { "0" }),
+                None => (key.as_str(), value),
+            };
+            match key {
+                "no-deblock" => to.set("no-deblock", value),
+                "nf" => to.set("no-deblock", value),
+                "cabac" => to.set("coder", if matches!(value, "0" | "false" | "no") { "cavlc" } else { "cabac" }),
+                "keyint" if value == "infinite" => to.set("g", "1000000000"),
+                "min-keyint" | "scenecut" | "level" if value == "auto" => {}
+                _ => {
+                    if let Some((_, name)) = X264_NAMES.iter().find(|(k, _)| *k == key) {
+                        // These are in kbit/s there.
+                        let kilo = matches!(key, "bitrate" | "vbv-maxrate" | "vbv-bufsize");
+                        if !name.is_empty() {
+                            to.set(*name, if kilo { format!("{value}k") } else { value.to_string() });
+                        }
+                        // The last rate control mode that is named counts.
+                        for other in ["qp", "crf", "bitrate"] {
+                            if matches!(key, "qp" | "crf" | "bitrate") && other != key {
+                                to.remove(other);
+                            }
+                        }
+                    } else if X264_NO_EFFECT.contains(&key) {
+                        warn_once(format!("[libfffh264] x264 parameter '{key}' has no effect with this encoder."));
+                    } else {
+                        return Err(Error::arg(format!("libfffh264: unknown x264 parameter '{key}'")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub const PRESETS: [&str; 10] =
     ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"];
 
@@ -202,19 +368,13 @@ impl Params {
                 )))
             }
         }
-        // Merge `x264-params` / `x264opts` (key=value:key=value) under the explicit options.
-        let mut merged = Options::new();
-        for key in ["x264opts", "x264-params", "x264_params"] {
-            if let Some(v) = cfg.options.get(key) {
-                for kv in v.split(':') {
-                    let (k, val) = kv.split_once('=').unwrap_or((kv, "1"));
-                    if !k.trim().is_empty() {
-                        merged.set(k.trim(), val.trim());
-                    }
-                }
+        let mut merged = cfg.options.clone();
+        merge_x264_strings(&cfg.options, &mut merged)?;
+        for name in NO_EFFECT {
+            if merged.get(name).is_some_and(|v| !matches!(v.trim(), "" | "0" | "-1" | "none" | "auto")) {
+                warn_once(format!("[libfffh264] Option '{name}' has no effect with this encoder."));
             }
         }
-        merged.extend(&cfg.options);
         let o = &merged;
 
         let fps = {
@@ -512,6 +672,8 @@ impl Params {
                 return Err(Error::arg(format!("libfffh264: crf must be within 0..51 (got {c})")));
             }
             RateControl::Crf(c)
+        } else if let Some(b) = bitrate(o, &["bitrate"])?.filter(|&b| b > 0) {
+            RateControl::Abr(b)
         } else if cfg.params.bit_rate > 0 {
             RateControl::Abr(cfg.params.bit_rate)
         } else {
@@ -519,6 +681,22 @@ impl Params {
         };
         p.vbv_maxrate = bitrate(o, &["maxrate", "vbv-maxrate"])?.unwrap_or(0);
         p.vbv_bufsize = bitrate(o, &["bufsize", "vbv-bufsize"])?.unwrap_or(0);
+        if (p.vbv_maxrate > 0) != (p.vbv_bufsize > 0) {
+            let (given, missing) = if p.vbv_maxrate > 0 { ("maxrate", "bufsize") } else { ("bufsize", "maxrate") };
+            warn_once(format!("[libfffh264] -{given} without -{missing} is ignored: the rate limit needs both."));
+            (p.vbv_maxrate, p.vbv_bufsize) = (0, 0);
+        }
+        if p.vbv_maxrate > 0 {
+            // A buffer that does not hold one picture's share cannot be honoured.
+            p.vbv_bufsize = p.vbv_bufsize.max((p.vbv_maxrate as f64 / fps.as_f64().max(1.0)).ceil() as u64);
+            match &mut p.rc {
+                RateControl::Abr(b) => *b = (*b).min(p.vbv_maxrate),
+                RateControl::Cqp(_) => {
+                    warn_once(String::from("[libfffh264] -maxrate / -bufsize are ignored with a constant -qp."));
+                }
+                RateControl::Crf(_) => {}
+            }
+        }
         if o.contains("pass") || o.contains("stats") {
             return Err(Error::unsupported("libfffh264: two-pass encoding is not supported"));
         }
@@ -582,22 +760,41 @@ impl Params {
             .clamp(1, 64);
 
         // ---- level
-        let fs = (p.mb_w * p.mb_h) as u32;
-        let mbps = (fs as f64 * fps.as_f64()).ceil() as u32;
-        let dpb = fs * crate::headers::dpb_frames(&p);
-        let auto = LEVELS.iter().find(|l| mbps <= l.1 && fs <= l.2 && dpb <= l.3).map_or(62, |l| l.0);
-        p.level_idc = match opt(o, &["level"]) {
-            None | Some("auto") | Some("0") => auto,
+        let explicit_level = match opt(o, &["level"]) {
+            None | Some("auto") | Some("0") | Some("-99") => None,
             Some(v) => {
                 let idc = match v.parse::<f32>() {
                     Ok(f) if f < 7.0 => (f * 10.0).round() as u8,
                     Ok(f) => f as u8,
                     Err(_) => return Err(Error::arg(format!("libfffh264: unknown level '{v}'"))),
                 };
-                if !LEVELS.iter().any(|l| l.0 == idc) {
-                    return Err(Error::arg(format!("libfffh264: unknown level '{v}'")));
+                let l = LEVELS.iter().find(|l| l.0 == idc);
+                Some(l.ok_or_else(|| Error::arg(format!("libfffh264: unknown level '{v}'")))?)
+            }
+        };
+        if let Some(l) = explicit_level {
+            // The preset's reference pictures give way to what the level's buffer holds.
+            if opt(o, &["refs", "ref"]).is_none() {
+                p.refs = p.refs.min((l.3 as usize / (p.mb_w * p.mb_h)).max(1));
+            }
+        }
+        let fs = (p.mb_w * p.mb_h) as u32;
+        let mbps = (fs as f64 * fps.as_f64()).ceil() as u32;
+        let dpb = fs * crate::headers::dpb_frames(&p);
+        let auto = LEVELS.iter().find(|l| mbps <= l.1 && fs <= l.2 && dpb <= l.3).map_or(62, |l| l.0);
+        p.level_idc = match explicit_level {
+            None => auto,
+            Some(l) => {
+                if mbps > l.1 || fs > l.2 || dpb > l.3 {
+                    warn_once(format!(
+                        "[libfffh264] {width}x{height} at {:.2} pictures/s with {} reference pictures needs level {:.1}, not {:.1}.",
+                        fps.as_f64(),
+                        crate::headers::dpb_frames(&p),
+                        auto as f32 / 10.0,
+                        l.0 as f32 / 10.0
+                    ));
                 }
-                idc
+                l.0
             }
         };
         Ok(p)

@@ -146,4 +146,5 @@ def main():
     os.rmdir(TMP)
 
 
-main()
+if __name__ == '__main__':
+    main()
