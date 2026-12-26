@@ -20,8 +20,14 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
-/// Samples per channel in every frame but the last.
-pub const BLOCK_SIZE: usize = 4096;
+/// Samples per channel in every frame but the last: the longest of the sizes with a code of
+/// their own that lasts at most 105 ms (27 ms at the fast levels, whose predictors are too
+/// short to gain from more), as ffmpeg's encoder has it.
+pub fn block_size(sample_rate: u32, level: u32) -> usize {
+    const SIZES: [usize; 13] = [192, 256, 512, 576, 1024, 1152, 2048, 2304, 4096, 4608, 8192, 16384, 32768];
+    let most = sample_rate as u64 * if level < 3 { 27 } else { 105 } / 1000;
+    SIZES.iter().rev().copied().find(|s| *s as u64 <= most).unwrap_or(SIZES[0])
+}
 const MAX_LPC_ORDER: usize = 32;
 const MAX_PART_ORDER: u32 = 8;
 
@@ -81,6 +87,8 @@ fn level_config(level: u32, sample_rate: u32) -> Level {
 
 /// Everything a worker needs to encode one frame.
 struct FrameConfig {
+    /// Samples per channel of a full frame.
+    block: usize,
     level: Level,
     channels: usize,
     bps: u32,
@@ -666,16 +674,16 @@ fn choose_coding(x: &[i32], bps: u32, head: u64, cfg: &FrameConfig, sc: &mut Scr
 
     // ---- LPC ----
     let own_windows;
-    let windows: &[Vec<f64>] = if n == BLOCK_SIZE {
+    let windows: &[Vec<f64>] = if n == cfg.block {
         &cfg.windows
     } else {
         own_windows = make_windows(n, level.windows);
         &own_windows
     };
     let precisions: &[u32] = match (bps <= 16, level.precision_search) {
-        (true, false) => &[12],
-        (true, true) => &[12, 14],
-        (false, false) => &[14],
+        (true, false) => &[15],
+        (true, true) => &[12, 15],
+        (false, false) => &[15],
         (false, true) => &[14, 15],
     };
     let lags = lpc_max + 1;
@@ -712,6 +720,12 @@ fn choose_coding(x: &[i32], bps: u32, head: u64, cfg: &FrameConfig, sc: &mut Scr
         let tries = if level.order_tries == 0 { usable } else { level.order_tries.min(usable) };
         if tries < usable {
             est.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // The estimate ignores what rounding the coefficients costs, which grows with the
+            // order for tonal signals: a shorter predictor is among those tried.
+            let short = (usable * 2 / 3).max(1);
+            if let Some(at) = est.iter().position(|e| e.1 == short).filter(|at| tries > 1 && *at >= tries) {
+                est.swap(tries - 1, at);
+            }
         }
         for &(_, m) in est[..tries].iter() {
             for &precision in precisions {
@@ -971,10 +985,15 @@ impl FlacEncoder {
             _ if (17..=32).contains(&p.bits_per_sample) => p.bits_per_sample,
             _ => 24,
         };
+        let block = match cfg.options.get_parsed::<usize>("frame_size")? {
+            Some(n) if (16..=65535).contains(&n) => n,
+            Some(n) => return Err(Error::arg(format!("flac: invalid block size: {n}"))),
+            None => block_size(p.sample_rate, level as u32),
+        };
         let level = level_config(level as u32, p.sample_rate);
         let info = StreamInfo {
-            min_block_size: BLOCK_SIZE as u16,
-            max_block_size: BLOCK_SIZE as u16,
+            min_block_size: block as u16,
+            max_block_size: block as u16,
             min_frame_size: 0,
             max_frame_size: 0,
             sample_rate: p.sample_rate,
@@ -985,7 +1004,7 @@ impl FlacEncoder {
         };
         let mut params = CodecParameters::audio(CodecId::Flac, p.sample_rate, p.channels, fmt);
         params.bits_per_sample = bps;
-        params.frame_size = BLOCK_SIZE as u32;
+        params.frame_size = block as u32;
         params.extradata = info.to_bytes().to_vec();
         let time_base = if cfg.time_base.num > 0 && cfg.time_base.den > 0 {
             cfg.time_base
@@ -1002,7 +1021,8 @@ impl FlacEncoder {
         Ok(FlacEncoder {
             params,
             cfg: FrameConfig {
-                windows: make_windows(BLOCK_SIZE, level.windows),
+                windows: make_windows(block, level.windows),
+                block,
                 level,
                 channels: p.channels as usize,
                 bps,
@@ -1032,16 +1052,17 @@ impl FlacEncoder {
 
     fn encode_buffered(&mut self, flush: bool) {
         let avail = self.buf[0].len();
-        let blocks = if flush { avail.div_ceil(BLOCK_SIZE) } else { avail / BLOCK_SIZE };
+        let block = self.cfg.block;
+        let blocks = if flush { avail.div_ceil(block) } else { avail / block };
         if blocks == 0 || (!flush && blocks < self.batch) {
             return;
         }
-        let total = (blocks * BLOCK_SIZE).min(avail);
+        let total = (blocks * block).min(avail);
         let cfg = &self.cfg;
         let buf = &self.buf;
         let first = self.frame_number;
         let encode_one = |i: usize, sc: &mut Scratch| {
-            let (a, b) = (i * BLOCK_SIZE, ((i + 1) * BLOCK_SIZE).min(total));
+            let (a, b) = (i * block, ((i + 1) * block).min(total));
             let mut chans: [&[i32]; 8] = [&[]; 8];
             for (dst, src) in chans.iter_mut().zip(buf) {
                 *dst = &src[a..b];
@@ -1094,7 +1115,7 @@ impl FlacEncoder {
         let sr = Rational::new(1, self.cfg.sample_rate as i64);
         let start = self.start_pts.unwrap_or(0);
         for (i, data) in frames.into_iter().enumerate() {
-            let n = (((i + 1) * BLOCK_SIZE).min(total) - i * BLOCK_SIZE) as u64;
+            let n = (((i + 1) * block).min(total) - i * block) as u64;
             let size = data.len() as u32;
             self.info.min_frame_size =
                 if self.info.min_frame_size == 0 { size } else { self.info.min_frame_size.min(size) };

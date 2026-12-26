@@ -22,6 +22,7 @@ pub mod rational;
 pub mod registry;
 pub mod sample;
 pub mod sws;
+pub mod timefmt;
 pub mod traits;
 
 pub use codec_id::{CodecId, MediaType};

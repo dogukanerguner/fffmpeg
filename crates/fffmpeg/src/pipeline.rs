@@ -100,7 +100,6 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "force_fps",
     "copy_unknown",
     "benchmark_all",
-    "report",
     "max_error_rate",
     "debug_ts",
     "print_graphs",
@@ -1554,6 +1553,10 @@ struct CopyRoute {
     count: u64,
     sub: Option<(CodecId, CodecId)>,
     sub_counter: u64,
+    /// Priming samples the first packet is to be marked with.
+    skip: u32,
+    /// Its container leaves out a packet that is priming as a whole (edit list).
+    skip_hides: bool,
 }
 
 enum Route {
@@ -1623,6 +1626,10 @@ impl CopyRoute {
             }
             p.data = convert_subtitle(from, to, &p.data, self.sub_counter)?;
             self.sub_counter += 1;
+        }
+        p.skip_samples = std::mem::take(&mut self.skip);
+        if p.skip_samples > 0 && self.skip_hides {
+            p.discard = p.pts.is_some_and(|t| t + p.duration <= 0);
         }
         p.stream_index = self.out_index;
         self.count += 1;
@@ -2752,7 +2759,14 @@ fn create_encoder(
         }
         _ => make(&cfg).map_err(open_err)?,
     };
-    let stream = job.output_stream(enc.params(), tb);
+    let mut stream = job.output_stream(enc.params(), tb);
+    if let Frame::Audio(a) = frame {
+        // the speakers, when the filters say which (`channelsplit`)
+        let p = &mut stream.params;
+        if p.channel_mask == 0 && a.channel_mask.count_ones() == p.channels as u32 {
+            p.channel_mask = a.channel_mask;
+        }
+    }
     st.time_base = tb;
     st.enc = Some(enc);
     let _ = tx.send(MuxMsg::Ready(job.out_index, Box::new(stream)));
@@ -3370,8 +3384,10 @@ impl MuxState {
             return Ok(());
         }
         let mut list = Vec::new();
+        let mut origin = Vec::new();
         for i in 0..n {
             if let Some(s) = &self.streams[i] {
+                origin.push(i);
                 let mut s = s.clone();
                 self.final_idx[i] = Some(list.len());
                 self.kinds.push(match s.media_type() {
@@ -3420,9 +3436,15 @@ impl MuxState {
             // what ffmpeg prints once the output is set up
             let mut text = format!("Output #{}, {}, to '{}':\n", self.job.index, self.job.format_name, self.job.url);
             for st in &list {
-                text.push_str(&crate::probe::describe_stream(self.job.index, st));
+                text.push_str(&crate::probe::describe_output_stream(
+                    self.job.index,
+                    self.job.format_name,
+                    st,
+                    self.job.copied.get(origin[st.index]).copied().unwrap_or(false),
+                    self.clocks[st.index],
+                ));
             }
-            eprint!("{text}");
+            crate::log::raw(crate::log::INFO, &text);
         }
         Ok(())
     }
@@ -3874,7 +3896,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
             }
         }
         if crate::log::enabled(crate::log::INFO) {
-            eprint!("{}", crate::probe::dump_input(i, &inp.url, inp.format, inp.demuxer.as_ref()));
+            crate::log::raw(crate::log::INFO, &crate::probe::dump_input(i, &inp.url, inp.format, inp.demuxer.as_ref()));
         }
         dump_attachments(&inp, i, cl).map_err(|f| {
             shared.give_up(f);
@@ -4368,6 +4390,12 @@ fn run_plan(
                         count: 0,
                         sub: st.sub_from.map(|f| (f, st.codec_id)),
                         sub_counter: 0,
+                        skip: if o.format.name == "framecrc" && !inputs[file].seeking {
+                            src.params.initial_padding
+                        } else {
+                            0
+                        },
+                        skip_hides: matches!(inputs[file].format.name, "mp4" | "mov"),
                     })));
                 }
                 Source::File(n) => {
@@ -4523,7 +4551,7 @@ fn run_plan(
     }
 
     if crate::log::enabled(crate::log::INFO) {
-        eprint!("{}", describe_plan(&inputs, &outputs, &graph_jobs));
+        crate::log::raw(crate::log::INFO, &describe_plan(&inputs, &outputs, &graph_jobs));
     }
 
     // ---- start muxers, graphs, decoders, demuxers ----
@@ -4710,8 +4738,9 @@ fn run_plan(
     // The last line is always logged at "info".
     let info = crate::log::enabled(crate::log::INFO);
     let stats_opt = cl.global("stats");
-    let periodic = stats_opt.map_or(info, |v| v != "0");
-    let last_line = info || stats_opt.is_some_and(|v| v != "0");
+    let shown = crate::log::level() >= crate::log::INFO;
+    let periodic = stats_opt.map_or(shown, |v| v != "0");
+    let last_line = shown || stats_opt.is_some_and(|v| v != "0");
     let period = cl
         .global("stats_period")
         .and_then(|v| v.parse::<f64>().ok())
@@ -4766,11 +4795,17 @@ fn run_plan(
     let r = Report::take(&shared, elapsed, if no_file { Some(None) } else { file_size.map(Some) });
     if info && !failed {
         if let Some((_, format)) = &first_output {
-            eprintln!("{} {}", crate::fail::ctx(&format!("out#0/{format}")), r.summary(*format == "null"));
+            crate::log::raw(
+                crate::log::INFO,
+                &format!("{} {}\n", crate::fail::ctx(&format!("out#0/{format}")), r.summary(*format == "null")),
+            );
         }
     }
     if last_line && !failed {
         eprintln!("{}    ", r.line(true));
+    }
+    if !shown && info && !failed {
+        crate::log::raw(crate::log::INFO, &format!("{}\n", r.line(true)));
     }
     if let Some(p) = &mut progress_out {
         let _ = p.write(r.block(true).as_bytes());

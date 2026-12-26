@@ -519,16 +519,19 @@ fn main() -> ExitCode {
             }
         }
     }
+    if let Err(e) = log::start_report(cl.global_flag("report"), &program_name(), &args) {
+        log::emit(log::ERROR, &e);
+    }
     if let Some(text) = list(&cl) {
         // like ffmpeg: the banner on standard error, the answer on standard output
         if !cl.global_flag("hide_banner") && !cl.global_flag("version") && log::enabled(log::INFO) {
-            eprint!("{}", banner());
+            log::raw(log::INFO, &banner());
         }
         print!("{text}");
         return ExitCode::SUCCESS;
     }
     if !cl.global_flag("hide_banner") && log::enabled(log::INFO) {
-        eprint!("{}", banner());
+        log::raw(log::INFO, &banner());
     }
     if cl.inputs.is_empty() && cl.outputs.is_empty() && cl.globals("filter_complex").is_empty() {
         // ffmpeg's answer to being started without anything to do

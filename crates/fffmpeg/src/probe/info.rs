@@ -100,6 +100,8 @@ pub struct StreamInfo {
     pub frame_samples: i64,
     /// A stream ffmpeg lists and our demuxer does not deliver.
     pub hidden: bool,
+    /// A stream of an output: the quantizer range is part of its line.
+    pub output: bool,
 }
 
 impl StreamInfo {
@@ -958,6 +960,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
             0
         },
         hidden: false,
+        output: false,
     };
     match p.media_type {
         MediaType::Video => {
@@ -1018,6 +1021,55 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
         }
         _ => {}
     }
+    info
+}
+
+/// What the banner says about a stream of an output. `copied`: the packets are the input's,
+/// so the headers of the codec are there to be read; `clock`: what the muxer counts in.
+pub fn output_info(s: &Stream, format: &str, copied: bool, clock: Option<Rational>) -> StreamInfo {
+    let known = crate::registry().formats.iter().find(|f| f.name == format);
+    let fallback = FormatDesc { name: "", ..*known.unwrap_or(&crate::registry().formats[0]) };
+    let mut info = base_info(s, &fallback, false);
+    let p = &s.params;
+    info.output = true;
+    info.decoder_name = "";
+    info.start_pts = None;
+    if let Some(tb) = clock {
+        info.time_base = tb;
+    }
+    if p.sar.is_valid() && p.sar.num > 0 {
+        let r = p.sar.reduced();
+        info.codec_sar = Some((r.num, r.den));
+        info.stream_sar = None;
+    }
+    if copied {
+        video_details(&mut info, s, None, 0);
+    } else {
+        info.r_frame_rate = Rational::new(0, 0);
+        if p.media_type == MediaType::Video {
+            info.field_order = Some("progressive");
+            // the matrix, where the encoder is told: colours of RGB are no matrix at all
+            if p.pix_fmt.is_some_and(|f| f.is_rgb()) {
+                info.color_space = Some("gbr");
+            } else if p.codec_id == CodecId::Mjpeg {
+                info.color_space = None;
+            }
+        }
+    }
+    if p.media_type == MediaType::Audio {
+        info.sample_fmt = sample_fmt_of(s);
+        info.channel_layout = Some(super::layout_name(p));
+        if p.codec_id.is_pcm() {
+            info.bits_per_raw_sample = p.codec_id.pcm_bits().map(|b| b as i64);
+        }
+    }
+    let own = match (p.codec_tag, p.codec_id) {
+        // out of an MP4 or Matroska file: length-prefixed units with a configuration record
+        (0, CodecId::H264) if copied && p.extradata.first() == Some(&1) => fffmpeg_core::fourcc(b"avc1"),
+        (0, CodecId::Aac) if copied && !p.extradata.is_empty() => fffmpeg_core::fourcc(b"mp4a"),
+        (t, _) => t,
+    };
+    info.codec_tag = super::quirks::output_tag(format, &info, own);
     info
 }
 

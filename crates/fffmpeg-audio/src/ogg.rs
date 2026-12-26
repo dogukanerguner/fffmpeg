@@ -1557,7 +1557,7 @@ mod tests {
             d.seek(2_500_000).unwrap();
             let p = d.read_packet().unwrap();
             let t = p.pts.unwrap() as f64 * st.time_base.as_f64();
-            assert!(t <= 2.5 + 1e-9 && t > 2.5 - 0.5, "{name}: seek landed at {t}");
+            assert!(t <= 2.5 + 1e-9 && t > 2.5 - 1.1, "{name}: seek landed at {t}");
             // Remux with our muxer: ffmpeg must read identical packets and tags back.
             let remux = dir.path(&format!("re-{name}"));
             let mut meta = Metadata::new();

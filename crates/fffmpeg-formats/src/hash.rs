@@ -645,8 +645,17 @@ impl Muxer for HashMuxer {
                 match self.mode {
                     Mode::FrameCrc => {
                         let _ = write!(self.line, "0x{:08x}", adler32_update(0, &packet.data));
-                        if !packet.key {
-                            self.line.push_str(", F=0x0");
+                        let flags = packet.key as u32 | (packet.discard as u32) << 2;
+                        if flags != 1 {
+                            let _ = write!(self.line, ", F=0x{flags:X}");
+                        }
+                        if packet.skip_samples > 0 || packet.discard_padding > 0 {
+                            // the side data record: both counts, then two bytes of reasons
+                            let mut data = [0u8; 10];
+                            data[..4].copy_from_slice(&packet.skip_samples.to_le_bytes());
+                            data[4..8].copy_from_slice(&packet.discard_padding.to_le_bytes());
+                            let crc = adler32_update(0, &data);
+                            let _ = write!(self.line, ", S=1, Skip Samples, {:8}, 0x{crc:08x}", data.len());
                         }
                     }
                     Mode::FrameHash(a) => self.line.push_str(&hash_hex(a, &packet.data)),

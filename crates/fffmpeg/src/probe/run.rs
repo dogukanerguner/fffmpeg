@@ -134,6 +134,7 @@ struct Cli {
     count_packets: bool,
     no_private: bool,
     bitexact: bool,
+    report: bool,
     intervals: Option<Vec<Interval>>,
     output: Option<String>,
     print_filename: Option<String>,
@@ -309,10 +310,11 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
             "count_packets" => on(&mut c.count_packets),
             "show_private_data" | "private" => c.no_private = negated,
             "bitexact" => on(&mut c.bitexact),
+            "report" => on(&mut c.report),
             "sections" => return Err(Early::Exit(include_str!("sections.txt").to_string())),
             // the default; `-nofind_stream_info` would need a second, poorer analysis
             "find_stream_info" if !negated => {}
-            "find_stream_info" | "show_log" | "analyze_frames" | "report" => {
+            "find_stream_info" | "show_log" | "analyze_frames" => {
                 return Err(fatal(format!("Option '{}' is not supported by fffprobe", &a[1..])));
             }
             _ => {
@@ -422,8 +424,11 @@ pub fn main(args: &[String]) -> u8 {
             return 1;
         }
     };
+    if let Err(e) = log::start_report(cli.report, "ffprobe", args) {
+        log::emit(log::ERROR, &e);
+    }
     if !cli.hide_banner && log::enabled(log::INFO) {
-        eprintln!("{}", banner_line());
+        log::raw(log::INFO, &format!("{}\n", banner_line()));
     }
     let out = match stdout_writer(cli.output.as_deref()) {
         Ok(o) => o,
@@ -1567,12 +1572,12 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
     }
     for (level, text) in &media.warnings {
         if log::enabled(*level) {
-            eprintln!("{text}");
+            log::raw(*level, &format!("{text}\n"));
         }
     }
     media.warnings.clear();
     if log::enabled(log::INFO) {
-        eprint!("{}", super::dump_media(0, url, &media));
+        log::raw(log::INFO, &super::dump_media(0, url, &media));
     }
     for s in &media.streams {
         // ffprobe opens a decoder for every stream

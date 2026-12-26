@@ -51,6 +51,62 @@ fn raw_video_tag(pix_fmt: &str) -> u32 {
     u32::from_le_bytes(*tag)
 }
 
+/// The codec tag ffmpeg shows for a stream of an output: the one its muxer stores, 0 where
+/// the container has none.
+pub fn output_tag(format: &str, s: &super::info::StreamInfo, own: u32) -> u32 {
+    use CodecId::*;
+    let cc = |t: &[u8; 4]| u32::from_le_bytes(*t);
+    let riff = matches!(format, "matroska" | "avi" | "wav" | "nut" | "asf");
+    if matches!(format, "webm" | "null") {
+        return 0;
+    }
+    match (format, s.codec_id) {
+        ("mp4" | "mov" | "ipod" | "3gp", H264) => cc(b"avc1"),
+        ("mp4" | "mov" | "ipod" | "3gp", Hevc) if own != cc(b"hvc1") => cc(b"hev1"),
+        ("mp4" | "mov" | "ipod" | "3gp", Aac | Mpeg4) => {
+            cc(if s.media == MediaType::Audio { b"mp4a" } else { b"mp4v" })
+        }
+        ("mp4" | "ipod", Mp3) => cc(b"mp4a"),
+        ("mov", Mp3) => cc(b".mp3"),
+        ("mov", Mjpeg) => cc(b"jpeg"),
+        ("mp4", Mjpeg) => cc(b"mp4v"),
+        ("mov", PcmS16le) => cc(b"sowt"),
+        ("mov", PcmS24le) => cc(b"in24"),
+        ("mp4", PcmS16le | PcmS24le | PcmS32le) => cc(b"ipcm"),
+        ("mp4", Opus) => cc(b"Opus"),
+        ("mp4" | "mov", Vp9) => cc(b"vp09"),
+        ("mp4" | "mov", Av1) => cc(b"av01"),
+        ("mp4" | "mov" | "ipod", MovText) => cc(if format == "mov" { b"text" } else { b"tx3g" }),
+        ("flv", H264) => 7,
+        ("flv", Aac) => 10,
+        ("flv", Mp3) => 2,
+        ("aiff", PcmS16be) => cc(b"NONE"),
+        ("caf", c) if c.is_pcm() => cc(b"lpcm"),
+        ("rawvideo" | "nut", RawVideo) => raw_video_tag(s.pix_fmt.as_deref().unwrap_or("")),
+        // a tag brought along stays where the container has no list of its own
+        ("mpegts", _) => own,
+        _ if !riff => 0,
+        (_, H264) if own != 0 => own,
+        (_, H264) => cc(b"H264"),
+        (_, Mjpeg) => cc(b"MJPG"),
+        ("asf", Mpeg4) => cc(b"M4S2"),
+        (_, Mpeg4) => cc(b"FMP4"),
+        (_, Vp8) => cc(b"VP80"),
+        (_, Vp9) => cc(b"VP90"),
+        (_, Aac) => 0xff,
+        (_, Mp3) => 0x55,
+        (_, Mp2) => 0x50,
+        (_, Ac3) => 0x2000,
+        (_, Flac) => 0xf1ac,
+        (_, PcmAlaw) => 6,
+        (_, PcmMulaw) => 7,
+        ("nut", c) if c.is_pcm() => 0,
+        (_, PcmU8 | PcmS16le | PcmS24le | PcmS32le) => 1,
+        (_, PcmF32le | PcmF64le) => 3,
+        _ => 0,
+    }
+}
+
 /// Headerless PCM: `-sample_rate` and `-ch_layout` are the demuxer's, `-ar` only reaches the
 /// decoder, so with `-ar` alone ffprobe shows that rate over a 44100 Hz time base and
 /// derives the length from the bit rate.

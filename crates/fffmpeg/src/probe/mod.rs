@@ -144,6 +144,9 @@ pub fn describe_stream_info(file: usize, s: &StreamInfo, show_ids: bool) -> Stri
                     }
                 }
             }
+            if s.output {
+                line.push_str(", q=2-31");
+            }
             if let Some(b) = s.bit_rate {
                 let _ = write!(line, ", {} kb/s", b / 1000);
             }
@@ -394,107 +397,9 @@ pub fn stream_selected(select: Option<&str>, streams: &[Stream], idx: usize) -> 
     }
 }
 
-fn fmt_rate(r: Rational) -> String {
-    let v = r.as_f64();
-    if (v - v.round()).abs() < 1e-9 {
-        format!("{}", v.round() as i64)
-    } else {
-        let s = format!("{v:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    }
-}
-
-/// One line describing a stream from its parameters alone (the streams of an output, which
-/// no demuxer has analyzed). The input banner uses [`describe_stream_info`].
-pub fn describe_stream(file: usize, s: &Stream) -> String {
-    let p = &s.params;
-    let mut line = format!("  Stream #{}:{}", file, s.index);
-    if let Some(l) = s.language() {
-        let _ = write!(line, "({l})");
-    }
-    let _ = write!(line, ": {}: {}", capitalize(p.media_type.name()), p.codec_id.name());
-    if let Some(profile) = profile_name(s) {
-        let _ = write!(line, " ({profile})");
-    }
-    match p.media_type {
-        MediaType::Video => {
-            if let Some(f) = p.pix_fmt {
-                let _ = write!(line, ", {}", f.name());
-                let mut extra = Vec::new();
-                match p.color.range {
-                    fffmpeg_core::ColorRange::Limited => extra.push("tv"),
-                    fffmpeg_core::ColorRange::Full => extra.push("pc"),
-                    fffmpeg_core::ColorRange::Unspecified => {}
-                }
-                if p.color.matrix != fffmpeg_core::ColorMatrix::Unspecified {
-                    extra.push(p.color.matrix.name());
-                }
-                if !extra.is_empty() {
-                    let _ = write!(line, "({})", extra.join(", "));
-                }
-            }
-            if p.width > 0 {
-                let _ = write!(line, ", {}x{}", p.width, p.height);
-                if p.sar.is_valid() && p.height > 0 {
-                    let dar = Rational::new(p.width as i64 * p.sar.num, p.height as i64 * p.sar.den).reduced();
-                    let sar = p.sar.reduced();
-                    let _ = write!(line, " [SAR {}:{} DAR {}:{}]", sar.num, sar.den, dar.num, dar.den);
-                }
-            }
-            if p.bit_rate > 0 {
-                let _ = write!(line, ", {} kb/s", p.bit_rate / 1000);
-            }
-            if p.frame_rate.is_valid() {
-                let _ = write!(line, ", {} fps", fmt_rate(p.frame_rate));
-            }
-            if s.time_base.is_valid() {
-                let _ = write!(line, ", {} tbn", fmt_tbn(s.time_base));
-            }
-        }
-        MediaType::Audio => {
-            if p.sample_rate > 0 {
-                let _ = write!(line, ", {} Hz", p.sample_rate);
-            }
-            if p.channels > 0 {
-                let _ = write!(line, ", {}", layout_name(p));
-            }
-            if let Some(f) = p.sample_fmt {
-                let _ = write!(line, ", {}", f.name());
-            }
-            if p.bit_rate > 0 {
-                let _ = write!(line, ", {} kb/s", p.bit_rate / 1000);
-            }
-        }
-        _ => {}
-    }
-    for f in s.disposition.names().map(|n| n.replace('_', " ")) {
-        let _ = write!(line, " ({f})");
-    }
-    line.push('\n');
-    line
-}
-
-fn fmt_tbn(tb: Rational) -> String {
-    let v = tb.inv().as_f64();
-    if v >= 1000.0 && (v / 1000.0).fract() == 0.0 {
-        format!("{}k", (v / 1000.0) as i64)
-    } else {
-        fmt_rate(tb.inv())
-    }
-}
-
-fn profile_name(s: &Stream) -> Option<&'static str> {
-    use fffmpeg_core::CodecId;
-    match (s.params.codec_id, s.params.profile?) {
-        (CodecId::Aac, 0) => Some("Main"),
-        (CodecId::Aac, 1) => Some("LC"),
-        (CodecId::Aac, 2) => Some("SSR"),
-        (CodecId::Aac, 3) => Some("LTP"),
-        (CodecId::Aac, 4) => Some("HE-AAC"),
-        (CodecId::Aac, 28) => Some("HE-AACv2"),
-        (CodecId::Eac3, EAC3_PROFILE_ATMOS) => Some("Dolby Digital Plus + Dolby Atmos"),
-        _ => None,
-    }
+/// The line of a stream of an output (see [`info::output_info`]).
+pub fn describe_output_stream(file: usize, format: &str, s: &Stream, copied: bool, clock: Option<Rational>) -> String {
+    describe_stream_info(file, &info::output_info(s, format, copied, clock), false)
 }
 
 /// Layout name of an audio stream: its channel mask when known, else by count.

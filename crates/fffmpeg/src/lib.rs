@@ -102,7 +102,7 @@ fn hls_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpe
 #[cfg(feature = "hls")]
 fn net_log(level: u8, msg: &str) {
     if log::enabled(level) {
-        eprintln!("{msg}");
+        log::raw(level, &format!("{msg}\n"));
     }
 }
 
