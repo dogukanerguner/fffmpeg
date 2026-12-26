@@ -1,0 +1,534 @@
+# The xfade rows run on gray (4:4:4 by nature): the 4:2:0 -> 4:4:4 conversion that xfade
+# needs for yuv420p input is the scaler's and is not bit exact. Multi-input rows skip the
+# layout comparison (+noprobe) because the graph loses the colour range there; rows that
+# write PNG do because of the PNG writer's missing aspect ratio; the field rows because
+# frames carry no field order here.
+# New video filters: xfade, zoompan, scale2ref, delogo, framerate, minterpolate,
+# analysis filters (freezedetect, idet, signalstats, blackframe, scdet, vfrdet, bbox) and
+# subtitles / ass. Raw video in yuv4mpeg wherever the result is bit exact (the reference
+# cannot write planar RGB or 4:4:4 raw video to Matroska).
+
+@vn-xfade-fade [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=fade:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-wipeleft [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=wipeleft:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-wiperight [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=wiperight:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-wipeup [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=wipeup:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-wipedown [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=wipedown:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-slideright [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=slideright:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-slidedown [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=slidedown:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-circlecrop [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=circlecrop:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-rectcrop [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=rectcrop:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-distance [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=distance:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-fadeblack [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=fadeblack:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-fadewhite [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=fadewhite:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-radial [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=radial:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-smoothleft [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=smoothleft:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-smoothright [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=smoothright:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-smoothup [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=smoothup:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-smoothdown [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=smoothdown:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-circleopen [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=circleopen:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-circleclose [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=circleclose:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-vertopen [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=vertopen:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-vertclose [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=vertclose:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-horzopen [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=horzopen:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-horzclose [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=horzclose:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-dissolve [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=dissolve:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-pixelize [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=pixelize:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-diagtl [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=diagtl:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-diagtr [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=diagtr:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-diagbl [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=diagbl:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-diagbr [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=diagbr:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-hlslice [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=hlslice:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-hrslice [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=hrslice:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-vuslice [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=vuslice:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-vdslice [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=vdslice:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-hblur [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=hblur:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-fadegrays [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=fadegrays:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-wipetl [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=wipetl:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-wipetr [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=wipetr:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-wipebl [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=wipebl:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-wipebr [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=wipebr:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-squeezeh [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=squeezeh:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-squeezev [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=squeezev:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-zoomin [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=zoomin:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-fadefast [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=fadefast:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-fadeslow [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=fadeslow:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-hlwind [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=hlwind:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-hrwind [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=hrwind:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-vuwind [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=vuwind:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-vdwind [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=vdwind:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-coverleft [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=coverleft:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-coverright [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=coverright:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-coverup [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=coverup:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-coverdown [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=coverdown:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-revealright [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=revealright:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-revealdown [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=revealdown:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-slideleft [fcomplex] near:out.y4m:40 +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=slideleft:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-slideup [fcomplex] near:out.y4m:40 +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=slideup:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-revealleft [fcomplex] near:out.y4m:40 +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=revealleft:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-revealup [fcomplex] near:out.y4m:40 +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=revealup:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-custom [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=custom:expr='if(gt(X/W,P),A,B)':duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-full-length [fcomplex] probe:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=1:offset=3,format=yuv420p[v]" -map "[v]" out.mp4
+
+@vn-xfade-chain3 [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=0.5:offset=3.5[x];[x][2:v]xfade=transition=wipeleft:duration=0.5:offset=6,format=yuv420p[v]" -map "[v]" out.mp4
+
+@vn-xfade-size-mismatch [fcomplex] +anyrc stderr:do not match the corresponding second input link
+ffmpeg -y -hide_banner -i $IN/src.mp4 -i $IN/black.mp4 -filter_complex "[0:v][1:v]xfade=fade:1:1" -f null -
+
+@vn-zoompan-kenburns [fcomplex] lossy:out.mp4:25
+ffmpeg -y -loop 1 -i $IN/img.png -vf "zoompan=z='zoom+0.002':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=75:s=640x360:fps=25" -t 3 -pix_fmt yuv420p out.mp4
+
+@vn-zoompan-video [fcomplex] near:out.y4m:35
+ffmpeg -y -i $IN/noaudio.mp4 -vf "zoompan=z='min(pzoom+0.01,2)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=320x180" -frames:v 30 -an out.y4m
+
+@vn-zoompan-count [fcomplex] probe:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "zoompan=z=1.5:d=3:s=320x180:fps=30" -frames:v 40 -an out.y4m
+
+@vn-scale2ref-expr [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1:v][0:v]scale2ref=w=oh*mdar:h=ih/4[logo][base];[base][logo]overlay=10:10[v]" -map "[v]" -an out.mp4
+
+@vn-delogo-exact [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/src.mp4 -vf "delogo=x=20:y=20:w=100:h=40" -frames:v 20 -an out.y4m
+
+@vn-delogo-show [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/src.mp4 -vf "delogo=x=301:y=77:w=33:h=51:show=1" -frames:v 10 -an out.y4m
+
+@vn-delogo-outside [fcomplex] +anyrc stderr:Logo area is outside of the frame\.
+ffmpeg -y -hide_banner -i $IN/src.mp4 -vf "delogo=x=0:y=0:w=100:h=40" -f null -
+
+@vn-framerate-exact [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "framerate=fps=60" -t 1 -an out.y4m
+
+@vn-framerate-down [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "framerate=fps=10:interp_start=64:interp_end=192:scene=100" -t 2 -an out.y4m
+
+@vn-framerate-ntsc [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "framerate=30000/1001" -t 1 -an out.y4m
+
+@vn-minterpolate-blend [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "minterpolate=fps=50:mi_mode=blend" -t 1 -an out.y4m
+
+@vn-minterpolate-dup [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "minterpolate=fps=60:mi_mode=dup" -t 1 -an out.y4m
+
+@vn-minterpolate-blend-nonint [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "minterpolate=fps=30000/1001:mi_mode=blend:scd=none" -t 1 -an out.y4m
+
+@vn-minterpolate-mci [fcomplex] lossy:out.y4m:25
+ffmpeg -y -i $IN/noaudio.mp4 -vf "scale=320:180,minterpolate=fps=50:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1" -t 1 -an out.y4m
+
+@vn-minterpolate-default [fcomplex] lossy:out.mp4:25
+ffmpeg -y -i $IN/noaudio.mp4 -vf "scale=320:180,minterpolate=fps=60" -t 1 out.mp4
+
+@vn-freezedetect-video [detect] stderr:lavfi\.freezedetect\.\S+: \S+
+ffmpeg -hide_banner -nostats -f concat -safe 0 -i $IN/list_img.txt -vf "fps=25,freezedetect=n=0.001:d=0.5" -f null -
+
+@vn-freezedetect-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -loop 1 -t 3 -i $IN/img.png -vf "freezedetect=n=-60dB:d=1,metadata=print:file=-" -f null - | grep -c freeze
+
+@vn-freezedetect-none [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf "freezedetect" -an -f null - 2>&1 | grep -c freezedetect.freeze; true
+
+@vn-idet-interlaced [detect] stderr:(Repeated Fields|Single frame detection|Multi frame detection): .*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf "interlace,idet" -an -f null -
+
+@vn-idet-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -vf "idet=half_life=10,metadata=print:file=-" -an -f null -
+
+@vn-signalstats-all [detect] stdout:num
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -vf "signalstats=stat=tout+vrep+brng,metadata=print:file=-" -frames:v 5 -an -f null -
+
+@vn-signalstats-yavg [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/letterbox.mp4 -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 10 -an -f null -
+
+@vn-signalstats-out [detect] exact:out.y4m
+ffmpeg -y -i $IN/src.mp4 -vf "signalstats=out=brng:c=red" -frames:v 5 -an out.y4m
+
+@vn-blackframe [detect] stderr:frame:\d+ pblack:\d+ pts:\d+ t:\S+ type:. last_keyframe:\d+
+ffmpeg -hide_banner -nostats -i $IN/black.mp4 -vf "blackframe=amount=90:threshold=32" -f null -
+
+@vn-blackframe-letterbox [detect] stderr:frame:\d+ pblack:\d+ pts:\d+ t:\S+
+ffmpeg -hide_banner -nostats -i $IN/letterbox.mp4 -vf "blackframe=30" -frames:v 10 -f null -
+
+@vn-blackframe-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/black.mp4 -vf "blackframe,metadata=print:file=-" -frames:v 30 -f null -
+
+@vn-scdet [detect] stderr:lavfi\.scd\.score: \S+ lavfi\.scd\.time: \S+
+ffmpeg -hide_banner -nostats -f concat -safe 0 -i $IN/list.txt -vf "scdet=threshold=8" -an -f null -
+
+@vn-vfrdet [detect] stderr:VFR:\S+ \(\d+/\d+\).*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf vfrdet -an -f null -
+
+@vn-vfrdet-vfr [detect] stderr:VFR:\S+ \(\d+/\d+\).*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))',vfrdet" -fps_mode passthrough -an -f null -
+
+@vn-bbox [detect] stderr:n:\d+ pts:\d+ pts_time:\S+ x1:.*
+ffmpeg -hide_banner -nostats -i $IN/letterbox.mp4 -vf bbox -frames:v 10 -f null -
+
+@vn-bbox-minval-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/letterbox.mp4 -vf "bbox=min_val=40,metadata=print:file=-" -frames:v 5 -f null -
+
+@vn-subtitles-srt [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-vtt [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=filename=$IN/subs.vtt" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-ass-file [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.ass" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-ass-filter [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "ass=$IN/subs.ass" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-force-style [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt:force_style='FontSize=24,PrimaryColour=&H00FFFF&,Alignment=8,MarginV=30,Outline=2'" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-original-size [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt:original_size=384x288:charenc=UTF-8" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-mkv-stream [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/multi.mkv:si=0" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+# ---- more exact pixel / frame-order filters
+@vn-tmix [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tmix=frames=3" -frames:v 20 -an out.y4m
+
+@vn-tmix-weights [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tmix=frames=4:weights='1 2 3 4':planes=1" -frames:v 20 -an out.y4m
+
+@vn-tmix-scale [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tmix=frames=2:weights='1 1':scale=0.3" -frames:v 12 -an out.y4m
+
+@vn-lagfun [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "lagfun=decay=0.9" -frames:v 20 -an out.y4m
+
+@vn-tblend-average [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tblend=all_mode=average" -frames:v 20 -an out.y4m
+
+@vn-chromashift [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "chromashift=cbh=4:cbv=-2:crh=-6:crv=3" -frames:v 8 -an out.y4m
+
+@vn-chromashift-wrap [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "chromashift=cbh=-40:crv=30:edge=wrap" -frames:v 8 -an out.y4m
+
+@vn-erosion [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "erosion" -frames:v 8 -an out.y4m
+
+@vn-dilation [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "dilation=coordinates=90:threshold0=40" -frames:v 8 -an out.y4m
+
+@vn-inflate [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "inflate=threshold1=0:threshold2=0" -frames:v 8 -an out.y4m
+
+@vn-deflate [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "deflate" -frames:v 8 -an out.y4m
+
+@vn-swapuv [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "swapuv" -frames:v 8 -an out.y4m
+
+@vn-shuffleframes [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "shuffleframes=2 1 0" -frames:v 21 -an out.y4m
+
+@vn-shuffleframes-drop [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "shuffleframes=0 -1 1" -frames:v 21 -fps_mode passthrough -an out.y4m
+
+@vn-separatefields [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/noaudio.mp4 -vf "separatefields" -frames:v 12 -an out.y4m
+
+@vn-weave [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/noaudio.mp4 -vf "separatefields,weave=first_field=bottom" -frames:v 12 -an out.y4m
+
+@vn-doubleweave [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/noaudio.mp4 -vf "separatefields,doubleweave" -frames:v 12 -an out.y4m
+
+@vn-interlace [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/noaudio.mp4 -vf "interlace" -frames:v 12 -an out.y4m
+
+@vn-interlace-bff [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/noaudio.mp4 -vf "interlace=scan=bff:lowpass=off" -frames:v 12 -an out.y4m
+
+@vn-mpdecimate-video [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/src.mp4 -vf "mpdecimate=hi=3000:lo=1200:frac=0.5:max=3" -fps_mode passthrough -frames:v 30 -an out.y4m
+
+@vn-mpdecimate-setpts [fcomplex] probe:out.mp4
+ffmpeg -y -f concat -safe 0 -i $IN/list_img.txt -vf "fps=25,mpdecimate,setpts=N/FRAME_RATE/TB" -an out.mp4
+
+@vn-maskedmerge [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]maskedmerge" -frames:v 10 -an out.y4m
+
+@vn-rgbashift [fcomplex] exact:out.png +noprobe
+ffmpeg -y -i $IN/img.png -vf "rgbashift=rh=5:bv=-4:gh=-3:edge=wrap" -frames:v 1 out.png
+
+@vn-lut3d-tetrahedral [fcomplex] exact:out.png +noprobe
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=tetrahedral" -frames:v 1 out.png
+
+@vn-lut3d-trilinear [fcomplex] exact:out.png +noprobe
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=trilinear" -frames:v 1 out.png
+
+@vn-lut3d-nearest [fcomplex] exact:out.png +noprobe
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=nearest" -frames:v 1 out.png
+
+@vn-lut3d-pyramid [fcomplex] exact:out.png +noprobe
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=pyramid" -frames:v 1 out.png
+
+@vn-lut3d-prism [fcomplex] exact:out.png +noprobe
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=prism" -frames:v 1 out.png
+
+@vn-lut3d-video [fcomplex] lossy:out.mp4
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/src.mp4 -vf "lut3d=file=grade.cube" -an -t 1 out.mp4
+
+@vn-haldclut [fcomplex] exact:out.png +noprobe
+ffmpeg -y -i $IN/img.png -i $IN/img.png -filter_complex "[1:v]crop=64:64:100:50[c];[0:v][c]haldclut" -frames:v 1 out.png
+
+@vn-haldclut-video [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/img.png -filter_complex "[1:v]crop=64:64:300:200[c];[0:v][c]haldclut=interp=trilinear" -an -t 1 out.mp4
+
+# ---- existing frame-order filters, checked bit for bit
+@vn-thumbnail [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "thumbnail=25" -frames:v 1 out.y4m
+
+@vn-thumbnail-seq [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "thumbnail=n=10" -fps_mode passthrough -an out.y4m
+
+@vn-tile [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "select='not(mod(n,10))',scale=160:90:flags=neighbor,tile=3x2" -frames:v 1 out.y4m
+
+@vn-tile-padding [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "select='not(mod(n,12))',crop=160:90:0:0,tile=2x2:padding=4:margin=6:color=red" -frames:v 1 out.y4m
+
+@vn-fps-down [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "fps=10" -an out.y4m
+
+@vn-fps-up-ntsc [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "fps=30000/1001" -t 1 -an out.y4m
+
+@vn-fps-round [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "fps=fps=7:round=down:start_time=0.1" -an out.y4m
+
+@vn-tpad-start-color [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tpad=start_duration=0.4:color=red:stop=5:stop_mode=clone" -frames:v 40 -an out.y4m
+
+@vn-loop [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "loop=loop=2:size=10:start=5" -frames:v 50 -an out.y4m
+
+@vn-reverse [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "trim=end_frame=20,reverse" -an out.y4m
+
+@vn-xfade-custom-pix [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=custom:expr='if(lt(Y,H*P),a0(W-1-X,Y),b0(X,H-1-Y))':duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-xfade-gray [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=circleopen:duration=0.4:offset=0.6" -t 1.4 -an out.y4m
+
+@vn-maskedmin [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]maskedmin" -frames:v 8 -an out.y4m
+
+@vn-maskedmax [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]maskedmax=planes=1" -frames:v 8 -an out.y4m
+
+@vn-maskedclamp [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]maskedclamp=undershoot=4:overshoot=9" -frames:v 8 -an out.y4m
+
+@vn-maskedthreshold [fcomplex] exact:out.y4m +noprobe
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]maskedthreshold=threshold=40" -frames:v 8 -an out.y4m
+
+@vn-scale2ref-main-vars [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/logo.png -i $IN/src.mp4 -filter_complex "[0:v][1:v]scale2ref=iw/4:main_h*2[a][b];[b][a]overlay=20:20[v]" -map "[v]" -an out.mp4
+
+@vn-premultiply [fcomplex] bytes:out.bin
+ffmpeg -y -i $IN/logo.png -vf "premultiply=inplace=1" -frames:v 1 -f rawvideo -pix_fmt rgba out.bin
+
+@vn-mpdecimate [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "fps=50,mpdecimate" -fps_mode passthrough -an out.y4m
+
+@vn-tblend-difference [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tblend=all_mode=difference" -frames:v 12 -an out.y4m
+
+@vn-tblend-opacity [fcomplex] near:out.y4m:45
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tblend=all_mode=screen:all_opacity=0.5" -frames:v 12 -an out.y4m
+
+@vn-shuffleplanes [fcomplex] exact:out.y4m
+ffmpeg -y -i $IN/noaudio.mp4 -vf "shuffleplanes=0:2:1,format=yuv420p" -frames:v 8 -an out.y4m
+
+@vn-idet-summary [detect] stderr:(Repeated Fields|Single frame detection|Multi frame detection): .*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf idet -an -f null -
+
+@vn-scdet-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]concat=n=2:v=1:a=0,scdet,metadata=print:file=-" -f null - | head -60
+
+@vn-scdet-pass [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]concat=n=2:v=1:a=0,scdet=t=8:s=1,metadata=print:file=-" -f null -
+
+@vn-scdet-log [detect] stderr:lavfi\.scd\.score: \S+ lavfi\.scd\.time: \S+
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]concat=n=2:v=1:a=0,scdet=threshold=8" -f null -
+
+@vn-xfade-rgb [fcomplex] bytes:out.bin
+ffmpeg -y -loop 1 -t 1 -i $IN/img.png -loop 1 -t 1 -i $IN/img.png -filter_complex "[1:v]hflip,vflip[b];[0:v][b]xfade=radial:0.5:0.2" -an -f rawvideo -pix_fmt rgb24 out.bin

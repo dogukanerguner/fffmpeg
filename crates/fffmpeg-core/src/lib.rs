@@ -8,6 +8,7 @@ pub mod codec_id;
 pub mod cpu;
 pub mod error;
 pub mod expr;
+pub mod flog;
 pub mod frame;
 pub mod h26x;
 pub mod io;
@@ -25,12 +26,14 @@ pub use error::{Error, Result};
 pub use frame::{AudioFrame, Frame, PictureType, Plane, VideoFrame};
 pub use io::{Input, Output};
 pub use options::{Metadata, Options};
-pub use packet::{CodecParameters, Disposition, Packet, Stream};
+pub use packet::{CodecParameters, Disposition, Packet, PaddingSource, Stream};
 pub use pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelDesc, PixelFormat, PixelKind};
 pub use rational::{rescale, Rational};
 pub use registry::{CodecDesc, FilterDesc, FormatDesc, ProbeData, Registry, PROBE_EXTENSION, PROBE_MAX};
 pub use sample::{AudioData, SampleFormat};
-pub use traits::{Chapter, Decoder, Demuxer, Encoder, EncoderConfig, Filter, FilterOutput, LinkInfo, Muxer};
+pub use traits::{
+    AudioFormatPref, Chapter, Decoder, Demuxer, Encoder, EncoderConfig, Filter, FilterOutput, LinkInfo, Muxer,
+};
 
 /// Make a little-endian FourCC from 4 ASCII bytes.
 pub const fn fourcc(tag: &[u8; 4]) -> u32 {

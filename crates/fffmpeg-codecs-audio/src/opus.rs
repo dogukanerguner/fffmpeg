@@ -20,8 +20,7 @@ use fffmpeg_core::{
 use opus_pure::{Application, ChannelLayout, OpusMSDecoder, OpusMSEncoder, RateControl};
 
 use crate::util::{
-    audio_frame, check_sample_format, exact_duration_samples, DecoderOutput, PacketClock, PacketQueue, SampleFifo,
-    VORBIS_TO_NATIVE,
+    audio_frame, check_sample_format, end_keep, DecoderOutput, PacketClock, PacketQueue, SampleFifo, VORBIS_TO_NATIVE,
 };
 
 /// Opus always runs on a 48 kHz clock.
@@ -192,7 +191,7 @@ impl Decoder for OpusDecoder {
         for (i, &native) in order.iter().enumerate() {
             planes[native] = self.pcm[i..n * ch].iter().step_by(ch).map(|&s| s * gain).collect();
         }
-        let keep = exact_duration_samples(packet, OPUS_RATE);
+        let keep = end_keep(packet, OPUS_RATE, n);
         self.out.push(fffmpeg_core::AudioData::F32(planes), OPUS_RATE, keep);
         Ok(())
     }

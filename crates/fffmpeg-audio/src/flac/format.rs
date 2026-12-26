@@ -10,6 +10,44 @@ use fffmpeg_core::{
     Rational, Result, SampleFormat, Stream,
 };
 
+/// Parse the body of a PICTURE metadata block.
+fn parse_picture(d: &[u8]) -> Option<id3::Picture> {
+    let be32 = |o: usize| d.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let pic_type = be32(0)?;
+    let mime_len = be32(4)?;
+    let mime = d.get(8..8usize.checked_add(mime_len)?)?;
+    let mut o = 8 + mime_len;
+    let desc_len = be32(o)?;
+    let desc = d.get(o + 4..(o + 4).checked_add(desc_len)?)?;
+    o += 4 + desc_len + 16;
+    let data_len = be32(o)?;
+    let data = d.get(o + 4..(o + 4).checked_add(data_len)?)?;
+    Some(id3::Picture {
+        mime: String::from_utf8_lossy(mime).into_owned(),
+        pic_type: pic_type.min(255) as u8,
+        description: String::from_utf8_lossy(desc).into_owned(),
+        data: data.to_vec(),
+    })
+}
+
+/// Build a PICTURE metadata block body.
+fn build_picture(pic: &id3::Picture, depth: u32) -> Vec<u8> {
+    let (w, h) = pic.sniff().map_or((0, 0), |(_, w, h)| (w as u32, h as u32));
+    let mut b = Vec::with_capacity(pic.data.len() + pic.mime.len() + pic.description.len() + 32);
+    b.extend_from_slice(&(pic.pic_type as u32).to_be_bytes());
+    b.extend_from_slice(&(pic.mime.len() as u32).to_be_bytes());
+    b.extend_from_slice(pic.mime.as_bytes());
+    b.extend_from_slice(&(pic.description.len() as u32).to_be_bytes());
+    b.extend_from_slice(pic.description.as_bytes());
+    b.extend_from_slice(&w.to_be_bytes());
+    b.extend_from_slice(&h.to_be_bytes());
+    b.extend_from_slice(&depth.to_be_bytes());
+    b.extend_from_slice(&0u32.to_be_bytes());
+    b.extend_from_slice(&(pic.data.len() as u32).to_be_bytes());
+    b.extend_from_slice(&pic.data);
+    b
+}
+
 /// Content probe: `fLaC` marker, optionally behind ID3v2 tags.
 pub fn probe(p: &ProbeData) -> u32 {
     let off = id3::id3v2_prefix_len(p.buf);
@@ -34,6 +72,8 @@ pub fn codec_parameters(info: &StreamInfo) -> CodecParameters {
 
 pub struct FlacDemuxer {
     input: Input,
+    /// Attached pictures not yet delivered.
+    pending_pics: std::collections::VecDeque<Packet>,
     streams: Vec<Stream>,
     metadata: Metadata,
     info: StreamInfo,
@@ -61,6 +101,7 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     let mut info: Option<StreamInfo> = None;
     let mut metadata = Metadata::new();
     let mut seek_table = Vec::new();
+    let mut pictures: Vec<id3::Picture> = Vec::new();
     loop {
         let head = input.read_u8()?;
         let len = input.read_u24be()? as usize;
@@ -87,6 +128,12 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
                 let body = input.read_vec(len)?;
                 // A damaged comment block is not fatal.
                 let _ = parse_vorbis_comment(&body, &mut metadata);
+            }
+            6 if len <= 64 << 20 => {
+                let body = input.read_vec(len)?;
+                if let (Some(p), true) = (parse_picture(&body), pictures.len() < 64) {
+                    pictures.push(p);
+                }
             }
             127 => return Err(Error::invalid("FLAC: invalid metadata block type")),
             _ => input.skip(len as u64)?,
@@ -120,9 +167,24 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
             stream.params.bit_rate = (bytes * 8 * info.sample_rate as u128 / info.total_samples as u128) as u64;
         }
     }
+    let mut streams = vec![stream];
+    let mut pending_pics = std::collections::VecDeque::new();
+    for pic in pictures {
+        let Some(mut st) = pic.to_stream(streams.len()) else { continue };
+        st.start_time = Some(0);
+        st.duration = streams[0].duration.map(|t| rescale(t, streams[0].time_base, st.time_base));
+        let mut pkt = Packet::new(st.index, pic.data);
+        pkt.pts = Some(0);
+        pkt.dts = Some(0);
+        pkt.key = true;
+        pkt.time_base = st.time_base;
+        pending_pics.push_back(pkt);
+        streams.push(st);
+    }
     Ok(Box::new(FlacDemuxer {
         input,
-        streams: vec![stream],
+        pending_pics,
+        streams,
         metadata,
         info,
         data_start,
@@ -325,6 +387,9 @@ impl Demuxer for FlacDemuxer {
     }
 
     fn read_packet(&mut self) -> Result<Packet> {
+        if let Some(p) = self.pending_pics.pop_front() {
+            return Ok(p);
+        }
         loop {
             if self.done {
                 return Err(Error::Eof);
@@ -347,6 +412,7 @@ impl Demuxer for FlacDemuxer {
                 time_base: self.streams[0].time_base,
                 key: true,
                 pos: Some(pos),
+                ..Default::default()
             });
         }
     }
@@ -404,6 +470,14 @@ pub struct FlacMuxer {
     total_samples: u64,
     max_block: u32,
     fingerprint: StreamFingerprint,
+    audio_index: usize,
+    /// Attached-picture streams (stream index, stream) and their pictures once received.
+    pic_streams: Vec<(usize, Stream)>,
+    pictures: Vec<Option<id3::Picture>>,
+    /// Vorbis comment block body, written (after the pictures) by `finish_header`.
+    comment: Vec<u8>,
+    started: bool,
+    queue: Vec<Packet>,
 }
 
 /// Muxer factory. Options: `padding` (bytes of PADDING after the comments, default 8192).
@@ -419,15 +493,36 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         total_samples: 0,
         max_block: 0,
         fingerprint: StreamFingerprint::new(),
+        audio_index: 0,
+        pic_streams: Vec::new(),
+        pictures: Vec::new(),
+        comment: Vec::new(),
+        started: false,
+        queue: Vec::new(),
     }))
 }
 
 impl Muxer for FlacMuxer {
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
-        if streams.len() != 1 || streams[0].params.codec_id != CodecId::Flac {
-            return Err(Error::arg("the flac muxer takes exactly one FLAC audio stream"));
+        let audio: Vec<usize> = (0..streams.len()).filter(|&i| streams[i].params.codec_id == CodecId::Flac).collect();
+        let video = streams.iter().filter(|s| s.params.is_video()).count();
+        if audio.len() != 1 || audio.len() + video != streams.len() {
+            return Err(Error::arg("the flac muxer takes exactly one FLAC audio stream (plus attached pictures)"));
         }
-        let p = &streams[0].params;
+        self.audio_index = audio[0];
+        // Video streams are cover art when flagged as attached pictures; others are
+        // ignored, as ffmpeg does.
+        self.pic_streams = streams
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.params.is_video() && s.disposition.attached_pic && id3::Picture::mime_for(s.params.codec_id).is_some()
+            })
+            .map(|(i, s)| (i, s.clone()))
+            .collect();
+        self.pictures = vec![None; self.pic_streams.len()];
+        let streams = &streams[audio[0]..audio[0] + 1];
+        let p = &streams[self.audio_index].params;
         let info = match StreamInfo::from_extradata(&p.extradata) {
             Ok(i) => i,
             // No STREAMINFO from the source: describe the stream from its parameters.
@@ -443,26 +538,17 @@ impl Muxer for FlacMuxer {
         self.out.write(&[0, 0, 0, STREAMINFO_SIZE as u8])?;
         self.info_pos = self.out.tell();
         self.out.write(&info.to_bytes())?;
-        let mut tags = metadata.clone();
-        for (k, v) in streams[0].metadata.iter() {
-            if tags.get_ci(k).is_none() {
-                tags.0.push((k.to_string(), v.to_string()));
-            }
-        }
+        // Only the container's tags (ffmpeg ignores the stream's here).
+        let tags = metadata.clone();
         let vc = build_vorbis_comment(VENDOR, &tags);
         if vc.len() > 0xff_ffff {
             return Err(Error::arg("flac muxer: metadata is too large"));
         }
-        let last = if self.padding == 0 { 0x80 } else { 0 };
-        self.out.write(&[4 | last])?;
-        self.out.put_u24be(vc.len() as u32)?;
-        self.out.write(&vc)?;
-        if self.padding > 0 {
-            self.out.write(&[0x81])?;
-            self.out.put_u24be(self.padding as u32)?;
-            self.out.write(&vec![0u8; self.padding])?;
-        }
+        self.comment = vc;
         self.info = Some(info);
+        if self.pic_streams.is_empty() {
+            self.finish_header()?;
+        }
         Ok(())
     }
 
@@ -473,6 +559,72 @@ impl Muxer for FlacMuxer {
         if packet.data.is_empty() {
             return Ok(());
         }
+        if packet.stream_index != self.audio_index {
+            if let Some(slot) = self.pic_streams.iter().position(|(i, _)| *i == packet.stream_index) {
+                if !self.started && self.pictures[slot].is_none() {
+                    self.pictures[slot] = id3::Picture::from_stream(&self.pic_streams[slot].1, &packet.data);
+                    if self.pictures.iter().all(|p| p.is_some()) {
+                        self.finish_header()?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if !self.started {
+            self.queue.push(packet.clone());
+            return Ok(());
+        }
+        self.write_audio(packet)
+    }
+
+    fn write_trailer(&mut self) -> Result<()> {
+        if self.info.is_some() && !self.started {
+            self.finish_header()?;
+        }
+        self.finish()
+    }
+}
+
+impl FlacMuxer {
+    /// The metadata blocks behind STREAMINFO (pictures, comments, padding), then the
+    /// audio that waited for the pictures.
+    fn finish_header(&mut self) -> Result<()> {
+        self.started = true;
+        let pics: Vec<(id3::Picture, u32)> = self
+            .pictures
+            .drain(..)
+            .zip(self.pic_streams.iter())
+            .filter_map(|(p, (_, st))| {
+                let depth = st.params.pix_fmt.map_or(0, |f| (f.image_size(16, 16) * 8 / 256) as u32);
+                p.map(|p| (p, depth))
+            })
+            .collect();
+        for (pic, depth) in &pics {
+            let body = build_picture(pic, *depth);
+            if body.len() > 0xff_ffff {
+                return Err(Error::arg("flac muxer: attached picture is too large (16 MiB limit)"));
+            }
+            self.out.write(&[6])?;
+            self.out.put_u24be(body.len() as u32)?;
+            self.out.write(&body)?;
+        }
+        let vc = std::mem::take(&mut self.comment);
+        let last = if self.padding == 0 { 0x80 } else { 0 };
+        self.out.write(&[4 | last])?;
+        self.out.put_u24be(vc.len() as u32)?;
+        self.out.write(&vc)?;
+        if self.padding > 0 {
+            self.out.write(&[0x81])?;
+            self.out.put_u24be(self.padding as u32)?;
+            self.out.write(&vec![0u8; self.padding])?;
+        }
+        for p in std::mem::take(&mut self.queue) {
+            self.write_audio(&p)?;
+        }
+        Ok(())
+    }
+
+    fn write_audio(&mut self, packet: &Packet) -> Result<()> {
         let size = packet.data.len() as u32;
         self.min_frame = if self.min_frame == 0 { size } else { self.min_frame.min(size) };
         self.max_frame = self.max_frame.max(size);
@@ -484,7 +636,7 @@ impl Muxer for FlacMuxer {
         self.out.write(&packet.data)
     }
 
-    fn write_trailer(&mut self) -> Result<()> {
+    fn finish(&mut self) -> Result<()> {
         let Some(header) = self.info.clone() else {
             return Err(Error::arg("flac muxer: write_header was not called"));
         };

@@ -1,8 +1,7 @@
 //! Dynamics processors: `acompressor`, `agate`, `alimiter`, `compand`, `dynaudnorm`,
 //! plus the reusable look-ahead [`Limiter`].
 use crate::util::{
-    audio_frame, audio_inputs, db_to_lin, desc, into_f32, planes_mut, pts_in_samples, simple, split_list, take_planes,
-    Ctx, Dsp, Fifo, O,
+    audio_frame64, audio_inputs, db_to_lin, desc, double, into_f64, pts_in_samples, split_list, Ctx, Dsp64, FifoT, O,
 };
 use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational, Registry, Result};
 use std::collections::VecDeque;
@@ -11,10 +10,10 @@ use std::collections::VecDeque;
 // latency compensation wrapper
 // ---------------------------------------------------------------------------------------
 
-/// Wraps a [`Dsp`] whose output lags its input by a fixed number of samples and makes
+/// Wraps a [`Dsp64`] whose output lags its input by a fixed number of samples and makes
 /// the stream time-aligned again: the first `delay` output samples are dropped and the
 /// processor is flushed with `delay` zero samples at the end.
-struct Compensated<D: Dsp> {
+struct Compensated<D: Dsp64> {
     dsp: D,
     /// Asks the processor (after `setup`) how many samples it lags.
     delay_of: fn(&D) -> usize,
@@ -30,12 +29,15 @@ struct Compensated<D: Dsp> {
     done: bool,
 }
 
-impl<D: Dsp> Filter for Compensated<D> {
+impl<D: Dsp64> Filter for Compensated<D> {
     fn inputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let mut i = audio_inputs(inputs, 1, "audio filter")?;
@@ -48,11 +50,11 @@ impl<D: Dsp> Filter for Compensated<D> {
         Ok(vec![i])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let mut a = into_f32(frame)?;
+        let (a, mut data) = into_f64(frame)?;
         if self.first_pts.is_none() {
             self.first_pts = Some(pts_in_samples(&a).unwrap_or(0));
         }
-        let n = a.samples();
+        let n = data.first().map_or(0, |c| c.len());
         let ctx = Ctx {
             rate: self.rate,
             pos: self.pos,
@@ -60,9 +62,9 @@ impl<D: Dsp> Filter for Compensated<D> {
             pts: a.pts,
             tb: a.time_base,
         };
-        self.dsp.run(planes_mut(&mut a), &ctx);
+        self.dsp.run(&mut data, &ctx);
         self.pos += n as i64;
-        self.emit(take_planes(a), out);
+        self.emit(data, out);
         Ok(())
     }
     fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
@@ -72,7 +74,7 @@ impl<D: Dsp> Filter for Compensated<D> {
         self.done = true;
         if self.delay > 0 && self.first_pts.is_some() {
             (self.on_flush)(&mut self.dsp);
-            let mut z = vec![vec![0f32; self.delay]; self.channels];
+            let mut z = vec![vec![0f64; self.delay]; self.channels];
             let ctx = Ctx {
                 rate: self.rate,
                 pos: self.pos,
@@ -91,7 +93,7 @@ impl<D: Dsp> Filter for Compensated<D> {
     }
 }
 
-impl<D: Dsp> Compensated<D> {
+impl<D: Dsp64> Compensated<D> {
     fn new(dsp: D, delay_of: fn(&D) -> usize, on_flush: fn(&mut D)) -> Compensated<D> {
         Compensated {
             dsp,
@@ -107,7 +109,7 @@ impl<D: Dsp> Compensated<D> {
             done: false,
         }
     }
-    fn emit(&mut self, mut ch: Vec<Vec<f32>>, out: &mut FilterOutput) {
+    fn emit(&mut self, mut ch: Vec<Vec<f64>>, out: &mut FilterOutput) {
         let n = ch.first().map_or(0, |c| c.len());
         let drop = self.skip.min(n);
         self.skip -= drop;
@@ -122,7 +124,7 @@ impl<D: Dsp> Compensated<D> {
         }
         let pts = self.first_pts.unwrap_or(0) + self.emitted;
         self.emitted += n as i64;
-        out.push((0, audio_frame(ch, self.rate, Some(pts))));
+        out.push((0, audio_frame64(ch, self.rate, Some(pts))));
     }
 }
 
@@ -316,7 +318,7 @@ struct ALimiter {
     lim: Option<Limiter>,
 }
 
-impl Dsp for ALimiter {
+impl Dsp64 for ALimiter {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         // ffmpeg's alimiter delays by floor(attack * rate) - 1 samples; do the same so
         // both stay sample-aligned
@@ -328,8 +330,11 @@ impl Dsp for ALimiter {
         self.lim = Some(l);
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, wide: &mut [Vec<f64>], _ctx: &Ctx) {
         let Some(l) = &mut self.lim else { return };
+        // (the limiter itself works in single precision)
+        let mut narrow: Vec<Vec<f32>> = wide.iter().map(|c| c.iter().map(|v| *v as f32).collect()).collect();
+        let ch = &mut narrow[..];
         if self.level_in != 1.0 {
             let g = self.level_in as f32;
             for c in ch.iter_mut() {
@@ -345,6 +350,11 @@ impl Dsp for ALimiter {
                 for v in c.iter_mut() {
                     *v *= post;
                 }
+            }
+        }
+        for (w, n) in wide.iter_mut().zip(&narrow) {
+            for (a, b) in w.iter_mut().zip(n) {
+                *a = *b as f64;
             }
         }
     }
@@ -366,7 +376,7 @@ fn make_alimiter(o: &Options) -> Result<Box<dyn Filter>> {
     if o.flag(&["latency"], false) {
         Ok(Box::new(Compensated::new(d, |d: &ALimiter| d.lim.as_ref().map_or(0, |l| l.lookahead()), |_| {})))
     } else {
-        simple(d)
+        double(d)
     }
 }
 
@@ -389,18 +399,18 @@ fn hermite(x: f64, x0: f64, x1: f64, p0: f64, p1: f64, m0: f64, m1: f64) -> f64 
 
 /// Linked side-chain level: `out[i]` = mean or max over channels of `|x * gain|`,
 /// squared for RMS detection.
-fn sidechain(ch: &[Vec<f32>], gain: f64, maximum: bool, rms: bool, out: &mut Vec<f64>) {
+fn sidechain(ch: &[Vec<f64>], gain: f64, maximum: bool, rms: bool, out: &mut Vec<f64>) {
     let n = ch.first().map_or(0, |c| c.len());
     out.clear();
     out.resize(n, 0.0);
     for c in ch {
         if maximum {
             for (o, v) in out.iter_mut().zip(c) {
-                *o = o.max((*v as f64 * gain).abs());
+                *o = o.max((*v * gain).abs());
             }
         } else {
             for (o, v) in out.iter_mut().zip(c) {
-                *o += (*v as f64 * gain).abs();
+                *o += (*v * gain).abs();
             }
         }
     }
@@ -484,12 +494,12 @@ impl Compressor {
     }
 }
 
-impl Dsp for Compressor {
+impl Dsp64 for Compressor {
     fn setup(&mut self, rate: u32, _channels: usize) -> Result<()> {
         self.derive(rate);
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
         let mut sc = std::mem::take(&mut self.sc);
         sidechain(ch, self.level_in, self.link_max, self.rms, &mut sc);
         let mut lin_slope = self.lin_slope;
@@ -510,7 +520,7 @@ impl Dsp for Compressor {
         self.lin_slope = lin_slope;
         for c in ch.iter_mut() {
             for (v, g) in c.iter_mut().zip(&sc) {
-                *v = (*v as f64 * *g) as f32;
+                *v *= *g;
             }
         }
         self.sc = sc;
@@ -591,7 +601,7 @@ impl Gate {
     }
 }
 
-impl Dsp for Gate {
+impl Dsp64 for Gate {
     fn setup(&mut self, rate: u32, _channels: usize) -> Result<()> {
         self.attack_coef = time_coef(self.attack, rate);
         self.release_coef = time_coef(self.release, rate);
@@ -603,7 +613,7 @@ impl Dsp for Gate {
         self.knee_stop = self.lin_knee_stop.ln();
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
         let mut sc = std::mem::take(&mut self.sc);
         sidechain(ch, self.level_in, self.link_max, self.rms, &mut sc);
         let mut lin_slope = self.lin_slope;
@@ -625,7 +635,7 @@ impl Dsp for Gate {
         self.lin_slope = lin_slope;
         for c in ch.iter_mut() {
             for (v, g) in c.iter_mut().zip(&sc) {
-                *v = (*v as f64 * *g) as f32;
+                *v *= *g;
             }
         }
         self.sc = sc;
@@ -634,7 +644,7 @@ impl Dsp for Gate {
 
 fn make_acompressor(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
-    simple(Compressor {
+    double(Compressor {
         level_in: o.num_in(&["level_in"], 1.0, 0.015625, 64.0)?,
         upward: o.choice(&["mode"], &["downward", "upward"], 0)? == 1,
         threshold: o.num_in(&["threshold"], 0.125, 0.000976563, 1.0)?,
@@ -666,7 +676,7 @@ fn make_agate(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
     // `level_sc` only matters for the side-chain variant; validate and ignore it.
     o.num_in(&["level_sc"], 1.0, 0.015625, 64.0)?;
-    simple(Gate {
+    double(Gate {
         level_in: o.num_in(&["level_in"], 1.0, 0.015625, 64.0)?,
         upward: o.choice(&["mode"], &["downward", "upward"], 0)? == 1,
         range: o.num_in(&["range"], 0.06125, 0.0, 1.0)?,
@@ -820,13 +830,13 @@ struct Compand {
     coefs: Vec<(f64, f64)>,
     volume: Vec<f64>,
     delay: usize,
-    lines: Vec<Vec<f32>>,
+    lines: Vec<Vec<f64>>,
     dpos: usize,
     /// Set while the delay line is drained at the end: the envelope stops moving.
     frozen: bool,
 }
 
-impl Dsp for Compand {
+impl Dsp64 for Compand {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         if self.attacks.len() > channels.max(1) || self.decays.len() > channels.max(1) {
             return Err(Error::arg("compand: more attack / decay values than channels"));
@@ -852,7 +862,7 @@ impl Dsp for Compand {
         self.dpos = 0;
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
         let Some(tf) = &self.transfer else { return };
         let n = ch.first().map_or(0, |c| c.len());
         for (c, x) in ch.iter_mut().enumerate() {
@@ -860,23 +870,23 @@ impl Dsp for Compand {
             let mut vol = self.volume[c];
             if self.delay == 0 {
                 for v in x.iter_mut() {
-                    let level = (*v as f64).abs();
+                    let level = v.abs();
                     let delta = level - vol;
                     vol += delta * if delta > 0.0 { att } else { dec };
-                    *v = (*v as f64 * tf.gain(vol)) as f32;
+                    *v *= tf.gain(vol);
                 }
             } else {
                 let line = &mut self.lines[c];
                 let mut pos = self.dpos;
                 for v in x.iter_mut() {
                     if !self.frozen {
-                        let level = (*v as f64).abs();
+                        let level = v.abs();
                         let delta = level - vol;
                         vol += delta * if delta > 0.0 { att } else { dec };
                     }
                     let delayed = line[pos];
                     line[pos] = *v;
-                    *v = (delayed as f64 * tf.gain(vol)) as f32;
+                    *v = delayed * tf.gain(vol);
                     pos += 1;
                     if pos == self.delay {
                         pos = 0;
@@ -970,7 +980,7 @@ fn make_compand(o: &Options) -> Result<Box<dyn Filter>> {
     if d.delay_secs > 0.0 {
         Ok(Box::new(Compensated::new(d, |d: &Compand| d.delay, |d: &mut Compand| d.frozen = true)))
     } else {
-        simple(d)
+        double(d)
     }
 }
 
@@ -1056,8 +1066,8 @@ struct Dynaudnorm {
     frame_len: usize,
     weights: Vec<f64>,
     chains: Vec<GainChain>,
-    fifo: Fifo,
-    pending: VecDeque<Vec<Vec<f32>>>,
+    fifo: FifoT<f64>,
+    pending: VecDeque<Vec<Vec<f64>>>,
     first_pts: Option<i64>,
     emitted: i64,
     dc: Vec<f64>,
@@ -1075,8 +1085,8 @@ impl Dynaudnorm {
         prev * (1.0 - f) + cur * f
     }
 
-    fn local_gain(&self, frame: &[Vec<f32>], chans: std::ops::Range<usize>) -> LocalGain {
-        let mut peak = 0f32;
+    fn local_gain(&self, frame: &[Vec<f64>], chans: std::ops::Range<usize>) -> LocalGain {
+        let mut peak = 0f64;
         let mut sq = 0f64;
         let mut n = 0usize;
         for c in &frame[chans] {
@@ -1084,11 +1094,10 @@ impl Dynaudnorm {
                 peak = peak.max(v.abs());
             }
             if self.target_rms > f64::EPSILON {
-                sq += c.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>();
+                sq += c.iter().map(|v| *v * *v).sum::<f64>();
             }
             n += c.len();
         }
-        let peak = peak as f64;
         let max_gain = self.peak / peak.max(f64::EPSILON);
         let rms_gain = if self.target_rms > f64::EPSILON {
             let rms = (sq / n.max(1) as f64).sqrt().max(f64::EPSILON);
@@ -1096,7 +1105,10 @@ impl Dynaudnorm {
         } else {
             f64::MAX
         };
-        LocalGain { gain: bound(self.max_gain, max_gain.min(rms_gain)), active: peak > self.threshold }
+        LocalGain {
+            gain: bound(self.max_gain, max_gain.min(rms_gain)),
+            active: self.threshold <= 0.0 || peak > self.threshold,
+        }
     }
 
     /// The gain a frame at the nominal peak level would get (used to pad the history
@@ -1112,7 +1124,10 @@ impl Dynaudnorm {
         let max_gain = self.peak / level.max(f64::EPSILON);
         let rms_gain =
             if self.target_rms > f64::EPSILON { self.target_rms / level.max(f64::EPSILON) } else { f64::MAX };
-        LocalGain { gain: bound(self.max_gain, max_gain.min(rms_gain)), active: level > self.threshold }
+        LocalGain {
+            gain: bound(self.max_gain, max_gain.min(rms_gain)),
+            active: self.threshold <= 0.0 || level > self.threshold,
+        }
     }
 
     fn update_history(&mut self, ci: usize, g: LocalGain) {
@@ -1185,18 +1200,18 @@ impl Dynaudnorm {
         }
     }
 
-    fn analyse(&mut self, mut frame: Vec<Vec<f32>>) {
+    fn analyse(&mut self, mut frame: Vec<Vec<f64>>) {
         let n = frame.first().map_or(0, |c| c.len());
         let first = self.first_frame;
         self.first_frame = false;
         if self.correct_dc {
             for (c, x) in frame.iter_mut().enumerate() {
-                let mean = x.iter().map(|v| *v as f64).sum::<f64>() / n.max(1) as f64;
+                let mean = x.iter().sum::<f64>() / n.max(1) as f64;
                 let prev = self.dc[c];
                 let cur = if first { mean } else { 0.1 * mean + 0.9 * prev };
                 let prev = if first { cur } else { prev };
                 for (i, v) in x.iter_mut().enumerate() {
-                    *v = (*v as f64 - self.fade(prev, cur, i)) as f32;
+                    *v -= self.fade(prev, cur, i);
                 }
                 self.dc[c] = cur;
             }
@@ -1208,7 +1223,7 @@ impl Dynaudnorm {
                 let mut sq = 0.0;
                 let mut cnt = 0usize;
                 for c in &frame[g.clone()] {
-                    sq += c.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>();
+                    sq += c.iter().map(|v| *v * *v).sum::<f64>();
                     cnt += c.len();
                 }
                 let std = (sq / (cnt.max(2) - 1) as f64).max(f64::EPSILON).sqrt();
@@ -1220,8 +1235,8 @@ impl Dynaudnorm {
                 for c in &mut frame[g] {
                     for (i, v) in c.iter_mut().enumerate() {
                         let th = self.fade(pa, ca, i);
-                        let x = *v as f64;
-                        *v = (bound(th, x.abs())).copysign(x) as f32;
+                        let x = *v;
+                        *v = (bound(th, x.abs())).copysign(x);
                     }
                 }
             }
@@ -1259,13 +1274,13 @@ impl Dynaudnorm {
                 let step = (cur - prev) / len;
                 for (i, v) in x.iter_mut().enumerate() {
                     let g = prev + step * (i + 1) as f64;
-                    *v = (*v as f64 * g) as f32;
+                    *v *= g;
                 }
             }
             let n = frame.first().map_or(0, |c| c.len());
             let pts = self.first_pts.unwrap_or(0) + self.emitted;
             self.emitted += n as i64;
-            out.push((0, audio_frame(frame, self.rate, Some(pts))));
+            out.push((0, audio_frame64(frame, self.rate, Some(pts))));
         }
     }
 }
@@ -1276,6 +1291,9 @@ impl Filter for Dynaudnorm {
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let mut i = audio_inputs(inputs, 1, "dynaudnorm")?;
@@ -1304,18 +1322,18 @@ impl Filter for Dynaudnorm {
                 min_started: false,
             })
             .collect();
-        self.fifo = Fifo::new(self.channels);
+        self.fifo = FifoT::new(self.channels);
         self.dc = vec![0.0; self.channels];
         self.comp_thresh = vec![0.0; nchains];
         i.time_base = Rational::new(1, self.rate as i64);
         Ok(vec![i])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let a = into_f32(frame)?;
+        let (a, data) = into_f64(frame)?;
         if self.first_pts.is_none() {
             self.first_pts = Some(pts_in_samples(&a).unwrap_or(0));
         }
-        self.fifo.push(crate::util::planes(&a));
+        self.fifo.push(&data);
         while self.fifo.len() >= self.frame_len {
             let f = self.fifo.pop(self.frame_len);
             self.analyse(f);
@@ -1394,7 +1412,7 @@ fn make_dynaudnorm(o: &Options) -> Result<Box<dyn Filter>> {
         frame_len: 2,
         weights: Vec::new(),
         chains: Vec::new(),
-        fifo: Fifo::new(0),
+        fifo: FifoT::new(0),
         pending: VecDeque::new(),
         first_pts: None,
         emitted: 0,
@@ -1598,9 +1616,10 @@ mod tests {
         f.command("makeup", "2").unwrap();
         assert!(f.command("bogus", "1").is_err());
         let mut out = Vec::new();
-        f.push(0, audio_frame(vec![vec![0.01; 100]], 48000, Some(0)), &mut out).unwrap();
+        f.push(0, crate::util::audio_frame(vec![vec![0.01; 100]], 48000, Some(0)), &mut out).unwrap();
         let a = out.remove(0).1.into_audio().unwrap();
-        assert_eq!(crate::util::planes(&a)[0][50], 0.02);
+        // (the dynamics work and leave in double precision)
+        assert!((a.data.to_f64()[0][50] - 0.02).abs() < 1e-8);
     }
 
     #[test]
@@ -1723,6 +1742,22 @@ mod tests {
         assert!(y[24100] < 0.2, "still recovering right after the burst");
         assert!((y[24000 + 2400 + 300] - 0.2).abs() < 1e-6, "recovered after the release time");
         assert_eq!(Limiter::new(48000, 1, 1.0, 10.0, 100.0).lookahead(), 480);
+    }
+
+    /// Without a threshold every frame counts in the smoothing, a silent one too:
+    /// the output after a pause is what ffmpeg gives (the gain is not held).
+    #[test]
+    fn dynaudnorm_without_threshold_counts_silent_frames() {
+        let r = 8000u32;
+        let mut x = sine(200.0, r, 8000, 0.1);
+        x.extend(vec![0.0; 8000]);
+        x.extend(sine(200.0, r, 8000, 0.1));
+        let a = run("dynaudnorm", "f=100:g=5", r, &[x.clone()], Chunk::Whole);
+        let b = run("dynaudnorm", "f=100:g=5:t=0.001", r, &[x.clone()], Chunk::Whole);
+        assert_eq!(a.samples(), x.len());
+        // the two differ around the pause: with a threshold the silent frames are skipped
+        let d = a.planes[0].iter().zip(&b.planes[0]).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        assert!(d > 1e-3, "threshold has no effect ({d})");
     }
 
     #[test]

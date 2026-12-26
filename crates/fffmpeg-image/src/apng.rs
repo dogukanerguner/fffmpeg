@@ -199,6 +199,7 @@ impl Demuxer for ApngDemuxer {
             time_base: TB,
             key: f.key,
             pos: None,
+            ..Default::default()
         })
     }
     fn seek(&mut self, ts_us: i64) -> Result<()> {
@@ -310,6 +311,14 @@ impl ApngMuxer {
             (ms.max((delay_us > 0) as i64) as u16, 1000)
         } else {
             (((delay_us + 500_000) / 1_000_000).min(65535) as u16, 1)
+        };
+        // in lowest terms, as ffmpeg writes it (1/25, not 40/1000)
+        let (num, den) = {
+            let (mut a, mut b) = (num.max(1), den);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            (num / a, den / a)
         };
         let mut f = [0u8; 26];
         f[..4].copy_from_slice(&self.seq.to_be_bytes());

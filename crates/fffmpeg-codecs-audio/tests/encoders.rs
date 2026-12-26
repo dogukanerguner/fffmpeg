@@ -450,7 +450,7 @@ mod mp3 {
             assert_eq!(found as i64, delay, "{what}: initial_padding must be the real decoded delay");
             assert!(snr > case.min_snr, "{what}: SNR {snr:.1} dB");
 
-            // Through the bridge's own decoder, with the delay removed by initial_padding.
+            // Through the bridge's own decoder, with the delay removed by initial_padding
             #[cfg(feature = "symphonia")]
             {
                 let mut dparams = CodecParameters::audio(CodecId::Mp3, case.rate, case.ch, SampleFormat::F32);
@@ -459,7 +459,9 @@ mod mp3 {
                 let ours = decode_all(dec.as_mut(), &packets);
                 assert_eq!(ours.errors, 0);
                 assert_eq!(ours.first_pts, Some(0), "{what}");
-                assert_eq!(ours.planes[0].len() as i64, packets.len() as i64 * spf as i64 - delay);
+                // ... and the padding of the last frame by its packet's discard_padding
+                // (gapless, as ffmpeg plays a file with a LAME tag): exactly the input.
+                assert_eq!(ours.planes[0].len() as i64, total, "{what}");
                 let own = snr_db(&input, &ours.planes, 0);
                 assert!(own > case.min_snr, "{what}: own decoder SNR {own:.1} dB");
             }

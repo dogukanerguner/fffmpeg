@@ -1,7 +1,7 @@
 //! Time-domain effects: echo, modulation effects (chorus, flanger, phaser, tremolo,
 //! vibrato), stereo tools and simple wave shapers.
-use crate::util::{desc, parse_num, simple, Ctx, Dsp, O};
-use fffmpeg_core::{Error, Filter, Options, Registry, Result};
+use crate::util::{desc, double, from_carrier, parse_num, simple, to_carrier, Ctx, Dsp, Dsp64, FrameDsp, O};
+use fffmpeg_core::{AudioData, AudioFrame, Error, Filter, Options, Registry, Result, SampleFormat};
 use std::f64::consts::PI;
 
 pub fn register(reg: &mut Registry) {
@@ -173,7 +173,7 @@ fn need_stereo(channels: usize, who: &str) -> Result<()> {
 
 /// Borrow the two channels of a stereo block.
 #[inline]
-fn stereo(ch: &mut [Vec<f32>]) -> Option<(&mut [f32], &mut [f32])> {
+fn stereo<T>(ch: &mut [Vec<T>]) -> Option<(&mut [T], &mut [T])> {
     let (a, b) = ch.split_at_mut(1);
     match (a.first_mut(), b.first_mut()) {
         (Some(l), Some(r)) => {
@@ -188,6 +188,10 @@ fn stereo(ch: &mut [Vec<f32>]) -> Option<(&mut [f32], &mut [f32])> {
 // aecho
 // ---------------------------------------------------------------------------------------
 
+/// ffmpeg's `aecho` works in the sample format of its input. The sum is formed in
+/// double precision from the input and each delayed sample times its decay, where
+/// that product has the precision C gives it (a 16/32-bit or `f32` sample times a
+/// `float` decay is a `float`); integer output is clipped and truncated.
 struct Aecho {
     in_gain: f32,
     out_gain: f32,
@@ -195,7 +199,8 @@ struct Aecho {
     decays: Vec<f32>,
     delays: Vec<usize>,
     max: usize,
-    buf: Vec<Vec<f32>>,
+    /// Delay lines, one per channel, in the units of the sample format.
+    buf: Vec<Vec<f64>>,
     pos: usize,
 }
 
@@ -216,7 +221,7 @@ fn make_aecho(o: &Options) -> Result<Box<dyn Filter>> {
             return Err(Error::arg(format!("aecho: decay {d} is out of range (0, 1]")));
         }
     }
-    simple(Aecho {
+    crate::util::native(Aecho {
         in_gain: o.num_in(&["in_gain"], 0.6, 0.0, 1.0)? as f32,
         out_gain: o.num_in(&["out_gain"], 0.3, 0.0, 1.0)? as f32,
         delays_ms,
@@ -229,22 +234,24 @@ fn make_aecho(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Aecho {
-    fn process(&mut self, ch: &mut [Vec<f32>]) {
+    fn process(&mut self, ch: &mut [Vec<f64>], fmt: SampleFormat) {
         let max = self.max;
         let mut end = self.pos;
+        let (in_gain, out_gain) = (self.in_gain as f64, self.out_gain as f64);
+        let single = fmt != SampleFormat::F64;
         for (x, buf) in ch.iter_mut().zip(self.buf.iter_mut()) {
             let mut pos = self.pos;
             for s in x.iter_mut() {
                 let input = *s;
-                let mut out = input * self.in_gain;
+                let mut out = input * in_gain;
                 for (d, g) in self.delays.iter().zip(&self.decays) {
                     let mut i = pos + max - d;
                     if i >= max {
                         i -= max;
                     }
-                    out += buf[i] * g;
+                    out += if single { (buf[i] as f32 * g) as f64 } else { buf[i] * *g as f64 };
                 }
-                *s = out * self.out_gain;
+                *s = out * out_gain;
                 buf[pos] = input;
                 pos += 1;
                 if pos == max {
@@ -257,20 +264,23 @@ impl Aecho {
     }
 }
 
-impl Dsp for Aecho {
+impl FrameDsp for Aecho {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.delays = self.delays_ms.iter().map(|d| ((d * rate as f64 / 1000.0) as usize).max(1)).collect();
         self.max = self.delays.iter().copied().max().unwrap_or(1);
         self.buf = vec![vec![0.0; self.max]; channels];
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
-        self.process(ch);
+    fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
+        let fmt = a.data.format();
+        let mut ch = to_carrier(&a.data);
+        self.process(&mut ch, fmt);
+        a.data = from_carrier(ch, fmt);
     }
-    fn tail(&mut self) -> Vec<Vec<f32>> {
-        let mut t = vec![vec![0.0f32; self.max]; self.buf.len()];
-        self.process(&mut t);
-        t
+    fn tail(&mut self, fmt: SampleFormat) -> Option<AudioData> {
+        let mut t = vec![vec![0.0f64; self.max]; self.buf.len()];
+        self.process(&mut t, fmt);
+        Some(from_carrier(t, fmt))
     }
 }
 
@@ -419,7 +429,7 @@ fn make_flanger(o: &Options) -> Result<Box<dyn Filter>> {
     delay_gain /= 1.0 + delay_gain;
     // The wet path is attenuated to balance the feedback.
     delay_gain *= 1.0 - feedback_gain.abs();
-    simple(Flanger {
+    double(Flanger {
         delay_min: o.num_in(&["delay"], 0.0, 0.0, 30.0)? / 1000.0,
         delay_depth: o.num_in(&["depth"], 2.0, 0.0, 10.0)? / 1000.0,
         feedback_gain,
@@ -438,7 +448,7 @@ fn make_flanger(o: &Options) -> Result<Box<dyn Filter>> {
     })
 }
 
-impl Dsp for Flanger {
+impl Dsp64 for Flanger {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         let r = rate as f64;
         self.max = ((self.delay_min + self.delay_depth) * r + 2.5) as usize;
@@ -453,27 +463,32 @@ impl Dsp for Flanger {
         self.last = vec![0.0; channels];
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
         let n = ch.first().map_or(0, |c| c.len());
         let max = self.max;
         let llen = self.lfo.len();
         for (c, (x, buf)) in ch.iter_mut().zip(self.buf.iter_mut()).enumerate() {
             let mut pos = self.pos;
             let mut lfo_pos = self.lfo_pos;
-            let shift = (c as f64 * llen as f64 * self.channel_phase + 0.5) as usize;
+            let shift = (c as f64 * llen as f64 * self.channel_phase + 0.5) as usize % llen;
             let mut last = self.last[c];
+            // an index below twice the length, brought back into the buffer (a
+            // division for every one of them costs more than the rest of the sample)
+            let wrap = |i: usize, len: usize| if i >= len { i - len } else { i };
             for s in x.iter_mut() {
-                pos = (pos + max - 1) % max;
+                pos = if pos == 0 { max - 1 } else { pos - 1 };
                 let input = *s as f64;
-                let delay = self.lfo[(lfo_pos + shift) % llen] as f64;
-                let int_delay = delay.floor();
+                let delay = self.lfo[wrap(lfo_pos + shift, llen)] as f64;
+                // the delay is not negative and at most `max - 2`: cutting the
+                // fraction off is `floor`
+                let id = (delay as usize).min(max - 2);
+                let int_delay = id as f64;
                 let frac = delay - int_delay;
-                let id = int_delay as usize;
                 buf[pos] = input + last * self.feedback_gain;
-                let d0 = buf[(pos + id) % max];
-                let d1 = buf[(pos + id + 1) % max];
+                let d0 = buf[wrap(pos + id, max)];
+                let d1 = buf[wrap(pos + id + 1, max)];
                 let delayed = if self.quadratic {
-                    let d2 = buf[(pos + id + 2) % max] - d0;
+                    let d2 = buf[wrap(pos + id + 2, max)] - d0;
                     let d1 = d1 - d0;
                     let a = d2 * 0.5 - d1;
                     let b = d1 * 2.0 - d2 * 0.5;
@@ -482,7 +497,7 @@ impl Dsp for Flanger {
                     d0 + (d1 - d0) * frac
                 };
                 last = delayed;
-                *s = (input * self.in_gain + delayed * self.delay_gain) as f32;
+                *s = input * self.in_gain + delayed * self.delay_gain;
                 lfo_pos += 1;
                 if lfo_pos == llen {
                     lfo_pos = 0;
@@ -582,7 +597,7 @@ struct Tremolo {
 
 fn make_tremolo(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
-    simple(Tremolo {
+    double(Tremolo {
         freq: o.num_in(&["f"], 5.0, 0.1, 20000.0)?,
         depth: o.num_in(&["d"], 0.5, 0.0, 1.0)?,
         table: Vec::new(),
@@ -590,7 +605,7 @@ fn make_tremolo(o: &Options) -> Result<Box<dyn Filter>> {
     })
 }
 
-impl Dsp for Tremolo {
+impl Dsp64 for Tremolo {
     fn setup(&mut self, rate: u32, _channels: usize) -> Result<()> {
         let r = rate as f64;
         let size = lrint(r / self.freq + 0.5).max(1) as usize;
@@ -599,13 +614,13 @@ impl Dsp for Tremolo {
             (0..size).map(|i| (2.0 * PI * i as f64 * self.freq / r).cos() * (1.0 - offset.abs()) + offset).collect();
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
         let n = ch.first().map_or(0, |c| c.len());
         let size = self.table.len();
         for x in ch.iter_mut() {
             let mut idx = self.index;
             for s in x.iter_mut() {
-                *s = (*s as f64 * self.table[idx]) as f32;
+                *s *= self.table[idx];
                 idx += 1;
                 if idx == size {
                     idx = 0;
@@ -629,7 +644,7 @@ struct Vibrato {
 
 fn make_vibrato(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
-    simple(Vibrato {
+    double(Vibrato {
         freq: o.num_in(&["f"], 5.0, 0.1, 20000.0)?,
         depth: o.num_in(&["d"], 0.5, 0.0, 1.0)?,
         table: Vec::new(),
@@ -639,7 +654,7 @@ fn make_vibrato(o: &Options) -> Result<Box<dyn Filter>> {
     })
 }
 
-impl Dsp for Vibrato {
+impl Dsp64 for Vibrato {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         let r = rate as f64;
         let size = lrint(r * 0.005 + 0.5).max(1) as usize;
@@ -648,7 +663,7 @@ impl Dsp for Vibrato {
         self.buf = vec![vec![0.0; size]; channels];
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
         let n = ch.first().map_or(0, |c| c.len());
         let size = self.buf.first().map_or(1, |b| b.len());
         let tlen = self.table.len();
@@ -668,7 +683,7 @@ impl Dsp for Vibrato {
                     i2 -= size;
                 }
                 let input = *s as f64;
-                *s = (buf[i1] + frac * (buf[i2] - buf[i1])) as f32;
+                *s = buf[i1] + frac * (buf[i2] - buf[i1]);
                 buf[pos] = input;
                 pos += 1;
                 if pos == size {
@@ -823,7 +838,7 @@ fn make_stereotools(o: &Options) -> Result<Box<dyn Filter>> {
     const BM: &[&str] = &["balance", "amplitude", "power"];
     let lv = |n: &str| o.num_in(&[n], 1.0, 0.015625, 64.0);
     let bal = |n: &str| o.num_in(&[n], 0.0, -1.0, 1.0);
-    simple(StereoTools {
+    double(StereoTools {
         level_in: lv("level_in")?,
         level_out: lv("level_out")?,
         balance_in: bal("balance_in")?,
@@ -871,7 +886,7 @@ fn balance_gains(mode: usize, bal: f64) -> (f64, f64) {
     }
 }
 
-impl Dsp for StereoTools {
+impl Dsp64 for StereoTools {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         need_stereo(channels, "stereotools")?;
         self.rate = rate as f64;
@@ -880,7 +895,7 @@ impl Dsp for StereoTools {
         self.buf = vec![0.0; len];
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
         let Some((cl, cr)) = stereo(ch) else { return };
         let sb = if self.base < 0.0 { self.base * 0.5 } else { self.base };
         let sbal = 1.0 + self.sbal;
@@ -973,8 +988,8 @@ impl Dsp for StereoTools {
             l = a * pc - b * ps;
             r = a * ps + b * pc;
             pos = (pos + 2) % len;
-            *xl = (l * self.level_out * bol) as f32;
-            *xr = (r * self.level_out * bor) as f32;
+            *xl = l * self.level_out * bol;
+            *xr = r * self.level_out * bor;
         }
         self.pos = pos;
     }
@@ -1204,7 +1219,7 @@ struct Haas {
 fn make_haas(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
     let lv = |n: &str| o.num_in(&[n], 1.0, 0.015625, 64.0);
-    simple(Haas {
+    double(Haas {
         level_in: lv("level_in")?,
         level_out: lv("level_out")?,
         side_gain: lv("side_gain")?,
@@ -1220,7 +1235,7 @@ fn make_haas(o: &Options) -> Result<Box<dyn Filter>> {
     })
 }
 
-impl Dsp for Haas {
+impl Dsp64 for Haas {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         need_stereo(channels, "haas")?;
         let min = (rate as f64 * 0.051) as usize;
@@ -1230,7 +1245,7 @@ impl Dsp for Haas {
         }
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
         let Some((cl, cr)) = stereo(ch) else { return };
         let mask = self.buf.len() - 1;
         let sign = |p: bool| if p { -1.0 } else { 1.0 };
@@ -1256,8 +1271,8 @@ impl Dsp for Haas {
             let s1 = self.buf[(pos + mask + 1 - self.delay[1]) & mask] * g1;
             let side_l = s1 * b1 - s0 * b0;
             let side_r = s0 * (1.0 - b0) - s1 * (1.0 - b1);
-            *xl = ((mid_out + side_l) * self.level_out) as f32;
-            *xr = ((mid_out + side_r) * self.level_out) as f32;
+            *xl = (mid_out + side_l) * self.level_out;
+            *xr = (mid_out + side_r) * self.level_out;
             pos = (pos + 1) & mask;
         }
         self.pos = pos;

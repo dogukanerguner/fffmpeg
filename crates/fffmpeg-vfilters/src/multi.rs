@@ -80,8 +80,31 @@ fn parse_eof_action(o: &Options) -> Result<(EofAction, bool)> {
     Ok((action, util::get_bool(o, &["shortest"], false)))
 }
 
+/// The time base ffmpeg's frame synchroniser selects for two inputs: the largest one
+/// that both time bases are whole multiples of (1/10 and 1/25 give 1/50).
+pub(crate) fn common_time_base(a: Rational, b: Rational) -> Rational {
+    fn gcd(mut a: i128, mut b: i128) -> i128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.abs()
+    }
+    if a.num <= 0 || a.den <= 0 || b.num <= 0 || b.den <= 0 {
+        return a;
+    }
+    let num = gcd(a.num as i128 * b.den as i128, b.num as i128 * a.den as i128);
+    let den = a.den as i128 * b.den as i128;
+    let g = gcd(num, den).max(1);
+    match (i64::try_from(num / g), i64::try_from(den / g)) {
+        (Ok(n), Ok(d)) if n > 0 && d > 0 => Rational::new(n, d),
+        _ => a,
+    }
+}
+
 /// Pairs every frame of the main input with the latest frame of the secondary input
-/// whose timestamp is not later (ffmpeg's "framesync" for two inputs).
+/// whose timestamp is not later (ffmpeg's "framesync" for two inputs). When the main
+/// input ends first and the action is `repeat`, its last frame goes on with every
+/// further frame of the secondary input.
 struct DualSync {
     main: VecDeque<VideoFrame>,
     sec: VecDeque<VideoFrame>,
@@ -91,6 +114,10 @@ struct DualSync {
     action: EofAction,
     shortest: bool,
     done: bool,
+    /// The last frame of the main input (kept once the input has ended).
+    last_main: Option<VideoFrame>,
+    /// Time base of the frames handed out, when it is not the main input's.
+    out_tb: Option<Rational>,
 }
 
 impl DualSync {
@@ -103,6 +130,8 @@ impl DualSync {
             action,
             shortest,
             done: false,
+            last_main: None,
+            out_tb: None,
         }
     }
     fn reset(&mut self) {
@@ -111,6 +140,7 @@ impl DualSync {
         self.cur = None;
         self.eof = [false; 2];
         self.done = false;
+        self.last_main = None;
     }
     fn push(&mut self, pad: usize, f: VideoFrame) {
         if self.done {
@@ -122,20 +152,32 @@ impl DualSync {
             self.sec.push_back(f);
         }
     }
-    /// Next main frame that can be processed, and whether `cur` applies to it.
+    /// Does the last main frame go on after the end of the main input?
+    fn has_tail(&self) -> bool {
+        self.action == EofAction::Repeat && !self.shortest
+    }
+    fn retime(&self, mut m: VideoFrame) -> VideoFrame {
+        if let Some(tb) = self.out_tb {
+            if tb != m.time_base {
+                m.pts = m.pts.map(|p| fffmpeg_core::rational::rescale(p, m.time_base, tb));
+                m.duration = 1;
+                m.time_base = tb;
+            }
+        }
+        m
+    }
+    /// Next frame that can be processed, and whether `cur` applies to it.
     fn pop(&mut self) -> Option<(VideoFrame, bool)> {
         if self.done {
             return None;
         }
         let Some(m) = self.main.front() else {
-            if self.eof[0] {
-                self.done = true;
-            }
-            return None;
+            return if self.eof[0] { self.pop_tail() } else { None };
         };
         while self.sec.front().map_or(false, |s| cmp_frames(s, m) != Ordering::Greater) {
             self.cur = self.sec.pop_front();
         }
+        let sec_over = self.eof[1] && self.sec.is_empty();
         if self.sec.is_empty() {
             if !self.eof[1] {
                 return None; // the next secondary frame decides
@@ -153,11 +195,51 @@ impl DualSync {
                 }
             }
         }
-        let m = self.main.pop_front().unwrap();
-        Some((m, self.cur.is_some()))
+        // The last main frame is needed again when the secondary input outlives the main
+        // one: hold a lone frame back until its successor or the end of the input is known.
+        if self.has_tail() && !sec_over && self.main.len() == 1 {
+            if !self.eof[0] {
+                return None;
+            }
+            self.last_main = self.main.front().cloned();
+        }
+        let m = self.main.pop_front()?;
+        Some((self.retime(m), self.cur.is_some()))
+    }
+    /// After the end of the main input: its last frame with every later secondary frame.
+    fn pop_tail(&mut self) -> Option<(VideoFrame, bool)> {
+        let Some(last) = self.last_main.as_ref().filter(|_| self.has_tail()) else {
+            self.done = true;
+            return None;
+        };
+        loop {
+            let Some(s) = self.sec.pop_front() else {
+                if self.eof[1] {
+                    self.done = true;
+                }
+                return None;
+            };
+            let later = cmp_frames(&s, last) == Ordering::Greater;
+            if later {
+                let mut m = last.clone();
+                let tb = self.out_tb.unwrap_or(m.time_base);
+                m.pts = s.pts.map(|p| fffmpeg_core::rational::rescale(p, s.time_base, tb));
+                m.time_base = tb;
+                self.cur = Some(s);
+                return Some((m, true));
+            }
+            self.cur = Some(s);
+        }
     }
     fn is_done(&self) -> bool {
-        self.done || (self.eof[0] && self.main.is_empty())
+        if self.done {
+            return true;
+        }
+        if !(self.eof[0] && self.main.is_empty()) {
+            return false;
+        }
+        // The tail goes on while the secondary input has frames.
+        !(self.has_tail() && self.last_main.is_some() && !(self.eof[1] && self.sec.is_empty()))
     }
 }
 
@@ -186,7 +268,12 @@ pub struct Overlay {
     n: u64,
     main_fmt: PixelFormat,
     pos: (i64, i64),
+    /// Timeline editing: whether the main frame being pushed is to be composed.
+    enabled: bool,
 }
+
+/// Marks a main frame that arrived while the filter was disabled (`enable=`).
+const OVERLAY_OFF: &str = "\u{0}overlay.disabled";
 
 pub fn make_overlay(o: &Options) -> Result<Box<dyn Filter>> {
     let format = match get(o, &["format"]).unwrap_or("yuv420") {
@@ -214,6 +301,7 @@ pub fn make_overlay(o: &Options) -> Result<Box<dyn Filter>> {
         n: 0,
         main_fmt: PixelFormat::Yuv420p,
         pos: (0, 0),
+        enabled: true,
     }))
 }
 
@@ -363,7 +451,9 @@ pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
 impl Overlay {
     fn eval_pos(&mut self, t: f64) {
         let v = &mut self.vars;
-        v[12] = self.n as f64;
+        // Measured on ffmpeg 8.1: with eval=frame the first frame already sees n = 1
+        // (`y=n*2` puts the first picture at 2), with eval=init n is 0.
+        v[12] = if self.eval_frame { self.n as f64 + 1.0 } else { self.n as f64 };
         v[14] = t;
         v[8] = f64::NAN;
         v[9] = f64::NAN;
@@ -384,6 +474,17 @@ impl Overlay {
             util::check_frame(&m, "overlay")?;
             if m.format != self.main_fmt && !overlay_main_formats(OvFormat::Auto).contains(&m.format) {
                 return Err(Error::unsupported(format!("overlay: unsupported main pixel format {}", m.format)));
+            }
+            let mut with = with;
+            if m.metadata.as_ref().is_some_and(|md| md.0.iter().any(|(k, _)| k == OVERLAY_OFF)) {
+                let slot = &mut m.metadata;
+                if let Some(md) = slot {
+                    md.0.retain(|(k, _)| k != OVERLAY_OFF);
+                    if md.0.is_empty() {
+                        *slot = None;
+                    }
+                }
+                with = false;
             }
             if with {
                 let ov = self.sync.cur.as_ref().unwrap();
@@ -413,6 +514,10 @@ impl Overlay {
 impl Filter for Overlay {
     fn inputs(&self) -> Vec<MediaType> {
         vec![MediaType::Video, MediaType::Video]
+    }
+    fn set_enabled(&mut self, enabled: bool) -> bool {
+        self.enabled = enabled;
+        true
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Video]
@@ -470,6 +575,8 @@ impl Filter for Overlay {
                 f = pixconv::convert(&f, want)?;
             }
             f = util::tight(f);
+        } else if !self.enabled {
+            fffmpeg_core::frame::meta_set(&mut f.metadata, OVERLAY_OFF, "1");
         }
         self.sync.push(pad.min(1), f);
         self.process(out)
@@ -1088,10 +1195,149 @@ fn blend_lut(mode: &str, opacity: f64) -> Option<Vec<u8>> {
     Some(lut)
 }
 
-pub struct Blend {
+const BLEND_VARS: &[&str] = &["X", "Y", "W", "H", "SW", "SH", "T", "N", "A", "B", "TOP", "BOTTOM"];
+
+/// Mode, opacity and expression of the four components.
+struct BlendParams {
     modes: [String; 4],
     opacity: [f64; 4],
+    /// `cN_expr` / `all_expr`: replaces mode and opacity of its component.
+    exprs: [Option<Expr>; 4],
     luts: Vec<Option<Vec<u8>>>,
+}
+
+impl BlendParams {
+    fn configure(&mut self, fmt: PixelFormat, name: &str) -> Result<()> {
+        let planes = fmt.desc().planes as usize;
+        if self.exprs.iter().any(|e| e.is_some()) && planes == 1 && fmt != PixelFormat::Gray8 {
+            return Err(Error::unsupported(format!("{name}: expressions need a planar pixel format (got {fmt})")));
+        }
+        // Packed formats have one plane holding every component: one mode for all.
+        self.luts = (0..planes).map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)])).collect();
+        Ok(())
+    }
+
+    /// `top = f(top, bottom)` plane by plane; `n` counts the output frames from 0.
+    fn apply(&self, top: &mut VideoFrame, bottom: &VideoFrame, n: i64) {
+        let planes = top.format.desc().planes as usize;
+        let t = top.pts.map_or(f64::NAN, |p| p as f64 * top.time_base.as_f64());
+        for p in 0..planes.min(top.planes.len()).min(bottom.planes.len()) {
+            let rb = top.format.plane_row_bytes(p, top.width);
+            let rows = top.format.plane_height(p, top.height);
+            let (sw, sh) = (rb as f64 / top.width.max(1) as f64, rows as f64 / top.height.max(1) as f64);
+            let (tp, bp) = (&mut top.planes[p], &bottom.planes[p]);
+            let (ts, bs) = (tp.stride, bp.stride);
+            if let Some(e) = &self.exprs[p.min(3)] {
+                // ffmpeg numbers the frames from 1 here and stores the value like a C cast to
+                // uint8 (truncated, wrapping). st()/ld() start afresh on every row; ffmpeg
+                // keeps them per thread slice, which depends on the number of threads.
+                let row = |(y, trow): (usize, &mut [u8])| {
+                    let Some(brow) = bp.data.get(y * bs..y * bs + rb) else { return };
+                    let mut st = fffmpeg_core::expr::ExprState::new();
+                    let mut v = [0.0, y as f64, rb as f64, rows as f64, sw, sh, t, (n + 1) as f64, 0.0, 0.0, 0.0, 0.0];
+                    for (x, (tv, &b)) in trow[..rb].iter_mut().zip(brow).enumerate() {
+                        v[0] = x as f64;
+                        v[8] = *tv as f64;
+                        v[9] = b as f64;
+                        v[10] = v[8];
+                        v[11] = v[9];
+                        let r = e.eval_state(&v, &mut st);
+                        *tv = if r.is_finite() { r as i64 as u8 } else { 0 };
+                    }
+                };
+                tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
+                continue;
+            }
+            let Some(lut) = self.luts.get(p).and_then(|l| l.as_ref()) else { continue };
+            let row = |(y, trow): (usize, &mut [u8])| {
+                let Some(brow) = bp.data.get(y * bs..y * bs + rb) else { return };
+                for (t, &b) in trow[..rb].iter_mut().zip(brow) {
+                    *t = lut[((*t as usize) << 8) | b as usize];
+                }
+            };
+            if rb * rows >= PAR_PIXELS {
+                tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
+            } else {
+                tp.data.chunks_mut(ts).take(rows).enumerate().for_each(row);
+            }
+        }
+    }
+}
+
+/// The `cN_mode` / `all_mode` and `cN_opacity` / `all_opacity` options of blend and tblend.
+fn parse_blend_modes(o: &Options, name: &str) -> Result<BlendParams> {
+    // Two modes have a second name.
+    let canonical = |m: &str| match m {
+        "addition128" => "grainmerge".to_string(),
+        "difference128" => "grainextract".to_string(),
+        m => m.to_string(),
+    };
+    let all_mode = canonical(get(o, &["all_mode"]).unwrap_or("normal"));
+    let all_opacity = util::get_f64(o, &["all_opacity"], 1.0)?;
+    let all_expr = get(o, &["all_expr"]);
+    let mut modes: [String; 4] = Default::default();
+    let mut opacity = [1.0; 4];
+    let mut exprs: [Option<Expr>; 4] = Default::default();
+    for i in 0..4 {
+        let m = o.get(&format!("c{i}_mode")).map(canonical).unwrap_or_else(|| all_mode.clone());
+        if !BLEND_MODES.contains(&m.as_str()) {
+            return Err(Error::arg(format!("{name}: unknown mode '{m}'")));
+        }
+        modes[i] = m;
+        opacity[i] = util::get_f64(o, &[&format!("c{i}_opacity")], all_opacity)?.clamp(0.0, 1.0);
+        if let Some(e) = o.get(&format!("c{i}_expr")).or(all_expr) {
+            exprs[i] = Some(Expr::parse(e, BLEND_VARS)?);
+        }
+    }
+    Ok(BlendParams { modes, opacity, exprs, luts: Vec::new() })
+}
+
+/// `tblend`: every frame blended with its predecessor (the first frame is dropped).
+pub struct TBlend {
+    params: BlendParams,
+    prev: Option<VideoFrame>,
+    n: i64,
+}
+
+pub fn make_tblend(o: &Options) -> Result<Box<dyn Filter>> {
+    Ok(Box::new(TBlend { params: parse_blend_modes(o, "tblend")?, prev: None, n: 0 }))
+}
+
+impl Filter for TBlend {
+    crate::geom::one_in_one_out!();
+    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
+        Some(blend_formats())
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let a = inputs.first().ok_or_else(|| Error::arg("tblend: needs an input"))?;
+        if !blend_formats().contains(&a.pix_fmt) {
+            return Err(Error::unsupported(format!("tblend: unsupported pixel format {}", a.pix_fmt)));
+        }
+        self.params.configure(a.pix_fmt, "tblend")?;
+        self.prev = None;
+        self.n = 0;
+        Ok(vec![a.clone()])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let f = frame.into_video()?;
+        util::check_frame(&f, "tblend")?;
+        if let Some(prev) = self.prev.take() {
+            if prev.format == f.format && (prev.width, prev.height) == (f.width, f.height) {
+                // The current frame is the top layer, its predecessor the bottom one.
+                let mut top = f.clone();
+                self.params.apply(&mut top, &prev, self.n);
+                self.n += 1;
+                out.push((0, Frame::Video(top)));
+            }
+        }
+        self.prev = Some(f);
+        Ok(())
+    }
+}
+
+pub struct Blend {
+    params: BlendParams,
+    n: i64,
     sync: DualSync,
     format: PixelFormat,
     size: (usize, usize),
@@ -1102,26 +1348,11 @@ fn blend_formats() -> Vec<PixelFormat> {
 }
 
 pub fn make_blend(o: &Options) -> Result<Box<dyn Filter>> {
-    if ["all_expr", "c0_expr", "c1_expr", "c2_expr", "c3_expr"].iter().any(|k| o.contains(k)) {
-        return Err(Error::unsupported("blend: per-pixel expressions (*_expr) are not supported"));
-    }
-    let all_mode = get(o, &["all_mode"]).unwrap_or("normal").to_string();
-    let all_opacity = util::get_f64(o, &["all_opacity"], 1.0)?;
-    let mut modes: [String; 4] = Default::default();
-    let mut opacity = [1.0; 4];
-    for i in 0..4 {
-        let m = o.get(&format!("c{i}_mode")).unwrap_or(&all_mode).to_string();
-        if !BLEND_MODES.contains(&m.as_str()) {
-            return Err(Error::arg(format!("blend: unknown mode '{m}'")));
-        }
-        modes[i] = m;
-        opacity[i] = util::get_f64(o, &[&format!("c{i}_opacity")], all_opacity)?.clamp(0.0, 1.0);
-    }
+    let params = parse_blend_modes(o, "blend")?;
     let (action, shortest) = parse_eof_action(o)?;
     Ok(Box::new(Blend {
-        modes,
-        opacity,
-        luts: Vec::new(),
+        params,
+        n: 0,
         sync: DualSync::new(action, shortest),
         format: PixelFormat::Yuv420p,
         size: (0, 0),
@@ -1136,26 +1367,9 @@ impl Blend {
                 if top.format != bottom.format || (top.width, top.height) != (bottom.width, bottom.height) {
                     return Err(Error::invalid("blend: the two inputs must have the same size and pixel format"));
                 }
-                let n = top.format.desc().planes as usize;
-                for p in 0..n.min(top.planes.len()) {
-                    let Some(lut) = self.luts.get(p).and_then(|l| l.as_ref()) else { continue };
-                    let rb = top.format.plane_row_bytes(p, top.width);
-                    let rows = top.format.plane_height(p, top.height);
-                    let (tp, bp) = (&mut top.planes[p], &bottom.planes[p]);
-                    let (ts, bs) = (tp.stride, bp.stride);
-                    let row = |(y, trow): (usize, &mut [u8])| {
-                        let brow = &bp.data[y * bs..y * bs + rb];
-                        for (t, &b) in trow[..rb].iter_mut().zip(brow) {
-                            *t = lut[((*t as usize) << 8) | b as usize];
-                        }
-                    };
-                    if rb * rows >= PAR_PIXELS {
-                        tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
-                    } else {
-                        tp.data.chunks_mut(ts).take(rows).enumerate().for_each(row);
-                    }
-                }
+                self.params.apply(&mut top, bottom, self.n);
             }
+            self.n += 1;
             out.push((0, Frame::Video(top)));
         }
         Ok(())
@@ -1188,11 +1402,14 @@ impl Filter for Blend {
         }
         self.format = a.pix_fmt;
         self.size = (a.width, a.height);
-        let planes = a.pix_fmt.desc().planes as usize;
-        // Packed formats have one plane holding every component: one mode for all.
-        self.luts = (0..planes).map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)])).collect();
+        self.params.configure(a.pix_fmt, "blend")?;
+        self.n = 0;
         self.sync.reset();
-        Ok(vec![a.clone()])
+        // The output runs on the time base both inputs fit in.
+        let mut l = a.clone();
+        l.time_base = common_time_base(a.time_base, b.time_base);
+        self.sync.out_tb = Some(l.time_base);
+        Ok(vec![l])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let mut f = frame.into_video()?;
@@ -1318,6 +1535,14 @@ impl Concat {
 }
 
 impl Filter for Concat {
+    /// Every segment's audio stream `k` takes the format of the first segment's.
+    fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
+        let per = self.per_seg().max(1);
+        (pad >= per).then_some((pad % per, true))
+    }
+    fn audio_format_pref(&self) -> fffmpeg_core::AudioFormatPref {
+        fffmpeg_core::AudioFormatPref::Input
+    }
     fn inputs(&self) -> Vec<MediaType> {
         let mut v = Vec::with_capacity(self.n * self.per_seg());
         for _ in 0..self.n {
@@ -2016,6 +2241,28 @@ mod tests {
         assert_eq!(reds(&out), vec![0, 0, 50, 50, 90]);
         let (_, out) = run_n("overlay", "format=rgb:shortest=1", &[main.clone(), ov.clone()]);
         assert_eq!(reds(&out), vec![0, 0, 50, 50, 90]);
+        // The secondary input outlives the main one: the last main frame goes on with every
+        // later overlay frame (timestamps rounded into the main time base); not with shortest.
+        let tb = |mut f: VideoFrame, pts: i64, den: i64| {
+            f.pts = Some(pts);
+            f.time_base = Rational::new(1, den);
+            f
+        };
+        let short: Vec<VideoFrame> =
+            (0..2).map(|i| tb(flat(PixelFormat::Rgb24, 2, 2, [0, 0, 0, 255]), i, 10)).collect();
+        let long: Vec<VideoFrame> =
+            (0..10).map(|i| tb(flat(PixelFormat::Rgba, 2, 2, [10 * i as u8 + 5, 0, 0, 255]), i, 25)).collect();
+        let (_, out) = run_n("overlay", "format=rgb", &[short.clone(), long.clone()]);
+        assert_eq!(reds(&out), vec![5, 25, 35, 45, 55, 65, 75, 85, 95]);
+        assert_eq!(out.iter().map(|(_, f)| f.pts.unwrap()).collect::<Vec<_>>(), vec![0, 1, 1, 2, 2, 2, 3, 3, 4]);
+        for args in ["format=rgb:shortest=1", "format=rgb:eof_action=endall", "format=rgb:eof_action=pass"] {
+            let (_, out) = run_n("overlay", args, &[short.clone(), long.clone()]);
+            assert_eq!(reds(&out), vec![5, 25], "{args}");
+        }
+        // blend runs on the common time base of its inputs.
+        assert_eq!(common_time_base(Rational::new(1, 10), Rational::new(1, 25)), Rational::new(1, 50));
+        assert_eq!(common_time_base(Rational::new(1, 12800), Rational::new(1, 25)), Rational::new(1, 12800));
+        assert_eq!(common_time_base(Rational::new(1001, 30000), Rational::new(1, 25)), Rational::new(1, 30000));
         // x can follow n.
         let wide: Vec<VideoFrame> = (0..3)
             .map(|i| {
@@ -2034,7 +2281,8 @@ mod tests {
         let (_, out) = run_n("overlay", "x=n:format=rgb", &[wide, dot]);
         for (i, (_, f)) in out.iter().enumerate() {
             let lit: Vec<usize> = (0..4).filter(|x| f.planes[0].data[x * 3] == 255).collect();
-            assert_eq!(lit, vec![i]);
+            // n counts from 1 with eval=frame (as ffmpeg does).
+            assert_eq!(lit, vec![i + 1]);
         }
     }
 
@@ -2108,7 +2356,35 @@ mod tests {
             assert_eq!(v.len(), 4, "{m}");
         }
         assert!(reg().make_filter("blend", "all_mode=bogus").is_err());
-        assert!(reg().make_filter("blend", "all_expr=A").is_err());
+        assert!(reg().make_filter("blend", "all_expr=A+").is_err());
+        // Expressions: stored like a C cast (truncated, wrapping), N counts from 1, X/Y/W/H
+        // are those of the plane.
+        let mut t = VideoFrame::new(PixelFormat::Yuv420p, 8, 4);
+        t.planes[0].data.fill(200);
+        t.planes[2].data.fill(77);
+        let mut b = t.clone();
+        b.planes[0].data.fill(100);
+        let (_, out) = run_n("blend", "c0_expr=A+B+N+X/2:c1_expr=W+SW*100", &[vec![t.clone()], vec![b]]);
+        let f = &out[0].1;
+        // 200 + 100 + 1 + 3/2 = 302.5 -> 302 -> 46 as a byte.
+        assert_eq!(f.planes[0].data[3], 46);
+        assert_eq!(f.planes[1].data[0], 4 + 50);
+        assert_eq!(f.planes[2].data, t.planes[2].data);
+        assert!(reg().make_filter("blend", "all_mode=difference128").is_ok());
+        // tblend: frame n over frame n-1, the first frame is dropped.
+        let frames: Vec<VideoFrame> = (0..3u8)
+            .map(|i| {
+                let mut f = VideoFrame::new(PixelFormat::Gray8, 4, 4);
+                f.planes[0].data.fill(10 + 20 * i);
+                f.pts = Some(i as i64);
+                f
+            })
+            .collect();
+        let (_, out) = run_n("tblend", "all_mode=subtract", &[frames]);
+        assert_eq!(out.len(), 2);
+        // subtract is max(top - bottom, 0) with the current frame on top.
+        assert_eq!((out[0].1.pts, out[0].1.planes[0].data[0]), (Some(1), 20));
+        assert!(reg().make_filter("tblend", "all_mode=bogus").is_err());
         // Per-plane modes.
         let t = flat(PixelFormat::Yuv444p, 2, 2, [255, 255, 255, 255]);
         let b = flat(PixelFormat::Yuv444p, 2, 2, [0, 0, 0, 255]);

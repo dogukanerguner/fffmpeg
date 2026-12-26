@@ -21,6 +21,12 @@ pub struct Packet {
     pub key: bool,
     /// Byte position in the source, when known.
     pub pos: Option<u64>,
+    /// Samples to drop from the end of this audio packet's decoded output (at the stream's
+    /// sample rate; 48 kHz for Opus), 0 = none: Matroska `DiscardPadding`, the end padding
+    /// of an MP3 LAME tag, the final granule position of an Ogg stream. `duration` is
+    /// shortened as well, but a coarse time base (Matroska: 1 ms) cannot say it exactly.
+    /// Construct packets with `..Default::default()` so that new fields do not break.
+    pub discard_padding: u32,
 }
 
 impl Packet {
@@ -82,6 +88,25 @@ pub struct CodecParameters {
     pub frame_size: u32,
     /// Samples to discard at the start of the decoded stream (encoder delay).
     pub initial_padding: u32,
+    /// How the source signalled `initial_padding` (and a shortened last packet).
+    pub padding_source: PaddingSource,
+}
+
+/// Where the encoder delay of a stream is stored. Decoders do not care (they drop
+/// `initial_padding` samples either way); muxers do when a stream is copied: ffmpeg only
+/// writes codec level delay elements (Matroska `CodecDelay`) for [`PaddingSource::Codec`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaddingSource {
+    /// A property of the coded stream: an encoder's delay, the Opus pre-skip, Matroska
+    /// `CodecDelay`.
+    #[default]
+    Codec,
+    /// An MP4 edit list: the priming packets have negative timestamps and the last packet
+    /// a shortened duration; nothing else says so.
+    EditList,
+    /// Per-file gapless information of an elementary stream (the Xing/LAME header of an
+    /// MP3 file): the first packet starts at 0 and the stream start time is the delay.
+    FrameHeader,
 }
 
 impl CodecParameters {
@@ -108,6 +133,7 @@ impl CodecParameters {
             block_align: 0,
             frame_size: 0,
             initial_padding: 0,
+            padding_source: PaddingSource::Codec,
         }
     }
     pub fn video(codec_id: CodecId, width: usize, height: usize, pix_fmt: PixelFormat) -> CodecParameters {

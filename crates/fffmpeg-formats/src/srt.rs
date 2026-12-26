@@ -109,10 +109,8 @@ impl Muxer for SrtMuxer {
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
         let payload = convert_packet(self.codec, CodecId::Subrip, &packet.data, self.index)?;
         let text = String::from_utf8_lossy(&payload);
+        // (an event without text is written too, as ffmpeg does)
         let text = text.trim_end_matches(['\r', '\n']);
-        if text.is_empty() {
-            return Ok(());
-        }
         self.index += 1;
         let (start, end) = packet_times_ms(packet);
         let s = format!("{}\n{} --> {}\n{}\n\n", self.index, fmt_time(start), fmt_time(end), text);

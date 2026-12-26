@@ -10,7 +10,7 @@
 //! This is the only module of the crate that contains `unsafe` code. Each vector
 //! kernel checks the slice lengths it is about to touch before its first load.
 use crate::cpu::Tier;
-use crate::pixfmt::ColorInfo;
+use crate::pixfmt::{ColorInfo, ColorMatrix};
 
 /// The x86-64 tier the kernels of this process run with; a constant elsewhere (the
 /// NEON kernels do not dispatch at run time).
@@ -41,50 +41,156 @@ fn clip8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
-/// Fixed point (14 bit) YUV → RGB coefficients.
+/// Which of swscale's 8-bit YUV → RGB conversions a [`Yuv2Rgb`] reproduces. ffmpeg's
+/// automatically inserted scaler picks one from the picture's geometry, and each has
+/// its own rounding; all three are reproduced bit for bit (the numbers were fitted to
+/// the output of ffmpeg 8.1 for every (Y, U, V) triple).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum YuvModel {
+    /// 16-bit vector arithmetic: `(((Y - o) * cy >> 12) + (chroma terms >> 12) + 1) >> 1`,
+    /// every product truncated on its own. Horizontally subsampled chroma, a width
+    /// that is a multiple of 16 and an even height.
+    Arith,
+    /// The table driven conversion: a luma index shifted by per-chroma offsets into one
+    /// clipped ramp. Horizontally subsampled chroma, any other geometry.
+    Table,
+    /// Full chroma resolution (4:4:4 sources): one sum with 13 fraction bits, rounded
+    /// once; sums of 512 and more wrap to zero.
+    Full,
+}
+
+/// swscale's 16.16 limited-range chroma coefficients (V→R, U→B, U→G, V→G).
+fn sws_coefficients(color: &ColorInfo) -> [i64; 4] {
+    match color.matrix {
+        ColorMatrix::Unspecified | ColorMatrix::Bt601 => [104_597, 132_201, 25_675, 53_279],
+        ColorMatrix::Bt709 => [117_489, 138_438, 13_975, 34_925],
+        ColorMatrix::Bt2020 => [110_013, 140_363, 12_277, 42_626],
+    }
+}
+
+/// Fixed point YUV → RGB coefficients of one [`YuvModel`].
 pub(super) struct Yuv2Rgb {
+    pub(super) model: YuvModel,
     yoff: i32,
-    yk: i32,
+    /// 13 bit coefficients of `Arith` and `Full`; `gu` and `gv` are negative.
+    cy: i32,
     rv: i32,
     gu: i32,
     gv: i32,
     bu: i32,
-    /// The coefficients fit the 16-bit lanes the vector kernel multiplies with.
+    /// `Table`: the 16.16 luma step, the rounding term of the ramp and the 16.16 index
+    /// steps per chroma code (V→R, U→G, V→G, U→B).
+    tcy: i32,
+    tr: i32,
+    tk: [i32; 4],
+    /// The coefficients fit the 16-bit lanes the vector kernels multiply with.
     #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
     simd: bool,
 }
 
 impl Yuv2Rgb {
-    pub(super) fn new(color: &ColorInfo) -> Yuv2Rgb {
-        let (kr, kb) = color.matrix.coefficients();
-        let kg = 1.0 - kr - kb;
-        let (ys, cs, yoff): (f64, f64, i32) =
-            if color.is_full() { (1.0, 1.0, 0) } else { (255.0 / 219.0, 255.0 / 224.0, 16) };
-        let s: f64 = 16384.0;
+    pub(super) fn new(color: &ColorInfo, model: YuvModel) -> Yuv2Rgb {
+        let [mut crv, mut cbu, mut cgu, mut cgv] = sws_coefficients(color);
+        let full = color.is_full();
+        let (yoff, cy16): (i32, i64) = if full { (0, 65536) } else { (16, 65536 * 255 / 219) };
+        if full {
+            for c in [&mut crv, &mut cbu, &mut cgu, &mut cgv] {
+                *c = *c * 224 / 255;
+            }
+        }
+        // Index steps of the table conversion: truncating division, green negative.
+        let step = |c: i64| ((c * 65536 + 32768) / cy16) as i32;
+        let r13 = |c: i64| ((c + 4) >> 3) as i32;
         let mut k = Yuv2Rgb {
+            model,
             yoff,
-            yk: (ys * s).round() as i32,
-            rv: (cs * 2.0 * (1.0 - kr) * s).round() as i32,
-            gu: (cs * 2.0 * (1.0 - kb) * kb / kg * s).round() as i32,
-            gv: (cs * 2.0 * (1.0 - kr) * kr / kg * s).round() as i32,
-            bu: (cs * 2.0 * (1.0 - kb) * s).round() as i32,
+            cy: if full { 8192 } else { 9539 },
+            rv: r13(crv),
+            // the green coefficients are rounded as the negative numbers they are
+            gu: r13(-cgu),
+            gv: r13(-cgv),
+            bu: r13(cbu),
+            tcy: cy16 as i32,
+            // The ramp is anchored on a whole index: 32768 for full range, and
+            // 342 * cy - (384 + 16) * 65536 + 32768 for limited range.
+            tr: if full { 32768 } else { 342 * cy16 as i32 - (400 << 16) + 32768 },
+            tk: [step(crv), step(-cgu), step(-cgv), step(cbu)],
             simd: false,
         };
         let i16_ok = |v: i32| (0..=i16::MAX as i32).contains(&v);
-        k.simd = i16_ok(k.yk) && i16_ok(k.rv) && i16_ok(k.gu) && i16_ok(k.gv) && (0..=0xffff).contains(&k.bu);
+        k.simd = match model {
+            // `Full`: red and green must stay below the wrap, only blue is checked for it.
+            YuvModel::Full => {
+                [k.cy, k.rv, -k.gu, -k.gv, k.bu].into_iter().all(i16_ok)
+                    && (255 - yoff) * k.cy + 127 * k.rv + 4096 < 1 << 22
+            }
+            YuvModel::Arith => [k.cy, k.rv, -k.gu, -k.gv, k.bu].into_iter().all(i16_ok),
+            YuvModel::Table => {
+                (65536..98304).contains(&k.tcy) && k.tk.into_iter().all(|v| (-131072..131072).contains(&v))
+            }
+        };
         k
+    }
+
+    /// Index offset of chroma code `c` for table step `i` (0..4).
+    #[inline(always)]
+    fn offset(&self, i: usize, c: i32) -> i32 {
+        ((c * self.tk[i]) >> 16) - (self.tk[i] >> 9)
+    }
+
+    /// The clipped ramp of the table conversion at index `k`.
+    #[inline(always)]
+    fn ramp(&self, k: i32) -> u8 {
+        clip8(((k - self.yoff) * self.tcy + self.tr) >> 16)
     }
 
     #[inline(always)]
     fn rgb(&self, y: u8, u: u8, v: u8) -> (u8, u8, u8) {
-        let c = (y as i32 - self.yoff) * self.yk + 8192;
-        let d = u as i32 - 128;
-        let e = v as i32 - 128;
-        (clip8((c + self.rv * e) >> 14), clip8((c - self.gu * d - self.gv * e) >> 14), clip8((c + self.bu * d) >> 14))
+        let (y, u, v) = (y as i32, u as i32, v as i32);
+        let (d, e) = (u - 128, v - 128);
+        match self.model {
+            YuvModel::Arith => {
+                let a = ((y - self.yoff) * self.cy) >> 12;
+                (
+                    clip8((a + ((e * self.rv) >> 12) + 1) >> 1),
+                    clip8((a + ((d * self.gu) >> 12) + ((e * self.gv) >> 12) + 1) >> 1),
+                    clip8((a + ((d * self.bu) >> 12) + 1) >> 1),
+                )
+            }
+            YuvModel::Table => (
+                self.ramp(y + self.offset(0, v)),
+                self.ramp(y + self.offset(1, u) + self.offset(2, v)),
+                self.ramp(y + self.offset(3, u)),
+            ),
+            YuvModel::Full => {
+                let a = (y - self.yoff) * self.cy + 4096;
+                let out = |s: i32| if s >= 1 << 22 { 0 } else { clip8(s >> 13) };
+                (out(a + e * self.rv), out(a + d * self.gu + e * self.gv), out(a + d * self.bu))
+            }
+        }
     }
 }
 
+/// What swscale adds to a 15-bit RGB → YUV dot product on top of half a unit: its
+/// input stage rounds to 14 bits with it before the output stage rounds to 8, which
+/// amounts to one rounding with `(1 << 14) + RGB_BIAS`.
+const RGB_BIAS: i32 = 256;
+
+/// swscale's RGB → full-range gray ([`Rgb2Yuv::luma_only`]): the 15-bit limited-range
+/// dot product is brought to 14 bits (`GRAY_BIAS` holds the offset of 16 and the
+/// rounding), and `(x * GRAY_MUL - GRAY_SUB) >> 21` expands that to 0..=255.
+const GRAY_SHIFT: i32 = 9;
+const GRAY_BIAS: i32 = (16 << 15) + RGB_BIAS;
+const GRAY_MUL: i32 = 38156;
+const GRAY_SUB: i32 = 38_035_712;
+
 /// Fixed point RGB → YUV coefficients: 15 bit, or 16-bit luma in [`Rgb2Yuv::luma_only`].
+///
+/// The 15-bit BT.601 limited-range conversion is swscale's bit for bit: its
+/// coefficients (from the rounded matrix 0.299 / 0.587 / 0.114, -0.169 / -0.331 / 0.5,
+/// 0.5 / -0.419 / -0.081) and its rounding. Luma and 4:4:4 chroma therefore match
+/// ffmpeg exactly; subsampled chroma is the mean of the block here, where swscale
+/// filters vertically.
 pub(super) struct Rgb2Yuv {
     yoff: i32,
     /// Fraction bits of the luma coefficients (15 or 16).
@@ -123,6 +229,11 @@ impl Rgb2Yuv {
             vb: f(-kb / (2.0 * (1.0 - kr)) * cs),
             simd: false,
         };
+        if !color.is_full() && matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601) {
+            (k.yr, k.yg, k.yb) = (8414, 16519, 3208);
+            (k.ur, k.ug, k.ub) = (-4865, -9528, 14392);
+            (k.vr, k.vg, k.vb) = (14392, -12061, -2332);
+        }
         let luma_ok = |v: i32| (0..=i16::MAX as i32).contains(&v);
         let chroma_ok = |v: i32| (i16::MIN as i32..=i16::MAX as i32).contains(&v);
         k.simd = luma_ok(k.yr)
@@ -134,7 +245,12 @@ impl Rgb2Yuv {
 
     #[inline(always)]
     fn y(&self, r: i32, g: i32, b: i32) -> u8 {
-        let round = 1 << (self.yshift - 1);
+        if self.yshift == GRAY_SHIFT {
+            // 14-bit limited-range luma, then its expansion to full range
+            let x = (self.yr * r + self.yg * g + self.yb * b + GRAY_BIAS) >> GRAY_SHIFT;
+            return clip8((x * GRAY_MUL - GRAY_SUB) >> 21);
+        }
+        let round = (1 << (self.yshift - 1)) + if self.yshift == 15 { RGB_BIAS } else { 0 };
         clip8(((self.yr * r + self.yg * g + self.yb * b + round) >> self.yshift) + self.yoff)
     }
 
@@ -145,9 +261,9 @@ impl Rgb2Yuv {
     fn uv(&self, sr: i32, sg: i32, sb: i32, n: i32) -> (u8, u8) {
         let scale = |dot: i32| {
             let c = if n & (n - 1) == 0 {
-                (dot + (n << 14)) >> (15 + n.trailing_zeros())
+                (dot + n * ((1 << 14) + RGB_BIAS)) >> (15 + n.trailing_zeros())
             } else {
-                (dot + (n << 14)).div_euclid(n << 15)
+                (dot + n * ((1 << 14) + RGB_BIAS)).div_euclid(n << 15)
             };
             clip8(c + 128)
         };
@@ -157,8 +273,18 @@ impl Rgb2Yuv {
     /// Coefficients for conversions whose whole output is luma (RGB → gray): 16
     /// fraction bits, and the rounding spread so that the three add up to the exact
     /// gain, which keeps gray input exactly gray.
+    ///
+    /// Full-range BT.601 gray is computed the way swscale does, bit for bit: the
+    /// limited-range luma with 14 bits, then the expansion to full range.
     pub(super) fn luma_only(color: &ColorInfo) -> Rgb2Yuv {
         let mut k = Rgb2Yuv::new(color);
+        if color.is_full() && matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601) {
+            (k.yr, k.yg, k.yb) = (8414, 16519, 3208);
+            k.yshift = GRAY_SHIFT;
+            k.yoff = 0;
+            k.simd = true;
+            return k;
+        }
         let (kr, kb) = color.matrix.coefficients();
         let ys = if color.is_full() { 1.0 } else { 219.0 / 255.0 };
         let f = |v: f64| (v * 65536.0).round() as i32;
@@ -553,7 +679,7 @@ pub(super) fn gray_to_rgb_row(lut: &[u8; 256], src: &[u8], dst: &mut [u8], lay: 
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
-    use super::{Rgb2Yuv, RgbLayout, Yuv2Rgb};
+    use super::{Rgb2Yuv, RgbLayout, Yuv2Rgb, YuvModel};
     use core::arch::aarch64::*;
 
     /// Run `$f` monomorphised for the pixel layout; unknown layouts convert nothing
@@ -593,6 +719,10 @@ mod neon {
 
     // ---- YUV → RGB ----
 
+    fn yuv_layout_ok(lay: RgbLayout) -> bool {
+        lay.a == if lay.bpp == 4 { Some(6 - lay.r - lay.g - lay.b) } else { None }
+    }
+
     pub(super) fn yuv_to_rgb_row(
         k: &Yuv2Rgb,
         y: &[u8],
@@ -602,15 +732,209 @@ mod neon {
         dst: &mut [u8],
         lay: RgbLayout,
     ) -> usize {
-        if lay.a != if lay.bpp == 4 { Some(6 - lay.r - lay.g - lay.b) } else { None } {
+        if !yuv_layout_ok(lay) {
             return 0;
         }
-        if hsub {
-            by_layout!(lay, yuv_to_rgb, [true,], (k, y, u, v, dst))
-        } else {
-            by_layout!(lay, yuv_to_rgb, [false,], (k, y, u, v, dst))
+        match (k.model, hsub) {
+            (YuvModel::Full, true) => by_layout!(lay, yuv_to_rgb, [true,], (k, y, u, v, dst)),
+            (YuvModel::Full, false) => by_layout!(lay, yuv_to_rgb, [false,], (k, y, u, v, dst)),
+            (YuvModel::Arith, true) => by_layout!(lay, yuv16_rows, [false, 1,], (k, [y], u, v, [dst])),
+            (YuvModel::Table, true) => by_layout!(lay, yuv16_rows, [true, 1,], (k, [y], u, v, [dst])),
+            _ => 0,
         }
     }
+
+    pub(super) fn yuv_to_rgb_row_pair(
+        k: &Yuv2Rgb,
+        y: [&[u8]; 2],
+        u: &[u8],
+        v: &[u8],
+        dst: [&mut [u8]; 2],
+        lay: RgbLayout,
+    ) -> usize {
+        if !yuv_layout_ok(lay) {
+            return 0;
+        }
+        match k.model {
+            YuvModel::Full => by_layout!(lay, yuv_to_rgb_pair, [], (k, y, u, v, dst)),
+            YuvModel::Arith => by_layout!(lay, yuv16_rows, [false, 2,], (k, y, u, v, dst)),
+            YuvModel::Table => by_layout!(lay, yuv16_rows, [true, 2,], (k, y, u, v, dst)),
+        }
+    }
+
+    // -- the 16-bit kernels: `Arith` and `Table`, horizontally subsampled chroma --
+
+    /// Chroma terms of 8 chroma samples, one 16-bit lane each.
+    #[derive(Clone, Copy)]
+    struct Terms16 {
+        r: int16x8_t,
+        g: int16x8_t,
+        b: int16x8_t,
+    }
+
+    struct Yuv16 {
+        yoff: int16x8_t,
+        // Arith
+        cy: int16x8_t,
+        rv: int16x8_t,
+        gu: int16x8_t,
+        gv: int16x8_t,
+        bu: int16x8_t,
+        // Table: low words and high parts of the index steps, their constants, and
+        // the ramp (low word of the luma step, rounding term split in two)
+        klo: [uint16x8_t; 4],
+        khi: [int16x8_t; 4],
+        kc: [int16x8_t; 4],
+        cylo: int16x8_t,
+        rlo: uint16x8_t,
+        rhi: int16x8_t,
+    }
+
+    impl Yuv16 {
+        #[inline(always)]
+        unsafe fn new(k: &Yuv2Rgb) -> Yuv16 {
+            let klo = |i: usize| vdupq_n_u16(k.tk[i] as u16);
+            let khi = |i: usize| vdupq_n_s16((k.tk[i] >> 16) as i16);
+            let kc = |i: usize| vdupq_n_s16(-(k.tk[i] >> 9) as i16);
+            Yuv16 {
+                yoff: vdupq_n_s16(k.yoff as i16),
+                cy: vdupq_n_s16(k.cy as i16),
+                rv: vdupq_n_s16(k.rv as i16),
+                gu: vdupq_n_s16(k.gu as i16),
+                gv: vdupq_n_s16(k.gv as i16),
+                bu: vdupq_n_s16(k.bu as i16),
+                klo: [klo(0), klo(1), klo(2), klo(3)],
+                khi: [khi(0), khi(1), khi(2), khi(3)],
+                kc: [kc(0), kc(1), kc(2), kc(3)],
+                cylo: vdupq_n_s16((k.tcy - 65536) as i16),
+                rlo: vdupq_n_u16(k.tr as u16),
+                rhi: vdupq_n_s16((k.tr >> 16) as i16),
+            }
+        }
+
+        /// `(c * K >> 16) - (K >> 9)` of table step `i` for 8 chroma codes.
+        #[inline(always)]
+        unsafe fn offset(&self, i: usize, c: uint16x8_t) -> int16x8_t {
+            let hi = vcombine_u16(
+                vshrn_n_u32::<16>(vmull_u16(vget_low_u16(c), vget_low_u16(self.klo[i]))),
+                vshrn_n_u32::<16>(vmull_high_u16(c, self.klo[i])),
+            );
+            let c = vreinterpretq_s16_u16(c);
+            vaddq_s16(vmlaq_s16(self.kc[i], c, self.khi[i]), vreinterpretq_s16_u16(hi))
+        }
+
+        /// Chroma terms of 8 samples.
+        #[inline(always)]
+        unsafe fn chroma<const TABLE: bool>(&self, u: uint16x8_t, v: uint16x8_t) -> Terms16 {
+            if TABLE {
+                Terms16 {
+                    r: vsubq_s16(self.offset(0, v), self.yoff),
+                    g: vsubq_s16(vaddq_s16(self.offset(1, u), self.offset(2, v)), self.yoff),
+                    b: vsubq_s16(self.offset(3, u), self.yoff),
+                }
+            } else {
+                let mid = vdupq_n_s16(128);
+                let d = vshlq_n_s16::<3>(vsubq_s16(vreinterpretq_s16_u16(u), mid));
+                let e = vshlq_n_s16::<3>(vsubq_s16(vreinterpretq_s16_u16(v), mid));
+                Terms16 {
+                    r: vqdmulhq_s16(e, self.rv),
+                    g: vaddq_s16(vqdmulhq_s16(d, self.gu), vqdmulhq_s16(e, self.gv)),
+                    b: vqdmulhq_s16(d, self.bu),
+                }
+            }
+        }
+
+        /// The luma part of 8 pixels (`Arith`), or the pixels themselves (`Table`).
+        #[inline(always)]
+        unsafe fn luma<const TABLE: bool>(&self, y: uint16x8_t) -> int16x8_t {
+            let y = vreinterpretq_s16_u16(y);
+            if TABLE {
+                y
+            } else {
+                vqdmulhq_s16(vshlq_n_s16::<3>(vsubq_s16(y, self.yoff)), self.cy)
+            }
+        }
+
+        /// One component of 8 pixels from their luma part and chroma term.
+        #[inline(always)]
+        unsafe fn finish<const TABLE: bool>(&self, y: int16x8_t, t: int16x8_t) -> uint8x8_t {
+            let k = vaddq_s16(y, t);
+            if TABLE {
+                // ((k * cy + r) >> 16 with cy = 65536 + cylo: k + high word of
+                // (k * cylo + rlo) + rhi; the carry of the low words is found by
+                // comparing the sum with one of its terms.
+                let hi = vshrq_n_s16::<1>(vqdmulhq_s16(k, self.cylo));
+                let lo = vreinterpretq_u16_s16(vmulq_s16(k, self.cylo));
+                let carry = vcltq_u16(vaddq_u16(lo, self.rlo), lo);
+                let v = vsubq_s16(vaddq_s16(vaddq_s16(k, hi), self.rhi), vreinterpretq_s16_u16(carry));
+                vqmovun_s16(v)
+            } else {
+                vqrshrun_n_s16::<1>(k)
+            }
+        }
+    }
+
+    /// `ROWS` rows (1, or 2 sharing one chroma row) of `y[0].len()` pixels with
+    /// horizontally subsampled chroma.
+    fn yuv16_rows<
+        const TABLE: bool,
+        const ROWS: usize,
+        const BPP: usize,
+        const R: usize,
+        const G: usize,
+        const B: usize,
+    >(
+        k: &Yuv2Rgb,
+        y: [&[u8]; ROWS],
+        u: &[u8],
+        v: &[u8],
+        dst: [&mut [u8]; ROWS],
+    ) -> usize {
+        let w = y[0].len();
+        let cwidth = w.div_ceil(2);
+        assert!(u.len() >= cwidth && v.len() >= cwidth);
+        for r in 0..ROWS {
+            assert!(y[r].len() == w && dst[r].len() >= w * BPP);
+        }
+        let mut x = 0;
+        // SAFETY: each iteration reads 16 luma samples at x from every row and 8 chroma
+        // samples at x / 2, and writes 16 pixels at x to every destination row; all
+        // inside the lengths asserted above because x + 16 <= w.
+        unsafe {
+            let c = Yuv16::new(k);
+            let low_byte = vdupq_n_u16(0x00ff);
+            while x + 16 <= w {
+                let t = c.chroma::<TABLE>(
+                    vmovl_u8(vld1_u8(u.as_ptr().add(x / 2))),
+                    vmovl_u8(vld1_u8(v.as_ptr().add(x / 2))),
+                );
+                for r in 0..ROWS {
+                    // even pixels in the low bytes of the 16-bit lanes, odd pixels in the high bytes
+                    let yy = vreinterpretq_u16_u8(vld1q_u8(y[r].as_ptr().add(x)));
+                    let ye = c.luma::<TABLE>(vandq_u16(yy, low_byte));
+                    let yo = c.luma::<TABLE>(vshrq_n_u16::<8>(yy));
+                    let px = |t: int16x8_t| {
+                        let (e, o) = (c.finish::<TABLE>(ye, t), c.finish::<TABLE>(yo, t));
+                        vcombine_u8(vzip1_u8(e, o), vzip2_u8(e, o))
+                    };
+                    let mut out = [vdupq_n_u8(255); 4];
+                    out[R] = px(t.r);
+                    out[G] = px(t.g);
+                    out[B] = px(t.b);
+                    let p = dst[r].as_mut_ptr().add(x * BPP);
+                    if BPP == 3 {
+                        vst3q_u8(p, uint8x16x3_t(out[0], out[1], out[2]));
+                    } else {
+                        vst4q_u8(p, uint8x16x4_t(out[0], out[1], out[2], out[3]));
+                    }
+                }
+                x += 16;
+            }
+        }
+        x
+    }
+
+    // -- the 32-bit kernel: `Full` --
 
     /// Chroma contributions to R, G and B for 8 samples, as two halves each.
     #[derive(Clone, Copy)]
@@ -621,34 +945,34 @@ mod neon {
     }
 
     struct YuvConsts {
-        yk: uint16x8_t,
+        cy: uint16x8_t,
         bias: uint32x4_t,
         rv: int16x8_t,
-        ngu: int16x8_t,
-        ngv: int16x8_t,
-        bu_lo: int16x8_t,
+        gu: int16x8_t,
+        gv: int16x8_t,
+        bu: int16x8_t,
     }
 
     impl YuvConsts {
         #[inline(always)]
         unsafe fn new(k: &Yuv2Rgb) -> YuvConsts {
             YuvConsts {
-                yk: vdupq_n_u16(k.yk as u16),
-                // (y - yoff) * yk + 8192 = y * yk + bias, in wrapping 32-bit arithmetic
-                bias: vdupq_n_u32((8192 - k.yoff * k.yk) as u32),
+                cy: vdupq_n_u16(k.cy as u16),
+                // (y - yoff) * cy + 4096 = y * cy + bias, in wrapping 32-bit arithmetic
+                bias: vdupq_n_u32((4096 - k.yoff * k.cy) as u32),
                 rv: vdupq_n_s16(k.rv as i16),
-                ngu: vdupq_n_s16(-k.gu as i16),
-                ngv: vdupq_n_s16(-k.gv as i16),
-                bu_lo: vdupq_n_s16((k.bu - 32768) as i16),
+                gu: vdupq_n_s16(k.gu as i16),
+                gv: vdupq_n_s16(k.gv as i16),
+                bu: vdupq_n_s16(k.bu as i16),
             }
         }
 
-        /// `(y - yoff) * yk + 8192` for 8 luma samples held in 16-bit lanes.
+        /// `(y - yoff) * cy + 4096` for 8 luma samples held in 16-bit lanes.
         #[inline(always)]
         unsafe fn luma(&self, y: uint16x8_t) -> [int32x4_t; 2] {
             [
-                vreinterpretq_s32_u32(vmlal_u16(self.bias, vget_low_u16(y), vget_low_u16(self.yk))),
-                vreinterpretq_s32_u32(vmlal_high_u16(self.bias, y, self.yk)),
+                vreinterpretq_s32_u32(vmlal_u16(self.bias, vget_low_u16(y), vget_low_u16(self.cy))),
+                vreinterpretq_s32_u32(vmlal_high_u16(self.bias, y, self.cy)),
             ]
         }
 
@@ -659,23 +983,30 @@ mod neon {
             Terms {
                 r: [vmull_s16(el, vget_low_s16(self.rv)), vmull_high_s16(e, self.rv)],
                 g: [
-                    vmlal_s16(vmull_s16(dl, vget_low_s16(self.ngu)), el, vget_low_s16(self.ngv)),
-                    vmlal_high_s16(vmull_high_s16(d, self.ngu), e, self.ngv),
+                    vmlal_s16(vmull_s16(dl, vget_low_s16(self.gu)), el, vget_low_s16(self.gv)),
+                    vmlal_high_s16(vmull_high_s16(d, self.gu), e, self.gv),
                 ],
-                // bu may exceed i16: bu * d = (bu - 32768) * d + (d << 15)
-                b: [
-                    vmlal_s16(vshll_n_s16::<15>(dl), dl, vget_low_s16(self.bu_lo)),
-                    vmlal_high_s16(vshll_high_n_s16::<15>(d), d, self.bu_lo),
-                ],
+                b: [vmull_s16(dl, vget_low_s16(self.bu)), vmull_high_s16(d, self.bu)],
             }
         }
     }
 
-    /// `clip8((luma + term) >> 14)` for the 8 even and the 8 odd pixels, re-interleaved.
+    /// `clip8((luma + term) >> 13)` for the 8 even and the 8 odd pixels, re-interleaved;
+    /// with `WRAP`, results of 512 and more become 0.
     #[inline(always)]
-    unsafe fn finish(ce: [int32x4_t; 2], co: [int32x4_t; 2], te: [int32x4_t; 2], to: [int32x4_t; 2]) -> uint8x16_t {
-        let e = vqshrun_high_n_s32::<14>(vqshrun_n_s32::<14>(vaddq_s32(ce[0], te[0])), vaddq_s32(ce[1], te[1]));
-        let o = vqshrun_high_n_s32::<14>(vqshrun_n_s32::<14>(vaddq_s32(co[0], to[0])), vaddq_s32(co[1], to[1]));
+    unsafe fn finish<const WRAP: bool>(
+        ce: [int32x4_t; 2],
+        co: [int32x4_t; 2],
+        te: [int32x4_t; 2],
+        to: [int32x4_t; 2],
+    ) -> uint8x16_t {
+        let mut e = vqshrun_high_n_s32::<13>(vqshrun_n_s32::<13>(vaddq_s32(ce[0], te[0])), vaddq_s32(ce[1], te[1]));
+        let mut o = vqshrun_high_n_s32::<13>(vqshrun_n_s32::<13>(vaddq_s32(co[0], to[0])), vaddq_s32(co[1], to[1]));
+        if WRAP {
+            let limit = vdupq_n_u16(512);
+            e = vbicq_u16(e, vcgeq_u16(e, limit));
+            o = vbicq_u16(o, vcgeq_u16(o, limit));
+        }
         let (e, o) = (vqmovn_u16(e), vqmovn_u16(o));
         vcombine_u8(vzip1_u8(e, o), vzip2_u8(e, o))
     }
@@ -697,9 +1028,9 @@ mod neon {
         let ce = c.luma(vandq_u16(yy, vdupq_n_u16(0x00ff)));
         let co = c.luma(vshrq_n_u16::<8>(yy));
         let mut out = [vdupq_n_u8(255); 4];
-        out[R] = finish(ce, co, te.r, to.r);
-        out[G] = finish(ce, co, te.g, to.g);
-        out[B] = finish(ce, co, te.b, to.b);
+        out[R] = finish::<false>(ce, co, te.r, to.r);
+        out[G] = finish::<false>(ce, co, te.g, to.g);
+        out[B] = finish::<true>(ce, co, te.b, to.b);
         if BPP == 3 {
             vst3q_u8(p, uint8x16x3_t(out[0], out[1], out[2]));
         } else {
@@ -780,25 +1111,13 @@ mod neon {
         x
     }
 
-    pub(super) fn yuv_to_rgb_row_pair(
-        k: &Yuv2Rgb,
-        y: [&[u8]; 2],
-        u: &[u8],
-        v: &[u8],
-        dst: [&mut [u8]; 2],
-        lay: RgbLayout,
-    ) -> usize {
-        if lay.a != if lay.bpp == 4 { Some(6 - lay.r - lay.g - lay.b) } else { None } {
-            return 0;
-        }
-        by_layout!(lay, yuv_to_rgb_pair, [], (k, y, u, v, dst))
-    }
-
     // ---- RGB → YUV ----
 
     pub(super) fn rgb_to_y_row(k: &Rgb2Yuv, src: &[u8], lay: RgbLayout, dst: &mut [u8]) -> usize {
         if k.yshift == 16 {
             by_layout!(lay, rgb_to_y, [16,], (k, src, dst))
+        } else if k.yshift == super::GRAY_SHIFT {
+            by_layout!(lay, rgb_to_y, [9,], (k, src, dst))
         } else {
             by_layout!(lay, rgb_to_y, [15,], (k, src, dst))
         }
@@ -817,12 +1136,26 @@ mod neon {
         unsafe {
             let (cr, cg, cb) = (vdupq_n_u16(k.yr as u16), vdupq_n_u16(k.yg as u16), vdupq_n_u16(k.yb as u16));
             let off = vdupq_n_u16(k.yoff as u16);
+            let bias = vdupq_n_u32(match SHIFT {
+                15 => super::RGB_BIAS as u32,
+                super::GRAY_SHIFT => super::GRAY_BIAS as u32,
+                _ => 0,
+            });
+            let (gmul, gsub) = (vdupq_n_u32(super::GRAY_MUL as u32), vdupq_n_u32(super::GRAY_SUB as u32));
+            // the second stage of the gray conversion; its result is in 0..=255
+            let gray = |d: uint32x4_t| -> uint16x4_t {
+                let x = vshrq_n_u32::<{ super::GRAY_SHIFT }>(d);
+                vmovn_u32(vshrq_n_u32::<21>(vsubq_u32(vmulq_u32(x, gmul), gsub)))
+            };
             let half = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| -> uint8x8_t {
                 let (r, g, b) = (vmovl_u8(r), vmovl_u8(g), vmovl_u8(b));
-                let lo = vmull_u16(vget_low_u16(r), vget_low_u16(cr));
+                let lo = vmlal_u16(bias, vget_low_u16(r), vget_low_u16(cr));
                 let lo = vmlal_u16(lo, vget_low_u16(g), vget_low_u16(cg));
                 let lo = vmlal_u16(lo, vget_low_u16(b), vget_low_u16(cb));
-                let hi = vmlal_high_u16(vmlal_high_u16(vmull_high_u16(r, cr), g, cg), b, cb);
+                let hi = vmlal_high_u16(vmlal_high_u16(vmlal_high_u16(bias, r, cr), g, cg), b, cb);
+                if SHIFT == super::GRAY_SHIFT {
+                    return vqmovn_u16(vcombine_u16(gray(lo), gray(hi)));
+                }
                 let y = vrshrn_high_n_u32::<SHIFT>(vrshrn_n_u32::<SHIFT>(lo), hi);
                 vqmovn_u16(vaddq_u16(y, off))
             };
@@ -872,6 +1205,7 @@ mod neon {
     #[inline(always)]
     unsafe fn uv8(
         c: &UvConsts,
+        bias: int32x4_t,
         shift: int32x4_t,
         r: uint16x8_t,
         g: uint16x8_t,
@@ -881,8 +1215,9 @@ mod neon {
         let (rl, gl, bl) = (vget_low_s16(r), vget_low_s16(g), vget_low_s16(b));
         let mid = vdupq_n_s16(128);
         let one = |kr: int16x8_t, kg: int16x8_t, kb: int16x8_t| -> uint8x8_t {
-            let lo = vmlal_s16(vmlal_s16(vmull_s16(rl, vget_low_s16(kr)), gl, vget_low_s16(kg)), bl, vget_low_s16(kb));
-            let hi = vmlal_high_s16(vmlal_high_s16(vmull_high_s16(r, kr), g, kg), b, kb);
+            let lo =
+                vmlal_s16(vmlal_s16(vmlal_s16(bias, rl, vget_low_s16(kr)), gl, vget_low_s16(kg)), bl, vget_low_s16(kb));
+            let hi = vmlal_high_s16(vmlal_high_s16(vmlal_high_s16(bias, r, kr), g, kg), b, kb);
             let s = vmovn_high_s32(vmovn_s32(vrshlq_s32(lo, shift)), vrshlq_s32(hi, shift));
             vqmovun_s16(vaddq_s16(s, mid))
         };
@@ -914,7 +1249,9 @@ mod neon {
                 vg: vdupq_n_s16(k.vg as i16),
                 vb: vdupq_n_s16(k.vb as i16),
             };
-            let shift = vdupq_n_s32(-(15 + HSUB as i32 + row1.is_some() as i32));
+            let log = HSUB as i32 + row1.is_some() as i32;
+            let shift = vdupq_n_s32(-(15 + log));
+            let bias = vdupq_n_s32(super::RGB_BIAS << log);
             while x + 16 <= w {
                 let (r0, g0, b0) = load_rgb::<BPP, R, G, B>(row0.as_ptr().add(x * BPP));
                 if HSUB {
@@ -925,7 +1262,7 @@ mod neon {
                         g = vpadalq_u8(g, g1);
                         b = vpadalq_u8(b, b1);
                     }
-                    let (uu, vv) = uv8(&c, shift, r, g, b);
+                    let (uu, vv) = uv8(&c, bias, shift, r, g, b);
                     vst1_u8(u.as_mut_ptr().add(x / 2), uu);
                     vst1_u8(v.as_mut_ptr().add(x / 2), vv);
                 } else {
@@ -941,8 +1278,8 @@ mod neon {
                         gh = vaddw_high_u8(gh, g1);
                         bh = vaddw_high_u8(bh, b1);
                     }
-                    let (ul, vl) = uv8(&c, shift, rl, gl, bl);
-                    let (uh, vh) = uv8(&c, shift, rh, gh, bh);
+                    let (ul, vl) = uv8(&c, bias, shift, rl, gl, bl);
+                    let (uh, vh) = uv8(&c, bias, shift, rh, gh, bh);
                     vst1q_u8(u.as_mut_ptr().add(x), vcombine_u8(ul, uh));
                     vst1q_u8(v.as_mut_ptr().add(x), vcombine_u8(vl, vh));
                 }
@@ -1094,7 +1431,7 @@ mod x86 {
     //!
     //! All arithmetic is exact integer arithmetic on the same values as the scalar
     //! code (32-bit sums through `pmaddwd`), so every tier yields the same bytes.
-    use super::{Rgb2Yuv, RgbLayout, Yuv2Rgb};
+    use super::{Rgb2Yuv, RgbLayout, Yuv2Rgb, YuvModel};
     use crate::cpu::Tier;
     use core::arch::x86_64::*;
 
@@ -1131,6 +1468,20 @@ mod x86 {
         unsafe fn add32(self, o: Self) -> Self;
         unsafe fn avg16(self, o: Self) -> Self;
         unsafe fn madd(self, o: Self) -> Self;
+        /// `self & !o`.
+        unsafe fn andnot(self, o: Self) -> Self;
+        unsafe fn mullo16(self, o: Self) -> Self;
+        /// High words of the signed / unsigned 16-bit products.
+        unsafe fn mulhi16(self, o: Self) -> Self;
+        unsafe fn mulhiu16(self, o: Self) -> Self;
+        unsafe fn min16(self, o: Self) -> Self;
+        unsafe fn max16(self, o: Self) -> Self;
+        unsafe fn cmpgt16(self, o: Self) -> Self;
+        unsafe fn cmpeq16(self, o: Self) -> Self;
+        /// Unsigned saturating subtraction of 16-bit words.
+        unsafe fn subsu16(self, o: Self) -> Self;
+        unsafe fn sll16(self, n: i32) -> Self;
+        unsafe fn sra16(self, n: i32) -> Self;
         unsafe fn packs32(self, o: Self) -> Self;
         unsafe fn packus16(self, o: Self) -> Self;
         unsafe fn unpacklo8(self, o: Self) -> Self;
@@ -1225,6 +1576,9 @@ mod x86 {
         binops!(X;
             and = _mm_and_si128, or = _mm_or_si128, add16 = _mm_add_epi16, sub16 = _mm_sub_epi16,
             add32 = _mm_add_epi32, avg16 = _mm_avg_epu16, madd = _mm_madd_epi16,
+            mullo16 = _mm_mullo_epi16, mulhi16 = _mm_mulhi_epi16, mulhiu16 = _mm_mulhi_epu16,
+            min16 = _mm_min_epi16, max16 = _mm_max_epi16, cmpgt16 = _mm_cmpgt_epi16,
+            cmpeq16 = _mm_cmpeq_epi16, subsu16 = _mm_subs_epu16,
             packs32 = _mm_packs_epi32, packus16 = _mm_packus_epi16,
             unpacklo8 = _mm_unpacklo_epi8, unpackhi8 = _mm_unpackhi_epi8,
             unpacklo16 = _mm_unpacklo_epi16, unpackhi16 = _mm_unpackhi_epi16,
@@ -1245,6 +1599,18 @@ mod x86 {
         #[inline(always)]
         unsafe fn odd32(self, o: Self) -> Self {
             X(_mm_castps_si128(_mm_shuffle_ps::<0xDD>(_mm_castsi128_ps(self.0), _mm_castsi128_ps(o.0))))
+        }
+        #[inline(always)]
+        unsafe fn andnot(self, o: Self) -> Self {
+            X(_mm_andnot_si128(o.0, self.0))
+        }
+        #[inline(always)]
+        unsafe fn sll16(self, n: i32) -> Self {
+            X(_mm_sll_epi16(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn sra16(self, n: i32) -> Self {
+            X(_mm_sra_epi16(self.0, _mm_cvtsi32_si128(n)))
         }
         #[inline(always)]
         unsafe fn srl16(self, n: i32) -> Self {
@@ -1339,6 +1705,9 @@ mod x86 {
         binops!(Y;
             and = _mm256_and_si256, or = _mm256_or_si256, add16 = _mm256_add_epi16, sub16 = _mm256_sub_epi16,
             add32 = _mm256_add_epi32, avg16 = _mm256_avg_epu16, madd = _mm256_madd_epi16,
+            mullo16 = _mm256_mullo_epi16, mulhi16 = _mm256_mulhi_epi16, mulhiu16 = _mm256_mulhi_epu16,
+            min16 = _mm256_min_epi16, max16 = _mm256_max_epi16, cmpgt16 = _mm256_cmpgt_epi16,
+            cmpeq16 = _mm256_cmpeq_epi16, subsu16 = _mm256_subs_epu16,
             packs32 = _mm256_packs_epi32, packus16 = _mm256_packus_epi16,
             unpacklo8 = _mm256_unpacklo_epi8, unpackhi8 = _mm256_unpackhi_epi8,
             unpacklo16 = _mm256_unpacklo_epi16, unpackhi16 = _mm256_unpackhi_epi16,
@@ -1352,6 +1721,18 @@ mod x86 {
         #[inline(always)]
         unsafe fn odd32(self, o: Self) -> Self {
             Y(_mm256_castps_si256(_mm256_shuffle_ps::<0xDD>(_mm256_castsi256_ps(self.0), _mm256_castsi256_ps(o.0))))
+        }
+        #[inline(always)]
+        unsafe fn andnot(self, o: Self) -> Self {
+            Y(_mm256_andnot_si256(o.0, self.0))
+        }
+        #[inline(always)]
+        unsafe fn sll16(self, n: i32) -> Self {
+            Y(_mm256_sll_epi16(self.0, _mm_cvtsi32_si128(n)))
+        }
+        #[inline(always)]
+        unsafe fn sra16(self, n: i32) -> Self {
+            Y(_mm256_sra_epi16(self.0, _mm_cvtsi32_si128(n)))
         }
         #[inline(always)]
         unsafe fn srl16(self, n: i32) -> Self {
@@ -1489,13 +1870,161 @@ mod x86 {
 
     // ---- YUV → RGB ----
 
+    // -- the 16-bit kernels: `Arith` and `Table`, horizontally subsampled chroma --
+
+    /// Chroma terms of `V::N / 2` chroma samples, one 16-bit lane each.
+    #[derive(Clone, Copy)]
+    struct Terms16<V> {
+        r: V,
+        g: V,
+        b: V,
+    }
+
+    struct Yuv16<V> {
+        yoff: V,
+        // Arith
+        cy: V,
+        rv: V,
+        gu: V,
+        gv: V,
+        bu: V,
+        // Table: low words and high parts of the index steps, their constants, and
+        // the ramp (low word of the luma step, the largest low word that does not
+        // carry, the high part of the rounding term plus one)
+        klo: [V; 4],
+        khi: [V; 4],
+        kc: [V; 4],
+        cylo: V,
+        nocarry: V,
+        rhi1: V,
+    }
+
+    impl<V: Simd> Yuv16<V> {
+        #[inline(always)]
+        unsafe fn new(k: &Yuv2Rgb) -> Self {
+            let klo = |i: usize| V::splat16(k.tk[i] as u16 as i16);
+            let khi = |i: usize| V::splat16((k.tk[i] >> 16) as i16);
+            let kc = |i: usize| V::splat16(-(k.tk[i] >> 9) as i16);
+            Yuv16 {
+                yoff: V::splat16(k.yoff as i16),
+                cy: V::splat16(k.cy as i16),
+                rv: V::splat16(k.rv as i16),
+                gu: V::splat16(k.gu as i16),
+                gv: V::splat16(k.gv as i16),
+                bu: V::splat16(k.bu as i16),
+                klo: [klo(0), klo(1), klo(2), klo(3)],
+                khi: [khi(0), khi(1), khi(2), khi(3)],
+                kc: [kc(0), kc(1), kc(2), kc(3)],
+                cylo: V::splat16((k.tcy - 65536) as i16),
+                nocarry: V::splat16((0xffff - (k.tr as u16)) as i16),
+                rhi1: V::splat16(((k.tr >> 16) + 1) as i16),
+            }
+        }
+
+        /// `(c * K >> 16) - (K >> 9)` of table step `i`.
+        #[inline(always)]
+        unsafe fn offset(&self, i: usize, c: V) -> V {
+            c.mulhiu16(self.klo[i]).add16(c.mullo16(self.khi[i])).add16(self.kc[i])
+        }
+
+        /// Chroma terms of the chroma codes `u`, `v` (16-bit lanes).
+        #[inline(always)]
+        unsafe fn chroma<const TABLE: bool>(&self, u: V, v: V) -> Terms16<V> {
+            if TABLE {
+                Terms16 {
+                    r: self.offset(0, v).sub16(self.yoff),
+                    g: self.offset(1, u).add16(self.offset(2, v)).sub16(self.yoff),
+                    b: self.offset(3, u).sub16(self.yoff),
+                }
+            } else {
+                // (x * c) >> 12 as the high word of (x << 4) * c; the rounding bit of
+                // the final shift is added here
+                let (mid, one) = (V::splat16(128), V::splat16(1));
+                let (d, e) = (u.sub16(mid).sll16(4), v.sub16(mid).sll16(4));
+                Terms16 {
+                    r: e.mulhi16(self.rv).add16(one),
+                    g: d.mulhi16(self.gu).add16(e.mulhi16(self.gv)).add16(one),
+                    b: d.mulhi16(self.bu).add16(one),
+                }
+            }
+        }
+
+        /// The luma part of the pixels in 16-bit lanes (`Table`: the pixels themselves).
+        #[inline(always)]
+        unsafe fn luma<const TABLE: bool>(&self, y: V) -> V {
+            if TABLE {
+                y
+            } else {
+                y.sub16(self.yoff).sll16(4).mulhi16(self.cy)
+            }
+        }
+
+        /// One component, 0..=255 in 16-bit lanes, from a luma part and a chroma term.
+        #[inline(always)]
+        unsafe fn finish<const TABLE: bool>(&self, y: V, t: V) -> V {
+            let k = y.add16(t);
+            let v = if TABLE {
+                // (k * cy + r) >> 16 with cy = 65536 + cylo: k + high word of
+                // (k * cylo + rlo) + rhi; the low words carry when the product's
+                // exceeds 0xffff - rlo.
+                let no = k.mullo16(self.cylo).subsu16(self.nocarry).cmpeq16(V::zero());
+                k.add16(k.mulhi16(self.cylo)).add16(self.rhi1).add16(no)
+            } else {
+                k.sra16(1)
+            };
+            v.max16(V::zero()).min16(V::splat16(255))
+        }
+    }
+
+    /// `ROWS` rows (1, or 2 sharing one chroma row) of `y[0].len()` pixels with
+    /// horizontally subsampled chroma, by the `Arith` or the `Table` model.
+    ///
+    /// # Safety
+    /// As [`yuv_to_rgb`], with `ceil(w / 2)` chroma samples.
+    #[inline(always)]
+    unsafe fn yuv16<V: Simd, const TABLE: bool, const BPP: usize, const ROWS: usize>(
+        k: &Yuv2Rgb,
+        y: [&[u8]; ROWS],
+        u: &[u8],
+        v: &[u8],
+        dst: [*mut u8; ROWS],
+        lay: RgbLayout,
+    ) -> usize {
+        let w = y[0].len();
+        let c = Yuv16::<V>::new(k);
+        let low_byte = V::splat16(0x00ff);
+        let mut x = 0;
+        // Each iteration reads V::N luma samples at x from every row and V::N / 2
+        // chroma samples at x / 2, and writes V::N pixels at x.
+        while x + V::N <= w {
+            let t = c.chroma::<TABLE>(V::load_half16(u.as_ptr().add(x / 2)), V::load_half16(v.as_ptr().add(x / 2)));
+            for r in 0..ROWS {
+                // even pixels in the low bytes of the 16-bit lanes, odd pixels in the high bytes
+                let yy = V::load(y[r].as_ptr().add(x));
+                let ye = c.luma::<TABLE>(yy.and(low_byte));
+                let yo = c.luma::<TABLE>(yy.srl16(8));
+                let mut out = [V::splat8(255); 4];
+                out[lay.r] = c.finish::<TABLE>(ye, t.r).or(c.finish::<TABLE>(yo, t.r).sll16(8));
+                out[lay.g] = c.finish::<TABLE>(ye, t.g).or(c.finish::<TABLE>(yo, t.g).sll16(8));
+                out[lay.b] = c.finish::<TABLE>(ye, t.b).or(c.finish::<TABLE>(yo, t.b).sll16(8));
+                store_px::<V, BPP>(out, dst[r].add(x * BPP));
+            }
+            x += V::N;
+        }
+        x
+    }
+
+    tiered!(yuv16_rows = yuv16 [TABLE: bool, BPP: usize, ROWS: usize]
+        (k: &Yuv2Rgb, y: [&[u8]; ROWS], u: &[u8], v: &[u8], dst: [*mut u8; ROWS], lay: RgbLayout));
+
+    // -- the 32-bit kernel: `Full` --
+
     struct YuvConsts<V> {
-        yk: V,
+        cy: V,
         bias: V,
         kr: V,
         kg: V,
         kb: V,
-        bfix: V,
     }
 
     /// Chroma contributions to R, G and B for `V::N / 2` samples, as two halves each.
@@ -1513,28 +2042,20 @@ mod x86 {
             // (coefficient of U, coefficient of V) word pairs by `pmaddwd`.
             let pair = |lo: i32, hi: i32| ((hi as u32 & 0xffff) << 16 | (lo as u32 & 0xffff)) as i32;
             YuvConsts {
-                yk: V::splat32(k.yk),
-                // (y - yoff) * yk + 8192 = y * yk + bias
-                bias: V::splat32(8192 - k.yoff * k.yk),
+                cy: V::splat32(k.cy),
+                // (y - yoff) * cy + 4096 = y * cy + bias
+                bias: V::splat32(4096 - k.yoff * k.cy),
                 kr: V::splat32(pair(0, k.rv)),
-                kg: V::splat32(pair(-k.gu, -k.gv)),
-                // bu may exceed i16: as a signed word it is bu - 65536, which `bfix`
-                // makes up for by adding d << 16
+                kg: V::splat32(pair(k.gu, k.gv)),
                 kb: V::splat32(pair(k.bu, 0)),
-                bfix: V::splat32(if k.bu >= 32768 { -1 } else { 0 }),
             }
         }
 
-        /// `(y - yoff) * yk + 8192` for `V::N / 2` luma samples held in 16-bit lanes.
+        /// `(y - yoff) * cy + 4096` for `V::N / 2` luma samples held in 16-bit lanes.
         #[inline(always)]
         unsafe fn luma(&self, y: V) -> [V; 2] {
             let z = V::zero();
-            [y.unpacklo16(z).madd(self.yk).add32(self.bias), y.unpackhi16(z).madd(self.yk).add32(self.bias)]
-        }
-
-        #[inline(always)]
-        unsafe fn blue(&self, de: V) -> V {
-            de.madd(self.kb).add32(de.sll32(16).and(self.bfix))
+            [y.unpacklo16(z).madd(self.cy).add32(self.bias), y.unpackhi16(z).madd(self.cy).add32(self.bias)]
         }
 
         /// Chroma terms of `V::N / 2` samples; `d` = U - 128, `e` = V - 128 (16-bit lanes).
@@ -1544,16 +2065,22 @@ mod x86 {
             Terms {
                 r: [de[0].madd(self.kr), de[1].madd(self.kr)],
                 g: [de[0].madd(self.kg), de[1].madd(self.kg)],
-                b: [self.blue(de[0]), self.blue(de[1])],
+                b: [de[0].madd(self.kb), de[1].madd(self.kb)],
             }
         }
     }
 
-    /// `clip8((luma + term) >> 14)` for the even and the odd pixels, re-interleaved.
+    /// `clip8((luma + term) >> 13)` for the even and the odd pixels, re-interleaved;
+    /// with `WRAP`, results of 512 and more become 0.
     #[inline(always)]
-    unsafe fn finish<V: Simd>(ce: [V; 2], co: [V; 2], te: [V; 2], to: [V; 2]) -> V {
-        let e = ce[0].add32(te[0]).sra32(14).packs32(ce[1].add32(te[1]).sra32(14));
-        let o = co[0].add32(to[0]).sra32(14).packs32(co[1].add32(to[1]).sra32(14));
+    unsafe fn finish<V: Simd, const WRAP: bool>(ce: [V; 2], co: [V; 2], te: [V; 2], to: [V; 2]) -> V {
+        let mut e = ce[0].add32(te[0]).sra32(13).packs32(ce[1].add32(te[1]).sra32(13));
+        let mut o = co[0].add32(to[0]).sra32(13).packs32(co[1].add32(to[1]).sra32(13));
+        if WRAP {
+            let limit = V::splat16(511);
+            e = e.andnot(e.cmpgt16(limit));
+            o = o.andnot(o.cmpgt16(limit));
+        }
         // per lane: the even pixels in the low 8 bytes, the odd ones in the high 8
         let eo = e.packus16(o);
         eo.unpacklo8(eo.unpackhi64(eo))
@@ -1600,9 +2127,9 @@ mod x86 {
                 let ce = c.luma(yy.and(low_byte));
                 let co = c.luma(yy.srl16(8));
                 let mut out = [V::splat8(255); 4];
-                out[lay.r] = finish(ce, co, te.r, to.r);
-                out[lay.g] = finish(ce, co, te.g, to.g);
-                out[lay.b] = finish(ce, co, te.b, to.b);
+                out[lay.r] = finish::<V, false>(ce, co, te.r, to.r);
+                out[lay.g] = finish::<V, false>(ce, co, te.g, to.g);
+                out[lay.b] = finish::<V, true>(ce, co, te.b, to.b);
                 store_px::<V, BPP>(out, dst[r].add(x * BPP));
             }
             x += V::N;
@@ -1640,11 +2167,16 @@ mod x86 {
         // SAFETY: the lengths the kernel relies on are asserted above, the layout was
         // checked, and `t` comes from `cpu::tier` / `cpu::available`.
         unsafe {
-            match (hsub, lay.bpp) {
-                (true, 3) => yuv_rows::<true, 3, 1>(t, k, [y], u, v, d, lay),
-                (true, _) => yuv_rows::<true, 4, 1>(t, k, [y], u, v, d, lay),
-                (false, 3) => yuv_rows::<false, 3, 1>(t, k, [y], u, v, d, lay),
-                (false, _) => yuv_rows::<false, 4, 1>(t, k, [y], u, v, d, lay),
+            match (k.model, hsub, lay.bpp) {
+                (YuvModel::Full, true, 3) => yuv_rows::<true, 3, 1>(t, k, [y], u, v, d, lay),
+                (YuvModel::Full, true, _) => yuv_rows::<true, 4, 1>(t, k, [y], u, v, d, lay),
+                (YuvModel::Full, false, 3) => yuv_rows::<false, 3, 1>(t, k, [y], u, v, d, lay),
+                (YuvModel::Full, false, _) => yuv_rows::<false, 4, 1>(t, k, [y], u, v, d, lay),
+                (YuvModel::Arith, true, 3) => yuv16_rows::<false, 3, 1>(t, k, [y], u, v, d, lay),
+                (YuvModel::Arith, true, _) => yuv16_rows::<false, 4, 1>(t, k, [y], u, v, d, lay),
+                (YuvModel::Table, true, 3) => yuv16_rows::<true, 3, 1>(t, k, [y], u, v, d, lay),
+                (YuvModel::Table, true, _) => yuv16_rows::<true, 4, 1>(t, k, [y], u, v, d, lay),
+                _ => 0,
             }
         }
     }
@@ -1669,10 +2201,13 @@ mod x86 {
         let d = [d0.as_mut_ptr(), d1.as_mut_ptr()];
         // SAFETY: as in `yuv_to_rgb_row`; the two destination rows are distinct slices.
         unsafe {
-            if lay.bpp == 3 {
-                yuv_rows::<true, 3, 2>(t, k, y, u, v, d, lay)
-            } else {
-                yuv_rows::<true, 4, 2>(t, k, y, u, v, d, lay)
+            match (k.model, lay.bpp) {
+                (YuvModel::Full, 3) => yuv_rows::<true, 3, 2>(t, k, y, u, v, d, lay),
+                (YuvModel::Full, _) => yuv_rows::<true, 4, 2>(t, k, y, u, v, d, lay),
+                (YuvModel::Arith, 3) => yuv16_rows::<false, 3, 2>(t, k, y, u, v, d, lay),
+                (YuvModel::Arith, _) => yuv16_rows::<false, 4, 2>(t, k, y, u, v, d, lay),
+                (YuvModel::Table, 3) => yuv16_rows::<true, 3, 2>(t, k, y, u, v, d, lay),
+                (YuvModel::Table, _) => yuv16_rows::<true, 4, 2>(t, k, y, u, v, d, lay),
             }
         }
     }
@@ -1708,7 +2243,8 @@ mod x86 {
             ml = ml.add32(lo.madd(fix).sll32(16));
             mh = mh.add32(hi.madd(fix).sll32(16));
         }
-        pair_sums(ml, mh).add32(V::splat32(1 << (SHIFT - 1))).srl32(SHIFT)
+        let bias = if SHIFT == 15 { super::RGB_BIAS } else { 0 };
+        pair_sums(ml, mh).add32(V::splat32((1 << (SHIFT - 1)) + bias)).srl32(SHIFT)
     }
 
     /// # Safety
@@ -1781,7 +2317,7 @@ mod x86 {
     /// Round the dot products of blocks of `2^log` pixels and divide by the block size.
     #[inline(always)]
     unsafe fn uv_scale<V: Simd>(d: V, log: i32) -> V {
-        d.add32(V::splat32(1 << (14 + log))).sra32(15 + log)
+        d.add32(V::splat32(((1 << 14) + super::RGB_BIAS) << log)).sra32(15 + log)
     }
 
     /// One chroma plane of horizontally halved blocks: `V::N / 2` samples in the low
@@ -2098,6 +2634,7 @@ mod tests {
         RgbLayout { r: 1, g: 2, b: 3, a: Some(0), bpp: 4 },
         RgbLayout { r: 3, g: 2, b: 1, a: Some(0), bpp: 4 },
     ];
+    const MODELS: [YuvModel; 3] = [YuvModel::Arith, YuvModel::Table, YuvModel::Full];
     const WIDTHS: [usize; 18] = [1, 2, 3, 7, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 100, 129, 257];
 
     /// The x86-64 tiers this CPU can run, each compared with the scalar code below
@@ -2129,7 +2666,9 @@ mod tests {
     #[test]
     fn coefficients_fit_the_vector_lanes() {
         for c in colors() {
-            assert!(Yuv2Rgb::new(&c).simd, "{c:?}");
+            for m in MODELS {
+                assert!(Yuv2Rgb::new(&c, m).simd, "{c:?} {m:?}");
+            }
             assert!(Rgb2Yuv::new(&c).simd, "{c:?}");
             let k = Rgb2Yuv::luma_only(&c);
             assert!(k.simd, "{c:?}");
@@ -2144,8 +2683,8 @@ mod tests {
     #[test]
     fn yuv_to_rgb_matches_scalar() {
         let mut rng = Rng(0x1234_5678_9abc_def1);
-        for color in colors() {
-            let k = Yuv2Rgb::new(&color);
+        for (color, model) in colors().into_iter().flat_map(|c| MODELS.map(|m| (c, m))) {
+            let k = Yuv2Rgb::new(&color, model);
             for lay in LAYOUTS {
                 for &w in &WIDTHS {
                     for cw in 0..=2usize {
@@ -2155,7 +2694,7 @@ mod tests {
                         let mut slow = vec![9u8; w * lay.bpp];
                         yuv_to_rgb_row(&k, &y, &u, &v, cw, &mut fast, lay);
                         yuv_to_rgb_row_scalar(&k, &y, &u, &v, cw, &mut slow, lay, 0);
-                        assert_eq!(fast, slow, "{color:?} {lay:?} w={w} cw={cw}");
+                        assert_eq!(fast, slow, "{model:?} {color:?} {lay:?} w={w} cw={cw}");
                         for t in tiers() {
                             fast.fill(7);
                             yuv_to_rgb_row_at(t, &k, &y, &u, &v, cw, &mut fast, lay);
@@ -2170,8 +2709,8 @@ mod tests {
     #[test]
     fn yuv_to_rgb_row_pair_matches_scalar() {
         let mut rng = Rng(0x0bad_cafe_dead_beef);
-        for color in colors() {
-            let k = Yuv2Rgb::new(&color);
+        for (color, model) in colors().into_iter().flat_map(|c| MODELS.map(|m| (c, m))) {
+            let k = Yuv2Rgb::new(&color, model);
             for lay in LAYOUTS {
                 for &w in &WIDTHS {
                     let (y0, y1) = (rng.bytes(w), rng.bytes(w));
@@ -2181,7 +2720,7 @@ mod tests {
                     yuv_to_rgb_row_pair(&k, [&y0, &y1], &u, &v, [&mut f0, &mut f1], lay);
                     yuv_to_rgb_row_scalar(&k, &y0, &u, &v, 1, &mut s0, lay, 0);
                     yuv_to_rgb_row_scalar(&k, &y1, &u, &v, 1, &mut s1, lay, 0);
-                    assert_eq!((&f0, &f1), (&s0, &s1), "{color:?} {lay:?} w={w}");
+                    assert_eq!((&f0, &f1), (&s0, &s1), "{model:?} {color:?} {lay:?} w={w}");
                     for t in tiers() {
                         f0.fill(7);
                         f1.fill(7);
@@ -2298,7 +2837,8 @@ mod tests {
     #[test]
     fn x86_tiers_engage() {
         let color = ColorInfo::UNSPECIFIED;
-        let (ky, kr) = (Yuv2Rgb::new(&color), Rgb2Yuv::new(&color));
+        let (ky, kr) = (Yuv2Rgb::new(&color, YuvModel::Full), Rgb2Yuv::new(&color));
+        let k16 = [Yuv2Rgb::new(&color, YuvModel::Arith), Yuv2Rgb::new(&color, YuvModel::Table)];
         let w = 64;
         let src = vec![99u8; w * 4];
         for t in tiers() {
@@ -2312,6 +2852,9 @@ mod tests {
                 let (mut u, mut v) = (vec![0u8; w], vec![0u8; w]);
                 assert_eq!(x86::yuv_to_rgb_row(t, &ky, &src[..w], &src[..w], &src[..w], false, &mut dst, lay), want);
                 assert_eq!(x86::yuv_to_rgb_row(t, &ky, &src[..w], &src[..w], &src[..w], true, &mut dst, lay), want);
+                for k in &k16 {
+                    assert_eq!(x86::yuv_to_rgb_row(t, k, &src[..w], &src[..w], &src[..w], true, &mut dst, lay), want);
+                }
                 let mut pair = vec![0u8; 2 * w * lay.bpp];
                 let (d0, d1) = pair.split_at_mut(w * lay.bpp);
                 let y = [&src[..w], &src[..w]];
@@ -2340,7 +2883,7 @@ mod tests {
         let plane = |f: fn(usize) -> usize| -> Vec<u8> { (0..w).map(|i| EDGE[f(i) % 8]).collect() };
         let (a, b, c) = (plane(|i| i), plane(|i| i / 8), plane(|i| i / 64));
         for color in colors() {
-            let (ky, kr, kg) = (Yuv2Rgb::new(&color), Rgb2Yuv::new(&color), Rgb2Yuv::luma_only(&color));
+            let (ky, kr, kg) = (Yuv2Rgb::new(&color, YuvModel::Full), Rgb2Yuv::new(&color), Rgb2Yuv::luma_only(&color));
             for lay in LAYOUTS {
                 let mut rgb: Vec<u8> = vec![77; w * lay.bpp];
                 for (i, px) in rgb.chunks_exact_mut(lay.bpp).enumerate() {
@@ -2351,6 +2894,15 @@ mod tests {
                     yuv_to_rgb_row_at(t, &ky, &a, &b, &c, 0, &mut fast, lay);
                     yuv_to_rgb_row_scalar(&ky, &a, &b, &c, 0, &mut slow, lay, 0);
                     assert_eq!(fast, slow, "{t:?} {color:?} {lay:?}");
+                    // subsampled chroma: every (U, V) pair of the edge values under both
+                    // luma samples of its pair
+                    let (y2, u2, v2) = (plane(|i| i / 2 + i % 2 * 3), plane(|i| i / 8), plane(|i| i / 64));
+                    for model in [YuvModel::Arith, YuvModel::Table] {
+                        let k = Yuv2Rgb::new(&color, model);
+                        yuv_to_rgb_row_at(t, &k, &y2, &u2, &v2, 1, &mut fast, lay);
+                        yuv_to_rgb_row_scalar(&k, &y2, &u2, &v2, 1, &mut slow, lay, 0);
+                        assert_eq!(fast, slow, "{t:?} {model:?} {color:?} {lay:?}");
+                    }
                     for k in [&kr, &kg] {
                         let (mut fast, mut slow) = (vec![7u8; w], vec![9u8; w]);
                         rgb_to_y_row_at(t, k, &rgb, lay, &mut fast);

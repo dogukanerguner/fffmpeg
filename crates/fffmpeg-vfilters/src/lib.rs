@@ -11,6 +11,7 @@ pub mod scale;
 pub mod sources;
 pub mod timing;
 pub mod util;
+pub mod zoompan;
 
 #[cfg(test)]
 pub(crate) mod testutil;
@@ -84,6 +85,7 @@ pub fn register(reg: &mut Registry) {
     add(reg, "vstack", "N->V", &[], multi::make_vstack, "Stack video inputs vertically.");
     add(reg, "xstack", "N->V", &[], multi::make_xstack, "Stack video inputs into a custom layout.");
     add(reg, "blend", "VV->V", &[], multi::make_blend, "Blend two video frames into each other.");
+    add(reg, "tblend", "V->V", &[], multi::make_tblend, "Blend successive frames.");
     add(reg, "concat", "N->N", &["n", "v", "a"], multi::make_concat, "Concatenate audio and video streams.");
     add(reg, "interleave", "N->V", &["nb_inputs"], multi::make_interleave, "Temporally interleave video inputs.");
     add(
@@ -111,6 +113,22 @@ pub fn register(reg: &mut Registry) {
         "Extract an alpha channel as a grayscale image component.",
     );
     add(reg, "extractplanes", "V->N", &["planes"], multi::make_extractplanes, "Extract planes as grayscale frames.");
+    add(
+        reg,
+        "zoompan",
+        "V->V",
+        &["zoom", "x", "y", "d", "s", "fps"],
+        zoompan::make_zoompan,
+        "Apply Zoom & Pan effect.",
+    );
+    add(
+        reg,
+        "scale2ref",
+        "VV->VV",
+        &["w", "h", "flags"],
+        zoompan::make_scale2ref,
+        "Scale the input video size and/or convert the image format to the given reference.",
+    );
     const SRC: &[&str] = &["size", "rate", "duration", "sar"];
     add(
         reg,

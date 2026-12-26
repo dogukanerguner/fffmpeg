@@ -1,8 +1,8 @@
 //! Two-pole IIR filters after the Audio EQ Cookbook: `lowpass`, `highpass`, `bandpass`,
 //! `bandreject`, `allpass`, `equalizer`, `bass`/`lowshelf`, `treble`/`highshelf` and the
 //! raw `biquad`. Processing is transposed direct form II with `f64` state.
-use crate::util::{default_layout, desc, Ctx, Dsp, O};
-use fffmpeg_core::{Error, Filter, Options, Registry, Result};
+use crate::util::{default_layout, desc, fma32, fma64, Ctx, FrameDsp, O};
+use fffmpeg_core::{AudioData, AudioFrame, Error, Filter, Options, Registry, Result, SampleFormat};
 use std::f64::consts::PI;
 
 /// Normalised biquad coefficients (`a0 == 1`).
@@ -95,6 +95,52 @@ impl Biquad {
         self.s2 = s2;
     }
 }
+
+/// State of one channel of ffmpeg's default biquad form (direct form I): the last
+/// two inputs and outputs, in the units of the stream's sample format.
+#[derive(Clone, Copy, Debug, Default)]
+struct Di {
+    i1: f64,
+    i2: f64,
+    o1: f64,
+    o2: f64,
+}
+
+/// ffmpeg's biquad kernel. It works in the sample format of the stream: 16-bit and
+/// `f32` audio in single precision, 32-bit and `f64` audio in double precision,
+/// integers are clipped and truncated towards zero. The sum is evaluated in the order
+/// of the reference (`i1·b1 + i2·b2 + in·b0 − o2·a2 − o1·a1`, fused multiply-adds on
+/// AArch64), which is what makes 16-bit output identical to it.
+macro_rules! di_kernel {
+    ($name:ident, $ft:ty, $st:ty, $fma:path, $blend:expr, $store:expr) => {
+        fn $name(x: &mut [$st], c: &Coeffs, st: &mut Di, mix: f64) {
+            let (b0, b1, b2, a1, a2) = (c.b0 as $ft, c.b1 as $ft, c.b2 as $ft, -c.a1 as $ft, -c.a2 as $ft);
+            let (mut i1, mut i2, mut o1, mut o2) = (st.i1 as $ft, st.i2 as $ft, st.o1 as $ft, st.o2 as $ft);
+            let (wet, dry) = (mix as $ft, (1.0 - mix) as $ft);
+            let store = $store;
+            for v in x.iter_mut() {
+                let inp = *v as $ft;
+                let mut t = i1 * b1;
+                t = $fma(i2, b2, t);
+                t = $fma(inp, b0, t);
+                t = $fma(o2, a2, t);
+                t = $fma(o1, a1, t);
+                i2 = i1;
+                i1 = inp;
+                o2 = o1;
+                o1 = t;
+                // (float streams always go through the dry/wet sum in ffmpeg, which turns a
+                // result of -0 into +0; integers do not see the difference)
+                *v = store(if mix == 1.0 && !$blend { t } else { t * wet + inp * dry });
+            }
+            *st = Di { i1: i1 as f64, i2: i2 as f64, o1: o1 as f64, o2: o2 as f64 };
+        }
+    };
+}
+di_kernel!(di_s16, f32, i16, fma32, false, |y: f32| y as i16);
+di_kernel!(di_s32, f64, i32, fma64, false, |y: f64| y as i32);
+di_kernel!(di_f32, f32, f32, fma32, true, |y: f32| y);
+di_kernel!(di_f64, f64, f64, fma64, true, |y: f64| y);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -251,6 +297,9 @@ struct BiquadFilter {
     rate: f64,
     enabled: Vec<bool>,
     state: Vec<Biquad>,
+    di: Vec<Di>,
+    /// `precision`: the sample format to work in (`None` = that of the input).
+    precision: Option<SampleFormat>,
     identity: bool,
 }
 
@@ -277,10 +326,11 @@ impl BiquadFilter {
     }
 }
 
-impl Dsp for BiquadFilter {
+impl FrameDsp for BiquadFilter {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.rate = rate as f64;
         self.state = vec![Biquad::new(Coeffs::IDENTITY); channels];
+        self.di = vec![Di::default(); channels];
         self.enabled = vec![true; channels];
         let sel = self.channels_opt.trim();
         if !sel.is_empty() && sel != "all" {
@@ -300,15 +350,33 @@ impl Dsp for BiquadFilter {
         }
         self.update()
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
+    fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
+        if let Some(f) = self.precision {
+            if a.data.format() != f {
+                a.data = a.data.convert(f);
+                a.blocks.clear();
+            }
+        }
         if self.identity {
             return;
         }
         let mix = self.mix;
-        for ((x, st), en) in ch.iter_mut().zip(self.state.iter_mut()).zip(&self.enabled) {
-            if *en {
-                st.process(x, mix);
-            }
+        let Some(c) = self.state.first().map(|s| s.c) else { return };
+        macro_rules! each {
+            ($ch:expr, $k:ident) => {
+                for ((x, st), en) in $ch.iter_mut().zip(self.di.iter_mut()).zip(&self.enabled) {
+                    if *en {
+                        $k(x, &c, st, mix);
+                    }
+                }
+            };
+        }
+        match &mut a.data {
+            AudioData::S16(ch) => each!(ch, di_s16),
+            AudioData::S32(ch) => each!(ch, di_s32),
+            AudioData::F32(ch) => each!(ch, di_f32),
+            AudioData::F64(ch) => each!(ch, di_f64),
+            AudioData::U8(_) => {}
         }
     }
     fn command(&mut self, name: &str, arg: &str) -> Result<()> {
@@ -376,7 +444,17 @@ fn make(kind: Kind, o: &Options) -> Result<Box<dyn Filter>> {
         csg: o.flag(&["csg"], false),
         raw,
     };
-    crate::util::simple(BiquadFilter {
+    // every `transform` realises the same transfer function; ffmpeg's default
+    // (direct form I) is the one implemented, the others differ from it by rounding
+    o.choice(&["transform", "a"], &["di", "dii", "tdi", "tdii", "latt", "svf", "zdf"], 0)?;
+    let precision = match o.choice(&["precision", "r"], &["auto", "s16", "s32", "f32", "f64"], 0)? {
+        1 => Some(SampleFormat::S16),
+        2 => Some(SampleFormat::S32),
+        3 => Some(SampleFormat::F32),
+        4 => Some(SampleFormat::F64),
+        _ => None,
+    };
+    crate::util::native(BiquadFilter {
         design,
         mix: o.num_in(&["mix", "m"], 1.0, 0.0, 1.0)?,
         normalize: o.flag(&["normalize", "n"], false),
@@ -384,6 +462,8 @@ fn make(kind: Kind, o: &Options) -> Result<Box<dyn Filter>> {
         rate: 0.0,
         enabled: Vec::new(),
         state: Vec::new(),
+        di: Vec::new(),
+        precision,
         identity: false,
     })
 }
@@ -452,7 +532,15 @@ mod tests {
             ("lowpass", "f=300:mix=0"),
         ] {
             let r = run_chunk_invariant(name, args, 44100, &x);
-            assert_eq!(r.planes, x, "{name}={args}");
+            if matches!((name, args), ("biquad", "b0=1") | ("lowpass", "f=300:mix=0")) {
+                assert_eq!(r.planes, x, "{name}={args}");
+            } else {
+                // unity coefficients that are not exactly representable: in single
+                // precision the output wobbles in the last bits, as ffmpeg's does
+                for (a, b) in r.planes.iter().zip(&x) {
+                    assert!(max_abs_diff(a, b) < 2e-4, "{name}={args}: {}", max_abs_diff(a, b));
+                }
+            }
         }
     }
 
@@ -518,10 +606,10 @@ mod tests {
         // step response of a low-pass settles at 1, of a high-pass at 0
         let step = vec![vec![1.0f32; 20000]];
         let r = run_chunk_invariant("lowpass", "f=200", 48000, &step);
-        assert!((r.planes[0][19999] - 1.0).abs() < 1e-6);
+        assert!((r.planes[0][19999] - 1.0).abs() < 1e-4, "{}", r.planes[0][19999]);
         assert!(r.planes[0][0] < 0.001);
         let r = run_chunk_invariant("highpass", "f=200", 48000, &step);
-        assert!(r.planes[0][19999].abs() < 1e-6);
+        assert!(r.planes[0][19999].abs() < 1e-4);
         assert!((r.planes[0][0] - 0.98).abs() < 0.02);
         // measured tone gain matches the analytic magnitude
         let x = vec![sine(1000.0, 48000, 48000, 0.5)];

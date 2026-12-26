@@ -133,6 +133,8 @@ pub struct MatroskaDemuxer {
     cues: Vec<Cue>,
     cues_loaded: bool,
     pending_tags: Vec<TagSet>,
+    /// Attached files read from the header, until they are turned into streams.
+    attachments: Vec<Attachment>,
     header_done: bool,
     /// After a seek: drop packets of this (video) stream until its first keyframe.
     drop_until_key: Option<usize>,
@@ -192,11 +194,82 @@ impl MatroskaDemuxer {
             cues: Vec::new(),
             cues_loaded: false,
             pending_tags: Vec::new(),
+            attachments: Vec::new(),
             header_done: false,
             drop_until_key: None,
         };
         d.read_header()?;
+        d.find_start_times();
         Ok(d)
+    }
+
+    /// Read ahead (the packets stay queued) until every audio and video stream has shown
+    /// its first packet: its timestamp is the stream's start time. A stream that stays
+    /// silent that long (subtitles, mostly) starts where the file does, as in ffmpeg.
+    fn find_start_times(&mut self) {
+        const MAX_PACKETS: usize = 2000;
+        const MAX_BYTES: usize = 32 << 20;
+        let n = self.streams.len();
+        let mut seen = vec![false; n];
+        let mut checked = 0usize;
+        let mut bytes = 0usize;
+        let av = |s: &Stream| {
+            matches!(s.params.media_type, MediaType::Audio | MediaType::Video) && !s.disposition.attached_pic
+        };
+        loop {
+            for p in self.queue.iter().skip(checked) {
+                bytes += p.data.len();
+                let Some(st) = self.streams.get_mut(p.stream_index) else { continue };
+                if st.disposition.attached_pic || seen[p.stream_index] {
+                    continue;
+                }
+                if let Some(t) = p.pts.or(p.dts) {
+                    seen[p.stream_index] = true;
+                    st.start_time = Some(fffmpeg_core::rescale(t, p.time_base, st.time_base));
+                }
+            }
+            checked = self.queue.len();
+            let waiting = self.streams.iter().enumerate().any(|(i, s)| av(s) && !seen[i]);
+            if !waiting || self.done || checked >= MAX_PACKETS || bytes >= MAX_BYTES {
+                break;
+            }
+            if self.step().is_err() {
+                break;
+            }
+        }
+        let first = self
+            .streams
+            .iter()
+            .filter(|s| av(s))
+            .filter_map(|s| s.start_time.map(|t| fffmpeg_core::rescale(t, s.time_base, Rational::MICROS)))
+            .min();
+        if let Some(first) = first {
+            for s in &mut self.streams {
+                if s.start_time.is_none() && !s.disposition.attached_pic && s.params.media_type != MediaType::Attachment
+                {
+                    s.start_time = Some(fffmpeg_core::rescale(first, Rational::MICROS, s.time_base));
+                }
+            }
+        }
+    }
+
+    /// One step of reading: an element is processed, damaged data is skipped, the end is
+    /// noted in `done`.
+    fn step(&mut self) -> Result<()> {
+        match self.advance() {
+            Ok(_) => {}
+            Err(Error::Eof) => self.done = true,
+            Err(Error::InvalidData(_)) => {
+                // Damaged data: continue with the next cluster.
+                match self.resync() {
+                    Ok(true) => {}
+                    Ok(false) | Err(Error::Eof) => self.done = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 
     /// The EBML document type (`matroska` or `webm`).
@@ -264,7 +337,7 @@ impl MatroskaDemuxer {
                 let wanted = match tid {
                     id::INFO => !self.have_info,
                     id::TRACKS => !self.have_tracks,
-                    id::TAGS | id::CHAPTERS | id::SEEK_HEAD => true,
+                    id::TAGS | id::CHAPTERS | id::SEEK_HEAD | id::ATTACHMENTS => true,
                     _ => false,
                 };
                 if !wanted {
@@ -302,7 +375,83 @@ impl MatroskaDemuxer {
         }
         self.apply_tags();
         self.fix_chapter_ends();
+        self.add_attachment_streams();
         self.header_done = true;
+    }
+
+    /// `Attachments`: the files are collected and become streams once the tracks are known.
+    fn parse_attachments(&mut self, data: &[u8]) {
+        for (eid, file) in Elements::new(data) {
+            if eid != id::ATTACHED_FILE || self.attachments.len() >= 4096 {
+                continue;
+            }
+            let mut a = Attachment::default();
+            for (fid, d) in Elements::new(file) {
+                match fid {
+                    id::FILE_NAME => a.name = get_string(d),
+                    id::FILE_MIME_TYPE => a.mime = get_string(d),
+                    id::FILE_DESCRIPTION => a.description = get_string(d),
+                    id::FILE_DATA => a.data = d.to_vec(),
+                    _ => {}
+                }
+            }
+            // ffmpeg ignores a file without a name, a type or data
+            if !a.name.is_empty() && !a.mime.is_empty() && !a.data.is_empty() {
+                self.attachments.push(a);
+            }
+        }
+    }
+
+    /// Attached files as streams, behind the tracks (as ffmpeg numbers them): a picture
+    /// becomes a video stream with the `attached_pic` disposition and one packet, any
+    /// other file an attachment stream whose extradata is the file.
+    fn add_attachment_streams(&mut self) {
+        for a in std::mem::take(&mut self.attachments) {
+            let index = self.streams.len();
+            let picture = match a.mime.as_str() {
+                "image/png" => Some(CodecId::Png),
+                "image/jpeg" | "image/jpg" => Some(CodecId::Mjpeg),
+                "image/gif" => Some(CodecId::Gif),
+                "image/bmp" | "image/x-ms-bmp" => Some(CodecId::Bmp),
+                _ => None,
+            };
+            let mut st;
+            if let Some(codec) = picture {
+                let mut par = CodecParameters::new(codec);
+                par.media_type = MediaType::Video;
+                (par.width, par.height) = picture_size(codec, &a.data).unwrap_or((0, 0));
+                st = Stream::new(index, par, Rational::new(1, 90_000));
+                st.disposition.attached_pic = true;
+                let mut p = Packet::new(index, a.data);
+                p.pts = Some(0);
+                p.dts = Some(0);
+                p.time_base = st.time_base;
+                p.key = true;
+                self.queue.push_back(p);
+            } else {
+                let codec = match a.mime.as_str() {
+                    "application/x-truetype-font"
+                    | "application/x-font-ttf"
+                    | "application/x-font"
+                    | "font/ttf"
+                    | "font/sfnt"
+                    | "font/collection" => CodecId::Ttf,
+                    "application/vnd.ms-opentype" | "application/x-font-opentype" | "font/otf" => CodecId::Otf,
+                    "binary" | "application/octet-stream" => CodecId::BinData,
+                    _ => CodecId::Unknown,
+                };
+                let mut par = CodecParameters::new(codec);
+                par.media_type = MediaType::Attachment;
+                par.extradata = a.data;
+                st = Stream::new(index, par, Rational::new(1, 90_000));
+            }
+            st.metadata.set("filename", a.name);
+            st.metadata.set("mimetype", a.mime);
+            if !a.description.is_empty() {
+                st.metadata.set("title", a.description);
+            }
+            self.streams.push(st);
+        }
     }
 
     fn fix_chapter_ends(&mut self) {
@@ -340,7 +489,8 @@ impl MatroskaDemuxer {
 
     /// Handle one level 1 element whose id and size were just read.
     fn level1(&mut self, eid: u32, size: u64, pos: u64) -> Result<()> {
-        let known = matches!(eid, id::SEEK_HEAD | id::INFO | id::TRACKS | id::CUES | id::CHAPTERS | id::TAGS);
+        let known =
+            matches!(eid, id::SEEK_HEAD | id::INFO | id::TRACKS | id::CUES | id::CHAPTERS | id::TAGS | id::ATTACHMENTS);
         if !known || self.parsed.contains(&pos) {
             return self.skip_element(size);
         }
@@ -361,6 +511,7 @@ impl MatroskaDemuxer {
             id::TRACKS => self.parse_tracks(&data),
             id::CUES => self.parse_cues(&data),
             id::CHAPTERS => self.parse_chapters(&data),
+            id::ATTACHMENTS => self.parse_attachments(&data),
             id::TAGS => {
                 self.parse_tags(&data);
                 if self.have_tracks && !self.streams.is_empty() {
@@ -389,7 +540,9 @@ impl MatroskaDemuxer {
             let Some(abs) = pos.and_then(|p| p.checked_add(self.segment_start)) else { continue };
             match target {
                 id::CUES => self.cues_pos = Some(abs),
-                id::INFO | id::TRACKS | id::TAGS | id::CHAPTERS | id::SEEK_HEAD if self.seek_targets.len() < 64 => {
+                id::INFO | id::TRACKS | id::TAGS | id::CHAPTERS | id::SEEK_HEAD | id::ATTACHMENTS
+                    if self.seek_targets.len() < 64 =>
+                {
                     self.seek_targets.push((target, abs));
                 }
                 _ => {}
@@ -663,12 +816,12 @@ impl MatroskaDemuxer {
         let index = self.streams.len();
         let mut st = Stream::new(index, par, self.time_base);
         st.id = number;
-        if !name.is_empty() {
-            st.metadata.set("title", name);
-        }
         let lang = if language_bcp47.is_empty() { language } else { language_bcp47 };
         if !lang.is_empty() && lang != "und" {
             st.metadata.set("language", lang);
+        }
+        if !name.is_empty() {
+            st.metadata.set("title", name);
         }
         st.disposition.default = flag_default;
         st.disposition.forced = flag_forced;
@@ -857,13 +1010,13 @@ impl MatroskaDemuxer {
                 for uid in &set.track_uids {
                     if let Some(i) = self.tracks.iter().position(|t| t.uid == *uid) {
                         for (k, v) in &set.tags {
-                            self.streams[i].metadata.set(k.clone(), v.clone());
+                            self.streams[i].metadata.set_last(k.clone(), v.clone());
                         }
                     }
                 }
             } else if !set.other_target {
                 for (k, v) in set.tags {
-                    self.metadata.set(k, v);
+                    self.metadata.set_last(k, v);
                 }
             }
         }
@@ -935,7 +1088,7 @@ impl MatroskaDemuxer {
         Ok(v)
     }
 
-    fn read_block_group(&mut self, size: u64, pos: u64) -> Result<()> {
+    fn read_block_group(&mut self, size: u64) -> Result<()> {
         if size == UNKNOWN_SIZE || size > MAX_BLOCK {
             return Err(Error::invalid("matroska: bad BlockGroup size"));
         }
@@ -955,6 +1108,7 @@ impl MatroskaDemuxer {
                     if let Some(prev) = block.take() {
                         self.emit(prev, None, true, 0);
                     }
+                    let pos = self.input.tell();
                     block = self.read_block(sz, pos, false)?;
                 }
                 id::BLOCK_DURATION => duration = Some(self.read_uint(sz)?),
@@ -1070,6 +1224,14 @@ impl MatroskaDemuxer {
                 time_base: self.time_base,
                 key: key || (i > 0 && t.is_audio),
                 pos: Some(block.pos),
+                // DiscardPadding in samples: exact where the millisecond duration is not.
+                discard_padding: if discard_ns > 0 && n == 1 && t.is_audio {
+                    let rate = if t.codec == CodecId::Opus { 48_000 } else { t.sample_rate as u64 };
+                    ((discard_ns as u128 * rate as u128 + 500_000_000) / 1_000_000_000).min(u32::MAX as u128) as u32
+                } else {
+                    0
+                },
+                ..Default::default()
             });
         }
     }
@@ -1098,11 +1260,13 @@ impl MatroskaDemuxer {
         let size = ebml::read_size(&mut self.input)?;
         match eid {
             id::SIMPLE_BLOCK => {
+                // ffmpeg reports where the block's data starts
+                let pos = self.input.tell();
                 if let Some(b) = self.read_block(size, pos, true)? {
                     self.emit(b, None, false, 0);
                 }
             }
-            id::BLOCK_GROUP => self.read_block_group(size, pos)?,
+            id::BLOCK_GROUP => self.read_block_group(size)?,
             id::TIMESTAMP => self.cluster_ts = self.read_uint(size)?.min(MAX_TICKS),
             id::CLUSTER => self.cluster_ts = 0,
             id::SEGMENT => {
@@ -1117,10 +1281,11 @@ impl MatroskaDemuxer {
             | id::POSITION
             | id::PREV_SIZE
             | id::ENCRYPTED_BLOCK
-            | id::SILENT_TRACKS
-            | id::ATTACHMENTS => self.skip_element(size)?,
+            | id::SILENT_TRACKS => self.skip_element(size)?,
+            // Attachments are streams: they only count before the first packet is out.
+            id::ATTACHMENTS if self.header_done => self.skip_element(size)?,
             id::SEEK_HEAD | id::INFO | id::TRACKS => self.skip_element(size)?,
-            id::CUES | id::CHAPTERS | id::TAGS => self.level1(eid, size, pos)?,
+            id::CUES | id::CHAPTERS | id::TAGS | id::ATTACHMENTS => self.level1(eid, size, pos)?,
             _ => {
                 // Unknown element: skip it when it looks sane, otherwise resynchronise.
                 let beyond_end = self.input.is_seekable() && self.input.remaining().is_some_and(|r| size > r);
@@ -1480,19 +1645,7 @@ impl Demuxer for MatroskaDemuxer {
             if self.done {
                 return Err(Error::Eof);
             }
-            match self.advance() {
-                Ok(_) => {}
-                Err(Error::Eof) => self.done = true,
-                Err(Error::InvalidData(_)) => {
-                    // Damaged data: continue with the next cluster.
-                    match self.resync() {
-                        Ok(true) => {}
-                        Ok(false) | Err(Error::Eof) => self.done = true,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+            self.step()?;
         }
     }
 
@@ -1582,5 +1735,52 @@ mod tests {
         ebml::put_master(&mut b, id::EBML, |m| ebml::put_string(m, id::DOC_TYPE, "matroska"));
         b.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff, 0x16, 0x54, 0xAE, 0x6B, 0x88, 1, 2, 3]);
         assert!(MatroskaDemuxer::open(Input::from_memory(b, "m"), &Options::new()).is_err());
+    }
+}
+
+#[derive(Default)]
+struct Attachment {
+    name: String,
+    mime: String,
+    description: String,
+    data: Vec<u8>,
+}
+
+/// Width and height of an attached PNG, JPEG, GIF or BMP, from its header.
+fn picture_size(codec: CodecId, d: &[u8]) -> Option<(usize, usize)> {
+    let be16 = |i: usize| d.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let le16 = |i: usize| d.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let be32 = |i: usize| d.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let le32 = |i: usize| d.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let ok = |w: usize, h: usize| (w > 0 && h > 0 && w <= 65_535 && h <= 65_535).then_some((w, h));
+    match codec {
+        CodecId::Png if d.starts_with(b"\x89PNG\r\n\x1a\n") => ok(be32(16)?, be32(20)?),
+        CodecId::Gif if d.starts_with(b"GIF8") => ok(le16(6)?, le16(8)?),
+        CodecId::Bmp if d.starts_with(b"BM") => ok(le32(18)?, le32(22)?),
+        CodecId::Mjpeg if d.starts_with(&[0xff, 0xd8]) => {
+            // walk the markers to the frame header
+            let mut i = 2;
+            while i + 9 <= d.len() {
+                if d[i] != 0xff {
+                    i += 1;
+                    continue;
+                }
+                let m = d[i + 1];
+                if m == 0xff || m == 0 || m == 1 || (0xd0..=0xd8).contains(&m) {
+                    i += 2;
+                    continue;
+                }
+                if (0xc0..=0xcf).contains(&m) && !matches!(m, 0xc4 | 0xc8 | 0xcc) {
+                    return ok(be16(i + 7)?, be16(i + 5)?);
+                }
+                let len = be16(i + 2)?;
+                if m == 0xda || len < 2 {
+                    return None;
+                }
+                i += 2 + len;
+            }
+            None
+        }
+        _ => None,
     }
 }

@@ -13,9 +13,18 @@
 //! Like libvorbis, the first packet after start / reset yields no audio. A packet
 //! whose duration (in a `1/sample_rate` time base) is shorter than what it decodes to
 //! is trimmed: that is how Ogg signals the end of the stream.
-use fffmpeg_core::{CodecParameters, Decoder, Error, Frame, Options, Packet, Result};
+//!
+//! Decoding runs on several cores through [`fffmpeg_audio::chunkdec`]. A Vorbis packet
+//! is coded on its own (floors and residues refer to nothing before it); what it shares
+//! with its neighbour is the overlap of the two transforms, so a decoder that starts
+//! with the packet before a chunk is in the state of one that decoded the whole stream,
+//! and the result is bit-identical to a sequential decode (`threads=1`).
+use std::collections::VecDeque;
 
-use crate::util::{exact_duration_samples, DecoderOutput};
+use fffmpeg_audio::chunkdec::{self, ChunkConfig, ChunkedDecoder, Decoded, Kernel, Stage};
+use fffmpeg_core::{AudioData, CodecParameters, Decoder, Error, Frame, Options, Packet, Result};
+
+use crate::util::{end_keep, DecoderOutput};
 
 /// Split Xiph-laced extradata into its packets.
 pub(crate) fn xiph_unlace(data: &[u8]) -> Option<Vec<&[u8]>> {
@@ -133,10 +142,88 @@ impl LewtonState {
     }
 }
 
-pub struct VorbisDecoder {
-    backend: Backend,
+/// Header packets (odd first byte) repeated in-band carry no audio.
+fn is_audio(packet: &Packet) -> bool {
+    packet.data.first().is_some_and(|b| b & 1 == 0)
+}
+
+impl Kernel for Backend {
+    type Parsed = ();
+
+    fn reset(&mut self) {
+        match self {
+            #[cfg(feature = "symphonia")]
+            Backend::Symphonia(dec) => dec.reset(),
+            #[cfg(feature = "lewton")]
+            Backend::Lewton(state) => state.pwr = lewton::audio::PreviousWindowRight::new(),
+        }
+    }
+
+    fn parse(&mut self, _packet: &Packet) {}
+
+    fn render(&mut self, packet: &Packet, _parsed: &(), _carry: u64) -> Decoded {
+        let mut out = Decoded::default();
+        if !is_audio(packet) {
+            return out;
+        }
+        let data = &packet.data[..];
+        let decoded = match self {
+            #[cfg(feature = "symphonia")]
+            Backend::Symphonia(dec) => crate::sym::decode(dec.as_mut(), "vorbis", data, 0, 32),
+            #[cfg(feature = "lewton")]
+            Backend::Lewton(state) => state.decode(data),
+        };
+        match decoded {
+            Ok(block) => out.blocks.push(block),
+            Err(e) => out.error = Some(e),
+        }
+        out
+    }
+}
+
+/// Timestamps, priming removal and the trimmed last packet.
+struct VorbisStage {
     out: DecoderOutput,
 }
+
+impl Stage for VorbisStage {
+    fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>) {
+        if !is_audio(packet) {
+            return;
+        }
+        self.out.begin_packet(packet);
+        for (audio, rate) in blocks {
+            let keep = end_keep(packet, rate, audio.samples());
+            self.out.push(audio, rate, keep);
+        }
+        while let Ok(f) = self.out.pop() {
+            out.push_back(f);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.out.reset();
+    }
+}
+
+/// Packets a cold decoder has to see before a chunk.
+const MAX_WARMUP: usize = 6;
+
+/// The audio of a packet needs the transform of the audio packet before it and nothing
+/// older; one more is decoded so that the decoder has left its start-up behind (the
+/// first packet after a reset yields nothing). In-band headers are stepped over.
+fn warmup(context: &[Packet]) -> usize {
+    let mut audio = 0;
+    for (n, p) in context.iter().rev().enumerate() {
+        audio += is_audio(p) as usize;
+        if audio == 2 {
+            return n + 1;
+        }
+    }
+    context.len()
+}
+
+const CHUNKS: ChunkConfig = ChunkConfig { max_warmup: MAX_WARMUP, warmup, min_chunk: 12 };
 
 #[cfg(feature = "symphonia")]
 fn symphonia_backend(extradata: Vec<u8>) -> Result<Backend> {
@@ -148,7 +235,7 @@ fn symphonia_backend(extradata: Vec<u8>) -> Result<Backend> {
     Ok(Backend::Symphonia(Box::new(dec)))
 }
 
-pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn Decoder>> {
+pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     if params.extradata.is_empty() {
         return Err(Error::invalid("vorbis: missing header extradata"));
     }
@@ -159,8 +246,16 @@ pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn
     if channels == 0 {
         return Err(Error::invalid("vorbis: identification header declares no channels"));
     }
-    let backend = make_backend(channels, &headers, &extradata)?;
-    Ok(Box::new(VorbisDecoder { backend, out: DecoderOutput::new(params.initial_padding) }))
+    let make = move || {
+        let headers = xiph_unlace(&extradata).ok_or_else(|| Error::invalid("vorbis: bad header lacing"))?;
+        make_backend(channels, &headers, &extradata)
+    };
+    let stage = VorbisStage { out: DecoderOutput::new(params.initial_padding) };
+    // More than two channels take the slower decoder, and what a second thread of a
+    // core adds to it costs more processor time than it saves: half the threads.
+    let budget = chunkdec::thread_budget(opts);
+    let budget = if channels > 2 { (budget / 2).max(1) } else { budget };
+    Ok(Box::new(ChunkedDecoder::new(make, stage, CHUNKS, budget)?))
 }
 
 #[cfg(all(feature = "symphonia", feature = "lewton"))]
@@ -183,45 +278,6 @@ fn make_backend(channels: u8, _headers: &[&[u8]], extradata: &[u8]) -> Result<Ba
 #[cfg(all(feature = "lewton", not(feature = "symphonia")))]
 fn make_backend(_channels: u8, headers: &[&[u8]], _extradata: &[u8]) -> Result<Backend> {
     Ok(Backend::Lewton(Box::new(LewtonState::new(headers)?)))
-}
-
-impl Decoder for VorbisDecoder {
-    fn send_packet(&mut self, packet: &Packet) -> Result<()> {
-        let data = &packet.data[..];
-        // Header packets (odd first byte) repeated in-band carry no audio.
-        if data.is_empty() || data[0] & 1 == 1 {
-            return Ok(());
-        }
-        self.out.begin_packet(packet);
-        let (audio, rate) = match &mut self.backend {
-            #[cfg(feature = "symphonia")]
-            Backend::Symphonia(dec) => crate::sym::decode(dec.as_mut(), "vorbis", data, 0, 32)?,
-            #[cfg(feature = "lewton")]
-            Backend::Lewton(state) => state.decode(data)?,
-        };
-        let keep = exact_duration_samples(packet, rate);
-        self.out.push(audio, rate, keep);
-        Ok(())
-    }
-
-    fn receive_frame(&mut self) -> Result<Frame> {
-        self.out.pop()
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        self.out.flush();
-        Ok(())
-    }
-
-    fn reset(&mut self) {
-        match &mut self.backend {
-            #[cfg(feature = "symphonia")]
-            Backend::Symphonia(dec) => dec.reset(),
-            #[cfg(feature = "lewton")]
-            Backend::Lewton(state) => state.pwr = lewton::audio::PreviousWindowRight::new(),
-        }
-        self.out.reset();
-    }
 }
 
 #[cfg(test)]

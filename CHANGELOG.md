@@ -2,6 +2,66 @@
 
 ## Unreleased
 
+Audio speed and trimming:
+
+- Resampler: channels are processed together (x86-64 and AArch64), frames joined by the pipeline are
+  resampled and mixed in one call, explicit 16-bit kernels on x86-64; output unchanged (the
+  1019-case matrix stays bit-identical to ffmpeg).
+- PCM (de)interleaving and double → integer conversion are faster; packets are read without clearing.
+- Audio filters: `firequalizer` / `superequalizer` about 2× faster (their output changes at
+  float-rounding level); `silenceremove`, `volumedetect`, `afftdn`, `atempo` and `flanger` faster
+  with identical output.
+- ALAC, Vorbis and HE-AAC decoding run on several cores (Vorbis with more than two channels on half
+  of them).
+- Input `-ss` / `-t` / `-to` count in samples as ffmpeg does; `-sseof` must be negative; `-to` not
+  behind `-ss` is an error; times are cut at the microsecond; PCM seeks land on the nearest sample.
+- The resample / mix matrix, loudnorm reports and trimming are now also compared with ffmpeg on
+  Windows x86-64 and Intel macOS.
+
+Drop-in compatibility with the ffmpeg / ffprobe command line (measured, see `scripts/compat.py`):
+
+- New: a corpus of 2,396 command lines as scripts and wrappers really run them (shell recipes, and
+  what yt-dlp, pydub, moviepy, imageio, whisper, fluent-ffmpeg and ffmpeg-python issue) in
+  `tests/compat/`. `scripts/compat.py` runs each one with the system ffmpeg and with fffmpeg behind
+  `ffmpeg` / `ffprobe` names on `PATH` and compares exit status, files (stream layout, packets,
+  decoded samples or PSNR) and the stdout / stderr text scripts parse. On macOS
+  arm64 against ffmpeg 8.1, 2,305 of them (96.2%) behave the same; the version before this work
+  passed 843 (35.2%). The 91 that differ are listed in `tests/compat/known_failures.txt`.
+- Command line: ffmpeg's exit statuses and failure lines (missing input 254, invalid data 183,
+  unknown encoder / filter 8, bad option 234, ...), `-loglevel` flags, the `-progress` block, the
+  final status line, `-benchmark`, the answers to an existing output (`-y` / `-n`), options after
+  the last output, `-shortest`, `-r` frame dropping / repeating, `-ss` / `-t` with stream copy,
+  `-display_rotation`, `-fflags`, `-map_metadata` from a stream, `-pass` / `-passlogfile` with
+  libx264 (the second pass is the stream ffmpeg makes). Started as `ffmpeg` / `ffprobe` the version
+  line reads `ffmpeg version 8.1-fffmpeg-<version>`, which wrappers parse.
+- fffprobe is rewritten on ffprobe's section model: the writers (`default`, `json`, `csv`,
+  `flat`, `ini`, `xml`, `compact`) with their options, `-show_entries` / `-select_streams` /
+  `-read_intervals`, packets and frames with side data, `-count_frames` / `-count_packets`, error
+  texts and statuses, pipes, HLS and lavfi inputs.
+- Containers: the MP4 / MOV muxer is rewritten after ffmpeg's (flavours by name and extension, edit
+  lists, fragments with every `-movflags` name, chapter tracks, timecode, tags); Matroska cluster
+  layout, tick rounding, attachments, stream start times; gapless audio (MP3 LAME tag, Matroska
+  DiscardPadding, Ogg); ID3v2, Xing and Vorbis comments as ffmpeg writes them; NUT, LRC, ffmetadata,
+  `streamhash` and every hash name; `concat:` protocol; the concat demuxer's `-safe` rule.
+- Segmenting muxers: `segment`, `hls`, `dash` and `tee` with ffmpeg's cut rules, options and
+  list / playlist / manifest text.
+- Pixel conversion: RGB <-> YUV and RGB -> gray reproduce swscale's unscaled paths bit for bit;
+  `scale` converts to the format its chain needs in one pass; the JPEG decoder uses ffmpeg's integer
+  inverse transform; PNG `pHYs` and the GIF aspect byte as ffmpeg writes them.
+- Filters: video sources (`testsrc`, `testsrc2`, `smptebars`, ...) draw ffmpeg's pictures bit for
+  bit; new `xfade`, `zoompan`, `scale2ref`, `delogo`, `framerate`, `minterpolate`, `geq`, `lut3d`,
+  `haldclut`, `mpdecimate`, `interlace`, `tblend`, `bbox`, `vfrdet`, `subtitles` / `ass`, the
+  `masked*` family and per-pixel `blend` expressions; analysis filters (`showinfo`, `signalstats`,
+  `idet`, `freezedetect`, `blackframe`, `scdet`, `silencedetect`, `volumedetect`, `ebur128`,
+  `astats`) print ffmpeg's log lines and set its frame metadata; audio effects compute in the
+  stream's sample format and in double precision where ffmpeg does; `enable=` timelines;
+  `metadata` / `ametadata`, `movie` / `amovie`.
+- Changed defaults, to match ffmpeg: Matroska audio defaults to Vorbis; the concat demuxer refuses
+  unsafe file names without `-safe 0`; Ogg tags are stream tags; W64 counts the padding of its data
+  chunk; a raw picture enters a filter graph without a sample aspect ratio.
+- README: "Known differences from the ffmpeg command line" lists what is accepted with a warning,
+  what is a no-op, and what is missing.
+
 - macOS: the AV1 / VP9 hardware-decoder query is made when such a stream is opened instead of at
   every start; `fffmpeg -version` takes about 8 ms instead of about 20 ms on an M5.
 

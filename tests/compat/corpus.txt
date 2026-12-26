@@ -1,0 +1,2506 @@
+# Compatibility corpus: command lines as applications and scripts really run them.
+# Format:  @id [category] checks...   then the shell script, then an empty line.
+# Run with: python3 scripts/compat.py   (see the docstring there for the checks)
+
+# ======================================================================== web transcoding
+@web-default-mp4 [web] lossy:out.mp4
+ffmpeg -i $IN/src.mp4 out.mp4
+
+@web-crf-preset [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -preset fast -crf 23 -c:a aac -b:a 128k out.mp4
+
+@web-faststart [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -crf 22 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 128k out.mp4
+
+@web-faststart-moov-first [web] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v libx264 -crf 28 -movflags +faststart out.mp4
+python3 -c "d=open('out.mp4','rb').read(); print(d.find(b'moov') < d.find(b'mdat'))"
+
+@web-faststart-copy [web] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags faststart out.mp4
+
+@web-scale-720 [web] lossy:out.mp4
+ffmpeg -y -i $IN/hd.mp4 -vf scale=-2:480 -c:v libx264 -preset veryfast -crf 23 -c:a copy out.mp4
+
+@web-scale-w-2 [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "scale=480:-2" -c:v libx264 -crf 23 -c:a aac out.mp4
+
+@web-scale-minus1 [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf scale=320:-1 -c:a copy out.mp4
+
+@web-scale-flags [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "scale=320:180:flags=lanczos" -an out.mp4
+
+@web-scale-iw-ih [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "scale=iw/2:ih/2" -an out.mp4
+
+@web-scale-trunc [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "scale=trunc(iw/3/2)*2:trunc(ih/3/2)*2" -an out.mp4
+
+@web-scale-force-aspect [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "scale=300:300:force_original_aspect_ratio=decrease,pad=300:300:(ow-iw)/2:(oh-ih)/2" -an out.mp4
+
+@web-scale-increase-crop [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "scale=300:300:force_original_aspect_ratio=increase,crop=300:300" -an out.mp4
+
+@web-s-option [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -s 320x180 -c:v libx264 -an out.mp4
+
+@web-s-hd480 [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -s hd480 -an out.mp4
+
+@web-bitrate [web] lossy:out.mp4:26 +bitrate
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -b:v 500k -c:a aac -b:a 96k out.mp4
+
+@web-maxrate-bufsize [web] lossy:out.mp4:26
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -crf 23 -maxrate 800k -bufsize 1600k -c:a aac out.mp4
+
+@web-gop [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -g 50 -keyint_min 50 -sc_threshold 0 -an out.mp4
+
+@web-gop-keyframes [web] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v libx264 -g 10 -keyint_min 10 -sc_threshold 0 -bf 0 -an out.mp4
+ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=p=0 out.mp4 | grep K
+
+@web-force-key-frames [web] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v libx264 -force_key_frames "expr:gte(t,n_forced*1)" -an out.mp4
+ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=p=0 out.mp4 | grep K
+
+@web-force-key-frames-list [web] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v libx264 -force_key_frames 0.5,1.7,3 -an out.mp4
+ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=p=0 out.mp4 | grep K
+
+@web-r-output [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -r 15 -c:v libx264 -an out.mp4
+
+@web-r-30 [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -r 30 -c:a copy out.mp4
+
+@web-fps-filter [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf fps=12 -an out.mp4
+
+@web-fps-fraction [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "fps=30000/1001" -an out.mp4
+
+@web-pad [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "pad=640:480:0:60" -an out.mp4
+
+@web-pad-center-color [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "pad=width=800:height=600:x=(ow-iw)/2:y=(oh-ih)/2:color=white" -an out.mp4
+
+@web-pad-ih [web] lossy:out.mp4
+ffmpeg -y -i $IN/tall.mp4 -vf "pad=ih*16/9:ih:(ow-iw)/2:0" -an out.mp4
+
+@web-crop [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "crop=320:240:10:20" -an out.mp4
+
+@web-crop-center [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "crop=in_w/2:in_h/2" -an out.mp4
+
+@web-crop-square [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "crop=ih:ih" -c:a copy out.mp4
+
+@web-transpose [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "transpose=1" -an out.mp4
+
+@web-transpose-clock [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "transpose=cclock" -an out.mp4
+
+@web-transpose-180 [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "transpose=2,transpose=2" -an out.mp4
+
+@web-hflip-vflip [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "hflip,vflip" -an out.mp4
+
+@web-setsar [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "scale=640:360,setsar=1" -an out.mp4
+
+@web-setdar [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "setdar=4/3" -an out.mp4
+
+@web-aspect [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -aspect 4:3 -an out.mp4
+
+@web-profile-level [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -profile:v baseline -level 3.0 -pix_fmt yuv420p -an out.mp4
+
+@web-profile-main [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -profile:v main -level:v 4.0 -an out.mp4
+
+@web-tune [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -preset ultrafast -tune zerolatency -an out.mp4
+
+@web-vcodec-acodec [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vcodec libx264 -acodec aac out.mp4
+
+@web-vcodec-h264 [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vcodec h264 -acodec aac -strict -2 out.mp4
+
+@web-strict-experimental [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -c:a aac -strict experimental -b:a 192k out.mp4
+
+@web-threads [web] lossy:out.mp4
+ffmpeg -y -threads 2 -i $IN/src.mp4 -c:v libx264 -threads 2 -an out.mp4
+
+@web-x264-params [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -x264-params keyint=30:min-keyint=30:scenecut=0 -an out.mp4
+
+@web-x264opts [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -x264opts keyint=25:no-scenecut -an out.mp4
+
+@web-bf-refs [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -bf 0 -refs 1 -an out.mp4
+
+@web-qp [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -qp 30 -an out.mp4
+
+@web-crf-lossless [web] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -crf 0 -preset ultrafast -an out.mkv
+
+@web-ffv1 [web] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -t 1 -c:v ffv1 -level 3 -an out.mkv
+
+@web-mkv [web] lossy:out.mkv
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -crf 23 -c:a aac out.mkv
+
+@web-mov [web] lossy:out.mov
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -c:a aac out.mov
+
+@web-ts [web] lossy:out.ts
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -c:a aac -f mpegts out.ts
+
+@web-flv [web] lossy:out.flv
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -c:a aac -ar 44100 -f flv out.flv
+
+@web-mp4-from-mkv [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mkv -c:v libx264 -c:a aac out.mp4
+
+@web-mp4-from-ts [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.ts -c:v libx264 -c:a aac out.mp4
+
+@web-mp4-from-mov [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mov -c:v libx264 -preset medium -crf 20 -c:a aac out.mp4
+
+@web-mp4-from-flv [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.flv -c:v libx264 -c:a aac out.mp4
+
+@web-mp4-from-avi-mjpeg [web] lossy:out.mp4
+ffmpeg -y -i $IN/mjpeg.avi -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4
+
+@web-mp4-from-webm [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.webm -c:v libx264 -c:a aac out.mp4
+
+@web-webm-vp9 [web] lossy:out.webm
+ffmpeg -y -i $IN/src.mp4 -c:v libvpx-vp9 -b:v 0 -crf 32 -c:a libopus out.webm
+
+@web-av1-svt [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -t 1 -c:v libsvtav1 -crf 35 -preset 10 -an out.mp4
+
+@web-hevc [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -t 1 -c:v libx265 -crf 28 -tag:v hvc1 -an out.mp4
+
+@web-remux-mkv-mp4 [web] exact:out.mp4
+ffmpeg -y -i $IN/src.mkv -c copy out.mp4
+
+@web-remux-mp4-mkv [web] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -c copy out.mkv
+
+@web-remux-mp4-ts [web] exact:out.ts
+ffmpeg -y -i $IN/src.mp4 -c copy -bsf:v h264_mp4toannexb -f mpegts out.ts
+
+@web-remux-ts-mp4 [web] exact:out.mp4
+ffmpeg -y -i $IN/src.ts -c copy -bsf:a aac_adtstoasc out.mp4
+
+@web-remux-mp4-mov [web] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -c copy -f mov out.mov
+
+@web-remux-flv [web] exact:out.flv
+ffmpeg -y -i $IN/src.mp4 -c copy -f flv out.flv
+
+@web-vcopy-aenc [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v copy -c:a aac -b:a 64k -ac 1 out.mp4
+
+@web-pix-fmt-yuv444 [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -pix_fmt yuv444p -an out.mp4
+
+@web-format-filter [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "format=yuv420p" -c:v libx264 -an out.mp4
+
+@web-format-gray [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "format=gray" -an out.mp4
+
+@web-rotated-input [web] lossy:out.mp4
+ffmpeg -y -i $IN/rot.mp4 -c:v libx264 -an out.mp4
+
+@web-rotated-noautorotate [web] lossy:out.mp4
+ffmpeg -y -noautorotate -i $IN/rot.mp4 -c:v libx264 -an out.mp4
+
+@web-frag-mp4 [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof out.mp4
+
+@web-frag-copy [web] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags +frag_keyframe+empty_moov out.mp4
+
+@web-deinterlace-yadif [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf yadif -c:v libx264 -an out.mp4
+
+@web-eq [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "eq=brightness=0.06:saturation=1.3:contrast=1.1" -an out.mp4
+
+@web-fade [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "fade=t=in:st=0:d=1,fade=t=out:st=3:d=1" -af "afade=t=in:st=0:d=1,afade=t=out:st=3:d=1" out.mp4
+
+@web-unsharp-hqdn3d [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "hqdn3d,unsharp=5:5:1.0" -an out.mp4
+
+@web-boxblur [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "boxblur=5:1" -an out.mp4
+
+@web-drawbox [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "drawbox=x=10:y=10:w=100:h=60:color=red@0.5:t=fill" -an out.mp4
+
+@web-rotate-filter [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "rotate=PI/6" -an out.mp4
+
+@web-vflip-noaudio-t [web] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -t 2 -vf vflip -an out.mp4
+
+@web-ultrafast-all [web] lossy:out.mp4 +bitrate
+ffmpeg -y -hide_banner -loglevel error -i $IN/hd.mp4 -vf "scale=640:-2,fps=24" -c:v libx264 -preset ultrafast -crf 26 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -ar 44100 -ac 2 out.mp4
+
+# ======================================================================== audio
+@audio-extract-mp3 [audio] lossy:out.mp3
+ffmpeg -y -i $IN/src.mp4 -vn -c:a libmp3lame -b:a 192k out.mp3
+
+@audio-extract-mp3-q [audio] lossy:out.mp3
+ffmpeg -y -i $IN/src.mp4 -vn -acodec libmp3lame -q:a 2 out.mp3
+
+@audio-mp3-default [audio] lossy:out.mp3
+ffmpeg -y -i $IN/audio.wav out.mp3
+
+@audio-mp3-ab [audio] lossy:out.mp3 +bitrate
+ffmpeg -y -i $IN/audio.wav -ab 128k -ar 44100 -ac 2 out.mp3
+
+@audio-mp3-qscale [audio] lossy:out.mp3
+ffmpeg -y -i $IN/audio.wav -codec:a libmp3lame -qscale:a 4 out.mp3
+
+@audio-mp3-id3 [audio] lossy:out.mp3
+ffmpeg -y -i $IN/audio.wav -metadata title="My Title" -metadata artist="Me" -metadata album="Album" -id3v2_version 3 -write_id3v1 1 out.mp3
+
+@audio-mp3-mono-16k [audio] lossy:out.mp3
+ffmpeg -y -i $IN/audio.wav -ac 1 -ar 16000 -b:a 32k out.mp3
+
+@audio-mp3-to-wav [audio] near:out.wav
+ffmpeg -y -i $IN/audio.mp3 out.wav
+
+@audio-mp3-to-wav-16k-mono [audio] near:out.wav
+ffmpeg -y -i $IN/audio.mp3 -ar 16000 -ac 1 -c:a pcm_s16le out.wav
+
+@audio-mp4-to-wav [audio] near:out.wav
+ffmpeg -y -i $IN/src.mp4 -vn -acodec pcm_s16le -ar 44100 -ac 2 out.wav
+
+@audio-mp4-to-wav-whisper [audio] near:out.wav
+ffmpeg -y -i $IN/src.mp4 -ar 16000 -ac 1 -c:a pcm_s16le out.wav
+
+@audio-wav-f-wav [audio] near:out.wav
+ffmpeg -y -i $IN/audio.m4a -f wav out.wav
+
+@audio-wav-s24 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a pcm_s24le out.wav
+
+@audio-wav-f32 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a pcm_f32le -ar 48000 out.wav
+
+@audio-wav-sample-fmt [audio] exact:out.wav
+ffmpeg -y -i $IN/a24.wav -sample_fmt s16 out.wav
+
+@audio-wav-u8 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -acodec pcm_u8 -ar 8000 -ac 1 out.wav
+
+@audio-wav-mulaw [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -acodec pcm_mulaw -ar 8000 -ac 1 out.wav
+
+@audio-wav-bitexact [audio] bytes:out.wav
+ffmpeg -y -i $IN/audio.wav -ar 22050 -bitexact -map_metadata -1 out.wav
+
+@audio-wav-header-plain [audio] stdout
+ffmpeg -y -loglevel error -i $IN/audio.flac out.wav
+python3 -c "d=open('out.wav','rb').read(); import struct; print(d[:4], d[8:16], struct.unpack('<HHIIHH', d[20:36]), len(d))"
+
+@audio-aac-m4a [audio] lossy:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a aac -b:a 128k out.m4a
+
+@audio-aac-m4a-vn [audio] lossy:out.m4a
+ffmpeg -y -i $IN/src.mp4 -vn -c:a aac -b:a 96k out.m4a
+
+@audio-aac-copy-m4a [audio] exact:out.m4a
+ffmpeg -y -i $IN/src.mp4 -vn -c:a copy out.m4a
+
+@audio-aac-copy-adts [audio] exact:out.aac
+ffmpeg -y -i $IN/src.mp4 -vn -acodec copy out.aac
+
+# (a raw ADTS file has no duration: ffprobe guesses one from the size and the bit rate of the
+# first frames, 4.26 s for the oracle's 5 s file. The decoded length is still compared.)
+@audio-aac-adts-enc [audio] lossy:out.aac +nodur
+ffmpeg -y -i $IN/audio.wav -c:a aac -b:a 96k -f adts out.aac
+
+@audio-aac-profile [audio] lossy:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a aac -profile:a aac_low -b:a 128k -movflags +faststart out.m4a
+
+@audio-aac-q [audio] lossy:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a aac -q:a 2 out.m4a
+
+@audio-opus [audio] lossy:out.opus
+ffmpeg -y -i $IN/audio.wav -c:a libopus -b:a 64k out.opus
+
+@audio-opus-voip [audio] lossy:out.ogg
+ffmpeg -y -i $IN/audio.wav -c:a libopus -b:a 24k -ac 1 -application voip -vbr on out.ogg
+
+@audio-opus-webm [audio] lossy:out.webm
+ffmpeg -y -i $IN/audio.wav -c:a libopus -b:a 96k out.webm
+
+@audio-opus-default-ext [audio] lossy:out.opus
+ffmpeg -y -i $IN/audio.mp3 out.opus
+
+@audio-ogg-default [audio] lossy:out.ogg
+ffmpeg -y -i $IN/audio.wav out.ogg
+
+@audio-vorbis-q [audio] lossy:out.ogg
+ffmpeg -y -i $IN/audio.wav -c:a libvorbis -q:a 4 out.ogg
+
+@audio-flac [audio] exact:out.flac
+ffmpeg -y -i $IN/audio.wav out.flac
+
+@audio-flac-level [audio] exact:out.flac
+ffmpeg -y -i $IN/audio.wav -c:a flac -compression_level 8 out.flac
+
+@audio-flac-24 [audio] exact:out.flac
+ffmpeg -y -i $IN/a24.wav -c:a flac out.flac
+
+@audio-flac-to-mp3 [audio] lossy:out.mp3
+ffmpeg -y -i $IN/audio.flac -ab 320k -map_metadata 0 -id3v2_version 3 out.mp3
+
+@audio-flac-to-wav [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.flac out.wav
+
+@audio-alac [audio] exact:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a alac out.m4a
+
+@audio-ac3 [audio] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -b:a 192k out.ac3
+
+@audio-aiff [audio] exact:out.aiff
+ffmpeg -y -i $IN/audio.wav out.aiff
+
+@audio-ac-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -ac 1 out.wav
+
+@audio-ac-2-from-51 [audio] exact:out.wav
+ffmpeg -y -i $IN/a51.wav -ac 2 out.wav
+
+@audio-ar-8000 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -ar 8000 out.wav
+
+@audio-ar-48000 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -ar 48000 out.wav
+
+@audio-aresample [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af aresample=22050 out.wav
+
+@audio-aresample-async [audio] near:out.wav
+ffmpeg -y -i $IN/src.mp4 -vn -af "aresample=async=1" out.wav
+
+@audio-aformat [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aformat=sample_fmts=s16:sample_rates=32000:channel_layouts=mono" out.wav
+
+@audio-pan-mono [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=mono|c0=0.5*c0+0.5*c1" out.wav
+
+@audio-pan-swap [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=stereo|c0=c1|c1=c0" out.wav
+
+@audio-channel-left [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=mono|c0=FL" out.wav
+
+@audio-map-channel-split [audio] exact:l.wav exact:r.wav
+ffmpeg -y -i $IN/audio.wav -filter_complex "[0:a]channelsplit=channel_layout=stereo[l][r]" -map "[l]" l.wav -map "[r]" r.wav
+
+@audio-volume-half [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "volume=0.5" out.wav
+
+@audio-volume-db [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -filter:a "volume=-6dB" out.wav
+
+@audio-volume-up-db [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af volume=3dB out.wav
+
+@audio-trim-ss-t [audio] exact:out.wav
+ffmpeg -y -ss 1 -t 2 -i $IN/audio.wav out.wav
+
+@audio-trim-ss-to-out [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -ss 0.5 -to 3.25 out.wav
+
+@audio-trim-atrim [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atrim=start=1:end=3,asetpts=PTS-STARTPTS" out.wav
+
+@audio-trim-mp3-copy [audio] probe:out.mp3
+ffmpeg -y -ss 1 -i $IN/audio.mp3 -t 2 -c copy out.mp3
+
+@audio-fade [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:ss=0:d=1,afade=t=out:st=4:d=1" out.wav
+
+@audio-highpass-lowpass [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "highpass=f=200,lowpass=f=3000" out.wav
+
+@audio-equalizer [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "equalizer=f=1000:width_type=o:width=2:g=-10" out.wav
+
+@audio-bass-treble [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "bass=g=5,treble=g=-3" out.wav
+
+@audio-adelay [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "adelay=500|500" out.wav
+
+@audio-adelay-all [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "adelay=delays=250:all=1" out.wav
+
+@audio-apad [audio] exact:out.wav
+ffmpeg -y -i $IN/mono16k.wav -af "apad=pad_dur=1" out.wav
+
+@audio-apad-whole [audio] exact:out.wav
+ffmpeg -y -i $IN/mono16k.wav -af "apad=whole_dur=5" out.wav
+
+@audio-apad-shortest [audio] lossy:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -i $IN/mono16k.wav -af apad -shortest -c:v copy -c:a aac out.mp4
+
+@audio-areverse [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af areverse out.wav
+
+@audio-aecho [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aecho=0.8:0.9:1000:0.3" out.wav
+
+@audio-compressor [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "acompressor=threshold=-20dB:ratio=4:attack=5:release=50" out.wav
+
+@audio-dynaudnorm [audio] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af dynaudnorm out.wav
+
+@audio-silenceremove [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "silenceremove=start_periods=1:start_threshold=-50dB:stop_periods=-1:stop_duration=0.3:stop_threshold=-50dB" out.wav
+
+@audio-asetrate [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "asetrate=44100*1.25,aresample=44100" out.wav
+
+@audio-concat-filter [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1[out]" -map "[out]" out.wav
+
+@audio-pydub-export [audio] lossy:out.mp3
+ffmpeg -y -f wav -i $IN/audio.wav -write_xing 0 -f mp3 out.mp3
+
+@audio-pydub-decode [audio] near:out.wav
+ffmpeg -y -i $IN/audio.mp3 -acodec pcm_s16le -vn -f wav out.wav
+
+# ISFT names the writing program: its text is blanked (not its length) before comparing
+@audio-pydub-read-pipe [audio] wav:out.wav
+ffmpeg -y -i $IN/audio.flac -acodec pcm_s16le -vn -f wav - > out.wav
+python3 -c "d=open('out.wav','rb').read(); i=d.find(b'ISFT'); n=int.from_bytes(d[i+4:i+8],'little') if i>0 else 0; open('cmp.wav','wb').write(d if i<0 else d[:i+8]+bytes(n)+d[i+8+n:])"
+
+@audio-raw-s16le-out [audio] bytes:out.raw
+ffmpeg -y -i $IN/audio.wav -f s16le -acodec pcm_s16le -ar 16000 -ac 1 out.raw
+
+@audio-raw-f32le-out [audio] bytes:out.raw
+ffmpeg -y -i $IN/audio.wav -f f32le -ar 22050 -ac 1 out.raw
+
+@audio-raw-s16le-in [audio] exact:out.wav
+ffmpeg -y -f s16le -ar 44100 -ac 2 -i $IN/raw.pcm out.wav
+
+@audio-raw-f32le-in [audio] exact:out.flac
+ffmpeg -y -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -sample_fmt s16 out.flac
+
+@audio-replace-in-video [audio] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/audio.wav -map 0:v -map 1:a -c:v copy -c:a aac -shortest out.mp4
+
+@audio-remove [audio] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -an -c:v copy out.mp4
+
+@audio-51-to-aac [audio] lossy:out.m4a
+ffmpeg -y -i $IN/a51.wav -c:a aac -b:a 256k out.m4a
+
+@audio-mix-two [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a48.wav -filter_complex "amix=inputs=2:duration=longest" out.wav
+
+@audio-mix-first [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a48.wav -filter_complex "[0:a][1:a]amix=inputs=2:duration=first:dropout_transition=2[a]" -map "[a]" out.wav
+
+@audio-mix-normalize0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a48.wav -filter_complex "amix=inputs=2:normalize=0" out.wav
+
+@audio-amerge [audio] exact:out.wav
+ffmpeg -y -i $IN/mono16k.wav -i $IN/mono16k.wav -filter_complex "[0:a][1:a]amerge=inputs=2[a]" -map "[a]" out.wav
+
+@audio-amerge-ac2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "[0:a][1:a]amerge=inputs=2[a]" -map "[a]" -ac 2 out.wav
+
+@audio-join [audio] exact:out.wav
+ffmpeg -y -i $IN/mono16k.wav -i $IN/mono16k.wav -filter_complex "[0:a][1:a]join=inputs=2:channel_layout=stereo[a]" -map "[a]" out.wav
+
+@audio-acrossfade [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "acrossfade=d=1:c1=tri:c2=tri" out.wav
+
+@audio-showwavespic [audio] probe:out.png
+ffmpeg -y -i $IN/audio.wav -filter_complex "showwavespic=s=640x120" -frames:v 1 out.png
+
+@audio-waveform-video [audio] probe:out.mp4 +nolevel
+ffmpeg -y -i $IN/audio.wav -filter_complex "[0:a]showwaves=s=320x120:mode=line:rate=25,format=yuv420p[v]" -map "[v]" -map 0:a -c:v libx264 -c:a aac out.mp4
+
+# ======================================================================== thumbnails / frames
+@thumb-ss-before [thumb] exact:out.png
+ffmpeg -y -ss 2 -i $IN/src.mp4 -frames:v 1 out.png
+
+@thumb-ss-after [thumb] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -ss 2 -frames:v 1 out.png
+
+@thumb-ss-hms [thumb] exact:out.png
+ffmpeg -y -ss 00:00:01.500 -i $IN/src.mp4 -vframes 1 out.png
+
+@thumb-jpg-q [thumb] lossy:out.jpg:35
+ffmpeg -y -ss 1 -i $IN/src.mp4 -frames:v 1 -q:v 2 out.jpg
+
+@thumb-jpg-default [thumb] lossy:out.jpg:30
+ffmpeg -y -i $IN/src.mp4 -vframes 1 out.jpg
+
+@thumb-jpg-qscale [thumb] lossy:out.jpg:30
+ffmpeg -y -i $IN/src.mp4 -ss 00:00:01 -vframes 1 -qscale:v 5 out.jpg
+
+@thumb-jpg-size [thumb] stdout:num
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -frames:v 1 -q:v 2 a.jpg
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -frames:v 1 -q:v 15 b.jpg
+python3 -c "import os; a=os.path.getsize('a.jpg'); b=os.path.getsize('b.jpg'); print(a>b*1.5, round(a/20000), round(b/8000))"
+
+@thumb-scale [thumb] lossy:out.jpg:30
+ffmpeg -y -ss 1 -i $IN/src.mp4 -vf "scale=160:-1" -frames:v 1 out.jpg
+
+@thumb-update [thumb] exact:out.png
+ffmpeg -y -ss 1 -i $IN/src.mp4 -frames:v 1 -update 1 out.png
+
+@thumb-s-option [thumb] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -ss 1 -s 160x90 -frames:v 1 out.png
+
+@thumb-f-image2 [thumb] lossy:out.jpg:30
+ffmpeg -y -ss 3 -i $IN/src.mp4 -vframes 1 -f image2 out.jpg
+
+@thumb-vcodec-png [thumb] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -vcodec png -ss 0.5 -vframes 1 -an -f rawvideo out.png
+
+@thumb-mjpeg-pipe [thumb] probe:out.jpg
+ffmpeg -loglevel error -ss 1 -i $IN/src.mp4 -frames:v 1 -f image2pipe -vcodec mjpeg - > out.jpg
+
+@thumb-png-pipe [thumb] exact:out.png
+ffmpeg -loglevel error -ss 1 -i $IN/src.mp4 -frames:v 1 -c:v png -f image2pipe pipe:1 > out.png
+
+@thumb-filter-thumbnail [thumb] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -vf "thumbnail" -frames:v 1 out.png
+
+@thumb-filter-thumbnail-n [thumb] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -vf "thumbnail=50,scale=320:-1" -frames:v 1 out.png
+
+@thumb-select-iframes [thumb] files exact:i_01.png exact:i_03.png
+ffmpeg -y -i $IN/src.mp4 -vf "select='eq(pict_type,I)'" -vsync vfr i_%02d.png
+
+@thumb-select-iframes-fpsmode [thumb] files exact:i_02.png
+ffmpeg -y -i $IN/src.mp4 -vf "select=eq(pict_type\,I)" -fps_mode vfr i_%02d.png
+
+# -frame_pts names the files by timestamp (0, 25, 50, 75 for the four key frames)
+@thumb-skip-frame-nokey [thumb] files exact:k_25.png
+ffmpeg -y -skip_frame nokey -i $IN/src.mp4 -vsync vfr -frame_pts true k_%d.png
+
+@thumb-select-nth [thumb] files exact:n_002.png
+ffmpeg -y -i $IN/src.mp4 -vf "select=not(mod(n\,25))" -vsync vfr n_%03d.png
+
+@thumb-select-scene [thumb] files
+ffmpeg -y -f concat -safe 0 -i $IN/list.txt -vf "select='gt(scene,0.4)'" -vsync vfr s_%02d.png
+
+@thumb-select-gte-t [thumb] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -vf "select=gte(t\,1.2)" -frames:v 1 out.png
+
+@thumb-fps-1 [thumb] files exact:t_002.png
+ffmpeg -y -i $IN/src.mp4 -vf fps=1 t_%03d.png
+
+@thumb-fps-fraction [thumb] files lossy:t_2.jpg
+ffmpeg -y -i $IN/src.mp4 -vf "fps=1/2" -q:v 3 t_%d.jpg
+
+@thumb-r-1 [thumb] files exact:t_003.png
+ffmpeg -y -i $IN/src.mp4 -r 1 t_%03d.png
+
+@thumb-all-frames-png [thumb] files exact:f_0100.png
+ffmpeg -y -i $IN/src.mp4 f_%04d.png
+
+@thumb-all-frames-jpg [thumb] files lossy:f_00050.jpg
+ffmpeg -y -i $IN/src.mp4 -qscale:v 2 f_%05d.jpg
+
+@thumb-start-number [thumb] files
+ffmpeg -y -i $IN/src.mp4 -t 1 -start_number 100 f_%d.png
+
+@thumb-frames-bmp [thumb] files exact:f_03.bmp
+ffmpeg -y -i $IN/src.mp4 -frames:v 5 f_%02d.bmp
+
+@thumb-tile [thumb] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -vf "fps=2,scale=160:90,tile=4x2" -frames:v 1 out.png
+
+@thumb-tile-select [thumb] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -vf "select=not(mod(n\,10)),scale=160:-1,tile=5x2" -frames:v 1 -vsync vfr out.png
+
+@thumb-webp [thumb] probe:out.webp
+ffmpeg -y -ss 1 -i $IN/src.mp4 -frames:v 1 out.webp
+
+@thumb-strftime [thumb] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 -strftime 1 "shot_%Y.png"
+ls | sed 's/[0-9]\{4\}/YYYY/'
+
+@thumb-end-ss-beyond [thumb] +anyrc stdout
+ffmpeg -y -loglevel error -ss 30 -i $IN/src.mp4 -frames:v 1 out.png; echo rc=$?; ls
+
+@thumb-sseof [thumb] exact:out.png
+ffmpeg -y -sseof -1 -i $IN/src.mp4 -update 1 -frames:v 1 out.png
+
+@thumb-from-image [thumb] exact:out.png
+ffmpeg -y -i $IN/img.jpg -vf scale=320:-1 out.png
+
+@thumb-image-convert [thumb] lossy:out.jpg
+ffmpeg -y -i $IN/img.png out.jpg
+
+@thumb-image-to-webp-q [thumb] probe:out.webp
+ffmpeg -y -i $IN/img.png -quality 80 out.webp
+
+@thumb-rawvideo-frame [thumb] bytes:out.rgb
+ffmpeg -y -ss 1 -i $IN/src.mp4 -frames:v 1 -f rawvideo -pix_fmt rgb24 out.rgb
+
+@thumb-gray-frame [thumb] bytes:out.gray
+ffmpeg -y -i $IN/img.png -vf scale=64:36 -f rawvideo -pix_fmt gray out.gray
+
+# ======================================================================== GIF
+@gif-simple [gif] probe:out.gif
+ffmpeg -y -i $IN/src.mp4 -t 2 out.gif
+
+@gif-fps-scale [gif] probe:out.gif
+ffmpeg -y -i $IN/src.mp4 -vf "fps=10,scale=320:-1:flags=lanczos" out.gif
+
+@gif-loop [gif] probe:out.gif
+ffmpeg -y -i $IN/src.mp4 -t 1 -vf "fps=5,scale=160:-1" -loop 0 out.gif
+
+@gif-palette-two-step [gif] probe:pal.png probe:out.gif
+ffmpeg -y -i $IN/src.mp4 -vf "fps=10,scale=320:-1:flags=lanczos,palettegen" pal.png
+ffmpeg -y -i $IN/src.mp4 -i pal.png -filter_complex "fps=10,scale=320:-1:flags=lanczos[x];[x][1:v]paletteuse" out.gif
+
+# ffmpeg refuses this (the second input of paletteuse is not a palette); both must fail
+@gif-palette-lavfi [gif] +anyrc
+ffmpeg -y -i $IN/src.mp4 -i $IN/img.png -lavfi "fps=10,scale=200:-1[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5" out.gif
+
+@gif-palette-split [gif] probe:out.gif
+ffmpeg -y -i $IN/src.mp4 -vf "fps=10,scale=320:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" -loop 0 out.gif
+
+@gif-palette-split-fc [gif] probe:out.gif
+ffmpeg -y -ss 1 -t 2 -i $IN/src.mp4 -filter_complex "[0:v] fps=12,scale=w=240:h=-1,split [a][b];[a] palettegen=stats_mode=single [p];[b][p] paletteuse=new=1" out.gif
+
+@gif-palettegen-maxcolors [gif] probe:pal.png
+ffmpeg -y -i $IN/src.mp4 -vf "palettegen=max_colors=64:reserve_transparent=0" pal.png
+
+@gif-to-mp4 [gif] lossy:out.mp4
+ffmpeg -y -i $IN/anim.gif -movflags faststart -pix_fmt yuv420p -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2" out.mp4
+
+@gif-to-frames [gif] files exact:g_05.png
+ffmpeg -y -i $IN/anim.gif g_%02d.png
+
+@gif-from-frames [gif] probe:out.gif
+ffmpeg -y -framerate 10 -i $IN/frames/f_%03d.png -vf scale=160:-1 out.gif
+
+@gif-ignore-loop [gif] lossy:out.mp4
+ffmpeg -y -ignore_loop 0 -i $IN/anim.gif -t 3 -pix_fmt yuv420p out.mp4
+
+@gif-webp-anim [gif] probe:out.webp +nodur
+ffmpeg -y -i $IN/src.mp4 -t 1 -vf "fps=10,scale=160:-1" -loop 0 out.webp
+
+@gif-apng [gif] probe:out.apng
+ffmpeg -y -i $IN/src.mp4 -t 1 -vf "fps=5,scale=160:-1" -plays 0 out.apng
+
+# ======================================================================== concat
+@concat-demuxer-copy [concat] exact:out.mp4
+ffmpeg -y -f concat -safe 0 -i $IN/list_same.txt -c copy out.mp4
+
+@concat-demuxer-copy-2 [concat] exact:out.mp4
+ffmpeg -y -f concat -safe 0 -i $IN/list.txt -c copy out.mp4
+
+@concat-demuxer-reencode [concat] lossy:out.mp4
+ffmpeg -y -f concat -safe 0 -i $IN/list.txt -c:v libx264 -c:a aac out.mp4
+
+@concat-demuxer-wav [concat] exact:out.wav
+ffmpeg -y -f concat -safe 0 -i $IN/list_wav.txt -c copy out.wav
+
+@concat-demuxer-nosafe [concat] exact:out.mkv
+ffmpeg -y -f concat -i $IN/list.txt -c copy out.mkv
+
+@concat-demuxer-abs-unsafe [concat] +anyrc
+printf "file '%s/src.mp4'\n" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -f concat -i l.txt -c copy out.mp4
+
+@concat-demuxer-abs-safe0 [concat] exact:out.mp4
+printf "file '%s/src.mp4'\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -f concat -safe 0 -i l.txt -c copy out.mp4
+
+@concat-demuxer-points [concat] lossy:out.mp4
+ffmpeg -y -f concat -safe 0 -i $IN/list_points.txt -c:v libx264 -c:a aac out.mp4
+
+@concat-demuxer-images [concat] lossy:out.mp4
+ffmpeg -y -f concat -safe 0 -i $IN/list_img.txt -vsync vfr -pix_fmt yuv420p out.mp4
+
+@concat-demuxer-stdin-list [concat] exact:out.mkv
+printf "file '%s/src.mp4'\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" | ffmpeg -y -f concat -safe 0 -protocol_whitelist file,pipe -i - -c copy out.mkv
+
+@concat-filter-va [concat] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]" -map "[v]" -map "[a]" out.mp4
+
+@concat-filter-vonly [concat] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]concat=n=2:v=1:a=0[v]" -map "[v]" out.mp4
+
+@concat-filter-unlabelled [concat] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "concat=n=2:v=1:a=1" out.mp4
+
+@concat-filter-scaled [concat] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/long.mp4 -filter_complex "[0:v]scale=320:180,setsar=1,fps=25[v0];[1:v]scale=320:180,setsar=1,fps=25[v1];[0:a]aresample=44100[a0];[1:a]aresample=44100[a1];[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]" -map "[v]" -map "[a]" -t 6 out.mp4
+
+@concat-filter-three [concat] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/src.mp4 -filter_complex "[0:v:0][0:a:0][1:v:0][1:a:0][2:v:0][2:a:0]concat=n=3:v=1:a=1[outv][outa]" -map "[outv]" -map "[outa]" -c:v libx264 -c:a aac out.mp4
+
+@concat-protocol-ts [concat] exact:out.mp4
+ffmpeg -y -i "concat:$IN/src.ts|$IN/src.ts" -c copy out.mp4
+
+@concat-intermediate-ts [concat] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -bsf:v h264_mp4toannexb -f mpegts a.ts
+ffmpeg -y -loglevel error -i $IN/src2.mp4 -c copy -bsf:v h264_mp4toannexb -f mpegts b.ts
+ffmpeg -y -i "concat:a.ts|b.ts" -c copy -bsf:a aac_adtstoasc out.mp4
+
+# ======================================================================== trim / copy
+@trim-ss-t-copy [trim] exact:out.mp4
+ffmpeg -y -ss 1 -i $IN/src.mp4 -t 2 -c copy out.mp4
+
+@trim-ss-to-copy [trim] exact:out.mp4
+ffmpeg -y -ss 1 -to 3 -i $IN/src.mp4 -c copy out.mp4
+
+@trim-out-ss-copy [trim] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -ss 1 -t 2 -c copy out.mp4
+
+@trim-out-ss-to-copy [trim] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -ss 00:00:01 -to 00:00:03 -c copy out.mp4
+
+@trim-avoid-negative-ts [trim] exact:out.mp4
+ffmpeg -y -ss 1.3 -i $IN/src.mp4 -t 2 -c copy -avoid_negative_ts make_zero out.mp4
+
+@trim-avoid-negative-ts-1 [trim] exact:out.mp4
+ffmpeg -y -ss 2 -i $IN/src.mp4 -c copy -avoid_negative_ts 1 out.mp4
+
+@trim-copy-mkv [trim] exact:out.mkv
+ffmpeg -y -ss 1 -i $IN/src.mkv -t 2 -c copy out.mkv
+
+@trim-copy-ts [trim] exact:out.ts
+ffmpeg -y -ss 1 -i $IN/src.ts -t 2 -c copy out.ts
+
+@trim-copy-long [trim] exact:out.mp4
+ffmpeg -y -ss 3 -i $IN/long.mp4 -to 7 -c copy out.mp4
+
+@trim-copyts [trim] exact:out.mkv
+ffmpeg -y -ss 1 -i $IN/src.mp4 -t 2 -c copy -copyts out.mkv
+
+@trim-reencode-ss-t [trim] lossy:out.mp4
+ffmpeg -y -ss 1 -i $IN/src.mp4 -t 2 -c:v libx264 -c:a aac out.mp4
+
+@trim-reencode-out-ss [trim] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -ss 1.5 -t 1.5 -c:v libx264 -c:a aac out.mp4
+
+@trim-reencode-ss-to [trim] lossy:out.mp4
+ffmpeg -y -ss 0.5 -to 2.5 -i $IN/src.mp4 -c:v libx264 -c:a aac out.mp4
+
+@trim-accurate-seek-frame [trim] exact:out.mkv
+ffmpeg -y -ss 1.48 -i $IN/src.mp4 -t 1 -c:v rawvideo -an out.mkv
+
+@trim-noaccurate-seek [trim] exact:out.mkv
+ffmpeg -y -noaccurate_seek -ss 1.48 -i $IN/src.mp4 -t 1 -c:v rawvideo -an out.mkv
+
+@trim-t-only [trim] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -t 1.5 out.mp4
+
+@trim-t-hms [trim] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -t 00:00:02.5 -c copy out.mp4
+
+@trim-t-input [trim] exact:out.mp4
+ffmpeg -y -t 2 -i $IN/src.mp4 -c copy out.mp4
+
+@trim-trim-filter [trim] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "trim=start=1:end=3,setpts=PTS-STARTPTS" -af "atrim=start=1:end=3,asetpts=PTS-STARTPTS" out.mp4
+
+@trim-trim-filter-fc [trim] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]trim=0:1,setpts=PTS-STARTPTS[v0];[0:v]trim=2:3,setpts=PTS-STARTPTS[v1];[v0][v1]concat=n=2:v=1:a=0[v]" -map "[v]" out.mp4
+
+@trim-frames-v [trim] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -frames:v 30 -an out.mp4
+
+@trim-fs [trim] probe:out.mp4 +nodur +nopkts
+ffmpeg -y -i $IN/src.mp4 -c copy -fs 100k out.mp4
+
+@trim-duration-print [trim] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -t 2 -c copy out.mp4
+ffprobe -v error -show_entries format=duration,start_time -of default=nw=1 out.mp4
+
+@trim-keyframe-start [trim] stdout
+ffmpeg -y -loglevel error -ss 1.5 -i $IN/src.mp4 -t 2 -c copy out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts_time,flags -of csv=p=0 out.mp4 | head -3
+
+# ======================================================================== -map
+@map-v0-a0 [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0:v:0 -map 0:a:0 -c copy out.mkv
+
+@map-all [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -c copy out.mkv
+
+@map-second-audio [map] exact:out.mka
+ffmpeg -y -i $IN/multi.mkv -map 0:a:1 -c copy out.mka
+
+@map-optional-audio-present [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a? -c copy out.mkv
+
+@map-optional-audio-absent [map] exact:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -map 0:v:0 -map 0:a:0? -c copy out.mp4
+
+@map-optional-subs-absent [map] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -map 0:v -map 0:a -map 0:s? -c copy out.mkv
+
+@map-missing-audio-fails [map]
+ffmpeg -y -i $IN/noaudio.mp4 -map 0:v -map 0:a -c copy out.mp4
+
+@map-negative-subs [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -map -0:s -c copy out.mkv
+
+@map-negative-audio1 [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -map -0:a:1 -c copy out.mkv
+
+@map-index [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0:0 -map 0:2 -c copy out.mkv
+
+@map-language [map] exact:out.mka
+ffmpeg -y -i $IN/multi.mkv -map 0:m:language:fra -c copy out.mka
+
+@map-audio-language [map] exact:out.mka
+ffmpeg -y -i $IN/multi.mkv -map 0:a:m:language:eng -c copy out.mka
+
+@map-two-inputs [map] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -i $IN/audio.wav -map 0:v -map 1:a -c copy out.mkv
+
+@map-two-inputs-default [map] lossy:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -i $IN/audio.wav -c:v copy -c:a aac out.mp4
+
+@map-default-picks-one-audio [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -c copy out.mkv
+
+@map-default-mp4-drops-srt [map] lossy:out.mp4
+ffmpeg -y -i $IN/multi.mkv -c:v copy -c:a aac -sn out.mp4
+
+@map-label-out [map] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]scale=320:-2[out]" -map "[out]" -map 0:a -c:a copy out.mp4
+
+@map-label-unquoted [map] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]hflip[v];[0:a]volume=0.5[a]" -map [v] -map [a] out.mp4
+
+@map-two-outputs [map] lossy:a.mp4 near:b.wav
+ffmpeg -y -i $IN/src.mp4 -map 0:v -c:v libx264 -an a.mp4 -map 0:a b.wav
+
+@map-two-outputs-split [map] lossy:big.mp4 lossy:small.mp4
+ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]split=2[a][b];[b]scale=320:-2[s]" -map "[a]" -map 0:a -c:a aac big.mp4 -map "[s]" -map 0:a -c:a aac small.mp4
+
+@map-vn-an-per-output [map] exact:v.mp4 exact:a.m4a
+ffmpeg -y -i $IN/src.mp4 -an -c copy v.mp4 -vn -c copy a.m4a
+
+@map-codec-per-stream [map] lossy:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a -c:v copy -c:a:0 copy -c:a:1 libmp3lame -b:a:1 64k out.mkv
+
+@map-metadata-per-stream [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a -c copy -metadata:s:a:0 language=deu -metadata:s:a:1 title="Second" out.mkv
+
+@map-v-capital [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0:V -map 0:a:0 -c copy out.mkv
+
+@map-audio-twice [map] lossy:out.mkv
+ffmpeg -y -i $IN/src.mp4 -map 0:v -map 0:a -map 0:a -c:v copy -c:a:0 copy -c:a:1 libopus -b:a:1 64k out.mkv
+
+@map-invalid-index [map]
+ffmpeg -y -i $IN/src.mp4 -map 1:v -c copy out.mp4
+
+@map-sn-dn [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -sn -dn -c copy out.mkv
+
+@map-chapters-off [map] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a:0 -map_chapters -1 -c copy out.mkv
+
+@map-filter-and-copy [map] lossy:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a -map 0:s -c:v libx264 -vf scale=320:-2 -c:a copy -c:s copy out.mkv
+
+# ======================================================================== filter_complex
+@fc-overlay [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "overlay=10:10" -c:a copy out.mp4
+
+@fc-overlay-labels [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay=W-w-10:H-h-10[v]" -map "[v]" -map 0:a -c:a copy out.mp4
+
+@fc-overlay-center [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay=(main_w-overlay_w)/2:(main_h-overlay_h)/2" -an out.mp4
+
+@fc-overlay-scaled-logo [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1:v]scale=50:-1[wm];[0:v][wm]overlay=5:5" -an out.mp4
+
+@fc-overlay-opacity [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1:v]format=rgba,colorchannelmixer=aa=0.5[wm];[0:v][wm]overlay=20:20" -an out.mp4
+
+@fc-overlay-enable [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay=10:10:enable='between(t,1,2)'" -an out.mp4
+
+@fc-overlay-pip [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[1:v]scale=iw/4:ih/4[pip];[0:v][pip]overlay=main_w-overlay_w-10:10:shortest=1" -an out.mp4
+
+@fc-overlay-loop-image [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -loop 1 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay=10:10:shortest=1" -c:a copy out.mp4
+
+@fc-overlay-moving [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay=x='t*50':y=20" -an out.mp4
+
+@fc-overlay-eof-pass [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[1:v]scale=160:-2[s];[0:v][s]overlay=0:0:eof_action=pass" -an out.mp4
+
+@fc-hstack [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]hstack=inputs=2[v]" -map "[v]" out.mp4
+
+@fc-hstack-shortest [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "hstack=shortest=1" -an out.mp4
+
+@fc-vstack [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex vstack -an out.mp4
+
+@fc-vstack-3 [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]vstack=inputs=3" -an out.mp4
+
+@fc-xstack-grid [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -i $IN/src.mp4 -filter_complex "[0:v][1:v][2:v][3:v]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0[v]" -map "[v]" -t 2 out.mp4
+
+@fc-side-by-side-audio [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]hstack[v];[0:a][1:a]amix=inputs=2[a]" -map "[v]" -map "[a]" out.mp4
+
+@fc-xfade [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=1:offset=3[v]" -map "[v]" out.mp4
+
+@fc-xfade-wipe-acrossfade [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wipeleft:duration=1:offset=3[v];[0:a][1:a]acrossfade=d=1[a]" -map "[v]" -map "[a]" out.mp4
+
+@fc-xfade-slide [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "xfade=transition=slideleft:duration=0.5:offset=2" -an out.mp4
+
+@fc-drawtext [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "drawtext=text='Hello':x=10:y=10:fontsize=24:fontcolor=white" -an out.mp4
+
+@fc-drawtext-timecode [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "drawtext=text='%{pts\:hms}':x=(w-text_w)/2:y=h-th-10:fontsize=20:fontcolor=white:box=1:boxcolor=black@0.5" -an out.mp4
+
+@fc-amix-video-copy [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/audio.wav -filter_complex "[0:a][1:a]amix=inputs=2:duration=first[a]" -map 0:v -map "[a]" -c:v copy -c:a aac out.mp4
+
+@fc-bgm-volume [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/audio.wav -filter_complex "[1:a]volume=0.2[bg];[0:a][bg]amix=inputs=2:duration=shortest[a]" -map 0:v -map "[a]" -c:v copy -c:a aac -shortest out.mp4
+
+@fc-split-scale-ladder [fcomplex] lossy:a.mp4 lossy:b.mp4
+ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]split=2[v1][v2];[v1]scale=w=640:h=360[v1o];[v2]scale=w=320:h=180[v2o]" -map "[v1o]" -c:v libx264 -b:v 800k a.mp4 -map "[v2o]" -c:v libx264 -b:v 300k b.mp4
+
+@fc-blur-background [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/tall.mp4 -filter_complex "[0:v]scale=640:360,boxblur=10[bg];[0:v]scale=-2:360[fg];[bg][fg]overlay=(W-w)/2:0" out.mp4
+
+@fc-chromakey [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src2.mp4 -i $IN/src.mp4 -filter_complex "[1:v]chromakey=0x00FF00:0.2:0.1[ck];[0:v][ck]overlay" -an -t 2 out.mp4
+
+@fc-blend [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]blend=all_mode=average" -an out.mp4
+
+@fc-color-source-overlay [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -filter_complex "color=c=black@0.5:s=640x60[bar];[0:v][bar]overlay=0:H-h:shortest=1" -an out.mp4
+
+@fc-image-slideshow [fcomplex] lossy:out.mp4
+ffmpeg -y -loop 1 -t 2 -i $IN/img.png -loop 1 -t 2 -i $IN/img.jpg -filter_complex "[0:v][1:v]concat=n=2:v=1:a=0,format=yuv420p[v]" -map "[v]" -r 25 out.mp4
+
+@fc-filter-complex-script [fcomplex] lossy:out.mp4
+printf '[0:v]hflip[v]' > g.txt
+ffmpeg -y -i $IN/src.mp4 -filter_complex_script g.txt -map "[v]" out.mp4
+
+@fc-filter-script-slash [fcomplex] lossy:out.mp4
+printf '[0:v]vflip[v]' > g.txt
+ffmpeg -y -i $IN/src.mp4 -/filter_complex g.txt -map "[v]" out.mp4
+
+@fc-nullsrc-base [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "nullsrc=size=640x720:rate=25[base];[base][0:v]overlay=shortest=1[t];[t][1:v]overlay=0:360:shortest=1" -an out.mp4
+
+@fc-zoompan-image [fcomplex] lossy:out.mp4:25
+ffmpeg -y -loop 1 -i $IN/img.png -vf "zoompan=z='min(zoom+0.0015,1.5)':d=50:s=640x360" -t 2 -pix_fmt yuv420p out.mp4
+
+@fc-tpad [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tpad=stop_mode=clone:stop_duration=1" out.mp4
+
+@fc-reverse [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf reverse -af areverse out.mp4
+
+@fc-loop-filter [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -vf "loop=loop=1:size=25:start=0" out.mp4
+
+@fc-scale2ref [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1:v][0:v]scale2ref=w=oh*mdar:h=ih/5[logo][base];[base][logo]overlay=10:10" -an out.mp4
+
+@fc-vignette-noise [fcomplex] probe:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "vignette,noise=alls=10:allf=t" -an out.mp4
+
+@fc-colorchannelmixer-sepia [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131" -an out.mp4
+
+@fc-hue-gray [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "hue=s=0" -an out.mp4
+
+@fc-lut-negate [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf negate -an out.mp4
+
+@fc-curves [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "curves=preset=vintage" -an out.mp4
+
+@fc-gblur [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "gblur=sigma=5" -an out.mp4
+
+@fc-crop-blur-overlay [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]crop=200:100:60:40,boxblur=10[b];[0:v][b]overlay=60:40" -an out.mp4
+
+@fc-delogo [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "delogo=x=20:y=20:w=100:h=40" -an out.mp4
+
+@fc-minterpolate-fps [fcomplex] probe:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -vf "minterpolate=fps=50:mi_mode=blend" out.mp4
+
+@fc-framerate [fcomplex] lossy:out.mp4:25
+ffmpeg -y -i $IN/noaudio.mp4 -vf "framerate=fps=50" out.mp4
+
+# ======================================================================== subtitles
+@subs-srt-to-vtt [subs] text:out.vtt
+ffmpeg -y -i $IN/subs.srt out.vtt
+
+# (the "; Script generated by" line names the program: every other line must be equal)
+@subs-srt-to-ass [subs] text:cmp.ass
+ffmpeg -y -i $IN/subs.srt out.ass
+sed '/^; Script generated by /d' out.ass > cmp.ass
+
+@subs-ass-to-srt [subs] text:out.srt
+ffmpeg -y -i $IN/subs.ass out.srt
+
+@subs-vtt-to-srt [subs] text:out.srt
+ffmpeg -y -i $IN/subs.vtt out.srt
+
+@subs-srt-to-srt-offset [subs] text:out.srt
+ffmpeg -y -itsoffset 2 -i $IN/subs.srt -c copy out.srt
+
+@subs-mux-mov-text [subs] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.srt -c copy -c:s mov_text out.mp4
+
+@subs-mux-mov-text-lang [subs] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.srt -map 0 -map 1 -c:v copy -c:a copy -c:s mov_text -metadata:s:s:0 language=eng out.mp4
+
+@subs-mux-mkv-srt [subs] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.srt -c copy -c:s srt out.mkv
+
+@subs-mux-mkv-ass [subs] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.ass -c copy out.mkv
+
+@subs-mux-mkv-default [subs] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.srt -c copy -disposition:s:0 default out.mkv
+
+@subs-mux-webvtt-mkv [subs] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.srt -c copy -c:s webvtt out.mkv
+
+@subs-extract-srt [subs] text:out.srt
+ffmpeg -y -i $IN/multi.mkv -map 0:s:0 out.srt
+
+@subs-extract-vtt [subs] text:out.vtt
+ffmpeg -y -i $IN/multi.mkv -map 0:s:0 -c:s webvtt out.vtt
+
+@subs-extract-ass [subs] text:cmp.ass
+ffmpeg -y -i $IN/multi.mkv -map 0:s:0 out.ass
+sed '/^; Script generated by /d' out.ass > cmp.ass
+
+@subs-extract-from-mp4 [subs] text:out.srt
+ffmpeg -y -i $IN/chap.mp4 -map 0:s:0 out.srt
+
+@subs-extract-copy [subs] text:out.srt
+ffmpeg -y -i $IN/multi.mkv -map 0:s:0 -c copy out.srt
+
+@subs-mkv-to-mp4-movtext [subs] exact:out.mp4
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a:0 -map 0:s -c:v copy -c:a copy -c:s mov_text out.mp4
+
+@subs-burn-in [subs] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt" -c:a copy out.mp4
+
+@subs-burn-in-style [subs] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt:force_style='FontSize=24,PrimaryColour=&H00FFFF&'" -an out.mp4
+
+@subs-burn-in-ass [subs] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "ass=$IN/subs.ass" -an out.mp4
+
+@subs-sub-charenc [subs] text:out.vtt
+ffmpeg -y -sub_charenc UTF-8 -i $IN/subs.srt out.vtt
+
+@subs-trim [subs] text:out.srt
+ffmpeg -y -ss 1 -i $IN/subs.srt -t 2 out.srt
+
+# ======================================================================== metadata
+@meta-set-title [meta] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata title="New Title" -metadata comment="A comment" out.mp4
+
+@meta-set-many-mp4 [meta] exact:out.m4a
+ffmpeg -y -i $IN/audio.m4a -c copy -metadata title="T" -metadata artist="A" -metadata album="Al" -metadata date="2024" -metadata genre="Rock" -metadata track="3/12" -metadata album_artist="AA" -metadata composer="C" out.m4a
+
+@meta-set-mkv [meta] exact:out.mkv
+ffmpeg -y -i $IN/src.mkv -c copy -metadata title="MKV Title" -metadata:s:v:0 title="Video Track" -metadata:s:a:0 language=tur out.mkv
+
+@meta-set-mp3 [meta] probe:out.mp3
+ffmpeg -y -i $IN/audio.mp3 -c copy -metadata title="X" -metadata artist="Y" -metadata album="Z" -metadata track=5 -metadata date=2023 out.mp3
+
+@meta-set-flac [meta] exact:out.flac
+ffmpeg -y -i $IN/audio.flac -c copy -metadata title="FT" -metadata ARTIST="FA" out.flac
+
+@meta-strip [meta] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -map_metadata -1 -c copy out.mp4
+
+@meta-strip-mp3 [meta] probe:out.mp3
+ffmpeg -y -i $IN/audio.mp3 -map_metadata -1 -c copy out.mp3
+
+@meta-strip-all [meta] exact:out.mp4
+ffmpeg -y -i $IN/chap.mp4 -map_metadata -1 -map_chapters -1 -c:v copy -c:a copy -sn -fflags +bitexact -flags:v +bitexact -flags:a +bitexact out.mp4
+
+@meta-copy-explicit [meta] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -map_metadata 0 -c copy out.mkv
+
+@meta-copy-from-second [meta] exact:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -i $IN/src.mp4 -map 0 -map_metadata 1 -c copy out.mp4
+
+@meta-clear-one [meta] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata title= out.mp4
+
+@meta-transcode-keeps [meta] lossy:out.mp3
+ffmpeg -y -i $IN/audio.flac out.mp3
+
+@meta-transcode-keeps-m4a [meta] lossy:out.m4a
+ffmpeg -y -i $IN/audio.mp3 -c:a aac out.m4a
+
+@meta-language [meta] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:a:0 language=fra -metadata:s:v:0 language=und out.mp4
+
+@meta-handler-name [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata:s:v:0 handler_name="My Video" -metadata:s:a:0 handler_name="My Audio" out.mp4
+ffprobe -v error -show_entries stream_tags=handler_name -of csv=p=0 out.mp4
+
+@meta-disposition-default [meta] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -c copy -disposition:a:0 0 -disposition:a:1 default out.mkv
+
+@meta-disposition-forced [meta] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -c copy -disposition:s:0 default+forced out.mkv
+
+@meta-disposition-none [meta] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -c copy -disposition:s:0 0 out.mkv
+
+@meta-disposition-mp4 [meta] exact:out.mp4
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a -c copy -disposition:a:0 0 -disposition:a:1 default out.mp4
+
+@meta-attached-pic [meta] probe:out.mp3
+ffmpeg -y -i $IN/audio.mp3 -i $IN/img.jpg -map 0:0 -map 1:0 -c copy -id3v2_version 3 -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" out.mp3
+
+@meta-attached-pic-m4a [meta] probe:out.m4a
+ffmpeg -y -i $IN/audio.m4a -i $IN/img.jpg -map 0 -map 1 -c copy -disposition:v:0 attached_pic out.m4a
+
+# The encoder tag names the tool that wrote the file: dropped before comparing.
+@meta-ffmetadata-export [meta] text:m.txt
+ffmpeg -y -i $IN/chap.mp4 -f ffmetadata meta.txt
+grep -v '^encoder=' meta.txt > m.txt
+
+@meta-ffmetadata-import [meta] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/chapters.txt -map_metadata 1 -map_chapters 1 -c copy out.mp4
+
+@meta-ffmetadata-f [meta] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -f ffmetadata -i $IN/chapters.txt -map_metadata 1 -c copy out.mkv
+
+@meta-chapters-kept [meta] exact:out.mp4
+ffmpeg -y -i $IN/chap.mp4 -c copy -map 0:v -map 0:a out.mp4
+
+@meta-chapters-mkv-to-mp4 [meta] exact:out.mp4
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a:0 -c copy out.mp4
+
+@meta-creation-time [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata creation_time="2024-01-02T03:04:05.000000Z" out.mp4
+ffprobe -v error -show_entries format_tags=creation_time:stream_tags=creation_time -of default=nw=1 out.mp4
+
+@meta-rotate [meta] stdout
+ffmpeg -y -loglevel error -display_rotation 90 -i $IN/src.mp4 -c copy out.mp4
+ffprobe -v error -select_streams v:0 -show_entries stream_side_data=rotation -of default=nw=1:nk=1 out.mp4
+
+@meta-encoder-tag [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -fflags +bitexact -flags:a +bitexact out.flac
+ffprobe -v error -show_entries format_tags:stream_tags -of default=nw=1 out.flac
+
+@meta-timecode [meta] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -c copy -timecode 01:00:00:00 out.mov
+
+# ======================================================================== HLS / DASH / segment
+@hls-vod-copy [hls] text:out.m3u8 files exact:out0.ts exact:out1.ts
+ffmpeg -y -i $IN/long.mp4 -c copy -f hls -hls_time 4 -hls_playlist_type vod out.m3u8
+
+@hls-vod-segment-filename [hls] text:index.m3u8 files exact:seg_001.ts
+ffmpeg -y -i $IN/long.mp4 -c copy -f hls -hls_time 2 -hls_playlist_type vod -hls_segment_filename "seg_%03d.ts" index.m3u8
+
+@hls-list-size-0 [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/long.mp4 -codec copy -start_number 0 -hls_time 3 -hls_list_size 0 -f hls out.m3u8
+
+@hls-default-list-size [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 1 out.m3u8
+
+@hls-encode [hls] text:out.m3u8 files lossy:out0.ts
+ffmpeg -y -i $IN/long.mp4 -c:v libx264 -preset veryfast -g 60 -keyint_min 60 -sc_threshold 0 -c:a aac -b:a 96k -hls_time 2 -hls_playlist_type vod -hls_segment_filename "out%d.ts" out.m3u8
+
+@hls-encode-force-kf [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -force_key_frames "expr:gte(t,n_forced*2)" -c:a aac -hls_time 2 -hls_list_size 0 -hls_segment_filename "s%02d.ts" out.m3u8
+
+@hls-start-number [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -start_number 10 -hls_list_size 0 out.m3u8
+
+@hls-flags-independent [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_flags independent_segments out.m3u8
+
+@hls-flags-delete [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 2 -hls_list_size 2 -hls_flags delete_segments out.m3u8
+
+@hls-fmp4 [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_playlist_type vod -hls_segment_type fmp4 -hls_fmp4_init_filename init.mp4 out.m3u8
+
+@hls-single-file [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_flags single_file out.m3u8
+
+@hls-base-url [hls] text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_base_url "https://cdn.example.com/v/" out.m3u8
+
+@hls-audio-only [hls] text:out.m3u8 files
+ffmpeg -y -i $IN/long.mp4 -vn -c:a aac -b:a 64k -hls_time 4 -hls_list_size 0 out.m3u8
+
+@hls-segment-dir [hls] text:out/index.m3u8 stdout
+mkdir out
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_filename "out/part%03d.ts" out/index.m3u8
+ls out
+
+@hls-master-variants [hls] files text:master.m3u8 text:v0/prog.m3u8
+ffmpeg -y -i $IN/long.mp4 -filter_complex "[0:v]split=2[a][b];[b]scale=160:90[bs]" -map "[a]" -map 0:a -map "[bs]" -map 0:a -c:v libx264 -preset veryfast -g 60 -sc_threshold 0 -b:v:0 400k -b:v:1 150k -c:a aac -b:a 64k -f hls -hls_time 2 -hls_playlist_type vod -master_pl_name master.m3u8 -var_stream_map "v:0,a:0 v:1,a:1" -hls_segment_filename "v%v/seg%d.ts" v%v/prog.m3u8
+
+@hls-read-back [hls] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 pl.m3u8
+ffmpeg -y -i pl.m3u8 -c copy out.mp4
+
+@dash-basic [hls] files
+ffmpeg -y -i $IN/long.mp4 -c copy -f dash -seg_duration 4 out.mpd
+
+@segment-copy [segment] files exact:out000.mp4 exact:out002.mp4
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -reset_timestamps 1 out%03d.mp4
+
+@segment-copy-map0 [segment] files exact:part_01.mp4
+ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -f segment -segment_time 4 -reset_timestamps 1 part_%02d.mp4
+
+@segment-ts-list [segment] files text:list.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 4 -segment_list list.m3u8 -segment_format mpegts s%d.ts
+
+@segment-list-csv [segment] files text:list.csv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 4 -segment_list list.csv -segment_list_type csv s%d.mkv
+
+@segment-list-flat [segment] files text:list.txt
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 5 -segment_list list.txt s%d.ts
+
+@segment-audio-wav [segment] files exact:a001.wav
+ffmpeg -y -i $IN/audio.wav -f segment -segment_time 2 -c copy a%03d.wav
+
+@segment-audio-mp3 [segment] files lossy:a001.mp3
+ffmpeg -y -i $IN/audio.wav -f segment -segment_time 2 -c:a libmp3lame a%03d.mp3
+
+@segment-times [segment] files exact:o1.mkv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_times 2,5 o%d.mkv
+
+@segment-start-number [segment] files
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 4 -segment_start_number 5 o%d.mp4
+
+@segment-encode [segment] files lossy:o1.mp4
+ffmpeg -y -i $IN/long.mp4 -c:v libx264 -g 30 -sc_threshold 0 -force_key_frames "expr:gte(t,n_forced*2)" -c:a aac -f segment -segment_time 4 -reset_timestamps 1 o%d.mp4
+
+@segment-stream-segment [segment] files
+ffmpeg -y -i $IN/long.mp4 -c copy -f ssegment -segment_time 4 o%d.ts
+
+# ======================================================================== pipes / raw
+@pipe-in-wav [pipe] exact:out.flac
+cat $IN/audio.wav | ffmpeg -y -i pipe:0 out.flac
+
+@pipe-in-dash [pipe] near:out.wav
+cat $IN/audio.mp3 | ffmpeg -y -i - out.wav
+
+@pipe-in-f-mp3 [pipe] near:out.wav
+ffmpeg -y -f mp3 -i pipe: out.wav < $IN/audio.mp3
+
+@pipe-in-mkv [pipe] exact:out.mp4
+cat $IN/src.mkv | ffmpeg -y -i pipe:0 -c copy out.mp4
+
+@pipe-in-ts [pipe] exact:out.mkv
+cat $IN/src.ts | ffmpeg -y -f mpegts -i - -c copy out.mkv
+
+@pipe-in-mp4-faststart [pipe] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags +faststart fs.mp4
+cat fs.mp4 | ffmpeg -y -i pipe:0 -c copy out.mkv
+
+@pipe-in-image [pipe] exact:out.png
+cat $IN/img.jpg | ffmpeg -y -i pipe:0 -vf scale=100:-1 out.png
+
+@pipe-in-image2pipe-png [pipe] lossy:out.mp4
+cat $IN/frames/f_*.png | ffmpeg -y -f image2pipe -framerate 25 -i - -c:v libx264 -pix_fmt yuv420p out.mp4
+
+@pipe-in-image2pipe-jpg [pipe] lossy:out.mp4
+cat $IN/frames/j_*.jpg | ffmpeg -y -f image2pipe -vcodec mjpeg -r 25 -i - -c:v libx264 -pix_fmt yuv420p out.mp4
+
+@pipe-in-rawvideo [pipe] lossy:out.mp4
+cat $IN/raw.yuv | ffmpeg -y -f rawvideo -pix_fmt yuv420p -s 320x240 -r 25 -i - -c:v libx264 out.mp4
+
+@pipe-in-rawvideo-rgb [pipe] exact:out.mkv
+ffmpeg -y -f rawvideo -pixel_format rgb24 -video_size 160x120 -framerate 10 -i pipe:0 -c:v rawvideo out.mkv < $IN/raw.rgb
+
+@pipe-in-rawvideo-imageio [pipe] lossy:out.mp4
+cat $IN/raw.rgb | ffmpeg -y -f rawvideo -vcodec rawvideo -s 160x120 -pix_fmt rgb24 -r 10.00 -i - -an -vcodec libx264 -pix_fmt yuv420p -crf 25 -v warning out.mp4
+
+@pipe-in-rawvideo-moviepy [pipe] lossy:out.mp4
+cat $IN/raw.rgb | ffmpeg -y -loglevel error -f rawvideo -vcodec rawvideo -s 160x120 -pix_fmt rgb24 -r 10.00 -an -i - -vcodec libx264 -preset medium -pix_fmt yuv420p out.mp4
+
+@pipe-in-s16le [pipe] lossy:out.mp3
+cat $IN/raw.pcm | ffmpeg -y -f s16le -ar 44100 -ac 2 -i - out.mp3
+
+@pipe-in-s16le-acodec [pipe] exact:out.wav
+cat $IN/raw.pcm | ffmpeg -y -f s16le -acodec pcm_s16le -ar 44100 -ac 2 -i pipe:0 out.wav
+
+@pipe-in-y4m [pipe] lossy:out.mp4
+cat $IN/raw.y4m | ffmpeg -y -i - -c:v libx264 out.mp4
+
+@pipe-out-rawvideo [pipe] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 5 -f rawvideo -pix_fmt rgb24 pipe:1 | md5sum 2>/dev/null || ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 5 -f rawvideo -pix_fmt rgb24 pipe:1 | md5
+
+@pipe-out-rawvideo-bytes [pipe] bytes:out.raw
+ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 5 -f rawvideo -pix_fmt rgb24 pipe:1 > out.raw
+
+@pipe-out-rawvideo-scaled [pipe] bytes:out.raw
+ffmpeg -loglevel error -i $IN/src.mp4 -vf scale=160:90 -frames:v 10 -f image2pipe -pix_fmt bgr24 -vcodec rawvideo - > out.raw
+
+@pipe-out-rawvideo-yuv [pipe] bytes:out.raw
+ffmpeg -loglevel error -i $IN/src.mp4 -t 0.4 -f rawvideo -pix_fmt yuv420p - > out.raw
+
+@pipe-out-gray-fps [pipe] bytes:out.raw
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -vf "fps=5,scale=64:36" -f rawvideo -pix_fmt gray pipe:1 > out.raw
+
+@pipe-out-s16le [pipe] pcm:out.raw:s16le
+ffmpeg -loglevel error -i $IN/src.mp4 -f s16le -acodec pcm_s16le -ar 16000 -ac 1 - > out.raw
+
+@pipe-out-s16le-full [pipe] pcm:out.raw:s16le
+ffmpeg -nostdin -loglevel quiet -i $IN/audio.mp3 -f s16le -ac 2 -ar 44100 pipe:1 > out.raw
+
+@pipe-out-f32le [pipe] bytes:out.raw
+ffmpeg -v quiet -i $IN/audio.flac -f f32le -ac 1 -ar 22050 - > out.raw
+
+@pipe-out-f32le-whisper [pipe] pcm:out.raw:s16le
+ffmpeg -nostdin -threads 0 -i $IN/src.mp4 -f s16le -ac 1 -acodec pcm_s16le -ar 16000 - 2>/dev/null > out.raw
+
+# ISFT names the writing program: its text is blanked (not its length) before comparing
+@pipe-out-wav [pipe] wav:out.wav:1
+ffmpeg -loglevel error -i $IN/audio.mp3 -f wav - > out.wav
+python3 -c "d=open('out.wav','rb').read(); i=d.find(b'ISFT'); n=int.from_bytes(d[i+4:i+8],'little') if i>0 else 0; open('cmp.wav','wb').write(d if i<0 else d[:i+8]+bytes(n)+d[i+8+n:])"
+
+@pipe-out-mp3 [pipe] lossy:out.mp3
+ffmpeg -loglevel error -i $IN/audio.wav -f mp3 -b:a 128k pipe:1 > out.mp3
+
+@pipe-out-matroska [pipe] exact:out.mkv
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f matroska - > out.mkv
+
+@pipe-out-mpegts [pipe] exact:out.ts
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f mpegts pipe:1 > out.ts
+
+@pipe-out-frag-mp4 [pipe] exact:out.mp4
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov -f mp4 pipe:1 > out.mp4
+
+@pipe-out-mp4-nonseekable [pipe]
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f mp4 pipe:1 > out.mp4
+
+@pipe-out-flac [pipe] exact:out.flac
+ffmpeg -loglevel error -i $IN/audio.wav -f flac - > out.flac
+
+@pipe-out-adts [pipe] exact:out.aac
+ffmpeg -loglevel error -i $IN/src.mp4 -vn -c:a copy -f adts - > out.aac
+
+@pipe-out-ogg-opus [pipe] lossy:out.ogg
+ffmpeg -loglevel error -i $IN/audio.wav -c:a libopus -f ogg - > out.ogg
+
+@pipe-out-mjpeg-stream [pipe] probe:out.mjpeg
+ffmpeg -loglevel error -i $IN/src.mp4 -t 1 -f mjpeg -q:v 5 - > out.mjpeg
+
+@pipe-out-png-frames [pipe] probe:out.bin
+ffmpeg -loglevel error -i $IN/src.mp4 -vf fps=2 -f image2pipe -c:v png - > out.bin
+
+@pipe-out-null [pipe] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -f null -
+echo done
+
+@pipe-both [pipe] pcm:out.raw:s16le
+cat $IN/audio.mp3 | ffmpeg -loglevel error -i pipe:0 -f s16le -ar 8000 -ac 1 pipe:1 > out.raw
+
+@pipe-chain [pipe] lossy:out.mp4
+ffmpeg -loglevel error -i $IN/src.mp4 -t 1 -f rawvideo -pix_fmt yuv420p - | ffmpeg -y -loglevel error -f rawvideo -pix_fmt yuv420p -s 640x360 -r 25 -i - -c:v libx264 out.mp4
+
+@pipe-chain-nut [pipe] exact:out.mkv
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f nut - | ffmpeg -y -loglevel error -i - -c copy out.mkv
+
+@pipe-out-y4m [pipe] bytes:out.y4m
+ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 3 -f yuv4mpegpipe - > out.y4m
+
+@pipe-fd-progress [pipe] stdout
+ffmpeg -loglevel error -i $IN/audio.wav -f s16le -ar 8000 -ac 1 pipe:1 | wc -c | tr -d ' '
+
+# ======================================================================== speed
+@speed-setpts-2x [speed] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "setpts=0.5*PTS" -an out.mp4
+
+@speed-setpts-half [speed] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -filter:v "setpts=2.0*PTS" -an out.mp4
+
+@speed-setpts-div [speed] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "setpts=PTS/1.5" -r 25 -an out.mp4
+
+# atempo: ffmpeg's output length depends on the signal (its overlap search decides how
+# many samples come out: 5 s mono at tempo 2 gives 110119 .. 110193 samples for DC, sines
+# and noise), so these rows compare length and level, not samples.
+@speed-atempo [speed] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -filter:a "atempo=2.0" out.wav
+
+@speed-atempo-slow [speed] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atempo=0.5" out.wav
+
+@speed-atempo-chain [speed] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atempo=2.0,atempo=1.5" out.wav
+
+@speed-both [speed] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]setpts=0.5*PTS[v];[0:a]atempo=2.0[a]" -map "[v]" -map "[a]" out.mp4
+
+@speed-both-vf-af [speed] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "setpts=PTS/1.25" -af "atempo=1.25" out.mp4
+
+@speed-setpts-startpts [speed] lossy:out.mp4
+ffmpeg -y -ss 1 -i $IN/src.mp4 -vf "setpts=PTS-STARTPTS" -af "asetpts=PTS-STARTPTS" -t 2 out.mp4
+
+@speed-setpts-n [speed] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf "setpts=N/(25*TB)" -an out.mp4
+
+@speed-itsscale [speed] exact:out.mkv
+ffmpeg -y -itsscale 2 -i $IN/noaudio.mp4 -c copy out.mkv
+
+@speed-r-input [speed] exact:out.mkv
+ffmpeg -y -r 50 -i $IN/noaudio.mp4 -c:v rawvideo out.mkv
+
+@speed-timelapse [speed] lossy:out.mp4
+ffmpeg -y -framerate 5 -i $IN/frames/f_%03d.png -c:v libx264 -r 25 -pix_fmt yuv420p out.mp4
+
+@speed-image-seq-default [speed] lossy:out.mp4
+ffmpeg -y -i $IN/frames/f_%03d.png -c:v libx264 -pix_fmt yuv420p out.mp4
+
+@speed-image-seq-glob [speed] lossy:out.mp4
+ffmpeg -y -framerate 25 -pattern_type glob -i "$IN/frames/f_*.png" -c:v libx264 -pix_fmt yuv420p out.mp4
+
+@speed-image-seq-start [speed] lossy:out.mp4
+ffmpeg -y -framerate 25 -start_number 10 -i $IN/frames/f_%03d.png -frames:v 10 -c:v libx264 -pix_fmt yuv420p out.mp4
+
+@speed-image-seq-jpg-audio [speed] lossy:out.mp4
+ffmpeg -y -r 25 -i $IN/frames/j_%04d.jpg -i $IN/audio.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest out.mp4
+
+# ======================================================================== loudness / detection
+@loud-loudnorm [loud] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af loudnorm out.wav
+
+@loud-loudnorm-params [loud] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "loudnorm=I=-16:TP=-1.5:LRA=11" -ar 48000 out.wav
+
+@loud-loudnorm-json [loud] stderr:"(input_i|input_tp|input_lra|input_thresh|output_i|target_offset)"\s*:\s*"[^"]*"
+ffmpeg -hide_banner -i $IN/audio.wav -af "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json" -f null -
+
+@loud-loudnorm-summary [loud] stderr:(Input Integrated|Input True Peak|Output Integrated|Normalization Type|Target Offset):\s+\S+
+ffmpeg -hide_banner -i $IN/audio.wav -af "loudnorm=print_format=summary" -f null -
+
+@loud-loudnorm-second-pass [loud] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-17.5:measured_TP=-6.0:measured_LRA=3.0:measured_thresh=-27.8:offset=0.5:linear=true" -ar 44100 out.wav
+
+@loud-volumedetect [loud] stderr:(n_samples|mean_volume|max_volume|histogram_\d+db): .*
+ffmpeg -i $IN/audio.wav -af volumedetect -vn -sn -dn -f null /dev/null
+
+@loud-volumedetect-mp4 [loud] stderr:(mean_volume|max_volume): .*
+ffmpeg -hide_banner -i $IN/src.mp4 -filter:a volumedetect -f null -
+
+@loud-ebur128 [loud] stderr:\s+(I|LRA|Threshold|LRA low|LRA high):\s+\S+ \S+
+ffmpeg -nostats -i $IN/audio.wav -filter_complex ebur128 -f null -
+
+@loud-ebur128-peak [loud] stderr:\s+(I|Peak):\s+\S+ \S+
+ffmpeg -nostats -i $IN/audio.wav -af ebur128=peak=true -f null -
+
+@loud-astats [loud] stderr:(RMS level dB|Peak level dB|Number of samples): \S+
+ffmpeg -hide_banner -i $IN/audio.wav -af astats -f null -
+
+@loud-astats-metadata [loud] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/audio.wav -af "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-" -f null - | head -8
+
+@detect-silence [detect] stderr:silence_(start|end): [^\n]*
+ffmpeg -i $IN/audio.wav -af silencedetect=noise=-30dB:d=0.5 -f null -
+
+@detect-silence-n-d [detect] stderr:silence_(start|end): [^\n]*
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af "silencedetect=n=-50dB:d=0.2" -f null - 2>&1 | grep silence_ 1>&2
+
+@detect-silence-line-format [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af "silencedetect=n=-30dB:d=0.5" -f null - 2>&1 | grep silence_ | sed 's/0x[0-9a-f]*/PTR/'
+
+@detect-silence-mp4 [detect] stderr:silence_(start|end): [^\n]*
+ffmpeg -i $IN/audio.m4a -vn -af silencedetect=-40dB:0.3 -f null -
+
+@detect-black [detect] stderr:black_start:\S+ black_end:\S+ black_duration:\S+
+ffmpeg -i $IN/black.mp4 -vf "blackdetect=d=0.5:pix_th=0.10" -an -f null -
+
+@detect-black-line-format [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/black.mp4 -vf blackdetect=d=0.1 -an -f null - 2>&1 | grep black_start | sed 's/0x[0-9a-f]*/PTR/'
+
+@detect-crop [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/letterbox.mp4 -vf cropdetect -f null - 2>&1 | grep -o "crop=[0-9:]*" | sort -u
+
+@detect-crop-params [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/letterbox.mp4 -vf "cropdetect=24:16:0" -f null - 2>&1 | grep -o "crop=[0-9:]*" | tail -1
+
+@detect-crop-line-format [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/letterbox.mp4 -vf cropdetect=limit=24:round=2 -frames:v 4 -f null - 2>&1 | grep cropdetect | sed 's/0x[0-9a-f]*/PTR/'
+
+@detect-scene-showinfo [detect] stdout
+ffmpeg -hide_banner -nostats -f concat -safe 0 -i $IN/list.txt -vf "select='gt(scene,0.4)',showinfo" -an -f null - 2>&1 | grep -o "pts_time:[0-9.]*"
+
+@detect-showinfo-format [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf showinfo -frames:v 3 -an -f null - 2>&1 | grep "Parsed_showinfo" | grep " n:" | sed 's/0x[0-9a-f]*/PTR/'
+
+@detect-freezedetect [detect] stderr:lavfi\.freezedetect\.\S+: \S+
+ffmpeg -hide_banner -nostats -loop 1 -t 3 -i $IN/img.png -vf "freezedetect=n=-60dB:d=1" -f null -
+
+@detect-idet [detect] stderr:Multi frame detection: .*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf idet -frames:v 50 -an -f null -
+
+@detect-psnr [detect] stderr:PSNR y:\S+ u:\S+ v:\S+ average:\S+
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -i $IN/src.mp4 -lavfi psnr -f null -
+
+@detect-ssim [detect] stderr:SSIM Y:\S+ \(\S+\) U:\S+ \(\S+\) V:\S+ \(\S+\) All:\S+ \(\S+\)
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -i $IN/noaudio.mp4 -lavfi "ssim" -f null -
+
+@detect-psnr-stats-file [detect] text:psnr.log
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -i $IN/noaudio.mp4 -lavfi "psnr=stats_file=psnr.log" -frames:v 5 -f null -
+
+@detect-signalstats-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 3 -an -f null -
+
+@detect-scene-metadata [detect] stdout:num
+ffmpeg -hide_banner -loglevel error -f concat -safe 0 -i $IN/list.txt -vf "select='gt(scene,0.4)',metadata=print:file=-" -an -f null -
+
+# The #software line names the tool that wrote the file: normalised.
+@detect-framemd5 [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v -frames:v 5 -f framemd5 - | sed 's/^#software: .*/#software: X/'
+
+@detect-framecrc-copy [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f framecrc - 2>/dev/null | head -30 | sed 's/^#software: .*/#software: X/'
+
+@detect-md5 [detect] stdout
+ffmpeg -loglevel error -i $IN/audio.wav -f md5 -
+
+@detect-hash-sha256 [detect] stdout
+ffmpeg -loglevel error -i $IN/audio.wav -f hash -hash sha256 -
+
+@detect-streamhash [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0 -c copy -f streamhash -hash md5 -
+
+# ======================================================================== CLI behaviour
+@cli-version-first-line [cli] stdout
+ffmpeg -version | head -1 | grep -o '^ffmpeg version [0-9]' | cut -c1-14
+
+@cli-version-rc [cli] stdout
+ffmpeg -version > /dev/null 2>&1; echo $?; ffprobe -version > /dev/null 2>&1; echo $?
+
+@cli-no-args-rc [cli] stdout
+ffmpeg > /dev/null 2>&1; echo $?
+
+@cli-hide-banner [cli] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -f null - 2>&1 | grep -c "configuration:\|Copyright\|libavutil"
+
+@cli-loglevel-quiet-silent [cli] stdout
+ffmpeg -y -loglevel quiet -i $IN/audio.wav out.flac 2>&1 | wc -c | tr -d ' '
+
+@cli-loglevel-error-silent [cli] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy out.mkv 2>&1 | wc -c | tr -d ' '
+
+@cli-v-error-silent [cli] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -t 1 out.mp4 2>&1 | wc -c | tr -d ' '
+
+@cli-v-warning-silent [cli] stdout
+ffmpeg -y -v warning -i $IN/audio.wav -ar 22050 out.wav 2>&1 | sed 's/0x[0-9a-f]*/PTR/' | wc -c | tr -d ' '
+
+@cli-v-fatal [cli] stdout
+ffmpeg -y -v fatal -i $IN/audio.wav out.flac 2>&1 | wc -c | tr -d ' '
+
+@cli-v-numeric [cli] stdout
+ffmpeg -y -v 16 -i $IN/audio.wav out.flac 2>&1 | wc -c | tr -d ' '
+
+@cli-v-panic-0 [cli] stdout
+ffmpeg -y -v 0 -i $IN/audio.wav out.flac 2>&1 | wc -c | tr -d ' '
+
+@cli-loglevel-repeat-level [cli] exact:out.flac
+ffmpeg -y -loglevel repeat+level+verbose -i $IN/audio.wav out.flac
+
+@cli-loglevel-level-error [cli] stdout
+ffmpeg -y -loglevel level+error -i $IN/nonexistent.wav out.flac 2>&1 | grep -c "^\[.*error\]\|\[error\]"
+
+@cli-v-info-nostats [cli] stdout
+ffmpeg -y -hide_banner -nostats -i $IN/audio.wav out.flac 2>&1 | grep -c "^size=\|^frame="
+
+@cli-stats-final-line-video [cli] stderr:frame=\s*\d+ fps
+ffmpeg -y -hide_banner -i $IN/src.mp4 -c copy out.mkv
+
+@cli-stats-final-line-audio [cli] stderr:size=\s*\S+ time=\S+ bitrate=
+ffmpeg -y -hide_banner -i $IN/audio.wav out.flac
+
+@cli-stats-time-value [cli] stdout
+ffmpeg -y -hide_banner -i $IN/audio.wav -c copy out.wav 2>&1 | tr '\r' '\n' | grep -o "time=[0-9:.]*" | tail -1
+
+@cli-stats-with-loglevel-error [cli] stderr:frame=\s*\d+ fps
+ffmpeg -y -v error -stats -i $IN/src.mp4 -c copy out.mkv
+
+@cli-duration-banner [cli] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 2>&1 | grep "Duration:"
+
+@cli-duration-banner-wav [cli] stdout
+ffmpeg -i $IN/audio.wav 2>&1 | grep -o "Duration: [0-9:.]*, bitrate: [0-9]* kb/s"
+
+@cli-input-only-rc [cli] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 > /dev/null 2>&1; echo $?
+
+@cli-input-only-message [cli] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 2>&1 | tail -1
+
+@cli-stream-lines [cli] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 2>&1 | grep "Stream #" | sed -E 's/\[0x[0-9a-f]+\]//'
+
+@cli-stream-lines-mkv [cli] stdout
+ffmpeg -hide_banner -i $IN/multi.mkv 2>&1 | grep "Stream #"
+
+@cli-stream-lines-audio [cli] stdout
+ffmpeg -hide_banner -i $IN/audio.mp3 2>&1 | grep "Stream #\|Duration"
+
+@cli-input-line [cli] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 2>&1 | grep "^Input #0" | sed 's/from .*//'
+
+@cli-moviepy-infos [cli] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -f null - 2>&1 | grep -E "Duration:|Stream #0:0|Stream #0:1" | head -3 | sed -E 's/\[0x[0-9a-f]+\]//'
+
+@cli-output-stream-lines [cli] stdout
+ffmpeg -y -hide_banner -i $IN/audio.wav -ar 22050 -ac 1 out.wav 2>&1 | grep -A3 "^Output #0" | grep "Stream #"
+
+@cli-stream-mapping [cli] stdout
+ffmpeg -y -hide_banner -i $IN/src.mp4 -c copy out.mkv 2>&1 | grep -A3 "^Stream mapping:"
+
+@cli-missing-input [cli] stdout
+ffmpeg -y -i $IN/does_not_exist.mp4 out.mp4 2>&1 | grep -c "No such file or directory"; ffmpeg -y -i $IN/does_not_exist.mp4 out.mp4 > /dev/null 2>&1; echo $?
+
+@cli-missing-input-rc [cli]
+ffmpeg -y -i $IN/does_not_exist.mp4 out.mp4
+
+@cli-missing-input-message [cli] stdout
+ffmpeg -hide_banner -y -i nope.mp4 out.mp4 2>&1 | grep "nope.mp4"
+
+@cli-invalid-data-rc [cli]
+echo "this is not media" > junk.mp4
+ffmpeg -y -i junk.mp4 out.mp4
+
+@cli-invalid-data-message [cli] stdout
+echo "this is not media at all, just text" > junk.bin
+ffmpeg -hide_banner -y -i junk.bin out.mp4 2>&1 | grep -c "Invalid data found when processing input"
+
+@cli-unknown-option-rc [cli]
+ffmpeg -y -i $IN/audio.wav -nosuchoption 1 out.wav
+
+@cli-unknown-option-message [cli] stdout
+ffmpeg -y -i $IN/audio.wav -nosuchoption 1 out.wav 2>&1 | grep -c "Unrecognized option 'nosuchoption'"
+
+@cli-unknown-encoder-rc [cli]
+ffmpeg -y -i $IN/audio.wav -c:a nosuchcodec out.wav
+
+@cli-unknown-encoder-message [cli] stdout
+ffmpeg -y -i $IN/audio.wav -c:a nosuchcodec out.wav 2>&1 | grep -c "Unknown encoder 'nosuchcodec'"
+
+@cli-unknown-format-rc [cli]
+ffmpeg -y -i $IN/audio.wav -f nosuchformat out.bin
+
+@cli-unknown-filter-rc [cli]
+ffmpeg -y -i $IN/audio.wav -af nosuchfilter out.wav
+
+@cli-unknown-filter-message [cli] stdout
+ffmpeg -y -i $IN/audio.wav -af nosuchfilter out.wav 2>&1 | grep -c "No such filter: 'nosuchfilter'"
+
+@cli-no-output-ext [cli]
+ffmpeg -y -i $IN/audio.wav out.unknownext
+
+@cli-no-output-ext-message [cli] stdout
+ffmpeg -y -i $IN/audio.wav out.unknownext 2>&1 | grep -c "Unable to choose an output format for 'out.unknownext'"
+
+@cli-output-dir-missing [cli]
+ffmpeg -y -i $IN/audio.wav nodir/out.wav
+
+@cli-n-existing [cli] stdout
+echo keep > out.wav
+ffmpeg -n -i $IN/audio.wav out.wav > log.txt 2>&1; echo rc=$?; cat out.wav; grep -c "already exists. Exiting." log.txt
+
+@cli-n-new [cli] exact:out.wav
+ffmpeg -n -i $IN/audio.wav out.wav
+
+@cli-y-overwrite [cli] exact:out.wav
+echo junk > out.wav
+ffmpeg -y -i $IN/audio.wav out.wav
+
+@cli-no-y-nostdin-existing [cli] stdout
+echo keep > out.wav
+ffmpeg -nostdin -i $IN/audio.wav out.wav > log.txt 2>&1; echo rc=$?; cat out.wav
+
+@cli-no-y-devnull-existing [cli] stdout
+echo keep > out.wav
+ffmpeg -i $IN/audio.wav out.wav < /dev/null > log.txt 2>&1; echo rc=$?; cat out.wav
+
+@cli-y-stdin-answer [cli] stdout
+echo keep > out.wav
+echo y | ffmpeg -i $IN/audio.wav out.wav > log.txt 2>&1; echo rc=$?; wc -c < out.wav | tr -d ' '
+
+@cli-y-after-output [cli] exact:out.wav
+ffmpeg -i $IN/audio.wav out.wav -y
+
+@cli-trailing-option-ignored [cli] exact:out.wav
+ffmpeg -y -i $IN/audio.wav out.wav -ar 8000
+
+@cli-progress-pipe [cli] stdout
+ffmpeg -y -loglevel error -nostats -progress pipe:1 -i $IN/src.mp4 -c copy out.mkv | sed -E 's/=.*//' | sort -u
+
+@cli-progress-end [cli] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/src.mp4 -c copy out.mkv | tail -1
+
+@cli-progress-out-time [cli] stdout
+ffmpeg -y -loglevel error -progress - -nostats -i $IN/audio.wav -c copy out.wav | grep -E "^(out_time_us|out_time_ms|out_time|total_size|progress)=" | tail -5
+
+@cli-progress-frame [cli] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/src.mp4 -c:v libx264 -preset ultrafast -an out.mp4 | grep -E "^(frame|out_time_us|dup_frames|drop_frames)=" | tail -4
+
+@cli-progress-file [cli] stdout
+ffmpeg -y -loglevel error -progress prog.txt -i $IN/src.mp4 -c copy out.mkv
+grep -E "^(frame|out_time|progress)=" prog.txt | tail -3
+
+@cli-progress-pipe2 [cli] stdout
+ffmpeg -y -v quiet -stats_period 0.1 -progress pipe:2 -i $IN/audio.wav out.flac 2>&1 | grep -c "^progress=end"
+
+@cli-stats-period [cli] exact:out.flac
+ffmpeg -y -stats_period 0.5 -i $IN/audio.wav out.flac
+
+@cli-benchmark [cli] stderr:bench: utime=\S+ stime=\S+ rtime=
+ffmpeg -y -benchmark -i $IN/audio.wav out.flac
+
+@cli-benchmark-maxrss [cli] stderr:bench: maxrss=
+ffmpeg -benchmark -i $IN/audio.wav -f null -
+
+@cli-vstats [cli] stdout
+ffmpeg -y -loglevel error -vstats_file v.log -i $IN/src.mp4 -c:v libx264 -preset ultrafast -frames:v 5 -an out.mp4
+wc -l < v.log | tr -d ' '; head -1 v.log | grep -c "frame=.*q=.*PSNR\|frame=.*q=.*f_size=.*s_size=.*time=.*br=.*avg_br=.*type="
+
+@cli-nostdin [cli] exact:out.flac
+ffmpeg -nostdin -y -i $IN/audio.wav out.flac
+
+@cli-stdin-flag [cli] exact:out.flac
+ffmpeg -stdin -y -i $IN/audio.wav out.flac < /dev/null
+
+@cli-threads-0 [cli] exact:out.flac
+ffmpeg -y -threads 0 -i $IN/audio.wav -threads 4 out.flac
+
+@cli-filter-threads [cli] lossy:out.mp4
+ffmpeg -y -filter_threads 2 -filter_complex_threads 2 -i $IN/src.mp4 -vf hflip -an out.mp4
+
+@cli-shortest [cli] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/mono16k.wav -map 0:v -map 1:a -c:v copy -c:a aac -shortest out.mp4
+
+@cli-shortest-loop-image [cli] lossy:out.mp4 +dur1
+ffmpeg -y -loop 1 -i $IN/img.png -i $IN/audio.wav -c:v libx264 -tune stillimage -c:a aac -b:a 192k -pix_fmt yuv420p -shortest out.mp4
+
+@cli-loop-image-t [cli] lossy:out.mp4
+ffmpeg -y -loop 1 -i $IN/img.png -c:v libx264 -t 3 -pix_fmt yuv420p -r 25 out.mp4
+
+@cli-loop-image-framerate [cli] lossy:out.mp4
+ffmpeg -y -loop 1 -framerate 10 -i $IN/img.jpg -t 2 -c:v libx264 -pix_fmt yuv420p out.mp4
+
+@cli-loop-image-vf [cli] lossy:out.mp4
+ffmpeg -y -loop 1 -i $IN/img.png -i $IN/mono16k.wav -vf "scale=320:-2,format=yuv420p" -c:v libx264 -c:a aac -shortest -movflags +faststart out.mp4
+
+@cli-stream-loop [cli] exact:out.mp4
+ffmpeg -y -stream_loop 2 -i $IN/src.mp4 -c copy out.mp4
+
+@cli-stream-loop-audio [cli] exact:out.wav
+ffmpeg -y -stream_loop 1 -i $IN/mono16k.wav out.wav
+
+@cli-stream-loop-inf-shortest [cli] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -stream_loop -1 -i $IN/mono16k.wav -map 0:v -map 1:a -c:v copy -c:a aac -shortest out.mp4
+
+@cli-stream-loop-inf-t [cli] exact:out.wav
+ffmpeg -y -stream_loop -1 -i $IN/mono16k.wav -t 7 out.wav
+
+@cli-itsoffset-audio [cli] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -itsoffset 0.5 -i $IN/src.mp4 -map 0:v -map 1:a -c copy out.mkv
+
+@cli-itsoffset-video [cli] lossy:out.mp4
+ffmpeg -y -itsoffset 1 -i $IN/src.mp4 -i $IN/src.mp4 -map 0:v -map 1:a -c:v copy -c:a aac out.mp4
+
+@cli-re [cli] exact:out.wav
+ffmpeg -y -re -i $IN/mono16k.wav -t 0.5 out.wav
+
+@cli-readrate [cli] exact:out.wav
+ffmpeg -y -readrate 4 -i $IN/mono16k.wav -t 1 out.wav
+
+@cli-null-output [cli] stderr:frame=\s*\d+
+ffmpeg -hide_banner -i $IN/src.mp4 -f null -
+
+@cli-null-devnull [cli] stderr:frame=\s*\d+
+ffmpeg -hide_banner -i $IN/src.mp4 -f null /dev/null
+
+@cli-null-decode-check [cli] stdout
+ffmpeg -v error -i $IN/src.mp4 -f null - 2>&1 | wc -c | tr -d ' '
+
+@cli-null-xerror [cli] stdout
+ffmpeg -v error -xerror -i $IN/src.mp4 -map 0:v -f null -; echo $?
+
+@cli-max-muxing-queue [cli] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -max_muxing_queue_size 1024 -c:v libx264 -c:a aac out.mp4
+
+@cli-fflags-genpts [cli] exact:out.mp4
+ffmpeg -y -fflags +genpts -i $IN/src.mkv -c copy out.mp4
+
+@cli-analyzeduration-probesize [cli] exact:out.mkv
+ffmpeg -y -analyzeduration 10M -probesize 10M -i $IN/src.mp4 -c copy out.mkv
+
+@cli-err-detect [cli] exact:out.mkv
+ffmpeg -y -err_detect ignore_err -i $IN/src.mp4 -c copy out.mkv
+
+@cli-hwaccel-auto [cli] lossy:out.mp4
+ffmpeg -y -hwaccel auto -i $IN/src.mp4 -c:v libx264 -an out.mp4
+
+@cli-vsync-cfr [cli] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vsync cfr -r 25 -an out.mp4
+
+@cli-vsync-0 [cli] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vsync 0 -an out.mp4
+
+@cli-fps-mode-passthrough [cli] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -fps_mode passthrough -an out.mp4
+
+@cli-async [cli] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v copy -c:a aac -af aresample=async=1:first_pts=0 out.mp4
+
+@cli-movflags-use-metadata-tags [cli] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags use_metadata_tags -metadata custom_key=custom_value out.mp4
+
+@cli-brand [cli] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -brand mp42 out.mp4
+
+@cli-tag-hvc1-avc1 [cli] exact:out.mp4
+ffmpeg -y -i $IN/src.mkv -c copy -tag:v avc1 out.mp4
+
+@cli-video-track-timescale [cli] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -video_track_timescale 90000 out.mp4
+
+@cli-time-base [cli] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -c:v rawvideo -enc_time_base 1/1000 out.mkv
+
+@cli-double-dash-opts [cli] exact:out.flac
+ffmpeg --y --i $IN/audio.wav out.flac
+
+@cli-f-before-output-mp4 [cli] exact:out.bin
+ffmpeg -y -i $IN/src.mp4 -c copy -f mp4 out.bin
+
+@cli-f-matroska [cli] exact:out.bin
+ffmpeg -y -i $IN/src.mp4 -c copy -f matroska out.bin
+
+@cli-f-mov-input [cli] exact:out.mkv
+ffmpeg -y -f mov -i $IN/src.mp4 -c copy out.mkv
+
+@cli-f-mp4-input [cli] exact:out.mkv
+ffmpeg -y -f mp4 -i $IN/src.mp4 -c copy out.mkv
+
+@cli-file-protocol [cli] exact:out.mkv
+ffmpeg -y -i file:$IN/src.mp4 -c copy file:out.mkv
+
+@cli-output-with-spaces [cli] files exact:my_out.flac
+ffmpeg -y -i $IN/audio.wav "my out file.flac"
+cp "my out file.flac" my_out.flac
+
+@cli-dash-filename [cli] files
+ffmpeg -y -i $IN/audio.wav -- -out.flac
+
+@cli-formats-has-mp4 [cli] stdout
+ffmpeg -hide_banner -formats 2>/dev/null | grep -cE "^ +(DE|D |E|.E) +(mp4|mov,mp4,m4a,3gp,3g2,mj2|matroska|matroska,webm|wav|mp3|flac|hls|image2|segment|mpegts|null) "
+
+@cli-codecs-has-h264 [cli] stdout
+ffmpeg -hide_banner -codecs 2>/dev/null | grep -cE "^ [D.][E.][VAS][I.][L.][S.] (h264|aac|mp3|flac|opus|png|mjpeg|pcm_s16le) "
+
+@cli-encoders-has-libx264 [cli] stdout
+ffmpeg -hide_banner -encoders 2>/dev/null | grep -cE "^ [VAS][F.][S.][X.][B.][D.] (libx264|aac|flac|png|mjpeg|pcm_s16le|libmp3lame|libopus) "
+
+@cli-decoders-has-h264 [cli] stdout
+ffmpeg -hide_banner -decoders 2>/dev/null | grep -cE "^ [VAS][F.][S.][X.][B.][D.] (h264|aac|mp3|flac|png|mjpeg|pcm_s16le) "
+
+@cli-filters-has-scale [cli] stdout
+ffmpeg -hide_banner -filters 2>/dev/null | grep -cE "^ [T.][S.][C.]? (scale|overlay|aresample|volume|concat|fps|crop|pad|amix) +[AVN|]+->[AVN|]+ "
+
+@cli-pix-fmts [cli] stdout
+ffmpeg -hide_banner -pix_fmts 2>/dev/null | grep -E "^[I.][O.][H.][P.][B.] (yuv420p|rgb24|rgba|gray|nv12|yuv444p) " | awk '{print $2, $3, $4}' | sort
+
+@cli-h-encoder [cli] stdout
+ffmpeg -hide_banner -h encoder=libx264 2>/dev/null | head -1
+
+@cli-buildconf-rc [cli] stdout
+ffmpeg -hide_banner -buildconf > /dev/null 2>&1; echo $?
+
+# ======================================================================== lavfi sources
+@lavfi-color [lavfi] exact:out.mkv
+ffmpeg -y -f lavfi -i color=c=blue:s=320x240:d=2 -c:v rawvideo out.mkv
+
+@lavfi-color-rate [lavfi] exact:out.mkv
+ffmpeg -y -f lavfi -i "color=black:size=160x120:rate=30:duration=1" -c:v rawvideo out.mkv
+
+@lavfi-color-t [lavfi] lossy:out.mp4
+ffmpeg -y -f lavfi -i color=c=0x336699:s=640x360:r=25 -t 2 -c:v libx264 -pix_fmt yuv420p out.mp4
+
+@lavfi-color-png [lavfi] exact:out.png
+ffmpeg -y -f lavfi -i color=c=white:s=64x64 -frames:v 1 out.png
+
+@lavfi-color-anullsrc [lavfi] lossy:out.mp4
+ffmpeg -y -f lavfi -i color=c=black:s=320x240:r=25 -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -t 2 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest out.mp4
+
+@lavfi-testsrc [lavfi] probe:out.mp4 +srcdiff
+ffmpeg -y -f lavfi -i testsrc=duration=2:size=320x240:rate=30 -c:v libx264 -pix_fmt yuv420p out.mp4
+
+@lavfi-testsrc-exact [lavfi] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc=duration=1:size=320x240:rate=10 -c:v rawvideo out.mkv
+
+@lavfi-testsrc2-exact [lavfi] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=1:s=320x240:r=10 -c:v rawvideo out.mkv
+
+@lavfi-smptebars-exact [lavfi] exact:out.png
+ffmpeg -y -f lavfi -i smptebars=s=320x240 -frames:v 1 out.png
+
+@lavfi-testsrc-sine [lavfi] probe:out.mp4 +srcdiff
+ffmpeg -y -f lavfi -i testsrc=d=2:s=320x240:r=25 -f lavfi -i sine=frequency=1000:duration=2 -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4
+
+@lavfi-sine [lavfi] near:out.wav
+ffmpeg -y -f lavfi -i "sine=frequency=1000:duration=2" out.wav
+
+@lavfi-sine-rate [lavfi] near:out.wav
+ffmpeg -y -f lavfi -i "sine=f=440:r=48000:d=1" -ac 2 out.wav
+
+@lavfi-sine-t [lavfi] near:out.wav
+ffmpeg -y -f lavfi -i sine=frequency=220 -t 1.5 out.wav
+
+@lavfi-sine-beep [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "sine=frequency=440:beep_factor=4:duration=2" out.wav
+
+@lavfi-anullsrc [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i anullsrc=r=44100:cl=stereo -t 2 out.wav
+
+@lavfi-anullsrc-mono [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i anullsrc=channel_layout=mono:sample_rate=16000 -t 1 -c:a pcm_s16le out.wav
+
+@lavfi-anullsrc-mp3 [lavfi] lossy:out.mp3
+ffmpeg -y -f lavfi -i anullsrc=r=44100:cl=mono -t 1 -q:a 9 -acodec libmp3lame out.mp3
+
+@lavfi-add-silent-audio [lavfi] lossy:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 -c:v copy -c:a aac -shortest out.mp4
+
+@lavfi-aevalsrc [lavfi] near:out.wav
+ffmpeg -y -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):d=1:s=44100" out.wav
+
+@lavfi-anoisesrc [lavfi] probe:out.wav
+ffmpeg -y -f lavfi -i "anoisesrc=d=1:c=pink:r=44100:a=0.5" out.wav
+
+@lavfi-nullsrc [lavfi] probe:out.mkv
+ffmpeg -y -f lavfi -i nullsrc=s=320x240:d=1:r=10 -vf "geq=random(1)*255:128:128" -c:v rawvideo out.mkv
+
+@lavfi-movie [lavfi] exact:out.mkv
+ffmpeg -y -f lavfi -i "movie=$IN/noaudio.mp4" -c:v rawvideo -t 1 out.mkv
+
+@lavfi-amovie [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "amovie=$IN/audio.wav,volume=0.5" out.wav
+
+@lavfi-graph-output [lavfi] exact:out.mkv
+ffmpeg -y -f lavfi -i "color=red:s=160x120:d=1,format=yuv420p,drawbox=10:10:50:50:blue:fill" -c:v rawvideo out.mkv
+
+@lavfi-fc-source-only [lavfi] exact:out.mkv
+ffmpeg -y -filter_complex "color=green:s=160x120:d=1[v]" -map "[v]" -c:v rawvideo out.mkv
+
+@lavfi-gradients-mandelbrot [lavfi] probe:out.mp4 +srcdiff
+ffmpeg -y -f lavfi -i mandelbrot=s=320x240:r=25 -t 1 -pix_fmt yuv420p out.mp4
+
+@lavfi-life-rgbtestsrc [lavfi] exact:out.png
+ffmpeg -y -f lavfi -i rgbtestsrc=s=320x240 -frames:v 1 out.png
+
+# ======================================================================== ffprobe
+@probe-duration [probe] stdout
+ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $IN/src.mp4
+
+@probe-duration-wav [probe] stdout
+ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $IN/audio.wav
+
+@probe-duration-mp3 [probe] stdout
+ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 $IN/audio.mp3
+
+@probe-duration-mkv [probe] stdout
+ffprobe -v error -show_entries format=duration -of csv=p=0 $IN/src.mkv
+
+@probe-duration-ts [probe] stdout
+ffprobe -v error -show_entries format=duration -of csv=p=0 $IN/src.ts
+
+@probe-duration-flac-ogg-opus [probe] stdout
+for f in audio.flac audio.ogg audio.opus audio.m4a audio.aac; do ffprobe -v error -show_entries format=duration -of csv=p=0 $IN/$f; done
+
+@probe-duration-i [probe] stdout
+ffprobe -i $IN/src.mp4 -show_entries format=duration -v quiet -of csv="p=0"
+
+@probe-duration-sexagesimal [probe] stdout
+ffprobe -v error -sexagesimal -show_entries format=duration -of default=nw=1:nk=1 $IN/src.mp4
+
+@probe-stream-duration [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=duration -of default=noprint_wrappers=1:nokey=1 $IN/src.mp4
+
+@probe-json-format-streams [probe] stdout:json
+ffprobe -v quiet -print_format json -show_format -show_streams $IN/src.mp4
+
+@probe-json-format-streams-mkv [probe] stdout:json
+ffprobe -v quiet -print_format json -show_format -show_streams $IN/multi.mkv
+
+@probe-json-format-streams-wav [probe] stdout:json
+ffprobe -v quiet -print_format json -show_format -show_streams $IN/audio.wav
+
+@probe-json-format-streams-mp3 [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/audio.mp3
+
+@probe-json-format-streams-ts [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/src.ts
+
+@probe-json-format-streams-png [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/img.png
+
+@probe-json-format-streams-jpg [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/img.jpg
+
+@probe-json-format-streams-flac [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/audio.flac
+
+@probe-json-format-streams-m4a [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/audio.m4a
+
+@probe-json-format-streams-mov [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/src.mov
+
+@probe-json-format-streams-opus [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/audio.opus
+
+@probe-json-format-streams-gif [probe] stdout:json
+ffprobe -v quiet -of json -show_format -show_streams $IN/anim.gif
+
+@probe-json-text [probe] stdout
+ffprobe -v quiet -print_format json -show_format -show_streams $IN/audio.wav
+
+@probe-json-compact [probe] stdout
+ffprobe -v error -of json=compact=1 -show_entries stream=index,codec_name,codec_type $IN/src.mp4
+
+@probe-json-format-only [probe] stdout:json
+ffprobe -v error -show_format -of json $IN/src.mp4
+
+@probe-json-streams-only [probe] stdout:json
+ffprobe -v error -show_streams -of json $IN/src.mp4
+
+@probe-json-error [probe] stdout
+ffprobe -v error -show_error -of json nope.mp4
+
+@probe-json-chapters [probe] stdout:json
+ffprobe -v error -show_chapters -of json $IN/multi.mkv
+
+@probe-chapters-default [probe] stdout
+ffprobe -v error -show_chapters $IN/chap.mp4
+
+@probe-chapters-csv [probe] stdout
+ffprobe -v error -show_chapters -of csv $IN/multi.mkv
+
+@probe-chapters-entries [probe] stdout
+ffprobe -v error -show_entries chapter=start_time,end_time:chapter_tags=title -of csv=p=0 $IN/multi.mkv
+
+@probe-csv-wh-rate-codec [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height,r_frame_rate,codec_name -of csv=p=0 $IN/src.mp4
+
+@probe-csv-wh-x [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 $IN/src.mp4
+
+@probe-csv-header [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height,codec_name -of csv $IN/src.mp4
+
+@probe-csv-nokey0 [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_type -of csv=nk=0:p=1 $IN/src.mp4
+
+@probe-default-wh [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of default=nw=1 $IN/src.mp4
+
+@probe-default-wrappers [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height,codec_name,pix_fmt $IN/src.mp4
+
+@probe-default-nokey [probe] stdout
+ffprobe -v error -select_streams a:0 -show_entries stream=sample_rate,channels,codec_name -of default=nokey=1:noprint_wrappers=1 $IN/src.mp4
+
+@probe-codec-name [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 $IN/src.mp4
+
+@probe-codec-all-streams [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_name,codec_type -of csv=p=0 $IN/multi.mkv
+
+@probe-fps [probe] stdout
+ffprobe -v error -select_streams v -of default=noprint_wrappers=1:nokey=1 -show_entries stream=r_frame_rate $IN/hd.mp4
+
+@probe-avg-fps [probe] stdout
+ffprobe -v 0 -of csv=p=0 -select_streams v:0 -show_entries stream=avg_frame_rate $IN/hd.mp4
+
+@probe-nb-frames [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nokey=1:noprint_wrappers=1 $IN/src.mp4
+
+@probe-nb-frames-mkv [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nokey=1:noprint_wrappers=1 $IN/src.mkv
+
+@probe-count-frames [probe] stdout
+ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 $IN/src.mp4
+
+@probe-count-packets [probe] stdout
+ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of csv=p=0 $IN/src.mp4
+
+@probe-count-packets-all [probe] stdout
+ffprobe -v error -count_packets -show_entries stream=index,nb_read_packets -of csv=p=0 $IN/multi.mkv
+
+@probe-bitrate [probe] stdout
+ffprobe -v error -show_entries format=bit_rate -of default=noprint_wrappers=1:nokey=1 $IN/src.mp4
+
+@probe-stream-bitrate [probe] stdout
+ffprobe -v error -select_streams a:0 -show_entries stream=bit_rate -of default=noprint_wrappers=1:nokey=1 $IN/src.mp4
+
+@probe-size-format-name [probe] stdout
+ffprobe -v error -show_entries format=size,format_name,nb_streams,format_long_name -of default=nw=1 $IN/src.mp4
+
+@probe-format-name-all [probe] stdout
+for f in src.mp4 src.mkv src.ts src.mov src.flv audio.wav audio.mp3 audio.flac audio.m4a audio.aac audio.opus img.png img.jpg anim.gif subs.srt mjpeg.avi; do ffprobe -v error -show_entries format=format_name -of csv=p=0 $IN/$f; done
+
+@probe-format-tags [probe] stdout
+ffprobe -v error -show_entries format_tags=title,artist -of default=nw=1 $IN/src.mp4
+
+@probe-format-tags-all [probe] stdout
+ffprobe -v error -show_entries format_tags -of default=nw=1 $IN/audio.mp3
+
+@probe-format-tags-flac [probe] stdout
+ffprobe -v error -show_entries format_tags -of default=nw=1 $IN/audio.flac
+
+@probe-format-tag-one-nk [probe] stdout
+ffprobe -v error -show_entries format_tags=title -of default=nw=1:nk=1 $IN/audio.m4a
+
+@probe-stream-tags-language [probe] stdout
+ffprobe -v error -select_streams a -show_entries stream=index:stream_tags=language,title -of csv=p=0 $IN/multi.mkv
+
+@probe-stream-tags-compact [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_type:stream_tags=language -of compact $IN/multi.mkv
+
+@probe-disposition [probe] stdout
+ffprobe -v error -show_entries stream=index:stream_disposition=default,forced,attached_pic -of csv=p=0 $IN/multi.mkv
+
+@probe-disposition-json [probe] stdout:json
+ffprobe -v error -show_entries stream=index:disposition=default -of json $IN/multi.mkv
+
+@probe-pix-fmt-profile-level [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt,profile,level,has_b_frames,field_order -of default=nw=1 $IN/src.mp4
+
+@probe-color [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=color_range,color_space,color_transfer,color_primaries,chroma_location -of default=nw=1 $IN/src.mp4
+
+@probe-sar-dar [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=sample_aspect_ratio,display_aspect_ratio -of default=nw=1 $IN/src.mp4
+
+@probe-time-base [probe] stdout
+ffprobe -v error -show_entries stream=index,time_base,start_time,start_pts,duration_ts,codec_time_base -of default=nw=1 $IN/src.mp4
+
+@probe-audio-params [probe] stdout
+ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels,channel_layout,sample_fmt,bits_per_sample,bit_rate -of default=nw=1 $IN/audio.wav
+
+@probe-audio-params-51 [probe] stdout
+ffprobe -v error -select_streams a:0 -show_entries stream=channels,channel_layout -of csv=p=0 $IN/a51.wav
+
+@probe-audio-params-aac [probe] stdout
+ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,profile,sample_rate,channels,channel_layout,sample_fmt,bits_per_sample -of default=nw=1 $IN/src.mp4
+
+@probe-codec-tag [probe] stdout
+ffprobe -v error -show_entries stream=codec_tag_string,codec_tag,codec_long_name -of default=nw=1 $IN/src.mp4
+
+@probe-rotation [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream_side_data=rotation -of default=nw=1:nk=1 $IN/rot.mp4
+
+@probe-rotation-json [probe] stdout:json
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height:stream_side_data=rotation -of json $IN/rot.mp4
+
+@probe-side-data-list [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries side_data=rotation,side_data_type -of default=nw=1 $IN/rot.mp4
+
+@probe-select-audio [probe] stdout
+ffprobe -v error -select_streams a -show_entries stream=index,codec_name -of csv=p=0 $IN/multi.mkv
+
+@probe-select-a1 [probe] stdout
+ffprobe -v error -select_streams a:1 -show_entries stream=index,channels -of csv=p=0 $IN/multi.mkv
+
+@probe-select-index [probe] stdout
+ffprobe -v error -select_streams 3 -show_entries stream=codec_type,codec_name -of csv=p=0 $IN/multi.mkv
+
+@probe-select-s [probe] stdout
+ffprobe -v error -select_streams s -show_entries stream=index,codec_name:stream_tags=language -of csv=p=0 $IN/multi.mkv
+
+@probe-has-audio [probe] stdout
+ffprobe -v error -select_streams a -show_entries stream=codec_type -of csv=p=0 $IN/noaudio.mp4; echo "rc=$?"
+
+@probe-show-streams-default [probe] stdout
+ffprobe -v error -show_streams $IN/src.mp4
+
+@probe-show-streams-default-wav [probe] stdout
+ffprobe -v error -show_streams $IN/audio.wav
+
+@probe-show-format-default [probe] stdout
+ffprobe -v error -show_format $IN/src.mp4
+
+@probe-show-format-default-wav [probe] stdout
+ffprobe -v error -show_format $IN/audio.wav
+
+@probe-show-format-default-mp3 [probe] stdout
+ffprobe -v error -show_format $IN/audio.mp3
+
+@probe-show-format-streams-mkv-default [probe] stdout
+ffprobe -v error -show_format -show_streams $IN/src.mkv
+
+@probe-flat [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_name,width,height:format=duration -of flat $IN/src.mp4
+
+@probe-flat-full [probe] stdout
+ffprobe -v error -show_format -show_streams -of flat $IN/audio.wav
+
+@probe-flat-sep [probe] stdout
+ffprobe -v error -show_entries format=duration,size -of flat=s=_ $IN/src.mp4
+
+@probe-ini [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_name:format=duration -of ini $IN/src.mp4
+
+@probe-ini-full [probe] stdout
+ffprobe -v error -show_format -show_streams -of ini $IN/audio.wav
+
+@probe-xml [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_name,width,height:format=duration -of xml $IN/src.mp4
+
+@probe-xml-full [probe] stdout
+ffprobe -v error -show_format -show_streams -of xml $IN/audio.wav
+
+@probe-compact [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_name,width,height -of compact $IN/src.mp4
+
+@probe-compact-opts [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_name -of compact=p=0:nk=1 $IN/src.mp4
+
+@probe-compact-format [probe] stdout
+ffprobe -v error -show_format -of compact $IN/audio.wav
+
+@probe-packets-csv [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,dts_time,flags -of csv=p=0 $IN/src.mp4
+
+@probe-packets-default [probe] stdout
+ffprobe -v error -select_streams a:0 -show_packets $IN/mono16k.wav
+
+@probe-packets-json [probe] stdout:json
+ffprobe -v error -select_streams v:0 -show_packets -of json $IN/noaudio.mp4
+
+@probe-packets-keyframes [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=print_section=0 $IN/long.mp4 | awk -F',' '/K/ {print $1}'
+
+@probe-packets-size-sum [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries packet=size -of csv=p=0 $IN/src.mp4 | awk '{s+=$1} END {print s}'
+
+@probe-packets-mkv [probe] stdout
+ffprobe -v error -show_entries packet=stream_index,pts_time,duration_time,size,flags -of csv=p=0 $IN/src.mkv
+
+@probe-packets-ts [probe] stdout
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,flags -of csv=p=0 $IN/src.ts
+
+@probe-packets-pos [probe] stdout
+# through a file: with `| head` the exit status depends on who wins the race for the pipe
+ffprobe -v error -select_streams v:0 -show_entries packet=pos,size -of csv=p=0 $IN/src.mp4 > p.txt && head -5 p.txt
+
+@probe-frames-pict-type [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $IN/src.mp4
+
+@probe-frames-keyframes [probe] stdout
+ffprobe -v error -select_streams v:0 -skip_frame nokey -show_entries frame=pts_time -of csv=p=0 $IN/long.mp4
+
+@probe-frames-pts [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries frame=pts_time,pkt_dts_time,best_effort_timestamp_time,key_frame -of csv=p=0 $IN/noaudio.mp4
+
+@probe-frames-full-video [probe] stdout
+ffprobe -v error -select_streams v:0 -show_frames -read_intervals "%+#3" $IN/src.mp4
+
+@probe-frames-full-audio [probe] stdout
+ffprobe -v error -select_streams a:0 -show_frames -read_intervals "%+#2" $IN/audio.wav
+
+@probe-frames-json [probe] stdout:json
+ffprobe -v error -select_streams v:0 -show_frames -read_intervals "%+#4" -of json $IN/noaudio.mp4
+
+@probe-frames-audio-aac [probe] stdout
+ffprobe -v error -select_streams a:0 -show_entries frame=pts_time,nb_samples,pkt_size -of csv=p=0 $IN/src.mp4 > f.txt && head -8 f.txt
+
+@probe-frames-wh [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries frame=width,height,pix_fmt,pict_type,key_frame -read_intervals "%+#2" -of default=nw=1 $IN/src.mp4
+
+@probe-frames-count-wc [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries frame=pts -of csv=p=0 $IN/src.mp4 | wc -l | tr -d ' '
+
+@probe-interval-seek [probe] stdout
+ffprobe -v error -select_streams v:0 -read_intervals "2%+1" -show_entries packet=pts_time,flags -of csv=p=0 $IN/src.mp4
+
+@probe-interval-range [probe] stdout
+ffprobe -v error -select_streams v:0 -read_intervals "1%3" -show_entries frame=pts_time,pict_type -of csv=p=0 $IN/src.mp4
+
+@probe-interval-end [probe] stdout
+ffprobe -v error -select_streams v:0 -read_intervals "%1.0" -show_entries packet=pts_time -of csv=p=0 $IN/src.mp4
+
+@probe-interval-count [probe] stdout
+ffprobe -v error -select_streams v:0 -read_intervals "%+#5" -show_entries packet=pts_time,flags -of csv=p=0 $IN/src.mp4
+
+@probe-interval-first-keyframe-after [probe] stdout
+ffprobe -v error -select_streams v:0 -read_intervals "5%+#1" -show_entries frame=pts_time -of csv=p=0 -skip_frame nokey $IN/long.mp4
+
+@probe-interval-multi [probe] stdout
+ffprobe -v error -select_streams v:0 -read_intervals "0%+#2,2%+#2" -show_entries packet=pts_time -of csv=p=0 $IN/src.mp4
+
+@probe-show-programs [probe] stdout:json
+ffprobe -v error -show_programs -of json $IN/src.ts
+
+@probe-show-error-missing [probe] stdout
+ffprobe -v error -show_error nope.mp4; echo "rc=$?"
+
+@probe-missing-rc [probe]
+ffprobe -v error -show_format nope.mp4
+
+@probe-missing-message [probe] stdout
+ffprobe -v error -show_format nope.mp4 2>&1
+
+@probe-invalid-rc [probe] stdout
+echo "plain text, not media" > junk.dat
+ffprobe -v error -show_format junk.dat 2>&1; echo "rc=$?"
+
+@probe-no-input-rc [probe] stdout
+ffprobe -v error -show_format > /dev/null 2>&1; echo "rc=$?"
+
+@probe-default-banner [probe] stdout
+ffprobe -hide_banner $IN/src.mp4 2>&1 | grep -E "Duration|Stream #" | sed -E 's/\[0x[0-9a-f]+\]//'
+
+@probe-default-banner-full [probe] stdout
+ffprobe -hide_banner $IN/audio.wav 2>&1
+
+@probe-default-banner-mp4-full [probe] stdout
+ffprobe -hide_banner $IN/src.mp4 2>&1
+
+@probe-banner-stdout-empty [probe] stdout
+ffprobe -hide_banner $IN/src.mp4 2>/dev/null | wc -c | tr -d ' '
+
+@probe-pretty [probe] stdout
+ffprobe -v error -pretty -show_entries format=duration,size,bit_rate -of default=nw=1 $IN/src.mp4
+
+@probe-unit-prefix [probe] stdout
+ffprobe -v error -unit -prefix -show_entries format=duration,size,bit_rate:stream=sample_rate -of default=nw=1 $IN/src.mp4
+
+@probe-show-entries-section-only [probe] stdout
+ffprobe -v error -show_entries format -of default=nw=1 $IN/audio.wav
+
+@probe-show-entries-stream-all [probe] stdout
+ffprobe -v error -select_streams a:0 -show_entries stream -of default=nw=1 $IN/audio.wav
+
+@probe-of-default-escape [probe] stdout
+ffprobe -v error -show_entries format_tags=title -of csv $IN/src.mp4
+
+@probe-stdin [probe] stdout
+cat $IN/audio.wav | ffprobe -v error -show_entries stream=codec_name,sample_rate,channels -of csv=p=0 -
+
+@probe-stdin-pipe0 [probe] stdout
+cat $IN/src.mkv | ffprobe -v error -show_entries stream=codec_name -of csv=p=0 -i pipe:0
+
+@probe-f-lavfi [probe] stdout
+ffprobe -v error -f lavfi -i "sine=d=1" -show_entries stream=codec_name,sample_rate -of csv=p=0
+
+@probe-lavfi-movie-scene [probe] stdout:num
+ffprobe -v error -f lavfi -i "movie=$IN/black.mp4,select=gt(scene\,0.3)" -show_entries frame=pts_time -of csv=p=0
+
+@probe-raw-pcm [probe] stdout
+ffprobe -v error -f s16le -ar 44100 -ac 2 -show_entries format=duration:stream=codec_name,sample_rate,channels -of default=nw=1 $IN/raw.pcm
+
+@probe-rawvideo [probe] stdout
+ffprobe -v error -f rawvideo -pixel_format yuv420p -video_size 320x240 -framerate 25 -show_entries stream=width,height,pix_fmt,r_frame_rate,nb_frames:format=duration -of default=nw=1 $IN/raw.yuv
+
+@probe-image-size [probe] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 $IN/img.jpg
+
+@probe-image-seq [probe] stdout
+ffprobe -v error -show_entries stream=width,height,nb_frames,r_frame_rate,duration -of default=nw=1 $IN/frames/f_%03d.png
+
+@probe-gif-frames [probe] stdout
+ffprobe -v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames,r_frame_rate,avg_frame_rate -of default=nw=1 $IN/anim.gif
+
+@probe-subtitle-stream [probe] stdout
+ffprobe -v error -show_entries stream=codec_name,codec_type:format=format_name,duration -of default=nw=1 $IN/subs.srt
+
+@probe-version-line [probe] stdout
+ffprobe -version | head -1 | grep -o '^ffprobe version [0-9]' | cut -c1-15
+
+@probe-show-format-entry-filename [probe] stdout
+ffprobe -v error -show_entries format=filename,nb_streams,probe_score,start_time -of default=nw=1 $IN/src.mp4
+
+@probe-of-before-input-order [probe] stdout
+ffprobe $IN/src.mp4 -v error -of csv=p=0 -show_entries format=duration
+
+@probe-loglevel-quiet-missing [probe] stdout
+ffprobe -loglevel quiet -show_format nope.mp4 2>&1; echo "rc=$?"
+
+@probe-hls-playlist [probe] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 pl.m3u8
+ffprobe -v error -show_entries format=format_name,duration:stream=codec_name -of default=nw=1 pl.m3u8
+
+@probe-show-data-hash [probe] stdout
+ffprobe -v error -select_streams a:0 -show_entries packet=pts,size,data_hash -show_data_hash md5 -read_intervals "%+#3" -of csv=p=0 $IN/audio.wav
+
+@probe-show-pixel-formats-rc [probe] stdout
+ffprobe -v error -show_pixel_formats -of csv=p=0 | grep -c "^yuv420p,"
+
+@probe-show-program-version [probe] stdout
+ffprobe -v error -show_program_version -of default=nw=1 | grep -c "^version="

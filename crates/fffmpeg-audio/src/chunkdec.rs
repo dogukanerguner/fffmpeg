@@ -27,6 +27,7 @@
 //! `threads=1` in the decoder options disables all of it.
 use fffmpeg_core::{AudioData, Decoder, Error, Frame, Options, Packet, Result};
 use rayon::prelude::*;
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -51,6 +52,10 @@ pub struct Decoded {
     pub blocks: Vec<(AudioData, u32)>,
     /// The packet (or a part of it) could not be decoded.
     pub error: Option<Error>,
+    /// Work the kernel left for the [`Stage`], in order: the part of a codec whose state
+    /// no priming restores (it runs on the caller's thread, strictly in packet order,
+    /// while the rest is decoded in chunks). Handed to [`Stage::emit_deferred`].
+    pub deferred: Vec<Box<dyn Any + Send>>,
 }
 
 /// A packet → PCM decoding kernel, split into an order-independent bitstream pass and
@@ -84,6 +89,18 @@ pub trait Kernel: Send + 'static {
 /// on the caller's thread, strictly in packet order.
 pub trait Stage: Send {
     fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>);
+    /// [`Stage::emit`] with what the kernel deferred for this packet
+    /// ([`Decoded::deferred`]). The default has nothing to finish.
+    fn emit_deferred(
+        &mut self,
+        packet: &Packet,
+        blocks: Vec<(AudioData, u32)>,
+        deferred: Vec<Box<dyn Any + Send>>,
+        out: &mut VecDeque<Frame>,
+    ) {
+        drop(deferred);
+        self.emit(packet, blocks, out)
+    }
     fn reset(&mut self);
 }
 
@@ -218,7 +235,11 @@ struct Job<K: Kernel> {
 impl<K: Kernel> Job<K> {
     fn failed(n: usize, tail: Tail) -> BatchResult {
         let decoded = (0..n)
-            .map(|_| Decoded { blocks: Vec::new(), error: Some(Error::invalid("decoder worker failed")) })
+            .map(|_| Decoded {
+                blocks: Vec::new(),
+                error: Some(Error::invalid("decoder worker failed")),
+                deferred: Vec::new(),
+            })
             .collect();
         BatchResult { decoded, tail }
     }
@@ -336,7 +357,7 @@ impl<K: Kernel, S: Stage> ChunkedDecoder<K, S> {
                 Job::<K>::failed(n, Tail { before: vec![K::INITIAL_CARRY; self.cfg.max_warmup], end: K::INITIAL_CARRY })
             });
             for (packet, d) in batch.packets[batch.start..].iter().zip(result.decoded) {
-                self.stage.emit(packet, d.blocks, &mut self.frames);
+                self.stage.emit_deferred(packet, d.blocks, d.deferred, &mut self.frames);
                 self.errors.extend(d.error);
             }
             if self.in_flight.is_empty() {
@@ -429,7 +450,7 @@ impl<K: Kernel, S: Stage> ChunkedDecoder<K, S> {
             }
             tail.before.push(carry);
         }
-        self.stage.emit(packet, d.blocks, &mut self.frames);
+        self.stage.emit_deferred(packet, d.blocks, d.deferred, &mut self.frames);
         d.error.map_or(Ok(()), Err)
     }
 
@@ -593,11 +614,15 @@ mod tests {
             let v = *parsed as f32;
             if *parsed == 13 {
                 // undecodable, and it does not update the state
-                return Decoded { blocks: Vec::new(), error: Some(Error::invalid("toy: bad packet")) };
+                return Decoded {
+                    blocks: Vec::new(),
+                    error: Some(Error::invalid("toy: bad packet")),
+                    deferred: Vec::new(),
+                };
             }
             let out = v + self.prev + carry as f32;
             self.prev = v;
-            Decoded { blocks: vec![(AudioData::F32(vec![vec![out; 4]]), 8000)], error: None }
+            Decoded { blocks: vec![(AudioData::F32(vec![vec![out; 4]]), 8000)], error: None, deferred: Vec::new() }
         }
     }
 

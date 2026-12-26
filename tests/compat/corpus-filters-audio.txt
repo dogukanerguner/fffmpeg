@@ -1,0 +1,737 @@
+# Audio filters against the real ffmpeg: option forms, sample exactness, log lines and
+# frame metadata. Same format as corpus.txt. `exact:` rows are sample-identical on the
+# 16 bit input (the filter runs in the sample format ffmpeg negotiates for it); `near:`
+# rows differ by rounding only (<= 4 steps of 16 bit) and say why; `lossy:` rows are
+# filters whose algorithm is not reproduced sample by sample.
+
+# ======================================================================== option values: dB, durations, positional forms
+@afl-volume-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "volume=-6dB" out.wav
+
+@afl-volume-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "volume=volume=3dB:precision=fixed" out.wav
+
+@afl-volume-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "volume=0.5:precision=double" out.wav
+
+@afl-volume-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "volume=2*-6dB" out.wav
+
+@afl-volume-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "volume='if(lt(t,2),1,0.25)':eval=frame" out.wav
+
+@afl-volume-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "volume=1.5:precision=fixed" out.wav
+
+@afl-volume-6 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "volume=-3.5dB:precision=float" out.wav
+
+@afl-adelay-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "adelay=500|500" out.wav
+
+@afl-adelay-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "adelay=1s" out.wav
+
+@afl-adelay-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "adelay=1000S|2000S" out.wav
+
+@afl-adelay-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "adelay=250:all=1" out.wav
+
+@afl-adelay-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "adelay=delays=100|300" out.wav
+
+@afl-afade-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2" out.wav
+
+@afl-afade-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=in:0:44100" out.wav
+
+@afl-afade-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=out:st=3:d=2" out.wav
+
+@afl-afade-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:ss=1000:ns=30000" out.wav
+
+@afl-afade-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=1.5:silence=0.2:unity=0.8" out.wav
+
+@afl-afade-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=out:st=3500ms:d=1500ms" out.wav
+
+@afl-afade-curve-tri [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=tri" out.wav
+
+@afl-afade-curve-qsin [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=qsin" out.wav
+
+@afl-afade-curve-esin [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=esin" out.wav
+
+@afl-afade-curve-hsin [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=hsin" out.wav
+
+@afl-afade-curve-log [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=log" out.wav
+
+@afl-afade-curve-ipar [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=ipar" out.wav
+
+@afl-afade-curve-qua [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=qua" out.wav
+
+@afl-afade-curve-cub [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=cub" out.wav
+
+@afl-afade-curve-squ [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=squ" out.wav
+
+@afl-afade-curve-cbr [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=cbr" out.wav
+
+@afl-afade-curve-par [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=par" out.wav
+
+@afl-afade-curve-exp [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=exp" out.wav
+
+@afl-afade-curve-iqsin [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=iqsin" out.wav
+
+@afl-afade-curve-ihsin [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=ihsin" out.wav
+
+@afl-afade-curve-dese [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=dese" out.wav
+
+@afl-afade-curve-desi [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=desi" out.wav
+
+@afl-afade-curve-losi [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=losi" out.wav
+
+@afl-afade-curve-sinc [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=sinc" out.wav
+
+@afl-afade-curve-isinc [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=isinc" out.wav
+
+@afl-afade-curve-nofade [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afade=t=in:d=2:curve=nofade" out.wav
+
+@afl-atrim-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atrim=start=1:end=3" out.wav
+
+@afl-atrim-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atrim=1:3" out.wav
+
+@afl-atrim-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atrim=start_sample=1000:end_sample=50000" out.wav
+
+@afl-atrim-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atrim=duration=1.5" out.wav
+
+@afl-atrim-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atrim=start=500ms:duration=1" out.wav
+
+@afl-atrim-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atrim=end=2,asetpts=PTS-STARTPTS" out.wav
+
+@afl-apad-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "apad=pad_dur=1" out.wav
+
+@afl-apad-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "apad=whole_dur=7" out.wav
+
+@afl-apad-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "apad=pad_len=1000" out.wav
+
+@afl-apad-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "apad=whole_len=300000" out.wav
+
+@afl-apad-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "apad=packet_size=1024:pad_len=5000" out.wav
+
+@afl-basic-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aloop=loop=2:size=44100" out.wav
+
+@afl-basic-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aloop=loop=1:size=22050:start=44100" out.wav
+
+@afl-basic-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "areverse" out.wav
+
+@afl-basic-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "asetrate=22050" out.wav
+
+@afl-basic-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "asetnsamples=n=1000:p=0" out.wav
+
+@afl-basic-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "asetnsamples=n=1000" out.wav
+
+@afl-basic-6 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "anull" out.wav
+
+@afl-basic-7 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aformat=sample_fmts=s16:channel_layouts=mono" out.wav
+
+@afl-basic-8 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aformat=sample_rates=22050" out.wav
+
+@afl-basic-9 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "asetpts=N/SR/TB" out.wav
+
+@afl-basic-10 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aresample=48000" out.wav
+
+@afl-basic-11 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aresample=async=1" out.wav
+
+@afl-basic-12 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aresample=async=1:first_pts=0" out.wav
+
+# ======================================================================== channels
+@afl-chan-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=mono|c0=0.5*c0+0.5*c1" out.wav
+
+@afl-chan-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=stereo|c0=c1|c1=c0" out.wav
+
+@afl-chan-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=stereo|c0<c0+c1|c1<c0-c1" out.wav
+
+@afl-chan-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=1c|c0=FL" out.wav
+
+@afl-chan-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=stereo|FL=FR|FR=FL" out.wav
+
+@afl-chan-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=5.1|c0=c0|c1=c1|c2=0.5*c0+0.5*c1|c3=0*c0|c4=c0|c5=c1" out.wav
+
+@afl-chan-6 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "pan=mono|c0=0.3*FL+0.7*FR" out.wav
+
+@afl-chan-7 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "channelmap=map=1|0" out.wav
+
+@afl-chan-8 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "channelmap=FR-FL|FL-FR" out.wav
+
+@afl-chan-9 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "channelmap=0|0:channel_layout=stereo" out.wav
+
+@afl-chan-10 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "channelmap=map=FL-FC:channel_layout=mono" out.wav
+
+# raw output: the wav header of a one-channel stream with a named channel is the muxer's business
+@afl-channelsplit [audio] bytes:l.raw bytes:r.raw
+ffmpeg -y -i $IN/audio.wav -filter_complex "channelsplit[l][r]" -map "[l]" -f s16le l.raw -map "[r]" -f s16le r.raw
+
+@afl-channelsplit-one [audio] bytes:out.raw
+ffmpeg -y -i $IN/audio.wav -filter_complex "channelsplit=channels=FR[r]" -map "[r]" -f s16le out.raw
+
+@afl-asplit [audio] exact:a.wav exact:b.wav
+ffmpeg -y -i $IN/audio.wav -filter_complex "asplit[a][b];[b]volume=0.5[c]" -map "[a]" a.wav -map "[c]" b.wav
+
+@afl-amerge [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "[0:a][1:a]amerge=inputs=2[a]" -map "[a]" out.wav
+
+@afl-join [audio] exact:out.wav
+ffmpeg -y -i $IN/mono16k.wav -i $IN/mono16k.wav -filter_complex "[0:a][1:a]join=inputs=2:channel_layout=stereo[a]" -map "[a]" out.wav
+
+@afl-join-map [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "[0:a][1:a]join=inputs=2:channel_layout=stereo:map=0.1-FL|1.0-FR[a]" -map "[a]" out.wav
+
+# ======================================================================== amix
+# the common divisor follows the active inputs with ffmpeg's dropout ramp
+@afl-amix-default [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2[a]" -map "[a]" out.wav
+
+@afl-amix-longest [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2:duration=longest[a]" -map "[a]" out.wav
+
+@afl-amix-shortest [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2:duration=shortest[a]" -map "[a]" out.wav
+
+@afl-amix-first [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2:duration=first[a]" -map "[a]" out.wav
+
+@afl-amix-dropout0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2:dropout_transition=0[a]" -map "[a]" out.wav
+
+@afl-amix-dropout5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2:dropout_transition=5[a]" -map "[a]" out.wav
+
+@afl-amix-weights [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2:weights='1 0.25'[a]" -map "[a]" out.wav
+
+@afl-amix-norm0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2:normalize=0[a]" -map "[a]" out.wav
+
+@afl-amix-weights-norm0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0:a][1:a]amix=inputs=2:weights='0.3 0.7':normalize=0[a]" -map "[a]" out.wav
+
+@afl-amix-three [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.flac -i $IN/audio.wav -filter_complex "amix=inputs=3:weights=1|2|4" out.wav
+
+# inputs with different frame sizes (wav 4096, flac 4608) and a dropout: the ramp of the
+# divisor steps once per output frame and ffmpeg's frame sizes depend on thread timing
+# here (its own output changes from run to run), so only level and length are compared
+@afl-amix-three-dropout [audio] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -i $IN/audio.flac -filter_complex "[0:a]atrim=end=1[x];[x][1:a][2:a]amix=inputs=3[a]" -map "[a]" out.wav
+
+# ======================================================================== fades, echo, crossfade, biquads: sample exact in every sample format
+@afl-acrossfade-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "acrossfade=d=1" out.wav
+
+@afl-acrossfade-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "acrossfade=d=2:c1=exp:c2=qsin" out.wav
+
+@afl-acrossfade-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "acrossfade=ns=20000:o=0" out.wav
+
+@afl-aecho-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aecho" out.wav
+
+@afl-aecho-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aecho=0.8:0.9:1000:0.3" out.wav
+
+@afl-aecho-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aecho=0.8:0.88:60:0.4" out.wav
+
+@afl-aecho-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aecho=0.6:0.3:500|1000:0.5|0.3" out.wav
+
+@afl-biquad-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "highpass=f=200" out.wav
+
+@afl-biquad-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "lowpass=f=3000" out.wav
+
+@afl-biquad-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "highpass=f=300:p=1" out.wav
+
+@afl-biquad-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "lowpass=f=1000:p=1" out.wav
+
+@afl-biquad-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "highpass=f=200:width_type=q:w=1.5" out.wav
+
+@afl-biquad-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "lowpass=f=2k:t=o:w=2" out.wav
+
+@afl-biquad-6 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "bandpass=f=1000:w=200:t=h" out.wav
+
+@afl-biquad-7 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "bandpass=f=1000:csg=1" out.wav
+
+@afl-biquad-8 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "bandreject=f=1000:w=2:t=q" out.wav
+
+@afl-biquad-9 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "allpass=f=1000" out.wav
+
+@afl-biquad-10 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "allpass=f=800:o=1" out.wav
+
+@afl-biquad-11 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "equalizer=f=1000:t=q:w=1:g=6" out.wav
+
+@afl-biquad-12 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "equalizer=f=440:width_type=o:width=2:g=-10" out.wav
+
+@afl-biquad-13 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "bass=g=6" out.wav
+
+@afl-biquad-14 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "bass=g=-4:f=150:w=0.7" out.wav
+
+@afl-biquad-15 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "treble=g=5:f=4000" out.wav
+
+@afl-biquad-16 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "lowshelf=g=5:f=200" out.wav
+
+@afl-biquad-17 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "highshelf=g=-6:f=5000:t=s:w=0.8" out.wav
+
+@afl-biquad-18 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "biquad=b0=0.5:b1=0.2:b2=0.1:a0=1:a1=-0.3:a2=0.05" out.wav
+
+@afl-biquad-19 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "highpass=f=200:mix=0.5" out.wav
+
+@afl-biquad-20 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "lowpass=f=3000:n=1" out.wav
+
+@afl-biquad-21 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "equalizer=f=1000:t=q:w=1:g=6:precision=s32" out.wav
+
+@afl-biquad-22 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "bass=g=3:c=FL" out.wav
+
+@afl-biquad-23 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "treble=g=-3:channels=FR" out.wav
+
+# 24 bit input and float output: the filters keep the stream's own sample format
+@afl-s24-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/a24.wav -af "highpass=f=200" -c:a pcm_s24le out.wav
+
+@afl-s24-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/a24.wav -af "equalizer=f=1000:t=q:w=1:g=6" -c:a pcm_s24le out.wav
+
+@afl-s24-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/a24.wav -af "afade=t=in:d=1" -c:a pcm_s24le out.wav
+
+@afl-s24-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/a24.wav -af "aecho=0.8:0.9:100:0.3" -c:a pcm_s24le out.wav
+
+@afl-s24-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/a24.wav -af "volume=0.5" -c:a pcm_s24le out.wav
+
+@afl-s24-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/a24.wav -af "volume=-6dB:precision=fixed" -c:a pcm_s24le out.wav
+
+@afl-s24-6 [audio] exact:out.wav
+ffmpeg -y -i $IN/a24.wav -af "bass=g=6" -c:a pcm_s24le out.wav
+
+@afl-f32-0 [audio] bytes:out.raw
+ffmpeg -y -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -af "highpass=f=200" -f f32le out.raw
+
+@afl-f32-1 [audio] bytes:out.raw
+ffmpeg -y -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -af "equalizer=f=1000:t=q:w=1:g=6" -f f32le out.raw
+
+@afl-f32-2 [audio] bytes:out.raw
+ffmpeg -y -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -af "afade=t=in:d=1" -f f32le out.raw
+
+@afl-f32-3 [audio] bytes:out.raw
+ffmpeg -y -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -af "aecho=0.8:0.9:100:0.3" -f f32le out.raw
+
+@afl-f32-4 [audio] bytes:out.raw
+ffmpeg -y -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -af "volume=0.5" -f f32le out.raw
+
+@afl-f32-5 [audio] bytes:out.raw
+ffmpeg -y -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -af "volume=3dB:precision=fixed" -f f32le out.raw
+
+@afl-f32-6 [audio] bytes:out.raw
+ffmpeg -y -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -af "lowpass=f=3000" -f f32le out.raw
+
+# ======================================================================== dynamics (double precision, like ffmpeg)
+@afl-dyn-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "acompressor" out.wav
+
+@afl-dyn-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "acompressor=threshold=0.1:ratio=3:makeup=2" out.wav
+
+@afl-dyn-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "acompressor=threshold=-20dB:ratio=4:attack=5:release=50" out.wav
+
+@afl-dyn-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "acompressor=threshold=0.05:ratio=9:detection=peak:link=maximum:knee=6:mix=0.7:level_in=2" out.wav
+
+@afl-dyn-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "agate=threshold=0.3:ratio=3:attack=10:release=100" out.wav
+
+@afl-dyn-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "agate=threshold=0.4:range=0.1:detection=peak:knee=4:makeup=2" out.wav
+
+@afl-dyn-6 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "compand" out.wav
+
+@afl-dyn-7 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "compand=attacks=0:points=-80/-900|-45/-15|-27/-9|0/-7|20/-7:gain=5" out.wav
+
+@afl-dyn-8 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "compand=.3|.3:1|1:-90/-60|-60/-40|-40/-30|-20/-20:6:0:-90:0.2" out.wav
+
+@afl-dyn-9 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm" out.wav
+
+@afl-dyn-10 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm=f=150:g=15" out.wav
+
+@afl-dyn-11 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm=p=0.9:m=20" out.wav
+
+@afl-dyn-12 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm=f=200:g=5:r=0.3" out.wav
+
+@afl-dyn-13 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm=n=0:c=1" out.wav
+
+@afl-dyn-14 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm=f=100:t=0.3:g=7" out.wav
+
+@afl-dyn-15 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm=b=1:f=100" out.wav
+
+@afl-dyn-16 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm=g=3" out.wav
+
+@afl-dyn-17 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "loudnorm" out.wav
+
+@afl-dyn-18 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "loudnorm=I=-16:TP=-1.5:LRA=11" out.wav
+
+@afl-dyn-19 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "loudnorm=I=-23:linear=false" out.wav
+
+@afl-dyn-20 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "alimiter" out.wav
+
+@afl-dyn-21 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "alimiter=level_in=2:level_out=0.8" out.wav
+
+@afl-dyn-22 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "alimiter=limit=0.9:attack=10:release=100" out.wav
+
+@afl-dyn-23 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "agate" out.wav
+
+@afl-dyn-24 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "agate=threshold=0.1:ratio=2" out.wav
+
+# the look-ahead limiter and compand with a delay are our own algorithms: level and length only
+@afl-dyn-lossy-0 [audio] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "alimiter=limit=0.2" out.wav
+
+@afl-dyn-lossy-1 [audio] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "alimiter=limit=0.3:attack=2:release=20:level=0" out.wav
+
+@afl-dyn-lossy-2 [audio] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "compand=0.02:0.2:-70/-70|-20/-10|0/-3:soft-knee=6:delay=0.05" out.wav
+
+@afl-dyn-lossy-3 [audio] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dynaudnorm=s=5:f=100" out.wav
+
+# ======================================================================== effects
+@afl-fx-0 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "flanger" out.wav
+
+@afl-fx-1 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "flanger=delay=5:depth=2:regen=30:speed=0.5" out.wav
+
+@afl-fx-2 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "flanger=shape=triangular:interp=quadratic:phase=50:width=40" out.wav
+
+@afl-fx-3 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "tremolo=f=10:d=0.7" out.wav
+
+@afl-fx-4 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "vibrato" out.wav
+
+@afl-fx-5 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "vibrato=f=7:d=0.5" out.wav
+
+@afl-fx-6 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "stereotools" out.wav
+
+@afl-fx-7 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "stereotools=mlev=0.5:slev=2" out.wav
+
+@afl-fx-8 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "stereotools=mode=lr>ms:balance_in=0.3:phase=45" out.wav
+
+@afl-fx-9 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "stereotools=softclip=1:level_in=4:sbal=0.2:mpan=-0.3:base=0.5:delay=5" out.wav
+
+@afl-fx-10 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "haas" out.wav
+
+@afl-fx-11 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "haas=level_in=0.8:side_gain=0.7:middle_source=left:left_delay=10" out.wav
+
+@afl-fx-12 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "extrastereo" out.wav
+
+@afl-fx-13 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "extrastereo=m=1.5:c=0" out.wav
+
+@afl-fx-14 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "crystalizer" out.wav
+
+@afl-fx-15 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "crystalizer=i=3:c=0" out.wav
+
+@afl-fx-16 [audio] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -af "silenceremove=stop_periods=-1:stop_duration=0.3:stop_threshold=-40dB" out.wav
+
+# rounding only (ffmpeg's table / single precision operation order is not reproduced bit by bit)
+@afl-fx-near-0 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "tremolo" out.wav
+
+@afl-fx-near-1 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "chorus=0.5:0.9:50|60|40:0.4|0.32|0.3:0.25|0.4|0.3:2|2.3|1.3" out.wav
+
+@afl-fx-near-2 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "chorus=0.7:0.9:55:0.4:0.25:2" out.wav
+
+@afl-fx-near-3 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aphaser" out.wav
+
+@afl-fx-near-4 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "aphaser=type=t:speed=2:decay=0.6" out.wav
+
+@afl-fx-near-5 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "stereowiden" out.wav
+
+@afl-fx-near-6 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "stereowiden=delay=10:feedback=0.5:crossfeed=0.2:drymix=0.9" out.wav
+
+@afl-fx-near-7 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "asoftclip" out.wav
+
+@afl-fx-near-8 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "asoftclip=type=atan:threshold=0.5" out.wav
+
+@afl-fx-near-9 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "dcshift=0.1" out.wav
+
+@afl-fx-near-10 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "superequalizer=1b=2:5b=0.5:10b=3" out.wav
+
+@afl-fx-near-11 [audio] near:out.wav
+ffmpeg -y -i $IN/audio.wav -af "firequalizer=gain='if(lt(f,1000),0,-6)'" out.wav
+
+# our own spectral denoiser: level and length only
+@afl-afftdn [audio] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "afftdn=nr=10:nf=-40" out.wav
+
+# ======================================================================== log lines
+@afl-silencedetect-positional [detect] stderr:silence_(start|end): [^\n]*
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af "silencedetect=-40dB:0.3" -f null -
+
+@afl-silencedetect-mono [detect] stderr:\] (channel: \d+ \| )?silence_(start|end): [^\n]*
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af "silencedetect=n=-30dB:d=0.2:mono=1" -f null -
+
+@afl-silencedetect-amplitude [detect] stderr:silence_(start|end): [^\n]*
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af "silencedetect=noise=0.01:duration=250ms" -f null -
+
+# ffmpeg prints `n_samples: 0` first, for a graph it builds and drops before the real one
+@afl-volumedetect-lines [loud] stderr:\] (n_samples|mean_volume|max_volume|histogram_\d+db): [^\n]*
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af volumedetect -f null -
+
+@afl-volumedetect-s24 [loud] stderr:\] (n_samples|mean_volume|max_volume|histogram_\d+db): [^\n]*
+ffmpeg -hide_banner -nostats -i $IN/a24.wav -af volumedetect -f null -
+
+@afl-astats-lines [loud] stderr:\] (Channel: \d+|Overall|(?!Guessed)[A-Z][A-Za-z ]+( dB)?: [^\n]*)
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af astats -f null -
+
+@afl-astats-s24 [loud] stderr:\] (Channel: \d+|Overall|(?!Guessed)[A-Z][A-Za-z ]+( dB)?: [^\n]*)
+ffmpeg -hide_banner -nostats -i $IN/a24.wav -af astats -f null -
+
+@afl-astats-51-length [loud] stderr:\] (Channel: \d+|Overall|(?!Guessed)[A-Z][A-Za-z ]+( dB)?: [^\n]*)
+ffmpeg -hide_banner -nostats -i $IN/a51.wav -af astats=length=0.1 -f null -
+
+@afl-astats-f32 [loud] stderr:\] (Channel: \d+|Overall|(?!Guessed)[A-Z][A-Za-z ]+( dB)?: [^\n]*)
+ffmpeg -hide_banner -nostats -f f32le -ar 44100 -ac 2 -i $IN/raw.f32 -af astats -f null -
+
+@afl-astats-measure [loud] stderr:\] (Channel: \d+|Overall|(?!Guessed)[A-Z][A-Za-z ]+( dB)?: [^\n]*)
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af "astats=measure_perchannel=Peak_level+RMS_level:measure_overall=none" -f null -
+
+@afl-astats-flac-reset [loud] stderr:\] (Channel: \d+|Overall|(?!Guessed)[A-Z][A-Za-z ]+( dB)?: [^\n]*)
+ffmpeg -hide_banner -nostats -i $IN/audio.flac -af astats=reset=3 -f null -
+
+@afl-ebur128-summary [loud] stderr:(\] Summary:|^\s+(Integrated loudness|Loudness range|Sample peak|True peak):|^\s+(I|LRA|Threshold|LRA low|LRA high|Peak):\s+\S+ \S+)
+ffmpeg -hide_banner -nostats -i $IN/a48.wav -af ebur128 -f null -
+
+@afl-ebur128-peaks [loud] stderr:(\] Summary:|^\s+(Integrated loudness|Loudness range|Sample peak|True peak):|^\s+(I|LRA|Threshold|LRA low|LRA high|Peak):\s+\S+ \S+)
+ffmpeg -hide_banner -nostats -i $IN/a48.wav -af ebur128=peak=true+sample -f null -
+
+@afl-ebur128-51 [loud] stderr:(\] Summary:|^\s+(Integrated loudness|Loudness range|Sample peak|True peak):|^\s+(I|LRA|Threshold|LRA low|LRA high|Peak):\s+\S+ \S+)
+ffmpeg -hide_banner -nostats -i $IN/a51.wav -af ebur128=peak=true -f null -
+
+@afl-ebur128-dualmono [loud] stderr:(\] Summary:|^\s+(Integrated loudness|Loudness range|Sample peak|True peak):|^\s+(I|LRA|Threshold|LRA low|LRA high|Peak):\s+\S+ \S+)
+ffmpeg -hide_banner -nostats -i $IN/mono16k.wav -af ebur128=dualmono=true -f null -
+
+@afl-ebur128-frames [loud] stderr:\] t: [^\n]*
+ffmpeg -hide_banner -nostats -i $IN/a48.wav -af ebur128=peak=true -f null -
+
+@afl-ebur128-frames-51-verbose [loud] stderr:\] t: [^\n]*
+ffmpeg -hide_banner -nostats -v verbose -i $IN/a51.wav -af ebur128=framelog=verbose -f null -
+
+@afl-ebur128-relative [loud] stderr:\] t: [^\n]*
+ffmpeg -hide_banner -nostats -i $IN/a48.wav -af ebur128=scale=relative:target=-16 -f null -
+
+@afl-loudnorm-json-lines [loud] stderr:\t"(input_i|input_tp|input_lra|input_thresh|output_i|output_tp|output_lra|output_thresh|normalization_type|target_offset)"\s*:\s*"[^"]*"
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json" -f null -
+
+@afl-loudnorm-summary-lines [loud] stderr:(Input|Output) (Integrated|True Peak|LRA|Threshold):\s+[^\n]*|(Normalization Type|Target Offset):\s+[^\n]*
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af "loudnorm=print_format=summary" -f null -
+
+# ======================================================================== frame metadata
+@afl-astats-meta-all [loud] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/audio.wav -af "astats=metadata=1:reset=1,ametadata=print:file=-" -f null - | grep -v pts_time | head -120
+
+@afl-astats-meta-s24 [loud] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/a24.wav -af "astats=metadata=1:reset=1,ametadata=print:file=-" -f null - | grep -v pts_time | head -80
+
+@afl-astats-meta-pts [loud] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/audio.wav -af "astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.1.Peak_level:file=-" -f null - | head -30
+
+@afl-silencedetect-meta [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/audio.wav -af "silencedetect=n=-30dB:d=0.2,ametadata=print:file=-" -f null - | grep lavfi
+
+@afl-ebur128-meta [loud] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/a48.wav -af "ebur128=metadata=1,ametadata=print:file=-" -f null - | grep -v pts_time | head -60
+
+@afl-ebur128-meta-peak [loud] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/a51.wav -af "ebur128=metadata=1:peak=true,ametadata=print:file=-" -f null - | grep -v pts_time | sed -n 100,170p
+
+@afl-meta-through-filters [loud] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/audio.wav -af "astats=metadata=1:reset=1,volume=0.5,highpass=f=100,afade=t=in:d=1,ametadata=print:key=lavfi.astats.Overall.Peak_level:file=-" -f null - | grep lavfi | head -20
+
+# ======================================================================== sources
+@afl-sine-0 [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "sine=frequency=440:duration=2" out.wav
+
+@afl-sine-1 [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "sine=f=1000:r=48000:d=1.5" out.wav
+
+@afl-sine-beep [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "sine=f=220:b=4:d=3" out.wav
+
+@afl-sine-spf [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "sine=f=333:samples_per_frame=500:d=1" out.wav
+
+@afl-sine-48k-s16 [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "sine=1000:d=1" -ar 48000 -c:a pcm_s16le out.wav
+
+@afl-sine-f32 [lavfi] bytes:out.raw
+ffmpeg -y -f lavfi -i "sine=f=440:d=1" -f f32le out.raw
+
+@afl-anullsrc-0 [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "anullsrc=r=48000:cl=mono:d=1" out.wav
+
+@afl-anullsrc-1 [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "anullsrc=channel_layout=5.1:sample_rate=44100" -t 1 out.wav
+
+@afl-aevalsrc-0 [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "aevalsrc=sin(440*2*PI*t):s=44100:d=1" out.wav
+
+@afl-aevalsrc-1 [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "aevalsrc='0.1*sin(2*PI*(360-2.5/2)*t)|0.1*sin(2*PI*(360+2.5/2)*t)':d=2" out.wav
+
+@afl-aevalsrc-2 [lavfi] exact:out.wav
+ffmpeg -y -f lavfi -i "aevalsrc=exprs='0.5*sin(2*PI*220*t)':sample_rate=22050:nb_samples=512:duration=1:channel_layout=mono" out.wav
+
+@afl-anoisesrc [lavfi] probe:out.wav
+ffmpeg -y -f lavfi -i "anoisesrc=d=1:c=pink:r=44100:a=0.5:seed=7" out.wav
+
+@afl-sine-in-graph [lavfi] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -filter_complex "sine=f=880:d=5[s];[0:a][s]amix=inputs=2:duration=first[a]" -map "[a]" out.wav
+
+# ======================================================================== tempo
+# see corpus.txt: the output length of atempo depends on the signal
+@afl-atempo-0 [speed] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atempo=1.25" out.wav
+
+@afl-atempo-1 [speed] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atempo=0.8" out.wav
+
+@afl-atempo-2 [speed] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -af "atempo=3" out.wav

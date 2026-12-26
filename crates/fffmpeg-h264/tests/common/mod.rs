@@ -80,6 +80,13 @@ pub fn reference_yuv_log(file: &Path, tmp: &Path) -> (Vec<u8>, String) {
     (std::fs::read(tmp).expect("read reference"), log)
 }
 
+/// The oracle output of a stream that ffmpeg may refuse: `None` when ffmpeg fails (it
+/// exits with an error when too many pictures of a stream cannot be decoded).
+pub fn reference_yuv_if_decodable(file: &Path, tmp: &Path) -> Option<Vec<u8>> {
+    let run = std::panic::catch_unwind(|| reference_yuv(file, tmp));
+    run.ok()
+}
+
 /// The oracle output alone (see [`reference_yuv_log`]).
 pub fn reference_yuv(file: &Path, tmp: &Path) -> Vec<u8> {
     reference_yuv_log(file, tmp).0

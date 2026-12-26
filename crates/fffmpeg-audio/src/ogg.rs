@@ -520,13 +520,8 @@ pub fn open(input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     if d.streams.is_empty() {
         return Err(Error::invalid("Ogg: no supported stream found"));
     }
-    for st in &d.streams {
-        for (k, v) in st.metadata.iter() {
-            if d.metadata.get_ci(k).is_none() {
-                d.metadata.0.push((k.to_string(), v.to_string()));
-            }
-        }
-    }
+    // (The comments stay with their streams: as in ffmpeg, an Ogg file has no tags of
+    // its own, so `-map_metadata 0:s:0` is what carries them to another container.)
     // Packets queued while reading headers carry provisional stream numbers.
     d.opened = true;
     let queued = std::mem::take(&mut d.queue);
@@ -688,12 +683,18 @@ impl OggDemuxer {
         };
         let Some(index) = l.index else { return Ok(()) };
         let time_base = l.time_base;
+        let audio_kind = matches!(l.kind, Kind::Opus | Kind::Vorbis | Kind::Flac | Kind::Speex);
         let last = data.len() - 1;
         for (i, (bytes, mut dur)) in data.into_iter().enumerate() {
+            let mut discard = 0u32;
             if let (Some(t), Some(e)) = (ts, end) {
                 // End trimming: the final granule position may cut the last packet short.
                 if i == last && page.flags & FLAG_EOS != 0 && t + dur > e {
-                    dur = (e - t).max(0);
+                    let kept = (e - t).max(0);
+                    if audio_kind {
+                        discard = (dur - kept).clamp(0, u32::MAX as i64) as u32;
+                    }
+                    dur = kept;
                 }
             }
             let key = l.is_key(&bytes);
@@ -720,6 +721,8 @@ impl OggDemuxer {
                 time_base,
                 key,
                 pos: Some(page.pos),
+                discard_padding: discard,
+                ..Default::default()
             });
             ts = ts.map(|t| t + dur);
         }
@@ -745,7 +748,10 @@ impl OggDemuxer {
                 }
                 if let Some(l) = self.logical.iter().find(|l| l.serial == page.serial) {
                     if let Some(i) = l.index {
-                        found[i] = Some(l.granule_to_ts(page.granule) + l.ts_offset);
+                        // ffmpeg reports the granule position itself for Opus (the
+                        // pre-skip counts into the stream duration).
+                        let extra = if l.kind == Kind::Opus { l.pre_skip } else { 0 };
+                        found[i] = Some(l.granule_to_ts(page.granule) + l.ts_offset + extra);
                     }
                 }
             }
@@ -901,6 +907,8 @@ struct OutStream {
     last_granule: i64,
     /// End timestamp of the last packet (fallback for packets without pts).
     next_ts: i64,
+    /// Media packets written so far.
+    packets: u64,
     pre_skip: i64,
     speex_packet: i64,
     theora_shift: u32,
@@ -933,9 +941,11 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     }))
 }
 
+/// The comments of a stream, as ffmpeg collects them: the stream's own tags, then the
+/// container's that the stream does not have.
 fn comment_tags(stream: &Stream, metadata: &Metadata) -> Metadata {
-    let mut tags = metadata.clone();
-    for (k, v) in stream.metadata.iter() {
+    let mut tags = stream.metadata.clone();
+    for (k, v) in metadata.iter() {
         if tags.get_ci(k).is_none() {
             tags.0.push((k.to_string(), v.to_string()));
         }
@@ -1042,6 +1052,7 @@ impl Muxer for OggMuxer {
                 theora_shift: 0,
                 theora_new: true,
                 theora_key_count: 0,
+                packets: 0,
             };
             match p.codec_id {
                 CodecId::Vorbis | CodecId::Theora => {
@@ -1175,8 +1186,25 @@ impl Muxer for OggMuxer {
             return Err(Error::arg("ogg muxer: packet for an unknown stream"));
         };
         let tb = st.time_base;
-        let pts = packet.pts.or(packet.dts).map_or(st.next_ts, |t| rescale(t, packet.time_base, tb));
+        let mut pts = packet.pts.or(packet.dts).map_or(st.next_ts, |t| rescale(t, packet.time_base, tb));
         let mut dur = rescale(packet.duration.max(0), packet.time_base, tb);
+        if st.kind == Kind::Opus {
+            // Sources with a coarse clock (Matroska: 1 ms) cannot place Opus packets on the
+            // sample grid: within their rounding error, continue where the previous packet
+            // ended (the first one at -pre_skip) and take lengths from the packets.
+            const SLACK: i64 = 96;
+            let expect = if st.packets == 0 { -st.pre_skip } else { st.next_ts };
+            if (pts - expect).abs() <= SLACK {
+                pts = expect;
+            }
+            let nominal = opus_packet_samples(&packet.data);
+            if packet.discard_padding > 0 {
+                dur = (nominal - packet.discard_padding as i64).max(0);
+            } else if nominal > 0 && (dur - nominal).abs() <= SLACK {
+                dur = nominal;
+            }
+        }
+        st.packets += 1;
         if dur == 0 {
             dur = match st.kind {
                 Kind::Opus => opus_packet_samples(&packet.data),
@@ -1282,7 +1310,9 @@ mod tests {
         assert_eq!(d.streams()[0].params.codec_id, CodecId::Flac);
         assert_eq!(d.streams()[0].params.extradata, enc.params.extradata);
         assert_eq!(d.streams()[0].duration, Some(150_000));
-        assert_eq!(d.metadata().get("title"), Some("Ogg FLAC"));
+        // as in ffmpeg the comments belong to the stream, the file has no tags of its own
+        assert_eq!(d.streams()[0].metadata.get_ci("title"), Some("Ogg FLAC"));
+        assert!(d.metadata().is_empty());
         let packets = read_all(d.as_mut());
         assert_eq!(packets.len(), enc.packets.len());
         for (a, b) in packets.iter().zip(&enc.packets) {
@@ -1359,7 +1389,8 @@ mod tests {
             assert_eq!(a.data, b.data);
             assert_eq!(a.pts, b.pts, "pts");
         }
-        assert_eq!(d.streams()[0].duration, Some(pts));
+        // like ffmpeg, the stream's duration is the final granule position (pre-skip included)
+        assert_eq!(d.streams()[0].duration, Some(pts + 312));
     }
 
     #[test]
@@ -1504,7 +1535,7 @@ mod tests {
             let mut d = open(Input::open(&path).unwrap(), &Options::new()).unwrap();
             let st = d.streams()[0].clone();
             assert_eq!(st.params.codec_id, *codec, "{name}");
-            assert_eq!(d.metadata().get_ci("title"), Some("Interop Test"), "{name}");
+            assert_eq!(st.metadata.get_ci("title"), Some("Interop Test"), "{name}");
             let ours = read_all(d.as_mut());
             let theirs = ffprobe_packets(&path);
             assert_eq!(ours.len(), theirs.len(), "{name}: packet count");
@@ -1528,7 +1559,10 @@ mod tests {
             let remux = dir.path(&format!("re-{name}"));
             let mut meta = Metadata::new();
             meta.set("title", "Remuxed");
-            mux_file(&remux, &[st.clone()], &ours, &meta, &Options::new());
+            // (the stream's own comments would win over the file's)
+            let mut bare = st.clone();
+            bare.metadata = Metadata::new();
+            mux_file(&remux, &[bare], &ours, &meta, &Options::new());
             let again = ffprobe_packets(&remux);
             assert_eq!(again.len(), theirs.len(), "{name}: remuxed packet count");
             for (i, (x, y)) in again.iter().zip(&theirs).enumerate() {
@@ -1702,7 +1736,7 @@ mod tests {
         assert_eq!((a.params.sample_rate, a.params.channels, a.params.frame_size), (16000, 1, 640));
         assert_eq!(a.params.extradata, sp);
         assert_eq!(a.duration, Some(50 * 640));
-        assert_eq!(d.metadata().get("title"), Some("Synthetic"));
+        assert!(d.streams().iter().any(|s| s.metadata.get_ci("title") == Some("Synthetic")));
         let got = read_all(d.as_mut());
         assert_eq!(got.len(), packets.len());
         for (kind, index) in [(0usize, vi), (1, ai)] {

@@ -30,7 +30,9 @@ fn run(bin: &str, args: &[&str]) -> Vec<u8> {
 fn probe(bin: &str, file: &str) -> Vec<String> {
     let out =
         run(bin, &["-v", "error", "-show_entries", "stream=codec_name,sample_rate,channels", "-of", "csv=p=0", file]);
-    String::from_utf8_lossy(&out).trim().split(',').map(str::to_string).collect()
+    // in MPEG-TS the stream is listed again as a stream of its program, as ffprobe does
+    let text = String::from_utf8_lossy(&out).into_owned();
+    text.split("\n\n").next().unwrap_or("").trim().split(',').map(str::to_string).collect()
 }
 
 fn check(codec: &str) {

@@ -2,8 +2,8 @@
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::traits::{Decoder, Demuxer, Encoder, EncoderConfig, Muxer};
 use fffmpeg_core::{
-    CodecId, CodecParameters, ColorRange, Error, Frame, Input, Metadata, Options, Output, Packet, PixelFormat,
-    Rational, Result, Stream, VideoFrame,
+    CodecId, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Error, Frame, Input, Metadata, Options, Output,
+    Packet, PixelFormat, Rational, Result, Stream, VideoFrame,
 };
 use std::collections::VecDeque;
 
@@ -14,12 +14,30 @@ pub struct RawDecoder {
     eof: bool,
 }
 
-pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn Decoder>> {
+/// `-color_range` / `-colorspace` given for a headerless input describe its samples
+/// (ffmpeg applies them as decoder options); values that are not understood change
+/// nothing here.
+fn apply_color_options(color: &mut ColorInfo, opts: &Options) {
+    if let Some(r) = opts.get("color_range").and_then(ColorRange::parse) {
+        if r != ColorRange::Unspecified {
+            color.range = r;
+        }
+    }
+    if let Some(m) = opts.get("colorspace").and_then(ColorMatrix::parse) {
+        if m != ColorMatrix::Unspecified {
+            color.matrix = m;
+        }
+    }
+}
+
+pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     let fmt = params.pix_fmt.ok_or_else(|| Error::invalid("rawvideo: pixel format unknown"))?;
     if params.width == 0 || params.height == 0 {
         return Err(Error::invalid("rawvideo: picture size unknown"));
     }
-    Ok(Box::new(RawDecoder { params: params.clone(), fmt, queue: VecDeque::new(), eof: false }))
+    let mut params = params.clone();
+    apply_color_options(&mut params.color, opts);
+    Ok(Box::new(RawDecoder { params, fmt, queue: VecDeque::new(), eof: false }))
 }
 
 impl Decoder for RawDecoder {
@@ -218,6 +236,7 @@ pub fn open(input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     if full {
         params.color.range = ColorRange::Full;
     }
+    apply_color_options(&mut params.color, opts);
     let frame_size = fmt.image_size(w, h);
     params.bit_rate = (frame_size as f64 * 8.0 * rate.as_f64()) as u64;
     let mut st = Stream::new(0, params, rate.inv());
@@ -269,8 +288,8 @@ pub fn create(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
 
 impl Muxer for RawMuxer {
     fn write_header(&mut self, streams: &[Stream], _metadata: &Metadata) -> Result<()> {
-        if streams.len() != 1 || streams[0].params.codec_id != CodecId::RawVideo {
-            return Err(Error::arg("the rawvideo muxer takes exactly one rawvideo stream"));
+        if streams.len() != 1 {
+            return Err(Error::arg("the rawvideo muxer takes exactly one stream"));
         }
         Ok(())
     }

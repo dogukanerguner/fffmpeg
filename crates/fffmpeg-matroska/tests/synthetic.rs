@@ -416,7 +416,17 @@ fn mux(
 }
 
 fn packet(stream: usize, pts: i64, duration: i64, tb: Rational, key: bool, data: Vec<u8>) -> Packet {
-    Packet { stream_index: stream, data, pts: Some(pts), dts: Some(pts), duration, time_base: tb, key, pos: None }
+    Packet {
+        stream_index: stream,
+        data,
+        pts: Some(pts),
+        dts: Some(pts),
+        duration,
+        time_base: tb,
+        key,
+        pos: None,
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -657,14 +667,16 @@ fn metadata_chapters_dispositions_and_video_properties() {
         assert!(st[1].params.extradata.starts_with(b"OpusHead"));
         // the muxer's own statistics replace stale DURATION tags
         assert_eq!(st[0].metadata.get("DURATION"), Some("00:00:04.000000000"));
-        assert_eq!(st[1].metadata.get("DURATION"), Some("00:00:04.000000000"));
+        // (audio: every timestamp is rounded to a tick before the codec delay, itself in
+        // whole ticks, is added, as ffmpeg does: the last packet ends at 4001 ms)
+        assert_eq!(st[1].metadata.get("DURATION"), Some("00:00:04.001000000"));
         assert_eq!(st[2].metadata.get("DURATION"), Some("00:00:04.400000000"));
         assert_eq!(d.duration(), Some(4_400_000));
         let got = read_all(&mut d);
         assert_eq!(got.len(), packets.len());
         let audio: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 1).collect();
         assert_eq!(audio[0].pts, Some(-7), "CodecDelay is subtracted again");
-        assert_eq!(audio[1].pts, Some(13), "13.5 ms: (pts + delay) is rounded once when writing");
+        assert_eq!(audio[1].pts, Some(14), "13.5 ms is rounded to a tick, then the delay of 6 ticks goes on top");
         assert_eq!(audio[0].duration, 20);
         let subs: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 2).collect();
         assert_eq!(subs.len(), 3);
@@ -718,7 +730,8 @@ fn live_layout_and_cluster_rules() {
     assert_eq!(got[37].pts, Some(3700));
     assert_eq!(d.duration(), Some(50_100_000));
     d.seek(49_000_000).unwrap();
-    assert_eq!(d.read_packet().unwrap().pts, Some(9000));
+    // (every audio packet is a place to start: the last one at or before the target)
+    assert_eq!(d.read_packet().unwrap().pts, Some(9900));
     d.seek(50_050_000).unwrap();
     assert_eq!(d.read_packet().unwrap().pts, Some(50_000));
 
@@ -782,6 +795,7 @@ fn timestamps_without_pts_and_negative_start() {
         time_base: tb,
         key: false,
         pos: None,
+        ..Default::default()
     });
     packets.push(Packet {
         stream_index: 0,
@@ -792,6 +806,7 @@ fn timestamps_without_pts_and_negative_start() {
         time_base: tb,
         key: false,
         pos: None,
+        ..Default::default()
     });
     let file = mux(&[v], &Metadata::new(), &[], &packets, false, &Options::new());
     let got = read_all(&mut open_mem(file));
@@ -1054,4 +1069,138 @@ fn damaged_input_never_panics() {
             exercise(data, round % 3 != 0);
         }
     }
+}
+
+/// Attached files: a font is an attachment stream (the file is its extradata), a picture
+/// a video stream with one packet; both survive mux → demux.
+#[test]
+fn attachments_round_trip() {
+    let v = video(CodecId::Vp8, &[]);
+    let mut font = Stream::new(1, CodecParameters::new(CodecId::Ttf), Rational::new(1, 90_000));
+    font.params.media_type = MediaType::Attachment;
+    font.params.extradata = b"\x00\x01\x00\x00not really a font".to_vec();
+    font.metadata.set("filename", "Some Font.ttf");
+    let mut other = Stream::new(2, CodecParameters::new(CodecId::Unknown), Rational::new(1, 90_000));
+    other.params.media_type = MediaType::Attachment;
+    other.params.extradata = vec![7; 300];
+    other.metadata.set("filename", "notes.xyz");
+    other.metadata.set("mimetype", "application/x-notes");
+    other.metadata.set("title", "Liner notes");
+    let tb = Rational::new(1, 1000);
+    let packets: Vec<Packet> = (0..5).map(|i| packet(0, i * 40, 40, tb, i == 0, vec![i as u8 + 1; 50])).collect();
+    let bytes = mux(&[v.clone(), font.clone(), other.clone()], &Metadata::new(), &[], &packets, false, &Options::new());
+
+    let mut d = open_mem(bytes);
+    let st = d.streams().to_vec();
+    assert_eq!(st.len(), 3);
+    assert_eq!(st[0].params.codec_id, CodecId::Vp8);
+    assert_eq!((st[1].params.codec_id, st[1].params.media_type), (CodecId::Ttf, MediaType::Attachment));
+    assert_eq!(st[1].params.extradata, font.params.extradata);
+    assert_eq!(st[1].metadata.get("filename"), Some("Some Font.ttf"));
+    assert_eq!(st[1].metadata.get("mimetype"), Some("application/x-truetype-font"));
+    assert_eq!((st[2].params.codec_id, st[2].params.media_type), (CodecId::Unknown, MediaType::Attachment));
+    assert_eq!(st[2].params.extradata, other.params.extradata);
+    assert_eq!(st[2].metadata.get("mimetype"), Some("application/x-notes"));
+    assert_eq!(st[2].metadata.get("title"), Some("Liner notes"));
+    // only the video track has packets
+    let got = read_all(&mut d);
+    assert_eq!(got.len(), 5);
+    assert!(got.iter().all(|p| p.stream_index == 0));
+
+    // an attachment needs a name, and a type that is given or implied
+    let mut m = MatroskaMuxer::new(Output::memory(), &Options::new(), false).unwrap();
+    let mut nameless = font.clone();
+    nameless.metadata = Metadata::new();
+    assert!(m.write_header(&[v.clone(), nameless], &Metadata::new()).is_err());
+    let mut m = MatroskaMuxer::new(Output::memory(), &Options::new(), false).unwrap();
+    let mut untyped = other.clone();
+    untyped.metadata.remove("mimetype");
+    assert!(m.write_header(&[v.clone(), untyped], &Metadata::new()).is_err());
+    // and WebM has none
+    let mut m = MatroskaMuxer::new(Output::memory(), &Options::new(), true).unwrap();
+    assert!(m.write_header(&[v, font], &Metadata::new()).is_err());
+}
+
+/// A picture attachment is exposed like a cover: a video stream marked `attached_pic`
+/// whose single packet is the file.
+#[test]
+fn attached_picture_is_a_stream() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(&[0, 0, 0, 32, 0, 0, 0, 16, 8, 2, 0, 0, 0]);
+    png.extend_from_slice(&[0; 12]);
+    let mut seg = Vec::new();
+    ebml::put_master(&mut seg, id::INFO, |b| ebml::put_uint(b, id::TIMESTAMP_SCALE, 1_000_000));
+    ebml::put_master(&mut seg, id::TRACKS, |b| {
+        ebml::put_master(b, id::TRACK_ENTRY, |t| {
+            ebml::put_uint(t, id::TRACK_NUMBER, 1);
+            ebml::put_uint(t, id::TRACK_UID, 77);
+            ebml::put_uint(t, id::TRACK_TYPE, 2);
+            ebml::put_string(t, id::CODEC_ID, "A_PCM/INT/LIT");
+            ebml::put_master(t, id::AUDIO, |a| {
+                ebml::put_float(a, id::SAMPLING_FREQUENCY, 8000.0);
+                ebml::put_uint(a, id::CHANNELS, 1);
+                ebml::put_uint(a, id::BIT_DEPTH, 16);
+            });
+        });
+    });
+    ebml::put_master(&mut seg, id::ATTACHMENTS, |b| {
+        ebml::put_master(b, id::ATTACHED_FILE, |f| {
+            ebml::put_string(f, id::FILE_NAME, "cover.png");
+            ebml::put_string(f, id::FILE_MIME_TYPE, "image/png");
+            ebml::put_binary(f, id::FILE_DATA, &png);
+            ebml::put_uint(f, id::FILE_UID, 5);
+        });
+        // without a name: ignored
+        ebml::put_master(b, id::ATTACHED_FILE, |f| {
+            ebml::put_string(f, id::FILE_MIME_TYPE, "image/png");
+            ebml::put_binary(f, id::FILE_DATA, &png);
+        });
+    });
+    ebml::put_master(&mut seg, id::CLUSTER, |c| {
+        ebml::put_uint(c, id::TIMESTAMP, 0);
+        c.extend_from_slice(&simple_block(1, 0, 0x80, &[1, 2, 3, 4]));
+    });
+    let mut file = ebml_header("matroska");
+    ebml::put_binary(&mut file, id::SEGMENT, &seg);
+    let mut d = open_mem(file);
+    let st = d.streams().to_vec();
+    assert_eq!(st.len(), 2);
+    assert_eq!((st[1].params.codec_id, st[1].params.media_type), (CodecId::Png, MediaType::Video));
+    assert!(st[1].disposition.attached_pic);
+    assert_eq!((st[1].params.width, st[1].params.height), (32, 16));
+    assert_eq!(st[1].metadata.get("filename"), Some("cover.png"));
+    let got = read_all(&mut d);
+    let pic: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 1).collect();
+    assert_eq!(pic.len(), 1);
+    assert_eq!(pic[0].data, png);
+    assert!(pic[0].key);
+    assert_eq!(got.iter().filter(|p| p.stream_index == 0).count(), 1);
+}
+
+/// Streams start at their first packet; one without packets in sight starts with the file.
+/// Timestamps are rounded to ticks one by one (not after adding the codec delay).
+#[test]
+fn start_times_and_tick_rounding() {
+    let v = video(CodecId::Vp8, &[]);
+    let a = audio(CodecId::Vorbis, 44_100, 2, &[2, 1, 1, 0, 1, 2]);
+    let s = subtitle(CodecId::Subrip, &[]);
+    let ms = Rational::new(1, 1000);
+    let atb = Rational::new(1, 44_100);
+    let mut packets = Vec::new();
+    for i in 0..6i64 {
+        packets.push(packet(0, 80 + i * 40, 40, ms, i == 0, vec![1; 20]));
+        // 3087/44100 s = 70 ms; 3087 + 1024 i samples
+        packets.push(packet(1, 3087 + i * 1024, 1024, atb, true, vec![2; 20]));
+    }
+    let bytes = mux(&[v, a, s], &Metadata::new(), &[], &packets, false, &Options::new());
+    let mut d = open_mem(bytes);
+    let st = d.streams().to_vec();
+    assert_eq!(st[0].start_time, Some(80));
+    assert_eq!(st[1].start_time, Some(70));
+    assert_eq!(st[2].start_time, Some(70), "a silent stream starts with the file");
+    let got = read_all(&mut d);
+    assert_eq!(got.len(), 12, "the packets read ahead are all delivered");
+    let audio_pts: Vec<i64> = got.iter().filter(|p| p.stream_index == 1).filter_map(|p| p.pts).collect();
+    let expect: Vec<i64> = (0..6i64).map(|i| ((3087 + i * 1024) * 1000 + 22_050) / 44_100).collect();
+    assert_eq!(audio_pts, expect);
 }

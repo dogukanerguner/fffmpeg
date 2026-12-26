@@ -19,6 +19,7 @@ pub fn probe(p: &ProbeData) -> u32 {
 fn colorspace_to_fmt(c: &str) -> Option<PixelFormat> {
     Some(match c {
         "420" | "420jpeg" | "420mpeg2" | "420paldv" => PixelFormat::Yuv420p,
+        "420p10" => PixelFormat::Yuv420p10le,
         "422" => PixelFormat::Yuv422p,
         "444" => PixelFormat::Yuv444p,
         "411" => PixelFormat::Yuv411p,
@@ -26,7 +27,6 @@ fn colorspace_to_fmt(c: &str) -> Option<PixelFormat> {
         "444alpha" => PixelFormat::Yuva444p,
         "mono" => PixelFormat::Gray8,
         "mono16" => PixelFormat::Gray16le,
-        "420p10" => PixelFormat::Yuv420p10le,
         "422p10" => PixelFormat::Yuv422p10le,
         "444p10" => PixelFormat::Yuv444p10le,
         "420p12" => PixelFormat::Yuv420p12le,
@@ -41,7 +41,7 @@ fn colorspace_to_fmt(c: &str) -> Option<PixelFormat> {
 
 fn fmt_to_colorspace(f: PixelFormat) -> Option<&'static str> {
     Some(match f {
-        PixelFormat::Yuv420p => "420mpeg2",
+        PixelFormat::Yuv420p => "420",
         PixelFormat::Yuv422p => "422",
         PixelFormat::Yuv444p => "444",
         PixelFormat::Yuv411p => "411",
@@ -204,12 +204,27 @@ impl Muxer for Y4mMuxer {
         })?;
         let rate = if p.frame_rate.is_valid() { p.frame_rate.reduced() } else { streams[0].time_base.inv().reduced() };
         let sar = if p.sar.is_valid() { p.sar.reduced() } else { Rational::new(0, 0) };
+        // 8-bit 4:2:0 names where its chroma samples sit. Streams do not carry that
+        // here: full-range pictures are taken as JPEG-sited (centred), the others as
+        // MPEG-2-sited (left), which is what video decoders produce.
+        let cs = match (cs, p.color.range) {
+            ("420", ColorRange::Full) => "420jpeg",
+            ("420", _) => "420mpeg2",
+            (cs, _) => cs,
+        };
         let mut hdr = format!(
             "YUV4MPEG2 W{} H{} F{}:{} Ip A{}:{} C{}",
             p.width, p.height, rate.num, rate.den, sar.num, sar.den, cs
         );
+        // ffmpeg repeats the sampling in an extension tag (not for gray; without the
+        // alpha of 4:4:4:4), then the range: gray is always full range.
+        let gray = cs.starts_with("mono");
+        if !gray {
+            hdr.push_str(&format!(" XYSCSS={}", cs.trim_end_matches("alpha").to_ascii_uppercase()));
+        }
         match p.color.range {
             ColorRange::Full => hdr.push_str(" XCOLORRANGE=FULL"),
+            _ if gray => hdr.push_str(" XCOLORRANGE=FULL"),
             ColorRange::Limited => hdr.push_str(" XCOLORRANGE=LIMITED"),
             ColorRange::Unspecified => {}
         }

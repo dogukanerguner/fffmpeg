@@ -158,7 +158,7 @@ pub fn audio_codec(tag: u16, bits: u16) -> CodecId {
     }
 }
 
-fn audio_tag(codec: CodecId) -> Option<u16> {
+pub(crate) fn audio_tag(codec: CodecId) -> Option<u16> {
     Some(match codec {
         CodecId::PcmU8 | CodecId::PcmS16le | CodecId::PcmS24le | CodecId::PcmS32le => 0x0001,
         CodecId::PcmF32le | CodecId::PcmF64le => 0x0003,
@@ -180,7 +180,7 @@ fn audio_tag(codec: CodecId) -> Option<u16> {
 }
 
 /// FourCC written for a compressed video codec.
-fn video_tag(p: &CodecParameters) -> Option<[u8; 4]> {
+pub(crate) fn video_tag(p: &CodecParameters) -> Option<[u8; 4]> {
     // Keep the tag of the source when it names the same codec (e.g. XVID, ULY2).
     let own = p.codec_tag.to_le_bytes();
     if p.codec_tag > 0xffff && video_codec(own) == p.codec_id {
@@ -2103,30 +2103,34 @@ impl Muxer for AviMuxer {
 
         // INFO list
         let mut info = b"INFO".to_vec();
-        for (key, value) in metadata.iter() {
-            let tag: &[u8; 4] = match key.to_ascii_lowercase().as_str() {
-                "title" => b"INAM",
-                "artist" => b"IART",
-                "comment" => b"ICMT",
-                "copyright" => b"ICOP",
-                "date" => b"ICRD",
-                "genre" => b"IGNR",
-                "album" => b"IPRD",
-                "track" => b"IPRT",
-                "language" => b"ILNG",
-                "encoded_by" => b"ITCH",
-                "subject" => b"ISBJ",
-                "keywords" => b"IKEY",
-                _ => continue,
-            };
-            if value.is_empty() || value.len() > 1 << 20 {
-                continue;
-            }
+        // In the order of the chunk ids, like ffmpeg. ISFT is the muxing program, from the
+        // `encoder` tag (absent with -bitexact).
+        const INFO_TAGS: [(&[u8; 4], &str); 18] = [
+            (b"IARL", "archival_location"),
+            (b"IART", "artist"),
+            (b"ICMT", "comment"),
+            (b"ICOP", "copyright"),
+            (b"ICRD", "date"),
+            (b"IENG", "engineer"),
+            (b"IGNR", "genre"),
+            (b"IKEY", "keywords"),
+            (b"ILNG", "language"),
+            (b"IMED", "medium"),
+            (b"INAM", "title"),
+            (b"IPRD", "album"),
+            (b"IPRT", "track"),
+            (b"ISBJ", "subject"),
+            (b"ISFT", "encoder"),
+            (b"ISMP", "timecode"),
+            (b"ISRC", "source"),
+            (b"ITCH", "encoded_by"),
+        ];
+        for (tag, key) in INFO_TAGS {
+            let Some(value) = metadata.get_ci(key).filter(|v| !v.is_empty() && v.len() <= 1 << 20) else { continue };
             let mut text = value.as_bytes().to_vec();
             text.push(0);
             put_chunk(&mut info, tag, &text);
         }
-        put_chunk(&mut info, b"ISFT", b"FFFmpeg\0");
 
         self.riff_start = start;
         self.out.put_tag(b"RIFF")?;
