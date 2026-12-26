@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-26
+
+- H.264 decoder: CABAC residual parsing with BMI2 and the engine kept in registers on x86-64
+  (one thread 1.02–1.17× → 1.07–1.27× against ffmpeg 8.0.1 across seven runner CPU models);
+  boundary strengths of a macroblock computed together; fewer thread wake-ups between pipeline
+  stages; about 25 % less peak memory with many threads.
+- `-c:v libx264` / `libx265` in a build without those libraries prints a warning naming the
+  encoder that is used, and `-encoders` lists such names as "accepted name, served by …".
 
 Audio speed and trimming:
 

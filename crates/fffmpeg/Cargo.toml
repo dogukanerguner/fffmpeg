@@ -32,27 +32,27 @@ fffmpeg-core.workspace = true
 crossbeam-channel = "0.5"
 ctrlc = "3"
 rayon.workspace = true
-fffmpeg-raw = { path = "../fffmpeg-raw", version = "0.1.0" }
-fffmpeg-pcm = { path = "../fffmpeg-pcm", version = "0.1.0", optional = true }
-fffmpeg-audio = { path = "../fffmpeg-audio", version = "0.1.0", optional = true }
-fffmpeg-jpeg = { path = "../fffmpeg-jpeg", version = "0.1.0", optional = true }
-fffmpeg-image = { path = "../fffmpeg-image", version = "0.1.0", optional = true }
-fffmpeg-mp4 = { path = "../fffmpeg-mp4", version = "0.1.0", optional = true }
-fffmpeg-matroska = { path = "../fffmpeg-matroska", version = "0.1.0", optional = true }
-fffmpeg-formats = { path = "../fffmpeg-formats", version = "0.1.0", optional = true }
-fffmpeg-mpegts = { path = "../fffmpeg-mpegts", version = "0.1.0", optional = true }
-fffmpeg-net = { path = "../fffmpeg-net", version = "0.1.0", optional = true, default-features = false }
-fffmpeg-vfilters = { path = "../fffmpeg-vfilters", version = "0.1.0", optional = true }
-fffmpeg-vfx = { path = "../fffmpeg-vfx", version = "0.1.0", optional = true }
-fffmpeg-afilters = { path = "../fffmpeg-afilters", version = "0.1.0", optional = true }
-fffmpeg-aac = { path = "../fffmpeg-aac", version = "0.1.0", optional = true }
-fffmpeg-h264 = { path = "../fffmpeg-h264", version = "0.1.0", optional = true }
-fffmpeg-ac3 = { path = "../fffmpeg-ac3", version = "0.1.0", optional = true }
-fffmpeg-codecs-audio = { path = "../fffmpeg-codecs-audio", version = "0.1.0", optional = true }
-fffmpeg-codecs-video = { path = "../fffmpeg-codecs-video", version = "0.1.0", optional = true }
-fffmpeg-videotoolbox = { path = "../fffmpeg-videotoolbox", version = "0.1.0", optional = true }
-fffmpeg-svtav1 = { path = "../fffmpeg-svtav1", version = "0.1.0", optional = true }
-fffmpeg-x264 = { path = "../fffmpeg-x264", version = "0.1.0", optional = true }
+fffmpeg-raw = { path = "../fffmpeg-raw", version = "0.2.0" }
+fffmpeg-pcm = { path = "../fffmpeg-pcm", version = "0.2.0", optional = true }
+fffmpeg-audio = { path = "../fffmpeg-audio", version = "0.2.0", optional = true }
+fffmpeg-jpeg = { path = "../fffmpeg-jpeg", version = "0.2.0", optional = true }
+fffmpeg-image = { path = "../fffmpeg-image", version = "0.2.0", optional = true }
+fffmpeg-mp4 = { path = "../fffmpeg-mp4", version = "0.2.0", optional = true }
+fffmpeg-matroska = { path = "../fffmpeg-matroska", version = "0.2.0", optional = true }
+fffmpeg-formats = { path = "../fffmpeg-formats", version = "0.2.0", optional = true }
+fffmpeg-mpegts = { path = "../fffmpeg-mpegts", version = "0.2.0", optional = true }
+fffmpeg-net = { path = "../fffmpeg-net", version = "0.2.0", optional = true, default-features = false }
+fffmpeg-vfilters = { path = "../fffmpeg-vfilters", version = "0.2.0", optional = true }
+fffmpeg-vfx = { path = "../fffmpeg-vfx", version = "0.2.0", optional = true }
+fffmpeg-afilters = { path = "../fffmpeg-afilters", version = "0.2.0", optional = true }
+fffmpeg-aac = { path = "../fffmpeg-aac", version = "0.2.0", optional = true }
+fffmpeg-h264 = { path = "../fffmpeg-h264", version = "0.2.0", optional = true }
+fffmpeg-ac3 = { path = "../fffmpeg-ac3", version = "0.2.0", optional = true }
+fffmpeg-codecs-audio = { path = "../fffmpeg-codecs-audio", version = "0.2.0", optional = true }
+fffmpeg-codecs-video = { path = "../fffmpeg-codecs-video", version = "0.2.0", optional = true }
+fffmpeg-videotoolbox = { path = "../fffmpeg-videotoolbox", version = "0.2.0", optional = true }
+fffmpeg-svtav1 = { path = "../fffmpeg-svtav1", version = "0.2.0", optional = true }
+fffmpeg-x264 = { path = "../fffmpeg-x264", version = "0.2.0", optional = true }
 
 # Static musl builds (the "runs on any Linux" release archives): musl's own allocator is
 # slow, most of all under many threads; mimalloc brings those builds close to the glibc
