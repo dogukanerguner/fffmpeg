@@ -110,6 +110,9 @@ impl<R: Render> Filter for Source<R> {
     fn is_done(&self) -> bool {
         self.base.frames.map_or(false, |m| self.base.n >= m)
     }
+    fn is_finite_source(&self) -> bool {
+        self.base.frames.is_some()
+    }
 }
 
 fn boxed<R: Render + 'static>(base: SrcBase, r: R) -> Result<Box<dyn Filter>> {
