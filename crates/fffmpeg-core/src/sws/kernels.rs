@@ -50,15 +50,18 @@ pub struct HFilter8 {
 }
 
 /// A horizontal filter for eight outputs at a time, whose taps are taken in pairs: the
-/// `n`th pairs of all eight lie within 16 bytes (reductions up to about 2:1), so one
-/// lookup collects them, and the same lookup works for every pair.
+/// `n`th pairs of four outputs lie within 16 bytes (reductions up to more than 4:1), so
+/// one lookup collects them, and the same lookup works for every pair.
 #[derive(Clone, Debug)]
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 struct Pairs {
     /// Pairs per output.
     n: usize,
-    /// Per block: the first sample, and the bytes behind it (zero extended) of the pairs.
-    blocks: Vec<(u32, [u8; 32])>,
+    /// The pairs of all eight lie within 16 bytes (reductions up to about 2:1).
+    near: bool,
+    /// Per block: the first samples of its halves, and the bytes behind them (zero
+    /// extended) of the pairs.
+    blocks: Vec<([u32; 2], [u8; 32])>,
     /// Weights: per block, per pair, two taps of each of the eight outputs.
     coef: Vec<[i16; 16]>,
 }
@@ -69,15 +72,21 @@ impl Pairs {
         let used = (0..a.taps).rev().find(|t| a.coef.chunks_exact(a.taps).any(|row| row[*t] != 0))? + 1;
         let n = used.div_ceil(2);
         let whole = a.pos.len() / 8;
-        let mut p = Pairs { n, blocks: Vec::with_capacity(whole), coef: Vec::with_capacity(whole * n) };
+        let span = |c: &[u32]| c.iter().max().unwrap_or(&0) - c.iter().min().unwrap_or(&0);
+        let near = a.pos.chunks_exact(8).all(|c| span(c) <= 14);
+        let mut p = Pairs { n, near, blocks: Vec::with_capacity(whole), coef: Vec::with_capacity(whole * n) };
         for (b, pos) in a.pos.chunks_exact(8).enumerate() {
-            let first = *pos.iter().min()?;
-            if pos.iter().any(|v| v - first > 14) {
+            let (lo, hi) = pos.split_at(4);
+            let mut first = [*lo.iter().min()?, *hi.iter().min()?];
+            if near {
+                first = [first[0].min(first[1]); 2];
+            } else if span(lo).max(span(hi)) > 14 {
                 return None;
             }
             let mut pick = [0x80u8; 32];
-            for (o, v) in pick.chunks_exact_mut(4).zip(pos) {
-                (o[0], o[2]) = ((v - first) as u8, (v - first) as u8 + 1);
+            for (j, (o, v)) in pick.chunks_exact_mut(4).zip(pos).enumerate() {
+                let at = (v - first[j / 4]) as u8;
+                (o[0], o[2]) = (at, at + 1);
             }
             p.blocks.push((first, pick));
             for q in 0..n {
@@ -92,7 +101,7 @@ impl Pairs {
 
     /// Samples a row must have.
     fn reach(&self) -> usize {
-        self.blocks.iter().map(|b| b.0 as usize).max().map_or(0, |b| b + 2 * (self.n - 1) + 16)
+        self.blocks.iter().map(|b| b.0[0].max(b.0[1]) as usize).max().map_or(0, |b| b + 2 * (self.n - 1) + 16)
     }
 }
 
@@ -1147,13 +1156,18 @@ mod x86 {
         if let Some(p) = &f.pairs {
             for ((base, pick), c) in p.blocks.iter().zip(p.coef.chunks_exact(p.n)) {
                 let pick = _mm256_loadu_si256(pick.as_ptr() as *const __m256i);
-                let mut s = sp.add(*base as usize);
+                let (lo, hi) = (sp.add(base[0] as usize), sp.add(base[1] as usize));
                 let mut acc = _mm256_setzero_si256();
-                for c in c {
-                    let v = _mm256_broadcastsi128_si256(_mm_loadu_si128(s as *const __m128i));
+                for (q, c) in c.iter().enumerate() {
+                    let v = _mm_loadu_si128(lo.add(2 * q) as *const __m128i);
+                    let v = if p.near {
+                        _mm256_broadcastsi128_si256(v)
+                    } else {
+                        let hi = _mm_loadu_si128(hi.add(2 * q) as *const __m128i);
+                        _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(v), hi)
+                    };
                     let v = _mm256_shuffle_epi8(v, pick);
                     acc = _mm256_add_epi32(acc, _mm256_madd_epi16(v, _mm256_loadu_si256(c.as_ptr() as *const __m256i)));
-                    s = s.add(2);
                 }
                 let v = _mm256_srai_epi32::<7>(acc);
                 let v = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
