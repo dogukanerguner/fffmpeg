@@ -211,6 +211,11 @@ impl RangeEncoder {
         self.put_symbol(t, c, v as i32, false);
     }
 
+    /// Can the stream end without a sentinel?
+    pub fn is_wide(&self) -> bool {
+        self.range >= 511
+    }
+
     /// End, normally with the sentinel symbol: whatever byte follows, a decoder reads everything
     /// right and has then consumed exactly one byte more than was written. Old versions do without.
     pub fn finish(mut self, sentinel: Option<&Transitions>) -> Vec<u8> {

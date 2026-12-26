@@ -563,6 +563,19 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
         CodecId::RawVideo => {
             info.field_order = Some("progressive");
         }
+        #[cfg(feature = "ffv1")]
+        CodecId::Ffv1 => {
+            info.field_order = Some("progressive");
+            if let Some(d) = fffmpeg_ffv1::describe(p, data) {
+                info.pix_fmt = Some(d.pix_fmt.into());
+                info.bits_per_raw_sample = Some(d.bits as i64);
+                info.codec_sar = d.sar;
+                if d.rgb {
+                    info.color_range = Some("pc");
+                    info.color_space = Some("gbr".into());
+                }
+            }
+        }
         _ => {}
     }
 }

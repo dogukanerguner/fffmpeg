@@ -16,7 +16,7 @@ use crate::line::{analyse, use_custom_table, Cell, PlaneAt, Rect, Rows, Sample, 
 use crate::range::{symbol_steps, Context, RangeEncoder, Step, Transitions, FRESH, MAX_STEPS};
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::{
-    CodecId, CodecParameters, Encoder, EncoderConfig, Error, Frame, Options, Packet, PixelFormat, Rational, Result,
+    CodecId, CodecParameters, ColorRange, Encoder, EncoderConfig, Error, Frame, Options, Packet, PixelFormat, Rational, Result,
     VideoFrame,
 };
 use rayon::prelude::*;
@@ -140,6 +140,10 @@ impl Ffv1Encoder {
         params.frame_rate = p.frame_rate;
         params.sar = p.sar;
         params.color = p.color;
+        if p.color.range == ColorRange::Unspecified {
+            // what ffmpeg settles on
+            params.color.range = if format.is_yuv() { ColorRange::Limited } else { ColorRange::Full };
+        }
         if c.version >= 3 {
             params.extradata = c.to_extradata();
         }
@@ -200,7 +204,7 @@ impl Ffv1Encoder {
                 chains.push(Chain { frames: run.clone(), cell: self.cells[i], first: i == 0, states, out: Vec::new() });
             }
         }
-        let batch = Batch { stream: &self.stream, set: self.set, frames: &frames, key: &key };
+        let batch = Batch { stream: &self.stream, sar: self.params.sar, set: self.set, frames: &frames, key: &key };
         let mut done: Vec<Chain> = if self.parallel && chains.len() > 1 {
             let run = || {
                 // groups of chains, for the lanes, but enough of them for all threads
@@ -313,6 +317,8 @@ struct Chain {
 /// What all chains share.
 struct Batch<'a> {
     stream: &'a Stream,
+    /// Pixel aspect ratio for frames without one.
+    sar: Rational,
     set: usize,
     frames: &'a [VideoFrame],
     key: &'a [bool],
@@ -348,13 +354,13 @@ impl Batch<'_> {
         }
         if c.version >= 3 {
             let mut state = FRESH;
-            let known = frame.sar.num > 0 && frame.sar.den > 0;
-            let small = |v: i64| if known { v.clamp(0, 1 << 16) as u32 } else { 0 };
+            let known = |r: &Rational| (1..=65535).contains(&r.num) && (1..=65535).contains(&r.den);
+            let sar = [frame.sar, self.sar].into_iter().find(known).unwrap_or(Rational::new(0, 0));
             let cell = &chain.cell;
             let position = [cell.x, cell.y, cell.w - 1, cell.h - 1];
             let sets = std::iter::repeat_n(self.set as u32, c.context_sets());
             // 3: progressive
-            for v in position.into_iter().chain(sets).chain([3, small(frame.sar.num), small(frame.sar.den)]) {
+            for v in position.into_iter().chain(sets).chain([3, sar.num as u32, sar.den as u32]) {
                 r.put_unsigned(&s.custom, &mut state, v);
             }
         }

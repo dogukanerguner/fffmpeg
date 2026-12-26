@@ -310,7 +310,9 @@ impl Config {
         let t = Transitions::new(&DEFAULT_ONE);
         let mut r = RangeEncoder::new(Vec::new());
         self.write(&mut r, &t);
-        let mut x = r.finish(Some(&t));
+        // Unless the interval is so narrow that the byte behind it matters.
+        let sentinel = (!r.is_wide()).then_some(&t);
+        let mut x = r.finish(sentinel);
         x.extend(crc(&x).to_be_bytes());
         x
     }

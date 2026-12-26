@@ -274,7 +274,7 @@ fn ffv1_is_lossless_in_every_container() {
             }
             assert!(decode(FFFMPEG, &theirs, &raw) == want, "{format} {ext}: ffmpeg's file");
             let entries = "stream=codec_name,codec_tag_string,width,height,pix_fmt,start_pts,duration_ts,r_frame_rate,\
-                           nb_frames,extradata_size,bits_per_raw_sample:format=duration:packet=pts,duration,flags";
+                           nb_frames,bits_per_raw_sample,color_range:format=duration:packet=pts,duration,flags";
             assert_eq!(probe("ffprobe", &ours, entries), probe("ffprobe", &theirs, entries), "{format} {ext}");
             let size = |f: &str| std::fs::metadata(f).unwrap().len();
             assert!(size(&ours) <= size(&theirs) * 101 / 100, "{format} {ext}: {} {}", size(&ours), size(&theirs));

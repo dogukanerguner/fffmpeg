@@ -18,7 +18,7 @@ mod range;
 #[cfg(test)]
 mod tests;
 
-pub use decoder::Ffv1Decoder;
+pub use decoder::{describe, Description, Ffv1Decoder};
 pub use encoder::Ffv1Encoder;
 
 pub fn register(reg: &mut Registry) {

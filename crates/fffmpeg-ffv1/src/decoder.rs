@@ -4,7 +4,8 @@ use crate::golomb::{fold, BitReader, VlcState, LOG2_RUN};
 use crate::line::{predict, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
 use crate::range::{Context, RangeDecoder, Transitions, DEFAULT_ONE, FRESH};
 use fffmpeg_core::{
-    flog, CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, Rational, Result, VideoFrame,
+    flog, CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Rational, Result,
+    VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
@@ -235,6 +236,68 @@ fn find_slices(c: &Config, data: &[u8]) -> Result<Vec<std::ops::Range<usize>>> {
     Ok(slices)
 }
 
+/// Position, quantisation table sets and pixel aspect ratio of a slice; `None` if they
+/// make no sense.
+fn slice_header(s: &Stream, r: &mut RangeDecoder) -> Option<(Cell, [usize; 3], Rational)> {
+    let c = &s.config;
+    let mut sets = [0; 3];
+    if c.version < 3 {
+        return Some((Cell { x: 0, y: 0, w: 1, h: 1 }, sets, Rational::new(0, 1)));
+    }
+    let mut state = FRESH;
+    let mut get = || r.get_unsigned(&s.custom, &mut state);
+    let cell = Cell { x: get(), y: get(), w: get().wrapping_add(1), h: get().wrapping_add(1) };
+    let inside = |at: u32, n: u32, all: u32| n > 0 && at < all && n <= all - at;
+    if !inside(cell.x, cell.w, c.h_slices) || !inside(cell.y, cell.h, c.v_slices) {
+        return None;
+    }
+    for set in &mut sets[..c.context_sets()] {
+        *set = get() as usize;
+        if *set >= c.sets.len() {
+            return None;
+        }
+    }
+    get(); // interlaced or not
+    Some((cell, sets, Rational::new(get() as i64, get() as i64)))
+}
+
+/// What a stream says about itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Description {
+    /// ffmpeg's name of the pixel format, which can be one that [`Ffv1Decoder`] delivers
+    /// in another arrangement (`gbrp16le` as `rgb48le`).
+    pub pix_fmt: &'static str,
+    pub bits: u32,
+    pub rgb: bool,
+    /// Pixel aspect ratio, if the first packet has one.
+    pub sar: Option<(i64, i64)>,
+}
+
+/// Look into the configuration record and the first packet (which may be missing).
+pub fn describe(params: &CodecParameters, first: &[u8]) -> Option<Description> {
+    let plain = Transitions::new(&DEFAULT_ONE);
+    let mut r = RangeDecoder::new(first);
+    let key = r.get(&plain, &mut 128);
+    let config = if params.extradata.is_empty() {
+        Config::read(&mut r, &plain).ok()?
+    } else {
+        Config::from_extradata(&params.extradata).ok()?
+    };
+    let format = config.pixel_format().ok()?;
+    let s = Stream::new(config, format, params.width, params.height);
+    let head = if key { slice_header(&s, &mut r) } else { None };
+    Some(Description {
+        pix_fmt: match format {
+            PixelFormat::Rgb48le => "gbrp16le",
+            PixelFormat::Rgba64le => "gbrap16le",
+            f => f.name(),
+        },
+        bits: s.config.bits,
+        rgb: s.config.rgb,
+        sar: head.map(|h| (h.2.num, h.2.den)).filter(|s| s.0 > 0 && s.1 > 0),
+    })
+}
+
 impl Chain {
     fn decode(&mut self, f: &Waiting, data: &[u8], index: usize) -> Option<Piece> {
         let head = self.head.take();
@@ -254,27 +317,7 @@ impl Chain {
                 Config::read(&mut r, &s.plain).ok()?;
             }
         }
-        let mut cell = Cell { x: 0, y: 0, w: 1, h: 1 };
-        let mut sets = [0; 3];
-        let mut sar = Rational::new(0, 1);
-        if c.version >= 3 {
-            let t = &s.custom;
-            let mut state = FRESH;
-            let mut get = || r.get_unsigned(t, &mut state);
-            cell = Cell { x: get(), y: get(), w: get().wrapping_add(1), h: get().wrapping_add(1) };
-            let inside = |at: u32, n: u32, all: u32| n > 0 && at < all && n <= all - at;
-            if !inside(cell.x, cell.w, c.h_slices) || !inside(cell.y, cell.h, c.v_slices) {
-                return None;
-            }
-            for set in &mut sets[..c.context_sets()] {
-                *set = get() as usize;
-                if *set >= c.sets.len() {
-                    return None;
-                }
-            }
-            get(); // interlaced or not
-            sar = Rational::new(get() as i64, get() as i64);
-        }
+        let (cell, sets, sar) = slice_header(s, &mut r)?;
         if f.key {
             self.states = sets[..c.context_sets()].iter().map(|&set| States::fresh(c, set)).collect();
         } else if head != Some((cell, sets)) {
