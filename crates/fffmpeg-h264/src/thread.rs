@@ -11,7 +11,7 @@
 //! The two fields of a frame are two pictures with a job each, decoding into the same
 //! storage; the second field may predict from the first one like from any other
 //! picture.
-use crate::ctx::{copy_planes, finish_frame_planes, Ctx, PicStart, PICT_FRAME};
+use crate::ctx::{finish_frame_planes, Ctx, PicStart, PICT_FRAME};
 use crate::dsp::Dsp;
 use crate::pic::{PicBuf, DONE};
 use crate::slice::SliceTask;
@@ -54,8 +54,11 @@ pub struct Job {
     poison: bool,
     /// Set under the pool lock when the job has ended.
     done: AtomicBool,
-    /// Before the job runs: empty planes with room for the output frame (the decoding
-    /// target when `pic` is `None`). Afterwards: the output frame, if one is wanted.
+    /// The picture has been decoded to its end: it can be shown.
+    frame_ready: AtomicBool,
+    /// For a picture without a buffer (`pic` is `None`). Before the job runs: empty
+    /// planes with room for the output frame, the decoding target. Afterwards: the
+    /// output frame, if one is wanted.
     planes: Mutex<Option<Vec<Plane>>>,
 }
 
@@ -83,6 +86,7 @@ impl Job {
             dsp,
             poison,
             done: AtomicBool::new(false),
+            frame_ready: AtomicBool::new(false),
             planes: Mutex::new(planes),
         }
     }
@@ -109,7 +113,12 @@ impl Job {
         self.done.load(Ordering::Acquire)
     }
 
-    /// The output planes of a finished job (once).
+    /// The job has ended and its picture can be shown (it was not cut short).
+    pub fn frame_ready(&self) -> bool {
+        self.frame_ready.load(Ordering::Acquire)
+    }
+
+    /// The output planes of a finished job (once), if it was given planes.
     pub fn take_planes(&self) -> Option<Vec<Plane>> {
         lock(&self.planes).take()
     }
@@ -218,19 +227,22 @@ fn decode_picture(ctx: &mut Ctx, shared: &Shared, job: &Job, pic: Option<&PicBuf
     }
     ctx.end_picture();
     if job.want_frame {
-        let mut planes = planes.unwrap_or_default();
-        match pic {
-            Some(pic) => {
+        match (pic, planes) {
+            // Copied from the buffer by the decoder thread when the frame is output.
+            (Some(pic), _) => {
                 if job.start.structure != PICT_FRAME {
                     // The other field was started before this one; its job always ends.
                     pic.wait_field(2 - job.start.structure as usize, DONE);
                 }
-                copy_planes(pic, job.crop, &mut planes)
             }
-            // SAFETY: `end_picture` has returned for the picture decoded into `planes`.
-            None => unsafe { finish_frame_planes(&mut planes, job.mb_h, job.crop) },
+            (None, Some(mut planes)) => {
+                // SAFETY: `end_picture` has returned for the picture decoded into `planes`.
+                unsafe { finish_frame_planes(&mut planes, job.mb_h, job.crop) };
+                *lock(&job.planes) = Some(planes);
+            }
+            (None, None) => return error,
         }
-        *lock(&job.planes) = Some(planes);
+        job.frame_ready.store(true, Ordering::Release);
     }
     error
 }
