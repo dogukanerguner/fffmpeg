@@ -79,6 +79,10 @@ pub struct Params {
     pub b8x8: bool,
     /// 0 off, 1 final encode, 2 everywhere.
     pub trellis: u8,
+    /// How much of the mode decision is made by rate-distortion cost (with `rd`):
+    /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
+    /// transform sizes; 3 also the motion vectors.
+    pub rd_level: u8,
     pub deblock: bool,
     pub deblock_alpha: i32,
     pub deblock_beta: i32,
@@ -474,12 +478,13 @@ impl Params {
             i8x8: true,
             b8x8: pi >= crate::knob("B8P", 1.0) as usize,
             // Measured: 2 % better in PSNR, 1 % worse in SSIM for a third more time, so opt-in only.
-            trellis: 0,
+            trellis: crate::knob("TR", 0.0) as u8,
             deblock: true,
             deblock_alpha: 0,
             deblock_beta: 0,
             fast_pskip: true,
             rd: pi >= 2,
+            rd_level: crate::knob("RDL", [0, 0, 1, 1, 1, 2, 3, 3, 3, 3][pi] as f64) as u8,
             threads: 0,
             lookahead: [5, 10, 10, 20, 30, 40, 50, 60, 60, 60][pi],
             mbtree: true,

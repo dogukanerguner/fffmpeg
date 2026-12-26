@@ -127,7 +127,7 @@ impl LowRes {
         }
         if aq {
             let (str_, refe, lo, hi) = (
-                crate::knob("AQS", 1.0) as f32,
+                crate::knob("AQS", 0.8) as f32,
                 crate::knob("AQR", 6.4) as f32,
                 crate::knob("AQLO", -12.0) as f32,
                 crate::knob("AQHI", 8.0) as f32,
@@ -451,37 +451,52 @@ pub fn estimate(
     }
 }
 
-/// Macroblock tree: add to `out[list]` what the picture described by `est` (with intra
-/// costs `intra` and its own incoming amounts `prop_in`) takes from its references.
-pub fn propagate(
-    est: &Est,
-    intra: &[u16],
-    prop_in: Option<&[f32]>,
-    mut out: [Option<&mut [f32]>; 2],
-    mb_w: usize,
-    mb_h: usize,
-) {
+/// One picture's part in the macroblock tree.
+pub struct Flow<'a> {
+    pub est: &'a Est,
+    pub intra: &'a [u16],
+    /// Adaptive quantisation offsets: finely quantised blocks carry more information.
+    pub aq: Option<&'a [f32]>,
+    /// What later pictures take from this one.
+    pub prop_in: Option<&'a [f32]>,
+    /// `est` predicts from the previous picture only, and stands in for the prediction
+    /// of a B picture whose references are this many times as far away.
+    pub scaled: Option<[i32; 2]>,
+}
+
+/// Information in a macroblock that is quantised `aq` steps coarser than the picture.
+#[inline(always)]
+pub fn aq_weight(aq: Option<&[f32]>, i: usize) -> f32 {
+    aq.map_or(1.0, |a| crate::fmath::exp2(-a[i] as f64 / 6.0) as f32)
+}
+
+/// Macroblock tree: add to `out[list]` what the picture takes from its references.
+pub fn propagate(f: &Flow, mut out: [Option<&mut [f32]>; 2], mb_w: usize, mb_h: usize) {
     for my in 0..mb_h {
         for mx in 0..mb_w {
             let i = my * mb_w + mx;
-            let mode = est.mode[i];
+            let mode = f.est.mode[i];
             if mode == 0 {
                 continue;
             }
-            let ic = intra[i].max(1) as f32;
-            let c = (est.mb_cost[i] as f32).min(ic);
-            let amount = (ic + prop_in.map_or(0.0, |p| p[i])) * (ic - c) / ic;
+            let ic = f.intra[i].max(1) as f32;
+            let c = (f.est.mb_cost[i] as f32).min(ic);
+            let amount = (ic * aq_weight(f.aq, i) + f.prop_in.map_or(0.0, |p| p[i])) * (ic - c) / ic;
             if amount <= 0.0 {
                 continue;
             }
+            let mode = if f.scaled.is_some() { 3 } else { mode };
             let amount = if mode == 3 { amount * 0.5 } else { amount };
             for l in 0..2 {
                 if mode & (1 << l) == 0 {
                     continue;
                 }
                 let Some(o) = out[l].as_deref_mut() else { continue };
-                let mv = est.mv[l][i];
-                let (x, y) = (mx as i32 * 16 + mv[0] as i32, my as i32 * 16 + mv[1] as i32);
+                let mv = match f.scaled {
+                    Some(d) => f.est.mv[0][i].map(|v| v as i32 * d[l]),
+                    None => f.est.mv[l][i].map(|v| v as i32),
+                };
+                let (x, y) = (mx as i32 * 16 + mv[0], my as i32 * 16 + mv[1]);
                 let (bx, by, fx, fy) = (x >> 4, y >> 4, (x & 15) as f32, (y & 15) as f32);
                 for (dx, dy, wgt) in [
                     (0, 0, (16.0 - fx) * (16.0 - fy)),

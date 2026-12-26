@@ -24,6 +24,26 @@ pub(crate) struct Motion {
     pub cost: u32,
 }
 
+/// The inter candidates of a macroblock.
+#[derive(Default)]
+pub(crate) struct Cands {
+    m: [Motion; 6],
+    class: [u8; 6],
+    n: usize,
+}
+
+impl Cands {
+    fn push(&mut self, m: Motion, class: u8) {
+        (self.m[self.n], self.class[self.n]) = (m, class);
+        self.n += 1;
+    }
+    /// The one with the lowest cost, the first of equals.
+    fn best(&self) -> (Motion, u8) {
+        let k = (0..self.n).min_by_key(|&k| self.m[k].cost).expect("a candidate");
+        (self.m[k], self.class[k])
+    }
+}
+
 impl Motion {
     /// Does partition `i` predict from `list`?
     #[inline(always)]
@@ -362,7 +382,7 @@ impl<'a> MbEnc<'a> {
                     lv[k] = c.0[ZIGZAG8[k] as usize];
                 }
                 score8[b] = decimate_score(lv, &DECIMATE8);
-                if score8[b] < 4 {
+                if (score8[b] as f64) < crate::knob("D8", 4.0) {
                     lv.fill(0);
                     score8[b] = 0;
                 } else {
@@ -405,7 +425,7 @@ impl<'a> MbEnc<'a> {
                     }
                 }
                 if any {
-                    if score < 4 {
+                    if (score as f64) < if dry { 4.0 } else { crate::knob("D8", 4.0) } {
                         if !dry {
                             md.luma[64 * b..64 * b + 64].fill(0);
                         }
@@ -419,7 +439,7 @@ impl<'a> MbEnc<'a> {
                 }
             }
         }
-        if cbp != 0 && total < 6 {
+        if cbp != 0 && (total as f64) < if dry { 6.0 } else { crate::knob("D8", 4.0) * 1.5 } {
             if !dry {
                 md.luma.fill(0);
             }
@@ -565,9 +585,10 @@ impl<'a> MbEnc<'a> {
     }
 
     /// Residual coding of an inter candidate whose prediction is in the
-    /// reconstruction planes. Sets `cbp` and `t8x8` in `md`.
-    pub(crate) fn enc_inter_residual(&mut self, md: &mut MbData) {
-        let t8 = self.choose_t8();
+    /// reconstruction planes, with the given transform (`None`: by SATD). Sets `cbp`
+    /// and `t8x8` in `md`.
+    pub(crate) fn enc_inter_residual(&mut self, md: &mut MbData, t8: Option<bool>) {
+        let t8 = t8.unwrap_or_else(|| self.choose_t8());
         let cl = self.enc_luma_inter(md, t8, false);
         let cc = self.enc_chroma(md, false);
         md.cbp = cl | (cc << 4);
@@ -669,6 +690,7 @@ impl<'a> MbEnc<'a> {
         // ---- 16x16
         let idx = g.b4(self.mbx * 4, self.mby * 4);
         let mut best = Motion { cost: u32::MAX, ..skip_motion };
+        let mut mv16s = [[0i16; 2]; 16];
         for r in 0..nref {
             let mvp = self.part_mvp(0, PART_16X16, 0, r as i8);
             let cands = [
@@ -682,6 +704,7 @@ impl<'a> MbEnc<'a> {
                 st.mv[0].get(idx - g.s4 - 1),
             ];
             let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands);
+            mv16s[r] = mv;
             let cost = c + lambda * (1 + ref_bits(r, nref));
             if cost < best.cost {
                 best.cost = cost;
@@ -690,22 +713,36 @@ impl<'a> MbEnc<'a> {
                 best.mvp[0] = [mvp; 4];
             }
         }
+        let mut all = Cands::default();
+        all.push(best, INTER);
         // ---- smaller partitions, with the reference of the 16x16 winner
         if p.p8x8 {
-            let r = best.refi[0][0];
-            let rb = ref_bits(r as usize, nref);
-            let mv16 = best.mv[0][0];
+            let r16 = best.refi[0][0];
+            // Blocks may prefer another picture than the whole macroblock does.
+            let each = nref > 1 && p.rd_level >= 2 && crate::knob("PR", 1.0) > 0.0;
             let mut m8 = Motion { part: PART_8X8, cost: lambda * (5 + 4), ..best };
             for i in 0..4 {
                 let (x4, y4, w4, h4) = part_geom(PART_8X8, i);
-                let mvp = self.part_mvp(0, PART_8X8, i, r);
-                let (mv, c) = self.search_part(0, PART_8X8, i, r as usize, mvp, &[mv16]);
-                m8.mv[0][i] = mv;
-                m8.mvp[0][i] = mvp;
-                m8.cost += c + lambda * rb;
-                self.set_motion(0, x4, y4, w4, h4, r, mv);
+                let mut bp = u32::MAX;
+                for r in 0..nref as i8 {
+                    if r != r16 && !each {
+                        continue;
+                    }
+                    let mvp = self.part_mvp(0, PART_8X8, i, r);
+                    let (mv, c) = self.search_part(0, PART_8X8, i, r as usize, mvp, &[mv16s[r as usize]]);
+                    let c = c + lambda * ref_bits(r as usize, nref);
+                    if c < bp {
+                        bp = c;
+                        m8.refi[0][i] = r;
+                        m8.mv[0][i] = mv;
+                        m8.mvp[0][i] = mvp;
+                    }
+                }
+                m8.cost += bp;
+                self.set_motion(0, x4, y4, w4, h4, m8.refi[0][i], m8.mv[0][i]);
             }
-            let mv8 = m8.mv[0];
+            all.push(m8, INTER);
+            let (mv8, r8) = (m8.mv[0], m8.refi[0]);
             if m8.cost < best.cost {
                 best = m8;
             }
@@ -715,18 +752,29 @@ impl<'a> MbEnc<'a> {
                     let mut m = Motion { part, cost: lambda * 3, ..best };
                     for i in 0..2 {
                         let (x4, y4, w4, h4) = part_geom(part, i);
-                        let mvp = self.part_mvp(0, part, i, r);
-                        let cands = if part == PART_16X8 {
-                            [mv8[2 * i], mv8[2 * i + 1], mv16]
-                        } else {
-                            [mv8[i], mv8[i + 2], mv16]
-                        };
-                        let (mv, c) = self.search_part(0, part, i, r as usize, mvp, &cands);
-                        m.mv[0][i] = mv;
-                        m.mvp[0][i] = mvp;
-                        m.cost += c + lambda * rb;
-                        self.set_motion(0, x4, y4, w4, h4, r, mv);
+                        let (a, b) = if part == PART_16X8 { (2 * i, 2 * i + 1) } else { (i, i + 2) };
+                        let mut bp = u32::MAX;
+                        let mut last = -1;
+                        for r in [r8[a], r8[b]] {
+                            if r == last {
+                                continue;
+                            }
+                            last = r;
+                            let mvp = self.part_mvp(0, part, i, r);
+                            let cands = [mv8[a], mv8[b], mv16s[r as usize]];
+                            let (mv, c) = self.search_part(0, part, i, r as usize, mvp, &cands);
+                            let c = c + lambda * ref_bits(r as usize, nref);
+                            if c < bp {
+                                bp = c;
+                                m.refi[0][i] = r;
+                                m.mv[0][i] = mv;
+                                m.mvp[0][i] = mvp;
+                            }
+                        }
+                        m.cost += bp;
+                        self.set_motion(0, x4, y4, w4, h4, m.refi[0][i], m.mv[0][i]);
                     }
+                    all.push(m, INTER);
                     if m.cost < best.cost {
                         best = m;
                     }
@@ -735,7 +783,7 @@ impl<'a> MbEnc<'a> {
         }
         if self.rd {
             self.cost_sum += best.cost as u64;
-            self.decide_rd(md, &best, INTER, pskip_ok.then_some(&skip_motion), pskip);
+            self.decide_rd(md, &mut all, pskip_ok.then_some(&skip_motion), pskip);
             return;
         }
         // ---- intra
@@ -749,7 +797,7 @@ impl<'a> MbEnc<'a> {
         }
         // ---- encode the inter winner
         self.cost_sum += best.cost as u64;
-        self.enc_inter(md, &best, INTER, pskip);
+        self.enc_inter(md, &best, INTER, None, pskip);
         if md.class == SKIP {
             self.n_skip += 1;
         }
@@ -768,10 +816,10 @@ impl<'a> MbEnc<'a> {
     /// Code the macroblock with motion `m` and its residual. `class` is `INTER` or
     /// `DIRECT`; a macroblock that ends up without residual and with the predicted
     /// motion (`pskip` in P pictures) becomes a skip.
-    fn enc_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv) {
+    fn enc_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, t8: Option<bool>, pskip: Mv) {
         self.set_motion_all(m);
         self.mc_motion(m);
-        self.enc_inter_residual(md);
+        self.enc_inter_residual(md, t8);
         md.class = class;
         if md.cbp == 0 {
             let skip = if self.f.slice_type == SLICE_B {
@@ -803,9 +851,11 @@ impl<'a> MbEnc<'a> {
         ((d as u64) << 8) + ((self.lambda2 as u64 * c.bits as u64) >> 4)
     }
 
-    /// Choose between skip, intra and the best inter candidate by rate-distortion
-    /// cost, and leave the macroblock coded as the winner.
-    fn decide_rd(&mut self, md: &mut MbData, best: &Motion, class: u8, skip: Option<&Motion>, pskip: Mv) {
+    /// Choose between skip, intra and the inter candidates by rate-distortion cost, and
+    /// leave the macroblock coded as the winner.
+    fn decide_rd(&mut self, md: &mut MbData, cands: &mut Cands, skip: Option<&Motion>, pskip: Mv) {
+        let level = self.f.p.rd_level;
+        let (best, class) = cands.best();
         let mut win = (u64::MAX, 2u8);
         if let Some(sm) = skip {
             self.enc_skip(md, sm);
@@ -820,18 +870,123 @@ impl<'a> MbEnc<'a> {
                 win = (j, 1);
             }
         }
-        self.enc_inter(md, best, class, pskip);
-        if self.rd_cost(md) > win.0 {
-            if win.1 == 0 {
+        if level < 2 {
+            self.enc_inter(md, &best, class, None, pskip);
+            if self.rd_cost(md) > win.0 {
+                if win.1 == 0 {
+                    self.enc_skip(md, skip.unwrap());
+                } else {
+                    let _ = self.encode_intra(md, i16, limit);
+                }
+            }
+        } else {
+            let mut bi = (u64::MAX, best, class, false);
+            let near = best.cost.saturating_add((best.cost as f64 * crate::knob("RDN", 0.12)) as u32);
+            for k in 0..cands.n {
+                let (m, class) = (cands.m[k], cands.class[k]);
+                if m.cost > near {
+                    continue;
+                }
+                let (j, t8) = self.rd_inter(md, &m, class, pskip);
+                if j < bi.0 {
+                    bi = (j, m, class, t8);
+                }
+            }
+            if level >= 3 && bi.2 == INTER && bi.0 < win.0.saturating_add(win.0 / 16) {
+                self.refine_rd(md, &mut bi, pskip);
+            }
+            // The winner is coded again, with the better quantisation if there is one.
+            let rdoq = std::mem::replace(&mut self.rdoq, self.f.p.trellis > 0);
+            if bi.0 <= win.0 {
+                self.enc_inter(md, &bi.1, bi.2, Some(bi.3), pskip);
+            } else if win.1 == 0 {
                 self.enc_skip(md, skip.unwrap());
             } else {
                 let _ = self.encode_intra(md, i16, limit);
             }
+            self.rdoq = rdoq;
         }
         if md.class == SKIP {
             self.n_skip += 1;
         } else if is_intra(md.class) {
             self.n_intra += 1;
+        }
+    }
+
+    /// Rate-distortion cost of an inter candidate with its better transform size.
+    fn rd_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv) -> (u64, bool) {
+        self.enc_inter(md, m, class, None, pskip);
+        let t8 = md.t8x8;
+        let j = self.rd_cost(md);
+        if !self.f.p.t8x8 || md.cbp & 15 == 0 {
+            return (j, t8);
+        }
+        self.enc_inter(md, m, class, Some(!t8), pskip);
+        let k = self.rd_cost(md);
+        if k < j {
+            (k, !t8)
+        } else {
+            (j, t8)
+        }
+    }
+
+    /// Move the vectors of the winner in quarter-sample steps while that lowers its
+    /// rate-distortion cost.
+    fn refine_rd(&mut self, md: &mut MbData, win: &mut (u64, Motion, u8, bool), pskip: Mv) {
+        let parts = match win.1.part {
+            PART_16X16 => 1,
+            PART_8X8 => 4,
+            _ => 2,
+        };
+        for i in 0..parts {
+            for l in 0..2 {
+                if win.1.pred[i] == PRED_DIRECT || !win.1.uses(l, i) {
+                    continue;
+                }
+                let mut from = [0i16; 2];
+                for _ in 0..2 {
+                    let c = win.1.mv[l][i];
+                    let mut moved = None;
+                    for d in [[0i16, -1i16], [-1, 0], [1, 0], [0, 1]] {
+                        if d == from {
+                            continue;
+                        }
+                        let mut m = win.1;
+                        let mv = [c[0] + d[0], c[1] + d[1]];
+                        let last = if m.part == PART_16X16 { 4 } else { i + 1 };
+                        m.mv[l][i..last].fill(mv);
+                        if !self.motion_in_range(&m) {
+                            continue;
+                        }
+                        self.update_mvp(&mut m, l);
+                        self.enc_inter(md, &m, win.2, Some(win.3), pskip);
+                        let j = self.rd_cost(md);
+                        if j < win.0 {
+                            win.0 = j;
+                            win.1 = m;
+                            moved = Some(d);
+                        }
+                    }
+                    match moved {
+                        Some(d) => from = [-d[0], -d[1]],
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Predict the vectors of all partitions again after one of them changed.
+    fn update_mvp(&mut self, m: &mut Motion, l: usize) {
+        if m.part == PART_16X16 {
+            return;
+        }
+        for i in 0..if m.part == PART_8X8 { 4 } else { 2 } {
+            let (x4, y4, w4, h4) = part_geom(m.part, i);
+            if m.pred[i] != PRED_DIRECT && m.uses(l, i) {
+                m.mvp[l][i] = self.part_mvp(l, m.part, i, m.refi[l][i]);
+            }
+            self.set_motion(l, x4, y4, w4, h4, m.refi[l][i], m.mv[l][i]);
         }
     }
 
@@ -1041,8 +1196,13 @@ impl<'a> MbEnc<'a> {
             }
             best.cost = d8.iter().sum::<u32>() + lambda;
         }
+        let mut all = Cands::default();
+        if direct_ok {
+            all.push(best, DIRECT);
+        }
         // ---- 16x16 from each list
         let idx = g.b4(self.mbx * 4, self.mby * 4);
+        let mut uni = None;
         let mut lbest = [(0i8, [0i16; 2], [0i16; 2], u32::MAX); 2];
         for l in 0..2 {
             let nref = f.refs[l].len();
@@ -1070,6 +1230,7 @@ impl<'a> MbEnc<'a> {
                 best.mv[l] = [lbest[l].1; 4];
                 best.mvp[l] = [lbest[l].2; 4];
                 best_class = INTER;
+                uni = Some(best);
             }
         }
         let refs = [lbest[0].0, lbest[1].0];
@@ -1084,6 +1245,10 @@ impl<'a> MbEnc<'a> {
             }
             let bits = |l: usize| mvd_bits(lbest[l].1, lbest[l].2) + rbits[l];
             bi.cost = self.bi_satd(0, 0, 16, 16, refs, [lbest[0].1, lbest[1].1]) + lambda * (6 + bits(0) + bits(1));
+            if let Some(u) = uni {
+                all.push(u, INTER);
+            }
+            all.push(bi, INTER);
             if bi.cost < best.cost {
                 best = bi;
                 best_class = INTER;
@@ -1103,6 +1268,9 @@ impl<'a> MbEnc<'a> {
                     break;
                 }
             }
+            if m8.cost != u32::MAX {
+                all.push(m8, INTER);
+            }
             if m8.cost < best.cost {
                 best = m8;
                 best_class = INTER;
@@ -1120,6 +1288,7 @@ impl<'a> MbEnc<'a> {
                         }
                     }
                     if m.cost < best.cost {
+                        all.push(m, INTER);
                         best = m;
                         best_class = INTER;
                     }
@@ -1128,7 +1297,7 @@ impl<'a> MbEnc<'a> {
         }
         if self.rd {
             self.cost_sum += best.cost.min(u32::MAX / 2) as u64;
-            self.decide_rd(md, &best, best_class, direct_ok.then_some(&direct), [0; 2]);
+            self.decide_rd(md, &mut all, direct_ok.then_some(&direct), [0; 2]);
             return;
         }
         // ---- intra
@@ -1141,7 +1310,7 @@ impl<'a> MbEnc<'a> {
             }
         }
         self.cost_sum += best.cost as u64;
-        self.enc_inter(md, &best, best_class, [0; 2]);
+        self.enc_inter(md, &best, best_class, None, [0; 2]);
         if md.class == SKIP {
             self.n_skip += 1;
         }
