@@ -1,4 +1,7 @@
 name: RD (temporary)
+concurrency:
+  group: rd
+  cancel-in-progress: true
 on:
   push:
     branches: [h264-encoder-rd]
@@ -16,7 +19,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg time nasm python3-pil
       - run: cargo build --release -p fffmpeg-h264enc --example h264enc && cargo build --release -p fffmpeg
       - run: bash .github/rd/clips.sh $PWD/pub
+      - run: cargo test --release -p fffmpeg-h264enc 2>&1 | tail -45
       - name: RD
+        if: false
         env:
           REFS: openh264,x264-ultrafast,x264-ultrafast-psnr,x264-ultrafast-ssim,x264-veryfast,x264-veryfast-psnr,x264-veryfast-ssim,x264-medium,x264-medium-psnr,x264-medium-ssim
         run: |
@@ -34,4 +39,14 @@ jobs:
               echo "fff $p crf25  $(t target/release/fffmpeg -nostdin -v error -y $raw -c:v libfffh264 -preset $p -crf 25 -threads $th -f h264 /dev/null)"
               echo "x264 $p crf25 $(t ffmpeg -nostdin -v error -y $raw -c:v libx264 -preset $p -crf 25 -threads $th -f h264 /dev/null)"
             done
+          done
+      - name: Profile
+        run: |
+          IFS=: read c w h r n <<< "${{ matrix.clip }}"
+          sudo apt-get install -y linux-tools-common linux-tools-$(uname -r) linux-tools-azure || true
+          sudo sysctl kernel.perf_event_paranoid=-1 || true
+          CARGO_PROFILE_RELEASE_STRIP=false cargo build --release -p fffmpeg-h264enc --example h264enc --target-dir target-prof
+          for p in ultrafast veryfast; do
+            perf record -e cpu-clock -F 2000 -o p.data target-prof/release/examples/h264enc pub/$c $w $h $r /dev/null frames=$n threads=1 preset=$p crf=25 >/dev/null 2>&1 || true
+            perf report -i p.data --stdio --percent-limit 0.8 2>/dev/null | grep -v "^#" | head -34 || true
           done
