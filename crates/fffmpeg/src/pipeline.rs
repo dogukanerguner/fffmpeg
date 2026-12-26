@@ -886,13 +886,26 @@ fn build_plan(
     // ---- complex filter graphs ----
     let mut graphs: Vec<GraphPlan> = Vec::new();
     let mut used: Vec<Vec<bool>> = inputs.iter().map(|i| vec![false; i.streams.len()]).collect();
-    for desc in cl.globals("filter_complex") {
+    // (an unlabeled input takes a stream nothing else uses, `-map` included)
+    let mut mapped = used.clone();
+    for m in cl.outputs.iter().flat_map(|fo| fo.all("map")) {
+        let spec = m.value.trim().trim_end_matches('?');
+        if spec.starts_with(['-', '[']) {
+            continue;
+        }
+        for (f, s) in resolve_stream_spec(inputs, spec).unwrap_or_default() {
+            mapped[f][s] = true;
+        }
+    }
+    for desc in &joined_graphs(cl.globals("filter_complex")) {
         let graph = Graph::parse(desc, reg).map_err(|e| {
-            let unnamed = crate::fail::detail(&e).is_some_and(|m| m.contains("No option name near"));
-            note.borrow_mut().tail = Some(if unnamed { String::from("Error : {what}") } else { format!(
-                "Failed to set value '{desc}' for option 'filter_complex': {{what}}\nError parsing global options: {{what}}"
-            )});
-            e
+            note.borrow_mut().tail = Some(String::from("Error : {what}"));
+            match (crate::fail::detail(&e), &e) {
+                (Some(m), Error::NotFound(_)) if m.contains("[fc#-1 ") => {
+                    Error::not_found(m.replace("[fc#-1 ", &format!("[fc#{} ", graphs.len())))
+                }
+                _ => e,
+            }
         })?;
         let fc = graphs.len();
         let unbound = |line: String| {
@@ -932,7 +945,7 @@ fn build_plan(
                     let mut pick = None;
                     'outer: for (f, inp) in inputs.iter().enumerate() {
                         for (s, st) in inp.streams.iter().enumerate() {
-                            if st.media_type() == gi.media && !used[f][s] && !inp.ignores(gi.media) {
+                            if st.media_type() == gi.media && !used[f][s] && !mapped[f][s] && !inp.ignores(gi.media) {
                                 pick = Some((f, s));
                                 break 'outer;
                             }
@@ -940,9 +953,10 @@ fn build_plan(
                     }
                     pick.ok_or_else(|| {
                         unbound(format!(
-                            "{} Cannot find a matching stream for unlabeled input pad {}",
+                            "{} Cannot find an unused {} input stream to feed the unlabeled input pad {}.",
                             ctx(&format!("fc#{fc}")),
-                            gi.media.name()
+                            gi.media.name(),
+                            gi.pad_name
                         ))
                     })?
                 }
@@ -1008,6 +1022,19 @@ fn build_plan(
         // (source, media, explicit)
         let mut picks: Vec<(Source, MediaType, bool)> = Vec::new();
         let maps = fo.all("map");
+        // unlabeled outputs of the complex graphs go to the first output file, whatever is
+        // mapped or switched off there
+        let mut covered: Vec<MediaType> = Vec::new();
+        if oi == 0 {
+            for (g, gp) in graphs.iter().enumerate() {
+                for (pad, o) in gp.graph.outputs.iter().enumerate() {
+                    if o.label.is_none() {
+                        picks.push((Source::Graph { graph: g, pad }, o.media, true));
+                        covered.push(o.media);
+                    }
+                }
+            }
+        }
         if !maps.is_empty() {
             for m in maps {
                 let v = m.value.trim();
@@ -1072,18 +1099,6 @@ fn build_plan(
                 }
             }
         } else {
-            // unlabeled complex outputs go to the first output file
-            let mut covered: Vec<MediaType> = Vec::new();
-            if oi == 0 {
-                for (g, gp) in graphs.iter().enumerate() {
-                    for (pad, o) in gp.graph.outputs.iter().enumerate() {
-                        if o.label.is_none() {
-                            picks.push((Source::Graph { graph: g, pad }, o.media, true));
-                            covered.push(o.media);
-                        }
-                    }
-                }
-            }
             for media in [MediaType::Video, MediaType::Audio, MediaType::Subtitle] {
                 if covered.contains(&media) {
                     continue;
@@ -1109,7 +1124,7 @@ fn build_plan(
                 let mut best: Option<((usize, usize), u64)> = None;
                 for (f, inp) in inputs.iter().enumerate() {
                     for (s, st) in inp.streams.iter().enumerate() {
-                        if st.media_type() != media || used[f][s] || inp.ignores(media) {
+                        if st.media_type() != media || inp.ignores(media) {
                             continue;
                         }
                         if covers && !st.disposition.attached_pic {
@@ -1142,7 +1157,7 @@ fn build_plan(
         };
         let mut streams: Vec<OutStreamPlan> = Vec::new();
         for (source, media, explicit) in picks {
-            if disabled(media) {
+            if disabled(media) && matches!(source, Source::Stream { .. }) {
                 continue;
             }
             let ident = StreamIdent {
@@ -1321,9 +1336,11 @@ fn build_plan(
             }
             if let Source::Graph { graph, pad } = plan.source {
                 if graphs[graph].outputs[pad].is_some() {
-                    return Err(Error::arg(
-                        "a filtergraph output can only be mapped once (use the split/asplit filter)",
-                    ));
+                    let label = graphs[graph].graph.outputs[pad].label.as_deref().unwrap_or("");
+                    return Err(Error::arg(format!(
+                        "{octx} Output with label '{label}' does not exist in any defined filter graph, or was \
+                         already used elsewhere."
+                    )));
                 }
                 graphs[graph].outputs[pad] = Some((oi, streams.len()));
             }
@@ -1371,10 +1388,19 @@ fn build_plan(
     }
 
     note.borrow_mut().out = None;
-    for gp in &graphs {
+    for (fc, gp) in graphs.iter().enumerate() {
         if let Some(p) = gp.outputs.iter().position(|o| o.is_none()) {
-            let label = gp.graph.outputs[p].label.clone().unwrap_or_else(|| format!("#{p}"));
-            return Err(Error::arg(format!("filtergraph output [{label}] is not connected to any output file")));
+            let o = &gp.graph.outputs[p];
+            let mut n = note.borrow_mut();
+            n.lines.push(format!(
+                "{} Filter '{}' has output {} ({}) unconnected",
+                ctx(&format!("fc#{fc}")),
+                o.from.0,
+                o.from.1,
+                o.label.as_deref().unwrap_or("unlabeled")
+            ));
+            n.tail = Some(String::from("Error binding filtergraph inputs/outputs: {what}"));
+            return Err(Error::arg(""));
         }
     }
 
@@ -1414,16 +1440,24 @@ fn build_plan(
                 desc = if desc == "null" { turn.to_string() } else { format!("{turn},{desc}") };
             }
             let graph = Graph::parse(&desc, reg)?;
+            let c = ctx(&format!("{}f#{}:{}", st.media.letter(), out.index, st.ident.index));
             if graph.inputs.len() != 1 || graph.outputs.len() != 1 {
                 return Err(Error::arg(format!(
-                    "simple filtergraph '{desc}' must have exactly one input and one output; use -filter_complex"
+                    "{c} Simple filtergraph '{desc}' was expected to have exactly 1 input and 1 output. However, it \
+                     had {} input(s) and {} output(s). Please adjust, or use a complex filtergraph (-filter_complex) \
+                     instead.",
+                    graph.inputs.len(),
+                    graph.outputs.len()
                 )));
             }
-            if graph.inputs[0].media != st.media || graph.outputs[0].media != st.media {
-                return Err(Error::arg(format!(
-                    "filtergraph '{desc}' does not match the {} stream it is applied to",
-                    st.media.name()
-                )));
+            for (end, what) in [(graph.outputs[0].media, "output"), (graph.inputs[0].media, "input")] {
+                if end != st.media {
+                    return Err(Error::arg(format!(
+                        "{c} Filtergraph has a {} {what}, cannot connect it to {} {what} stream",
+                        end.name(),
+                        st.media.name()
+                    )));
+                }
             }
             graphs.push(GraphPlan {
                 graph,
@@ -1467,6 +1501,35 @@ fn bad_stream_option(fo: &FileOpts, id: StreamIdent, copy: bool, c: &str) -> Opt
     }
     let fmt = fo.get_for("pix_fmt", id).filter(|f| PixelFormat::parse(big_endian(f)).is_none())?;
     Some(format!("{c} Unknown pixel format requested: {fmt}."))
+}
+
+/// The `-filter_complex` graphs. Those that feed each other (an output label of one is an
+/// input label of another) become one graph.
+fn joined_graphs(descs: Vec<&str>) -> Vec<String> {
+    let labels = |d: &str| {
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        for f in crate::graph::parse_graph(d).unwrap_or_default().into_iter().flatten() {
+            ins.extend(f.in_labels);
+            outs.extend(f.out_labels);
+        }
+        (ins, outs)
+    };
+    let mut list: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    for d in descs {
+        let (mut ins, mut outs) = labels(d);
+        let mut text = d.to_string();
+        while let Some(i) = list.iter().position(|(_, i, o)| {
+            let meets = |a: &[String], b: &[String]| a.iter().any(|l| b.contains(l));
+            meets(i, &outs) || meets(o, &ins)
+        }) {
+            let (t, i, o) = list.remove(i);
+            text = format!("{};{text}", t.trim_end().trim_end_matches(';'));
+            ins.extend(i);
+            outs.extend(o);
+        }
+        list.push((text, ins, outs));
+    }
+    list.into_iter().map(|(t, ..)| t).collect()
 }
 
 /// The first option whose stream specifier makes no sense: what ffmpeg says about it, and
@@ -1552,9 +1615,7 @@ fn autorotate_filters(inp: &InputFile, stream: usize) -> Option<&'static str> {
 fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Option<&str>) -> Result<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(f) = fo.get_for("filter", id) {
-        if !f.trim().is_empty() {
-            parts.push(f.to_string());
-        }
+        parts.push(f.to_string());
     }
     match id.media {
         MediaType::Video => {

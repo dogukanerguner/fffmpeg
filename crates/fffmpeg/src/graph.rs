@@ -18,6 +18,12 @@ pub struct ParsedFilter {
     pub out_labels: Vec<String>,
 }
 
+/// The description from the chain that holds position `at` on, for a message about it.
+fn chain_start(s: &[char], at: usize) -> String {
+    let start = s[..at].iter().rposition(|&c| c == ';').map_or(0, |p| p + 1);
+    s[start..].iter().collect()
+}
+
 /// Parse a filtergraph description into chains of filters.
 pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
     let s: Vec<char> = desc.chars().collect();
@@ -38,7 +44,13 @@ pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
             if *i < s.len() && s[*i] == '[' {
                 let start = *i + 1;
                 let Some(end) = s[start..].iter().position(|&c| c == ']') else {
-                    return Err(Error::arg(format!("unterminated '[' in filtergraph '{desc}'")));
+                    let (c, open) = (crate::fail::ctx("AVFilterGraph"), s[start - 1..].iter().collect::<String>());
+                    let chain = chain_start(&s, start - 1);
+                    return Err(Error::arg(format!(
+                        "{c} Mismatched '[' found in the following: \"{open}\".\n\
+                         {c} Error parsing a filter description around: \n\
+                         {c} Error parsing filterchain '{chain}' around: "
+                    )));
                 };
                 labels.push(s[start..start + end].iter().collect::<String>().trim().to_string());
                 *i = start + end + 1;
@@ -104,14 +116,24 @@ pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
                 i += 1;
                 chains.push(std::mem::take(&mut chain));
             }
-            c => return Err(Error::arg(format!("unexpected '{c}' in filtergraph '{desc}'"))),
+            _ => {
+                let c = crate::fail::ctx("AVFilterGraph");
+                let (chain, rest) = (chain_start(&s, i), s[i..].iter().collect::<String>());
+                return Err(Error::arg(format!(
+                    "{c} Trailing garbage after a filter: {rest}\n\
+                     {c} Error parsing filterchain '{chain}' around: {rest}"
+                )));
+            }
         }
     }
     if !chain.is_empty() {
         chains.push(chain);
     }
     if chains.is_empty() {
-        return Err(Error::arg("empty filtergraph"));
+        return Err(Error::arg(format!(
+            "{} No filters specified in the graph description",
+            crate::fail::ctx("AVFilterGraph")
+        )));
     }
     Ok(chains)
 }
@@ -424,6 +446,8 @@ fn in_ctx<R>(ctx: &Arc<str>, f: impl FnOnce() -> R) -> R {
 /// An unconnected input pad of the graph.
 pub struct GraphInput {
     pub label: Option<String>,
+    /// How ffmpeg's messages name the pad.
+    pub pad_name: String,
     pub media: MediaType,
     target: Target,
     info: Option<LinkInfo>,
@@ -433,6 +457,8 @@ pub struct GraphInput {
 /// An unconnected output pad of the graph.
 pub struct GraphOutput {
     pub label: Option<String>,
+    /// The filter it belongs to, and which of its outputs it is.
+    pub from: (String, usize),
     pub media: MediaType,
     /// Format of the frames delivered on this output; valid after `configure`.
     pub info: Option<LinkInfo>,
@@ -760,6 +786,7 @@ impl Graph {
             g.nodes[node].in_connected[pad] = true;
             g.inputs.push(GraphInput {
                 label: Some(label),
+                pad_name: String::new(),
                 media: g.nodes[node].in_media[pad],
                 target: Target::Node(node, pad),
                 info: None,
@@ -770,6 +797,11 @@ impl Graph {
             g.nodes[node].in_connected[pad] = true;
             g.inputs.push(GraphInput {
                 label: None,
+                pad_name: match (g.nodes[node].in_media.len(), g.nodes[node].name.as_str()) {
+                    (1, name) => format!("{name}:default"),
+                    (_, "overlay") => ["main", "overlay"][pad.min(1)].to_string(),
+                    (_, name) => name.to_string(),
+                },
                 media: g.nodes[node].in_media[pad],
                 target: Target::Node(node, pad),
                 info: None,
@@ -781,6 +813,14 @@ impl Graph {
             g.nodes[node].out_links[pad] = Target::Output(oi);
             g.outputs.push(GraphOutput {
                 label: Some(label),
+                from: (
+                    // (a filter with one output is shown with the name of its pad)
+                    match g.nodes[node].out_media.len() {
+                        1 => format!("{}:default", g.nodes[node].name),
+                        _ => g.nodes[node].name.clone(),
+                    },
+                    pad,
+                ),
                 media: g.nodes[node].out_media[pad],
                 info: None,
                 accept: None,
@@ -794,6 +834,14 @@ impl Graph {
             g.nodes[node].out_links[pad] = Target::Output(oi);
             g.outputs.push(GraphOutput {
                 label: None,
+                from: (
+                    // (a filter with one output is shown with the name of its pad)
+                    match g.nodes[node].out_media.len() {
+                        1 => format!("{}:default", g.nodes[node].name),
+                        _ => g.nodes[node].name.clone(),
+                    },
+                    pad,
+                ),
                 media: g.nodes[node].out_media[pad],
                 info: None,
                 accept: None,

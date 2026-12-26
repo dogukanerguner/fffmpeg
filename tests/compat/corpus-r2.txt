@@ -1846,3 +1846,67 @@ ffmpeg -y -loglevel error -ss 0.5 -t 1 -i $IN/multi.mkv -c copy o.mkv; ffprobe -
 
 @r2-chapters-opus-read [meta] stdout
 ffmpeg -y -loglevel error -i $IN/audio.wav -c:a libopus -metadata:s:a CHAPTER000=00:00:00.000 -metadata:s:a CHAPTER000NAME=One -metadata:s:a CHAPTER001=00:00:02.250 -metadata:s:a CHAPTER001NAME=Two o.opus; ffprobe -v error -show_chapters -show_entries stream_tags=title -of compact o.opus
+
+# ============================================= which streams a complex graph takes and gives
+@r2-graph-unlabeled-with-map [fcomplex] stdout
+ffmpeg -y -loglevel error -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]split[a],scale=32:32' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 o.mkv
+
+@r2-graph-unlabeled-goes-first [fcomplex] stdout
+ffmpeg -y -loglevel error -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]split[a],scale=32:32' -map 1:a -c:v mjpeg -c:a pcm_s16le o.mkv -map '[a]' -c:v mjpeg -c:a pcm_s16le p.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 o.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 p.mkv
+
+@r2-graph-unlabeled-in-with-map [fcomplex] stdout
+ffmpeg -y -loglevel error -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex 'scale=32:32' -map 1:a -c:v mjpeg -c:a pcm_s16le o.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 o.mkv
+
+@r2-graph-unlabeled-vn [fcomplex] stdout
+ffmpeg -y -loglevel error -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]scale=32:32' -vn -c:v mjpeg -c:a pcm_s16le o.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 o.mkv
+
+@r2-graph-audio-used-twice [fcomplex] stdout
+ffmpeg -y -loglevel error -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[1:a]showwaves=s=64x32' -c:v mjpeg -c:a pcm_s16le o.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 o.mkv
+
+@r2-graph-second-output-default [fcomplex] stdout
+ffmpeg -y -loglevel error -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]scale=32:32;[1:a]volume=2' -c:v mjpeg -c:a pcm_s16le o.mkv -c:v mjpeg -c:a pcm_s16le p.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 o.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 p.mkv
+
+@r2-graph-two-linked [fcomplex] stdout
+ffmpeg -y -loglevel error -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]null[a]' -filter_complex '[a]scale=32:32[b]' -map '[b]' -c:v mjpeg -c:a pcm_s16le o.mkv; ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 o.mkv
+
+@r2-graph-error-0 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]split[a][b]' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-1 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]overlay[a]' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-2 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]nosuch[a]' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-3 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]scale=nosuch=1[a]' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-4 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]null[a' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-5 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]null[a]x' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-6 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-7 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]scale=2:2[b]' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-8 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v][3:v]overlay[a]' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-graph-error-mapped-twice [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -filter_complex '[0:v]null[a]' -map '[a]' -c:v mjpeg -c:a pcm_s16le o.mkv -map '[a]' -c:v mjpeg -c:a pcm_s16le p.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-simple-graph-error-0 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -vf volume=2 -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-simple-graph-error-1 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -af scale=2:2 -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-simple-graph-error-2 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -vf '' -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-simple-graph-error-3 [rc] stdout
+ffmpeg -v error -y -f lavfi -i color=s=64x64:d=0.2 -f lavfi -i sine=d=0.2 -vf nosuch -c:v mjpeg -c:a pcm_s16le o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'

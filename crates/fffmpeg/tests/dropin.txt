@@ -1,0 +1,333 @@
+# Shell scripts and what FFmpeg 8.1 prints for them; see dropin.rs.
+# @name [encoders the build must have]
+
+@audio-gap-timestamps
+ffmpeg -v error -f lavfi -i "sine=d=1" -af "asetpts='PTS+0.2/TB*gt(N,20000)'" -c:a pcm_s16le a.mkv
+ffprobe -v error -show_entries packet=pts_time,size -of csv=p=0 a.mkv
+=>
+0.000000,2048
+0.023000,2048
+0.046000,2048
+0.070000,2048
+0.093000,2048
+0.116000,2048
+0.139000,2048
+0.163000,2048
+0.186000,2048
+0.209000,2048
+0.232000,2048
+0.255000,2048
+0.279000,2048
+0.302000,2048
+0.325000,2048
+0.348000,2048
+0.372000,2048
+0.395000,2048
+0.418000,2048
+0.441000,2048
+0.664000,2048
+0.688000,2048
+0.711000,2048
+0.734000,2048
+0.757000,2048
+0.780000,2048
+0.804000,2048
+0.827000,2048
+0.850000,2048
+0.873000,2048
+0.897000,2048
+0.920000,2048
+0.943000,2048
+0.966000,2048
+0.989000,2048
+1.013000,2048
+1.036000,2048
+1.059000,2048
+1.082000,2048
+1.106000,2048
+1.129000,2048
+1.152000,2048
+1.175000,2048
+1.198000,136
+
+@audio-gap-filled-by-async
+ffmpeg -v error -f lavfi -i "sine=d=1" -af "asetpts='PTS+0.2/TB*gt(N,20000)',aresample=async=1" -f s16le - | cksum
+=>
+432028795 105840
+
+@async-first-pts
+ffmpeg -v error -itsoffset 0.4 -f lavfi -i "sine=d=0.3" -af aresample=async=1:first_pts=0 -f s16le - | wc -c | tr -d ' '
+=>
+61740
+
+@frames-ends-the-other-streams
+ffmpeg -v error -f lavfi -i "color=s=64x64:r=25:d=3" -f lavfi -i "sine=d=3" -frames:v 10 -c:v mjpeg -c:a pcm_s16le a.mkv
+ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 a.mkv
+=>
+10
+17
+
+@fps-by-format libx264
+for f in mp4 mkv m4v 3gp; do ffmpeg -v error -f lavfi -i "color=s=64x64:r=25:d=1" -vf "setpts=PTS+0.3*gt(N\,10)/TB" -c:v libx264 a.$f; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 a.$f; done
+=>
+25
+25
+32
+32
+
+@stream-specifier-garbage
+ffmpeg -v error -f lavfi -i "sine=d=0.1" -c:q copy a.wav; echo $?
+ffmpeg -v error -f lavfi -i "sine=d=0.1" -b:video 1M a.wav; echo $?
+=>
+234
+234
+Trailing garbage at the end of a stream specifier: q
+Error parsing options for output file a.wav.
+Error opening output files: Invalid argument
+Trailing garbage at the end of a stream specifier: video
+Error opening output file a.wav.
+Error opening output files: Invalid argument
+
+@positional-filter-options
+ffmpeg -v error -f lavfi -i "color=s=64x48:d=0.04" -vf "scale=32:-2,pad=40:40:4:4:red" -f framecrc - | grep -v '^#' | cut -d, -f5
+=>
+     2400
+
+@no-subtitle-in-mp4-unasked
+printf '1\n00:00:00,000 --> 00:00:01,000\nhi\n\n' > s.srt
+ffmpeg -v error -f lavfi -i "sine=d=1" -i s.srt -c:a aac a.mp4; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 a.mp4
+ffmpeg -v error -f lavfi -i "sine=d=1" -i s.srt -c:a aac -c:s mov_text b.mp4; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 b.mp4
+=>
+audio
+audio
+subtitle
+
+@srt-seek-and-tags
+printf '1\n00:00:00,500 --> 00:00:01,000\n<b>a</b> <i>b</i>\n\n2\n00:00:02,000 --> 00:00:03,000\ntwo\nlines\n\n' > s.srt
+ffmpeg -v error -i s.srt -f webvtt -
+ffmpeg -v error -i s.srt -f ass - | grep Dialogue
+=>
+WEBVTT
+
+00:00.500 --> 00:01.000
+<b>a</b> <i>b</i>
+
+00:02.000 --> 00:03.000
+two
+lines
+Dialogue: 0,0:00:00.50,0:00:01.00,Default,,0,0,0,,{\b1}a{\b0} {\i1}b{\i0}
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,two\Nlines
+
+@mka-is-audio-only
+ffmpeg -v error -f lavfi -i "color=s=64x64:d=0.2" -f lavfi -i "sine=d=0.2" -c:v mjpeg -c:a flac a.mkv
+ffmpeg -v error -i a.mkv -c:a flac b.mka; ffprobe -v error -show_entries stream=codec_name -of csv=p=0 b.mka
+ffmpeg -v error -i a.mkv -an c.mka 2>/dev/null; echo $?
+=>
+flac
+234
+
+@chapters-with-seek
+printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1500\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1500\nEND=4000\ntitle=Two\n' > c.txt
+ffmpeg -v error -f lavfi -i "sine=d=4" -i c.txt -map_metadata 1 -c:a pcm_s16le a.mkv
+ffprobe -v error -show_chapters -of compact a.mkv
+ffmpeg -v error -ss 1 -t 2 -i a.mkv -c copy b.mkv; ffprobe -v error -show_chapters -of compact b.mkv
+ffmpeg -v error -i a.mkv -map_chapters -1 -c copy d.mkv; ffprobe -v error -show_chapters -of compact d.mkv; echo end
+=>
+chapter|id=1|time_base=1/1000000000|start=0|start_time=0.000000|end=1500000000|end_time=1.500000|tag:title=One
+chapter|id=2|time_base=1/1000000000|start=1500000000|start_time=1.500000|end=4000000000|end_time=4.000000|tag:title=Two
+chapter|id=1|time_base=1/1000000000|start=0|start_time=0.000000|end=500000000|end_time=0.500000|tag:title=One
+chapter|id=2|time_base=1/1000000000|start=500000000|start_time=0.500000|end=3000000000|end_time=3.000000|tag:title=Two
+end
+
+@chapters-mp3 libmp3lame
+printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=1000\ntitle=Two\n' > c.txt
+ffmpeg -v error -f lavfi -i "sine=d=1" -i c.txt -map_metadata 1 -c:a libmp3lame a.mp3; ffprobe -v error -show_chapters -of compact a.mp3
+=>
+chapter|id=0|time_base=1/1000|start=0|start_time=0.000000|end=500|end_time=0.500000|tag:title=One
+chapter|id=1|time_base=1/1000|start=500|start_time=0.500000|end=1000|end_time=1.000000|tag:title=Two
+
+@cover-is-kept libmp3lame
+ffmpeg -v error -f lavfi -i "color=red:s=32x32:d=0.04" -frames:v 1 c.png
+ffmpeg -v error -f lavfi -i "sine=d=1" -i c.png -map 0 -map 1 -c:a libmp3lame -c:v copy -disposition:v attached_pic a.mp3
+for o in b.flac b.mp3; do ffmpeg -v error -i a.mp3 $o; ffprobe -v error -show_entries stream=codec_name,width,r_frame_rate:stream_disposition=attached_pic -of csv=p=0 $o; done
+=>
+flac,0/0,0
+png,32,90000/1,1
+mp3,0/0,0
+png,32,90000/1,1
+
+@abort-on-empty-output
+ffmpeg -v error -f lavfi -i "sine=d=1" -ss 5 -abort_on empty_output a.wav 2>/dev/null; echo $?
+=>
+234
+
+@max-error-rate
+ffmpeg -v error -f lavfi -i "color=s=64x64:d=1" -c:v mjpeg a.avi
+head -c 1200 /dev/zero | tr '\0' 'x' > junk; cat a.avi > b.avi; ffmpeg -v quiet -max_error_rate 0 -i b.avi -f null -; echo $?
+=>
+0
+
+@itsoffset-and-copyts
+ffmpeg -v error -f lavfi -i "sine=d=0.2" -c:a pcm_s16le a.mkv
+ffmpeg -v error -itsoffset 1.5 -i a.mkv -c copy b.mkv; ffprobe -v error -show_entries format=start_time -of csv=p=0 b.mkv
+ffmpeg -v error -ss 0.1 -copyts -i a.mkv -c copy c.mkv; ffprobe -v error -show_entries format=start_time -of csv=p=0 c.mkv
+=>
+1.500000
+0.093000
+
+@stream-loop-timestamps
+ffmpeg -v error -f lavfi -i "color=s=64x64:r=25:d=0.12" -c:v mjpeg a.mkv
+ffmpeg -v error -stream_loop 2 -i a.mkv -c copy -f framecrc - | grep -v '^#' | cut -d, -f2-4
+=>
+          0,          0,       40
+         40,         40,       40
+         80,         80,       40
+        120,        120,       40
+        160,        160,       40
+        200,        200,       40
+        240,        240,       40
+        280,        280,       40
+        320,        320,       40
+
+@output-seek-in-coarse-clock
+ffmpeg -v error -f lavfi -i "color=s=64x64:r=25:d=2" -c:v mjpeg a.avi
+ffmpeg -v error -i a.avi -ss 0.5 -t 0.2 -c:v rawvideo -f framecrc - | grep -v '^#' | cut -d, -f2-4
+=>
+          1,          1,        1
+          2,          2,        1
+          3,          3,        1
+          4,          4,        1
+
+@aselect
+ffmpeg -v error -f lavfi -i "sine=d=1" -af "aselect='between(t,0.2,0.5)',asetpts=N/SR/TB" -f framecrc - | grep -v '^#' | cut -d, -f2-5
+=>
+          0,          0,     1024,     2048
+       1024,       1024,     1024,     2048
+       2048,       2048,     1024,     2048
+       3072,       3072,     1024,     2048
+       4096,       4096,     1024,     2048
+       5120,       5120,     1024,     2048
+       6144,       6144,     1024,     2048
+       7168,       7168,     1024,     2048
+       8192,       8192,     1024,     2048
+       9216,       9216,     1024,     2048
+      10240,      10240,     1024,     2048
+      11264,      11264,     1024,     2048
+      12288,      12288,     1024,     2048
+
+@png-big-endian
+for p in gray16le rgb48le rgba64le; do ffmpeg -v error -y -f lavfi -i "color=s=16x16:d=0.04" -pix_fmt $p -frames:v 1 a.png; ffprobe -v error -show_entries stream=pix_fmt -of csv=p=0 a.png; done
+=>
+gray16be
+rgb48be
+rgba64be
+
+@tile-with-margins
+ffmpeg -v error -f lavfi -i "color=blue:s=16x16:r=25:d=0.12" -vf tile=2x2:margin=3:padding=2:color=red -pix_fmt yuv420p -f framecrc - | grep -v '^#'
+=>
+0,          0,          0,        1,     2400, 0x713d950d
+
+@refused-by-the-container
+ffmpeg -v error -f lavfi -i "color=s=64x64:d=0.04" -f lavfi -i "sine=d=0.1" -c:v mjpeg -c:a pcm_s16le a.mkv
+for o in o.flv o.wav o.srt o.webm; do ffmpeg -v error -y -i a.mkv -map 0:v -c copy $o 2>&1 | sed 's/ @ 0x[0-9a-f]*//'; ffmpeg -v quiet -y -i a.mkv -map 0:v -c copy $o; echo $?; done
+=>
+[flv] Video codec mjpeg not compatible with flv
+[out#0/flv] Could not write header (incorrect codec parameters ?): Function not implemented
+178
+[wav] wav muxer does not support any stream of type video
+[out#0/wav] Could not write header (incorrect codec parameters ?): Invalid argument
+234
+[srt] srt muxer does not support any stream of type video
+[out#0/srt] Could not write header (incorrect codec parameters ?): Invalid argument
+234
+[webm] Only VP8 or VP9 or AV1 video and Vorbis or Opus audio and WebVTT subtitles are supported for WebM.
+[out#0/webm] Could not write header (incorrect codec parameters ?): Invalid argument
+234
+
+@report-file
+FFREPORT=file=r.log:level=32 ffmpeg -v quiet -f lavfi -i "sine=d=0.1" -f null -; grep -c 'Input #0, lavfi' r.log
+=>
+1
+
+@vstats
+ffmpeg -v error -f lavfi -i "color=s=64x64:r=25:d=0.12" -c:v mjpeg -vstats_file v.log a.avi; cut -c1-22 v.log
+=>
+out=  0 st=  0 frame= 
+out=  0 st=  0 frame= 
+out=  0 st=  0 frame=
+
+@flac-block-size
+ffmpeg -v error -f lavfi -i "sine=d=0.5" a.flac; ffprobe -v error -show_entries packet=duration -of csv=p=0 a.flac
+ffmpeg -v error -f lavfi -i "sine=d=0.5:r=96000" -compression_level 2 b.flac; ffprobe -v error -show_entries packet=duration -of csv=p=0 b.flac | head -2
+=>
+4608
+4608
+4608
+4608
+3618
+2304
+2304
+
+@truncated-wav
+ffmpeg -v error -f lavfi -i "sine=d=0.5" a.wav; head -c 20001 a.wav > t.wav
+ffprobe -v error -show_entries packet=pts,duration -of csv=p=0 t.wav; ffmpeg -v quiet -i t.wav -f s16le - | wc -c | tr -d ' '
+=>
+0,4096
+4096,4096
+8192,1769
+19922
+
+@numbered-images
+ffmpeg -v error -f lavfi -i "color=s=16x16:r=5:d=1" -start_number 7 i%03d.png; ls; ffmpeg -v error -framerate 5 -start_number 9 -i i%03d.png -f framecrc - | grep -vc '^#'
+=>
+i007.png
+i008.png
+i009.png
+i010.png
+i011.png
+3
+
+@segment-list
+ffmpeg -v error -f lavfi -i "color=s=16x16:r=25:d=3" -c:v mjpeg -f segment -segment_time 1 -segment_list l.csv s%d.mkv; cat l.csv
+=>
+s0.mkv,0.000000,1.000000
+s1.mkv,1.000000,2.000000
+s2.mkv,2.000000,3.000000
+
+@probe-missing-and-broken
+ffprobe -v error nosuch.mp4; echo $?
+head -c 500 /dev/zero > z.mp4; ffprobe -v quiet z.mp4; echo $?
+=>
+1
+1
+nosuch.mp4: No such file or directory
+
+@to-and-t
+for o in "-t 0.5" "-to 0.5" "-ss 0.2 -t 0.5" "-ss 0.2 -to 0.5"; do ffmpeg -v error -f lavfi -i "sine=d=1" $o -f s16le - | wc -c | tr -d ' '; done
+=>
+44100
+44100
+44100
+26460
+
+@metadata-per-stream
+ffmpeg -v error -f lavfi -i "sine=d=0.1" -f lavfi -i "sine=d=0.1" -map 0 -map 1 -c:a pcm_s16le -metadata title=T -metadata:s:a:1 language=tur -disposition:a:1 default+forced a.mkv
+ffprobe -v error -show_entries format_tags=title:stream_tags=language:stream_disposition=default,forced -of csv a.mkv
+=>
+stream,0,0
+stream,1,1,tur
+format,T
+
+@two-outputs-from-one-graph
+ffmpeg -v error -f lavfi -i "color=s=64x64:r=25:d=0.2" -filter_complex "[0:v]split=2[a][b];[b]scale=32:32[c]" -map "[a]" -c:v mjpeg a.avi -map "[c]" -c:v mjpeg b.avi
+for f in a b; do ffprobe -v error -count_packets -show_entries stream=width,nb_read_packets -of csv=p=0 $f.avi; done
+=>
+64,5
+32,5
+
+@unconnected-label
+ffmpeg -v error -f lavfi -i "color=d=0.1" -filter_complex "[0:v]split[a][b]" -map "[a]" -f null - 2>&1 | sed 's/ @ 0x[0-9a-f]*//'; ffmpeg -v quiet -f lavfi -i "color=d=0.1" -filter_complex "[0:v]split[a][b]" -map "[a]" -f null -; echo $?
+=>
+[fc#0] Filter 'split' has output 1 (b) unconnected
+Error binding filtergraph inputs/outputs: Invalid argument
+234
