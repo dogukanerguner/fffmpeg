@@ -416,7 +416,17 @@ fn mux(
 }
 
 fn packet(stream: usize, pts: i64, duration: i64, tb: Rational, key: bool, data: Vec<u8>) -> Packet {
-    Packet { stream_index: stream, data, pts: Some(pts), dts: Some(pts), duration, time_base: tb, key, pos: None }
+    Packet {
+        stream_index: stream,
+        data,
+        pts: Some(pts),
+        dts: Some(pts),
+        duration,
+        time_base: tb,
+        key,
+        pos: None,
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -782,6 +792,7 @@ fn timestamps_without_pts_and_negative_start() {
         time_base: tb,
         key: false,
         pos: None,
+        ..Default::default()
     });
     packets.push(Packet {
         stream_index: 0,
@@ -792,6 +803,7 @@ fn timestamps_without_pts_and_negative_start() {
         time_base: tb,
         key: false,
         pos: None,
+        ..Default::default()
     });
     let file = mux(&[v], &Metadata::new(), &[], &packets, false, &Options::new());
     let got = read_all(&mut open_mem(file));

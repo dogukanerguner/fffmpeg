@@ -1,0 +1,223 @@
+# Container fidelity: every container x {copy from another container, encode} x common options.
+# Same format as corpus.txt.
+
+# ======================================================================== wav
+@cont-wav-s24 [containers] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a pcm_s24le out.wav
+
+@cont-wav-s32-96k [containers] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a pcm_s32le -ar 96000 out.wav
+
+@cont-wav-f32 [containers] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a pcm_f32le out.wav
+
+@cont-wav-u8-mono [containers] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a pcm_u8 -ac 1 out.wav
+
+@cont-wav-alaw [containers] exact:out.wav
+ffmpeg -y -i $IN/mono16k.wav -c:a pcm_alaw -ar 8000 out.wav
+
+@cont-wav-51-copy [containers] exact:out.wav
+ffmpeg -y -i $IN/a51.wav -c copy out.wav
+
+# the header (fmt chunk form, fact, LIST order) byte for byte
+@cont-wav-header-bytes [containers] stdout
+for c in pcm_u8 pcm_s16le pcm_s24le pcm_s32le pcm_f32le pcm_f64le pcm_alaw pcm_mulaw; do for ar in 44100 96000; do for ac in 1 2 6; do
+ffmpeg -y -loglevel error -i $IN/a48.wav -t 0.05 -c:a $c -ar $ar -ac $ac -bitexact o.wav; head -c 80 o.wav | xxd -p | tr -d '\n' | cut -c1-136; echo; done; done; done
+
+@cont-wav-info-tags [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -t 0.1 -metadata title=T -metadata artist=A -metadata album=AL -metadata date=2020 -metadata genre=G -metadata comment=C -metadata copyright=CP -metadata track=3 -metadata language=eng -bitexact o.wav
+xxd -p o.wav | tr -d '\n' | cut -c1-400
+
+@cont-wav-pipe-header [containers] stdout
+ffmpeg -loglevel error -i $IN/audio.wav -t 0.1 -bitexact -f wav - | head -c 44 | xxd -p
+
+@cont-wav-rf64-always [containers] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -rf64 always out.wav
+
+@cont-w64 [containers] exact:out.w64
+ffmpeg -y -i $IN/audio.wav out.w64
+
+@cont-aiff [containers] exact:out.aiff
+ffmpeg -y -i $IN/audio.wav out.aiff
+
+@cont-au [containers] exact:out.au
+ffmpeg -y -i $IN/audio.wav out.au
+
+@cont-caf [containers] exact:out.caf
+ffmpeg -y -i $IN/audio.wav out.caf
+
+# ======================================================================== mp3
+@cont-mp3-copy [containers] exact:out.mp3
+ffmpeg -y -i $IN/audio.mp3 -c copy out.mp3
+
+@cont-mp3-probe-gapless [containers] stdout
+ffprobe -v error -show_entries stream=start_time,duration,time_base -of default=nw=1 $IN/audio.mp3
+
+@cont-mp3-decode-length [containers] stdout
+ffmpeg -loglevel error -i $IN/audio.mp3 -f s16le - | wc -c | tr -d ' '
+
+@cont-mp3-enc-roundtrip-length [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a libmp3lame -b:a 128k o.mp3
+ffmpeg -loglevel error -i o.mp3 -f s16le - | wc -c | tr -d ' '
+
+@cont-mp3-no-xing [containers] lossy:out.mp3
+ffmpeg -y -i $IN/audio.wav -write_xing 0 out.mp3
+
+@cont-mp3-id3v1 [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -write_id3v1 1 -id3v2_version 0 o.mp3
+tail -c 128 o.mp3 | head -c 3; echo; head -c 3 o.mp3 | xxd -p
+
+@cont-mp3-cover [containers] probe:out.mp3
+ffmpeg -y -i $IN/audio.mp3 -i $IN/img.png -map 0:a -map 1:v -c copy -id3v2_version 3 -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" out.mp3
+
+@cont-mp3-cover-extract [containers] bytes:cover.jpg
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -i $IN/img.jpg -map 0:0 -map 1:0 -c copy o.mp3
+ffmpeg -y -loglevel error -i o.mp3 -an -c:v copy cover.jpg
+
+@cont-mp3-to-mkv-copy [containers] exact:out.mka
+ffmpeg -y -i $IN/audio.mp3 -c copy out.mka
+
+@cont-mp3-to-mp4-copy [containers] exact:out.mp4
+ffmpeg -y -i $IN/audio.mp3 -c copy out.mp4
+
+# ======================================================================== flac / ogg / opus / adts
+@cont-flac-copy [containers] exact:out.flac
+ffmpeg -y -i $IN/audio.flac -c copy out.flac
+
+@cont-flac-cover [containers] probe:out.flac
+ffmpeg -y -i $IN/audio.flac -i $IN/img.jpg -map 0:0 -map 1:0 -c copy -disposition:v attached_pic -metadata:s:v title="Album cover" -metadata:s:v comment="Cover (front)" out.flac
+
+@cont-flac-to-mkv [containers] exact:out.mka
+ffmpeg -y -i $IN/audio.flac -c copy out.mka
+
+@cont-flac-in-ogg [containers] exact:out.oga
+ffmpeg -y -i $IN/audio.flac -c copy out.oga
+
+@cont-opus-copy [containers] exact:out.opus
+ffmpeg -y -i $IN/audio.opus -c copy out.opus
+
+@cont-opus-to-mkv [containers] exact:out.mka
+ffmpeg -y -i $IN/audio.opus -c copy out.mka
+
+@cont-opus-to-webm [containers] exact:out.webm
+ffmpeg -y -i $IN/audio.opus -c copy out.webm
+
+@cont-opus-probe [containers] stdout
+ffprobe -v error -show_entries stream=start_time,duration,time_base:format=duration -of default=nw=1 $IN/audio.opus
+
+@cont-adts-to-m4a [containers] exact:out.m4a
+ffmpeg -y -i $IN/audio.aac -c copy out.m4a
+
+@cont-m4a-to-adts [containers] exact:out.aac
+ffmpeg -y -i $IN/audio.m4a -c copy out.aac
+
+@cont-m4a-to-mka [containers] exact:out.mka
+ffmpeg -y -i $IN/audio.m4a -c copy out.mka
+
+# ======================================================================== matroska
+@cont-mkv-from-ts [containers] exact:out.mkv
+ffmpeg -y -i $IN/src.ts -c copy out.mkv
+
+@cont-mkv-from-mov [containers] exact:out.mkv
+ffmpeg -y -i $IN/src.mov -c copy out.mkv
+
+@cont-mkv-from-flv [containers] exact:out.mkv
+ffmpeg -y -i $IN/src.flv -c copy out.mkv
+
+@cont-mkv-from-avi [containers] exact:out.mkv
+ffmpeg -y -i $IN/mjpeg.avi -c copy out.mkv
+
+@cont-mkv-to-mkv [containers] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -c copy out.mkv
+
+@cont-mkv-aac-encode-length [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a aac o.mka
+ffprobe -v error -show_entries stream=start_time:format=start_time -of csv=p=0 o.mka
+ffmpeg -loglevel error -i o.mka -f s16le - | wc -c | tr -d ' '
+
+@cont-mkv-mp3-encode [containers] lossy:out.mka
+ffmpeg -y -i $IN/audio.wav -c:a libmp3lame out.mka
+
+@cont-mkv-opus-encode [containers] lossy:out.mka
+ffmpeg -y -i $IN/a48.wav -c:a libopus out.mka
+
+@cont-mkv-pcm [containers] exact:out.mka
+ffmpeg -y -i $IN/audio.wav -c copy out.mka
+
+@cont-mkv-track-tags [containers] probe:out.mkv
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:a:0 language=tur -metadata:s:a:0 title="Ses" -metadata:s:v:0 title="Görüntü" -metadata title="Deneme" out.mkv
+
+@cont-mkv-chapters [containers] probe:out.mkv
+ffmpeg -y -i $IN/chap.mp4 -map 0:v -map 0:a -c copy out.mkv
+
+@cont-mkv-subs-srt [containers] text:out.srt
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/subs.srt -c copy -c:s srt o.mkv
+ffmpeg -y -loglevel error -i o.mkv -map 0:s out.srt
+
+@cont-webm-from-webm [containers] exact:out.webm
+ffmpeg -y -i $IN/src.webm -c copy out.webm
+
+# ======================================================================== mpeg-ts
+@cont-ts-from-mkv [containers] exact:out.ts
+ffmpeg -y -i $IN/src.mkv -c copy out.ts
+
+@cont-ts-from-ts [containers] exact:out.ts
+ffmpeg -y -i $IN/src.ts -c copy out.ts
+
+@cont-ts-audio-only [containers] exact:out.ts
+ffmpeg -y -i $IN/src.mp4 -vn -c copy out.ts
+
+@cont-ts-video-only [containers] exact:out.ts
+ffmpeg -y -i $IN/src.mp4 -an -c copy out.ts
+
+@cont-ts-mp3 [containers] exact:out.ts
+ffmpeg -y -i $IN/audio.mp3 -c copy out.ts
+
+@cont-ts-language [containers] probe:out.ts
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:a:0 language=tur out.ts
+
+@cont-ts-service [containers] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata service_name="Kanal" -metadata service_provider="Ben" o.ts
+ffprobe -v error -show_entries program_tags=service_name,service_provider -of default=nw=1 o.ts
+
+@cont-ts-probe-duration [containers] stdout
+ffprobe -v error -show_entries stream=start_time,duration:format=start_time,duration -of default=nw=1 $IN/src.ts
+
+@cont-ts-remux-no-service-tags [containers] probe:out.mkv
+ffmpeg -y -i $IN/src.ts -c copy out.mkv
+
+# ======================================================================== flv / avi
+@cont-flv-from-mp4 [containers] exact:out.flv
+ffmpeg -y -i $IN/src.mp4 -c copy out.flv
+
+@cont-flv-to-mp4 [containers] exact:out.mp4
+ffmpeg -y -i $IN/src.flv -c copy out.mp4
+
+@cont-flv-mp3 [containers] exact:out.flv
+ffmpeg -y -i $IN/audio.mp3 -c copy out.flv
+
+@cont-avi-from-mp4 [containers] exact:out.avi
+ffmpeg -y -i $IN/src.mp4 -c copy out.avi
+
+@cont-avi-mjpeg-copy [containers] exact:out.avi
+ffmpeg -y -i $IN/mjpeg.avi -c copy out.avi
+
+@cont-avi-to-mov [containers] exact:out.mov
+ffmpeg -y -i $IN/mjpeg.avi -c copy out.mov
+
+# ======================================================================== subtitles
+@cont-srt-to-vtt [containers] text:out.vtt
+ffmpeg -y -i $IN/subs.srt out.vtt
+
+@cont-vtt-to-srt [containers] text:out.srt
+ffmpeg -y -i $IN/subs.vtt out.srt
+
+@cont-ass-to-vtt [containers] text:out.vtt
+ffmpeg -y -i $IN/subs.ass out.vtt
+
+@cont-srt-copy [containers] text:out.srt
+ffmpeg -y -i $IN/subs.srt -c copy out.srt
+
+@cont-srt-ss [containers] text:out.srt
+ffmpeg -y -ss 2.5 -i $IN/subs.srt out.srt

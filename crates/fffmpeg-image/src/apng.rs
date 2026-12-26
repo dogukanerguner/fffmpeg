@@ -199,6 +199,7 @@ impl Demuxer for ApngDemuxer {
             time_base: TB,
             key: f.key,
             pos: None,
+            ..Default::default()
         })
     }
     fn seek(&mut self, ts_us: i64) -> Result<()> {

@@ -313,13 +313,38 @@ fn add_tag(meta: &mut Metadata, key: &str, value: String) {
     }
 }
 
-fn parse_frame(id: &str, d: &[u8], meta: &mut Metadata) {
+fn parse_frame(id: &str, d: &[u8], meta: &mut Metadata, pics: &mut Option<&mut Vec<Picture>>) {
     if d.is_empty() {
         return;
     }
     let enc = d[0];
     let mut body = &d[1..];
     match id {
+        "APIC" | "PIC" => {
+            let Some(pics) = pics.as_mut() else { return };
+            let mime = if id == "PIC" {
+                // v2.2: a three character image format
+                if body.len() < 3 {
+                    return;
+                }
+                let f = String::from_utf8_lossy(&body[..3]).to_ascii_lowercase();
+                body = &body[3..];
+                if f == "jpg" {
+                    "image/jpeg".to_string()
+                } else {
+                    format!("image/{f}")
+                }
+            } else {
+                take_string(&mut body, 0)
+            };
+            let Some((&pic_type, rest)) = body.split_first() else { return };
+            body = rest;
+            let description = take_string(&mut body, enc);
+            if body.is_empty() || pics.len() >= 64 {
+                return;
+            }
+            pics.push(Picture { mime, pic_type, description, data: body.to_vec() });
+        }
         "TXXX" | "TXX" => {
             let desc = take_string(&mut body, enc);
             let value = decode_text(body, enc);
@@ -369,9 +394,146 @@ fn parse_frame(id: &str, d: &[u8], meta: &mut Metadata) {
     }
 }
 
+/// An attached picture (ID3v2 `APIC`, FLAC `PICTURE`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Picture {
+    pub mime: String,
+    /// ID3v2 picture type (3 = front cover).
+    pub pic_type: u8,
+    pub description: String,
+    pub data: Vec<u8>,
+}
+
+/// Names of the ID3v2 picture types, as ffmpeg spells them in the `comment` tag.
+pub const PICTURE_TYPES: [&str; 21] = [
+    "Other",
+    "32x32 pixels 'file icon'",
+    "Other file icon",
+    "Cover (front)",
+    "Cover (back)",
+    "Leaflet page",
+    "Media (e.g. label side of CD)",
+    "Lead artist/lead performer/soloist",
+    "Artist/performer",
+    "Conductor",
+    "Band/Orchestra",
+    "Composer",
+    "Lyricist/text writer",
+    "Recording Location",
+    "During recording",
+    "During performance",
+    "Movie/video screen capture",
+    "A bright coloured fish",
+    "Illustration",
+    "Band/artist logotype",
+    "Publisher/Studio logotype",
+];
+
+impl Picture {
+    /// Codec and dimensions from the image data itself.
+    pub fn sniff(&self) -> Option<(fffmpeg_core::CodecId, usize, usize)> {
+        use fffmpeg_core::CodecId;
+        let d = &self.data[..];
+        if d.len() >= 24 && d.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let w = u32::from_be_bytes([d[16], d[17], d[18], d[19]]) as usize;
+            let h = u32::from_be_bytes([d[20], d[21], d[22], d[23]]) as usize;
+            return Some((CodecId::Png, w, h));
+        }
+        if d.len() >= 4 && d[0] == 0xff && d[1] == 0xd8 {
+            // Walk the markers to the frame header.
+            let mut i = 2;
+            while i + 9 < d.len() {
+                if d[i] != 0xff {
+                    i += 1;
+                    continue;
+                }
+                let m = d[i + 1];
+                if m == 0xff || m == 0 || (0xd0..=0xd8).contains(&m) || m == 1 {
+                    i += 2;
+                    continue;
+                }
+                let len = u16::from_be_bytes([d[i + 2], d[i + 3]]) as usize;
+                if (0xc0..=0xcf).contains(&m) && !matches!(m, 0xc4 | 0xc8 | 0xcc) {
+                    let h = u16::from_be_bytes([d[i + 5], d[i + 6]]) as usize;
+                    let w = u16::from_be_bytes([d[i + 7], d[i + 8]]) as usize;
+                    return Some((CodecId::Mjpeg, w, h));
+                }
+                if m == 0xda || len < 2 {
+                    break;
+                }
+                i += 2 + len;
+            }
+            return Some((CodecId::Mjpeg, 0, 0));
+        }
+        if d.starts_with(b"GIF8") && d.len() >= 10 {
+            let w = u16::from_le_bytes([d[6], d[7]]) as usize;
+            let h = u16::from_le_bytes([d[8], d[9]]) as usize;
+            return Some((CodecId::Gif, w, h));
+        }
+        if d.starts_with(b"BM") && d.len() >= 26 {
+            let w = u32::from_le_bytes([d[18], d[19], d[20], d[21]]) as usize;
+            let h = u32::from_le_bytes([d[22], d[23], d[24], d[25]]) as usize;
+            return Some((CodecId::Bmp, w, h));
+        }
+        None
+    }
+
+    /// The MIME type ffmpeg writes for a picture codec.
+    pub fn mime_for(codec: fffmpeg_core::CodecId) -> Option<&'static str> {
+        use fffmpeg_core::CodecId;
+        Some(match codec {
+            CodecId::Mjpeg => "image/jpeg",
+            CodecId::Png => "image/png",
+            CodecId::Gif => "image/gif",
+            CodecId::Bmp => "image/bmp",
+            _ => return None,
+        })
+    }
+
+    /// The picture type named by a `comment` tag (default: "Other" = 0).
+    pub fn type_from_comment(comment: Option<&str>) -> u8 {
+        comment.and_then(|c| PICTURE_TYPES.iter().position(|t| t.eq_ignore_ascii_case(c.trim()))).unwrap_or(0) as u8
+    }
+
+    /// The stream ffmpeg shows for an attached picture: one key packet, 90 kHz clock,
+    /// `title` = description, `comment` = the type name.
+    pub fn to_stream(&self, index: usize) -> Option<fffmpeg_core::Stream> {
+        let (codec, w, h) = self.sniff()?;
+        let mut params = fffmpeg_core::CodecParameters::new(codec);
+        params.media_type = fffmpeg_core::MediaType::Video;
+        params.width = w;
+        params.height = h;
+        let mut st = fffmpeg_core::Stream::new(index, params, fffmpeg_core::Rational::new(1, 90000));
+        st.disposition.attached_pic = true;
+        if !self.description.is_empty() {
+            st.metadata.set("title", &self.description);
+        }
+        if let Some(t) = PICTURE_TYPES.get(self.pic_type as usize) {
+            st.metadata.set("comment", *t);
+        }
+        Some(st)
+    }
+
+    /// The picture a muxer stores for an attached-picture stream's packet.
+    pub fn from_stream(st: &fffmpeg_core::Stream, data: &[u8]) -> Option<Picture> {
+        let mime = Picture::mime_for(st.params.codec_id)?;
+        Some(Picture {
+            mime: mime.to_string(),
+            pic_type: Picture::type_from_comment(st.metadata.get_ci("comment")),
+            description: st.metadata.get_ci("title").unwrap_or("").to_string(),
+            data: data.to_vec(),
+        })
+    }
+}
+
 /// Parse a complete ID3v2 tag (starting at the `ID3` marker) into `meta`.
 /// Existing keys are kept. Malformed tags are parsed as far as possible.
 pub fn parse_id3v2(tag: &[u8], meta: &mut Metadata) {
+    parse_id3v2_pictures(tag, meta, None)
+}
+
+/// [`parse_id3v2`] that also collects the attached pictures (`APIC` frames).
+pub fn parse_id3v2_pictures(tag: &[u8], meta: &mut Metadata, mut pics: Option<&mut Vec<Picture>>) {
     if tag.len() < 10 || &tag[..3] != b"ID3" {
         return;
     }
@@ -449,9 +611,9 @@ pub fn parse_id3v2(tag: &[u8], meta: &mut Metadata) {
         data = &data[skip..];
         if unsync {
             let clean = remove_unsync(data);
-            parse_frame(id, &clean, meta);
+            parse_frame(id, &clean, meta, &mut pics);
         } else {
-            parse_frame(id, data, meta);
+            parse_frame(id, data, meta, &mut pics);
         }
     }
 }
@@ -459,6 +621,11 @@ pub fn parse_id3v2(tag: &[u8], meta: &mut Metadata) {
 /// Read and parse every ID3v2 tag at the current position of `input`. Returns the
 /// number of bytes consumed (0 when there is no tag).
 pub fn read_id3v2(input: &mut Input, meta: &mut Metadata) -> Result<u64> {
+    read_id3v2_pictures(input, meta, None)
+}
+
+/// [`read_id3v2`] that also collects the attached pictures.
+pub fn read_id3v2_pictures(input: &mut Input, meta: &mut Metadata, mut pics: Option<&mut Vec<Picture>>) -> Result<u64> {
     let mut total = 0u64;
     loop {
         let head = input.peek(10)?;
@@ -476,7 +643,7 @@ pub fn read_id3v2(input: &mut Input, meta: &mut Metadata) -> Result<u64> {
             tag.extend_from_slice(&chunk);
         }
         total += tag.len() as u64;
-        parse_id3v2(&tag, meta);
+        parse_id3v2_pictures(&tag, meta, pics.as_deref_mut());
         if tag.len() < size {
             break;
         }
@@ -539,6 +706,11 @@ pub fn build_id3v1(meta: &Metadata) -> [u8; 128] {
 
 /// Build an ID3v2 tag (`version` 3 or 4) from metadata. Empty when there is nothing to write.
 pub fn build_id3v2(meta: &Metadata, version: u8) -> Vec<u8> {
+    build_id3v2_pictures(meta, version, &[])
+}
+
+/// [`build_id3v2`] with attached pictures (`APIC` frames after the text frames).
+pub fn build_id3v2_pictures(meta: &Metadata, version: u8, pics: &[Picture]) -> Vec<u8> {
     let v4 = version != 3;
     let mut frames = Vec::new();
     let encode = |s: &str, out: &mut Vec<u8>| {
@@ -628,14 +800,54 @@ pub fn build_id3v2(meta: &Metadata, version: u8) -> Vec<u8> {
         frames.extend_from_slice(&[0, 0]);
         frames.extend_from_slice(&data);
     }
-    if frames.is_empty() || frames.len() >= MAX_TAG {
+    for pic in pics {
+        let mut data = Vec::with_capacity(pic.data.len() + pic.description.len() + pic.mime.len() + 8);
+        let wide = !v4 && !pic.description.is_ascii();
+        data.push(if v4 {
+            3
+        } else if wide {
+            1
+        } else {
+            0
+        });
+        data.extend_from_slice(pic.mime.as_bytes());
+        data.push(0);
+        data.push(pic.pic_type);
+        if wide {
+            data.extend_from_slice(&[0xff, 0xfe]);
+            for u in pic.description.encode_utf16() {
+                data.extend_from_slice(&u.to_le_bytes());
+            }
+            data.extend_from_slice(&[0, 0]);
+        } else {
+            data.extend_from_slice(pic.description.as_bytes());
+            data.push(0);
+        }
+        data.extend_from_slice(&pic.data);
+        if data.len() >= 1 << 28 {
+            continue;
+        }
+        frames.extend_from_slice(b"APIC");
+        if v4 {
+            frames.extend_from_slice(&to_syncsafe(data.len()));
+        } else {
+            frames.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        }
+        frames.extend_from_slice(&[0, 0]);
+        frames.extend_from_slice(&data);
+    }
+    let limit = if pics.is_empty() { MAX_TAG } else { 1 << 28 };
+    if frames.is_empty() || frames.len() >= limit {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(frames.len() + 10);
+    // A little padding, as ffmpeg leaves it.
+    const PADDING: usize = 10;
+    let mut out = Vec::with_capacity(frames.len() + 10 + PADDING);
     out.extend_from_slice(b"ID3");
     out.extend_from_slice(&[if v4 { 4 } else { 3 }, 0, 0]);
-    out.extend_from_slice(&to_syncsafe(frames.len()));
+    out.extend_from_slice(&to_syncsafe(frames.len() + PADDING));
     out.extend_from_slice(&frames);
+    out.extend_from_slice(&[0; PADDING]);
     out
 }
 

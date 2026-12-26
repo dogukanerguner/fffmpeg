@@ -2126,7 +2126,12 @@ impl Muxer for AviMuxer {
             text.push(0);
             put_chunk(&mut info, tag, &text);
         }
-        put_chunk(&mut info, b"ISFT", b"FFFmpeg\0");
+        // ISFT: the muxing program, from the `encoder` tag (absent with -bitexact).
+        if let Some(sw) = metadata.get_ci("encoder").filter(|v| !v.is_empty() && v.len() < 256) {
+            let mut text = sw.as_bytes().to_vec();
+            text.push(0);
+            put_chunk(&mut info, b"ISFT", &text);
+        }
 
         self.riff_start = start;
         self.out.put_tag(b"RIFF")?;
