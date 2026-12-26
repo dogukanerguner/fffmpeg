@@ -548,7 +548,7 @@ impl Render for TestSrc {
         let s = w / 80;
         if s > 0 {
             let mut value = (n as i128 * den * 10i128.pow(self.decimals) / num).max(0);
-            let mut x = ((w - 80 * s) / 2 + 64 * s) as i64;
+            let mut x = ((w - 80 * s + 1) / 2 + 64 * s) as i64;
             let y = ((h as i64) - 13 * s as i64) / 2;
             let si = s as i64;
             let mut rect = |rx: i64, ry: i64, rw: i64, rh: i64, c: [u8; 3]| {
@@ -756,11 +756,14 @@ impl TestSrc2 {
         // Grey shape in the lower left quarter: bar, column, cross, square (one second each).
         if w >= 64 && h >= 64 {
             let (cx, cy) = (w / 4, h / 2 + h / 4);
-            let frac = tn.rem_euclid(td);
-            let tri = if 2 * frac <= td { 2 * frac } else { 2 * td - 2 * frac };
-            let hw = 4 + div_round((m / 4 - 4) as i128 * tri, td);
+            // Grows for half a second and shrinks for the other half. The rounded position
+            // also selects the shape, so a new one may start a frame before the full second.
+            let l = m / 4 - 4;
+            let pos = div_round(2 * l as i128 * tn, td);
+            let v = pos.rem_euclid(2 * l);
+            let hw = 4 + if v > l { 2 * l - v } else { v };
             let grey = [128, 128, 128];
-            let second = tn.div_euclid(td).rem_euclid(4);
+            let second = pos.div_euclid(2 * l).rem_euclid(4);
             if second == 0 || second == 2 {
                 c.rect_cover(cx - hw, cy - 8, 2 * hw, 16, grey);
             }
@@ -832,11 +835,17 @@ impl TestSrc2 {
 
         // Violet square bouncing off the edges.
         if w >= 16 && h >= 16 {
+            // k / 233 of the way across per second, rounded and then folded at the far edge.
             let bounce = |k: i128, span: i64| {
-                let q = td * 233;
-                let r = (tn * k).rem_euclid(2 * q);
-                let r = if r > q { 2 * q - r } else { r };
-                div_round(r * span as i128, q)
+                if span == 0 {
+                    return 0;
+                }
+                let v = div_round(tn * k * span as i128, td * 233).rem_euclid(2 * span);
+                if v > span {
+                    2 * span - v
+                } else {
+                    v
+                }
             };
             let (x, y) = (bounce(55, w - 8), bounce(89, h - 8));
             c.rect(x & !1, y & !1, 8, 8, [128, 0, 255]);

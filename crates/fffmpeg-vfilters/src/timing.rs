@@ -1048,6 +1048,7 @@ pub fn make_thumbnail(o: &Options) -> Result<Box<dyn Filter>> {
     if !(2..=100_000).contains(&n) {
         return Err(Error::arg("thumbnail: n must be at least 2"));
     }
+    fffmpeg_core::flog::verbose("thumbnail", &format!("batch size: {n} frames"));
     Ok(Box::new(Thumbnail { n: n as usize, batch: Vec::new() }))
 }
 

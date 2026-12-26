@@ -269,6 +269,16 @@ impl Filter for Compare {
                 return Err(Error::arg("ssim: every plane must be at least 8x8 samples"));
             }
         }
+        if a.time_base != b.time_base {
+            let name = if self.metric == Metric::Psnr { "psnr" } else { "ssim" };
+            fffmpeg_core::flog::warning(
+                name,
+                &format!(
+                    "not matching timebases found between first input: {}/{} and second input {}/{}, results may be incorrect!",
+                    a.time_base.num, a.time_base.den, b.time_base.num, b.time_base.den
+                ),
+            );
+        }
         self.comps = components(a.pix_fmt, self.metric == Metric::Ssim);
         if let Some(path) = &self.stats_path {
             self.stats_file = Some(if path == "-" {
