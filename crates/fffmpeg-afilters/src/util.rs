@@ -535,6 +535,12 @@ pub trait FrameDsp: Send + 'static {
     fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
         Err(Error::unsupported("filter does not accept commands"))
     }
+    /// See [`Filter::wants_source_frames`].
+    fn wants_source_frames(&self) -> bool {
+        false
+    }
+    /// See [`Filter::set_output_sample_format`].
+    fn set_output_sample_format(&mut self, _fmt: SampleFormat) {}
 }
 
 struct Native<D: FrameDsp> {
@@ -556,6 +562,12 @@ impl<D: FrameDsp> Filter for Native<D> {
     }
     fn takes_any_sample_format(&self) -> bool {
         true
+    }
+    fn wants_source_frames(&self) -> bool {
+        self.dsp.wants_source_frames()
+    }
+    fn set_output_sample_format(&mut self, fmt: SampleFormat) {
+        self.dsp.set_output_sample_format(fmt);
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let i = audio_inputs(inputs, 1, "audio filter")?;

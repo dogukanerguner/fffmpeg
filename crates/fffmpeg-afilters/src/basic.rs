@@ -1,7 +1,7 @@
 //! Plumbing and timing filters: `anull`, `acopy`, `asplit`, `volume`, `atrim`, `asetpts`,
 //! `asetrate`, `asettb`, `apad`, `adelay`, `aloop`, `areverse`, `asetnsamples`.
 use crate::util::{
-    audio_frame, audio_inputs, db_to_lin, desc, into_f32, planes, planes_mut, pts_in_samples, split_list, take_planes,
+    audio_frame, audio_inputs, desc, into_f32, planes, planes_mut, pts_in_samples, split_list, take_planes,
     Ctx, Dsp, Fifo, FrameDsp, O,
 };
 use fffmpeg_core::expr::Expr;
@@ -86,70 +86,6 @@ impl Filter for ASplit {
 // volume
 // ---------------------------------------------------------------------------------------
 
-/// Replace ffmpeg's `<number>dB` literals (`-6dB`, `3.5dB`) by plain linear numbers so
-/// that the core expression parser can evaluate the rest.
-pub fn expand_db_literals(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + 16);
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        let starts_number = c.is_ascii_digit() || (c == b'.' && b.get(i + 1).map_or(false, |d| d.is_ascii_digit()));
-        let prev_ident = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.');
-        if starts_number && !prev_ident {
-            let mut j = i;
-            while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.') {
-                j += 1;
-            }
-            if j < b.len() && (b[j] == b'e' || b[j] == b'E') {
-                let mut k = j + 1;
-                if k < b.len() && (b[k] == b'+' || b[k] == b'-') {
-                    k += 1;
-                }
-                if k < b.len() && b[k].is_ascii_digit() {
-                    while k < b.len() && b[k].is_ascii_digit() {
-                        k += 1;
-                    }
-                    j = k;
-                }
-            }
-            let is_db = b.get(j) == Some(&b'd')
-                && b.get(j + 1) == Some(&b'B')
-                && !b.get(j + 2).map_or(false, |x| x.is_ascii_alphanumeric() || *x == b'_');
-            if is_db {
-                if let Ok(v) = s[i..j].parse::<f64>() {
-                    // A sign directly in front belongs to the dB value unless it is a
-                    // binary operator (i.e. follows an operand).
-                    let trimmed = out.trim_end();
-                    let mut neg = false;
-                    if trimmed.ends_with('-') {
-                        let before = trimmed[..trimmed.len() - 1].trim_end();
-                        let binary = before
-                            .chars()
-                            .last()
-                            .map_or(false, |p| p.is_ascii_alphanumeric() || p == ')' || p == '_' || p == '.');
-                        if !binary {
-                            neg = true;
-                            let keep = trimmed.len() - 1;
-                            out.truncate(keep);
-                        }
-                    }
-                    let lin = db_to_lin(if neg { -v } else { v });
-                    out.push_str(&format!("{lin:e}"));
-                    i = j + 2;
-                    continue;
-                }
-            }
-            out.push_str(&s[i..j]);
-            i = j;
-            continue;
-        }
-        out.push(c as char);
-        i += 1;
-    }
-    out
-}
-
 const VOLUME_VARS: [&str; 12] = [
     "n",
     "nb_channels",
@@ -173,6 +109,8 @@ struct Volume {
     frames: f64,
     start: Option<(f64, f64)>,
     precision: Precision,
+    /// The sample format the graph's output is converted to, when this filter feeds it.
+    sink: Option<SampleFormat>,
 }
 
 /// `volume=precision=`: 8-bit fixed point on integer samples, `f32` or `f64`.
@@ -184,7 +122,8 @@ enum Precision {
 }
 
 fn parse_volume_expr(s: &str) -> Result<Expr> {
-    Expr::parse(&expand_db_literals(s), &VOLUME_VARS)
+    // (`dB` literals are part of ffmpeg's expression syntax)
+    Expr::parse(s, &VOLUME_VARS)
 }
 
 fn make_volume(o: &Options) -> Result<Box<dyn Filter>> {
@@ -196,7 +135,16 @@ fn make_volume(o: &Options) -> Result<Box<dyn Filter>> {
         2 => Precision::Double,
         _ => Precision::Float,
     };
-    crate::util::native(Volume { expr: e, per_frame, gain: 1.0, channels: 0, frames: 0.0, start: None, precision })
+    crate::util::native(Volume {
+        expr: e,
+        per_frame,
+        gain: 1.0,
+        channels: 0,
+        frames: 0.0,
+        start: None,
+        precision,
+        sink: None,
+    })
 }
 
 impl Volume {
@@ -206,6 +154,9 @@ impl Volume {
 }
 
 impl FrameDsp for Volume {
+    fn set_output_sample_format(&mut self, fmt: SampleFormat) {
+        self.sink = Some(fmt);
+    }
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.channels = channels;
         let nan = f64::NAN;
@@ -249,6 +200,12 @@ impl FrameDsp for Volume {
             (Precision::Float, _) => SampleFormat::F32,
             (Precision::Double, _) => SampleFormat::F64,
             (Precision::Fixed, SampleFormat::S32) => SampleFormat::S32,
+            (Precision::Fixed, SampleFormat::F32 | SampleFormat::F64)
+                if !matches!(self.sink, Some(SampleFormat::S16 | SampleFormat::U8)) =>
+            {
+                // between floating point neighbours ffmpeg settles on 32-bit integers
+                SampleFormat::S32
+            }
             (Precision::Fixed, _) => SampleFormat::S16,
         };
         if a.data.format() != want {
@@ -1203,10 +1160,10 @@ mod tests {
         let g = 10f32.powf(-6.0 / 20.0);
         assert!(max_abs_diff(&r.planes[1], &x[1].iter().map(|v| v * g).collect::<Vec<_>>()) < 1e-7);
         let r = run("volume", "volume=6dB:precision=fixed", 44100, &x, Chunk::Whole);
-        assert!((r.planes[0][7] / x[0][7] - 1.9952623).abs() < 1e-5);
-        assert_eq!(expand_db_literals("2*-3dB"), format!("2*{:e}", db_to_lin(-3.0)));
-        assert!(expand_db_literals("1-6dB").starts_with("1-"));
-        assert_eq!(expand_db_literals("0.5*sin(t)"), "0.5*sin(t)");
+        // 8-bit fixed point gain (511/256), on 32-bit integers between float neighbours
+        assert!((r.planes[0][7] / x[0][7] - 511.0 / 256.0).abs() < 1e-5);
+        let r = run("volume", "volume=2*-6dB", 44100, &x, Chunk::Whole);
+        assert!((r.planes[0][7] / x[0][7] - 2.0 * g).abs() < 1e-6);
         // per-frame expression of t: gain = t (frames of 1000 samples at 1 kHz = 1 s each)
         let ones = vec![vec![1.0f32; 5000]];
         let r = run("volume", "volume=t:eval=frame", 1000, &ones, Chunk::Fixed(1000));

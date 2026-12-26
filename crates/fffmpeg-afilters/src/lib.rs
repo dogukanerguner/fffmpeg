@@ -146,15 +146,16 @@ mod tests {
                     assert!(*pad < outs.len(), "{}: bad output pad", d.name);
                     if let fffmpeg_core::Frame::Audio(a) = fr {
                         // planar f32, or f64 from the filters that work in double precision
+                        // (a filter may answer in another sample format: `volumedetect`
+                        // works on 16-bit integers, the generators in double precision)
                         let a = &match a.data.format() {
-                            fffmpeg_core::SampleFormat::F64 => {
+                            fffmpeg_core::SampleFormat::F32 => a.clone(),
+                            _ => {
                                 let mut c = a.clone();
                                 c.data = fffmpeg_core::AudioData::F32(c.data.to_f32());
                                 c
                             }
-                            _ => a.clone(),
                         };
-                        assert_eq!(a.data.format(), fffmpeg_core::SampleFormat::F32, "{}", d.name);
                         let p = crate::util::planes(a);
                         assert_eq!(
                             p.len(),

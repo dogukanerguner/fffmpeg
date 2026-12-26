@@ -453,10 +453,12 @@ mod tests {
         assert_eq!((r.samples(), r.rate, r.planes.len()), (24000, 48000, 1));
         assert!(r.frames[..r.frames.len() - 1].iter().all(|f| f.2 == 1024));
         r.assert_contiguous();
-        assert!((peak(&r.planes[0]) - 0.125).abs() < 1e-6);
+        // ffmpeg's 16-bit table peaks at 4095
+        let amp = 4095.0 / 32768.0;
+        assert!((peak(&r.planes[0]) - amp).abs() < 1e-6);
         assert!((tone_amplitude(&r.planes[0], 1000.0, 48000.0) - 0.125).abs() < 1e-4);
         assert_eq!(r.planes[0][0], 0.0);
-        assert!((r.planes[0][12] - 0.125).abs() < 1e-6, "quarter period of 1 kHz at 48 kHz");
+        assert!((r.planes[0][12] as f64 - amp).abs() < 1e-6, "quarter period of 1 kHz at 48 kHz");
         // defaults & aliases
         let r = run_source("sine", "d=0.1");
         assert_eq!((r.samples(), r.rate), (4410, 44100));
@@ -479,9 +481,9 @@ mod tests {
             let Some(t) = ffmpeg_filter(&format!("sine={args}"), &[], 1, &[]) else { return };
             let r = run_source("sine", args);
             assert_eq!(r.samples(), t.planes[0].len(), "sine={args}");
-            // ffmpeg's generator is a 16-bit table: agreement to a few LSB
+            // the same 16-bit table and phase arithmetic: identical samples
             let d = max_abs_diff(&r.planes[0], &t.planes[0]);
-            assert!(d < 3e-4, "sine={args} differs by {d}");
+            assert!(d == 0.0, "sine={args} differs by {d}");
         }
     }
 
