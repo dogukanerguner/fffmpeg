@@ -295,15 +295,18 @@ fn mp3_header(h: &[u8]) -> Option<Mp3Head> {
     let layer = (h[1] >> 1) & 3;
     let br_index = (h[2] >> 4) as usize;
     let sr_index = ((h[2] >> 2) & 3) as usize;
-    if version == 1 || layer != 1 || br_index == 0 || br_index == 15 || sr_index == 3 {
+    if version == 1 || !(1..=2).contains(&layer) || br_index == 0 || br_index == 15 || sr_index == 3 {
         return None;
     }
     let padding = ((h[2] >> 1) & 1) as usize;
     let mono = h[3] >> 6 == 3;
     const V1: [i64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
     const V2: [i64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    const V1_LAYER2: [i64; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
     let base = [44100, 48000, 32000][sr_index];
     let (sample_rate, bit_rate, samples) = match version {
+        3 if layer == 2 => (base, V1_LAYER2[br_index] * 1000, 1152),
+        2 if layer == 2 => (base / 2, V2[br_index] * 1000, 1152),
         3 => (base, V1[br_index] * 1000, 1152),
         2 => (base / 2, V2[br_index] * 1000, 576),
         _ => (base / 4, V2[br_index] * 1000, 576),
