@@ -9,8 +9,8 @@ use crate::util::{
 };
 use fffmpeg_core::flog;
 use fffmpeg_core::{
-    rescale, AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational, Registry, Result,
-    SampleFormat,
+    rescale, AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational,
+    Registry, Result, SampleFormat,
 };
 use std::collections::VecDeque;
 
@@ -133,9 +133,20 @@ impl VolumeStats {
 
 struct VolumeDetect {
     stats: VolumeStats,
+    announced: bool,
 }
 
 impl FrameDsp for VolumeDetect {
+    fn setup(&mut self, _rate: u32, _channels: usize) -> Result<()> {
+        // The ffmpeg tool builds every graph once before the first frame and drops
+        // it again; that instance of volumedetect reports its empty statistics, so
+        // the log of every run starts with this line (before `Stream mapping:`).
+        if !self.announced {
+            self.announced = true;
+            flog::info("volumedetect", "n_samples: 0");
+        }
+        Ok(())
+    }
     fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
         // ffmpeg's volumedetect only takes 16-bit audio: anything else is converted
         // before it (and stays converted for what follows)
@@ -1040,6 +1051,11 @@ impl SilenceDetect {
 }
 
 impl FrameDsp for SilenceDetect {
+    /// The events are attached to the frame they are found in, so the frames must be
+    /// ffmpeg's.
+    fn wants_source_frames(&self) -> bool {
+        true
+    }
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.rate = rate;
         self.channels = channels;
@@ -1580,7 +1596,7 @@ fn make_silenceremove(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 fn make_volumedetect(_o: &Options) -> Result<Box<dyn Filter>> {
-    native(VolumeDetect { stats: VolumeStats::new() })
+    native(VolumeDetect { stats: VolumeStats::new(), announced: false })
 }
 
 fn make_astats(o: &Options) -> Result<Box<dyn Filter>> {
@@ -1874,15 +1890,51 @@ mod tests {
         // metadata keys, in ffmpeg's order
         let keys: Vec<String> = s.metadata().into_iter().map(|(k, _)| k).collect();
         let want = [
-            "1.DC_offset", "1.Min_level", "1.Max_level", "1.Min_difference", "1.Max_difference", "1.Mean_difference",
-            "1.RMS_difference", "1.Peak_level", "1.RMS_level", "1.RMS_peak", "1.RMS_trough", "1.Crest_factor",
-            "1.Flat_factor", "1.Peak_count", "1.Noise_floor", "1.Noise_floor_count", "1.Entropy", "1.Bit_depth",
-            "1.Bit_depth2", "1.Bit_depth3", "1.Bit_depth4", "1.Dynamic_range", "1.Zero_crossings",
-            "1.Zero_crossings_rate", "Overall.DC_offset", "Overall.Min_level", "Overall.Max_level",
-            "Overall.Min_difference", "Overall.Max_difference", "Overall.Mean_difference", "Overall.RMS_difference",
-            "Overall.Peak_level", "Overall.RMS_level", "Overall.RMS_peak", "Overall.RMS_trough", "Overall.Flat_factor",
-            "Overall.Peak_count", "Overall.Abs_Peak_count", "Overall.Noise_floor", "Overall.Noise_floor_count",
-            "Overall.Entropy", "Overall.Bit_depth", "Overall.Bit_depth2", "Overall.Bit_depth3", "Overall.Bit_depth4",
+            "1.DC_offset",
+            "1.Min_level",
+            "1.Max_level",
+            "1.Min_difference",
+            "1.Max_difference",
+            "1.Mean_difference",
+            "1.RMS_difference",
+            "1.Peak_level",
+            "1.RMS_level",
+            "1.RMS_peak",
+            "1.RMS_trough",
+            "1.Crest_factor",
+            "1.Flat_factor",
+            "1.Peak_count",
+            "1.Noise_floor",
+            "1.Noise_floor_count",
+            "1.Entropy",
+            "1.Bit_depth",
+            "1.Bit_depth2",
+            "1.Bit_depth3",
+            "1.Bit_depth4",
+            "1.Dynamic_range",
+            "1.Zero_crossings",
+            "1.Zero_crossings_rate",
+            "Overall.DC_offset",
+            "Overall.Min_level",
+            "Overall.Max_level",
+            "Overall.Min_difference",
+            "Overall.Max_difference",
+            "Overall.Mean_difference",
+            "Overall.RMS_difference",
+            "Overall.Peak_level",
+            "Overall.RMS_level",
+            "Overall.RMS_peak",
+            "Overall.RMS_trough",
+            "Overall.Flat_factor",
+            "Overall.Peak_count",
+            "Overall.Abs_Peak_count",
+            "Overall.Noise_floor",
+            "Overall.Noise_floor_count",
+            "Overall.Entropy",
+            "Overall.Bit_depth",
+            "Overall.Bit_depth2",
+            "Overall.Bit_depth3",
+            "Overall.Bit_depth4",
             "Overall.Number_of_samples",
         ];
         assert_eq!(keys, want.iter().map(|k| format!("lavfi.astats.{k}")).collect::<Vec<_>>());
@@ -1970,11 +2022,7 @@ mod tests {
         for (a, b) in r.planes.iter().zip(&input) {
             assert!(max_abs_diff(a, b) <= 1.0 / 32768.0);
         }
-        for (n, a) in [
-            ("astats", ""),
-            ("astats", "length=0.5:reset=2:metadata=1"),
-            ("silencedetect", "n=0.1:d=0.01"),
-        ] {
+        for (n, a) in [("astats", ""), ("astats", "length=0.5:reset=2:metadata=1"), ("silencedetect", "n=0.1:d=0.01")] {
             let r = run_chunk_invariant(n, a, rate, &input);
             assert_eq!(r.planes, input, "{n} must not change the audio");
         }

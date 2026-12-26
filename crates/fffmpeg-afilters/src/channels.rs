@@ -735,6 +735,14 @@ impl Filter for ChannelSplit {
             let mut f = fffmpeg_core::AudioFrame::new(fffmpeg_core::AudioData::F32(vec![data]), rate);
             f.pts = pts;
             f.time_base = tb;
+            // each output is a one-channel stream that keeps the name of its channel
+            // (ffmpeg: `1 channels (FL)`), so the bit of that channel is its mask
+            if let Some(name) = self.layout.get(c) {
+                let bit = (0..18).find(|b| fffmpeg_core::sample::channel_mask_names(1u64 << b)[0] == name.as_str());
+                if let Some(b) = bit {
+                    f.channel_mask = 1u64 << b;
+                }
+            }
             out.push((pad, Frame::Audio(f)));
         }
         Ok(())
@@ -1178,6 +1186,26 @@ mod tests {
         assert_eq!(outs[0].planes[0], x6[3]);
         assert_eq!(outs[1].planes[0], x6[2]);
         assert!(run_graph("channelsplit", "", &[In { rate: 48000, planes: &x6, start: 0 }], Chunk::Whole).is_err());
+    }
+
+    /// Every output of channelsplit is a one-channel stream that keeps the name of
+    /// its channel (ffmpeg: `1 channels (FR)`).
+    #[test]
+    fn channelsplit_outputs_keep_the_channel_name() {
+        use fffmpeg_core::{FilterOutput, Frame, LinkInfo};
+        let mut f =
+            crate::testutil::registry().make_filter("channelsplit", "channel_layout=5.1:channels=FR|LFE").unwrap();
+        f.configure(&[LinkInfo::audio(48000, 6)]).unwrap();
+        let mut out = FilterOutput::new();
+        f.push(0, crate::util::audio_frame(chans(6, 16), 48000, Some(0)), &mut out).unwrap();
+        let masks: Vec<u64> = out
+            .iter()
+            .map(|(_, fr)| match fr {
+                Frame::Audio(a) => a.channel_mask,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(masks, vec![0x2, 0x8]);
     }
 
     #[test]

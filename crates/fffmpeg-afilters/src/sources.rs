@@ -59,6 +59,9 @@ impl<G: Generator> Filter for Source<G> {
     fn is_done(&self) -> bool {
         self.limit.map_or(false, |l| self.pos >= l)
     }
+    fn is_finite_source(&self) -> bool {
+        self.limit.is_some()
+    }
 }
 
 /// Duration option → sample count (`None` when absent, zero or negative = endless).
@@ -188,6 +191,9 @@ impl Filter for Sine {
     }
     fn is_done(&self) -> bool {
         self.limit.map_or(false, |l| self.pos >= l)
+    }
+    fn is_finite_source(&self) -> bool {
+        self.limit.is_some()
     }
 }
 
@@ -446,6 +452,22 @@ pub fn register(reg: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use crate::testutil::*;
+
+    #[test]
+    fn sources_with_a_duration_are_finite() {
+        let reg = registry();
+        for (name, args, finite) in [
+            ("sine", "d=1", true),
+            ("sine", "", false),
+            ("anullsrc", "d=0.5", true),
+            ("anullsrc", "", false),
+            ("aevalsrc", "0:d=1", true),
+            ("anoisesrc", "d=1", true),
+            ("anoisesrc", "", false),
+        ] {
+            assert_eq!(reg.make_filter(name, args).unwrap().is_finite_source(), finite, "{name}={args}");
+        }
+    }
 
     #[test]
     fn sine_basics() {

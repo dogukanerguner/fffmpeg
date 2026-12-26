@@ -1469,13 +1469,16 @@ ffmpeg -y -i $IN/src.mp4 -filter:v "setpts=2.0*PTS" -an out.mp4
 @speed-setpts-div [speed] lossy:out.mp4
 ffmpeg -y -i $IN/src.mp4 -vf "setpts=PTS/1.5" -r 25 -an out.mp4
 
-@speed-atempo [speed] exact:out.wav
+# atempo: ffmpeg's output length depends on the signal (its overlap search decides how
+# many samples come out: 5 s mono at tempo 2 gives 110119 .. 110193 samples for DC, sines
+# and noise), so these rows compare length and level, not samples.
+@speed-atempo [speed] lossy:out.wav
 ffmpeg -y -i $IN/audio.wav -filter:a "atempo=2.0" out.wav
 
-@speed-atempo-slow [speed] exact:out.wav
+@speed-atempo-slow [speed] lossy:out.wav
 ffmpeg -y -i $IN/audio.wav -af "atempo=0.5" out.wav
 
-@speed-atempo-chain [speed] exact:out.wav
+@speed-atempo-chain [speed] lossy:out.wav
 ffmpeg -y -i $IN/audio.wav -af "atempo=2.0,atempo=1.5" out.wav
 
 @speed-both [speed] lossy:out.mp4
