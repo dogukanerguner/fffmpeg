@@ -36,6 +36,22 @@
   stages; about 25 % less peak memory with many threads.
 - `-c:v libx264` / `libx265` in a build without those libraries prints a warning naming the
   encoder that is used, and `-encoders` lists such names as "accepted name, served by …".
+New encoders, written from the published specifications in pure Rust:
+
+- `alac`: 16 / 20 / 24 / 32-bit, mono to 7.1, in MP4 / M4A / MOV / Matroska / CAF (the CAF muxer and
+  demuxer handle compressed packets now). Smaller files than ffmpeg's encoder at the default setting on the
+  music, speech and 5.1 material tried (1.6-11.7 %), on several cores. ALAC streams report their real layout and
+  depth.
+- `ac3`: 32 / 44.1 / 48 kHz, mono to 5.1 with LFE, 32-640 kbit/s, with ffmpeg's defaults and metadata
+  options; block switching, rematrixing and (on request) coupling. On music, speech and 5.1 at 64-448
+  kbit/s its SNR is 0.8 dB above ffmpeg's encoder on average. AC-3 and MP2 can be stored in WAV, and the
+  AC-3 decoder drops the encoder delay that MP4 and Matroska signal.
+- `mp2`: 16 to 48 kHz, mono and stereo, all bit rates of the format. On music and speech at 48-384 kbit/s
+  its SNR is 4 dB above ffmpeg's encoder on average and the noise-to-mask ratio 8 dB lower.
+- `ffv1` (encoder and decoder): versions 0, 1 and 3 with slices and checksums, both entropy coders, both
+  context models, 8 to 16 bit in 25 pixel formats, in Matroska, AVI, MOV, MP4 and NUT. Files are as large
+  as ffmpeg's to within a few bytes, and damaged slices are filled from the picture before.
+- New pixel format `bgr0`.
 
 Audio speed and trimming:
 

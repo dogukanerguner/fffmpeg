@@ -1,11 +1,13 @@
-//! FLAC codec and container, Ogg, MP3 and ADTS containers.
+//! FLAC codec and container, ALAC encoder, Ogg, MP3 and ADTS containers.
 use fffmpeg_core::{CodecDesc, CodecId, FormatDesc, Registry, SampleFormat};
 
 pub mod ac3;
 pub mod adts;
+pub mod alac;
 pub mod chunkdec;
 pub mod flac;
 pub mod id3;
+pub mod mp2;
 pub mod mp3;
 pub mod ogg;
 mod rawaudio;
@@ -29,6 +31,21 @@ pub fn register(reg: &mut Registry) {
         // (the image codecs are attached pictures: PICTURE blocks)
         codecs: &[CodecId::Flac, CodecId::Mjpeg, CodecId::Png, CodecId::Gif, CodecId::Bmp],
         ..FormatDesc::new("flac", "raw FLAC")
+    });
+    reg.add_codec(CodecDesc {
+        encoder: Some(alac::encoder::make_encoder),
+        sample_fmts: &[SampleFormat::S32, SampleFormat::S16],
+        max_channels: 8,
+        ..CodecDesc::new(CodecId::Alac, "alac", "ALAC (Apple Lossless Audio Codec)")
+    });
+
+    reg.add_codec(CodecDesc {
+        encoder: Some(mp2::encoder::make_encoder),
+        // (like ffmpeg's; float would do, but is mixed down at another level)
+        sample_fmts: &[SampleFormat::S16],
+        sample_rates: &[44100, 48000, 32000, 22050, 24000, 16000],
+        max_channels: 2,
+        ..CodecDesc::new(CodecId::Mp2, "mp2", "MP2 (MPEG audio layer 2)")
     });
 
     // Ogg. The codec specific muxer names come first so that their extensions pick

@@ -1,0 +1,149 @@
+# Compatibility corpus: ALAC, AC-3, FFV1 and MP2 encoding.
+# Format:  @id [category] checks...   then the shell script, then an empty line.
+# (checks: see the docstring of scripts/compat.py)
+
+# ======================================================================== ALAC
+@enc-alac-mov [enc] exact:out.mov
+ffmpeg -y -i $IN/audio.wav -c:a alac out.mov
+
+@enc-alac-24 [enc] exact:out.m4a
+ffmpeg -y -i $IN/a24.wav -c:a alac out.m4a
+
+@enc-alac-24-to-16 [enc] exact:out.m4a
+ffmpeg -y -i $IN/a48.wav -c:a alac -sample_fmt s16p out.m4a
+
+@enc-alac-mono [enc] exact:out.m4a
+ffmpeg -y -i $IN/mono16k.wav -acodec alac out.m4a
+
+@enc-alac-51-mkv [enc] exact:out.mka
+ffmpeg -y -i $IN/a51.wav -c:a alac out.mka
+
+@enc-alac-orders [enc] exact:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a alac -min_prediction_order 2 -max_prediction_order 12 out.m4a
+
+@enc-alac-level0 [enc] exact:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a alac -compression_level 0 out.m4a
+
+@enc-alac-flac-tags [enc] exact:out.m4a
+ffmpeg -y -i $IN/audio.flac -c:a alac -metadata genre=Test out.m4a
+
+@enc-alac-video-mp4 [enc] exact:out.mp4
+ffmpeg -y -i $IN/mjpeg.avi -c:v copy -c:a alac out.mp4
+
+@enc-alac-probe [enc] stdout
+ffmpeg -y -loglevel error -i $IN/a24.wav -c:a alac out.m4a
+ffprobe -v error -show_entries stream=codec_name,codec_long_name,codec_tag_string,sample_fmt,sample_rate,channels,channel_layout,bits_per_sample,bits_per_raw_sample,start_pts,duration_ts,nb_frames,extradata_size -of default out.m4a
+
+@enc-alac-bad-order [enc] +anyrc
+ffmpeg -y -i $IN/audio.wav -c:a alac -min_prediction_order 40 out.m4a
+
+@enc-alac-bad-option [enc]
+ffmpeg -y -i $IN/audio.wav -c:a alac -no_such_option 1 out.m4a
+
+# ======================================================================== AC-3
+@enc-ac3-default [enc] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav out.ac3
+
+@enc-ac3-51 [enc] lossy:out.ac3
+ffmpeg -y -i $IN/a51.wav -c:a ac3 -b:a 448k out.ac3
+
+@enc-ac3-mono-low [enc] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -ac 1 -ar 32000 -b:a 64k out.ac3
+
+@enc-ac3-mkv [enc] lossy:out.mkv
+ffmpeg -y -i $IN/a51.wav -c:a ac3 -b:a 640k out.mkv
+
+@enc-ac3-ts [enc] lossy:out.ts
+ffmpeg -y -i $IN/src.mp4 -t 2 -c:v copy -c:a ac3 -b:a 192k out.ts
+
+@enc-ac3-wav [enc] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a ac3 out.wav
+
+@enc-ac3-mov [enc] lossy:out.mov
+ffmpeg -y -i $IN/mjpeg.avi -c:v copy -c:a ac3 -b:a 160k out.mov
+
+@enc-ac3-dialnorm [enc] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -b:a 224k -dialnorm -27 -dsur_mode on out.ac3
+
+@enc-ac3-filter [enc] lossy:out.ac3
+ffmpeg -y -i $IN/audio.wav -af "volume=0.5" -acodec ac3 -ab 256k -ar 48000 out.ac3
+
+@enc-ac3-probe [enc] stdout
+ffmpeg -y -loglevel error -i $IN/a51.wav -c:a ac3 out.ac3
+ffprobe -v error -show_entries stream=codec_name,codec_long_name,sample_fmt,sample_rate,channels,channel_layout,bit_rate,duration,start_time -of default out.ac3
+
+@enc-ac3-bad-room [enc]
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -room_type small out.ac3
+
+@enc-ac3-bad-option [enc]
+ffmpeg -y -i $IN/audio.wav -c:a ac3 -no_such_option 1 out.ac3
+
+# --- FFV1 ---
+
+@enc-ffv1-default [enc] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -t 1 -c:v ffv1 -c:a copy out.mkv
+
+@enc-ffv1-archive [enc] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -t 1 -c:v ffv1 -level 3 -coder 1 -context 1 -g 1 -slices 24 -slicecrc 1 -an out.mkv
+
+@enc-ffv1-10bit [enc] lossy:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -pix_fmt yuv422p10le -c:v ffv1 -an out.mkv
+
+@enc-ffv1-avi [enc] exact:out.avi
+ffmpeg -y -i $IN/raw.y4m -t 1 -c:v ffv1 -level 1 -an -bitexact out.avi
+
+@enc-ffv1-mov [enc] exact:out.mov
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -c:v ffv1 -an out.mov
+
+@enc-ffv1-nut [enc] exact:out.nut
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -c:v ffv1 -coder range_def -an out.nut
+
+@enc-ffv1-bgra [enc] exact:out.mkv
+ffmpeg -y -loop 1 -i $IN/logo.png -t 0.5 -pix_fmt bgra -c:v ffv1 out.mkv
+
+@enc-ffv1-gray [enc] exact:out.mkv
+ffmpeg -y -i $IN/raw.y4m -pix_fmt gray -vcodec ffv1 -threads 2 out.mkv
+
+@enc-ffv1-decode [enc] stdout
+ffmpeg -y -loglevel error -i $IN/noaudio.mp4 -t 1 -c:v ffv1 mid.mkv
+ffmpeg -loglevel error -i mid.mkv -bitexact -f framemd5 -
+
+@enc-ffv1-probe [enc] stdout
+ffmpeg -y -loglevel error -i $IN/noaudio.mp4 -t 1 -c:v ffv1 out.mkv
+ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_name,codec_long_name,pix_fmt,width,height,nb_read_frames,r_frame_rate -of default out.mkv
+
+@enc-ffv1-bad-slices [enc]
+ffmpeg -y -i $IN/noaudio.mp4 -t 1 -c:v ffv1 -level 1 -slices 4 out.mkv
+
+# --- MP2 ---
+
+@enc-mp2-default [enc] lossy:out.mp2
+ffmpeg -y -i $IN/audio.wav -c:a mp2 out.mp2
+
+@enc-mp2-by-extension [enc] lossy:out.mp2
+ffmpeg -y -i $IN/audio.wav -b:a 192k out.mp2
+
+@enc-mp2-mono [enc] lossy:out.mp2
+ffmpeg -y -i $IN/audio.wav -ac 1 -c:a mp2 -b:a 96k out.mp2
+
+@enc-mp2-half-rate [enc] lossy:out.mp2
+ffmpeg -y -i $IN/audio.wav -ar 24000 -c:a mp2 -b:a 128k out.mp2
+
+@enc-mp2-ts [enc] lossy:out.ts
+ffmpeg -y -i $IN/src.mp4 -c:v copy -c:a mp2 -b:a 192k -ar 48000 out.ts
+
+@enc-mp2-mkv [enc] lossy:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vn -acodec mp2 -ab 256k out.mkv
+
+@enc-mp2-wav [enc] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a mp2 -b:a 224k out.wav
+
+@enc-mp2-avi [enc] lossy:out.avi
+ffmpeg -y -i $IN/src.mp4 -c:v mjpeg -c:a mp2 -b:a 128k -bitexact out.avi
+
+@enc-mp2-pipe [enc] stdout
+ffmpeg -loglevel error -i $IN/audio.wav -c:a mp2 -b:a 192k -f mp2 - > mid.mp2
+ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,bit_rate -of default mid.mp2
+
+@enc-mp2-bad-rate [enc]
+ffmpeg -y -i $IN/audio.wav -c:a mp2 -b:a 100k out.mp2
