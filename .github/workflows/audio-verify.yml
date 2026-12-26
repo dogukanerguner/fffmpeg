@@ -12,7 +12,7 @@ env:
 
 jobs:
   compare:
-    name: ${{ matrix.os }}
+    name: ${{ matrix.os }} ${{ matrix.asset }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -23,6 +23,8 @@ jobs:
         include:
           - { os: ubuntu-latest, asset: "" }
           - { os: ubuntu-24.04-arm, asset: "ffmpeg-n8.1-latest-linuxarm64-gpl-8.1.tar.xz" }
+          - { os: ubuntu-latest, asset: "ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz" }
+          - { os: ubuntu-24.04-arm, asset: "ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz" }
           - { os: windows-latest, asset: "ffmpeg-n8.1-latest-win64-gpl-8.1.zip" }
           - { os: macos-15-intel, asset: "" }
           - { os: macos-latest, asset: "" }
