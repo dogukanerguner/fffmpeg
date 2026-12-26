@@ -872,8 +872,8 @@ impl SilenceRemove {
         }
     }
 
-    /// Append the samples from `from` on of every channel (stream position `pos`).
-    fn emit_block(&mut self, pos: i64, planes: &[Vec<f32>], from: usize, out: &mut FilterOutput) {
+    /// Append the samples `range` of every channel (the first at stream position `pos`).
+    fn emit_block(&mut self, pos: i64, planes: &[Vec<f32>], range: std::ops::Range<usize>, out: &mut FilterOutput) {
         let len = self.out_buf.first().map_or(0, |c| c.len());
         if self.copy_ts && len > 0 && self.out_pos + len as i64 != pos {
             self.flush_out(out);
@@ -882,7 +882,7 @@ impl SilenceRemove {
             self.out_pos = pos;
         }
         for (b, c) in self.out_buf.iter_mut().zip(planes) {
-            b.extend_from_slice(&c[from..]);
+            b.extend_from_slice(&c[range.clone()]);
         }
     }
 
@@ -964,11 +964,13 @@ impl SilenceRemove {
         }
     }
 
-    fn step(&mut self, pos: i64, sample: &[f32], out: &mut FilterOutput) {
-        // channel activity against both thresholds
+    /// Channel activity of sample `i` against both thresholds: whether the start
+    /// counts it as sound, and whether the stop counts it as silence.
+    #[inline]
+    fn detect(&mut self, planes: &[Vec<f32>], i: usize) -> (bool, bool) {
         let (mut any_start, mut all_start, mut any_stop, mut all_stop) = (false, true, false, true);
-        for (l, v) in self.levels.iter_mut().zip(sample) {
-            let lev = l.push(*v);
+        for (l, c) in self.levels.iter_mut().zip(planes) {
+            let lev = l.push(c[i]);
             let a = lev > self.start_threshold;
             let b = lev > self.stop_threshold;
             any_start |= a;
@@ -979,6 +981,10 @@ impl SilenceRemove {
         let start_active = if self.start_all { all_start } else { any_start };
         // stop_mode=all: every channel must be silent; any: one silent channel suffices
         let stop_silent = if self.stop_all { !any_stop } else { !all_stop };
+        (start_active, stop_silent)
+    }
+
+    fn step(&mut self, pos: i64, sample: &[f32], (start_active, stop_silent): (bool, bool), out: &mut FilterOutput) {
         let mut phase = self.phase;
         loop {
             match phase {
@@ -1115,19 +1121,36 @@ impl Filter for SilenceRemove {
         let n = a.samples();
         let mut s = vec![0f32; self.channels];
         let mut i = 0;
+        // samples `run..i` are sound that is copied: they go out together
+        let mut run = 0;
         while i < n {
             if self.phase == Phase::Copy && self.stop_periods == 0 {
                 // nothing is looked for any more: the rest passes in blocks
-                self.emit_block(self.pos, p, i, out);
+                self.emit_block(self.pos, p, i..n, out);
                 self.pos += (n - i) as i64;
+                run = n;
                 break;
             }
-            for (d, c) in s.iter_mut().zip(p) {
-                *d = c[i];
+            let found = self.detect(p, i);
+            if self.phase == Phase::Copy && !found.1 {
+                // sound while copying: what `step` does with it, without the call
+                self.gap_len = 0;
+                self.sound_seen = true;
+            } else {
+                if run < i {
+                    self.emit_block(self.pos - (i - run) as i64, p, run..i, out);
+                }
+                run = i + 1;
+                for (d, c) in s.iter_mut().zip(p) {
+                    *d = c[i];
+                }
+                self.step(self.pos, &s, found, out);
             }
-            self.step(self.pos, &s, out);
             self.pos += 1;
             i += 1;
+        }
+        if run < n {
+            self.emit_block(self.pos - (n - run) as i64, p, run..n, out);
         }
         self.flush_out(out);
         Ok(())
