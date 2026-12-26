@@ -844,6 +844,14 @@ fn convert_subtitle(_from: CodecId, _to: CodecId, _data: &[u8], _n: u64) -> Resu
     Err(Error::unsupported("subtitle conversion is not available in this build"))
 }
 
+/// A stream copy that is over tells the muxer, like an encoder does: `-shortest` needs
+/// to know (a copied video with an endless `apad` audio next to it).
+impl Drop for CopyRoute {
+    fn drop(&mut self) {
+        let _ = self.tx.send(MuxMsg::End(self.out_index));
+    }
+}
+
 impl CopyRoute {
     /// Returns false when the route is finished.
     fn send(&mut self, pkt: Packet) -> Result<bool> {
@@ -1469,6 +1477,11 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     for i in 0..n_in {
         graph.input_eof(i)?;
     }
+    // filters that go on after their inputs (an endless `apad`): until the consumers stop
+    while graph.has_tails() && !graph.all_outputs_done() && !shared.stop.load(Ordering::Relaxed) {
+        graph.pull_sources(None)?;
+        dispatch(&mut graph, &mut out_tx);
+    }
     if has_sources {
         graph.finish_sources()?;
     }
@@ -1953,7 +1966,10 @@ impl MuxState {
             }
             let mut p = self.queues[i].pop_front().unwrap();
             let Some(fi) = self.final_idx[i] else { continue };
-            if self.shortest_end.map_or(false, |e| t > e) || self.size_hit {
+            // -shortest: nothing that ends after the shortest stream does
+            let p_end =
+                p.pts_or_dts().map(|v| rescale(v + p.duration.max(0), p.time_base, Rational::MICROS)).unwrap_or(t);
+            if self.shortest_end.map_or(false, |e| p_end > e) || self.size_hit {
                 continue;
             }
             // shift so that timestamps do not start below zero
@@ -2029,6 +2045,8 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
         bytes: 0,
         size_hit: false,
     };
+    // end (pts + duration, microseconds) of the last packet each stream delivered
+    let mut stream_end: Vec<Option<i64>> = vec![None; n];
     for msg in rx.iter() {
         match msg {
             MuxMsg::Ready(i, s) => {
@@ -2039,22 +2057,30 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
             MuxMsg::Packet(p) => {
                 let i = p.stream_index;
                 if i < n {
+                    if let Some(t) = p.pts_or_dts() {
+                        let end = rescale(t + p.duration.max(0), p.time_base, Rational::MICROS);
+                        stream_end[i] = Some(stream_end[i].map_or(end, |e: i64| e.max(end)));
+                    }
                     m.queues[i].push_back(p);
                 }
             }
             MuxMsg::End(i) => {
-                m.ended[i] = true;
-                if m.job.shortest && !m.job.sparse[i] {
-                    let end = m.queues[i].back().and_then(pkt_us).or_else(|| {
-                        m.last_dts[i]
-                            .and_then(|d| m.streams[i].as_ref().map(|s| rescale(d, s.time_base, Rational::MICROS)))
-                    });
-                    m.shortest_end = match (m.shortest_end, end) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
-                    m.job.out_stop.store(true, Ordering::Relaxed);
+                if i < n {
+                    m.ended[i] = true;
+                    // the first stream to end decides; streams stopped because of it do not
+                    if m.job.shortest && !m.job.sparse[i] && !m.job.out_stop.load(Ordering::Relaxed) {
+                        m.shortest_end = match (m.shortest_end, stream_end[i]) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        };
+                    }
                 }
+            }
+        }
+        // -shortest: the other streams go on until they reach the end of the shortest one
+        if let Some(e) = m.shortest_end {
+            if (0..n).all(|j| m.ended[j] || m.job.sparse[j] || stream_end[j].is_some_and(|x| x >= e)) {
+                m.job.out_stop.store(true, Ordering::Relaxed);
             }
         }
         m.try_header(false)?;
@@ -2442,7 +2468,15 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                         out_stop: out_stops[o.index].clone(),
                         reg,
                     };
-                    let rx = enc_rx[graph][pad].take().expect("graph output consumed twice");
+                    let mut rx = enc_rx[graph][pad].take().expect("graph output consumed twice");
+                    // -frames: hand the frames over one by one, so that the filters see
+                    // exactly one frame more than is encoded, like ffmpeg's (what
+                    // `metadata=print`, `showinfo` ... print depends on it)
+                    if max_frames.is_some() {
+                        let (gtx, grx) = bounded::<EncMsg>(0);
+                        graph_jobs[graph].out_tx[pad] = gtx;
+                        rx = grx;
+                    }
                     let name = format!("enc:{}", job.label);
                     let _ = job.media;
                     handles.push(spawn(name, &shared, move |sh| run_encoder(job, rx, tx, sh)));

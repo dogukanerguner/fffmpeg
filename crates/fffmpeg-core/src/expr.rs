@@ -16,6 +16,8 @@ enum Node {
     Not(Box<Node>),
     Bin(u8, Box<Node>, Box<Node>),
     Call(Func, Vec<Node>),
+    /// A function of the caller (`p(x,y)` of `geq`, `val(ch)` of `aeval`): its index.
+    User(usize, Vec<Node>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -140,6 +142,8 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     vars: &'a [&'a str],
+    /// Functions of the caller: name and number of arguments.
+    funcs: &'a [(&'a str, usize)],
 }
 
 impl<'a> Parser<'a> {
@@ -231,6 +235,13 @@ impl<'a> Parser<'a> {
                 let r = self.term()?;
                 n = Node::Bin(b'+', Box::new(n), Box::new(r));
             } else if self.eat(b'-') {
+                // ffmpeg reads `2-20dB` as 2 + (-20 dB): the sign goes with the decibels
+                if self.db_literal_ahead() {
+                    self.i -= 1;
+                    let r = self.term()?;
+                    n = Node::Bin(b'+', Box::new(n), Box::new(r));
+                    continue;
+                }
                 let r = self.term()?;
                 n = Node::Bin(b'-', Box::new(n), Box::new(r));
             } else {
@@ -255,8 +266,40 @@ impl<'a> Parser<'a> {
             }
         }
     }
+    /// Is a number with a `dB` suffix next (`20dB`, `1.5e1dB`)?
+    fn db_literal_ahead(&mut self) -> bool {
+        self.ws();
+        let mut j = self.i;
+        let digits = |j: &mut usize, s: &[u8]| {
+            let start = *j;
+            while *j < s.len() && (s[*j].is_ascii_digit() || s[*j] == b'.') {
+                *j += 1;
+            }
+            *j > start
+        };
+        if !digits(&mut j, self.s) {
+            return false;
+        }
+        if j < self.s.len() && (self.s[j] == b'e' || self.s[j] == b'E') {
+            let mut k = j + 1;
+            if k < self.s.len() && (self.s[k] == b'+' || self.s[k] == b'-') {
+                k += 1;
+            }
+            if digits(&mut k, self.s) {
+                j = k;
+            }
+        }
+        self.s.get(j) == Some(&b'd') && self.s.get(j + 1) == Some(&b'B')
+    }
     fn unary(&mut self) -> Result<Node> {
         if self.eat(b'-') {
+            // the sign belongs to the decibels: -20dB is a tenth, not minus ten
+            if self.db_literal_ahead() {
+                return match self.number()? {
+                    Node::Num(v) => Ok(Node::Num(1.0 / v)),
+                    n => Ok(n),
+                };
+            }
             return Ok(Node::Neg(Box::new(self.unary()?)));
         }
         if self.eat(b'+') {
@@ -295,8 +338,11 @@ impl<'a> Parser<'a> {
                 }
                 let name = std::str::from_utf8(&self.s[start..self.i]).unwrap();
                 if self.peek() == Some(b'(') {
-                    let Some((f, min, max)) = func_by_name(name) else {
-                        return self.err(&format!("unknown function '{name}'"));
+                    let user = self.funcs.iter().position(|(n, _)| *n == name);
+                    let (f, min, max) = match (user, func_by_name(name)) {
+                        (Some(u), _) => (Func::Abs, self.funcs[u].1, self.funcs[u].1),
+                        (None, Some(f)) => f,
+                        (None, None) => return self.err(&format!("unknown function '{name}'")),
                     };
                     self.i += 1;
                     let mut args = Vec::new();
@@ -314,6 +360,9 @@ impl<'a> Parser<'a> {
                     }
                     if args.len() < min || args.len() > max {
                         return self.err(&format!("wrong number of arguments for '{name}'"));
+                    }
+                    if let Some(u) = user {
+                        return Ok(Node::User(u, args));
                     }
                     return Ok(Node::Call(f, args));
                 }
@@ -355,6 +404,14 @@ impl<'a> Parser<'a> {
             Ok(v) => v,
             Err(_) => return self.err("bad number"),
         };
+        // decibels: 10^(v/20)
+        if self.s.get(self.i) == Some(&b'd')
+            && self.s.get(self.i + 1) == Some(&b'B')
+            && !self.s.get(self.i + 2).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            self.i += 2;
+            return Ok(Node::Num(10f64.powf(v / 20.0)));
+        }
         // SI postfixes
         if let Some(&c) = self.s.get(self.i) {
             let next_is_ident =
@@ -392,10 +449,38 @@ impl<'a> Parser<'a> {
     }
 }
 
-struct State {
+/// What an expression keeps between evaluations: the variables of `st()` / `ld()` and
+/// the random generator. ffmpeg keeps them for the life of the expression, so
+/// `st(1, ld(1)+1)` counts across frames.
+#[derive(Clone, Debug)]
+pub struct ExprState {
     mem: [f64; 10],
     rng: u64,
 }
+
+impl Default for ExprState {
+    fn default() -> Self {
+        ExprState { mem: [0.0; 10], rng: 0x9E3779B97F4A7C15 }
+    }
+}
+
+impl ExprState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// The variable `ld(i)` reads.
+    pub fn var(&self, i: usize) -> f64 {
+        self.mem.get(i).copied().unwrap_or(f64::NAN)
+    }
+    pub fn set_var(&mut self, i: usize, v: f64) {
+        if let Some(m) = self.mem.get_mut(i) {
+            *m = v;
+        }
+    }
+}
+
+/// The caller's functions: index (in the list given to the parser) and arguments.
+type UserFn<'a> = &'a mut dyn FnMut(usize, &[f64]) -> f64;
 
 fn truthy(v: f64) -> bool {
     v != 0.0 && !v.is_nan()
@@ -404,7 +489,12 @@ fn b(v: bool) -> f64 {
     v as u8 as f64
 }
 
-fn eval(n: &Node, vars: &[f64], st: &mut State) -> f64 {
+struct Ctx<'a, 'b> {
+    s: &'a mut ExprState,
+    user: Option<UserFn<'b>>,
+}
+
+fn eval(n: &Node, vars: &[f64], st: &mut Ctx<'_, '_>) -> f64 {
     match n {
         Node::Num(v) => *v,
         Node::Var(i) => vars.get(*i).copied().unwrap_or(f64::NAN),
@@ -434,9 +524,20 @@ fn eval(n: &Node, vars: &[f64], st: &mut State) -> f64 {
                 _ => c, // ';'
             }
         }
+        Node::User(idx, args) => {
+            let mut v = [0.0f64; 8];
+            let n = args.len().min(8);
+            for (slot, a) in v.iter_mut().zip(args.iter()) {
+                *slot = eval(a, vars, st);
+            }
+            match st.user.as_mut() {
+                Some(f) => f(*idx, &v[..n]),
+                None => f64::NAN,
+            }
+        }
         Node::Call(f, args) => {
             use Func::*;
-            let a0 = |st: &mut State| eval(&args[0], vars, st);
+            let a0 = |st: &mut Ctx<'_, '_>| eval(&args[0], vars, st);
             match f {
                 If => {
                     if truthy(a0(st)) {
@@ -465,24 +566,24 @@ fn eval(n: &Node, vars: &[f64], st: &mut State) -> f64 {
                     let idx = a0(st);
                     let v = eval(&args[1], vars, st);
                     if idx >= 0.0 && idx < 10.0 {
-                        st.mem[idx as usize] = v;
+                        st.s.mem[idx as usize] = v;
                     }
                     v
                 }
                 Ld => {
                     let idx = a0(st);
                     if idx >= 0.0 && idx < 10.0 {
-                        st.mem[idx as usize]
+                        st.s.mem[idx as usize]
                     } else {
                         f64::NAN
                     }
                 }
                 Random => {
                     let idx = (a0(st).clamp(0.0, 9.0)) as usize;
-                    let mut s = st.mem[idx].to_bits() ^ st.rng;
+                    let mut s = st.s.mem[idx].to_bits() ^ st.s.rng;
                     s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                    st.rng = s;
-                    st.mem[idx] = f64::from_bits(s);
+                    st.s.rng = s;
+                    st.s.mem[idx] = f64::from_bits(s);
                     (s >> 11) as f64 / (1u64 << 53) as f64
                 }
                 Min => args.iter().map(|e| eval(e, vars, st)).fold(f64::INFINITY, f64::min),
@@ -565,7 +666,13 @@ impl Expr {
     /// Parse `s`. `vars` are the variable names; values are supplied to [`Expr::eval`]
     /// in the same order.
     pub fn parse(s: &str, vars: &[&str]) -> Result<Expr> {
-        let mut p = Parser { s: s.as_bytes(), i: 0, vars };
+        Self::parse_with(s, vars, &[])
+    }
+
+    /// Parse `s` with functions of the caller: `funcs` are their names and argument
+    /// counts; [`Expr::eval_full`] calls back with the index into this list.
+    pub fn parse_with(s: &str, vars: &[&str], funcs: &[(&str, usize)]) -> Result<Expr> {
+        let mut p = Parser { s: s.as_bytes(), i: 0, vars, funcs };
         let root = p.sequence()?;
         if p.peek().is_some() {
             return p.err("trailing characters");
@@ -576,8 +683,19 @@ impl Expr {
     /// Evaluate with the given variable values.
     pub fn eval(&self, values: &[f64]) -> f64 {
         debug_assert!(values.len() >= self.nvars);
-        let mut st = State { mem: [0.0; 10], rng: 0x9E3779B97F4A7C15 };
-        eval(&self.root, values, &mut st)
+        let mut st = ExprState::default();
+        eval(&self.root, values, &mut Ctx { s: &mut st, user: None })
+    }
+
+    /// Evaluate keeping the `st()` variables and the random state in `state`, as
+    /// ffmpeg does from one evaluation of an expression to the next.
+    pub fn eval_state(&self, values: &[f64], state: &mut ExprState) -> f64 {
+        eval(&self.root, values, &mut Ctx { s: state, user: None })
+    }
+
+    /// Evaluate with state and with the caller's functions (see [`Expr::parse_with`]).
+    pub fn eval_full(&self, values: &[f64], state: &mut ExprState, user: &mut dyn FnMut(usize, &[f64]) -> f64) -> f64 {
+        eval(&self.root, values, &mut Ctx { s: state, user: Some(user) })
     }
 
     /// Is the expression a plain constant?
@@ -588,7 +706,10 @@ impl Expr {
                 Node::Var(_) => false,
                 Node::Neg(a) | Node::Not(a) => c(a),
                 Node::Bin(_, a, b) => c(a) && c(b),
-                Node::Call(f, args) => !matches!(f, Func::Random | Func::Print) && args.iter().all(c),
+                Node::Call(f, args) => {
+                    !matches!(f, Func::Random | Func::Print | Func::St | Func::Ld) && args.iter().all(c)
+                }
+                Node::User(..) => false,
             }
         }
         c(&self.root)
@@ -605,6 +726,29 @@ pub fn eval_str(s: &str, vars: &[(&str, f64)]) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decibels_state_and_user_functions() {
+        assert!((eval_str("-20dB", &[]).unwrap() - 0.1).abs() < 1e-12);
+        assert!((eval_str("6dB*2", &[]).unwrap() - 2.0 * 10f64.powf(0.3)).abs() < 1e-12);
+        assert!((eval_str("2-20dB", &[]).unwrap() - 2.1).abs() < 1e-12);
+        assert_eq!(eval_str("2-20", &[]).unwrap(), -18.0);
+        assert_eq!(eval_str("3d", &[]).unwrap(), 0.30000000000000004);
+        // st() / ld() survive from one evaluation to the next
+        let e = Expr::parse("st(1, ld(1)+x)", &["x"]).unwrap();
+        let mut st = ExprState::new();
+        assert_eq!(e.eval_state(&[2.0], &mut st), 2.0);
+        assert_eq!(e.eval_state(&[3.0], &mut st), 5.0);
+        assert_eq!(st.var(1), 5.0);
+        assert!(!e.is_const());
+        // functions of the caller
+        let e = Expr::parse_with("p(X+1, 2)*2 + q()", &["X"], &[("p", 2), ("q", 0)]).unwrap();
+        let mut f = |i: usize, a: &[f64]| if i == 0 { a[0] * 10.0 + a[1] } else { 0.5 };
+        assert_eq!(e.eval_full(&[3.0], &mut st, &mut f), 84.5);
+        assert!(e.eval(&[3.0]).is_nan());
+        assert!(Expr::parse_with("p(1)", &[], &[("p", 2)]).is_err());
+        assert!(Expr::parse("p(1)", &[]).is_err());
+    }
+
     #[test]
     fn basics() {
         assert_eq!(eval_str("1+2*3", &[]).unwrap(), 7.0);
