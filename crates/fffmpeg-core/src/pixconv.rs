@@ -36,12 +36,18 @@ pub fn rgb8_layout(fmt: PixelFormat) -> Option<(usize, usize, usize, Option<usiz
         PixelFormat::Bgra => (2, 1, 0, Some(3), 4),
         PixelFormat::Argb => (1, 2, 3, Some(0), 4),
         PixelFormat::Abgr => (3, 2, 1, Some(0), 4),
+        PixelFormat::Bgr0 => (2, 1, 0, None, 4),
         _ => return None,
     })
 }
 
 fn layout(fmt: PixelFormat) -> Option<RgbLayout> {
     rgb8_layout(fmt).map(|(r, g, b, a, bpp)| RgbLayout { r, g, b, a, bpp })
+}
+
+/// The layout to write: the unused byte of `bgr0` is set like an opaque alpha channel.
+fn dst_layout(fmt: PixelFormat) -> Option<RgbLayout> {
+    layout(if fmt == PixelFormat::Bgr0 { PixelFormat::Bgra } else { fmt })
 }
 
 fn is_planar_yuv8(fmt: PixelFormat) -> bool {
@@ -137,7 +143,7 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
 fn convert_fast(src: &VideoFrame, dst: &mut VideoFrame, same_color: bool, same_matrix: bool) -> bool {
     let (sf, df) = (src.format, dst.format);
     let (w, h) = (src.width, src.height);
-    match (layout(sf), layout(df)) {
+    match (layout(sf), dst_layout(df)) {
         (None, Some(dl)) if is_planar_yuv8(sf) => yuv8_to_rgb8(src, dst, dl),
         (Some(sl), None) if is_planar_yuv8(df) => rgb8_to_yuv8(src, dst, sl),
         (Some(sl), Some(dl)) => rgb8_shuffle(src, dst, sl, dl),
@@ -843,7 +849,7 @@ fn pack(mut it: Inter, dst: &mut VideoFrame) -> Result<()> {
         }
         PixelKind::PackedRgb => {
             let s = dst.planes[0].stride;
-            if let Some((ro, go, bo, ao, bpp)) = rgb8_layout(fmt) {
+            if let Some(RgbLayout { r: ro, g: go, b: bo, a: ao, bpp }) = dst_layout(fmt) {
                 for y in 0..h {
                     let row = &mut dst.planes[0].data[y * s..(y + 1) * s];
                     for x in 0..w {

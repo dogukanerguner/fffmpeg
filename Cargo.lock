@@ -416,6 +416,7 @@ dependencies = [
  "fffmpeg-codecs-audio",
  "fffmpeg-codecs-video",
  "fffmpeg-core",
+ "fffmpeg-ffv1",
  "fffmpeg-formats",
  "fffmpeg-h264",
  "fffmpeg-image",
@@ -509,6 +510,14 @@ dependencies = [
 name = "fffmpeg-core"
 version = "0.1.1"
 dependencies = [
+ "rayon",
+]
+
+[[package]]
+name = "fffmpeg-ffv1"
+version = "0.1.1"
+dependencies = [
+ "fffmpeg-core",
  "rayon",
 ]
 

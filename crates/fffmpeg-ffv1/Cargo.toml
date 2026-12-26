@@ -1,0 +1,11 @@
+[package]
+name = "fffmpeg-ffv1"
+description = "FFFmpeg: Native FFV1 (lossless video, RFC 9043) encoder and decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true
+rayon.workspace = true

@@ -100,10 +100,11 @@ fn level(o: &Options, name: &str, levels: &[(f32, u8)], range: std::ops::RangeIn
 
 fn metadata(o: &Options) -> Result<Metadata> {
     const MODE: &[(&str, i64)] = &[("notindicated", 0), ("off", 1), ("on", 2)];
+    use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
     const FULL: [(f32, u8); 8] =
-        [(1.414_214, 0), (1.189_207, 1), (1.0, 2), (0.840_896, 3), (0.707_107, 4), (0.594_604, 5), (0.5, 6), (0.0, 7)];
-    let center = level(o, "center_mixlev", &[(0.707_107, 0), (0.594_604, 1), (0.5, 2)], 0.0..=1.0)?;
-    let surround = level(o, "surround_mixlev", &[(0.707_107, 0), (0.5, 1), (0.0, 2)], 0.0..=1.0)?;
+        [(SQRT_2, 0), (1.189_207, 1), (1.0, 2), (0.840_896, 3), (FRAC_1_SQRT_2, 4), (0.594_604, 5), (0.5, 6), (0.0, 7)];
+    let center = level(o, "center_mixlev", &[(FRAC_1_SQRT_2, 0), (0.594_604, 1), (0.5, 2)], 0.0..=1.0)?;
+    let surround = level(o, "surround_mixlev", &[(FRAC_1_SQRT_2, 0), (0.5, 1), (0.0, 2)], 0.0..=1.0)?;
     let mixing = choice(o, "mixing_level", &[], -1..=111)?;
     let room = choice(o, "room_type", &[("notindicated", 0), ("large", 1), ("small", 2)], -1..=2)?;
     let production = match (mixing, room) {
