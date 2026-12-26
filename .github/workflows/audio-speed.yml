@@ -83,6 +83,9 @@ jobs:
           same -i /tmp/as/f6.wav -af equalizer=f=1000:t=q:w=1:g=6 -c:a pcm_f32le
           same -i /tmp/as/f6.wav -af "bass=g=4,treble=g=-3:m=0.6,lowpass=f=4000" -c:a pcm_f32le
           same -i /tmp/as/f6.wav -af "highpass=f=200:c=FL|FR|LFE" -c:a pcm_f32le
+          same -i $M -af flanger
+          same -i /tmp/as/f6.wav -af flanger=delay=3:depth=5:regen=40:width=60:speed=2:shape=triangular:phase=70:interp=quadratic -c:a pcm_f32le
+          same -i $M -af flanger=delay=0:depth=0
           same -i $M -af "firequalizer=gain_entry='entry(100,3);entry(1000,-3)'"
           same -i $M -af superequalizer=1b=2:5b=0.5:12b=3
           "$HOME/fffmpeg-main" -v error -y -i $M -lavfi showspectrumpic=s=640x360 /dev/shm/sp_main.png || true
