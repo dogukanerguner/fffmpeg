@@ -18,6 +18,8 @@ pub struct MeBlock<'a> {
     /// Motion vector predictor (quarter samples).
     pub mvp: [i16; 2],
     pub lambda: u32,
+    /// SAD per sample above which the hexagon search is preceded by a wide one.
+    pub wide: u32,
     /// Inclusive motion vector limits in quarter samples.
     pub lo: [i32; 2],
     pub hi: [i32; 2],
@@ -100,7 +102,7 @@ impl MeBlock<'_> {
         let (mut bx, mut by) = clampf(self.mvp);
         let mut bcost = self.cost_full(bx, by);
         // Neighbouring blocks mostly agree: every candidate is tried once.
-        let mut tried = [(bx, by); 12];
+        let mut tried = [(bx, by); 14];
         let mut n_tried = 1;
         for &c in cands {
             let (cx, cy) = clampf(c);
@@ -147,7 +149,9 @@ impl MeBlock<'_> {
                 }
             }
             MeMethod::Hex | MeMethod::Umh => {
-                if method == MeMethod::Umh {
+                // Blocks that hardly any starting point predicts are worth a wide search.
+                let wide = bcost > (self.w * self.h) as u32 * self.wide;
+                if method == MeMethod::Umh || wide {
                     let mut best = (bx, by);
                     // Unsymmetrical cross.
                     let (cx, cy) = (bx, by);

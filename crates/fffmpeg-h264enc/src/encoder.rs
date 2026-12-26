@@ -76,7 +76,6 @@ struct Job {
     base_qp: f64,
     hint: Option<Arc<Est>>,
     hint_scale: [i32; 2],
-    col_dist: i64,
     st: Arc<MbState>,
     qp_mb: Vec<u8>,
     hdr: SliceHeader,
@@ -863,7 +862,6 @@ impl H264Encoder {
                 }
             }
         };
-        let col_dist = if slice_type == SLICE_P { inp.display - ref_ids[0][0] as i64 } else { 0 };
         let nmb = self.p.mb_w * self.p.mb_h;
         // ---- reference order and marking, in the terms of the slice header
         let max_num = 1i32 << self.p.log2_max_frame_num();
@@ -921,7 +919,6 @@ impl H264Encoder {
             base_qp,
             hint,
             hint_scale,
-            col_dist,
             hdr,
             stats: [0; 3],
             avg_qp: 26.0,
@@ -1115,7 +1112,7 @@ impl H264Encoder {
             mut rec,
             l0,
             l1,
-            col_dist,
+            ref_ids,
             st,
             qp_mb,
             hdr,
@@ -1154,7 +1151,7 @@ impl H264Encoder {
         }
         if is_ref {
             {
-                rec.col.dist = col_dist;
+                rec.col.dist = ref_ids.map(|l| l.iter().map(|&d| inp.display as i32 - d).collect());
                 let g = st.g;
                 for y in 0..g.mb_h * 4 {
                     for x in 0..g.mb_w * 4 {
@@ -1166,6 +1163,7 @@ impl H264Encoder {
                     for x in 0..g.mb_w * 2 {
                         let i = g.b8(x, y);
                         let r = st.refi[0].get(i);
+                        rec.col.list1[y * g.mb_w * 2 + x] = r < 0;
                         rec.col.ref_idx[y * g.mb_w * 2 + x] = if r < 0 { st.refi[1].get(i) } else { r };
                     }
                 }

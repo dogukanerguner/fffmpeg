@@ -330,9 +330,11 @@ impl<'a> MbEnc<'a> {
         let mut nzmask = 0u16;
         let mut total = 0u32;
         let mut score8 = [0u32; 4];
+        // Rate-distortion optimised quantisation has already dropped what is not worth it.
+        let dec8 = if self.rdoq { 0 } else { 4 };
         let (zs4, zs8) = (f.qt.zsad4[self.qp as usize], f.qt.zsad8[self.qp as usize]);
-        // For the skip test it is enough that they very likely do.
-        let zq = if dry { zs4 * 3 } else { zs4 };
+        // For the skip test of the fastest presets it is enough that they very likely do.
+        let zq = if dry { zs4 * f.p.skip_sad } else { zs4 };
         // SAD of the four 8x8 quadrants: small ones are known to quantise to nothing.
         let mut sad8 = [0u32; 4];
         for (b, s) in sad8.iter_mut().enumerate() {
@@ -382,7 +384,7 @@ impl<'a> MbEnc<'a> {
                     lv[k] = c.0[ZIGZAG8[k] as usize];
                 }
                 score8[b] = decimate_score(lv, &DECIMATE8);
-                if (score8[b] as f64) < crate::knob("D8", 4.0) {
+                if score8[b] < dec8 {
                     lv.fill(0);
                     score8[b] = 0;
                 } else {
@@ -425,7 +427,7 @@ impl<'a> MbEnc<'a> {
                     }
                 }
                 if any {
-                    if (score as f64) < if dry { 4.0 } else { crate::knob("D8", 4.0) } {
+                    if score < if dry { f.p.skip_score * 2 / 3 } else { dec8 } {
                         if !dry {
                             md.luma[64 * b..64 * b + 64].fill(0);
                         }
@@ -433,13 +435,13 @@ impl<'a> MbEnc<'a> {
                         cbp |= 1 << b;
                         total += score;
                     }
-                    if dry && total >= 6 {
+                    if dry && total >= f.p.skip_score {
                         return cbp;
                     }
                 }
             }
         }
-        if cbp != 0 && (total as f64) < if dry { 6.0 } else { crate::knob("D8", 4.0) * 1.5 } {
+        if cbp != 0 && total < if dry { f.p.skip_score } else { dec8 * 3 / 2 } {
             if !dry {
                 md.luma.fill(0);
             }
@@ -598,9 +600,15 @@ impl<'a> MbEnc<'a> {
     /// The look-ahead's vector for this macroblock (quarter samples), scaled to
     /// reference `r` of `list` by display distance.
     fn hint_mv(&self, list: usize, r: usize) -> Mv {
+        self.hint_at(list, r, 0, 0)
+    }
+
+    /// As [`MbEnc::hint_mv`], of the macroblock `dx`, `dy` further (inside the picture).
+    fn hint_at(&self, list: usize, r: usize, dx: usize, dy: usize) -> Mv {
         let f = self.f;
         let Some(h) = f.hint[list] else { return [0; 2] };
-        let mv = h[self.mby * f.st.g.mb_w + self.mbx];
+        let g = f.st.g;
+        let mv = h[(self.mby + dy).min(g.mb_h - 1) * g.mb_w + (self.mbx + dx).min(g.mb_w - 1)];
         let k = 4 * f.hint_scale[list];
         let (x, y) = (mv[0] as i32 * k, mv[1] as i32 * k);
         if r == 0 {
@@ -618,16 +626,16 @@ impl<'a> MbEnc<'a> {
     /// reference `r` of `list` by display distance.
     fn col_mv(&self, list: usize, r: usize) -> Mv {
         let f = self.f;
-        let c = f.refs[list][0];
-        let g = f.st.g;
-        let cref = c.col.ref_idx[(self.mby * 2) * g.mb_w * 2 + self.mbx * 2];
-        if cref < 0 || c.col.dist == 0 {
-            return [0; 2];
-        }
-        let mv = c.col.mv[(self.mby * 4 + 1) * g.mb_w * 4 + self.mbx * 4 + 1];
-        let d = (f.rec.display - f.refs[list][r].display) as i32;
-        let d0 = c.col.dist as i32 * (cref as i32 + 1);
-        [(mv[0] as i32 * d / d0).clamp(-8000, 8000) as i16, (mv[1] as i32 * d / d0).clamp(-8000, 8000) as i16]
+        let d = f.rec.display - f.refs[list][r].display;
+        f.refs[list][0].col.scaled(f.st.g.mb_w, self.mbx, self.mby, d)
+    }
+
+    /// The motion through this macroblock that the first list 1 picture of a B picture
+    /// had, scaled to reference `r` of `list`.
+    fn temporal_mv(&self, list: usize, r: usize) -> Mv {
+        let f = self.f;
+        let d = f.rec.display - f.refs[list][r].display;
+        f.refs[1][0].col.scaled(f.st.g.mb_w, self.mbx, self.mby, d)
     }
 
     /// Search one partition in one reference picture of `list`.
@@ -648,6 +656,7 @@ impl<'a> MbEnc<'a> {
             h: h4 * 4,
             mvp,
             lambda: self.lambda,
+            wide: p.me_wide,
             lo,
             hi,
         };
@@ -691,6 +700,7 @@ impl<'a> MbEnc<'a> {
         let idx = g.b4(self.mbx * 4, self.mby * 4);
         let mut best = Motion { cost: u32::MAX, ..skip_motion };
         let mut mv16s = [[0i16; 2]; 16];
+        let more = crate::knob("MC", 1.0) > 0.0;
         for r in 0..nref {
             let mvp = self.part_mvp(0, PART_16X16, 0, r as i8);
             let cands = [
@@ -702,6 +712,8 @@ impl<'a> MbEnc<'a> {
                 self.hint_mv(0, r),
                 self.col_mv(0, r),
                 st.mv[0].get(idx - g.s4 - 1),
+                if more { self.hint_at(0, r, 1, 0) } else { [0; 2] },
+                if more { self.hint_at(0, r, 0, 1) } else { [0; 2] },
             ];
             let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands);
             mv16s[r] = mv;
@@ -1203,6 +1215,7 @@ impl<'a> MbEnc<'a> {
         // ---- 16x16 from each list
         let idx = g.b4(self.mbx * 4, self.mby * 4);
         let mut uni = None;
+        let more = crate::knob("MC", 1.0) > 0.0;
         let mut lbest = [(0i8, [0i16; 2], [0i16; 2], u32::MAX); 2];
         for l in 0..2 {
             let nref = f.refs[l].len();
@@ -1215,6 +1228,10 @@ impl<'a> MbEnc<'a> {
                     st.mv[l].get(idx - g.s4 + 4),
                     direct.mv[l][0],
                     self.hint_mv(l, r),
+                    if more { self.temporal_mv(l, r) } else { [0; 2] },
+                    if more { self.hint_at(l, r, 1, 0) } else { [0; 2] },
+                    if more { self.hint_at(l, r, 0, 1) } else { [0; 2] },
+                    st.mv[l].get(idx - g.s4 - 1),
                 ];
                 let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands);
                 let cost = c + lambda * ref_bits(r, nref);

@@ -194,9 +194,25 @@ pub struct ColMotion {
     pub mv: Vec<[i16; 2]>,
     /// Per 8x8 block: reference index belonging to `mv` (-1 = intra).
     pub ref_idx: Vec<i8>,
-    /// Display distance to the picture's first list 0 reference (0 = none); a hint
-    /// for motion search only.
-    pub dist: i64,
+    /// Per 8x8 block: `mv` is of list 1 (only for motion search).
+    pub list1: Vec<bool>,
+    /// Signed display distances to the picture's references by list and index (only for
+    /// motion search).
+    pub dist: [Vec<i32>; 2],
+}
+
+impl ColMotion {
+    /// The motion of macroblock (`mbx`, `mby`), scaled to a display distance of `d`.
+    pub fn scaled(&self, mb_w: usize, mbx: usize, mby: usize, d: i64) -> [i16; 2] {
+        let i = mby * mb_w * 4 + mbx * 2;
+        let Ok(r) = usize::try_from(self.ref_idx[i]) else { return [0; 2] };
+        let d0 = self.dist[self.list1[i] as usize].get(r).copied().unwrap_or(0);
+        if d0 == 0 {
+            return [0; 2];
+        }
+        let mv = self.mv[(mby * 4 + 1) * mb_w * 4 + mbx * 4 + 1];
+        mv.map(|v| (v as i32 * d as i32 / d0).clamp(-8000, 8000) as i16)
+    }
 }
 
 /// A reconstructed picture: luma with its three half-sample planes, and chroma.
@@ -229,7 +245,12 @@ impl Recon {
             poc: 0,
             frame_num: 0,
             display: 0,
-            col: ColMotion { mv: vec![[0; 2]; mb_w * mb_h * 16], ref_idx: vec![-1; mb_w * mb_h * 4], dist: 0 },
+            col: ColMotion {
+                mv: vec![[0; 2]; mb_w * mb_h * 16],
+                ref_idx: vec![-1; mb_w * mb_h * 4],
+                list1: vec![false; mb_w * mb_h * 4],
+                dist: [Vec::new(), Vec::new()],
+            },
             avg_qp: 0.0,
             rc_qp: 0.0,
             is_idr: false,

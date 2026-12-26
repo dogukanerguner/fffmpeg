@@ -73,12 +73,19 @@ pub struct Params {
     pub me_range: i32,
     /// Sub-sample refinement effort, 0..=9.
     pub subme: u8,
+    /// SAD per sample of the best starting point above which a block gets a wide search.
+    pub me_wide: u32,
     pub p8x8: bool,
     pub i4x4: bool,
     pub i8x8: bool,
     pub b8x8: bool,
     /// 0 off, 1 final encode, 2 everywhere.
     pub trellis: u8,
+    /// The early skip test takes the residual of a 4x4 block for nothing when its SAD
+    /// is this many times the one that surely quantises to zero, and ...
+    pub skip_sad: u32,
+    /// ... of the macroblock when its decimation score is below this.
+    pub skip_score: u32,
     /// How much of the mode decision is made by rate-distortion cost (with `rd`):
     /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
     /// transform sizes; 3 also the motion vectors.
@@ -458,7 +465,7 @@ impl Params {
             pb_factor: 1.3,
             qcomp: 0.6,
             aq_strength: 1.0,
-            chroma_qp_offset: 0,
+            chroma_qp_offset: crate::knob("CQ", if psy && pi >= 4 { -2.0 } else { 0.0 }) as i32,
             me: [
                 MeMethod::Dia,
                 MeMethod::Dia,
@@ -473,12 +480,15 @@ impl Params {
             ][pi],
             me_range: [4, 16, 16, 16, 16, 16, 16, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
+            me_wide: crate::knob("WT", [255, 255, 12, 10, 8, 8, 6, 4, 4, 4][pi] as f64) as u32,
             p8x8: pi >= 1,
             i4x4: true,
             i8x8: true,
             b8x8: pi >= crate::knob("B8P", 1.0) as usize,
             // Measured: 2 % better in PSNR, 1 % worse in SSIM for a third more time, so opt-in only.
-            trellis: crate::knob("TR", 0.0) as u8,
+            trellis: crate::knob("TR", [0, 0, 0, 0, 0, 1, 1, 2, 2, 2][pi] as f64) as u8,
+            skip_sad: crate::knob("ZM", [3, 3, 1, 1, 1, 1, 1, 1, 1, 1][pi] as f64) as u32,
+            skip_score: crate::knob("FT", [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi] as f64) as u32,
             deblock: true,
             deblock_alpha: 0,
             deblock_beta: 0,
