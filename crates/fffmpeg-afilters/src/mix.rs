@@ -455,12 +455,27 @@ impl ACrossFade {
                 }
                 let head = self.waiting[nxt].take(k, self.channels);
                 let kf = k.max(1) as f64;
-                let g_out: Vec<f32> = (0..k).map(|i| fade_gain(self.c1, (k - 1 - i) as f64 / kf) as f32).collect();
-                let g_in: Vec<f32> = (0..k).map(|i| fade_gain(self.c2, i as f64 / kf) as f32).collect();
-                let mixed: Vec<Vec<f32>> = (0..self.channels)
-                    .map(|c| (0..k).map(|i| tail[c][pre + i] * g_out[i] + head[c][i] * g_in[i]).collect())
-                    .collect();
-                self.emit(mixed, out);
+                // mixed into the tail, a stretch of gains at a time: a long fade
+                // needs no memory of its own
+                const RUN: usize = 1024;
+                let (mut g_out, mut g_in) = ([0f32; RUN], [0f32; RUN]);
+                for from in (0..k).step_by(RUN) {
+                    let m = RUN.min(k - from);
+                    for (j, (o, i)) in g_out[..m].iter_mut().zip(&mut g_in[..m]).enumerate() {
+                        *o = fade_gain(self.c1, (k - 1 - (from + j)) as f64 / kf) as f32;
+                        *i = fade_gain(self.c2, (from + j) as f64 / kf) as f32;
+                    }
+                    for (t, h) in tail.iter_mut().zip(&head) {
+                        let (t, h) = (&mut t[pre + from..pre + from + m], &h[from..from + m]);
+                        for (((t, h), o), i) in t.iter_mut().zip(h).zip(&g_out[..m]).zip(&g_in[..m]) {
+                            *t = *t * o + h * i;
+                        }
+                    }
+                }
+                for t in &mut tail {
+                    t.drain(..pre);
+                }
+                self.emit(tail, out);
             } else {
                 let k = tail_n.min(self.ns);
                 let pre = tail_n - k;
