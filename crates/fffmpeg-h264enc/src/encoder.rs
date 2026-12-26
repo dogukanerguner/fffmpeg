@@ -43,12 +43,45 @@ struct Verifier {
     next: i64,
 }
 
+/// What the entropy coder hands back: the slice data and the CABAC context states
+/// at its end.
+type Coded = (Vec<u8>, Box<crate::cabac::States>);
+
+/// A picture whose packet is not out yet.
+struct Pending {
+    /// Position in coding order.
+    coded: u64,
+    /// The slice, unless the entropy stage still has it.
+    slice: Option<Coded>,
+    slice_type: u8,
+    idr: bool,
+    display: i64,
+    qp: i32,
+    avg_qp: f64,
+    cost: u64,
+    stats: [u64; 3],
+    hist: [u32; 8],
+    pts: i64,
+    dts: i64,
+    duration: i64,
+}
+
 pub struct H264Encoder {
-    p: Params,
+    p: Arc<Params>,
     params: CodecParameters,
-    st: MbState,
+    /// Macroblock state, one for the picture being analysed and one for the picture
+    /// before it, which the entropy stage may still be reading.
+    sts: [Arc<MbState>; 2],
+    /// Pictures coded so far.
+    coded: u64,
+    /// Entropy coding beside the analysis of the next picture (with threads, and
+    /// when rate control can do without the size of the picture).
+    stage: Option<par::Stage<Coded>>,
+    pending: VecDeque<Pending>,
+    /// Context states of coded pictures (coding position, slice type) that are not
+    /// in `ctx_est` yet.
+    ctx_staged: Vec<(u64, u8, Box<crate::cabac::States>)>,
     dsp: Dsp,
-    cabac: CabacEncoder,
     qp_mb: Vec<u8>,
     queue: VecDeque<InFrame>,
     next_display: i64,
@@ -85,7 +118,12 @@ pub struct H264Encoder {
     anchor_low: Option<Arc<LowRes>>,
     anchor: Option<i64>,
     print_stats: bool,
-    /// CABAC context states at the end of the last picture of each slice type.
+    /// Wall-clock time per stage (printed with `FFFH264_TIMES`): load, low resolution
+    /// and adjacent estimate, analysis, entropy + filter, everything.
+    times: Option<[std::time::Duration; 5]>,
+    /// CABAC context states at the end of the last picture of each slice type, of the
+    /// pictures at least two before the current one in coding order (the one right
+    /// before it may still be in the entropy stage).
     ctx_est: [Option<Box<crate::cabac::States>>; 3],
 }
 
@@ -98,7 +136,7 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
 
 impl H264Encoder {
     pub fn new(cfg: &EncoderConfig) -> Result<H264Encoder> {
-        let p = Params::from_config(cfg)?;
+        let p = Arc::new(Params::from_config(cfg)?);
         let mut headers = Vec::new();
         write_nal(&mut headers, true, true, 3, 7, &headers::sps(&p));
         write_nal(&mut headers, true, true, 3, 8, &headers::pps(&p));
@@ -140,6 +178,14 @@ impl H264Encoder {
             None
         };
         let rc = RateCtl::new(&p);
+        let stage = if threads.is_some() && !rc.needs_bits() {
+            Some(
+                par::Stage::new("fffh264-entropy")
+                    .map_err(|e| Error::invalid(format!("libfffh264: cannot start threads: {e}")))?,
+            )
+        } else {
+            None
+        };
         let use_est = p.scenecut > 0
             || (p.b_adapt && p.bframes > 0)
             || (p.mbtree && !matches!(p.rc, RateControl::Cqp(_)))
@@ -155,9 +201,13 @@ impl H264Encoder {
             anchor: None,
             ctx_est: [None, None, None],
             print_stats: std::env::var_os("FFFH264_STATS").is_some(),
-            st: MbState::new(p.mb_w, p.mb_h),
+            times: std::env::var_os("FFFH264_TIMES").map(|_| Default::default()),
+            sts: [Arc::new(MbState::new(p.mb_w, p.mb_h)), Arc::new(MbState::new(p.mb_w, p.mb_h))],
+            coded: 0,
+            stage,
+            pending: VecDeque::new(),
+            ctx_staged: Vec::new(),
             dsp: Dsp::best(),
-            cabac: CabacEncoder::new(),
             qp_mb: vec![26; p.mb_w * p.mb_h],
             queue: VecDeque::new(),
             next_display: 0,
@@ -325,6 +375,7 @@ impl H264Encoder {
     fn enqueue(&mut self, pic: Picture, pts: i64, duration: i64) -> Result<()> {
         let display = self.next_display;
         let want_aq = self.p.aq_strength > 0.0 && !matches!(self.p.rc, RateControl::Cqp(_));
+        let t0 = std::time::Instant::now();
         let (mut low, mut adj) = (None, None);
         if self.use_est || want_aq {
             let mut k = 0;
@@ -356,6 +407,9 @@ impl H264Encoder {
                 self.last_low = Some(l.clone());
             }
             low = Some(l);
+        }
+        if let Some(t) = &mut self.times {
+            t[1] += t0.elapsed();
         }
         self.queue.push_back(InFrame { pic, low, adj, ests: Vec::new(), display, pts, duration });
         self.next_display += 1;
@@ -445,6 +499,23 @@ impl H264Encoder {
 
     fn encode(&mut self, inp: InFrame, slice_type: u8, idr: bool, tree: Option<Vec<f32>>, cost: u64) -> Result<()> {
         let is_ref = slice_type != SLICE_B;
+        // At most the picture right before this one stays with the entropy stage: the
+        // one before that used the state this picture is about to overwrite.
+        while self.pending.len() > 1 {
+            self.finish_one()?;
+        }
+        let coded = self.coded;
+        self.coded += 1;
+        let mut i = 0;
+        while i < self.ctx_staged.len() {
+            if self.ctx_staged[i].0 + 2 <= coded {
+                let (_, t, states) = self.ctx_staged.remove(i);
+                self.ctx_est[t as usize] = Some(states);
+            } else {
+                i += 1;
+            }
+        }
+        let st = self.sts[(coded & 1) as usize].clone();
         if idr {
             for r in self.dpb.drain(..) {
                 if let Ok(r) = Arc::try_unwrap(r) {
@@ -521,7 +592,8 @@ impl H264Encoder {
         let scaled_hint = hint_scale != [1; 2];
         let col_dist = if slice_type == SLICE_P { inp.display - ref_ids[0][0] as i64 } else { 0 };
         let mut tries = 0;
-        let (rbsp, qp, stats, avg_qp) = loop {
+        let (slice, qp, stats, avg_qp) = loop {
+            let t_an = std::time::Instant::now();
             let mut sum = 0i64;
             for i in 0..nmb {
                 let mut q = base_qp as f32;
@@ -561,7 +633,7 @@ impl H264Encoder {
             {
                 let fe = FrameEnc {
                     p: &self.p,
-                    st: &self.st,
+                    st: &st,
                     slice_type,
                     src: &inp.pic,
                     rec: &rec,
@@ -590,12 +662,16 @@ impl H264Encoder {
                     },
                 );
             }
-            let qp_sum = slice::resolve_qp(&self.st, qp);
+            let t_post = std::time::Instant::now();
+            let d_an = t_post - t_an;
+            let qp_sum = slice::resolve_qp(&st, qp);
             let avg_qp = qp_sum as f64 / nmb as f64;
             // ---- entropy coding, with the in-loop filter running next to it
             let hpel = self.p.subme > 0;
+            // A picture nothing refers to is only filtered when somebody looks at it.
+            let filter = self.p.deblock && (is_ref || self.dump.is_some() || self.verifier.is_some());
             let post = |st: &MbState, rec: &Recon, threads: Option<&par::Pool>| {
-                if self.p.deblock {
+                if filter {
                     let db = Deblock {
                         st,
                         rec,
@@ -621,84 +697,56 @@ impl H264Encoder {
                     }
                 }
             };
-            let rbsp = if self.rc.vbv || self.threads.is_none() {
-                let rbsp = slice::write_slice(&self.p, &self.st, &hdr, &mut self.cabac);
-                if self.rc.overflows(rbsp.len() as u64 * 8) && tries < 4 && base_qp < self.p.qmax as f64 {
+            let write = |p: &Params, st: &MbState| -> Coded {
+                let mut cabac = CabacEncoder::new();
+                let rbsp = slice::write_slice(p, st, &hdr, &mut cabac);
+                (rbsp, Box::new(cabac.states))
+            };
+            let slice = if self.rc.vbv || self.threads.is_none() {
+                let slice = write(&self.p, &st);
+                let bits = slice.0.len() as u64 * 8;
+                if self.rc.overflows(bits) && tries < 4 && base_qp < self.p.qmax as f64 {
                     tries += 1;
-                    base_qp = (base_qp + self.rc.retry_step(rbsp.len() as u64 * 8)).min(self.p.qmax as f64);
+                    base_qp = (base_qp + self.rc.retry_step(bits)).min(self.p.qmax as f64);
                     continue;
                 }
-                post(&self.st, &rec, self.threads.as_deref());
-                rbsp
+                post(&st, &rec, self.threads.as_deref());
+                Some(slice)
+            } else if let Some(stage) = &self.stage {
+                let (p, st2) = (self.p.clone(), st.clone());
+                stage.submit(move || {
+                    let mut cabac = CabacEncoder::new();
+                    let rbsp = slice::write_slice(&p, &st2, &hdr, &mut cabac);
+                    (rbsp, Box::new(cabac.states))
+                });
+                post(&st, &rec, self.threads.as_deref());
+                None
             } else {
                 let pool = self.threads.as_deref().unwrap();
-                let (p, st, cabac) = (&self.p, &self.st, &mut self.cabac);
-                let (rbsp, _) = pool.join(|| slice::write_slice(p, st, &hdr, cabac), || post(st, &rec, Some(pool)));
-                rbsp
+                let (slice, _) = pool.join(|| write(&self.p, &st), || post(&st, &rec, Some(pool)));
+                Some(slice)
             };
+            if let Some(t) = &mut self.times {
+                t[2] += d_an;
+                t[3] += t_post.elapsed();
+            }
             let stats =
                 [stats[0].load(Ordering::Relaxed), stats[1].load(Ordering::Relaxed), stats[2].load(Ordering::Relaxed)];
-            break (rbsp, qp, stats, avg_qp);
+            break (slice, qp, stats, avg_qp);
         };
         drop((l0, l1));
-        if self.p.cabac {
-            self.ctx_est[slice_type as usize] = Some(Box::new(self.cabac.states));
-        }
         rec.avg_qp = avg_qp as f32;
-        self.rc.update(slice_type, rbsp.len() as u64 * 8, avg_qp, cost);
+        let mut hist = [0u32; 8];
         if self.print_stats {
-            let mut hist = [0u32; 8];
             for i in 0..nmb {
-                let md = self.st.mb.at(i);
+                let md = st.mb.at(i);
                 hist[if md.class == INTER {
                     3 + md.part.min(3) as usize
                 } else {
                     [0, 1, 2, 0, 7, 7][md.class as usize]
                 }] += 1;
             }
-            eprintln!(
-                "frame {:4} {} qp {:2} ({:5.2}) bytes {:7} la {:8} intra {:5} skip {:5} cost {:9} [i4 {} i8 {} i16 {} 16x16 {} 16x8 {} 8x16 {} 8x8 {} skip/direct {}]",
-                inp.display,
-                if idr { "IDR" } else { ["P", "B", "I"][slice_type as usize] },
-                qp,
-                avg_qp,
-                rbsp.len(),
-                cost,
-                stats[0],
-                stats[1],
-                stats[2],
-                hist[0],
-                hist[1],
-                hist[2],
-                hist[3],
-                hist[4],
-                hist[5],
-                hist[6],
-                hist[7]
-            );
         }
-
-        // ---- packet
-        let annexb = self.p.annexb;
-        let mut data = Vec::with_capacity(rbsp.len() + rbsp.len() / 100 + 64);
-        if self.p.aud {
-            let pic_type = match slice_type {
-                SLICE_I => 0u8,
-                SLICE_P => 1,
-                _ => 2,
-            };
-            write_nal(&mut data, annexb, true, 0, 9, &[(pic_type << 5) | 0x10]);
-        }
-        if idr && annexb {
-            data.extend_from_slice(&self.headers);
-        }
-        let ref_idc = match slice_type {
-            SLICE_I => 3,
-            SLICE_P => 2,
-            _ => 0,
-        };
-        let first_nal = data.is_empty();
-        write_nal(&mut data, annexb, first_nal, ref_idc, if idr { 5 } else { 1 }, &rbsp);
 
         // ---- reference storage
         if self.dump.is_some() || self.verifier.is_some() {
@@ -718,15 +766,15 @@ impl H264Encoder {
         if is_ref {
             {
                 rec.col.dist = col_dist;
-                let g = self.st.g;
+                let g = st.g;
                 for y in 0..g.mb_h * 4 {
                     for x in 0..g.mb_w * 4 {
-                        rec.col.mv[y * g.mb_w * 4 + x] = self.st.mv[0].get(g.b4(x, y));
+                        rec.col.mv[y * g.mb_w * 4 + x] = st.mv[0].get(g.b4(x, y));
                     }
                 }
                 for y in 0..g.mb_h * 2 {
                     for x in 0..g.mb_w * 2 {
-                        rec.col.ref_idx[y * g.mb_w * 2 + x] = self.st.refi[0].get(g.b8(x, y));
+                        rec.col.ref_idx[y * g.mb_w * 2 + x] = st.refi[0].get(g.b8(x, y));
                     }
                 }
             }
@@ -754,18 +802,92 @@ impl H264Encoder {
             self.pts_fifo.pop_front().unwrap_or(inp.pts)
         };
         self.packets_out += 1;
+        self.pending.push_back(Pending {
+            coded,
+            slice,
+            slice_type,
+            idr,
+            display: inp.display,
+            qp,
+            avg_qp,
+            cost,
+            stats,
+            hist,
+            pts: inp.pts,
+            dts: dts.min(inp.pts),
+            duration: inp.duration,
+        });
+        if self.stage.is_none() {
+            self.finish_one()?;
+        }
+        self.pics.push(inp.pic);
+        self.retired.extend(inp.low);
+        Ok(())
+    }
+
+    /// Turn the oldest pending picture into a packet; waits for its slice.
+    fn finish_one(&mut self) -> Result<()> {
+        let Some(mut f) = self.pending.pop_front() else { return Ok(()) };
+        let (rbsp, states) = match f.slice.take() {
+            Some(s) => s,
+            None => self.stage.as_ref().expect("a slice is only missing with an entropy stage").collect(),
+        };
+        if self.p.cabac {
+            self.ctx_staged.push((f.coded, f.slice_type, states));
+        }
+        self.rc.update(f.slice_type, rbsp.len() as u64 * 8, f.avg_qp, f.cost);
+        if self.print_stats {
+            eprintln!(
+                "frame {:4} {} qp {:2} ({:5.2}) bytes {:7} la {:8} intra {:5} skip {:5} cost {:9} [i4 {} i8 {} i16 {} 16x16 {} 16x8 {} 8x16 {} 8x8 {} skip/direct {}]",
+                f.display,
+                if f.idr { "IDR" } else { ["P", "B", "I"][f.slice_type as usize] },
+                f.qp,
+                f.avg_qp,
+                rbsp.len(),
+                f.cost,
+                f.stats[0],
+                f.stats[1],
+                f.stats[2],
+                f.hist[0],
+                f.hist[1],
+                f.hist[2],
+                f.hist[3],
+                f.hist[4],
+                f.hist[5],
+                f.hist[6],
+                f.hist[7]
+            );
+        }
+        let annexb = self.p.annexb;
+        let mut data = Vec::with_capacity(rbsp.len() + rbsp.len() / 100 + 64);
+        if self.p.aud {
+            let pic_type = match f.slice_type {
+                SLICE_I => 0u8,
+                SLICE_P => 1,
+                _ => 2,
+            };
+            write_nal(&mut data, annexb, true, 0, 9, &[(pic_type << 5) | 0x10]);
+        }
+        if f.idr && annexb {
+            data.extend_from_slice(&self.headers);
+        }
+        let ref_idc = match f.slice_type {
+            SLICE_I => 3,
+            SLICE_P => 2,
+            _ => 0,
+        };
+        let first_nal = data.is_empty();
+        write_nal(&mut data, annexb, first_nal, ref_idc, if f.idr { 5 } else { 1 }, &rbsp);
         let mut pkt = Packet::new(0, data);
-        pkt.pts = Some(inp.pts);
-        pkt.dts = Some(dts.min(inp.pts));
-        pkt.duration = inp.duration;
+        pkt.pts = Some(f.pts);
+        pkt.dts = Some(f.dts);
+        pkt.duration = f.duration;
         pkt.time_base = self.p.time_base;
-        pkt.key = idr;
+        pkt.key = f.idr;
         if self.verifier.is_some() {
             self.verify(&pkt, false)?;
         }
         self.out.push_back(pkt);
-        self.pics.push(inp.pic);
-        self.retired.extend(inp.low);
         Ok(())
     }
 
@@ -838,7 +960,11 @@ impl Encoder for H264Encoder {
         let Frame::Video(v) = frame else {
             return Err(Error::arg("libfffh264: expected a video frame"));
         };
+        let t_all = std::time::Instant::now();
         let pic = self.load(v)?;
+        if let Some(t) = &mut self.times {
+            t[0] += t_all.elapsed();
+        }
         let valid_tb = v.time_base.num > 0 && v.time_base.den > 0;
         let pts = match v.pts {
             Some(p) if valid_tb => rescale(p, v.time_base, self.p.time_base),
@@ -852,7 +978,11 @@ impl Encoder for H264Encoder {
         };
         self.next_pts = pts.saturating_add(duration);
         self.pts_fifo.push_back(pts);
-        self.enqueue(pic, pts, duration)
+        let r = self.enqueue(pic, pts, duration);
+        if let Some(t) = &mut self.times {
+            t[4] += t_all.elapsed();
+        }
+        r
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
@@ -865,8 +995,25 @@ impl Encoder for H264Encoder {
 
     fn flush(&mut self) -> Result<()> {
         if !self.eof {
+            let t0 = std::time::Instant::now();
             self.process(true)?;
+            while !self.pending.is_empty() {
+                self.finish_one()?;
+            }
             self.eof = true;
+            if let Some(t) = &mut self.times {
+                t[4] += t0.elapsed();
+                let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+                eprintln!(
+                    "libfffh264 times (ms): load {:.0}, low resolution {:.0}, analysis {:.0}, entropy + filter {:.0}, decisions and rest {:.0}, all {:.0}",
+                    ms(t[0]),
+                    ms(t[1]),
+                    ms(t[2]),
+                    ms(t[3]),
+                    ms(t[4].saturating_sub(t[0] + t[1] + t[2] + t[3])),
+                    ms(t[4])
+                );
+            }
             if self.verifier.is_some() {
                 let dummy = Packet::new(0, Vec::new());
                 self.verify(&dummy, true)?;

@@ -95,6 +95,11 @@ impl RateCtl {
         }
     }
 
+    /// The size of a picture matters for the QP of the next one.
+    pub fn needs_bits(&self) -> bool {
+        self.vbv || matches!(self.mode, RateControl::Abr(_))
+    }
+
     /// QP of the next picture (before adaptive offsets). `cost` is the look-ahead cost
     /// of the picture for its type.
     pub fn frame_qp(&mut self, slice_type: u8, cost: u64) -> f64 {

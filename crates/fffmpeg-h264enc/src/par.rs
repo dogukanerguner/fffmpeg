@@ -204,83 +204,90 @@ impl Pool {
     }
 }
 
+type StageJob<R> = Box<dyn FnOnce() -> R + Send>;
+
+/// One thread that runs jobs in the order they are handed in, for a stage of work
+/// that must not hold up the caller. The results come back in the same order.
+pub struct Stage<R: Send + 'static> {
+    jobs: Option<std::sync::mpsc::Sender<StageJob<R>>>,
+    results: std::sync::mpsc::Receiver<std::thread::Result<R>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl<R: Send + 'static> Stage<R> {
+    pub fn new(name: &str) -> std::io::Result<Stage<R>> {
+        let (jobs, todo) = std::sync::mpsc::channel::<StageJob<R>>();
+        let (done, results) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
+            for job in todo {
+                if done.send(catch_unwind(AssertUnwindSafe(job))).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Stage { jobs: Some(jobs), results, thread: Some(thread) })
+    }
+
+    /// Queue a job.
+    pub fn submit(&self, job: impl FnOnce() -> R + Send + 'static) {
+        // The thread only ends when the sender is gone.
+        let _ = self.jobs.as_ref().expect("the stage is open").send(Box::new(job));
+    }
+
+    /// The result of the oldest job not yet collected; waits for it. A panic of the
+    /// job continues here.
+    pub fn collect(&self) -> R {
+        match self.results.recv() {
+            Ok(Ok(r)) => r,
+            Ok(Err(panic)) => resume_unwind(panic),
+            Err(_) => panic!("the stage thread is gone"),
+        }
+    }
+}
+
+impl<R: Send + 'static> Drop for Stage<R> {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// How far a row stays behind the row above: the above-right neighbour must be done.
 const LAG: usize = 2;
 
-/// How long a waiting row keeps looking before it goes to sleep. The row above
-/// normally delivers within one macroblock's time; a row that is still not there
-/// after this long belongs to a thread that lost its processor, and then sleeping is
-/// right: a thread that merely yields goes to the back of the run queue on a busy
-/// machine, and one that keeps spinning takes the processor from the row it waits for.
+/// How long a worker without a row keeps looking before it goes to sleep. Work
+/// normally turns up within a few macroblocks' time; when it does not, the rows are
+/// with threads that lost their processors, and then sleeping is right: a thread that
+/// merely yields goes to the back of the run queue on a busy machine, and one that
+/// keeps spinning takes the processor from the threads it waits for.
 const SPIN_TIME: std::time::Duration = std::time::Duration::from_micros(100);
 
-/// How many macroblocks beyond the one it needs a sleeping row asks for, so that it
-/// wakes up to a stretch of work.
-const BATCH: usize = 8;
+/// The longest a sleeping worker stays asleep: wake-ups are not guaranteed (the
+/// sleeper count is read without the lock), this bounds what a missed one costs.
+const NAP: std::time::Duration = std::time::Duration::from_micros(300);
 
-/// Progress of one macroblock row and the row below waiting for it.
+/// A row publishes its progress every so many macroblocks (and when its worker lets
+/// go of it): the cache line that holds the counter then stops travelling between
+/// processors all the time.
+const STRIDE: usize = 4;
+
+/// A worker only takes up a row that has this many macroblocks ready (less in narrow
+/// pictures), so that it does not change rows after every macroblock.
+const RUN: usize = 8;
+
+/// How many macroblocks a worker does before it gives its row up for reassignment.
+const STRETCH: usize = 16;
+
+/// Progress of one macroblock row. Aligned so that two rows never share a cache line.
 #[derive(Default)]
+#[repr(align(128))]
 struct Row {
-    /// Macroblocks done.
+    /// Macroblocks done, as far as published.
     done: AtomicUsize,
-    /// Progress the sleeping row below wants to be woken at (0: nobody sleeps).
-    wanted: AtomicUsize,
-    lock: Mutex<()>,
-    wake: Condvar,
-}
-
-impl Row {
-    /// Record that `n` macroblocks of the row are done.
-    #[inline(always)]
-    fn advance(&self, n: usize) {
-        // `SeqCst` on both sides: either this load sees the sleeper's request or the
-        // sleeper's check sees this progress.
-        self.done.store(n, Ordering::SeqCst);
-        let wanted = self.wanted.load(Ordering::SeqCst);
-        if wanted != 0 && n >= wanted {
-            // Taking the lock orders the notification after the sleeper's `wait`.
-            drop(self.lock.lock());
-            self.wake.notify_one();
-        }
-    }
-
-    /// Wait until `need` macroblocks of the row (which has `w`) are done. Returns
-    /// false when another worker failed.
-    #[inline(always)]
-    fn wait_for(&self, need: usize, w: usize, failed: &AtomicBool) -> bool {
-        let mut spins = 0u32;
-        let mut since = None;
-        loop {
-            if self.done.load(Ordering::Acquire) >= need {
-                return true;
-            }
-            spins += 1;
-            if !spins.is_multiple_of(64) {
-                std::hint::spin_loop();
-                continue;
-            }
-            let start = *since.get_or_insert_with(std::time::Instant::now);
-            if start.elapsed() < SPIN_TIME {
-                continue;
-            }
-            if failed.load(Ordering::Acquire) {
-                return false;
-            }
-            let target = (need + BATCH).min(w);
-            let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            self.wanted.store(target, Ordering::SeqCst);
-            while self.done.load(Ordering::SeqCst) < target && !failed.load(Ordering::Acquire) {
-                // The timeout only bounds how long a failure elsewhere goes unnoticed.
-                guard = self
-                    .wake
-                    .wait_timeout(guard, std::time::Duration::from_millis(20))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            }
-            self.wanted.store(0, Ordering::SeqCst);
-            since = None;
-        }
-    }
+    /// A worker is on the row.
+    busy: AtomicBool,
 }
 
 struct Abort<'a>(&'a AtomicBool);
@@ -295,8 +302,12 @@ impl Drop for Abort<'_> {
 
 /// Call `f(ctx, x, y)` for every macroblock of a `w`x`h` grid such that `(x, y)` only
 /// runs after `(x - 1, y)` and `(x + 1, y - 1)` (and everything before those) are
-/// done. Every worker makes its own context with `init` and hands it to `done` when
-/// it has no more rows. Without a pool everything runs on the calling thread.
+/// done. Every worker makes its own context with `init` and hands it to `done` at the
+/// end; a context carries nothing from one call of `f` to the next that the result
+/// depends on, because the rows change hands: a worker stays on a row for as long as
+/// the row above allows and then takes the topmost row that has work, so a slow
+/// processor (or a thread that lost its processor) holds up its stretch of a row and
+/// not everything below it. Without a pool everything runs on the calling thread.
 ///
 /// The order of the calls differs between runs, the set of calls and what each of
 /// them may observe do not.
@@ -319,24 +330,105 @@ pub fn wavefront<C>(
         done(c);
         return;
     }
+    let run = (w / (workers + 1)).clamp(1, RUN);
+    let stride = STRIDE.min(run);
     let rows: Vec<Row> = (0..h).map(|_| Row::default()).collect();
-    let next = AtomicUsize::new(0);
+    let first = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
+    let sleepers = AtomicUsize::new(0);
+    let lock = Mutex::new(());
+    let wake = Condvar::new();
+    // One past the last macroblock of row `y` that may run now.
+    let ready = |y: usize| -> usize {
+        if y == 0 {
+            return w;
+        }
+        let above = rows[y - 1].done.load(Ordering::Acquire);
+        if above == w {
+            w
+        } else {
+            above.saturating_sub(LAG - 1)
+        }
+    };
+    let nudge = || {
+        if sleepers.load(Ordering::Relaxed) > 0 {
+            wake.notify_one();
+        }
+    };
     let work = || {
         let _guard = Abort(&failed);
         let mut c = init();
+        let mut looks = 0u32;
+        let mut since = None;
         loop {
-            let y = next.fetch_add(1, Ordering::Relaxed);
-            if y >= h {
+            let mut top = first.load(Ordering::Relaxed);
+            while top < h && rows[top].done.load(Ordering::Acquire) == w {
+                top += 1;
+            }
+            if top >= h {
                 break;
             }
-            for x in 0..w {
-                if y > 0 && !rows[y - 1].wait_for((x + LAG).min(w), w, &failed) {
-                    return;
+            first.fetch_max(top, Ordering::Relaxed);
+            let mut ran = false;
+            for y in top..h {
+                let row = &rows[y];
+                let x0 = row.done.load(Ordering::Acquire);
+                if x0 == w {
+                    continue;
                 }
-                f(&mut c, x, y);
-                rows[y].advance(x + 1);
+                // The topmost unfinished row always qualifies once nobody is on it.
+                if ready(y) < (x0 + run).min(w) || row.busy.swap(true, Ordering::Acquire) {
+                    if x0 == 0 {
+                        // Nothing below a row that has not started can run.
+                        break;
+                    }
+                    continue;
+                }
+                // The row is this worker's: nobody else moves `done` now.
+                let mut x = row.done.load(Ordering::Acquire);
+                // After a stretch the worker looks again from the top: a row is not
+                // tied to a slow processor for longer than that.
+                let end = (x + STRETCH).min(w);
+                let mut lim = ready(y).min(end);
+                while x < lim {
+                    f(&mut c, x, y);
+                    x += 1;
+                    if x == lim {
+                        row.done.store(x, Ordering::Release);
+                        nudge();
+                        lim = ready(y).min(end);
+                    } else if x.is_multiple_of(stride) {
+                        row.done.store(x, Ordering::Release);
+                        nudge();
+                    }
+                }
+                row.busy.store(false, Ordering::Release);
+                nudge();
+                ran = true;
+                break;
             }
+            if ran {
+                looks = 0;
+                since = None;
+                continue;
+            }
+            if failed.load(Ordering::Acquire) {
+                return;
+            }
+            looks += 1;
+            if !looks.is_multiple_of(16) {
+                std::hint::spin_loop();
+                continue;
+            }
+            let start = *since.get_or_insert_with(std::time::Instant::now);
+            if start.elapsed() < SPIN_TIME {
+                continue;
+            }
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            sleepers.fetch_add(1, Ordering::Relaxed);
+            drop(wake.wait_timeout(guard, NAP).unwrap_or_else(|e| e.into_inner()));
+            sleepers.fetch_sub(1, Ordering::Relaxed);
+            since = None;
         }
         done(c);
     };
@@ -364,6 +456,24 @@ pub fn for_each(pool: Option<&Pool>, n: usize, f: impl Fn(usize) + Sync) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stage_returns_results_in_order() {
+        let stage = Stage::new("test").unwrap();
+        for i in 0..20u64 {
+            stage.submit(move || {
+                std::thread::sleep(std::time::Duration::from_micros(200 * (i % 3)));
+                i * i
+            });
+        }
+        for i in 0..20u64 {
+            assert_eq!(stage.collect(), i * i);
+        }
+        stage.submit(|| panic!("boom"));
+        assert!(catch_unwind(AssertUnwindSafe(|| stage.collect())).is_err());
+        stage.submit(|| 7);
+        assert_eq!(stage.collect(), 7);
+    }
 
     #[test]
     fn wavefront_respects_dependencies() {
