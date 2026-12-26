@@ -9,8 +9,8 @@
 # Why this image: a binary linked against glibc 2.28 runs on every glibc distribution
 # released since 2018 (RHEL / Alma / Rocky 8+, Debian 10+, Ubuntu 18.10+, Amazon Linux
 # 2023, ...), which a build on the oldest GitHub runner (Ubuntu 22.04, glibc 2.35) would
-# not. A static musl build was rejected: musl's allocator is slow under many threads,
-# and this program is threaded throughout.
+# not. Systems without glibc 2.28 get the static musl build
+# (build-musl-in-container.sh).
 #
 # The result needs only glibc itself (libc, libm, libpthread, libdl) and libgcc_s:
 #   * libstdc++ (OpenH264 is C++) is linked statically,

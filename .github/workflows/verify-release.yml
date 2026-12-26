@@ -1,0 +1,674 @@
+# Verifies a PUBLISHED release the way a user meets it: the one-line installers from the
+# README are run against the real GitHub release on every supported platform, the
+# checksums are checked independently, and the installed binaries run the smoke test.
+#
+#   * Runs when a release is published. A release created by release.yml does not raise
+#     that event (GitHub does not start workflows for events caused by GITHUB_TOKEN), so
+#     release.yml starts this workflow itself after publishing.
+#   * By hand: `gh workflow run verify-release.yml -f tag=v0.1.1` (empty tag = the latest
+#     release). `-f installer_ref=<branch or commit>` takes install.sh / install.ps1 from
+#     that ref instead of main; `--ref <branch>` takes this workflow, the test scripts
+#     and the manifest templates from that branch.
+#   * On pull requests that touch the installers or the packaging files: the installers
+#     of the pull request are run against the latest release.
+#
+# Nothing here publishes or changes anything.
+name: Verify release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release to verify, e.g. v0.1.1 (empty = the latest release)"
+        required: false
+        default: ""
+      installer_ref:
+        description: "Branch, tag or commit to take install.sh / install.ps1 from"
+        required: false
+        default: main
+  pull_request:
+    paths:
+      - install.sh
+      - install.ps1
+      - packaging/**
+      - bucket/**
+      - .github/workflows/verify-release.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-release-${{ github.event_name }}-${{ github.ref }}-${{ github.event.inputs.tag }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      is_latest: ${{ steps.plan.outputs.is_latest }}
+      installer_ref: ${{ steps.plan.outputs.installer_ref }}
+      raw: ${{ steps.plan.outputs.raw }}
+      has_musl: ${{ steps.plan.outputs.has_musl }}
+      has_deb: ${{ steps.plan.outputs.has_deb }}
+      has_rpm: ${{ steps.plan.outputs.has_rpm }}
+    steps:
+      - id: plan
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_REF: ${{ github.event.inputs.installer_ref }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)
+          tag=${INPUT_TAG:-${RELEASE_TAG:-$latest}}
+          case "$tag" in v*) ;; *) tag="v$tag" ;; esac
+          repo=$GITHUB_REPOSITORY
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) ref=${INPUT_REF:-main} ;;
+            pull_request) ref=$PR_SHA; repo=${PR_REPO:-$GITHUB_REPOSITORY} ;;
+            *) ref=main ;;
+          esac
+          assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
+          echo "release $tag (latest: $latest), installers from $repo@$ref"
+          echo "$assets"
+          has() { if grep -Eq "$1" <<< "$assets"; then echo true; else echo false; fi; }
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "is_latest=$([ "$tag" = "$latest" ] && echo true || echo false)"
+            echo "installer_ref=$ref"
+            echo "raw=https://raw.githubusercontent.com/$repo/$ref"
+            echo "has_musl=$(has 'linux-musl\.tar\.gz$')"
+            echo "has_deb=$(has '\.deb$')"
+            echo "has_rpm=$(has '\.rpm$')"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # macOS and Linux: `curl ... | sh`, as in the README.
+  install-sh:
+    name: install.sh (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      INSTALLER_URL: ${{ needs.plan.outputs.raw }}/install.sh
+      ASSET: fffmpeg-${{ needs.plan.outputs.version }}-${{ matrix.target }}.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System
+        run: |
+          uname -a
+          if [ "$RUNNER_OS" = macOS ]; then sw_vers; else getconf GNU_LIBC_VERSION; fi
+
+      - name: "One-line installer: latest release, default directory"
+        if: needs.plan.outputs.is_latest == 'true'
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME"
+          curl -fsSL --retry 5 "$INSTALLER_URL" | sh
+          "$HOME/.local/bin/fffmpeg" -version
+          "$HOME/.local/bin/fffprobe" -version
+          "$HOME/.local/bin/fffmpeg" -version | head -n 1 | grep -F "version $VERSION "
+
+      - name: "One-line installer: FFFMPEG_VERSION and FFFMPEG_INSTALL_DIR"
+        run: |
+          curl -fsSL --retry 5 "$INSTALLER_URL" | FFFMPEG_VERSION="$TAG" FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/dir with space" sh
+          "$RUNNER_TEMP/dir with space/fffmpeg" -version | head -n 1 | grep -F "version $VERSION "
+
+      - name: "Checksums: the release's SHA256SUMS, checked without the installer"
+        run: |
+          mkdir "$RUNNER_TEMP/dl"
+          cd "$RUNNER_TEMP/dl"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET" --pattern SHA256SUMS
+          if command -v sha256sum > /dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
+          grep " $ASSET\$" SHA256SUMS | $sum -c -
+          tar -xzf "$ASSET"
+          # What the installer put in place is byte for byte what the archive holds.
+          for bin in fffmpeg fffprobe; do
+            cmp "${ASSET%.tar.gz}/$bin" "$RUNNER_TEMP/dir with space/$bin"
+          done
+          # Every file SHA256SUMS lists is a release asset with that checksum.
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir all
+          (cd all && $sum -c SHA256SUMS)
+
+      - name: Smoke test of the installed binaries
+        env:
+          EXPECT_ENCODERS: ${{ runner.os == 'macOS' && 'libopenh264 librav1e h264_videotoolbox hevc_videotoolbox aac_at' || 'libopenh264 librav1e' }}
+          REJECT_ENCODERS: ${{ runner.os == 'macOS' && 'libsvtav1 libx264' || 'libsvtav1 libx264 h264_videotoolbox' }}
+        run: sh packaging/smoke-test.sh "$RUNNER_TEMP/dir with space"
+
+      - name: Install ffmpeg for the start-up comparison (Linux)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg > /dev/null
+
+      - name: Size and start-up time
+        run: sh packaging/ci/measure.sh "$RUNNER_TEMP/dir with space" "$RUNNER_TEMP/dl/$ASSET" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Windows: `irm ... | iex`, as in the README, in both PowerShell generations.
+  install-ps1:
+    name: install.ps1 (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # windows-11-arm: there is no native ARM64 build; the installer puts the x64
+        # build there, which Windows runs under emulation.
+        os: [windows-latest, windows-2022, windows-11-arm]
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      INSTALLER_URL: ${{ needs.plan.outputs.raw }}/install.ps1
+      ASSET: fffmpeg-${{ needs.plan.outputs.version }}-x86_64-pc-windows-msvc.zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture | Format-List
+          "PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE"
+
+      - name: "One-line installer: Windows PowerShell 5.1, latest release, default directory"
+        if: needs.plan.outputs.is_latest == 'true'
+        shell: powershell
+        run: |
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\localappdata"
+          # `irm <url> | iex`, with the download repeated when raw.githubusercontent.com
+          # answers 503 (it does now and then): this job tests the installer, not that host.
+          $script = $null
+          for ($i = 0; $i -lt 5 -and -not $script; $i++) {
+            try { $script = irm $env:INSTALLER_URL } catch { Write-Host "download failed: $_"; Start-Sleep -Seconds 5 }
+          }
+          $script | iex
+          $out = & "$env:LOCALAPPDATA\Programs\fffmpeg\bin\fffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out
+          if ($out[0] -notlike "*version $env:VERSION *") { Write-Host "::error::unexpected version"; exit 1 }
+          & "$env:LOCALAPPDATA\Programs\fffmpeg\bin\fffprobe.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: "One-line installer: PowerShell 7, FFFMPEG_VERSION and FFFMPEG_INSTALL_DIR"
+        shell: pwsh
+        run: |
+          $env:FFFMPEG_VERSION = $env:TAG
+          $env:FFFMPEG_INSTALL_DIR = "$env:RUNNER_TEMP\dir with space"
+          # `irm <url> | iex`, with the download repeated when raw.githubusercontent.com
+          # answers 503 (it does now and then): this job tests the installer, not that host.
+          $script = $null
+          for ($i = 0; $i -lt 5 -and -not $script; $i++) {
+            try { $script = irm $env:INSTALLER_URL } catch { Write-Host "download failed: $_"; Start-Sleep -Seconds 5 }
+          }
+          $script | iex
+          $out = & "$env:FFFMPEG_INSTALL_DIR\fffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out
+          if ($out[0] -notlike "*version $env:VERSION *") { Write-Host "::error::unexpected version"; exit 1 }
+
+      - name: "Checksums: the release's SHA256SUMS, checked without the installer"
+        shell: pwsh
+        run: |
+          $dl = "$env:RUNNER_TEMP\dl"
+          New-Item -ItemType Directory $dl | Out-Null
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --dir $dl --pattern $env:ASSET --pattern SHA256SUMS
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $want = ((Get-Content "$dl\SHA256SUMS" | Where-Object { $_ -match ([regex]::Escape($env:ASSET) + '$') }) -split '\s+')[0]
+          $got = (Get-FileHash "$dl\$env:ASSET" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "SHA256SUMS: $want"
+          "download:   $got"
+          if ($want -ne $got) { Write-Host '::error::checksum mismatch'; exit 1 }
+          Expand-Archive "$dl\$env:ASSET" -DestinationPath "$dl\x"
+          $name = $env:ASSET -replace '\.zip$', ''
+          foreach ($bin in 'fffmpeg.exe', 'fffprobe.exe') {
+            $a = (Get-FileHash "$dl\x\$name\$bin").Hash
+            $b = (Get-FileHash "$env:RUNNER_TEMP\dir with space\$bin").Hash
+            if ($a -ne $b) { Write-Host "::error::$bin differs from the archive"; exit 1 }
+          }
+          'installed files are identical to the archive'
+
+      - name: Smoke test of the installed binaries
+        env:
+          EXPECT_ENCODERS: libopenh264 librav1e
+          REJECT_ENCODERS: libsvtav1 libx264 h264_videotoolbox
+        run: sh packaging/smoke-test.sh "$RUNNER_TEMP/dir with space"
+
+      - name: Size and start-up time
+        run: sh packaging/ci/measure.sh "$RUNNER_TEMP/dir with space" "$RUNNER_TEMP/dl/$ASSET" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # Linux distributions, in clean container images, on both CPU architectures. The
+  # prebuilt glibc binaries need glibc 2.28; on anything older and on musl systems the
+  # installer takes the static musl build if the release has one, and refuses otherwise.
+  distros:
+    name: distributions (${{ matrix.arch }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      FFFMPEG_VERSION: ${{ needs.plan.outputs.tag }}
+      INSTALLER_URL: ${{ needs.plan.outputs.raw }}/install.sh
+      HAS_MUSL: ${{ needs.plan.outputs.has_musl }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: glibc 2.28 and newer
+        run: |
+          # image | set-up command (for images that lack tar or gzip)
+          cases='
+          buildpack-deps:buster-curl|
+          almalinux:8|
+          buildpack-deps:focal-curl|
+          buildpack-deps:bullseye-curl|
+          rockylinux:9|
+          buildpack-deps:jammy-curl|
+          buildpack-deps:bookworm-curl|
+          buildpack-deps:noble-curl|
+          buildpack-deps:trixie-curl|
+          amazonlinux:2023|dnf install -y -q tar gzip
+          opensuse/leap:15.6|zypper -q -n install tar gzip
+          fedora:latest|
+          '
+          [ "$ARCH" = x86_64 ] && cases="$cases
+          archlinux:latest|"
+          failed=
+          while IFS='|' read -r image setup; do
+            image=$(echo "$image" | tr -d ' ')
+            [ -n "$image" ] || continue
+            echo "::group::$image"
+            if sh packaging/ci/verify-in-container.sh "$image" gnu "$setup"; then
+              echo "| $image | glibc build | ok |" >> "$RUNNER_TEMP/rows"
+            else
+              failed="$failed $image"
+              echo "| $image | glibc build | **FAILED** |" >> "$RUNNER_TEMP/rows"
+            fi
+            echo "::endgroup::"
+          done <<< "$cases"
+          [ -z "$failed" ] || { echo "::error::failed on:$failed"; exit 1; }
+
+      - name: glibc older than 2.28, and musl
+        if: always()
+        run: |
+          if [ "$HAS_MUSL" = true ]; then expect=musl; else expect=refuse; fi
+          cases='
+          buildpack-deps:bionic-curl|
+          amazonlinux:2|yum install -y -q tar gzip
+          centos:7|
+          buildpack-deps:xenial-curl|
+          alpine:3|
+          alpine:3.16|
+          '
+          failed=
+          while IFS='|' read -r image setup; do
+            image=$(echo "$image" | tr -d ' ')
+            [ -n "$image" ] || continue
+            echo "::group::$image"
+            if sh packaging/ci/verify-in-container.sh "$image" "$expect" "$setup"; then
+              echo "| $image | $expect | ok |" >> "$RUNNER_TEMP/rows"
+            else
+              failed="$failed $image"
+              echo "| $image | $expect | **FAILED** |" >> "$RUNNER_TEMP/rows"
+            fi
+            echo "::endgroup::"
+          done <<< "$cases"
+          [ -z "$failed" ] || { echo "::error::failed on:$failed"; exit 1; }
+
+      - name: "The real minimum: the glibc build on glibc 2.27 and 2.28"
+        if: always()
+        run: |
+          mkdir "$RUNNER_TEMP/gnu"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/gnu" \
+            --pattern "fffmpeg-$VERSION-$ARCH-unknown-linux-gnu.tar.gz"
+          tar -C "$RUNNER_TEMP/gnu" -xzf "$RUNNER_TEMP/gnu/fffmpeg-$VERSION-$ARCH-unknown-linux-gnu.tar.gz"
+          dir="$RUNNER_TEMP/gnu/fffmpeg-$VERSION-$ARCH-unknown-linux-gnu"
+          echo "newest glibc symbol versions the binary asks for:"
+          objdump -T "$dir/fffmpeg" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -uV | tail -n 3
+          # glibc 2.28 (Debian 10): must start.
+          docker run --rm -v "$dir":/pkg:ro debian:10-slim /pkg/fffmpeg -version
+          echo "| debian:10-slim (glibc 2.28) | glibc build, run directly | starts |" >> "$RUNNER_TEMP/rows"
+          # glibc 2.27 (Ubuntu 18.04): expected not to start. If it ever does, the
+          # documented minimum can be lowered.
+          if docker run --rm -v "$dir":/pkg:ro ubuntu:18.04 /pkg/fffmpeg -version; then
+            echo "::notice::the glibc build starts on glibc 2.27: the documented minimum (2.28) could be lowered"
+            echo "| ubuntu:18.04 (glibc 2.27) | glibc build, run directly | starts |" >> "$RUNNER_TEMP/rows"
+          else
+            echo "| ubuntu:18.04 (glibc 2.27) | glibc build, run directly | does not start (expected) |" >> "$RUNNER_TEMP/rows"
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Linux distributions, $ARCH, release $TAG"
+            echo "| image | expected | result |"
+            echo "|---|---|---|"
+            cat "$RUNNER_TEMP/rows"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The .deb and .rpm packages of the release, installed in clean distribution images.
+  packages:
+    name: .deb and .rpm (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.has_deb == 'true' && needs.plan.outputs.has_rpm == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*.deb' --pattern '*.rpm' --pattern SHA256SUMS
+          (cd dist && sha256sum -c --ignore-missing SHA256SUMS)
+          sh packaging/ci/verify-packages.sh dist "$VERSION"
+
+  # Homebrew, from the public tap: what `brew install dogukanerguner/fffmpeg/fffmpeg`
+  # gives a user today. The tap follows a release within six hours (its own workflow),
+  # so a tap that is still at the previous release is reported, not failed.
+  homebrew-tap:
+    name: Homebrew tap (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-latest]
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Homebrew on the PATH (Linux)
+        if: runner.os == 'Linux'
+        run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: brew install
+        run: |
+          brew --version
+          time brew install "${GITHUB_REPOSITORY_OWNER}/fffmpeg/fffmpeg"
+          fffmpeg -version
+          fffprobe -version
+          got=$(fffmpeg -version | head -n 1 | sed 's/^fffmpeg version \([^ ]*\).*/\1/')
+          if [ "$got" != "$VERSION" ]; then
+            echo "::warning::the tap installs $got, the release being verified is $VERSION (the tap follows a release within six hours; gh workflow run update.yml --repo ${GITHUB_REPOSITORY_OWNER}/homebrew-fffmpeg)"
+          fi
+      - name: brew test
+        run: brew test "${GITHUB_REPOSITORY_OWNER}/fffmpeg/fffmpeg"
+      - name: Smoke test
+        env:
+          EXPECT_ENCODERS: libopenh264 librav1e
+          REJECT_ENCODERS: libsvtav1 libx264
+        run: sh packaging/smoke-test.sh "$(brew --prefix)/bin"
+
+  # Homebrew, from the formula templates of this checkout, filled in for the release:
+  # proves that what release.yml will attach to the next release installs.
+  homebrew-formula:
+    name: Homebrew formula of this checkout (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm]
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Homebrew (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            NONINTERACTIVE=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          fi
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Fill the formulas and put them in a local tap
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          REPO="$GITHUB_REPOSITORY" sh packaging/release-manifests.sh "$VERSION" SHA256SUMS out
+          tap="$(brew --repository)/Library/Taps/local/homebrew-fffmpeg"
+          mkdir -p "$tap/Formula"
+          cp out/homebrew/*.rb "$tap/Formula/"
+          cat "$tap/Formula/fffmpeg.rb"
+      - name: brew style
+        if: runner.os == 'macOS'
+        run: brew style local/fffmpeg
+      - name: brew install, brew test
+        run: |
+          time brew install local/fffmpeg/fffmpeg
+          fffmpeg -version | head -n 1 | grep -F "version $VERSION "
+          brew test local/fffmpeg/fffmpeg
+      - name: brew audit (reported, not required)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: brew audit --strict local/fffmpeg/fffmpeg local/fffmpeg/fffmpeg-source
+
+  # Scoop: the manifest of this checkout filled in for the release, installed from the
+  # file and through `scoop bucket add`.
+  scoop:
+    name: Scoop (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fill the manifest
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          REPO="$GITHUB_REPOSITORY" sh packaging/release-manifests.sh "$VERSION" SHA256SUMS out
+          cat out/scoop/fffmpeg.json
+          # A bucket is a git repository with the manifests in bucket/.
+          mkdir -p "$RUNNER_TEMP/bucket-repo/bucket"
+          cp out/scoop/fffmpeg.json "$RUNNER_TEMP/bucket-repo/bucket/"
+          cd "$RUNNER_TEMP/bucket-repo"
+          git init -q -b main
+          git -c user.name=ci -c user.email=ci@example.invalid add -A
+          git -c user.name=ci -c user.email=ci@example.invalid commit -q -m bucket
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          # -MaximumRetryCount: the script comes from raw.githubusercontent.com, which answers 503 now and then.
+          iex "& {$(irm get.scoop.sh -MaximumRetryCount 5 -RetryIntervalSec 5)} -RunAsAdmin"
+          "$env:USERPROFILE\scoop\shims" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: "scoop install <manifest file>"
+        shell: pwsh
+        run: |
+          scoop install "$PWD\out\scoop\fffmpeg.json"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out = fffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out
+          if ($out[0] -notlike "*version $env:VERSION *") { Write-Host '::error::unexpected version'; exit 1 }
+          fffprobe -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scoop uninstall fffmpeg
+          if (Get-Command fffmpeg -ErrorAction SilentlyContinue) { Write-Host '::error::fffmpeg is still on the PATH'; exit 1 }
+      - name: "scoop bucket add, scoop install fffmpeg"
+        shell: pwsh
+        run: |
+          # Scoop takes a URL, not a path: file:///D:/a/_temp/bucket-repo
+          scoop bucket add fffmpeg ("file:///" + ("$env:RUNNER_TEMP\bucket-repo" -replace '\\', '/'))
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scoop install fffmpeg/fffmpeg
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scoop list
+          fffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "SCOOP_APP=$(scoop prefix fffmpeg)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Smoke test
+        env:
+          EXPECT_ENCODERS: libopenh264 librav1e
+          REJECT_ENCODERS: libsvtav1 libx264 h264_videotoolbox
+        run: sh packaging/smoke-test.sh "$SCOOP_APP"
+      - name: "The bucket of the repository's default branch (once bucket/ is on it)"
+        shell: pwsh
+        run: |
+          $raw = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/HEAD/bucket/fffmpeg.json"
+          try { irm $raw | Out-Null } catch { Write-Host "::notice::bucket/fffmpeg.json is not on the default branch yet: skipped"; exit 0 }
+          scoop uninstall fffmpeg
+          scoop bucket rm fffmpeg
+          scoop bucket add fffmpeg "https://github.com/$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scoop install fffmpeg/fffmpeg
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          fffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  # winget: the manifest of this checkout filled in for the release, validated and
+  # installed from the local files (it is not in the winget community repository).
+  winget:
+    name: winget (windows-latest)
+    needs: plan
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fill the manifest
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          REPO="$GITHUB_REPOSITORY" sh packaging/release-manifests.sh "$VERSION" SHA256SUMS out
+          cat out/winget/*.yaml
+      - name: winget validate
+        shell: pwsh
+        run: |
+          winget --version
+          winget validate --manifest "$PWD\out\winget"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: winget install --manifest
+        shell: pwsh
+        run: |
+          winget settings --enable LocalManifestFiles
+          winget install --manifest "$PWD\out\winget" --accept-source-agreements --accept-package-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $links = "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+          Get-ChildItem $links
+          $out = & "$links\fffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out
+          if ($out[0] -notlike "*version $env:VERSION *") { Write-Host '::error::unexpected version'; exit 1 }
+          & "$links\fffprobe.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: winget uninstall
+        shell: pwsh
+        run: |
+          winget uninstall --manifest "$PWD\out\winget" --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (Test-Path "$env:LOCALAPPDATA\Microsoft\WinGet\Links\fffmpeg.exe") { Write-Host '::error::fffmpeg.exe is left behind'; exit 1 }
+
+  # cargo binstall: the [package.metadata.binstall] table of crates/fffmpeg/Cargo.toml
+  # must lead to the release archives (no compilation).
+  binstall:
+    name: cargo binstall (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cargo-binstall
+        run: |
+          curl -L --proto '=https' --tlsv1.2 -sSf --retry 3 \
+            https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+      - name: cargo binstall fffmpeg (only the release archives are allowed as a source)
+        run: |
+          cargo_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$cargo_version" != "$VERSION" ]; then
+            echo "::notice::Cargo.toml is at $cargo_version, the release is $VERSION: skipped"
+            exit 0
+          fi
+          export CARGO_INSTALL_ROOT="$RUNNER_TEMP/binstall"
+          cargo binstall --no-confirm --manifest-path crates/fffmpeg/Cargo.toml --strategies crate-meta-data fffmpeg
+          "$CARGO_INSTALL_ROOT/bin/fffmpeg" -version | head -n 1 | grep -F "version $VERSION "
+          "$CARGO_INSTALL_ROOT/bin/fffprobe" -version
+          EXPECT_ENCODERS="libopenh264 librav1e" REJECT_ENCODERS="libsvtav1 libx264" sh packaging/smoke-test.sh "$CARGO_INSTALL_ROOT/bin"
+
+  # The container image of the release, when there is one.
+  image:
+    name: container image (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: docker run
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION"
+          if ! docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "::notice::$image does not exist (or is not public): skipped"
+            exit 0
+          fi
+          docker pull "$image"
+          docker run --rm "$image" -version | tee version.txt
+          head -n 1 version.txt | grep -F "version $VERSION "
+          mkdir work && chmod 777 work
+          docker run --rm -v "$PWD/work":/work "$image" -hide_banner -v error -y \
+            -f lavfi -i "testsrc=d=1:s=320x240:r=10" -f lavfi -i "sine=f=440:d=1" -c:v libopenh264 -c:a aac clip.mp4
+          codecs=$(docker run --rm -v "$PWD/work":/work --entrypoint fffprobe "$image" \
+            -v error -show_entries stream=codec_name -of csv=p=0 clip.mp4 | tr '\n' ',')
+          echo "clip.mp4: $codecs"
+          [ "$codecs" = "h264,aac," ]
+          docker image inspect "$image" --format 'size: {{.Size}} bytes'
