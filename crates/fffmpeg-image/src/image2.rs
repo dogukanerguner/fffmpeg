@@ -753,7 +753,10 @@ mod tests {
         assert_eq!(expand_pattern("f_%04d.png", 7).as_deref(), Some("f_0007.png"));
         // 2026-12-26 10:20:30 UTC, written two hours east of it
         let t = 1_798_280_430;
-        assert_eq!(crate::timefmt::strftime_at("shot_%Y%m%d-%H%M%S_%j_%%.png", t, 7200), "shot_20261226-122030_360_%.png");
+        assert_eq!(
+            crate::timefmt::strftime_at("shot_%Y%m%d-%H%M%S_%j_%%.png", t, 7200),
+            "shot_20261226-122030_360_%.png"
+        );
         assert_eq!(crate::timefmt::strftime_at("%F_%T_%s_%q.png", 86399, 0), "1970-01-01_23:59:59_86399_%q.png");
         assert_eq!(crate::timefmt::strftime_at("%y-%m-%d", 951_782_400, 0), "00-02-29");
         assert_eq!(expand_pattern("f_%d.png", 123).as_deref(), Some("f_123.png"));

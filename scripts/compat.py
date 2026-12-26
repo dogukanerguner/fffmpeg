@@ -27,6 +27,9 @@ Checks (the words after the case id in the corpus):
     probe:FILE      same stream layout only (codec, size, rates, duration, frame count,
                     dispositions, tags)
     bytes:FILE      identical bytes            text:FILE   identical text
+    pcm:FILE:FMT[:TOL]  raw samples (s16le, f32le, s32le): same count, at most TOL (1) steps of
+                    16 bit apart (output of a lossy decoder)
+    wav:FILE        same fmt chunk, samples and size fields; the tool's name in LIST is free
     stdout          identical standard output  stdout:json same JSON document
     stdout:num      same tokens, numbers within 1 %
     stderr:REGEX    the matches of REGEX on standard error are the same (numbers within 1 %)
@@ -300,6 +303,63 @@ def first_sample_diff(a, b, tools):
         f", lengths {len(b) // 8} != {len(a) // 8}" if len(a) != len(b) else "")
 
 
+def pcm_diff(a, b, name, fmt, tol):
+    """Raw samples of the same count, at most `tol` 16 bit steps apart: decoders of lossy
+    codecs are not bit exact, not even between two builds of ffmpeg."""
+    import array
+    code, scale = {"s16le": ("h", 1.0), "f32le": ("f", 32768.0), "s32le": ("i", 1 / 65536.0)}[fmt]
+    if len(a) != len(b):
+        return [f"{name}: {len(b)} bytes != {len(a)}"]
+    x, y = array.array(code), array.array(code)
+    n = len(a) - len(a) % x.itemsize
+    x.frombytes(a[:n])
+    y.frombytes(b[:n])
+    worst = max((abs(p - q) for p, q in zip(x, y)), default=0) * scale
+    if worst > tol:
+        first = next(i for i, (p, q) in enumerate(zip(x, y)) if abs(p - q) * scale > tol)
+        return [f"{name}: samples differ by up to {worst:.3g} steps (> {tol:g}), first at {first}"]
+    return []
+
+
+def wav_chunks(data):
+    """(riff size field, [(id, size field, payload)])"""
+    if data[:4] not in (b"RIFF", b"RF64") or data[8:12] != b"WAVE":
+        return None
+    out, pos = [], 12
+    while pos + 8 <= len(data):
+        cid, size = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], "little")
+        end = len(data) if cid == b"data" and (size == 0xFFFFFFFF or pos + 8 + size > len(data)) else pos + 8 + size
+        out.append((cid, size, data[pos + 8:end]))
+        pos = end + (end & 1)
+    return int.from_bytes(data[4:8], "little"), out
+
+
+def wav_diff(a, b, name):
+    """Same chunks, fmt, samples and way of writing the size fields; the LIST chunk (it
+    names the tool that wrote the file) is free."""
+    wa, wb = wav_chunks(a), wav_chunks(b)
+    if wa is None or wb is None:
+        return [f"{name}: not a RIFF/WAVE file ({'ours' if wb is None else 'the oracle'})"]
+    diffs = []
+    ia, ib = [c[0] for c in wa[1]], [c[0] for c in wb[1]]
+    if ia != ib:
+        return [f"{name}: chunks {[c.decode('latin1') for c in ib]} != {[c.decode('latin1') for c in ia]}"]
+    slack = 0
+    for (cid, sa_, pa_), (_, sb_, pb_) in zip(wa[1], wb[1]):
+        if cid == b"LIST":
+            slack = len(pb_) + (len(pb_) & 1) - len(pa_) - (len(pa_) & 1)
+            continue
+        if sa_ != sb_:
+            diffs.append(f"{name}: {cid.decode('latin1')} size field {sb_} != {sa_}")
+        if pa_ != pb_:
+            n = next((i for i, (x, y) in enumerate(zip(pa_, pb_)) if x != y), min(len(pa_), len(pb_)))
+            diffs.append(f"{name}: {cid.decode('latin1')} chunk differs at byte {n} ({len(pb_)} vs {len(pa_)} bytes)")
+    special = (0xFFFFFFFF, 0)
+    if (wa[0] in special or wb[0] in special) and wa[0] != wb[0] or (wa[0] not in special and wb[0] - wa[0] != slack):
+        diffs.append(f"{name}: RIFF size field {wb[0]} != {wa[0]}")
+    return diffs
+
+
 def stream_list(tools, cwd, fname):
     j, _ = ffprobe_json(tools, fname, cwd)
     return (j or {}).get("streams", [])
@@ -424,7 +484,7 @@ def evaluate(tools, case, ra, rb):
     msgs = {"b": [], "c": []}
     if not oa:
         # both fail: what a failed run leaves in its files is not part of the contract
-        checks = [c for c in checks if c.partition(":")[0] not in ("exact", "near", "lossy", "probe", "bytes", "text", "files")]
+        checks = [c for c in checks if c.partition(":")[0] not in ("exact", "near", "lossy", "probe", "bytes", "text", "files", "pcm", "wav")]
     if ra["rc"] != rb["rc"] and "+anyrc" not in flags:
         msgs["c"].append(f"exit status {rb['rc']} != {ra['rc']}")
     for c in checks:
@@ -451,6 +511,18 @@ def evaluate(tools, case, ra, rb):
                     else:
                         n = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
                         msgs["b"].append(f"{arg}: bytes differ at offset {n} (sizes {len(b)} vs {len(a)})")
+        elif kind in ("pcm", "wav"):
+            parts = arg.split(":")
+            pa, pb = os.path.join(ra["dir"], parts[0]), os.path.join(rb["dir"], parts[0])
+            if not os.path.exists(pa):
+                msgs["b"].append(f"{parts[0]}: the oracle did not write it (corpus error?)")
+            elif not os.path.exists(pb):
+                msgs["b"].append(f"{parts[0]}: not written")
+            elif kind == "pcm":
+                msgs["b"] += pcm_diff(open(pa, "rb").read(), open(pb, "rb").read(), parts[0],
+                                      parts[1] if len(parts) > 1 else "s16le", float(parts[2]) if len(parts) > 2 else 1.0)
+            else:
+                msgs["b"] += wav_diff(open(pa, "rb").read(), open(pb, "rb").read(), parts[0])
         elif kind == "stdout":
             a, b = ra["out"], rb["out"]
             if arg == "json":
