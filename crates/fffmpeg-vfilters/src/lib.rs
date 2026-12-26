@@ -84,6 +84,7 @@ pub fn register(reg: &mut Registry) {
     add(reg, "vstack", "N->V", &[], multi::make_vstack, "Stack video inputs vertically.");
     add(reg, "xstack", "N->V", &[], multi::make_xstack, "Stack video inputs into a custom layout.");
     add(reg, "blend", "VV->V", &[], multi::make_blend, "Blend two video frames into each other.");
+    add(reg, "tblend", "V->V", &[], multi::make_tblend, "Blend successive frames.");
     add(reg, "concat", "N->N", &["n", "v", "a"], multi::make_concat, "Concatenate audio and video streams.");
     add(reg, "interleave", "N->V", &["nb_inputs"], multi::make_interleave, "Temporally interleave video inputs.");
     add(
