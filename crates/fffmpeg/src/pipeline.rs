@@ -86,7 +86,6 @@ const NO_OPS: &[&str] = &[
 /// warning, never silently. (README, "Known differences", lists them.)
 const NOT_IMPLEMENTED: &[&str] = &[
     "seek_timestamp",
-    "display_rotation",
     "display_hflip",
     "display_vflip",
     "isync",
@@ -96,7 +95,6 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "frame_drop_threshold",
     "autoscale",
     "force_fps",
-    "sws_flags",
     "copy_unknown",
     "benchmark_all",
     "report",
@@ -115,7 +113,7 @@ const NOT_IMPLEMENTED: &[&str] = &[
 
 /// Bitstream filters ffmpeg applies by itself where they are needed, as the muxers here
 /// do: naming them changes nothing.
-const AUTOMATIC_BSFS: &[&str] = &["aac_adtstoasc", "h264_mp4toannexb", "hevc_mp4toannexb", "null"];
+pub const AUTOMATIC_BSFS: &[&str] = &["aac_adtstoasc", "h264_mp4toannexb", "hevc_mp4toannexb", "null"];
 
 /// Say which of the given options do nothing (see [`NOT_IMPLEMENTED`]).
 fn warn_not_implemented(cl: &CommandLine) {
@@ -146,6 +144,7 @@ fn warn_not_implemented(cl: &CommandLine) {
 
 /// Options consumed by the front end for outputs (everything else goes to the muxer / encoders).
 const OUTPUT_KNOWN: &[&str] = &[
+    "passlogfile",
     "f",
     "ss",
     "t",
@@ -417,6 +416,29 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         if let Some(name) = fo.get_for("c", ident_of(&streams, i)) {
             if reg.decoder_by_name(name).is_none() {
                 return Err(Error::not_found(format!("Unknown decoder '{name}'")));
+            }
+        }
+    }
+    // `-display_rotation`: the picture is to be shown turned by that angle (counter-clockwise),
+    // whatever the file says. Quarter turns are carried the way the demuxers report them.
+    for i in 0..streams.len() {
+        if streams[i].media_type() != MediaType::Video {
+            continue;
+        }
+        if let Some(v) = fo.get_for("display_rotation", ident_of(&streams, i)) {
+            match v.trim().parse::<f64>() {
+                Ok(deg) if (deg / 90.0).fract() == 0.0 => {
+                    let tag = (360 - (deg as i64).rem_euclid(360)) % 360;
+                    if tag == 0 {
+                        streams[i].metadata.remove("rotate");
+                    } else {
+                        streams[i].metadata.set("rotate", tag.to_string());
+                    }
+                }
+                Ok(_) => log_warn!(
+                    "-display_rotation {v}: only multiples of 90 degrees are implemented; the stream keeps its rotation."
+                ),
+                Err(_) => return Err(Error::arg(format!("Expected number for display_rotation but found: {v}"))),
             }
         }
     }
@@ -1123,7 +1145,11 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
             if let Some(s) = fo.get_for("s", id) {
                 let (w, h) = fffmpeg_raw::rawvideo::parse_size(s)
                     .ok_or_else(|| Error::arg(format!("Invalid frame size: {s}.")))?;
-                parts.push(format!("scale={w}:{h}"));
+                // `-sws_flags` chooses the scaler of `-s`, as it does in ffmpeg
+                match fo.get_for("sws_flags", id) {
+                    Some(flags) => parts.push(format!("scale={w}:{h}:flags={flags}")),
+                    None => parts.push(format!("scale={w}:{h}")),
+                }
             }
             if let Some(r) = fo.get_for("r", id) {
                 // the rate itself is applied in front of the encoder (see `vsync`), as in ffmpeg
@@ -2766,6 +2792,49 @@ struct MuxJob {
     size_limit: Option<u64>,
 }
 
+/// `  Stream #0:0: Video: h264, yuv420p, 640x360, 25 fps` for a stream of an output.
+fn out_stream_line(file: usize, s: &Stream) -> String {
+    let p = &s.params;
+    let kind = match p.media_type {
+        MediaType::Video => "Video",
+        MediaType::Audio => "Audio",
+        MediaType::Subtitle => "Subtitle",
+        MediaType::Data => "Data",
+        MediaType::Attachment => "Attachment",
+    };
+    let mut line = format!("  Stream #{file}:{}: {kind}: {}", s.index, p.codec_id.name());
+    match p.media_type {
+        MediaType::Video => {
+            if let Some(f) = p.pix_fmt {
+                line.push_str(&format!(", {}", f.name()));
+            }
+            if p.width > 0 {
+                line.push_str(&format!(", {}x{}", p.width, p.height));
+            }
+            if p.bit_rate > 0 {
+                line.push_str(&format!(", {} kb/s", p.bit_rate / 1000));
+            }
+            if p.frame_rate.is_valid() {
+                let fps = p.frame_rate.as_f64();
+                let text = format!("{fps:.2}");
+                line.push_str(&format!(", {} fps", text.trim_end_matches('0').trim_end_matches('.')));
+            }
+        }
+        MediaType::Audio => {
+            line.push_str(&format!(", {} Hz, {} channels", p.sample_rate, p.channels));
+            if let Some(f) = p.sample_fmt {
+                line.push_str(&format!(", {}", f.name()));
+            }
+            if p.bit_rate > 0 {
+                line.push_str(&format!(", {} kb/s", p.bit_rate / 1000));
+            }
+        }
+        _ => {}
+    }
+    line.push('\n');
+    line
+}
+
 fn pkt_us(p: &Packet) -> Option<i64> {
     p.dts_or_pts().map(|t| rescale(t, p.time_base, Rational::MICROS))
 }
@@ -2835,13 +2904,22 @@ impl MuxState {
         if !self.job.chapters.is_empty() {
             self.job.muxer.set_chapters(&self.job.chapters);
         }
-        self.job.muxer.write_header(&list, &self.job.metadata).map_err(|e| annotate(&self.job.url, e))?;
+        self.job.muxer.write_header(&list, &self.job.metadata).map_err(|e| match e {
+            // ffmpeg's verdict on a stream the container cannot take: EINVAL, in these words
+            Error::Unsupported(m) | Error::InvalidArgument(m) | Error::InvalidData(m) => {
+                let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
+                Error::arg(format!(
+                    "{c} {m}\n{c} Could not write header (incorrect codec parameters ?): Invalid argument"
+                ))
+            }
+            e => annotate(&self.job.url, e),
+        })?;
         self.header_written = true;
         if crate::log::enabled(crate::log::INFO) {
             // what ffmpeg prints once the output is set up
             let mut text = format!("Output #{}, {}, to '{}':\n", self.job.index, self.job.format_name, self.job.url);
             for st in &list {
-                text.push_str(&crate::probe::describe_stream(self.job.index, st));
+                text.push_str(&out_stream_line(self.job.index, st));
             }
             eprint!("{text}");
         }
@@ -3352,7 +3430,11 @@ fn run_plan(
             // `-timestamp now` or a date: the recording time of the file
             metadata.set("creation_time", if t == "now" { utc_now() } else { t.to_string() });
         }
-        if !o.fo.flag("bitexact") {
+        // `-bitexact` and `-fflags +bitexact` keep the muxer from naming itself
+        let fflags_bitexact =
+            o.fo.get("fflags")
+                .is_some_and(|v| v.split(['+', ',']).any(|f| f.trim() == "bitexact") && !v.contains("-bitexact"));
+        if !o.fo.flag("bitexact") && !fflags_bitexact {
             dict_set(&mut metadata, "encoder", &crate::ident());
         }
         let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
@@ -3592,6 +3674,11 @@ fn run_plan(
                         }
                     }
                     let mut options = o.fo.private_options(OUTPUT_KNOWN, Some(st.ident));
+                    if st.media == MediaType::Video && options.get("pass").is_some() && options.get("stats").is_none() {
+                        // ffmpeg's name for the statistics of a two-pass encode
+                        let prefix = o.fo.get_for("passlogfile", st.ident).unwrap_or("ffmpeg2pass");
+                        options.set("stats", format!("{prefix}-{si}.log"));
+                    }
                     if let Some(q) = o.fo.get_for_default("q", st.ident, MediaType::Video) {
                         options.set("q", q);
                     }

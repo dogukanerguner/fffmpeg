@@ -680,11 +680,15 @@ impl Muxer for Image2Muxer {
         let fr = streams[self.video_stream].params.frame_rate;
         self.pts_unit = self.rate_opt.or((fr.num > 0 && fr.den > 0).then_some(fr)).map(|r| r.inv());
         if !self.patterned && !self.update && !self.strftime {
-            eprintln!(
-                "[image2] The specified filename '{}' does not contain an image sequence pattern or a pattern is \
-                 invalid.\n[image2] Use a pattern such as %03d for an image sequence or use the -update option \
-                 (with -frames:v 1 if needed) to write a single image.",
-                self.pattern
+            // a warning, as in ffmpeg: `-loglevel error` hides it
+            fffmpeg_core::flog::warning(
+                "image2",
+                &format!(
+                    "The specified filename '{}' does not contain an image sequence pattern or a pattern is \
+                     invalid.\nUse a pattern such as %03d for an image sequence or use the -update option (with \
+                     -frames:v 1 if needed) to write a single image.",
+                    self.pattern
+                ),
             );
         }
         Ok(())

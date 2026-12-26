@@ -2342,7 +2342,8 @@ ffprobe -v error -show_entries packet=stream_index,pts_time,duration_time,size,f
 ffprobe -v error -select_streams v -show_entries packet=pts,dts,flags -of csv=p=0 $IN/src.ts
 
 @probe-packets-pos [probe] stdout
-ffprobe -v error -select_streams v:0 -show_entries packet=pos,size -of csv=p=0 $IN/src.mp4 | head -5
+# through a file: with `| head` the exit status depends on who wins the race for the pipe
+ffprobe -v error -select_streams v:0 -show_entries packet=pos,size -of csv=p=0 $IN/src.mp4 > p.txt && head -5 p.txt
 
 @probe-frames-pict-type [probe] stdout
 ffprobe -v error -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 $IN/src.mp4
@@ -2363,7 +2364,7 @@ ffprobe -v error -select_streams a:0 -show_frames -read_intervals "%+#2" $IN/aud
 ffprobe -v error -select_streams v:0 -show_frames -read_intervals "%+#4" -of json $IN/noaudio.mp4
 
 @probe-frames-audio-aac [probe] stdout
-ffprobe -v error -select_streams a:0 -show_entries frame=pts_time,nb_samples,pkt_size -of csv=p=0 $IN/src.mp4 | head -8
+ffprobe -v error -select_streams a:0 -show_entries frame=pts_time,nb_samples,pkt_size -of csv=p=0 $IN/src.mp4 > f.txt && head -8 f.txt
 
 @probe-frames-wh [probe] stdout
 ffprobe -v error -select_streams v:0 -show_entries frame=width,height,pix_fmt,pict_type,key_frame -read_intervals "%+#2" -of default=nw=1 $IN/src.mp4

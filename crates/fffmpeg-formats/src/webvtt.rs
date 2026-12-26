@@ -50,7 +50,9 @@ pub fn parse(text: &str) -> Result<Vec<Cue>> {
         let pos = offset;
         offset += line.len() as u64 + 1;
         if line.trim().is_empty() {
-            flush(&mut block, block_pos, &mut first_block);
+            // like ffmpeg, a cue is positioned where reading it ended
+            let _ = block_pos;
+            flush(&mut block, offset.min(text.len() as u64), &mut first_block);
             // After the first blank line we are past the header in any case.
             first_block = false;
         } else {
@@ -60,7 +62,7 @@ pub fn parse(text: &str) -> Result<Vec<Cue>> {
             block.push(line);
         }
     }
-    flush(&mut block, block_pos, &mut first_block);
+    flush(&mut block, text.len() as u64, &mut first_block);
     Ok(cues)
 }
 
