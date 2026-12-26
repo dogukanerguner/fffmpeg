@@ -1,4 +1,5 @@
 //! Filter graph: parsing of ffmpeg filtergraph descriptions and a push based executor.
+use fffmpeg_core::expr::Expr;
 use fffmpeg_core::flog;
 use fffmpeg_core::pixconv;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
@@ -136,7 +137,20 @@ struct Node {
     source_time: f64,
     /// Log prefix of this instance (`Parsed_scale_0 @ 0x…`).
     log_ctx: Arc<str>,
+    /// Timeline editing: the `enable` expression and the number of frames seen.
+    enable: Option<Expr>,
+    frames_in: u64,
+    /// The inputs have ended but the filter goes on producing (see `Filter::has_tail`).
+    tail: bool,
 }
+
+/// Filters that support timeline editing (`enable=`) in ffmpeg.
+const TIMELINE: &[&str] = &[
+    "=", "aap", "acrusher", "adeclick", "adeclip", "adecorrelate", "adelay", "adenorm", "aderivative", "adrc", "adynamicequalizer", "adynamicsmooth", "aemphasis", "aeval", "aexciter", "afade", "afftdn", "afftfilt", "afir", "afreqshift", "afwtdn", "agate", "aintegral", "alatency", "alimiter", "allpass", "ametadata", "anequalizer", "anlmdn", "anlmf", "anlms", "apad", "aperms", "aphaseshift", "apsnr", "apsyclip", "arls", "arnndn", "asdr", "asetnsamples", "asidedata", "asisdr", "asoftclip", "asubboost", "asubcut", "asupercut", "asuperpass", "asuperstop", "atilt", "bandpass", "bandreject", "bass", "biquad", "compensationdelay", "crossfeed", "crystalizer", "dcshift", "deesser", "dialoguenhance", "dynaudnorm", "equalizer", "extrastereo", "highpass", "highshelf", "lowpass", "lowshelf", "sidechaingate", "silenceremove", "speechnorm", "stereotools", "stereowiden", "tiltshelf", "treble", "tremolo", "vibrato", "virtualbass", "volume", "alphamerge", "amplify", "atadenoise", "avgblur", "backgroundkey", "bbox", "bilateral", "bitplanenoise", "blend", "bm3d", "boxblur", "bwdif", "cas", "chromahold", "chromakey", "chromanr", "chromashift", "codecview", "colorbalance", "colorchannelmixer", "colorcontrast", "colorcorrect", "colorize", "colorkey", "colorhold", "colorlevels", "colormap", "colormatrix", "colorspace", "colortemperature", "convolution", "convolve", "corr", "cropdetect", "curves", "dblur", "dctdnoiz", "deband", "deblock", "deconvolve", "dedot", "deflate", "delogo", "despill", "dilation", "displace", "drawbox", "drawgrid", "edgedetect", "entropy", "eq", "erosion", "estdif", "exposure", "fade", "feedback", "fftdnoiz", "fftfilt", "fieldorder", "fillborders", "floodfill", "framestep", "fspp", "gblur", "geq", "gradfun", "grayworld", "greyedge", "guided", "haldclut", "hflip", "histeq", "hqdn3d", "hsvhold", "hsvkey", "hue", "huesaturation", "hysteresis", "identity", "il", "inflate", "kirsch", "lagfun", "latency", "lenscorrection", "limitdiff", "limiter", "lumakey", "lut", "lut1d", "lut2", "lut3d", "lutrgb", "lutyuv", "maskedclamp", "maskedmax", "maskedmerge", "maskedmin", "maskedthreshold", "maskfun", "median", "metadata", "midequalizer", "mix", "monochrome", "morpho", "msad", "multiply", "negate", "nlmeans", "nnedi", "noise", "normalize", "oscilloscope", "overlay", "owdenoise", "perms", "perspective", "phase", "pixelize", "pixscope", "pp7", "premultiply", "prewitt", "pseudocolor", "psnr", "qp", "readeia608", "removegrain", "removelogo", "rgbashift", "roberts", "rotate", "sab", "scharr", "scroll", "selectivecolor", "shear", "shuffleframes", "shufflepixels", "shuffleplanes", "sidedata", "smartblur", "sobel", "spp", "ssim", "swaprect", "swapuv", "tblend", "threshold", "thumbnail", "tlut2", "tmedian", "tmidequalizer", "tmix", "unpremultiply", "unsharp", "uspp", "vaguedenoiser", "varblur", "vflip", "vibrance", "vif", "vignette", "w3fdif", "xcorrelate", "xmedian", "xpsnr", "yadif", "yadif_videotoolbox", "yaepblur",
+];
+
+/// Variables of an `enable` expression.
+const ENABLE_VARS: &[&str] = &["t", "n", "pos", "w", "h"];
 
 /// Run `f` with the log prefix of a filter instance installed (see `fffmpeg_core::flog`).
 #[inline]
@@ -182,6 +196,11 @@ pub struct Graph {
     ready: Vec<(usize, Frame)>,
     configured: bool,
     scratch: FilterOutput,
+    /// How to make the `aresample` that is inserted between mismatched audio links.
+    aresample: Option<fffmpeg_core::FilterDesc>,
+    auto_inserted: usize,
+    /// Number of nodes that turned into sources after their inputs ended.
+    tails: usize,
 }
 
 /// Pick the accepted pixel format that loses the least information.
@@ -230,6 +249,21 @@ pub fn choose_pix_fmt(src: PixelFormat, accepted: &[PixelFormat]) -> PixelFormat
     best
 }
 
+/// ffmpeg's default layout for a channel count, as `aresample` takes it.
+fn default_layout_name(channels: u16) -> String {
+    match channels {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        3 => "2.1".into(),
+        4 => "4.0".into(),
+        5 => "5.0".into(),
+        6 => "5.1".into(),
+        7 => "6.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n}c"),
+    }
+}
+
 fn frame_secs(f: &Frame) -> Option<f64> {
     f.pts().map(|p| p as f64 * f.time_base().as_f64())
 }
@@ -246,6 +280,9 @@ impl Graph {
             ready: Vec::new(),
             configured: false,
             scratch: Vec::new(),
+            aresample: reg.filter("aresample").cloned(),
+            auto_inserted: 0,
+            tails: 0,
         };
         // (label, node, out pad)
         let mut open_outs: Vec<(String, usize, usize)> = Vec::new();
@@ -258,7 +295,25 @@ impl Graph {
             // output pads of the previous filter in this chain that are still free
             let mut prev_free: Vec<(usize, usize)> = Vec::new();
             for (ci, pf) in chain.iter().enumerate() {
-                let filter = reg.make_filter(&pf.name, &pf.args).map_err(|e| match e {
+                let desc =
+                    reg.filter(&pf.name).ok_or_else(|| Error::not_found(format!("no such filter: '{}'", pf.name)))?;
+                let mut opts = fffmpeg_core::registry::parse_filter_args(&pf.args, desc.positional);
+                // timeline editing is the graph's business
+                let enable = match opts.remove("enable") {
+                    Some(e) => {
+                        if !TIMELINE.contains(&pf.name.as_str()) {
+                            return Err(Error::unsupported(format!(
+                                "Timeline ('enable' option) not supported with filter '{}'",
+                                pf.name
+                            )));
+                        }
+                        Some(Expr::parse(&e, ENABLE_VARS).map_err(|err| {
+                            Error::arg(format!("filter '{}': invalid enable expression '{e}': {err}", pf.name))
+                        })?)
+                    }
+                    None => None,
+                };
+                let filter = (desc.make)(&opts).map_err(|e| match e {
                     Error::NotFound(m) => Error::NotFound(m),
                     other => Error::arg(format!("filter '{}': {}", pf.name, other)),
                 })?;
@@ -295,6 +350,9 @@ impl Graph {
                     finished: false,
                     source_time: f64::NEG_INFINITY,
                     log_ctx: flog::instance_prefix(&pf.name, idx, true),
+                    enable,
+                    frames_in: 0,
+                    tail: false,
                 });
                 for (pad, l) in pf.in_labels.iter().enumerate() {
                     open_ins.push((l.clone(), idx, pad));
@@ -411,6 +469,13 @@ impl Graph {
         self.nodes.iter().any(|n| n.in_media.is_empty())
     }
 
+    /// True while a filter that outlives its inputs (an endless `apad`, `loop=-1`)
+    /// still has frames to give: keep calling [`Graph::pull_sources`] until every
+    /// output is closed.
+    pub fn has_tails(&self) -> bool {
+        self.nodes.iter().any(|n| n.tail && !n.finished)
+    }
+
     /// Adapt `info` to what `target` accepts and record it.
     fn set_link_info(&mut self, target: Target, mut info: LinkInfo) -> Result<()> {
         match target {
@@ -471,6 +536,10 @@ impl Graph {
                 if self.nodes[i].configured || self.nodes[i].in_info.iter().any(|x| x.is_none()) {
                     continue;
                 }
+                if self.insert_audio_converters(i)? {
+                    progress = true;
+                    continue;
+                }
                 let infos: Vec<LinkInfo> = self.nodes[i].in_info.iter().map(|x| x.clone().unwrap()).collect();
                 let name = self.nodes[i].name.clone();
                 let node = &mut self.nodes[i];
@@ -496,6 +565,86 @@ impl Graph {
         }
         self.configured = true;
         Ok(())
+    }
+
+    /// ffmpeg's format negotiation for a filter with several audio inputs: where an
+    /// input's sample rate or channel count differs from the input it has to agree
+    /// with, an `aresample` is put in front of it. True when a filter was inserted.
+    fn insert_audio_converters(&mut self, i: usize) -> Result<bool> {
+        let n_audio = self.nodes[i].in_media.iter().filter(|m| **m == MediaType::Audio).count();
+        if n_audio < 2 || self.aresample.is_none() {
+            return Ok(false);
+        }
+        let mut inserted = false;
+        for pad in 0..self.nodes[i].in_media.len() {
+            if self.nodes[i].in_media[pad] != MediaType::Audio {
+                continue;
+            }
+            let Some((r, same_layout)) = self.nodes[i].filter.audio_input_ref(pad) else { continue };
+            let (Some(Some(want)), Some(Some(have))) = (self.nodes[i].in_info.get(r), self.nodes[i].in_info.get(pad))
+            else {
+                continue;
+            };
+            if want.media != MediaType::Audio || r == pad {
+                continue;
+            }
+            let rate_differs = want.sample_rate != have.sample_rate;
+            let layout_differs = same_layout && want.channels != have.channels;
+            if !rate_differs && !layout_differs {
+                continue;
+            }
+            let mut args = format!("{}", want.sample_rate);
+            if layout_differs {
+                args.push_str(&format!(":ochl={}", default_layout_name(want.channels)));
+            }
+            let have = have.clone();
+            let desc = self.aresample.clone().expect("checked above");
+            let opts = fffmpeg_core::registry::parse_filter_args(&args, desc.positional);
+            let filter = (desc.make)(&opts)?;
+            let new = self.nodes.len();
+            let target = Target::Node(i, pad);
+            let name = format!("auto_aresample_{}", self.auto_inserted);
+            flog::log(
+                flog::VERBOSE,
+                &self.nodes[i].name,
+                &format!("auto-inserting filter '{name}' in front of input {pad} of the filter '{}'", self.nodes[i].name),
+            );
+            // whoever fed the pad now feeds the converter
+            for node in &mut self.nodes {
+                for l in &mut node.out_links {
+                    if *l == target {
+                        *l = Target::Node(new, 0);
+                    }
+                }
+            }
+            for inp in &mut self.inputs {
+                if inp.target == target {
+                    inp.target = Target::Node(new, 0);
+                }
+            }
+            self.nodes.push(Node {
+                name: "aresample".to_string(),
+                filter,
+                in_media: vec![MediaType::Audio],
+                out_media: vec![MediaType::Audio],
+                in_info: vec![Some(have)],
+                in_connected: vec![true],
+                in_eof: vec![false],
+                out_links: vec![target],
+                out_info: Vec::new(),
+                configured: false,
+                finished: false,
+                source_time: f64::NEG_INFINITY,
+                log_ctx: flog::instance_prefix(&name, new, false),
+                enable: None,
+                frames_in: 0,
+                tail: false,
+            });
+            self.auto_inserted += 1;
+            self.nodes[i].in_info[pad] = None;
+            inserted = true;
+        }
+        Ok(inserted)
     }
 
     fn expected(&self, t: Target) -> Option<&LinkInfo> {
@@ -585,6 +734,30 @@ impl Graph {
                         let f = self.adapt(t, frame)?;
                         let mut out = std::mem::take(&mut self.scratch);
                         let node = &mut self.nodes[n];
+                        if let Some(e) = &node.enable {
+                            let (w, h) = match &f {
+                                Frame::Video(v) => (v.width as f64, v.height as f64),
+                                Frame::Audio(_) => (f64::NAN, f64::NAN),
+                            };
+                            let on = if pad == 0 {
+                                let t = frame_secs(&f).unwrap_or(f64::NAN);
+                                let on = e.eval(&[t, node.frames_in as f64, f64::NAN, w, h]) != 0.0;
+                                node.frames_in += 1;
+                                Some(on)
+                            } else {
+                                None
+                            };
+                            if let Some(on) = on {
+                                if !node.filter.set_enabled(on) && !on {
+                                    // disabled: the frame goes on untouched
+                                    out.push((0, f));
+                                    self.emit(n, &mut out);
+                                    self.scratch = out;
+                                    continue;
+                                }
+                            }
+                        }
+                        let node = &mut self.nodes[n];
                         let r = in_ctx(&node.log_ctx, || node.filter.push(pad, f, &mut out));
                         if let Err(e) = r {
                             let name = self.nodes[n].name.clone();
@@ -610,7 +783,12 @@ impl Graph {
                         in_ctx(&node.log_ctx, || node.filter.input_eof(pad, &mut out))?;
                         self.emit(n, &mut out);
                         if self.nodes[n].in_eof.iter().all(|e| *e) {
-                            self.finish_node(n, &mut out)?;
+                            if self.nodes[n].filter.has_tail() {
+                                self.nodes[n].tail = true;
+                                self.tails += 1;
+                            } else {
+                                self.finish_node(n, &mut out)?;
+                            }
                         }
                         self.scratch = out;
                     }
@@ -649,6 +827,12 @@ impl Graph {
             return Ok(());
         }
         let t = self.inputs[i].target;
+        // filters that outlived their own inputs keep up with the inputs still running
+        if self.tails > 0 {
+            if let Some(secs) = frame_secs(&frame) {
+                self.pull_sources_until(secs)?;
+            }
+        }
         self.queue.push_back(Item::Frame(t, frame));
         self.run()
     }
@@ -669,7 +853,7 @@ impl Graph {
     pub fn pull_sources(&mut self, until: Option<f64>) -> Result<bool> {
         let mut active = false;
         for n in 0..self.nodes.len() {
-            if !self.nodes[n].in_media.is_empty() || self.nodes[n].finished {
+            if !(self.nodes[n].in_media.is_empty() || self.nodes[n].tail) || self.nodes[n].finished {
                 continue;
             }
             if self.node_done(n, 0) {
@@ -715,7 +899,9 @@ impl Graph {
                 .nodes
                 .iter()
                 .enumerate()
-                .any(|(i, n)| n.in_media.is_empty() && !n.finished && n.source_time < t && !self.node_done(i, 0));
+                .any(|(i, n)| {
+                    (n.in_media.is_empty() || n.tail) && !n.finished && n.source_time < t && !self.node_done(i, 0)
+                });
             if !pending || guard > 100_000 {
                 return Ok(());
             }
@@ -727,7 +913,7 @@ impl Graph {
     /// Terminate every source filter (used when all real inputs have ended).
     pub fn finish_sources(&mut self) -> Result<()> {
         for n in 0..self.nodes.len() {
-            if self.nodes[n].in_media.is_empty() && !self.nodes[n].finished {
+            if (self.nodes[n].in_media.is_empty() || self.nodes[n].tail) && !self.nodes[n].finished {
                 let mut out = std::mem::take(&mut self.scratch);
                 self.finish_node(n, &mut out)?;
                 self.scratch = out;

@@ -810,6 +810,9 @@ impl Filter for Loop {
         self.run_loops(out);
         Ok(())
     }
+    fn has_tail(&self) -> bool {
+        self.loops < 0 && self.looped && !self.buf.is_empty()
+    }
     /// Infinite loops (`loop=-1`) cannot be emitted from `push`; once the looped section
     /// is buffered the pipeline can keep pulling repetitions from here.
     fn pull(&mut self, out: &mut FilterOutput) -> Result<()> {

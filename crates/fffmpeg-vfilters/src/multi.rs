@@ -186,7 +186,12 @@ pub struct Overlay {
     n: u64,
     main_fmt: PixelFormat,
     pos: (i64, i64),
+    /// Timeline editing: whether the main frame being pushed is to be composed.
+    enabled: bool,
 }
+
+/// Marks a main frame that arrived while the filter was disabled (`enable=`).
+const OVERLAY_OFF: &str = "\u{0}overlay.disabled";
 
 pub fn make_overlay(o: &Options) -> Result<Box<dyn Filter>> {
     let format = match get(o, &["format"]).unwrap_or("yuv420") {
@@ -214,6 +219,7 @@ pub fn make_overlay(o: &Options) -> Result<Box<dyn Filter>> {
         n: 0,
         main_fmt: PixelFormat::Yuv420p,
         pos: (0, 0),
+        enabled: true,
     }))
 }
 
@@ -385,6 +391,17 @@ impl Overlay {
             if m.format != self.main_fmt && !overlay_main_formats(OvFormat::Auto).contains(&m.format) {
                 return Err(Error::unsupported(format!("overlay: unsupported main pixel format {}", m.format)));
             }
+            let mut with = with;
+            if m.metadata.as_ref().is_some_and(|md| md.0.iter().any(|(k, _)| k == OVERLAY_OFF)) {
+                let slot = &mut m.metadata;
+                if let Some(md) = slot {
+                    md.0.retain(|(k, _)| k != OVERLAY_OFF);
+                    if md.0.is_empty() {
+                        *slot = None;
+                    }
+                }
+                with = false;
+            }
             if with {
                 let ov = self.sync.cur.as_ref().unwrap();
                 if self.eval_frame || self.n == 0 {
@@ -413,6 +430,10 @@ impl Overlay {
 impl Filter for Overlay {
     fn inputs(&self) -> Vec<MediaType> {
         vec![MediaType::Video, MediaType::Video]
+    }
+    fn set_enabled(&mut self, enabled: bool) -> bool {
+        self.enabled = enabled;
+        true
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Video]
@@ -470,6 +491,8 @@ impl Filter for Overlay {
                 f = pixconv::convert(&f, want)?;
             }
             f = util::tight(f);
+        } else if !self.enabled {
+            fffmpeg_core::frame::meta_set(&mut f.metadata, OVERLAY_OFF, "1");
         }
         self.sync.push(pad.min(1), f);
         self.process(out)
@@ -1318,6 +1341,11 @@ impl Concat {
 }
 
 impl Filter for Concat {
+    /// Every segment's audio stream `k` takes the format of the first segment's.
+    fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
+        let per = self.per_seg().max(1);
+        (pad >= per).then_some((pad % per, true))
+    }
     fn inputs(&self) -> Vec<MediaType> {
         let mut v = Vec::with_capacity(self.n * self.per_seg());
         for _ in 0..self.n {

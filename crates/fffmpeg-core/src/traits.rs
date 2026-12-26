@@ -236,6 +236,27 @@ pub trait Filter: Send {
         false
     }
     /// Runtime command (`volume`, ...). Optional.
+    /// Timeline editing (`enable=`): the graph tells the filter before every frame
+    /// whether it is enabled. A filter that handles the disabled state itself (one
+    /// with several inputs, such as `overlay`) returns true; for the others the
+    /// graph passes the frames of a disabled filter through untouched.
+    fn set_enabled(&mut self, _enabled: bool) -> bool {
+        false
+    }
+    /// For a filter with several audio inputs: the input pad whose sample rate (and,
+    /// when the flag is true, channel count) input `pad` must share, like ffmpeg's
+    /// format negotiation; the graph inserts `aresample` where they differ. `None`
+    /// for a pad that is free. By default every audio input follows the first one.
+    fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
+        let first = self.inputs().iter().position(|m| *m == MediaType::Audio)?;
+        (pad != first).then_some((first, true))
+    }
+    /// True when the filter keeps producing frames after its inputs have ended and
+    /// must then be drained with [`Filter::pull`] until that returns `Eof` (an
+    /// endless `apad`, `loop=-1` ...), instead of a single `flush`.
+    fn has_tail(&self) -> bool {
+        false
+    }
     fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
         Err(Error::unsupported("filter does not accept commands"))
     }
