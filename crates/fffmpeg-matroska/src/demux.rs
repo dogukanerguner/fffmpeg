@@ -663,12 +663,12 @@ impl MatroskaDemuxer {
         let index = self.streams.len();
         let mut st = Stream::new(index, par, self.time_base);
         st.id = number;
-        if !name.is_empty() {
-            st.metadata.set("title", name);
-        }
         let lang = if language_bcp47.is_empty() { language } else { language_bcp47 };
         if !lang.is_empty() && lang != "und" {
             st.metadata.set("language", lang);
+        }
+        if !name.is_empty() {
+            st.metadata.set("title", name);
         }
         st.disposition.default = flag_default;
         st.disposition.forced = flag_forced;
@@ -857,13 +857,13 @@ impl MatroskaDemuxer {
                 for uid in &set.track_uids {
                     if let Some(i) = self.tracks.iter().position(|t| t.uid == *uid) {
                         for (k, v) in &set.tags {
-                            self.streams[i].metadata.set(k.clone(), v.clone());
+                            self.streams[i].metadata.set_last(k.clone(), v.clone());
                         }
                     }
                 }
             } else if !set.other_target {
                 for (k, v) in set.tags {
-                    self.metadata.set(k, v);
+                    self.metadata.set_last(k, v);
                 }
             }
         }
