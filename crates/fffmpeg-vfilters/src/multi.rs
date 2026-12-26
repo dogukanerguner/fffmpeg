@@ -369,7 +369,9 @@ pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
 impl Overlay {
     fn eval_pos(&mut self, t: f64) {
         let v = &mut self.vars;
-        v[12] = self.n as f64;
+        // Measured on ffmpeg 8.1: with eval=frame the first frame already sees n = 1
+        // (`y=n*2` puts the first picture at 2), with eval=init n is 0.
+        v[12] = if self.eval_frame { self.n as f64 + 1.0 } else { self.n as f64 };
         v[14] = t;
         v[8] = f64::NAN;
         v[9] = f64::NAN;
@@ -2062,7 +2064,8 @@ mod tests {
         let (_, out) = run_n("overlay", "x=n:format=rgb", &[wide, dot]);
         for (i, (_, f)) in out.iter().enumerate() {
             let lit: Vec<usize> = (0..4).filter(|x| f.planes[0].data[x * 3] == 255).collect();
-            assert_eq!(lit, vec![i]);
+            // n counts from 1 with eval=frame (as ffmpeg does).
+            assert_eq!(lit, vec![i + 1]);
         }
     }
 
