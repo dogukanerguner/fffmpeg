@@ -229,7 +229,7 @@ platform from the release page and check it against `SHA256SUMS` yourself. A sys
 |---|---|---|
 | Homebrew (macOS, Linux) | `brew install dogukanerguner/fffmpeg/fffmpeg` | Installs in seconds, nothing is compiled. `brew install dogukanerguner/fffmpeg/fffmpeg-source` builds from source instead (several minutes) and adds the SVT-AV1 encoder. |
 | Scoop (Windows) | `scoop bucket add fffmpeg https://github.com/dogukanerguner/fffmpeg`<br>`scoop install fffmpeg/fffmpeg` | Or without a bucket: `scoop install https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/bucket/fffmpeg.json` |
-| cargo-binstall | `cargo binstall --git https://github.com/dogukanerguner/fffmpeg fffmpeg` | Downloads the release archive; does not compile. |
+| cargo-binstall | `cargo binstall --git https://github.com/dogukanerguner/fffmpeg fffmpeg` | Downloads the release archive of the version in `Cargo.toml` on `main`; when that version has no release yet, cargo-binstall compiles from source instead. |
 | Debian / Ubuntu | `sudo apt install ./fffmpeg_<version>_amd64.deb` (or `_arm64.deb`) | Releases after 0.1.1. Download the file from the release page. Installs to `/usr/bin`. Needs glibc 2.28 (Debian 10, Ubuntu 20.04, or later). There is no apt repository: updates are a new download. |
 | Fedora / RHEL / openSUSE | `sudo dnf install ./fffmpeg-<version>-1.x86_64.rpm` (or `.aarch64.rpm`) | Releases after 0.1.1. Same contents and limits as the `.deb`. No yum repository. |
 | Container | `docker run --rm -v "$PWD":/work ghcr.io/dogukanerguner/fffmpeg -i in.mp4 out.webm` | Releases after 0.1.1. amd64 and arm64; holds the two static binaries and nothing else (no shell). `fffprobe`: add `--entrypoint fffprobe`. |
@@ -251,8 +251,8 @@ in CI with `winget validate` and a local `winget install --manifest`, but it has
 
 The binaries depend on nothing but the operating system (on Linux only glibc, on macOS only system
 frameworks). On Linux the installer picks the build by itself: the glibc build where glibc is 2.28 or
-newer, the static build (`*-unknown-linux-musl`, linked statically, with the mimalloc allocator)
-everywhere else; `FFFMPEG_LIBC=musl` or `=gnu` overrides the choice. glibc 2.28 is a real limit: the
+newer, the static build (`*-unknown-linux-musl`, linked statically, with the mimalloc allocator;
+as fast as the glibc build on AArch64, up to 19% slower on x86-64 in our checks) everywhere else; `FFFMPEG_LIBC=musl` or `=gnu` overrides the choice. glibc 2.28 is a real limit: the
 glibc build does not start on glibc 2.27 (Ubuntu 18.04), which CI checks along with the installer
 on Debian 10 to 13, Ubuntu 20.04 to 24.04, Alma 8, Rocky 9, Fedora, openSUSE Leap, Amazon Linux,
 Arch and Alpine.

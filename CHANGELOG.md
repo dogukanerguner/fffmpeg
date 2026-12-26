@@ -7,7 +7,9 @@ Packaging and installation (no change to the programs' behaviour):
 - Static Linux builds: `fffmpeg-<version>-{x86_64,aarch64}-unknown-linux-musl.tar.gz`, linked
   statically, run on any Linux (Alpine, glibc older than 2.28, `FROM scratch` containers). They use
   the mimalloc allocator: with musl's own allocator the same build took 1.4 to 2.4 times as long as
-  the glibc build on our transcoding checks; with mimalloc it is level with it.
+  the glibc build on our transcoding checks (AArch64); with mimalloc it is within 3% of the glibc
+  build on AArch64 and 0 to 19% slower on x86-64 (six jobs on the CI machines; the release workflow
+  prints the comparison for every release). The glibc builds remain the default where they run.
 - `install.sh` picks the static build on musl systems and where glibc is older than 2.28 (it used
   to stop there), and falls back to it when the glibc build does not start. `FFFMPEG_LIBC=gnu|musl`
   overrides the choice.

@@ -11,9 +11,11 @@
 # distributions whose glibc is older than 2.28, containers built FROM scratch).
 #
 # musl's allocator is slow under threads (1.4x to 2.4x the run time of the glibc build
-# in our measurements), so these builds use mimalloc instead (crates/fffmpeg/Cargo.toml),
-# which brings them level with the glibc builds. The glibc builds stay the default of
-# install.sh all the same: they are the ones every benchmark and test run has used.
+# in our measurements), so these builds use mimalloc instead (crates/fffmpeg/Cargo.toml).
+# With it they are within 3% of the glibc builds on AArch64 and 0 to 19% slower on
+# x86-64 (packaging/ci/compare-libc.sh; the release workflow prints the table). The
+# glibc builds stay the default of install.sh: they are faster or equal, and they are
+# the ones every benchmark and test run has used.
 #
 # Like the glibc builds: no SVT-AV1 (a shared system library), no libx264 (GPL).
 set -eu
