@@ -37,7 +37,12 @@ impl FirConvolver {
         if k > 1 << 22 {
             return Err(Error::arg("FIR: kernel too long"));
         }
+        // A block of `n` gives `n - k + 1` new samples for one transform pair. At
+        // twice the kernel that can be as little as half the block; at four times it
+        // is three quarters and more, which costs less per sample as long as the
+        // block stays in the cache.
         let n = (2 * k).next_power_of_two().max(1024);
+        let n = if 4 * k > n && 2 * n <= 1 << 18 { 2 * n } else { n };
         let fft = Fft::new(n);
         let spectra = kernels
             .iter()
