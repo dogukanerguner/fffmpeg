@@ -1,0 +1,99 @@
+# Temporary: compares the audio conversion paths with ffmpeg on the platforms that had
+# no comparison so far (Windows x86-64, Intel macOS) and on Linux. Lives on the work
+# branch only.
+name: audio-verify
+
+on:
+  push:
+    branches: [audio-r3-ci]
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  compare:
+    name: ${{ matrix.os }} ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, asset: "" }
+          - { os: ubuntu-24.04-arm, asset: "ffmpeg-n8.1-latest-linuxarm64-gpl-8.1.tar.xz" }
+          - { os: ubuntu-latest, asset: "ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz" }
+          - { os: ubuntu-24.04-arm, asset: "ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz" }
+          - { os: windows-latest, asset: "ffmpeg-n8.1-latest-win64-gpl-8.1.zip" }
+          - { os: macos-15-intel, asset: "" }
+          - { os: macos-latest, asset: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ffmpeg
+        run: |
+          case "$RUNNER_OS" in
+            Linux) sudo apt-get update && sudo apt-get install -y ffmpeg nasm pkg-config ;;
+            macOS)
+              if [ "$(uname -m)" = x86_64 ]; then
+                # no bottle for Intel: a static build of the current release
+                curl -sfL -o ff.zip "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/ffmpeg.zip"
+                mkdir -p "$HOME/ff/bin" && unzip -o -q ff.zip -d "$HOME/ff/bin" && rm ff.zip
+                chmod +x "$HOME/ff/bin/ffmpeg"
+                echo "$HOME/ff/bin" >> "$GITHUB_PATH"
+              else
+                brew install ffmpeg
+              fi ;;
+          esac
+          a="${{ matrix.asset }}"
+          if [ -n "$a" ]; then
+            curl -sfL -o "ff-$a" "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$a"
+            mkdir -p "$HOME/ff"
+            case "$a" in
+              *.zip) 7z x -y "ff-$a" -o"$HOME/ffx" > /dev/null && mv "$HOME"/ffx/*/* "$HOME/ff/" ;;
+              *) tar -xJf "ff-$a" -C "$HOME/ff" --strip-components=1 ;;
+            esac
+            rm -f "ff-$a"
+            if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$HOME/ff/bin" >> "$GITHUB_PATH"; else echo "$HOME/ff/bin" >> "$GITHUB_PATH"; fi
+          fi
+      - name: Machine
+        run: |
+          which ffmpeg
+          ffmpeg -version | head -3
+          case "$RUNNER_OS" in
+            Linux) grep -m1 -E 'model name|CPU part' /proc/cpuinfo; nproc ;;
+            macOS) sysctl -n machdep.cpu.brand_string; sysctl -n hw.ncpu; uname -m ;;
+            Windows) powershell -Command "(Get-CimInstance Win32_Processor).Name" ;;
+          esac
+          rustc -vV | grep host
+      - name: Build
+        run: cargo build --release -p fffmpeg
+      - name: Library comparisons
+        if: always()
+        run: |
+          cargo test --release -p fffmpeg-core --lib 2>&1 | grep -E "test result|FAILED|panicked" -A6
+          cargo test --release -p fffmpeg-afilters --lib --no-fail-fast -- swr resample loudnorm > lib.log 2>&1 || true
+          grep -E "test result|FAILED|panicked|^test .* (FAILED|failed)|^---- " -A4 lib.log | cut -c1-400 | head -n 150 || true
+          grep -E "cmp (loudnorm|lib).*(PSNR|differs|DIFF)" lib.log | cut -c1-300 | head -n 120 || true
+          echo "library: bit-identical $(grep -c 'bit-identical$' lib.log), other $(grep -E 'swrcmp lib|cmp loudnorm' lib.log | grep -v -c 'bit-identical$')"
+      - name: Matrix against ffmpeg
+        if: always()
+        run: |
+          cargo test --release -p fffmpeg --test resample --no-fail-fast > cmp.log 2>&1 || true
+          grep -E "swrcmp (oracle|summary)|test result|FAILED" cmp.log | sort -u
+          grep "swrcmp" cmp.log | grep -v -E "bit-identical$|swrcmp (oracle|summary)" | head -n 150 || true
+          echo "cli: bit-identical $(grep 'swrcmp' cmp.log | grep -v oracle | grep -c 'bit-identical$'), other $(grep 'swrcmp' cmp.log | grep -v -c -E 'bit-identical$|swrcmp (oracle|summary)')"
+      - name: Trimming, times and loudnorm reports against ffmpeg
+        if: always()
+        timeout-minutes: 12
+        run: |
+          (cargo test --release -p fffmpeg --test audio_cli --no-fail-fast -- --nocapture --test-threads 1 2>&1 | tee cli.log) || true
+          grep -E "audiocmp (summary|note)|test result|FAILED|panicked" -A3 cli.log | cut -c1-400 | head -n 60
+          grep -E "audiocmp" cli.log | grep -v -E ": identical|same length|audiocmp (summary|note)" | cut -c1-500 | head -n 200 || true
+          echo "trimming and reports: identical $(grep -c 'audiocmp.*: identical' cli.log), same length $(grep -c 'same length' cli.log), other $(grep 'audiocmp' cli.log | grep -v -c -E ': identical|same length|audiocmp (summary|note)')"
+      - name: Verdict
+        if: always()
+        run: |
+          ! grep -q "test result: FAILED" cmp.log lib.log cli.log

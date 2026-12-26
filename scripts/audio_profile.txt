@@ -1,0 +1,10 @@
+-i /tmp/as/f6.wav -ar 96000 -c:a pcm_f32le /dev/shm/o.wav
+-i /tmp/as/d6.wav -ac 2 -ar 44100 /dev/shm/o.wav
+-i /tmp/as/f8.wav -ac 2 -ar 44100 /dev/shm/o.wav
+-i /tmp/as/f2.wav -ar 96000 -c:a pcm_f32le /dev/shm/o.wav
+-i /tmp/as/f6.wav -ar 16000 /dev/shm/o.wav
+-i /tmp/as/music.wav -ar 44099 /dev/shm/o.wav
+-i /tmp/as/f6.wav -c:a pcm_f32le /dev/shm/o.wav
+-i /tmp/as/f6.wav -ac 2 /dev/shm/o.wav
+-i /tmp/as/f6.wav /dev/shm/o.wav
+-i /tmp/as/d6.wav -c:a pcm_s24le /dev/shm/o.wav
