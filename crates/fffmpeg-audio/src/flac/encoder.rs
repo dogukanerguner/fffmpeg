@@ -1113,6 +1113,7 @@ impl FlacEncoder {
                 time_base: self.time_base,
                 key: true,
                 pos: None,
+                ..Default::default()
             });
         }
         for ch in self.buf.iter_mut() {

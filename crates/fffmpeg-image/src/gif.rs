@@ -1298,6 +1298,7 @@ impl Demuxer for GifDemuxer {
             time_base: Rational::new(1, 100),
             key: f.key,
             pos: Some(f.start as u64),
+            ..Default::default()
         })
     }
     fn seek(&mut self, ts_us: i64) -> Result<()> {

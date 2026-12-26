@@ -26,7 +26,8 @@ pub fn register(reg: &mut Registry) {
         demuxer: Some(flac::format::open),
         muxer: Some(flac::format::create),
         default_audio: CodecId::Flac,
-        codecs: &[CodecId::Flac],
+        // (the image codecs are attached pictures: PICTURE blocks)
+        codecs: &[CodecId::Flac, CodecId::Mjpeg, CodecId::Png, CodecId::Gif, CodecId::Bmp],
         ..FormatDesc::new("flac", "raw FLAC")
     });
 
@@ -87,7 +88,8 @@ pub fn register(reg: &mut Registry) {
         demuxer: Some(mp3::open),
         muxer: Some(mp3::create),
         default_audio: CodecId::Mp3,
-        codecs: &[CodecId::Mp1, CodecId::Mp2, CodecId::Mp3],
+        // (the image codecs are attached pictures: ID3v2 APIC frames)
+        codecs: &[CodecId::Mp1, CodecId::Mp2, CodecId::Mp3, CodecId::Mjpeg, CodecId::Png, CodecId::Gif, CodecId::Bmp],
         ..FormatDesc::new("mp3", "MP2/3 (MPEG audio layer 2/3)")
     });
 

@@ -21,7 +21,7 @@ use symphonia_core::codecs::audio::well_known::{CODEC_ID_MP1, CODEC_ID_MP2, CODE
 
 use crate::mpa::MpaHeader;
 use crate::sym::{self, BoxedDecoder};
-use crate::util::DecoderOutput;
+use crate::util::{end_keep, DecoderOutput};
 
 /// Stream configuration a Symphonia MPEG audio decoder instance is bound to.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,8 +112,11 @@ struct MpaStage {
 impl Stage for MpaStage {
     fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>) {
         self.out.begin_packet(packet);
+        // A packet shorter than its single frame: the demuxer cut the end padding.
+        let single = blocks.len() == 1;
         for (audio, rate) in blocks {
-            self.out.push(audio, rate, None);
+            let keep = if single { end_keep(packet, rate, audio.samples()) } else { None };
+            self.out.push(audio, rate, keep);
         }
         while let Ok(f) = self.out.pop() {
             out.push_back(f);

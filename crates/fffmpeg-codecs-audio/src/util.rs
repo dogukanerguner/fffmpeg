@@ -153,15 +153,34 @@ impl DecoderOutput {
     }
 }
 
+/// How many of the `decoded` samples of a packet to keep: the packet's own discard
+/// count when it has one, else its duration when that is exact in samples.
+pub(crate) fn end_keep(packet: &Packet, rate: u32, decoded: usize) -> Option<usize> {
+    if packet.discard_padding > 0 {
+        return Some(decoded.saturating_sub(packet.discard_padding as usize));
+    }
+    exact_duration_samples(packet, rate)
+}
+
 /// If `tb` counts samples of `rate` exactly, the packet's duration in samples.
 /// Used for end trimming (the last packet of an Ogg stream is shortened that way).
 pub(crate) fn exact_duration_samples(packet: &Packet, rate: u32) -> Option<usize> {
     let tb = packet.time_base;
-    if packet.duration > 0 && tb.num > 0 && tb.den == tb.num * rate as i64 {
-        Some(packet.duration as usize)
-    } else {
-        None
+    if packet.duration <= 0 || tb.num <= 0 || tb.den <= 0 || rate == 0 {
+        return None;
     }
+    if tb.den == tb.num * rate as i64 {
+        return Some(packet.duration as usize);
+    }
+    // A finer time base in which every sample is a whole number of ticks (the MP3
+    // demuxer's 1/14112000).
+    if tb.num == 1 && tb.den % rate as i64 == 0 {
+        let ticks = tb.den / rate as i64;
+        if packet.duration % ticks == 0 {
+            return Some((packet.duration / ticks) as usize);
+        }
+    }
+    None
 }
 
 // ------------------------------------------------------------------ encoders

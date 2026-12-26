@@ -21,25 +21,26 @@ const GUID_TAIL: [u8; 12] = [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x0
 
 /// RIFF INFO chunk ids and the metadata keys they map to (first match wins when writing).
 const INFO_TAGS: &[(&[u8; 4], &str)] = &[
-    (b"INAM", "title"),
+    // In the order ffmpeg writes them (by chunk id).
+    (b"IARL", "archival_location"),
     (b"IART", "artist"),
+    (b"ICMT", "comment"),
+    (b"ICOP", "copyright"),
+    (b"ICRD", "date"),
+    (b"IENG", "engineer"),
+    (b"IGNR", "genre"),
+    (b"IKEY", "keywords"),
+    (b"ILNG", "language"),
+    (b"IMED", "medium"),
+    (b"INAM", "title"),
     (b"IPRD", "album"),
     (b"IPRT", "track"),
     (b"ITRK", "track"),
-    (b"ICRD", "date"),
-    (b"IGNR", "genre"),
-    (b"ICMT", "comment"),
-    (b"ICOP", "copyright"),
-    (b"ISFT", "encoder"),
-    (b"ITCH", "encoded_by"),
-    (b"ILNG", "language"),
-    (b"IKEY", "keywords"),
     (b"ISBJ", "subject"),
-    (b"IMED", "medium"),
-    (b"IARL", "archival_location"),
+    (b"ISFT", "encoder"),
     (b"ISMP", "timecode"),
-    (b"IENG", "engineer"),
     (b"ISRC", "source"),
+    (b"ITCH", "encoded_by"),
 ];
 
 // ---------------------------------------------------------------------------------
@@ -247,8 +248,21 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
     if block_align > 65535 || ch > 65535 {
         return Err(Error::arg("wav muxer: too many channels"));
     }
-    let linear = tag == TAG_PCM || tag == TAG_FLOAT;
-    let extensible = linear && (ch > 2 || sr > 48000 || bits > 16);
+    // WAVE_FORMAT_EXTENSIBLE exactly where ffmpeg uses it: more than two channels, a
+    // layout that is not plain mono / stereo, more than 48 kHz, or integer PCM deeper
+    // than 16 bits (float and the companded formats keep their plain tag otherwise).
+    let waveformatex = matches!(tag, TAG_PCM | TAG_FLOAT | TAG_ALAW | TAG_MULAW);
+    let mask = if p.channel_mask != 0 && p.channel_mask.count_ones() == ch && p.channel_mask <= u32::MAX as u64 {
+        p.channel_mask as u32
+    } else {
+        default_channel_mask(ch as u16)
+    };
+    let odd_layout = match ch {
+        1 => mask != 0x4,
+        2 => mask != 0x3,
+        _ => false,
+    };
+    let extensible = waveformatex && (ch > 2 || odd_layout || sr > 48000 || (tag == TAG_PCM && bits > 16));
     let mut f = Vec::with_capacity(40);
     f.extend_from_slice(&(if extensible { TAG_EXTENSIBLE } else { tag }).to_le_bytes());
     f.extend_from_slice(&(ch as u16).to_le_bytes());
@@ -259,7 +273,7 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
     if extensible {
         f.extend_from_slice(&22u16.to_le_bytes());
         f.extend_from_slice(&bits.to_le_bytes());
-        f.extend_from_slice(&default_channel_mask(ch as u16).to_le_bytes());
+        f.extend_from_slice(&mask.to_le_bytes());
         f.extend_from_slice(&tag.to_le_bytes());
         f.extend_from_slice(&[0, 0]);
         f.extend_from_slice(&GUID_TAIL);
@@ -698,13 +712,13 @@ impl Muxer for WavMuxer {
             out.put_u32le(0)?;
         }
         let mut info = Vec::new();
-        let mut used: Vec<&[u8; 4]> = Vec::new();
-        for (k, v) in metadata.iter() {
-            let Some((tag, _)) = INFO_TAGS.iter().find(|(_, key)| key.eq_ignore_ascii_case(k)) else { continue };
-            if v.is_empty() || used.contains(tag) || v.len() > 1 << 20 {
+        let mut used: Vec<&str> = Vec::new();
+        for (tag, key) in INFO_TAGS {
+            let Some(v) = metadata.get_ci(key) else { continue };
+            if v.is_empty() || used.contains(key) || v.len() > 1 << 20 {
                 continue;
             }
-            used.push(tag);
+            used.push(key);
             info.extend_from_slice(*tag);
             info.extend_from_slice(&(v.len() as u32 + 1).to_le_bytes());
             info.extend_from_slice(v.as_bytes());

@@ -1869,6 +1869,19 @@ struct MuxJob {
     size_limit: Option<u64>,
 }
 
+/// Encoder delay of an audio stream that Matroska stores as `CodecDelay`, in microseconds.
+fn codec_delay_us(s: &Stream) -> i64 {
+    let p = &s.params;
+    if !p.is_audio() || p.initial_padding == 0 || p.padding_source != fffmpeg_core::PaddingSource::Codec {
+        return 0;
+    }
+    let rate = if p.codec_id == CodecId::Opus { 48_000 } else { p.sample_rate };
+    if rate == 0 {
+        return 0;
+    }
+    p.initial_padding as i64 * 1_000_000 / rate as i64
+}
+
 fn pkt_us(p: &Packet) -> Option<i64> {
     p.dts_or_pts().map(|t| rescale(t, p.time_base, Rational::MICROS))
 }
@@ -1961,10 +1974,15 @@ impl MuxState {
                 // Containers that only store pts (Matroska) are shifted by the smallest pts, others by dts.
                 let mut first = t;
                 if self.job.pts_only {
-                    let us = |p: &Packet| p.pts.or(p.dts).map(|v| rescale(v, p.time_base, Rational::MICROS));
-                    first = us(&p).unwrap_or(t);
-                    for q in &self.queues {
-                        if let Some(v) = q.front().and_then(us) {
+                    // A Matroska audio track with a codec delay may start that far below
+                    // zero: the muxer adds the delay (CodecDelay) to its timestamps.
+                    let allowed: Vec<i64> = self.streams.iter().map(|s| s.as_ref().map_or(0, codec_delay_us)).collect();
+                    let us = |p: &Packet, i: usize| {
+                        p.pts.or(p.dts).map(|v| rescale(v, p.time_base, Rational::MICROS) + allowed[i])
+                    };
+                    first = us(&p, i).unwrap_or(t);
+                    for (qi, q) in self.queues.iter().enumerate() {
+                        if let Some(v) = q.front().and_then(|p| us(p, qi)) {
                             first = first.min(v);
                         }
                     }
@@ -2212,6 +2230,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 }
             }
         }
+        // The input's `encoder` tag is never carried over (ffmpeg drops it too).
+        metadata.remove("encoder");
         if !o.fo.flag("bitexact") {
             metadata.set("encoder", crate::ident());
         }
