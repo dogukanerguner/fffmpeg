@@ -706,21 +706,18 @@ jobs:
         run: gh workflow run verify-release.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" -f tag="$TAG"
 
   # The container image: the static Linux binaries in an otherwise empty image, for
-  # amd64 and arm64. A dry run builds and tests it; a release also pushes it to
-  # ghcr.io/<owner>/fffmpeg (tags: the version, and `latest` unless it is a pre-release).
+  # amd64 and arm64. Built and tested here in every run; pushed by `publish-image` to
+  # ghcr.io/<owner>/fffmpeg in a release (tags: the version, and `latest` unless it is a
+  # pre-release).
   image:
     name: container image
     needs: [plan, assemble]
     if: needs.plan.outputs.has_musl == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
-      DRY_RUN: ${{ needs.plan.outputs.dry_run }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -767,39 +764,66 @@ jobs:
             echo "::endgroup::"
           done
 
-      - name: Build for all platforms (dry run) or build and push (release)
+      - name: Build the multi-platform image (not pushed)
         env:
           PLATFORMS: ${{ steps.context.outputs.platforms }}
           IMAGE: ${{ steps.context.outputs.image }}
-          GH_TOKEN: ${{ github.token }}
         run: |
           docker buildx create --use --name release > /dev/null
-          tags=(--tag "$IMAGE:$VERSION")
-          case "$VERSION" in *-*) ;; *) tags+=(--tag "$IMAGE:latest") ;; esac
-          args=(
-            --platform "$PLATFORMS"
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
-            --label "org.opencontainers.image.url=https://github.com/$GITHUB_REPOSITORY"
-            --label "org.opencontainers.image.title=FFFmpeg"
-            --label "org.opencontainers.image.description=Media toolkit written in Rust with an ffmpeg-compatible command line"
-            --label "org.opencontainers.image.version=$VERSION"
-            --label "org.opencontainers.image.revision=$GITHUB_SHA"
-            --label "org.opencontainers.image.licenses=MIT OR Apache-2.0"
-            --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
-            --annotation "index:org.opencontainers.image.description=Media toolkit written in Rust with an ffmpeg-compatible command line"
-            --annotation "index:org.opencontainers.image.licenses=MIT OR Apache-2.0"
-            --provenance=false
-          )
-          if [ "$DRY_RUN" = true ]; then
-            echo "dry run: building ${tags[*]} for $PLATFORMS without pushing"
-            docker buildx build "${args[@]}" "${tags[@]}" --output type=oci,dest="$RUNNER_TEMP/image.tar" ctx
-            ls -l "$RUNNER_TEMP/image.tar"
-            tar -xOf "$RUNNER_TEMP/image.tar" index.json | jq .
-          else
-            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-            docker buildx build "${args[@]}" "${tags[@]}" --push ctx
-            docker buildx imagetools inspect "$IMAGE:$VERSION"
-          fi
+          docker buildx build --platform "$PLATFORMS" --provenance=false --tag "$IMAGE:$VERSION" \
+            --output type=oci,dest="$RUNNER_TEMP/image.tar" ctx
+          ls -l "$RUNNER_TEMP/image.tar"
+          tar -xOf "$RUNNER_TEMP/image.tar" index.json | jq .
+
+  # Pushes the image, after the GitHub release exists. Separate from the job above so
+  # that a registry problem cannot hold back the release; this job can be re-run alone.
+  publish-image:
+    name: push the container image
+    if: github.event_name == 'push'
+    needs: [plan, image, release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.plan.outputs.tag }}
+          path: bundle
+      - name: Build and push
+        run: |
+          platforms=$(sh packaging/docker/context.sh bundle/dist "$VERSION" ctx)
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags=(--tag "$image:$VERSION")
+          # `latest` follows full releases only.
+          case "$VERSION" in *-*) ;; *) tags+=(--tag "$image:latest") ;; esac
+          description="Media toolkit written in Rust with an ffmpeg-compatible command line"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use --name release > /dev/null
+          docker buildx build --platform "$platforms" --provenance=false "${tags[@]}" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.url=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.title=FFFmpeg" \
+            --label "org.opencontainers.image.description=$description" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "index:org.opencontainers.image.description=$description" \
+            --annotation "index:org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+            --push ctx
+          docker buildx imagetools inspect "$image:$VERSION"
+          docker run --rm "$image:$VERSION" -version
+          {
+            echo "### Container image"
+            echo "\`$image:$VERSION\` pushed for $platforms."
+            echo "If \`docker pull $image:$VERSION\` asks for a login, the package is still private: make it public once under the repository owner's Packages settings (Package settings, Change visibility)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # The copies of the manifests kept in the repository (bucket/fffmpeg.json is the Scoop
   # bucket; packaging/homebrew and packaging/winget) are set to the new release. A dry
