@@ -12,6 +12,8 @@ New encoders, written from the published specifications in pure Rust:
   options; block switching, rematrixing and (on request) coupling. On music, speech and 5.1 at 64-448
   kbit/s its SNR is 0.8 dB above ffmpeg's encoder on average. AC-3 and MP2 can be stored in WAV, and the
   AC-3 decoder drops the encoder delay that MP4 and Matroska signal.
+- `mp2`: 16 to 48 kHz, mono and stereo, all bit rates of the format. On music and speech at 48-384 kbit/s
+  its SNR is 4 dB above ffmpeg's encoder on average and the noise-to-mask ratio 8 dB lower.
 - `ffv1` (encoder and decoder): versions 0, 1 and 3 with slices and checksums, both entropy coders, both
   context models, 8 to 16 bit in 25 pixel formats, in Matroska, AVI, MOV, MP4 and NUT. Files are as large
   as ffmpeg's to within a few bytes, and damaged slices are filled from the picture before.

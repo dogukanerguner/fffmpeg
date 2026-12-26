@@ -145,7 +145,8 @@ fn check_words_and_sizes() {
 fn hostile_input() {
     let n = 4000;
     let mut rng = Rng(77);
-    let kinds: Vec<Box<dyn Fn(usize, &mut Rng) -> f32>> = vec![
+    type Kind = Box<dyn Fn(usize, &mut Rng) -> f32>;
+    let kinds: Vec<Kind> = vec![
         Box::new(|_, _| 0.0),
         Box::new(|_, r| r.next()),
         Box::new(|_, r| r.next() * 40.0),
@@ -247,7 +248,7 @@ fn ffmpeg_decodes_mixed_transforms() {
 fn block_switching() {
     let mut rng = Rng(5);
     let x: Vec<f32> = (0..9000).map(|i| if (4000..6000).contains(&i) { 0.6 * rng.next() } else { 0.0 }).collect();
-    let packets = encode(&config(48000, FC, 96, &[]), &[x.clone()]);
+    let packets = encode(&config(48000, FC, 96, &[]), std::slice::from_ref(&x));
     let data: Vec<u8> = packets.iter().flat_map(|p| p.data.iter().copied()).collect();
     assert!(decode_stream(&data, &Options::new(), false).stats.0.short_blocks > 0);
     let y = &decode(&packets, &[])[0];

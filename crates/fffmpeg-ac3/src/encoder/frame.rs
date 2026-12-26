@@ -651,7 +651,7 @@ impl FrameEncoder {
         // exponents of a loud one gets the noise of the loud one.
         let mut level = [[0u8; 32]; BLOCKS];
         for (l, raw) in level.iter_mut().zip(&self.raw[ch]) {
-            for (l, r) in l.iter_mut().zip(raw.chunks_exact(8)) {
+            for (l, r) in l.iter_mut().zip(raw.as_chunks::<8>().0) {
                 *l = r.iter().copied().min().unwrap_or(24).min(20);
             }
         }

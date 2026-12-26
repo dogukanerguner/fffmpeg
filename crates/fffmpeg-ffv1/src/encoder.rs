@@ -192,7 +192,7 @@ impl Ffv1Encoder {
         let mut runs = Vec::new();
         let mut from = 0;
         for i in 1..=frames.len() {
-            if i == frames.len() || key[i] {
+            if key.get(i).is_none_or(|&k| k) {
                 runs.push(from..i);
                 from = i;
             }

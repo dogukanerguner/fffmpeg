@@ -67,6 +67,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
 | PNG, APNG, GIF, BMP, PNM family, QOI, TGA, TIFF | ✓ | ✓ |
+| MP2 encoder (MPEG-1 / MPEG-2 layer II, 16 to 48 kHz, mono and stereo) | – | ✓ |
 | FFV1 versions 0, 1 and 3 (Golomb and range coder, 8 to 16 bit, YUV / gray / RGB with alpha; threaded by slice) | ✓ | ✓ |
 | Raw video | ✓ | ✓ |
 
@@ -74,7 +75,7 @@ hundreds of people; this project covers the common paths and is honest about the
 
 | Codec | Decode | Encode | Library | Language |
 |---|---|---|---|---|
-| MP3 / MP2 / MP1 | ✓ | MP3 | Symphonia, rusty_mp3 | Rust |
+| MP3 / MP2 / MP1 (the MP2 encoder is ours) | ✓ | MP3 | Symphonia, rusty_mp3 | Rust |
 | Vorbis | ✓ | ✓ | Symphonia, lewton, vorbis-enc | Rust |
 | Opus | ✓ | ✓ | opus-pure | Rust |
 | ALAC (decoder; the encoder is ours) | ✓ | – | Symphonia | Rust |

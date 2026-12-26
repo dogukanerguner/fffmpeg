@@ -112,14 +112,13 @@ fn alac_options() {
     let src = "aevalsrc='0.5*sin(2*PI*440*t)+0.01*random(0)|0.5*sin(2*PI*445*t)+0.01*random(1)':s=48000:d=2";
     ffmpeg(&["-f", "lavfi", "-i", src, "-c:a", "pcm_s32le", &wav]);
     let raw = ["-f", "s32le", "-c:a", "pcm_s32le"];
-    let want: Vec<i32> =
-        decode("ffmpeg", &wav, &raw).chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+    let want: Vec<i32> = decode("ffmpeg", &wav, &raw).as_chunks().0.iter().map(|&b| i32::from_le_bytes(b)).collect();
     for bits in [20u32, 24, 32] {
         let out = d.p(&format!("{bits}.m4a"));
         fffmpeg(&["-i", &wav, "-c:a", "alac", "-bits_per_raw_sample", &bits.to_string(), &out]);
         for bin in ALL {
             let got = decode(bin, &out, &raw);
-            let got: Vec<i32> = got.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect();
+            let got: Vec<i32> = got.as_chunks().0.iter().map(|&b| i32::from_le_bytes(b)).collect();
             let shift = 32 - bits;
             assert_eq!(got.len(), want.len());
             assert!(got.iter().zip(&want).all(|(g, w)| *g == w >> shift << shift), "{bin}, {bits} bits");
@@ -152,7 +151,7 @@ fn alac_options() {
 /// 32-bit float samples of a file, all channels interleaved.
 fn floats(bin: &str, file: &str) -> Vec<f32> {
     let raw = decode(bin, file, &["-f", "f32le", "-c:a", "pcm_f32le"]);
-    raw.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+    raw.as_chunks().0.iter().map(|&b| f32::from_le_bytes(b)).collect()
 }
 
 /// Signal to noise ratio in dB of `got`, which starts `delay` samples (times channels) late.
@@ -304,4 +303,54 @@ fn ffv1_options() {
     let all = decode(FFFMPEG, &out, &["-f", "rawvideo"]);
     let (late, _) = run(FFFMPEG, &["-v", "error", "-ss", "0.7", "-i", &out, "-f", "rawvideo", "-"]);
     assert!(all.ends_with(&late) && late.len() == all.len() / 15 * 8, "{} of {}", late.len(), all.len());
+}
+
+#[test]
+fn mp2_in_every_container() {
+    let Some(d) = Dir::new("mp2") else { return };
+    for (layout, rate, bits) in [
+        ("stereo", "44100", "192k"),
+        ("mono", "48000", "96k"),
+        ("stereo", "32000", "384k"),
+        ("stereo", "24000", "128k"),
+        ("mono", "16000", "32k"),
+    ] {
+        let wav = d.p("in.wav");
+        ffmpeg(&["-f", "lavfi", "-i", MIXTURE, "-af", &format!("aformat=channel_layouts={layout}"), "-ar", rate, &wav]);
+        let want = floats("ffmpeg", &wav);
+        let channels = if layout == "mono" { 1 } else { 2 };
+        for ext in ["mp2", "mp4", "mov", "mkv", "ts", "avi", "nut", "wav"] {
+            let what = format!("{layout} {rate} {ext}");
+            let (ours, theirs) = (d.p(&format!("ours.{ext}")), d.p(&format!("theirs.{ext}")));
+            fffmpeg(&["-i", &wav, "-c:a", "mp2", "-b:a", bits, &ours]);
+            ffmpeg(&["-i", &wav, "-c:a", "mp2", "-b:a", bits, &theirs]);
+            let delay = if ["mp4", "mov", "mkv"].contains(&ext) { 0 } else { 481 * channels };
+            // (ffmpeg 6 leaves the delay of some containers in place, for its own files too)
+            let decoded = floats("ffmpeg", &theirs);
+            let heard = &want[..want.len() - 481 * channels];
+            let late = [delay, 481 * channels].into_iter().filter(|d| decoded.len() >= heard.len() + d);
+            let (reference, late) =
+                late.map(|d| (snr(heard, &decoded, d), d)).max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            assert!(floats(FFFMPEG, &ours).len() >= want.len() + delay, "{what}: the end is missing");
+            for bin in ALL {
+                let got = snr(&want, &floats(bin, &ours), if bin == FFFMPEG { delay } else { late });
+                assert!(got > reference - 0.5 && got > 12.0, "{what}, {bin}: {got:.1} dB, ffmpeg {reference:.1} dB");
+            }
+            // (computed from the length in MP4, where ffmpeg's is short)
+            let rate = if ext.starts_with('m') && ext != "mp2" { "" } else { ",bit_rate" };
+            let entries = "stream=codec_name,codec_tag_string,sample_rate,channels,channel_layout,start_pts";
+            let entries = &format!("{entries}{rate}");
+            assert_eq!(probe("ffprobe", &ours, entries), probe("ffprobe", &theirs, entries), "{what}");
+            let times = |f| probe("ffprobe", f, if ext == "ts" { "packet=flags" } else { "packet=pts,dts,size,flags" });
+            // (ffmpeg loses the end of the input when the delay needs a packet of its own)
+            assert!(times(&ours).starts_with(&times(&theirs)), "{what}");
+        }
+    }
+    let bad = |args: &[&str]| {
+        let (wav, out) = (d.p("in.wav"), d.p("bad.mp2"));
+        let args = [&["-v", "error", "-y", "-i", &wav, "-c:a", "mp2"], args, &[&out]].concat();
+        assert!(!Command::new(FFFMPEG).args(&args).output().unwrap().status.success(), "{args:?} is accepted");
+    };
+    bad(&["-b:a", "100k"]);
+    bad(&["-no_such_option", "1"]);
 }

@@ -114,3 +114,36 @@ ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=codec_na
 
 @enc-ffv1-bad-slices [enc]
 ffmpeg -y -i $IN/noaudio.mp4 -t 1 -c:v ffv1 -level 1 -slices 4 out.mkv
+
+# --- MP2 ---
+
+@enc-mp2-default [enc] lossy:out.mp2
+ffmpeg -y -i $IN/audio.wav -c:a mp2 out.mp2
+
+@enc-mp2-by-extension [enc] lossy:out.mp2
+ffmpeg -y -i $IN/audio.wav -b:a 192k out.mp2
+
+@enc-mp2-mono [enc] lossy:out.mp2
+ffmpeg -y -i $IN/audio.wav -ac 1 -c:a mp2 -b:a 96k out.mp2
+
+@enc-mp2-half-rate [enc] lossy:out.mp2
+ffmpeg -y -i $IN/audio.wav -ar 24000 -c:a mp2 -b:a 128k out.mp2
+
+@enc-mp2-ts [enc] lossy:out.ts
+ffmpeg -y -i $IN/src.mp4 -c:v copy -c:a mp2 -b:a 192k -ar 48000 out.ts
+
+@enc-mp2-mkv [enc] lossy:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vn -acodec mp2 -ab 256k out.mkv
+
+@enc-mp2-wav [enc] lossy:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a mp2 -b:a 224k out.wav
+
+@enc-mp2-avi [enc] lossy:out.avi
+ffmpeg -y -i $IN/src.mp4 -c:v mjpeg -c:a mp2 -b:a 128k -bitexact out.avi
+
+@enc-mp2-pipe [enc] stdout
+ffmpeg -loglevel error -i $IN/audio.wav -c:a mp2 -b:a 192k -f mp2 - > mid.mp2
+ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,bit_rate -of default mid.mp2
+
+@enc-mp2-bad-rate [enc]
+ffmpeg -y -i $IN/audio.wav -c:a mp2 -b:a 100k out.mp2

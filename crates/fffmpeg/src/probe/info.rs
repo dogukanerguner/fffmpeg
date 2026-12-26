@@ -1017,6 +1017,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
                 _ => 0,
             };
             info.initial_padding = match p.codec_id {
+                CodecId::Mp2 if matches!(format.name, "matroska" | "webm") => p.initial_padding as i64,
                 CodecId::Mp3 | CodecId::Mp2 | CodecId::Mp1 => 0,
                 CodecId::Aac if matches!(format.name, "mp4" | "mov") => 0,
                 _ => p.initial_padding as i64,

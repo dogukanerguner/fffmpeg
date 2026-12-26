@@ -425,8 +425,8 @@ const CRC: [[u32; 256]; 8] = {
 /// first, no inversions. 0 over data that ends with its own CRC.
 pub fn crc(data: &[u8]) -> u32 {
     let mut crc = 0u32;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
+    let (chunks, rest) = data.as_chunks::<8>();
+    for c in chunks {
         let a = crc ^ u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
         crc = CRC[7][(a >> 24) as usize]
             ^ CRC[6][(a >> 16 & 255) as usize]
@@ -437,7 +437,7 @@ pub fn crc(data: &[u8]) -> u32 {
             ^ CRC[1][c[6] as usize]
             ^ CRC[0][c[7] as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rest {
         crc = crc << 8 ^ CRC[0][(crc >> 24 ^ b as u32) as usize];
     }
     crc

@@ -172,6 +172,7 @@ impl RangeEncoder {
         for k in 0..K {
             (low[k], range[k], pending[k]) = (streams[k].low, streams[k].range, streams[k].pending);
         }
+        #[allow(clippy::needless_range_loop)] // over the second index of `steps`
         for i in 0..n {
             for k in 0..K {
                 let step = steps[k][i];
