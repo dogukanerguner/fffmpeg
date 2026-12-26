@@ -231,7 +231,22 @@ impl Registry {
         if let Some(c) = self.codecs.iter().find(|c| c.encoder.is_some() && c.name == name) {
             return Some(c);
         }
-        CodecId::from_alias(name).and_then(|id| self.encoder(id))
+        let id = CodecId::from_alias(name)?;
+        // The name of a software library (`libx264`, `libx265`, ...) asks for a software
+        // encoder with that library's kind of options (`-crf`, `-preset`): a hardware codec is
+        // the answer only when nothing else encodes the codec.
+        if name.starts_with("lib") {
+            let hardware = |c: &&CodecDesc| c.name.ends_with("_videotoolbox") || c.name.ends_with("_at");
+            let software = self
+                .codecs
+                .iter()
+                .filter(|c| c.id == id && c.encoder.is_some() && !hardware(c))
+                .max_by_key(|c| c.priority);
+            if software.is_some() {
+                return software;
+            }
+        }
+        self.encoder(id)
     }
     pub fn decoder_by_name(&self, name: &str) -> Option<&CodecDesc> {
         if let Some(c) = self.codecs.iter().find(|c| c.decoder.is_some() && c.name == name) {

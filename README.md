@@ -80,7 +80,8 @@ hundreds of people; this project covers the common paths and is honest about the
 | AV1 (encode, when the library is installed) | – | ✓ | SVT-AV1 4.x, found at build time | **C** |
 | WebP | ✓ | ✓ | image-webp | Rust |
 | H.264 (software encoder, when the library is installed) | – | ✓ | libx264, found at build time (**GPL**) | **C** |
-| H.264 (software encoder without libx264; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
+| H.264 (software encoder without libx264: `libfffh264`, the default) | – | ✓ | this repository (`fffmpeg-h264enc`) | Rust |
+| H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -185,6 +186,47 @@ it and distributed falls under the GPL.** Build with `FFFMPEG_NO_X264=1` (or wit
 feature) to leave it out; the prebuilt release binaries do. On macOS the hardware encoder is then
 selected with `-c:v h264_videotoolbox`.
 
+#### H.264 encoding without libx264 (`libfffh264`)
+
+FFFmpeg has its own H.264 encoder, written in Rust from the standard (no C, no code of another
+encoder). It is `-c:v libfffh264`, and the default software H.264 encoder of a build without libx264
+(`-c:v h264`, `-c:v libx264` with a warning, or an MP4 output with no `-c:v`); hardware encoders and
+libx264 come first, OpenH264 (`-c:v libopenh264`) after it.
+
+It takes libx264's usual options: `-preset ultrafast … veryslow`, `-crf`, `-qp`, `-b:v`, `-maxrate` /
+`-bufsize`, `-g`, `-bf`, `-refs`, `-profile:v`, `-level`, `-tune`, `-threads`, `-force_key_frames`, and
+`-x264-params` for the parameters it has; others are errors. **The default preset is `veryfast`**, not
+`medium`. CRF values are on a scale close to libx264's but not the same: at CRF 23 the bit rate was
+0.6–1.7× libx264's, depending on the clip. The stream does not depend on the number of threads or the platform.
+
+Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, two-pass, weighted prediction, B pictures as
+references, partitions in B macroblocks. A 4:4:4 source is converted to 4:2:0.
+
+Bits needed for equal quality (BD-rate, four CRF / QP points, mean of seven 720p and 1080p clips: six
+natural, one drawn screen capture; negative is better). Overall PSNR / SSIM:
+
+| | against OpenH264 | against x264 `veryfast` | against x264 `medium` | `medium -tune psnr` / `-tune ssim` |
+|---|---|---|---|---|
+| `ultrafast` | −15 % / −29 % | +13 % / +11 % | +22 % / +17 % | +36 % PSNR / +29 % SSIM |
+| `veryfast` (default) | −23 % / −35 % | +1 % / 0 % | +10 % / +6 % | +23 % PSNR / +17 % SSIM |
+| `medium` | −25 % / −37 % | −2 % / −3 % | +7 % / +3 % | +19 % PSNR / +14 % SSIM |
+
+The default preset beat OpenH264 on each of the seven clips; `ultrafast` did not on one (a crowd of
+runners: 5 % more bits at equal PSNR, 19 % fewer at equal SSIM). libx264's slower presets remain
+clearly better: use it where size matters most.
+
+Speed relative to OpenH264 (geometric mean of five of the clips, Linux x86-64 CI runners with 4 vCPU,
+CRF 25 against QP 27; above 1 is slower):
+
+| | processor time, one thread | elapsed time, all threads |
+|---|---|---|
+| `ultrafast` | 1.22× | 0.95× |
+| `superfast` | 1.38× | 1.07× |
+| `veryfast` (default) | 1.97× (1.57–2.29×) | 1.49× |
+| `medium` | 2.51× | 2.05× |
+| x264 `veryfast` | 1.77× | 1.38× |
+| x264 `medium` | 4.46× | 3.46× |
+
 ### Things ffmpeg does not have
 
 * **`-plan`** — a dry run: prints the stream mapping and what each stream would be
@@ -231,9 +273,9 @@ platform from the release page and check it against `SHA256SUMS` yourself. A sys
 | Homebrew (macOS, Linux) | `brew install dogukanerguner/fffmpeg/fffmpeg` | Installs in seconds, nothing is compiled. `brew install dogukanerguner/fffmpeg/fffmpeg-source` builds from source instead (several minutes) and adds the SVT-AV1 encoder. |
 | Scoop (Windows) | `scoop bucket add fffmpeg https://github.com/dogukanerguner/fffmpeg`<br>`scoop install fffmpeg/fffmpeg` | Or without a bucket: `scoop install https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/bucket/fffmpeg.json` |
 | cargo-binstall | `cargo binstall --git https://github.com/dogukanerguner/fffmpeg fffmpeg` | Downloads the release archive of the version in `Cargo.toml` on `main`; when that version has no release yet, cargo-binstall compiles from source instead. |
-| Debian / Ubuntu | `sudo apt install ./fffmpeg_<version>_amd64.deb` (or `_arm64.deb`) | Releases after 0.1.1. Download the file from the release page. Installs to `/usr/bin`. Needs glibc 2.28 (Debian 10, Ubuntu 20.04, or later). There is no apt repository: updates are a new download. |
-| Fedora / RHEL / openSUSE | `sudo dnf install ./fffmpeg-<version>-1.x86_64.rpm` (or `.aarch64.rpm`) | Releases after 0.1.1. Same contents and limits as the `.deb`. No yum repository. |
-| Container | `docker run --rm -v "$PWD":/work ghcr.io/dogukanerguner/fffmpeg -i in.mp4 out.webm` | Releases after 0.1.1. amd64 and arm64; holds the two static binaries and nothing else (no shell). `fffprobe`: add `--entrypoint fffprobe`. |
+| Debian / Ubuntu | `sudo apt install ./fffmpeg_<version>_amd64.deb` (or `_arm64.deb`) | 0.2.0 and later. Download the file from the release page. Installs to `/usr/bin`. Needs glibc 2.28 (Debian 10, Ubuntu 20.04, or later). There is no apt repository: updates are a new download. |
+| Fedora / RHEL / openSUSE | `sudo dnf install ./fffmpeg-<version>-1.x86_64.rpm` (or `.aarch64.rpm`) | 0.2.0 and later. Same contents and limits as the `.deb`. No yum repository. |
+| Container | `docker run --rm -v "$PWD":/work ghcr.io/dogukanerguner/fffmpeg -i in.mp4 out.webm` | 0.2.0 and later. amd64 and arm64; holds the two static binaries and nothing else (no shell). `fffprobe`: add `--entrypoint fffprobe`. |
 
 The crates are not on crates.io (`cargo install fffmpeg` does not work; use the `--git` forms on this
 page), and FFFmpeg is not in homebrew-core, the Scoop main bucket, winget's community repository or
@@ -246,7 +288,7 @@ in CI with `winget validate` and a local `winget install --manifest`, but it has
 | macOS, Intel | macOS 11 or newer (hardware encode not verified) | SVT-AV1, libx264 |
 | Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
 | Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. Releases after 0.1.1 | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
 | Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
 | Windows ARM64 | none; there is no native build: the installer and Scoop install the x86-64 build, which Windows runs under emulation (tested on the Windows 11 ARM CI machine) | as Windows x86-64 |
 
@@ -264,11 +306,16 @@ Two encoders are left out of the prebuilt binaries on every platform:
   The prebuilt binaries encode AV1 with rav1e, which is much slower. (The Homebrew formula
   `fffmpeg-source` links Homebrew's SVT-AV1.)
 * **x264** (`libx264`): libx264 is GPL and the prebuilt binaries are MIT / Apache-2.0. They encode
-  H.264 with OpenH264, and with VideoToolbox on macOS. **If you need libx264 output (for example
-  byte-identical streams to ffmpeg's), build from source** on a machine that has x264 installed.
-  In a build without it, `-c:v libx264` (and `libx265`) is still accepted so existing command lines run:
-  it encodes with the build's own encoder for that codec, prints a warning that says which one, and
-  `-encoders` lists the name as "accepted name, served by …". x264-specific options are not applied.
+  H.264 with the native encoder `libfffh264` (and with VideoToolbox on macOS when no software
+  encoder is named). **If you need libx264 output (for example byte-identical streams to
+  ffmpeg's), build from source** on a machine that has x264 installed. In a build without it,
+  `-c:v libx264` is still accepted so existing command lines run: it encodes with `libfffh264`,
+  which takes `-preset`, `-crf`, `-b:v`, `-maxrate` / `-bufsize`, `-g`, `-bf`, `-profile:v` and
+  `-tune zerolatency`, prints a warning that says so, and `-encoders` lists the name as "accepted
+  name, served by …". **Its `-crf` numbers are not on x264's scale**: on one 1080p clip `-crf 19`
+  gave 45.3 dB in 2.8 MB where x264 gave 49.3 dB in 3.9 MB, so re-tune the value rather than
+  reusing x264's. x264-specific options (`-x264opts`, `-x264-params`) are not applied; two-pass is
+  an error. `-c:v libx265` is served by the hardware HEVC encoder on macOS.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
 Android) have no prebuilt binary; build from source there.
@@ -303,7 +350,7 @@ Feature groups of the `fffmpeg` crate:
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
 hardware codecs are macOS-only, so on other platforms H.264 is decoded by the native decoder and
-encoded by OpenH264, and there is no HEVC or ProRes codec yet.
+encoded by the native encoder (or libx264 when it is linked), and there is no HEVC or ProRes codec yet.
 
 SIMD: on AArch64 the NEON kernels are compiled in unconditionally. On x86-64 the binary
 is built for the baseline (SSE2) and carries SSSE3, SSE4.1 (+PCLMULQDQ) and AVX2 versions
@@ -354,25 +401,26 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 31 | 1 | 0 | 2.18× |
-| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.46× |
+| AMD EPYC 9V74, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 30 | 2 | 0 | 2.23× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.29× |
 
-**The closest jobs on x86-64** (commit `6431c19`, shared runner, best of 7 runs; GitHub assigns
+**The closest jobs on x86-64** (commit `870c7a0`, shared runner, best of 7 runs; GitHub assigns
 the CPU model per run, so compare ratios, not seconds, between runs):
 
 | Job | ffmpeg | FFFmpeg | Speed-up |
 |---|---|---|---|
-| 720p → GIF (0.1 s job) | 0.066 s | 0.062 s | 1.06× |
-| H.264 1080p software decode, one thread | 4.33 s | 3.69 s | 1.17× |
-| H.264 1080p software decode, all cores | 2.03 s | 1.71 s | 1.18× |
-| `gblur sigma=3`, 1080p | 0.71 s | 0.50 s | 1.41× |
+| H.264 1080p software decode, one thread | 6.20 s | 5.91 s | 1.05× |
+| 720p → GIF (0.1 s job) | 0.088 s | 0.081 s | 1.08× |
+| H.264 1080p software decode, all cores | 2.59 s | 2.19 s | 1.18× |
 
 No job is 10 % or more behind ffmpeg in this run, but **on x86-64 the H.264 software decoder is
-close to ffmpeg's and its margin depends on the CPU model**: 1.02× on a Xeon 8370C, 1.04–1.10× on
-an EPYC 7763 and two other Xeons, 1.17–1.18× on this EPYC 9V45, where on AArch64 it is 1.35–1.65×.
-It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels and reference prefetching;
-what remains is CABAC parsing, about 31 % of the time and bound by dependency chains. `gblur` went
-from 0.60× to 1.2–1.5× with its x86 kernels.
+only a little ahead of ffmpeg's and its margin depends on the CPU model.** Measured against ffmpeg
+8.0.1 in the same job on seven runner CPU models: 1.07–1.27× on one thread and 1.10–1.23× on all
+cores (EPYC 9V74 lowest, EPYC 9V45 highest; the table run above, on a 9V74, shows 1.05×). On
+AArch64 it is 1.4–1.7×. It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels;
+CABAC residual parsing is 32 % of the time, already in assembly and bound by a bit-serial
+dependency chain, and nothing else is above 10 %. Peak memory with many threads is about 1.2×
+ffmpeg's (128–135 MB against 108 MB at 10 threads on macOS).
 
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz

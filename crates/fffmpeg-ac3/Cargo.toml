@@ -8,4 +8,4 @@ repository.workspace = true
 
 [dependencies]
 fffmpeg-core.workspace = true
-fffmpeg-audio = { path = "../fffmpeg-audio", version = "0.1.0" }
+fffmpeg-audio = { path = "../fffmpeg-audio", version = "0.2.0" }

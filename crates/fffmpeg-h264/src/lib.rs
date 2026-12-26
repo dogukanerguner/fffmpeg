@@ -26,13 +26,13 @@
 pub mod bits;
 pub mod cabac;
 mod cabac_mb;
-mod cabac_tables;
+pub mod cabac_tables;
 mod cavlc;
 mod ctx;
 mod deblock;
 mod decoder;
 pub mod dsp;
-mod intra;
+pub mod intra;
 mod mb;
 mod mbaff;
 mod mvpred;
@@ -44,7 +44,7 @@ mod rewrite_tests;
 mod slice;
 pub mod tables;
 mod thread;
-mod vlc;
+pub mod vlc;
 
 pub use decoder::{make_decoder, H264Decoder};
 use fffmpeg_core::{CodecDesc, CodecId, Registry};
