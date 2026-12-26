@@ -415,14 +415,15 @@ pub fn ffmpeg_version() -> Option<(u32, u32)> {
 
 /// True where the resampler and the mixer have been verified to produce the bits of
 /// the installed ffmpeg's libswresample: ffmpeg 8 and later on macOS / AArch64, Linux /
-/// x86-64 and Linux / AArch64 (its arithmetic depends on the CPU's kernels and on the
-/// compiler that built it, the filter on the C library; see `SumOrder`). Elsewhere the
-/// comparison tests fall back to a bound on the difference.
+/// x86-64, Linux / AArch64 and Windows / x86-64 (its arithmetic depends on the CPU's
+/// kernels and on the compiler that built it, the filter on the C library; see
+/// `SumOrder`). Elsewhere the comparison tests fall back to a bound on the difference.
 pub fn swr_bit_exact() -> bool {
     let platform = cfg!(any(
         all(target_arch = "aarch64", target_os = "macos"),
         all(target_arch = "x86_64", target_os = "linux"),
         all(target_arch = "aarch64", target_os = "linux"),
+        all(target_arch = "x86_64", target_os = "windows"),
     ));
     // a development snapshot has no release number: not claimed
     platform && ffmpeg_version().is_some_and(|v| v.0 >= 8)
@@ -477,7 +478,8 @@ fn ffmpeg_raw(af: &str, inputs: &[(u32, &[Vec<f32>])], extra: &[&str], fmt: &str
     cmd.args(["-c:a", &format!("pcm_{fmt}"), "-f", fmt]);
     cmd.arg(&outp);
     let res = cmd.output().expect("run ffmpeg");
-    let stderr = String::from_utf8_lossy(&res.stderr).to_string();
+    // (a C runtime in text mode ends lines with CR LF on Windows)
+    let stderr = String::from_utf8_lossy(&res.stderr).replace("\r\n", "\n");
     if !res.status.success() {
         let _ = std::fs::remove_dir_all(&dir);
         panic!("ffmpeg failed for '{af}':\n{stderr}");

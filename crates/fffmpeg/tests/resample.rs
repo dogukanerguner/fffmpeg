@@ -38,7 +38,8 @@ struct Oracle {
     ///
     /// * macOS on Apple silicon (Homebrew build, 8.1),
     /// * Linux on x86-64 (Ubuntu's 8.0, static builds of 8.1 and 9.1, AMD Zen 3 / 4),
-    /// * Linux on AArch64 (static builds of 8.1 and 9.1, Neoverse N2).
+    /// * Linux on AArch64 (static builds of 8.1 and 9.1, Neoverse N2),
+    /// * Windows on x86-64 (a MinGW build of 8.1, AMD Zen 4).
     ///
     /// Older versions are compared with a bound: 6.1 on AArch64 resamples 16-bit
     /// integers with another rounding in some hundredth of the samples.
@@ -66,6 +67,7 @@ fn oracle() -> Option<Oracle> {
         all(target_arch = "aarch64", target_os = "macos"),
         all(target_arch = "x86_64", target_os = "linux"),
         all(target_arch = "aarch64", target_os = "linux"),
+        all(target_arch = "x86_64", target_os = "windows"),
     ));
     let exact = platform && major >= 8;
     log(&format!(
