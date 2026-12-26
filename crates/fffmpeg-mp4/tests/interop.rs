@@ -179,6 +179,32 @@ fn per_stream(p: &[Pk]) -> BTreeMap<usize, Vec<Pk>> {
     m
 }
 
+/// Packets with times relative to the second packet of their stream. The first packet
+/// keeps only its composition offset: a track that starts late in a fragmented file has
+/// its first sample moved to zero.
+fn relative(p: &[Pk]) -> Vec<Pk> {
+    let mut base: BTreeMap<usize, (usize, i64)> = BTreeMap::new();
+    let mut out = Vec::with_capacity(p.len());
+    for x in p {
+        let e = base.entry(x.stream).or_insert((0, 0));
+        e.0 += 1;
+        let mut y = x.clone();
+        let dts = x.dts.unwrap_or(0);
+        if e.0 == 1 {
+            y.pts = x.pts.map(|v| v - dts);
+            y.dts = Some(0);
+        } else {
+            if e.0 == 2 {
+                e.1 = dts;
+            }
+            y.pts = x.pts.map(|v| v - e.1);
+            y.dts = x.dts.map(|v| v - e.1);
+        }
+        out.push(y);
+    }
+    out
+}
+
 /// Compare packet lists. `strict`: same global order and durations; otherwise per stream,
 /// ignoring durations (ffmpeg runs parsers on some codecs which changes both).
 fn assert_packets(what: &str, got: &[Pk], want: &[Pk], strict: bool) {
@@ -279,12 +305,17 @@ fn check_remux(tmp: &Tmp, src: &str, tag: &str, opts: &[(&str, &str)], compare_d
     remux_file(src, &dst, opts);
     let what = format!("{src} → {tag}");
     assert_eq!(decode_errors(&dst), "", "{what}: ffmpeg reported errors");
+    // Fragments without `delay_moov` carry no edit list: like ffmpeg, the muxer moves the
+    // whole file so that its first packet starts at zero. Compare such files relative to
+    // each stream's own time line.
+    let shifted = opts.iter().any(|(k, v)| *k == "frag_duration" || (*k == "movflags" && v.contains("frag")));
+    let norm = |p: Vec<Pk>| if shifted { relative(&p) } else { p };
     // ffprobe must see identical packets (timestamps, flags, payload) in both files...
-    assert_packets(&what, &ffprobe_packets(&dst), &ffprobe_packets(src), false);
+    assert_packets(&what, &norm(ffprobe_packets(&dst)), &norm(ffprobe_packets(src)), false);
     // ...and so must we.
     let (s1, p1) = ours(src);
     let (s2, p2) = ours(&dst);
-    assert_packets(&format!("{what} (own demuxer)"), &p2, &p1, false);
+    assert_packets(&format!("{what} (own demuxer)"), &norm(p2), &norm(p1), false);
     for (a, b) in s1.iter().zip(&s2) {
         assert_eq!(a.params.codec_id, b.params.codec_id, "{what}");
         assert_eq!(a.params.extradata, b.params.extradata, "{what}: extradata of stream {}", a.index);

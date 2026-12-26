@@ -73,6 +73,10 @@ struct Trak {
     language: String,
     elst: Vec<(u64, i64)>,
     chap_refs: Vec<u32>,
+    tmcd_refs: Vec<u32>,
+    /// `name` atom of the track's user data.
+    name: String,
+    creation_time: u64,
     stsd: Option<Entry>,
     stts: Vec<(u32, u32)>,
     ctts: Vec<(u32, i32)>,
@@ -91,6 +95,12 @@ struct Entry {
     bytes_per_frame: u32,
     bitrate_known: bool,
     is_wvtt: bool,
+    /// The vendor bytes of an audio / video description.
+    vendor: Option<[u8; 4]>,
+    /// Video: the compressor name.
+    compressor: String,
+    /// Time code description: (drop frame, frames per second).
+    tmcd: Option<(bool, u32)>,
 }
 
 pub struct Mp4Demuxer {
@@ -110,6 +120,10 @@ pub struct Mp4Demuxer {
     trex: Vec<(u32, Trex)>,
     cover: Option<(CodecId, Vec<u8>)>,
     chapter_track: Option<(Vec<Sample>, u32)>,
+    /// Time code tracks: (stream, drop frame, frames per second, ids of the track).
+    timecode_tracks: Vec<(usize, bool, u32, Vec<u32>)>,
+    /// Streams that name a time code track: (stream, track ids).
+    timecode_refs: Vec<(usize, Vec<u32>)>,
     mehd_duration: u64,
 }
 
@@ -178,6 +192,8 @@ impl Mp4Demuxer {
             trex: Vec::new(),
             cover: None,
             chapter_track: None,
+            timecode_tracks: Vec::new(),
+            timecode_refs: Vec::new(),
             mehd_duration: 0,
         };
         d.next_box = d.input.tell();
@@ -201,6 +217,7 @@ impl Mp4Demuxer {
         }
         d.finish_streams();
         d.read_chapter_track();
+        d.read_timecodes();
         // chpl only stores start times: the last chapter runs to the end of the file.
         let total = Demuxer::duration(&d).unwrap_or(0);
         if let Some(last) = d.chapters.last_mut() {
@@ -562,8 +579,26 @@ impl Mp4Demuxer {
         if !trak.language.is_empty() && trak.language != "und" {
             st.metadata.set("language", trak.language.clone());
         }
+        if let Some(t) = mac_time(trak.creation_time) {
+            st.metadata.set("creation_time", t);
+        }
+        if !trak.name.is_empty() {
+            st.metadata.set("name", trak.name.clone());
+        }
         if !trak.handler_name.is_empty() {
             st.metadata.set("handler_name", trak.handler_name.clone());
+        }
+        if let Some(v) = entry.vendor {
+            st.metadata.set("vendor_id", fourcc_text(v));
+        }
+        if !entry.compressor.is_empty() {
+            st.metadata.set("encoder", entry.compressor.clone());
+        }
+        if let Some(tc) = entry.tmcd {
+            self.timecode_tracks.push((index, tc.0, tc.1, Vec::new()));
+        }
+        if !trak.tmcd_refs.is_empty() {
+            self.timecode_refs.push((index, trak.tmcd_refs.clone()));
         }
         if st.params.is_video() {
             let rot = rotation_from_matrix(&trak.matrix);
@@ -631,6 +666,33 @@ impl Mp4Demuxer {
                     .min(u64::MAX as u128) as u64;
             }
         }
+    }
+
+    /// The first sample of a time code track is the frame number the movie starts at:
+    /// shown as a `timecode` tag on the track and on the streams that refer to it.
+    fn read_timecodes(&mut self) {
+        if self.timecode_tracks.is_empty() || !self.input.is_seekable() {
+            return;
+        }
+        let back = self.input.tell();
+        for (stream, drop, fps, _) in std::mem::take(&mut self.timecode_tracks) {
+            let Some(s) = self.tracks.get(stream).and_then(|t| t.samples.first()).copied() else { continue };
+            if s.size < 4 || fps == 0 || self.input.seek(s.offset).is_err() {
+                continue;
+            }
+            let Ok(d) = self.input.read_vec(4) else { continue };
+            let text = timecode_text(u32::from_be_bytes([d[0], d[1], d[2], d[3]]), fps, drop);
+            let id = self.tracks[stream].track_id;
+            self.streams[stream].metadata.set("timecode", text.clone());
+            for (user, ids) in &self.timecode_refs {
+                if ids.contains(&id) {
+                    if let Some(st) = self.streams.get_mut(*user) {
+                        st.metadata.set("timecode", text.clone());
+                    }
+                }
+            }
+        }
+        let _ = self.input.seek(back);
     }
 
     fn read_chapter_track(&mut self) {
@@ -1099,9 +1161,20 @@ fn parse_trak(trak: &[u8], is_qt: bool) -> Trak {
                 }
             }
             b"tref" => {
+                let ids = |b: &[u8]| -> Vec<u32> {
+                    b.chunks_exact(4).take(16).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect()
+                };
                 if let Some(chap) = find(body, b"chap") {
-                    t.chap_refs =
-                        chap.chunks_exact(4).take(16).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect();
+                    t.chap_refs = ids(chap);
+                }
+                if let Some(tmcd) = find(body, b"tmcd") {
+                    t.tmcd_refs = ids(tmcd);
+                }
+            }
+            b"udta" => {
+                if let Some(name) = find(body, b"name") {
+                    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+                    t.name = String::from_utf8_lossy(&name[..end.min(1024)]).into_owned();
                 }
             }
             b"mdia" => parse_mdia(body, &mut t, is_qt),
@@ -1133,14 +1206,16 @@ fn parse_mdia(mdia: &[u8], t: &mut Trak, is_qt: bool) {
                 let mut r = Rd::new(body);
                 let Ok((v, _)) = r.full() else { continue };
                 if v == 1 {
-                    let _ = r.skip(16);
+                    t.creation_time = r.u64().unwrap_or(0);
+                    let _ = r.skip(8);
                     t.timescale = r.u32().unwrap_or(1);
                     t.duration = r.u64().unwrap_or(0);
                     if t.duration == u64::MAX {
                         t.duration = 0;
                     }
                 } else {
-                    let _ = r.skip(8);
+                    t.creation_time = r.u32().unwrap_or(0) as u64;
+                    let _ = r.skip(4);
                     t.timescale = r.u32().unwrap_or(1);
                     let d = r.u32().unwrap_or(0);
                     t.duration = if d == u32::MAX { 0 } else { d as u64 };
@@ -1518,12 +1593,26 @@ fn parse_sample_entry(handler: &[u8; 4], fourcc: [u8; 4], body: &[u8], is_qt: bo
                 bytes_per_frame: 0,
                 bitrate_known: false,
                 is_wvtt: codec == CodecId::WebVtt,
+                vendor: None,
+                compressor: String::new(),
+                tmcd: None,
             })
         }
         b"tmcd" => {
             let mut params = CodecParameters::new(CodecId::Timecode);
             params.codec_tag = fourcc_le(fourcc);
-            Some(Entry { params, samples_per_frame: 0, bytes_per_frame: 0, bitrate_known: false, is_wvtt: false })
+            // reserved(6) dref(2) reserved(4) flags(4) time scale(4) frame duration(4) fps(1)
+            let tmcd = (body.len() >= 25).then(|| (body[15] & 1 != 0, body[24] as u32));
+            Some(Entry {
+                params,
+                samples_per_frame: 0,
+                bytes_per_frame: 0,
+                bitrate_known: false,
+                is_wvtt: false,
+                vendor: None,
+                compressor: String::new(),
+                tmcd,
+            })
         }
         _ => None,
     }
@@ -1620,7 +1709,21 @@ fn parse_video_entry(fourcc: [u8; 4], body: &[u8]) -> Option<Entry> {
             p.codec_id = CodecId::Unknown;
         }
     }
-    Some(Entry { params: p, samples_per_frame: 0, bytes_per_frame: 0, bitrate_known, is_wvtt: false })
+    // Compressor name: a Pascal string in a 32 byte field.
+    let compressor = body.get(42..74).map_or(String::new(), |c| {
+        let n = (c[0] as usize).min(31);
+        String::from_utf8_lossy(&c[1..1 + n]).trim_end_matches('\0').to_string()
+    });
+    Some(Entry {
+        params: p,
+        samples_per_frame: 0,
+        bytes_per_frame: 0,
+        bitrate_known,
+        is_wvtt: false,
+        vendor: body.get(12..16).map(|v| [v[0], v[1], v[2], v[3]]),
+        compressor,
+        tmcd: None,
+    })
 }
 
 fn parse_audio_entry(fourcc: [u8; 4], body: &[u8], is_qt: bool, stsd_version: u8) -> Option<Entry> {
@@ -1843,7 +1946,16 @@ fn parse_audio_entry(fourcc: [u8; 4], body: &[u8], is_qt: bool, stsd_version: u8
     } else {
         p.bits_per_sample = if matches!(codec, Flac | Alac) { bits } else { 0 };
     }
-    Some(Entry { params: p, samples_per_frame, bytes_per_frame, bitrate_known, is_wvtt: false })
+    Some(Entry {
+        params: p,
+        samples_per_frame,
+        bytes_per_frame,
+        bitrate_known,
+        is_wvtt: false,
+        vendor: body.get(12..16).map(|v| [v[0], v[1], v[2], v[3]]),
+        compressor: String::new(),
+        tmcd: None,
+    })
 }
 
 // ---------------------------------------------------------------------------------
@@ -1877,6 +1989,38 @@ fn rotation_from_matrix(m: &[i32; 9]) -> i32 {
 }
 
 /// Seconds since 1904-01-01 → ISO 8601.
+/// Four bytes the way ffmpeg prints a fourcc: anything unusual as `[n]`.
+fn fourcc_text(v: [u8; 4]) -> String {
+    let mut s = String::new();
+    for c in v {
+        if c.is_ascii_alphanumeric() || matches!(c, b'.' | b' ' | b'-' | b'_') {
+            s.push(c as char);
+        } else {
+            s.push_str(&format!("[{c}]"));
+        }
+    }
+    s
+}
+
+/// A frame number as `HH:MM:SS:FF` (`;FF` for drop frame counting).
+fn timecode_text(frame: u32, fps: u32, drop: bool) -> String {
+    let mut n = frame as u64;
+    let fps = fps.max(1) as u64;
+    if drop && (fps == 30 || fps == 60) {
+        // Two (four at 60) frame numbers are skipped every minute, except every tenth.
+        let d = fps / 15;
+        let per_10min = fps * 600 - d * 9;
+        let per_min = fps * 60 - d;
+        let (tens, rest) = (n / per_10min, n % per_10min);
+        n += d * 9 * tens;
+        if rest >= d {
+            n += d * ((rest - d) / per_min);
+        }
+    }
+    let (ff, secs) = (n % fps, n / fps);
+    format!("{:02}:{:02}:{:02}{}{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60, if drop { ';' } else { ':' }, ff)
+}
+
 fn mac_time(t: u64) -> Option<String> {
     if t == 0 {
         return None;
