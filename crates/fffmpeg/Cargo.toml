@@ -58,6 +58,8 @@ fffmpeg-x264 = { path = "../fffmpeg-x264", version = "0.2.0", optional = true }
 # Safe wrappers for the terminal calls behind the `q` key (already in the tree through ctrlc).
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["poll", "process", "term"] }
+# SIGTERM (service managers, `docker stop`) ends a stream like Ctrl-C.
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
 
 # Static musl builds (the "runs on any Linux" release archives): musl's own allocator is
 # slow, most of all under many threads; mimalloc brings those builds close to the glibc

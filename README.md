@@ -184,7 +184,7 @@ The protocol is implemented here, in Rust, from the published specifications; TL
 * **Pacing:** `-re` stays half a second ahead of the clock (ffmpeg's `-readrate_initial_burst`) and
   catches up at 1.05× after a stall (`-readrate_catchup`). A slow network shows as `speed=` below 1x;
   data waits in the source, not in memory.
-* **Stopping:** Ctrl-C, or `q` on standard input, ends the stream in good order. A lost connection is an
+* **Stopping:** Ctrl-C, SIGTERM, or `q` on standard input ends the stream in good order. A lost connection is an
   error with a non-zero exit status; there is no automatic reconnection.
 * **Errors** show the server's status code and text. YouTube, Twitch and Facebook answer an unknown
   stream key by hanging up, which is reported as such. Keys are not written to the verbose log by

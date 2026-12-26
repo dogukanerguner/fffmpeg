@@ -24,7 +24,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -da
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE" 2>/dev/null
 chmod 644 server.key server.crt
 
-wait_port() { for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; sleep 0.2; done; return 1; }
+# (docker answers on the port a little before the server does)
+wait_port() { for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && { sleep 3; return 0; }; sleep 0.2; done; return 1; }
 
 # check NAME FILE: H.264 and AAC, decodes cleanly, the seconds that were asked for
 check() {
@@ -37,9 +38,12 @@ check() {
   fi
   local e; e=$(ffmpeg -v error -i "$2" -f null - 2>&1 | grep -v "non monotonically")
   [ -z "$e" ] || { bad "$1: decoding: $(echo "$e" | head -3)"; return; }
-  # presentation times without holes: consecutive pictures a frame apart
+  # presentation times without holes: consecutive pictures a frame apart (but for the very
+  # end, where -t cuts between a P picture and the B pictures shown before it)
   local gap; gap=$(ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 "$2" | sort -n |
-    awk 'NR>1 && ($1-p>0.04 || $1<=p) {g=g " " p "-" $1 " (" NR ")"} {p=$1} END {print g==""?"ok":g " of " NR}')
+    awk '{t[NR]=$1} END {
+      for (i=2; i<=NR && t[i]<t[NR]-0.2; i++) if (t[i]-t[i-1]>0.04 || t[i]<=t[i-1]) g=g " " t[i-1] "-" t[i]
+      print g==""?"ok":g}')
   [ "$gap" = ok ] || { bad "$1: holes at $gap"; return; }
   say "ok   $1: video $v, audio $a packets"
 }
@@ -52,8 +56,8 @@ run() {
   timeout -k 5 30 $play -hide_banner -v error -nostdin -y -i "$from" -t $PULL -c copy out.flv 2> play.log & local q=$!
   wait $p; local rp=$?
   wait $q; local rq=$?
-  [ $rp = 0 ] || { bad "$name: publisher exit $rp: $(tail -3 pub.log)"; return; }
-  [ $rq = 0 ] || { bad "$name: player exit $rq: $(tail -3 play.log)"; return; }
+  [ $rp = 0 ] || { bad "$name: publisher exit $rp: $(head -2 pub.log)"; return; }
+  [ $rq = 0 ] || { bad "$name: player exit $rq: $(head -2 play.log)"; return; }
   check "$name" out.flv || true
 }
 
@@ -98,7 +102,7 @@ CONF
     sleep 1.5
     timeout -k 5 30 "$FF" -v error -nostdin -y -i rtmp://127.0.0.1:19351/live/e1 -c copy out.flv 2> play.log; r=$?
     wait $p
-    [ $r = 0 ] && say "ok   nginx-rtmp: the player ends with the stream" || bad "player at the end of the stream: exit $r: $(tail -3 play.log)"
+    [ $r = 0 ] && say "ok   nginx-rtmp: the player ends with the stream" || bad "player at the end of the stream: exit $r: $(head -2 play.log)"
     # an application that does not exist: refused, with an exit status
     $FF -v error -i src.mp4 -c copy -f flv rtmp://127.0.0.1:19351/nosuchapp/x 2> refuse.log
     r=$?; [ $r != 0 ] && say "ok   nginx-rtmp: wrong application, exit $r: $(head -1 refuse.log | cut -c1-160)" || bad "wrong application accepted"

@@ -9,7 +9,8 @@
   not with a real stream key at a public service.
 - `-re` / `-readrate` start with a burst of 0.5 s and catch up after a stall, as in ffmpeg:
   `-readrate_initial_burst` and `-readrate_catchup` are implemented.
-- `q` on standard input stops a live job (network, `-re`, endless `-stream_loop`) like Ctrl-C.
+- `q` on standard input stops a live job (network, `-re`, endless `-stream_loop`) like Ctrl-C;
+  SIGTERM ends any job that way, with the output files finished.
 - HTTP(S) output: `-f hls -method PUT http://…` uploads segments and playlists, other formats go out
   as one chunked request. `-tls_verify` and `-ca_file` also apply to `https://` input.
 - `udp://` input and output, unicast and multicast.

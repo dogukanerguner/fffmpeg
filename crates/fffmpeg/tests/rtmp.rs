@@ -371,3 +371,29 @@ fn stopped_with_q() {
     let p = packets(&got);
     assert!(p[0].len() > 10 && p[1].len() > 10, "{} and {} packets", p[0].len(), p[1].len());
 }
+
+/// Service managers and `docker stop` send SIGTERM: the stream ends in good order.
+#[cfg(unix)]
+#[test]
+fn stopped_with_sigterm() {
+    let d = Dir::new("term");
+    let url = format!("rtmp://127.0.0.1:{}/live/key", free_port());
+    let got = d.path("got.mp4");
+    let rx = spawn(FFFMPEG, &format!("-listen 1 -i {url} -c copy {got}"));
+    let start = Instant::now();
+    let o = loop {
+        let mut tx = spawn(FFFMPEG, &format!("-re -stream_loop -1 -i {} -c copy -f flv {url}", source()));
+        std::thread::sleep(Duration::from_millis(1500));
+        if tx.try_wait().unwrap().is_none() {
+            assert!(Command::new("kill").args(["-TERM", &tx.id().to_string()]).status().unwrap().success());
+        }
+        let o = finish(tx);
+        // (the listener may not have been there yet)
+        if o.status.success() || start.elapsed() > Duration::from_secs(30) {
+            break o;
+        }
+    };
+    ok(o, "publisher");
+    ok(finish(rx), "receiver");
+    assert!(packets(&got)[0].len() > 10);
+}
