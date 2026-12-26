@@ -45,13 +45,10 @@ fi
 # Other commits to time in the same run: lines "LABEL COMMIT" in scripts/h264_probe_refs.txt.
 variants=()
 if [ -f scripts/h264_probe_refs.txt ]; then
-    while read -r label sha flags; do
+    while read -r label sha; do
         [ -n "$sha" ] || continue
-        if [ "$sha" = . ]; then
-            build "target/probe-$label" "$flags"
-            variants+=("$label")
-        elif git fetch -q --depth 1 origin "$sha" 2>/dev/null && git worktree add -q -f "target/src-$label" FETCH_HEAD 2>/dev/null; then
-            build "target/probe-$label" "$flags" "target/src-$label"
+        if git fetch -q --depth 1 origin "$sha" 2>/dev/null && git worktree add -q -f "target/src-$label" FETCH_HEAD 2>/dev/null; then
+            build "target/probe-$label" "" "target/src-$label"
             variants+=("$label")
         fi
     done <scripts/h264_probe_refs.txt
