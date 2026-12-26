@@ -233,6 +233,15 @@ fn rematrixing_and_coupling() {
     }
 }
 
+/// The very first block already has channels with different transforms: see `analyse`.
+#[test]
+fn ffmpeg_decodes_mixed_transforms() {
+    let x = music(2, 3000);
+    let packets = encode(&config(48000, FL | FR, 192, &[]), &x);
+    // behind the bit stream information (8 bytes and 3 bits): one flag per channel
+    assert_eq!(packets[0].data[8] >> 3 & 3, 2, "{:x?}", &packets[0].data[..9]);
+}
+
 /// The noise in front of an attack stays low.
 #[test]
 fn block_switching() {

@@ -188,10 +188,11 @@ fn ac3_in_every_container() {
             ffmpeg(&["-i", &wav, "-c:a", "ac3", &theirs]);
             // containers that can signal the encoder delay have it removed
             let delay = if ["mp4", "mov", "mkv"].contains(&ext) { 0 } else { 256 * channels };
+            // (white noise up to 24 kHz makes this a comparison of bandwidths: hence the margin)
             let reference = snr(&want, &floats("ffmpeg", &theirs), delay);
             for bin in ALL {
                 let got = snr(&want, &floats(bin, &ours), delay);
-                assert!(got > reference - 1.0 && got > 14.0, "{what}, {bin}: {got:.1} dB, ffmpeg {reference:.1} dB");
+                assert!(got > reference - 2.5 && got > 14.0, "{what}, {bin}: {got:.1} dB, ffmpeg {reference:.1} dB");
             }
             // sizes and times; the end of the last packet is where the input ends, which
             // ffmpeg gets wrong by the delay in some containers

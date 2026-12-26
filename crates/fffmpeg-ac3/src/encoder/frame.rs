@@ -295,7 +295,7 @@ impl FrameEncoder {
             self.end[ch] = if ch > cfg.fbw { 7 } else { cfg.bandwidth_code * 3 + 73 };
         }
         self.bandwidth_code = cfg.bandwidth_code;
-        self.analyse(cfg, x);
+        self.analyse(cfg, x, index == 0);
         self.couple(cfg);
         self.choose_rematrix(cfg);
         let first = !self.cpl.on as usize;
@@ -369,7 +369,11 @@ impl FrameEncoder {
     }
 
     /// Block switching decisions and transforms.
-    fn analyse(&mut self, cfg: &FrameConfig, x: &[&[f32]]) {
+    fn analyse(&mut self, cfg: &FrameConfig, x: &[&[f32]], start: bool) {
+        // ffmpeg's decoder (as of 8.1) mixes up its overlap buffers in the first block of
+        // a stream in which not all channels have the same transform length. The buffers
+        // are empty before the very first block, so have that be the one.
+        let harmless = start && cfg.fbw > 1;
         for ch in 1..=cfg.channels() {
             let x = &x[cfg.order[ch - 1]][..OVERLAP + FRAME_SIZE];
             let attack = if ch <= cfg.fbw { transients(x) } else { [-1.0; BLOCKS] };
@@ -377,12 +381,13 @@ impl FrameEncoder {
                 let c = &mut self.coeffs[ch][blk];
                 let part = &x[blk * 256..blk * 256 + 512];
                 self.mdct.run(part, false, c);
-                self.short[ch][blk] = attack[blk] >= 0.0;
+                self.short[ch][blk] = if harmless && blk == 0 { ch == 1 } else { attack[blk] >= 0.0 };
                 if self.short[ch][blk] {
                     // Short transforms spread tones: only for spectra that do not suffer.
                     let mut s = [0.0; 256];
                     self.mdct.run(part, true, &mut s);
-                    self.short[ch][blk] = size_of(&s) < size_of(c) + (0.2 * attack[blk] - 0.3) * 256.0;
+                    self.short[ch][blk] =
+                        (harmless && blk == 0) || size_of(&s) < size_of(c) + (0.2 * attack[blk] - 0.3) * 256.0;
                     if self.short[ch][blk] {
                         *c = s;
                     }
