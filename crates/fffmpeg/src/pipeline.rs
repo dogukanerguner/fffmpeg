@@ -284,7 +284,10 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize) -> Result<Inp
     }
     let end_us = match (t, to) {
         (Some(t), _) => Some(t),
-        (None, Some(to)) => Some((to - ss).max(0)),
+        (None, Some(to)) if to <= ss => {
+            return Err(Error::arg(format!("-to value smaller than -ss; aborting ({})", fo.url)));
+        }
+        (None, Some(to)) => Some(to - ss),
         _ => None,
     };
     let loops = fo.get("stream_loop").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);

@@ -2089,7 +2089,9 @@ mod tests {
     /// for which the resampler is verified as well). Elsewhere a last-bit difference in a gain is
     /// conceivable (another compiler, another libm), so the bound is "inaudible by far".
     fn exact() -> bool {
-        cfg!(all(target_os = "macos", target_arch = "aarch64")) || swr_bit_exact()
+        // (asked per sample in places, and the answer runs ffmpeg)
+        static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *EXACT.get_or_init(|| cfg!(all(target_os = "macos", target_arch = "aarch64")) || swr_bit_exact())
     }
 
     fn assert_same_f64(ours: &[Vec<f64>], theirs: &[Vec<f64>], what: &str) {
