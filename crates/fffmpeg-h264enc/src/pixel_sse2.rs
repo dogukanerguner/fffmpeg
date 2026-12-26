@@ -163,7 +163,7 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
     // sum of the halved blocks.
     unsafe {
         let z = _mm_setzero_si128();
-        if w % 8 == 0 && h % 4 == 0 {
+        if w.is_multiple_of(8) && h.is_multiple_of(4) {
             let mut acc = z;
             for y in (0..h).step_by(4) {
                 for x in (0..w).step_by(8) {
@@ -178,7 +178,7 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
                 }
             }
             hsum32(acc) >> 1
-        } else if w == 4 && h % 4 == 0 {
+        } else if w == 4 && h.is_multiple_of(4) {
             let mut acc = z;
             for y in (0..h).step_by(4) {
                 let (pa, pb) = (a.add(y * sa), b.add(y * sb));

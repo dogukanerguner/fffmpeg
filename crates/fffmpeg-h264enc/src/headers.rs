@@ -119,8 +119,8 @@ pub fn sps(p: &Params) -> Vec<u8> {
                  // Timing: one tick is half a frame period.
     let (mut num, mut den) = (p.fps.den.max(1) as u64, 2 * p.fps.num.max(1) as u64);
     while num > u32::MAX as u64 || den > u32::MAX as u64 {
-        num = (num + 1) / 2;
-        den = (den + 1) / 2;
+        num = num.div_ceil(2);
+        den = den.div_ceil(2);
     }
     w.put(1, 1);
     w.put(32, num as u32);

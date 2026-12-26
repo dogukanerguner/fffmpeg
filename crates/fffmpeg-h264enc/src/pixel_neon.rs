@@ -65,7 +65,7 @@ pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h:
                 }
                 vaddlvq_u16(acc)
             }
-            4 if h <= 16 && h % 2 == 0 => {
+            4 if h <= 16 && h.is_multiple_of(2) => {
                 let mut acc = vdupq_n_u16(0);
                 for y in (0..h).step_by(2) {
                     acc = vabal_u8(acc, load4x2(a.add(y * sa), sa), load4x2(b.add(y * sb), sb));
@@ -141,7 +141,7 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
     // the absolute coefficients of a block is even, so halving the total equals the
     // sum of the halved blocks.
     unsafe {
-        if w % 8 == 0 && h % 4 == 0 {
+        if w.is_multiple_of(8) && h.is_multiple_of(4) {
             let mut acc = vdupq_n_u32(0);
             for y in (0..h).step_by(4) {
                 for x in (0..w).step_by(8) {
@@ -152,7 +152,7 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
                 }
             }
             vaddvq_u32(acc) >> 1
-        } else if w == 4 && h % 4 == 0 {
+        } else if w == 4 && h.is_multiple_of(4) {
             let mut acc = vdupq_n_u32(0);
             for y in (0..h).step_by(4) {
                 let (pa, pb) = (a.add(y * sa), b.add(y * sb));

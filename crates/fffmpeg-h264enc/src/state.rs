@@ -136,7 +136,7 @@ impl Geom {
     pub fn b4_to_b8(&self, i4: usize) -> usize {
         let (row, col) = (i4 / self.s4, i4 % self.s4);
         // Row 0 / column 0 are the border; (col + 1) / 2 maps border and blocks alike.
-        ((row + 1) / 2) * self.s8 + (col + 1) / 2
+        row.div_ceil(2) * self.s8 + col.div_ceil(2)
     }
 }
 

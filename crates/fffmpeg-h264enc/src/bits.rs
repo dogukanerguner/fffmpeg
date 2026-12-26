@@ -80,12 +80,12 @@ impl BitWriter {
     }
 
     pub fn is_aligned(&self) -> bool {
-        self.n % 8 == 0
+        self.n.is_multiple_of(8)
     }
 
     /// Pad with `bit` up to the next byte boundary.
     pub fn align(&mut self, bit: bool) {
-        while self.n % 8 != 0 {
+        while !self.n.is_multiple_of(8) {
             self.put(1, bit as u32);
         }
     }
@@ -98,7 +98,7 @@ impl BitWriter {
 
     /// Move whole bytes of the accumulator into the buffer (the writer must be byte aligned).
     pub fn flush(&mut self) {
-        debug_assert!(self.n % 8 == 0);
+        debug_assert!(self.n.is_multiple_of(8));
         while self.n >= 8 {
             self.n -= 8;
             self.buf.push((self.acc >> self.n) as u8);

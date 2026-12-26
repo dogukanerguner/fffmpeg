@@ -223,9 +223,8 @@ pub fn write_mb_cavlc(
                 let np = num_parts(md.part);
                 if md.part == PART_8X8 {
                     for i in 0..4 {
-                        w.ue(if env.slice_type == SLICE_P {
-                            0
-                        } else if md.pred[i] == PRED_DIRECT {
+                        // 8x8 sub-macroblocks only: P_L0_8x8, B_Direct_8x8, or the list(s).
+                        w.ue(if env.slice_type == SLICE_P || md.pred[i] == PRED_DIRECT {
                             0
                         } else {
                             1 + md.pred[i] as u32

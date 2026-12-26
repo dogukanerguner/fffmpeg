@@ -288,7 +288,7 @@ pub mod scalar {
         let p = &planes[0];
         let stride = p.stride as isize;
         let x0 = -(p.pad as isize - 3);
-        let n = (p.w + 2 * p.pad - 6) as usize;
+        let n = p.w + 2 * p.pad - 6;
         let mut mid = vec![0i16; n + 8];
         for y in y0..y1 {
             // SAFETY: the rows `y - 2 ..= y + 3` and the columns `x0 - 2 .. x0 + n + 3` are

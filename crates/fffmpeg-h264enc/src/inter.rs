@@ -886,15 +886,13 @@ impl<'a> MbEnc<'a> {
         let mut best_class = DIRECT;
         if direct_ok {
             self.mc_motion(&direct);
-            if f.p.fast_pskip {
-                if self.enc_luma_inter(md, false, true) == 0 && self.chroma_is_zero() {
-                    self.set_motion_all(&direct);
-                    md.class = SKIP;
-                    md.t8x8 = false;
-                    self.finish_inter(md, &direct);
-                    self.n_skip += 1;
-                    return;
-                }
+            if f.p.fast_pskip && self.enc_luma_inter(md, false, true) == 0 && self.chroma_is_zero() {
+                self.set_motion_all(&direct);
+                md.class = SKIP;
+                md.t8x8 = false;
+                self.finish_inter(md, &direct);
+                self.n_skip += 1;
+                return;
             }
             // SAFETY: the macroblock is inside both planes.
             best.cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) } + lambda;

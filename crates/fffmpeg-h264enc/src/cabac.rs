@@ -178,7 +178,7 @@ impl CabacEncoder {
         let mut v = ((self.low >> 8) & ((1 << n) - 1)) as u64;
         v = (v << 1) | 1;
         let mut n = n + 1;
-        while n % 8 != 0 {
+        while !n.is_multiple_of(8) {
             v <<= 1;
             n += 1;
         }

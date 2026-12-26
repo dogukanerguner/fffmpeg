@@ -360,7 +360,7 @@ mod tests {
         let t = quant_tables();
         let mut seed = 7u64;
         for qp in [0u32, 6, 12, 20] {
-            let tol = 1 + (1 << (qp / 6)) as i32;
+            let tol = 1 + (1 << (qp / 6));
             for _ in 0..200 {
                 let mut res = [0i16; 16];
                 for r in res.iter_mut() {
