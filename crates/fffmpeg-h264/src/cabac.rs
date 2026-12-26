@@ -37,26 +37,33 @@ const fn build_trans() -> [u8; 256] {
 /// State transition: index `state | lps << 7`, state = `pStateIdx << 1 | valMPS`.
 static TRANS: [u8; 256] = build_trans();
 
-/// A context variable as it is kept in memory: not the state number, but everything
-/// a decision needs from the tables, so that the state is one load away from the
-/// arithmetic instead of two (which matters after every mispredicted branch on a bin,
-/// when those loads are what the next decision waits for).
+/// A context variable as it is kept in memory: not the state number alone, but
+/// everything a decision needs from the tables, so that the state is one load away
+/// from the arithmetic instead of two (which matters after every mispredicted branch
+/// on a bin, when those loads are what the next decision waits for).
 ///
-/// * bits 0..32: `rangeTabLPS` for the four range quarters, 8 bits each;
-/// * bits 32..48: for each quarter, 4 bits: the number of bits the range has to be
-///   shifted up after an LPS (it depends on the table value alone, so it is looked up
-///   instead of counted);
-/// * bits 48..55: the state number, `pStateIdx << 1 | valMPS`.
+/// * bits 0..7: the state number, `pStateIdx << 1 | valMPS`;
+/// * bits 8..24: for each range quarter, 4 bits: the number of bits the range has to
+///   be shifted up after an LPS (the number of leading zeros of the table value);
+/// * bits 31..63: `rangeTabLPS` for the four range quarters, 8 bits each, quarter `q`
+///   at bit `55 - 8 * q`: shifted left by `8 * q` and masked with [`RLPS_MASK`], the
+///   value is at the scale of the range.
 pub type State = u64;
+
+/// The bits of `rangeTabLPS << 55`.
+pub const RLPS_MASK: u64 = 0xff << 55;
+/// [`RLPS_MASK`] in memory, for instructions that take it from there.
+#[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
+static RLPS_MASK_MEM: u64 = RLPS_MASK;
 
 const fn expand(s: usize) -> State {
     let r = RANGE_LPS[s >> 1];
-    let mut e = (s as u64) << 48;
+    let mut e = s as u64;
     let mut q = 0;
     while q < 4 {
         // rangeTabLPS is 6..=240: 1..=6 shifts bring it back to 256..=511.
         let shift = (r[q] as u32).leading_zeros() as u64 - 23;
-        e |= (r[q] as u64) << (8 * q) | shift << (32 + 4 * q);
+        e |= (r[q] as u64) << (55 - 8 * q) | shift << (8 + 4 * q);
         q += 1;
     }
     e
@@ -73,16 +80,42 @@ static EXPANDED: [State; 128] = {
     t
 };
 
-/// Per state number: the context variable after an MPS and after an LPS.
-static NEXT: [[State; 2]; 128] = {
-    let mut t = [[0; 2]; 128];
+/// Per state number: the context variable after an MPS (`NEXT.0[0]`) and after an LPS
+/// (`NEXT.0[1]`).
+#[repr(C, align(64))]
+struct Next([[State; 128]; 2]);
+static NEXT: Next = {
+    let mut t = [[0; 128]; 2];
     let mut s = 0;
     while s < 128 {
-        t[s] = [expand(TRANS[s] as usize), expand(TRANS[128 + s] as usize)];
+        t[0][s] = expand(TRANS[s] as usize);
+        t[1][s] = expand(TRANS[128 + s] as usize);
         s += 1;
     }
-    t
+    Next(t)
 };
+
+/// Where each context variable is stored. The significance and last flags of the
+/// residual blocks whose contexts go by position (context indices 105..227 for frame
+/// and 277..399 for field macroblocks) are interleaved: the 61 pairs of a group lie
+/// at `base + 2 * i` (significant_coeff_flag) and `base + 2 * i + 1`
+/// (last_significant_coeff_flag), so that the two flags of a position, and the first
+/// flag of the next one, are neighbours. Every other context is at its index.
+pub const fn slot(ctx: usize) -> usize {
+    let base = if ctx >= 105 && ctx < 227 {
+        105
+    } else if ctx >= 277 && ctx < 399 {
+        277
+    } else {
+        return ctx;
+    };
+    let i = ctx - base;
+    if i < 61 {
+        base + 2 * i
+    } else {
+        base + 2 * (i - 61) + 1
+    }
+}
 
 #[derive(Clone, Copy)]
 pub struct Cabac {
@@ -175,53 +208,50 @@ impl Cabac {
     #[inline(always)]
     pub fn decode_reg_x<const BMI: bool>(&mut self, state: &mut State) -> u32 {
         let e = *state;
-        // The state number is 7 bits wide: the index is inside the table.
-        let (lps, shift) = self.decide::<BMI>(state, &NEXT[(e >> 48) as usize & 127]);
+        let (lps, shift) = self.decide::<BMI>(state);
         self.avail -= shift as i32;
         self.refill();
-        ((e >> 48) as u32 & 1) ^ lps
+        (e as u32 & 1) ^ lps
     }
 
-    /// The significance map of a residual block whose contexts are numbered by
-    /// position: `significant_coeff_flag` of position `p` uses `sig_st[p]` and
-    /// `last_significant_coeff_flag` uses `last_st[p]`. Writes the positions of the
-    /// non-zero coefficients to `index` in coding order and returns how many there
-    /// are. `last_pos` is the last position of the block (it has no flags of its own).
+    /// The significance map of a residual block whose contexts go by position, stored
+    /// as [`slot`] describes: `t[2 * p]` is the context of `significant_coeff_flag` at
+    /// position `p` and `t[2 * p + 1]` that of `last_significant_coeff_flag`. Writes
+    /// twice the position of every non-zero coefficient to `index`, in coding order,
+    /// and returns how many there are. `last_pos` is the last position of the block
+    /// (it has no flags of its own).
     ///
     /// This is the loop of `cabac_residual` with every variable in a register of
     /// its own choosing: the compiler, with the state of the caller to keep as well,
     /// moves several of them through the stack for every bin.
     ///
     /// # Safety
-    /// The CPU must have BMI2. `sig_st` and `last_st` must be valid for `last_pos + 1`
-    /// and `last_pos` states, `index` for `last_pos + 1` bytes, and `last_pos` must
-    /// not be zero.
+    /// The CPU must have BMI2 and LZCNT. `t` must be valid for `2 * last_pos + 2`
+    /// states, `index` for `last_pos + 1` bytes, and `last_pos` must not be zero.
     #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
     #[inline(always)]
-    pub unsafe fn sig_map_bmi(
-        &mut self,
-        sig_st: *mut State,
-        last_st: *mut State,
-        last_pos: usize,
-        index: *mut u8,
-    ) -> usize {
+    pub unsafe fn sig_map_bmi(&mut self, t: *mut State, last_pos: usize, index: *mut u8) -> usize {
         let (mut v, mut r, mut avail, mut pos) = (self.value, self.range, self.avail, self.pos);
         let end: *mut u8;
+        // The bins are numbered `q = 2 * p` for the significance flag of position `p`
+        // and `2 * p + 1` for its last flag, which is also where their contexts are.
+        // After a significance bin of 0 the next bin is `q + 2`, after a 1 it is
+        // `q + 1`, and after a last flag of 0 again `q + 1`: `q + 2 - (bin | q & 1)`.
+        // The states of both are loaded while the bin is decoded.
+        //
         // Registers inside the loop:
         //   r8 value, r9 range, ebp avail, r10 state of the bin being decoded,
-        //   r11 / r12 the states of the two bins that can follow it (significance of
-        //   the next position, last flag of this one), r13 position, r14 where the
-        //   next position is written, r15 0 for a significance bin or the distance
-        //   from `sig_st` to `last_st` for a last flag, rbx `sig_st`;
+        //   r11 / r12 the states at `q + 1` / `q + 2`, r13 `q`, r14 where the next
+        //   position is written, rbx `t`, r15 the successor table;
         //   rax, rcx, rdx, rsi, rdi scratch.
-        // Stack: [rsp] last_pos, +8 distance, +16 last_st, +24 pos, +32 max_pos,
-        //   +40 ptr, then the saved rbp and rbx.
+        // Stack: [rsp] 2 * last_pos, +8 pos, +16 max_pos, +24 ptr, then the saved rbp
+        //   and rbx.
         //
         // SAFETY: the code reads the states and stream bytes the Rust loop reads
         // (refills are the ones of `refill`, clamped to `max_pos`), writes states
-        // `sig_st[..last_pos]`, `last_st[..last_pos]` and at most `last_pos + 1` index
-        // bytes. It pushes 64 bytes and pops them again (the block is not `nostack`),
-        // restores rbx and rbp, and changes no other register than the ones named.
+        // `t[..2 * last_pos]` and at most `last_pos + 1` index bytes. It pushes 48
+        // bytes and pops them again (the block is not `nostack`), restores rbx and
+        // rbp, and changes no other register than the ones named.
         unsafe {
             std::arch::asm!(
                 "push rbx",
@@ -230,32 +260,22 @@ impl Cabac {
                 "push rcx",
                 "push rdx",
                 "push rsi",
-                "push rdi",
-                "push r11",
                 "mov rbx, r12",
                 "mov ebp, r10d",
                 "xor r13d, r13d",
-                "xor r15d, r15d",
                 "mov r10, qword ptr [rbx]",
                 ".p2align 4",
                 "2:",
                 // The states of both possible next bins, before this one is known.
-                "mov rdi, qword ptr [rsp + 16]",
                 "mov r11, qword ptr [rbx + r13*8 + 8]",
-                "mov r12, qword ptr [rdi + r13*8]",
+                "mov r12, qword ptr [rbx + r13*8 + 16]",
                 // rangeTabLPS for the quarter of the range, at the scale of the range.
                 "rorx rcx, r9, 58",
                 "and ecx, 0x18",
-                "shrx rax, r10, rcx",
-                "movzx eax, al",
-                "shl rax, 55",
-                // The shift after an LPS: the 4-bit field of that quarter.
-                "shr ecx, 1",
-                "or ecx, 0x20",
-                "shrx rdx, r10, rcx",
-                "and edx, 7",
-                "mov rcx, r8",
-                "sub rcx, r9",
+                "shlx rax, r10, rcx",
+                "and rax, qword ptr [rip + {mask}]",
+                // The shift after an LPS.
+                "lzcnt rdx, rax",
                 // MPS: the new range needs one shift when it is below 256.
                 "xor esi, esi",
                 "mov rdi, r9",
@@ -263,51 +283,41 @@ impl Cabac {
                 "lea r9, [rdi + rdi]",
                 "cmovs r9, rdi",
                 "setns sil",
-                // 16 times the state number: the offset of its successors.
-                "mov rdi, r10",
-                "shr rdi, 44",
-                "and edi, 0x7f0",
-                // LPS when value - (range - rangeTabLPS) does not go below zero.
-                "add rcx, rax",
+                // LPS when the value is not below the MPS range.
+                "mov rcx, r8",
                 "shlx rax, rax, rdx",
-                "cmovc r8, rcx",
-                "cmovc r9, rax",
-                "cmovc esi, edx",
-                "lea rax, [rip + {next}]",
-                "mov rcx, qword ptr [rax + rdi]",
-                "cmovc rcx, qword ptr [rax + rdi + 8]",
-                // `edx` was at most 7: the flag is the whole register.
-                "setc dl",
+                "sub rcx, rdi",
+                // The state number, for its successors.
+                "movzx edi, r10b",
+                "cmovae r8, rcx",
+                "cmovae r9, rax",
+                "cmovae esi, edx",
+                "mov rcx, qword ptr [r15 + rdi*8]",
+                "cmovae rcx, qword ptr [r15 + rdi*8 + 1024]",
+                // `edx` was at most 6: the flag is the whole register.
+                "setae dl",
                 "shlx r8, r8, rsi",
                 // bin = valMPS ^ LPS
-                "shr edi, 4",
                 "xor edx, edi",
                 "and edx, 1",
-                // Store the new state of the context just used.
-                "lea rax, [rbx + r15]",
-                "mov qword ptr [rax + r13*8], rcx",
+                "mov qword ptr [rbx + r13*8], rcx",
                 "sub ebp, esi",
                 "cmp ebp, 24",
                 "jl 8f",
                 "3:",
-                // ecx = 1 for a significance bin that is 1.
-                "cmp r15, 1",
-                "sbb ecx, ecx",
-                "and ecx, edx",
                 // A last flag that is 1 ends the map.
-                "cmp edx, ecx",
-                "jne 7f",
+                "mov ecx, r13d",
+                "and ecx, 1",
+                "test edx, ecx",
+                "jnz 7f",
+                // Otherwise a bin of 1 is a significant position.
                 "mov byte ptr [r14], r13b",
-                "add r14, rcx",
-                // After a 1 significance bin: the last flag of this position.
-                // Otherwise: the significance bin of the next position.
-                "test ecx, ecx",
-                "mov r15d, 0",
-                "cmovnz r15, qword ptr [rsp + 8]",
-                "mov r10, r11",
-                "cmovnz r10, r12",
-                "xor ecx, 1",
-                "add r13, rcx",
+                "add r14, rdx",
+                "or ecx, edx",
+                "mov r10, r12",
+                "cmovnz r10, r11",
+                "add r13, 2",
+                "sub r13, rcx",
                 "cmp r13, qword ptr [rsp]",
                 "jne 2b",
                 // The last position is significant without a flag.
@@ -316,13 +326,13 @@ impl Cabac {
                 "jmp 7f",
                 // Refill: 32 more bits below the ones still there.
                 "8:",
-                "mov rax, qword ptr [rsp + 24]",
-                "mov rdi, qword ptr [rsp + 32]",
+                "mov rax, qword ptr [rsp + 8]",
+                "mov rdi, qword ptr [rsp + 16]",
                 "cmp rdi, rax",
                 "cmova rdi, rax",
                 "add rax, 4",
-                "mov qword ptr [rsp + 24], rax",
-                "mov rax, qword ptr [rsp + 40]",
+                "mov qword ptr [rsp + 8], rax",
+                "mov rax, qword ptr [rsp + 24]",
                 "mov edi, dword ptr [rax + rdi]",
                 "bswap edi",
                 "mov ecx, 23",
@@ -333,24 +343,24 @@ impl Cabac {
                 "jmp 3b",
                 "7:",
                 "mov r10d, ebp",
-                "mov rdx, qword ptr [rsp + 24]",
-                "add rsp, 48",
+                "mov rdx, qword ptr [rsp + 8]",
+                "add rsp, 32",
                 "pop rbp",
                 "pop rbx",
-                next = sym NEXT,
+                mask = sym RLPS_MASK_MEM,
                 inout("rax") self.ptr => _,
                 inout("rcx") self.max_pos => _,
                 inout("rdx") pos,
-                inout("rsi") last_st => _,
-                inout("rdi") (last_st as usize).wrapping_sub(sig_st as usize) => _,
+                inout("rsi") 2 * last_pos => _,
+                out("rdi") _,
                 inout("r8") v,
                 inout("r9") r,
                 inout("r10") avail,
-                inout("r11") last_pos => _,
-                inout("r12") sig_st => _,
+                out("r11") _,
+                inout("r12") t => _,
                 out("r13") _,
                 inout("r14") index => end,
-                out("r15") _,
+                in("r15") NEXT.0.as_ptr(),
             );
         }
         self.value = v;
@@ -360,22 +370,24 @@ impl Cabac {
         end as usize - index as usize
     }
 
-    /// The arithmetic part of a decision: updates range, value and `state` (to
-    /// `next[0]` after an MPS, `next[1]` after an LPS) and returns whether the LPS
-    /// was decoded (0 / 1) and the number of bits consumed.
+    /// The arithmetic part of a decision: updates range, value and `state` and returns
+    /// whether the LPS was decoded (0 / 1) and the number of bits consumed.
     #[cfg(any(h264_cabac_portable, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[inline(always)]
-    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State) -> (u32, u32) {
         let e = *state;
         let r = self.range;
         // Both successors are loaded before the decision is known. The loads are
         // volatile only to keep the compiler from merging them into one load from a
         // selected address, which would start after the decision and delay the next
         // bin of the same context.
+        let s = e as usize & 127;
         // SAFETY: plain reads through valid references.
-        let (next_mps, next_lps) = unsafe { (std::ptr::read_volatile(&next[0]), std::ptr::read_volatile(&next[1])) };
-        let rlps = ((e >> ((r >> 58) & 0x18)) & 0xff) << 55;
-        let lps_shift = (e >> (32 + ((r >> 59) & 0xc))) as u32 & 7;
+        let (next_mps, next_lps) =
+            unsafe { (std::ptr::read_volatile(&NEXT.0[0][s]), std::ptr::read_volatile(&NEXT.0[1][s])) };
+        let quarter = (r >> 58) & 0x18;
+        let rlps = (e << quarter) & RLPS_MASK;
+        let lps_shift = (e >> (8 + (quarter >> 1))) as u32 & 7;
         // rangeTabLPS is at most 240 and the range at least 256: `rmps` is not zero.
         let rmps = r - rlps;
         // At least 256 - 128 in the quarter with the smallest ranges: one shift at most.
@@ -394,33 +406,25 @@ impl Cabac {
     /// toss. Here every result is selected with `cmov`.
     #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
     #[inline(always)]
-    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
         let (lps, shift): (u64, u64);
+        let next = NEXT.0.as_ptr() as *const State;
         if BMI {
-            // The same with BMI2: a shift by a variable count that leaves the flags
-            // alone is one micro-operation here and three as `shl r, cl` on Intel
-            // processors, and the count need not be in `rcx`. The decision is taken
-            // from the carry of `(value - range) + rangeTabLPS`, which is known one
-            // step before the MPS range is.
-            // SAFETY: as below; the caller has checked that the CPU has BMI2.
+            // The same with BMI2 and LZCNT: a shift by a variable count that leaves
+            // the flags alone is one micro-operation here and three as `shl r, cl` on
+            // Intel processors, and the count need not be in `rcx`; the shift after an
+            // LPS is counted instead of looked up.
+            // SAFETY: as below; the caller has checked that the CPU has BMI2 and LZCNT.
             unsafe {
                 std::arch::asm!(
                     // rangeTabLPS for the quarter of the range (its bits 6 and 7).
-                    "mov {c}, {r}",
-                    "shr {c}, 58",
+                    "rorx {c}, {r}, 58",
                     "and {c:e}, 0x18",
-                    "shrx {a}, {e}, {c}",
-                    "movzx {a:e}, {a:l}",
-                    "shl {a}, 55",
+                    "shlx {a}, {e}, {c}",
+                    "and {a}, qword ptr [rip + {mask}]",
                     // Its renormalisation shift.
-                    "shr {c:e}, 1",
-                    "or {c:e}, 0x20",
-                    "shrx {t}, {e}, {c}",
-                    "and {t:e}, 7",
-                    // value - range: negative, as the value is below the range.
-                    "mov {c}, {v}",
-                    "sub {c}, {r}",
+                    "lzcnt {t}, {a}",
                     // MPS range; one shift when it fell below 256 (top bit clear).
                     "xor {x:e}, {x:e}",
                     "mov {rm}, {r}",
@@ -428,18 +432,22 @@ impl Cabac {
                     "lea {r}, [{rm} + {rm}]",
                     "cmovs {r}, {rm}",
                     "setns {x:l}",
-                    "mov {e}, qword ptr [{np}]",
-                    // LPS when value - (range - rangeTabLPS) does not go below zero.
-                    "add {c}, {a}",
+                    // LPS when the value is not below the MPS range.
+                    "mov {c}, {v}",
                     "shlx {a}, {a}, {t}",
-                    "cmovc {v}, {c}",
-                    "cmovc {r}, {a}",
-                    "cmovc {e}, qword ptr [{np} + 8]",
-                    "cmovc {x:e}, {t:e}",
-                    // `t` was at most 7: the flag is the whole register.
-                    "setc {t:l}",
+                    "sub {c}, {rm}",
+                    // The state number, for its successors.
+                    "movzx {rm:e}, {e:l}",
+                    "cmovae {v}, {c}",
+                    "cmovae {r}, {a}",
+                    "mov {e}, qword ptr [{next} + {rm}*8]",
+                    "cmovae {e}, qword ptr [{next} + {rm}*8 + 1024]",
+                    "cmovae {x:e}, {t:e}",
+                    // `t` was at most 6: the flag is the whole register.
+                    "setae {t:l}",
                     "shlx {v}, {v}, {x}",
-                    np = in(reg) next.as_ptr(),
+                    mask = sym RLPS_MASK_MEM,
+                    next = in(reg) next,
                     r = inout(reg) r,
                     v = inout(reg) v,
                     e = inout(reg) e,
@@ -456,10 +464,11 @@ impl Cabac {
             *state = e;
             return (lps as u32, shift as u32);
         }
-        // SAFETY: the code reads the two words `next` points to and nothing else in
-        // memory; it writes only the registers named below. It is written to need few
-        // of them (x86-64 has 15, and the loops around a decision have state of their
-        // own): `rcx` is shift count, scratch and finally the number of bits consumed.
+        // SAFETY: the code reads the two successors of the state in `NEXT` (the state
+        // number is below 128) and nothing else in memory; it writes only the
+        // registers named below. It is written to need few of them (x86-64 has 15,
+        // and the loops around a decision have state of their own): `rcx` is shift
+        // count, scratch and finally the number of bits consumed.
         unsafe {
             std::arch::asm!(
                 // rangeTabLPS for the quarter of the range (its bits 6 and 7).
@@ -467,14 +476,11 @@ impl Cabac {
                 "shr rcx, 58",
                 "and ecx, 0x18",
                 "mov {a}, {e}",
-                "shr {a}, cl",
-                "movzx {a:e}, {a:l}",
-                "shl {a}, 55",
+                "shl {a}, cl",
+                "and {a}, qword ptr [rip + {mask}]",
                 // Its renormalisation shift.
-                "mov rcx, {r}",
-                "shr rcx, 59",
-                "and ecx, 0xc",
-                "or ecx, 0x20",
+                "shr ecx, 1",
+                "add ecx, 8",
                 "mov {t}, {e}",
                 "shr {t}, cl",
                 "and {t:e}, 7",
@@ -490,17 +496,20 @@ impl Cabac {
                 "setns {x:l}",
                 // LPS when the value is not below the MPS range. `x` is the MPS shift
                 // until it has been copied, then the LPS flag.
-                "mov {e}, qword ptr [{np}]",
+                "movzx ecx, {e:l}",
+                "mov {e}, qword ptr [{next} + rcx*8]",
+                "lea {next}, [{next} + rcx*8]",
                 "mov rcx, {v}",
                 "sub rcx, {rm}",
                 "cmovae {v}, rcx",
                 "cmovae {r}, {a}",
-                "cmovae {e}, qword ptr [{np} + 8]",
+                "cmovae {e}, qword ptr [{next} + 1024]",
                 "mov ecx, {x:e}",
                 "cmovae ecx, {t:e}",
                 "setae {x:l}",
                 "shl {v}, cl",
-                np = in(reg) next.as_ptr(),
+                mask = sym RLPS_MASK_MEM,
+                next = inout(reg) next => _,
                 r = inout(reg) r,
                 v = inout(reg) v,
                 e = inout(reg) e,
@@ -525,25 +534,25 @@ impl Cabac {
     /// values loaded beforehand.
     #[cfg(all(target_arch = "aarch64", not(h264_cabac_portable)))]
     #[inline(always)]
-    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
         let (lps, shift): (u64, u64);
-        // SAFETY: the code reads the two words `next` points to and nothing else in
-        // memory; it writes only the registers named below.
+        // SAFETY: the code reads the two successors of the state in `NEXT` (the state
+        // number is below 128) and nothing else in memory; it writes only the
+        // registers named below.
         unsafe {
             std::arch::asm!(
-                "ldp {n0}, {n1}, [{np}]",
+                "and {t0}, {e}, #127",
+                "add {np}, {np}, {t0}, lsl #3",
+                "ldr {n0}, [{np}]",
+                "ldr {n1}, [{np}, #1024]",
                 // rangeTabLPS for the quarter of the range (its bits 6 and 7).
                 "lsr {t0}, {r}, #58",
                 "and {t0}, {t0}, #0x18",
-                "lsr {t0}, {e}, {t0}",
-                "ubfiz {a}, {t0}, #55, #8",
+                "lsl {a}, {e}, {t0}",
+                "and {a}, {a}, #0x7f80000000000000",
                 // Its renormalisation shift.
-                "lsr {t0}, {r}, #59",
-                "and {t0}, {t0}, #0xc",
-                "orr {t0}, {t0}, #0x20",
-                "lsr {t0}, {e}, {t0}",
-                "and {t0}, {t0}, #7",
+                "clz {t0}, {a}",
                 // MPS range; one shift when it fell below 256 (top bit clear).
                 "subs {rm}, {r}, {a}",
                 "lsl {t1}, {rm}, #1",
@@ -559,7 +568,7 @@ impl Cabac {
                 "csel {e}, {n1}, {n0}, hs",
                 "lsl {v}, {v}, {sh}",
                 "cset {lps:w}, hs",
-                np = in(reg) next.as_ptr(),
+                np = inout(reg) NEXT.0.as_ptr() as *const State => _,
                 r = inout(reg) r,
                 v = inout(reg) v,
                 e = inout(reg) e,
@@ -638,8 +647,8 @@ impl Cabac {
 pub fn init_states(states: &mut [State; NUM_CTX], variant: usize, slice_qp: i32) {
     let qp = slice_qp.clamp(0, 51);
     let tab = &CABAC_INIT[variant.min(3)];
-    for (st, mn) in states.iter_mut().zip(tab.iter()) {
+    for (ctx, mn) in tab.iter().enumerate() {
         let pre = (((mn[0] as i32 * qp) >> 4) + mn[1] as i32).clamp(1, 126);
-        *st = EXPANDED[if pre <= 63 { (63 - pre) << 1 } else { ((pre - 64) << 1) | 1 } as usize];
+        states[slot(ctx)] = EXPANDED[if pre <= 63 { (63 - pre) << 1 } else { ((pre - 64) << 1) | 1 } as usize];
     }
 }
