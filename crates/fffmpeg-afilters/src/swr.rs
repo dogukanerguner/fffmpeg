@@ -448,8 +448,8 @@ pub trait SwrSample: Copy + Default + PartialEq + Send + Sync + 'static {
     fn run(k: &KernelRef<'_, Self>, src: &[Self], out: &mut [Self], pos: Pos, blend: bool) -> Pos {
         run_portable(k, src, out, pos, blend)
     }
-    /// [`SwrSample::run`] for every channel of a stream: `count` samples of `out[c]`
-    /// (whatever it held before) from `src[c]`, all from the same position. The
+    /// [`SwrSample::run`] for every channel of a stream: `count` samples appended to
+    /// `out[c]` from `src[c]`, all from the same position. The
     /// default is one channel after another; channels share their positions and
     /// coefficients, which a kernel can make use of.
     #[doc(hidden)]
@@ -476,9 +476,9 @@ fn run_each<T: SwrSample>(
 ) -> Pos {
     let mut end = pos;
     for (o, b) in out.iter_mut().zip(src) {
-        o.clear();
-        o.resize(count, T::default());
-        end = T::run(k, b, o, pos, blend);
+        let at = o.len();
+        o.resize(at + count, T::default());
+        end = T::run(k, b, &mut o[at..], pos, blend);
     }
     end
 }
@@ -520,6 +520,88 @@ fn run_portable<T: SwrSample>(k: &KernelRef<'_, T>, src: &[T], out: &mut [T], mu
 mod x86 {
     use super::{Kernel, Pos};
     use core::arch::x86_64::*;
+
+    /// The sum of the products of two rows of 16-bit values modulo 2^32, sixteen
+    /// products to an instruction pair (the multiplier adds neighbours).
+    #[inline(always)]
+    pub(super) fn sum_i16_sse2(x: &[i16], f: &[i16]) -> i32 {
+        let n = x.len().min(f.len());
+        let (xp, fp) = (x.as_ptr(), f.as_ptr());
+        let mut i = 0;
+        // SAFETY: SSE2 is part of the x86-64 baseline; every load ends at or before `n`.
+        let mut v = unsafe {
+            let (mut a, mut b) = (_mm_setzero_si128(), _mm_setzero_si128());
+            let at = |p: *const i16, i: usize| _mm_loadu_si128(p.add(i) as *const __m128i);
+            while i + 16 <= n {
+                a = _mm_add_epi32(a, _mm_madd_epi16(at(xp, i), at(fp, i)));
+                b = _mm_add_epi32(b, _mm_madd_epi16(at(xp, i + 8), at(fp, i + 8)));
+                i += 16;
+            }
+            if i + 8 <= n {
+                a = _mm_add_epi32(a, _mm_madd_epi16(at(xp, i), at(fp, i)));
+                i += 8;
+            }
+            let s = _mm_add_epi32(a, b);
+            let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
+            _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<1>(s)))
+        };
+        while i < n {
+            v = v.wrapping_add(x[i] as i32 * f[i] as i32);
+            i += 1;
+        }
+        v
+    }
+
+    /// [`sum_i16_sse2`] with 256 bits.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sum_i16_avx2(x: &[i16], f: &[i16]) -> i32 {
+        let n = x.len().min(f.len());
+        let (xp, fp) = (x.as_ptr(), f.as_ptr());
+        let mut i = 0;
+        // SAFETY: every load ends at or before `n`.
+        let mut v = unsafe {
+            let (mut a, mut b) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            let at = |p: *const i16, i: usize| _mm256_loadu_si256(p.add(i) as *const __m256i);
+            while i + 32 <= n {
+                a = _mm256_add_epi32(a, _mm256_madd_epi16(at(xp, i), at(fp, i)));
+                b = _mm256_add_epi32(b, _mm256_madd_epi16(at(xp, i + 16), at(fp, i + 16)));
+                i += 32;
+            }
+            if i + 16 <= n {
+                a = _mm256_add_epi32(a, _mm256_madd_epi16(at(xp, i), at(fp, i)));
+                i += 16;
+            }
+            let s = _mm256_add_epi32(a, b);
+            let mut s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+            if i + 8 <= n {
+                let (p, q) =
+                    (_mm_loadu_si128(xp.add(i) as *const __m128i), _mm_loadu_si128(fp.add(i) as *const __m128i));
+                s = _mm_add_epi32(s, _mm_madd_epi16(p, q));
+                i += 8;
+            }
+            let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
+            _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<1>(s)))
+        };
+        while i < n {
+            v = v.wrapping_add(x[i] as i32 * f[i] as i32);
+            i += 1;
+        }
+        v
+    }
+
+    /// The 16-bit loop with 256-bit sums.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn i16_avx2(k: &Kernel<i16>, src: &[i16], out: &mut [i16], pos: Pos, blend: bool) -> Pos {
+        // SAFETY: the caller's.
+        super::run_i16(k, src, out, pos, blend, |x, f| unsafe { sum_i16_avx2(x, f) })
+    }
 
     /// Outputs computed side by side. One output is a chain of dependent additions
     /// (each waits for the one before); several chains in flight are what fills the
@@ -746,11 +828,12 @@ mod x86 {
                                 core::ptr::copy_nonoverlapping(r.as_ptr(), y[c].add(o), 4);
                             }
                         } else {
-                            for j in 0..P {
-                                let r = $sum4([$fold(a[0][j]), $fold(a[1][j]), $fold(a[2][j]), $fold(a[3][j])]);
-                                for c in 0..C {
-                                    *y[c].add(o + j) = r[c];
-                                }
+                            // the two outputs of a channel next to each other, as
+                            // they are stored
+                            for c in [0, 2] {
+                                let r = $sum4([$fold(a[c][0]), $fold(a[c][1]), $fold(a[c + 1][0]), $fold(a[c + 1][1])]);
+                                core::ptr::copy_nonoverlapping(r.as_ptr(), y[c].add(o), 2);
+                                core::ptr::copy_nonoverlapping(r.as_ptr().add(2), y[c + 1].add(o), 2);
                             }
                         }
                     }
@@ -775,11 +858,8 @@ mod x86 {
                 pos: Pos,
             ) -> Pos {
                 assert!(src.len() == out.len() && count >= 4);
-                // the kernels write every one of the `count` values of a channel
-                for o in out.iter_mut() {
-                    o.clear();
-                    o.reserve_exact(count);
-                }
+                // the kernels write every one of the `count` values they append
+                out.iter_mut().for_each(|o| o.reserve(count));
                 let (mut at, mut end) = (0, pos);
                 while at < out.len() {
                     let n = match out.len() - at {
@@ -787,7 +867,12 @@ mod x86 {
                         2 | 3 => 2,
                         _ => 4,
                     };
-                    let (s, mut y) = (&src[at..at + n], |c: usize| out[at + c].as_mut_ptr());
+                    let s = &src[at..at + n];
+                    // SAFETY: the end of the vector is inside its allocation.
+                    let mut y = |c: usize| unsafe {
+                        let o = &mut out[at + c];
+                        o.as_mut_ptr().add(o.len())
+                    };
                     // SAFETY: the caller's for the features; each pointer has room
                     // for `count` values, reserved above.
                     end = unsafe {
@@ -801,7 +886,7 @@ mod x86 {
                 }
                 for o in out.iter_mut() {
                     // SAFETY: written in full by the kernel of its bundle.
-                    unsafe { o.set_len(count) };
+                    unsafe { o.set_len(o.len() + count) };
                 }
                 end
             }
@@ -1117,6 +1202,43 @@ impl SwrSample for i16 {
         let d = (v2.wrapping_sub(v) as i64 * frac / src_incr) as i32;
         (v.wrapping_add(d) >> 15).clamp(-32768, 32767) as i16
     }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn run(k: &KernelRef<'_, i16>, src: &[i16], out: &mut [i16], pos: Pos, blend: bool) -> Pos {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature was just detected.
+            unsafe { x86::i16_avx2(k.0, src, out, pos, blend) }
+        } else {
+            run_i16(k.0, src, out, pos, blend, x86::sum_i16_sse2)
+        }
+    }
+}
+
+/// The loop of [`run_portable`] for 16 bits with `sum` for the sum of products
+/// modulo 2^32 (any order of adding gives the same).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn run_i16(
+    k: &Kernel<i16>,
+    src: &[i16],
+    out: &mut [i16],
+    mut pos: Pos,
+    blend: bool,
+    sum: impl Fn(&[i16], &[i16]) -> i32,
+) -> Pos {
+    let (taps, alloc) = (k.taps, k.alloc);
+    for o in out.iter_mut() {
+        let x = &src[pos.sample..pos.sample + taps];
+        let row = pos.index as usize * alloc;
+        let mut v = (1i32 << 14).wrapping_add(sum(x, &k.bank[row..row + taps]));
+        if blend {
+            let v2 = (1i32 << 14).wrapping_add(sum(x, &k.bank[row + alloc..row + alloc + taps]));
+            v = v.wrapping_add((v2.wrapping_sub(v) as i64 * pos.frac / k.src_incr) as i32);
+        }
+        *o = (v >> 15).clamp(-32768, 32767) as i16;
+        k.advance(&mut pos);
+    }
+    pos
 }
 
 /// The lane arithmetic shared by `f32` and `f64`; `$w4` is the lane count of the
@@ -1664,6 +1786,54 @@ impl<T: SwrSample> SwrResampler<T> {
         self.generate()
     }
 
+    /// [`SwrResampler::process_with`] for several blocks in a row (`fill` appends the
+    /// samples of all of them): the outputs of every block, one after another, and
+    /// how many each block gave (blocks without output are left out). The same
+    /// samples as one call per block, without a buffer per block.
+    pub fn process_blocks_with(
+        &mut self,
+        blocks: &[u32],
+        mut fill: impl FnMut(usize, &mut Vec<T>),
+    ) -> (Vec<Vec<T>>, Vec<u32>) {
+        let ch = self.buf.len();
+        let mut out = vec![Vec::new(); ch];
+        let mut lens = Vec::with_capacity(blocks.len());
+        if self.flushed {
+            return (out, lens);
+        }
+        let n: usize = blocks.iter().map(|b| *b as usize).sum();
+        let mut have = self.buf[0].len();
+        for (c, b) in self.buf.iter_mut().enumerate() {
+            let want = b.len() + n;
+            b.reserve(n);
+            fill(c, b);
+            b.resize(want, T::default());
+        }
+        // room for all of it at once (a few more than the ratio gives)
+        let room = (n as u128 * self.out_rate as u128 / self.in_rate.max(1) as u128) as usize + blocks.len() + 8;
+        out.iter_mut().for_each(|o| o.reserve(room));
+        let mut base = 0;
+        for len in blocks {
+            have += *len as usize;
+            if !self.started {
+                if have < self.k.taps + 1 {
+                    continue;
+                }
+                let before = self.buf[0].len();
+                self.start();
+                have += self.buf[0].len() - before;
+            }
+            let count = self.generate_part(have, &mut base, &mut out);
+            if count != 0 {
+                lens.push(count as u32);
+            }
+        }
+        for b in self.buf.iter_mut() {
+            b.drain(..base.min(b.len()));
+        }
+        (out, lens)
+    }
+
     /// Signal the end of the input and return the remaining output.
     pub fn flush(&mut self) -> Vec<Vec<T>> {
         if self.flushed {
@@ -1700,44 +1870,60 @@ impl<T: SwrSample> SwrResampler<T> {
 
     fn generate(&mut self) -> Vec<Vec<T>> {
         let ch = self.buf.len();
+        let mut out = vec![Vec::new(); ch];
         if !self.started {
             if self.buf[0].len() < self.k.taps + 1 {
-                return vec![Vec::new(); ch];
+                return out;
             }
             self.start();
         }
+        let mut base = 0;
+        self.generate_part(self.buf[0].len(), &mut base, &mut out);
+        for b in self.buf.iter_mut() {
+            b.drain(..base.min(b.len()));
+        }
+        out
+    }
+
+    /// Append to `out` the outputs whose filter window lies inside the first `have`
+    /// samples of the buffer, of which the first `base` are behind the position
+    /// already (`base` moves on to the samples these outputs leave behind; the caller
+    /// removes them). Returns their number.
+    fn generate_part(&mut self, have: usize, base: &mut usize, out: &mut [Vec<T>]) -> usize {
         let k = &self.k;
-        let have = self.buf[0].len() as i64;
-        // outputs whose filter window lies inside the buffer
-        let end_index = (1 + have - k.taps as i64) * k.phases;
+        let ch = self.buf.len();
+        let end_index = (1 + have as i64 - *base as i64 - k.taps as i64) * k.phases;
         let delta = (end_index - self.index) as i128 * k.src_incr as i128 - self.frac as i128;
         let count = ((delta + k.dst_incr as i128 - 1) / k.dst_incr as i128).max(0) as usize;
         if count == 0 {
-            return vec![Vec::new(); ch];
+            return 0;
         }
         let blend = self.blend_allowed && (self.frac != 0 || k.dst_incr_mod != 0);
-        let mut pos = Pos { sample: 0, index: self.index, frac: self.frac };
+        let mut pos = Pos { sample: *base, index: self.index, frac: self.frac };
         while pos.index >= k.phases {
             pos.sample += 1;
             pos.index -= k.phases;
         }
         let kr = KernelRef::<T>(k);
-        let mut out = vec![Vec::new(); ch];
         let end = if ch > 1 && count * k.taps >= 1 << 20 {
-            out.iter_mut().for_each(|o| o.resize(count, T::default()));
-            let ends: Vec<Pos> =
-                out.par_iter_mut().zip(self.buf.par_iter()).map(|(o, b)| T::run(&kr, b, o, pos, blend)).collect();
+            let ends: Vec<Pos> = out
+                .par_iter_mut()
+                .zip(self.buf.par_iter())
+                .map(|(o, b)| {
+                    let at = o.len();
+                    o.resize(at + count, T::default());
+                    T::run(&kr, b, &mut o[at..], pos, blend)
+                })
+                .collect();
             ends[0]
         } else {
-            T::run_many(&kr, &self.buf, &mut out, count, pos, blend)
+            T::run_many(&kr, &self.buf, out, count, pos, blend)
         };
         self.index = end.index;
         self.frac = end.frac;
         self.n_out += count as i64;
-        for b in self.buf.iter_mut() {
-            b.drain(..end.sample.min(b.len()));
-        }
-        out
+        *base = end.sample;
+        count
     }
 }
 
@@ -2010,11 +2196,13 @@ mod tests {
                             let mut got = vec![vec![T::default(); 7]; ch];
                             let end = T::run_many(&kr, &src, &mut got, n, pos, blend);
                             for (c, g) in got.iter().enumerate() {
+                                assert!(g[..7] == [T::default(); 7] && g.len() == 7 + n);
+                                let g = &g[7..];
                                 let mut want = vec![T::default(); n];
                                 let end_p = run_portable(&kr, &src[c], &mut want, pos, blend);
                                 assert_eq!(end, end_p, "{a}->{b} {order:?} {ch} channels");
                                 assert!(
-                                    *g == want,
+                                    *g == want[..],
                                     "{a}->{b} {order:?} blend {blend}: channel {c} of {ch}, {n} samples differ"
                                 );
                             }
@@ -2046,6 +2234,57 @@ mod tests {
                 fast_is_portable(&f, a, b, &c);
                 fast_is_portable(&d, a, b, &c);
                 fast_is_portable(&i, a, b, &c);
+            }
+        }
+    }
+
+    /// Several blocks in one call are the calls for each of them.
+    #[test]
+    fn blocks_in_one_call_are_the_calls_one_by_one() {
+        fn check<T: SwrSample + std::fmt::Debug>(x: &[Vec<T>], a: u32, b: u32, c: &SwrConfig) {
+            let splits: [&[u32]; 5] = [
+                &[4096, 4096, 4096, 1000],
+                &[1, 2, 3, 500, 0, 7, 4096],
+                &[10, 10, 10],
+                &[3000],
+                &[5, 2995, 1, 1, 2000],
+            ];
+            for split in splits {
+                let ch = x.len();
+                let mut one = SwrResampler::<T>::new(a, b, ch, c).unwrap();
+                let mut all = SwrResampler::<T>::new(a, b, ch, c).unwrap();
+                let (mut want, mut got) = (vec![Vec::new(); ch], vec![Vec::new(); ch]);
+                let mut at = 0;
+                // twice over the split: a call at the start of the stream and one after it
+                for round in 0..2 {
+                    let mut lens = Vec::new();
+                    let from = at;
+                    for len in split.iter().map(|l| *l as usize) {
+                        let o = one.process_with(len, |c, dst| dst.extend_from_slice(&x[c][at..at + len]));
+                        at += len;
+                        if !o[0].is_empty() {
+                            lens.push(o[0].len() as u32);
+                        }
+                        want.iter_mut().zip(&o).for_each(|(w, o)| w.extend_from_slice(o));
+                    }
+                    let (o, l) = all.process_blocks_with(split, |c, dst| dst.extend_from_slice(&x[c][from..at]));
+                    got.iter_mut().zip(&o).for_each(|(g, o)| g.extend_from_slice(o));
+                    assert_eq!(l, lens, "{a}->{b} {split:?} round {round}: block lengths");
+                    assert_eq!(all.output_count(), one.output_count());
+                }
+                want.iter_mut().zip(one.flush()).for_each(|(w, o)| w.extend(o));
+                got.iter_mut().zip(all.flush()).for_each(|(g, o)| g.extend(o));
+                assert!(got == want, "{a}->{b} {split:?}: samples differ");
+            }
+        }
+        let f: Vec<Vec<f32>> = (0..3).map(|c| noise(77 + c, 30000, 0.8)).collect();
+        let d: Vec<Vec<f64>> = f.iter().map(|c| c.iter().map(|v| *v as f64 * 0.999).collect()).collect();
+        let i: Vec<Vec<i16>> = f.iter().map(|c| to_i16(c)).collect();
+        for (a, b) in [(44100u32, 48000u32), (48000, 44100), (48000, 16000), (48000, 96000), (44100, 44099)] {
+            for c in [SwrConfig::default(), cfg(|c| c.filter_size = 6)] {
+                check(&f, a, b, &c);
+                check(&d, a, b, &c);
+                check(&i, a, b, &c);
             }
         }
     }

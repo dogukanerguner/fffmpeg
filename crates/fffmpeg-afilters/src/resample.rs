@@ -1067,43 +1067,80 @@ impl AResample {
     /// Run one block through the engine. The input is converted to the working format
     /// with the arithmetic of swresample's input stage.
     fn resample(rs: &mut Engine, data: &AudioData, at: usize, n: usize) -> AudioData {
+        Self::resample_blocks(rs, data, at, n, None).0
+    }
+
+    /// [`AResample::resample`], or with `blocks` the same for consecutive blocks of
+    /// those lengths (`n` samples in all): their outputs in a row and the number of
+    /// samples each gave.
+    fn resample_blocks(
+        rs: &mut Engine,
+        data: &AudioData,
+        at: usize,
+        n: usize,
+        blocks: Option<&[u32]>,
+    ) -> (AudioData, Vec<u32>) {
         let chs = data.channels();
         let end = at + n;
-        match rs {
-            Engine::Fff(r) => match data {
-                AudioData::F32(p) if n == data.samples() => AudioData::F32(r.process(p)),
-                other => AudioData::F32(r.process(&other.slice(at, n).to_f32())),
-            },
-            Engine::F32(r) => AudioData::F32(r.process_with(n, |c, dst| match data {
-                _ if c >= chs => {}
-                AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| (s as i32 - 128) as f32 * (1.0 / 128.0))),
-                AudioData::S16(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32 * (1.0 / 32768.0))),
-                AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32 * (1.0 / 2147483648.0))),
-                AudioData::F32(p) => dst.extend_from_slice(&p[c][at..end]),
-                AudioData::F64(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32)),
-            })),
-            Engine::F64(r) => AudioData::F64(r.process_with(n, |c, dst| match data {
-                _ if c >= chs => {}
-                AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| (s as i32 - 128) as f64 * (1.0 / 128.0))),
-                AudioData::S16(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64 * (1.0 / 32768.0))),
-                AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64 * (1.0 / 2147483648.0))),
-                AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64)),
-                AudioData::F64(p) => dst.extend_from_slice(&p[c][at..end]),
-            })),
-            Engine::S16(r) => AudioData::S16(r.process_with(n, |c, dst| {
-                match data {
-                    _ if c >= chs => {}
-                    AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| ((s as i16) - 128) << 8)),
-                    AudioData::S16(p) => dst.extend_from_slice(&p[c][at..end]),
-                    AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| (s >> 16) as i16)),
-                    AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| f32_to_i16(s))),
-                    AudioData::F64(p) => dst.extend(
-                        p[c][at..end]
-                            .iter()
-                            .map(|&s| fffmpeg_core::sample::rint_clamped(s * 32768.0, -32768.0, 32767.0) as i16),
-                    ),
+        macro_rules! run {
+            ($r:expr, $fill:expr) => {
+                match blocks {
+                    Some(b) => $r.process_blocks_with(b, $fill),
+                    None => ($r.process_with(n, $fill), Vec::new()),
                 }
-            })),
+            };
+        }
+        match rs {
+            Engine::Fff(r) => {
+                let out = match data {
+                    AudioData::F32(p) if n == data.samples() => r.process(p),
+                    other => r.process(&other.slice(at, n).to_f32()),
+                };
+                (AudioData::F32(out), Vec::new())
+            }
+            Engine::F32(r) => {
+                let (o, l) = run!(r, |c, dst: &mut Vec<f32>| match data {
+                    _ if c >= chs => {}
+                    AudioData::U8(p) => {
+                        dst.extend(p[c][at..end].iter().map(|&s| (s as i32 - 128) as f32 * (1.0 / 128.0)))
+                    }
+                    AudioData::S16(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32 * (1.0 / 32768.0))),
+                    AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32 * (1.0 / 2147483648.0))),
+                    AudioData::F32(p) => dst.extend_from_slice(&p[c][at..end]),
+                    AudioData::F64(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f32)),
+                });
+                (AudioData::F32(o), l)
+            }
+            Engine::F64(r) => {
+                let (o, l) = run!(r, |c, dst: &mut Vec<f64>| match data {
+                    _ if c >= chs => {}
+                    AudioData::U8(p) => {
+                        dst.extend(p[c][at..end].iter().map(|&s| (s as i32 - 128) as f64 * (1.0 / 128.0)))
+                    }
+                    AudioData::S16(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64 * (1.0 / 32768.0))),
+                    AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64 * (1.0 / 2147483648.0))),
+                    AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| s as f64)),
+                    AudioData::F64(p) => dst.extend_from_slice(&p[c][at..end]),
+                });
+                (AudioData::F64(o), l)
+            }
+            Engine::S16(r) => {
+                let (o, l) = run!(r, |c, dst: &mut Vec<i16>| {
+                    match data {
+                        _ if c >= chs => {}
+                        AudioData::U8(p) => dst.extend(p[c][at..end].iter().map(|&s| ((s as i16) - 128) << 8)),
+                        AudioData::S16(p) => dst.extend_from_slice(&p[c][at..end]),
+                        AudioData::S32(p) => dst.extend(p[c][at..end].iter().map(|&s| (s >> 16) as i16)),
+                        AudioData::F32(p) => dst.extend(p[c][at..end].iter().map(|&s| f32_to_i16(s))),
+                        AudioData::F64(p) => dst.extend(
+                            p[c][at..end]
+                                .iter()
+                                .map(|&s| fffmpeg_core::sample::rint_clamped(s * 32768.0, -32768.0, 32767.0) as i16),
+                        ),
+                    }
+                });
+                (AudioData::S16(o), l)
+            }
         }
     }
 
@@ -1259,6 +1296,12 @@ impl Filter for AResample {
             return Ok(());
         }
         // Several frames in one: each is one call for ffmpeg, with its own output block.
+        if let (Some(rs), None) = (&mut st.rs, &st.mixer) {
+            // nothing but the resampler: all blocks in one go
+            let (data, lens) = Self::resample_blocks(rs, &a.data, 0, n, Some(&a.blocks));
+            self.emit(data, lens, pts, tb, out);
+            return Ok(());
+        }
         let mut joined: Option<AudioData> = None;
         let mut lens = Vec::with_capacity(a.blocks.len());
         let mut at = 0;
