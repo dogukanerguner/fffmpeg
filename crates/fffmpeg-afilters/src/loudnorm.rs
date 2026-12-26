@@ -1772,7 +1772,7 @@ impl Loudnorm {
     /// Send on a block of output: double precision, like the samples of ffmpeg's
     /// filter, so that what follows (a resampler, the encoder) starts from the same
     /// values.
-    fn emit(&mut self, ch: Vec<Vec<f64>>, out: &mut FilterOutput) {
+    fn emit(&mut self, ch: Vec<Vec<f64>>, last: bool, out: &mut FilterOutput) {
         let n = ch.first().map_or(0, |c| c.len());
         if n == 0 {
             return;
@@ -1781,6 +1781,19 @@ impl Loudnorm {
         self.emitted += n as i64;
         let mut a = AudioFrame::new(AudioData::F64(ch), self.out_rate);
         a.pts = Some(pts);
+        // ffmpeg's filter gives out 100 ms at a time, which it holds back for 3 seconds,
+        // and in the end the rest in one piece
+        let frame = (self.out_rate as usize / 10).max(1);
+        let mut left = n;
+        if last {
+            let total = self.emitted as usize;
+            let steps = total.checked_sub(30 * frame).map_or(0, |held| held / frame + 1);
+            left = (steps * frame).saturating_sub(total - n).min(n);
+        }
+        a.blocks = (0..left.div_ceil(frame)).map(|i| (left - i * frame).min(frame) as u32).collect();
+        if left < n {
+            a.blocks.push((n - left) as u32);
+        }
         out.push((0, Frame::Audio(a)));
     }
 
@@ -1880,7 +1893,7 @@ impl Filter for Loudnorm {
                 core.run(false)
             }
         };
-        self.emit(produced, out);
+        self.emit(produced, false, out);
         Ok(())
     }
     fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
@@ -1893,7 +1906,7 @@ impl Filter for Loudnorm {
                 core.input.push(&r.flush());
             }
             let produced = core.run(true);
-            self.emit(produced, out);
+            self.emit(produced, true, out);
         }
         self.stats = self.make_stats();
         if let Some(s) = &self.stats {

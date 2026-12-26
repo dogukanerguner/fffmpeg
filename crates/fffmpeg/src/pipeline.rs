@@ -4473,7 +4473,11 @@ fn run_plan(
                             .get_for("tag", st.ident)
                             .and_then(|t| <&[u8; 4]>::try_from(t.as_bytes()).ok())
                             .map_or(0, fffmpeg_core::fourcc),
-                        per_frame: enc.id.is_pcm() && matches!(o.format.name, "framecrc" | "framemd5" | "framehash"),
+                        per_frame: enc.id.is_pcm()
+                            && matches!(
+                                o.format.name,
+                                "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv"
+                            ),
                         signal_range: matches!(o.format.name, "matroska" | "webm"),
                         threads,
                         primary_video,

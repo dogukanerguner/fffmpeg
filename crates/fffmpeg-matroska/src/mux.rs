@@ -701,7 +701,10 @@ impl MatroskaMuxer {
         }
         let dur = if pkt.duration > 0 { rescale(pkt.duration, pkt.time_base, tb).clamp(0, i64::MAX / 4) } else { 0 };
         let ticks = Self::packet_ticks(pkt, tr, self.scale, &mut self.ts_shift);
-        if dur == 0 && tr.media != MediaType::Video {
+        if pkt.duration > 0 || tr.codec.is_pcm() {
+            // known, if only to be less than a tick
+            tr.fallback_dur = 0;
+        } else if tr.media != MediaType::Video {
             if let Some(prev) = tr.prev_ticks {
                 tr.fallback_dur = (ticks - prev).max(0);
             }
