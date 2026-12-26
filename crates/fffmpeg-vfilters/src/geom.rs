@@ -171,8 +171,10 @@ impl Filter for Crop {
         v[14] = self.yexpr.eval(v);
         v[13] = self.xexpr.eval(v);
         self.n += 1;
-        let x = (to_int(v[13]).clamp(0, (self.in_w - self.w) as i64)) & self.hmask;
-        let y = (to_int(v[14]).clamp(0, (self.in_h - self.h) as i64)) & self.vmask;
+        // The position is rounded to the nearest integer, ties to even (measured:
+        // y=0.5 -> 0, 1.5 -> 2, 2.5 -> 2), before the chroma alignment mask.
+        let x = (to_int(v[13].round_ties_even()).clamp(0, (self.in_w - self.w) as i64)) & self.hmask;
+        let y = (to_int(v[14].round_ties_even()).clamp(0, (self.in_h - self.h) as i64)) & self.vmask;
         let mut f = f;
         let (x, y) = (x as usize, y as usize);
         // Cropping in place avoids a fresh picture (and its page faults); a copy is
@@ -821,45 +823,42 @@ fn rotate_plane(
     bilinear: bool,
     fill: Option<&[u8]>,
 ) {
+    // Reconstructed from ffmpeg's output on coordinate ramps: 16.16 fixed point,
+    // sin/cos rounded to nearest, the three origin terms halved separately with
+    // truncation, source coordinates floored. A pixel is inside when its integer
+    // coordinates lie in -1..=w / -1..=h (clamped to the picture); bilinear mode
+    // keeps the fraction of the unclamped coordinate and uses full 32 bit weights
+    // without rounding.
     const FP: i64 = 1 << 16;
     let c = (cos * FP as f64).round() as i64;
     let s = (sin * FP as f64).round() as i64;
-    // Centre to centre mapping, in 16.16.
-    let dcx = (dw as i64 - 1) * FP / 2;
-    let dcy = (dh as i64 - 1) * FP / 2;
-    let scx = (sw as i64 - 1) * FP / 2;
-    let scy = (sh as i64 - 1) * FP / 2;
-    let max_x = (sw as i64 - 1) * FP;
-    let max_y = (sh as i64 - 1) * FP;
+    let (swi, shi) = (sw as i64, sh as i64);
+    let x_org = -(dw as i64 - 1) * c / 2 - (dh as i64 - 1) * s / 2 + (swi - 1) * FP / 2;
+    let y_org = (dw as i64 - 1) * s / 2 - (dh as i64 - 1) * c / 2 + (shi - 1) * FP / 2;
     let work = |(j, drow): (usize, &mut [u8])| {
-        let dy = j as i64 * FP - dcy;
-        // Source position of the first pixel of the row.
-        let mut sx = ((-dcx) * c + dy * s) / FP + scx;
-        let mut sy = (dcx * s + dy * c) / FP + scy;
+        let mut sx = x_org + j as i64 * s;
+        let mut sy = y_org + j as i64 * c;
         for d in drow[..dw * px].chunks_exact_mut(px) {
-            // Half a pixel of tolerance so the picture edges are not eaten by rounding.
-            if sx >= -FP / 2 && sy >= -FP / 2 && sx <= max_x + FP / 2 && sy <= max_y + FP / 2 {
-                let cx = sx.clamp(0, max_x);
-                let cy = sy.clamp(0, max_y);
+            let (xi, yi) = (sx >> 16, sy >> 16);
+            if xi >= -1 && yi >= -1 && xi <= swi && yi <= shi {
+                let x0 = xi.clamp(0, swi - 1) as usize;
+                let y0 = yi.clamp(0, shi - 1) as usize;
                 if bilinear {
-                    let (x0, y0) = ((cx >> 16) as usize, (cy >> 16) as usize);
-                    let (fx, fy) = ((cx & 0xffff) as i32 >> 8, (cy & 0xffff) as i32 >> 8);
+                    let (fx, fy) = (sx & 0xffff, sy & 0xffff);
                     let x1 = (x0 + 1).min(sw - 1);
                     let y1 = (y0 + 1).min(sh - 1);
                     let (r0, r1) = (y0 * sstride, y1 * sstride);
+                    let (w00, w01) = ((FP - fx) * (FP - fy), fx * (FP - fy));
+                    let (w10, w11) = ((FP - fx) * fy, fx * fy);
                     for (k, dk) in d.iter_mut().enumerate() {
-                        let p00 = src[r0 + x0 * px + k] as i32;
-                        let p01 = src[r0 + x1 * px + k] as i32;
-                        let p10 = src[r1 + x0 * px + k] as i32;
-                        let p11 = src[r1 + x1 * px + k] as i32;
-                        let top = p00 * (256 - fx) + p01 * fx;
-                        let bot = p10 * (256 - fx) + p11 * fx;
-                        *dk = ((top * (256 - fy) + bot * fy + (1 << 15)) >> 16) as u8;
+                        let p00 = src[r0 + x0 * px + k] as i64;
+                        let p01 = src[r0 + x1 * px + k] as i64;
+                        let p10 = src[r1 + x0 * px + k] as i64;
+                        let p11 = src[r1 + x1 * px + k] as i64;
+                        *dk = ((p00 * w00 + p01 * w01 + p10 * w10 + p11 * w11) >> 32) as u8;
                     }
                 } else {
-                    let x0 = ((cx + FP / 2) >> 16) as usize;
-                    let y0 = ((cy + FP / 2) >> 16) as usize;
-                    let o = y0.min(sh - 1) * sstride + x0.min(sw - 1) * px;
+                    let o = y0 * sstride + x0 * px;
                     d.copy_from_slice(&src[o..o + px]);
                 }
             } else if let Some(f) = fill {
@@ -948,9 +947,8 @@ impl Filter for Rotate {
         let mut o = VideoFrame::new(f.format, self.ow, self.oh);
         o.copy_props(&f);
         o.color = f.color;
-        if self.fill.is_none() {
-            o.fill_black();
-        }
+        // c=none: ffmpeg leaves the uncovered area of its fresh buffer untouched,
+        // which reads as zero samples in every plane (not video black).
         let infos = plane_infos(f.format);
         for (p, info) in infos.iter().enumerate() {
             let px = info.px;
@@ -990,6 +988,41 @@ pub struct SetAspect {
     sar: Rational,
 }
 
+/// Best approximation of `num/den` (both positive) with numerator and denominator
+/// at most `max`: continued-fraction convergents plus the last admissible
+/// semiconvergent (1.777 with max 10 is 9/5, not 7/4).
+fn best_ratio(num: i64, den: i64, max: i64) -> Rational {
+    if num <= 0 || den <= 0 {
+        return Rational::new(0, 1);
+    }
+    let (mut n, mut d) = (num as i128, den as i128);
+    let max = max.max(1) as i128;
+    let (mut a0, mut a1) = ((0i128, 1i128), (1i128, 0i128));
+    while d != 0 {
+        let x = n / d;
+        let next_d = n - d * x;
+        let a2 = (x * a1.0 + a0.0, x * a1.1 + a0.1);
+        if a2.0 > max || a2.1 > max {
+            let mut k = x;
+            if a1.0 != 0 {
+                k = k.min((max - a0.0) / a1.0);
+            }
+            if a1.1 != 0 {
+                k = k.min((max - a0.1) / a1.1);
+            }
+            if d * (2 * k * a1.1 + a0.1) > n * a1.1 {
+                a1 = (k * a1.0 + a0.0, k * a1.1 + a0.1);
+            }
+            break;
+        }
+        a0 = a1;
+        a1 = a2;
+        n = d;
+        d = next_d;
+    }
+    Rational::new(a1.0 as i64, a1.1.max(1) as i64)
+}
+
 fn make_aspect(o: &Options, dar: bool) -> Result<Box<dyn Filter>> {
     let expr = get(o, &[if dar { "dar" } else { "sar" }, "ratio", "r"]).unwrap_or("0").to_string();
     let max = util::get_i64(o, &["max"], 100)?.clamp(1, i32::MAX as i64);
@@ -1020,7 +1053,7 @@ impl Filter for SetAspect {
         ];
         let mut r = parse_ratio(&self.expr, &vars)?;
         if r.num.abs() > self.max || r.den.abs() > self.max {
-            r = Rational::from_f64(r.as_f64(), self.max);
+            r = best_ratio(r.num, r.den, self.max);
         }
         self.sar = if self.dar {
             if r.num <= 0 {
@@ -1157,6 +1190,18 @@ impl Filter for Null {
 mod tests {
     use super::*;
     use crate::testutil::*;
+
+    #[test]
+    fn best_ratio_like_ffmpeg() {
+        // Observed: setsar=1.777:max=10 -> 9:5, setdar=2.35:max=20 -> 7/3,
+        // setsar=0.9091:max=11 -> 10:11, setdar=1.777 (max 100) -> 16/9.
+        assert_eq!(best_ratio(1777, 1000, 10), Rational::new(9, 5));
+        assert_eq!(best_ratio(235, 100, 20), Rational::new(7, 3));
+        assert_eq!(best_ratio(9091, 10000, 11), Rational::new(10, 11));
+        assert_eq!(best_ratio(1777, 1000, 100), Rational::new(16, 9));
+        assert_eq!(best_ratio(0, 5, 10), Rational::new(0, 1));
+        assert_eq!(best_ratio(1000, 1, 10), Rational::new(10, 1));
+    }
 
     #[test]
     fn crop_centre_and_offsets() {

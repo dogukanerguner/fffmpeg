@@ -135,7 +135,9 @@ struct Lut {
 
 impl VideoFilter for Lut {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        let yuv: &[&[PixelFormat]] = &[common::YUV8, common::YUVA8];
+        // Gray is handled as its luma plane (ffmpeg converts it to full range 4:4:4 first,
+        // which leaves the same luma).
+        let yuv: &[&[PixelFormat]] = &[common::YUV8, common::YUVA8, &[PixelFormat::Gray8]];
         let rgb: &[&[PixelFormat]] = &[common::RGB8, common::GBR8];
         Some(match self.mode {
             Mode::Yuv => common::fmts(yuv),
