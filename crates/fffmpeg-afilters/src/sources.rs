@@ -1,5 +1,5 @@
 //! Audio sources: `sine`, `anullsrc`, `anoisesrc`, `aevalsrc`.
-use crate::util::{audio_frame, desc, layout_channels, Rng, O};
+use crate::util::{desc, layout_channels, Rng, O};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
 
@@ -7,7 +7,7 @@ use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Opti
 trait Generator: Send + 'static {
     fn channels(&self) -> usize;
     /// Fill `out[channel][i]` for samples `pos .. pos + out[0].len()`.
-    fn generate(&mut self, pos: i64, out: &mut [Vec<f32>]);
+    fn generate(&mut self, pos: i64, out: &mut [Vec<f64>]);
     /// Frame length for the frame starting at `pos` (`default` = the `nb_samples` option).
     fn frame_len(&mut self, _pos: i64, default: usize) -> usize {
         default
@@ -47,9 +47,12 @@ impl<G: Generator> Filter for Source<G> {
         if n <= 0 {
             return Err(Error::Eof);
         }
-        let mut ch = vec![vec![0.0f32; n as usize]; self.gen.channels()];
+        // double precision, like ffmpeg's generators
+        let mut ch = vec![vec![0.0f64; n as usize]; self.gen.channels()];
         self.gen.generate(self.pos, &mut ch);
-        out.push((0, audio_frame(ch, self.rate, Some(self.pos))));
+        let mut a = fffmpeg_core::AudioFrame::new(fffmpeg_core::AudioData::F64(ch), self.rate);
+        a.pts = Some(self.pos);
+        out.push((0, Frame::Audio(a)));
         self.pos += n;
         Ok(())
     }
@@ -216,7 +219,7 @@ impl Generator for Null {
     fn channels(&self) -> usize {
         self.0
     }
-    fn generate(&mut self, _pos: i64, _out: &mut [Vec<f32>]) {}
+    fn generate(&mut self, _pos: i64, _out: &mut [Vec<f64>]) {}
 }
 
 fn make_anullsrc(o: &Options) -> Result<Box<dyn Filter>> {
@@ -278,7 +281,7 @@ impl Generator for Noise {
     fn channels(&self) -> usize {
         1
     }
-    fn generate(&mut self, _pos: i64, out: &mut [Vec<f32>]) {
+    fn generate(&mut self, _pos: i64, out: &mut [Vec<f64>]) {
         for v in out[0].iter_mut() {
             let white = self.rng.bipolar();
             let s = match self.color {
@@ -314,7 +317,7 @@ impl Generator for Noise {
                     }
                 }
             };
-            *v = (s * self.amp).clamp(-1.0, 1.0) as f32;
+            *v = (s * self.amp).clamp(-1.0, 1.0);
         }
     }
 }
@@ -366,11 +369,11 @@ impl Generator for Eval {
     fn channels(&self) -> usize {
         self.exprs.len()
     }
-    fn generate(&mut self, pos: i64, out: &mut [Vec<f32>]) {
+    fn generate(&mut self, pos: i64, out: &mut [Vec<f64>]) {
         for (e, ch) in self.exprs.iter().zip(out.iter_mut()) {
             for (k, v) in ch.iter_mut().enumerate() {
                 let n = (pos + k as i64) as f64;
-                *v = e.eval(&[n, n / self.rate, self.rate]) as f32;
+                *v = e.eval(&[n, n / self.rate, self.rate]);
             }
         }
     }
