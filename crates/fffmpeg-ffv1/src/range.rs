@@ -88,6 +88,14 @@ pub fn symbol_steps(t: &Transitions, c: &mut Context, v: i32, out: &mut [Step; M
     }
 }
 
+/// [`symbol_steps`] for 0, which is a single decision.
+#[inline(always)]
+pub fn zero_step(t: &Transitions, c: &mut Context) -> Step {
+    let step = t.0[c[0] as usize][1];
+    c[0] = step as u8;
+    step
+}
+
 /// [`symbol_steps`] for `0 <= a < 4` without any jump, because most values are like that
 /// and nobody can tell which comes next: the five decisions that can occur are all
 /// worked out, but those that do not leave no trace.

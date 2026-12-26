@@ -13,7 +13,7 @@
 use crate::config::{crc, slice_raster, standard_sets, Config, QuantSet};
 use crate::golomb::{BitWriter, VlcState, LOG2_RUN};
 use crate::line::{analyse, use_custom_table, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
-use crate::range::{symbol_steps, Context, RangeEncoder, Step, Transitions, FRESH, MAX_STEPS};
+use crate::range::{symbol_steps, zero_step, Context, RangeEncoder, Step, Transitions, FRESH, MAX_STEPS};
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::{
     CodecId, CodecParameters, ColorRange, Encoder, EncoderConfig, Error, Frame, Options, Packet, PixelFormat, Rational,
@@ -662,9 +662,18 @@ fn range_line<S: Sample>(
         if steps.len() < n + 257 * MAX_STEPS {
             steps.resize(n + 257 * MAX_STEPS, 0);
         }
+        // In flat areas it can be foretold that a value is 0.
+        let zeros = residual.iter().map(|v| (v.int() == 0) as usize).sum::<usize>();
+        let flat = zeros > residual.len() * 7 / 8;
         for (&c, v) in context.iter().zip(residual) {
-            if let Some(out) = steps[n..].first_chunk_mut() {
-                n += symbol_steps(t, &mut states[c as usize], v.int(), out);
+            let v = v.int();
+            if flat && v == 0 {
+                if let Some(out) = steps.get_mut(n) {
+                    *out = zero_step(t, &mut states[c as usize]);
+                    n += 1;
+                }
+            } else if let Some(out) = steps[n..].first_chunk_mut() {
+                n += symbol_steps(t, &mut states[c as usize], v, out);
             }
         }
     }

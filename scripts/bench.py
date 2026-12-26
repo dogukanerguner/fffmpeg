@@ -240,8 +240,8 @@ def jobs(d):
                  "psnr-cross", group=v))
     J.append(Job("1080p → MJPEG (q=3)", ["-i", p("v1080.y4m"), "-c:v", "mjpeg", "-q:v", "3"], "o.mkv", "psnr", p("v1080.y4m"), group=v,
                  ff_args=["-pix_fmt", "yuvj420p"]))
-    J.append(Job("1080p → FFV1 (lossless)", ["-i", p("v1080.y4m"), "-c:v", "ffv1"], "offv1.mkv", "psnr", p("v1080.y4m"), group=v))
-    J.append(Job("1080p → FFV1, range coder", ["-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def"], "offv1r.mkv", "psnr",
+    J.append(Job("1080p → FFV1 (lossless)", ["-i", p("v1080.y4m"), "-c:v", "ffv1"], "offv1.mkv", "lossless-video", p("v1080.y4m"), group=v))
+    J.append(Job("1080p → FFV1, range coder", ["-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def"], "offv1r.mkv", "lossless-video",
                  p("v1080.y4m"), group=v))
     J.append(Job("MJPEG 1080p decode → raw", ["-i", p("mjpeg.avi"), "-pix_fmt", "yuv420p"], "omj.y4m", "psnr-cross", group=v))
     J.append(Job("1080p → PNG sequence (30 frames)", ["-i", p("v1080.y4m"), "-frames:v", "30"], "png_out/f_%03d.png", "png", p("v1080.y4m"),
@@ -315,6 +315,9 @@ def run_job(job, d, runs):
         a, b = outs["ffmpeg"], outs["fffmpeg"]
         if res.get("fffmpeg") and job.verify == "lossless-audio":
             check = "bit-exact ✓" if md5_decoded(b, ["-c:a", "pcm_s16le"]) == md5_decoded(job.ref, ["-c:a", "pcm_s16le"]) else "MISMATCH ✗"
+        elif res.get("fffmpeg") and job.verify == "lossless-video":
+            # (frames only: Matroska rounds the times, which would misalign a PSNR)
+            check = "bit-exact ✓" if md5_decoded(b, ["-map", "0:v"]) == md5_decoded(job.ref, ["-map", "0:v"]) else "MISMATCH ✗"
         elif res.get("fffmpeg") and job.verify == "copy":
             same = md5_decoded(b, ["-map", "0", "-c", "copy"]) == md5_decoded(a, ["-map", "0", "-c", "copy"]) if res.get("ffmpeg") else False
             dec = md5_decoded(b, ["-map", "0:v"]) == md5_decoded(job.ref, ["-map", "0:v"])
