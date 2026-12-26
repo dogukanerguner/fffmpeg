@@ -550,6 +550,7 @@ fn main() -> ExitCode {
                 // second Ctrl-C: give up immediately
                 std::process::exit(130);
             }
+            fffmpeg_core::io::interrupt();
             eprintln!("\nStopping: finishing the output files (press Ctrl-C again to abort)...");
         });
     }

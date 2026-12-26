@@ -7,7 +7,7 @@
 use crate::url::resolve;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -347,26 +347,6 @@ fn parse_url(url: &str) -> io::Result<Target> {
     Ok(Target { tls, host, port, path, host_header })
 }
 
-// The ring provider is chosen on purpose (rustls marks it deprecated in favour of aws-lc-rs,
-// which needs CMake and a C++ toolchain to build).
-#[allow(deprecated)]
-fn tls_config() -> Arc<rustls::ClientConfig> {
-    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let cfg = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .expect("default TLS protocol versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            Arc::new(cfg)
-        })
-        .clone()
-}
-
 /// The transport: a connection pool plus its settings.
 pub struct Transport {
     cfg: TransportConfig,
@@ -460,11 +440,7 @@ impl Transport {
             }
         }
         let sock = if t.tls {
-            let name = rustls::pki_types::ServerName::try_from(t.host.clone()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS server name '{}'", t.host))
-            })?;
-            let conn = rustls::ClientConnection::new(tls_config(), name)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("TLS setup failed: {e}")))?;
+            let conn = crate::tls::client_session(crate::tls::default_client(), &t.host)?;
             Sock::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
         } else {
             Sock::Plain(tcp)

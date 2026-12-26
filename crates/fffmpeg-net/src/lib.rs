@@ -4,6 +4,8 @@
 //!   keep-alive, redirects, timeouts and reconnection (feature `http`).
 //! * `tcp://` and `unix://` input and output: plain byte streams over a socket, connecting
 //!   or listening (feature `sockets`).
+//! * `rtmp://` and `rtmps://`: publishing, playing, and listening for one peer (feature
+//!   `sockets`; TLS needs `http`).
 //! * The HLS demuxer: master and media playlists, MPEG-TS / fragmented MP4 / packed audio
 //!   segments, AES-128, byte ranges, discontinuities, alternate audio renditions and live
 //!   playlists, for both local files and HTTP.
@@ -12,14 +14,18 @@ pub mod hls;
 pub mod http;
 pub mod log;
 #[cfg(feature = "sockets")]
+pub mod rtmp;
+#[cfg(feature = "sockets")]
 pub mod socket;
 pub mod source;
+#[cfg(feature = "http")]
+mod tls;
 #[cfg(feature = "http")]
 mod transport;
 pub mod url;
 
 /// Register the `http` and `https` protocols with [`fffmpeg_core::Input::open`] (feature
-/// `http`), and `tcp` and `unix` for both input and output (feature `sockets`).
+/// `http`), and `tcp`, `unix`, `rtmp` and `rtmps` for both input and output (feature `sockets`).
 pub fn register_protocols() {
     #[cfg(feature = "http")]
     {
@@ -34,6 +40,11 @@ pub fn register_protocols() {
         // Registered everywhere, so that Windows answers "not supported" and not "no such file".
         register_protocol("unix", socket::open_unix_input);
         register_output_protocol("unix", socket::open_unix_output);
+        register_protocol("rtmp", rtmp::open_input);
+        register_output_protocol("rtmp", rtmp::open_output);
+        // (says so when the build has no TLS)
+        register_protocol("rtmps", rtmp::open_input);
+        register_output_protocol("rtmps", rtmp::open_output);
     }
 }
 
@@ -73,4 +84,25 @@ pub const OPTION_NAMES: &[&str] = &[
     "tcp_nodelay",
     "local_addr",
     "local_port",
+    "rtmp_app",
+    "rtmp_buffer",
+    "rtmp_conn",
+    "rtmp_enhanced_codecs",
+    "rtmp_flashver",
+    "rtmp_flush_interval",
+    "rtmp_listen",
+    "rtmp_live",
+    "rtmp_pageurl",
+    "rtmp_playpath",
+    "rtmp_subscribe",
+    "rtmp_swfurl",
+    "rtmp_tcurl",
+    "tls_verify",
+    "verify",
+    "ca_file",
+    "cafile",
+    "cert_file",
+    "cert",
+    "key_file",
+    "key",
 ];

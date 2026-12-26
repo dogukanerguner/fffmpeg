@@ -820,7 +820,11 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         if any && ready && all_present && (want_video || want_audio || tags >= 64) {
             break;
         }
-        if tags >= 4000 || bytes > (32 << 20) {
+        // A live source is not waited for longer than this for what it announced (or did
+        // not announce): five seconds of the streams that are there.
+        let times = || d.queue.iter().filter_map(|p| p.dts);
+        let waited = times().max().unwrap_or(0) - times().min().unwrap_or(0);
+        if tags >= 4000 || bytes > (32 << 20) || (any && ready && waited > 5000 && !d.input.is_seekable()) {
             break;
         }
     }
@@ -843,6 +847,12 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
             for p in d.queue.iter_mut().filter(|p| p.stream_index == a) {
                 p.duration = samples_to_ms(1024, rate as u32);
             }
+        }
+    }
+    if !d.input.is_seekable() {
+        // Joining a live stream: its clock has been running for a while.
+        for i in 0..d.streams.len() {
+            d.streams[i].start_time = d.queue.iter().filter(|p| p.stream_index == i).filter_map(|p| p.pts).min();
         }
     }
     if d.duration_us.is_none() {
@@ -991,7 +1001,8 @@ impl FlvMuxer {
         if body.len() > MAX_TAG {
             return Err(Error::arg("flv: packet too large for an FLV tag (16 MiB limit)"));
         }
-        let ts = ts.clamp(0, u32::MAX as i64) as u32;
+        // The field has 32 bits: a live stream starts over after 49.7 days.
+        let ts = ts.max(0) as u32;
         let size = body.len() as u32;
         let head = [
             kind,
