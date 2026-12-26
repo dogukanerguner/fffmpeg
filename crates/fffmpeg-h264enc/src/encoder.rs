@@ -1017,7 +1017,14 @@ impl H264Encoder {
         let delay = headers::reorder_frames(&self.p) as u64;
         let first = *self.first_pts.get_or_insert(inp.pts);
         let dts = if self.packets_out < delay {
-            first - (delay - self.packets_out) as i64 * self.frame_duration
+            // Nothing is popped before the first `delay` packets are out, so the queue still
+            // starts with the first picture: shift by the real distance of the pictures (the
+            // input may have a variable frame rate).
+            let at = |i: u64| self.pts_fifo.get(i as usize).copied();
+            match (at(self.packets_out), at(delay)) {
+                (Some(p), Some(q)) => p - (q - first),
+                _ => first - (delay - self.packets_out) as i64 * self.frame_duration,
+            }
         } else {
             self.pts_fifo.pop_front().unwrap_or(inp.pts)
         };

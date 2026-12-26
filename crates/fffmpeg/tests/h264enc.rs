@@ -423,6 +423,25 @@ fn containers_carry_timing_and_signalling() {
     }
 }
 
+/// Pictures further apart than the nominal frame rate says: with B pictures the decoding
+/// times start as far ahead as the pictures really are apart.
+#[test]
+fn variable_frame_rate_times() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("vfr");
+    let out = d.path("o.mp4");
+    let y4m = d.path("src.y4m");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=128x96:r=25", "-frames:v", "50", "-pix_fmt", "yuv420p", &y4m]);
+    let common = ["-i", &y4m, "-vf", "setpts=2*PTS", "-fps_mode", "vfr", "-c:v", "libfffh264"];
+    for bf in ["0", "3"] {
+        fff(&[&common[..], &["-bf", bf, &out]].concat());
+        assert_eq!(probe(&out, "stream=r_frame_rate,nb_frames"), "25/2,50", "-bf {bf}");
+        assert_eq!(decode_both(&d, &out).len(), 128 * 96 * 3 / 2 * 50);
+    }
+}
+
 #[test]
 fn picture_sizes() {
     if !ready() {

@@ -102,10 +102,11 @@ pub fn sps(p: &Params) -> Vec<u8> {
     }
     w.put(1, 0); // overscan_info_present_flag
     let colour = p.colour_primaries != 2 || p.transfer != 2 || p.matrix != 2;
-    if colour || p.full_range.is_some() {
+    // Limited range is what a stream without this syntax means (libx264 leaves it out too).
+    if colour || p.full_range {
         w.put(1, 1);
         w.put(3, 5); // video_format: unspecified
-        w.put(1, p.full_range.unwrap_or(false) as u32);
+        w.put(1, p.full_range as u32);
         w.put(1, colour as u32);
         if colour {
             w.put(8, p.colour_primaries as u32);

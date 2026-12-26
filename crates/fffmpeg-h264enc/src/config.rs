@@ -95,7 +95,7 @@ pub struct Params {
     pub colour_primaries: u8,
     pub transfer: u8,
     pub matrix: u8,
-    pub full_range: Option<bool>,
+    pub full_range: bool,
     /// Decode every packet with the native decoder and compare with the encoder's
     /// reconstruction (debugging aid).
     pub verify: bool,
@@ -486,7 +486,7 @@ impl Params {
             colour_primaries: 2,
             transfer: 2,
             matrix: 2,
-            full_range: None,
+            full_range: false,
             verify: false,
             dump_recon: None,
         };
@@ -748,11 +748,7 @@ impl Params {
             ColorMatrix::Bt2020 => 9,
             ColorMatrix::Unspecified => 2,
         };
-        p.full_range = match c.range {
-            ColorRange::Full => Some(true),
-            ColorRange::Limited => Some(false),
-            ColorRange::Unspecified => None,
-        };
+        p.full_range = c.range == ColorRange::Full;
 
         // ---- threads
         let threads = num::<usize>(o, &["threads"])?.unwrap_or(cfg.threads);
