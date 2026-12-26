@@ -139,6 +139,24 @@ ffmpeg -hide_banner -nostats -loglevel verbose -f lavfi -i "testsrc2=d=2" -vf th
 @vlog-thumbnail-frames [vfilter] exact:out.mkv
 ffmpeg -y -i $IN/noaudio.mp4 -vf thumbnail=25 -c:v rawvideo out.mkv
 
+@vlog-bbox [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/letterbox.mp4 -vf bbox=min_val=40 -an -f null - 2>&1 | grep "Parsed_bbox" | sed 's/0x[0-9a-f]*/PTR/'
+
+@vlog-bbox-black [detect] stdout
+ffmpeg -hide_banner -nostats -f lavfi -i "color=black:s=64x64:d=0.2" -f lavfi -i "testsrc2=s=64x64:d=0.2" -filter_complex "[0:v][1:v]concat,pad=100:80:7:9,bbox" -f null - 2>&1 | grep "Parsed_bbox" | sed 's/0x[0-9a-f]*/PTR/'
+
+@vlog-bbox-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/letterbox.mp4 -vf "bbox,metadata=print:file=-" -an -frames:v 3 -f null -
+
+@vlog-vfrdet-cfr [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf vfrdet -an -f null - 2>&1 | grep "Parsed_vfrdet" | grep -v "(0/0)" | sed 's/0x[0-9a-f]*/PTR/'
+
+@vlog-vfrdet-vfr [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf "select='not(eq(n,5))*not(eq(n,6))*not(eq(n,50))',vfrdet" -an -f null - 2>&1 | grep "Parsed_vfrdet" | grep -v "(0/0)" | sed 's/0x[0-9a-f]*/PTR/'
+
+@vlog-psnr-timebase-warning [detect] stdout
+ffmpeg -hide_banner -nostats -f lavfi -i "testsrc2=d=0.4:r=10" -i $IN/raw.y4m -lavfi "[1:v]fps=10,scale=320:240:flags=neighbor,settb=1/1000[b];[0:v][b]psnr" -f null - 2>&1 | grep "Parsed_psnr" | sed 's/0x[0-9a-f]*/PTR/'
+
 # ------------------------------------------------------------------ filters, picture by picture
 # near rows: scale (bicubic/lanczos/gauss/spline/sinc kernels round differently from swscale),
 # gblur, vignette, blend with opacity, rotate with a time dependent angle, overlay of an RGB picture.
@@ -526,6 +544,9 @@ ffmpeg -y -i $IN/src.mp4 -vf eq=brightness=0.1:contrast=1.2:saturation=1.5 -fram
 @vf-eq-gamma [vfilter] exact:out.mkv
 ffmpeg -y -i $IN/src.mp4 -vf eq=gamma=1.5:gamma_r=0.8:gamma_weight=0.5 -frames:v 30 -an -c:v rawvideo out.mkv
 
+@vf-eq-expr [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "eq=brightness=0.1*sin(t):eval=frame" -frames:v 30 -an -c:v rawvideo out.mkv
+
 @vf-lut [vfilter] exact:out.mkv
 ffmpeg -y -i $IN/src.mp4 -vf lut=y=negval:u=128 -frames:v 30 -an -c:v rawvideo out.mkv
 
@@ -579,6 +600,15 @@ ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]blend=c0_
 
 @vf-blend-opacity [vfilter] near:out.mkv:49
 ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]blend=all_mode=overlay:all_opacity=0.6" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-blend-expr [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]blend=all_expr=A*(X/W)+B*(1-X/W)" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-tblend [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf tblend=all_mode=average -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-tblend-diff [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf tblend=all_mode=difference128 -frames:v 30 -an -c:v rawvideo out.mkv
 
 @vf-split [vfilter] bytes:out.raw
 ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]split[a][b];[a][b]hstack" -frames:v 12 -an -c:v rawvideo -f rawvideo out.raw
@@ -744,3 +774,114 @@ ffmpeg -y -i $IN/src.mp4 -vf scale=320:180:flags=bicubic:param0=0:param1=0.5 -fr
 
 @vf-scale-accurate [vfilter] near:out.mkv:69
 ffmpeg -y -i $IN/src.mp4 -vf scale=320:180:flags=bicubic+accurate_rnd+full_chroma_int -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-tblend-default [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf tblend -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-tblend-opacity [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf tblend=all_mode=multiply:all_opacity=1 -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-tblend-c0 [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf tblend=c0_mode=subtract:c1_mode=xor -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-tblend-rgb [vfilter] bytes:out.raw
+ffmpeg -y -i $IN/img.png -loop 1 -t 0.2 -i $IN/img.png -filter_complex "[0:v]format=gbrp,tblend=all_mode=screen" -frames:v 12 -an -c:v rawvideo -f rawvideo out.raw
+
+@vf-tblend-lavfi [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=1 -vf tblend=all_mode=grainextract -an -c:v rawvideo out.mkv
+
+@vf-blend-difference128 [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]blend=all_mode=difference128" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-blend-addition128 [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v]hflip[a];[a][1:v]blend=all_mode=addition128" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-bbox-pass [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/letterbox.mp4 -vf bbox -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-vfrdet-pass [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf vfrdet -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-lutyuv-gray [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=1 -vf format=gray,lutyuv=y=val-120,format=gray -an -c:v rawvideo out.mkv
+
+@vf-blend-expr-checker [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[1:v]hflip[b];[0:v][b]blend=all_expr='if(eq(mod(X,2),mod(Y,2)),A,B)'" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-blend-expr-t [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[1:v]vflip[b];[0:v][b]blend=all_expr='if(gte(T*SH*40+Y,H*SH),A,B)'" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-blend-expr-n [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[1:v]negate[b];[0:v][b]blend=c0_expr='A+N-B/3':c1_mode=average:c2_expr='128+X-Y'" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-blend-expr-uncover [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[1:v]hflip[b];[0:v][b]blend=all_expr='if(gte(N*SW*50+X,W),A,B)':shortest=1" -an -c:v rawvideo out.mkv
+
+@vf-tblend-expr [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "tblend=all_expr='A*0.7+B*0.3'" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-tblend-expr-n [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "tblend=c0_expr='N+T*10':c1_expr='TOP-BOTTOM+128'" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-eq-expr-n [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "eq=contrast='1+n/200':saturation='1+0.5*sin(2*PI*t)':eval=frame" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-eq-expr-gamma [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "eq=gamma='1+t/4':gamma_r='1.2-t/10':eval=frame" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-eq-init-expr [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "eq=brightness='0.1*2':contrast='r/20'" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-colorkey-rgba [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/img.png -vf format=rgba,colorkey=0x00FF00:0.3:0.1,format=rgba -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-colorkey-sharp-rgba [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/img.png -vf format=rgba,colorkey=red:0.5:0,format=rgba -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-colorkey-yuv-in [vfilter] near:out.mkv:53
+ffmpeg -y -i $IN/src.mp4 -vf colorkey=0x70de77:0.2:0.1,format=rgba -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-colorkey-overlay [vfilter] near:out.mkv:50
+ffmpeg -y -i $IN/src.mp4 -i $IN/img.png -filter_complex "[1:v]format=rgba,colorkey=white:0.3:0.2[k];[0:v][k]overlay" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-main-short [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-main-short-25 [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=25 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-shortest [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20:shortest=1" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-endall [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20:eof_action=endall" -an -c:v rawvideo out.mkv
+
+@vf-sync-blend-main-short [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]blend=all_mode=average" -an -c:v rawvideo out.mkv
+
+@vf-sync-psnr-main-short [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]psnr" -an -c:v rawvideo out.mkv
+
+@vf-sync-ssim-main-short [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=25 -i $IN/raw.y4m -filter_complex "[0:v][1:v]ssim" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-main-long [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/raw.y4m -f lavfi -i testsrc2=d=0.4:r=10:s=100x100 -filter_complex "[0:v][1:v]overlay=20:20" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-vfr [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.5:r=30 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20" -an -c:v rawvideo out.mkv
+
+@vf-sync-alphamerge-main-short [vfilter] bytes:out.raw
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[1:v]format=gray[a];[0:v][a]alphamerge,format=yuva420p" -frames:v 12 -an -c:v rawvideo -f rawvideo out.raw
+
+@vf-sync-alphamerge-same [vfilter] bytes:out.raw
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=25 -i $IN/raw.y4m -filter_complex "[1:v]format=gray[a];[0:v][a]alphamerge,format=yuva420p" -frames:v 12 -an -c:v rawvideo -f rawvideo out.raw
+
+@vf-sync-blend-25-30 [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.5:r=30 -i $IN/raw.y4m -filter_complex "[0:v][1:v]blend=all_mode=difference" -an -c:v rawvideo out.mkv
+
+@vf-sync-blend-ref-short [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/raw.y4m -f lavfi -i testsrc2=d=0.4:r=10 -filter_complex "[0:v][1:v]blend=all_mode=difference" -an -c:v rawvideo out.mkv
+
+@vf-sync-psnr-ref-short [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/raw.y4m -f lavfi -i testsrc2=d=0.4:r=10 -filter_complex "[0:v][1:v]psnr" -an -c:v rawvideo out.mkv

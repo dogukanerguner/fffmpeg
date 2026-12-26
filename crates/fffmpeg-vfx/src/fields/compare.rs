@@ -4,7 +4,8 @@ use crate::common::{check_frame, check_known, normalize_planes, opt, planar8};
 use crate::metrics;
 use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::{
-    Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, PixelKind, Result, VideoFrame,
+    Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, PixelKind, Rational, Result,
+    VideoFrame,
 };
 use std::collections::VecDeque;
 use std::io::Write;
@@ -49,6 +50,27 @@ pub struct CompareStats {
     pub max_mse: f64,
 }
 
+/// The time base ffmpeg's frame synchroniser selects for two inputs: the largest one
+/// that both time bases are whole multiples of (1/10 and 1/25 give 1/50).
+fn common_time_base(a: Rational, b: Rational) -> Rational {
+    fn gcd(mut a: i128, mut b: i128) -> i128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.abs()
+    }
+    if a.num <= 0 || a.den <= 0 || b.num <= 0 || b.den <= 0 {
+        return a;
+    }
+    let num = gcd(a.num as i128 * b.den as i128, b.num as i128 * a.den as i128);
+    let den = a.den as i128 * b.den as i128;
+    let g = gcd(num, den).max(1);
+    match (i64::try_from(num / g), i64::try_from(den / g)) {
+        (Ok(n), Ok(d)) if n > 0 && d > 0 => Rational::new(n, d),
+        _ => a,
+    }
+}
+
 /// The `psnr` / `ssim` filter.
 pub struct Compare {
     metric: Metric,
@@ -58,6 +80,12 @@ pub struct Compare {
     cur_ref: Option<VideoFrame>,
     eof: [bool; 2],
     finished: bool,
+    /// The last main frame goes on with later reference frames once the main input has
+    /// ended (ffmpeg's default `eof_action=repeat`).
+    tail: bool,
+    last_main: Option<VideoFrame>,
+    /// The time base both inputs fit in; the output runs on it.
+    out_tb: Rational,
     stats_path: Option<String>,
     stats_file: Option<Box<dyn Write + Send>>,
     /// Results so far.
@@ -82,6 +110,11 @@ impl Compare {
             cur_ref: None,
             eof: [false; 2],
             finished: false,
+            tail: matches!(opt(o, &["eof_action"]), None | Some("repeat") | Some("0"))
+                && !matches!(opt(o, &["shortest"]), Some("1") | Some("true"))
+                && !matches!(opt(o, &["repeatlast"]), Some("0") | Some("false")),
+            last_main: None,
+            out_tb: Rational::new(0, 1),
             stats_path: opt(o, &["stats_file", "f"]).map(|s| s.to_string()),
             stats_file: None,
             stats: CompareStats { min_mse: f64::INFINITY, ..CompareStats::default() },
@@ -176,17 +209,46 @@ impl Compare {
                 // Main starts before the reference: pair with the first reference frame.
                 self.cur_ref = self.refs.pop_front();
             }
+            if self.tail && self.main.is_empty() && !(self.eof[1] && self.refs.is_empty()) {
+                self.last_main = Some(m.clone());
+            }
             if let Some(r) = self.cur_ref.take() {
                 let res = self.compare(&mut m, &r);
                 self.cur_ref = Some(r);
                 res?;
             }
-            out.push((0, Frame::Video(m)));
+            out.push((0, Frame::Video(self.retime(m))));
         }
         if self.eof[0] {
-            self.refs.clear();
+            // The main input is over: its last frame is compared with every later
+            // reference frame.
+            while let Some(r) = self.refs.pop_front() {
+                let Some(last) = self.last_main.as_ref().filter(|_| self.tail) else {
+                    self.refs.clear();
+                    break;
+                };
+                if Self::not_after(&r, last) {
+                    continue;
+                }
+                let mut m = last.clone();
+                m.metadata = None;
+                let tb = if self.out_tb.num > 0 { self.out_tb } else { m.time_base };
+                m.pts = r.pts.map(|p| fffmpeg_core::rational::rescale(p, r.time_base, tb));
+                m.time_base = tb;
+                self.compare(&mut m, &r)?;
+                out.push((0, Frame::Video(m)));
+            }
         }
         Ok(())
+    }
+
+    fn retime(&self, mut m: VideoFrame) -> VideoFrame {
+        if self.out_tb.num > 0 && self.out_tb != m.time_base {
+            m.pts = m.pts.map(|p| fffmpeg_core::rational::rescale(p, m.time_base, self.out_tb));
+            m.duration = 1;
+            m.time_base = self.out_tb;
+        }
+        m
     }
 
     /// The summary line (without the `[name @ ...]` prefix); `None` before any pair was compared.
@@ -287,7 +349,11 @@ impl Filter for Compare {
                 Box::new(std::io::BufWriter::new(std::fs::File::create(path)?))
             });
         }
-        Ok(vec![a.clone()])
+        let mut l = a.clone();
+        l.time_base = common_time_base(a.time_base, b.time_base);
+        self.out_tb = l.time_base;
+        self.last_main = None;
+        Ok(vec![l])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         if pad > 1 {
@@ -301,7 +367,7 @@ impl Filter for Compare {
         }
         if pad == 0 {
             self.main.push_back(f);
-        } else if !self.eof[0] || !self.main.is_empty() {
+        } else if !self.eof[0] || !self.main.is_empty() || (self.tail && self.last_main.is_some()) {
             self.refs.push_back(f);
         }
         self.process(out)
@@ -402,9 +468,15 @@ mod tests {
         // Reference ends early: the last reference frame is repeated.
         let (c, out) = drive(Metric::Psnr, "", &a, &b[..2]);
         assert_eq!((out.len(), c.stats.frames), (5, 5));
-        // Main ends early: extra reference frames are dropped.
+        // Main ends early: like ffmpeg, its last frame is compared with every later
+        // reference frame, unless shortest / another eof_action says otherwise.
         let (c, out) = drive(Metric::Ssim, "", &a[..2], &b);
-        assert_eq!((out.len(), c.stats.frames), (2, 2));
+        assert_eq!((out.len(), c.stats.frames), (5, 5));
+        assert_eq!(out.iter().map(|f| f.pts).collect::<Vec<_>>(), b.iter().map(|f| f.pts).collect::<Vec<_>>());
+        for args in ["shortest=1", "eof_action=endall", "repeatlast=0"] {
+            let (c, out) = drive(Metric::Ssim, args, &a[..2], &b);
+            assert_eq!((out.len(), c.stats.frames), (2, 2), "{args}");
+        }
         // Reference arrives completely before main, and the other way round.
         for main_first in [true, false] {
             let mut c = Compare::new(Metric::Psnr, &Options::new()).unwrap();

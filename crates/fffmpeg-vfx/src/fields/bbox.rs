@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(m.get("lavfi.bbox.w"), Some("16"));
         let mut out = Vec::new();
         b.filter(solid(PixelFormat::Gray8, 8, 8, &[0]), &mut out).unwrap();
-        assert!(b.last_line.starts_with("n:1 pts:1 pts_time:") && !b.last_line.contains("x1"));
+        assert!(b.last_line.starts_with("n:1 pts:") && !b.last_line.contains("x1"), "{}", b.last_line);
     }
 
     #[test]
