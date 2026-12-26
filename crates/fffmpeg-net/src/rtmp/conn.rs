@@ -335,7 +335,11 @@ impl Conn {
             }
             kind::COMMAND | kind::COMMAND_AMF3 => {
                 let c = Command::parse(&m)?;
-                crate::log::verbose!("rtmp: received {} {:?}", c.name, c.args);
+                // Not the arguments: they may name a stream key.
+                match c.info() {
+                    ("", "", "") => crate::log::verbose!("rtmp: received {}", c.name),
+                    _ => crate::log::verbose!("rtmp: received {}: {}", c.name, c.reason()),
+                }
                 return Some(Incoming::Command(c));
             }
             kind::AUDIO | kind::VIDEO | kind::DATA | kind::DATA_AMF3 | kind::AGGREGATE => {

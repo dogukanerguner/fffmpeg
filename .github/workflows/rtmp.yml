@@ -1,0 +1,27 @@
+name: RTMP servers
+
+# Publishes to and pulls from real RTMP servers (MediaMTX, nginx-rtmp, SRS) in containers.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "scripts/rtmp-servers.sh", ".github/workflows/rtmp.yml"]
+  push:
+    branches: [rtmp-r1]
+
+env:
+  CARGO_TERM_COLOR: always
+  # A quick build: this is about the protocol, not about speed.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  servers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: cargo build --release -p fffmpeg --bin fffmpeg
+      - run: scripts/rtmp-servers.sh target/release/fffmpeg

@@ -315,7 +315,10 @@ impl Player {
             let i = self.conn.recv(self.conn.timeout())?;
             self.over = session::ends_input(&i)?;
             if matches!(i, Incoming::Closed) && !fffmpeg_core::io::interrupted() {
-                crate::log::verbose!("{}: the peer closed the connection", self.options.target.shown());
+                crate::log::warning!(
+                    "{}: the connection ended without the stream being ended first",
+                    self.options.target.shown()
+                );
             }
             let Incoming::Media(m) = i else { continue };
             if !self.begun {

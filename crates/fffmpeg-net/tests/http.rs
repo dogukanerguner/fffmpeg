@@ -487,8 +487,8 @@ fn options_reject_bad_values() {
 #[test]
 fn unregistered_scheme_is_reported() {
     fffmpeg_net::register_protocols();
-    match Input::open("rtmp://example.invalid/live") {
-        Err(Error::Unsupported(m)) => assert!(m.contains("'rtmp' protocol"), "{m}"),
+    match Input::open("rtsp://example.invalid/live") {
+        Err(Error::Unsupported(m)) => assert!(m.contains("'rtsp' protocol"), "{m}"),
         other => panic!("expected Unsupported, got {:?}", other.err()),
     }
 }

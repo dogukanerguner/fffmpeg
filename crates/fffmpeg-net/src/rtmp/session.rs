@@ -107,7 +107,8 @@ pub fn publish(o: &RtmpOptions) -> io::Result<(Conn, u32)> {
     let stream = created(&mut c, limit, 4.0)?;
     c.queue_command(stream, &[Amf::str("publish"), Amf::Number(5.0), Amf::Null, Amf::str(key), Amf::str("live")]);
     c.send()?;
-    c.wait_for("starting to publish", limit, |r| match r.info().1 {
+    // (YouTube, Twitch and Facebook answer an unknown key by hanging up)
+    c.wait_for("starting to publish (is the stream key right?)", limit, |r| match r.info().1 {
         "NetStream.Publish.Start" if r.name == "onStatus" => Some(Ok(())),
         _ if fatal_status(r).is_some() && (r.name != "_error" || r.id == 5.0) => {
             Some(Err(refusal("the stream (check the stream key)", r)))

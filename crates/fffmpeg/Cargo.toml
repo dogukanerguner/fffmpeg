@@ -101,3 +101,7 @@ x264 = ["dep:fffmpeg-x264"]
 # Opt-in VP8/VP9 decoders (young third-party crates, not audited): --features vpx-experimental
 vpx-experimental = ["codecs-video", "fffmpeg-codecs-video/vpx-experimental"]
 videotoolbox = ["dep:fffmpeg-videotoolbox"]
+
+[dev-dependencies]
+# Self-signed certificates for the rtmps:// tests.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }

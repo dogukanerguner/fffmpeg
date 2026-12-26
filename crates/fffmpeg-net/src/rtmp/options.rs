@@ -105,6 +105,21 @@ fn split_path(path: &str, app_given: bool) -> (String, String) {
     (path[..at].to_string(), path[at + 1..].to_string())
 }
 
+/// ffmpeg's names for files on a server: `x.flv` is the stream `x`, `x.mp4` and `x.f4v`
+/// get the type prefix Flash servers want.
+fn stream_name(name: String) -> String {
+    let lower = name.to_ascii_lowercase();
+    if name.contains(':') {
+        name
+    } else if lower.ends_with(".flv") {
+        name[..name.len() - 4].to_string()
+    } else if lower.ends_with(".mp4") || lower.ends_with(".f4v") {
+        format!("mp4:{name}")
+    } else {
+        name
+    }
+}
+
 pub fn parse_url(url: &str, options: &Options) -> Result<Target> {
     let (scheme, rest) = url.split_once("://").ok_or_else(|| bad("not an RTMP URL"))?;
     let tls = match scheme.to_ascii_lowercase().as_str() {
@@ -140,7 +155,7 @@ pub fn parse_url(url: &str, options: &Options) -> Result<Target> {
     let app = text(options, "rtmp_app");
     let (url_app, url_playpath) = split_path(path, app.is_some());
     let app = app.unwrap_or(url_app);
-    let playpath = text(options, "rtmp_playpath").unwrap_or(url_playpath);
+    let playpath = text(options, "rtmp_playpath").unwrap_or_else(|| stream_name(url_playpath));
     let tcurl = text(options, "rtmp_tcurl")
         .unwrap_or_else(|| format!("{}://{}:{port}/{app}", if tls { "rtmps" } else { "rtmp" }, bracketed(host)));
     Ok(Target { tls, host: host.to_string(), port, app, playpath, tcurl })
@@ -279,6 +294,8 @@ mod tests {
         assert_eq!(t("rtmps://h/rtmp/K?s=1&a=b/c"), s("h", 443, "rtmp", "K?s=1&a=b/c", "rtmps://h:443/rtmp"));
         assert_eq!(t("RTMP://[::1]:19350/a/b/c/d"), s("::1", 19350, "a/b", "c/d", "rtmp://[::1]:19350/a/b"));
         assert_eq!(t("rtmp://h/vod/mp4:x/y.mp4"), s("h", 1935, "vod", "mp4:x/y.mp4", "rtmp://h:1935/vod"));
+        assert_eq!(t("rtmp://h/a/b.mp4").3, "mp4:b.mp4");
+        assert_eq!(t("rtmp://h/a/b/c.flv").3, "c");
         assert_eq!(t("rtmp://h/ondemand/x/y"), s("h", 1935, "ondemand", "x/y", "rtmp://h:1935/ondemand"));
         assert_eq!(t("rtmp://h/stream"), s("h", 1935, "stream", "", "rtmp://h:1935/stream"));
         assert_eq!(t("rtmp://h"), s("h", 1935, "", "", "rtmp://h:1935/"));
