@@ -360,8 +360,32 @@ impl Ctx {
     /// # Safety
     /// `scan` must hold `max_coeff` positions that are valid offsets into `out` (and
     /// `qmul` when not null). With `BMI` the CPU must have BMI2.
-    #[inline(always)]
+    ///
+    /// Not inlined: on its own the function has the registers for its loops, which
+    /// inside the parser of a macroblock it has to share with everything that parser
+    /// keeps alive.
+    #[inline(never)]
     pub unsafe fn cabac_residual<const BMI: bool>(
+        &mut self,
+        cabac: &mut Cabac,
+        cat: usize,
+        out: *mut i16,
+        scan: *const u8,
+        qmul: *const i32,
+        max_coeff: usize,
+    ) -> R<usize> {
+        // The engine in a local: `cabac` points to memory the compiler would keep
+        // up to date around every decision.
+        let mut eng = cabac.local();
+        // SAFETY: the caller's guarantees are passed on.
+        let r = unsafe { self.cabac_residual_inner::<BMI>(&mut eng, cat, out, scan, qmul, max_coeff) };
+        *cabac = eng;
+        r
+    }
+
+    /// [`Ctx::cabac_residual`] on an engine that is a local of the caller.
+    #[inline(always)]
+    unsafe fn cabac_residual_inner<const BMI: bool>(
         &mut self,
         cabac: &mut Cabac,
         cat: usize,
