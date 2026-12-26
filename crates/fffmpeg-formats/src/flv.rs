@@ -923,20 +923,46 @@ struct FlvMuxer {
     /// Added to every timestamp so that the file starts at 0.
     offset: Option<i64>,
     end_ms: i64,
+    /// Time stamp of the last video tag (the end-of-sequence tag repeats it).
+    last_video_ms: i64,
     duration_pos: u64,
     filesize_pos: u64,
     body: Vec<u8>,
+    /// `-flvflags no_duration_filesize`: no `duration` / `filesize` entries in `onMetaData`.
+    no_duration_filesize: bool,
+    /// `-flvflags no_sequence_end`
+    no_sequence_end: bool,
+    /// `-flvflags no_metadata`: no `onMetaData` tag at all.
+    no_metadata: bool,
 }
 
-pub fn create(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
+pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
+    let (mut no_duration_filesize, mut no_sequence_end, mut no_metadata) = (false, false, false);
+    for f in opts.get("flvflags").unwrap_or("").split(['+', '|', ',']).map(str::trim).filter(|f| !f.is_empty()) {
+        match f {
+            "no_duration_filesize" => no_duration_filesize = true,
+            "no_sequence_end" => no_sequence_end = true,
+            "no_metadata" => no_metadata = true,
+            // The AAC sequence header is always taken from the stream when it is not known.
+            "aac_seq_header_detect" => {}
+            "add_keyframe_index" => {
+                return Err(Error::unsupported("flv: the add_keyframe_index flag is not supported"));
+            }
+            other => return Err(Error::arg(format!("flv: unknown flvflags value '{other}'"))),
+        }
+    }
     Ok(Box::new(FlvMuxer {
         out,
         tracks: Vec::new(),
         offset: None,
         end_ms: 0,
+        last_video_ms: 0,
         duration_pos: 0,
         filesize_pos: 0,
         body: Vec::new(),
+        no_duration_filesize,
+        no_sequence_end,
+        no_metadata,
     }))
 }
 
@@ -1166,9 +1192,12 @@ impl Muxer for FlvMuxer {
             Some(cc) => u32::from_be_bytes(cc) as f64,
             None => legacy,
         };
-        amf_number(&mut b, "duration", 0.0);
-        let duration_at = b.len() - 8;
-        count += 1;
+        let mut duration_at = None;
+        if !self.no_duration_filesize {
+            amf_number(&mut b, "duration", 0.0);
+            duration_at = Some(b.len() - 8);
+            count += 1;
+        }
         if let Some(s) = video {
             let p = &s.params;
             let t = self.tracks.iter().find(|t| t.video);
@@ -1207,15 +1236,21 @@ impl Muxer for FlvMuxer {
             count += 1;
         }
         amf_string(&mut b, "encoder", "FFFmpeg");
-        amf_number(&mut b, "filesize", 0.0);
-        let filesize_at = b.len() - 8;
-        count += 2;
+        count += 1;
+        let mut filesize_at = None;
+        if !self.no_duration_filesize {
+            amf_number(&mut b, "filesize", 0.0);
+            filesize_at = Some(b.len() - 8);
+            count += 1;
+        }
         b[count_at..count_at + 4].copy_from_slice(&count.to_be_bytes());
         b.extend_from_slice(&[0, 0, 9]);
-        let tag_start = self.out.tell();
-        self.duration_pos = tag_start + 11 + duration_at as u64;
-        self.filesize_pos = tag_start + 11 + filesize_at as u64;
-        self.write_tag(TAG_SCRIPT, 0, &b)?;
+        if !self.no_metadata {
+            let tag_start = self.out.tell();
+            self.duration_pos = duration_at.map_or(0, |at| tag_start + 11 + at as u64);
+            self.filesize_pos = filesize_at.map_or(0, |at| tag_start + 11 + at as u64);
+            self.write_tag(TAG_SCRIPT, 0, &b)?;
+        }
 
         // Sequence headers that are known up front.
         for i in 0..self.tracks.len() {
@@ -1345,16 +1380,21 @@ impl Muxer for FlvMuxer {
         self.body = body;
         r?;
         self.end_ms = self.end_ms.max(ts + if video { (pts - dts).max(0) } else { 0 } + dur);
+        if video {
+            self.last_video_ms = ts;
+        }
         Ok(())
     }
 
     fn write_trailer(&mut self) -> Result<()> {
         // AVC end of sequence, as players of the format expect.
-        if self.tracks.iter().any(|t| t.codec == CodecId::H264 && matches!(t.config, Config::Done)) {
-            let ts = self.end_ms;
+        if !self.no_sequence_end
+            && self.tracks.iter().any(|t| t.codec == CodecId::H264 && matches!(t.config, Config::Done))
+        {
+            let ts = self.last_video_ms;
             self.write_tag(TAG_VIDEO, ts, &[0x17, 2, 0, 0, 0])?;
         }
-        if self.out.is_seekable() {
+        if self.out.is_seekable() && self.duration_pos > 0 && self.filesize_pos > 0 {
             let end = self.out.tell();
             self.out.seek(self.duration_pos)?;
             self.out.write(&(self.end_ms as f64 / 1000.0).to_be_bytes())?;
@@ -1370,6 +1410,34 @@ impl Muxer for FlvMuxer {
 mod tests {
     use super::*;
     use crate::util::SharedBuf;
+
+    #[test]
+    fn flvflags() {
+        let mux = |flags: &str| -> Result<Vec<u8>> {
+            let buf = SharedBuf::default();
+            let mut o = Options::new();
+            if !flags.is_empty() {
+                o.set("flvflags", flags);
+            }
+            let mut m = create(buf.output(), &o)?;
+            let mut p = fffmpeg_core::CodecParameters::audio(CodecId::Mp3, 44100, 2, fffmpeg_core::SampleFormat::S16);
+            p.bit_rate = 128_000;
+            m.write_header(&[Stream::new(0, p, Rational::MILLIS)], &Metadata::new())?;
+            let mut pk = Packet::new(0, vec![0xff, 0xfb, 0x90, 0x00, 1, 2, 3]);
+            pk.pts = Some(0);
+            pk.time_base = Rational::MILLIS;
+            m.write_packet(&pk)?;
+            m.write_trailer()?;
+            Ok(buf.take())
+        };
+        let has = |d: &[u8], needle: &[u8]| d.windows(needle.len()).any(|w| w == needle);
+        let plain = mux("").unwrap();
+        assert!(has(&plain, b"onMetaData") && has(&plain, b"duration") && has(&plain, b"filesize"));
+        let trimmed = mux("no_duration_filesize").unwrap();
+        assert!(has(&trimmed, b"onMetaData") && !has(&trimmed, b"duration") && !has(&trimmed, b"filesize"));
+        assert!(!has(&mux("+no_metadata").unwrap(), b"onMetaData"));
+        assert!(mux("nonsense").is_err());
+    }
 
     #[test]
     fn amf_roundtrip() {

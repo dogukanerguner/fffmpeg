@@ -1036,7 +1036,7 @@ fn build_plan(
             }
             streams.push(plan);
         }
-        if streams.is_empty() {
+        if streams.is_empty() && format.name != "ffmetadata" {
             say(format!("{octx} Output file does not contain any stream"), false);
             return Err(Error::arg(""));
         }
@@ -1315,6 +1315,7 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let mut loop_offset_us = 0i64;
     let mut pass_end_us = 0i64;
     let mut loops_left = inp.loops;
+    let mut discont = crate::discont::Discontinuity::new(inp.format.name, n);
     let wall_start = Instant::now();
     // Soft seek: the packets since the last video keyframe, until the position is reached.
     let mut held: Option<Vec<Packet>> = inp.soft_seek.then(Vec::new);
@@ -1358,6 +1359,9 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
             let off = rescale(inp.ts_offset_us + loop_offset_us, Rational::MICROS, pkt.time_base);
             pkt.pts = pkt.pts.map(|t| t + off);
             pkt.dts = pkt.dts.map(|t| t + off);
+        }
+        if !from_replay {
+            discont.apply(&mut pkt, inp.streams[si].media_type());
         }
         let ts_us = pkt.dts_or_pts().map(|t| rescale(t, pkt.time_base, Rational::MICROS));
         if let Some(buf) = &mut held {
@@ -2819,7 +2823,7 @@ impl MuxState {
             self.empty = true;
             self.header_written = true;
             return Ok(());
-        } else if list.is_empty() {
+        } else if list.is_empty() && n > 0 {
             // ffmpeg's words and ffmpeg's verdict: a warning, the run succeeds
             log_warn!(
                 "{} Output file is empty, nothing was encoded(check -ss / -t / -frames parameters if used)",
@@ -3106,6 +3110,18 @@ pub struct Summary {
     pub decode_errors: u64,
 }
 
+/// Set a tag the way ffmpeg's dictionary does, so that tags come out in the same order:
+/// an existing entry is removed by moving the last one into its place, the new value is
+/// appended; an empty value only removes.
+fn dict_set(md: &mut Metadata, key: &str, value: &str) {
+    if let Some(i) = md.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        md.0.swap_remove(i);
+    }
+    if !value.is_empty() {
+        md.0.push((key.to_string(), value.to_string()));
+    }
+}
+
 /// ffmpeg's rule for an output file that exists: `-y` overwrites, `-n` gives up, a
 /// terminal is asked, and without one the answer is no. Giving up is not an error for
 /// ffmpeg: it exits with status 0.
@@ -3207,7 +3223,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     };
     let dry_run = cl.global_flag("plan");
     for o in &plan.outputs {
-        if !dry_run {
+        // The null muxer writes nowhere: its name (`-`, `/dev/null`, `NUL`) is never a file.
+        if !dry_run && o.format.name != "null" {
             if let Err(f) = confirm_overwrite(&o.url, cl) {
                 let e = Error::arg(f.text.lines().next().unwrap_or("").to_string());
                 shared.give_up(f);
@@ -3311,6 +3328,16 @@ fn run_plan(
                 mopts.set("framerate", v);
             }
         }
+        if o.format.name == "ffmetadata" {
+            // ffmetadata writes chapter times in the unit of the container they come from.
+            let src = match o.fo.get("map_chapters").and_then(|v| v.parse::<usize>().ok()) {
+                Some(i) => inputs.get(i),
+                None => inputs.iter().find(|inp| !inp.demuxer.chapters().is_empty()),
+            };
+            if src.is_some_and(|inp| matches!(inp.format.name, "matroska" | "webm")) {
+                mopts.set("chapter_timebase_den", "1000000000");
+            }
+        }
         let output =
             if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
         let muxer = (o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?;
@@ -3327,11 +3354,7 @@ fn run_plan(
         for m in o.fo.all("metadata") {
             if m.spec.is_empty() || m.spec == "g" {
                 if let Some((k, v)) = m.value.split_once('=') {
-                    if v.is_empty() {
-                        metadata.remove(k);
-                    } else {
-                        metadata.set(k, v);
-                    }
+                    dict_set(&mut metadata, k, v);
                 }
             }
         }
@@ -3344,7 +3367,7 @@ fn run_plan(
             o.fo.get("fflags")
                 .is_some_and(|v| v.split(['+', ',']).any(|f| f.trim() == "bitexact") && !v.contains("-bitexact"));
         if !o.fo.flag("bitexact") && !fflags_bitexact {
-            metadata.set("encoder", crate::ident());
+            dict_set(&mut metadata, "encoder", &crate::ident());
         }
         let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
             Some(i) if i < 0 => Vec::new(),
@@ -3371,7 +3394,9 @@ fn run_plan(
                 sparse,
                 copied: o.streams.iter().map(|s| s.encoder.is_none()).collect(),
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
-                // ffmpeg's AVFMT_TS_NEGATIVE formats keep negative timestamps
+                // `dash` keeps timestamps below zero (edit lists); `segment`, `hls` and `tee` move
+                // them in the time bases of the formats they write. The checksum muxers print
+                // timestamps as they come (ffmpeg does not shift them).
                 allow_negative_ts: matches!(
                     o.format.name,
                     "mp4"
@@ -3379,9 +3404,13 @@ fn run_plan(
                         | "ipod"
                         | "3gp"
                         | "3g2"
+                        | "f4v"
                         | "psp"
                         | "ismv"
-                        | "f4v"
+                        | "dash"
+                        | "tee"
+                        | "segment"
+                        | "hls"
                         | "framecrc"
                         | "framemd5"
                         | "framehash"

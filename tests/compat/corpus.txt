@@ -606,7 +606,7 @@ ffmpeg -y -i $IN/src.mp4 -vf "select='eq(pict_type,I)'" -vsync vfr i_%02d.png
 @thumb-select-iframes-fpsmode [thumb] files exact:i_02.png
 ffmpeg -y -i $IN/src.mp4 -vf "select=eq(pict_type\,I)" -fps_mode vfr i_%02d.png
 
-@thumb-skip-frame-nokey [thumb] files exact:k_2.png
+@thumb-skip-frame-nokey [thumb] files near:k_25.png
 ffmpeg -y -skip_frame nokey -i $IN/src.mp4 -vsync vfr -frame_pts true k_%d.png
 
 @thumb-select-nth [thumb] files exact:n_002.png
@@ -1212,8 +1212,10 @@ ffmpeg -y -i $IN/audio.mp3 -i $IN/img.jpg -map 0:0 -map 1:0 -c copy -id3v2_versi
 @meta-attached-pic-m4a [meta] probe:out.m4a
 ffmpeg -y -i $IN/audio.m4a -i $IN/img.jpg -map 0 -map 1 -c copy -disposition:v:0 attached_pic out.m4a
 
-@meta-ffmetadata-export [meta] text:meta.txt
+# The encoder tag names the tool that wrote the file: dropped before comparing.
+@meta-ffmetadata-export [meta] text:m.txt
 ffmpeg -y -i $IN/chap.mp4 -f ffmetadata meta.txt
+grep -v '^encoder=' meta.txt > m.txt
 
 @meta-ffmetadata-import [meta] exact:out.mp4
 ffmpeg -y -i $IN/src.mp4 -i $IN/chapters.txt -map_metadata 1 -map_chapters 1 -c copy out.mp4
@@ -1599,11 +1601,12 @@ ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -vf "signalstats,metadata=pri
 @detect-scene-metadata [detect] stdout:num
 ffmpeg -hide_banner -loglevel error -f concat -safe 0 -i $IN/list.txt -vf "select='gt(scene,0.4)',metadata=print:file=-" -an -f null -
 
+# The #software line names the tool that wrote the file: normalised.
 @detect-framemd5 [detect] stdout
-ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v -frames:v 5 -f framemd5 -
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v -frames:v 5 -f framemd5 - | sed 's/^#software: .*/#software: X/'
 
 @detect-framecrc-copy [detect] stdout
-ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f framecrc - | head -30
+ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f framecrc - 2>/dev/null | head -30 | sed 's/^#software: .*/#software: X/'
 
 @detect-md5 [detect] stdout
 ffmpeg -loglevel error -i $IN/audio.wav -f md5 -

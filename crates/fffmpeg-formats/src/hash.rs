@@ -2,6 +2,7 @@
 //! `framemd5`, `framecrc`, `framehash`, `md5`, `crc`, `hash` and `null`.
 //!
 //! The text output is ffmpeg compatible so results can be compared with `diff`.
+use crate::hashes::{Murmur3, Ripemd, Sha1, Sha512};
 use fffmpeg_core::sample::channel_layout_name;
 use fffmpeg_core::{rescale, Error, MediaType, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream};
 
@@ -195,6 +196,12 @@ impl Sha256 {
         let (state, k) = sha256_tables();
         Sha256 { state, k, buf: [0; 64], buf_len: 0, total: 0 }
     }
+    /// SHA-224: the same compression with another initial state; the digest is the
+    /// first 28 bytes of [`Sha256::finish`].
+    pub fn new_224() -> Sha256 {
+        let (_, k) = sha256_tables();
+        Sha256 { state: crate::hashes::sha224_iv(), k, buf: [0; 64], buf_len: 0, total: 0 }
+    }
 
     fn block(state: &mut [u32; 8], k: &[u32; 64], chunk: &[u8]) {
         let mut w = [0u32; 64];
@@ -351,36 +358,61 @@ pub fn crc32_update(crc: u32, data: &[u8]) -> u32 {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Algo {
     Md5,
+    Murmur3,
+    Ripemd(usize),
+    Sha160,
+    Sha224,
     Sha256,
+    Sha512_224,
+    Sha512_256,
+    Sha384,
+    Sha512,
     Crc32,
     Adler32,
 }
 
+/// The digest names of ffmpeg's hash muxers, as they are printed.
+const ALGOS: [(&str, Algo); 15] = [
+    ("MD5", Algo::Md5),
+    ("murmur3", Algo::Murmur3),
+    ("RIPEMD128", Algo::Ripemd(128)),
+    ("RIPEMD160", Algo::Ripemd(160)),
+    ("RIPEMD256", Algo::Ripemd(256)),
+    ("RIPEMD320", Algo::Ripemd(320)),
+    ("SHA160", Algo::Sha160),
+    ("SHA224", Algo::Sha224),
+    ("SHA256", Algo::Sha256),
+    ("SHA512/224", Algo::Sha512_224),
+    ("SHA512/256", Algo::Sha512_256),
+    ("SHA384", Algo::Sha384),
+    ("SHA512", Algo::Sha512),
+    ("CRC32", Algo::Crc32),
+    ("adler32", Algo::Adler32),
+];
+
 impl Algo {
+    /// Names are matched without regard to case, as ffmpeg does (`md5`, `SHA256`).
     fn parse(s: &str) -> Result<Algo> {
-        Ok(match s.to_ascii_lowercase().as_str() {
-            "md5" => Algo::Md5,
-            "sha256" => Algo::Sha256,
-            "crc32" => Algo::Crc32,
-            "adler32" => Algo::Adler32,
-            other => return Err(Error::arg(format!("unknown hash algorithm '{other}' (md5, sha256, crc32, adler32)"))),
+        ALGOS.iter().find(|(n, _)| n.eq_ignore_ascii_case(s)).map(|(_, a)| *a).ok_or_else(|| {
+            let names: Vec<&str> = ALGOS.iter().map(|(n, _)| *n).collect();
+            Error::arg(format!("unknown hash algorithm '{s}' (known: {})", names.join(", ")))
         })
     }
     /// Name as printed by ffmpeg.
     fn name(self) -> &'static str {
-        match self {
-            Algo::Md5 => "MD5",
-            Algo::Sha256 => "SHA256",
-            Algo::Crc32 => "CRC32",
-            Algo::Adler32 => "adler32",
-        }
+        ALGOS.iter().find(|(_, a)| *a == self).map_or("", |(n, _)| n)
     }
 }
 
 #[derive(Clone)]
 enum Hasher {
     Md5(Md5),
+    Murmur3(Murmur3),
+    Ripemd(Box<Ripemd>),
+    Sha1(Box<Sha1>),
+    Sha224(Box<Sha256>),
     Sha256(Box<Sha256>),
+    Sha512(Box<Sha512>),
     Crc32(u32),
     Adler32(u32),
 }
@@ -389,7 +421,15 @@ impl Hasher {
     fn new(a: Algo) -> Hasher {
         match a {
             Algo::Md5 => Hasher::Md5(Md5::new()),
+            Algo::Murmur3 => Hasher::Murmur3(Murmur3::new()),
+            Algo::Ripemd(bits) => Hasher::Ripemd(Box::new(Ripemd::new(bits))),
+            Algo::Sha160 => Hasher::Sha1(Box::new(Sha1::new())),
+            Algo::Sha224 => Hasher::Sha224(Box::new(Sha256::new_224())),
             Algo::Sha256 => Hasher::Sha256(Box::new(Sha256::new())),
+            Algo::Sha512_224 => Hasher::Sha512(Box::new(Sha512::new_truncated(224))),
+            Algo::Sha512_256 => Hasher::Sha512(Box::new(Sha512::new_truncated(256))),
+            Algo::Sha384 => Hasher::Sha512(Box::new(Sha512::new_384())),
+            Algo::Sha512 => Hasher::Sha512(Box::new(Sha512::new())),
             Algo::Crc32 => Hasher::Crc32(0),
             Algo::Adler32 => Hasher::Adler32(1),
         }
@@ -397,7 +437,11 @@ impl Hasher {
     fn update(&mut self, d: &[u8]) {
         match self {
             Hasher::Md5(m) => m.update(d),
-            Hasher::Sha256(s) => s.update(d),
+            Hasher::Murmur3(m) => m.update(d),
+            Hasher::Ripemd(m) => m.update(d),
+            Hasher::Sha1(s) => s.update(d),
+            Hasher::Sha224(s) | Hasher::Sha256(s) => s.update(d),
+            Hasher::Sha512(s) => s.update(d),
             Hasher::Crc32(c) => *c = crc32_update(*c, d),
             Hasher::Adler32(c) => *c = adler32_update(*c, d),
         }
@@ -405,7 +449,12 @@ impl Hasher {
     fn finish_hex(self) -> String {
         match self {
             Hasher::Md5(m) => hex(&m.finish()),
+            Hasher::Murmur3(m) => hex(&m.finish()),
+            Hasher::Ripemd(m) => hex(&m.finish()),
+            Hasher::Sha1(s) => hex(&s.finish()),
+            Hasher::Sha224(s) => hex(&s.finish()[..28]),
             Hasher::Sha256(s) => hex(&s.finish()),
+            Hasher::Sha512(s) => hex(&s.finish()),
             Hasher::Crc32(c) | Hasher::Adler32(c) => format!("{c:08x}"),
         }
     }
@@ -436,6 +485,8 @@ enum Mode {
     Crc,
     /// One hash over everything (`md5`, `hash`).
     Whole(Algo),
+    /// One hash per stream (`streamhash`).
+    PerStream(Algo),
     /// Discard (`null`).
     Null,
 }
@@ -448,6 +499,10 @@ struct HashMuxer {
     whole: Option<Hasher>,
     crc: u32,
     line: String,
+    /// `streamhash`: the type letter and the running hash of every stream.
+    per_stream: Vec<(char, Hasher)>,
+    /// `-format_version` of the per-frame hash formats.
+    version: u32,
 }
 
 impl HashMuxer {
@@ -463,6 +518,12 @@ impl HashMuxer {
             },
             crc: 1,
             line: String::new(),
+            per_stream: Vec::new(),
+            version: opts
+                .get("format_version")
+                .and_then(|v| v.parse().ok())
+                .filter(|v| (1..=2).contains(v))
+                .unwrap_or(2),
         })
     }
 }
@@ -474,6 +535,22 @@ impl Muxer for HashMuxer {
             .iter()
             .map(|s| if s.time_base.num > 0 && s.time_base.den > 0 { s.time_base } else { Rational::MICROS })
             .collect();
+        if let Mode::PerStream(a) = self.mode {
+            self.per_stream = streams
+                .iter()
+                .map(|s| {
+                    let letter = match s.params.media_type {
+                        MediaType::Video => 'v',
+                        MediaType::Audio => 'a',
+                        MediaType::Subtitle => 's',
+                        MediaType::Data => 'd',
+                        MediaType::Attachment => 't',
+                    };
+                    (letter, Hasher::new(a))
+                })
+                .collect();
+            return Ok(());
+        }
         let per_frame = match self.mode {
             Mode::FrameCrc => None,
             Mode::FrameHash(a) => Some(a),
@@ -481,7 +558,7 @@ impl Muxer for HashMuxer {
         };
         let mut h = String::new();
         if let Some(a) = per_frame {
-            let _ = write!(h, "#format: frame checksums\n#version: 2\n#hash: {}\n", a.name());
+            let _ = write!(h, "#format: frame checksums\n#version: {}\n#hash: {}\n", self.version, a.name());
         }
         for (i, s) in streams.iter().enumerate() {
             let e = &s.params.extradata;
@@ -539,6 +616,12 @@ impl Muxer for HashMuxer {
                 }
                 Ok(())
             }
+            Mode::PerStream(_) => {
+                if let Some((_, h)) = self.per_stream.get_mut(packet.stream_index) {
+                    h.update(&packet.data);
+                }
+                Ok(())
+            }
             Mode::FrameCrc | Mode::FrameHash(_) => {
                 let tb = *self
                     .time_bases
@@ -587,6 +670,13 @@ impl Muxer for HashMuxer {
                     self.out.write(s.as_bytes())?;
                 }
             }
+            Mode::PerStream(a) => {
+                let mut s = String::new();
+                for (i, (letter, h)) in std::mem::take(&mut self.per_stream).into_iter().enumerate() {
+                    s.push_str(&format!("{i},{letter},{}={}\n", a.name(), h.finish_hex()));
+                }
+                self.out.write(s.as_bytes())?;
+            }
             _ => {}
         }
         self.out.flush()
@@ -614,6 +704,9 @@ pub fn create_md5(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
 }
 pub fn create_hash(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     Ok(HashMuxer::boxed(out, Mode::Whole(algo_opt(opts, Algo::Sha256)?), opts))
+}
+pub fn create_streamhash(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
+    Ok(HashMuxer::boxed(out, Mode::PerStream(algo_opt(opts, Algo::Sha256)?), opts))
 }
 pub fn create_crc(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     Ok(HashMuxer::boxed(out, Mode::Crc, opts))
@@ -671,6 +764,54 @@ mod tests {
         let c = crc32_update(0, &data);
         let d = crc32_update(crc32_update(0, &data[..7]), &data[7..]);
         assert_eq!(c, d);
+    }
+
+    #[test]
+    fn streamhash_text_and_names() {
+        use crate::util::SharedBuf;
+        use fffmpeg_core::{CodecId, CodecParameters, PixelFormat, SampleFormat};
+        let streams = [
+            Stream::new(0, CodecParameters::video(CodecId::RawVideo, 4, 2, PixelFormat::Gray8), Rational::new(1, 25)),
+            Stream::new(
+                1,
+                CodecParameters::audio(CodecId::PcmS16le, 8000, 1, SampleFormat::S16),
+                Rational::new(1, 8000),
+            ),
+        ];
+        let run = |algo: Option<&str>| {
+            let mut o = Options::new();
+            if let Some(a) = algo {
+                o.set("hash", a);
+            }
+            let buf = SharedBuf::default();
+            let mut m = create_streamhash(buf.output(), &o).unwrap();
+            m.write_header(&streams, &Metadata::new()).unwrap();
+            m.write_packet(&Packet::new(0, b"a".to_vec())).unwrap();
+            m.write_packet(&Packet::new(1, b"abc".to_vec())).unwrap();
+            m.write_packet(&Packet::new(0, b"bc".to_vec())).unwrap();
+            m.write_trailer().unwrap();
+            String::from_utf8(buf.take()).unwrap()
+        };
+        assert_eq!(
+            run(Some("md5")),
+            "0,v,MD5=900150983cd24fb0d6963f7d28e17f72\n1,a,MD5=900150983cd24fb0d6963f7d28e17f72\n"
+        );
+        assert!(run(None).starts_with("0,v,SHA256=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"));
+        assert!(run(Some("sha160")).starts_with("0,v,SHA160=a9993e364706816aba3e25717850c26c9cd0d89d\n"));
+        assert!(
+            run(Some("SHA224")).starts_with("0,v,SHA224=23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7\n")
+        );
+        assert!(run(Some("ripemd160")).starts_with("0,v,RIPEMD160=8eb208f7e05d987a9b044a8e98c6b087f15a0bfc\n"));
+        assert!(run(Some("crc32")).starts_with("0,v,CRC32=352441c2\n"));
+        assert!(run(Some("adler32")).starts_with("0,v,adler32=024d0127\n"));
+        // every name ffmpeg knows is accepted in any case; `sha1` is not one of them
+        for (name, _) in ALGOS {
+            assert!(Algo::parse(&name.to_ascii_lowercase()).is_ok(), "{name}");
+        }
+        assert!(Algo::parse("sha1").is_err());
+        let mut o = Options::new();
+        o.set("hash", "nope");
+        assert!(create_streamhash(SharedBuf::default().output(), &o).is_err());
     }
 
     #[test]

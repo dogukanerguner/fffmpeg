@@ -226,7 +226,7 @@ fn fragmented_roundtrips() {
 }
 
 #[test]
-fn non_seekable_output_falls_back_to_fragments() {
+fn non_seekable_output_needs_fragments() {
     use std::sync::{Arc, Mutex};
     struct Sink(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Sink {
@@ -239,10 +239,15 @@ fn non_seekable_output_falls_back_to_fragments() {
         }
     }
     let buf = Arc::new(Mutex::new(Vec::new()));
+    // A progressive file cannot be written to a pipe: refused, as ffmpeg does.
+    let refused = Mp4Muxer::new(Output::from_writer(Box::new(Sink(buf.clone())), "pipe:1"), &Options::new());
+    assert!(refused.err().is_some_and(|e| e.to_string().contains("does not support non seekable output")));
     let out = Output::from_writer(Box::new(Sink(buf.clone())), "pipe:1");
     let streams = [video_stream(0), aac_stream(1)];
     let packets = av_packets();
-    let mut m = Mp4Muxer::new(out, &Options::new()).unwrap();
+    let mut opts = Options::new();
+    opts.set("movflags", "frag_keyframe+empty_moov");
+    let mut m = Mp4Muxer::new(out, &opts).unwrap();
     m.write_header(&streams, &Metadata::new()).unwrap();
     for p in &packets {
         m.write_packet(p).unwrap();
