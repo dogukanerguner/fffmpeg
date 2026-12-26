@@ -1469,6 +1469,11 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     for i in 0..n_in {
         graph.input_eof(i)?;
     }
+    // filters that go on after their inputs (an endless `apad`): until the consumers stop
+    while graph.has_tails() && !graph.all_outputs_done() && !shared.stop.load(Ordering::Relaxed) {
+        graph.pull_sources(None)?;
+        dispatch(&mut graph, &mut out_tx);
+    }
     if has_sources {
         graph.finish_sources()?;
     }

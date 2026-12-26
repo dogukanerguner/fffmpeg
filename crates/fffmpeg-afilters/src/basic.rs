@@ -562,9 +562,9 @@ impl Filter for ASetTb {
 
 /// `apad`: appends silence at the end of the stream.
 ///
-/// Note: with neither `pad_len`/`pad_dur` nor `whole_len`/`whole_dur` ffmpeg pads
-/// forever (to be cut by `-shortest`). A push-driven filter cannot emit an endless
-/// stream at flush, so in that case nothing is appended.
+/// With neither `pad_len`/`pad_dur` nor `whole_len`/`whole_dur` the padding is endless
+/// (to be cut by `-shortest` or `-t`): the filter then reports a tail and the graph
+/// pulls silence from it for as long as something consumes it.
 struct APad {
     packet: usize,
     pad_len: Option<i64>,
@@ -596,6 +596,19 @@ impl Filter for APad {
             self.whole_len = Some((d * self.rate as f64).round() as i64);
         }
         Ok(vec![i])
+    }
+    /// Without a length the padding never ends (`-shortest` or `-t` stops it).
+    fn has_tail(&self) -> bool {
+        self.pad_len.is_none() && self.whole_len.is_none()
+    }
+    fn pull(&mut self, out: &mut FilterOutput) -> Result<()> {
+        if !self.has_tail() {
+            return Err(Error::Eof);
+        }
+        let n = self.packet.max(1);
+        out.push((0, audio_frame(vec![vec![0.0; n]; self.channels], self.rate, Some(self.next))));
+        self.next += n as i64;
+        Ok(())
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let a = into_f32(frame)?;
@@ -769,8 +782,8 @@ impl Dsp for ADelay {
 
 /// `aloop`: repeats the samples `[start, start+size)` `loop` more times.
 ///
-/// `loop=-1` (infinite) cannot run forever in a push-driven graph: the loop region then
-/// replaces the remainder of the stream (it repeats for as long as input keeps arriving).
+/// `loop=-1` (infinite): the loop region replaces the remainder of the stream, and
+/// after the input has ended the graph keeps pulling repetitions (see `has_tail`).
 struct ALoop {
     loops: i64,
     size: usize,
@@ -879,6 +892,22 @@ impl Filter for ALoop {
         if self.loops != 0 && self.size != 0 {
             self.play_loops(out);
         }
+        Ok(())
+    }
+    fn has_tail(&self) -> bool {
+        self.loops < 0 && self.size > 0 && self.buf.len() > 0
+    }
+    fn pull(&mut self, out: &mut FilterOutput) -> Result<()> {
+        let len = self.buf.len();
+        if !self.has_tail() || len == 0 {
+            return Err(Error::Eof);
+        }
+        let n = 4096;
+        let cur = self.cursor;
+        let data: Vec<Vec<f32>> =
+            (0..self.channels).map(|c| (0..n).map(|k| self.buf.chan(c)[(cur + k) % len]).collect()).collect();
+        self.cursor = (cur + n) % len;
+        self.emit(data, out);
         Ok(())
     }
 }

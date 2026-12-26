@@ -6,6 +6,7 @@
 pub mod chunked;
 pub mod cli;
 pub mod concat;
+pub mod gfilters;
 pub mod gopdec;
 pub mod graph;
 pub mod lavfi;
@@ -169,6 +170,7 @@ fn build_registry() -> Registry {
         no_file: true,
         ..FormatDesc::new("lavfi", "Libavfilter-style virtual input (filtergraph of sources)")
     });
+    gfilters::register(&mut reg);
     // Built-in pass-through filters so the engine works even without the filter crates.
     if reg.filter("null").is_none() {
         reg.add_filter(FilterDesc {
