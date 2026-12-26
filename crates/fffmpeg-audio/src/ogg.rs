@@ -520,13 +520,8 @@ pub fn open(input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     if d.streams.is_empty() {
         return Err(Error::invalid("Ogg: no supported stream found"));
     }
-    for st in &d.streams {
-        for (k, v) in st.metadata.iter() {
-            if d.metadata.get_ci(k).is_none() {
-                d.metadata.0.push((k.to_string(), v.to_string()));
-            }
-        }
-    }
+    // (The comments stay with their streams: as in ffmpeg, an Ogg file has no tags of
+    // its own, so `-map_metadata 0:s:0` is what carries them to another container.)
     // Packets queued while reading headers carry provisional stream numbers.
     d.opened = true;
     let queued = std::mem::take(&mut d.queue);
@@ -946,9 +941,11 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     }))
 }
 
+/// The comments of a stream, as ffmpeg collects them: the stream's own tags, then the
+/// container's that the stream does not have.
 fn comment_tags(stream: &Stream, metadata: &Metadata) -> Metadata {
-    let mut tags = metadata.clone();
-    for (k, v) in stream.metadata.iter() {
+    let mut tags = stream.metadata.clone();
+    for (k, v) in metadata.iter() {
         if tags.get_ci(k).is_none() {
             tags.0.push((k.to_string(), v.to_string()));
         }
@@ -1390,7 +1387,8 @@ mod tests {
             assert_eq!(a.data, b.data);
             assert_eq!(a.pts, b.pts, "pts");
         }
-        assert_eq!(d.streams()[0].duration, Some(pts));
+        // like ffmpeg, the stream's duration is the final granule position (pre-skip included)
+        assert_eq!(d.streams()[0].duration, Some(pts + 312));
     }
 
     #[test]

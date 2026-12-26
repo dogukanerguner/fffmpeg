@@ -257,32 +257,31 @@ impl Md5 {
 /// Vendor string written into comment headers created by FFFmpeg.
 pub const VENDOR: &str = "FFFmpeg";
 
+/// Like ffmpeg, four names are translated and every other key is kept as the file spells
+/// it (`TITLE`, `Genre`, ...); lookups are case-insensitive everywhere.
 fn vc_key_to_meta(key: &str) -> String {
-    let k = key.to_ascii_lowercase();
-    match k.as_str() {
+    match key.to_ascii_lowercase().as_str() {
         "albumartist" | "album artist" => "album_artist".into(),
         "tracknumber" => "track".into(),
         "discnumber" => "disc".into(),
         "description" => "comment".into(),
-        _ => k,
+        _ => key.to_string(),
     }
 }
 
 fn meta_key_to_vc(key: &str) -> String {
-    let k = key.to_ascii_lowercase();
-    match k.as_str() {
+    match key.to_ascii_lowercase().as_str() {
         "album_artist" => "ALBUMARTIST".into(),
         "track" => "TRACKNUMBER".into(),
         "disc" => "DISCNUMBER".into(),
         "comment" => "DESCRIPTION".into(),
-        _ => {
-            k.chars().map(|c| if (' '..='}').contains(&c) && c != '=' { c.to_ascii_uppercase() } else { '_' }).collect()
-        }
+        // a field name is printable ASCII without '='
+        _ => key.chars().map(|c| if (' '..='}').contains(&c) && c != '=' { c } else { '_' }).collect(),
     }
 }
 
 /// Parse a Vorbis comment block body (vendor string + comments). Returns the vendor
-/// string; tags are merged into `meta` (keys lower-cased, ffmpeg style names).
+/// string; tags are merged into `meta` (ffmpeg style names, the file's own spelling otherwise).
 /// Embedded pictures (`METADATA_BLOCK_PICTURE`) are skipped. Truncated blocks keep
 /// what could be parsed.
 pub fn parse_vorbis_comment(data: &[u8], meta: &mut Metadata) -> Result<String> {
@@ -314,7 +313,7 @@ pub fn parse_vorbis_comment(data: &[u8], meta: &mut Metadata) -> Result<String> 
         let value = String::from_utf8_lossy(&raw[eq + 1..]).into_owned();
         let key = vc_key_to_meta(&key);
         // Repeated keys (multiple artists, ...) are joined like ffmpeg does.
-        match meta.0.iter_mut().find(|(k, _)| *k == key) {
+        match meta.0.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
             Some(e) => {
                 e.1.push(';');
                 e.1.push_str(&value);

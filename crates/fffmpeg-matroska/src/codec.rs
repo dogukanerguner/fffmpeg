@@ -492,6 +492,20 @@ pub struct MuxCodec {
     pub bit_depth: u32,
 }
 
+impl MuxCodec {
+    /// Placeholder for an attachment stream (which is not a track).
+    pub fn attachment() -> MuxCodec {
+        MuxCodec {
+            codec_id: "",
+            private: Vec::new(),
+            conv: MuxConv::None,
+            needs_inband: false,
+            uncompressed_fourcc: None,
+            bit_depth: 0,
+        }
+    }
+}
+
 fn bitmapinfoheader(par: &CodecParameters, fcc: [u8; 4]) -> Vec<u8> {
     let mut o = Vec::with_capacity(40 + par.extradata.len());
     o.extend_from_slice(&(40 + par.extradata.len() as u32).to_le_bytes());

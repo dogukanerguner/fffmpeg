@@ -700,3 +700,59 @@ fn foreign_time_bases_and_options() {
     let mut m = MatroskaMuxer::new(Output::memory(), &Options::new(), true).unwrap();
     assert!(m.write_header(&bad, d.metadata()).is_err());
 }
+
+/// Attachments written by ffmpeg are streams for us, and what we write ffprobe lists
+/// exactly as it lists ffmpeg's own file.
+#[test]
+fn attachments() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = TempDir::new("attach");
+    let font = dir.path("f.ttf");
+    std::fs::write(&font, b"\x00\x01\x00\x00not really a font").unwrap();
+    let notes = dir.path("notes.txt");
+    std::fs::write(&notes, b"plain words").unwrap();
+    let Some(src) = generate(
+        &dir,
+        "att.mkv",
+        &[V],
+        &[
+            "-c:v",
+            "mpeg4",
+            "-attach",
+            &font,
+            "-attach",
+            &notes,
+            "-metadata:s:t:0",
+            "mimetype=application/x-truetype-font",
+            "-metadata:s:t:1",
+            "mimetype=text/plain",
+        ],
+    ) else {
+        return;
+    };
+    let d = open(&src);
+    let st = d.streams();
+    assert_eq!(st.len(), 3);
+    assert_eq!((st[1].params.codec_id, st[1].params.media_type), (CodecId::Ttf, MediaType::Attachment));
+    assert_eq!(st[1].params.extradata, std::fs::read(&font).unwrap());
+    assert_eq!(st[1].metadata.get("filename"), Some("f.ttf"));
+    assert_eq!(st[2].params.media_type, MediaType::Attachment);
+    assert_eq!(st[2].params.extradata, b"plain words");
+    assert_eq!(st[2].metadata.get("mimetype"), Some("text/plain"));
+
+    let dst = dir.path("copy.mkv");
+    remux(Input::open(&src).unwrap(), Output::create(&dst).unwrap(), false, &Options::new()).unwrap();
+    let entries = "stream=index,codec_name,codec_type,extradata_size:stream_tags=filename,mimetype";
+    let info = |f: &str| ffprobe(&["-show_entries", entries, "-of", "compact", f]);
+    assert_eq!(info(&src), info(&dst));
+    assert!(info(&dst).contains("codec_name=ttf|codec_type=attachment"), "{}", info(&dst));
+    assert_eq!(decode_errors(&dst), "");
+    // ffmpeg extracts the same bytes from our file
+    let out = dir.path("dumped.ttf");
+    let _ = ffmpeg(&["-dump_attachment:t:0", &out, "-i", &dst, "-t", "0", "-f", "null", "-"]);
+    if exists(&out) {
+        assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(&font).unwrap());
+    }
+}
