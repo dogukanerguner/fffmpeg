@@ -1,5 +1,5 @@
 //! Pass-through analysis filters that report through log lines and per-frame metadata:
-//! `freezedetect`, `idet`, `signalstats`, `blackframe`, `scdet`, `vfrdet`, `bbox`.
+//! `freezedetect`, `idet`, `signalstats`, `blackframe`, `scdet`.
 //!
 //! The lines (after the `[Parsed_x_n @ 0x…]` prefix) and the metadata keys, their order
 //! and number formatting are the reference's, so scripts that parse them keep working.
@@ -65,13 +65,6 @@ pub fn fmt_secs(val: f64) -> String {
 pub fn ts_str(pts: Option<i64>, tb: Rational) -> String {
     match pts {
         Some(p) => fmt_secs(ts_to_secs(p, tb)),
-        None => "NOPTS".into(),
-    }
-}
-
-fn pts_str(pts: Option<i64>) -> String {
-    match pts {
-        Some(p) => p.to_string(),
         None => "NOPTS".into(),
     }
 }
@@ -311,132 +304,6 @@ impl VideoFilter for ScDet {
         if hit || !self.sc_pass {
             out.push(frame);
         }
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// vfrdet
-// ---------------------------------------------------------------------------------------
-
-#[derive(Default)]
-pub struct VfrDet {
-    prev_pts: Option<i64>,
-    delta: Option<i64>,
-    min_delta: i64,
-    max_delta: i64,
-    avg_delta: i64,
-    vfr: u64,
-    cfr: u64,
-    configured: bool,
-}
-
-impl VfrDet {
-    fn report(&self) -> String {
-        let total = self.vfr + self.cfr;
-        let mut s = format!("VFR:{:.6} ({}/{})", self.vfr as f64 / total as f64, self.vfr, self.cfr);
-        if self.vfr > 0 {
-            s.push_str(&format!(
-                " min: {} max: {} avg: {}",
-                self.min_delta,
-                self.max_delta,
-                self.avg_delta / self.vfr as i64
-            ));
-        }
-        s
-    }
-}
-
-impl VideoFilter for VfrDet {
-    fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
-        if !self.configured {
-            // The reference reports once for the instance it creates while probing the
-            // graph and once for the real one; keep both lines.
-            flog::info("vfrdet", "VFR:nan (0/0)");
-        }
-        self.configured = true;
-        Ok(input.clone())
-    }
-    fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
-        if let (Some(p), Some(prev)) = (frame.pts, self.prev_pts) {
-            let delta = p - prev;
-            let cur = *self.delta.get_or_insert(delta);
-            if cur != delta {
-                self.vfr += 1;
-                self.delta = Some(delta);
-                self.min_delta = if self.vfr == 1 { delta.min(cur) } else { self.min_delta.min(delta) };
-                self.max_delta = if self.vfr == 1 { delta.max(cur) } else { self.max_delta.max(delta) };
-                self.avg_delta += delta;
-            } else {
-                self.cfr += 1;
-            }
-        }
-        self.prev_pts = frame.pts.or(self.prev_pts);
-        out.push(frame);
-        Ok(())
-    }
-}
-
-impl Drop for VfrDet {
-    fn drop(&mut self) {
-        if self.configured {
-            flog::info("vfrdet", &self.report());
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------
-// bbox
-// ---------------------------------------------------------------------------------------
-
-pub struct BBox {
-    min_val: u32,
-    n: u64,
-}
-
-impl BBox {
-    pub fn new(o: &Options) -> Result<BBox> {
-        check_known("bbox", o, &["min_val"])?;
-        Ok(BBox { min_val: opt_i64_range(o, &["min_val"], 16, 0, 65535)? as u32, n: 0 })
-    }
-}
-
-impl VideoFilter for BBox {
-    fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(yuv8_gray())
-    }
-    fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
-        let (w, h) = (frame.width, frame.height);
-        let p = &frame.planes[0];
-        let mv = self.min_val;
-        // Per row: first and last column above the threshold.
-        let rows: Vec<Option<(usize, usize)>> = (0..h)
-            .into_par_iter()
-            .map(|y| {
-                let r = &p.data[y * p.stride..y * p.stride + w];
-                let first = r.iter().position(|v| *v as u32 > mv)?;
-                let last = r.iter().rposition(|v| *v as u32 > mv)?;
-                Some((first, last))
-            })
-            .collect();
-        let mut line =
-            format!("n:{} pts:{} pts_time:{}", self.n, pts_str(frame.pts), ts_str(frame.pts, frame.time_base));
-        let y1 = rows.iter().position(|r| r.is_some());
-        let y2 = rows.iter().rposition(|r| r.is_some());
-        if let (Some(y1), Some(y2)) = (y1, y2) {
-            let x1 = rows.iter().flatten().map(|r| r.0).min().unwrap_or(0);
-            let x2 = rows.iter().flatten().map(|r| r.1).max().unwrap_or(0);
-            let (bw, bh) = (x2 - x1 + 1, y2 - y1 + 1);
-            for (k, v) in [("x1", x1), ("x2", x2), ("y1", y1), ("y2", y2), ("w", bw), ("h", bh)] {
-                meta_set(&mut frame.metadata, &format!("lavfi.bbox.{k}"), v.to_string());
-            }
-            line.push_str(&format!(
-                " x1:{x1} x2:{x2} y1:{y1} y2:{y2} w:{bw} h:{bh} crop={bw}:{bh}:{x1}:{y1} drawbox={x1}:{y1}:{bw}:{bh}"
-            ));
-        }
-        flog::info("bbox", &line);
-        self.n += 1;
-        out.push(frame);
         Ok(())
     }
 }
@@ -964,11 +831,6 @@ pub fn register(reg: &mut fffmpeg_core::Registry) {
         mk(BlackFrame::new(o))
     });
     add(reg, "scdet", "Detect video scene change", &["threshold", "sc_pass"], |o| mk(ScDet::new(o)));
-    add(reg, "vfrdet", "Variable frame rate detect filter.", &[], |o| {
-        check_known("vfrdet", o, &[])?;
-        Ok(wrap(VfrDet::default()))
-    });
-    add(reg, "bbox", "Compute bounding box for each frame.", &["min_val"], |o| mk(BBox::new(o)));
     add(
         reg,
         "idet",
@@ -1060,7 +922,7 @@ mod tests {
     }
 
     #[test]
-    fn blackframe_and_bbox() {
+    fn blackframe_amount() {
         let mut f = solid(PixelFormat::Yuv420p, 64, 48, &[16, 128, 128]);
         let out = run_ok("blackframe", "", vec![f.clone()]);
         assert_eq!(meta(&out[0], "lavfi.blackframe.pblack"), Some("100"));
@@ -1071,12 +933,8 @@ mod tests {
         }
         let out = run_ok("blackframe", "", vec![f.clone()]);
         assert!(out[0].metadata.is_none());
-        let out = run_ok("blackframe", "amount=80", vec![f.clone()]);
+        let out = run_ok("blackframe", "amount=80", vec![f]);
         assert_eq!(meta(&out[0], "lavfi.blackframe.pblack"), Some("89"));
-        let out = run_ok("bbox", "", vec![f]);
-        for (k, v) in [("x1", "8"), ("x2", "39"), ("y1", "10"), ("y2", "19"), ("w", "32"), ("h", "10")] {
-            assert_eq!(meta(&out[0], &format!("lavfi.bbox.{k}")), Some(v));
-        }
     }
 
     #[test]
@@ -1095,18 +953,6 @@ mod tests {
         assert_eq!(meta(&out[3], "lavfi.scd.time"), Some("0.12"));
         assert_eq!(meta(&out[4], "lavfi.scd.time"), None);
         assert_eq!(run_ok("scdet", "s=1", frames).len(), 1);
-    }
-
-    #[test]
-    fn vfrdet_counts() {
-        let mut v = VfrDet::default();
-        let mut out = Vec::new();
-        for p in [0, 1, 2, 4, 5, 6] {
-            let mut f = solid(PixelFormat::Yuv420p, 8, 8, &[0, 0, 0]);
-            f.pts = Some(p);
-            v.filter(f, &mut out).unwrap();
-        }
-        assert_eq!(v.report(), "VFR:0.400000 (2/3) min: 1 max: 2 avg: 1");
     }
 
     #[test]
