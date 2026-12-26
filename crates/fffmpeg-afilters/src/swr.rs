@@ -1916,6 +1916,12 @@ pub struct SwrResampler<T: SwrSample> {
     /// sample under the filter of the next output.
     buf: Vec<Vec<T>>,
     n_out: i64,
+    /// Step per output sample without compensation, and of the finer grid used with it.
+    ideal: (i64, i64),
+    /// Compensation at work: extra output samples (negative: fewer), over how many
+    /// output samples they are spread, and how many of those are still to come.
+    comp: Option<(i64, i64, i64)>,
+    comp_done: f64,
 }
 
 impl<T: SwrSample> SwrResampler<T> {
@@ -2005,6 +2011,9 @@ impl<T: SwrSample> SwrResampler<T> {
             flushed: false,
             buf: vec![Vec::new(); channels],
             n_out: 0,
+            ideal: (src_incr, dst_incr),
+            comp: None,
+            comp_done: 0.0,
         })
     }
 
@@ -2029,6 +2038,31 @@ impl<T: SwrSample> SwrResampler<T> {
     pub fn blends(&self) -> bool {
         self.blend_allowed && self.k.dst_incr_mod != 0
     }
+    /// Stretch (`extra > 0`) or squeeze the next `distance` output samples so that they
+    /// cover the input `distance - extra` of them would cover otherwise. Replaces a
+    /// compensation that is still at work.
+    pub fn compensate(&mut self, extra: i64, distance: i64) {
+        self.comp = (extra != 0 && distance > 0 && extra < distance).then_some((extra, distance, distance));
+        let (src, dst) = self.ideal;
+        let step = match self.comp {
+            Some((extra, distance, _)) => dst - (dst as i128 * extra as i128 / distance as i128) as i64,
+            None => dst,
+        };
+        self.set_step(src, step.max(1));
+    }
+
+    /// Output samples added (or, negative, saved) by [`SwrResampler::compensate`] so far.
+    pub fn compensated(&self) -> f64 {
+        self.comp_done
+    }
+
+    fn set_step(&mut self, src: i64, dst: i64) {
+        let k = &mut self.k;
+        k.dst_incr = dst;
+        k.dst_incr_mod = dst % src;
+        k.steps = [1, 2, 3, 4].map(|n| Step::of(n, dst, src, k.phases));
+    }
+
     /// Output samples produced so far.
     pub fn output_count(&self) -> i64 {
         self.n_out
@@ -2164,11 +2198,28 @@ impl<T: SwrSample> SwrResampler<T> {
     /// already (`base` moves on to the samples these outputs leave behind; the caller
     /// removes them). Returns their number.
     fn generate_part(&mut self, have: usize, base: &mut usize, out: &mut [Vec<T>]) -> usize {
+        let mut total = 0;
+        while let Some((extra, distance, left)) = self.comp {
+            let n = self.generate_run(have, base, out, left as usize);
+            total += n;
+            self.comp_done += n as f64 * extra as f64 / distance as f64;
+            if (n as i64) < left {
+                self.comp = Some((extra, distance, left - n as i64));
+                return total;
+            }
+            self.compensate(0, 0);
+        }
+        total + self.generate_run(have, base, out, usize::MAX)
+    }
+
+    /// [`Self::generate_part`] for at most `most` outputs, all with the same step.
+    fn generate_run(&mut self, have: usize, base: &mut usize, out: &mut [Vec<T>], most: usize) -> usize {
         let k = &self.k;
         let ch = self.buf.len();
         let end_index = (1 + have as i64 - *base as i64 - k.taps as i64) * k.phases;
         let delta = (end_index - self.index) as i128 * k.src_incr as i128 - self.frac as i128;
         let count = ((delta + k.dst_incr as i128 - 1) / k.dst_incr as i128).max(0) as usize;
+        let count = count.min(most);
         if count == 0 {
             return 0;
         }

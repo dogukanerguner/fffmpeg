@@ -2771,7 +2771,51 @@ fn choose_sample_fmt(src: SampleFormat, accepted: &[SampleFormat]) -> SampleForm
     pref.iter().copied().find(|f| accepted.contains(f)).unwrap_or(accepted[0])
 }
 
+/// Where the audio given to an encoder lies in time. Encoders count samples from the first
+/// timestamp on; a gap (or an overlap) in the input has to show in the packets again, or
+/// everything behind it would move against the picture.
+#[derive(Default)]
+struct AudioClock {
+    rate: i64,
+    /// Timestamp of the first sample, in samples.
+    base: Option<i64>,
+    /// Samples given to the encoder so far.
+    fed: i64,
+    /// From which sample on the timestamps are how far off a plain count.
+    shifts: std::collections::VecDeque<(i64, i64)>,
+}
+
+impl AudioClock {
+    fn feed(&mut self, a: &fffmpeg_core::frame::AudioFrame) {
+        let n = a.samples() as i64;
+        self.rate = a.sample_rate.max(1) as i64;
+        if let Some(at) = a.pts.map(|p| rescale(p, a.time_base, Rational::new(1, self.rate))) {
+            let base = *self.base.get_or_insert(at - self.fed);
+            let shift = at - base - self.fed;
+            if shift != self.shifts.back().map_or(0, |s| s.1) {
+                self.shifts.push_back((self.fed, shift));
+            }
+        }
+        self.fed += n;
+    }
+
+    fn place(&mut self, p: &mut Packet) {
+        let (Some(base), Some(pts), false) = (self.base, p.pts, self.shifts.is_empty()) else { return };
+        let unit = Rational::new(1, self.rate);
+        let at = rescale(pts, p.time_base, unit) - base;
+        while self.shifts.len() > 1 && self.shifts[1].0 <= at {
+            self.shifts.pop_front();
+        }
+        if let Some((_, shift)) = self.shifts.front().filter(|s| s.0 <= at) {
+            let d = rescale(*shift, unit, p.time_base);
+            p.pts = Some(pts + d);
+            p.dts = p.dts.map(|t| t + d);
+        }
+    }
+}
+
 struct EncState {
+    audio: AudioClock,
     enc: Option<Box<dyn Encoder>>,
     time_base: Rational,
     sample_fmt: SampleFormat,
@@ -2840,6 +2884,7 @@ fn drain_packets(
     enc: &mut dyn Encoder,
     job: &EncJob,
     tb: Rational,
+    clock: &mut AudioClock,
     tx: &mut BatchTx<MuxMsg>,
     stats: Option<(&mut VStats, &Shared)>,
 ) -> Result<bool> {
@@ -2851,6 +2896,7 @@ fn drain_packets(
                 if !p.time_base.is_valid() {
                     p.time_base = tb;
                 }
+                clock.place(&mut p);
                 if let Some((v, shared)) = stats.as_mut() {
                     vstats_line(job, &p, enc.params().frame_rate, v, shared);
                 }
@@ -2985,11 +3031,14 @@ fn send_to_encoder(
     tx: &mut BatchTx<MuxMsg>,
     shared: &Shared,
 ) -> Result<bool> {
+    if let Frame::Audio(a) = &frame {
+        st.audio.feed(a);
+    }
     let enc = st.enc.as_mut().unwrap();
     enc.send_frame_owned(frame).map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
     st.frames += 1;
     let stats = if job.vstats { Some((&mut st.vstats, shared)) } else { None };
-    drain_packets(enc.as_mut(), job, st.time_base, tx, stats)
+    drain_packets(enc.as_mut(), job, st.time_base, &mut st.audio, tx, stats)
 }
 
 /// Send a video frame on `count` consecutive ticks starting at `first`.
@@ -3164,6 +3213,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
     let mut info: Option<LinkInfo> = None;
     let mut src_fmt: Option<SampleFormat> = None;
     let mut st = EncState {
+        audio: AudioClock::default(),
         enc: None,
         time_base: Rational::MICROS,
         sample_fmt: SampleFormat::F32,
@@ -3413,6 +3463,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                         if !p.time_base.is_valid() {
                             p.time_base = st.time_base;
                         }
+                        st.audio.place(&mut p);
                         if job.vstats {
                             vstats_line(&job, &p, enc.params().frame_rate, &mut st.vstats, shared);
                         }
