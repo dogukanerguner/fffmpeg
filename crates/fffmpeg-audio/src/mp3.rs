@@ -487,7 +487,8 @@ impl Demuxer for Mp3Demuxer {
         self.frame_pos += 1;
         let duration = h.samples as i64;
         let mut discard = 0u32;
-        if self.end_trim > 0 {
+        // (ffmpeg does not know where a pipe ends and leaves the padding in)
+        if self.end_trim > 0 && !self.input.name().starts_with("pipe:") {
             let last = match (self.data_end, self.vbr.as_ref().and_then(|v| v.frames)) {
                 (Some(end), _) => self.input.tell() + 4 > end,
                 (None, Some(frames)) => self.frame_pos >= frames as u64,

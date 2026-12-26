@@ -2480,6 +2480,8 @@ struct EncJob {
     /// The container has a field for the range of the samples: ffmpeg's H.264 / HEVC
     /// encoders say "limited" there when nothing is known.
     signal_range: bool,
+    /// PCM for a format that lists its packets: keep the frames apart that travelled together.
+    per_frame: bool,
     disposition: fffmpeg_core::Disposition,
     threads: usize,
     primary_video: bool,
@@ -2886,7 +2888,22 @@ fn encode_frame(
                 // block per frame ffmpeg would have seen.
                 a.data = a.data.convert_swr_blocks(st.sample_fmt, &a.blocks, a.planar_float);
             }
-            a.blocks.clear();
+            let blocks = std::mem::take(&mut a.blocks);
+            if job.per_frame && blocks.iter().map(|b| *b as usize).sum::<usize>() == a.samples() {
+                // One packet for each frame ffmpeg would have seen: these outputs list them.
+                let per_sample = Rational::new(1, a.sample_rate.max(1) as i64);
+                let mut at = 0usize;
+                for len in blocks.into_iter().map(|b| b as usize).filter(|b| *b > 0) {
+                    let mut part = a.clone();
+                    part.data = a.data.slice(at, len);
+                    part.pts = a.pts.map(|t| t + rescale(at as i64, per_sample, a.time_base));
+                    if !send_to_encoder(job, Frame::Audio(part), st, tx, shared)? {
+                        return Ok(false);
+                    }
+                    at += len;
+                }
+                return Ok(true);
+            }
         }
     }
     send_to_encoder(job, frame, st, tx, shared)
@@ -4067,7 +4084,6 @@ fn run_plan(
                         | "ipod"
                         | "3gp"
                         | "3g2"
-                        | "f4v"
                         | "psp"
                         | "ismv"
                         | "dash"
@@ -4287,6 +4303,11 @@ fn run_plan(
                         params.sar =
                             Rational::new(dar.num * params.height as i64, dar.den * params.width as i64).reduced();
                     }
+                    if o.format.name == "f4v" || inputs[file].format.name == "concat" {
+                        // The first moves everything up to zero, the second (as in ffmpeg)
+                        // does not know: what primes the decoder is written like the rest.
+                        params.initial_padding = 0;
+                    }
                     let mut out_st = Stream::new(si, params, src.time_base);
                     out_st.metadata = md;
                     out_st.disposition = disp;
@@ -4412,6 +4433,7 @@ fn run_plan(
                             .get_for("tag", st.ident)
                             .and_then(|t| <&[u8; 4]>::try_from(t.as_bytes()).ok())
                             .map_or(0, fffmpeg_core::fourcc),
+                        per_frame: enc.id.is_pcm() && matches!(o.format.name, "framecrc" | "framemd5" | "framehash"),
                         signal_range: matches!(o.format.name, "matroska" | "webm"),
                         threads,
                         primary_video,

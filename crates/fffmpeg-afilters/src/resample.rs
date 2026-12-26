@@ -1208,10 +1208,10 @@ impl AResample {
         a.downmix = self.downmix;
         // the working format of swresample is planar
         a.planar_float = true;
-        match self.out_fmt.or(self.hint_fmt) {
-            Some(f) => a.data = a.data.convert_swr_blocks(f, &blocks, true),
-            None => a.blocks = blocks,
+        if let Some(f) = self.out_fmt.or(self.hint_fmt) {
+            a.data = a.data.convert_swr_blocks(f, &blocks, true);
         }
+        a.blocks = blocks;
         out.push((0, Frame::Audio(a)));
     }
 }
@@ -1285,7 +1285,6 @@ impl Filter for AResample {
             }
             if let Some(f) = self.out_fmt {
                 a.data = a.data.convert_swr_blocks(f, &a.blocks, a.planar_float);
-                a.blocks.clear();
             }
             out.push((0, Frame::Audio(a)));
             return Ok(());

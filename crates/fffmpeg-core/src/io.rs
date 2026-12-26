@@ -203,7 +203,7 @@ fn open_concat(url: &str, list: &str, options: &Options) -> Result<Input> {
 
 /// Is this URL the standard input / output pipe?
 pub fn is_pipe_url(url: &str) -> bool {
-    matches!(url, "-" | "pipe:" | "pipe:0" | "pipe:1" | "/dev/stdin" | "/dev/stdout")
+    matches!(url, "-" | "pipe:" | "fd:" | "pipe:0" | "pipe:1" | "/dev/stdin" | "/dev/stdout")
 }
 
 /// Is this URL a byte stream rather than a named local file: the standard pipes, or a URL
@@ -227,7 +227,7 @@ impl Input {
     /// the protocol handler. Local files ignore them.
     pub fn open_with(url: &str, options: &Options) -> Result<Input> {
         if is_pipe_url(url) {
-            return Ok(Input::from_reader(Box::new(io::stdin()), "pipe:0"));
+            return Ok(Input::from_reader(Box::new(io::stdin()), if url == "-" { "fd:" } else { "pipe:0" }));
         }
         if let Some(list) = strip_scheme(url, "concat") {
             return open_concat(url, list, options);
