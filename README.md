@@ -266,6 +266,9 @@ Two encoders are left out of the prebuilt binaries on every platform:
 * **x264** (`libx264`): libx264 is GPL and the prebuilt binaries are MIT / Apache-2.0. They encode
   H.264 with OpenH264, and with VideoToolbox on macOS. **If you need libx264 output (for example
   byte-identical streams to ffmpeg's), build from source** on a machine that has x264 installed.
+  In a build without it, `-c:v libx264` (and `libx265`) is still accepted so existing command lines run:
+  it encodes with the build's own encoder for that codec, prints a warning that says which one, and
+  `-encoders` lists the name as "accepted name, served by …". x264-specific options are not applied.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
 Android) have no prebuilt binary; build from source there.

@@ -425,7 +425,7 @@ fn libx264_is_the_default_h264_encoder() {
 
 #[test]
 fn bad_options_are_reported() {
-    if !lists_libx264(FFFMPEG) {
+    if !has_bridge() {
         eprintln!("this build has no libx264 encoder: skipping");
         return;
     }

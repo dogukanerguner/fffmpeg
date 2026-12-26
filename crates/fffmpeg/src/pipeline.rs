@@ -973,6 +973,15 @@ fn build_plan(
                         say(format!("{c} Error selecting an encoder"), false);
                         Error::not_found("encoder")
                     })?;
+                    // A different encoder answering to x264's / x265's name gives other output
+                    // and takes other options: never silently.
+                    if matches!(name, "libx264" | "libx264rgb" | "libx265") && enc.name != name {
+                        log_warn!(
+                            "Encoder '{name}' is not in this build: encoding {} with '{}' instead.",
+                            enc.id.name(),
+                            enc.name
+                        );
+                    }
                     Some(OutStreamPlan { source, media, ident, encoder: Some(enc), codec_id: enc.id, sub_from: None })
                 }
                 (MediaType::Video | MediaType::Audio, None) => {

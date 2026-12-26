@@ -129,7 +129,8 @@ fn list_implementations(encoders: bool) -> String {
                 rows.push((
                     media_letter(d.id.media_type()),
                     alias.to_string(),
-                    format!("{} (codec {})", d.long_name, d.id.name()),
+                    // not that library: say which implementation answers to the name
+                    format!("accepted name, served by {}: {} (codec {})", d.name, d.long_name, d.id.name()),
                 ));
             }
         }
