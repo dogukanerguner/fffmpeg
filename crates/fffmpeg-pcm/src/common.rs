@@ -114,19 +114,14 @@ impl Chunker {
     /// the *nearest* sample, as ffmpeg does: that is the sample a `-ss` of that time
     /// begins with, so the packets, and with them the frames, begin there too.
     pub fn seek(&mut self, ts_us: i64) -> Result<()> {
-        let frame = if self.block_samples == 1 {
-            rescale(ts_us.max(0), Rational::MICROS, self.time_base)
-        } else {
-            rescale_floor(ts_us.max(0), Rational::MICROS, self.time_base)
-        }
-        .max(0) as u64;
-        let mut target = self.start.saturating_add((frame / self.block_samples).saturating_mul(self.block as u64));
+        let floor = rescale_floor(ts_us.max(0), Rational::MICROS, self.time_base).max(0) as u64;
+        let nearest = rescale(ts_us.max(0), Rational::MICROS, self.time_base).max(0) as u64;
+        let at = |frame: u64| self.start.saturating_add((frame / self.block_samples).saturating_mul(self.block as u64));
         let end = self.end.or(self.input.size());
+        // (a time inside the last sample is not rounded up past the end)
+        let rounds = self.block_samples == 1 && end.map_or(true, |e| at(nearest) < e || at(floor) >= e);
+        let mut target = at(if rounds { nearest } else { floor });
         if let Some(e) = end {
-            // rounded up to the end: the last sample is the nearest there is
-            if self.block_samples == 1 && target >= e && e >= self.start + self.block as u64 {
-                target = self.start + (e - self.start) / self.block as u64 * self.block as u64 - self.block as u64;
-            }
             if target > e {
                 target = self.start + (e.saturating_sub(self.start)) / self.block as u64 * self.block as u64;
             }
