@@ -1208,6 +1208,12 @@ struct GifDemuxer {
     next: usize,
     streams: Vec<Stream>,
     metadata: Metadata,
+    /// Passes over the file still to come after the current one (`None`: without end).
+    /// Only `-ignore_loop 0` plays the animation as often as the file asks.
+    replays: Option<u64>,
+    /// Timestamp of the first frame of the current pass, and the length of a pass.
+    pass_start: i64,
+    pass_len: i64,
 }
 
 pub(crate) fn probe(p: &ProbeData) -> u32 {
@@ -1218,7 +1224,7 @@ pub(crate) fn probe(p: &ProbeData) -> u32 {
     }
 }
 
-pub(crate) fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
+pub(crate) fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     let data = input.read_to_end()?;
     let (screen, head_len) = parse_screen(&data)?;
     let blocks = parse_blocks(&data, head_len);
@@ -1258,12 +1264,29 @@ pub(crate) fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>
     st.start_time = Some(0);
     st.duration = Some(pts);
     st.nb_frames = Some(frames.len() as u64);
-    let mut metadata = Metadata::new();
-    if let Some(l) = blocks.loop_count {
-        metadata.set("loop", l.to_string());
-    }
+    // The loop count of the file is not a tag (ffmpeg shows none); it decides how
+    // often the frames are read when the loop is not ignored: 0 is for ever.
+    let replays = if opts.get_bool("ignore_loop", true) {
+        Some(0)
+    } else {
+        match blocks.loop_count {
+            Some(0) => None,
+            Some(n) => Some(u64::from(n).saturating_sub(1)),
+            None => Some(0),
+        }
+    };
     drop(blocks);
-    Ok(Box::new(GifDemuxer { data, head_len, frames, next: 0, streams: vec![st], metadata }))
+    Ok(Box::new(GifDemuxer {
+        data,
+        head_len,
+        frames,
+        next: 0,
+        streams: vec![st],
+        metadata: Metadata::new(),
+        replays,
+        pass_start: 0,
+        pass_len: pts,
+    }))
 }
 
 impl Demuxer for GifDemuxer {
@@ -1274,10 +1297,25 @@ impl Demuxer for GifDemuxer {
         &self.metadata
     }
     fn read_packet(&mut self) -> Result<Packet> {
+        if self.next >= self.frames.len() && self.pass_len > 0 {
+            match &mut self.replays {
+                Some(0) => {}
+                Some(n) => {
+                    *n -= 1;
+                    self.next = 0;
+                    self.pass_start += self.pass_len;
+                }
+                None => {
+                    self.next = 0;
+                    self.pass_start += self.pass_len;
+                }
+            }
+        }
         let Some(f) = self.frames.get(self.next) else {
             return Err(Error::Eof);
         };
         self.next += 1;
+        let pts = self.pass_start + f.pts;
         let body = &self.data[f.start..f.end];
         let mut out = Vec::with_capacity(self.head_len + body.len() + 16);
         out.extend_from_slice(&self.data[..self.head_len]);
@@ -1292,8 +1330,8 @@ impl Demuxer for GifDemuxer {
         Ok(Packet {
             stream_index: 0,
             data: out,
-            pts: Some(f.pts),
-            dts: Some(f.pts),
+            pts: Some(pts),
+            dts: Some(pts),
             duration: f.delay,
             time_base: Rational::new(1, 100),
             key: f.key,
@@ -1313,6 +1351,7 @@ impl Demuxer for GifDemuxer {
             }
         }
         self.next = best;
+        self.pass_start = 0;
         Ok(())
     }
 }
@@ -1944,10 +1983,21 @@ mod tests {
         }
         m.write_trailer().unwrap();
         let file = m.out.into_memory().unwrap();
-        let mut d = open(Input::from_memory(file, "t.gif"), &Options::new()).unwrap();
-        assert_eq!(d.metadata().get("loop"), Some("3"));
+        let mut d = open(Input::from_memory(file.clone(), "t.gif"), &Options::new()).unwrap();
+        assert_eq!(d.metadata().get("loop"), None);
         d.read_packet().unwrap();
         assert_eq!(d.read_packet().unwrap().duration, 50);
+        assert!(d.read_packet().is_err());
+        // -ignore_loop 0 reads the frames as often as the file says, on one timeline
+        let mut o = Options::new();
+        o.set("ignore_loop", "0");
+        let mut d = open(Input::from_memory(file, "t.gif"), &o).unwrap();
+        let mut pts = Vec::new();
+        while let Ok(p) = d.read_packet() {
+            pts.push(p.pts.unwrap());
+        }
+        assert_eq!(pts.len(), 6);
+        assert!(pts.windows(2).all(|w| w[0] < w[1]));
         assert!(make_encoder(&{
             let mut c = EncoderConfig::new(
                 CodecParameters::video(CodecId::Gif, 4, 4, PixelFormat::Rgb24),

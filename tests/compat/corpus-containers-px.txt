@@ -69,3 +69,12 @@ ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v png -frames:v 1 -f rawvideo out.pn
 @px-strftime-name [pixfmt] stdout
 ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 -strftime 1 "s_%Y-%m-%d.png"
 ls | sed 's/[0-9]/N/g'
+
+# ---- GIF: the loop count is no tag; -ignore_loop 0 reads the file as often as it says
+@px-gif-no-loop-tag [pixfmt] stdout
+ffprobe -v error -show_entries format_tags -of default=nw=1 $IN/anim.gif
+
+@px-gif-ignore-loop-count [pixfmt] stdout
+ffmpeg -y -loglevel error -i $IN/anim.gif -loop 2 two.gif
+ffmpeg -nostdin -loglevel error -ignore_loop 0 -i two.gif -f rawvideo -pix_fmt gray - | wc -c
+ffmpeg -nostdin -loglevel error -ignore_loop 0 -i $IN/anim.gif -frames:v 37 -f rawvideo -pix_fmt gray - | wc -c
