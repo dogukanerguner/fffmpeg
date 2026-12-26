@@ -279,7 +279,7 @@ impl MatroskaMuxer {
                 let v = ebml::begin_master(b, id::VIDEO);
                 ebml::put_uint(b, id::PIXEL_WIDTH, par.width as u64);
                 ebml::put_uint(b, id::PIXEL_HEIGHT, par.height as u64);
-                if known_progressive(par) {
+                if known_progressive(par, st.metadata.get_ci("encoder")) {
                     ebml::put_uint(b, id::FLAG_INTERLACED, 2);
                 }
                 let sar = par.sar;
@@ -1204,7 +1204,7 @@ mod tests {
 /// Whether the stream is certainly progressive, which ffmpeg records as `FlagInterlaced = 2`
 /// (ffprobe: `field_order=progressive`). Codecs that may carry fields say nothing unless
 /// their headers rule it out.
-fn known_progressive(par: &fffmpeg_core::CodecParameters) -> bool {
+fn known_progressive(par: &fffmpeg_core::CodecParameters, encoder: Option<&str>) -> bool {
     match par.codec_id {
         CodecId::H264 => {
             let sps = if fffmpeg_core::h26x::is_mp4_extradata(&par.extradata) {
@@ -1214,6 +1214,8 @@ fn known_progressive(par: &fffmpeg_core::CodecParameters) -> bool {
             };
             sps.and_then(|s| fffmpeg_core::h26x::parse_h264_sps(&s).ok()).map_or(false, |i| i.frame_mbs_only)
         }
+        // encoded, not copied out of a container that says nothing
+        CodecId::Mjpeg => encoder.is_some(),
         CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1 | CodecId::Hevc | CodecId::RawVideo | CodecId::Theora => true,
         _ => false,
     }

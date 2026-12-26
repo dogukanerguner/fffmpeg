@@ -1877,7 +1877,8 @@ impl Mp4Muxer {
                 }
                 // ffmpeg's encoders declare progressive frames for everything but H.264 and MPEG-4.
                 // (An MJPEG stream copied from AVI has none; one ffmpeg encodes does.)
-                if !matches!(p.codec_id, H264 | Mpeg4 | Mjpeg) {
+                let encoded = t.stream.metadata.get_ci("encoder").is_some();
+                if !matches!(p.codec_id, H264 | Mpeg4 | Mjpeg) || (p.codec_id == Mjpeg && encoded) {
                     w.bx(b"fiel", |w| w.u16(0x0100));
                 }
                 let c = &p.color;

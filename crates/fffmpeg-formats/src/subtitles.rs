@@ -214,8 +214,15 @@ enum Piece {
     Bold(bool),
     Underline(bool),
     Strike(bool),
+    /// Back to the plain style (`{\r}`).
+    Reset,
     /// RGB colour, `None` = back to the default.
     Color(Option<u32>),
+    /// Font size and name, `None` = back to the default.
+    Size(Option<u32>),
+    Face(Option<String>),
+    /// An ASS override block that only ASS can carry (`{\pos(1,2)}`).
+    Raw(String),
     /// Numpad alignment 1..=9 (`{\an8}`).
     Align(u8),
 }
@@ -240,28 +247,66 @@ fn push_lines(out: &mut Vec<Piece>, s: &str) {
     }
 }
 
+/// `#rrggbb`, with or without the `#` and with an alpha that is not used, or a name.
 fn parse_html_color(v: &str) -> Option<u32> {
-    let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-    if let Some(hex) = v.strip_prefix('#') {
-        if hex.len() == 6 {
-            return u32::from_str_radix(hex, 16).ok();
-        }
-        return None;
+    let hex = v.strip_prefix('#').unwrap_or(v);
+    if let Some((_, rgb)) = fffmpeg_core::colors::NAMED_COLORS.iter().find(|(n, _)| n.eq_ignore_ascii_case(v)) {
+        return Some(*rgb);
     }
-    Some(match v.to_ascii_lowercase().as_str() {
-        "white" => 0xffffff,
-        "black" => 0x000000,
-        "red" => 0xff0000,
-        "green" => 0x008000,
-        "lime" => 0x00ff00,
-        "blue" => 0x0000ff,
-        "yellow" => 0xffff00,
-        "cyan" | "aqua" => 0x00ffff,
-        "magenta" | "fuchsia" => 0xff00ff,
-        "gray" | "grey" => 0x808080,
-        "orange" => 0xffa500,
-        _ => return None,
-    })
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok(),
+        8 => u32::from_str_radix(hex, 16).ok().map(|c| c >> 8),
+        _ => None,
+    }
+}
+
+/// The value of an attribute in the text behind a tag's name.
+fn html_attribute<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let lower = attrs.to_ascii_lowercase();
+    let v = attrs[lower.find(name)? + name.len()..].trim_start().strip_prefix('=')?.trim_start();
+    match v.chars().next() {
+        Some(q @ ('"' | '\'')) => v[1..].split(q).next(),
+        _ => v.split(char::is_whitespace).next(),
+    }
+    .filter(|v| !v.is_empty())
+}
+
+/// What a `<font>` tag sets.
+#[derive(Default, Clone)]
+struct Font {
+    color: Option<u32>,
+    size: Option<u32>,
+    face: Option<String>,
+}
+
+/// Open or close a `<font>`: a closed one gives way to what the outer ones say.
+fn font_tag(open: &mut Vec<Font>, attrs: Option<&str>, out: &mut Vec<Piece>) {
+    match attrs {
+        Some(attrs) => {
+            let f = Font {
+                color: html_attribute(attrs, "color").and_then(parse_html_color),
+                size: html_attribute(attrs, "size").and_then(|v| v.parse().ok()),
+                face: html_attribute(attrs, "face").map(str::to_string),
+            };
+            out.extend(f.color.map(|c| Piece::Color(Some(c))));
+            out.extend(f.size.map(|n| Piece::Size(Some(n))));
+            out.extend(f.face.clone().map(|n| Piece::Face(Some(n))));
+            open.push(f);
+        }
+        None => {
+            let Some(f) = open.pop() else { return };
+            let outer = open.iter().rev();
+            if f.size.is_some() {
+                out.push(Piece::Size(outer.clone().find_map(|o| o.size)));
+            }
+            if f.color.is_some() {
+                out.push(Piece::Color(outer.clone().find_map(|o| o.color)));
+            }
+            if f.face.is_some() {
+                out.push(Piece::Face(outer.clone().find_map(|o| o.face.clone())));
+            }
+        }
+    }
 }
 
 /// Parse the override tags of one ASS `{...}` block.
@@ -299,8 +344,12 @@ fn parse_ass_overrides(block: &str, out: &mut Vec<Piece>) {
                 let (b, g, r) = ((bgr >> 16) & 0xff, (bgr >> 8) & 0xff, bgr & 0xff);
                 out.push(Piece::Color(Some((r << 16) | (g << 8) | b)));
             }
+        } else if let Some(v) = tag.strip_prefix("fs").filter(|v| v.bytes().all(|c| c.is_ascii_digit())) {
+            out.push(Piece::Size(v.parse().ok()));
+        } else if let Some(v) = tag.strip_prefix("fn") {
+            out.push(Piece::Face((!v.is_empty()).then(|| v.to_string())));
         } else if tag == "r" {
-            out.extend([Piece::Italic(false), Piece::Bold(false), Piece::Underline(false), Piece::Color(None)]);
+            out.push(Piece::Reset);
         }
     }
 }
@@ -345,6 +394,7 @@ fn parse_ass_text(text: &str, out: &mut Vec<Piece>) {
 fn parse_markup(text: &str, webvtt: bool, out: &mut Vec<Piece>) {
     let mut rest = text;
     let mut buf = String::new();
+    let mut fonts: Vec<Font> = Vec::new();
     macro_rules! flush {
         () => {
             push_lines(out, &std::mem::take(&mut buf))
@@ -352,8 +402,8 @@ fn parse_markup(text: &str, webvtt: bool, out: &mut Vec<Piece>) {
     }
     while let Some(c) = rest.chars().next() {
         if c == '<' {
-            if let Some(end) = rest.find('>') {
-                let inner = &rest[1..end];
+            if let Some(end) = rest[1..].find(['<', '>']).map(|e| e + 1).filter(|e| rest[*e..].starts_with('>')) {
+                let inner = rest[1..end].trim_start();
                 let (closing, body) = match inner.strip_prefix('/') {
                     Some(b) => (true, b),
                     None => (false, inner),
@@ -362,31 +412,25 @@ fn parse_markup(text: &str, webvtt: bool, out: &mut Vec<Piece>) {
                 let name = body[..name_len].to_ascii_lowercase();
                 let attrs = &body[name_len..];
                 let piece = match name.as_str() {
+                    _ if attrs.starts_with('/') && name != "br" => Some(Vec::new()),
                     "i" | "em" => Some(vec![Piece::Italic(!closing)]),
                     "b" | "strong" => Some(vec![Piece::Bold(!closing)]),
                     "u" => Some(vec![Piece::Underline(!closing)]),
                     "s" | "strike" | "del" if !webvtt => Some(vec![Piece::Strike(!closing)]),
                     "font" if !webvtt => {
-                        if closing {
-                            Some(vec![Piece::Color(None)])
-                        } else {
-                            let lower = attrs.to_ascii_lowercase();
-                            let color = lower.find("color").and_then(|i| {
-                                let v = attrs[i + 5..].trim_start().strip_prefix('=')?.trim_start();
-                                let end = if v.starts_with('"') || v.starts_with('\'') {
-                                    v[1..].find(['"', '\'']).map(|e| e + 2).unwrap_or(v.len())
-                                } else {
-                                    v.find(char::is_whitespace).unwrap_or(v.len())
-                                };
-                                parse_html_color(&v[..end])
-                            });
-                            Some(color.map(|c| vec![Piece::Color(Some(c))]).unwrap_or_default())
-                        }
+                        let mut p = Vec::new();
+                        font_tag(&mut fonts, (!closing).then_some(attrs), &mut p);
+                        Some(p)
                     }
+                    "br" if !webvtt => Some(vec![Piece::Newline]),
                     "c" | "v" | "lang" | "ruby" | "rt" if webvtt => Some(Vec::new()),
                     _ => {
                         // WebVTT karaoke timestamp: <00:00:01.000>
-                        if webvtt && !closing && parse_timestamp(inner).is_some_and(|(_, n)| n == inner.len()) {
+                        let stamp = || parse_timestamp(inner).is_some_and(|(_, n)| n == inner.len());
+                        // ... and tags nobody knows, which are left out. A mail address in
+                        // angle brackets is not a tag.
+                        let end = attrs.is_empty() || attrs.starts_with(char::is_whitespace);
+                        if (!name.is_empty() && end) || (webvtt && !closing && stamp()) {
                             Some(Vec::new())
                         } else {
                             None
@@ -401,13 +445,24 @@ fn parse_markup(text: &str, webvtt: bool, out: &mut Vec<Piece>) {
                 }
             }
         } else if c == '{' && rest[1..].starts_with('\\') {
-            // ASS override block embedded in SubRip text
+            // An ASS override block: of these an alignment is kept, and what takes
+            // arguments; ffmpeg drops the others (styles have tags of their own).
             if let Some(end) = rest.find('}') {
                 flush!();
-                parse_ass_overrides(&rest[1..end], out);
+                let block = &rest[2..end];
+                match block.strip_prefix("an").map(str::parse) {
+                    Some(Ok(n @ 1..=9)) => out.push(Piece::Align(n)),
+                    _ if block.contains('(') => out.push(Piece::Raw(rest[..=end].to_string())),
+                    _ => {}
+                }
                 rest = &rest[end + 1..];
                 continue;
             }
+        } else if !webvtt && rest.starts_with("\\N") {
+            flush!();
+            out.push(Piece::Newline);
+            rest = &rest[2..];
+            continue;
         } else if c == '&' && webvtt {
             let entities = [
                 ("&amp;", "&"),
@@ -429,6 +484,114 @@ fn parse_markup(text: &str, webvtt: bool, out: &mut Vec<Piece>) {
     flush!();
 }
 
+/// Text with style runs (`start`, `end` in characters, `face` as in `styl`).
+struct Run {
+    start: usize,
+    end: usize,
+    /// 1 bold, 2 italic, 4 underlined.
+    face: u8,
+}
+
+/// The style runs of a timed text sample (3GPP TS 26.245, 5.17.1.1): `boxes` is what
+/// follows the text.
+fn parse_styl(mut boxes: &[u8]) -> Vec<Run> {
+    let mut runs = Vec::new();
+    while boxes.len() >= 8 {
+        let size = u32::from_be_bytes([boxes[0], boxes[1], boxes[2], boxes[3]]) as usize;
+        let Some(body) = boxes.get(8..size) else { break };
+        if &boxes[4..8] == b"styl" && body.len() >= 2 {
+            for e in body[2..].chunks_exact(12).take(u16::from_be_bytes([body[0], body[1]]) as usize) {
+                let at = |i: usize| u16::from_be_bytes([e[i], e[i + 1]]) as usize;
+                if at(0) < at(2) {
+                    runs.push(Run { start: at(0), end: at(2), face: e[6] });
+                }
+            }
+        }
+        boxes = &boxes[size..];
+    }
+    runs
+}
+
+fn push_styled(out: &mut Vec<Piece>, text: &str, runs: &[Run]) {
+    let mut at = 0;
+    let mut rest = text;
+    // cut off the next characters up to position `to`
+    let mut take = |to: usize, at: &mut usize| {
+        let n = to.saturating_sub(*at);
+        let cut = rest.char_indices().nth(n).map_or(rest.len(), |(i, _)| i);
+        let (head, tail) = rest.split_at(cut);
+        rest = tail;
+        *at = (*at).max(to);
+        head
+    };
+    for r in runs.iter().filter(|r| r.face & 7 != 0) {
+        if r.start < at {
+            continue;
+        }
+        push_lines(out, take(r.start, &mut at));
+        for (bit, piece) in [(1, Piece::Bold(true)), (2, Piece::Italic(true)), (4, Piece::Underline(true))] {
+            if r.face & bit != 0 {
+                out.push(piece);
+            }
+        }
+        push_lines(out, take(r.end, &mut at));
+        out.push(Piece::Reset);
+    }
+    push_lines(out, take(usize::MAX, &mut at));
+}
+
+/// The `styl` box for the bold, italic and underlined parts of a cue, if it has any.
+fn render_styl(pieces: &[Piece]) -> Vec<u8> {
+    let mut runs: Vec<Run> = Vec::new();
+    let (mut face, mut at) = (0u8, 0usize);
+    let set = |face: &mut u8, bit: u8, on: bool| *face = if on { *face | bit } else { *face & !bit };
+    for p in pieces {
+        let n = match p {
+            Piece::Bold(on) => {
+                set(&mut face, 1, *on);
+                0
+            }
+            Piece::Italic(on) => {
+                set(&mut face, 2, *on);
+                0
+            }
+            Piece::Underline(on) => {
+                set(&mut face, 4, *on);
+                0
+            }
+            Piece::Reset => {
+                face = 0;
+                0
+            }
+            Piece::Newline => 1,
+            Piece::Text(t) => t.chars().count(),
+            _ => 0,
+        };
+        if n > 0 && face != 0 {
+            match runs.last_mut().filter(|r| r.end == at && r.face == face) {
+                Some(r) => r.end += n,
+                None => runs.push(Run { start: at, end: at + n, face }),
+            }
+        }
+        at += n;
+    }
+    runs.retain(|r| r.end <= u16::MAX as usize);
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let mut b = Vec::with_capacity(10 + runs.len() * 12);
+    b.extend_from_slice(&(10 + runs.len() as u32 * 12).to_be_bytes());
+    b.extend_from_slice(b"styl");
+    b.extend_from_slice(&(runs.len() as u16).to_be_bytes());
+    for r in &runs {
+        b.extend_from_slice(&(r.start as u16).to_be_bytes());
+        b.extend_from_slice(&(r.end as u16).to_be_bytes());
+        // font 1 in 16 points and white, the defaults of the sample description
+        b.extend_from_slice(&[0, 1, r.face, 16, 255, 255, 255, 255]);
+    }
+    b
+}
+
 fn parse_payload(from: CodecId, payload: &[u8]) -> Result<Vec<Piece>> {
     let mut out = Vec::new();
     match from {
@@ -439,7 +602,8 @@ fn parse_payload(from: CodecId, payload: &[u8]) -> Result<Vec<Piece>> {
             if payload.len() >= 2 {
                 let len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
                 let text = &payload[2..(2 + len).min(payload.len())];
-                push_lines(&mut out, &String::from_utf8_lossy(text));
+                let styles = parse_styl(payload.get(2 + len..).unwrap_or(&[]));
+                push_styled(&mut out, &String::from_utf8_lossy(text), &styles);
             }
         }
         CodecId::Ass => {
@@ -459,7 +623,22 @@ fn parse_payload(from: CodecId, payload: &[u8]) -> Result<Vec<Piece>> {
 
 fn render_tagged(pieces: &[Piece], webvtt: bool) -> String {
     let mut s = String::new();
-    let mut font_open = false;
+    // The tags that are open. Closing one closes those opened after it, a tag that is not
+    // open is not closed, and what is left open is closed at the end, as ffmpeg does it.
+    let mut open: Vec<&str> = Vec::new();
+    fn close(s: &mut String, open: &mut Vec<&str>, from: usize) {
+        for t in open.drain(from..).rev() {
+            s.push_str(&format!("</{t}>"));
+        }
+    }
+    fn tag<'a>(s: &mut String, open: &mut Vec<&'a str>, name: &'a str, on: bool) {
+        if on {
+            s.push_str(&format!("<{name}>"));
+            open.push(name);
+        } else if let Some(i) = open.iter().rposition(|t| *t == name) {
+            close(s, open, i);
+        }
+    }
     for p in pieces {
         match p {
             Piece::Text(t) => {
@@ -477,27 +656,30 @@ fn render_tagged(pieces: &[Piece], webvtt: bool) -> String {
                 }
             }
             Piece::Newline => s.push('\n'),
-            Piece::Italic(on) => s.push_str(if *on { "<i>" } else { "</i>" }),
-            Piece::Bold(on) => s.push_str(if *on { "<b>" } else { "</b>" }),
-            Piece::Underline(on) => s.push_str(if *on { "<u>" } else { "</u>" }),
-            Piece::Strike(on) if !webvtt => s.push_str(if *on { "<s>" } else { "</s>" }),
-            Piece::Color(c) if !webvtt => {
-                if font_open {
-                    s.push_str("</font>");
-                    font_open = false;
-                }
-                if let Some(c) = c {
-                    s.push_str(&format!("<font color=\"#{c:06x}\">"));
-                    font_open = true;
-                }
+            Piece::Italic(on) => tag(&mut s, &mut open, "i", *on),
+            Piece::Bold(on) => tag(&mut s, &mut open, "b", *on),
+            Piece::Underline(on) => tag(&mut s, &mut open, "u", *on),
+            Piece::Strike(on) if !webvtt => tag(&mut s, &mut open, "s", *on),
+            Piece::Color(Some(c)) if !webvtt => {
+                s.push_str(&format!("<font color=\"#{c:06x}\">"));
+                open.push("font");
             }
+            Piece::Color(None) if !webvtt => tag(&mut s, &mut open, "font", false),
+            Piece::Size(Some(n)) if !webvtt => {
+                s.push_str(&format!("<font size=\"{n}\">"));
+                open.push("font");
+            }
+            Piece::Face(Some(n)) if !webvtt => {
+                s.push_str(&format!("<font face=\"{n}\">"));
+                open.push("font");
+            }
+            Piece::Size(None) | Piece::Face(None) if !webvtt => tag(&mut s, &mut open, "font", false),
             Piece::Align(n) if !webvtt => s.push_str(&format!("{{\\an{n}}}")),
+            Piece::Reset => close(&mut s, &mut open, 0),
             _ => {}
         }
     }
-    if font_open {
-        s.push_str("</font>");
-    }
+    close(&mut s, &mut open, 0);
     s
 }
 
@@ -523,11 +705,16 @@ fn render_ass(pieces: &[Piece]) -> String {
             Piece::Bold(on) => s.push_str(if *on { "{\\b1}" } else { "{\\b0}" }),
             Piece::Underline(on) => s.push_str(if *on { "{\\u1}" } else { "{\\u0}" }),
             Piece::Strike(on) => s.push_str(if *on { "{\\s1}" } else { "{\\s0}" }),
+            Piece::Reset => s.push_str("{\\r}"),
             Piece::Color(None) => s.push_str("{\\c}"),
             Piece::Color(Some(rgb)) => {
                 let bgr = ((rgb & 0xff) << 16) | (rgb & 0xff00) | (rgb >> 16);
                 s.push_str(&format!("{{\\c&H{bgr:X}&}}"));
             }
+            Piece::Size(None) => s.push_str("{\\fs}"),
+            Piece::Size(Some(n)) => s.push_str(&format!("{{\\fs{n}}}")),
+            Piece::Face(n) => s.push_str(&format!("{{\\fn{}}}", n.as_deref().unwrap_or(""))),
+            Piece::Raw(block) => s.push_str(block),
             Piece::Align(n) => s.push_str(&format!("{{\\an{n}}}")),
         }
     }
@@ -546,6 +733,18 @@ pub fn convert_packet(from: CodecId, to: CodecId, payload: &[u8], read_order: u6
     if from == to {
         return Ok(payload.to_vec());
     }
+    reencode_packet(from, to, payload, read_order)
+}
+
+/// [`convert_packet`] for a stream that is decoded and encoded: SubRip and WebVTT are written
+/// anew even when the codec stays (tags closed, unknown ones left out).
+pub fn reencode_packet(from: CodecId, to: CodecId, payload: &[u8], read_order: u64) -> Result<Vec<u8>> {
+    if !is_text_subtitle(to) {
+        return Err(Error::unsupported(format!("cannot convert subtitles to '{to}'")));
+    }
+    if from == to && !matches!(to, CodecId::Subrip | CodecId::WebVtt) {
+        return Ok(payload.to_vec());
+    }
     let pieces = parse_payload(from, payload)?;
     Ok(match to {
         CodecId::Subrip => render_tagged(&pieces, false).into_bytes(),
@@ -561,6 +760,7 @@ pub fn convert_packet(from: CodecId, to: CodecId, payload: &[u8], read_order: u6
             let mut out = Vec::with_capacity(len + 2);
             out.extend_from_slice(&(len as u16).to_be_bytes());
             out.extend_from_slice(text.as_bytes());
+            out.extend_from_slice(&render_styl(&pieces));
             out
         }
         _ => format!("{read_order},0,Default,,0,0,0,,{}", render_ass(&pieces)).into_bytes(),

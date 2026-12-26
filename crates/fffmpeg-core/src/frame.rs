@@ -53,6 +53,8 @@ pub struct VideoFrame {
     pub key: bool,
     pub pict_type: PictureType,
     pub color: ColorInfo,
+    /// Where the chroma samples sit: 0 unknown, 1 left, 2 center (ffmpeg's numbers).
+    pub chroma_loc: u8,
     /// Sample (pixel) aspect ratio; 0/1 or 1/1 = square.
     pub sar: Rational,
     /// Per-frame metadata set by analysis filters (`lavfi.scene_score`, ...). `None`
@@ -81,6 +83,7 @@ impl VideoFrame {
             key: true,
             pict_type: PictureType::Unknown,
             color: ColorInfo::UNSPECIFIED,
+            chroma_loc: 0,
             sar: Rational::new(1, 1),
             metadata: None,
         }
@@ -184,6 +187,7 @@ impl VideoFrame {
         self.key = src.key;
         self.pict_type = src.pict_type;
         self.sar = src.sar;
+        self.chroma_loc = if self.format == src.format { src.chroma_loc } else { 0 };
         if src.metadata.is_some() || self.metadata.is_some() {
             self.metadata = src.metadata.clone();
         }

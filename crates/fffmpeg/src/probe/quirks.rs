@@ -535,6 +535,16 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) 
             continue;
         };
         let quicktime = movie.as_ref().is_some_and(|m| m.quicktime);
+        if let (None, MediaType::Video, Some(f)) = (s.field_order, s.media, t.fields) {
+            s.field_order = match f {
+                (1, _) => Some("progressive"),
+                (2, 1) => Some("tt"),
+                (2, 6) => Some("bb"),
+                (2, 9) => Some("tb"),
+                (2, 14) => Some("bt"),
+                _ => None,
+            };
+        }
         // ffmpeg's order: language, handler_name, vendor_id, encoder, then the rest
         let mut tags = Vec::new();
         remove_tag(&mut s.tags, "creation_time");

@@ -909,6 +909,7 @@ impl<'a> Dec<'a> {
             key: true,
             pict_type: PictureType::I,
             color,
+            chroma_loc: 2,
             sar: self.sar,
             metadata: None,
         })

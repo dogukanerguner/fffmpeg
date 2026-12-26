@@ -182,13 +182,14 @@ pub fn frame_info(f: &VideoFrame) -> FrameInfo {
 pub fn showinfo_lines(f: &VideoFrame, n: u64, checksum: bool) -> (String, String) {
     let pts = f.pts.map(|p| p.to_string()).unwrap_or_else(|| "NOPTS".into());
     let mut line = format!(
-        "n:{:4} pts:{:>7} pts_time:{:<7} duration:{:7} duration_time:{:<7} fmt:{} cl:unspecified sar:{}/{} s:{}x{} i:P iskey:{} type:{} ",
+        "n:{:4} pts:{:>7} pts_time:{:<7} duration:{:7} duration_time:{:<7} fmt:{} cl:{} sar:{}/{} s:{}x{} i:P iskey:{} type:{} ",
         n,
         pts,
         ts_time(f.pts, f.time_base),
         f.duration,
         ts_time(Some(f.duration), f.time_base),
         f.format.name(),
+        ["unspecified", "left", "center"].get(f.chroma_loc as usize).unwrap_or(&"unspecified"),
         f.sar.num,
         f.sar.den,
         f.width,

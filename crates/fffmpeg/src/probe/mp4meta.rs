@@ -25,6 +25,8 @@ pub struct Track {
     /// Bytes of the sample description after its header.
     pub extradata: Vec<u8>,
     pub enabled: bool,
+    /// The `fiel` box: number of fields and their order.
+    pub fields: Option<(u8, u8)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,6 +128,10 @@ fn track(body: &[u8], quicktime: bool) -> Option<Track> {
     let stbl = boxes(find(&minf, b"stbl")?);
     if let Some(stsd) = find(&stbl, b"stsd") {
         if let Some((kind, entry)) = boxes(stsd.get(8..).unwrap_or(&[])).first() {
+            // behind the 78 bytes that every video entry begins with
+            if let Some([n, order, ..]) = find(&boxes(entry.get(78..).unwrap_or(&[])), b"fiel") {
+                t.fields = Some((*n, *order));
+            }
             t.fourcc = *kind;
             t.extradata = entry.get(8..).unwrap_or(&[]).to_vec();
             if entry.len() >= 16 && (&t.handler == b"vide" || &t.handler == b"soun") {

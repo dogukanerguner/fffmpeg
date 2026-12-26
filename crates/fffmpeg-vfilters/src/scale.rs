@@ -590,6 +590,9 @@ impl Filter for Scale {
                 dst = conv;
             }
         }
+        if !same_size {
+            dst.chroma_loc = 0;
+        }
         dst.sar = self.out_sar;
         out.push((0, Frame::Video(dst)));
         Ok(())

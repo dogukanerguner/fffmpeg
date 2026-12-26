@@ -1102,7 +1102,9 @@ fn build_plan(
                         }
                         None
                     } else if target == src {
-                        Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: src, sub_from: None })
+                        // decoded and written anew, as every stream without `-c copy`
+                        let sub_from = Some(src).filter(|s| is_text_sub(*s) && cfg!(feature = "formats"));
+                        Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: src, sub_from })
                     } else if is_text_sub(src) && is_text_sub(target) && cfg!(feature = "formats") {
                         Some(OutStreamPlan {
                             source,
@@ -1561,7 +1563,7 @@ enum Route {
 
 #[cfg(feature = "formats")]
 fn convert_subtitle(from: CodecId, to: CodecId, data: &[u8], n: u64) -> Result<Vec<u8>> {
-    fffmpeg_formats::subtitles::convert_packet(from, to, data, n)
+    fffmpeg_formats::subtitles::reencode_packet(from, to, data, n)
 }
 #[cfg(not(feature = "formats"))]
 fn convert_subtitle(_from: CodecId, _to: CodecId, _data: &[u8], _n: u64) -> Result<Vec<u8>> {
@@ -1868,6 +1870,12 @@ fn run_decoder(
     mut sinks: Vec<BatchTx<Frame>>,
     shared: &Shared,
 ) -> Result<()> {
+    // what ffmpeg's decoders say about the chroma samples, for the ones that do not themselves
+    let chroma_loc = match job.stream.params.codec_id {
+        CodecId::H264 | CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 | CodecId::Mpeg2Video => 1,
+        CodecId::Mjpeg => 2,
+        _ => 0,
+    };
     let mut next_pts: Option<(i64, Rational)> = None;
     // the first audio sample let through, in samples (input `-t` counts from it)
     let mut audio_first: Option<i64> = None;
@@ -1977,6 +1985,9 @@ fn run_decoder(
                     }
                 }
             }
+        }
+        if let (Frame::Video(v), 1..) = (&mut frame, chroma_loc) {
+            v.chroma_loc = chroma_loc;
         }
         if job.drop_pictures {
             if let Frame::Video(v) = &mut frame {
