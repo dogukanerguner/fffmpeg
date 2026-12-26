@@ -350,6 +350,18 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         // the delay of the output is the delay of its segments
         segment_opts.set("muxdelay", d);
     }
+    if !fmp4 {
+        // tables only where a segment or a group of pictures starts, as ffmpeg writes them
+        for period in ["pat_period", "sdt_period"] {
+            if !segment_opts.contains(period) {
+                segment_opts.set(period, "40000");
+            }
+        }
+        // and the clock with every picture
+        if !segment_opts.contains("pcr_period") {
+            segment_opts.set("pcr_period", "0");
+        }
+    }
     let cfg = Config {
         url,
         time,
