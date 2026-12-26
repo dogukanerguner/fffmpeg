@@ -66,7 +66,7 @@ impl FirConvolver {
         for (b, i) in self.buf.iter_mut().zip(input) {
             b.extend_from_slice(i);
         }
-        self.run_blocks()
+        self.run_blocks(false)
     }
 
     /// End of input: returns the remaining output including the `k - 1` sample tail.
@@ -81,17 +81,21 @@ impl FirConvolver {
             let l = b.len();
             b.resize(l + padded - pending, 0.0);
         }
-        let mut out = self.run_blocks();
+        let mut out = self.run_blocks(true);
         for o in &mut out {
             o.truncate(want);
         }
         out
     }
 
-    fn run_blocks(&mut self) -> Vec<Vec<f32>> {
+    /// Blocks go through the transform two at a time, one as the real and one as the
+    /// imaginary part: the kernel is real, so the two do not mix and one transform
+    /// pair does the work of two. Pairs are (even, odd) by absolute block number, so
+    /// before the end only an even number of blocks is taken.
+    fn run_blocks(&mut self, last: bool) -> Vec<Vec<f32>> {
         let (k, n, hop) = (self.k, self.n, self.hop);
         let pending = self.buf.first().map_or(0, |b| b.len() - (k - 1));
-        let blocks = pending / hop;
+        let blocks = if last { pending / hop } else { pending / hop & !1 };
         if blocks == 0 {
             return vec![Vec::new(); self.buf.len()];
         }
@@ -101,29 +105,39 @@ impl FirConvolver {
             if let Some((g, d)) = delta {
                 // y[t] = g * x[t - d]; buf[i] is x at (i - (k-1)) relative to the block start
                 let total = blocks * hop;
-                out.extend((0..total).map(|t| b[t + k - 1 - d] * g));
+                out.extend(b[k - 1 - d..k - 1 - d + total].iter().map(|x| x * g));
             } else {
                 let (hr, hi) = &spectra[if spectra.len() == 1 { 0 } else { c }];
+                let (hr, hi) = (&hr[..n], &hi[..n]);
                 let mut re = vec![0.0f32; n];
                 let mut im = vec![0.0f32; n];
-                for blk in 0..blocks {
+                for blk in (0..blocks).step_by(2) {
                     let start = blk * hop;
+                    let pair = blk + 1 < blocks;
                     re.copy_from_slice(&b[start..start + n]);
-                    im.fill(0.0);
+                    if pair {
+                        im.copy_from_slice(&b[start + hop..start + hop + n]);
+                    } else {
+                        im.fill(0.0);
+                    }
                     fft.forward(&mut re, &mut im);
-                    for i in 0..n {
-                        let (xr, xi) = (re[i], im[i]);
-                        re[i] = xr * hr[i] - xi * hi[i];
-                        im[i] = xr * hi[i] + xi * hr[i];
+                    for (((xr, xi), hr), hi) in re.iter_mut().zip(im.iter_mut()).zip(hr).zip(hi) {
+                        let (r, i) = (*xr, *xi);
+                        *xr = r * hr - i * hi;
+                        *xi = r * hi + i * hr;
                     }
                     fft.inverse(&mut re, &mut im);
                     out.extend_from_slice(&re[k - 1..]);
+                    if pair {
+                        out.extend_from_slice(&im[k - 1..]);
+                    }
                 }
             }
             b.drain(..blocks * hop);
             out
         };
-        if self.buf.len() > 1 && delta.is_none() {
+        // other threads only for work that is worth waking them
+        if self.buf.len() > 1 && delta.is_none() && blocks * n >= 1 << 20 {
             self.buf.par_iter_mut().enumerate().map(work).collect()
         } else {
             self.buf.iter_mut().enumerate().map(work).collect()

@@ -25,7 +25,10 @@ macro_rules! fft_impl {
         pub struct $name {
             n: usize,
             /// Bit reversal permutation (radix-2 only).
+            #[cfg_attr(not(test), allow(dead_code))]
             rev: Vec<u32>,
+            /// The pairs that permutation exchanges.
+            swaps: Vec<(u32, u32)>,
             /// Twiddles of all stages, stage with half-length `h` at `[h-1, 2h-1)`.
             tw_re: Vec<$t>,
             tw_im: Vec<$t>,
@@ -51,8 +54,14 @@ macro_rules! fft_impl {
                 let n = n.max(1);
                 if n.is_power_of_two() {
                     let bits = n.trailing_zeros();
-                    let rev =
+                    let rev: Vec<u32> =
                         (0..n as u32).map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (32 - bits) }).collect();
+                    let swaps = rev
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, j)| (*i as u32) < **j)
+                        .map(|(i, j)| (i as u32, *j))
+                        .collect();
                     let mut tw_re = Vec::with_capacity(n);
                     let mut tw_im = Vec::with_capacity(n);
                     let mut h = 1;
@@ -64,7 +73,7 @@ macro_rules! fft_impl {
                         }
                         h *= 2;
                     }
-                    $name { n, rev, tw_re, tw_im, blue: None }
+                    $name { n, rev, swaps, tw_re, tw_im, blue: None }
                 } else {
                     let m = (2 * n - 1).next_power_of_two();
                     let inner = $name::new(m);
@@ -91,6 +100,7 @@ macro_rules! fft_impl {
                     $name {
                         n,
                         rev: Vec::new(),
+                        swaps: Vec::new(),
                         tw_re: Vec::new(),
                         tw_im: Vec::new(),
                         blue: Some(Box::new(Bluestein { m, inner, chirp_re, chirp_im, kern_re, kern_im })),
@@ -139,7 +149,63 @@ macro_rules! fft_impl {
                 self.forward(re, im);
             }
 
+            /// Decimation in time. The first two stages have trivial factors and run
+            /// as one pass; the others are written so that the compiler sees four
+            /// separate slices and two tables walked in step, which it turns into
+            /// vector code. Every value goes through the same operations in the same
+            /// order as in the textbook loop ([`Self::radix2_ref`] in the tests).
             fn radix2(&self, re: &mut [$t], im: &mut [$t]) {
+                let n = self.n;
+                for &(i, j) in &self.swaps {
+                    re.swap(i as usize, j as usize);
+                    im.swap(i as usize, j as usize);
+                }
+                if n == 2 {
+                    (re[0], re[1]) = (re[0] + re[1], re[0] - re[1]);
+                    (im[0], im[1]) = (im[0] + im[1], im[0] - im[1]);
+                }
+                for (r, i) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+                    let (ar, br, cr, dr) = (r[0] + r[1], r[0] - r[1], r[2] + r[3], r[2] - r[3]);
+                    let (ai, bi, ci, di) = (i[0] + i[1], i[0] - i[1], i[2] + i[3], i[2] - i[3]);
+                    // the second stage: factors 1 and -i
+                    r[0] = ar + cr;
+                    i[0] = ai + ci;
+                    r[2] = ar - cr;
+                    i[2] = ai - ci;
+                    r[1] = br + di;
+                    i[1] = bi - dr;
+                    r[3] = br - di;
+                    i[3] = bi + dr;
+                }
+                let mut h = 4;
+                while h < n {
+                    let wr = &self.tw_re[h - 1..2 * h - 1];
+                    let wi = &self.tw_im[h - 1..2 * h - 1];
+                    for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
+                        let (ra, rb) = r.split_at_mut(h);
+                        let (ia, ib) = i.split_at_mut(h);
+                        Self::butterflies(ra, rb, ia, ib, wr, wi);
+                    }
+                    h *= 2;
+                }
+            }
+
+            #[inline(always)]
+            fn butterflies(ra: &mut [$t], rb: &mut [$t], ia: &mut [$t], ib: &mut [$t], wr: &[$t], wi: &[$t]) {
+                let it = ra.iter_mut().zip(rb.iter_mut()).zip(ia.iter_mut()).zip(ib.iter_mut()).zip(wr).zip(wi);
+                for (((((ar, br), ai), bi), wr), wi) in it {
+                    let tr = *br * *wr - *bi * *wi;
+                    let ti = *br * *wi + *bi * *wr;
+                    *br = *ar - tr;
+                    *bi = *ai - ti;
+                    *ar += tr;
+                    *ai += ti;
+                }
+            }
+
+            /// The transform as it is defined, one butterfly at a time.
+            #[cfg(test)]
+            pub(crate) fn radix2_ref(&self, re: &mut [$t], im: &mut [$t]) {
                 let n = self.n;
                 for (i, &j) in self.rev.iter().enumerate() {
                     let j = j as usize;
@@ -396,6 +462,31 @@ mod tests {
             }
         }
         (or, oi)
+    }
+
+    /// The fast loops give the bits of the plain ones.
+    #[test]
+    fn radix2_is_the_reference() {
+        let mut rng = crate::util::Rng::new(11);
+        for bits in 0..=13 {
+            let n = 1usize << bits;
+            let re: Vec<f64> = (0..n).map(|_| rng.bipolar()).collect();
+            let im: Vec<f64> = (0..n).map(|_| rng.bipolar()).collect();
+            let f = Fft64::new(n);
+            let (mut a, mut b) = (re.clone(), im.clone());
+            let (mut c, mut d) = (re.clone(), im.clone());
+            f.forward(&mut a, &mut b);
+            f.radix2_ref(&mut c, &mut d);
+            assert!(a.iter().zip(&c).chain(b.iter().zip(&d)).all(|(x, y)| x.to_bits() == y.to_bits()), "f64 n={n}");
+            let f = Fft::new(n);
+            let (re, im): (Vec<f32>, Vec<f32>) =
+                (re.iter().map(|v| *v as f32).collect(), im.iter().map(|v| *v as f32).collect());
+            let (mut a, mut b) = (re.clone(), im.clone());
+            let (mut c, mut d) = (re.clone(), im.clone());
+            f.forward(&mut a, &mut b);
+            f.radix2_ref(&mut c, &mut d);
+            assert!(a.iter().zip(&c).chain(b.iter().zip(&d)).all(|(x, y)| x.to_bits() == y.to_bits()), "f32 n={n}");
+        }
     }
 
     #[test]
