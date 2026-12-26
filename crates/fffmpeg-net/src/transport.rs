@@ -25,6 +25,8 @@ pub struct TransportConfig {
     pub keep_alive: bool,
     /// `http://host:port` proxy.
     pub proxy: Option<String>,
+    /// Verification settings for `https`.
+    pub tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 enum Sock {
@@ -293,6 +295,25 @@ impl RawResponse {
     }
 }
 
+/// A request body on its way.
+pub struct Upload {
+    conn: Option<Conn>,
+}
+
+impl Upload {
+    pub fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let conn = self.conn.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        if data.is_empty() {
+            return Ok(()); // an empty chunk would end the body
+        }
+        let mut chunk = format!("{:x}\r\n", data.len()).into_bytes();
+        chunk.extend_from_slice(data);
+        chunk.extend_from_slice(b"\r\n");
+        conn.sock.write_all(&chunk)?;
+        conn.sock.flush()
+    }
+}
+
 struct Target {
     tls: bool,
     host: String,
@@ -440,7 +461,8 @@ impl Transport {
             }
         }
         let sock = if t.tls {
-            let conn = crate::tls::client_session(crate::tls::default_client(), &t.host)?;
+            let conn =
+                crate::tls::client_session(self.cfg.tls.clone().unwrap_or_else(crate::tls::default_client), &t.host)?;
             Sock::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
         } else {
             Sock::Plain(tcp)
@@ -448,21 +470,14 @@ impl Transport {
         Ok(Conn { sock, buf: vec![0u8; 16 * 1024], pos: 0, end: 0, key: key.to_string(), reused: false })
     }
 
-    /// One request / response exchange on `conn`. `Ok(None)`: a reused connection turned
-    /// out to be dead before any byte of the response arrived (the caller retries).
-    fn exchange(
-        &self,
-        mut conn: Conn,
-        t: &Target,
-        url: &str,
-        headers: &[(String, String)],
-    ) -> io::Result<Option<RawResponse>> {
+    /// The request line and headers. `length`: the size of the body that follows.
+    fn head(&self, t: &Target, method: &str, headers: &[(String, String)], length: Option<u64>) -> io::Result<String> {
         let via_proxy = !t.tls && self.proxy_for(t).is_some();
         let mut req = String::with_capacity(512);
         if via_proxy {
-            req.push_str(&format!("GET http://{}{} HTTP/1.1\r\n", t.host_header, t.path));
+            req.push_str(&format!("{method} http://{}{} HTTP/1.1\r\n", t.host_header, t.path));
         } else {
-            req.push_str(&format!("GET {} HTTP/1.1\r\n", t.path));
+            req.push_str(&format!("{method} {} HTTP/1.1\r\n", t.path));
         }
         req.push_str(&format!("Host: {}\r\n", t.host_header));
         let has = |name: &str| headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
@@ -483,7 +498,25 @@ impl Transport {
             }
             req.push_str(&format!("{k}: {v}\r\n"));
         }
+        if let Some(n) = length {
+            req.push_str(&format!("Content-Length: {n}\r\n"));
+        }
         req.push_str("\r\n");
+        Ok(req)
+    }
+
+    /// One request / response exchange on `conn`. `Ok(None)`: a reused connection turned
+    /// out to be dead before any byte of the response arrived (the caller retries).
+    fn exchange(
+        &self,
+        mut conn: Conn,
+        t: &Target,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> io::Result<Option<RawResponse>> {
+        let req = self.head(t, method, headers, body.map(|b| b.len() as u64))?;
         let reused = conn.reused;
         let stale = |e: &io::Error| {
             reused
@@ -496,16 +529,28 @@ impl Transport {
                         | io::ErrorKind::UnexpectedEof
                 )
         };
-        if let Err(e) = conn.sock.write_all(req.as_bytes()).and_then(|_| conn.sock.flush()) {
-            return if stale(&e) { Ok(None) } else { Err(e) };
+        let sent = conn
+            .sock
+            .write_all(req.as_bytes())
+            .and_then(|_| conn.sock.write_all(body.unwrap_or(&[])))
+            .and_then(|_| conn.sock.flush());
+        if let Err(e) = sent {
+            if stale(&e) {
+                return Ok(None);
+            }
+            // A server that does not want the body answers and hangs up: that answer says more.
+            if body.is_none() || conn.fill().unwrap_or(0) == 0 {
+                return Err(e);
+            }
         }
+        self.response(conn, url).map(Some).or_else(|e| if stale(&e) { Ok(None) } else { Err(e) })
+    }
+
+    /// Read a response's status line and headers.
+    fn response(&self, mut conn: Conn, url: &str) -> io::Result<RawResponse> {
         // Status line (skipping 1xx interim responses).
         let (status, reason, headers, version) = loop {
-            let line = match conn.read_line() {
-                Ok(l) => l,
-                Err(e) if stale(&e) => return Ok(None),
-                Err(e) => return Err(e),
-            };
+            let line = conn.read_line()?;
             let mut parts = line.splitn(3, ' ');
             let version = parts.next().unwrap_or("");
             let status: u16 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
@@ -564,23 +609,53 @@ impl Transport {
         if matches!(body.framing, Framing::Length(0)) {
             body.finish();
         }
-        Ok(Some(RawResponse { status, reason, headers, url: url.to_string(), body }))
+        Ok(RawResponse { status, reason, headers, url: url.to_string(), body })
     }
 
-    fn send(&self, url: &str, headers: &[(String, String)]) -> io::Result<RawResponse> {
+    /// One request without following redirects.
+    pub fn send(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> io::Result<RawResponse> {
         let t = parse_url(url)?;
         let key = format!("{}://{}:{}", if t.tls { "https" } else { "http" }, t.host, t.port);
         if self.cfg.keep_alive {
             while let Some(conn) = self.pool.take(&key) {
-                if let Some(r) = self.exchange(conn, &t, url, headers)? {
+                if let Some(r) = self.exchange(conn, &t, url, method, headers, body)? {
                     return Ok(r);
                 }
             }
         }
         let conn = self.connect(&t, &key)?;
-        match self.exchange(conn, &t, url, headers)? {
+        match self.exchange(conn, &t, url, method, headers, body)? {
             Some(r) => Ok(r),
             None => Err(io::Error::new(io::ErrorKind::ConnectionAborted, "connection closed by the server")),
+        }
+    }
+
+    /// Begin a request whose body is not known yet; it goes out in chunks.
+    pub fn upload(&self, url: &str, method: &str, headers: &[(String, String)]) -> io::Result<Upload> {
+        let t = parse_url(url)?;
+        let mut headers = headers.to_vec();
+        headers.push(("Transfer-Encoding".into(), "chunked".into()));
+        headers.push(("Connection".into(), "close".into()));
+        let head = self.head(&t, method, &headers, None)?;
+        let mut conn = self.connect(&t, "")?;
+        conn.sock.write_all(head.as_bytes())?;
+        conn.sock.flush()?;
+        Ok(Upload { conn: Some(conn) })
+    }
+
+    /// The server's answer to an upload that ended (or that it cut short).
+    pub fn finish_upload(&self, mut up: Upload, url: &str) -> io::Result<RawResponse> {
+        let mut conn = up.conn.take().ok_or(io::ErrorKind::NotConnected)?;
+        let sent = conn.sock.write_all(b"0\r\n\r\n").and_then(|_| conn.sock.flush());
+        match (self.response(conn, url), sent) {
+            (Ok(r), _) => Ok(r),
+            (Err(_), Err(e)) | (Err(e), Ok(())) => Err(e),
         }
     }
 
@@ -589,7 +664,7 @@ impl Transport {
     pub fn get(&self, url: &str, headers_for: &dyn Fn(&str) -> Vec<(String, String)>) -> io::Result<RawResponse> {
         let mut current = url.to_string();
         for _ in 0..=MAX_REDIRECTS {
-            let mut resp = self.send(&current, &headers_for(&current))?;
+            let mut resp = self.send(&current, "GET", &headers_for(&current), None)?;
             if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
             }

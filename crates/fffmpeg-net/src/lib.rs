@@ -1,9 +1,12 @@
-//! Network input for FFFmpeg.
+//! Network input and output for FFFmpeg.
 //!
 //! * `http://` / `https://` input: a seekable reader built on HTTP range requests with
 //!   keep-alive, redirects, timeouts and reconnection (feature `http`).
+//! * `http://` / `https://` output: an upload (`PUT`, `POST`), of one file or of the playlists
+//!   and segments of the HLS muxer.
 //! * `tcp://` and `unix://` input and output: plain byte streams over a socket, connecting
 //!   or listening (feature `sockets`).
+//! * `udp://` input and output: a stream in datagrams, unicast or multicast (feature `sockets`).
 //! * `rtmp://` and `rtmps://`: publishing, playing, and listening for one peer (feature
 //!   `sockets`; TLS needs `http`).
 //! * The HLS demuxer: master and media playlists, MPEG-TS / fragmented MP4 / packed audio
@@ -22,6 +25,8 @@ pub mod source;
 mod tls;
 #[cfg(feature = "http")]
 mod transport;
+#[cfg(feature = "sockets")]
+pub mod udp;
 pub mod url;
 
 /// Register the `http` and `https` protocols with [`fffmpeg_core::Input::open`] (feature
@@ -31,6 +36,8 @@ pub fn register_protocols() {
     {
         fffmpeg_core::io::register_protocol("http", http::open_input);
         fffmpeg_core::io::register_protocol("https", http::open_input);
+        fffmpeg_core::io::register_output_protocol("http", http::open_output);
+        fffmpeg_core::io::register_output_protocol("https", http::open_output);
     }
     #[cfg(feature = "sockets")]
     {
@@ -40,6 +47,8 @@ pub fn register_protocols() {
         // Registered everywhere, so that Windows answers "not supported" and not "no such file".
         register_protocol("unix", socket::open_unix_input);
         register_output_protocol("unix", socket::open_unix_output);
+        register_protocol("udp", udp::open_input);
+        register_output_protocol("udp", udp::open_output);
         register_protocol("rtmp", rtmp::open_input);
         register_output_protocol("rtmp", rtmp::open_output);
         // (says so when the build has no TLS)
@@ -64,6 +73,8 @@ pub const OPTION_NAMES: &[&str] = &[
     "reconnect_delay_max",
     "reconnect_max_retries",
     "http_persistent",
+    "method",
+    "ignore_io_errors",
     "http_proxy",
     "seekable",
     "multiple_requests",
@@ -84,6 +95,15 @@ pub const OPTION_NAMES: &[&str] = &[
     "tcp_nodelay",
     "local_addr",
     "local_port",
+    "localaddr",
+    "localport",
+    "pkt_size",
+    "buffer_size",
+    "fifo_size",
+    "overrun_nonfatal",
+    "reuse",
+    "ttl",
+    "broadcast",
     "rtmp_app",
     "rtmp_buffer",
     "rtmp_conn",
