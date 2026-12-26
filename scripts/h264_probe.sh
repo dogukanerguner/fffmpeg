@@ -68,6 +68,21 @@ print(f"| {label} | {best_wall:.2f} | {best_cpu:.2f} |")
 PY
 }
 
+# The frames must be those of ffmpeg, with every tier and with threads.
+{
+    echo
+    echo "### Output check (md5 of the decoded frames)"
+    echo
+    echo '```'
+    echo "ffmpeg        $(ffmpeg -v error -hwaccel none -i "$clip" -an -f rawvideo - | md5sum | cut -c1-32)"
+    for tier in avx2 sse2; do
+        for t in 1 0; do
+            echo "$tier threads=$t $(FFFMPEG_SIMD=$tier "$bin" "$clip" --threads $t --out - 2>/dev/null | md5sum | cut -c1-32)"
+        done
+    done
+    echo '```'
+} >>"$rep"
+
 {
     echo
     echo "### Decode of the 1080p clip, one thread (best of $runs)"
