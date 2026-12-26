@@ -196,7 +196,12 @@ pub fn apply(
                 }
             }
         }
-        "ogg" => ogg(media, streams),
+        "ogg" => {
+            ogg(media, streams);
+            for (i, c) in media.chapters.iter_mut().enumerate() {
+                retime_chapter(c, i as i64, Rational::new(1, 1000));
+            }
+        }
         "mp4" | "mov" => mov(media, path, format, scan),
         "matroska" | "webm" => matroska(media, scan, path),
         "mpegts" => mpegts(media, path, scan),

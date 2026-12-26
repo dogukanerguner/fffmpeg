@@ -579,8 +579,9 @@ impl Mp4Muxer {
                 | PcmF64be => true,
                 PcmU8 | PcmS8 | PcmAlaw | PcmMulaw => mov,
                 MovText | WebVtt | Subrip | Text => true,
-                // A QuickTime text track (ffmpeg's chapter tracks read back as data streams).
-                BinData => p.codec_tag == fffmpeg_core::fourcc(b"text"),
+                // A chapter track (it reads back as a data stream) or timed metadata: stored
+                // the way ffmpeg copies them, as `gpmd`
+                BinData => !mov && [b"text", b"gpmd"].iter().any(|t| p.codec_tag == fffmpeg_core::fourcc(t)),
                 _ => false,
             },
         };
@@ -1473,6 +1474,7 @@ impl Mp4Muxer {
                 let (handler, default_name): (&[u8; 4], &str) = match p.media_type {
                     MediaType::Video => (b"vide", "VideoHandler"),
                     MediaType::Audio => (b"soun", "SoundHandler"),
+                    _ if p.codec_id == CodecId::BinData => (b"meta", "MetadataHandler"),
                     _ if p.codec_id == CodecId::WebVtt || qt_text => (b"text", "SubtitleHandler"),
                     _ => (b"sbtl", "SubtitleHandler"),
                 };
@@ -1483,7 +1485,7 @@ impl Mp4Muxer {
                         MediaType::Video => w.full(b"vmhd", 0, 1, |w| w.zeros(8)),
                         MediaType::Audio => w.full(b"smhd", 0, 0, |w| w.zeros(4)),
                         _ if p.codec_id == CodecId::WebVtt => w.full(b"sthd", 0, 0, |_| {}),
-                        _ if qt_text => write_gmhd_text(w),
+                        _ if qt_text => write_gmhd(w, p.codec_id == CodecId::BinData),
                         _ => w.full(b"nmhd", 0, 0, |_| {}),
                     }
                     self.write_dinf(w);
@@ -1754,7 +1756,7 @@ impl Mp4Muxer {
             WebVtt => &[b"wvtt"],
             MovText | Subrip | Text if mov => &[b"text", b"tx3g"],
             MovText | Subrip | Text => &[b"tx3g", b"text"],
-            BinData => &[b"text"],
+            BinData => &[b"gpmd"],
             _ => &[],
         }
     }
@@ -1770,7 +1772,7 @@ impl Mp4Muxer {
             return Err(Error::arg(format!("mp4: no sample entry for codec {}", p.codec_id.name())));
         }
         let ct = p.codec_tag.to_le_bytes();
-        if p.codec_tag != 0 {
+        if p.codec_tag != 0 && p.codec_id != BinData {
             if allowed.iter().any(|a| **a == ct) {
                 return Ok(ct);
             }
@@ -2083,7 +2085,11 @@ impl Mp4Muxer {
         }
         // Subtitles.
         if p.codec_id == BinData {
-            w.bx(b"text", |w| write_chapter_text_entry(w));
+            w.bx(b"gpmd", |w| {
+                w.zeros(6);
+                w.u16(1);
+                w.u32(0);
+            });
         } else if p.codec_id == WebVtt {
             w.bx(b"wvtt", |w| {
                 w.zeros(6);
@@ -2366,7 +2372,7 @@ impl Mp4Muxer {
                 self.write_mdhd(w, 1000, total, 0);
                 self.write_hdlr(w, if self.mov() { b"mhlr" } else { &[0; 4] }, b"text", "SubtitleHandler");
                 w.bx(b"minf", |w| {
-                    write_gmhd_text(w);
+                    write_gmhd(w, false);
                     self.write_dinf(w);
                     w.bx(b"stbl", |w| {
                         w.full(b"stsd", 0, 0, |w| {
@@ -2597,8 +2603,8 @@ impl Mp4Muxer {
     }
 }
 
-/// The generic media header of QuickTime text media.
-fn write_gmhd_text(w: &mut W) {
+/// The generic media header of QuickTime text media, or of copied timed metadata.
+fn write_gmhd(w: &mut W, gpmd: bool) {
     w.bx(b"gmhd", |w| {
         w.full(b"gmin", 0, 0, |w| {
             w.u16(0x40);
@@ -2612,6 +2618,9 @@ fn write_gmhd_text(w: &mut W) {
                 w.i32(m);
             }
         });
+        if gpmd {
+            w.bx(b"gpmd", |w| w.u32(0));
+        }
     });
 }
 
@@ -2906,7 +2915,7 @@ impl Muxer for Mp4Muxer {
         // Fail on what the flavour cannot store before anything is written.
         for t in &self.tracks {
             self.sample_tag(t)?;
-            if self.mov() && matches!(t.params.codec_id, CodecId::Opus | CodecId::Flac) {
+            if self.mov() && matches!(t.params.codec_id, CodecId::Vp9 | CodecId::Opus | CodecId::Flac) {
                 return Err(Error::arg(format!("{} only supported in MP4.", t.params.codec_id.name())));
             }
         }

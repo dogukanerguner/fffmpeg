@@ -81,6 +81,12 @@ pub fn describe(e: &Error) -> (String, u8) {
         Error::InvalidArgument(m) if m.starts_with("filter '") && m.contains("out of range [") => {
             (String::from("Result too large"), 222)
         }
+        // a muxer that refuses its streams (ENOSYS)
+        Error::InvalidArgument(m)
+            if m.contains("Could not write header") && m.ends_with("Function not implemented") =>
+        {
+            (String::from("Function not implemented"), 178)
+        }
         Error::InvalidArgument(_) => (String::from("Invalid argument"), 234),
         Error::Eof => (String::from("End of file"), 187),
         Error::Again => (String::from("Resource temporarily unavailable"), 221),

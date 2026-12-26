@@ -812,6 +812,15 @@ fn cannot_store(format: &str, codec: CodecId, media: MediaType, index: usize) ->
         "webvtt" | "ass" | "srt" | "wav" if media != MediaType::Audio || format != "wav" => {
             (format!("{format} muxer does not support any stream of type {}", media.name()), "Invalid argument", 234)
         }
+        "flv" => {
+            let kind = if media == MediaType::Audio { "Audio" } else { "Video" };
+            (format!("{kind} codec {codec} not compatible with flv"), "Function not implemented", 178)
+        }
+        "mov" | "ipod" if codec == CodecId::BinData => (
+            String::from("Tag text incompatible with output codec id '98314' ([0][0][0][0])"),
+            "Invalid data found when processing input",
+            183,
+        ),
         "wav" => (format!("Codec {codec} not supported in WAVE format"), "Function not implemented", 178),
         "avi" => (String::new(), "Operation not permitted", 255),
         "gif" => (String::from("gif muxer supports only codec gif for type video"), "Invalid argument", 234),
@@ -1286,7 +1295,8 @@ fn build_plan(
             // ffmpeg copies text subtitles as they are, and MP4 has no place for SubRip
             let foreign_text = requested == Some("copy")
                 && matches!(format.name, "mp4" | "mov" | "ipod" | "3gp" | "3g2")
-                && matches!(plan.codec_id, CodecId::Subrip | CodecId::Text)
+                && (matches!(plan.codec_id, CodecId::Subrip | CodecId::Text)
+                    || plan.codec_id == CodecId::BinData && format.name != "mp4")
                 || requested == Some("copy")
                     && media == MediaType::Subtitle
                     && match format.name {
@@ -3418,6 +3428,16 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                     break 'recv;
                 }
                 if job.ss_us != 0 {
+                    // (the start may lie between two ticks of a coarse clock)
+                    let mut tb = tb;
+                    while tb.den < 1 << 20
+                        && rescale(rescale(job.ss_us, Rational::MICROS, tb), tb, Rational::MICROS) != job.ss_us
+                    {
+                        tb.den *= 2;
+                        v.pts = v.pts.map(|p| p * 2);
+                        v.duration *= 2;
+                    }
+                    v.time_base = tb;
                     v.pts = v.pts.map(|p| p - rescale(job.ss_us, Rational::MICROS, tb));
                 }
             }
@@ -3828,7 +3848,16 @@ impl MuxState {
             self.job.muxer.set_chapters(&self.job.chapters);
         }
         self.job.muxer.write_header(&list, &self.job.metadata).map_err(|e| match e {
-            // ffmpeg's verdict on a stream the container cannot take: EINVAL, in these words
+            // ffmpeg's verdict on a stream the container cannot take: ENOSYS from some muxers,
+            // EINVAL from the others
+            Error::Unsupported(m) if m.ends_with(" is not supported.") || m.ends_with("not compatible with flv") => {
+                let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
+                let own = crate::fail::ctx(&self.job.format_name);
+                let m = m.replace('\n', &format!("\n{own} "));
+                Error::arg(format!(
+                    "{own} {m}\n{c} Could not write header (incorrect codec parameters ?): Function not implemented"
+                ))
+            }
             Error::Unsupported(m) | Error::InvalidArgument(m) | Error::InvalidData(m) => {
                 let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
                 let own = crate::fail::ctx(&self.job.format_name);
@@ -5021,7 +5050,7 @@ fn run_plan(
                                     o.format.name,
                                     "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv"
                                 )),
-                        signal_range: matches!(o.format.name, "matroska" | "webm"),
+                        signal_range: matches!(o.format.name, "matroska" | "webm" | "tee"),
                         threads,
                         primary_video,
                         shortest: limited(o),

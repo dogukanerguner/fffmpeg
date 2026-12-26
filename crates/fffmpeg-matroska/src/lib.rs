@@ -39,7 +39,7 @@ pub fn register(reg: &mut Registry) {
     });
     reg.add_format(FormatDesc {
         aliases: &["mkv", "mka", "mks", "webm"],
-        extensions: &["mkv", "mka", "mks", "mk3d"],
+        extensions: &["mkv", "mks", "mk3d"],
         probe: Some(demux::probe),
         demuxer: Some(demux::open),
         muxer: Some(mux::create_matroska),
@@ -47,6 +47,15 @@ pub fn register(reg: &mut Registry) {
         // ffmpeg's choice when it is built with libvorbis (AC-3 otherwise, which has no encoder here)
         default_audio: CodecId::Vorbis,
         default_subtitle: CodecId::Ass,
+        global_header: true,
+        ..FormatDesc::new("matroska", "Matroska / WebM")
+    });
+    // `x.mka` holds audio only unless streams are mapped (found by the file name: see
+    // `Registry::muxer_for_filename`)
+    reg.add_format(FormatDesc {
+        extensions: &["mka"],
+        muxer: Some(mux::create_matroska),
+        default_audio: CodecId::Vorbis,
         global_header: true,
         ..FormatDesc::new("matroska", "Matroska / WebM")
     });

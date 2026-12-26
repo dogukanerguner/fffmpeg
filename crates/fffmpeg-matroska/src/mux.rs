@@ -524,9 +524,9 @@ impl MatroskaMuxer {
             ebml::put_uint(&mut b, id::EDITION_FLAG_DEFAULT, 1);
             for (i, ch) in self.chapters.iter().enumerate() {
                 let a = ebml::begin_master(&mut b, id::CHAPTER_ATOM);
-                ebml::put_uint(&mut b, id::CHAPTER_UID, splitmix64(0xC4A9 + i as u64) | 1);
+                ebml::put_uint(&mut b, id::CHAPTER_UID, i as u64 + 1);
                 ebml::put_uint(&mut b, id::CHAPTER_TIME_START, (ch.start_us.max(0) as u64).saturating_mul(1000));
-                if ch.end_us > ch.start_us {
+                if ch.end_us >= ch.start_us {
                     ebml::put_uint(&mut b, id::CHAPTER_TIME_END, (ch.end_us.max(0) as u64).saturating_mul(1000));
                 }
                 if !ch.title.is_empty() {

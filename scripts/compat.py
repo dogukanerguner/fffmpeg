@@ -567,6 +567,17 @@ def evaluate(tools, case, ra, rb):
     return "PASS", "", []
 
 
+def read_known():
+    """The ids in known_failures.txt with the reason behind each `#`."""
+    known = {}
+    if os.path.exists(KNOWN):
+        for line in open(KNOWN):
+            id_, _, why = line.partition("#")
+            if id_.strip():
+                known[id_.strip()] = why.strip()
+    return known
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fffmpeg", default=os.path.join(ROOT, "target", "release", "fffmpeg"))
@@ -672,15 +683,13 @@ def main():
                     "script": c.script, "rc": [ra["rc"], rb["rc"]]} for c, s, k, m, ra, rb in results],
                   open(args.json, "w"), indent=1)
     failed = sorted(c.id for c, s, *_ in results if s != "PASS")
+    known = read_known()
     if args.write_known:
         with open(KNOWN, "w") as f:
-            f.write("# Corpus cases that are known to differ from ffmpeg (scripts/compat.py --check ignores them).\n"
-                    "# Regenerate with: python3 scripts/compat.py --write-known. Reasons are in docs/COMPAT.md.\n")
-            f.write("".join(i + "\n" for i in failed))
+            f.write("# Corpus cases that are known to differ from ffmpeg, and why (scripts/compat.py --check ignores them).\n"
+                    "# `python3 scripts/compat.py --write-known` rewrites the list and keeps the reasons.\n")
+            f.write("".join(f"{i}  # {known.get(i) or 'reason not known yet'}\n" for i in failed))
     if args.check:
-        known = set()
-        if os.path.exists(KNOWN):
-            known = {l.strip() for l in open(KNOWN) if l.strip() and not l.startswith("#")}
         new = [i for i in failed if i not in known]
         fixed = [c.id for c, s, *_ in results if s == "PASS" and c.id in known]
         if fixed:

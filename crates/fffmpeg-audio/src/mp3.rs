@@ -489,8 +489,11 @@ impl Demuxer for Mp3Demuxer {
         let mut discard = 0u32;
         // (ffmpeg does not know where a pipe ends and leaves the padding in)
         if self.end_trim > 0 && !self.input.name().starts_with("pipe:") {
-            let last = match (self.data_end, self.vbr.as_ref().and_then(|v| v.frames)) {
-                (Some(end), _) => self.input.tell() + 4 > end,
+            let at_end = self.data_end.map(|end| self.input.tell() + 4 > end);
+            let last = match (at_end, self.vbr.as_ref().and_then(|v| v.frames)) {
+                // (a file that was cut short has no padding at its end)
+                (Some(end), Some(frames)) if self.exact => end && self.frame_pos >= frames as u64,
+                (Some(end), _) => end,
                 (None, Some(frames)) => self.frame_pos >= frames as u64,
                 (None, None) => false,
             };

@@ -1785,3 +1785,64 @@ ffmpeg -y -loglevel error -i $IN/src.mkv -vn -af aresample=async=1000 -c:a pcm_s
 
 @r2-gap-framecrc-ms-clock [rate] stdout
 ffmpeg -v error -i $IN/src.mkv -vn -f framecrc - | cut -d, -f1-4 | grep -v software
+
+# =============================================================== containers across the board
+@r2-mka-takes-audio-only [audio] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:a flac o.mka; ffprobe -v error -show_entries stream=codec_name -of csv=p=0 o.mka
+
+@r2-mka-without-audio [rc] stdout
+ffmpeg -v error -y -i $IN/noaudio.mp4 o.mka 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-map0-copy-chapter-track [copy] exact:o.mp4
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -map 0:s -c copy o.mp4
+
+@r2-copy-movtext-into-mkv [rc] stdout
+ffmpeg -v error -y -i $IN/chap.mp4 -c copy o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-copy-mjpeg-into-flv [rc] stdout
+ffmpeg -v error -y -i $IN/mjpeg.avi -c copy o.flv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-copy-data-into-mov [rc] stdout
+ffmpeg -v error -y -i $IN/chap.mp4 -map 0 -c copy o.mov 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-copy-webm-into-mov [rc] stdout
+ffmpeg -v error -y -i $IN/src.webm -c copy o.mov 2>&1 | sed -E 's/ @ 0x[0-9a-f]+/ @ PTR/g'
+
+@r2-flv-mp3-48k [containers] probe:o.flv
+ffmpeg -y -loglevel error -i $IN/audio.opus -c:a libmp3lame o.flv
+
+@r2-cfr-by-format-m4v [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "setpts=PTS+(0.2+0.3*gt(N\,20))/TB" -c:v libx264 -preset ultrafast o.m4v; ffprobe -v error -show_entries stream=nb_frames -of csv=p=0 o.m4v
+
+@r2-cfr-by-format-m4a [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "setpts=PTS+(0.2+0.3*gt(N\,20))/TB" -c:v libx264 -preset ultrafast o.m4a; ffprobe -v error -show_entries stream=nb_frames -of csv=p=0 o.m4a
+
+@r2-cfr-by-format-3gp [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "setpts=PTS+(0.2+0.3*gt(N\,20))/TB" -c:v libx264 -preset ultrafast o.3gp; ffprobe -v error -show_entries stream=nb_frames -of csv=p=0 o.3gp
+
+@r2-cfr-by-format-f4v [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "setpts=PTS+(0.2+0.3*gt(N\,20))/TB" -c:v libx264 -preset ultrafast o.f4v; ffprobe -v error -show_entries stream=nb_frames -of csv=p=0 o.f4v
+
+@r2-cfr-by-format-mp4 [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "setpts=PTS+(0.2+0.3*gt(N\,20))/TB" -c:v libx264 -preset ultrafast o.mp4; ffprobe -v error -show_entries stream=nb_frames -of csv=p=0 o.mp4
+
+@r2-cfr-by-format-mov [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "setpts=PTS+(0.2+0.3*gt(N\,20))/TB" -c:v libx264 -preset ultrafast o.mov; ffprobe -v error -show_entries stream=nb_frames -of csv=p=0 o.mov
+
+@r2-avi-out-ss-0_5 [trim] near:o.mkv
+ffmpeg -y -loglevel error -i $IN/mjpeg.avi -ss 0.5 -t 0.6 -an -c:v rawvideo o.mkv
+
+@r2-avi-out-ss-0_54 [trim] near:o.mkv
+ffmpeg -y -loglevel error -i $IN/mjpeg.avi -ss 0.54 -t 0.6 -an -c:v rawvideo o.mkv
+
+@r2-avi-out-ss-0_7 [trim] near:o.mkv
+ffmpeg -y -loglevel error -i $IN/mjpeg.avi -ss 0.7 -t 0.6 -an -c:v rawvideo o.mkv
+
+@r2-chapters-mkv-ids [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -sn -c copy o.mkv; ffprobe -v error -show_chapters -of compact o.mkv
+
+@r2-chapters-mkv-empty-last [meta] stdout
+ffmpeg -y -loglevel error -ss 0.5 -t 1 -i $IN/multi.mkv -c copy o.mkv; ffprobe -v error -show_chapters -of compact o.mkv
+
+@r2-chapters-opus-read [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a libopus -metadata:s:a CHAPTER000=00:00:00.000 -metadata:s:a CHAPTER000NAME=One -metadata:s:a CHAPTER001=00:00:02.250 -metadata:s:a CHAPTER001NAME=Two o.opus; ffprobe -v error -show_chapters -show_entries stream_tags=title -of compact o.opus

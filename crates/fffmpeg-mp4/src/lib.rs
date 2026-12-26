@@ -58,6 +58,7 @@ const CODECS: &[CodecId] = &[
     CodecId::WebVtt,
     CodecId::Subrip,
     CodecId::Text,
+    CodecId::BinData,
 ];
 
 /// Register everything this crate provides.

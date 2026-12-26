@@ -772,8 +772,7 @@ pub fn describe(par: &CodecParameters, webm: bool) -> Result<MuxCodec> {
                 } else {
                     fourcc_for_codec(id)
                 };
-                let fcc =
-                    fcc.ok_or_else(|| Error::unsupported(format!("matroska: cannot store video codec '{id}'")))?;
+                let fcc = fcc.ok_or_else(|| Error::unsupported(format!("Video codec {id} is not supported.")))?;
                 m.codec_id = "V_MS/VFW/FOURCC";
                 m.private = bitmapinfoheader(par, fcc);
             }
@@ -782,12 +781,17 @@ pub fn describe(par: &CodecParameters, webm: bool) -> Result<MuxCodec> {
                     .iter()
                     .find(|&&(_, c)| c == id)
                     .map(|&(t, _)| t)
-                    .ok_or_else(|| Error::unsupported(format!("matroska: cannot store audio codec '{id}'")))?;
+                    .ok_or_else(|| Error::unsupported(format!("Audio codec {id} is not supported.")))?;
                 m.codec_id = "A_MS/ACM";
                 m.private = waveformatex(par, tag);
                 m.bit_depth = par.bits_per_sample;
             }
-            _ => return Err(Error::unsupported(format!("matroska: cannot store codec '{id}'"))),
+            MediaType::Subtitle => {
+                // (ffmpeg adds its own number of the codec)
+                let number = if id == CodecId::MovText { " (94213)" } else { "" };
+                return Err(Error::unsupported(format!("Subtitle codec {id}{number} is not supported.")));
+            }
+            _ => return Err(Error::unsupported(format!("Codec {id} is not supported."))),
         },
     }
     Ok(m)

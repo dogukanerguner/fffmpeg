@@ -3,6 +3,7 @@ use crate::flac::{self, StreamInfo, STREAMINFO_SIZE};
 use crate::util::{
     build_vorbis_comment, lace_xiph_headers, ogg_crc_update, parse_vorbis_comment, split_xiph_headers, VENDOR,
 };
+use fffmpeg_core::traits::Chapter;
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, Demuxer, Error, Input, MediaType, Metadata, Muxer, Options, Output, Packet,
     PixelFormat, ProbeData, Rational, Result, SampleFormat, Stream,
@@ -458,6 +459,7 @@ impl Logical {
 
 pub struct OggDemuxer {
     input: Input,
+    chapters: Vec<Chapter>,
     streams: Vec<Stream>,
     metadata: Metadata,
     logical: Vec<Logical>,
@@ -467,10 +469,60 @@ pub struct OggDemuxer {
     opened: bool,
 }
 
+/// The time in a `CHAPTERxxx` comment, `HH:MM:SS.mmm`, in microseconds.
+fn chapter_time(v: &str) -> Option<i64> {
+    let mut parts = v.trim().splitn(3, ':');
+    let (h, m) = (parts.next()?.parse::<u32>().ok()?, parts.next()?.parse::<u32>().ok()?);
+    let (s, frac) = parts.next()?.split_once('.').unwrap_or((v.rsplit(':').next()?, "0"));
+    let s = s.parse::<u32>().ok()?;
+    let millis = frac.get(..frac.len().min(3))?.parse::<u32>().ok()? * [100, 100, 10, 1][frac.len().min(3)];
+    Some((((h as i64 * 60 + m as i64) * 60 + s as i64) * 1000 + millis as i64) * 1000)
+}
+
+/// Take the chapters out of a stream's comments (`CHAPTER001=00:01:02.500`,
+/// `CHAPTER001NAME=title`). Each lasts until the next one starts.
+fn take_chapters(tags: &mut Metadata) -> Vec<Chapter> {
+    let number = |k: &str| -> Option<(u32, bool)> {
+        let k = k.to_ascii_uppercase();
+        let rest = k.strip_prefix("CHAPTER")?;
+        let (digits, name) = rest.strip_suffix("NAME").map_or((rest, false), |d| (d, true));
+        (digits.len() == 3 && digits.bytes().all(|c| c.is_ascii_digit())).then_some(())?;
+        Some((digits.parse().ok()?, name))
+    };
+    let mut found: Vec<(u32, Chapter)> = Vec::new();
+    for (k, v) in tags.iter() {
+        if let (Some((n, false)), Some(start_us)) = (number(k), chapter_time(v)) {
+            found.push((n, Chapter { start_us, end_us: start_us, title: String::new() }));
+        }
+    }
+    if found.is_empty() {
+        return Vec::new();
+    }
+    tags.0.retain(|(k, v)| match number(k) {
+        Some((n, name)) => {
+            let chapter = found.iter_mut().find(|(i, _)| *i == n);
+            match chapter {
+                Some((_, c)) if name => c.title = v.clone(),
+                Some(_) => {}
+                None => return true,
+            }
+            false
+        }
+        None => true,
+    });
+    found.sort_by_key(|(_, c)| c.start_us);
+    let mut chapters: Vec<Chapter> = found.into_iter().map(|(_, c)| c).collect();
+    for i in 1..chapters.len() {
+        chapters[i - 1].end_us = chapters[i].start_us;
+    }
+    chapters
+}
+
 /// Demuxer factory.
 pub fn open(input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     let mut d = OggDemuxer {
         input,
+        chapters: Vec::new(),
         streams: Vec::new(),
         metadata: Metadata::new(),
         logical: Vec::new(),
@@ -513,6 +565,10 @@ pub fn open(input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         let mut st = Stream::new(next, params, l.time_base);
         st.id = l.serial as u64;
         st.metadata = l.tags.clone();
+        let chapters = take_chapters(&mut st.metadata);
+        if d.chapters.is_empty() {
+            d.chapters = chapters;
+        }
         d.streams.push(st);
         d.data_start = d.data_start.max(l.headers_end);
         next += 1;
@@ -532,6 +588,11 @@ pub fn open(input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         }
     }
     d.find_durations();
+    // (the last chapter ends with the file)
+    let end = d.streams.iter().filter_map(|s| Some(rescale(s.duration?, s.time_base, Rational::MICROS))).max();
+    if let (Some(c), Some(end)) = (d.chapters.last_mut(), end) {
+        c.end_us = c.end_us.max(end);
+    }
     Ok(Box::new(d))
 }
 
@@ -809,6 +870,9 @@ impl OggDemuxer {
 }
 
 impl Demuxer for OggDemuxer {
+    fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
     fn streams(&self) -> &[Stream] {
         &self.streams
     }
@@ -921,6 +985,7 @@ struct OutStream {
 
 pub struct OggMuxer {
     out: Output,
+    chapters: Vec<Chapter>,
     streams: Vec<OutStream>,
     /// Target payload size of a page.
     page_size: usize,
@@ -936,6 +1001,7 @@ pub struct OggMuxer {
 pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     Ok(Box::new(OggMuxer {
         out,
+        chapters: Vec::new(),
         streams: Vec::new(),
         page_size: opts.get_parsed::<usize>("page_size")?.unwrap_or(4096).clamp(1, 65025),
         page_duration: opts.get_parsed::<i64>("page_duration")?.unwrap_or(1_000_000).max(0),
@@ -1023,6 +1089,9 @@ impl OggMuxer {
 }
 
 impl Muxer for OggMuxer {
+    fn set_chapters(&mut self, chapters: &[Chapter]) {
+        self.chapters = chapters.to_vec();
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         if streams.is_empty() {
             return Err(Error::arg("ogg muxer: no streams"));
@@ -1034,7 +1103,18 @@ impl Muxer for OggMuxer {
         });
         for (i, s) in streams.iter().enumerate() {
             let p = &s.params;
-            let tags = comment_tags(s, metadata);
+            let mut tags = comment_tags(s, metadata);
+            if matches!(p.codec_id, CodecId::Vorbis | CodecId::Opus | CodecId::Theora | CodecId::Speex) {
+                for (n, c) in self.chapters.iter().enumerate().take(1000) {
+                    let ms = c.start_us.max(0) / 1000;
+                    let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+                    let time = format!("{h:02}:{m:02}:{s:02}.{:03}", ms % 1000);
+                    tags.0.push((format!("CHAPTER{n:03}"), time));
+                    if !c.title.is_empty() {
+                        tags.0.push((format!("CHAPTER{n:03}NAME"), c.title.clone()));
+                    }
+                }
+            }
             let bad = |m: &str| Error::arg(format!("ogg muxer: stream {i}: {m}"));
             let mut st = OutStream {
                 kind: Kind::Unknown,

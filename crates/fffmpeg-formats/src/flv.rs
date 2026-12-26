@@ -1249,13 +1249,15 @@ impl Muxer for FlvMuxer {
                     };
                     let rate = match p.sample_rate {
                         44100 => 3,
+                        // (MP3 says its real rate itself)
+                        48000 if fmt == 2 => 3,
                         22050 => 2,
                         11025 => 1,
                         5512 => 0,
                         8000 if matches!(fmt, 7 | 8 | 14) => 0,
                         other => {
                             return Err(Error::unsupported(format!(
-                                "flv: sample rate {other} is not supported for {} (use 44100, 22050 or 11025)",
+                                "FLV does not support sample rate {other}, choose from (44100, 22050, 11025)\nAudio codec {} not compatible with flv",
                                 p.codec_id
                             )))
                         }
