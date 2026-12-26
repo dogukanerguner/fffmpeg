@@ -1166,6 +1166,10 @@ impl Reader<'_> {
                         gif.repacket(&mut p);
                     }
                     let i = p.stream_index;
+                    if self.media.streams.get(i).is_some_and(|s| s.disposition & info::DISP_ATTACHED_PIC != 0) {
+                        // a cover picture has no time
+                        (p.pts, p.dts, p.duration) = (None, None, 0);
+                    }
                     let parsed = self.hold
                         && self.media.streams.get(i).is_some_and(|s| {
                             s.media == MediaType::Video

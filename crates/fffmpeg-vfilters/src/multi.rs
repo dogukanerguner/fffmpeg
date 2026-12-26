@@ -1779,14 +1779,10 @@ impl Filter for Tile {
         if inp.width == 0 || inp.height == 0 {
             return Err(Error::arg("tile: input has no size"));
         }
-        // Margins and paddings must sit on the chroma grid.
-        let (hs, vs) = util::chroma_shifts(inp.pix_fmt);
-        let align = |v: usize, s: u32| (v >> s) << s;
-        let (mx, my) = (align(self.margin, hs), align(self.margin, vs));
-        let (px, py) = (align(self.padding, hs), align(self.padding, vs));
-        self.cell = (inp.width + px, inp.height + py);
-        let w = 2 * mx + self.cols * inp.width + (self.cols - 1) * px;
-        let h = 2 * my + self.rows * inp.height + (self.rows - 1) * py;
+        // (nothing is rounded to the chroma grid: the picture is as large as was asked for)
+        self.cell = (inp.width + self.padding, inp.height + self.padding);
+        let w = 2 * self.margin + self.cols * inp.width + (self.cols - 1) * self.padding;
+        let h = 2 * self.margin + self.rows * inp.height + (self.rows - 1) * self.padding;
         let (w, h) = util::check_dims(w as i64, h as i64, "tile")?;
         self.out = (w, h);
         self.canvas = None;
@@ -1817,10 +1813,9 @@ impl Filter for Tile {
             util::fill_frame(&mut c, &fill);
             self.canvas = Some(c);
         }
-        let (hs, vs) = util::chroma_shifts(f.format);
         let (col, row) = (self.count % self.cols, self.count / self.cols);
-        let x = ((self.margin >> hs) << hs) + col * self.cell.0;
-        let y = ((self.margin >> vs) << vs) + row * self.cell.1;
+        let x = self.margin + col * self.cell.0;
+        let y = self.margin + row * self.cell.1;
         util::blit(self.canvas.as_mut().unwrap(), &f, x, y);
         self.count += 1;
         if self.count >= self.nb_frames {

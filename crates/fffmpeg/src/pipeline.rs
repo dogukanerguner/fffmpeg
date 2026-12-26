@@ -676,6 +676,18 @@ fn resolve_stream_spec(inputs: &[InputFile], spec: &str) -> Result<Vec<(usize, u
         .collect())
 }
 
+/// The stream an input label of a filter graph names. A label that names no stream but a
+/// file, or nothing at all (`[foo]`), stands for any stream of that file, or the first.
+fn resolve_label(inputs: &[InputFile], label: &str) -> Result<Vec<(usize, usize)>> {
+    let digits = label.bytes().take_while(u8::is_ascii_digit).count();
+    let file = if digits == 0 { "0" } else { &label[..digits] };
+    let rest = label[digits..].trim_start_matches(':');
+    let known = rest.split(':').next().is_some_and(|k| {
+        k.parse::<usize>().is_ok() || matches!(k, "" | "v" | "V" | "a" | "s" | "d" | "t" | "m" | "p" | "i" | "u" | "#")
+    });
+    resolve_stream_spec(inputs, &if known { format!("{file}:{rest}") } else { file.to_string() })
+}
+
 /// `-map 0:m:language:fra` and `-map 0:a:m:language:fra`: streams of a file selected by a
 /// tag (and optionally a type before it). `None` when the specifier is not of this form.
 fn map_by_metadata(inputs: &[InputFile], spec: &str) -> Option<Vec<(usize, usize)>> {
@@ -870,8 +882,8 @@ fn build_plan(
         let mut ins = Vec::new();
         for gi in &graph.inputs {
             let found = match &gi.label {
-                Some(label) => {
-                    let cands = resolve_stream_spec(inputs, label).map_err(|_| {
+                Some(label) if label != "in" => {
+                    let cands = resolve_label(inputs, label).map_err(|_| {
                         unbound(format!(
                             "{} Invalid file index {} in filtergraph description {desc}.",
                             ctx(&format!("fc#{fc}")),
@@ -894,7 +906,7 @@ fn build_plan(
                         ))
                     })?
                 }
-                None => {
+                _ => {
                     let mut pick = None;
                     'outer: for (f, inp) in inputs.iter().enumerate() {
                         for (s, st) in inp.streams.iter().enumerate() {
@@ -3310,17 +3322,6 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
             None => vec![frame],
         };
         for mut f in frames {
-            let tb = f.time_base();
-            if let Some(start) = f.pts().map(|p| rescale(p, tb, Rational::MICROS)) {
-                let length = match &f {
-                    Frame::Audio(a) => a.samples() as i64 * 1_000_000 / a.sample_rate.max(1) as i64,
-                    Frame::Video(v) => rescale(v.duration.max(0), tb, Rational::MICROS),
-                };
-                fed_end = fed_end.max(Some(start + length));
-                if job.shortest {
-                    let _ = tx.send(MuxMsg::Fed(job.out_index, start + length));
-                }
-            }
             // `-frames:a N` counts the frames ffmpeg would have seen, not our merged blocks
             let mut last = false;
             if let (Frame::Audio(a), Some(max)) = (&mut f, job.max_frames) {
@@ -3341,6 +3342,17 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                 audio_frames += lens.len().min(left) as u64;
                 if a.samples() == 0 {
                     break 'recv;
+                }
+            }
+            let tb = f.time_base();
+            if let Some(start) = f.pts().map(|p| rescale(p, tb, Rational::MICROS)) {
+                let length = match &f {
+                    Frame::Audio(a) => a.samples() as i64 * 1_000_000 / a.sample_rate.max(1) as i64,
+                    Frame::Video(v) => rescale(v.duration.max(0), tb, Rational::MICROS),
+                };
+                fed_end = fed_end.max(Some(start + length));
+                if job.shortest {
+                    let _ = tx.send(MuxMsg::Fed(job.out_index, start + length));
                 }
             }
             match encode_frame(&job, f, info.as_ref(), src_fmt, &mut st, &mut tx, shared) {
@@ -3520,6 +3532,8 @@ struct MuxJob {
     metadata: Metadata,
     chapters: Vec<Chapter>,
     shortest: bool,
+    /// Per stream: the others stop where it ends (`-shortest`, or `-frames` on it).
+    limiting: Vec<bool>,
     sparse: Vec<bool>,
     /// Per stream: copied rather than encoded.
     copied: Vec<bool>,
@@ -3740,7 +3754,9 @@ impl MuxState {
                 // where it starts; a copied stream is over at the first packet past it.
                 let start = p.pts_or_dts().map_or(t, |v| rescale(v, p.time_base, Rational::MICROS));
                 let audio = self.kinds.get(fi) == Some(&1);
-                let over = if audio {
+                // (where `-frames` ended it, video goes by the end of a picture too)
+                let by_count = !self.job.limiting.iter().all(|l| *l);
+                let over = if audio || (by_count && self.kinds.get(fi) == Some(&0)) {
                     start + rescale(p.duration.max(0), p.time_base, Rational::MICROS) > e
                 } else {
                     start >= e
@@ -3907,7 +3923,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
             }
             MuxMsg::End(i, fed_end) => {
                 m.ended[i] = true;
-                if m.job.shortest && !m.job.sparse[i] && !m.cut[i] {
+                if m.job.limiting[i] && !m.job.sparse[i] && !m.cut[i] {
                     // where the stream ends: the end of its last pictures / samples
                     let end_of = |p: &Packet| {
                         p.pts_or_dts().map(|t| rescale(t + p.duration.max(0), p.time_base, Rational::MICROS))
@@ -3948,11 +3964,14 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
         m.job.muxer.write_trailer().map_err(|e| annotate(&m.job.url, e))?;
     }
     if !m.empty && m.written == 0 && !shared.failed.load(Ordering::SeqCst) {
-        // streams were set up, but nothing came
-        log_warn!(
-            "{} Output file is empty, nothing was encoded(check -ss / -t / -frames parameters if used)",
-            crate::fail::ctx(&format!("out#{}/{}", m.job.index, m.job.format_name))
-        );
+        // streams were set up, but nothing came (a FLAC encoder always closes with a packet
+        // of its own in ffmpeg, which is not nothing)
+        let c = crate::fail::ctx(&format!("out#{}/{}", m.job.index, m.job.format_name));
+        if m.job.copied.iter().all(|c| *c) {
+            log_warn!("{c} Output file is empty, nothing was encoded");
+        } else if !m.params.iter().any(|p| p.codec_id == CodecId::Flac) {
+            log_warn!("{c} Output file is empty, nothing was encoded(check -ss / -t / -frames parameters if used)");
+        }
         if m.job.abort_empty {
             shared.late_code.store(234, Ordering::SeqCst);
         }
@@ -4279,6 +4298,14 @@ fn run_plan(
         .unwrap_or(0);
     let mux_cap = if biggest_picture == 0 { 256 } else { ((8 << 20) / biggest_picture).clamp(2, 256) };
     let abort_on = |flag: &str| cl.globals("abort_on").iter().any(|v| v.split(['+', ',']).any(|f| f.trim() == flag));
+    // Streams that end the output for the others: all of them with `-shortest`, and those
+    // whose number of frames is limited (`-frames:v 10` keeps the audio of ten pictures).
+    let limiting = |o: &OutputPlan| -> Vec<bool> {
+        let several = o.streams.iter().filter(|s| s.media != MediaType::Attachment).count() > 1;
+        let shortest = o.fo.flag("shortest");
+        o.streams.iter().map(|s| shortest || (several && o.fo.get_for("frames", s.ident).is_some())).collect()
+    };
+    let limited = |o: &OutputPlan| limiting(o).contains(&true);
     for o in &outputs {
         setup.set(o.index);
         let (tx, rx) = batch_channel::<MuxMsg>(mux_cap);
@@ -4372,7 +4399,7 @@ fn run_plan(
         if let Some(t) = metadata.get_ci("creation_time").map(str::to_string) {
             metadata.set_reordering("creation_time", t);
         }
-        let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
+        let mut chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
             Some(i) if i < 0 => Vec::new(),
             Some(i) => inputs.get(i as usize).map(|inp| cut_chapters(inp, o)).unwrap_or_default(),
             None => inputs
@@ -4381,6 +4408,15 @@ fn run_plan(
                 .map(|inp| cut_chapters(inp, o))
                 .unwrap_or_default(),
         };
+        for m in o.fo.all("metadata") {
+            // `-metadata:c:0 title=...`: a tag of one chapter
+            let index = m.spec.strip_prefix("c:").and_then(|i| i.parse::<usize>().ok());
+            let Some(chapter) = index.and_then(|i| chapters.get_mut(i)) else { continue };
+            match m.value.split_once('=') {
+                Some((k, v)) if k.eq_ignore_ascii_case("title") => chapter.title = v.to_string(),
+                _ => log_warn!("-metadata:{} {}: chapters only have a title here; ignored.", m.spec, m.value),
+            }
+        }
         let sparse: Vec<bool> =
             o.streams.iter().map(|s| !matches!(s.media, MediaType::Video | MediaType::Audio)).collect();
         mux_jobs.push((
@@ -4392,7 +4428,8 @@ fn run_plan(
                 nstreams: o.streams.len(),
                 metadata,
                 chapters,
-                shortest: o.fo.flag("shortest"),
+                shortest: limited(o),
+                limiting: limiting(o),
                 sparse,
                 copied: o.streams.iter().map(|s| s.encoder.is_none()).collect(),
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
@@ -4431,6 +4468,12 @@ fn run_plan(
                     Some("make_zero" | "2") => TsShift::MakeZero,
                     Some("make_non_negative" | "1") => TsShift::NonNegative,
                     Some("disabled" | "0") => TsShift::Disabled,
+                    // no edit list to hold what lies in front of zero
+                    _ if matches!(o.format.name, "mp4" | "mov" | "ipod" | "3gp" | "3g2")
+                        && o.fo.get("use_editlist") == Some("0") =>
+                    {
+                        TsShift::NonNegative
+                    }
                     _ => TsShift::Auto,
                 },
                 pts_only: matches!(o.format.name, "matroska" | "webm"),
@@ -4786,7 +4829,7 @@ fn run_plan(
                         signal_range: matches!(o.format.name, "matroska" | "webm"),
                         threads,
                         primary_video,
-                        shortest: o.fo.flag("shortest"),
+                        shortest: limited(o),
                         out_stop: out_stops[o.index].clone(),
                         reg,
                     };

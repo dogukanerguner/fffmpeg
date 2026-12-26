@@ -565,18 +565,34 @@ fn frame_secs(f: &Frame) -> Option<f64> {
     f.pts().map(|p| p as f64 * f.time_base().as_f64())
 }
 
-/// The options of ffmpeg's filters, one filter to a line: `name option option ...`.
+/// The options of ffmpeg's filters in their order, one filter to a line:
+/// `name option option/alias ...`.
 const FILTER_OPTIONS: &str = include_str!("filter_options.txt");
+
+fn filter_options(filter: &str) -> Option<impl Iterator<Item = &'static str>> {
+    let mut lines = FILTER_OPTIONS.lines().map(|l| l.split(' '));
+    lines.find_map(|mut l| (l.next() == Some(filter)).then_some(l))
+}
+
+/// What arguments without a name stand for, one after the other: ffmpeg's order, with the
+/// spelling the filter here knows where it says so (`known`).
+fn positional_names(filter: &str, known: &'static [&'static str]) -> Vec<&'static str> {
+    match filter_options(filter) {
+        Some(all) => all
+            .map(|group| group.split('/').find(|n| known.contains(n)).or(group.split('/').next()).unwrap_or(group))
+            .collect(),
+        None => known.to_vec(),
+    }
+}
 
 /// An option the filter did not ask for: an error, as in ffmpeg, unless ffmpeg's filter has
 /// it. Then it is something missing here, which must not pass in silence either.
-fn check_options(filter: &str, opts: &fffmpeg_core::Options, positional: &[&str], read: &[String]) -> Result<()> {
+fn check_options(filter: &str, opts: &fffmpeg_core::Options, read: &[String]) -> Result<()> {
     let given: Vec<String> = opts.iter().map(|(k, _)| k.to_string()).collect();
-    let unread = given.iter().filter(|k| !read.contains(k) && !positional.contains(&k.as_str()));
+    let unread = given.iter().filter(|k| !read.contains(k));
     for key in unread {
-        let mut lines = FILTER_OPTIONS.lines().map(|l| l.split(' '));
-        let Some(mut known) = lines.find_map(|mut l| (l.next() == Some(filter)).then_some(l)) else { continue };
-        if !known.any(|k| k == key) {
+        let Some(mut known) = filter_options(filter) else { continue };
+        if !known.any(|group| group.split('/').any(|k| k == key)) {
             return Err(Error::not_found(format!(
                 "{} Error applying option '{key}' to filter '{filter}': Option not found",
                 crate::fail::ctx("fc#-1")
@@ -635,10 +651,11 @@ impl Graph {
                     unnamed_option(whole, pf, None)
                         .unwrap_or_else(|| Error::not_found(format!("no such filter: '{}'", pf.name)))
                 })?;
-                if let Some(e) = unnamed_option(whole, pf, Some(desc.positional)) {
+                let positional = positional_names(&pf.name, desc.positional);
+                if let Some(e) = unnamed_option(whole, pf, Some(&positional)) {
                     return Err(e);
                 }
-                let mut opts = fffmpeg_core::registry::parse_filter_args(&pf.args, desc.positional);
+                let mut opts = fffmpeg_core::registry::parse_filter_args(&pf.args, &positional);
                 // timeline editing is the graph's business
                 let enable = match opts.remove("enable") {
                     Some(e) => {
@@ -656,7 +673,7 @@ impl Graph {
                 };
                 let (filter, read) = fffmpeg_core::options::record_options(|| (desc.make)(&opts));
                 if let Some(read) = read {
-                    check_options(&pf.name, &opts, desc.positional, &read)?;
+                    check_options(&pf.name, &opts, &read)?;
                 }
                 let filter = filter.map_err(|e| match e {
                     Error::NotFound(m) => Error::NotFound(m),
@@ -1111,6 +1128,18 @@ impl Graph {
         let info = |v: &[Option<LinkInfo>], p: usize| v.get(p).cloned().flatten();
         let yuv = |p: usize| info(&node.fed, p).filter(|l| l.pix_fmt.is_yuv());
         if !pads.iter().any(|p| yuv(*p).is_some_and(|l| l.color.is_full())) {
+            // what is not marked joins what is: all of it is limited range then
+            let range = |p: usize| yuv(p).map(|l| l.color.range);
+            if pads.iter().any(|p| range(*p) == Some(ColorRange::Limited)) {
+                let open: Vec<usize> =
+                    pads.iter().copied().filter(|p| range(*p) == Some(ColorRange::Unspecified)).collect();
+                for p in open {
+                    self.nodes[i].in_range[p] = Some(ColorRange::Limited);
+                    if let Some(l) = &mut self.nodes[i].in_info[p] {
+                        l.color.range = ColorRange::Limited;
+                    }
+                }
+            }
             return false;
         }
         let open: Vec<Option<Vec<usize>>> = pads.iter().map(|p| self.scaler_before(i, *p)).collect();
@@ -1296,6 +1325,8 @@ impl Graph {
                         exp.width, exp.height, v.width, v.height
                     )));
                 }
+                let mark =
+                    matches!(t, Target::Node(n, pad) if self.nodes[n].in_range[pad] == Some(ColorRange::Limited));
                 let range = match t {
                     Target::Output(o) if self.outputs[o].full_range => Some(ColorRange::Full),
                     Target::Node(n, pad) => self.nodes[n].in_range[pad],
@@ -1305,14 +1336,18 @@ impl Graph {
                     let full = *r == ColorRange::Full;
                     exp.pix_fmt.is_yuv() && if v.format.is_yuv() { v.color.is_full() != full } else { full }
                 });
-                if let Some(range) = range {
+                let mut v = if let Some(range) = range {
                     let color = ColorInfo { range, ..ColorInfo::UNSPECIFIED };
-                    Ok(Frame::Video(pixconv::convert_with(&v, exp.pix_fmt, color)?))
+                    pixconv::convert_with(&v, exp.pix_fmt, color)?
                 } else if v.format != exp.pix_fmt {
-                    Ok(Frame::Video(pixconv::convert(&v, exp.pix_fmt)?))
+                    pixconv::convert(&v, exp.pix_fmt)?
                 } else {
-                    Ok(Frame::Video(v))
+                    v
+                };
+                if mark && v.format.is_yuv() && v.color.range == ColorRange::Unspecified {
+                    v.color.range = ColorRange::Limited;
                 }
+                Ok(Frame::Video(v))
             }
             Frame::Audio(mut a) => {
                 // Filters work on planar f32 unless they ask for the frames as they are;

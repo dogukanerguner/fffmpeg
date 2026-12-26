@@ -282,6 +282,19 @@ pub fn apply(
         }
         _ => {}
     }
+    // Cover pictures have the frame rate of their clock, and last as long as the file.
+    let length = media.format.duration;
+    for s in &mut media.streams {
+        if s.disposition & super::info::DISP_ATTACHED_PIC != 0 && s.time_base.is_valid() {
+            s.nb_frames = None;
+            if s.r_frame_rate.num == 0 {
+                s.r_frame_rate = Rational::new(s.time_base.den, s.time_base.num);
+            }
+            if s.duration_ts.is_none() {
+                s.duration_ts = length.map(|us| rescale(us, s.time_base.den, s.time_base.num * 1_000_000));
+            }
+        }
+    }
 }
 
 fn estimated(media: &mut Media, d: &dyn Demuxer, name: &str) {

@@ -61,6 +61,8 @@ impl Mode {
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Flags {
+    /// `-use_editlist 0`: tracks begin with their first sample, whenever that is.
+    no_edit_list: bool,
     faststart: bool,
     /// Any fragmented layout.
     fragmented: bool,
@@ -352,6 +354,7 @@ impl Mp4Muxer {
             flags.empty_moov = true;
             flags.separate_moof = true;
         }
+        flags.no_edit_list = opts.get("use_editlist").is_some_and(|v| matches!(v, "0" | "false" | "no" | "n" | "off"));
         if let Some(d) = opts.get_parsed::<i64>("frag_duration")? {
             flags.frag_duration = d.max(0);
         }
@@ -1448,7 +1451,9 @@ impl Mp4Muxer {
                 m,
                 (disp_w << 16, disp_h << 16),
             );
-            if !self.flags.fragmented {
+            if self.flags.no_edit_list {
+                // nothing says where the track belongs
+            } else if !self.flags.fragmented {
                 Self::write_edts(w, empty, seg, media_time);
             } else if self.flags.delay_moov {
                 Self::write_edts(w, empty, 0, media_time);

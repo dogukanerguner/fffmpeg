@@ -171,6 +171,10 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     let mut pending_pics = std::collections::VecDeque::new();
     for pic in pictures {
         let Some(mut st) = pic.to_stream(streams.len()) else { continue };
+        // (ffmpeg lists the kind of picture first here, and last in ID3)
+        if let Some(title) = st.metadata.remove("title") {
+            st.metadata.set("title", title);
+        }
         st.start_time = Some(0);
         st.duration = streams[0].duration.map(|t| rescale(t, streams[0].time_base, st.time_base));
         let mut pkt = Packet::new(st.index, pic.data);
