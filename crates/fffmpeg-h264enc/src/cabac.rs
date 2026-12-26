@@ -360,7 +360,7 @@ mod tests {
             unsafe { d.init(bytes.as_ptr(), bytes.len() - 16) };
             for (i, &(kind, ctx, bin)) in plan.iter().enumerate() {
                 let got = match kind {
-                    0..=10 => d.decode(&mut st[ctx]),
+                    0..=10 => d.decode_x::<false>(&mut st[dec::slot(ctx)]),
                     11..=14 => d.bypass(),
                     _ => {
                         assert_eq!(d.terminate(), 0, "terminate at {i}");
