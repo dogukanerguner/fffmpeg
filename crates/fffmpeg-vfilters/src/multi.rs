@@ -1113,34 +1113,77 @@ fn blend_lut(mode: &str, opacity: f64) -> Option<Vec<u8>> {
     Some(lut)
 }
 
-/// `top = f(top, bottom)` plane by plane through the tables of [`blend_lut`].
-fn blend_planes(top: &mut VideoFrame, bottom: &VideoFrame, luts: &[Option<Vec<u8>>]) {
-    let n = top.format.desc().planes as usize;
-    for p in 0..n.min(top.planes.len()).min(bottom.planes.len()) {
-        let Some(lut) = luts.get(p).and_then(|l| l.as_ref()) else { continue };
-        let rb = top.format.plane_row_bytes(p, top.width);
-        let rows = top.format.plane_height(p, top.height);
-        let (tp, bp) = (&mut top.planes[p], &bottom.planes[p]);
-        let (ts, bs) = (tp.stride, bp.stride);
-        let row = |(y, trow): (usize, &mut [u8])| {
-            let Some(brow) = bp.data.get(y * bs..y * bs + rb) else { return };
-            for (t, &b) in trow[..rb].iter_mut().zip(brow) {
-                *t = lut[((*t as usize) << 8) | b as usize];
+const BLEND_VARS: &[&str] = &["X", "Y", "W", "H", "SW", "SH", "T", "N", "A", "B", "TOP", "BOTTOM"];
+
+/// Mode, opacity and expression of the four components.
+struct BlendParams {
+    modes: [String; 4],
+    opacity: [f64; 4],
+    /// `cN_expr` / `all_expr`: replaces mode and opacity of its component.
+    exprs: [Option<Expr>; 4],
+    luts: Vec<Option<Vec<u8>>>,
+}
+
+impl BlendParams {
+    fn configure(&mut self, fmt: PixelFormat, name: &str) -> Result<()> {
+        let planes = fmt.desc().planes as usize;
+        if self.exprs.iter().any(|e| e.is_some()) && planes == 1 && fmt != PixelFormat::Gray8 {
+            return Err(Error::unsupported(format!("{name}: expressions need a planar pixel format (got {fmt})")));
+        }
+        // Packed formats have one plane holding every component: one mode for all.
+        self.luts = (0..planes).map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)])).collect();
+        Ok(())
+    }
+
+    /// `top = f(top, bottom)` plane by plane; `n` counts the output frames from 0.
+    fn apply(&self, top: &mut VideoFrame, bottom: &VideoFrame, n: i64) {
+        let planes = top.format.desc().planes as usize;
+        let t = top.pts.map_or(f64::NAN, |p| p as f64 * top.time_base.as_f64());
+        for p in 0..planes.min(top.planes.len()).min(bottom.planes.len()) {
+            let rb = top.format.plane_row_bytes(p, top.width);
+            let rows = top.format.plane_height(p, top.height);
+            let (sw, sh) = (rb as f64 / top.width.max(1) as f64, rows as f64 / top.height.max(1) as f64);
+            let (tp, bp) = (&mut top.planes[p], &bottom.planes[p]);
+            let (ts, bs) = (tp.stride, bp.stride);
+            if let Some(e) = &self.exprs[p.min(3)] {
+                // ffmpeg numbers the frames from 1 here and stores the value like a C cast to
+                // uint8 (truncated, wrapping). st()/ld() start afresh on every row; ffmpeg
+                // keeps them per thread slice, which depends on the number of threads.
+                let row = |(y, trow): (usize, &mut [u8])| {
+                    let Some(brow) = bp.data.get(y * bs..y * bs + rb) else { return };
+                    let mut st = fffmpeg_core::expr::ExprState::new();
+                    let mut v = [0.0, y as f64, rb as f64, rows as f64, sw, sh, t, (n + 1) as f64, 0.0, 0.0, 0.0, 0.0];
+                    for (x, (tv, &b)) in trow[..rb].iter_mut().zip(brow).enumerate() {
+                        v[0] = x as f64;
+                        v[8] = *tv as f64;
+                        v[9] = b as f64;
+                        v[10] = v[8];
+                        v[11] = v[9];
+                        let r = e.eval_state(&v, &mut st);
+                        *tv = if r.is_finite() { r as i64 as u8 } else { 0 };
+                    }
+                };
+                tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
+                continue;
             }
-        };
-        if rb * rows >= PAR_PIXELS {
-            tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
-        } else {
-            tp.data.chunks_mut(ts).take(rows).enumerate().for_each(row);
+            let Some(lut) = self.luts.get(p).and_then(|l| l.as_ref()) else { continue };
+            let row = |(y, trow): (usize, &mut [u8])| {
+                let Some(brow) = bp.data.get(y * bs..y * bs + rb) else { return };
+                for (t, &b) in trow[..rb].iter_mut().zip(brow) {
+                    *t = lut[((*t as usize) << 8) | b as usize];
+                }
+            };
+            if rb * rows >= PAR_PIXELS {
+                tp.data.par_chunks_mut(ts).take(rows).enumerate().for_each(row);
+            } else {
+                tp.data.chunks_mut(ts).take(rows).enumerate().for_each(row);
+            }
         }
     }
 }
 
 /// The `cN_mode` / `all_mode` and `cN_opacity` / `all_opacity` options of blend and tblend.
-fn parse_blend_modes(o: &Options, name: &str) -> Result<([String; 4], [f64; 4])> {
-    if ["all_expr", "c0_expr", "c1_expr", "c2_expr", "c3_expr"].iter().any(|k| o.contains(k)) {
-        return Err(Error::unsupported(format!("{name}: per-pixel expressions (*_expr) are not supported")));
-    }
+fn parse_blend_modes(o: &Options, name: &str) -> Result<BlendParams> {
     // Two modes have a second name.
     let canonical = |m: &str| match m {
         "addition128" => "grainmerge".to_string(),
@@ -1149,8 +1192,10 @@ fn parse_blend_modes(o: &Options, name: &str) -> Result<([String; 4], [f64; 4])>
     };
     let all_mode = canonical(get(o, &["all_mode"]).unwrap_or("normal"));
     let all_opacity = util::get_f64(o, &["all_opacity"], 1.0)?;
+    let all_expr = get(o, &["all_expr"]);
     let mut modes: [String; 4] = Default::default();
     let mut opacity = [1.0; 4];
+    let mut exprs: [Option<Expr>; 4] = Default::default();
     for i in 0..4 {
         let m = o.get(&format!("c{i}_mode")).map(canonical).unwrap_or_else(|| all_mode.clone());
         if !BLEND_MODES.contains(&m.as_str()) {
@@ -1158,21 +1203,22 @@ fn parse_blend_modes(o: &Options, name: &str) -> Result<([String; 4], [f64; 4])>
         }
         modes[i] = m;
         opacity[i] = util::get_f64(o, &[&format!("c{i}_opacity")], all_opacity)?.clamp(0.0, 1.0);
+        if let Some(e) = o.get(&format!("c{i}_expr")).or(all_expr) {
+            exprs[i] = Some(Expr::parse(e, BLEND_VARS)?);
+        }
     }
-    Ok((modes, opacity))
+    Ok(BlendParams { modes, opacity, exprs, luts: Vec::new() })
 }
 
 /// `tblend`: every frame blended with its predecessor (the first frame is dropped).
 pub struct TBlend {
-    modes: [String; 4],
-    opacity: [f64; 4],
-    luts: Vec<Option<Vec<u8>>>,
+    params: BlendParams,
     prev: Option<VideoFrame>,
+    n: i64,
 }
 
 pub fn make_tblend(o: &Options) -> Result<Box<dyn Filter>> {
-    let (modes, opacity) = parse_blend_modes(o, "tblend")?;
-    Ok(Box::new(TBlend { modes, opacity, luts: Vec::new(), prev: None }))
+    Ok(Box::new(TBlend { params: parse_blend_modes(o, "tblend")?, prev: None, n: 0 }))
 }
 
 impl Filter for TBlend {
@@ -1185,9 +1231,9 @@ impl Filter for TBlend {
         if !blend_formats().contains(&a.pix_fmt) {
             return Err(Error::unsupported(format!("tblend: unsupported pixel format {}", a.pix_fmt)));
         }
-        let planes = a.pix_fmt.desc().planes as usize;
-        self.luts = (0..planes).map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)])).collect();
+        self.params.configure(a.pix_fmt, "tblend")?;
         self.prev = None;
+        self.n = 0;
         Ok(vec![a.clone()])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
@@ -1197,7 +1243,8 @@ impl Filter for TBlend {
             if prev.format == f.format && (prev.width, prev.height) == (f.width, f.height) {
                 // The current frame is the top layer, its predecessor the bottom one.
                 let mut top = f.clone();
-                blend_planes(&mut top, &prev, &self.luts);
+                self.params.apply(&mut top, &prev, self.n);
+                self.n += 1;
                 out.push((0, Frame::Video(top)));
             }
         }
@@ -1207,9 +1254,8 @@ impl Filter for TBlend {
 }
 
 pub struct Blend {
-    modes: [String; 4],
-    opacity: [f64; 4],
-    luts: Vec<Option<Vec<u8>>>,
+    params: BlendParams,
+    n: i64,
     sync: DualSync,
     format: PixelFormat,
     size: (usize, usize),
@@ -1220,12 +1266,11 @@ fn blend_formats() -> Vec<PixelFormat> {
 }
 
 pub fn make_blend(o: &Options) -> Result<Box<dyn Filter>> {
-    let (modes, opacity) = parse_blend_modes(o, "blend")?;
+    let params = parse_blend_modes(o, "blend")?;
     let (action, shortest) = parse_eof_action(o)?;
     Ok(Box::new(Blend {
-        modes,
-        opacity,
-        luts: Vec::new(),
+        params,
+        n: 0,
         sync: DualSync::new(action, shortest),
         format: PixelFormat::Yuv420p,
         size: (0, 0),
@@ -1240,8 +1285,9 @@ impl Blend {
                 if top.format != bottom.format || (top.width, top.height) != (bottom.width, bottom.height) {
                     return Err(Error::invalid("blend: the two inputs must have the same size and pixel format"));
                 }
-                blend_planes(&mut top, bottom, &self.luts);
+                self.params.apply(&mut top, bottom, self.n);
             }
+            self.n += 1;
             out.push((0, Frame::Video(top)));
         }
         Ok(())
@@ -1274,9 +1320,8 @@ impl Filter for Blend {
         }
         self.format = a.pix_fmt;
         self.size = (a.width, a.height);
-        let planes = a.pix_fmt.desc().planes as usize;
-        // Packed formats have one plane holding every component: one mode for all.
-        self.luts = (0..planes).map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)])).collect();
+        self.params.configure(a.pix_fmt, "blend")?;
+        self.n = 0;
         self.sync.reset();
         Ok(vec![a.clone()])
     }
@@ -2203,7 +2248,20 @@ mod tests {
             assert_eq!(v.len(), 4, "{m}");
         }
         assert!(reg().make_filter("blend", "all_mode=bogus").is_err());
-        assert!(reg().make_filter("blend", "all_expr=A").is_err());
+        assert!(reg().make_filter("blend", "all_expr=A+").is_err());
+        // Expressions: stored like a C cast (truncated, wrapping), N counts from 1, X/Y/W/H
+        // are those of the plane.
+        let mut t = VideoFrame::new(PixelFormat::Yuv420p, 8, 4);
+        t.planes[0].data.fill(200);
+        t.planes[2].data.fill(77);
+        let mut b = t.clone();
+        b.planes[0].data.fill(100);
+        let (_, out) = run_n("blend", "c0_expr=A+B+N+X/2:c1_expr=W+SW*100", &[vec![t.clone()], vec![b]]);
+        let f = &out[0].1;
+        // 200 + 100 + 1 + 3/2 = 302.5 -> 302 -> 46 as a byte.
+        assert_eq!(f.planes[0].data[3], 46);
+        assert_eq!(f.planes[1].data[0], 4 + 50);
+        assert_eq!(f.planes[2].data, t.planes[2].data);
         assert!(reg().make_filter("blend", "all_mode=difference128").is_ok());
         // tblend: frame n over frame n-1, the first frame is dropped.
         let frames: Vec<VideoFrame> = (0..3u8)
