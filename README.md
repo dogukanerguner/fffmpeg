@@ -146,11 +146,70 @@ before `-i`:
 `-fflags +genpts/+igndts/+nobuffer`, `-err_detect`, `-allowed_extensions`, `-protocol_whitelist` and
 `-multiple_requests` are accepted for command line compatibility and have no effect. HLS input plays one
 variant (plus the default alternate audio rendition of its group) rather than exposing every variant as a
-program; timestamps stay continuous across `EXT-X-DISCONTINUITY`. TLS certificates are always verified.
+program; timestamps stay continuous across `EXT-X-DISCONTINUITY`. TLS certificates are verified, unless
+`-tls_verify 0` is given; `-ca_file` replaces the bundled roots.
 
 `fffprobe` supports `-show_format`, `-show_streams`, `-show_packets`, `-show_chapters`,
 `-show_entries`, `-select_streams`, `-count_packets` and the `default`, `json`, `csv`,
 `flat` and `compact` writers.
+
+#### Live streaming (RTMP / RTMPS)
+
+`rtmp://` and `rtmps://` work as outputs (publish), as inputs (play), and with `-listen 1` as the
+server's end for one publisher or one player. To stream a file to YouTube or Twitch:
+
+```sh
+fffmpeg -re -i input.mp4 -c:v libx264 -preset veryfast -b:v 4500k -maxrate 4500k -bufsize 9000k -g 60 \
+        -c:a aac -b:a 128k -ar 44100 -f flv rtmp://a.rtmp.youtube.com/live2/STREAM-KEY
+# encrypted
+fffmpeg ... -f flv rtmps://a.rtmps.youtube.com:443/live2/STREAM-KEY
+# Twitch
+fffmpeg ... -f flv rtmp://live.twitch.tv/app/STREAM-KEY
+# a file around the clock
+fffmpeg -re -stream_loop -1 -i input.mp4 ... -f flv rtmp://...
+# receive one stream, for example from OBS
+fffmpeg -listen 1 -i rtmp://0.0.0.0:1935/live/key -c copy recording.mp4
+```
+
+The protocol is implemented here, in Rust, from the published specifications; TLS is rustls.
+
+* **Codecs:** H.264, AAC and MP3 as ever; HEVC, AV1, VP9, Opus, FLAC, AC-3 and E-AC-3 in Enhanced RTMP's
+  form, which the server has to know. Multitrack is not there.
+* **Options:** `-rtmp_app`, `-rtmp_playpath`, `-rtmp_tcurl`, `-rtmp_flashver`, `-rtmp_live`,
+  `-rtmp_buffer`, `-rtmp_conn`, `-rtmp_pageurl`, `-rtmp_swfurl`, `-rtmp_subscribe`,
+  `-rtmp_enhanced_codecs`, `-rw_timeout` (µs), `-timeout` (seconds to wait for a peer; implies
+  `-listen 1`, as in ffmpeg), `-tcp_nodelay`; `-tls_verify`, `-ca_file`, `-cert_file`, `-key_file`.
+* **Certificates are verified** for `rtmps://`, against the bundled Mozilla roots or `-ca_file`. ffmpeg
+  does not verify them by default. `-tls_verify 0` turns it off, for a self-signed server.
+* **Pacing:** `-re` stays half a second ahead of the clock (ffmpeg's `-readrate_initial_burst`) and
+  catches up at 1.05× after a stall (`-readrate_catchup`). A slow network shows as `speed=` below 1x;
+  data waits in the source, not in memory.
+* **Stopping:** Ctrl-C, or `q` on standard input, ends the stream in good order. A lost connection is an
+  error with a non-zero exit status; there is no automatic reconnection.
+* **Errors** show the server's status code and text. YouTube, Twitch and Facebook answer an unknown
+  stream key by hanging up, which is reported as such. Keys are not written to the verbose log by
+  the protocol, but the output's URL, key included, is printed as ffmpeg prints it.
+
+What this was tested against: ffmpeg 8.1 in all four roles, packet by packet; and in CI
+(`scripts/rtmp-servers.sh`) MediaMTX (rtmp and rtmps), nginx-rtmp and SRS, publishing and pulling.
+At YouTube, Twitch and Facebook only the connection was tried, up to the refusal of a made-up key.
+**A stream with a real key to any of these services has not been run by us.**
+
+Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe's Flash servers,
+user name / password authentication (`rtmp://user:pass@…`).
+
+#### Uploads (HTTP) and UDP
+
+* `-f hls -method PUT https://host/live/index.m3u8` sends every segment and playlist in a request of its
+  own (`PUT` unless `-method` says otherwise); `delete_segments` sends `DELETE`. `-headers`,
+  `-user_agent`, `-tls_verify` and `-ca_file` apply. A refused request ends the job, or with
+  `-ignore_io_errors 1` prints a warning. `single_file`, `append_list` and `-hls_enc` need local files.
+* Any other format that can be written without seeking goes out as one request in chunks:
+  `-f mpegts -method PUT http://host/file.ts` (default `POST`, as in ffmpeg).
+* `-f mpegts udp://host:port` and `-i udp://@:port`, unicast or multicast, with `pkt_size`, `localaddr`,
+  `localport`, `ttl`, `reuse`, `broadcast`, `buffer_size`, `fifo_size` and `timeout` (µs), in the URL
+  query or as options. MPEG-TS is sent as seven whole packets per datagram (1316 bytes) unless `pkt_size`
+  is given; ffmpeg fills 1472 bytes.
 
 #### Sockets (`tcp://`, `unix:`)
 
@@ -483,10 +542,9 @@ This list is long on purpose.
 
 **Missing entirely**
 
-* Network protocols: **input** over `http://`, `https://`, `tcp://` and `unix:` works (see *Network input* and *Sockets* above), including
-  HLS playlists (VOD and live, AES-128). Everything else is missing: no `rtmp://`, `rtsp://`, `srt://`,
-  `udp://` / `rtp://`, no MPEG-DASH (`.mpd`) input, no SAMPLE-AES / DRM, no HTTP/2, and network
-  **output** only over `tcp://` and `unix:` (no TLS or HTTP output; the HLS muxer writes to disk).
+* Network protocols: `rtmp(s)://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
+  sections above). Everything else is missing: no `rtsp://`, `srt://`, `rtp://`, `rist://`, no MPEG-DASH
+  (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no AC-3 /
@@ -513,7 +571,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
 * **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
-  `-find_stream_info`, `-readrate_initial_burst`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
+  `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
   `-shortest_buf_duration`, `-reinit_filter`, `-ignore_unknown`, `-stdin`; the bitstream filters ffmpeg
   inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `null`: the muxers do
   that work). Any other `-bsf` prints a warning and is not applied.

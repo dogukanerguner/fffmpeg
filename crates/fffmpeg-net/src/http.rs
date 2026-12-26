@@ -179,8 +179,8 @@ impl HttpOptions {
         let list: Vec<&str> = self
             .cookies
             .iter()
-            .filter(|c| c.domain.as_deref().map_or(true, |d| host == d || host.ends_with(&format!(".{d}"))))
-            .filter(|c| c.path.as_deref().map_or(true, |p| path.starts_with(p)))
+            .filter(|c| c.domain.as_deref().is_none_or(|d| host == d || host.ends_with(&format!(".{d}"))))
+            .filter(|c| c.path.as_deref().is_none_or(|p| path.starts_with(p)))
             .map(|c| c.pair.as_str())
             .collect();
         (!list.is_empty()).then(|| list.join("; "))

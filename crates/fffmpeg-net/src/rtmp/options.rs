@@ -37,7 +37,7 @@ fn bracketed(host: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Live {
     Any,
-    Live,
+    Now,
     Recorded,
 }
 
@@ -164,7 +164,9 @@ pub fn parse_url(url: &str, options: &Options) -> Result<Target> {
 /// The value of `-rtmp_conn`: `B:1 S:text N:2 O:1 NS:name:text NN:name:3 O:0 Z:`. A type
 /// letter with `N` in front is a named property of the object that is open.
 fn parse_conn(s: &str) -> Result<Vec<Amf>> {
-    let mut stack: Vec<(Option<String>, Vec<(String, Amf)>)> = Vec::new();
+    /// An open object: the name it will have, and its members.
+    type Open = (Option<String>, Vec<(String, Amf)>);
+    let mut stack: Vec<Open> = Vec::new();
     let mut out = Vec::new();
     for item in s.split_whitespace() {
         let wrong = || bad(format_args!("rtmp_conn: cannot read '{item}'"));
@@ -228,7 +230,7 @@ impl RtmpOptions {
         let listen = flag("listen")?.or(flag("rtmp_listen")?).unwrap_or(false) || wait.is_some();
         let live = match options.get("rtmp_live") {
             None | Some("any" | "-2") => Live::Any,
-            Some("live" | "-1") => Live::Live,
+            Some("live" | "-1") => Live::Now,
             Some("recorded") => Live::Recorded,
             Some(v) => match v.parse::<i64>() {
                 Ok(n) if n >= 0 => Live::Recorded,
@@ -324,7 +326,7 @@ mod tests {
         assert_eq!(o.listen_timeout, Some(Duration::from_secs(7)));
         assert_eq!(o.rw_timeout, Some(Duration::from_millis(2500)));
         assert!(!p(&[("timeout", "-1")]).unwrap().listen);
-        assert_eq!(p(&[("rtmp_live", "live")]).unwrap().live, Live::Live);
+        assert_eq!(p(&[("rtmp_live", "live")]).unwrap().live, Live::Now);
         assert_eq!(p(&[("rtmp_live", "0")]).unwrap().live, Live::Recorded);
         assert_eq!(p(&[("rtmp_enhanced_codecs", "hvc1,av01")]).unwrap().fourccs, ["hvc1", "av01"]);
         for (k, v) in [

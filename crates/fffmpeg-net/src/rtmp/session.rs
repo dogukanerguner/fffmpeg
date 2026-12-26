@@ -131,7 +131,7 @@ pub fn play(o: &RtmpOptions) -> io::Result<Conn> {
     let limit = o.rw_timeout.unwrap_or(SETUP_TIMEOUT);
     let mut c = connect(o, false)?;
     let mut id = 2.0;
-    if let Some(name) = o.subscribe.as_ref().or(Some(&o.target.playpath).filter(|_| o.live == Live::Live)) {
+    if let Some(name) = o.subscribe.as_ref().or((o.live == Live::Now).then_some(&o.target.playpath)) {
         // Some content networks deliver a live stream only after this.
         c.queue_command(0, &[Amf::str("FCSubscribe"), Amf::Number(id), Amf::Null, Amf::str(name)]);
         id += 1.0;
@@ -141,7 +141,7 @@ pub fn play(o: &RtmpOptions) -> io::Result<Conn> {
     let stream = created(&mut c, limit, id)?;
     let start = match o.live {
         Live::Any => -2000.0,
-        Live::Live => -1000.0,
+        Live::Now => -1000.0,
         Live::Recorded => 0.0,
     };
     let name = Amf::str(&o.target.playpath);
@@ -256,7 +256,7 @@ pub fn ends_input(i: &Incoming) -> io::Result<bool> {
                 return Ok(true);
             }
             match fatal_status(c) {
-                Some(why) => Err(io::Error::new(io::ErrorKind::Other, format!("the server ended the stream: {why}"))),
+                Some(why) => Err(io::Error::other(format!("the server ended the stream: {why}"))),
                 None => Ok(false),
             }
         }

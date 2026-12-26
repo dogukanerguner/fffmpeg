@@ -421,7 +421,7 @@ mod tests {
         let port = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let url = format!("udp://127.0.0.1:{port}");
         let mut input = open_input(&url, &opts(&[("timeout", "500000")])).unwrap();
-        let data: Vec<u8> = (0..20_000u32).map(|i| (i * 31 >> 3) as u8).collect();
+        let data: Vec<u8> = (0..20_000u32).map(|i| ((i * 31) >> 3) as u8).collect();
         let mut out = open_output(&url, &opts(&[])).unwrap();
         out.write(&data).unwrap();
         drop(out);

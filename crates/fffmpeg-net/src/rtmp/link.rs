@@ -84,7 +84,7 @@ pub fn context(what: impl std::fmt::Display, e: io::Error) -> io::Error {
 }
 
 fn stopped() -> io::Error {
-    io::Error::new(io::ErrorKind::Other, "stopped while waiting for the connection")
+    io::Error::other("stopped while waiting for the connection")
 }
 
 fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -92,11 +92,11 @@ fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         .to_socket_addrs()
         .map_err(|e| {
             // The resolver's errors have no useful kind; ffmpeg reports an I/O error.
-            io::Error::new(io::ErrorKind::Other, format!("failed to resolve host '{host}': {e}"))
+            io::Error::other(format!("failed to resolve host '{host}': {e}"))
         })?
         .collect();
     if addrs.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::Other, format!("host '{host}' has no address")));
+        return Err(io::Error::other(format!("host '{host}' has no address")));
     }
     Ok(addrs)
 }

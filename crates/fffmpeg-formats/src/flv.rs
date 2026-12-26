@@ -817,7 +817,10 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         let ready = d.video.as_ref().map_or(true, Track::ready) && d.audio.as_ref().map_or(true, Track::ready);
         let all_present = (!want_video || d.video.is_some()) && (!want_audio || d.audio.is_some());
         let any = d.video.is_some() || d.audio.is_some();
-        if any && ready && all_present && (want_video || want_audio || tags >= 64) {
+        // Where a live stream starts is only known from its first packets.
+        let started = d.input.is_seekable()
+            || (0..d.streams.len()).all(|i| d.queue.iter().any(|p| p.stream_index == i && p.pts.is_some()));
+        if any && ready && started && all_present && (want_video || want_audio || tags >= 64) {
             break;
         }
         // A live source is not waited for longer than this for what it announced (or did

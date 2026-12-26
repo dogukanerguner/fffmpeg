@@ -365,7 +365,7 @@ impl Conn {
                 Ok(Incoming::Command(c)) => c,
                 Ok(Incoming::Closed) => {
                     return Err(if fffmpeg_core::io::interrupted() {
-                        io::Error::new(io::ErrorKind::Other, "stopped while waiting for the server")
+                        io::Error::other("stopped while waiting for the server")
                     } else {
                         io::Error::new(
                             io::ErrorKind::ConnectionAborted,

@@ -12,7 +12,8 @@ set -u
 FF=$(realpath "$1"); shift
 SERVERS=${*:-mediamtx nginx srs}
 W=$(mktemp -d); cd "$W" || exit 2
-SECS=10
+SECS=10 # published
+PULL=6  # pulled back meanwhile
 fail=0
 say() { echo "$*"; }
 bad() { echo "FAIL: $*"; fail=1; }
@@ -25,32 +26,33 @@ chmod 644 server.key server.crt
 
 wait_port() { for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null && return 0; sleep 0.2; done; return 1; }
 
-# check NAME FILE: H.264 and AAC, decodes cleanly, at least 6 of the 10 seconds
+# check NAME FILE: H.264 and AAC, decodes cleanly, the seconds that were asked for
 check() {
   local c v a
   c=$(ffprobe -v error -count_packets -show_entries stream=codec_name,nb_read_packets -of csv=p=0 "$2" | sort | tr '\n' ' ')
   v=$(echo "$c" | tr ' ' '\n' | sed -n 's/^h264,//p'); a=$(echo "$c" | tr ' ' '\n' | sed -n 's/^aac,//p')
-  if [ "${v:-0}" -lt $((SECS * 18)) ] || [ "${v:-0}" -gt $((SECS * 30 + 1)) ] || [ "${a:-0}" -lt $((SECS * 25)) ]; then
+  if [ "${v:-0}" -lt $((PULL * 30 - 2)) ] || [ "${v:-0}" -gt $((PULL * 30 + 4)) ] || [ "${a:-0}" -lt $((PULL * 42)) ]; then
     bad "$1: got '$c'"; return
   fi
   local e; e=$(ffmpeg -v error -i "$2" -f null - 2>&1)
   [ -z "$e" ] || { bad "$1: decoding: $(echo "$e" | head -3)"; return; }
   # presentation times without holes: consecutive pictures a frame apart
   local gap; gap=$(ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 "$2" | sort -n |
-    awk 'NR>1 && $1-p>m {m=$1-p} {p=$1} END {print (m<0.04)?"ok":m}')
-  [ "$gap" = ok ] || { bad "$1: a gap of $gap s"; return; }
+    awk 'NR>1 && $1-p>0.04 {g=g " " p "-" $1 " (" NR ")"} {p=$1} END {print g==""?"ok":g " of " NR}')
+  [ "$gap" = ok ] || { bad "$1: holes at $gap"; return; }
   say "ok   $1: video $v, audio $a packets"
 }
 
 # run NAME PUBLISHER PUBLISH_ARGS PUBLISH_URL PLAYER PLAY_URL
 run() {
   local name=$1 pub=$2 args=$3 to=$4 play=$5 from=$6
-  $pub -hide_banner -v error -nostdin -re -i src.mp4 $args -f flv "$to" 2> pub.log & local p=$!
+  timeout -k 5 60 $pub -hide_banner -v error -nostdin -re -i src.mp4 $args -f flv "$to" 2> pub.log & local p=$!
   sleep 1.5
-  timeout 40 $play -hide_banner -v error -nostdin -y -i "$from" -t $SECS -c copy out.flv 2> play.log & local q=$!
+  timeout -k 5 30 $play -hide_banner -v error -nostdin -y -i "$from" -t $PULL -c copy out.flv 2> play.log & local q=$!
   wait $p; local rp=$?
-  sleep 1; kill -INT $q 2>/dev/null; wait $q
+  wait $q; local rq=$?
   [ $rp = 0 ] || { bad "$name: publisher exit $rp: $(tail -3 pub.log)"; return; }
+  [ $rq = 0 ] || { bad "$name: player exit $rq: $(tail -3 play.log)"; return; }
   check "$name" out.flv || true
 }
 
@@ -84,12 +86,18 @@ for s in $SERVERS; do
 worker_processes 1;
 error_log /dev/stderr info;
 events { worker_connections 64; }
-rtmp { server { listen 1935; chunk_size 4096; application live { live on; record off; } } }
+rtmp { server { listen 1935; chunk_size 4096; application live { live on; record off; publish_notify on; } } }
 CONF
     docker run -d --rm --name rt-nginx -p 19351:1935 -v "$W/nginx.conf:/etc/nginx/nginx.conf:ro" \
       tiangolo/nginx-rtmp:latest > /dev/null || { bad "$s does not start"; continue; }
     wait_port 19351
     suite nginx-rtmp 19351 live
+    # the end of the stream ends the player
+    "$FF" -v error -nostdin -re -i src.mp4 -t 5 -c copy -f flv rtmp://127.0.0.1:19351/live/e1 2> pub.log & p=$!
+    sleep 1.5
+    timeout -k 5 30 "$FF" -v error -nostdin -y -i rtmp://127.0.0.1:19351/live/e1 -c copy out.flv 2> play.log; r=$?
+    wait $p
+    [ $r = 0 ] && say "ok   nginx-rtmp: the player ends with the stream" || bad "player at the end of the stream: exit $r: $(tail -3 play.log)"
     # an application that does not exist: refused, with an exit status
     $FF -v error -i src.mp4 -c copy -f flv rtmp://127.0.0.1:19351/nosuchapp/x 2> refuse.log
     r=$?; [ $r != 0 ] && say "ok   nginx-rtmp: wrong application, exit $r: $(head -1 refuse.log | cut -c1-160)" || bad "wrong application accepted"
