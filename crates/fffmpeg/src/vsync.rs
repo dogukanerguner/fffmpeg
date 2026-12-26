@@ -41,6 +41,7 @@ impl Mode {
     pub fn for_format(name: &str) -> Mode {
         match name {
             "null" => Mode::Passthrough,
+            "ipod" | "3gp" | "3g2" | "psp" | "f4v" | "ismv" => Mode::Vfr,
             "avi" | "mp4" | "mov" | "matroska" | "webm" | "mpegts" | "flv" | "gif" | "nut" | "framecrc"
             | "framemd5" | "framehash" | "webp" | "apng" | "ogg" | "asf" => Mode::Vfr,
             _ => Mode::Cfr,
