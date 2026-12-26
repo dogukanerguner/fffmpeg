@@ -126,7 +126,6 @@ flavour_factory!(
     create_ipod => "m4a",
     create_3gp => "3gp",
     create_3g2 => "3g2",
-    create_psp => "mp4",
     create_f4v => "f4v",
     create_ismv => "ismv",
 );
@@ -619,6 +618,7 @@ impl Mp4Muxer {
             let mut patches: Vec<(usize, u64)> = Vec::new();
             let seq = self.sequence;
             let base_moof = self.flags.default_base_moof;
+            let ismv = self.mode == Mode::Ismv;
             let mut data_off = 0u64;
             w.bx(b"moof", |w| {
                 w.full(b"mfhd", 0, 0, |w| w.u32(seq));
@@ -674,7 +674,9 @@ impl Mp4Muxer {
                             }
                             w.u32(rest_flags);
                         });
-                        w.full(b"tfdt", 1, 0, |w| w.u64(tfdt));
+                        if !ismv {
+                            w.full(b"tfdt", 1, 0, |w| w.u64(tfdt));
+                        }
                         let mut rf = 0x1u32;
                         if !uniform_dur {
                             rf |= 0x100;
@@ -712,6 +714,18 @@ impl Mp4Muxer {
                                 }
                             }
                         });
+                        if ismv {
+                            // PIFF TfxdBox: absolute time and duration of the fragment.
+                            w.bx(b"uuid", |w| {
+                                w.bytes(&[
+                                    0x6d, 0x1d, 0x9b, 0x05, 0x42, 0xd5, 0x44, 0xe6, 0x80, 0xe2, 0x14, 0x1d, 0xaf, 0xf7,
+                                    0x57, 0xb2,
+                                ]);
+                                w.u32(0x0100_0000);
+                                w.u64(tfdt);
+                                w.u64(durations.iter().map(|d| *d as u64).sum());
+                            });
+                        }
                     });
                     data_off += t.buf.len() as u64;
                 }
@@ -935,7 +949,8 @@ impl Mp4Muxer {
                 w.u32(disp_w << 16);
                 w.u32(disp_h << 16);
             });
-            if empty > 0 || media_time != 0 {
+            // (Smooth Streaming has no edit lists: the fragments carry absolute times.)
+            if (empty > 0 || media_time != 0) && self.mode != Mode::Ismv {
                 w.bx(b"edts", |w| {
                     let seg = if frag { 0 } else { seg };
                     let v1 = seg > u32::MAX as u64 || empty > u32::MAX as u64 || media_time > i32::MAX as i64;
@@ -972,7 +987,11 @@ impl Mp4Muxer {
                         w.u32(t.timescale);
                         w.u32(media_duration as u32);
                     }
-                    w.u16(codec::language_to_code(t.stream.language().unwrap_or("und")));
+                    // QuickTime has its own code for "unspecified".
+                    w.u16(match t.stream.language() {
+                        None | Some("und") if self.mode == Mode::Mov => 0x7fff,
+                        lang => codec::language_to_code(lang.unwrap_or("und")),
+                    });
                     w.u16(0);
                 });
                 let (handler, default_name): (&[u8; 4], &str) = match p.media_type {
@@ -1750,6 +1769,8 @@ impl Muxer for Mp4Muxer {
             self.check_codec(p)?;
             let mut params = p.clone();
             let timescale: u32 = match p.media_type {
+                // Smooth Streaming counts in 100 ns units.
+                _ if self.mode == Mode::Ismv => 10_000_000,
                 MediaType::Audio => {
                     if p.codec_id == CodecId::Opus {
                         48000

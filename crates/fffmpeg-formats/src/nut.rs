@@ -1811,6 +1811,45 @@ mod tests {
         assert_eq!(d.read_packet().unwrap().pts, Some(0));
     }
 
+    /// The system ffprobe reads what the muxer writes, without complaints. Skipped when
+    /// ffprobe is not installed.
+    #[test]
+    fn ffprobe_reads_our_files() {
+        let found = std::process::Command::new("ffprobe").arg("-version").output();
+        if !found.is_ok_and(|o| o.status.success()) {
+            eprintln!("ffprobe not found: skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("fffmpeg-nut-interop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.nut");
+        std::fs::write(&path, mux_sample(300)).unwrap();
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "warning", "-count_packets", "-show_entries"])
+            .arg("stream=codec_name,nb_read_packets:format=duration:format_tags=title,artist")
+            .args(["-of", "default=nw=1"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        // (ffmpeg always notes that it guessed the channel layout of PCM in NUT.)
+        let complaints: Vec<&str> = err.lines().filter(|l| !l.contains("Guessed Channel Layout")).collect();
+        assert!(complaints.is_empty(), "{err}");
+        for want in [
+            "codec_name=rawvideo",
+            "codec_name=pcm_s16le",
+            "nb_read_packets=300",
+            "duration=11.960000",
+            "TAG:title=T",
+            "TAG:artist=A",
+        ] {
+            assert!(text.contains(want), "missing {want} in:\n{text}");
+        }
+    }
+
     #[test]
     fn reordered_video_gets_dts() {
         let mut d = NutDemuxer {

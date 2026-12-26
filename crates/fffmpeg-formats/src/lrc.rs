@@ -109,6 +109,11 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     if cues.is_empty() && !text.trim().is_empty() && metadata.is_empty() {
         return Err(Error::invalid("lrc: no lyrics found"));
     }
+    // A line stays until the next one; the last has no known end.
+    cues.sort_by_key(|c| c.start);
+    for i in 0..cues.len().saturating_sub(1) {
+        cues[i].end = cues[i + 1].start;
+    }
     Ok(Box::new(Lrc { demuxer: CueDemuxer::new(CodecId::Text, Vec::new(), cues), metadata }))
 }
 
