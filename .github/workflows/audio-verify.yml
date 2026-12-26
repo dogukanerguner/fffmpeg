@@ -34,7 +34,15 @@ jobs:
         run: |
           case "$RUNNER_OS" in
             Linux) sudo apt-get update && sudo apt-get install -y ffmpeg nasm pkg-config ;;
-            macOS) brew install ffmpeg ;;
+            macOS)
+              if [ "$(uname -m)" = x86_64 ]; then
+                # no bottle for Intel: a static build of the current release
+                curl -sfL -o ff.zip "https://evermeet.cx/ffmpeg/getrelease/zip"
+                mkdir -p "$HOME/ff/bin" && unzip -o -q ff.zip -d "$HOME/ff/bin" && rm ff.zip
+                echo "$HOME/ff/bin" >> "$GITHUB_PATH"
+              else
+                brew install ffmpeg
+              fi ;;
           esac
           a="${{ matrix.asset }}"
           if [ -n "$a" ]; then
