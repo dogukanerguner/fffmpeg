@@ -230,7 +230,7 @@ impl<'a> MbEnc<'a> {
         if self.rdoq {
             crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.ctx, RDOQ_K)
         } else {
-            quant(c, mf, q.bias << 1, q.shift + 1)
+            pixel::quant64(c, mf, q.bias << 1, q.shift + 1)
         }
     }
 

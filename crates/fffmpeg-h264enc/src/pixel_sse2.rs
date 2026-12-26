@@ -3,6 +3,7 @@
 //! to the reference.
 use crate::frame::Plane;
 use crate::pixel::scalar;
+use crate::pixel_avx2;
 use core::arch::x86_64::*;
 
 #[inline(always)]
@@ -158,6 +159,19 @@ unsafe fn hadamard_8x4(d: [__m128i; 4]) -> __m128i {
 /// As `scalar::satd`.
 #[inline(always)]
 pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+    if w >= 8 && h >= 8 && pixel_avx2::available() {
+        // SAFETY: AVX2 is there; same contract. (Blocks are 4, 8 or 16 samples wide and high.)
+        unsafe { pixel_avx2::satd(a, sa, b, sb, w, h) }
+    } else {
+        // SAFETY: same contract.
+        unsafe { satd_sse2(a, sa, b, sb, w, h) }
+    }
+}
+
+/// # Safety
+/// As `scalar::satd`.
+#[inline(always)]
+pub unsafe fn satd_sse2(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: every load covers samples of rows the caller vouches for. The sum of
     // the absolute coefficients of a block is even, so halving the total equals the
     // sum of the halved blocks.
@@ -235,6 +249,22 @@ unsafe fn hadamard8(d: [__m128i; 8]) -> [__m128i; 8] {
     }
 }
 
+/// `scalar::sa8d8` of two 8x8 blocks side by side, added up.
+///
+/// # Safety
+/// Both blocks must be valid for 8 rows of 16 samples.
+#[inline(always)]
+pub unsafe fn sa8d_16x8(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        if pixel_avx2::available() {
+            pixel_avx2::sa8d_16x8(a, sa, b, sb)
+        } else {
+            sa8d8(a, sa, b, sb) + sa8d8(a.add(8), sa, b.add(8), sb)
+        }
+    }
+}
+
 /// # Safety
 /// As `scalar::sa8d8`.
 #[inline(always)]
@@ -309,6 +339,12 @@ pub unsafe fn var_sums(a: *const u8, sa: usize, w: usize, h: usize) -> (u32, u32
 
 /// See `scalar::hpel_filter`.
 pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
+    hpel_filter_with(planes, y0, y1, pixel_avx2::available())
+}
+
+/// [`hpel_filter`], with AVX2 for the bulk of a row if `avx2` (which must be available).
+pub(crate) fn hpel_filter_with(planes: &[Plane; 4], y0: isize, y1: isize, avx2: bool) {
+    assert!(!avx2 || pixel_avx2::available());
     let p = &planes[0];
     let stride = p.stride as isize;
     let x0 = -(p.pad as isize - 3);
@@ -340,7 +376,7 @@ pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
             let dc = planes[3].at(x0, y);
             // ---- vertical pass into `mid`, entries `0 .. n + 5` for columns `-2 .. n + 3`
             let total = n + 5;
-            let mut i = 0usize;
+            let mut i = if avx2 { pixel_avx2::hpel_vertical(p, y, &mut mid) } else { 0 };
             while i + 16 <= total {
                 let s = src.offset(i as isize - 2);
                 let r = |k: isize| load16(s.offset(k * stride));
@@ -382,7 +418,7 @@ pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
             let r512 = _mm_set1_epi32(512);
             let k1m5 = _mm_set_epi16(-5, 1, -5, 1, -5, 1, -5, 1);
             let k20 = _mm_set_epi16(0, 20, 0, 20, 0, 20, 0, 20);
-            let mut x = 0usize;
+            let mut x = if avx2 { pixel_avx2::hpel_outputs(planes, y, &mid) } else { 0 };
             while x + 16 <= n {
                 let s = src.add(x);
                 let r = |k: isize| load16(s.offset(k));

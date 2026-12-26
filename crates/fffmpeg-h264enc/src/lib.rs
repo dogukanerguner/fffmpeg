@@ -38,7 +38,7 @@
 //! ## `unsafe`
 //!
 //! Pixels are reached through raw pointers into padded planes: the SIMD kernels in
-//! [`pixel_neon`] / `pixel_sse2` and their scalar references in [`pixel`] take
+//! `pixel_neon` / `pixel_sse2` / `pixel_avx2` and their scalar references in [`pixel`] take
 //! pointers, and so do their callers in the macroblock code. Planes and the
 //! per-picture state are shared between the wavefront's threads through `UnsafeCell`
 //! wrappers in [`frame`] (every element is written by one thread, in an order the
@@ -61,6 +61,8 @@ pub mod mbenc;
 pub mod me;
 pub mod par;
 pub mod pixel;
+#[cfg(target_arch = "x86_64")]
+pub mod pixel_avx2;
 #[cfg(target_arch = "aarch64")]
 pub mod pixel_neon;
 #[cfg(target_arch = "x86_64")]
