@@ -22,6 +22,19 @@ fn have_ffmpeg() -> bool {
     ok
 }
 
+/// `(major, minor)` of the ffmpeg at hand; a snapshot of its development branch
+/// counts as the newest.
+fn ffmpeg_version() -> (u32, u32) {
+    let o = Command::new("ffmpeg").arg("-version").output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).to_string();
+    let v = text.lines().next().and_then(|l| l.strip_prefix("ffmpeg version ")).unwrap_or("").trim_start_matches('n');
+    if v.starts_with('N') {
+        return (u32::MAX, 0);
+    }
+    let mut numbers = v.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(0));
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0))
+}
+
 fn dir(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("audio-cli-{name}"));
     let _ = std::fs::remove_dir_all(&d);
@@ -88,11 +101,14 @@ struct Report {
     total: usize,
     identical: usize,
     failures: Vec<String>,
+    /// Sample frames ffmpeg is allowed to put out more than fffmpeg (see the AAC
+    /// cases of the compressed inputs).
+    tail: usize,
 }
 
 impl Report {
     fn new(test: &'static str) -> Report {
-        Report { test, total: 0, identical: 0, failures: Vec::new() }
+        Report { test, total: 0, identical: 0, failures: Vec::new(), tail: 0 }
     }
 
     /// Both programs with the same arguments, raw 16-bit output: the same number of
@@ -113,7 +129,13 @@ impl Report {
             }
         };
         let frame = 2 * channels;
-        if ours.len() != theirs.len() {
+        if self.tail > 0 && ours.len() + self.tail * frame == theirs.len() {
+            log(&format!(
+                "audiocmp {what}: same length up to the padding at the end ({} samples, ffmpeg {} more)",
+                ours.len() / frame,
+                self.tail
+            ));
+        } else if ours.len() != theirs.len() {
             let line = format!("{what}: LENGTH {} samples, ffmpeg {}", ours.len() / frame, theirs.len() / frame);
             log(&format!("audiocmp {line}"));
             self.failures.push(line);
@@ -261,8 +283,34 @@ fn time_limits_of_compressed_inputs_match_ffmpeg() {
         time_cases(&mut r, "mp3", &mp3, 2, false);
     }
     if encode(&wav44, &["-c:a", "aac", "-b:a", "128k"], &m4a) {
+        // From ffmpeg 9.1 on the stream ends where the edit list of the file says
+        // the sound ends; before, what the encoder padded its last frame with came
+        // out as well. fffmpeg ends where 9.1 does, so an older ffmpeg puts out
+        // that many samples more wherever the end of the stream is reached.
+        let ours = run(FFFMPEG, &["-v", "error", "-i", &m4a, "-f", "s16le", "-"]).map_or(0, |v| v.len() / 4);
+        let theirs = run("ffmpeg", &["-v", "error", "-i", &m4a, "-f", "s16le", "-"]).map_or(0, |v| v.len() / 4);
+        log(&format!("audiocmp note: aac in mp4 decodes to {ours} samples, with this ffmpeg to {theirs}"));
+        if ffmpeg_version() < (9, 1) {
+            r.tail = theirs.saturating_sub(ours);
+            assert!(r.tail < 1024, "more than a frame of padding: {ours} against {theirs} samples");
+        }
         r.compare("aac decoded", &["-i", &m4a], 2, false);
         time_cases(&mut r, "aac in mp4", &m4a, 2, false);
+        // lengths that are no whole number of the file's time units
+        for (seconds, name) in [(1.2345, "1.2345 s"), (0.777, "0.777 s"), (2.5001, "2.5001 s")] {
+            let (wav, m4a) = (p(&format!("{seconds}.wav")), p(&format!("{seconds}.m4a")));
+            write_wav(Path::new(&wav), 44100, 2, seconds, 0.5);
+            if encode(&wav, &["-c:a", "aac", "-b:a", "128k"], &m4a) {
+                if ffmpeg_version() < (9, 1) {
+                    let n = |bin: &str| {
+                        run(bin, &["-v", "error", "-i", &m4a, "-f", "s16le", "-"]).map_or(0, |v| v.len() / 4)
+                    };
+                    r.tail = n("ffmpeg").saturating_sub(n(FFFMPEG));
+                }
+                r.compare(&format!("aac of {name} decoded"), &["-i", &m4a], 2, false);
+            }
+        }
+        r.tail = 0;
     }
     if encode(&wav48, &["-c:a", "ac3", "-b:a", "192k"], &ac3) {
         r.compare("ac3 decoded", &["-i", &ac3], 2, false);
@@ -311,12 +359,14 @@ fn json_field(json: &str, key: &str) -> String {
 /// meter almost never shows; where the resampler in front of the filter is not
 /// ffmpeg's to the bit it is not demanded).
 fn reports_must_match() -> bool {
-    cfg!(any(
-        all(target_arch = "aarch64", target_os = "macos"),
-        all(target_arch = "x86_64", target_os = "linux"),
-        all(target_arch = "aarch64", target_os = "linux"),
-        all(target_arch = "x86_64", target_os = "windows"),
-    ))
+    let intel_mac = cfg!(all(target_arch = "x86_64", target_os = "macos"));
+    (intel_mac && ffmpeg_version() >= (9, 1))
+        || cfg!(any(
+            all(target_arch = "aarch64", target_os = "macos"),
+            all(target_arch = "x86_64", target_os = "linux"),
+            all(target_arch = "aarch64", target_os = "linux"),
+            all(target_arch = "x86_64", target_os = "windows"),
+        ))
 }
 
 /// The statistics `loudnorm` prints, first pass and second (linear and dynamic).
