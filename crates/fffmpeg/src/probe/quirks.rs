@@ -541,6 +541,7 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) 
         if let Some(h) = remove_tag(&mut s.tags, "handler_name") {
             tags.push(("handler_name".to_string(), h));
         }
+        remove_tag(&mut s.tags, "vendor_id");
         if quicktime && matches!(s.media, MediaType::Video | MediaType::Audio) {
             tags.push(("vendor_id".to_string(), super::fourcc_string(u32::from_le_bytes(t.vendor))));
         }

@@ -96,6 +96,12 @@ impl Failure {
             Error::Io(io) => match io.kind() {
                 std::io::ErrorKind::NotFound => Failure::new(-2, "No such file or directory"),
                 std::io::ErrorKind::PermissionDenied => Failure::new(-13, "Permission denied"),
+                std::io::ErrorKind::TimedOut => {
+                    Failure::new(if cfg!(target_os = "linux") { -110 } else { -60 }, "Operation timed out")
+                }
+                std::io::ErrorKind::ConnectionRefused => {
+                    Failure::new(if cfg!(target_os = "linux") { -111 } else { -61 }, "Connection refused")
+                }
                 _ => match io.raw_os_error() {
                     Some(21) => Failure::new(-21, "Is a directory"),
                     Some(n) => {
@@ -323,7 +329,11 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
                     return Err(fatal(format!("Missing argument for option '{name}'")));
                 };
                 i += 1;
-                if !matches!(base, "c" | "codec") && !AV_OPTIONS.lines().any(|l| l == base) {
+                // (ffprobe's AVOptions, and the input options FFFmpeg adds, e.g. `-hls_variant`)
+                if !matches!(base, "c" | "codec")
+                    && !AV_OPTIONS.lines().any(|l| l == base)
+                    && !crate::cli::known_option(base)
+                {
                     return Err(fatal(format!("Failed to set value '{v}' for option '{name}': Option not found")));
                 }
                 c.av.set(base, v);

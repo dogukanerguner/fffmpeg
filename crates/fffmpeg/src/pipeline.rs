@@ -3185,6 +3185,10 @@ fn dict_set(md: &mut Metadata, key: &str, value: &str) {
 fn take_fflags(opts: &mut Options, input: bool) -> bool {
     let Some(v) = opts.remove("fflags") else { return false };
     let mut bitexact = false;
+    if input && fffmpeg_core::options::flag_enabled(&v, "discardcorrupt") {
+        // the one flag a demuxer acts on (MPEG-TS drops damaged packets)
+        opts.set("fflags", "+discardcorrupt");
+    }
     let mut rest = v.as_str();
     while !rest.is_empty() {
         let off = rest.starts_with('-');
@@ -3195,7 +3199,7 @@ fn take_fflags(opts: &mut Options, input: bool) -> bool {
         match name {
             "" => {}
             "bitexact" if !input => bitexact = !off,
-            "genpts" | "flush_packets" | "nobuffer" | "autobsf" => {}
+            "genpts" | "flush_packets" | "nobuffer" | "autobsf" | "discardcorrupt" => {}
             _ if off => {}
             other => log_warn!("-fflags {other} is not implemented; the flag is ignored."),
         }
@@ -3291,6 +3295,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 && p.channel_mask == 0
                 && (1..=8).contains(&p.channels)
                 && p.codec_id.name().starts_with("pcm_")
+                // (a filter graph as input states its layout)
+                && fo.get("f") != Some("lavfi")
             {
                 log_warn!(
                     "{} Guessed Channel Layout: {}",
@@ -3419,7 +3425,7 @@ fn run_plan(
         // the output takes nothing past this time (`-shortest`, `-fs`); i64::MAX = no limit
         let out_stop = Arc::new(AtomicI64::new(i64::MAX));
         let mut mopts = o.fo.private_options(OUTPUT_KNOWN, None);
-        if take_fflags(&mut mopts, false) {
+        if take_fflags(&mut mopts, false) || o.fo.flag("bitexact") {
             // the muxers know the flag under its own name
             mopts.set("bitexact", "1");
         }

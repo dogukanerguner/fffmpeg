@@ -259,6 +259,8 @@ pub struct Mp4Muxer {
     timecode_track: Option<TimecodeTrack>,
     mdat_pos: u64,
     header_written: bool,
+    /// `-bitexact`: the file does not name the program that wrote it.
+    bitexact: bool,
     moov_written: bool,
     sequence: u32,
     /// Fragmented output without edit lists: the shift (ticks, time scale) that makes the
@@ -412,6 +414,7 @@ impl Mp4Muxer {
             timecode_track: None,
             mdat_pos: 0,
             header_written: false,
+            bitexact: opts.get_bool("bitexact", false),
             moov_written: false,
             sequence: 0,
             zero_shift: None,
@@ -2087,11 +2090,15 @@ impl Mp4Muxer {
         })
     }
 
-    fn encoder_tag(&self) -> String {
-        match self.metadata.get_ci("encoder").or_else(|| self.metadata.get_ci("encoding_tool")) {
+    /// The name of the writing program; none with `-bitexact` / `-fflags +bitexact`.
+    fn encoder_tag(&self) -> Option<String> {
+        if self.bitexact {
+            return None;
+        }
+        Some(match self.metadata.get_ci("encoder").or_else(|| self.metadata.get_ci("encoding_tool")) {
             Some(v) if !v.is_empty() => v.to_string(),
             _ => concat!("FFFmpeg ", env!("CARGO_PKG_VERSION")).to_string(),
-        }
+        })
     }
 
     fn write_udta(&self, w: &mut W) {
@@ -2105,7 +2112,9 @@ impl Mp4Muxer {
             // Every tag, under its own name.
             let mut list: Vec<(&str, &str)> =
                 self.metadata.iter().filter(|(k, v)| !v.is_empty() && !k.eq_ignore_ascii_case("encoder")).collect();
-            list.push(("encoder", &encoder));
+            if let Some(e) = &encoder {
+                list.push(("encoder", e));
+            }
             body.full(b"meta", 0, 0, |w| {
                 w.full(b"hdlr", 0, 0, |w| {
                     w.u32(0);
@@ -2143,7 +2152,7 @@ impl Mp4Muxer {
                 (b"\xa9key", "keywords"),
             ];
             for (tag, key) in qt {
-                let v = if key == "encoder" { Some(encoder.as_str()) } else { md(key) };
+                let v = if key == "encoder" { encoder.as_deref() } else { md(key) };
                 if let Some(v) = v {
                     let v = &v.as_bytes()[..v.len().min(0xffff)];
                     body.bx(tag, |w| {
@@ -2203,7 +2212,7 @@ impl Mp4Muxer {
                 (b"keyw", "keywords"),
             ];
             for (tag, key) in texts {
-                let v = if key == "encoder" { Some(encoder.as_str()) } else { md(key) };
+                let v = if key == "encoder" { encoder.as_deref() } else { md(key) };
                 if let Some(v) = v {
                     Self::ilst_text(&mut items, tag, v);
                 }

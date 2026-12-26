@@ -597,7 +597,8 @@ impl Mp4Demuxer {
         if !trak.handler_name.is_empty() {
             st.metadata.set("handler_name", trak.handler_name.clone());
         }
-        if let Some(v) = entry.vendor {
+        // (ffmpeg reports the vendor of QuickTime files only)
+        if let Some(v) = entry.vendor.filter(|_| self.is_qt) {
             st.metadata.set("vendor_id", fourcc_text(v));
         }
         if !entry.compressor.is_empty() {
