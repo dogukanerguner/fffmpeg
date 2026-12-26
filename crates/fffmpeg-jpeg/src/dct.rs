@@ -4,57 +4,132 @@
 //! compiler vectorises them; blocks are kept transposed between the entropy coder and the
 //! transform so only a single transpose is needed between the two passes.
 
-/// One Arai-Agui-Nakajima inverse pass over the first index. The loop runs over the eight
-/// lanes of the second index and is written so that it auto-vectorises.
+/// Weights of the inverse transform: `cos(k * pi / 16) * sqrt(2)` in 14 bit fixed point
+/// (the fourth one below 2^14, so that the DC path cannot overflow 16 bits).
+const W1: i32 = 22725;
+const W2: i32 = 21407;
+const W3: i32 = 19266;
+const W4: i32 = 16383;
+const W5: i32 = 12873;
+const W6: i32 = 8867;
+const W7: i32 = 4520;
+const ROW_SHIFT: i32 = 11;
+const COL_SHIFT: i32 = 20;
+
+/// The sums shared by both passes: outputs 0..8 before the final shift.
 #[inline(always)]
-fn idct_pass(i: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
-    let mut o = [[0f32; 8]; 8];
+fn idct_sums(x: [i32; 8], bias: i32) -> [i32; 8] {
+    let a = W4 * x[0] + bias;
+    let a0 = a + W2 * x[2] + W4 * x[4] + W6 * x[6];
+    let a1 = a + W6 * x[2] - W4 * x[4] - W2 * x[6];
+    let a2 = a - W6 * x[2] - W4 * x[4] + W2 * x[6];
+    let a3 = a - W2 * x[2] + W4 * x[4] - W6 * x[6];
+    let b0 = W1 * x[1] + W3 * x[3] + W5 * x[5] + W7 * x[7];
+    let b1 = W3 * x[1] - W7 * x[3] - W1 * x[5] - W5 * x[7];
+    let b2 = W5 * x[1] - W1 * x[3] + W7 * x[5] + W3 * x[7];
+    let b3 = W7 * x[1] - W5 * x[3] + W3 * x[5] - W1 * x[7];
+    [a0 + b0, a1 + b1, a2 + b2, a3 + b3, a3 - b3, a2 - b2, a1 - b1, a0 - b0]
+}
+
+/// The horizontal pass over the first index; the eight lanes of the second index are
+/// the rows. Results are kept in 16 bits like the transform this reproduces. (Every
+/// row goes through the weights, also one that only has a DC term: ffmpeg's AArch64
+/// transform, which is the reference here, has no shortcut for those, and `W4` being
+/// one short of 2^14 makes a shortcut visible in the samples.)
+#[inline(always)]
+fn idct_rows(m: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
+    let mut o = [[0i32; 8]; 8];
     for j in 0..8 {
-        // even part
-        let t10 = i[0][j] + i[4][j];
-        let t11 = i[0][j] - i[4][j];
-        let t13 = i[2][j] + i[6][j];
-        let t12 = (i[2][j] - i[6][j]) * std::f32::consts::SQRT_2 - t13;
-        let e0 = t10 + t13;
-        let e3 = t10 - t13;
-        let e1 = t11 + t12;
-        let e2 = t11 - t12;
-        // odd part
-        let z13 = i[5][j] + i[3][j];
-        let z10 = i[5][j] - i[3][j];
-        let z11 = i[1][j] + i[7][j];
-        let z12 = i[1][j] - i[7][j];
-        let o7 = z11 + z13;
-        let t11 = (z11 - z13) * std::f32::consts::SQRT_2;
-        let z5 = (z10 + z12) * 1.847_759;
-        let t10 = z5 - z12 * 1.082_392_2;
-        let t12 = z5 - z10 * 2.613_126;
-        let o6 = t12 - o7;
-        let o5 = t11 - o6;
-        let o4 = t10 - o5;
-        o[0][j] = e0 + o7;
-        o[7][j] = e0 - o7;
-        o[1][j] = e1 + o6;
-        o[6][j] = e1 - o6;
-        o[2][j] = e2 + o5;
-        o[5][j] = e2 - o5;
-        o[3][j] = e3 + o4;
-        o[4][j] = e3 - o4;
+        let x = [m[0][j], m[1][j], m[2][j], m[3][j], m[4][j], m[5][j], m[6][j], m[7][j]];
+        let s = idct_sums(x, 1 << (ROW_SHIFT - 1));
+        for k in 0..8 {
+            o[k][j] = (s[k] >> ROW_SHIFT) as i16 as i32;
+        }
     }
     o
 }
 
-/// Dequantisation multipliers for [`idct_block`]: the quantisation step times the AAN
-/// scale factors and the final 1/8, laid out transposed (index = column * 8 + row).
-/// `quant_zigzag` is the table as transmitted in a DQT segment.
-pub fn idct_multipliers(quant_zigzag: &[u16; 64]) -> [f32; 64] {
-    let mut m = [0f32; 64];
+/// The vertical pass over the first index (lanes = columns), clipped to samples.
+#[inline(always)]
+fn idct_cols(m: &[[i32; 8]; 8], out: &mut [u8], stride: usize) {
+    let mut o = [[0u8; 8]; 8];
+    for j in 0..8 {
+        let x = [m[0][j], m[1][j], m[2][j], m[3][j], m[4][j], m[5][j], m[6][j], m[7][j]];
+        // the rounding term is folded into the DC input, in whole units of it
+        let s = idct_sums(x, W4 * ((1 << (COL_SHIFT - 1)) / W4));
+        for k in 0..8 {
+            o[k][j] = (s[k] >> COL_SHIFT).clamp(0, 255) as u8;
+        }
+    }
+    for (y, row) in o.iter().enumerate() {
+        out[y * stride..y * stride + 8].copy_from_slice(row);
+    }
+}
+
+/// The level shift of 8-bit samples, as a DC term: 128 * 8.
+const DC_LEVEL: i32 = 1024;
+
+/// Dequantisation table for [`idct_block`]: the quantisation steps laid out transposed
+/// (index = column * 8 + row). `quant_zigzag` is the table as transmitted in a DQT segment.
+pub fn idct_multipliers(quant_zigzag: &[u16; 64]) -> [i32; 64] {
+    let mut m = [0i32; 64];
     for k in 0..64 {
-        let n = crate::tables::ZIGZAG[k] as usize;
-        let (row, col) = (n / 8, n % 8);
-        m[col * 8 + row] = (quant_zigzag[k] as f64 * aan_scale(row) * aan_scale(col) / 8.0) as f32;
+        m[crate::tables::ZIGZAG_T[k] as usize] = quant_zigzag[k] as i32;
     }
     m
+}
+
+#[inline(always)]
+fn idct_dc(coef: &[i16; 64], q: &[i32; 64], out: &mut [u8], stride: usize) {
+    let dc = (coef[0] as i32 * q[0] + DC_LEVEL) as i16 as i32;
+    let row = ((W4 * dc + (1 << (ROW_SHIFT - 1))) >> ROW_SHIFT) as i16 as i32;
+    let v = ((W4 * (row + (1 << (COL_SHIFT - 1)) / W4)) >> COL_SHIFT).clamp(0, 255) as u8;
+    for y in 0..8 {
+        out[y * stride..y * stride + 8].fill(v);
+    }
+}
+
+#[inline(always)]
+fn idct_full(coef: &[i16; 64], q: &[i32; 64], out: &mut [u8], stride: usize) {
+    let mut m = [[0i32; 8]; 8];
+    for i in 0..8 {
+        for j in 0..8 {
+            m[i][j] = (coef[i * 8 + j] as i32 * q[i * 8 + j]) as i16 as i32;
+        }
+    }
+    m[0][0] = (coef[0] as i32 * q[0] + DC_LEVEL) as i16 as i32;
+    // Horizontal pass (first index = column frequency), then vertical.
+    let a = idct_rows(&m);
+    idct_cols(&transpose(&a), out, stride);
+}
+
+/// Dequantise and inverse transform one block: the integer transform of ffmpeg's JPEG
+/// decoder, bit for bit (samples decode to the same values as with ffmpeg).
+///
+/// `coef` is stored transposed (index = column * 8 + row), `q` comes from
+/// [`idct_multipliers`]. Writes 8 rows of 8 samples into `out` (`stride` bytes apart).
+#[inline]
+pub fn idct_block(coef: &[i16; 64], q: &[i32; 64], out: &mut [u8], stride: usize) {
+    let mut ac = 0i16;
+    for &c in &coef[1..] {
+        ac |= c;
+    }
+    if ac == 0 {
+        idct_dc(coef, q, out, stride);
+    } else {
+        idct_full(coef, q, out, stride);
+    }
+}
+
+/// Like [`idct_block`], with the zigzag index of the last non-zero coefficient known
+/// (an upper bound is fine).
+#[inline]
+pub fn idct_block_hint(coef: &[i16; 64], last: u8, q: &[i32; 64], out: &mut [u8], stride: usize) {
+    if last == 0 {
+        idct_dc(coef, q, out, stride);
+    } else {
+        idct_full(coef, q, out, stride);
+    }
 }
 
 /// 4x4 transpose written as two interleave stages, so that every intermediate draws from
@@ -104,115 +179,6 @@ fn transpose<T: Copy>(a: &[[T; 8]; 8]) -> [[T; 8]; 8] {
     ]
 }
 
-/// Inverse pass for inputs whose upper four frequencies are zero; `N` lanes wide.
-#[inline(always)]
-fn idct_pass_low<const N: usize>(i: &[[f32; N]; 4]) -> [[f32; N]; 8] {
-    let mut o = [[0f32; N]; 8];
-    for j in 0..N {
-        let (i0, i1, i2, i3) = (i[0][j], i[1][j], i[2][j], i[3][j]);
-        let t12 = i2 * (std::f32::consts::SQRT_2 - 1.0);
-        let e0 = i0 + i2;
-        let e3 = i0 - i2;
-        let e1 = i0 + t12;
-        let e2 = i0 - t12;
-        let o7 = i1 + i3;
-        let d = i1 - i3;
-        let z5 = d * 1.847_759;
-        let o6 = z5 + i3 * 2.613_126 - o7;
-        let o5 = d * std::f32::consts::SQRT_2 - o6;
-        let o4 = z5 - i1 * 1.082_392_2 - o5;
-        o[0][j] = e0 + o7;
-        o[7][j] = e0 - o7;
-        o[1][j] = e1 + o6;
-        o[6][j] = e1 - o6;
-        o[2][j] = e2 + o5;
-        o[5][j] = e2 - o5;
-        o[3][j] = e3 + o4;
-        o[4][j] = e3 - o4;
-    }
-    o
-}
-
-#[inline(always)]
-fn store_block(p: &[[f32; 8]; 8], out: &mut [u8], stride: usize) {
-    for y in 0..8 {
-        let row: &mut [u8; 8] = (&mut out[y * stride..y * stride + 8]).try_into().unwrap();
-        for x in 0..8 {
-            row[x] = ((p[y][x] + 128.5) as i32).clamp(0, 255) as u8;
-        }
-    }
-}
-
-#[inline(always)]
-fn idct_dc(coef: &[i16; 64], q: &[f32; 64], out: &mut [u8], stride: usize) {
-    let v = ((coef[0] as f32 * q[0] + 128.5) as i32).clamp(0, 255) as u8;
-    for y in 0..8 {
-        out[y * stride..y * stride + 8].fill(v);
-    }
-}
-
-#[inline(always)]
-fn idct_full(coef: &[i16; 64], q: &[f32; 64], out: &mut [u8], stride: usize) {
-    let mut m = [[0f32; 8]; 8];
-    for i in 0..8 {
-        for j in 0..8 {
-            m[i][j] = coef[i * 8 + j] as f32 * q[i * 8 + j];
-        }
-    }
-    // Horizontal pass (first index = column frequency), then vertical.
-    let a = idct_pass(&m);
-    let b = transpose(&a);
-    store_block(&idct_pass(&b), out, stride);
-}
-
-/// Coefficients confined to the lowest 4x4 frequencies.
-#[inline(always)]
-fn idct_low(coef: &[i16; 64], q: &[f32; 64], out: &mut [u8], stride: usize) {
-    let mut m = [[0f32; 4]; 4];
-    for i in 0..4 {
-        for j in 0..4 {
-            m[i][j] = coef[i * 8 + j] as f32 * q[i * 8 + j];
-        }
-    }
-    let a = idct_pass_low::<4>(&m);
-    let t = transpose4(a[0], a[1], a[2], a[3]);
-    let u = transpose4(a[4], a[5], a[6], a[7]);
-    let b = [join(t[0], u[0]), join(t[1], u[1]), join(t[2], u[2]), join(t[3], u[3])];
-    store_block(&idct_pass_low::<8>(&b), out, stride);
-}
-
-/// Dequantise and inverse transform one block.
-///
-/// `coef` is stored transposed (index = column * 8 + row), `q` comes from
-/// [`idct_multipliers`]. Writes 8 rows of 8 samples into `out` (`stride` bytes apart).
-#[inline]
-pub fn idct_block(coef: &[i16; 64], q: &[f32; 64], out: &mut [u8], stride: usize) {
-    let mut ac = 0i16;
-    for &c in &coef[1..] {
-        ac |= c;
-    }
-    if ac == 0 {
-        idct_dc(coef, q, out, stride);
-    } else {
-        idct_full(coef, q, out, stride);
-    }
-}
-
-/// Like [`idct_block`], with the zigzag index of the last non-zero coefficient known
-/// (an upper bound is fine): picks a cheaper transform for sparse blocks.
-#[inline]
-pub fn idct_block_hint(coef: &[i16; 64], last: u8, q: &[f32; 64], out: &mut [u8], stride: usize) {
-    if last == 0 {
-        idct_dc(coef, q, out, stride);
-    } else if last <= LOW_LAST {
-        idct_low(coef, q, out, stride);
-    } else {
-        idct_full(coef, q, out, stride);
-    }
-}
-
-/// Zigzag positions 0..=9 all lie inside the lowest 4x4 frequencies.
-const LOW_LAST: u8 = 9;
 
 // ---------------------------------------------------------------------------------------
 // Forward DCT (Arai-Agui-Nakajima, f32). The output is scaled by 8 * aan(u) * aan(v); the
@@ -359,10 +325,22 @@ mod tests {
             idct_block(&coef, &q, &mut a, 8);
             idct_block_hint(&coef, last as u8, &q, &mut b, 8);
             idct_block_hint(&coef, 63, &q, &mut c, 8);
-            for i in 0..64 {
-                assert!((a[i] as i32 - b[i] as i32).abs() <= 1, "low path differs");
-                assert!((a[i] as i32 - c[i] as i32).abs() <= 1, "full path differs");
-            }
+            assert_eq!(a, b);
+            assert_eq!(a, c);
+        }
+    }
+
+    /// The DC shortcut is the full transform of a DC-only block.
+    #[test]
+    fn idct_dc_shortcut_is_exact() {
+        let q = idct_multipliers(&[5u16; 64]);
+        for dc in -300i16..=300 {
+            let mut coef = [0i16; 64];
+            coef[0] = dc;
+            let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+            idct_dc(&coef, &q, &mut a, 8);
+            idct_full(&coef, &q, &mut b, 8);
+            assert_eq!(a, b, "dc {dc}");
         }
     }
 
