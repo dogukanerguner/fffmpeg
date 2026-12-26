@@ -82,8 +82,13 @@ jobs:
           PCOMM="filter:aresampl"
           while IFS= read -r line; do
             [ -z "$line" ] && continue
+            rm -f /dev/shm/o.wav
             eval "prof $line"
           done < scripts/audio_profile.txt
           echo "=== annotate f32_fma"
           perf record -e cpu-clock -F 4000 -o /tmp/perf.data -- $B -v error -y -i /tmp/as/f6.wav -ar 96000 -c:a pcm_f32le /dev/shm/o.wav > /dev/null 2>&1
-          perf annotate -i /tmp/perf.data --stdio -l --no-source 2>/dev/null | grep -A100000 "f32_fma" | grep -E "^ +[0-9]+\.[0-9]+ " | awk '$1 >= 0.35' | cut -c1-150 | head -n 150
+          perf annotate -i /tmp/perf.data --stdio -l --no-source 2>/dev/null | grep -E "^ +[0-9]+\.[0-9]+ |Percent.*Source|^ Percent" | awk '$1 >= 0.5 || /Percent/' | cut -c1-150 | head -n 120
+          echo "=== annotate blending"
+          rm -f /dev/shm/o.wav
+          perf record -e cpu-clock -F 4000 -o /tmp/perf.data -- $B -v error -y -i /tmp/as/music.wav -ar 44099 /dev/shm/o.wav > /dev/null 2>&1
+          perf annotate -i /tmp/perf.data --stdio -l --no-source 2>/dev/null | grep -E "^ +[0-9]+\.[0-9]+ |Percent.*Source|^ Percent" | awk '$1 >= 0.7 || /Percent/' | cut -c1-150 | head -n 120
