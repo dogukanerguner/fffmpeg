@@ -4165,6 +4165,13 @@ fn run_plan(
                     let spec = spec.trim_start_matches(':');
                     if spec_matches(spec, st.ident) {
                         if let Some((k, v)) = m.value.split_once('=') {
+                            // `rotate` is a tag like any other to ffmpeg 8 and turns nothing; in
+                            // lower case it stands for the display matrix here
+                            let k = match k.eq_ignore_ascii_case("rotate") {
+                                true if md.get("rotate").is_some() => continue,
+                                true => "ROTATE",
+                                false => k,
+                            };
                             if v.is_empty() {
                                 md.remove(k);
                             } else {

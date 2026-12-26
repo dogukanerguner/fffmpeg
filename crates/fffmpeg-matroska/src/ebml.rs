@@ -75,6 +75,8 @@ pub mod id {
     pub const DISPLAY_WIDTH: u32 = 0x54B0;
     pub const DISPLAY_HEIGHT: u32 = 0x54BA;
     pub const DISPLAY_UNIT: u32 = 0x54B2;
+    pub const PROJECTION: u32 = 0x7670;
+    pub const PROJECTION_POSE_ROLL: u32 = 0x7675;
     pub const UNCOMPRESSED_FOURCC: u32 = 0x2E_B524;
     pub const COLOUR: u32 = 0x55B0;
     pub const MATRIX_COEFFICIENTS: u32 = 0x55B1;

@@ -622,6 +622,7 @@ impl MatroskaDemuxer {
         let mut flags = fffmpeg_core::Disposition::default();
         let mut codec_delay = 0u64;
         let (mut pw, mut ph, mut dw, mut dh, mut dunit) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut roll = 0.0f64;
         let mut color = ColorInfo::UNSPECIFIED;
         let mut raw_fourcc: Vec<u8> = Vec::new();
         let (mut sf, mut osf, mut channels, mut bits) = (8000.0f64, 0.0f64, 1u64, 0u64);
@@ -654,6 +655,13 @@ impl MatroskaDemuxer {
                             id::DISPLAY_WIDTH => dw = get_uint(v),
                             id::DISPLAY_HEIGHT => dh = get_uint(v),
                             id::DISPLAY_UNIT => dunit = get_uint(v),
+                            id::PROJECTION => {
+                                for (pid, p) in Elements::new(v) {
+                                    if pid == id::PROJECTION_POSE_ROLL {
+                                        roll = get_float(p);
+                                    }
+                                }
+                            }
                             id::UNCOMPRESSED_FOURCC => raw_fourcc = v.to_vec(),
                             id::COLOUR => {
                                 for (cid, c) in Elements::new(v) {
@@ -852,6 +860,13 @@ impl MatroskaDemuxer {
         if !name.is_empty() {
             st.metadata.set("title", name);
         }
+        // quarter turns, clockwise, in the way all demuxers report them
+        if roll != 0.0 && roll % 90.0 == 0.0 && roll.abs() <= 360.0 {
+            let turn = (-(roll as i64)).rem_euclid(360);
+            if turn != 0 {
+                st.metadata.set("rotate", turn.to_string());
+            }
+        }
         st.disposition = flags;
         st.disposition.default = flag_default;
         st.disposition.forced = flag_forced;
@@ -995,6 +1010,8 @@ impl MatroskaDemuxer {
             let name = match name.as_str() {
                 "LEAD_PERFORMER" => String::from("performer"),
                 "PART_NUMBER" => String::from("track"),
+                // a mere tag: lower case `rotate` is how the streams carry a display matrix
+                n if n.eq_ignore_ascii_case("rotate") => String::from("ROTATE"),
                 _ => name,
             };
             let key = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };

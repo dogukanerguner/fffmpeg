@@ -1410,7 +1410,7 @@ impl Mp4Muxer {
         let rotate: i32 = t
             .stream
             .metadata
-            .get_ci("rotate")
+            .get("rotate")
             .and_then(|v| v.trim().parse::<f64>().ok())
             .map_or(0, |v| v.round() as i32)
             .rem_euclid(360);

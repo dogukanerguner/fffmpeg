@@ -326,6 +326,17 @@ impl MatroskaMuxer {
                     // unknown, which is not the same as square
                     ebml::put_uint(b, id::DISPLAY_UNIT, 4);
                 }
+                // the rotation of the picture, counter-clockwise in -180..=180 here
+                let turn = st.metadata.get("rotate").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+                if turn.rem_euclid(360) != 0 {
+                    let roll = match (-(turn as i64)).rem_euclid(360) {
+                        r if r > 180 => r - 360,
+                        r => r,
+                    };
+                    let p = ebml::begin_master(b, id::PROJECTION);
+                    ebml::put_float(b, id::PROJECTION_POSE_ROLL, roll as f64);
+                    ebml::end_master(b, p);
+                }
                 if let Some(f) = tr.desc.uncompressed_fourcc {
                     ebml::put_binary(b, id::UNCOMPRESSED_FOURCC, &f);
                 }
@@ -416,7 +427,10 @@ impl MatroskaMuxer {
                 .metadata
                 .iter()
                 .filter(|(k, v)| {
-                    !v.is_empty() && !k.is_empty() && !skip_track.iter().any(|s| k.eq_ignore_ascii_case(s))
+                    *k != "rotate"
+                        && !v.is_empty()
+                        && !k.is_empty()
+                        && !skip_track.iter().any(|s| k.eq_ignore_ascii_case(s))
                 })
                 .collect();
             if tags.is_empty() && self.live {
