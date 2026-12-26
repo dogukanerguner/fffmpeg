@@ -23,6 +23,10 @@ pub mod metrics;
 #[cfg(feature = "palette")]
 pub mod palette;
 
+pub mod delogo;
+pub mod retime;
+pub mod xfade;
+
 #[cfg(test)]
 pub(crate) mod testutil;
 
@@ -40,7 +44,9 @@ pub fn register(reg: &mut Registry) {
     palette::register(reg);
     #[cfg(feature = "draw")]
     draw::register(reg);
-    let _ = reg;
+    xfade::register(reg);
+    delogo::register(reg);
+    retime::register(reg);
 }
 
 #[cfg(all(
