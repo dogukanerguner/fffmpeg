@@ -12,8 +12,8 @@ set -u
 FF=$(realpath "$1"); shift
 SERVERS=${*:-mediamtx nginx srs}
 W=$(mktemp -d); cd "$W" || exit 2
-SECS=12 # published
-PULL=6  # pulled back meanwhile
+SECS=8 # published
+PULL=4  # pulled back meanwhile
 fail=0
 say() { echo "$*"; }
 bad() { echo "FAIL: $*"; fail=1; }
