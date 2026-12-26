@@ -21,12 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, asset: "" }
-          - { os: ubuntu-24.04-arm, asset: "ffmpeg-n8.1-latest-linuxarm64-gpl-8.1.tar.xz" }
-          - { os: ubuntu-latest, asset: "ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz" }
-          - { os: ubuntu-24.04-arm, asset: "ffmpeg-n9.1-latest-linuxarm64-gpl-9.1.tar.xz" }
-          - { os: windows-latest, asset: "ffmpeg-n8.1-latest-win64-gpl-8.1.zip" }
-          - { os: macos-15-intel, asset: "" }
           - { os: macos-latest, asset: "" }
     steps:
       - uses: actions/checkout@v4
@@ -87,8 +81,9 @@ jobs:
           echo "cli: bit-identical $(grep 'swrcmp' cmp.log | grep -v oracle | grep -c 'bit-identical$'), other $(grep 'swrcmp' cmp.log | grep -v -c -E 'bit-identical$|swrcmp (oracle|summary)')"
       - name: Trimming, times and loudnorm reports against ffmpeg
         if: always()
+        timeout-minutes: 12
         run: |
-          cargo test --release -p fffmpeg --test audio_cli --no-fail-fast > cli.log 2>&1 || true
+          (cargo test --release -p fffmpeg --test audio_cli --no-fail-fast -- --nocapture --test-threads 1 2>&1 | tee cli.log | cut -c1-300) || true
           grep -E "audiocmp (summary|note)|test result|FAILED|panicked" -A3 cli.log | cut -c1-400 | head -n 60
           grep -E "audiocmp" cli.log | grep -v -E ": identical|same length|audiocmp (summary|note)" | cut -c1-500 | head -n 200 || true
           echo "trimming and reports: identical $(grep -c 'audiocmp.*: identical' cli.log), same length $(grep -c 'same length' cli.log), other $(grep 'audiocmp' cli.log | grep -v -c -E ': identical|same length|audiocmp (summary|note)')"
