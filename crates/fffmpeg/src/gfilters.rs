@@ -195,9 +195,11 @@ impl MetadataFilter {
             Function::Less | Function::Equal | Function::Greater | Function::Expr => {
                 let (Some(a), Some(b)) = (leading_number(have), leading_number(want)) else { return false };
                 match self.function {
-                    Function::Less => a < b,
+                    // ffmpeg's comparisons have a tolerance: equal values are both
+                    // "less" and "greater" (seen on its output)
+                    Function::Less => a - b < f32::EPSILON as f64,
                     Function::Equal => (a - b).abs() < f32::EPSILON as f64,
-                    Function::Greater => a > b,
+                    Function::Greater => b - a < f32::EPSILON as f64,
                     _ => self.expr.as_ref().is_some_and(|e| e.eval(&[a, b, a, b]) != 0.0),
                 }
             }

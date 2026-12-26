@@ -45,6 +45,12 @@ ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:v
 @flt-metadata-select-drop [detect] stdout
 ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:value=5,metadata=select:key=k:value=5:function=less,metadata=print:file=-" -f null -
 
+@flt-metadata-select-equal-is-less [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:value=5,metadata=select:key=k:value=5:function=greater,metadata=print:file=-" -f null - | head -6
+
+@flt-metadata-select-greater [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:value=5,metadata=select:key=k:value=4.99:function=greater,metadata=print:file=-" -f null - | head -6
+
 @flt-metadata-expr [detect] stdout
 ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:value=5,metadata=select:key=k:value=2:function=expr:expr='gt(VALUE1,VALUE2)',metadata=print:file=-" -frames:v 2 -f null -
 
