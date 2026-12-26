@@ -283,6 +283,7 @@ impl Demuxer for PipeDemuxer {
             time_base: self.time_base,
             key: true,
             pos: Some(pos),
+            ..Default::default()
         })
     }
 }

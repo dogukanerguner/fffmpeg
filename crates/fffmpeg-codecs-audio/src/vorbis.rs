@@ -15,7 +15,7 @@
 //! is trimmed: that is how Ogg signals the end of the stream.
 use fffmpeg_core::{CodecParameters, Decoder, Error, Frame, Options, Packet, Result};
 
-use crate::util::{exact_duration_samples, DecoderOutput};
+use crate::util::{end_keep, DecoderOutput};
 
 /// Split Xiph-laced extradata into its packets.
 pub(crate) fn xiph_unlace(data: &[u8]) -> Option<Vec<&[u8]>> {
@@ -199,7 +199,7 @@ impl Decoder for VorbisDecoder {
             #[cfg(feature = "lewton")]
             Backend::Lewton(state) => state.decode(data)?,
         };
-        let keep = exact_duration_samples(packet, rate);
+        let keep = end_keep(packet, rate, audio.samples());
         self.out.push(audio, rate, keep);
         Ok(())
     }

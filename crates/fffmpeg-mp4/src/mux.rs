@@ -1981,6 +1981,7 @@ mod tests {
                 time_base: Rational::new(1, 48000),
                 key: true,
                 pos: None,
+                ..Default::default()
             };
             m.write_packet(&pkt).unwrap();
         }

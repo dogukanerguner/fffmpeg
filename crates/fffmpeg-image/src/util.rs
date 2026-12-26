@@ -177,7 +177,17 @@ pub(crate) fn packet_for(
         1
     };
     *count += 1;
-    Packet { stream_index: 0, data, pts: Some(pts), dts: Some(pts), duration, time_base: tb, key: true, pos: None }
+    Packet {
+        stream_index: 0,
+        data,
+        pts: Some(pts),
+        dts: Some(pts),
+        duration,
+        time_base: tb,
+        key: true,
+        pos: None,
+        ..Default::default()
+    }
 }
 
 impl Encoder for ImageEncoder {

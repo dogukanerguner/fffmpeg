@@ -32,6 +32,12 @@ pub trait Demuxer: Send {
     fn chapters(&self) -> &[Chapter] {
         &[]
     }
+    /// Tags of the programs of the container (MPEG-TS services: `service_name`,
+    /// `service_provider`) as `(program number, tags)`. They are not container tags:
+    /// like ffmpeg, a remux does not carry them into the output file's metadata.
+    fn program_metadata(&self) -> &[(u32, Metadata)] {
+        &[]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

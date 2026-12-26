@@ -995,6 +995,7 @@ impl Demuxer for Mp4Demuxer {
                 time_base: tb,
                 key: s.key,
                 pos,
+                ..Default::default()
             });
         }
     }

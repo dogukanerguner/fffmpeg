@@ -626,13 +626,17 @@ impl MatroskaMuxer {
                 // Only for codecs whose encoders conventionally trim the final frame.
                 // (ffmpeg writes it where the packet carries discard side data: the MP3 and
                 // Opus encoders and demuxers, not AAC and not an MP4 edit list.)
-                let trims = matches!(tr.codec, CodecId::Opus | CodecId::Mp3)
-                    && par.padding_source != PaddingSource::EditList;
+                let trims =
+                    matches!(tr.codec, CodecId::Opus | CodecId::Mp3) && par.padding_source != PaddingSource::EditList;
                 if !trims && tr.codec == CodecId::Aac {
                     group_dur = None;
                 }
                 let ptb = pkt.time_base;
-                if trims && ptb.num > 0 && ptb.den > 0 {
+                if trims && pkt.discard_padding > 0 {
+                    // exact, from the source's own discard information
+                    let rate = if tr.codec == CodecId::Opus { 48_000 } else { par.sample_rate.max(1) as u64 };
+                    discard_ns = Some((pkt.discard_padding as u64 * 1_000_000_000 / rate) as i64);
+                } else if trims && ptb.num > 0 && ptb.den > 0 {
                     let unit = 1_000_000_000i128 * ptb.num as i128 / ptb.den as i128;
                     let dur_ns = pkt.duration as i128 * 1_000_000_000 * ptb.num as i128 / ptb.den as i128;
                     let pad = nominal as i128 - dur_ns;

@@ -4,6 +4,7 @@ use fffmpeg_core::{
     rescale, CodecId, CodecParameters, Demuxer, Error, Input, Metadata, Muxer, Options, Output, Packet, ProbeData,
     Rational, Result, SampleFormat, Stream,
 };
+use std::collections::VecDeque;
 
 /// A decoded MPEG audio frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,11 +227,15 @@ pub fn parse_vbr_header(frame: &[u8]) -> Option<VbrInfo> {
 
 /// Decoder delay of an MP3 decoder in samples (added to the encoder delay).
 const DECODER_DELAY: u32 = 529;
+/// Ticks per second of the stream time base (as ffmpeg's mp3 demuxer).
+const MPA_TICKS: i64 = 14_112_000;
 /// Distance of the entries of the seek index, in frames.
 const INDEX_STEP: u64 = 32;
 
 pub struct Mp3Demuxer {
     input: Input,
+    /// Attached pictures not yet delivered.
+    pending_pics: VecDeque<Packet>,
     streams: Vec<Stream>,
     metadata: Metadata,
     first: MpaHeader,
@@ -239,6 +244,10 @@ pub struct Mp3Demuxer {
     data_end: Option<u64>,
     vbr: Option<VbrInfo>,
     use_toc: bool,
+    /// Ticks of the stream time base per sample.
+    scale: i64,
+    /// Samples to cut from the end of the last frame (LAME tag padding).
+    end_trim: i64,
     /// Samples before the frame at the current position.
     sample_pos: i64,
     /// Frames before the current position.
@@ -306,7 +315,8 @@ fn sync(input: &mut Input, like: Option<&MpaHeader>, end: Option<u64>, max_scan:
 /// instead of scanning frame by frame: faster on huge files, approximate timestamps).
 pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     let mut metadata = Metadata::new();
-    id3::read_id3v2(&mut input, &mut metadata)?;
+    let mut pictures = Vec::new();
+    id3::read_id3v2_pictures(&mut input, &mut metadata, Some(&mut pictures))?;
     let first = match sync(&mut input, None, None, 8 << 20) {
         Ok(h) => h,
         Err(Error::Eof) => return Err(Error::invalid("no MPEG audio frame found")),
@@ -336,13 +346,16 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     let mut params = CodecParameters::audio(first.codec_id(), first.sample_rate, first.channels, SampleFormat::F32);
     params.frame_size = first.samples;
     params.bit_rate = first.bit_rate as u64;
-    let mut stream = Stream::new(0, params, Rational::new(1, first.sample_rate as i64));
+    // Timestamps count in 1/14112000 s like ffmpeg's: a whole number of ticks per sample
+    // at every MPEG audio rate. Internally the demuxer counts samples.
+    let scale = (MPA_TICKS / first.sample_rate.max(1) as i64).max(1);
+    let mut stream = Stream::new(0, params, Rational::new(1, scale * first.sample_rate as i64));
     stream.start_time = Some(0);
     let audio_bytes = data_end.map(|e| e.saturating_sub(data_start));
     let frames = vbr.as_ref().and_then(|v| v.frames);
     if let Some(f) = frames {
         let samples = f as i64 * first.samples as i64;
-        stream.duration = Some(samples);
+        stream.duration = Some(samples * scale);
         stream.nb_frames = Some(f as u64);
         let bytes = vbr.as_ref().and_then(|v| v.bytes).map(|b| b as u64).or(audio_bytes);
         if let Some(b) = bytes {
@@ -350,21 +363,50 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         }
     } else if let Some(b) = audio_bytes {
         // Constant bit rate assumption.
-        stream.duration = Some((b as u128 * 8 * first.sample_rate as u128 / first.bit_rate.max(1) as u128) as i64);
+        stream.duration =
+            Some((b as u128 * 8 * first.sample_rate as u128 / first.bit_rate.max(1) as u128) as i64 * scale);
     }
-    if let Some((delay, _)) = vbr.as_ref().and_then(|v| v.delay) {
-        stream.params.initial_padding = delay + DECODER_DELAY;
+    // Gapless information of the LAME tag: the decoder drops the encoder + decoder delay
+    // at the start (the stream starts that much later, the first packet is at 0), and
+    // the padding of the last frame is cut through its packet duration.
+    let mut end_trim = 0i64;
+    if let Some((delay, padding)) = vbr.as_ref().and_then(|v| v.delay) {
+        let skip = delay + DECODER_DELAY;
+        stream.params.initial_padding = skip;
         stream.params.padding_source = fffmpeg_core::PaddingSource::FrameHeader;
+        stream.start_time = Some(skip as i64 * scale);
+        end_trim = (padding as i64 - DECODER_DELAY as i64).max(0);
+        if let (Some(d), true) = (stream.duration, frames.is_some()) {
+            stream.duration = Some((d - (skip as i64 + end_trim) * scale).max(0));
+        }
+    }
+    // Attached pictures (APIC): one video stream each, delivered as a single packet.
+    let mut streams = vec![stream];
+    let mut pending_pics = VecDeque::new();
+    for pic in pictures {
+        let Some(mut st) = pic.to_stream(streams.len()) else { continue };
+        st.start_time = streams[0].start_time.map(|t| rescale(t, streams[0].time_base, st.time_base));
+        st.duration = streams[0].duration.map(|t| rescale(t, streams[0].time_base, st.time_base));
+        let mut pkt = Packet::new(st.index, pic.data);
+        pkt.pts = Some(0);
+        pkt.dts = Some(0);
+        pkt.key = true;
+        pkt.time_base = st.time_base;
+        pending_pics.push_back(pkt);
+        streams.push(st);
     }
     Ok(Box::new(Mp3Demuxer {
         input,
-        streams: vec![stream],
+        pending_pics,
+        streams,
         metadata,
         first,
         data_start,
         data_end,
         vbr,
         use_toc: opts.get_bool("usetoc", false),
+        scale,
+        end_trim,
         sample_pos: 0,
         frame_pos: 0,
         index: Vec::new(),
@@ -425,6 +467,9 @@ impl Demuxer for Mp3Demuxer {
     }
 
     fn read_packet(&mut self) -> Result<Packet> {
+        if let Some(p) = self.pending_pics.pop_front() {
+            return Ok(p);
+        }
         let h = self.next_header()?;
         self.note_index();
         let pos = self.input.tell();
@@ -434,18 +479,34 @@ impl Demuxer for Mp3Demuxer {
             Err(Error::Eof) => return Err(Error::Eof),
             Err(e) => return Err(e),
         };
-        let pts = self.sample_pos;
+        let pts = self.sample_pos * self.scale;
         self.sample_pos += h.samples as i64;
         self.frame_pos += 1;
+        let mut duration = h.samples as i64;
+        let mut discard = 0u32;
+        if self.end_trim > 0 {
+            let last = match (self.data_end, self.vbr.as_ref().and_then(|v| v.frames)) {
+                (Some(end), _) => self.input.tell() + 4 > end,
+                (None, Some(frames)) => self.frame_pos >= frames as u64,
+                (None, None) => false,
+            };
+            if last {
+                let kept = (duration - self.end_trim).max(1);
+                discard = (duration - kept) as u32;
+                duration = kept;
+            }
+        }
         Ok(Packet {
             stream_index: 0,
             data,
             pts: Some(pts),
             dts: Some(pts),
-            duration: h.samples as i64,
+            duration: duration * self.scale,
             time_base: self.streams[0].time_base,
             key: true,
             pos: Some(pos),
+            discard_padding: discard,
+            ..Default::default()
         })
     }
 
@@ -453,10 +514,11 @@ impl Demuxer for Mp3Demuxer {
         if !self.input.is_seekable() {
             return Err(Error::unsupported("cannot seek in a non-seekable MPEG audio stream"));
         }
-        let tb = self.streams[0].time_base;
+        let tb = Rational::new(1, self.first.sample_rate.max(1) as i64);
         let mut target = rescale(ts_us.max(0), Rational::MICROS, tb);
         if let Some(d) = self.streams[0].duration {
-            target = target.min(d - 1).max(0);
+            let end = (d + self.streams[0].start_time.unwrap_or(0)) / self.scale;
+            target = target.min(end - 1).max(0);
         }
         let toc = self.vbr.as_ref().and_then(|v| Some((v.toc?, v.bytes?, v.frames?)));
         if let (true, Some((toc, bytes, frames))) = (self.use_toc, toc) {
@@ -542,6 +604,37 @@ pub struct Mp3Muxer {
     positions: Vec<u64>,
     toc_step: u64,
     vbr: bool,
+    /// Index of the audio stream and the attached-picture streams (stream index, stream).
+    audio_index: usize,
+    pic_streams: Vec<(usize, Stream)>,
+    pictures: Vec<Option<id3::Picture>>,
+    /// The ID3v2 tag is written once every picture has arrived; audio waits here.
+    started: bool,
+    queue: Vec<Packet>,
+    /// CRC-16 of the audio frames (LAME tag "music CRC").
+    music_crc: u16,
+    /// Samples the last packet's duration fell short of its frame (end padding).
+    last_short: u32,
+}
+
+/// CRC-16 (reflected 0x8005, initial value 0) as used by the LAME tag.
+fn crc16_lame(data: &[u8], mut crc: u16) -> u16 {
+    static TABLE: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| {
+        let mut t = [0u16; 256];
+        for (i, e) in t.iter_mut().enumerate() {
+            let mut c = i as u16;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0xA001 } else { c >> 1 };
+            }
+            *e = c;
+        }
+        t
+    });
+    for &b in data {
+        crc = (crc >> 8) ^ t[((crc ^ b as u16) & 0xff) as usize];
+    }
+    crc
 }
 
 fn new_muxer(out: Output, opts: &Options, rich: bool) -> Result<Box<dyn Muxer>> {
@@ -565,6 +658,13 @@ fn new_muxer(out: Output, opts: &Options, rich: bool) -> Result<Box<dyn Muxer>> 
         positions: Vec::new(),
         toc_step: 1,
         vbr: false,
+        audio_index: 0,
+        pic_streams: Vec::new(),
+        pictures: Vec::new(),
+        started: false,
+        queue: Vec::new(),
+        music_crc: 0,
+        last_short: 0,
     }))
 }
 
@@ -588,7 +688,10 @@ fn build_xing_frame(first: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
     let off = h.xing_offset();
     let need = off + 120 + 36;
-    for br_idx in 1..15u8 {
+    // The bit rate of the first audio frame when that is large enough (as ffmpeg), else
+    // the smallest that is.
+    let own = (first[2] >> 4) & 15;
+    for br_idx in std::iter::once(own).chain(1..15u8) {
         // Same version / layer / sample rate / channel mode; no CRC, no padding.
         let head = [first[0], first[1] | 1, (br_idx << 4) | (first[2] & 0x0c), first[3]];
         let Some(x) = MpaHeader::parse(&head) else { continue };
@@ -622,30 +725,50 @@ impl Mp3Muxer {
         if self.initial_padding >= DECODER_DELAY {
             ext[..9].copy_from_slice(b"Lavf.FFFm");
             let delay = (self.initial_padding - DECODER_DELAY).min(4095);
+            // End padding: what the last frame holds beyond the end of the stream, plus
+            // the decoder delay (the reader subtracts it again).
+            let padding = (self.last_short + DECODER_DELAY).min(4095);
             ext[21] = (delay >> 4) as u8;
-            ext[22] = ((delay & 15) << 4) as u8;
+            ext[22] = ((delay & 15) << 4) as u8 | (padding >> 8) as u8;
+            ext[23] = padding as u8;
         }
         ext[28..32].copy_from_slice(&bytes.to_be_bytes());
+        ext[32..34].copy_from_slice(&self.music_crc.to_be_bytes());
+        let tag_crc = crc16_lame(&frame[..off + 154], 0);
+        frame[off + 154..off + 156].copy_from_slice(&tag_crc.to_be_bytes());
     }
 }
 
 impl Muxer for Mp3Muxer {
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
-        if streams.len() != 1 || !matches!(streams[0].params.codec_id, CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3) {
-            return Err(Error::arg("the MPEG audio muxers take exactly one mp1 / mp2 / mp3 stream"));
+        let is_audio = |s: &Stream| matches!(s.params.codec_id, CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3);
+        let audio: Vec<usize> = (0..streams.len()).filter(|&i| is_audio(&streams[i])).collect();
+        let pics: Vec<usize> = (0..streams.len())
+            .filter(|&i| streams[i].params.is_video() && id3::Picture::mime_for(streams[i].params.codec_id).is_some())
+            .collect();
+        if audio.len() != 1 || audio.len() + pics.len() != streams.len() || (!self.rich && !pics.is_empty()) {
+            return Err(Error::arg(
+                "the MPEG audio muxers take exactly one mp1 / mp2 / mp3 stream (mp3: plus attached pictures)",
+            ));
         }
-        self.initial_padding = streams[0].params.initial_padding;
+        if !pics.is_empty() && self.id3v2_version == 0 {
+            return Err(Error::arg("mp3 muxer: attached pictures need an ID3v2 tag (id3v2_version 3 or 4)"));
+        }
+        self.audio_index = audio[0];
+        self.pic_streams = pics.iter().map(|&i| (i, streams[i].clone())).collect();
+        self.pictures = vec![None; pics.len()];
+        let ast = &streams[audio[0]];
+        self.initial_padding = ast.params.initial_padding;
         self.metadata = metadata.clone();
-        for (k, v) in streams[0].metadata.iter() {
+        for (k, v) in ast.metadata.iter() {
             if self.metadata.get_ci(k).is_none() {
                 self.metadata.0.push((k.to_string(), v.to_string()));
             }
         }
-        if self.rich && self.id3v2_version != 0 {
-            let tag = id3::build_id3v2(&self.metadata, self.id3v2_version);
-            self.out.write(&tag)?;
-        }
         self.header_written = true;
+        if self.pic_streams.is_empty() {
+            self.start()?;
+        }
         Ok(())
     }
 
@@ -656,6 +779,61 @@ impl Muxer for Mp3Muxer {
         if packet.data.is_empty() {
             return Ok(());
         }
+        if packet.stream_index != self.audio_index {
+            // An attached picture: the first packet of its stream goes into the tag.
+            if let Some(slot) = self.pic_streams.iter().position(|(i, _)| *i == packet.stream_index) {
+                if !self.started && self.pictures[slot].is_none() {
+                    self.pictures[slot] = id3::Picture::from_stream(&self.pic_streams[slot].1, &packet.data);
+                    if self.pictures.iter().all(|p| p.is_some()) {
+                        self.start()?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if !self.started {
+            self.queue.push(packet.clone());
+            return Ok(());
+        }
+        self.write_audio(packet)
+    }
+
+    fn write_trailer(&mut self) -> Result<()> {
+        if !self.header_written {
+            return Err(Error::arg("mp3 muxer: write_header was not called"));
+        }
+        if !self.started {
+            self.start()?;
+        }
+        if self.rich && self.write_id3v1 && !self.metadata.is_empty() {
+            self.out.write(&id3::build_id3v1(&self.metadata))?;
+        }
+        if let Some((pos, mut frame, off)) = self.xing.take() {
+            self.fill_xing(&mut frame, off);
+            self.out.seek(pos)?;
+            self.out.write(&frame)?;
+            self.out.seek_end()?;
+        }
+        self.out.flush()
+    }
+}
+
+impl Mp3Muxer {
+    /// Write the ID3v2 tag (with the pictures received so far) and the queued audio.
+    fn start(&mut self) -> Result<()> {
+        self.started = true;
+        if self.rich && self.id3v2_version != 0 {
+            let pics: Vec<id3::Picture> = self.pictures.drain(..).flatten().collect();
+            let tag = id3::build_id3v2_pictures(&self.metadata, self.id3v2_version, &pics);
+            self.out.write(&tag)?;
+        }
+        for p in std::mem::take(&mut self.queue) {
+            self.write_audio(&p)?;
+        }
+        Ok(())
+    }
+
+    fn write_audio(&mut self, packet: &Packet) -> Result<()> {
         let header = MpaHeader::parse(&packet.data);
         if self.frames == 0 && self.rich && self.write_xing && self.out.is_seekable() {
             if let Some((frame, off)) = build_xing_frame(&packet.data) {
@@ -686,23 +864,19 @@ impl Muxer for Mp3Muxer {
         }
         self.frames += 1;
         self.audio_bytes += packet.data.len() as u64;
+        if self.xing.is_some() {
+            self.music_crc = crc16_lame(&packet.data, self.music_crc);
+            self.last_short = packet.discard_padding;
+            if packet.discard_padding > 0 {
+                // exact, from the source
+            } else if let (Some(h), true) = (header, packet.duration > 0 && packet.time_base.is_valid()) {
+                let have = rescale(packet.duration, packet.time_base, Rational::new(1, h.sample_rate.max(1) as i64));
+                if have > 0 && have < h.samples as i64 {
+                    self.last_short = (h.samples as i64 - have) as u32;
+                }
+            }
+        }
         self.out.write(&packet.data)
-    }
-
-    fn write_trailer(&mut self) -> Result<()> {
-        if !self.header_written {
-            return Err(Error::arg("mp3 muxer: write_header was not called"));
-        }
-        if self.rich && self.write_id3v1 && !self.metadata.is_empty() {
-            self.out.write(&id3::build_id3v1(&self.metadata))?;
-        }
-        if let Some((pos, mut frame, off)) = self.xing.take() {
-            self.fill_xing(&mut frame, off);
-            self.out.seek(pos)?;
-            self.out.write(&frame)?;
-            self.out.seek_end()?;
-        }
-        self.out.flush()
     }
 }
 

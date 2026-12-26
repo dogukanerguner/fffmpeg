@@ -1070,6 +1070,14 @@ impl MatroskaDemuxer {
                 time_base: self.time_base,
                 key: key || (i > 0 && t.is_audio),
                 pos: Some(block.pos),
+                // DiscardPadding in samples: exact where the millisecond duration is not.
+                discard_padding: if discard_ns > 0 && n == 1 && t.is_audio {
+                    let rate = if t.codec == CodecId::Opus { 48_000 } else { t.sample_rate as u64 };
+                    ((discard_ns as u128 * rate as u128 + 500_000_000) / 1_000_000_000).min(u32::MAX as u128) as u32
+                } else {
+                    0
+                },
+                ..Default::default()
             });
         }
     }

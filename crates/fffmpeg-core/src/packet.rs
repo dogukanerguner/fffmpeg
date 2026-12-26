@@ -21,6 +21,12 @@ pub struct Packet {
     pub key: bool,
     /// Byte position in the source, when known.
     pub pos: Option<u64>,
+    /// Samples to drop from the end of this audio packet's decoded output (at the stream's
+    /// sample rate; 48 kHz for Opus), 0 = none: Matroska `DiscardPadding`, the end padding
+    /// of an MP3 LAME tag, the final granule position of an Ogg stream. `duration` is
+    /// shortened as well, but a coarse time base (Matroska: 1 ms) cannot say it exactly.
+    /// Construct packets with `..Default::default()` so that new fields do not break.
+    pub discard_padding: u32,
 }
 
 impl Packet {
