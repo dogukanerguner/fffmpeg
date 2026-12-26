@@ -1,0 +1,325 @@
+# New video filters: xfade, zoompan, scale2ref, delogo, framerate, minterpolate,
+# analysis filters (freezedetect, idet, signalstats, blackframe, scdet, vfrdet, bbox) and
+# subtitles / ass. Raw video in Matroska wherever the result is bit exact.
+
+@vn-xfade-fade [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-wipeleft [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wipeleft:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-wiperight [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wiperight:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-wipeup [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wipeup:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-wipedown [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wipedown:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-slideright [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=slideright:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-slidedown [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=slidedown:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-circlecrop [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=circlecrop:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-rectcrop [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=rectcrop:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-distance [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=distance:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-fadeblack [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fadeblack:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-fadewhite [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fadewhite:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-radial [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=radial:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-smoothleft [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=smoothleft:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-smoothright [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=smoothright:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-smoothup [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=smoothup:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-smoothdown [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=smoothdown:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-circleopen [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=circleopen:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-circleclose [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=circleclose:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-vertopen [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=vertopen:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-vertclose [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=vertclose:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-horzopen [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=horzopen:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-horzclose [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=horzclose:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-dissolve [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=dissolve:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-pixelize [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=pixelize:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-diagtl [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=diagtl:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-diagtr [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=diagtr:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-diagbl [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=diagbl:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-diagbr [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=diagbr:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-hlslice [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=hlslice:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-hrslice [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=hrslice:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-vuslice [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=vuslice:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-vdslice [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=vdslice:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-hblur [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=hblur:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-fadegrays [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fadegrays:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-wipetl [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wipetl:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-wipetr [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wipetr:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-wipebl [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wipebl:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-wipebr [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=wipebr:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-squeezeh [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=squeezeh:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-squeezev [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=squeezev:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-zoomin [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=zoomin:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-fadefast [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fadefast:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-fadeslow [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fadeslow:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-hlwind [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=hlwind:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-hrwind [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=hrwind:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-vuwind [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=vuwind:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-vdwind [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=vdwind:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-coverleft [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=coverleft:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-coverright [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=coverright:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-coverup [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=coverup:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-coverdown [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=coverdown:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-revealright [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=revealright:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-revealdown [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=revealdown:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-slideleft [fcomplex] near:out.mkv:40
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=slideleft:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-slideup [fcomplex] near:out.mkv:40
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=slideup:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-revealleft [fcomplex] near:out.mkv:40
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=revealleft:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-revealup [fcomplex] near:out.mkv:40
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=revealup:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-custom [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=custom:expr='if(gt(X/W,P),A,B)':duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-rgb [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gbrp[a];[1:v]format=gbrp[b];[a][b]xfade=radial:0.5:0.5" -t 1.2 -c:v rawvideo -an out.mkv
+
+@vn-xfade-full-length [fcomplex] probe:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=1:offset=3,format=yuv420p[v]" -map "[v]" out.mp4
+
+@vn-xfade-chain3 [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]xfade=transition=fade:duration=0.5:offset=3.5[x];[x][2:v]xfade=transition=wipeleft:duration=0.5:offset=6,format=yuv420p[v]" -map "[v]" out.mp4
+
+@vn-xfade-size-mismatch [fcomplex] stderr:do not match the corresponding second input link
+ffmpeg -y -hide_banner -i $IN/src.mp4 -i $IN/black.mp4 -filter_complex "[0:v][1:v]xfade=fade:1:1" -f null -
+
+@vn-zoompan-kenburns [fcomplex] lossy:out.mp4:25
+ffmpeg -y -loop 1 -i $IN/img.png -vf "zoompan=z='zoom+0.002':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=75:s=640x360:fps=25" -t 3 -pix_fmt yuv420p out.mp4
+
+@vn-zoompan-video [fcomplex] near:out.mkv:35
+ffmpeg -y -i $IN/noaudio.mp4 -vf "zoompan=z='min(pzoom+0.01,2)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=320x180" -frames:v 30 -c:v rawvideo -an out.mkv
+
+@vn-zoompan-count [fcomplex] probe:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "zoompan=z=1.5:d=3:s=320x180:fps=30" -frames:v 40 -c:v rawvideo -an out.mkv
+
+@vn-scale2ref-expr [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1:v][0:v]scale2ref=w=oh*mdar:h=ih/4[logo][base];[base][logo]overlay=10:10[v]" -map "[v]" -an out.mp4
+
+@vn-scale2ref-main-vars [fcomplex] probe:out.mkv
+ffmpeg -y -i $IN/logo.png -i $IN/src.mp4 -filter_complex "[0:v][1:v]scale2ref=iw/2:main_h*2[a][b];[b]nullsink" -map "[a]" -frames:v 1 -c:v rawvideo -an out.mkv
+
+@vn-delogo-exact [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "delogo=x=20:y=20:w=100:h=40" -frames:v 20 -c:v rawvideo -an out.mkv
+
+@vn-delogo-show [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "delogo=x=301:y=77:w=33:h=51:show=1" -frames:v 10 -c:v rawvideo -an out.mkv
+
+@vn-delogo-outside [fcomplex] stderr:Logo area is outside of the frame\.
+ffmpeg -y -hide_banner -i $IN/src.mp4 -vf "delogo=x=0:y=0:w=100:h=40" -f null -
+
+@vn-framerate-exact [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "framerate=fps=60" -t 1 -c:v rawvideo -an out.mkv
+
+@vn-framerate-down [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "framerate=fps=10:interp_start=64:interp_end=192:scene=100" -t 2 -c:v rawvideo -an out.mkv
+
+@vn-framerate-ntsc [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "framerate=30000/1001" -t 1 -c:v rawvideo -an out.mkv
+
+@vn-minterpolate-blend [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "minterpolate=fps=50:mi_mode=blend" -t 1 -c:v rawvideo -an out.mkv
+
+@vn-minterpolate-dup [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "minterpolate=fps=60:mi_mode=dup" -t 1 -c:v rawvideo -an out.mkv
+
+@vn-minterpolate-blend-nonint [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "minterpolate=fps=30000/1001:mi_mode=blend:scd=none" -t 1 -c:v rawvideo -an out.mkv
+
+@vn-minterpolate-mci [fcomplex] lossy:out.mkv:25
+ffmpeg -y -i $IN/noaudio.mp4 -vf "scale=320:180,minterpolate=fps=50:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1" -t 1 -c:v rawvideo -an out.mkv
+
+@vn-minterpolate-default [fcomplex] lossy:out.mp4:25
+ffmpeg -y -i $IN/noaudio.mp4 -vf "scale=320:180,minterpolate=fps=60" -t 1 out.mp4
+
+@vn-freezedetect-video [detect] stderr:lavfi\.freezedetect\.\S+: \S+
+ffmpeg -hide_banner -nostats -f concat -safe 0 -i $IN/list_img.txt -vf "fps=25,freezedetect=n=0.001:d=0.5" -f null -
+
+@vn-freezedetect-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -loop 1 -t 3 -i $IN/img.png -vf "freezedetect=n=-60dB:d=1,metadata=print:file=-" -f null - | grep -c freeze
+
+@vn-freezedetect-none [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf "freezedetect" -an -f null - 2>&1 | grep -c freezedetect.freeze; true
+
+@vn-idet-summary [detect] stderr:(Repeated Fields|Single frame detection|Multi frame detection): .*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf idet -frames:v 50 -an -f null -
+
+@vn-idet-interlaced [detect] stderr:(Repeated Fields|Single frame detection|Multi frame detection): .*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf "interlace,idet" -an -f null -
+
+@vn-idet-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -vf "idet=half_life=10,metadata=print:file=-" -frames:v 12 -an -f null -
+
+@vn-signalstats-all [detect] stdout:num
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -vf "signalstats=stat=tout+vrep+brng,metadata=print:file=-" -frames:v 5 -an -f null -
+
+@vn-signalstats-yavg [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/letterbox.mp4 -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 10 -an -f null -
+
+@vn-signalstats-out [detect] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "signalstats=out=brng:c=red" -frames:v 5 -c:v rawvideo -an out.mkv
+
+@vn-blackframe [detect] stderr:frame:\d+ pblack:\d+ pts:\d+ t:\S+ type:. last_keyframe:\d+
+ffmpeg -hide_banner -nostats -i $IN/black.mp4 -vf "blackframe=amount=90:threshold=32" -f null -
+
+@vn-blackframe-letterbox [detect] stderr:frame:\d+ pblack:\d+ pts:\d+ t:\S+
+ffmpeg -hide_banner -nostats -i $IN/letterbox.mp4 -vf "blackframe=30" -frames:v 10 -f null -
+
+@vn-blackframe-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/black.mp4 -vf "blackframe,metadata=print:file=-" -frames:v 30 -f null -
+
+@vn-scdet [detect] stderr:lavfi\.scd\.score: \S+ lavfi\.scd\.time: \S+
+ffmpeg -hide_banner -nostats -f concat -safe 0 -i $IN/list.txt -vf "scdet=threshold=8" -an -f null -
+
+@vn-scdet-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -f concat -safe 0 -i $IN/list.txt -vf "scdet,metadata=print:file=-" -an -f null - | head -60
+
+@vn-scdet-pass [detect] probe:out.mkv
+ffmpeg -y -f concat -safe 0 -i $IN/list.txt -vf "scdet=t=8:s=1" -an -c:v rawvideo -fps_mode passthrough out.mkv
+
+@vn-vfrdet [detect] stderr:VFR:\S+ \(\d+/\d+\).*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf vfrdet -an -f null -
+
+@vn-vfrdet-vfr [detect] stderr:VFR:\S+ \(\d+/\d+\).*
+ffmpeg -hide_banner -nostats -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))',vfrdet" -fps_mode passthrough -an -f null -
+
+@vn-bbox [detect] stderr:n:\d+ pts:\d+ pts_time:\S+ x1:.*
+ffmpeg -hide_banner -nostats -i $IN/letterbox.mp4 -vf bbox -frames:v 10 -f null -
+
+@vn-bbox-minval-metadata [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/letterbox.mp4 -vf "bbox=min_val=40,metadata=print:file=-" -frames:v 5 -f null -
+
+@vn-subtitles-srt [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-vtt [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=filename=$IN/subs.vtt" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-ass-file [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.ass" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-ass-filter [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "ass=$IN/subs.ass" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-force-style [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt:force_style='FontSize=24,PrimaryColour=&H00FFFF&,Alignment=8,MarginV=30,Outline=2'" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-original-size [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/subs.srt:original_size=384x288:charenc=UTF-8" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+@vn-subtitles-mkv-stream [fcomplex] smoke
+ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/multi.mkv:si=0" -an -frames:v 60 out.mp4
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4

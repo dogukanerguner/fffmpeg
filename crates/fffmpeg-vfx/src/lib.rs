@@ -25,7 +25,10 @@ pub mod palette;
 
 pub mod delogo;
 pub mod detect;
+pub mod extra;
 pub mod retime;
+#[cfg(feature = "draw")]
+pub mod subtitles;
 pub mod xfade;
 
 #[cfg(test)]
@@ -48,7 +51,10 @@ pub fn register(reg: &mut Registry) {
     xfade::register(reg);
     delogo::register(reg);
     detect::register(reg);
+    extra::register(reg);
     retime::register(reg);
+    #[cfg(feature = "draw")]
+    subtitles::register(reg);
 }
 
 #[cfg(all(
