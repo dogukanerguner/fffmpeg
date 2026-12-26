@@ -612,7 +612,7 @@ jobs:
       - name: winget uninstall
         shell: pwsh
         run: |
-          winget uninstall --id dogukanerguner.FFFmpeg --accept-source-agreements --disable-interactivity
+          winget uninstall --manifest "$PWD\out\winget" --accept-source-agreements --disable-interactivity
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if (Test-Path "$env:LOCALAPPDATA\Microsoft\WinGet\Links\fffmpeg.exe") { Write-Host '::error::fffmpeg.exe is left behind'; exit 1 }
 
