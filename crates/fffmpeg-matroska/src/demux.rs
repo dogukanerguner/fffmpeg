@@ -199,7 +199,77 @@ impl MatroskaDemuxer {
             drop_until_key: None,
         };
         d.read_header()?;
+        d.find_start_times();
         Ok(d)
+    }
+
+    /// Read ahead (the packets stay queued) until every audio and video stream has shown
+    /// its first packet: its timestamp is the stream's start time. A stream that stays
+    /// silent that long (subtitles, mostly) starts where the file does, as in ffmpeg.
+    fn find_start_times(&mut self) {
+        const MAX_PACKETS: usize = 2000;
+        const MAX_BYTES: usize = 32 << 20;
+        let n = self.streams.len();
+        let mut seen = vec![false; n];
+        let mut checked = 0usize;
+        let mut bytes = 0usize;
+        let av = |s: &Stream| {
+            matches!(s.params.media_type, MediaType::Audio | MediaType::Video) && !s.disposition.attached_pic
+        };
+        loop {
+            for p in self.queue.iter().skip(checked) {
+                bytes += p.data.len();
+                let Some(st) = self.streams.get_mut(p.stream_index) else { continue };
+                if st.disposition.attached_pic || seen[p.stream_index] {
+                    continue;
+                }
+                if let Some(t) = p.pts.or(p.dts) {
+                    seen[p.stream_index] = true;
+                    st.start_time = Some(fffmpeg_core::rescale(t, p.time_base, st.time_base));
+                }
+            }
+            checked = self.queue.len();
+            let waiting = self.streams.iter().enumerate().any(|(i, s)| av(s) && !seen[i]);
+            if !waiting || self.done || checked >= MAX_PACKETS || bytes >= MAX_BYTES {
+                break;
+            }
+            if self.step().is_err() {
+                break;
+            }
+        }
+        let first = self
+            .streams
+            .iter()
+            .filter(|s| av(s))
+            .filter_map(|s| s.start_time.map(|t| fffmpeg_core::rescale(t, s.time_base, Rational::MICROS)))
+            .min();
+        if let Some(first) = first {
+            for s in &mut self.streams {
+                if s.start_time.is_none() && !s.disposition.attached_pic && s.params.media_type != MediaType::Attachment
+                {
+                    s.start_time = Some(fffmpeg_core::rescale(first, Rational::MICROS, s.time_base));
+                }
+            }
+        }
+    }
+
+    /// One step of reading: an element is processed, damaged data is skipped, the end is
+    /// noted in `done`.
+    fn step(&mut self) -> Result<()> {
+        match self.advance() {
+            Ok(_) => {}
+            Err(Error::Eof) => self.done = true,
+            Err(Error::InvalidData(_)) => {
+                // Damaged data: continue with the next cluster.
+                match self.resync() {
+                    Ok(true) => {}
+                    Ok(false) | Err(Error::Eof) => self.done = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
     }
 
     /// The EBML document type (`matroska` or `webm`).
@@ -1572,19 +1642,7 @@ impl Demuxer for MatroskaDemuxer {
             if self.done {
                 return Err(Error::Eof);
             }
-            match self.advance() {
-                Ok(_) => {}
-                Err(Error::Eof) => self.done = true,
-                Err(Error::InvalidData(_)) => {
-                    // Damaged data: continue with the next cluster.
-                    match self.resync() {
-                        Ok(true) => {}
-                        Ok(false) | Err(Error::Eof) => self.done = true,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Err(e) => return Err(e),
-            }
+            self.step()?;
         }
     }
 

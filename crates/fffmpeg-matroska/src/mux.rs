@@ -91,6 +91,8 @@ pub struct MatroskaMuxer {
 
     cluster: Vec<u8>,
     cluster_open: bool,
+    /// The latest audio packet, written when the next packet arrives.
+    held_audio: Option<Packet>,
     cluster_ts: i64,
     cluster_pos: u64,
     /// Bytes of the open cluster already written (live mode).
@@ -174,6 +176,7 @@ impl MatroskaMuxer {
             reserve_pos: None,
             cluster: Vec::new(),
             cluster_open: false,
+            held_audio: None,
             cluster_ts: 0,
             cluster_pos: 0,
             cluster_bytes: 0,
@@ -564,7 +567,75 @@ impl MatroskaMuxer {
         Ok(())
     }
 
+    /// The block timestamp of a packet. As ffmpeg: the timestamp is rounded to ticks first
+    /// (half away from zero), then the track's codec delay, itself in whole ticks, is added.
+    fn packet_ticks(pkt: &Packet, tr: &MuxTrack, scale: u64, ts_shift: &mut Option<i64>) -> i64 {
+        match pkt.pts.or(pkt.dts) {
+            Some(t) => {
+                let ptb = pkt.time_base;
+                let raw = if ptb.num > 0 && ptb.den > 0 {
+                    let den = ptb.den as i128 * scale as i128;
+                    let num = t as i128 * ptb.num as i128 * 1_000_000_000;
+                    let q = (num.abs() + den / 2) / den;
+                    let q = if num < 0 { -q } else { q };
+                    q.clamp(i64::MIN as i128 / 4, i64::MAX as i128 / 4) as i64 + tr.codec_delay_ticks
+                } else {
+                    t + tr.codec_delay_ticks
+                };
+                let shift = *ts_shift.get_or_insert(if raw < 0 { -raw } else { 0 });
+                (raw + shift).max(0)
+            }
+            // no timestamp: continue right after the previous packet of the track
+            None => tr.next_ticks,
+        }
+    }
+
+    /// One packet in: the cluster it belongs to is decided now, but an audio packet is
+    /// held back until the next packet arrives, so that (as in ffmpeg's files) the audio
+    /// packet in front of a video keyframe opens the keyframe's cluster.
     fn mux_packet(&mut self, pkt: &Packet) -> Result<()> {
+        let n_tracks = self.tracks.len();
+        let Some(tr) = self.tracks.get(pkt.stream_index) else {
+            return Err(Error::arg(format!(
+                "matroska: packet for stream {} but only {n_tracks} streams were declared",
+                pkt.stream_index
+            )));
+        };
+        if tr.attachment {
+            // the file is in the header already
+            return Ok(());
+        }
+        let media = tr.media;
+        if self.cluster_open {
+            let ticks = Self::packet_ticks(pkt, tr, self.scale, &mut self.ts_shift);
+            let is_video = media == MediaType::Video;
+            let is_sub = media == MediaType::Subtitle;
+            let intra_only = tr.codec.is_intra_only();
+            let time_limit = self
+                .cluster_time_limit
+                .unwrap_or_else(|| self.ns_to_ticks(if self.has_video { 5_000_000_000 } else { 1_000_000_000 }));
+            let elapsed = ticks - self.cluster_ts;
+            let filled = if self.live { self.cluster_bytes } else { self.cluster.len() };
+            let min_gop = self.ns_to_ticks(500_000_000);
+            if (is_video && pkt.key && filled > 16 && (!intra_only || elapsed >= min_gop))
+                || (!is_sub && elapsed >= time_limit)
+                || filled + pkt.data.len() > self.cluster_size_limit && filled > 16
+            {
+                self.close_cluster()?;
+            }
+        }
+        if let Some(held) = self.held_audio.take() {
+            self.write_block(&held)?;
+        }
+        if media == MediaType::Audio {
+            self.held_audio = Some(pkt.clone());
+            Ok(())
+        } else {
+            self.write_block(pkt)
+        }
+    }
+
+    fn write_block(&mut self, pkt: &Packet) -> Result<()> {
         let n_tracks = self.tracks.len();
         let Some(tr) = self.tracks.get_mut(pkt.stream_index) else {
             return Err(Error::arg(format!(
@@ -578,26 +649,7 @@ impl MatroskaMuxer {
             return Ok(());
         }
         let dur = if pkt.duration > 0 { rescale(pkt.duration, pkt.time_base, tb).clamp(0, i64::MAX / 4) } else { 0 };
-        let ticks = match pkt.pts.or(pkt.dts) {
-            Some(t) => {
-                // As ffmpeg: the timestamp is rounded to ticks first (half away from zero),
-                // then the track's codec delay, itself in whole ticks, is added.
-                let ptb = pkt.time_base;
-                let raw = if ptb.num > 0 && ptb.den > 0 {
-                    let den = ptb.den as i128 * self.scale as i128;
-                    let num = t as i128 * ptb.num as i128 * 1_000_000_000;
-                    let q = (num.abs() + den / 2) / den;
-                    let q = if num < 0 { -q } else { q };
-                    q.clamp(i64::MIN as i128 / 4, i64::MAX as i128 / 4) as i64 + tr.codec_delay_ticks
-                } else {
-                    t + tr.codec_delay_ticks
-                };
-                let shift = *self.ts_shift.get_or_insert(if raw < 0 { -raw } else { 0 });
-                (raw + shift).max(0)
-            }
-            // no timestamp: continue right after the previous packet of the track
-            None => tr.next_ticks,
-        };
+        let ticks = Self::packet_ticks(pkt, tr, self.scale, &mut self.ts_shift);
         if dur == 0 && tr.media != MediaType::Video {
             if let Some(prev) = tr.prev_ticks {
                 tr.fallback_dur = (ticks - prev).max(0);
@@ -687,20 +739,10 @@ impl MatroskaMuxer {
         let is_video = media == MediaType::Video;
         let is_sub = media == MediaType::Subtitle;
         let key = pkt.key || is_sub || (media == MediaType::Audio && tr.codec != CodecId::TrueHd);
-        let intra_only = tr.codec.is_intra_only();
 
-        // ---- cluster boundaries ----
-        let time_limit = self
-            .cluster_time_limit
-            .unwrap_or_else(|| self.ns_to_ticks(if self.has_video { 5_000_000_000 } else { 1_000_000_000 }));
+        // ---- cluster boundaries (decided when the packet arrived) ----
         let elapsed = ticks - self.cluster_ts;
-        let filled = if self.live { self.cluster_bytes } else { self.cluster.len() };
-        let min_gop = self.ns_to_ticks(500_000_000);
-        let new_cluster = !self.cluster_open
-            || !(-32768..=32767).contains(&elapsed)
-            || (is_video && key && filled > 16 && (!intra_only || elapsed >= min_gop))
-            || (!is_sub && elapsed >= time_limit)
-            || filled + data.len() > self.cluster_size_limit && filled > 16;
+        let new_cluster = !self.cluster_open || !(-32768..=32767).contains(&elapsed);
         if new_cluster {
             self.open_cluster(ticks)?;
         }
@@ -974,6 +1016,9 @@ impl Muxer for MatroskaMuxer {
             return Err(Error::arg("matroska: write_trailer before write_header"));
         }
         self.flush_pending()?;
+        if let Some(held) = self.held_audio.take() {
+            self.write_block(&held)?;
+        }
         self.close_cluster()?;
         if self.live {
             return self.out.flush();

@@ -1173,3 +1173,31 @@ fn attached_picture_is_a_stream() {
     assert!(pic[0].key);
     assert_eq!(got.iter().filter(|p| p.stream_index == 0).count(), 1);
 }
+
+/// Streams start at their first packet; one without packets in sight starts with the file.
+/// Timestamps are rounded to ticks one by one (not after adding the codec delay).
+#[test]
+fn start_times_and_tick_rounding() {
+    let v = video(CodecId::Vp8, &[]);
+    let a = audio(CodecId::Vorbis, 44_100, 2, &[2, 1, 1, 0, 1, 2]);
+    let s = subtitle(CodecId::Subrip, &[]);
+    let ms = Rational::new(1, 1000);
+    let atb = Rational::new(1, 44_100);
+    let mut packets = Vec::new();
+    for i in 0..6i64 {
+        packets.push(packet(0, 80 + i * 40, 40, ms, i == 0, vec![1; 20]));
+        // 3087/44100 s = 70 ms; 3087 + 1024 i samples
+        packets.push(packet(1, 3087 + i * 1024, 1024, atb, true, vec![2; 20]));
+    }
+    let bytes = mux(&[v, a, s], &Metadata::new(), &[], &packets, false, &Options::new());
+    let mut d = open_mem(bytes);
+    let st = d.streams().to_vec();
+    assert_eq!(st[0].start_time, Some(80));
+    assert_eq!(st[1].start_time, Some(70));
+    assert_eq!(st[2].start_time, Some(70), "a silent stream starts with the file");
+    let got = read_all(&mut d);
+    assert_eq!(got.len(), 12, "the packets read ahead are all delivered");
+    let audio_pts: Vec<i64> = got.iter().filter(|p| p.stream_index == 1).filter_map(|p| p.pts).collect();
+    let expect: Vec<i64> = (0..6i64).map(|i| ((3087 + i * 1024) * 1000 + 22_050) / 44_100).collect();
+    assert_eq!(audio_pts, expect);
+}

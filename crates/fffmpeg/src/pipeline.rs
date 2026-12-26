@@ -2541,6 +2541,8 @@ struct MuxJob {
     sparse: Vec<bool>,
     video_stream: Option<usize>,
     allow_negative_ts: bool,
+    /// The container's clock is in milliseconds (Matroska, FLV).
+    ms_ticks: bool,
     shift: TsShift,
     pts_only: bool,
     primary: bool,
@@ -2634,7 +2636,11 @@ impl MuxState {
                 total += self.queues[i].len();
                 match self.queues[i].front() {
                     Some(p) => {
-                        let t = pkt_us(p).unwrap_or(i64::MIN);
+                        // (containers that count in milliseconds interleave by the rounded value)
+                        let t = match p.dts_or_pts() {
+                            Some(d) if self.job.ms_ticks => rescale(d, p.time_base, Rational::MILLIS) * 1000,
+                            _ => pkt_us(p).unwrap_or(i64::MIN),
+                        };
                         if best.map_or(true, |(_, b)| t < b) {
                             best = Some((i, t));
                         }
@@ -3050,7 +3056,9 @@ fn run_plan(
                     let nth = next.and_then(|p| p.parse::<usize>().ok()).unwrap_or(0);
                     inp.streams
                         .iter()
-                        .filter(|st| media.map_or(true, |m| m.eq_ignore_ascii_case(&st.media_type().letter().to_string())))
+                        .filter(|st| {
+                            media.map_or(true, |m| m.eq_ignore_ascii_case(&st.media_type().letter().to_string()))
+                        })
                         .nth(nth)
                         .map(|st| st.metadata.clone())
                         .unwrap_or_default()
@@ -3108,6 +3116,7 @@ fn run_plan(
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
                 // (Matroska moves a negative start to zero itself, in whole ticks, like ffmpeg)
                 allow_negative_ts: matches!(o.format.name, "mp4" | "lrc" | "matroska" | "webm"),
+                ms_ticks: matches!(o.format.name, "matroska" | "webm" | "flv"),
                 shift: match o.fo.get("avoid_negative_ts") {
                     Some("make_zero" | "2") => TsShift::MakeZero,
                     Some("make_non_negative" | "1") => TsShift::NonNegative,
