@@ -7,27 +7,7 @@ use fffmpeg_core::traits::Demuxer;
 use fffmpeg_core::{CodecId, ColorRange, MediaType, Packet, Rational, Stream};
 
 /// Dispositions in ffprobe's order.
-pub const DISPOSITIONS: [&str; 19] = [
-    "default",
-    "dub",
-    "original",
-    "comment",
-    "lyrics",
-    "karaoke",
-    "forced",
-    "hearing_impaired",
-    "visual_impaired",
-    "clean_effects",
-    "attached_pic",
-    "timed_thumbnails",
-    "non_diegetic",
-    "captions",
-    "descriptions",
-    "metadata",
-    "dependent",
-    "still_image",
-    "multilayer",
-];
+pub const DISPOSITIONS: [&str; 19] = fffmpeg_core::Disposition::NAMES;
 
 pub const DISP_DEFAULT: u32 = 1 << 0;
 pub const DISP_FORCED: u32 = 1 << 6;
@@ -892,6 +872,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
     if s.disposition.attached_pic {
         disposition |= DISP_ATTACHED_PIC;
     }
+    disposition |= s.disposition.other;
     let rate =
         if p.frame_rate.is_valid() && p.frame_rate.num > 0 { p.frame_rate.reduced() } else { Rational::new(0, 0) };
     let mut info = StreamInfo {

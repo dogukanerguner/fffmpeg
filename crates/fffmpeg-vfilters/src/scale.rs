@@ -423,6 +423,37 @@ impl Scale {
         scaler.run(src, &mut dst).then_some(dst)
     }
 
+    /// One step of a change of matrix: `src` in another format, size and colour.
+    fn step(&mut self, src: &VideoFrame, fmt: PixelFormat, w: usize, h: usize, to: ColorInfo) -> Result<VideoFrame> {
+        if (src.width, src.height) == (w, h) {
+            return fffmpeg_core::pixconv::convert_with(src, fmt, to);
+        }
+        let params = sws::Params {
+            kernel: self.kernel,
+            chroma_kernel: self.chroma_kernel,
+            src_chroma: self.in_chr,
+            dst_chroma: self.out_chr,
+            full_chroma: self.full_chroma,
+        };
+        let scaler = sws::Scaler::new((src.format, src.width, src.height, src.color), (fmt, w, h, to), &params)
+            .ok_or_else(|| Error::unsupported("scale: this change of colour matrix"))?;
+        let mut dst = util::frame_for_overwrite(fmt, w, h, &mut self.pool);
+        dst.copy_props(src);
+        dst.color = to;
+        if !scaler.run(src, &mut dst) {
+            return Err(Error::invalid("scale: frame does not match the configured scaler"));
+        }
+        Ok(dst)
+    }
+
+    /// Another YCbCr matrix: through RGB, at the smaller of the two sizes, as swscale does.
+    fn change_matrix(&mut self, src: &VideoFrame, fmt: PixelFormat, target: ColorInfo) -> Result<VideoFrame> {
+        let (w, h) = (self.out_w, self.out_h);
+        let (tw, th) = if src.width * src.height > w * h { (w, h) } else { (src.width, src.height) };
+        let rgb = self.step(src, PixelFormat::Bgr24, tw, th, src.color)?;
+        self.step(&rgb, fmt, w, h, target)
+    }
+
     fn scale_frame(&mut self, src: &VideoFrame, target: ColorInfo) -> Result<VideoFrame> {
         util::check_frame(src, "scale")?;
         if let Some(dst) = self.scale_exact(src, target) {
@@ -527,7 +558,14 @@ impl Filter for Scale {
         src.color = self.in_color(src.color);
         let target = self.out_color(src.format, src.color);
         let same_size = src.width == self.out_w && src.height == self.out_h;
-        let mut dst = if same_size {
+        let fmt = self.mid.unwrap_or(src.format);
+        let mut dst = if fmt.is_yuv()
+            && src.format.is_yuv()
+            && target.matrix.coefficients() != src.color.matrix.coefficients()
+            && sws::Scaler::supports(src.format, fmt)
+        {
+            self.change_matrix(&src, fmt, target)?
+        } else if same_size {
             src
         } else {
             let dst = self.scale_frame(&src, target)?;

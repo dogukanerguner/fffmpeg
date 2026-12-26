@@ -167,6 +167,61 @@ pub struct Disposition {
     pub forced: bool,
     /// Cover art / single attached picture.
     pub attached_pic: bool,
+    /// The flags without a field of their own: bit `n` stands for `Disposition::NAMES[n]`.
+    pub other: u32,
+}
+
+impl Disposition {
+    /// ffmpeg's names of the dispositions, in the order ffprobe lists them.
+    pub const NAMES: [&'static str; 19] = [
+        "default",
+        "dub",
+        "original",
+        "comment",
+        "lyrics",
+        "karaoke",
+        "forced",
+        "hearing_impaired",
+        "visual_impaired",
+        "clean_effects",
+        "attached_pic",
+        "timed_thumbnails",
+        "non_diegetic",
+        "captions",
+        "descriptions",
+        "metadata",
+        "dependent",
+        "still_image",
+        "multilayer",
+    ];
+
+    /// Set or clear a flag by its name. False: there is no such flag.
+    pub fn set(&mut self, name: &str, on: bool) -> bool {
+        match name {
+            "default" => self.default = on,
+            "forced" => self.forced = on,
+            "attached_pic" => self.attached_pic = on,
+            _ => {
+                let Some(bit) = Self::NAMES.iter().position(|n| *n == name) else { return false };
+                self.other = if on { self.other | 1 << bit } else { self.other & !(1 << bit) };
+            }
+        }
+        true
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        match name {
+            "default" => self.default,
+            "forced" => self.forced,
+            "attached_pic" => self.attached_pic,
+            _ => Self::NAMES.iter().position(|n| *n == name).is_some_and(|bit| self.other >> bit & 1 != 0),
+        }
+    }
+
+    /// The names of the flags that are set.
+    pub fn names(&self) -> impl Iterator<Item = &'static str> + '_ {
+        Self::NAMES.into_iter().filter(|n| self.has(n))
+    }
 }
 
 /// One elementary stream of a container.

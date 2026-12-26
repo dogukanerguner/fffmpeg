@@ -415,7 +415,8 @@ pub mod color {
     pub fn matrix_code(m: ColorMatrix) -> Option<i32> {
         match m {
             ColorMatrix::Unspecified => None,
-            ColorMatrix::Bt601 => Some(6),
+            ColorMatrix::Bt601 => Some(5),
+            ColorMatrix::Smpte170m => Some(6),
             ColorMatrix::Bt709 => Some(1),
             ColorMatrix::Bt2020 => Some(9),
         }
@@ -423,7 +424,8 @@ pub mod color {
     pub fn matrix_from_code(c: i32) -> ColorMatrix {
         match c {
             1 => ColorMatrix::Bt709,
-            4 | 5 | 6 => ColorMatrix::Bt601,
+            4 | 5 => ColorMatrix::Bt601,
+            6 => ColorMatrix::Smpte170m,
             9 | 10 => ColorMatrix::Bt2020,
             _ => ColorMatrix::Unspecified,
         }

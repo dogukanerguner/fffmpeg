@@ -467,17 +467,7 @@ pub fn describe_stream(file: usize, s: &Stream) -> String {
         }
         _ => {}
     }
-    let mut flags = Vec::new();
-    if s.disposition.default {
-        flags.push("default");
-    }
-    if s.disposition.forced {
-        flags.push("forced");
-    }
-    if s.disposition.attached_pic {
-        flags.push("attached pic");
-    }
-    for f in flags {
+    for f in s.disposition.names().map(|n| n.replace('_', " ")) {
         let _ = write!(line, " ({f})");
     }
     line.push('\n');

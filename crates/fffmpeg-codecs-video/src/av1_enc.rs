@@ -112,7 +112,8 @@ fn transfer(code: u8) -> TransferCharacteristics {
 fn matrix(m: ColorMatrix) -> MatrixCoefficients {
     match m {
         ColorMatrix::Bt709 => MatrixCoefficients::BT709,
-        ColorMatrix::Bt601 => MatrixCoefficients::BT601,
+        ColorMatrix::Bt601 => MatrixCoefficients::BT470BG,
+        ColorMatrix::Smpte170m => MatrixCoefficients::BT601,
         ColorMatrix::Bt2020 => MatrixCoefficients::BT2020NCL,
         ColorMatrix::Unspecified => MatrixCoefficients::Unspecified,
     }

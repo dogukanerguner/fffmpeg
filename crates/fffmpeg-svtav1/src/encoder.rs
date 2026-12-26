@@ -202,7 +202,8 @@ fn kbps(bits_per_second: u64) -> String {
 fn matrix_code(m: ColorMatrix) -> Option<u8> {
     match m {
         ColorMatrix::Bt709 => Some(1),
-        ColorMatrix::Bt601 => Some(6),
+        ColorMatrix::Bt601 => Some(5),
+        ColorMatrix::Smpte170m => Some(6),
         ColorMatrix::Bt2020 => Some(9),
         ColorMatrix::Unspecified => None,
     }

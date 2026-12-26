@@ -157,7 +157,8 @@ const SAR_TABLE: [(i64, i64); 17] = [
 pub fn matrix_from_code(code: u32) -> ColorMatrix {
     match code {
         1 => ColorMatrix::Bt709,
-        5 | 6 => ColorMatrix::Bt601,
+        5 => ColorMatrix::Bt601,
+        6 => ColorMatrix::Smpte170m,
         9 | 10 => ColorMatrix::Bt2020,
         _ => ColorMatrix::Unspecified,
     }
@@ -167,7 +168,8 @@ pub fn matrix_from_code(code: u32) -> ColorMatrix {
 pub fn matrix_to_code(m: ColorMatrix) -> u8 {
     match m {
         ColorMatrix::Bt709 => 1,
-        ColorMatrix::Bt601 => 6,
+        ColorMatrix::Bt601 => 5,
+        ColorMatrix::Smpte170m => 6,
         ColorMatrix::Bt2020 => 9,
         ColorMatrix::Unspecified => 2,
     }

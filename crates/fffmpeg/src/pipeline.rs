@@ -34,6 +34,7 @@ const INPUT_KNOWN: &[&str] = &[
     "to",
     "sseof",
     "itsoffset",
+    "dump_attachment",
     "stream_loop",
     "re",
     "c",
@@ -203,7 +204,66 @@ const OUTPUT_KNOWN: &[&str] = &[
     "sws_flags",
     "ignore_unknown",
     "copy_unknown",
+    "color_range",
+    "colorspace",
+    // (like ffmpeg, which then writes what the frames say)
+    "color_primaries",
+    "color_trc",
+    "chroma_sample_location",
+    "attach",
 ];
+
+/// The chapters of an input on the clock of an output: moved by the seek, those that lie
+/// outside of the output left out and the others cut to it.
+fn cut_chapters(inp: &InputFile, o: &OutputPlan) -> Vec<fffmpeg_core::Chapter> {
+    let offset = o.ss_us - inp.ts_offset_us;
+    let length = o.end_us.unwrap_or(i64::MAX);
+    let mut kept = Vec::new();
+    for c in inp.demuxer.chapters() {
+        if c.end_us < offset {
+            continue;
+        }
+        if c.start_us.saturating_sub(offset) > length {
+            break;
+        }
+        kept.push(fffmpeg_core::Chapter {
+            start_us: (c.start_us - offset).max(0),
+            end_us: (c.end_us - offset).min(length),
+            title: c.title.clone(),
+        });
+    }
+    kept
+}
+
+/// `-dump_attachment[:spec] file`: write the attached files of an input out. Without a
+/// name (an empty argument) the file is called what the container says.
+fn dump_attachments(inp: &InputFile, index: usize, cl: &CommandLine) -> std::result::Result<(), crate::fail::Failure> {
+    let ctx = |i: usize| crate::fail::ctx(&format!("aist#{index}:{i}/none"));
+    for (i, st) in inp.streams.iter().enumerate() {
+        let Some(wanted) = inp.opts.get_for("dump_attachment", ident_of(&inp.streams, i)) else { continue };
+        if st.media_type() != MediaType::Attachment || st.params.extradata.is_empty() {
+            continue;
+        }
+        let name = if wanted.is_empty() { st.metadata.get_ci("filename").unwrap_or("") } else { wanted };
+        let refuse = |line: String| crate::fail::Failure {
+            code: 254,
+            text: format!(
+                "{line}\nError opening input file {0}.\nError opening input files: No such file or directory",
+                inp.url
+            ),
+        };
+        // a name out of the file stays in this directory
+        let safe = !wanted.is_empty() || !(name.contains('/') || name.contains('\\') || name == "..");
+        if name.is_empty() || !safe {
+            return Err(refuse(format!("{} No filename specified and no 'filename' tag", ctx(i))));
+        }
+        confirm_overwrite(name, cl)?;
+        std::fs::write(name, &st.params.extradata)
+            .map_err(|_| refuse(format!("{} Could not open file {name} for writing.", ctx(i))))?;
+        log_info!("{} Wrote attachment ({} bytes) to '{name}'", ctx(i), st.params.extradata.len());
+    }
+    Ok(())
+}
 
 /// State shared by all threads of a run.
 #[derive(Default)]
@@ -536,8 +596,16 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Source {
-    Stream { file: usize, stream: usize },
-    Graph { graph: usize, pad: usize },
+    Stream {
+        file: usize,
+        stream: usize,
+    },
+    Graph {
+        graph: usize,
+        pad: usize,
+    },
+    /// `-attach`: one of `OutputPlan::attachments`.
+    File(usize),
 }
 
 struct OutStreamPlan {
@@ -557,6 +625,8 @@ struct OutputPlan {
     format: &'static FormatDesc,
     fo: FileOpts,
     streams: Vec<OutStreamPlan>,
+    /// The files named by `-attach`: name and contents.
+    attachments: Vec<(String, Vec<u8>)>,
     ss_us: i64,
     end_us: Option<i64>,
 }
@@ -953,7 +1023,7 @@ fn build_plan(
             };
             let src_codec = match source {
                 Source::Stream { file, stream } => Some(inputs[file].streams[stream].params.codec_id),
-                Source::Graph { .. } => None,
+                _ => None,
             };
             let requested = fo.get_for("c", ident);
             let default_id = || -> CodecId {
@@ -1087,6 +1157,24 @@ fn build_plan(
             }
             streams.push(plan);
         }
+        let mut attachments = Vec::new();
+        for a in fo.all("attach") {
+            let data = std::fs::read(&a.value).map_err(|e| {
+                say(format!("{octx} Could not open attachment file {}.", a.value), false);
+                Error::Io(e)
+            })?;
+            let name = a.value.rsplit('/').next().unwrap_or(&a.value).to_string();
+            let type_index = streams.iter().filter(|s: &&OutStreamPlan| s.media == MediaType::Attachment).count();
+            attachments.push((name, data));
+            streams.push(OutStreamPlan {
+                source: Source::File(attachments.len() - 1),
+                media: MediaType::Attachment,
+                ident: StreamIdent { index: streams.len(), media: MediaType::Attachment, type_index },
+                encoder: None,
+                codec_id: CodecId::Unknown,
+                sub_from: None,
+            });
+        }
         if streams.is_empty() && format.name != "ffmetadata" {
             say(format!("{octx} Output file does not contain any stream"), false);
             return Err(Error::arg(""));
@@ -1097,7 +1185,16 @@ fn build_plan(
             (None, Some(to)) => Some((to - ss_us).max(0)),
             _ => None,
         };
-        outputs.push(OutputPlan { index: oi, url: fo.url.clone(), format, fo: fo.clone(), streams, ss_us, end_us });
+        outputs.push(OutputPlan {
+            index: oi,
+            url: fo.url.clone(),
+            format,
+            fo: fo.clone(),
+            streams,
+            attachments,
+            ss_us,
+            end_us,
+        });
     }
 
     note.borrow_mut().out = None;
@@ -1186,6 +1283,9 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
                 Rational::parse(r)
                     .filter(|r| r.is_valid())
                     .ok_or_else(|| Error::arg(format!("Invalid frame rate: {r}.")))?;
+            }
+            if let Some(m) = fo.get_for("colorspace", id).filter(|m| !matches!(*m, "unknown" | "unspecified" | "2")) {
+                parts.push(format!("scale=out_color_matrix={m}"));
             }
             if let Some(a) = fo.get_for("aspect", id) {
                 parts.push(format!("setdar={}", a.replace(':', "/")));
@@ -2360,6 +2460,11 @@ struct EncJob {
     end_us: Option<i64>,
     max_frames: Option<u64>,
     metadata: Metadata,
+    /// `-tag`, 0 = none.
+    tag: u32,
+    /// The container has a field for the range of the samples: ffmpeg's H.264 / HEVC
+    /// encoders say "limited" there when nothing is known.
+    signal_range: bool,
     disposition: fffmpeg_core::Disposition,
     threads: usize,
     primary_video: bool,
@@ -2367,6 +2472,26 @@ struct EncJob {
     shortest: bool,
     out_stop: Arc<AtomicI64>,
     reg: &'static Registry,
+}
+
+impl EncJob {
+    /// The stream as the muxer gets to see it.
+    fn output_stream(&self, params: &CodecParameters, time_base: Rational) -> Stream {
+        let mut params = params.clone();
+        if self.tag != 0 {
+            params.codec_tag = self.tag;
+        }
+        if self.signal_range
+            && matches!(params.codec_id, CodecId::H264 | CodecId::Hevc)
+            && params.color.range == ColorRange::Unspecified
+        {
+            params.color.range = ColorRange::Limited;
+        }
+        let mut stream = Stream::new(self.out_index, params, time_base);
+        stream.metadata = self.metadata.clone();
+        stream.disposition = self.disposition;
+        stream
+    }
 }
 
 /// Pick the encoder sample format closest to the source.
@@ -2577,9 +2702,7 @@ fn create_encoder(
         }
         _ => make(&cfg).map_err(open_err)?,
     };
-    let mut stream = Stream::new(job.out_index, enc.params().clone(), tb);
-    stream.metadata = job.metadata.clone();
-    stream.disposition = job.disposition;
+    let stream = job.output_stream(enc.params(), tb);
     st.time_base = tb;
     st.enc = Some(enc);
     let _ = tx.send(MuxMsg::Ready(job.out_index, Box::new(stream)));
@@ -3026,9 +3149,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
             }
         }
         // Encoders may only know their final parameters (e.g. FLAC STREAMINFO) after flushing.
-        let mut stream = Stream::new(job.out_index, enc.params().clone(), st.time_base);
-        stream.metadata = job.metadata.clone();
-        stream.disposition = job.disposition;
+        let stream = job.output_stream(enc.params(), st.time_base);
         let _ = tx.send(MuxMsg::Ready(job.out_index, Box::new(stream)));
     } else if !shared.stop.load(Ordering::Relaxed) {
         log_warn!("[{}] no frames were produced for this stream", job.label);
@@ -3690,6 +3811,10 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         if crate::log::enabled(crate::log::INFO) {
             eprint!("{}", crate::probe::dump_input(i, &inp.url, inp.format, inp.demuxer.as_ref()));
         }
+        dump_attachments(&inp, i, cl).map_err(|f| {
+            shared.give_up(f);
+            Error::arg("")
+        })?;
         inputs.push(inp);
     }
     if cl.outputs.is_empty() {
@@ -3889,12 +4014,11 @@ fn run_plan(
         }
         let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
             Some(i) if i < 0 => Vec::new(),
-            Some(i) => inputs.get(i as usize).map(|inp| inp.demuxer.chapters().to_vec()).unwrap_or_default(),
+            Some(i) => inputs.get(i as usize).map(|inp| cut_chapters(inp, o)).unwrap_or_default(),
             None => inputs
                 .iter()
-                .map(|inp| inp.demuxer.chapters())
-                .find(|c| !c.is_empty())
-                .map(|c| c.to_vec())
+                .find(|inp| !inp.demuxer.chapters().is_empty())
+                .map(|inp| cut_chapters(inp, o))
                 .unwrap_or_default(),
         };
         let sparse: Vec<bool> =
@@ -3961,13 +4085,27 @@ fn run_plan(
         out_stops.push(out_stop);
     }
 
+    // The stream an output of a simple graph is made of; what comes out of a
+    // `-filter_complex` belongs to none.
+    let graph_origin: Vec<Option<(usize, usize)>> =
+        graphs.iter().map(|g| if g.complex { None } else { g.inputs.first().copied() }).collect();
+
     // per output stream metadata / disposition helpers
     let stream_meta =
         |o: &OutputPlan, st: &OutStreamPlan, src: Option<&Stream>| -> (Metadata, fffmpeg_core::Disposition) {
             let mut md = src.map(|s| s.metadata.clone()).unwrap_or_default();
-            let mut disp = src.map(|s| s.disposition).unwrap_or_default();
-            if o.fo.get("map_metadata").map_or(false, |v| v.starts_with('-')) {
+            let mut disp = match st.source {
+                Source::Graph { graph, .. } if graph_origin[graph].is_none() => Default::default(),
+                _ => src.map(|s| s.disposition).unwrap_or_default(),
+            };
+            if o.fo.get("map_metadata").map_or(false, |v| v.starts_with('-'))
+                || matches!(st.source, Source::Graph { graph, .. } if graph_origin[graph].is_none())
+            {
                 md = Metadata::new();
+            }
+            let encoder = st.encoder.map(|e| e.name).or(st.sub_from.map(|_| st.codec_id.name()));
+            if encoder.is_some() {
+                md.remove("encoder");
             }
             for m in o.fo.all("metadata") {
                 if let Some(spec) = m.spec.strip_prefix("s") {
@@ -3983,16 +4121,41 @@ fn run_plan(
                     }
                 }
             }
+            if let Some(name) = encoder.filter(|_| md.get_ci("encoder").is_none()) {
+                let bitexact = o.fo.flag("bitexact")
+                    || ["flags", "fflags"]
+                        .iter()
+                        .any(|f| o.fo.get_for(f, st.ident).is_some_and(|v| v.contains("+bitexact")));
+                let program = if bitexact { String::from("FFFmpeg") } else { crate::ident() };
+                md.set("encoder", format!("{program} {name}"));
+            }
             if let Some(d) = o.fo.get_for("disposition", st.ident) {
-                disp = fffmpeg_core::Disposition::default();
-                for flag in d.split('+') {
-                    match flag {
-                        "default" => disp.default = true,
-                        "forced" => disp.forced = true,
-                        "attached_pic" => disp.attached_pic = true,
-                        _ => {}
-                    }
+                // `+flag` / `-flag` change what the source has, `flag+flag` replaces it
+                if !d.starts_with(['+', '-']) {
+                    disp = Default::default();
                 }
+                let mut rest = d;
+                while !rest.is_empty() {
+                    let on = !rest.starts_with('-');
+                    rest = rest.trim_start_matches(['+', '-']);
+                    let end = rest.find(['+', '-']).unwrap_or(rest.len());
+                    disp.set(&rest[..end], on);
+                    rest = &rest[end..];
+                }
+            } else if o.fo.all("disposition").is_empty() && !disp.default && !disp.attached_pic {
+                // Of several streams of a kind of which none is marked, the first one is.
+                let source = |s: &OutStreamPlan| match s.source {
+                    Source::Stream { file, stream } => inputs[file].streams[stream].disposition,
+                    Source::Graph { graph, .. } => graph_origin[graph]
+                        .map(|(f, i): (usize, usize)| inputs[f].streams[i].disposition)
+                        .unwrap_or_default(),
+                    Source::File(_) => Default::default(),
+                };
+                let mut same = o.streams.iter().filter(|s| s.media == st.media);
+                let first = same.clone().find(|s| !source(s).attached_pic);
+                disp.default = same.clone().count() > 1
+                    && !same.any(|s| source(s).default)
+                    && first.is_some_and(|f| std::ptr::eq(f, st));
             }
             (md, disp)
         };
@@ -4102,6 +4265,13 @@ fn run_plan(
                     } else if inputs[file].format.name != o.format.name {
                         params.codec_tag = 0;
                     }
+                    if let Some(a) = o.fo.get_for("aspect", st.ident).filter(|_| params.is_video()) {
+                        let dar = Rational::parse(&a.replace(':', "/"))
+                            .filter(|r| r.is_valid())
+                            .ok_or_else(|| Error::arg(format!("Invalid aspect ratio: {a}")))?;
+                        params.sar =
+                            Rational::new(dar.num * params.height as i64, dar.den * params.width as i64).reduced();
+                    }
                     let mut out_st = Stream::new(si, params, src.time_base);
                     out_st.metadata = md;
                     out_st.disposition = disp;
@@ -4123,6 +4293,19 @@ fn run_plan(
                         sub: st.sub_from.map(|f| (f, st.codec_id)),
                         sub_counter: 0,
                     })));
+                }
+                Source::File(n) => {
+                    let (name, data) = &o.attachments[n];
+                    let mut params = CodecParameters::new(CodecId::Unknown);
+                    params.media_type = MediaType::Attachment;
+                    params.extradata = data.clone();
+                    let mut out_st = Stream::new(si, params, Rational::MICROS);
+                    out_st.metadata.set("filename", name.clone());
+                    for (k, v) in stream_meta(o, st, None).0.iter() {
+                        out_st.metadata.set(k, v);
+                    }
+                    let _ = tx.send(Batch::One(MuxMsg::Ready(si, Box::new(out_st))));
+                    let _ = tx.send(Batch::One(MuxMsg::End(si, None)));
                 }
                 Source::Graph { graph, pad } => {
                     setup.set(o.index);
@@ -4209,6 +4392,12 @@ fn run_plan(
                         max_frames,
                         metadata: md,
                         disposition: disp,
+                        tag: o
+                            .fo
+                            .get_for("tag", st.ident)
+                            .and_then(|t| <&[u8; 4]>::try_from(t.as_bytes()).ok())
+                            .map_or(0, fffmpeg_core::fourcc),
+                        signal_range: matches!(o.format.name, "matroska" | "webm"),
                         threads,
                         primary_video,
                         shortest: o.fo.flag("shortest"),
@@ -4735,6 +4924,10 @@ fn describe_plan(inputs: &[InputFile], outputs: &[OutputPlan], graphs: &[GraphJo
             match st.source {
                 Source::Stream { file, stream } => {
                     s.push_str(&format!("  Stream #{file}:{stream} -> #{}:{si} (copy)\n", o.index));
+                }
+                Source::File(n) => {
+                    let name = &o.attachments[n].0;
+                    s.push_str(&format!("  File {name} -> Stream #{}:{si}\n", o.index));
                 }
                 Source::Graph { graph, .. } => {
                     let enc = st.encoder.map_or_else(|| String::from("?"), |e| named(e.id, e.name));

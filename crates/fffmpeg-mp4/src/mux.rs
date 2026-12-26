@@ -1494,8 +1494,26 @@ impl Mp4Muxer {
                 })
             })?;
             // The stream title is a `name` atom in the track's user data.
-            if let Some(title) = t.stream.metadata.get_ci("title").filter(|v| !v.is_empty()) {
-                w.bx(b"udta", |w| w.bx(b"name", |w| w.bytes(title.as_bytes())));
+            let title = t.stream.metadata.get_ci("title").filter(|v| !v.is_empty());
+            let roles: Vec<&str> = crate::demux::ROLE_NAMES
+                .iter()
+                .filter(|(_, flags)| self.mode == Mode::Mp4 && flags.iter().any(|f| t.stream.disposition.has(f)))
+                .map(|(role, _)| *role)
+                .collect();
+            if title.is_some() || !roles.is_empty() {
+                w.bx(b"udta", |w| {
+                    if let Some(title) = title {
+                        w.bx(b"name", |w| w.bytes(title.as_bytes()));
+                    }
+                    for role in roles {
+                        w.full(b"kind", 0, 0, |w| {
+                            for text in [crate::demux::DASH_ROLES, role] {
+                                w.bytes(text.as_bytes());
+                                w.bytes(&[0]);
+                            }
+                        });
+                    }
+                });
             }
             Ok(())
         })
@@ -2667,7 +2685,8 @@ fn iso_speaker(bit: u32) -> u8 {
 fn matrix_code(m: ColorMatrix) -> u8 {
     match m {
         ColorMatrix::Bt709 => 1,
-        ColorMatrix::Bt601 => 6,
+        ColorMatrix::Bt601 => 5,
+        ColorMatrix::Smpte170m => 6,
         ColorMatrix::Bt2020 => 9,
         ColorMatrix::Unspecified => 2,
     }

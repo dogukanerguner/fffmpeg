@@ -575,11 +575,11 @@ impl Muxer for NutMuxer {
 
             let mut items: Vec<(String, String)> =
                 s.metadata.iter().map(|(k, v)| (nut_tag_name(k).to_string(), v.to_string())).collect();
-            if s.disposition.default {
-                items.push(("Disposition".into(), "default".into()));
-            }
-            if s.disposition.forced {
-                items.push(("Disposition".into(), "forced".into()));
+            // (the ones the format has a name for)
+            for d in ["default", "dub", "original", "comment", "lyrics", "karaoke", "forced"] {
+                if s.disposition.has(d) {
+                    items.push(("Disposition".into(), d.into()));
+                }
             }
             if class == 0 && p.frame_rate.num > 0 && p.frame_rate.den > 0 {
                 let r = p.frame_rate.reduced();
@@ -1330,11 +1330,9 @@ impl NutDemuxer {
         } else if let Some(s) = self.streams.get_mut(stream_plus1 - 1) {
             for (k, v) in items {
                 match k.as_str() {
-                    "Disposition" => match v.as_str() {
-                        "default" => s.disposition.default = true,
-                        "forced" => s.disposition.forced = true,
-                        _ => {}
-                    },
+                    "Disposition" => {
+                        s.disposition.set(&v, true);
+                    }
                     "r_frame_rate" => {
                         if let Some(r) = Rational::parse(&v).filter(|r| r.num > 0 && r.den > 0) {
                             s.params.frame_rate = r;

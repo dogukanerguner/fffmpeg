@@ -62,11 +62,25 @@ impl Track {
     }
 }
 
+/// The scheme of the roles in a track's `kind` boxes (ISO/IEC 23009-1, 5.8.5.5).
+pub(crate) const DASH_ROLES: &str = "urn:mpeg:dash:role:2011";
+
+/// The roles that stand for dispositions; writing a track, the first match is taken.
+pub(crate) const ROLE_NAMES: &[(&str, &[&str])] = &[
+    ("caption", &["hearing_impaired", "captions"]),
+    ("commentary", &["comment"]),
+    ("description", &["visual_impaired", "descriptions"]),
+    ("dub", &["dub"]),
+    ("forced-subtitle", &["forced"]),
+];
+
 /// Everything collected from one `trak` box before the index is built.
 #[derive(Default)]
 struct Trak {
     track_id: u32,
     enabled: bool,
+    /// What the `kind` boxes of the track say.
+    kinds: fffmpeg_core::Disposition,
     tk_width: u32,
     tk_height: u32,
     matrix: [i32; 9],
@@ -595,6 +609,7 @@ impl Mp4Demuxer {
         let index = self.streams.len();
         let mut st = Stream::new(index, params, Rational::new(1, timescale as i64));
         st.id = trak.track_id as u64;
+        st.disposition = trak.kinds;
         st.disposition.default = trak.enabled;
         if !trak.language.is_empty() {
             st.metadata.set("language", trak.language.clone());
@@ -1216,6 +1231,18 @@ fn parse_trak(trak: &[u8], is_qt: bool) -> Trak {
                     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
                     t.name = String::from_utf8_lossy(&name[..end.min(1024)]).into_owned();
                 }
+                for kind in boxes(body).filter(|(ty, _, _)| ty == b"kind").filter_map(|(_, b, _)| b.get(4..)) {
+                    let mut text = kind.split(|c| *c == 0);
+                    if text.next() != Some(DASH_ROLES.as_bytes()) {
+                        continue;
+                    }
+                    let role = text.next().unwrap_or_default();
+                    for (_, flags) in ROLE_NAMES.iter().filter(|(r, _)| r.as_bytes() == role) {
+                        for f in *flags {
+                            t.kinds.set(f, true);
+                        }
+                    }
+                }
             }
             b"mdia" => parse_mdia(body, &mut t, is_qt),
             _ => {}
@@ -1727,7 +1754,8 @@ fn parse_video_entry(fourcc: [u8; 4], body: &[u8]) -> Option<Entry> {
                     c.transfer = trc.min(255) as u8;
                     c.matrix = match mat {
                         1 => ColorMatrix::Bt709,
-                        5 | 6 => ColorMatrix::Bt601,
+                        5 => ColorMatrix::Bt601,
+                        6 => ColorMatrix::Smpte170m,
                         9 | 10 => ColorMatrix::Bt2020,
                         _ => ColorMatrix::Unspecified,
                     };

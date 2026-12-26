@@ -53,7 +53,7 @@ impl Default for Params {
 /// swscale's 16.16 limited-range chroma coefficients (V→R, U→B, U→G, V→G).
 pub(crate) fn chroma_coefficients(color: &ColorInfo) -> [i64; 4] {
     match color.matrix {
-        ColorMatrix::Unspecified | ColorMatrix::Bt601 => [104_597, 132_201, 25_675, 53_279],
+        ColorMatrix::Unspecified | ColorMatrix::Bt601 | ColorMatrix::Smpte170m => [104_597, 132_201, 25_675, 53_279],
         ColorMatrix::Bt709 => [117_489, 138_438, 13_975, 34_925],
         ColorMatrix::Bt2020 => [110_013, 140_363, 12_277, 42_626],
     }
@@ -61,7 +61,7 @@ pub(crate) fn chroma_coefficients(color: &ColorInfo) -> [i64; 4] {
 
 /// Limited-range RGB → YUV weights with 15 fraction bits: rows Y, U, V.
 pub(crate) fn rgb_weights(color: &ColorInfo) -> [[i16; 3]; 3] {
-    if matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601) {
+    if matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601 | ColorMatrix::Smpte170m) {
         return [[8414, 16519, 3208], [-4865, -9528, 14392], [14392, -12061, -2332]];
     }
     let (kr, kb) = color.matrix.coefficients();

@@ -117,6 +117,12 @@ fn format_duration(ns: u64) -> String {
 }
 
 fn tag_name(key: &str) -> String {
+    // the names the specification has for them
+    match key.to_ascii_lowercase().as_str() {
+        "performer" => return "LEAD_PERFORMER".into(),
+        "track" => return "PART_NUMBER".into(),
+        _ => {}
+    }
     key.chars().map(|c| if c == ' ' { '_' } else { c.to_ascii_uppercase() }).collect()
 }
 
@@ -219,6 +225,22 @@ impl MatroskaMuxer {
         if st.disposition.forced {
             ebml::put_uint(b, id::FLAG_FORCED, 1);
         }
+        if !self.webm {
+            let d = &st.disposition;
+            for (name, flag) in [
+                ("hearing_impaired", id::FLAG_HEARING_IMPAIRED),
+                ("visual_impaired", id::FLAG_VISUAL_IMPAIRED),
+                ("comment", id::FLAG_COMMENTARY),
+            ] {
+                if d.has(name) {
+                    ebml::put_uint(b, flag, 1);
+                }
+            }
+            // a dub is what is explicitly not the original
+            if d.has("original") != d.has("dub") {
+                ebml::put_uint(b, id::FLAG_ORIGINAL, d.has("original") as u64);
+            }
+        }
         ebml::put_uint(b, id::FLAG_LACING, 0);
         if let Some(title) = st.metadata.get_ci("title").filter(|t| !t.is_empty()) {
             ebml::put_string(b, id::NAME, title);
@@ -300,6 +322,9 @@ impl MatroskaMuxer {
                         ebml::put_uint(b, id::DISPLAY_HEIGHT, dar.den.max(1) as u64);
                         ebml::put_uint(b, id::DISPLAY_UNIT, 3);
                     }
+                } else if !self.webm && (sar.num <= 0 || sar.den <= 0) {
+                    // unknown, which is not the same as square
+                    ebml::put_uint(b, id::DISPLAY_UNIT, 4);
                 }
                 if let Some(f) = tr.desc.uncompressed_fourcc {
                     ebml::put_binary(b, id::UNCOMPRESSED_FOURCC, &f);
@@ -308,6 +333,7 @@ impl MatroskaMuxer {
                 let matrix = match c.matrix {
                     ColorMatrix::Bt709 => 1,
                     ColorMatrix::Bt601 => 5,
+                    ColorMatrix::Smpte170m => 6,
                     ColorMatrix::Bt2020 => 9,
                     ColorMatrix::Unspecified => 2,
                 };

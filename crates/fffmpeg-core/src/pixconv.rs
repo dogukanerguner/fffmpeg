@@ -65,7 +65,7 @@ fn resolve_dst_color(src: &VideoFrame, dst_fmt: PixelFormat, requested: ColorInf
     }
     if dst_fmt.is_yuv() {
         if c.range == ColorRange::Unspecified {
-            c.range = if src.format.is_yuv() { src.color.range } else { ColorRange::Limited };
+            c.range = if src.format.is_yuv() { src.color.range } else { ColorRange::Unspecified };
         }
         if c.matrix == ColorMatrix::Unspecified && src.format.is_yuv() {
             c.matrix = src.color.matrix;

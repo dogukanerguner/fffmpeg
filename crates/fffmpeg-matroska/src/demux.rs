@@ -619,6 +619,7 @@ impl MatroskaDemuxer {
         let mut language_bcp47 = String::new();
         let mut flag_default = true;
         let mut flag_forced = false;
+        let mut flags = fffmpeg_core::Disposition::default();
         let mut codec_delay = 0u64;
         let (mut pw, mut ph, mut dw, mut dh, mut dunit) = (0u64, 0u64, 0u64, 0u64, 0u64);
         let mut color = ColorInfo::UNSPECIFIED;
@@ -639,6 +640,11 @@ impl MatroskaDemuxer {
                 id::LANGUAGE_BCP47 => language_bcp47 = get_string(d),
                 id::FLAG_DEFAULT => flag_default = get_uint(d) != 0,
                 id::FLAG_FORCED => flag_forced = get_uint(d) != 0,
+                id::FLAG_HEARING_IMPAIRED => _ = flags.set("hearing_impaired", get_uint(d) != 0),
+                id::FLAG_VISUAL_IMPAIRED => _ = flags.set("visual_impaired", get_uint(d) != 0),
+                id::FLAG_TEXT_DESCRIPTIONS => _ = flags.set("descriptions", get_uint(d) != 0),
+                id::FLAG_COMMENTARY => _ = flags.set("comment", get_uint(d) != 0),
+                id::FLAG_ORIGINAL => _ = flags.set(if get_uint(d) != 0 { "original" } else { "dub" }, true),
                 id::CODEC_DELAY => codec_delay = get_uint(d),
                 id::VIDEO => {
                     for (vid, v) in Elements::new(d) {
@@ -656,7 +662,8 @@ impl MatroskaDemuxer {
                                         id::MATRIX_COEFFICIENTS => {
                                             color.matrix = match val {
                                                 1 => ColorMatrix::Bt709,
-                                                5 | 6 => ColorMatrix::Bt601,
+                                                5 => ColorMatrix::Bt601,
+                                                6 => ColorMatrix::Smpte170m,
                                                 9 | 10 => ColorMatrix::Bt2020,
                                                 _ => ColorMatrix::Unspecified,
                                             }
@@ -845,6 +852,7 @@ impl MatroskaDemuxer {
         if !name.is_empty() {
             st.metadata.set("title", name);
         }
+        st.disposition = flags;
         st.disposition.default = flag_default;
         st.disposition.forced = flag_forced;
 
@@ -984,6 +992,11 @@ impl MatroskaDemuxer {
             if name.is_empty() {
                 return;
             }
+            let name = match name.as_str() {
+                "LEAD_PERFORMER" => String::from("performer"),
+                "PART_NUMBER" => String::from("track"),
+                _ => name,
+            };
             let key = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             if let Some(v) = value {
                 if out.len() < 10_000 {

@@ -332,7 +332,10 @@ pub enum ColorRange {
 pub enum ColorMatrix {
     #[default]
     Unspecified,
+    /// BT.601 as code 5 (`bt470bg`), what ffmpeg calls it.
     Bt601,
+    /// The same matrix as code 6 (`smpte170m`).
+    Smpte170m,
     Bt709,
     Bt2020,
 }
@@ -360,13 +363,15 @@ impl ColorMatrix {
         match self {
             ColorMatrix::Unspecified => "unknown",
             ColorMatrix::Bt601 => "bt470bg",
+            ColorMatrix::Smpte170m => "smpte170m",
             ColorMatrix::Bt709 => "bt709",
             ColorMatrix::Bt2020 => "bt2020nc",
         }
     }
     pub fn parse(s: &str) -> Option<ColorMatrix> {
         Some(match s {
-            "bt601" | "bt470bg" | "smpte170m" | "601" => ColorMatrix::Bt601,
+            "bt601" | "bt470bg" | "bt470" | "601" => ColorMatrix::Bt601,
+            "smpte170m" => ColorMatrix::Smpte170m,
             "bt709" | "709" => ColorMatrix::Bt709,
             "bt2020" | "bt2020nc" | "bt2020ncl" | "2020" => ColorMatrix::Bt2020,
             "unknown" | "unspecified" => ColorMatrix::Unspecified,
@@ -376,7 +381,7 @@ impl ColorMatrix {
     /// (Kr, Kb) luma coefficients. Unspecified is treated as BT.601 (the swscale default).
     pub fn coefficients(self) -> (f64, f64) {
         match self {
-            ColorMatrix::Unspecified | ColorMatrix::Bt601 => (0.299, 0.114),
+            ColorMatrix::Unspecified | ColorMatrix::Bt601 | ColorMatrix::Smpte170m => (0.299, 0.114),
             ColorMatrix::Bt709 => (0.2126, 0.0722),
             ColorMatrix::Bt2020 => (0.2627, 0.0593),
         }

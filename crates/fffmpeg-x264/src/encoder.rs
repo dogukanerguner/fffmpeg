@@ -354,7 +354,8 @@ fn frame_rate_of(cfg: &EncoderConfig) -> Rational {
 fn matrix_code(m: ColorMatrix) -> Option<c_int> {
     match m {
         ColorMatrix::Bt709 => Some(1),
-        ColorMatrix::Bt601 => Some(6),
+        ColorMatrix::Bt601 => Some(5),
+        ColorMatrix::Smpte170m => Some(6),
         ColorMatrix::Bt2020 => Some(9),
         ColorMatrix::Unspecified => None,
     }

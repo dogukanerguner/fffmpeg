@@ -220,7 +220,9 @@ impl Rgb2Yuv {
             vb: f(-kb / (2.0 * (1.0 - kr)) * cs),
             simd: false,
         };
-        if !color.is_full() && matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601) {
+        if !color.is_full()
+            && matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601 | ColorMatrix::Smpte170m)
+        {
             (k.yr, k.yg, k.yb) = (8414, 16519, 3208);
             (k.ur, k.ug, k.ub) = (-4865, -9528, 14392);
             (k.vr, k.vg, k.vb) = (14392, -12061, -2332);
@@ -269,7 +271,9 @@ impl Rgb2Yuv {
     /// limited-range luma with 14 bits, then the expansion to full range.
     pub(super) fn luma_only(color: &ColorInfo) -> Rgb2Yuv {
         let mut k = Rgb2Yuv::new(color);
-        if color.is_full() && matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601) {
+        if color.is_full()
+            && matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601 | ColorMatrix::Smpte170m)
+        {
             (k.yr, k.yg, k.yb) = (8414, 16519, 3208);
             k.yshift = GRAY_SHIFT;
             k.yoff = 0;
