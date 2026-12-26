@@ -10,7 +10,7 @@
 //! This is the only module of the crate that contains `unsafe` code. Each vector
 //! kernel checks the slice lengths it is about to touch before its first load.
 use crate::cpu::Tier;
-use crate::pixfmt::ColorInfo;
+use crate::pixfmt::{ColorInfo, ColorMatrix};
 
 /// The x86-64 tier the kernels of this process run with; a constant elsewhere (the
 /// NEON kernels do not dispatch at run time).
@@ -61,7 +61,6 @@ pub(crate) enum YuvModel {
 
 /// swscale's 16.16 limited-range chroma coefficients (V→R, U→B, U→G, V→G).
 fn sws_coefficients(color: &ColorInfo) -> [i64; 4] {
-    use crate::pixfmt::ColorMatrix;
     match color.matrix {
         ColorMatrix::Unspecified | ColorMatrix::Bt601 => [104_597, 132_201, 25_675, 53_279],
         ColorMatrix::Bt709 => [117_489, 138_438, 13_975, 34_925],
@@ -171,7 +170,18 @@ impl Yuv2Rgb {
     }
 }
 
+/// What swscale adds to a 15-bit RGB → YUV dot product on top of half a unit: its
+/// input stage rounds to 14 bits with it before the output stage rounds to 8, which
+/// amounts to one rounding with `(1 << 14) + RGB_BIAS`.
+const RGB_BIAS: i32 = 256;
+
 /// Fixed point RGB → YUV coefficients: 15 bit, or 16-bit luma in [`Rgb2Yuv::luma_only`].
+///
+/// The 15-bit BT.601 limited-range conversion is swscale's bit for bit: its
+/// coefficients (from the rounded matrix 0.299 / 0.587 / 0.114, -0.169 / -0.331 / 0.5,
+/// 0.5 / -0.419 / -0.081) and its rounding. Luma and 4:4:4 chroma therefore match
+/// ffmpeg exactly; subsampled chroma is the mean of the block here, where swscale
+/// filters vertically.
 pub(super) struct Rgb2Yuv {
     yoff: i32,
     /// Fraction bits of the luma coefficients (15 or 16).
@@ -210,6 +220,11 @@ impl Rgb2Yuv {
             vb: f(-kb / (2.0 * (1.0 - kr)) * cs),
             simd: false,
         };
+        if !color.is_full() && matches!(color.matrix, ColorMatrix::Unspecified | ColorMatrix::Bt601) {
+            (k.yr, k.yg, k.yb) = (8414, 16519, 3208);
+            (k.ur, k.ug, k.ub) = (-4865, -9528, 14392);
+            (k.vr, k.vg, k.vb) = (14392, -12061, -2332);
+        }
         let luma_ok = |v: i32| (0..=i16::MAX as i32).contains(&v);
         let chroma_ok = |v: i32| (i16::MIN as i32..=i16::MAX as i32).contains(&v);
         k.simd = luma_ok(k.yr)
@@ -221,7 +236,7 @@ impl Rgb2Yuv {
 
     #[inline(always)]
     fn y(&self, r: i32, g: i32, b: i32) -> u8 {
-        let round = 1 << (self.yshift - 1);
+        let round = (1 << (self.yshift - 1)) + if self.yshift == 15 { RGB_BIAS } else { 0 };
         clip8(((self.yr * r + self.yg * g + self.yb * b + round) >> self.yshift) + self.yoff)
     }
 
@@ -232,9 +247,9 @@ impl Rgb2Yuv {
     fn uv(&self, sr: i32, sg: i32, sb: i32, n: i32) -> (u8, u8) {
         let scale = |dot: i32| {
             let c = if n & (n - 1) == 0 {
-                (dot + (n << 14)) >> (15 + n.trailing_zeros())
+                (dot + n * ((1 << 14) + RGB_BIAS)) >> (15 + n.trailing_zeros())
             } else {
-                (dot + (n << 14)).div_euclid(n << 15)
+                (dot + n * ((1 << 14) + RGB_BIAS)).div_euclid(n << 15)
             };
             clip8(c + 128)
         };
@@ -1092,12 +1107,13 @@ mod neon {
         unsafe {
             let (cr, cg, cb) = (vdupq_n_u16(k.yr as u16), vdupq_n_u16(k.yg as u16), vdupq_n_u16(k.yb as u16));
             let off = vdupq_n_u16(k.yoff as u16);
+            let bias = vdupq_n_u32(if SHIFT == 15 { super::RGB_BIAS as u32 } else { 0 });
             let half = |r: uint8x8_t, g: uint8x8_t, b: uint8x8_t| -> uint8x8_t {
                 let (r, g, b) = (vmovl_u8(r), vmovl_u8(g), vmovl_u8(b));
-                let lo = vmull_u16(vget_low_u16(r), vget_low_u16(cr));
+                let lo = vmlal_u16(bias, vget_low_u16(r), vget_low_u16(cr));
                 let lo = vmlal_u16(lo, vget_low_u16(g), vget_low_u16(cg));
                 let lo = vmlal_u16(lo, vget_low_u16(b), vget_low_u16(cb));
-                let hi = vmlal_high_u16(vmlal_high_u16(vmull_high_u16(r, cr), g, cg), b, cb);
+                let hi = vmlal_high_u16(vmlal_high_u16(vmlal_high_u16(bias, r, cr), g, cg), b, cb);
                 let y = vrshrn_high_n_u32::<SHIFT>(vrshrn_n_u32::<SHIFT>(lo), hi);
                 vqmovn_u16(vaddq_u16(y, off))
             };
@@ -1147,6 +1163,7 @@ mod neon {
     #[inline(always)]
     unsafe fn uv8(
         c: &UvConsts,
+        bias: int32x4_t,
         shift: int32x4_t,
         r: uint16x8_t,
         g: uint16x8_t,
@@ -1156,8 +1173,8 @@ mod neon {
         let (rl, gl, bl) = (vget_low_s16(r), vget_low_s16(g), vget_low_s16(b));
         let mid = vdupq_n_s16(128);
         let one = |kr: int16x8_t, kg: int16x8_t, kb: int16x8_t| -> uint8x8_t {
-            let lo = vmlal_s16(vmlal_s16(vmull_s16(rl, vget_low_s16(kr)), gl, vget_low_s16(kg)), bl, vget_low_s16(kb));
-            let hi = vmlal_high_s16(vmlal_high_s16(vmull_high_s16(r, kr), g, kg), b, kb);
+            let lo = vmlal_s16(vmlal_s16(vmlal_s16(bias, rl, vget_low_s16(kr)), gl, vget_low_s16(kg)), bl, vget_low_s16(kb));
+            let hi = vmlal_high_s16(vmlal_high_s16(vmlal_high_s16(bias, r, kr), g, kg), b, kb);
             let s = vmovn_high_s32(vmovn_s32(vrshlq_s32(lo, shift)), vrshlq_s32(hi, shift));
             vqmovun_s16(vaddq_s16(s, mid))
         };
@@ -1189,7 +1206,9 @@ mod neon {
                 vg: vdupq_n_s16(k.vg as i16),
                 vb: vdupq_n_s16(k.vb as i16),
             };
-            let shift = vdupq_n_s32(-(15 + HSUB as i32 + row1.is_some() as i32));
+            let log = HSUB as i32 + row1.is_some() as i32;
+            let shift = vdupq_n_s32(-(15 + log));
+            let bias = vdupq_n_s32(super::RGB_BIAS << log);
             while x + 16 <= w {
                 let (r0, g0, b0) = load_rgb::<BPP, R, G, B>(row0.as_ptr().add(x * BPP));
                 if HSUB {
@@ -1200,7 +1219,7 @@ mod neon {
                         g = vpadalq_u8(g, g1);
                         b = vpadalq_u8(b, b1);
                     }
-                    let (uu, vv) = uv8(&c, shift, r, g, b);
+                    let (uu, vv) = uv8(&c, bias, shift, r, g, b);
                     vst1_u8(u.as_mut_ptr().add(x / 2), uu);
                     vst1_u8(v.as_mut_ptr().add(x / 2), vv);
                 } else {
@@ -1216,8 +1235,8 @@ mod neon {
                         gh = vaddw_high_u8(gh, g1);
                         bh = vaddw_high_u8(bh, b1);
                     }
-                    let (ul, vl) = uv8(&c, shift, rl, gl, bl);
-                    let (uh, vh) = uv8(&c, shift, rh, gh, bh);
+                    let (ul, vl) = uv8(&c, bias, shift, rl, gl, bl);
+                    let (uh, vh) = uv8(&c, bias, shift, rh, gh, bh);
                     vst1q_u8(u.as_mut_ptr().add(x), vcombine_u8(ul, uh));
                     vst1q_u8(v.as_mut_ptr().add(x), vcombine_u8(vl, vh));
                 }
@@ -2181,7 +2200,8 @@ mod x86 {
             ml = ml.add32(lo.madd(fix).sll32(16));
             mh = mh.add32(hi.madd(fix).sll32(16));
         }
-        pair_sums(ml, mh).add32(V::splat32(1 << (SHIFT - 1))).srl32(SHIFT)
+        let bias = if SHIFT == 15 { super::RGB_BIAS } else { 0 };
+        pair_sums(ml, mh).add32(V::splat32((1 << (SHIFT - 1)) + bias)).srl32(SHIFT)
     }
 
     /// # Safety
@@ -2254,7 +2274,7 @@ mod x86 {
     /// Round the dot products of blocks of `2^log` pixels and divide by the block size.
     #[inline(always)]
     unsafe fn uv_scale<V: Simd>(d: V, log: i32) -> V {
-        d.add32(V::splat32(1 << (14 + log))).sra32(15 + log)
+        d.add32(V::splat32(((1 << 14) + super::RGB_BIAS) << log)).sra32(15 + log)
     }
 
     /// One chroma plane of horizontally halved blocks: `V::N / 2` samples in the low
