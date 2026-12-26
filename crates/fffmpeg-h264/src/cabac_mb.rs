@@ -445,6 +445,13 @@ impl Ctx {
                 // 1 while the bin being decoded is a last flag.
                 let mut is_last = 0u32;
                 loop {
+                    #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
+                    if BMI {
+                        // The same loop, written out for the registers of x86-64.
+                        n = cabac.sig_map_bmi(sig_st, last_st, last_pos, index);
+                        ended = true;
+                        break;
+                    }
                     // Volatile only so that the two loads are not merged into one load
                     // from the selected address. `p + 1 <= last_pos`, and one entry past
                     // the significance contexts of a category is still inside the array.
