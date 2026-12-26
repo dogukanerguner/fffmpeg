@@ -843,3 +843,45 @@ ffmpeg -y -i $IN/src.mp4 -vf colorkey=0x70de77:0.2:0.1,format=rgba -frames:v 30 
 
 @vf-colorkey-overlay [vfilter] near:out.mkv:50
 ffmpeg -y -i $IN/src.mp4 -i $IN/img.png -filter_complex "[1:v]format=rgba,colorkey=white:0.3:0.2[k];[0:v][k]overlay" -frames:v 30 -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-main-short [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-main-short-25 [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=25 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-shortest [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20:shortest=1" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-endall [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20:eof_action=endall" -an -c:v rawvideo out.mkv
+
+@vf-sync-blend-main-short [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]blend=all_mode=average" -an -c:v rawvideo out.mkv
+
+@vf-sync-psnr-main-short [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[0:v][1:v]psnr" -an -c:v rawvideo out.mkv
+
+@vf-sync-ssim-main-short [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=25 -i $IN/raw.y4m -filter_complex "[0:v][1:v]ssim" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-main-long [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/raw.y4m -f lavfi -i testsrc2=d=0.4:r=10:s=100x100 -filter_complex "[0:v][1:v]overlay=20:20" -an -c:v rawvideo out.mkv
+
+@vf-sync-overlay-vfr [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.5:r=30 -i $IN/raw.y4m -filter_complex "[0:v][1:v]overlay=20:20" -an -c:v rawvideo out.mkv
+
+@vf-sync-alphamerge-main-short [vfilter] bytes:out.raw
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=10 -i $IN/raw.y4m -filter_complex "[1:v]format=gray[a];[0:v][a]alphamerge,format=yuva420p" -frames:v 12 -an -c:v rawvideo -f rawvideo out.raw
+
+@vf-sync-alphamerge-same [vfilter] bytes:out.raw
+ffmpeg -y -f lavfi -i testsrc2=d=0.4:r=25 -i $IN/raw.y4m -filter_complex "[1:v]format=gray[a];[0:v][a]alphamerge,format=yuva420p" -frames:v 12 -an -c:v rawvideo -f rawvideo out.raw
+
+@vf-sync-blend-25-30 [vfilter] exact:out.mkv
+ffmpeg -y -f lavfi -i testsrc2=d=0.5:r=30 -i $IN/raw.y4m -filter_complex "[0:v][1:v]blend=all_mode=difference" -an -c:v rawvideo out.mkv
+
+@vf-sync-blend-ref-short [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/raw.y4m -f lavfi -i testsrc2=d=0.4:r=10 -filter_complex "[0:v][1:v]blend=all_mode=difference" -an -c:v rawvideo out.mkv
+
+@vf-sync-psnr-ref-short [vfilter] exact:out.mkv
+ffmpeg -y -i $IN/raw.y4m -f lavfi -i testsrc2=d=0.4:r=10 -filter_complex "[0:v][1:v]psnr" -an -c:v rawvideo out.mkv
