@@ -631,11 +631,82 @@ pub(crate) fn guess_codec(filename: &str, media: MediaType) -> Option<CodecId> {
 // Muxer
 // ---------------------------------------------------------------------------------
 
+/// Seconds east of UTC of the local time zone (asked from `date`, once; 0 when that fails).
+fn local_utc_offset() -> i64 {
+    static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        let out = std::process::Command::new("date").arg("+%z").stdin(std::process::Stdio::null()).output();
+        let Ok(out) = out else { return 0 };
+        let s = String::from_utf8_lossy(&out.stdout);
+        let s = s.trim();
+        let digits = s.get(1..).filter(|d| d.len() == 4 && d.bytes().all(|c| c.is_ascii_digit()));
+        let Some(d) = digits else { return 0 };
+        let v = d[..2].parse::<i64>().unwrap_or(0) * 3600 + d[2..].parse::<i64>().unwrap_or(0) * 60;
+        if s.starts_with('-') {
+            -v
+        } else {
+            v
+        }
+    })
+}
+
+/// Expand the date and time conversions of `strftime` that file names use (`%Y %y %m %d
+/// %H %M %S %j %F %T %s %%`) for the Unix time `t` at `offset` seconds east of UTC;
+/// anything else is kept as written.
+pub(crate) fn strftime_name(template: &str, t: i64, offset: i64) -> String {
+    let local = t + offset;
+    let (days, secs) = (local.div_euclid(86400), local.rem_euclid(86400));
+    // civil date from the day count (proleptic Gregorian calendar)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let before = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334][(month - 1) as usize];
+    let yday = before + day + i64::from(leap && month > 2);
+    let (h, m, sec) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let mut out = String::with_capacity(template.len() + 8);
+    let mut chars = template.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&year.to_string()),
+            Some('y') => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            Some('m') => out.push_str(&format!("{month:02}")),
+            Some('d') => out.push_str(&format!("{day:02}")),
+            Some('H') => out.push_str(&format!("{h:02}")),
+            Some('M') => out.push_str(&format!("{m:02}")),
+            Some('S') => out.push_str(&format!("{sec:02}")),
+            Some('j') => out.push_str(&format!("{yday:03}")),
+            Some('F') => out.push_str(&format!("{year}-{month:02}-{day:02}")),
+            Some('T') => out.push_str(&format!("{h:02}:{m:02}:{sec:02}")),
+            Some('s') => out.push_str(&t.to_string()),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
 struct Image2Muxer {
     pattern: String,
     patterned: bool,
     number: i64,
     update: bool,
+    /// `-strftime 1`: the name is a `strftime` template of the local time of writing.
+    strftime: bool,
     frame_pts: bool,
     /// The name is a `strftime` template, expanded with the local time of every write.
     strftime: bool,
@@ -660,6 +731,7 @@ pub(crate) fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         pattern,
         number: opts.get_parsed::<i64>("start_number")?.unwrap_or(1),
         update: opts.get_bool("update", false),
+        strftime: opts.get_bool("strftime", false),
         frame_pts: opts.get_bool("frame_pts", false),
         strftime: opts.get_bool("strftime", false),
         atomic: opts.get_bool("atomic_writing", false),
@@ -698,7 +770,10 @@ impl Muxer for Image2Muxer {
         if packet.stream_index != self.video_stream || packet.data.is_empty() {
             return Ok(());
         }
-        let path = if self.update {
+        let path = if self.strftime {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            strftime_name(&self.pattern, now as i64, local_utc_offset())
+        } else if self.update {
             self.pattern.clone()
         } else if self.strftime {
             crate::timefmt::strftime_now(&self.pattern)
@@ -751,6 +826,11 @@ mod tests {
     #[test]
     fn patterns() {
         assert_eq!(expand_pattern("f_%04d.png", 7).as_deref(), Some("f_0007.png"));
+        // 2026-12-26 10:20:30 UTC, written two hours east of it
+        let t = 1_798_280_430;
+        assert_eq!(strftime_name("shot_%Y%m%d-%H%M%S_%j_%%.png", t, 7200), "shot_20261226-122030_360_%.png");
+        assert_eq!(strftime_name("%F_%T_%s_%q.png", 86399, 0), "1970-01-01_23:59:59_86399_%q.png");
+        assert_eq!(strftime_name("%y-%m-%d", 951_782_400, 0), "00-02-29");
         assert_eq!(expand_pattern("f_%d.png", 123).as_deref(), Some("f_123.png"));
         assert_eq!(expand_pattern("f_%3d.png", 5).as_deref(), Some("f_005.png"));
         assert_eq!(expand_pattern("a%d_b%02d.png", 4).as_deref(), Some("a4_b04.png"));

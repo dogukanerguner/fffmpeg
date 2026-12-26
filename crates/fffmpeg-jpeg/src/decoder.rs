@@ -115,7 +115,7 @@ impl Tables {
     }
 
     /// Dequantisation multipliers of slot `tq` for [`idct_block`].
-    fn idct_quant(&self, tq: usize) -> Result<[f32; 64]> {
+    fn idct_quant(&self, tq: usize) -> Result<[i32; 64]> {
         if !self.quant_set[tq] {
             return Err(Error::invalid("jpeg: missing quantisation table"));
         }
@@ -223,7 +223,7 @@ struct Dec<'a> {
     planes: Vec<Vec<u8>>,
     /// Whole picture coefficient storage (progressive / multi-scan pictures).
     coefs: Vec<Vec<i16>>,
-    quants: [Option<[f32; 64]>; 4],
+    quants: [Option<[i32; 64]>; 4],
     scans: usize,
     /// The single interleaved baseline scan was decoded straight into `planes`.
     streamed: bool,
@@ -961,7 +961,7 @@ fn split_rows<'p>(planes: &'p mut [Vec<u8>], frame: &FrameInfo) -> Vec<Vec<&'p m
 struct SComp<'t> {
     dc: &'t HuffTable,
     ac: &'t HuffTable,
-    q: &'t [f32; 64],
+    q: &'t [i32; 64],
     ci: usize,
     h: usize,
     v: usize,
@@ -980,7 +980,7 @@ struct EntropyState {
 }
 
 /// Inverse transform a band of blocks (`bw` blocks per row) into `out`.
-fn idct_band(coefs: &[i16], bw: usize, q: &[f32; 64], out: &mut [u8], stride: usize) {
+fn idct_band(coefs: &[i16], bw: usize, q: &[i32; 64], out: &mut [u8], stride: usize) {
     if bw == 0 {
         return;
     }

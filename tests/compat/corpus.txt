@@ -610,7 +610,8 @@ ffmpeg -y -i $IN/src.mp4 -vf "select='eq(pict_type,I)'" -vsync vfr i_%02d.png
 @thumb-select-iframes-fpsmode [thumb] files exact:i_02.png
 ffmpeg -y -i $IN/src.mp4 -vf "select=eq(pict_type\,I)" -fps_mode vfr i_%02d.png
 
-@thumb-skip-frame-nokey [thumb] files near:k_25.png
+# -frame_pts names the files by timestamp (0, 25, 50, 75 for the four key frames)
+@thumb-skip-frame-nokey [thumb] files exact:k_25.png
 ffmpeg -y -skip_frame nokey -i $IN/src.mp4 -vsync vfr -frame_pts true k_%d.png
 
 @thumb-select-nth [thumb] files exact:n_002.png
@@ -691,7 +692,8 @@ ffmpeg -y -i $IN/src.mp4 -t 1 -vf "fps=5,scale=160:-1" -loop 0 out.gif
 ffmpeg -y -i $IN/src.mp4 -vf "fps=10,scale=320:-1:flags=lanczos,palettegen" pal.png
 ffmpeg -y -i $IN/src.mp4 -i pal.png -filter_complex "fps=10,scale=320:-1:flags=lanczos[x];[x][1:v]paletteuse" out.gif
 
-@gif-palette-lavfi [gif] probe:out.gif
+# ffmpeg refuses this (the second input of paletteuse is not a palette); both must fail
+@gif-palette-lavfi [gif] +anyrc
 ffmpeg -y -i $IN/src.mp4 -i $IN/img.png -lavfi "fps=10,scale=200:-1[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5" out.gif
 
 @gif-palette-split [gif] probe:out.gif
