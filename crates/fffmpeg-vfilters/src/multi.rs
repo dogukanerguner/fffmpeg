@@ -1346,6 +1346,9 @@ impl Filter for Concat {
         let per = self.per_seg().max(1);
         (pad >= per).then_some((pad % per, true))
     }
+    fn audio_format_pref(&self) -> fffmpeg_core::AudioFormatPref {
+        fffmpeg_core::AudioFormatPref::Input
+    }
     fn inputs(&self) -> Vec<MediaType> {
         let mut v = Vec::with_capacity(self.n * self.per_seg());
         for _ in 0..self.n {

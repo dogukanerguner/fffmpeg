@@ -1967,10 +1967,8 @@ impl MuxState {
             let mut p = self.queues[i].pop_front().unwrap();
             let Some(fi) = self.final_idx[i] else { continue };
             // -shortest: nothing that ends after the shortest stream does
-            let p_end = p
-                .pts_or_dts()
-                .map(|v| rescale(v + p.duration.max(0), p.time_base, Rational::MICROS))
-                .unwrap_or(t);
+            let p_end =
+                p.pts_or_dts().map(|v| rescale(v + p.duration.max(0), p.time_base, Rational::MICROS)).unwrap_or(t);
             if self.shortest_end.map_or(false, |e| p_end > e) || self.size_hit {
                 continue;
             }

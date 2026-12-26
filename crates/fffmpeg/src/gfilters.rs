@@ -73,14 +73,20 @@ pub fn fmt_g6(v: f64) -> String {
         return "0".to_string();
     }
     if !v.is_finite() {
-        return if v.is_nan() { "nan".into() } else if v > 0.0 { "inf".into() } else { "-inf".into() };
+        return if v.is_nan() {
+            "nan".into()
+        } else if v > 0.0 {
+            "inf".into()
+        } else {
+            "-inf".into()
+        };
     }
     let exp = v.abs().log10().floor() as i32;
     // the rounding may carry into the next decade
     let sci = format!("{:.5e}", v);
     let (mant, e) = sci.split_once('e').unwrap_or((&sci, "0"));
     let e: i32 = e.parse().unwrap_or(exp);
-    if !(-5..6).contains(&e) {
+    if !(-4..6).contains(&e) {
         let mant = mant.trim_end_matches('0').trim_end_matches('.');
         return format!("{mant}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs());
     }
@@ -373,7 +379,9 @@ fn make_movie(o: &Options, default_media: MediaType) -> Result<Box<dyn Filter>> 
                     }
                 }
             };
-            chosen.push(idx.ok_or_else(|| Error::arg(format!("No matching stream for specifier '{part}' in '{filename}'")))?);
+            chosen.push(
+                idx.ok_or_else(|| Error::arg(format!("No matching stream for specifier '{part}' in '{filename}'")))?,
+            );
         }
     } else if si >= 0 {
         let s = all.get(si as usize).ok_or_else(|| Error::arg(format!("{name}: no stream {si} in '{filename}'")))?;
@@ -382,9 +390,10 @@ fn make_movie(o: &Options, default_media: MediaType) -> Result<Box<dyn Filter>> 
         }
         chosen.push(s.index);
     } else {
-        chosen.push(nth(default_media, 0).ok_or_else(|| {
-            Error::arg(format!("No {} stream found in '{filename}'", default_media.name()))
-        })?);
+        chosen.push(
+            nth(default_media, 0)
+                .ok_or_else(|| Error::arg(format!("No {} stream found in '{filename}'", default_media.name())))?,
+        );
     }
     if chosen.is_empty() {
         return Err(Error::arg(format!("{name}: no streams selected")));
@@ -555,7 +564,12 @@ impl Filter for Movie {
                         (MediaType::Audio, Some(p)) if p.sample_rate > 0 && p.channels > 0 => {
                             LinkInfo::audio(p.sample_rate, p.channels)
                         }
-                        _ => return Err(Error::invalid(format!("{}: stream {} has no decodable frames", self.name, s.index))),
+                        _ => {
+                            return Err(Error::invalid(format!(
+                                "{}: stream {} has no decodable frames",
+                                self.name, s.index
+                            )))
+                        }
                     }
                 }
             };
@@ -565,6 +579,9 @@ impl Filter for Movie {
     }
     fn push(&mut self, _pad: usize, _frame: Frame, _out: &mut FilterOutput) -> Result<()> {
         Err(Error::invalid("movie: a source has no inputs"))
+    }
+    fn is_finite_source(&self) -> bool {
+        self.loops_left != i64::MAX
     }
     fn pull(&mut self, out: &mut FilterOutput) -> Result<()> {
         if !self.pending.is_empty() {

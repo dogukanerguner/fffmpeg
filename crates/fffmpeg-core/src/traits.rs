@@ -183,6 +183,17 @@ impl LinkInfo {
 /// Frames emitted by a filter: `(output pad, frame)`.
 pub type FilterOutput = Vec<(usize, Frame)>;
 
+/// See [`Filter::audio_format_pref`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioFormatPref {
+    /// Packed floating point (`amix`).
+    Float,
+    /// The (packed) format of the input (`amerge`, `concat`, `acrossfade`).
+    Input,
+    /// The planar variant of the input's format (`join`).
+    InputPlanar,
+}
+
 /// A node of a filter graph.
 ///
 /// Life cycle: construct (from options) → [`Filter::configure`] once → `push` / `pull`
@@ -251,10 +262,26 @@ pub trait Filter: Send {
         let first = self.inputs().iter().position(|m| *m == MediaType::Audio)?;
         (pad != first).then_some((first, true))
     }
+    /// The sample format ffmpeg negotiates on this filter's audio inputs; decides
+    /// what an inserted `aresample` converts to. Filters that take the frames as they
+    /// are keep the input's format by default, the others want floating point.
+    fn audio_format_pref(&self) -> AudioFormatPref {
+        if self.takes_any_sample_format() {
+            AudioFormatPref::Input
+        } else {
+            AudioFormatPref::Float
+        }
+    }
     /// True when the filter keeps producing frames after its inputs have ended and
     /// must then be drained with [`Filter::pull`] until that returns `Eof` (an
     /// endless `apad`, `loop=-1` ...), instead of a single `flush`.
     fn has_tail(&self) -> bool {
+        false
+    }
+    /// For a source: true when it ends by itself (a `movie`, a generator with a
+    /// duration). Such a source is played to its end even after the inputs of the
+    /// graph are over; an endless one is stopped there.
+    fn is_finite_source(&self) -> bool {
         false
     }
     fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
