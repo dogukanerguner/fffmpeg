@@ -181,21 +181,9 @@ impl Cabac {
         }
     }
 
-    /// Decode one context coded bin.
-    #[inline(always)]
-    pub fn decode(&mut self, state: &mut State) -> u32 {
-        self.decode_x::<false>(state)
-    }
-
-    /// [`Cabac::decode`] on a state held in a local: for runs of bins with the same
-    /// context, where a state in memory would be stored and loaded again for every bin.
-    #[inline(always)]
-    pub fn decode_reg(&mut self, state: &mut State) -> u32 {
-        self.decode_reg_x::<false>(state)
-    }
-
-    /// [`Cabac::decode`]; with `BMI` the code may use BMI2 instructions (x86-64: the
-    /// caller must have checked that the CPU has them; ignored elsewhere).
+    /// Decode one context coded bin. With `BMI` the code uses BMI2 and LZCNT
+    /// instructions (x86-64: the caller must have checked that the CPU has them;
+    /// ignored elsewhere).
     #[inline(always)]
     pub fn decode_x<const BMI: bool>(&mut self, state: &mut State) -> u32 {
         let mut s = *state;
@@ -204,7 +192,8 @@ impl Cabac {
         bin
     }
 
-    /// [`Cabac::decode_reg`]; `BMI` as for [`Cabac::decode_x`].
+    /// [`Cabac::decode_x`] on a state held in a local: for runs of bins with the same
+    /// context, where a state in memory would be stored and loaded again for every bin.
     #[inline(always)]
     pub fn decode_reg_x<const BMI: bool>(&mut self, state: &mut State) -> u32 {
         let e = *state;
