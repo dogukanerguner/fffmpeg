@@ -247,9 +247,6 @@ pub struct Mp3Demuxer {
     index: Vec<(u64, i64)>,
     /// Timestamps are exact (false after a TOC based seek).
     exact: bool,
-    /// Sample position where the padding at the end begins (LAME tag): what a
-    /// decoder makes of the packets from there on is not part of the stream.
-    valid_end: Option<i64>,
 }
 
 /// Find the next frame start at or after the current position: a valid header that is
@@ -355,13 +352,12 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         // Constant bit rate assumption.
         stream.duration = Some((b as u128 * 8 * first.sample_rate as u128 / first.bit_rate.max(1) as u128) as i64);
     }
-    let mut valid_end = None;
     if let Some((delay, padding)) = vbr.as_ref().and_then(|v| v.delay) {
-        // The padding at the end, less the delay of a decoder, is cut off as well
-        // (ffmpeg discards the same samples); the duration is then the encoded sound.
+        // The duration is that of the encoded sound: without the delay at the start
+        // and without the padding at the end, of which a decoder has put out all but
+        // its own delay when the packets end (ffmpeg discards the same samples).
         if let (Some(f), true) = (frames, padding >= DECODER_DELAY) {
             let total = f as i64 * first.samples as i64;
-            valid_end = Some(total - (padding - DECODER_DELAY) as i64);
             stream.duration = Some((total - delay as i64 - padding as i64).max(0));
         }
         stream.params.initial_padding = delay + DECODER_DELAY;
@@ -382,7 +378,6 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         frame_pos: 0,
         index: Vec::new(),
         exact: true,
-        valid_end,
     }))
 }
 
@@ -451,19 +446,12 @@ impl Demuxer for Mp3Demuxer {
         let pts = self.sample_pos;
         self.sample_pos += h.samples as i64;
         self.frame_pos += 1;
-        // a packet that reaches into the padding at the end is that much shorter
-        // (one wholly inside it carries nothing and ends the stream)
-        let duration = match self.valid_end {
-            Some(end) if self.exact && end <= pts => return Err(Error::Eof),
-            Some(end) if self.exact => (end - pts).min(h.samples as i64),
-            _ => h.samples as i64,
-        };
         Ok(Packet {
             stream_index: 0,
             data,
             pts: Some(pts),
             dts: Some(pts),
-            duration,
+            duration: h.samples as i64,
             time_base: self.streams[0].time_base,
             key: true,
             pos: Some(pos),

@@ -1015,6 +1015,22 @@ struct DecJob {
     stream: Stream,
     end_us: Option<i64>,
     trim_start: bool,
+    /// Where the audio of the stream ends, in samples on the shifted timeline, when
+    /// the container knows it better than the packets (see [`mp3_end`]).
+    audio_end: Option<i64>,
+}
+
+/// The sample behind the last one of an MP3 stream whose header says how much of
+/// its last frames is padding (the LAME tag; the demuxer then reports the length of
+/// the encoded sound and where it starts). A decoder puts out whole frames, and
+/// ffmpeg discards what lies behind that end.
+fn mp3_end(st: &Stream, ts_offset_us: i64) -> Option<i64> {
+    let p = &st.params;
+    let in_samples = st.time_base.num == 1 && st.time_base.den == p.sample_rate as i64;
+    if p.codec_id != CodecId::Mp3 || p.initial_padding == 0 || st.nb_frames.is_none() || !in_samples {
+        return None;
+    }
+    Some(st.start_time.unwrap_or(0) + st.duration? + rescale(ts_offset_us, Rational::MICROS, st.time_base))
 }
 
 fn run_decoder(
@@ -1095,6 +1111,12 @@ fn run_decoder(
                     if skip >= n {
                         return true;
                     }
+                }
+                if let Some(end) = job.audio_end {
+                    if end - at <= skip {
+                        return true;
+                    }
+                    keep = keep.min(end - at);
                 }
                 let first = *audio_first.get_or_insert(at + skip);
                 if let Some(e) = job.end_us {
@@ -2567,6 +2589,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 continue;
             }
             let mut stream = inp.streams[s].clone();
+            let audio_end = if inp.loops == 0 { mp3_end(&stream, inp.ts_offset_us) } else { None };
             // A decoder drops the priming samples of the encoder at the start of its
             // stream, which behind a seek is somewhere else: the samples it would drop
             // are wanted, and those of a stream that is read from its start after all
@@ -2689,6 +2712,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 stream,
                 end_us: inp.end_us,
                 trim_start: inp.seeking,
+                audio_end,
             };
             let sinks = std::mem::take(sinks);
             let name = format!("dec:{}", job.label);

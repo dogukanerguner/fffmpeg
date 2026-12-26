@@ -112,19 +112,8 @@ struct MpaStage {
 impl Stage for MpaStage {
     fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>) {
         self.out.begin_packet(packet);
-        // A packet shorter than its frame (a duration in samples below the decoded
-        // length) ends the stream inside it: the demuxer found padding there.
-        let decoded: usize = blocks.iter().map(|(a, _)| a.samples()).sum();
-        let in_samples =
-            blocks.first().is_some_and(|(_, rate)| packet.time_base.num == 1 && packet.time_base.den == *rate as i64);
-        let mut left = match (in_samples, packet.duration) {
-            (true, d) if d > 0 && (d as usize) < decoded => Some(d as usize),
-            _ => None,
-        };
         for (audio, rate) in blocks {
-            let n = audio.samples();
-            self.out.push(audio, rate, left);
-            left = left.map(|l| l.saturating_sub(n));
+            self.out.push(audio, rate, None);
         }
         while let Ok(f) = self.out.pop() {
             out.push_back(f);
