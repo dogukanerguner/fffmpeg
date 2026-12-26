@@ -388,9 +388,11 @@ fn containers_carry_timing_and_signalling() {
                     "stream=width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries";
                 // (MPEG-TS lists the stream a second time under its program.)
                 let sig = probe(&out, sig);
-                // (Matroska has fields of its own, which say "unspecified" here, as ffmpeg's files do.)
-                let colour = if ext == "mkv" { "tv,bt709,unknown,unknown" } else { "tv,bt709,bt709,bt709" };
-                assert_eq!(sig.lines().next(), Some(format!("322,242,4:3,{colour}").as_str()), "{what}");
+                let line = sig.lines().next().unwrap_or_default();
+                // (Matroska has fields of its own, which say "unspecified" here, as ffmpeg's files
+                // do; which of the two an ffprobe shows depends on its version.)
+                let mkv = ext == "mkv" && line == "322,242,4:3,tv,bt709,unknown,unknown";
+                assert!(mkv || line == "322,242,4:3,tv,bt709,bt709,bt709", "{what}: {line}");
                 if ext == "h264" {
                     continue; // no timestamps
                 }

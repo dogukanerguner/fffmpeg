@@ -650,7 +650,7 @@ mod tests {
     fn run(threads: usize, packets: &[Packet]) -> (Vec<(i64, f32)>, usize) {
         let mut d = ChunkedDecoder::new(|| Ok(Toy { prev: 0.0 }), ToyStage, cfg(), threads).unwrap();
         let mut got = Vec::new();
-        let mut errors = 0;
+        let (mut errors, mut refused) = (0, 0);
         let mut drain = |d: &mut ChunkedDecoder<Toy, ToyStage>, eof: bool| loop {
             match d.receive_frame() {
                 Ok(Frame::Audio(f)) => {
@@ -663,18 +663,18 @@ mod tests {
                 Ok(_) => unreachable!(),
                 Err(Error::Again) if !eof => break,
                 Err(Error::Eof) => break,
+                // (a failure of the last batches, told behind the last frame)
+                Err(Error::InvalidData(_)) if eof => errors += 1,
                 Err(e) => panic!("{e}"),
             }
         };
         for p in packets {
-            if d.send_packet(p).is_err() {
-                errors += 1;
-            }
+            refused += d.send_packet(p).is_err() as usize;
             drain(&mut d, false);
         }
         d.flush().unwrap();
         drain(&mut d, true);
-        (got, errors + d.errors.len())
+        (got, refused + errors)
     }
 
     fn stream(n: usize) -> Vec<Packet> {

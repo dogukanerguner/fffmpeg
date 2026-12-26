@@ -492,11 +492,14 @@ impl Demuxer for Mp3Demuxer {
         let mut pos = self.input.tell();
         // Junk in the middle (the tags of the next file in `concat:a.mp3|b.mp3`) goes out
         // in front of the frame behind it, as from ffmpeg's parser: a decoder drops both.
-        let junk = if self.contiguous { (pos - before).min(1024) } else { 0 };
+        let mut junk = if self.contiguous { (pos - before).min(1024) } else { 0 };
         self.contiguous = true;
-        if junk > 0 && self.input.is_seekable() {
-            pos -= junk;
-            self.input.seek(pos)?;
+        if junk > 0 {
+            // (a pipe can only go back within what is still buffered)
+            match self.input.seek(pos - junk) {
+                Ok(()) => pos -= junk,
+                Err(_) => junk = 0,
+            }
         }
         // (what there is of a truncated last frame is handed out, as ffmpeg does)
         let left = self.data_end.map_or(u64::MAX, |e| e.saturating_sub(pos));
@@ -1104,14 +1107,18 @@ mod tests {
         let packets = read_all(d.as_mut());
         assert_eq!(packets.len(), 60);
         assert_eq!(packets[59].data, frames[59][..frames[59].len() - 100]);
-        for (p, f) in packets[..59].iter().zip(&frames) {
-            assert_eq!(&p.data, f);
+        for (i, (p, f)) in packets[..59].iter().zip(&frames).enumerate() {
+            // (what lies between two frames comes in front of the second one, as from ffmpeg)
+            let junk = if i == 21 { 7 } else { 0 };
+            assert_eq!(&p.data[junk..], &f[..], "frame {i}");
         }
         assert!(open(Input::from_memory(vec![0u8; 5000], "zero.mp3"), &Options::new()).is_err());
         assert!(open(Input::from_memory(vec![0xffu8; 5000], "ff.mp3"), &Options::new()).is_err());
         // Non-seekable input works too.
         let mut d = open(Input::from_reader(Box::new(std::io::Cursor::new(raw)), "pipe"), &Options::new()).unwrap();
-        assert_eq!(read_all(d.as_mut()).len(), 60);
+        let piped = read_all(d.as_mut());
+        assert_eq!(piped.len(), 60);
+        assert!(piped[..59].iter().zip(&frames).all(|(p, f)| p.data.ends_with(f)));
         assert!(d.seek(0).is_err());
     }
 

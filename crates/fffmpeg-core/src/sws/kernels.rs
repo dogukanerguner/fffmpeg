@@ -379,9 +379,8 @@ pub fn v16(tier: Tier, taps: &[VTap<'_>], round: i32, out: &mut [i16]) {
     let done = unsafe { neon::v16(taps, round, out) };
     #[cfg(target_arch = "x86_64")]
     let done = if tier >= Tier::Avx2 {
-        // SAFETY: the CPU supports AVX2; the code is the portable one.
-        unsafe { x86::v16_avx2(taps, round, out) };
-        n
+        // SAFETY: as above, and the CPU supports AVX2.
+        unsafe { x86::v16_avx2(taps, round, out) }
     } else {
         0
     };
@@ -470,7 +469,14 @@ pub fn ramp(k: &Ramp, y: &[i16], u: &[u8], v: &[u8], rgb: [&mut [u8]; 3]) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: all slices hold the samples of the whole groups of 16 pixels.
     let done = unsafe { neon::ramp(k, y, u, v, [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()]) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = if crate::cpu::tier() >= Tier::Avx2 {
+        // SAFETY: as above, and the CPU supports AVX2.
+        unsafe { x86::ramp(k, y, u, v, [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()]) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     let offset = |c: u8, i: usize| (((c as i32 * k.shift[i]) >> 16) - (k.shift[i] >> 9)) as i16;
     let at = |l: i16, o: i16| {
@@ -532,7 +538,14 @@ pub fn interleave<const N: usize>(parts: [&[u8]; N], out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     // SAFETY: groups of 16 pixels that lie inside every part and inside `out`.
     let done = unsafe { neon::interleave::<N>(&parts, n, out.as_mut_ptr()) };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let done = if (N == 3 || N == 4) && crate::cpu::tier() >= Tier::Ssse3 {
+        // SAFETY: as above, and the CPU supports SSSE3.
+        unsafe { x86::interleave::<N>(&parts, n, out.as_mut_ptr()) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     for (x, o) in out.chunks_exact_mut(N).enumerate().take(n).skip(done) {
         for (o, p) in o.iter_mut().zip(&parts) {
@@ -951,7 +964,7 @@ mod neon {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{h16_portable, v16_portable, v32_portable, Axis, HFilter8, VTap, Weights};
+    use super::{h16_portable, v32_portable, Axis, HFilter8, Ramp, VTap, Weights};
     use core::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -964,9 +977,99 @@ mod x86 {
         v32_portable(taps, round, shift, out)
     }
 
+    /// Whole groups of 16 samples of [`super::v16`]; returns how many samples that makes.
+    ///
+    /// # Safety
+    /// Every row of `taps` holds `out.len()` samples; the CPU must have AVX2.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn v16_avx2(taps: &[VTap<'_>], round: i32, out: &mut [i16]) {
-        v16_portable(taps, round, out, 0)
+    pub unsafe fn v16_avx2(taps: &[VTap<'_>], round: i32, out: &mut [i16]) -> usize {
+        let whole = out.len() / 16 * 16;
+        let round = _mm256_set1_epi32(round);
+        for x in (0..whole).step_by(16) {
+            let (mut lo, mut hi) = (round, round);
+            for t in taps.chunks(2) {
+                let (r0, c0) = t[0];
+                let (r1, c1) = t.get(1).copied().unwrap_or((r0, 0));
+                let c = _mm256_set1_epi32((c0 as u16 as u32 | (c1 as u16 as u32) << 16) as i32);
+                let a = _mm256_loadu_si256(r0.as_ptr().add(x) as *const __m256i);
+                let b = _mm256_loadu_si256(r1.as_ptr().add(x) as *const __m256i);
+                lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), c));
+                hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), c));
+            }
+            let v = _mm256_packs_epi32(_mm256_srai_epi32::<19>(lo), _mm256_srai_epi32::<19>(hi));
+            _mm256_storeu_si256(out.as_mut_ptr().add(x) as *mut __m256i, v);
+        }
+        whole
+    }
+
+    /// Whole groups of 16 pixels of [`super::ramp`]; returns how many pixels that makes.
+    ///
+    /// # Safety
+    /// `rgb` and `y` hold `y.len()` samples, `u` and `v` half as many; the CPU must have
+    /// AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn ramp(k: &Ramp, y: &[i16], u: &[u8], v: &[u8], rgb: [*mut u8; 3]) -> usize {
+        let whole = y.len() / 16 * 16;
+        let frac = _mm256_set1_epi32(k.frac as u16 as i32);
+        let add = _mm256_set1_epi32(k.add);
+        let zero = _mm256_setzero_si256();
+        // the offsets of eight chroma samples
+        let offset = |c: __m256i, i: usize| {
+            let v = _mm256_srai_epi32::<16>(_mm256_mullo_epi32(c, _mm256_set1_epi32(k.shift[i])));
+            let v = _mm256_sub_epi32(v, _mm256_set1_epi32(k.shift[i] >> 9));
+            _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+        };
+        for x in (0..whole).step_by(16) {
+            let l = _mm256_loadu_si256(y.as_ptr().add(x) as *const __m256i);
+            let u = _mm256_cvtepu8_epi32(_mm_loadl_epi64(u.as_ptr().add(x / 2) as *const __m128i));
+            let v = _mm256_cvtepu8_epi32(_mm_loadl_epi64(v.as_ptr().add(x / 2) as *const __m128i));
+            let green = _mm_add_epi16(offset(u, 1), offset(v, 2));
+            for (o, p) in [offset(v, 0), green, offset(u, 3)].into_iter().zip(rgb) {
+                // every chroma sample serves two pixels
+                let o = _mm256_set_m128i(_mm_unpackhi_epi16(o, o), _mm_unpacklo_epi16(o, o));
+                let i = _mm256_add_epi16(l, o);
+                let part = |v: __m256i| _mm256_srai_epi32::<16>(_mm256_add_epi32(_mm256_madd_epi16(v, frac), add));
+                let f = _mm256_packs_epi32(part(_mm256_unpacklo_epi16(i, zero)), part(_mm256_unpackhi_epi16(i, zero)));
+                let i = _mm256_adds_epi16(i, f);
+                let b = _mm_packus_epi16(_mm256_castsi256_si128(i), _mm256_extracti128_si256::<1>(i));
+                _mm_storeu_si128(p.add(x) as *mut __m128i, b);
+            }
+        }
+        whole
+    }
+
+    /// Whole groups of 16 pixels of [`super::interleave`]; returns how many pixels that
+    /// makes.
+    ///
+    /// # Safety
+    /// `N` is 3 or 4, the parts hold `n` bytes and `out` `N * n`; the CPU must have SSSE3.
+    #[target_feature(enable = "ssse3")]
+    pub unsafe fn interleave<const N: usize>(parts: &[&[u8]; N], n: usize, out: *mut u8) -> usize {
+        let whole = n / 16 * 16;
+        // which byte of part `c` goes where in the `o`th output register
+        let pick = |o: usize, c: usize| {
+            let m: [u8; 16] = std::array::from_fn(|j| {
+                let at = 16 * o + j;
+                if at % N == c {
+                    (at / N) as u8
+                } else {
+                    0x80
+                }
+            });
+            _mm_loadu_si128(m.as_ptr() as *const __m128i)
+        };
+        let picks: [[__m128i; N]; N] = std::array::from_fn(|o| std::array::from_fn(|c| pick(o, c)));
+        for x in (0..whole).step_by(16) {
+            let v: [__m128i; N] = std::array::from_fn(|c| _mm_loadu_si128(parts[c].as_ptr().add(x) as *const __m128i));
+            for (o, picks) in picks.iter().enumerate() {
+                let mut r = _mm_setzero_si128();
+                for (v, p) in v.iter().zip(picks) {
+                    r = _mm_or_si128(r, _mm_shuffle_epi8(*v, *p));
+                }
+                _mm_storeu_si128(out.add(N * x + 16 * o) as *mut __m128i, r);
+            }
+        }
+        whole
     }
 
     /// [`super::weigh`] for as many samples as whole groups of eight pixels give; returns
@@ -1265,6 +1368,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ramps_and_interleaving() {
+        let mut r = Rng(11);
+        let k = Ramp { frac: 10770, add: -1220000, shift: [89831, -22049, -45756, 113538] };
+        for n in [1usize, 2, 15, 16, 17, 32, 47, 200] {
+            let y: Vec<i16> = (0..n).map(|_| (r.next() % 300) as i16 - 20).collect();
+            let half = n.div_ceil(2);
+            let (u, v): (Vec<u8>, Vec<u8>) = (0..half).map(|_| (r.next() as u8, r.next() as u8)).unzip();
+            let (mut a, mut b, mut c) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+            ramp(&k, &y, &u, &v, [&mut a, &mut b, &mut c]);
+            let off = |c: u8, i: usize| ((c as i32 * k.shift[i]) >> 16) - (k.shift[i] >> 9);
+            for x in 0..n {
+                let (u, v) = (u[x / 2], v[x / 2]);
+                for (got, o) in [(a[x], off(v, 0)), (b[x], off(u, 1) + off(v, 2)), (c[x], off(u, 3))] {
+                    let i = y[x] as i32 + o;
+                    assert_eq!(got as i32, (i + ((i * k.frac as i32 + k.add) >> 16)).clamp(0, 255), "{x} of {n}");
+                }
+            }
+            let mut px = vec![0u8; 3 * n];
+            interleave([&a[..], &b[..], &c[..]], &mut px);
+            assert!((0..n).all(|x| px[3 * x..][..3] == [a[x], b[x], c[x]]), "{n}");
+            let mut px = vec![0u8; 4 * n];
+            interleave([&a[..], &b[..], &c[..], &a[..]], &mut px);
+            assert!((0..n).all(|x| px[4 * x..][..4] == [a[x], b[x], c[x], a[x]]), "{n}");
         }
     }
 

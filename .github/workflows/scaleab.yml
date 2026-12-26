@@ -9,6 +9,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
+    env: {CARGO_PROFILE_RELEASE_STRIP: none, CARGO_PROFILE_RELEASE_DEBUG: '1'}
     steps:
       - uses: actions/checkout@v4
         with: {path: new}
@@ -19,3 +20,13 @@ jobs:
       - run: cd new && cargo test --release -p fffmpeg-core sws
       - run: (cd main && cargo build --release -p fffmpeg --bin fffmpeg) & (cd new && cargo build --release -p fffmpeg --bin fffmpeg); wait
       - run: lscpu | grep -i "model name"; python3 new/scripts/scaleab_tmp.py $PWD/main/target/release/fffmpeg $PWD/new/target/release/fffmpeg
+      - run: |
+          sudo apt-get install -y linux-tools-common linux-tools-generic || true
+          PERF=$(ls /usr/lib/linux-tools/*/perf | head -1); echo "perf: $PERF"
+          for w in main new; do
+            for a in "a.y4m -vf scale=1280:720" "b.y4m -vf scale=1920:1080" "b.y4m -vf scale=640:360 -pix_fmt rgb24" "png/%03d.png -pix_fmt yuv420p"; do
+              echo "== $w $a"
+              sudo $PERF record -q -e cpu-clock -F 5000 -o p.data $PWD/$w/target/release/fffmpeg -v error -nostdin -y -i $a -f rawvideo /dev/null || true
+              sudo $PERF report -i p.data --stdio --percent-limit 1.5 2>/dev/null | grep -v "^#" | grep -v "^$" | head -16 || true
+            done
+          done
