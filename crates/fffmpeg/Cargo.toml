@@ -10,6 +10,15 @@ keywords = ["ffmpeg", "video", "audio", "transcoding", "multimedia"]
 categories = ["multimedia", "command-line-utilities"]
 default-run = "fffmpeg"
 
+# `cargo binstall` downloads the prebuilt binaries of the GitHub release instead of compiling.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/fffmpeg-{ version }-{ target }{ archive-suffix }"
+bin-dir = "fffmpeg-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
+
 [[bin]]
 name = "fffmpeg"
 path = "src/bin/fffmpeg.rs"
@@ -44,6 +53,12 @@ fffmpeg-codecs-video = { path = "../fffmpeg-codecs-video", version = "0.1.0", op
 fffmpeg-videotoolbox = { path = "../fffmpeg-videotoolbox", version = "0.1.0", optional = true }
 fffmpeg-svtav1 = { path = "../fffmpeg-svtav1", version = "0.1.0", optional = true }
 fffmpeg-x264 = { path = "../fffmpeg-x264", version = "0.1.0", optional = true }
+
+# Static musl builds (the "runs on any Linux" release archives): musl's own allocator is
+# slow, most of all under many threads; mimalloc brings those builds close to the glibc
+# ones. Nothing changes on any other target.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [features]
 default = ["native", "bridges", "hardware", "network"]

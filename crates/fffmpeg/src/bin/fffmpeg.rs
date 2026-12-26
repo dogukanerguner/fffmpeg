@@ -7,6 +7,11 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+// musl's allocator is slow under threads; see Cargo.toml.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn banner() -> String {
     format!(
         "fffmpeg version {VERSION} — Fast, Forward, Fearless. Written in Rust.\n  {} formats, {} codecs, {} filters · {} CPU threads\n",

@@ -5,6 +5,11 @@ use fffmpeg::{log, registry, VERSION};
 use fffmpeg_core::{Error, Options};
 use std::process::ExitCode;
 
+// musl's allocator is slow under threads; see Cargo.toml.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const HELP: &str = "\
 Usage: fffprobe [options] input
 
