@@ -1245,6 +1245,9 @@ pub(crate) fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>
     let (w, h) = if screen.width > 0 && screen.height > 0 { (screen.width, screen.height) } else { (max_w, max_h) };
     check_dims(w, h)?;
     let mut params = CodecParameters::video(CodecId::Gif, w, h, PixelFormat::Bgra);
+    if let Some(&aspect) = data.get(12).filter(|&&a| a != 0) {
+        params.sar = Rational::new(aspect as i64 + 15, 64).reduced();
+    }
     let n = frames.len() as i64;
     params.frame_rate = if frames.iter().all(|f| f.delay == frames[0].delay) {
         Rational::new(100, frames[0].delay).reduced()
@@ -1328,6 +1331,8 @@ struct GifMuxer {
     pending: Option<(Vec<u8>, Option<i64>, i64)>,
     last_delay: u16,
     stream_size: (usize, usize),
+    /// Pixel aspect ratio byte of the logical screen descriptor (0 = not given).
+    aspect: u8,
 }
 
 pub(crate) fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
@@ -1345,6 +1350,7 @@ pub(crate) fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         pending: None,
         last_delay: 0,
         stream_size: (0, 0),
+        aspect: 0,
     }))
 }
 
@@ -1361,6 +1367,7 @@ impl GifMuxer {
             // The first packet's global table becomes the file's global table.
             self.gct = screen.gct.map(|t| t.to_vec());
             put_screen(&mut buf, w, h, screen.bg, screen.gct);
+            buf[12] = self.aspect;
             if self.loop_count >= 0 {
                 buf.extend_from_slice(&[0x21, 0xFF, 11]);
                 buf.extend_from_slice(b"NETSCAPE2.0");
@@ -1402,6 +1409,14 @@ impl Muxer for GifMuxer {
             )));
         }
         self.stream_size = (video[0].params.width, video[0].params.height);
+        // aspect byte = sar * 64 - 15, when it fits (as ffmpeg's gif muxer)
+        let sar = video[0].params.sar;
+        if sar.is_valid() && sar.num > 0 && sar.den > 0 {
+            let v = sar.num.saturating_mul(64) / sar.den - 15;
+            if (1..=255).contains(&v) {
+                self.aspect = v as u8;
+            }
+        }
         Ok(())
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
@@ -1522,6 +1537,7 @@ mod tests {
             pending: None,
             last_delay: 0,
             stream_size: (w, h),
+            aspect: 0,
         };
         for p in packets {
             m.write_packet(p).unwrap();
@@ -1920,6 +1936,7 @@ mod tests {
             pending: None,
             last_delay: 0,
             stream_size: (16, 16),
+            aspect: 0,
         };
         for p in &packets {
             m.write_packet(p).unwrap();

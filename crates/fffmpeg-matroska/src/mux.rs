@@ -7,6 +7,7 @@
 use crate::codec::{self, MuxCodec, MuxConv};
 use crate::ebml::{self, id};
 use fffmpeg_core::h26x;
+use fffmpeg_core::PaddingSource;
 use fffmpeg_core::{
     rescale, Chapter, CodecId, ColorMatrix, ColorRange, Error, MediaType, Metadata, Muxer, Options, Output, Packet,
     Rational, Result, Stream,
@@ -623,7 +624,13 @@ impl MatroskaMuxer {
                     group_dur = Some(dur as u64);
                 }
                 // Only for codecs whose encoders conventionally trim the final frame.
-                let trims = matches!(tr.codec, CodecId::Opus | CodecId::Aac | CodecId::Mp3 | CodecId::Mp2);
+                // (ffmpeg writes it where the packet carries discard side data: the MP3 and
+                // Opus encoders and demuxers, not AAC and not an MP4 edit list.)
+                let trims = matches!(tr.codec, CodecId::Opus | CodecId::Mp3)
+                    && par.padding_source != PaddingSource::EditList;
+                if !trims && tr.codec == CodecId::Aac {
+                    group_dur = None;
+                }
                 let ptb = pkt.time_base;
                 if trims && ptb.num > 0 && ptb.den > 0 {
                     let unit = 1_000_000_000i128 * ptb.num as i128 / ptb.den as i128;
@@ -842,7 +849,13 @@ impl Muxer for MatroskaMuxer {
                     pad = u16::from_le_bytes([desc.private[10], desc.private[11]]) as u64;
                 }
                 codec_delay_ns = (pad * 1_000_000_000 + 24_000) / 48_000;
-            } else if par.media_type == MediaType::Audio && par.initial_padding > 0 && par.sample_rate > 0 {
+            } else if par.media_type == MediaType::Audio
+                && par.initial_padding > 0
+                && par.sample_rate > 0
+                // An MP4 edit list or an MP3 Xing header is not a codec delay: ffmpeg keeps
+                // such priming as ordinary audio when it copies the stream.
+                && par.padding_source == PaddingSource::Codec
+            {
                 let rate = par.sample_rate as u64;
                 codec_delay_ns = (par.initial_padding as u64 * 1_000_000_000 + rate / 2) / rate;
             }

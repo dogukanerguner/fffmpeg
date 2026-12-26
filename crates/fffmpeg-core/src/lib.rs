@@ -25,7 +25,7 @@ pub use error::{Error, Result};
 pub use frame::{AudioFrame, Frame, PictureType, Plane, VideoFrame};
 pub use io::{Input, Output};
 pub use options::{Metadata, Options};
-pub use packet::{CodecParameters, Disposition, Packet, Stream};
+pub use packet::{CodecParameters, Disposition, Packet, PaddingSource, Stream};
 pub use pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelDesc, PixelFormat, PixelKind};
 pub use rational::{rescale, Rational};
 pub use registry::{CodecDesc, FilterDesc, FormatDesc, ProbeData, Registry, PROBE_EXTENSION, PROBE_MAX};

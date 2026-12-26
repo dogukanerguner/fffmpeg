@@ -354,6 +354,7 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     }
     if let Some((delay, _)) = vbr.as_ref().and_then(|v| v.delay) {
         stream.params.initial_padding = delay + DECODER_DELAY;
+        stream.params.padding_source = fffmpeg_core::PaddingSource::FrameHeader;
     }
     Ok(Box::new(Mp3Demuxer {
         input,
