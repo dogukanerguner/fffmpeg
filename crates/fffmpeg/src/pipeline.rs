@@ -11,7 +11,7 @@
 use crate::cli::{spec_matches, CommandLine, FileOpts, StreamIdent};
 use crate::graph::Graph;
 use crate::{log_error, log_info, log_verbose, log_warn};
-use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
@@ -811,11 +811,158 @@ enum MuxMsg {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Channels
+// ---------------------------------------------------------------------------------------------
+//
+// A stage that waits on an empty queue is woken by the kernel for every item its producer
+// sends, and a stage that waits on a full queue for every item its consumer takes. Around
+// a slow stage (a software decoder between a fast demuxer and cheap consumers) these
+// wake-ups are most of what the other stages do. Two measures keep them down without
+// changing what travels or in which order:
+//
+// * A consumer may take several queued messages in one go (`BatchRx::ahead`), so that a
+//   producer waiting on the full queue is woken once per group instead of once per item.
+//   Nothing waits longer for it: items only leave the queue earlier.
+// * A producer may hand over a few items in one message (`BatchTx` with a limit above 1).
+//   This is used only where the items are small and nobody waits for them one by one:
+//   for a decode whose pictures are dropped (see `DecJob::drop_pictures`). Holding
+//   pictures back instead would keep more of them alive and cost more in cache misses
+//   than the wake-ups do. A stage sends what it holds before it waits for input, so
+//   nothing is held back while the input is slow or live.
+
+/// What travels on a channel: one item, or several collected by a `BatchTx`.
+enum Batch<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+/// The first items of a stream are never held back: jobs that want a handful of frames
+/// (thumbnails) end as early as they did, and stream headers reach the muxer at once.
+const BATCH_SLOW_START: usize = 16;
+
+/// Items a stage may collect before it hands them on, where it may collect at all.
+const BATCH: usize = 8;
+
+/// Sending half of a channel; groups items when `limit` is above 1 (see the notes above).
+struct BatchTx<T> {
+    tx: Sender<Batch<T>>,
+    held: Vec<T>,
+    limit: usize,
+    seen: usize,
+}
+
+impl<T> BatchTx<T> {
+    /// A sender that hands every item on at once (`limit` 1).
+    fn new(tx: Sender<Batch<T>>) -> BatchTx<T> {
+        BatchTx { tx, held: Vec::new(), limit: 1, seen: 0 }
+    }
+
+    /// Queue an item. Returns false when the receiver is gone.
+    fn send(&mut self, item: T) -> bool {
+        self.seen = self.seen.saturating_add(1);
+        // A consumer with messages still queued is not waiting: it is fed at once.
+        let direct = self.limit <= 1 || self.seen <= BATCH_SLOW_START || !self.tx.is_empty();
+        if direct && self.held.is_empty() {
+            return self.tx.send(Batch::One(item)).is_ok();
+        }
+        self.held.push(item);
+        if direct || self.held.len() >= self.limit {
+            return self.flush();
+        }
+        true
+    }
+
+    /// Hand over what is held. Returns false when the receiver is gone.
+    fn flush(&mut self) -> bool {
+        let msg = match self.held.len() {
+            0 => return true,
+            1 => Batch::One(self.held.pop().unwrap()),
+            _ => Batch::Many(std::mem::replace(&mut self.held, Vec::with_capacity(self.limit))),
+        };
+        self.tx.send(msg).is_ok()
+    }
+}
+
+impl<T> Drop for BatchTx<T> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Receiving half of a channel of `Batch`es: hands the items out one by one, in order.
+struct BatchRx<T> {
+    rx: Receiver<Batch<T>>,
+    local: VecDeque<T>,
+    /// Queued messages taken along with the one that was waited for.
+    ahead: usize,
+}
+
+impl<T> BatchRx<T> {
+    fn new(rx: Receiver<Batch<T>>) -> BatchRx<T> {
+        BatchRx { rx, local: VecDeque::new(), ahead: 0 }
+    }
+
+    fn unpack(&mut self, b: Batch<T>) {
+        match b {
+            Batch::One(v) => self.local.push_back(v),
+            Batch::Many(v) => self.local.extend(v),
+        }
+    }
+
+    fn take(&mut self, first: Batch<T>) -> T {
+        self.unpack(first);
+        for _ in 0..self.ahead {
+            match self.rx.try_recv() {
+                Ok(b) => self.unpack(b),
+                Err(_) => break,
+            }
+        }
+        self.local.pop_front().expect("a batch is never empty")
+    }
+
+    fn recv(&mut self) -> std::result::Result<T, RecvError> {
+        match self.local.pop_front() {
+            Some(v) => Ok(v),
+            None => self.rx.recv().map(|b| self.take(b)),
+        }
+    }
+
+    fn recv_timeout(&mut self, d: Duration) -> std::result::Result<T, RecvTimeoutError> {
+        match self.local.pop_front() {
+            Some(v) => Ok(v),
+            None => self.rx.recv_timeout(d).map(|b| self.take(b)),
+        }
+    }
+
+    fn try_recv(&mut self) -> std::result::Result<T, TryRecvError> {
+        match self.local.pop_front() {
+            Some(v) => Ok(v),
+            None => self.rx.try_recv().map(|b| self.take(b)),
+        }
+    }
+
+    /// Nothing to take without waiting.
+    fn is_empty(&self) -> bool {
+        self.local.is_empty() && self.rx.is_empty()
+    }
+
+    /// The producer cannot send without waiting.
+    fn is_full(&self) -> bool {
+        self.rx.is_full()
+    }
+}
+
+fn batch_channel<T>(cap: usize) -> (Sender<Batch<T>>, BatchRx<T>) {
+    let (tx, rx) = bounded(cap);
+    (tx, BatchRx::new(rx))
+}
+
+// ---------------------------------------------------------------------------------------------
 // Demux thread
 // ---------------------------------------------------------------------------------------------
 
 struct CopyRoute {
-    tx: Sender<MuxMsg>,
+    tx: Sender<Batch<MuxMsg>>,
     out_index: usize,
     ss_us: i64,
     end_us: Option<i64>,
@@ -831,7 +978,7 @@ struct CopyRoute {
 }
 
 enum Route {
-    Decode(Sender<Packet>),
+    Decode(Sender<Batch<Packet>>),
     Copy(Box<CopyRoute>),
 }
 
@@ -880,7 +1027,7 @@ impl CopyRoute {
         }
         p.stream_index = self.out_index;
         self.count += 1;
-        Ok(self.tx.send(MuxMsg::Packet(p)).is_ok())
+        Ok(self.tx.send(Batch::One(MuxMsg::Packet(p))).is_ok())
     }
 }
 
@@ -950,7 +1097,7 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
         while i < list.len() {
             let Some(p) = (if i + 1 == list.len() { pkt.take() } else { pkt.clone() }) else { break };
             let alive = match &mut list[i] {
-                Route::Decode(tx) => tx.send(p).is_ok(),
+                Route::Decode(tx) => tx.send(Batch::One(p)).is_ok(),
                 Route::Copy(c) => c.send(p)?,
             };
             if alive {
@@ -975,13 +1122,19 @@ struct DecJob {
     stream: Stream,
     end_us: Option<i64>,
     trim_start: bool,
+    /// Nothing downstream reads the pictures: the only consumer is a graph of `null`
+    /// filters with no format constraint, feeding the rawvideo encoder in `discard`
+    /// mode (null output). That path reads format, size and timestamps only, so the
+    /// planes are freed here, on the thread that filled them, and the frames travel
+    /// on without them.
+    drop_pictures: bool,
 }
 
 fn run_decoder(
     mut dec: Box<dyn Decoder>,
     job: DecJob,
-    rx: Receiver<Packet>,
-    mut sinks: Vec<Sender<Frame>>,
+    mut rx: BatchRx<Packet>,
+    mut sinks: Vec<BatchTx<Frame>>,
     shared: &Shared,
 ) -> Result<()> {
     let mut next_pts: Option<(i64, Rational)> = None;
@@ -993,7 +1146,11 @@ fn run_decoder(
         40_000
     };
 
-    let mut handle = |frame: Frame, sinks: &mut Vec<Sender<Frame>>| -> bool {
+    // Format of the frames whose planes are dropped (`drop_pictures`): the first one, which
+    // is what the graph is configured for. A frame in another format keeps its planes, as
+    // the graph converts it.
+    let mut dropped_fmt: Option<PixelFormat> = None;
+    let mut handle = |frame: Frame, sinks: &mut Vec<BatchTx<Frame>>| -> bool {
         let mut frame = frame;
         // fill in missing timestamps
         match &mut frame {
@@ -1062,12 +1219,19 @@ fn run_decoder(
                 }
             }
         }
+        if job.drop_pictures {
+            if let Frame::Video(v) = &mut frame {
+                if *dropped_fmt.get_or_insert(v.format) == v.format {
+                    v.planes = Vec::new();
+                }
+            }
+        }
         let last = sinks.len().saturating_sub(1);
         let mut frame = Some(frame);
         let mut i = 0;
         while i < sinks.len() {
             let f = if i == last { frame.take().unwrap() } else { frame.clone().unwrap() };
-            if sinks[i].send(f).is_ok() {
+            if sinks[i].send(f) {
                 i += 1;
             } else {
                 sinks.remove(i);
@@ -1087,8 +1251,8 @@ fn run_decoder(
     fn feed(
         f: Frame,
         pending: &mut Option<Frame>,
-        handle: &mut dyn FnMut(Frame, &mut Vec<Sender<Frame>>) -> bool,
-        sinks: &mut Vec<Sender<Frame>>,
+        handle: &mut dyn FnMut(Frame, &mut Vec<BatchTx<Frame>>) -> bool,
+        sinks: &mut Vec<BatchTx<Frame>>,
     ) -> bool {
         let Frame::Audio(a) = f else {
             return handle(f, sinks);
@@ -1150,7 +1314,7 @@ fn run_decoder(
         }
     }
 
-    'outer: for pkt in rx.iter() {
+    'outer: while let Ok(pkt) = rx.recv() {
         match dec.send_packet_owned(pkt) {
             Ok(()) => {}
             Err(Error::Again) => {}
@@ -1187,12 +1351,17 @@ fn run_decoder(
                 Err(e) => return Err(e),
             }
         }
-        // Nothing queued behind this packet (live or slow input): do not sit on samples.
+        // Nothing queued behind this packet (live or slow input): do not sit on samples
+        // or frames.
         if rx.is_empty() {
             if let Some(p) = pending.take() {
                 if !handle(p, &mut sinks) {
                     break 'outer;
                 }
+            }
+            sinks.retain_mut(|s| s.flush());
+            if sinks.is_empty() {
+                break 'outer;
             }
         }
     }
@@ -1277,8 +1446,8 @@ struct GraphJob {
     in_streams: Vec<Stream>,
     /// `(input file, stream)` of every graph input.
     in_ids: Vec<(usize, usize)>,
-    in_rx: Vec<Receiver<Frame>>,
-    out_tx: Vec<Sender<EncMsg>>,
+    in_rx: Vec<BatchRx<Frame>>,
+    out_tx: Vec<BatchTx<EncMsg>>,
     /// Per output with an audio encoder behind it: the requested sample format and
     /// the formats the encoder takes.
     out_fmts: Vec<Option<(Option<SampleFormat>, &'static [SampleFormat])>>,
@@ -1287,8 +1456,8 @@ struct GraphJob {
 fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     let GraphJob { mut graph, desc, in_streams, in_rx, out_tx, out_fmts, .. } = job;
     let n_in = in_rx.len();
-    let mut rx: Vec<Option<Receiver<Frame>>> = in_rx.into_iter().map(Some).collect();
-    let mut out_tx: Vec<Option<Sender<EncMsg>>> = out_tx.into_iter().map(Some).collect();
+    let mut rx: Vec<Option<BatchRx<Frame>>> = in_rx.into_iter().map(Some).collect();
+    let mut out_tx: Vec<Option<BatchTx<EncMsg>>> = out_tx.into_iter().map(Some).collect();
     let mut last_t = vec![f64::NEG_INFINITY; n_in];
     let mut stash: Vec<VecDeque<Frame>> = (0..n_in).map(|_| VecDeque::new()).collect();
     let mut src_fmt: Option<SampleFormat> = None;
@@ -1299,7 +1468,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     while infos.iter().any(|i| i.is_none()) {
         let mut progressed = false;
         for i in 0..n_in {
-            let Some(r) = &rx[i] else { continue };
+            let Some(r) = &mut rx[i] else { continue };
             let res = if n_in == 1 {
                 r.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else {
@@ -1348,7 +1517,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
         }
     }
     graph.configure(&infos)?;
-    for (o, tx) in out_tx.iter().enumerate() {
+    for (o, tx) in out_tx.iter_mut().enumerate() {
         let info = graph.outputs[o].info.clone().ok_or_else(|| Error::invalid("filtergraph output not configured"))?;
         if let Some(tx) = tx {
             let _ = tx.send(EncMsg::Config { info, src_fmt });
@@ -1356,13 +1525,22 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
     }
     let has_sources = graph.has_sources();
 
-    let dispatch = |graph: &mut Graph, out_tx: &mut Vec<Option<Sender<EncMsg>>>| {
+    let dispatch = |graph: &mut Graph, out_tx: &mut Vec<Option<BatchTx<EncMsg>>>| {
         for (o, f) in graph.take_outputs() {
-            if let Some(tx) = &out_tx[o] {
-                if tx.send(EncMsg::Frame(f)).is_err() {
+            if let Some(tx) = &mut out_tx[o] {
+                if !tx.send(EncMsg::Frame(f)) {
                     out_tx[o] = None;
                     graph.outputs[o].closed = true;
                 }
+            }
+        }
+    };
+    // Before waiting for input: hand on whatever the outputs still hold.
+    let flush = |graph: &mut Graph, out_tx: &mut Vec<Option<BatchTx<EncMsg>>>| {
+        for (o, slot) in out_tx.iter_mut().enumerate() {
+            if slot.as_mut().map_or(false, |tx| !tx.flush()) {
+                *slot = None;
+                graph.outputs[o].closed = true;
             }
         }
     };
@@ -1399,12 +1577,20 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
         } else if rx[cand].is_none() {
             got = Some((cand, None));
         } else if active.len() == 1 {
-            got = Some(match rx[cand].as_ref().unwrap().recv() {
+            let r = rx[cand].as_mut().unwrap();
+            if r.is_empty() {
+                flush(&mut graph, &mut out_tx);
+            }
+            got = Some(match r.recv() {
                 Ok(f) => (cand, Some(f)),
                 Err(_) => (cand, None),
             });
         } else {
-            match rx[cand].as_ref().unwrap().recv_timeout(Duration::from_millis(10)) {
+            let r = rx[cand].as_mut().unwrap();
+            if r.is_empty() {
+                flush(&mut graph, &mut out_tx);
+            }
+            match r.recv_timeout(Duration::from_millis(10)) {
                 Ok(f) => got = Some((cand, Some(f))),
                 Err(RecvTimeoutError::Disconnected) => got = Some((cand, None)),
                 Err(RecvTimeoutError::Timeout) => {
@@ -1418,7 +1604,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
                             got = Some((j, Some(f)));
                             break;
                         }
-                        if let Some(r) = &rx[j] {
+                        if let Some(r) = &mut rx[j] {
                             if r.is_full() {
                                 if let Ok(f) = r.try_recv() {
                                     got = Some((j, Some(f)));
@@ -1526,7 +1712,7 @@ struct EncState {
     frames: u64,
 }
 
-fn drain_packets(enc: &mut dyn Encoder, job: &EncJob, tb: Rational, tx: &Sender<MuxMsg>) -> Result<bool> {
+fn drain_packets(enc: &mut dyn Encoder, job: &EncJob, tb: Rational, tx: &mut BatchTx<MuxMsg>) -> Result<bool> {
     loop {
         match enc.receive_packet() {
             Ok(mut p) => {
@@ -1534,7 +1720,7 @@ fn drain_packets(enc: &mut dyn Encoder, job: &EncJob, tb: Rational, tx: &Sender<
                 if !p.time_base.is_valid() {
                     p.time_base = tb;
                 }
-                if tx.send(MuxMsg::Packet(p)).is_err() {
+                if !tx.send(MuxMsg::Packet(p)) {
                     return Ok(false);
                 }
             }
@@ -1550,7 +1736,7 @@ fn create_encoder(
     info: Option<&LinkInfo>,
     src_fmt: Option<SampleFormat>,
     st: &mut EncState,
-    tx: &Sender<MuxMsg>,
+    tx: &mut BatchTx<MuxMsg>,
 ) -> Result<()> {
     let id = job.desc.id;
     let (params, tb) = match frame {
@@ -1615,7 +1801,7 @@ fn encode_frame(
     info: Option<&LinkInfo>,
     src_fmt: Option<SampleFormat>,
     st: &mut EncState,
-    tx: &Sender<MuxMsg>,
+    tx: &mut BatchTx<MuxMsg>,
     shared: &Shared,
 ) -> Result<bool> {
     if st.enc.is_none() {
@@ -1674,7 +1860,7 @@ fn encode_frame(
     drain_packets(enc.as_mut(), job, st.time_base, tx)
 }
 
-fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &Shared) -> Result<()> {
+fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, shared: &Shared) -> Result<()> {
     let mut info: Option<LinkInfo> = None;
     let mut src_fmt: Option<SampleFormat> = None;
     let mut st =
@@ -1684,7 +1870,13 @@ fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &S
     let mut tail_checked = false;
     let mut alive = true;
 
-    'recv: for msg in rx.iter() {
+    'recv: loop {
+        // Before waiting for input: hand on whatever is still held.
+        if rx.is_empty() && !tx.flush() {
+            alive = false;
+            break;
+        }
+        let Ok(msg) = rx.recv() else { break };
         if job.out_stop.load(Ordering::Relaxed) {
             break;
         }
@@ -1788,7 +1980,7 @@ fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &S
             None => vec![frame],
         };
         for f in frames {
-            if !encode_frame(&job, f, info.as_ref(), src_fmt, &mut st, &tx, shared)? {
+            if !encode_frame(&job, f, info.as_ref(), src_fmt, &mut st, &mut tx, shared)? {
                 alive = false;
                 break 'recv;
             }
@@ -1803,7 +1995,7 @@ fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &S
             if !job.max_frames.map_or(false, |m| st.frames >= m) {
                 g.input_eof(0)?;
                 for (_, f) in g.take_outputs() {
-                    if !encode_frame(&job, f, info.as_ref(), src_fmt, &mut st, &tx, shared)? {
+                    if !encode_frame(&job, f, info.as_ref(), src_fmt, &mut st, &mut tx, shared)? {
                         alive = false;
                         break;
                     }
@@ -1822,7 +2014,7 @@ fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &S
                         if !p.time_base.is_valid() {
                             p.time_base = st.time_base;
                         }
-                        if tx.send(MuxMsg::Packet(p)).is_err() {
+                        if !tx.send(MuxMsg::Packet(p)) {
                             break;
                         }
                     }
@@ -2013,7 +2205,7 @@ impl MuxState {
     }
 }
 
-fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
+fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()> {
     let n = job.nstreams;
     let mut m = MuxState {
         job,
@@ -2029,7 +2221,7 @@ fn run_muxer(job: MuxJob, rx: Receiver<MuxMsg>, shared: &Shared) -> Result<()> {
         bytes: 0,
         size_hit: false,
     };
-    for msg in rx.iter() {
+    while let Ok(msg) = rx.recv() {
         match msg {
             MuxMsg::Ready(i, s) => {
                 if !m.header_written {
@@ -2159,13 +2351,13 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     let mut routes: Vec<Vec<Vec<Route>>> =
         inputs.iter().map(|i| (0..i.streams.len()).map(|_| Vec::new()).collect()).collect();
     // decoder sinks per input stream
-    let mut dec_sinks: Vec<Vec<Vec<Sender<Frame>>>> =
+    let mut dec_sinks: Vec<Vec<Vec<BatchTx<Frame>>>> =
         inputs.iter().map(|i| (0..i.streams.len()).map(|_| Vec::new()).collect()).collect();
     let mut handles = Vec::new();
     let mut mux_handles = Vec::new();
 
     // muxers
-    let mut mux_tx: Vec<Sender<MuxMsg>> = Vec::new();
+    let mut mux_tx: Vec<Sender<Batch<MuxMsg>>> = Vec::new();
     let mut out_stops: Vec<Arc<AtomicBool>> = Vec::new();
     let mut mux_jobs = Vec::new();
     // Queue depth by bytes, not only by count: with raw or lightly compressed video a deep
@@ -2180,7 +2372,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         .unwrap_or(0);
     let mux_cap = if biggest_picture == 0 { 256 } else { ((8 << 20) / biggest_picture).clamp(2, 256) };
     for o in &outputs {
-        let (tx, rx) = bounded::<MuxMsg>(mux_cap);
+        let (tx, rx) = batch_channel::<MuxMsg>(mux_cap);
         let out_stop = Arc::new(AtomicBool::new(false));
         let mut mopts = o.fo.private_options(OUTPUT_KNOWN, None);
         if let Some(v) = o.fo.get("r") {
@@ -2287,7 +2479,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
 
     // ---- graph plumbing ----
     let mut graph_jobs: Vec<GraphJob> = Vec::new();
-    let mut enc_rx: Vec<Vec<Option<Receiver<EncMsg>>>> = Vec::new();
+    let mut enc_rx: Vec<Vec<Option<BatchRx<EncMsg>>>> = Vec::new();
     // remember which input stream is the (single) source of each graph for metadata
     let mut graph_src: Vec<Option<(usize, usize)>> = Vec::new();
     for gp in graphs {
@@ -2329,16 +2521,16 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         let mut in_streams = Vec::new();
         for &(f, s) in &g_inputs {
             let cap = if inputs[f].streams[s].media_type() == MediaType::Video { 8 } else { 32 };
-            let (tx, rx) = bounded::<Frame>(cap);
-            dec_sinks[f][s].push(tx);
+            let (tx, rx) = batch_channel::<Frame>(cap);
+            dec_sinks[f][s].push(BatchTx::new(tx));
             in_rx.push(rx);
             in_streams.push(inputs[f].streams[s].clone());
         }
         let mut out_tx = Vec::new();
         let mut rxs = Vec::new();
         for _ in 0..g_outputs.len() {
-            let (tx, rx) = bounded::<EncMsg>(8);
-            out_tx.push(tx);
+            let (tx, rx) = batch_channel::<EncMsg>(8);
+            out_tx.push(BatchTx::new(tx));
             rxs.push(Some(rx));
         }
         graph_src.push(if g_inputs.len() == 1 { Some(g_inputs[0]) } else { None });
@@ -2348,6 +2540,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     }
 
     // ---- output streams: encoders and copy routes ----
+    // `(input file, stream)` of the decoders whose pictures nobody reads.
+    let mut drop_pictures: Vec<(usize, usize)> = Vec::new();
     let mut primary_video_assigned = false;
     for o in &outputs {
         for (si, st) in o.streams.iter().enumerate() {
@@ -2380,7 +2574,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                     out_st.disposition = disp;
                     out_st.duration = src.duration;
                     out_st.nb_frames = src.nb_frames;
-                    let _ = tx.send(MuxMsg::Ready(si, Box::new(out_st)));
+                    let _ = tx.send(Batch::One(MuxMsg::Ready(si, Box::new(out_st))));
                     routes[file][stream].push(Route::Copy(Box::new(CopyRoute {
                         tx,
                         out_index: si,
@@ -2418,8 +2612,22 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                     }
                     let threads = o.fo.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
                     // The null muxer throws the picture away: do not pack it into a packet first.
-                    if o.format.name == "null" && enc.name == "rawvideo" {
+                    let discard = o.format.name == "null" && enc.name == "rawvideo";
+                    if discard {
                         options.set("discard", "1");
+                    }
+                    let mut tx = BatchTx::new(tx);
+                    // When this encoder is all that a decoder works for, and the graph in
+                    // between only passes frames on, the pictures are dropped at the decoder
+                    // (`DecJob::drop_pictures`) and what is left of the frames travels in groups.
+                    if discard && !options.contains("chunks") && graph_jobs[graph].graph.is_passthrough() {
+                        let (f, s) = graph_jobs[graph].in_ids[0];
+                        if dec_sinks[f][s].len() == 1 {
+                            drop_pictures.push((f, s));
+                            dec_sinks[f][s][0].limit = BATCH;
+                            graph_jobs[graph].out_tx[pad].limit = BATCH;
+                            tx.limit = BATCH;
+                        }
                     }
                     let job = EncJob {
                         label: format!("out#{}:{}/{}", o.index, si, enc.name),
@@ -2598,13 +2806,19 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
             } else {
                 256
             };
-            let (tx, rx) = bounded::<Packet>(cap);
+            // The decoder takes up to half of the queue at a time, so that a demuxer waiting
+            // on the full queue is woken once per group of packets, not once per packet.
+            // Half of the packets wait in the channel, half with the decoder: `cap` in all.
+            let ahead = cap / 2;
+            let (tx, mut rx) = batch_channel::<Packet>(cap - ahead);
+            rx.ahead = ahead;
             routes[f][s].push(Route::Decode(tx));
             let job = DecJob {
                 label: format!("in#{f}:{s}/{}", stream.params.codec_id),
                 stream,
                 end_us: inp.end_us,
                 trim_start: inp.seeking,
+                drop_pictures: drop_pictures.contains(&(f, s)),
             };
             let sinks = std::mem::take(sinks);
             let name = format!("dec:{}", job.label);
