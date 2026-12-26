@@ -68,6 +68,12 @@ pub struct StreamInfo {
     pub color_primaries: Option<&'static str>,
     pub chroma_location: Option<&'static str>,
     pub field_order: Option<&'static str>,
+    /// Colour range and space of the decoded frames where they differ from the stream's.
+    pub frame_color: Option<(&'static str, &'static str)>,
+    /// Size of a packet as ffmpeg's demuxer makes it, when it is not the payload's.
+    pub packet_size: Option<usize>,
+    /// The demuxer marks no packet as a key frame.
+    pub no_key_flag: bool,
     /// Reference frames, printed once the stream has been decoded.
     pub refs: i64,
     pub sample_fmt: Option<&'static str>,
@@ -160,6 +166,8 @@ pub struct FormatInfo {
     pub tags: Vec<(String, String)>,
     /// Stream ids are meaningful in this container (`[0x1]`).
     pub show_ids: bool,
+    /// `bit_rate` is final even when it is unknown.
+    pub bit_rate_fixed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -184,7 +192,7 @@ pub struct ChapterInfo {
 #[derive(Clone, Debug, Default)]
 pub struct Media {
     /// What ffmpeg's demuxer says while it analyzes the file.
-    pub warnings: Vec<String>,
+    pub warnings: Vec<(u8, String)>,
     pub format: FormatInfo,
     pub streams: Vec<StreamInfo>,
     pub programs: Vec<ProgramInfo>,
@@ -238,7 +246,8 @@ fn ff_format(desc: &FormatDesc, url: &str, first: Option<CodecId>) -> (String, S
             let pattern = url.contains('%') || url.contains('*') || url.contains('?');
             let pipe = match first {
                 _ if pattern => None,
-                Some(CodecId::Png) if ext == "png" => Some(("png_pipe", "piped png sequence")),
+                Some(CodecId::Png) if ext == "png" || ext.is_empty() => Some(("png_pipe", "piped png sequence")),
+                Some(CodecId::Mjpeg) if ext.is_empty() => Some(("jpeg_pipe", "piped jpeg sequence")),
                 Some(CodecId::Bmp) => Some(("bmp_pipe", "piped bmp sequence")),
                 Some(CodecId::WebP) => Some(("webp_pipe", "piped webp sequence")),
                 Some(CodecId::Tiff) => Some(("tiff_pipe", "piped tiff sequence")),
@@ -250,6 +259,7 @@ fn ff_format(desc: &FormatDesc, url: &str, first: Option<CodecId>) -> (String, S
                 _ => None,
             };
             match pipe {
+                Some(("jpeg_pipe", l)) => ("jpeg_pipe", l, false, 26),
                 Some((n, l)) => (n, l, false, 99),
                 None => ("image2", "image2 sequence", false, 50),
             }
@@ -584,6 +594,12 @@ fn h264_details(info: &mut StreamInfo, s: &Stream, first: &[u8], scan_reorder: i
         // three byte start code and the zero bytes that follow it.
         let source = if first.is_empty() { p.extradata.as_slice() } else { first };
         let mut size = 0;
+        let mut collected = Vec::new();
+        let mut collect = |nal: &[u8], raw: usize| {
+            collected.extend_from_slice(&[0, 0, 1]);
+            collected.extend_from_slice(nal);
+            collected.resize(collected.len() + raw.saturating_sub(nal.len()), 0);
+        };
         for (nal, raw) in h264::annexb_raw_nals(source) {
             match nal[0] & 0x1f {
                 7 => {
@@ -591,8 +607,12 @@ fn h264_details(info: &mut StreamInfo, s: &Stream, first: &[u8], scan_reorder: i
                         sps_nal = Some(nal.to_vec());
                     }
                     size += 3 + raw;
+                    collect(nal, raw);
                 }
-                8 => size += 3 + raw,
+                8 => {
+                    size += 3 + raw;
+                    collect(nal, raw);
+                }
                 _ => {}
             }
         }
@@ -606,6 +626,7 @@ fn h264_details(info: &mut StreamInfo, s: &Stream, first: &[u8], scan_reorder: i
         }
         if size > 0 {
             info.extradata_size = size;
+            info.extradata = collected;
         }
     }
     info.field_order = Some("progressive");
@@ -829,6 +850,9 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
         color_primaries: color_name(&PRIMARIES, p.color.primaries as u32),
         chroma_location: None,
         field_order: None,
+        frame_color: None,
+        packet_size: None,
+        no_key_flag: false,
         refs: 0,
         sample_fmt: None,
         sample_rate: p.sample_rate,
@@ -979,6 +1003,7 @@ pub fn analyze(url: &str, format: &FormatDesc, d: &dyn Demuxer, options: &fffmpe
             probe_score,
             tags: d.metadata().iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             show_ids,
+            bit_rate_fixed: false,
         },
         streams: infos,
         programs: Vec::new(),
@@ -995,12 +1020,12 @@ pub fn analyze(url: &str, format: &FormatDesc, d: &dyn Demuxer, options: &fffmpe
             })
             .collect(),
     };
-    super::quirks::apply(&mut media, url, format, d, &streams, scanned.as_ref());
+    super::quirks::apply(&mut media, url, format, d, &streams, scanned.as_ref(), options);
     let f = &mut media.format;
     if f.start_time.is_none() {
         f.start_time = media.streams.iter().filter_map(|s| s.start_us()).min();
     }
-    if f.bit_rate.is_none() {
+    if f.bit_rate.is_none() && !f.bit_rate_fixed {
         f.bit_rate = match (f.size, f.duration) {
             (Some(size), Some(dur)) if dur > 0 => Some((size as f64 * 8.0 * 1e6 / dur as f64) as i64),
             _ => None,

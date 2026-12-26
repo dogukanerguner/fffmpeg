@@ -112,7 +112,7 @@ struct Cli {
     count_packets: bool,
     no_private: bool,
     bitexact: bool,
-    read_intervals: Option<String>,
+    intervals: Option<Vec<Interval>>,
     output: Option<String>,
     print_filename: Option<String>,
     hide_banner: bool,
@@ -141,7 +141,7 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
                     "Argument '{a}' provided as input filename, but '{first}' was already specified."
                 )));
             }
-            c.input = Some(if a == "-" { "pipe:0".into() } else { a.clone() });
+            c.input = Some(a.clone());
             continue;
         }
         let name = a[1..].strip_prefix('-').filter(|n| *n == "help").unwrap_or(&a[1..]);
@@ -212,23 +212,30 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
                         _ => return Err(bad("")),
                     }
                 }
-                "read_intervals" => c.read_intervals = Some(v),
-                "i" => {
-                    if let Some(first) = &c.input {
-                        return Err(fatal(format!(
-                            "Argument '{v}' provided as input filename, but '{first}' was already specified."
-                        )));
+                "read_intervals" => match parse_intervals(&v) {
+                    Ok(list) => c.intervals = Some(list),
+                    Err(e) => return Err(bad(&e)),
+                },
+                "i" => match &c.input {
+                    // ffprobe reports this and goes on with the first
+                    Some(first) => {
+                        log_error!("Argument '{v}' provided as input filename, but '{first}' was already specified.")
                     }
-                    c.input = Some(if v == "-" { "pipe:0".into() } else { v });
-                }
+                    None => c.input = Some(v),
+                },
                 "o" => c.output = Some(v),
                 "print_filename" => c.print_filename = Some(v),
                 "loglevel" | "v" => match log::parse_level(&v) {
                     Some(l) => log::set_level(l),
                     None => {
-                        return Err(bad(&format!(
+                        // ffprobe looks at the log level twice: before anything else, and
+                        // again with the other options after its banner
+                        let list = format!(
                             "Invalid loglevel \"{v}\". Possible levels are numbers or:\n\"quiet\"\n\"panic\"\n\"fatal\"\n\"error\"\n\"warning\"\n\"info\"\n\"verbose\"\n\"debug\"\n\"trace\"\nPossible flags are:\n\"repeat\"\n\"level\"\n\"time\"\n\"datetime\""
-                        )))
+                        );
+                        let hide = args.iter().any(|a| a == "-hide_banner");
+                        let banner = if hide { String::new() } else { format!("{}\n", banner_line()) };
+                        return Err(bad(&format!("{list}\n{banner}{list}")));
                     }
                 },
                 _ => {}
@@ -280,10 +287,11 @@ fn parse_args(args: &[String]) -> Result<Cli, Early> {
             "count_packets" => on(&mut c.count_packets),
             "show_private_data" | "private" => c.no_private = negated,
             "bitexact" => on(&mut c.bitexact),
-            "show_log" | "analyze_frames" | "find_stream_info" | "report" | "sections" => {
-                if name == "show_log" {
-                    i += 1;
-                }
+            "sections" => return Err(Early::Exit(include_str!("sections.txt").to_string())),
+            // the default; `-nofind_stream_info` would need a second, poorer analysis
+            "find_stream_info" if !negated => {}
+            "find_stream_info" | "show_log" | "analyze_frames" | "report" => {
+                return Err(fatal(format!("Option '{}' is not supported by fffprobe", &a[1..])));
             }
             _ => {
                 // An option of the demuxer or the decoders (`-skip_frame nokey`, `-ar 44100`).
@@ -324,6 +332,7 @@ fn is_flag(name: &str) -> bool {
             | "show_private_data"
             | "private"
             | "bitexact"
+            | "find_stream_info"
     )
 }
 
@@ -336,10 +345,18 @@ fn stdout_writer(path: Option<&str>) -> Result<Box<dyn std::io::Write>, String> 
     match path {
         Some(p) => match std::fs::File::create(p) {
             Ok(f) => Ok(Box::new(std::io::BufWriter::new(f))),
-            Err(e) => Err(format!("Failed to open output '{p}' with error: {e}")),
+            Err(e) => {
+                let text = e.to_string();
+                let text = text.split(" (os error").next().unwrap_or(&text);
+                Err(format!("Failed to open output '{p}' with error: {text}"))
+            }
         },
         None => Ok(Box::new(std::io::BufWriter::with_capacity(1 << 16, std::io::stdout()))),
     }
+}
+
+fn banner_line() -> String {
+    format!("fffprobe version {VERSION} — Fast, Forward, Fearless. Written in Rust.")
 }
 
 /// Run `fffprobe` with the arguments after the program name; returns the exit status.
@@ -347,8 +364,12 @@ pub fn main(args: &[String]) -> u8 {
     let cli = match parse_args(args) {
         Ok(c) => c,
         Err(Early::Exit(text)) => {
-            print!("{text}");
-            return 0;
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            return match out.write_all(text.as_bytes()).and_then(|_| out.flush()) {
+                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => 141,
+                _ => 0,
+            };
         }
         Err(Early::Fail(msg)) => {
             // ffmpeg logs these as fatal
@@ -359,7 +380,7 @@ pub fn main(args: &[String]) -> u8 {
         }
     };
     if !cli.hide_banner && log::enabled(log::INFO) {
-        eprintln!("fffprobe version {VERSION} — Fast, Forward, Fearless. Written in Rust.");
+        eprintln!("{}", banner_line());
     }
     let out = match stdout_writer(cli.output.as_deref()) {
         Ok(o) => o,
@@ -421,6 +442,10 @@ pub fn main(args: &[String]) -> u8 {
     }
     w.footer();
     w.flush();
+    if w.broken_pipe() {
+        // what the shell reports for a program killed by SIGPIPE
+        return 141;
+    }
     failed as u8
 }
 
@@ -428,7 +453,7 @@ fn show_program_version(w: &mut Writer) {
     w.header(Sec::ProgramVersion);
     w.str("version", VERSION);
     w.str("copyright", "Copyright (c) the FFFmpeg developers");
-    w.str("compiler_ident", concat!("rustc ", env!("CARGO_PKG_RUST_VERSION")));
+    w.str("compiler_ident", "rustc");
     w.str("configuration", "");
     w.footer();
 }
@@ -599,8 +624,8 @@ fn show_stream(w: &mut Writer, cli: &Cli, s: &StreamInfo, in_program: bool, deco
             named(w, "color_primaries", s.color_primaries, "unknown");
             named(w, "chroma_location", s.chroma_location, "unspecified");
             named(w, "field_order", s.field_order, "unknown");
-            if decoded && s.refs > 0 {
-                w.int("refs", s.refs);
+            if decoded {
+                w.int("refs", s.refs.max(1));
             }
         }
         MediaType::Audio => {
@@ -668,7 +693,7 @@ fn show_stream(w: &mut Writer, cli: &Cli, s: &StreamInfo, in_program: bool, deco
         Some(n) => w.str("nb_read_packets", &n.to_string()),
         None => w.opt("nb_read_packets", "N/A"),
     }
-    if cli.show_data && s.extradata_size > 0 {
+    if cli.show_data {
         w.str("extradata", &hexdump(&s.extradata));
     }
     if s.extradata_size > 0 {
@@ -737,12 +762,13 @@ fn show_packet(w: &mut Writer, cli: &Cli, p: &Packet, s: &StreamInfo, side: &Pac
     let dur = (p.duration != 0).then_some(p.duration);
     w.ts("duration", dur);
     w.time("duration_time", dur, tb);
-    w.val("size", p.data.len() as i64, Unit::Byte);
+    w.val("size", s.packet_size.unwrap_or(p.data.len()) as i64, Unit::Byte);
     match p.pos {
         Some(pos) => w.str("pos", &pos.to_string()),
         None => w.opt("pos", "N/A"),
     }
-    let flags = format!("{}{}_", if p.key { 'K' } else { '_' }, if side.discard { 'D' } else { '_' });
+    let key = p.key && !s.no_key_flag;
+    let flags = format!("{}{}_", if key { 'K' } else { '_' }, if side.discard { 'D' } else { '_' });
     w.str("flags", &flags);
     if cli.show_data {
         w.str("data", &hexdump(&p.data));
@@ -830,7 +856,7 @@ fn show_frame(w: &mut Writer, f: &FrameOut, s: &StreamInfo) {
         None => w.opt("pkt_pos", "N/A"),
     }
     if f.pkt_size > 0 {
-        w.val("pkt_size", f.pkt_size as i64, Unit::Byte);
+        w.val("pkt_size", s.packet_size.unwrap_or(f.pkt_size) as i64, Unit::Byte);
     } else {
         w.opt("pkt_size", "N/A");
     }
@@ -859,8 +885,12 @@ fn show_frame(w: &mut Writer, f: &FrameOut, s: &StreamInfo) {
                 Some(v) => w.str(key, v),
                 None => w.opt(key, none),
             };
-            named(w, "color_range", s.color_range, "unknown");
-            named(w, "color_space", s.color_space, "unknown");
+            let (range, space) = match s.frame_color {
+                Some((r, sp)) => (Some(r), Some(sp)),
+                None => (s.color_range, s.color_space),
+            };
+            named(w, "color_range", range, "unknown");
+            named(w, "color_space", space, "unknown");
             named(w, "color_primaries", s.color_primaries, "unknown");
             named(w, "color_transfer", s.color_transfer, "unknown");
             named(w, "chroma_location", s.chroma_location, "unspecified");
@@ -900,7 +930,7 @@ fn show_frame(w: &mut Writer, f: &FrameOut, s: &StreamInfo) {
 
 /// One `-read_intervals` interval.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Interval {
+pub struct Interval {
     start: Option<i64>,
     start_is_offset: bool,
     end: Option<i64>,
@@ -909,26 +939,52 @@ struct Interval {
     end_is_count: bool,
 }
 
+/// `%g` of a time in seconds, as ffmpeg prints timestamps in messages.
+fn time_text(us: i64) -> String {
+    let v = us as f64 / 1e6;
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-" {
+        "0".into()
+    } else {
+        s.to_string()
+    }
+}
+
+impl Interval {
+    fn start_text(&self) -> String {
+        match self.start {
+            Some(s) => format!("{}{}", if self.start_is_offset { "+" } else { "" }, time_text(s)),
+            None => "N/A".into(),
+        }
+    }
+    fn end_text(&self) -> String {
+        match self.end {
+            Some(e) if self.end_is_count => format!("{}#{e}", if self.end_is_offset { "+" } else { "" }),
+            Some(e) => format!("{}{}", if self.end_is_offset { "+" } else { "" }, time_text(e)),
+            None => "N/A".into(),
+        }
+    }
+}
+
 fn parse_intervals(spec: &str) -> Result<Vec<Interval>, String> {
     let mut out = Vec::new();
     for (n, part) in spec.split(',').enumerate() {
+        let failed = |why: String| format!("{why}\nError parsing read interval #{n} '{part}'");
         let mut iv = Interval::default();
         let (start, end) = match part.split_once('%') {
             Some((s, e)) => (s, Some(e)),
             None => (part, None),
-        };
-        let bad = |what: &str| {
-            format!(
-                "Invalid interval {what} specification '{what_spec}'",
-                what_spec = if what == "start" { start } else { end.unwrap_or("") }
-            )
         };
         if !start.is_empty() {
             let (s, off) = match start.strip_prefix('+') {
                 Some(s) => (s, true),
                 None => (start, false),
             };
-            iv.start = Some(fffmpeg_core::rational::parse_time(s).ok_or_else(|| bad("start"))?);
+            iv.start = Some(
+                fffmpeg_core::rational::parse_time(s)
+                    .ok_or_else(|| failed(format!("Invalid interval start specification '{s}'")))?,
+            );
             iv.start_is_offset = off;
         }
         if let Some(e) = end.filter(|e| !e.is_empty()) {
@@ -938,17 +994,22 @@ fn parse_intervals(spec: &str) -> Result<Vec<Interval>, String> {
             };
             iv.end_is_offset = off;
             if let (true, Some(count)) = (off, e.strip_prefix('#')) {
-                iv.end = Some(
-                    count
-                        .parse::<i64>()
-                        .map_err(|_| format!("Invalid or negative value '{count}' for duration number of frames"))?,
-                );
                 iv.end_is_count = true;
+                iv.end = Some(match count.parse::<i64>() {
+                    Ok(c) if c >= 0 => c,
+                    // ffprobe reports this and reads nothing in the interval
+                    _ => {
+                        log_error!("Invalid or negative value '{count}' for duration number of frames");
+                        0
+                    }
+                });
             } else {
-                iv.end = Some(fffmpeg_core::rational::parse_time(e).ok_or_else(|| bad("end"))?);
+                iv.end = Some(
+                    fffmpeg_core::rational::parse_time(e)
+                        .ok_or_else(|| failed(format!("Invalid interval end/duration specification '{e}'")))?,
+                );
             }
         }
-        let _ = n;
         out.push(iv);
     }
     Ok(out)
@@ -971,6 +1032,10 @@ struct Reader<'a> {
     held: Vec<Option<fffmpeg_core::Packet>>,
     hold: bool,
     drained: bool,
+    text_subtitles: bool,
+    wait_video: bool,
+    raw_aac: bool,
+    aac_rate: Vec<i64>,
 }
 
 impl Reader<'_> {
@@ -1032,17 +1097,29 @@ impl Reader<'_> {
             } else {
                 s
             };
-            if let Err(e) = d.seek(target) {
-                log_error!("Could not seek to position {:.6}: {e}", target as f64 / 1e6);
-                return Err(Failure::from_error(&e));
+            // ffmpeg cannot seek in these: no index and no way to guess a position
+            let unseekable = matches!(
+                self.media.format.format_name.as_str(),
+                "h264" | "hevc" | "m4v" | "mpegvideo" | "image2" | "mjpeg"
+            );
+            let sought = if unseekable {
+                Err(Failure { code: -1, text: "Operation not permitted".into() })
+            } else {
+                d.seek(target).map_err(|e| Failure::from_error(&e))
+            };
+            if let Err(f) = sought {
+                log_error!("Could not seek to position {target}: {}", f.text);
+                return Err(f);
             }
+            let video = self.media.streams.iter().any(|s| s.media == MediaType::Video && !s.hidden);
             for (i, dec) in self.decoders.iter_mut().enumerate() {
-                dec.reset();
-                self.packet_state[i].after_seek();
+                dec.reset(&self.media.streams[i], &self.media.format.format_name);
+                self.packet_state[i].after_seek(&self.media.streams[i], target, video);
             }
             self.held.iter_mut().for_each(|h| *h = None);
             self.drained = false;
-            start = Some(target);
+            // ffmpeg's Matroska demuxer resumes at the video key frame the cues point to
+            self.wait_video = video && self.media.format.format_name == "matroska,webm";
         }
         let mut end = if iv.end_is_offset { None } else { iv.end };
         let mut count = 0i64;
@@ -1060,10 +1137,22 @@ impl Reader<'_> {
                 }
             };
             let i = p.stream_index;
-            if i >= self.selected.len() || !self.selected[i] {
+            if i >= self.selected.len() {
+                continue;
+            }
+            if self.wait_video {
+                if self.media.streams[i].media != MediaType::Video {
+                    continue;
+                }
+                self.wait_video = false;
+            }
+            if !self.selected[i] {
                 continue;
             }
             let (p, side) = self.packet_state[i].next(p, &self.media.streams[i]);
+            if self.packet_state[i].before_seek_point(&p) {
+                continue;
+            }
             let tb = self.media.streams[i].time_base;
             if let Some(t) = p.pts.or(p.dts) {
                 self.cur_ts = Some(info::rescale_near(t, tb));
@@ -1085,6 +1174,18 @@ impl Reader<'_> {
             }
             count += 1;
             self.nb_packets[i] += 1;
+            {
+                // what the demuxer learns while the packets go by
+                let st = &mut self.media.streams[i];
+                if st.media == MediaType::Subtitle && st.start_pts.is_none() && self.text_subtitles {
+                    st.start_pts = p.pts;
+                }
+                if self.raw_aac && st.sample_rate > 0 {
+                    let bits = p.data.len() as i64 * 8 * st.sample_rate as i64 / 1024;
+                    self.aac_rate[i] += (bits - self.aac_rate[i]) / self.nb_packets[i] as i64;
+                    st.bit_rate = Some(self.aac_rate[i]);
+                }
+            }
             if self.show_packets {
                 show_packet(w, self.cli, &p, &self.media.streams[i], &side);
             }
@@ -1112,7 +1213,10 @@ fn select_streams(spec: Option<&str>, media: &Media) -> Result<Vec<bool>, String
     let valid = matches!(first, "v" | "V" | "a" | "s" | "d" | "t" | "p" | "i" | "m" | "u" | "")
         || first.parse::<usize>().is_ok();
     if !valid {
-        return Err(format!("Invalid stream specifier: {spec}."));
+        return Err(format!(
+            "[{} @ {:p}] Invalid stream specifier: {spec}.",
+            media.format.format_name, media as *const Media
+        ));
     }
     let mut out = vec![false; n];
     for i in 0..n {
@@ -1166,7 +1270,9 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
             }
         }
     }
-    let opened = super::open::open(url, cli.format.as_deref(), &options);
+    let sel = &cli.sel;
+    let packets = sel.wants(Sec::Packets) || sel.wants(Sec::Frames) || cli.count_frames || cli.count_packets;
+    let opened = super::open::open(url, cli.format.as_deref(), &options, packets);
     let (desc, mut demuxer, probe_url) = match opened {
         Ok(v) => v,
         Err(f) => {
@@ -1175,12 +1281,18 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
         }
     };
     let mut media = info::analyze(&probe_url, desc, demuxer.as_ref(), &options);
+    // ffprobe reads `-` through its fd: protocol
+    let url = if url == "-" { "fd:" } else { url };
     media.format.filename = url.to_string();
     if probe_url != url {
-        // read from a pipe: ffmpeg does not know the size
-        media.format.size = None;
         super::quirks::piped(&mut media);
     }
+    for (level, text) in &media.warnings {
+        if log::enabled(*level) {
+            eprintln!("{text}");
+        }
+    }
+    media.warnings.clear();
     if log::enabled(log::INFO) {
         eprint!("{}", super::dump_media(0, url, &media));
     }
@@ -1204,14 +1316,7 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
     let read_packets = show_packets || cli.count_packets;
     let mut result = Ok(());
     if read_frames || read_packets {
-        let intervals = match cli.read_intervals.as_deref().map(parse_intervals) {
-            None => vec![Interval::default()],
-            Some(Ok(v)) => v,
-            Some(Err(e)) => {
-                log_error!("{e}");
-                return Err(Failure::invalid_argument());
-            }
-        };
+        let intervals = cli.intervals.clone().unwrap_or_else(|| vec![Interval::default()]);
         let n = media.streams.len();
         let skip_nokey = options.get("skip_frame").is_some_and(|v| v == "nokey");
         let mut reader = Reader {
@@ -1232,6 +1337,10 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
             held: vec![None; n],
             hold: media.format.format_name == "mpegts",
             drained: false,
+            text_subtitles: matches!(desc.name, "srt" | "ass" | "webvtt" | "subviewer" | "microdvd"),
+            wait_video: false,
+            raw_aac: desc.name == "aac",
+            aac_rate: vec![0; n],
             media: &mut media,
         };
         if show_frames || show_packets {
@@ -1243,8 +1352,9 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
                 Sec::Frames
             });
         }
-        for iv in &intervals {
+        for (n, iv) in intervals.iter().enumerate() {
             if let Err(f) = reader.interval(w, demuxer.as_mut(), iv) {
+                log_error!("Could not read packets in interval id:{n} start:{} end:{}", iv.start_text(), iv.end_text());
                 result = Err(f);
                 break;
             }
@@ -1254,11 +1364,12 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
         }
         let (np, nf) = (reader.nb_packets, reader.nb_frames);
         for (i, s) in media.streams.iter_mut().enumerate() {
+            // ffprobe prints N/A for a count of zero
             if read_packets {
-                s.nb_read_packets = Some(np[i]);
+                s.nb_read_packets = Some(np[i]).filter(|n| *n > 0);
             }
             if read_frames {
-                s.nb_read_frames = Some(nf[i]);
+                s.nb_read_frames = Some(nf[i]).filter(|n| *n > 0);
             }
         }
     }

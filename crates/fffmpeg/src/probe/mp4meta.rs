@@ -21,7 +21,7 @@ pub struct Track {
     /// Sum of the sample sizes.
     pub bytes: u64,
     /// Bytes of the sample description after its header.
-    pub extradata_size: usize,
+    pub extradata: Vec<u8>,
     pub enabled: bool,
 }
 
@@ -123,7 +123,7 @@ fn track(body: &[u8], quicktime: bool) -> Option<Track> {
     if let Some(stsd) = find(&stbl, b"stsd") {
         if let Some((kind, entry)) = boxes(stsd.get(8..).unwrap_or(&[])).first() {
             t.fourcc = *kind;
-            t.extradata_size = entry.len().saturating_sub(8);
+            t.extradata = entry.get(8..).unwrap_or(&[]).to_vec();
             if entry.len() >= 16 && (&t.handler == b"vide" || &t.handler == b"soun") {
                 t.vendor.copy_from_slice(&entry[12..16]);
             }

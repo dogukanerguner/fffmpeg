@@ -241,7 +241,7 @@ fn dump_stream(out: &mut String, index: usize, s: &StreamInfo, show_ids: bool) {
 pub fn dump_media(index: usize, url: &str, m: &Media) -> String {
     let mut out = String::new();
     let f = &m.format;
-    for w in &m.warnings {
+    for (_, w) in &m.warnings {
         let _ = writeln!(out, "{w}");
     }
     let _ = writeln!(out, "Input #{index}, {}, from '{url}':", f.format_name);

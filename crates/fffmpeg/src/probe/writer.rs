@@ -212,25 +212,27 @@ impl Selection {
     /// `-show_entries` argument. Returns the name of a section that does not exist.
     pub fn parse_entries(&mut self, spec: &str) -> Result<(), String> {
         for part in spec.split(':') {
-            if part.is_empty() {
-                continue;
-            }
+            let part = part.trim_matches(|c: char| c == ' ' || c == '\t' || c == '\n');
             let (name, keys) = match part.split_once('=') {
-                Some((n, k)) => (n, k),
-                None => (part, ""),
+                Some((n, k)) => (n.trim(), Some(k)),
+                None => (part, None),
             };
-            let keys: Vec<&str> = keys.split(',').filter(|k| !k.is_empty()).collect();
+            let list: Vec<&str> = keys.unwrap_or("").split(',').map(str::trim).filter(|k| !k.is_empty()).collect();
             let mut found = false;
             for d in DEFS.iter() {
                 if d.name != name && (d.unique.is_empty() || d.unique != name) {
                     continue;
                 }
                 found = true;
-                if keys.is_empty() {
-                    self.show_all(d.id);
-                } else {
-                    for k in &keys {
-                        self.entries[d.id as usize].push(k.to_string());
+                match keys {
+                    // the section and everything below it
+                    None => self.show_all(d.id),
+                    // only these entries; `section=` alone selects nothing
+                    Some(_) => {
+                        self.all[d.id as usize] = false;
+                        for k in &list {
+                            self.entries[d.id as usize].push(k.to_string());
+                        }
                     }
                 }
             }
@@ -304,6 +306,7 @@ pub struct Writer<'a> {
     levels: Vec<Level>,
     nb_packet: usize,
     nb_frame: usize,
+    nb_subtitle: usize,
     // default
     nokey: bool,
     noprint_wrappers: bool,
@@ -320,6 +323,7 @@ pub struct Writer<'a> {
     within_tag: bool,
     fully_qualified: bool,
     failed: bool,
+    broken_pipe: bool,
 }
 
 fn bool_opt(v: &str) -> Option<bool> {
@@ -387,6 +391,7 @@ impl<'a> Writer<'a> {
             levels: Vec::new(),
             nb_packet: 0,
             nb_frame: 0,
+            nb_subtitle: 0,
             nokey: csv,
             noprint_wrappers: false,
             sep: if csv {
@@ -404,6 +409,7 @@ impl<'a> Writer<'a> {
             within_tag: false,
             fully_qualified: false,
             failed: false,
+            broken_pipe: false,
         };
         for (k, v) in split_opts(opts) {
             let flag = || bool_opt(&v).ok_or_else(|| format!("Unable to parse option value \"{v}\" as boolean"));
@@ -417,6 +423,12 @@ impl<'a> Writer<'a> {
                     true
                 }
                 (Kind::Compact, "item_sep" | "s") => {
+                    if v.is_empty() {
+                        return Err(format!(
+                            "[{name} @ {:p}] Failed to parse option string '{opts}' provided to textformat context",
+                            sel as *const Selection
+                        ));
+                    }
                     if v.chars().count() != 1 {
                         return Err(format!("Item separator '{v}' specified, but must contain a single character"));
                     }
@@ -468,7 +480,10 @@ impl<'a> Writer<'a> {
                 _ => false,
             };
             if !known {
-                return Err(format!("Option '{k}' not found"));
+                return Err(format!(
+                    "[{name} @ {:p}] Failed to set option '{k}' with value '{v}' provided to textformat context",
+                    sel as *const Selection
+                ));
             }
         }
         Ok(w)
@@ -485,14 +500,28 @@ impl<'a> Writer<'a> {
     }
 
     fn put(&mut self, s: &str) {
-        if !self.failed && self.out.write_all(s.as_bytes()).is_err() {
-            self.failed = true;
+        if !self.failed {
+            if let Err(e) = self.out.write_all(s.as_bytes()) {
+                self.fail(&e);
+            }
         }
     }
 
+    fn fail(&mut self, e: &std::io::Error) {
+        self.failed = true;
+        self.broken_pipe = e.kind() == std::io::ErrorKind::BrokenPipe;
+    }
+
+    /// The reader of our output went away: a C program dies of SIGPIPE then.
+    pub fn broken_pipe(&self) -> bool {
+        self.broken_pipe
+    }
+
     pub fn flush(&mut self) {
-        if self.out.flush().is_err() {
-            self.failed = true;
+        if !self.failed {
+            if let Err(e) = self.out.flush() {
+                self.fail(&e);
+            }
         }
     }
 
@@ -648,7 +677,7 @@ impl<'a> Writer<'a> {
                 let Some((psec, pn, _)) = parent else {
                     let q = if self.fully_qualified { "ffprobe:" } else { "" };
                     let ns = if self.fully_qualified {
-                        " xmlns:ffprobe=\"http://www.ffmpeg.org/schema/ffprobe\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:schemaLocation=\"http://www.ffmpeg.org/schema/ffprobe ffprobe.xsd\""
+                        " xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:ffprobe=\"http://www.ffmpeg.org/schema/ffprobe\" xsi:schemaLocation=\"http://www.ffmpeg.org/schema/ffprobe ffprobe.xsd\""
                     } else {
                         ""
                     };
@@ -683,10 +712,10 @@ impl<'a> Writer<'a> {
 
     fn index_in_parent(&self, psec: Sec, sec: Sec, nb_item: usize) -> usize {
         if psec.is(NUMBERED_BY_TYPE) {
-            if sec == Sec::Packet {
-                self.nb_packet
-            } else {
-                self.nb_frame
+            match sec {
+                Sec::Packet => self.nb_packet,
+                Sec::Subtitle => self.nb_subtitle,
+                _ => self.nb_frame,
             }
         } else {
             nb_item
@@ -701,14 +730,15 @@ impl<'a> Writer<'a> {
         if level > 0 {
             self.levels[level - 1].nb_item += 1;
             if psec.is_some_and(|p| p.is(NUMBERED_BY_TYPE)) {
-                if sec == Sec::Packet {
-                    self.nb_packet += 1;
-                } else {
-                    self.nb_frame += 1;
+                match sec {
+                    Sec::Packet => self.nb_packet += 1,
+                    Sec::Subtitle => self.nb_subtitle += 1,
+                    _ => self.nb_frame += 1,
                 }
             }
         }
         let d = sec.def();
+        let live = matches!(sec, Sec::Packet | Sec::Frame | Sec::Subtitle);
         match self.kind {
             Kind::Default => {
                 if !self.noprint_wrappers && !nested && !sec.container() && level > 0 {
@@ -758,7 +788,8 @@ impl<'a> Writer<'a> {
             }
         }
         self.levels.pop();
-        if self.levels.is_empty() {
+        // packets and frames go out as they are read, so that the output can be followed
+        if self.levels.is_empty() || live {
             self.flush();
         }
     }
@@ -768,7 +799,8 @@ impl<'a> Writer<'a> {
     }
 
     fn field(&mut self, key: &str, text: &str, is_int: bool) {
-        if !self.shown(key) {
+        // ffprobe 8 prints no field at all with `-show_optional_fields never`
+        if !self.shown(key) || self.values.optional_fields == Some(false) {
             return;
         }
         let level = self.levels.len() - 1;

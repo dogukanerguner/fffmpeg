@@ -27,6 +27,8 @@ pub struct PacketState {
     last_pos: Option<u64>,
     /// The last presentation times, sorted: ffmpeg derives missing decoding times from them.
     pts_buffer: Vec<Option<i64>>,
+    resume_at: Option<i64>,
+    sought: bool,
 }
 
 const ADTS_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -79,14 +81,34 @@ impl PacketState {
             start_skip: s.start_skip,
             last_pos: None,
             pts_buffer: vec![None; s.has_b_frames.clamp(0, 16) as usize + 1],
+            resume_at: None,
+            sought: false,
         }
     }
 
-    pub fn after_seek(&mut self) {
-        self.first = false;
-        self.start_skip = 0;
+    /// The demuxer was repositioned to `target` (microseconds).
+    pub fn after_seek(&mut self, s: &StreamInfo, target: i64, has_video: bool) {
+        // ffmpeg's MOV demuxer primes the decoder again when it resumes with the first sample
+        self.sought = true;
+        let reprime = self.format.starts_with("mov") && s.media == MediaType::Audio;
+        self.first = reprime;
+        self.start_skip = if reprime { s.start_skip } else { 0 };
         self.last_pos = None;
         self.pts_buffer.iter_mut().for_each(|t| *t = None);
+        // an audio file resumes with the frame that holds the position
+        self.resume_at = (!has_video && s.media == MediaType::Audio && s.time_base.is_valid())
+            .then(|| (target as i128 * s.time_base.den as i128 / (s.time_base.num as i128 * 1_000_000)) as i64);
+    }
+
+    /// Is this packet (already in the stream's time base) before the position sought?
+    pub fn before_seek_point(&mut self, p: &Packet) -> bool {
+        match (self.resume_at, p.pts) {
+            (Some(at), Some(pts)) if pts + p.duration.max(0) <= at => true,
+            _ => {
+                self.resume_at = None;
+                false
+            }
+        }
     }
 
     /// The packet as ffmpeg's demuxer delivers it, and its side data.
@@ -104,8 +126,8 @@ impl PacketState {
             }
             "avi" => p.pos = p.pos.map(|x| x + 8),
             "yuv4mpegpipe" => p.pos = p.pos.map(|x| x + 6),
-            "png_pipe" | "bmp_pipe" | "webp_pipe" | "tiff_pipe" | "ppm_pipe" | "pgm_pipe" | "pbm_pipe" | "pam_pipe"
-            | "qoi_pipe" => p.pos = p.pos.or(Some(0)),
+            "png_pipe" | "jpeg_pipe" | "bmp_pipe" | "webp_pipe" | "tiff_pipe" | "ppm_pipe" | "pgm_pipe"
+            | "pbm_pipe" | "pam_pipe" | "qoi_pipe" => p.pos = p.pos.or(Some(0)),
             "aac" | "mpegts" if s.codec_id == CodecId::Aac => {
                 let bare = !(p.data.len() > 2 && p.data[0] == 0xff && p.data[1] & 0xf6 == 0xf0);
                 if let (true, Some(h)) = (bare, adts_header(s, p.data.len())) {
@@ -131,7 +153,7 @@ impl PacketState {
         }
         if s.media == MediaType::Audio {
             let first = std::mem::replace(&mut self.first, false);
-            if first && self.start_skip > 0 {
+            if first && self.start_skip > 0 && (!self.sought || p.pts.is_some_and(|t| t < 0)) {
                 side.skip_samples = Some((self.start_skip, 0));
                 self.start_skip = 0;
             }
@@ -209,6 +231,7 @@ pub struct FrameMaker {
     skip_nokey: bool,
     nal_length_size: usize,
     annexb: bool,
+    reskip: i64,
 }
 
 impl FrameMaker {
@@ -221,12 +244,28 @@ impl FrameMaker {
             .and_then(|(_, v)| v.parse().ok())
             .filter(|n| (1..=4).contains(n))
             .unwrap_or(4);
-        let delay = if s.media == MediaType::Video && !skip_nokey { s.has_b_frames.max(0) as usize } else { 0 };
-        FrameMaker { delay, pending: Vec::new(), skip_nokey, nal_length_size, annexb }
+        let delay = if s.media == MediaType::Video { s.has_b_frames.max(0) as usize } else { 0 };
+        // decoders that drop everything but key frames when asked to
+        let skip_nokey = skip_nokey
+            && matches!(
+                s.codec_id,
+                CodecId::H264
+                    | CodecId::Hevc
+                    | CodecId::Vp8
+                    | CodecId::Mpeg4
+                    | CodecId::Mpeg2Video
+                    | CodecId::Mpeg1Video
+            );
+        FrameMaker { delay, pending: Vec::new(), skip_nokey, nal_length_size, annexb, reskip: 0 }
     }
 
-    pub fn reset(&mut self) {
+    /// The decoder is flushed after a seek.
+    pub fn reset(&mut self, s: &StreamInfo, format: &str) {
         self.pending.clear();
+        // decoders fed by ffmpeg's Matroska and Ogg demuxers drop their priming samples again
+        if s.media == MediaType::Audio && matches!(format, "matroska,webm" | "ogg") {
+            self.reskip = s.start_skip;
+        }
     }
 
     fn video_frame(&self, p: &Packet, s: &StreamInfo) -> FrameOut {
@@ -350,7 +389,12 @@ impl FrameMaker {
                 let mut samples = packet_samples(p, s);
                 let mut pts = p.pts;
                 let mut duration = p.duration;
-                if let Some((skip, discard)) = side.skip_samples {
+                let reskip = std::mem::take(&mut self.reskip);
+                let skip_samples = match side.skip_samples {
+                    None if reskip > 0 => Some((reskip, 0)),
+                    other => other,
+                };
+                if let Some((skip, discard)) = skip_samples {
                     if side.discard || skip >= samples {
                         return Vec::new();
                     }
@@ -372,7 +416,7 @@ impl FrameMaker {
                 vec![FrameOut {
                     key: true,
                     pts,
-                    pkt_dts: if side.skip_samples.is_some_and(|(k, _)| k > 0) { pts } else { p.dts.or(p.pts) },
+                    pkt_dts: if skip_samples.is_some_and(|(k, _)| k > 0) { pts } else { p.dts.or(p.pts) },
                     best_effort: pts,
                     duration,
                     pkt_pos: p.pos,

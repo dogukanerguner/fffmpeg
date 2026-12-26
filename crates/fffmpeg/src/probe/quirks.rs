@@ -50,6 +50,7 @@ pub fn apply(
     d: &dyn Demuxer,
     streams: &[Stream],
     scan: Option<&Scan>,
+    options: &fffmpeg_core::Options,
 ) {
     let path = url.strip_prefix("file:").unwrap_or(url);
     match format.name {
@@ -79,6 +80,25 @@ pub fn apply(
         "gif" => {
             remove_tag(&mut media.format.tags, "loop");
         }
+        "hls" => hls(media, path, d),
+        "u8" | "s8" | "s16le" | "s16be" | "s24le" | "s24be" | "s32le" | "s32be" | "f32le" | "f32be" | "f64le"
+        | "f64be" | "alaw" | "mulaw" => {
+            let size = media.format.size.unwrap_or(0) as i64;
+            for s in &mut media.streams {
+                let block = (s.bits_per_sample / 8).max(1) * s.channels.max(1) as i64;
+                if size > 0 {
+                    s.duration_ts = Some((size + block - 1) / block);
+                    if s.sample_rate > 0 {
+                        media.format.duration =
+                            Some(rescale((size + block - 1) / block, 1_000_000, s.sample_rate as i64));
+                    }
+                }
+                if let Some(l) = options.get("ch_layout") {
+                    s.channel_layout = Some(l.to_string());
+                }
+            }
+        }
+        "lavfi" => lavfi(media, url),
         "yuv4mpegpipe" => {
             for s in &mut media.streams {
                 s.bit_rate = None;
@@ -138,13 +158,36 @@ pub fn apply(
 fn estimated(media: &mut Media, d: &dyn Demuxer, name: &str) {
     if media.format.duration.is_some() {
         let at = d as *const dyn Demuxer as *const ();
-        media.warnings.push(format!("[{name} @ {at:p}] Estimating duration from bitrate, this may be inaccurate"));
+        media.warnings.push((
+            crate::log::WARNING,
+            format!("[{name} @ {at:p}] Estimating duration from bitrate, this may be inaccurate"),
+        ));
     }
 }
 
-/// The input came through a pipe.
+/// The input came through a pipe: what ffmpeg cannot know without seeking.
 pub fn piped(media: &mut Media) {
-    media.format.size = None;
+    media.format.size = Some(0);
+    let name = media.format.format_name.clone();
+    if matches!(name.as_str(), "mpegts" | "wav" | "ogg" | "aac") {
+        for s in &mut media.streams {
+            s.duration_ts = None;
+        }
+        media.format.duration = None;
+    }
+    if name == "avi" {
+        for s in &mut media.streams {
+            if s.media == MediaType::Video {
+                s.bit_rate = None;
+            }
+        }
+    }
+    // without a duration the bit rate is the sum of the streams', when all are known
+    media.format.bit_rate = match media.format.duration {
+        Some(_) => None,
+        None => media.streams.iter().map(|s| s.bit_rate).sum::<Option<i64>>().filter(|b| *b > 0),
+    };
+    media.format.bit_rate_fixed = true;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -431,8 +474,8 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc) {
                 s.bit_rate = Some((t.bytes as i128 * 8 * t.timescale as i128 / t.duration as i128) as i64);
             }
             s.nb_frames = Some(t.samples as i64);
-            s.extradata_size = t.extradata_size;
-            s.extradata = vec![0; t.extradata_size];
+            s.extradata_size = t.extradata.len();
+            s.extradata = t.extradata.clone();
             let _ = t.enabled;
             if let Some(l) = &t.language {
                 s.tags.push(("language".into(), l.clone()));
@@ -739,4 +782,96 @@ fn mpegts(media: &mut Media, path: &str, scan: Option<&Scan>) {
         }
         media.programs.push(p);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// HLS
+
+fn hls(media: &mut Media, path: &str, d: &dyn Demuxer) {
+    let text = String::from_utf8_lossy(&head(path, 1 << 20)).into_owned();
+    if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) {
+        // segments are named relative to the playlist
+        let dir = match path.rfind('/') {
+            Some(i) if !first.contains("://") && !first.starts_with('/') => &path[..=i],
+            _ => "",
+        };
+        let at = d as *const dyn Demuxer as *const ();
+        media.warnings.push((crate::log::INFO, format!("[hls @ {at:p}] Opening '{dir}{first}' for reading")));
+    }
+    media.format.tags.clear();
+    media.format.show_ids = true;
+    for s in &mut media.streams {
+        s.id = Some(0);
+        s.duration_ts = None;
+        s.tags.push(("variant_bitrate".into(), "0".into()));
+        if s.codec_id == CodecId::Aac {
+            s.extradata_size = 0;
+            s.extradata.clear();
+        }
+        if s.media == MediaType::Video {
+            s.field_order = None;
+        }
+    }
+    media.programs.push(ProgramInfo {
+        tags: vec![("variant_bitrate".into(), "0".into())],
+        streams: (0..media.streams.len()).collect(),
+        ..Default::default()
+    });
+}
+
+// ---------------------------------------------------------------------------------------
+// lavfi
+
+/// The sample format a source filter produces when nothing after it asks for another.
+fn lavfi_native_format(graph: &str) -> Option<&'static str> {
+    let mut filters = graph.split(',').map(|f| f.trim().split(['=', '@']).next().unwrap_or("").trim());
+    let format = match filters.next()? {
+        "sine" | "flite" => "s16",
+        "anoisesrc" | "aevalsrc" | "hilbert" | "sinc" | "afirsrc" => "dbl",
+        "anullsrc" => "u8",
+        _ => return None,
+    };
+    // filters that pass any sample format through
+    let neutral = ["atrim", "asetpts", "aloop", "asetnsamples", "aresample", "areverse", "anull", "aselect", "asettb"];
+    filters.all(|f| neutral.contains(&f)).then_some(format)
+}
+
+fn lavfi(media: &mut Media, graph: &str) {
+    media.format.probe_score = 25;
+    let native = if graph.contains(';') || graph.contains('[') { None } else { lavfi_native_format(graph) };
+    for s in &mut media.streams {
+        match s.media {
+            MediaType::Video => {
+                s.codec_name = "wrapped_avframe".into();
+                s.codec_long_name = "AVFrame to AVPacket passthrough".into();
+                s.field_order = None;
+                // the packet is the frame structure itself
+                s.packet_size = Some(424);
+                s.no_key_flag = true;
+                let rgb = s.pix_fmt.as_deref().is_some_and(|f| {
+                    f.starts_with("rgb") || f.starts_with("bgr") || f.starts_with("gbr") || f.starts_with("argb")
+                });
+                if rgb {
+                    s.frame_color = Some(("pc", "gbr"));
+                }
+            }
+            MediaType::Audio => {
+                if let Some((fmt, name, long, bits)) = match native {
+                    Some("s16") => Some(("s16", "pcm_s16le", "PCM signed 16-bit little-endian", 16)),
+                    Some("dbl") => Some(("dbl", "pcm_f64le", "PCM 64-bit floating point little-endian", 64)),
+                    Some("u8") => Some(("u8", "pcm_u8", "PCM unsigned 8-bit", 8)),
+                    _ => None,
+                } {
+                    s.sample_fmt = Some(fmt);
+                    s.codec_name = name.into();
+                    s.codec_long_name = long.into();
+                    s.bits_per_sample = bits;
+                    s.bit_rate = Some(s.sample_rate as i64 * s.channels as i64 * bits);
+                }
+            }
+            _ => {}
+        }
+    }
+    media.format.bit_rate = media.streams.iter().map(|s| s.bit_rate).sum::<Option<i64>>().filter(|b| *b > 0);
+    media.format.bit_rate_fixed = true;
 }
