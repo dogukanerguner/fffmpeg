@@ -85,6 +85,21 @@ pub fn detail(e: &Error) -> Option<&str> {
     }
 }
 
+/// What an I/O error says beyond the system's own message ("HTTP 404", "connection failed
+/// after 3 attempts", ...): the line ffmpeg's protocols print before the summary.
+pub fn io_detail(e: &Error, url: &str) -> Option<String> {
+    let Error::Io(io) = e else { return None };
+    io.get_ref()?;
+    let text = io.to_string();
+    // "<file>: No such file or directory (os error 2)" says nothing the summary does not
+    let path = url.strip_prefix("file:").unwrap_or(url);
+    let plain = match text.strip_prefix(path).and_then(|r| r.strip_prefix(": ")) {
+        Some(rest) => rest.contains("(os error ") && !rest.contains(": "),
+        None => text.contains("(os error ") && !text.contains(": "),
+    };
+    (!plain).then_some(text)
+}
+
 impl Failure {
     /// A failure with our own wording and the exit status of its category.
     pub fn plain(e: &Error) -> Failure {
@@ -96,13 +111,28 @@ impl Failure {
     pub fn open_input(index: usize, url: &str, e: &Error) -> Failure {
         let (what, code) = describe(e);
         let c = ctx(&format!("in#{index}"));
+        let msg = detail(e).unwrap_or("");
+        let stage = if ["Invalid duration for option", "Expected number for"].iter().any(|p| msg.starts_with(p)) {
+            "parsing options for"
+        } else {
+            "opening"
+        };
         let mut text = String::new();
-        if let Some(d) = detail(e) {
-            text.push_str(&format!("{c} {d}\n"));
+        if msg.starts_with("Unknown input format") {
+            // ffmpeg's own line for this one
+            text.push_str(&format!("{c} {msg}\n"));
+        } else if msg.starts_with("Unknown decoder") || stage != "opening" {
+            text.push_str(&format!("{msg}\n"));
+        } else {
+            if !msg.is_empty() {
+                text.push_str(&format!("{c} {msg}\n"));
+            }
+            if let Some(more) = io_detail(e, url) {
+                text.push_str(&format!("{c} {more}\n"));
+            }
+            text.push_str(&format!("{c} Error opening input: {what}\n"));
         }
-        text.push_str(&format!(
-            "{c} Error opening input: {what}\nError opening input file {url}.\nError opening input files: {what}"
-        ));
+        text.push_str(&format!("Error {stage} input file {url}.\nError opening input files: {what}"));
         Failure { code, text }
     }
 

@@ -174,13 +174,14 @@ pub(crate) fn single_audio<'a>(streams: &'a [Stream], format: &str) -> Result<&'
     }
 }
 
-/// Default WAVE channel mask for a channel count (0 = unspecified).
+/// Default WAVE channel mask for a channel count (0 = unspecified): ffmpeg's default
+/// layouts (four channels are `4.0`, not `quad`).
 pub(crate) fn default_channel_mask(channels: u16) -> u32 {
     match channels {
         1 => 0x4,
         2 => 0x3,
         3 => 0xB,
-        4 => 0x33,
+        4 => 0x107,
         5 => 0x37,
         6 => 0x3F,
         7 => 0x70F,
