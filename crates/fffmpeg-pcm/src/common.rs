@@ -1,7 +1,7 @@
 //! Helpers shared by the container implementations of this crate.
 use crate::adpcm;
 use crate::pcm::pcm_layout;
-use fffmpeg_core::rational::rescale_floor;
+use fffmpeg_core::rational::{rescale, rescale_floor};
 use fffmpeg_core::{CodecId, CodecParameters, Error, Input, MediaType, Packet, Rational, Result, Stream};
 
 /// Sample frames per packet for ADPCM payloads.
@@ -110,9 +110,16 @@ impl Chunker {
         Ok(pkt)
     }
 
-    /// Seek to the block containing `ts_us`.
+    /// Seek to the block containing `ts_us`. Plain PCM (blocks of one sample) goes to
+    /// the *nearest* sample, as ffmpeg does: that is the sample a `-ss` of that time
+    /// begins with, so the packets, and with them the frames, begin there too.
     pub fn seek(&mut self, ts_us: i64) -> Result<()> {
-        let frame = rescale_floor(ts_us.max(0), Rational::MICROS, self.time_base).max(0) as u64;
+        let frame = if self.block_samples == 1 {
+            rescale(ts_us.max(0), Rational::MICROS, self.time_base)
+        } else {
+            rescale_floor(ts_us.max(0), Rational::MICROS, self.time_base)
+        }
+        .max(0) as u64;
         let mut target = self.start.saturating_add((frame / self.block_samples).saturating_mul(self.block as u64));
         let end = self.end.or(self.input.size());
         if let Some(e) = end {
