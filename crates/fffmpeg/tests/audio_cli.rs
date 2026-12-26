@@ -10,7 +10,7 @@
 //! (`audiocmp <case>: identical`, or what differs). Skipped (passing, with a note)
 //! without `ffmpeg`.
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const FFFMPEG: &str = env!("CARGO_BIN_EXE_fffmpeg");
 
@@ -49,7 +49,7 @@ fn log(line: &str) {
 
 /// Stdout of a run, or the end of what it wrote to stderr when it failed.
 fn run(bin: &str, args: &[&str]) -> Result<Vec<u8>, String> {
-    let o = Command::new(bin).args(args).output().unwrap();
+    let o = Command::new(bin).args(args).stdin(Stdio::null()).output().unwrap();
     if o.status.success() {
         Ok(o.stdout)
     } else {
@@ -323,6 +323,7 @@ fn time_limits_of_compressed_inputs_match_ffmpeg() {
 fn loudnorm_report(bin: &str, input: &str, filter: &str, summary: bool) -> Result<String, String> {
     let o = Command::new(bin)
         .args(["-hide_banner", "-nostats", "-v", "info", "-i", input, "-af", filter, "-f", "null", "-"])
+        .stdin(Stdio::null())
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n");
