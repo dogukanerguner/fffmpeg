@@ -2,11 +2,12 @@
 //! `asetrate`, `asettb`, `apad`, `adelay`, `aloop`, `areverse`, `asetnsamples`.
 use crate::util::{
     audio_frame, audio_inputs, db_to_lin, desc, into_f32, planes, planes_mut, pts_in_samples, split_list, take_planes,
-    Ctx, Dsp, Fifo, O,
+    Ctx, Dsp, Fifo, FrameDsp, O,
 };
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{
-    rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational, Registry, Result,
+    rescale, AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational,
+    Registry, Result, SampleFormat,
 };
 
 /// Emit `data` as frames of at most `max` samples starting at `pts` (in samples).
@@ -171,6 +172,15 @@ struct Volume {
     channels: usize,
     frames: f64,
     start: Option<(f64, f64)>,
+    precision: Precision,
+}
+
+/// `volume=precision=`: 8-bit fixed point on integer samples, `f32` or `f64`.
+#[derive(Clone, Copy, PartialEq)]
+enum Precision {
+    Fixed,
+    Float,
+    Double,
 }
 
 fn parse_volume_expr(s: &str) -> Result<Expr> {
@@ -181,8 +191,12 @@ fn make_volume(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
     let e = parse_volume_expr(&o.string(&["volume"], "1.0"))?;
     let per_frame = o.choice(&["eval"], &["once", "frame"], 0)? == 1;
-    o.choice(&["precision"], &["fixed", "float", "double"], 1)?;
-    crate::util::simple(Volume { expr: e, per_frame, gain: 1.0, channels: 0, frames: 0.0, start: None })
+    let precision = match o.choice(&["precision"], &["fixed", "float", "double"], 1)? {
+        0 => Precision::Fixed,
+        2 => Precision::Double,
+        _ => Precision::Float,
+    };
+    crate::util::native(Volume { expr: e, per_frame, gain: 1.0, channels: 0, frames: 0.0, start: None, precision })
 }
 
 impl Volume {
@@ -191,7 +205,7 @@ impl Volume {
     }
 }
 
-impl Dsp for Volume {
+impl FrameDsp for Volume {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.channels = channels;
         let nan = f64::NAN;
@@ -207,8 +221,8 @@ impl Dsp for Volume {
         }
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], ctx: &Ctx) {
-        let n = ch.first().map_or(0, |c| c.len());
+    fn run(&mut self, a: &mut AudioFrame, ctx: &Ctx) {
+        let n = a.samples();
         if self.per_frame {
             let pts = ctx.pts.map_or(f64::NAN, |p| p as f64);
             let t = if ctx.pts.is_some() { ctx.t } else { f64::NAN };
@@ -230,14 +244,59 @@ impl Dsp for Volume {
             self.gain = if v.is_nan() { 0.0 } else { v };
         }
         self.frames += 1.0;
-        if self.gain == 1.0 {
-            return;
+        // the sample format ffmpeg negotiates for the chosen precision
+        let want = match (self.precision, a.data.format()) {
+            (Precision::Float, _) => SampleFormat::F32,
+            (Precision::Double, _) => SampleFormat::F64,
+            (Precision::Fixed, SampleFormat::S32) => SampleFormat::S32,
+            (Precision::Fixed, _) => SampleFormat::S16,
+        };
+        if a.data.format() != want {
+            a.data = a.data.convert_swr_blocks(want, &a.blocks, a.planar_float);
         }
-        let g = self.gain as f32;
-        for c in ch.iter_mut() {
-            for v in c.iter_mut() {
-                *v *= g;
+        match &mut a.data {
+            AudioData::F32(ch) => {
+                if self.gain != 1.0 {
+                    let g = self.gain as f32;
+                    for c in ch.iter_mut() {
+                        for v in c.iter_mut() {
+                            *v *= g;
+                        }
+                    }
+                }
             }
+            AudioData::F64(ch) => {
+                if self.gain != 1.0 {
+                    let g = self.gain;
+                    for c in ch.iter_mut() {
+                        for v in c.iter_mut() {
+                            *v *= g;
+                        }
+                    }
+                }
+            }
+            // fixed point: the gain in 1/256 steps, rounded half up, saturated
+            AudioData::S16(ch) => {
+                let g = (self.gain * 256.0 + 0.5) as i64;
+                if g != 256 {
+                    for c in ch.iter_mut() {
+                        for v in c.iter_mut() {
+                            *v = ((*v as i64 * g + 128) >> 8).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                        }
+                    }
+                }
+            }
+            AudioData::S32(ch) => {
+                let g = (self.gain * 256.0 + 0.5) as i64;
+                if g != 256 {
+                    for c in ch.iter_mut() {
+                        for v in c.iter_mut() {
+                            *v = ((*v as i64 * g + 128) >> 8).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                        }
+                    }
+                }
+            }
+            AudioData::U8(_) => {}
         }
     }
     fn command(&mut self, name: &str, arg: &str) -> Result<()> {

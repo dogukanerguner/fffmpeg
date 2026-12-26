@@ -1,7 +1,7 @@
 //! Time-domain effects: echo, modulation effects (chorus, flanger, phaser, tremolo,
 //! vibrato), stereo tools and simple wave shapers.
-use crate::util::{desc, parse_num, simple, Ctx, Dsp, O};
-use fffmpeg_core::{Error, Filter, Options, Registry, Result};
+use crate::util::{desc, from_carrier, parse_num, simple, to_carrier, Ctx, Dsp, FrameDsp, O};
+use fffmpeg_core::{AudioData, AudioFrame, Error, Filter, Options, Registry, Result, SampleFormat};
 use std::f64::consts::PI;
 
 pub fn register(reg: &mut Registry) {
@@ -188,6 +188,10 @@ fn stereo(ch: &mut [Vec<f32>]) -> Option<(&mut [f32], &mut [f32])> {
 // aecho
 // ---------------------------------------------------------------------------------------
 
+/// ffmpeg's `aecho` works in the sample format of its input. The sum is formed in
+/// double precision from the input and each delayed sample times its decay, where
+/// that product has the precision C gives it (a 16/32-bit or `f32` sample times a
+/// `float` decay is a `float`); integer output is clipped and truncated.
 struct Aecho {
     in_gain: f32,
     out_gain: f32,
@@ -195,7 +199,8 @@ struct Aecho {
     decays: Vec<f32>,
     delays: Vec<usize>,
     max: usize,
-    buf: Vec<Vec<f32>>,
+    /// Delay lines, one per channel, in the units of the sample format.
+    buf: Vec<Vec<f64>>,
     pos: usize,
 }
 
@@ -216,7 +221,7 @@ fn make_aecho(o: &Options) -> Result<Box<dyn Filter>> {
             return Err(Error::arg(format!("aecho: decay {d} is out of range (0, 1]")));
         }
     }
-    simple(Aecho {
+    crate::util::native(Aecho {
         in_gain: o.num_in(&["in_gain"], 0.6, 0.0, 1.0)? as f32,
         out_gain: o.num_in(&["out_gain"], 0.3, 0.0, 1.0)? as f32,
         delays_ms,
@@ -229,22 +234,24 @@ fn make_aecho(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Aecho {
-    fn process(&mut self, ch: &mut [Vec<f32>]) {
+    fn process(&mut self, ch: &mut [Vec<f64>], fmt: SampleFormat) {
         let max = self.max;
         let mut end = self.pos;
+        let (in_gain, out_gain) = (self.in_gain as f64, self.out_gain as f64);
+        let single = fmt != SampleFormat::F64;
         for (x, buf) in ch.iter_mut().zip(self.buf.iter_mut()) {
             let mut pos = self.pos;
             for s in x.iter_mut() {
                 let input = *s;
-                let mut out = input * self.in_gain;
+                let mut out = input * in_gain;
                 for (d, g) in self.delays.iter().zip(&self.decays) {
                     let mut i = pos + max - d;
                     if i >= max {
                         i -= max;
                     }
-                    out += buf[i] * g;
+                    out += if single { (buf[i] as f32 * g) as f64 } else { buf[i] * *g as f64 };
                 }
-                *s = out * self.out_gain;
+                *s = out * out_gain;
                 buf[pos] = input;
                 pos += 1;
                 if pos == max {
@@ -257,20 +264,23 @@ impl Aecho {
     }
 }
 
-impl Dsp for Aecho {
+impl FrameDsp for Aecho {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.delays = self.delays_ms.iter().map(|d| ((d * rate as f64 / 1000.0) as usize).max(1)).collect();
         self.max = self.delays.iter().copied().max().unwrap_or(1);
         self.buf = vec![vec![0.0; self.max]; channels];
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
-        self.process(ch);
+    fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
+        let fmt = a.data.format();
+        let mut ch = to_carrier(&a.data);
+        self.process(&mut ch, fmt);
+        a.data = from_carrier(ch, fmt);
     }
-    fn tail(&mut self) -> Vec<Vec<f32>> {
-        let mut t = vec![vec![0.0f32; self.max]; self.buf.len()];
-        self.process(&mut t);
-        t
+    fn tail(&mut self, fmt: SampleFormat) -> Option<AudioData> {
+        let mut t = vec![vec![0.0f64; self.max]; self.buf.len()];
+        self.process(&mut t, fmt);
+        Some(from_carrier(t, fmt))
     }
 }
 

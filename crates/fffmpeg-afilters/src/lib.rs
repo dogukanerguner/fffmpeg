@@ -40,6 +40,7 @@ pub mod channels;
 pub mod fireq;
 pub mod mix;
 pub mod resample;
+mod sine_table;
 pub mod sources;
 pub mod swr;
 pub mod swrmix;

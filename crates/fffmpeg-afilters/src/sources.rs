@@ -2,7 +2,6 @@
 use crate::util::{audio_frame, desc, layout_channels, Rng, O};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
-use std::f64::consts::PI;
 
 /// What a generator has to provide; [`Source`] does the framing and timing.
 trait Generator: Send + 'static {
@@ -70,61 +69,138 @@ fn limit(o: &O, rate: u32) -> Result<Option<i64>> {
 // sine
 // ---------------------------------------------------------------------------------------
 
+/// ffmpeg's `sine` is an integer oscillator: a 32768-entry wave table at the fixed
+/// output level (peak 4095 of 16 bits, i.e. 1/8), indexed by the top bits of a phase
+/// accumulator that starts at half a 2^-32 step and advances by exactly
+/// `frequency / sample_rate` turns per sample. The beep is a second oscillator at
+/// twice the level whose phase only advances while it sounds (the first 1/25 s of
+/// every second). Output is 16-bit, sample-identical to the reference.
 struct Sine {
-    freq: f64,
-    beep: f64,
-    rate: f64,
+    table: Vec<i16>,
+    inc: u64,
+    phase: u64,
+    beep_inc: Option<u64>,
+    beep_phase: u64,
+    rate: u32,
     spf: Expr,
+    limit: Option<i64>,
+    pos: i64,
 }
 
-impl Generator for Sine {
-    fn channels(&self) -> usize {
-        1
+/// The whole wave table from the stored first quadrant.
+fn sine_table() -> Vec<i16> {
+    use crate::sine_table::{SINE_NEGATIVE_STEPS, SINE_QUADRANT_STEPS};
+    const N: usize = 32768;
+    let mut q = vec![0i16; N / 4 + 1];
+    for j in 0..N / 4 {
+        let step = (SINE_QUADRANT_STEPS[j / 64] >> (j % 64)) & 1 != 0;
+        let d = match (step, SINE_NEGATIVE_STEPS.contains(&j)) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => -1,
+        };
+        q[j + 1] = q[j] + d;
     }
-    fn generate(&mut self, pos: i64, out: &mut [Vec<f32>]) {
-        let w = self.freq / self.rate;
-        let period = self.rate.round().max(1.0) as i64;
+    let mut t = vec![0i16; N];
+    for (j, v) in t.iter_mut().enumerate() {
+        let k = j % (N / 2);
+        let m = if k <= N / 4 { q[k] } else { q[N / 2 - k] };
+        *v = if j < N / 2 { m } else { -m };
+    }
+    t
+}
+
+/// `floor(freq / rate * 2^64)` modulo 2^64, exactly (the frequency is a double).
+fn phase_increment(freq: f64, rate: u32) -> Result<u64> {
+    if !(freq.is_finite() && freq >= 0.0) || rate == 0 {
+        return Err(Error::arg("sine: invalid frequency"));
+    }
+    if freq == 0.0 {
+        return Ok(0);
+    }
+    let bits = freq.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    // freq = mant * 2^e2
+    let (mant, e2) = if exp == 0 { (frac, -1074) } else { (frac | (1 << 52), exp - 1075) };
+    let sh = e2 + 64;
+    let v = if sh >= 0 {
+        if sh > 74 {
+            return Err(Error::arg("sine: frequency is too high"));
+        }
+        ((mant as u128) << sh) / rate as u128
+    } else if sh > -128 + 32 {
+        (mant as u128) / ((rate as u128) << (-sh) as u32)
+    } else {
+        0
+    };
+    Ok(v as u64)
+}
+
+impl Filter for Sine {
+    fn inputs(&self) -> Vec<MediaType> {
+        Vec::new()
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        if !inputs.is_empty() {
+            return Err(Error::arg("audio sources take no input"));
+        }
+        Ok(vec![LinkInfo::audio(self.rate, 1)])
+    }
+    fn push(&mut self, _pad: usize, _frame: Frame, _out: &mut FilterOutput) -> Result<()> {
+        Err(Error::invalid("audio sources take no input"))
+    }
+    fn pull(&mut self, out: &mut FilterOutput) -> Result<()> {
+        let t = self.pos as f64 / self.rate as f64;
+        let v = self.spf.eval(&[self.pos as f64, self.pos as f64, t, 1.0 / self.rate as f64]);
+        let mut n = if v.is_finite() && v >= 1.0 { (v as usize).min(1 << 24) as i64 } else { 1024 };
+        if let Some(l) = self.limit {
+            n = n.min(l - self.pos);
+        }
+        if n <= 0 {
+            return Err(Error::Eof);
+        }
+        let period = self.rate as i64;
         let beep_len = period / 25;
-        let wb = self.freq * self.beep / self.rate;
-        for (k, v) in out[0].iter_mut().enumerate() {
-            let i = pos + k as i64;
-            // reduce the phase modulo one turn in f64 before the sine: exact for hours
-            let ph = (w * i as f64).fract();
-            let mut s = 0.125 * (2.0 * PI * ph).sin();
-            if self.beep > 0.0 {
-                let bi = i % period;
-                if bi < beep_len {
-                    // the beep's own phase restarts where the previous beep stopped
-                    let n_beep = (i / period) * beep_len + bi;
-                    s += 0.25 * (2.0 * PI * (wb * n_beep as f64).fract()).sin();
+        let mut data = Vec::with_capacity(n as usize);
+        for i in self.pos..self.pos + n {
+            let mut s = self.table[(self.phase >> 49) as usize];
+            self.phase = self.phase.wrapping_add(self.inc);
+            if let Some(bi) = self.beep_inc {
+                if i % period < beep_len {
+                    s += 2 * self.table[(self.beep_phase >> 49) as usize];
+                    self.beep_phase = self.beep_phase.wrapping_add(bi);
                 }
             }
-            *v = s as f32;
+            data.push(s);
         }
+        let mut a = fffmpeg_core::AudioFrame::new(fffmpeg_core::AudioData::S16(vec![data]), self.rate);
+        a.pts = Some(self.pos);
+        out.push((0, Frame::Audio(a)));
+        self.pos += n;
+        Ok(())
     }
-    fn frame_len(&mut self, pos: i64, default: usize) -> usize {
-        let t = pos as f64 / self.rate;
-        let v = self.spf.eval(&[pos as f64, pos as f64, t, 1.0 / self.rate]);
-        if v.is_finite() && v >= 1.0 {
-            (v as usize).min(1 << 24)
-        } else {
-            default
-        }
+    fn is_done(&self) -> bool {
+        self.limit.map_or(false, |l| self.pos >= l)
     }
 }
 
 fn make_sine(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
     let rate = o.rate(&["sample_rate", "r"], 44100)?;
-    Ok(Box::new(Source {
-        gen: Sine {
-            freq: o.num_in(&["frequency", "f"], 440.0, 0.0, f64::MAX)?,
-            beep: o.num_in(&["beep_factor", "b"], 0.0, 0.0, f64::MAX)?,
-            rate: rate as f64,
-            spf: Expr::parse(&o.string(&["samples_per_frame"], "1024"), &["n", "pts", "t", "TB"])?,
-        },
+    let freq = o.num_in(&["frequency", "f"], 440.0, 0.0, f64::MAX)?;
+    let beep = o.num_in(&["beep_factor", "b"], 0.0, 0.0, f64::MAX)?;
+    Ok(Box::new(Sine {
+        table: sine_table(),
+        inc: phase_increment(freq, rate)?,
+        phase: 1 << 31,
+        beep_inc: if beep > 0.0 { Some(phase_increment(freq * beep, rate)?) } else { None },
+        beep_phase: 1 << 31,
         rate,
-        nb_samples: 1024,
+        spf: Expr::parse(&o.string(&["samples_per_frame"], "1024"), &["n", "pts", "t", "TB"])?,
         limit: limit(&o, rate)?,
         pos: 0,
     }))

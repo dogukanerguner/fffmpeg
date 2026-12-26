@@ -4,9 +4,13 @@
 //! report on stderr; the numbers are also available through public structs
 //! ([`VolumeStats`], [`AStats`], [`SilenceDetector`]).
 use crate::loudness::fmt_ts;
-use crate::util::{audio_frame, audio_inputs, desc, into_f32, lin_to_db, planes, pts_in_samples, simple, Ctx, Dsp, O};
+use crate::util::{
+    audio_frame, audio_inputs, desc, into_f32, lin_to_db, native, planes, pts_in_samples, simple, Ctx, Dsp, FrameDsp, O,
+};
+use fffmpeg_core::flog;
 use fffmpeg_core::{
-    rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational, Registry, Result,
+    rescale, AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational, Registry, Result,
+    SampleFormat,
 };
 use std::collections::VecDeque;
 
@@ -48,6 +52,13 @@ impl VolumeStats {
         for &v in x {
             let s = (v * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i32;
             self.histogram[(s + 32768) as usize] += 1;
+        }
+    }
+
+    /// Add 16-bit samples.
+    pub fn add_s16(&mut self, x: &[i16]) {
+        for &v in x {
+            self.histogram[(v as i32 + 32768) as usize] += 1;
         }
     }
 
@@ -124,16 +135,21 @@ struct VolumeDetect {
     stats: VolumeStats,
 }
 
-impl Dsp for VolumeDetect {
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
-        for c in ch.iter() {
-            self.stats.add(c);
+impl FrameDsp for VolumeDetect {
+    fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
+        // ffmpeg's volumedetect only takes 16-bit audio: anything else is converted
+        // before it (and stays converted for what follows)
+        if a.data.format() != SampleFormat::S16 {
+            a.data = a.data.convert_swr_blocks(SampleFormat::S16, &a.blocks, a.planar_float);
+        }
+        if let AudioData::S16(ch) = &a.data {
+            for c in ch {
+                self.stats.add_s16(c);
+            }
         }
     }
     fn finish(&mut self) {
-        for l in self.stats.report() {
-            eprintln!("[Parsed_volumedetect_0 @ 0x0] {l}");
-        }
+        flog::info("volumedetect", &self.stats.report().join("\n"));
     }
 }
 
@@ -485,9 +501,7 @@ impl Dsp for AStatsFilter {
     }
     fn finish(&mut self) {
         if let Some(s) = &self.stats {
-            for l in s.report() {
-                eprintln!("[Parsed_astats_0 @ 0x0] {l}");
-            }
+            flog::info("astats", &s.report().join("\n"));
         }
     }
 }
@@ -510,7 +524,7 @@ pub struct Silence {
 /// starts once `min_samples` consecutive samples stay strictly below `noise`.
 #[derive(Clone, Debug)]
 pub struct SilenceDetector {
-    noise: f32,
+    noise: f64,
     channels: usize,
     mono: bool,
     /// Consecutive (interleaved) samples needed.
@@ -535,7 +549,7 @@ impl SilenceDetector {
     pub fn new(channels: usize, noise: f64, min_frames: u64, mono: bool) -> SilenceDetector {
         let groups = if mono { channels } else { 1 };
         SilenceDetector {
-            noise: noise as f32,
+            noise,
             channels,
             mono,
             notify: min_frames * if mono { 1 } else { channels as u64 },
@@ -546,7 +560,10 @@ impl SilenceDetector {
         }
     }
 
-    pub fn feed(&mut self, ch: &[Vec<f32>]) {
+    /// Feed samples of any type; they are compared with the noise level as doubles
+    /// (pass the level in the units of the samples: ffmpeg scales it by the full
+    /// scale of an integer format).
+    pub fn feed<T: Copy + Into<f64>>(&mut self, ch: &[Vec<T>]) {
         let n = ch.first().map_or(0, |c| c.len());
         let noise = self.noise;
         let per_frame = if self.mono { 1 } else { self.channels as u64 };
@@ -554,7 +571,7 @@ impl SilenceDetector {
             let frame = self.pos + i as i64;
             for (c, x) in ch.iter().enumerate().take(self.channels) {
                 let g = if self.mono { c } else { 0 };
-                let v = x[i];
+                let v: f64 = x[i].into();
                 let silent = v < noise && v > -noise;
                 if silent {
                     if self.start[g].is_none() {
@@ -596,6 +613,7 @@ struct SilenceDetect {
     mono: bool,
     det: Option<SilenceDetector>,
     rate: u32,
+    channels: usize,
     /// pts (in samples) of stream position 0.
     base: Option<i64>,
 }
@@ -622,38 +640,80 @@ impl SilenceEvent {
     }
 }
 
-impl SilenceDetect {
-    fn print(&mut self) {
-        let Some(d) = &mut self.det else { return };
-        let base = self.base.unwrap_or(0);
-        for e in d.take_events() {
-            eprintln!("[silencedetect @ 0x0] {}", e.line(base, self.rate));
+impl SilenceEvent {
+    /// The per-frame metadata ffmpeg sets for this event: `(key, value)` pairs.
+    pub fn metadata(&self, base: i64, rate: u32) -> Vec<(String, String)> {
+        let rate = rate.max(1) as f64;
+        let key = |name: &str, channel: Option<usize>| match channel {
+            Some(c) => format!("lavfi.{name}.{}", c + 1),
+            None => format!("lavfi.{name}"),
+        };
+        match *self {
+            SilenceEvent::Start { channel, at } => {
+                vec![(key("silence_start", channel), fmt_ts((base + at) as f64 / rate))]
+            }
+            SilenceEvent::End { channel, start, at } => vec![
+                (key("silence_end", channel), fmt_ts((base + at) as f64 / rate)),
+                (key("silence_duration", channel), fmt_ts((at - start) as f64 / rate)),
+            ],
         }
     }
 }
 
-impl Dsp for SilenceDetect {
+impl SilenceDetect {
+    /// Log the new events and, when there is a frame, set its metadata.
+    fn report(&mut self, mut meta: Option<&mut Option<Box<fffmpeg_core::Metadata>>>) {
+        let Some(d) = &mut self.det else { return };
+        let base = self.base.unwrap_or(0);
+        for e in d.take_events() {
+            if let Some(m) = meta.as_deref_mut() {
+                for (k, v) in e.metadata(base, self.rate) {
+                    fffmpeg_core::frame::meta_set(m, &k, v);
+                }
+            }
+            flog::info("silencedetect", &e.line(base, self.rate));
+        }
+    }
+}
+
+impl FrameDsp for SilenceDetect {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.rate = rate;
-        let min = (self.duration * rate as f64).round().max(0.0) as u64;
-        self.det = Some(SilenceDetector::new(channels, self.noise, min.max(1), self.mono));
+        self.channels = channels;
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], ctx: &Ctx) {
+    fn run(&mut self, a: &mut AudioFrame, ctx: &Ctx) {
         if self.base.is_none() {
             let p = ctx.pts.map(|p| rescale(p, ctx.tb, Rational::new(1, self.rate.max(1) as i64))).unwrap_or(ctx.pos);
             self.base = Some(p - ctx.pos);
         }
-        if let Some(d) = &mut self.det {
-            d.feed(ch);
+        if self.det.is_none() {
+            // ffmpeg compares in the sample format of the stream, with the noise
+            // level scaled to the full scale of an integer format
+            let noise = match a.data.format() {
+                SampleFormat::S16 => self.noise * i16::MAX as f64,
+                SampleFormat::S32 => self.noise * i32::MAX as f64,
+                _ => self.noise,
+            };
+            let min = (self.duration * self.rate as f64).round().max(0.0) as u64;
+            self.det = Some(SilenceDetector::new(self.channels, noise, min.max(1), self.mono));
         }
-        self.print();
+        if let Some(d) = &mut self.det {
+            match &a.data {
+                AudioData::S16(ch) => d.feed(ch),
+                AudioData::S32(ch) => d.feed(ch),
+                AudioData::F32(ch) => d.feed(ch),
+                AudioData::F64(ch) => d.feed(ch),
+                AudioData::U8(_) => {}
+            }
+        }
+        self.report(Some(&mut a.metadata));
     }
     fn finish(&mut self) {
         if let Some(d) = &mut self.det {
             d.finish();
         }
-        self.print();
+        self.report(None);
     }
 }
 
@@ -1157,7 +1217,7 @@ fn make_silenceremove(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 fn make_volumedetect(_o: &Options) -> Result<Box<dyn Filter>> {
-    simple(VolumeDetect { stats: VolumeStats::new() })
+    native(VolumeDetect { stats: VolumeStats::new() })
 }
 
 fn make_astats(o: &Options) -> Result<Box<dyn Filter>> {
@@ -1172,19 +1232,17 @@ fn make_astats(o: &Options) -> Result<Box<dyn Filter>> {
 
 fn make_silencedetect(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
-    let noise = match o.raw(&["noise", "n"]) {
-        None => 0.001,
-        Some(v) => crate::util::parse_gain(v)?,
-    };
+    let noise = o.num(&["noise", "n"], 0.001)?;
     if !(noise >= 0.0) {
         return Err(Error::arg("silencedetect: noise tolerance must not be negative"));
     }
-    simple(SilenceDetect {
+    native(SilenceDetect {
         noise,
         duration: o.secs(&["duration", "d"])?.unwrap_or(2.0).max(0.0),
         mono: o.flag(&["mono", "m"], false),
         det: None,
         rate: 0,
+        channels: 0,
         base: None,
     })
 }
@@ -1198,7 +1256,13 @@ pub fn register(reg: &mut Registry) {
         &[],
         make_astats,
     ));
-    reg.add_filter(desc("silencedetect", "Detect silence (report on stderr)", "A->A", &[], make_silencedetect));
+    reg.add_filter(desc(
+        "silencedetect",
+        "Detect silence (report on stderr)",
+        "A->A",
+        &["noise", "duration", "mono"],
+        make_silencedetect,
+    ));
     reg.add_filter(desc("silenceremove", "Remove silence", "A->A", &[], make_silenceremove));
 }
 

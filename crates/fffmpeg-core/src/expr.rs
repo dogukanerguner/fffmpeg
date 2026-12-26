@@ -140,6 +140,8 @@ struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     vars: &'a [&'a str],
+    /// The next number literal carries a minus sign that applies to its `dB` value.
+    neg_db: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -231,12 +233,43 @@ impl<'a> Parser<'a> {
                 let r = self.term()?;
                 n = Node::Bin(b'+', Box::new(n), Box::new(r));
             } else if self.eat(b'-') {
+                // ffmpeg reads `-6dB` as one literal (0.501...): the sign belongs to
+                // the decibel value, so `1-6dB` is `1 + 0.501`
+                let db = self.db_literal_ahead();
+                self.neg_db = db;
                 let r = self.term()?;
-                n = Node::Bin(b'-', Box::new(n), Box::new(r));
+                n = Node::Bin(if db { b'+' } else { b'-' }, Box::new(n), Box::new(r));
             } else {
                 return Ok(n);
             }
         }
+    }
+    /// True when the next token is a number literal with a `dB` suffix.
+    fn db_literal_ahead(&mut self) -> bool {
+        self.ws();
+        let mut j = self.i;
+        let digits = |s: &[u8], mut j: usize| {
+            while j < s.len() && (s[j].is_ascii_digit() || s[j] == b'.') {
+                j += 1;
+            }
+            j
+        };
+        let k = digits(self.s, j);
+        if k == j {
+            return false;
+        }
+        j = k;
+        if j < self.s.len() && (self.s[j] == b'e' || self.s[j] == b'E') {
+            let mut e = j + 1;
+            if e < self.s.len() && (self.s[e] == b'+' || self.s[e] == b'-') {
+                e += 1;
+            }
+            let k = digits(self.s, e);
+            if k > e {
+                j = k;
+            }
+        }
+        self.s.get(j) == Some(&b'd') && self.s.get(j + 1) == Some(&b'B')
     }
     fn term(&mut self) -> Result<Node> {
         let mut n = self.unary()?;
@@ -257,6 +290,10 @@ impl<'a> Parser<'a> {
     }
     fn unary(&mut self) -> Result<Node> {
         if self.eat(b'-') {
+            if self.db_literal_ahead() {
+                self.neg_db = true;
+                return self.power();
+            }
             return Ok(Node::Neg(Box::new(self.unary()?)));
         }
         if self.eat(b'+') {
@@ -355,6 +392,13 @@ impl<'a> Parser<'a> {
             Ok(v) => v,
             Err(_) => return self.err("bad number"),
         };
+        // decibels: `6dB` is 10^(6/20)
+        let neg_db = std::mem::replace(&mut self.neg_db, false);
+        if self.s.get(self.i) == Some(&b'd') && self.s.get(self.i + 1) == Some(&b'B') {
+            self.i += 2;
+            let db = if neg_db { -v } else { v };
+            return Ok(Node::Num(10f64.powf(db / 20.0)));
+        }
         // SI postfixes
         if let Some(&c) = self.s.get(self.i) {
             let next_is_ident =
@@ -565,7 +609,7 @@ impl Expr {
     /// Parse `s`. `vars` are the variable names; values are supplied to [`Expr::eval`]
     /// in the same order.
     pub fn parse(s: &str, vars: &[&str]) -> Result<Expr> {
-        let mut p = Parser { s: s.as_bytes(), i: 0, vars };
+        let mut p = Parser { s: s.as_bytes(), i: 0, vars, neg_db: false };
         let root = p.sequence()?;
         if p.peek().is_some() {
             return p.err("trailing characters");
@@ -616,6 +660,21 @@ mod tests {
         assert_eq!(eval_str("if(gt(a,b),a,b)", &[("a", 3.0), ("b", 5.0)]).unwrap(), 5.0);
         assert_eq!(eval_str("min(4, 2, 9)", &[]).unwrap(), 2.0);
         assert_eq!(eval_str("2k + 1Ki", &[]).unwrap(), 3024.0);
+        // decibel literals, with ffmpeg's rule that a minus sign belongs to the value
+        let near = |e: &str, want: f64| {
+            let v = eval_str(e, &[]).unwrap();
+            assert!((v - want).abs() < 1e-6, "{e} = {v}, expected {want}");
+        };
+        near("6dB", 1.995262);
+        near("-6dB", 0.501187);
+        near("- 20dB", 0.1);
+        near("1-6dB", 1.501187);
+        near("2*-6dB", 1.002374);
+        near("-(6dB)", -1.995262);
+        near("-6dB^2", 0.251189);
+        near("--6dB", -0.501187);
+        near("3dB*2", 2.825075);
+        assert!(eval_str("-6db", &[]).is_err());
         assert_eq!(eval_str("st(0, 5); ld(0)*2", &[]).unwrap(), 10.0);
         assert_eq!(eval_str("between(5,1,10)*clip(20,0,7)", &[]).unwrap(), 7.0);
         assert_eq!(eval_str("3 > 2 && 1 <= 1", &[]).unwrap(), 1.0);

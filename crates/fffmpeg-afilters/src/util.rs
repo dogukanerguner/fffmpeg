@@ -337,14 +337,14 @@ pub fn desc(
 
 /// A multi-channel sample FIFO with amortised O(1) front removal.
 #[derive(Clone, Debug, Default)]
-pub struct Fifo {
-    ch: Vec<Vec<f32>>,
+pub struct FifoT<T> {
+    ch: Vec<Vec<T>>,
     start: usize,
 }
 
-impl Fifo {
-    pub fn new(channels: usize) -> Fifo {
-        Fifo { ch: vec![Vec::new(); channels], start: 0 }
+impl<T: Copy + Default> FifoT<T> {
+    pub fn new(channels: usize) -> FifoT<T> {
+        FifoT { ch: vec![Vec::new(); channels], start: 0 }
     }
     pub fn channels(&self) -> usize {
         self.ch.len()
@@ -356,7 +356,7 @@ impl Fifo {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    pub fn push(&mut self, data: &[Vec<f32>]) {
+    pub fn push(&mut self, data: &[Vec<T>]) {
         for (dst, src) in self.ch.iter_mut().zip(data) {
             dst.extend_from_slice(src);
         }
@@ -365,16 +365,16 @@ impl Fifo {
     pub fn push_silence(&mut self, n: usize) {
         for c in &mut self.ch {
             let l = c.len();
-            c.resize(l + n, 0.0);
+            c.resize(l + n, T::default());
         }
     }
     /// The buffered samples of channel `c`.
     #[inline]
-    pub fn chan(&self, c: usize) -> &[f32] {
+    pub fn chan(&self, c: usize) -> &[T] {
         &self.ch[c][self.start..]
     }
     #[inline]
-    pub fn chan_mut(&mut self, c: usize) -> &mut [f32] {
+    pub fn chan_mut(&mut self, c: usize) -> &mut [T] {
         let s = self.start;
         &mut self.ch[c][s..]
     }
@@ -397,7 +397,7 @@ impl Fifo {
         }
     }
     /// Remove and return the first `n` samples (fewer when less is buffered).
-    pub fn pop(&mut self, n: usize) -> Vec<Vec<f32>> {
+    pub fn pop(&mut self, n: usize) -> Vec<Vec<T>> {
         let n = n.min(self.len());
         let s = self.start;
         let out = self.ch.iter().map(|c| c[s..s + n].to_vec()).collect();
@@ -411,6 +411,9 @@ impl Fifo {
         self.start = 0;
     }
 }
+
+/// The FIFO of planar `f32` audio most filters use.
+pub type Fifo = FifoT<f32>;
 
 // ---------------------------------------------------------------------------------------
 // simple one-in / one-out processors
@@ -509,6 +512,161 @@ impl<D: Dsp> Filter for Simple<D> {
 /// Wrap a [`Dsp`] into a boxed [`Filter`].
 pub fn simple<D: Dsp>(dsp: D) -> Result<Box<dyn Filter>> {
     Ok(Box::new(Simple { dsp, rate: 0, pos: 0, next: None, done: false }))
+}
+
+// ---------------------------------------------------------------------------------------
+// one-in / one-out processors that work in the stream's own sample format
+// ---------------------------------------------------------------------------------------
+
+/// Like [`Dsp`], for the filters that ffmpeg runs in the sample format of their input
+/// (16 or 32-bit integers, `f32`, `f64`) with arithmetic that differs per format: the
+/// frame arrives as it is (8-bit audio as 16-bit) and is processed in place.
+pub trait FrameDsp: Send + 'static {
+    fn setup(&mut self, _rate: u32, _channels: usize) -> Result<()> {
+        Ok(())
+    }
+    /// Process one frame in place. `a.data` is `S16`, `S32`, `F32` or `F64`.
+    fn run(&mut self, a: &mut AudioFrame, ctx: &Ctx);
+    /// Samples to append after the last input, in the format `fmt` of the stream.
+    fn tail(&mut self, _fmt: SampleFormat) -> Option<AudioData> {
+        None
+    }
+    fn finish(&mut self) {}
+    fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
+        Err(Error::unsupported("filter does not accept commands"))
+    }
+}
+
+struct Native<D: FrameDsp> {
+    dsp: D,
+    rate: u32,
+    pos: i64,
+    next: Option<i64>,
+    fmt: SampleFormat,
+    mask: u64,
+    done: bool,
+}
+
+impl<D: FrameDsp> Filter for Native<D> {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let i = audio_inputs(inputs, 1, "audio filter")?;
+        self.rate = i.sample_rate;
+        self.dsp.setup(i.sample_rate, i.channels as usize)?;
+        Ok(vec![i])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let mut a = frame.into_audio()?;
+        if a.data.format() == SampleFormat::U8 {
+            a.data = AudioData::S16(a.data.to_s16());
+        }
+        self.fmt = a.data.format();
+        self.mask = a.channel_mask;
+        let n = a.samples() as i64;
+        let ps = pts_in_samples(&a);
+        let ctx = Ctx {
+            rate: self.rate,
+            pos: self.pos,
+            t: pts_secs(&a).unwrap_or(self.pos as f64 / self.rate.max(1) as f64),
+            pts: a.pts,
+            tb: a.time_base,
+        };
+        self.dsp.run(&mut a, &ctx);
+        self.pos += n;
+        self.next = Some(ps.unwrap_or(self.next.unwrap_or(0)) + n);
+        out.push((0, Frame::Audio(a)));
+        Ok(())
+    }
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
+        if self.done {
+            return Ok(());
+        }
+        self.done = true;
+        if let Some(tail) = self.dsp.tail(self.fmt) {
+            if tail.samples() > 0 {
+                let mut a = AudioFrame::new(tail, self.rate);
+                a.pts = Some(self.next.unwrap_or(0));
+                a.channel_mask = self.mask;
+                out.push((0, Frame::Audio(a)));
+            }
+        }
+        self.dsp.finish();
+        Ok(())
+    }
+    fn command(&mut self, name: &str, arg: &str) -> Result<()> {
+        self.dsp.command(name, arg)
+    }
+}
+
+/// Wrap a [`FrameDsp`] into a boxed [`Filter`].
+pub fn native<D: FrameDsp>(dsp: D) -> Result<Box<dyn Filter>> {
+    Ok(Box::new(Native { dsp, rate: 0, pos: 0, next: None, fmt: SampleFormat::F32, mask: 0, done: false }))
+}
+
+/// `a * b + c` the way the reference build of ffmpeg evaluates it inside one C
+/// expression: fused on AArch64 (its compiler contracts the expression into one
+/// multiply-add), separate operations elsewhere.
+#[inline(always)]
+pub fn fma64(a: f64, b: f64, c: f64) -> f64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a * b + c
+    }
+}
+/// [`fma64`] in single precision.
+#[inline(always)]
+pub fn fma32(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a * b + c
+    }
+}
+
+/// The samples of a frame as `f64` *in the units of their format* (16-bit samples
+/// as −32768..32767, floats as they are): lossless for every format, so a filter
+/// can buffer any stream in one type and still do the arithmetic of the format.
+pub fn to_carrier(data: &AudioData) -> Vec<Vec<f64>> {
+    fn m<T: Copy + Into<f64>>(v: &[Vec<T>]) -> Vec<Vec<f64>> {
+        v.iter().map(|c| c.iter().map(|&s| s.into()).collect()).collect()
+    }
+    match data {
+        AudioData::U8(v) => m(v),
+        AudioData::S16(v) => m(v),
+        AudioData::S32(v) => m(v),
+        AudioData::F32(v) => m(v),
+        AudioData::F64(v) => v.clone(),
+    }
+}
+
+/// Back from [`to_carrier`] values to format `fmt` (integers are truncated towards
+/// zero and saturated, like a C cast after clipping).
+pub fn from_carrier(ch: Vec<Vec<f64>>, fmt: SampleFormat) -> AudioData {
+    fn m<T: Copy>(v: Vec<Vec<f64>>, f: impl Fn(f64) -> T) -> Vec<Vec<T>> {
+        v.into_iter().map(|c| c.into_iter().map(&f).collect()).collect()
+    }
+    match fmt {
+        SampleFormat::U8 => AudioData::U8(m(ch, |s| s as u8)),
+        SampleFormat::S16 => AudioData::S16(m(ch, |s| s as i16)),
+        SampleFormat::S32 => AudioData::S32(m(ch, |s| s as i32)),
+        SampleFormat::F32 => AudioData::F32(m(ch, |s| s as f32)),
+        SampleFormat::F64 => AudioData::F64(ch),
+    }
 }
 
 /// Linear cross-mix used by the many filters with a `mix` option:
