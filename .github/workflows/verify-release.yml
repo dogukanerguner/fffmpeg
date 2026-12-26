@@ -374,3 +374,308 @@ jobs:
             echo "|---|---|---|"
             cat "$RUNNER_TEMP/rows"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The .deb and .rpm packages of the release, installed in clean distribution images.
+  packages:
+    name: .deb and .rpm (${{ matrix.arch }})
+    needs: plan
+    if: needs.plan.outputs.has_deb == 'true' && needs.plan.outputs.has_rpm == 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.installer_ref }}
+      - run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*.deb' --pattern '*.rpm' --pattern SHA256SUMS
+          (cd dist && sha256sum -c --ignore-missing SHA256SUMS)
+          sh packaging/ci/verify-packages.sh dist "$VERSION"
+
+  # Homebrew, from the public tap: what `brew install dogukanerguner/fffmpeg/fffmpeg`
+  # gives a user today. The tap follows a release within six hours (its own workflow),
+  # so a tap that is still at the previous release is reported, not failed.
+  homebrew-tap:
+    name: Homebrew tap (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-latest]
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.installer_ref }}
+      - name: Homebrew on the PATH (Linux)
+        if: runner.os == 'Linux'
+        run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: brew install
+        run: |
+          brew --version
+          time brew install "${GITHUB_REPOSITORY_OWNER}/fffmpeg/fffmpeg"
+          fffmpeg -version
+          fffprobe -version
+          got=$(fffmpeg -version | head -n 1 | sed 's/^fffmpeg version \([^ ]*\).*/\1/')
+          if [ "$got" != "$VERSION" ]; then
+            echo "::warning::the tap installs $got, the release being verified is $VERSION (the tap follows a release within six hours; gh workflow run update.yml --repo ${GITHUB_REPOSITORY_OWNER}/homebrew-fffmpeg)"
+          fi
+      - name: brew test
+        run: brew test "${GITHUB_REPOSITORY_OWNER}/fffmpeg/fffmpeg"
+      - name: Smoke test
+        env:
+          EXPECT_ENCODERS: libopenh264 librav1e
+          REJECT_ENCODERS: libsvtav1 libx264
+        run: sh packaging/smoke-test.sh "$(brew --prefix)/bin"
+
+  # Homebrew, from the formula templates of this checkout, filled in for the release:
+  # proves that what release.yml will attach to the next release installs.
+  homebrew-formula:
+    name: Homebrew formula of this checkout (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04-arm]
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.installer_ref }}
+      - name: Set up Homebrew (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            NONINTERACTIVE=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          fi
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Fill the formulas and put them in a local tap
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          REPO="$GITHUB_REPOSITORY" sh packaging/release-manifests.sh "$VERSION" SHA256SUMS out
+          tap="$(brew --repository)/Library/Taps/local/homebrew-fffmpeg"
+          mkdir -p "$tap/Formula"
+          cp out/homebrew/*.rb "$tap/Formula/"
+          cat "$tap/Formula/fffmpeg.rb"
+      - name: brew style
+        if: runner.os == 'macOS'
+        run: brew style local/fffmpeg
+      - name: brew install, brew test
+        run: |
+          time brew install local/fffmpeg/fffmpeg
+          fffmpeg -version | head -n 1 | grep -F "version $VERSION "
+          brew test local/fffmpeg/fffmpeg
+      - name: brew audit (reported, not required)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: brew audit --strict local/fffmpeg/fffmpeg local/fffmpeg/fffmpeg-source
+
+  # Scoop: the manifest of this checkout filled in for the release, installed from the
+  # file and through `scoop bucket add`.
+  scoop:
+    name: Scoop (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.installer_ref }}
+      - name: Fill the manifest
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          REPO="$GITHUB_REPOSITORY" sh packaging/release-manifests.sh "$VERSION" SHA256SUMS out
+          cat out/scoop/fffmpeg.json
+          # A bucket is a git repository with the manifests in bucket/.
+          mkdir -p "$RUNNER_TEMP/bucket-repo/bucket"
+          cp out/scoop/fffmpeg.json "$RUNNER_TEMP/bucket-repo/bucket/"
+          cd "$RUNNER_TEMP/bucket-repo"
+          git init -q -b main
+          git -c user.name=ci -c user.email=ci@example.invalid add -A
+          git -c user.name=ci -c user.email=ci@example.invalid commit -q -m bucket
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          iex "& {$(irm get.scoop.sh)} -RunAsAdmin"
+          "$env:USERPROFILE\scoop\shims" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: "scoop install <manifest file>"
+        shell: pwsh
+        run: |
+          scoop install "$PWD\out\scoop\fffmpeg.json"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out = fffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out
+          if ($out[0] -notlike "*version $env:VERSION *") { Write-Host '::error::unexpected version'; exit 1 }
+          fffprobe -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scoop uninstall fffmpeg
+          if (Get-Command fffmpeg -ErrorAction SilentlyContinue) { Write-Host '::error::fffmpeg is still on the PATH'; exit 1 }
+      - name: "scoop bucket add, scoop install fffmpeg"
+        shell: pwsh
+        run: |
+          scoop bucket add fffmpeg "$env:RUNNER_TEMP\bucket-repo"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scoop install fffmpeg/fffmpeg
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scoop list
+          fffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "SCOOP_APP=$(scoop prefix fffmpeg)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Smoke test
+        env:
+          EXPECT_ENCODERS: libopenh264 librav1e
+          REJECT_ENCODERS: libsvtav1 libx264 h264_videotoolbox
+        run: sh packaging/smoke-test.sh "$SCOOP_APP"
+      - name: "The bucket of the repository's default branch (once bucket/ is on it)"
+        shell: pwsh
+        run: |
+          $raw = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/HEAD/bucket/fffmpeg.json"
+          try { irm $raw | Out-Null } catch { Write-Host "::notice::bucket/fffmpeg.json is not on the default branch yet: skipped"; exit 0 }
+          scoop uninstall fffmpeg
+          scoop bucket rm fffmpeg
+          scoop bucket add fffmpeg "https://github.com/$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          scoop install fffmpeg/fffmpeg
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          fffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  # winget: the manifest of this checkout filled in for the release, validated and
+  # installed from the local files (it is not in the winget community repository).
+  winget:
+    name: winget (windows-latest)
+    needs: plan
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.installer_ref }}
+      - name: Fill the manifest
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          REPO="$GITHUB_REPOSITORY" sh packaging/release-manifests.sh "$VERSION" SHA256SUMS out
+          cat out/winget/*.yaml
+      - name: winget validate
+        shell: pwsh
+        run: |
+          winget --version
+          winget validate --manifest "$PWD\out\winget"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: winget install --manifest
+        shell: pwsh
+        run: |
+          winget settings --enable LocalManifestFiles
+          winget install --manifest "$PWD\out\winget" --accept-source-agreements --accept-package-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $links = "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+          Get-ChildItem $links
+          $out = & "$links\fffmpeg.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $out
+          if ($out[0] -notlike "*version $env:VERSION *") { Write-Host '::error::unexpected version'; exit 1 }
+          & "$links\fffprobe.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: winget uninstall
+        shell: pwsh
+        run: |
+          winget uninstall --id dogukanerguner.FFFmpeg --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  # cargo binstall: the [package.metadata.binstall] table of crates/fffmpeg/Cargo.toml
+  # must lead to the release archives (no compilation).
+  binstall:
+    name: cargo binstall (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.installer_ref }}
+      - name: Install cargo-binstall
+        run: |
+          curl -L --proto '=https' --tlsv1.2 -sSf --retry 3 \
+            https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
+      - name: cargo binstall fffmpeg (only the release archives are allowed as a source)
+        run: |
+          cargo_version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "$cargo_version" != "$VERSION" ]; then
+            echo "::notice::Cargo.toml is at $cargo_version, the release is $VERSION: skipped"
+            exit 0
+          fi
+          export CARGO_INSTALL_ROOT="$RUNNER_TEMP/binstall"
+          cargo binstall --no-confirm --manifest-path crates/fffmpeg/Cargo.toml --strategies crate-meta-data fffmpeg
+          "$CARGO_INSTALL_ROOT/bin/fffmpeg" -version | head -n 1 | grep -F "version $VERSION "
+          "$CARGO_INSTALL_ROOT/bin/fffprobe" -version
+          EXPECT_ENCODERS="libopenh264 librav1e" REJECT_ENCODERS="libsvtav1 libx264" sh packaging/smoke-test.sh "$CARGO_INSTALL_ROOT/bin"
+
+  # The container image of the release, when there is one.
+  image:
+    name: container image (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - name: docker run
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$VERSION"
+          if ! docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "::notice::$image does not exist (or is not public): skipped"
+            exit 0
+          fi
+          docker pull "$image"
+          docker run --rm "$image" -version | tee version.txt
+          head -n 1 version.txt | grep -F "version $VERSION "
+          mkdir work && chmod 777 work
+          docker run --rm -v "$PWD/work":/work "$image" -hide_banner -v error -y \
+            -f lavfi -i "testsrc=d=1:s=320x240:r=10" -f lavfi -i "sine=f=440:d=1" -c:v libopenh264 -c:a aac clip.mp4
+          codecs=$(docker run --rm -v "$PWD/work":/work --entrypoint fffprobe "$image" \
+            -v error -show_entries stream=codec_name -of csv=p=0 clip.mp4 | tr '\n' ',')
+          echo "clip.mp4: $codecs"
+          [ "$codecs" = "h264,aac," ]
+          docker image inspect "$image" --format 'size: {{.Size}} bytes'

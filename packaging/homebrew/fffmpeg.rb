@@ -1,38 +1,46 @@
-# Homebrew formula for FFFmpeg: builds from the tagged source, with SVT-AV1 linked in
-# (the prebuilt release binaries leave SVT-AV1 out).
-#
-# `url` and `sha256` below are placeholders. The release workflow
-# (.github/workflows/release.yml) writes a copy of this file with both filled in for
-# the tag being released and attaches it to the GitHub release as `fffmpeg.rb`.
-# Publishing is a manual step: copy that file to `Formula/fffmpeg.rb` in a tap
-# repository named `homebrew-fffmpeg`; users then run
+# Homebrew formula for FFFmpeg: installs the prebuilt binaries of a GitHub release (the
+# same archives install.sh downloads). Nothing is compiled; it installs in seconds.
+# The prebuilt binaries have no SVT-AV1 and no libx264 encoder; the formula
+# `fffmpeg-source` builds from source with SVT-AV1.
 #
 #   brew install dogukanerguner/fffmpeg/fffmpeg
 #
-# To fill the placeholders by hand:
-#   curl -fsSL https://github.com/dogukanerguner/fffmpeg/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256
+# `version`, the URLs and the checksums are rewritten for each release by
+# packaging/homebrew/fill.sh (run by .github/workflows/release.yml, which attaches the
+# result to the GitHub release).
 class Fffmpeg < Formula
   desc "Media toolkit written in Rust with an ffmpeg-compatible command-line"
   homepage "https://github.com/dogukanerguner/fffmpeg"
-  url "https://github.com/dogukanerguner/fffmpeg/archive/refs/tags/v0.1.0.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  version "0.1.1"
   license any_of: ["MIT", "Apache-2.0"]
-  head "https://github.com/dogukanerguner/fffmpeg.git", branch: "main"
 
-  depends_on "pkgconf" => :build
-  depends_on "rust" => :build
-  # The AV1 encoder bridge links libSvtAv1Enc 4.x; with another major version the build
-  # still succeeds and AV1 is encoded by rav1e.
-  depends_on "svt-av1"
-
-  on_intel do
-    # OpenH264's x86 assembly
-    depends_on "nasm" => :build
+  on_macos do
+    on_arm do
+      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.1.1/fffmpeg-0.1.1-aarch64-apple-darwin.tar.gz"
+      sha256 "65d2ba9f1769acf6ac9aee952ead55cd0ef7c3a7641f1bd406efb84a2ac4068b"
+    end
+    on_intel do
+      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.1.1/fffmpeg-0.1.1-x86_64-apple-darwin.tar.gz"
+      sha256 "eae7a206a7ed8eaaf36e3a8f092512b209e5aa78a1e12c24c46f2c31b02d1f0d"
+    end
   end
 
+  on_linux do
+    on_arm do
+      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.1.1/fffmpeg-0.1.1-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "58140c7cb37ca76b921aba6a10b09ea5c93fdf3b161dc558ae81a989b698fad3"
+    end
+    on_intel do
+      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.1.1/fffmpeg-0.1.1-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "ee12e5b64a3f4f1cf92006e0a95a9ee0f09ee7c5cfdbf4ad4a02e6241fb17330"
+    end
+  end
+
+  conflicts_with "fffmpeg-source", because: "both install `fffmpeg` and `fffprobe`"
+
   def install
-    system "cargo", "install", *std_cargo_args(path: "crates/fffmpeg")
-    doc.install "README.md", "CHANGELOG.md"
+    bin.install "fffmpeg", "fffprobe"
+    doc.install "README.md", "CHANGELOG.md", "THIRD-PARTY-LICENSES.md"
   end
 
   test do

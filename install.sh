@@ -10,6 +10,8 @@
 # Environment:
 #   FFFMPEG_VERSION      release to install, e.g. v0.1.0 or 0.1.0 (default: the latest release)
 #   FFFMPEG_INSTALL_DIR  where the binaries go (default: ~/.local/bin)
+#   FFFMPEG_LIBC         Linux only: gnu or musl. Default: the glibc build when the system has
+#                        glibc 2.28 or newer, else the static musl build (Alpine, old distributions).
 #   FFFMPEG_BASE_URL     release base URL (default: https://github.com/dogukanerguner/fffmpeg/releases);
 #                        for mirrors and tests. Layout: <base>/latest redirects to <base>/tag/<tag>,
 #                        files live at <base>/download/<tag>/<file>.
@@ -35,7 +37,7 @@ fetch() {
 # final_url URL -> the URL after following redirects
 final_url() {
   if have curl; then
-    curl -fsSL -o /dev/null -w '%{url_effective}' "$1"
+    curl -fsSL --retry 3 -o /dev/null -w '%{url_effective}' "$1"
   elif have wget; then
     # The last Location header of the redirect chain. BusyBox wget has no -S for
     # this; it fails here and the caller asks for FFFMPEG_VERSION.
@@ -78,8 +80,8 @@ detect_target() {
       if [ "$(uname -o 2>/dev/null || true)" = Android ]; then
         err "Android is not supported by the prebuilt binaries"
       fi
-      check_glibc
-      target="$arch-unknown-linux-gnu"
+      detect_libc
+      target="$arch-unknown-linux-$libc"
       ;;
     MINGW* | MSYS* | CYGWIN*)
       err "on Windows use PowerShell:  irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex"
@@ -88,28 +90,101 @@ detect_target() {
   esac
 }
 
-# The Linux binaries are linked against glibc 2.28 or newer.
-check_glibc() {
-  for f in /lib/ld-musl-*; do
-    if [ -e "$f" ] && ! have getconf; then
-      err "this system uses musl libc; the prebuilt binaries need glibc. Build from source: cargo install --git https://github.com/$REPO fffmpeg"
-    fi
-  done
+# Linux: sets libc to gnu or musl, and libc_note to the reason when it is musl.
+# The glibc build needs glibc 2.28 or newer. The musl build is linked statically and
+# runs on any Linux system, whatever its C library; it is taken where the glibc build
+# cannot run.
+detect_libc() {
+  libc_note=
+  libc_forced=
+  case "${FFFMPEG_LIBC:-}" in
+    gnu | musl) libc=$FFFMPEG_LIBC; libc_forced=1; return 0 ;;
+    "") ;;
+    *) err "FFFMPEG_LIBC must be gnu or musl" ;;
+  esac
+  libc=gnu
   ver=$(getconf GNU_LIBC_VERSION 2>/dev/null | sed 's/^[^0-9]*//' || true)
   if [ -z "$ver" ]; then
-    if ldd --version 2>&1 | grep -qi musl; then
-      err "this system uses musl libc; the prebuilt binaries need glibc. Build from source: cargo install --git https://github.com/$REPO fffmpeg"
+    # No getconf (or not glibc's): ask ldd. glibc: "ldd (GNU libc) 2.31"; musl says "musl libc".
+    lddout=$(ldd --version 2>&1 || true)
+    if printf '%s\n' "$lddout" | grep -qi musl; then
+      libc=musl
+      libc_note="this system uses musl libc"
+      return 0
     fi
-    # Unknown C library version: go on, the check after installation tells.
+    ver=$(printf '%s\n' "$lddout" | sed -n '1s/^.* \([0-9][0-9]*\.[0-9][0-9.]*\)$/\1/p')
+  fi
+  if [ -z "$ver" ]; then
+    for f in /lib/ld-musl-*; do
+      if [ -e "$f" ]; then
+        libc=musl
+        libc_note="this system uses musl libc"
+        return 0
+      fi
+    done
+    # Unknown C library: try the glibc build; main falls back to the static one if it
+    # does not start.
     return 0
   fi
   major=${ver%%.*}
   minor=${ver#*.}
   minor=${minor%%.*}
-  case "$major$minor" in *[!0-9]*) return 0 ;; esac
+  case "$major$minor" in *[!0-9]* | "") return 0 ;; esac
   if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 28 ]; }; then
-    err "glibc $ver is too old; the prebuilt binaries need glibc 2.28 or newer. Build from source: cargo install --git https://github.com/$REPO fffmpeg"
+    libc=musl
+    libc_note="glibc $ver is older than 2.28, which the glibc build needs"
   fi
+}
+
+not_starting() {
+  err "installed to $dir, but $dir/fffmpeg does not start on this system; please report it at https://github.com/$REPO/issues"
+}
+
+# Downloads, verifies and installs the build for $target. Returns 1 when everything
+# went well except that the installed fffmpeg does not start; exits on any other error.
+install_build() {
+  name="fffmpeg-$version-$target"
+  asset="$name.tar.gz"
+
+  say "Downloading $asset ($tag)"
+  if ! fetch "$base/download/$tag/$asset" "$tmp/$asset"; then
+    case "$target" in
+      *-linux-musl)
+        err "download failed: $base/download/$tag/$asset
+${libc_note:-the static (musl) build was asked for}, and release $tag may not have a static (musl) build (0.1.1 and older have none).
+The glibc build needs glibc 2.28 or newer. Or build from source: cargo install --git https://github.com/$REPO fffmpeg"
+        ;;
+    esac
+    err "download failed: $base/download/$tag/$asset"
+  fi
+  fetch "$base/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" \
+    || err "download failed: $base/download/$tag/SHA256SUMS"
+
+  want=$(awk -v f="$asset" '{ n = $2; sub(/^\*/, "", n); if (n == f) { print $1; exit } }' "$tmp/SHA256SUMS")
+  [ -n "$want" ] || err "SHA256SUMS has no entry for $asset"
+  got=$(sha256_of "$tmp/$asset")
+  if [ "$got" != "$want" ]; then
+    err "checksum mismatch for $asset (expected $want, got $got); nothing was installed"
+  fi
+  say "Checksum verified (sha256 $got)"
+
+  rm -rf "$tmp/x"
+  mkdir "$tmp/x"
+  tar -xzf "$tmp/$asset" -C "$tmp/x"
+  for bin in fffmpeg fffprobe; do
+    [ -f "$tmp/x/$name/$bin" ] || err "the archive does not contain $name/$bin"
+  done
+
+  mkdir -p "$dir" || err "cannot create $dir (set FFFMPEG_INSTALL_DIR to a directory you can write to)"
+  for bin in fffmpeg fffprobe; do
+    # Copy next to the destination and rename: a running fffmpeg is never half replaced.
+    cp "$tmp/x/$name/$bin" "$dir/.$bin.new.$$" \
+      || err "cannot write to $dir (set FFFMPEG_INSTALL_DIR to a directory you can write to)"
+    chmod 755 "$dir/.$bin.new.$$"
+    mv -f "$dir/.$bin.new.$$" "$dir/$bin"
+  done
+
+  "$dir/fffmpeg" -version >/dev/null 2>&1
 }
 
 main() {
@@ -137,45 +212,23 @@ main() {
     *[!A-Za-z0-9._+-]*) err "unexpected release name '$tag'" ;;
   esac
   version=${tag#v}
-  name="fffmpeg-$version-$target"
-  asset="$name.tar.gz"
 
   tmp=$(mktemp -d 2>/dev/null || mktemp -d -t fffmpeg-install)
   # shellcheck disable=SC2064  # expand $tmp now: it is a local of this function
   trap "rm -rf '$tmp'" EXIT
   trap 'exit 1' INT TERM HUP
 
-  say "Downloading $asset ($tag)"
-  fetch "$base/download/$tag/$asset" "$tmp/$asset" \
-    || err "download failed: $base/download/$tag/$asset"
-  fetch "$base/download/$tag/SHA256SUMS" "$tmp/SHA256SUMS" \
-    || err "download failed: $base/download/$tag/SHA256SUMS"
-
-  want=$(awk -v f="$asset" '{ n = $2; sub(/^\*/, "", n); if (n == f) { print $1; exit } }' "$tmp/SHA256SUMS")
-  [ -n "$want" ] || err "SHA256SUMS has no entry for $asset"
-  got=$(sha256_of "$tmp/$asset")
-  if [ "$got" != "$want" ]; then
-    err "checksum mismatch for $asset (expected $want, got $got); nothing was installed"
-  fi
-  say "Checksum verified (sha256 $got)"
-
-  mkdir "$tmp/x"
-  tar -xzf "$tmp/$asset" -C "$tmp/x"
-  for bin in fffmpeg fffprobe; do
-    [ -f "$tmp/x/$name/$bin" ] || err "the archive does not contain $name/$bin"
-  done
-
-  mkdir -p "$dir" || err "cannot create $dir (set FFFMPEG_INSTALL_DIR to a directory you can write to)"
-  for bin in fffmpeg fffprobe; do
-    # Copy next to the destination and rename: a running fffmpeg is never half replaced.
-    cp "$tmp/x/$name/$bin" "$dir/.$bin.new.$$" \
-      || err "cannot write to $dir (set FFFMPEG_INSTALL_DIR to a directory you can write to)"
-    chmod 755 "$dir/.$bin.new.$$"
-    mv -f "$dir/.$bin.new.$$" "$dir/$bin"
-  done
-
-  if ! "$dir/fffmpeg" -version >/dev/null 2>&1; then
-    err "installed to $dir, but $dir/fffmpeg does not start on this system; please report it at https://github.com/$REPO/issues"
+  [ -z "${libc_note:-}" ] || say "Note: $libc_note; installing the static (musl) build."
+  if ! install_build; then
+    # Linux with a C library the detection could not place: the static build runs anywhere.
+    if [ "$target" = "$arch-unknown-linux-gnu" ] && [ -z "${libc_forced:-}" ]; then
+      say "The glibc build does not start on this system; installing the static (musl) build instead."
+      libc_note="the glibc build does not start on this system"
+      target="$arch-unknown-linux-musl"
+      install_build || not_starting
+    else
+      not_starting
+    fi
   fi
   say "Installed fffmpeg and fffprobe $version to $dir"
 

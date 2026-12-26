@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: dogukanerguner.FFFmpeg
+PackageVersion: 0.1.1
+PackageLocale: en-US
+Publisher: FFFmpeg project
+PublisherUrl: https://github.com/dogukanerguner/fffmpeg
+PublisherSupportUrl: https://github.com/dogukanerguner/fffmpeg/issues
+PackageName: FFFmpeg
+PackageUrl: https://github.com/dogukanerguner/fffmpeg
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/dogukanerguner/fffmpeg/blob/v0.1.1/LICENSE-MIT
+ShortDescription: Media toolkit written in Rust with an ffmpeg-compatible command line
+Description: |-
+  fffmpeg converts, filters and streams audio and video; fffprobe inspects media files.
+  Prebuilt binaries: AV1 is encoded by rav1e and H.264 by OpenH264 (no SVT-AV1, no libx264).
+Moniker: fffmpeg
+Tags:
+- audio
+- ffmpeg
+- media
+- transcoding
+- video
+ReleaseNotesUrl: https://github.com/dogukanerguner/fffmpeg/releases/tag/v0.1.1
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

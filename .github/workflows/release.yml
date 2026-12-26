@@ -20,11 +20,22 @@
 #                     OpenH264's assembly, both built with nasm.
 #   macOS             VideoToolbox / AudioToolbox; links only system libraries and
 #                     frameworks; deployment target 11.0.
-#   Linux             built in a manylinux_2_28 container: needs glibc >= 2.28 and
+#   Linux (gnu)       built in a manylinux_2_28 container: needs glibc >= 2.28 and
 #                     nothing else (libstdc++ is linked statically). See
 #                     packaging/linux/build-in-container.sh for the reasoning.
+#   Linux (musl)      built in an Alpine container, linked statically: runs on any
+#                     Linux system (Alpine, glibc older than 2.28, FROM scratch). Uses
+#                     mimalloc. See packaging/linux/build-musl-in-container.sh.
 #   Windows           MSVC with the C runtime linked statically: no Visual C++
 #                     redistributable needed.
+#
+# Besides the archives, a release carries: SHA256SUMS; .deb and .rpm packages made from
+# the Linux glibc archives (packaging/linux/make-packages.sh); the Homebrew formulas, the
+# Scoop manifest and the winget manifest (packaging/release-manifests.sh); and the
+# container image ghcr.io/<owner>/fffmpeg, made from the static Linux archives
+# (packaging/docker). After publishing, the workflow starts verify-release.yml, which
+# installs the release the way users do, and commits the manifests of the new release to
+# main (bucket/fffmpeg.json is what `scoop bucket add` reads).
 name: Release
 
 on:
@@ -66,6 +77,7 @@ jobs:
       locked: ${{ steps.plan.outputs.locked }}
       matrix: ${{ steps.plan.outputs.matrix }}
       count: ${{ steps.plan.outputs.count }}
+      has_musl: ${{ steps.plan.outputs.has_musl }}
     steps:
       - uses: actions/checkout@v4
       - id: plan
@@ -74,13 +86,16 @@ jobs:
           INPUT_ONLY: ${{ github.event.inputs.only }}
           # The release targets. `os` builds the target natively and also tests the
           # installer; `image` is the container the Linux build runs in; `asm` installs
-          # nasm and enables the x86 assembly of rav1e / rav1d.
+          # nasm and enables the x86 assembly of rav1e / rav1d (the Linux build scripts
+          # do that themselves); `musl` marks the static Linux builds.
           TARGETS: |
             [
               {"target": "aarch64-apple-darwin",      "os": "macos-latest"},
               {"target": "x86_64-apple-darwin",       "os": "macos-15-intel", "asm": true},
               {"target": "x86_64-unknown-linux-gnu",  "os": "ubuntu-latest",    "image": "quay.io/pypa/manylinux_2_28_x86_64"},
               {"target": "aarch64-unknown-linux-gnu", "os": "ubuntu-24.04-arm", "image": "quay.io/pypa/manylinux_2_28_aarch64"},
+              {"target": "x86_64-unknown-linux-musl",  "os": "ubuntu-latest",    "image": "alpine:3.25", "musl": true},
+              {"target": "aarch64-unknown-linux-musl", "os": "ubuntu-24.04-arm", "image": "alpine:3.25", "musl": true},
               {"target": "x86_64-pc-windows-msvc",    "os": "windows-latest", "asm": true}
             ]
         run: |
@@ -128,6 +143,7 @@ jobs:
           {
             echo "matrix=$matrix"
             echo "count=$count"
+            echo "has_musl=$(printf '%s' "$matrix" | jq '[.include[] | select(.musl)] | length > 0')"
             echo "locked=$locked"
             echo "tag=$tag"
             echo "version=$version"
@@ -184,17 +200,33 @@ jobs:
           # shellcheck disable=SC2086  # FEATURES and CARGO_LOCKED are options or empty
           cargo build --release $CARGO_LOCKED -p fffmpeg --target "$TARGET" $FEATURES
 
-      - name: Build (Linux, in a manylinux_2_28 container)
+      - name: Build (Linux, in a manylinux_2_28 or Alpine container)
         if: runner.os == 'Linux'
         env:
           IMAGE: ${{ matrix.image }}
+          SCRIPT: ${{ matrix.musl && 'build-musl-in-container.sh' || 'build-in-container.sh' }}
         run: |
           docker run --rm -v "$PWD":/src -w /src -e CARGO_TERM_COLOR -e CARGO_LOCKED "$IMAGE" \
-            packaging/linux/build-in-container.sh "$TARGET"
+            "packaging/linux/$SCRIPT" "$TARGET"
           sudo chown -R "$(id -u):$(id -g)" target
 
-      - name: Check library dependencies (Linux)
-        if: runner.os == 'Linux'
+      - name: Check that the binaries are static (Linux, musl)
+        if: runner.os == 'Linux' && matrix.musl
+        run: |
+          status=0
+          for bin in fffmpeg fffprobe; do
+            f="target/$TARGET/release/$bin"
+            echo "== $bin"
+            file "$f"
+            if objdump -p "$f" | grep -E 'NEEDED|INTERP'; then
+              echo "::error::$bin is not a static executable"
+              status=1
+            fi
+          done
+          exit $status
+
+      - name: Check library dependencies (Linux, glibc)
+        if: runner.os == 'Linux' && !matrix.musl
         run: |
           status=0
           for bin in fffmpeg fffprobe; do
@@ -311,8 +343,23 @@ jobs:
           REJECT_ENCODERS: libsvtav1 libx264 h264_videotoolbox
         run: sh packaging/smoke-test.sh "unpacked/$NAME"
 
-      - name: Smoke test (Linux, in clean distribution images)
-        if: runner.os == 'Linux'
+      - name: Smoke test (Linux musl, in images with musl, old glibc, uClibc)
+        if: runner.os == 'Linux' && matrix.musl
+        run: |
+          # The static build needs no C library at all: Alpine (musl), distributions
+          # whose glibc is older than 2.28, and BusyBox built against uClibc.
+          for image in alpine:3.25 alpine:3.16 centos:7 ubuntu:18.04 debian:10-slim busybox:stable-uclibc; do
+            echo "::group::$image"
+            docker run --rm \
+              -v "$PWD/unpacked":/pkg:ro -v "$PWD/packaging":/packaging:ro \
+              -e EXPECT_ENCODERS="libopenh264 librav1e" \
+              -e REJECT_ENCODERS="libsvtav1 libx264 h264_videotoolbox" \
+              "$image" sh /packaging/smoke-test.sh "/pkg/$NAME"
+            echo "::endgroup::"
+          done
+
+      - name: Smoke test (Linux glibc, in clean distribution images)
+        if: runner.os == 'Linux' && !matrix.musl
         run: |
           # Bare images: no ffmpeg, no codec libraries, no libstdc++ in some of them.
           # debian:10 and almalinux:8 carry glibc 2.28, the oldest one supported.
@@ -346,7 +393,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Lint the shell scripts
-        run: shellcheck install.sh packaging/smoke-test.sh packaging/linux/build-in-container.sh
+        run: shellcheck install.sh packaging/*.sh packaging/*/*.sh
 
       - uses: actions/download-artifact@v4
         with:
@@ -354,36 +401,53 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: .deb and .rpm packages (from the Linux glibc archives)
+        env:
+          NFPM_VERSION: 2.49.2
+          NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+        run: |
+          ls -l dist
+          [ "$(find dist -maxdepth 1 -type f | wc -l)" -eq "$COUNT" ] || { echo "::error::expected $COUNT packages"; exit 1; }
+          shopt -s nullglob
+          archives=(dist/fffmpeg-*-unknown-linux-gnu.tar.gz)
+          if [ ${#archives[@]} -eq 0 ]; then
+            echo "::notice::no Linux glibc archive in this run: no .deb / .rpm"
+            exit 0
+          fi
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/nfpm.tar.gz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v$NFPM_VERSION/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          echo "$NFPM_SHA256  $RUNNER_TEMP/nfpm.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/nfpm"
+          tar -xzf "$RUNNER_TEMP/nfpm.tar.gz" -C "$RUNNER_TEMP/nfpm" nfpm
+          for archive in "${archives[@]}"; do
+            NFPM="$RUNNER_TEMP/nfpm/nfpm" sh packaging/linux/make-packages.sh "$archive" dist
+          done
+          for deb in dist/*.deb; do dpkg-deb --info "$deb"; dpkg-deb --contents "$deb"; done
+
       - name: Checksums
         run: |
           cd dist
-          ls -l
-          [ "$(find . -maxdepth 1 -type f | wc -l)" -eq "$COUNT" ] || { echo "::error::expected $COUNT packages"; exit 1; }
-          sha256sum fffmpeg-* > SHA256SUMS
+          sha256sum fffmpeg[-_]* > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Homebrew formula
+      - name: Homebrew formulas, Scoop manifest, winget manifest
         run: |
-          # The formula builds from source. A real release points at the tag's tarball;
-          # a dry run has no tag, so it points at the commit instead.
+          # The source formula of a real release points at the tag's tarball; a dry run
+          # has no tag, so it points at the commit instead.
           if [ "$DRY_RUN" = true ]; then
             url="https://github.com/$GITHUB_REPOSITORY/archive/$GITHUB_SHA.tar.gz"
           else
             url="https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$TAG.tar.gz"
           fi
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/source.tar.gz" "$url"
-          sha=$(sha256sum "$RUNNER_TEMP/source.tar.gz" | cut -d ' ' -f 1)
-          sed -e "s|^  url \".*\"|  url \"$url\"|" -e "s|^  sha256 \".*\"|  sha256 \"$sha\"|" \
-            packaging/homebrew/fffmpeg.rb > formula.rb
-          if [ "$DRY_RUN" = true ]; then
-            # Homebrew cannot read a version out of a commit URL.
-            sed -i "s|^  sha256 \".*\"|&\n  version \"$VERSION\"|" formula.rb
-          fi
-          grep -q "url \"$url\"" formula.rb && grep -q "sha256 \"$sha\"" formula.rb
-          ruby -c formula.rb
+          REPO="$GITHUB_REPOSITORY" sh packaging/release-manifests.sh "$VERSION" dist/SHA256SUMS manifests "$url"
+          find manifests -type f | sort
           mkdir extra
-          mv formula.rb extra/fffmpeg.rb
-          cat extra/fffmpeg.rb
+          # Release assets: the two formulas (the tap repository takes them from the
+          # release) and the Scoop manifest.
+          for f in manifests/homebrew/fffmpeg.rb manifests/homebrew/fffmpeg-source.rb manifests/scoop/fffmpeg.json; do
+            if [ -f "$f" ]; then cp "$f" extra/; fi
+          done
+          if [ -f extra/fffmpeg.json ]; then jq . extra/fffmpeg.json > /dev/null; fi
 
       - name: Release notes from CHANGELOG.md
         run: |
@@ -410,7 +474,7 @@ jobs:
             echo "irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex        # Windows (PowerShell)"
             echo '```'
             echo
-            echo "The packages below are verified against \`SHA256SUMS\` by the installers. The README lists what each prebuilt binary contains."
+            echo "The packages below are verified against \`SHA256SUMS\` by the installers. The README lists the other ways to install (Homebrew, Scoop, .deb / .rpm, container image) and what each prebuilt binary contains."
           } >> notes.md
           mv notes.md extra/notes.md
           {
@@ -428,6 +492,7 @@ jobs:
           path: |
             dist
             extra
+            manifests
           if-no-files-found: error
           compression-level: 0
 
@@ -455,6 +520,7 @@ jobs:
       - name: Start the stand-in release server (macOS, Linux)
         if: runner.os != 'Windows'
         run: |
+          ls -l bundle/dist
           nohup python3 packaging/ci/fake-release-server.py bundle/dist "$TAG" 8123 > "$RUNNER_TEMP/server.log" 2>&1 &
           sleep 2
           curl -fsS -o /dev/null http://127.0.0.1:8123/download/"$TAG"/SHA256SUMS
@@ -468,7 +534,7 @@ jobs:
           Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:8123/download/$env:TAG/SHA256SUMS" | Out-Null
 
       - name: "install.sh: latest release, piped into sh, default directory"
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && !matrix.musl
         run: |
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
@@ -478,13 +544,13 @@ jobs:
           EXPECT_ENCODERS="libopenh264 librav1e" REJECT_ENCODERS="libsvtav1 libx264" sh packaging/smoke-test.sh "$HOME/.local/bin"
 
       - name: "install.sh: FFFMPEG_VERSION and FFFMPEG_INSTALL_DIR"
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && !matrix.musl
         run: |
           FFFMPEG_VERSION="$VERSION" FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/dir with space" sh install.sh
           "$RUNNER_TEMP/dir with space/fffmpeg" -version
 
       - name: "install.sh: a wrong checksum installs nothing"
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && !matrix.musl
         run: |
           cp bundle/dist/SHA256SUMS "$RUNNER_TEMP/SHA256SUMS.good"
           sed 's/^[0-9a-f]\{8\}/00000000/' "$RUNNER_TEMP/SHA256SUMS.good" > bundle/dist/SHA256SUMS
@@ -507,16 +573,39 @@ jobs:
           PATH="$RUNNER_TEMP/nocurl" FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/wget" sh install.sh
           "$RUNNER_TEMP/wget/fffmpeg" -version
 
-      - name: "install.sh: refuses a musl system with a clear message"
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
+      - name: "install.sh: Alpine and distributions with an old glibc get the static build"
+        if: matrix.musl
+        env:
+          INSTALLER_URL: /repo/install.sh
+          DOCKER_ARGS: --network host
         run: |
+          # Alpine (musl; BusyBox wget, no curl), CentOS 7 (glibc 2.17), Ubuntu 18.04 (glibc 2.27).
+          for image in alpine:3.25 centos:7 buildpack-deps:bionic-curl; do
+            echo "::group::$image"
+            FFFMPEG_VERSION="$VERSION" sh packaging/ci/verify-in-container.sh "$image" musl
+            echo "::endgroup::"
+          done
+          echo "::group::alpine:3.25, latest release looked up with BusyBox wget"
+          sh packaging/ci/verify-in-container.sh alpine:3.25 musl
+          echo "::endgroup::"
+          echo "::group::FFFMPEG_LIBC=musl on a system with a new glibc"
+          FFFMPEG_LIBC=musl FFFMPEG_VERSION="$VERSION" sh packaging/ci/verify-in-container.sh buildpack-deps:noble-curl musl
+          echo "::endgroup::"
+
+      - name: "install.sh: a wrong checksum installs nothing (static build)"
+        if: matrix.musl
+        run: |
+          cp bundle/dist/SHA256SUMS "$RUNNER_TEMP/SHA256SUMS.good"
+          sed 's/^[0-9a-f]\{8\}/00000000/' "$RUNNER_TEMP/SHA256SUMS.good" > bundle/dist/SHA256SUMS
           if docker run --rm --network host -e FFFMPEG_BASE_URL -e FFFMPEG_VERSION="$VERSION" \
-               -v "$PWD/install.sh":/install.sh:ro alpine:3 sh /install.sh > "$RUNNER_TEMP/musl.log" 2>&1; then
-            cat "$RUNNER_TEMP/musl.log"
-            echo "::error::install.sh did not stop on musl"; exit 1
+               -v "$PWD/install.sh":/install.sh:ro alpine:3.25 sh -c 'sh /install.sh; s=$?; [ ! -e /root/.local/bin/fffmpeg ] || exit 0; exit $s'; then
+            echo "::error::install.sh accepted a wrong checksum"; exit 1
           fi
-          cat "$RUNNER_TEMP/musl.log"
-          grep -q musl "$RUNNER_TEMP/musl.log"
+          cp "$RUNNER_TEMP/SHA256SUMS.good" bundle/dist/SHA256SUMS
+
+      - name: ".deb and .rpm: install in clean images, smoke test, remove"
+        if: runner.os == 'Linux' && !matrix.musl
+        run: sh packaging/ci/verify-packages.sh bundle/dist "$VERSION"
 
       - name: "install.ps1: Windows PowerShell 5.1, latest release, default directory"
         if: runner.os == 'Windows'
@@ -568,10 +657,11 @@ jobs:
   release:
     name: publish the GitHub release
     if: github.event_name == 'push'
-    needs: [plan, assemble, installers]
+    needs: [plan, assemble, installers, image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write # to start verify-release.yml
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
@@ -587,4 +677,149 @@ jobs:
           case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "FFFmpeg $VERSION" --notes-file bundle/extra/notes.md "${flags[@]}" \
-            bundle/dist/* bundle/extra/fffmpeg.rb
+            bundle/dist/* bundle/extra/fffmpeg.rb bundle/extra/fffmpeg-source.rb bundle/extra/fffmpeg.json
+
+      # A release created with GITHUB_TOKEN does not raise the `release` event for other
+      # workflows, so the verification of the published release is started here.
+      - name: Start the verification of the published release
+        continue-on-error: true
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: gh workflow run verify-release.yml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" -f tag="$TAG"
+
+  # The container image: the static Linux binaries in an otherwise empty image, for
+  # amd64 and arm64. A dry run builds and tests it; a release also pushes it to
+  # ghcr.io/<owner>/fffmpeg (tags: the version, and `latest` unless it is a pre-release).
+  image:
+    name: container image
+    needs: [plan, assemble]
+    if: needs.plan.outputs.has_musl == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.plan.outputs.tag }}
+          path: bundle
+
+      - name: Build context
+        id: context
+        run: |
+          platforms=$(sh packaging/docker/context.sh bundle/dist "$VERSION" ctx)
+          echo "platforms=$platforms"
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+          find ctx -type f | sort
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Build and test each platform
+        env:
+          PLATFORMS: ${{ steps.context.outputs.platforms }}
+        run: |
+          # arm64 is run under QEMU emulation.
+          docker run --privileged --rm tonistiigi/binfmt --install arm64 > /dev/null
+          mkdir work
+          chmod 777 work
+          for platform in ${PLATFORMS//,/ }; do
+            echo "::group::$platform"
+            docker build --platform "$platform" -t "fffmpeg-test:${platform#linux/}" ctx
+            run="docker run --rm --platform $platform -v $PWD/work:/work"
+            $run "fffmpeg-test:${platform#linux/}" -version
+            $run --entrypoint fffprobe "fffmpeg-test:${platform#linux/}" -version
+            $run "fffmpeg-test:${platform#linux/}" -hide_banner -v error -y \
+              -f lavfi -i "testsrc=d=1:s=320x240:r=10" -f lavfi -i "sine=f=440:d=1" \
+              -c:v libopenh264 -c:a aac clip.mp4
+            codecs=$($run --entrypoint fffprobe "fffmpeg-test:${platform#linux/}" \
+              -v error -show_entries stream=codec_name -of csv=p=0 clip.mp4 | tr '\n' ',')
+            echo "clip.mp4: $codecs"
+            [ "$codecs" = "h264,aac," ]
+            # The image holds the two programs, the licences and /tmp; nothing else.
+            docker create --name inspect "fffmpeg-test:${platform#linux/}" > /dev/null
+            docker export inspect | tar -t | sort
+            docker rm inspect > /dev/null
+            docker image inspect "fffmpeg-test:${platform#linux/}" --format 'size: {{.Size}} bytes'
+            echo "::endgroup::"
+          done
+
+      - name: Build for all platforms (dry run) or build and push (release)
+        env:
+          PLATFORMS: ${{ steps.context.outputs.platforms }}
+          IMAGE: ${{ steps.context.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker buildx create --use --name release > /dev/null
+          tags=(--tag "$IMAGE:$VERSION")
+          case "$VERSION" in *-*) ;; *) tags+=(--tag "$IMAGE:latest") ;; esac
+          args=(
+            --platform "$PLATFORMS"
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+            --label "org.opencontainers.image.url=https://github.com/$GITHUB_REPOSITORY"
+            --label "org.opencontainers.image.title=FFFmpeg"
+            --label "org.opencontainers.image.description=Media toolkit written in Rust with an ffmpeg-compatible command line"
+            --label "org.opencontainers.image.version=$VERSION"
+            --label "org.opencontainers.image.revision=$GITHUB_SHA"
+            --label "org.opencontainers.image.licenses=MIT OR Apache-2.0"
+            --annotation "index:org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+            --annotation "index:org.opencontainers.image.description=Media toolkit written in Rust with an ffmpeg-compatible command line"
+            --annotation "index:org.opencontainers.image.licenses=MIT OR Apache-2.0"
+            --provenance=false
+          )
+          if [ "$DRY_RUN" = true ]; then
+            echo "dry run: building ${tags[*]} for $PLATFORMS without pushing"
+            docker buildx build "${args[@]}" "${tags[@]}" --output type=oci,dest="$RUNNER_TEMP/image.tar" ctx
+            ls -l "$RUNNER_TEMP/image.tar"
+            tar -xOf "$RUNNER_TEMP/image.tar" index.json | jq .
+          else
+            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+            docker buildx build "${args[@]}" "${tags[@]}" --push ctx
+            docker buildx imagetools inspect "$IMAGE:$VERSION"
+          fi
+
+  # The copies of the manifests kept in the repository (bucket/fffmpeg.json is the Scoop
+  # bucket; packaging/homebrew and packaging/winget) are set to the new release. A dry
+  # run shows the change without committing it.
+  manifests:
+    name: commit the manifests of the release to the default branch
+    needs: [plan, assemble, release]
+    if: always() && needs.assemble.result == 'success' && (needs.release.result == 'success' || needs.plan.outputs.dry_run == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A release commits to the default branch; a dry run compares with its own ref.
+          ref: ${{ needs.plan.outputs.dry_run == 'true' && github.ref || github.event.repository.default_branch }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ needs.plan.outputs.tag }}
+          path: bundle
+      - name: Update the manifests
+        run: |
+          if [ ! -d bundle/manifests ]; then echo "no manifests in this run"; exit 0; fi
+          sh packaging/release-manifests.sh --install bundle/manifests
+          git status --short
+          git diff
+          if git diff --quiet; then echo "nothing to change"; exit 0; fi
+          case "$VERSION" in *-*) echo "::notice::pre-release: the manifests in the repository are left at the last full release"; exit 0 ;; esac
+          if [ "$DRY_RUN" = true ]; then echo "dry run: not committed"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket packaging/homebrew packaging/winget
+          git commit -m "Package manifests for $TAG"
+          if ! git push; then
+            echo "::error::could not push the manifests to the default branch. By hand: download SHA256SUMS of $TAG, run packaging/release-manifests.sh $VERSION SHA256SUMS out && packaging/release-manifests.sh --install out, commit and push."
+            exit 1
+          fi

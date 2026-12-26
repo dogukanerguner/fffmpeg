@@ -5,7 +5,8 @@ a given binary contains the subset its platform and features select). Each is di
 the licence named here; the licence texts are in the linked repositories and in the crate sources
 on crates.io.
 
-Compiled from bundled sources by those crates: Cisco OpenH264 (BSD-2-Clause) through `openh264-sys2`.
+Compiled from bundled sources by those crates: Cisco OpenH264 (BSD-2-Clause) through `openh264-sys2`;
+Microsoft mimalloc (MIT) through `libmimalloc-sys`, in the static Linux (musl) builds only.
 
 | Crate | Version | Licence | Repository |
 |---|---|---|---|
@@ -75,10 +76,12 @@ Compiled from bundled sources by those crates: Cisco OpenH264 (BSD-2-Clause) thr
 | libc | 0.2.192 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | libfuzzer-sys | 0.4.13 | (MIT OR Apache-2.0) AND NCSA | https://github.com/rust-fuzz/libfuzzer |
 | libm | 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins |
+| libmimalloc-sys | 0.1.49 | MIT | https://github.com/purpleprotocol/mimalloc_rust |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | log | 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |
 | maybe-rayon | 0.1.1 | MIT | https://github.com/shssoichiro/maybe-rayon |
 | memchr | 2.8.4 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
+| mimalloc | 0.1.52 | MIT | https://github.com/purpleprotocol/mimalloc_rust |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |
 | multiversion_no_op | 1.0.0 | Apache-2.0 OR MIT | https://github.com/hsivonen/multiversion_no_op |
 | nasm-rs | 0.3.2 | MIT OR Apache-2.0 | https://github.com/medek/nasm-rs |
