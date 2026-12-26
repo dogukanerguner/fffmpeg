@@ -2,8 +2,10 @@
 //! measurement filter. (`loudnorm` has its own meter, see [`crate::loudnorm`].)
 //!
 //! Implemented from the public specifications (ITU-R BS.1770-4, EBU Tech 3341 / 3342).
-use crate::util::{audio_inputs, default_layout, desc, into_f32, planes, O};
-use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Registry, Result};
+use crate::util::{audio_inputs, default_layout, desc, O};
+use fffmpeg_core::{
+    AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Registry, Result,
+};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------------------
@@ -219,7 +221,20 @@ pub struct TruePeak {
     hist: Vec<Vec<f32>>,
     scratch: Vec<f32>,
     peak: Vec<f32>,
+    /// Peak since the last [`TruePeak::take_frame_peak`].
+    frame_peak: Vec<f32>,
+    /// Per channel, the last [`TP_LAG`] peak values not yet counted in `frame_peak` /
+    /// `lagged_peak` (ffmpeg's `ebur128` sees its oversampled signal that much later).
+    lag: Vec<[f32; TP_LAG]>,
+    lag_pos: Vec<usize>,
+    lagged_peak: Vec<f32>,
 }
+
+/// ffmpeg's `ebur128` measures true peaks on the output of a resampler that lags the
+/// input by 15.75 samples (observed on a tone that stops: its last quarter samples
+/// count for the next 100 ms frame); with our [`TP_DELAY`] that leaves this many
+/// input samples to hold back.
+const TP_LAG: usize = 16 - TP_DELAY;
 
 impl TruePeak {
     pub fn new(channels: usize) -> TruePeak {
@@ -246,7 +261,19 @@ impl TruePeak {
             hist: vec![vec![0.0; TP_TAPS - 1]; channels],
             scratch: Vec::new(),
             peak: vec![0.0; channels],
+            frame_peak: vec![0.0; channels],
+            lag: vec![[0.0; TP_LAG]; channels],
+            lag_pos: vec![0; channels],
+            lagged_peak: vec![0.0; channels],
         }
+    }
+    /// The true peak of channel `c` as ffmpeg's `ebur128` has seen it so far (linear).
+    pub fn lagged_peak(&self, c: usize) -> f64 {
+        self.lagged_peak[c] as f64
+    }
+    /// The true peak of channel `c` since the previous call (linear).
+    pub fn take_frame_peak(&mut self, c: usize) -> f64 {
+        std::mem::take(&mut self.frame_peak[c]) as f64
     }
 
     /// Feed samples of channel `c`. When `env` is given, `env[i]` is raised to the
@@ -262,22 +289,35 @@ impl TruePeak {
         buf.extend_from_slice(x);
         let ph = &self.phases;
         let mut peak = self.peak[c];
+        let mut fpeak = self.frame_peak[c];
+        let mut lpeak = self.lagged_peak[c];
+        let lag = &mut self.lag[c];
+        let mut lpos = self.lag_pos[c];
         for i in 0..x.len() {
             let w: &[f32; TP_TAPS] = buf[i..i + TP_TAPS].try_into().expect("window");
-            let mut m = w[TP_TAPS - 1 - TP_DELAY].abs();
+            let mut between = 0f32;
             for p in ph {
                 let mut acc = 0f32;
                 for k in 0..TP_TAPS {
                     acc += w[k] * p[k];
                 }
-                m = m.max(acc.abs());
+                between = between.max(acc.abs());
             }
+            let m = between.max(w[TP_TAPS - 1 - TP_DELAY].abs());
             peak = peak.max(m);
+            // the three points after x[n - TP_DELAY] and the sample that follows them
+            let late = std::mem::replace(&mut lag[lpos], between.max(w[TP_TAPS - TP_DELAY].abs()));
+            lpos = if lpos + 1 == TP_LAG { 0 } else { lpos + 1 };
+            fpeak = fpeak.max(late);
+            lpeak = lpeak.max(late);
             if let Some(e) = env.as_deref_mut() {
                 e[i] = e[i].max(m);
             }
         }
         self.peak[c] = peak;
+        self.frame_peak[c] = fpeak;
+        self.lagged_peak[c] = lpeak;
+        self.lag_pos[c] = lpos;
         let n = buf.len();
         let keep = TP_TAPS - 1;
         self.hist[c].copy_from_slice(&buf[n - keep..]);
@@ -477,6 +517,20 @@ impl R128Meter {
         }
     }
 
+    /// Mean-square energy of the last `n` 100 ms blocks, once that many are complete.
+    pub fn window_mean(&self, n: u64) -> Option<f64> {
+        (self.sub_index >= n && n <= 30).then(|| self.window_energy(n))
+    }
+    /// True peak per channel since the previous call (linear); empty when true-peak
+    /// measurement is off.
+    pub fn take_frame_true_peaks(&mut self) -> Vec<f64> {
+        let n = self.state.len();
+        match &mut self.tp {
+            Some(tp) => (0..n).map(|c| tp.take_frame_peak(c)).collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// Mean-square K-weighted energy of the most recent completed 100 ms block.
     pub fn last_block_energy(&self) -> f64 {
         self.window_energy(1)
@@ -533,6 +587,13 @@ impl R128Meter {
             None => self.sample_peaks(),
         }
     }
+    /// The true peaks as ffmpeg's `ebur128` reports them (see [`TruePeak::lagged_peak`]).
+    pub fn lagged_true_peaks(&self) -> Vec<f64> {
+        match &self.tp {
+            Some(tp) => (0..self.state.len()).map(|c| tp.lagged_peak(c)).collect(),
+            None => self.sample_peaks(),
+        }
+    }
     /// True peak over all channels (linear).
     pub fn true_peak(&self) -> f64 {
         self.true_peaks().into_iter().fold(0.0, f64::max)
@@ -580,28 +641,141 @@ impl Ebur128Summary {
     /// The ffmpeg-style summary text.
     pub fn text(&self) -> String {
         let mut s = format!(
-            "Summary:\n\n  Integrated loudness:\n    I:         {:5.1} LUFS\n    Threshold: {:5.1} LUFS\n\n  Loudness range:\n    LRA:       {:5.1} LU\n    Threshold: {:5.1} LUFS\n    LRA low:   {:5.1} LUFS\n    LRA high:  {:5.1} LUFS",
-            self.integrated, self.threshold, self.lra, self.lra_threshold, self.lra_low, self.lra_high
+            "Summary:\n\n  Integrated loudness:\n    I:         {} LUFS\n    Threshold: {} LUFS\n\n  Loudness range:\n    LRA:       {} LU\n    Threshold: {} LUFS\n    LRA low:   {} LUFS\n    LRA high:  {} LUFS",
+            cf(self.integrated, 5, 1),
+            cf(self.threshold, 5, 1),
+            cf(self.lra, 5, 1),
+            cf(self.lra_threshold, 5, 1),
+            cf(self.lra_low, 5, 1),
+            cf(self.lra_high, 5, 1)
         );
         if let Some(p) = self.sample_peak {
-            s.push_str(&format!("\n\n  Sample peak:\n    Peak:      {p:5.1} dBFS"));
+            s.push_str(&format!("\n\n  Sample peak:\n    Peak:      {} dBFS", cf(p, 5, 1)));
         }
         if let Some(p) = self.true_peak {
-            s.push_str(&format!("\n\n  True peak:\n    Peak:      {p:5.1} dBFS"));
+            s.push_str(&format!("\n\n  True peak:\n    Peak:      {} dBFS", cf(p, 5, 1)));
         }
         s
     }
 }
 
+/// `printf("%W.Pf")`: like Rust's formatting but `nan` / `inf` in C's spelling.
+pub(crate) fn cf(v: f64, width: usize, prec: usize) -> String {
+    if v.is_nan() {
+        format!("{:>width$}", "nan")
+    } else if v.is_infinite() {
+        format!("{:>width$}", if v > 0.0 { "inf" } else { "-inf" })
+    } else {
+        format!("{v:width$.prec$}")
+    }
+}
+
+/// The gating histogram of ffmpeg's `ebur128`: loudness values above the absolute
+/// gate in 0.01 LU bins (rounded down), where every entry of a bin counts with the
+/// energy of the bin's own loudness. That quantisation, and the way the percentiles
+/// of the loudness range are located (the low one sits on the relative gate itself
+/// while fewer than five values were measured), are visible in its output, so they
+/// are reproduced here instead of using the exact sums of [`R128Meter`].
+#[derive(Clone, Debug)]
+struct FfHist {
+    count: Vec<u32>,
+}
+
+const FF_BINS: usize = 8001; // -70 .. +10 LUFS
+
+impl FfHist {
+    fn new() -> FfHist {
+        FfHist { count: vec![0; FF_BINS] }
+    }
+    fn add(&mut self, lufs: f64) {
+        if lufs >= HIST_MIN {
+            let i = (((lufs - HIST_MIN) * 100.0) as usize).min(FF_BINS - 1);
+            self.count[i] = self.count[i].saturating_add(1);
+        }
+    }
+    fn bin(i: usize) -> f64 {
+        HIST_MIN + i as f64 / 100.0
+    }
+    /// The relative gate `rel` LU below the mean, and its first bin: the first one that
+    /// lies above the gate, or with `inclusive` the one the gate falls into (what the
+    /// loudness range uses). `None` when empty.
+    fn gate(&self, rel: f64, inclusive: bool) -> Option<(f64, usize)> {
+        let (mut e, mut n) = (0.0, 0u64);
+        for (i, c) in self.count.iter().enumerate() {
+            if *c != 0 {
+                e += *c as f64 * energy_of(Self::bin(i));
+                n += *c as u64;
+            }
+        }
+        if n == 0 {
+            return None;
+        }
+        let thr = loudness(e / n as f64) - rel;
+        let at = (thr - HIST_MIN) * 100.0;
+        let first = ((if inclusive { at.floor() } else { at.ceil() }).max(0.0) as usize).min(FF_BINS);
+        Some((thr, first))
+    }
+    /// `(gated loudness, relative threshold)`.
+    fn integrated(&self) -> Option<(f64, f64)> {
+        let (thr, first) = self.gate(10.0, false)?;
+        let (mut e, mut n) = (0.0, 0u64);
+        for i in first..FF_BINS {
+            let c = self.count[i];
+            if c != 0 {
+                e += c as f64 * energy_of(Self::bin(i));
+                n += c as u64;
+            }
+        }
+        (n > 0).then(|| (loudness(e / n as f64), thr))
+    }
+    /// `(low, high, relative threshold)` of the loudness range.
+    fn range(&self) -> Option<(f64, f64, f64)> {
+        let (thr, first) = self.gate(20.0, true)?;
+        let n: u64 = self.count[first.min(FF_BINS)..].iter().map(|c| *c as u64).sum();
+        if n == 0 {
+            return None;
+        }
+        let (lo_at, hi_at) = ((n as f64 * 0.10 + 0.5) as u64, (n as f64 * 0.95 + 0.5) as u64);
+        let (mut lo, mut hi) = (None, None);
+        let mut cum = 0u64;
+        for i in first..FF_BINS {
+            cum += self.count[i] as u64;
+            if lo.is_none() && cum >= lo_at {
+                lo = Some(Self::bin(i));
+            }
+            if cum >= hi_at {
+                hi = Some(Self::bin(i));
+                break;
+            }
+        }
+        Some((lo?, hi?, thr))
+    }
+}
+
 struct Ebur128 {
     meter: Option<R128Meter>,
-    framelog: bool,
+    hist_i: FfHist,
+    hist_s: FfHist,
+    /// Log level of the per-frame lines (`None` = not printed).
+    framelog: u8,
+    metadata: bool,
     peak_sample: bool,
     peak_true: bool,
     dualmono: bool,
     panlaw: f64,
     target: i64,
     relative: bool,
+    rate: u32,
+    /// Input not yet sent on: ffmpeg's ebur128 emits frames of exactly 100 ms.
+    pending: Vec<Vec<f64>>,
+    out_pos: i64,
+    first_pts: Option<i64>,
+    mask: u64,
+    // the values of the last complete 100 ms frame
+    integrated: f64,
+    i_threshold: f64,
+    lra: (f64, f64, f64),
+    lra_threshold: f64,
     done: bool,
 }
 
@@ -623,35 +797,115 @@ pub(crate) fn fmt_ts(v: f64) -> String {
 }
 
 impl Ebur128 {
-    fn log_line(&self, m: &R128Meter) {
-        let t = (m.position() as f64 - 1.0) / m.sample_rate() as f64;
-        let rel = if self.relative { self.target as f64 } else { 0.0 };
-        let (lra, _, _) = m.loudness_range();
-        let mut line = format!(
-            "[Parsed_ebur128_0 @ 0x0] t: {:<10} TARGET:{} LUFS    M:{:6.1} S:{:6.1}     I:{:6.1} {}       LRA:{:6.1} LU",
-            fmt_ts(t),
-            self.target,
-            m.momentary() - rel,
-            m.short_term() - rel,
-            m.integrated() - rel,
-            if self.relative { "LU" } else { "LUFS" },
-            lra
-        );
-        if self.peak_sample {
-            line.push_str("  SPK:");
-            for p in m.sample_peaks() {
-                line.push_str(&format!(" {:5.1}", to_db(p)));
+    /// A 100 ms block is complete: update the gating, log and return the frame's
+    /// metadata.
+    fn block_done(&mut self, m: &mut R128Meter) -> Vec<(String, String)> {
+        // ffmpeg floors the window's power sum at 1e-12 before any dual-mono gain
+        let w = if self.dualmono && m.channels() == 1 { 10f64.powf(-self.panlaw / 10.0) } else { 1.0 };
+        let floor = |e: f64, blocks: f64| loudness(e.max(w * 1e-12 / (blocks * m.sample_rate() as f64 / 10.0)));
+        let mom = match m.window_mean(4) {
+            Some(e) => {
+                let l = floor(e, 4.0);
+                self.hist_i.add(l);
+                l
             }
-            line.push_str(" dBFS");
-        }
-        if self.peak_true {
-            line.push_str("  TPK:");
-            for p in m.true_peaks() {
-                line.push_str(&format!(" {:5.1}", to_db(p)));
+            None => loudness(1e-12 * w),
+        };
+        let short = match m.window_mean(30) {
+            Some(e) => {
+                let l = floor(e, 30.0);
+                self.hist_s.add(l);
+                l
             }
-            line.push_str(" dBFS");
+            None => loudness(1e-12 * w),
+        };
+        if let Some((i, thr)) = self.hist_i.integrated() {
+            self.integrated = i;
+            self.i_threshold = thr;
         }
-        eprintln!("{line}");
+        if let Some((lo, hi, thr)) = self.hist_s.range() {
+            self.lra = (hi - lo, lo, hi);
+            self.lra_threshold = thr;
+        }
+        let frame_tp = m.take_frame_true_peaks();
+        let mut meta = Vec::new();
+        if self.metadata {
+            let f3 = |v: f64| cf(v, 0, 3);
+            meta.push(("lavfi.r128.M".to_string(), f3(mom)));
+            meta.push(("lavfi.r128.S".to_string(), f3(short)));
+            meta.push(("lavfi.r128.I".to_string(), f3(self.integrated)));
+            meta.push(("lavfi.r128.LRA".to_string(), f3(self.lra.0)));
+            meta.push(("lavfi.r128.LRA.low".to_string(), f3(self.lra.1)));
+            meta.push(("lavfi.r128.LRA.high".to_string(), f3(self.lra.2)));
+            if self.peak_sample {
+                for (c, p) in m.sample_peaks().iter().enumerate() {
+                    meta.push((format!("lavfi.r128.sample_peaks_ch{c}"), f3(*p)));
+                }
+                meta.push(("lavfi.r128.sample_peak".to_string(), f3(m.sample_peak())));
+            }
+            if self.peak_true {
+                for (c, p) in m.lagged_true_peaks().iter().enumerate() {
+                    meta.push((format!("lavfi.r128.true_peaks_ch{c}"), f3(*p)));
+                }
+                meta.push(("lavfi.r128.true_peak".to_string(), f3(m.lagged_true_peaks().into_iter().fold(0.0, f64::max))));
+            }
+        }
+        if fffmpeg_core::flog::enabled(self.framelog) {
+            // pts times the time base, as ffmpeg computes it (not a division)
+            let t = (m.position() as f64 - 1.0) * (1.0 / m.sample_rate() as f64);
+            let rel = if self.relative { self.target as f64 } else { 0.0 };
+            let mut line = format!(
+                "t: {:<10} TARGET:{} LUFS    M:{} S:{}     I:{} {}       LRA:{} LU",
+                fmt_ts(t),
+                self.target,
+                cf(mom - rel, 6, 1),
+                cf(short - rel, 6, 1),
+                cf(self.integrated - rel, 6, 1),
+                if self.relative { "LU" } else { "LUFS" },
+                cf(self.lra.0, 6, 1)
+            );
+            let peaks = |line: &mut String, tag: &str, v: &[f64]| {
+                line.push_str(&format!("  {tag}:"));
+                for p in v {
+                    line.push_str(&format!(" {}", cf(to_db(*p), 5, 1)));
+                }
+                line.push_str(" dBFS");
+            };
+            if self.peak_sample {
+                peaks(&mut line, "SPK", &m.sample_peaks());
+            }
+            if self.peak_true {
+                peaks(&mut line, "FTPK", &frame_tp);
+                peaks(&mut line, "TPK", &m.lagged_true_peaks());
+            }
+            fffmpeg_core::flog::log(self.framelog, "ebur128", &line);
+        }
+        meta
+    }
+
+    fn emit(&mut self, n: usize, meta: Vec<(String, String)>, out: &mut FilterOutput) {
+        let data: Vec<Vec<f64>> = self.pending.iter_mut().map(|c| c.drain(..n.min(c.len())).collect()).collect();
+        let mut a = AudioFrame::new(AudioData::F64(data), self.rate);
+        a.pts = Some(self.first_pts.unwrap_or(0) + self.out_pos);
+        a.channel_mask = self.mask;
+        for (k, v) in meta {
+            fffmpeg_core::frame::meta_set(&mut a.metadata, &k, v);
+        }
+        self.out_pos += n as i64;
+        out.push((0, Frame::Audio(a)));
+    }
+
+    fn summary(&self, m: &R128Meter) -> Ebur128Summary {
+        Ebur128Summary {
+            integrated: self.integrated,
+            threshold: self.i_threshold,
+            lra: self.lra.0,
+            lra_threshold: self.lra_threshold,
+            lra_low: self.lra.1,
+            lra_high: self.lra.2,
+            sample_peak: self.peak_sample.then(|| to_db(m.sample_peak())),
+            true_peak: self.peak_true.then(|| to_db(m.lagged_true_peaks().into_iter().fold(0.0, f64::max))),
+        }
     }
 }
 
@@ -662,43 +916,70 @@ impl Filter for Ebur128 {
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
     }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let i = audio_inputs(inputs, 1, "ebur128")?;
         let mut m = R128Meter::new(i.sample_rate, i.channels as usize).with_true_peak(self.peak_true);
         if self.dualmono {
             m.set_dual_mono(self.panlaw);
         }
+        self.rate = i.sample_rate;
+        self.pending = vec![Vec::new(); i.channels as usize];
         self.meter = Some(m);
         Ok(vec![i])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let a = into_f32(frame)?;
+        let a = frame.into_audio()?;
+        if self.first_pts.is_none() {
+            self.first_pts = Some(crate::util::pts_in_samples(&a).unwrap_or(0));
+        }
+        self.mask = a.channel_mask;
+        // ffmpeg measures (and passes on) double precision samples
+        let wide = a.data.to_f64();
+        for (dst, src) in self.pending.iter_mut().zip(&wide) {
+            dst.extend_from_slice(src);
+        }
+        let p = match a.data {
+            AudioData::F32(v) => v,
+            other => other.to_f32(),
+        };
         if let Some(mut m) = self.meter.take() {
-            let p = planes(&a);
-            let n = a.samples();
+            let n = p.first().map_or(0, |c| c.len());
             let mut pos = 0;
             while pos < n {
                 let k = m.samples_until_block_end().min(n - pos);
                 let before = m.blocks();
-                m.process_range(p, pos, pos + k);
+                m.process_range(&p, pos, pos + k);
                 pos += k;
-                if self.framelog && m.blocks() != before {
-                    self.log_line(&m);
+                if m.blocks() != before {
+                    let meta = self.block_done(&mut m);
+                    let len = (m.position() as i64 - self.out_pos).max(0) as usize;
+                    self.emit(len, meta, out);
                 }
             }
             self.meter = Some(m);
         }
-        out.push((0, Frame::Audio(a)));
         Ok(())
     }
-    fn flush(&mut self, _out: &mut FilterOutput) -> Result<()> {
+    fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
         if self.done {
             return Ok(());
         }
         self.done = true;
+        let rest = self.pending.first().map_or(0, |c| c.len());
+        if rest > 0 {
+            self.emit(rest, Vec::new(), out);
+        }
         if let Some(m) = &self.meter {
-            let s = Ebur128Summary::from_meter(m, self.peak_sample, self.peak_true);
-            eprintln!("[Parsed_ebur128_0 @ 0x0] {}", s.text());
+            // one log call in ffmpeg: only the first line carries the prefix
+            if fffmpeg_core::flog::enabled(fffmpeg_core::flog::INFO) {
+                let text = self.summary(m).text();
+                let (head, rest) = text.split_once('\n').unwrap_or((&text, ""));
+                fffmpeg_core::flog::info("ebur128", head);
+                eprintln!("{rest}");
+            }
         }
         Ok(())
     }
@@ -724,26 +1005,40 @@ fn make_ebur128(o: &fffmpeg_core::Options) -> Result<Box<dyn Filter>> {
             other => return Err(Error::arg(format!("ebur128: unknown peak mode '{other}'"))),
         }
     }
+    use fffmpeg_core::flog;
     let framelog = match o.raw(&["framelog"]).map(|s| s.trim().to_ascii_lowercase()) {
-        None => true,
+        None => flog::INFO,
         Some(s) => match s.as_str() {
-            "quiet" | "-8" => false,
-            "info" | "32" | "-1" => true,
-            // verbose lines are not shown at the default log level
-            "verbose" | "40" => false,
-            other => other.parse::<i64>().map(|v| (0..=32).contains(&v)).unwrap_or(true),
+            "quiet" | "-8" => flog::QUIET,
+            "info" | "32" | "-1" => flog::INFO,
+            "verbose" | "40" => flog::VERBOSE,
+            other => return Err(Error::arg(format!("ebur128: unknown framelog level '{other}'"))),
         },
     };
+    let metadata = o.flag(&["metadata"], false);
     let scale = o.string(&["scale"], "absolute");
     Ok(Box::new(Ebur128 {
         meter: None,
-        framelog,
+        hist_i: FfHist::new(),
+        hist_s: FfHist::new(),
+        // with metadata the per-frame lines are not printed unless asked for
+        framelog: if metadata && !o.has(&["framelog"]) { flog::VERBOSE } else { framelog },
+        metadata,
         peak_sample,
         peak_true,
         dualmono: o.flag(&["dualmono"], false),
         panlaw: o.num_in(&["panlaw"], -3.01029995663978, -10.0, 0.0)?,
         target: o.int_in(&["target"], -23, -23, 0)?,
         relative: matches!(scale.as_str(), "relative" | "LU" | "1"),
+        rate: 0,
+        pending: Vec::new(),
+        out_pos: 0,
+        first_pts: None,
+        mask: 0,
+        integrated: HIST_MIN,
+        i_threshold: 0.0,
+        lra: (0.0, 0.0, 0.0),
+        lra_threshold: 0.0,
         done: false,
     }))
 }
