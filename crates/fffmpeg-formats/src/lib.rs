@@ -7,8 +7,10 @@ pub mod av1;
 pub mod avi;
 pub mod data;
 pub mod es;
+pub mod ffmeta;
 pub mod flv;
 pub mod hash;
+pub mod hashes;
 pub mod ivf;
 pub mod lrc;
 pub mod mpa;
@@ -225,7 +227,17 @@ pub fn register(reg: &mut Registry) {
     reg.add_format(FormatDesc { muxer: Some(data::create), ..FormatDesc::new("data", "raw data") });
 
     // Checksum and discard muxers.
-    let hashers: [(&'static str, &'static str, fffmpeg_core::registry::CreateMuxerFn); 7] = [
+    // Tags and chapters as text. No default codecs: without `-map` nothing but the
+    // metadata is written, as with ffmpeg.
+    reg.add_format(FormatDesc {
+        extensions: &["ffmeta"],
+        probe: Some(ffmeta::probe),
+        demuxer: Some(ffmeta::open),
+        muxer: Some(ffmeta::create),
+        ..FormatDesc::new("ffmetadata", "FFmpeg metadata in text")
+    });
+    let hashers: [(&'static str, &'static str, fffmpeg_core::registry::CreateMuxerFn); 8] = [
+        ("streamhash", "Per-stream hash testing", hash::create_streamhash),
         ("framemd5", "Per-frame MD5 testing", hash::create_framemd5),
         ("framecrc", "framecrc testing", hash::create_framecrc),
         ("framehash", "Per-frame hash testing", hash::create_framehash),

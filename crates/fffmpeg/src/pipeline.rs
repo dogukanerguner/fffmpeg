@@ -248,7 +248,8 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize) -> Result<Inp
     }
     let (format, mut demuxer) = open_demuxer(reg, &fo.url, fo.get("f"), &options)?;
     let streams: Vec<Stream> = demuxer.streams().to_vec();
-    if streams.is_empty() {
+    // An ffmetadata file has tags and chapters only (-map_metadata / -map_chapters).
+    if streams.is_empty() && format.name != "ffmetadata" {
         return Err(Error::invalid(format!("{}: no streams found", fo.url)));
     }
     let ss = time_opt(fo, "ss")?.unwrap_or(0);
@@ -681,7 +682,7 @@ fn build_plan(reg: &'static Registry, cl: &CommandLine, inputs: &[InputFile]) ->
             }
             streams.push(plan);
         }
-        if streams.is_empty() {
+        if streams.is_empty() && format.name != "ffmetadata" {
             return Err(Error::arg(format!("output file '{}' does not contain any stream", fo.url)));
         }
         let ss_us = time_opt(fo, "ss")?.unwrap_or(0);
@@ -892,6 +893,8 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let mut loops_left = inp.loops;
     let mut discont = crate::discont::Discontinuity::new(inp.format.name, n);
     let wall_start = Instant::now();
+    // -skip_frame nokey: only key frames reach the video decoders.
+    let skip_nokey = inp.opts.get("skip_frame") == Some("nokey");
     loop {
         if shared.stop.load(Ordering::Relaxed) || done.iter().all(|d| *d) {
             break;
@@ -948,11 +951,12 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
         let list = &mut routes[si];
         let mut i = 0;
         // The last consumer gets the packet itself; only fan-out pays for copies.
+        let drop_nokey = skip_nokey && !pkt.key && inp.streams[si].media_type() == MediaType::Video;
         let mut pkt = Some(pkt);
         while i < list.len() {
             let Some(p) = (if i + 1 == list.len() { pkt.take() } else { pkt.clone() }) else { break };
             let alive = match &mut list[i] {
-                Route::Decode(tx) => tx.send(p).is_ok(),
+                Route::Decode(tx) => drop_nokey || tx.send(p).is_ok(),
                 Route::Copy(c) => c.send(p)?,
             };
             if alive {
@@ -1905,7 +1909,7 @@ impl MuxState {
                 list.push(s);
             }
         }
-        if list.is_empty() {
+        if list.is_empty() && n > 0 {
             return Err(Error::invalid(format!("{}: nothing was encoded; no streams to write", self.job.url)));
         }
         if !self.job.chapters.is_empty() {
@@ -2086,6 +2090,18 @@ pub struct Summary {
     pub decode_errors: u64,
 }
 
+/// Set a tag the way ffmpeg's dictionary does, so that tags come out in the same order:
+/// an existing entry is removed by moving the last one into its place, the new value is
+/// appended; an empty value only removes.
+fn dict_set(md: &mut Metadata, key: &str, value: &str) {
+    if let Some(i) = md.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        md.0.swap_remove(i);
+    }
+    if !value.is_empty() {
+        md.0.push((key.to_string(), value.to_string()));
+    }
+}
+
 fn confirm_overwrite(url: &str, cl: &CommandLine) -> Result<()> {
     if fffmpeg_core::io::is_pipe_url(url) || url.contains('%') {
         return Ok(());
@@ -2191,6 +2207,16 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 mopts.set("framerate", v);
             }
         }
+        if o.format.name == "ffmetadata" {
+            // ffmetadata writes chapter times in the unit of the container they come from.
+            let src = match o.fo.get("map_chapters").and_then(|v| v.parse::<usize>().ok()) {
+                Some(i) => inputs.get(i),
+                None => inputs.iter().find(|inp| !inp.demuxer.chapters().is_empty()),
+            };
+            if src.is_some_and(|inp| matches!(inp.format.name, "matroska" | "webm")) {
+                mopts.set("chapter_timebase_den", "1000000000");
+            }
+        }
         let output =
             if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
         let muxer = (o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?;
@@ -2207,16 +2233,12 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         for m in o.fo.all("metadata") {
             if m.spec.is_empty() || m.spec == "g" {
                 if let Some((k, v)) = m.value.split_once('=') {
-                    if v.is_empty() {
-                        metadata.remove(k);
-                    } else {
-                        metadata.set(k, v);
-                    }
+                    dict_set(&mut metadata, k, v);
                 }
             }
         }
         if !o.fo.flag("bitexact") {
-            metadata.set("encoder", crate::ident());
+            dict_set(&mut metadata, "encoder", &crate::ident());
         }
         let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
             Some(i) if i < 0 => Vec::new(),
@@ -2241,10 +2263,27 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 sparse,
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
                 // `dash` keeps timestamps below zero (edit lists); `segment`, `hls` and `tee` move
-                // them in the time bases of the formats they write
+                // them in the time bases of the formats they write. The checksum muxers print
+                // timestamps as they come (ffmpeg does not shift them).
                 allow_negative_ts: matches!(
                     o.format.name,
-                    "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "f4v" | "dash" | "tee" | "segment" | "hls"
+                    "mp4"
+                        | "mov"
+                        | "ipod"
+                        | "3gp"
+                        | "3g2"
+                        | "f4v"
+                        | "dash"
+                        | "tee"
+                        | "segment"
+                        | "hls"
+                        | "framecrc"
+                        | "framemd5"
+                        | "framehash"
+                        | "md5"
+                        | "crc"
+                        | "hash"
+                        | "streamhash"
                 ),
                 pts_only: matches!(o.format.name, "matroska" | "webm"),
                 primary: o.index == 0,
