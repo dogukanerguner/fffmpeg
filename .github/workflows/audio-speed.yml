@@ -47,8 +47,10 @@ jobs:
           cargo build --release -p fffmpeg
           cp target/release/fffmpeg "$HOME/fffmpeg-main"
           git checkout -q -
+      - name: Kernels
+        run: cargo test --release -p fffmpeg-afilters --lib tmp_bench -- --ignored --nocapture 2>&1 | grep -a -E "bench|error" || true
       - name: Timings filter
-        run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py filter "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
+        run: ONLY="silenceremove,acrossfade,firequalizer,superequalizer,volumedetect,atempo,afftdn,equalizer,flanger,channelsplit,asplit,asetrate,volume=0.5,amix,concat" AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py filter "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
       - name: Filter tests against ffmpeg
         if: always()
         run: |

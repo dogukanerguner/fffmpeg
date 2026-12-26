@@ -1,9 +1,9 @@
--i /tmp/as/music.wav -af silenceremove=start_periods=1:start_threshold=-50dB /dev/shm/o.wav
+-i /tmp/as/music.wav -af silenceremove=stop_periods=-1:stop_duration=0.5:stop_threshold=-50dB /dev/shm/o.wav
 -i /tmp/as/music.wav -i /tmp/as/music.wav -filter_complex acrossfade=d=5 /dev/shm/o.wav
 -i /tmp/as/music.wav -af "firequalizer=gain_entry='entry(100,3);entry(1000,-3)'" /dev/shm/o.wav
 -i /tmp/as/music.wav -af volumedetect /dev/shm/o.wav
 -i /tmp/as/music.wav -af atempo=2 /dev/shm/o.wav
 -i /tmp/as/music.wav -af afftdn /dev/shm/o.wav
--i /tmp/as/music.wav -filter_complex "channelsplit[l][r]" -map "[l]" /dev/shm/ol.wav -map "[r]" /dev/shm/o.wav
 -i /tmp/as/music.wav -af equalizer=f=100:g=3,equalizer=f=1000:g=-3,equalizer=f=8000:g=2 /dev/shm/o.wav
+-i /tmp/as/f6.wav -af equalizer=f=1000:t=q:w=1:g=6 -c:a pcm_f32le /dev/shm/o.wav
 -i /tmp/as/music.wav -af flanger /dev/shm/o.wav
