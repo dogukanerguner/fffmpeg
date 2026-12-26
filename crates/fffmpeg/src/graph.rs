@@ -1,8 +1,10 @@
 //! Filter graph: parsing of ffmpeg filtergraph descriptions and a push based executor.
+use fffmpeg_core::flog;
 use fffmpeg_core::pixconv;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
 use fffmpeg_core::{AudioData, Error, Frame, MediaType, PixelFormat, Registry, Result, SampleFormat};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// One filter instance in a parsed description.
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +134,17 @@ struct Node {
     finished: bool,
     /// Presentation time (seconds) of the last frame a source produced.
     source_time: f64,
+    /// Log prefix of this instance (`Parsed_scale_0 @ 0x…`).
+    log_ctx: Arc<str>,
+}
+
+/// Run `f` with the log prefix of a filter instance installed (see `fffmpeg_core::flog`).
+#[inline]
+fn in_ctx<R>(ctx: &Arc<str>, f: impl FnOnce() -> R) -> R {
+    let prev = flog::set_context(Some(ctx.clone()));
+    let r = f();
+    flog::set_context(prev);
+    r
 }
 
 /// An unconnected input pad of the graph.
@@ -281,6 +294,7 @@ impl Graph {
                     configured: false,
                     finished: false,
                     source_time: f64::NEG_INFINITY,
+                    log_ctx: flog::instance_prefix(&pf.name, idx, true),
                 });
                 for (pad, l) in pf.in_labels.iter().enumerate() {
                     open_ins.push((l.clone(), idx, pad));
@@ -459,8 +473,9 @@ impl Graph {
                 }
                 let infos: Vec<LinkInfo> = self.nodes[i].in_info.iter().map(|x| x.clone().unwrap()).collect();
                 let name = self.nodes[i].name.clone();
-                let outs =
-                    self.nodes[i].filter.configure(&infos).map_err(|e| Error::arg(format!("filter '{name}': {e}")))?;
+                let node = &mut self.nodes[i];
+                let outs = in_ctx(&node.log_ctx, || node.filter.configure(&infos))
+                    .map_err(|e| Error::arg(format!("filter '{name}': {e}")))?;
                 if outs.len() != self.nodes[i].out_media.len() {
                     return Err(Error::invalid(format!("filter '{name}' returned a wrong number of outputs")));
                 }
@@ -569,7 +584,8 @@ impl Graph {
                         }
                         let f = self.adapt(t, frame)?;
                         let mut out = std::mem::take(&mut self.scratch);
-                        let r = self.nodes[n].filter.push(pad, f, &mut out);
+                        let node = &mut self.nodes[n];
+                        let r = in_ctx(&node.log_ctx, || node.filter.push(pad, f, &mut out));
                         if let Err(e) = r {
                             let name = self.nodes[n].name.clone();
                             return Err(match e {
@@ -590,7 +606,8 @@ impl Graph {
                         }
                         self.nodes[n].in_eof[pad] = true;
                         let mut out = std::mem::take(&mut self.scratch);
-                        self.nodes[n].filter.input_eof(pad, &mut out)?;
+                        let node = &mut self.nodes[n];
+                        in_ctx(&node.log_ctx, || node.filter.input_eof(pad, &mut out))?;
                         self.emit(n, &mut out);
                         if self.nodes[n].in_eof.iter().all(|e| *e) {
                             self.finish_node(n, &mut out)?;
@@ -615,7 +632,8 @@ impl Graph {
         if self.nodes[n].finished {
             return Ok(());
         }
-        self.nodes[n].filter.flush(out)?;
+        let node = &mut self.nodes[n];
+        in_ctx(&node.log_ctx, || node.filter.flush(out))?;
         self.emit(n, out);
         self.nodes[n].finished = true;
         for i in 0..self.nodes[n].out_links.len() {
@@ -668,7 +686,8 @@ impl Graph {
                 }
             }
             let mut out = std::mem::take(&mut self.scratch);
-            match self.nodes[n].filter.pull(&mut out) {
+            let node = &mut self.nodes[n];
+            match in_ctx(&node.log_ctx, || node.filter.pull(&mut out)) {
                 Ok(()) => {
                     if let Some(ts) = out.iter().filter_map(|(_, f)| frame_secs(f)).reduce(f64::max) {
                         self.nodes[n].source_time = ts;

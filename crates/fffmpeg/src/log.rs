@@ -12,6 +12,7 @@ static LEVEL: AtomicU8 = AtomicU8::new(INFO);
 
 pub fn set_level(l: u8) {
     LEVEL.store(l, Ordering::Relaxed);
+    fffmpeg_core::flog::set_level(l);
 }
 pub fn level() -> u8 {
     LEVEL.load(Ordering::Relaxed)
