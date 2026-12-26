@@ -320,9 +320,9 @@ struct ACrossFade {
     /// What every input delivered and was not taken yet.
     waiting: Vec<Waiting>,
     eof: Vec<bool>,
-    /// The current stream: whole frames, the oldest first, as long as fewer than `ns`
-    /// samples would stay behind without them.
-    hold: VecDeque<Vec<Vec<f32>>>,
+    /// The current stream: whole frames as they came, the oldest first, as long as
+    /// fewer than `ns` samples would stay behind without them.
+    hold: VecDeque<AudioFrame>,
     held: usize,
     cur: usize,
     first_pts: Option<i64>,
@@ -403,21 +403,22 @@ impl ACrossFade {
             // The frames of the current input pass as they are; only the newest stay,
             // enough of them to hold the last `ns` samples.
             while let Some(a) = self.waiting[self.cur].frames.pop_front() {
-                if let Ok(a) = into_f32(Frame::Audio(a)) {
-                    self.held += a.samples();
-                    if let AudioData::F32(p) = a.data {
-                        self.hold.push_back(p);
-                    }
-                }
+                self.held += a.samples();
+                self.hold.push_back(a);
             }
             self.waiting[self.cur].samples = 0;
-            while let Some(n) = self.hold.front().map(|f| f.first().map_or(0, |c| c.len())) {
+            while let Some(n) = self.hold.front().map(|f| f.samples()) {
                 if !last && self.held - n < self.ns {
                     break;
                 }
-                let data = self.hold.pop_front().unwrap_or_default();
                 self.held -= n;
-                self.emit(data, out);
+                if let Some(mut a) = self.hold.pop_front().filter(|_| n > 0) {
+                    // untouched, in its own sample format; only the time is ours
+                    a.pts = Some(self.first_pts.unwrap_or(0) + self.emitted);
+                    a.time_base = fffmpeg_core::Rational::new(1, self.rate.max(1) as i64);
+                    self.emitted += n as i64;
+                    out.push((0, Frame::Audio(a)));
+                }
             }
             if last {
                 // Nothing to fade into: everything went through.
@@ -437,8 +438,10 @@ impl ACrossFade {
             let tail_n = self.held;
             let mut tail = vec![Vec::with_capacity(tail_n); self.channels];
             for f in self.hold.drain(..) {
-                for (t, c) in tail.iter_mut().zip(&f) {
-                    t.extend_from_slice(c);
+                if let Ok(f) = into_f32(Frame::Audio(f)) {
+                    for (t, c) in tail.iter_mut().zip(planes(&f)) {
+                        t.extend_from_slice(c);
+                    }
                 }
             }
             self.held = 0;
