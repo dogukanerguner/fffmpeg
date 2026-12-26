@@ -112,7 +112,7 @@ struct Di {
 /// of the reference (`i1·b1 + i2·b2 + in·b0 − o2·a2 − o1·a1`, fused multiply-adds on
 /// AArch64), which is what makes 16-bit output identical to it.
 macro_rules! di_kernel {
-    ($name:ident, $ft:ty, $st:ty, $fma:path, $store:expr) => {
+    ($name:ident, $ft:ty, $st:ty, $fma:path, $blend:expr, $store:expr) => {
         fn $name(x: &mut [$st], c: &Coeffs, st: &mut Di, mix: f64) {
             let (b0, b1, b2, a1, a2) = (c.b0 as $ft, c.b1 as $ft, c.b2 as $ft, -c.a1 as $ft, -c.a2 as $ft);
             let (mut i1, mut i2, mut o1, mut o2) = (st.i1 as $ft, st.i2 as $ft, st.o1 as $ft, st.o2 as $ft);
@@ -129,16 +129,18 @@ macro_rules! di_kernel {
                 i1 = inp;
                 o2 = o1;
                 o1 = t;
-                *v = store(if mix == 1.0 { t } else { t * wet + inp * dry });
+                // (float streams always go through the dry/wet sum in ffmpeg, which turns a
+                // result of -0 into +0; integers do not see the difference)
+                *v = store(if mix == 1.0 && !$blend { t } else { t * wet + inp * dry });
             }
             *st = Di { i1: i1 as f64, i2: i2 as f64, o1: o1 as f64, o2: o2 as f64 };
         }
     };
 }
-di_kernel!(di_s16, f32, i16, fma32, |y: f32| y as i16);
-di_kernel!(di_s32, f64, i32, fma64, |y: f64| y as i32);
-di_kernel!(di_f32, f32, f32, fma32, |y: f32| y);
-di_kernel!(di_f64, f64, f64, fma64, |y: f64| y);
+di_kernel!(di_s16, f32, i16, fma32, false, |y: f32| y as i16);
+di_kernel!(di_s32, f64, i32, fma64, false, |y: f64| y as i32);
+di_kernel!(di_f32, f32, f32, fma32, true, |y: f32| y);
+di_kernel!(di_f64, f64, f64, fma64, true, |y: f64| y);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

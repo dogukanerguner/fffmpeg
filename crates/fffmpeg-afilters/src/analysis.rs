@@ -133,9 +133,20 @@ impl VolumeStats {
 
 struct VolumeDetect {
     stats: VolumeStats,
+    announced: bool,
 }
 
 impl FrameDsp for VolumeDetect {
+    fn setup(&mut self, _rate: u32, _channels: usize) -> Result<()> {
+        // The ffmpeg tool builds every graph once before the first frame and drops
+        // it again; that instance of volumedetect reports its empty statistics, so
+        // the log of every run starts with this line (before `Stream mapping:`).
+        if !self.announced {
+            self.announced = true;
+            flog::info("volumedetect", "n_samples: 0");
+        }
+        Ok(())
+    }
     fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
         // ffmpeg's volumedetect only takes 16-bit audio: anything else is converted
         // before it (and stays converted for what follows)
@@ -1040,6 +1051,11 @@ impl SilenceDetect {
 }
 
 impl FrameDsp for SilenceDetect {
+    /// The events are attached to the frame they are found in, so the frames must be
+    /// ffmpeg's.
+    fn wants_source_frames(&self) -> bool {
+        true
+    }
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.rate = rate;
         self.channels = channels;
@@ -1580,7 +1596,7 @@ fn make_silenceremove(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 fn make_volumedetect(_o: &Options) -> Result<Box<dyn Filter>> {
-    native(VolumeDetect { stats: VolumeStats::new() })
+    native(VolumeDetect { stats: VolumeStats::new(), announced: false })
 }
 
 fn make_astats(o: &Options) -> Result<Box<dyn Filter>> {

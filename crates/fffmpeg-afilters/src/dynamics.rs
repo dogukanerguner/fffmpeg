@@ -1616,9 +1616,10 @@ mod tests {
         f.command("makeup", "2").unwrap();
         assert!(f.command("bogus", "1").is_err());
         let mut out = Vec::new();
-        f.push(0, audio_frame(vec![vec![0.01; 100]], 48000, Some(0)), &mut out).unwrap();
+        f.push(0, crate::util::audio_frame(vec![vec![0.01; 100]], 48000, Some(0)), &mut out).unwrap();
         let a = out.remove(0).1.into_audio().unwrap();
-        assert_eq!(crate::util::planes(&a)[0][50], 0.02);
+        // (the dynamics work and leave in double precision)
+        assert!((a.data.to_f64()[0][50] - 0.02).abs() < 1e-8);
     }
 
     #[test]
@@ -1741,6 +1742,22 @@ mod tests {
         assert!(y[24100] < 0.2, "still recovering right after the burst");
         assert!((y[24000 + 2400 + 300] - 0.2).abs() < 1e-6, "recovered after the release time");
         assert_eq!(Limiter::new(48000, 1, 1.0, 10.0, 100.0).lookahead(), 480);
+    }
+
+    /// Without a threshold every frame counts in the smoothing, a silent one too:
+    /// the output after a pause is what ffmpeg gives (the gain is not held).
+    #[test]
+    fn dynaudnorm_without_threshold_counts_silent_frames() {
+        let r = 8000u32;
+        let mut x = sine(200.0, r, 8000, 0.1);
+        x.extend(vec![0.0; 8000]);
+        x.extend(sine(200.0, r, 8000, 0.1));
+        let a = run("dynaudnorm", "f=100:g=5", r, &[x.clone()], Chunk::Whole);
+        let b = run("dynaudnorm", "f=100:g=5:t=0.001", r, &[x.clone()], Chunk::Whole);
+        assert_eq!(a.samples(), x.len());
+        // the two differ around the pause: with a threshold the silent frames are skipped
+        let d = a.planes[0].iter().zip(&b.planes[0]).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        assert!(d > 1e-3, "threshold has no effect ({d})");
     }
 
     #[test]

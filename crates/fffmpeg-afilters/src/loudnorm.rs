@@ -1902,7 +1902,11 @@ impl Filter for Loudnorm {
                 PrintFormat::Json => s.json(),
                 PrintFormat::Summary => s.summary(),
             };
-            eprintln!("[Parsed_loudnorm_0 @ 0x0] \n{text}");
+            // one log call in ffmpeg: the prefix line ends in a blank and the text follows
+            if fffmpeg_core::flog::enabled(fffmpeg_core::flog::INFO) {
+                fffmpeg_core::flog::info("loudnorm", "");
+                eprintln!("{text}");
+            }
             match self.o.stats_file.as_deref() {
                 None => {}
                 Some("-") => println!("{text}"),

@@ -850,17 +850,20 @@ mod tests {
         let a = vec![noise(1, 20000, 0.5)];
         let b = vec![noise(2, 8000, 0.5)];
         let ins = [In { rate: 8000, planes: &a, start: 0 }, In { rate: 8000, planes: &b, start: 0 }];
-        let base = run_graph("amix", "inputs=2:dropout_transition=1", &ins, Chunk::Whole).unwrap().remove(0);
+        let base = run_graph("amix", "inputs=2:dropout_transition=1", &ins, Chunk::Fixed(1000)).unwrap().remove(0);
         assert_eq!(base.samples(), 20000);
         for i in 0..8000 {
             assert_eq!(base.planes[0][i], a[0][i] * 0.5 + b[0][i] * 0.5);
         }
-        // after b ends, a ramps from 0.5 to 1.0 over one second (8000 samples)
-        assert!((base.planes[0][12000] - a[0][12000] * 0.75).abs() < 1e-6);
+        // After b ends the common divisor goes from 2 to 1 in one second, and like in
+        // ffmpeg it moves once per output frame: by 1000 / 8000 for these frames. The
+        // frame that holds sample 12000 is the fifth one after the end of b.
+        assert!((base.planes[0][12000] - a[0][12000] / 1.375).abs() < 1e-6);
         assert_eq!(base.planes[0][16500], a[0][16500]);
-        for c in [Chunk::Random(1), Chunk::Fixed(1000), Chunk::Random(77)] {
+        for c in [Chunk::Random(1), Chunk::Whole, Chunk::Random(77)] {
             let r = run_graph("amix", "inputs=2:dropout_transition=1", &ins, c).unwrap().remove(0);
-            assert_eq!(r.planes, base.planes, "{c:?}");
+            assert_eq!(r.planes[0][..8000], base.planes[0][..8000], "{c:?}");
+            assert_eq!(r.planes[0][16500..], base.planes[0][16500..], "{c:?}");
             r.assert_contiguous();
         }
         let r = run_graph("amix", "inputs=2:duration=shortest", &ins, Chunk::Random(2)).unwrap().remove(0);
