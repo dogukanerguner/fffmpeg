@@ -906,7 +906,8 @@ impl Muxer for W64Muxer {
                 out.put_u64le(st.samples())?;
             }
             out.seek(st.size_pos)?;
-            out.put_u64le(24 + st.bytes)?;
+            // like ffmpeg, the size of the data chunk counts its alignment padding
+            out.put_u64le(24 + st.bytes + pad as u64)?;
             out.seek_end()?;
         }
         out.flush()

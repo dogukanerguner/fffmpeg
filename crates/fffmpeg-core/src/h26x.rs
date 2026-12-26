@@ -256,6 +256,8 @@ pub struct H264SpsInfo {
     pub chroma_format_idc: u8,
     pub bit_depth_luma: u8,
     pub bit_depth_chroma: u8,
+    /// `frame_mbs_only_flag`: every picture is a progressive frame (no field or MBAFF coding).
+    pub frame_mbs_only: bool,
 }
 
 /// Parse the subset of an H.264 SPS needed by containers (dimensions, timing).
@@ -348,6 +350,7 @@ pub fn parse_h264_sps(nal: &[u8]) -> Result<H264SpsInfo> {
         chroma_format_idc: chroma_format_idc.min(3) as u8,
         bit_depth_luma: bit_depth_luma as u8,
         bit_depth_chroma: bit_depth_chroma as u8,
+        frame_mbs_only,
     };
     // VUI (best effort)
     let vui = (|| -> Result<()> {

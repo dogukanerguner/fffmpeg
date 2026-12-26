@@ -133,6 +133,8 @@ pub struct MatroskaDemuxer {
     cues: Vec<Cue>,
     cues_loaded: bool,
     pending_tags: Vec<TagSet>,
+    /// Attached files read from the header, until they are turned into streams.
+    attachments: Vec<Attachment>,
     header_done: bool,
     /// After a seek: drop packets of this (video) stream until its first keyframe.
     drop_until_key: Option<usize>,
@@ -192,6 +194,7 @@ impl MatroskaDemuxer {
             cues: Vec::new(),
             cues_loaded: false,
             pending_tags: Vec::new(),
+            attachments: Vec::new(),
             header_done: false,
             drop_until_key: None,
         };
@@ -264,7 +267,7 @@ impl MatroskaDemuxer {
                 let wanted = match tid {
                     id::INFO => !self.have_info,
                     id::TRACKS => !self.have_tracks,
-                    id::TAGS | id::CHAPTERS | id::SEEK_HEAD => true,
+                    id::TAGS | id::CHAPTERS | id::SEEK_HEAD | id::ATTACHMENTS => true,
                     _ => false,
                 };
                 if !wanted {
@@ -302,7 +305,83 @@ impl MatroskaDemuxer {
         }
         self.apply_tags();
         self.fix_chapter_ends();
+        self.add_attachment_streams();
         self.header_done = true;
+    }
+
+    /// `Attachments`: the files are collected and become streams once the tracks are known.
+    fn parse_attachments(&mut self, data: &[u8]) {
+        for (eid, file) in Elements::new(data) {
+            if eid != id::ATTACHED_FILE || self.attachments.len() >= 4096 {
+                continue;
+            }
+            let mut a = Attachment::default();
+            for (fid, d) in Elements::new(file) {
+                match fid {
+                    id::FILE_NAME => a.name = get_string(d),
+                    id::FILE_MIME_TYPE => a.mime = get_string(d),
+                    id::FILE_DESCRIPTION => a.description = get_string(d),
+                    id::FILE_DATA => a.data = d.to_vec(),
+                    _ => {}
+                }
+            }
+            // ffmpeg ignores a file without a name, a type or data
+            if !a.name.is_empty() && !a.mime.is_empty() && !a.data.is_empty() {
+                self.attachments.push(a);
+            }
+        }
+    }
+
+    /// Attached files as streams, behind the tracks (as ffmpeg numbers them): a picture
+    /// becomes a video stream with the `attached_pic` disposition and one packet, any
+    /// other file an attachment stream whose extradata is the file.
+    fn add_attachment_streams(&mut self) {
+        for a in std::mem::take(&mut self.attachments) {
+            let index = self.streams.len();
+            let picture = match a.mime.as_str() {
+                "image/png" => Some(CodecId::Png),
+                "image/jpeg" | "image/jpg" => Some(CodecId::Mjpeg),
+                "image/gif" => Some(CodecId::Gif),
+                "image/bmp" | "image/x-ms-bmp" => Some(CodecId::Bmp),
+                _ => None,
+            };
+            let mut st;
+            if let Some(codec) = picture {
+                let mut par = CodecParameters::new(codec);
+                par.media_type = MediaType::Video;
+                (par.width, par.height) = picture_size(codec, &a.data).unwrap_or((0, 0));
+                st = Stream::new(index, par, Rational::new(1, 90_000));
+                st.disposition.attached_pic = true;
+                let mut p = Packet::new(index, a.data);
+                p.pts = Some(0);
+                p.dts = Some(0);
+                p.time_base = st.time_base;
+                p.key = true;
+                self.queue.push_back(p);
+            } else {
+                let codec = match a.mime.as_str() {
+                    "application/x-truetype-font"
+                    | "application/x-font-ttf"
+                    | "application/x-font"
+                    | "font/ttf"
+                    | "font/sfnt"
+                    | "font/collection" => CodecId::Ttf,
+                    "application/vnd.ms-opentype" | "application/x-font-opentype" | "font/otf" => CodecId::Otf,
+                    "binary" | "application/octet-stream" => CodecId::BinData,
+                    _ => CodecId::Unknown,
+                };
+                let mut par = CodecParameters::new(codec);
+                par.media_type = MediaType::Attachment;
+                par.extradata = a.data;
+                st = Stream::new(index, par, Rational::new(1, 90_000));
+            }
+            st.metadata.set("filename", a.name);
+            st.metadata.set("mimetype", a.mime);
+            if !a.description.is_empty() {
+                st.metadata.set("title", a.description);
+            }
+            self.streams.push(st);
+        }
     }
 
     fn fix_chapter_ends(&mut self) {
@@ -340,7 +419,8 @@ impl MatroskaDemuxer {
 
     /// Handle one level 1 element whose id and size were just read.
     fn level1(&mut self, eid: u32, size: u64, pos: u64) -> Result<()> {
-        let known = matches!(eid, id::SEEK_HEAD | id::INFO | id::TRACKS | id::CUES | id::CHAPTERS | id::TAGS);
+        let known =
+            matches!(eid, id::SEEK_HEAD | id::INFO | id::TRACKS | id::CUES | id::CHAPTERS | id::TAGS | id::ATTACHMENTS);
         if !known || self.parsed.contains(&pos) {
             return self.skip_element(size);
         }
@@ -361,6 +441,7 @@ impl MatroskaDemuxer {
             id::TRACKS => self.parse_tracks(&data),
             id::CUES => self.parse_cues(&data),
             id::CHAPTERS => self.parse_chapters(&data),
+            id::ATTACHMENTS => self.parse_attachments(&data),
             id::TAGS => {
                 self.parse_tags(&data);
                 if self.have_tracks && !self.streams.is_empty() {
@@ -389,7 +470,9 @@ impl MatroskaDemuxer {
             let Some(abs) = pos.and_then(|p| p.checked_add(self.segment_start)) else { continue };
             match target {
                 id::CUES => self.cues_pos = Some(abs),
-                id::INFO | id::TRACKS | id::TAGS | id::CHAPTERS | id::SEEK_HEAD if self.seek_targets.len() < 64 => {
+                id::INFO | id::TRACKS | id::TAGS | id::CHAPTERS | id::SEEK_HEAD | id::ATTACHMENTS
+                    if self.seek_targets.len() < 64 =>
+                {
                     self.seek_targets.push((target, abs));
                 }
                 _ => {}
@@ -1125,10 +1208,11 @@ impl MatroskaDemuxer {
             | id::POSITION
             | id::PREV_SIZE
             | id::ENCRYPTED_BLOCK
-            | id::SILENT_TRACKS
-            | id::ATTACHMENTS => self.skip_element(size)?,
+            | id::SILENT_TRACKS => self.skip_element(size)?,
+            // Attachments are streams: they only count before the first packet is out.
+            id::ATTACHMENTS if self.header_done => self.skip_element(size)?,
             id::SEEK_HEAD | id::INFO | id::TRACKS => self.skip_element(size)?,
-            id::CUES | id::CHAPTERS | id::TAGS => self.level1(eid, size, pos)?,
+            id::CUES | id::CHAPTERS | id::TAGS | id::ATTACHMENTS => self.level1(eid, size, pos)?,
             _ => {
                 // Unknown element: skip it when it looks sane, otherwise resynchronise.
                 let beyond_end = self.input.is_seekable() && self.input.remaining().is_some_and(|r| size > r);
@@ -1590,5 +1674,52 @@ mod tests {
         ebml::put_master(&mut b, id::EBML, |m| ebml::put_string(m, id::DOC_TYPE, "matroska"));
         b.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0xff, 0x16, 0x54, 0xAE, 0x6B, 0x88, 1, 2, 3]);
         assert!(MatroskaDemuxer::open(Input::from_memory(b, "m"), &Options::new()).is_err());
+    }
+}
+
+#[derive(Default)]
+struct Attachment {
+    name: String,
+    mime: String,
+    description: String,
+    data: Vec<u8>,
+}
+
+/// Width and height of an attached PNG, JPEG, GIF or BMP, from its header.
+fn picture_size(codec: CodecId, d: &[u8]) -> Option<(usize, usize)> {
+    let be16 = |i: usize| d.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let le16 = |i: usize| d.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let be32 = |i: usize| d.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let le32 = |i: usize| d.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let ok = |w: usize, h: usize| (w > 0 && h > 0 && w <= 65_535 && h <= 65_535).then_some((w, h));
+    match codec {
+        CodecId::Png if d.starts_with(b"\x89PNG\r\n\x1a\n") => ok(be32(16)?, be32(20)?),
+        CodecId::Gif if d.starts_with(b"GIF8") => ok(le16(6)?, le16(8)?),
+        CodecId::Bmp if d.starts_with(b"BM") => ok(le32(18)?, le32(22)?),
+        CodecId::Mjpeg if d.starts_with(&[0xff, 0xd8]) => {
+            // walk the markers to the frame header
+            let mut i = 2;
+            while i + 9 <= d.len() {
+                if d[i] != 0xff {
+                    i += 1;
+                    continue;
+                }
+                let m = d[i + 1];
+                if m == 0xff || m == 0 || m == 1 || (0xd0..=0xd8).contains(&m) {
+                    i += 2;
+                    continue;
+                }
+                if (0xc0..=0xcf).contains(&m) && !matches!(m, 0xc4 | 0xc8 | 0xcc) {
+                    return ok(be16(i + 7)?, be16(i + 5)?);
+                }
+                let len = be16(i + 2)?;
+                if m == 0xda || len < 2 {
+                    return None;
+                }
+                i += 2 + len;
+            }
+            None
+        }
+        _ => None,
     }
 }

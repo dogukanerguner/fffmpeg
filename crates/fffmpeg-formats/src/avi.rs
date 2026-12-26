@@ -2103,34 +2103,33 @@ impl Muxer for AviMuxer {
 
         // INFO list
         let mut info = b"INFO".to_vec();
-        for (key, value) in metadata.iter() {
-            let tag: &[u8; 4] = match key.to_ascii_lowercase().as_str() {
-                "title" => b"INAM",
-                "artist" => b"IART",
-                "comment" => b"ICMT",
-                "copyright" => b"ICOP",
-                "date" => b"ICRD",
-                "genre" => b"IGNR",
-                "album" => b"IPRD",
-                "track" => b"IPRT",
-                "language" => b"ILNG",
-                "encoded_by" => b"ITCH",
-                "subject" => b"ISBJ",
-                "keywords" => b"IKEY",
-                _ => continue,
-            };
-            if value.is_empty() || value.len() > 1 << 20 {
-                continue;
-            }
+        // In the order of the chunk ids, like ffmpeg. ISFT is the muxing program, from the
+        // `encoder` tag (absent with -bitexact).
+        const INFO_TAGS: [(&[u8; 4], &str); 18] = [
+            (b"IARL", "archival_location"),
+            (b"IART", "artist"),
+            (b"ICMT", "comment"),
+            (b"ICOP", "copyright"),
+            (b"ICRD", "date"),
+            (b"IENG", "engineer"),
+            (b"IGNR", "genre"),
+            (b"IKEY", "keywords"),
+            (b"ILNG", "language"),
+            (b"IMED", "medium"),
+            (b"INAM", "title"),
+            (b"IPRD", "album"),
+            (b"IPRT", "track"),
+            (b"ISBJ", "subject"),
+            (b"ISFT", "encoder"),
+            (b"ISMP", "timecode"),
+            (b"ISRC", "source"),
+            (b"ITCH", "encoded_by"),
+        ];
+        for (tag, key) in INFO_TAGS {
+            let Some(value) = metadata.get_ci(key).filter(|v| !v.is_empty() && v.len() <= 1 << 20) else { continue };
             let mut text = value.as_bytes().to_vec();
             text.push(0);
             put_chunk(&mut info, tag, &text);
-        }
-        // ISFT: the muxing program, from the `encoder` tag (absent with -bitexact).
-        if let Some(sw) = metadata.get_ci("encoder").filter(|v| !v.is_empty() && v.len() < 256) {
-            let mut text = sw.as_bytes().to_vec();
-            text.push(0);
-            put_chunk(&mut info, b"ISFT", &text);
         }
 
         self.riff_start = start;

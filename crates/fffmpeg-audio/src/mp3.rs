@@ -600,9 +600,12 @@ pub struct Mp3Muxer {
     first: Option<MpaHeader>,
     frames: u64,
     audio_bytes: u64,
-    /// Offsets (relative to the Xing frame) of every `toc_step`-th frame.
+    /// End offsets (relative to the Xing frame) of every `toc_step`-th frame.
     positions: Vec<u64>,
     toc_step: u64,
+    toc_seen: u64,
+    /// Bit rate the stream declares (chooses the size of the Xing frame).
+    bit_rate: u64,
     vbr: bool,
     /// Index of the audio stream and the attached-picture streams (stream index, stream).
     audio_index: usize,
@@ -657,6 +660,8 @@ fn new_muxer(out: Output, opts: &Options, rich: bool) -> Result<Box<dyn Muxer>> 
         audio_bytes: 0,
         positions: Vec::new(),
         toc_step: 1,
+        toc_seen: 0,
+        bit_rate: 0,
         vbr: false,
         audio_index: 0,
         pic_streams: Vec::new(),
@@ -681,28 +686,36 @@ pub fn create_mp2(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
 
 /// Build an empty layer 3 frame that carries a Xing / Info tag. Returns the frame and
 /// the offset of the tag inside it.
-fn build_xing_frame(first: &[u8]) -> Option<(Vec<u8>, usize)> {
+fn build_xing_frame(first: &[u8], bit_rate: u64) -> Option<(Vec<u8>, usize)> {
     let h = MpaHeader::parse(first)?;
     if h.layer != 3 {
         return None;
     }
     let off = h.xing_offset();
     let need = off + 120 + 36;
-    // The bit rate of the first audio frame when that is large enough (as ffmpeg), else
-    // the smallest that is.
-    let own = (first[2] >> 4) & 15;
-    for br_idx in std::iter::once(own).chain(1..15u8) {
-        // Same version / layer / sample rate / channel mode; no CRC, no padding.
-        let head = [first[0], first[1] | 1, (br_idx << 4) | (first[2] & 0x0c), first[3]];
+    // Like ffmpeg: of the bit rates whose frame is large enough, the one closest to the
+    // stream's. Same version / layer / sample rate; no CRC, no padding; plain stereo or mono.
+    let mode = if h.channels == 1 { 0xc0 } else { 0 };
+    let mut best: Option<(u64, [u8; 4], usize)> = None;
+    for br_idx in 1..15u8 {
+        let head = [first[0], first[1] | 1, (br_idx << 4) | (first[2] & 0x0c), mode];
         let Some(x) = MpaHeader::parse(&head) else { continue };
-        if x.frame_size >= need {
-            let mut frame = vec![0u8; x.frame_size];
-            frame[..4].copy_from_slice(&head);
-            return Some((frame, off));
+        if x.frame_size < need {
+            continue;
+        }
+        let dist = (x.bit_rate as u64).abs_diff(bit_rate);
+        if best.map_or(true, |(d, _, _)| dist < d) {
+            best = Some((dist, head, x.frame_size));
         }
     }
-    None
+    let (_, head, size) = best?;
+    let mut frame = vec![0u8; size];
+    frame[..4].copy_from_slice(&head);
+    Some((frame, off))
 }
+
+/// Entries of the seek table the Xing table of contents is made from.
+const XING_SEEK_POINTS: usize = 400;
 
 impl Mp3Muxer {
     fn fill_xing(&self, frame: &mut [u8], off: usize) {
@@ -712,9 +725,10 @@ impl Mp3Muxer {
         frame[off + 4..off + 8].copy_from_slice(&0x0fu32.to_be_bytes());
         frame[off + 8..off + 12].copy_from_slice(&frames.to_be_bytes());
         frame[off + 12..off + 16].copy_from_slice(&bytes.to_be_bytes());
-        for i in 0..100usize {
-            let frame_no = (i as u64 * self.frames / 100) / self.toc_step;
-            let pos = self.positions.get(frame_no as usize).copied().unwrap_or(0);
+        // Table of contents, from the seek table (the first entry is the start).
+        let n = self.positions.len();
+        for i in 1..100usize {
+            let pos = self.positions.get(i * n / 100).copied().unwrap_or(0);
             frame[off + 16 + i] = (pos.saturating_mul(256) / (bytes as u64).max(1)).min(255) as u8;
         }
         // quality
@@ -759,12 +773,9 @@ impl Muxer for Mp3Muxer {
         self.pictures = vec![None; pics.len()];
         let ast = &streams[audio[0]];
         self.initial_padding = ast.params.initial_padding;
+        self.bit_rate = ast.params.bit_rate;
+        // Only the container's tags go into the ID3 tags (ffmpeg ignores the stream's).
         self.metadata = metadata.clone();
-        for (k, v) in ast.metadata.iter() {
-            if self.metadata.get_ci(k).is_none() {
-                self.metadata.0.push((k.to_string(), v.to_string()));
-            }
-        }
         self.header_written = true;
         if self.pic_streams.is_empty() {
             self.start()?;
@@ -805,7 +816,9 @@ impl Muxer for Mp3Muxer {
         if !self.started {
             self.start()?;
         }
-        if self.rich && self.write_id3v1 && !self.metadata.is_empty() {
+        // ffmpeg 8 writes no ID3v1 tag either when the ID3v2 tag is switched off
+        // (`-id3v2_version 0 -write_id3v1 1` leaves the file without any tag).
+        if self.rich && self.write_id3v1 && self.id3v2_version != 0 && !self.metadata.is_empty() {
             self.out.write(&id3::build_id3v1(&self.metadata))?;
         }
         if let Some((pos, mut frame, off)) = self.xing.take() {
@@ -836,7 +849,7 @@ impl Mp3Muxer {
     fn write_audio(&mut self, packet: &Packet) -> Result<()> {
         let header = MpaHeader::parse(&packet.data);
         if self.frames == 0 && self.rich && self.write_xing && self.out.is_seekable() {
-            if let Some((frame, off)) = build_xing_frame(&packet.data) {
+            if let Some((frame, off)) = build_xing_frame(&packet.data, self.bit_rate) {
                 let pos = self.out.tell();
                 self.out.write(&frame)?;
                 self.xing = Some((pos, frame, off));
@@ -848,22 +861,25 @@ impl Mp3Muxer {
             }
             self.first.get_or_insert(h);
         }
-        if let Some((start, _, _)) = &self.xing {
-            if self.frames % self.toc_step == 0 {
-                self.positions.push(self.out.tell() - start);
-                if self.positions.len() >= 1 << 16 {
-                    // Keep the table bounded: drop every other entry.
+        self.frames += 1;
+        self.audio_bytes += packet.data.len() as u64;
+        if let Some((_, xing, _)) = &self.xing {
+            // Seek table: the end of every `toc_step`-th frame, counted from the Xing
+            // frame; when full, every other entry goes and the step doubles.
+            self.toc_seen += 1;
+            if self.toc_seen == self.toc_step {
+                self.toc_seen = 0;
+                self.positions.push(xing.len() as u64 + self.audio_bytes);
+                if self.positions.len() == XING_SEEK_POINTS {
                     let mut i = 0;
                     self.positions.retain(|_| {
                         i += 1;
-                        i % 2 == 1
+                        i % 2 == 0
                     });
                     self.toc_step *= 2;
                 }
             }
         }
-        self.frames += 1;
-        self.audio_bytes += packet.data.len() as u64;
         if self.xing.is_some() {
             self.music_crc = crc16_lame(&packet.data, self.music_crc);
             self.last_short = packet.discard_padding;
@@ -988,7 +1004,11 @@ mod tests {
         assert_eq!(d.metadata().get("genre"), Some("Jazz"));
         let st = d.streams()[0].clone();
         assert_eq!(st.params.codec_id, CodecId::Mp3);
-        assert_eq!(st.duration, Some(400 * 1152));
+        // ffmpeg's MP3 time base: 14112000 ticks per second, 320 per sample at 44.1 kHz
+        const T: i64 = 320;
+        assert_eq!(st.time_base, Rational::new(1, 14_112_000));
+        // without the encoder delay the LAME tag declares
+        assert_eq!(st.duration, Some((400 * 1152 - 1105) * T));
         assert_eq!(st.nb_frames, Some(400));
         assert_eq!(st.params.initial_padding, 1105);
         let total: usize = frames.iter().map(|f| f.len()).sum();
@@ -998,8 +1018,8 @@ mod tests {
         assert_eq!(packets.len(), frames.len());
         for (i, (p, f)) in packets.iter().zip(&frames).enumerate() {
             assert_eq!(&p.data, f, "frame {i}");
-            assert_eq!(p.pts, Some(i as i64 * 1152));
-            assert_eq!(p.duration, 1152);
+            assert_eq!(p.pts, Some(i as i64 * 1152 * T));
+            assert_eq!(p.duration, 1152 * T);
         }
         // Exact seeking (with the layer 3 pre-roll of two frames).
         for target_frame in [250usize, 3, 399, 0, 120, 10_000] {
@@ -1007,7 +1027,7 @@ mod tests {
             d.seek(ts).unwrap();
             let p = d.read_packet().unwrap();
             let want = target_frame.min(399).saturating_sub(2);
-            assert_eq!(p.pts, Some(want as i64 * 1152), "seek to frame {target_frame}");
+            assert_eq!(p.pts, Some(want as i64 * 1152 * T), "seek to frame {target_frame}");
             assert_eq!(p.data, frames[want]);
         }
         // TOC based seeking is approximate but must land on a real frame near the target.
