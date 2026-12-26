@@ -23,6 +23,8 @@ const MAX_PICTURES: usize = 40;
 /// Frame threading: finished pictures allowed to queue up behind an unfinished one,
 /// beyond one per thread, before new packets wait.
 const QUEUE_SLACK: usize = 2;
+/// Picture buffers that were idle for this many pictures in a row are released.
+const TRIM_WINDOW: usize = 16;
 /// Upper bound for the number of decoding threads.
 const MAX_THREADS: usize = 64;
 
@@ -112,8 +114,10 @@ struct FirstField {
 /// An entry of the output queue.
 enum Output {
     Ready(VideoFrame),
-    /// The picture is decoded by a job, which also produces the planes.
-    Pending(Arc<Job>, VideoFrame),
+    /// The picture is decoded by a job. A picture without a buffer is decoded into its
+    /// planes; one with a buffer is copied from it (with this cropping) only when it
+    /// is its turn, so that pictures waiting in the queue have no second copy.
+    Pending(Arc<Job>, VideoFrame, Option<(Arc<PicBuf>, [usize; 4])>),
 }
 
 /// Native H.264 decoder.
@@ -145,6 +149,10 @@ pub struct H264Decoder {
     delayed: Vec<usize>,
     out: VecDeque<Output>,
     next_pic_id: i32,
+    /// The least number of idle picture buffers seen in the current window of
+    /// `idle_window` pictures (see `trim_buffers`).
+    idle_min: usize,
+    idle_window: usize,
 
     prev_poc_msb: i32,
     prev_poc_lsb: i32,
@@ -209,6 +217,8 @@ impl H264Decoder {
             delayed: Vec::new(),
             out: VecDeque::new(),
             next_pic_id: 0,
+            idle_min: usize::MAX,
+            idle_window: 0,
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
             prev_frame_num: 0,
@@ -558,7 +568,11 @@ impl H264Decoder {
             if let Some(i) = self.pics.iter().position(free) {
                 break i;
             }
-            // Pictures held only by running jobs become free when those end.
+            // Pictures held only by the output queue become free when they are copied,
+            // those held by running jobs when the jobs end.
+            if self.copy_queued_outputs() {
+                continue;
+            }
             if !self.pool.as_ref().is_some_and(|p| p.wait_any()) {
                 return Err(Error::invalid("H.264: decoded picture buffer overflow"));
             }
@@ -592,6 +606,7 @@ impl H264Decoder {
         p.discard = false;
         p.long_idx = -1;
         p.pict_type = PictureType::I;
+        self.trim_buffers();
         Ok(slot)
     }
 
@@ -1002,7 +1017,7 @@ impl H264Decoder {
                 // Of a frame coded as two fields, the job of the second field makes
                 // the output frame.
                 let want = !discard && (!field || second_field);
-                let planes = if direct || want { Some(alloc_frame_planes(mb_w, mb_h)) } else { None };
+                let planes = if direct { Some(alloc_frame_planes(mb_w, mb_h)) } else { None };
                 let job = Arc::new(Job::new(buf, mb_w, mb_h, start, want, planes, crop, dsp, poison));
                 pool.submit(job.clone());
                 Some(job)
@@ -1442,6 +1457,53 @@ impl H264Decoder {
         self.next_output_poc = i32::MIN;
     }
 
+    /// Release picture buffers that no picture needed for a while. Called for every
+    /// new picture: how many buffers are needed changes with the kinds of pictures in
+    /// flight (frames that are not referenced are decoded into their output planes),
+    /// and buffers that stay idle would add to the memory of those planes.
+    fn trim_buffers(&mut self) {
+        let idle = self.pics.iter().filter(|p| p.buf.is_some() && p.is_free()).count();
+        self.idle_min = self.idle_min.min(idle);
+        self.idle_window += 1;
+        if self.idle_window < TRIM_WINDOW {
+            return;
+        }
+        // These were idle during the whole window. The last slots go first: new
+        // pictures take the first free one.
+        let mut surplus = self.idle_min;
+        for p in self.pics.iter_mut().rev() {
+            if surplus == 0 {
+                break;
+            }
+            if p.buf.is_some() && p.is_free() {
+                p.buf = None;
+                surplus -= 1;
+            }
+        }
+        self.idle_min = usize::MAX;
+        self.idle_window = 0;
+    }
+
+    /// Copy the queued pictures whose jobs have ended out of their buffers, which
+    /// releases the buffers. Returns whether there was one.
+    fn copy_queued_outputs(&mut self) -> bool {
+        let mut any = false;
+        for o in &mut self.out {
+            let Output::Pending(job, frame, source) = o else { continue };
+            if !job.is_done() {
+                continue;
+            }
+            let Some((buf, crop)) = source.take() else { continue };
+            any = true;
+            if job.frame_ready() && frame.planes.is_empty() {
+                let mut planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
+                copy_planes(&buf, crop, &mut planes, true);
+                frame.planes = planes;
+            }
+        }
+        any
+    }
+
     /// Move a picture to the output queue.
     fn emit(&mut self, slot: usize) {
         let p = &mut self.pics[slot];
@@ -1467,7 +1529,11 @@ impl H264Decoder {
             metadata: None,
         };
         match job {
-            Some(job) => self.out.push_back(Output::Pending(job, frame)),
+            Some(job) => {
+                // Holding the buffer keeps the slot from being used for another picture.
+                let source = p.buf.as_ref().map(|b| (b.clone(), p.crop));
+                self.out.push_back(Output::Pending(job, frame, source))
+            }
             None => {
                 frame.planes = match (planes, &p.buf) {
                     (Some(mut planes), _) => {
@@ -1478,7 +1544,7 @@ impl H264Decoder {
                     }
                     (None, Some(buf)) => {
                         let mut planes = alloc_frame_planes(p.mb_w, p.mb_h);
-                        copy_planes(buf, p.crop, &mut planes);
+                        copy_planes(buf, p.crop, &mut planes, false);
                         planes
                     }
                     (None, None) => return,
@@ -1516,9 +1582,13 @@ impl H264Decoder {
     fn throttle(&mut self) {
         let Some(pool) = &self.pool else { return };
         if self.out.len() >= self.threads + QUEUE_SLACK {
-            if let Some(Output::Pending(job, _)) = self.out.front() {
+            if let Some(Output::Pending(job, ..)) = self.out.front() {
                 pool.wait_job(job);
             }
+        }
+        // The caller does not take the frames: they must not hold on to buffers.
+        if self.out.len() >= 2 * (self.threads + QUEUE_SLACK) {
+            self.copy_queued_outputs();
         }
     }
 }
@@ -1564,7 +1634,7 @@ impl Decoder for H264Decoder {
                 None if self.eof => return Err(Error::Eof),
                 None => return Err(Error::Again),
                 Some(Output::Ready(_)) => {}
-                Some(Output::Pending(job, _)) => {
+                Some(Output::Pending(job, ..)) => {
                     if !job.is_done() {
                         if !self.eof {
                             return Err(Error::Again);
@@ -1577,11 +1647,19 @@ impl Decoder for H264Decoder {
             }
             match self.out.pop_front() {
                 Some(Output::Ready(f)) => return Ok(Frame::Video(f)),
-                Some(Output::Pending(job, mut f)) => {
-                    // A job that failed badly has no planes: that picture is lost.
-                    if let Some(planes) = job.take_planes() {
-                        f.planes = planes;
-                        return Ok(Frame::Video(f));
+                Some(Output::Pending(job, mut f, source)) => {
+                    // The picture of a job that was cut short is lost.
+                    if job.frame_ready() {
+                        if let Some(planes) = job.take_planes() {
+                            f.planes = planes;
+                        } else if let Some((buf, crop)) = source {
+                            f.planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
+                            copy_planes(&buf, crop, &mut f.planes, true);
+                        }
+                        // Else the picture was copied by `copy_queued_outputs`.
+                        if !f.planes.is_empty() {
+                            return Ok(Frame::Video(f));
+                        }
                     }
                 }
                 None => {}

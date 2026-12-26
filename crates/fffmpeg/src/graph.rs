@@ -754,6 +754,16 @@ impl Graph {
         self.configured
     }
 
+    /// True when the graph hands the frames of its one input to its one output as they
+    /// are: only `null` filters, and no pixel format asked for at the output. Such a graph
+    /// reads the format, size and timestamps of a frame and never its samples.
+    pub fn is_passthrough(&self) -> bool {
+        self.inputs.len() == 1
+            && self.outputs.len() == 1
+            && self.outputs[0].accept.is_none()
+            && self.nodes.iter().all(|n| n.name == "null")
+    }
+
     /// Number of source filters (nodes without inputs).
     pub fn has_sources(&self) -> bool {
         self.nodes.iter().any(|n| n.in_media.is_empty())
