@@ -19,7 +19,7 @@
 use std::f64::consts::PI;
 
 macro_rules! fft_impl {
-    ($name:ident, $t:ty, $lanes:literal, $wide:literal, $doc:literal) => {
+    ($name:ident, $t:ty, $lanes:literal, $wide:literal, $block:literal, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone, Debug)]
         pub struct $name {
@@ -197,8 +197,21 @@ macro_rules! fft_impl {
                     r[3] = br - di;
                     i[3] = bi + dr;
                 }
-                let mut h = 4;
-                // an odd stage count: one stage alone, then pairs
+                // The stages up to a block that fits the first-level cache, block by
+                // block, then the rest over the whole: a stage on one block does not
+                // read another, so the order between blocks is free.
+                let block = n.min($block);
+                for (r, i) in re.chunks_exact_mut(block).zip(im.chunks_exact_mut(block)) {
+                    self.span::<L>(r, i, 4);
+                }
+                self.span::<L>(re, im, block);
+            }
+
+            /// The stages `h, 2h, ..` up to the whole of `re`/`im` (a power of two
+            /// times `h`), two a pass; one alone first where their number is odd.
+            #[inline(always)]
+            fn span<const L: usize>(&self, re: &mut [$t], im: &mut [$t], mut h: usize) {
+                let n = re.len();
                 if h < n && (n / h).trailing_zeros() % 2 == 1 {
                     let (wr, wi) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
                     for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
@@ -404,11 +417,11 @@ macro_rules! fft_impl {
 
 mod f32_impl {
     use super::PI;
-    fft_impl!(Fft, f32, 4, 8, "Single precision FFT plan.");
+    fft_impl!(Fft, f32, 4, 8, 2048, "Single precision FFT plan.");
 }
 mod f64_impl {
     use super::PI;
-    fft_impl!(Fft64, f64, 2, 4, "Double precision FFT plan.");
+    fft_impl!(Fft64, f64, 2, 4, 1024, "Double precision FFT plan.");
 }
 pub use f32_impl::Fft;
 pub use f64_impl::Fft64;
@@ -617,7 +630,7 @@ mod tests {
     #[test]
     fn radix2_is_the_reference() {
         let mut rng = crate::util::Rng::new(11);
-        for bits in 0..=13 {
+        for bits in 0..=15 {
             let n = 1usize << bits;
             let re: Vec<f64> = (0..n).map(|_| rng.bipolar()).collect();
             let im: Vec<f64> = (0..n).map(|_| rng.bipolar()).collect();
