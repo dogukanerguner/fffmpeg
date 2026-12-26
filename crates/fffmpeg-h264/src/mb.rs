@@ -676,7 +676,8 @@ impl Ctx {
 
     /// The engine is passed and returned by value: a reference to it would force its
     /// fields into memory after every bin.
-    fn residual_blocks<const CABAC: bool>(&mut self, intra: bool, mut eng: Cabac) -> (R<()>, Cabac) {
+    fn residual_blocks<const CABAC: bool>(&mut self, intra: bool, eng: Cabac) -> (R<()>, Cabac) {
+        let mut eng = eng.local();
         let r = self.residual_parse::<CABAC, false>(intra, &mut eng);
         (r, eng)
     }
@@ -688,7 +689,8 @@ impl Ctx {
     /// The CPU must have these three extensions.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "bmi1,bmi2,lzcnt")]
-    unsafe fn residual_blocks_bmi(&mut self, intra: bool, mut eng: Cabac) -> (R<()>, Cabac) {
+    unsafe fn residual_blocks_bmi(&mut self, intra: bool, eng: Cabac) -> (R<()>, Cabac) {
+        let mut eng = eng.local();
         let r = self.residual_parse::<true, true>(intra, &mut eng);
         (r, eng)
     }

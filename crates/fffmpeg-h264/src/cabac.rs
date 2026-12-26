@@ -105,6 +105,22 @@ impl Cabac {
         Cabac { value: 0, range: 510 << 55, avail: 0, ptr: std::ptr::null(), pos: 0, max_pos: 0, len: 0 }
     }
 
+    /// A copy in storage of its own. An engine received as an argument lives in memory
+    /// that the caller knows, which the compiler has to keep up to date around every
+    /// decision; the fields of a copy made here can stay in registers.
+    #[inline(always)]
+    pub fn local(&self) -> Cabac {
+        Cabac {
+            value: self.value,
+            range: self.range,
+            avail: self.avail,
+            ptr: self.ptr,
+            pos: self.pos,
+            max_pos: self.max_pos,
+            len: self.len,
+        }
+    }
+
     /// Start decoding at `ptr` (byte aligned slice data).
     ///
     /// # Safety
