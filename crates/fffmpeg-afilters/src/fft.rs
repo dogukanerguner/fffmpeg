@@ -32,6 +32,10 @@ macro_rules! fft_impl {
             /// Twiddles of all stages, stage with half-length `h` at `[h-1, 2h-1)`.
             tw_re: Vec<$t>,
             tw_im: Vec<$t>,
+            /// The points of a block whose stages are done before the next block is
+            /// begun, and the half-length from which stages go one a pass.
+            block: usize,
+            pair_below: usize,
             /// Bluestein state for non power-of-two sizes.
             blue: Option<Box<Bluestein>>,
         }
@@ -73,7 +77,7 @@ macro_rules! fft_impl {
                         }
                         h *= 2;
                     }
-                    $name { n, rev, swaps, tw_re, tw_im, blue: None }
+                    $name { n, rev, swaps, tw_re, tw_im, block: $block, pair_below: PAIR_BELOW, blue: None }
                 } else {
                     let m = (2 * n - 1).next_power_of_two();
                     let inner = $name::new(m);
@@ -103,6 +107,8 @@ macro_rules! fft_impl {
                         swaps: Vec::new(),
                         tw_re: Vec::new(),
                         tw_im: Vec::new(),
+                        block: $block,
+                        pair_below: PAIR_BELOW,
                         blue: Some(Box::new(Bluestein { m, inner, chirp_re, chirp_im, kern_re, kern_im })),
                     }
                 }
@@ -200,7 +206,7 @@ macro_rules! fft_impl {
                 // The stages up to a block that fits the first-level cache, block by
                 // block, then the rest over the whole: a stage on one block does not
                 // read another, so the order between blocks is free.
-                let block = n.min($block);
+                let block = n.min(self.block);
                 for (r, i) in re.chunks_exact_mut(block).zip(im.chunks_exact_mut(block)) {
                     self.span::<L>(r, i, 4);
                 }
@@ -208,32 +214,33 @@ macro_rules! fft_impl {
             }
 
             /// The stages `h, 2h, ..` up to the whole of `re`/`im` (a power of two
-            /// times `h`), two a pass; one alone first where their number is odd.
+            /// times `h`): two a pass while the quarters of a block are less than a
+            /// page apart, one a pass from there on (see [`PAIR_BELOW`]).
             #[inline(always)]
             fn span<const L: usize>(&self, re: &mut [$t], im: &mut [$t], mut h: usize) {
                 let n = re.len();
-                if h < n && (n / h).trailing_zeros() % 2 == 1 {
-                    let (wr, wi) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
-                    for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
-                        if h % L == 0 {
-                            Self::stage::<L>(h, r, i, wr, wi);
-                        } else {
-                            Self::stage::<4>(h, r, i, wr, wi);
-                        }
-                    }
-                    h *= 2;
-                }
                 while h < n {
-                    let (w1r, w1i) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
-                    let (w2r, w2i) = (&self.tw_re[2 * h - 1..4 * h - 1], &self.tw_im[2 * h - 1..4 * h - 1]);
-                    for (r, i) in re.chunks_exact_mut(4 * h).zip(im.chunks_exact_mut(4 * h)) {
-                        if h % L == 0 {
-                            Self::stages::<L>(h, r, i, [w1r, w1i, w2r, w2i]);
-                        } else {
-                            Self::stages::<4>(h, r, i, [w1r, w1i, w2r, w2i]);
+                    let (wr, wi) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
+                    if 4 * h <= n && h < self.pair_below {
+                        let (w2r, w2i) = (&self.tw_re[2 * h - 1..4 * h - 1], &self.tw_im[2 * h - 1..4 * h - 1]);
+                        for (r, i) in re.chunks_exact_mut(4 * h).zip(im.chunks_exact_mut(4 * h)) {
+                            if h % L == 0 {
+                                Self::stages::<L>(h, r, i, [wr, wi, w2r, w2i]);
+                            } else {
+                                Self::stages::<4>(h, r, i, [wr, wi, w2r, w2i]);
+                            }
                         }
+                        h *= 4;
+                    } else {
+                        for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
+                            if h % L == 0 {
+                                Self::stage::<L>(h, r, i, wr, wi);
+                            } else {
+                                Self::stage::<4>(h, r, i, wr, wi);
+                            }
+                        }
+                        h *= 2;
                     }
-                    h *= 4;
                 }
             }
 
@@ -388,6 +395,12 @@ macro_rules! fft_impl {
         fn mul_add<const L: usize>(a: [$t; L], b: [$t; L], c: [$t; L], d: [$t; L]) -> [$t; L] {
             std::array::from_fn(|l| a[l] * b[l] + c[l] * d[l])
         }
+
+        /// Two stages in one pass read and write four quarters of a block in each of
+        /// `re` and `im`. From a page apart on, those eight places and the factors
+        /// fall into one set of the first-level cache, which has not room for them
+        /// all: there the stages go one a pass.
+        const PAIR_BELOW: usize = 4096 / std::mem::size_of::<$t>();
 
         impl Bluestein {
             fn run(&self, re: &mut [$t], im: &mut [$t]) {
