@@ -395,7 +395,57 @@ fn make_premultiply(o: &Options) -> Result<Box<dyn Filter>> {
 // maskedmerge
 // ---------------------------------------------------------------------------------------
 
+/// What a multi-input "masked" filter computes per sample from its inputs `(a, b, c)`.
+#[derive(Clone, Copy, PartialEq)]
+enum MaskOp {
+    /// base, overlay, mask.
+    Merge,
+    /// source, first, second: whichever is closer to the source.
+    Min,
+    /// source, first, second: whichever is farther from the source.
+    Max,
+    /// base, dark, bright with `(undershoot, overshoot)`.
+    Clamp(i32, i32),
+    /// source, reference: the source where it is within the threshold of the reference.
+    Threshold(i32),
+}
+
+impl MaskOp {
+    #[inline(always)]
+    fn apply(self, a: u8, b: u8, c: u8) -> u8 {
+        let (x, y, z) = (a as i32, b as i32, c as i32);
+        match self {
+            MaskOp::Merge => (((255 - z) * x + z * y + 127) / 255) as u8,
+            MaskOp::Min => {
+                if (x - y).abs() <= (x - z).abs() {
+                    b
+                } else {
+                    c
+                }
+            }
+            MaskOp::Max => {
+                if (x - y).abs() >= (x - z).abs() {
+                    b
+                } else {
+                    c
+                }
+            }
+            MaskOp::Clamp(under, over) => x.max(y - under).min(z + over).clamp(0, 255) as u8,
+            MaskOp::Threshold(t) => {
+                if (x - y).abs() <= t {
+                    a
+                } else {
+                    b
+                }
+            }
+        }
+    }
+}
+
 struct MaskedMerge {
+    name: &'static str,
+    op: MaskOp,
+    inputs: usize,
     planes: i64,
     queues: [VecDeque<VideoFrame>; 3],
     eof: [bool; 3],
@@ -404,26 +454,26 @@ struct MaskedMerge {
 
 impl MaskedMerge {
     fn run(&mut self, out: &mut FilterOutput) {
-        while self.queues.iter().all(|q| !q.is_empty()) {
-            let (Some(base), Some(over), Some(mask)) =
-                (self.queues[0].pop_front(), self.queues[1].pop_front(), self.queues[2].pop_front())
-            else {
-                break;
-            };
+        let n = self.inputs;
+        while self.queues[..n].iter().all(|q| !q.is_empty()) {
+            let Some(base) = self.queues[0].pop_front() else { break };
+            let Some(second) = self.queues[1].pop_front() else { break };
+            let third = if n > 2 { self.queues[2].pop_front() } else { None };
+            let third = third.as_ref().unwrap_or(&second);
             let mut o = base.clone();
+            let op = self.op;
             for p in 0..planes_of(&base) {
                 if self.planes & (1 << p) == 0 {
                     continue;
                 }
                 let (w, h) = dims(&base, p);
-                let (bp, op, mp) = (&base.planes[p], &over.planes[p], &mask.planes[p]);
+                let (bp, op2, mp) = (&base.planes[p], &second.planes[p], &third.planes[p]);
                 par_rows(&mut o.planes[p], h, |y, row| {
                     let b = &bp.data[y * bp.stride..y * bp.stride + w];
-                    let v = &op.data[y * op.stride..y * op.stride + w];
+                    let v = &op2.data[y * op2.stride..y * op2.stride + w];
                     let m = &mp.data[y * mp.stride..y * mp.stride + w];
                     for x in 0..w {
-                        let mm = m[x] as u32;
-                        row[x] = (((255 - mm) * b[x] as u32 + mm * v[x] as u32 + 127) / 255) as u8;
+                        row[x] = op.apply(b[x], v[x], m[x]);
                     }
                 });
             }
@@ -434,7 +484,7 @@ impl MaskedMerge {
 
 impl Filter for MaskedMerge {
     fn inputs(&self) -> Vec<MediaType> {
-        vec![MediaType::Video; 3]
+        vec![MediaType::Video; self.inputs]
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Video]
@@ -443,14 +493,15 @@ impl Filter for MaskedMerge {
         Some(all_planar8())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
-        if inputs.len() != 3 {
-            return Err(Error::arg("maskedmerge: three video inputs are required (base, overlay, mask)"));
+        if inputs.len() != self.inputs {
+            return Err(Error::arg(format!("{}: {} video inputs are required", self.name, self.inputs)));
         }
         let a = &inputs[0];
         for (i, b) in inputs.iter().enumerate().skip(1) {
             if (a.width, a.height) != (b.width, b.height) {
                 return Err(Error::arg(format!(
-                    "maskedmerge: First input link base parameters (size {}x{}) do not match the corresponding {} input link parameters ({}x{})",
+                    "{}: First input link base parameters (size {}x{}) do not match the corresponding {} input link parameters ({}x{})",
+                    self.name,
                     a.width,
                     a.height,
                     if i == 1 { "second" } else { "third" },
@@ -463,8 +514,8 @@ impl Filter for MaskedMerge {
         Ok(vec![a.clone()])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        if pad > 2 {
-            return Err(Error::arg("maskedmerge: no such input"));
+        if pad >= self.inputs {
+            return Err(Error::arg(format!("{}: no such input", self.name)));
         }
         let mut f = frame.into_video()?;
         check_frame(&f, None)?;
@@ -476,7 +527,7 @@ impl Filter for MaskedMerge {
         normalize_planes(&mut f);
         if let Some(first) = self.queues.iter().flat_map(|q| q.front()).next() {
             if (first.width, first.height) != (f.width, f.height) {
-                return Err(Error::invalid("maskedmerge: the inputs must have the same size"));
+                return Err(Error::invalid(format!("{}: the inputs must have the same size", self.name)));
             }
         }
         self.queues[pad].push_back(f);
@@ -493,18 +544,51 @@ impl Filter for MaskedMerge {
         Ok(())
     }
     fn is_done(&self) -> bool {
-        (0..3).any(|i| self.eof[i] && self.queues[i].is_empty())
+        (0..self.inputs).any(|i| self.eof[i] && self.queues[i].is_empty())
     }
 }
 
-fn make_maskedmerge(o: &Options) -> Result<Box<dyn Filter>> {
-    check_known("maskedmerge", o, &["planes"])?;
+fn masked(name: &'static str, op: MaskOp, inputs: usize, o: &Options) -> Result<Box<dyn Filter>> {
     Ok(Box::new(MaskedMerge {
+        name,
+        op,
+        inputs,
         planes: opt_i64_range(o, &["planes"], 15, 0, 15)?,
         queues: Default::default(),
         eof: [false; 3],
         format: PixelFormat::Yuv420p,
     }))
+}
+
+fn make_maskedmerge(o: &Options) -> Result<Box<dyn Filter>> {
+    check_known("maskedmerge", o, &["planes"])?;
+    masked("maskedmerge", MaskOp::Merge, 3, o)
+}
+
+fn make_maskedmin(o: &Options) -> Result<Box<dyn Filter>> {
+    check_known("maskedmin", o, &["planes"])?;
+    masked("maskedmin", MaskOp::Min, 3, o)
+}
+
+fn make_maskedmax(o: &Options) -> Result<Box<dyn Filter>> {
+    check_known("maskedmax", o, &["planes"])?;
+    masked("maskedmax", MaskOp::Max, 3, o)
+}
+
+fn make_maskedclamp(o: &Options) -> Result<Box<dyn Filter>> {
+    check_known("maskedclamp", o, &["planes", "undershoot", "overshoot"])?;
+    let under = opt_i64_range(o, &["undershoot"], 0, 0, 65535)? as i32;
+    let over = opt_i64_range(o, &["overshoot"], 0, 0, 65535)? as i32;
+    masked("maskedclamp", MaskOp::Clamp(under, over), 3, o)
+}
+
+fn make_maskedthreshold(o: &Options) -> Result<Box<dyn Filter>> {
+    check_known("maskedthreshold", o, &["planes", "threshold", "mode"])?;
+    if opt_enum(o, &["mode"], &[("abs", 0), ("diff", 1)], 0)? != 0 {
+        return Err(Error::unsupported("maskedthreshold: mode=diff is not supported"));
+    }
+    let t = opt_i64_range(o, &["threshold"], 1, 0, 65535)? as i32;
+    masked("maskedthreshold", MaskOp::Threshold(t), 2, o)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -973,6 +1057,38 @@ pub fn register(reg: &mut Registry) {
         "VVV->V",
         make_maskedmerge,
     );
+    add_sig(
+        reg,
+        "maskedmin",
+        "Apply filtering with minimum difference of two streams.",
+        &["planes"],
+        "VVV->V",
+        make_maskedmin,
+    );
+    add_sig(
+        reg,
+        "maskedmax",
+        "Apply filtering with maximum difference of two streams.",
+        &["planes"],
+        "VVV->V",
+        make_maskedmax,
+    );
+    add_sig(
+        reg,
+        "maskedclamp",
+        "Clamp first stream with second stream and third stream.",
+        &["undershoot", "overshoot", "planes"],
+        "VVV->V",
+        make_maskedclamp,
+    );
+    add_sig(
+        reg,
+        "maskedthreshold",
+        "Pick pixels comparing absolute difference of two streams with threshold.",
+        &["threshold", "planes"],
+        "VV->V",
+        make_maskedthreshold,
+    );
     add(reg, "erosion", "Apply erosion effect.", &["coordinates"], |o| make_neighbor(o, "erosion", Morph::Erosion));
     add(reg, "dilation", "Apply dilation effect.", &["coordinates"], |o| make_neighbor(o, "dilation", Morph::Dilation));
     add(reg, "inflate", "Apply inflate effect.", &[], |o| make_neighbor(o, "inflate", Morph::Inflate));
@@ -1069,6 +1185,31 @@ mod tests {
                 assert_eq!(*v as u32, ((255 - m) * b + m * o + 127) / 255);
             }
         }
+    }
+
+    #[test]
+    fn masked_family() {
+        use super::MaskOp;
+        // Checked against ffmpeg: ties go to the first candidate, the clamp applies the
+        // lower bound first, the threshold is inclusive.
+        assert_eq!(MaskOp::Min.apply(100, 103, 97), 103);
+        assert_eq!(MaskOp::Min.apply(100, 104, 97), 97);
+        assert_eq!(MaskOp::Max.apply(100, 103, 97), 103);
+        assert_eq!(MaskOp::Max.apply(100, 102, 97), 97);
+        assert_eq!(MaskOp::Clamp(0, 0).apply(100, 110, 105), 105);
+        assert_eq!(MaskOp::Clamp(3, 2).apply(100, 110, 120), 107);
+        assert_eq!(MaskOp::Clamp(3, 2).apply(130, 110, 120), 122);
+        assert_eq!(MaskOp::Threshold(3).apply(100, 103, 0), 100);
+        assert_eq!(MaskOp::Threshold(3).apply(100, 104, 0), 104);
+        let a = pattern(PixelFormat::Yuv420p, 32, 16, 0);
+        let b = pattern(PixelFormat::Yuv420p, 32, 16, 3);
+        let mut h = Harness::new("maskedthreshold", "threshold=300", &[&a, &b]).unwrap();
+        let mut out = h.push(0, a.clone()).unwrap();
+        out.extend(h.push(1, b.clone()).unwrap());
+        assert_eq!(out.len(), 1);
+        assert!(same_pixels(&out[0], &a));
+        assert!(registry().make_filter("maskedthreshold", "mode=diff").is_err());
+        assert!(registry().make_filter("maskedmin", "").is_ok());
     }
 
     fn fields(name: &str, args: &str, out_h: usize) {

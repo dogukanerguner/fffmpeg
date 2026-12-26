@@ -471,3 +471,52 @@ ffmpeg -y -i $IN/img.png -i $IN/img.png -filter_complex "[1:v]crop=64:64:100:50[
 
 @vn-haldclut-video [fcomplex] lossy:out.mp4
 ffmpeg -y -i $IN/src.mp4 -i $IN/img.png -filter_complex "[1:v]crop=64:64:300:200[c];[0:v][c]haldclut=interp=trilinear" -an -t 1 out.mp4
+
+# ---- existing frame-order filters, checked bit for bit
+@vn-thumbnail [fcomplex] exact:out.png
+ffmpeg -y -i $IN/noaudio.mp4 -vf "thumbnail=25" -frames:v 1 out.png
+
+@vn-thumbnail-seq [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "thumbnail=n=10" -fps_mode vfr -c:v rawvideo -an out.mkv
+
+@vn-tile [fcomplex] exact:out.png
+ffmpeg -y -i $IN/noaudio.mp4 -vf "select='not(mod(n,10))',scale=160:90:flags=neighbor,tile=3x2" -frames:v 1 out.png
+
+@vn-tile-padding [fcomplex] exact:out.png
+ffmpeg -y -i $IN/noaudio.mp4 -vf "select='not(mod(n,12))',crop=160:90:0:0,tile=2x2:padding=4:margin=6:color=red" -frames:v 1 out.png
+
+@vn-fps-down [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "fps=10" -c:v rawvideo -an out.mkv
+
+@vn-fps-up-ntsc [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "fps=30000/1001" -t 1 -c:v rawvideo -an out.mkv
+
+@vn-fps-round [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "fps=fps=7:round=down:start_time=0.1" -c:v rawvideo -an out.mkv
+
+@vn-tpad-start-color [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tpad=start_duration=0.4:color=red:stop=5:stop_mode=clone" -frames:v 40 -c:v rawvideo -an out.mkv
+
+@vn-loop [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "loop=loop=2:size=10:start=5" -frames:v 50 -c:v rawvideo -an out.mkv
+
+@vn-reverse [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "trim=end_frame=20,reverse" -c:v rawvideo -an out.mkv
+
+@vn-xfade-custom-pix [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=custom:expr='if(lt(Y,H*P),a0(W-1-X,Y),b0(X,H-1-Y))':duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-xfade-gray [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v]format=gray[a];[1:v]format=gray[b];[a][b]xfade=transition=circleopen:duration=0.4:offset=0.6" -t 1.4 -c:v rawvideo -an out.mkv
+
+@vn-maskedmin [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]maskedmin" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-maskedmax [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]maskedmax=planes=1" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-maskedclamp [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]maskedclamp=undershoot=4:overshoot=9" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-maskedthreshold [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v]maskedthreshold=threshold=40" -frames:v 8 -c:v rawvideo -an out.mkv

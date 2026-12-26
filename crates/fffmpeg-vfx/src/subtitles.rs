@@ -366,7 +366,11 @@ pub fn parse_ass(text: &str) -> Script {
 pub fn parse_text(name: &str, text: &str) -> Result<Script> {
     let text = text.trim_start_matches('\u{feff}');
     let lower = name.to_ascii_lowercase();
-    let head = &text[..text.len().min(4096)];
+    let mut cut = text.len().min(4096);
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let head = &text[..cut];
     if head.contains("[Script Info]") || head.contains("[V4+ Styles]") || head.contains("[Events]") {
         return Ok(parse_ass(text));
     }
@@ -1076,6 +1080,9 @@ mod tests {
         let m = parse_markup(&v.cues[0].text, false);
         assert_eq!(m.lines[0][0].text, "Hi & bye");
         assert!(parse_text("x.bin", "nothing here").is_err());
+        // A multi-byte character across the sniffing limit must not matter.
+        let long = format!("{}é\n\n1\n00:00:01,000 --> 00:00:02,000\nx\n", "a".repeat(4095));
+        assert_eq!(parse_text("x.srt", &long).unwrap().cues.len(), 1);
     }
 
     #[test]
