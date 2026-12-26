@@ -49,6 +49,14 @@ jobs:
           git checkout -q -
       - name: Timings swr
         run: AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py swr "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
+      - name: Timings filter
+        if: always()
+        run: ONLY="silenceremove,acrossfade,firequalizer,superequalizer,volumedetect,atempo,afftdn,equalizer,bass,lowpass,flanger,channelsplit,asplit,asetrate,volume=0.5,amix,concat" AUDIO_SPEED_DIR=/tmp/as python3 scripts/audio_speed.py filter "$HOME/fffmpeg-main" "$HOME/fffmpeg-new"
+      - name: Filter tests against ffmpeg
+        if: always()
+        run: |
+          cargo test --release -p fffmpeg-afilters --lib --no-fail-fast > all.log 2>&1 || true
+          grep -E "test result|FAILED|panicked" -A6 all.log || true
       - name: Comparisons with ffmpeg
         if: always()
         run: |

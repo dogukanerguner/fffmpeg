@@ -8,6 +8,7 @@ import os, resource, subprocess, sys, tempfile, time
 
 RUNS = int(os.environ.get("RUNS", "5"))
 GROUPS = sys.argv[1].split(",")
+ONLY = [o for o in os.environ.get("ONLY", "").split(",") if o]
 d = os.environ.get("AUDIO_SPEED_DIR") or tempfile.mkdtemp()
 os.makedirs(d, exist_ok=True)
 p = lambda f: os.path.join(d, f)
@@ -53,40 +54,41 @@ def i(f):
     return ["-i", p(f)]
 
 
-job("swr", "AC-3 5.1 decode", i("music51.ac3"))
-job("swr", "AC-3 5.1 -ac 2 -ar 16000", i("music51.ac3") + ["-ac", "2", "-ar", "16000"])
-job("swr", "AC-3 5.1 -ac 2", i("music51.ac3") + ["-ac", "2"])
-job("swr", "AC-3 5.1 -ar 44100", i("music51.ac3") + ["-ar", "44100"])
-job("swr", "flt 5.1 -ar 16000", i("f6.wav") + ["-ar", "16000"])
-job("swr", "flt 5.1 -ac 2", i("f6.wav") + ["-ac", "2"])
-job("swr", "flt 5.1 -ac 2 -ar 16000", i("f6.wav") + ["-ac", "2", "-ar", "16000"])
-job("swr", "flt 5.1 -ar 96000 flt out", i("f6.wav") + ["-ar", "96000", "-c:a", "pcm_f32le"])
-job("swr", "flt 5.1 -ar 44100 flt out", i("f6.wav") + ["-ar", "44100", "-c:a", "pcm_f32le"])
-job("swr", "s16 5.1 -ar 44100", i("s6.wav") + ["-ar", "44100"])
-job("swr", "s16 5.1 -ac 2 -ar 16000", i("s6.wav") + ["-ac", "2", "-ar", "16000"])
-job("swr", "s16 5.1 -ac 2 (integer mix)", i("s6.wav") + ["-ac", "2"])
-job("swr", "dbl 5.1 -ar 16000 dbl out", i("d6.wav") + ["-ar", "16000", "-c:a", "pcm_f64le"])
-job("swr", "dbl 5.1 -ac 2 -ar 44100", i("d6.wav") + ["-ac", "2", "-ar", "44100"])
-job("swr", "dbl 5.1 -ac 2", i("d6.wav") + ["-ac", "2"])
-job("swr", "flt 7.1 -ar 16000", i("f8.wav") + ["-ar", "16000"])
-job("swr", "flt 7.1 -ac 2 -ar 44100", i("f8.wav") + ["-ac", "2", "-ar", "44100"])
-job("swr", "flt 7.1 -ac 2", i("f8.wav") + ["-ac", "2"])
-job("swr", "s16 stereo 44.1k -ar 48000", i("music.wav") + ["-ar", "48000"])
-job("swr", "s16 stereo 44.1k -ac 1 -ar 16000", i("music.wav") + ["-ac", "1", "-ar", "16000"])
-job("swr", "flt stereo 44.1k -ar 96000 flt out", i("f2.wav") + ["-ar", "96000", "-c:a", "pcm_f32le"])
-job("swr", "flt stereo 44.1k -ar 48000 flt out", i("f2.wav") + ["-ar", "48000", "-c:a", "pcm_f32le"])
-job("swr", "flt stereo 44.1k -ar 8000", i("f2.wav") + ["-ar", "8000"])
-job("swr", "s16 stereo 44.1k -ar 44099 (blending)", i("music.wav") + ["-ar", "44099"])
-job("swr", "s16 mono 44.1k -ar 16000", i("s1.wav") + ["-ar", "16000"])
-job("swr", "s16 mono 44.1k -ac 2 -ar 48000", i("s1.wav") + ["-ac", "2", "-ar", "48000"])
-job("swr", "u8 stereo -ar 22050 u8 out (integer resampler)", i("u2.wav") + ["-ar", "22050", "-c:a", "pcm_u8"])
-job("swr", "flt stereo to s16 (conversion only)", i("f2.wav"))
-job("swr", "s16 stereo to flt", i("music.wav") + ["-c:a", "pcm_f32le"])
-job("swr", "s16 stereo to s24", i("music.wav") + ["-c:a", "pcm_s24le"])
-job("swr", "s16 stereo to s16 (decode and encode only)", i("music.wav") + ["-c:a", "pcm_s16le"])
-job("swr", "flt 5.1 to flt (decode and encode only)", i("f6.wav") + ["-c:a", "pcm_f32le"])
-job("swr", "flt 5.1 to s16", i("f6.wav"))
-job("swr", "dbl 5.1 to s24", i("d6.wav") + ["-c:a", "pcm_s24le"])
+if "swr" in GROUPS or "all" in GROUPS:
+    job("swr", "AC-3 5.1 decode", i("music51.ac3"))
+    job("swr", "AC-3 5.1 -ac 2 -ar 16000", i("music51.ac3") + ["-ac", "2", "-ar", "16000"])
+    job("swr", "AC-3 5.1 -ac 2", i("music51.ac3") + ["-ac", "2"])
+    job("swr", "AC-3 5.1 -ar 44100", i("music51.ac3") + ["-ar", "44100"])
+    job("swr", "flt 5.1 -ar 16000", i("f6.wav") + ["-ar", "16000"])
+    job("swr", "flt 5.1 -ac 2", i("f6.wav") + ["-ac", "2"])
+    job("swr", "flt 5.1 -ac 2 -ar 16000", i("f6.wav") + ["-ac", "2", "-ar", "16000"])
+    job("swr", "flt 5.1 -ar 96000 flt out", i("f6.wav") + ["-ar", "96000", "-c:a", "pcm_f32le"])
+    job("swr", "flt 5.1 -ar 44100 flt out", i("f6.wav") + ["-ar", "44100", "-c:a", "pcm_f32le"])
+    job("swr", "s16 5.1 -ar 44100", i("s6.wav") + ["-ar", "44100"])
+    job("swr", "s16 5.1 -ac 2 -ar 16000", i("s6.wav") + ["-ac", "2", "-ar", "16000"])
+    job("swr", "s16 5.1 -ac 2 (integer mix)", i("s6.wav") + ["-ac", "2"])
+    job("swr", "dbl 5.1 -ar 16000 dbl out", i("d6.wav") + ["-ar", "16000", "-c:a", "pcm_f64le"])
+    job("swr", "dbl 5.1 -ac 2 -ar 44100", i("d6.wav") + ["-ac", "2", "-ar", "44100"])
+    job("swr", "dbl 5.1 -ac 2", i("d6.wav") + ["-ac", "2"])
+    job("swr", "flt 7.1 -ar 16000", i("f8.wav") + ["-ar", "16000"])
+    job("swr", "flt 7.1 -ac 2 -ar 44100", i("f8.wav") + ["-ac", "2", "-ar", "44100"])
+    job("swr", "flt 7.1 -ac 2", i("f8.wav") + ["-ac", "2"])
+    job("swr", "s16 stereo 44.1k -ar 48000", i("music.wav") + ["-ar", "48000"])
+    job("swr", "s16 stereo 44.1k -ac 1 -ar 16000", i("music.wav") + ["-ac", "1", "-ar", "16000"])
+    job("swr", "flt stereo 44.1k -ar 96000 flt out", i("f2.wav") + ["-ar", "96000", "-c:a", "pcm_f32le"])
+    job("swr", "flt stereo 44.1k -ar 48000 flt out", i("f2.wav") + ["-ar", "48000", "-c:a", "pcm_f32le"])
+    job("swr", "flt stereo 44.1k -ar 8000", i("f2.wav") + ["-ar", "8000"])
+    job("swr", "s16 stereo 44.1k -ar 44099 (blending)", i("music.wav") + ["-ar", "44099"])
+    job("swr", "s16 mono 44.1k -ar 16000", i("s1.wav") + ["-ar", "16000"])
+    job("swr", "s16 mono 44.1k -ac 2 -ar 48000", i("s1.wav") + ["-ac", "2", "-ar", "48000"])
+    job("swr", "u8 stereo -ar 22050 u8 out (integer resampler)", i("u2.wav") + ["-ar", "22050", "-c:a", "pcm_u8"])
+    job("swr", "flt stereo to s16 (conversion only)", i("f2.wav"))
+    job("swr", "s16 stereo to flt", i("music.wav") + ["-c:a", "pcm_f32le"])
+    job("swr", "s16 stereo to s24", i("music.wav") + ["-c:a", "pcm_s24le"])
+    job("swr", "s16 stereo to s16 (decode and encode only)", i("music.wav") + ["-c:a", "pcm_s16le"])
+    job("swr", "flt 5.1 to flt (decode and encode only)", i("f6.wav") + ["-c:a", "pcm_f32le"])
+    job("swr", "flt 5.1 to s16", i("f6.wav"))
+    job("swr", "dbl 5.1 to s24", i("d6.wav") + ["-c:a", "pcm_s24le"])
 
 if "codec" in GROUPS or "all" in GROUPS:
     have = {}
@@ -161,11 +163,21 @@ if "filter" in GROUPS or "all" in GROUPS:
     job("filter", "-af equalizer (flt 5.1 in, flt out)", i("f6.wav") + ["-af", "equalizer=f=1000:t=q:w=1:g=6", "-c:a", "pcm_f32le"])
     job("filter", "-af acompressor (flt 5.1)", i("f6.wav") + ["-af", "acompressor"])
     job("filter", "-af loudnorm (flt 5.1)", i("f6.wav") + ["-af", "loudnorm"])
+    job("filter", "-af silenceremove stop_periods=-1", i("music.wav") + ["-af", "silenceremove=stop_periods=-1:stop_duration=0.5:stop_threshold=-50dB"])
+    job("filter", "-af firequalizer (mono)", i("s1.wav") + ["-af", "firequalizer=gain_entry='entry(100,3);entry(1000,-3)'"])
+    job("filter", "-af firequalizer (flt 5.1)", i("f6.wav") + ["-af", "firequalizer=gain_entry='entry(100,3);entry(1000,-3)'"])
+    job("filter", "-af superequalizer", i("music.wav") + ["-af", "superequalizer=1b=2:5b=0.5:12b=3"])
+    job("filter", "-af afftdn (mono)", i("s1.wav") + ["-af", "afftdn"])
+    job("filter", "-af volumedetect (flt 5.1)", i("f6.wav") + ["-af", "volumedetect"])
+    job("filter", "-af atempo=2 (flt 5.1)", i("f6.wav") + ["-af", "atempo=2"])
+    job("filter", "-af atempo=4", i("music.wav") + ["-af", "atempo=4"])
+    job("filter", "acrossfade d=30 tri", i("music.wav") + i("f2.wav") + ["-filter_complex", "acrossfade=d=30:c1=tri:c2=qsin"])
+    job("filter", "asplit 2 outputs", i("music.wav") + ["-filter_complex", "asplit[a][b]", "-map", "[a]", os.path.join(shm, "audio_speed_oa.wav"), "-map", "[b]"])
     job("filter", "amix 2 inputs", i("music.wav") + i("f2.wav") + ["-filter_complex", "amix=inputs=2"])
     job("filter", "amerge 2 inputs", i("music.wav") + i("f2.wav") + ["-filter_complex", "amerge=inputs=2"])
     job("filter", "concat 2 inputs", i("music.wav") + i("music.wav") + ["-filter_complex", "concat=n=2:v=0:a=1"])
     job("filter", "acrossfade", i("music.wav") + i("music.wav") + ["-filter_complex", "acrossfade=d=5"])
-    job("filter", "channelsplit", i("music.wav") + ["-filter_complex", "channelsplit[l][r]", "-map", "[l]", p("ol.wav"), "-map", "[r]"])
+    job("filter", "channelsplit", i("music.wav") + ["-filter_complex", "channelsplit[l][r]", "-map", "[l]", os.path.join(shm, "audio_speed_ol.wav"), "-map", "[r]"])
 
 
 def run(binary, args, out, extra):
@@ -191,6 +203,8 @@ print("%-48s" % "job" + "".join("%22s" % n for n, _ in bins) + "   ffmpeg / last
 low = []
 for group, name, args, out, ff, fff in J:
     if group not in GROUPS and "all" not in GROUPS:
+        continue
+    if ONLY and not any(o in name for o in ONLY):
         continue
     res = [run(b, args, out, ff if n == "ffmpeg" else fff) for n, b in bins]
     cells = "".join("%22s" % ("failed" if r is None else "%.3f / %.3f" % r) for r in res)
