@@ -149,12 +149,30 @@ macro_rules! fft_impl {
                 self.forward(re, im);
             }
 
-            /// Decimation in time. The first two stages have trivial factors and run
-            /// as one pass; the others are written so that the compiler sees four
-            /// separate slices and two tables walked in step, which it turns into
-            /// vector code. Every value goes through the same operations in the same
-            /// order as in the textbook loop ([`Self::radix2_ref`] in the tests).
+            /// Decimation in time, two stages a pass: fewer walks over the data, and
+            /// loops over separate slices walked in step, which the compiler turns
+            /// into vector code (eight lanes where the CPU has AVX). Every value goes
+            /// through the same operations in the same order as in the textbook loop
+            /// ([`Self::radix2_ref`] in the tests): the results have the same bits.
             fn radix2(&self, re: &mut [$t], im: &mut [$t]) {
+                #[cfg(target_arch = "x86_64")]
+                if std::is_x86_feature_detected!("avx") {
+                    // SAFETY: the CPU has AVX.
+                    return unsafe { self.radix2_avx(re, im) };
+                }
+                self.radix2_body(re, im)
+            }
+
+            /// # Safety
+            /// The CPU must have AVX.
+            #[cfg(target_arch = "x86_64")]
+            #[target_feature(enable = "avx")]
+            unsafe fn radix2_avx(&self, re: &mut [$t], im: &mut [$t]) {
+                self.radix2_body(re, im)
+            }
+
+            #[inline(always)]
+            fn radix2_body(&self, re: &mut [$t], im: &mut [$t]) {
                 let n = self.n;
                 for &(i, j) in &self.swaps {
                     re.swap(i as usize, j as usize);
@@ -164,10 +182,10 @@ macro_rules! fft_impl {
                     (re[0], re[1]) = (re[0] + re[1], re[0] - re[1]);
                     (im[0], im[1]) = (im[0] + im[1], im[0] - im[1]);
                 }
+                // the first two stages: factors 1, then 1 and -i
                 for (r, i) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
                     let (ar, br, cr, dr) = (r[0] + r[1], r[0] - r[1], r[2] + r[3], r[2] - r[3]);
                     let (ai, bi, ci, di) = (i[0] + i[1], i[0] - i[1], i[2] + i[3], i[2] - i[3]);
-                    // the second stage: factors 1 and -i
                     r[0] = ar + cr;
                     i[0] = ai + ci;
                     r[2] = ar - cr;
@@ -178,7 +196,8 @@ macro_rules! fft_impl {
                     i[3] = bi + dr;
                 }
                 let mut h = 4;
-                while h < n {
+                // an odd stage count: one stage alone, then pairs
+                if h < n && (n / h).trailing_zeros() % 2 == 1 {
                     let wr = &self.tw_re[h - 1..2 * h - 1];
                     let wi = &self.tw_im[h - 1..2 * h - 1];
                     for (r, i) in re.chunks_exact_mut(2 * h).zip(im.chunks_exact_mut(2 * h)) {
@@ -187,6 +206,47 @@ macro_rules! fft_impl {
                         Self::butterflies(ra, rb, ia, ib, wr, wi);
                     }
                     h *= 2;
+                }
+                while h < n {
+                    // stages `h` and `2h` on blocks of four quarters
+                    let (w1r, w1i) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
+                    let (w2r, w2i) = (&self.tw_re[2 * h - 1..4 * h - 1], &self.tw_im[2 * h - 1..4 * h - 1]);
+                    let ((w2ar, w2br), (w2ai, w2bi)) = (w2r.split_at(h), w2i.split_at(h));
+                    for (r, i) in re.chunks_exact_mut(4 * h).zip(im.chunks_exact_mut(4 * h)) {
+                        let (r01, r23) = r.split_at_mut(2 * h);
+                        let ((ar, br), (cr, dr)) = (r01.split_at_mut(h), r23.split_at_mut(h));
+                        let (i01, i23) = i.split_at_mut(2 * h);
+                        let ((ai, bi), (ci, di)) = (i01.split_at_mut(h), i23.split_at_mut(h));
+                        let (ar, br, cr, dr) = (&mut ar[..h], &mut br[..h], &mut cr[..h], &mut dr[..h]);
+                        let (ai, bi, ci, di) = (&mut ai[..h], &mut bi[..h], &mut ci[..h], &mut di[..h]);
+                        let (w1r, w1i) = (&w1r[..h], &w1i[..h]);
+                        let (w2ar, w2ai, w2br, w2bi) = (&w2ar[..h], &w2ai[..h], &w2br[..h], &w2bi[..h]);
+                        for k in 0..h {
+                            // stage `h`: (a, b) and (c, d)
+                            let tr = br[k] * w1r[k] - bi[k] * w1i[k];
+                            let ti = br[k] * w1i[k] + bi[k] * w1r[k];
+                            let (b1r, b1i) = (ar[k] - tr, ai[k] - ti);
+                            let (a1r, a1i) = (ar[k] + tr, ai[k] + ti);
+                            let ur = dr[k] * w1r[k] - di[k] * w1i[k];
+                            let ui = dr[k] * w1i[k] + di[k] * w1r[k];
+                            let (d1r, d1i) = (cr[k] - ur, ci[k] - ui);
+                            let (c1r, c1i) = (cr[k] + ur, ci[k] + ui);
+                            // stage `2h`: (a, c) and (b, d)
+                            let vr = c1r * w2ar[k] - c1i * w2ai[k];
+                            let vi = c1r * w2ai[k] + c1i * w2ar[k];
+                            cr[k] = a1r - vr;
+                            ci[k] = a1i - vi;
+                            ar[k] = a1r + vr;
+                            ai[k] = a1i + vi;
+                            let xr = d1r * w2br[k] - d1i * w2bi[k];
+                            let xi = d1r * w2bi[k] + d1i * w2br[k];
+                            dr[k] = b1r - xr;
+                            di[k] = b1i - xi;
+                            br[k] = b1r + xr;
+                            bi[k] = b1i + xi;
+                        }
+                    }
+                    h *= 4;
                 }
             }
 
@@ -462,42 +522,6 @@ mod tests {
             }
         }
         (or, oi)
-    }
-
-    #[test]
-    #[ignore]
-    fn tmp_bench_fft() {
-        for n in [256usize, 2048, 16384] {
-            let f = Fft::new(n);
-            let mut rng = crate::util::Rng::new(7);
-            let re0: Vec<f32> = (0..n).map(|_| rng.bipolar() as f32).collect();
-            let (mut re, mut im) = (re0.clone(), re0.clone());
-            let reps = (1 << 24) / n;
-            let mut best = [f64::MAX; 2];
-            for _ in 0..5 {
-                for which in 0..2 {
-                    let t = std::time::Instant::now();
-                    for _ in 0..reps {
-                        re.copy_from_slice(&re0);
-                        im.copy_from_slice(&re0);
-                        if which == 0 {
-                            f.radix2_ref(&mut re, &mut im);
-                        } else {
-                            f.forward(&mut re, &mut im);
-                        }
-                        std::hint::black_box(&mut re);
-                    }
-                    best[which] = best[which].min(t.elapsed().as_secs_f64() / reps as f64);
-                }
-            }
-            eprintln!(
-                "fftbench n={n}: reference {:.2} us ({:.2} ns/point), now {:.2} us ({:.2} ns/point)",
-                best[0] * 1e6,
-                best[0] * 1e9 / n as f64,
-                best[1] * 1e6,
-                best[1] * 1e9 / n as f64
-            );
-        }
     }
 
     /// The fast loops give the bits of the plain ones.
