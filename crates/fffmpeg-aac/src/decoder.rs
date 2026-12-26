@@ -36,7 +36,7 @@ use crate::bits::BitReader;
 use crate::latm::{self, copy_bits, LatmState};
 use crate::mdct::{kbd_window, sine_window, Mdct};
 use crate::sbr::{self, SbrBits, SbrFrame, SbrPayload};
-use crate::sbr_dsp::SbrSynth;
+use crate::sbr_dsp::{SbrSynth, StereoBack, StereoJob};
 use crate::tables::{SWB_LONG, SWB_SHORT};
 use crate::vlc::{decode_tables, DecodeTables};
 use fffmpeg_audio::chunkdec::{self, ChunkConfig, ChunkedDecoder, Decoded, Kernel, Stage};
@@ -44,6 +44,7 @@ use fffmpeg_core::h26x::AAC_SAMPLE_RATES;
 use fffmpeg_core::{
     rescale, AudioData, AudioFrame, CodecParameters, Decoder, Error, Frame, Options, Packet, Rational, Result,
 };
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -814,6 +815,12 @@ pub struct AacDecoder {
     sbr_synth: Vec<Option<Box<SbrSynth>>>,
     /// Output of the SBR tool: 2048 samples per channel.
     sbr_out: Vec<Vec<f32>>,
+    /// Leave the second half of rendering a mono channel as stereo (parametric stereo,
+    /// synthesis) to the [`AacStage`]: no priming restores the state of that half, so a
+    /// decoder that works on a chunk of the stream must not run it.
+    defer_stereo: bool,
+    /// The block being rendered is finished by the stage, from this if there is one.
+    stereo_job: Option<Option<StereoJob>>,
     /// What the last packet parsed to.
     #[cfg(test)]
     last: ParsedPacket,
@@ -838,6 +845,10 @@ struct AacStage {
     anchored: bool,
     first_pts: Option<i64>,
     after_reset: bool,
+    /// Finishes the frames a decoder with [`AacDecoder::defer_stereo`] left open.
+    stereo: Option<Box<StereoBack>>,
+    /// Its output; a frame without an SBR element repeats it.
+    stereo_out: Vec<Vec<f32>>,
 }
 
 /// One frame of priming restores the overlap-add state of AAC-LC.
@@ -857,7 +868,6 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
         opts: opts.clone(),
         probe: Some(probe),
         probe_seq: 0,
-        held: Vec::new(),
         inner: None,
         latm: None,
         started: false,
@@ -870,14 +880,14 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
 ///
 /// * AAC-LC: chunks on all cores, primed with one frame;
 /// * HE-AAC: the same with four frames of priming;
-/// * HE-AAC with parametric stereo: sequential. The decorrelator of that tool is a
-///   recursive filter; no finite priming restores its state exactly, and chunked
-///   output must not differ from sequential output.
-///
-/// A stream with SBR and a single core channel may or may not carry parametric
-/// stereo, and its configuration rarely says. Its packets are held back until the
-/// first SBR header has been read (a few frames at most, [`PROBE_PACKETS`] at worst):
-/// parametric stereo data comes with it or not at all.
+/// * HE-AAC with a single core channel, which may carry parametric stereo (its
+///   configuration rarely says, and the data may start with any SBR header): chunks
+///   up to the subband samples of the mono signal, then in stream order on the
+///   caller's thread. The decorrelator of that tool is a recursive filter; no finite
+///   priming restores its state exactly, and chunked output must not differ from
+///   sequential output. So the chunks stop in front of it
+///   ([`AacDecoder::defer_stereo`]) and the stage runs it and the synthesis
+///   filterbanks over the whole stream.
 ///
 /// It also takes LOAS / LATM framing apart (MPEG-TS stream type 0x11), whose stream
 /// configuration travels in band.
@@ -886,8 +896,6 @@ struct AutoDecoder {
     opts: Options,
     probe: Option<AacDecoder>,
     probe_seq: u32,
-    /// Packets waiting for the strategy to be picked.
-    held: Vec<Packet>,
     inner: Option<Box<dyn Decoder>>,
     /// `Some` for a LOAS stream.
     latm: Option<LatmState>,
@@ -897,17 +905,14 @@ struct AutoDecoder {
     flushed: bool,
 }
 
-/// Packets a mono HE-AAC stream may be held back for before it is decoded
-/// sequentially without having shown an SBR header.
-const PROBE_PACKETS: usize = 48;
-
-enum Plan {
-    Wait,
-    Go { sbr: bool, sequential: bool },
+/// How a stream is decoded: with the SBR tool, and with its stereo half in stream order.
+struct Plan {
+    sbr: bool,
+    ordered: bool,
 }
 
 impl AutoDecoder {
-    /// Look at the next packet of a stream whose decoder is not built yet.
+    /// Look at the first packet of a stream whose decoder is not built yet.
     fn plan(&mut self, packet: &Packet) -> Result<Plan> {
         let ignore_sbr = self.opts.get_bool("ignore_sbr", false);
         if self.probe.is_none() {
@@ -919,84 +924,41 @@ impl AutoDecoder {
         probe.link(&parsed, self.probe_seq);
         self.probe_seq = self.probe_seq.wrapping_add(1);
         let Some(cfg) = &probe.cfg else {
-            return Ok(Plan::Go { sbr: false, sequential: false });
+            return Ok(Plan { sbr: false, ordered: false });
         };
-        let waiting = !self.held.is_empty();
-        let mono = cfg.map.channels == 1;
-        let sbr =
-            !ignore_sbr && (waiting || cfg.sbr == 1 || parsed.blocks.iter().any(|b| b.sbr.iter().any(|p| p.is_some())));
-        if !(sbr && mono) {
-            return Ok(Plan::Go { sbr, sequential: false });
-        }
-        if cfg.ps == 1 {
-            return Ok(Plan::Go { sbr, sequential: true });
-        }
-        let frames = || parsed.linked.get().into_iter().flat_map(|l| &l.blocks).flat_map(|b| b.frames.iter().flatten());
-        if frames().any(|f| f.ps_data) {
-            return Ok(Plan::Go { sbr, sequential: true });
-        }
-        if frames().any(|f| f.start) {
-            // SBR data without parametric stereo: a plain mono stream
-            return Ok(Plan::Go { sbr, sequential: false });
-        }
-        if self.held.len() + 1 >= PROBE_PACKETS {
-            return Ok(Plan::Go { sbr, sequential: true });
-        }
-        Ok(Plan::Wait)
+        let sbr = !ignore_sbr && (cfg.sbr == 1 || parsed.blocks.iter().any(|b| b.sbr.iter().any(|p| p.is_some())));
+        Ok(Plan { sbr, ordered: sbr && cfg.map.channels == 1 })
     }
 
-    /// Build the decoder and hand it the packets that were held back.
-    fn build(&mut self, sbr: bool, sequential: bool) -> Result<()> {
+    /// Build the decoder.
+    fn build(&mut self, Plan { sbr, ordered }: Plan) -> Result<()> {
         let ignore_sbr = self.opts.get_bool("ignore_sbr", false);
         self.probe = None;
-        let threads = if sequential { 1 } else { chunkdec::thread_budget(&self.opts) };
+        let threads = chunkdec::thread_budget(&self.opts);
         let chunks = if sbr { CHUNKS_SBR } else { CHUNKS_LC };
         // A stream that starts as AAC-LC is primed for AAC-LC only: it stays that.
         let linker = Arc::new(Linker::new(ignore_sbr, sbr));
         let (params, opts) = (self.params.clone(), self.opts.clone());
         let stage = AacStage::new(&params);
-        let make = move || AacDecoder::with_linker(&params, &opts, linker.clone());
-        let mut inner: Box<dyn Decoder> = Box::new(ChunkedDecoder::new(make, stage, chunks, threads)?);
-        let mut result = Ok(());
-        for p in std::mem::take(&mut self.held) {
-            if let Err(e) = inner.send_packet(&p) {
-                result = result.and(Err(e));
-            }
-        }
-        self.inner = Some(inner);
-        result
-    }
-
-    /// Stop waiting: decode what was held back (sequentially, nothing is known).
-    fn settle(&mut self) -> Result<()> {
-        if self.inner.is_none() && !self.held.is_empty() {
-            return self.build(true, true);
-        }
+        let make = move || {
+            let mut d = AacDecoder::with_linker(&params, &opts, linker.clone())?;
+            d.defer_stereo = ordered;
+            Ok(d)
+        };
+        self.inner = Some(Box::new(ChunkedDecoder::new(make, stage, chunks, threads)?));
         Ok(())
     }
 
     fn send_raw(&mut self, packet: &Packet) -> Result<()> {
-        let mut held = Ok(());
         if self.inner.is_none() {
-            match self.plan(packet)? {
-                Plan::Wait => {
-                    self.held.push(packet.clone());
-                    return Ok(());
-                }
-                Plan::Go { sbr, sequential } => {
-                    held = self.build(sbr, sequential);
-                    if self.inner.is_none() {
-                        return held;
-                    }
-                }
-            }
+            let plan = self.plan(packet)?;
+            self.build(plan)?;
         }
-        self.inner.as_mut().unwrap().send_packet(packet).and(held)
+        self.inner.as_mut().unwrap().send_packet(packet)
     }
 
     /// Let the current decoder finish and keep its frames.
     fn retire(&mut self) {
-        let _ = self.settle();
         if let Some(mut old) = self.inner.take() {
             let _ = old.flush();
             while let Ok(f) = old.receive_frame() {
@@ -1078,17 +1040,15 @@ impl Decoder for AutoDecoder {
 
     fn flush(&mut self) -> Result<()> {
         self.flushed = true;
-        let held = self.settle();
         match &mut self.inner {
-            Some(inner) => inner.flush().and(held),
-            None => held,
+            Some(inner) => inner.flush(),
+            None => Ok(()),
         }
     }
 
     fn reset(&mut self) {
         self.flushed = false;
         self.retired.clear();
-        self.held.clear();
         if self.inner.is_none() {
             self.probe = None;
         }
@@ -1173,6 +1133,8 @@ impl AacDecoder {
             seq: 0,
             sbr_synth: Vec::new(),
             sbr_out: Vec::new(),
+            defer_stereo: false,
+            stereo_job: None,
             #[cfg(test)]
             last: ParsedPacket::default(),
             frames: VecDeque::new(),
@@ -2160,7 +2122,10 @@ impl AacDecoder {
     fn render_sbr(&mut self, block: &ParsedBlock, linked: &LinkedBlock) {
         let nch = self.chans.len();
         let planes = if linked.stereo { 2 } else { nch };
-        if self.sbr_out.len() != planes {
+        let defer = self.defer_stereo && linked.stereo;
+        if defer {
+            self.stereo_job = Some(None);
+        } else if self.sbr_out.len() != planes {
             self.sbr_out = vec![vec![0.0; 2 * FRAME]; planes];
         }
         if self.sbr_synth.len() < nch {
@@ -2177,7 +2142,12 @@ impl AacDecoder {
                         continue;
                     }
                     let synth = self.sbr_synth[c].get_or_insert_with(|| Box::new(SbrSynth::new()));
-                    if linked.stereo {
+                    if defer {
+                        // a later element of the block takes the place of this one,
+                        // as its output would
+                        self.stereo_job = Some(Some(synth.mono_to_stereo_front(frame, &self.chans[c].out)));
+                        self.stats.ps_frames += frame.ps.is_some() as u64;
+                    } else if linked.stereo {
                         let (l, r) = self.sbr_out.split_at_mut(1);
                         synth.mono_to_stereo(frame, &self.chans[c].out, [&mut l[0], &mut r[0]]);
                         self.stats.ps_frames += frame.ps.is_some() as u64;
@@ -2228,12 +2198,21 @@ impl AacDecoder {
         let linked = parsed.linked.get().cloned();
         for (i, block) in parsed.blocks.iter().enumerate() {
             let linked = linked.as_ref().and_then(|l| l.blocks.get(i));
+            self.stereo_job = None;
             match self.render_block(block, linked) {
                 Ok(()) => {
                     self.stats.frames += 1;
                     let sbr = linked.is_some_and(|l| l.sbr);
                     self.stats.sbr_frames += sbr as u64;
-                    out.blocks.push(self.take_block(sbr));
+                    match self.stereo_job.take() {
+                        Some(job) => {
+                            // a block without channels stands for what the stage makes
+                            let rate = 2 * self.cfg.as_ref().map_or(0, |c| c.sample_rate);
+                            out.blocks.push((AudioData::F32(Vec::new()), rate));
+                            out.deferred.push(Box::new(job));
+                        }
+                        None => out.blocks.push(self.take_block(sbr)),
+                    }
                 }
                 Err(e) => out.error = Some(e),
             }
@@ -2307,6 +2286,8 @@ impl AacStage {
             anchored: false,
             first_pts: None,
             after_reset: false,
+            stereo: None,
+            stereo_out: Vec::new(),
         }
     }
 
@@ -2339,33 +2320,69 @@ impl AacStage {
     }
 }
 
+impl AacStage {
+    /// Timestamp one decoded block and queue it.
+    fn push(&mut self, mut data: AudioData, rate: u32, out: &mut VecDeque<Frame>) {
+        if self.skip_at_param_rate {
+            self.skip_at_param_rate = false;
+            if self.param_rate > 0 && rate != self.param_rate {
+                self.skip = (self.skip as u64 * rate as u64 / self.param_rate as u64) as usize;
+            }
+        }
+        let n = data.samples();
+        let drop = self.skip.min(n);
+        self.skip -= drop;
+        let start = self.since + drop as i64;
+        self.since += n as i64;
+        if drop == n {
+            return;
+        }
+        if drop > 0 {
+            data.drain_front(drop);
+        }
+        let rate_tb = Rational::new(1, rate as i64);
+        let tb = if self.tb.num > 0 && self.tb.den > 0 { self.tb } else { rate_tb };
+        let mut frame = AudioFrame::new(data, rate);
+        frame.pts = Some(self.base_pts + rescale(start, rate_tb, tb));
+        frame.time_base = tb;
+        out.push_back(Frame::Audio(frame));
+    }
+
+    /// The second half of a frame a decoder with `defer_stereo` left open.
+    fn finish_stereo(&mut self, job: Option<StereoJob>) -> AudioData {
+        if self.stereo_out.len() != 2 {
+            self.stereo_out = vec![vec![0.0; 2 * FRAME]; 2];
+        }
+        if let Some(job) = job {
+            let back = self.stereo.get_or_insert_with(|| Box::new(StereoBack::new()));
+            let (l, r) = self.stereo_out.split_at_mut(1);
+            back.finish(job, [&mut l[0], &mut r[0]]);
+        }
+        AudioData::F32(self.stereo_out.clone())
+    }
+}
+
 impl Stage for AacStage {
     fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>) {
+        self.emit_deferred(packet, blocks, Vec::new(), out)
+    }
+
+    fn emit_deferred(
+        &mut self,
+        packet: &Packet,
+        blocks: Vec<(AudioData, u32)>,
+        deferred: Vec<Box<dyn Any + Send>>,
+        out: &mut VecDeque<Frame>,
+    ) {
         self.begin_packet(packet);
+        let mut deferred = deferred.into_iter();
         for (mut data, rate) in blocks {
-            if self.skip_at_param_rate {
-                self.skip_at_param_rate = false;
-                if self.param_rate > 0 && rate != self.param_rate {
-                    self.skip = (self.skip as u64 * rate as u64 / self.param_rate as u64) as usize;
-                }
+            if data.channels() == 0 {
+                // the stand-in for a frame this stage finishes
+                let Some(job) = deferred.next().and_then(|d| d.downcast::<Option<StereoJob>>().ok()) else { continue };
+                data = self.finish_stereo(*job);
             }
-            let n = data.samples();
-            let drop = self.skip.min(n);
-            self.skip -= drop;
-            let start = self.since + drop as i64;
-            self.since += n as i64;
-            if drop == n {
-                continue;
-            }
-            if drop > 0 {
-                data.drain_front(drop);
-            }
-            let rate_tb = Rational::new(1, rate as i64);
-            let tb = if self.tb.num > 0 && self.tb.den > 0 { self.tb } else { rate_tb };
-            let mut frame = AudioFrame::new(data, rate);
-            frame.pts = Some(self.base_pts + rescale(start, rate_tb, tb));
-            frame.time_base = tb;
-            out.push_back(Frame::Audio(frame));
+            self.push(data, rate, out);
         }
     }
 
@@ -2373,6 +2390,8 @@ impl Stage for AacStage {
         self.anchored = false;
         self.since = 0;
         self.after_reset = true;
+        // as the decoders forget their SBR signal state
+        self.stereo = None;
     }
 }
 
@@ -2421,7 +2440,7 @@ impl Decoder for AacDecoder {
         {
             self.last = parsed;
         }
-        self.stage.emit(packet, d.blocks, &mut self.frames);
+        self.stage.emit_deferred(packet, d.blocks, d.deferred, &mut self.frames);
         d.error.map_or(Ok(()), Err)
     }
 

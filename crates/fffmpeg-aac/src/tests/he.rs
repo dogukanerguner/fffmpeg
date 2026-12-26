@@ -1110,6 +1110,9 @@ fn parallel_sbr_decode_is_bit_identical_to_sequential() {
         ("stereo, changing headers", 2, GenStyle { change_period: 23, header_period: 40, ..base }),
         ("mono", 1, base),
         ("mono with PS", 1, GenStyle { ps: true, ..base }),
+        ("mono, changing headers", 1, GenStyle { change_period: 23, header_period: 40, ..base }),
+        ("mono with baseline PS", 1, GenStyle { ps: true, ps_baseline: true, ..base }),
+        ("mono with PS, changing headers", 1, GenStyle { ps: true, change_period: 23, header_period: 40, ..base }),
     ] {
         let (frames, _) = synthetic_stream(31, 24000, ch, 700, style);
         let packets = timed_packets(&frames, 48000, 2048);
@@ -1125,8 +1128,8 @@ fn parallel_sbr_decode_is_bit_identical_to_sequential() {
             assert_eq!(pts_par, pts_seq, "{what}: timestamps with threads={threads}");
             assert!(par == seq, "{what}: samples differ with threads={threads}");
         }
-        // Joined between two SBR headers: a mono stream is held back until the header
-        // shows whether it carries parametric stereo. Nothing is lost or reordered.
+        // Joined between two SBR headers: whether a mono stream carries parametric
+        // stereo shows only with the header, which may be far.
         let joined = &frames[3..];
         let packets = timed_packets(joined, 48000, 2048);
         let (plain, _, _, _) = decode_he(&[], joined, &Options::new());
