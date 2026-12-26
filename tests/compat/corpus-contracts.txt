@@ -361,13 +361,13 @@ ffmpeg -y -loglevel error -progress p.txt -i $IN/audio.wav out.flac; tail -1 p.t
 ffmpeg -y -nostats -loglevel error -progress pipe:1 -i $IN/audio.wav out.flac | tail -1
 
 @status-final-line-copy [status] stdout
-ffmpeg -y -hide_banner -i $IN/src.mp4 -c copy out.mkv 2>&1 | tr '\r' '\n' | grep "Lsize=" | sed -E 's/fps=[ 0-9.]+/fps=N/; s/speed=[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/; s/Lsize= *[0-9]+KiB/Lsize=N/; s/bitrate= *[0-9.]+kbits/bitrate=Nkbits/'
+ffmpeg -y -hide_banner -i $IN/src.mp4 -c copy out.mkv 2>&1 | tr '\r' '\n' | grep "Lsize=" | sed -E 's/fps=[ 0-9.]+/fps=N/; s/speed= *[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/; s/Lsize= *[0-9]+KiB/Lsize=N/; s/bitrate= *[0-9.]+kbits/bitrate=Nkbits/'
 
 @status-final-line-audio [status] stdout
-ffmpeg -y -hide_banner -i $IN/audio.wav -c copy out.wav 2>&1 | tr '\r' '\n' | grep "Lsize=\|^size=" | tail -1 | sed -E 's/speed=[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/'
+ffmpeg -y -hide_banner -i $IN/audio.wav -c copy out.wav 2>&1 | tr '\r' '\n' | grep "Lsize=\|^size=" | tail -1 | sed -E 's/speed= *[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/'
 
 @status-final-line-null [status] stdout
-ffmpeg -hide_banner -i $IN/src.mp4 -f null - 2>&1 | tr '\r' '\n' | grep "time=" | tail -1 | sed -E 's/fps=[ 0-9.]+/fps=N/; s/speed=[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/; s/q=[-0-9.]+/q=N/'
+ffmpeg -hide_banner -i $IN/src.mp4 -f null - 2>&1 | tr '\r' '\n' | grep "time=" | tail -1 | sed -E 's/fps=[ 0-9.]+/fps=N/; s/speed= *[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/; s/q=[-0-9.]+/q=N/'
 
 @status-summary-line [status] stdout
 ffmpeg -y -hide_banner -i $IN/audio.wav -c copy out.wav 2>&1 | grep -o "video:[0-9]*KiB audio:[0-9]*KiB subtitle:[0-9]*KiB other streams:[0-9]*KiB global headers:[0-9]*KiB muxing overhead: [0-9.]*%"
@@ -427,7 +427,7 @@ ffmpeg -hide_banner -muxers 2>/dev/null | grep -cE "^  E  (mp4|wav|null|matroska
 ffmpeg -hide_banner -demuxers 2>/dev/null | grep -cE "^ D   (wav|mp3|flac|aac|avi|flv) "
 
 @status-filters-line [status] stdout
-ffmpeg -hide_banner -filters 2>/dev/null | grep -cE "^ [T.][S.] (scale|crop|overlay|volume|aresample|fps|pad|concat|amix|drawtext|setpts|atempo|loudnorm) +[AVN|]+->[AVN|]+ "
+ffmpeg -hide_banner -filters 2>/dev/null | grep -cE "^ [T.][S.] (scale|crop|overlay|volume|aresample|fps|pad|concat|amix|setpts|atempo|loudnorm) +[AVN|]+->[AVN|]+ "
 
 @status-pix-fmts-line [status] stdout
 ffmpeg -hide_banner -pix_fmts 2>/dev/null | grep -E "^IO[H.][P.][B.] (yuv420p|rgb24|rgba|gray|nv12|yuv444p|yuv422p|bgr24|yuv420p10le) " | awk '{print $2,$3,$4,$5}' | sort

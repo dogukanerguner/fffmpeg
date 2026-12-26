@@ -422,6 +422,9 @@ def evaluate(tools, case, ra, rb):
             return "FAIL", "a", [f"ffmpeg fails (exit {ra['rc']}: {tail(ra)}) but fffmpeg succeeds"]
         return "FAIL", "a", [f"exit {rb['rc']} (ffmpeg: 0): {tail(rb)}"]
     msgs = {"b": [], "c": []}
+    if not oa:
+        # both fail: what a failed run leaves in its files is not part of the contract
+        checks = [c for c in checks if c.partition(":")[0] not in ("exact", "near", "lossy", "probe", "bytes", "text", "files")]
     if ra["rc"] != rb["rc"] and "+anyrc" not in flags:
         msgs["c"].append(f"exit status {rb['rc']} != {ra['rc']}")
     for c in checks:

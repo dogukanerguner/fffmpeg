@@ -393,9 +393,12 @@ fn configure(cfg: &EncoderConfig, fmt: PixelFormat, fps: Rational, enc_tb: Ratio
         u32::try_from(v).ok().filter(|v| *v > 0).ok_or_else(|| Error::arg(format!("libx264: {what} is out of range")))
     };
     let flags = parse_flags(o);
-    if opt(o, &["pass", "stats", "passlogfile"]).is_some() {
-        return Err(Error::unsupported("libx264: two-pass encoding (-pass / -stats) is not supported by this bridge"));
-    }
+    // `-pass 1` writes the statistics of this encode, `-pass 2` reads them, `-pass 3` both.
+    let pass = match opt_int(o, &["pass"])? {
+        None => 0,
+        Some(p @ 1..=3) => p,
+        Some(_) => return Err(Error::arg("libx264: -pass must be between 1 and 3")),
+    };
 
     let mut params = Params::new(opt(o, &["preset"]).unwrap_or("medium"), opt(o, &["tune"]))?;
     {
@@ -425,15 +428,21 @@ fn configure(cfg: &EncoderConfig, fmt: PixelFormat, fps: Rational, enc_tb: Ratio
         }
         p.rc.i_vbv_buffer_size = (buf_size / 1000) as c_int;
         p.rc.i_vbv_max_bitrate = (max_rate / 1000) as c_int;
-        if let Some(crf) = opt_float(o, &["crf"])? {
-            p.rc.i_rc_method = ffi::X264_RC_CRF;
-            p.rc.f_rf_constant = crf;
-        } else if let Some(qp) = opt_int(o, &["qp"])? {
-            p.rc.i_rc_method = ffi::X264_RC_CQP;
-            p.rc.i_qp_constant = qp;
-        }
-        if let Some(v) = opt_float(o, &["crf_max"])? {
-            p.rc.f_rf_constant_max = v;
+        p.rc.b_stat_write = pass & 1;
+        if pass & 2 != 0 {
+            // the second pass follows the statistics, not -crf / -qp
+            p.rc.b_stat_read = 1;
+        } else {
+            if let Some(crf) = opt_float(o, &["crf"])? {
+                p.rc.i_rc_method = ffi::X264_RC_CRF;
+                p.rc.f_rf_constant = crf;
+            } else if let Some(qp) = opt_int(o, &["qp"])? {
+                p.rc.i_rc_method = ffi::X264_RC_CQP;
+                p.rc.i_qp_constant = qp;
+            }
+            if let Some(v) = opt_float(o, &["crf_max"])? {
+                p.rc.f_rf_constant_max = v;
+            }
         }
         let occupancy = opt_rate(o, &["rc_init_occupancy"]).unwrap_or(0);
         if buf_size > 0 && occupancy > 0 && occupancy <= buf_size {
@@ -700,6 +709,15 @@ fn configure(cfg: &EncoderConfig, fmt: PixelFormat, fps: Rational, enc_tb: Ratio
                 }
             })?;
         }
+    }
+    if pass != 0 || opt(o, &["stats"]).is_some() {
+        // ffmpeg names the file `<passlogfile>-<stream>.log` (the front end fills in `stats`)
+        params.parse("stats", opt(o, &["stats"]).unwrap_or("ffmpeg2pass-0.log"))?;
+    }
+    if opt(o, &["fastfirstpass"]) != Some("0") {
+        // does something for a first pass only: the cheaper settings x264 uses there
+        // SAFETY: the parameter block is valid and exclusively ours.
+        unsafe { ffi::x264_param_apply_fastfirstpass(&mut *params.0) };
     }
     if let Some(list) = opt(o, &["x264-params", "x264_params"]) {
         for item in list.split(':').filter(|s| !s.is_empty()) {

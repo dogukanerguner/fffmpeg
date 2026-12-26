@@ -841,6 +841,17 @@ impl Filter for Join {
     fn inputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio; self.n_inputs]
     }
+    /// The inputs share the sample rate, not the layout.
+    fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
+        (pad != 0).then_some((0, false))
+    }
+    fn audio_format_pref(&self) -> fffmpeg_core::AudioFormatPref {
+        if self.who == "join" {
+            fffmpeg_core::AudioFormatPref::InputPlanar
+        } else {
+            fffmpeg_core::AudioFormatPref::Input
+        }
+    }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio]
     }

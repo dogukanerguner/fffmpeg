@@ -910,6 +910,7 @@ impl<'a> Dec<'a> {
             pict_type: PictureType::I,
             color,
             sar: self.sar,
+            metadata: None,
         })
     }
 }

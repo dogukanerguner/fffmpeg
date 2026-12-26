@@ -194,6 +194,17 @@ impl LinkInfo {
 /// Frames emitted by a filter: `(output pad, frame)`.
 pub type FilterOutput = Vec<(usize, Frame)>;
 
+/// See [`Filter::audio_format_pref`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioFormatPref {
+    /// Packed floating point (`amix`).
+    Float,
+    /// The (packed) format of the input (`amerge`, `concat`, `acrossfade`).
+    Input,
+    /// The planar variant of the input's format (`join`).
+    InputPlanar,
+}
+
 /// A node of a filter graph.
 ///
 /// Life cycle: construct (from options) → [`Filter::configure`] once → `push` / `pull`
@@ -247,6 +258,50 @@ pub trait Filter: Send {
         false
     }
     /// Runtime command (`volume`, ...). Optional.
+    /// Timeline editing (`enable=`): the graph tells the filter before every frame
+    /// whether it is enabled. A filter that handles the disabled state itself (one
+    /// with several inputs, such as `overlay`) returns true; for the others the
+    /// graph passes the frames of a disabled filter through untouched.
+    fn set_enabled(&mut self, _enabled: bool) -> bool {
+        false
+    }
+    /// For a filter with several audio inputs: the input pad whose sample rate (and,
+    /// when the flag is true, channel count) input `pad` must share, like ffmpeg's
+    /// format negotiation; the graph inserts `aresample` where they differ. `None`
+    /// for a pad that is free. By default every audio input follows the first one.
+    fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
+        let first = self.inputs().iter().position(|m| *m == MediaType::Audio)?;
+        (pad != first).then_some((first, true))
+    }
+    /// The sample format ffmpeg negotiates on this filter's audio inputs; decides
+    /// what an inserted `aresample` converts to. Filters that take the frames as they
+    /// are keep the input's format by default, the others want floating point.
+    fn audio_format_pref(&self) -> AudioFormatPref {
+        if self.takes_any_sample_format() {
+            AudioFormatPref::Input
+        } else {
+            AudioFormatPref::Float
+        }
+    }
+    /// True when what the filter does depends on where ffmpeg's audio frames begin
+    /// and end (per-frame metadata, per-frame log lines, statistics that are reset
+    /// every frame): the graph then takes a frame that carries several of ffmpeg's
+    /// (see [`crate::AudioFrame::blocks`]) apart before it pushes it.
+    fn wants_source_frames(&self) -> bool {
+        false
+    }
+    /// True when the filter keeps producing frames after its inputs have ended and
+    /// must then be drained with [`Filter::pull`] until that returns `Eof` (an
+    /// endless `apad`, `loop=-1` ...), instead of a single `flush`.
+    fn has_tail(&self) -> bool {
+        false
+    }
+    /// For a source: true when it ends by itself (a `movie`, a generator with a
+    /// duration). Such a source is played to its end even after the inputs of the
+    /// graph are over; an endless one is stopped there.
+    fn is_finite_source(&self) -> bool {
+        false
+    }
     fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
         Err(Error::unsupported("filter does not accept commands"))
     }
