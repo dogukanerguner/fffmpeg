@@ -7,7 +7,8 @@
 #     release.yml starts this workflow itself after publishing.
 #   * By hand: `gh workflow run verify-release.yml -f tag=v0.1.1` (empty tag = the latest
 #     release). `-f installer_ref=<branch or commit>` takes install.sh / install.ps1 from
-#     that ref instead of main.
+#     that ref instead of main; `--ref <branch>` takes this workflow, the test scripts
+#     and the manifest templates from that branch.
 #   * On pull requests that touch the installers or the packaging files: the installers
 #     of the pull request are run against the latest release.
 #
@@ -27,10 +28,6 @@ on:
         description: "Branch, tag or commit to take install.sh / install.ps1 from"
         required: false
         default: main
-  # TEMPORARY (branch packaging-r2 only): a workflow that is not on the default branch
-  # yet cannot be dispatched. Removed before merging.
-  push:
-    branches: [packaging-r2]
   pull_request:
     paths:
       - install.sh
@@ -82,7 +79,6 @@ jobs:
           case "$GITHUB_EVENT_NAME" in
             workflow_dispatch) ref=${INPUT_REF:-main} ;;
             pull_request) ref=$PR_SHA; repo=${PR_REPO:-$GITHUB_REPOSITORY} ;;
-            push) ref=$GITHUB_SHA ;;
             *) ref=main ;;
           esac
           assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')
@@ -121,8 +117,6 @@ jobs:
       ASSET: fffmpeg-${{ needs.plan.outputs.version }}-${{ matrix.target }}.tar.gz
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
 
       - name: System
         run: |
@@ -193,8 +187,6 @@ jobs:
       ASSET: fffmpeg-${{ needs.plan.outputs.version }}-x86_64-pc-windows-msvc.zip
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
 
       - name: System
         shell: pwsh
@@ -291,8 +283,6 @@ jobs:
       ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
 
       - name: glibc 2.28 and newer
         run: |
@@ -405,8 +395,6 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
       - run: |
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern '*.deb' --pattern '*.rpm' --pattern SHA256SUMS
           (cd dist && sha256sum -c --ignore-missing SHA256SUMS)
@@ -431,8 +419,6 @@ jobs:
       HOMEBREW_NO_ENV_HINTS: "1"
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
       - name: Homebrew on the PATH (Linux)
         if: runner.os == 'Linux'
         run: echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
@@ -473,8 +459,6 @@ jobs:
       HOMEBREW_NO_ENV_HINTS: "1"
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
       - name: Set up Homebrew (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -519,8 +503,6 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
       - name: Fill the manifest
         run: |
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
@@ -595,8 +577,6 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
       - name: Fill the manifest
         run: |
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
@@ -644,8 +624,6 @@ jobs:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.installer_ref }}
       - name: Install cargo-binstall
         run: |
           curl -L --proto '=https' --tlsv1.2 -sSf --retry 3 \
