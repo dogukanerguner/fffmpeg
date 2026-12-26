@@ -288,8 +288,8 @@ pub fn create(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
 
 impl Muxer for RawMuxer {
     fn write_header(&mut self, streams: &[Stream], _metadata: &Metadata) -> Result<()> {
-        if streams.len() != 1 || streams[0].params.codec_id != CodecId::RawVideo {
-            return Err(Error::arg("the rawvideo muxer takes exactly one rawvideo stream"));
+        if streams.len() != 1 {
+            return Err(Error::arg("the rawvideo muxer takes exactly one stream"));
         }
         Ok(())
     }

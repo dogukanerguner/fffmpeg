@@ -179,7 +179,6 @@ fn transpose<T: Copy>(a: &[[T; 8]; 8]) -> [[T; 8]; 8] {
     ]
 }
 
-
 // ---------------------------------------------------------------------------------------
 // Forward DCT (Arai-Agui-Nakajima, f32). The output is scaled by 8 * aan(u) * aan(v); the
 // encoder folds that factor into its reciprocal quantisation table.

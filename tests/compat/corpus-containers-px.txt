@@ -1,0 +1,71 @@
+# Pixel format conversion exactness and image / raw video file fidelity.
+# Same format as corpus.txt.
+
+# ---- YUV -> RGB without a resize: byte for byte what swscale produces
+@px-rgb24-w16 [pixfmt] bytes:out.raw
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -frames:v 3 -f rawvideo -pix_fmt rgb24 out.raw
+
+@px-bgr24-pipe [pixfmt] stdout
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -frames:v 2 -f rawvideo -pix_fmt bgr24 pipe:1 | md5
+
+@px-rgba-bgra [pixfmt] bytes:a.raw bytes:b.raw
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -frames:v 1 -f rawvideo -pix_fmt rgba a.raw
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -frames:v 1 -f rawvideo -pix_fmt bgra b.raw
+
+# a width that is not a multiple of 16 takes swscale's table conversion
+@px-rgb24-crop-w330 [pixfmt] bytes:out.raw
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -vf crop=330:240:4:2 -frames:v 2 -f rawvideo -pix_fmt rgb24 out.raw
+
+@px-png-crop-w330 [pixfmt] exact:out.png
+ffmpeg -y -i $IN/src.mp4 -vf crop=330:240:4:2 -frames:v 1 out.png
+
+@px-hd-rgb24 [pixfmt] stdout
+ffmpeg -nostdin -loglevel error -i $IN/hd.mp4 -frames:v 2 -f rawvideo -pix_fmt rgb24 pipe:1 | md5
+
+@px-yuv444-rgb24 [pixfmt] bytes:out.raw
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -frames:v 1 -vf crop=320:240 -pix_fmt rgb24 -f rawvideo t.rgb
+ffmpeg -nostdin -loglevel error -f rawvideo -pix_fmt yuv444p -s 320x80 -i t.rgb -f rawvideo -pix_fmt rgb24 out.raw
+
+@px-rawyuv-range-matrix [pixfmt] bytes:a.raw bytes:b.raw bytes:c.raw
+ffmpeg -nostdin -loglevel error -f rawvideo -pix_fmt yuv420p -s 160x120 -color_range pc -i $IN/raw.yuv -frames:v 1 -f rawvideo -pix_fmt rgb24 a.raw
+ffmpeg -nostdin -loglevel error -f rawvideo -pix_fmt yuv420p -s 160x120 -colorspace bt709 -i $IN/raw.yuv -frames:v 1 -f rawvideo -pix_fmt rgb24 b.raw
+ffmpeg -nostdin -loglevel error -f rawvideo -pix_fmt yuv420p -s 150x120 -colorspace bt709 -color_range pc -i $IN/raw.yuv -frames:v 1 -f rawvideo -pix_fmt bgra c.raw
+
+@px-gray-from-yuv [pixfmt] bytes:out.raw
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -frames:v 2 -f rawvideo -pix_fmt gray out.raw
+
+@px-rgb-to-yuv444 [pixfmt] bytes:out.raw
+ffmpeg -nostdin -loglevel error -i $IN/img.png -frames:v 1 -f rawvideo -pix_fmt yuv444p out.raw
+
+# ---- JPEG decoding: the same samples as ffmpeg's decoder
+@px-jpeg-decode-yuv [pixfmt] bytes:out.raw
+ffmpeg -nostdin -loglevel error -i $IN/img.jpg -f rawvideo out.raw
+
+@px-jpeg-to-png [pixfmt] exact:out.png
+ffmpeg -y -i $IN/img.jpg out.png
+
+@px-jpeg-to-bmp [pixfmt] exact:out.bmp
+ffmpeg -y -i $IN/img.jpg out.bmp
+
+@px-mjpeg-avi-rgb [pixfmt] stdout
+ffmpeg -nostdin -loglevel error -i $IN/mjpeg.avi -frames:v 5 -f rawvideo -pix_fmt rgb24 pipe:1 | md5
+
+@px-mjpeg-avi-frames [pixfmt] exact:f_3.png files
+ffmpeg -y -loglevel error -i $IN/mjpeg.avi -frames:v 3 f_%d.png
+
+# ---- raw containers
+@px-y4m-header-h264 [pixfmt] stdout
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -frames:v 1 -f yuv4mpegpipe - | head -1
+
+@px-y4m-header-422 [pixfmt] stdout
+ffmpeg -nostdin -loglevel error -i $IN/src.mp4 -frames:v 1 -pix_fmt yuv422p -f yuv4mpegpipe - | head -1
+
+@px-y4m-header-jpeg [pixfmt] stdout
+ffmpeg -nostdin -loglevel error -i $IN/img.jpg -f yuv4mpegpipe - | head -1
+
+@px-rawvideo-muxer-png [pixfmt] exact:out.png
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c:v png -frames:v 1 -f rawvideo out.png
+
+@px-strftime-name [pixfmt] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 -strftime 1 "s_%Y-%m-%d.png"
+ls | sed 's/[0-9]/N/g'

@@ -689,7 +689,8 @@ ffmpeg -y -i $IN/src.mp4 -t 1 -vf "fps=5,scale=160:-1" -loop 0 out.gif
 ffmpeg -y -i $IN/src.mp4 -vf "fps=10,scale=320:-1:flags=lanczos,palettegen" pal.png
 ffmpeg -y -i $IN/src.mp4 -i pal.png -filter_complex "fps=10,scale=320:-1:flags=lanczos[x];[x][1:v]paletteuse" out.gif
 
-@gif-palette-lavfi [gif] probe:out.gif
+# ffmpeg refuses this (the second input of paletteuse is not a palette); both must fail
+@gif-palette-lavfi [gif] +anyrc
 ffmpeg -y -i $IN/src.mp4 -i $IN/img.png -lavfi "fps=10,scale=200:-1[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5" out.gif
 
 @gif-palette-split [gif] probe:out.gif

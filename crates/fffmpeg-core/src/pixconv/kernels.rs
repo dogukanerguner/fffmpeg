@@ -121,7 +121,8 @@ impl Yuv2Rgb {
         k.simd = match model {
             // `Full`: red and green must stay below the wrap, only blue is checked for it.
             YuvModel::Full => {
-                [k.cy, k.rv, -k.gu, -k.gv, k.bu].into_iter().all(i16_ok) && (255 - yoff) * k.cy + 127 * k.rv + 4096 < 1 << 22
+                [k.cy, k.rv, -k.gu, -k.gv, k.bu].into_iter().all(i16_ok)
+                    && (255 - yoff) * k.cy + 127 * k.rv + 4096 < 1 << 22
             }
             YuvModel::Arith => [k.cy, k.rv, -k.gu, -k.gv, k.bu].into_iter().all(i16_ok),
             YuvModel::Table => {
@@ -880,7 +881,10 @@ mod neon {
             let c = Yuv16::new(k);
             let low_byte = vdupq_n_u16(0x00ff);
             while x + 16 <= w {
-                let t = c.chroma::<TABLE>(vmovl_u8(vld1_u8(u.as_ptr().add(x / 2))), vmovl_u8(vld1_u8(v.as_ptr().add(x / 2))));
+                let t = c.chroma::<TABLE>(
+                    vmovl_u8(vld1_u8(u.as_ptr().add(x / 2))),
+                    vmovl_u8(vld1_u8(v.as_ptr().add(x / 2))),
+                );
                 for r in 0..ROWS {
                     // even pixels in the low bytes of the 16-bit lanes, odd pixels in the high bytes
                     let yy = vreinterpretq_u16_u8(vld1q_u8(y[r].as_ptr().add(x)));
@@ -1173,7 +1177,8 @@ mod neon {
         let (rl, gl, bl) = (vget_low_s16(r), vget_low_s16(g), vget_low_s16(b));
         let mid = vdupq_n_s16(128);
         let one = |kr: int16x8_t, kg: int16x8_t, kb: int16x8_t| -> uint8x8_t {
-            let lo = vmlal_s16(vmlal_s16(vmlal_s16(bias, rl, vget_low_s16(kr)), gl, vget_low_s16(kg)), bl, vget_low_s16(kb));
+            let lo =
+                vmlal_s16(vmlal_s16(vmlal_s16(bias, rl, vget_low_s16(kr)), gl, vget_low_s16(kg)), bl, vget_low_s16(kb));
             let hi = vmlal_high_s16(vmlal_high_s16(vmlal_high_s16(bias, r, kr), g, kg), b, kb);
             let s = vmovn_high_s32(vmovn_s32(vrshlq_s32(lo, shift)), vrshlq_s32(hi, shift));
             vqmovun_s16(vaddq_s16(s, mid))
@@ -2840,8 +2845,7 @@ mod tests {
         let plane = |f: fn(usize) -> usize| -> Vec<u8> { (0..w).map(|i| EDGE[f(i) % 8]).collect() };
         let (a, b, c) = (plane(|i| i), plane(|i| i / 8), plane(|i| i / 64));
         for color in colors() {
-            let (ky, kr, kg) =
-                (Yuv2Rgb::new(&color, YuvModel::Full), Rgb2Yuv::new(&color), Rgb2Yuv::luma_only(&color));
+            let (ky, kr, kg) = (Yuv2Rgb::new(&color, YuvModel::Full), Rgb2Yuv::new(&color), Rgb2Yuv::luma_only(&color));
             for lay in LAYOUTS {
                 let mut rgb: Vec<u8> = vec![77; w * lay.bpp];
                 for (i, px) in rgb.chunks_exact_mut(lay.bpp).enumerate() {
