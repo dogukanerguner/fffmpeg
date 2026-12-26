@@ -102,7 +102,7 @@ pub fn open(url: &str, format: Option<&str>, options: &Options, packets: bool) -
     if !lavfi && fffmpeg_core::io::protocol_of(&path).is_none() {
         let p = std::path::Path::new(path.strip_prefix("file:").unwrap_or(&path));
         if p.is_dir() {
-            return Err(Failure { code: -21, text: "Is a directory".into() });
+            return Err(Failure { code: -21, text: "Is a directory".into(), detail: None });
         }
     }
     let mut opened = open_demuxer(reg, &path, format, options);
@@ -128,7 +128,7 @@ pub fn open(url: &str, format: Option<&str>, options: &Options, packets: bool) -
                 && format.is_none()
                 && fffmpeg_core::registry::extension_of(url) == "dat"
             {
-                f = Failure { code: -541478725, text: "End of file".into() };
+                f = Failure { code: -541478725, text: "End of file".into(), detail: None };
             }
             Err(f)
         }

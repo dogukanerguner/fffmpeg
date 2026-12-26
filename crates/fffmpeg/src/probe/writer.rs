@@ -1128,26 +1128,35 @@ mod tests {
         let sink = Sink::default();
         {
             let mut w = Writer::new(spec, &sel, ValueOptions::default(), Box::new(sink.clone())).unwrap();
+            // the caller opens a section only when something of it is selected
             w.header(Sec::Root);
-            w.header(Sec::Streams);
-            for (i, name) in ["h264", "aac"].iter().enumerate() {
-                w.header(Sec::Stream);
-                w.int("index", i as i64);
-                w.str("codec_name", name);
-                w.opt("id", "N/A");
-                w.header(Sec::StreamDisposition);
-                w.int("default", 1);
-                w.footer();
+            if w.wants(Sec::Streams) {
+                w.header(Sec::Streams);
+                for (i, name) in ["h264", "aac"].iter().enumerate() {
+                    w.header(Sec::Stream);
+                    w.int("index", i as i64);
+                    w.str("codec_name", name);
+                    w.opt("id", "N/A");
+                    if w.wants(Sec::StreamDisposition) {
+                        w.header(Sec::StreamDisposition);
+                        w.int("default", 1);
+                        w.footer();
+                    }
+                    w.footer();
+                }
                 w.footer();
             }
-            w.footer();
-            w.header(Sec::Format);
-            w.str("filename", "a b.mp4");
-            w.val("size", 1500, Unit::Byte);
-            w.header(Sec::FormatTags);
-            w.str("title", "x=1, \"y\"");
-            w.footer();
-            w.footer();
+            if w.wants(Sec::Format) {
+                w.header(Sec::Format);
+                w.str("filename", "a b.mp4");
+                w.val("size", 1500, Unit::Byte);
+                if w.wants(Sec::FormatTags) {
+                    w.header(Sec::FormatTags);
+                    w.str("title", "x=1, \"y\"");
+                    w.footer();
+                }
+                w.footer();
+            }
             w.footer();
             w.flush();
         }
