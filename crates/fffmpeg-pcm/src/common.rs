@@ -123,6 +123,10 @@ impl Chunker {
         let mut target = self.start.saturating_add((frame / self.block_samples).saturating_mul(self.block as u64));
         let end = self.end.or(self.input.size());
         if let Some(e) = end {
+            // rounded up to the end: the last sample is the nearest there is
+            if self.block_samples == 1 && target >= e && e >= self.start + self.block as u64 {
+                target = self.start + (e - self.start) / self.block as u64 * self.block as u64 - self.block as u64;
+            }
             if target > e {
                 target = self.start + (e.saturating_sub(self.start)) / self.block as u64 * self.block as u64;
             }
