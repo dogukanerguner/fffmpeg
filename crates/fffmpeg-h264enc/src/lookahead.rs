@@ -211,7 +211,7 @@ impl Search<'_> {
     /// # Safety
     /// `cur` must be valid for 8 rows of 8 samples; the limits keep the reference
     /// block inside the padded planes.
-    unsafe fn run(&self, cands: &[[i16; 2]]) -> ([i16; 2], u32) {
+    unsafe fn run(&self, cands: &[[i16; 2]], iters: usize) -> ([i16; 2], u32) {
         // SAFETY: all positions are clamped to the limits.
         unsafe {
             let sad = |mv: [i32; 2]| pixel::sad(self.cur, self.stride, self.ptr(mv), self.stride, 8, 8) + self.bits(mv);
@@ -236,10 +236,27 @@ impl Search<'_> {
             let inside = |mv: [i32; 2]| {
                 mv[0] >= self.lo[0] * 2 && mv[0] <= self.hi[0] * 2 && mv[1] >= self.lo[1] * 2 && mv[1] <= self.hi[1] * 2
             };
-            // Hexagon steps, then the eight neighbours.
-            for _ in 0..16 {
+            // A match this good needs no search.
+            if bc >= 96 {
+                // Hexagon steps, then the four neighbours.
+                for _ in 0..iters {
+                    let c = best;
+                    for d in [[4, 0], [-4, 0], [2, 4], [2, -4], [-2, 4], [-2, -4]] {
+                        let mv = [c[0] + d[0], c[1] + d[1]];
+                        if inside(mv) {
+                            let s = sad(mv);
+                            if s < bc {
+                                bc = s;
+                                best = mv;
+                            }
+                        }
+                    }
+                    if best == c {
+                        break;
+                    }
+                }
                 let c = best;
-                for d in [[4, 0], [-4, 0], [2, 4], [2, -4], [-2, 4], [-2, -4]] {
+                for d in [[2, 0], [-2, 0], [0, 2], [0, -2]] {
                     let mv = [c[0] + d[0], c[1] + d[1]];
                     if inside(mv) {
                         let s = sad(mv);
@@ -249,14 +266,10 @@ impl Search<'_> {
                         }
                     }
                 }
-                if best == c {
-                    break;
-                }
-            }
-            let c = best;
-            for d in [[2, 0], [-2, 0], [0, 2], [0, -2], [2, 2], [-2, 2], [2, -2], [-2, -2]] {
-                let mv = [c[0] + d[0], c[1] + d[1]];
-                if inside(mv) {
+                // Half-sample step.
+                let c = best;
+                for d in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                    let mv = [c[0] + d[0], c[1] + d[1]];
                     let s = sad(mv);
                     if s < bc {
                         bc = s;
@@ -264,17 +277,7 @@ impl Search<'_> {
                     }
                 }
             }
-            let satd = |mv: [i32; 2]| pixel::satd(self.cur, self.stride, self.ptr(mv), self.stride, 8, 8) + self.bits(mv);
-            let c = best;
-            let mut bc = satd(c);
-            for d in [[1, 0], [-1, 0], [0, 1], [0, -1], [1, 1], [-1, 1], [1, -1], [-1, -1]] {
-                let mv = [c[0] + d[0], c[1] + d[1]];
-                let s = satd(mv);
-                if s < bc {
-                    bc = s;
-                    best = mv;
-                }
-            }
+            let bc = pixel::satd(self.cur, self.stride, self.ptr(best), self.stride, 8, 8) + self.bits(best);
             ([best[0] as i16, best[1] as i16], bc)
         }
     }
@@ -324,7 +327,7 @@ pub fn estimate(
                     cands[2] = sc(h.mv[0][(i + mb_w).min(n - 1)]);
                     cands[3] = sc(h.mv[0][(i + 1).min(n - 1)]);
                 }
-                let (mv, c) = unsafe { s.run(&cands) };
+                let (mv, c) = unsafe { s.run(&cands, if hint.is_some_and(|h| h.1[0] != 1) { 3 } else { 16 }) };
                 mvs[l] = mv;
                 ptrs[l] = s.ptr([mv[0] as i32, mv[1] as i32]);
                 bits[l] = s.bits([mv[0] as i32, mv[1] as i32]);

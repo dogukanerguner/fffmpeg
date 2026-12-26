@@ -75,7 +75,8 @@ impl Deblock<'_> {
         let cqp = |q: i32| CHROMA_QP[(q + self.chroma_qp_offset).clamp(0, 51) as usize] as i32;
         // Inter macroblocks without coefficients and with one motion vector have no
         // internal edges to filter.
-        let uniform = !intra && nz == 0 && {
+        let uni = st.uni.get(mbi) != 0;
+        let uniform = !intra && nz == 0 && (uni || {
             let i8 = g.b8(mbx * 2, mby * 2);
             let i4 = g.b4(mbx * 4, mby * 4);
             let same = |l: usize| {
@@ -85,7 +86,7 @@ impl Deblock<'_> {
                     && (0..16).all(|k| st.mv[l].get(i4 + (k & 3) + (k >> 2) * g.s4) == m)
             };
             same(0) && same(1)
-        };
+        });
         for dir in 0..2usize {
             let n_mbi = if dir == 0 { mbi - 1 } else { mbi - g.smb };
             for edge in 0..4usize {
@@ -111,6 +112,15 @@ impl Deblock<'_> {
                 }
                 if bs[0] == 0 {
                     let nnz = if edge == 0 { st.nzmask.get(n_mbi) } else { nz };
+                    if edge == 0 && uni && nz == 0 && nnz == 0 && st.uni.get(n_mbi) != 0 {
+                        // One motion on each side: one decision for the whole edge.
+                        let q = g.b4(mbx * 4, mby * 4);
+                        let p = if dir == 0 { q - 1 } else { q - g.s4 };
+                        if self.motion_bs(p, q) == 0 {
+                            continue;
+                        }
+                        bs = [1; 4];
+                    } else {
                     for (i, b) in bs.iter_mut().enumerate() {
                         // Block q is in this macroblock, p across the edge.
                         let (qx, qy) = if dir == 0 { (edge, i) } else { (i, edge) };
@@ -122,6 +132,7 @@ impl Deblock<'_> {
                             let p = if dir == 0 { q - 1 } else { q - g.s4 };
                             *b = self.motion_bs(p, q);
                         }
+                    }
                     }
                     if bs == [0; 4] {
                         continue;

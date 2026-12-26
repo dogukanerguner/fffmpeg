@@ -46,6 +46,21 @@ pub struct FrameEnc<'a> {
     /// Look-ahead motion vectors (whole samples) per macroblock towards the first
     /// reference of each list, when known.
     pub hint: [Option<&'a [[i16; 2]]>; 2],
+    /// Context states the rate estimates of mode decision start from.
+    pub ctx: &'a crate::cabac::States,
+    pub env: crate::syntax::SliceEnv,
+}
+
+/// Lagrange multiplier for squared error against bits, times 16, by QP.
+pub fn lambda2_tab() -> &'static [u32; 52] {
+    static T: std::sync::OnceLock<[u32; 52]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0u32; 52];
+        for (qp, v) in t.iter_mut().enumerate() {
+            *v = (16.0 * 0.85f64 * 2f64.powf((qp as f64 - 12.0) / 3.0)).round().max(1.0) as u32;
+        }
+        t
+    })
 }
 
 /// Quantiser parameters of one QP.
@@ -111,6 +126,9 @@ pub struct MbEnc<'a> {
     pub(crate) rsc: usize,
     pub qp: u8,
     pub lambda: u32,
+    pub(crate) lambda2: u32,
+    /// Decide between skip, intra and inter by rate-distortion cost.
+    pub(crate) rd: bool,
     pub(crate) tmp: Al<[u8; 1024]>,
     snap: Box<LumaSnap>,
     /// Approximate cost (SATD + header bits) accumulated over the row, for statistics.
@@ -133,6 +151,8 @@ impl<'a> MbEnc<'a> {
             rsc: f.rec.u.stride,
             qp: 26,
             lambda: 1,
+            lambda2: 1,
+            rd: f.p.subme >= 6,
             tmp: Al([0; 1024]),
             snap: Box::new(LumaSnap {
                 px: [0; 256],
@@ -169,6 +189,7 @@ impl<'a> MbEnc<'a> {
         self.rec = [f.rec.luma[0].at(px, py), f.rec.u.at(px / 2, py / 2), f.rec.v.at(px / 2, py / 2)];
         self.qp = f.qp_mb[mby * f.st.g.mb_w + mbx];
         self.lambda = lambda_tab()[self.qp as usize];
+        self.lambda2 = lambda2_tab()[self.qp as usize];
         let md = self.md();
         md.qp = self.qp;
         md.t8x8 = false;
@@ -712,6 +733,7 @@ impl<'a> MbEnc<'a> {
         st.chroma_mode.set(mbi, md.chroma_mode);
         st.t8x8.set(mbi, md.t8x8 as u8);
         st.nzmask.set(mbi, 0xffff);
+        st.uni.set(mbi, 0);
         if md.class != I16X16 {
             st.dcf.set(mbi, st.dcf.get(mbi) & !1);
         }

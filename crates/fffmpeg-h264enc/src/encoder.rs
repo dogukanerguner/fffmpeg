@@ -79,6 +79,8 @@ pub struct H264Encoder {
     anchor_low: Option<Arc<LowRes>>,
     anchor: Option<i64>,
     print_stats: bool,
+    /// CABAC context states at the end of the last picture of each slice type.
+    ctx_est: [Option<Box<crate::cabac::States>>; 3],
 }
 
 /// How much of the I picture QP offset remains when the macroblock tree is active.
@@ -148,6 +150,7 @@ impl H264Encoder {
             last_adj: None,
             anchor_low: None,
             anchor: None,
+            ctx_est: [None, None, None],
             print_stats: std::env::var_os("FFFH264_STATS").is_some(),
             st: MbState::new(p.mb_w, p.mb_h),
             dsp: Dsp::best(),
@@ -343,17 +346,14 @@ impl H264Encoder {
             let mut nb = max_b;
             if self.p.b_adapt && max_b > 0 {
                 if let Some(anchor) = self.anchor_low.clone() {
+                    // Compare against coding the same pictures as a chain of P pictures.
+                    let chain =
+                        |s: &Self, n: usize| -> u64 { (0..=n).map(|k| s.queue[k].adj.as_ref().map_or(0, |e| e.cost)).sum() };
                     nb = 0;
-                    let mut cur = self.structure_cost(&anchor, 0);
-                    while nb < max_b {
-                        let prev = self.queue[nb].low.clone().unwrap();
-                        let keep = cur + self.est(nb + 1, &prev, None).cost;
-                        let more = self.structure_cost(&anchor, nb + 1);
-                        if more >= keep {
-                            break;
-                        }
-                        nb += 1;
-                        cur = more;
+                    if self.structure_cost(&anchor, max_b) < chain(self, max_b) {
+                        nb = max_b;
+                    } else if max_b > 1 && self.structure_cost(&anchor, 1) < chain(self, 1) {
+                        nb = 1;
                     }
                 }
             }
@@ -484,6 +484,16 @@ impl H264Encoder {
                 cabac_init_idc: 0,
             };
             let stats = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            // Rate estimates start from where the last picture of this type ended.
+            let ctx = match &self.ctx_est[slice_type as usize] {
+                Some(c) => **c,
+                None => {
+                    let mut c = [0u8; crate::cabac::NUM_CTX];
+                    let variant = if slice_type == SLICE_I { 0 } else { 1 };
+                    crate::cabac::init_states(&mut c, variant, qp);
+                    c
+                }
+            };
             {
                 let fe = FrameEnc {
                     p: &self.p,
@@ -496,6 +506,8 @@ impl H264Encoder {
                     dsp: self.dsp,
                     qt: quant_tables(),
                     hint: [hint.as_ref().map(|e| &e.mv[0][..]), hint.as_ref().filter(|_| slice_type == SLICE_B).map(|e| &e.mv[1][..])],
+                    ctx: &ctx,
+                    env: crate::syntax::SliceEnv { slice_type, num_ref: hdr.num_ref, t8x8: self.p.t8x8 },
                 };
                 par::wavefront(
                     self.threads.as_ref(),
@@ -560,6 +572,9 @@ impl H264Encoder {
             break (rbsp, qp, stats, avg_qp);
         };
         drop((l0, l1));
+        if self.p.cabac {
+            self.ctx_est[slice_type as usize] = Some(Box::new(self.cabac.states));
+        }
         rec.avg_qp = avg_qp as f32;
         self.rc.update(slice_type, rbsp.len() as u64 * 8, avg_qp, cost);
         if self.print_stats {

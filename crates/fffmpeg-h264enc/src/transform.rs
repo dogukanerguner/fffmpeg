@@ -120,6 +120,11 @@ pub struct QuantTables {
     pub mf8: [[u16; 64]; 6],
     /// Inverse multipliers (`normAdjust8x8`) by `qp % 6`, raster order.
     pub v8: [[u8; 64]; 6],
+    /// Per QP: the largest SAD of an inter 4x4 residual block that is certain to
+    /// quantise to nothing (inter dead zone).
+    pub zsad4: [u32; 52],
+    /// The same for 8x8 blocks and the 8x8 transform.
+    pub zsad8: [u32; 52],
 }
 
 fn inv8_f64(x: [f64; 8]) -> [f64; 8] {
@@ -161,7 +166,7 @@ fn gains8() -> [f64; 8] {
 pub fn quant_tables() -> &'static QuantTables {
     static T: OnceLock<QuantTables> = OnceLock::new();
     T.get_or_init(|| {
-        let mut t = QuantTables { mf4: [[0; 16]; 6], v4: [[0; 16]; 6], mf8: [[0; 64]; 6], v8: [[0; 64]; 6] };
+        let mut t = QuantTables { mf4: [[0; 16]; 6], v4: [[0; 16]; 6], mf8: [[0; 64]; 6], v8: [[0; 64]; 6], zsad4: [0; 52], zsad8: [0; 52] };
         let g8 = gains8();
         for m in 0..6 {
             for i in 0..16 {
@@ -181,6 +186,39 @@ pub fn quant_tables() -> &'static QuantTables {
                 t.v8[m][i] = v;
                 t.mf8[m][i] = ((1u32 << 24) as f64 / (g8[x] * g8[y] * v as f64)).round() as u16;
             }
+        }
+        // Zero thresholds. A coefficient is a weighted sum of the residual, so its
+        // magnitude is at most the SAD times the largest weight; the weights are
+        // measured with impulses. The 8x8 transform rounds internally, which the
+        // slack of 4 covers.
+        let mut g4 = [0f64; 16];
+        for p in 0..16 {
+            let mut b = [0i16; 16];
+            b[p] = 64;
+            fdct4(&mut b);
+            for i in 0..16 {
+                g4[i] = g4[i].max(b[i].unsigned_abs() as f64 / 64.0);
+            }
+        }
+        let mut g8w = [0f64; 64];
+        for p in 0..64 {
+            let mut b = [0i16; 64];
+            b[p] = 256;
+            fdct8(&mut b);
+            for i in 0..64 {
+                g8w[i] = g8w[i].max((b[i].unsigned_abs() as f64 + 4.0) / 256.0);
+            }
+        }
+        for qp in 0..52usize {
+            let m = qp % 6;
+            let shift = 15 + qp as u32 / 6;
+            let bias = (1u64 << shift) / 6;
+            let k4 = (0..16).map(|i| g4[i] * t.mf4[m][i] as f64).fold(0.0, f64::max);
+            t.zsad4[qp] = (((1u64 << shift) - bias - 1) as f64 / k4).floor() as u32;
+            let k8 = (0..64).map(|i| g8w[i] * t.mf8[m][i] as f64).fold(0.0, f64::max);
+            let e8 = 4.0 * t.mf8[m].iter().copied().max().unwrap() as f64;
+            let lim = ((1u64 << (shift + 1)) - 2 * bias - 1) as f64 - e8;
+            t.zsad8[qp] = if lim > 0.0 { (lim / k8).floor() as u32 } else { 0 };
         }
         t
     })
@@ -345,6 +383,54 @@ mod tests {
                 unsafe { scalar::idct8_add(px.as_mut_ptr(), 8, c.as_mut_ptr()) };
                 for i in 0..64 {
                     assert!((px[i] as i32 - 128 - res[i] as i32).abs() <= tol, "qp {qp} 8x8");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_thresholds_are_safe() {
+        let t = quant_tables();
+        let mut seed = 12345u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for qp in 0..52usize {
+            let (m, shift) = (qp % 6, 15 + qp as u32 / 6);
+            let bias = (1u32 << shift) / 6;
+            for round in 0..400 {
+                // A residual whose SAD is exactly the threshold, spread in different ways.
+                for (n, limit) in [(16usize, t.zsad4[qp]), (64, t.zsad8[qp])] {
+                    let mut d = vec![0i32; n];
+                    let corners = round % 4 == 0;
+                    let mut left = (limit as i32).min(if corners { 2 * 255 } else { n as i32 * 255 });
+                    while left > 0 {
+                        let i = if corners { (rnd() as usize) % 2 * (n - 1) } else { rnd() as usize % n };
+                        let step = if round % 3 == 0 { left } else { 1 + (rnd() as i32 % left.min(255)) };
+                        let step = step.min(255 - d[i].abs()).max(0);
+                        if step == 0 {
+                            continue;
+                        }
+                        d[i] += if rnd() & 1 == 0 { step } else { -step };
+                        d[i] = d[i].clamp(-255, 255);
+                        left -= step;
+                    }
+                    if n == 16 {
+                        let mut b = [0i16; 16];
+                        for i in 0..16 {
+                            b[i] = d[i] as i16;
+                        }
+                        fdct4(&mut b);
+                        assert_eq!(quant(&mut b, &t.mf4[m], bias, shift), 0, "4x4 qp {qp}");
+                    } else {
+                        let mut b = [0i16; 64];
+                        for i in 0..64 {
+                            b[i] = d[i] as i16;
+                        }
+                        fdct8(&mut b);
+                        assert_eq!(quant(&mut b, &t.mf8[m], bias << 1, shift + 1), 0, "8x8 qp {qp}");
+                    }
                 }
             }
         }

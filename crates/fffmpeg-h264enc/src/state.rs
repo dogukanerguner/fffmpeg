@@ -155,6 +155,8 @@ pub struct MbState {
     /// Per 4x4 luma block (raster order within the macroblock): has coefficients, for
     /// deblocking (all four bits of an 8x8 transform block are equal).
     pub nzmask: Shared<u16>,
+    /// The macroblock is inter predicted with one motion for all of it.
+    pub uni: Shared<u8>,
     // ---- per 4x4 block (bordered)
     /// Number of coefficients as the entropy coder counts them; 0x80 outside the picture.
     pub nnz: Shared<u8>,
@@ -188,6 +190,7 @@ impl MbState {
             t8x8: Shared::new(nmb, 0),
             dcf: Shared::new(nmb, 0),
             nzmask: Shared::new(nmb, 0),
+            uni: Shared::new(nmb, 0),
             nnz: Shared::new(n4, 0x80),
             i4mode: Shared::new(n4, -1),
             mv: [Shared::new(n4, [0; 2]), Shared::new(n4, [0; 2])],

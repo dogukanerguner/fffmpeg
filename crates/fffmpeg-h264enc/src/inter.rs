@@ -1,12 +1,13 @@
 //! Inter macroblocks: motion vector prediction, motion compensation, mode decision
 //! for P and B pictures, and residual coding with coefficient decimation.
 use crate::bits::ue_len;
+use crate::cabac::CabacCost;
 use crate::frame::{mc_luma, Recon};
 use crate::mbenc::*;
 use crate::me::{mv_limits, MeBlock};
 use crate::pixel;
 use crate::state::*;
-use crate::syntax::part_geom;
+use crate::syntax::{part_geom, write_mb_cabac, CabacMbState};
 use crate::transform::*;
 use fffmpeg_h264::tables::{ZIGZAG4, ZIGZAG8};
 
@@ -207,9 +208,23 @@ impl<'a> MbEnc<'a> {
         let mut nzmask = 0u16;
         let mut total = 0u32;
         let mut score8 = [0u32; 4];
+        let (zs4, zs8) = (f.qt.zsad4[self.qp as usize], f.qt.zsad8[self.qp as usize]);
+        // SAD of the four 8x8 quadrants: small ones are known to quantise to nothing.
+        let mut sad8 = [0u32; 4];
+        for (b, s) in sad8.iter_mut().enumerate() {
+            let (x, y) = (b & 1, b >> 1);
+            // SAFETY: the 8x8 block is inside both planes.
+            *s = unsafe {
+                pixel::sad(self.src[0].add(y * 8 * self.ss + x * 8), self.ss, self.rec[0].add(y * 8 * self.rs + x * 8), self.rs, 8, 8)
+            };
+        }
         if t8 {
             for b in 0..4 {
                 let (x, y) = (b & 1, b >> 1);
+                if sad8[b] <= zs8 {
+                    md.luma[64 * b..64 * b + 64].fill(0);
+                    continue;
+                }
                 let mut c = Al([0i16; 64]);
                 // SAFETY: the 8x8 block is inside both planes.
                 unsafe {
@@ -244,9 +259,21 @@ impl<'a> MbEnc<'a> {
             for b in 0..4 {
                 let mut score = 0;
                 let mut any = false;
+                if sad8[b] <= zs4 {
+                    md.luma[64 * b..64 * b + 64].fill(0);
+                    continue;
+                }
                 for k in 0..4 {
                     let z = 4 * b + k;
                     let (x, y) = (2 * (b & 1) + (k & 1), 2 * (b >> 1) + (k >> 1));
+                    // SAFETY: the 4x4 block is inside both planes.
+                    let s4 = unsafe {
+                        pixel::sad(self.src[0].add(y * 4 * self.ss + x * 4), self.ss, self.rec[0].add(y * 4 * self.rs + x * 4), self.rs, 4, 4)
+                    };
+                    if s4 <= zs4 {
+                        md.luma[16 * z..16 * z + 16].fill(0);
+                        continue;
+                    }
                     let mut c = Al([0i16; 16]);
                     // SAFETY: the 4x4 block is inside both planes.
                     unsafe {
@@ -357,6 +384,7 @@ impl<'a> MbEnc<'a> {
         st.qp.set(mbi, md.qp);
         st.chroma_mode.set(mbi, 0);
         st.t8x8.set(mbi, md.t8x8 as u8);
+        st.uni.set(mbi, (m.part == PART_16X16) as u8);
         if md.class == SKIP {
             st.dcf.set(mbi, 0);
             st.nzmask.set(mbi, 0);
@@ -500,8 +528,7 @@ impl<'a> MbEnc<'a> {
         // ---- early skip: the prediction at the skip vector leaves no residual
         if p.fast_pskip && pskip_ok {
             self.mc_block(0, 0, 16, 16, (f.refs[0][0], pskip), None);
-            let t8 = self.choose_t8();
-            if self.enc_luma_inter(md, t8, true) == 0 && self.chroma_is_zero() {
+            if self.enc_luma_inter(md, false, true) == 0 && self.chroma_is_zero() {
                 self.set_motion_all(&skip_motion);
                 md.class = SKIP;
                 md.t8x8 = false;
@@ -574,6 +601,11 @@ impl<'a> MbEnc<'a> {
                 }
             }
         }
+        if self.rd {
+            self.cost_sum += best.cost as u64;
+            self.decide_rd(md, &best, INTER, pskip_ok.then_some(&skip_motion), pskip);
+            return;
+        }
         // ---- intra
         let (_, c16) = self.i16_decide();
         if c16 < best.cost + best.cost / 4 {
@@ -585,15 +617,90 @@ impl<'a> MbEnc<'a> {
         }
         // ---- encode the inter winner
         self.cost_sum += best.cost as u64;
-        self.set_motion_all(&best);
-        self.mc_motion(&best);
-        self.enc_inter_residual(md);
-        md.class = INTER;
-        if md.cbp == 0 && best.part == PART_16X16 && best.refi[0][0] == 0 && best.mv[0][0] == pskip {
-            md.class = SKIP;
+        self.enc_inter(md, &best, INTER, pskip);
+        if md.class == SKIP {
             self.n_skip += 1;
         }
-        self.finish_inter(md, &best);
+    }
+
+    /// Code the macroblock as skipped with motion `m`.
+    fn enc_skip(&mut self, md: &mut MbData, m: &Motion) {
+        self.set_motion_all(m);
+        self.mc_motion(m);
+        md.class = SKIP;
+        md.t8x8 = false;
+        md.cbp = 0;
+        self.finish_inter(md, m);
+    }
+
+    /// Code the macroblock with motion `m` and its residual. `class` is `INTER` or
+    /// `DIRECT`; a macroblock that ends up without residual and with the predicted
+    /// motion (`pskip` in P pictures) becomes a skip.
+    fn enc_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv) {
+        self.set_motion_all(m);
+        self.mc_motion(m);
+        self.enc_inter_residual(md);
+        md.class = class;
+        if md.cbp == 0 {
+            let skip = if self.f.slice_type == SLICE_B {
+                class == DIRECT
+            } else {
+                m.part == PART_16X16 && m.refi[0][0] == 0 && m.mv[0][0] == pskip
+            };
+            if skip {
+                md.class = SKIP;
+            }
+        }
+        self.finish_inter(md, m);
+    }
+
+    /// Rate-distortion cost of the macroblock as it is coded now: squared error plus
+    /// lambda times the bits of its syntax elements (estimated with the context
+    /// states the picture started with).
+    fn rd_cost(&mut self, md: &MbData) -> u64 {
+        let f = self.f;
+        // SAFETY: the macroblock is inside all planes.
+        let d = unsafe {
+            pixel::ssd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16)
+                + pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, 8, 8)
+                + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, 8, 8)
+        };
+        let mut c = CabacCost::new(f.ctx);
+        let mut cs = CabacMbState::default();
+        write_mb_cabac(&mut c, f.st, md, self.mbx, self.mby, &f.env, 0, &mut cs);
+        ((d as u64) << 8) + ((self.lambda2 as u64 * c.bits as u64) >> 4)
+    }
+
+    /// Choose between skip, intra and the best inter candidate by rate-distortion
+    /// cost, and leave the macroblock coded as the winner.
+    fn decide_rd(&mut self, md: &mut MbData, best: &Motion, class: u8, skip: Option<&Motion>, pskip: Mv) {
+        let mut win = (u64::MAX, 2u8);
+        if let Some(sm) = skip {
+            self.enc_skip(md, sm);
+            win = (self.rd_cost(md), 0);
+        }
+        let limit = best.cost.saturating_add(best.cost / 2);
+        let (_, c16) = self.i16_decide();
+        if c16 < limit && self.encode_intra(md, limit).is_some() {
+            let j = self.rd_cost(md);
+            if j < win.0 {
+                win = (j, 1);
+            }
+        }
+        self.enc_inter(md, best, class, pskip);
+        if self.rd_cost(md) > win.0 {
+            if win.1 == 0 {
+                self.enc_skip(md, skip.unwrap());
+            } else {
+                self.i16_decide();
+                let _ = self.encode_intra(md, limit);
+            }
+        }
+        if md.class == SKIP {
+            self.n_skip += 1;
+        } else if is_intra(md.class) {
+            self.n_intra += 1;
+        }
     }
 
     /// Would the chroma residual of the prediction in the reconstruction planes
@@ -602,7 +709,14 @@ impl<'a> MbEnc<'a> {
         let f = self.f;
         let q = qparams(self.qpc(), false);
         let mf = &f.qt.mf4[q.m];
+        let zs4 = f.qt.zsad4[self.qpc() as usize];
         for pl in 0..2 {
+            // SAFETY: the 8x8 chroma block is inside both planes.
+            let s8 = unsafe { pixel::sad(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, 8, 8) };
+            // Every DC value is at most the SAD, every AC coefficient is bounded by `zsad4`.
+            if s8 <= zs4 && (s8 as u64 * mf[0] as u64 + 2 * q.bias as u64) < (1u64 << (q.shift + 1)) {
+                continue;
+            }
             let mut dc = [0i32; 4];
             let mut score = 0;
             for b in 0..4 {
@@ -723,8 +837,7 @@ impl<'a> MbEnc<'a> {
         if direct_ok {
             self.mc_motion(&direct);
             if f.p.fast_pskip {
-                let t8 = self.choose_t8();
-                if self.enc_luma_inter(md, t8, true) == 0 && self.chroma_is_zero() {
+                if self.enc_luma_inter(md, false, true) == 0 && self.chroma_is_zero() {
                     self.set_motion_all(&direct);
                     md.class = SKIP;
                     md.t8x8 = false;
@@ -796,6 +909,11 @@ impl<'a> MbEnc<'a> {
                 best_class = INTER;
             }
         }
+        if self.rd {
+            self.cost_sum += best.cost.min(u32::MAX / 2) as u64;
+            self.decide_rd(md, &best, best_class, direct_ok.then_some(&direct), [0; 2]);
+            return;
+        }
         // ---- intra
         let (_, c16) = self.i16_decide();
         if c16 < best.cost {
@@ -806,14 +924,9 @@ impl<'a> MbEnc<'a> {
             }
         }
         self.cost_sum += best.cost as u64;
-        self.set_motion_all(&best);
-        self.mc_motion(&best);
-        self.enc_inter_residual(md);
-        md.class = best_class;
-        if best_class == DIRECT && md.cbp == 0 {
-            md.class = SKIP;
+        self.enc_inter(md, &best, best_class, [0; 2]);
+        if md.class == SKIP {
             self.n_skip += 1;
         }
-        self.finish_inter(md, &best);
     }
 }

@@ -19,6 +19,8 @@ pub mod par;
 pub mod pixel;
 #[cfg(target_arch = "aarch64")]
 pub mod pixel_neon;
+#[cfg(target_arch = "x86_64")]
+pub mod pixel_sse2;
 pub mod ratecontrol;
 pub mod slice;
 pub mod state;

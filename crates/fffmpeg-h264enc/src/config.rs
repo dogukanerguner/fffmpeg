@@ -287,7 +287,7 @@ impl Params {
             me: [MeMethod::Dia, MeMethod::Dia, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Umh, MeMethod::Umh, MeMethod::Umh][pi],
             me_range: if pi >= 8 { 24 } else { 16 },
             subme: [0, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
-            p8x8: pi >= 3,
+            p8x8: pi >= 2,
             i4x4: pi >= 1,
             i8x8: pi >= 1,
             b8x8: pi >= 5,
