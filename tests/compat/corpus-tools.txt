@@ -132,13 +132,13 @@ ffmpeg -i $IN/src.mp4 -y -acodec aac -b:a 128k -ac 2 -vcodec libx264 -b:v 500k -
 ffmpeg -i $IN/tall.mp4 -y -an -vcodec libx264 -filter:v "scale=w='if(gt(a,1.7777777777777777),320,trunc(180*a/2)*2)':h='if(lt(a,1.7777777777777777),180,trunc(320/a/2)*2)',pad=w=320:h=180:x='if(gt(a,1.7777777777777777),0,(320-iw)/2)':y='if(lt(a,1.7777777777777777),0,(180-ih)/2)':color=black" out.mp4
 
 @tools-python-hflip [tools] near:out.mkv
-ffmpeg -i $IN/noaudio.mp4 -filter_complex "[0]hflip[s0]" -map "[s0]" -c:v ffv1 out.mkv -y
+ffmpeg -i $IN/noaudio.mp4 -filter_complex "[0]hflip[s0]" -map "[s0]" -c:v rawvideo out.mkv -y
 
 @tools-python-trim-concat [tools] near:out.mkv
-ffmpeg -i $IN/noaudio.mp4 -filter_complex "[0]trim=end_frame=20:start_frame=10[s0];[0]trim=end_frame=50:start_frame=40[s1];[s0][s1]concat=n=2[s2];[s2]setpts=PTS-STARTPTS[s3]" -map "[s3]" -c:v ffv1 out.mkv -y
+ffmpeg -i $IN/noaudio.mp4 -filter_complex "[0]trim=end_frame=20:start_frame=10[s0];[0]trim=end_frame=50:start_frame=40[s1];[s0][s1]concat=n=2[s2];[s2]setpts=PTS-STARTPTS[s3]" -map "[s3]" -c:v rawvideo out.mkv -y
 
 @tools-python-overlay [tools] near:out.mkv
-ffmpeg -i $IN/noaudio.mp4 -i $IN/logo.png -filter_complex "[1]hflip[s0];[0][s0]overlay=eof_action=repeat[s1];[s1]drawbox=50:50:120:120:red:t=5[s2]" -map "[s2]" -c:v ffv1 out.mkv -y
+ffmpeg -i $IN/noaudio.mp4 -i $IN/logo.png -filter_complex "[1]hflip[s0];[0][s0]overlay=eof_action=repeat[s1];[s1]drawbox=50:50:120:120:red:t=5[s2]" -map "[s2]" -c:v rawvideo out.mkv -y
 
 @tools-python-audio-video [tools] lossy:out.mp4
 ffmpeg -i $IN/src.mp4 -filter_complex "[0:v]hflip[s0];[0:a]volume=0.8[s1]" -map "[s0]" -map "[s1]" out.mp4 -y
@@ -147,7 +147,7 @@ ffmpeg -i $IN/src.mp4 -filter_complex "[0:v]hflip[s0];[0:a]volume=0.8[s1]" -map 
 ffmpeg -i $IN/noaudio.mp4 -f rawvideo -pix_fmt rgb24 -vframes 8 pipe: 2>/dev/null > out.raw
 
 @tools-python-pipe-in [tools] near:out.mkv
-cat $IN/raw.rgb | ffmpeg -f rawvideo -pix_fmt rgb24 -s 320x180 -i pipe: -pix_fmt yuv420p -c:v ffv1 out.mkv -y
+cat $IN/raw.rgb | ffmpeg -f rawvideo -pix_fmt rgb24 -s 320x180 -i pipe: -pix_fmt yuv420p -c:v rawvideo out.mkv -y
 
 @tools-python-probe [tools] stdout:json
 ffprobe -show_format -show_streams -of json $IN/src.mp4 2>/dev/null
@@ -224,7 +224,7 @@ ffmpeg -v error -y -i $IN/src.mp4 -c copy -an out.mp4
 ffmpeg -v error -y -i $IN/src.mp4 -filter_complex "[0:v]setpts=0.5*PTS[v];[0:a]atempo=2.0[a]" -map "[v]" -map "[a]" out.mp4
 
 @tools-recipe-reverse [tools] near:out.mkv
-ffmpeg -v error -y -i $IN/noaudio.mp4 -vf reverse -c:v ffv1 out.mkv
+ffmpeg -v error -y -i $IN/noaudio.mp4 -vf reverse -c:v rawvideo out.mkv
 
 @tools-recipe-rotate-meta [tools] stdout
 ffmpeg -v error -y -i $IN/src.mp4 -c copy -metadata:s:v:0 rotate=90 out.mp4; ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 out.mp4
@@ -344,10 +344,10 @@ ffmpeg -v error -y -ss 500ms -t 1500000us -i $IN/audio.wav out.wav
 ffmpeg -v error -y -i $IN/src.mp4 -b:v 0.5M -maxrate 600K -bufsize 1200k -b:a 96000 out.mp4
 
 @tools-recipe-size-names [tools] probe:out.mkv
-ffmpeg -v error -y -i $IN/noaudio.mp4 -s qvga -c:v ffv1 out.mkv
+ffmpeg -v error -y -i $IN/noaudio.mp4 -s qvga -c:v rawvideo out.mkv
 
 @tools-recipe-rate-names [tools] probe:out.mkv
-ffmpeg -v error -y -i $IN/noaudio.mp4 -r ntsc -c:v ffv1 out.mkv
+ffmpeg -v error -y -i $IN/noaudio.mp4 -r ntsc -c:v rawvideo out.mkv
 
 @tools-recipe-color-names [tools] near:out.png
 ffmpeg -v error -y -f lavfi -i "color=c=DarkOrange@0.5:s=64x64:d=1" -frames:v 1 out.png

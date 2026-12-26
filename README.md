@@ -178,7 +178,8 @@ CRF values, tunes, profiles, pixel formats, sizes, frame rates and MP4 / MKV / M
 hashes of the output do not change. It is not identical when the thread count differs (an x264
 property: pin `-threads N` across machines), with multi-threaded VBV (x264 itself is not
 deterministic there), or when the command scales or converts pixel formats (our scaler is not
-bit-exact with swscale). Speed is a tie: it is the same library. No two-pass (`-pass`). Only
+bit-exact with swscale). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
+the statistics file under ffmpeg's name (`ffmpeg2pass-0.log`), and the second pass is the same stream. Only
 macOS arm64 with x264 build 165 has been run. **libx264 is GPL-2.0-or-later: a binary built with
 it and distributed falls under the GPL.** Build with `FFFMPEG_NO_X264=1` (or without the `x264`
 feature) to leave it out; the prebuilt release binaries do. On macOS the hardware encoder is then
@@ -287,6 +288,7 @@ x86 assembly when `nasm` is on the PATH; rav1e / rav1d assembly on x86 is opt-in
 ```sh
 cargo test --workspace     # unit + interop tests (interop tests need ffmpeg and ffprobe on PATH; they skip otherwise)
 scripts/smoke.sh           # 36 end-to-end conversions, every output is validated by ffmpeg and ffprobe
+python3 scripts/compat.py  # runs the command-line corpus in tests/compat/ through ffmpeg and fffmpeg and compares
 python3 scripts/bench.py   # head-to-head benchmark against ffmpeg, writes the table in docs/BENCHMARKS.md
 ```
 
@@ -294,6 +296,17 @@ The test strategy is differential: ffmpeg produces inputs and judges outputs. Ty
 assertions are "every packet has the same timestamps, flags and payload hash as ffprobe
 reports", "ffmpeg decodes our file to bit-identical samples" and "ffmpeg reads our file
 without printing a single warning".
+
+### Command-line compatibility corpus
+
+`tests/compat/corpus*.txt` holds command lines as they are found in the wild (shell recipes, and what
+yt-dlp, pydub, moviepy, imageio, whisper, fluent-ffmpeg and ffmpeg-python run). `scripts/compat.py` runs each
+one with ffmpeg and with fffmpeg (through `ffmpeg` / `ffprobe` shims on `PATH`, so pipelines and scripts run
+unchanged) and compares exit status, the files written (stream layout, packet counts, decoded samples or
+PSNR), and what was printed on stdout / stderr where scripts depend on it. A row fails as (a) fffmpeg fails
+where ffmpeg works, (b) the output differs materially, or (c) the stdout / stderr / exit-status contract
+differs. `tests/compat/known_failures.txt` lists the rows that fail today; `--check` makes the run fail on
+any row that is not in that list.
 
 ## Benchmarks
 
@@ -405,7 +418,48 @@ This list is long on purpose.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
   HEVC and ProRes always use VideoToolbox. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
-* Two-pass rate control (`-pass`), `-copyts`, `-vsync`/`-fps_mode` modes other than the default, `-attach`, `-dump_attachment`.
+* `-attach`, `-dump_attachment`, `-report` / `FFREPORT`, two-pass rate control for encoders other than
+  libx264.
+
+**Known differences from the ffmpeg command line**
+
+Measured by the compatibility corpus (`scripts/compat.py`, see *Testing*). Nothing in this list is silent:
+an option that is accepted without doing what ffmpeg does prints a warning.
+
+* **Accepted with a warning, not implemented**: `-seek_timestamp`, `-display_hflip`, `-display_vflip`,
+  `-isync`, `-muxdelay`, `-muxpreload`, `-copytb`, `-frame_drop_threshold`, `-autoscale`, `-force_fps`,
+  `-copy_unknown`, `-benchmark_all`, `-report`, `-max_error_rate`, `-debug_ts`, `-print_graphs`, `-qphist`,
+  `-dump`, `-hex`, `-recast_media`, `-fix_sub_duration`, `-sdp_file`, `-abort_on`, `-vstats`;
+  `-display_rotation` with an angle that is not a multiple of 90°; `-fflags` values other than `bitexact`,
+  `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
+* **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
+  `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
+  `-find_stream_info`, `-readrate_initial_burst`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
+  `-shortest_buf_duration`, `-reinit_filter`, `-ignore_unknown`, `-stdin`; the bitstream filters ffmpeg
+  inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `null`: the muxers do
+  that work). Any other `-bsf` prints a warning and is not applied.
+* **Options nothing reads**: a codec, format or filter option that no component of the conversion takes is
+  reported ("Option 'x' has not been used for any stream or file … It is ignored.") and the conversion goes
+  on. ffmpeg does the same for options of the wrong kind, but rejects names it does not know at all; here an
+  option ffmpeg knows and FFFmpeg does not implement gets this warning.
+* **Version line**: started under the name `ffmpeg` / `ffprobe` (a symlink or a copy), the first line of
+  `-version` and of the banner is `ffmpeg version 8.1-fffmpeg-<version> …`, because scripts parse it
+  (yt-dlp, fluent-ffmpeg, imageio). Under its own name it says `fffmpeg version <version>`. The library
+  version lines (`libavutil …`) are not printed.
+* **Default encoders**: where ffmpeg picks its native `aac`, macOS builds pick AudioToolbox (`aac_at`); the
+  priming is 2112 samples instead of 1024 and files are a packet longer. `-c:a aac` gives the native
+  encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
+  AC-3, which has no encoder here). FLAC files come out a few percent larger than ffmpeg's.
+* **Missing encoders that scripts ask for by name**: `ffv1`, `alac`, `ac3`, `libvpx` / `libvpx-vp9`,
+  `mpeg4`, `mpeg2video`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
+  encoder (status 8, "Encoder not found").
+* **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
+  is written); ffmpeg fails with "muxer does not support non seekable output".
+* **Log lines**: error messages, exit statuses, the `-progress` block and the final status line follow
+  ffmpeg's wording because scripts match them; pointer values in `[ctx @ 0x…]` are made up, and `-v debug`
+  / `-v trace` print far less than ffmpeg.
+* **Timestamps of seeks**: `-ss` in front of an MPEG-TS or Matroska input with `-c copy` may start on a
+  different keyframe than ffmpeg (ffmpeg seeks those by byte position and decode time).
 
 **Works, with caveats**
 

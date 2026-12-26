@@ -3668,12 +3668,10 @@ fn run_plan(
                     let enc = st.encoder.expect("graph outputs are always encoded");
                     let src = graph_src[graph].map(|(f, s)| &inputs[f].streams[s]);
                     let (mut md, disp) = stream_meta(o, st, src);
-                    if let Some((f, s)) = graph_src[graph] {
-                        if autorotate_filters(&inputs[f], s).is_some() {
-                            // the picture has been turned upright
-                            md.remove("rotate");
-                        }
-                    }
+                    // An encoded stream carries no rotation: either the picture has been turned
+                    // upright, or (`-noautorotate`) ffmpeg 8 encodes it as it is stored and
+                    // leaves the display matrix behind.
+                    md.remove("rotate");
                     let mut options = o.fo.private_options(OUTPUT_KNOWN, Some(st.ident));
                     if st.media == MediaType::Video && options.get("pass").is_some() && options.get("stats").is_none() {
                         // ffmpeg's name for the statistics of a two-pass encode
