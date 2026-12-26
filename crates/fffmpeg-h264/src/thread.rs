@@ -11,7 +11,7 @@
 //! The two fields of a frame are two pictures with a job each, decoding into the same
 //! storage; the second field may predict from the first one like from any other
 //! picture.
-use crate::ctx::{finish_frame_planes, Ctx, PicStart, PICT_FRAME};
+use crate::ctx::{alloc_frame_planes, copy_planes, finish_frame_planes, Ctx, PicStart, PICT_FRAME};
 use crate::dsp::Dsp;
 use crate::pic::{PicBuf, DONE};
 use crate::slice::SliceTask;
@@ -137,9 +137,65 @@ impl Job {
     }
 }
 
+/// The copy of a decoded picture out of its buffer into output planes, made by a
+/// worker shortly before the picture is output (see `H264Decoder::start_copies`).
+pub struct CopyTask {
+    /// The picture and its cropping; released before the task is reported as done.
+    source: Mutex<Option<(Arc<PicBuf>, [usize; 4])>>,
+    planes: Mutex<Option<Vec<Plane>>>,
+    /// Set under the pool lock when the task has ended.
+    done: AtomicBool,
+}
+
+impl CopyTask {
+    pub fn is_done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// The output planes (once); `None` if the copy could not be made.
+    pub fn take_planes(&self) -> Option<Vec<Plane>> {
+        lock(&self.planes).take()
+    }
+}
+
+/// Marks a copy as ended when dropped, whatever happened to it.
+struct FinishCopy<'a> {
+    shared: &'a Shared,
+    task: &'a CopyTask,
+}
+
+impl Drop for FinishCopy<'_> {
+    fn drop(&mut self) {
+        // The decoder thread must see the picture as released when the task is done.
+        *lock(&self.task.source) = None;
+        let mut s = lock(&self.shared.state);
+        self.task.done.store(true, Ordering::Release);
+        s.in_flight -= 1;
+        drop(s);
+        self.shared.done.notify_all();
+    }
+}
+
+fn run_copy(shared: &Shared, task: &CopyTask) {
+    let _fin = FinishCopy { shared, task };
+    let source = lock(&task.source).take();
+    if let Some((buf, crop)) = source {
+        let mut planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
+        copy_planes(&buf, crop, &mut planes, true);
+        *lock(&task.planes) = Some(planes);
+    }
+}
+
+enum Work {
+    Decode(Arc<Job>),
+    Copy(Arc<CopyTask>),
+}
+
 struct PoolState {
     jobs: VecDeque<Arc<Job>>,
-    /// Jobs submitted and not yet done.
+    /// Copies are short and what the output waits for: they go before the jobs.
+    copies: VecDeque<Arc<CopyTask>>,
+    /// Jobs and copies submitted and not yet done.
     in_flight: usize,
     shutdown: bool,
     /// The first error reported by a job since the last query.
@@ -228,7 +284,7 @@ fn decode_picture(ctx: &mut Ctx, shared: &Shared, job: &Job, pic: Option<&PicBuf
     ctx.end_picture();
     if job.want_frame {
         match (pic, planes) {
-            // Copied from the buffer by the decoder thread when the frame is output.
+            // Copied from the buffer when the frame is about to be output.
             (Some(pic), _) => {
                 if job.start.structure != PICT_FRAME {
                     // The other field was started before this one; its job always ends.
@@ -250,17 +306,28 @@ fn decode_picture(ctx: &mut Ctx, shared: &Shared, job: &Job, pic: Option<&PicBuf
 fn worker(shared: Arc<Shared>) {
     let mut ctx = Box::new(Ctx::new(Dsp::scalar()));
     loop {
-        let job = {
+        let work = {
             let mut s = lock(&shared.state);
             loop {
+                if let Some(c) = s.copies.pop_front() {
+                    break Work::Copy(c);
+                }
                 // Queued jobs are run even during shutdown: other jobs may wait for them.
                 if let Some(j) = s.jobs.pop_front() {
-                    break j;
+                    break Work::Decode(j);
                 }
                 if s.shutdown {
                     return;
                 }
                 s = shared.work.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let job = match work {
+            Work::Decode(job) => job,
+            Work::Copy(task) => {
+                // A copy that fails leaves no planes: that picture is lost.
+                let _ = catch_unwind(AssertUnwindSafe(|| run_copy(&shared, &task)));
+                continue;
             }
         };
         let run = catch_unwind(AssertUnwindSafe(|| run_job(&mut ctx, &shared, &job)));
@@ -285,7 +352,13 @@ pub struct Pool {
 impl Pool {
     pub fn new(size: usize) -> Pool {
         let shared = Arc::new(Shared {
-            state: Mutex::new(PoolState { jobs: VecDeque::new(), in_flight: 0, shutdown: false, error: None }),
+            state: Mutex::new(PoolState {
+                jobs: VecDeque::new(),
+                copies: VecDeque::new(),
+                in_flight: 0,
+                shutdown: false,
+                error: None,
+            }),
             work: Condvar::new(),
             done: Condvar::new(),
             abort: AtomicBool::new(false),
@@ -318,6 +391,29 @@ impl Pool {
         s.jobs.push_back(job);
         drop(s);
         self.shared.work.notify_one();
+    }
+
+    /// Have a worker copy the picture in `buf` into output planes. Does not block.
+    pub fn submit_copy(&self, buf: Arc<PicBuf>, crop: [usize; 4]) -> Arc<CopyTask> {
+        let task = Arc::new(CopyTask {
+            source: Mutex::new(Some((buf, crop))),
+            planes: Mutex::new(None),
+            done: AtomicBool::new(false),
+        });
+        let mut s = lock(&self.shared.state);
+        s.in_flight += 1;
+        s.copies.push_back(task.clone());
+        drop(s);
+        self.shared.work.notify_one();
+        task
+    }
+
+    /// Block until `task` has ended.
+    pub fn wait_copy(&self, task: &CopyTask) {
+        let mut s = lock(&self.shared.state);
+        while !task.is_done() {
+            s = self.shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
     }
 
     /// Block until `job` has ended.

@@ -6,7 +6,7 @@ use crate::dsp::Dsp;
 use crate::pic::{PicBuf, Picture, DONE, REF_LONG, REF_NONE, REF_SHORT};
 use crate::ps::{parse_pps, parse_sps, Pps, Sps};
 use crate::slice::{parse_slice_header, SliceHeader, SliceTask};
-use crate::thread::{Job, Pool};
+use crate::thread::{CopyTask, Job, Pool};
 use fffmpeg_core::h26x::is_mp4_extradata;
 use fffmpeg_core::{
     CodecParameters, ColorInfo, ColorMatrix, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat,
@@ -23,6 +23,9 @@ const MAX_PICTURES: usize = 40;
 /// Frame threading: finished pictures allowed to queue up behind an unfinished one,
 /// beyond one per thread, before new packets wait.
 const QUEUE_SLACK: usize = 2;
+/// Frame threading: this many pictures at the front of the output queue are copied out
+/// of their picture buffers ahead of their turn.
+const COPY_AHEAD: usize = 2;
 /// Picture buffers that were idle for this many pictures in a row are released.
 const TRIM_WINDOW: usize = 16;
 /// Upper bound for the number of decoding threads.
@@ -117,7 +120,8 @@ enum Output {
     /// The picture is decoded by a job. A picture without a buffer is decoded into its
     /// planes; one with a buffer is copied from it (with this cropping) only when it
     /// is its turn, so that pictures waiting in the queue have no second copy.
-    Pending(Arc<Job>, VideoFrame, Option<(Arc<PicBuf>, [usize; 4])>),
+    /// A worker makes the copy (the last field) once the picture is near the front.
+    Pending(Arc<Job>, VideoFrame, Option<(Arc<PicBuf>, [usize; 4])>, Option<Arc<CopyTask>>),
 }
 
 /// Native H.264 decoder.
@@ -1489,7 +1493,7 @@ impl H264Decoder {
     fn copy_queued_outputs(&mut self) -> bool {
         let mut any = false;
         for o in &mut self.out {
-            let Output::Pending(job, frame, source) = o else { continue };
+            let Output::Pending(job, frame, source, _) = o else { continue };
             if !job.is_done() {
                 continue;
             }
@@ -1531,7 +1535,7 @@ impl H264Decoder {
             Some(job) => {
                 // Holding the buffer keeps the slot from being used for another picture.
                 let source = p.buf.as_ref().map(|b| (b.clone(), p.crop));
-                self.out.push_back(Output::Pending(job, frame, source))
+                self.out.push_back(Output::Pending(job, frame, source, None))
             }
             None => {
                 frame.planes = match (planes, &p.buf) {
@@ -1576,9 +1580,26 @@ impl H264Decoder {
         }
     }
 
+    /// Frame threading: have workers copy the decoded pictures that are output next out
+    /// of their buffers. The pictures further back in the queue wait without a copy.
+    fn start_copies(&mut self) {
+        let Some(pool) = &self.pool else { return };
+        for o in self.out.iter_mut().take(COPY_AHEAD) {
+            let Output::Pending(job, frame, source, copy) = o else { continue };
+            if !job.is_done() || source.is_none() {
+                continue;
+            }
+            let Some((buf, crop)) = source.take() else { continue };
+            if job.frame_ready() && frame.planes.is_empty() {
+                *copy = Some(pool.submit_copy(buf, crop));
+            }
+        }
+    }
+
     /// Frame threading: wait when decoded pictures pile up behind a slow one, so that
     /// the queue stays bounded.
     fn throttle(&mut self) {
+        self.start_copies();
         let Some(pool) = &self.pool else { return };
         if self.out.len() >= self.threads + QUEUE_SLACK {
             if let Some(Output::Pending(job, ..)) = self.out.front() {
@@ -1629,11 +1650,12 @@ impl Decoder for H264Decoder {
 
     fn receive_frame(&mut self) -> Result<Frame> {
         loop {
+            self.start_copies();
             match self.out.front() {
                 None if self.eof => return Err(Error::Eof),
                 None => return Err(Error::Again),
                 Some(Output::Ready(_)) => {}
-                Some(Output::Pending(job, ..)) => {
+                Some(Output::Pending(job, _, _, copy)) => {
                     if !job.is_done() {
                         if !self.eof {
                             return Err(Error::Again);
@@ -1641,15 +1663,27 @@ impl Decoder for H264Decoder {
                         if let Some(pool) = &self.pool {
                             pool.wait_job(job);
                         }
+                        // Its copy may have to be started.
+                        continue;
+                    }
+                    if let Some(copy) = copy.as_ref().filter(|c| !c.is_done()) {
+                        if !self.eof {
+                            return Err(Error::Again);
+                        }
+                        if let Some(pool) = &self.pool {
+                            pool.wait_copy(copy);
+                        }
                     }
                 }
             }
             match self.out.pop_front() {
                 Some(Output::Ready(f)) => return Ok(Frame::Video(f)),
-                Some(Output::Pending(job, mut f, source)) => {
+                Some(Output::Pending(job, mut f, source, copy)) => {
                     // The picture of a job that was cut short is lost.
                     if job.frame_ready() {
                         if let Some(planes) = job.take_planes() {
+                            f.planes = planes;
+                        } else if let Some(planes) = copy.and_then(|c| c.take_planes()) {
                             f.planes = planes;
                         } else if let Some((buf, crop)) = source {
                             f.planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
