@@ -383,7 +383,8 @@ impl Scale {
                     sh,
                     dw,
                     dh,
-                    d.components as usize,
+                    // samples per pixel, with the unused one of bgr0
+                    d.bpp as usize / 8 / fmt.bytes_per_sample(),
                     self.kernel.into(),
                     crate::resample::CENTERED,
                 ));

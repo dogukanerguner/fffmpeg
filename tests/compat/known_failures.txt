@@ -1,7 +1,5 @@
 # Corpus cases that are known to differ from ffmpeg, and why (scripts/compat.py --check ignores them).
 # `python3 scripts/compat.py --write-known` rewrites the list and keeps the reasons.
-audio-ac3  # no AC-3 encoder
-audio-alac  # no ALAC encoder
 audio-ogg-default  # default audio of Ogg: Vorbis here, FLAC in an ffmpeg without libvorbis
 audio-vorbis-q  # this ffmpeg has no libvorbis
 concat-demuxer-stdin-list  # ffmpeg 8 needs `fd` in the protocol whitelist
@@ -36,5 +34,4 @@ tools-pydub-export-ogg  # this ffmpeg has no libvorbis
 tools-recipe-start-at-zero  # with -copyts -start_at_zero ffmpeg's first video time is 0.094 s earlier
 tools-recipe-webm-two-pass  # no VP9 encoder
 tools-ytdlp-split-chapter  # length of the chapter text track after a cut
-web-ffv1  # no FFV1 encoder
 web-webm-vp9  # no VP9 encoder

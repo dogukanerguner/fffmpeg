@@ -1219,7 +1219,13 @@ fn known_progressive(par: &fffmpeg_core::CodecParameters, encoder: Option<&str>)
         }
         // encoded, not copied out of a container that says nothing
         CodecId::Mjpeg => encoder.is_some(),
-        CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1 | CodecId::Hevc | CodecId::RawVideo | CodecId::Theora => true,
+        CodecId::Vp8
+        | CodecId::Vp9
+        | CodecId::Av1
+        | CodecId::Hevc
+        | CodecId::RawVideo
+        | CodecId::Theora
+        | CodecId::Ffv1 => true,
         _ => false,
     }
 }

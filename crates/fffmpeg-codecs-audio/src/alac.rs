@@ -58,13 +58,36 @@ impl Stage for AlacStage {
         for (audio, rate) in blocks {
             self.out.push(audio, rate, None);
         }
-        while let Ok(f) = self.out.pop() {
+        while let Ok(mut f) = self.out.pop() {
+            if let Frame::Audio(a) = &mut f {
+                ffmpeg_order(&mut a.data);
+                a.channel_mask = fffmpeg_core::sample::alac_channel_mask(a.channels() as u16);
+            }
             out.push_back(f);
         }
     }
 
     fn reset(&mut self) {
         self.out.reset();
+    }
+}
+
+/// Symphonia puts the channels of ALAC's 6.1 and 7.1 layouts in another order than
+/// ffmpeg's `6.1(back)` (BL BR BC last) and `7.1(wide)` (FLC FRC last).
+fn ffmpeg_order(data: &mut AudioData) {
+    fn turn<T>(planes: &mut [Vec<T>]) {
+        match planes.len() {
+            7 => planes[4..].rotate_left(1),
+            8 => planes[4..].rotate_left(2),
+            _ => {}
+        }
+    }
+    match data {
+        AudioData::U8(p) => turn(p),
+        AudioData::S16(p) => turn(p),
+        AudioData::S32(p) => turn(p),
+        AudioData::F32(p) => turn(p),
+        AudioData::F64(p) => turn(p),
     }
 }
 

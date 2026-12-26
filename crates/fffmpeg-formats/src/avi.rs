@@ -632,6 +632,9 @@ fn parse_strl(list: &[u8], index: usize, main: &MainHeader) -> Option<(Track, St
                     codec = video_codec(handler);
                 }
                 params.codec_id = codec;
+                // Codec data may count as part of the header (ffmpeg's way).
+                let extra =
+                    if extra.len() <= 1 && header_len > 40 { strf.get(40..header_len).unwrap_or(extra) } else { extra };
                 params.extradata =
                     if extra.is_empty() && strd.len() <= 1 << 20 { strd.to_vec() } else { extra.to_vec() };
                 // A lone padding byte is not codec configuration.
@@ -1925,7 +1928,7 @@ impl Muxer for AviMuxer {
                         }
                     }
                     handler = tag;
-                    put32(&mut strf, 40);
+                    put32(&mut strf, 40 + extra.len() as u32);
                     put32(&mut strf, w as u32);
                     put32(&mut strf, h as u32);
                     put16(&mut strf, 1);
@@ -1944,6 +1947,9 @@ impl Muxer for AviMuxer {
                         }
                     }
                     strf.extend_from_slice(extra);
+                    if extra.len() % 2 != 0 {
+                        strf.push(0);
+                    }
                 }
                 MediaType::Audio => {
                     fcc_type = *b"auds";
@@ -1988,7 +1994,12 @@ impl Muxer for AviMuxer {
                                 extra = Cow::Owned(e);
                             }
                             CodecId::Mp2 => {
-                                block_align = frame;
+                                // the bytes of a frame; a smaller number would make readers
+                                // count more than one
+                                block_align = match p.bit_rate {
+                                    0 => frame,
+                                    b => (144 * b).div_ceil(p.sample_rate.max(1) as u64) as u32,
+                                };
                                 bits = 0;
                                 // MPEG1WAVEFORMAT
                                 let mut e = Vec::new();

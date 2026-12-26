@@ -163,7 +163,8 @@ pub fn plane_infos(fmt: PixelFormat) -> Vec<PlaneInfo> {
             .collect(),
         PixelKind::SemiPlanarYuv => vec![full, PlaneInfo { hs: 1, vs: 1, px: 2 * bps }],
         PixelKind::PackedYuv => vec![PlaneInfo { hs: 1, vs: 0, px: 4 }],
-        PixelKind::Gray | PixelKind::PackedRgb => vec![PlaneInfo { hs: 0, vs: 0, px: d.components as usize * bps }],
+        // (from the bits per pixel, which count the unused byte of bgr0)
+        PixelKind::Gray | PixelKind::PackedRgb => vec![PlaneInfo { hs: 0, vs: 0, px: d.bpp as usize / 8 }],
         PixelKind::PlanarRgb => vec![full; d.planes as usize],
         PixelKind::Palette => vec![PlaneInfo { hs: 0, vs: 0, px: 1 }],
         PixelKind::Mono => vec![PlaneInfo { hs: 0, vs: 0, px: 1 }],
@@ -266,6 +267,7 @@ pub fn fill_color(fmt: PixelFormat, color: &ColorInfo, rgba: [u8; 4]) -> Fill {
                 PixelFormat::Bgr24 => vec![b, g, r],
                 PixelFormat::Rgba | PixelFormat::Rgba64le => vec![r, g, b, a],
                 PixelFormat::Bgra => vec![b, g, r, a],
+                PixelFormat::Bgr0 => vec![b, g, r, 255],
                 PixelFormat::Argb => vec![a, r, g, b],
                 _ => vec![a, b, g, r],
             };
