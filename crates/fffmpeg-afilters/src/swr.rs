@@ -1462,6 +1462,8 @@ impl FastRun for f64 {
             match (k.0.order, blend) {
                 (SumOrder::Neon, false) => neon::run_f64::<true>(k.0, src, out, pos),
                 (SumOrder::NeonUnfused, false) => neon::run_f64::<false>(k.0, src, out, pos),
+                (SumOrder::Neon, true) => neon::blend_f64::<true>(k.0, src, out, pos),
+                (SumOrder::NeonUnfused, true) => neon::blend_f64::<false>(k.0, src, out, pos),
                 _ => run_portable(k, src, out, pos, blend),
             }
         }
@@ -1481,6 +1483,21 @@ impl FastRun for f64 {
     ) -> Option<Pos> {
         run_many_x86!(k, src, out, count, pos, f64_sse_all, f64_avx_all, f64_fma_all)
     }
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn fast_many(
+        k: &KernelRef<'_, f64>,
+        src: &[Vec<f64>],
+        out: &mut [Vec<f64>],
+        count: usize,
+        pos: Pos,
+    ) -> Option<Pos> {
+        match k.0.order {
+            SumOrder::Neon => Some(neon::all_f64::<true>(k.0, src, out, count, pos)),
+            SumOrder::NeonUnfused => Some(neon::all_f64::<false>(k.0, src, out, count, pos)),
+            _ => None,
+        }
+    }
 }
 
 impl FastRun for f32 {
@@ -1495,6 +1512,8 @@ impl FastRun for f32 {
             match (k.0.order, blend) {
                 (SumOrder::Neon, false) => neon::run_f32::<true>(k.0, src, out, pos),
                 (SumOrder::NeonUnfused, false) => neon::run_f32::<false>(k.0, src, out, pos),
+                (SumOrder::Neon, true) => neon::blend_f32::<true>(k.0, src, out, pos),
+                (SumOrder::NeonUnfused, true) => neon::blend_f32::<false>(k.0, src, out, pos),
                 _ => run_portable(k, src, out, pos, blend),
             }
         }
@@ -1513,6 +1532,21 @@ impl FastRun for f32 {
         pos: Pos,
     ) -> Option<Pos> {
         run_many_x86!(k, src, out, count, pos, f32_sse_all, f32_avx_all, f32_fma_all)
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn fast_many(
+        k: &KernelRef<'_, f32>,
+        src: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+        count: usize,
+        pos: Pos,
+    ) -> Option<Pos> {
+        match k.0.order {
+            SumOrder::Neon => Some(neon::all_f32::<true>(k.0, src, out, count, pos)),
+            SumOrder::NeonUnfused => Some(neon::all_f32::<false>(k.0, src, out, count, pos)),
+            _ => None,
+        }
     }
 }
 
@@ -1620,6 +1654,246 @@ mod neon {
         }
         super::run_portable(&super::KernelRef::<f64>(k), src, quads.into_remainder(), pos, false)
     }
+
+    /// The NEON orders with two filters blended (what [`SwrSample::dot2`](super::SwrSample)
+    /// defines for them): both sums are chains of one addition per tap, so four
+    /// outputs are computed side by side, each with its own two chains.
+    macro_rules! blend {
+        ($name:ident, $t:ty) => {
+            pub(super) fn $name<const FUSED: bool>(k: &Kernel<$t>, src: &[$t], out: &mut [$t], mut pos: Pos) -> Pos {
+                let (taps, alloc) = (k.taps, k.alloc);
+                let inv = 1.0 / k.src_incr as f64;
+                let mut quads = out.chunks_exact_mut(4);
+                for q in &mut quads {
+                    let mut x: [&[$t]; 4] = [&[]; 4];
+                    let mut c: [&[$t]; 4] = [&[]; 4];
+                    let mut d: [&[$t]; 4] = [&[]; 4];
+                    let mut frac = [0i64; 4];
+                    for j in 0..4 {
+                        let p = if j == 0 { pos } else { k.ahead(pos, j) };
+                        let row = p.index as usize * alloc;
+                        x[j] = &src[p.sample..p.sample + taps];
+                        c[j] = &k.bank[row..row + taps];
+                        d[j] = &k.bank[row + alloc..row + alloc + taps];
+                        frac[j] = p.frac;
+                    }
+                    pos = k.ahead(pos, 4);
+                    let (mut v, mut v2) = ([0.0 as $t; 4], [0.0 as $t; 4]);
+                    for i in 0..taps {
+                        for j in 0..4 {
+                            // SAFETY: every slice holds `taps` values.
+                            let (s, a, b) =
+                                unsafe { (*x[j].get_unchecked(i), *c[j].get_unchecked(i), *d[j].get_unchecked(i)) };
+                            if FUSED {
+                                v[j] = s.mul_add(a, v[j]);
+                                v2[j] = s.mul_add(b, v2[j]);
+                            } else {
+                                v[j] += s * a;
+                                v2[j] += s * b;
+                            }
+                        }
+                    }
+                    for j in 0..4 {
+                        let (lo, step) = (v[j] as f64, ((v2[j] - v[j]) as f64) * inv);
+                        q[j] = if FUSED {
+                            step.mul_add(frac[j] as f64, lo) as $t
+                        } else {
+                            (lo + step * frac[j] as f64) as $t
+                        };
+                    }
+                }
+                super::run_portable(&super::KernelRef::<$t>(k), src, quads.into_remainder(), pos, true)
+            }
+        };
+    }
+    blend!(blend_f32, f32);
+    blend!(blend_f64, f64);
+
+    /// The taps [`run_f32`] sums in vectors.
+    #[inline(always)]
+    fn vec_f32(taps: usize) -> usize {
+        if taps >= 8 {
+            taps & !7
+        } else {
+            taps & !3
+        }
+    }
+    #[inline(always)]
+    unsafe fn step_f32<const FUSED: bool>(a: float32x4_t, s: float32x4_t, f: float32x4_t) -> float32x4_t {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { vfmaq_f32(a, s, f) }
+    }
+    /// # Safety
+    /// `taps` values at `x` and at `f`.
+    #[inline(always)]
+    unsafe fn end_f32<const FUSED: bool>(a: float32x4_t, x: *const f32, f: *const f32, vec: usize, taps: usize) -> f32 {
+        let mut v = reduce(a);
+        for i in vec..taps {
+            // SAFETY: the caller's.
+            let (s, c) = unsafe { (*x.add(i), *f.add(i)) };
+            v = if FUSED { s.mul_add(c, v) } else { v + s * c };
+        }
+        v
+    }
+
+    /// The taps [`run_f64`] sums in vectors.
+    #[inline(always)]
+    fn vec_f64(taps: usize) -> usize {
+        taps & !1
+    }
+    #[inline(always)]
+    unsafe fn step_f64<const FUSED: bool>(a: float64x2_t, s: float64x2_t, f: float64x2_t) -> float64x2_t {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe {
+            if FUSED {
+                vfmaq_f64(a, s, f)
+            } else {
+                vaddq_f64(a, vmulq_f64(s, f))
+            }
+        }
+    }
+    /// # Safety
+    /// `taps` values at `x` and at `f`.
+    #[inline(always)]
+    unsafe fn end_f64<const FUSED: bool>(a: float64x2_t, x: *const f64, f: *const f64, vec: usize, taps: usize) -> f64 {
+        // SAFETY: NEON is part of the AArch64 baseline; the caller's for the pointers.
+        unsafe {
+            let (mut v, v2) = (vgetq_lane_f64::<0>(a), vgetq_lane_f64::<1>(a));
+            if vec < taps {
+                let (s, c) = (*x.add(vec), *f.add(vec));
+                v = if FUSED { s.mul_add(c, v) } else { v + s * c };
+            }
+            v + v2
+        }
+    }
+
+    /// Channels together: they share the positions and the rows of coefficients, so a
+    /// row is loaded once for all of them, and the bank is walked once and not once per
+    /// channel. Each output of each channel is the sum [`run_f32`] / [`run_f64`] forms.
+    macro_rules! many {
+        ($many:ident, $all:ident, $t:ty, $w:literal, $vec:ident, $zero:ident, $load:ident, $step:ident, $end:ident) => {
+            /// `count` outputs of `C` channels, `P` outputs at a time.
+            ///
+            /// # Safety
+            /// Every pointer of `y` must be valid for writing `count` values (which
+            /// need not be initialised: all of them are written). `count >= P`.
+            unsafe fn $many<const FUSED: bool, const C: usize, const P: usize>(
+                k: &Kernel<$t>,
+                src: [&[$t]; C],
+                y: [*mut $t; C],
+                count: usize,
+                pos: Pos,
+            ) -> Pos {
+                let (taps, alloc) = (k.taps, k.alloc);
+                let vec = $vec(taps);
+                assert!(C >= 1 && (1..=4).contains(&P) && count >= P);
+                assert!(taps <= alloc && pos.index >= 0 && pos.index < k.phases);
+                assert!(k.bank.len() >= k.phases as usize * alloc);
+                assert!(src.iter().all(|s| s.len() >= taps));
+                let last = src.iter().map(|s| s.len()).min().unwrap_or(0) - taps;
+                let groups = count / P;
+                let left = count - groups * P;
+                let bank = k.bank.as_ptr();
+                let x: [*const $t; C] = core::array::from_fn(|c| src[c].as_ptr());
+                // The outputs left after the last whole group are computed as the end
+                // of one more group, which begins `left` outputs after the last one
+                // and so repeats some of its outputs.
+                let (mut p, mut start) = (pos, pos);
+                for g in 0..groups + (left != 0) as usize {
+                    let (p0, o) = if g < groups { (p, g * P) } else { (k.ahead(start, left), count - P) };
+                    let (mut at, mut f) = ([0usize; P], [bank; P]);
+                    for j in 0..P {
+                        let pj = if j == 0 { p0 } else { k.ahead(p0, j) };
+                        // SAFETY: a phase below `phases` has its row inside the bank.
+                        (at[j], f[j]) = (pj.sample, unsafe { bank.add(pj.index as usize * alloc) });
+                    }
+                    if g < groups {
+                        start = p;
+                        p = k.ahead(p, P);
+                    }
+                    // the windows start in order: the last one bounds them all
+                    assert!(at[P - 1] <= last);
+                    // SAFETY: NEON is part of the AArch64 baseline. By the assertions
+                    // every window has `taps` samples at `x[c] + at[j]` and every row
+                    // `taps` coefficients at `f[j]`; `i + $w <= vec <= taps`. The
+                    // stores go to `o + j < count`.
+                    unsafe {
+                        let mut a = [[$zero(0.0); P]; C];
+                        let mut i = 0;
+                        while i < vec {
+                            for j in 0..P {
+                                let cf = $load(f[j].add(i));
+                                for c in 0..C {
+                                    a[c][j] = $step::<FUSED>(a[c][j], $load(x[c].add(at[j] + i)), cf);
+                                }
+                            }
+                            i += $w;
+                        }
+                        for c in 0..C {
+                            for j in 0..P {
+                                *y[c].add(o + j) = $end::<FUSED>(a[c][j], x[c].add(at[j]), f[j], vec, taps);
+                            }
+                        }
+                    }
+                }
+                if left != 0 {
+                    p = k.ahead(p, left);
+                }
+                p
+            }
+
+            /// All channels of a stream without blending, `count >= 4` outputs
+            /// appended to each: four channels at a time, then two, then one.
+            pub(super) fn $all<const FUSED: bool>(
+                k: &Kernel<$t>,
+                src: &[Vec<$t>],
+                out: &mut [Vec<$t>],
+                count: usize,
+                pos: Pos,
+            ) -> Pos {
+                assert!(src.len() == out.len() && count >= 4);
+                // the kernels write every one of the `count` values they append
+                out.iter_mut().for_each(|o| o.reserve(count));
+                let (mut at, mut end) = (0, pos);
+                while at < out.len() {
+                    let n = match out.len() - at {
+                        1 => 1,
+                        2 | 3 => 2,
+                        _ => 4,
+                    };
+                    let s = &src[at..at + n];
+                    // SAFETY: the end of the vector is inside its allocation.
+                    let mut y = |c: usize| unsafe {
+                        let o = &mut out[at + c];
+                        o.as_mut_ptr().add(o.len())
+                    };
+                    // SAFETY: each pointer has room for `count >= 4` values, reserved
+                    // above.
+                    end = unsafe {
+                        match n {
+                            1 => $many::<FUSED, 1, 4>(k, [&s[0]], [y(0)], count, pos),
+                            2 => $many::<FUSED, 2, 4>(k, [&s[0], &s[1]], [y(0), y(1)], count, pos),
+                            _ => $many::<FUSED, 4, 4>(
+                                k,
+                                [&s[0], &s[1], &s[2], &s[3]],
+                                [y(0), y(1), y(2), y(3)],
+                                count,
+                                pos,
+                            ),
+                        }
+                    };
+                    at += n;
+                }
+                for o in out.iter_mut() {
+                    // SAFETY: written in full by the kernel of its bundle.
+                    unsafe { o.set_len(o.len() + count) };
+                }
+                end
+            }
+        };
+    }
+    many!(many_f32, all_f32, f32, 4, vec_f32, vdupq_n_f32, vld1q_f32, step_f32, end_f32);
+    many!(many_f64, all_f64, f64, 2, vec_f64, vdupq_n_f64, vld1q_f64, step_f64, end_f64);
 }
 
 // ---------------------------------------------------------------------------------------

@@ -900,7 +900,25 @@ fn f32_to_i16(s: f32) -> i16 {
 }
 
 /// `n` samples of `data` from `at` in the working format, with the arithmetic of
-/// swresample's input stage.
+/// swresample's input stage; `data` itself when that is all of it as it is.
+pub(crate) fn in_internal(
+    data: &AudioData,
+    at: usize,
+    n: usize,
+    internal: Internal,
+) -> std::borrow::Cow<'_, AudioData> {
+    let there = matches!(
+        (data, internal),
+        (AudioData::S16(_), Internal::S16) | (AudioData::F32(_), Internal::F32) | (AudioData::F64(_), Internal::F64)
+    );
+    if there && at == 0 && n == data.samples() {
+        std::borrow::Cow::Borrowed(data)
+    } else {
+        std::borrow::Cow::Owned(to_internal(data, at, n, internal))
+    }
+}
+
+/// [`in_internal`] as a copy.
 pub(crate) fn to_internal(data: &AudioData, at: usize, n: usize, internal: Internal) -> AudioData {
     let end = at + n;
     match internal {
@@ -1150,10 +1168,10 @@ impl AResample {
             (Some(rs), None) => Self::resample(rs, data, at, n),
             (Some(rs), Some(m)) if resample_first => m.mix(&Self::resample(rs, data, at, n)),
             (Some(rs), Some(m)) => {
-                let mixed = m.mix(&to_internal(data, at, n, st.internal));
+                let mixed = m.mix(&in_internal(data, at, n, st.internal));
                 Self::resample(rs, &mixed, 0, n)
             }
-            (None, Some(m)) => m.mix(&to_internal(data, at, n, st.internal)),
+            (None, Some(m)) => m.mix(&in_internal(data, at, n, st.internal)),
             (None, None) => data.slice(at, n),
         }
     }
@@ -1296,9 +1314,25 @@ impl Filter for AResample {
             return Ok(());
         }
         // Several frames in one: each is one call for ffmpeg, with its own output block.
-        if let (Some(rs), None) = (&mut st.rs, &st.mixer) {
-            // nothing but the resampler: all blocks in one go
-            let (data, lens) = Self::resample_blocks(rs, &a.data, 0, n, Some(&a.blocks));
+        // The resampler takes all of them in one go, and so does a mixer whose result
+        // for a sample does not depend on where its block ends.
+        if !st.mixer.as_ref().is_some_and(|m| !m.blocks_do_not_matter()) {
+            let (data, lens) = match (&mut st.rs, &st.mixer) {
+                (Some(rs), None) => Self::resample_blocks(rs, &a.data, 0, n, Some(&a.blocks)),
+                (Some(rs), Some(m)) if first => {
+                    let (data, lens) = Self::resample_blocks(rs, &a.data, 0, n, Some(&a.blocks));
+                    (m.mix(&data), lens)
+                }
+                (Some(rs), Some(m)) => {
+                    let mixed = m.mix(&in_internal(&a.data, 0, n, st.internal));
+                    Self::resample_blocks(rs, &mixed, 0, n, Some(&a.blocks))
+                }
+                (None, Some(m)) => {
+                    let lens = a.blocks.iter().copied().filter(|b| *b != 0).collect();
+                    (m.mix(&in_internal(&a.data, 0, n, st.internal)), lens)
+                }
+                (None, None) => (a.data, a.blocks.iter().copied().filter(|b| *b != 0).collect()),
+            };
             self.emit(data, lens, pts, tb, out);
             return Ok(());
         }
