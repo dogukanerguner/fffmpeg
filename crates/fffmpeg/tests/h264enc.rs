@@ -114,6 +114,9 @@ fn decode_both(d: &Dir, file: &str) -> Vec<u8> {
             "-y",
             "-i",
             file,
+            // As stored: no pictures repeated to fill a guessed frame rate.
+            "-fps_mode",
+            "passthrough",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -123,7 +126,7 @@ fn decode_both(d: &Dir, file: &str) -> Vec<u8> {
     );
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success() && err.trim().is_empty(), "ffmpeg complained about {file}:\n{err}");
-    fff(&["-i", file, "-f", "rawvideo", "-pix_fmt", "yuv420p", &d.path("own.yuv")]);
+    fff(&["-i", file, "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "yuv420p", &d.path("own.yuv")]);
     let a = std::fs::read(d.path("ref.yuv")).unwrap();
     let b = std::fs::read(d.path("own.yuv")).unwrap();
     assert!(a == b, "{file}: ffmpeg and the native decoder disagree on the decoded pictures");
@@ -357,4 +360,147 @@ fn natural_like_content_keeps_its_quality() {
     let (size_slow, db_slow) = encode(&d, &y4m, &src, "o.mp4", &["-preset", "slow", "-crf", "23"]);
     eprintln!("mandelbrot crf 23 slow: {size_slow} bytes, {db_slow:.2} dB");
     assert!(db_slow > 34.0);
+}
+
+/// Every container the encoder is likely to go to: size, sample aspect ratio, colour
+/// description, frame rate, number of pictures and timestamps as ffprobe sees them,
+/// with and without B pictures, for very short and longer sequences.
+#[test]
+fn containers_carry_timing_and_signalling() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("containers");
+    let y4m = d.path("src.y4m");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=322x242:r=30000/1001", "-frames:v", "31", "-pix_fmt", "yuv420p", &y4m]);
+    for ext in ["mp4", "mov", "mkv", "ts", "h264"] {
+        for bf in ["0", "3"] {
+            for frames in ["1", "2", "31"] {
+                let what = format!("{ext}, {frames} pictures, -bf {bf}");
+                let out = d.path(&format!("o.{ext}"));
+                #[rustfmt::skip]
+                fff(&[
+                    "-i", &y4m, "-frames:v", frames, "-c:v", "libfffh264", "-bf", bf, "-crf", "30", "-vf", "setsar=4/3",
+                    "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", &out,
+                ]);
+                let n: usize = frames.parse().unwrap();
+                assert_eq!(decode_both(&d, &out).len(), 322 * 242 * 3 / 2 * n, "{what}");
+                let sig =
+                    "stream=width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries";
+                // (MPEG-TS lists the stream a second time under its program.)
+                let sig = probe(&out, sig);
+                assert_eq!(sig.lines().next(), Some("322,242,4:3,tv,bt709,bt709,bt709"), "{what}");
+                if ext == "h264" {
+                    continue; // no timestamps
+                }
+                if n > 2 {
+                    let rate = probe(&out, "stream=avg_frame_rate");
+                    let (a, b) = rate.lines().next().unwrap().split_once('/').unwrap();
+                    let fps = a.parse::<f64>().unwrap() / b.parse::<f64>().unwrap();
+                    assert!((fps - 30000.0 / 1001.0).abs() < 0.05, "{what}: {rate}");
+                }
+                // Decode order: dts increases, never behind pts.
+                let times = |entries: &str| -> Vec<Vec<f64>> {
+                    let t = probe(&out, entries);
+                    let row = |l: &str| l.split(',').filter_map(|v| v.trim().parse().ok()).collect::<Vec<f64>>();
+                    t.lines().map(row).filter(|r| !r.is_empty()).collect()
+                };
+                let packets = times("packet=pts_time,dts_time");
+                assert_eq!(packets.len(), n, "{what}");
+                if ext != "mkv" {
+                    assert!(packets.iter().all(|p| p[1] <= p[0] + 1e-6), "{what}: dts > pts: {packets:?}");
+                    assert!(packets.windows(2).all(|w| w[1][1] > w[0][1]), "{what}: dts: {packets:?}");
+                }
+                // Presentation order: evenly spaced, starting at zero except in MPEG-TS.
+                let mut pts: Vec<f64> = packets.iter().map(|p| p[0]).collect();
+                pts.sort_by(f64::total_cmp);
+                assert!(ext == "ts" || pts[0].abs() < 1e-6, "{what}: starts at {}", pts[0]);
+                for (i, t) in pts.iter().enumerate() {
+                    assert!((t - pts[0] - i as f64 * 1001.0 / 30000.0).abs() < 0.0021, "{what}: picture {i} at {t}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn picture_sizes() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("sizes");
+    for (w, h) in [(2, 2), (2, 34), (16, 16), (66, 50), (854, 480), (1920, 1080), (1920, 1088)] {
+        let y4m = d.path("src.y4m");
+        // The source filter wants a minimum size: crop it.
+        let src = format!("testsrc2=s={}x{}:r=25,crop={w}:{h}", w.max(64), h.max(64));
+        ffmpeg(&["-f", "lavfi", "-i", &src, "-frames:v", "4", "-pix_fmt", "yuv420p", &y4m]);
+        for preset in ["ultrafast", "medium"] {
+            let out = d.path("o.mp4");
+            fff(&["-i", &y4m, "-c:v", "libfffh264", "-preset", preset, &out]);
+            assert_eq!(probe(&out, "stream=width,height"), format!("{w},{h}"));
+            assert_eq!(decode_both(&d, &out).len(), w * h * 3 / 2 * 4, "{w}x{h} {preset}");
+        }
+    }
+}
+
+/// Options libx264 users know: they work, or they say why not.
+#[test]
+fn option_errors_and_forced_key_pictures() {
+    if !ready() {
+        return;
+    }
+    let d = Dir::new("options");
+    let (y4m, _) = source(&d, "testsrc2");
+    let out = d.path("o.mp4");
+    let fails = |opts: &[&str], says: &str| {
+        let mut a = vec!["-hide_banner", "-y", "-i", &y4m, "-c:v", "libfffh264"];
+        a.extend_from_slice(opts);
+        a.push(&out);
+        let o = run(FFFMPEG, &a);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{opts:?} must fail");
+        assert!(err.contains(says), "{opts:?} should mention '{says}':\n{err}");
+    };
+    fails(&["-preset", "warp"], "ultrafast");
+    fails(&["-tune", "speed"], "zerolatency");
+    fails(&["-profile:v", "high10"], "baseline");
+    fails(&["-level", "9.9"], "level");
+    fails(&["-crf", "abc"], "crf");
+    fails(&["-x264-params", "nonsense=1"], "nonsense");
+    fails(&["-no_such_option", "1"], "no_such_option");
+    fff(&["-i", &y4m, "-c:v", "libfffh264", "-force_key_frames", "0.5,1.25", "-x264-params", "keyint=100", &out]);
+    let keys = probe(&out, "frame=key_frame");
+    let keys: Vec<usize> = keys.lines().enumerate().filter(|(_, l)| l.starts_with('1')).map(|(i, _)| i).collect();
+    assert_eq!(keys, [0, 12, 30]);
+}
+
+/// Without libx264 and a hardware encoder the native encoder is what `-c:v h264`,
+/// `-c:v libx264` and an MP4 output without `-c:v` mean.
+#[test]
+fn default_software_encoder() {
+    if !ready() {
+        return;
+    }
+    let list = stdout_of(FFFMPEG, &["-hide_banner", "-encoders"]).unwrap();
+    let real = |name: &str| {
+        list.lines().any(|l| l.split_whitespace().nth(1) == Some(name) && !l.contains("accepted name, served by"))
+    };
+    if real("libx264") || real("h264_videotoolbox") {
+        eprintln!("libx264 or VideoToolbox comes first in this build: skipping");
+        return;
+    }
+    let d = Dir::new("default");
+    let (y4m, _) = source(&d, "testsrc2");
+    let encode = |name: &str, opts: &[&str]| {
+        let out = d.path(name);
+        let mut a = vec!["-i", &y4m];
+        a.extend_from_slice(opts);
+        a.push(&out);
+        fff(&a);
+        std::fs::read(out).unwrap()
+    };
+    let want = encode("a.h264", &["-c:v", "libfffh264"]);
+    assert!(want == encode("b.h264", &["-c:v", "h264"]), "-c:v h264");
+    assert!(want == encode("c.h264", &["-c:v", "libx264"]), "-c:v libx264");
+    assert!(want == encode("d.h264", &[]), "no -c:v");
 }

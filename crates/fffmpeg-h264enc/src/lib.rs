@@ -19,10 +19,12 @@
 //!   variance adaptive quantisation; a half-resolution look-ahead with scene-cut
 //!   detection, adaptive B picture placement and macroblock-tree quantiser
 //!   propagation; `g`, `keyint_min`, `sc_threshold`.
-//! * Presets `ultrafast` … `veryslow`, `profile`, `level`, `tune=zerolatency`.
+//! * Presets `ultrafast` … `veryslow` (the default is `veryfast`, not `medium` as with
+//!   libx264), `profile`, `level`, `tune=zerolatency`, `force_key_frames`,
+//!   `x264-params` / `x264opts` for the parameters that exist here.
 //! * Threads: macroblock rows of a picture are analysed as a wavefront, entropy coding
 //!   runs beside deblocking and reference interpolation. The stream is the same for
-//!   every thread count.
+//!   every thread count and on every platform.
 //!
 //! ## What it does not do
 //!
@@ -30,8 +32,8 @@
 //! (pyramid), weighted prediction, partitions inside B macroblocks (16x16 only),
 //! temporal direct prediction, several slices per picture, two-pass rate control.
 //! `trellis=1` (rate-distortion optimised quantisation) exists but is off in every
-//! preset: it does not beat the plain quantiser yet. The presets above `faster`
-//! mostly search more and gain little.
+//! preset: it gains about 2 % in PSNR, loses 1 % in SSIM and costs a third more time.
+//! The presets above `faster` mostly search more and gain little.
 //!
 //! ## `unsafe`
 //!
@@ -73,15 +75,11 @@ pub mod transform;
 pub use encoder::{make_encoder, H264Encoder};
 use fffmpeg_core::{CodecDesc, CodecId, PixelFormat, Registry};
 
-/// Priority among the H.264 encoders: below `libx264` (20), the hardware encoder (10)
-/// and `libopenh264` (0), so the encoder is chosen by name (`-c:v libfffh264`) unless
-/// it is the only one in the build, as in a pure-Rust build.
-///
-/// It stays behind OpenH264 because it is not ahead on both axes yet: at OpenH264's
-/// processor time (`ultrafast`) it only matches OpenH264's bitrate, and where it needs
-/// 15 to 45 % fewer bits (`superfast` and up) it takes 1.4 to 2.4 times the processor
-/// time. Raise this above 0 to make it the default software encoder.
-pub const PRIORITY: i32 = -1;
+/// Priority among the H.264 encoders: below `libx264` (20) and the hardware encoder
+/// (10), above `libopenh264` (0). It is the default software encoder of a build without
+/// libx264: on every clip measured its default preset (`veryfast`) needs fewer bits than
+/// OpenH264 at equal PSNR and SSIM, in less than twice OpenH264's processor time.
+pub const PRIORITY: i32 = 5;
 
 pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {

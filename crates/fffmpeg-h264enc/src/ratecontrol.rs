@@ -113,15 +113,18 @@ impl RateCtl {
         let mut qp = match self.mode {
             RateControl::Cqp(q) => return (q as f64 + type_off(self).round()).clamp(self.qmin, self.qmax),
             RateControl::Crf(crf) => {
+                // Pictures shown for a shorter time than at 25 per second may be coarser.
+                let rate = 6.0 * (1.0 - self.qcomp) * crate::fmath::log2(self.fps.clamp(10.0, 100.0) / 25.0);
+                let crf = crf as f64 + rate;
                 if self.mbtree {
-                    crf as f64 + CRF_TREE_OFFSET
+                    crf + CRF_TREE_OFFSET
                 } else if known == 0 {
-                    crf as f64
+                    crf
                 } else if slice_type == SLICE_B {
                     self.last_qp
                 } else {
                     let rceq = self.rceq(slice_type, cost);
-                    qscale2qp(rceq * qp2qscale(crf as f64) / crate::fmath::pow(BASE_CPLX, 1.0 - self.qcomp))
+                    qscale2qp(rceq * qp2qscale(crf) / crate::fmath::pow(BASE_CPLX, 1.0 - self.qcomp))
                 }
             }
             RateControl::Abr(_) => {
