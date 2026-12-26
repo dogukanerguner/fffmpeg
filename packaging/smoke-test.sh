@@ -45,7 +45,9 @@ step "version"
 "$FFFPROBE" -version
 
 step "encoder list"
-"$FFFMPEG" -hide_banner -encoders > encoders.txt
+# Rows "accepted name, served by …" are other encoders answering to a familiar name
+# (libx264 without the library): they do not say that the library is linked.
+"$FFFMPEG" -hide_banner -encoders | grep -v "accepted name, served by" > encoders.txt
 for name in ${EXPECT_ENCODERS:-}; do
   grep -q " $name " encoders.txt || { echo "FAIL: encoder $name is missing" >&2; exit 1; }
   echo "   has $name"
