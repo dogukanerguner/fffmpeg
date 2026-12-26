@@ -36,12 +36,22 @@ build() { # build DIR RUSTFLAGS [SOURCE_DIR]
 }
 root=$(pwd)
 build target/probe ""
-build target/probe-nopf "--cfg h264_no_prefetch"
 # The decoder of the main branch, for comparison in the same run.
 main=""
 if git fetch -q --depth 1 origin main 2>/dev/null && git worktree add -q -f target/main-src FETCH_HEAD 2>/dev/null; then
     build target/probe-main "" target/main-src
     main=target/probe-main/release/examples/decode_bench
+fi
+# Other commits to time in the same run: lines "LABEL COMMIT" in scripts/h264_probe_refs.txt.
+variants=()
+if [ -f scripts/h264_probe_refs.txt ]; then
+    while read -r label sha; do
+        [ -n "$sha" ] || continue
+        if git fetch -q --depth 1 origin "$sha" 2>/dev/null && git worktree add -q -f "target/src-$label" FETCH_HEAD 2>/dev/null; then
+            build "target/probe-$label" "" "target/src-$label"
+            variants+=("$label")
+        fi
+    done <scripts/h264_probe_refs.txt
 fi
 cargo build --release --target-dir target/probe -p fffmpeg >"$out/build-cli.log" 2>&1 ||
     { tail -n 40 "$out/build-cli.log"; exit 1; }
@@ -94,8 +104,10 @@ PY
 for pass in 1 2 3; do
     best_of "ffmpeg ($pass)" ffmpeg -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
     [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream
+    for v in "${variants[@]}"; do
+        best_of "native, $v ($pass)" "target/probe-$v/release/examples/decode_bench" "$clip" --stream
+    done
     best_of "native ($pass)" "$bin" "$clip" --stream
-    best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream
     best_of "fffmpeg command, -threads 1 ($pass)" "$cli" -v error -hwaccel none -threads 1 -i "$clip" -an -f null -
 done
 for tier in ssse3 sse2 scalar; do
@@ -111,8 +123,10 @@ done
 for pass in 1 2 3; do
     best_of "ffmpeg ($pass)" ffmpeg -v error -hwaccel none -i "$clip" -an -f null -
     [ -n "$main" ] && best_of "native, main branch ($pass)" "$main" "$clip" --stream --threads 0
+    for v in "${variants[@]}"; do
+        best_of "native, $v ($pass)" "target/probe-$v/release/examples/decode_bench" "$clip" --stream --threads 0
+    done
     best_of "native ($pass)" "$bin" "$clip" --stream --threads 0
-    best_of "native, no prefetch ($pass)" target/probe-nopf/release/examples/decode_bench "$clip" --stream --threads 0
     best_of "fffmpeg command ($pass)" "$cli" -v error -hwaccel none -i "$clip" -an -f null -
 done
 
