@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The name of a software encoder library (`-c:v libx264`) is served by a software encoder when
+  the library is not linked — `libfffh264` for H.264 — and no longer by a hardware codec that
+  ignores `-crf`.
+
 - New native H.264 encoder, `libfffh264`: written in Rust from the standard, with I / P / B pictures,
   CABAC and CAVLC, the 8x8 transform, CRF / QP / bitrate / VBV rate control and libx264's usual options.
   It replaces OpenH264 as the default software H.264 encoder in builds without libx264 (the prebuilt
