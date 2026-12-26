@@ -14,7 +14,7 @@ use fffmpeg_core::{
 };
 use std::borrow::Cow;
 
-const SEEKHEAD_RESERVE: usize = 128;
+const SEEKHEAD_RESERVE: usize = 160;
 /// Packets buffered at most while waiting for in-band codec headers.
 const MAX_PENDING_PACKETS: usize = 2000;
 const MAX_PENDING_BYTES: usize = 64 << 20;
@@ -46,6 +46,8 @@ struct MuxTrack {
     duration_tag_pos: Option<u64>,
     /// In-band header search was abandoned or finished.
     inband_done: bool,
+    /// An attachment stream: an `AttachedFile`, not a track.
+    attachment: bool,
 }
 
 struct CuePoint {
@@ -83,6 +85,7 @@ pub struct MatroskaMuxer {
     tracks_pos: u64,
     chapters_pos: Option<u64>,
     tags_pos: Option<u64>,
+    attachments_pos: Option<u64>,
     duration_pos: u64,
     reserve_pos: Option<u64>,
 
@@ -166,6 +169,7 @@ impl MatroskaMuxer {
             tracks_pos: 0,
             chapters_pos: None,
             tags_pos: None,
+            attachments_pos: None,
             duration_pos: 0,
             reserve_pos: None,
             cluster: Vec::new(),
@@ -250,6 +254,9 @@ impl MatroskaMuxer {
                 let v = ebml::begin_master(b, id::VIDEO);
                 ebml::put_uint(b, id::PIXEL_WIDTH, par.width as u64);
                 ebml::put_uint(b, id::PIXEL_HEIGHT, par.height as u64);
+                if known_progressive(par) {
+                    ebml::put_uint(b, id::FLAG_INTERLACED, 2);
+                }
                 let sar = par.sar;
                 if sar.num > 0 && sar.den > 0 && sar.num != sar.den && par.width > 0 && par.height > 0 {
                     // Display size in pixels with the exact ratio: scale both dimensions by the
@@ -362,6 +369,9 @@ impl MatroskaMuxer {
         let skip_track = ["title", "language", "duration"];
         let mut duration_offsets: Vec<(usize, usize)> = Vec::new();
         for (i, st) in self.streams.iter().enumerate() {
+            if self.tracks[i].attachment {
+                continue;
+            }
             let tags: Vec<(&str, &str)> = st
                 .metadata
                 .iter()
@@ -447,7 +457,9 @@ impl MatroskaMuxer {
         self.tracks_pos = base + b.len() as u64;
         let m = ebml::begin_master(&mut b, id::TRACKS);
         for i in 0..self.tracks.len() {
-            self.build_track_entry(&mut b, i);
+            if !self.tracks[i].attachment {
+                self.build_track_entry(&mut b, i);
+            }
         }
         ebml::end_master(&mut b, m);
         // ---- Chapters ----
@@ -472,6 +484,26 @@ impl MatroskaMuxer {
                 ebml::end_master(&mut b, a);
             }
             ebml::end_master(&mut b, e);
+            ebml::end_master(&mut b, m);
+        }
+        // ---- Attachments ----
+        if self.tracks.iter().any(|t| t.attachment) {
+            self.attachments_pos = Some(base + b.len() as u64);
+            let m = ebml::begin_master(&mut b, id::ATTACHMENTS);
+            for (i, st) in self.streams.iter().enumerate() {
+                if !self.tracks[i].attachment {
+                    continue;
+                }
+                let f = ebml::begin_master(&mut b, id::ATTACHED_FILE);
+                if let Some(t) = st.metadata.get_ci("title").filter(|t| !t.is_empty()) {
+                    ebml::put_string(&mut b, id::FILE_DESCRIPTION, t);
+                }
+                ebml::put_string(&mut b, id::FILE_NAME, st.metadata.get_ci("filename").unwrap_or(""));
+                ebml::put_string(&mut b, id::FILE_MIME_TYPE, attachment_mime(st).unwrap_or(""));
+                ebml::put_binary(&mut b, id::FILE_DATA, &st.params.extradata);
+                ebml::put_uint(&mut b, id::FILE_UID, self.tracks[i].uid);
+                ebml::end_master(&mut b, f);
+            }
             ebml::end_master(&mut b, m);
         }
         // ---- Tags ----
@@ -541,16 +573,22 @@ impl MatroskaMuxer {
             )));
         };
         let tb = self.tb;
+        if tr.attachment {
+            // the file is in the header already
+            return Ok(());
+        }
         let dur = if pkt.duration > 0 { rescale(pkt.duration, pkt.time_base, tb).clamp(0, i64::MAX / 4) } else { 0 };
         let ticks = match pkt.pts.or(pkt.dts) {
             Some(t) => {
-                // (timestamp + codec delay) rounded once, half up, in exact arithmetic
+                // As ffmpeg: the timestamp is rounded to ticks first (half away from zero),
+                // then the track's codec delay, itself in whole ticks, is added.
                 let ptb = pkt.time_base;
                 let raw = if ptb.num > 0 && ptb.den > 0 {
                     let den = ptb.den as i128 * self.scale as i128;
-                    let num = t as i128 * ptb.num as i128 * 1_000_000_000
-                        + (tr.codec_delay_ns as i128 + self.scale as i128 / 2) * ptb.den as i128;
-                    num.div_euclid(den).clamp(i64::MIN as i128 / 4, i64::MAX as i128 / 4) as i64
+                    let num = t as i128 * ptb.num as i128 * 1_000_000_000;
+                    let q = (num.abs() + den / 2) / den;
+                    let q = if num < 0 { -q } else { q };
+                    q.clamp(i64::MIN as i128 / 4, i64::MAX as i128 / 4) as i64 + tr.codec_delay_ticks
                 } else {
                     t + tr.codec_delay_ticks
                 };
@@ -843,9 +881,28 @@ impl Muxer for MatroskaMuxer {
         }
         self.streams = streams.to_vec();
         self.metadata = metadata.clone();
+        let mut number = 0u64;
         for (i, st) in streams.iter().enumerate() {
             let par = &st.params;
-            let desc = codec::describe(par, self.webm)?;
+            let attachment = par.media_type == MediaType::Attachment;
+            let desc = if attachment {
+                // ffmpeg's conditions for an attachment
+                if self.webm {
+                    return Err(Error::unsupported("WebM cannot store attachments"));
+                }
+                if st.metadata.get_ci("filename").map_or(true, str::is_empty) {
+                    return Err(Error::arg(format!("matroska: attachment stream {i} has no filename tag")));
+                }
+                if attachment_mime(st).is_none() {
+                    return Err(Error::arg(format!(
+                        "matroska: attachment stream {i} has no mimetype tag and it cannot be deduced from the codec id"
+                    )));
+                }
+                codec::MuxCodec::attachment()
+            } else {
+                number += 1;
+                codec::describe(par, self.webm)?
+            };
             let mut codec_delay_ns = 0u64;
             if par.codec_id == CodecId::Opus {
                 let mut pad = par.initial_padding as u64;
@@ -864,7 +921,8 @@ impl Muxer for MatroskaMuxer {
                 codec_delay_ns = (par.initial_padding as u64 * 1_000_000_000 + rate / 2) / rate;
             }
             self.tracks.push(MuxTrack {
-                number: i as u64 + 1,
+                attachment,
+                number,
                 uid: splitmix64(i as u64 + 1) | 1,
                 media: par.media_type,
                 codec: par.codec_id,
@@ -957,6 +1015,7 @@ impl Muxer for MatroskaMuxer {
             (id::INFO, Some(self.info_pos)),
             (id::TRACKS, Some(self.tracks_pos)),
             (id::CHAPTERS, self.chapters_pos),
+            (id::ATTACHMENTS, self.attachments_pos),
             (id::TAGS, self.tags_pos),
             (id::CUES, cues_pos),
         ];
@@ -1018,5 +1077,36 @@ mod tests {
         assert!(m.write_packet(&Packet::new(0, vec![1])).is_err());
         assert!(m.write_trailer().is_err());
         assert!(m.write_header(&[], &Metadata::new()).is_err());
+    }
+}
+
+/// Whether the stream is certainly progressive, which ffmpeg records as `FlagInterlaced = 2`
+/// (ffprobe: `field_order=progressive`). Codecs that may carry fields say nothing unless
+/// their headers rule it out.
+fn known_progressive(par: &fffmpeg_core::CodecParameters) -> bool {
+    match par.codec_id {
+        CodecId::H264 => {
+            let sps = if fffmpeg_core::h26x::is_mp4_extradata(&par.extradata) {
+                fffmpeg_core::h26x::AvcConfig::parse(&par.extradata).ok().and_then(|c| c.sps.into_iter().next())
+            } else {
+                fffmpeg_core::h26x::AvcConfig::from_annexb(&par.extradata).and_then(|c| c.sps.into_iter().next())
+            };
+            sps.and_then(|s| fffmpeg_core::h26x::parse_h264_sps(&s).ok()).map_or(false, |i| i.frame_mbs_only)
+        }
+        CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1 | CodecId::Hevc | CodecId::RawVideo | CodecId::Theora => true,
+        _ => false,
+    }
+}
+
+/// The MIME type of an attachment stream: its `mimetype` tag, else what the codec implies.
+fn attachment_mime(st: &Stream) -> Option<&str> {
+    if let Some(m) = st.metadata.get_ci("mimetype").filter(|m| !m.is_empty()) {
+        return Some(m);
+    }
+    match st.params.codec_id {
+        CodecId::Ttf => Some("application/x-truetype-font"),
+        CodecId::Otf => Some("application/vnd.ms-opentype"),
+        CodecId::BinData => Some("application/octet-stream"),
+        _ => None,
     }
 }

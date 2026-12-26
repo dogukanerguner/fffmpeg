@@ -9,6 +9,7 @@ pub mod es;
 pub mod flv;
 pub mod hash;
 pub mod ivf;
+pub mod lrc;
 pub mod mpa;
 pub mod nalu;
 pub mod srt;
@@ -177,6 +178,15 @@ pub fn register(reg: &mut Registry) {
         default_subtitle: CodecId::Subrip,
         codecs: TEXT_SUBS,
         ..FormatDesc::new("srt", "SubRip subtitle")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["lrc"],
+        probe: Some(lrc::probe),
+        demuxer: Some(lrc::open),
+        muxer: Some(lrc::create),
+        default_subtitle: CodecId::Subrip,
+        codecs: TEXT_SUBS,
+        ..FormatDesc::new("lrc", "LRC lyrics")
     });
     reg.add_format(FormatDesc {
         aliases: &["vtt"],

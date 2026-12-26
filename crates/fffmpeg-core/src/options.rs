@@ -63,6 +63,19 @@ impl Options {
             self.0.push((key, value));
         }
     }
+    /// Set as ffmpeg's dictionary does: an existing entry is taken out, the last entry
+    /// moves into its place, and the new value goes to the end. Output metadata is built
+    /// with this so that tags come out in the order ffmpeg writes them.
+    pub fn set_reordering(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        self.swap_remove(&key);
+        self.0.push((key, value.into()));
+    }
+    /// Remove as ffmpeg's dictionary does: the last entry moves into the freed place.
+    pub fn swap_remove(&mut self, key: &str) -> Option<String> {
+        let i = self.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(key))?;
+        Some(self.0.swap_remove(i).1)
+    }
     pub fn remove(&mut self, key: &str) -> Option<String> {
         let i = self.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(key))?;
         Some(self.0.remove(i).1)

@@ -522,7 +522,7 @@ impl Muxer for FlacMuxer {
             .collect();
         self.pictures = vec![None; self.pic_streams.len()];
         let streams = &streams[audio[0]..audio[0] + 1];
-        let p = &streams[0].params;
+        let p = &streams[self.audio_index].params;
         let info = match StreamInfo::from_extradata(&p.extradata) {
             Ok(i) => i,
             // No STREAMINFO from the source: describe the stream from its parameters.
@@ -538,12 +538,8 @@ impl Muxer for FlacMuxer {
         self.out.write(&[0, 0, 0, STREAMINFO_SIZE as u8])?;
         self.info_pos = self.out.tell();
         self.out.write(&info.to_bytes())?;
-        let mut tags = metadata.clone();
-        for (k, v) in streams[0].metadata.iter() {
-            if tags.get_ci(k).is_none() {
-                tags.0.push((k.to_string(), v.to_string()));
-            }
-        }
+        // Only the container's tags (ffmpeg ignores the stream's here).
+        let tags = metadata.clone();
         let vc = build_vorbis_comment(VENDOR, &tags);
         if vc.len() > 0xff_ffff {
             return Err(Error::arg("flac muxer: metadata is too large"));

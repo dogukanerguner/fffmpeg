@@ -348,7 +348,13 @@ fn parse_frame(id: &str, d: &[u8], meta: &mut Metadata, pics: &mut Option<&mut V
         "TXXX" | "TXX" => {
             let desc = take_string(&mut body, enc);
             let value = decode_text(body, enc);
-            add_tag(meta, &desc, value);
+            // ffmpeg renames the keys after reading, whichever frame they came from
+            let key = match desc.as_str() {
+                "USLT" => "lyrics",
+                "TCMP" => "compilation",
+                d => TEXT_FRAMES.iter().find(|(_, id, _)| *id == d).map_or(d, |(k, _, _)| *k),
+            };
+            add_tag(meta, key, value);
         }
         "COMM" | "COM" | "USLT" | "ULT" => {
             if body.len() < 3 {
@@ -616,6 +622,21 @@ pub fn parse_id3v2_pictures(tag: &[u8], meta: &mut Metadata, mut pics: Option<&m
             parse_frame(id, data, meta, &mut pics);
         }
     }
+    merge_v23_date(meta);
+}
+
+/// ID3v2.3 splits a date into `TYER` (year), `TDAT` (DDMM) and `TIME` (HHMM).
+fn merge_v23_date(meta: &mut Metadata) {
+    let four =
+        |v: Option<&str>| v.filter(|v| v.len() == 4 && v.bytes().all(|b| b.is_ascii_digit())).map(str::to_string);
+    let (Some(year), Some(dm)) = (four(meta.get("date")), four(meta.get("TDAT"))) else { return };
+    let mut date = format!("{year}-{}-{}", &dm[2..], &dm[..2]);
+    if let Some(t) = four(meta.get("TIME")) {
+        date.push_str(&format!(" {}:{}", &t[..2], &t[2..]));
+        meta.remove("TIME");
+    }
+    meta.remove("TDAT");
+    meta.set("date", date);
 }
 
 /// Read and parse every ID3v2 tag at the current position of `input`. Returns the
@@ -704,7 +725,61 @@ pub fn build_id3v1(meta: &Metadata) -> [u8; 128] {
     t
 }
 
-/// Build an ID3v2 tag (`version` 3 or 4) from metadata. Empty when there is nothing to write.
+/// Text frames both ID3v2.3 and ID3v2.4 define.
+const T_FRAMES_COMMON: &str = "TALB TBPM TCOM TCON TCOP TDLY TENC TEXT TFLT TIT1 TIT2 TIT3 TKEY TLAN TLEN TMED \
+     TOAL TOFN TOLY TOPE TOWN TPE1 TPE2 TPE3 TPE4 TPOS TPUB TRCK TRSN TRSO TSRC TSSE";
+const T_FRAMES_V3: &str = "TDAT TIME TORY TRDA TSIZ TYER";
+const T_FRAMES_V4: &str = "TDEN TDOR TDRC TDRL TDTG TIPL TMCL TMOO TPRO TSOA TSOP TSOT TSST";
+
+/// The frame a metadata key is written to, as ffmpeg chooses it: `Ok(frame id)` for a
+/// text frame, `Err(description)` for a `TXXX` frame (which is what `comment`, `lyrics`
+/// and every key without a frame of its own become).
+fn text_frame_id<'a>(key: &'a str, lower: &str, v4: bool) -> std::result::Result<&'static str, &'a str> {
+    let common = match lower {
+        "album" => "TALB",
+        "composer" => "TCOM",
+        "genre" => "TCON",
+        "copyright" => "TCOP",
+        "encoded_by" => "TENC",
+        "title" => "TIT2",
+        "language" => "TLAN",
+        "artist" => "TPE1",
+        "album_artist" => "TPE2",
+        "performer" => "TPE3",
+        "disc" => "TPOS",
+        "publisher" => "TPUB",
+        "track" => "TRCK",
+        "encoder" => "TSSE",
+        "lyrics" => return Err("USLT"),
+        _ => "",
+    };
+    if !common.is_empty() {
+        return Ok(common);
+    }
+    if v4 {
+        match lower {
+            "date" => return Ok("TDRC"),
+            "grouping" => return Ok("TIT1"),
+            "creation_time" => return Ok("TDEN"),
+            "album-sort" => return Ok("TSOA"),
+            "artist-sort" => return Ok("TSOP"),
+            "title-sort" => return Ok("TSOT"),
+            "compilation" => return Err("TCMP"),
+            _ => {}
+        }
+    }
+    if key.len() == 4 && key.starts_with('T') {
+        let lists = [T_FRAMES_COMMON, if v4 { T_FRAMES_V4 } else { T_FRAMES_V3 }];
+        for id in lists.iter().flat_map(|l| l.split_ascii_whitespace()) {
+            if id == key {
+                return Ok(id);
+            }
+        }
+    }
+    Err(key)
+}
+
+/// Build an ID3v2 tag (`version` 3 or 4) from metadata (a tag without frames is still a tag).
 pub fn build_id3v2(meta: &Metadata, version: u8) -> Vec<u8> {
     build_id3v2_pictures(meta, version, &[])
 }
@@ -715,22 +790,26 @@ pub fn build_id3v2_pictures(meta: &Metadata, version: u8, pics: &[Picture]) -> V
     let mut frames = Vec::new();
     let encode = |s: &str, out: &mut Vec<u8>| {
         // Returns the encoding byte through the first pushed byte.
+        // Every string is terminated, as ffmpeg writes them.
         if v4 {
             out.push(3);
             out.extend_from_slice(s.as_bytes());
+            out.push(0);
         } else if s.is_ascii() {
             out.push(0);
             out.extend_from_slice(s.as_bytes());
+            out.push(0);
         } else {
             out.push(1);
             out.extend_from_slice(&[0xff, 0xfe]);
             for u in s.encode_utf16() {
                 out.extend_from_slice(&u.to_le_bytes());
             }
+            out.extend_from_slice(&[0, 0]);
         }
     };
-    // A described frame: encoding, [language], description, terminator, text.
-    let described = |desc: &str, text: &str, lang: bool, out: &mut Vec<u8>| {
+    // A user text frame: encoding, description, text; both terminated.
+    let described = |desc: &str, text: &str, out: &mut Vec<u8>| {
         let wide = !v4 && !(desc.is_ascii() && text.is_ascii());
         out.push(if v4 {
             3
@@ -739,58 +818,20 @@ pub fn build_id3v2_pictures(meta: &Metadata, version: u8, pics: &[Picture]) -> V
         } else {
             0
         });
-        if lang {
-            out.extend_from_slice(b"und");
-        }
-        let put = |s: &str, out: &mut Vec<u8>, terminate: bool| {
+        for s in [desc, text] {
             if wide {
                 out.extend_from_slice(&[0xff, 0xfe]);
                 for u in s.encode_utf16() {
                     out.extend_from_slice(&u.to_le_bytes());
                 }
-                if terminate {
-                    out.extend_from_slice(&[0, 0]);
-                }
+                out.extend_from_slice(&[0, 0]);
             } else {
                 out.extend_from_slice(s.as_bytes());
-                if terminate {
-                    out.push(0);
-                }
+                out.push(0);
             }
-        };
-        put(desc, out, true);
-        put(text, out, false);
-    };
-    for (key, value) in meta.iter() {
-        if key.is_empty() || value.is_empty() {
-            continue;
         }
-        let lower = key.to_ascii_lowercase();
-        let mut data = Vec::new();
-        let id: String = if lower == "comment" {
-            described("", value, true, &mut data);
-            "COMM".into()
-        } else if lower == "lyrics" {
-            described("", value, true, &mut data);
-            "USLT".into()
-        } else if let Some((_, id, _)) = TEXT_FRAMES.iter().find(|(k, _, _)| *k == lower) {
-            encode(value, &mut data);
-            if *id == "TDRC" && !v4 {
-                "TYER".into()
-            } else {
-                id.to_string()
-            }
-        } else if key.len() == 4
-            && key.starts_with('T')
-            && key != "TXXX"
-            && key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            encode(value, &mut data);
-            key.to_string()
-        } else {
-            described(key, value, false, &mut data);
-            "TXXX".into()
-        };
+    };
+    let put_frame = |id: &str, data: &[u8], frames: &mut Vec<u8>| {
         frames.extend_from_slice(id.as_bytes());
         if v4 {
             frames.extend_from_slice(&to_syncsafe(data.len()));
@@ -798,7 +839,43 @@ pub fn build_id3v2_pictures(meta: &Metadata, version: u8, pics: &[Picture]) -> V
             frames.extend_from_slice(&(data.len() as u32).to_be_bytes());
         }
         frames.extend_from_slice(&[0, 0]);
-        frames.extend_from_slice(&data);
+        frames.extend_from_slice(data);
+    };
+    for (key, value) in meta.iter() {
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        let mut data = Vec::new();
+        // ID3v2.3 has no TDRC: the year goes to TYER, a full date's day and month to TDAT.
+        if lower == "date" && !v4 {
+            let b = value.as_bytes();
+            if b.len() >= 4 && b[..4].iter().all(u8::is_ascii_digit) {
+                encode(&value[..4], &mut data);
+                put_frame("TYER", &data, &mut frames);
+                let full = b.len() == 10
+                    && b[4] == b'-'
+                    && b[7] == b'-'
+                    && [5, 6, 8, 9].iter().all(|&i| b[i].is_ascii_digit());
+                if full {
+                    let mut data = Vec::new();
+                    encode(&format!("{}{}", &value[8..10], &value[5..7]), &mut data);
+                    put_frame("TDAT", &data, &mut frames);
+                }
+                continue;
+            }
+        }
+        match text_frame_id(key, &lower, v4) {
+            Ok(id) => {
+                encode(value, &mut data);
+                put_frame(id, &data, &mut frames);
+            }
+            // everything else is a user text frame named after the key
+            Err(desc) => {
+                described(desc, value, &mut data);
+                put_frame("TXXX", &data, &mut frames);
+            }
+        }
     }
     for pic in pics {
         let mut data = Vec::with_capacity(pic.data.len() + pic.description.len() + pic.mime.len() + 8);
@@ -837,7 +914,7 @@ pub fn build_id3v2_pictures(meta: &Metadata, version: u8, pics: &[Picture]) -> V
         frames.extend_from_slice(&data);
     }
     let limit = if pics.is_empty() { MAX_TAG } else { 1 << 28 };
-    if frames.is_empty() || frames.len() >= limit {
+    if frames.len() >= limit {
         return Vec::new();
     }
     // A little padding, as ffmpeg leaves it.

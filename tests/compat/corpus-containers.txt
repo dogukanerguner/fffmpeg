@@ -64,6 +64,11 @@ ffmpeg -loglevel error -i o.mp3 -f s16le - | wc -c | tr -d ' '
 @cont-mp3-no-xing [containers] lossy:out.mp3
 ffmpeg -y -i $IN/audio.wav -write_xing 0 out.mp3
 
+@cont-mp3-id3v1-with-v2 [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -write_id3v1 1 o.mp3
+tail -c 128 o.mp3 | head -c 33 | xxd -p; head -c 3 o.mp3 | xxd -p
+
+# ffmpeg writes no ID3v1 tag when the ID3v2 tag is switched off
 @cont-mp3-id3v1 [containers] stdout
 ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -write_id3v1 1 -id3v2_version 0 o.mp3
 tail -c 128 o.mp3 | head -c 3; echo; head -c 3 o.mp3 | xxd -p
@@ -133,7 +138,7 @@ ffmpeg -y -i $IN/multi.mkv -map 0 -c copy out.mkv
 
 @cont-mkv-aac-encode-length [containers] stdout
 ffmpeg -y -loglevel error -i $IN/audio.wav -c:a aac o.mka
-ffprobe -v error -show_entries stream=start_time:format=start_time -of csv=p=0 o.mka
+PATH="${PATH#*:}" ffprobe -v error -show_entries stream=start_time,duration:format=start_time,duration -of csv=p=0 o.mka
 ffmpeg -loglevel error -i o.mka -f s16le - | wc -c | tr -d ' '
 
 @cont-mkv-mp3-encode [containers] lossy:out.mka
@@ -177,12 +182,13 @@ ffmpeg -y -i $IN/audio.mp3 -c copy out.ts
 @cont-ts-language [containers] probe:out.ts
 ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:a:0 language=tur out.ts
 
+# the SDT service descriptor (tag 0x48: type, provider, name), read from the bytes
 @cont-ts-service [containers] stdout
 ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata service_name="Kanal" -metadata service_provider="Ben" o.ts
-ffprobe -v error -show_entries program_tags=service_name,service_provider -of default=nw=1 o.ts
+python3 -c "d=open('o.ts','rb').read(); i=d.find(b'Kanal'); print(d[i-7:i+5].hex() if i>0 else 'no SDT name')"
 
 @cont-ts-probe-duration [containers] stdout
-ffprobe -v error -show_entries stream=start_time,duration:format=start_time,duration -of default=nw=1 $IN/src.ts
+ffprobe -v error -show_entries stream=index,start_time,duration:format=start_time,duration -of compact $IN/src.ts | grep -v '^program' 
 
 @cont-ts-remux-no-service-tags [containers] probe:out.mkv
 ffmpeg -y -i $IN/src.ts -c copy out.mkv
@@ -197,11 +203,18 @@ ffmpeg -y -i $IN/src.flv -c copy out.mp4
 @cont-flv-mp3 [containers] exact:out.flv
 ffmpeg -y -i $IN/audio.mp3 -c copy out.flv
 
-@cont-avi-from-mp4 [containers] exact:out.avi
-ffmpeg -y -i $IN/src.mp4 -c copy out.avi
+@cont-avi-pcm-from-wav [containers] exact:out.avi +notags
+ffmpeg -y -i $IN/audio.wav -c copy out.avi
 
-@cont-avi-mjpeg-copy [containers] exact:out.avi
+# ISFT names the writing program (ffprobe: `software`), so the tags are compared without it
+@cont-avi-mjpeg-copy [containers] exact:out.avi +notags
 ffmpeg -y -i $IN/mjpeg.avi -c copy out.avi
+
+@cont-avi-info-tags [containers] stdout
+ffmpeg -y -loglevel error -i $IN/mjpeg.avi -c copy -metadata comment="Bir not" -metadata date=2024 o.avi
+PATH="${PATH#*:}" ffprobe -v error -show_entries format_tags=title,artist,comment,date -of default=nw=1 o.avi | sort
+ffmpeg -y -loglevel error -i $IN/mjpeg.avi -c copy -bitexact b.avi
+PATH="${PATH#*:}" ffprobe -v error -show_entries format_tags -of default=nw=1 b.avi | sort
 
 @cont-avi-to-mov [containers] exact:out.mov
 ffmpeg -y -i $IN/mjpeg.avi -c copy out.mov
@@ -221,3 +234,157 @@ ffmpeg -y -i $IN/subs.srt -c copy out.srt
 
 @cont-srt-ss [containers] text:out.srt
 ffmpeg -y -ss 2.5 -i $IN/subs.srt out.srt
+
+# ======================================================================== ID3v2 / Xing bytes
+# Text frames (terminators, TXXX for comment / lyrics / unknown keys, v2.3 date split,
+# frames in ffmpeg's dictionary order), without the encoder string.
+@cont-id3v24-frames [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -bitexact -metadata title="Üç" -metadata comment="Not" -metadata date=2024-05-06 -metadata track=3/9 -metadata lyrics="la la" -metadata custom_key=val -metadata genre=Rock -metadata grouping=G -metadata TBPM=120 -metadata compilation=1 -metadata album-sort=AS o.mp3
+head -c 320 o.mp3 | xxd -p | tr -d '\n'; echo
+
+@cont-id3v23-frames [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -bitexact -id3v2_version 3 -metadata title="Üç" -metadata comment="çok" -metadata date=2024-05-06 -metadata track=3/9 -metadata lyrics="la la" -metadata custom_key=val -metadata genre=Rock -metadata grouping=G -metadata TBPM=120 -metadata TDRL=2020 -metadata album_artist=AA o.mp3
+head -c 360 o.mp3 | xxd -p | tr -d '\n'; echo
+
+@cont-id3v23-date-readback [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -id3v2_version 3 -metadata date=2024-05-06 -metadata lyrics="la la" -metadata compilation=1 o.mp3
+PATH="${PATH#*:}" ffprobe -v error -show_entries format_tags=date,lyrics,compilation,title -of default=nw=1 o.mp3 | sort
+ffprobe -v error -show_entries format_tags=date,lyrics,compilation,title -of default=nw=1 o.mp3 | sort
+
+@cont-id3-empty-tag [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -map_metadata -1 -bitexact o.mp3
+head -c 24 o.mp3 | xxd -p
+
+# stream tags do not reach the ID3 tag
+@cont-id3-no-stream-tags [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -bitexact -map_metadata -1 -metadata:s:a title=ST -metadata:s:a language=tur o.mp3
+head -c 24 o.mp3 | xxd -p
+
+# The Xing/Info frame: header, frame/byte counts and the table of contents.
+@cont-mp3-xing-toc-cbr [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -bitexact -map_metadata -1 o.mp3
+python3 -c "d=open('o.mp3','rb').read(); i=d.find(b'Info'); print(d[20:24].hex(), i, d[i:i+116].hex())"
+
+@cont-mp3-xing-toc-short [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -t 1.3 -c copy -bitexact -map_metadata -1 o.mp3
+python3 -c "d=open('o.mp3','rb').read(); i=d.find(b'Info'); print(d[20:24].hex(), i, d[i:i+116].hex())"
+
+# more than 400 frames: the seek table behind the TOC is thinned out
+@cont-mp3-xing-toc-long [containers] stdout
+ffmpeg -y -loglevel error -stream_loop 5 -i $IN/audio.mp3 -c copy -bitexact -map_metadata -1 o.mp3
+python3 -c "d=open('o.mp3','rb').read(); i=d.find(b'Info'); print(d[20:24].hex(), i, d[i:i+116].hex())"
+
+# ======================================================================== flv metadata
+@cont-flv-onmetadata [containers] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -bitexact o.flv
+python3 -c "d=open('o.flv','rb').read(); n=int.from_bytes(d[14:17],'big'); b=d[24:24+n]; import re; print(re.sub(rb'filesize\x00.{8}', b'filesize', b, flags=re.S).hex())"
+
+# ======================================================================== matroska extras
+@cont-mkv-rawvideo-progressive [containers] probe:out.mkv
+ffmpeg -y -i $IN/src.mp4 -t 0.2 -c:v rawvideo -an out.mkv
+
+@cont-mkv-attach [containers] probe:out.mkv
+ffmpeg -y -i $IN/src.mp4 -attach $IN/img.png -metadata:s:t mimetype=image/png -metadata:s:t filename=cover.png -c copy out.mkv
+
+# Attachments of an existing file (made by the oracle itself: PATH without the shim).
+@cont-mkv-attachments-map0 [containers] exact:out.mkv
+PATH="${PATH#*:}" ffmpeg -y -loglevel error -i $IN/src.mp4 -t 0.5 -attach $IN/subs.srt -attach $IN/subs.ass -metadata:s:t:0 mimetype=application/x-truetype-font -metadata:s:t:0 filename=f.ttf -metadata:s:t:1 mimetype=application/vnd.ms-opentype -c copy in.mkv
+ffmpeg -y -i in.mkv -map 0 -c copy out.mkv
+
+@cont-mkv-attachments-default-map [containers] exact:out.mkv
+PATH="${PATH#*:}" ffmpeg -y -loglevel error -i $IN/src.mp4 -t 0.5 -attach $IN/subs.srt -metadata:s:t mimetype=application/x-truetype-font -c copy in.mkv
+ffmpeg -y -i in.mkv -c copy out.mkv
+
+@cont-mkv-attachment-bytes [containers] stdout
+PATH="${PATH#*:}" ffmpeg -y -loglevel error -i $IN/src.mp4 -t 0.5 -attach $IN/subs.srt -metadata:s:t mimetype=application/x-truetype-font -metadata:s:t filename=f.ttf -c copy in.mkv
+ffmpeg -y -loglevel error -i in.mkv -map 0 -c copy o.mkv
+python3 -c "d=open('o.mkv','rb').read(); i=d.find(b'\x46\x6e'); j=d.find(b'\x46\xae',i); print(d[i:j].hex())"
+
+@cont-mkv-attached-picture [containers] probe:out.mkv
+PATH="${PATH#*:}" ffmpeg -y -loglevel error -i $IN/src.mp4 -t 0.5 -attach $IN/img.png -metadata:s:t mimetype=image/png -c copy in.mkv
+ffmpeg -y -i in.mkv -c copy out.mkv
+
+@cont-mkv-attachment-to-mp4-fails [containers] stdout
+PATH="${PATH#*:}" ffmpeg -y -loglevel error -i $IN/src.mp4 -t 0.5 -attach $IN/subs.srt -metadata:s:t mimetype=application/x-truetype-font -c copy in.mkv
+ffmpeg -y -loglevel quiet -i in.mkv -map 0 -c copy o.mp4; test $? -ne 0 && echo fails
+
+@cont-mkv-reserve-index [containers] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -c copy -reserve_index_space 4096 out.mkv
+
+@cont-mkv-live [containers] exact:out.mkv +nodur
+ffmpeg -y -i $IN/src.mp4 -c copy -live 1 out.mkv
+
+@cont-mkv-stream-title-lang [containers] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:a:0 language=tur -metadata:s:a:0 title="Türkçe" -metadata:s:v:0 title="Görüntü" -disposition:a:0 0 out.mkv
+
+@cont-mkv-multi-copy [containers] exact:out.mkv
+ffmpeg -y -i $IN/multi.mkv -map 0 -c copy out.mkv
+
+# ([re:] and [ve:] name the writing program)
+@cont-lrc-from-srt [containers] text:cmp.lrc
+ffmpeg -y -i $IN/subs.srt -metadata title=T -metadata artist=A -metadata album=AL -metadata author=AU -metadata creator=BY -metadata foo=bar out.lrc
+sed '/^\[re:/d; /^\[ve:/d' out.lrc > cmp.lrc
+
+@cont-lrc-from-ass-bitexact [containers] text:out.lrc
+ffmpeg -y -i $IN/subs.ass -bitexact out.lrc
+
+@cont-lrc-negative-start [containers] text:out.lrc
+ffmpeg -y -ss 1 -i $IN/subs.srt -bitexact out.lrc
+
+@cont-lrc-to-srt [containers] text:out.srt
+printf '[ti:Song]\n[ar:Me]\n[offset:500]\n[length:01:10]\n\n[00:01.5]one\n[00:03.25][00:07.00]two twice\n[01:02.123]<00:05.00>enh\n[xx:junk]\nplain\n[00:09.00]\n' > in.lrc
+ffmpeg -y -i in.lrc out.srt
+
+@cont-lrc-read-tags [containers] stdout
+printf '[ti:Song]\n[ar:Me]\n[al:Album]\n[by:Who]\n[00:01.50]one\n[00:03.25]two\n' > in.lrc
+ffmpeg -y -loglevel error -i in.lrc -bitexact o.lrc; cat o.lrc
+
+@cont-srt-from-ass [containers] text:out.srt
+ffmpeg -y -i $IN/subs.ass out.srt
+
+@cont-ass-from-vtt [containers] text:cmp.ass
+ffmpeg -y -i $IN/subs.vtt out.ass
+sed '/^; Script generated by /d' out.ass > cmp.ass
+
+# ======================================================================== more audio containers
+@cont-aiff-s24 [containers] exact:out.aiff
+ffmpeg -y -i $IN/a24.wav -c:a pcm_s24be out.aiff
+
+@cont-aiff-header-bytes [containers] stdout
+for c in pcm_s16be pcm_s24be pcm_s32be pcm_f32be pcm_alaw; do ffmpeg -y -loglevel error -i $IN/audio.wav -t 0.05 -c:a $c -bitexact o.aiff; head -c 72 o.aiff | xxd -p | tr -d '\n'; echo; done
+
+@cont-au-header-bytes [containers] stdout
+for c in pcm_s16be pcm_s24be pcm_f32be pcm_mulaw; do ffmpeg -y -loglevel error -i $IN/audio.wav -t 0.05 -c:a $c -bitexact o.au; head -c 32 o.au | xxd -p; done
+
+@cont-caf-header-bytes [containers] stdout
+for c in pcm_s16le pcm_s16be pcm_s24le pcm_f32le; do ffmpeg -y -loglevel error -i $IN/audio.wav -t 0.05 -c:a $c -bitexact o.caf; head -c 100 o.caf | xxd -p | tr -d '\n'; echo; done
+
+@cont-w64-header-bytes [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -t 0.05 -c:a pcm_s16le -bitexact o.w64; head -c 128 o.w64 | xxd -p | tr -d '\n'; echo
+
+@cont-wav-from-pipe [containers] exact:out.wav
+cat $IN/audio.wav | ffmpeg -y -i - -c copy out.wav
+
+# metadata blocks: STREAMINFO, then the comments (without the vendor string, which names
+# the writing library) with ffmpeg's key spelling and order, then the padding
+@cont-flac-header-bytes [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.flac -c copy -bitexact -metadata title=T -metadata album_artist=AA -metadata track=3 -metadata disc=1 -metadata comment=C -metadata date=2024 -metadata Genre=G -metadata TRACKTOTAL=9 -metadata:s:a:0 title=ST -metadata:s:a:0 foo=bar o.flac
+python3 -c "d=open('o.flac','rb').read(); p=4
+while True:
+    t=d[p]; n=int.from_bytes(d[p+1:p+4],'big'); b=d[p+4:p+4+n]; v=int.from_bytes(b[:4],'little') if (t&127)==4 else 0
+    print(t&127, b.hex() if (t&127)==0 else (b[4+v:] if (t&127)==4 else n)); p+=4+n
+    if t&128: break"
+
+# OpusHead and the comments (without the vendor string): the stream's tags, then the
+# container's that the stream lacks
+@cont-ogg-opus-tags-bytes [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.opus -c copy -bitexact -metadata title=T -metadata album_artist=AA -metadata track=3 -metadata comment=C -metadata:s:a:0 title=ST -metadata:s:a:0 foo=bar o.opus
+python3 -c "d=open('o.opus','rb').read(); i=d.find(b'OpusTags'); j=d.find(b'OggS',i); v=int.from_bytes(d[i+8:i+12],'little'); print(d[28:47].hex(), d[i+12+v:j])"
+
+@cont-adts-header-bytes [containers] stdout
+ffmpeg -y -loglevel error -i $IN/audio.m4a -c copy o.aac; head -c 7 o.aac | xxd -p; wc -c < o.aac | tr -d ' '
+
+# LIST INFO of an AVI: chunk order and the writing program
+@cont-avi-info-bytes [containers] stdout
+ffmpeg -y -loglevel error -i $IN/mjpeg.avi -c copy -metadata comment="Bir not" -metadata date=2024 -metadata genre=G -metadata copyright=CP -metadata album=AL -metadata track=3 -bitexact o.avi
+python3 -c "d=open('o.avi','rb').read(); i=d.find(b'INFO'); n=int.from_bytes(d[i-4:i],'little'); print(d[i:i-4+n+4].hex())"

@@ -1067,3 +1067,109 @@ fn damaged_input_never_panics() {
         }
     }
 }
+
+/// Attached files: a font is an attachment stream (the file is its extradata), a picture
+/// a video stream with one packet; both survive mux → demux.
+#[test]
+fn attachments_round_trip() {
+    let v = video(CodecId::Vp8, &[]);
+    let mut font = Stream::new(1, CodecParameters::new(CodecId::Ttf), Rational::new(1, 90_000));
+    font.params.media_type = MediaType::Attachment;
+    font.params.extradata = b"\x00\x01\x00\x00not really a font".to_vec();
+    font.metadata.set("filename", "Some Font.ttf");
+    let mut other = Stream::new(2, CodecParameters::new(CodecId::Unknown), Rational::new(1, 90_000));
+    other.params.media_type = MediaType::Attachment;
+    other.params.extradata = vec![7; 300];
+    other.metadata.set("filename", "notes.xyz");
+    other.metadata.set("mimetype", "application/x-notes");
+    other.metadata.set("title", "Liner notes");
+    let tb = Rational::new(1, 1000);
+    let packets: Vec<Packet> = (0..5).map(|i| packet(0, i * 40, 40, tb, i == 0, vec![i as u8 + 1; 50])).collect();
+    let bytes = mux(&[v.clone(), font.clone(), other.clone()], &Metadata::new(), &[], &packets, false, &Options::new());
+
+    let mut d = open_mem(bytes);
+    let st = d.streams().to_vec();
+    assert_eq!(st.len(), 3);
+    assert_eq!(st[0].params.codec_id, CodecId::Vp8);
+    assert_eq!((st[1].params.codec_id, st[1].params.media_type), (CodecId::Ttf, MediaType::Attachment));
+    assert_eq!(st[1].params.extradata, font.params.extradata);
+    assert_eq!(st[1].metadata.get("filename"), Some("Some Font.ttf"));
+    assert_eq!(st[1].metadata.get("mimetype"), Some("application/x-truetype-font"));
+    assert_eq!((st[2].params.codec_id, st[2].params.media_type), (CodecId::Unknown, MediaType::Attachment));
+    assert_eq!(st[2].params.extradata, other.params.extradata);
+    assert_eq!(st[2].metadata.get("mimetype"), Some("application/x-notes"));
+    assert_eq!(st[2].metadata.get("title"), Some("Liner notes"));
+    // only the video track has packets
+    let got = read_all(&mut d);
+    assert_eq!(got.len(), 5);
+    assert!(got.iter().all(|p| p.stream_index == 0));
+
+    // an attachment needs a name, and a type that is given or implied
+    let mut m = MatroskaMuxer::new(Output::memory(), &Options::new(), false).unwrap();
+    let mut nameless = font.clone();
+    nameless.metadata = Metadata::new();
+    assert!(m.write_header(&[v.clone(), nameless], &Metadata::new()).is_err());
+    let mut m = MatroskaMuxer::new(Output::memory(), &Options::new(), false).unwrap();
+    let mut untyped = other.clone();
+    untyped.metadata.remove("mimetype");
+    assert!(m.write_header(&[v.clone(), untyped], &Metadata::new()).is_err());
+    // and WebM has none
+    let mut m = MatroskaMuxer::new(Output::memory(), &Options::new(), true).unwrap();
+    assert!(m.write_header(&[v, font], &Metadata::new()).is_err());
+}
+
+/// A picture attachment is exposed like a cover: a video stream marked `attached_pic`
+/// whose single packet is the file.
+#[test]
+fn attached_picture_is_a_stream() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend_from_slice(&[0, 0, 0, 32, 0, 0, 0, 16, 8, 2, 0, 0, 0]);
+    png.extend_from_slice(&[0; 12]);
+    let mut seg = Vec::new();
+    ebml::put_master(&mut seg, id::INFO, |b| ebml::put_uint(b, id::TIMESTAMP_SCALE, 1_000_000));
+    ebml::put_master(&mut seg, id::TRACKS, |b| {
+        ebml::put_master(b, id::TRACK_ENTRY, |t| {
+            ebml::put_uint(t, id::TRACK_NUMBER, 1);
+            ebml::put_uint(t, id::TRACK_UID, 77);
+            ebml::put_uint(t, id::TRACK_TYPE, 2);
+            ebml::put_string(t, id::CODEC_ID, "A_PCM/INT/LIT");
+            ebml::put_master(t, id::AUDIO, |a| {
+                ebml::put_float(a, id::SAMPLING_FREQUENCY, 8000.0);
+                ebml::put_uint(a, id::CHANNELS, 1);
+                ebml::put_uint(a, id::BIT_DEPTH, 16);
+            });
+        });
+    });
+    ebml::put_master(&mut seg, id::ATTACHMENTS, |b| {
+        ebml::put_master(b, id::ATTACHED_FILE, |f| {
+            ebml::put_string(f, id::FILE_NAME, "cover.png");
+            ebml::put_string(f, id::FILE_MIME_TYPE, "image/png");
+            ebml::put_binary(f, id::FILE_DATA, &png);
+            ebml::put_uint(f, id::FILE_UID, 5);
+        });
+        // without a name: ignored
+        ebml::put_master(b, id::ATTACHED_FILE, |f| {
+            ebml::put_string(f, id::FILE_MIME_TYPE, "image/png");
+            ebml::put_binary(f, id::FILE_DATA, &png);
+        });
+    });
+    ebml::put_master(&mut seg, id::CLUSTER, |c| {
+        ebml::put_uint(c, id::TIMESTAMP, 0);
+        c.extend_from_slice(&simple_block(1, 0, 0x80, &[1, 2, 3, 4]));
+    });
+    let mut file = ebml_header("matroska");
+    ebml::put_binary(&mut file, id::SEGMENT, &seg);
+    let mut d = open_mem(file);
+    let st = d.streams().to_vec();
+    assert_eq!(st.len(), 2);
+    assert_eq!((st[1].params.codec_id, st[1].params.media_type), (CodecId::Png, MediaType::Video));
+    assert!(st[1].disposition.attached_pic);
+    assert_eq!((st[1].params.width, st[1].params.height), (32, 16));
+    assert_eq!(st[1].metadata.get("filename"), Some("cover.png"));
+    let got = read_all(&mut d);
+    let pic: Vec<&Packet> = got.iter().filter(|p| p.stream_index == 1).collect();
+    assert_eq!(pic.len(), 1);
+    assert_eq!(pic[0].data, png);
+    assert!(pic[0].key);
+    assert_eq!(got.iter().filter(|p| p.stream_index == 0).count(), 1);
+}

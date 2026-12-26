@@ -1869,19 +1869,6 @@ struct MuxJob {
     size_limit: Option<u64>,
 }
 
-/// Encoder delay of an audio stream that Matroska stores as `CodecDelay`, in microseconds.
-fn codec_delay_us(s: &Stream) -> i64 {
-    let p = &s.params;
-    if !p.is_audio() || p.initial_padding == 0 || p.padding_source != fffmpeg_core::PaddingSource::Codec {
-        return 0;
-    }
-    let rate = if p.codec_id == CodecId::Opus { 48_000 } else { p.sample_rate };
-    if rate == 0 {
-        return 0;
-    }
-    p.initial_padding as i64 * 1_000_000 / rate as i64
-}
-
 fn pkt_us(p: &Packet) -> Option<i64> {
     p.dts_or_pts().map(|t| rescale(t, p.time_base, Rational::MICROS))
 }
@@ -1974,15 +1961,10 @@ impl MuxState {
                 // Containers that only store pts (Matroska) are shifted by the smallest pts, others by dts.
                 let mut first = t;
                 if self.job.pts_only {
-                    // A Matroska audio track with a codec delay may start that far below
-                    // zero: the muxer adds the delay (CodecDelay) to its timestamps.
-                    let allowed: Vec<i64> = self.streams.iter().map(|s| s.as_ref().map_or(0, codec_delay_us)).collect();
-                    let us = |p: &Packet, i: usize| {
-                        p.pts.or(p.dts).map(|v| rescale(v, p.time_base, Rational::MICROS) + allowed[i])
-                    };
-                    first = us(&p, i).unwrap_or(t);
-                    for (qi, q) in self.queues.iter().enumerate() {
-                        if let Some(v) = q.front().and_then(|p| us(p, qi)) {
+                    let us = |p: &Packet| p.pts.or(p.dts).map(|v| rescale(v, p.time_base, Rational::MICROS));
+                    first = us(&p).unwrap_or(t);
+                    for q in &self.queues {
+                        if let Some(v) = q.front().and_then(us) {
                             first = first.min(v);
                         }
                     }
@@ -2222,18 +2204,22 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         for m in o.fo.all("metadata") {
             if m.spec.is_empty() || m.spec == "g" {
                 if let Some((k, v)) = m.value.split_once('=') {
+                    // in ffmpeg's dictionary order (tags are written in it)
                     if v.is_empty() {
-                        metadata.remove(k);
+                        metadata.swap_remove(k);
                     } else {
-                        metadata.set(k, v);
+                        metadata.set_reordering(k, v);
                     }
                 }
             }
         }
         // The input's `encoder` tag is never carried over (ffmpeg drops it too).
-        metadata.remove("encoder");
+        metadata.swap_remove("encoder");
         if !o.fo.flag("bitexact") {
             metadata.set("encoder", crate::ident());
+        }
+        if let Some(t) = metadata.get_ci("creation_time").map(str::to_string) {
+            metadata.set_reordering("creation_time", t);
         }
         let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
             Some(i) if i < 0 => Vec::new(),
@@ -2257,7 +2243,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 shortest: o.fo.flag("shortest"),
                 sparse,
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
-                allow_negative_ts: o.format.name == "mp4",
+                // (Matroska moves a negative start to zero itself, in whole ticks, like ffmpeg)
+                allow_negative_ts: matches!(o.format.name, "mp4" | "lrc" | "matroska" | "webm"),
                 pts_only: matches!(o.format.name, "matroska" | "webm"),
                 primary: o.index == 0,
                 out_stop: out_stop.clone(),
@@ -2407,7 +2394,9 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                         ss_us: o.ss_us,
                         end_us: o.end_us,
                         need_key: st.media == MediaType::Video && (o.ss_us > 0 || inputs[file].seeking),
-                        cut_start: o.ss_us > 0 || inputs[file].seeking,
+                        // After an input seek ffmpeg keeps the subtitle event the demuxer
+                        // landed on (it starts before the target; the muxer shifts it to 0).
+                        cut_start: o.ss_us > 0 || (inputs[file].seeking && st.media != MediaType::Subtitle),
                         started: false,
                         out_stop: out_stops[o.index].clone(),
                         max_frames,
