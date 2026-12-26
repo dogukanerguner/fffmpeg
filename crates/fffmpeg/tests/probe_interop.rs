@@ -1,8 +1,8 @@
 //! fffprobe against the system ffprobe on material the compatibility corpus has no input
 //! for: HEVC in four containers, animated GIF, seeks in subtitle and raw AAC files.
 //!
-//! The files are made with the system ffmpeg; without it (or without its libx265 for the
-//! HEVC cases) the tests pass without checking anything.
+//! The files are made with the system ffmpeg; without an 8.1+ release of the 8 series (or without
+//! its libx265 for the HEVC cases) the tests pass without checking anything.
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -15,14 +15,21 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
+/// The tool is installed and is 8.1 or a later 8.x release: fffprobe prints the fields of
+/// those, other releases have more or fewer of them (8.0 has no `view_ids_available`).
 fn have(tool: &str) -> bool {
-    Command::new(tool)
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let Ok(o) = Command::new(tool).arg("-version").stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&o.stdout);
+    let version = text.split_whitespace().nth(2).unwrap_or("").trim_start_matches('n');
+    // 8.0 lacks `view_ids_available`, which 8.1 and fffprobe print
+    let mut parts = version.split(['.', '-']).map(|p| p.parse::<u32>().ok());
+    let usable = o.status.success() && parts.next() == Some(Some(8)) && parts.next().flatten().is_some_and(|m| m >= 1);
+    if !usable {
+        eprintln!("no {tool} 8.1 or later 8.x on this system ({version:?}): skipping the comparison");
+    }
+    usable
 }
 
 /// Runs the system ffmpeg in `d`; false when it cannot make the file (a missing encoder).

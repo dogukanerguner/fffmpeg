@@ -20,17 +20,21 @@ pub(crate) fn strip_file_url(url: &str) -> &str {
     url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(url)
 }
 
-/// The last path component.
-pub(crate) fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
+/// Where the last path component starts: behind the last `/`, on Windows behind the
+/// last `\\` or drive colon as well (as ffmpeg's `av_basename` does there).
+fn name_start(path: &str) -> usize {
+    let separator = |c: char| c == '/' || (cfg!(windows) && (c == '\\' || c == ':'));
+    path.rfind(separator).map_or(0, |i| i + 1)
 }
 
-/// The directory part of a path including the trailing `/` (empty when there is none).
+/// The last path component.
+pub(crate) fn basename(path: &str) -> &str {
+    &path[name_start(path)..]
+}
+
+/// The directory part of a path including the trailing separator (empty when there is none).
 pub(crate) fn dirname(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(i) => &path[..=i],
-        None => "",
-    }
+    &path[..name_start(path)]
 }
 
 /// Expand the single `%d` / `%0Nd` of a file name pattern the way ffmpeg does: the width
@@ -515,7 +519,8 @@ mod tests {
     #[test]
     fn tee_writes_every_output_and_survives_an_ignored_failure() {
         let dir = temp_dir("tee");
-        let d = dir.to_str().unwrap();
+        // a backslash escapes the next character in the list of outputs, as with ffmpeg
+        let d = dir.to_str().unwrap().replace('\\', "/");
         let spec = format!("{d}/a.wav|[f=wav]{d}/b.bin|[onfail=ignore]{d}/missing/c.wav");
         let desc = crate::registry().muxer_by_name("tee").expect("tee muxer");
         let mut m = create_inner(desc, &spec, &Options::new()).unwrap();
