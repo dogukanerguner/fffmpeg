@@ -593,7 +593,7 @@ mod tests {
     #[test]
     #[ignore]
     fn tmp_bench_fft() {
-        for n in [256usize, 2048, 16384] {
+        for n in [256usize, 2048, 4096, 16384, 32768, 65536] {
             let f = Fft::new(n);
             let mut rng = crate::util::Rng::new(7);
             let re0: Vec<f32> = (0..n).map(|_| rng.bipolar() as f32).collect();
