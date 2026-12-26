@@ -205,7 +205,7 @@ selected with `-c:v h264_videotoolbox`.
 **macOS and Linux**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh
+curl -fsSL --retry 3 https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh
 ```
 
 **Windows** (PowerShell)

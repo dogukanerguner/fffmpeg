@@ -134,14 +134,14 @@ jobs:
         run: |
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
-          curl -fsSL "$INSTALLER_URL" | sh
+          curl -fsSL --retry 5 "$INSTALLER_URL" | sh
           "$HOME/.local/bin/fffmpeg" -version
           "$HOME/.local/bin/fffprobe" -version
           "$HOME/.local/bin/fffmpeg" -version | head -n 1 | grep -F "version $VERSION "
 
       - name: "One-line installer: FFFMPEG_VERSION and FFFMPEG_INSTALL_DIR"
         run: |
-          curl -fsSL "$INSTALLER_URL" | FFFMPEG_VERSION="$TAG" FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/dir with space" sh
+          curl -fsSL --retry 5 "$INSTALLER_URL" | FFFMPEG_VERSION="$TAG" FFFMPEG_INSTALL_DIR="$RUNNER_TEMP/dir with space" sh
           "$RUNNER_TEMP/dir with space/fffmpeg" -version | head -n 1 | grep -F "version $VERSION "
 
       - name: "Checksums: the release's SHA256SUMS, checked without the installer"
@@ -207,7 +207,13 @@ jobs:
         shell: powershell
         run: |
           $env:LOCALAPPDATA = "$env:RUNNER_TEMP\localappdata"
-          irm $env:INSTALLER_URL | iex
+          # `irm <url> | iex`, with the download repeated when raw.githubusercontent.com
+          # answers 503 (it does now and then): this job tests the installer, not that host.
+          $script = $null
+          for ($i = 0; $i -lt 5 -and -not $script; $i++) {
+            try { $script = irm $env:INSTALLER_URL } catch { Write-Host "download failed: $_"; Start-Sleep -Seconds 5 }
+          }
+          $script | iex
           $out = & "$env:LOCALAPPDATA\Programs\fffmpeg\bin\fffmpeg.exe" -version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $out
@@ -220,7 +226,13 @@ jobs:
         run: |
           $env:FFFMPEG_VERSION = $env:TAG
           $env:FFFMPEG_INSTALL_DIR = "$env:RUNNER_TEMP\dir with space"
-          irm $env:INSTALLER_URL | iex
+          # `irm <url> | iex`, with the download repeated when raw.githubusercontent.com
+          # answers 503 (it does now and then): this job tests the installer, not that host.
+          $script = $null
+          for ($i = 0; $i -lt 5 -and -not $script; $i++) {
+            try { $script = irm $env:INSTALLER_URL } catch { Write-Host "download failed: $_"; Start-Sleep -Seconds 5 }
+          }
+          $script | iex
           $out = & "$env:FFFMPEG_INSTALL_DIR\fffmpeg.exe" -version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           $out

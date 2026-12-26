@@ -41,7 +41,12 @@ run() {
   docker run --rm -v "$DIST":/dist:ro -v "$ROOT":/repo:ro \
     -e EXPECT_ENCODERS="libopenh264 librav1e" -e REJECT_ENCODERS="libsvtav1 libx264 h264_videotoolbox" \
     -e DEBIAN_FRONTEND=noninteractive \
-    "$1" sh -c "set -eu; $2; $CHECK; $3; if [ -e /usr/bin/fffmpeg ]; then echo 'FAIL: /usr/bin/fffmpeg is left behind' >&2; exit 1; fi; echo removed"
+    "$1" sh -c "set -eu
+$2
+$CHECK
+$3
+if [ -e /usr/bin/fffmpeg ]; then echo 'FAIL: /usr/bin/fffmpeg is left behind' >&2; exit 1; fi
+echo removed"
   echo "::endgroup::"
 }
 

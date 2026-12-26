@@ -1,7 +1,7 @@
 #!/bin/sh
 # FFFmpeg installer for macOS and Linux.
 #
-#   curl -fsSL https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh
+#   curl -fsSL --retry 3 https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/install.sh | sh
 #
 # Downloads the prebuilt fffmpeg and fffprobe binaries of a GitHub release, verifies
 # their SHA-256 checksum and copies them into a directory of the current user. It never

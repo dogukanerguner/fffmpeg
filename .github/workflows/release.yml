@@ -447,6 +447,9 @@ jobs:
           for f in manifests/homebrew/fffmpeg.rb manifests/homebrew/fffmpeg-source.rb manifests/scoop/fffmpeg.json; do
             if [ -f "$f" ]; then cp "$f" extra/; fi
           done
+          # The installers as well: <release>/download/install.sh is the installer as it
+          # was at this release, on a different host than raw.githubusercontent.com.
+          cp install.sh install.ps1 extra/
           if [ -f extra/fffmpeg.json ]; then jq . extra/fffmpeg.json > /dev/null; fi
 
       - name: Release notes from CHANGELOG.md
@@ -470,7 +473,7 @@ jobs:
             echo "### Install"
             echo
             echo '```sh'
-            echo "curl -fsSL https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh    # macOS, Linux"
+            echo "curl -fsSL --retry 3 https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh | sh    # macOS, Linux"
             echo "irm https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.ps1 | iex        # Windows (PowerShell)"
             echo '```'
             echo
@@ -677,7 +680,8 @@ jobs:
           case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "FFFmpeg $VERSION" --notes-file bundle/extra/notes.md "${flags[@]}" \
-            bundle/dist/* bundle/extra/fffmpeg.rb bundle/extra/fffmpeg-source.rb bundle/extra/fffmpeg.json
+            bundle/dist/* bundle/extra/fffmpeg.rb bundle/extra/fffmpeg-source.rb bundle/extra/fffmpeg.json \
+            bundle/extra/install.sh bundle/extra/install.ps1
 
       # A release created with GITHUB_TOKEN does not raise the `release` event for other
       # workflows, so the verification of the published release is started here.
