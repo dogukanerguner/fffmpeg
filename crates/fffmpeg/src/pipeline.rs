@@ -64,7 +64,9 @@ const INPUT_KNOWN: &[&str] = &[
 /// Options of ffmpeg that are accepted and do nothing here, because what they tune does
 /// not exist in this program or cannot change the result: queue sizes and thread counts
 /// of ffmpeg's own scheduler, CPU feature overrides, the gate for experimental codecs
-/// (nothing here is behind it), hardware device selection.
+/// (nothing here is behind it), hardware device selection. `-copytb` and `-qphist` change
+/// nothing in ffmpeg 8 either (the muxers choose their time bases themselves), and
+/// `-muxpreload` is only read by its MPEG program stream muxer.
 const NO_OPS: &[&str] = &[
     "thread_queue_size",
     "max_muxing_queue_size",
@@ -83,6 +85,9 @@ const NO_OPS: &[&str] = &[
     "ignore_unknown",
     "stdin",
     "hide_banner",
+    "copytb",
+    "qphist",
+    "muxpreload",
 ];
 
 /// Options of ffmpeg that are accepted but not implemented: each use is answered with a
@@ -92,25 +97,17 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "display_hflip",
     "display_vflip",
     "isync",
-    "muxdelay",
-    "muxpreload",
-    "copytb",
     "frame_drop_threshold",
     "autoscale",
     "force_fps",
     "copy_unknown",
     "benchmark_all",
-    "max_error_rate",
     "debug_ts",
     "print_graphs",
-    "qphist",
     "dump",
     "hex",
     "recast_media",
-    "fix_sub_duration",
     "sdp_file",
-    "abort_on",
-    "vstats",
 ];
 
 /// Bitstream filters ffmpeg applies by itself where they are needed, as the muxers here
@@ -185,7 +182,6 @@ const OUTPUT_KNOWN: &[&str] = &[
     "avoid_negative_ts",
     "strict",
     "copytb",
-    "muxdelay",
     "muxpreload",
     "bsf",
     "q",
@@ -288,6 +284,9 @@ pub struct Shared {
     /// The first output has a video stream, and whether it is a stream copy.
     pub has_video: AtomicBool,
     pub video_copy: AtomicBool,
+    /// Exit status of a run whose outputs are complete, but which ffmpeg does not call a
+    /// success: too many decoding errors, `-abort_on`.
+    pub late_code: std::sync::atomic::AtomicU8,
     /// `-vstats_file`: one line per encoded video frame.
     pub vstats: Mutex<Option<std::fs::File>>,
     /// Why the run failed, in ffmpeg's words, with its exit status.
@@ -1553,6 +1552,9 @@ struct CopyRoute {
     count: u64,
     sub: Option<(CodecId, CodecId)>,
     sub_counter: u64,
+    /// `-fix_sub_duration`: a cue ends where the next one begins, so each waits for it.
+    fix_sub: bool,
+    held: Option<Packet>,
     /// Priming samples the first packet is to be marked with.
     skip: u32,
     /// Its container leaves out a packet that is priming as a whole (edit list).
@@ -1627,6 +1629,17 @@ impl CopyRoute {
             p.data = convert_subtitle(from, to, &p.data, self.sub_counter)?;
             self.sub_counter += 1;
         }
+        if self.fix_sub {
+            let next = p.pts.map(|t| (t, p.time_base));
+            let Some(mut cue) = self.held.replace(p) else { return Ok(true) };
+            if let (Some(at), Some((next, tb))) = (cue.pts, next) {
+                let gap = rescale(next, tb, cue.time_base) - at;
+                if gap >= 0 && cue.duration > gap {
+                    cue.duration = gap;
+                }
+            }
+            p = cue;
+        }
         p.skip_samples = std::mem::take(&mut self.skip);
         if p.skip_samples > 0 && self.skip_hides {
             p.discard = p.pts.is_some_and(|t| t + p.duration <= 0);
@@ -1641,6 +1654,10 @@ impl Drop for CopyRoute {
     /// The muxer has to learn that a copied stream is over (for `-shortest`, and to stop
     /// waiting for it when it interleaves).
     fn drop(&mut self) {
+        if let Some(mut cue) = self.held.take() {
+            cue.stream_index = self.out_index;
+            let _ = self.tx.send(Batch::One(MuxMsg::Packet(cue)));
+        }
         let _ = self.tx.send(Batch::One(MuxMsg::End(self.out_index, None)));
     }
 }
@@ -1829,6 +1846,12 @@ fn slice_blocks(blocks: &mut Vec<u32>, start: usize, len: usize) {
     *blocks = kept;
 }
 
+/// A share between 0 and 1 as C's `%g` prints it.
+fn six_digits(v: f64) -> String {
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 struct DecJob {
     label: String,
     stream: Stream,
@@ -1838,6 +1861,8 @@ struct DecJob {
     cut_us: i64,
     /// `-xerror`: a packet that cannot be decoded ends the run.
     strict: bool,
+    /// `-max_error_rate`: the share of packets that may fail before the run is no success.
+    max_error_rate: f64,
     /// `-r` as an input option: frame `n` is shown at `n / rate`.
     force_rate: Option<Rational>,
     /// Where the audio of the stream ends, in samples on the shifted timeline, when
@@ -2118,9 +2143,6 @@ fn run_decoder(
                 if errors <= 5 {
                     log_warn!("[{}] error while decoding: {e}", job.label);
                 }
-                if decoded == 0 && errors >= 200 {
-                    return Err(Error::invalid(format!("{}: decoding failed for every packet ({e})", job.label)));
-                }
                 continue;
             }
             Err(e) => return Err(e),
@@ -2169,6 +2191,7 @@ fn run_decoder(
         loop {
             match dec.receive_frame() {
                 Ok(f) => {
+                    decoded += 1;
                     if hidden(&f, &mut unseen) {
                         continue;
                     }
@@ -2183,6 +2206,7 @@ fn run_decoder(
                     }
                 }
                 Err(Error::InvalidData(_)) | Err(Error::Unsupported(_)) => {
+                    errors += 1;
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
                     guard += 1;
                     if guard > 1000 {
@@ -2191,6 +2215,21 @@ fn run_decoder(
                 }
                 Err(_) => break,
             }
+        }
+    }
+    if errors > 0 {
+        let rate = errors as f64 / (errors + decoded) as f64;
+        if rate > job.max_error_rate {
+            crate::log::emit(
+                crate::log::FATAL,
+                &format!(
+                    "{} Decode error rate {} exceeds maximum {}",
+                    crate::fail::ctx(&job.label),
+                    six_digits(rate),
+                    six_digits(job.max_error_rate)
+                ),
+            );
+            shared.late_code.store(69, Ordering::SeqCst);
         }
     }
     if let Some(p) = pending.take() {
@@ -3338,6 +3377,9 @@ struct MuxJob {
     primary: bool,
     out_stop: Arc<AtomicI64>,
     size_limit: Option<u64>,
+    /// `-abort_on empty_output` / `empty_output_stream`.
+    abort_empty: bool,
+    abort_empty_stream: bool,
 }
 
 fn pkt_us(p: &Packet) -> Option<i64> {
@@ -3411,6 +3453,9 @@ impl MuxState {
                 "{} Output file is empty, nothing was encoded(check -ss / -t / -frames parameters if used)",
                 crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name))
             );
+            if self.job.abort_empty {
+                shared.late_code.store(234, Ordering::SeqCst);
+            }
             self.empty = true;
             self.header_written = true;
             return Ok(());
@@ -3733,10 +3778,27 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
     for e in m.ended.iter_mut() {
         *e = true;
     }
+    if m.job.abort_empty_stream && !shared.failed.load(Ordering::SeqCst) && m.streams.iter().any(|s| s.is_none()) {
+        crate::log::emit(
+            crate::log::FATAL,
+            &format!("{} Empty output stream", crate::fail::ctx(&format!("out#{}/{}", m.job.index, m.job.format_name))),
+        );
+        shared.late_code.store(234, Ordering::SeqCst);
+    }
     m.try_header(true, shared)?;
     m.write_ready(true, shared)?;
     if !m.empty {
         m.job.muxer.write_trailer().map_err(|e| annotate(&m.job.url, e))?;
+    }
+    if !m.empty && m.written == 0 && !shared.failed.load(Ordering::SeqCst) {
+        // streams were set up, but nothing came
+        log_warn!(
+            "{} Output file is empty, nothing was encoded(check -ss / -t / -frames parameters if used)",
+            crate::fail::ctx(&format!("out#{}/{}", m.job.index, m.job.format_name))
+        );
+        if m.job.abort_empty {
+            shared.late_code.store(234, Ordering::SeqCst);
+        }
     }
     let _ = m.job.video_stream;
     log_verbose!("[{}] wrote {} packets, {} bytes of payload", m.job.url, m.written, m.bytes);
@@ -3983,7 +4045,12 @@ fn run_plan(
 ) -> Result<Summary> {
     let dry_run = cl.global_flag("plan");
     let shared = shared.clone();
-    if let Some(path) = cl.global("vstats_file") {
+    let vstats_name = fffmpeg_core::timefmt::strftime_now("vstats_%H%M%S.log");
+    let vstats_file = match cl.global("vstats_file") {
+        None if cl.global_flag("vstats") => Some(vstats_name.as_str()),
+        named => named,
+    };
+    if let Some(path) = vstats_file {
         *shared.vstats.lock().unwrap() = Some(std::fs::File::create(path)?);
     }
     let Plan { outputs, graphs } = plan;
@@ -4013,6 +4080,7 @@ fn run_plan(
         .max()
         .unwrap_or(0);
     let mux_cap = if biggest_picture == 0 { 256 } else { ((8 << 20) / biggest_picture).clamp(2, 256) };
+    let abort_on = |flag: &str| cl.globals("abort_on").iter().any(|v| v.split(['+', ',']).any(|f| f.trim() == flag));
     for o in &outputs {
         setup.set(o.index);
         let (tx, rx) = batch_channel::<MuxMsg>(mux_cap);
@@ -4022,6 +4090,12 @@ fn run_plan(
         if take_fflags(&mut mopts, false) || o.fo.flag("bitexact") {
             // the muxers know the flag under its own name
             mopts.set("bitexact", "1");
+        }
+        if let (Some(us), false) =
+            (mopts.get("max_delay").and_then(|v| v.parse::<f64>().ok()), mopts.contains("muxdelay"))
+        {
+            // libavformat's name for the same thing, in microseconds
+            mopts.set("muxdelay", (us / 1e6).to_string());
         }
         if let Some(v) = o.fo.get("r") {
             if !mopts.contains("framerate") {
@@ -4164,6 +4238,8 @@ fn run_plan(
                 primary: o.index == 0,
                 out_stop: out_stop.clone(),
                 size_limit: o.fo.get("fs").and_then(parse_size),
+                abort_empty: abort_on("empty_output"),
+                abort_empty_stream: abort_on("empty_output_stream"),
             },
             rx,
         ));
@@ -4390,6 +4466,8 @@ fn run_plan(
                         count: 0,
                         sub: st.sub_from.map(|f| (f, st.codec_id)),
                         sub_counter: 0,
+                        fix_sub: st.sub_from.is_some() && inputs[file].opts.flag("fix_sub_duration"),
+                        held: None,
                         skip: if o.format.name == "framecrc" && !inputs[file].seeking {
                             src.params.initial_padding
                         } else {
@@ -4467,7 +4545,7 @@ fn run_plan(
                     let job = EncJob {
                         label: format!("out#{}:{}/{}", o.index, si, enc.name),
                         file_index: o.index,
-                        vstats: st.media == MediaType::Video && cl.global("vstats_file").is_some(),
+                        vstats: st.media == MediaType::Video && vstats_file.is_some(),
                         out_index: si,
                         media: st.media,
                         desc: enc,
@@ -4716,6 +4794,7 @@ fn run_plan(
                 trim_start: inp.seeking,
                 cut_us: inp.cut_us,
                 strict: cl.global_flag("xerror"),
+                max_error_rate: cl.global("max_error_rate").and_then(|v| v.parse().ok()).unwrap_or(2.0 / 3.0),
                 force_rate: inp.force_rate,
                 audio_end,
                 drop_pictures: drop_pictures.contains(&(f, s)),

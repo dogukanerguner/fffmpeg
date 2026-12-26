@@ -574,7 +574,8 @@ fn main() -> ExitCode {
             if sum.decode_errors > 0 {
                 fffmpeg::log_warn!("{} packets could not be decoded", sum.decode_errors);
             }
-            ExitCode::SUCCESS
+            // the outputs are written, but not to be called a success
+            ExitCode::from(shared.late_code.load(Ordering::SeqCst))
         }
         Err(e) => {
             let f = shared.failure.lock().unwrap().take().unwrap_or_else(|| fffmpeg::fail::Failure::plain(&e));
