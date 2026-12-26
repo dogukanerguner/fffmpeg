@@ -13,7 +13,12 @@ impl Ctx {
     #[inline(always)]
     fn diagonal<const IL: bool>(&self, list: usize, idx: usize, w: usize) -> (i8, Mv) {
         let rc = &self.ref_cache[list];
-        let c = rc[idx - 8 + w];
+        // Volatile only to keep this a load of one byte. The entry was stored as a
+        // byte; merged with the load of a neighbouring entry (the compiler does that
+        // for the left neighbour of a 16x16 partition, three bytes on) it would span
+        // two stores, and such a load waits until both have left the store buffer.
+        // SAFETY: a plain read through a valid reference.
+        let c = unsafe { std::ptr::read_volatile(&rc[idx - 8 + w]) };
         if c != REF_UNAVAILABLE {
             (c, self.mv_cache[list][idx - 8 + w])
         } else if IL && self.left_mix != 0 && idx >= 20 && idx & 7 == 4 && rc[11] != REF_UNAVAILABLE {
