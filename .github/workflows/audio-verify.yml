@@ -78,7 +78,9 @@ jobs:
         if: always()
         run: |
           cargo test --release -p fffmpeg --test audio_cli --no-fail-fast > cli.log 2>&1 || true
-          grep -E "audiocmp|test result|FAILED|panicked" -A3 cli.log | cut -c1-400 | head -n 300
+          grep -E "audiocmp (summary|note)|test result|FAILED|panicked" -A3 cli.log | cut -c1-400 | head -n 60
+          grep -E "audiocmp" cli.log | grep -v -E ": identical|same length|audiocmp (summary|note)" | cut -c1-500 | head -n 200 || true
+          echo "trimming and reports: identical $(grep -c 'audiocmp.*: identical' cli.log), same length $(grep -c 'same length' cli.log), other $(grep 'audiocmp' cli.log | grep -v -c -E ': identical|same length|audiocmp (summary|note)')"
       - name: Verdict
         if: always()
         run: |
