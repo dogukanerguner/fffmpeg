@@ -23,6 +23,8 @@ enum Mode {
     ThreeGp,
     ThreeG2,
     F4v,
+    /// Smooth Streaming (`.ismv` / `.isma`): always fragmented.
+    Ismv,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -111,10 +113,35 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     Ok(Box::new(Mp4Muxer::new(out, opts)?))
 }
 
+/// Muxer factories for the `-f` names that select a flavour whatever the file is called.
+macro_rules! flavour_factory {
+    ($($fn_name:ident => $name:literal),* $(,)?) => {$(
+        pub fn $fn_name(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
+            Ok(Box::new(Mp4Muxer::with_flavour(out, opts, Some($name))?))
+        }
+    )*};
+}
+flavour_factory!(
+    create_mov => "mov",
+    create_ipod => "m4a",
+    create_3gp => "3gp",
+    create_3g2 => "3g2",
+    create_psp => "mp4",
+    create_f4v => "f4v",
+    create_ismv => "ismv",
+);
+
 impl Mp4Muxer {
     pub fn new(out: Output, opts: &Options) -> Result<Mp4Muxer> {
+        Mp4Muxer::with_flavour(out, opts, None)
+    }
+
+    /// `flavour` is the file type to write (`mov`, `m4a`, `3gp`, `ismv`, ...) when `-f`
+    /// named one; otherwise the file extension decides.
+    pub fn with_flavour(out: Output, opts: &Options, flavour: Option<&str>) -> Result<Mp4Muxer> {
         // The flavour follows the file extension; `brand=qt  ` forces QuickTime.
-        let mode = match extension_of(out.name()).as_str() {
+        let ext = extension_of(out.name());
+        let mode = match flavour.unwrap_or(ext.as_str()) {
             _ if opts.get("brand") == Some("qt  ") => Mode::Mov,
             "mov" | "qt" => Mode::Mov,
             "m4a" | "m4b" => Mode::M4a,
@@ -122,6 +149,7 @@ impl Mp4Muxer {
             "3gp" => Mode::ThreeGp,
             "3g2" => Mode::ThreeG2,
             "f4v" => Mode::F4v,
+            "ismv" | "isma" => Mode::Ismv,
             _ => Mode::Mp4,
         };
         let mut flags = Flags::default();
@@ -178,11 +206,16 @@ impl Mp4Muxer {
                 flags.fragmented = true;
             }
         }
-        if !out.is_seekable() && !flags.fragmented {
-            // A progressive file needs to patch the mdat size: fall back to fragments on pipes.
+        if mode == Mode::Ismv && !flags.fragmented {
+            // Smooth Streaming files are always fragmented.
             flags.fragmented = true;
             flags.frag_keyframe = true;
-            flags.default_base_moof = true;
+            flags.separate_moof = true;
+        }
+        if !out.is_seekable() && !out.is_null() && !flags.fragmented {
+            // A progressive file has to go back and patch the size of its mdat box. Like
+            // ffmpeg, refuse instead of silently writing a different kind of file.
+            return Err(Error::arg("muxer does not support non seekable output"));
         }
         if flags.fragmented {
             flags.faststart = false;
@@ -238,6 +271,7 @@ impl Mp4Muxer {
             Mode::ThreeGp => (*b"3gp4", vec![b"3gp4", b"isom"]),
             Mode::ThreeG2 => (*b"3g2a", vec![b"3g2a", b"isom"]),
             Mode::F4v => (*b"f4v ", vec![b"f4v ", b"isom", b"iso2", b"avc1", b"mp41"]),
+            Mode::Ismv => (*b"isml", vec![b"isml", b"piff"]),
             Mode::Mp4 => {
                 if frag {
                     (*b"isom", vec![b"isom", b"iso6", b"iso2", b"avc1", b"mp41"])

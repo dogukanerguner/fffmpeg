@@ -890,6 +890,7 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let mut loop_offset_us = 0i64;
     let mut pass_end_us = 0i64;
     let mut loops_left = inp.loops;
+    let mut discont = crate::discont::Discontinuity::new(inp.format.name, n);
     let wall_start = Instant::now();
     loop {
         if shared.stop.load(Ordering::Relaxed) || done.iter().all(|d| *d) {
@@ -920,6 +921,7 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
         let off = rescale(inp.ts_offset_us + loop_offset_us, Rational::MICROS, pkt.time_base);
         pkt.pts = pkt.pts.map(|t| t + off);
         pkt.dts = pkt.dts.map(|t| t + off);
+        discont.apply(&mut pkt, inp.streams[si].media_type());
         let ts_us = pkt.dts_or_pts().map(|t| rescale(t, pkt.time_base, Rational::MICROS));
         if let Some(ts) = ts_us {
             let end = ts + rescale(pkt.duration.max(0), pkt.time_base, Rational::MICROS);
@@ -2148,7 +2150,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     let plan = build_plan(reg, cl, &inputs)?;
     let dry_run = cl.global_flag("plan");
     for o in &plan.outputs {
-        if !dry_run {
+        // The null muxer writes nowhere: its name (`-`, `/dev/null`, `NUL`) is never a file.
+        if !dry_run && o.format.name != "null" {
             confirm_overwrite(&o.url, cl)?;
         }
     }
@@ -2237,7 +2240,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                 shortest: o.fo.flag("shortest"),
                 sparse,
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
-                allow_negative_ts: o.format.name == "mp4",
+                allow_negative_ts: matches!(o.format.name, "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "psp" | "f4v"),
                 pts_only: matches!(o.format.name, "matroska" | "webm"),
                 primary: o.index == 0,
                 out_stop: out_stop.clone(),

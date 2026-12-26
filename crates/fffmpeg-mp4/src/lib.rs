@@ -62,8 +62,31 @@ const CODECS: &[CodecId] = &[
 
 /// Register everything this crate provides.
 pub fn register(reg: &mut Registry) {
+    // The `-f` names that fix the flavour of the file whatever its name is. They come first
+    // so that muxer lookups by name find them; demuxer lookups fall through to `mp4` below.
+    let flavours: [(&'static str, &'static str, &'static [&'static str], fffmpeg_core::registry::CreateMuxerFn); 7] = [
+        ("mov", "QuickTime / MOV", &[], mux::create_mov),
+        ("ipod", "iPod H.264 MP4 (MPEG-4 Part 14)", &[], mux::create_ipod),
+        ("3gp", "3GP (3GPP file format)", &[], mux::create_3gp),
+        ("3g2", "3GP2 (3GPP2 file format)", &[], mux::create_3g2),
+        ("psp", "PSP MP4 (MPEG-4 Part 14)", &["psp"], mux::create_psp),
+        ("f4v", "F4V Adobe Flash Video", &[], mux::create_f4v),
+        ("ismv", "ISMV/ISMA (Smooth Streaming)", &["ismv", "isma"], mux::create_ismv),
+    ];
+    for (name, long_name, extensions, create) in flavours {
+        reg.add_format(FormatDesc {
+            extensions,
+            muxer: Some(create),
+            default_video: CodecId::H264,
+            default_audio: CodecId::Aac,
+            default_subtitle: CodecId::MovText,
+            codecs: CODECS,
+            global_header: true,
+            ..FormatDesc::new(name, long_name)
+        });
+    }
     reg.add_format(FormatDesc {
-        aliases: &["mov", "m4a", "m4v", "3gp", "3g2", "ipod", "ismv", "mj2", "psp", "f4v"],
+        aliases: &["mov", "m4a", "3gp", "3g2", "ipod", "ismv", "mj2", "psp", "f4v"],
         extensions: &["mp4", "m4a", "m4v", "mov", "3gp", "3g2", "m4b", "f4v"],
         probe: Some(demux::probe),
         demuxer: Some(demux::open),

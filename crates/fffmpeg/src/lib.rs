@@ -6,6 +6,7 @@
 pub mod chunked;
 pub mod cli;
 pub mod concat;
+pub mod discont;
 pub mod gopdec;
 pub mod graph;
 pub mod lavfi;
