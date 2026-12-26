@@ -21,7 +21,7 @@ pub struct Delogo {
 fn eval_int(o: &Options, name: &str) -> Result<i64> {
     let Some(s) = opt(o, &[name]) else {
         flog::log(flog::ERROR, "delogo", &format!("Option {name} was not set."));
-        return Err(Error::arg(format!("delogo: Option {name} was not set.")));
+        return Err(Error::arg("delogo: a required option is missing (see the message above)"));
     };
     let e = Expr::parse(s, &["x", "y", "w", "h", "n", "t"])
         .map_err(|e| Error::arg(format!("delogo: Error when parsing the expression '{s}' for {name}: {e}")))?;
@@ -96,7 +96,7 @@ impl VideoFilter for Delogo {
             || self.y + self.h > input.height as i64 - 1
         {
             flog::log(flog::ERROR, "delogo", "Logo area is outside of the frame.");
-            return Err(Error::arg("delogo: Logo area is outside of the frame."));
+            return Err(Error::arg("delogo: failed to configure the filter (see the message above)"));
         }
         self.sar = if input.sar.num > 0 && input.sar.den > 0 { input.sar.reduced() } else { Rational::new(1, 1) };
         Ok(input.clone())
