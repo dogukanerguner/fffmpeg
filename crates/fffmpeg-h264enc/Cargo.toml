@@ -8,5 +8,5 @@ repository.workspace = true
 
 [dependencies]
 fffmpeg-core.workspace = true
-fffmpeg-h264 = { path = "../fffmpeg-h264", version = "0.1.0" }
-fffmpeg-h264dsp = { path = "../fffmpeg-h264dsp", version = "0.1.0" }
+fffmpeg-h264 = { path = "../fffmpeg-h264", version = "0.2.0" }
+fffmpeg-h264dsp = { path = "../fffmpeg-h264dsp", version = "0.2.0" }

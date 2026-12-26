@@ -231,9 +231,9 @@ platform from the release page and check it against `SHA256SUMS` yourself. A sys
 | Homebrew (macOS, Linux) | `brew install dogukanerguner/fffmpeg/fffmpeg` | Installs in seconds, nothing is compiled. `brew install dogukanerguner/fffmpeg/fffmpeg-source` builds from source instead (several minutes) and adds the SVT-AV1 encoder. |
 | Scoop (Windows) | `scoop bucket add fffmpeg https://github.com/dogukanerguner/fffmpeg`<br>`scoop install fffmpeg/fffmpeg` | Or without a bucket: `scoop install https://raw.githubusercontent.com/dogukanerguner/fffmpeg/main/bucket/fffmpeg.json` |
 | cargo-binstall | `cargo binstall --git https://github.com/dogukanerguner/fffmpeg fffmpeg` | Downloads the release archive of the version in `Cargo.toml` on `main`; when that version has no release yet, cargo-binstall compiles from source instead. |
-| Debian / Ubuntu | `sudo apt install ./fffmpeg_<version>_amd64.deb` (or `_arm64.deb`) | Releases after 0.1.1. Download the file from the release page. Installs to `/usr/bin`. Needs glibc 2.28 (Debian 10, Ubuntu 20.04, or later). There is no apt repository: updates are a new download. |
-| Fedora / RHEL / openSUSE | `sudo dnf install ./fffmpeg-<version>-1.x86_64.rpm` (or `.aarch64.rpm`) | Releases after 0.1.1. Same contents and limits as the `.deb`. No yum repository. |
-| Container | `docker run --rm -v "$PWD":/work ghcr.io/dogukanerguner/fffmpeg -i in.mp4 out.webm` | Releases after 0.1.1. amd64 and arm64; holds the two static binaries and nothing else (no shell). `fffprobe`: add `--entrypoint fffprobe`. |
+| Debian / Ubuntu | `sudo apt install ./fffmpeg_<version>_amd64.deb` (or `_arm64.deb`) | 0.2.0 and later. Download the file from the release page. Installs to `/usr/bin`. Needs glibc 2.28 (Debian 10, Ubuntu 20.04, or later). There is no apt repository: updates are a new download. |
+| Fedora / RHEL / openSUSE | `sudo dnf install ./fffmpeg-<version>-1.x86_64.rpm` (or `.aarch64.rpm`) | 0.2.0 and later. Same contents and limits as the `.deb`. No yum repository. |
+| Container | `docker run --rm -v "$PWD":/work ghcr.io/dogukanerguner/fffmpeg -i in.mp4 out.webm` | 0.2.0 and later. amd64 and arm64; holds the two static binaries and nothing else (no shell). `fffprobe`: add `--entrypoint fffprobe`. |
 
 The crates are not on crates.io (`cargo install fffmpeg` does not work; use the `--git` forms on this
 page), and FFFmpeg is not in homebrew-core, the Scoop main bucket, winget's community repository or
@@ -246,7 +246,7 @@ in CI with `winget validate` and a local `winget install --manifest`, but it has
 | macOS, Intel | macOS 11 or newer (hardware encode not verified) | SVT-AV1, libx264 |
 | Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
 | Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. Releases after 0.1.1 | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
 | Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
 | Windows ARM64 | none; there is no native build: the installer and Scoop install the x86-64 build, which Windows runs under emulation (tested on the Windows 11 ARM CI machine) | as Windows x86-64 |
 
@@ -354,25 +354,26 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| AMD EPYC 9V45, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 31 | 1 | 0 | 2.18× |
-| Neoverse-N2, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.46× |
+| AMD EPYC 9V74, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 30 | 2 | 0 | 2.23× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.29× |
 
-**The closest jobs on x86-64** (commit `6431c19`, shared runner, best of 7 runs; GitHub assigns
+**The closest jobs on x86-64** (commit `870c7a0`, shared runner, best of 7 runs; GitHub assigns
 the CPU model per run, so compare ratios, not seconds, between runs):
 
 | Job | ffmpeg | FFFmpeg | Speed-up |
 |---|---|---|---|
-| 720p → GIF (0.1 s job) | 0.066 s | 0.062 s | 1.06× |
-| H.264 1080p software decode, one thread | 4.33 s | 3.69 s | 1.17× |
-| H.264 1080p software decode, all cores | 2.03 s | 1.71 s | 1.18× |
-| `gblur sigma=3`, 1080p | 0.71 s | 0.50 s | 1.41× |
+| H.264 1080p software decode, one thread | 6.20 s | 5.91 s | 1.05× |
+| 720p → GIF (0.1 s job) | 0.088 s | 0.081 s | 1.08× |
+| H.264 1080p software decode, all cores | 2.59 s | 2.19 s | 1.18× |
 
 No job is 10 % or more behind ffmpeg in this run, but **on x86-64 the H.264 software decoder is
-close to ffmpeg's and its margin depends on the CPU model**: 1.02× on a Xeon 8370C, 1.04–1.10× on
-an EPYC 7763 and two other Xeons, 1.17–1.18× on this EPYC 9V45, where on AArch64 it is 1.35–1.65×.
-It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels and reference prefetching;
-what remains is CABAC parsing, about 31 % of the time and bound by dependency chains. `gblur` went
-from 0.60× to 1.2–1.5× with its x86 kernels.
+only a little ahead of ffmpeg's and its margin depends on the CPU model.** Measured against ffmpeg
+8.0.1 in the same job on seven runner CPU models: 1.07–1.27× on one thread and 1.10–1.23× on all
+cores (EPYC 9V74 lowest, EPYC 9V45 highest; the table run above, on a 9V74, shows 1.05×). On
+AArch64 it is 1.4–1.7×. It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels;
+CABAC residual parsing is 32 % of the time, already in assembly and bound by a bit-serial
+dependency chain, and nothing else is above 10 %. Peak memory with many threads is about 1.2×
+ffmpeg's (128–135 MB against 108 MB at 10 threads on macOS).
 
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz
