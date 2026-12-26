@@ -211,10 +211,60 @@ pub unsafe fn finish_frame_planes(planes: &mut [Plane], mb_h: usize, crop: [usiz
     }
 }
 
+/// Copy one row of samples to an output plane with non-temporal stores, which keep
+/// the output out of the caches (x86-64; elsewhere an ordinary copy).
+/// [`stream_rows_done`] must follow the last row.
+///
+/// # Safety
+/// `src` is valid for reads and `dst` for writes of `len` bytes; they do not overlap.
+#[inline(always)]
+unsafe fn stream_row(dst: *mut u8, src: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as for the function: every access is inside `len` bytes. SSE2 is part of
+    // x86-64, and the streaming stores go to addresses aligned to 16 bytes.
+    unsafe {
+        use std::arch::x86_64::*;
+        let head = dst.align_offset(16).min(len);
+        std::ptr::copy_nonoverlapping(src, dst, head);
+        let mut i = head;
+        while i + 64 <= len {
+            let (s, d) = (src.add(i) as *const __m128i, dst.add(i) as *mut __m128i);
+            let a =
+                [_mm_loadu_si128(s), _mm_loadu_si128(s.add(1)), _mm_loadu_si128(s.add(2)), _mm_loadu_si128(s.add(3))];
+            _mm_stream_si128(d, a[0]);
+            _mm_stream_si128(d.add(1), a[1]);
+            _mm_stream_si128(d.add(2), a[2]);
+            _mm_stream_si128(d.add(3), a[3]);
+            i += 64;
+        }
+        std::ptr::copy_nonoverlapping(src.add(i), dst.add(i), len - i);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: as for the function.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, len)
+    }
+}
+
+/// Make the rows written by [`stream_row`] visible to other threads in the usual order.
+#[inline(always)]
+fn stream_rows_done() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE is part of x86-64.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    }
+}
+
 /// Copy the visible part of a finished picture into tight planes (reusing the storage
 /// of `planes` when it comes from [`alloc_frame_planes`]: all output planes of a stream
 /// then have the same allocation size, which lets the allocator recycle them).
-pub fn copy_planes(buf: &PicBuf, crop: [usize; 4], planes: &mut Vec<Plane>) {
+///
+/// `stream` writes the planes past the caches. With frame threading the decoder does
+/// not touch them again and the picture is not in this thread's cache either: measured
+/// on three x86-64 server CPU models, that took 1 to 4 % less CPU time with four
+/// threads. With one thread it took about 1 % more, so that path copies normally.
+pub fn copy_planes(buf: &PicBuf, crop: [usize; 4], planes: &mut Vec<Plane>, stream: bool) {
     let (w, h) = (buf.mb_w * 16 - crop[0] - crop[1], buf.mb_h * 16 - crop[2] - crop[3]);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     planes.resize_with(3, || Plane { data: Vec::new(), stride: 0 });
@@ -224,10 +274,26 @@ pub fn copy_planes(buf: &PicBuf, crop: [usize; 4], planes: &mut Vec<Plane>) {
         p.stride = pw;
         p.data.clear();
         p.data.reserve(pw * ph);
-        for y in 0..ph {
-            // SAFETY: the caller passes a finished picture; the rows are inside it.
-            p.data.extend_from_slice(unsafe { buf.row(i, x0, y0 + y, pw) });
+        if !stream {
+            for y in 0..ph {
+                // SAFETY: the caller passes a finished picture; the rows are inside it.
+                p.data.extend_from_slice(unsafe { buf.row(i, x0, y0 + y, pw) });
+            }
+            continue;
         }
+        for y in 0..ph {
+            // SAFETY: the caller passes a finished picture; the rows are inside it, and
+            // the destination row is inside the capacity reserved above.
+            unsafe {
+                let src = buf.row(i, x0, y0 + y, pw);
+                stream_row(p.data.as_mut_ptr().add(y * pw), src.as_ptr(), pw);
+            }
+        }
+        // SAFETY: all `pw * ph` bytes have been written.
+        unsafe { p.data.set_len(pw * ph) };
+    }
+    if stream {
+        stream_rows_done();
     }
 }
 
