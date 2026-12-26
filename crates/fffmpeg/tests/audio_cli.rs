@@ -320,14 +320,39 @@ fn time_limits_of_compressed_inputs_match_ffmpeg() {
 }
 
 /// The report of a `loudnorm` run as ffmpeg and fffmpeg print it to stderr.
+const NOT_FINISHED: &str = "did not finish within two minutes";
+
 fn loudnorm_report(bin: &str, input: &str, filter: &str, summary: bool) -> Result<String, String> {
-    let o = Command::new(bin)
+    let mut child = Command::new(bin)
         .args(["-hide_banner", "-nostats", "-v", "info", "-i", input, "-af", filter, "-f", "null", "-"])
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let err = String::from_utf8_lossy(&o.stderr).replace("\r\n", "\n");
-    if !o.status.success() {
+    let mut pipe = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut text);
+        text
+    });
+    // a few seconds of sound take well under a second; a program that is still at it
+    // after minutes will not finish
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None if start.elapsed() > std::time::Duration::from_secs(120) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(NOT_FINISHED.to_string());
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    };
+    let err = String::from_utf8_lossy(&reader.join().unwrap()).replace("\r\n", "\n");
+    if !status.success() {
         return Err(err.trim().lines().last().unwrap_or("failed").to_string());
     }
     let cut = |from: &str, to: &str| -> Option<String> {
@@ -399,6 +424,11 @@ fn loudnorm_reports_match_ffmpeg() {
                     (Ok(a), Ok(b)) => {
                         r.text(&format!("{name}, {target}, {what}"), &a, &b, required);
                         Some(b)
+                    }
+                    // an ffmpeg that hangs on a case is no measure for it
+                    (Ok(_), Err(e)) if e == NOT_FINISHED => {
+                        log(&format!("audiocmp note: {name}, {target}, {what}: ffmpeg {e}; fffmpeg did; skipped"));
+                        None
                     }
                     (a, b) => {
                         r.text(&format!("{name}, {target}, {what}"), &format!("{a:?}"), &format!("{b:?}"), true);
