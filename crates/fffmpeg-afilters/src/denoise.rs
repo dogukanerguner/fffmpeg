@@ -216,8 +216,9 @@ impl Afftdn {
             let mut pos = 0;
             while ch.input.len() - pos >= n {
                 let frame = &ch.input[pos..pos + n];
-                for i in 0..n {
-                    self.re[i] = frame[i] * self.window[i];
+                // (slices walked in step from here on: loops the compiler vectorises)
+                for ((r, x), w) in self.re.iter_mut().zip(frame).zip(&self.window) {
+                    *r = x * w;
                 }
                 self.im.fill(0.0);
                 self.fft.forward(&mut self.re, &mut self.im);
@@ -229,17 +230,19 @@ impl Afftdn {
                     ch.sampled_frames += 1;
                 }
 
-                for k in 0..bins {
-                    let p = self.re[k] * self.re[k] + self.im[k] * self.im[k];
-                    let lambda = ch.noise[k].max(1e-30);
+                let spectrum = self.re[..bins].iter().zip(&self.im[..bins]);
+                let state = ch.noise[..bins].iter().zip(&mut ch.prev[..bins]).zip(&mut ch.smooth[..bins]);
+                for (((re, im), ((noise, prev), smooth)), gain) in spectrum.zip(state).zip(&mut self.gain[..bins]) {
+                    let p = re * re + im * im;
+                    let lambda = noise.max(1e-30);
                     // The noise power is over-estimated (x2.5) so that isolated noise
                     // peaks do not open the gain ("musical noise").
                     let gamma = p / (lambda * 2.5);
-                    let xi = alpha * ch.prev[k] + (1.0 - alpha) * (gamma - 1.0).max(0.0);
+                    let xi = alpha * *prev + (1.0 - alpha) * (gamma - 1.0).max(0.0);
                     let g = (xi / (1.0 + xi)).max(g_min);
-                    ch.prev[k] = (g * g * gamma).min(1e12);
-                    self.gain[k] = g;
-                    ch.smooth[k] += 0.2 * (p - ch.smooth[k]);
+                    *prev = (g * g * gamma).min(1e12);
+                    *gain = g;
+                    *smooth += 0.2 * (p - *smooth);
                 }
                 if self.track_noise {
                     // Follow the smoothed spectrum: quickly downwards, slowly upwards, and
@@ -285,18 +288,21 @@ impl Afftdn {
                         }
                     }
                 }
-                for k in 0..bins {
-                    let g = self.gain[k];
-                    self.re[k] *= g;
-                    self.im[k] *= g;
-                    if k > 0 && k < n - k {
-                        self.re[n - k] *= g;
-                        self.im[n - k] *= g;
-                    }
+                // bin `k` and its mirror `n - k` take the same gain
+                let (re_lo, re_hi) = self.re.split_at_mut(bins);
+                let (im_lo, im_hi) = self.im.split_at_mut(bins);
+                for ((r, i), g) in re_lo.iter_mut().zip(im_lo.iter_mut()).zip(&self.gain[..bins]) {
+                    *r *= g;
+                    *i *= g;
+                }
+                let mirrored = re_hi.iter_mut().rev().zip(im_hi.iter_mut().rev());
+                for ((r, i), g) in mirrored.zip(&self.gain[1..bins]) {
+                    *r *= g;
+                    *i *= g;
                 }
                 self.fft.inverse(&mut self.re, &mut self.im);
-                for i in 0..n {
-                    ch.ola[i] += self.re[i] * self.window[i] * norm;
+                for ((o, r), w) in ch.ola.iter_mut().zip(&self.re).zip(&self.window) {
+                    *o += r * w * norm;
                 }
                 ch.ready.extend_from_slice(&ch.ola[..hop]);
                 ch.ola.copy_within(hop.., 0);

@@ -46,8 +46,15 @@ impl VolumeStats {
     /// Add samples (quantised to 16 bit, rounding to nearest, clipping).
     pub fn add(&mut self, x: &[f32]) {
         for &v in x {
-            let s = (v * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i32;
+            let s = fffmpeg_core::sample::rint_clamped((v * 32768.0) as f64, -32768.0, 32767.0);
             self.histogram[(s + 32768) as usize] += 1;
+        }
+    }
+
+    /// Add 16-bit samples as they are.
+    pub fn add_s16(&mut self, x: &[i16]) {
+        for &v in x {
+            self.histogram[(v as i32 + 32768) as usize] += 1;
         }
     }
 
@@ -120,20 +127,45 @@ impl VolumeStats {
     }
 }
 
+/// `volumedetect`: the frames pass as they are; 16-bit audio is counted without a
+/// detour through floating point (ffmpeg measures 16-bit samples).
 struct VolumeDetect {
     stats: VolumeStats,
+    done: bool,
 }
 
-impl Dsp for VolumeDetect {
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
-        for c in ch.iter() {
-            self.stats.add(c);
-        }
+impl Filter for VolumeDetect {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
     }
-    fn finish(&mut self) {
-        for l in self.stats.report() {
-            eprintln!("[Parsed_volumedetect_0 @ 0x0] {l}");
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        Ok(vec![audio_inputs(inputs, 1, "volumedetect")?])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        if let Frame::Audio(a) = &frame {
+            match &a.data {
+                fffmpeg_core::AudioData::S16(p) => p.iter().for_each(|c| self.stats.add_s16(c)),
+                fffmpeg_core::AudioData::F32(p) => p.iter().for_each(|c| self.stats.add(c)),
+                other => other.to_f32().iter().for_each(|c| self.stats.add(c)),
+            }
         }
+        out.push((0, frame));
+        Ok(())
+    }
+    fn flush(&mut self, _out: &mut FilterOutput) -> Result<()> {
+        if !self.done {
+            self.done = true;
+            for l in self.stats.report() {
+                eprintln!("[Parsed_volumedetect_0 @ 0x0] {l}");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -840,6 +872,20 @@ impl SilenceRemove {
         }
     }
 
+    /// Append the samples `range` of every channel (the first at stream position `pos`).
+    fn emit_block(&mut self, pos: i64, planes: &[Vec<f32>], range: std::ops::Range<usize>, out: &mut FilterOutput) {
+        let len = self.out_buf.first().map_or(0, |c| c.len());
+        if self.copy_ts && len > 0 && self.out_pos + len as i64 != pos {
+            self.flush_out(out);
+        }
+        if self.out_buf.first().map_or(true, |c| c.is_empty()) {
+            self.out_pos = pos;
+        }
+        for (b, c) in self.out_buf.iter_mut().zip(planes) {
+            b.extend_from_slice(&c[range.clone()]);
+        }
+    }
+
     fn flush_out(&mut self, out: &mut FilterOutput) {
         let n = self.out_buf.first().map_or(0, |c| c.len());
         if n == 0 {
@@ -918,11 +964,13 @@ impl SilenceRemove {
         }
     }
 
-    fn step(&mut self, pos: i64, sample: &[f32], out: &mut FilterOutput) {
-        // channel activity against both thresholds
+    /// Channel activity of sample `i` against both thresholds: whether the start
+    /// counts it as sound, and whether the stop counts it as silence.
+    #[inline]
+    fn detect(&mut self, planes: &[Vec<f32>], i: usize) -> (bool, bool) {
         let (mut any_start, mut all_start, mut any_stop, mut all_stop) = (false, true, false, true);
-        for (l, v) in self.levels.iter_mut().zip(sample) {
-            let lev = l.push(*v);
+        for (l, c) in self.levels.iter_mut().zip(planes) {
+            let lev = l.push(c[i]);
             let a = lev > self.start_threshold;
             let b = lev > self.stop_threshold;
             any_start |= a;
@@ -933,6 +981,10 @@ impl SilenceRemove {
         let start_active = if self.start_all { all_start } else { any_start };
         // stop_mode=all: every channel must be silent; any: one silent channel suffices
         let stop_silent = if self.stop_all { !any_stop } else { !all_stop };
+        (start_active, stop_silent)
+    }
+
+    fn step(&mut self, pos: i64, sample: &[f32], (start_active, stop_silent): (bool, bool), out: &mut FilterOutput) {
         let mut phase = self.phase;
         loop {
             match phase {
@@ -1068,12 +1120,37 @@ impl Filter for SilenceRemove {
         let p = planes(&a);
         let n = a.samples();
         let mut s = vec![0f32; self.channels];
-        for i in 0..n {
-            for (d, c) in s.iter_mut().zip(p) {
-                *d = c[i];
+        let mut i = 0;
+        // samples `run..i` are sound that is copied: they go out together
+        let mut run = 0;
+        while i < n {
+            if self.phase == Phase::Copy && self.stop_periods == 0 {
+                // nothing is looked for any more: the rest passes in blocks
+                self.emit_block(self.pos, p, i..n, out);
+                self.pos += (n - i) as i64;
+                run = n;
+                break;
             }
-            self.step(self.pos, &s, out);
+            let found = self.detect(p, i);
+            if self.phase == Phase::Copy && !found.1 {
+                // sound while copying: what `step` does with it, without the call
+                self.gap_len = 0;
+                self.sound_seen = true;
+            } else {
+                if run < i {
+                    self.emit_block(self.pos - (i - run) as i64, p, run..i, out);
+                }
+                run = i + 1;
+                for (d, c) in s.iter_mut().zip(p) {
+                    *d = c[i];
+                }
+                self.step(self.pos, &s, found, out);
+            }
             self.pos += 1;
+            i += 1;
+        }
+        if run < n {
+            self.emit_block(self.pos - (n - run) as i64, p, run..n, out);
         }
         self.flush_out(out);
         Ok(())
@@ -1157,7 +1234,7 @@ fn make_silenceremove(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 fn make_volumedetect(_o: &Options) -> Result<Box<dyn Filter>> {
-    simple(VolumeDetect { stats: VolumeStats::new() })
+    Ok(Box::new(VolumeDetect { stats: VolumeStats::new(), done: false }))
 }
 
 fn make_astats(o: &Options) -> Result<Box<dyn Filter>> {
