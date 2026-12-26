@@ -344,19 +344,16 @@ pub fn tone_amplitude(x: &[f32], freq: f64, rate: f64) -> f64 {
 // ---------------------------------------------------------------------------------------
 
 pub fn ffmpeg_path() -> Option<PathBuf> {
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-        let p = PathBuf::from(dir).join("ffmpeg");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let out = Command::new("which").arg("ffmpeg").output().ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if out.status.success() && !s.is_empty() {
-        Some(PathBuf::from(s))
-    } else {
-        None
-    }
+    // the one a shell would run, as the comparisons through the command line use it
+    let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let on_path =
+        std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(exe)).find(|p| p.is_file()));
+    on_path.or_else(|| {
+        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]
+            .iter()
+            .map(|d| PathBuf::from(d).join(exe))
+            .find(|p| p.is_file())
+    })
 }
 
 fn temp_dir() -> PathBuf {
