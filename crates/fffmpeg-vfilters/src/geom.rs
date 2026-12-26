@@ -171,8 +171,10 @@ impl Filter for Crop {
         v[14] = self.yexpr.eval(v);
         v[13] = self.xexpr.eval(v);
         self.n += 1;
-        let x = (to_int(v[13]).clamp(0, (self.in_w - self.w) as i64)) & self.hmask;
-        let y = (to_int(v[14]).clamp(0, (self.in_h - self.h) as i64)) & self.vmask;
+        // The position is rounded to the nearest integer, ties to even (measured:
+        // y=0.5 -> 0, 1.5 -> 2, 2.5 -> 2), before the chroma alignment mask.
+        let x = (to_int(v[13].round_ties_even()).clamp(0, (self.in_w - self.w) as i64)) & self.hmask;
+        let y = (to_int(v[14].round_ties_even()).clamp(0, (self.in_h - self.h) as i64)) & self.vmask;
         let mut f = f;
         let (x, y) = (x as usize, y as usize);
         // Cropping in place avoids a fresh picture (and its page faults); a copy is
