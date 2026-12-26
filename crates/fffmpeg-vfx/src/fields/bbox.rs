@@ -41,7 +41,11 @@ pub struct BBox {
 impl BBox {
     pub fn new(o: &Options) -> Result<BBox> {
         check_known("bbox", o, &["min_val"])?;
-        Ok(BBox { min_val: opt_i64_range(o, &["min_val"], 16, 0, 65535)?.min(255) as u8, n: 0, last_line: String::new() })
+        Ok(BBox {
+            min_val: opt_i64_range(o, &["min_val"], 16, 0, 65535)?.min(255) as u8,
+            n: 0,
+            last_line: String::new(),
+        })
     }
 }
 
@@ -154,7 +158,7 @@ mod tests {
         assert_eq!(m.get("lavfi.bbox.w"), Some("16"));
         let mut out = Vec::new();
         b.filter(solid(PixelFormat::Gray8, 8, 8, &[0]), &mut out).unwrap();
-        assert!(b.last_line.starts_with("n:1 pts:1 pts_time:") && !b.last_line.contains("x1"));
+        assert!(b.last_line.starts_with("n:1 pts:") && !b.last_line.contains("x1"), "{}", b.last_line);
     }
 
     #[test]

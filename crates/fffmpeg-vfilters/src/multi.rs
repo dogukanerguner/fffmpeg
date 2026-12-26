@@ -80,8 +80,31 @@ fn parse_eof_action(o: &Options) -> Result<(EofAction, bool)> {
     Ok((action, util::get_bool(o, &["shortest"], false)))
 }
 
+/// The time base ffmpeg's frame synchroniser selects for two inputs: the largest one
+/// that both time bases are whole multiples of (1/10 and 1/25 give 1/50).
+pub(crate) fn common_time_base(a: Rational, b: Rational) -> Rational {
+    fn gcd(mut a: i128, mut b: i128) -> i128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a.abs()
+    }
+    if a.num <= 0 || a.den <= 0 || b.num <= 0 || b.den <= 0 {
+        return a;
+    }
+    let num = gcd(a.num as i128 * b.den as i128, b.num as i128 * a.den as i128);
+    let den = a.den as i128 * b.den as i128;
+    let g = gcd(num, den).max(1);
+    match (i64::try_from(num / g), i64::try_from(den / g)) {
+        (Ok(n), Ok(d)) if n > 0 && d > 0 => Rational::new(n, d),
+        _ => a,
+    }
+}
+
 /// Pairs every frame of the main input with the latest frame of the secondary input
-/// whose timestamp is not later (ffmpeg's "framesync" for two inputs).
+/// whose timestamp is not later (ffmpeg's "framesync" for two inputs). When the main
+/// input ends first and the action is `repeat`, its last frame goes on with every
+/// further frame of the secondary input.
 struct DualSync {
     main: VecDeque<VideoFrame>,
     sec: VecDeque<VideoFrame>,
@@ -91,6 +114,10 @@ struct DualSync {
     action: EofAction,
     shortest: bool,
     done: bool,
+    /// The last frame of the main input (kept once the input has ended).
+    last_main: Option<VideoFrame>,
+    /// Time base of the frames handed out, when it is not the main input's.
+    out_tb: Option<Rational>,
 }
 
 impl DualSync {
@@ -103,6 +130,8 @@ impl DualSync {
             action,
             shortest,
             done: false,
+            last_main: None,
+            out_tb: None,
         }
     }
     fn reset(&mut self) {
@@ -111,6 +140,7 @@ impl DualSync {
         self.cur = None;
         self.eof = [false; 2];
         self.done = false;
+        self.last_main = None;
     }
     fn push(&mut self, pad: usize, f: VideoFrame) {
         if self.done {
@@ -122,20 +152,32 @@ impl DualSync {
             self.sec.push_back(f);
         }
     }
-    /// Next main frame that can be processed, and whether `cur` applies to it.
+    /// Does the last main frame go on after the end of the main input?
+    fn has_tail(&self) -> bool {
+        self.action == EofAction::Repeat && !self.shortest
+    }
+    fn retime(&self, mut m: VideoFrame) -> VideoFrame {
+        if let Some(tb) = self.out_tb {
+            if tb != m.time_base {
+                m.pts = m.pts.map(|p| fffmpeg_core::rational::rescale(p, m.time_base, tb));
+                m.duration = 1;
+                m.time_base = tb;
+            }
+        }
+        m
+    }
+    /// Next frame that can be processed, and whether `cur` applies to it.
     fn pop(&mut self) -> Option<(VideoFrame, bool)> {
         if self.done {
             return None;
         }
         let Some(m) = self.main.front() else {
-            if self.eof[0] {
-                self.done = true;
-            }
-            return None;
+            return if self.eof[0] { self.pop_tail() } else { None };
         };
         while self.sec.front().map_or(false, |s| cmp_frames(s, m) != Ordering::Greater) {
             self.cur = self.sec.pop_front();
         }
+        let sec_over = self.eof[1] && self.sec.is_empty();
         if self.sec.is_empty() {
             if !self.eof[1] {
                 return None; // the next secondary frame decides
@@ -153,11 +195,51 @@ impl DualSync {
                 }
             }
         }
-        let m = self.main.pop_front().unwrap();
-        Some((m, self.cur.is_some()))
+        // The last main frame is needed again when the secondary input outlives the main
+        // one: hold a lone frame back until its successor or the end of the input is known.
+        if self.has_tail() && !sec_over && self.main.len() == 1 {
+            if !self.eof[0] {
+                return None;
+            }
+            self.last_main = self.main.front().cloned();
+        }
+        let m = self.main.pop_front()?;
+        Some((self.retime(m), self.cur.is_some()))
+    }
+    /// After the end of the main input: its last frame with every later secondary frame.
+    fn pop_tail(&mut self) -> Option<(VideoFrame, bool)> {
+        let Some(last) = self.last_main.as_ref().filter(|_| self.has_tail()) else {
+            self.done = true;
+            return None;
+        };
+        loop {
+            let Some(s) = self.sec.pop_front() else {
+                if self.eof[1] {
+                    self.done = true;
+                }
+                return None;
+            };
+            let later = cmp_frames(&s, last) == Ordering::Greater;
+            if later {
+                let mut m = last.clone();
+                let tb = self.out_tb.unwrap_or(m.time_base);
+                m.pts = s.pts.map(|p| fffmpeg_core::rational::rescale(p, s.time_base, tb));
+                m.time_base = tb;
+                self.cur = Some(s);
+                return Some((m, true));
+            }
+            self.cur = Some(s);
+        }
     }
     fn is_done(&self) -> bool {
-        self.done || (self.eof[0] && self.main.is_empty())
+        if self.done {
+            return true;
+        }
+        if !(self.eof[0] && self.main.is_empty()) {
+            return false;
+        }
+        // The tail goes on while the secondary input has frames.
+        !(self.has_tail() && self.last_main.is_some() && !(self.eof[1] && self.sec.is_empty()))
     }
 }
 
@@ -1323,7 +1405,11 @@ impl Filter for Blend {
         self.params.configure(a.pix_fmt, "blend")?;
         self.n = 0;
         self.sync.reset();
-        Ok(vec![a.clone()])
+        // The output runs on the time base both inputs fit in.
+        let mut l = a.clone();
+        l.time_base = common_time_base(a.time_base, b.time_base);
+        self.sync.out_tb = Some(l.time_base);
+        Ok(vec![l])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let mut f = frame.into_video()?;
@@ -2155,6 +2241,28 @@ mod tests {
         assert_eq!(reds(&out), vec![0, 0, 50, 50, 90]);
         let (_, out) = run_n("overlay", "format=rgb:shortest=1", &[main.clone(), ov.clone()]);
         assert_eq!(reds(&out), vec![0, 0, 50, 50, 90]);
+        // The secondary input outlives the main one: the last main frame goes on with every
+        // later overlay frame (timestamps rounded into the main time base); not with shortest.
+        let tb = |mut f: VideoFrame, pts: i64, den: i64| {
+            f.pts = Some(pts);
+            f.time_base = Rational::new(1, den);
+            f
+        };
+        let short: Vec<VideoFrame> =
+            (0..2).map(|i| tb(flat(PixelFormat::Rgb24, 2, 2, [0, 0, 0, 255]), i, 10)).collect();
+        let long: Vec<VideoFrame> =
+            (0..10).map(|i| tb(flat(PixelFormat::Rgba, 2, 2, [10 * i as u8 + 5, 0, 0, 255]), i, 25)).collect();
+        let (_, out) = run_n("overlay", "format=rgb", &[short.clone(), long.clone()]);
+        assert_eq!(reds(&out), vec![5, 25, 35, 45, 55, 65, 75, 85, 95]);
+        assert_eq!(out.iter().map(|(_, f)| f.pts.unwrap()).collect::<Vec<_>>(), vec![0, 1, 1, 2, 2, 2, 3, 3, 4]);
+        for args in ["format=rgb:shortest=1", "format=rgb:eof_action=endall", "format=rgb:eof_action=pass"] {
+            let (_, out) = run_n("overlay", args, &[short.clone(), long.clone()]);
+            assert_eq!(reds(&out), vec![5, 25], "{args}");
+        }
+        // blend runs on the common time base of its inputs.
+        assert_eq!(common_time_base(Rational::new(1, 10), Rational::new(1, 25)), Rational::new(1, 50));
+        assert_eq!(common_time_base(Rational::new(1, 12800), Rational::new(1, 25)), Rational::new(1, 12800));
+        assert_eq!(common_time_base(Rational::new(1001, 30000), Rational::new(1, 25)), Rational::new(1, 30000));
         // x can follow n.
         let wide: Vec<VideoFrame> = (0..3)
             .map(|i| {
