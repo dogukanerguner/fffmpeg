@@ -118,53 +118,134 @@ fn arr<const B: usize>(s: &[u8]) -> [u8; B] {
 }
 
 /// Split interleaved `B`-byte samples into planes. `data.len()` must be a multiple of `B * ch`.
+///
+/// One pass over the input for up to eight channels, a frame at a time, into buffers
+/// that are not cleared first: the compiler turns the one and two channel loops into
+/// vector code, and the wider ones write every channel of a frame while its bytes are at
+/// hand. More channels are split in runs of frames short enough to stay in the cache.
 #[inline(always)]
-fn deint<const B: usize, T: Copy + Default>(data: &[u8], ch: usize, f: impl Fn([u8; B]) -> T + Copy) -> Vec<Vec<T>> {
+fn deint<const B: usize, T: Copy>(data: &[u8], ch: usize, f: impl Fn([u8; B]) -> T + Copy) -> Vec<Vec<T>> {
     let n = data.len() / (B * ch);
     match ch {
         1 => vec![data.chunks_exact(B).map(|c| f(arr(c))).collect()],
         2 => {
-            let mut l = vec![T::default(); n];
-            let mut r = vec![T::default(); n];
-            for ((c, a), b) in data.chunks_exact(2 * B).zip(l.iter_mut()).zip(r.iter_mut()) {
-                *a = f(arr(c));
-                *b = f(arr(&c[B..]));
+            let mut l = Vec::with_capacity(n);
+            let mut r = Vec::with_capacity(n);
+            for ((c, a), b) in data.chunks_exact(2 * B).zip(l.spare_capacity_mut()).zip(r.spare_capacity_mut()) {
+                a.write(f(arr(c)));
+                b.write(f(arr(&c[B..])));
+            }
+            // SAFETY: `chunks_exact` yielded `n` frames, each wrote one element of both.
+            unsafe {
+                l.set_len(n);
+                r.set_len(n);
             }
             vec![l, r]
         }
-        _ => (0..ch).map(|c| data[c * B..].chunks(B * ch).take(n).map(|x| f(arr(x))).collect()).collect(),
+        3 => deint_frames::<B, 3, T>(data, f),
+        4 => deint_frames::<B, 4, T>(data, f),
+        5 => deint_frames::<B, 5, T>(data, f),
+        6 => deint_frames::<B, 6, T>(data, f),
+        7 => deint_frames::<B, 7, T>(data, f),
+        8 => deint_frames::<B, 8, T>(data, f),
+        _ => {
+            let mut planes: Vec<Vec<T>> = (0..ch).map(|_| Vec::with_capacity(n)).collect();
+            for run in data[..n * B * ch].chunks(RUN * B * ch) {
+                for (c, plane) in planes.iter_mut().enumerate() {
+                    plane.extend(run[c * B..].chunks(B * ch).map(|x| f(arr(x))));
+                }
+            }
+            planes
+        }
     }
 }
 
-/// Interleave planes into `B`-byte samples.
+/// Frames per run where the channels are walked one after another.
+const RUN: usize = 256;
+
+#[inline(always)]
+fn deint_frames<const B: usize, const CH: usize, T: Copy>(data: &[u8], f: impl Fn([u8; B]) -> T + Copy) -> Vec<Vec<T>> {
+    let n = data.len() / (B * CH);
+    let mut planes: Vec<Vec<T>> = (0..CH).map(|_| Vec::with_capacity(n)).collect();
+    let mut to = [std::ptr::null_mut::<T>(); CH];
+    for (p, v) in to.iter_mut().zip(planes.iter_mut()) {
+        *p = v.as_mut_ptr();
+    }
+    for (i, frame) in data.chunks_exact(B * CH).enumerate() {
+        for (c, p) in to.iter().enumerate() {
+            // SAFETY: `i < n`, the capacity of every plane, and the planes are apart.
+            unsafe { p.add(i).write(f(arr(&frame[c * B..]))) };
+        }
+    }
+    for v in &mut planes {
+        // SAFETY: the loop above wrote the first `n` elements of every plane.
+        unsafe { v.set_len(n) };
+    }
+    planes
+}
+
+/// Interleave planes into `B`-byte samples; the counterpart of [`deint`].
 #[inline(always)]
 fn inter<const B: usize, T: Copy>(planes: &[Vec<T>], f: impl Fn(T) -> [u8; B] + Copy) -> Vec<u8> {
     let ch = planes.len();
     let n = planes.iter().map(|p| p.len()).min().unwrap_or(0);
-    let mut out = vec![0u8; n * ch * B];
+    let mut out = Vec::<u8>::with_capacity(n * ch * B);
+    // SAFETY (every `write` below): `o` is `B` bytes of the spare capacity of `out`.
     match ch {
         0 => {}
         1 => {
-            for (o, &s) in out.chunks_exact_mut(B).zip(&planes[0][..n]) {
-                o.copy_from_slice(&f(s));
+            for (o, &s) in out.spare_capacity_mut().chunks_exact_mut(B).zip(&planes[0][..n]) {
+                unsafe { o.as_mut_ptr().cast::<[u8; B]>().write(f(s)) };
             }
         }
         2 => {
-            for ((o, &a), &b) in out.chunks_exact_mut(2 * B).zip(&planes[0][..n]).zip(&planes[1][..n]) {
+            for ((o, &a), &b) in
+                out.spare_capacity_mut().chunks_exact_mut(2 * B).zip(&planes[0][..n]).zip(&planes[1][..n])
+            {
                 let (x, y) = o.split_at_mut(B);
-                x.copy_from_slice(&f(a));
-                y.copy_from_slice(&f(b));
+                unsafe {
+                    x.as_mut_ptr().cast::<[u8; B]>().write(f(a));
+                    y.as_mut_ptr().cast::<[u8; B]>().write(f(b));
+                }
             }
         }
+        3 => inter_frames::<B, 3, T>(planes, n, &mut out, f),
+        4 => inter_frames::<B, 4, T>(planes, n, &mut out, f),
+        5 => inter_frames::<B, 5, T>(planes, n, &mut out, f),
+        6 => inter_frames::<B, 6, T>(planes, n, &mut out, f),
+        7 => inter_frames::<B, 7, T>(planes, n, &mut out, f),
+        8 => inter_frames::<B, 8, T>(planes, n, &mut out, f),
         _ => {
-            for (c, p) in planes.iter().enumerate() {
-                for (o, &s) in out[c * B..].chunks_mut(ch * B).zip(&p[..n]) {
-                    o[..B].copy_from_slice(&f(s));
+            let spare = &mut out.spare_capacity_mut()[..n * ch * B];
+            for (r, run) in spare.chunks_mut(RUN * ch * B).enumerate() {
+                for (c, p) in planes.iter().enumerate() {
+                    for (o, &s) in run[c * B..].chunks_mut(ch * B).zip(&p[r * RUN..n]) {
+                        unsafe { o.as_mut_ptr().cast::<[u8; B]>().write(f(s)) };
+                    }
                 }
             }
         }
     }
+    // SAFETY: every arm wrote `n` frames of `ch` samples of `B` bytes.
+    unsafe { out.set_len(n * ch * B) };
     out
+}
+
+#[inline(always)]
+fn inter_frames<const B: usize, const CH: usize, T: Copy>(
+    planes: &[Vec<T>],
+    n: usize,
+    out: &mut Vec<u8>,
+    f: impl Fn(T) -> [u8; B] + Copy,
+) {
+    let from: [&[T]; CH] = std::array::from_fn(|c| &planes[c][..n]);
+    for (i, frame) in out.spare_capacity_mut().chunks_exact_mut(B * CH).take(n).enumerate() {
+        for (c, p) in from.iter().enumerate() {
+            // SAFETY: `i < n`, the length of every slice of `from`; `frame` has room
+            // for `CH` samples of `B` bytes.
+            unsafe { frame.as_mut_ptr().add(c * B).cast::<[u8; B]>().write(f(*p.get_unchecked(i))) };
+        }
+    }
 }
 
 /// Decode interleaved PCM bytes (a whole number of sample frames) into planar samples.
@@ -567,6 +648,43 @@ mod tests {
                     }
                 } else {
                     assert_eq!(out.data, src, "{id} ch={ch}");
+                }
+            }
+        }
+    }
+
+    /// The byte layout for every channel count is the one-channel encoding of each
+    /// plane, a frame after another; and decoding splits it the same way.
+    #[test]
+    fn channels_are_interleaved_frame_by_frame() {
+        fn planes_of(data: &AudioData) -> Vec<AudioData> {
+            match data {
+                AudioData::U8(v) => v.iter().map(|p| AudioData::U8(vec![p.clone()])).collect(),
+                AudioData::S16(v) => v.iter().map(|p| AudioData::S16(vec![p.clone()])).collect(),
+                AudioData::S32(v) => v.iter().map(|p| AudioData::S32(vec![p.clone()])).collect(),
+                AudioData::F32(v) => v.iter().map(|p| AudioData::F32(vec![p.clone()])).collect(),
+                AudioData::F64(v) => v.iter().map(|p| AudioData::F64(vec![p.clone()])).collect(),
+            }
+        }
+        for &id in ALL {
+            let (bytes, fmt) = pcm_layout(id).unwrap();
+            for ch in 1usize..=11 {
+                for n in [0usize, 1, 7, 255, 256, 257, 1000] {
+                    let src = noise(fmt, ch, n, bytes == 3);
+                    let mono: Vec<Vec<u8>> = planes_of(&src).iter().map(|p| encode_pcm(id, p).unwrap()).collect();
+                    let mut want = Vec::with_capacity(n * ch * bytes);
+                    for i in 0..n {
+                        for m in &mono {
+                            want.extend_from_slice(&m[i * bytes..(i + 1) * bytes]);
+                        }
+                    }
+                    let got = encode_pcm(id, &src).unwrap();
+                    assert_eq!(got, want, "{id} ch={ch} n={n}: encoded bytes");
+                    let back = decode_pcm(id, &got, ch).unwrap();
+                    assert_eq!(back.channels(), ch);
+                    for (c, (plane, m)) in planes_of(&back).iter().zip(&mono).enumerate() {
+                        assert_eq!(*plane, decode_pcm(id, m, 1).unwrap(), "{id} ch={ch} n={n}: decoded channel {c}");
+                    }
                 }
             }
         }

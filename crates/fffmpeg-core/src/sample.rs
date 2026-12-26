@@ -170,6 +170,12 @@ impl AudioData {
         }
     }
 
+    /// Make room for `additional` more samples per channel, so that appending them
+    /// does not move the samples again.
+    pub fn reserve(&mut self, additional: usize) {
+        each!(self, v => v.iter_mut().for_each(|c| c.reserve(additional)))
+    }
+
     pub fn new(format: SampleFormat, channels: usize, samples: usize) -> AudioData {
         match format {
             SampleFormat::U8 => AudioData::U8(vec![vec![0x80; samples]; channels]),
@@ -290,12 +296,8 @@ impl AudioData {
             (AudioData::F32(v), SampleFormat::U8) => {
                 AudioData::U8(map(v, |s| (rint_clamped((s * 128.0f32) as f64, -128.0, 127.0) + 128) as u8))
             }
-            (AudioData::F64(v), SampleFormat::S16) => {
-                AudioData::S16(map(v, |s| rint_clamped(s * 32768.0, -32768.0, 32767.0) as i16))
-            }
-            (AudioData::F64(v), SampleFormat::S32) => {
-                AudioData::S32(map(v, |s| rint_clamped(s * 2147483648.0, -2147483648.0, 2147483647.0)))
-            }
+            (AudioData::F64(v), SampleFormat::S16) => AudioData::S16(v.iter().map(|c| swr_f64_to_s16(c)).collect()),
+            (AudioData::F64(v), SampleFormat::S32) => AudioData::S32(v.iter().map(|c| swr_f64_to_s32(c)).collect()),
             (AudioData::F64(v), SampleFormat::U8) => {
                 AudioData::U8(map(v, |s| (rint_clamped(s * 128.0, -128.0, 127.0) + 128) as u8))
             }
@@ -425,6 +427,88 @@ pub fn rint_clamped(x: f64, lo: f64, hi: f64) -> i32 {
     {
         x.round_ties_even().clamp(lo, hi) as i32
     }
+}
+
+/// `f64` to 32 bits as libswresample does it: `s · 2^31` rounded to the nearest integer
+/// (ties to even) and clipped; 0 for NaN. Two samples to a vector operation where the
+/// CPU has one that rounds like that.
+fn swr_f64_to_s32(src: &[f64]) -> Vec<i32> {
+    let one = |s: f64| rint_clamped(s * 2147483648.0, -2147483648.0, 2147483647.0);
+    let mut out: Vec<i32> = Vec::with_capacity(src.len());
+    let vec = src.len() & !1;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is part of the AArch64 baseline; `i + 2 <= vec` for the source and
+    // for the capacity of `out`, whose length is set to what has been written.
+    unsafe {
+        use core::arch::aarch64::*;
+        let scale = vdupq_n_f64(2147483648.0);
+        for i in (0..vec).step_by(2) {
+            // to 64 bits rounding to nearest (saturating, 0 for NaN), then narrowed
+            // with saturation: the clip
+            let v = vcvtnq_s64_f64(vmulq_f64(vld1q_f64(src.as_ptr().add(i)), scale));
+            vst1_s32(out.as_mut_ptr().add(i), vqmovn_s64(v));
+        }
+        out.set_len(vec);
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of the x86-64 baseline; the rest as above.
+    unsafe {
+        use core::arch::x86_64::*;
+        let (scale, lo, hi) = (_mm_set1_pd(2147483648.0), _mm_set1_pd(-2147483648.0), _mm_set1_pd(2147483647.0));
+        for i in (0..vec).step_by(2) {
+            let v = _mm_mul_pd(_mm_loadu_pd(src.as_ptr().add(i)), scale);
+            // NaN becomes 0, then the clip (the bounds are integers) and the rounding
+            let v = _mm_and_pd(v, _mm_cmpord_pd(v, v));
+            let r = _mm_cvtpd_epi32(_mm_max_pd(_mm_min_pd(v, hi), lo));
+            _mm_storel_epi64(out.as_mut_ptr().add(i) as *mut __m128i, r);
+        }
+        out.set_len(vec);
+    }
+    // the rest, or all of it where there is no such operation
+    let done = out.len().min(vec);
+    out.extend(src[done..].iter().map(|s| one(*s)));
+    out
+}
+
+/// `f64` to 16 bits the same way.
+fn swr_f64_to_s16(src: &[f64]) -> Vec<i16> {
+    let one = |s: f64| rint_clamped(s * 32768.0, -32768.0, 32767.0) as i16;
+    let mut out: Vec<i16> = Vec::with_capacity(src.len());
+    let vec = src.len() & !3;
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as in `swr_f64_to_s32`, four samples at a time.
+    unsafe {
+        use core::arch::aarch64::*;
+        let scale = vdupq_n_f64(32768.0);
+        for i in (0..vec).step_by(4) {
+            let p = src.as_ptr().add(i);
+            let a = vqmovn_s64(vcvtnq_s64_f64(vmulq_f64(vld1q_f64(p), scale)));
+            let b = vqmovn_s64(vcvtnq_s64_f64(vmulq_f64(vld1q_f64(p.add(2)), scale)));
+            vst1_s16(out.as_mut_ptr().add(i), vqmovn_s32(vcombine_s32(a, b)));
+        }
+        out.set_len(vec);
+    }
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as in `swr_f64_to_s32`, four samples at a time.
+    unsafe {
+        use core::arch::x86_64::*;
+        let (scale, lo, hi) = (_mm_set1_pd(32768.0), _mm_set1_pd(-32768.0), _mm_set1_pd(32767.0));
+        let conv = |p: *const f64| {
+            let v = _mm_mul_pd(_mm_loadu_pd(p), scale);
+            let v = _mm_and_pd(v, _mm_cmpord_pd(v, v));
+            _mm_cvtpd_epi32(_mm_max_pd(_mm_min_pd(v, hi), lo))
+        };
+        for i in (0..vec).step_by(4) {
+            let p = src.as_ptr().add(i);
+            let r = _mm_unpacklo_epi64(conv(p), conv(p.add(2)));
+            _mm_storel_epi64(out.as_mut_ptr().add(i) as *mut __m128i, _mm_packs_epi32(r, r));
+        }
+        out.set_len(vec);
+    }
+    // the rest, or all of it where there is no such operation
+    let done = out.len().min(vec);
+    out.extend(src[done..].iter().map(|s| one(*s)));
+    out
 }
 
 /// `f32` to 32 bits as libswresample does it: the product is formed in single

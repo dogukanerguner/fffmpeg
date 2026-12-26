@@ -371,16 +371,42 @@ impl Input {
 
     /// Read up to `n` bytes (shorter at EOF).
     pub fn read_up_to(&mut self, n: usize) -> Result<Vec<u8>> {
-        let mut v = vec![0u8; n];
-        let mut done = 0;
-        while done < n {
-            let r = self.read(&mut v[done..])?;
-            if r == 0 {
+        // Neither zeroed first nor, for what is as long as an audio packet of many
+        // channels, copied through the buffer: what is buffered, then the source
+        // straight into the vector.
+        const DIRECT: usize = 32 * 1024;
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| Error::invalid("allocation too large"))?;
+        while v.len() < n {
+            let want = n - v.len();
+            let avail = self.wend - self.rpos;
+            if avail > 0 {
+                let take = avail.min(want);
+                v.extend_from_slice(&self.buf[self.rpos..self.rpos + take]);
+                self.rpos += take;
+            } else if want >= DIRECT && !self.at_eof {
+                self.buf_pos += self.rpos as u64;
+                self.rpos = 0;
+                self.wend = 0;
+                let before = v.len();
+                let r = match &mut self.src {
+                    Source::File(f) => f.take(want as u64).read_to_end(&mut v),
+                    Source::Mem(c) => c.take(want as u64).read_to_end(&mut v),
+                    Source::Stream(s) => s.take(want as u64).read_to_end(&mut v),
+                    Source::Seekable(s) => s.take(want as u64).read_to_end(&mut v),
+                    Source::Null => Ok(0),
+                };
+                // what a failed read did deliver is in `v` and counts for the position
+                self.buf_pos += (v.len() - before) as u64;
+                r.map_err(|e| self.stream_error(e))?;
+                if v.len() < n {
+                    self.at_eof = true;
+                    break;
+                }
+            } else if self.fill(1)? == 0 {
                 break;
             }
-            done += r;
         }
-        v.truncate(done);
         Ok(v)
     }
 
@@ -831,6 +857,37 @@ mod tests {
         assert_eq!(i.read_u8().unwrap(), data[299_999]);
         assert!(i.read_u8().unwrap_err().is_eof());
     }
+    #[test]
+    fn reads_of_up_to_a_length() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        // a reader that hands out a few bytes at a time, as a pipe may
+        struct Slow(std::io::Cursor<Vec<u8>>);
+        impl Read for Slow {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = out.len().min(40_000);
+                self.0.read(&mut out[..n])
+            }
+        }
+        for stream in [false, true] {
+            let mut i = if stream {
+                Input::from_reader(Box::new(Slow(std::io::Cursor::new(data.clone()))), "t")
+            } else {
+                Input::from_memory(data.clone(), "t")
+            };
+            let mut at = 0;
+            // short, through the buffer, straight from the source, and past the end
+            for n in [10, 5000, 98_304, 1, 40_000, 131_072, 100_000] {
+                let got = i.read_up_to(n).unwrap();
+                let want = &data[at..(at + n).min(data.len())];
+                assert!(got == want, "{n} bytes at {at}, stream {stream}");
+                at += got.len();
+                assert_eq!(i.tell(), at as u64);
+            }
+            assert_eq!(at, data.len());
+            assert!(i.read_up_to(10).unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn non_seekable() {
         let data: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();

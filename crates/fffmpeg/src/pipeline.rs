@@ -1145,6 +1145,11 @@ fn run_decoder(
         if a.samples() >= AUDIO_BLOCK {
             handle(Frame::Audio(a), sinks)
         } else {
+            let mut a = a;
+            if a.blocks.is_empty() {
+                // the first frame of a block: room for the ones that will be joined to it
+                a.data.reserve(AUDIO_BLOCK);
+            }
             *pending = Some(Frame::Audio(a));
             true
         }
