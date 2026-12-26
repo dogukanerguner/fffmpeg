@@ -396,6 +396,7 @@ fn annotate(url: &str, e: Error) -> Error {
 
 fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool) -> Result<InputFile> {
     let mut options = fo.private_options(INPUT_KNOWN, None);
+    take_fflags(&mut options, true);
     // Friendly aliases for raw formats.
     for (short, long) in [
         ("r", "framerate"),
@@ -2792,49 +2793,6 @@ struct MuxJob {
     size_limit: Option<u64>,
 }
 
-/// `  Stream #0:0: Video: h264, yuv420p, 640x360, 25 fps` for a stream of an output.
-fn out_stream_line(file: usize, s: &Stream) -> String {
-    let p = &s.params;
-    let kind = match p.media_type {
-        MediaType::Video => "Video",
-        MediaType::Audio => "Audio",
-        MediaType::Subtitle => "Subtitle",
-        MediaType::Data => "Data",
-        MediaType::Attachment => "Attachment",
-    };
-    let mut line = format!("  Stream #{file}:{}: {kind}: {}", s.index, p.codec_id.name());
-    match p.media_type {
-        MediaType::Video => {
-            if let Some(f) = p.pix_fmt {
-                line.push_str(&format!(", {}", f.name()));
-            }
-            if p.width > 0 {
-                line.push_str(&format!(", {}x{}", p.width, p.height));
-            }
-            if p.bit_rate > 0 {
-                line.push_str(&format!(", {} kb/s", p.bit_rate / 1000));
-            }
-            if p.frame_rate.is_valid() {
-                let fps = p.frame_rate.as_f64();
-                let text = format!("{fps:.2}");
-                line.push_str(&format!(", {} fps", text.trim_end_matches('0').trim_end_matches('.')));
-            }
-        }
-        MediaType::Audio => {
-            line.push_str(&format!(", {} Hz, {} channels", p.sample_rate, p.channels));
-            if let Some(f) = p.sample_fmt {
-                line.push_str(&format!(", {}", f.name()));
-            }
-            if p.bit_rate > 0 {
-                line.push_str(&format!(", {} kb/s", p.bit_rate / 1000));
-            }
-        }
-        _ => {}
-    }
-    line.push('\n');
-    line
-}
-
 fn pkt_us(p: &Packet) -> Option<i64> {
     p.dts_or_pts().map(|t| rescale(t, p.time_base, Rational::MICROS))
 }
@@ -2919,7 +2877,7 @@ impl MuxState {
             // what ffmpeg prints once the output is set up
             let mut text = format!("Output #{}, {}, to '{}':\n", self.job.index, self.job.format_name, self.job.url);
             for st in &list {
-                text.push_str(&out_stream_line(self.job.index, st));
+                text.push_str(&crate::probe::describe_stream(self.job.index, st));
             }
             eprint!("{text}");
         }
@@ -3190,6 +3148,31 @@ fn dict_set(md: &mut Metadata, key: &str, value: &str) {
     }
 }
 
+/// `-fflags`: takes the option out of `opts` and says whether `bitexact` is set. The flags
+/// that describe what happens here anyway are accepted (`genpts`: every packet gets a
+/// timestamp; `flush_packets`, `nobuffer`, `autobsf`: no buffering to switch off, bitstream
+/// filters are always automatic); any other flag is answered with a warning.
+fn take_fflags(opts: &mut Options, input: bool) -> bool {
+    let Some(v) = opts.remove("fflags") else { return false };
+    let mut bitexact = false;
+    let mut rest = v.as_str();
+    while !rest.is_empty() {
+        let off = rest.starts_with('-');
+        rest = rest.trim_start_matches(['+', '-', ',', '|']);
+        let end = rest.find(['+', '-', ',', '|']).unwrap_or(rest.len());
+        let name = &rest[..end];
+        rest = &rest[end..];
+        match name {
+            "" => {}
+            "bitexact" if !input => bitexact = !off,
+            "genpts" | "flush_packets" | "nobuffer" | "autobsf" => {}
+            _ if off => {}
+            other => log_warn!("-fflags {other} is not implemented; the flag is ignored."),
+        }
+    }
+    bitexact
+}
+
 /// ffmpeg's rule for an output file that exists: `-y` overwrites, `-n` gives up, a
 /// terminal is asked, and without one the answer is no. Giving up is not an error for
 /// ffmpeg: it exits with status 0.
@@ -3271,6 +3254,21 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
             shared.give_up(Failure::open_input(i, &fo.url, &e));
             e
         })?;
+        // PCM without a channel mask (plain WAV, raw samples): ffmpeg says which layout it assumes
+        for st in &inp.streams {
+            let p = &st.params;
+            if p.media_type == MediaType::Audio
+                && p.channel_mask == 0
+                && (1..=8).contains(&p.channels)
+                && p.codec_id.name().starts_with("pcm_")
+            {
+                log_warn!(
+                    "{} Guessed Channel Layout: {}",
+                    crate::fail::ctx(&format!("aist#{i}:{}/{}", st.index, p.codec_id.name())),
+                    crate::probe::info::default_layout(p.channels)
+                );
+            }
+        }
         if crate::log::enabled(crate::log::INFO) {
             eprint!("{}", crate::probe::dump_input(i, &inp.url, inp.format, inp.demuxer.as_ref()));
         }
@@ -3391,6 +3389,10 @@ fn run_plan(
         // the output takes nothing past this time (`-shortest`, `-fs`); i64::MAX = no limit
         let out_stop = Arc::new(AtomicI64::new(i64::MAX));
         let mut mopts = o.fo.private_options(OUTPUT_KNOWN, None);
+        if take_fflags(&mut mopts, false) {
+            // the muxers know the flag under its own name
+            mopts.set("bitexact", "1");
+        }
         if let Some(v) = o.fo.get("r") {
             if !mopts.contains("framerate") {
                 mopts.set("framerate", v);
@@ -3431,9 +3433,7 @@ fn run_plan(
             metadata.set("creation_time", if t == "now" { utc_now() } else { t.to_string() });
         }
         // `-bitexact` and `-fflags +bitexact` keep the muxer from naming itself
-        let fflags_bitexact =
-            o.fo.get("fflags")
-                .is_some_and(|v| v.split(['+', ',']).any(|f| f.trim() == "bitexact") && !v.contains("-bitexact"));
+        let fflags_bitexact = mopts.get("bitexact") == Some("1");
         if !o.fo.flag("bitexact") && !fflags_bitexact {
             dict_set(&mut metadata, "encoder", &crate::ident());
         }

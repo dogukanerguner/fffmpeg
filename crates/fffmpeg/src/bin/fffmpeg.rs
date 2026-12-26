@@ -241,21 +241,31 @@ fn list(cl: &CommandLine) -> Option<String> {
         if cl.global_flag("devices") {
             return Some(s);
         }
-        let mut f: Vec<_> = reg.formats.iter().collect();
-        f.sort_by_key(|f| f.name);
-        for d in f {
+        // one row per name; a demuxer ffmpeg knows under a list of names (`mov,mp4,m4a,…`,
+        // `matroska,webm`) gets its own row, as in ffmpeg's listing
+        let mut rows: std::collections::BTreeMap<String, (bool, bool, &str)> = std::collections::BTreeMap::new();
+        for d in reg.formats.iter() {
             let (dem, mux) = (d.demuxer.is_some() && !only_m, d.muxer.is_some() && !only_d);
-            if !dem && !mux {
-                continue;
+            let (dname, dlong) = fffmpeg::probe::ffmpeg_demuxer_name(d);
+            if dem {
+                let row = rows.entry(dname.to_string()).or_insert((false, false, dlong));
+                row.0 = true;
             }
-            let _ = writeln!(
-                s,
-                " {}{}  {:<15} {}",
-                if dem { 'D' } else { ' ' },
-                if mux { 'E' } else { ' ' },
-                d.name,
-                d.long_name
-            );
+            if mux {
+                let row = rows.entry(d.name.to_string()).or_insert((false, false, d.long_name));
+                row.1 = true;
+                if dname != d.name {
+                    row.2 = match d.name {
+                        "matroska" => "Matroska",
+                        "mp4" => "MP4 (MPEG-4 Part 14)",
+                        _ => d.long_name,
+                    };
+                }
+            }
+        }
+        for (name, (dem, mux, long)) in rows {
+            let _ =
+                writeln!(s, " {}{}  {:<15} {}", if dem { 'D' } else { ' ' }, if mux { 'E' } else { ' ' }, name, long);
         }
         return Some(s);
     }
