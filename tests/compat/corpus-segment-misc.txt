@@ -1,0 +1,198 @@
+# ffmetadata, hash muxers and image2 naming details (branch compat-segment-misc).
+# Same format as corpus.txt.
+
+# ======================================================================== ffmetadata
+# The encoder tag names the tool that wrote the file: dropped before comparing.
+@meta-ffmeta-export-mkv [meta] text:m.txt
+ffmpeg -y -loglevel error -i $IN/multi.mkv -f ffmetadata meta.txt
+grep -v '^encoder=' meta.txt > m.txt
+
+@meta-ffmeta-export-ext [meta] text:m.txt
+ffmpeg -y -loglevel error -i $IN/src.mp4 out.ffmeta
+grep -v '^encoder=' out.ffmeta > m.txt
+
+@meta-ffmeta-export-no-chapters [meta] text:m.txt
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map_chapters -1 -metadata title="a=b;c#d" -metadata comment="x\\y" -f ffmetadata meta.txt
+grep -v '^encoder=' meta.txt > m.txt
+
+@meta-ffmeta-escape-roundtrip [meta] stdout:json
+printf ';FFMETADATA1\n# a comment\ntitle=bike\\\\shed \\= \\; \\#\n;another\nartist=Some One\n\nnovalue\ncomment=line one\\\nline two\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\n#inside\nEND=2000\ntitle=chapter \\#1\n[CHAPTER]\nTIMEBASE=1/10\nSTART=20\nEND=40\ntitle=Two\n' > in.txt
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i in.txt -map_metadata 1 -map_chapters 1 -c copy out.mp4
+ffprobe -v error -show_entries format_tags=title,artist,comment:chapter=start_time,end_time:chapter_tags=title -of json out.mp4
+
+@meta-ffmeta-import-only-chapters [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/chapters.txt -map_chapters 1 -c copy out.mkv
+ffprobe -v error -show_entries format_tags=title:chapter=start_time,end_time:chapter_tags=title -of flat out.mkv
+
+@meta-ffmeta-probe [meta] stdout
+ffprobe -v error -show_entries format=format_name,nb_streams:format_tags:chapter=start_time,end_time:chapter_tags -of flat $IN/chapters.txt
+
+@meta-ffmeta-default-ns [meta] stdout
+printf ';FFMETADATA1\n[CHAPTER]\nSTART=1000000000\nEND=2500000000\ntitle=ns\n' > in.txt
+ffprobe -v error -show_entries chapter=start_time,end_time:chapter_tags -of flat in.txt
+
+# ======================================================================== hash muxers
+@detect-streamhash-default [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0 -c copy -f streamhash -
+
+@detect-streamhash-algos [detect] stdout
+for h in MD5 murmur3 RIPEMD128 RIPEMD160 RIPEMD256 RIPEMD320 SHA160 SHA224 SHA256 SHA512/224 SHA512/256 SHA384 SHA512 CRC32 adler32; do
+  ffmpeg -loglevel error -i $IN/multi.mkv -map 0 -c copy -f streamhash -hash $h -
+done
+
+@detect-streamhash-file [detect] text:h.txt
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy -f streamhash -hash sha512 h.txt
+
+@detect-hash-algos [detect] stdout
+for h in md5 murmur3 ripemd160 sha160 sha224 sha384 sha512 sha512/256 crc32 adler32; do
+  ffmpeg -loglevel error -i $IN/src.mp4 -map 0 -c copy -f hash -hash $h -
+done
+
+@detect-hash-unknown-algo [detect] +anyrc
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0 -c copy -f hash -hash sha1 -
+
+@detect-md5-copy [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0 -c copy -f md5 -
+
+@detect-crc-copy [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0 -c copy -f crc -
+
+@detect-framehash-copy [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v -c copy -f framehash - | sed 's/^#software: .*/#software: X/'
+
+@detect-framehash-murmur3 [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v -c copy -frames:v 6 -f framehash -hash murmur3 - | sed 's/^#software: .*/#software: X/'
+
+@detect-framehash-v1 [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v -c copy -frames:v 6 -f framehash -format_version 1 - | sed 's/^#software: .*/#software: X/'
+
+@detect-framemd5-copy-file [detect] text:o.txt
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v -c copy -f framemd5 out.framemd5
+sed 's/^#software: .*/#software: X/' out.framemd5 > o.txt
+
+@detect-framecrc-video-copy [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mkv -map 0:v -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@detect-framecrc-bitexact [detect] stdout
+ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v -c copy -frames:v 4 -fflags +bitexact -f framecrc -
+
+# ======================================================================== image2
+@thumb-frame-pts-fps [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf fps=2 -frame_pts 1 k_%03d.jpg
+
+@thumb-frame-pts-rate [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -r 5 -frames:v 8 -frame_pts 1 x%d.png
+
+@thumb-frame-pts-start-number [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 -frame_pts 1 -start_number 7 x%d.png
+
+@thumb-start-number-0 [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 3 -start_number 0 f%02d.png
+
+@thumb-start-number-bmp [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 3 -start_number 100 f%d.bmp
+
+@thumb-update-many [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 3 -update 1 one.png
+
+@thumb-update-pattern-literal [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 -update 1 "u%d.png"
+
+@thumb-no-pattern-many [thumb] files +anyrc
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 3 one.png
+
+@thumb-percent-escape [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 "p%%_%d.png"
+
+@thumb-percent-literal [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 "p%%.png"
+
+@thumb-two-numbers [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 "x%d%d.png"
+
+@thumb-width-no-zero [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 "x%5d.png"
+
+@thumb-atomic-writing [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 -atomic_writing 1 "a%d.png"
+
+@thumb-strftime-many [thumb] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 3 -strftime 1 "s_%Y_%%d.png"
+ls | sed 's/[0-9]\{4\}/YYYY/'
+
+@thumb-strftime-day [thumb] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 1 -strftime 1 "s_%Y-%m-%d.png"
+ls | sed 's/[0-9]/N/g'
+
+@thumb-missing-dir [thumb] files +anyrc
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 "dir/x%d.png"
+
+@thumb-image2-no-ext [thumb] files
+ffmpeg -y -loglevel error -i $IN/src.mp4 -frames:v 2 -c:v png -f image2 "noext_%d"
+
+@thumb-image2pipe-png-many [thumb] files
+ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 3 -f image2pipe -c:v png - > all.bin
+ffmpeg -y -loglevel error -f image2pipe -i all.bin o_%d.png
+
+@thumb-image2pipe-bmp [thumb] files
+ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 2 -f image2pipe -c:v bmp - > all.bin
+ffmpeg -y -loglevel error -f image2pipe -i all.bin o_%d.png
+
+@thumb-image2pipe-ppm [thumb] files
+ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 2 -f image2pipe -c:v ppm - > all.bin
+ffmpeg -y -loglevel error -f image2pipe -i all.bin o_%d.png
+
+@thumb-image2pipe-mjpeg [thumb] files
+ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 2 -f image2pipe -c:v mjpeg -q:v 3 - > all.bin
+ffmpeg -y -loglevel error -f image2pipe -i all.bin o_%d.png
+
+@thumb-image2pipe-default-codec [thumb] probe:o.avi +notags
+ffmpeg -loglevel error -i $IN/src.mp4 -frames:v 2 -f image2pipe - > all.bin
+ffmpeg -y -loglevel error -f image2pipe -i all.bin -c copy o.avi
+
+# ---- image2 input (stream copy into framecrc: the files and their timestamps)
+@img-in-pattern-type-sequence [thumb] stdout
+ffmpeg -loglevel error -framerate 10 -pattern_type sequence -i $IN/frames/f_%03d.png -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-pattern-type-none [thumb] stdout
+cp $IN/frames/f_001.png "odd%03d.png"
+ffmpeg -loglevel error -pattern_type none -i "odd%03d.png" -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-start-number [thumb] stdout
+ffmpeg -loglevel error -start_number 20 -i $IN/frames/f_%03d.png -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-start-number-range [thumb] stdout
+for i in 8 9 10; do cp $IN/frames/f_00$((i-7)).png s_$i.png; done
+ffmpeg -loglevel error -start_number_range 10 -i s_%d.png -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-start-number-range-miss [thumb] +anyrc
+for i in 8 9 10; do cp $IN/frames/f_00$((i-7)).png s_$i.png; done
+ffmpeg -y -loglevel error -i s_%d.png -c:v png out.mkv
+
+@img-in-loop-t [thumb] stdout
+ffmpeg -loglevel error -loop 1 -framerate 5 -i $IN/frames/f_001.png -t 2 -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-loop-sequence [thumb] stdout
+ffmpeg -loglevel error -loop 1 -framerate 10 -start_number 1 -i $IN/frames/f_%03d.png -frames:v 70 -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-glob-sorted [thumb] stdout
+ffmpeg -loglevel error -framerate 10 -pattern_type glob -i "$IN/frames/j_*.jpg" -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-glob-none [thumb] +anyrc
+ffmpeg -y -loglevel error -pattern_type glob -i "nothing_*.png" -c copy out.mkv
+
+@img-in-single-no-loop [thumb] stdout
+ffmpeg -loglevel error -i $IN/frames/f_003.png -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+# the first file is searched from -start_number over -start_number_range numbers
+@img-in-start-number-search [thumb] stdout
+for i in 8 9 10; do cp $IN/frames/f_00$((i-7)).png s_$i.png; done
+ffmpeg -loglevel error -start_number 6 -i s_%d.png -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-start-number-search-range [thumb] stdout
+for i in 8 9 10; do cp $IN/frames/f_00$((i-7)).png s_$i.png; done
+ffmpeg -loglevel error -start_number 7 -start_number_range 2 -i s_%d.png -c copy -f framecrc - | sed 's/^#software: .*/#software: X/'
+
+@img-in-start-number-search-miss [thumb] +anyrc
+for i in 8 9 10; do cp $IN/frames/f_00$((i-7)).png s_$i.png; done
+ffmpeg -y -loglevel error -start_number 3 -i s_%d.png -c copy out.mkv
