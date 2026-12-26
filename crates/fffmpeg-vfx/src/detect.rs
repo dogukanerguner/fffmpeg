@@ -149,16 +149,16 @@ impl FreezeDetect {
 impl VideoFilter for FreezeDetect {
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let comparable = self.reference.as_ref().is_some_and(|r| same_shape(r, &frame));
+        let mut changed = true;
         if let (true, Some(r)) = (comparable, self.reference.as_ref()) {
             let n = frame.format.desc().planes as usize;
             let sad: u64 = (0..n).map(|p| plane_sad(r, &frame, p)).sum();
             let count: u64 = (0..n).map(|p| plane_samples(&frame, p)).sum();
             let mafd = sad as f64 / count.max(1) as f64 / (1u64 << frame.format.desc().depth) as f64;
-            if mafd <= self.noise {
-                let (Some(p), Some(rp)) = (frame.pts, r.pts) else {
-                    out.push(frame);
-                    return Ok(());
-                };
+            changed = mafd > self.noise;
+            if let (Some(p), Some(rp)) = (frame.pts, r.pts) {
+                // The time since the reference frame counts up to this frame, whether it
+                // still matches or not: a freeze can start and end on the same frame.
                 let elapsed = fffmpeg_core::rescale(p - rp, frame.time_base, Rational::MICROS);
                 if !self.frozen && elapsed >= self.duration_us {
                     self.frozen = true;
@@ -166,12 +166,8 @@ impl VideoFilter for FreezeDetect {
                     flog::info("freezedetect", &format!("lavfi.freezedetect.freeze_start: {start}"));
                     meta_set(&mut frame.metadata, "lavfi.freezedetect.freeze_start", start);
                 }
-                out.push(frame);
-                return Ok(());
-            }
-            if self.frozen {
-                self.frozen = false;
-                if let (Some(p), Some(rp)) = (frame.pts, r.pts) {
+                if changed && self.frozen {
+                    self.frozen = false;
                     let dur = ts_str(Some(p - rp), frame.time_base);
                     let end = ts_str(Some(p), frame.time_base);
                     flog::info("freezedetect", &format!("lavfi.freezedetect.freeze_duration: {dur}"));
@@ -181,7 +177,10 @@ impl VideoFilter for FreezeDetect {
                 }
             }
         }
-        self.reference = Some(frame.clone());
+        if changed {
+            self.frozen = false;
+            self.reference = Some(VideoFrame { metadata: None, ..frame.clone() });
+        }
         out.push(frame);
         Ok(())
     }
@@ -335,7 +334,7 @@ pub struct VfrDet {
 impl VfrDet {
     fn report(&self) -> String {
         let total = self.vfr + self.cfr;
-        let mut s = format!("VFR:{:.6} ({}/{})", self.vfr as f64 / total as f64, self.vfr, total);
+        let mut s = format!("VFR:{:.6} ({}/{})", self.vfr as f64 / total as f64, self.vfr, self.cfr);
         if self.vfr > 0 {
             s.push_str(&format!(
                 " min: {} max: {} avg: {}",
@@ -420,12 +419,8 @@ impl VideoFilter for BBox {
                 Some((first, last))
             })
             .collect();
-        let mut line = format!(
-            "n:{} pts:{} pts_time:{}",
-            self.n,
-            pts_str(frame.pts),
-            ts_str(frame.pts, frame.time_base)
-        );
+        let mut line =
+            format!("n:{} pts:{} pts_time:{}", self.n, pts_str(frame.pts), ts_str(frame.pts, frame.time_base));
         let y1 = rows.iter().position(|r| r.is_some());
         let y2 = rows.iter().rposition(|r| r.is_some());
         if let (Some(y1), Some(y2)) = (y1, y2) {
@@ -735,8 +730,13 @@ impl SignalStats {
         check_known("signalstats", o, &["stat", "out", "c", "color"])?;
         let names = [("tout", STAT_TOUT), ("vrep", STAT_VREP), ("brng", STAT_BRNG)];
         let mut stat = opt_flags(o, &["stat"], &names, 0)?;
-        let out = opt_enum(o, &["out"], &[("tout", 0), ("vrep", 1), ("brng", 2)], -1)
-            .or_else(|e| if opt(o, &["out"]).map(str::trim) == Some("-1") { Ok(-1) } else { Err(e) })?;
+        let out = opt_enum(o, &["out"], &[("tout", 0), ("vrep", 1), ("brng", 2)], -1).or_else(|e| {
+            if opt(o, &["out"]).map(str::trim) == Some("-1") {
+                Ok(-1)
+            } else {
+                Err(e)
+            }
+        })?;
         if out >= 0 {
             stat |= 1 << out;
         }
@@ -927,7 +927,13 @@ impl VideoFilter for SignalStats {
         // difference before any highlighting.
         self.prev = Some(VideoFrame { metadata: None, ..frame.clone() });
         if self.out >= 0 {
-            let yuv = self.color.to_yuv_for(&frame.color);
+            // The highlight colour is converted with the classic 8-bit integer matrix.
+            let (r, g, b) = (self.color.r as i32, self.color.g as i32, self.color.b as i32);
+            let yuv = [
+                (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8,
+                (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8,
+                (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8,
+            ];
             let mut burn = |x: usize, y: usize| {
                 let (sy, su, sv) = (frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride);
                 frame.planes[0].data[y * sy + x] = yuv[0];
@@ -1019,11 +1025,30 @@ mod tests {
     }
 
     #[test]
+    fn freezedetect_start_and_end_on_the_changing_frame() {
+        // 13 equal frames at 25 fps and d=0.5: the 0.5 s are reached only by the frame
+        // that ends the freeze, which then carries all three keys.
+        let tb = Rational::new(1, 25);
+        let frames: Vec<VideoFrame> = (0..20)
+            .map(|i| {
+                timed(solid(PixelFormat::Yuv420p, 32, 16, &[if i < 13 { 50 } else { 60 + i as u8 }, 128, 128]), i, tb)
+            })
+            .collect();
+        let out = run_ok("freezedetect", "d=0.5", frames);
+        assert_eq!(meta(&out[13], "lavfi.freezedetect.freeze_start"), Some("0"));
+        assert_eq!(meta(&out[13], "lavfi.freezedetect.freeze_duration"), Some("0.52"));
+        assert_eq!(meta(&out[13], "lavfi.freezedetect.freeze_end"), Some("0.52"));
+        assert_eq!(out.iter().filter(|f| f.metadata.is_some()).count(), 1);
+    }
+
+    #[test]
     fn freezedetect_noise_is_relative_to_all_planes() {
         // One level on every luma sample of 4:2:0 is 1/1.5/256 = 0.002604.
         let tb = Rational::new(1, 10);
         let mk = || -> Vec<VideoFrame> {
-            (0..30).map(|i| timed(solid(PixelFormat::Yuv420p, 32, 16, &[100 + (i % 2) as u8, 128, 128]), i, tb)).collect()
+            (0..30)
+                .map(|i| timed(solid(PixelFormat::Yuv420p, 32, 16, &[100 + (i % 2) as u8, 128, 128]), i, tb))
+                .collect()
         };
         let hits = |args: &str| run_ok("freezedetect", args, mk()).iter().filter(|f| f.metadata.is_some()).count();
         assert_eq!(hits("n=0.0026:d=1"), 0);
@@ -1077,7 +1102,7 @@ mod tests {
             f.pts = Some(p);
             v.filter(f, &mut out).unwrap();
         }
-        assert_eq!(v.report(), "VFR:0.400000 (2/5) min: 1 max: 2 avg: 1");
+        assert_eq!(v.report(), "VFR:0.400000 (2/3) min: 1 max: 2 avg: 1");
     }
 
     #[test]

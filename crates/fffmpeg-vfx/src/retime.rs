@@ -71,7 +71,8 @@ fn mafd(a: &VideoFrame, b: &VideoFrame) -> f64 {
             let mut s = 0u64;
             if wide {
                 for x in 0..w {
-                    let (u, v) = (sample_at(pa, true, y * pa.stride / 2 + x), sample_at(pb, true, y * pb.stride / 2 + x));
+                    let (u, v) =
+                        (sample_at(pa, true, y * pa.stride / 2 + x), sample_at(pb, true, y * pb.stride / 2 + x));
                     s += u.abs_diff(v) as u64;
                 }
             } else {
@@ -679,8 +680,7 @@ pub mod mci {
         let fmt = a.format;
         for p in 0..out.planes.len() {
             let chroma = fmt.is_yuv() && (p == 1 || p == 2);
-            let (hs, vs) =
-                if chroma { (fmt.desc().log2_cw as i32, fmt.desc().log2_ch as i32) } else { (0, 0) };
+            let (hs, vs) = if chroma { (fmt.desc().log2_cw as i32, fmt.desc().log2_ch as i32) } else { (0, 0) };
             let (pw, ph) = (fmt.plane_width(p, w) as i32, fmt.plane_height(p, h) as i32);
             let (pa, pb) = (&a.planes[p], &b.planes[p]);
             let (sa, sb) = (pa.stride, pb.stride);
@@ -808,7 +808,10 @@ mod tests {
         assert_eq!(out[1].time_base, Rational::new(1, 300));
         assert_eq!(
             lumas(&out),
-            vec![0, 8, 17, 25, 33, 42, 50, 58, 67, 75, 83, 92, 100, 108, 117, 125, 133, 142, 150, 158, 167, 175, 180, 180]
+            vec![
+                0, 8, 17, 25, 33, 42, 50, 58, 67, 75, 83, 92, 100, 108, 117, 125, 133, 142, 150, 158, 167, 175, 180,
+                180
+            ]
         );
         assert_eq!(out[23].pts, Some(115));
         // mp4-like time base.

@@ -176,7 +176,12 @@ pub fn parse_ass_colour(s: &str) -> Option<Rgba> {
     } else {
         t.parse::<i64>().ok()? as u32
     };
-    Some(Rgba { r: (v & 0xff) as u8, g: ((v >> 8) & 0xff) as u8, b: ((v >> 16) & 0xff) as u8, a: 255 - (v >> 24) as u8 })
+    Some(Rgba {
+        r: (v & 0xff) as u8,
+        g: ((v >> 8) & 0xff) as u8,
+        b: ((v >> 16) & 0xff) as u8,
+        a: 255 - (v >> 24) as u8,
+    })
 }
 
 fn set_style_field(st: &mut Style, key: &str, val: &str) {
@@ -447,9 +452,9 @@ pub fn script_from_stream(s: &StreamCues) -> Result<Script> {
             }
             Ok(Script::plain(cues))
         }
-        other => Err(Error::unsupported(format!(
-            "subtitles: only text subtitles can be rendered (the stream is '{other}')"
-        ))),
+        other => {
+            Err(Error::unsupported(format!("subtitles: only text subtitles can be rendered (the stream is '{other}')")))
+        }
     }
 }
 
@@ -534,11 +539,15 @@ pub fn parse_markup(text: &str, style_bold: bool) -> Markup {
                         }
                     } else if let Some(a) = arg("fs").filter(|a| a.chars().next().is_some_and(|c| c.is_ascii_digit())) {
                         size = a.parse::<f32>().ok().filter(|v| *v > 0.0);
-                    } else if let Some(a) = arg("1c").or_else(|| arg("c")).filter(|a| a.is_empty() || a.starts_with('&')) {
+                    } else if let Some(a) =
+                        arg("1c").or_else(|| arg("c")).filter(|a| a.is_empty() || a.starts_with('&'))
+                    {
                         colour = if a.is_empty() { None } else { parse_ass_colour(a) };
-                    } else if let Some(a) = arg("b").filter(|a| a.chars().all(|c| c.is_ascii_digit()) && !a.is_empty()) {
+                    } else if let Some(a) = arg("b").filter(|a| a.chars().all(|c| c.is_ascii_digit()) && !a.is_empty())
+                    {
                         bold = a != "0";
-                    } else if let Some(a) = arg("p").filter(|a| a.chars().all(|c| c.is_ascii_digit()) && !a.is_empty()) {
+                    } else if let Some(a) = arg("p").filter(|a| a.chars().all(|c| c.is_ascii_digit()) && !a.is_empty())
+                    {
                         drawing = a != "0";
                     } else if tag == "r" || (tag.starts_with('r') && !tag.starts_with("rnd")) && arg("r").is_some() {
                         colour = None;
@@ -578,8 +587,9 @@ pub fn parse_markup(text: &str, style_bold: bool) -> Markup {
                 let lower = tag.trim().to_ascii_lowercase();
                 let name: String =
                     lower.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
-                let known = matches!(name.as_str(), "i" | "b" | "u" | "s" | "font" | "c" | "v" | "ruby" | "rt" | "lang")
-                    || lower.chars().next().is_some_and(|c| c.is_ascii_digit());
+                let known =
+                    matches!(name.as_str(), "i" | "b" | "u" | "s" | "font" | "c" | "v" | "ruby" | "rt" | "lang")
+                        || lower.chars().next().is_some_and(|c| c.is_ascii_digit());
                 if !known {
                     cur.push(c);
                     i += 1;
@@ -688,7 +698,8 @@ fn font_from_dir(dir: &str, name: &str) -> Option<Font> {
         if !matches!(ext.as_str(), "ttf" | "otf" | "ttc") {
             continue;
         }
-        let stem = p.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase().replace([' ', '-', '_'], "");
+        let stem =
+            p.file_stem().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase().replace([' ', '-', '_'], "");
         if stem == want || stem.starts_with(&want) {
             if let Ok(f) = Font::from_file(&p.to_string_lossy()) {
                 return Some(f);
@@ -738,9 +749,9 @@ impl Subtitles {
             }
             None => None,
         };
-        let data =
-            std::fs::read(path).map_err(|e| Error::arg(format!("{name}: Unable to open {path}: {e}")))?;
-        let looks_text = !data.iter().take(4096).any(|b| *b == 0) && std::str::from_utf8(&data[..data.len().min(1024)]).is_ok()
+        let data = std::fs::read(path).map_err(|e| Error::arg(format!("{name}: Unable to open {path}: {e}")))?;
+        let looks_text = !data.iter().take(4096).any(|b| *b == 0)
+            && std::str::from_utf8(&data[..data.len().min(1024)]).is_ok()
             || data.starts_with(&[0xef, 0xbb, 0xbf]);
         let lower = path.to_ascii_lowercase();
         let text_ext = [".srt", ".ass", ".ssa", ".vtt", ".txt"].iter().any(|e| lower.ends_with(e));
@@ -849,7 +860,12 @@ impl Subtitles {
                     let size = s.size.map_or(base_size, |v| (v * sy).clamp(4.0, 1024.0));
                     for ch in s.text.chars() {
                         if !ch.is_control() {
-                            chars.push((ch, size, s.colour.map_or(st.primary, |c| Rgba { a: st.primary.a, ..c }), s.bold));
+                            chars.push((
+                                ch,
+                                size,
+                                s.colour.map_or(st.primary, |c| Rgba { a: st.primary.a, ..c }),
+                                s.bold,
+                            ));
                         }
                     }
                 }
@@ -1052,7 +1068,9 @@ mod tests {
         assert_eq!(s.cues.len(), 2);
         assert_eq!((s.cues[0].start_ms, s.cues[0].end_ms), (1000, 2500));
         assert_eq!(s.cues[0].text, "Hello <b>world</b>\nsecond line");
-        let v = parse_text("x.vtt", "WEBVTT\n\nNOTE hi\n\nid1\n00:01.000 --> 00:02.000 align:start\n<v Bob>Hi &amp; bye\n").unwrap();
+        let v =
+            parse_text("x.vtt", "WEBVTT\n\nNOTE hi\n\nid1\n00:01.000 --> 00:02.000 align:start\n<v Bob>Hi &amp; bye\n")
+                .unwrap();
         assert_eq!(v.cues.len(), 1);
         assert_eq!(v.cues[0].start_ms, 1000);
         let m = parse_markup(&v.cues[0].text, false);
@@ -1099,7 +1117,8 @@ mod tests {
         let s = script_from_stream(&st).unwrap();
         assert_eq!(s.cues[0].text, "Hi, there");
         assert_eq!((s.cues[0].style, s.cues[0].end_ms), (1, 2000));
-        let st = StreamCues { codec: "mov_text".into(), extradata: vec![], packets: vec![(0, 500, b"\0\x02Hi".to_vec())] };
+        let st =
+            StreamCues { codec: "mov_text".into(), extradata: vec![], packets: vec![(0, 500, b"\0\x02Hi".to_vec())] };
         assert_eq!(script_from_stream(&st).unwrap().cues[0].text, "Hi");
         let st = StreamCues { codec: "dvd_subtitle".into(), extradata: vec![], packets: vec![] };
         assert!(script_from_stream(&st).is_err());
@@ -1159,7 +1178,8 @@ mod tests {
     #[test]
     fn force_style_and_ass() {
         let (a, plain) = render("a.srt", SRT, "", 1500);
-        let (_, big) = render("a.srt", SRT, ":force_style='FontSize=30,PrimaryColour=&H00FFFF&,Alignment=6,MarginV=20'", 1500);
+        let (_, big) =
+            render("a.srt", SRT, ":force_style='FontSize=30,PrimaryColour=&H00FFFF&,Alignment=6,MarginV=20'", 1500);
         let (p, q) = (changed(&a, &plain).unwrap(), changed(&a, &big).unwrap());
         assert!(q.3 - q.1 > p.3 - p.1, "bigger text is taller");
         assert!(q.0 > 100, "right aligned: {q:?}");

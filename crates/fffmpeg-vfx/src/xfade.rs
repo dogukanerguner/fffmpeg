@@ -282,13 +282,7 @@ fn slide_pos(z: i32, x: usize, n: usize) -> (usize, bool) {
 }
 
 /// Render one transition step. `progress` runs from 1 (first input) to 0 (second).
-pub fn render<T: Sample>(
-    tr: Transition,
-    s: &Pair<'_, T>,
-    dst: &mut [Vec<T>],
-    progress: f32,
-    custom: Option<&Expr>,
-) {
+pub fn render<T: Sample>(tr: Transition, s: &Pair<'_, T>, dst: &mut [Vec<T>], progress: f32, custom: Option<&Expr>) {
     use Transition::*;
     let (w, h) = (s.w, s.h);
     let (wf, hf) = (w as f32, h as f32);
@@ -416,8 +410,7 @@ pub fn render<T: Sample>(
             let zh = ((pr - 0.5).abs() * hf) as i32;
             let zw = ((pr - 0.5).abs() * wf) as i32;
             fill(dst, w, |p, x, y| {
-                let inside =
-                    (x as i32 - (w / 2) as i32).abs() < zw && (y as i32 - (h / 2) as i32).abs() < zh;
+                let inside = (x as i32 - (w / 2) as i32).abs() < zw && (y as i32 - (h / 2) as i32).abs() < zh;
                 if !inside {
                     T::from_f(s.black[p])
                 } else if pr < 0.5 {
@@ -731,9 +724,7 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
     let duration = opt_time(o, &["duration"], 1.0)?;
     let offset = opt_time(o, &["offset"], 0.0)?;
     if !(0.0..=60.0).contains(&duration) {
-        return Err(Error::arg(format!(
-            "xfade: value {duration} for option 'duration' is out of range [0 - 60]"
-        )));
+        return Err(Error::arg(format!("xfade: value {duration} for option 'duration' is out of range [0 - 60]")));
     }
     let expr = match (transition, opt(o, &["expr"])) {
         (Transition::Custom, None) => return Err(Error::arg("xfade: the custom transition needs 'expr'")),
@@ -807,8 +798,7 @@ impl XFade {
                 white,
                 is_rgb,
             };
-            if a.planes.iter().any(|p| p.stride != pair.astride) || b.planes.iter().any(|p| p.stride != pair.bstride)
-            {
+            if a.planes.iter().any(|p| p.stride != pair.astride) || b.planes.iter().any(|p| p.stride != pair.bstride) {
                 return Err(Error::invalid("xfade: planes with different strides"));
             }
             let mut dst: Vec<Vec<u8>> = (0..n).map(|_| vec![0u8; w * h]).collect();

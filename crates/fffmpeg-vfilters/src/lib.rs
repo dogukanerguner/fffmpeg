@@ -9,6 +9,7 @@ pub mod multi;
 pub mod resample;
 pub mod scale;
 pub mod sources;
+pub mod tblend;
 pub mod timing;
 pub mod util;
 pub mod zoompan;
@@ -112,7 +113,15 @@ pub fn register(reg: &mut Registry) {
         "Extract an alpha channel as a grayscale image component.",
     );
     add(reg, "extractplanes", "V->N", &["planes"], multi::make_extractplanes, "Extract planes as grayscale frames.");
-    add(reg, "zoompan", "V->V", &["zoom", "x", "y", "d", "s", "fps"], zoompan::make_zoompan, "Apply Zoom & Pan effect.");
+    add(reg, "tblend", "V->V", &[], tblend::make_tblend, "Blend successive frames.");
+    add(
+        reg,
+        "zoompan",
+        "V->V",
+        &["zoom", "x", "y", "d", "s", "fps"],
+        zoompan::make_zoompan,
+        "Apply Zoom & Pan effect.",
+    );
     add(
         reg,
         "scale2ref",

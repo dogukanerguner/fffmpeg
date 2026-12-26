@@ -323,3 +323,151 @@ ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 o
 @vn-subtitles-mkv-stream [fcomplex] smoke
 ffmpeg -y -i $IN/src.mp4 -vf "subtitles=$IN/multi.mkv:si=0" -an -frames:v 60 out.mp4
 ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 out.mp4
+
+# ---- more exact pixel / frame-order filters
+@vn-tmix [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tmix=frames=3" -frames:v 20 -c:v rawvideo -an out.mkv
+
+@vn-tmix-weights [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tmix=frames=4:weights='1 2 3 4':planes=1" -frames:v 20 -c:v rawvideo -an out.mkv
+
+@vn-tmix-scale [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tmix=frames=2:weights='1 1':scale=0.3" -frames:v 12 -c:v rawvideo -an out.mkv
+
+@vn-lagfun [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "lagfun=decay=0.9" -frames:v 20 -c:v rawvideo -an out.mkv
+
+@vn-tblend-average [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tblend=all_mode=average" -frames:v 20 -c:v rawvideo -an out.mkv
+
+@vn-tblend-difference [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "tblend=all_mode=difference:all_opacity=0.5" -frames:v 12 -c:v rawvideo -an out.mkv
+
+@vn-chromashift [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "chromashift=cbh=4:cbv=-2:crh=-6:crv=3" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-chromashift-wrap [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "chromashift=cbh=-40:crv=30:edge=wrap" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-erosion [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "erosion" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-dilation [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "dilation=coordinates=90:threshold0=40" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-inflate [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "inflate=threshold1=0:threshold2=0" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-deflate [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "deflate" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-swapuv [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "swapuv" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-shuffleplanes [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "shuffleplanes=0:2:1" -frames:v 8 -c:v rawvideo -an out.mkv
+
+@vn-shuffleframes [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "shuffleframes=2 1 0" -frames:v 21 -c:v rawvideo -an out.mkv
+
+@vn-shuffleframes-drop [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "shuffleframes=0 -1 1" -frames:v 21 -c:v rawvideo -an out.mkv
+
+@vn-separatefields [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "separatefields" -frames:v 12 -c:v rawvideo -an out.mkv
+
+@vn-weave [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "separatefields,weave=first_field=bottom" -frames:v 12 -c:v rawvideo -an out.mkv
+
+@vn-doubleweave [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "separatefields,doubleweave" -frames:v 12 -c:v rawvideo -an out.mkv
+
+@vn-interlace [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "interlace" -frames:v 12 -c:v rawvideo -an out.mkv
+
+@vn-interlace-bff [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/noaudio.mp4 -vf "interlace=scan=bff:lowpass=off" -frames:v 12 -c:v rawvideo -an out.mkv
+
+@vn-mpdecimate [fcomplex] exact:out.mkv
+ffmpeg -y -f concat -safe 0 -i $IN/list_img.txt -vf "fps=25,mpdecimate" -fps_mode vfr -c:v rawvideo -an out.mkv
+
+@vn-mpdecimate-video [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -vf "mpdecimate=hi=3000:lo=1200:frac=0.5:max=3" -fps_mode vfr -frames:v 30 -c:v rawvideo -an out.mkv
+
+@vn-mpdecimate-setpts [fcomplex] probe:out.mp4
+ffmpeg -y -f concat -safe 0 -i $IN/list_img.txt -vf "fps=25,mpdecimate,setpts=N/FRAME_RATE/TB" -an out.mp4
+
+@vn-maskedmerge [fcomplex] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -i $IN/noaudio.mp4 -filter_complex "[0:v][1:v][2:v]maskedmerge" -frames:v 10 -c:v rawvideo -an out.mkv
+
+@vn-rgbashift [fcomplex] exact:out.png
+ffmpeg -y -i $IN/img.png -vf "rgbashift=rh=5:bv=-4:gh=-3:edge=wrap" -frames:v 1 out.png
+
+@vn-premultiply [fcomplex] exact:out.png
+ffmpeg -y -i $IN/logo.png -vf "premultiply=inplace=1" -frames:v 1 out.png
+
+@vn-lut3d-tetrahedral [fcomplex] exact:out.png
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=tetrahedral" -frames:v 1 out.png
+
+@vn-lut3d-trilinear [fcomplex] exact:out.png
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=trilinear" -frames:v 1 out.png
+
+@vn-lut3d-nearest [fcomplex] exact:out.png
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=nearest" -frames:v 1 out.png
+
+@vn-lut3d-pyramid [fcomplex] exact:out.png
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=pyramid" -frames:v 1 out.png
+
+@vn-lut3d-prism [fcomplex] exact:out.png
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/img.png -vf "lut3d=grade.cube:interp=prism" -frames:v 1 out.png
+
+@vn-lut3d-video [fcomplex] lossy:out.mp4
+python3 -c "
+n=9
+print('LUT_3D_SIZE',n)
+for b in range(n):
+  for g in range(n):
+    for r in range(n):
+      print('%.6f %.6f %.6f'%((r/8)**1.4,min(1,g/8*0.8+b/40),(b/8)**0.7))" > grade.cube
+ffmpeg -y -i $IN/src.mp4 -vf "lut3d=file=grade.cube" -an -t 1 out.mp4
+
+@vn-haldclut [fcomplex] exact:out.png
+ffmpeg -y -i $IN/img.png -i $IN/img.png -filter_complex "[1:v]crop=64:64:100:50[c];[0:v][c]haldclut" -frames:v 1 out.png
+
+@vn-haldclut-video [fcomplex] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/img.png -filter_complex "[1:v]crop=64:64:300:200[c];[0:v][c]haldclut=interp=trilinear" -an -t 1 out.mp4

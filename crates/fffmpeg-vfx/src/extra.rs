@@ -49,7 +49,10 @@ impl VideoFilter for ShufflePlanes {
         for p in 0..n {
             let s = self.map[p];
             if s >= n {
-                return Err(Error::arg(format!("{}: Non-existing input plane #{s} mapped to output plane #{p}.", self.name)));
+                return Err(Error::arg(format!(
+                    "{}: Non-existing input plane #{s} mapped to output plane #{p}.",
+                    self.name
+                )));
             }
             let size = |q: usize| (fmt.plane_width(q, input.width), fmt.plane_height(q, input.height));
             if size(s) != size(p) {
@@ -160,7 +163,10 @@ impl VideoFilter for TMix {
         Some(all_planar8())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
-        if self.queue.front().is_some_and(|q| q.format != frame.format || q.width != frame.width || q.height != frame.height)
+        if self
+            .queue
+            .front()
+            .is_some_and(|q| q.format != frame.format || q.width != frame.width || q.height != frame.height)
         {
             self.queue.clear();
         }
@@ -183,9 +189,8 @@ impl VideoFilter for TMix {
             let (w, h) = dims(newest, p);
             let (queue, weights, scale) = (&self.queue, &self.weights, self.scale);
             let w0 = weights[0];
-            let average = w0 > 0.0
-                && weights.iter().all(|w| *w == w0)
-                && (scale * w0 * weights.len() as f32 - 1.0).abs() < 1e-6;
+            let average =
+                w0 > 0.0 && weights.iter().all(|w| *w == w0) && (scale * w0 * weights.len() as f32 - 1.0).abs() < 1e-6;
             par_rows(&mut o.planes[p], h, |y, row| {
                 let mut acc = vec![0f32; w];
                 for (f, &wt) in queue.iter().zip(weights.iter()) {
@@ -746,7 +751,188 @@ fn make_weave(o: &Options, name: &'static str, double: bool) -> Result<Box<dyn F
     Ok(wrap(Weave { bottom_first, double, prev: None, count: 0 }))
 }
 
+// ---------------------------------------------------------------------------------------
+// interlace
+// ---------------------------------------------------------------------------------------
+
+struct Interlace {
+    bff: bool,
+    lowpass: bool,
+    first: Option<VideoFrame>,
+}
+
+impl VideoFilter for Interlace {
+    fn formats(&self) -> Option<Vec<PixelFormat>> {
+        Some(all_planar8())
+    }
+    fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
+        let mut o = input.clone();
+        o.time_base = twice(input.time_base);
+        o.frame_rate = half(input.frame_rate);
+        Ok(o)
+    }
+    fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
+        let Some(first) = self.first.take() else {
+            self.first = Some(frame);
+            return Ok(());
+        };
+        if first.format != frame.format || first.width != frame.width || first.height != frame.height {
+            self.first = Some(frame);
+            return Ok(());
+        }
+        let mut o = like(&first);
+        o.time_base = twice(first.time_base);
+        o.pts = first.pts.map(|p| p / 2);
+        o.duration = 1;
+        let (bff, lowpass) = (self.bff, self.lowpass);
+        for p in 0..planes_of(&first) {
+            let (w, h) = dims(&first, p);
+            let (a, b) = (&first.planes[p], &frame.planes[p]);
+            par_rows(&mut o.planes[p], h, |y, row| {
+                // Even rows come from the first frame (odd ones with scan=bff).
+                let src = if (y & 1 == 0) != bff { a } else { b };
+                let line = |r: usize| &src.data[r * src.stride..r * src.stride + w];
+                let cur = line(y);
+                if !lowpass {
+                    row[..w].copy_from_slice(cur);
+                    return;
+                }
+                // Vertical [1 2 1] filter; the first and the last line of each field
+                // have no neighbour on that side and use themselves.
+                let above = line(if y >= 2 { y - 1 } else { y });
+                let below = line(if y + 2 < h { y + 1 } else { y });
+                for x in 0..w {
+                    row[x] = ((above[x] as u32 + 2 * cur[x] as u32 + below[x] as u32 + 1) >> 2) as u8;
+                }
+            });
+        }
+        out.push(o);
+        Ok(())
+    }
+}
+
+fn make_interlace(o: &Options) -> Result<Box<dyn Filter>> {
+    check_known("interlace", o, &["scan", "lowpass"])?;
+    let bff = opt_enum(o, &["scan"], &[("tff", 0), ("bff", 1)], 0)? == 1;
+    let lowpass = match opt_enum(o, &["lowpass"], &[("off", 0), ("linear", 1), ("complex", 2)], 1) {
+        Ok(v) => v,
+        Err(e) => match opt(o, &["lowpass"]).map(str::trim) {
+            Some("0") => 0,
+            Some("1") => 1,
+            Some("2") => 2,
+            _ => return Err(e),
+        },
+    };
+    if lowpass == 2 {
+        return Err(Error::unsupported("interlace: lowpass=complex is not supported (use linear or off)"));
+    }
+    Ok(wrap(Interlace { bff, lowpass: lowpass == 1, first: None }))
+}
+
+// ---------------------------------------------------------------------------------------
+// mpdecimate
+// ---------------------------------------------------------------------------------------
+
+struct MpDecimate {
+    hi: i64,
+    lo: i64,
+    frac: f32,
+    max_drop: i64,
+    /// Positive: frames dropped in a row; negative: frames kept since the last drop.
+    drop_count: i64,
+    reference: Option<VideoFrame>,
+}
+
+impl MpDecimate {
+    /// Does plane `p` differ noticeably? 8x8 blocks on a 4 sample grid; the leftmost
+    /// eight columns are not looked at (as in the reference).
+    fn plane_differs(&self, a: &VideoFrame, b: &VideoFrame, p: usize) -> bool {
+        let (w, h) = dims(a, p);
+        if w < 16 || h < 8 {
+            return false;
+        }
+        let limit = ((w / 16) * (h / 16)) as f32 * self.frac;
+        let (pa, pb) = (&a.planes[p], &b.planes[p]);
+        let rows: Vec<usize> = (0..h - 7).step_by(4).collect();
+        // (any block over `hi`, number of blocks over `lo`) per row of blocks.
+        let per_row: Vec<(bool, u32)> = {
+            use rayon::prelude::*;
+            rows.par_iter()
+                .map(|&y| {
+                    let (mut over, mut count) = (false, 0u32);
+                    let mut x = 8;
+                    while x + 7 < w {
+                        let mut sad = 0i64;
+                        for yy in y..y + 8 {
+                            let ra = &pa.data[yy * pa.stride + x..yy * pa.stride + x + 8];
+                            let rb = &pb.data[yy * pb.stride + x..yy * pb.stride + x + 8];
+                            sad += ra.iter().zip(rb).map(|(u, v)| u.abs_diff(*v) as i64).sum::<i64>();
+                        }
+                        if sad > self.hi {
+                            over = true;
+                        }
+                        if sad > self.lo {
+                            count += 1;
+                        }
+                        x += 4;
+                    }
+                    (over, count)
+                })
+                .collect()
+        };
+        per_row.iter().any(|r| r.0) || per_row.iter().map(|r| r.1).sum::<u32>() as f32 > limit
+    }
+
+    fn should_drop(&self, frame: &VideoFrame) -> bool {
+        let Some(r) = &self.reference else { return false };
+        if r.format != frame.format || r.width != frame.width || r.height != frame.height {
+            return false;
+        }
+        if self.max_drop > 0 && self.drop_count >= self.max_drop {
+            return false;
+        }
+        if self.max_drop < 0 && self.drop_count - 1 > self.max_drop {
+            return false;
+        }
+        let planes = planes_of(frame).min(if frame.format.desc().planes >= 3 { 3 } else { 1 });
+        !(0..planes).any(|p| self.plane_differs(r, frame, p))
+    }
+}
+
+impl VideoFilter for MpDecimate {
+    fn formats(&self) -> Option<Vec<PixelFormat>> {
+        Some(fmts(&[YUV8, YUVA8, &[PixelFormat::Gray8, PixelFormat::Gbrp]]))
+    }
+    fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
+        if self.should_drop(&frame) {
+            self.drop_count = (self.drop_count + 1).max(1);
+        } else {
+            self.drop_count = (self.drop_count - 1).min(-1);
+            self.reference = Some(frame.clone());
+            out.push(frame);
+        }
+        Ok(())
+    }
+}
+
+fn make_mpdecimate(o: &Options) -> Result<Box<dyn Filter>> {
+    check_known("mpdecimate", o, &["max", "keep", "hi", "lo", "frac"])?;
+    if opt_i64_range(o, &["keep"], 0, 0, i32::MAX as i64)? != 0 {
+        return Err(Error::unsupported("mpdecimate: keep is not supported"));
+    }
+    Ok(wrap(MpDecimate {
+        hi: opt_i64_range(o, &["hi"], 64 * 12, i32::MIN as i64, i32::MAX as i64)?,
+        lo: opt_i64_range(o, &["lo"], 64 * 5, i32::MIN as i64, i32::MAX as i64)?,
+        frac: opt_f64_range(o, &["frac"], 0.33, 0.0, 1.0)? as f32,
+        max_drop: opt_i64_range(o, &["max"], 0, i32::MIN as i64, i32::MAX as i64)?,
+        drop_count: 0,
+        reference: None,
+    }))
+}
+
 pub fn register(reg: &mut Registry) {
+    add(reg, "mpdecimate", "Remove near-duplicate frames.", &["max", "hi", "lo", "frac"], make_mpdecimate);
+    add(reg, "interlace", "Convert progressive video into interlaced.", &["scan", "lowpass"], make_interlace);
     add(reg, "swapuv", "Swap U and V components.", &[], |o| {
         check_known("swapuv", o, &[])?;
         Ok(wrap(ShufflePlanes { map: [0, 2, 1, 3], name: "swapuv" }))
@@ -772,7 +958,13 @@ pub fn register(reg: &mut Registry) {
     });
     add(reg, "chromashift", "Shift chroma.", &["cbh", "cbv", "crh", "crv", "edge"], make_chromashift);
     add(reg, "rgbashift", "Shift RGBA.", &["rh", "rv", "gh", "gv", "bh", "bv", "ah", "av", "edge"], make_rgbashift);
-    add(reg, "premultiply", "PreMultiply first stream with its own alpha (inplace=1).", &["planes", "inplace"], make_premultiply);
+    add(
+        reg,
+        "premultiply",
+        "PreMultiply first stream with its own alpha (inplace=1).",
+        &["planes", "inplace"],
+        make_premultiply,
+    );
     add_sig(
         reg,
         "maskedmerge",
@@ -872,7 +1064,8 @@ mod tests {
         assert_eq!(out.len(), 1);
         for p in 0..3 {
             for (i, v) in out[0].planes[p].data.iter().enumerate() {
-                let (b, o, m) = (base.planes[p].data[i] as u32, over.planes[p].data[i] as u32, mask.planes[p].data[i] as u32);
+                let (b, o, m) =
+                    (base.planes[p].data[i] as u32, over.planes[p].data[i] as u32, mask.planes[p].data[i] as u32);
                 assert_eq!(*v as u32, ((255 - m) * b + m * o + 127) / 255);
             }
         }
@@ -896,11 +1089,82 @@ mod tests {
         fields("weave", "first_field=bottom", 48);
         fields("doubleweave", "", 48);
         fields("doubleweave", "first_field=b", 48);
+        fields("interlace", "", 24);
+        fields("interlace", "lowpass=off", 24);
+        fields("interlace", "scan=bff:lowpass=linear", 24);
+        assert!(registry().make_filter("interlace", "lowpass=complex").is_err());
         let out = run_ok("separatefields", "", clip(PixelFormat::Yuv420p, 32, 24, 3));
         assert_eq!(out.iter().map(|f| f.pts.unwrap()).collect::<Vec<_>>(), vec![0, 1, 2, 3, 4, 5]);
         assert_eq!((out[0].time_base.num, out[0].time_base.den), (1, 50));
         let out = run_ok("weave", "", clip(PixelFormat::Yuv420p, 32, 24, 4));
         assert_eq!(out.iter().map(|f| f.pts.unwrap()).collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!((out[0].time_base.num, out[0].time_base.den), (2, 25));
+    }
+    fn luma(vals: &[u8]) -> Vec<VideoFrame> {
+        vals.iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut f = solid(PixelFormat::Yuv420p, 256, 256, &[*v, 128, 128]);
+                f.pts = Some(i as i64);
+                f
+            })
+            .collect()
+    }
+
+    fn kept(args: &str, frames: Vec<VideoFrame>) -> Vec<i64> {
+        run_ok("mpdecimate", args, frames).iter().map(|f| f.pts.unwrap()).collect()
+    }
+
+    #[test]
+    fn mpdecimate_decisions() {
+        // All of these sequences were run through ffmpeg; the kept frames are its.
+        assert_eq!(kept("", luma(&[100; 4])), vec![0]);
+        assert_eq!(kept("", luma(&[100, 104, 108, 112, 116])), vec![0, 2, 4], "compares with the last kept frame");
+        assert_eq!(kept("", luma(&[100, 105])), vec![0]);
+        assert_eq!(kept("", luma(&[100, 106])), vec![0, 1]);
+        assert_eq!(kept("max=2", luma(&[100; 10])), vec![0, 3, 6, 9]);
+        assert_eq!(kept("max=-2", luma(&[100; 10])), vec![0, 2, 4, 6, 8]);
+        assert_eq!(kept("max=-3", luma(&[100; 10])), vec![0, 1, 3, 4, 6, 7, 9]);
+        let seq = [100, 100, 100, 130, 100, 100, 100, 100, 130, 131];
+        assert_eq!(kept("max=2", luma(&seq)), vec![0, 3, 4, 7, 8]);
+        assert_eq!(kept("max=-2", luma(&seq)), vec![0, 2, 3, 4, 6, 8]);
+        assert_eq!(kept("frac=1", luma(&seq)), vec![0, 3, 4, 8]);
+        // One 8x8 block: 12 levels are tolerated, 13 are not; the first 8 columns are blind.
+        let block = |x0: usize, d: u8| {
+            let mut v = luma(&[100, 100]);
+            for y in 64..72 {
+                for x in x0..x0 + 8 {
+                    v[1].planes[0].data[y * 256 + x] = 100 + d;
+                }
+            }
+            v
+        };
+        assert_eq!(kept("", block(64, 12)), vec![0]);
+        assert_eq!(kept("", block(64, 13)), vec![0, 1]);
+        assert_eq!(kept("", block(68, 24)), vec![0, 1]);
+        assert_eq!(kept("", block(0, 104)), vec![0]);
+    }
+
+    #[test]
+    fn mpdecimate_matches_ffmpeg_on_noise() {
+        // Frames repeated with small and large perturbations.
+        let base = clip(PixelFormat::Yuv420p, 96, 64, 3);
+        let mut frames = Vec::new();
+        for (i, k) in [0usize, 0, 1, 1, 1, 2, 0, 0, 2, 2].iter().enumerate() {
+            let mut f = base[*k].clone();
+            if i % 3 == 1 {
+                for v in f.planes[0].data.iter_mut().step_by(7) {
+                    *v = v.saturating_add(3);
+                }
+            }
+            f.pts = Some(i as i64);
+            frames.push(f);
+        }
+        let Some(theirs) = ffmpeg_vf("mpdecimate", &frames) else { return };
+        let ours = run_ok("mpdecimate", "", frames);
+        assert_eq!(ours.len(), theirs.len());
+        for (a, b) in ours.iter().zip(&theirs) {
+            assert!(same_pixels(a, b));
+        }
     }
 }

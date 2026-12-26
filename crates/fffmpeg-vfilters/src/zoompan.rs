@@ -413,8 +413,7 @@ mod tests {
         // zoom and position restart with every input frame; the previous frame's last
         // values are visible as pzoom / px / py.
         let frames: Vec<VideoFrame> = (0..2).map(|i| pattern(PixelFormat::Gray8, 320, 240, i)).collect();
-        let mut f = make_zoompan(&Options::parse("z=min(zoom+0.1,1.5):x=x+3.7:y=y+1.3+px:d=3:s=160x120", ':'))
-            .unwrap();
+        let mut f = make_zoompan(&Options::parse("z=min(zoom+0.1,1.5):x=x+3.7:y=y+1.3+px:d=3:s=160x120", ':')).unwrap();
         // (downcasting is not available on trait objects: drive it through the trait)
         f.configure(&[link_of(&frames[0])]).unwrap();
         let mut out = Vec::new();
