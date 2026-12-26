@@ -391,8 +391,9 @@ any row that is not in that list.
 
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|
-| `corpus.txt` | 2,397 | 2,376 |
+| `corpus.txt` and the files it is split into | 2,397 | 2,379 |
 | `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 553 |
+| `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
 For 17 of the passing rows the reference build of ffmpeg lacks an encoder (libvorbis, libwebp); there
 the corpus only checks that FFFmpeg runs the command.
