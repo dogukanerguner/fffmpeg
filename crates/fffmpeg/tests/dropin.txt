@@ -331,3 +331,59 @@ ffmpeg -v error -f lavfi -i "color=d=0.1" -filter_complex "[0:v]split[a][b]" -ma
 [fc#0] Filter 'split' has output 1 (b) unconnected
 Error binding filtergraph inputs/outputs: Invalid argument
 234
+
+@glued-mp3-files libmp3lame
+ffmpeg -v error -f lavfi -i "sine=d=1" -c:a libmp3lame a.mp3
+ffmpeg -v error -i "concat:a.mp3|a.mp3" -f null - 2>&1 | grep -c "Invalid data found"
+ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "concat:a.mp3|a.mp3"
+=>
+1
+81
+
+@chapters-opus libopus
+printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=Two\n' > c.txt
+ffmpeg -v error -f lavfi -i "sine=d=2" -i c.txt -map_metadata 1 -c:a libopus a.opus; ffprobe -v error -show_entries chapter=id,start_time:chapter_tags -of compact a.opus
+=>
+chapter|id=0|start_time=0.000000|tag:title=One
+chapter|id=1|start_time=1.000000|tag:title=Two
+
+@complex-graph-streams
+ffmpeg -v error -f lavfi -i "color=s=64x64:d=0.2" -f lavfi -i "sine=d=0.2" -filter_complex '[0:v]split[a],scale=32:32' -map 1:a -c:v mjpeg -c:a pcm_s16le o.mkv -map '[a]' -c:v mjpeg p.mkv
+for f in o p; do ffprobe -v error -show_entries stream=codec_type,width -of csv=p=0 $f.mkv; done
+ffmpeg -v error -f lavfi -i "color=s=64x64:d=0.2" -filter_complex '[0:v]null[a]' -filter_complex '[a]scale=32:32[b]' -map '[b]' -c:v mjpeg q.mkv; ffprobe -v error -show_entries stream=width -of csv=p=0 q.mkv
+=>
+video,32
+audio
+video,64
+32
+
+@damaged-files-are-reported libmp3lame
+ffmpeg -v error -f lavfi -i "testsrc=s=160x120:d=1:r=10" a.gif
+ffmpeg -v error -f lavfi -i "testsrc=s=160x120" -frames:v 1 a.jpg
+ffmpeg -v error -f lavfi -i "sine=d=2" a.flac
+ffmpeg -v error -f lavfi -i "sine=d=2" -c:a pcm_s16le a.mkv
+for f in a.gif a.jpg a.flac a.mkv; do head -c $(($(wc -c < $f) * 6 / 10)) $f > cut.${f#a.}; done
+for f in a.gif cut.gif a.jpg cut.jpg a.flac cut.flac a.mkv cut.mkv; do ffmpeg -v error -i $f -f null - 2> log; echo "$f $? $(test -s log && echo damaged || echo clean)"; done
+=>
+a.gif 0 clean
+cut.gif 0 damaged
+a.jpg 0 clean
+cut.jpg 0 damaged
+a.flac 0 clean
+cut.flac 0 damaged
+a.mkv 0 clean
+cut.mkv 0 damaged
+
+@default-mp3-bit-rates libmp3lame
+for r in 8000 16000 22050 32000 44100; do for c in 1 2; do ffmpeg -v error -y -f lavfi -i "sine=d=1" -ar $r -ac $c a.mp3; echo "$r $c $(ffprobe -v error -show_entries stream=bit_rate -of csv=p=0 a.mp3)"; done; done
+=>
+8000 1 8000
+8000 2 24000
+16000 1 24000
+16000 2 48000
+22050 1 32000
+22050 2 64000
+32000 1 48000
+32000 2 96000
+44100 1 64000
+44100 2 128000

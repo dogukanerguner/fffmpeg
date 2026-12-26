@@ -823,7 +823,9 @@ mod tests {
             "Hi & bye!"
         );
         let m = convert_packet(CodecId::Subrip, CodecId::MovText, b"<u>hey</u>", 0).unwrap();
-        assert_eq!(m, [0, 3, b'h', b'e', b'y']);
+        assert_eq!(m[..5], [0, 3, b'h', b'e', b'y']);
+        // one style record: characters 0 to 3, font 1, underlined, 16 points, white
+        assert_eq!(m[5..], *b"\0\0\0\x16styl\0\x01\0\0\0\x03\0\x01\x04\x10\xff\xff\xff\xff");
         assert_eq!(conv(CodecId::MovText, CodecId::Subrip, "\0\x02ok trailing"), "ok");
         assert_eq!(convert_packet(CodecId::MovText, CodecId::Text, &[0, 50, b'a'], 0).unwrap(), b"a");
     }

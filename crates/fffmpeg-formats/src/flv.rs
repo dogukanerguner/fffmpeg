@@ -1702,9 +1702,12 @@ mod tests {
         let mut b = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
         b.extend_from_slice(&[9, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0x17]);
         assert!(open(Input::from_memory(b, "m"), &Options::new()).is_err());
-        // unsupported sample rate for MP3
+        // a sample rate FLV has no code for (48 kHz MP3 is written with the code of 44.1 kHz)
         let mut m = create(SharedBuf::default().output(), &Options::new()).unwrap();
         let s = Stream::new(0, CodecParameters::audio(CodecId::Mp3, 48000, 2, SampleFormat::S16), Rational::MILLIS);
+        assert!(m.write_header(&[s], &Metadata::new()).is_ok());
+        let mut m = create(SharedBuf::default().output(), &Options::new()).unwrap();
+        let s = Stream::new(0, CodecParameters::audio(CodecId::Mp3, 32000, 2, SampleFormat::S16), Rational::MILLIS);
         assert!(m.write_header(&[s], &Metadata::new()).is_err());
     }
 

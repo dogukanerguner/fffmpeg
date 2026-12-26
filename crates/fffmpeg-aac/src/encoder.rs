@@ -516,15 +516,16 @@ fn sfb_count_for(off: &[u16], lines: f64) -> usize {
     nb
 }
 
-/// Default bit rate for a channel count at 44.1/48 kHz.
+/// Default bit rate for a channel count at 44.1/48 kHz, the sums ffmpeg's encoder uses:
+/// 69 kb/s for a single channel, 128 kb/s for a pair, 16 kb/s for the LFE channel.
 pub fn default_bit_rate(channels: usize) -> u64 {
     match channels {
-        1 => 96_000,
+        1 => 69_000,
         2 => 128_000,
-        3 => 192_000,
-        4 => 256_000,
-        5 => 320_000,
-        _ => 384_000,
+        3 => 197_000,
+        4 => 266_000,
+        5 => 325_000,
+        _ => 341_000,
     }
 }
 
@@ -589,7 +590,7 @@ impl AacEncoder {
             cfg.options.get_parsed::<f32>("q")?.or(cfg.options.get_parsed::<f32>("global_quality")?);
         let mut bit_rate = cfg.params.bit_rate as f64;
         if bit_rate <= 0.0 {
-            bit_rate = default_bit_rate(channels) as f64 * (sample_rate as f64 / 44100.0).min(1.0);
+            bit_rate = default_bit_rate(channels) as f64 * (sample_rate as f64 / 44100.0).min(1.0).sqrt();
         }
         bit_rate = bit_rate.clamp(1000.0 * channels as f64, max_rate * 0.98);
         let vbr_u = match vbr_q {

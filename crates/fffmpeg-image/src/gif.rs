@@ -598,6 +598,9 @@ impl GifDecoder {
         self.idx.clear();
         self.idx.resize(im.w * im.h, 0);
         let got = lzw_decode(min_code, &self.codes, &mut self.idx);
+        if got < self.idx.len() {
+            fffmpeg_core::flog::damage("gif", "LZW decode failed");
+        }
         let rows_ok = if got == im.w * im.h { im.h } else { got / im.w };
         // Build the colour lookup (BGRA, transparent index has alpha 0).
         let table = im.lct.or(screen.gct).unwrap_or(&[]);

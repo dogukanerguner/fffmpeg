@@ -278,9 +278,16 @@ impl MatroskaDemuxer {
     /// One step of reading: an element is processed, damaged data is skipped, the end is
     /// noted in `done`.
     fn step(&mut self) -> Result<()> {
+        let start = self.input.tell();
         match self.advance() {
             Ok(_) => {}
-            Err(Error::Eof) => self.done = true,
+            Err(Error::Eof) => {
+                // (at the regular end nothing of a next element was read)
+                if self.input.tell() > start {
+                    fffmpeg_core::flog::damage("matroska,webm", "File ended prematurely");
+                }
+                self.done = true;
+            }
             Err(Error::InvalidData(_)) => {
                 // Damaged data: continue with the next cluster.
                 match self.resync() {

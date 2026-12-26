@@ -80,7 +80,7 @@ impl Kernel for MpaKernel {
             };
             let len = if h.frame_len == 0 { data.len() - off } else { h.frame_len };
             if len <= 4 || off + len > data.len() {
-                out.error = Some(Error::invalid("mpeg audio: truncated frame"));
+                // The file was cut here. ffmpeg drops such a frame without a word.
                 return out;
             }
             let frame = &data[off..off + len];

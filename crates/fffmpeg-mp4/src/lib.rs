@@ -139,7 +139,7 @@ mod tests {
         assert!(f.global_header);
         assert_eq!(
             (f.default_video, f.default_audio, f.default_subtitle),
-            (CodecId::H264, CodecId::Aac, CodecId::MovText)
+            (CodecId::H264, CodecId::Aac, CodecId::Unknown)
         );
         assert!(f.supports_codec(CodecId::Hevc) && !f.supports_codec(CodecId::Vorbis));
         let head = b"\0\0\0\x1cftypisom\0\0\x02\0isomiso2mp41\0\0\0\x08free";

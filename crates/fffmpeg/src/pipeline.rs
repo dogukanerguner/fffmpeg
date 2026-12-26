@@ -1532,6 +1532,25 @@ fn joined_graphs(descs: Vec<&str>) -> Vec<String> {
     list.into_iter().map(|(t, ..)| t).collect()
 }
 
+/// Say that a packet could not be decoded, in the words scripts look for that check files
+/// with `ffmpeg -v error -i file -f null -`. `label` is `aist#0:1/aac`.
+fn report_damage(label: &str, e: &Error, count: u64) {
+    if count > 50 {
+        return;
+    }
+    let codec = label.split_once('/').map_or("", |(_, c)| c);
+    let msg = crate::fail::detail(e).unwrap_or("damaged data");
+    log_error!("{} {msg}", crate::fail::ctx(codec));
+    log_error!(
+        "{} {} Error submitting packet to decoder: Invalid data found when processing input",
+        crate::fail::ctx(label),
+        crate::fail::ctx(&format!("dec:{codec}"))
+    );
+    if count == 50 {
+        log_error!("(further decoding errors are not shown)");
+    }
+}
+
 /// The first option whose stream specifier makes no sense: what ffmpeg says about it, and
 /// whether that happens while it reads the options of the file. Specifiers that make sense
 /// but are not supported get a warning.
@@ -2520,9 +2539,7 @@ fn run_decoder(
                 }
                 errors += 1;
                 shared.decode_errors.fetch_add(1, Ordering::Relaxed);
-                if errors <= 5 {
-                    log_warn!("[{}] error while decoding: {e}", job.label);
-                }
+                report_damage(&job.label, &e, errors);
                 continue;
             }
             Err(e) => return Err(e),
@@ -2542,9 +2559,7 @@ fn run_decoder(
                 Err(e @ (Error::InvalidData(_) | Error::Unsupported(_))) => {
                     errors += 1;
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
-                    if errors <= 5 {
-                        log_warn!("[{}] error while decoding: {e}", job.label);
-                    }
+                    report_damage(&job.label, &e, errors);
                     break;
                 }
                 Err(e) => return Err(e),
@@ -2585,9 +2600,10 @@ fn run_decoder(
                         break;
                     }
                 }
-                Err(Error::InvalidData(_)) | Err(Error::Unsupported(_)) => {
+                Err(e @ (Error::InvalidData(_) | Error::Unsupported(_))) => {
                     errors += 1;
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    report_damage(&job.label, &e, errors);
                     guard += 1;
                     if guard > 1000 {
                         break;
@@ -5314,7 +5330,7 @@ fn run_plan(
             rx.ahead = ahead;
             routes[f][s].push(Route::Decode(tx));
             let job = DecJob {
-                label: format!("in#{f}:{s}/{}", stream.params.codec_id),
+                label: format!("{}ist#{f}:{s}/{}", stream.media_type().letter(), stream.params.codec_id),
                 stream,
                 end_us: inp.end_us,
                 trim_start: inp.seeking,

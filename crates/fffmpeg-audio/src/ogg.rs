@@ -88,6 +88,7 @@ fn read_page(input: &mut Input, limit: u64) -> Result<Page> {
                     input.skip(total as u64)?;
                     return Ok(out);
                 }
+                fffmpeg_core::flog::damage("ogg", "CRC mismatch!");
             }
             // Truncated or damaged page: fall through and resynchronise behind it.
         }
@@ -1367,6 +1368,32 @@ mod tests {
             m.write_packet(p).unwrap();
         }
         m.write_trailer().unwrap();
+    }
+
+    #[test]
+    fn chapters_in_comments() {
+        let mut tags = Metadata::new();
+        for (k, v) in [
+            ("title", "T"),
+            ("CHAPTER001", "00:01:02.500"),
+            ("chapter000", "00:00:00.000"),
+            ("CHAPTER001NAME", "Two"),
+            ("CHAPTER002", "nonsense"),
+            ("CHAPTERS", "2"),
+        ] {
+            tags.0.push((k.to_string(), v.to_string()));
+        }
+        let c = take_chapters(&mut tags);
+        assert_eq!(c.len(), 2);
+        assert_eq!((c[0].start_us, c[0].end_us, c[0].title.as_str()), (0, 62_500_000, ""));
+        assert_eq!((c[1].start_us, c[1].title.as_str()), (62_500_000, "Two"));
+        // what is no chapter stays a comment
+        let left: Vec<&str> = tags.iter().map(|(k, _)| k).collect();
+        assert_eq!(left, ["title", "CHAPTER002", "CHAPTERS"]);
+        for bad in ["", ":", "1:2", "a:b:c", "1:2:3.x", "1:2:3.\u{e9}\u{e9}", "99999999999:0:0"] {
+            assert_eq!(chapter_time(bad), None, "{bad}");
+        }
+        assert_eq!(chapter_time("0:0:1.5"), Some(1_500_000));
     }
 
     #[test]

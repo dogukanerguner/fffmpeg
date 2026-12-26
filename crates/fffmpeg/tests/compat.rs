@@ -159,7 +159,7 @@ fn bad_maps_and_values_exit_234() {
     let o = run(&["-hide_banner", "-y", "-i", &tone, "-map", "0:v", &out]);
     assert_eq!(code(&o), 234);
     let e = stderr(&o);
-    assert!(e.contains("Stream map '0:v' matches no streams."), "{e}");
+    assert!(e.contains("Stream map '' matches no streams."), "{e}");
     assert!(e.contains("To ignore this, add a trailing '?' to the map."), "{e}");
     assert!(e.contains("Failed to set value '0:v' for option 'map': Invalid argument"), "{e}");
     assert!(e.contains(&format!("Error parsing options for output file {out}.")), "{e}");

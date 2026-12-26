@@ -102,6 +102,16 @@ pub fn verbose(name: &str, text: &str) {
     log(VERBOSE, name, text)
 }
 
+/// Damage in a file that is read or decoded around it: `[mjpeg @ 0x…] text` at `error`
+/// level, which is how scripts find broken files (`ffmpeg -v error -i file -f null -`).
+/// `name` is ffmpeg's name of the demuxer or decoder.
+pub fn damage(name: &str, text: &str) {
+    if enabled(ERROR) {
+        let ptr = 0x6000_0100_0000u64 + ((std::process::id() as u64 & 0xfff) << 16);
+        out(ERROR, &format!("[{name} @ {ptr:#x}] {text}\n"));
+    }
+}
+
 /// A pointer-like value for instance `index` of a graph, formatted like ffmpeg's `%p`.
 pub fn instance_prefix(filter: &str, index: usize, parsed: bool) -> Arc<str> {
     let ptr = 0x6000_0000_0000u64 + 0x1c0 * (index as u64 + 1) + ((std::process::id() as u64 & 0xfff) << 16);

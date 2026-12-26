@@ -521,7 +521,8 @@ impl<K: Kernel, S: Stage> Decoder for ChunkedDecoder<K, S> {
             if self.flushed {
                 self.dispatch();
                 if self.in_flight.is_empty() {
-                    return Err(Error::Eof);
+                    // (the failures of the last batches; no packet is left to report them)
+                    return Err(self.errors.pop_front().unwrap_or(Error::Eof));
                 }
                 self.collect(true);
             } else {

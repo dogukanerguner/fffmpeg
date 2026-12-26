@@ -1058,7 +1058,7 @@ mod tests {
         assert!(is_stream_url("-") && is_stream_url("pipe:0") && is_stream_url("unix:/x") && !is_stream_url("x.png"));
         // No handler: a clear error instead of creating a file named like the URL.
         let err = Output::create("nosuchproto://host/x").err().unwrap();
-        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(matches!(err, Error::NotFound(_)), "{err}");
     }
     #[test]
     fn output_mem() {

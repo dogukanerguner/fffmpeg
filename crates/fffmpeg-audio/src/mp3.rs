@@ -249,6 +249,8 @@ pub struct Mp3Demuxer {
     scale: i64,
     /// Samples to cut from the end of the last frame (LAME tag padding).
     end_trim: i64,
+    /// The next packet follows the one before it (no seek in between).
+    contiguous: bool,
     /// Samples before the frame at the current position.
     sample_pos: i64,
     /// Frames before the current position.
@@ -383,6 +385,13 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         if let (Some(d), true) = (stream.duration, frames.is_some()) {
             stream.duration = Some((d - (skip as i64 + end_trim) * scale).max(0));
         }
+        // Files glued together: the first one's header does not know where the end is.
+        if let (Some(told), Some(end)) = (vbr.as_ref().and_then(|v| v.bytes), data_end) {
+            let real = end.saturating_sub(data_start);
+            if real > told as u64 + told as u64 / 16 {
+                end_trim = 0;
+            }
+        }
     }
     // Attached pictures (APIC): one video stream each, delivered as a single packet.
     let mut streams = vec![stream];
@@ -417,6 +426,7 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         frame_pos: 0,
         index: Vec::new(),
         exact: true,
+        contiguous: false,
     }))
 }
 
@@ -476,12 +486,21 @@ impl Demuxer for Mp3Demuxer {
         if let Some(p) = self.pending_pics.pop_front() {
             return Ok(p);
         }
+        let before = self.input.tell();
         let h = self.next_header()?;
         self.note_index();
-        let pos = self.input.tell();
+        let mut pos = self.input.tell();
+        // Junk in the middle (the tags of the next file in `concat:a.mp3|b.mp3`) goes out
+        // in front of the frame behind it, as from ffmpeg's parser: a decoder drops both.
+        let junk = if self.contiguous { (pos - before).min(1024) } else { 0 };
+        self.contiguous = true;
+        if junk > 0 && self.input.is_seekable() {
+            pos -= junk;
+            self.input.seek(pos)?;
+        }
         // (what there is of a truncated last frame is handed out, as ffmpeg does)
         let left = self.data_end.map_or(u64::MAX, |e| e.saturating_sub(pos));
-        let data = self.input.read_up_to(h.frame_size.min(left.min(1 << 20) as usize))?;
+        let data = self.input.read_up_to((junk as usize + h.frame_size).min(left.min(1 << 20) as usize))?;
         let pts = self.sample_pos * self.scale;
         self.sample_pos += h.samples as i64;
         self.frame_pos += 1;
@@ -522,6 +541,7 @@ impl Demuxer for Mp3Demuxer {
 
     fn seek(&mut self, ts_us: i64) -> Result<()> {
         self.landing = None;
+        self.contiguous = false;
         if !self.input.is_seekable() {
             return Err(Error::unsupported("cannot seek in a non-seekable MPEG audio stream"));
         }
