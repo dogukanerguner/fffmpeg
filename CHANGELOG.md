@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+- macOS: the AV1 / VP9 hardware-decoder query is made when such a stream is opened instead of at
+  every start; `fffmpeg -version` takes about 8 ms instead of about 20 ms on an M5.
+
+Packaging and installation (no change to the programs' behaviour):
+
+- Static Linux builds: `fffmpeg-<version>-{x86_64,aarch64}-unknown-linux-musl.tar.gz`, linked
+  statically, run on any Linux (Alpine, glibc older than 2.28, `FROM scratch` containers). They use
+  the mimalloc allocator: with musl's own allocator the same build took 1.4 to 2.4 times as long as
+  the glibc build on our transcoding checks (AArch64); with mimalloc it is within 3% of the glibc
+  build on AArch64 and 0 to 19% slower on x86-64 (six jobs on the CI machines; the release workflow
+  prints the comparison for every release). The glibc builds remain the default where they run.
+- `install.sh` picks the static build on musl systems and where glibc is older than 2.28 (it used
+  to stop there), and falls back to it when the glibc build does not start. `FFFMPEG_LIBC=gnu|musl`
+  overrides the choice.
+- `.deb` and `.rpm` packages for x86-64 and AArch64 as release assets (the glibc binaries in
+  `/usr/bin`, licences and documentation in `/usr/share/doc/fffmpeg`).
+- Container image `ghcr.io/dogukanerguner/fffmpeg` (amd64 and arm64): the two static binaries in an
+  otherwise empty image.
+- Homebrew tap: `brew install dogukanerguner/fffmpeg/fffmpeg` installs the prebuilt binaries;
+  `fffmpeg-source` builds from source with SVT-AV1. The release's `fffmpeg.rb` asset is now the
+  binary formula; the source formula is `fffmpeg-source.rb`.
+- Scoop: the repository is a bucket (`scoop bucket add fffmpeg https://github.com/dogukanerguner/fffmpeg`).
+  The manifest covers Windows on ARM with the x86-64 build (runs under emulation).
+- winget manifest in `packaging/winget` (validated and installed from the local files in CI; not
+  submitted to the community repository).
+- `cargo binstall --git https://github.com/dogukanerguner/fffmpeg fffmpeg` downloads the release
+  archive instead of compiling.
+- New workflow `verify-release.yml`: after a release is published it runs the one-line installers
+  from the README against the real release on Linux x86-64 / AArch64, macOS arm64 / Intel and
+  Windows x64 / ARM64, checks `SHA256SUMS` independently, runs the smoke test on what was installed,
+  runs the installer in 18 distribution images, and installs through Homebrew, Scoop, winget,
+  cargo-binstall, the `.deb` / `.rpm` packages and the container image.
+
 ## 0.1.1 — 2026-12-25
 
 - Channel mixing (`-ac`, `aformat=channel_layouts`, `aresample=ac=…`, `pan`) now reproduces
