@@ -24,6 +24,7 @@ pub mod metrics;
 pub mod palette;
 
 pub mod delogo;
+pub mod detect;
 pub mod retime;
 pub mod xfade;
 
@@ -46,6 +47,7 @@ pub fn register(reg: &mut Registry) {
     draw::register(reg);
     xfade::register(reg);
     delogo::register(reg);
+    detect::register(reg);
     retime::register(reg);
 }
 
