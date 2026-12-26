@@ -179,7 +179,7 @@ CRF values, tunes, profiles, pixel formats, sizes, frame rates and MP4 / MKV / M
 hashes of the output do not change. It is not identical when the thread count differs (an x264
 property: pin `-threads N` across machines), with multi-threaded VBV (x264 itself is not
 deterministic there), or when the command scales or converts pixel formats (our scaler is not
-bit-exact with swscale). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
+always bit-exact with swscale). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
 the statistics file under ffmpeg's name (`ffmpeg2pass-0.log`), and the second pass is the same stream. Only
 macOS arm64 with x264 build 165 has been run. **libx264 is GPL-2.0-or-later: a binary built with
 it and distributed falls under the GPL.** Build with `FFFMPEG_NO_X264=1` (or without the `x264`
@@ -571,7 +571,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **Scaler**: 8-bit results equal swscale's (measured with `-filter_threads 1`: 220 combinations of size and
   algorithm, 550 of pixel formats). Not equal: the last column of pictures of odd width converted from YUV
   to RGB or packed YUV, the last row of odd height from BGR to 4:2:0, and formats with more than 8 bits
-  (±1; up to 744 of 65535 from 8-bit YUV to `rgb48`).
+  (±1; up to 744 of 65535 from 8-bit YUV to `rgb48`). This was measured on arm64; on x86-64 ffmpeg's
+  own assembly rounds differently from its C code, and the two outputs are about 70 dB PSNR apart.
+  The exact arithmetic costs time: most scaling jobs use about 1.3 to 2 times the CPU time of
+  FFFmpeg 0.2.0, whose results were only close.
 * **HLS**: tags inside fMP4 segments are kept when a playlist is copied to another file; ffmpeg drops them.
 
 **Works, with caveats**

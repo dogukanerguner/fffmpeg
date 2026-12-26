@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, compat-r2x]
+    branches: [main, compat-r2]
   pull_request:
 
 env:

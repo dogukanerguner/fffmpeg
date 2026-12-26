@@ -23,6 +23,8 @@ Drop-in compatibility, second round (`scripts/compat.py`):
 - Corpus: 2,376 of the 2,397 commands of round one and 553 of 570 new ones do what ffmpeg 8.1.2 does.
 - Scaler: the default bicubic and every other `flags=` value, the pixel format conversions and the
   colour range handling of `scale` compute what swscale computes (8-bit; exceptions in the README).
+  Most scaling jobs are slower than in 0.2.0 for it (about 1.3 to 2 times the CPU time; ratios that
+  the old scaler had no fast path for, such as 1080p to 854x480, are faster).
 - Timing: seeks and stream copies land where ffmpeg's do in MP4, Matroska, MPEG-TS and FLV; edit lists
   are applied when decoding; gaps in audio reach the output; `aresample=async`, `min_comp`,
   `min_hard_comp`, `comp_duration`, `max_soft_comp`, `first_pts`; `-frames` ends the other streams;
