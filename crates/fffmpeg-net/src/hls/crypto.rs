@@ -123,28 +123,30 @@ pub fn sequence_iv(seq: u64) -> [u8; 16] {
     iv
 }
 
+/// AES-128-CBC with PKCS#7 padding: how an HLS muxer encrypts one media segment.
+pub fn encrypt(plain: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
+    use aes::cipher::BlockEncrypt;
+    let cipher = Aes128::new(GenericArray::from_slice(key));
+    let pad = BLOCK - plain.len() % BLOCK;
+    let mut data = Vec::with_capacity(plain.len() + pad);
+    data.extend_from_slice(plain);
+    data.extend(std::iter::repeat(pad as u8).take(pad));
+    let mut prev = *iv;
+    for block in data.chunks_exact_mut(BLOCK) {
+        for (b, p) in block.iter_mut().zip(prev.iter()) {
+            *b ^= *p;
+        }
+        let mut g = GenericArray::clone_from_slice(block);
+        cipher.encrypt_block(&mut g);
+        block.copy_from_slice(&g);
+        prev.copy_from_slice(block);
+    }
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aes::cipher::BlockEncrypt;
-
-    fn encrypt(plain: &[u8], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
-        let cipher = Aes128::new(GenericArray::from_slice(key));
-        let pad = BLOCK - plain.len() % BLOCK;
-        let mut data = plain.to_vec();
-        data.extend(std::iter::repeat(pad as u8).take(pad));
-        let mut prev = *iv;
-        for block in data.chunks_exact_mut(BLOCK) {
-            for (b, p) in block.iter_mut().zip(prev.iter()) {
-                *b ^= *p;
-            }
-            let mut g = GenericArray::clone_from_slice(block);
-            cipher.encrypt_block(&mut g);
-            block.copy_from_slice(&g);
-            prev.copy_from_slice(block);
-        }
-        data
-    }
 
     /// Yields at most `step` bytes per call.
     struct Dribble<'a>(&'a [u8], usize);

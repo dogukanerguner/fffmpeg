@@ -225,6 +225,14 @@ pub trait Filter: Send {
     /// sample format its frames will be converted to (by an encoder). A converter
     /// uses it the way libswresample uses its output format; most filters ignore it.
     fn set_output_sample_format(&mut self, _fmt: crate::sample::SampleFormat) {}
+    /// Asked before `configure` of a video filter with one input whose frames would be
+    /// converted from `input` to `want` further down the chain: can the filter deliver
+    /// `want` itself? A scaler answers yes (ffmpeg's `scale` scales and converts in one
+    /// pass, which gives the chroma planes their final size directly) and then reports
+    /// `want` as its output format; everything else leaves the conversion to the graph.
+    fn negotiate_output_pix_fmt(&mut self, _input: PixelFormat, _want: PixelFormat) -> bool {
+        false
+    }
     /// Given the format of each input, set up and return the format of each output.
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>>;
     /// Consume one frame on input `pad`; append any produced frames to `out`.

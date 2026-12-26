@@ -29,6 +29,59 @@ pub fn flag_enabled(flags: &str, name: &str) -> bool {
     on
 }
 
+/// Which of the options given on a command line were looked at by anybody.
+///
+/// A component reads the options it knows and ignores the rest, so nobody notices an
+/// option that no component knows. The command line hands its option names to
+/// [`watch`]; every lookup of one of them is recorded, and [`unread`] returns the names
+/// nobody asked for, which the caller reports instead of dropping them silently.
+mod usage {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static NAMES: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+    pub fn watch(names: &[String]) {
+        let mut g = NAMES.lock().unwrap();
+        *g = names.iter().map(|n| (n.clone(), false)).collect();
+        ACTIVE.store(!g.is_empty(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn read(key: &str) {
+        if ACTIVE.load(Ordering::Relaxed) {
+            mark(|name| name == key);
+        }
+    }
+
+    #[inline]
+    pub fn read_all(keys: &[(String, String)]) {
+        if ACTIVE.load(Ordering::Relaxed) {
+            mark(|name| keys.iter().any(|(k, _)| k == name));
+        }
+    }
+
+    #[cold]
+    fn mark(hit: impl Fn(&str) -> bool) {
+        let mut g = NAMES.lock().unwrap();
+        for (name, seen) in g.iter_mut() {
+            if !*seen && hit(name) {
+                *seen = true;
+            }
+        }
+        if g.iter().all(|(_, seen)| *seen) {
+            ACTIVE.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn unread() -> Vec<String> {
+        NAMES.lock().unwrap().iter().filter(|(_, seen)| !*seen).map(|(n, _)| n.clone()).collect()
+    }
+}
+
+pub use usage::{unread as unread_options, watch as watch_options};
+
 impl Options {
     pub fn new() -> Self {
         Options(Vec::new())
@@ -40,10 +93,13 @@ impl Options {
         self.0.len()
     }
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        // whoever walks the whole dictionary may use any of it
+        usage::read_all(&self.0);
         self.0.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
     /// Case-sensitive lookup.
     pub fn get(&self, key: &str) -> Option<&str> {
+        usage::read(key);
         self.0.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
     /// Case-insensitive lookup (metadata).
@@ -63,7 +119,18 @@ impl Options {
             self.0.push((key, value));
         }
     }
+    /// Set a tag the way ffmpeg's dictionaries do, order included: an entry whose key differs
+    /// at most in case is dropped, the last entry takes its place, and the new entry (with
+    /// the new spelling) goes to the end.
+    pub fn set_last(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        let key = key.into();
+        if let Some(i) = self.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+            self.0.swap_remove(i);
+        }
+        self.0.push((key, value.into()));
+    }
     pub fn remove(&mut self, key: &str) -> Option<String> {
+        usage::read(key);
         let i = self.0.iter().position(|(k, _)| k.eq_ignore_ascii_case(key))?;
         Some(self.0.remove(i).1)
     }
@@ -182,6 +249,18 @@ pub fn unescape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn set_last_orders_like_av_dict_set() {
+        let mut m = super::Options::new();
+        for (k, v) in [("title", "t"), ("encoder", "a"), ("MAJOR_BRAND", "isom"), ("ARTIST", "x")] {
+            m.set_last(k, v);
+        }
+        m.set_last("ENCODER", "b");
+        let keys: Vec<&str> = m.iter().map(|(k, _)| k).collect();
+        assert_eq!(keys, ["title", "ARTIST", "MAJOR_BRAND", "ENCODER"]);
+        assert_eq!(m.get_ci("encoder"), Some("b"));
+    }
+
     use super::*;
     #[test]
     fn flags() {

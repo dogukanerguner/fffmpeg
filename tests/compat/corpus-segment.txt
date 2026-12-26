@@ -1,0 +1,350 @@
+# Segmenting / streaming muxers: segment, hls, dash, tee.
+# Same format as corpus.txt. Rows that set REAL_FFMPEG run the system ffmpeg in both passes
+# (the harness puts its shim directory first on PATH): they check that the real tools read
+# what was written.
+
+# ======================================================================== segment
+@seg-mkv-notimestamps-reset [segment] files text:l.csv exact:s1.mkv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_list l.csv s%d.mkv
+
+@seg-reset-mkv [segment] files exact:s2.mkv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -reset_timestamps 1 s%d.mkv
+
+@seg-list-ffconcat [segment] files text:l.ffconcat
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 4 -segment_list l.ffconcat "a b%d.ts"
+
+@seg-list-size-prefix [segment] files text:l.csv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_list l.csv -segment_list_size 2 -segment_list_entry_prefix "http://x/" "c,%d.ts"
+
+@seg-list-m3u8-live-start [segment] files text:l.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_list l.m3u8 -segment_list_size 2 -segment_list_flags +live -segment_start_number 7 d%d.ts
+
+@seg-list-m3u8-nocache [segment] files text:l.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_list l.m3u8 -segment_list_flags -cache d%d.ts
+
+@seg-wrap [segment] files text:l.txt
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_list l.txt -segment_wrap 2 e%d.ts
+
+# (needs -copyts to keep the input's timestamps after -ss: the cut times count from the first packet)
+@seg-times-copyts [segment] files text:l.csv
+ffmpeg -y -ss 2 -i $IN/long.mp4 -c copy -copyts -f segment -segment_times 4,6 -segment_list l.csv f%d.mkv
+
+@seg-frames [segment] files text:l.csv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_frames 45,100,200 -segment_list l.csv g%d.mkv
+
+@seg-initial-offset [segment] files text:l.ext exact:h1.mkv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_list l.ext -initial_offset 10 -reset_timestamps 1 h%d.mkv
+
+@seg-break-non-keyframes [segment] files text:l.txt
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_list_type m3u8 -segment_list l.txt -break_non_keyframes 1 -segment_time_delta 0.05 i%d.ts
+
+@seg-write-empty [segment] files text:l.csv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 0.5 -write_empty_segments 1 -segment_list l.csv k%d.mkv
+
+@seg-bframes-mp4 [segment] files text:l.csv exact:m1.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -f segment -segment_time 2 -segment_list l.csv m%d.mp4
+
+@seg-bframes-mp4-reset [segment] files exact:n1.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -f segment -segment_time 2 -reset_timestamps 1 n%d.mp4
+
+@seg-no-template [segment]
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 noperc.ts
+
+@seg-two-numbers [segment]
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 two%d_%d.ts
+
+@seg-width-pads-zero [segment] files
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 "sp%5d.ts"
+
+@seg-wav-list [segment] files text:l.csv
+ffmpeg -y -i $IN/audio.wav -f segment -segment_time 2 -c copy -segment_list l.csv a%03d.wav
+
+@seg-m4a-default-codec [segment] files probe:a001.m4a
+ffmpeg -y -i $IN/audio.wav -f segment -segment_time 2 a%03d.m4a
+
+@seg-flac [segment] files
+ffmpeg -y -i $IN/audio.wav -f segment -segment_time 2 a%03d.flac
+
+@seg-format-option [segment] files exact:o1.dat
+ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -f segment -segment_format matroska -segment_time 4 o%d.dat
+
+@seg-format-options-faststart [segment] files exact:o1.mp4 stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -f segment -segment_time 4 -segment_format_options movflags=+faststart -reset_timestamps 1 o%d.mp4
+# moov before mdat
+head -c 64 o1.mp4 | grep -c moov
+
+@seg-strftime [segment] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -t 2 -f segment -segment_time 10 -strftime 1 "cap_%Y-%m-%d.ts"
+ls | sed 's/[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]/DATE/'
+
+@seg-exclusive-options [segment]
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_times 1,2 o%d.ts
+
+# (a first timestamp of 1/15 s rounds up to a microsecond: every cut comes one key frame late)
+@seg-encode-ts [segment] files text:l.csv
+ffmpeg -y -i $IN/long.mp4 -c:v libx264 -g 30 -an -f segment -segment_time 4 -segment_list l.csv o%d.ts
+
+@seg-encode-mkv [segment] files text:l.csv
+ffmpeg -y -i $IN/long.mp4 -c:v libx264 -g 15 -an -f segment -segment_time 2 -segment_list l.csv o%d.mkv
+
+@seg-video-only-mp4 [segment] files exact:v2.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -c copy -f segment -segment_time 1 -reset_timestamps 1 v%d.mp4
+
+@seg-reference-audio [segment] files text:l.csv
+ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -reference_stream a:0 -segment_list l.csv r%d.mkv
+
+@seg-oracle-reads [segment] stdout
+REAL_FFMPEG=$(PATH="${PATH#*:}" command -v ffmpeg); REAL_FFPROBE=$(PATH="${PATH#*:}" command -v ffprobe)
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -f segment -segment_time 2 -reset_timestamps 1 a%d.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -f segment -segment_time 2 b%d.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -f segment -segment_time 2 c%d.ts
+for f in a1.mp4 b1.mkv c1.ts; do $REAL_FFMPEG -v warning -i $f -f null - 2>&1; $REAL_FFPROBE -v error -count_packets -show_entries stream=codec_name,nb_read_packets -of csv=p=0 $f; done
+
+# ======================================================================== HLS
+@hls-event-flags [hls] files stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_playlist_type event -hls_flags independent_segments+discont_start+program_date_time -hls_allow_cache 1 out.m3u8
+sed 's/DATE-TIME:.*/DATE-TIME:X/' out.m3u8
+
+@hls-round-split-omit [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_list_size 0 -hls_flags omit_endlist+round_durations+split_by_time -hls_time 2.5 -hls_allow_cache 0 out.m3u8
+
+@hls-init-time [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 2 -hls_init_time 1 -hls_list_size 3 out.m3u8
+
+@hls-init-time-nolist [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 2 -hls_init_time 1 -hls_list_size 0 out.m3u8
+
+@hls-second-level [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_flags second_level_segment_index+second_level_segment_duration -strftime 1 -hls_segment_filename "s_%%04d_%%013t.ts" out.m3u8
+
+@hls-second-level-needs-strftime [hls]
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 2 -hls_list_size 0 -hls_flags second_level_segment_index -hls_segment_filename "q%d.ts" out.m3u8
+
+@hls-temp-file [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_flags temp_file out.m3u8
+
+@hls-missing-dir [hls]
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_segment_filename "sub/dir/s%d.ts" out.m3u8
+
+@hls-fmp4-single-file [hls] files stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_segment_type fmp4 -hls_flags single_file out.m3u8
+# byte ranges depend on the MP4 muxer's box layout
+sed 's/[0-9]*@[0-9]*/N@N/' out.m3u8
+
+@hls-fmp4-names-baseurl [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_segment_type fmp4 -hls_segment_filename "f_%03d.m4s" -hls_fmp4_init_filename "i.mp4" -hls_base_url "http://h/" -hls_flags independent_segments out.m3u8
+
+@hls-fmp4-read-back [hls] exact:back.mp4
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 out.m3u8
+ffmpeg -y -i out.m3u8 -c copy back.mp4
+
+@hls-fmp4-oracle-reads [hls] stdout
+REAL_FFMPEG=$(PATH="${PATH#*:}" command -v ffmpeg); REAL_FFPROBE=$(PATH="${PATH#*:}" command -v ffprobe)
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 2 -hls_list_size 0 -hls_segment_type fmp4 out.m3u8
+# the real ffmpeg must read what was written, without warnings
+$REAL_FFMPEG -v warning -i out.m3u8 -f null - 2>&1 | grep -v "Opening\|hls @" ; $REAL_FFPROBE -v error -count_packets -show_entries stream=codec_name,nb_read_packets -of csv=p=0 out.m3u8
+
+@hls-delete-threshold [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 2 -hls_delete_threshold 2 -hls_flags delete_segments out.m3u8
+
+@hls-delete-many [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 1 -hls_list_size 3 -hls_flags delete_segments out.m3u8
+
+@hls-variant-dirs-master [hls] files text:s_hi/p.m3u8 stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -map 0:v -map 0:a -map 0:v -map 0:a -c copy -hls_time 4 -hls_list_size 0 -master_pl_name master.m3u8 -var_stream_map "v:0,a:0,name:hi v:1,a:1,name:lo" -hls_segment_filename "s_%v/f%03d.ts" "s_%v/p.m3u8"
+# the bit rates follow the MPEG-TS muxer's overhead
+sed 's/BANDWIDTH=[0-9]*/BANDWIDTH=N/g' master.m3u8
+
+@hls-append-delete-start-number [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 2 -hls_list_size 2 -hls_flags delete_segments+append_list -start_number 5 out.m3u8
+
+@hls-http-output-unsupported [hls] +anyrc
+ffmpeg -y -i $IN/long.mp4 -c copy -f hls -hls_time 3 http://127.0.0.1:9/out.m3u8
+
+@hls-start-number-epoch [hls] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_start_number_source epoch out.m3u8
+sed 's/[0-9]\{9,\}/N/' out.m3u8; ls | wc -l
+
+@hls-strftime-name [hls] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -strftime 1 -hls_segment_filename "t_%Y.ts" out.m3u8
+sed 's/t_[0-9]*/t_Y/' out.m3u8; ls | wc -l
+
+@hls-no-template [hls]
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -f hls -hls_segment_filename "nopattern.ts" out.m3u8
+
+@hls-vod-independent [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -f hls -hls_playlist_type vod -hls_flags independent_segments out.m3u8
+
+@hls-bframes-copy [hls] files text:out.m3u8 exact:out1.ts
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:a language=eng -hls_time 2 -f hls -hls_list_size 0 out.m3u8
+
+@hls-single-file-name [hls] files stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_flags single_file -hls_segment_filename "one.ts" out.m3u8
+# byte ranges depend on the MPEG-TS muxer's packetisation
+sed 's/[0-9]*@[0-9]*/N@N/' out.m3u8
+
+@hls-key-info [hls] files text:out.m3u8 exact:dec.mp4
+printf 'https://example.com/key.bin\nenc.key\n0123456789abcdef0123456789abcdef\n' > keyinfo.txt
+printf '0123456789abcdef' > enc.key
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_key_info_file keyinfo.txt out.m3u8
+# decrypt with the key at hand and compare what comes out
+sed 's#https://example.com/key.bin#enc.key#' out.m3u8 > local.m3u8
+ffmpeg -y -loglevel error -allowed_extensions ALL -i local.m3u8 -map_metadata -1 -c copy dec.mp4
+
+@hls-key-info-bytes [hls] stdout
+printf 'https://example.com/key.bin\nenc.key\n' > keyinfo.txt
+printf '0123456789abcdef' > enc.key
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_key_info_file keyinfo.txt out.m3u8
+cat out.m3u8; wc -c < out0.ts | awk '{print $1 % 16}'
+
+@hls-key-missing [hls]
+printf 'https://example.com/key.bin\nnokey.bin\n' > keyinfo.txt
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_key_info_file keyinfo.txt out.m3u8
+
+@hls-enc-generated-key [hls] files stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_enc 1 out.m3u8
+cat out.m3u8; wc -c < out.m3u8.key | tr -d ' '
+
+@hls-enc-key-url-iv [hls] files text:out.m3u8 exact:dec.mp4
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_enc 1 -hls_enc_key 00112233445566778899aabbccddeeff -hls_enc_key_url mykey.bin -hls_enc_iv 000102030405060708090a0b0c0d0e0f out.m3u8
+ffmpeg -y -loglevel error -allowed_extensions ALL -i out.m3u8 -map_metadata -1 -c copy dec.mp4
+
+@hls-fmp4-encrypted-unsupported [hls]
+printf 'https://example.com/key.bin\nenc.key\n' > keyinfo.txt
+printf '0123456789abcdef' > enc.key
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 -hls_key_info_file keyinfo.txt out.m3u8
+
+@hls-append-list [hls] files text:out.m3u8
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 out.m3u8
+ffmpeg -y -i $IN/src.mp4 -c copy -hls_time 2 -hls_list_size 0 -hls_flags append_list out.m3u8
+
+@hls-append-list-window [hls] files text:out.m3u8
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 out.m3u8
+ffmpeg -y -i $IN/src.mp4 -c copy -hls_time 2 -hls_list_size 3 -hls_flags append_list+discont_start out.m3u8
+
+@hls-var-audio-group [hls] files text:m.m3u8 text:o_en.m3u8 text:o_vid.m3u8
+ffmpeg -y -i $IN/long.mp4 -map 0:v -map 0:a -map 0:a -c copy -hls_time 4 -hls_list_size 0 -master_pl_name m.m3u8 -var_stream_map "a:0,agroup:aud,name:en,language:eng,default:yes a:1,agroup:aud,name:fr,language:fra v:0,agroup:aud,name:vid" "o_%v.m3u8"
+
+@hls-master-single [hls] files text:m.m3u8 text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -master_pl_name m.m3u8 out.m3u8
+
+@hls-master-independent [hls] files text:m.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -master_pl_name m.m3u8 -hls_flags independent_segments out.m3u8
+
+@hls-var-fmp4-single-variant [hls] files text:out_0.m3u8 stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 -master_pl_name m.m3u8 -var_stream_map "v:0,a:0" -hls_segment_filename "x_%v_%d.m4s" out_%v.m3u8
+# the bit rates follow the MP4 muxer's overhead
+sed 's/BANDWIDTH=[0-9]*/BANDWIDTH=N/g' m.m3u8
+
+@hls-var-fmp4-split [hls] files text:out_0.m3u8 text:out_1.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 -var_stream_map "v:0 a:0" -hls_segment_filename "x_%v_%d.m4s" out_%v.m3u8
+
+@hls-var-missing-v [hls]
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -var_stream_map "v:0 a:0" out.m3u8
+
+@hls-method-put-local [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -method PUT -hls_list_size 0 out.m3u8
+
+@hls-segment-options [hls] files text:out.m3u8 stdout
+REAL_FFMPEG=$(PATH="${PATH#*:}" command -v ffmpeg); REAL_FFPROBE=$(PATH="${PATH#*:}" command -v ffprobe)
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_segment_options mpegts_start_pid=0x150 -hls_list_size 0 out.m3u8
+$REAL_FFPROBE -v error -show_entries stream=id -of csv=p=0 out0.ts
+
+@hls-segment-other-dir [hls] text:pl/index.m3u8 stdout
+mkdir pl seg
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_filename 'seg/s%d.ts' pl/index.m3u8
+ls pl seg
+
+@hls-fmp4-init-in-playlist-dir [hls] text:pl/index.m3u8 stdout
+mkdir -p pl
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_filename 's%d.m4s' -hls_segment_type fmp4 pl/index.m3u8
+ls . pl
+
+@hls-event-round-independent [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_playlist_type event -hls_flags round_durations+independent_segments out.m3u8
+
+@hls-encode-video-only [hls] files text:out.m3u8
+ffmpeg -y -i $IN/noaudio.mp4 -c:v libx264 -g 25 -sc_threshold 0 -hls_time 1 -hls_list_size 0 out.m3u8
+
+@hls-oracle-reads-ts [hls] stdout
+REAL_FFMPEG=$(PATH="${PATH#*:}" command -v ffmpeg); REAL_FFPROBE=$(PATH="${PATH#*:}" command -v ffprobe)
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -hls_time 2 -hls_list_size 0 out.m3u8
+$REAL_FFMPEG -v warning -i out.m3u8 -f null - 2>&1 | grep -v "Opening\|hls @" ; $REAL_FFPROBE -v error -count_packets -show_entries stream=codec_name,nb_read_packets -of csv=p=0 out.m3u8
+
+# ======================================================================== DASH
+# (most rows name the languages: the MP4 demuxer's "und" is another matter, kept in the first row)
+@dash-manifest-copy [hls] files text:out.mpd
+ffmpeg -y -i $IN/long.mp4 -c copy -f dash -seg_duration 4 out.mpd
+
+@dash-segment-list [hls] files text:out.mpd
+ffmpeg -y -i $IN/long.mp4 -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 4 -use_template 0 out.mpd
+
+@dash-no-timeline [hls] files text:out.mpd
+ffmpeg -y -i $IN/long.mp4 -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 2.5 -use_timeline 0 out.mpd
+
+@dash-single-file [hls] files stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 4 -single_file 1 out.mpd
+# byte ranges depend on the MP4 muxer's box layout
+sed 's/[0-9]*-[0-9]*"/N-N"/g' out.mpd
+
+@dash-names-sets-bframes [hls] files text:out.mpd
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 2 -init_seg_name 'i_$RepresentationID$.mp4' -media_seg_name 'm_$RepresentationID$_$Number$.m4s' -adaptation_sets "id=0,streams=v id=1,streams=a" out.mpd
+
+@dash-set-ids-count-from-zero [hls]
+ffmpeg -y -i $IN/long.mp4 -c copy -f dash -seg_duration 2 -adaptation_sets "id=3,streams=v id=7,streams=a" out.mpd
+
+@dash-two-videos-one-set [hls] files text:out.mpd
+ffmpeg -y -i $IN/long.mp4 -map 0:v -map 0:v -map 0:a -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 2 -adaptation_sets "id=0,streams=v id=1,streams=a" out.mpd
+
+@dash-remove-at-exit [hls] files
+ffmpeg -y -i $IN/long.mp4 -c copy -f dash -seg_duration 2 -window_size 3 -remove_at_exit 1 out.mpd
+
+@dash-window [hls] files text:out.mpd
+ffmpeg -y -i $IN/long.mp4 -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 2 -window_size 2 -extra_window_size 1 out.mpd
+
+@dash-audio-only [hls] files text:out.mpd
+ffmpeg -y -i $IN/audio.m4a -c copy -metadata:s:a language=tur -f dash out.mpd
+
+@dash-time-template [hls] files text:out.mpd
+ffmpeg -y -i $IN/long.mp4 -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 4 -media_seg_name 'c_$RepresentationID$_$Time$.m4s' out.mpd
+
+@dash-template-escapes [hls] files text:out.mpd
+ffmpeg -y -i $IN/long.mp4 -an -c copy -t 3 -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 2 -media_seg_name 'a$$b-$Bandwidth$-$Number%03d$-$Time%09d$-$Foo$.$ext$' out.mpd
+
+@dash-title-escaped [hls] files text:out.mpd
+ffmpeg -y -i $IN/audio.m4a -c copy -metadata:s:a language=tur -f dash -seg_duration 2 -metadata title="A <b> & c" out.mpd
+
+# (the oracle build has no DASH demuxer, so the manifest cannot be read back with it: the
+# segments are checked instead)
+@dash-oracle-reads-segments [hls] stdout
+REAL_FFMPEG=$(PATH="${PATH#*:}" command -v ffmpeg); REAL_FFPROBE=$(PATH="${PATH#*:}" command -v ffprobe)
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -f dash -seg_duration 2 out.mpd
+cat init-stream0.m4s chunk-stream0-*.m4s > v.mp4; cat init-stream1.m4s chunk-stream1-*.m4s > a.mp4
+for f in v.mp4 a.mp4; do $REAL_FFMPEG -v warning -i $f -f null - 2>&1; $REAL_FFPROBE -v error -count_packets -show_entries stream=codec_name,nb_read_packets,start_time,duration -of csv=p=0 $f; done
+
+@dash-oracle-reads-single-file [hls] stdout
+REAL_FFMPEG=$(PATH="${PATH#*:}" command -v ffmpeg); REAL_FFPROBE=$(PATH="${PATH#*:}" command -v ffprobe)
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -f dash -seg_duration 4 -single_file 1 out.mpd
+for f in out-stream0.mp4 out-stream1.mp4; do $REAL_FFMPEG -v warning -i $f -f null - 2>&1; $REAL_FFPROBE -v error -count_packets -show_entries stream=codec_name,nb_read_packets,start_time,duration -of csv=p=0 $f; done
+
+@dash-encode [hls] files
+ffmpeg -y -i $IN/long.mp4 -c:v libx264 -g 30 -sc_threshold 0 -c:a aac -t 4 -f dash -seg_duration 2 out.mpd
+
+# ======================================================================== tee
+@tee-mp4-hls [segment] files exact:a.mp4 text:b.m3u8 exact:b1.ts
+ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -metadata:s:a language=eng -f tee "[f=mp4]a.mp4|[f=hls:hls_time=4:hls_list_size=0]b.m3u8"
+
+@tee-onfail-ignore [segment] files exact:b.ts
+ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -metadata:s:a language=eng -f tee "[onfail=ignore]nodir/a.mkv|b.ts"
+
+@tee-fail-aborts [segment]
+ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -f tee "nodir/a.mkv|b.ts"
+
+@tee-encode-three [segment] files lossy:a.ts lossy:b.flv lossy:s0.mp4
+ffmpeg -y -i $IN/long.mp4 -map 0 -c:v libx264 -c:a aac -t 2 -metadata:s:a language=eng -f tee "[f=mpegts]a.ts|[f=flv]b.flv|[f=segment:segment_time=1]s%d.mp4"
+
+@tee-select [segment] files exact:a.m4a exact:v.mp4
+ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -f tee "[select=a]a.m4a|[select=\'v:0\':movflags=+faststart]v.mp4"
+
+@tee-escaped-pipe [segment] files
+ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -f tee "[select=1:f=adts]a.aac|[select=0]with\|pipe.mp4"

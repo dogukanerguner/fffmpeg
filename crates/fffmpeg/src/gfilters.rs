@@ -67,6 +67,22 @@ struct MetadataFilter {
     count: u64,
 }
 
+/// A time as ffmpeg prints it next to a timestamp, as its output shows: six digits
+/// after the integer part, trailing zeros dropped (`1.021678`, `33366.700033`), and six
+/// significant digits below one (`0.0928798`).
+pub fn fmt_time(v: f64) -> String {
+    if !v.is_finite() || v.abs() < 1.0 {
+        return fmt_g6(v);
+    }
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" {
+        "0".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 /// `%g` with six significant digits, as C prints a time in seconds.
 pub fn fmt_g6(v: f64) -> String {
     if v == 0.0 {
@@ -179,9 +195,11 @@ impl MetadataFilter {
             Function::Less | Function::Equal | Function::Greater | Function::Expr => {
                 let (Some(a), Some(b)) = (leading_number(have), leading_number(want)) else { return false };
                 match self.function {
-                    Function::Less => a < b,
+                    // ffmpeg's comparisons have a tolerance: equal values are both
+                    // "less" and "greater" (seen on its output)
+                    Function::Less => a - b < f32::EPSILON as f64,
                     Function::Equal => (a - b).abs() < f32::EPSILON as f64,
-                    Function::Greater => a > b,
+                    Function::Greater => b - a < f32::EPSILON as f64,
                     _ => self.expr.as_ref().is_some_and(|e| e.eval(&[a, b, a, b]) != 0.0),
                 }
             }
@@ -271,7 +289,7 @@ impl Filter for MetadataFilter {
                 let tb = frame.time_base();
                 let head = |text: &mut String| {
                     let (pts, time) = match frame.pts() {
-                        Some(p) => (p.to_string(), fmt_g6(p as f64 * tb.as_f64())),
+                        Some(p) => (p.to_string(), fmt_time(p as f64 * tb.as_f64())),
                         None => ("NOPTS".to_string(), "NOPTS".to_string()),
                     };
                     text.push_str(&format!("frame:{n:<4} pts:{pts:<7} pts_time:{time}\n"));
@@ -639,6 +657,13 @@ mod tests {
 
     #[test]
     fn g6_formatting() {
+        assert_eq!(fmt_time(0.0), "0");
+        assert_eq!(fmt_time(0.74322), "0.74322");
+        assert_eq!(fmt_time(4096.0 / 44100.0), "0.0928798");
+        assert_eq!(fmt_time(1.0216780045), "1.021678");
+        assert_eq!(fmt_time(33366.700033), "33366.700033");
+        assert_eq!(fmt_time(100100.1001), "100100.1001");
+        assert_eq!(fmt_time(40.0), "40");
         assert_eq!(fmt_g6(0.0), "0");
         assert_eq!(fmt_g6(0.04), "0.04");
         assert_eq!(fmt_g6(4096.0 / 44100.0), "0.0928798");

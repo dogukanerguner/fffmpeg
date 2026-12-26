@@ -46,8 +46,9 @@
 //! | `force_key_frames`, `forced-idr` | keyframes at a list of times or by `expr:` (`n`, `n_forced`, `prev_forced_n`, `prev_forced_t`, `t`) |
 //! | `x264opts` | `key=value:key:...` passed to the library; an error stops the encode |
 //! | `x264-params` | `key=value:...` passed to the library last; an error is a warning |
+//! | `pass`, `stats`, `fastfirstpass` | two-pass rate control with the library's statistics file |
 //!
-//! Not supported: two-pass (`-pass`, `stats`: rejected), `force_key_frames source`, closed-caption and
+//! Not supported: `force_key_frames source`, closed-caption and
 //! user-data SEI pass-through, mid-stream reconfiguration.
 //!
 //! Accepted pixel formats: `yuv420p`, `yuv422p`, `yuv444p`, `nv12`, `gray`,

@@ -144,6 +144,14 @@ struct Parser<'a> {
     vars: &'a [&'a str],
     /// Functions of the caller: name and number of arguments.
     funcs: &'a [(&'a str, usize)],
+    /// The decibel literal being read has a minus sign in front.
+    neg_db: bool,
+}
+
+/// Decibels to a factor, computed as ffmpeg's result shows: 2^(log2(10) * dB/20), which
+/// is not always the same double as 10^(dB/20).
+pub fn db_to_gain(db: f64) -> f64 {
+    (std::f64::consts::LOG2_10 * (db / 20.0)).exp2()
 }
 
 impl<'a> Parser<'a> {
@@ -295,10 +303,10 @@ impl<'a> Parser<'a> {
         if self.eat(b'-') {
             // the sign belongs to the decibels: -20dB is a tenth, not minus ten
             if self.db_literal_ahead() {
-                return match self.number()? {
-                    Node::Num(v) => Ok(Node::Num(1.0 / v)),
-                    n => Ok(n),
-                };
+                self.neg_db = true;
+                let n = self.number();
+                self.neg_db = false;
+                return n;
             }
             return Ok(Node::Neg(Box::new(self.unary()?)));
         }
@@ -410,7 +418,7 @@ impl<'a> Parser<'a> {
             && !self.s.get(self.i + 2).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
         {
             self.i += 2;
-            return Ok(Node::Num(10f64.powf(v / 20.0)));
+            return Ok(Node::Num(db_to_gain(if self.neg_db { -v } else { v })));
         }
         // SI postfixes
         if let Some(&c) = self.s.get(self.i) {
@@ -672,7 +680,7 @@ impl Expr {
     /// Parse `s` with functions of the caller: `funcs` are their names and argument
     /// counts; [`Expr::eval_full`] calls back with the index into this list.
     pub fn parse_with(s: &str, vars: &[&str], funcs: &[(&str, usize)]) -> Result<Expr> {
-        let mut p = Parser { s: s.as_bytes(), i: 0, vars, funcs };
+        let mut p = Parser { s: s.as_bytes(), i: 0, vars, funcs, neg_db: false };
         let root = p.sequence()?;
         if p.peek().is_some() {
             return p.err("trailing characters");
@@ -728,7 +736,11 @@ mod tests {
     use super::*;
     #[test]
     fn decibels_state_and_user_functions() {
-        assert!((eval_str("-20dB", &[]).unwrap() - 0.1).abs() < 1e-12);
+        assert_eq!(eval_str("-20dB", &[]).unwrap(), 0.1);
+        // the doubles ffmpeg's volume filter shows for these
+        assert_eq!(eval_str("-6dB", &[]).unwrap(), 0.5011872336272724);
+        assert_eq!(eval_str("6dB", &[]).unwrap(), 1.9952623149688795);
+        assert_eq!(eval_str("-1.5dB", &[]).unwrap(), 0.8413951416451951);
         assert!((eval_str("6dB*2", &[]).unwrap() - 2.0 * 10f64.powf(0.3)).abs() < 1e-12);
         assert!((eval_str("2-20dB", &[]).unwrap() - 2.1).abs() < 1e-12);
         assert_eq!(eval_str("2-20", &[]).unwrap(), -18.0);

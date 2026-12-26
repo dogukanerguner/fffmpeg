@@ -1,0 +1,359 @@
+# Third round: the command lines popular wrappers and tools really run (yt-dlp, pydub,
+# moviepy, imageio-ffmpeg, whisper, ffmpeg-python, fluent-ffmpeg, audioread, ffmpeg-normalize,
+# shell recipes), and option spellings the first two files did not reach.
+# Same format as corpus.txt.
+
+# ======================================================================== whisper / speech tools
+@tools-whisper-load [tools] bytes:out.raw
+ffmpeg -nostdin -threads 0 -i $IN/audio.wav -f s16le -ac 1 -acodec pcm_s16le -ar 16000 - > out.raw
+
+@tools-whisper-load-mp4 [tools] lossy:out.wav
+ffmpeg -nostdin -threads 0 -i $IN/src.mp4 -f s16le -ac 1 -acodec pcm_s16le -ar 16000 - > out.raw; ffmpeg -v error -y -f s16le -ar 16000 -ac 1 -i out.raw out.wav
+
+@tools-whisper-cpp-wav [tools] exact:out.wav
+ffmpeg -y -i $IN/audio.flac -ar 16000 -ac 1 -c:a pcm_s16le out.wav
+
+@tools-vosk-pipe [tools] bytes:out.raw
+ffmpeg -loglevel quiet -i $IN/a48.wav -ar 16000 -ac 1 -f s16le - > out.raw
+
+@tools-audioread-stderr [tools] stdout
+ffmpeg -i $IN/audio.flac -f s16le - 2>&1 >/dev/null | grep -oE "Duration: [0-9:.]+|[0-9]+ Hz|stereo|mono" | sort -u
+
+@tools-torchaudio-f32 [tools] bytes:out.raw
+ffmpeg -v error -i $IN/audio.wav -f f32le -acodec pcm_f32le -ac 1 -ar 22050 pipe:1 > out.raw
+
+# ======================================================================== pydub
+@tools-pydub-decode [tools] exact:out.wav
+ffmpeg -y -i $IN/audio.flac -acodec pcm_s16le -vn -f wav - > out.wav
+
+@tools-pydub-decode-start [tools] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -ss 1.5 -t 2 -acodec pcm_s16le -vn -f wav out.wav
+
+@tools-pydub-export-mp3 [tools] lossy:out.mp3
+ffmpeg -y -f wav -i $IN/audio.wav -b:a 192k -f mp3 out.mp3
+
+@tools-pydub-export-tags [tools] stdout
+ffmpeg -y -loglevel error -f wav -i $IN/audio.wav -f mp3 -id3v2_version 4 -metadata artist=Pydub -metadata album=Compat out.mp3; ffprobe -v error -show_entries format_tags=artist,album -of default=nw=1 out.mp3
+
+@tools-pydub-export-ogg [tools] lossy:out.ogg
+ffmpeg -y -f wav -i $IN/audio.wav -acodec libvorbis -f ogg out.ogg
+
+@tools-pydub-mediainfo [tools] stdout:json
+ffprobe -v info -show_format -show_streams -of json $IN/audio.wav 2>/dev/null
+
+# ======================================================================== moviepy / imageio
+@tools-moviepy-reader [tools] bytes:out.raw
+ffmpeg -ss 1.0 -i $IN/src.mp4 -ss 0.5 -loglevel error -f image2pipe -vf scale=320:180 -sws_flags bicubic -pix_fmt rgb24 -vcodec rawvideo - | head -c 1728000 > out.raw
+
+@tools-moviepy-writer [tools] lossy:out.mp4
+ffmpeg -y -loglevel error -f rawvideo -vcodec rawvideo -s 320x180 -pix_fmt rgb24 -r 25.00 -an -i $IN/raw.rgb -vcodec libx264 -preset medium -pix_fmt yuv420p out.mp4
+
+@tools-moviepy-audio-reader [tools] bytes:out.raw
+ffmpeg -i $IN/src.mp4 -vn -loglevel error -f s16le -acodec pcm_s16le -ar 44100 -ac 2 - > out.raw
+
+@tools-moviepy-audio-writer [tools] lossy:out.mp3
+ffmpeg -y -loglevel error -f s16le -acodec pcm_s16le -ar 44100 -ac 2 -i $IN/raw.pcm -vn -acodec libmp3lame -ar 44100 -b:a 128k out.mp3
+
+@tools-imageio-read [tools] bytes:out.raw
+ffmpeg -i $IN/src.mp4 -pix_fmt rgb24 -vcodec rawvideo -f image2pipe -v error - | head -c 3456000 > out.raw
+
+@tools-imageio-count [tools] stdout
+ffmpeg -i $IN/src.mp4 -map 0:v:0 -c copy -f null - 2>&1 | tr '\r' '\n' | grep -oE "frame= *[0-9]+" | tail -1 | tr -d ' '
+
+@tools-imageio-count-decode [tools] stdout
+ffmpeg -i $IN/src.mp4 -map 0:v:0 -vf null -f null - 2>&1 | tr '\r' '\n' | grep -oE "frame= *[0-9]+" | tail -1 | tr -d ' '
+
+@tools-imageio-write [tools] lossy:out.mp4
+ffmpeg -y -f rawvideo -vcodec rawvideo -s 320x180 -pix_fmt rgb24 -r 30.00 -i $IN/raw.rgb -an -vcodec libx264 -pix_fmt yuv420p -crf 25 -vf "scale=320:192" -v warning out.mp4
+
+@tools-opencv-like-read [tools] bytes:out.raw
+ffmpeg -v error -i $IN/src.mp4 -f rawvideo -pix_fmt bgr24 - | head -c 2073600 > out.raw
+
+# ======================================================================== yt-dlp
+@tools-ytdlp-merge [tools] exact:out.mp4
+ffmpeg -y -loglevel repeat+info -i file:$IN/noaudio.mp4 -i file:$IN/audio.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:out.mp4
+
+@tools-ytdlp-extract-mp3 [tools] lossy:out.mp3
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -vn -acodec libmp3lame -q:a 5 file:out.mp3
+
+@tools-ytdlp-extract-m4a [tools] exact:out.m4a
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -vn -acodec copy -movflags +faststart file:out.m4a
+
+@tools-ytdlp-fixup-m4a [tools] exact:out.m4a
+ffmpeg -y -loglevel repeat+info -i file:$IN/audio.m4a -map 0 -dn -ignore_unknown -c copy -f mp4 -movflags +faststart file:out.m4a
+
+@tools-ytdlp-fixup-adts [tools] exact:out.mp4
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.ts -map 0 -dn -ignore_unknown -c copy -f mp4 -bsf:a aac_adtstoasc -movflags +faststart file:out.mp4
+
+@tools-ytdlp-metadata [tools] stdout
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -map 0 -dn -ignore_unknown -c copy -write_id3v1 1 -metadata "title=A Title" -metadata "date=20240102" -metadata "comment=line one" -metadata "purl=https://example.invalid/v" -movflags +faststart file:out.mp4 2>/dev/null; ffprobe -v error -show_entries format_tags=title,date,comment -of default=nw=1 out.mp4
+
+@tools-ytdlp-thumbnail-mp4 [tools] stdout
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -i file:$IN/img.png -map 0 -map 1 -dn -ignore_unknown -c copy -disposition:v:1 attached_pic -movflags +faststart file:out.mp4 2>/dev/null; ffprobe -v error -show_entries stream=codec_name:stream_disposition=attached_pic -of csv=p=0 out.mp4
+
+@tools-ytdlp-thumb-convert [tools] near:out.jpg
+ffmpeg -y -loglevel repeat+info -f image2 -pattern_type none -i file:$IN/img.png -update 1 -movflags +faststart file:out.jpg
+
+@tools-ytdlp-remux-mkv [tools] exact:out.mkv
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -map 0 -dn -ignore_unknown -c copy -f matroska file:out.mkv
+
+@tools-ytdlp-split-chapter [tools] exact:out.mp4
+ffmpeg -y -loglevel repeat+info -ss 1.000000 -t 2.000000 -i file:$IN/chap.mp4 -map 0 -dn -ignore_unknown -c copy -movflags +faststart file:out.mp4
+
+@tools-ytdlp-subs-convert [tools] text:out.vtt
+ffmpeg -y -loglevel repeat+info -i file:$IN/subs.srt -f webvtt file:out.vtt
+
+@tools-ytdlp-embed-subs [tools] stdout
+ffmpeg -y -loglevel repeat+info -i file:$IN/src.mp4 -i file:$IN/subs.srt -map 0 -dn -ignore_unknown -c copy -c:s mov_text -map -0:s -map 1:0 -metadata:s:s:0 language=eng -movflags +faststart file:out.mp4 2>/dev/null; ffprobe -v error -show_entries stream=codec_name:stream_tags=language -of csv=p=0 out.mp4
+
+@tools-ytdlp-version-probe [tools] stdout
+ffmpeg -bsfs 2>/dev/null | grep -c "aac_adtstoasc"; ffprobe -version | head -1 | grep -c "^ffprobe version"
+
+# ======================================================================== fluent-ffmpeg / ffmpeg-python
+@tools-fluent-formats [tools] stdout
+ffmpeg -formats 2>/dev/null | grep -cE "^ [D ][E ] +(wav|mp3|flac|mpegts|image2|null) "
+
+@tools-fluent-codecs [tools] stdout
+ffmpeg -codecs 2>/dev/null | grep -cE "^ [D.][E.][VAS][I.][L.][S.] +(h264|aac|mp3|flac|png|mjpeg|pcm_s16le|opus|vorbis) "
+
+@tools-fluent-encoders [tools] stdout
+ffmpeg -encoders 2>/dev/null | grep -cE "^ [VAS][F.][S.][X.][B.][D.] +(libx264|aac|libmp3lame|flac|png|mjpeg|pcm_s16le) "
+
+@tools-fluent-filters [tools] stdout
+ffmpeg -filters 2>/dev/null | grep -cE "^ [T.][S.][C.]? *(scale|crop|volume|overlay|fps|aresample) +[AVN|]+->[AVN|]+ "
+
+@tools-fluent-screenshots [tools] files
+ffmpeg -ss 0.5 -i $IN/src.mp4 -y -filter_complex "scale=w=160:h=90[size0];[size0]split=2[screen0][screen1]" -vframes 1 -map "[screen0]" tn_1.png -ss 1.5 -i $IN/src.mp4 -vframes 1 -map "[screen1]" tn_2.png 2>/dev/null; true
+
+@tools-fluent-transcode [tools] lossy:out.mp4
+ffmpeg -i $IN/src.mp4 -y -acodec aac -b:a 128k -ac 2 -vcodec libx264 -b:v 500k -filter:v "scale=w=320:h=180" -f mp4 out.mp4
+
+@tools-fluent-size-pad [tools] lossy:out.mp4
+ffmpeg -i $IN/tall.mp4 -y -an -vcodec libx264 -filter:v "scale=w='if(gt(a,1.7777777777777777),320,trunc(180*a/2)*2)':h='if(lt(a,1.7777777777777777),180,trunc(320/a/2)*2)',pad=w=320:h=180:x='if(gt(a,1.7777777777777777),0,(320-iw)/2)':y='if(lt(a,1.7777777777777777),0,(180-ih)/2)':color=black" out.mp4
+
+@tools-python-hflip [tools] near:out.mkv
+ffmpeg -i $IN/noaudio.mp4 -filter_complex "[0]hflip[s0]" -map "[s0]" -c:v ffv1 out.mkv -y
+
+@tools-python-trim-concat [tools] near:out.mkv
+ffmpeg -i $IN/noaudio.mp4 -filter_complex "[0]trim=end_frame=20:start_frame=10[s0];[0]trim=end_frame=50:start_frame=40[s1];[s0][s1]concat=n=2[s2];[s2]setpts=PTS-STARTPTS[s3]" -map "[s3]" -c:v ffv1 out.mkv -y
+
+@tools-python-overlay [tools] near:out.mkv
+ffmpeg -i $IN/noaudio.mp4 -i $IN/logo.png -filter_complex "[1]hflip[s0];[0][s0]overlay=eof_action=repeat[s1];[s1]drawbox=50:50:120:120:red:t=5[s2]" -map "[s2]" -c:v ffv1 out.mkv -y
+
+@tools-python-audio-video [tools] lossy:out.mp4
+ffmpeg -i $IN/src.mp4 -filter_complex "[0:v]hflip[s0];[0:a]volume=0.8[s1]" -map "[s0]" -map "[s1]" out.mp4 -y
+
+@tools-python-pipe-out [tools] bytes:out.raw
+ffmpeg -i $IN/noaudio.mp4 -f rawvideo -pix_fmt rgb24 -vframes 8 pipe: 2>/dev/null > out.raw
+
+@tools-python-pipe-in [tools] near:out.mkv
+cat $IN/raw.rgb | ffmpeg -f rawvideo -pix_fmt rgb24 -s 320x180 -i pipe: -pix_fmt yuv420p -c:v ffv1 out.mkv -y
+
+@tools-python-probe [tools] stdout:json
+ffprobe -show_format -show_streams -of json $IN/src.mp4 2>/dev/null
+
+# ======================================================================== ffmpeg-normalize / loudness
+@tools-normalize-pass1 [tools] stdout
+ffmpeg -y -nostdin -hide_banner -i $IN/audio.wav -filter_complex "[0:0]loudnorm=i=-23.0:lra=7.0:tp=-2.0:offset=0.0:print_format=json[norm0]" -map "[norm0]" -vn -sn -f null /dev/null 2>&1 | sed -n '/^{/,/^}/p' | grep -cE '"(input_i|input_tp|input_lra|input_thresh|output_i|output_tp|output_lra|output_thresh|normalization_type|target_offset)"'
+
+@tools-normalize-pass2 [tools] lossy:out.mkv
+ffmpeg -y -nostdin -hide_banner -i $IN/audio.wav -filter_complex "[0:0]loudnorm=i=-23.0:lra=7.0:tp=-2.0:offset=0.3:measured_i=-17.9:measured_lra=0.0:measured_tp=-14.9:measured_thresh=-27.9:linear=true:print_format=json[norm0]" -map_metadata 0 -map_metadata:s:a:0 0:s:a:0 -map_chapters 0 -map "[norm0]" -c:a pcm_s16le -ar 48000 out.mkv
+
+@tools-volumedetect-parse [tools] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af volumedetect -vn -sn -dn -f null /dev/null 2>&1 | grep -oE "(mean|max)_volume: -?[0-9.]+ dB"
+
+@tools-replaygain-like [tools] stdout
+ffmpeg -hide_banner -nostats -i $IN/audio.flac -filter_complex ebur128 -f null - 2>&1 | grep -E "^ +I:|^ +LRA:" | tr -s ' '
+
+# ======================================================================== shell recipes
+@tools-recipe-gif-palette [tools] near:out.gif:28 +noprobe
+ffmpeg -v error -y -i $IN/noaudio.mp4 -vf "fps=10,scale=160:-1:flags=lanczos,palettegen" pal.png && ffmpeg -v error -y -i $IN/noaudio.mp4 -i pal.png -filter_complex "fps=10,scale=160:-1:flags=lanczos[x];[x][1:v]paletteuse" out.gif
+
+@tools-recipe-webm-two-pass [tools] smoke
+ffmpeg -y -i $IN/noaudio.mp4 -c:v libvpx-vp9 -b:v 300k -pass 1 -an -f null /dev/null && ffmpeg -y -i $IN/noaudio.mp4 -c:v libvpx-vp9 -b:v 300k -pass 2 -an out.webm
+
+@tools-recipe-x264-two-pass [tools] lossy:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -c:v libx264 -b:v 400k -pass 1 -an -f null /dev/null && ffmpeg -y -i $IN/noaudio.mp4 -c:v libx264 -b:v 400k -pass 2 -an out.mp4
+
+@tools-recipe-crop-detect [tools] stdout
+ffmpeg -hide_banner -i $IN/letterbox.mp4 -vf cropdetect -frames:v 30 -f null - 2>&1 | grep -oE "crop=[0-9:]+" | tail -1
+
+@tools-recipe-keyframes-csv [tools] stdout
+ffprobe -loglevel error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=print_section=0 $IN/long.mp4 | awk -F',' '/K/ {print $1}' | head -5
+
+@tools-recipe-duration [tools] stdout
+ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 $IN/src.mkv
+
+@tools-recipe-resolution [tools] stdout
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 $IN/hd.mp4
+
+@tools-recipe-fps [tools] stdout
+ffprobe -v 0 -of csv=p=0 -select_streams v:0 -show_entries stream=r_frame_rate $IN/src.mp4
+
+@tools-recipe-nb-frames [tools] stdout
+ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of default=nokey=1:noprint_wrappers=1 $IN/src.mp4
+
+@tools-recipe-codec-name [tools] stdout
+ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate,channels -of default=nw=1 $IN/src.mkv
+
+@tools-recipe-has-audio [tools] stdout
+ffprobe -i $IN/noaudio.mp4 -show_streams -select_streams a -loglevel error | wc -l | tr -d ' '
+
+@tools-recipe-bitrate [tools] stdout:num
+ffprobe -v error -show_entries format=bit_rate -of default=noprint_wrappers=1:nokey=1 $IN/src.mp4
+
+@tools-recipe-extract-frames [tools] files
+ffmpeg -v error -i $IN/src.mp4 -vf fps=1 thumb%04d.jpg -hide_banner
+
+@tools-recipe-extract-frame-at [tools] near:out.png
+ffmpeg -v error -y -ss 00:00:02 -i $IN/src.mp4 -frames:v 1 -q:v 2 out.png
+
+@tools-recipe-contact-sheet [tools] near:out.png
+ffmpeg -v error -y -i $IN/long.mp4 -vf "select='not(mod(n,30))',scale=160:90,tile=3x3" -frames:v 1 -vsync vfr out.png
+
+@tools-recipe-concat-list [tools] exact:out.mp4
+printf "file '%s'\nfile '%s'\n" "$PWD/$IN/src.mp4" "$PWD/$IN/src2.mp4" > mylist.txt; ffmpeg -v error -y -f concat -safe 0 -i mylist.txt -c copy out.mp4
+
+@tools-recipe-audio-swap [tools] exact:out.mp4
+ffmpeg -v error -y -i $IN/src.mp4 -i $IN/audio.m4a -c:v copy -c:a copy -map 0:v:0 -map 1:a:0 -shortest out.mp4
+
+@tools-recipe-mute [tools] exact:out.mp4
+ffmpeg -v error -y -i $IN/src.mp4 -c copy -an out.mp4
+
+@tools-recipe-speed-2x [tools] lossy:out.mp4
+ffmpeg -v error -y -i $IN/src.mp4 -filter_complex "[0:v]setpts=0.5*PTS[v];[0:a]atempo=2.0[a]" -map "[v]" -map "[a]" out.mp4
+
+@tools-recipe-reverse [tools] near:out.mkv
+ffmpeg -v error -y -i $IN/noaudio.mp4 -vf reverse -c:v ffv1 out.mkv
+
+@tools-recipe-rotate-meta [tools] stdout
+ffmpeg -v error -y -i $IN/src.mp4 -c copy -metadata:s:v:0 rotate=90 out.mp4; ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 out.mp4
+
+@tools-recipe-watermark [tools] lossy:out.mp4
+ffmpeg -v error -y -i $IN/src.mp4 -i $IN/logo.png -filter_complex "overlay=W-w-10:H-h-10" -codec:a copy out.mp4
+
+@tools-recipe-burn-subs [tools] smoke
+ffmpeg -v error -y -i $IN/src.mp4 -vf subtitles=$IN/subs.srt -c:a copy out.mp4
+
+@tools-recipe-audio-fade [tools] exact:out.wav
+ffmpeg -v error -y -i $IN/audio.wav -af "afade=t=in:st=0:d=1,afade=t=out:st=4:d=1" out.wav
+
+@tools-recipe-stereo-to-mono [tools] exact:out.wav
+ffmpeg -v error -y -i $IN/audio.wav -ac 1 out.wav
+
+@tools-recipe-pan-left [tools] exact:out.wav
+ffmpeg -v error -y -i $IN/audio.wav -af "pan=mono|c0=FL" out.wav
+
+@tools-recipe-channel-layout [tools] probe:out.wav
+ffmpeg -v error -y -i $IN/a51.wav -channel_layout 5.1 -c:a pcm_s16le out.wav
+
+@tools-recipe-resample-async [tools] smoke
+ffmpeg -v error -y -i $IN/src.mp4 -af aresample=async=1 -c:v copy out.mp4
+
+@tools-recipe-hls-vod [tools] files
+ffmpeg -v error -y -i $IN/long.mp4 -codec: copy -start_number 0 -hls_time 4 -hls_list_size 0 -f hls index.m3u8
+
+@tools-recipe-dash-like-frag [tools] probe:out.mp4 +nodur
+ffmpeg -v error -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof out.mp4
+
+@tools-recipe-thumbnail-filter [tools] near:out.png
+ffmpeg -v error -y -i $IN/src.mp4 -vf "thumbnail,scale=160:90" -frames:v 1 out.png
+
+@tools-recipe-waveform [tools] smoke
+ffmpeg -v error -y -i $IN/audio.wav -filter_complex "showwavespic=s=640x120" -frames:v 1 out.png
+
+@tools-recipe-silence-remove [tools] smoke
+ffmpeg -v error -y -i $IN/audio.wav -af silenceremove=1:0:-50dB out.wav
+
+@tools-recipe-normalize-dynaudnorm [tools] smoke
+ffmpeg -v error -y -i $IN/audio.wav -af dynaudnorm out.wav
+
+@tools-recipe-deinterlace [tools] lossy:out.mp4
+ffmpeg -v error -y -i $IN/noaudio.mp4 -vf yadif -c:v libx264 -preset slow -crf 19 out.mp4
+
+@tools-recipe-vcodec-copy-spellings [tools] exact:out.mkv
+ffmpeg -v error -y -i $IN/src.mp4 -vcodec copy -acodec copy -scodec copy out.mkv
+
+@tools-recipe-vf-format [tools] lossy:out.mp4
+ffmpeg -v error -y -i $IN/noaudio.mp4 -vf format=yuv420p -c:v libx264 out.mp4
+
+@tools-recipe-vtag [tools] stdout
+ffmpeg -v error -y -i $IN/noaudio.mp4 -c:v copy -vtag avc1 out.mov; ffprobe -v error -select_streams v:0 -show_entries stream=codec_tag_string -of csv=p=0 out.mov
+
+@tools-recipe-genpts [tools] exact:out.mkv
+ffmpeg -v error -y -fflags +genpts -i $IN/src.mp4 -c copy out.mkv
+
+@tools-recipe-start-at-zero [tools] stdout
+ffmpeg -v error -y -ss 1 -i $IN/src.mp4 -t 1 -c copy -copyts -start_at_zero out.mkv; ffprobe -v error -select_streams v:0 -show_entries stream=start_time -of csv=p=0 out.mkv
+
+@tools-recipe-queue-options [tools] exact:out.wav
+ffmpeg -v error -y -thread_queue_size 512 -i $IN/audio.wav -max_muxing_queue_size 1024 out.wav
+
+@tools-recipe-flags-bitexact [tools] bytes:out.wav
+ffmpeg -v error -y -i $IN/audio.wav -flags +bitexact -fflags +bitexact -map_metadata -1 out.wav
+
+@tools-recipe-f-crc [tools] stdout
+ffmpeg -v error -i $IN/audio.wav -f crc -
+
+@tools-recipe-f-md5 [tools] stdout
+ffmpeg -v error -i $IN/audio.wav -f md5 -
+
+@tools-recipe-f-hash-sha256 [tools] stdout
+ffmpeg -v error -i $IN/audio.wav -c copy -f hash -hash sha256 -
+
+@tools-recipe-f-framemd5-audio [tools] stdout
+ffmpeg -v error -i $IN/audio.wav -t 0.5 -f framemd5 - | grep -v "^#" | head -5
+
+@tools-recipe-f-gif [tools] near:out.bin:28 +noprobe
+ffmpeg -v error -y -i $IN/noaudio.mp4 -vf "fps=5,scale=160:-1" -f gif out.bin
+
+@tools-recipe-f-webm [tools] smoke
+ffmpeg -v error -y -i $IN/src.webm -c copy -f webm out.bin
+
+@tools-recipe-f-apng [tools] smoke
+ffmpeg -v error -y -i $IN/noaudio.mp4 -vf "fps=5,scale=160:-1" -frames:v 5 -plays 0 -f apng out.png
+
+@tools-recipe-map-data-optional [tools] exact:out.mp4
+ffmpeg -v error -y -i $IN/src.mp4 -map 0:v -map 0:a -map 0:d? -c copy out.mp4
+
+@tools-recipe-report-file [tools] stdout
+FFREPORT=file=rep.log:level=32 ffmpeg -v error -y -i $IN/audio.wav -t 0.2 out.wav; ls | grep -c "rep.log"
+
+@tools-recipe-nostdin-background [tools] exact:out.flac
+ffmpeg -nostdin -v error -y -i $IN/audio.wav out.flac < /dev/null
+
+@tools-recipe-while-read-loop [tools] stdout
+printf "audio.wav\nmono16k.wav\n" | while read f; do ffmpeg -nostdin -v error -y -i $IN/$f -t 0.1 "o_$f"; done; ls o_* | wc -l | tr -d ' '
+
+@tools-recipe-exit-code-chain [tools] +anyrc stdout
+ffmpeg -v error -y -i $IN/audio.wav -t 0.1 a.wav && echo first-ok; ffmpeg -v error -y -i missing.wav b.wav 2>/dev/null || echo second-failed
+
+@tools-recipe-y-after-output [tools] +anyrc stdout
+echo keep > out.wav; ffmpeg -v error -i $IN/audio.wav -t 0.1 out.wav -y 2>/dev/null; echo rc=$?; head -c 4 out.wav
+
+@tools-recipe-option-order [tools] exact:out.wav
+ffmpeg -v error -y -t 1 -ss 1 -i $IN/audio.wav -ac 1 -ar 22050 out.wav
+
+@tools-recipe-timestamps-hms [tools] exact:out.wav
+ffmpeg -v error -y -ss 00:00:01.250 -to 00:00:03 -i $IN/audio.wav out.wav
+
+@tools-recipe-time-units [tools] exact:out.wav
+ffmpeg -v error -y -ss 500ms -t 1500000us -i $IN/audio.wav out.wav
+
+@tools-recipe-bitrate-suffixes [tools] lossy:out.mp4
+ffmpeg -v error -y -i $IN/src.mp4 -b:v 0.5M -maxrate 600K -bufsize 1200k -b:a 96000 out.mp4
+
+@tools-recipe-size-names [tools] probe:out.mkv
+ffmpeg -v error -y -i $IN/noaudio.mp4 -s qvga -c:v ffv1 out.mkv
+
+@tools-recipe-rate-names [tools] probe:out.mkv
+ffmpeg -v error -y -i $IN/noaudio.mp4 -r ntsc -c:v ffv1 out.mkv
+
+@tools-recipe-color-names [tools] near:out.png
+ffmpeg -v error -y -f lavfi -i "color=c=DarkOrange@0.5:s=64x64:d=1" -frames:v 1 out.png
+
+@tools-recipe-escaped-filter [tools] near:out.png
+ffmpeg -v error -y -i $IN/src.mp4 -vf "select=eq(n\,10),scale=iw/2:-1" -frames:v 1 out.png
+
+@tools-recipe-filter-quoted [tools] near:out.png
+ffmpeg -v error -y -i $IN/src.mp4 -vf "crop='min(iw,ih)':'min(iw,ih)',scale=96:96" -frames:v 1 out.png
