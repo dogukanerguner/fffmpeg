@@ -504,6 +504,9 @@ impl ACrossFade {
 }
 
 impl Filter for ACrossFade {
+    fn audio_format_pref(&self) -> fffmpeg_core::AudioFormatPref {
+        fffmpeg_core::AudioFormatPref::Input
+    }
     fn inputs(&self) -> Vec<MediaType> {
         vec![MediaType::Audio; self.n_inputs]
     }
