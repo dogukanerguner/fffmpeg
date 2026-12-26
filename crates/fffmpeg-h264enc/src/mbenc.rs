@@ -52,6 +52,21 @@ pub struct FrameEnc<'a> {
     /// Context states the rate estimates of mode decision start from.
     pub ctx: &'a crate::cabac::States,
     pub env: crate::syntax::SliceEnv,
+    /// Implicit weights of the list 1 reference in bi-prediction, in 64ths,
+    /// `[list 0 index][list 1 index]`; empty: always 32.
+    pub weights: Vec<Vec<i32>>,
+}
+
+impl FrameEnc<'_> {
+    /// Weight of the list 1 prediction in 64ths when references `r0` and `r1` are combined.
+    #[inline(always)]
+    pub fn bipred_weight(&self, r0: i8, r1: i8) -> i32 {
+        if self.weights.is_empty() {
+            32
+        } else {
+            self.weights[r0 as usize][r1 as usize]
+        }
+    }
 }
 
 /// Lagrange multiplier for squared error against bits, times 16, by QP.

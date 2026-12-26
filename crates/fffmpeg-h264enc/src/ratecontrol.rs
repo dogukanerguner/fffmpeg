@@ -117,7 +117,7 @@ impl RateCtl {
                 let rate = 6.0 * (1.0 - self.qcomp) * crate::fmath::log2(self.fps.clamp(10.0, 100.0) / 25.0);
                 let crf = crf as f64 + rate;
                 if self.mbtree {
-                    crf + CRF_TREE_OFFSET
+                    crf + crate::knob("CRFO", CRF_TREE_OFFSET)
                 } else if known == 0 {
                     crf
                 } else if slice_type == SLICE_B {

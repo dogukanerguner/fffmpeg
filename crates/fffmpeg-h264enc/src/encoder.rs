@@ -96,6 +96,7 @@ struct Pending {
     st: Arc<MbState>,
     slice_type: u8,
     idr: bool,
+    is_ref: bool,
     display: i64,
     qp: i32,
     avg_qp: f64,
@@ -180,6 +181,23 @@ const B_COST: f64 = 0.7;
 
 /// Strength of the macroblock tree at `qcomp` 0 (measured).
 const TREE_STRENGTH: f32 = 5.0;
+
+/// Weight of the list 1 prediction in implicit weighted bi-prediction, in 64ths
+/// (clause 8.4.2.3.1).
+fn implicit_weight(cur: i32, poc0: i32, poc1: i32) -> i32 {
+    let tb = (cur - poc0).clamp(-128, 127);
+    let td = (poc1 - poc0).clamp(-128, 127);
+    if td == 0 {
+        return 32;
+    }
+    let tx = (16384 + (td / 2).abs()) / td;
+    let scale = ((tb * tx + 32) >> 6).clamp(-1024, 1023) >> 2;
+    if (-64..=128).contains(&scale) {
+        scale
+    } else {
+        32
+    }
+}
 
 pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     Ok(Box::new(H264Encoder::new(cfg)?))
@@ -588,15 +606,29 @@ impl H264Encoder {
         let anchor = self.queue.remove(a).unwrap();
         self.anchor_low = anchor.low.clone();
         self.anchor = Some(anchor.display);
-        self.encode(anchor, slice_type, idr, tree, costs[a])?;
+        self.encode(anchor, slice_type, idr, tree, costs[a], true)?;
         let between: Vec<(InFrame, u64)> =
             costs.iter().take(a).map(|&c| (self.queue.pop_front().unwrap(), c)).collect();
+        let mut between = between;
+        if self.p.b_pyramid && a >= 2 {
+            // The middle one comes first and serves the others as a reference.
+            let (inp, cost) = between.remove(a / 2);
+            self.encode(inp, SLICE_B, false, None, cost, true)?;
+        }
         self.encode_independent(between)
     }
 
     /// Encode one picture.
-    fn encode(&mut self, inp: InFrame, slice_type: u8, idr: bool, tree: Option<Vec<f32>>, cost: u64) -> Result<()> {
-        let mut job = self.prepare(inp, slice_type, idr, tree, cost)?;
+    fn encode(
+        &mut self,
+        inp: InFrame,
+        slice_type: u8,
+        idr: bool,
+        tree: Option<Vec<f32>>,
+        cost: u64,
+        is_ref: bool,
+    ) -> Result<()> {
+        let mut job = self.prepare(inp, slice_type, idr, tree, cost, is_ref)?;
         let mut tries = 0;
         let slice = loop {
             self.set_qp(&mut job);
@@ -617,13 +649,13 @@ impl H264Encoder {
     fn encode_independent(&mut self, frames: Vec<(InFrame, u64)>) -> Result<()> {
         if self.rc.needs_bits() || frames.len() < 2 {
             for (inp, cost) in frames {
-                self.encode(inp, SLICE_B, false, None, cost)?;
+                self.encode(inp, SLICE_B, false, None, cost, false)?;
             }
             return Ok(());
         }
         let mut jobs = Vec::with_capacity(frames.len());
         for (inp, cost) in frames {
-            let mut job = self.prepare(inp, SLICE_B, false, None, cost)?;
+            let mut job = self.prepare(inp, SLICE_B, false, None, cost, false)?;
             self.set_qp(&mut job);
             jobs.push(job);
         }
@@ -636,8 +668,15 @@ impl H264Encoder {
     }
 
     /// Everything about a picture that is decided before its macroblocks.
-    fn prepare(&mut self, inp: InFrame, slice_type: u8, idr: bool, tree: Option<Vec<f32>>, cost: u64) -> Result<Job> {
-        let is_ref = slice_type != SLICE_B;
+    fn prepare(
+        &mut self,
+        inp: InFrame,
+        slice_type: u8,
+        idr: bool,
+        tree: Option<Vec<f32>>,
+        cost: u64,
+        is_ref: bool,
+    ) -> Result<Job> {
         let coded = self.coded;
         self.coded += 1;
         if is_ref {
@@ -672,13 +711,15 @@ impl H264Encoder {
         rec.frame_num = self.frame_num;
         rec.display = inp.display;
         rec.is_idr = idr;
+        rec.is_b = slice_type == SLICE_B;
 
         // ---- reference lists
         let mut l0: Vec<Arc<Recon>> = Vec::new();
         let mut l1: Vec<Arc<Recon>> = Vec::new();
         match slice_type {
             SLICE_P => {
-                l0 = self.dpb.iter().rev().cloned().collect();
+                l0 = self.dpb.iter().cloned().collect();
+                l0.sort_by_key(|r| std::cmp::Reverse(r.poc));
                 l0.truncate(self.p.refs);
             }
             SLICE_B => {
@@ -731,7 +772,34 @@ impl H264Encoder {
         };
         let col_dist = if slice_type == SLICE_P { inp.display - ref_ids[0][0] as i64 } else { 0 };
         let nmb = self.p.mb_w * self.p.mb_h;
+        // ---- reference order and marking, in the terms of the slice header
+        let max_num = 1i32 << self.p.log2_max_frame_num();
+        // `PicNum` relative to this picture's.
+        let rel = |r: &Recon| -((self.frame_num as i32 - r.frame_num as i32).rem_euclid(max_num));
+        let mut reorder = [0i32; 16];
+        let mut num_reorder = 0;
+        if slice_type == SLICE_P && l0.iter().zip(self.dpb.iter().rev()).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+            let mut pred = 0;
+            for r in &l0 {
+                reorder[num_reorder] = rel(r) - pred;
+                num_reorder += 1;
+                pred = rel(r);
+            }
+        }
+        let mut drop = [0u32; 4];
+        let mut num_drop = 0;
+        if is_ref && slice_type != SLICE_B && !idr {
+            // B pictures only serve as references until the next anchor.
+            for r in self.dpb.iter().filter(|r| r.is_b) {
+                drop[num_drop] = -rel(r) as u32;
+                num_drop += 1;
+            }
+        }
         let hdr = SliceHeader {
+            reorder,
+            num_reorder: num_reorder as u32,
+            drop,
+            num_drop: num_drop as u32,
             slice_type,
             idr,
             is_ref,
@@ -827,6 +895,12 @@ impl H264Encoder {
                         ],
                         hint_scale: j.hint_scale,
                         ctx,
+                        weights: if self.p.weightb && j.slice_type == SLICE_B {
+                            let w = |a: &Arc<Recon>, b: &Arc<Recon>| implicit_weight(j.rec.poc, a.poc, b.poc);
+                            j.l0.iter().map(|a| j.l1.iter().map(|b| w(a, b)).collect()).collect()
+                        } else {
+                            Vec::new()
+                        },
                         env: crate::syntax::SliceEnv {
                             slice_type: j.slice_type,
                             num_ref: j.hdr.num_ref,
@@ -989,12 +1063,28 @@ impl H264Encoder {
                 let g = st.g;
                 for y in 0..g.mb_h * 4 {
                     for x in 0..g.mb_w * 4 {
-                        rec.col.mv[y * g.mb_w * 4 + x] = st.mv[0].get(g.b4(x, y));
+                        let l = (st.refi[0].get(g.b8(x / 2, y / 2)) < 0) as usize;
+                        rec.col.mv[y * g.mb_w * 4 + x] = st.mv[l].get(g.b4(x, y));
                     }
                 }
                 for y in 0..g.mb_h * 2 {
                     for x in 0..g.mb_w * 2 {
-                        rec.col.ref_idx[y * g.mb_w * 2 + x] = st.refi[0].get(g.b8(x, y));
+                        let i = g.b8(x, y);
+                        let r = st.refi[0].get(i);
+                        rec.col.ref_idx[y * g.mb_w * 2 + x] = if r < 0 { st.refi[1].get(i) } else { r };
+                    }
+                }
+            }
+            if slice_type != SLICE_B && !idr {
+                // As the slice header says.
+                let mut i = 0;
+                while i < self.dpb.len() {
+                    if self.dpb[i].is_b {
+                        if let Ok(r) = Arc::try_unwrap(self.dpb.remove(i)) {
+                            self.pool.push(r);
+                        }
+                    } else {
+                        i += 1;
                     }
                 }
             }
@@ -1035,6 +1125,7 @@ impl H264Encoder {
             st,
             slice_type,
             idr,
+            is_ref,
             display: inp.display,
             qp: hdr.qp,
             avg_qp,
@@ -1104,7 +1195,7 @@ impl H264Encoder {
         let ref_idc = match f.slice_type {
             SLICE_I => 3,
             SLICE_P => 2,
-            _ => 0,
+            _ => f.is_ref as u8,
         };
         let first_nal = data.is_empty();
         write_nal(&mut data, annexb, first_nal, ref_idc, if f.idr { 5 } else { 1 }, &rbsp);

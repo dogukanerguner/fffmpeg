@@ -95,3 +95,15 @@ pub fn register(reg: &mut Registry) {
         )
     });
 }
+
+/// Development knob: `FFFK_<name>` overrides a constant. REMOVE before merging.
+pub fn knob(name: &'static str, default: f64) -> f64 {
+    static SEEN: std::sync::Mutex<Vec<(&'static str, f64)>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap();
+    if let Some(s) = seen.iter().find(|s| s.0 == name) {
+        return s.1;
+    }
+    let v = std::env::var(format!("FFFK_{name}")).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    seen.push((name, v));
+    v
+}

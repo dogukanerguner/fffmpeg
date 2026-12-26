@@ -36,7 +36,11 @@ pub fn reorder_frames(p: &Params) -> u32 {
 
 /// Size of the decoded picture buffer the stream needs, in frames.
 pub fn dpb_frames(p: &Params) -> u32 {
-    (p.refs as u32).max(if p.bframes > 0 { 2 + p.b_pyramid as u32 } else { 1 })
+    if p.bframes > 0 {
+        (p.refs as u32).max(2) + p.b_pyramid as u32
+    } else {
+        p.refs as u32
+    }
 }
 
 /// Sequence parameter set RBSP.
@@ -153,7 +157,7 @@ pub fn pps(p: &Params) -> Vec<u8> {
     w.ue(p.refs.max(1) as u32 - 1);
     w.ue(0);
     w.put(1, 0); // weighted_pred_flag
-    w.put(2, 0); // weighted_bipred_idc
+    w.put(2, if p.weightb { 2 } else { 0 }); // weighted_bipred_idc: implicit
     w.se(0); // pic_init_qp_minus26
     w.se(0); // pic_init_qs_minus26
     w.se(p.chroma_qp_offset);
@@ -172,6 +176,12 @@ pub fn pps(p: &Params) -> Vec<u8> {
 /// The fields of a slice header that vary from picture to picture.
 #[derive(Clone, Copy)]
 pub struct SliceHeader {
+    /// Changes to the default reference order of list 0: `abs_diff_pic_num`, signed.
+    pub reorder: [i32; 16],
+    pub num_reorder: u32,
+    /// `difference_of_pic_nums` of the reference pictures that are not needed any more.
+    pub drop: [u32; 4],
+    pub num_drop: u32,
     pub slice_type: u8,
     pub idr: bool,
     pub is_ref: bool,
@@ -213,7 +223,14 @@ pub fn slice_header(w: &mut BitWriter, p: &Params, h: &SliceHeader) {
                 w.ue(h.num_ref[1] - 1);
             }
         }
-        w.put(1, 0); // ref_pic_list_modification_flag_l0
+        w.put(1, (h.num_reorder > 0) as u32); // ref_pic_list_modification_flag_l0
+        if h.num_reorder > 0 {
+            for &d in &h.reorder[..h.num_reorder as usize] {
+                w.ue((d > 0) as u32); // modification_of_pic_nums_idc: subtract or add
+                w.ue(d.unsigned_abs() - 1);
+            }
+            w.ue(3);
+        }
         if h.slice_type == SLICE_B {
             w.put(1, 0); // ref_pic_list_modification_flag_l1
         }
@@ -223,7 +240,14 @@ pub fn slice_header(w: &mut BitWriter, p: &Params, h: &SliceHeader) {
             w.put(1, 0); // no_output_of_prior_pics_flag
             w.put(1, 0); // long_term_reference_flag
         } else {
-            w.put(1, 0); // adaptive_ref_pic_marking_mode_flag
+            w.put(1, (h.num_drop > 0) as u32); // adaptive_ref_pic_marking_mode_flag
+            if h.num_drop > 0 {
+                for &d in &h.drop[..h.num_drop as usize] {
+                    w.ue(1);
+                    w.ue(d - 1);
+                }
+                w.ue(0);
+            }
         }
     }
     if p.cabac && h.slice_type != SLICE_I {

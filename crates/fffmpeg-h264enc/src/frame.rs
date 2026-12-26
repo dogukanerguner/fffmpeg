@@ -215,6 +215,8 @@ pub struct Recon {
     /// QP rate control gave the picture, before the adaptive offsets.
     pub rc_qp: f32,
     pub is_idr: bool,
+    /// A B picture other pictures refer to.
+    pub is_b: bool,
 }
 
 impl Recon {
@@ -231,6 +233,7 @@ impl Recon {
             avg_qp: 0.0,
             rc_qp: 0.0,
             is_idr: false,
+            is_b: false,
         }
     }
 

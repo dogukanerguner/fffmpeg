@@ -113,7 +113,7 @@ impl LowRes {
                                 ss as f32 - (s as f32 * s as f32) / (n * n) as f32
                             };
                             let v = var(&pic.y, x, y, 16) + var(&pic.u, x / 2, y / 2, 8) + var(&pic.v, x / 2, y / 2, 8);
-                            energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 16.0) as f64) as f32);
+                            energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + crate::knob("AQC", 1.0) as f32) as f64) as f32);
                         }
                     }
                 }
@@ -126,9 +126,14 @@ impl LowRes {
             }
         }
         if aq {
-            let mean = energy.iter().sum::<f32>() / energy.len() as f32;
+            let (str_, refe, lo, hi) = (
+                crate::knob("AQS", 1.0) as f32,
+                crate::knob("AQR", 6.4) as f32,
+                crate::knob("AQLO", -12.0) as f32,
+                crate::knob("AQHI", 8.0) as f32,
+            );
             for e in energy.iter_mut() {
-                *e = (0.9 * (*e - mean)).clamp(-6.0, 6.0);
+                *e = (str_ * (*e - refe)).clamp(lo, hi);
             }
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();

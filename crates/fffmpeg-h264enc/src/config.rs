@@ -53,6 +53,8 @@ pub struct Params {
     pub bframes: usize,
     pub b_adapt: bool,
     pub b_pyramid: bool,
+    /// Weight bi-prediction by picture distance.
+    pub weightb: bool,
     pub keyint: usize,
     pub min_keyint: usize,
     /// Scene cut sensitivity (0 = off).
@@ -207,13 +209,14 @@ const NO_EFFECT: [&str; 15] = [
 
 /// Parameter names of `x264-params` / `x264opts` that name one of our options, and
 /// their ffmpeg spelling.
-const X264_NAMES: [(&str, &str); 50] = [
+const X264_NAMES: [(&str, &str); 51] = [
     ("keyint", "g"),
     ("min-keyint", "keyint_min"),
     ("scenecut", "sc_threshold"),
     ("bframes", "bf"),
     ("b-adapt", "b_strategy"),
     ("b-pyramid", "b-pyramid"),
+    ("weightb", "weightb"),
     ("ref", "refs"),
     ("frameref", "refs"),
     ("deblock", "deblock"),
@@ -437,7 +440,8 @@ impl Params {
             refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
             bframes: [3, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
             b_adapt: pi >= 2,
-            b_pyramid: false,
+            b_pyramid: crate::knob("PYR", 1.0) != 0.0,
+            weightb: crate::knob("WB", 1.0) != 0.0,
             keyint: 250,
             min_keyint: 25,
             scenecut: 40,
@@ -468,7 +472,7 @@ impl Params {
             p8x8: pi >= 1,
             i4x4: true,
             i8x8: true,
-            b8x8: pi >= 5,
+            b8x8: pi >= crate::knob("B8P", 1.0) as usize,
             // Measured: 2 % better in PSNR, 1 % worse in SSIM for a third more time, so opt-in only.
             trellis: 0,
             deblock: true,
@@ -506,6 +510,9 @@ impl Params {
         }
         if let Some(v) = opt(o, &["b-pyramid", "b_pyramid"]) {
             p.b_pyramid = !matches!(v, "none" | "0" | "false");
+        }
+        if let Some(v) = flag(o, &["weightb"])? {
+            p.weightb = v;
         }
         if let Some(v) = num::<usize>(o, &["g", "keyint"])? {
             p.keyint = v.max(1);
@@ -652,12 +659,13 @@ impl Params {
             p.lookahead = 0;
             p.mbtree = false;
         }
-        if p.bframes == 0 {
-            p.b_pyramid = false;
-        }
         if p.keyint == 1 {
             p.bframes = 0;
         }
+        p.b_pyramid &= p.bframes >= 2;
+        // The decoded picture buffer holds 16 pictures, one of them the referenced B.
+        p.refs = p.refs.min(16 - p.b_pyramid as usize);
+        p.weightb &= p.bframes > 0;
 
         // ---- rate control
         let crf = num::<f32>(o, &["crf"])?;
