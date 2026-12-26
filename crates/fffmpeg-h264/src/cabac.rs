@@ -121,15 +121,6 @@ impl Cabac {
         }
     }
 
-    /// Take over what decoding changes in `eng`, a copy of `self` made with [`Cabac::local`].
-    #[inline(always)]
-    pub fn store(&mut self, eng: &Cabac) {
-        self.value = eng.value;
-        self.range = eng.range;
-        self.avail = eng.avail;
-        self.pos = eng.pos;
-    }
-
     /// Start decoding at `ptr` (byte aligned slice data).
     ///
     /// # Safety
@@ -174,16 +165,9 @@ impl Cabac {
     /// caller must have checked that the CPU has them; ignored elsewhere).
     #[inline(always)]
     pub fn decode_x<const BMI: bool>(&mut self, state: &mut State) -> u32 {
-        // The engine is written back after the state: a store to a state whose
-        // address the compiler cannot place may, for all it knows, change the engine,
-        // which it would then load again for the next bin. Written last, the engine
-        // is known to be what was just stored, and the chain from one range to the
-        // next does not pass through memory.
-        let mut eng = self.local();
         let mut s = *state;
-        let bin = eng.decode_reg_x::<BMI>(&mut s);
+        let bin = self.decode_reg_x::<BMI>(&mut s);
         *state = s;
-        self.store(&eng);
         bin
     }
 
@@ -192,8 +176,7 @@ impl Cabac {
     pub fn decode_reg_x<const BMI: bool>(&mut self, state: &mut State) -> u32 {
         let e = *state;
         // The state number is 7 bits wide: the index is inside the table.
-        let next = NEXT[(e >> 48) as usize & 127];
-        let (lps, shift) = self.decide::<BMI>(state, next);
+        let (lps, shift) = self.decide::<BMI>(state, &NEXT[(e >> 48) as usize & 127]);
         self.avail -= shift as i32;
         self.refill();
         ((e >> 48) as u32 & 1) ^ lps
@@ -382,10 +365,15 @@ impl Cabac {
     /// was decoded (0 / 1) and the number of bits consumed.
     #[cfg(any(h264_cabac_portable, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[inline(always)]
-    fn decide<const BMI: bool>(&mut self, state: &mut State, next: [State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let e = *state;
         let r = self.range;
-        let [next_mps, next_lps] = next;
+        // Both successors are loaded before the decision is known. The loads are
+        // volatile only to keep the compiler from merging them into one load from a
+        // selected address, which would start after the decision and delay the next
+        // bin of the same context.
+        // SAFETY: plain reads through valid references.
+        let (next_mps, next_lps) = unsafe { (std::ptr::read_volatile(&next[0]), std::ptr::read_volatile(&next[1])) };
         let rlps = ((e >> ((r >> 58) & 0x18)) & 0xff) << 55;
         let lps_shift = (e >> (32 + ((r >> 59) & 0xc))) as u32 & 7;
         // rangeTabLPS is at most 240 and the range at least 256: `rmps` is not zero.
@@ -406,20 +394,16 @@ impl Cabac {
     /// toss. Here every result is selected with `cmov`.
     #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
     #[inline(always)]
-    fn decide<const BMI: bool>(&mut self, state: &mut State, next: [State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
         let (lps, shift): (u64, u64);
-        // The successor states come in registers: code that reads memory would make
-        // the compiler bring everything in memory up to date before it, the engine
-        // included.
         if BMI {
             // The same with BMI2: a shift by a variable count that leaves the flags
             // alone is one micro-operation here and three as `shl r, cl` on Intel
             // processors, and the count need not be in `rcx`. The decision is taken
             // from the carry of `(value - range) + rangeTabLPS`, which is known one
             // step before the MPS range is.
-            // SAFETY: the code touches no memory and writes only the registers named
-            // below; the caller has checked that the CPU has BMI2.
+            // SAFETY: as below; the caller has checked that the CPU has BMI2.
             unsafe {
                 std::arch::asm!(
                     // rangeTabLPS for the quarter of the range (its bits 6 and 7).
@@ -444,27 +428,27 @@ impl Cabac {
                     "lea {r}, [{rm} + {rm}]",
                     "cmovs {r}, {rm}",
                     "setns {x:l}",
+                    "mov {e}, qword ptr [{np}]",
                     // LPS when value - (range - rangeTabLPS) does not go below zero.
                     "add {c}, {a}",
                     "shlx {a}, {a}, {t}",
                     "cmovc {v}, {c}",
                     "cmovc {r}, {a}",
-                    "cmovc {n0}, {n1}",
+                    "cmovc {e}, qword ptr [{np} + 8]",
                     "cmovc {x:e}, {t:e}",
                     // `t` was at most 7: the flag is the whole register.
                     "setc {t:l}",
                     "shlx {v}, {v}, {x}",
+                    np = in(reg) next.as_ptr(),
                     r = inout(reg) r,
                     v = inout(reg) v,
-                    e = in(reg) e,
-                    n0 = inout(reg) next[0] => e,
-                    n1 = in(reg) next[1],
+                    e = inout(reg) e,
                     x = out(reg) shift,
                     t = out(reg) lps,
                     a = out(reg) _,
                     rm = out(reg) _,
                     c = out(reg) _,
-                    options(pure, nomem, nostack),
+                    options(pure, readonly, nostack),
                 );
             }
             self.range = r;
@@ -472,8 +456,10 @@ impl Cabac {
             *state = e;
             return (lps as u32, shift as u32);
         }
-        // SAFETY: the code touches no memory and writes only the registers named
-        // below: `rcx` is shift count, scratch and finally the number of bits consumed.
+        // SAFETY: the code reads the two words `next` points to and nothing else in
+        // memory; it writes only the registers named below. It is written to need few
+        // of them (x86-64 has 15, and the loops around a decision have state of their
+        // own): `rcx` is shift count, scratch and finally the number of bits consumed.
         unsafe {
             std::arch::asm!(
                 // rangeTabLPS for the quarter of the range (its bits 6 and 7).
@@ -504,26 +490,26 @@ impl Cabac {
                 "setns {x:l}",
                 // LPS when the value is not below the MPS range. `x` is the MPS shift
                 // until it has been copied, then the LPS flag.
+                "mov {e}, qword ptr [{np}]",
                 "mov rcx, {v}",
                 "sub rcx, {rm}",
                 "cmovae {v}, rcx",
                 "cmovae {r}, {a}",
-                "cmovae {n0}, {n1}",
+                "cmovae {e}, qword ptr [{np} + 8]",
                 "mov ecx, {x:e}",
                 "cmovae ecx, {t:e}",
                 "setae {x:l}",
                 "shl {v}, cl",
+                np = in(reg) next.as_ptr(),
                 r = inout(reg) r,
                 v = inout(reg) v,
-                e = in(reg) e,
-                n0 = inout(reg) next[0] => e,
-                n1 = in(reg) next[1],
+                e = inout(reg) e,
                 x = out(reg) lps,
                 a = out(reg) _,
                 rm = out(reg) _,
                 t = out(reg) _,
                 out("rcx") shift,
-                options(pure, nomem, nostack),
+                options(pure, readonly, nostack),
             );
         }
         self.range = r;
@@ -539,12 +525,14 @@ impl Cabac {
     /// values loaded beforehand.
     #[cfg(all(target_arch = "aarch64", not(h264_cabac_portable)))]
     #[inline(always)]
-    fn decide<const BMI: bool>(&mut self, state: &mut State, next: [State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
         let (lps, shift): (u64, u64);
-        // SAFETY: the code touches no memory and writes only the registers named below.
+        // SAFETY: the code reads the two words `next` points to and nothing else in
+        // memory; it writes only the registers named below.
         unsafe {
             std::arch::asm!(
+                "ldp {n0}, {n1}, [{np}]",
                 // rangeTabLPS for the quarter of the range (its bits 6 and 7).
                 "lsr {t0}, {r}, #58",
                 "and {t0}, {t0}, #0x18",
@@ -571,18 +559,19 @@ impl Cabac {
                 "csel {e}, {n1}, {n0}, hs",
                 "lsl {v}, {v}, {sh}",
                 "cset {lps:w}, hs",
+                np = in(reg) next.as_ptr(),
                 r = inout(reg) r,
                 v = inout(reg) v,
                 e = inout(reg) e,
                 sh = out(reg) shift,
                 lps = out(reg) lps,
-                n0 = in(reg) next[0],
-                n1 = in(reg) next[1],
+                n0 = out(reg) _,
+                n1 = out(reg) _,
                 a = out(reg) _,
                 rm = out(reg) _,
                 t0 = out(reg) _,
                 t1 = out(reg) _,
-                options(pure, nomem, nostack),
+                options(pure, readonly, nostack),
             );
         }
         self.range = r;
