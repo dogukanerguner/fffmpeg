@@ -1,0 +1,37 @@
+name: RD (temporary)
+on:
+  push:
+    branches: [h264-encoder-rd]
+jobs:
+  rd:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        clip: ["crowd_1080.yuv:1920:1080:50:60", "rush_1080.yuv:1920:1080:25:60", "ducks_720.yuv:1280:720:50:60", "four_720.yuv:1280:720:60:100", "screen_720.yuv:1280:720:30:90"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg time nasm python3-pil
+      - run: cargo build --release -p fffmpeg-h264enc --example h264enc && cargo build --release -p fffmpeg
+      - run: bash .github/rd/clips.sh $PWD/pub
+      - name: RD
+        env:
+          REFS: openh264,x264-ultrafast,x264-ultrafast-psnr,x264-ultrafast-ssim,x264-veryfast,x264-veryfast-psnr,x264-veryfast-ssim,x264-medium,x264-medium-psnr,x264-medium-ssim
+        run: |
+          lscpu | grep "Model name"; ffmpeg -version | head -1; uptime
+          WT=$PWD python3 .github/rd/rdall.py rd.json 1 "openh264,x264-ultrafast*,x264-veryfast*,x264-medium*,fff-ultrafast,fff-superfast,fff-veryfast,fff-medium,fff-veryfast-psnr,fff-veryfast-ssim" pub/${{ matrix.clip }}
+      - name: Speed on all threads and one (best of 3 wall / user seconds)
+        run: |
+          IFS=: read c w h r n <<< "${{ matrix.clip }}"
+          raw="-f rawvideo -pix_fmt yuv420p -s ${w}x$h -r $r -i pub/$c -frames:v $n"
+          t() { for i in 1 2 3; do /usr/bin/time -f "%e %U" "$@" 2>&1 >/dev/null | tail -1; done | sort -n | head -1; }
+          for th in 1 0; do
+            echo "threads $th"
+            echo "openh264 qp27       $(t target/release/fffmpeg -nostdin -v error -y $raw -c:v libopenh264 -qp 27 -threads $th -f h264 /dev/null)"
+            for p in ultrafast superfast veryfast medium; do
+              echo "fff $p crf25  $(t target/release/fffmpeg -nostdin -v error -y $raw -c:v libfffh264 -preset $p -crf 25 -threads $th -f h264 /dev/null)"
+              echo "x264 $p crf25 $(t ffmpeg -nostdin -v error -y $raw -c:v libx264 -preset $p -crf 25 -threads $th -f h264 /dev/null)"
+            done
+          done
