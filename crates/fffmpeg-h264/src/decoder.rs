@@ -1497,7 +1497,7 @@ impl H264Decoder {
             any = true;
             if job.frame_ready() && frame.planes.is_empty() {
                 let mut planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
-                copy_planes(&buf, crop, &mut planes);
+                copy_planes(&buf, crop, &mut planes, true);
                 frame.planes = planes;
             }
         }
@@ -1543,7 +1543,7 @@ impl H264Decoder {
                     }
                     (None, Some(buf)) => {
                         let mut planes = alloc_frame_planes(p.mb_w, p.mb_h);
-                        copy_planes(buf, p.crop, &mut planes);
+                        copy_planes(buf, p.crop, &mut planes, false);
                         planes
                     }
                     (None, None) => return,
@@ -1653,7 +1653,7 @@ impl Decoder for H264Decoder {
                             f.planes = planes;
                         } else if let Some((buf, crop)) = source {
                             f.planes = alloc_frame_planes(buf.mb_w, buf.mb_h);
-                            copy_planes(&buf, crop, &mut f.planes);
+                            copy_planes(&buf, crop, &mut f.planes, true);
                         }
                         // Else the picture was copied by `copy_queued_outputs`.
                         if !f.planes.is_empty() {
