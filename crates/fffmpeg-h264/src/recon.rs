@@ -110,7 +110,13 @@ impl Ctx {
             let luma = planes[0].wrapping_offset((y - 2) * self.ls + x - 2);
             let chroma = (y >> 1) * self.cs + (x >> 1);
             let (cb, cr) = (planes[1].wrapping_offset(chroma), planes[2].wrapping_offset(chroma));
-            for k in 0..if cfg!(h264_exp = "ref1") { 1 } else { 2 } {
+            for k in 0..if cfg!(h264_exp = "ref1") {
+                1
+            } else if cfg!(h264_exp = "ref3") {
+                3
+            } else {
+                2
+            } {
                 // Neighbouring macroblocks mostly ask for the same lines again.
                 let line = (luma as usize >> 6) + k;
                 let seen = &mut self.prefetched[list][0];

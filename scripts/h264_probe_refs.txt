@@ -1,5 +1,3 @@
 v3 1f4bc21cb2290c1f98650e734e5911f5d2977369
-v4a 2145d4b7e27786d4ae774154d7aa53757e9a34a6
-nodst . --cfg h264_exp="nodst"
-dstw . --cfg h264_exp="dstw"
-ref1 . --cfg h264_exp="ref1"
+thp . --cfg h264_exp="thp"
+ref3 . --cfg h264_exp="ref3"
