@@ -2,7 +2,7 @@
 use super::is_identity;
 use crate::common::{self, VideoFilter};
 use fffmpeg_core::expr::Expr;
-use fffmpeg_core::{Error, Filter, LinkInfo, Options, PixelFormat, Registry, Result, VideoFrame};
+use fffmpeg_core::{Filter, LinkInfo, Options, PixelFormat, Registry, Result, VideoFrame};
 
 const VARS: &[&str] = &["n", "pos", "r", "t"];
 const NAMES: &[&str] =
@@ -74,13 +74,17 @@ fn plane_lut(contrast: f64, brightness: f64, gamma: f64, gamma_weight: f64) -> O
 }
 
 impl Eq {
-    fn eval(&mut self, n: f64, t: f64) -> Result<()> {
-        let vals = [n, f64::NAN, self.rate, t];
+    /// `rate` is 0 for the evaluation at init time: ffmpeg evaluates the expressions once
+    /// before the input is known, with every variable at zero.
+    fn eval(&mut self, n: f64, t: f64, rate: f64) -> Result<()> {
+        let vals = [n, f64::NAN, rate, t];
         let mut p = [0f64; 8];
+        // A NaN ends up at the lower bound of its option, as with ffmpeg's clipping.
+        const LOW: [f64; 8] = [-1000.0, -1.0, 0.0, 0.1, 0.1, 0.1, 0.1, 0.0];
         for (i, e) in self.exprs.iter().enumerate() {
             p[i] = e.eval(&vals);
             if p[i].is_nan() {
-                return Err(Error::arg(format!("eq: expression for '{}' evaluates to NaN", NAMES[i])));
+                p[i] = LOW[i];
             }
         }
         let contrast = p[0].clamp(-1000.0, 1000.0);
@@ -105,12 +109,12 @@ impl VideoFilter for Eq {
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.rate =
             if input.frame_rate.num > 0 && input.frame_rate.den > 0 { input.frame_rate.as_f64() } else { f64::NAN };
-        self.eval(0.0, f64::NAN)?;
+        self.eval(0.0, 0.0, 0.0)?;
         Ok(input.clone())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         if self.per_frame {
-            self.eval(self.n as f64, common::frame_time(&frame))?;
+            self.eval(self.n as f64, common::frame_time(&frame), self.rate)?;
         }
         self.n += 1;
         let fmt = frame.format;
@@ -161,6 +165,14 @@ mod tests {
         assert!(same_pixels(&out[0], &input[0]));
         assert!(!same_pixels(&out[2], &input[2]));
         assert!(run("eq", "nosuch=1", clip(PixelFormat::Yuv420p, 32, 32, 1)).is_err());
+        // Like ffmpeg: without eval=frame the variables are all zero (r too), and NaN is
+        // the lower bound of the option.
+        let c = clip(PixelFormat::Yuv420p, 32, 32, 2);
+        let px = |args: &str| run_ok("eq", args, c.clone())[1].planes[0].data.clone();
+        assert_eq!(px("contrast='r/20'"), px("contrast=0"));
+        assert_eq!(px("brightness='t+n'"), px(""));
+        assert_eq!(px("contrast='0/0'"), px("contrast=-1000"));
+        assert_eq!(px("contrast='r/20':eval=frame"), px("contrast=1.25"));
     }
 
     #[test]
