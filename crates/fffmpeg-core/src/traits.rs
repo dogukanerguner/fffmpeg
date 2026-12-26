@@ -272,6 +272,13 @@ pub trait Filter: Send {
             AudioFormatPref::Float
         }
     }
+    /// True when what the filter does depends on where ffmpeg's audio frames begin
+    /// and end (per-frame metadata, per-frame log lines, statistics that are reset
+    /// every frame): the graph then takes a frame that carries several of ffmpeg's
+    /// (see [`crate::AudioFrame::blocks`]) apart before it pushes it.
+    fn wants_source_frames(&self) -> bool {
+        false
+    }
     /// True when the filter keeps producing frames after its inputs have ended and
     /// must then be drained with [`Filter::pull`] until that returns `Eof` (an
     /// endless `apad`, `loop=-1` ...), instead of a single `flush`.

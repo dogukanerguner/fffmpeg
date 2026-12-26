@@ -145,6 +145,8 @@ struct Node {
     /// An inserted converter that keeps the sample format of its input: told on the
     /// first frame.
     adopt_fmt: bool,
+    /// The filter goes by ffmpeg's audio frames (`Filter::wants_source_frames`).
+    split_blocks: bool,
 }
 
 /// Filters that support timeline editing (`enable=`) in ffmpeg.
@@ -639,7 +641,9 @@ impl Graph {
                     frames_in: 0,
                     tail: false,
                     adopt_fmt: false,
+                    split_blocks: false,
                 });
+                g.nodes[idx].split_blocks = g.nodes[idx].filter.wants_source_frames();
                 for (pad, l) in pf.in_labels.iter().enumerate() {
                     open_ins.push((l.clone(), idx, pad));
                 }
@@ -939,6 +943,7 @@ impl Graph {
                 frames_in: 0,
                 tail: false,
                 adopt_fmt: keep_fmt,
+                split_blocks: false,
             });
             self.auto_inserted += 1;
             self.nodes[i].in_info[pad] = None;
@@ -1032,7 +1037,7 @@ impl Graph {
                             continue;
                         }
                         // timeline editing goes by ffmpeg's frames: take a merged one apart
-                        if self.nodes[n].enable.is_some() {
+                        if self.nodes[n].enable.is_some() || self.nodes[n].split_blocks {
                             if let Frame::Audio(a) = &frame {
                                 if a.blocks.len() > 1 {
                                     let parts = split_blocks(a);

@@ -2468,7 +2468,15 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
                         out_stop: out_stops[o.index].clone(),
                         reg,
                     };
-                    let rx = enc_rx[graph][pad].take().expect("graph output consumed twice");
+                    let mut rx = enc_rx[graph][pad].take().expect("graph output consumed twice");
+                    // -frames: hand the frames over one by one, so that the filters see
+                    // exactly one frame more than is encoded, like ffmpeg's (what
+                    // `metadata=print`, `showinfo` ... print depends on it)
+                    if max_frames.is_some() {
+                        let (gtx, grx) = bounded::<EncMsg>(0);
+                        graph_jobs[graph].out_tx[pad] = gtx;
+                        rx = grx;
+                    }
                     let name = format!("enc:{}", job.label);
                     let _ = job.media;
                     handles.push(spawn(name, &shared, move |sh| run_encoder(job, rx, tx, sh)));

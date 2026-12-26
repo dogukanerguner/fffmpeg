@@ -217,6 +217,9 @@ impl Filter for MetadataFilter {
     fn takes_any_sample_format(&self) -> bool {
         true
     }
+    fn wants_source_frames(&self) -> bool {
+        true
+    }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         Ok(vec![inputs.first().cloned().ok_or_else(|| Error::arg("metadata: no input"))?])
     }
