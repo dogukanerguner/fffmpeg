@@ -19,6 +19,97 @@ use crate::resample::dot;
 use crate::util::{audio_frame, audio_inputs, desc, into_f32, planes, Fifo, O};
 use fffmpeg_core::{Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
 
+/// `dot(t, &x[j..j + t.len()])` for `j` in `0..4`, with the bits of [`dot`], where
+/// there is code for it (`false` otherwise): the candidates share the loads of the
+/// template, and four sums in flight fill the adders that one leaves idle.
+#[inline]
+fn corr4(t: &[f32], x: &[f32], out: &mut [f32; 4]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if t.len() % 16 == 0 && x.len() >= t.len() + 3 {
+        // SAFETY: the lengths were just checked; AVX only after detection.
+        unsafe {
+            if std::is_x86_feature_detected!("avx") {
+                x86::corr4_avx(t, x, out);
+            } else {
+                x86::corr4_sse2(t, x, out);
+            }
+        }
+        return true;
+    }
+    let _ = (t, x, out);
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    //! [`super::corr4`]. Lane `k` of the sixteen accumulators of the dot product lives
+    //! in lane `k % W` of vector `k / W`, multiplication and addition are separate
+    //! instructions, and the lanes are added in its order: the bits are the same.
+    use core::arch::x86_64::*;
+
+    /// `(c0 + c2) + (c1 + c3)`.
+    #[inline(always)]
+    unsafe fn finish(c: __m128) -> f32 {
+        // SAFETY: SSE2 is part of the x86-64 baseline.
+        unsafe {
+            let t = _mm_add_ps(c, _mm_movehl_ps(c, c));
+            _mm_cvtss_f32(_mm_add_ss(t, _mm_shuffle_ps::<1>(t, t)))
+        }
+    }
+
+    /// # Safety
+    /// `t.len() % 16 == 0`, `x.len() >= t.len() + 3`, and the CPU has AVX.
+    #[target_feature(enable = "avx")]
+    pub(super) unsafe fn corr4_avx(t: &[f32], x: &[f32], out: &mut [f32; 4]) {
+        // SAFETY: every load reads eight floats below `t.len()` of `t`, or below
+        // `t.len() + 3` of `x`.
+        unsafe {
+            let (tp, xp) = (t.as_ptr(), x.as_ptr());
+            let mut a = [_mm256_setzero_ps(); 8];
+            let mut i = 0;
+            while i < t.len() {
+                let (t0, t1) = (_mm256_loadu_ps(tp.add(i)), _mm256_loadu_ps(tp.add(i + 8)));
+                for j in 0..4 {
+                    a[2 * j] = _mm256_add_ps(a[2 * j], _mm256_mul_ps(t0, _mm256_loadu_ps(xp.add(i + j))));
+                    a[2 * j + 1] = _mm256_add_ps(a[2 * j + 1], _mm256_mul_ps(t1, _mm256_loadu_ps(xp.add(i + j + 8))));
+                }
+                i += 16;
+            }
+            for j in 0..4 {
+                let b = _mm256_add_ps(a[2 * j], a[2 * j + 1]);
+                out[j] = finish(_mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps::<1>(b)));
+            }
+        }
+    }
+
+    /// # Safety
+    /// `t.len() % 16 == 0` and `x.len() >= t.len() + 3`.
+    pub(super) unsafe fn corr4_sse2(t: &[f32], x: &[f32], out: &mut [f32; 4]) {
+        // SAFETY: as above with four floats a load; SSE2 is part of the baseline.
+        unsafe {
+            let (tp, xp) = (t.as_ptr(), x.as_ptr());
+            for pair in 0..2 {
+                let mut a = [_mm_setzero_ps(); 8];
+                let mut i = 0;
+                while i < t.len() {
+                    for v in 0..4 {
+                        let tv = _mm_loadu_ps(tp.add(i + 4 * v));
+                        for j in 0..2 {
+                            let s = _mm_loadu_ps(xp.add(i + 4 * v + 2 * pair + j));
+                            a[4 * j + v] = _mm_add_ps(a[4 * j + v], _mm_mul_ps(tv, s));
+                        }
+                    }
+                    i += 16;
+                }
+                for j in 0..2 {
+                    let b = _mm_add_ps(_mm_add_ps(a[4 * j], a[4 * j + 2]), _mm_add_ps(a[4 * j + 1], a[4 * j + 3]));
+                    out[2 * pair + j] = finish(b);
+                }
+            }
+        }
+    }
+}
+
 struct ATempo {
     tempo: f64,
     rate: u32,
@@ -109,14 +200,27 @@ impl ATempo {
         let h = (hi - self.base) as usize;
         let mut energy: f64 = self.mono[l..l + ov].iter().map(|v| (*v as f64) * (*v as f64)).sum();
         let mut best = (f64::NEG_INFINITY, l);
-        for c in l..=h {
-            let corr = dot(template, &self.mono[c..c + ov]) as f64;
-            let score = corr / (energy + 1e-9).sqrt();
-            if score > best.0 {
-                best = (score, c);
+        let mut c = l;
+        while c <= h {
+            // the correlations of up to four neighbouring candidates at once
+            let n = (h + 1 - c).min(4);
+            let mut corr = [0.0f32; 4];
+            if n == 4 && corr4(template, &self.mono[c..c + ov + 3], &mut corr) {
+            } else {
+                for (j, v) in corr[..n].iter_mut().enumerate() {
+                    *v = dot(template, &self.mono[c + j..c + j + ov]);
+                }
             }
-            let (a, b) = (self.mono[c] as f64, self.mono[c + ov] as f64);
-            energy = (energy - a * a + b * b).max(0.0);
+            for (j, v) in corr[..n].iter().enumerate() {
+                let c = c + j;
+                let score = *v as f64 / (energy + 1e-9).sqrt();
+                if score > best.0 {
+                    best = (score, c);
+                }
+                let (a, b) = (self.mono[c] as f64, self.mono[c + ov] as f64);
+                energy = (energy - a * a + b * b).max(0.0);
+            }
+            c += n;
         }
         best.1 as i64 + self.base
     }
@@ -243,6 +347,26 @@ pub fn register(reg: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use crate::testutil::*;
+
+    /// The grouped correlations have the bits of the dot product.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn corr4_is_dot() {
+        let mut rng = crate::util::Rng::new(3);
+        for len in [16usize, 32, 432, 480] {
+            let t: Vec<f32> = (0..len).map(|_| rng.bipolar() as f32).collect();
+            let x: Vec<f32> = (0..len + 3).map(|_| rng.bipolar() as f32).collect();
+            let want: Vec<u32> = (0..4).map(|j| super::dot(&t, &x[j..j + len]).to_bits()).collect();
+            let mut got = [0.0f32; 4];
+            // SAFETY: the lengths fit; AVX only when the CPU has it.
+            unsafe { super::x86::corr4_sse2(&t, &x, &mut got) };
+            assert_eq!(got.map(f32::to_bits).to_vec(), want, "sse2 len={len}");
+            if std::is_x86_feature_detected!("avx") {
+                unsafe { super::x86::corr4_avx(&t, &x, &mut got) };
+                assert_eq!(got.map(f32::to_bits).to_vec(), want, "avx len={len}");
+            }
+        }
+    }
 
     #[test]
     fn identity() {

@@ -602,8 +602,6 @@ pub(crate) struct SbrFrame {
     pub ch: [ChanFrame; 2],
     /// Parametric stereo parameters; `None` plays the mono signal on both channels.
     pub ps: Option<Box<PsFrame>>,
-    /// The stream has carried parametric stereo data (in this frame or before).
-    pub ps_data: bool,
 }
 
 /// Bitstream state of one SBR element (one per SCE / CPE / LFE of the stream).
@@ -1261,7 +1259,6 @@ impl SbrBits {
             smoothing_mode: self.smoothing_mode,
             ch,
             ps,
-            ps_data: self.ps_seen,
         }
     }
 }

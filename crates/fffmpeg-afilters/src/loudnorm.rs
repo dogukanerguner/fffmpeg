@@ -2088,9 +2088,15 @@ mod tests {
     }
 
     /// Where the comparison was verified to be exact: the fused multiply-adds of [`fma`]
-    /// mirror what Apple's clang generates. Elsewhere a last-bit difference in a gain is
+    /// mirror what the compilers of these builds generate (Apple's clang on Apple
+    /// silicon; the builds of ffmpeg 8 on Linux, x86-64 and AArch64, and on Windows,
+    /// for which the resampler is verified as well). Elsewhere a last-bit difference in a gain is
     /// conceivable (another compiler, another libm), so the bound is "inaudible by far".
-    const EXACT: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    fn exact() -> bool {
+        // (asked per sample in places, and the answer runs ffmpeg)
+        static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *EXACT.get_or_init(|| cfg!(all(target_os = "macos", target_arch = "aarch64")) || swr_bit_exact())
+    }
 
     fn assert_same_f64(ours: &[Vec<f64>], theirs: &[Vec<f64>], what: &str) {
         assert_eq!(ours.len(), theirs.len(), "{what}: channels");
@@ -2101,7 +2107,7 @@ mod tests {
             report(&format!("loudnorm core, {what}, channel {c}"), same, -10.0 * (e / a.len().max(1) as f64).log10());
             let mut worst = 0.0f64;
             for (i, (x, y)) in a.iter().zip(b).enumerate() {
-                if EXACT {
+                if exact() {
                     assert!(x.to_bits() == y.to_bits(), "{what}: channel {c} sample {i}: {x:e} vs ffmpeg {y:e}");
                 }
                 worst = worst.max((x - y).abs());
@@ -2111,17 +2117,33 @@ mod tests {
     }
 
     fn assert_same_f32(ours: &[Vec<f32>], theirs: &[Vec<f32>], what: &str) {
-        if EXACT {
-            assert_same(ours, theirs, what);
-            return;
-        }
         assert_eq!(ours.len(), theirs.len(), "{what}: channels");
         for (c, (a, b)) in ours.iter().zip(theirs).enumerate() {
             assert_eq!(a.len(), b.len(), "{what}: channel {c} length");
+            let same = a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits() || (*x == 0.0 && *y == 0.0));
+            report(&format!("loudnorm, {what}, channel {c}"), same, psnr_db(a, b));
+        }
+        if exact() {
+            assert_same(ours, theirs, what);
+            return;
+        }
+        for (c, (a, b)) in ours.iter().zip(theirs).enumerate() {
             let d = max_abs_diff(a, b);
             // 1e-6 of full scale is -120 dB
             assert!(d <= 1e-6, "{what}: channel {c} differs from ffmpeg by {d:e}");
         }
+    }
+
+    /// One line past the capture of the harness on whether a text of ours is ffmpeg's.
+    fn report_text(what: &str, ours: &str, theirs: &str) {
+        use std::io::Write;
+        let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let verdict = if ours == theirs {
+            "bit-identical".to_string()
+        } else {
+            format!("DIFFERS ours [{}] ffmpeg [{}]", flat(ours), flat(theirs))
+        };
+        let _ = writeln!(std::io::stderr().lock(), "swrcmp lib {what}: {verdict}");
     }
 
     /// The JSON block ffmpeg printed.
@@ -2157,7 +2179,8 @@ mod tests {
     /// established or not expected).
     fn assert_same_report(ours: &LoudnormStats, stderr: &str, tol: f64, what: &str) {
         let (a, b) = (ours.json(), ffmpeg_json(stderr));
-        if tol == 0.0 && EXACT {
+        report_text(&format!("loudnorm report, {what}"), &a, &b);
+        if tol == 0.0 && exact() {
             assert_eq!(a, b, "{what}: report differs from ffmpeg's");
             return;
         }
@@ -2340,7 +2363,8 @@ mod tests {
         let at = o.stderr.rfind("Input Integrated:").expect("summary");
         let last = at + o.stderr[at..].find("Target Offset:").expect("last line");
         let end = last + o.stderr[last..].find(" LU").expect("unit") + 3;
-        if EXACT {
+        report_text("loudnorm summary", &st.summary(), &o.stderr[at..end]);
+        if exact() {
             assert_eq!(st.summary(), &o.stderr[at..end]);
         } else {
             assert_eq!(st.summary().lines().count(), o.stderr[at..end].lines().count());

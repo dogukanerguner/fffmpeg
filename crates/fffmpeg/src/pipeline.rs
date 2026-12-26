@@ -31,6 +31,7 @@ const INPUT_KNOWN: &[&str] = &[
     "ss",
     "t",
     "to",
+    "sseof",
     "itsoffset",
     "stream_loop",
     "re",
@@ -269,6 +270,8 @@ pub struct InputFile {
     pub opts: FileOpts,
     /// Added to every timestamp (microseconds).
     ts_offset_us: i64,
+    /// `-ss` / `-sseof` of the input, from its start.
+    ss_us: i64,
     /// Stop reading at this (offset-adjusted) time.
     end_us: Option<i64>,
     /// Frames before `cut_us` are discarded after decoding (accurate seek).
@@ -453,13 +456,17 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
     }
     let mut ss = time_opt(fo, "ss")?.unwrap_or(0);
     if let Some(from_end) = time_opt(fo, "sseof")? {
+        if from_end > 0 {
+            return Err(Error::arg(format!("-sseof value must be negative; aborting ({})", fo.url)));
+        }
         // `-sseof -N`: a position counted from the end of the file
         match demuxer.duration() {
             Some(d) if d > 0 => ss = (d + from_end).max(0),
             _ => log_warn!("Cannot use -sseof, file duration not known"),
         }
     }
-    let t = time_opt(fo, "t")?;
+    // a duration of nothing is no limit to ffmpeg
+    let t = time_opt(fo, "t")?.filter(|t| *t != 0);
     let to = time_opt(fo, "to")?;
     let itsoffset = time_opt(fo, "itsoffset")?.unwrap_or(0);
     let start_us = streams
@@ -479,8 +486,11 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
     }
     let end_us = match (t, to) {
         (Some(t), _) => Some(t),
+        (None, Some(to)) if to <= ss => {
+            return Err(Error::arg(format!("-to value smaller than -ss; aborting ({})", fo.url)));
+        }
         (None, Some(to)) if copyts => Some(to),
-        (None, Some(to)) => Some((to - ss).max(0)),
+        (None, Some(to)) => Some(to - ss),
         _ => None,
     };
     let loops = fo.get("stream_loop").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
@@ -493,6 +503,7 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         opts: fo.clone(),
         // `-copyts`: timestamps stay what they are in the file; only `-itsoffset` moves them.
         ts_offset_us: if copyts { itsoffset } else { -start_us - ss + itsoffset },
+        ss_us: ss,
         end_us,
         cut_us: if copyts && ss > 0 { start_us + ss } else { 0 },
         seeking,
@@ -1437,10 +1448,14 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
                 // A stream ends at the first packet whose dts reaches the limit, as in ffmpeg
                 // (decoders then trim to the exact time). A packet that only carries a pts
                 // may still be followed by earlier pictures: video gets slack for reordering.
-                let slack =
-                    if pkt.dts.is_none() && inp.streams[si].media_type() == MediaType::Video { 1_000_000 } else { 0 };
+                // Audio is not cut at all when the limit is less than half a sample (no
+                // limit then, see `run_decoder`).
+                let st = &inp.streams[si];
+                let slack = if pkt.dts.is_none() && st.media_type() == MediaType::Video { 1_000_000 } else { 0 };
+                let none = st.media_type() == MediaType::Audio
+                    && rescale(limit, Rational::MICROS, Rational::new(1, st.params.sample_rate.max(1) as i64)) == 0;
                 let limit = if inp.relative_end { limit + first.min(0) } else { limit };
-                if ts >= limit + slack {
+                if !none && ts >= limit + slack {
                     done[si] = true;
                     routes[si].clear();
                     continue;
@@ -1482,6 +1497,24 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
 // Decoder thread
 // ---------------------------------------------------------------------------------------------
 
+/// What is left of the lengths of merged frames (`AudioFrame::blocks`) when `len`
+/// samples from `start` on are kept.
+fn slice_blocks(blocks: &mut Vec<u32>, start: usize, len: usize) {
+    if blocks.is_empty() {
+        return;
+    }
+    let (mut at, end) = (0usize, start + len);
+    let mut kept = Vec::with_capacity(blocks.len());
+    for &b in blocks.iter() {
+        let (lo, hi) = (at.max(start), (at + b as usize).min(end));
+        if hi > lo {
+            kept.push((hi - lo) as u32);
+        }
+        at += b as usize;
+    }
+    *blocks = kept;
+}
+
 struct DecJob {
     label: String,
     stream: Stream,
@@ -1493,6 +1526,28 @@ struct DecJob {
     strict: bool,
     /// `-r` as an input option: frame `n` is shown at `n / rate`.
     force_rate: Option<Rational>,
+    /// Where the audio of the stream ends, in samples on the shifted timeline, when
+    /// the container knows it better than the packets (see [`stream_end`]).
+    audio_end: Option<i64>,
+}
+
+/// The sample behind the last one of a stream whose container says where the
+/// encoded sound ends inside the last frames: MP3 with a LAME tag (the demuxer then
+/// reports the length without the padding and where the sound starts) and AAC in
+/// MP4 with an edit list. A decoder puts out whole frames; ffmpeg discards what lies
+/// behind that end (for the edit list from 9.1 on).
+fn stream_end(st: &Stream, ts_offset_us: i64) -> Option<i64> {
+    let p = &st.params;
+    let in_samples = st.time_base.num == 1 && st.time_base.den == p.sample_rate as i64;
+    let known = match p.codec_id {
+        CodecId::Mp3 => st.nb_frames.is_some(),
+        CodecId::Aac => true,
+        _ => false,
+    };
+    if !known || p.initial_padding == 0 || !in_samples {
+        return None;
+    }
+    Some(st.start_time.unwrap_or(0) + st.duration? + rescale(ts_offset_us, Rational::MICROS, st.time_base))
 }
 
 fn run_decoder(
@@ -1503,6 +1558,8 @@ fn run_decoder(
     shared: &Shared,
 ) -> Result<()> {
     let mut next_pts: Option<(i64, Rational)> = None;
+    // the first audio sample let through, in samples (input `-t` counts from it)
+    let mut audio_first: Option<i64> = None;
     let mut errors = 0u64;
     let mut decoded = 0u64;
     let frame_dur_us = if job.stream.params.frame_rate.is_valid() {
@@ -1562,27 +1619,46 @@ fn run_decoder(
                 }
             }
             Frame::Audio(a) => {
+                // Counted in samples like ffmpeg's `atrim`, which is what it puts behind
+                // an input with `-ss` / `-t`: the frame begins at its timestamp rounded
+                // to a sample, samples before time zero go, and the duration, rounded
+                // to a whole number of samples, runs from the first sample kept. (A
+                // duration of less than half a sample is no limit there, as in ffmpeg.)
                 let n = a.samples() as i64;
                 let rate = a.sample_rate.max(1) as i64;
+                let per_sample = Rational::new(1, rate);
+                let at = rescale(a.pts.unwrap_or(0), a.time_base, per_sample);
                 let mut skip = 0i64;
                 let mut keep = n;
-                if job.trim_start && t_us < job.cut_us {
-                    skip = ((job.cut_us - t_us) * rate + 999_999) / 1_000_000;
+                let cut = rescale(job.cut_us, Rational::MICROS, per_sample);
+                if job.trim_start && at < cut {
+                    skip = cut - at;
                     if skip >= n {
                         return true;
                     }
                 }
-                if let Some(e) = job.end_us {
-                    let left = (e - t_us) * rate / 1_000_000;
-                    if left <= skip {
+                if let Some(end) = job.audio_end {
+                    if end - at <= skip {
                         return true;
                     }
-                    keep = keep.min(left);
+                    keep = keep.min(end - at);
+                }
+                let first = *audio_first.get_or_insert(at + skip);
+                if let Some(e) = job.end_us {
+                    let limit = rescale(e, Rational::MICROS, per_sample);
+                    if limit > 0 {
+                        let left = limit - (at - first);
+                        if left <= skip {
+                            return true;
+                        }
+                        keep = keep.min(left);
+                    }
                 }
                 if skip > 0 || keep < n {
                     a.data = a.data.slice(skip as usize, (keep - skip) as usize);
+                    slice_blocks(&mut a.blocks, skip as usize, (keep - skip) as usize);
                     if skip > 0 {
-                        a.pts = Some(a.pts.unwrap() + rescale(skip, Rational::new(1, rate), a.time_base));
+                        a.pts = Some(a.pts.unwrap() + rescale(skip, per_sample, a.time_base));
                     }
                 }
             }
@@ -1670,6 +1746,11 @@ fn run_decoder(
         if a.samples() >= AUDIO_BLOCK {
             handle(Frame::Audio(a), sinks)
         } else {
+            let mut a = a;
+            if a.blocks.is_empty() {
+                // the first frame of a block: room for the ones that will be joined to it
+                a.data.reserve(AUDIO_BLOCK);
+            }
             *pending = Some(Frame::Audio(a));
             true
         }
@@ -2469,6 +2550,8 @@ fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &S
     // Audio fix-up chain for encoder constraints (sample rate / channel count).
     let mut tail: Option<Graph> = None;
     let mut tail_checked = false;
+    // the first audio sample let through, in samples behind the output's `-ss`
+    let mut audio_first: Option<i64> = None;
     let mut alive = true;
     let mut first_video_us: Option<i64> = None;
     let mut failure: Option<Error> = None;
@@ -2521,21 +2604,39 @@ fn run_encoder(job: EncJob, rx: Receiver<EncMsg>, tx: Sender<MuxMsg>, shared: &S
                     rescale(a.pts.unwrap_or(0), tb, per_sample) - rescale(job.ss_us, Rational::MICROS, per_sample);
                 let mut skip = 0;
                 let mut keep = n;
-                if start < 0 {
+                // Only an `-ss` cuts at the front: audio in front of time zero without
+                // one (a negative `-itsoffset`) is kept, as ffmpeg keeps it.
+                if start < 0 && job.ss_us > 0 {
                     skip = -start;
                     if skip >= n {
                         continue;
                     }
                 }
+                // The duration runs from the first sample let through (a stream that
+                // begins late is not charged for the gap). One of less than half a
+                // sample ends the stream behind its first frame, as ffmpeg does.
+                let first = *audio_first.get_or_insert(start + skip);
                 if let Some(e) = job.end_us {
-                    let left = rescale(e, Rational::MICROS, per_sample) - start;
-                    if left <= skip {
-                        break 'recv;
+                    let limit = rescale(e, Rational::MICROS, per_sample);
+                    let left = limit - (start - first);
+                    if limit == 0 {
+                        if start + skip > first {
+                            break 'recv;
+                        }
+                        // the first frame as the decoder made it
+                        if let Some(b) = a.blocks.first() {
+                            keep = keep.min(skip + *b as i64);
+                        }
+                    } else {
+                        if left <= skip {
+                            break 'recv;
+                        }
+                        keep = keep.min(left);
                     }
-                    keep = keep.min(left);
                 }
                 if skip > 0 || keep < n {
                     a.data = a.data.slice(skip as usize, (keep - skip) as usize);
+                    slice_blocks(&mut a.blocks, skip as usize, (keep - skip) as usize);
                 }
                 let shift = rescale(job.ss_us, Rational::MICROS, a.time_base)
                     - rescale(skip, Rational::new(1, rate), a.time_base);
@@ -3879,7 +3980,18 @@ fn run_plan(
             if sinks.is_empty() {
                 continue;
             }
-            let stream = inp.streams[s].clone();
+            let mut stream = inp.streams[s].clone();
+            let audio_end = if inp.loops == 0 { stream_end(&stream, inp.ts_offset_us) } else { None };
+            // A decoder drops the priming samples of the encoder at the start of its
+            // stream, which behind a seek is somewhere else: the samples it would drop
+            // are wanted, and those of a stream that is read from its start after all
+            // lie before the seek point and go with everything else there.
+            if inp.seeking && stream.media_type() == MediaType::Audio {
+                let rate = Rational::new(1, stream.params.sample_rate.max(1) as i64);
+                if rescale(inp.ss_us, Rational::MICROS, rate) >= stream.params.initial_padding as i64 {
+                    stream.params.initial_padding = 0;
+                }
+            }
             // `-threads N` before `-i` applies to this input's decoders.
             let dec_threads: usize = inp.opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
             let mut dopts = inp.opts.private_options(INPUT_KNOWN, Some(ident_of(&inp.streams, s)));
@@ -4000,6 +4112,7 @@ fn run_plan(
                 cut_us: inp.cut_us,
                 strict: cl.global_flag("xerror"),
                 force_rate: inp.force_rate,
+                audio_end,
             };
             let sinks = std::mem::take(sinks);
             let name = format!("dec:{}", job.label);

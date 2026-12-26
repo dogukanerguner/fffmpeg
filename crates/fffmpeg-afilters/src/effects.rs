@@ -470,20 +470,25 @@ impl Dsp64 for Flanger {
         for (c, (x, buf)) in ch.iter_mut().zip(self.buf.iter_mut()).enumerate() {
             let mut pos = self.pos;
             let mut lfo_pos = self.lfo_pos;
-            let shift = (c as f64 * llen as f64 * self.channel_phase + 0.5) as usize;
+            let shift = (c as f64 * llen as f64 * self.channel_phase + 0.5) as usize % llen;
             let mut last = self.last[c];
+            // an index below twice the length, brought back into the buffer (a
+            // division for every one of them costs more than the rest of the sample)
+            let wrap = |i: usize, len: usize| if i >= len { i - len } else { i };
             for s in x.iter_mut() {
-                pos = (pos + max - 1) % max;
+                pos = if pos == 0 { max - 1 } else { pos - 1 };
                 let input = *s as f64;
-                let delay = self.lfo[(lfo_pos + shift) % llen] as f64;
-                let int_delay = delay.floor();
+                let delay = self.lfo[wrap(lfo_pos + shift, llen)] as f64;
+                // the delay is not negative and at most `max - 2`: cutting the
+                // fraction off is `floor`
+                let id = (delay as usize).min(max - 2);
+                let int_delay = id as f64;
                 let frac = delay - int_delay;
-                let id = int_delay as usize;
                 buf[pos] = input + last * self.feedback_gain;
-                let d0 = buf[(pos + id) % max];
-                let d1 = buf[(pos + id + 1) % max];
+                let d0 = buf[wrap(pos + id, max)];
+                let d1 = buf[wrap(pos + id + 1, max)];
                 let delayed = if self.quadratic {
-                    let d2 = buf[(pos + id + 2) % max] - d0;
+                    let d2 = buf[wrap(pos + id + 2, max)] - d0;
                     let d1 = d1 - d0;
                     let a = d2 * 0.5 - d1;
                     let b = d1 * 2.0 - d2 * 0.5;

@@ -325,11 +325,40 @@ fn prototype(
 // sample types
 // ---------------------------------------------------------------------------------------
 
+/// Coefficients at an address that is a multiple of 64 bytes. A row is a multiple of
+/// eight coefficients long, so every vector a kernel loads from one lies in one cache
+/// line (a load across two is worth two).
+struct Bank<C> {
+    data: Vec<C>,
+    start: usize,
+    len: usize,
+}
+
+impl<C: Copy + Default> Bank<C> {
+    fn new(coefs: &[C]) -> Bank<C> {
+        let pad = 64 / std::mem::size_of::<C>().max(1);
+        let mut data = vec![C::default(); coefs.len() + pad];
+        // the allocation is not moved after this
+        let off = data.as_ptr().align_offset(64);
+        let start = if off <= pad { off } else { 0 };
+        data[start..start + coefs.len()].copy_from_slice(coefs);
+        Bank { data, start, len: coefs.len() }
+    }
+}
+
+impl<C> std::ops::Deref for Bank<C> {
+    type Target = [C];
+    #[inline(always)]
+    fn deref(&self) -> &[C] {
+        &self.data[self.start..self.start + self.len]
+    }
+}
+
 /// A filter bank and the constants of the position arithmetic.
 struct Kernel<C> {
     /// `(phases + 1) * alloc` coefficients; row `phases` is row 0 moved one tap later
     /// (the upper neighbour of the last phase when blending).
-    bank: Vec<C>,
+    bank: Bank<C>,
     alloc: usize,
     taps: usize,
     phases: i64,
@@ -419,6 +448,39 @@ pub trait SwrSample: Copy + Default + PartialEq + Send + Sync + 'static {
     fn run(k: &KernelRef<'_, Self>, src: &[Self], out: &mut [Self], pos: Pos, blend: bool) -> Pos {
         run_portable(k, src, out, pos, blend)
     }
+    /// [`SwrSample::run`] for every channel of a stream: `count` samples appended to
+    /// `out[c]` from `src[c]`, all from the same position. The
+    /// default is one channel after another; channels share their positions and
+    /// coefficients, which a kernel can make use of.
+    #[doc(hidden)]
+    fn run_many(
+        k: &KernelRef<'_, Self>,
+        src: &[Vec<Self>],
+        out: &mut [Vec<Self>],
+        count: usize,
+        pos: Pos,
+        blend: bool,
+    ) -> Pos {
+        run_each(k, src, out, count, pos, blend)
+    }
+}
+
+/// One channel after another.
+fn run_each<T: SwrSample>(
+    k: &KernelRef<'_, T>,
+    src: &[Vec<T>],
+    out: &mut [Vec<T>],
+    count: usize,
+    pos: Pos,
+    blend: bool,
+) -> Pos {
+    let mut end = pos;
+    for (o, b) in out.iter_mut().zip(src) {
+        let at = o.len();
+        o.resize(at + count, T::default());
+        end = T::run(k, b, &mut o[at..], pos, blend);
+    }
+    end
 }
 
 /// Opaque handle on a filter bank (part of the [`SwrSample`] plumbing).
@@ -459,6 +521,88 @@ mod x86 {
     use super::{Kernel, Pos};
     use core::arch::x86_64::*;
 
+    /// The sum of the products of two rows of 16-bit values modulo 2^32, sixteen
+    /// products to an instruction pair (the multiplier adds neighbours).
+    #[inline(always)]
+    pub(super) fn sum_i16_sse2(x: &[i16], f: &[i16]) -> i32 {
+        let n = x.len().min(f.len());
+        let (xp, fp) = (x.as_ptr(), f.as_ptr());
+        let mut i = 0;
+        // SAFETY: SSE2 is part of the x86-64 baseline; every load ends at or before `n`.
+        let mut v = unsafe {
+            let (mut a, mut b) = (_mm_setzero_si128(), _mm_setzero_si128());
+            let at = |p: *const i16, i: usize| _mm_loadu_si128(p.add(i) as *const __m128i);
+            while i + 16 <= n {
+                a = _mm_add_epi32(a, _mm_madd_epi16(at(xp, i), at(fp, i)));
+                b = _mm_add_epi32(b, _mm_madd_epi16(at(xp, i + 8), at(fp, i + 8)));
+                i += 16;
+            }
+            if i + 8 <= n {
+                a = _mm_add_epi32(a, _mm_madd_epi16(at(xp, i), at(fp, i)));
+                i += 8;
+            }
+            let s = _mm_add_epi32(a, b);
+            let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
+            _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<1>(s)))
+        };
+        while i < n {
+            v = v.wrapping_add(x[i] as i32 * f[i] as i32);
+            i += 1;
+        }
+        v
+    }
+
+    /// [`sum_i16_sse2`] with 256 bits.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn sum_i16_avx2(x: &[i16], f: &[i16]) -> i32 {
+        let n = x.len().min(f.len());
+        let (xp, fp) = (x.as_ptr(), f.as_ptr());
+        let mut i = 0;
+        // SAFETY: every load ends at or before `n`.
+        let mut v = unsafe {
+            let (mut a, mut b) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            let at = |p: *const i16, i: usize| _mm256_loadu_si256(p.add(i) as *const __m256i);
+            while i + 32 <= n {
+                a = _mm256_add_epi32(a, _mm256_madd_epi16(at(xp, i), at(fp, i)));
+                b = _mm256_add_epi32(b, _mm256_madd_epi16(at(xp, i + 16), at(fp, i + 16)));
+                i += 32;
+            }
+            if i + 16 <= n {
+                a = _mm256_add_epi32(a, _mm256_madd_epi16(at(xp, i), at(fp, i)));
+                i += 16;
+            }
+            let s = _mm256_add_epi32(a, b);
+            let mut s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
+            if i + 8 <= n {
+                let (p, q) =
+                    (_mm_loadu_si128(xp.add(i) as *const __m128i), _mm_loadu_si128(fp.add(i) as *const __m128i));
+                s = _mm_add_epi32(s, _mm_madd_epi16(p, q));
+                i += 8;
+            }
+            let s = _mm_add_epi32(s, _mm_unpackhi_epi64(s, s));
+            _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<1>(s)))
+        };
+        while i < n {
+            v = v.wrapping_add(x[i] as i32 * f[i] as i32);
+            i += 1;
+        }
+        v
+    }
+
+    /// The 16-bit loop with 256-bit sums.
+    ///
+    /// # Safety
+    /// The CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn i16_avx2(k: &Kernel<i16>, src: &[i16], out: &mut [i16], pos: Pos, blend: bool) -> Pos {
+        // SAFETY: the caller's.
+        super::run_i16(k, src, out, pos, blend, |x, f| unsafe { sum_i16_avx2(x, f) })
+    }
+
     /// Outputs computed side by side. One output is a chain of dependent additions
     /// (each waits for the one before); several chains in flight are what fills the
     /// multipliers. Each output keeps its own accumulator and order.
@@ -469,7 +613,7 @@ mod x86 {
     /// `$mix(a, b, weight)`, and `$sum4` reduces those of a group. `$part(p, n)` loads
     /// `n < $w` values and zeros.
     macro_rules! kernel {
-        ($name:ident, $feat:literal, $t:ty, $w:literal, $zero:ident, $load:ident, $part:ident, $madd:ident, $fold:ident, $mix:ident, $sum4:ident) => {
+        ($name:ident, $many:ident, $all:ident, $feat:literal, $t:ty, $w:literal, $zero:ident, $load:ident, $part:ident, $madd:ident, $fold:ident, $mix:ident, $sum4:ident) => {
             /// # Safety
             /// The CPU must have the features the function is compiled for.
             #[target_feature(enable = $feat)]
@@ -562,6 +706,190 @@ mod x86 {
                 // the last outputs, fewer than a group, by the definition
                 super::run_portable(&super::KernelRef::<$t>(k), src, groups.into_remainder(), p, blend)
             }
+
+            /// The same outputs without blending for `C` channels at once, `P` output
+            /// samples of each side by side (two of four channels or four of one or
+            /// two). The channels share their positions, so a vector of coefficients
+            /// is loaded once for all of them; and where two neighbouring outputs
+            /// read the same window (upsampling to twice the rate or more), a vector
+            /// of input is loaded once for both. Loads are what bounds these loops.
+            /// Every output still has its own accumulator and order.
+            ///
+            /// # Safety
+            /// The CPU must have the features the function is compiled for, and every
+            /// pointer of `y` must be valid for writing `count` values (which need not
+            /// be initialised: all of them are written). `count >= P`.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn $many<const C: usize, const P: usize>(
+                k: &Kernel<$t>,
+                src: [&[$t]; C],
+                y: [*mut $t; C],
+                count: usize,
+                pos: Pos,
+            ) -> Pos {
+                let (taps, alloc) = (k.taps, k.alloc);
+                let full = taps / $w * $w;
+                let rem = taps - full;
+                assert!(C >= 1 && (P == 4 || (P == 2 && C == 4)) && count >= P);
+                assert!(taps <= alloc && pos.index >= 0 && pos.index < k.phases);
+                assert!(k.bank.len() >= (k.phases as usize + 1) * alloc);
+                assert!(src.iter().all(|s| s.len() >= taps));
+                let last = src.iter().map(|s| s.len()).min().unwrap_or(0) - taps;
+                let kr = super::KernelRef::<$t>(k);
+                let mut p = pos;
+                let mut done = 0;
+                // Where two outputs advance by less than an input sample, pairs of
+                // them can share a window; one output alone first if that is what
+                // makes the first pair do so.
+                if count > P && k.steps[1].samples == 0 && k.ahead(p, 1).sample != p.sample {
+                    for c in 0..C {
+                        let mut one = [0.0];
+                        super::run_portable(&kr, src[c], &mut one, p, false);
+                        // SAFETY: `count > 0`.
+                        unsafe { y[c].write(one[0]) };
+                    }
+                    p = k.ahead(p, 1);
+                    done = 1;
+                }
+                let groups = (count - done) / P;
+                let left = count - done - groups * P;
+                let bank = k.bank.as_ptr();
+                let x: [*const $t; C] = core::array::from_fn(|c| src[c].as_ptr());
+                // The outputs left after the last whole group are computed as the end
+                // of one more group, which begins `left` outputs after the last one
+                // and so repeats some of its outputs.
+                let mut start = p;
+                for g in 0..groups + (left != 0) as usize {
+                    let (p0, o) = if g < groups { (p, done + g * P) } else { (k.ahead(start, left), count - P) };
+                    let (mut at, mut f) = ([0usize; P], [bank; P]);
+                    for j in 0..P {
+                        let pj = if j == 0 { p0 } else { k.ahead(p0, j) };
+                        // SAFETY: a phase below `phases` has its row inside the bank.
+                        (at[j], f[j]) = (pj.sample, unsafe { bank.add(pj.index as usize * alloc) });
+                    }
+                    if g < groups {
+                        start = p;
+                        p = k.ahead(p, P);
+                    }
+                    // the windows start in order: the last one bounds them all
+                    assert!(at[P - 1] <= last);
+                    let paired = (0..P / 2).all(|q| at[2 * q] == at[2 * q + 1]);
+                    let mut a = [[$zero(); P]; C];
+                    // SAFETY: by the assertions every window has `taps` samples at
+                    // `x[c] + at[j]` and every row `taps` coefficients at `f[j]`;
+                    // `i + $w <= full <= taps`, the partial loads read `rem`. The
+                    // stores go to `o + j < count`, the length of every output.
+                    unsafe {
+                        let mut i = 0;
+                        if paired {
+                            while i < full {
+                                for q in 0..P / 2 {
+                                    let (c0, c1) = ($load(f[2 * q].add(i)), $load(f[2 * q + 1].add(i)));
+                                    for c in 0..C {
+                                        let s = $load(x[c].add(at[2 * q] + i));
+                                        a[c][2 * q] = $madd(s, c0, a[c][2 * q]);
+                                        a[c][2 * q + 1] = $madd(s, c1, a[c][2 * q + 1]);
+                                    }
+                                }
+                                i += $w;
+                            }
+                            if rem != 0 {
+                                for q in 0..P / 2 {
+                                    let (c0, c1) = ($part(f[2 * q].add(full), rem), $part(f[2 * q + 1].add(full), rem));
+                                    for c in 0..C {
+                                        let s = $part(x[c].add(at[2 * q] + full), rem);
+                                        a[c][2 * q] = $madd(s, c0, a[c][2 * q]);
+                                        a[c][2 * q + 1] = $madd(s, c1, a[c][2 * q + 1]);
+                                    }
+                                }
+                            }
+                        } else {
+                            while i < full {
+                                for j in 0..P {
+                                    let cf = $load(f[j].add(i));
+                                    for c in 0..C {
+                                        a[c][j] = $madd($load(x[c].add(at[j] + i)), cf, a[c][j]);
+                                    }
+                                }
+                                i += $w;
+                            }
+                            if rem != 0 {
+                                for j in 0..P {
+                                    let cf = $part(f[j].add(full), rem);
+                                    for c in 0..C {
+                                        a[c][j] = $madd($part(x[c].add(at[j] + full), rem), cf, a[c][j]);
+                                    }
+                                }
+                            }
+                        }
+                        if P == 4 {
+                            for c in 0..C {
+                                let r = $sum4([$fold(a[c][0]), $fold(a[c][1]), $fold(a[c][2]), $fold(a[c][3])]);
+                                core::ptr::copy_nonoverlapping(r.as_ptr(), y[c].add(o), 4);
+                            }
+                        } else {
+                            // the two outputs of a channel next to each other, as
+                            // they are stored
+                            for c in [0, 2] {
+                                let r = $sum4([$fold(a[c][0]), $fold(a[c][1]), $fold(a[c + 1][0]), $fold(a[c + 1][1])]);
+                                core::ptr::copy_nonoverlapping(r.as_ptr(), y[c].add(o), 2);
+                                core::ptr::copy_nonoverlapping(r.as_ptr().add(2), y[c + 1].add(o), 2);
+                            }
+                        }
+                    }
+                }
+                if left != 0 {
+                    p = k.ahead(p, left);
+                }
+                p
+            }
+
+            /// All channels of a stream without blending: four at a time, then two,
+            /// then one.
+            ///
+            /// # Safety
+            /// The CPU must have the features the function is compiled for.
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn $all(
+                k: &Kernel<$t>,
+                src: &[Vec<$t>],
+                out: &mut [Vec<$t>],
+                count: usize,
+                pos: Pos,
+            ) -> Pos {
+                assert!(src.len() == out.len() && count >= 4);
+                // the kernels write every one of the `count` values they append
+                out.iter_mut().for_each(|o| o.reserve(count));
+                let (mut at, mut end) = (0, pos);
+                while at < out.len() {
+                    let n = match out.len() - at {
+                        1 => 1,
+                        2 | 3 => 2,
+                        _ => 4,
+                    };
+                    let s = &src[at..at + n];
+                    // SAFETY: the end of the vector is inside its allocation.
+                    let mut y = |c: usize| unsafe {
+                        let o = &mut out[at + c];
+                        o.as_mut_ptr().add(o.len())
+                    };
+                    // SAFETY: the caller's for the features; each pointer has room
+                    // for `count` values, reserved above.
+                    end = unsafe {
+                        match n {
+                            1 => $many::<1, 4>(k, [&s[0]], [y(0)], count, pos),
+                            2 => $many::<2, 4>(k, [&s[0], &s[1]], [y(0), y(1)], count, pos),
+                            _ => $many::<4, 2>(k, [&s[0], &s[1], &s[2], &s[3]], [y(0), y(1), y(2), y(3)], count, pos),
+                        }
+                    };
+                    at += n;
+                }
+                for o in out.iter_mut() {
+                    // SAFETY: written in full by the kernel of its bundle.
+                    unsafe { o.set_len(o.len() + count) };
+                }
+                end
+            }
         };
     }
 
@@ -645,8 +973,36 @@ mod x86 {
         out
     }
 
-    kernel!(f32_sse, "sse2", f32, 4, _mm_setzero_ps, _mm_loadu_ps, part_ps, madd_ps, keep_ps, mix_ps, sum4_ps);
-    kernel!(f64_sse, "sse2", f64, 2, _mm_setzero_pd, _mm_loadu_pd, part_pd, madd_pd, keep_pd, mix_pd, sum4_pd);
+    kernel!(
+        f32_sse,
+        f32_sse_many,
+        f32_sse_all,
+        "sse2",
+        f32,
+        4,
+        _mm_setzero_ps,
+        _mm_loadu_ps,
+        part_ps,
+        madd_ps,
+        keep_ps,
+        mix_ps,
+        sum4_ps
+    );
+    kernel!(
+        f64_sse,
+        f64_sse_many,
+        f64_sse_all,
+        "sse2",
+        f64,
+        2,
+        _mm_setzero_pd,
+        _mm_loadu_pd,
+        part_pd,
+        madd_pd,
+        keep_pd,
+        mix_pd,
+        sum4_pd
+    );
 
     // ----- 256 bits, separate multiplication and addition (AVX) -----
 
@@ -688,6 +1044,8 @@ mod x86 {
 
     kernel!(
         f32_avx,
+        f32_avx_many,
+        f32_avx_all,
         "avx",
         f32,
         8,
@@ -701,6 +1059,8 @@ mod x86 {
     );
     kernel!(
         f64_avx,
+        f64_avx_many,
+        f64_avx_all,
         "avx",
         f64,
         4,
@@ -738,6 +1098,8 @@ mod x86 {
 
     kernel!(
         f32_fma,
+        f32_fma_many,
+        f32_fma_all,
         "avx,fma",
         f32,
         8,
@@ -751,6 +1113,8 @@ mod x86 {
     );
     kernel!(
         f64_fma,
+        f64_fma_many,
+        f64_fma_all,
         "avx,fma",
         f64,
         4,
@@ -780,6 +1144,25 @@ macro_rules! run_x86 {
                 x86::$fma($k.0, $src, $out, $pos, $blend)
             },
             _ => run_portable($k, $src, $out, $pos, $blend),
+        }
+    }};
+}
+
+/// The same choice for all channels of a stream at once, without blending; `None` where
+/// the CPU lacks the instructions of the order.
+#[cfg(target_arch = "x86_64")]
+macro_rules! run_many_x86 {
+    ($k:expr, $src:expr, $out:expr, $n:expr, $pos:expr, $sse:ident, $avx:ident, $fma:ident) => {{
+        let avx = std::arch::is_x86_feature_detected!("avx");
+        match $k.0.order {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            SumOrder::X86 { wide: false, fused: false } => Some(unsafe { x86::$sse($k.0, $src, $out, $n, $pos) }),
+            // SAFETY: the features were just detected.
+            SumOrder::X86 { wide: true, fused: false } if avx => Some(unsafe { x86::$avx($k.0, $src, $out, $n, $pos) }),
+            SumOrder::X86 { wide: true, fused: true } if avx && std::arch::is_x86_feature_detected!("fma") => {
+                Some(unsafe { x86::$fma($k.0, $src, $out, $n, $pos) })
+            }
+            _ => None,
         }
     }};
 }
@@ -819,6 +1202,43 @@ impl SwrSample for i16 {
         let d = (v2.wrapping_sub(v) as i64 * frac / src_incr) as i32;
         (v.wrapping_add(d) >> 15).clamp(-32768, 32767) as i16
     }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn run(k: &KernelRef<'_, i16>, src: &[i16], out: &mut [i16], pos: Pos, blend: bool) -> Pos {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the feature was just detected.
+            unsafe { x86::i16_avx2(k.0, src, out, pos, blend) }
+        } else {
+            run_i16(k.0, src, out, pos, blend, x86::sum_i16_sse2)
+        }
+    }
+}
+
+/// The loop of [`run_portable`] for 16 bits with `sum` for the sum of products
+/// modulo 2^32 (any order of adding gives the same).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn run_i16(
+    k: &Kernel<i16>,
+    src: &[i16],
+    out: &mut [i16],
+    mut pos: Pos,
+    blend: bool,
+    sum: impl Fn(&[i16], &[i16]) -> i32,
+) -> Pos {
+    let (taps, alloc) = (k.taps, k.alloc);
+    for o in out.iter_mut() {
+        let x = &src[pos.sample..pos.sample + taps];
+        let row = pos.index as usize * alloc;
+        let mut v = (1i32 << 14).wrapping_add(sum(x, &k.bank[row..row + taps]));
+        if blend {
+            let v2 = (1i32 << 14).wrapping_add(sum(x, &k.bank[row + alloc..row + alloc + taps]));
+            v = v.wrapping_add((v2.wrapping_sub(v) as i64 * pos.frac / k.src_incr) as i32);
+        }
+        *o = (v >> 15).clamp(-32768, 32767) as i16;
+        k.advance(&mut pos);
+    }
+    pos
 }
 
 /// The lane arithmetic shared by `f32` and `f64`; `$w4` is the lane count of the
@@ -898,6 +1318,22 @@ macro_rules! float_sample {
             #[inline]
             fn run(k: &KernelRef<'_, $t>, src: &[$t], out: &mut [$t], pos: Pos, blend: bool) -> Pos {
                 <$t as FastRun>::fast(k, src, out, pos, blend)
+            }
+            #[inline]
+            fn run_many(
+                k: &KernelRef<'_, $t>,
+                src: &[Vec<$t>],
+                out: &mut [Vec<$t>],
+                count: usize,
+                pos: Pos,
+                blend: bool,
+            ) -> Pos {
+                if !blend && count >= 4 && src.len() == out.len() {
+                    if let Some(end) = <$t as FastRun>::fast_many(k, src, out, count, pos) {
+                        return end;
+                    }
+                }
+                run_each(k, src, out, count, pos, blend)
             }
         }
     };
@@ -1000,6 +1436,18 @@ float_sample!(f64, 2, neon_dot_f64);
 /// The per-CPU fast path of a floating-point type.
 trait FastRun: SwrSample {
     fn fast(k: &KernelRef<'_, Self>, src: &[Self], out: &mut [Self], pos: Pos, blend: bool) -> Pos;
+    /// All channels at once without blending (`count >= 4` samples of as many outputs
+    /// as inputs), where there is a kernel for that.
+    #[allow(unused_variables)]
+    fn fast_many(
+        k: &KernelRef<'_, Self>,
+        src: &[Vec<Self>],
+        out: &mut [Vec<Self>],
+        count: usize,
+        pos: Pos,
+    ) -> Option<Pos> {
+        None
+    }
 }
 
 impl FastRun for f64 {
@@ -1014,12 +1462,40 @@ impl FastRun for f64 {
             match (k.0.order, blend) {
                 (SumOrder::Neon, false) => neon::run_f64::<true>(k.0, src, out, pos),
                 (SumOrder::NeonUnfused, false) => neon::run_f64::<false>(k.0, src, out, pos),
+                (SumOrder::Neon, true) => neon::blend_f64::<true>(k.0, src, out, pos),
+                (SumOrder::NeonUnfused, true) => neon::blend_f64::<false>(k.0, src, out, pos),
                 _ => run_portable(k, src, out, pos, blend),
             }
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             run_portable(k, src, out, pos, blend)
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn fast_many(
+        k: &KernelRef<'_, f64>,
+        src: &[Vec<f64>],
+        out: &mut [Vec<f64>],
+        count: usize,
+        pos: Pos,
+    ) -> Option<Pos> {
+        run_many_x86!(k, src, out, count, pos, f64_sse_all, f64_avx_all, f64_fma_all)
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn fast_many(
+        k: &KernelRef<'_, f64>,
+        src: &[Vec<f64>],
+        out: &mut [Vec<f64>],
+        count: usize,
+        pos: Pos,
+    ) -> Option<Pos> {
+        match k.0.order {
+            SumOrder::Neon => Some(neon::all_f64::<true>(k.0, src, out, count, pos)),
+            SumOrder::NeonUnfused => Some(neon::all_f64::<false>(k.0, src, out, count, pos)),
+            _ => None,
         }
     }
 }
@@ -1036,12 +1512,40 @@ impl FastRun for f32 {
             match (k.0.order, blend) {
                 (SumOrder::Neon, false) => neon::run_f32::<true>(k.0, src, out, pos),
                 (SumOrder::NeonUnfused, false) => neon::run_f32::<false>(k.0, src, out, pos),
+                (SumOrder::Neon, true) => neon::blend_f32::<true>(k.0, src, out, pos),
+                (SumOrder::NeonUnfused, true) => neon::blend_f32::<false>(k.0, src, out, pos),
                 _ => run_portable(k, src, out, pos, blend),
             }
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             run_portable(k, src, out, pos, blend)
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn fast_many(
+        k: &KernelRef<'_, f32>,
+        src: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+        count: usize,
+        pos: Pos,
+    ) -> Option<Pos> {
+        run_many_x86!(k, src, out, count, pos, f32_sse_all, f32_avx_all, f32_fma_all)
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn fast_many(
+        k: &KernelRef<'_, f32>,
+        src: &[Vec<f32>],
+        out: &mut [Vec<f32>],
+        count: usize,
+        pos: Pos,
+    ) -> Option<Pos> {
+        match k.0.order {
+            SumOrder::Neon => Some(neon::all_f32::<true>(k.0, src, out, count, pos)),
+            SumOrder::NeonUnfused => Some(neon::all_f32::<false>(k.0, src, out, count, pos)),
+            _ => None,
         }
     }
 }
@@ -1150,6 +1654,246 @@ mod neon {
         }
         super::run_portable(&super::KernelRef::<f64>(k), src, quads.into_remainder(), pos, false)
     }
+
+    /// The NEON orders with two filters blended (what [`SwrSample::dot2`](super::SwrSample)
+    /// defines for them): both sums are chains of one addition per tap, so four
+    /// outputs are computed side by side, each with its own two chains.
+    macro_rules! blend {
+        ($name:ident, $t:ty) => {
+            pub(super) fn $name<const FUSED: bool>(k: &Kernel<$t>, src: &[$t], out: &mut [$t], mut pos: Pos) -> Pos {
+                let (taps, alloc) = (k.taps, k.alloc);
+                let inv = 1.0 / k.src_incr as f64;
+                let mut quads = out.chunks_exact_mut(4);
+                for q in &mut quads {
+                    let mut x: [&[$t]; 4] = [&[]; 4];
+                    let mut c: [&[$t]; 4] = [&[]; 4];
+                    let mut d: [&[$t]; 4] = [&[]; 4];
+                    let mut frac = [0i64; 4];
+                    for j in 0..4 {
+                        let p = if j == 0 { pos } else { k.ahead(pos, j) };
+                        let row = p.index as usize * alloc;
+                        x[j] = &src[p.sample..p.sample + taps];
+                        c[j] = &k.bank[row..row + taps];
+                        d[j] = &k.bank[row + alloc..row + alloc + taps];
+                        frac[j] = p.frac;
+                    }
+                    pos = k.ahead(pos, 4);
+                    let (mut v, mut v2) = ([0.0 as $t; 4], [0.0 as $t; 4]);
+                    for i in 0..taps {
+                        for j in 0..4 {
+                            // SAFETY: every slice holds `taps` values.
+                            let (s, a, b) =
+                                unsafe { (*x[j].get_unchecked(i), *c[j].get_unchecked(i), *d[j].get_unchecked(i)) };
+                            if FUSED {
+                                v[j] = s.mul_add(a, v[j]);
+                                v2[j] = s.mul_add(b, v2[j]);
+                            } else {
+                                v[j] += s * a;
+                                v2[j] += s * b;
+                            }
+                        }
+                    }
+                    for j in 0..4 {
+                        let (lo, step) = (v[j] as f64, ((v2[j] - v[j]) as f64) * inv);
+                        q[j] = if FUSED {
+                            step.mul_add(frac[j] as f64, lo) as $t
+                        } else {
+                            (lo + step * frac[j] as f64) as $t
+                        };
+                    }
+                }
+                super::run_portable(&super::KernelRef::<$t>(k), src, quads.into_remainder(), pos, true)
+            }
+        };
+    }
+    blend!(blend_f32, f32);
+    blend!(blend_f64, f64);
+
+    /// The taps [`run_f32`] sums in vectors.
+    #[inline(always)]
+    fn vec_f32(taps: usize) -> usize {
+        if taps >= 8 {
+            taps & !7
+        } else {
+            taps & !3
+        }
+    }
+    #[inline(always)]
+    unsafe fn step_f32<const FUSED: bool>(a: float32x4_t, s: float32x4_t, f: float32x4_t) -> float32x4_t {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe { vfmaq_f32(a, s, f) }
+    }
+    /// # Safety
+    /// `taps` values at `x` and at `f`.
+    #[inline(always)]
+    unsafe fn end_f32<const FUSED: bool>(a: float32x4_t, x: *const f32, f: *const f32, vec: usize, taps: usize) -> f32 {
+        let mut v = reduce(a);
+        for i in vec..taps {
+            // SAFETY: the caller's.
+            let (s, c) = unsafe { (*x.add(i), *f.add(i)) };
+            v = if FUSED { s.mul_add(c, v) } else { v + s * c };
+        }
+        v
+    }
+
+    /// The taps [`run_f64`] sums in vectors.
+    #[inline(always)]
+    fn vec_f64(taps: usize) -> usize {
+        taps & !1
+    }
+    #[inline(always)]
+    unsafe fn step_f64<const FUSED: bool>(a: float64x2_t, s: float64x2_t, f: float64x2_t) -> float64x2_t {
+        // SAFETY: NEON is part of the AArch64 baseline.
+        unsafe {
+            if FUSED {
+                vfmaq_f64(a, s, f)
+            } else {
+                vaddq_f64(a, vmulq_f64(s, f))
+            }
+        }
+    }
+    /// # Safety
+    /// `taps` values at `x` and at `f`.
+    #[inline(always)]
+    unsafe fn end_f64<const FUSED: bool>(a: float64x2_t, x: *const f64, f: *const f64, vec: usize, taps: usize) -> f64 {
+        // SAFETY: NEON is part of the AArch64 baseline; the caller's for the pointers.
+        unsafe {
+            let (mut v, v2) = (vgetq_lane_f64::<0>(a), vgetq_lane_f64::<1>(a));
+            if vec < taps {
+                let (s, c) = (*x.add(vec), *f.add(vec));
+                v = if FUSED { s.mul_add(c, v) } else { v + s * c };
+            }
+            v + v2
+        }
+    }
+
+    /// Channels together: they share the positions and the rows of coefficients, so a
+    /// row is loaded once for all of them, and the bank is walked once and not once per
+    /// channel. Each output of each channel is the sum [`run_f32`] / [`run_f64`] forms.
+    macro_rules! many {
+        ($many:ident, $all:ident, $t:ty, $w:literal, $vec:ident, $zero:ident, $load:ident, $step:ident, $end:ident) => {
+            /// `count` outputs of `C` channels, `P` outputs at a time.
+            ///
+            /// # Safety
+            /// Every pointer of `y` must be valid for writing `count` values (which
+            /// need not be initialised: all of them are written). `count >= P`.
+            unsafe fn $many<const FUSED: bool, const C: usize, const P: usize>(
+                k: &Kernel<$t>,
+                src: [&[$t]; C],
+                y: [*mut $t; C],
+                count: usize,
+                pos: Pos,
+            ) -> Pos {
+                let (taps, alloc) = (k.taps, k.alloc);
+                let vec = $vec(taps);
+                assert!(C >= 1 && (1..=4).contains(&P) && count >= P);
+                assert!(taps <= alloc && pos.index >= 0 && pos.index < k.phases);
+                assert!(k.bank.len() >= k.phases as usize * alloc);
+                assert!(src.iter().all(|s| s.len() >= taps));
+                let last = src.iter().map(|s| s.len()).min().unwrap_or(0) - taps;
+                let groups = count / P;
+                let left = count - groups * P;
+                let bank = k.bank.as_ptr();
+                let x: [*const $t; C] = core::array::from_fn(|c| src[c].as_ptr());
+                // The outputs left after the last whole group are computed as the end
+                // of one more group, which begins `left` outputs after the last one
+                // and so repeats some of its outputs.
+                let (mut p, mut start) = (pos, pos);
+                for g in 0..groups + (left != 0) as usize {
+                    let (p0, o) = if g < groups { (p, g * P) } else { (k.ahead(start, left), count - P) };
+                    let (mut at, mut f) = ([0usize; P], [bank; P]);
+                    for j in 0..P {
+                        let pj = if j == 0 { p0 } else { k.ahead(p0, j) };
+                        // SAFETY: a phase below `phases` has its row inside the bank.
+                        (at[j], f[j]) = (pj.sample, unsafe { bank.add(pj.index as usize * alloc) });
+                    }
+                    if g < groups {
+                        start = p;
+                        p = k.ahead(p, P);
+                    }
+                    // the windows start in order: the last one bounds them all
+                    assert!(at[P - 1] <= last);
+                    // SAFETY: NEON is part of the AArch64 baseline. By the assertions
+                    // every window has `taps` samples at `x[c] + at[j]` and every row
+                    // `taps` coefficients at `f[j]`; `i + $w <= vec <= taps`. The
+                    // stores go to `o + j < count`.
+                    unsafe {
+                        let mut a = [[$zero(0.0); P]; C];
+                        let mut i = 0;
+                        while i < vec {
+                            for j in 0..P {
+                                let cf = $load(f[j].add(i));
+                                for c in 0..C {
+                                    a[c][j] = $step::<FUSED>(a[c][j], $load(x[c].add(at[j] + i)), cf);
+                                }
+                            }
+                            i += $w;
+                        }
+                        for c in 0..C {
+                            for j in 0..P {
+                                *y[c].add(o + j) = $end::<FUSED>(a[c][j], x[c].add(at[j]), f[j], vec, taps);
+                            }
+                        }
+                    }
+                }
+                if left != 0 {
+                    p = k.ahead(p, left);
+                }
+                p
+            }
+
+            /// All channels of a stream without blending, `count >= 4` outputs
+            /// appended to each: four channels at a time, then two, then one.
+            pub(super) fn $all<const FUSED: bool>(
+                k: &Kernel<$t>,
+                src: &[Vec<$t>],
+                out: &mut [Vec<$t>],
+                count: usize,
+                pos: Pos,
+            ) -> Pos {
+                assert!(src.len() == out.len() && count >= 4);
+                // the kernels write every one of the `count` values they append
+                out.iter_mut().for_each(|o| o.reserve(count));
+                let (mut at, mut end) = (0, pos);
+                while at < out.len() {
+                    let n = match out.len() - at {
+                        1 => 1,
+                        2 | 3 => 2,
+                        _ => 4,
+                    };
+                    let s = &src[at..at + n];
+                    // SAFETY: the end of the vector is inside its allocation.
+                    let mut y = |c: usize| unsafe {
+                        let o = &mut out[at + c];
+                        o.as_mut_ptr().add(o.len())
+                    };
+                    // SAFETY: each pointer has room for `count >= 4` values, reserved
+                    // above.
+                    end = unsafe {
+                        match n {
+                            1 => $many::<FUSED, 1, 4>(k, [&s[0]], [y(0)], count, pos),
+                            2 => $many::<FUSED, 2, 4>(k, [&s[0], &s[1]], [y(0), y(1)], count, pos),
+                            _ => $many::<FUSED, 4, 4>(
+                                k,
+                                [&s[0], &s[1], &s[2], &s[3]],
+                                [y(0), y(1), y(2), y(3)],
+                                count,
+                                pos,
+                            ),
+                        }
+                    };
+                    at += n;
+                }
+                for o in out.iter_mut() {
+                    // SAFETY: written in full by the kernel of its bundle.
+                    unsafe { o.set_len(o.len() + count) };
+                }
+                end
+            }
+        };
+    }
+    many!(many_f32, all_f32, f32, 4, vec_f32, vdupq_n_f32, vld1q_f32, step_f32, end_f32);
+    many!(many_f64, all_f64, f64, 2, vec_f64, vdupq_n_f64, vld1q_f64, step_f64, end_f64);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1244,7 +1988,7 @@ impl<T: SwrSample> SwrResampler<T> {
             in_rate,
             out_rate,
             k: Kernel {
-                bank,
+                bank: Bank::new(&bank),
                 alloc,
                 taps,
                 phases,
@@ -1316,6 +2060,54 @@ impl<T: SwrSample> SwrResampler<T> {
         self.generate()
     }
 
+    /// [`SwrResampler::process_with`] for several blocks in a row (`fill` appends the
+    /// samples of all of them): the outputs of every block, one after another, and
+    /// how many each block gave (blocks without output are left out). The same
+    /// samples as one call per block, without a buffer per block.
+    pub fn process_blocks_with(
+        &mut self,
+        blocks: &[u32],
+        mut fill: impl FnMut(usize, &mut Vec<T>),
+    ) -> (Vec<Vec<T>>, Vec<u32>) {
+        let ch = self.buf.len();
+        let mut out = vec![Vec::new(); ch];
+        let mut lens = Vec::with_capacity(blocks.len());
+        if self.flushed {
+            return (out, lens);
+        }
+        let n: usize = blocks.iter().map(|b| *b as usize).sum();
+        let mut have = self.buf[0].len();
+        for (c, b) in self.buf.iter_mut().enumerate() {
+            let want = b.len() + n;
+            b.reserve(n);
+            fill(c, b);
+            b.resize(want, T::default());
+        }
+        // room for all of it at once (a few more than the ratio gives)
+        let room = (n as u128 * self.out_rate as u128 / self.in_rate.max(1) as u128) as usize + blocks.len() + 8;
+        out.iter_mut().for_each(|o| o.reserve(room));
+        let mut base = 0;
+        for len in blocks {
+            have += *len as usize;
+            if !self.started {
+                if have < self.k.taps + 1 {
+                    continue;
+                }
+                let before = self.buf[0].len();
+                self.start();
+                have += self.buf[0].len() - before;
+            }
+            let count = self.generate_part(have, &mut base, &mut out);
+            if count != 0 {
+                lens.push(count as u32);
+            }
+        }
+        for b in self.buf.iter_mut() {
+            b.drain(..base.min(b.len()));
+        }
+        (out, lens)
+    }
+
     /// Signal the end of the input and return the remaining output.
     pub fn flush(&mut self) -> Vec<Vec<T>> {
         if self.flushed {
@@ -1352,47 +2144,60 @@ impl<T: SwrSample> SwrResampler<T> {
 
     fn generate(&mut self) -> Vec<Vec<T>> {
         let ch = self.buf.len();
+        let mut out = vec![Vec::new(); ch];
         if !self.started {
             if self.buf[0].len() < self.k.taps + 1 {
-                return vec![Vec::new(); ch];
+                return out;
             }
             self.start();
         }
+        let mut base = 0;
+        self.generate_part(self.buf[0].len(), &mut base, &mut out);
+        for b in self.buf.iter_mut() {
+            b.drain(..base.min(b.len()));
+        }
+        out
+    }
+
+    /// Append to `out` the outputs whose filter window lies inside the first `have`
+    /// samples of the buffer, of which the first `base` are behind the position
+    /// already (`base` moves on to the samples these outputs leave behind; the caller
+    /// removes them). Returns their number.
+    fn generate_part(&mut self, have: usize, base: &mut usize, out: &mut [Vec<T>]) -> usize {
         let k = &self.k;
-        let have = self.buf[0].len() as i64;
-        // outputs whose filter window lies inside the buffer
-        let end_index = (1 + have - k.taps as i64) * k.phases;
+        let ch = self.buf.len();
+        let end_index = (1 + have as i64 - *base as i64 - k.taps as i64) * k.phases;
         let delta = (end_index - self.index) as i128 * k.src_incr as i128 - self.frac as i128;
         let count = ((delta + k.dst_incr as i128 - 1) / k.dst_incr as i128).max(0) as usize;
         if count == 0 {
-            return vec![Vec::new(); ch];
+            return 0;
         }
         let blend = self.blend_allowed && (self.frac != 0 || k.dst_incr_mod != 0);
-        let mut pos = Pos { sample: 0, index: self.index, frac: self.frac };
+        let mut pos = Pos { sample: *base, index: self.index, frac: self.frac };
         while pos.index >= k.phases {
             pos.sample += 1;
             pos.index -= k.phases;
         }
-        let mut out = vec![vec![T::default(); count]; ch];
         let kr = KernelRef::<T>(k);
         let end = if ch > 1 && count * k.taps >= 1 << 20 {
-            let ends: Vec<Pos> =
-                out.par_iter_mut().zip(self.buf.par_iter()).map(|(o, b)| T::run(&kr, b, o, pos, blend)).collect();
+            let ends: Vec<Pos> = out
+                .par_iter_mut()
+                .zip(self.buf.par_iter())
+                .map(|(o, b)| {
+                    let at = o.len();
+                    o.resize(at + count, T::default());
+                    T::run(&kr, b, &mut o[at..], pos, blend)
+                })
+                .collect();
             ends[0]
         } else {
-            let mut end = pos;
-            for (o, b) in out.iter_mut().zip(&self.buf) {
-                end = T::run(&kr, b, o, pos, blend);
-            }
-            end
+            T::run_many(&kr, &self.buf, out, count, pos, blend)
         };
         self.index = end.index;
         self.frac = end.frac;
         self.n_out += count as i64;
-        for b in self.buf.iter_mut() {
-            b.drain(..end.sample.min(b.len()));
-        }
-        out
+        *base = end.sample;
+        count
     }
 }
 
@@ -1658,6 +2463,25 @@ mod tests {
                         assert_eq!(end, end_p, "{a}->{b} {order:?}");
                         assert!(got == want, "{a}->{b} {order:?} blend {blend}: fast path differs");
                     }
+                    // every channel count: the bundles of four, two and one
+                    for ch in if blend { 3..=3usize } else { 1..=9 } {
+                        for n in [131, 130, 129, 128, 5, 4, 3, 2, 1] {
+                            let src: Vec<Vec<T>> = (0..ch).map(|c| x[c..].to_vec()).collect();
+                            let mut got = vec![vec![T::default(); 7]; ch];
+                            let end = T::run_many(&kr, &src, &mut got, n, pos, blend);
+                            for (c, g) in got.iter().enumerate() {
+                                assert!(g[..7] == [T::default(); 7] && g.len() == 7 + n);
+                                let g = &g[7..];
+                                let mut want = vec![T::default(); n];
+                                let end_p = run_portable(&kr, &src[c], &mut want, pos, blend);
+                                assert_eq!(end, end_p, "{a}->{b} {order:?} {ch} channels");
+                                assert!(
+                                    *g == want[..],
+                                    "{a}->{b} {order:?} blend {blend}: channel {c} of {ch}, {n} samples differ"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1667,7 +2491,16 @@ mod tests {
     fn fast_paths_have_the_bits_of_the_portable_code() {
         let small = cfg(|c| c.filter_size = 6);
         let odd = cfg(|c| c.filter_size = 44);
-        for (a, b) in [(44100u32, 48000u32), (48000, 44100), (48000, 16000), (8000, 48000), (48000, 47999)] {
+        for (a, b) in [
+            (44100u32, 48000u32),
+            (48000, 44100),
+            (48000, 16000),
+            (8000, 48000),
+            (48000, 47999),
+            (24000, 48000),
+            (16000, 48000),
+            (44100, 96000),
+        ] {
             let f = noise(a as u64, 6000, 0.9);
             let d: Vec<f64> = noise(b as u64, 6000, 0.9).iter().map(|v| *v as f64 * 1.000_000_1).collect();
             let i = to_i16(&f);
@@ -1675,6 +2508,57 @@ mod tests {
                 fast_is_portable(&f, a, b, &c);
                 fast_is_portable(&d, a, b, &c);
                 fast_is_portable(&i, a, b, &c);
+            }
+        }
+    }
+
+    /// Several blocks in one call are the calls for each of them.
+    #[test]
+    fn blocks_in_one_call_are_the_calls_one_by_one() {
+        fn check<T: SwrSample + std::fmt::Debug>(x: &[Vec<T>], a: u32, b: u32, c: &SwrConfig) {
+            let splits: [&[u32]; 5] = [
+                &[4096, 4096, 4096, 1000],
+                &[1, 2, 3, 500, 0, 7, 4096],
+                &[10, 10, 10],
+                &[3000],
+                &[5, 2995, 1, 1, 2000],
+            ];
+            for split in splits {
+                let ch = x.len();
+                let mut one = SwrResampler::<T>::new(a, b, ch, c).unwrap();
+                let mut all = SwrResampler::<T>::new(a, b, ch, c).unwrap();
+                let (mut want, mut got) = (vec![Vec::new(); ch], vec![Vec::new(); ch]);
+                let mut at = 0;
+                // twice over the split: a call at the start of the stream and one after it
+                for round in 0..2 {
+                    let mut lens = Vec::new();
+                    let from = at;
+                    for len in split.iter().map(|l| *l as usize) {
+                        let o = one.process_with(len, |c, dst| dst.extend_from_slice(&x[c][at..at + len]));
+                        at += len;
+                        if !o[0].is_empty() {
+                            lens.push(o[0].len() as u32);
+                        }
+                        want.iter_mut().zip(&o).for_each(|(w, o)| w.extend_from_slice(o));
+                    }
+                    let (o, l) = all.process_blocks_with(split, |c, dst| dst.extend_from_slice(&x[c][from..at]));
+                    got.iter_mut().zip(&o).for_each(|(g, o)| g.extend_from_slice(o));
+                    assert_eq!(l, lens, "{a}->{b} {split:?} round {round}: block lengths");
+                    assert_eq!(all.output_count(), one.output_count());
+                }
+                want.iter_mut().zip(one.flush()).for_each(|(w, o)| w.extend(o));
+                got.iter_mut().zip(all.flush()).for_each(|(g, o)| g.extend(o));
+                assert!(got == want, "{a}->{b} {split:?}: samples differ");
+            }
+        }
+        let f: Vec<Vec<f32>> = (0..3).map(|c| noise(77 + c, 30000, 0.8)).collect();
+        let d: Vec<Vec<f64>> = f.iter().map(|c| c.iter().map(|v| *v as f64 * 0.999).collect()).collect();
+        let i: Vec<Vec<i16>> = f.iter().map(|c| to_i16(c)).collect();
+        for (a, b) in [(44100u32, 48000u32), (48000, 44100), (48000, 16000), (48000, 96000), (44100, 44099)] {
+            for c in [SwrConfig::default(), cfg(|c| c.filter_size = 6)] {
+                check(&f, a, b, &c);
+                check(&d, a, b, &c);
+                check(&i, a, b, &c);
             }
         }
     }
