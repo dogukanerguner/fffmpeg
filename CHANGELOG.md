@@ -4,11 +4,13 @@
 
 Drop-in compatibility with the ffmpeg / ffprobe command line (measured, see `scripts/compat.py`):
 
-- New: a corpus of @@N@@ command lines as scripts and wrappers really run them (shell recipes, and
+- New: a corpus of 2,396 command lines as scripts and wrappers really run them (shell recipes, and
   what yt-dlp, pydub, moviepy, imageio, whisper, fluent-ffmpeg and ffmpeg-python issue) in
   `tests/compat/`. `scripts/compat.py` runs each one with the system ffmpeg and with fffmpeg behind
   `ffmpeg` / `ffprobe` names on `PATH` and compares exit status, files (stream layout, packets,
-  decoded samples or PSNR) and the stdout / stderr text scripts parse. @@RATE@@
+  decoded samples or PSNR) and the stdout / stderr text scripts parse. On macOS
+  arm64 against ffmpeg 8.1, 2,305 of them (96.2%) behave the same; the version before this work
+  passed 843 (35.2%). The 91 that differ are listed in `tests/compat/known_failures.txt`.
 - Command line: ffmpeg's exit statuses and failure lines (missing input 254, invalid data 183,
   unknown encoder / filter 8, bad option 234, ...), `-loglevel` flags, the `-progress` block, the
   final status line, `-benchmark`, the answers to an existing output (`-y` / `-n`), options after

@@ -112,7 +112,9 @@ mod tests {
     fn registration() {
         let mut reg = Registry::new();
         register(&mut reg);
-        for name in ["mp4", "mov", "m4a", "m4v", "3gp", "3g2", "ipod", "ismv"] {
+        // `-f m4v` is ffmpeg's raw MPEG-4 video format: not a name of this crate
+        assert!(reg.muxer_by_name("m4v").is_none() && reg.demuxer_by_name("m4v").is_none());
+        for name in ["mp4", "mov", "m4a", "3gp", "3g2", "ipod", "ismv"] {
             assert!(reg.demuxer_by_name(name).is_some(), "{name}");
             assert!(reg.muxer_by_name(name).is_some(), "{name}");
         }
