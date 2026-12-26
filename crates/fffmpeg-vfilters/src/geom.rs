@@ -947,9 +947,8 @@ impl Filter for Rotate {
         let mut o = VideoFrame::new(f.format, self.ow, self.oh);
         o.copy_props(&f);
         o.color = f.color;
-        if self.fill.is_none() {
-            o.fill_black();
-        }
+        // c=none: ffmpeg leaves the uncovered area of its fresh buffer untouched,
+        // which reads as zero samples in every plane (not video black).
         let infos = plane_infos(f.format);
         for (p, info) in infos.iter().enumerate() {
             let px = info.px;
