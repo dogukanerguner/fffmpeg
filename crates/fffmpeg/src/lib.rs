@@ -18,6 +18,8 @@ pub mod pipeline;
 pub mod probe;
 pub mod segmux;
 pub mod vsync;
+#[cfg(feature = "vfx")]
+pub mod subs;
 
 pub use fffmpeg_core as core;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
@@ -126,6 +128,8 @@ fn build_registry() -> Registry {
     fffmpeg_vfilters::register(&mut reg);
     #[cfg(feature = "vfx")]
     fffmpeg_vfx::register(&mut reg);
+    #[cfg(feature = "vfx")]
+    fffmpeg_vfx::subtitles::set_container_loader(subs::load);
     #[cfg(feature = "afilters")]
     fffmpeg_afilters::register(&mut reg);
     #[cfg(feature = "aac")]
