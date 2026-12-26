@@ -536,7 +536,8 @@ jobs:
       - name: Install Scoop
         shell: pwsh
         run: |
-          iex "& {$(irm get.scoop.sh)} -RunAsAdmin"
+          # -MaximumRetryCount: the script comes from raw.githubusercontent.com, which answers 503 now and then.
+          iex "& {$(irm get.scoop.sh -MaximumRetryCount 5 -RetryIntervalSec 5)} -RunAsAdmin"
           "$env:USERPROFILE\scoop\shims" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: "scoop install <manifest file>"
         shell: pwsh

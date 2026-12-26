@@ -26,8 +26,9 @@ rpm="fffmpeg-${VERSION}-1.${arch}.rpm"
 # shellcheck disable=SC2016  # expanded inside the container
 CHECK='
 set -eu
+# (Fedora lists /usr/sbin, a link to /usr/bin, first on the PATH.)
 command -v fffmpeg
-[ "$(command -v fffmpeg)" = /usr/bin/fffmpeg ]
+[ -x /usr/bin/fffmpeg ] && [ -x /usr/bin/fffprobe ]
 fffmpeg -version
 fffprobe -version
 ls -l /usr/share/doc/fffmpeg/

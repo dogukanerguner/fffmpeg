@@ -606,6 +606,20 @@ jobs:
           fi
           cp "$RUNNER_TEMP/SHA256SUMS.good" bundle/dist/SHA256SUMS
 
+      - name: Speed of the static build against the glibc build (reported, not required)
+        if: matrix.musl
+        continue-on-error: true
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          gnu="fffmpeg-$VERSION-${TARGET%-musl}-gnu"
+          musl="fffmpeg-$VERSION-$TARGET"
+          if [ ! -f "bundle/dist/$gnu.tar.gz" ]; then echo "no glibc archive in this run"; exit 0; fi
+          mkdir cmp
+          tar -xzf "bundle/dist/$gnu.tar.gz" -C cmp
+          tar -xzf "bundle/dist/$musl.tar.gz" -C cmp
+          sh packaging/ci/compare-libc.sh "cmp/$gnu" "cmp/$musl" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: ".deb and .rpm: install in clean images, smoke test, remove"
         if: runner.os == 'Linux' && !matrix.musl
         run: sh packaging/ci/verify-packages.sh bundle/dist "$VERSION"
