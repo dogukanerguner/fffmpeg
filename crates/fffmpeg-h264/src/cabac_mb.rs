@@ -346,10 +346,10 @@ impl Ctx {
 
     /// Decode `coded_block_flag` for a block of category `cat` with context increment `inc`.
     #[inline(always)]
-    pub fn cabac_cbf(&mut self, cabac: &mut Cabac, cat: usize, inc: usize) -> bool {
+    pub fn cabac_cbf<const BMI: bool>(&mut self, cabac: &mut Cabac, cat: usize, inc: usize) -> bool {
         // SAFETY: the base plus an increment of at most 3 is below NUM_CTX.
         let st = unsafe { self.cabac_state.get_unchecked_mut(CBF_BASE[cat] as usize + inc) };
-        cabac.decode(st) != 0
+        cabac.decode_x::<BMI>(st) != 0
     }
 
     /// Parse the significance map and levels of one residual block (the
@@ -359,9 +359,9 @@ impl Ctx {
     ///
     /// # Safety
     /// `scan` must hold `max_coeff` positions that are valid offsets into `out` (and
-    /// `qmul` when not null).
+    /// `qmul` when not null). With `BMI` the CPU must have BMI2.
     #[inline(always)]
-    pub unsafe fn cabac_residual(
+    pub unsafe fn cabac_residual<const BMI: bool>(
         &mut self,
         cabac: &mut Cabac,
         cat: usize,
@@ -399,7 +399,7 @@ impl Ctx {
                     let (ctx_last, ctx_sig) = (last_at(p), sig_at(p + 1));
                     let next_last = std::ptr::read_volatile(ctx_last);
                     let next_sig = std::ptr::read_volatile(ctx_sig);
-                    let bin = cabac.decode_reg(&mut state);
+                    let bin = cabac.decode_reg_x::<BMI>(&mut state);
                     *ctx = state;
                     if bin & is_last != 0 {
                         ended = true;
@@ -444,7 +444,7 @@ impl Ctx {
                     // the significance contexts of a category is still inside the array.
                     let next_last = std::ptr::read_volatile(last_st.add(p));
                     let next_sig = std::ptr::read_volatile(sig_st.add(p + 1));
-                    let bin = cabac.decode_reg(&mut state);
+                    let bin = cabac.decode_reg_x::<BMI>(&mut state);
                     *ctx = state;
                     if bin & is_last != 0 {
                         ended = true;
@@ -483,7 +483,7 @@ impl Ctx {
                     let ctx = st.get_unchecked_mut(abs + 5 + $gt1.min(gt1_max));
                     let mut state = *ctx;
                     let mut level = 2i32;
-                    while level < 15 && cabac.decode_reg(&mut state) != 0 {
+                    while level < 15 && cabac.decode_reg_x::<BMI>(&mut state) != 0 {
                         level += 1;
                     }
                     *ctx = state;
@@ -523,7 +523,7 @@ impl Ctx {
             let mut cur = *st.get_unchecked(abs + 1);
             while k > 0 {
                 k -= 1;
-                if cabac.decode_reg(&mut cur) != 0 {
+                if cabac.decode_reg_x::<BMI>(&mut cur) != 0 {
                     let level = above_one!(0usize);
                     gt1 = 1;
                     put!(k, level);
@@ -542,7 +542,7 @@ impl Ctx {
                 let mut first = *st.get_unchecked(abs);
                 while k > 0 {
                     k -= 1;
-                    let level = if cabac.decode_reg(&mut first) != 0 {
+                    let level = if cabac.decode_reg_x::<BMI>(&mut first) != 0 {
                         let level = above_one!(gt1);
                         gt1 += 1;
                         level

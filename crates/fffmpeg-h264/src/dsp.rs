@@ -93,6 +93,9 @@ pub struct Dsp {
     pub loop_chroma_h: LoopFn,
     pub loop_chroma_intra_v: LoopIntraFn,
     pub loop_chroma_intra_h: LoopIntraFn,
+    /// The entropy decoder may use BMI1, BMI2 and LZCNT instructions (x86-64 only:
+    /// set by [`Dsp::best`] when the CPU has them, never by [`Dsp::scalar`]).
+    pub bmi: bool,
 }
 
 static DEFAULT: RwLock<Option<Dsp>> = RwLock::new(None);
@@ -877,6 +880,7 @@ impl Dsp {
             loop_chroma_h: k.loop_chroma_h,
             loop_chroma_intra_v: k.loop_chroma_intra_v,
             loop_chroma_intra_h: k.loop_chroma_intra_h,
+            bmi: have_bmi(),
         }
     }
 
@@ -917,6 +921,22 @@ impl Dsp {
             loop_chroma_h,
             loop_chroma_intra_v,
             loop_chroma_intra_h,
+            bmi: false,
         }
+    }
+}
+
+/// BMI1, BMI2 and LZCNT are present and the AVX2 tier is allowed (`FFFMPEG_SIMD`).
+fn have_bmi() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        fffmpeg_core::cpu::tier() >= fffmpeg_core::cpu::Tier::Avx2
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && std::arch::is_x86_feature_detected!("bmi2")
+            && std::arch::is_x86_feature_detected!("lzcnt")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
     }
 }

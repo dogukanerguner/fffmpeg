@@ -135,19 +135,32 @@ impl Cabac {
     /// Decode one context coded bin.
     #[inline(always)]
     pub fn decode(&mut self, state: &mut State) -> u32 {
-        let mut s = *state;
-        let bin = self.decode_reg(&mut s);
-        *state = s;
-        bin
+        self.decode_x::<false>(state)
     }
 
     /// [`Cabac::decode`] on a state held in a local: for runs of bins with the same
     /// context, where a state in memory would be stored and loaded again for every bin.
     #[inline(always)]
     pub fn decode_reg(&mut self, state: &mut State) -> u32 {
+        self.decode_reg_x::<false>(state)
+    }
+
+    /// [`Cabac::decode`]; with `BMI` the code may use BMI2 instructions (x86-64: the
+    /// caller must have checked that the CPU has them; ignored elsewhere).
+    #[inline(always)]
+    pub fn decode_x<const BMI: bool>(&mut self, state: &mut State) -> u32 {
+        let mut s = *state;
+        let bin = self.decode_reg_x::<BMI>(&mut s);
+        *state = s;
+        bin
+    }
+
+    /// [`Cabac::decode_reg`]; `BMI` as for [`Cabac::decode_x`].
+    #[inline(always)]
+    pub fn decode_reg_x<const BMI: bool>(&mut self, state: &mut State) -> u32 {
         let e = *state;
         // The state number is 7 bits wide: the index is inside the table.
-        let (lps, shift) = self.decide(state, &NEXT[(e >> 48) as usize & 127]);
+        let (lps, shift) = self.decide::<BMI>(state, &NEXT[(e >> 48) as usize & 127]);
         self.avail -= shift as i32;
         self.refill();
         ((e >> 48) as u32 & 1) ^ lps
@@ -158,7 +171,7 @@ impl Cabac {
     /// was decoded (0 / 1) and the number of bits consumed.
     #[cfg(any(h264_cabac_portable, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
     #[inline(always)]
-    fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let e = *state;
         let r = self.range;
         // Both successors are loaded before the decision is known. The loads are
@@ -187,9 +200,68 @@ impl Cabac {
     /// toss. Here every result is selected with `cmov`.
     #[cfg(all(target_arch = "x86_64", not(h264_cabac_portable)))]
     #[inline(always)]
-    fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
         let (lps, shift): (u64, u64);
+        if BMI {
+            // The same with BMI2: a shift by a variable count that leaves the flags
+            // alone is one micro-operation here and three as `shl r, cl` on Intel
+            // processors, and the count need not be in `rcx`. The decision is taken
+            // from the carry of `(value - range) + rangeTabLPS`, which is known one
+            // step before the MPS range is.
+            // SAFETY: as below; the caller has checked that the CPU has BMI2.
+            unsafe {
+                std::arch::asm!(
+                    // rangeTabLPS for the quarter of the range (its bits 6 and 7).
+                    "mov {c}, {r}",
+                    "shr {c}, 58",
+                    "and {c:e}, 0x18",
+                    "shrx {a}, {e}, {c}",
+                    "movzx {a:e}, {a:l}",
+                    "shl {a}, 55",
+                    // Its renormalisation shift.
+                    "shr {c:e}, 1",
+                    "or {c:e}, 0x20",
+                    "shrx {t}, {e}, {c}",
+                    "and {t:e}, 7",
+                    // value - range: negative, as the value is below the range.
+                    "mov {c}, {v}",
+                    "sub {c}, {r}",
+                    // MPS range; one shift when it fell below 256 (top bit clear).
+                    "xor {x:e}, {x:e}",
+                    "mov {rm}, {r}",
+                    "sub {rm}, {a}",
+                    "lea {r}, [{rm} + {rm}]",
+                    "cmovs {r}, {rm}",
+                    "setns {x:l}",
+                    "mov {e}, qword ptr [{np}]",
+                    // LPS when value - (range - rangeTabLPS) does not go below zero.
+                    "add {c}, {a}",
+                    "shlx {a}, {a}, {t}",
+                    "cmovc {v}, {c}",
+                    "cmovc {r}, {a}",
+                    "cmovc {e}, qword ptr [{np} + 8]",
+                    "cmovc {x:e}, {t:e}",
+                    // `t` was at most 7: the flag is the whole register.
+                    "setc {t:l}",
+                    "shlx {v}, {v}, {x}",
+                    np = in(reg) next.as_ptr(),
+                    r = inout(reg) r,
+                    v = inout(reg) v,
+                    e = inout(reg) e,
+                    x = out(reg) shift,
+                    t = out(reg) lps,
+                    a = out(reg) _,
+                    rm = out(reg) _,
+                    c = out(reg) _,
+                    options(pure, readonly, nostack),
+                );
+            }
+            self.range = r;
+            self.value = v;
+            *state = e;
+            return (lps as u32, shift as u32);
+        }
         // SAFETY: the code reads the two words `next` points to and nothing else in
         // memory; it writes only the registers named below. It is written to need few
         // of them (x86-64 has 15, and the loops around a decision have state of their
@@ -259,7 +331,7 @@ impl Cabac {
     /// values loaded beforehand.
     #[cfg(all(target_arch = "aarch64", not(h264_cabac_portable)))]
     #[inline(always)]
-    fn decide(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
+    fn decide<const BMI: bool>(&mut self, state: &mut State, next: &[State; 2]) -> (u32, u32) {
         let (mut r, mut v, mut e) = (self.range, self.value, *state);
         let (lps, shift): (u64, u64);
         // SAFETY: the code reads the two words `next` points to and nothing else in
