@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The name of a software encoder library (`-c:v libx264`) is served by a software encoder when
+  the library is not linked — `libfffh264` for H.264 — and no longer by a hardware codec that
+  ignores `-crf`.
+
+- New native H.264 encoder, `libfffh264`: written in Rust from the standard, with I / P / B pictures,
+  CABAC and CAVLC, the 8x8 transform, CRF / QP / bitrate / VBV rate control and libx264's usual options.
+  It replaces OpenH264 as the default software H.264 encoder in builds without libx264 (the prebuilt
+  binaries): 23 % fewer bits at equal PSNR and 35 % fewer at equal SSIM (mean of seven clips) in about
+  twice the processor time; `-preset ultrafast` takes about as long as OpenH264 with all threads.
+  `-c:v libopenh264` still selects the old one. 8-bit 4:2:0 progressive only, no two-pass.
+
 ## 0.2.0 — 2026-12-26
 
 - H.264 decoder: CABAC residual parsing with BMI2 and the engine kept in registers on x86-64

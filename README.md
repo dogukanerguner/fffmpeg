@@ -80,7 +80,8 @@ hundreds of people; this project covers the common paths and is honest about the
 | AV1 (encode, when the library is installed) | – | ✓ | SVT-AV1 4.x, found at build time | **C** |
 | WebP | ✓ | ✓ | image-webp | Rust |
 | H.264 (software encoder, when the library is installed) | – | ✓ | libx264, found at build time (**GPL**) | **C** |
-| H.264 (software encoder without libx264; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
+| H.264 (software encoder without libx264: `libfffh264`, the default) | – | ✓ | this repository (`fffmpeg-h264enc`) | Rust |
+| H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -185,6 +186,47 @@ it and distributed falls under the GPL.** Build with `FFFMPEG_NO_X264=1` (or wit
 feature) to leave it out; the prebuilt release binaries do. On macOS the hardware encoder is then
 selected with `-c:v h264_videotoolbox`.
 
+#### H.264 encoding without libx264 (`libfffh264`)
+
+FFFmpeg has its own H.264 encoder, written in Rust from the standard (no C, no code of another
+encoder). It is `-c:v libfffh264`, and the default software H.264 encoder of a build without libx264
+(`-c:v h264`, `-c:v libx264` with a warning, or an MP4 output with no `-c:v`); hardware encoders and
+libx264 come first, OpenH264 (`-c:v libopenh264`) after it.
+
+It takes libx264's usual options: `-preset ultrafast … veryslow`, `-crf`, `-qp`, `-b:v`, `-maxrate` /
+`-bufsize`, `-g`, `-bf`, `-refs`, `-profile:v`, `-level`, `-tune`, `-threads`, `-force_key_frames`, and
+`-x264-params` for the parameters it has; others are errors. **The default preset is `veryfast`**, not
+`medium`. CRF values are on a scale close to libx264's but not the same: at CRF 23 the bit rate was
+0.6–1.7× libx264's, depending on the clip. The stream does not depend on the number of threads or the platform.
+
+Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, two-pass, weighted prediction, B pictures as
+references, partitions in B macroblocks. A 4:4:4 source is converted to 4:2:0.
+
+Bits needed for equal quality (BD-rate, four CRF / QP points, mean of seven 720p and 1080p clips: six
+natural, one drawn screen capture; negative is better). Overall PSNR / SSIM:
+
+| | against OpenH264 | against x264 `veryfast` | against x264 `medium` | `medium -tune psnr` / `-tune ssim` |
+|---|---|---|---|---|
+| `ultrafast` | −15 % / −29 % | +13 % / +11 % | +22 % / +17 % | +36 % PSNR / +29 % SSIM |
+| `veryfast` (default) | −23 % / −35 % | +1 % / 0 % | +10 % / +6 % | +23 % PSNR / +17 % SSIM |
+| `medium` | −25 % / −37 % | −2 % / −3 % | +7 % / +3 % | +19 % PSNR / +14 % SSIM |
+
+The default preset beat OpenH264 on each of the seven clips; `ultrafast` did not on one (a crowd of
+runners: 5 % more bits at equal PSNR, 19 % fewer at equal SSIM). libx264's slower presets remain
+clearly better: use it where size matters most.
+
+Speed relative to OpenH264 (geometric mean of five of the clips, Linux x86-64 CI runners with 4 vCPU,
+CRF 25 against QP 27; above 1 is slower):
+
+| | processor time, one thread | elapsed time, all threads |
+|---|---|---|
+| `ultrafast` | 1.22× | 0.95× |
+| `superfast` | 1.38× | 1.07× |
+| `veryfast` (default) | 1.97× (1.57–2.29×) | 1.49× |
+| `medium` | 2.51× | 2.05× |
+| x264 `veryfast` | 1.77× | 1.38× |
+| x264 `medium` | 4.46× | 3.46× |
+
 ### Things ffmpeg does not have
 
 * **`-plan`** — a dry run: prints the stream mapping and what each stream would be
@@ -264,11 +306,16 @@ Two encoders are left out of the prebuilt binaries on every platform:
   The prebuilt binaries encode AV1 with rav1e, which is much slower. (The Homebrew formula
   `fffmpeg-source` links Homebrew's SVT-AV1.)
 * **x264** (`libx264`): libx264 is GPL and the prebuilt binaries are MIT / Apache-2.0. They encode
-  H.264 with OpenH264, and with VideoToolbox on macOS. **If you need libx264 output (for example
-  byte-identical streams to ffmpeg's), build from source** on a machine that has x264 installed.
-  In a build without it, `-c:v libx264` (and `libx265`) is still accepted so existing command lines run:
-  it encodes with the build's own encoder for that codec, prints a warning that says which one, and
-  `-encoders` lists the name as "accepted name, served by …". x264-specific options are not applied.
+  H.264 with the native encoder `libfffh264` (and with VideoToolbox on macOS when no software
+  encoder is named). **If you need libx264 output (for example byte-identical streams to
+  ffmpeg's), build from source** on a machine that has x264 installed. In a build without it,
+  `-c:v libx264` is still accepted so existing command lines run: it encodes with `libfffh264`,
+  which takes `-preset`, `-crf`, `-b:v`, `-maxrate` / `-bufsize`, `-g`, `-bf`, `-profile:v` and
+  `-tune zerolatency`, prints a warning that says so, and `-encoders` lists the name as "accepted
+  name, served by …". **Its `-crf` numbers are not on x264's scale**: on one 1080p clip `-crf 19`
+  gave 45.3 dB in 2.8 MB where x264 gave 49.3 dB in 3.9 MB, so re-tune the value rather than
+  reusing x264's. x264-specific options (`-x264opts`, `-x264-params`) are not applied; two-pass is
+  an error. `-c:v libx265` is served by the hardware HEVC encoder on macOS.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
 Android) have no prebuilt binary; build from source there.
@@ -303,7 +350,7 @@ Feature groups of the `fffmpeg` crate:
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
 hardware codecs are macOS-only, so on other platforms H.264 is decoded by the native decoder and
-encoded by OpenH264, and there is no HEVC or ProRes codec yet.
+encoded by the native encoder (or libx264 when it is linked), and there is no HEVC or ProRes codec yet.
 
 SIMD: on AArch64 the NEON kernels are compiled in unconditionally. On x86-64 the binary
 is built for the baseline (SSE2) and carries SSSE3, SSE4.1 (+PCLMULQDQ) and AVX2 versions

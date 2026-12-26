@@ -3,7 +3,7 @@ use crate::bits::BitReader;
 use std::sync::OnceLock;
 
 #[rustfmt::skip]
-static COEFF_TOKEN_LEN: [[u8; 68]; 4] = [
+pub static COEFF_TOKEN_LEN: [[u8; 68]; 4] = [
     [
          1, 0, 0, 0,
          6, 2, 0, 0,     8, 6, 3, 0,     9, 8, 7, 5,    10, 9, 8, 6,
@@ -35,7 +35,7 @@ static COEFF_TOKEN_LEN: [[u8; 68]; 4] = [
 ];
 
 #[rustfmt::skip]
-static COEFF_TOKEN_BITS: [[u8; 68]; 4] = [
+pub static COEFF_TOKEN_BITS: [[u8; 68]; 4] = [
     [
          1, 0, 0, 0,
          5, 1, 0, 0,     7, 4, 1, 0,     7, 6, 5, 3,     7, 6, 5, 3,
@@ -67,7 +67,7 @@ static COEFF_TOKEN_BITS: [[u8; 68]; 4] = [
 ];
 
 #[rustfmt::skip]
-static CHROMA_DC_TOKEN_LEN: [u8; 20] = [
+pub static CHROMA_DC_TOKEN_LEN: [u8; 20] = [
     2, 0, 0, 0,
     6, 1, 0, 0,
     6, 6, 3, 0,
@@ -76,7 +76,7 @@ static CHROMA_DC_TOKEN_LEN: [u8; 20] = [
 ];
 
 #[rustfmt::skip]
-static CHROMA_DC_TOKEN_BITS: [u8; 20] = [
+pub static CHROMA_DC_TOKEN_BITS: [u8; 20] = [
     1, 0, 0, 0,
     7, 1, 0, 0,
     4, 6, 1, 0,
@@ -84,7 +84,7 @@ static CHROMA_DC_TOKEN_BITS: [u8; 20] = [
     2, 3, 2, 0,
 ];
 
-static TOTAL_ZEROS_LEN: [&[u8]; 15] = [
+pub static TOTAL_ZEROS_LEN: [&[u8]; 15] = [
     &[1, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 9],
     &[3, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6, 6, 6, 6],
     &[4, 3, 3, 3, 4, 4, 3, 3, 4, 5, 5, 6, 5, 6],
@@ -102,7 +102,7 @@ static TOTAL_ZEROS_LEN: [&[u8]; 15] = [
     &[1, 1],
 ];
 
-static TOTAL_ZEROS_BITS: [&[u8]; 15] = [
+pub static TOTAL_ZEROS_BITS: [&[u8]; 15] = [
     &[1, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 1],
     &[7, 6, 5, 4, 3, 5, 4, 3, 2, 3, 2, 3, 2, 1, 0],
     &[5, 7, 6, 5, 4, 3, 4, 3, 2, 3, 2, 1, 1, 0],
@@ -120,10 +120,10 @@ static TOTAL_ZEROS_BITS: [&[u8]; 15] = [
     &[0, 1],
 ];
 
-static CHROMA_DC_TOTAL_ZEROS_LEN: [&[u8]; 3] = [&[1, 2, 3, 3], &[1, 2, 2], &[1, 1]];
-static CHROMA_DC_TOTAL_ZEROS_BITS: [&[u8]; 3] = [&[1, 1, 1, 0], &[1, 1, 0], &[1, 0]];
+pub static CHROMA_DC_TOTAL_ZEROS_LEN: [&[u8]; 3] = [&[1, 2, 3, 3], &[1, 2, 2], &[1, 1]];
+pub static CHROMA_DC_TOTAL_ZEROS_BITS: [&[u8]; 3] = [&[1, 1, 1, 0], &[1, 1, 0], &[1, 0]];
 
-static RUN_LEN: [&[u8]; 7] = [
+pub static RUN_LEN: [&[u8]; 7] = [
     &[1, 1],
     &[1, 2, 2],
     &[2, 2, 2, 2],
@@ -133,7 +133,7 @@ static RUN_LEN: [&[u8]; 7] = [
     &[3, 3, 3, 3, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11],
 ];
 
-static RUN_BITS: [&[u8]; 7] = [
+pub static RUN_BITS: [&[u8]; 7] = [
     &[1, 0],
     &[1, 1, 0],
     &[3, 2, 1, 0],

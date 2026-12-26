@@ -9,6 +9,7 @@ pub mod cpu;
 pub mod error;
 pub mod expr;
 pub mod flog;
+pub mod force_key;
 pub mod frame;
 pub mod h26x;
 pub mod io;
