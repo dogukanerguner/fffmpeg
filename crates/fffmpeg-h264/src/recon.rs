@@ -34,6 +34,21 @@ fn prefetch_rows(p: *const u8, stride: isize, rows: isize) {
     }
 }
 
+/// Experiment: as `prefetch_rows`, with intent to write.
+#[inline(always)]
+fn prefetchw_rows(p: *const u8, stride: isize, rows: isize) {
+    for r in 0..rows {
+        let q = p.wrapping_offset(r * stride);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a prefetch has no architectural effect.
+        unsafe {
+            std::arch::asm!("prefetchw byte ptr [{p}]", p = in(reg) q, options(nostack, preserves_flags, readonly))
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        prefetch(q);
+    }
+}
+
 impl Ctx {
     /// Prefetch the part of the current picture that the macroblocks four to seven
     /// positions further on are written to (macroblocks of one row share cache lines,
@@ -46,6 +61,19 @@ impl Ctx {
             // cache line per macroblock; those of list 0 in nearly all cases).
             let col = self.refs[0][1][0].mv;
             prefetch(col.wrapping_add((self.mb_xy + 3) * 16) as *const u8);
+        }
+        if cfg!(h264_exp = "nodst") {
+            return;
+        }
+        if cfg!(h264_exp = "dstw") {
+            if self.mb_x & 3 == 0 {
+                prefetchw_rows(self.luma_ptr().wrapping_add(64), self.ls, 16);
+                if self.mb_x & 7 == 0 {
+                    prefetchw_rows(self.chroma_ptr(0).wrapping_add(64), self.cs, 8);
+                    prefetchw_rows(self.chroma_ptr(1).wrapping_add(64), self.cs, 8);
+                }
+            }
+            return;
         }
         if self.mb_x & 3 == 0 {
             prefetch_rows(self.luma_ptr().wrapping_add(64), self.ls, 16);
@@ -82,7 +110,7 @@ impl Ctx {
             let luma = planes[0].wrapping_offset((y - 2) * self.ls + x - 2);
             let chroma = (y >> 1) * self.cs + (x >> 1);
             let (cb, cr) = (planes[1].wrapping_offset(chroma), planes[2].wrapping_offset(chroma));
-            for k in 0..2 {
+            for k in 0..if cfg!(h264_exp = "ref1") { 1 } else { 2 } {
                 // Neighbouring macroblocks mostly ask for the same lines again.
                 let line = (luma as usize >> 6) + k;
                 let seen = &mut self.prefetched[list][0];
