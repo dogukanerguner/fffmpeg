@@ -295,15 +295,19 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     if let Some(path) = opts.get("hls_key_info_file") {
         key = Some(load_key_info(strip_file_url(path))?);
     } else if opts.get_bool("hls_enc", false) {
+        // ffmpeg takes the first 16 characters of -hls_enc_key and -hls_enc_iv as they are
+        // (it does not read them as hexadecimal digits)
+        let first16 = |name: &str, v: &str| -> Result<[u8; 16]> {
+            let b = v.as_bytes();
+            if b.len() < 16 {
+                return Err(Error::arg(format!("hls: {name} must have at least 16 characters")));
+            }
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&b[..16]);
+            Ok(out)
+        };
         let key_bytes = match opts.get("hls_enc_key") {
-            Some(k) if k.len() == 16 => {
-                let mut b = [0u8; 16];
-                b.copy_from_slice(k.as_bytes());
-                b
-            }
-            Some(k) => {
-                hex16(k).ok_or_else(|| Error::arg("hls: hls_enc_key must be 16 characters or 32 hexadecimal digits"))?
-            }
+            Some(k) => first16("hls_enc_key", k)?,
             None => {
                 use std::io::Read;
                 let mut b = [0u8; 16];
@@ -315,13 +319,26 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
                 b
             }
         };
-        let key_file = format!("{url}.key");
-        std::fs::write(&key_file, key_bytes)?;
-        let uri = opts.get("hls_enc_key_url").map(|s| s.to_string()).unwrap_or_else(|| basename(&key_file).to_string());
-        let iv = opts.get("hls_enc_iv").unwrap_or("").to_string();
-        if !iv.is_empty() && hex16(&iv).is_none() {
-            return Err(Error::arg("hls: hls_enc_iv must be 32 hexadecimal digits"));
-        }
+        // the key goes where its URL says, and next to the playlist without one
+        let (key_file, uri) = match opts.get("hls_enc_key_url") {
+            Some(u) if fffmpeg_core::io::protocol_of(u).is_some_and(|p| p != "file") => {
+                return Err(Error::unsupported(format!(
+                    "hls: writing the key to '{u}' is not supported (only local files)"
+                )));
+            }
+            Some(u) => (strip_file_url(u).to_string(), u.to_string()),
+            None => {
+                let f = format!("{url}.key");
+                let uri = basename(&f).to_string();
+                (f, uri)
+            }
+        };
+        std::fs::write(&key_file, key_bytes)
+            .map_err(|e| super::with_context(format!("hls: Failed to open file '{key_file}': {e}"), e))?;
+        let iv = match opts.get("hls_enc_iv") {
+            Some(v) => first16("hls_enc_iv", v)?.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            None => String::new(),
+        };
         key = Some(KeyInfo { uri, key: key_bytes, iv });
     }
     if key.is_some() && fmp4 {

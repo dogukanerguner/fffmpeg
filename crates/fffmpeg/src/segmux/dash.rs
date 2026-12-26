@@ -321,6 +321,10 @@ impl DashMuxer {
                     }
                 }
             }
+            if set.id != self.sets.len() as i64 && set.id >= 0 {
+                // the ids count up from zero, in the order of the option
+                return Err(Error::arg(format!("dash: \"{}\" is not a valid value for an AdaptationSet id", set.id)));
+            }
             if set.id < 0 {
                 return Err(Error::arg(format!("dash: \"{chunk}\" is not a valid adaptation set: it needs an id")));
             }

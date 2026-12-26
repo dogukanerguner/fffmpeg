@@ -150,6 +150,17 @@ ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 2 -hls_delete_thres
 @hls-delete-many [hls] files text:out.m3u8
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 1 -hls_list_size 3 -hls_flags delete_segments out.m3u8
 
+@hls-variant-dirs-master [hls] files text:s_hi/p.m3u8 stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -map 0:v -map 0:a -map 0:v -map 0:a -c copy -hls_time 4 -hls_list_size 0 -master_pl_name master.m3u8 -var_stream_map "v:0,a:0,name:hi v:1,a:1,name:lo" -hls_segment_filename "s_%v/f%03d.ts" "s_%v/p.m3u8"
+# the bit rates follow the MPEG-TS muxer's overhead
+sed 's/BANDWIDTH=[0-9]*/BANDWIDTH=N/g' master.m3u8
+
+@hls-append-delete-start-number [hls] files text:out.m3u8
+ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 2 -hls_list_size 2 -hls_flags delete_segments+append_list -start_number 5 out.m3u8
+
+@hls-http-output-unsupported [hls] +anyrc
+ffmpeg -y -i $IN/long.mp4 -c copy -f hls -hls_time 3 http://127.0.0.1:9/out.m3u8
+
 @hls-start-number-epoch [hls] stdout
 ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_start_number_source epoch out.m3u8
 sed 's/[0-9]\{9,\}/N/' out.m3u8; ls | wc -l
@@ -193,6 +204,10 @@ ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_key_info_fil
 @hls-enc-generated-key [hls] files stdout
 ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_enc 1 out.m3u8
 cat out.m3u8; wc -c < out.m3u8.key | tr -d ' '
+
+@hls-enc-key-url-iv [hls] files text:out.m3u8 exact:dec.mp4
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_enc 1 -hls_enc_key 00112233445566778899aabbccddeeff -hls_enc_key_url mykey.bin -hls_enc_iv 000102030405060708090a0b0c0d0e0f out.m3u8
+ffmpeg -y -loglevel error -allowed_extensions ALL -i out.m3u8 -map_metadata -1 -c copy dec.mp4
 
 @hls-fmp4-encrypted-unsupported [hls]
 printf 'https://example.com/key.bin\nenc.key\n' > keyinfo.txt
@@ -274,6 +289,15 @@ sed 's/[0-9]*-[0-9]*"/N-N"/g' out.mpd
 
 @dash-names-sets-bframes [hls] files text:out.mpd
 ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 2 -init_seg_name 'i_$RepresentationID$.mp4' -media_seg_name 'm_$RepresentationID$_$Number$.m4s' -adaptation_sets "id=0,streams=v id=1,streams=a" out.mpd
+
+@dash-set-ids-count-from-zero [hls]
+ffmpeg -y -i $IN/long.mp4 -c copy -f dash -seg_duration 2 -adaptation_sets "id=3,streams=v id=7,streams=a" out.mpd
+
+@dash-two-videos-one-set [hls] files text:out.mpd
+ffmpeg -y -i $IN/long.mp4 -map 0:v -map 0:v -map 0:a -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 2 -adaptation_sets "id=0,streams=v id=1,streams=a" out.mpd
+
+@dash-remove-at-exit [hls] files
+ffmpeg -y -i $IN/long.mp4 -c copy -f dash -seg_duration 2 -window_size 3 -remove_at_exit 1 out.mpd
 
 @dash-window [hls] files text:out.mpd
 ffmpeg -y -i $IN/long.mp4 -c copy -metadata:s:v language=eng -metadata:s:a language=tur -f dash -seg_duration 2 -window_size 2 -extra_window_size 1 out.mpd
