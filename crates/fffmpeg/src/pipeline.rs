@@ -2799,6 +2799,8 @@ struct MuxJob {
     copied: Vec<bool>,
     video_stream: Option<usize>,
     allow_negative_ts: bool,
+    /// The container's clock is in milliseconds (Matroska, FLV).
+    ms_ticks: bool,
     shift: TsShift,
     pts_only: bool,
     primary: bool,
@@ -2911,7 +2913,11 @@ impl MuxState {
                 total += self.queues[i].len();
                 match self.queues[i].front() {
                     Some(p) => {
-                        let t = pkt_us(p).unwrap_or(i64::MIN);
+                        // (containers that count in milliseconds interleave by the rounded value)
+                        let t = match p.dts_or_pts() {
+                            Some(d) if self.job.ms_ticks => rescale(d, p.time_base, Rational::MILLIS) * 1000,
+                            _ => pkt_us(p).unwrap_or(i64::MIN),
+                        };
                         if best.map_or(true, |(_, b)| t < b) {
                             best = Some((i, t));
                         }
@@ -2986,6 +2992,17 @@ impl MuxState {
                     }
                 }
                 let known = first != i64::MIN;
+                if known && self.job.pts_only && matches!(self.job.shift, TsShift::Auto) {
+                    // Matroska places the start itself, in whole ticks
+                    let us = |p: &Packet| p.pts.or(p.dts).map(|v| rescale(v, p.time_base, Rational::MICROS));
+                    let mut firsts: Vec<(usize, i64)> = us(&p).map(|v| (fi, v)).into_iter().collect();
+                    for (qi, q) in self.queues.iter().enumerate() {
+                        if let (Some(v), Some(idx)) = (q.front().and_then(us), self.final_idx[qi]) {
+                            firsts.push((idx, v));
+                        }
+                    }
+                    self.job.muxer.first_timestamps(&firsts);
+                }
                 self.shift_us = Some(match self.job.shift {
                     TsShift::Disabled => 0,
                     TsShift::MakeZero if known => -first,
@@ -3432,12 +3449,39 @@ fn run_plan(
             None => Some(0),
         };
         if let Some(inp) = md_src.and_then(|i| inputs.get(i)) {
-            metadata = inp.demuxer.metadata().clone();
+            // `-map_metadata N:s[:type][:index]` takes the tags of a stream (Ogg keeps its
+            // comments there), anything else those of the file
+            let stream_spec = map_md.and_then(|v| v.split_once(':')).map(|(_, r)| r).filter(|r| r.starts_with('s'));
+            metadata = match stream_spec {
+                Some(spec) => {
+                    let mut parts = spec.split(':').skip(1);
+                    let mut next = parts.next();
+                    let media = next.filter(|p| p.len() == 1 && p.as_bytes()[0].is_ascii_alphabetic());
+                    if media.is_some() {
+                        next = parts.next();
+                    }
+                    let nth = next.and_then(|p| p.parse::<usize>().ok()).unwrap_or(0);
+                    inp.streams
+                        .iter()
+                        .filter(|st| {
+                            media.map_or(true, |m| m.eq_ignore_ascii_case(&st.media_type().letter().to_string()))
+                        })
+                        .nth(nth)
+                        .map(|st| st.metadata.clone())
+                        .unwrap_or_default()
+                }
+                None => inp.demuxer.metadata().clone(),
+            };
         }
         for m in o.fo.all("metadata") {
             if m.spec.is_empty() || m.spec == "g" {
                 if let Some((k, v)) = m.value.split_once('=') {
-                    dict_set(&mut metadata, k, v);
+                    // in ffmpeg's dictionary order (tags are written in it)
+                    if v.is_empty() {
+                        metadata.swap_remove(k);
+                    } else {
+                        metadata.set_reordering(k, v);
+                    }
                 }
             }
         }
@@ -3445,10 +3489,15 @@ fn run_plan(
             // `-timestamp now` or a date: the recording time of the file
             metadata.set("creation_time", if t == "now" { utc_now() } else { t.to_string() });
         }
+        // The input's `encoder` tag is never carried over (ffmpeg drops it too).
+        metadata.swap_remove("encoder");
         // `-bitexact` and `-fflags +bitexact` keep the muxer from naming itself
         let fflags_bitexact = mopts.get("bitexact") == Some("1");
         if !o.fo.flag("bitexact") && !fflags_bitexact {
             dict_set(&mut metadata, "encoder", &crate::ident());
+        }
+        if let Some(t) = metadata.get_ci("creation_time").map(str::to_string) {
+            metadata.set_reordering("creation_time", t);
         }
         let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
             Some(i) if i < 0 => Vec::new(),
@@ -3481,6 +3530,10 @@ fn run_plan(
                 allow_negative_ts: matches!(
                     o.format.name,
                     "mp4"
+                        | "lrc"
+                        // (Matroska moves a negative start to zero itself, in whole ticks)
+                        | "matroska"
+                        | "webm"
                         | "mov"
                         | "ipod"
                         | "3gp"
@@ -3501,6 +3554,7 @@ fn run_plan(
                         | "crc"
                         | "streamhash"
                 ),
+                ms_ticks: matches!(o.format.name, "matroska" | "webm" | "flv"),
                 shift: match o.fo.get("avoid_negative_ts") {
                     Some("make_zero" | "2") => TsShift::MakeZero,
                     Some("make_non_negative" | "1") => TsShift::NonNegative,

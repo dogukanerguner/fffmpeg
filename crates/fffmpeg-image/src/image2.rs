@@ -559,6 +559,7 @@ impl Demuxer for Image2Demuxer {
             time_base: self.time_base,
             key: true,
             pos: None,
+            ..Default::default()
         })
     }
     fn seek(&mut self, ts_us: i64) -> Result<()> {

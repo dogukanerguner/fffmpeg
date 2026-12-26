@@ -259,8 +259,8 @@ fn demux_matches_ffprobe() {
         done += 1;
         if *name == "multi.ts" {
             let d = open_file(&path);
-            assert_eq!(d.metadata().get("service_name"), Some("Deneme"));
-            assert_eq!(d.metadata().get("service_provider"), Some("FFF"));
+            assert_eq!(d.program_metadata()[0].1.get("service_name"), Some("Deneme"));
+            assert_eq!(d.program_metadata()[0].1.get("service_provider"), Some("FFF"));
             assert_eq!(d.streams()[1].language(), Some("eng"));
             assert_eq!(d.streams()[2].language(), Some("tur"));
         }

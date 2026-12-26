@@ -545,6 +545,9 @@ impl Mp4Demuxer {
             params.initial_padding =
                 fffmpeg_core::rational::mul_div(media_start, params.sample_rate as i64, timescale as i64)
                     .clamp(0, u32::MAX as i64) as u32;
+            if params.codec_id != CodecId::Opus {
+                params.padding_source = fffmpeg_core::PaddingSource::EditList;
+            }
         }
         if params.is_video() {
             if params.width == 0 || params.height == 0 {
@@ -992,6 +995,7 @@ impl Demuxer for Mp4Demuxer {
                 time_base: tb,
                 key: s.key,
                 pos,
+                ..Default::default()
             });
         }
     }

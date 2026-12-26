@@ -32,6 +32,12 @@ pub trait Demuxer: Send {
     fn chapters(&self) -> &[Chapter] {
         &[]
     }
+    /// Tags of the programs of the container (MPEG-TS services: `service_name`,
+    /// `service_provider`) as `(program number, tags)`. They are not container tags:
+    /// like ffmpeg, a remux does not carry them into the output file's metadata.
+    fn program_metadata(&self) -> &[(u32, Metadata)] {
+        &[]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +60,11 @@ pub trait Muxer: Send {
     fn write_trailer(&mut self) -> Result<()>;
     /// Optional chapters, set before `write_header`.
     fn set_chapters(&mut self, _chapters: &[Chapter]) {}
+    /// For muxers that place the start of the file themselves (the caller does not shift
+    /// negative timestamps for them): the timestamp of the first packet of every stream
+    /// that has one queued, as (stream index, microseconds), announced once before the
+    /// first packet is written.
+    fn first_timestamps(&mut self, _firsts: &[(usize, i64)]) {}
 }
 
 /// Turns packets into frames.

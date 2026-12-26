@@ -514,8 +514,9 @@ impl FlvDemuxer {
                 p.frame_rate = Rational::from_f64(r, 1001 * 60);
                 self.video_duration = (1000.0 / r).round() as i64;
             }
+            // kilobits of 1024 bits, as ffmpeg writes and reads them
             if let Some(r) = num("videodatarate").filter(|r| *r > 0.0) {
-                p.bit_rate = (r * 1024.0).round() as u64;
+                p.bit_rate = (r * 1024.0) as u64;
             }
             let e = p.extradata.clone();
             match t.codec {
@@ -557,7 +558,7 @@ impl FlvDemuxer {
             let p = &mut self.streams[t.stream].params;
             if let Some(r) = num("audiodatarate").filter(|r| *r > 0.0) {
                 if p.bit_rate == 0 {
-                    p.bit_rate = (r * 1024.0).round() as u64;
+                    p.bit_rate = (r * 1024.0) as u64;
                 }
             }
             let meta_rate = num("audiosamplerate").filter(|r| *r >= 1000.0 && *r <= 768_000.0).map(|r| r as u32);
@@ -1235,8 +1236,11 @@ impl Muxer for FlvMuxer {
             amf_string(&mut b, k, v);
             count += 1;
         }
-        amf_string(&mut b, "encoder", "FFFmpeg");
-        count += 1;
+        // the muxing program, from the `encoder` tag (absent with -bitexact)
+        if let Some(e) = metadata.get_ci("encoder").filter(|v| !v.is_empty() && v.len() < 256) {
+            amf_string(&mut b, "encoder", e);
+            count += 1;
+        }
         let mut filesize_at = None;
         if !self.no_duration_filesize {
             amf_number(&mut b, "filesize", 0.0);

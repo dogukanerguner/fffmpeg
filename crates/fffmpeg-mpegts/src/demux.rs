@@ -297,6 +297,9 @@ struct Es {
     packets: u64,
     first_pts: Option<i64>,
     end_ts: Option<i64>,
+    /// End of the latest audio frame whose timestamp came straight from a PES header
+    /// (ffmpeg's duration estimate ignores the frames behind it in the same PES).
+    pes_end_ts: Option<i64>,
     wait_key: bool,
     // ---- error tracking (`-fflags +discardcorrupt`) ----
     /// Transport packets of this PID were lost or flagged erroneous since the last emitted
@@ -329,6 +332,7 @@ impl Es {
             packets: 0,
             first_pts: None,
             end_ts: None,
+            pes_end_ts: None,
             wait_key: false,
             damaged: false,
             discard_corrupt: false,
@@ -1088,16 +1092,24 @@ impl Es {
             let mut pkt = Packet::new(self.stream, data);
             pkt.key = true;
             let mut ts = self.next_ts;
+            let mut from_pes = false;
             if let Some(m) = mark {
                 pkt.pos = Some(m.pos);
                 if m.pts.is_some() {
                     ts = m.pts;
+                    from_pes = true;
                 }
             }
             pkt.pts = ts;
             pkt.dts = ts;
             if rate > 0 {
                 pkt.duration = (samples as i64 * 90000) / rate as i64;
+                if let (true, Some(t)) = (from_pes, ts) {
+                    let end = t + pkt.duration;
+                    if self.pes_end_ts.map_or(true, |e| end > e) {
+                        self.pes_end_ts = Some(end);
+                    }
+                }
                 // Like ffmpeg: AAC timestamps continue on the exact sample grid, the other
                 // codecs advance by the (rounded down) packet duration.
                 self.next_ts = match self.framing {
@@ -1333,6 +1345,8 @@ pub struct TsDemuxer {
     es_pids: Vec<u16>,
     streams: Vec<Stream>,
     metadata: Metadata,
+    /// Tags of the services (SDT), by program number.
+    programs: Vec<(u32, Metadata)>,
     queue: VecDeque<Packet>,
     clock: Clock,
     probing: bool,
@@ -1380,6 +1394,7 @@ impl TsDemuxer {
             es_pids: Vec::new(),
             streams: Vec::new(),
             metadata: Metadata::new(),
+            programs: Vec::new(),
             queue: VecDeque::new(),
             clock: Clock::default(),
             probing: true,
@@ -1517,15 +1532,20 @@ impl TsDemuxer {
                 self.sdt_sec.push(payload, pusi, |s| secs.push(s.to_vec()));
                 for s in secs {
                     if let Some(services) = psi::parse_sdt(&s) {
-                        if let Some((_, provider, name)) = services.into_iter().next() {
-                            if !self.metadata.contains("service_name") {
-                                if !name.is_empty() {
-                                    self.metadata.set("service_name", name);
-                                }
-                                if !provider.is_empty() {
-                                    self.metadata.set("service_provider", provider);
-                                }
+                        // Program tags, not container tags (ffmpeg shows them under
+                        // the program and does not copy them on a remux).
+                        for (id, provider, name) in services {
+                            if self.programs.iter().any(|(p, _)| *p == id as u32) || self.programs.len() >= 256 {
+                                continue;
                             }
+                            let mut m = Metadata::new();
+                            if !name.is_empty() {
+                                m.set("service_name", name);
+                            }
+                            if !provider.is_empty() {
+                                m.set("service_provider", provider);
+                            }
+                            self.programs.push((id as u32, m));
                         }
                     }
                 }
@@ -1692,7 +1712,10 @@ impl TsDemuxer {
         let saved_rd_len = self.rd_len;
         let saved_rd: Vec<u8> = self.rd[..self.rd_len].to_vec();
 
-        let mut ends: Vec<Option<i64>> = saved_es.iter().map(|e| e.end_ts).collect();
+        // Like ffmpeg, which looks at the timestamps of the last PES packets: a stream ends
+        // one frame after the start of its last PES.
+        let end_of = |e: &Es| e.pes_end_ts.or(e.end_ts);
+        let mut ends: Vec<Option<i64>> = saved_es.iter().map(end_of).collect();
         for window in [1u64 << 20, 6 << 20] {
             let tail = size.saturating_sub(window).max(self.data_start);
             let tail = self.data_start + (tail - self.data_start) / self.psize as u64 * self.psize as u64;
@@ -1715,6 +1738,7 @@ impl TsDemuxer {
                 for e in self.es.iter_mut() {
                     e.reset();
                     e.end_ts = None;
+                    e.pes_end_ts = None;
                 }
                 self.clock.reference = Some(saved_clock.last);
                 self.clock.forward = true;
@@ -1728,7 +1752,7 @@ impl TsDemuxer {
             self.flush_all();
             self.queue.clear();
             for (i, e) in self.es.iter().enumerate() {
-                if let Some(t) = e.end_ts {
+                if let Some(t) = end_of(e) {
                     if ends[i].map_or(true, |x| t > x) {
                         ends[i] = Some(t);
                     }
@@ -1894,6 +1918,9 @@ impl Demuxer for TsDemuxer {
     }
     fn metadata(&self) -> &Metadata {
         &self.metadata
+    }
+    fn program_metadata(&self) -> &[(u32, Metadata)] {
+        &self.programs
     }
     fn duration(&self) -> Option<i64> {
         self.forced_duration_us.or(self.duration_us)

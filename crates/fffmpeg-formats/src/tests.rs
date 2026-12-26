@@ -195,13 +195,14 @@ fn avi_video_and_pcm_roundtrip() {
     let mut meta = Metadata::new();
     meta.set("title", "Round trip");
     meta.set("artist", "fffmpeg");
+    meta.set("encoder", "FFFmpeg test");
     let bytes = mux(&reg, &dir, "a.avi", &Options::new(), &streams, &meta, &sent);
     assert_eq!(reg.probe(&fffmpeg_core::ProbeData { buf: &bytes, filename: "x" }).map(|(d, _)| d.name), Some("avi"));
 
     let mut d = open_bytes(&reg, "avi", bytes.clone()).unwrap();
     assert_eq!(d.metadata().get("title"), Some("Round trip"));
     assert_eq!(d.metadata().get("artist"), Some("fffmpeg"));
-    assert_eq!(d.metadata().get("software"), Some("FFFmpeg"));
+    assert_eq!(d.metadata().get("software"), Some("FFFmpeg test"));
     let st = d.streams().to_vec();
     assert_eq!(st.len(), 2);
     assert_eq!((st[0].params.codec_id, st[0].params.width, st[0].params.height), (CodecId::Vp8, 64, 48));
@@ -528,10 +529,12 @@ fn flv_h264_aac_roundtrip() {
     let sent = interleave(video.clone(), aac.clone());
     let mut meta = Metadata::new();
     meta.set("title", "Tiny");
+    // the writing program comes from the `encoder` tag (none with -bitexact)
+    meta.set("encoder", "FFFmpeg test");
     let bytes = mux(&reg, &dir, "a.flv", &Options::new(), &streams, &meta, &sent);
     let mut d = open_bytes(&reg, "flv", bytes.clone()).unwrap();
     assert_eq!(d.metadata().get("title"), Some("Tiny"));
-    assert_eq!(d.metadata().get("encoder"), Some("FFFmpeg"));
+    assert_eq!(d.metadata().get("encoder"), Some("FFFmpeg test"));
     let st = d.streams().to_vec();
     let v = st.iter().find(|s| s.params.media_type == MediaType::Video).unwrap();
     let a = st.iter().find(|s| s.params.media_type == MediaType::Audio).unwrap();

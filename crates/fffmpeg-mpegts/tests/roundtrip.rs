@@ -41,8 +41,9 @@ fn h264_aac_roundtrip() {
     assert!(data.chunks(188).all(|p| p[0] == 0x47));
 
     let mut d = open_memory(data);
-    assert_eq!(d.metadata().get("service_name"), Some("Kanal Bir"));
-    assert_eq!(d.metadata().get("service_provider"), Some("FFFmpeg Test"));
+    assert_eq!(d.metadata().get("service_name"), None, "service tags are program tags");
+    assert_eq!(d.program_metadata()[0].1.get("service_name"), Some("Kanal Bir"));
+    assert_eq!(d.program_metadata()[0].1.get("service_provider"), Some("FFFmpeg Test"));
     let st = d.streams().to_vec();
     assert_eq!(st.len(), 2);
     assert_eq!(st[0].params.codec_id, CodecId::H264);

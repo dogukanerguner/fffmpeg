@@ -195,6 +195,15 @@ pub fn register(reg: &mut Registry) {
         ..FormatDesc::new("srt", "SubRip subtitle")
     });
     reg.add_format(FormatDesc {
+        extensions: &["lrc"],
+        probe: Some(lrc::probe),
+        demuxer: Some(lrc::open),
+        muxer: Some(lrc::create),
+        default_subtitle: CodecId::Subrip,
+        codecs: TEXT_SUBS,
+        ..FormatDesc::new("lrc", "LRC lyrics")
+    });
+    reg.add_format(FormatDesc {
         aliases: &["vtt"],
         extensions: &["vtt"],
         probe: Some(webvtt::probe),
@@ -213,16 +222,6 @@ pub fn register(reg: &mut Registry) {
         default_subtitle: CodecId::Ass,
         codecs: TEXT_SUBS,
         ..FormatDesc::new("ass", "SSA (SubStation Alpha) subtitle")
-    });
-
-    reg.add_format(FormatDesc {
-        extensions: &["lrc"],
-        probe: Some(lrc::probe),
-        demuxer: Some(lrc::open),
-        muxer: Some(lrc::create),
-        default_subtitle: CodecId::Subrip,
-        codecs: TEXT_SUBS,
-        ..FormatDesc::new("lrc", "LRC lyrics")
     });
     reg.add_format(FormatDesc { muxer: Some(data::create), ..FormatDesc::new("data", "raw data") });
 

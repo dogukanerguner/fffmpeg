@@ -101,6 +101,12 @@ pub mod id {
     pub const CUE_DURATION: u32 = 0xB2;
 
     pub const ATTACHMENTS: u32 = 0x1941_A469;
+    pub const ATTACHED_FILE: u32 = 0x61A7;
+    pub const FILE_DESCRIPTION: u32 = 0x467E;
+    pub const FILE_NAME: u32 = 0x466E;
+    pub const FILE_MIME_TYPE: u32 = 0x4660;
+    pub const FILE_DATA: u32 = 0x465C;
+    pub const FILE_UID: u32 = 0x46AE;
 
     pub const CHAPTERS: u32 = 0x1043_A770;
     pub const EDITION_ENTRY: u32 = 0x45B9;

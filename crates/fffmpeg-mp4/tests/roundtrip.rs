@@ -62,6 +62,7 @@ fn av_packets() -> Vec<Packet> {
             time_base: Rational::new(1, 30),
             key: i % 30 == 0,
             pos: None,
+            ..Default::default()
         });
     }
     for i in 0..87i64 {
@@ -74,6 +75,7 @@ fn av_packets() -> Vec<Packet> {
             time_base: Rational::new(1, 44100),
             key: true,
             pos: None,
+            ..Default::default()
         });
     }
     // interleave by dts in seconds
@@ -292,6 +294,7 @@ fn audio_priming_from_initial_padding() {
             time_base: Rational::new(1, 44100),
             key: true,
             pos: None,
+            ..Default::default()
         })
         .collect();
     let (d, got) = demux(mux(&[st], &packets, "x.m4a", &[], &Metadata::new(), &[]));
@@ -320,6 +323,7 @@ fn pcm_roundtrip(codec: CodecId, channels: u16, opts: &[(&str, &str)]) -> Result
             time_base: Rational::new(1, 48000),
             key: true,
             pos: None,
+            ..Default::default()
         });
         pts += frames as i64;
     }
@@ -417,6 +421,7 @@ fn subtitles_metadata_chapters_cover() {
             time_base: Rational::MILLIS,
             key: true,
             pos: None,
+            ..Default::default()
         }
     };
     packets.push(cue(2, 200, 500, "first", true));
@@ -437,6 +442,7 @@ fn subtitles_metadata_chapters_cover() {
             time_base: Rational::new(1, 90000),
             key: true,
             pos: None,
+            ..Default::default()
         },
     );
 
