@@ -79,6 +79,15 @@ pub fn qparams(qp: u8, intra: bool) -> Qp {
     Qp { m: (qp % 6) as usize, div6, shift, bias: if intra { (1 << shift) / 3 } else { (1 << shift) / 6 } }
 }
 
+/// Weight of one squared quantiser step of error against bits (in 1/256 bit) for
+/// rate-distortion optimised quantisation: `Qstep^2 / lambda`.
+pub(crate) const RDOQ_K: u32 = 1100;
+
+fn rdoq_k() -> u32 {
+    static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("FFFH264_RDOQ_K").ok().and_then(|v| v.parse().ok()).unwrap_or(RDOQ_K))
+}
+
 /// Saved luma state of a macroblock, to return to an earlier candidate.
 struct LumaSnap {
     px: [u8; 256],
@@ -129,6 +138,8 @@ pub struct MbEnc<'a> {
     pub(crate) lambda2: u32,
     /// Decide between skip, intra and inter by rate-distortion cost.
     pub(crate) rd: bool,
+    /// Rate-distortion optimised quantisation.
+    pub(crate) rdoq: bool,
     pub(crate) tmp: Al<[u8; 1024]>,
     snap: Box<LumaSnap>,
     /// Approximate cost (SATD + header bits) accumulated over the row, for statistics.
@@ -152,7 +163,8 @@ impl<'a> MbEnc<'a> {
             qp: 26,
             lambda: 1,
             lambda2: 1,
-            rd: f.p.subme >= 6,
+            rd: f.p.rd,
+            rdoq: f.p.trellis > 0,
             tmp: Al([0; 1024]),
             snap: Box::new(LumaSnap {
                 px: [0; 256],
@@ -171,6 +183,37 @@ impl<'a> MbEnc<'a> {
     #[inline(always)]
     pub(crate) fn md(&self) -> &'a mut MbData {
         self.f.st.mb.at(self.mby * self.f.st.g.mb_w + self.mbx)
+    }
+
+    /// Quantise the coefficients from scan position `first` on of a 4x4 block (raster
+    /// order) of residual category `cat`. Returns the number of non-zero levels.
+    #[inline(always)]
+    pub(crate) fn quant4(&self, c: &mut [i16; 16], q: &Qp, first: usize, cat: usize) -> u32 {
+        let mf = &self.f.qt.mf4[q.m];
+        if self.rdoq {
+            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, self.f.ctx, rdoq_k())
+        } else {
+            if first == 0 {
+                pixel::quant16(c, mf, q.bias, q.shift)
+            } else {
+                // The DC coefficient travels separately: keep it out of the count.
+                let dc = std::mem::take(&mut c[0]);
+                let nz = pixel::quant16(c, mf, q.bias, q.shift);
+                c[0] = dc;
+                nz
+            }
+        }
+    }
+
+    /// Quantise an 8x8 block (raster order).
+    #[inline(always)]
+    pub(crate) fn quant8(&self, c: &mut [i16; 64], q: &Qp) -> u32 {
+        let mf = &self.f.qt.mf8[q.m];
+        if self.rdoq {
+            crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.ctx, rdoq_k())
+        } else {
+            quant(c, mf, q.bias << 1, q.shift + 1)
+        }
     }
 
     #[inline(always)]
@@ -357,17 +400,16 @@ impl<'a> MbEnc<'a> {
             for i in 0..16 {
                 let (x, y) = (i & 3, i >> 2);
                 let c = &mut coef[i].0;
-                pixel::diff::<4>(
+                pixel::sub_dct4(
                     self.src[0].add(y * 4 * self.ss + x * 4),
                     self.ss,
                     self.rec[0].add(y * 4 * self.rs + x * 4),
                     self.rs,
                     c.as_mut_ptr(),
                 );
-                fdct4(c);
                 dc[i] = c[0] as i32;
                 c[0] = 0;
-                nz[i] = quant(&mut c[1..], &mf[1..], q.bias, q.shift) as u8;
+                nz[i] = self.quant4(c, &q, 1, 1) as u8;
                 any_ac |= nz[i] != 0;
             }
         }
@@ -421,9 +463,8 @@ impl<'a> MbEnc<'a> {
         // SAFETY: the 4x4 block is inside both planes; `c` holds 16 coefficients.
         unsafe {
             let dst = self.rec[0].add(y * 4 * self.rs + x * 4);
-            pixel::diff::<4>(self.src[0].add(y * 4 * self.ss + x * 4), self.ss, dst, self.rs, c.0.as_mut_ptr());
-            fdct4(&mut c.0);
-            let nz = quant(&mut c.0, &f.qt.mf4[q.m], q.bias, q.shift);
+            pixel::sub_dct4(self.src[0].add(y * 4 * self.ss + x * 4), self.ss, dst, self.rs, c.0.as_mut_ptr());
+            let nz = self.quant4(&mut c.0, &q, 0, 2);
             if nz == 0 {
                 lv[..16].fill(0);
                 return 0;
@@ -447,7 +488,7 @@ impl<'a> MbEnc<'a> {
             let dst = self.rec[0].add(y * 8 * self.rs + x * 8);
             pixel::diff::<8>(self.src[0].add(y * 8 * self.ss + x * 8), self.ss, dst, self.rs, c.0.as_mut_ptr());
             fdct8(&mut c.0);
-            let nz = quant(&mut c.0, &f.qt.mf8[q.m], q.bias << 1, q.shift + 1);
+            let nz = self.quant8(&mut c.0, &q);
             if nz == 0 {
                 lv[..64].fill(0);
                 return 0;
@@ -646,7 +687,7 @@ impl<'a> MbEnc<'a> {
                 let c = &mut coef[pl][b].0;
                 // SAFETY: the 4x4 chroma block is inside both planes.
                 unsafe {
-                    pixel::diff::<4>(
+                    pixel::sub_dct4(
                         self.src[1 + pl].add(y * 4 * self.ssc + x * 4),
                         self.ssc,
                         self.rec[1 + pl].add(y * 4 * self.rsc + x * 4),
@@ -654,10 +695,9 @@ impl<'a> MbEnc<'a> {
                         c.as_mut_ptr(),
                     );
                 }
-                fdct4(c);
                 dc[b] = c[0] as i32;
                 c[0] = 0;
-                nz[pl][b] = quant(&mut c[1..], &mf[1..], q.bias, q.shift) as u8;
+                nz[pl][b] = self.quant4(c, &q, 1, 4) as u8;
             }
             if !intra && nz[pl].iter().any(|&n| n != 0) {
                 // Drop a plane's AC coefficients when they are few and small.

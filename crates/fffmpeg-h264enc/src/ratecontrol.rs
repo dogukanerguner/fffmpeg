@@ -14,7 +14,7 @@ pub fn qscale2qp(q: f64) -> f64 {
 }
 
 /// CRF offset that puts the rate of macroblock tree encodes on the usual scale.
-const CRF_TREE_OFFSET: f64 = 7.5;
+const CRF_TREE_OFFSET: f64 = 5.0;
 /// Complexity (look-ahead cost per macroblock) at which CRF equals the QP.
 const BASE_CPLX: f64 = 300.0;
 /// Initial guess of `bits * qscale / cost` per picture type (P, B, I).

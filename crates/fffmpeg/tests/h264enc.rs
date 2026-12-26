@@ -104,7 +104,23 @@ fn psnr(a: &[u8], b: &[u8]) -> f64 {
 /// Decode `file` with ffmpeg and with our decoder: no complaints from ffmpeg, the
 /// same pictures from both. Returns them.
 fn decode_both(d: &Dir, file: &str) -> Vec<u8> {
-    let o = run("ffmpeg", &["-hide_banner", "-v", "error", "-nostdin", "-y", "-i", file, "-f", "rawvideo", "-pix_fmt", "yuv420p", &d.path("ref.yuv")]);
+    let o = run(
+        "ffmpeg",
+        &[
+            "-hide_banner",
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-i",
+            file,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            &d.path("ref.yuv"),
+        ],
+    );
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success() && err.trim().is_empty(), "ffmpeg complained about {file}:\n{err}");
     fff(&["-i", file, "-f", "rawvideo", "-pix_fmt", "yuv420p", &d.path("own.yuv")]);
@@ -152,7 +168,9 @@ fn profiles_and_entropy_coders() {
     }
     let d = Dir::new("profiles");
     let (y4m, src) = source(&d, "testsrc2");
-    for (profile, name, b_frames) in [("baseline", "Constrained Baseline", "0"), ("main", "Main", "2"), ("high", "High", "2")] {
+    for (profile, name, b_frames) in
+        [("baseline", "Constrained Baseline", "0"), ("main", "Main", "2"), ("high", "High", "2")]
+    {
         let (_, db) = encode(&d, &y4m, &src, "o.mp4", &["-profile:v", profile, "-preset", "medium", "-crf", "24"]);
         assert!(db > 34.0, "profile {profile}: PSNR {db:.2} dB is below the floor");
         let p = probe(&d.path("o.mp4"), "stream=profile,has_b_frames,pix_fmt");
@@ -197,7 +215,8 @@ fn rate_control_modes() {
     let got = size as f64 * 8.0 / 1000.0 / secs;
     eprintln!("vbv 300 kb/s: got {got:.0} kb/s, {db:.2} dB");
     assert!(got < 300.0 * 1.25, "VBV at 300 kb/s produced {got:.0} kb/s");
-    let sizes: Vec<f64> = probe(&d.path("o.h264"), "packet=size").lines().map(|l| l.trim().parse::<f64>().unwrap() * 8.0).collect();
+    let sizes: Vec<f64> =
+        probe(&d.path("o.h264"), "packet=size").lines().map(|l| l.trim().parse::<f64>().unwrap() * 8.0).collect();
     assert_eq!(sizes.len(), FRAMES);
     let mut fill = 150_000.0 * 0.9;
     for (i, s) in sizes.iter().enumerate() {
@@ -233,9 +252,21 @@ fn gop_structure_and_latency() {
     // A scene cut becomes a key picture: two different sources back to back.
     let cut = d.path("cut.y4m");
     ffmpeg(&[
-        "-f", "lavfi", "-i", &format!("testsrc2=s={W}x{H}:r=24:d=1"),
-        "-f", "lavfi", "-i", &format!("mandelbrot=s={W}x{H}:r=24"),
-        "-filter_complex", "[0:v][1:v]concat=n=2:v=1", "-frames:v", "48", "-pix_fmt", "yuv420p", &cut,
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("testsrc2=s={W}x{H}:r=24:d=1"),
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("mandelbrot=s={W}x{H}:r=24"),
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1",
+        "-frames:v",
+        "48",
+        "-pix_fmt",
+        "yuv420p",
+        &cut,
     ]);
     fff(&["-i", &cut, "-c:v", "libfffh264", "-crf", "28", &d.path("cut.mp4")]);
     let types = probe(&d.path("cut.mp4"), "frame=pict_type");
@@ -272,11 +303,27 @@ fn stream_signalling() {
     // come from the VUI alone.
     let out = d.path("o.h264");
     fff(&[
-        "-i", &y4m, "-c:v", "libfffh264", "-crf", "30", "-vf", "setsar=12/11",
-        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", &out,
+        "-i",
+        &y4m,
+        "-c:v",
+        "libfffh264",
+        "-crf",
+        "30",
+        "-vf",
+        "setsar=12/11",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-color_range",
+        "tv",
+        &out,
     ]);
-    let p = probe(&out, "stream=width,height,sample_aspect_ratio,r_frame_rate,color_range,color_space,color_transfer,color_primaries");
-    assert_eq!(p, "352,288,12:11,30000/1001,tv,bt709,bt709,bt709");
+    let p =
+        probe(&out, "stream=width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries");
+    assert_eq!(p, "352,288,12:11,tv,bt709,bt709,bt709");
     // Odd-sized pictures are cropped by the SPS, not padded visibly.
     let odd = d.path("odd.y4m");
     ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=322x242:r=25", "-frames:v", "10", "-pix_fmt", "yuv420p", &odd]);

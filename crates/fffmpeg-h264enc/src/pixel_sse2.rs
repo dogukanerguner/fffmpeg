@@ -129,8 +129,12 @@ unsafe fn abs16(v: __m128i) -> __m128i {
 unsafe fn hadamard_8x4(d: [__m128i; 4]) -> __m128i {
     // SAFETY: register-only arithmetic.
     unsafe {
-        let (s01, d01, s23, d23) =
-            (_mm_add_epi16(d[0], d[1]), _mm_sub_epi16(d[0], d[1]), _mm_add_epi16(d[2], d[3]), _mm_sub_epi16(d[2], d[3]));
+        let (s01, d01, s23, d23) = (
+            _mm_add_epi16(d[0], d[1]),
+            _mm_sub_epi16(d[0], d[1]),
+            _mm_add_epi16(d[2], d[3]),
+            _mm_sub_epi16(d[2], d[3]),
+        );
         let r = [_mm_add_epi16(s01, s23), _mm_sub_epi16(s01, s23), _mm_add_epi16(d01, d23), _mm_sub_epi16(d01, d23)];
         // Transpose each 4x4 so that vector `k` holds column `k` of both blocks.
         let (t0, t1) = (_mm_unpacklo_epi16(r[0], r[1]), _mm_unpackhi_epi16(r[0], r[1]));
@@ -165,7 +169,10 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
                 for x in (0..w).step_by(8) {
                     let (pa, pb) = (a.add(y * sa + x), b.add(y * sb + x));
                     let row = |k: usize| {
-                        _mm_sub_epi16(_mm_unpacklo_epi8(load8(pa.add(k * sa)), z), _mm_unpacklo_epi8(load8(pb.add(k * sb)), z))
+                        _mm_sub_epi16(
+                            _mm_unpacklo_epi8(load8(pa.add(k * sa)), z),
+                            _mm_unpacklo_epi8(load8(pb.add(k * sb)), z),
+                        )
                     };
                     acc = _mm_add_epi32(acc, hadamard_8x4([row(0), row(1), row(2), row(3)]));
                 }
@@ -177,7 +184,10 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
                 let (pa, pb) = (a.add(y * sa), b.add(y * sb));
                 // The upper four lanes are zero and add nothing.
                 let row = |k: usize| {
-                    _mm_sub_epi16(_mm_unpacklo_epi8(load4(pa.add(k * sa)), z), _mm_unpacklo_epi8(load4(pb.add(k * sb)), z))
+                    _mm_sub_epi16(
+                        _mm_unpacklo_epi8(load4(pa.add(k * sa)), z),
+                        _mm_unpacklo_epi8(load4(pb.add(k * sb)), z),
+                    )
                 };
                 acc = _mm_add_epi32(acc, hadamard_8x4([row(0), row(1), row(2), row(3)]));
             }
@@ -233,7 +243,9 @@ pub unsafe fn sa8d8(a: *const u8, sa: usize, b: *const u8, sb: usize) -> u32 {
     // passes reach at most 64 * 255, which fits 16 signed bits.
     unsafe {
         let z = _mm_setzero_si128();
-        let row = |k: usize| _mm_sub_epi16(_mm_unpacklo_epi8(load8(a.add(k * sa)), z), _mm_unpacklo_epi8(load8(b.add(k * sb)), z));
+        let row = |k: usize| {
+            _mm_sub_epi16(_mm_unpacklo_epi8(load8(a.add(k * sa)), z), _mm_unpacklo_epi8(load8(b.add(k * sb)), z))
+        };
         let r = hadamard8([row(0), row(1), row(2), row(3), row(4), row(5), row(6), row(7)]);
         // Transpose.
         let mut t = [z; 8];
@@ -437,5 +449,73 @@ pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
                 x += 1;
             }
         }
+    }
+}
+
+/// # Safety
+/// As `scalar::sub_dct4`.
+#[inline(always)]
+pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    // SAFETY: four rows of four samples are read from each block and sixteen values
+    // are written, as the caller guarantees; SSE2 is part of the x86-64 baseline.
+    unsafe {
+        let z = _mm_setzero_si128();
+        let row = |y: usize| {
+            let a = _mm_cvtsi32_si128((src.add(y * ss) as *const i32).read_unaligned());
+            let b = _mm_cvtsi32_si128((pred.add(y * ps) as *const i32).read_unaligned());
+            _mm_sub_epi16(_mm_unpacklo_epi8(a, z), _mm_unpacklo_epi8(b, z))
+        };
+        // Four values per vector (low half); the high half is ignored.
+        let fwd = |d: [__m128i; 4]| {
+            let a0 = _mm_add_epi16(d[0], d[3]);
+            let a1 = _mm_add_epi16(d[1], d[2]);
+            let a2 = _mm_sub_epi16(d[1], d[2]);
+            let a3 = _mm_sub_epi16(d[0], d[3]);
+            [
+                _mm_add_epi16(a0, a1),
+                _mm_add_epi16(_mm_slli_epi16::<1>(a3), a2),
+                _mm_sub_epi16(a0, a1),
+                _mm_sub_epi16(a3, _mm_slli_epi16::<1>(a2)),
+            ]
+        };
+        let transpose = |r: [__m128i; 4]| {
+            let t0 = _mm_unpacklo_epi16(r[0], r[1]);
+            let t1 = _mm_unpacklo_epi16(r[2], r[3]);
+            let u0 = _mm_unpacklo_epi32(t0, t1);
+            let u1 = _mm_unpackhi_epi32(t0, t1);
+            [u0, _mm_unpackhi_epi64(u0, u0), u1, _mm_unpackhi_epi64(u1, u1)]
+        };
+        let v = fwd(transpose(fwd(transpose([row(0), row(1), row(2), row(3)]))));
+        _mm_storeu_si128(out as *mut __m128i, _mm_unpacklo_epi64(v[0], v[1]));
+        _mm_storeu_si128(out.add(8) as *mut __m128i, _mm_unpacklo_epi64(v[2], v[3]));
+    }
+}
+
+/// As `scalar::quant16`.
+#[inline(always)]
+pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u32 {
+    // SAFETY: both arrays hold sixteen values; SSE2 is part of the x86-64 baseline.
+    unsafe {
+        let (vb, vs, z) = (_mm_set1_epi32(bias as i32), _mm_cvtsi32_si128(shift as i32), _mm_setzero_si128());
+        let vmax = _mm_set1_epi16(2047);
+        let mut zeros = 0u32;
+        for i in 0..2 {
+            let p = coef.as_mut_ptr().add(8 * i) as *mut __m128i;
+            let c = _mm_loadu_si128(p);
+            let m = _mm_loadu_si128(mf.as_ptr().add(8 * i) as *const __m128i);
+            let sign = _mm_srai_epi16::<15>(c);
+            // |c| as an unsigned 16-bit value (32768 for -32768).
+            let a = _mm_sub_epi16(_mm_xor_si128(c, sign), sign);
+            let (pl, ph) = (_mm_mullo_epi16(a, m), _mm_mulhi_epu16(a, m));
+            let lo = _mm_srl_epi32(_mm_add_epi32(_mm_unpacklo_epi16(pl, ph), vb), vs);
+            let hi = _mm_srl_epi32(_mm_add_epi32(_mm_unpackhi_epi16(pl, ph), vb), vs);
+            // The sums stay below 2^31 for every level that can survive the clamp
+            // (|c| * mf + bias < 2^16 * 2^14), so the signed saturating pack clamps
+            // what exceeds 16 bits to 32767 and the minimum finishes the job.
+            let l = _mm_min_epi16(_mm_packs_epi32(lo, hi), vmax);
+            _mm_storeu_si128(p, _mm_sub_epi16(_mm_xor_si128(l, sign), sign));
+            zeros += (_mm_movemask_epi8(_mm_cmpeq_epi16(l, z)) as u32).count_ones() / 2;
+        }
+        16 - zeros
     }
 }

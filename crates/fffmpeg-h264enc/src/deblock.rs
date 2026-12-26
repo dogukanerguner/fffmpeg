@@ -76,17 +76,19 @@ impl Deblock<'_> {
         // Inter macroblocks without coefficients and with one motion vector have no
         // internal edges to filter.
         let uni = st.uni.get(mbi) != 0;
-        let uniform = !intra && nz == 0 && (uni || {
-            let i8 = g.b8(mbx * 2, mby * 2);
-            let i4 = g.b4(mbx * 4, mby * 4);
-            let same = |l: usize| {
-                let r = st.refi[l].get(i8);
-                let m = st.mv[l].get(i4);
-                (0..4).all(|k| st.refi[l].get(i8 + (k & 1) + (k >> 1) * g.s8) == r)
-                    && (0..16).all(|k| st.mv[l].get(i4 + (k & 3) + (k >> 2) * g.s4) == m)
-            };
-            same(0) && same(1)
-        });
+        let uniform = !intra
+            && nz == 0
+            && (uni || {
+                let i8 = g.b8(mbx * 2, mby * 2);
+                let i4 = g.b4(mbx * 4, mby * 4);
+                let same = |l: usize| {
+                    let r = st.refi[l].get(i8);
+                    let m = st.mv[l].get(i4);
+                    (0..4).all(|k| st.refi[l].get(i8 + (k & 1) + (k >> 1) * g.s8) == r)
+                        && (0..16).all(|k| st.mv[l].get(i4 + (k & 3) + (k >> 2) * g.s4) == m)
+                };
+                same(0) && same(1)
+            });
         for dir in 0..2usize {
             let n_mbi = if dir == 0 { mbi - 1 } else { mbi - g.smb };
             for edge in 0..4usize {
@@ -121,18 +123,18 @@ impl Deblock<'_> {
                         }
                         bs = [1; 4];
                     } else {
-                    for (i, b) in bs.iter_mut().enumerate() {
-                        // Block q is in this macroblock, p across the edge.
-                        let (qx, qy) = if dir == 0 { (edge, i) } else { (i, edge) };
-                        let (pxb, pyb) = if dir == 0 { ((edge + 3) & 3, i) } else { (i, (edge + 3) & 3) };
-                        if (nz >> (qy * 4 + qx)) & 1 != 0 || (nnz >> (pyb * 4 + pxb)) & 1 != 0 {
-                            *b = 2;
-                        } else {
-                            let q = g.b4(mbx * 4 + qx, mby * 4 + qy);
-                            let p = if dir == 0 { q - 1 } else { q - g.s4 };
-                            *b = self.motion_bs(p, q);
+                        for (i, b) in bs.iter_mut().enumerate() {
+                            // Block q is in this macroblock, p across the edge.
+                            let (qx, qy) = if dir == 0 { (edge, i) } else { (i, edge) };
+                            let (pxb, pyb) = if dir == 0 { ((edge + 3) & 3, i) } else { (i, (edge + 3) & 3) };
+                            if (nz >> (qy * 4 + qx)) & 1 != 0 || (nnz >> (pyb * 4 + pxb)) & 1 != 0 {
+                                *b = 2;
+                            } else {
+                                let q = g.b4(mbx * 4 + qx, mby * 4 + qy);
+                                let p = if dir == 0 { q - 1 } else { q - g.s4 };
+                                *b = self.motion_bs(p, q);
+                            }
                         }
-                    }
                     }
                     if bs == [0; 4] {
                         continue;
@@ -179,7 +181,8 @@ impl Deblock<'_> {
                         for plane in c {
                             // SAFETY: as for luma.
                             unsafe {
-                                let pix = if dir == 0 { plane.add(2 * edge) } else { plane.offset(2 * edge as isize * cs) };
+                                let pix =
+                                    if dir == 0 { plane.add(2 * edge) } else { plane.offset(2 * edge as isize * cs) };
                                 if bs[0] == 4 {
                                     if dir == 0 {
                                         (self.dsp.loop_chroma_intra_h)(pix, cs, alpha, beta);

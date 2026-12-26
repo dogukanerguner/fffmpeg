@@ -46,6 +46,13 @@ fn entropy() -> &'static [[u16; 2]; 64] {
     })
 }
 
+/// Cost in 1/256 bit of coding `bin` with context `ctx` in its current state.
+#[inline(always)]
+pub fn bin_cost(states: &States, ctx: usize, bin: u32) -> u32 {
+    let s = states[ctx] as usize;
+    entropy()[s >> 1][(bin != (s & 1) as u32) as usize] as u32
+}
+
 /// The context variables of a slice: `pStateIdx << 1 | valMPS` each.
 pub type States = [u8; NUM_CTX];
 

@@ -113,7 +113,8 @@ unsafe fn hadamard_8x4(d: [int16x8_t; 4]) -> uint16x8_t {
     // SAFETY: register-only arithmetic.
     unsafe {
         // Vertical transform, lane by lane.
-        let (s01, d01, s23, d23) = (vaddq_s16(d[0], d[1]), vsubq_s16(d[0], d[1]), vaddq_s16(d[2], d[3]), vsubq_s16(d[2], d[3]));
+        let (s01, d01, s23, d23) =
+            (vaddq_s16(d[0], d[1]), vsubq_s16(d[0], d[1]), vaddq_s16(d[2], d[3]), vsubq_s16(d[2], d[3]));
         let r = [vaddq_s16(s01, s23), vsubq_s16(s01, s23), vaddq_s16(d01, d23), vsubq_s16(d01, d23)];
         // Transpose each 4x4 so that vector `k` holds column `k` of both blocks.
         let (t0, t1) = (vtrn1q_s16(r[0], r[1]), vtrn2q_s16(r[0], r[1]));
@@ -145,7 +146,8 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
             for y in (0..h).step_by(4) {
                 for x in (0..w).step_by(8) {
                     let (pa, pb) = (a.add(y * sa + x), b.add(y * sb + x));
-                    let row = |k: usize| vreinterpretq_s16_u16(vsubl_u8(vld1_u8(pa.add(k * sa)), vld1_u8(pb.add(k * sb))));
+                    let row =
+                        |k: usize| vreinterpretq_s16_u16(vsubl_u8(vld1_u8(pa.add(k * sa)), vld1_u8(pb.add(k * sb))));
                     acc = vpadalq_u16(acc, hadamard_8x4([row(0), row(1), row(2), row(3)]));
                 }
             }
@@ -311,9 +313,22 @@ pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
                     let v = vmlaq_n_u16(vmlsq_n_u16(af, be, 5), cd, 20);
                     vreinterpretq_s16_u16(v)
                 };
-                let lo = half(vget_low_u8(a), vget_low_u8(b), vget_low_u8(c), vget_low_u8(d), vget_low_u8(e), vget_low_u8(f));
-                let hi =
-                    half(vget_high_u8(a), vget_high_u8(b), vget_high_u8(c), vget_high_u8(d), vget_high_u8(e), vget_high_u8(f));
+                let lo = half(
+                    vget_low_u8(a),
+                    vget_low_u8(b),
+                    vget_low_u8(c),
+                    vget_low_u8(d),
+                    vget_low_u8(e),
+                    vget_low_u8(f),
+                );
+                let hi = half(
+                    vget_high_u8(a),
+                    vget_high_u8(b),
+                    vget_high_u8(c),
+                    vget_high_u8(d),
+                    vget_high_u8(e),
+                    vget_high_u8(f),
+                );
                 vst1q_s16(mid.as_mut_ptr().add(i), lo);
                 vst1q_s16(mid.as_mut_ptr().add(i + 8), hi);
                 i += 16;
@@ -340,9 +355,22 @@ pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
                     let v = vmlaq_n_u16(vmlsq_n_u16(vaddl_u8(a, f), vaddl_u8(b, e), 5), vaddl_u8(c, d), 20);
                     vqrshrun_n_s16::<5>(vreinterpretq_s16_u16(v))
                 };
-                let lo = half(vget_low_u8(a), vget_low_u8(b), vget_low_u8(c), vget_low_u8(d), vget_low_u8(e), vget_low_u8(f));
-                let hi =
-                    half(vget_high_u8(a), vget_high_u8(b), vget_high_u8(c), vget_high_u8(d), vget_high_u8(e), vget_high_u8(f));
+                let lo = half(
+                    vget_low_u8(a),
+                    vget_low_u8(b),
+                    vget_low_u8(c),
+                    vget_low_u8(d),
+                    vget_low_u8(e),
+                    vget_low_u8(f),
+                );
+                let hi = half(
+                    vget_high_u8(a),
+                    vget_high_u8(b),
+                    vget_high_u8(c),
+                    vget_high_u8(d),
+                    vget_high_u8(e),
+                    vget_high_u8(f),
+                );
                 vst1q_u8(dh.add(x), vcombine_u8(lo, hi));
                 let m = mid.as_ptr().add(x);
                 let v0 = vqrshrun_n_s16::<5>(vld1q_s16(m.add(2)));
@@ -403,5 +431,73 @@ pub fn hpel_filter(planes: &[Plane; 4], y0: isize, y1: isize) {
                 x += 1;
             }
         }
+    }
+}
+
+/// One dimension of the 4x4 forward core transform on four vectors.
+#[inline(always)]
+unsafe fn fwd4(d: [int16x4_t; 4]) -> [int16x4_t; 4] {
+    // SAFETY: NEON is always available on AArch64.
+    unsafe {
+        let a0 = vadd_s16(d[0], d[3]);
+        let a1 = vadd_s16(d[1], d[2]);
+        let a2 = vsub_s16(d[1], d[2]);
+        let a3 = vsub_s16(d[0], d[3]);
+        [vadd_s16(a0, a1), vadd_s16(vshl_n_s16::<1>(a3), a2), vsub_s16(a0, a1), vsub_s16(a3, vshl_n_s16::<1>(a2))]
+    }
+}
+
+#[inline(always)]
+unsafe fn transpose4(r: [int16x4_t; 4]) -> [int16x4_t; 4] {
+    // SAFETY: NEON is always available on AArch64.
+    unsafe {
+        let t0 = vtrn_s16(r[0], r[1]);
+        let t1 = vtrn_s16(r[2], r[3]);
+        let u0 = vtrn_s32(vreinterpret_s32_s16(t0.0), vreinterpret_s32_s16(t1.0));
+        let u1 = vtrn_s32(vreinterpret_s32_s16(t0.1), vreinterpret_s32_s16(t1.1));
+        [vreinterpret_s16_s32(u0.0), vreinterpret_s16_s32(u1.0), vreinterpret_s16_s32(u0.1), vreinterpret_s16_s32(u1.1)]
+    }
+}
+
+/// # Safety
+/// As `scalar::sub_dct4`.
+#[inline(always)]
+pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    // SAFETY: four rows of four samples are read from each block and sixteen values
+    // are written, as the caller guarantees.
+    unsafe {
+        let row = |y: usize| {
+            let a = vreinterpret_u8_u32(vdup_n_u32((src.add(y * ss) as *const u32).read_unaligned()));
+            let b = vreinterpret_u8_u32(vdup_n_u32((pred.add(y * ps) as *const u32).read_unaligned()));
+            vget_low_s16(vreinterpretq_s16_u16(vsubl_u8(a, b)))
+        };
+        let rows = [row(0), row(1), row(2), row(3)];
+        // Columns as vectors: the transform across them is the horizontal pass.
+        let h = transpose4(fwd4(transpose4(rows)));
+        let v = fwd4(h);
+        vst1q_s16(out, vcombine_s16(v[0], v[1]));
+        vst1q_s16(out.add(8), vcombine_s16(v[2], v[3]));
+    }
+}
+
+/// As `scalar::quant16`.
+#[inline(always)]
+pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u32 {
+    // SAFETY: both arrays hold sixteen values; NEON is always available on AArch64.
+    unsafe {
+        let (vb, vs, vmax) = (vdupq_n_u32(bias), vdupq_n_s32(-(shift as i32)), vdupq_n_u32(2047));
+        let mut nz = 0u32;
+        for i in 0..2 {
+            let c = vld1q_s16(coef.as_ptr().add(8 * i));
+            let m = vld1q_u16(mf.as_ptr().add(8 * i));
+            let a = vreinterpretq_u16_s16(vabsq_s16(c));
+            let lo = vminq_u32(vshlq_u32(vaddq_u32(vmull_u16(vget_low_u16(a), vget_low_u16(m)), vb), vs), vmax);
+            let hi = vminq_u32(vshlq_u32(vaddq_u32(vmull_high_u16(a, m), vb), vs), vmax);
+            let l = vreinterpretq_s16_u16(vcombine_u16(vmovn_u32(lo), vmovn_u32(hi)));
+            let sign = vshrq_n_s16::<15>(c);
+            vst1q_s16(coef.as_mut_ptr().add(8 * i), vsubq_s16(veorq_s16(l, sign), sign));
+            nz += vaddvq_u16(vshrq_n_u16::<15>(vtstq_s16(l, l))) as u32;
+        }
+        nz
     }
 }

@@ -11,7 +11,6 @@ use crate::frame::Plane;
 pub mod scalar {
     use super::Plane;
 
-
     /// Copy a `w`x`h` block.
     ///
     /// # Safety
@@ -33,7 +32,8 @@ pub mod scalar {
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
             unsafe {
-                let (pa, pb) = (std::slice::from_raw_parts(a.add(y * ss), w), std::slice::from_raw_parts(b.add(y * ss), w));
+                let (pa, pb) =
+                    (std::slice::from_raw_parts(a.add(y * ss), w), std::slice::from_raw_parts(b.add(y * ss), w));
                 let d = std::slice::from_raw_parts_mut(dst.add(y * ds), w);
                 for x in 0..w {
                     d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as u8;
@@ -51,7 +51,8 @@ pub mod scalar {
         for y in 0..h {
             // SAFETY: guaranteed by the caller.
             unsafe {
-                let (pa, pb) = (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w));
+                let (pa, pb) =
+                    (std::slice::from_raw_parts(a.add(y * sa), w), std::slice::from_raw_parts(b.add(y * sb), w));
                 let d = std::slice::from_raw_parts_mut(dst.add(y * ds), w);
                 for x in 0..w {
                     d[x] = ((pa[x] as u16 + pb[x] as u16 + 1) >> 1) as u8;
@@ -126,7 +127,10 @@ pub mod scalar {
         let mut sum = 0u32;
         for x in 0..4 {
             let (s01, d01, s23, d23) = (t[x] + t[4 + x], t[x] - t[4 + x], t[8 + x] + t[12 + x], t[8 + x] - t[12 + x]);
-            sum += (s01 + s23).unsigned_abs() + (s01 - s23).unsigned_abs() + (d01 + d23).unsigned_abs() + (d01 - d23).unsigned_abs();
+            sum += (s01 + s23).unsigned_abs()
+                + (s01 - s23).unsigned_abs()
+                + (d01 + d23).unsigned_abs()
+                + (d01 - d23).unsigned_abs();
         }
         sum >> 1
     }
@@ -157,8 +161,26 @@ pub mod scalar {
         let mut t = [[0i32; 8]; 8];
         #[inline(always)]
         fn h8(d: [i32; 8]) -> [i32; 8] {
-            let a = [d[0] + d[1], d[0] - d[1], d[2] + d[3], d[2] - d[3], d[4] + d[5], d[4] - d[5], d[6] + d[7], d[6] - d[7]];
-            let b = [a[0] + a[2], a[1] + a[3], a[0] - a[2], a[1] - a[3], a[4] + a[6], a[5] + a[7], a[4] - a[6], a[5] - a[7]];
+            let a = [
+                d[0] + d[1],
+                d[0] - d[1],
+                d[2] + d[3],
+                d[2] - d[3],
+                d[4] + d[5],
+                d[4] - d[5],
+                d[6] + d[7],
+                d[6] - d[7],
+            ];
+            let b = [
+                a[0] + a[2],
+                a[1] + a[3],
+                a[0] - a[2],
+                a[1] - a[3],
+                a[4] + a[6],
+                a[5] + a[7],
+                a[4] - a[6],
+                a[5] - a[7],
+            ];
             [b[0] + b[4], b[1] + b[5], b[2] + b[6], b[3] + b[7], b[0] - b[4], b[1] - b[5], b[2] - b[6], b[3] - b[7]]
         }
         for y in 0..8 {
@@ -212,6 +234,25 @@ pub mod scalar {
                 }
             }
         }
+    }
+
+    /// Residual of a 4x4 block followed by the forward core transform.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for 4 rows of 4 samples; `out` for 16 values.
+    #[inline(always)]
+    pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+        // SAFETY: same contract.
+        unsafe {
+            diff::<4>(src, ss, pred, ps, out);
+            crate::transform::fdct4(&mut *(out as *mut [i16; 16]));
+        }
+    }
+
+    /// Quantise sixteen coefficients in place; returns the number of non-zero levels.
+    #[inline(always)]
+    pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u32 {
+        crate::transform::quant(coef, mf, bias, shift)
     }
 
     /// Sum and sum of squares of a `w`x`h` block (for variance).
@@ -306,7 +347,36 @@ use crate::pixel_sse2 as simd;
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 use scalar as simd;
 
-pub use scalar::{copy, diff};
+pub use scalar::diff;
+
+/// Copy a `w`x`h` block.
+///
+/// # Safety
+/// As [`scalar::copy`].
+#[inline(always)]
+pub unsafe fn copy(dst: *mut u8, ds: usize, src: *const u8, ss: usize, w: usize, h: usize) {
+    // SAFETY: same contract; the fixed-size copies cover exactly `w` samples per row.
+    unsafe {
+        match w {
+            16 => {
+                for y in 0..h {
+                    *(dst.add(y * ds) as *mut [u8; 16]) = *(src.add(y * ss) as *const [u8; 16]);
+                }
+            }
+            8 => {
+                for y in 0..h {
+                    *(dst.add(y * ds) as *mut [u8; 8]) = *(src.add(y * ss) as *const [u8; 8]);
+                }
+            }
+            4 => {
+                for y in 0..h {
+                    *(dst.add(y * ds) as *mut [u8; 4]) = *(src.add(y * ss) as *const [u8; 4]);
+                }
+            }
+            _ => scalar::copy(dst, ds, src, ss, w, h),
+        }
+    }
+}
 
 /// Rounded average of two `w`x`h` blocks that share the stride `ss`.
 ///
@@ -346,6 +416,23 @@ pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h:
 pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: same contract.
     unsafe { simd::ssd(a, sa, b, sb, w, h) }
+}
+
+/// Residual of a 4x4 block followed by the forward core transform.
+///
+/// # Safety
+/// As [`scalar::sub_dct4`].
+#[inline(always)]
+pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
+    // SAFETY: same contract.
+    unsafe { simd::sub_dct4(src, ss, pred, ps, out) }
+}
+
+/// Quantise sixteen coefficients in place: `level = (|c| * mf + bias) >> shift`,
+/// at most 2047. Returns the number of non-zero levels.
+#[inline(always)]
+pub fn quant16(coef: &mut [i16; 16], mf: &[u16; 16], bias: u32, shift: u32) -> u32 {
+    simd::quant16(coef, mf, bias, shift)
 }
 
 /// SATD of one 4x4 block.
@@ -422,6 +509,41 @@ mod tests {
     }
 
     #[test]
+    fn transform_kernels_match_the_reference() {
+        let t = crate::transform::quant_tables();
+        for (seed, flat) in [(11u32, false), (12, true), (13, false)] {
+            let a = noise(64 * 8, seed, flat);
+            let b = noise(64 * 8, seed + 7, flat);
+            for off in 0..40 {
+                let (mut x, mut y) = ([0i16; 16], [0i16; 16]);
+                // SAFETY: 8 rows of 64 samples; the block is 4x4 at an offset below 60.
+                unsafe {
+                    sub_dct4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, x.as_mut_ptr());
+                    scalar::sub_dct4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, y.as_mut_ptr());
+                }
+                assert_eq!(x, y, "sub_dct4");
+                for qp in [0u32, 7, 20, 26, 33, 44, 51] {
+                    for extreme in [false, true] {
+                        let mut c = x;
+                        if extreme {
+                            c[off % 16] = i16::MIN;
+                            c[(off + 5) % 16] = i16::MAX;
+                            c[(off + 9) % 16] = -1;
+                        }
+                        let (mut p, mut q) = (c, c);
+                        let (mf, shift) = (&t.mf4[(qp % 6) as usize], 15 + qp / 6);
+                        for bias in [(1u32 << shift) / 3, (1 << shift) / 6, 1 << (shift - 1)] {
+                            let n0 = quant16(&mut p, mf, bias, shift);
+                            let n1 = scalar::quant16(&mut q, mf, bias, shift);
+                            assert_eq!((p, n0), (q, n1), "quant16 qp {qp}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn optimised_kernels_match_the_reference() {
         for (seed, flat) in [(1u32, false), (2, false), (3, true), (4, true), (5, false)] {
             let a = noise(64 * 40, seed, flat);
@@ -440,6 +562,9 @@ mod tests {
                             assert_eq!(sa8d(pa, sa, pb, sb, w, h), scalar::sa8d(pa, sa, pb, sb, w, h), "sa8d {w}x{h}");
                         }
                         let (mut d0, mut d1) = ([0u8; 16 * 16], [0u8; 16 * 16]);
+                        copy(d0.as_mut_ptr(), 16, pa, sa, w, h);
+                        scalar::copy(d1.as_mut_ptr(), 16, pa, sa, w, h);
+                        assert_eq!(d0, d1, "copy {w}x{h}");
                         avg2(d0.as_mut_ptr(), 16, pa, sa, pb, sb, w, h);
                         scalar::avg2(d1.as_mut_ptr(), 16, pa, sa, pb, sb, w, h);
                         assert_eq!(d0, d1, "avg2 {w}x{h}");

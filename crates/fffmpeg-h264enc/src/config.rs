@@ -81,6 +81,8 @@ pub struct Params {
     pub deblock_alpha: i32,
     pub deblock_beta: i32,
     pub fast_pskip: bool,
+    /// Decide between skip, intra and inter by rate-distortion cost.
+    pub rd: bool,
     pub threads: usize,
     /// Frames of look-ahead used for frame type decisions and rate control.
     pub lookahead: usize,
@@ -226,7 +228,11 @@ impl Params {
                 Rational::new(25, 1)
             }
         };
-        let time_base = if cfg.time_base.num > 0 && cfg.time_base.den > 0 { cfg.time_base } else { Rational::new(fps.den, fps.num) };
+        let time_base = if cfg.time_base.num > 0 && cfg.time_base.den > 0 {
+            cfg.time_base
+        } else {
+            Rational::new(fps.den, fps.num)
+        };
 
         let preset = opt(o, &["preset"]).unwrap_or("medium").to_ascii_lowercase();
         let pi = PRESETS
@@ -284,18 +290,31 @@ impl Params {
             qcomp: 0.6,
             aq_strength: if pi == 0 { 0.0 } else { 1.0 },
             chroma_qp_offset: 0,
-            me: [MeMethod::Dia, MeMethod::Dia, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Hex, MeMethod::Umh, MeMethod::Umh, MeMethod::Umh][pi],
+            me: [
+                MeMethod::Dia,
+                MeMethod::Dia,
+                MeMethod::Hex,
+                MeMethod::Hex,
+                MeMethod::Hex,
+                MeMethod::Hex,
+                MeMethod::Hex,
+                MeMethod::Umh,
+                MeMethod::Umh,
+                MeMethod::Umh,
+            ][pi],
             me_range: if pi >= 8 { 24 } else { 16 },
             subme: [0, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
             p8x8: pi >= 2,
             i4x4: pi >= 1,
             i8x8: pi >= 1,
             b8x8: pi >= 5,
-            trellis: [0, 0, 0, 0, 0, 1, 2, 2, 2, 2][pi],
+            // Measured: no rate-distortion gain over the dead-zone quantiser yet, so opt-in only.
+            trellis: 0,
             deblock: true,
             deblock_alpha: 0,
             deblock_beta: 0,
             fast_pskip: true,
+            rd: pi >= 2,
             threads: 0,
             lookahead: [0, 0, 10, 20, 30, 40, 50, 60, 60, 60][pi],
             mbtree: pi >= 2,
@@ -330,7 +349,8 @@ impl Params {
         if let Some(v) = num::<usize>(o, &["g", "keyint"])? {
             p.keyint = v.max(1);
         }
-        p.min_keyint = num::<usize>(o, &["keyint_min", "min-keyint"])?.unwrap_or((p.keyint / 10).max(1)).clamp(1, p.keyint);
+        p.min_keyint =
+            num::<usize>(o, &["keyint_min", "min-keyint"])?.unwrap_or((p.keyint / 10).max(1)).clamp(1, p.keyint);
         if let Some(v) = num::<i32>(o, &["sc_threshold", "scenecut"])? {
             p.scenecut = v.clamp(0, 100);
         }
@@ -366,7 +386,11 @@ impl Params {
                 "dia" | "epzs" => MeMethod::Dia,
                 "hex" => MeMethod::Hex,
                 "umh" | "esa" | "tesa" | "full" => MeMethod::Umh,
-                other => return Err(Error::arg(format!("libfffh264: unknown motion estimation method '{other}' (dia, hex, umh)"))),
+                other => {
+                    return Err(Error::arg(format!(
+                        "libfffh264: unknown motion estimation method '{other}' (dia, hex, umh)"
+                    )))
+                }
             };
         }
         if let Some(v) = num::<i32>(o, &["me_range", "merange"])? {
@@ -383,6 +407,9 @@ impl Params {
         }
         if let Some(v) = flag(o, &["mbtree"])? {
             p.mbtree = v;
+        }
+        if let Some(v) = flag(o, &["rd", "rdo"])? {
+            p.rd = v;
         }
         if let Some(v) = flag(o, &["fast-pskip", "fast_pskip"])? {
             p.fast_pskip = v;
@@ -496,7 +523,44 @@ impl Params {
         }
 
         // ---- colour
-        let c = cfg.params.color;
+        // The picture's own description, unless the caller states one.
+        let mut c = cfg.params.color;
+        let h273 = |v: &str, what: &str| -> Result<u8> {
+            Ok(match v.to_ascii_lowercase().as_str() {
+                "bt709" => 1,
+                "unknown" | "unspecified" => 2,
+                "bt470m" | "gamma22" => 4,
+                "bt470bg" | "gamma28" => 5,
+                "smpte170m" => 6,
+                "smpte240m" => 7,
+                "linear" if what == "color_trc" => 8,
+                "film" if what == "color_primaries" => 8,
+                "bt2020" if what == "color_primaries" => 9,
+                "iec61966-2-1" | "srgb" => 13,
+                "bt2020-10" => 14,
+                "bt2020-12" => 15,
+                "smpte2084" => 16,
+                "arib-std-b67" => 18,
+                "smpte432" => 12,
+                other => {
+                    other.parse::<u8>().map_err(|_| Error::arg(format!("libfffh264: unknown {what} '{other}'")))?
+                }
+            })
+        };
+        if let Some(v) = opt(o, &["color_primaries"]) {
+            c.primaries = h273(v, "color_primaries")?;
+        }
+        if let Some(v) = opt(o, &["color_trc"]) {
+            c.transfer = h273(v, "color_trc")?;
+        }
+        if let Some(v) = opt(o, &["colorspace"]) {
+            c.matrix =
+                ColorMatrix::parse(v).ok_or_else(|| Error::arg(format!("libfffh264: unknown colorspace '{v}'")))?;
+        }
+        if let Some(v) = opt(o, &["color_range"]) {
+            c.range =
+                ColorRange::parse(v).ok_or_else(|| Error::arg(format!("libfffh264: unknown color_range '{v}'")))?;
+        }
         p.colour_primaries = if c.primaries == 0 { 2 } else { c.primaries };
         p.transfer = if c.transfer == 0 { 2 } else { c.transfer };
         p.matrix = match c.matrix {
@@ -513,8 +577,8 @@ impl Params {
 
         // ---- threads
         let threads = num::<usize>(o, &["threads"])?.unwrap_or(cfg.threads);
-        p.threads =
-            if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads }.clamp(1, 64);
+        p.threads = if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads }
+            .clamp(1, 64);
 
         // ---- level
         let fs = (p.mb_w * p.mb_h) as u32;

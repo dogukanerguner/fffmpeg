@@ -166,7 +166,14 @@ fn gains8() -> [f64; 8] {
 pub fn quant_tables() -> &'static QuantTables {
     static T: OnceLock<QuantTables> = OnceLock::new();
     T.get_or_init(|| {
-        let mut t = QuantTables { mf4: [[0; 16]; 6], v4: [[0; 16]; 6], mf8: [[0; 64]; 6], v8: [[0; 64]; 6], zsad4: [0; 52], zsad8: [0; 52] };
+        let mut t = QuantTables {
+            mf4: [[0; 16]; 6],
+            v4: [[0; 16]; 6],
+            mf8: [[0; 64]; 6],
+            v8: [[0; 64]; 6],
+            zsad4: [0; 52],
+            zsad8: [0; 52],
+        };
         let g8 = gains8();
         for m in 0..6 {
             for i in 0..16 {

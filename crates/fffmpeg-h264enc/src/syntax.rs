@@ -178,7 +178,15 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16], nc: i32) {
 
 /// Write the macroblock layer of a non-skipped macroblock with CAVLC.
 /// `qp_delta` is only written when the macroblock carries it.
-pub fn write_mb_cavlc(w: &mut BitWriter, st: &MbState, md: &MbData, mbx: usize, mby: usize, env: &SliceEnv, qp_delta: i32) {
+pub fn write_mb_cavlc(
+    w: &mut BitWriter,
+    st: &MbState,
+    md: &MbData,
+    mbx: usize,
+    mby: usize,
+    env: &SliceEnv,
+    qp_delta: i32,
+) {
     let g = st.g;
     let intra_off = match env.slice_type {
         SLICE_I => 0,
@@ -305,9 +313,9 @@ pub fn write_mb_cavlc(w: &mut BitWriter, st: &MbState, md: &MbData, mbx: usize, 
 // ----------------------------------------------------------------------------------
 
 static CBF_BASE: [usize; 5] = [85, 89, 93, 97, 101];
-static SIG_BASE: [usize; 6] = [105, 120, 134, 149, 152, 402];
-static LAST_BASE: [usize; 6] = [166, 181, 195, 210, 213, 417];
-static ABS_BASE: [usize; 6] = [227, 237, 247, 257, 266, 426];
+pub(crate) static SIG_BASE: [usize; 6] = [105, 120, 134, 149, 152, 402];
+pub(crate) static LAST_BASE: [usize; 6] = [166, 181, 195, 210, 213, 417];
+pub(crate) static ABS_BASE: [usize; 6] = [227, 237, 247, 257, 266, 426];
 
 /// Significance map and levels of one block (levels in scan order; at least one is non-zero).
 /// Categories: 0 Intra16x16 DC, 1 Intra16x16 AC, 2 luma 4x4, 3 chroma DC, 4 chroma AC, 5 luma 8x8.
@@ -667,8 +675,11 @@ pub fn write_mb_cabac<S: BinSink>(
             let z = 4 * b8 + k;
             let idx = g.b4(mbx * 4 + BLK_XY[z].0 as usize, mby * 4 + BLK_XY[z].1 as usize);
             let inc = (flag(st.nnz.get(idx - 1)) + 2 * flag(st.nnz.get(idx - g.s4))) as usize;
-            let (cat, lv) =
-                if md.class == I16X16 { (1, &md.luma[16 * z + 1..16 * z + 16]) } else { (2, &md.luma[16 * z..16 * z + 16]) };
+            let (cat, lv) = if md.class == I16X16 {
+                (1, &md.luma[16 * z + 1..16 * z + 16])
+            } else {
+                (2, &md.luma[16 * z..16 * z + 16])
+            };
             let coded = st.nnz.get(idx) != 0;
             s.bin(CBF_BASE[cat] + inc, coded as u32);
             if coded {

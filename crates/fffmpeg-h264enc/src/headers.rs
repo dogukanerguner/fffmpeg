@@ -116,7 +116,7 @@ pub fn sps(p: &Params) -> Vec<u8> {
         w.put(1, 0);
     }
     w.put(1, 0); // chroma_loc_info_present_flag
-    // Timing: one tick is half a frame period.
+                 // Timing: one tick is half a frame period.
     let (mut num, mut den) = (p.fps.den.max(1) as u64, 2 * p.fps.num.max(1) as u64);
     while num > u32::MAX as u64 || den > u32::MAX as u64 {
         num = (num + 1) / 2;

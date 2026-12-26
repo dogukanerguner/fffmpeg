@@ -58,7 +58,8 @@ impl LowRes {
                     let b = std::slice::from_raw_parts(s.add(ss), 2 * w);
                     let d = std::slice::from_raw_parts_mut(planes[0].at(0, y as isize), w);
                     for x in 0..w {
-                        d[x] = ((a[2 * x] as u32 + a[2 * x + 1] as u32 + b[2 * x] as u32 + b[2 * x + 1] as u32 + 2) >> 2) as u8;
+                        d[x] = ((a[2 * x] as u32 + a[2 * x + 1] as u32 + b[2 * x] as u32 + b[2 * x + 1] as u32 + 2)
+                            >> 2) as u8;
                     }
                 }
             }
@@ -321,7 +322,10 @@ pub fn estimate(
                 let mut cands = [left[l]; 4];
                 if let Some((h, scale)) = hint {
                     let sc = |mv: [i16; 2]| {
-                        [(mv[0] as i32 * scale[l]).clamp(-2000, 2000) as i16, (mv[1] as i32 * scale[l]).clamp(-2000, 2000) as i16]
+                        [
+                            (mv[0] as i32 * scale[l]).clamp(-2000, 2000) as i16,
+                            (mv[1] as i32 * scale[l]).clamp(-2000, 2000) as i16,
+                        ]
                     };
                     cands[1] = sc(h.mv[0][i]);
                     cands[2] = sc(h.mv[0][(i + mb_w).min(n - 1)]);
