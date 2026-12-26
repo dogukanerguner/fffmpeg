@@ -32,6 +32,12 @@ pub trait Demuxer: Send {
     fn chapters(&self) -> &[Chapter] {
         &[]
     }
+    /// Tags of the programs of the container (MPEG-TS services: `service_name`,
+    /// `service_provider`) as `(program number, tags)`. They are not container tags:
+    /// like ffmpeg, a remux does not carry them into the output file's metadata.
+    fn program_metadata(&self) -> &[(u32, Metadata)] {
+        &[]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +60,11 @@ pub trait Muxer: Send {
     fn write_trailer(&mut self) -> Result<()>;
     /// Optional chapters, set before `write_header`.
     fn set_chapters(&mut self, _chapters: &[Chapter]) {}
+    /// For muxers that place the start of the file themselves (the caller does not shift
+    /// negative timestamps for them): the timestamp of the first packet of every stream
+    /// that has one queued, as (stream index, microseconds), announced once before the
+    /// first packet is written.
+    fn first_timestamps(&mut self, _firsts: &[(usize, i64)]) {}
 }
 
 /// Turns packets into frames.
@@ -183,6 +194,17 @@ impl LinkInfo {
 /// Frames emitted by a filter: `(output pad, frame)`.
 pub type FilterOutput = Vec<(usize, Frame)>;
 
+/// See [`Filter::audio_format_pref`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioFormatPref {
+    /// Packed floating point (`amix`).
+    Float,
+    /// The (packed) format of the input (`amerge`, `concat`, `acrossfade`).
+    Input,
+    /// The planar variant of the input's format (`join`).
+    InputPlanar,
+}
+
 /// A node of a filter graph.
 ///
 /// Life cycle: construct (from options) → [`Filter::configure`] once → `push` / `pull`
@@ -214,6 +236,14 @@ pub trait Filter: Send {
     /// sample format its frames will be converted to (by an encoder). A converter
     /// uses it the way libswresample uses its output format; most filters ignore it.
     fn set_output_sample_format(&mut self, _fmt: crate::sample::SampleFormat) {}
+    /// Asked before `configure` of a video filter with one input whose frames would be
+    /// converted from `input` to `want` further down the chain: can the filter deliver
+    /// `want` itself? A scaler answers yes (ffmpeg's `scale` scales and converts in one
+    /// pass, which gives the chroma planes their final size directly) and then reports
+    /// `want` as its output format; everything else leaves the conversion to the graph.
+    fn negotiate_output_pix_fmt(&mut self, _input: PixelFormat, _want: PixelFormat) -> bool {
+        false
+    }
     /// Given the format of each input, set up and return the format of each output.
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>>;
     /// Consume one frame on input `pad`; append any produced frames to `out`.
@@ -236,6 +266,50 @@ pub trait Filter: Send {
         false
     }
     /// Runtime command (`volume`, ...). Optional.
+    /// Timeline editing (`enable=`): the graph tells the filter before every frame
+    /// whether it is enabled. A filter that handles the disabled state itself (one
+    /// with several inputs, such as `overlay`) returns true; for the others the
+    /// graph passes the frames of a disabled filter through untouched.
+    fn set_enabled(&mut self, _enabled: bool) -> bool {
+        false
+    }
+    /// For a filter with several audio inputs: the input pad whose sample rate (and,
+    /// when the flag is true, channel count) input `pad` must share, like ffmpeg's
+    /// format negotiation; the graph inserts `aresample` where they differ. `None`
+    /// for a pad that is free. By default every audio input follows the first one.
+    fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
+        let first = self.inputs().iter().position(|m| *m == MediaType::Audio)?;
+        (pad != first).then_some((first, true))
+    }
+    /// The sample format ffmpeg negotiates on this filter's audio inputs; decides
+    /// what an inserted `aresample` converts to. Filters that take the frames as they
+    /// are keep the input's format by default, the others want floating point.
+    fn audio_format_pref(&self) -> AudioFormatPref {
+        if self.takes_any_sample_format() {
+            AudioFormatPref::Input
+        } else {
+            AudioFormatPref::Float
+        }
+    }
+    /// True when what the filter does depends on where ffmpeg's audio frames begin
+    /// and end (per-frame metadata, per-frame log lines, statistics that are reset
+    /// every frame): the graph then takes a frame that carries several of ffmpeg's
+    /// (see [`crate::AudioFrame::blocks`]) apart before it pushes it.
+    fn wants_source_frames(&self) -> bool {
+        false
+    }
+    /// True when the filter keeps producing frames after its inputs have ended and
+    /// must then be drained with [`Filter::pull`] until that returns `Eof` (an
+    /// endless `apad`, `loop=-1` ...), instead of a single `flush`.
+    fn has_tail(&self) -> bool {
+        false
+    }
+    /// For a source: true when it ends by itself (a `movie`, a generator with a
+    /// duration). Such a source is played to its end even after the inputs of the
+    /// graph are over; an endless one is stopped there.
+    fn is_finite_source(&self) -> bool {
+        false
+    }
     fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
         Err(Error::unsupported("filter does not accept commands"))
     }

@@ -341,6 +341,10 @@ struct Geometry {
 trait Scope: Send + 'static {
     /// Called once; returns the picture size and frame rate.
     fn setup(&mut self, rate: u32, channels: usize) -> Result<Geometry>;
+    /// Number (in frames) of the first picture relative to the first audio pts.
+    fn first_pts(&self) -> i64 {
+        0
+    }
     /// Draw one block (`rate / fps` samples; the last block of a stream may be shorter).
     /// Return `true` to emit the canvas as a video frame.
     fn draw(&mut self, block: &[Vec<f32>], canvas: &mut VideoFrame) -> bool;
@@ -419,7 +423,7 @@ impl<S: Scope> Filter for Vis<S> {
         let a = into_f32(frame)?;
         if self.start.is_none() {
             let t = pts_secs(&a).unwrap_or(0.0);
-            self.start = Some((t * self.fps.as_f64()).round() as i64);
+            self.start = Some((t * self.fps.as_f64()).round() as i64 + self.scope.first_pts());
         }
         let p = planes(&a);
         if p.len() != self.fifo.channels() {
@@ -612,6 +616,11 @@ fn wave_y(top: usize, bh: usize, v: f32) -> usize {
 }
 
 impl Scope for ShowWaves {
+    /// ffmpeg's showwaves numbers its first picture 3, whatever the rate or the
+    /// size of the audio frames is (observed; the other scopes start at 0).
+    fn first_pts(&self) -> i64 {
+        3
+    }
     fn setup(&mut self, rate: u32, channels: usize) -> Result<Geometry> {
         let fps = match self.n {
             // `n` samples per column: a frame spans n * w samples.
@@ -1782,7 +1791,7 @@ mod tests {
         for (i, v) in r.video.iter().enumerate() {
             assert_eq!((v.width, v.height, v.format), (w, h, PixelFormat::Rgba));
             assert_eq!(v.planes[0].data.len(), w * h * 4);
-            assert_eq!(v.pts, Some(i as i64), "pts of frame {i}");
+            assert_eq!(v.pts.map(|p| p - r.video[0].pts.unwrap_or(0)), Some(i as i64), "pts of frame {i}");
             assert_eq!((v.time_base.num, v.time_base.den), (fps.den, fps.num));
         }
     }
@@ -1863,8 +1872,8 @@ mod tests {
         // the first pts anchors the video timeline
         let o =
             run_graph("showwaves", "r=25", &[In { rate: R, planes: &x, start: 2 * R as i64 }], Chunk::Whole).unwrap();
-        assert_eq!(o[0].video[0].pts, Some(50));
-        assert_eq!(o[0].video[1].pts, Some(51));
+        assert_eq!(o[0].video[0].pts, Some(53));
+        assert_eq!(o[0].video[1].pts, Some(54));
         assert!(registry().make_filter("showwaves", "mode=bogus").is_err());
         assert!(registry().make_filter("showwaves", "s=0x0").is_err());
     }

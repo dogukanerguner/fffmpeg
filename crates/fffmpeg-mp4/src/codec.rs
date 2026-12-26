@@ -826,10 +826,17 @@ pub fn parse_dec3(d: &[u8]) -> Option<(u32, u16, u32)> {
 // Languages
 // ---------------------------------------------------------------------------------
 
-const MAC_LANGS: [&str; 24] = [
-    "eng", "fra", "deu", "ita", "nld", "swe", "spa", "dan", "por", "nor", "heb", "jpn", "ara", "fin", "ell", "isl",
-    "mlt", "tur", "hrv", "zho", "urd", "hin", "tha", "kor",
+/// Macintosh language codes 0..=94 as the names ffmpeg reports for them ("" = none).
+const MAC_LANGS: [&str; 95] = [
+    "eng", "fra", "ger", "ita", "dut", "sve", "spa", "dan", "por", "nor", "heb", "jpn", "ara", "fin", "gre", "ice",
+    "mlt", "tur", "hr", "chi", "urd", "hin", "tha", "kor", "lit", "pol", "hun", "est", "lav", "smi", "fo", "per",
+    "rus", "chi", "", "iri", "alb", "ron", "ces", "slk", "slv", "yid", "sr", "mac", "bul", "ukr", "bel", "uzb", "kaz",
+    "aze", "aze", "arm", "geo", "mol", "kir", "tgk", "tuk", "mon", "", "pus", "kur", "kas", "snd", "tib", "nep", "san",
+    "mar", "ben", "asm", "guj", "pa", "ori", "mal", "kan", "tam", "tel", "sin", "bur", "khm", "lao", "vie", "ind",
+    "tgl", "may", "may", "amh", "tir", "orm", "som", "swa", "kin", "run", "nya", "mlg", "epo",
 ];
+/// Macintosh language codes from 128 on.
+const MAC_LANGS_HIGH: [&str; 11] = ["wel", "baq", "cat", "lat", "que", "grn", "aym", "tat", "uig", "dzo", "jav"];
 
 /// Decode an mdhd language field (ISO 639-2/T packed, or a Macintosh language code).
 pub fn language_from_code(code: u16) -> String {
@@ -837,7 +844,12 @@ pub fn language_from_code(code: u16) -> String {
         return "und".into();
     }
     if code < 0x400 {
-        return MAC_LANGS.get(code as usize).copied().unwrap_or("und").to_string();
+        let name = match code {
+            0..=94 => MAC_LANGS[code as usize],
+            128..=138 => MAC_LANGS_HIGH[code as usize - 128],
+            _ => "",
+        };
+        return if name.is_empty() { "und" } else { name }.to_string();
     }
     let c = [((code >> 10) & 0x1f) as u8 + 0x60, ((code >> 5) & 0x1f) as u8 + 0x60, (code & 0x1f) as u8 + 0x60];
     if c.iter().all(|b| b.is_ascii_lowercase()) {
@@ -845,6 +857,17 @@ pub fn language_from_code(code: u16) -> String {
     } else {
         "und".into()
     }
+}
+
+/// The Macintosh language code QuickTime files store for a language name, when it has one.
+pub fn language_to_mac_code(lang: &str) -> Option<u16> {
+    if lang.is_empty() {
+        return None;
+    }
+    if let Some(i) = MAC_LANGS.iter().position(|l| *l == lang) {
+        return Some(i as u16);
+    }
+    MAC_LANGS_HIGH.iter().position(|l| *l == lang).map(|i| i as u16 + 128)
 }
 
 /// Pack a 3 letter language code for mdhd. Unknown / invalid → `und`.

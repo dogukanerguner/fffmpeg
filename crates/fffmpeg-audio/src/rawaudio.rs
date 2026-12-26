@@ -259,6 +259,7 @@ impl<F: Framing> Demuxer for FramedDemuxer<F> {
             time_base: self.streams[0].time_base,
             key: true,
             pos: Some(pos),
+            ..Default::default()
         })
     }
 

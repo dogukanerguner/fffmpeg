@@ -29,9 +29,20 @@ fn lists_libx264(bin: &str) -> bool {
         .is_some_and(|t| t.lines().any(|l| l.split_whitespace().nth(1) == Some("libx264")))
 }
 
+/// The build has the bridge itself: without it `-encoders` still has a `libx264` row,
+/// as a second name of another H.264 encoder, whose description it then carries.
+fn has_bridge() -> bool {
+    stdout_of(FFFMPEG, &["-hide_banner", "-encoders"]).is_some_and(|t| {
+        t.lines().any(|l| {
+            let mut w = l.split_whitespace();
+            w.nth(1) == Some("libx264") && w.next() == Some("libx264")
+        })
+    })
+}
+
 /// The bridge is compiled in and the oracle is usable (prints a note otherwise).
 fn ready() -> bool {
-    if !lists_libx264(FFFMPEG) {
+    if !has_bridge() {
         eprintln!("this build has no libx264 encoder (library not found at build time): skipping");
         return false;
     }
@@ -414,7 +425,7 @@ fn libx264_is_the_default_h264_encoder() {
 
 #[test]
 fn bad_options_are_reported() {
-    if !lists_libx264(FFFMPEG) {
+    if !has_bridge() {
         eprintln!("this build has no libx264 encoder: skipping");
         return;
     }
@@ -442,4 +453,34 @@ fn bad_options_are_reported() {
         assert!(!o.status.success(), "{opts:?} should have been rejected");
         assert!(err.contains(needle), "{opts:?}: the error does not name the problem:\n{err}");
     }
+}
+
+/// `-pass 1` writes the statistics file ffmpeg names (`<prefix>-0.log`), `-pass 2` reads it:
+/// the second pass is the stream ffmpeg makes from the same two commands.
+#[test]
+fn two_pass() {
+    if !ready() {
+        return;
+    }
+    let dir = Dir::new("twopass");
+    let clip = Clip::new(&dir, "yuv420p", "320x240", "25", 40);
+    let mut seen = Vec::new();
+    for (bin, tag) in [(FFFMPEG, "ours"), ("ffmpeg", "theirs")] {
+        let log = dir.path(&format!("{tag}-log"));
+        let out = dir.path(&format!("{tag}.mp4"));
+        let null = dir.path(&format!("{tag}-null.mp4"));
+        for (pass, target) in [("1", &null), ("2", &out)] {
+            let mut args = vec!["-y"];
+            args.extend(clip.input());
+            args.extend(["-c:v", "libx264", "-preset", "fast", "-b:v", "300k", "-threads", "1"]);
+            args.extend(["-pass", pass, "-passlogfile", &log, target.as_str()]);
+            ok(bin, &args);
+        }
+        assert!(std::fs::metadata(format!("{log}-0.log")).is_ok_and(|m| m.len() > 0), "{tag}: no statistics file");
+        seen.push(look(&out));
+    }
+    assert!(seen[0].settings.contains("rc=2pass"), "{}", seen[0].settings);
+    assert_eq!(seen[0].settings, seen[1].settings);
+    assert_eq!(seen[0].packets, seen[1].packets);
+    assert!(seen[0].stream == seen[1].stream, "the second pass differs from ffmpeg's");
 }

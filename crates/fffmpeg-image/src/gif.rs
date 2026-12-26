@@ -244,6 +244,8 @@ pub(crate) struct Screen<'a> {
     pub width: usize,
     pub height: usize,
     pub bg: u8,
+    /// Pixel aspect ratio byte (0 = not given).
+    pub aspect: u8,
     /// RGB triples.
     pub gct: Option<&'a [u8]>,
 }
@@ -283,7 +285,7 @@ pub(crate) fn parse_screen(d: &[u8]) -> Result<(Screen<'_>, usize)> {
     } else {
         None
     };
-    Ok((Screen { width, height, bg: d[11], gct }, pos))
+    Ok((Screen { width, height, bg: d[11], aspect: d[12], gct }, pos))
 }
 
 /// End offset of a run of data sub-blocks starting at `pos` (clamped to the data).
@@ -439,17 +441,18 @@ fn skip_terminated(data: &[u8]) -> bool {
     }
 }
 
-fn put_screen(out: &mut Vec<u8>, width: usize, height: usize, bg: u8, gct: Option<&[u8]>) {
+/// `aspect` is the pixel aspect ratio byte: 0 = not given, else `(aspect + 15) / 64`.
+fn put_screen(out: &mut Vec<u8>, width: usize, height: usize, bg: u8, aspect: u8, gct: Option<&[u8]>) {
     out.extend_from_slice(b"GIF89a");
     out.extend_from_slice(&(width as u16).to_le_bytes());
     out.extend_from_slice(&(height as u16).to_le_bytes());
     match gct {
         Some(t) => {
             let b = table_size_bits(t);
-            out.extend_from_slice(&[0x80 | b << 4 | b, bg, 0]);
+            out.extend_from_slice(&[0x80 | b << 4 | b, bg, aspect]);
             put_color_table(out, t);
         }
-        None => out.extend_from_slice(&[0x70, 0, 0]),
+        None => out.extend_from_slice(&[0x70, 0, aspect]),
     }
 }
 
@@ -457,13 +460,27 @@ fn put_screen(out: &mut Vec<u8>, width: usize, height: usize, bg: u8, gct: Optio
 pub(crate) fn build_packet(screen: &Screen, im: &Image) -> Vec<u8> {
     let mut out =
         Vec::with_capacity(im.data.len() + 64 + screen.gct.map_or(0, |t| t.len()) + im.lct.map_or(0, |t| t.len()));
-    put_screen(&mut out, screen.width, screen.height, screen.bg, screen.gct);
+    put_screen(&mut out, screen.width, screen.height, screen.bg, 0, screen.gct);
     if let Some(g) = &im.gce {
         put_gce(&mut out, g);
     }
     put_image(&mut out, im, im.lct);
     out.push(0x3B);
     out
+}
+
+/// The aspect byte ffmpeg writes for a sample aspect ratio: `64 * sar - 15` when that
+/// fits the byte, 0 (not given) otherwise.
+fn aspect_byte(sar: Rational) -> u8 {
+    if sar.num <= 0 || sar.den <= 0 {
+        return 0;
+    }
+    let v = 64 * sar.num as i128 / sar.den as i128 - 15;
+    if (1..=255).contains(&v) {
+        v as u8
+    } else {
+        0
+    }
 }
 
 pub(crate) fn probe_info(d: &[u8]) -> Option<(usize, usize, PixelFormat)> {
@@ -1035,7 +1052,7 @@ fn encode_picture(p: &Picture) -> Vec<u8> {
     }
     let mut data = Vec::with_capacity(pal.idx.len() / 2 + 16);
     lzw_encode(bits.max(2), &pal.idx, &mut data);
-    let screen = Screen { width: w, height: h, bg: pal.trans.unwrap_or(0), gct: Some(&pal.palette) };
+    let screen = Screen { width: w, height: h, bg: pal.trans.unwrap_or(0), aspect: 0, gct: Some(&pal.palette) };
     let image = Image {
         gce: Some(Gce { disposal, delay: 0, trans: pal.trans }),
         x: pal.x,
@@ -1208,6 +1225,12 @@ struct GifDemuxer {
     next: usize,
     streams: Vec<Stream>,
     metadata: Metadata,
+    /// Passes over the file still to come after the current one (`None`: without end).
+    /// Only `-ignore_loop 0` plays the animation as often as the file asks.
+    replays: Option<u64>,
+    /// Timestamp of the first frame of the current pass, and the length of a pass.
+    pass_start: i64,
+    pass_len: i64,
 }
 
 pub(crate) fn probe(p: &ProbeData) -> u32 {
@@ -1218,7 +1241,7 @@ pub(crate) fn probe(p: &ProbeData) -> u32 {
     }
 }
 
-pub(crate) fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
+pub(crate) fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     let data = input.read_to_end()?;
     let (screen, head_len) = parse_screen(&data)?;
     let blocks = parse_blocks(&data, head_len);
@@ -1245,6 +1268,9 @@ pub(crate) fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>
     let (w, h) = if screen.width > 0 && screen.height > 0 { (screen.width, screen.height) } else { (max_w, max_h) };
     check_dims(w, h)?;
     let mut params = CodecParameters::video(CodecId::Gif, w, h, PixelFormat::Bgra);
+    // 0 = no aspect ratio given (unknown, as ffmpeg reports it).
+    params.sar =
+        if screen.aspect != 0 { Rational::new(screen.aspect as i64 + 15, 64).reduced() } else { Rational::new(0, 1) };
     let n = frames.len() as i64;
     params.frame_rate = if frames.iter().all(|f| f.delay == frames[0].delay) {
         Rational::new(100, frames[0].delay).reduced()
@@ -1255,12 +1281,29 @@ pub(crate) fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>
     st.start_time = Some(0);
     st.duration = Some(pts);
     st.nb_frames = Some(frames.len() as u64);
-    let mut metadata = Metadata::new();
-    if let Some(l) = blocks.loop_count {
-        metadata.set("loop", l.to_string());
-    }
+    // The loop count of the file is not a tag (ffmpeg shows none); it decides how
+    // often the frames are read when the loop is not ignored: 0 is for ever.
+    let replays = if opts.get_bool("ignore_loop", true) {
+        Some(0)
+    } else {
+        match blocks.loop_count {
+            Some(0) => None,
+            Some(n) => Some(u64::from(n).saturating_sub(1)),
+            None => Some(0),
+        }
+    };
     drop(blocks);
-    Ok(Box::new(GifDemuxer { data, head_len, frames, next: 0, streams: vec![st], metadata }))
+    Ok(Box::new(GifDemuxer {
+        data,
+        head_len,
+        frames,
+        next: 0,
+        streams: vec![st],
+        metadata: Metadata::new(),
+        replays,
+        pass_start: 0,
+        pass_len: pts,
+    }))
 }
 
 impl Demuxer for GifDemuxer {
@@ -1271,10 +1314,25 @@ impl Demuxer for GifDemuxer {
         &self.metadata
     }
     fn read_packet(&mut self) -> Result<Packet> {
+        if self.next >= self.frames.len() && self.pass_len > 0 {
+            match &mut self.replays {
+                Some(0) => {}
+                Some(n) => {
+                    *n -= 1;
+                    self.next = 0;
+                    self.pass_start += self.pass_len;
+                }
+                None => {
+                    self.next = 0;
+                    self.pass_start += self.pass_len;
+                }
+            }
+        }
         let Some(f) = self.frames.get(self.next) else {
             return Err(Error::Eof);
         };
         self.next += 1;
+        let pts = self.pass_start + f.pts;
         let body = &self.data[f.start..f.end];
         let mut out = Vec::with_capacity(self.head_len + body.len() + 16);
         out.extend_from_slice(&self.data[..self.head_len]);
@@ -1289,12 +1347,13 @@ impl Demuxer for GifDemuxer {
         Ok(Packet {
             stream_index: 0,
             data: out,
-            pts: Some(f.pts),
-            dts: Some(f.pts),
+            pts: Some(pts),
+            dts: Some(pts),
             duration: f.delay,
             time_base: Rational::new(1, 100),
             key: f.key,
             pos: Some(f.start as u64),
+            ..Default::default()
         })
     }
     fn seek(&mut self, ts_us: i64) -> Result<()> {
@@ -1309,6 +1368,7 @@ impl Demuxer for GifDemuxer {
             }
         }
         self.next = best;
+        self.pass_start = 0;
         Ok(())
     }
 }
@@ -1328,6 +1388,8 @@ struct GifMuxer {
     pending: Option<(Vec<u8>, Option<i64>, i64)>,
     last_delay: u16,
     stream_size: (usize, usize),
+    /// Pixel aspect ratio byte of the logical screen descriptor (0 = not given).
+    aspect: u8,
 }
 
 pub(crate) fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
@@ -1345,6 +1407,7 @@ pub(crate) fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         pending: None,
         last_delay: 0,
         stream_size: (0, 0),
+        aspect: 0,
     }))
 }
 
@@ -1360,7 +1423,7 @@ impl GifMuxer {
             let (w, h) = if screen.width > 0 { (screen.width, screen.height) } else { self.stream_size };
             // The first packet's global table becomes the file's global table.
             self.gct = screen.gct.map(|t| t.to_vec());
-            put_screen(&mut buf, w, h, screen.bg, screen.gct);
+            put_screen(&mut buf, w, h, screen.bg, self.aspect, screen.gct);
             if self.loop_count >= 0 {
                 buf.extend_from_slice(&[0x21, 0xFF, 11]);
                 buf.extend_from_slice(b"NETSCAPE2.0");
@@ -1402,6 +1465,7 @@ impl Muxer for GifMuxer {
             )));
         }
         self.stream_size = (video[0].params.width, video[0].params.height);
+        self.aspect = aspect_byte(video[0].params.sar);
         Ok(())
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
@@ -1444,6 +1508,15 @@ impl Muxer for GifMuxer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aspect_byte_like_ffmpeg() {
+        assert_eq!(aspect_byte(Rational::new(1, 1)), 0x31);
+        assert_eq!(aspect_byte(Rational::new(0, 1)), 0);
+        assert_eq!(aspect_byte(Rational::new(4, 3)), 70);
+        assert_eq!(aspect_byte(Rational::new(1, 8)), 0);
+        assert_eq!(aspect_byte(Rational::new(100, 1)), 0);
+    }
     use crate::testutil::*;
 
     #[test]
@@ -1522,6 +1595,7 @@ mod tests {
             pending: None,
             last_delay: 0,
             stream_size: (w, h),
+            aspect: 0,
         };
         for p in packets {
             m.write_packet(p).unwrap();
@@ -1807,7 +1881,7 @@ mod tests {
         let gct: Vec<u8> = vec![10, 20, 30, 200, 40, 50, 60, 220, 90, 250, 250, 0];
         let lct: Vec<u8> = (0..8 * 3).map(|i| (i * 29 + 3) as u8).collect();
         let mut out = Vec::new();
-        put_screen(&mut out, sw, sh, 1, global_table.then_some(&gct[..]));
+        put_screen(&mut out, sw, sh, 1, 0, global_table.then_some(&gct[..]));
         out.extend_from_slice(b"\x21\xFE\x05hello\x00"); // comment extension
         let frame = |out: &mut Vec<u8>,
                      gce: Gce,
@@ -1920,16 +1994,28 @@ mod tests {
             pending: None,
             last_delay: 0,
             stream_size: (16, 16),
+            aspect: 0,
         };
         for p in &packets {
             m.write_packet(p).unwrap();
         }
         m.write_trailer().unwrap();
         let file = m.out.into_memory().unwrap();
-        let mut d = open(Input::from_memory(file, "t.gif"), &Options::new()).unwrap();
-        assert_eq!(d.metadata().get("loop"), Some("3"));
+        let mut d = open(Input::from_memory(file.clone(), "t.gif"), &Options::new()).unwrap();
+        assert_eq!(d.metadata().get("loop"), None);
         d.read_packet().unwrap();
         assert_eq!(d.read_packet().unwrap().duration, 50);
+        assert!(d.read_packet().is_err());
+        // -ignore_loop 0 reads the frames as often as the file says, on one timeline
+        let mut o = Options::new();
+        o.set("ignore_loop", "0");
+        let mut d = open(Input::from_memory(file, "t.gif"), &o).unwrap();
+        let mut pts = Vec::new();
+        while let Ok(p) = d.read_packet() {
+            pts.push(p.pts.unwrap());
+        }
+        assert_eq!(pts.len(), 6);
+        assert!(pts.windows(2).all(|w| w[0] < w[1]));
         assert!(make_encoder(&{
             let mut c = EncoderConfig::new(
                 CodecParameters::video(CodecId::Gif, 4, 4, PixelFormat::Rgb24),

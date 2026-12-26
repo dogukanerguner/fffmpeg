@@ -160,8 +160,9 @@ impl Demuxer for CueDemuxer {
     }
     fn seek(&mut self, ts_us: i64) -> Result<()> {
         let target = rescale(ts_us, Rational::MICROS, Rational::MILLIS);
-        // First cue that is still visible at (or starts after) the target.
-        self.next = self.cues.iter().position(|c| c.end > target || c.start >= target).unwrap_or(self.cues.len());
+        // Like ffmpeg: the last cue that starts at or before the target (even when it is
+        // over by then), or the first cue of the file.
+        self.next = self.cues.iter().rposition(|c| c.start <= target).unwrap_or(0);
         Ok(())
     }
 }

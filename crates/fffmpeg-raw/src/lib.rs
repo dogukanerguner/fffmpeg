@@ -16,7 +16,9 @@ pub fn register(reg: &mut Registry) {
         demuxer: Some(rawvideo::open),
         muxer: Some(rawvideo::create),
         default_video: CodecId::RawVideo,
-        codecs: &[CodecId::RawVideo],
+        // like ffmpeg's: the packets of one stream as they are, whatever the codec
+        // (`-vcodec png -f rawvideo out.png` is a common way to write one picture)
+        codecs: &[],
         ..FormatDesc::new("rawvideo", "raw video")
     });
     reg.add_format(FormatDesc {

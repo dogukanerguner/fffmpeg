@@ -44,7 +44,8 @@ pub fn register(reg: &mut Registry) {
         demuxer: Some(demux::open),
         muxer: Some(mux::create_matroska),
         default_video: CodecId::H264,
-        default_audio: CodecId::Aac,
+        // ffmpeg's choice when it is built with libvorbis (AC-3 otherwise, which has no encoder here)
+        default_audio: CodecId::Vorbis,
         default_subtitle: CodecId::Ass,
         global_header: true,
         ..FormatDesc::new("matroska", "Matroska / WebM")

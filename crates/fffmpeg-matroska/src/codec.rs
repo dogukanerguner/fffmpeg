@@ -445,6 +445,7 @@ fn raw_fourcc_to_pix(f: &[u8; 4]) -> Option<PixelFormat> {
         b"NV12" => PixelFormat::Nv12,
         b"NV21" => PixelFormat::Nv21,
         b"Y800" | b"GREY" => PixelFormat::Gray8,
+        b"RGBA" => PixelFormat::Rgba,
         _ => return None,
     })
 }
@@ -453,12 +454,13 @@ fn raw_pix_to_fourcc(p: PixelFormat) -> Option<[u8; 4]> {
     Some(*match p {
         PixelFormat::Yuv420p => b"I420",
         PixelFormat::Yuv422p => b"Y42B",
-        PixelFormat::Yuv444p => b"444P",
+        // No 444P: ffmpeg refuses yuv444p (and rgb24, gbrp, ...) as V_UNCOMPRESSED.
         PixelFormat::Yuyv422 => b"YUY2",
         PixelFormat::Uyvy422 => b"UYVY",
         PixelFormat::Nv12 => b"NV12",
         PixelFormat::Nv21 => b"NV21",
         PixelFormat::Gray8 => b"Y800",
+        PixelFormat::Rgba => b"RGBA",
         _ => return None,
     })
 }
@@ -490,6 +492,20 @@ pub struct MuxCodec {
     pub needs_inband: bool,
     pub uncompressed_fourcc: Option<[u8; 4]>,
     pub bit_depth: u32,
+}
+
+impl MuxCodec {
+    /// Placeholder for an attachment stream (which is not a track).
+    pub fn attachment() -> MuxCodec {
+        MuxCodec {
+            codec_id: "",
+            private: Vec::new(),
+            conv: MuxConv::None,
+            needs_inband: false,
+            uncompressed_fourcc: None,
+            bit_depth: 0,
+        }
+    }
 }
 
 fn bitmapinfoheader(par: &CodecParameters, fcc: [u8; 4]) -> Vec<u8> {
@@ -666,7 +682,7 @@ pub fn describe(par: &CodecParameters, webm: bool) -> Result<MuxCodec> {
         RawVideo => {
             let fcc = par.pix_fmt.and_then(raw_pix_to_fourcc).ok_or_else(|| {
                 Error::unsupported(
-                    "matroska: rawvideo is only supported for yuv420p, yuv422p, yuv444p, yuyv422, uyvy422, nv12, nv21 and gray",
+                    "matroska: rawvideo is only supported for yuv420p, yuv422p, yuyv422, uyvy422, nv12, nv21, gray and rgba",
                 )
             })?;
             m.codec_id = "V_UNCOMPRESSED";

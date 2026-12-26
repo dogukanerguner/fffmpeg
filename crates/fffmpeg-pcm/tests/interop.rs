@@ -176,7 +176,8 @@ fn caf_write() {
     we_write_ffmpeg_reads("caf", "caf", CAF_PCM, &[1, 2, 6], N);
 }
 
-/// ffmpeg's w64 muxer counts the 8-byte alignment padding as audio; we must not.
+/// ffmpeg's w64 muxer counts the 8-byte alignment padding of the data chunk as audio, and
+/// so does its demuxer: the file is the same and reads the same here.
 #[test]
 fn w64_odd_sizes() {
     need_ffmpeg!();
@@ -188,10 +189,12 @@ fn w64_odd_sizes() {
         write_file(&reg, "w64", &ours, PcmU8, &src, RATE, &Metadata::new());
         assert_eq!(std::fs::metadata(&ours).unwrap().len() % 8, 0);
         let d = read_file(&reg, &ours, None, &Options::new());
-        assert_eq!(d.stream.duration, Some(n as i64));
-        assert!(d.data == src);
+        let padded = n.div_ceil(8) * 8;
+        assert_eq!(d.stream.duration, Some(padded as i64));
+        assert!(d.data.slice(0, n) == src);
         let theirs = ffmpeg_decode(&ours, SampleFormat::U8, &[]);
-        assert!(theirs.len() >= n && theirs[..n] == native_bytes(&src)[..]);
+        assert_eq!(theirs.len(), padded);
+        assert!(theirs[..n] == native_bytes(&src)[..]);
 
         let raw = tmp.path("in.raw");
         std::fs::write(&raw, native_bytes(&src)).unwrap();

@@ -244,6 +244,7 @@ fn packets(data: &[u8]) -> Vec<Packet> {
             time_base: Rational::new(1, 48000),
             key: true,
             pos: None,
+            ..Default::default()
         })
         .collect()
 }

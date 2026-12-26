@@ -69,7 +69,7 @@ pub fn registered_output_protocols() -> Vec<&'static str> {
 /// Schemes that are also recognised without `//` (`unix:/tmp/sock`, `tcp:host:port`), as
 /// ffmpeg does. The list is closed so that Windows drive letters and odd file names are
 /// never mistaken for a protocol.
-const COLON_SCHEMES: &[&str] = &["unix", "tcp"];
+const COLON_SCHEMES: &[&str] = &["unix", "tcp", "concat"];
 
 /// The protocol that serves `url`: the scheme of `scheme://...`, or one of the few schemes
 /// that work without the slashes (`unix:path`). `None` for plain paths and `file:`.
@@ -104,6 +104,103 @@ pub struct Input {
 
 const IN_BUF: usize = 128 * 1024;
 
+/// The part of `url` after `scheme:` (ASCII case-insensitive), when it has that scheme.
+fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let (head, rest) = url.split_once(':')?;
+    head.eq_ignore_ascii_case(scheme).then_some(rest)
+}
+
+/// The `concat:` protocol: the bytes of several inputs, one after the other, as one input
+/// (`concat:a.ts|b.ts`). Seekable when every part is.
+struct ConcatReader {
+    /// (input, offset of its first byte in the whole, size)
+    parts: Vec<(Input, u64, u64)>,
+    pos: u64,
+    total: u64,
+}
+
+impl Read for ConcatReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let pos = self.pos;
+            let Some((input, start, _)) = self.parts.iter_mut().find(|(_, start, size)| pos < start + size) else {
+                return Ok(0);
+            };
+            if input.tell() != pos - *start {
+                input.seek(pos - *start).map_err(to_io)?;
+            }
+            let n = Input::read(input, buf).map_err(to_io)?;
+            if n == 0 && !buf.is_empty() {
+                // A part shorter than announced (it shrank): continue with the next one.
+                let end = self.parts.iter().map(|(_, s, z)| s + z).find(|e| *e > pos).unwrap_or(self.total);
+                self.pos = end;
+                continue;
+            }
+            self.pos += n as u64;
+            return Ok(n);
+        }
+    }
+}
+
+impl Seek for ConcatReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target = match pos {
+            SeekFrom::Start(p) => p as i128,
+            SeekFrom::Current(d) => self.pos as i128 + d as i128,
+            SeekFrom::End(d) => self.total as i128 + d as i128,
+        };
+        if target < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+        }
+        self.pos = target as u64;
+        Ok(self.pos)
+    }
+}
+
+/// The parts of a `concat:` URL that cannot seek: read one after the other.
+struct ChainReader {
+    parts: std::collections::VecDeque<Input>,
+}
+
+impl Read for ChainReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while let Some(front) = self.parts.front_mut() {
+            let n = Input::read(front, buf).map_err(to_io)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            self.parts.pop_front();
+        }
+        Ok(0)
+    }
+}
+
+fn open_concat(url: &str, list: &str, options: &Options) -> Result<Input> {
+    let names: Vec<&str> = list.split('|').filter(|n| !n.is_empty()).collect();
+    if names.is_empty() {
+        return Err(Error::arg(format!("{url}: the concat protocol needs at least one input")));
+    }
+    let mut inputs = Vec::with_capacity(names.len());
+    for name in names {
+        if strip_scheme(name, "concat").is_some() {
+            return Err(Error::arg(format!("{url}: concat inputs cannot be nested")));
+        }
+        inputs.push(Input::open_with(name, options)?);
+    }
+    if inputs.iter().all(|i| i.is_seekable() && i.size().is_some()) {
+        let mut parts = Vec::with_capacity(inputs.len());
+        let mut total = 0u64;
+        for i in inputs {
+            let size = i.size().unwrap_or(0);
+            parts.push((i, total, size));
+            total += size;
+        }
+        Ok(Input::from_seekable(Box::new(ConcatReader { parts, pos: 0, total }), Some(total), url))
+    } else {
+        Ok(Input::from_reader(Box::new(ChainReader { parts: inputs.into() }), url))
+    }
+}
+
 /// Is this URL the standard input / output pipe?
 pub fn is_pipe_url(url: &str) -> bool {
     matches!(url, "-" | "pipe:" | "pipe:0" | "pipe:1" | "/dev/stdin" | "/dev/stdout")
@@ -131,6 +228,9 @@ impl Input {
     pub fn open_with(url: &str, options: &Options) -> Result<Input> {
         if is_pipe_url(url) {
             return Ok(Input::from_reader(Box::new(io::stdin()), "pipe:0"));
+        }
+        if let Some(list) = strip_scheme(url, "concat") {
+            return open_concat(url, list, options);
         }
         if let Some(scheme) = protocol_of(url) {
             let handler = {
@@ -371,16 +471,42 @@ impl Input {
 
     /// Read up to `n` bytes (shorter at EOF).
     pub fn read_up_to(&mut self, n: usize) -> Result<Vec<u8>> {
-        let mut v = vec![0u8; n];
-        let mut done = 0;
-        while done < n {
-            let r = self.read(&mut v[done..])?;
-            if r == 0 {
+        // Neither zeroed first nor, for what is as long as an audio packet of many
+        // channels, copied through the buffer: what is buffered, then the source
+        // straight into the vector.
+        const DIRECT: usize = 32 * 1024;
+        let mut v = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| Error::invalid("allocation too large"))?;
+        while v.len() < n {
+            let want = n - v.len();
+            let avail = self.wend - self.rpos;
+            if avail > 0 {
+                let take = avail.min(want);
+                v.extend_from_slice(&self.buf[self.rpos..self.rpos + take]);
+                self.rpos += take;
+            } else if want >= DIRECT && !self.at_eof {
+                self.buf_pos += self.rpos as u64;
+                self.rpos = 0;
+                self.wend = 0;
+                let before = v.len();
+                let r = match &mut self.src {
+                    Source::File(f) => f.take(want as u64).read_to_end(&mut v),
+                    Source::Mem(c) => c.take(want as u64).read_to_end(&mut v),
+                    Source::Stream(s) => s.take(want as u64).read_to_end(&mut v),
+                    Source::Seekable(s) => s.take(want as u64).read_to_end(&mut v),
+                    Source::Null => Ok(0),
+                };
+                // what a failed read did deliver is in `v` and counts for the position
+                self.buf_pos += (v.len() - before) as u64;
+                r.map_err(|e| self.stream_error(e))?;
+                if v.len() < n {
+                    self.at_eof = true;
+                    break;
+                }
+            } else if self.fill(1)? == 0 {
                 break;
             }
-            done += r;
         }
-        v.truncate(done);
         Ok(v)
     }
 
@@ -636,6 +762,10 @@ impl Output {
     /// Like [`Output::create`], passing protocol options (`listen`, `timeout`, ...) to the
     /// protocol handler. Local files ignore them.
     pub fn create_with(url: &str, options: &Options) -> Result<Output> {
+        if url == "pipe:2" {
+            // `-progress pipe:2`: the standard error stream, unbuffered like ffmpeg's
+            return Ok(Output::from_writer(Box::new(io::stderr()), "pipe:2"));
+        }
         if let Some(scheme) = protocol_of(url) {
             let handler = {
                 let g = OUTPUT_PROTOCOLS.read().unwrap_or_else(|e| e.into_inner());
@@ -689,6 +819,10 @@ impl Output {
     }
     pub fn is_seekable(&self) -> bool {
         self.seekable
+    }
+    /// Was this made by [`Output::null`] (nothing is written anywhere)?
+    pub fn is_null(&self) -> bool {
+        matches!(self.sink, Sink::Null)
     }
     /// Current write position.
     pub fn tell(&self) -> u64 {
@@ -832,6 +966,37 @@ mod tests {
         assert!(i.read_u8().unwrap_err().is_eof());
     }
     #[test]
+    fn reads_of_up_to_a_length() {
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        // a reader that hands out a few bytes at a time, as a pipe may
+        struct Slow(std::io::Cursor<Vec<u8>>);
+        impl Read for Slow {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let n = out.len().min(40_000);
+                self.0.read(&mut out[..n])
+            }
+        }
+        for stream in [false, true] {
+            let mut i = if stream {
+                Input::from_reader(Box::new(Slow(std::io::Cursor::new(data.clone()))), "t")
+            } else {
+                Input::from_memory(data.clone(), "t")
+            };
+            let mut at = 0;
+            // short, through the buffer, straight from the source, and past the end
+            for n in [10, 5000, 98_304, 1, 40_000, 131_072, 100_000] {
+                let got = i.read_up_to(n).unwrap();
+                let want = &data[at..(at + n).min(data.len())];
+                assert!(got == want, "{n} bytes at {at}, stream {stream}");
+                at += got.len();
+                assert_eq!(i.tell(), at as u64);
+            }
+            assert_eq!(at, data.len());
+            assert!(i.read_up_to(10).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn non_seekable() {
         let data: Vec<u8> = (0..=255u8).cycle().take(300_000).collect();
         let mut i = Input::from_reader(Box::new(Cursor::new(data.clone())), "pipe");
@@ -842,6 +1007,26 @@ mod tests {
         assert_eq!(i.read_u8().unwrap(), data[250_000]);
         assert!(i.seek(0).is_err());
     }
+    #[test]
+    fn concat_protocol() {
+        let dir = std::env::temp_dir().join(format!("fffmpeg-core-concat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.bin"), dir.join("b.bin"));
+        std::fs::write(&a, b"hello ").unwrap();
+        std::fs::write(&b, b"world").unwrap();
+        let url = format!("concat:{}|{}", a.display(), b.display());
+        let mut i = Input::open(&url).unwrap();
+        assert!(i.is_seekable());
+        assert_eq!(i.size(), Some(11));
+        assert_eq!(i.read_to_end().unwrap(), b"hello world");
+        i.seek(4).unwrap();
+        assert_eq!(i.read_vec(4).unwrap(), b"o wo");
+        assert!(Input::open("concat:").is_err());
+        assert!(Input::open(&format!("concat:{}|/nonexistent/x", a.display())).is_err());
+        assert_eq!(protocol_of("concat:a.ts|b.ts").as_deref(), Some("concat"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn protocols_of_urls() {
         assert_eq!(protocol_of("tcp://127.0.0.1:9?listen").as_deref(), Some("tcp"));

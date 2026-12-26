@@ -4,6 +4,7 @@ use fffmpeg_core::Registry;
 
 mod colormatrix;
 mod fade;
+mod geq;
 mod histeq;
 mod key;
 mod lenscorrection;
@@ -18,6 +19,7 @@ pub(crate) fn take_plane(f: &mut fffmpeg_core::VideoFrame, p: usize) -> fffmpeg_
 
 pub fn register(reg: &mut Registry) {
     fade::register(reg);
+    geq::register(reg);
     vignette::register(reg);
     key::register(reg);
     colormatrix::register(reg);

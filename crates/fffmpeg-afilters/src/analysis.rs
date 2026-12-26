@@ -4,9 +4,13 @@
 //! report on stderr; the numbers are also available through public structs
 //! ([`VolumeStats`], [`AStats`], [`SilenceDetector`]).
 use crate::loudness::fmt_ts;
-use crate::util::{audio_frame, audio_inputs, desc, into_f32, lin_to_db, planes, pts_in_samples, simple, Ctx, Dsp, O};
+use crate::util::{
+    audio_frame, audio_inputs, desc, into_f32, lin_to_db, native, planes, pts_in_samples, Ctx, FrameDsp, O,
+};
+use fffmpeg_core::flog;
 use fffmpeg_core::{
-    rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational, Registry, Result,
+    rescale, AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Rational,
+    Registry, Result, SampleFormat,
 };
 use std::collections::VecDeque;
 
@@ -46,8 +50,17 @@ impl VolumeStats {
     /// Add samples (quantised to 16 bit, rounding to nearest, clipping).
     pub fn add(&mut self, x: &[f32]) {
         for &v in x {
-            let s = (v * 32768.0).round_ties_even().clamp(-32768.0, 32767.0) as i32;
+            let s = fffmpeg_core::sample::rint_clamped((v * 32768.0) as f64, -32768.0, 32767.0);
             self.histogram[(s + 32768) as usize] += 1;
+        }
+    }
+
+    /// Add 16-bit samples as they are.
+    pub fn add_s16(&mut self, x: &[i16]) {
+        let h = &mut self.histogram[..0x10000];
+        for &v in x {
+            // the sign bit flipped is the value plus 32768
+            h[(v as u16 ^ 0x8000) as usize] += 1;
         }
     }
 
@@ -120,20 +133,39 @@ impl VolumeStats {
     }
 }
 
+/// `volumedetect` measures 16-bit samples, as in ffmpeg: audio in another format is
+/// converted the way ffmpeg's graph converts it in front of the filter, counted, and
+/// goes on as 16 bits.
 struct VolumeDetect {
     stats: VolumeStats,
+    announced: bool,
 }
 
-impl Dsp for VolumeDetect {
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
-        for c in ch.iter() {
-            self.stats.add(c);
+impl FrameDsp for VolumeDetect {
+    fn setup(&mut self, _rate: u32, _channels: usize) -> Result<()> {
+        // The ffmpeg tool builds every graph once before the first frame and drops
+        // it again; that instance of volumedetect reports its empty statistics, so
+        // the log of every run starts with this line (before `Stream mapping:`).
+        if !self.announced {
+            self.announced = true;
+            flog::info("volumedetect", "n_samples: 0");
+        }
+        Ok(())
+    }
+    fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
+        // ffmpeg's volumedetect only takes 16-bit audio: anything else is converted
+        // before it (and stays converted for what follows)
+        if a.data.format() != SampleFormat::S16 {
+            a.data = a.data.convert_swr_blocks(SampleFormat::S16, &a.blocks, a.planar_float);
+        }
+        if let AudioData::S16(ch) = &a.data {
+            for c in ch {
+                self.stats.add_s16(c);
+            }
         }
     }
     fn finish(&mut self) {
-        for l in self.stats.report() {
-            eprintln!("[Parsed_volumedetect_0 @ 0x0] {l}");
-        }
+        flog::info("volumedetect", &self.stats.report().join("\n"));
     }
 }
 
@@ -141,7 +173,12 @@ impl Dsp for VolumeDetect {
 // astats
 // ---------------------------------------------------------------------------------------
 
-/// Running statistics of one channel.
+/// Bins of the level histogram behind `Entropy`.
+const ASTATS_BINS: usize = 8192;
+
+/// Running statistics of one channel. Levels (`min`, `max`, differences) are in the
+/// units of the stream's samples (integers for integer formats), the sums behind the
+/// RMS figures in full-scale units, as ffmpeg reports them.
 #[derive(Clone, Debug)]
 pub struct ChannelStats {
     pub min: f64,
@@ -171,10 +208,22 @@ pub struct ChannelStats {
     pub nb_nans: u64,
     pub nb_infs: u64,
     pub nb_denormals: u64,
+    /// Lowest windowed peak seen (sample units); NaN until a window was full.
+    pub noise_floor: f64,
+    pub noise_floor_count: u64,
+    win: Vec<f64>,
+    win_pos: usize,
+    win_full: bool,
+    peaks: std::collections::VecDeque<f64>,
+    hist: Vec<u32>,
+    /// OR / AND of all sample bit patterns and OR of their magnitudes.
+    mask: u64,
+    imask: u64,
+    amask: u64,
 }
 
 impl ChannelStats {
-    fn new() -> ChannelStats {
+    fn new(window: usize) -> ChannelStats {
         ChannelStats {
             min: f64::MAX,
             max: -f64::MAX,
@@ -203,20 +252,70 @@ impl ChannelStats {
             nb_nans: 0,
             nb_infs: 0,
             nb_denormals: 0,
+            noise_floor: f64::NAN,
+            noise_floor_count: 0,
+            win: vec![0.0; window],
+            win_pos: 0,
+            win_full: false,
+            peaks: std::collections::VecDeque::new(),
+            hist: vec![0; ASTATS_BINS],
+            mask: 0,
+            imask: !0,
+            amask: 0,
         }
     }
 
+    /// The windowed peak behind `Noise floor`, exactly as ffmpeg tracks it: a queue of
+    /// descending peak candidates that forgets a level as soon as one sample of that
+    /// level leaves the window (even when a later sample of the same level is still
+    /// inside), and that is emptied when the leaving peak leaves only the newest
+    /// sample behind. Both are visible in ffmpeg's numbers, so they are kept.
     #[inline]
-    fn update(&mut self, d: f64, mult: f64, tc_samples: u64) {
+    fn noise_update(&mut self, a: f64) {
+        let w = self.win.len();
+        if w == 0 {
+            return;
+        }
+        if self.win_full {
+            let old = self.win[self.win_pos];
+            if self.peaks.front() == Some(&old) {
+                if self.peaks.len() == 2 {
+                    self.peaks.clear();
+                } else {
+                    self.peaks.pop_front();
+                }
+            }
+        }
+        self.win[self.win_pos] = a;
+        self.win_pos += 1;
+        if self.win_pos == w {
+            self.win_pos = 0;
+            self.win_full = true;
+        }
+        while matches!(self.peaks.back(), Some(b) if *b <= a) {
+            self.peaks.pop_back();
+        }
+        self.peaks.push_back(a);
+        if self.win_full {
+            let c = self.peaks.front().copied().unwrap_or(a);
+            if self.noise_floor.is_nan() || c < self.noise_floor {
+                self.noise_floor = c;
+                self.noise_floor_count = 1;
+            } else if c == self.noise_floor {
+                self.noise_floor_count += 1;
+            }
+        }
+    }
+
+    /// `d`: the sample in its own units, `nd`: in full-scale units, `bits`: its bit
+    /// pattern (two's complement, in the width of the format).
+    #[inline]
+    fn update(&mut self, d: f64, nd: f64, bits: i64, mult: f64, tc_samples: u64) {
         if d.is_nan() {
             self.nb_nans += 1;
-            return;
-        }
-        if d.is_infinite() {
+        } else if d.is_infinite() {
             self.nb_infs += 1;
-            return;
-        }
-        if d != 0.0 && d.abs() < f32::MIN_POSITIVE as f64 {
+        } else if d != 0.0 && d.abs() < f32::MIN_POSITIVE as f64 {
             self.nb_denormals += 1;
         }
         if d < self.min {
@@ -259,9 +358,9 @@ impl ChannelStats {
             }
             self.last_non_zero = d;
         }
-        self.sigma_x += d;
-        self.sigma_x2 += d * d;
-        self.avg_sigma_x2 = self.avg_sigma_x2 * mult + (1.0 - mult) * d * d;
+        self.sigma_x += nd;
+        self.sigma_x2 += nd * nd;
+        self.avg_sigma_x2 = self.avg_sigma_x2 * mult + (1.0 - mult) * nd * nd;
         if !self.last.is_nan() {
             let diff = (d - self.last).abs();
             self.min_diff = self.min_diff.min(diff);
@@ -270,6 +369,12 @@ impl ChannelStats {
             self.diff1_sum_x2 += diff * diff;
         }
         self.last = d;
+        self.mask |= bits as u64;
+        self.imask &= bits as u64;
+        self.amask |= bits.wrapping_abs() as u64;
+        let bin = ((nd.abs() * (ASTATS_BINS - 1) as f64).round_ties_even() as usize).min(ASTATS_BINS - 1);
+        self.hist[bin] = self.hist[bin].saturating_add(1);
+        self.noise_update(a);
         if self.nb_samples >= tc_samples {
             self.max_sigma_x2 = self.max_sigma_x2.max(self.avg_sigma_x2);
             self.min_sigma_x2 = self.min_sigma_x2.min(self.avg_sigma_x2);
@@ -277,27 +382,18 @@ impl ChannelStats {
         self.nb_samples += 1;
     }
 
-    /// Runs including the one still open at the end of the stream.
+    /// The squared lengths of the runs at the extremes. A run that is still open at
+    /// the end of the stream is not counted (ffmpeg reports `-inf` for a constant).
     fn closed_runs(&self) -> (f64, f64) {
-        let mut mn = self.min_runs;
-        let mut mx = self.max_runs;
-        if self.last == self.min {
-            mn += self.min_run * self.min_run;
-        }
-        if self.last == self.max {
-            mx += self.max_run * self.max_run;
-        }
-        (mn, mx)
+        (self.min_runs, self.max_runs)
     }
 
     pub fn dc_offset(&self) -> f64 {
         self.sigma_x / self.nb_samples.max(1) as f64
     }
+    /// The peak in sample units.
     pub fn peak(&self) -> f64 {
         (-self.min).max(self.max)
-    }
-    pub fn peak_db(&self) -> f64 {
-        lin_to_db(self.peak())
     }
     pub fn rms_db(&self) -> f64 {
         lin_to_db((self.sigma_x2 / self.nb_samples.max(1) as f64).sqrt())
@@ -308,9 +404,10 @@ impl ChannelStats {
     pub fn rms_trough_db(&self) -> f64 {
         lin_to_db(self.min_sigma_x2.sqrt())
     }
-    pub fn crest_factor(&self) -> f64 {
-        if self.sigma_x2 > 0.0 {
-            self.peak() / (self.sigma_x2 / self.nb_samples as f64).sqrt()
+    /// Peak over RMS, both in full-scale units (`scale` = full scale in sample units).
+    pub fn crest_factor(&self, scale: f64) -> f64 {
+        if self.sigma_x2 != 0.0 {
+            self.peak() / scale / (self.sigma_x2 / self.nb_samples as f64).sqrt()
         } else {
             1.0
         }
@@ -334,6 +431,113 @@ impl ChannelStats {
     pub fn zero_crossings_rate(&self) -> f64 {
         self.zero_runs as f64 / self.nb_samples.max(1) as f64
     }
+    /// Entropy of the level histogram, 0 (one level) to 1.
+    pub fn entropy(&self) -> f64 {
+        let n = self.nb_samples as f64;
+        let mut e = 0.0;
+        for &c in &self.hist {
+            if c != 0 {
+                let p = c as f64 / n;
+                e += p * p.log2();
+            }
+        }
+        -e / (ASTATS_BINS as f64).log2()
+    }
+}
+
+/// The four `Bit depth` figures from the OR / AND / magnitude-OR masks of `width` bits.
+fn bit_depths(mask: u64, imask: u64, amask: u64, width: u32) -> [u32; 4] {
+    let keep = if width >= 64 { !0u64 } else { (1u64 << width) - 1 };
+    let varying = (mask ^ imask) & keep;
+    [
+        (amask & keep).count_ones(),
+        (mask & keep).count_ones(),
+        if varying == 0 { 0 } else { width - varying.trailing_zeros() },
+        varying.count_ones(),
+    ]
+}
+
+/// `printf("%f")` with C's spelling of the non-finite values.
+fn f6(v: f64) -> String {
+    if v.is_nan() {
+        "nan".to_string()
+    } else if v.is_infinite() {
+        if v > 0.0 { "inf" } else { "-inf" }.to_string()
+    } else {
+        format!("{v:.6}")
+    }
+}
+
+/// The measurements of `astats` (`measure_perchannel` / `measure_overall` flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Measure(pub u32);
+
+const MEASURES: [&str; 26] = [
+    "DC_offset",
+    "Min_level",
+    "Max_level",
+    "Min_difference",
+    "Max_difference",
+    "Mean_difference",
+    "RMS_difference",
+    "Peak_level",
+    "RMS_level",
+    "RMS_peak",
+    "RMS_trough",
+    "Crest_factor",
+    "Flat_factor",
+    "Peak_count",
+    "Bit_depth",
+    "Dynamic_range",
+    "Zero_crossings",
+    "Zero_crossings_rate",
+    "Noise_floor",
+    "Noise_floor_count",
+    "Number_of_samples",
+    "Number_of_NaNs",
+    "Number_of_Infs",
+    "Number_of_denormals",
+    "Entropy",
+    "Abs_Peak_count",
+];
+
+impl Measure {
+    pub const ALL: Measure = Measure(u32::MAX);
+    fn has(self, name: &str) -> bool {
+        MEASURES.iter().position(|m| *m == name).is_some_and(|i| self.0 & (1 << i) != 0)
+    }
+    /// Parse a flags value: names joined with `+`, a `-` removes.
+    pub fn parse(s: &str) -> Result<Measure> {
+        let mut v = 0u32;
+        let mut rest = s.trim();
+        let mut first = true;
+        while !rest.is_empty() {
+            let (neg, body) = match rest.as_bytes()[0] {
+                b'+' => (false, &rest[1..]),
+                b'-' => (true, &rest[1..]),
+                _ if first => (false, rest),
+                _ => return Err(Error::arg(format!("astats: cannot parse measure flags '{s}'"))),
+            };
+            first = false;
+            let end = body.find(['+', '-']).unwrap_or(body.len());
+            let name = &body[..end];
+            let bits = match name {
+                "all" => u32::MAX,
+                "none" => 0,
+                n => match MEASURES.iter().position(|m| *m == n) {
+                    Some(i) => 1 << i,
+                    None => return Err(Error::arg(format!("astats: unknown measure '{n}'"))),
+                },
+            };
+            if neg {
+                v &= !bits;
+            } else {
+                v |= bits;
+            }
+            rest = &body[end..];
+        }
+        Ok(Measure(v))
+    }
 }
 
 /// Time-domain statistics of an audio stream (per channel and overall), following the
@@ -343,35 +547,105 @@ pub struct AStats {
     pub channels: Vec<ChannelStats>,
     mult: f64,
     tc_samples: u64,
+    /// Full scale in sample units (1 for floating point).
+    scale: f64,
+    /// Width of a sample's bit pattern.
+    width: u32,
+    float: bool,
+    pub per_channel: Measure,
+    pub overall: Measure,
 }
 
 impl AStats {
-    /// `length` is the RMS window time constant in seconds.
+    /// `length` is the RMS window time constant in seconds. The statistics are those
+    /// of floating point samples until [`AStats::set_format`] says otherwise.
     pub fn new(rate: u32, channels: usize, length: f64) -> AStats {
         let tc = length * rate as f64;
+        let tc_samples = (tc + 0.5).floor().max(0.0) as u64;
         AStats {
-            channels: vec![ChannelStats::new(); channels],
+            channels: vec![ChannelStats::new(tc_samples as usize); channels],
             mult: if tc > 0.0 { (-1.0 / tc).exp() } else { 0.0 },
-            tc_samples: (tc + 0.5).floor().max(0.0) as u64,
+            tc_samples,
+            scale: 1.0,
+            width: 32,
+            float: true,
+            per_channel: Measure::ALL,
+            overall: Measure::ALL,
         }
+    }
+    pub fn set_format(&mut self, fmt: SampleFormat) {
+        (self.scale, self.width, self.float) = match fmt {
+            SampleFormat::S16 | SampleFormat::U8 => (i16::MAX as f64, 16, false),
+            SampleFormat::S32 => (i32::MAX as f64, 32, false),
+            SampleFormat::F64 => (1.0, 64, true),
+            _ => (1.0, 32, true),
+        };
     }
     pub fn reset(&mut self) {
+        let w = self.tc_samples as usize;
         for c in self.channels.iter_mut() {
-            *c = ChannelStats::new();
+            // the sign of the last sample survives: a crossing at the boundary counts
+            let sign = c.last_non_zero;
+            *c = ChannelStats::new(w);
+            c.last_non_zero = sign;
         }
     }
+    /// Add float samples.
     pub fn add(&mut self, ch: &[Vec<f32>]) {
+        let (m, tc) = (self.mult, self.tc_samples);
         for (st, x) in self.channels.iter_mut().zip(ch) {
             for &v in x {
-                st.update(v as f64, self.mult, self.tc_samples);
+                let d = v as f64;
+                let bits = (d * 2147483648.0).round_ties_even() as i64 as i32 as i64;
+                st.update(d, d, bits, m, tc);
+            }
+        }
+    }
+    /// Add the samples of a frame in their own format (see [`AStats::set_format`]).
+    pub fn add_data(&mut self, data: &AudioData) {
+        let (m, tc, scale) = (self.mult, self.tc_samples, self.scale);
+        match data {
+            AudioData::F32(ch) => self.add(ch),
+            AudioData::F64(ch) => {
+                for (st, x) in self.channels.iter_mut().zip(ch) {
+                    for &d in x {
+                        st.update(d, d, (d * 9223372036854775808.0).round_ties_even() as i64, m, tc);
+                    }
+                }
+            }
+            AudioData::S16(ch) => {
+                for (st, x) in self.channels.iter_mut().zip(ch) {
+                    for &v in x {
+                        st.update(v as f64, v as f64 / scale, v as i64, m, tc);
+                    }
+                }
+            }
+            AudioData::S32(ch) => {
+                for (st, x) in self.channels.iter_mut().zip(ch) {
+                    for &v in x {
+                        st.update(v as f64, v as f64 / scale, v as i64, m, tc);
+                    }
+                }
+            }
+            AudioData::U8(ch) => {
+                for (st, x) in self.channels.iter_mut().zip(ch) {
+                    for &v in x {
+                        let v = ((v as i16) - 128) << 8;
+                        st.update(v as f64, v as f64 / scale, v as i64, m, tc);
+                    }
+                }
             }
         }
     }
 
-    /// The report lines (without log prefix) in ffmpeg's layout.
-    pub fn report(&self) -> Vec<String> {
-        let mut out = Vec::new();
+    /// Every measurement as `(channel block, name, value)`: block `Some(n)` for
+    /// channel `n` (from 1), `None` for the overall block. `meta` selects the form of
+    /// the frame metadata (underscored names, everything as a number).
+    fn entries(&self, meta: bool) -> Vec<(Option<usize>, String, String)> {
+        let mut out: Vec<(Option<usize>, String, String)> = Vec::new();
         let nch = self.channels.len();
+        let scale = self.scale;
+        let db = |v: f64| lin_to_db(v / scale);
         let (mut min, mut max) = (f64::MAX, -f64::MAX);
         let (mut min_diff, mut max_diff) = (f64::MAX, 0.0f64);
         let (mut diff1, mut diff1_x2, mut sigma_x2) = (0.0, 0.0, 0.0);
@@ -380,8 +654,12 @@ impl AStats {
         let (mut min_runs, mut max_runs) = (0.0, 0.0);
         let (mut min_count, mut max_count, mut abs_count) = (0u64, 0u64, 0u64);
         let (mut nb, mut nans, mut infs, mut den) = (0u64, 0u64, 0u64, 0u64);
+        let (mut mask, mut imask, mut amask) = (0u64, !0u64, 0u64);
+        let (mut noise, mut noise_count, mut entropy) = (f64::NAN, 0u64, 0.0);
+        let name = |s: &str| if meta { s.replace(' ', "_") } else { s.to_string() };
+        let count = |v: u64| if meta { f6(v as f64) } else { v.to_string() };
         for (i, p) in self.channels.iter().enumerate() {
-            if p.nb_samples < self.tc_samples.max(1) && p.nb_samples == 0 {
+            if p.nb_samples == 0 {
                 continue;
             }
             let (mn_r, mx_r) = p.closed_runs();
@@ -403,77 +681,189 @@ impl AStats {
             nans += p.nb_nans;
             infs += p.nb_infs;
             den += p.nb_denormals;
+            mask |= p.mask;
+            imask &= p.imask;
+            amask |= p.amask;
+            if noise.is_nan() || p.noise_floor > noise {
+                noise = p.noise_floor;
+            }
+            noise_count += p.noise_floor_count;
+            let ent = p.entropy();
+            entropy += ent;
             if p.sigma_x.abs() > max_sigma_x.abs() {
                 max_sigma_x = p.sigma_x;
             }
-            out.push(format!("Channel: {}", i + 1));
-            out.push(format!("DC offset: {:.6}", p.dc_offset()));
-            out.push(format!("Min level: {:.6}", p.min));
-            out.push(format!("Max level: {:.6}", p.max));
-            out.push(format!("Min difference: {:.6}", p.min_diff));
-            out.push(format!("Max difference: {:.6}", p.max_diff));
-            out.push(format!("Mean difference: {:.6}", p.mean_difference()));
-            out.push(format!("RMS difference: {:.6}", p.rms_difference()));
-            out.push(format!("Peak level dB: {:.6}", p.peak_db()));
-            out.push(format!("RMS level dB: {:.6}", p.rms_db()));
-            out.push(format!("RMS peak dB: {:.6}", p.rms_peak_db()));
-            if p.min_sigma_x2 != 1.0 {
-                out.push(format!("RMS through dB: {:.6}", p.rms_trough_db()));
+            let c = Some(i + 1);
+            let m = self.per_channel;
+            let mut put = |flag: &str, label: &str, v: String| {
+                if m.has(flag) {
+                    out.push((c, label.to_string(), v));
+                }
+            };
+            put("DC_offset", &name("DC offset"), f6(p.dc_offset()));
+            put("Min_level", &name("Min level"), f6(p.min));
+            put("Max_level", &name("Max level"), f6(p.max));
+            put("Min_difference", &name("Min difference"), f6(p.min_diff));
+            put("Max_difference", &name("Max difference"), f6(p.max_diff));
+            put("Mean_difference", &name("Mean difference"), f6(p.mean_difference()));
+            put("RMS_difference", &name("RMS difference"), f6(p.rms_difference()));
+            put("Peak_level", if meta { "Peak_level" } else { "Peak level dB" }, f6(db(p.peak())));
+            put("RMS_level", if meta { "RMS_level" } else { "RMS level dB" }, f6(p.rms_db()));
+            put("RMS_peak", if meta { "RMS_peak" } else { "RMS peak dB" }, f6(p.rms_peak_db()));
+            if meta || p.min_sigma_x2 != 1.0 {
+                put("RMS_trough", if meta { "RMS_trough" } else { "RMS through dB" }, f6(p.rms_trough_db()));
             }
-            out.push(format!("Crest factor: {:.6}", p.crest_factor()));
-            out.push(format!("Flat factor: {:.6}", p.flat_factor()));
-            out.push(format!("Peak count: {}", p.peak_count()));
-            out.push(format!("Abs Peak count: {}", p.abs_peak_count));
-            out.push(format!("Dynamic range: {:.6}", p.dynamic_range()));
-            out.push(format!("Zero crossings: {}", p.zero_runs));
-            out.push(format!("Zero crossings rate: {:.6}", p.zero_crossings_rate()));
-            out.push(format!("Number of NaNs: {}", p.nb_nans));
-            out.push(format!("Number of Infs: {}", p.nb_infs));
-            out.push(format!("Number of denormals: {}", p.nb_denormals));
+            // (the metadata value divides the peak in sample units by the full-scale RMS)
+            put("Crest_factor", &name("Crest factor"), f6(p.crest_factor(if meta { 1.0 } else { scale })));
+            put("Flat_factor", &name("Flat factor"), f6(p.flat_factor()));
+            if meta {
+                // (the per-channel metadata value is the count of the absolute peak)
+                put("Peak_count", "Peak_count", count(p.abs_peak_count));
+            } else {
+                put("Peak_count", "Peak count", count(p.peak_count()));
+                put("Abs_Peak_count", "Abs Peak count", count(p.abs_peak_count));
+            }
+            put("Noise_floor", if meta { "Noise_floor" } else { "Noise floor dB" }, f6(db(p.noise_floor)));
+            put("Noise_floor_count", &name("Noise floor count"), count(p.noise_floor_count));
+            put("Entropy", "Entropy", f6(ent));
+            let d = bit_depths(p.mask, p.imask, p.amask, self.width);
+            if meta {
+                for (k, v) in ["Bit_depth", "Bit_depth2", "Bit_depth3", "Bit_depth4"].iter().zip(d) {
+                    put("Bit_depth", k, f6(v as f64));
+                }
+            } else {
+                put("Bit_depth", "Bit depth", format!("{}/{}/{}/{}", d[0], d[1], d[2], d[3]));
+            }
+            put("Dynamic_range", &name("Dynamic range"), f6(p.dynamic_range()));
+            put("Zero_crossings", &name("Zero crossings"), count(p.zero_runs));
+            put("Zero_crossings_rate", &name("Zero crossings rate"), f6(p.zero_crossings_rate()));
+            if self.float {
+                // (these three keep their spaces in the metadata keys)
+                put("Number_of_NaNs", "Number of NaNs", count(p.nb_nans));
+                put("Number_of_Infs", "Number of Infs", count(p.nb_infs));
+                put("Number_of_denormals", "Number of denormals", count(p.nb_denormals));
+            }
         }
         if nb == 0 {
             return out;
         }
         let per = nb as f64 / nch as f64;
-        out.push("Overall".to_string());
-        out.push(format!("DC offset: {:.6}", max_sigma_x / per));
-        out.push(format!("Min level: {min:.6}"));
-        out.push(format!("Max level: {max:.6}"));
-        out.push(format!("Min difference: {min_diff:.6}"));
-        out.push(format!("Max difference: {max_diff:.6}"));
-        out.push(format!("Mean difference: {:.6}", diff1 / (nb as f64 - nch as f64)));
-        out.push(format!("RMS difference: {:.6}", (diff1_x2 / (nb as f64 - nch as f64)).sqrt()));
-        out.push(format!("Peak level dB: {:.6}", lin_to_db((-min).max(max))));
-        out.push(format!("RMS level dB: {:.6}", lin_to_db((sigma_x2 / nb as f64).sqrt())));
-        out.push(format!("RMS peak dB: {:.6}", lin_to_db(max_s2.sqrt())));
-        if min_s2 != 1.0 {
-            out.push(format!("RMS through dB: {:.6}", lin_to_db(min_s2.sqrt())));
+        let m = self.overall;
+        // (in the metadata the last three are not under `Overall`: block 0 marks that)
+        let tail = if meta { Some(0) } else { None };
+        let mut put = |block: Option<usize>, flag: &str, label: &str, v: String| {
+            if m.has(flag) {
+                out.push((block, label.to_string(), v));
+            }
+        };
+        put(None, "DC_offset", &name("DC offset"), f6(max_sigma_x / per));
+        put(None, "Min_level", &name("Min level"), f6(min));
+        put(None, "Max_level", &name("Max level"), f6(max));
+        put(None, "Min_difference", &name("Min difference"), f6(min_diff));
+        put(None, "Max_difference", &name("Max difference"), f6(max_diff));
+        put(None, "Mean_difference", &name("Mean difference"), f6(diff1 / (nb as f64 - nch as f64)));
+        put(None, "RMS_difference", &name("RMS difference"), f6((diff1_x2 / (nb as f64 - nch as f64)).sqrt()));
+        put(None, "Peak_level", if meta { "Peak_level" } else { "Peak level dB" }, f6(db((-min).max(max))));
+        put(
+            None,
+            "RMS_level",
+            if meta { "RMS_level" } else { "RMS level dB" },
+            f6(lin_to_db((sigma_x2 / nb as f64).sqrt())),
+        );
+        put(None, "RMS_peak", if meta { "RMS_peak" } else { "RMS peak dB" }, f6(lin_to_db(max_s2.sqrt())));
+        if meta || min_s2 != 1.0 {
+            put(None, "RMS_trough", if meta { "RMS_trough" } else { "RMS through dB" }, f6(lin_to_db(min_s2.sqrt())));
         }
-        out.push(format!("Flat factor: {:.6}", lin_to_db((min_runs + max_runs) / (min_count + max_count) as f64)));
-        out.push(format!("Peak count: {:.6}", (min_count + max_count) as f64 / nch as f64));
-        out.push(format!("Abs Peak count: {:.6}", abs_count as f64 / nch as f64));
-        out.push(format!("Number of samples: {}", nb / nch as u64));
-        out.push(format!("Number of NaNs: {:.6}", nans as f64 / nch as f64));
-        out.push(format!("Number of Infs: {:.6}", infs as f64 / nch as f64));
-        out.push(format!("Number of denormals: {:.6}", den as f64 / nch as f64));
+        put(
+            None,
+            "Flat_factor",
+            &name("Flat factor"),
+            f6(lin_to_db((min_runs + max_runs) / (min_count + max_count) as f64)),
+        );
+        put(None, "Peak_count", &name("Peak count"), f6((min_count + max_count) as f64 / nch as f64));
+        put(None, "Abs_Peak_count", &name("Abs Peak count"), f6(abs_count as f64 / nch as f64));
+        put(None, "Noise_floor", if meta { "Noise_floor" } else { "Noise floor dB" }, f6(db(noise)));
+        put(None, "Noise_floor_count", &name("Noise floor count"), f6(noise_count as f64 / nch as f64));
+        put(None, "Entropy", "Entropy", f6(entropy / nch as f64));
+        let d = bit_depths(mask, imask, amask, self.width);
+        if meta {
+            for (k, v) in ["Bit_depth", "Bit_depth2", "Bit_depth3", "Bit_depth4"].iter().zip(d) {
+                put(None, "Bit_depth", k, f6(v as f64));
+            }
+        } else {
+            put(None, "Bit_depth", "Bit depth", format!("{}/{}/{}/{}", d[0], d[1], d[2], d[3]));
+        }
+        put(None, "Number_of_samples", &name("Number of samples"), count(nb / nch as u64));
+        if self.float {
+            put(tail, "Number_of_NaNs", "Number of NaNs", f6(nans as f64 / nch as f64));
+            put(tail, "Number_of_Infs", "Number of Infs", f6(infs as f64 / nch as f64));
+            put(tail, "Number_of_denormals", "Number of denormals", f6(den as f64 / nch as f64));
+        }
         out
+    }
+
+    /// The report lines (without log prefix) in ffmpeg's layout.
+    pub fn report(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut block = Some(0);
+        for (c, k, v) in self.entries(false) {
+            if c != block {
+                block = c;
+                out.push(match c {
+                    Some(n) => format!("Channel: {n}"),
+                    None => "Overall".to_string(),
+                });
+            }
+            out.push(format!("{k}: {v}"));
+        }
+        out
+    }
+
+    /// The frame metadata (`lavfi.astats.<channel>.<name>` ...) in ffmpeg's order.
+    pub fn metadata(&self) -> Vec<(String, String)> {
+        self.entries(true)
+            .into_iter()
+            .map(|(c, k, v)| {
+                let key = match c {
+                    Some(0) => format!("lavfi.astats.{k}"),
+                    Some(n) => format!("lavfi.astats.{n}.{k}"),
+                    None => format!("lavfi.astats.Overall.{k}"),
+                };
+                (key, v)
+            })
+            .collect()
     }
 }
 
 struct AStatsFilter {
     length: f64,
     reset: u64,
+    metadata: bool,
+    per_channel: Measure,
+    overall: Measure,
     frames: u64,
+    rate: u32,
+    nch: usize,
     stats: Option<AStats>,
 }
 
-impl Dsp for AStatsFilter {
+impl FrameDsp for AStatsFilter {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
-        self.stats = Some(AStats::new(rate, channels, self.length));
+        self.rate = rate;
+        self.nch = channels;
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], _ctx: &Ctx) {
-        let Some(s) = &mut self.stats else { return };
+    fn wants_source_frames(&self) -> bool {
+        self.metadata || self.reset > 0
+    }
+    fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
+        let s = self.stats.get_or_insert_with(|| {
+            let mut s = AStats::new(self.rate, self.nch, self.length);
+            s.set_format(a.data.format());
+            s.per_channel = self.per_channel;
+            s.overall = self.overall;
+            s
+        });
         if self.reset > 0 {
             if self.frames >= self.reset {
                 s.reset();
@@ -481,13 +871,16 @@ impl Dsp for AStatsFilter {
             }
             self.frames += 1;
         }
-        s.add(ch);
+        s.add_data(&a.data);
+        if self.metadata {
+            for (k, v) in s.metadata() {
+                fffmpeg_core::frame::meta_set(&mut a.metadata, &k, v);
+            }
+        }
     }
     fn finish(&mut self) {
         if let Some(s) = &self.stats {
-            for l in s.report() {
-                eprintln!("[Parsed_astats_0 @ 0x0] {l}");
-            }
+            flog::info("astats", &s.report().join("\n"));
         }
     }
 }
@@ -510,7 +903,7 @@ pub struct Silence {
 /// starts once `min_samples` consecutive samples stay strictly below `noise`.
 #[derive(Clone, Debug)]
 pub struct SilenceDetector {
-    noise: f32,
+    noise: f64,
     channels: usize,
     mono: bool,
     /// Consecutive (interleaved) samples needed.
@@ -535,7 +928,7 @@ impl SilenceDetector {
     pub fn new(channels: usize, noise: f64, min_frames: u64, mono: bool) -> SilenceDetector {
         let groups = if mono { channels } else { 1 };
         SilenceDetector {
-            noise: noise as f32,
+            noise,
             channels,
             mono,
             notify: min_frames * if mono { 1 } else { channels as u64 },
@@ -546,7 +939,10 @@ impl SilenceDetector {
         }
     }
 
-    pub fn feed(&mut self, ch: &[Vec<f32>]) {
+    /// Feed samples of any type; they are compared with the noise level as doubles
+    /// (pass the level in the units of the samples: ffmpeg scales it by the full
+    /// scale of an integer format).
+    pub fn feed<T: Copy + Into<f64>>(&mut self, ch: &[Vec<T>]) {
         let n = ch.first().map_or(0, |c| c.len());
         let noise = self.noise;
         let per_frame = if self.mono { 1 } else { self.channels as u64 };
@@ -554,7 +950,7 @@ impl SilenceDetector {
             let frame = self.pos + i as i64;
             for (c, x) in ch.iter().enumerate().take(self.channels) {
                 let g = if self.mono { c } else { 0 };
-                let v = x[i];
+                let v: f64 = x[i].into();
                 let silent = v < noise && v > -noise;
                 if silent {
                     if self.start[g].is_none() {
@@ -596,6 +992,7 @@ struct SilenceDetect {
     mono: bool,
     det: Option<SilenceDetector>,
     rate: u32,
+    channels: usize,
     /// pts (in samples) of stream position 0.
     base: Option<i64>,
 }
@@ -622,38 +1019,85 @@ impl SilenceEvent {
     }
 }
 
-impl SilenceDetect {
-    fn print(&mut self) {
-        let Some(d) = &mut self.det else { return };
-        let base = self.base.unwrap_or(0);
-        for e in d.take_events() {
-            eprintln!("[silencedetect @ 0x0] {}", e.line(base, self.rate));
+impl SilenceEvent {
+    /// The per-frame metadata ffmpeg sets for this event: `(key, value)` pairs.
+    pub fn metadata(&self, base: i64, rate: u32) -> Vec<(String, String)> {
+        let rate = rate.max(1) as f64;
+        let key = |name: &str, channel: Option<usize>| match channel {
+            Some(c) => format!("lavfi.{name}.{}", c + 1),
+            None => format!("lavfi.{name}"),
+        };
+        match *self {
+            SilenceEvent::Start { channel, at } => {
+                vec![(key("silence_start", channel), fmt_ts((base + at) as f64 / rate))]
+            }
+            SilenceEvent::End { channel, start, at } => vec![
+                (key("silence_end", channel), fmt_ts((base + at) as f64 / rate)),
+                (key("silence_duration", channel), fmt_ts((at - start) as f64 / rate)),
+            ],
         }
     }
 }
 
-impl Dsp for SilenceDetect {
+impl SilenceDetect {
+    /// Log the new events and, when there is a frame, set its metadata.
+    fn report(&mut self, mut meta: Option<&mut Option<Box<fffmpeg_core::Metadata>>>) {
+        let Some(d) = &mut self.det else { return };
+        let base = self.base.unwrap_or(0);
+        for e in d.take_events() {
+            if let Some(m) = meta.as_deref_mut() {
+                for (k, v) in e.metadata(base, self.rate) {
+                    fffmpeg_core::frame::meta_set(m, &k, v);
+                }
+            }
+            flog::info("silencedetect", &e.line(base, self.rate));
+        }
+    }
+}
+
+impl FrameDsp for SilenceDetect {
+    /// The events are attached to the frame they are found in, so the frames must be
+    /// ffmpeg's.
+    fn wants_source_frames(&self) -> bool {
+        true
+    }
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
         self.rate = rate;
-        let min = (self.duration * rate as f64).round().max(0.0) as u64;
-        self.det = Some(SilenceDetector::new(channels, self.noise, min.max(1), self.mono));
+        self.channels = channels;
         Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f32>], ctx: &Ctx) {
+    fn run(&mut self, a: &mut AudioFrame, ctx: &Ctx) {
         if self.base.is_none() {
             let p = ctx.pts.map(|p| rescale(p, ctx.tb, Rational::new(1, self.rate.max(1) as i64))).unwrap_or(ctx.pos);
             self.base = Some(p - ctx.pos);
         }
-        if let Some(d) = &mut self.det {
-            d.feed(ch);
+        if self.det.is_none() {
+            // ffmpeg compares in the sample format of the stream, with the noise
+            // level scaled to the full scale of an integer format
+            let noise = match a.data.format() {
+                SampleFormat::S16 => self.noise * i16::MAX as f64,
+                SampleFormat::S32 => self.noise * i32::MAX as f64,
+                _ => self.noise,
+            };
+            let min = (self.duration * self.rate as f64).round().max(0.0) as u64;
+            self.det = Some(SilenceDetector::new(self.channels, noise, min.max(1), self.mono));
         }
-        self.print();
+        if let Some(d) = &mut self.det {
+            match &a.data {
+                AudioData::S16(ch) => d.feed(ch),
+                AudioData::S32(ch) => d.feed(ch),
+                AudioData::F32(ch) => d.feed(ch),
+                AudioData::F64(ch) => d.feed(ch),
+                AudioData::U8(_) => {}
+            }
+        }
+        self.report(Some(&mut a.metadata));
     }
     fn finish(&mut self) {
         if let Some(d) = &mut self.det {
             d.finish();
         }
-        self.print();
+        self.report(None);
     }
 }
 
@@ -840,6 +1284,20 @@ impl SilenceRemove {
         }
     }
 
+    /// Append the samples `range` of every channel (the first at stream position `pos`).
+    fn emit_block(&mut self, pos: i64, planes: &[Vec<f32>], range: std::ops::Range<usize>, out: &mut FilterOutput) {
+        let len = self.out_buf.first().map_or(0, |c| c.len());
+        if self.copy_ts && len > 0 && self.out_pos + len as i64 != pos {
+            self.flush_out(out);
+        }
+        if self.out_buf.first().map_or(true, |c| c.is_empty()) {
+            self.out_pos = pos;
+        }
+        for (b, c) in self.out_buf.iter_mut().zip(planes) {
+            b.extend_from_slice(&c[range.clone()]);
+        }
+    }
+
     fn flush_out(&mut self, out: &mut FilterOutput) {
         let n = self.out_buf.first().map_or(0, |c| c.len());
         if n == 0 {
@@ -918,11 +1376,13 @@ impl SilenceRemove {
         }
     }
 
-    fn step(&mut self, pos: i64, sample: &[f32], out: &mut FilterOutput) {
-        // channel activity against both thresholds
+    /// Channel activity of sample `i` against both thresholds: whether the start
+    /// counts it as sound, and whether the stop counts it as silence.
+    #[inline]
+    fn detect(&mut self, planes: &[Vec<f32>], i: usize) -> (bool, bool) {
         let (mut any_start, mut all_start, mut any_stop, mut all_stop) = (false, true, false, true);
-        for (l, v) in self.levels.iter_mut().zip(sample) {
-            let lev = l.push(*v);
+        for (l, c) in self.levels.iter_mut().zip(planes) {
+            let lev = l.push(c[i]);
             let a = lev > self.start_threshold;
             let b = lev > self.stop_threshold;
             any_start |= a;
@@ -933,6 +1393,10 @@ impl SilenceRemove {
         let start_active = if self.start_all { all_start } else { any_start };
         // stop_mode=all: every channel must be silent; any: one silent channel suffices
         let stop_silent = if self.stop_all { !any_stop } else { !all_stop };
+        (start_active, stop_silent)
+    }
+
+    fn step(&mut self, pos: i64, sample: &[f32], (start_active, stop_silent): (bool, bool), out: &mut FilterOutput) {
         let mut phase = self.phase;
         loop {
             match phase {
@@ -1068,12 +1532,37 @@ impl Filter for SilenceRemove {
         let p = planes(&a);
         let n = a.samples();
         let mut s = vec![0f32; self.channels];
-        for i in 0..n {
-            for (d, c) in s.iter_mut().zip(p) {
-                *d = c[i];
+        let mut i = 0;
+        // samples `run..i` are sound that is copied: they go out together
+        let mut run = 0;
+        while i < n {
+            if self.phase == Phase::Copy && self.stop_periods == 0 {
+                // nothing is looked for any more: the rest passes in blocks
+                self.emit_block(self.pos, p, i..n, out);
+                self.pos += (n - i) as i64;
+                run = n;
+                break;
             }
-            self.step(self.pos, &s, out);
+            let found = self.detect(p, i);
+            if self.phase == Phase::Copy && !found.1 {
+                // sound while copying: what `step` does with it, without the call
+                self.gap_len = 0;
+                self.sound_seen = true;
+            } else {
+                if run < i {
+                    self.emit_block(self.pos - (i - run) as i64, p, run..i, out);
+                }
+                run = i + 1;
+                for (d, c) in s.iter_mut().zip(p) {
+                    *d = c[i];
+                }
+                self.step(self.pos, &s, found, out);
+            }
             self.pos += 1;
+            i += 1;
+        }
+        if run < n {
+            self.emit_block(self.pos - (n - run) as i64, p, run..n, out);
         }
         self.flush_out(out);
         Ok(())
@@ -1157,34 +1646,41 @@ fn make_silenceremove(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 fn make_volumedetect(_o: &Options) -> Result<Box<dyn Filter>> {
-    simple(VolumeDetect { stats: VolumeStats::new() })
+    native(VolumeDetect { stats: VolumeStats::new(), announced: false })
 }
 
 fn make_astats(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
-    simple(AStatsFilter {
+    let measure = |keys: &[&str]| match o.raw(keys) {
+        Some(v) => Measure::parse(&v),
+        None => Ok(Measure::ALL),
+    };
+    native(AStatsFilter {
         length: o.num_in(&["length"], 0.05, 0.0, 10.0)?,
         reset: o.int_in(&["reset"], 0, 0, i32::MAX as i64)? as u64,
+        metadata: o.flag(&["metadata"], false),
+        per_channel: measure(&["measure_perchannel"])?,
+        overall: measure(&["measure_overall"])?,
         frames: 0,
+        rate: 0,
+        nch: 0,
         stats: None,
     })
 }
 
 fn make_silencedetect(o: &Options) -> Result<Box<dyn Filter>> {
     let o = O(o);
-    let noise = match o.raw(&["noise", "n"]) {
-        None => 0.001,
-        Some(v) => crate::util::parse_gain(v)?,
-    };
+    let noise = o.num(&["noise", "n"], 0.001)?;
     if !(noise >= 0.0) {
         return Err(Error::arg("silencedetect: noise tolerance must not be negative"));
     }
-    simple(SilenceDetect {
+    native(SilenceDetect {
         noise,
         duration: o.secs(&["duration", "d"])?.unwrap_or(2.0).max(0.0),
         mono: o.flag(&["mono", "m"], false),
         det: None,
         rate: 0,
+        channels: 0,
         base: None,
     })
 }
@@ -1195,10 +1691,16 @@ pub fn register(reg: &mut Registry) {
         "astats",
         "Time domain statistics about the audio (report on stderr)",
         "A->A",
-        &[],
+        &["length", "metadata", "reset", "measure_perchannel", "measure_overall"],
         make_astats,
     ));
-    reg.add_filter(desc("silencedetect", "Detect silence (report on stderr)", "A->A", &[], make_silencedetect));
+    reg.add_filter(desc(
+        "silencedetect",
+        "Detect silence (report on stderr)",
+        "A->A",
+        &["noise", "duration", "mono"],
+        make_silencedetect,
+    ));
     reg.add_filter(desc("silenceremove", "Remove silence", "A->A", &[], make_silenceremove));
 }
 
@@ -1324,8 +1826,12 @@ mod tests {
         assert!(ours.len() >= 60, "report too short: {}", ours.len());
         for (k, v) in &ours {
             let t = theirs.iter().find(|(tk, _)| tk == k).unwrap_or_else(|| panic!("ffmpeg has no '{k}'"));
+            if v.contains('/') {
+                assert_eq!(v, &t.1, "{k}");
+                continue;
+            }
             let (a, b): (f64, f64) = (v.parse().unwrap(), t.1.parse().unwrap());
-            assert!((a - b).abs() <= 2e-6 * b.abs().max(1.0), "{k}: ours {v}, ffmpeg {}", t.1);
+            assert!(a == b || (a - b).abs() <= 2e-6 * b.abs().max(1.0), "{k}: ours {v}, ffmpeg {}", t.1);
         }
         // and the lines appear in ffmpeg's order
         let order: Vec<&String> =
@@ -1340,9 +1846,9 @@ mod tests {
         let mut s = AStats::new(rate, 1, 0.05);
         s.add(&[x.clone()]);
         let c = &s.channels[0];
-        assert!((c.peak_db() + 6.0206).abs() < 1e-3);
+        assert!((lin_to_db(c.peak()) + 6.0206).abs() < 1e-3);
         assert!((c.rms_db() + 9.0309).abs() < 1e-3);
-        assert!((c.crest_factor() - 2f64.sqrt()).abs() < 1e-3);
+        assert!((c.crest_factor(1.0) - 2f64.sqrt()).abs() < 1e-3);
         assert!(c.dc_offset().abs() < 1e-6);
         assert_eq!(c.nb_samples, 48000);
         assert!((1999..=2001).contains(&c.zero_runs), "{}", c.zero_runs);
@@ -1350,20 +1856,150 @@ mod tests {
         let sq: Vec<f32> = (0..4800).map(|i| if (i / 100) % 2 == 0 { 0.7 } else { -0.7 }).collect();
         let mut s = AStats::new(rate, 1, 0.05);
         s.add(&[sq]);
-        assert!((s.channels[0].flat_factor() - 40.0).abs() < 1e-6, "{}", s.channels[0].flat_factor());
+        // (47 closed runs of 100; the one still open at the end is not counted, as in ffmpeg)
+        assert!((s.channels[0].flat_factor() - 39.817132).abs() < 1e-6, "{}", s.channels[0].flat_factor());
         assert_eq!(s.channels[0].peak_count(), 4800);
-        // NaN / Inf are counted, not propagated
+        // NaN / Inf are counted (and, as in ffmpeg, take part in the sums)
         let mut s = AStats::new(rate, 1, 0.05);
         s.add(&[vec![0.1, f32::NAN, f32::INFINITY, -0.2]]);
-        assert_eq!((s.channels[0].nb_nans, s.channels[0].nb_infs, s.channels[0].nb_samples), (1, 1, 2));
+        assert_eq!((s.channels[0].nb_nans, s.channels[0].nb_infs, s.channels[0].nb_samples), (1, 1, 4));
         assert!(s.report().iter().any(|l| l == "Number of NaNs: 1"));
+        assert!(s.report().iter().any(|l| l == "DC offset: nan"));
         // reset option: statistics restart every N frames
-        let mut f = AStatsFilter { length: 0.05, reset: 1, frames: 0, stats: None };
+        let mut f = AStatsFilter {
+            length: 0.05,
+            reset: 1,
+            metadata: false,
+            per_channel: Measure::ALL,
+            overall: Measure::ALL,
+            frames: 0,
+            rate: 0,
+            nch: 0,
+            stats: None,
+        };
         f.setup(rate, 1).unwrap();
         let ctx = Ctx { rate, pos: 0, t: 0.0, pts: None, tb: Rational::new(1, rate as i64) };
-        f.run(&mut [vec![0.9; 10]], &ctx);
-        f.run(&mut [vec![0.1; 10]], &ctx);
+        f.run(&mut AudioFrame::new(AudioData::F32(vec![vec![0.9; 10]]), rate), &ctx);
+        f.run(&mut AudioFrame::new(AudioData::F32(vec![vec![0.1; 10]]), rate), &ctx);
         assert!((f.stats.as_ref().unwrap().channels[0].max - 0.1).abs() < 1e-7);
+    }
+
+    /// The statistics ffmpeg 8 added, on 16-bit samples: values observed on ffmpeg.
+    #[test]
+    fn astats_integer_statistics() {
+        let stats = |x: &[i16], rate: u32| {
+            let mut s = AStats::new(rate, 1, 0.01);
+            s.set_format(SampleFormat::S16);
+            s.add_data(&AudioData::S16(vec![x.to_vec()]));
+            s
+        };
+        let line = |s: &AStats, key: &str| {
+            let r = s.report();
+            let l = r.iter().find(|l| l.starts_with(key)).unwrap_or_else(|| panic!("no {key}"));
+            l[key.len() + 2..].to_string()
+        };
+        // levels in sample units, dB against 32767
+        let x: Vec<i16> = [16384, -3, 5].repeat(10);
+        let s = stats(&x, 1000);
+        assert_eq!(line(&s, "DC offset"), "0.166692");
+        assert_eq!(line(&s, "Min level"), "-3.000000");
+        assert_eq!(line(&s, "Max difference"), "16387.000000");
+        assert_eq!(line(&s, "Peak level dB"), "-6.020335");
+        assert_eq!(line(&s, "RMS level dB"), "-10.791547");
+        assert_eq!(line(&s, "Crest factor"), "1.732051");
+        assert_eq!(line(&s, "Noise floor dB"), "-80.766309");
+        assert_eq!(line(&s, "Noise floor count"), "7");
+        assert_eq!(line(&s, "Entropy"), "0.070638");
+        assert_eq!(line(&s, "Bit depth"), "4/15/16/15");
+        assert_eq!(line(&s, "Dynamic range"), "80.766574");
+        assert!(!s.report().iter().any(|l| l.starts_with("Number of NaNs")));
+        // bit depth: magnitude bits / used bits / span above the lowest varying bit / varying bits
+        for (x, want) in [
+            (vec![100i16, -100], "3/14/13/13"),
+            (vec![1000, 1000], "6/6/0/0"),
+            (vec![5, 7, -3], "3/16/15/14"),
+            (vec![-1, -2, -4], "3/16/16/2"),
+            (vec![0x7f00, 0x0100], "7/7/7/6"),
+            (vec![-32768, 32767, 1], "16/16/16/16"),
+        ] {
+            assert_eq!(line(&stats(&x.repeat(20), 1000), "Bit depth"), want, "{x:?}");
+        }
+        // the noise floor: lowest windowed peak, with ffmpeg's way of forgetting levels
+        let nf = |x: &[i16]| {
+            let s = stats(x, 1000);
+            (s.channels[0].noise_floor, s.channels[0].noise_floor_count)
+        };
+        let with = |head: &[i16], tail: &[i16]| [head, tail].concat();
+        assert_eq!(nf(&[100; 14]), (100.0, 5));
+        assert_eq!(nf(&with(&[100; 15], &with(&[10], &[100; 14]))), (10.0, 1));
+        assert_eq!(nf(&[100, 90, 80, 70, 60, 50, 40, 30, 20, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110]), (60.0, 2));
+        assert_eq!(nf(&with(&[40, 30, 20, 30, 9, 8, 7, 6, 5, 4], &[0, 0, 0, 0])), (9.0, 3));
+        assert_eq!(nf(&with(&[90, 20, 30, 40, 50, 60, 70, 80, 85, 5], &[1; 9])), (5.0, 1));
+        assert_eq!(nf(&with(&[90, 20, 30, 40, 50, 60, 70, 80, 90, 5], &[1])), (1.0, 1));
+        assert!(nf(&[5; 9]).0.is_nan());
+        // metadata keys, in ffmpeg's order
+        let keys: Vec<String> = s.metadata().into_iter().map(|(k, _)| k).collect();
+        let want = [
+            "1.DC_offset",
+            "1.Min_level",
+            "1.Max_level",
+            "1.Min_difference",
+            "1.Max_difference",
+            "1.Mean_difference",
+            "1.RMS_difference",
+            "1.Peak_level",
+            "1.RMS_level",
+            "1.RMS_peak",
+            "1.RMS_trough",
+            "1.Crest_factor",
+            "1.Flat_factor",
+            "1.Peak_count",
+            "1.Noise_floor",
+            "1.Noise_floor_count",
+            "1.Entropy",
+            "1.Bit_depth",
+            "1.Bit_depth2",
+            "1.Bit_depth3",
+            "1.Bit_depth4",
+            "1.Dynamic_range",
+            "1.Zero_crossings",
+            "1.Zero_crossings_rate",
+            "Overall.DC_offset",
+            "Overall.Min_level",
+            "Overall.Max_level",
+            "Overall.Min_difference",
+            "Overall.Max_difference",
+            "Overall.Mean_difference",
+            "Overall.RMS_difference",
+            "Overall.Peak_level",
+            "Overall.RMS_level",
+            "Overall.RMS_peak",
+            "Overall.RMS_trough",
+            "Overall.Flat_factor",
+            "Overall.Peak_count",
+            "Overall.Abs_Peak_count",
+            "Overall.Noise_floor",
+            "Overall.Noise_floor_count",
+            "Overall.Entropy",
+            "Overall.Bit_depth",
+            "Overall.Bit_depth2",
+            "Overall.Bit_depth3",
+            "Overall.Bit_depth4",
+            "Overall.Number_of_samples",
+        ];
+        assert_eq!(keys, want.iter().map(|k| format!("lavfi.astats.{k}")).collect::<Vec<_>>());
+        // float streams add the NaN / Inf / denormal counts, the overall ones without `Overall`
+        let mut f = AStats::new(1000, 1, 0.01);
+        f.add(&[vec![0.75, 0.1].repeat(10)]);
+        assert_eq!(line(&f, "Bit depth"), "15/15/28/15");
+        let keys: Vec<String> = f.metadata().into_iter().map(|(k, _)| k).collect();
+        assert!(keys.contains(&"lavfi.astats.1.Number of NaNs".to_string()));
+        assert_eq!(keys.last().unwrap(), "lavfi.astats.Number of denormals");
+        // measure flags
+        assert_eq!(Measure::parse("none").unwrap(), Measure(0));
+        assert!(Measure::parse("Peak_level+RMS_level").unwrap().has("RMS_level"));
+        assert!(!Measure::parse("all-Entropy").unwrap().has("Entropy"));
+        assert!(Measure::parse("Loudness").is_err());
     }
 
     #[test]
@@ -1431,12 +2067,12 @@ mod tests {
     fn measurement_filters_pass_audio_through() {
         let rate = 48000;
         let input: Vec<Vec<f32>> = (0..3).map(|c| program(c + 50, rate, 20000)).collect();
-        for (n, a) in [
-            ("volumedetect", ""),
-            ("astats", ""),
-            ("astats", "length=0.5:reset=2:metadata=1"),
-            ("silencedetect", "n=0.1:d=0.01"),
-        ] {
+        // volumedetect works on 16-bit integers, and hands those on (as ffmpeg's does)
+        let r = run("volumedetect", "", rate, &input, Chunk::Whole);
+        for (a, b) in r.planes.iter().zip(&input) {
+            assert!(max_abs_diff(a, b) <= 1.0 / 32768.0);
+        }
+        for (n, a) in [("astats", ""), ("astats", "length=0.5:reset=2:metadata=1"), ("silencedetect", "n=0.1:d=0.01")] {
             let r = run_chunk_invariant(n, a, rate, &input);
             assert_eq!(r.planes, input, "{n} must not change the audio");
         }

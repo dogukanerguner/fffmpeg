@@ -1,5 +1,6 @@
 //! Decoded media: video pictures and audio sample blocks.
 use crate::error::{Error, Result};
+use crate::options::Metadata;
 use crate::pixfmt::{ColorInfo, PixelFormat};
 use crate::rational::Rational;
 use crate::sample::{AudioData, SampleFormat};
@@ -54,6 +55,9 @@ pub struct VideoFrame {
     pub color: ColorInfo,
     /// Sample (pixel) aspect ratio; 0/1 or 1/1 = square.
     pub sar: Rational,
+    /// Per-frame metadata set by analysis filters (`lavfi.scene_score`, ...). `None`
+    /// for the usual frame without any.
+    pub metadata: Option<Box<Metadata>>,
 }
 
 impl VideoFrame {
@@ -78,6 +82,7 @@ impl VideoFrame {
             pict_type: PictureType::Unknown,
             color: ColorInfo::UNSPECIFIED,
             sar: Rational::new(1, 1),
+            metadata: None,
         }
     }
 
@@ -179,6 +184,9 @@ impl VideoFrame {
         self.key = src.key;
         self.pict_type = src.pict_type;
         self.sar = src.sar;
+        if src.metadata.is_some() || self.metadata.is_some() {
+            self.metadata = src.metadata.clone();
+        }
         if self.format.is_yuv() == src.format.is_yuv() {
             self.color = src.color;
         } else {
@@ -315,6 +323,8 @@ pub struct AudioFrame {
     /// the resampler. Its conversion to 16-bit integers depends on that on AArch64
     /// (see [`AudioData::convert_swr_blocks`]).
     pub planar_float: bool,
+    /// Per-frame metadata set by analysis filters (`lavfi.astats...`); usually `None`.
+    pub metadata: Option<Box<Metadata>>,
 }
 
 impl AudioFrame {
@@ -329,6 +339,7 @@ impl AudioFrame {
             int_gain: 1.0,
             blocks: Vec::new(),
             planar_float: false,
+            metadata: None,
         }
     }
     pub fn silence(format: SampleFormat, channels: usize, samples: usize, sample_rate: u32) -> AudioFrame {
@@ -360,7 +371,35 @@ pub enum Frame {
     Audio(AudioFrame),
 }
 
+/// Set `key` in a frame's metadata dictionary (creating it on first use).
+pub fn meta_set(slot: &mut Option<Box<Metadata>>, key: &str, value: impl Into<String>) {
+    let m = slot.get_or_insert_with(Default::default);
+    let value = value.into();
+    if let Some(e) = m.0.iter_mut().find(|(k, _)| k == key) {
+        e.1 = value;
+    } else {
+        m.0.push((key.to_string(), value));
+    }
+}
+
 impl Frame {
+    /// The frame's metadata dictionary, if it has one.
+    pub fn metadata(&self) -> Option<&Metadata> {
+        match self {
+            Frame::Video(v) => v.metadata.as_deref(),
+            Frame::Audio(a) => a.metadata.as_deref(),
+        }
+    }
+    pub fn metadata_slot(&mut self) -> &mut Option<Box<Metadata>> {
+        match self {
+            Frame::Video(v) => &mut v.metadata,
+            Frame::Audio(a) => &mut a.metadata,
+        }
+    }
+    /// Set one metadata entry (exact key match; an existing entry is replaced in place).
+    pub fn set_meta(&mut self, key: &str, value: impl Into<String>) {
+        meta_set(self.metadata_slot(), key, value)
+    }
     pub fn pts(&self) -> Option<i64> {
         match self {
             Frame::Video(v) => v.pts,

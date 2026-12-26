@@ -1,0 +1,656 @@
+# Second round: the contracts wrappers and scripts depend on. Exit statuses, the lines
+# they grep for, frame timing (-r, -fps_mode, -vsync), stream copy windows, option
+# spelling variants. Same format as corpus.txt.
+
+# ======================================================================== exit statuses
+@rc-missing-input [rc] +anyrc stdout
+ffmpeg -hide_banner -i $IN/nosuch.mp4 out.mp4 2>/dev/null; echo rc=$?
+
+@rc-missing-second-input [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav -i $IN/nosuch.wav out.wav 2>/dev/null; echo rc=$?; ls
+
+@rc-missing-input-lines [rc] +anyrc stdout
+ffmpeg -hide_banner -i nosuch.mp4 out.mp4 2>&1 | sed -E 's/@ 0x[0-9a-f]+/@ PTR/' | tail -3
+
+@rc-directory-as-input [rc] +anyrc stdout
+mkdir d; ffmpeg -hide_banner -i d out.mp4 2>/dev/null; echo rc=$?
+
+@rc-empty-file-input [rc] +anyrc stdout
+: > empty.mp4; ffmpeg -hide_banner -i empty.mp4 out.mkv 2>/dev/null; echo rc=$?
+
+@rc-garbage-input [rc] +anyrc stdout
+head -c 5000 /dev/urandom > junk.mp4; ffmpeg -hide_banner -i junk.mp4 out.mkv 2>&1 | grep -c "Invalid data found when processing input"; echo rc=${PIPESTATUS[0]}
+
+@rc-text-as-wav [rc] +anyrc stdout
+echo hello > x.wav; ffmpeg -hide_banner -i x.wav out.flac 2>/dev/null; echo rc=$?
+
+@rc-unknown-option [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav -nosuchoption 1 out.wav 2>&1 | tail -2; echo rc=${PIPESTATUS[0]}; ls
+
+@rc-unknown-flag-last [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav out.wav -bogus 2>&1 | tail -2; echo rc=${PIPESTATUS[0]}
+
+@rc-missing-argument [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav out.wav -ar 2>&1 | tail -2; echo rc=${PIPESTATUS[0]}
+
+@rc-missing-i-argument [rc] +anyrc stdout
+ffmpeg -hide_banner -i 2>&1 | tail -2; echo rc=${PIPESTATUS[0]}
+
+@rc-unknown-encoder [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -c:v nosuchcodec out.mp4 2>&1 | sed -E 's/@ 0x[0-9a-f]+/@ PTR/' | tail -4; echo rc=${PIPESTATUS[0]}
+
+@rc-unknown-audio-encoder [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -acodec nosuchcodec out.mp4 2>&1 | grep -c "Unknown encoder 'nosuchcodec'"; echo rc=${PIPESTATUS[0]}
+
+@rc-unknown-decoder [rc] +anyrc stdout
+ffmpeg -hide_banner -y -c:v nosuchcodec -i $IN/src.mp4 out.mkv 2>&1 | grep -c "Unknown decoder 'nosuchcodec'"; echo rc=${PIPESTATUS[0]}
+
+@rc-unknown-filter [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -vf nosuchfilter out.mp4 2>&1 | sed -E 's/@ 0x[0-9a-f]+/@ PTR/' | tail -3; echo rc=${PIPESTATUS[0]}
+
+@rc-unknown-filter-complex [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -filter_complex "[0:v]nosuchfilter[v]" -map "[v]" out.mp4 2>/dev/null; echo rc=$?
+
+@rc-unknown-muxer [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav -f nosuchformat out.bin 2>&1 | sed -E 's/@ 0x[0-9a-f]+/@ PTR/' | tail -4; echo rc=${PIPESTATUS[0]}
+
+@rc-unknown-demuxer [rc] +anyrc stdout
+ffmpeg -hide_banner -y -f nosuchformat -i $IN/audio.wav out.wav 2>&1 | sed -E 's/@ 0x[0-9a-f]+/@ PTR/' | tail -3; echo rc=${PIPESTATUS[0]}
+
+@rc-no-extension [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav outfile 2>&1 | grep -c "Unable to choose an output format for 'outfile'"; echo rc=${PIPESTATUS[0]}
+
+@rc-output-dir-missing [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav nodir/out.wav 2>&1 | grep -c "No such file or directory"; echo rc=${PIPESTATUS[0]}
+
+@rc-map-missing-stream [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav -map 0:v out.mkv 2>&1 | tail -4; echo rc=${PIPESTATUS[0]}
+
+@rc-map-missing-optional [rc] probe:out.mkv
+ffmpeg -hide_banner -y -i $IN/audio.wav -map 0:v? -map 0:a out.mkv
+
+@rc-map-bad-file [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav -map 3:0 out.mkv 2>&1 | tail -4; echo rc=${PIPESTATUS[0]}
+
+@rc-map-missing-audio-index [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -map 0:a:1 out.mkv 2>/dev/null; echo rc=$?
+
+@rc-map-missing-label [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -filter_complex "[0:v]null[v]" -map "[x]" out.mkv 2>&1 | grep -c "Output with label 'x' does not exist in any defined filter graph"; echo rc=${PIPESTATUS[0]}
+
+@rc-fc-missing-input-stream [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav -filter_complex "[0:v]null[v]" -map "[v]" out.mkv 2>&1 | grep -c "matches no streams"; echo rc=${PIPESTATUS[0]}
+
+@rc-bad-ss [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav -ss abc out.wav 2>&1 | tail -3; echo rc=${PIPESTATUS[0]}
+
+@rc-bad-t [rc] +anyrc stdout
+ffmpeg -hide_banner -y -t xyz -i $IN/audio.wav out.wav 2>&1 | grep -c "Invalid duration for option t: xyz"; echo rc=${PIPESTATUS[0]}
+
+@rc-bad-size [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -s 12ab out.mp4 2>/dev/null; echo rc=$?
+
+@rc-no-output [rc] +anyrc stdout
+ffmpeg -hide_banner -i $IN/audio.wav 2>&1 | tail -1; echo rc=${PIPESTATUS[0]}
+
+@rc-no-args [rc] +anyrc stdout
+ffmpeg -hide_banner 2>&1 | tail -1; echo rc=${PIPESTATUS[0]}
+
+@rc-n-existing [rc] +anyrc stdout
+echo keep > out.wav; ffmpeg -hide_banner -n -i $IN/audio.wav out.wav 2>&1 | tail -2; echo rc=${PIPESTATUS[0]}; cat out.wav
+
+@rc-no-y-existing-nostdin [rc] +anyrc stdout
+echo keep > out.wav; ffmpeg -hide_banner -nostdin -i $IN/audio.wav out.wav 2>&1 | tail -2; echo rc=${PIPESTATUS[0]}; cat out.wav
+
+@rc-no-y-existing-devnull [rc] +anyrc stdout
+echo keep > out.wav; ffmpeg -hide_banner -i $IN/audio.wav out.wav < /dev/null 2>&1 | tail -2; echo rc=${PIPESTATUS[0]}; cat out.wav
+
+@rc-n-second-output-exists [rc] +anyrc stdout
+echo keep > b.wav; ffmpeg -hide_banner -n -i $IN/audio.wav a.wav b.wav 2>/dev/null; echo rc=$?; cat b.wav
+
+@rc-ss-past-end [rc] +anyrc stdout
+ffmpeg -hide_banner -y -ss 100 -i $IN/src.mp4 -c copy out.mkv 2>/dev/null; echo rc=$?
+
+@rc-ss-past-end-audio [rc] +anyrc stdout
+ffmpeg -hide_banner -y -ss 100 -i $IN/audio.wav out.flac 2>&1 | grep -c "Output file is empty, nothing was encoded"; echo rc=${PIPESTATUS[0]}
+
+@rc-filter-bad-arg [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav -af volume=abc out.wav 2>/dev/null; echo rc=$?
+
+@rc-scale-bad-expr [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -vf scale=abc:-1 -an out.mkv 2>/dev/null; echo rc=$?
+
+@rc-r-with-vfr [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -r 15 -vsync vfr -an out.mkv 2>&1 | tail -3 | sed -E 's/@ 0x[0-9a-f]+/@ PTR/'; echo rc=${PIPESTATUS[0]}
+
+@rc-bad-loglevel [rc] +anyrc stdout
+ffmpeg -v nosuchlevel -i $IN/audio.wav -f null - 2>&1 | tail -2; echo rc=${PIPESTATUS[0]}
+
+@rc-copy-into-wrong-container [rc] +anyrc stdout
+ffmpeg -hide_banner -y -i $IN/src.mp4 -c copy out.wav 2>/dev/null; echo rc=$?
+
+@rc-success [rc] stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav out.flac 2>/dev/null; echo rc=$?
+
+@rc-xerror-ok [rc] stdout
+ffmpeg -hide_banner -y -xerror -i $IN/src.mp4 -f null - 2>/dev/null; echo rc=$?
+
+@rc-quiet-is-silent-on-error [rc] +anyrc stdout
+ffmpeg -v quiet -i nosuch.mp4 out.mp4 2>&1 | wc -c | tr -d ' '
+
+@rc-error-level-prints-error [rc] +anyrc stdout
+ffmpeg -v error -i nosuch.mp4 out.mp4 2>&1 | grep -c "No such file or directory"
+
+@rc-level-flag-prefix [rc] +anyrc stdout
+ffmpeg -v level+error -i nosuch.mp4 out.mp4 2>&1 | sed -E 's/@ 0x[0-9a-f]+/@ PTR/'
+
+@rc-trailing-options [rc] stdout
+ffmpeg -hide_banner -y -i $IN/audio.wav out.flac -ar 8000 2>&1 | grep -c "Trailing option(s) found in the command: may be ignored."; ffprobe -v error -show_entries stream=sample_rate -of csv=p=0 out.flac
+
+# ======================================================================== frame rate conversion
+@rate-r-15 [rate] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -r 15 -c:v libx264 -an out.mp4
+
+@rate-r-50 [rate] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -r 50 -c:v libx264 -an out.mp4
+
+@rate-r-ntsc [rate] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -r 30000/1001 -c:v libx264 -an out.mp4
+
+@rate-r-ntsc-name [rate] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -r ntsc -c:v libx264 -an out.mp4
+
+@rate-r-24-from-30 [rate] lossy:out.mp4
+ffmpeg -y -i $IN/long.mp4 -t 4 -r 24 -c:v libx264 -an out.mp4
+
+@rate-r-12-5 [rate] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -r 12.5 -c:v libx264 -an out.mp4
+
+@rate-r-1-images [rate] files
+ffmpeg -y -i $IN/src.mp4 -r 1 f_%02d.png
+
+@rate-r-2-images-jpg [rate] files
+ffmpeg -y -i $IN/src.mp4 -r 2 -q:v 3 f_%02d.jpg
+
+@rate-r-5-count [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -r 5 -an out.mkv; ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.mkv
+
+@rate-r-60-count [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -r 60 -an -c:v mjpeg out.mkv; ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.mkv
+
+@rate-r-with-vf [rate] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf scale=320:-2 -r 10 -c:v libx264 -an out.mp4
+
+@rate-r-with-fps-filter [rate] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vf fps=10 -r 20 -c:v libx264 -an out.mp4
+
+@rate-fps-filter-tb [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf fps=10 -an out.mp4; ffprobe -v error -select_streams v -count_packets -show_entries stream=time_base,r_frame_rate,avg_frame_rate,nb_read_packets,duration -of csv=p=0 out.mp4
+
+@rate-mp4-time-base-25 [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an out.mp4; ffprobe -v error -select_streams v -show_entries stream=time_base,r_frame_rate,avg_frame_rate -of csv=p=0 out.mp4
+
+@rate-mp4-time-base-30 [rate] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -t 2 -an out.mp4; ffprobe -v error -select_streams v -show_entries stream=time_base,r_frame_rate,avg_frame_rate -of csv=p=0 out.mp4
+
+@rate-mkv-time-base [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an out.mkv; ffprobe -v error -select_streams v -show_entries stream=time_base,r_frame_rate,avg_frame_rate -of csv=p=0 out.mkv
+
+@rate-setpts-half-mp4 [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "setpts=0.5*PTS" -an out.mp4; ffprobe -v error -select_streams v -count_packets -show_entries stream=r_frame_rate,nb_read_packets,duration -of csv=p=0 out.mp4
+
+@rate-setpts-double-mp4 [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "setpts=2*PTS" -an out.mp4; ffprobe -v error -select_streams v -count_packets -show_entries stream=r_frame_rate,nb_read_packets,duration -of csv=p=0 out.mp4
+
+@rate-setpts-double-r [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "setpts=2*PTS" -r 25 -an out.mp4; ffprobe -v error -select_streams v -count_packets -show_entries stream=r_frame_rate,nb_read_packets,duration -of csv=p=0 out.mp4
+
+@rate-setpts-half-images [rate] files
+ffmpeg -y -i $IN/src.mp4 -vf "setpts=0.25*PTS" f_%03d.png
+
+@rate-passthrough [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "setpts=0.5*PTS" -fps_mode passthrough -an -c:v mjpeg out.mkv; ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.mkv
+
+@rate-vsync-0-select [rate] files
+ffmpeg -y -i $IN/src.mp4 -vf "select=not(mod(n\,25))" -vsync 0 f_%02d.png
+
+@rate-vsync-vfr-select [rate] files
+ffmpeg -y -i $IN/src.mp4 -vf "select=not(mod(n\,20))" -vsync vfr f_%02d.png
+
+@rate-fps-mode-vfr-select [rate] files
+ffmpeg -y -i $IN/src.mp4 -vf "select=not(mod(n\,20))" -fps_mode vfr f_%02d.png
+
+@rate-select-no-vsync-images [rate] files
+ffmpeg -y -i $IN/src.mp4 -vf "select=not(mod(n\,50))" f_%02d.png
+
+@rate-select-cfr-mp4 [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select=not(mod(n\,5))" -fps_mode cfr -an out.mp4; ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.mp4
+
+@rate-select-vfr-mp4 [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select=not(mod(n\,5))" -an out.mp4; ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.mp4
+
+@rate-fpsmax [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -fpsmax 10 -an out.mp4; ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.mp4
+
+@rate-fpsmax-above [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -fpsmax 60 -an out.mp4; ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.mp4
+
+@rate-gif-r [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -r 5 -vf scale=160:-1 out.gif; ffprobe -v error -count_packets -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.gif
+
+@rate-y4m-r [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -r 10 -vf scale=160:90 out.y4m; head -c 60 out.y4m | head -1 | cut -d' ' -f1-4; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.y4m
+
+@rate-rawvideo-r [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -r 5 -vf scale=160:90 -pix_fmt gray -f rawvideo out.raw; wc -c < out.raw | tr -d ' '
+
+@rate-image-seq-framerate-in-r-out [rate] stdout
+ffmpeg -y -loglevel error -framerate 5 -i $IN/frames/f_%03d.png -r 25 -c:v libx264 -pix_fmt yuv420p out.mp4; ffprobe -v error -count_packets -show_entries stream=nb_read_packets,r_frame_rate,duration -of csv=p=0 out.mp4
+
+@rate-image-seq-r-in [rate] stdout
+ffmpeg -y -loglevel error -r 5 -i $IN/frames/f_%03d.png -c:v libx264 -pix_fmt yuv420p out.mp4; ffprobe -v error -count_packets -show_entries stream=nb_read_packets,r_frame_rate,duration -of csv=p=0 out.mp4
+
+@rate-enc-time-base [rate] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -enc_time_base 1/1000 -c:v mjpeg out.mkv; ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.mkv
+
+@rate-dup-drop-progress [rate] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/src.mp4 -r 50 -an -c:v mjpeg out.mkv | grep -E "^(dup_frames|drop_frames|frame)=" | tail -3
+
+@rate-drop-progress [rate] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/src.mp4 -r 5 -an -c:v mjpeg out.mkv | grep -E "^(dup_frames|drop_frames|frame)=" | tail -3
+
+# ======================================================================== stream copy windows
+@copy-in-ss-t [copy] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -t 2 -c copy out.mp4; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,start_time,duration -of csv=p=0 out.mp4
+
+@copy-in-ss-t-mkv [copy] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -t 2 -c copy out.mkv; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,start_time -of csv=p=0 out.mkv
+
+@copy-in-ss-fraction [copy] stdout
+ffmpeg -y -loglevel error -ss 1.5 -i $IN/long.mp4 -t 3 -c copy out.mp4; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,duration -of csv=p=0 out.mp4
+
+@copy-in-ss-to [copy] stdout
+ffmpeg -y -loglevel error -ss 2 -to 5 -i $IN/long.mp4 -c copy out.mp4; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,duration -of csv=p=0 out.mp4
+
+@copy-in-t-only [copy] stdout
+ffmpeg -y -loglevel error -t 2.5 -i $IN/long.mp4 -c copy out.mp4; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,duration -of csv=p=0 out.mp4
+
+@copy-out-t-only [copy] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -t 2.5 -c copy out.mp4; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,duration -of csv=p=0 out.mp4
+
+@copy-out-ss-t [copy] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -ss 2.5 -t 3 -c copy out.mp4; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,start_time,duration -of csv=p=0 out.mp4
+
+@copy-out-ss-to [copy] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -ss 1 -to 4 -c copy out.mkv; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,start_time -of csv=p=0 out.mkv
+
+@copy-out-ss-video-only [copy] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -ss 3.2 -an -c copy out.mp4; ffprobe -v error -count_packets -show_entries stream=nb_read_packets,start_time,duration -of csv=p=0 out.mp4
+
+@copy-audio-in-ss [copy] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/audio.m4a -t 2 -c copy out.m4a; ffprobe -v error -count_packets -show_entries stream=nb_read_packets,duration -of csv=p=0 out.m4a
+
+@copy-audio-out-ss [copy] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -ss 1 -t 2 -c copy out.mp3; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.mp3
+
+@copy-wav-in-ss [copy] exact:out.wav
+ffmpeg -y -ss 1 -i $IN/audio.wav -t 2 -c copy out.wav
+
+@copy-wav-out-ss [copy] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -ss 1 -t 2 -c copy out.wav
+
+@copy-frames-limit [copy] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -frames:v 30 -an out.mp4; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.mp4
+
+@copy-copyinkf [copy] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -ss 2.5 -t 1 -copyinkf -an -c copy out.mkv; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.mkv
+
+@copy-copyts-in-ss [copy] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -t 2 -c copy -copyts out.mkv; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,start_time -of csv=p=0 out.mkv
+
+@copy-avoid-negative-make-zero [copy] stdout
+ffmpeg -y -loglevel error -ss 1.3 -i $IN/src.mp4 -t 2 -c copy -avoid_negative_ts make_zero out.mp4; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets,start_time -of csv=p=0 out.mp4
+
+@copy-ts-in-ss [copy] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.ts -t 2 -c copy out.mp4; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets -of csv=p=0 out.mp4
+
+@copy-mkv-in-ss [copy] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mkv -t 2 -c copy out.mkv; ffprobe -v error -count_packets -show_entries stream=codec_type,nb_read_packets -of csv=p=0 out.mkv
+
+@copy-vcopy-aenc-ss [copy] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/src.mp4 -t 2 -c:v copy -c:a aac out.mp4; ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets,duration -of csv=p=0 out.mp4
+
+@copy-reencode-in-ss-count [copy] stdout
+ffmpeg -y -loglevel error -ss 1.3 -i $IN/src.mp4 -t 2 -an -c:v mjpeg out.mkv; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.mkv
+
+@copy-reencode-out-ss-count [copy] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -ss 1.3 -t 2 -an -c:v mjpeg out.mkv; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.mkv
+
+@copy-reencode-noaccurate [copy] stdout
+ffmpeg -y -loglevel error -noaccurate_seek -ss 1.3 -i $IN/long.mp4 -t 2 -an -c:v mjpeg out.mkv; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.mkv
+
+@copy-audio-reencode-ss-samples [copy] stdout
+ffmpeg -y -loglevel error -ss 1.25 -i $IN/audio.wav -t 1.5 out.wav; ffprobe -v error -show_entries stream=duration_ts -of csv=p=0 out.wav
+
+@copy-sseof [copy] stdout
+ffmpeg -y -loglevel error -sseof -2 -i $IN/audio.wav out.wav; ffprobe -v error -show_entries stream=duration_ts -of csv=p=0 out.wav
+
+@copy-sseof-copy-video [copy] stdout
+ffmpeg -y -loglevel error -sseof -3 -i $IN/long.mp4 -c copy -an out.mp4; ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 out.mp4
+
+# ======================================================================== progress and status
+@status-progress-keys-video [status] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/src.mp4 -c copy out.mkv | tail -12 | cut -d= -f1
+
+@status-progress-keys-audio [status] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/audio.wav out.flac | tail -9 | cut -d= -f1
+
+@status-progress-out-time [status] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/audio.wav -c copy out.wav | grep -E "^(out_time|out_time_us|out_time_ms|progress)=" | tail -4
+
+@status-progress-total-size [status] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/audio.wav -c copy out.wav | grep "^total_size=" | tail -1; wc -c < out.wav | tr -d ' '
+
+@status-progress-frame [status] stdout
+ffmpeg -y -loglevel error -progress pipe:1 -i $IN/src.mp4 -c copy out.mp4 | grep "^frame=" | tail -1
+
+@status-progress-file [status] stdout
+ffmpeg -y -loglevel error -progress p.txt -i $IN/audio.wav out.flac; tail -1 p.txt; grep -c "^out_time_ms=" p.txt | awk '{print ($1>0)}'
+
+@status-progress-nostats [status] stdout
+ffmpeg -y -nostats -loglevel error -progress pipe:1 -i $IN/audio.wav out.flac | tail -1
+
+@status-final-line-copy [status] stdout
+ffmpeg -y -hide_banner -i $IN/src.mp4 -c copy out.mkv 2>&1 | tr '\r' '\n' | grep "Lsize=" | sed -E 's/fps=[ 0-9.]+/fps=N/; s/speed= *[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/; s/Lsize= *[0-9]+KiB/Lsize=N/; s/bitrate= *[0-9.]+kbits/bitrate=Nkbits/'
+
+@status-final-line-audio [status] stdout
+ffmpeg -y -hide_banner -i $IN/audio.wav -c copy out.wav 2>&1 | tr '\r' '\n' | grep "Lsize=\|^size=" | tail -1 | sed -E 's/speed= *[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/'
+
+@status-final-line-null [status] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -f null - 2>&1 | tr '\r' '\n' | grep "time=" | tail -1 | sed -E 's/fps=[ 0-9.]+/fps=N/; s/speed= *[^ ]+/speed=N/; s/elapsed=[^ ]+/elapsed=N/; s/q=[-0-9.]+/q=N/'
+
+@status-summary-line [status] stdout
+ffmpeg -y -hide_banner -i $IN/audio.wav -c copy out.wav 2>&1 | grep -o "video:[0-9]*KiB audio:[0-9]*KiB subtitle:[0-9]*KiB other streams:[0-9]*KiB global headers:[0-9]*KiB muxing overhead: [0-9.]*%"
+
+@status-nostats-no-line [status] stdout
+ffmpeg -y -hide_banner -nostats -i $IN/src.mp4 -c copy out.mkv 2>&1 | tr '\r' '\n' | grep -c "^frame="
+
+@status-stats-at-error-level [status] stdout
+ffmpeg -y -v error -stats -i $IN/src.mp4 -c copy out.mkv 2>&1 | tr '\r' '\n' | grep -c "^frame=  100 "
+
+@status-benchmark [status] stdout
+ffmpeg -y -hide_banner -benchmark -i $IN/audio.wav out.flac 2>&1 | grep -c "^bench: utime=[0-9.]*s stime=[0-9.]*s rtime=[0-9.]*s$\|^bench: maxrss=[0-9]*KiB$"
+
+@status-vstats-file [status] stdout
+ffmpeg -y -loglevel error -vstats_file v.log -i $IN/src.mp4 -c:v libx264 -preset ultrafast -frames:v 4 -an out.mp4; wc -l < v.log | tr -d ' '; sed -E 's/q= *[-0-9.]+/q=N/; s/f_size= *[0-9]+/f_size=N/; s/s_size= *[0-9]+KiB/s_size=N/; s/br= *[0-9.]+kbits/br=Nkbits/g; s/avg_br= *[0-9.]+/avg_br=N/' v.log | awk '{print $1,$2,$3,$4,$5,$6,$NF}'
+
+@status-stream-mapping-copy [status] stdout
+ffmpeg -y -hide_banner -i $IN/src.mp4 -c copy out.mkv 2>&1 | grep -A2 "^Stream mapping:"
+
+@status-stream-mapping-audio-enc [status] stdout
+ffmpeg -y -hide_banner -i $IN/audio.wav out.flac 2>&1 | grep -A1 "^Stream mapping:"
+
+@status-stream-mapping-mixed [status] stdout
+ffmpeg -y -hide_banner -i $IN/src.mp4 -c:v copy -c:a flac out.mkv 2>&1 | grep -A2 "^Stream mapping:"
+
+@status-output-header [status] stdout
+ffmpeg -y -hide_banner -i $IN/audio.wav -ar 22050 -ac 1 out.wav 2>&1 | grep "^Output #0"
+
+@status-version-flag-rc [status] stdout
+ffmpeg -version > /dev/null 2>&1; echo $?; ffmpeg -version 2>/dev/null | head -1 | grep -c "^ffmpeg version "
+
+@status-banner-on-stderr [status] stdout
+ffmpeg -i $IN/audio.wav -f null - 2>/dev/null | wc -c | tr -d ' '; ffmpeg -i $IN/audio.wav -f null - 2>&1 | head -1 | grep -c "^ffmpeg version "
+
+@status-hide-banner [status] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -f null - 2>&1 | grep -c "^ffmpeg version "
+
+@status-encoders-libx264 [status] stdout
+ffmpeg -hide_banner -encoders 2>/dev/null | grep -c "^ V[F.][S.][X.][B.][D.] libx264 "
+
+@status-encoders-audio [status] stdout
+ffmpeg -hide_banner -encoders 2>/dev/null | grep -cE "^ A[F.][S.][X.][B.][D.] (aac|flac|pcm_s16le|libmp3lame|libopus) "
+
+@status-decoders [status] stdout
+ffmpeg -hide_banner -decoders 2>/dev/null | grep -cE "^ [VA][F.][S.][X.][B.][D.] (h264|aac|mp3|flac|png|mjpeg|pcm_s16le|opus|vorbis) "
+
+@status-codecs-line [status] stdout
+ffmpeg -hide_banner -codecs 2>/dev/null | grep -cE "^ DE[VA][I.][L.][S.] (h264|aac|flac|png|mjpeg|pcm_s16le) "
+
+@status-formats-line [status] stdout
+ffmpeg -hide_banner -formats 2>/dev/null | grep -cE "^ (DE|D | E)  (wav|mp3|flac|matroska|mpegts|null|ogg|avi|flv|gif) "
+
+@status-muxers-only [status] stdout
+ffmpeg -hide_banner -muxers 2>/dev/null | grep -cE "^  E  (mp4|wav|null|matroska|mp3) "; ffmpeg -hide_banner -muxers 2>/dev/null | grep -c "^ D"
+
+@status-demuxers-only [status] stdout
+ffmpeg -hide_banner -demuxers 2>/dev/null | grep -cE "^ D   (wav|mp3|flac|aac|avi|flv) "
+
+@status-filters-line [status] stdout
+ffmpeg -hide_banner -filters 2>/dev/null | grep -cE "^ [T.][S.] (scale|crop|overlay|volume|aresample|fps|pad|concat|amix|setpts|atempo|loudnorm) +[AVN|]+->[AVN|]+ "
+
+@status-pix-fmts-line [status] stdout
+ffmpeg -hide_banner -pix_fmts 2>/dev/null | grep -E "^IO[H.][P.][B.] (yuv420p|rgb24|rgba|gray|nv12|yuv444p|yuv422p|bgr24|yuv420p10le) " | awk '{print $2,$3,$4,$5}' | sort
+
+@status-sample-fmts [status] stdout
+ffmpeg -hide_banner -sample_fmts 2>/dev/null | grep -E "^(u8|s16|s32|flt|dbl) " | awk '{print $1,$2}'
+
+@status-h-encoder-first-line [status] stdout
+ffmpeg -hide_banner -h encoder=aac 2>/dev/null | head -1 | cut -d' ' -f1-2; ffmpeg -hide_banner -h encoder=nosuchenc 2>/dev/null | head -1; echo rc=$?
+
+@status-h-muxer-first-line [status] stdout
+ffmpeg -hide_banner -h muxer=wav 2>/dev/null | head -1 | cut -d' ' -f1-2
+
+@status-h-rc [status] stdout
+ffmpeg -h > /dev/null 2>&1; echo $?; ffmpeg -hide_banner -h 2>/dev/null | grep -c "^usage: ffmpeg"
+
+@status-buildconf [status] stdout
+ffmpeg -hide_banner -buildconf 2>/dev/null | grep -c "configuration:"
+
+# ======================================================================== option spellings
+@opt-vcodec-acodec [opt] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -vcodec libx264 -acodec aac out.mp4
+
+@opt-codec-v-a [opt] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -codec:v libx264 -codec:a aac out.mp4
+
+@opt-c-copy-all [opt] exact:out.mkv
+ffmpeg -y -i $IN/src.mp4 -codec copy out.mkv
+
+@opt-ab-vb [opt] lossy:out.mp4:26 +bitrate
+ffmpeg -y -i $IN/src.mp4 -vb 400k -ab 96k out.mp4
+
+@opt-b-v-b-a [opt] lossy:out.mp4:26 +bitrate
+ffmpeg -y -i $IN/src.mp4 -b:v 400k -b:a 96k out.mp4
+
+@opt-vframes [opt] files
+ffmpeg -y -i $IN/src.mp4 -vframes 3 f_%d.png
+
+@opt-frames-v [opt] files
+ffmpeg -y -i $IN/src.mp4 -frames:v 3 f_%d.png
+
+@opt-aframes [opt] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -aframes 10 out.wav; ffprobe -v error -show_entries stream=duration_ts -of csv=p=0 out.wav
+
+@opt-qscale-v [opt] probe:out.jpg
+ffmpeg -y -i $IN/src.mp4 -qscale:v 2 -frames:v 1 out.jpg
+
+@opt-q-v [opt] probe:out.jpg
+ffmpeg -y -i $IN/src.mp4 -q:v 5 -frames:v 1 out.jpg
+
+@opt-filter-v [opt] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -filter:v "scale=320:180" -an out.mp4
+
+@opt-filter-a [opt] near:out.wav
+ffmpeg -y -i $IN/audio.wav -filter:a "volume=0.5" out.wav
+
+@opt-pix-fmt [opt] lossy:out.mp4
+ffmpeg -y -i $IN/img.png -pix_fmt yuv420p -frames:v 1 out.mp4
+
+@opt-s-wxh [opt] probe:out.png
+ffmpeg -y -i $IN/img.png -s 320x180 out.png
+
+@opt-s-name [opt] probe:out.png
+ffmpeg -y -i $IN/img.png -s qvga out.png
+
+@opt-aspect [opt] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -aspect 4:3 -an out.mp4
+
+@opt-ar-ac [opt] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -ar 16000 -ac 1 out.wav
+
+@opt-sample-fmt [opt] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -sample_fmt s32 out.wav
+
+@opt-c-a-pcm [opt] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -c:a pcm_s24le out.wav
+
+@opt-t-seconds [opt] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -t 1.5 out.wav
+
+@opt-t-hms [opt] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -t 00:00:01.500 out.wav
+
+@opt-t-ms [opt] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -t 1500ms out.wav
+
+@opt-t-us [opt] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -t 1500000us out.wav
+
+@opt-ss-ms-colon [opt] exact:out.wav
+ffmpeg -y -ss 0:01.25 -i $IN/audio.wav -t 1 out.wav
+
+@opt-to-output [opt] exact:out.wav
+ffmpeg -y -i $IN/audio.wav -ss 1 -to 2.5 out.wav
+
+@opt-fs-limit [opt] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -fs 100k -c copy out.wav; wc -c < out.wav | awk '{print ($1 <= 110000 && $1 > 60000)}'
+
+@opt-metadata-g [opt] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -metadata:g title=T -metadata artist=A out.flac; ffprobe -v error -show_entries format_tags=title,artist -of default=nw=1 out.flac | sort
+
+@opt-metadata-s-a [opt] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata:s:a:0 language=fra -metadata:s:v language=deu out.mkv; ffprobe -v error -show_entries stream_tags=language -of csv=p=0 out.mkv
+
+@opt-map-metadata-minus1 [opt] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -map_metadata -1 out.mkv; ffprobe -v error -show_entries format_tags=title,artist -of csv=p=0 out.mkv | wc -l | tr -d ' '
+
+@opt-map-chapters-minus1 [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -c copy -map_chapters -1 out.mkv; ffprobe -v error -show_chapters -of csv=p=0 out.mkv | wc -l | tr -d ' '
+
+@opt-timestamp-now [opt] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -timestamp now out.mkv; ffprobe -v error -show_entries format_tags=creation_time -of csv=p=0 out.mkv | grep -c "^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T"
+
+@opt-metadata-creation-time [opt] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -metadata creation_time=2020-01-02T03:04:05.000000Z out.mkv; ffprobe -v error -show_entries format_tags=creation_time -of csv=p=0 out.mkv
+
+@opt-an-input [opt] stdout
+ffmpeg -y -loglevel error -an -i $IN/src.mp4 -c copy out.mkv; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 out.mkv
+
+@opt-vn-input [opt] stdout
+ffmpeg -y -loglevel error -vn -i $IN/src.mp4 -c copy out.mkv; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 out.mkv
+
+@opt-vn-output [opt] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vn -c copy out.mka; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 out.mka
+
+@opt-sn-dn [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -sn -dn -c copy out.mkv; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 out.mkv
+
+@opt-default-stream-selection [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -c copy out.mkv; ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 out.mkv
+
+@opt-default-selection-two-inputs [opt] stdout
+ffmpeg -y -loglevel error -i $IN/noaudio.mp4 -i $IN/audio.wav -c:v copy out.mkv; ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 out.mkv
+
+@opt-map-all [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0 -c copy out.mkv; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 out.mkv
+
+@opt-map-negative [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0 -map -0:s -c copy out.mkv; ffprobe -v error -show_entries stream=codec_type -of csv=p=0 out.mkv
+
+@opt-map-negative-audio-1 [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0 -map -0:a:1 -c copy out.mkv; ffprobe -v error -show_entries stream=codec_type:stream_tags=language -of csv=p=0 out.mkv
+
+@opt-map-language [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0:m:language:fra -c copy out.mka; ffprobe -v error -show_entries stream=codec_type:stream_tags=language -of csv=p=0 out.mka
+
+@opt-map-a-language [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0:v -map 0:a:m:language:eng -c copy out.mkv; ffprobe -v error -show_entries stream=codec_type:stream_tags=language -of csv=p=0 out.mkv
+
+@opt-map-order [opt] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:a -map 0:v -c copy out.mkv; ffprobe -v error -show_entries stream=index,codec_type -of csv=p=0 out.mkv
+
+@opt-map-same-twice [opt] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -map 0:a -map 0:a -c:a:0 flac -c:a:1 pcm_s16le out.mkv; ffprobe -v error -show_entries stream=codec_name -of csv=p=0 out.mkv
+
+@opt-disposition [opt] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0:v -map 0:a -c copy -disposition:a:0 0 -disposition:a:1 default out.mkv; ffprobe -v error -select_streams a -show_entries stream_disposition=default -of csv=p=0 out.mkv
+
+@opt-double-dash-file [opt] files
+ffmpeg -y -loglevel error -i $IN/audio.wav -- -weird.flac
+
+@opt-file-protocol-both [opt] exact:out.wav
+ffmpeg -y -i file:$IN/audio.wav -c copy file:out.wav
+
+@opt-filter-complex-script [opt] near:out.wav
+echo "[0:a]volume=0.5[a]" > g.txt; ffmpeg -y -i $IN/audio.wav -filter_complex_script g.txt -map "[a]" out.wav
+
+@opt-slash-filter-complex [opt] near:out.wav
+echo "[0:a]volume=0.5[a]" > g.txt; ffmpeg -y -i $IN/audio.wav -/filter_complex g.txt -map "[a]" out.wav
+
+@opt-filter-script-a [opt] near:out.wav
+echo "volume=0.5" > g.txt; ffmpeg -y -i $IN/audio.wav -filter_script:a g.txt out.wav
+
+@opt-lavfi-alias [opt] near:out.wav
+ffmpeg -y -i $IN/audio.wav -lavfi "volume=0.5" out.wav
+
+@opt-stream-loop-2 [opt] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/mono16k.wav -c copy out.wav; ffprobe -v error -show_entries stream=duration_ts -of csv=p=0 out.wav
+
+@opt-itsoffset-copy [opt] stdout
+ffmpeg -y -loglevel error -itsoffset 2 -i $IN/audio.wav -c copy out.mkv; ffprobe -v error -show_entries stream=start_time -of csv=p=0 out.mkv
+
+@opt-itsscale [opt] stdout
+ffmpeg -y -loglevel error -itsscale 2 -i $IN/noaudio.mp4 -c copy out.mkv; ffprobe -v error -show_entries format=duration -of csv=p=0 out.mkv | cut -c1-4
+
+@opt-shortest-copy [opt] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -i $IN/mono16k.wav -map 0:v -map 1:a -c copy -shortest out.mkv; ffprobe -v error -show_entries format=duration -of csv=p=0 out.mkv | awk '{print ($1 > 4.9 && $1 < 5.3)}'
+
+@opt-shortest-anullsrc [opt] stdout
+ffmpeg -y -loglevel error -i $IN/noaudio.mp4 -f lavfi -i anullsrc=r=44100:cl=stereo -c:v copy -c:a aac -shortest out.mp4; ffprobe -v error -show_entries format=duration -of csv=p=0 out.mp4 | awk '{print ($1 > 3.9 && $1 < 4.2)}'
+
+@opt-loop-image-t [opt] stdout
+ffmpeg -y -loglevel error -loop 1 -i $IN/img.png -t 2 -c:v libx264 -pix_fmt yuv420p out.mp4; ffprobe -v error -count_packets -show_entries stream=nb_read_packets,r_frame_rate -of csv=p=0 out.mp4
+
+@opt-loop-image-shortest [opt] stdout
+ffmpeg -y -loglevel error -loop 1 -i $IN/img.png -i $IN/mono16k.wav -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest out.mp4; ffprobe -v error -show_entries format=duration -of csv=p=0 out.mp4 | awk '{print ($1 > 4.9 && $1 < 5.3)}'
+
+@opt-unused-codec-option [opt] stdout
+ffmpeg -y -hide_banner -i $IN/audio.wav -crf 20 out.wav 2>&1 | grep -ci "has not been used"; echo rc=${PIPESTATUS[0]}
+
+@opt-noautorotate [opt] stdout
+ffmpeg -y -loglevel error -noautorotate -i $IN/rot.mp4 -an -c:v mjpeg out.mkv; ffprobe -v error -show_entries stream=width,height -of csv=p=0 out.mkv
+
+@opt-autorotate-default [opt] stdout
+ffmpeg -y -loglevel error -i $IN/rot.mp4 -an -c:v mjpeg out.mkv; ffprobe -v error -show_entries stream=width,height -of csv=p=0 out.mkv
+
+@opt-autorotate-with-vf [opt] stdout
+ffmpeg -y -loglevel error -i $IN/rot.mp4 -an -vf "scale=iw/2:ih/2" -c:v mjpeg out.mkv; ffprobe -v error -show_entries stream=width,height -of csv=p=0 out.mkv
+
+@opt-rotated-thumbnail [opt] stdout
+ffmpeg -y -loglevel error -i $IN/rot.mp4 -frames:v 1 out.png; ffprobe -v error -show_entries stream=width,height -of csv=p=0 out.png
+
+@opt-rotated-copy-keeps-tag [opt] stdout
+ffmpeg -y -loglevel error -i $IN/rot.mp4 -c copy out.mp4; ffprobe -v error -select_streams v -show_entries stream=width,height:stream_side_data=rotation -of csv=p=0 out.mp4
+
+@opt-skip-frame-nokey [opt] files
+ffmpeg -y -loglevel error -skip_frame nokey -i $IN/long.mp4 -vsync vfr -frames:v 4 k_%d.png
+
+@opt-null-devnull [opt] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/audio.wav -f null /dev/null; echo rc=$?
+
+@opt-wav-to-devnull-no-y [opt] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/audio.wav -f wav /dev/null; echo rc=$?
+
+@opt-empty-output-ss-past-end [opt] +anyrc stdout
+ffmpeg -y -loglevel error -ss 30 -i $IN/src.mp4 -frames:v 1 out.png; echo rc=$?; ls

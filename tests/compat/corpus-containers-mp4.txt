@@ -1,0 +1,586 @@
+# MP4 / MOV / M4A muxer and demuxer: the mov family of ffmpeg, flavour by flavour.
+# Format as in corpus.txt.
+
+# ======================================================================== stream copy into each flavour
+@mp4c-copy-mp4-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy out.mp4
+
+@mp4c-copy-mp4-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -c copy out.mov
+
+@mp4c-copy-mp4-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/src.mp4 -vn -c copy out.m4a
+
+@mp4c-copy-mp4-m4v [mp4] exact:out.m4v
+ffmpeg -y -i $IN/src.mp4 -c copy out.m4v
+
+@mp4c-copy-mov-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mov -c copy out.mp4
+
+@mp4c-copy-mov-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mov -c copy out.mov
+
+@mp4c-copy-mov-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/src.mov -vn -c:a copy out.m4a
+
+@mp4c-copy-mkv-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mkv -c copy out.mp4
+
+@mp4c-copy-mkv-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mkv -c copy out.mov
+
+@mp4c-copy-mkv-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/src.mkv -vn -c copy out.m4a
+
+@mp4c-copy-ts-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.ts -c copy out.mp4
+
+@mp4c-copy-ts-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.ts -c copy out.mov
+
+@mp4c-copy-ts-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/src.ts -vn -c copy out.m4a
+
+@mp4c-copy-flv-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.flv -c copy out.mp4
+
+@mp4c-copy-flv-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.flv -c copy out.mov
+
+@mp4c-copy-flv-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/src.flv -vn -c copy out.m4a
+
+@mp4c-copy-h264-es-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.h264 -c copy out.mp4
+
+@mp4c-copy-adts-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/audio.aac -c copy out.m4a
+
+@mp4c-copy-adts-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/audio.aac -c copy out.mov
+
+@mp4c-copy-m4a-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/audio.m4a -c copy out.mp4
+
+@mp4c-copy-m4a-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/audio.m4a -c copy out.mov
+
+@mp4c-copy-mp3-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/audio.mp3 -c copy out.mp4
+
+@mp4c-copy-mp3-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/audio.mp3 -c copy out.mov
+
+@mp4c-copy-flac-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/audio.flac -c copy out.mp4
+
+@mp4c-copy-opus-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/audio.opus -c copy out.mp4
+
+@mp4c-copy-webm-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.webm -c copy out.mp4
+
+@mp4c-copy-noaudio-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/noaudio.mp4 -c copy out.mov
+
+@mp4c-copy-video-only [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -an -c copy out.mp4
+
+@mp4c-copy-twice [mp4] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mkv -c copy mid.mov
+ffmpeg -y -loglevel error -i mid.mov -c copy out.mp4
+
+@mp4c-copy-multi-audio [mp4] exact:out.mp4
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a -c copy out.mp4
+
+@mp4c-copy-multi-audio-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a -c copy out.mov
+
+# ======================================================================== encoding into each flavour
+@mp4c-enc-mp4 [mp4] lossy:out.mp4
+ffmpeg -y -i $IN/src.mkv -c:v libx264 -preset veryfast -c:a aac out.mp4
+
+@mp4c-enc-mov [mp4] lossy:out.mov
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -preset veryfast -c:a aac out.mov
+
+@mp4c-enc-mov-default-codecs [mp4] lossy:out.mov
+ffmpeg -y -i $IN/src.mp4 out.mov
+
+@mp4c-enc-m4a [mp4] lossy:out.m4a
+ffmpeg -y -i $IN/audio.wav -c:a aac -b:a 128k out.m4a
+
+@mp4c-enc-m4a-default [mp4] lossy:out.m4a
+ffmpeg -y -i $IN/audio.wav out.m4a
+
+@mp4c-enc-m4a-from-video [mp4] lossy:out.m4a
+ffmpeg -y -i $IN/src.mp4 -vn out.m4a
+
+@mp4c-enc-mov-pcm [mp4] exact:out.mov
+ffmpeg -y -i $IN/audio.wav -c:a pcm_s16le out.mov
+
+@mp4c-enc-mov-pcm-s24 [mp4] exact:out.mov
+ffmpeg -y -i $IN/a24.wav -c:a pcm_s24le out.mov
+
+@mp4c-enc-mov-pcm-be [mp4] exact:out.mov
+ffmpeg -y -i $IN/audio.wav -c:a pcm_s16be out.mov
+
+@mp4c-enc-mov-pcm-f32 [mp4] exact:out.mov
+ffmpeg -y -i $IN/audio.wav -c:a pcm_f32le out.mov
+
+@mp4c-enc-mp4-pcm [mp4] exact:out.mp4
+ffmpeg -y -i $IN/audio.wav -c:a pcm_s16le out.mp4
+
+@mp4c-enc-mp4-flac [mp4] exact:out.mp4
+ffmpeg -y -i $IN/audio.wav -c:a flac out.mp4
+
+@mp4c-enc-mp4-mono [mp4] lossy:out.m4a
+ffmpeg -y -i $IN/mono16k.wav -c:a aac out.m4a
+
+@mp4c-enc-mp4-51 [mp4] lossy:out.mp4
+ffmpeg -y -i $IN/a51.wav -c:a aac out.mp4
+
+@mp4c-enc-mov-51-pcm [mp4] exact:out.mov
+ffmpeg -y -i $IN/a51.wav -c:a pcm_s16le out.mov
+
+@mp4c-enc-video-copy-audio [mp4] lossy:out.mp4
+ffmpeg -y -i $IN/src.mkv -c:v copy -c:a aac out.mp4
+
+@mp4c-enc-audio-copy-video [mp4] lossy:out.mov
+ffmpeg -y -i $IN/src.ts -c:v libx264 -preset veryfast -c:a copy out.mov
+
+@mp4c-enc-mjpeg-mov [mp4] lossy:out.mov
+ffmpeg -y -i $IN/src.mp4 -c:v mjpeg -q:v 4 -an out.mov
+
+@mp4c-enc-mjpeg-copy-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/mjpeg.avi -c copy out.mov
+
+@mp4c-enc-mjpeg-copy-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/mjpeg.avi -c copy out.mp4
+
+# ======================================================================== format names
+@mp4c-f-mp4 [mp4] exact:out.bin
+ffmpeg -y -i $IN/src.mp4 -c copy -f mp4 out.bin
+
+@mp4c-f-mov [mp4] exact:out.bin
+ffmpeg -y -i $IN/src.mp4 -c copy -f mov out.bin
+
+@mp4c-f-ipod [mp4] exact:out.bin
+ffmpeg -y -i $IN/src.mp4 -c copy -f ipod out.bin
+
+@mp4c-f-mp4-on-mov-name [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -f mp4 out.mov
+python3 -c "d=open('out.mov','rb').read(); n=int.from_bytes(d[:4],'big'); print(d[8:12], d[16:n])"
+
+@mp4c-f-3gp [mp4] exact:out.3gp
+ffmpeg -y -i $IN/src.mp4 -c copy -f 3gp out.3gp
+
+@mp4c-f-3g2 [mp4] exact:out.3g2
+ffmpeg -y -i $IN/src.mp4 -c copy out.3g2
+
+@mp4c-f-psp [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -f psp out.mp4
+
+@mp4c-f-f4v [mp4] exact:out.f4v
+ffmpeg -y -i $IN/src.mp4 -c copy out.f4v
+
+@mp4c-brands [mp4] stdout
+b() { f=$1; shift; ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy "$@" $f; python3 -c "import sys; d=open(sys.argv[1],'rb').read(); n=int.from_bytes(d[:4],'big'); print(sys.argv[1], d[4:8], d[8:12], d[12:16].hex(), d[16:n])" $f; }
+b out.mp4; b out.mov; b out.m4a -vn; b out.m4v; b out.3gp; b out.3g2; b out.f4v; b out.psp -f psp; b out.ipod -f ipod
+b frag.mp4 -movflags frag_keyframe+empty_moov; b dash.mp4 -movflags +dash; b cmaf.mp4 -movflags cmaf
+b dbm.mp4 -movflags default_base_moof; b neg.mp4 -movflags negative_cts_offsets; b brand.mp4 -brand mp42; b fs.mov -movflags faststart
+
+@mp4c-brand-option [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -brand mp42 out.mp4
+
+@mp4c-layout [mp4] stdout
+for f in out.mp4 out.mov out.m4a; do
+  ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:a -c copy $f
+  python3 -c "
+import sys
+d=open(sys.argv[1],'rb').read(); o=0; t=[]
+while o+8<=len(d):
+    n=int.from_bytes(d[o:o+4],'big'); t.append(d[o+4:o+8].decode('latin1'))
+    if n==1: n=int.from_bytes(d[o+8:o+16],'big')
+    if n<8: break
+    o+=n
+print(sys.argv[1], t)" $f
+done
+
+# ======================================================================== movflags
+@mp4c-flag-faststart [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mkv -c copy -movflags +faststart out.mp4
+
+@mp4c-flag-faststart-mov [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags faststart out.mov
+python3 -c "d=open('out.mov','rb').read(); print(d.find(b'moov') < d.find(b'mdat'), d.find(b'wide') > 0)"
+
+@mp4c-flag-frag-keyframe-empty-moov [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov out.mp4
+
+@mp4c-flag-frag-keyframe [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe out.mp4
+
+@mp4c-flag-empty-moov [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags empty_moov out.mp4
+
+@mp4c-flag-default-base-moof [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof out.mp4
+
+@mp4c-flag-default-base-moof-alone [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags default_base_moof out.mp4
+
+@mp4c-flag-separate-moof [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+separate_moof out.mp4
+
+@mp4c-flag-omit-tfhd-offset [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+omit_tfhd_offset out.mp4
+
+@mp4c-flag-frag-every-frame [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -t 1 -c copy -movflags frag_every_frame+empty_moov out.mp4
+
+@mp4c-flag-frag-custom [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_custom out.mp4
+
+@mp4c-flag-delay-moov [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+delay_moov out.mp4
+
+@mp4c-flag-dash [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags +dash out.mp4
+
+@mp4c-flag-dash-frag-duration [mp4] exact:out.mp4
+ffmpeg -y -i $IN/long.mp4 -c copy -movflags dash+frag_keyframe -frag_duration 2000000 out.mp4
+
+@mp4c-flag-dash-skip-sidx [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags dash+skip_sidx out.mp4
+
+@mp4c-flag-dash-global-sidx [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags dash+global_sidx out.mp4
+
+@mp4c-flag-cmaf [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags cmaf out.mp4
+
+@mp4c-flag-cmaf-audio [mp4] exact:out.mp4
+ffmpeg -y -i $IN/audio.m4a -c copy -movflags cmaf+frag_keyframe -frag_duration 1000000 out.mp4
+
+@mp4c-flag-negative-cts [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags negative_cts_offsets out.mp4
+
+@mp4c-flag-negative-cts-frag [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+negative_cts_offsets out.mp4
+
+@mp4c-flag-skip-trailer [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+skip_trailer out.mp4
+
+@mp4c-flag-disable-chpl [mp4] exact:out.mp4
+ffmpeg -y -i $IN/chap.mp4 -map 0:v -map 0:a -c copy -movflags disable_chpl out.mp4
+
+@mp4c-flag-use-metadata-tags [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags use_metadata_tags -metadata title=T -metadata custom_key=custom out.mp4
+
+@mp4c-flag-use-metadata-tags-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags use_metadata_tags -metadata my_key=1 out.mov
+
+@mp4c-flag-write-colr [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags write_colr out.mp4
+
+@mp4c-flag-plus-minus [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags +frag_keyframe+empty_moov-empty_moov out.mp4
+
+@mp4c-flag-pipe-syntax [mp4] +anyrc
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags "frag_keyframe|empty_moov" out.mp4
+
+@mp4c-flag-unknown [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags bogus_flag out.mp4
+
+@mp4c-flag-structure [mp4] stdout
+for fl in faststart frag_keyframe empty_moov frag_keyframe+empty_moov frag_custom default_base_moof dash dash+skip_sidx cmaf delay_moov frag_keyframe+skip_trailer separate_moof+frag_keyframe negative_cts_offsets; do
+  ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags $fl out.mp4
+  python3 -c "
+import sys
+d=open('out.mp4','rb').read(); o=0; t=[]
+while o+8<=len(d):
+    n=int.from_bytes(d[o:o+4],'big'); t.append(d[o+4:o+8].decode('latin1'))
+    if n==1: n=int.from_bytes(d[o+8:o+16],'big')
+    if n<8: break
+    o+=n
+print(sys.argv[1], ' '.join(t), [k.decode() for k in (b'mvex',b'edts',b'tfdt',b'sgpd') if k in d])" $fl
+done
+
+@mp4c-frag-duration [mp4] exact:out.mp4
+ffmpeg -y -i $IN/long.mp4 -c copy -frag_duration 1500000 out.mp4
+
+@mp4c-frag-duration-count [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -movflags empty_moov -frag_duration 3000000 out.mp4
+python3 -c "d=open('out.mp4','rb').read(); print(d.count(b'moof'), d.count(b'mfra'))"
+
+@mp4c-frag-size [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags empty_moov -frag_size 100000 out.mp4
+
+@mp4c-frag-audio-only [mp4] exact:out.m4a
+ffmpeg -y -i $IN/audio.m4a -c copy -movflags frag_keyframe+empty_moov out.m4a
+
+@mp4c-frag-from-mkv [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mkv -c copy -movflags frag_keyframe+empty_moov+default_base_moof out.mp4
+
+@mp4c-frag-encode [mp4] lossy:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c:v libx264 -preset veryfast -g 25 -c:a aac -movflags frag_keyframe+empty_moov+default_base_moof out.mp4
+
+@mp4c-frag-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov out.mov
+
+@mp4c-frag-reread [mp4] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof frag.mp4
+ffmpeg -y -loglevel error -i frag.mp4 -c copy out.mp4
+
+@mp4c-pipe-out-frag [mp4] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov -f mp4 - > out.mp4
+
+@mp4c-pipe-out-frag-mov [mp4] exact:out.mov
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov -f mov pipe:1 > out.mov
+
+@mp4c-pipe-out-plain-fails [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -f mp4 - > out.mp4
+
+@mp4c-pipe-out-mov-fails [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -f mov - | cat > out.mov
+
+@mp4c-pipe-in-frag [mp4] exact:out.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov frag.mp4
+cat frag.mp4 | ffmpeg -y -loglevel error -i - -c copy out.mkv
+
+# ======================================================================== timescales, tags, brands
+@mp4c-video-track-timescale [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -video_track_timescale 90000 out.mp4
+
+@mp4c-video-track-timescale-small [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mkv -c copy -video_track_timescale 600 out.mp4
+
+@mp4c-video-track-timescale-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -c copy -video_track_timescale 30000 out.mov
+
+@mp4c-timescale-stdout [mp4] stdout
+for f in src.mp4 src.mkv src.ts src.flv src.mov; do
+  ffmpeg -y -loglevel error -i $IN/$f -c copy out.mp4
+  ffprobe -v error -show_entries stream=codec_name,time_base,start_time,duration_ts,nb_frames -of csv=p=0 out.mp4
+done
+
+@mp4c-tag-avc1-default [mp4] stdout
+for f in out.mp4 out.mov; do
+  ffmpeg -y -loglevel error -i $IN/src.mkv -c copy $f
+  ffprobe -v error -show_entries stream=codec_tag_string -of csv=p=0 $f
+done
+
+@mp4c-tag-avc3 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -tag:v avc3 out.mp4
+
+@mp4c-tag-bad [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -tag:v xvid out.mp4
+
+@mp4c-codec-refused-mov-opus [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/audio.opus -c copy out.mov
+
+@mp4c-codec-refused-mov-flac [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/audio.flac -c copy out.mov
+
+@mp4c-codec-refused-mp4-pcm-u8 [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_u8 out.mp4
+
+@mp4c-codec-refused-m4a-opus [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/audio.opus -c copy out.m4a
+
+@mp4c-codec-refused-3gp-mp3 [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy out.3gp
+
+@mp4c-codec-refused-f4v-flac [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/audio.flac -c copy out.f4v
+
+# ======================================================================== metadata
+@mp4c-meta-itunes [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata title="A Title" -metadata artist="An Artist" -metadata album="An Album" -metadata album_artist="AA" -metadata composer=Comp -metadata date=2024 -metadata genre=Rock -metadata comment="a comment" -metadata copyright="(c)" -metadata description=desc -metadata synopsis=syn -metadata show=Show -metadata episode_id=E1 -metadata network=Net -metadata lyrics=la -metadata grouping=grp out.mp4
+
+@mp4c-meta-itunes-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/audio.m4a -c copy -metadata title="A Title" -metadata artist="An Artist" -metadata track=3/12 -metadata disc=1/2 -metadata compilation=1 -metadata gapless_playback=1 out.m4a
+
+@mp4c-meta-numbers [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata track=7 -metadata disc=2 -metadata episode_sort=4 -metadata season_number=2 -metadata media_type=10 -metadata hd_video=1 out.mp4
+
+@mp4c-meta-unknown-key-dropped [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata my_custom_key=value -metadata software=thing -metadata title=T out.mp4
+
+@mp4c-meta-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata title="A Title" -metadata artist="An Artist" -metadata album=Alb -metadata author=Auth -metadata comment=Com -metadata copyright=Cop -metadata genre=Gen -metadata date=2024 -metadata make=Make -metadata keywords=k1,k2 -metadata album_artist=dropped out.mov
+
+@mp4c-meta-utf8 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata title="Çığ – été 日本語" -metadata artist="Ünsal" out.mp4
+
+@mp4c-meta-readback [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata title="A Title" -metadata artist="An Artist" -metadata track=3/12 -metadata date=2024 out.mp4
+ffmpeg -y -loglevel error -i out.mp4 -c copy out.mkv
+ffprobe -v error -show_entries format_tags=title,artist,track,date -of default=nw=1 out.mkv | sort
+
+@mp4c-meta-map-metadata-none [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mkv -c copy -map_metadata -1 out.mp4
+
+@mp4c-meta-from-mkv-tags [mp4] exact:out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata title=T -metadata artist=A -metadata comment=C -metadata custom=x mid.mkv
+ffmpeg -y -loglevel error -i mid.mkv -c copy out.mp4
+
+@mp4c-meta-creation-time [mp4] stdout
+for f in out.mp4 out.mov out.m4a; do
+  ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:a -c copy -metadata creation_time="2024-01-02T03:04:05.000000Z" $f
+  ffprobe -v error -show_entries format_tags=creation_time:stream_tags=creation_time -of default=nw=1 $f
+done
+
+@mp4c-meta-stream-title [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:v title="Main video" -metadata:s:a title="Stereo mix" out.mp4
+
+@mp4c-meta-handler-name [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata:s:v handler_name="My Video" -metadata:s:a handler_name="My Sound" out.mp4
+ffprobe -v error -show_entries stream_tags=handler_name -of csv=p=0 out.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata:s:v handler_name="My Video" out.mov
+ffprobe -v error -show_entries stream_tags=handler_name -of csv=p=0 out.mov
+
+@mp4c-meta-language [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -metadata:s:a language=tur -metadata:s:v language=eng out.mp4
+
+@mp4c-meta-language-mov [mp4] stdout
+for l in eng fra ger deu spa tur jpn chi zho rus und xxx; do
+  ffmpeg -y -loglevel error -i $IN/audio.m4a -c copy -metadata:s:a language=$l out.mov
+  echo "$l -> $(ffprobe -v error -show_entries stream_tags=language -of csv=p=0 out.mov)"
+done
+
+@mp4c-meta-language-mp4 [mp4] stdout
+for l in eng fra deu tur und xx; do
+  ffmpeg -y -loglevel error -i $IN/audio.m4a -c copy -metadata:s:a language=$l out.m4a
+  echo "$l -> $(ffprobe -v error -show_entries stream_tags=language -of csv=p=0 out.m4a)"
+done
+
+@mp4c-meta-disposition [mp4] exact:out.mp4
+ffmpeg -y -i $IN/multi.mkv -map 0:v -map 0:a -c copy -disposition:a:0 0 -disposition:a:1 default out.mp4
+
+@mp4c-cover-art-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/audio.m4a -i $IN/img.jpg -map 0 -map 1 -c copy -disposition:v:0 attached_pic out.m4a
+
+@mp4c-cover-art-png [mp4] exact:out.mp4
+ffmpeg -y -i $IN/audio.m4a -i $IN/img.png -map 0 -map 1 -c copy -disposition:v:0 attached_pic out.mp4
+
+@mp4c-cover-art-kept [mp4] exact:out.m4a
+ffmpeg -y -loglevel error -i $IN/audio.m4a -i $IN/img.jpg -map 0 -map 1 -c copy -disposition:v:0 attached_pic mid.m4a
+ffmpeg -y -loglevel error -i mid.m4a -map 0 -c copy out.m4a
+
+# ======================================================================== chapters, time code, subtitles, rotation
+@mp4c-chapters-kept [mp4] exact:out.mp4
+ffmpeg -y -i $IN/chap.mp4 -map 0:v -map 0:a -c copy out.mp4
+
+@mp4c-chapters-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/chap.mp4 -map 0:v -map 0:a -c copy out.mov
+
+@mp4c-chapters-m4a [mp4] exact:out.m4a
+ffmpeg -y -i $IN/chap.mp4 -map 0:a -c copy out.m4a
+
+@mp4c-chapters-dropped [mp4] exact:out.mp4
+ffmpeg -y -i $IN/chap.mp4 -map 0:v -map 0:a -map_chapters -1 -c copy out.mp4
+
+@mp4c-chapters-to-mkv [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map 0:v -map 0:a -c copy mid.mp4
+ffmpeg -y -loglevel error -i mid.mp4 -c copy out.mkv
+ffprobe -v error -show_entries chapter=start_time,end_time:chapter_tags=title -of csv=p=0 out.mkv
+
+@mp4c-chapters-fragmented [mp4] exact:out.mp4
+ffmpeg -y -i $IN/chap.mp4 -map 0:v -map 0:a -c copy -movflags frag_keyframe+empty_moov out.mp4
+
+@mp4c-timecode [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -c copy -timecode 01:00:00:00 out.mov
+
+@mp4c-timecode-mp4 [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -c copy -timecode 10:20:30:12 out.mp4
+
+@mp4c-timecode-readback [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -timecode 01:02:03:04 out.mov
+ffprobe -v error -show_entries stream=codec_type,codec_tag_string:stream_tags=timecode -of csv=p=0 out.mov
+
+@mp4c-timecode-bad [mp4] +anyrc
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -timecode notatimecode out.mov
+
+@mp4c-subs-mov-text-copy [mp4] exact:out.mp4
+ffmpeg -y -i $IN/chap.mp4 -map 0:v -map 0:s -c copy out.mp4
+
+@mp4c-subs-srt-to-mov-text [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.srt -map 0:v -map 1 -c:v copy -c:s mov_text out.mp4
+
+@mp4c-subs-srt-to-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.srt -map 0:v -map 1 -c:v copy -c:s mov_text out.mov
+
+@mp4c-subs-language [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -i $IN/subs.srt -map 0 -map 1 -c copy -c:s mov_text -metadata:s:s:0 language=tur out.mp4
+
+@mp4c-rotate-copy [mp4] exact:out.mp4
+ffmpeg -y -i $IN/rot.mp4 -c copy out.mp4
+
+@mp4c-rotate-copy-mov [mp4] exact:out.mov
+ffmpeg -y -i $IN/rot.mp4 -c copy out.mov
+
+@mp4c-sar [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -aspect 4:3 out.mp4
+ffprobe -v error -select_streams v:0 -show_entries stream=width,height,sample_aspect_ratio,display_aspect_ratio -of csv=p=0 out.mp4
+
+# ======================================================================== edit lists and timing
+@mp4c-edit-aac-priming [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a aac out.m4a
+ffprobe -v error -show_entries stream=start_time,start_pts,duration_ts,nb_frames:format=start_time,duration -of csv=p=0 out.m4a
+
+@mp4c-edit-copy-keeps-priming [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/audio.m4a -c copy out.mov
+ffprobe -v error -show_entries stream=start_time,start_pts,duration_ts,nb_frames:format=start_time,duration -of csv=p=0 out.mov
+ffmpeg -y -loglevel error -i out.mov -f s16le -c:a pcm_s16le - | wc -c | tr -d ' '
+
+@mp4c-edit-bframes [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -c copy out.mp4
+ffprobe -v error -show_entries packet=pts,dts,flags -of csv=p=0 out.mp4 | head -12
+
+@mp4c-edit-itsoffset [mp4] exact:out.mp4
+ffmpeg -y -itsoffset 0.5 -i $IN/src.mp4 -c copy out.mp4
+
+@mp4c-edit-audio-late [mp4] exact:out.mp4
+ffmpeg -y -i $IN/noaudio.mp4 -itsoffset 0.7 -i $IN/audio.m4a -map 0:v -map 1:a -c copy out.mp4
+
+@mp4c-edit-t-copy [mp4] exact:out.mp4
+ffmpeg -y -i $IN/src.mp4 -t 2 -c copy out.mp4
+
+@mp4c-edit-mp3-in-mp4 [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -c copy out.mp4
+ffprobe -v error -show_entries stream=codec_name,codec_tag_string,start_time,duration_ts,nb_frames -of csv=p=0 out.mp4
+
+# ======================================================================== reading: what ffprobe reports for mp4-family inputs
+@mp4c-probe-streams [mp4] stdout
+for f in src.mp4 src.mov audio.m4a chap.mp4 rot.mp4 noaudio.mp4 long.mp4; do
+  ffprobe -v error -show_entries stream=index,codec_name,codec_type,codec_tag_string,time_base,start_pts,start_time,duration_ts,duration,nb_frames -of csv=p=0 $IN/$f
+done
+
+@mp4c-probe-format [mp4] stdout
+for f in src.mp4 src.mov audio.m4a chap.mp4 long.mp4; do
+  ffprobe -v error -show_entries format=nb_streams,start_time,duration,size,bit_rate -of csv=p=0 $IN/$f
+done
+
+@mp4c-probe-packets [mp4] stdout
+for f in src.mp4 src.mov audio.m4a; do
+  ffprobe -v error -show_entries packet=stream_index,pts,dts,duration,size -of csv=p=0 $IN/$f | head -40
+done
+
+@mp4c-probe-tags [mp4] stdout
+for f in src.mp4 src.mov audio.m4a chap.mp4; do
+  ffprobe -v error -show_entries format_tags=major_brand,title,artist,comment:stream_tags=language,handler_name -of default=nw=1 $IN/$f
+done
+
+@mp4c-probe-frag [mp4] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov+default_base_moof frag.mp4
+ffprobe -v error -show_entries stream=codec_name,time_base,start_time,nb_frames:format=start_time -of csv=p=0 frag.mp4
+ffprobe -v error -show_entries packet=stream_index,pts,dts,flags -of csv=p=0 frag.mp4 | head -30
+
+@mp4c-read-decode-frag [mp4] bytes:out.yuv near:out.wav
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -movflags frag_keyframe+empty_moov frag.mp4
+ffmpeg -y -loglevel error -i frag.mp4 -map 0:v -pix_fmt yuv420p -f rawvideo out.yuv -map 0:a out.wav
+
+@mp4c-read-mov-to-wav [mp4] exact:out.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_s24le mid.mov
+ffmpeg -y -i mid.mov out.wav

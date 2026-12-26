@@ -231,6 +231,13 @@ impl SwrMixer {
 
     /// Mix one block (what one `swr_convert` call hands to the stage). `data` must be
     /// in the working format of the mixer and have its input channels.
+    /// Is a mixed sample the same wherever the block handed to [`mix`](Self::mix)
+    /// ends? Not with x86's 16-bit kernels, which leave the last samples of a block
+    /// (fewer than sixteen) to code that rounds differently.
+    pub fn blocks_do_not_matter(&self) -> bool {
+        self.fmt != MixFormat::S16 || self.order != MixOrder::X86 || self.special != Special::None
+    }
+
     pub fn mix(&self, data: &AudioData) -> AudioData {
         match (data, self.fmt) {
             (AudioData::S16(p), MixFormat::S16) if p.len() >= self.nb_in => AudioData::S16(self.mix_s16(p)),

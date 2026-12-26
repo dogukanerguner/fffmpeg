@@ -13,7 +13,7 @@
 //! the state of one that has rendered the whole stream.
 
 use crate::mdct::{Fft, Mdct};
-use crate::ps::{PsSynth, QmfFrame};
+use crate::ps::{PsFrame, PsSynth, QmfFrame};
 use crate::sbr::{ChanFrame, SbrFrame, MAX_ENV, MAX_M};
 use crate::sbr_tables::{NOISE_TABLE, QMF_WINDOW};
 use std::f64::consts::PI;
@@ -610,20 +610,7 @@ impl SbrSynth {
         a.subbands(f, &f.ch[0], core, &mut self.dsp, &mut self.hf);
         match &f.ps {
             Some(ps) => {
-                // QMF bands 0..5 over the frame and the 6 slots after it
-                let kx1 = f.kx[1].min(32);
-                let mut low = [[[0.0f32; 2]; SLOTS + 6]; 5];
-                for (k, band) in low.iter_mut().enumerate() {
-                    for (n, v) in band.iter_mut().enumerate() {
-                        *v = if n < SLOTS {
-                            [a.x.re[n][k], a.x.im[n][k]]
-                        } else if k < kx1 {
-                            [a.w_re[n + T_HFADJ][k], a.w_im[n + T_HFADJ][k]]
-                        } else {
-                            [0.0; 2]
-                        };
-                    }
-                }
+                let low = low_bands(a, f);
                 let synth = self.ps.get_or_insert_with(|| Box::new(PsSynth::new()));
                 synth.apply(ps, &low, &mut a.x, &mut b.x, f.kx[1] + f.m[1]);
             }
@@ -633,6 +620,101 @@ impl SbrSynth {
             }
         }
         let [out_a, out_b] = out;
+        a.synthesis(out_a, &mut self.dsp);
+        b.synthesis(out_b, &mut self.dsp);
+    }
+
+    /// The first part of [`SbrSynth::mono_to_stereo`]: everything up to the subband
+    /// samples of the mono signal; [`StereoBack::finish`] makes the two channels of
+    /// them. The split is where the state changes its nature: up to here a few frames
+    /// of priming restore it, while the parametric stereo tool after it has recursive
+    /// filters that only an uninterrupted run keeps.
+    pub(crate) fn mono_to_stereo_front(&mut self, f: &SbrFrame, core: &[f32]) -> StereoJob {
+        let a = &mut self.ch[0];
+        a.subbands(f, &f.ch[0], core, &mut self.dsp, &mut self.hf);
+        let low = f.ps.as_ref().map(|_| Box::new(low_bands(a, f)));
+        // `subbands` writes all of `x` for every frame
+        let x = std::mem::replace(&mut a.x, QmfFrame::new());
+        StereoJob { x, low, ps: f.ps.clone(), top: f.kx[1] + f.m[1] }
+    }
+}
+
+/// QMF bands 0..5 of the mono signal over the frame and the 6 slots after it.
+fn low_bands(a: &Channel, f: &SbrFrame) -> [[[f32; 2]; SLOTS + 6]; 5] {
+    let kx1 = f.kx[1].min(32);
+    let mut low = [[[0.0f32; 2]; SLOTS + 6]; 5];
+    for (k, band) in low.iter_mut().enumerate() {
+        for (n, v) in band.iter_mut().enumerate() {
+            *v = if n < SLOTS {
+                [a.x.re[n][k], a.x.im[n][k]]
+            } else if k < kx1 {
+                [a.w_re[n + T_HFADJ][k], a.w_im[n + T_HFADJ][k]]
+            } else {
+                [0.0; 2]
+            };
+        }
+    }
+    low
+}
+
+/// A frame of a mono channel on its way to stereo: the subband samples of the mono
+/// signal and what the parametric stereo tool needs besides.
+pub(crate) struct StereoJob {
+    x: Box<QmfFrame>,
+    /// With `ps`: [`low_bands`].
+    low: Option<Box<[[[f32; 2]; SLOTS + 6]; 5]>>,
+    /// The frame's parameters; without them both channels get the mono signal.
+    ps: Option<Box<PsFrame>>,
+    top: usize,
+}
+
+/// The second part of [`SbrSynth::mono_to_stereo`]: the parametric stereo tool and the
+/// synthesis filterbanks of the two channels. One per stream, fed in stream order.
+pub(crate) struct StereoBack {
+    dsp: Dsp,
+    ch: [Channel; 2],
+    ps: Option<Box<PsSynth>>,
+    /// Both channels have had the same signal so far: the second one is a copy of the
+    /// first, and so would the state of its filterbank be.
+    twin: bool,
+}
+
+impl StereoBack {
+    pub(crate) fn new() -> StereoBack {
+        StereoBack {
+            dsp: Dsp { fft: Fft::new(32), dct: Mdct::new(64), work: [[0.0; 64]; 6] },
+            ch: [Channel::new(), Channel::new()],
+            ps: None,
+            twin: true,
+        }
+    }
+
+    /// Two channels of 2048 samples from one frame.
+    pub(crate) fn finish(&mut self, job: StereoJob, out: [&mut [f32]; 2]) {
+        let [a, b] = &mut self.ch;
+        let [out_a, out_b] = out;
+        a.x = job.x;
+        match (&job.ps, &job.low) {
+            (Some(ps), Some(low)) => {
+                if self.twin {
+                    // the filterbank of the second channel catches up
+                    b.v.copy_from_slice(&a.v);
+                    b.v_off = a.v_off;
+                    self.twin = false;
+                }
+                let synth = self.ps.get_or_insert_with(|| Box::new(PsSynth::new()));
+                synth.apply(ps, low, &mut a.x, &mut b.x, job.top);
+            }
+            _ if self.twin => {
+                a.synthesis(out_a, &mut self.dsp);
+                out_b.copy_from_slice(out_a);
+                return;
+            }
+            _ => {
+                b.x.re = a.x.re;
+                b.x.im = a.x.im;
+            }
+        }
         a.synthesis(out_a, &mut self.dsp);
         b.synthesis(out_b, &mut self.dsp);
     }

@@ -168,6 +168,9 @@ codec_ids! {
     // ---- data ----
     BinData, "bin_data", Data, "binary data";
     Timecode, "tmcd", Data, "timecode";
+    // ---- attachments ----
+    Ttf, "ttf", Attachment, "TrueType font";
+    Otf, "otf", Attachment, "OpenType font";
 }
 
 impl CodecId {

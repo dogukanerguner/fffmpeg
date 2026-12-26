@@ -660,7 +660,13 @@ impl Ctx {
         // The arithmetic decoder works on a local copy for the whole macroblock so that
         // it lives in registers: stores into the coefficient buffers and context
         // states cannot alias a local.
-        let (r, engine) = self.residual_blocks::<CABAC>(intra, self.cabac);
+        // With BMI2 and LZCNT the decisions are coded with them (the instructions are
+        // in assembly blocks; the rest of the function is compiled as always).
+        let (r, engine) = if CABAC && self.dsp.bmi {
+            self.residual_blocks::<CABAC, true>(intra, self.cabac)
+        } else {
+            self.residual_blocks::<CABAC, false>(intra, self.cabac)
+        };
         if CABAC {
             self.cabac = engine;
         }
@@ -668,14 +674,15 @@ impl Ctx {
     }
 
     /// The engine is passed and returned by value: a reference to it would force its
-    /// fields into memory after every bin.
-    fn residual_blocks<const CABAC: bool>(&mut self, intra: bool, mut eng: Cabac) -> (R<()>, Cabac) {
-        let r = self.residual_parse::<CABAC>(intra, &mut eng);
+    /// fields into memory after every bin. `BMI`: the CPU has BMI2 and LZCNT.
+    fn residual_blocks<const CABAC: bool, const BMI: bool>(&mut self, intra: bool, eng: Cabac) -> (R<()>, Cabac) {
+        let mut eng = eng.local();
+        let r = self.residual_parse::<CABAC, BMI>(intra, &mut eng);
         (r, eng)
     }
 
     #[inline(always)]
-    fn residual_parse<const CABAC: bool>(&mut self, intra: bool, eng: &mut Cabac) -> R<()> {
+    fn residual_parse<const CABAC: bool, const BMI: bool>(&mut self, intra: bool, eng: &mut Cabac) -> R<()> {
         // SAFETY: the parameter set is kept alive by `self.pps` for the whole slice; the
         // reference is detached only to allow calling `&mut self` parsers below.
         let pps: &crate::ps::Pps = unsafe { &*std::sync::Arc::as_ptr(self.pps.as_ref().ok_or("no active PPS")?) };
@@ -700,9 +707,9 @@ impl Ctx {
             if self.mb_type & MB_I16 != 0 {
                 let dc = self.luma_dc.as_mut_ptr();
                 let n = if CABAC {
-                    if self.cabac_cbf(eng, 0, (ldc & 1) + 2 * (tdc & 1)) {
+                    if self.cabac_cbf::<BMI>(eng, 0, (ldc & 1) + 2 * (tdc & 1)) {
                         self.cbp |= 0x100;
-                        self.cabac_residual(eng, 0, dc, scan4_dc.as_ptr(), std::ptr::null(), 16)?
+                        self.cabac_residual::<BMI>(eng, 0, dc, scan4_dc.as_ptr(), std::ptr::null(), 16)?
                     } else {
                         0
                     }
@@ -718,8 +725,8 @@ impl Ctx {
                         let n = if CABAC {
                             let inc =
                                 (self.nnz_cache[idx - 1] != 0) as usize + 2 * (self.nnz_cache[idx - 8] != 0) as usize;
-                            if self.cabac_cbf(eng, 1, inc) {
-                                self.cabac_residual(eng, 1, out, ac_scan.as_ptr(), qmul, 15)?
+                            if self.cabac_cbf::<BMI>(eng, 1, inc) {
+                                self.cabac_residual::<BMI>(eng, 1, out, ac_scan.as_ptr(), qmul, 15)?
                             } else {
                                 0
                             }
@@ -740,7 +747,7 @@ impl Ctx {
                         let out = coef.add(64 * b8);
                         let idx = SCAN8[4 * b8] as usize;
                         if CABAC {
-                            let n = self.cabac_residual(eng, 5, out, scan8.as_ptr(), qmul, 64)?;
+                            let n = self.cabac_residual::<BMI>(eng, 5, out, scan8.as_ptr(), qmul, 64)?;
                             let n8 = n.min(255) as u8;
                             self.nnz_cache[idx] = n8;
                             self.nnz_cache[idx + 1] = n8;
@@ -766,8 +773,8 @@ impl Ctx {
                             let n = if CABAC {
                                 let inc = (self.nnz_cache[idx - 1] != 0) as usize
                                     + 2 * (self.nnz_cache[idx - 8] != 0) as usize;
-                                if self.cabac_cbf(eng, 2, inc) {
-                                    self.cabac_residual(eng, 2, out, scan4.as_ptr(), qmul, 16)?
+                                if self.cabac_cbf::<BMI>(eng, 2, inc) {
+                                    self.cabac_residual::<BMI>(eng, 2, out, scan4.as_ptr(), qmul, 16)?
                                 } else {
                                     0
                                 }
@@ -784,9 +791,9 @@ impl Ctx {
                 for c in 0..2 {
                     let dc = self.chroma_dc[c].as_mut_ptr();
                     let n = if CABAC {
-                        if self.cabac_cbf(eng, 3, ((ldc >> (1 + c)) & 1) + 2 * ((tdc >> (1 + c)) & 1)) {
+                        if self.cabac_cbf::<BMI>(eng, 3, ((ldc >> (1 + c)) & 1) + 2 * ((tdc >> (1 + c)) & 1)) {
                             self.cbp |= 0x200 << c;
-                            self.cabac_residual(eng, 3, dc, IDENTITY4.as_ptr(), std::ptr::null(), 4)?
+                            self.cabac_residual::<BMI>(eng, 3, dc, IDENTITY4.as_ptr(), std::ptr::null(), 4)?
                         } else {
                             0
                         }
@@ -805,8 +812,8 @@ impl Ctx {
                             let n = if CABAC {
                                 let inc = (self.nnz_cache[idx - 1] != 0) as usize
                                     + 2 * (self.nnz_cache[idx - 8] != 0) as usize;
-                                if self.cabac_cbf(eng, 4, inc) {
-                                    self.cabac_residual(eng, 4, out, ac_scan.as_ptr(), qmul, 15)?
+                                if self.cabac_cbf::<BMI>(eng, 4, inc) {
+                                    self.cabac_residual::<BMI>(eng, 4, out, ac_scan.as_ptr(), qmul, 15)?
                                 } else {
                                     0
                                 }
