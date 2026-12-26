@@ -45,6 +45,12 @@ ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:v
 @flt-metadata-select-drop [detect] stdout
 ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:value=5,metadata=select:key=k:value=5:function=less,metadata=print:file=-" -f null -
 
+@flt-metadata-select-equal-is-less [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:value=5,metadata=select:key=k:value=5:function=greater,metadata=print:file=-" -f null - | head -6
+
+@flt-metadata-select-greater [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:value=5,metadata=select:key=k:value=4.99:function=greater,metadata=print:file=-" -f null - | head -6
+
 @flt-metadata-expr [detect] stdout
 ffmpeg -hide_banner -loglevel error -i $IN/noaudio.mp4 -vf "metadata=add:key=k:value=5,metadata=select:key=k:value=2:function=expr:expr='gt(VALUE1,VALUE2)',metadata=print:file=-" -frames:v 2 -f null -
 
@@ -122,3 +128,27 @@ ffmpeg -y -v error -i $IN/noaudio.mp4 -vf "loop=loop=-1:size=10:start=5" -t 4 -f
 
 @flt-apad-shortest-copy [audio] lossy:out.mp4
 ffmpeg -y -v error -i $IN/src.mp4 -i $IN/mono16k.wav -map 0:v -map 1:a -af apad -shortest -c:v copy -c:a aac out.mp4
+
+# ------------------------------------------------------------------ geq
+@flt-geq-luma-gradient [fcomplex] bytes:out.yuv
+ffmpeg -y -v error -i $IN/noaudio.mp4 -frames:v 5 -vf "geq=lum='X*X*3+Y*7':cb='X*40+Y':cr=128" -f rawvideo out.yuv
+
+@flt-geq-sample-bilinear [fcomplex] bytes:out.yuv
+ffmpeg -y -v error -i $IN/noaudio.mp4 -frames:v 5 -vf "geq=lum='lum(X+0.5,Y+0.25)':cb='cb(X/2,Y)':cr='p(W-X,H-Y)'" -f rawvideo out.yuv
+
+@flt-geq-sample-nearest [fcomplex] bytes:out.yuv
+ffmpeg -y -v error -i $IN/noaudio.mp4 -frames:v 5 -vf "geq=lum='lum(X*1.3,Y*0.7)':i=nearest" -f rawvideo out.yuv
+
+@flt-geq-time [fcomplex] bytes:out.yuv
+ffmpeg -y -v error -i $IN/noaudio.mp4 -frames:v 8 -vf "geq=lum='lum(X,Y)*(1-T)+N*3':cb=128:cr=128" -f rawvideo out.yuv
+
+# (a gbrp picture made by geq itself: converting the mp4 to gbrp differs by one from
+# swscale, which is not this filter's)
+@flt-geq-rgb [fcomplex] bytes:out.rgb
+ffmpeg -y -v error -f lavfi -i "color=c=black:s=64x48:d=0.12:r=25,format=gbrp,geq=r='X*4':g='Y*5':b='X+Y+N*9'" -vf "geq=r='g(X+0.5,Y)':b='255-b(X,Y)'" -f rawvideo out.rgb
+
+@flt-geq-enable [fcomplex] bytes:out.yuv
+ffmpeg -y -v error -i $IN/noaudio.mp4 -frames:v 30 -vf "geq=lum='255-lum(X,Y)':enable='gte(n,10)'" -f rawvideo out.yuv
+
+@flt-geq-no-luma [fcomplex] +anyrc stderr:A luminance or RGB expression is mandatory
+ffmpeg -y -i $IN/noaudio.mp4 -vf "geq=cb=1" -f rawvideo out.yuv
