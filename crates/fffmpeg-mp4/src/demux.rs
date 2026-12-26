@@ -442,17 +442,28 @@ impl Mp4Demuxer {
         let chapter_ids: Vec<u32> = traks.iter().flat_map(|t| t.chap_refs.iter().copied()).collect();
         for mut trak in traks {
             let Some(entry) = trak.stsd.as_mut() else { continue };
-            if chapter_ids.contains(&trak.track_id) && entry.params.media_type != MediaType::Video {
+            let chapters = chapter_ids.contains(&trak.track_id) && entry.params.media_type != MediaType::Video;
+            if chapters {
                 entry.params.codec_id = CodecId::BinData;
                 entry.params.media_type = MediaType::Data;
-                entry.params.extradata.clear();
                 if self.chapter_track.is_none() {
                     let ts = trak.timescale.max(1);
                     let (samples, _, _) = build_index(&trak, 0, false)?;
                     self.chapter_track = Some((samples, ts));
                 }
             }
+            let before = self.tracks.len();
             self.add_track(trak)?;
+            if chapters && self.tracks.len() > before {
+                // The stream is listed, its samples are not read as packets: they are the
+                // chapter titles (ffmpeg discards them the same way).
+                if let Some(t) = self.tracks.last_mut() {
+                    t.samples.clear();
+                }
+                if let Some(st) = self.streams.last_mut() {
+                    st.start_time = st.start_time.or(Some(0));
+                }
+            }
         }
         if let Some((codec, data)) = self.cover.take() {
             let index = self.streams.len();

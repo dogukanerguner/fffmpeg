@@ -476,11 +476,11 @@ fn ogg(media: &mut Media, streams: &[Stream]) {
     media.format.tags.clear();
     for (s, st) in media.streams.iter_mut().zip(streams) {
         if s.codec_id == CodecId::Opus {
-            // the pre-skip is part of the stream's time line
+            // the pre-skip is part of the stream's time line (the demuxer reports the final
+            // granule position, as ffmpeg does); the audio ends that much earlier
             let pre = st.params.initial_padding as i64;
             if let (Some(d), true) = (s.duration_ts, s.time_base == Rational::new(1, 48000)) {
-                s.duration_ts = Some(d + pre);
-                s.audio_end = Some(d);
+                s.audio_end = Some(d - pre);
                 s.discard_at_end = true;
             }
         }
