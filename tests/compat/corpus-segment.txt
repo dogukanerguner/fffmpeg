@@ -47,10 +47,10 @@ ffmpeg -y -i $IN/src.mp4 -c copy -f segment -segment_time 2 -segment_list l.csv 
 @seg-bframes-mp4-reset [segment] files exact:n1.mp4
 ffmpeg -y -i $IN/src.mp4 -c copy -f segment -segment_time 2 -reset_timestamps 1 n%d.mp4
 
-@seg-no-template [segment] +anyrc
+@seg-no-template [segment]
 ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 noperc.ts
 
-@seg-two-numbers [segment] +anyrc
+@seg-two-numbers [segment]
 ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 two%d_%d.ts
 
 @seg-width-pads-zero [segment] files
@@ -77,7 +77,7 @@ head -c 64 o1.mp4 | grep -c moov
 ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -t 2 -f segment -segment_time 10 -strftime 1 "cap_%Y-%m-%d.ts"
 ls | sed 's/[0-9]\{4\}-[0-9][0-9]-[0-9][0-9]/DATE/'
 
-@seg-exclusive-options [segment] +anyrc
+@seg-exclusive-options [segment]
 ffmpeg -y -i $IN/long.mp4 -c copy -f segment -segment_time 3 -segment_times 1,2 o%d.ts
 
 # (a first timestamp of 1/15 s rounds up to a microsecond: every cut comes one key frame late)
@@ -117,13 +117,13 @@ ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 2 -hls_init_time 1 -hls_list_size 0 
 @hls-second-level [hls] files text:out.m3u8
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_flags second_level_segment_index+second_level_segment_duration -strftime 1 -hls_segment_filename "s_%%04d_%%013t.ts" out.m3u8
 
-@hls-second-level-needs-strftime [hls] +anyrc
+@hls-second-level-needs-strftime [hls]
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 2 -hls_list_size 0 -hls_flags second_level_segment_index -hls_segment_filename "q%d.ts" out.m3u8
 
 @hls-temp-file [hls] files text:out.m3u8
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_flags temp_file out.m3u8
 
-@hls-missing-dir [hls] +anyrc
+@hls-missing-dir [hls]
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -hls_segment_filename "sub/dir/s%d.ts" out.m3u8
 
 @hls-fmp4-single-file [hls] files stdout
@@ -158,7 +158,7 @@ sed 's/[0-9]\{9,\}/N/' out.m3u8; ls | wc -l
 ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 3 -hls_list_size 0 -strftime 1 -hls_segment_filename "t_%Y.ts" out.m3u8
 sed 's/t_[0-9]*/t_Y/' out.m3u8; ls | wc -l
 
-@hls-no-template [hls] +anyrc
+@hls-no-template [hls]
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 3 -f hls -hls_segment_filename "nopattern.ts" out.m3u8
 
 @hls-vod-independent [hls] files text:out.m3u8
@@ -186,7 +186,7 @@ printf '0123456789abcdef' > enc.key
 ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_key_info_file keyinfo.txt out.m3u8
 cat out.m3u8; wc -c < out0.ts | awk '{print $1 % 16}'
 
-@hls-key-missing [hls] +anyrc
+@hls-key-missing [hls]
 printf 'https://example.com/key.bin\nnokey.bin\n' > keyinfo.txt
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_key_info_file keyinfo.txt out.m3u8
 
@@ -194,7 +194,7 @@ ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_key_info_fil
 ffmpeg -y -loglevel error -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_enc 1 out.m3u8
 cat out.m3u8; wc -c < out.m3u8.key | tr -d ' '
 
-@hls-fmp4-encrypted-unsupported [hls] +anyrc
+@hls-fmp4-encrypted-unsupported [hls]
 printf 'https://example.com/key.bin\nenc.key\n' > keyinfo.txt
 printf '0123456789abcdef' > enc.key
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 -hls_key_info_file keyinfo.txt out.m3u8
@@ -224,7 +224,7 @@ sed 's/BANDWIDTH=[0-9]*/BANDWIDTH=N/g' m.m3u8
 @hls-var-fmp4-split [hls] files text:out_0.m3u8 text:out_1.m3u8
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -hls_segment_type fmp4 -var_stream_map "v:0 a:0" -hls_segment_filename "x_%v_%d.m4s" out_%v.m3u8
 
-@hls-var-missing-v [hls] +anyrc
+@hls-var-missing-v [hls]
 ffmpeg -y -i $IN/long.mp4 -c copy -hls_time 4 -hls_list_size 0 -var_stream_map "v:0 a:0" out.m3u8
 
 @hls-method-put-local [hls] files text:out.m3u8
@@ -313,7 +313,7 @@ ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -metadata:s:a language=eng -f tee "[f=m
 @tee-onfail-ignore [segment] files exact:b.ts
 ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -metadata:s:a language=eng -f tee "[onfail=ignore]nodir/a.mkv|b.ts"
 
-@tee-fail-aborts [segment] +anyrc
+@tee-fail-aborts [segment]
 ffmpeg -y -i $IN/long.mp4 -map 0 -c copy -f tee "nodir/a.mkv|b.ts"
 
 @tee-encode-three [segment] files lossy:a.ts lossy:b.flv lossy:s0.mp4

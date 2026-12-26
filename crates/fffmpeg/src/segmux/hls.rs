@@ -590,12 +590,12 @@ impl Variant {
         } else if cfg.flags.temp_file && !cfg.flags.single_file {
             let tmp = format!("{path}.tmp");
             let o = Output::create(&tmp)
-                .map_err(|e| Error::Io(std::io::Error::other(format!("hls: Failed to open file '{tmp}': {e}"))))?;
+                .map_err(|e| super::with_context(format!("hls: Failed to open file '{tmp}': {e}"), e))?;
             self.cur_tmp = Some(tmp);
             o
         } else {
             Output::create(&path)
-                .map_err(|e| Error::Io(std::io::Error::other(format!("hls: Failed to open file '{path}': {e}"))))?
+                .map_err(|e| super::with_context(format!("hls: Failed to open file '{path}': {e}"), e))?
         };
         self.out = Some(out);
         #[cfg(feature = "mpegts")]
@@ -631,9 +631,8 @@ impl Variant {
                         let data = encrypt(&plain, &k.key, &iv)?;
                         size = data.len() as u64;
                         let target = if cfg.flags.temp_file { format!("{path}.tmp") } else { path.clone() };
-                        std::fs::write(&target, data).map_err(|e| {
-                            Error::Io(std::io::Error::other(format!("hls: Failed to open file '{target}': {e}")))
-                        })?;
+                        std::fs::write(&target, data)
+                            .map_err(|e| super::with_context(format!("hls: Failed to open file '{target}': {e}"), e))?;
                         if cfg.flags.temp_file {
                             self.cur_tmp = Some(target);
                         }
@@ -648,9 +647,8 @@ impl Variant {
                 let init = w.init_segment().map(|b| b.to_vec());
                 if cfg.flags.single_file {
                     if self.out.is_none() {
-                        let mut o = Output::create(&path).map_err(|e| {
-                            Error::Io(std::io::Error::other(format!("hls: Failed to open file '{path}': {e}")))
-                        })?;
+                        let mut o = Output::create(&path)
+                            .map_err(|e| super::with_context(format!("hls: Failed to open file '{path}': {e}"), e))?;
                         let init = init.unwrap_or_default();
                         o.write(&init)?;
                         self.init_size = init.len() as u64;
@@ -668,10 +666,7 @@ impl Variant {
                     if !self.init_written {
                         if let Some(init) = init {
                             std::fs::write(&self.init_path, &init).map_err(|e| {
-                                Error::Io(std::io::Error::other(format!(
-                                    "hls: Failed to open segment '{}': {e}",
-                                    self.init_path
-                                )))
+                                super::with_context(format!("hls: Failed to open segment '{}': {e}", self.init_path), e)
                             })?;
                             self.init_written = true;
                         }
@@ -679,9 +674,8 @@ impl Variant {
                     pos = 0;
                     size = frag.data.len() as u64;
                     let target = if cfg.flags.temp_file { format!("{path}.tmp") } else { path.clone() };
-                    std::fs::write(&target, &frag.data).map_err(|e| {
-                        Error::Io(std::io::Error::other(format!("hls: Failed to open file '{target}': {e}")))
-                    })?;
+                    std::fs::write(&target, &frag.data)
+                        .map_err(|e| super::with_context(format!("hls: Failed to open file '{target}': {e}"), e))?;
                     if cfg.flags.temp_file {
                         self.cur_tmp = Some(target);
                     }

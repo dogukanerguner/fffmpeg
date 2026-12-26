@@ -257,7 +257,7 @@ impl TeeMuxer {
         s.failed = true;
         s.muxer = None;
         if !s.ignore_failure {
-            return Err(Error::invalid(format!("tee: Slave '{}': error {what}: {e}", s.spec)));
+            return Err(super::with_context(format!("tee: Slave '{}': error {what}: {e}", s.spec), e));
         }
         let left = self.slaves.iter().filter(|s| !s.failed).count();
         crate::log_error!("[tee] Slave muxer #{i} failed: {e}, continuing with {left}/{} slaves.", self.slaves.len());

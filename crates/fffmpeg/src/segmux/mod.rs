@@ -155,6 +155,18 @@ pub(crate) fn inner_format(format: Option<&str>, filename: &str) -> Result<&'sta
     }
 }
 
+/// `e` with a message that says what was being done; the kind of the error (a missing
+/// directory, an invalid argument ...) stays, the exit status depends on it.
+pub(crate) fn with_context<E: Into<Error>>(msg: String, e: E) -> Error {
+    match e.into() {
+        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), msg)),
+        Error::InvalidArgument(_) => Error::InvalidArgument(msg),
+        Error::Unsupported(_) => Error::Unsupported(msg),
+        Error::NotFound(_) => Error::NotFound(msg),
+        _ => Error::InvalidData(msg),
+    }
+}
+
 /// The MP4 flavours: they keep timestamps below zero (edit lists).
 pub(crate) fn is_mov_family(name: &str) -> bool {
     matches!(name, "mp4" | "mov" | "ipod" | "3gp" | "3g2" | "f4v" | "ismv")
