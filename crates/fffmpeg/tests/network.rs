@@ -161,7 +161,10 @@ fn probe_value(bin: &str, pre: &[&str], entries: &str, url: &str) -> String {
     let mut a = vec!["-v", "error"];
     a.extend_from_slice(pre);
     a.extend_from_slice(&["-show_entries", entries, "-of", "csv=p=0", url]);
-    String::from_utf8_lossy(&ok(bin, &a).stdout).trim().to_string()
+    // Like ffprobe, `stream=` also names the streams of the programs (HLS and MPEG-TS have
+    // one): they follow after an empty line. The streams of the file come first.
+    let out = String::from_utf8_lossy(&ok(bin, &a).stdout).into_owned();
+    out.split("\n\n").next().unwrap_or("").trim().to_string()
 }
 
 fn paths(reqs: &[Request]) -> Vec<String> {

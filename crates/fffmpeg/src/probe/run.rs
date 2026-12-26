@@ -63,11 +63,14 @@ Main options:
 pub struct Failure {
     pub code: i64,
     pub text: String,
+    /// What the demuxer or the protocol said beyond ffmpeg's summary of the error
+    /// ("HTTP 403", "key is 5 bytes long, expected 16"): printed on a line before it.
+    pub detail: Option<String>,
 }
 
 impl Failure {
     fn new(code: i64, text: &str) -> Failure {
-        Failure { code, text: text.to_string() }
+        Failure { code, text: text.to_string(), detail: None }
     }
     pub fn invalid_data() -> Failure {
         Failure::new(-1094995529, "Invalid data found when processing input")
@@ -76,6 +79,19 @@ impl Failure {
         Failure::new(-22, "Invalid argument")
     }
     pub fn from_error(e: &Error) -> Failure {
+        let detail = match e {
+            // an error of our own making, not the system's "No such file or directory"
+            Error::Io(io) => {
+                Some(io.to_string()).filter(|t| io.get_ref().is_some() && !t.contains("(os error ") && !t.is_empty())
+            }
+            Error::InvalidData(m) | Error::Unsupported(m) => Some(m.clone()).filter(|m| !m.is_empty()),
+            _ => None,
+        };
+        Failure { detail, ..Self::summary(e) }
+    }
+
+    /// ffmpeg's status and words for an error.
+    fn summary(e: &Error) -> Failure {
         match e {
             Error::Io(io) => match io.kind() {
                 std::io::ErrorKind::NotFound => Failure::new(-2, "No such file or directory"),
@@ -1185,7 +1201,7 @@ impl Reader<'_> {
             // where the demuxer was really sent
             let mut landed = target;
             let sought = if unseekable {
-                Err(Failure { code: -1, text: "Operation not permitted".into() })
+                Err(Failure { code: -1, text: "Operation not permitted".into(), detail: None })
             } else {
                 // PCM is cut at the sample nearest to the target (ffmpeg rounds the timestamp
                 // to the time base of the stream first)
@@ -1523,6 +1539,9 @@ fn probe_file(w: &mut Writer, cli: &Cli, url: &str) -> Result<(), Failure> {
     let (desc, mut demuxer, probe_url) = match opened {
         Ok(v) => v,
         Err(f) => {
+            if let Some(detail) = &f.detail {
+                log_error!("{detail}");
+            }
             log_error!("{url}: {}", f.text);
             return Err(f);
         }

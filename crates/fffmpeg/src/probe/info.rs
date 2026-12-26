@@ -299,6 +299,8 @@ pub struct Scan {
     /// after the first 50 frames and after all scanned frames.
     pub aac_rate_50: Vec<i64>,
     pub aac_rate: Vec<i64>,
+    /// Greatest common divisor of the steps between decode timestamps (0: fewer than two).
+    pub dts_step: Vec<i64>,
 }
 
 const SCAN_PACKETS_PER_STREAM: u64 = 12;
@@ -331,7 +333,9 @@ fn scan(url: &str, format: &FormatDesc, streams: &[Stream], options: &fffmpeg_co
         end_at_pos: vec![None; n],
         aac_rate_50: vec![0; n],
         aac_rate: vec![0; n],
+        dts_step: vec![0; n],
     };
+    let mut last_dts: Vec<Option<i64>> = vec![None; n];
     let mut seen: Vec<Vec<i64>> = vec![Vec::new(); n];
     let mut last_pos: Vec<Option<u64>> = vec![None; n];
     let mut count = 0usize;
@@ -348,6 +352,16 @@ fn scan(url: &str, format: &FormatDesc, streams: &[Stream], options: &fffmpeg_co
         let i = p.stream_index;
         if i >= n {
             continue;
+        }
+        if let Some(dts) = p.dts.or(p.pts) {
+            if let Some(step) = last_dts[i].map(|l| (dts - l).abs()).filter(|d| *d > 0) {
+                let (mut a, mut b) = (s.dts_step[i], step);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                s.dts_step[i] = a;
+            }
+            last_dts[i] = Some(dts);
         }
         s.packets[i] += 1;
         s.bytes[i] += p.data.len() as u64;
