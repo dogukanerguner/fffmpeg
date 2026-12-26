@@ -19,7 +19,7 @@
 use std::f64::consts::PI;
 
 macro_rules! fft_impl {
-    ($name:ident, $t:ty, $lanes:literal, $wide:literal, $block:literal, $doc:literal) => {
+    ($name:ident, $t:ty, $lanes:literal, $wide:literal, $block:literal, $nv:ident, $nadd:ident, $nsub:ident, $nmul:ident, $doc:literal) => {
         #[doc = $doc]
         #[derive(Clone, Debug)]
         pub struct $name {
@@ -389,23 +389,60 @@ macro_rules! fft_impl {
         unsafe fn st<const L: usize>(p: *mut $t, k: usize, v: [$t; L]) {
             unsafe { p.add(k).cast::<[$t; L]>().write_unaligned(v) }
         }
+        /// The lanes as the vector type of AArch64.
+        #[cfg(target_arch = "aarch64")]
+        #[inline(always)]
+        fn vec<const L: usize>(a: [$t; L]) -> std::arch::aarch64::$nv {
+            assert!(L == $lanes);
+            // SAFETY: `L` values of `$t` are the size of the vector, lane 0 first.
+            unsafe { std::mem::transmute_copy(&a) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        #[inline(always)]
+        fn arr<const L: usize>(v: std::arch::aarch64::$nv) -> [$t; L] {
+            assert!(L == $lanes);
+            // SAFETY: as in `vec`.
+            unsafe { std::mem::transmute_copy(&v) }
+        }
+        // On AArch64 the vector operations are written out (the compiler leaves the
+        // arrays as single values there); elsewhere it turns the arrays into vectors.
+        // Either way a product is rounded before it is added: no fused operations.
         #[inline(always)]
         fn add<const L: usize>(a: [$t; L], b: [$t; L]) -> [$t; L] {
+            #[cfg(target_arch = "aarch64")]
+            if L == $lanes {
+                // SAFETY: NEON is part of the AArch64 baseline.
+                return arr(unsafe { std::arch::aarch64::$nadd(vec(a), vec(b)) });
+            }
             std::array::from_fn(|l| a[l] + b[l])
         }
         #[inline(always)]
         fn sub<const L: usize>(a: [$t; L], b: [$t; L]) -> [$t; L] {
+            #[cfg(target_arch = "aarch64")]
+            if L == $lanes {
+                // SAFETY: NEON is part of the AArch64 baseline.
+                return arr(unsafe { std::arch::aarch64::$nsub(vec(a), vec(b)) });
+            }
             std::array::from_fn(|l| a[l] - b[l])
+        }
+        #[inline(always)]
+        fn mul<const L: usize>(a: [$t; L], b: [$t; L]) -> [$t; L] {
+            #[cfg(target_arch = "aarch64")]
+            if L == $lanes {
+                // SAFETY: NEON is part of the AArch64 baseline.
+                return arr(unsafe { std::arch::aarch64::$nmul(vec(a), vec(b)) });
+            }
+            std::array::from_fn(|l| a[l] * b[l])
         }
         /// `a * b - c * d`, a lane at a time.
         #[inline(always)]
         fn mul_sub<const L: usize>(a: [$t; L], b: [$t; L], c: [$t; L], d: [$t; L]) -> [$t; L] {
-            std::array::from_fn(|l| a[l] * b[l] - c[l] * d[l])
+            sub(mul(a, b), mul(c, d))
         }
         /// `a * b + c * d`, a lane at a time.
         #[inline(always)]
         fn mul_add<const L: usize>(a: [$t; L], b: [$t; L], c: [$t; L], d: [$t; L]) -> [$t; L] {
-            std::array::from_fn(|l| a[l] * b[l] + c[l] * d[l])
+            add(mul(a, b), mul(c, d))
         }
 
         /// Two stages in one pass read and write four quarters of a block in each of
@@ -442,11 +479,11 @@ macro_rules! fft_impl {
 
 mod f32_impl {
     use super::PI;
-    fft_impl!(Fft, f32, 4, 8, 2048, "Single precision FFT plan.");
+    fft_impl!(Fft, f32, 4, 8, 2048, float32x4_t, vaddq_f32, vsubq_f32, vmulq_f32, "Single precision FFT plan.");
 }
 mod f64_impl {
     use super::PI;
-    fft_impl!(Fft64, f64, 2, 4, 1024, "Double precision FFT plan.");
+    fft_impl!(Fft64, f64, 2, 4, 1024, float64x2_t, vaddq_f64, vsubq_f64, vmulq_f64, "Double precision FFT plan.");
 }
 pub use f32_impl::Fft;
 pub use f64_impl::Fft64;
