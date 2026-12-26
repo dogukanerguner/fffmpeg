@@ -202,7 +202,9 @@ impl Lut3 {
                     ([1.0 - dg, dg - dr, dr - db, db], self.at(x0, y1, z0), self.at(x1, y1, z0))
                 };
                 for k in 0..3 {
-                    o[k] = madd(w[3], c111[k], madd(w[2], b[k], madd(w[1], a[k], w[0] * c000[k])));
+                    // `w0*c000 + w1*a + w2*b + w3*c111` as the reference build contracts it:
+                    // the first product is fused into the sum with the second.
+                    o[k] = madd(w[3], c111[k], madd(w[2], b[k], madd(w[0], c000[k], w[1] * a[k])));
                 }
             }
             Interp::Pyramid => {
@@ -296,10 +298,12 @@ impl Lut3 {
         let n1 = (self.size - 1) as f32;
         for (c, tc) in t.iter_mut().enumerate() {
             let plain = self.min[c] == 0.0 && self.max[c] == 1.0;
-            let scale = n1 / 255.0;
+            // The sample is normalised first and then scaled to the lattice: the order
+            // matters for lattice sizes that are not 2^n + 1.
+            let unit = 1.0f32 / 255.0;
             for (v, o) in tc.iter_mut().enumerate() {
                 *o = if plain {
-                    v as f32 * scale
+                    (v as f32 * unit) * n1
                 } else {
                     (((v as f32 / 255.0) - self.min[c]) / (self.max[c] - self.min[c])).clamp(0.0, 1.0) * n1
                 };
@@ -574,7 +578,7 @@ mod tests {
     #[test]
     fn every_interpolation_matches_ffmpeg() {
         let dir = TempDir::new("lut3d");
-        for n in [5usize, 17] {
+        for n in [5usize, 6, 16, 17] {
             let p = dir.path(&format!("t{n}.cube"));
             std::fs::write(&p, cube_text(n)).unwrap();
             for interp in ["nearest", "trilinear", "tetrahedral", "pyramid", "prism"] {
@@ -589,6 +593,49 @@ mod tests {
         }
         assert!(registry().make_filter("lut3d", "/nonexistent.cube").is_err());
         assert!(registry().make_filter("lut3d", "x.3dl").is_err());
+    }
+
+    #[test]
+    fn flat_regions_and_ties_match_ffmpeg() {
+        // Lattices with repeated values and pictures with equal channels hit the exact
+        // ties where only the order of the float operations decides the last bit.
+        let dir = TempDir::new("lut3d");
+        for n in [9usize, 16] {
+            let d = (n - 1) as f32;
+            let mut s = format!("LUT_3D_SIZE {n}\n");
+            for b in 0..n {
+                for g in 0..n {
+                    for r in 0..n {
+                        let v = [
+                            (r as f32 / d).powf(1.4),
+                            (g as f32 / d * 0.8 + b as f32 / (5.0 * d)).min(1.0),
+                            ((b / 3) as f32 * 3.0 / d).min(1.0),
+                        ];
+                        s.push_str(&format!("{:.6} {:.6} {:.6}\n", v[0], v[1], v[2]));
+                    }
+                }
+            }
+            let p = dir.path(&format!("flat{n}.cube"));
+            std::fs::write(&p, s).unwrap();
+            let mut f = VideoFrame::new(PixelFormat::Rgb24, 256, 256);
+            for y in 0..256usize {
+                for x in 0..256usize {
+                    let px = match (x / 64, y / 64) {
+                        (0, _) => [x as u8 * 4, x as u8 * 4, y as u8],
+                        (1, _) => [y as u8, (x * 3) as u8, y as u8],
+                        (2, _) => [(x + y) as u8, y as u8, y as u8],
+                        _ => [(x * 17 % 256) as u8, (y * 17 % 256) as u8, ((x ^ y) * 15 % 256) as u8],
+                    };
+                    f.planes[0].data[(y * 256 + x) * 3..][..3].copy_from_slice(&px);
+                }
+            }
+            for interp in ["nearest", "trilinear", "tetrahedral", "pyramid", "prism"] {
+                let args = format!("{}:interp={interp}", arg_path(&p));
+                if let Some(db) = compare_with_ffmpeg("lut3d", &args, &format!("lut3d={args}"), &[f.clone()]) {
+                    assert!(db.is_infinite(), "lut3d size {n} {interp}: {db:.2} dB, expected identical");
+                }
+            }
+        }
     }
 
     #[test]

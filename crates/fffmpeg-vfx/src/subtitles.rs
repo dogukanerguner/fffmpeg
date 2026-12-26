@@ -736,7 +736,7 @@ impl Subtitles {
         )?;
         let Some(path) = opt(o, &["filename", "f"]) else {
             flog::log(flog::ERROR, name, "No filename provided!");
-            return Err(Error::arg(format!("{name}: No filename provided!")));
+            return Err(Error::arg(format!("{name}: a required option is missing (see the message above)")));
         };
         opt_bool(o, &["alpha"], false)?;
         if let Some(enc) = opt(o, &["charenc"]) {

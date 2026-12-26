@@ -953,7 +953,7 @@ impl Filter for XFade {
         let (a, b) = (&inputs[0], &inputs[1]);
         let fail = |text: String| {
             flog::log(flog::ERROR, "xfade", &text);
-            Err(Error::arg(format!("xfade: {text}")))
+            Err(Error::arg("xfade: failed to configure the inputs (see the message above)"))
         };
         if (a.width, a.height) != (b.width, b.height) {
             return fail(format!(

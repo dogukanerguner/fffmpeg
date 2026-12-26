@@ -495,8 +495,10 @@ fn idet_line(a: &[u8], b: &[u8], c: &[u8]) -> u64 {
     s
 }
 
+/// A fixed-point statistic with two decimals, rounded.
 fn fixed2(v: u64) -> String {
-    format!("{}.{:02}", v / PRECISION, (v % PRECISION) * 100 / PRECISION)
+    let hundredths = (v * 100 + PRECISION / 2) / PRECISION;
+    format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }
 
 fn rescale_rnd(a: u64, b: u64, c: u64) -> u64 {
@@ -820,7 +822,8 @@ impl VideoFilter for SignalStats {
                 let (du, dv) = (*u as f32 - 128.0, *v as f32 - 128.0);
                 let sat = du.hypot(dv) as usize;
                 let hue = ((180.0 / std::f64::consts::PI) * du.atan2(dv) as f64 + 180.0).floor() as i64;
-                let hue = hue.clamp(0, 359) as usize;
+                // 360 degrees wraps to 0.
+                let hue = hue.rem_euclid(360) as usize;
                 hsat[sat.min(255)] += 1;
                 hhue[hue] += 1;
                 totsat += sat as u64;
@@ -1003,7 +1006,8 @@ mod tests {
         assert_eq!(fmt_secs(0.0), "0");
         assert_eq!(fmt_g(125.0742), "125.074");
         assert_eq!(fmt_g(4.77431e-05), "4.77431e-05");
-        assert_eq!(fixed2(PRECISION * 4 + PRECISION / 8), "4.12");
+        assert_eq!(fixed2(PRECISION * 4 + PRECISION / 8), "4.13");
+        assert_eq!(fixed2(PRECISION * 2 - 1), "2.00");
     }
 
     #[test]
@@ -1132,7 +1136,7 @@ mod tests {
             (0..3).map(|i| timed(solid(PixelFormat::Yuv420p, 32, 16, &[80, 128, 128]), i, tb)).collect();
         let out = run_ok("idet", "half_life=5", flat);
         assert_eq!(meta(&out[2], "lavfi.idet.single.current_frame"), Some("undetermined"));
-        assert_eq!(meta(&out[2], "lavfi.idet.single.undetermined"), Some("2.62"));
+        assert_eq!(meta(&out[2], "lavfi.idet.single.undetermined"), Some("2.63"));
     }
 
     #[test]
