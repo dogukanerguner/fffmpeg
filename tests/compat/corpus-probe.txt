@@ -113,3 +113,16 @@ for g in "sine=d=1" "testsrc=d=1:s=160x120:r=10" "color=c=red:s=64x64:d=0.5" "an
 
 @pm-select-streams [probe] stdout
 for s in v a s v:0 a:1 s:0 0 2 V d t "a:m:language:eng" "m:language:eng" "#0x1" "i:1" u; do ffprobe -v error -select_streams "$s" -show_entries stream=index,codec_type,codec_name -of csv $IN/multi.mkv 2>&1 | sed -E 's/0x[0-9a-f]+/PTR/g'; echo "rc=$?"; done
+
+@pm-packets-gif-webm [probe] stdout
+# GIF packets as ffmpeg cuts them; the exact end trim of Opus in WebM
+for f in anim.gif src.webm; do ffprobe -v error -show_packets -show_frames -of csv $IN/$f; ffprobe -v error -show_packets -show_data_hash md5 -of compact $IN/$f; ffprobe -v error -count_frames -count_packets -show_streams -of json $IN/$f; done
+
+@pm-seek-edges [probe] stdout
+# where a seek lands: subtitle queue, frame grid of YUV4MPEG, the last packet of raw AAC
+for t in 0.4 1.9 2 3.25 3.4 99; do ffprobe -v error -read_intervals $t -show_entries packet=pts_time -of csv $IN/subs.srt; ffprobe -v error -read_intervals $t -show_entries packet=pts_time -of csv $IN/subs.ass; ffprobe -v error -read_intervals $t -show_entries packet=pts_time -of csv $IN/subs.vtt; done
+for t in 0.04 0.05 0.06 0.52 0.54 0.99 1.01 1.02; do ffprobe -v error -read_intervals "$t%+#2" -show_entries packet=pts_time -of csv $IN/raw.y4m; done
+for t in 4.2 4.9 5.0 5.1 99; do ffprobe -v error -read_intervals "$t%+#2" -show_entries packet=pts_time,size -of csv $IN/audio.aac; ffprobe -v error -read_intervals "$t%+#2" -show_entries packet=pts_time,size -of csv $IN/audio.m4a; ffprobe -v error -read_intervals "$t%+#2" -show_entries packet=pts_time,size -of csv $IN/audio.mp3; done
+
+@pm-intervals-relative [probe] stdout
+for f in a24.wav audio.flac audio.m4a audio.mp3 black.mp4 chap.mp4 src.mkv src.mov src.mp4 subs.srt audio.aac; do ffprobe -v error -show_entries packet=pts_time,flags -read_intervals "+0.5%1.5,%+#2,+1%+0.1" -of csv $IN/$f 2>&1; echo "rc=$?"; done
