@@ -520,13 +520,8 @@ pub fn open(input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     if d.streams.is_empty() {
         return Err(Error::invalid("Ogg: no supported stream found"));
     }
-    for st in &d.streams {
-        for (k, v) in st.metadata.iter() {
-            if d.metadata.get_ci(k).is_none() {
-                d.metadata.0.push((k.to_string(), v.to_string()));
-            }
-        }
-    }
+    // (The comments stay with their streams: as in ffmpeg, an Ogg file has no tags of
+    // its own, so `-map_metadata 0:s:0` is what carries them to another container.)
     // Packets queued while reading headers carry provisional stream numbers.
     d.opened = true;
     let queued = std::mem::take(&mut d.queue);

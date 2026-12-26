@@ -22,6 +22,8 @@ pub struct CommandLine {
     pub global: Vec<Opt>,
     pub inputs: Vec<FileOpts>,
     pub outputs: Vec<FileOpts>,
+    /// Options were given after the last output file (they apply to nothing).
+    pub trailing: bool,
 }
 
 /// Options that take no argument.
@@ -71,8 +73,19 @@ const FLAGS: &[&str] = &[
     "dump",
     "hex",
     "find_stream_info",
-    "copytb",
     "xerror",
+    "debug_ts",
+    "qphist",
+    "recast_media",
+    "fix_sub_duration",
+    "print_graphs",
+    "copyinkf",
+    "force_fps",
+    "autoscale",
+    "license",
+    "colors",
+    "dispositions",
+    "vstats",
     "plan",
     "json",
 ];
@@ -118,7 +131,13 @@ const GLOBALS: &[&str] = &[
     "plan",
     "json",
     "max_error_rate",
-    "filter_complex_script",
+    "debug_ts",
+    "print_graphs",
+    "license",
+    "colors",
+    "dispositions",
+    "ignore_unknown",
+    "copy_unknown",
     "sdp_file",
     "abort_on",
     "copyts",
@@ -148,12 +167,33 @@ fn normalize(name: &str, spec: &str) -> (String, String) {
         "qscale" => (String::from("q"), spec.to_string()),
         "vtag" => with("tag", "v"),
         "atag" => with("tag", "a"),
-        "lavfi" => (String::from("filter_complex"), spec.to_string()),
+        "lavfi" | "filter_complex_script" => (String::from("filter_complex"), spec.to_string()),
+        "filter_script" => (String::from("filter"), spec.to_string()),
         "v" => (String::from("loglevel"), spec.to_string()),
         "pixel_format" => (String::from("pix_fmt"), spec.to_string()),
         "vsync" => (String::from("fps_mode"), spec.to_string()),
         "ss" | "t" | "to" | "f" | "r" | "s" | "ar" | "ac" => (name.to_string(), spec.to_string()),
         _ => (name.to_string(), spec.to_string()),
+    }
+}
+
+/// Every option name the ffmpeg command line knows (generic options and the private
+/// options of its codecs, formats and protocols, as listed by `ffmpeg -h full` of
+/// ffmpeg 8.1), plus FFFmpeg's own. Anything else is "Unrecognized option", as in ffmpeg.
+fn known_option(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<std::collections::HashSet<&'static str>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| include_str!("ffmpeg_options.txt").lines().map(str::trim).filter(|l| !l.is_empty()).collect())
+        .contains(name)
+}
+
+/// A command line that cannot be split into options and files: the message ffmpeg prints
+/// and its exit status.
+fn split_error(first: String, not_found: bool) -> Error {
+    if not_found {
+        Error::NotFound(format!("{first}\nError splitting the argument list: Option not found"))
+    } else {
+        Error::InvalidArgument(format!("{first}\nError splitting the argument list: Invalid argument"))
     }
 }
 
@@ -165,20 +205,34 @@ impl CommandLine {
         while i < args.len() {
             let a = &args[i];
             i += 1;
-            let is_opt = a.len() > 1 && a.starts_with('-') && a != "--";
+            if a == "--" {
+                // the next argument is a file name, whatever it looks like
+                if let Some(url) = args.get(i) {
+                    i += 1;
+                    cl.outputs.push(FileOpts { url: url.clone(), opts: std::mem::take(&mut pending) });
+                }
+                continue;
+            }
+            let is_opt = a.len() > 1 && a.starts_with('-');
             if !is_opt {
                 // an output file
                 cl.outputs.push(FileOpts { url: a.clone(), opts: std::mem::take(&mut pending) });
                 continue;
             }
-            let body = a.trim_start_matches('-');
+            let body = &a[1..];
+            // `-/opt file`: the value of the option is the content of the file
+            let (body, from_file) = match body.strip_prefix('/') {
+                Some(b) => (b, true),
+                None => (body, false),
+            };
             let (raw_name, spec) = match body.split_once(':') {
                 Some((n, s)) => (n, s),
                 None => (body, ""),
             };
+            let from_file = from_file || matches!(raw_name, "filter_complex_script" | "filter_script");
             if raw_name == "i" {
                 let Some(url) = args.get(i) else {
-                    return Err(Error::arg("missing argument for option 'i'"));
+                    return Err(split_error(String::from("Missing argument for option 'i'."), false));
                 };
                 i += 1;
                 cl.inputs.push(FileOpts { url: url.clone(), opts: std::mem::take(&mut pending) });
@@ -198,11 +252,26 @@ impl CommandLine {
                 }
                 continue;
             } else {
+                if !known_option(raw_name) && !known_option(&name) {
+                    return Err(split_error(format!("Unrecognized option '{body}'."), true));
+                }
                 let Some(v) = args.get(i) else {
-                    return Err(Error::arg(format!("missing argument for option '{raw_name}'")));
+                    return Err(split_error(format!("Missing argument for option '{body}'."), false));
                 };
                 i += 1;
-                v.clone()
+                if from_file {
+                    match std::fs::read_to_string(v) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            return Err(Error::Io(std::io::Error::new(
+                                e.kind(),
+                                format!("Error reading the value for option '{raw_name}' from file: {v}"),
+                            )))
+                        }
+                    }
+                } else {
+                    v.clone()
+                }
             };
             let opt = Opt { name: name.clone(), spec, value };
             if GLOBALS.contains(&name.as_str()) {
@@ -212,16 +281,11 @@ impl CommandLine {
             }
         }
         if !pending.is_empty() {
-            // Trailing options without a file: treat list/help style flags as global, complain otherwise.
-            let leftover: Vec<&Opt> = pending.iter().collect();
+            // Options after the last file apply to nothing. ffmpeg warns and carries on.
             if cl.inputs.is_empty() && cl.outputs.is_empty() {
                 cl.global.extend(pending.clone());
             } else {
-                return Err(Error::arg(format!(
-                    "trailing option(s) found in the command: '-{}' may be ignored. \
-                     Options must be placed before the file they apply to",
-                    leftover[0].name
-                )));
+                cl.trailing = true;
             }
         }
         Ok(cl)
@@ -361,6 +425,15 @@ mod tests {
     fn errors() {
         let args: Vec<String> = ["-i"].iter().map(|s| s.to_string()).collect();
         assert!(CommandLine::parse(&args).is_err());
+        let args: Vec<String> = ["-i", "a.wav", "-nosuchoption", "1", "b.wav"].iter().map(|s| s.to_string()).collect();
+        let e = CommandLine::parse(&args).unwrap_err();
+        assert!(e.to_string().contains("Unrecognized option 'nosuchoption'."), "{e}");
+        let args: Vec<String> = ["--y", "-i", "a.wav", "b.wav"].iter().map(|s| s.to_string()).collect();
+        assert!(CommandLine::parse(&args).is_err());
+        let c = parse("-i a.wav -- -b.wav");
+        assert_eq!(c.outputs[0].url, "-b.wav");
+        let c = parse("-i a.wav b.wav -ar 8000");
+        assert!(c.trailing);
         let c = parse("-version");
         assert!(c.global_flag("version"));
         let c = parse("-hide_banner -nostats -i a.wav b.flac");

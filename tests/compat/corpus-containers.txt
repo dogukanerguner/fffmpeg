@@ -188,7 +188,7 @@ ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -metadata service_name="Kanal" 
 python3 -c "d=open('o.ts','rb').read(); i=d.find(b'Kanal'); print(d[i-7:i+5].hex() if i>0 else 'no SDT name')"
 
 @cont-ts-probe-duration [containers] stdout
-ffprobe -v error -show_entries stream=index,start_time,duration:format=start_time,duration -of compact $IN/src.ts | grep -v '^program' 
+ffprobe -v error -show_entries stream=index,start_time,duration:format=start_time,duration -of compact $IN/src.ts | grep '^stream\|^format' | sort -u
 
 @cont-ts-remux-no-service-tags [containers] probe:out.mkv
 ffmpeg -y -i $IN/src.ts -c copy out.mkv
@@ -388,3 +388,17 @@ ffmpeg -y -loglevel error -i $IN/audio.m4a -c copy o.aac; head -c 7 o.aac | xxd 
 @cont-avi-info-bytes [containers] stdout
 ffmpeg -y -loglevel error -i $IN/mjpeg.avi -c copy -metadata comment="Bir not" -metadata date=2024 -metadata genre=G -metadata copyright=CP -metadata album=AL -metadata track=3 -bitexact o.avi
 python3 -c "d=open('o.avi','rb').read(); i=d.find(b'INFO'); n=int.from_bytes(d[i-4:i],'little'); print(d[i:i-4+n+4].hex())"
+
+# An Ogg file's comments belong to its streams: they are lost in another container unless
+# -map_metadata names the stream.
+@cont-ogg-tags-to-mp3 [containers] stdout
+PATH="${PATH#*:}" ffmpeg -y -loglevel error -i $IN/audio.wav -t 1 -c:a libopus -metadata title=OggT -metadata artist=OA in.ogg
+ffmpeg -y -loglevel error -i in.ogg -c:a libmp3lame a.mp3
+ffmpeg -y -loglevel error -i in.ogg -c:a libmp3lame -map_metadata 0:s:0 b.mp3
+ffmpeg -y -loglevel error -i in.ogg -c:a libmp3lame -map_metadata 0:s:a:0 c.mp3
+for f in a b c; do PATH="${PATH#*:}" ffprobe -v error -show_entries format_tags=title,artist -of compact $f.mp3; done
+
+@cont-ogg-tags-copy [containers] stdout
+PATH="${PATH#*:}" ffmpeg -y -loglevel error -i $IN/audio.wav -t 1 -c:a libopus -metadata title=OggT -metadata artist=OA in.ogg
+ffmpeg -y -loglevel error -i in.ogg -c copy o.mka; ffmpeg -y -loglevel error -i in.ogg -c copy o.ogg
+for f in o.mka o.ogg; do PATH="${PATH#*:}" ffprobe -v error -show_entries format_tags=title,artist:stream_tags=title,artist -of compact $f; done

@@ -1048,6 +1048,28 @@ impl Muxer for MatroskaMuxer {
         self.out.flush()
     }
 
+    /// Like ffmpeg: when a stream starts below what its track can express (zero, or minus
+    /// its codec delay), the whole file moves by that much, in whole ticks.
+    fn first_timestamps(&mut self, firsts: &[(usize, i64)]) {
+        if self.ts_shift.is_some() {
+            return;
+        }
+        let den = self.scale as i128;
+        let lowest = firsts
+            .iter()
+            .filter_map(|&(i, us)| {
+                let tr = self.tracks.get(i).filter(|t| !t.attachment)?;
+                let num = us as i128 * 1000;
+                let q = (num.abs() + den / 2) / den;
+                let ticks = (if num < 0 { -q } else { q }).clamp(i64::MIN as i128 / 4, i64::MAX as i128 / 4) as i64;
+                Some(ticks + tr.codec_delay_ticks)
+            })
+            .min();
+        if let Some(l) = lowest {
+            self.ts_shift = Some(if l < 0 { -l } else { 0 });
+        }
+    }
+
     fn set_chapters(&mut self, chapters: &[Chapter]) {
         self.chapters = chapters.to_vec();
     }

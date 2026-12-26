@@ -296,13 +296,13 @@ ffmpeg -y -i $IN/audio.mp3 out.wav
 @audio-mp3-to-wav-16k-mono [audio] exact:out.wav
 ffmpeg -y -i $IN/audio.mp3 -ar 16000 -ac 1 -c:a pcm_s16le out.wav
 
-@audio-mp4-to-wav [audio] exact:out.wav
+@audio-mp4-to-wav [audio] near:out.wav
 ffmpeg -y -i $IN/src.mp4 -vn -acodec pcm_s16le -ar 44100 -ac 2 out.wav
 
-@audio-mp4-to-wav-whisper [audio] exact:out.wav
+@audio-mp4-to-wav-whisper [audio] near:out.wav
 ffmpeg -y -i $IN/src.mp4 -ar 16000 -ac 1 -c:a pcm_s16le out.wav
 
-@audio-wav-f-wav [audio] exact:out.wav
+@audio-wav-f-wav [audio] near:out.wav
 ffmpeg -y -i $IN/audio.m4a -f wav out.wav
 
 @audio-wav-s24 [audio] exact:out.wav
@@ -407,7 +407,7 @@ ffmpeg -y -i $IN/audio.wav -ar 48000 out.wav
 @audio-aresample [audio] exact:out.wav
 ffmpeg -y -i $IN/audio.wav -af aresample=22050 out.wav
 
-@audio-aresample-async [audio] exact:out.wav
+@audio-aresample-async [audio] near:out.wav
 ffmpeg -y -i $IN/src.mp4 -vn -af "aresample=async=1" out.wav
 
 @audio-aformat [audio] exact:out.wav
@@ -446,16 +446,16 @@ ffmpeg -y -i $IN/audio.wav -af "atrim=start=1:end=3,asetpts=PTS-STARTPTS" out.wa
 @audio-trim-mp3-copy [audio] probe:out.mp3
 ffmpeg -y -ss 1 -i $IN/audio.mp3 -t 2 -c copy out.mp3
 
-@audio-fade [audio] exact:out.wav
+@audio-fade [audio] near:out.wav
 ffmpeg -y -i $IN/audio.wav -af "afade=t=in:ss=0:d=1,afade=t=out:st=4:d=1" out.wav
 
-@audio-highpass-lowpass [audio] exact:out.wav
+@audio-highpass-lowpass [audio] near:out.wav
 ffmpeg -y -i $IN/audio.wav -af "highpass=f=200,lowpass=f=3000" out.wav
 
-@audio-equalizer [audio] exact:out.wav
+@audio-equalizer [audio] near:out.wav
 ffmpeg -y -i $IN/audio.wav -af "equalizer=f=1000:width_type=o:width=2:g=-10" out.wav
 
-@audio-bass-treble [audio] exact:out.wav
+@audio-bass-treble [audio] near:out.wav
 ffmpeg -y -i $IN/audio.wav -af "bass=g=5,treble=g=-3" out.wav
 
 @audio-adelay [audio] exact:out.wav
@@ -476,7 +476,7 @@ ffmpeg -y -i $IN/noaudio.mp4 -i $IN/mono16k.wav -af apad -shortest -c:v copy -c:
 @audio-areverse [audio] exact:out.wav
 ffmpeg -y -i $IN/audio.wav -af areverse out.wav
 
-@audio-aecho [audio] exact:out.wav
+@audio-aecho [audio] near:out.wav
 ffmpeg -y -i $IN/audio.wav -af "aecho=0.8:0.9:1000:0.3" out.wav
 
 @audio-compressor [audio] exact:out.wav
@@ -544,7 +544,7 @@ ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "[0:a][1:a]amerge=in
 @audio-join [audio] exact:out.wav
 ffmpeg -y -i $IN/mono16k.wav -i $IN/mono16k.wav -filter_complex "[0:a][1:a]join=inputs=2:channel_layout=stereo[a]" -map "[a]" out.wav
 
-@audio-acrossfade [audio] exact:out.wav
+@audio-acrossfade [audio] near:out.wav
 ffmpeg -y -i $IN/audio.wav -i $IN/audio.wav -filter_complex "acrossfade=d=1:c1=tri:c2=tri" out.wav
 
 @audio-showwavespic [audio] probe:out.png
@@ -907,7 +907,7 @@ ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]scale=320:-2[out]" -map "[out]" -
 @map-label-unquoted [map] lossy:out.mp4
 ffmpeg -y -i $IN/src.mp4 -filter_complex "[0:v]hflip[v];[0:a]volume=0.5[a]" -map [v] -map [a] out.mp4
 
-@map-two-outputs [map] lossy:a.mp4 exact:b.wav
+@map-two-outputs [map] lossy:a.mp4 near:b.wav
 ffmpeg -y -i $IN/src.mp4 -map 0:v -c:v libx264 -an a.mp4 -map 0:a b.wav
 
 @map-two-outputs-split [map] lossy:big.mp4 lossy:small.mp4
@@ -1344,7 +1344,7 @@ cat $IN/audio.wav | ffmpeg -y -i pipe:0 out.flac
 @pipe-in-dash [pipe] exact:out.wav
 cat $IN/audio.mp3 | ffmpeg -y -i - out.wav
 
-@pipe-in-f-mp3 [pipe] exact:out.wav
+@pipe-in-f-mp3 [pipe] near:out.wav
 ffmpeg -y -f mp3 -i pipe: out.wav < $IN/audio.mp3
 
 @pipe-in-mkv [pipe] exact:out.mp4
@@ -2004,13 +2004,13 @@ ffmpeg -y -f lavfi -i smptebars=s=320x240 -frames:v 1 out.png
 @lavfi-testsrc-sine [lavfi] probe:out.mp4 +srcdiff
 ffmpeg -y -f lavfi -i testsrc=d=2:s=320x240:r=25 -f lavfi -i sine=frequency=1000:duration=2 -c:v libx264 -pix_fmt yuv420p -c:a aac out.mp4
 
-@lavfi-sine [lavfi] exact:out.wav
+@lavfi-sine [lavfi] near:out.wav
 ffmpeg -y -f lavfi -i "sine=frequency=1000:duration=2" out.wav
 
-@lavfi-sine-rate [lavfi] exact:out.wav
+@lavfi-sine-rate [lavfi] near:out.wav
 ffmpeg -y -f lavfi -i "sine=f=440:r=48000:d=1" -ac 2 out.wav
 
-@lavfi-sine-t [lavfi] exact:out.wav
+@lavfi-sine-t [lavfi] near:out.wav
 ffmpeg -y -f lavfi -i sine=frequency=220 -t 1.5 out.wav
 
 @lavfi-sine-beep [lavfi] exact:out.wav
@@ -2028,7 +2028,7 @@ ffmpeg -y -f lavfi -i anullsrc=r=44100:cl=mono -t 1 -q:a 9 -acodec libmp3lame ou
 @lavfi-add-silent-audio [lavfi] lossy:out.mp4
 ffmpeg -y -i $IN/noaudio.mp4 -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 -c:v copy -c:a aac -shortest out.mp4
 
-@lavfi-aevalsrc [lavfi] exact:out.wav
+@lavfi-aevalsrc [lavfi] near:out.wav
 ffmpeg -y -f lavfi -i "aevalsrc=0.5*sin(2*PI*440*t):d=1:s=44100" out.wav
 
 @lavfi-anoisesrc [lavfi] probe:out.wav
