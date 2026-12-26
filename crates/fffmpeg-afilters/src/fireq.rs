@@ -19,7 +19,7 @@ pub struct FirConvolver {
     n: usize,
     hop: usize,
     fft: Fft,
-    /// Kernel spectra, one per channel (or a single shared one).
+    /// Kernel spectra, one per channel (or a single shared one), in bit-reversed order.
     spectra: Vec<(Vec<f32>, Vec<f32>)>,
     /// `Some((gain, delay))` when every kernel is a scaled unit impulse: exact path.
     delta: Option<(f32, usize)>,
@@ -50,6 +50,9 @@ impl FirConvolver {
                 let mut re = vec![0.0f32; n];
                 let mut im = vec![0.0f32; n];
                 fft.forward_real(h, &mut re, &mut im);
+                // in the order the transform without reordering leaves a spectrum
+                fft.scramble(&mut re);
+                fft.scramble(&mut im);
                 (re, im)
             })
             .collect();
@@ -125,13 +128,13 @@ impl FirConvolver {
                     } else {
                         im.fill(0.0);
                     }
-                    fft.forward(&mut re, &mut im);
+                    fft.forward_scrambled(&mut re, &mut im);
                     for (((xr, xi), hr), hi) in re.iter_mut().zip(im.iter_mut()).zip(hr).zip(hi) {
                         let (r, i) = (*xr, *xi);
                         *xr = r * hr - i * hi;
                         *xi = r * hi + i * hr;
                     }
-                    fft.inverse(&mut re, &mut im);
+                    fft.inverse_scrambled(&mut re, &mut im);
                     out.extend_from_slice(&re[k - 1..]);
                     if pair {
                         out.extend_from_slice(&im[k - 1..]);
