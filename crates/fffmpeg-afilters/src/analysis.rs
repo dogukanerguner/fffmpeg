@@ -53,8 +53,10 @@ impl VolumeStats {
 
     /// Add 16-bit samples as they are.
     pub fn add_s16(&mut self, x: &[i16]) {
+        let h = &mut self.histogram[..0x10000];
         for &v in x {
-            self.histogram[(v as i32 + 32768) as usize] += 1;
+            // the sign bit flipped is the value plus 32768
+            h[(v as u16 ^ 0x8000) as usize] += 1;
         }
     }
 
@@ -127,8 +129,9 @@ impl VolumeStats {
     }
 }
 
-/// `volumedetect`: the frames pass as they are; 16-bit audio is counted without a
-/// detour through floating point (ffmpeg measures 16-bit samples).
+/// `volumedetect` works on 16-bit samples, as in ffmpeg: audio in another format is
+/// converted the way ffmpeg's graph converts it in front of the filter, counted, and
+/// goes on as 16 bits (so an encoder that takes 16 bits converts nothing again).
 struct VolumeDetect {
     stats: VolumeStats,
     done: bool,
@@ -148,14 +151,15 @@ impl Filter for VolumeDetect {
         Ok(vec![audio_inputs(inputs, 1, "volumedetect")?])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        if let Frame::Audio(a) = &frame {
-            match &a.data {
-                fffmpeg_core::AudioData::S16(p) => p.iter().for_each(|c| self.stats.add_s16(c)),
-                fffmpeg_core::AudioData::F32(p) => p.iter().for_each(|c| self.stats.add(c)),
-                other => other.to_f32().iter().for_each(|c| self.stats.add(c)),
-            }
+        let mut a = frame.into_audio()?;
+        if !matches!(a.data, fffmpeg_core::AudioData::S16(_)) {
+            a.data = a.data.convert_swr_blocks(fffmpeg_core::sample::SampleFormat::S16, &a.blocks, a.planar_float);
+            a.blocks.clear();
         }
-        out.push((0, frame));
+        if let fffmpeg_core::AudioData::S16(p) = &a.data {
+            p.iter().for_each(|c| self.stats.add_s16(c));
+        }
+        out.push((0, Frame::Audio(a)));
         Ok(())
     }
     fn flush(&mut self, _out: &mut FilterOutput) -> Result<()> {
