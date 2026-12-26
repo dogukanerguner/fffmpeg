@@ -71,6 +71,33 @@ fn unquote(s: &str) -> String {
     out
 }
 
+/// The file names of a list as they are written in it.
+fn listed_names(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.trim().split_once(char::is_whitespace))
+        .filter(|(key, _)| *key == "file")
+        .map(|(_, value)| unquote(value))
+        .collect()
+}
+
+/// ffmpeg's `safe_filename`: no absolute path, no `..`, no character a shell or a
+/// protocol could read a meaning into.
+fn safe_file_name(name: &str) -> bool {
+    let mut start = true;
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+            start = false;
+        } else if start {
+            return false;
+        } else if c == '/' {
+            start = true;
+        } else if c != '.' {
+            return false;
+        }
+    }
+    true
+}
+
 fn parse_list(text: &str, base: &Path) -> Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -201,6 +228,19 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
     // For a URL this is everything up to the last '/', query string removed.
     let dir_of = list.split(['?', '#']).next().unwrap_or(&list);
     let base = Path::new(dir_of).parent().map(Path::to_path_buf).unwrap_or_default();
+    // `-safe 1` (ffmpeg's default): a list may only name files below its own directory,
+    // spelled with letters, digits, `_`, `-`, and `.` inside a component.
+    if options.get("safe").map_or(true, |v| v.trim() != "0") {
+        for name in listed_names(&text) {
+            if !safe_file_name(&name) {
+                crate::log::emit(
+                    crate::log::ERROR,
+                    &format!("{} Unsafe file name '{name}'", crate::fail::ctx("concat")),
+                );
+                return Err(Error::Io(std::io::Error::from_raw_os_error(1)));
+            }
+        }
+    }
     let entries = parse_list(&text, &base)?;
     let mut d = ConcatDemuxer {
         entries,
@@ -234,7 +274,7 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
         }
     }
     let first = first.unwrap();
-    d.metadata = first.demuxer.metadata().clone();
+    // as in ffmpeg the joined file has no tags of its own; the streams keep theirs
     d.streams = first
         .demuxer
         .streams()
@@ -242,6 +282,8 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
         .map(|s| {
             let mut s = s.clone();
             s.start_time = Some(0);
+            // ffmpeg's concat demuxer carries no dispositions over
+            s.disposition = Default::default();
             s.duration = total.map(|t| rescale(t, Rational::MICROS, s.time_base));
             s.nb_frames = None;
             s

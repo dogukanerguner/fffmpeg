@@ -939,7 +939,11 @@ fn concat_list_with_http_entries() {
         "list.ffconcat",
         format!("ffconcat version 1.0\nfile '{}'\nfile '{}'\n", srv.url("/a.mp4"), srv.url("/a.mp4")),
     );
-    let ours = packets(FFFPROBE, &d.path("list.ffconcat"));
+    // URLs in a list are "unsafe file names" unless `-safe 0` is given, as in ffmpeg.
+    let o = run(FFFPROBE, &["-v", "error", &d.path("list.ffconcat")]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Unsafe file name 'http://"));
+    let ours = packets_with(FFFPROBE, &["-safe", "0"], &d.path("list.ffconcat"));
     assert_eq!(ours.0.len(), 400);
     // The list itself can be served over HTTP, with entries relative to it.
     d.write("rel.ffconcat", "ffconcat version 1.0\nfile 'a.mp4'\nfile 'a.mp4'\n");
