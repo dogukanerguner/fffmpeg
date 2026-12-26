@@ -32,10 +32,6 @@ macro_rules! fft_impl {
             /// Twiddles of all stages, stage with half-length `h` at `[h-1, 2h-1)`.
             tw_re: Vec<$t>,
             tw_im: Vec<$t>,
-            /// The points of a block whose stages are done before the next block is
-            /// begun, and the half-length from which stages go one a pass.
-            block: usize,
-            pair_below: usize,
             /// Bluestein state for non power-of-two sizes.
             blue: Option<Box<Bluestein>>,
         }
@@ -77,7 +73,7 @@ macro_rules! fft_impl {
                         }
                         h *= 2;
                     }
-                    $name { n, rev, swaps, tw_re, tw_im, block: $block, pair_below: PAIR_BELOW, blue: None }
+                    $name { n, rev, swaps, tw_re, tw_im, blue: None }
                 } else {
                     let m = (2 * n - 1).next_power_of_two();
                     let inner = $name::new(m);
@@ -107,8 +103,6 @@ macro_rules! fft_impl {
                         swaps: Vec::new(),
                         tw_re: Vec::new(),
                         tw_im: Vec::new(),
-                        block: $block,
-                        pair_below: PAIR_BELOW,
                         blue: Some(Box::new(Bluestein { m, inner, chirp_re, chirp_im, kern_re, kern_im })),
                     }
                 }
@@ -228,7 +222,7 @@ macro_rules! fft_impl {
                 // The stages inside a block that fits the first-level cache are done
                 // block by block: a stage on one block does not read another, so the
                 // order between blocks is free. The others walk the whole.
-                let block = n.min(self.block);
+                let block = n.min(BLOCK);
                 if net == Net::ToScrambled {
                     self.span_down::<L>(re, im, block);
                     for (r, i) in re.chunks_exact_mut(block).zip(im.chunks_exact_mut(block)) {
@@ -282,7 +276,7 @@ macro_rules! fft_impl {
                 let mut top = re.len() / 2;
                 while top >= low {
                     let h = top / 2;
-                    if h >= low && h < self.pair_below {
+                    if h >= low && h < PAIR_BELOW {
                         let (wr, wi) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
                         let (w2r, w2i) = (&self.tw_re[2 * h - 1..4 * h - 1], &self.tw_im[2 * h - 1..4 * h - 1]);
                         for (r, i) in re.chunks_exact_mut(4 * h).zip(im.chunks_exact_mut(4 * h)) {
@@ -375,7 +369,7 @@ macro_rules! fft_impl {
                 let n = re.len();
                 while h < n {
                     let (wr, wi) = (&self.tw_re[h - 1..2 * h - 1], &self.tw_im[h - 1..2 * h - 1]);
-                    if 4 * h <= n && h < self.pair_below {
+                    if 4 * h <= n && h < PAIR_BELOW {
                         let (w2r, w2i) = (&self.tw_re[2 * h - 1..4 * h - 1], &self.tw_im[2 * h - 1..4 * h - 1]);
                         for (r, i) in re.chunks_exact_mut(4 * h).zip(im.chunks_exact_mut(4 * h)) {
                             if h % L == 0 {
@@ -396,18 +390,6 @@ macro_rules! fft_impl {
                         h *= 2;
                     }
                 }
-            }
-
-            #[cfg(test)]
-            #[allow(dead_code)]
-            pub(crate) fn rev_pairs(&self) -> &[(u32, u32)] {
-                &self.swaps
-            }
-
-            #[cfg(test)]
-            #[allow(dead_code)]
-            pub(crate) fn tune(&mut self, block: usize, pair_below: usize) {
-                (self.block, self.pair_below) = (block, pair_below);
             }
 
             /// One stage on a block of two halves of `h` values, `h` a multiple of `L`.
@@ -609,6 +591,10 @@ macro_rules! fft_impl {
         fn mul_add<const L: usize>(a: [$t; L], b: [$t; L], c: [$t; L], d: [$t; L]) -> [$t; L] {
             add(mul(a, b), mul(c, d))
         }
+
+        /// The points of a block whose stages are done before the next block is begun:
+        /// with their factors they fit a first-level cache.
+        const BLOCK: usize = $block;
 
         /// Two stages in one pass read and write four quarters of a block in each of
         /// `re` and `im`. From a page apart on, those eight places and the factors
@@ -815,70 +801,6 @@ mod tests {
             }
         }
         (or, oi)
-    }
-
-    #[test]
-    #[ignore]
-    fn tmp_bench_fft() {
-        for n in [256usize, 2048, 4096, 16384, 65536] {
-            let mut rng = crate::util::Rng::new(7);
-            let re0: Vec<f32> = (0..n).map(|_| rng.bipolar() as f32).collect();
-            let (mut re, mut im) = (re0.clone(), re0.clone());
-            let reps = (1 << 24) / n;
-            // (block, pair_below); the first is the reference loop, the second swaps only
-            let variants = [
-                (0, 0),
-                (1, 0),
-                (2048, 1024),
-                (2048, usize::MAX),
-                (1024, 1024),
-                (4096, 1024),
-                (2048, 4096),
-                (1 << 30, 1024),
-            ];
-            let plans: Vec<Fft> = variants
-                .iter()
-                .map(|&(b, p)| {
-                    let mut f = Fft::new(n);
-                    if b > 1 {
-                        f.tune(b, p);
-                    }
-                    f
-                })
-                .collect();
-            let mut best = vec![f64::MAX; variants.len()];
-            for _ in 0..5 {
-                for (which, f) in plans.iter().enumerate() {
-                    let t = std::time::Instant::now();
-                    for _ in 0..reps {
-                        re.copy_from_slice(&re0);
-                        im.copy_from_slice(&re0);
-                        match which {
-                            0 => f.radix2_ref(&mut re, &mut im),
-                            1 => {
-                                for &(i, j) in f.rev_pairs() {
-                                    re.swap(i as usize, j as usize);
-                                    im.swap(i as usize, j as usize);
-                                }
-                            }
-                            8 => {
-                                f.forward_scrambled(&mut re, &mut im);
-                                f.inverse_scrambled(&mut re, &mut im);
-                            }
-                            9 => {
-                                f.forward(&mut re, &mut im);
-                                f.inverse(&mut re, &mut im);
-                            }
-                            _ => f.forward(&mut re, &mut im),
-                        }
-                        std::hint::black_box(&mut re);
-                    }
-                    best[which] = best[which].min(t.elapsed().as_secs_f64() / reps as f64);
-                }
-            }
-            let ns: Vec<String> = best.iter().map(|b| format!("{:.2}", b * 1e9 / n as f64)).collect();
-            eprintln!("fftbench n={n} ns/point: ref {} | swaps {} | b2048,p1024 {} | b2048,pInf {} | b1024,p1024 {} | b4096,p1024 {} | b2048,p4096 {} | bInf,p1024 {} | pair scrambled {} | pair ordered {}", ns[0], ns[1], ns[2], ns[3], ns[4], ns[5], ns[6], ns[7], ns[8], ns[9]);
-        }
     }
 
     /// The fast loops give the bits of the plain ones.
