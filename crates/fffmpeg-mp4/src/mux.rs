@@ -2758,6 +2758,10 @@ fn shift_file(name: &str, from: u64, to: u64, moov: &[u8]) -> std::io::Result<()
 }
 
 impl Muxer for Mp4Muxer {
+    fn time_base(&self, stream: usize) -> Option<Rational> {
+        let t = self.tracks.get(self.map.get(stream).copied().flatten()?)?;
+        (t.timescale > 0).then(|| Rational::new(1, t.timescale as i64))
+    }
     fn set_chapters(&mut self, chapters: &[Chapter]) {
         self.chapters = chapters.to_vec();
     }

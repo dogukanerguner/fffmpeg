@@ -187,6 +187,32 @@ impl NalConv {
             let has_aud = self.is_aud(data[ranges[0].0]);
             let has_sps = ranges.iter().any(|r| self.is_sps(data[r.0]));
             let add_ps = key && !has_sps && !self.ps.is_empty();
+            if !self.hevc {
+                // As ffmpeg lays it out: the parameter sets stand right in front of the
+                // first IDR slice, and only the first unit has a long start code.
+                let mut add_ps = add_ps;
+                if !has_aud {
+                    self.push_aud(out);
+                }
+                if add_ps && !ranges.iter().any(|r| self.nal_type(data[r.0]) == 5) {
+                    out.extend_from_slice(&self.ps);
+                    add_ps = false;
+                }
+                for (k, r) in ranges.iter().enumerate() {
+                    let t = self.nal_type(data[r.0]);
+                    let mut long = k == 0 || t == 7 || t == 8;
+                    if add_ps && t == 5 {
+                        out.extend_from_slice(&self.ps);
+                        (add_ps, long) = (false, false);
+                    }
+                    if long {
+                        out.push(0);
+                    }
+                    out.extend_from_slice(&[0, 0, 1]);
+                    out.extend_from_slice(&data[r.0..r.1]);
+                }
+                return;
+            }
             if !has_aud {
                 self.push_aud(out);
                 if add_ps {
@@ -964,6 +990,9 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
 }
 
 impl Muxer for TsMuxer {
+    fn time_base(&self, _stream: usize) -> Option<fffmpeg_core::Rational> {
+        Some(fffmpeg_core::Rational::new(1, 90_000))
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         self.writer = Some(TsWriter::new(streams, metadata, &self.opts)?);
         Ok(())

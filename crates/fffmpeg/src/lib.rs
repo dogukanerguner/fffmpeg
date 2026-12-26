@@ -19,6 +19,7 @@ pub mod probe;
 pub mod segmux;
 #[cfg(feature = "vfx")]
 pub mod subs;
+pub mod timing;
 pub mod vsync;
 
 pub use fffmpeg_core as core;

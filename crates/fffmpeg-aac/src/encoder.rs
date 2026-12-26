@@ -694,6 +694,13 @@ impl AacEncoder {
             p.duration = next - pts;
             p.time_base = self.time_base;
             p.key = true;
+            // The last block plays up to the end of the input only: the padding that fills
+            // it is not part of the sound, and containers store the shorter length.
+            if self.flushed {
+                let left = self.samples_in as i64 - (k - 1) * FRAME as i64;
+                p.duration =
+                    (base + rescale((k - 1) * FRAME as i64 + left.min(FRAME as i64), tb_in, self.time_base)) - pts;
+            }
             self.out.push_back(p);
             self.blocks_out += 1;
         }

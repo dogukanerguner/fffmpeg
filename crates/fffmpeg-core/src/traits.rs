@@ -28,6 +28,12 @@ pub trait Demuxer: Send {
     fn seek(&mut self, _ts_us: i64) -> Result<()> {
         Err(Error::unsupported("seeking is not supported by this demuxer"))
     }
+    /// After a `seek` in a format that can be entered at any packet: the byte position of
+    /// the packet at the target. `seek` itself goes back to the keyframe a decoder needs;
+    /// a stream copy starts here, as ffmpeg's does. `None`: no difference.
+    fn seek_landing(&self) -> Option<u64> {
+        None
+    }
     /// Chapters, if the container has any.
     fn chapters(&self) -> &[Chapter] {
         &[]
@@ -65,6 +71,12 @@ pub trait Muxer: Send {
     /// that has one queued, as (stream index, microseconds), announced once before the
     /// first packet is written.
     fn first_timestamps(&mut self, _firsts: &[(usize, i64)]) {}
+    /// The clock a stream is stored with, once the header is written. The caller then
+    /// converts the timestamps itself, which it can do better: it knows how long the
+    /// packets are and evens out what a coarse source clock has rounded.
+    fn time_base(&self, _stream: usize) -> Option<Rational> {
+        None
+    }
 }
 
 /// Turns packets into frames.

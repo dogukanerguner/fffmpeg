@@ -922,6 +922,9 @@ impl HeadBuf<'_> {
 }
 
 impl Muxer for MatroskaMuxer {
+    fn time_base(&self, _stream: usize) -> Option<Rational> {
+        Some(self.tb)
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         if !self.tracks.is_empty() || self.header_written {
             return Err(Error::arg("matroska: write_header called twice"));

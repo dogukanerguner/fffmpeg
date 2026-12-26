@@ -91,6 +91,17 @@ struct Cue {
     cluster: u64,
 }
 
+/// Which packets behind a seek are delivered (subtitles always are).
+#[derive(Clone, Copy, PartialEq)]
+enum Resume {
+    Now,
+    /// From the first keyframe of any stream that is not before this time: the indexed one,
+    /// unless other packets in front of it are as late.
+    AtKey(i64),
+    /// From the first keyframe of this stream.
+    WithStream(usize),
+}
+
 struct RawBlock {
     track: usize,
     rel: i16,
@@ -136,8 +147,10 @@ pub struct MatroskaDemuxer {
     /// Attached files read from the header, until they are turned into streams.
     attachments: Vec<Attachment>,
     header_done: bool,
-    /// After a seek: drop packets of this (video) stream until its first keyframe.
-    drop_until_key: Option<usize>,
+    /// Position of the cluster being read.
+    cluster_pos: u64,
+    /// After a seek: where reading resumes.
+    resume: Resume,
 }
 
 impl MatroskaDemuxer {
@@ -196,7 +209,8 @@ impl MatroskaDemuxer {
             pending_tags: Vec::new(),
             attachments: Vec::new(),
             header_done: false,
-            drop_until_key: None,
+            cluster_pos: 0,
+            resume: Resume::Now,
         };
         d.read_header()?;
         d.find_start_times();
@@ -1268,7 +1282,10 @@ impl MatroskaDemuxer {
             }
             id::BLOCK_GROUP => self.read_block_group(size)?,
             id::TIMESTAMP => self.cluster_ts = self.read_uint(size)?.min(MAX_TICKS),
-            id::CLUSTER => self.cluster_ts = 0,
+            id::CLUSTER => {
+                self.cluster_ts = 0;
+                self.cluster_pos = pos;
+            }
             id::SEGMENT => {
                 // a concatenated / restarted stream
                 if self.first_cluster.is_none() {
@@ -1446,6 +1463,53 @@ impl MatroskaDemuxer {
                 _ => return Ok(false), // next level 1 element
             }
         }
+    }
+
+    /// The entry of the index a seek to `target` ends at, as (cluster position, time): the
+    /// last keyframe of the main stream not behind the target. Behind the last entry the
+    /// keyframes are read off the file, as ffmpeg does.
+    fn indexed_position(&mut self, target: u64) -> Option<(u64, u64)> {
+        self.load_cues();
+        let main = self
+            .streams
+            .iter()
+            .position(|s| s.params.media_type == MediaType::Video && !s.disposition.attached_pic)
+            .or_else(|| self.streams.iter().position(|s| s.params.media_type == MediaType::Audio))?;
+        let number = self.tracks[main].number;
+        let mut found = None;
+        let mut behind = false;
+        for c in self.cues.iter().filter(|c| c.track == number) {
+            if c.time > target {
+                behind = true;
+                break;
+            }
+            found = Some((c.cluster.checked_add(self.segment_start)?, c.time));
+        }
+        let (mut pos, mut time) = found?;
+        if pos >= self.input.size().unwrap_or(u64::MAX) {
+            return None;
+        }
+        if !behind && time < target {
+            self.input.seek(pos).ok()?;
+            self.queue.clear();
+            self.cluster_ts = 0;
+            self.done = false;
+            'scan: loop {
+                while let Some(p) = self.queue.pop_front() {
+                    let Some(t) = p.pts_or_dts().filter(|_| p.stream_index == main && p.key) else { continue };
+                    if t > target as i64 {
+                        break 'scan;
+                    }
+                    if t > time as i64 {
+                        (pos, time) = (self.cluster_pos, t as u64);
+                    }
+                }
+                if self.done || self.step().is_err() {
+                    break;
+                }
+            }
+        }
+        Some((pos, time))
     }
 
     fn seek_position(&mut self, target: u64) -> Option<u64> {
@@ -1634,11 +1698,17 @@ impl Demuxer for MatroskaDemuxer {
     fn read_packet(&mut self) -> Result<Packet> {
         loop {
             if let Some(p) = self.queue.pop_front() {
-                if self.drop_until_key == Some(p.stream_index) {
-                    if !p.key {
+                if self.resume != Resume::Now && self.streams[p.stream_index].params.media_type != MediaType::Subtitle {
+                    let go = p.key
+                        && match self.resume {
+                            Resume::AtKey(t) => p.pts_or_dts().is_none_or(|v| v >= t),
+                            Resume::WithStream(i) => p.stream_index == i,
+                            Resume::Now => true,
+                        };
+                    if !go {
                         continue;
                     }
-                    self.drop_until_key = None;
+                    self.resume = Resume::Now;
                 }
                 return Ok(p);
             }
@@ -1657,17 +1727,25 @@ impl Demuxer for MatroskaDemuxer {
             return Ok(());
         };
         let scale = self.scale.max(1) as i128;
-        let target = (ts_us.max(0) as i128 * 1000 / scale).min(i64::MAX as i128) as u64;
-        let pos = if target == 0 { first } else { self.seek_position(target).unwrap_or(first) };
+        let target = ((ts_us.max(0) as i128 * 1000 + scale / 2) / scale).min(i64::MAX as i128) as u64;
+        // Frames in front of the first keyframe cannot be decoded after a seek.
+        let video = self
+            .streams
+            .iter()
+            .position(|s| s.params.media_type == MediaType::Video && !s.params.codec_id.is_intra_only());
+        let by_video = video.map_or(Resume::Now, Resume::WithStream);
+        let (pos, resume) = if target == 0 {
+            (first, by_video)
+        } else if let Some((cluster, time)) = self.indexed_position(target) {
+            (cluster, Resume::AtKey(time as i64))
+        } else {
+            (self.seek_position(target).unwrap_or(first), by_video)
+        };
         self.input.seek(pos)?;
         self.queue.clear();
         self.cluster_ts = 0;
         self.done = false;
-        // Frames in front of the first keyframe cannot be decoded after a seek.
-        self.drop_until_key = self
-            .streams
-            .iter()
-            .position(|s| s.params.media_type == MediaType::Video && !s.params.codec_id.is_intra_only());
+        self.resume = resume;
         Ok(())
     }
 

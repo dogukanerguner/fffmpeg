@@ -10,6 +10,7 @@
 //! ```
 use crate::cli::{spec_matches, CommandLine, FileOpts, StreamIdent};
 use crate::graph::Graph;
+use crate::timing::{DecodeClock, SampleClock};
 use crate::{log_error, log_info, log_verbose, log_warn};
 use crossbeam_channel::{bounded, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use fffmpeg_core::options::parse_size;
@@ -479,7 +480,15 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
     let mut seek_failed = false;
     if ss > 0 {
         seeking = fo.get("accurate_seek") != Some("0");
-        if let Err(e) = demuxer.seek(start_us + ss) {
+        // formats that seek by decode time: pictures shown at the position are decoded earlier
+        let lead = if !crate::timing::seeks_by_pts(format.name)
+            && streams.iter().any(|s| s.media_type() == MediaType::Video && crate::timing::reorder_depth(&s.params) > 0)
+        {
+            crate::timing::SEEK_LEAD_US
+        } else {
+            0
+        };
+        if let Err(e) = demuxer.seek(start_us + ss - lead) {
             log_verbose!("{}: seek not available ({e}); reading from the start", fo.url);
             seek_failed = true;
         }
@@ -1448,8 +1457,8 @@ impl CopyRoute {
     /// and everything from there on is copied, with timestamps below zero: muxers
     /// that can express it (MP4 edit lists) hide the lead-in, others shift the file.
     /// The copy ends at the first packet whose dts reaches the end of the window.
-    fn send(&mut self, pkt: Packet) -> Result<bool> {
-        let ts = pkt.dts_or_pts().map(|t| rescale(t, pkt.time_base, Rational::MICROS)).unwrap_or(0);
+    /// `ts`: the packet's decode time in microseconds.
+    fn send(&mut self, pkt: Packet, ts: i64) -> Result<bool> {
         if ts - self.ss_us > self.out_stop.load(Ordering::Relaxed) {
             return Ok(false);
         }
@@ -1513,6 +1522,11 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let mut pass_end_us = 0i64;
     let mut loops_left = inp.loops;
     let mut discont = crate::discont::Discontinuity::new(inp.format.name, n);
+    let mut clocks: Vec<DecodeClock> = inp.streams.iter().map(DecodeClock::new).collect();
+    // `-ss` in a format that is read from any packet on: copies begin right there, not at
+    // the keyframe in front of it that decoding needs
+    let copy_from = inp.demuxer.seek_landing();
+    let mut landed = vec![copy_from.is_none(); n];
     let wall_start = Instant::now();
     // Soft seek: the packets since the last video keyframe, until the position is reached.
     let mut held: Option<Vec<Packet>> = inp.soft_seek.then(Vec::new);
@@ -1594,7 +1608,13 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
             held = None;
             continue;
         }
-        if let Some(ts) = ts_us {
+        let has_ts = ts_us.is_some();
+        let stored_dts = pkt.dts;
+        let dts_us = clocks[si].next(&mut pkt);
+        let guessed_dts = pkt.dts.or_else(|| Some(rescale(dts_us, Rational::MICROS, pkt.time_base)));
+        pkt.dts = stored_dts;
+        if has_ts {
+            let ts = dts_us;
             let first = *first_ts.get_or_insert(ts);
             let end = ts + rescale(pkt.duration.max(0), pkt.time_base, Rational::MICROS);
             if end > pass_end_us {
@@ -1602,16 +1622,13 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
             }
             if let Some(limit) = inp.end_us {
                 // A stream ends at the first packet whose dts reaches the limit, as in ffmpeg
-                // (decoders then trim to the exact time). A packet that only carries a pts
-                // may still be followed by earlier pictures: video gets slack for reordering.
-                // Audio is not cut at all when the limit is less than half a sample (no
-                // limit then, see `run_decoder`).
+                // (decoders then trim to the exact time). Audio is not cut at all when the
+                // limit is less than half a sample (no limit then, see `run_decoder`).
                 let st = &inp.streams[si];
-                let slack = if pkt.dts.is_none() && st.media_type() == MediaType::Video { 1_000_000 } else { 0 };
                 let none = st.media_type() == MediaType::Audio
                     && rescale(limit, Rational::MICROS, Rational::new(1, st.params.sample_rate.max(1) as i64)) == 0;
                 let limit = if inp.relative_end { limit + first.min(0) } else { limit };
-                if !none && ts >= limit + slack {
+                if !none && ts >= limit {
                     done[si] = true;
                     routes[si].clear();
                     continue;
@@ -1625,6 +1642,7 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
                 }
             }
         }
+        landed[si] |= pkt.pos >= copy_from && pkt.pos.is_some();
         let list = &mut routes[si];
         let mut i = 0;
         // The last consumer gets the packet itself; only fan-out pays for copies.
@@ -1634,7 +1652,17 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
             let alive = match &mut list[i] {
                 Route::Decode(_) if inp.key_only && !p.key && inp.streams[si].media_type() == MediaType::Video => true,
                 Route::Decode(tx) => tx.send(Batch::One(p)).is_ok(),
-                Route::Copy(c) => c.send(p)?,
+                Route::Copy(c) => {
+                    let mut p = p;
+                    if !landed[si] {
+                        true
+                    } else {
+                        if p.dts.is_none() && c.sub.is_none() {
+                            p.dts = guessed_dts;
+                        }
+                        c.send(p, dts_us)?
+                    }
+                }
             };
             if alive {
                 i += 1;
@@ -3105,8 +3133,6 @@ struct MuxJob {
     copied: Vec<bool>,
     video_stream: Option<usize>,
     allow_negative_ts: bool,
-    /// The container's clock is in milliseconds (Matroska, FLV).
-    ms_ticks: bool,
     shift: TsShift,
     pts_only: bool,
     primary: bool,
@@ -3125,7 +3151,8 @@ struct MuxState {
     queues: Vec<VecDeque<Packet>>,
     final_idx: Vec<Option<usize>>,
     header_written: bool,
-    shift_us: Option<i64>,
+    /// Added to every timestamp, in ticks of the time base next to it.
+    shift: Option<(i64, Rational)>,
     shortest_end: Option<i64>,
     last_dts: Vec<Option<i64>>,
     written: u64,
@@ -3142,6 +3169,12 @@ struct MuxState {
     cut: Vec<bool>,
     /// `-shortest`: how far each stream's source has got.
     fed: Vec<Option<i64>>,
+    /// Per written stream: the muxer's clock, the sample count, what is written.
+    clocks: Vec<Option<Rational>>,
+    sample_clocks: Vec<SampleClock>,
+    params: Vec<CodecParameters>,
+    /// Per stream: the packet at the front of the queue is on the muxer's clock already.
+    converted: Vec<bool>,
 }
 
 impl MuxState {
@@ -3194,6 +3227,9 @@ impl MuxState {
             e => annotate(&self.job.url, e),
         })?;
         self.header_written = true;
+        self.clocks = (0..list.len()).map(|i| self.job.muxer.time_base(i)).collect();
+        self.sample_clocks = list.iter().map(|_| SampleClock::default()).collect();
+        self.params = list.iter().map(|s| s.params.clone()).collect();
         if crate::log::enabled(crate::log::INFO) {
             // what ffmpeg prints once the output is set up
             let mut text = format!("Output #{}, {}, to '{}':\n", self.job.index, self.job.format_name, self.job.url);
@@ -3205,27 +3241,49 @@ impl MuxState {
         Ok(())
     }
 
+    /// Put the next packet of a stream on the clock the muxer stores.
+    fn convert_front(&mut self, i: usize) {
+        if self.converted[i] {
+            return;
+        }
+        let (Some(p), Some(fi)) = (self.queues[i].front_mut(), self.final_idx[i]) else { return };
+        self.converted[i] = true;
+        let Some(tb) = self.clocks.get(fi).copied().flatten() else { return };
+        let rate = self.params[fi].sample_rate as i64;
+        match p.dts_or_pts() {
+            Some(d) if self.kinds[fi] == 1 && rate > 0 => {
+                let samples = crate::timing::packet_samples(&self.params[fi], p.data.len());
+                let d = self.sample_clocks[fi].convert(d, p.time_base, tb, rate, samples);
+                p.duration = rescale(p.duration, p.time_base, tb);
+                p.time_base = tb;
+                (p.pts, p.dts) = (Some(d), Some(d));
+            }
+            _ => p.rescale_ts(tb),
+        }
+    }
+
     fn write_ready(&mut self, force: bool, shared: &Shared) -> Result<()> {
         let n = self.job.nstreams;
         if !self.header_written {
             return Ok(());
         }
         loop {
-            let mut best: Option<(usize, i64)> = None;
+            // (stream, time in microseconds, the same in nanoseconds: a tick can be shorter)
+            let mut best: Option<(usize, i64, i128)> = None;
             let mut waiting = false;
             let mut total = 0usize;
             let (mut lo, mut hi) = (i64::MAX, i64::MIN);
             for i in 0..n {
+                self.convert_front(i);
                 total += self.queues[i].len();
                 match self.queues[i].front() {
                     Some(p) => {
-                        // (containers that count in milliseconds interleave by the rounded value)
-                        let t = match p.dts_or_pts() {
-                            Some(d) if self.job.ms_ticks => rescale(d, p.time_base, Rational::MILLIS) * 1000,
-                            _ => pkt_us(p).unwrap_or(i64::MIN),
-                        };
-                        if best.map_or(true, |(_, b)| t < b) {
-                            best = Some((i, t));
+                        let t = pkt_us(p).unwrap_or(i64::MIN);
+                        let exact = p.dts_or_pts().map_or(i128::MIN, |d| {
+                            d as i128 * p.time_base.num as i128 * 1_000_000_000 / (p.time_base.den as i128).max(1)
+                        });
+                        if best.is_none_or(|(_, _, b)| exact < b) {
+                            best = Some((i, t, exact));
                         }
                         lo = lo.min(t);
                         if let Some(b) = self.queues[i].back().and_then(pkt_us) {
@@ -3239,7 +3297,7 @@ impl MuxState {
                     }
                 }
             }
-            let Some((i, t)) = best else { return Ok(()) };
+            let Some((i, t, _)) = best else { return Ok(()) };
             let overflow = total > 8192 || (hi > lo && lo != i64::MIN && hi - lo > 10_000_000);
             if waiting && !force && !overflow {
                 return Ok(());
@@ -3262,6 +3320,7 @@ impl MuxState {
                 }
             }
             let mut p = self.queues[i].pop_front().unwrap();
+            self.converted[i] = false;
             let Some(fi) = self.final_idx[i] else { continue };
             if self.size_hit {
                 continue;
@@ -3285,7 +3344,7 @@ impl MuxState {
             // ffmpeg's `time=` is taken before the muxer moves the timestamps
             let end_us = p.dts_or_pts().map(|t| rescale(t + p.duration.max(0), p.time_base, Rational::MICROS));
             // shift so that timestamps do not start below zero
-            if self.shift_us.is_none() {
+            if self.shift.is_none() {
                 // Containers that only store pts (Matroska) are shifted by the smallest pts, others by dts.
                 let mut first = t;
                 if self.job.pts_only {
@@ -3309,17 +3368,30 @@ impl MuxState {
                     }
                     self.job.muxer.first_timestamps(&firsts);
                 }
-                self.shift_us = Some(match self.job.shift {
-                    TsShift::Disabled => 0,
-                    TsShift::MakeZero if known => -first,
-                    TsShift::NonNegative if known && first < 0 => -first,
-                    TsShift::Auto if known && first < 0 && !self.job.allow_negative_ts => -first,
-                    _ => 0,
+                let wanted = known
+                    && match self.job.shift {
+                        TsShift::Disabled => false,
+                        TsShift::MakeZero => true,
+                        TsShift::NonNegative => first < 0,
+                        TsShift::Auto => first < 0 && !self.job.allow_negative_ts,
+                    };
+                // The shift is counted on the clock the first packet is written with, so
+                // that the first packet lands on zero exactly.
+                let tb = p.time_base;
+                self.shift = Some(match (wanted, self.job.pts_only) {
+                    (false, _) => (0, Rational::MICROS),
+                    (true, true) => (-first, Rational::MICROS),
+                    (true, false) => (-rescale(p.dts_or_pts().unwrap_or(0), p.time_base, tb), tb),
                 });
             }
-            let sh = self.shift_us.unwrap();
+            let (sh, sh_tb) = self.shift.unwrap();
             if sh != 0 {
-                let d = rescale(sh, Rational::MICROS, p.time_base);
+                // (the other streams: rounded up, as ffmpeg does)
+                let (num, den) = (
+                    sh as i128 * sh_tb.num as i128 * p.time_base.den as i128,
+                    sh_tb.den as i128 * p.time_base.num as i128,
+                );
+                let d = -(-num).div_euclid(den.max(1)) as i64;
                 p.pts = p.pts.map(|v| v + d);
                 p.dts = p.dts.map(|v| v + d);
             }
@@ -3377,7 +3449,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
         queues: (0..n).map(|_| VecDeque::new()).collect(),
         final_idx: vec![None; n],
         header_written: false,
-        shift_us: None,
+        shift: None,
         shortest_end: None,
         last_dts: vec![None; n],
         written: 0,
@@ -3389,6 +3461,10 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
         shortest_owner: None,
         cut: vec![false; n],
         fed: vec![None; n],
+        clocks: Vec::new(),
+        sample_clocks: Vec::new(),
+        params: Vec::new(),
+        converted: vec![false; n],
     };
     // end (pts + duration, microseconds) of what each stream delivered: with B-frames the
     // last packets in decoding order are not the last pictures
@@ -3842,6 +3918,8 @@ fn run_plan(
                 allow_negative_ts: matches!(
                     o.format.name,
                     "mp4"
+                        | "ogg"
+                        | "oga" | "ogv" | "spx" | "opus"
                         | "lrc"
                         // (Matroska moves a negative start to zero itself, in whole ticks)
                         | "matroska"
@@ -3866,7 +3944,6 @@ fn run_plan(
                         | "crc"
                         | "streamhash"
                 ),
-                ms_ticks: matches!(o.format.name, "matroska" | "webm" | "flv"),
                 shift: match o.fo.get("avoid_negative_ts") {
                     Some("make_zero" | "2") => TsShift::MakeZero,
                     Some("make_non_negative" | "1") => TsShift::NonNegative,

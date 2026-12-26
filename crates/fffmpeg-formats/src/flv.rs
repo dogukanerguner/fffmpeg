@@ -1059,6 +1059,9 @@ pub(crate) fn strip_adts(data: &[u8]) -> Option<(Vec<u8>, &[u8])> {
 }
 
 impl Muxer for FlvMuxer {
+    fn time_base(&self, _stream: usize) -> Option<Rational> {
+        Some(Rational::MILLIS)
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         let mut video: Option<&Stream> = None;
         let mut audio: Option<&Stream> = None;
