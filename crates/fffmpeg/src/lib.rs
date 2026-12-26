@@ -17,9 +17,9 @@ pub mod pardec;
 pub mod pipeline;
 pub mod probe;
 pub mod segmux;
-pub mod vsync;
 #[cfg(feature = "vfx")]
 pub mod subs;
+pub mod vsync;
 
 pub use fffmpeg_core as core;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};

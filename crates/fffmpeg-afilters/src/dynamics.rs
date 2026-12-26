@@ -1105,7 +1105,10 @@ impl Dynaudnorm {
         } else {
             f64::MAX
         };
-        LocalGain { gain: bound(self.max_gain, max_gain.min(rms_gain)), active: self.threshold <= 0.0 || peak > self.threshold }
+        LocalGain {
+            gain: bound(self.max_gain, max_gain.min(rms_gain)),
+            active: self.threshold <= 0.0 || peak > self.threshold,
+        }
     }
 
     /// The gain a frame at the nominal peak level would get (used to pad the history
@@ -1121,7 +1124,10 @@ impl Dynaudnorm {
         let max_gain = self.peak / level.max(f64::EPSILON);
         let rms_gain =
             if self.target_rms > f64::EPSILON { self.target_rms / level.max(f64::EPSILON) } else { f64::MAX };
-        LocalGain { gain: bound(self.max_gain, max_gain.min(rms_gain)), active: self.threshold <= 0.0 || level > self.threshold }
+        LocalGain {
+            gain: bound(self.max_gain, max_gain.min(rms_gain)),
+            active: self.threshold <= 0.0 || level > self.threshold,
+        }
     }
 
     fn update_history(&mut self, ci: usize, g: LocalGain) {

@@ -3,9 +3,7 @@
 //!
 //! Implemented from the public specifications (ITU-R BS.1770-4, EBU Tech 3341 / 3342).
 use crate::util::{audio_inputs, default_layout, desc, O};
-use fffmpeg_core::{
-    AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Registry, Result,
-};
+use fffmpeg_core::{AudioData, AudioFrame, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Registry, Result};
 use std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------------------
@@ -847,7 +845,10 @@ impl Ebur128 {
                 for (c, p) in m.lagged_true_peaks().iter().enumerate() {
                     meta.push((format!("lavfi.r128.true_peaks_ch{c}"), f3(*p)));
                 }
-                meta.push(("lavfi.r128.true_peak".to_string(), f3(m.lagged_true_peaks().into_iter().fold(0.0, f64::max))));
+                meta.push((
+                    "lavfi.r128.true_peak".to_string(),
+                    f3(m.lagged_true_peaks().into_iter().fold(0.0, f64::max)),
+                ));
             }
         }
         if fffmpeg_core::flog::enabled(self.framelog) {

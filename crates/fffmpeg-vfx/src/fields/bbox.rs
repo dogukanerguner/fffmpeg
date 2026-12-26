@@ -41,7 +41,11 @@ pub struct BBox {
 impl BBox {
     pub fn new(o: &Options) -> Result<BBox> {
         check_known("bbox", o, &["min_val"])?;
-        Ok(BBox { min_val: opt_i64_range(o, &["min_val"], 16, 0, 65535)?.min(255) as u8, n: 0, last_line: String::new() })
+        Ok(BBox {
+            min_val: opt_i64_range(o, &["min_val"], 16, 0, 65535)?.min(255) as u8,
+            n: 0,
+            last_line: String::new(),
+        })
     }
 }
 
