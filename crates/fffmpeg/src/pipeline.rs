@@ -2273,6 +2273,8 @@ struct DecJob {
     max_error_rate: f64,
     /// `-r` as an input option: frame `n` is shown at `n / rate`.
     force_rate: Option<Rational>,
+    /// The container has no lengths of pictures (AVI, a list of images).
+    no_lengths: bool,
     /// Where the audio of the stream ends, in samples on the shifted timeline, when
     /// the container knows it better than the packets (see [`stream_end`]).
     audio_end: Option<i64>,
@@ -2320,6 +2322,7 @@ fn run_decoder(
     // the first audio sample let through, in samples (input `-t` counts from it)
     let mut audio_first: Option<i64> = None;
     let mut video_first: Option<i64> = None;
+    let mut video_before: Option<i64> = None;
     let mut errors = 0u64;
     let mut decoded = 0u64;
     let frame_dur_us = if job.stream.params.frame_rate.is_valid() {
@@ -2355,7 +2358,14 @@ fn run_decoder(
                 } else {
                     rescale(frame_dur_us, Rational::MICROS, v.time_base).max(1)
                 };
-                next_pts = Some((v.pts.unwrap() + dur, v.time_base));
+                let pts = v.pts.unwrap();
+                if job.no_lengths {
+                    let us = rescale(pts, v.time_base, Rational::MICROS);
+                    if let Some(before) = video_before.replace(us).filter(|b| *b < us) {
+                        v.hold_us = us - before;
+                    }
+                }
+                next_pts = Some((pts + dur, v.time_base));
             }
             Frame::Audio(a) => {
                 if !a.time_base.is_valid() {
@@ -2550,26 +2560,43 @@ fn run_decoder(
         !unseen.is_empty() && f.is_video() && f.pts().is_some_and(|t| unseen.remove(&t))
     };
 
-    // Samples to drop that the decoder does not know of (a later file of a concat list).
-    let mut skip = 0usize;
-    let trimmed = |f: Frame, skip: &mut usize| match f {
-        Frame::Audio(mut a) if *skip > 0 => {
-            let n = (*skip).min(a.samples());
-            *skip -= n;
+    // Samples to drop that the decoder does not know of (a later file of a concat list),
+    // with the time of the packet they belong to: decoders may hold several packets.
+    let mut skips: VecDeque<(Option<f64>, usize)> = VecDeque::new();
+    let trimmed = |f: Frame, skips: &mut VecDeque<(Option<f64>, usize)>| {
+        let Frame::Audio(mut a) = f else { return Some(f) };
+        while let Some((from, left)) = skips.front_mut() {
+            let at = a.pts.map(|t| t as f64 * a.time_base.as_f64());
+            // (the last frames of the file before may be later than this one)
+            let near = 0.5 / a.sample_rate.max(1) as f64 + 0.5 * a.time_base.as_f64();
+            if from.zip(at).is_some_and(|(from, at)| (at - from).abs() > near) {
+                break;
+            }
+            *from = None;
+            let n = (*left).min(a.samples());
+            *left -= n;
+            if *left == 0 {
+                skips.pop_front();
+            }
             a.data.drain_front(n);
             a.blocks.clear();
             let unit = Rational::new(1, a.sample_rate.max(1) as i64);
             a.pts = a.pts.map(|t| t + rescale(n as i64, unit, a.time_base));
-            (a.samples() > 0).then_some(Frame::Audio(a))
+            if a.samples() == 0 {
+                return None;
+            }
         }
-        f => Some(f),
+        Some(Frame::Audio(a))
     };
 
     'outer: while let Ok(pkt) = rx.recv() {
         if let (true, Some(t)) = (pkt.discard, pkt.pts) {
             unseen.insert(t);
         }
-        skip += pkt.skip_samples as usize;
+        if pkt.skip_samples > 0 {
+            let tb = if pkt.time_base.is_valid() { pkt.time_base } else { job.stream.time_base };
+            skips.push_back((pkt.pts.map(|t| t as f64 * tb.as_f64()), pkt.skip_samples as usize));
+        }
         match dec.send_packet_owned(pkt) {
             Ok(()) => {}
             Err(Error::Again) => {}
@@ -2591,7 +2618,7 @@ fn run_decoder(
                     if hidden(&f, &mut unseen) {
                         continue;
                     }
-                    let Some(f) = trimmed(f, &mut skip) else { continue };
+                    let Some(f) = trimmed(f, &mut skips) else { continue };
                     if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break 'outer;
                     }
@@ -2631,7 +2658,7 @@ fn run_decoder(
                     if hidden(&f, &mut unseen) {
                         continue;
                     }
-                    let Some(f) = trimmed(f, &mut skip) else { continue };
+                    let Some(f) = trimmed(f, &mut skips) else { continue };
                     if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break;
                     }
@@ -3736,6 +3763,19 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
             create_encoder(&job, &Frame::Audio(empty), info.as_ref(), src_fmt, &mut st, &mut tx)?;
         }
     }
+    if alive && st.enc.is_none() && job.media == MediaType::Video && !shared.stop.load(Ordering::Relaxed) {
+        // the same for a graph that let no picture through (`select=0`, `fps` after one frame)
+        if let Some(i) = info.as_ref().filter(|i| i.width > 0 && i.height > 0) {
+            let mut empty = fffmpeg_core::VideoFrame::new(i.pix_fmt, i.width, i.height);
+            (empty.time_base, empty.sar, empty.color) = (i.time_base, i.sar, i.color);
+            // (in the clock of the graph, not of the frame rate)
+            let mut i = i.clone();
+            if !job.vsync.constant() {
+                i.frame_rate = Rational::ZERO;
+            }
+            create_encoder(&job, &Frame::Video(empty), Some(&i), src_fmt, &mut st, &mut tx)?;
+        }
+    }
     if let Some(enc) = st.enc.as_mut() {
         if alive {
             enc.flush().map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
@@ -4176,11 +4216,17 @@ impl MuxState {
             }
             // enforce monotonically increasing dts per stream
             if let (Some(d), Some(prev)) = (p.dts, self.last_dts[i]) {
-                if d <= prev {
-                    // dts must be strictly increasing within a stream
-                    p.dts = Some(prev + 1);
-                    if p.pts.map_or(false, |pp| pp < prev + 1) {
-                        p.pts = Some(prev + 1);
+                // dts must be strictly increasing within a stream; the checksum formats take
+                // equal ones
+                let equal = matches!(
+                    self.job.format_name,
+                    "framecrc" | "framemd5" | "framehash" | "crc" | "md5" | "hash" | "streamhash" | "null"
+                );
+                let least = prev + i64::from(!equal);
+                if d < least {
+                    p.dts = Some(least);
+                    if p.pts.map_or(false, |pp| pp < least) {
+                        p.pts = Some(least);
                     }
                 }
             }
@@ -5037,9 +5083,10 @@ fn run_plan(
                         params.sar =
                             Rational::new(dar.num * params.height as i64, dar.den * params.width as i64).reduced();
                     }
-                    if o.format.name == "f4v" || inputs[file].format.name == "concat" {
+                    if o.format.name == "f4v" || (inputs[file].format.name == "concat" && o.format.name != "mp3") {
                         // The first moves everything up to zero, the second (as in ffmpeg)
                         // does not know: what primes the decoder is written like the rest.
+                        // (The delay field of an MP3 file is filled all the same.)
                         params.initial_padding = 0;
                     }
                     let mut out_st = Stream::new(si, params, src.time_base);
@@ -5064,7 +5111,9 @@ fn run_plan(
                         sub_counter: 0,
                         fix_sub: st.sub_from.is_some() && inputs[file].opts.flag("fix_sub_duration"),
                         held: None,
-                        skip: if o.format.name == "framecrc" && inputs[file].ss_us <= 0 {
+                        skip: if matches!(o.format.name, "framecrc" | "framehash" | "framemd5")
+                            && inputs[file].ss_us <= 0
+                        {
                             src.params.initial_padding
                         } else {
                             0
@@ -5383,6 +5432,14 @@ fn run_plan(
             let (tx, mut rx) = batch_channel::<Packet>(cap - ahead);
             rx.ahead = ahead;
             routes[f][s].push(Route::Decode(tx));
+            let no_lengths = match inp.format.name {
+                "avi" => true,
+                "concat" => matches!(
+                    stream.params.codec_id,
+                    CodecId::Png | CodecId::Mjpeg | CodecId::Bmp | CodecId::WebP | CodecId::Tiff
+                ),
+                _ => false,
+            };
             let job = DecJob {
                 label: format!("{}ist#{f}:{s}/{}", stream.media_type().letter(), stream.params.codec_id),
                 stream,
@@ -5392,6 +5449,7 @@ fn run_plan(
                 strict: cl.global_flag("xerror"),
                 max_error_rate: cl.global("max_error_rate").and_then(|v| v.parse().ok()).unwrap_or(2.0 / 3.0),
                 force_rate: inp.force_rate,
+                no_lengths,
                 audio_end,
                 drop_pictures: drop_pictures.contains(&(f, s)),
             };

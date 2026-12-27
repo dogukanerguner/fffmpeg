@@ -3,7 +3,7 @@
 //! that only relabel frames: `setfield`, `setrange`, `setparams`.
 use crate::common::{
     add, band_rows, check_known, fmts, like, opt, opt_bool, opt_enum, opt_f64_range, opt_flags, opt_i64_range,
-    par_bands, par_rows, planar8, wrap, VideoFilter, YUV8,
+    par_bands, par_rows, planar8, wrap, yuv8_gray, VideoFilter, YUV8,
 };
 use fffmpeg_core::{
     rational::rescale, ColorMatrix, ColorRange, Error, Filter, LinkInfo, Options, PixelFormat, Rational, Registry,
@@ -142,6 +142,8 @@ enum Interlacing {
 
 struct TInterlace {
     mode: Interlacing,
+    /// Length of an output frame.
+    len: i64,
     prev: Option<VideoFrame>,
     n: u64,
     in_tb: Rational,
@@ -164,12 +166,12 @@ fn make_tinterlace(o: &Options) -> Result<Box<dyn Filter>> {
     let all = [Merge, DropEven, DropOdd, Pad, InterleaveTop, InterleaveBottom, InterlaceX2, MergeX2];
     let mode = all[opt_enum(o, &["mode"], MODES, 0)? as usize];
     let tb = Rational::new(1, 25);
-    Ok(wrap(TInterlace { mode, prev: None, n: 0, in_tb: tb, tb }))
+    Ok(wrap(TInterlace { mode, len: 1, prev: None, n: 0, in_tb: tb, tb }))
 }
 
 impl VideoFilter for TInterlace {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(yuv8_gray())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         use Interlacing::*;
@@ -190,6 +192,7 @@ impl VideoFilter for TInterlace {
             }
         }
         (self.in_tb, self.tb) = (input.time_base, o.time_base);
+        self.len = if o.frame_rate.is_valid() { rescale(1, o.frame_rate.inv(), self.tb).max(1) } else { 1 };
         Ok(o)
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
@@ -197,7 +200,7 @@ impl VideoFilter for TInterlace {
         if self.prev.as_ref().is_some_and(|p| !same_shape(p, &frame)) {
             self.prev = None;
         }
-        let tb = self.tb;
+        let (tb, len) = (self.tb, self.len);
         // a frame in the output's time, twice as high if asked for
         let blank = |src: &VideoFrame, double: bool| {
             let mut o = VideoFrame::new(src.format, src.width, src.height * if double { 2 } else { 1 });
@@ -205,7 +208,7 @@ impl VideoFilter for TInterlace {
             if double {
                 o.sar = times(src.sar, 2, 1);
             }
-            stamp(&mut o, src, tb);
+            stamp(&mut o, src, tb, len);
             o
         };
         let odd = self.n % 2 == 1;
@@ -217,14 +220,14 @@ impl VideoFilter for TInterlace {
                 let Some(frame) = self.prev.replace(frame) else { return Ok(()) };
                 let odd = !odd;
                 let mut o = blank(&frame, true);
-                // the other lines are black
+                // the other lines are black, and next to transparent
                 let black: &[u8] = if frame.format.is_yuv() && !frame.color.is_full() {
-                    &[16, 128, 128, 255]
+                    &[16, 128, 128, 16]
                 } else {
-                    &[0, 128, 128, 255]
+                    &[0, 128, 128, 16]
                 };
                 for p in 0..planes_of(&o) {
-                    let v = if frame.format.is_yuv() || p == 0 { black[p] } else { 0 };
+                    let v = if frame.format.is_yuv() || p == 0 || p == 3 { black[p] } else { 0 };
                     o.planes[p].data.fill(v);
                 }
                 copy_rows(&mut o, odd as usize, 2, &frame, 0, 1);
@@ -238,7 +241,7 @@ impl VideoFilter for TInterlace {
                 };
                 let src = if self.mode == DropOdd { frame } else { first };
                 let mut o = src.clone();
-                stamp(&mut o, &src, tb);
+                stamp(&mut o, &src, tb, len);
                 out.push(o);
             }
             MergeX2 | InterlaceX2 | Merge | InterleaveTop | InterleaveBottom => {
@@ -263,7 +266,7 @@ impl VideoFilter for TInterlace {
                     }
                     InterlaceX2 => {
                         let mut a = prev.clone();
-                        stamp(&mut a, &prev, tb);
+                        stamp(&mut a, &prev, tb, len);
                         let mut b = prev.clone();
                         copy_rows(&mut b, 1, 2, &frame, 1, 2);
                         b.time_base = tb;
@@ -276,7 +279,7 @@ impl VideoFilter for TInterlace {
                     }
                     _ => {
                         let mut o = prev.clone();
-                        stamp(&mut o, &prev, tb);
+                        stamp(&mut o, &prev, tb, len);
                         let line = (self.mode == InterleaveTop) as usize;
                         copy_rows(&mut o, line, 2, &frame, line, 2);
                         out.push(o);
@@ -289,10 +292,10 @@ impl VideoFilter for TInterlace {
 }
 
 /// Give `f` the time of `src` in time base `tb`.
-fn stamp(f: &mut VideoFrame, src: &VideoFrame, tb: Rational) {
+fn stamp(f: &mut VideoFrame, src: &VideoFrame, tb: Rational, len: i64) {
     f.time_base = tb;
     f.pts = src.pts.map(|p| rescale(p, src.time_base, tb));
-    f.duration = 1;
+    f.duration = len;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -448,6 +451,14 @@ struct FieldOrder {
 }
 
 impl VideoFilter for FieldOrder {
+    fn formats(&self) -> Option<Vec<PixelFormat>> {
+        // lines are moved by one: no format whose chroma lines are shared by two of them
+        use PixelFormat::*;
+        let mut v = vec![Yuyv422, Uyvy422];
+        v.extend(planar8().into_iter().filter(|f| f.desc().log2_ch == 0));
+        v.extend([Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr, Bgr0]);
+        Some(v)
+    }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let want = if self.tff { FIELD_TOP } else { FIELD_BOTTOM };
         if frame.field == 0 || frame.field == want {
@@ -628,6 +639,27 @@ fn make_setparams(o: &Options) -> Result<Box<dyn Filter>> {
 struct Untile {
     cols: usize,
     rows: usize,
+    tb: Rational,
+    /// From one tile to the next.
+    step: i64,
+}
+
+/// The largest time that goes into both `a` and `b` a whole number of times.
+fn common_tick(a: Rational, b: Rational) -> Rational {
+    let (mut x, mut y) = (a.num as i128 * b.den as i128, b.num as i128 * a.den as i128);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    let (mut n, mut d) = (x.max(1), a.den as i128 * b.den as i128);
+    let (mut p, mut q) = (n, d);
+    while q != 0 {
+        (p, q) = (q, p % q);
+    }
+    (n, d) = (n / p, d / p);
+    if d > i32::MAX as i128 {
+        return if a.as_f64() < b.as_f64() { a } else { b };
+    }
+    Rational::new(n as i64, d as i64)
 }
 
 impl VideoFilter for Untile {
@@ -649,8 +681,15 @@ impl VideoFilter for Untile {
         let n = (self.cols * self.rows) as i64;
         let mut o = input.clone();
         (o.width, o.height) = (w, h);
-        o.time_base = times(input.time_base, 1, n);
         o.frame_rate = times(input.frame_rate, n, 1);
+        // a clock that has a tick for every tile
+        o.time_base = if input.frame_rate.is_valid() {
+            common_tick(input.time_base, o.frame_rate.inv())
+        } else {
+            times(input.time_base, 1, n)
+        };
+        self.tb = o.time_base;
+        self.step = if o.frame_rate.is_valid() { rescale(1, o.frame_rate.inv(), self.tb).max(1) } else { 1 };
         Ok(o)
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
@@ -659,8 +698,9 @@ impl VideoFilter for Untile {
         for i in 0..n {
             let mut o = VideoFrame::new(frame.format, w, h);
             o.copy_props(&frame);
-            o.time_base = times(frame.time_base, 1, n as i64);
-            o.pts = frame.pts.map(|p| p.saturating_mul(n as i64).saturating_add(i as i64));
+            o.time_base = self.tb;
+            o.pts = frame.pts.map(|p| rescale(p, frame.time_base, self.tb).saturating_add(i as i64 * self.step));
+            // (as many ticks as the whole picture had, whatever they are worth now)
             o.duration = frame.duration.max(1);
             for p in 0..planes_of(&frame) {
                 let (rb, rows) = (frame.format.plane_row_bytes(p, w), frame.format.plane_height(p, h));
@@ -677,9 +717,11 @@ impl VideoFilter for Untile {
     }
 }
 
+/// Speed and place in parts of the picture; the place on the way is kept in pixels.
 struct Scroll {
     speed: (f32, f32),
-    pos: (f32, f32),
+    start: (f32, f32),
+    pos: Option<(f32, f32)>,
 }
 
 impl VideoFilter for Scroll {
@@ -690,8 +732,10 @@ impl VideoFilter for Scroll {
         let fmt = frame.format;
         let mut o = like(&frame);
         // (a position left of zero is cut towards zero, too)
-        let place = |pos: f32, n: usize| ((pos * n as f32) as i64).rem_euclid(n as i64) as usize;
-        let (dx, dy) = (place(self.pos.0, frame.width), place(self.pos.1, frame.height));
+        let place = |pos: f32, n: usize| (pos as i64).rem_euclid(n as i64) as usize;
+        let (fw, fh) = (frame.width as f32, frame.height as f32);
+        let pos = self.pos.unwrap_or((self.start.0 * fw, self.start.1 * fh));
+        let (dx, dy) = (place(pos.0, frame.width), place(pos.1, frame.height));
         for p in 0..planes_of(&frame) {
             let (w, h) = (fmt.plane_width(p, frame.width), fmt.plane_height(p, frame.height));
             let (cw, ch) =
@@ -704,8 +748,9 @@ impl VideoFilter for Scroll {
                 row[w - dx..w].copy_from_slice(&s[..dx]);
             });
         }
-        let step = |pos: f32, speed: f32| (pos + speed) % 1.0;
-        self.pos = (step(self.pos.0, self.speed.0), step(self.pos.1, self.speed.1));
+        // (rounded once, as ffmpeg's arm64 build does it)
+        let step = |pos: f32, speed: f32, n: f32| speed.mul_add(n, pos) % n;
+        self.pos = Some((step(pos.0, self.speed.0, fw), step(pos.1, self.speed.1, fh)));
         out.push(o);
         Ok(())
     }
@@ -717,7 +762,8 @@ fn make_scroll(o: &Options) -> Result<Box<dyn Filter>> {
     Ok(wrap(Scroll {
         speed: (num(&["horizontal", "h"], -1.0)?, num(&["vertical", "v"], -1.0)?),
         // the start position counts from the other side
-        pos: ((1.0 - num(&["hpos"], 0.0)?) % 1.0, (1.0 - num(&["vpos"], 0.0)?) % 1.0),
+        pos: None,
+        start: ((1.0 - num(&["hpos"], 0.0)?) % 1.0, (1.0 - num(&["vpos"], 0.0)?) % 1.0),
     }))
 }
 
@@ -812,7 +858,7 @@ pub fn register(reg: &mut Registry) {
         let bad = || Error::arg(format!("untile: invalid layout '{spec}'"));
         let (c, r) = spec.split_once('x').ok_or_else(bad)?;
         let num = |s: &str| s.parse::<usize>().ok().filter(|v| (1..=1024).contains(v)).ok_or_else(bad);
-        Ok(wrap(Untile { cols: num(c)?, rows: num(r)? }))
+        Ok(wrap(Untile { cols: num(c)?, rows: num(r)?, tb: Rational::new(1, 25), step: 1 }))
     });
     add(reg, "scroll", "Scroll input video.", &["horizontal", "vertical", "hpos", "vpos"], make_scroll);
     add(reg, "pixelize", "Pixelize video.", &["width", "height", "mode", "planes"], make_pixelize);

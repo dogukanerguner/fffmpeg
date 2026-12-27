@@ -8,6 +8,7 @@ use crate::util::{
     take_planes, O,
 };
 use fffmpeg_core::sample::SampleFormat;
+use fffmpeg_core::sample::{channel_layout_name, channel_mask_layout_name, channel_mask_names};
 use fffmpeg_core::{AudioData, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -912,8 +913,20 @@ impl Join {
                 });
             }
             let mut merged = audio_frame(ch, self.rate, pts);
-            if let (true, Frame::Audio(a)) = (self.s16, &mut merged) {
-                a.data = AudioData::S16(a.data.to_s16());
+            if let Frame::Audio(a) = &mut merged {
+                if self.s16 {
+                    a.data = AudioData::S16(a.data.to_s16());
+                }
+                // the layout that was asked for, where the channel count means another
+                if let Some(names) = &self.out_layout {
+                    let bit = |n: &String| (0..18).find(|b| channel_mask_names(1u64 << b)[0] == n.as_str());
+                    let mask = names.iter().filter_map(bit).fold(0u64, |m, b| m | 1 << b);
+                    if channel_mask_names(mask).len() == names.len()
+                        && channel_mask_layout_name(mask) != channel_layout_name(names.len() as u16)
+                    {
+                        a.channel_mask = mask;
+                    }
+                }
             }
             out.push((0, merged));
         }

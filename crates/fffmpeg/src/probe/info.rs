@@ -875,7 +875,7 @@ fn layout_of(s: &Stream, format: &str) -> Option<String> {
 
 /// Does ffmpeg's demuxer for this container count the frames of a stream?
 fn has_nb_frames(format: &str) -> bool {
-    matches!(format, "mp4" | "mov" | "avi" | "gif" | "apng")
+    matches!(format, "mp4" | "mov" | "avi" | "gif")
 }
 
 fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {

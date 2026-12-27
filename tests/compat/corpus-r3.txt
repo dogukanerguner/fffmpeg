@@ -1,0 +1,1893 @@
+# Third batch: commands people run in areas the other files hardly touch (see corpus.txt for the format).
+
+# --- checksums and per-packet listings (what test suites compare) ---
+
+@r3-sum-framemd5-v [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -frames:v 10 -f framemd5 - | grep -v '^#software'
+
+@r3-sum-framecrc-v [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -frames:v 10 -f framecrc - | grep -v '^#software'
+
+@r3-sum-framecrc-a [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:a -c copy -f framecrc - | grep -v '^#software' | head -30
+
+@r3-sum-framecrc-copy [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -f framecrc - | grep -v '^#software'
+
+@r3-sum-framemd5-copy-ts [pipe] stdout
+ffmpeg -v error -i $IN/src.ts -c copy -f framemd5 - | grep -v '^#software' | head -40
+
+@r3-sum-md5-copy [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -f md5 -
+
+@r3-sum-hash-sha256 [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -c copy -f hash -
+
+@r3-sum-hash-md5opt [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -c copy -f hash -hash md5 -
+
+@r3-sum-hash-crc32 [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -c copy -f hash -hash crc32 -
+
+@r3-sum-hash-adler [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -c copy -f hash -hash adler32 -
+
+@r3-sum-hash-sha1 [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -c copy -f hash -hash sha160 -
+
+@r3-sum-hash-sha512 [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -c copy -f hash -hash sha512 -
+
+@r3-sum-streamhash [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -f streamhash -
+
+@r3-sum-streamhash-md5 [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -f streamhash -hash md5 -
+
+@r3-sum-streamhash-dec [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -f streamhash -hash md5 -
+
+@r3-sum-framehash [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -map 0:v -f framehash - | grep -v '^#software' | head -20
+
+@r3-sum-framehash-crc [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -map 0:a -f framehash -hash crc32 - | grep -v '^#software' | head -20
+
+@r3-sum-crc [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -c copy -f crc -
+
+@r3-sum-framecrc-wav [pipe] stdout
+ffmpeg -v error -i $IN/audio.wav -f framecrc - | grep -v '^#software' | head -12
+
+@r3-sum-framecrc-png [pipe] stdout
+ffmpeg -v error -i $IN/img.png -f framecrc - | grep -v '^#software'
+
+@r3-sum-framecrc-srt [pipe] stdout
+ffmpeg -v error -i $IN/subs.srt -c copy -f framecrc - | grep -v '^#software'
+
+@r3-sum-framecrc-gif [pipe] stdout
+ffmpeg -v error -i $IN/anim.gif -f framecrc - | grep -v '^#software'
+
+@r3-sum-framecrc-mkv-all [pipe] stdout
+ffmpeg -v error -i $IN/multi.mkv -map 0 -c copy -f framecrc - | grep -v '^#software' | tail -20
+
+@r3-sum-framecrc-flv [pipe] stdout
+ffmpeg -v error -i $IN/src.flv -c copy -f framecrc - | grep -v '^#software' | head -20
+
+@r3-sum-framecrc-mp3 [pipe] stdout
+ffmpeg -v error -i $IN/audio.mp3 -c copy -f framecrc - | grep -v '^#software' | head -12
+
+@r3-sum-framecrc-flac [pipe] stdout
+ffmpeg -v error -i $IN/audio.flac -c copy -f framecrc - | grep -v '^#software' | head -12
+
+@r3-sum-framecrc-ogg [pipe] stdout
+ffmpeg -v error -i $IN/audio.ogg -c copy -f framecrc - | grep -v '^#software' | head -12
+
+@r3-sum-framecrc-opus [pipe] stdout
+ffmpeg -v error -i $IN/audio.opus -c copy -f framecrc - | grep -v '^#software' | head -12
+
+@r3-sum-framecrc-aac [pipe] stdout
+ffmpeg -v error -i $IN/audio.aac -c copy -f framecrc - | grep -v '^#software' | head -12
+
+@r3-sum-framecrc-m4a [pipe] stdout
+ffmpeg -v error -i $IN/audio.m4a -c copy -f framecrc - | grep -v '^#software' | tail -12
+
+@r3-sum-framecrc-webm [pipe] stdout
+ffmpeg -v error -i $IN/src.webm -c copy -f framecrc - | grep -v '^#software' | head -20
+
+@r3-sum-framecrc-avi [pipe] stdout
+ffmpeg -v error -i $IN/mjpeg.avi -c copy -f framecrc - | grep -v '^#software' | head -20
+
+@r3-sum-framecrc-h264 [pipe] stdout
+ffmpeg -v error -i $IN/src.h264 -c copy -f framecrc - | grep -v '^#software' | head -20
+
+@r3-sum-framecrc-y4m [pipe] stdout
+ffmpeg -v error -i $IN/raw.y4m -c copy -f framecrc - | grep -v '^#software' | head
+
+@r3-sum-framemd5-v3 [pipe] stdout
+ffmpeg -v error -i $IN/src.mp4 -map 0:v -frames:v 3 -format_version 1 -f framemd5 - | grep -v '^#software'
+
+# --- joining: list files as people write them ---
+
+@r3-concat-comments [concat] exact:out.mkv
+printf "# list\n\nfile '%s/src.mp4'\n  file '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mkv
+
+@r3-concat-noquote [concat] exact:out.mkv
+printf "file %s/src.mp4\nfile %s/src2.mp4\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mkv
+
+@r3-concat-dquote [concat] exact:out.mkv
+printf "file \"%s/src.mp4\"\n" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mkv
+
+@r3-concat-version [concat] exact:out.mkv
+printf "ffconcat version 1.0\nfile '%s/src.mp4'\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mkv
+
+@r3-concat-three [concat] exact:out.mp4
+printf "file '%s/src.mp4'\nfile '%s/src2.mp4'\nfile '%s/src.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mp4
+
+@r3-concat-an [concat] exact:out.mp4
+printf "file '%s/src.mp4'\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -an -c copy out.mp4
+
+@r3-concat-vn [concat] exact:out.m4a
+printf "file '%s/src.mp4'\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -vn -c copy out.m4a
+
+@r3-concat-ts [concat] exact:out.mp4
+printf "file '%s/src.ts'\nfile '%s/src.ts'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mp4
+
+@r3-concat-mkv [concat] exact:out.mkv
+printf "file '%s/src.mkv'\nfile '%s/src.mkv'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mkv
+
+@r3-concat-mp3 [concat] exact:out.mp3
+printf "file '%s/audio.mp3'\nfile '%s/audio.mp3'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mp3
+
+@r3-concat-flac [concat] exact:out.flac
+printf "file '%s/audio.flac'\nfile '%s/audio.flac'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.flac
+
+@r3-concat-m4a [concat] exact:out.m4a
+printf "file '%s/audio.m4a'\nfile '%s/audio.m4a'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.m4a
+
+@r3-concat-wav-pcm [concat] exact:out.wav
+printf "file '%s/a48.wav'\nfile '%s/a48.wav'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c:a pcm_s16le out.wav
+
+@r3-concat-ss [concat] exact:out.mkv
+printf "file '%s/src.mp4'\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -ss 3 -t 2 -c:v rawvideo -c:a pcm_s16le out.mkv
+
+@r3-concat-faststart [concat] exact:out.mp4
+printf "file '%s/src.mp4'\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy -movflags +faststart out.mp4
+
+@r3-concat-noaudio [concat] exact:out.mp4
+printf "file '%s/noaudio.mp4'\nfile '%s/noaudio.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mp4
+
+@r3-concat-missing [concat] probe:out.mp4
+printf "file '%s/src.mp4'\nfile '%s/nope.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mp4
+
+@r3-concat-inpoint [concat] exact:out.mkv
+printf "file '%s/long.mp4'\ninpoint 2\noutpoint 4\nfile '%s/long.mp4'\ninpoint 6\noutpoint 8\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mkv
+
+@r3-concat-inpoint-dec [concat] near:out.mkv
+printf "file '%s/long.mp4'\ninpoint 2\noutpoint 4\nfile '%s/long.mp4'\ninpoint 6\noutpoint 8\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c:v rawvideo -c:a pcm_s16le out.mkv
+
+@r3-concat-outpoint [concat] exact:out.mp4
+printf "file '%s/long.mp4'\noutpoint 1.5\nfile '%s/long.mp4'\noutpoint 1.5\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mp4
+
+@r3-concat-img-dur [concat] lossy:out.mp4
+printf "file '%s/img.png'\nduration 2\nfile '%s/img.jpg'\nduration 1\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -vf format=yuv420p,fps=10 -c:v libx264 out.mp4
+
+@r3-concat-meta [concat] exact:out.mkv
+printf "file '%s/src.mp4'\nfile_packet_meta source first\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mkv
+
+@r3-concat-streamloop [concat] exact:out.mkv
+printf "file '%s/src2.mp4'\n" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -stream_loop 1 -f concat -safe 0 -i l.txt -c copy -t 5 out.mkv
+
+@r3-concat-unsafe-abs [concat] stdout
+printf "file '%s/src.mp4'\n" "$(cd $IN && pwd)" > l.txt
+ffmpeg -y -loglevel error -f concat -i l.txt -c copy out.mp4; echo rc=$?
+
+@r3-concat-empty-list [concat] stdout
+: > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mp4; echo rc=$?
+
+@r3-concat-bad-line [concat] stdout
+echo 'fil x.mp4' > l.txt
+ffmpeg -y -loglevel error -f concat -safe 0 -i l.txt -c copy out.mp4; echo rc=$?
+
+@r3-concat-probe [probe] stdout
+cp $IN/src.mp4 a.mp4; printf "file 'a.mp4'\nfile 'a.mp4'\n" > l.txt
+ffprobe -v error -f concat -show_entries format=nb_streams,format_name,duration:stream=codec_name,duration -of json l.txt
+
+@r3-concat-loop-shell [concat] exact:out.mp4
+cp $IN/src.mp4 a.mp4; cp $IN/src2.mp4 b.mp4; for f in a.mp4 b.mp4; do echo "file '$f'" >> l.txt; done
+ffmpeg -y -loglevel error -f concat -i l.txt -c copy out.mp4
+
+# --- animated pictures ---
+
+@r3-gif-fps15 [gif] near:out.gif:28
+ffmpeg -y -loglevel error -t 2 -i $IN/src.mp4 -vf "fps=15,scale=200:-1" out.gif
+
+@r3-gif-bilinear [gif] near:out.gif:28
+ffmpeg -y -loglevel error -t 2 -i $IN/src.mp4 -vf "fps=8,scale=180:-2:flags=bilinear" out.gif
+
+@r3-gif-crop [gif] near:out.gif:28
+ffmpeg -y -loglevel error -t 2 -i $IN/src.mp4 -vf "fps=10,crop=200:200" out.gif
+
+@r3-gif-speed [gif] near:out.gif:28
+ffmpeg -y -loglevel error -t 2 -i $IN/src.mp4 -vf "setpts=0.5*PTS,fps=10,scale=160:-1" out.gif
+
+@r3-gif-reverse [gif] near:out.gif:28
+ffmpeg -y -loglevel error -t 2 -i $IN/src.mp4 -vf "fps=5,scale=160:-1,reverse" out.gif
+
+@r3-gif-text-free [gif] near:out.gif:28
+ffmpeg -y -loglevel error -t 2 -i $IN/src.mp4 -vf "fps=10,scale=120:90" out.gif
+
+@r3-gif-gray [gif] near:out.gif:28
+ffmpeg -y -loglevel error -t 2 -i $IN/src.mp4 -vf "fps=5,scale=160:-1,format=gray" out.gif
+
+@r3-gif-pal-sierra [gif] near:out.gif:40
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -filter_complex "fps=10,scale=160:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=sierra2_4a" out.gif
+
+@r3-gif-pal-floyd [gif] near:out.gif:40
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -filter_complex "fps=10,scale=160:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=floyd_steinberg" out.gif
+
+@r3-gif-pal-none [gif] near:out.gif:40
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -filter_complex "fps=10,scale=160:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=none" out.gif
+
+@r3-gif-pal-bayer1 [gif] near:out.gif:40
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -filter_complex "fps=10,scale=160:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer:bayer_scale=1" out.gif
+
+@r3-gif-pal-diff [gif] near:out.gif:40
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -filter_complex "fps=10,scale=160:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=diff_mode=rectangle" out.gif
+
+@r3-gif-pal-c32 [gif] near:out.gif:40
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -filter_complex "fps=10,scale=160:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=32[p];[b][p]paletteuse" out.gif
+
+@r3-gif-pal-c16-bayer [gif] near:out.gif:40
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -filter_complex "fps=10,scale=160:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=16[p];[b][p]paletteuse=dither=bayer" out.gif
+
+@r3-gif-pal-heck [gif] near:out.gif:40
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -filter_complex "fps=10,scale=160:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=heckbert" out.gif
+
+@r3-gif-frames-back [gif] stdout
+ffmpeg -y -loglevel error -i $IN/anim.gif -f rawvideo -pix_fmt rgb24 - | cksum
+
+@r3-gif-count [gif] stdout
+ffprobe -v error -count_frames -show_entries stream=nb_read_frames,avg_frame_rate,r_frame_rate,width,height -of csv $IN/anim.gif
+
+@r3-gif-first [gif] stdout
+ffmpeg -y -loglevel error -i $IN/anim.gif -frames:v 1 o.png; ffprobe -v error -show_entries stream=width,height,pix_fmt -of csv o.png
+
+@r3-gif-loop3 [gif] stdout
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf fps=5,scale=80:-1 -loop 3 o.gif; ffprobe -v error -show_entries format_tags -of json o.gif
+
+@r3-gif-final-delay [gif] stdout
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf fps=5,scale=80:-1 -final_delay 200 o.gif; ffprobe -v error -show_entries packet=pts,duration -of csv o.gif
+
+@r3-gif-pts [gif] stdout
+ffprobe -v error -show_entries packet=pts,duration -of csv $IN/anim.gif
+
+@r3-gif-apng-back [gif] stdout
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf fps=5,scale=80:-1 -f apng o.png; ffmpeg -y -loglevel error -i o.png -f rawvideo -pix_fmt rgb24 - | cksum
+
+@r3-gif-apng-probe [gif] stdout
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf fps=5,scale=80:-1 -plays 2 o.apng; ffprobe -v error -show_entries stream=codec_name,width,height,pix_fmt,nb_frames:format=format_name -of json o.apng
+
+@r3-gif-to-webm-mp4 [gif] lossy:out.mp4
+ffmpeg -y -loglevel error -i $IN/anim.gif -c:v libx264 -pix_fmt yuv420p -vf 'pad=ceil(iw/2)*2:ceil(ih/2)*2' out.mp4
+
+@r3-gif-overlay [gif] near:out.mkv
+ffmpeg -y -loglevel error -i $IN/src.mp4 -ignore_loop 0 -i $IN/anim.gif -filter_complex '[0][1]overlay=10:10:shortest=1' -an -t 2 -c:v rawvideo out.mkv
+
+# --- picture geometry and timing filters, exact pictures ---
+
+@r3-vx-crop-center [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "crop=300:200" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-crop-expr [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "crop=in_w-100:in_h-60:50:30" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-crop-ar [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "crop=ih*4/3:ih" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-crop-square [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "crop='min(iw,ih)':'min(iw,ih)'" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-crop-move [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "crop=200:200:x='n*2':y='n'" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-crop-exact [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "crop=101:51:3:5:exact=1" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-crop-keep [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "crop=320:180:keep_aspect=1" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-pad-169 [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "pad=ih*16/9:ih:(ow-iw)/2:(oh-ih)/2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-pad-color [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "pad=700:400:20:20:color=blue" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-pad-hex [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "pad=700:400:-1:-1:color=0x336699" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-pad-aspect [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "pad=aspect=1:x=-1:y=-1" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-pad-alpha [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "pad=660:380:10:10:red@0.5" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-vstack-split [vfilter] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -filter_complex "split[a][b];[a][b]vstack" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-hstack-flip [vfilter] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -filter_complex "split[a][b];[b]hflip[c];[a][c]hstack" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-xstack-4 [vfilter] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -filter_complex "split=4[a][b][c][d];[a][b][c][d]xstack=inputs=4:layout=0_0|w0_0|0_h0|w0_h0" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-xstack-grid [vfilter] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -filter_complex "split=4[a][b][c][d];[a][b][c][d]xstack=grid=2x2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-tile-2x2 [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=4,scale=160:-2,tile=2x2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-tile-pad [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=4,scale=160:-2,tile=3x2:margin=4:padding=2:color=white" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-tile-nb [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=8,scale=80:-2,tile=4x4:nb_frames=10" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-tile-overlap [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=4,scale=80:-2,tile=2x2:overlap=2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-untile [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "untile=2x2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-rot90 [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "transpose=1" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-rot270 [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "transpose=2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-rot180 [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "transpose=2,transpose=2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-transpose-names [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "transpose=dir=clock_flip" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-transpose-pass [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "transpose=1:passthrough=landscape" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-hvflip [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "hflip,vflip" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-sel-key [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "select='eq(pict_type,I)'" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-sel-nth [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "select='not(mod(n,10))'" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-sel-between [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "select='between(t,1,2)'" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-sel-between-setpts [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "select='between(t,1,2)',setpts=PTS-STARTPTS" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-sel-scene [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "select='gt(scene,0.1)'" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-sel-lt [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "select='lt(n,5)+gt(n,90)'" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-sel-prev [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.5)'" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-trim-t [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=1:2,setpts=PTS-STARTPTS" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-trim-frames [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=start_frame=10:end_frame=20" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-trim-dur [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=start=1:duration=0.5" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-loop-frame [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=end_frame=5,loop=loop=2:size=5:start=0" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-loop-still [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=end_frame=1,loop=9:1:0,setpts=N/25/TB" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-tpad-start [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=end=0.5,tpad=start_duration=0.2:color=red" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-tpad-clone [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=end=0.5,tpad=stop_mode=clone:stop_duration=0.4" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-tpad-stop [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=end=0.5,tpad=stop=5" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fps-10 [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=10" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fps-ntsc [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=30000/1001" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fps-up [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=50" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fps-round [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=7:round=up" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fps-film [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=ntsc_film" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fps-start [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=5:start_time=1" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-framestep [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "framestep=5" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-decimate [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=50,decimate=cycle=2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-mpdecimate [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fps=50,mpdecimate" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-reverse [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "trim=end=1,reverse" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-setsar [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "setsar=4/3" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-setdar [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "setdar=16/9" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-swapuv [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "swapuv" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-field [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "field=top" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-interlace [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "interlace" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-il [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "il=l=d:c=d" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-telecine [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "telecine" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-tinterlace [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "tinterlace=mode=merge" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-weave [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "weave" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-separatefields [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "separatefields" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-setfield [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "setfield=tff" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-shuffleframes [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "shuffleframes=1 0 2" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-shuffleplanes [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "shuffleplanes=0:2:1" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-random [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "random=frames=5:seed=1" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-extractplanes [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "extractplanes=y" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fieldorder [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fieldorder=bff" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-scroll [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "scroll=horizontal=0.01" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-freezeframes [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "freezeframes=first=5:last=8:replace=0" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-pixelize [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "pixelize=16:16" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fillborders [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fillborders=10:10:10:10:mirror" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-fillborders-fixed [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "fillborders=8:8:8:8:fixed:red" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-delogo [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "delogo=x=20:y=20:w=80:h=40" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-null [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "null" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-copy [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "copy" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-format-chain [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "format=yuv444p,format=yuv420p" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-format-list [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "format=yuv422p|yuv444p" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-noformat [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "noformat=yuv420p" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-premultiply [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "format=yuva420p,premultiply=inplace=1" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+@r3-vx-alphaextract [vfilter] stdout
+ffmpeg -v error -i $IN/src.mp4 -t 3 -vf "format=yuva420p,alphaextract" -an -c:v rawvideo -f framecrc - | grep -v '^#software' | tail -n 25
+
+# --- colour and drawing filters with common parameters ---
+
+@r3-vc-eq-bright [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "eq=brightness=0.06:saturation=2" -an -c:v ffv1 o.mkv
+
+@r3-vc-eq-gamma [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "eq=gamma=1.5:contrast=1.2" -an -c:v ffv1 o.mkv
+
+@r3-vc-eq-rgbgamma [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "eq=gamma_r=1.2:gamma_b=0.8" -an -c:v ffv1 o.mkv
+
+@r3-vc-hue-h [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "hue=h=90:s=1" -an -c:v ffv1 o.mkv
+
+@r3-vc-hue-gray [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "hue=s=0" -an -c:v ffv1 o.mkv
+
+@r3-vc-hue-expr [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "hue='H=2*PI*t:s=sin(2*PI*t)+1'" -an -c:v ffv1 o.mkv
+
+@r3-vc-hue-b [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "hue=b=2" -an -c:v ffv1 o.mkv
+
+@r3-vc-negate [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "negate" -an -c:v ffv1 o.mkv
+
+@r3-vc-negate-comp [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "negate=components=y" -an -c:v ffv1 o.mkv
+
+@r3-vc-lutyuv-neg [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "lutyuv=y=negval" -an -c:v ffv1 o.mkv
+
+@r3-vc-lutyuv-gamma [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "lutyuv=y=gammaval(0.5)" -an -c:v ffv1 o.mkv
+
+@r3-vc-lutrgb-r [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "lutrgb=r=0" -an -c:v ffv1 o.mkv
+
+@r3-vc-lutrgb-expr [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "lutrgb=g=val/2:b=maxval-val" -an -c:v ffv1 o.mkv
+
+@r3-vc-lut-clip [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "lut=c0=clipval*0.8" -an -c:v ffv1 o.mkv
+
+@r3-vc-curves-vintage [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "curves=vintage" -an -c:v ffv1 o.mkv
+
+@r3-vc-curves-darker [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "curves=preset=darker" -an -c:v ffv1 o.mkv
+
+@r3-vc-curves-pts [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "curves=r='0/0.11 .42/.51 1/0.95':g='0/0 0.50/0.48 1/1':b='0/0.22 .49/.44 1/0.8'" -an -c:v ffv1 o.mkv
+
+@r3-vc-curves-all [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "curves=all='0/0 0.5/0.4 1/1'" -an -c:v ffv1 o.mkv
+
+@r3-vc-sepia [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131" -an -c:v ffv1 o.mkv
+
+@r3-vc-gray-mix [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colorchannelmixer=.3:.4:.3:0:.3:.4:.3:0:.3:.4:.3" -an -c:v ffv1 o.mkv
+
+@r3-vc-levels [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colorlevels=rimin=0.058:gimin=0.058:bimin=0.058" -an -c:v ffv1 o.mkv
+
+@r3-vc-balance [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colorbalance=rs=.3" -an -c:v ffv1 o.mkv
+
+@r3-vc-vibrance [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "vibrance=intensity=0.4" -an -c:v ffv1 o.mkv
+
+@r3-vc-colorize [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colorize=hue=200:saturation=0.5:lightness=0.4" -an -c:v ffv1 o.mkv
+
+@r3-vc-colorhold [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colorhold=color=red:similarity=0.2" -an -c:v ffv1 o.mkv
+
+@r3-vc-colorkey [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colorkey=green:0.3:0.1,format=yuva420p" -an -c:v ffv1 o.mkv
+
+@r3-vc-chromakey [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "chromakey=0x00ff00:0.1:0.2" -an -c:v ffv1 o.mkv
+
+@r3-vc-monochrome [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "monochrome" -an -c:v ffv1 o.mkv
+
+@r3-vc-colortemp [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colortemperature=temperature=4500" -an -c:v ffv1 o.mkv
+
+@r3-vc-chromashift [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "chromashift=cbh=4:crh=-4" -an -c:v ffv1 o.mkv
+
+@r3-vc-rgbashift [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "rgbashift=rh=5:bh=-5" -an -c:v ffv1 o.mkv
+
+@r3-vc-limiter [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "limiter=min=30:max=200" -an -c:v ffv1 o.mkv
+
+@r3-vc-elbg [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "elbg=codebook_length=8:seed=1" -an -c:v ffv1 o.mkv
+
+@r3-vc-normalize [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "normalize" -an -c:v ffv1 o.mkv
+
+@r3-vc-histeq [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "histeq=strength=0.2" -an -c:v ffv1 o.mkv
+
+@r3-vc-fade-in [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "fade=in:0:15" -an -c:v ffv1 o.mkv
+
+@r3-vc-fade-out [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "fade=t=out:st=2:d=1" -an -c:v ffv1 o.mkv
+
+@r3-vc-fade-color [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "fade=t=in:st=0:d=1:color=white" -an -c:v ffv1 o.mkv
+
+@r3-vc-fade-alpha [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "format=yuva420p,fade=t=out:st=0:d=1:alpha=1" -an -c:v ffv1 o.mkv
+
+@r3-vc-drawbox [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "drawbox=10:10:100:60:red" -an -c:v ffv1 o.mkv
+
+@r3-vc-drawbox-fill [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "drawbox=x=iw/4:y=ih/4:w=iw/2:h=ih/2:color=black@0.5:t=fill" -an -c:v ffv1 o.mkv
+
+@r3-vc-drawbox-t [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "drawbox=c=yellow:t=8" -an -c:v ffv1 o.mkv
+
+@r3-vc-drawbox-enable [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "drawbox=enable='between(t,0.5,1)':color=blue:t=fill" -an -c:v ffv1 o.mkv
+
+@r3-vc-drawgrid [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "drawgrid=w=80:h=60:t=2:c=white@0.5" -an -c:v ffv1 o.mkv
+
+@r3-vc-vignette [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "vignette" -an -c:v ffv1 o.mkv
+
+@r3-vc-boxblur [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "boxblur=5:1" -an -c:v ffv1 o.mkv
+
+@r3-vc-boxblur-chroma [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "boxblur=2:1:cr=0:ar=0" -an -c:v ffv1 o.mkv
+
+@r3-vc-gblur [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "gblur=sigma=3" -an -c:v ffv1 o.mkv
+
+@r3-vc-avgblur [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "avgblur=5" -an -c:v ffv1 o.mkv
+
+@r3-vc-unsharp [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "unsharp" -an -c:v ffv1 o.mkv
+
+@r3-vc-unsharp-lum [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "unsharp=5:5:1.0:5:5:0.0" -an -c:v ffv1 o.mkv
+
+@r3-vc-unsharp-blur [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "unsharp=7:7:-2:7:7:-2" -an -c:v ffv1 o.mkv
+
+@r3-vc-smartblur [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "smartblur=1:0.5" -an -c:v ffv1 o.mkv
+
+@r3-vc-sobel [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "sobel" -an -c:v ffv1 o.mkv
+
+@r3-vc-edgedetect [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "edgedetect=low=0.1:high=0.4" -an -c:v ffv1 o.mkv
+
+@r3-vc-edge-wires [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "edgedetect=mode=colormix" -an -c:v ffv1 o.mkv
+
+@r3-vc-erosion [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "erosion" -an -c:v ffv1 o.mkv
+
+@r3-vc-dilation [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "dilation" -an -c:v ffv1 o.mkv
+
+@r3-vc-median [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "median=2" -an -c:v ffv1 o.mkv
+
+@r3-vc-convolution [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "convolution='0 -1 0 -1 5 -1 0 -1 0:0 -1 0 -1 5 -1 0 -1 0:0 -1 0 -1 5 -1 0 -1 0:0 -1 0 -1 5 -1 0 -1 0'" -an -c:v ffv1 o.mkv
+
+@r3-vc-hqdn3d [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "hqdn3d" -an -c:v ffv1 o.mkv
+
+@r3-vc-hqdn3d-strong [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "hqdn3d=4:3:6:4.5" -an -c:v ffv1 o.mkv
+
+@r3-vc-atadenoise [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "atadenoise" -an -c:v ffv1 o.mkv
+
+@r3-vc-noise [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "noise=alls=20:allf=t:all_seed=7" -an -c:v ffv1 o.mkv
+
+@r3-vc-tmix [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "tmix=frames=3:weights='1 1 1'" -an -c:v ffv1 o.mkv
+
+@r3-vc-tblend [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "tblend=all_mode=average" -an -c:v ffv1 o.mkv
+
+@r3-vc-tblend-diff [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "tblend=all_mode=difference" -an -c:v ffv1 o.mkv
+
+@r3-vc-lagfun [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "lagfun=decay=0.9" -an -c:v ffv1 o.mkv
+
+@r3-vc-deband [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "deband" -an -c:v ffv1 o.mkv
+
+@r3-vc-deflicker [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "deflicker" -an -c:v ffv1 o.mkv
+
+@r3-vc-amplify [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "amplify=radius=2:factor=2" -an -c:v ffv1 o.mkv
+
+@r3-vc-yadif [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "yadif" -an -c:v ffv1 o.mkv
+
+@r3-vc-yadif-field [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "yadif=1" -an -c:v ffv1 o.mkv
+
+@r3-vc-bwdif [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "bwdif" -an -c:v ffv1 o.mkv
+
+@r3-vc-rotate [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "rotate=PI/6" -an -c:v ffv1 o.mkv
+
+@r3-vc-rotate-fill [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "rotate=30*PI/180:c=none:ow=rotw(iw):oh=roth(ih)" -an -c:v ffv1 o.mkv
+
+@r3-vc-rotate-t [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "rotate=t/2:c=black" -an -c:v ffv1 o.mkv
+
+@r3-vc-zoompan-in [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "zoompan=z='min(zoom+0.0015,1.5)':d=1:s=320x180:fps=25" -an -c:v ffv1 o.mkv
+
+@r3-vc-perspective [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "perspective=20:20:W-20:0:0:H:W:H-20" -an -c:v ffv1 o.mkv
+
+@r3-vc-lens [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "lenscorrection=k1=-0.2:k2=-0.02" -an -c:v ffv1 o.mkv
+
+@r3-vc-colorspace [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "colorspace=bt709:iall=bt601-6-625" -an -c:v ffv1 o.mkv
+
+@r3-vc-scale-in-range [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "scale=in_range=tv:out_range=pc" -an -c:v ffv1 o.mkv
+
+@r3-vc-scale-matrix [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "scale=in_color_matrix=bt601:out_color_matrix=bt709" -an -c:v ffv1 o.mkv
+
+@r3-vc-geq-inv [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "geq=lum='255-lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)'" -an -c:v ffv1 o.mkv
+
+@r3-vc-thumbnail [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "thumbnail=25" -an -c:v ffv1 o.mkv
+
+@r3-vc-photosens [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "photosensitivity" -an -c:v ffv1 o.mkv
+
+@r3-vc-cas [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "cas=0.5" -an -c:v ffv1 o.mkv
+
+@r3-vc-super2xsai [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "scale=160:-2,super2xsai" -an -c:v ffv1 o.mkv
+
+@r3-vc-hqx [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "scale=160:-2,hqx=2" -an -c:v ffv1 o.mkv
+
+@r3-vc-xbr [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "scale=160:-2,xbr=2" -an -c:v ffv1 o.mkv
+
+@r3-vc-epx [vfilter] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -vf "scale=160:-2,epx=2" -an -c:v ffv1 o.mkv
+
+# --- several pictures at once ---
+
+@r3-fo-overlay-tl [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=10:10" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-br [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=W-w-10:H-h-10" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-center [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=(W-w)/2:(H-h)/2" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-mainw [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay=main_w-overlay_w-5:5" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-enable [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=5:5:enable='between(t,0.2,0.6)'" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-move [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=x='t*100':y=20" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-if [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay='if(gte(t,0.4),W-w,NAN)':10" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-scaled [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1]scale=80:-1[l];[0][l]overlay=20:20" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-alpha [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1]format=rgba,colorchannelmixer=aa=0.5[l];[0][l]overlay=20:20" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-fade [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1]format=rgba,fade=in:st=0:d=0.5:alpha=1[l];[0][l]overlay" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-444 [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=11:11:format=yuv444" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-rgb [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=11:11:format=rgb" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-eof [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=eof_action=pass" -an -c:v ffv1 o.mkv
+
+@r3-fo-overlay-repeat0 [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0][1]overlay=repeatlast=0" -an -c:v ffv1 o.mkv
+
+@r3-fo-scale2ref [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1][0]scale2ref=w=iw/4:h=ow/mdar[l][b];[b][l]overlay=5:5" -an -c:v ffv1 o.mkv
+
+@r3-fo-scale-rw [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[1][0]scale=rw/5:-1[l];[0][l]overlay=5:5" -an -c:v ffv1 o.mkv
+
+@r3-f2-blend-avg [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]blend=all_mode=average" -an -c:v ffv1 o.mkv
+
+@r3-f2-blend-expr [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]blend=all_expr='A*(1-T)+B*T'" -an -c:v ffv1 o.mkv
+
+@r3-f2-blend-screen [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]blend=all_mode=screen:all_opacity=0.5" -an -c:v ffv1 o.mkv
+
+@r3-f2-blend-multiply [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]blend=c0_mode=multiply" -an -c:v ffv1 o.mkv
+
+@r3-f2-mix [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]mix=inputs=2:weights='3 1'" -an -c:v ffv1 o.mkv
+
+@r3-f2-hstack [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]hstack=inputs=2:shortest=1" -an -c:v ffv1 o.mkv
+
+@r3-f2-hstack3 [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]split[x][y];[x][1][y]hstack=3" -an -c:v ffv1 o.mkv
+
+@r3-f2-vstack [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]vstack" -an -c:v ffv1 o.mkv
+
+@r3-f2-pip [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[1]scale=iw/4:ih/4[p];[0][p]overlay=W-w-10:10" -an -c:v ffv1 o.mkv
+
+@r3-f2-sidebyside-scale [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]scale=320:180[a];[1]scale=320:180[b];[a][b]hstack" -an -c:v ffv1 o.mkv
+
+@r3-f2-interleave [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]setpts=PTS*2[a];[1]setpts=PTS*2+1/50/TB[b];[a][b]interleave" -an -c:v ffv1 o.mkv
+
+@r3-f2-maskedmerge [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]format=gray[a];[1]format=gray[b];[0]format=gray[m];[a][b][m]maskedmerge" -an -c:v ffv1 o.mkv
+
+@r3-f2-alphamerge [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[1]format=gray[m];[0][m]alphamerge" -an -c:v ffv1 o.mkv
+
+@r3-f2-lut2 [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]lut2=c0='(x+y)/2'" -an -c:v ffv1 o.mkv
+
+@r3-f2-displace [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]format=yuv444p[a];[1]format=yuv444p,split[x][y];[a][x][y]displace" -an -c:v ffv1 o.mkv
+
+@r3-f2-psnr-pass [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]psnr" -an -c:v ffv1 o.mkv
+
+@r3-f2-identity [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]identity" -an -c:v ffv1 o.mkv
+
+@r3-f2-xfade [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]xfade=transition=fade:duration=0.5:offset=0.4" -an -c:v ffv1 o.mkv
+
+@r3-f2-xfade-wipe [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]xfade=transition=wipeleft:duration=0.5:offset=0.4" -an -c:v ffv1 o.mkv
+
+@r3-f2-xfade-slide [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]xfade=transition=slideup:duration=0.5:offset=0.4" -an -c:v ffv1 o.mkv
+
+@r3-f2-xfade-circle [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]xfade=transition=circleopen:duration=0.5:offset=0.4" -an -c:v ffv1 o.mkv
+
+@r3-f2-xfade-dissolve [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]xfade=transition=dissolve:duration=0.5:offset=0.4" -an -c:v ffv1 o.mkv
+
+@r3-f2-xfade-pixelize [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]xfade=transition=pixelize:duration=0.5:offset=0.4" -an -c:v ffv1 o.mkv
+
+@r3-f2-xfade-radial [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]xfade=transition=radial:duration=0.5:offset=0.4" -an -c:v ffv1 o.mkv
+
+@r3-f2-streamselect [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]streamselect=inputs=2:map=1" -an -c:v ffv1 o.mkv
+
+@r3-f2-framepack [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]framepack=sbs" -an -c:v ffv1 o.mkv
+
+@r3-f2-concat-trim [fcomplex] near:o.mkv:60
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]trim=0:0.5[a];[1]trim=0.2:0.6,setpts=PTS-STARTPTS[b];[a][b]concat" -an -c:v ffv1 o.mkv
+
+# --- sound filters with common parameters ---
+
+@r3-af-vol-db [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "volume=-6dB" -c:a pcm_s16le o.wav
+
+@r3-af-vol-10db [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "volume=10dB" -c:a pcm_s16le o.wav
+
+@r3-af-vol-expr [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "volume='if(lt(t,1),0,1)':eval=frame" -c:a pcm_s16le o.wav
+
+@r3-af-vol-half [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "volume=0.5:precision=fixed" -c:a pcm_s16le o.wav
+
+@r3-af-vol-enable [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "volume=enable='between(t,1,2)':volume=0" -c:a pcm_s16le o.wav
+
+@r3-af-fade-in [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "afade=t=in:ss=0:d=1" -c:a pcm_s16le o.wav
+
+@r3-af-fade-out [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "afade=t=out:st=3:d=2" -c:a pcm_s16le o.wav
+
+@r3-af-fade-qsin [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "afade=t=in:d=2:curve=qsin" -c:a pcm_s16le o.wav
+
+@r3-af-fade-exp [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "afade=t=out:st=1:d=2:curve=exp" -c:a pcm_s16le o.wav
+
+@r3-af-fade-log [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "afade=t=in:d=1:curve=log" -c:a pcm_s16le o.wav
+
+@r3-af-trim [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "atrim=1:3,asetpts=PTS-STARTPTS" -c:a pcm_s16le o.wav
+
+@r3-af-trim-samples [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "atrim=start_sample=1000:end_sample=20000" -c:a pcm_s16le o.wav
+
+@r3-af-adelay [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "adelay=500|500" -c:a pcm_s16le o.wav
+
+@r3-af-adelay-all [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "adelay=250:all=1" -c:a pcm_s16le o.wav
+
+@r3-af-adelay-s [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "adelay=1.5s:all=true" -c:a pcm_s16le o.wav
+
+@r3-af-apad [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "apad=pad_dur=1" -c:a pcm_s16le o.wav
+
+@r3-af-apad-whole [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "apad=whole_dur=6" -c:a pcm_s16le o.wav
+
+@r3-af-areverse [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "areverse" -c:a pcm_s16le o.wav
+
+@r3-af-aloop [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "atrim=end=0.5,aloop=loop=2:size=22050" -c:a pcm_s16le o.wav
+
+@r3-af-silenceremove [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "silenceremove=start_periods=1:start_threshold=-50dB" -c:a pcm_s16le o.wav
+
+@r3-af-silenceremove-stop [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "silenceremove=stop_periods=-1:stop_duration=0.5:stop_threshold=-40dB" -c:a pcm_s16le o.wav
+
+@r3-af-silenceremove-both [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "silenceremove=start_periods=1:start_silence=0.1:start_threshold=-50dB,areverse,silenceremove=start_periods=1:start_silence=0.1:start_threshold=-50dB,areverse" -c:a pcm_s16le o.wav
+
+@r3-af-pan-mono [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "pan=mono|c0=0.5*c0+0.5*c1" -c:a pcm_s16le o.wav
+
+@r3-af-pan-swap [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "pan=stereo|c0=c1|c1=c0" -c:a pcm_s16le o.wav
+
+@r3-af-pan-left [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "pan=1c|c0=c0" -c:a pcm_s16le o.wav
+
+@r3-af-pan-named [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "pan=stereo|FL<FL+0.5*FR|FR<FR+0.5*FL" -c:a pcm_s16le o.wav
+
+@r3-af-pan-51 [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "pan=5.1|FL=FL|FR=FR|FC=0.5*FL+0.5*FR" -c:a pcm_s16le o.wav
+
+@r3-af-channelmap [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "channelmap=1-0|0-1" -c:a pcm_s16le o.wav
+
+@r3-af-channelsplit-join [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -filter_complex "channelsplit=channel_layout=stereo[l][r];[r][l]join=inputs=2:channel_layout=stereo" -c:a pcm_s16le o.wav
+
+@r3-af-aformat [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aformat=sample_fmts=s16:sample_rates=22050:channel_layouts=mono" -c:a pcm_s16le o.wav
+
+@r3-af-aresample-48 [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aresample=48000" -c:a pcm_s16le o.wav
+
+@r3-af-aresample-osf [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aresample=osf=flt" -c:a pcm_s16le o.wav
+
+@r3-af-highpass [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "highpass=f=200" -c:a pcm_s16le o.wav
+
+@r3-af-lowpass [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "lowpass=f=3000" -c:a pcm_s16le o.wav
+
+@r3-af-band [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "highpass=f=200,lowpass=f=3000" -c:a pcm_s16le o.wav
+
+@r3-af-bandpass [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "bandpass=f=1000:width_type=h:w=200" -c:a pcm_s16le o.wav
+
+@r3-af-bandreject [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "bandreject=f=440" -c:a pcm_s16le o.wav
+
+@r3-af-bass [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "bass=g=5" -c:a pcm_s16le o.wav
+
+@r3-af-treble [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "treble=g=-3" -c:a pcm_s16le o.wav
+
+@r3-af-equalizer [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "equalizer=f=1000:t=q:w=1:g=5" -c:a pcm_s16le o.wav
+
+@r3-af-allpass [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "allpass=f=1000" -c:a pcm_s16le o.wav
+
+@r3-af-biquad [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "biquad=b0=0.5:b1=0.5:a0=1" -c:a pcm_s16le o.wav
+
+@r3-af-compressor [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "acompressor=threshold=0.089:ratio=9:attack=200:release=1000" -c:a pcm_s16le o.wav
+
+@r3-af-limiter [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "alimiter=limit=0.3" -c:a pcm_s16le o.wav
+
+@r3-af-gate [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "agate=threshold=0.05" -c:a pcm_s16le o.wav
+
+@r3-af-dynaudnorm [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "dynaudnorm" -c:a pcm_s16le o.wav
+
+@r3-af-dynaudnorm-fg [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "dynaudnorm=f=150:g=15" -c:a pcm_s16le o.wav
+
+@r3-af-compand [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "compand=attacks=0:points=-80/-900|-45/-15|-27/-9|0/-7|20/-7" -c:a pcm_s16le o.wav
+
+@r3-af-aecho [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aecho=0.8:0.9:1000:0.3" -c:a pcm_s16le o.wav
+
+@r3-af-aecho2 [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aecho=0.8:0.88:60|80:0.4|0.3" -c:a pcm_s16le o.wav
+
+@r3-af-chorus [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "chorus=0.5:0.9:50|60|40:0.4|0.32|0.3:0.25|0.4|0.3:2|2.3|1.3" -c:a pcm_s16le o.wav
+
+@r3-af-flanger [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "flanger" -c:a pcm_s16le o.wav
+
+@r3-af-phaser [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aphaser" -c:a pcm_s16le o.wav
+
+@r3-af-tremolo [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "tremolo=f=5:d=0.5" -c:a pcm_s16le o.wav
+
+@r3-af-vibrato [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "vibrato=f=7:d=0.5" -c:a pcm_s16le o.wav
+
+@r3-af-stereowiden [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "stereowiden" -c:a pcm_s16le o.wav
+
+@r3-af-extrastereo [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "extrastereo" -c:a pcm_s16le o.wav
+
+@r3-af-stereotools [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "stereotools=mlev=0.5" -c:a pcm_s16le o.wav
+
+@r3-af-earwax [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "earwax" -c:a pcm_s16le o.wav
+
+@r3-af-crossfeed [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "crossfeed" -c:a pcm_s16le o.wav
+
+@r3-af-bs2b-no [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "haas" -c:a pcm_s16le o.wav
+
+@r3-af-asetrate [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "asetrate=44100*1.25,aresample=44100" -c:a pcm_s16le o.wav
+
+@r3-af-asetnsamples [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "asetnsamples=n=1024:p=0" -c:a pcm_s16le o.wav
+
+@r3-af-aeval [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aeval=val(0)/2|val(1)/2" -c:a pcm_s16le o.wav
+
+@r3-af-aeval-same [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aeval='-val(ch)':c=same" -c:a pcm_s16le o.wav
+
+@r3-af-apulsator [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "apulsator" -c:a pcm_s16le o.wav
+
+@r3-af-asoftclip [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "asoftclip" -c:a pcm_s16le o.wav
+
+@r3-af-crystalizer [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "crystalizer" -c:a pcm_s16le o.wav
+
+@r3-af-dcshift [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "dcshift=0.1" -c:a pcm_s16le o.wav
+
+@r3-af-deesser [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "deesser" -c:a pcm_s16le o.wav
+
+@r3-af-acrusher [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "acrusher=bits=8:mode=log" -c:a pcm_s16le o.wav
+
+@r3-af-superequalizer [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "superequalizer=1b=2:2b=2" -c:a pcm_s16le o.wav
+
+@r3-af-firequalizer [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "firequalizer=gain='if(lt(f,1000),0,-6)'" -c:a pcm_s16le o.wav
+
+@r3-af-afftdn [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "afftdn" -c:a pcm_s16le o.wav
+
+@r3-af-anlmdn [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "anlmdn" -c:a pcm_s16le o.wav
+
+@r3-af-asubboost [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "asubboost" -c:a pcm_s16le o.wav
+
+@r3-af-speechnorm [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "speechnorm" -c:a pcm_s16le o.wav
+
+@r3-af-asplit-mix [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -filter_complex "asplit[a][b];[b]adelay=100:all=1[c];[a][c]amix=inputs=2" -c:a pcm_s16le o.wav
+
+@r3-af-loudnorm [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "loudnorm=I=-16:TP=-1.5:LRA=11" -c:a pcm_s16le o.wav
+
+@r3-af-anull [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "anull" -c:a pcm_s16le o.wav
+
+@r3-af-ashowinfo-no [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -af "aselect='gt(t,2)',asetpts=N/SR/TB" -c:a pcm_s16le o.wav
+
+@r3-am-amix [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "amix=inputs=2:duration=longest" -c:a pcm_s16le o.wav
+
+@r3-am-amix-first [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "amix=inputs=2:duration=first:dropout_transition=2" -c:a pcm_s16le o.wav
+
+@r3-am-amix-short [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "amix=inputs=2:duration=shortest" -c:a pcm_s16le o.wav
+
+@r3-am-amix-weights [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "amix=inputs=2:weights='1 0.3'" -c:a pcm_s16le o.wav
+
+@r3-am-amix-nonorm [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "amix=inputs=2:normalize=0" -c:a pcm_s16le o.wav
+
+@r3-am-amerge [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "amerge=inputs=2" -c:a pcm_s16le o.wav
+
+@r3-am-amerge-ac2 [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "amerge=inputs=2,pan=stereo|c0<c0+c2|c1<c1+c3" -c:a pcm_s16le o.wav
+
+@r3-am-acrossfade [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "acrossfade=d=1" -c:a pcm_s16le o.wav
+
+@r3-am-acrossfade-c [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "acrossfade=d=1:c1=tri:c2=tri" -c:a pcm_s16le o.wav
+
+@r3-am-acrossfade-o0 [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "acrossfade=d=1:o=0" -c:a pcm_s16le o.wav
+
+@r3-am-concat [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "concat=n=2:v=0:a=1" -c:a pcm_s16le o.wav
+
+@r3-am-ducking [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[1]asplit[s][m];[0][s]sidechaincompress=threshold=0.05:ratio=8[c];[c][m]amix" -c:a pcm_s16le o.wav
+
+@r3-am-sidegate [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0][1]sidechaingate" -c:a pcm_s16le o.wav
+
+@r3-am-amultiply [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0][1]amultiply" -c:a pcm_s16le o.wav
+
+@r3-am-join [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "join=inputs=2:channel_layout=quad" -c:a pcm_s16le o.wav
+
+@r3-am-interleave-delay [audio] near:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[1]adelay=1000|1000[d];[0][d]amix=2" -c:a pcm_s16le o.wav
+
+@r3-am-bgm [audio] lossy:o.mp4
+ffmpeg -y -loglevel error -i $IN/src.mp4 -stream_loop -1 -i $IN/a48.wav -filter_complex '[1:a]volume=0.2[b];[0:a][b]amix=inputs=2:duration=first[a]' -map 0:v -map '[a]' -c:v copy -c:a aac -shortest o.mp4
+
+# --- measuring and printing filters ---
+
+@r3-ms-volumedetect [detect] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af volumedetect -vn -f null - 2>&1 | grep -oE '(n_samples|mean_volume|max_volume|histogram_[0-9]+db): .*'
+
+@r3-ms-silencedetect [detect] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af silencedetect=n=-50dB:d=0.5 -f null - 2>&1 | grep -oE 'silence_(start|end|duration): [0-9.]+'
+
+@r3-ms-astats [detect] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af astats=measure_perchannel=none -f null - 2>&1 | grep -oE '(DC offset|Peak level dB|RMS level dB|Flat factor|Number of samples): .*'
+
+@r3-ms-ebur128 [detect] stdout
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af ebur128=framelog=quiet -f null - 2>&1 | grep -E '^ +(I|LRA|Threshold|LRA low|LRA high):'
+
+@r3-ms-blackdetect [detect] stdout
+ffmpeg -hide_banner -i $IN/black.mp4 -vf blackdetect=d=0.1 -an -f null - 2>&1 | grep -oE 'black_(start|end|duration):[0-9.]+'
+
+@r3-ms-blackframe [detect] stdout
+ffmpeg -hide_banner -i $IN/black.mp4 -vf blackframe -an -f null - 2>&1 | grep -oE 'frame:[0-9]+ pblack:[0-9]+' | tail -5
+
+@r3-ms-freezedetect [detect] stdout
+ffmpeg -hide_banner -i $IN/black.mp4 -vf freezedetect=n=0.003:d=0.5 -an -f null - 2>&1 | grep -oE 'freeze_(start|end|duration): [0-9.]+'
+
+@r3-ms-cropdetect [detect] stdout
+ffmpeg -hide_banner -i $IN/letterbox.mp4 -vf cropdetect=24:16:0 -an -f null - 2>&1 | grep -oE 'crop=[0-9:]+' | sort | uniq -c
+
+@r3-ms-cropdetect-r2 [detect] stdout
+ffmpeg -hide_banner -i $IN/letterbox.mp4 -vf cropdetect=round=2 -t 1 -an -f null - 2>&1 | grep -oE 'crop=[0-9:]+' | tail -1
+
+@r3-ms-signalstats [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf signalstats,metadata=print:file=- -frames:v 2 -an -f null -
+
+@r3-ms-scene-print [detect] stdout
+ffmpeg -v error -i $IN/black.mp4 -vf "select='gt(scene,0.05)',metadata=print:file=-" -an -f null -
+
+@r3-ms-astats-meta [detect] stdout
+ffmpeg -v error -i $IN/mono16k.wav -af astats=metadata=1:reset=1,ametadata=print:key=lavfi.astats.Overall.RMS_level:file=- -f null - | head -12
+
+@r3-ms-showinfo [detect] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -vf showinfo -frames:v 5 -an -f null - 2>&1 | grep -oE ' n: +[0-9]+ pts: +[0-9]+ pts_time:[0-9.]+ .*mean.*' 
+
+@r3-ms-ashowinfo [detect] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af ashowinfo -frames:a 3 -f null - 2>&1 | grep -oE 'n:[0-9]+ pts:[0-9]+ .*'
+
+@r3-ms-psnr [detect] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -i $IN/src.mkv -lavfi psnr -f null - 2>&1 | grep -oE 'PSNR y:.*'
+
+@r3-ms-ssim [detect] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -i $IN/src2.mp4 -lavfi ssim -f null - 2>&1 | grep -oE 'SSIM Y:.*'
+
+@r3-ms-psnr-stats [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/src2.mp4 -lavfi psnr=stats_file=- -frames:v 3 -f null -
+
+@r3-ms-ssim-stats [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/src2.mp4 -lavfi ssim=stats_file=- -frames:v 3 -f null -
+
+@r3-ms-idet [detect] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -vf idet -an -f null - 2>&1 | grep -oE '(Repeated|Single|Multi).*'
+
+@r3-ms-vfrdet [detect] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -vf vfrdet -an -f null - 2>&1 | grep -oE 'VFR:.*'
+
+@r3-ms-bitplane [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf bitplanenoise,metadata=print:file=- -frames:v 1 -an -f null -
+
+@r3-ms-entropy [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf entropy,metadata=print:file=- -frames:v 1 -an -f null -
+
+@r3-ms-siti [detect] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -vf siti=print_summary=1 -an -f null - 2>&1 | grep -A8 -oE '(Spatial|Temporal|Average|Max|Min).*'
+
+@r3-ms-replaygain [detect] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af replaygain -f null - 2>&1 | grep -oE 'track_(gain|peak) = .*'
+
+@r3-ms-loudnorm-json [detect] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af loudnorm=print_format=json -f null - 2>&1 | grep -E '^\s*"(input|normalization)'
+
+@r3-ms-drmeter [detect] stdout
+ffmpeg -hide_banner -i $IN/audio.wav -af drmeter -f null - 2>&1 | grep -oE '(Channel [0-9]: DR|Overall DR).*'
+
+@r3-ms-framerate-null [detect] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -map 0:v -c copy -f null - 2>&1 | grep -oE 'frame= *[0-9]+' | tail -1
+
+# --- sound files of other programs ---
+
+@r3-so-aiff [audio] exact:o.aiff
+ffmpeg -y -loglevel error -i $IN/audio.wav o.aiff
+
+@r3-so-aiff-24 [audio] exact:o.aiff
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_s24be o.aiff
+
+@r3-so-au [audio] exact:o.au
+ffmpeg -y -loglevel error -i $IN/audio.wav o.au
+
+@r3-so-caf [audio] exact:o.caf
+ffmpeg -y -loglevel error -i $IN/audio.wav o.caf
+
+@r3-so-caf-alac [audio] exact:o.caf
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a alac o.caf
+
+@r3-so-w64 [audio] exact:o.w64
+ffmpeg -y -loglevel error -i $IN/audio.wav o.w64
+
+@r3-so-wav-f32 [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_f32le o.wav
+
+@r3-so-wav-s32 [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_s32le o.wav
+
+@r3-so-wav-u8 [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_u8 o.wav
+
+@r3-so-wav-alaw [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_alaw o.wav
+
+@r3-so-wav-mulaw [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_mulaw o.wav
+
+@r3-so-wav-8k [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -ar 8000 -ac 1 o.wav
+
+@r3-so-wav-adpcm [audio] lossy:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a adpcm_ima_wav o.wav
+
+@r3-so-wav-adpcm-ms [audio] lossy:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a adpcm_ms o.wav
+
+@r3-so-wav-rf64 [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -rf64 always o.wav
+
+@r3-so-wav-bext [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -write_bext 1 -metadata originator=me o.wav
+
+@r3-so-wav-bitexact [audio] exact:o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -fflags +bitexact -flags:a +bitexact o.wav
+
+@r3-so-mka-pcm [audio] exact:o.mka
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_s16le o.mka
+
+@r3-so-mka-flac [audio] exact:o.mka
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a flac o.mka
+
+@r3-so-mov-pcm [audio] exact:o.mov
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_s16be o.mov
+
+@r3-so-m4a-alac [audio] exact:o.m4a
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a alac o.m4a
+
+@r3-so-flac-16k [audio] exact:o.flac
+ffmpeg -y -loglevel error -i $IN/audio.wav -ar 16000 -ac 1 o.flac
+
+@r3-so-flac-c8 [audio] exact:o.flac
+ffmpeg -y -loglevel error -i $IN/audio.wav -compression_level 8 o.flac
+
+@r3-so-flac-s24 [audio] exact:o.flac
+ffmpeg -y -loglevel error -i $IN/audio.wav -sample_fmt s32 o.flac
+
+@r3-so-ogg-flac [audio] exact:o.ogg
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a flac o.ogg
+
+@r3-so-tta [audio] exact:o.tta
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a tta o.tta
+
+@r3-so-wv [audio] exact:o.wv
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a wavpack o.wv
+
+@r3-so-nut [audio] exact:o.nut
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a pcm_s16le o.nut
+
+@r3-so-voc [audio] exact:o.voc
+ffmpeg -y -loglevel error -i $IN/audio.wav o.voc
+
+@r3-so-amr-no [audio] exact:o.amr
+ffmpeg -y -loglevel error -i $IN/audio.wav -ar 8000 -ac 1 o.amr
+
+@r3-so-g722 [audio] lossy:o.g722
+ffmpeg -y -loglevel error -i $IN/audio.wav -ar 16000 -ac 1 -c:a g722 o.g722
+
+@r3-so-gsm-no [audio] exact:o.gsm
+ffmpeg -y -loglevel error -i $IN/audio.wav -ar 8000 -ac 1 -c:a gsm o.gsm
+
+@r3-so-sbc-no [audio] exact:o.sbc
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a sbc o.sbc
+
+@r3-so-mp2 [audio] lossy:o.mp2
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a mp2 -b:a 192k o.mp2
+
+@r3-so-ac3 [audio] lossy:o.ac3
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a ac3 -b:a 192k o.ac3
+
+@r3-so-eac3 [audio] lossy:o.eac3
+ffmpeg -y -loglevel error -i $IN/audio.wav -c:a eac3 o.eac3
+
+@r3-so-raw-s8 [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f s8 - | cksum
+
+@r3-so-from-raw-s8 [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f s8 x.raw; ffmpeg -v error -f s8 -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-u8 [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f u8 - | cksum
+
+@r3-so-from-raw-u8 [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f u8 x.raw; ffmpeg -v error -f u8 -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-s16be [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f s16be - | cksum
+
+@r3-so-from-raw-s16be [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f s16be x.raw; ffmpeg -v error -f s16be -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-s24le [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f s24le - | cksum
+
+@r3-so-from-raw-s24le [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f s24le x.raw; ffmpeg -v error -f s24le -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-s24be [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f s24be - | cksum
+
+@r3-so-from-raw-s24be [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f s24be x.raw; ffmpeg -v error -f s24be -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-s32le [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f s32le - | cksum
+
+@r3-so-from-raw-s32le [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f s32le x.raw; ffmpeg -v error -f s32le -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-s32be [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f s32be - | cksum
+
+@r3-so-from-raw-s32be [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f s32be x.raw; ffmpeg -v error -f s32be -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-f32be [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f f32be - | cksum
+
+@r3-so-from-raw-f32be [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f f32be x.raw; ffmpeg -v error -f f32be -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-f64le [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f f64le - | cksum
+
+@r3-so-from-raw-f64le [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f f64le x.raw; ffmpeg -v error -f f64le -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-f64be [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f f64be - | cksum
+
+@r3-so-from-raw-f64be [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f f64be x.raw; ffmpeg -v error -f f64be -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-alaw [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f alaw - | cksum
+
+@r3-so-from-raw-alaw [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f alaw x.raw; ffmpeg -v error -f alaw -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-mulaw [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f mulaw - | cksum
+
+@r3-so-from-raw-mulaw [audio] stdout
+ffmpeg -y -loglevel error -t 0.5 -i $IN/audio.wav -f mulaw x.raw; ffmpeg -v error -f mulaw -ar 44100 -ac 2 -i x.raw -f s16le - | cksum
+
+@r3-so-raw-u16le [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f u16le - | cksum
+
+@r3-so-raw-u24le [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f u24le - | cksum
+
+@r3-so-raw-u32le [audio] stdout
+ffmpeg -v error -t 0.5 -i $IN/audio.wav -f u32le - | cksum
+
+# --- metadata ---
+
+@r3-mt-export [meta] stdout
+ffmpeg -v error -i $IN/chap.mp4 -f ffmetadata - | sed 's/^encoder=.*/encoder/'
+
+@r3-mt-export-mkv [meta] stdout
+ffmpeg -v error -i $IN/multi.mkv -f ffmetadata - | sed 's/^encoder=.*/encoder/'
+
+@r3-mt-export-mp3 [meta] stdout
+ffmpeg -v error -i $IN/audio.mp3 -f ffmetadata - | sed 's/^encoder=.*/encoder/'
+
+@r3-mt-roundtrip [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -f ffmetadata m.txt; echo 'comment=a\=b\;c' >> /dev/null; ffmpeg -y -loglevel error -i $IN/src.mp4 -i m.txt -map_metadata 1 -codec copy o.mp4; ffprobe -v error -show_chapters -show_entries format_tags=title -of json o.mp4 | grep -vi '\"encoder\"'
+
+@r3-mt-escape [meta] stdout
+printf ';FFMETADATA1\ntitle=a\\=b\\;c\\#d\nartist=line\\\nbreak\n' > m.txt; ffmpeg -y -loglevel error -i $IN/src.mp4 -i m.txt -map_metadata 1 -c copy o.mkv; ffprobe -v error -show_entries format_tags=title,artist -of json o.mkv | grep -vi '\"encoder\"'
+
+@r3-mt-strip [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map_metadata -1 -c copy o.mp4; ffprobe -v error -show_entries format_tags:stream_tags -of json o.mp4 | grep -vi '\"encoder\"'
+
+@r3-mt-strip-bitexact [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -map_metadata -1 -fflags +bitexact -c copy o.mp4; ffprobe -v error -show_entries format_tags:stream_tags -of json o.mp4 | grep -vi '\"encoder\"'
+
+@r3-mt-multi [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -metadata title=T -metadata artist=A -metadata album=B -metadata date=2024 -metadata track=3/10 -metadata genre=Pop -metadata comment=C -c copy o.mp4; ffprobe -v error -show_entries format_tags -of json o.mp4 | grep -vi '\"encoder\"'
+
+@r3-mt-multi-mkv [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -metadata title=T -metadata artist=A -metadata DATE_RELEASED=2024 -metadata comment='x y' -c copy o.mkv; ffprobe -v error -show_entries format_tags -of json o.mkv | grep -vi '\"encoder\"'
+
+@r3-mt-multi-mp3 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -metadata title=T -metadata album_artist=AA -metadata composer=Co -metadata track=3 -metadata disc=1 -metadata date=2020 -metadata genre=Rock -metadata lyrics=la -c copy o.mp3; ffprobe -v error -show_entries format_tags -of json o.mp3 | grep -vi '\"encoder\"'
+
+@r3-mt-mp3-v23 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -id3v2_version 3 -metadata title=Üñí -c copy o.mp3; ffprobe -v error -show_entries format_tags=title -of json o.mp3; head -c 4 o.mp3 | xxd
+
+@r3-mt-mp3-v1 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -write_id3v1 1 -metadata title=T -c copy o.mp3; tail -c 128 o.mp3 | xxd | head -3
+
+@r3-mt-mp3-noid3 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -map_metadata -1 -id3v2_version 0 -c copy o.mp3; head -c 2 o.mp3 | xxd
+
+@r3-mt-flac-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.flac -metadata title=New -metadata isrc=X -c copy o.flac; ffprobe -v error -show_entries format_tags -of json o.flac | grep -vi '\"encoder\"'
+
+@r3-mt-ogg-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.ogg -metadata title=New -metadata artist=A -c copy o.ogg; ffprobe -v error -show_entries stream_tags -of json o.ogg | grep -vi '\"encoder\"'
+
+@r3-mt-wav-tags [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.wav -metadata title=New -metadata artist=A -metadata comment=C o.wav; ffprobe -v error -show_entries format_tags=title,artist,comment -of json o.wav | grep -vi '\"encoder\"'
+
+@r3-mt-delete-one [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -metadata title= -c copy o.mp4; ffprobe -v error -show_entries format_tags -of json o.mp4 | grep -vi '\"encoder\"'
+
+@r3-mt-stream-tag [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -metadata:s:v:0 language=deu -metadata:s:a:0 handler_name=Snd -c copy o.mp4; ffprobe -v error -show_entries stream_tags -of json o.mp4 | grep -vi '\"encoder\"'
+
+@r3-mt-creation [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -metadata creation_time=2020-01-02T03:04:05Z -c copy o.mp4; ffprobe -v error -show_entries format_tags=creation_time:stream_tags=creation_time -of json o.mp4 | grep -vi '\"encoder\"'
+
+@r3-mt-use-mdta [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -movflags use_metadata_tags -metadata foo=bar -c copy o.mp4; ffprobe -v error -show_entries format_tags=foo,title -of json o.mp4 | grep -vi '\"encoder\"'
+
+@r3-mt-mapstream [meta] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0:v -map 0:a:1 -map_metadata:s:a:0 0:s:a:1 -c copy o.mkv; ffprobe -v error -show_entries stream_tags=language,title -of json o.mkv | grep -vi '\"encoder\"'
+
+@r3-mt-mapmeta-g [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/audio.mp3 -map 0 -map_metadata 1:g -c copy o.mkv; ffprobe -v error -show_entries format_tags=title,artist,album -of json o.mkv | grep -vi '\"encoder\"'
+
+@r3-mt-chapters-none [meta] stdout
+ffmpeg -y -loglevel error -i $IN/chap.mp4 -map_chapters -1 -map 0:v -c copy o.mkv; ffprobe -v error -show_chapters -of json o.mkv | grep -vi '\"encoder\"'
+
+@r3-mt-chapters-cut [meta] stdout
+ffmpeg -y -loglevel error -ss 1 -i $IN/chap.mp4 -t 2 -map 0:v -c copy o.mkv; ffprobe -v error -show_chapters -of json o.mkv | grep -vi '\"encoder\"'
+
+@r3-mt-chapters-add [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -i $IN/chapters.txt -map_chapters 1 -c copy o.mkv; ffprobe -v error -show_chapters -of csv o.mkv
+
+@r3-mt-cover-mp3 [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.mp3 -i $IN/img.jpg -map 0:a -map 1:v -c copy -id3v2_version 3 -metadata:s:v title='Album cover' -metadata:s:v comment='Cover (front)' o.mp3; ffprobe -v error -show_entries stream=codec_name,codec_type,width:stream_disposition=attached_pic:stream_tags -of json o.mp3 | grep -vi '\"encoder\"'
+
+@r3-mt-cover-m4a [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.m4a -i $IN/img.png -map 0:a -map 1:v -c copy -disposition:v:0 attached_pic o.m4a; ffprobe -v error -show_entries stream=codec_name,codec_type,width:stream_disposition=attached_pic -of json o.m4a | grep -vi '\"encoder\"'
+
+@r3-mt-cover-flac [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.flac -i $IN/img.jpg -map 0:a -map 1:v -c copy -disposition:v attached_pic o.flac; ffprobe -v error -show_entries stream=codec_name,codec_type,width:stream_disposition=attached_pic -of json o.flac | grep -vi '\"encoder\"'
+
+@r3-mt-cover-extract [meta] stdout
+ffmpeg -y -loglevel error -i $IN/audio.m4a -i $IN/img.jpg -map 0:a -map 1:v -c copy -disposition:v:0 attached_pic a.m4a; ffmpeg -y -loglevel error -i a.m4a -an -c:v copy c.jpg; cmp c.jpg $IN/img.jpg && echo same
+
+@r3-mt-attach [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -attach $IN/subs.srt -metadata:s:t mimetype=text/plain -c copy o.mkv; ffprobe -v error -show_entries stream=codec_type:stream_tags -of json o.mkv | grep -vi '\"encoder\"'
+
+@r3-mt-dump-attach [meta] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -attach $IN/subs.srt -metadata:s:t mimetype=text/plain -metadata:s:t filename=x.txt -c copy o.mkv; ffmpeg -v quiet -y -dump_attachment:t "" -i o.mkv; cmp x.txt $IN/subs.srt && echo same
+
+@r3-mt-disposition [meta] stdout
+ffmpeg -y -loglevel error -i $IN/multi.mkv -map 0 -c copy -disposition:a:0 0 -disposition:a:1 default+comment o.mkv; ffprobe -v error -show_entries stream=index:stream_disposition=default,comment,forced -of csv o.mkv
+
+# --- filters: other options, other formats ---
+
+@r3-fx-amplify-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,amplify,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-amplify-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,amplify=radius=3:factor=4,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-amplify-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv444p,amplify=2:3:5:20,format=yuv444p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-atadenoise-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,atadenoise,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-atadenoise-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,atadenoise=s=5:0a=0.05:0b=0.1,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-atadenoise-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv444p,atadenoise=a=s,format=yuv444p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-atadenoise-3 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=rgb24,atadenoise=p=1,format=rgb24" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-colorhold-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,colorhold=red,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-decimate-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,decimate,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-decimate-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,decimate=cycle=4,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-decimate-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv444p,decimate=5:2:10,format=yuv444p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-decimate-3 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=rgb24,telecine,decimate,format=rgb24" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-deflicker-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,deflicker,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-deflicker-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,deflicker=size=9:mode=gm,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-deflicker-3 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=rgb24,deflicker=mode=hm,format=rgb24" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-deflicker-4 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=gray,deflicker=mode=qm,format=gray" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-deflicker-5 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,deflicker=mode=cm,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-deflicker-6 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,deflicker=mode=pm,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-epx-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,epx,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-epx-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,epx=n=2,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-fieldorder-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,setfield=tff,fieldorder=bff,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-fieldorder-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,setfield=bff,fieldorder=tff,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-perspective-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,perspective=x0=20:y0=10:x1=W-30:y1=5:x2=0:y2=H:x3=W:y3=H-20,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-perspective-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv444p,perspective=x0=10:y0=10:sense=destination,format=yuv444p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-perspective-3 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=rgb24,perspective=x0='10*sin(on/5)':eval=frame,format=rgb24" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-pixelize-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,pixelize,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-pixelize-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,pixelize=w=9:h=7,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-pixelize-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv444p,pixelize=mode=min,format=yuv444p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-pixelize-3 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=rgb24,pixelize=mode=max:p=1,format=rgb24" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-scroll-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,scroll=horizontal=0.01,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-scroll-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,scroll=v=0.02:hpos=0.3,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-scroll-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv444p,scroll=h=-0.05:v=-0.03:vpos=0.4,format=yuv444p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-setfield-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,setfield=tff,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-setrange-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,setrange=pc,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-setrange-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,setrange=tv,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-setparams-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,setparams=color_primaries=bt709:range=tv:field_mode=prog,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-telecine-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,telecine,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-telecine-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,telecine=pattern=2332,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-telecine-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv444p,telecine=bottom,format=yuv444p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-tinterlace-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,tinterlace=merge,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-tinterlace-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,tinterlace=drop_even,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-tinterlace-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,tinterlace=drop_odd,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-tinterlace-3 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,tinterlace=pad,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-tinterlace-4 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,tinterlace=interleave_top,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-tinterlace-5 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,tinterlace=interleave_bottom,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-tinterlace-6 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,tinterlace=interlacex2,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-tinterlace-7 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuv420p,tinterlace=mergex2,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-untile-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -an -vf "scale=162:122,format=yuva420p,untile=3x1,format=yuva420p" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-mix-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=yuv420p[a];[1]scale=162:122,format=yuv420p[b];[a][b]mix,format=yuv420p" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-mix-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=rgb24[a];[1]scale=162:122,format=rgb24[b];[a][b]mix=weights=1 3,format=rgb24" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-mix-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=yuv444p[a];[1]scale=162:122,format=yuv444p[b];[a][b]mix=weights=1 2:scale=0.2,format=yuv444p" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-mix-3 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=gray[a];[1]scale=162:122,format=gray[b];[a][b]mix=duration=shortest:planes=1,format=gray" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-lut2-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=yuv420p[a];[1]scale=162:122,format=yuv420p[b];[a][b]lut2,format=yuv420p" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-lut2-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=rgb24[a];[1]scale=162:122,format=rgb24[b];[a][b]lut2=c0=(x-y)/2+128:c1=min(x\,y),format=rgb24" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-lut2-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=yuv444p[a];[1]scale=162:122,format=yuv444p[b];[a][b]lut2=c0=if(gt(x\,y)\,x\,y),format=yuv444p" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-framepack-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=yuv420p[a];[1]scale=162:122,format=yuv420p[b];[a][b]framepack=sbs,format=yuv420p" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-framepack-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=rgb24[a];[1]scale=162:122,format=rgb24[b];[a][b]framepack=tab,format=rgb24" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-framepack-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=yuv444p[a];[1]scale=162:122,format=yuv444p[b];[a][b]framepack=lines,format=yuv444p" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-framepack-3 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=gray[a];[1]scale=162:122,format=gray[b];[a][b]framepack=columns,format=gray" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-streamselect-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=yuv420p[a];[1]scale=162:122,format=yuv420p[b];[a][b]streamselect=map=1,format=yuv420p" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-streamselect-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=162:122,format=rgb24[a];[1]scale=162:122,format=rgb24[b];[a][b]streamselect=inputs=2:map=0,format=rgb24" -frames:v 20 -f framemd5 - | grep -v '^#software'
+
+@r3-fx-displace-0 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=160:120,format=yuv444p,split[a][c];[1]scale=160:120,format=yuv444p[b];[a][b][c]displace=edge=blank" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-displace-1 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=160:120,format=yuv444p,split[a][c];[1]scale=160:120,format=yuv444p[b];[a][b][c]displace=edge=wrap" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-displace-2 [filters] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -an -filter_complex "[0]scale=160:120,format=yuv444p,split[a][c];[1]scale=160:120,format=yuv444p[b];[a][b][c]displace=edge=mirror" -f framemd5 - | grep -v '^#software'
+
+@r3-fx-acrusher-0 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'acrusher' -f s16le - | cksum
+
+@r3-fx-acrusher-1 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'acrusher=level_in=2:bits=6:mode=log:aa=0.3' -f s16le - | cksum
+
+@r3-fx-acrusher-2 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'acrusher=bits=4:mix=0.7:samples=4' -f s16le - | cksum
+
+@r3-fx-acrusher-3 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'acrusher=lfo=1:lforange=30:lforate=2:samples=3' -f s16le - | cksum
+
+@r3-fx-acrusher-4 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'acrusher=dc=1.5' -f s16le - | cksum
+
+@r3-fx-aeval-0 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'aeval=val(0)/2|val(1)' -f s16le - | cksum
+
+@r3-fx-aeval-1 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'aeval=-val(ch)|val(0):c=same' -f s16le - | cksum
+
+@r3-fx-aeval-2 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'aeval=sin(2*PI*440*t)|0.1*n/s' -f s16le - | cksum
+
+@r3-fx-apulsator-0 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'apulsator' -f s16le - | cksum
+
+@r3-fx-apulsator-1 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'apulsator=mode=triangle:hz=3' -f s16le - | cksum
+
+@r3-fx-apulsator-2 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'apulsator=mode=square:amount=0.5' -f s16le - | cksum
+
+@r3-fx-apulsator-3 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'apulsator=mode=sawup:offset_r=0.2' -f s16le - | cksum
+
+@r3-fx-apulsator-4 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'apulsator=mode=sawdown:width=1.5' -f s16le - | cksum
+
+@r3-fx-apulsator-5 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'apulsator=timing=bpm:bpm=100' -f s16le - | cksum
+
+@r3-fx-apulsator-6 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'apulsator=timing=ms:ms=300' -f s16le - | cksum
+
+@r3-fx-crossfeed-0 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'crossfeed' -f s16le - | cksum
+
+@r3-fx-crossfeed-1 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'crossfeed=strength=0.8:range=0.2' -f s16le - | cksum
+
+@r3-fx-crossfeed-2 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'crossfeed=0.3:0.6:0.7:0.9:0.8' -f s16le - | cksum
+
+@r3-fx-earwax-0 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -af 'aresample=44100,earwax' -f s16le - | cksum
+
+@r3-fx-amultiply-0 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]amultiply' -f s16le - | cksum
+
+@r3-fx-sidechaincompress-0 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress' -f s16le - | cksum
+
+@r3-fx-sidechaincompress-1 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=threshold=0.05:ratio=8:attack=5:release=100:makeup=2' -f s16le - | cksum
+
+@r3-fx-sidechaincompress-2 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=mode=upward:detection=peak:link=maximum:knee=1' -f s16le - | cksum
+
+@r3-fx-sidechaincompress-3 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=mix=0.5:level_sc=2' -f s16le - | cksum
+
+@r3-fx-sidechaingate-0 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate' -f s16le - | cksum
+
+@r3-fx-sidechaingate-1 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate=threshold=0.1:ratio=4:range=0.1:attack=5:release=50' -f s16le - | cksum
+
+@r3-fx-sidechaingate-2 [filters] stdout
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate=detection=peak:mode=upward' -f s16le - | cksum

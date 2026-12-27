@@ -99,7 +99,7 @@ C libraries of the same name. Real LAME (LGPL, C) is available behind `--feature
 
 ### Filters
 
-About 175 filters. A selection:
+More than 200 filters. A selection:
 
 * **Video:** `scale`, `crop`, `pad`, `hflip`, `vflip`, `transpose`, `rotate`, `format`, `fps`,
   `setpts`, `trim`, `select`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`,
@@ -616,8 +616,8 @@ This list is long on purpose.
 Measured by the compatibility corpus (`scripts/compat.py`, see *Testing*). Nothing in this list is silent:
 an option that is accepted without doing what ffmpeg does prints a warning.
 
-* **Accepted with a warning, not implemented**: `-seek_timestamp`, `-display_hflip`, `-display_vflip`,
-  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-force_fps`, `-copy_unknown`, `-benchmark_all`,
+* **Accepted with a warning, not implemented**: `-display_hflip`, `-display_vflip`,
+  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-copy_unknown`, `-benchmark_all`,
   `-debug_ts`, `-print_graphs`, `-dump`, `-hex`, `-recast_media`, `-sdp_file`;
   `-display_rotation` with an angle that is not a multiple of 90°; `-fflags` values other than `bitexact`,
   `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
@@ -670,6 +670,17 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   chunks between the pictures.
 * **`silenceremove=start_silence`** keeps the last samples of the silence in their order; ffmpeg 8.1.2 repeats some and
   mixes up others.
+* **Filters that are close, not equal** (8-bit input, measured against ffmpeg 8.1.2): `cas` and `vibrance` differ by 1 in
+  some samples, `colorhold` with `blend` by up to 2. `deflicker=mode=median` takes the median; ffmpeg takes one fixed frame of
+  its window. `vignette` with dithering, `noise` and `random` use other random numbers. Not supported and refused:
+  `perspective=interpolation=cubic`, `framepack=frameseq`, `vibrance=alternate=1`, `tinterlace=flags`,
+  `lut2=d` other than 8, the sigma options of `atadenoise`.
+* **`overlay`** of a picture whose format has to be converted keeps it without alpha; ffmpeg converts to the format with an
+  (opaque) alpha channel, which FFV1 or PNG output then shows as `yuva444p` or `bgra`.
+* **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
+* **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
+* **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
+  H.264 with a time base of 1/25.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
   milliseconds, different samples.
 * **Scaler**: scaling and pixel format conversion give byte for byte what swscale's portable code gives, up to

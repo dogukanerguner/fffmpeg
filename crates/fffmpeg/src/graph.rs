@@ -539,7 +539,8 @@ pub fn choose_pix_fmt(src: PixelFormat, accepted: &[PixelFormat]) -> PixelFormat
         let (dw, dh) = (d.log2_cw as i32, d.log2_ch as i32);
         score += (dw - sw).max(0) * 30 + (dh - sh).max(0) * 30;
         score += (sw - dw).max(0) * 3 + (sh - dh).max(0) * 3;
-        if d.kind != s.kind {
+        // (packed 4:2:2 is as good as planar 4:2:2; the filter lists first what it prefers)
+        if d.kind != s.kind && d.kind != fffmpeg_core::pixfmt::PixelKind::PackedYuv {
             score += 1;
         }
         if score < best_score {
@@ -967,7 +968,7 @@ impl Graph {
             Target::Output(o) => {
                 if info.media == MediaType::Video {
                     if let Some(acc) = &self.outputs[o].accept {
-                        info.pix_fmt = choose_pix_fmt(info.pix_fmt, acc);
+                        info.pix_fmt = self.choose_for_output(target, info.pix_fmt, acc);
                     }
                     if self.outputs[o].full_range && info.pix_fmt.is_yuv() {
                         info.color.range = ColorRange::Full;
@@ -977,6 +978,18 @@ impl Graph {
             }
         }
         Ok(())
+    }
+
+    /// The format of `accept` for pictures that leave the graph as `have`. ffmpeg would have run
+    /// the last filter in it, and these take BGRA but not BGR0.
+    fn choose_for_output(&self, target: Target, have: PixelFormat, accept: &[PixelFormat]) -> PixelFormat {
+        const NO_BGR0: &[&str] = &["lut", "lutrgb", "fade", "epx", "colorhold", "overlay"];
+        let last = self.nodes.iter().find(|n| n.out_links.contains(&target));
+        if have.is_rgb() && accept.contains(&PixelFormat::Bgra) && last.is_some_and(|n| NO_BGR0.contains(&&*n.name)) {
+            let rest: Vec<PixelFormat> = accept.iter().copied().filter(|f| *f != PixelFormat::Bgr0).collect();
+            return choose_pix_fmt(have, &rest);
+        }
+        choose_pix_fmt(have, accept)
     }
 
     /// Configure every filter. `input_infos[i]` describes graph input `i`.

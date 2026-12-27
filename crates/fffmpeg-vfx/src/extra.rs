@@ -7,7 +7,7 @@ use crate::common::{
     opt_i64_range, par_rows, planar8, wrap, VideoFilter, GBR8, YUV8, YUVA8,
 };
 use fffmpeg_core::{
-    Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Rational, Registry, Result,
+    rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Rational, Registry, Result,
     VideoFrame,
 };
 use std::collections::VecDeque;
@@ -41,7 +41,9 @@ struct ShufflePlanes {
 
 impl VideoFilter for ShufflePlanes {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar8())
+        // a plane that is asked for has to exist: `map3` is 3 unless it is given
+        let four = self.name == "shuffleplanes" && self.map.contains(&3);
+        Some(all_planar8().into_iter().filter(|f| !four || f.desc().planes == 4).collect())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let fmt = input.pix_fmt;
@@ -727,6 +729,10 @@ fn extract_field(f: &VideoFrame, first: usize, height: usize) -> VideoFrame {
 
 struct SeparateFields {
     in_tb: Rational,
+    /// The second field of the last frame waits for the next one: it is shown half way.
+    held: Option<VideoFrame>,
+    /// Times of the last two frames.
+    times: [Option<i64>; 2],
 }
 
 impl VideoFilter for SeparateFields {
@@ -749,11 +755,32 @@ impl VideoFilter for SeparateFields {
         // Frames carry no field order: like the reference with unflagged (progressive)
         // input, the bottom field comes first.
         let tb = half(frame.time_base);
-        for (i, first) in [1usize, 0].into_iter().enumerate() {
+        if let Some(mut f) = self.held.take() {
+            f.pts = self.times[1].zip(frame.pts).map(|(a, b)| a.saturating_add(b));
+            out.push(f);
+        }
+        self.times = [self.times[1], frame.pts];
+        for first in [1usize, 0] {
             let mut f = extract_field(&frame, first, frame.height / 2);
             f.time_base = tb;
-            f.pts = frame.pts.map(|p| 2 * p + i as i64);
+            f.pts = frame.pts.map(|p| p.saturating_mul(2));
             f.duration = if frame.duration > 0 { frame.duration } else { 1 };
+            if first == 1 {
+                out.push(f);
+            } else {
+                self.held = Some(f);
+            }
+        }
+        Ok(())
+    }
+    fn flush(&mut self, out: &mut Vec<VideoFrame>) -> Result<()> {
+        if let Some(mut f) = self.held.take() {
+            // no next frame: as far away as the one before
+            let step = match self.times {
+                [Some(a), Some(b)] if b > a => b - a,
+                _ => f.duration,
+            };
+            f.pts = f.pts.map(|p| p.saturating_add(step));
             out.push(f);
         }
         Ok(())
@@ -821,7 +848,8 @@ impl VideoFilter for Weave {
             self.prev = Some(frame);
         } else {
             o.time_base = twice(prev.time_base);
-            o.pts = prev.pts.map(|p| p / 2);
+            // the time is that of the second field
+            o.pts = frame.pts.map(|p| rescale(p, frame.time_base, o.time_base));
         }
         self.count += 1;
         out.push(o);
@@ -1095,7 +1123,7 @@ pub fn register(reg: &mut Registry) {
     add(reg, "deflate", "Apply deflate effect.", &[], |o| make_neighbor(o, "deflate", Morph::Deflate));
     add(reg, "separatefields", "Split input video frames into fields.", &[], |o| {
         check_known("separatefields", o, &[])?;
-        Ok(wrap(SeparateFields { in_tb: Rational::new(1, 25) }))
+        Ok(wrap(SeparateFields { in_tb: Rational::new(1, 25), held: None, times: [None; 2] }))
     });
     add(reg, "weave", "Weave input video fields into frames.", &["first_field"], |o| make_weave(o, "weave", false));
     add(reg, "doubleweave", "Weave input video fields into double number of frames.", &["first_field"], |o| {

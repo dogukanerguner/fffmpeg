@@ -77,6 +77,9 @@ pub struct VideoFrame {
     pub chroma_loc: u8,
     /// Field order of an interlaced frame: 0 progressive, 1 top field first, 2 bottom.
     pub field: u8,
+    /// How long the picture stands, in microseconds, if none follows it and the container
+    /// does not say (0: `duration` counts): the time between the two frames before.
+    pub hold_us: i64,
     /// Sample (pixel) aspect ratio; 0/1 or 1/1 = square.
     pub sar: Rational,
     /// Per-frame metadata set by analysis filters (`lavfi.scene_score`, ...). `None`
@@ -107,6 +110,7 @@ impl VideoFrame {
             color: ColorInfo::UNSPECIFIED,
             chroma_loc: 0,
             field: 0,
+            hold_us: 0,
             sar: Rational::new(1, 1),
             metadata: None,
         }
@@ -226,6 +230,7 @@ impl VideoFrame {
         self.pict_type = src.pict_type;
         self.sar = src.sar;
         self.field = src.field;
+        self.hold_us = src.hold_us;
         self.chroma_loc = if self.format == src.format { src.chroma_loc } else { 0 };
         if src.metadata.is_some() || self.metadata.is_some() {
             self.metadata = src.metadata.clone();

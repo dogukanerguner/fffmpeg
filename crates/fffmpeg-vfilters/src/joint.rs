@@ -211,7 +211,10 @@ struct Mix {
 impl Joint for Mix {
     const NAME: &'static str = "mix";
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(bytes8())
+        use PixelFormat::*;
+        let mut v = bytes8();
+        v.extend([Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr]);
+        Some(v)
     }
     fn join(&mut self, set: &[&VideoFrame], out: &mut Vec<(usize, VideoFrame)>) -> Result<()> {
         let mut o = set[0].clone();
@@ -219,7 +222,7 @@ impl Joint for Mix {
             if self.planes >> p & 1 == 0 {
                 continue;
             }
-            let (w, h) = (o.format.plane_width(p, o.width), o.format.plane_height(p, o.height));
+            let (w, h) = (o.format.plane_row_bytes(p, o.width), o.format.plane_height(p, o.height));
             let mut acc = vec![0f32; w];
             for y in 0..h {
                 acc.fill(0.0);
@@ -385,9 +388,8 @@ impl Joint for Lut2 {
     fn join(&mut self, set: &[&VideoFrame], out: &mut Vec<(usize, VideoFrame)>) -> Result<()> {
         let mut o = set[0].clone();
         for p in 0..o.format.desc().planes as usize {
-            // (planar RGB is stored G, B, R)
-            let c = if o.format.is_rgb() && p < 3 { [1, 2, 0][p] } else { p };
-            let t = &self.tables[c];
+            // (by plane: `c0` is green)
+            let t = &self.tables[p];
             let (w, h) = (o.format.plane_width(p, o.width), o.format.plane_height(p, o.height));
             let stride = o.planes[p].stride;
             for y in 0..h {
@@ -501,6 +503,17 @@ impl Joint for FramePack {
         for p in 0..f.format.desc().planes as usize {
             let (w, h) = (f.format.plane_width(p, f.width), f.format.plane_height(p, f.height));
             let d = &mut o.planes[p];
+            if self.0 == Packing::Columns && w < f.width {
+                // chroma that two columns share is that of both pictures
+                for y in 0..h {
+                    let (a, b) = (set[0].planes[p].row(y), set[1].planes[p].row(y));
+                    let row = &mut d.data[y * d.stride..y * d.stride + 2 * w];
+                    for (x, d) in row.chunks_exact_mut(2).enumerate() {
+                        d.fill(((a[x] as u16 + b[x] as u16) / 2) as u8);
+                    }
+                }
+                continue;
+            }
             for (k, s) in set.iter().enumerate().take(2) {
                 for y in 0..h {
                     let row = &s.planes[p].row(y)[..w];

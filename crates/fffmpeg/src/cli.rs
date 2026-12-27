@@ -69,7 +69,6 @@ const FLAGS: &[&str] = &[
     "autorotate",
     "start_at_zero",
     "bitexact",
-    "seek_timestamp",
     "dump",
     "hex",
     "find_stream_info",

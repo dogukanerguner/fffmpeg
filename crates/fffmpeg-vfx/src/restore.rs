@@ -33,8 +33,8 @@ impl VideoFilter for Cas {
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let mut o = frame.clone();
-        // the weight of the four neighbours is between -1/16 and -1/4 where contrast is low
-        let peak = 1.0 / -(16.0 + (4.0 - 16.0) * self.strength);
+        // the weight of the four neighbours is between -1/16 and almost -1/4 where contrast is low
+        let peak = -(16.0 + (4.01 - 16.0) * self.strength);
         for p in (0..planes_of(&frame)).filter(|p| self.planes >> p & 1 != 0) {
             let (w, h) = dims(&frame, p);
             let src = &frame.planes[p];
@@ -51,7 +51,7 @@ impl VideoFilter for Cas {
                     lo += lo2;
                     hi += hi2;
                     let amp = (lo.min(511 - hi) as f32 / hi as f32).clamp(0.0, 1.0).sqrt();
-                    let k = amp * peak;
+                    let k = amp / peak;
                     let v = (cross.iter().sum::<i32>() as f32 * k + e as f32) / (1.0 + 4.0 * k);
                     row[x] = v.clamp(0.0, 255.0) as u8;
                 }
@@ -270,7 +270,7 @@ struct Epx(usize);
 
 impl VideoFilter for Epx {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(vec![PixelFormat::Bgr0, PixelFormat::Rgba, PixelFormat::Bgra])
+        Some(vec![PixelFormat::Argb, PixelFormat::Rgba, PixelFormat::Bgra, PixelFormat::Abgr])
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let mut l = input.clone();

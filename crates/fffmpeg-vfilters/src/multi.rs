@@ -1672,7 +1672,15 @@ impl Interleave {
                 }
             }
             match best {
-                Some(i) => out.push((0, Frame::Video(self.queues[i].pop_front().unwrap()))),
+                Some(i) => {
+                    let Some(mut f) = self.queues[i].pop_front() else { return };
+                    if self.n > 1 {
+                        f.pts = f.pts.map(|p| rescale(p, f.time_base, Rational::MICROS));
+                        f.duration = rescale(f.duration, f.time_base, Rational::MICROS);
+                        f.time_base = Rational::MICROS;
+                    }
+                    out.push((0, Frame::Video(f)))
+                }
                 None => return,
             }
         }
@@ -1692,7 +1700,13 @@ impl Filter for Interleave {
         }
         self.queues.iter_mut().for_each(|q| q.clear());
         self.eof.iter_mut().for_each(|e| *e = false);
-        Ok(vec![inputs[0].clone()])
+        let mut out = inputs[0].clone();
+        if self.n > 1 {
+            // frames come as they come
+            out.frame_rate = Rational::ZERO;
+            out.time_base = Rational::MICROS;
+        }
+        Ok(vec![out])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         if pad >= self.n {
@@ -1794,7 +1808,8 @@ impl Tile {
             let mut c = VideoFrame::new(f.format, self.out.0, self.out.1);
             c.copy_props(f);
             c.color = f.color;
-            c.duration = f.duration * self.nb_frames as i64;
+            // one tick of the output rate
+            c.duration = f.duration.saturating_mul((self.nb_frames - self.overlap) as i64);
             let fill = util::fill_color(f.format, &f.color, self.rgba);
             util::fill_frame(&mut c, &fill);
             self.canvas = Some(c);
@@ -1853,6 +1868,12 @@ impl Filter for Tile {
             }
         }
         self.put(&f);
+        if !self.fresh {
+            // the picture has the time of the first frame that is new in it
+            if let Some(c) = &mut self.canvas {
+                (c.pts, c.duration) = (f.pts, f.duration.saturating_mul((self.nb_frames - self.overlap) as i64));
+            }
+        }
         self.fresh = true;
         if self.overlap > 0 {
             if self.again.len() == self.overlap {

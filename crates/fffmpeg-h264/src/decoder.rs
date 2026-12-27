@@ -1527,6 +1527,7 @@ impl H264Decoder {
             color: self.color,
             chroma_loc: 1,
             field: 0,
+            hold_us: 0,
             sar: self.sar,
             metadata: None,
         };

@@ -10,6 +10,19 @@
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at
   CRF 23, `medium`), as ffmpeg does and as on the other platforms. This costs far more CPU time than the hardware
   encoder that was used before; `-c:v h264_videotoolbox` selects that one.
+- 32 more filters: `acrusher`, `aeval`, `amultiply`, `apulsator`, `ashowinfo`, `crossfeed`, `earwax`,
+  `sidechaincompress`, `sidechaingate`; `amplify`, `atadenoise`, `cas`, `colorhold`, `decimate`, `deflicker`, `displace`,
+  `epx`, `fieldorder`, `framepack`, `lut2`, `mix`, `perspective`, `pixelize`, `scroll`, `setfield`, `setparams`,
+  `setrange`, `streamselect`, `telecine`, `tinterlace`, `untile`, `vibrance`. Their 8-bit output is ffmpeg's sample for
+  sample, except where the README says otherwise.
+- Raw PCM in 24 and 32 bits, `-seek_timestamp`, `-write_bext` and the broadcast chunk of WAV files, the skipped samples in
+  `framehash` / `framemd5` / `framecrc`, the encoder delay in MP3 files copied from a list.
+- A list of files (`-f concat`) that is decoded starts every file at the right sample, and the last picture of a list of
+  images or of an AVI file lasts as long as in ffmpeg. A filter graph that lets no picture through gives a file with a
+  header instead of an empty one.
+- `noformat=yuv420p`, `join` with a layout, `interleave`, `separatefields` and `tile=overlap` give ffmpeg's formats, times and
+  rates; an encoder gets the RGB format that the last filter could have worked in.
+- The compatibility corpus has 520 more commands (`corpus-r3.txt`).
 - `-output_ts_offset` works (it was ignored); an explicit `-avoid_negative_ts` moves Matroska output by the decode
   times, the `duration` of FLV counts from the first packet, and `ffprobe` shows the length of an MP4 whose
   streams begin apart from the first start to the last end, all as in ffmpeg.
