@@ -1,0 +1,167 @@
+# Frame timing of encoders: sources with a small jump in their time stamps, variable frame
+# rates, and -fps_mode auto / cfr / vfr / passthrough towards several containers.
+
+@sync-joint-mp4-default [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -an -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-joint-mp4-auto [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode auto -an -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-joint-mp4-cfr [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode cfr -an -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-joint-mp4-vfr [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode vfr -an -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-joint-mp4-passthrough [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode passthrough -an -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-joint-mkv-default [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -an -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-joint-mkv-auto [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode auto -an -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-joint-mkv-cfr [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode cfr -an -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-joint-mkv-vfr [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode vfr -an -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-joint-mkv-passthrough [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode passthrough -an -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-joint-flv-default [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -an -c:v flv out.flv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.flv
+
+@sync-joint-flv-auto [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode auto -an -c:v flv out.flv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.flv
+
+@sync-joint-flv-cfr [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode cfr -an -c:v flv out.flv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.flv
+
+@sync-joint-flv-vfr [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode vfr -an -c:v flv out.flv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.flv
+
+@sync-joint-flv-passthrough [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -fps_mode passthrough -an -c:v flv out.flv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.flv
+
+@sync-joint-ts [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -an -c:v mpeg2video out.ts
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.ts
+
+@sync-joint-x264-flv [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -an -c:v libx264 -preset ultrafast -bf 0 out.flv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.flv
+
+@sync-joint-filter [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -vf scale=160:90 -an -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-joint-audio-kept [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -c:v mpeg4 -c:a copy out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+ffprobe -v error -show_entries stream=codec_name,r_frame_rate,avg_frame_rate,time_base -of csv=p=0 out.mp4
+
+@sync-joint-reread [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -an -c:v flv out.flv
+ffmpeg -v warning -i out.flv -c copy -f null - 2>&1 | grep -c monoton
+
+@sync-joint-rate [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffprobe -v error -select_streams v -show_entries stream=r_frame_rate,time_base -of csv=p=0 j.mp4
+
+@sync-joint-r-in [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -r 25 -i j.mp4 -an -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-joint-r-out [sync] stdout
+ffmpeg -y -loglevel error -stream_loop 2 -i $IN/src.mp4 -c copy -t 12 j.mp4
+ffmpeg -y -loglevel error -i j.mp4 -r 15 -an -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-gaps-mp4-default [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-gaps-mp4-cfr [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -fps_mode cfr -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-gaps-mp4-vfr [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -fps_mode vfr -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-gaps-mp4-passthrough [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -fps_mode passthrough -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-gaps-mkv-default [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-gaps-mkv-cfr [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -fps_mode cfr -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-gaps-mkv-vfr [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -fps_mode vfr -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-gaps-mkv-passthrough [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -fps_mode passthrough -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv
+
+@sync-gaps-r-vfr [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -r 10 -fps_mode vfr -c:v mpeg4 out.mp4
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mp4
+
+@sync-gaps-enc-time-base [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v mpeg4 v.mp4
+ffmpeg -y -loglevel error -i v.mp4 -fps_mode passthrough -enc_time_base demux -c:v mpeg4 out.mkv
+ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration -of csv=p=0 out.mkv

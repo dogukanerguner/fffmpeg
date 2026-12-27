@@ -1,4 +1,4 @@
-//! The 8-bit scaler and the format conversions against hashes of ffmpeg's output
+//! The scaler and the format conversions against hashes of ffmpeg's output
 //! (`scripts/sws_vectors.py` writes them).
 use fffmpeg_core::sws::{Kernel, Params, Scaler};
 use fffmpeg_core::{pixconv, ColorInfo, PixelFormat, VideoFrame};
@@ -11,6 +11,21 @@ fn noise(n: usize) -> Vec<u8> {
             (x >> 24) as u8
         })
         .collect()
+}
+
+/// The picture of the vectors: noise in all bits that count.
+fn picture(f: PixelFormat, w: usize, h: usize) -> VideoFrame {
+    let mut data = noise(f.image_size(w, h));
+    let mask = match f {
+        PixelFormat::P010le => 0xffc0,
+        _ => ((1u32 << f.desc().depth) - 1) as u16,
+    };
+    if f.bytes_per_sample() == 2 {
+        for p in data.chunks_exact_mut(2) {
+            p.copy_from_slice(&(u16::from_le_bytes([p[0], p[1]]) & mask).to_le_bytes());
+        }
+    }
+    VideoFrame::from_packed_bytes(f, w, h, &data).expect("picture")
 }
 
 fn fnv(data: &[u8]) -> u64 {
@@ -34,7 +49,7 @@ fn pictures_are_those_of_swscale() {
         let num = |i: usize| f[i].parse::<usize>().expect("number");
         let fmt = |i: usize| PixelFormat::from_name(f[i]).expect("format");
         let (sf, sw, sh, df, dw, dh) = (fmt(0), num(1), num(2), fmt(3), num(4), num(5));
-        let src = VideoFrame::from_packed_bytes(sf, sw, sh, &noise(sf.image_size(sw, sh))).expect("picture");
+        let src = picture(sf, sw, sh);
         let out = if f[6] == "-" {
             pixconv::convert(&src, df).expect("conversion")
         } else {
@@ -49,7 +64,7 @@ fn pictures_are_those_of_swscale() {
             bad.push(line);
         }
     }
-    assert!(n > 1100);
+    assert!(n > 1900);
     assert!(bad.is_empty(), "{} of {n} differ:\n{}", bad.len(), bad.join("\n"));
 }
 

@@ -538,7 +538,10 @@ impl Filter for Scale {
         // one pass to the format wanted further down, when the picture is resized at all
         self.mid = None;
         if let Some(want) = self.want_fmt {
-            if (w, h) != (inp.width, inp.height) {
+            // (a change of the range alone runs through the scaler, too)
+            let from = self.in_color(inp.color);
+            let range = inp.pix_fmt.is_yuv() && self.out_color(want, from).is_full() != from.is_full();
+            if (w, h) != (inp.width, inp.height) || range {
                 self.mid = mid_format(inp.pix_fmt, want);
                 if self.mid.is_some() {
                     out.pix_fmt = want;
@@ -567,7 +570,10 @@ impl Filter for Scale {
         {
             self.change_matrix(&src, fmt, target)?
         } else if same_size {
-            src
+            match self.mid {
+                Some(want) if want != src.format => fffmpeg_core::pixconv::convert_with(&src, want, target)?,
+                _ => src,
+            }
         } else {
             let dst = self.scale_frame(&src, target)?;
             // Input planes that are large enough serve as output planes of the next frame.
@@ -584,7 +590,7 @@ impl Filter for Scale {
             }
             dst.color = target;
         }
-        if let (Some(want), false) = (self.want_fmt, same_size) {
+        if let Some(want) = self.want_fmt {
             if self.mid.is_some() && dst.format != want {
                 let mut conv = fffmpeg_core::pixconv::convert(&dst, want)?;
                 conv.copy_props(&dst);

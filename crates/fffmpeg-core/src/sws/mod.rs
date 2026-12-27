@@ -1,5 +1,5 @@
-//! Scaling and conversion of 8-bit pictures in one pass, sample for sample what
-//! swscale produces with the same options.
+//! Scaling and conversion of pictures in one pass, sample for sample what swscale produces
+//! with the same options. Sources have 8 to 16 bits per sample, outputs 8 to 12.
 //!
 //! Every component of the source is filtered horizontally into rows of 15-bit samples,
 //! those are filtered vertically, and the sums are rounded once into the output. RGB
@@ -22,7 +22,7 @@ mod kernels;
 
 pub use filter::Kernel;
 use filter::{build, chroma_position, Axis, Geometry};
-use kernels::{HFilter8, List, Ramp, Rows, Weights, MOST_AROUND, PADDING};
+use kernels::{HFilter16, HFilter8, List, Ramp, Rows, Weights, MOST_AROUND, PADDING};
 
 /// Options of a [`Scaler`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,8 +81,13 @@ pub(crate) fn rgb_weights(color: &ColorInfo) -> [[i16; 3]; 3] {
 enum Source {
     /// Every `step`-th byte of a plane, starting with byte `at`.
     Bytes { plane: usize, step: usize, at: usize },
+    /// Little-endian 16-bit words of a plane: every `step`-th, starting with word `at`, of
+    /// which the lowest `down` bits are dropped.
+    Deep { plane: usize, step: usize, at: usize, down: u32 },
     /// A weighted sum of R, G and B: 14 bits. `half`: of two neighbouring pixels.
     Rgb { r: Tap, g: Tap, b: Tap, step: usize, w: Weights, half: bool },
+    /// The same of 16-bit words, `at` those of R, G and B: 16 bits.
+    Rgb16 { at: [usize; 3], step: usize, w: [i16; 3], add: i32, half: bool },
     /// The alpha byte of a pixel, expanded to 14 bits.
     Alpha { at: Tap, step: usize },
     /// Grey pictures have the neutral chroma everywhere.
@@ -97,8 +102,8 @@ enum HPass {
     /// 8-bit samples that keep their size: times 128.
     Widen,
     Bytes(HFilter8),
-    /// 14-bit samples.
-    Words(Axis),
+    /// Samples of the given number of bits. (Those of 16 bits are stored less 32768.)
+    Words(HFilter16, u32),
     /// Two taps with 7 bit weights at 16.16 positions.
     Fast {
         step: u32,
@@ -150,6 +155,10 @@ enum Sink {
         a: Option<usize>,
         bpp: usize,
     },
+    /// R, G, B and possibly alpha as words, see [`Scaler::rgb16_band`].
+    Packed16 {
+        step: usize,
+    },
     /// Planes G, B, R and possibly alpha.
     Planar {
         alpha: bool,
@@ -200,6 +209,31 @@ impl ToRgb {
     }
 }
 
+/// Planar 8-bit YUV with halved chroma to RGB48, size unchanged: every sample is the
+/// 8-bit one twice, two pixels share a chroma sample and nothing is interpolated.
+pub(crate) fn doubled_rgb(src: &VideoFrame, dst: &mut VideoFrame) {
+    let k = ToRgb::new(&src.color, false);
+    let (width, down) = (src.width, src.format.desc().log2_ch);
+    let line = |p: usize, y: usize| &src.planes[p].data[y * src.planes[p].stride..];
+    let stride = dst.planes[0].stride;
+    for (y, row) in dst.planes[0].data.chunks_mut(stride).take(src.height).enumerate() {
+        let cy = y >> down;
+        let (mut ly, mut cu, mut cv) = ([0i16; BLOCK], [0u8; BLOCK / 2], [0u8; BLOCK / 2]);
+        let (mut r, mut g, mut b) = ([0u8; BLOCK], [0u8; BLOCK], [0u8; BLOCK]);
+        for x in (0..width).step_by(BLOCK) {
+            let n = BLOCK.min(width - x);
+            ly.iter_mut().zip(&line(0, y)[x..x + n]).for_each(|(o, s)| *o = *s as i16);
+            for (o, c) in [(&mut cu, line(1, cy)), (&mut cv, line(2, cy))] {
+                o[..n.div_ceil(2)].copy_from_slice(&c[x / 2..][..n.div_ceil(2)]);
+            }
+            kernels::ramp(&k.ramp, &ly[..n], &cu, &cv, [&mut r, &mut g, &mut b]);
+            for (i, o) in row[6 * x..].chunks_exact_mut(6).take(n).enumerate() {
+                o.copy_from_slice(&[r[i], r[i], g[i], g[i], b[i], b[i]]);
+            }
+        }
+    }
+}
+
 /// Pixels put together at a time (their 32-bit sums stay in the first level cache).
 const BLOCK: usize = 256;
 /// Output rows per task. Neighbouring tasks usually go to the same thread, which keeps
@@ -214,6 +248,13 @@ pub struct Scaler {
     comps: Vec<Component>,
     sinks: Vec<Sink>,
     to_rgb: ToRgb,
+    /// Eight-bit samples are rounded with [`DITHER`].
+    dither: bool,
+}
+
+/// Whether the weights of every output add up to `one`.
+fn adds_up(a: &Axis, one: i32) -> bool {
+    a.coef.chunks_exact(a.taps).all(|c| c.iter().map(|c| *c as i32).sum::<i32>() == one)
 }
 
 /// Format, size and colorimetry of a source, and format and colorimetry of the output.
@@ -293,14 +334,50 @@ fn planar8(f: PixelFormat) -> bool {
     d.kind == PixelKind::PlanarYuv && d.depth == 8
 }
 
+/// Packed RGB with 16 bits per component: words per pixel.
+fn rgb16(f: PixelFormat) -> Option<usize> {
+    match f {
+        PixelFormat::Rgb48le => Some(3),
+        PixelFormat::Rgba64le => Some(4),
+        _ => None,
+    }
+}
+
+/// Planar and semi-planar YUV with more than 8 bits.
+pub(crate) fn deep(f: PixelFormat) -> bool {
+    f == PixelFormat::P010le || (f.desc().kind == PixelKind::PlanarYuv && f.desc().depth > 8)
+}
+
+/// Bits per sample where they are not 8.
+fn deep_bits(f: PixelFormat) -> u32 {
+    match f {
+        PixelFormat::P010le => 10,
+        _ => f.desc().depth as u32,
+    }
+}
+
+/// What swscale adds before it drops the low bits of deep samples, in place of one half.
+/// (The second chroma plane takes it three columns further.)
+pub(crate) const DITHER: [[u8; 8]; 8] = [
+    [36, 68, 60, 92, 34, 66, 58, 90],
+    [100, 4, 124, 28, 98, 2, 122, 26],
+    [52, 84, 44, 76, 50, 82, 42, 74],
+    [116, 20, 108, 12, 114, 18, 106, 10],
+    [32, 64, 56, 88, 38, 70, 62, 94],
+    [96, 0, 120, 24, 102, 6, 126, 30],
+    [48, 80, 40, 72, 54, 86, 46, 78],
+    [112, 16, 104, 8, 118, 22, 110, 14],
+];
+
 impl Scaler {
     /// Whether this module converts between the two formats.
     pub fn supports(src: PixelFormat, dst: PixelFormat) -> bool {
         use PixelFormat::*;
         let common =
             |f: PixelFormat| planar8(f) || rgb8_layout(f).is_some() || matches!(f, Nv12 | Nv21 | Gray8 | Gbrp | Gbrap);
-        let any = |f: PixelFormat| common(f) || matches!(f, Yuyv422 | Uyvy422);
-        any(src) && any(dst)
+        let any = |f: PixelFormat| common(f) || deep(f) || matches!(f, Yuyv422 | Uyvy422);
+        let wide = |f: PixelFormat| rgb16(f).is_some();
+        (any(src) || wide(src)) && (any(dst) || wide(dst)) && !(deep(dst) && deep_bits(dst) == 16)
     }
 
     /// Prepare the conversion. `None`: a format this module does not handle, or a
@@ -342,17 +419,25 @@ impl Scaler {
         let up = |n: usize, s: u32| (n + (1 << s) - 1) >> s;
         let (csw, csh, cdw, cdh) = (up(sw, scw), up(sh, sch), up(dw, dcw), up(dh, dch));
 
-        let words = s_rgb;
+        let s_deep = deep(sf).then(|| deep_bits(sf));
+        let words = match rgb16(sf) {
+            Some(_) => Some(16),
+            None if s_rgb => Some(14),
+            None if rgb16(df).is_some() => s_deep.or(Some(8)),
+            None => s_deep,
+        };
         let hpass = |sw: usize, dw: usize, pos: (i64, i64), k: Kernel, chroma: bool| -> Option<HPass> {
             let g = Geometry { src: sw, dst: dw, src_pos: pos.0, dst_pos: pos.1 };
-            if k == Kernel::FastBilinear && !words {
+            if k == Kernel::FastBilinear && words.is_none() {
                 return Some(HPass::Fast { step: g.step() as u32, chroma });
             }
             let a = build(g, k, 1 << 14, 4)?;
             Some(match (words, a.identity) {
-                (true, _) => HPass::Words(a),
-                (false, true) => HPass::Widen,
-                (false, false) => HPass::Bytes(HFilter8::new(&a)),
+                // (16-bit samples count on weights that add up to one)
+                (Some(16), _) if !adds_up(&a, 1 << 14) => return None,
+                (Some(bits), _) => HPass::Words(HFilter16::new(a), bits),
+                (None, true) => HPass::Widen,
+                (None, false) => HPass::Bytes(HFilter8::new(&a)),
             })
         };
         let vpass = |sh: usize, dh: usize, pos: (i64, i64), k: Kernel| {
@@ -372,17 +457,34 @@ impl Scaler {
         let d_full = d_gray || dc.is_full();
         let (mut lr, mut cr) = (None, None);
         if !d_rgb && s_full != d_full {
+            // (the ranges of the output's samples)
+            let bits = deep_bits(df).min(14);
+            let up = 15 - bits;
+            // (rounded up, but for the one factor that is a 128th above a whole number)
             let solve = |s: (i64, i64), d: (i64, i64)| {
-                let mul = (((d.1 - d.0) << 21) / (s.1 - s.0) + 127) >> 7;
-                Some((mul as i32, ((d.1 << 21) - (s.1 << 7) * mul + (1 << 13)) as i32))
+                let mul = (((d.1 - d.0) << 21) / (s.1 - s.0) + 120) >> 7;
+                Some((mul as i32, ((d.1 << (up + 14)) - (s.1 << up) * mul + (1 << 13)) as i32))
             };
-            let (tv_y, tv_c, pc) = ((16, 235), (16, 240), (0, 255));
+            let more = bits - 8;
+            let (tv_y, tv_c, pc) = ((16 << more, 235 << more), (16 << more, 240 << more), (0, (1 << bits) - 1));
             (lr, cr) = if s_full { (solve(pc, tv_y), solve(pc, tv_c)) } else { (solve(tv_y, pc), solve(tv_c, pc)) };
         }
 
         let bytes = |plane, step, at| Source::Bytes { plane, step, at };
         let mut alpha = None;
-        let [y, u, v] = if s_rgb {
+        let [y, u, v] = if let Some(step) = rgb16(sf) {
+            alpha = (step == 4).then_some(Source::Deep { plane: 0, step, at: 3, down: 0 });
+            let w = rgb_weights(&dc);
+            // rounded, on top of 16 and 128 times 256
+            let part = |i: usize, base: i32, half| Source::Rgb16 {
+                at: [0, 1, 2],
+                step,
+                w: w[i],
+                add: (base << 23) + (1 << 14),
+                half,
+            };
+            [part(0, 16, false), part(1, 128, scw == 1), part(2, 128, scw == 1)]
+        } else if s_rgb {
             let (r, g, b, a, step) = match s_packed {
                 Some((r, g, b, a, bpp)) => ((0, r), (0, g), (0, b), a.map(|a| (0, a)), bpp),
                 None => ((2, 0), (0, 0), (1, 0), sd.alpha.then_some((3, 0)), 1),
@@ -395,6 +497,15 @@ impl Scaler {
                 Source::Rgb { r, g, b, step, w, half }
             };
             [part(0, 32 << 14, false), part(1, 256 << 14, half), part(2, 256 << 14, half)]
+        } else if let Some(bits) = s_deep {
+            let words = |plane, step, at| Source::Deep { plane, step, at, down: 0 };
+            if sf == PixelFormat::P010le {
+                let high = |plane, step, at| Source::Deep { plane, step, at, down: 16 - bits };
+                [high(0, 1, 0), high(1, 2, 0), high(1, 2, 1)]
+            } else {
+                alpha = sd.alpha.then_some(words(3, 1, 0));
+                [words(0, 1, 0), words(1, 1, 0), words(2, 1, 0)]
+            }
         } else {
             match sf {
                 PixelFormat::Nv12 => [bytes(0, 1, 0), bytes(1, 2, 0), bytes(1, 2, 1)],
@@ -418,7 +529,7 @@ impl Scaler {
                 && v.taps <= MOST_AROUND
                 && matches!(source, Source::Bytes { .. })
                 && range.map_or(true, |(_, add)| add >= 0)
-                && v.coef.chunks_exact(v.taps).all(|c| c.iter().map(|c| *c as i32).sum::<i32>() == 4096)
+                && adds_up(v, 4096)
         };
         let luma = |source, range| Component {
             source,
@@ -446,21 +557,25 @@ impl Scaler {
         let plane = |plane, comp| Sink::Plane { plane, comp };
         let sinks = match df {
             PixelFormat::Gray8 => vec![plane(0, 0)],
-            PixelFormat::Nv12 => vec![plane(0, 0), Sink::Pair { plane: 1, comps: [1, 2] }],
+            PixelFormat::Nv12 | PixelFormat::P010le => vec![plane(0, 0), Sink::Pair { plane: 1, comps: [1, 2] }],
             PixelFormat::Nv21 => vec![plane(0, 0), Sink::Pair { plane: 1, comps: [2, 1] }],
             PixelFormat::Yuyv422 => vec![Sink::Yuv422 { y: 0, u: 1, v: 3 }],
             PixelFormat::Uyvy422 => vec![Sink::Yuv422 { y: 1, u: 0, v: 2 }],
             PixelFormat::Gbrp | PixelFormat::Gbrap => vec![Sink::Planar { alpha: dd.alpha }],
             _ => match rgb8_layout(df) {
+                _ if rgb16(df).is_some() => vec![Sink::Packed16 { step: 3 + dd.alpha as usize }],
                 Some((r, g, b, a, bpp)) => vec![Sink::Packed { r, g, b, a, bpp }],
                 None => (0..dd.planes as usize).map(|i| plane(i, i)).collect(),
             },
         };
         let mut sinks = sinks;
-        if comps[1].halves_pixels() && matches!(sinks[..], [_, Sink::Plane { .. }, Sink::Plane { .. }, ..]) {
+        if comps[1].halves_pixels() && !deep(df) && matches!(sinks[..], [_, Sink::Plane { .. }, Sink::Plane { .. }, ..])
+        {
             sinks.splice(1..3, [Sink::Chroma]);
         }
-        Some(Scaler { src: (sf, sw, sh), dst: (df, dw, dh), comps, sinks, to_rgb: ToRgb::new(&sc, full) })
+        // eight bits of more are dithered, except for RGB
+        let dither = words.is_some_and(|b| b != 14) && !deep(df) && !d_rgb;
+        Some(Scaler { src: (sf, sw, sh), dst: (df, dw, dh), comps, sinks, to_rgb: ToRgb::new(&sc, full), dither })
     }
 
     /// Whether `src` and `dst` have the geometry and the planes this scaler works on.
@@ -497,7 +612,7 @@ impl Scaler {
         for &sink in &self.sinks {
             let used: Vec<usize> = match sink {
                 Sink::Plane { plane, .. } | Sink::Pair { plane, .. } => vec![plane],
-                Sink::Packed { .. } | Sink::Yuv422 { .. } => vec![0],
+                Sink::Packed { .. } | Sink::Packed16 { .. } | Sink::Yuv422 { .. } => vec![0],
                 Sink::Chroma => vec![1, 2],
                 Sink::Planar { alpha } => (0..3 + alpha as usize).collect(),
             };
@@ -522,16 +637,60 @@ impl Scaler {
         true
     }
 
+    /// What to add to the eight-bit samples of component `comp` in row `y`.
+    fn rounding(&self, comp: usize, y: usize) -> [u8; 8] {
+        if !self.dither {
+            return [64; 8];
+        }
+        let row = DITHER[y & 7];
+        std::array::from_fn(|x| row[(x + if comp == 2 { 3 } else { 0 }) & 7])
+    }
+
+    /// A row of samples with more than eight bits: `at`, `step` places in words, and the
+    /// bits below them.
+    #[allow(clippy::too_many_arguments)]
+    fn deep_row(tier: cpu::Tier, t: &Rows<'_>, bits: u32, n: usize, out: &mut [u8], at: usize, step: usize, up: u32) {
+        let mut v = [0u16; BLOCK];
+        for x in (0..n).step_by(BLOCK) {
+            let v = &mut v[..BLOCK.min(n - x)];
+            t.from(x).v_deep(tier, bits, v);
+            let out = &mut out[2 * (at + step * x)..];
+            if step == 1 && up == 0 {
+                for (o, v) in out.chunks_exact_mut(2).zip(&*v) {
+                    o.copy_from_slice(&v.to_le_bytes());
+                }
+            } else {
+                for (o, v) in out.chunks_mut(2 * step).zip(&*v) {
+                    o[..2].copy_from_slice(&(v << up).to_le_bytes());
+                }
+            }
+        }
+    }
+
     fn band(&self, src: &VideoFrame, id: u64, t: &mut Task<'_>, s: &mut Scratch) {
         let tier = cpu::tier();
         let Scratch { rings, bytes, words, pair } = s;
-        const ROUND: [u8; 8] = [64; 8];
+        let wide = deep(self.dst.0).then(|| deep_bits(self.dst.0));
+        let up = if self.dst.0 == PixelFormat::P010le { 6 } else { 0 };
+        if let Sink::Packed16 { step } = t.sink {
+            return self.rgb16_band(src, t, step, words);
+        }
         for r in 0..t.rows {
             let y = t.y0 + r;
             match t.sink {
                 Sink::Plane { comp, .. } => {
                     let (data, stride) = &mut t.out[0];
                     let row = &mut data[r * *stride..];
+                    if let Some(bits) = wide {
+                        if let Some(c) = self.comps.get(comp) {
+                            c.prepare(tier, src, id, y, &mut rings[comp], bytes, words);
+                            Self::deep_row(tier, &c.taps(tier, y, &rings[comp]), bits, c.dw, row, 0, 1, up);
+                        } else {
+                            let full = ((1u16 << bits) - 1).to_le_bytes();
+                            row[..2 * self.dst.1].chunks_exact_mut(2).for_each(|o| o.copy_from_slice(&full));
+                        }
+                        continue;
+                    }
                     let Some(c) = self.comps.get(comp) else {
                         // alpha of a source that has none
                         row[..self.dst.1].fill(255);
@@ -546,14 +705,24 @@ impl Scaler {
                         out.fill(128);
                     } else if !c.weighed_row(tier, src, y, out) {
                         c.prepare(tier, src, id, y, &mut rings[comp], bytes, words);
-                        c.taps(tier, y, &rings[comp]).v8(tier, &ROUND, out);
+                        c.taps(tier, y, &rings[comp]).v8(tier, &self.rounding(comp, y), out);
                     }
                 }
                 Sink::Chroma => {
                     let [_, u, v, _] = &mut *rings;
                     self.prepare_chroma(tier, src, id, y, [&mut *u, &mut *v]);
                     for ((data, stride), (c, ring)) in t.out.iter_mut().zip(self.comps[1..3].iter().zip([u, v])) {
-                        c.taps(tier, y, ring).v8(tier, &ROUND, &mut data[r * *stride..][..c.dw]);
+                        c.taps(tier, y, ring).v8(tier, &[64; 8], &mut data[r * *stride..][..c.dw]);
+                    }
+                }
+                Sink::Pair { comps, .. } if wide.is_some() => {
+                    let (data, stride) = &mut t.out[0];
+                    let row = &mut data[r * *stride..];
+                    for (at, comp) in comps.into_iter().enumerate() {
+                        let c = &self.comps[comp];
+                        c.prepare(tier, src, id, y, &mut rings[comp], bytes, words);
+                        let bits = wide.unwrap_or(8);
+                        Self::deep_row(tier, &c.taps(tier, y, &rings[comp]), bits, c.dw, row, at, 2, up);
                     }
                 }
                 Sink::Pair { comps, .. } => {
@@ -566,7 +735,7 @@ impl Scaler {
                             continue;
                         }
                         c.prepare(tier, src, id, y, &mut rings[comp], bytes, words);
-                        c.taps(tier, y, &rings[comp]).v8(tier, &ROUND, half);
+                        c.taps(tier, y, &rings[comp]).v8(tier, &self.rounding(comp, y), half);
                     }
                     let (a, b) = pair.split_at(dw);
                     let (data, stride) = &mut t.out[0];
@@ -583,15 +752,18 @@ impl Scaler {
                     let (uu, vv) = rest[..2 * cw].split_at_mut(cw);
                     // two rows are blended without rounding, as for RGB
                     let two = self.comps.iter().take(2).all(|c| c.v.taps == 2);
-                    let dither = if two { [0; 8] } else { ROUND };
+                    let dither = if two { [0; 8] } else { [64; 8] };
                     for (i, out) in [&mut *yy, &mut *uu, &mut *vv].into_iter().enumerate() {
                         self.comps[i].taps(tier, y, &rings[i]).v8(tier, &dither, out);
                     }
+                    let kept = self.src.1 == self.dst.1;
                     let (data, stride) = &mut t.out[0];
                     let row = data[r * *stride..][..4 * cw].chunks_exact_mut(4);
                     for (((o, y), u), v) in row.zip(yy.chunks(2)).zip(&*uu).zip(&*vv) {
                         (o[yo], o[uo], o[vo]) = (y[0], *u, *v);
-                        o[yo + 2] = y[y.len() - 1];
+                        // (behind the last pixel of an odd row: nothing, or the padding
+                        // of the filter)
+                        o[yo + 2] = y.get(1).copied().unwrap_or(if kept { 128 } else { y[0] });
                     }
                 }
                 Sink::Packed { r: ro, g: go, b: bo, a: ao, bpp } => {
@@ -611,6 +783,7 @@ impl Scaler {
                         }
                     });
                 }
+                Sink::Packed16 { .. } => {}
                 Sink::Planar { alpha } => {
                     self.prepare_all(tier, src, id, y, rings, bytes, words);
                     let out = &mut t.out;
@@ -619,6 +792,50 @@ impl Scaler {
                             data[r * *stride + x..][..v.len()].copy_from_slice(v);
                         }
                     });
+                }
+            }
+        }
+    }
+
+    /// RGB with 16 bits: 19 bits between the passes and 17 behind them.
+    fn rgb16_band(&self, src: &VideoFrame, t: &mut Task<'_>, step: usize, words: &mut Vec<i16>) {
+        let k = &self.to_rgb;
+        let dw = self.dst.1;
+        let (data, stride) = &mut t.out[0];
+        let mut rows: [Vec<(u32, Vec<i32>)>; 4] = Default::default();
+        let mut sums: [Vec<i64>; 4] = std::array::from_fn(|i| vec![0; self.comps.get(i).map_or(0, |c| c.dw)]);
+        for r in 0..t.rows {
+            let y = t.y0 + r;
+            for ((c, rows), sums) in self.comps.iter().zip(&mut rows).zip(&mut sums) {
+                let taps = c.v.taps;
+                let first = c.v.pos[y];
+                rows.retain(|(row, _)| *row >= first);
+                sums.fill(0);
+                for (row, w) in (first..).zip(&c.v.coef[y * taps..][..taps]) {
+                    if *w == 0 {
+                        continue;
+                    }
+                    let at = rows.iter().position(|(r, _)| *r == row).unwrap_or_else(|| {
+                        rows.push((row, c.wide_row(src, row as usize, words)));
+                        rows.len() - 1
+                    });
+                    for (s, v) in sums.iter_mut().zip(&rows[at].1) {
+                        *s += *v as i64 * *w as i64;
+                    }
+                }
+            }
+            let [yy, uu, vv, aa] = &sums;
+            let clip = |v: i64| ((v >> 14).clamp(0, 65535) as u16).to_le_bytes();
+            for (x, (o, l)) in data[r * *stride..][..2 * step * dw].chunks_exact_mut(2 * step).zip(yy).enumerate() {
+                let cx = if k.full { x } else { x / 2 };
+                let l = ((l >> 14) - ((k.y_offset as i64) << 9)) * k.cy as i64 + (1 << 13);
+                let (u, v) = ((uu[cx] >> 14) - (1 << 16), (vv[cx] >> 14) - (1 << 16));
+                o[..2].copy_from_slice(&clip(l + v * k.rv as i64));
+                o[2..4].copy_from_slice(&clip(l + v * k.gv as i64 + u * k.gu as i64));
+                o[4..6].copy_from_slice(&clip(l + u * k.bu as i64));
+                if step == 4 {
+                    let a = aa.get(x).map_or(65535, |a| ((a + (1 << 14)) >> 15).clamp(0, 65535) as u16);
+                    o[6..].copy_from_slice(&a.to_le_bytes());
                 }
             }
         }
@@ -749,7 +966,7 @@ impl Component {
     /// Whether the samples come out of the horizontal pass with 14 bits (those of RGB
     /// without a change of size) instead of 15.
     fn keeps_14_bits(&self) -> bool {
-        matches!(&*self.h, HPass::Words(a) if a.identity)
+        matches!(&*self.h, HPass::Words(a, _) if a.axis.identity)
             && matches!(self.source, Source::Rgb { .. })
             && self.range.is_none()
     }
@@ -977,7 +1194,6 @@ impl Component {
         bytes: &mut Vec<u8>,
         words: &mut Vec<i16>,
     ) {
-        let line = |p: usize| &src.planes[p].data[row * src.planes[p].stride..];
         let n = self.sw;
         match self.source {
             Source::Neutral => out.fill(1 << 14),
@@ -994,15 +1210,63 @@ impl Component {
                     }
                 }
             }
+            _ => {
+                self.read_words(src, row, words);
+                self.filter_words(tier, &words[..n], out);
+            }
+        }
+    }
+
+    /// The samples of a source row that are not bytes, before the horizontal filter.
+    fn read_words(&self, src: &VideoFrame, row: usize, words: &mut Vec<i16>) {
+        let line = |p: usize| &src.planes[p].data[row * src.planes[p].stride..];
+        let n = self.sw;
+        words.resize(n.max(words.len()), 0);
+        match self.source {
+            Source::Neutral => words[..n].fill(128),
+            Source::Bytes { plane, step, at } => {
+                for (o, s) in words[..n].iter_mut().zip(line(plane)[at..].iter().step_by(step)) {
+                    *o = *s as i16;
+                }
+            }
+            Source::Deep { plane, step, at, down } => {
+                let flip = if matches!(&*self.h, HPass::Words(_, 16)) { 0x8000 } else { 0 };
+                if step == 1 && at == 0 {
+                    for (o, s) in words[..n].iter_mut().zip(line(plane).chunks_exact(2)) {
+                        *o = ((u16::from_le_bytes([s[0], s[1]]) >> down) ^ flip) as i16;
+                    }
+                    return;
+                }
+                let from = line(plane)[2 * at..].chunks(2 * step);
+                for (o, s) in words[..n].iter_mut().zip(from) {
+                    *o = ((u16::from_le_bytes([s[0], s[1]]) >> down) ^ flip) as i16;
+                }
+            }
+            Source::Rgb16 { at, step, w, add, half } => {
+                let w = w.map(|w| w as i32);
+                let px = &line(0)[..2 * step * src.width];
+                let get = |p: &[u8], i: usize| u16::from_le_bytes([p[2 * at[i]], p[2 * at[i] + 1]]) as i32;
+                let put = |c: [i32; 3]| {
+                    let v = c[0].wrapping_mul(w[0]).wrapping_add(c[1] * w[1]).wrapping_add(c[2] * w[2]);
+                    ((v.wrapping_add(add) >> 15) ^ 0x8000) as i16
+                };
+                if half {
+                    for (o, p) in words[..n].iter_mut().zip(px.chunks(4 * step)) {
+                        let q = &p[p.len() - 2 * step..];
+                        *o = put([0, 1, 2].map(|i| (get(p, i) + get(q, i) + 1) >> 1));
+                    }
+                } else {
+                    for (o, p) in words[..n].iter_mut().zip(px.chunks(2 * step)) {
+                        *o = put([0, 1, 2].map(|i| get(p, i)));
+                    }
+                }
+            }
             Source::Alpha { at, step } => {
-                words.resize(n.max(words.len()), 0);
                 for (o, s) in words[..n].iter_mut().zip(line(at.0)[at.1..].iter().step_by(step)) {
                     *o = (*s as i16) << 6 | (*s as i16) >> 2;
                 }
-                self.filter_words(tier, &words[..n], out);
             }
             Source::Rgb { r, g, b, step, w, half } => {
-                words.resize(n.max(words.len()), 0);
                 let o = &mut words[..n];
                 let width = src.width;
                 let (rl, gl, bl) = (line(r.0), line(g.0), line(b.0));
@@ -1015,23 +1279,49 @@ impl Component {
                         _ => kernels::weigh::<4>(px, [r.1, g.1, b.1], w, half, o),
                     }
                 }
-                self.filter_words(tier, o, out);
             }
         }
     }
 
+    /// A source row behind the horizontal filter with 19 bits.
+    fn wide_row(&self, src: &VideoFrame, row: usize, words: &mut Vec<i16>) -> Vec<i32> {
+        let HPass::Words(a, bits) = &*self.h else { return vec![0; self.dw] };
+        let a = &a.axis;
+        self.read_words(src, row, words);
+        let flip = if *bits == 16 { 0x8000 } else { 0 };
+        let sample = |s: i16| if flip != 0 { (s as u16 ^ flip) as i32 } else { s as i32 };
+        if a.identity {
+            return words[..self.sw].iter().map(|s| sample(*s) << (19 - bits)).collect();
+        }
+        let sums = a.pos.iter().zip(a.coef.chunks_exact(a.taps)).map(|(p, c)| {
+            let s = &words[*p as usize..][..a.taps];
+            let v: i64 = s.iter().zip(c).map(|(s, c)| sample(*s) as i64 * *c as i64).sum();
+            (v >> (bits - 5)).min((1 << 19) - 1) as i32
+        });
+        sums.collect()
+    }
+
     fn filter_words(&self, tier: cpu::Tier, samples: &[i16], out: &mut [i16]) {
         match &*self.h {
-            HPass::Words(a) if a.identity => {
+            HPass::Words(a, bits) if a.axis.identity => {
                 if self.keeps_14_bits() {
                     out[..samples.len()].copy_from_slice(samples);
-                    return;
-                }
-                for (o, s) in out.iter_mut().zip(samples) {
-                    *o = ((*s as i32) << 1).min(32767) as i16;
+                } else if *bits == 16 {
+                    for (o, s) in out.iter_mut().zip(samples) {
+                        *o = ((*s as u16 ^ 0x8000) >> 1) as i16;
+                    }
+                } else {
+                    let up = 15 - bits;
+                    for (o, s) in out.iter_mut().zip(samples) {
+                        *o = ((*s as i32) << up).min(32767) as i16;
+                    }
                 }
             }
-            HPass::Words(a) => kernels::h16(tier, a, samples, 13, &mut out[..self.dw]),
+            HPass::Words(a, bits) => {
+                // (what the 32768 missing in every 16-bit sample come to)
+                let add = if *bits == 16 { 1 << 29 } else { 0 };
+                a.run(tier, samples, add, bits - 1, &mut out[..self.dw])
+            }
             // (RGB sources always come with the filter for words)
             _ => out.fill(0),
         }

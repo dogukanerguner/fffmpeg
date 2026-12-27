@@ -98,6 +98,21 @@ fn check_planes(src: &VideoFrame) -> Result<()> {
     Ok(())
 }
 
+/// Whether swscale has a conversion to RGB for this 8-bit YUV picture that does not
+/// interpolate the chroma.
+fn copies_chroma(src: &VideoFrame) -> bool {
+    let d = src.format.desc();
+    d.depth == 8
+        && matches!((d.log2_cw, d.log2_ch), (0, 0) | (1, 0 | 1))
+        && src.height % 2 == 0
+        && (d.kind == PixelKind::PlanarYuv || (is_nv8(src.format) && src.width % 16 == 0))
+}
+
+/// Whether RGB with 16 bits comes from the 8-bit tables, see [`sws::doubled_rgb`].
+fn doubles_bytes(src: &VideoFrame) -> bool {
+    copies_chroma(src) && src.format.desc().kind == PixelKind::PlanarYuv && src.format.desc().log2_cw == 1
+}
+
 /// Whether swscale runs this pair of 8-bit formats through its scaler although the size
 /// stays: wherever the chroma grid or the sample range changes. The other pairs have
 /// direct conversions with an arithmetic of their own (see `yuv_model` for YUV to RGB).
@@ -110,12 +125,15 @@ fn takes_scaler(src: &VideoFrame, dst_fmt: PixelFormat, color: &ColorInfo) -> bo
     let planar_rgb = |f: PixelFormat| f.desc().kind == PixelKind::PlanarRgb;
     if sf.is_yuv() && dst_fmt.is_yuv() {
         let packed = |f: PixelFormat| f.desc().kind == PixelKind::PackedYuv;
+        if sws::deep(sf) || sws::deep(dst_fmt) {
+            return true;
+        }
         grid(sf) != grid(dst_fmt) || src.color.is_full() != color.is_full() || packed(sf) != packed(dst_fmt)
+    } else if sws::deep(sf) || sws::deep(dst_fmt) || sf.desc().depth == 16 || dst_fmt.desc().depth == 16 {
+        // (between the RGB formats of 16 bits: copies)
+        !(sf.is_rgb() && dst_fmt.is_rgb() && sf.desc().depth == dst_fmt.desc().depth)
     } else if sf.is_yuv() && dst_fmt.is_rgb() {
-        let direct = matches!(grid(sf), (0, 0) | (1, 0 | 1))
-            && src.height % 2 == 0
-            && (sf.desc().kind == PixelKind::PlanarYuv || (is_nv8(sf) && src.width % 16 == 0));
-        !direct
+        !copies_chroma(src)
     } else if sf.is_rgb() && dst_fmt.is_yuv() {
         grid(dst_fmt) != (0, 0) || planar_rgb(sf) || color.is_full()
     } else {
@@ -194,6 +212,38 @@ fn yuyv_to_yuv420p(src: &VideoFrame, dst: &mut VideoFrame) {
     }
 }
 
+/// Chroma subsampled by four to 4:2:0: every sample becomes four, each three parts of it
+/// and one part of the sample diagonally across (rounded down). On the border, the rows
+/// and columns that lack that neighbour mix along the border or are copies. swscale does
+/// this for whole groups of four rows; other heights go through its scaler.
+fn yuv410p_to_420p(src: &VideoFrame, dst: &mut VideoFrame) {
+    let (w, h) = (src.width, src.height);
+    copy_plane(&src.planes[0], &mut dst.planes[0], w, h);
+    for (sp, dp) in src.planes[1..3].iter().zip(&mut dst.planes[1..3]) {
+        let (sw, sh) = (w.div_ceil(4), h.div_ceil(4));
+        let stride = dp.stride;
+        for_bands(&mut dp.data, stride, h.div_ceil(2), w * h, |y, row| {
+            // the nearer row, and the one behind it as seen from the output
+            let near = (y / 2).min(sh - 1);
+            let far = if y % 2 == 0 { near.checked_sub(1) } else { Some(near + 1).filter(|r| *r < sh) };
+            let line = |r: usize| &sp.data[r * sp.stride..][..sw];
+            let (a, b) = (line(near), line(far.unwrap_or(near)));
+            for (x, o) in row[..w.div_ceil(2)].iter_mut().enumerate() {
+                let i = x / 2;
+                let across = if x % 2 == 0 { i.checked_sub(1) } else { Some(i + 1).filter(|i| *i < sw) };
+                let v = match across {
+                    Some(j) => (3 * a[i] as u16 + b[j] as u16) >> 2,
+                    None => (3 * a[i] as u16 + b[i] as u16) >> 2,
+                };
+                *o = v as u8;
+            }
+        });
+    }
+    if let Some(a) = dst.planes.get_mut(3) {
+        a.data.fill(255);
+    }
+}
+
 /// Convert `src` to `dst_fmt`, keeping the source colorimetry where it applies
 /// (RGB → YUV produces limited range BT.601, like ffmpeg's default).
 pub fn convert(src: &VideoFrame, dst_fmt: PixelFormat) -> Result<VideoFrame> {
@@ -223,11 +273,32 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         bgr24_to_yuv420p(src, &mut dst);
         return Ok(dst);
     }
+    if same_color
+        && dst_fmt == PixelFormat::P010le
+        && matches!(src.format, PixelFormat::Yuv420p12le | PixelFormat::Yuv420p16le)
+    {
+        let mut dst = VideoFrame::for_overwrite(dst_fmt, src.width, src.height);
+        dst.copy_props(src);
+        dst.color = color;
+        yuv420p_to_p010(src, &mut dst);
+        return Ok(dst);
+    }
     if same_color && changes_depth(src.format, dst_fmt) {
         let mut dst = VideoFrame::for_overwrite(dst_fmt, src.width, src.height);
         dst.copy_props(src);
         dst.color = color;
         change_depth(src, &mut dst);
+        return Ok(dst);
+    }
+    if same_color
+        && src.format == PixelFormat::Yuv410p
+        && matches!(dst_fmt, PixelFormat::Yuv420p | PixelFormat::Yuva420p)
+        && src.height % 4 == 0
+    {
+        let mut dst = VideoFrame::for_overwrite(dst_fmt, src.width, src.height);
+        dst.copy_props(src);
+        dst.color = color;
+        yuv410p_to_420p(src, &mut dst);
         return Ok(dst);
     }
     let packed_yuv = matches!(src.format, PixelFormat::Yuyv422 | PixelFormat::Uyvy422);
@@ -236,6 +307,13 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         dst.copy_props(src);
         dst.color = color;
         yuyv_to_yuv420p(src, &mut dst);
+        return Ok(dst);
+    }
+    if dst_fmt == PixelFormat::Rgb48le && doubles_bytes(src) {
+        let mut dst = VideoFrame::for_overwrite(dst_fmt, src.width, src.height);
+        dst.copy_props(src);
+        dst.color = color;
+        sws::doubled_rgb(src, &mut dst);
         return Ok(dst);
     }
     if same_matrix && takes_scaler(src, dst_fmt, &color) {
@@ -280,31 +358,65 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
     Ok(dst)
 }
 
-/// Whether the two formats differ in nothing but the number of bits per sample.
-fn changes_depth(src: PixelFormat, dst: PixelFormat) -> bool {
-    let (s, d) = (src.desc(), dst.desc());
-    s.kind == PixelKind::PlanarYuv
-        && d.kind == PixelKind::PlanarYuv
-        && (s.planes, s.log2_cw, s.log2_ch) == (d.planes, d.log2_cw, d.log2_ch)
-        && s.depth != d.depth
-        && [s.depth, d.depth].iter().all(|b| matches!(b, 8 | 10 | 12))
+/// Moves the samples to the top of their words; bits below the tenth stay.
+fn yuv420p_to_p010(src: &VideoFrame, dst: &mut VideoFrame) {
+    let up = 16 - src.format.desc().depth as u32;
+    let line = |p: usize, y: usize| src.planes[p].data[y * src.planes[p].stride..].chunks_exact(2);
+    let put = |o: &mut [u8], s: &[u8]| o.copy_from_slice(&(u16::from_le_bytes([s[0], s[1]]) << up).to_le_bytes());
+    let pixels = src.width * src.height;
+    for (i, plane) in dst.planes.iter_mut().enumerate() {
+        let (w, h) = (src.format.plane_width(i, src.width), src.format.plane_height(i, src.height));
+        for_bands(&mut plane.data, plane.stride, h, pixels, |y, row| {
+            if i == 0 {
+                row[..2 * w].chunks_exact_mut(2).zip(line(0, y)).for_each(|(o, s)| put(o, s));
+            } else {
+                for ((o, u), v) in row[..4 * w].chunks_exact_mut(4).zip(line(1, y)).zip(line(2, y)) {
+                    put(&mut o[..2], u);
+                    put(&mut o[2..], v);
+                }
+            }
+        });
+    }
 }
 
-/// Ordered dithers that swscale adds before it drops two or four bits, per row and column.
+/// Whether the two formats differ in nothing but the number of bits per sample (and an
+/// alpha plane that only the target has).
+fn changes_depth(src: PixelFormat, dst: PixelFormat) -> bool {
+    let (s, d) = (src.desc(), dst.desc());
+    if (src, dst) == (PixelFormat::P010le, PixelFormat::Nv12) {
+        return true;
+    }
+    s.kind == PixelKind::PlanarYuv
+        && d.kind == PixelKind::PlanarYuv
+        && (s.log2_cw, s.log2_ch) == (d.log2_cw, d.log2_ch)
+        && (s.planes == d.planes || (s.planes < d.planes && d.depth == 8))
+        && s.depth != d.depth
+        && (s.depth.max(d.depth) < 16 || s.depth > d.depth)
+}
+
+/// Ordered dithers that swscale adds before it drops two or four bits (see
+/// `sws::DITHER` for six and eight), per row and column.
 const DITHER_2_BITS: [[u16; 4]; 4] = [[1, 2, 1, 2], [3, 0, 3, 0], [1, 2, 1, 2], [3, 0, 3, 0]];
 const DITHER_4_BITS: [[u16; 4]; 4] = [[4, 8, 7, 11], [12, 0, 15, 3], [6, 10, 5, 9], [14, 2, 13, 1]];
 
 /// More bits: a shift; fewer: a shift after an ordered dither.
 fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
-    let (s, d) = (src.format.desc().depth as u32, dst.format.desc().depth as u32);
+    let semi = src.format == PixelFormat::P010le;
+    let low = if semi { 6 } else { 0 };
+    let (s, d) = (if semi { 10 } else { src.format.desc().depth as u32 }, dst.format.desc().depth as u32);
     let pixels = src.width * src.height;
+    if let Some(alpha) = dst.planes.get_mut(src.planes.len()) {
+        alpha.data.fill(255);
+    }
     for (i, (sp, dp)) in src.planes.iter().zip(&mut dst.planes).enumerate() {
         let (w, h) = (src.format.plane_width(i, src.width), src.format.plane_height(i, src.height));
+        // (interleaved chroma: both parts of every pair)
+        let w = if semi && i == 1 { 2 * w } else { w };
         let (wide_src, wide_dst) = (1 + (s > 8) as usize, 1 + (d > 8) as usize);
         for_bands(&mut dp.data, dp.stride, h, pixels, |y, row| {
             let from = &sp.data[y * sp.stride..][..w * wide_src];
             let to = &mut row[..w * wide_dst];
-            let words = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
+            let words = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]) >> low;
             if s < d {
                 let up = d - s;
                 if s == 8 {
@@ -318,8 +430,12 @@ fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
                 }
                 return;
             }
-            let dither = if s - d == 2 { DITHER_2_BITS[y & 3] } else { DITHER_4_BITS[y & 3] };
-            let dither: [u16; 16] = std::array::from_fn(|x| dither[x & 3]);
+            let dither: [u16; 16] = std::array::from_fn(|x| match s - d {
+                2 => DITHER_2_BITS[y & 3][x & 3],
+                4 => DITHER_4_BITS[y & 3][x & 3],
+                6 => sws::DITHER[y & 7][x & 7] as u16 >> 1,
+                _ => sws::DITHER[y & 7][x & 7] as u16,
+            });
             let (down, max) = (s - d, (1u16 << d) - 1);
             let one = |v: &[u8], x: usize| (words(v).saturating_add(dither[x & 15]) >> down).min(max);
             if d == 8 {
@@ -949,9 +1065,8 @@ fn pack(mut it: Inter, dst: &mut VideoFrame) -> Result<()> {
                     wr(row, x * 2 + yo, false, it.c[0][y * w + x] * yrange + yoff, 255.0);
                 }
                 if w % 2 == 1 {
-                    // duplicate the last luma sample into the padding slot
-                    let v = it.c[0][y * w + w - 1] * yrange + yoff;
-                    wr(row, w * 2 + yo, false, v, 255.0);
+                    // the slot behind the last pixel (as swscale fills it)
+                    row[w * 2 + yo] = 128;
                 }
                 for x in 0..(w + 1) / 2 {
                     let u = block_avg(&it.c[1], w, h, x * 2, y, 2, 1);
