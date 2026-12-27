@@ -7,8 +7,8 @@ use crate::common::{
     opt_i64_range, par_rows, planar8, wrap, VideoFilter, GBR8, YUV8, YUVA8,
 };
 use fffmpeg_core::{
-    rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Rational, Registry, Result,
-    VideoFrame,
+    rational::rescale_floor, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Rational,
+    Registry, Result, VideoFrame,
 };
 use std::collections::VecDeque;
 
@@ -849,7 +849,7 @@ impl VideoFilter for Weave {
         } else {
             o.time_base = twice(prev.time_base);
             // the time is that of the second field
-            o.pts = frame.pts.map(|p| fffmpeg_core::rational::rescale_floor(p, frame.time_base, o.time_base));
+            o.pts = frame.pts.map(|p| rescale_floor(p, frame.time_base, o.time_base));
         }
         self.count += 1;
         out.push(o);
