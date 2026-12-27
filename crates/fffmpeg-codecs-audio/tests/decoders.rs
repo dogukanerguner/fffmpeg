@@ -861,6 +861,53 @@ mod opus {
         }
     }
 
+    /// Decoding on several cores must not change a sample or a timestamp compared with
+    /// one sequential decoder, in every coding mode and frame length.
+    #[test]
+    fn opus_parallel_decode_is_bit_identical_to_sequential() {
+        need_ffmpeg!();
+        let dir = TempDir::new("opus_par");
+        let cases: [(&str, u16, &[&str]); 9] = [
+            ("par_celt.opus", 2, &["-b:a", "128k"]),
+            ("par_celt_low.opus", 2, &["-b:a", "48k"]),
+            ("par_celt_mono.opus", 1, &["-b:a", "64k"]),
+            ("par_silk.opus", 1, &["-b:a", "14k", "-application", "voip"]),
+            ("par_hybrid.opus", 1, &["-b:a", "28k", "-application", "voip"]),
+            ("par_silk_stereo.opus", 2, &["-b:a", "24k", "-application", "voip"]),
+            ("par_10ms.opus", 2, &["-b:a", "96k", "-frame_duration", "10"]),
+            ("par_2_5ms.opus", 2, &["-b:a", "96k", "-frame_duration", "2.5"]),
+            ("par_60ms.opus", 2, &["-b:a", "64k", "-frame_duration", "60"]),
+        ];
+        for (name, channels, args) in cases {
+            let args = [&["-c:a", "libopus"], args].concat();
+            let path = gen(&dir, name, channels, 48000, 40.0, &args);
+            let ogg = ogg_read_packets(&std::fs::read(&path).unwrap());
+            let mut packets: Vec<Packet> = ogg[2..].iter().map(|p| packet(p.data.clone(), None, 0, 48000)).collect();
+            packets[0].pts = Some(-312);
+            let mut params = CodecParameters::audio(CodecId::Opus, 48000, channels, SampleFormat::F32);
+            params.extradata = ogg[0].data.clone();
+            params.initial_padding = 312;
+            let decode = |threads: &str, packets: &[Packet]| {
+                let mut opts = Options::new();
+                opts.set("threads", threads);
+                decode_all(registry().make_decoder(&params, &opts).unwrap().as_mut(), packets)
+            };
+            // The stream as it is, and with a packet missing here and there.
+            let holes: Vec<Packet> =
+                packets.iter().enumerate().filter(|(i, _)| i % 211 != 210).map(|(_, p)| p.clone()).collect();
+            for packets in [&packets, &holes] {
+                let expected = decode("1", packets);
+                assert_eq!(expected.errors, 0, "{name}");
+                for threads in ["0", "2", "7"] {
+                    let got = decode(threads, packets);
+                    assert_eq!(got.errors, 0, "{name}");
+                    assert_eq!(got.pts_list, expected.pts_list, "{name}: timestamps with threads={threads}");
+                    assert!(got.data == expected.data, "{name}: samples differ with threads={threads}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn opus_header_gain_is_applied() {
         need_ffmpeg!();
@@ -946,8 +993,7 @@ fn torture(what: &str, clean: &[Packet], make: &dyn Fn() -> Box<dyn Decoder>) {
         }
     }
     eprintln!("{what}: {errors} of {rounds} damaged packets rejected");
-    // (Symphonia's Vorbis decoder conceals everything: it never rejects a packet.)
-    assert!(errors > 0 || what == "vorbis", "{what}: no damaged packet was ever rejected");
+    assert!(errors > 0, "{what}: no damaged packet was ever rejected");
 
     // Not poisoned: after a reset the clean stream decodes again.
     dec.reset();
@@ -993,7 +1039,7 @@ fn decoders_survive_damaged_packets() {
     params.extradata = extradata;
     torture("vorbis", &packets, &|| reg.make_decoder(&params, &Options::new()).unwrap());
 
-    // Vorbis with six channels (the lewton backend)
+    // Vorbis with six channels
     #[cfg(feature = "vorbis-encoder")]
     {
         let input = distinct_channels(6, 48000, 1.5);

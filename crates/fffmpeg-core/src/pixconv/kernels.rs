@@ -512,6 +512,20 @@ fn deinterleave_row_at(tier: Tier, src: &[u8], a: &mut [u8], b: &mut [u8]) {
     }
 }
 
+/// Fewer bits for the little-endian words `src >> low`: `min((v - (v >> excess) +
+/// dither[x & 15]) >> down, 255)`, where `v >> 16` is nothing. Returns how many samples of
+/// `dst` were written; the rest is up to the caller.
+pub(super) fn reduce_row(src: &[u8], low: u32, excess: u32, dither: &[u16; 16], down: u32, dst: &mut [u8]) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    return neon::reduce_row(src, [low, excess, down], dither, dst);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // (the compiler does well with the caller's loop there)
+        let _ = (src, low, excess, dither, down, dst);
+        0
+    }
+}
+
 /// Interleave: `dst[2i]` = `a[i]`, `dst[2i + 1]` = `b[i]`.
 pub(super) fn interleave_row(a: &[u8], b: &[u8], dst: &mut [u8]) {
     interleave_row_at(level(), a, b, dst);
@@ -617,6 +631,27 @@ mod neon {
                 _ => 0,
             }
         };
+    }
+
+    /// See [`super::reduce_row`]; `shifts`: `low`, `excess`, `down`.
+    pub fn reduce_row(src: &[u8], shifts: [u32; 3], dither: &[u16; 16], dst: &mut [u8]) -> usize {
+        // SAFETY: loads of 32 and stores of 16 bytes in chunks of that size, two loads from
+        // the 16 words of `dither`.
+        unsafe {
+            let [low, excess, down] = shifts.map(|s| vdupq_n_s16(-(s as i16)));
+            let dither = [vld1q_u16(dither.as_ptr()), vld1q_u16(dither.as_ptr().add(8))];
+            let one = |p: *const u8, dither: uint16x8_t| {
+                let v = vshlq_u16(vreinterpretq_u16_u8(vld1q_u8(p)), low);
+                vshlq_u16(vqaddq_u16(vsubq_u16(v, vshlq_u16(v, excess)), dither), down)
+            };
+            let mut done = 0;
+            for (o, s) in dst.chunks_exact_mut(16).zip(src.chunks_exact(32)) {
+                let (a, b) = (one(s.as_ptr(), dither[0]), one(s.as_ptr().add(16), dither[1]));
+                vst1q_u8(o.as_mut_ptr(), vqmovn_high_u16(vqmovn_u16(a), b));
+                done += 16;
+            }
+            done
+        }
     }
 
     /// Load 16 packed pixels and return their (R, G, B) planes.
@@ -2496,6 +2531,23 @@ mod tests {
             crate::cpu::available().collect()
         } else {
             vec![Tier::Scalar]
+        }
+    }
+
+    #[test]
+    fn fewer_bits() {
+        let dither: [u16; 16] = std::array::from_fn(|x| (x as u16 * 37 + 5) % 128);
+        let src: Vec<u8> = (0..2 * 70u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+        for (low, excess, down) in [(0, 16, 2), (0, 8, 4), (6, 16, 2), (0, 8, 8), (0, 16, 8), (0, 16, 1)] {
+            for n in [0, 5, 16, 47, 70] {
+                let mut out = vec![0; n];
+                let done = reduce_row(&src, low, excess, &dither, down, &mut out);
+                for (x, o) in out[..done].iter().enumerate() {
+                    let v = (u16::from_le_bytes([src[2 * x], src[2 * x + 1]]) >> low) as u32;
+                    let want = (v - (v >> excess) + dither[x & 15] as u32).min(65535) >> down;
+                    assert_eq!(*o as u32, want.min(255), "{low} {excess} {down}: {x} of {n}");
+                }
+            }
         }
     }
 

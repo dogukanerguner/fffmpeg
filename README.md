@@ -76,7 +76,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | Codec | Decode | Encode | Library | Language |
 |---|---|---|---|---|
 | MP3 / MP2 / MP1 (the MP2 encoder is ours) | ✓ | MP3 | Symphonia, rusty_mp3 | Rust |
-| Vorbis | ✓ | ✓ | Symphonia, lewton, vorbis-enc | Rust |
+| Vorbis (the decoder is ours; Symphonia and lewton for floor type 0) | ✓ | ✓ | vorbis-enc | Rust |
 | Opus | ✓ | ✓ | opus-pure | Rust |
 | ALAC (decoder; the encoder is ours) | ✓ | – | Symphonia | Rust |
 | AV1 | ✓ | ✓ | rav1d, rav1e | Rust + assembly |
@@ -291,7 +291,7 @@ number of threads or the platform.
 **CRF is on libx264's scale.** At the same preset and the same CRF (18, 23, 28, 33) the mean PSNR over 15
 clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, animation, screen
 captures) is within 0.05 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
-differ: the standard deviation is 0.33–0.41 dB from `veryfast` on, 0.6 dB for `superfast` and 0.8 dB for
+differ: the standard deviation is 0.32–0.42 dB from `veryfast` on, 0.6 dB for `superfast` and 0.8 dB for
 `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
 up to 2 dB lower at CRF 18. The bit rate at the same CRF was 3–10 % lower on average (superfast 13 %, ultrafast
 33 %); with `medium` 0.68–1.11× for single clips. With `-tune ssim` and `-tune zerolatency` the match is looser.
@@ -309,7 +309,7 @@ clips; negative is better), overall PSNR / SSIM:
 
 | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` | `slower` | `veryslow` |
 |---|---|---|---|---|---|---|---|---|
-| −33 / −35 % | −13 / −10 % | −6 / −6 % | −2 / −4 % | +1 / −2 % | −3 / −3 % | −6 / −6 % | −9 / −7 % | −7 / −5 % |
+| −33 / −35 % | −13 / −10 % | −6 / −5 % | −2 / −4 % | −2 / −2 % | −3 / −3 % | −6 / −6 % | −9 / −7 % | −7 / −5 % |
 
 From `superfast` on, single clips range from −22 % to +14 %; the worst is an animated film with fades (+14 % PSNR, +20 % SSIM
 with `medium`). Against other references (mean of five 720p and 1080p clips, Linux x86-64):
@@ -326,7 +326,18 @@ with `medium`). Against other references (mean of five 720p and 1080p clips, Lin
 transform), so it needs more bits than OpenH264 on each of the clips; `superfast` and the slower presets
 needed fewer on each.
 
-Speed relative to OpenH264 (geometric mean of the same five clips on GitHub's 4 vCPU runners: AMD EPYC
+Encoding time relative to libx264 at the same preset and CRF 23 (geometric mean of four camera clips and a test
+pattern, 720p and 1080p, on GitHub's 4 vCPU runners; below 1 is faster):
+
+| | x86-64 (AMD EPYC 9V74), one thread | all threads | arm64 (Neoverse N2), one thread | all threads |
+|---|---|---|---|---|
+| `veryfast` | **1.10** | **1.24** | 0.91 | 0.95 |
+| `fast` | 0.80 | 0.86 | 0.59 | 0.60 |
+| `medium` (default) | 0.91 | 0.96 | 0.65 | 0.65 |
+
+On x86-64 `veryfast` is still slower than libx264's, and `medium` is on clips with much motion.
+
+As of 0.4.0, whose `veryfast` to `medium` were slower: speed relative to OpenH264 (geometric mean of the same five clips on GitHub's 4 vCPU runners: AMD EPYC
 and Intel Xeon, and Neoverse N2 / V3; CRF 25 against QP 27, best of three; above 1 is slower), ours / x264:
 
 | | x86-64, one thread | x86-64, all threads | arm64, one thread | arm64, all threads |
@@ -550,7 +561,7 @@ ffmpeg's (128–135 MB against 108 MB at 10 threads on macOS).
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz
 1.5–1.7×, float stereo 44.1 → 96 kHz 1.8–1.9×, with less processor time than ffmpeg (these were
-0.7–1.0× before the kernels processed channels together). Not ahead: Opus decoding (about 1.0×) and
+0.7–1.0× before the kernels processed channels together). Little ahead:
 PCM-to-PCM copies of multichannel float audio (1.1–1.2×, bound by writing the output).
 The other x86 kernels (JPEG DCT + quantiser, PNG
 Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`, the pixel format converter
@@ -697,7 +708,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `bgr24` (ffmpeg mixes in a row below the picture), and the last columns from `p010` when the width is not a
   multiple of 16. `scale` with the size of its input ignores `flags=`. Another colour matrix, `yuv4xxp16`
   outputs and `p010` with full range are close, not equal.
-  Bicubic and Lanczos scaling takes up to 1.5 times the CPU time of FFFmpeg 0.3.0, whose results were only close.
+  In CPU time this costs, against FFFmpeg 0.3.0 whose results were only close: bicubic and Lanczos scaling up to
+  1.4 times as much on AArch64 servers and 1.0 to 1.35 times on x86-64 (downscaling), RGB output scaled 1.3 to 1.5 times.
 * **HLS**: tags inside fMP4 segments are kept when a playlist is copied to another file; ffmpeg drops them.
 
 **Works, with caveats**
@@ -765,6 +777,7 @@ crates/
   fffmpeg/                the engine: CLI parsing, filter graph, threaded pipeline, fffmpeg + fffprobe binaries
   fffmpeg-mp4, -matroska, -mpegts, -formats, -audio, -pcm, -image, -jpeg, -raw     containers + native codecs
   fffmpeg-aac             native AAC-LC encoder, AAC-LC / HE-AAC / HE-AAC v2 decoder
+  fffmpeg-vorbis          native Vorbis decoder
   fffmpeg-vfilters, -vfx, -afilters                                              filters
   fffmpeg-codecs-audio, -codecs-video, -videotoolbox                             bridges
 docs/ARCHITECTURE.md      the contracts between the crates

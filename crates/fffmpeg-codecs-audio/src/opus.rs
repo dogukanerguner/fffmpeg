@@ -9,6 +9,7 @@
 //! applies the header's output gain, drops `initial_padding` leading samples (the
 //! demuxer copies the pre-skip there) and trims a final packet whose duration, in a
 //! 1/48000 time base, is shorter than its content.
+//! Runs on several cores (`opusdec`) unless `threads=1`.
 //!
 //! Encoder options (ffmpeg `libopus` names): `application` (`audio` | `voip` |
 //! `lowdelay`), `frame_duration` (ms: 2.5, 5, 10, 20, 40, 60, 80, 100, 120; default
@@ -19,8 +20,9 @@ use fffmpeg_core::{
 };
 use opus_pure::{Application, ChannelLayout, OpusMSDecoder, OpusMSEncoder, RateControl};
 
+use crate::opusdec::{Kernel, ParallelDecoder, Pcm};
 use crate::util::{
-    audio_frame, check_sample_format, end_keep, DecoderOutput, PacketClock, PacketQueue, SampleFifo, VORBIS_TO_NATIVE,
+    audio_frame, check_sample_format, DecoderOutput, PacketClock, PacketQueue, SampleFifo, VORBIS_TO_NATIVE,
 };
 
 /// Opus always runs on a 48 kHz clock.
@@ -116,16 +118,49 @@ enum DecBackend {
     Multi(Box<OpusMSDecoder>),
 }
 
-pub struct OpusDecoder {
+/// The packet decoder: interleaved output in Vorbis order made planar in native order,
+/// with the gain of the header.
+struct OpusKernel {
     backend: DecBackend,
     channels: usize,
     /// Linear output gain from the header (1.0 = none).
     gain: f32,
     pcm: Vec<f32>,
-    out: DecoderOutput,
 }
 
-pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn Decoder>> {
+impl Kernel for OpusKernel {
+    fn decode(&mut self, data: &[u8]) -> Result<Pcm> {
+        let n = match &mut self.backend {
+            DecBackend::Single(d) => d.decode(data, MAX_FRAME, &mut self.pcm),
+            DecBackend::Multi(d) => d.decode(data, MAX_FRAME, &mut self.pcm),
+        }
+        .map_err(codec_error)?;
+        let ch = self.channels;
+        let pcm = &self.pcm[..n.min(MAX_FRAME) * ch];
+        let gain = self.gain;
+        let mut planes: Pcm = vec![Vec::new(); ch];
+        if ch == 2 {
+            planes[0] = pcm.chunks_exact(2).map(|s| s[0] * gain).collect();
+            planes[1] = pcm.chunks_exact(2).map(|s| s[1] * gain).collect();
+        } else {
+            for (i, &native) in VORBIS_TO_NATIVE[ch].iter().enumerate() {
+                planes[native] = pcm.chunks_exact(ch).map(|s| s[i] * gain).collect();
+            }
+        }
+        Ok(planes)
+    }
+
+    fn reset(&mut self) {
+        // A failing state reset cannot be reported here; the decoder then simply
+        // converges on the following packets like after any packet loss.
+        let _ = match &mut self.backend {
+            DecBackend::Single(d) => d.reset_state(),
+            DecBackend::Multi(d) => d.reset_state(),
+        };
+    }
+}
+
+pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     let head = if params.extradata.is_empty() {
         // No header (raw packets, e.g. from RTP): mono or stereo from the stream.
         let channels = if params.channels == 1 { 1 } else { 2 };
@@ -143,8 +178,8 @@ pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn
         OpusHead::parse(&params.extradata)?
     };
     let channels = head.channels as usize;
-    let backend = match head.mapping_family {
-        0 => DecBackend::Single(Box::new(opus_pure::OpusDecoder::new(OPUS_RATE as i32, channels).map_err(init_error)?)),
+    match head.mapping_family {
+        0 => {}
         1 => {
             if channels > 8 {
                 return Err(Error::invalid("opus: mapping family 1 allows at most eight channels"));
@@ -158,61 +193,29 @@ pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn
             {
                 return Err(Error::unsupported("opus: non-standard channel mapping table"));
             }
-            DecBackend::Multi(Box::new(OpusMSDecoder::new(OPUS_RATE as i32, channels, 1).map_err(init_error)?))
         }
         f => return Err(Error::unsupported(format!("opus: channel mapping family {f}"))),
-    };
+    }
     let gain = if head.output_gain == 0 { 1.0 } else { 10f32.powf(head.output_gain as f32 / (20.0 * 256.0)) };
-    Ok(Box::new(OpusDecoder {
-        backend,
-        channels,
-        gain,
-        pcm: vec![0.0; MAX_FRAME * channels],
-        out: DecoderOutput::new(params.initial_padding),
-    }))
+    let make = move || {
+        let rate = OPUS_RATE as i32;
+        let backend = if head.mapping_family == 0 {
+            DecBackend::Single(Box::new(opus_pure::OpusDecoder::new(rate, channels).map_err(init_error)?))
+        } else {
+            DecBackend::Multi(Box::new(OpusMSDecoder::new(rate, channels, 1).map_err(init_error)?))
+        };
+        Ok(OpusKernel { backend, channels, gain, pcm: vec![0.0; MAX_FRAME * channels] })
+    };
+    let out = DecoderOutput::new(params.initial_padding);
+    Ok(Box::new(ParallelDecoder::new(make, channels, out, thread_budget(opts))?))
 }
 
-impl Decoder for OpusDecoder {
-    fn send_packet(&mut self, packet: &Packet) -> Result<()> {
-        if packet.data.is_empty() {
-            return Ok(());
-        }
-        self.out.begin_packet(packet);
-        let n = match &mut self.backend {
-            DecBackend::Single(d) => d.decode(&packet.data, MAX_FRAME, &mut self.pcm),
-            DecBackend::Multi(d) => d.decode(&packet.data, MAX_FRAME, &mut self.pcm),
-        }
-        .map_err(codec_error)?;
-        let ch = self.channels;
-        let n = n.min(MAX_FRAME);
-        let order = VORBIS_TO_NATIVE[ch];
-        let gain = self.gain;
-        let mut planes: Vec<Vec<f32>> = vec![Vec::new(); ch];
-        for (i, &native) in order.iter().enumerate() {
-            planes[native] = self.pcm[i..n * ch].iter().step_by(ch).map(|&s| s * gain).collect();
-        }
-        let keep = end_keep(packet, OPUS_RATE, n);
-        self.out.push(fffmpeg_core::AudioData::F32(planes), OPUS_RATE, keep);
-        Ok(())
-    }
-
-    fn receive_frame(&mut self) -> Result<Frame> {
-        self.out.pop()
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        self.out.flush();
-        Ok(())
-    }
-
-    fn reset(&mut self) {
-        // A failing state reset cannot be reported here; the decoder then simply
-        // converges on the following packets like after any packet loss.
-        let _ = match &mut self.backend {
-            DecBackend::Single(d) => d.reset_state(),
-            DecBackend::Multi(d) => d.reset_state(),
-        };
-        self.out.reset();
+/// Worker budget from the `threads` decoder option (absent or 0 = all cores).
+fn thread_budget(opts: &Options) -> usize {
+    let cores = rayon::current_num_threads().max(1);
+    match opts.get("threads").and_then(|v| v.parse::<usize>().ok()) {
+        Some(0) | None => cores,
+        Some(n) => n.min(cores),
     }
 }
 
@@ -507,12 +510,7 @@ mod tests {
         let mut dec = make_decoder(&dparams, &Options::new()).unwrap();
         let mut out: Vec<Vec<f32>> = vec![Vec::new(); ch];
         let scale = (OPUS_RATE / rate) as i64;
-        for p in &packets {
-            let mut p48 = p.clone();
-            p48.pts = p.pts.map(|t| t * scale);
-            p48.duration = p.duration * scale;
-            p48.time_base = Rational::new(1, OPUS_RATE as i64);
-            dec.send_packet(&p48).unwrap();
+        let mut drain = |dec: &mut dyn Decoder| {
             while let Ok(Frame::Audio(a)) = dec.receive_frame() {
                 if out[0].is_empty() {
                     assert_eq!(a.pts, Some(0), "first decoded frame must start at 0 after pre-skip");
@@ -522,7 +520,17 @@ mod tests {
                     _ => panic!("opus decodes to f32"),
                 }
             }
+        };
+        for p in &packets {
+            let mut p48 = p.clone();
+            p48.pts = p.pts.map(|t| t * scale);
+            p48.duration = p.duration * scale;
+            p48.time_base = Rational::new(1, OPUS_RATE as i64);
+            dec.send_packet(&p48).unwrap();
+            drain(dec.as_mut());
         }
+        dec.flush().unwrap();
+        drain(dec.as_mut());
         (params, packets, out)
     }
 

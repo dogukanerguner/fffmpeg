@@ -12,13 +12,32 @@
 - Transcoding H.264 needs less memory: planes are recycled between decoder and encoder. Live streams (`rtmp(s)://`
   outputs, `-re`) also keep fewer pictures in queues, and decode on half of the cores when the pictures go straight
   to libx264.
+- `libfffh264` is faster from `veryfast` to `medium`: motion search kernels that compare several positions at once,
+  picture type decisions on a thread of their own, and partitions, Intra 4x4 and skip only tried where they can pay.
+  At the same preset it needs as few bits as before (`veryfast` 0.4 % more, `faster` and `medium` slightly fewer);
+  `fast` now optimises the quantisation and needs 2.7 % fewer. CRF keeps its scale. The streams of these four
+  presets differ from those of 0.4.0.
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at
   CRF 23, `medium`), as ffmpeg does and as on the other platforms. This costs far more CPU time than the hardware
   encoder that was used before; `-c:v h264_videotoolbox` selects that one.
 - `-output_ts_offset` works (it was ignored); an explicit `-avoid_negative_ts` moves Matroska output by the decode
   times, the `duration` of FLV counts from the first packet, and `ffprobe` shows the length of an MP4 whose
   streams begin apart from the first start to the last end, all as in ffmpeg.
+- Opus decoding runs on several cores. Every join is checked: where two decoders do not agree bit for bit, the
+  stretch is decoded again in sequence. Five minutes of stereo on four-core CI machines: 2.3–2.6 times as fast
+  as ffmpeg on x86-64 and 4.6–4.9 times on AArch64 (it was about level); 5.1: 1.7–1.9 and 3.3–3.4 times, with
+  7–56 % more processor time than ffmpeg.
+- A native Vorbis decoder replaces the Symphonia and lewton bridges, which remain for floor type 0 (encoders older
+  than Vorbis 1.0). 5.1 on four-core CI machines: 2.3 times as fast as ffmpeg on x86-64 and 5.1 times on
+  AArch64, with about two thirds of its processor time (the bridge used 1.5–2 times as much as ffmpeg).
 - MP4: the media duration of irregular frame times with B pictures and the timecode track's duration are ffmpeg's.
+
+- Scaler and pixel formats, same results as before, sample for sample (against 0.4.0, 1080p on four-core CI machines):
+  - scaling 10-bit video on x86-64 takes 38 to 53 % less CPU time, and less wall time than ffmpeg, which was ahead before;
+  - 10 to 8 bits on AArch64 takes 59 to 63 % less CPU time and 50 to 58 % of ffmpeg's wall time (it took two to
+    three times as long);
+  - YUV to RGB at 1080p uses several threads: 33 to 57 % less wall time;
+  - on x86-64, bicubic and Lanczos downscaling takes 2 to 15 % less CPU time; scaled RGB output 7 to 15 % less everywhere.
 
 ## 0.4.0 — 2026-12-27
 

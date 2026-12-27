@@ -49,15 +49,7 @@ pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h:
     // lane accumulates at most 2 * 16 * 255.
     unsafe {
         match w {
-            16 if h <= 16 => {
-                let mut acc = vdupq_n_u16(0);
-                for y in 0..h {
-                    let (x, z) = (vld1q_u8(a.add(y * sa)), vld1q_u8(b.add(y * sb)));
-                    acc = vabal_u8(acc, vget_low_u8(x), vget_low_u8(z));
-                    acc = vabal_high_u8(acc, x, z);
-                }
-                vaddlvq_u16(acc)
-            }
+            16 if h <= 16 => sad_n::<16, 1>(a, sa, [b], sb, h)[0],
             8 if h <= 16 => {
                 let mut acc = vdupq_n_u16(0);
                 for y in 0..h {
@@ -106,8 +98,8 @@ pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h:
     }
 }
 
-/// Sum of the absolute Hadamard coefficients of the two 4x4 blocks whose difference
-/// rows are `d` (eight lanes = two blocks side by side), per 32-bit lane pair.
+/// Half the sum of the absolute Hadamard coefficients of the two 4x4 blocks whose
+/// difference rows are `d` (eight lanes = two blocks side by side), per 32-bit lane pair.
 #[inline(always)]
 unsafe fn hadamard_8x4(d: [int16x8_t; 4]) -> uint16x8_t {
     // SAFETY: register-only arithmetic.
@@ -124,34 +116,147 @@ unsafe fn hadamard_8x4(d: [int16x8_t; 4]) -> uint16x8_t {
         let c2 = vreinterpretq_s16_s32(vtrn2q_s32(w(t0), w(t2)));
         let c1 = vreinterpretq_s16_s32(vtrn1q_s32(w(t1), w(t3)));
         let c3 = vreinterpretq_s16_s32(vtrn2q_s32(w(t1), w(t3)));
-        let (s01, d01, s23, d23) = (vaddq_s16(c0, c1), vsubq_s16(c0, c1), vaddq_s16(c2, c3), vsubq_s16(c2, c3));
+        // The last butterfly's outputs `a + b` and `a - b` have absolute values that add
+        // up to twice the larger one of `|a|` and `|b|`.
         let abs = |v| vreinterpretq_u16_s16(vabsq_s16(v));
         vaddq_u16(
-            vaddq_u16(abs(vaddq_s16(s01, s23)), abs(vsubq_s16(s01, s23))),
-            vaddq_u16(abs(vaddq_s16(d01, d23)), abs(vsubq_s16(d01, d23))),
+            vmaxq_u16(abs(vaddq_s16(c0, c1)), abs(vaddq_s16(c2, c3))),
+            vmaxq_u16(abs(vsubq_s16(c0, c1)), abs(vsubq_s16(c2, c3))),
         )
     }
 }
+
+/// SATD (halved, as `scalar::satd`) from the rows of difference that `row` returns for a
+/// row and an eight sample wide column: two vectors for 16 samples, one for 8.
+#[inline(always)]
+unsafe fn satd_rows<const W: usize>(h: usize, row: impl Fn(usize) -> [int16x8_t; 2]) -> u32 {
+    // SAFETY: register-only arithmetic.
+    unsafe {
+        let mut acc = vdupq_n_u32(0);
+        for y in (0..h).step_by(4) {
+            let r = [row(y), row(y + 1), row(y + 2), row(y + 3)];
+            let mut s = hadamard_8x4([r[0][0], r[1][0], r[2][0], r[3][0]]);
+            if W == 16 {
+                // Each lane is at most 2 * 16 * 255.
+                s = vaddq_u16(s, hadamard_8x4([r[0][1], r[1][1], r[2][1], r[3][1]]));
+            }
+            acc = vpadalq_u16(acc, s);
+        }
+        vaddvq_u32(acc)
+    }
+}
+
+/// The difference of two rows of `W` samples.
+#[inline(always)]
+unsafe fn sub_row<const W: usize>(a: uint8x16_t, b: uint8x16_t) -> [int16x8_t; 2] {
+    // SAFETY: register-only arithmetic.
+    unsafe {
+        let lo = vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(a), vget_low_u8(b)));
+        [lo, if W == 16 { vreinterpretq_s16_u16(vsubl_high_u8(a, b)) } else { lo }]
+    }
+}
+
+/// `W` (8 or 16) samples in the low lanes.
+///
+/// # Safety
+/// `p` must be readable for `W` bytes.
+#[inline(always)]
+unsafe fn load<const W: usize>(p: *const u8) -> uint8x16_t {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if W == 16 {
+            vld1q_u8(p)
+        } else {
+            vcombine_u8(vld1_u8(p), vdup_n_u8(0))
+        }
+    }
+}
+
+/// # Safety
+/// As `scalar::sad_n`, with `h` at most 16.
+#[inline(always)]
+pub unsafe fn sad_n<const W: usize, const N: usize>(
+    src: *const u8,
+    ss: usize,
+    p: [*const u8; N],
+    ps: usize,
+    h: usize,
+) -> [u32; N] {
+    // SAFETY: every load covers `W` samples of a row the caller vouches for. A 16-bit
+    // lane accumulates at most 2 * 16 * 255.
+    unsafe {
+        let mut acc = [vdupq_n_u16(0); N];
+        for y in 0..h {
+            if W == 16 {
+                let s = vld1q_u8(src.add(y * ss));
+                for i in 0..N {
+                    acc[i] = vpadalq_u8(acc[i], vabdq_u8(s, vld1q_u8(p[i].add(y * ps))));
+                }
+            } else {
+                let s = vld1_u8(src.add(y * ss));
+                for i in 0..N {
+                    acc[i] = vabal_u8(acc[i], s, vld1_u8(p[i].add(y * ps)));
+                }
+            }
+        }
+        acc.map(|a| vaddlvq_u16(a))
+    }
+}
+
+/// # Safety
+/// As `scalar::sad_avg`, with `h` at most 16.
+#[inline(always)]
+pub unsafe fn sad_avg<const W: usize>(
+    src: *const u8,
+    ss: usize,
+    a: *const u8,
+    b: *const u8,
+    ps: usize,
+    h: usize,
+) -> u32 {
+    // SAFETY: as in `sad_n`.
+    unsafe {
+        let mut acc = vdupq_n_u16(0);
+        for y in 0..h {
+            let m = vrhaddq_u8(load::<W>(a.add(y * ps)), load::<W>(b.add(y * ps)));
+            acc = vpadalq_u8(acc, vabdq_u8(load::<W>(src.add(y * ss)), m));
+        }
+        vaddlvq_u16(acc)
+    }
+}
+
+/// # Safety
+/// As `scalar::satd_avg`.
+#[inline(always)]
+pub unsafe fn satd_avg<const W: usize>(
+    src: *const u8,
+    ss: usize,
+    a: *const u8,
+    b: *const u8,
+    ps: usize,
+    h: usize,
+) -> u32 {
+    // SAFETY: every load covers `W` samples of a row the caller vouches for.
+    unsafe {
+        satd_rows::<W>(h, |y| {
+            let m = vrhaddq_u8(load::<W>(a.add(y * ps)), load::<W>(b.add(y * ps)));
+            sub_row::<W>(load::<W>(src.add(y * ss)), m)
+        })
+    }
+}
+
+pub use satd as satd_base;
 
 /// # Safety
 /// As `scalar::satd`.
 #[inline(always)]
 pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
-    // SAFETY: every load covers samples of rows the caller vouches for. The sum of
-    // the absolute coefficients of a block is even, so halving the total equals the
-    // sum of the halved blocks.
+    // SAFETY: every load covers samples of rows the caller vouches for.
     unsafe {
-        if w.is_multiple_of(8) && h.is_multiple_of(4) {
-            let mut acc = vdupq_n_u32(0);
-            for y in (0..h).step_by(4) {
-                for x in (0..w).step_by(8) {
-                    let (pa, pb) = (a.add(y * sa + x), b.add(y * sb + x));
-                    let row =
-                        |k: usize| vreinterpretq_s16_u16(vsubl_u8(vld1_u8(pa.add(k * sa)), vld1_u8(pb.add(k * sb))));
-                    acc = vpadalq_u16(acc, hadamard_8x4([row(0), row(1), row(2), row(3)]));
-                }
-            }
-            vaddvq_u32(acc) >> 1
+        if w == 16 && h.is_multiple_of(4) {
+            satd_rows::<16>(h, |y| sub_row::<16>(load::<16>(a.add(y * sa)), load::<16>(b.add(y * sb))))
+        } else if w == 8 && h.is_multiple_of(4) {
+            satd_rows::<8>(h, |y| sub_row::<8>(load::<8>(a.add(y * sa)), load::<8>(b.add(y * sb))))
         } else if w == 4 && h.is_multiple_of(4) {
             let mut acc = vdupq_n_u32(0);
             for y in (0..h).step_by(4) {
@@ -164,7 +269,7 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
                 };
                 acc = vpadalq_u16(acc, hadamard_8x4([row(0), row(1), row(2), row(3)]));
             }
-            vaddvq_u32(acc) >> 2
+            vaddvq_u32(acc) >> 1
         } else {
             scalar::satd(a, sa, b, sb, w, h)
         }
