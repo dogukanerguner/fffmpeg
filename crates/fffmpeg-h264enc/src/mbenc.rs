@@ -300,7 +300,7 @@ impl<'a> MbEnc<'a> {
         let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
         for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
             if class == I8X8 {
-                if !p.i8x8 {
+                if !p.i8x8 || (self.f.slice_type != SLICE_I && c16 <= self.lambda * p.i8_min) {
                     continue;
                 }
             } else if !p.i4x4 || (first == I8X8 && best.1 <= self.lambda * p.i4_min.unwrap_or(0)) {
