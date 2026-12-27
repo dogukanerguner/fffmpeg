@@ -1,5 +1,5 @@
 //! CABAC syntax element binarisation and context selection (ITU-T H.264 clause 9.3).
-use crate::cabac::Cabac;
+use crate::cabac::{Cabac, State, NUM_CTX};
 use crate::ctx::{Ctx, MB_DIRECT, MB_I16, MB_I_NXN, MB_SKIP, MB_T8X8, R, SLICE_B};
 use crate::tables::LAST_CTX_8X8;
 
@@ -9,27 +9,45 @@ use crate::tables::LAST_CTX_8X8;
 static CBF_BASE: [u16; 5] = [85, 89, 93, 97, 101];
 static ABS_BASE: [u16; 6] = [227, 237, 247, 257, 266, 426];
 
-impl Ctx {
-    /// One decision on `state` with the instructions the CPU has: a test per bin
-    /// (always the same way), for decisions that are shorter with BMI2 and LZCNT.
-    #[inline(always)]
-    fn decide(&mut self, state: &mut crate::cabac::State) -> u32 {
-        if cfg!(target_arch = "x86_64") && self.dsp.bmi {
-            self.cabac.decode_reg_x::<true>(state)
-        } else {
-            self.cabac.decode_reg_x::<false>(state)
-        }
-    }
+/// The arithmetic decoder while one syntax element is read: a copy of the engine in
+/// locals, so that its fields stay in registers from bin to bin, and the context
+/// states. `BMI`: the CPU has BMI2 and LZCNT (x86-64).
+struct Bins<const BMI: bool> {
+    eng: Cabac,
+    st: *mut State,
+}
 
+/// Evaluates `$body` with `$e` a [`Bins`] on the engine of `$self`, compiled for both
+/// kinds of CPU, and stores the engine back. `$body` must not return early.
+macro_rules! with_bins {
+    ($self:ident, $e:ident, $body:expr) => {{
+        let st = $self.cabac_state.as_mut_ptr();
+        if cfg!(target_arch = "x86_64") && $self.dsp.bmi {
+            let mut $e = Bins::<true> { eng: $self.cabac.local(), st };
+            let r = $body;
+            $self.cabac = $e.eng;
+            r
+        } else {
+            let mut $e = Bins::<false> { eng: $self.cabac.local(), st };
+            let r = $body;
+            $self.cabac = $e.eng;
+            r
+        }
+    }};
+}
+
+impl<const BMI: bool> Bins<BMI> {
     #[inline(always)]
     fn bin(&mut self, ctx: usize) -> u32 {
-        debug_assert!(ctx < self.cabac_state.len());
-        // SAFETY: every context index used by this module is below NUM_CTX.
-        let mut state = unsafe { *self.cabac_state.get_unchecked(ctx) };
-        let bin = self.decide(&mut state);
-        // SAFETY: as above.
-        unsafe { *self.cabac_state.get_unchecked_mut(ctx) = state };
-        bin
+        debug_assert!(ctx < NUM_CTX);
+        // SAFETY: every context index used by this module is below NUM_CTX, and `st`
+        // points to that many states, which nothing else uses while `self` lives.
+        unsafe {
+            let mut state = *self.st.add(ctx);
+            let bin = self.eng.decode_reg_x::<BMI>(&mut state);
+            *self.st.add(ctx) = state;
+            bin
+        }
     }
 
     /// A bin whose context is `a` or, when `second` is set, `b`, where `second` comes
@@ -38,16 +56,14 @@ impl Ctx {
     /// known afterwards.
     #[inline(always)]
     fn bin_either(&mut self, a: usize, b: usize, second: bool) -> u32 {
-        debug_assert!(a < self.cabac_state.len() && b < self.cabac_state.len());
-        // SAFETY: every context index used by this module is below NUM_CTX. The reads
-        // are volatile only so that the compiler keeps them as two loads (it would
-        // merge them into one load from the selected address).
+        debug_assert!(a < NUM_CTX && b < NUM_CTX);
+        // SAFETY: as in `bin`. The reads are volatile only so that the compiler keeps
+        // them as two loads (it would merge them into one from the selected address).
         unsafe {
-            let st = self.cabac_state.as_mut_ptr();
-            let (sa, sb) = (std::ptr::read_volatile(st.add(a)), std::ptr::read_volatile(st.add(b)));
+            let (sa, sb) = (std::ptr::read_volatile(self.st.add(a)), std::ptr::read_volatile(self.st.add(b)));
             let mut state = if second { sb } else { sa };
-            let bin = self.decide(&mut state);
-            *st.add(if second { b } else { a }) = state;
+            let bin = self.eng.decode_reg_x::<BMI>(&mut state);
+            *self.st.add(if second { b } else { a }) = state;
             bin
         }
     }
@@ -56,33 +72,235 @@ impl Ctx {
     /// number of 1 bins. The state stays in a register for the whole run.
     #[inline(always)]
     fn bin_run(&mut self, ctx: usize, max: u32) -> u32 {
-        debug_assert!(ctx < self.cabac_state.len());
-        // SAFETY: every context index used by this module is below NUM_CTX.
-        let mut state = unsafe { *self.cabac_state.get_unchecked(ctx) };
-        let mut n = 0;
-        while n < max && self.decide(&mut state) != 0 {
-            n += 1;
+        debug_assert!(ctx < NUM_CTX);
+        // SAFETY: as in `bin`.
+        unsafe {
+            let mut state = *self.st.add(ctx);
+            let mut n = 0;
+            while n < max && self.eng.decode_reg_x::<BMI>(&mut state) != 0 {
+                n += 1;
+            }
+            *self.st.add(ctx) = state;
+            n
         }
-        // SAFETY: as above.
-        unsafe { *self.cabac_state.get_unchecked_mut(ctx) = state };
-        n
     }
 
     /// `n` bins with context `ctx`, first bin in the lowest bit if `lsb_first`, else
     /// in the highest. The state stays in a register.
     #[inline(always)]
     fn bins(&mut self, ctx: usize, n: u32, lsb_first: bool) -> u32 {
-        debug_assert!(ctx < self.cabac_state.len());
-        // SAFETY: every context index used by this module is below NUM_CTX.
-        let mut state = unsafe { *self.cabac_state.get_unchecked(ctx) };
-        let mut v = 0;
-        for i in 0..n {
-            let bin = self.decide(&mut state);
-            v |= bin << if lsb_first { i } else { n - 1 - i };
+        debug_assert!(ctx < NUM_CTX);
+        // SAFETY: as in `bin`.
+        unsafe {
+            let mut state = *self.st.add(ctx);
+            let mut v = 0;
+            for i in 0..n {
+                let bin = self.eng.decode_reg_x::<BMI>(&mut state);
+                v |= bin << if lsb_first { i } else { n - 1 - i };
+            }
+            *self.st.add(ctx) = state;
+            v
         }
-        // SAFETY: as above.
-        unsafe { *self.cabac_state.get_unchecked_mut(ctx) = state };
-        v
+    }
+
+    /// The part of `mb_type` shared by all slice types once the macroblock is known to
+    /// be intra; `inc`: context increment of its first bin (0 outside of I slices). Returns 0 for I_NxN, 1..=24 for Intra16x16, 25 for I_PCM.
+    fn intra_mb_type(&mut self, base: usize, intra_slice: bool, inc: usize) -> u32 {
+        if self.bin(base + inc) == 0 {
+            return 0;
+        }
+        if self.eng.terminate() != 0 {
+            return 25;
+        }
+        let s = if intra_slice { base + 2 } else { base };
+        let mut t = 1 + 12 * self.bin(s + 1);
+        if self.bin(s + 2) != 0 {
+            t += 4 + 4 * self.bin(s + 2 + intra_slice as usize);
+        }
+        t += 2 * self.bin(s + 3 + intra_slice as usize);
+        t += self.bin(s + 3 + 2 * intra_slice as usize);
+        t
+    }
+
+    /// P slice: 0..=3 inter types, 5.. intra (`5 + intra type`).
+    fn mb_type_p(&mut self) -> u32 {
+        if self.bin(14) == 0 {
+            if self.bin(15) == 0 {
+                // P_L0_16x16 or P_8x8
+                3 * self.bin(16)
+            } else {
+                // P_L0_L0_8x16 or P_L0_L0_16x8
+                2 - self.bin(17)
+            }
+        } else {
+            5 + self.intra_mb_type(17, false, 0)
+        }
+    }
+
+    /// B slice: 0..=22 inter types, 23.. intra.
+    fn mb_type_b(&mut self, inc: usize) -> u32 {
+        if self.bin(27 + inc) == 0 {
+            return 0;
+        }
+        if self.bin(27 + 3) == 0 {
+            return 1 + self.bin(27 + 5);
+        }
+        let mut bits = self.bin(27 + 4) << 3;
+        bits |= self.bins(27 + 5, 3, false);
+        if bits < 8 {
+            return bits + 3;
+        }
+        match bits {
+            13 => 23 + self.intra_mb_type(32, false, 0),
+            14 => 11,
+            15 => 22,
+            _ => {
+                bits = (bits << 1) | self.bin(27 + 5);
+                bits - 4
+            }
+        }
+    }
+
+    fn sub_type_p(&mut self) -> u32 {
+        if self.bin(21) != 0 {
+            0
+        } else if self.bin(22) == 0 {
+            1
+        } else if self.bin(23) != 0 {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn sub_type_b(&mut self) -> u32 {
+        if self.bin(36) == 0 {
+            return 0;
+        }
+        if self.bin(37) == 0 {
+            return 1 + self.bin(39);
+        }
+        let mut t = 3;
+        if self.bin(38) != 0 {
+            if self.bin(39) != 0 {
+                return 11 + self.bin(39);
+            }
+            t += 4;
+        }
+        t += self.bins(39, 2, false);
+        t
+    }
+
+    /// `prev_intra_pred_mode_flag` and `rem_intra_pred_mode`; `None` = use the prediction.
+    fn intra_mode(&mut self) -> Option<i8> {
+        if self.bin(68) != 0 {
+            return None;
+        }
+        Some(self.bins(69, 3, true) as i8)
+    }
+
+    /// `coded_block_pattern`; `left_cbp` / `top_cbp` are the neighbours' patterns with
+    /// unavailable neighbours passed as 0x0f.
+    #[inline(always)]
+    fn cbp(&mut self, left_cbp: u32, top_cbp: u32, left_pcm: bool, top_pcm: bool) -> u32 {
+        // Luma: one bin per 8x8 block; a neighbouring block without coefficients raises the context.
+        let la = |b: u32, bit: u32| ((b >> bit) & 1) ^ 1;
+        let (l, t) = (if left_pcm { 0x0f } else { left_cbp }, if top_pcm { 0x0f } else { top_cbp });
+        let mut cbp = 0u32;
+        let inc = la(l, 1) + 2 * la(t, 2);
+        cbp |= self.bin(73 + inc as usize);
+        // From here on the context depends on the bins before.
+        let c = 73 + 2 * la(t, 3) as usize;
+        cbp |= self.bin_either(c + 1, c, cbp & 1 != 0) << 1;
+        let c = 73 + la(l, 3) as usize;
+        cbp |= self.bin_either(c + 2, c, cbp & 1 != 0) << 2;
+        let c = 73 + 2 * la(cbp, 1) as usize;
+        cbp |= self.bin_either(c + 1, c, cbp & 4 != 0) << 3;
+
+        // Chroma.
+        let ca = if left_pcm { 2 } else { (left_cbp >> 4) & 3 };
+        let cb = if top_pcm { 2 } else { (top_cbp >> 4) & 3 };
+        let inc = (ca != 0) as usize + 2 * (cb != 0) as usize;
+        if self.bin(77 + inc) != 0 {
+            let inc = 4 + (ca == 2) as usize + 2 * (cb == 2) as usize;
+            cbp |= (1 + self.bin(77 + inc)) << 4;
+        }
+        cbp
+    }
+
+    fn qp_delta(&mut self, inc: usize) -> R<i32> {
+        if self.bin(60 + inc) == 0 {
+            return Ok(0);
+        }
+        let mut val = 1;
+        let mut ctx = 62;
+        while self.bin(ctx) != 0 {
+            ctx = 63;
+            val += 1;
+            if val > 104 {
+                return Err("mb_qp_delta out of range");
+            }
+        }
+        Ok(if val & 1 != 0 { (val + 1) >> 1 } else { -((val + 1) >> 1) })
+    }
+
+    fn ref_idx(&mut self, inc: usize) -> R<i8> {
+        let mut r = 0;
+        let mut ctx = 54 + inc;
+        while self.bin(ctx) != 0 {
+            r += 1;
+            ctx = if r == 1 { 58 } else { 59 };
+            if r >= 32 {
+                return Err("ref_idx out of range");
+            }
+        }
+        Ok(r)
+    }
+
+    /// One motion vector difference component. `sum` is the sum of the neighbours'
+    /// absolute differences. Returns the signed difference.
+    #[inline(always)]
+    fn mvd_comp(&mut self, base: usize, sum: u32) -> R<i32> {
+        let inc = if sum < 3 {
+            0
+        } else if sum > 32 {
+            2
+        } else {
+            1
+        };
+        if self.bin(base + inc) == 0 {
+            return Ok(0);
+        }
+        // Prefix: contexts base + 3, 4, 5, then base + 6 for all further bins.
+        let mut v = 1i32;
+        while v < 4 && self.bin(base + 2 + v as usize) != 0 {
+            v += 1;
+        }
+        if v == 4 {
+            v += self.bin_run(base + 6, 5) as i32;
+        }
+        if v >= 9 {
+            let mut k = 3;
+            while self.eng.bypass() != 0 {
+                v += 1 << k;
+                k += 1;
+                if k > 24 {
+                    return Err("mvd out of range");
+                }
+            }
+            while k > 0 {
+                k -= 1;
+                v += (self.eng.bypass() as i32) << k;
+            }
+        }
+        Ok(self.eng.bypass_sign(v))
+    }
+}
+
+impl Ctx {
+    #[inline(always)]
+    fn bin(&mut self, ctx: usize) -> u32 {
+        with_bins!(self, e, e.bin(ctx))
     }
 
     /// `mb_field_decoding_flag` of a macroblock pair; `left` / `above`: the neighbouring
@@ -109,114 +327,30 @@ impl Ctx {
         self.bin(ctx) != 0
     }
 
-    /// The part of `mb_type` shared by all slice types once the macroblock is known to
-    /// be intra. Returns 0 for I_NxN, 1..=24 for Intra16x16, 25 for I_PCM.
-    fn cabac_intra_mb_type(&mut self, base: usize, intra_slice: bool) -> u32 {
-        if intra_slice {
-            let mut inc = 0;
-            if self.left_type != 0 && self.left_type & MB_I_NXN == 0 {
-                inc += 1;
-            }
-            if self.top_type != 0 && self.top_type & MB_I_NXN == 0 {
-                inc += 1;
-            }
-            if self.bin(base + inc) == 0 {
-                return 0;
-            }
-        } else if self.bin(base) == 0 {
-            return 0;
-        }
-        if self.cabac.terminate() != 0 {
-            return 25;
-        }
-        let s = if intra_slice { base + 2 } else { base };
-        let mut t = 1 + 12 * self.bin(s + 1);
-        if self.bin(s + 2) != 0 {
-            t += 4 + 4 * self.bin(s + 2 + intra_slice as usize);
-        }
-        t += 2 * self.bin(s + 3 + intra_slice as usize);
-        t += self.bin(s + 3 + 2 * intra_slice as usize);
-        t
-    }
-
     pub fn cabac_mb_type_i(&mut self) -> u32 {
-        self.cabac_intra_mb_type(3, true)
+        let other = |t: u16| (t != 0 && t & MB_I_NXN == 0) as usize;
+        let inc = other(self.left_type) + other(self.top_type);
+        with_bins!(self, e, e.intra_mb_type(3, true, inc))
     }
 
     /// P slice: 0..=3 inter types, 5.. intra (`5 + intra type`).
     pub fn cabac_mb_type_p(&mut self) -> u32 {
-        if self.bin(14) == 0 {
-            if self.bin(15) == 0 {
-                // P_L0_16x16 or P_8x8
-                3 * self.bin(16)
-            } else {
-                // P_L0_L0_8x16 or P_L0_L0_16x8
-                2 - self.bin(17)
-            }
-        } else {
-            5 + self.cabac_intra_mb_type(17, false)
-        }
+        with_bins!(self, e, e.mb_type_p())
     }
 
     /// B slice: 0..=22 inter types, 23.. intra.
     pub fn cabac_mb_type_b(&mut self) -> u32 {
-        let mut inc = 0;
-        if self.left_type != 0 && self.left_type & MB_DIRECT == 0 {
-            inc += 1;
-        }
-        if self.top_type != 0 && self.top_type & MB_DIRECT == 0 {
-            inc += 1;
-        }
-        if self.bin(27 + inc) == 0 {
-            return 0;
-        }
-        if self.bin(27 + 3) == 0 {
-            return 1 + self.bin(27 + 5);
-        }
-        let mut bits = self.bin(27 + 4) << 3;
-        bits |= self.bins(27 + 5, 3, false);
-        if bits < 8 {
-            return bits + 3;
-        }
-        match bits {
-            13 => 23 + self.cabac_intra_mb_type(32, false),
-            14 => 11,
-            15 => 22,
-            _ => {
-                bits = (bits << 1) | self.bin(27 + 5);
-                bits - 4
-            }
-        }
+        let other = |t: u16| (t != 0 && t & MB_DIRECT == 0) as usize;
+        let inc = other(self.left_type) + other(self.top_type);
+        with_bins!(self, e, e.mb_type_b(inc))
     }
 
     pub fn cabac_sub_type_p(&mut self) -> u32 {
-        if self.bin(21) != 0 {
-            0
-        } else if self.bin(22) == 0 {
-            1
-        } else if self.bin(23) != 0 {
-            2
-        } else {
-            3
-        }
+        with_bins!(self, e, e.sub_type_p())
     }
 
     pub fn cabac_sub_type_b(&mut self) -> u32 {
-        if self.bin(36) == 0 {
-            return 0;
-        }
-        if self.bin(37) == 0 {
-            return 1 + self.bin(39);
-        }
-        let mut t = 3;
-        if self.bin(38) != 0 {
-            if self.bin(39) != 0 {
-                return 11 + self.bin(39);
-            }
-            t += 4;
-        }
-        t += self.bins(39, 2, false);
-        t
+        with_bins!(self, e, e.sub_type_b())
     }
 
     pub fn cabac_transform_8x8_flag(&mut self) -> bool {
@@ -226,10 +360,7 @@ impl Ctx {
 
     /// `prev_intra_pred_mode_flag` and `rem_intra_pred_mode`; `None` = use the prediction.
     pub fn cabac_intra_mode(&mut self) -> Option<i8> {
-        if self.bin(68) != 0 {
-            return None;
-        }
-        Some(self.bins(69, 3, true) as i8)
+        with_bins!(self, e, e.intra_mode())
     }
 
     pub fn cabac_chroma_pred_mode(&mut self) -> u8 {
@@ -252,45 +383,12 @@ impl Ctx {
     /// `coded_block_pattern`; `left_cbp` / `top_cbp` are the neighbours' patterns with
     /// unavailable neighbours passed as 0x0f.
     pub fn cabac_cbp(&mut self, left_cbp: u32, top_cbp: u32, left_pcm: bool, top_pcm: bool) -> u32 {
-        // Luma: one bin per 8x8 block; a neighbouring block without coefficients raises the context.
-        let la = |b: u32, bit: u32| ((b >> bit) & 1) ^ 1;
-        let (l, t) = (if left_pcm { 0x0f } else { left_cbp }, if top_pcm { 0x0f } else { top_cbp });
-        let mut cbp = 0u32;
-        let inc = la(l, 1) + 2 * la(t, 2);
-        cbp |= self.bin(73 + inc as usize);
-        // From here on the context depends on the bins before.
-        let c = 73 + 2 * la(t, 3) as usize;
-        cbp |= self.bin_either(c + 1, c, cbp & 1 != 0) << 1;
-        let c = 73 + la(l, 3) as usize;
-        cbp |= self.bin_either(c + 2, c, cbp & 1 != 0) << 2;
-        let c = 73 + 2 * la(cbp, 1) as usize;
-        cbp |= self.bin_either(c + 1, c, cbp & 4 != 0) << 3;
-
-        // Chroma.
-        let ca = if left_pcm { 2 } else { (left_cbp >> 4) & 3 };
-        let cb = if top_pcm { 2 } else { (top_cbp >> 4) & 3 };
-        let inc = (ca != 0) as usize + 2 * (cb != 0) as usize;
-        if self.bin(77 + inc) != 0 {
-            let inc = 4 + (ca == 2) as usize + 2 * (cb == 2) as usize;
-            cbp |= (1 + self.bin(77 + inc)) << 4;
-        }
-        cbp
+        with_bins!(self, e, e.cbp(left_cbp, top_cbp, left_pcm, top_pcm))
     }
 
     pub fn cabac_qp_delta(&mut self) -> R<i32> {
-        if self.bin(60 + (self.last_qp_delta != 0) as usize) == 0 {
-            return Ok(0);
-        }
-        let mut val = 1;
-        let mut ctx = 62;
-        while self.bin(ctx) != 0 {
-            ctx = 63;
-            val += 1;
-            if val > 104 {
-                return Err("mb_qp_delta out of range");
-            }
-        }
-        Ok(if val & 1 != 0 { (val + 1) >> 1 } else { -((val + 1) >> 1) })
+        let inc = (self.last_qp_delta != 0) as usize;
+        with_bins!(self, e, e.qp_delta(inc))
     }
 
     /// `ref_idx_lX` for the block at cache index `idx`.
@@ -303,65 +401,19 @@ impl Ctx {
         if rc[idx - 8] > 0 && self.direct_cache[idx - 8] == 0 {
             inc += 2;
         }
-        let mut r = 0;
-        let mut ctx = 54 + inc;
-        while self.bin(ctx) != 0 {
-            r += 1;
-            ctx = if r == 1 { 58 } else { 59 };
-            if r >= 32 {
-                return Err("ref_idx out of range");
-            }
-        }
-        Ok(r)
-    }
-
-    /// One motion vector difference component. `sum` is the sum of the neighbours'
-    /// absolute differences. Returns the signed difference.
-    #[inline(always)]
-    fn cabac_mvd_comp(&mut self, base: usize, sum: u32) -> R<i32> {
-        let inc = if sum < 3 {
-            0
-        } else if sum > 32 {
-            2
-        } else {
-            1
-        };
-        if self.bin(base + inc) == 0 {
-            return Ok(0);
-        }
-        // Prefix: contexts base + 3, 4, 5, then base + 6 for all further bins.
-        let mut v = 1i32;
-        while v < 4 && self.bin(base + 2 + v as usize) != 0 {
-            v += 1;
-        }
-        if v == 4 {
-            v += self.bin_run(base + 6, 5) as i32;
-        }
-        if v >= 9 {
-            let mut k = 3;
-            while self.cabac.bypass() != 0 {
-                v += 1 << k;
-                k += 1;
-                if k > 24 {
-                    return Err("mvd out of range");
-                }
-            }
-            while k > 0 {
-                k -= 1;
-                v += (self.cabac.bypass() as i32) << k;
-            }
-        }
-        Ok(self.cabac.bypass_sign(v))
+        with_bins!(self, e, e.ref_idx(inc))
     }
 
     /// Both components of `mvd_lX` for the block at cache index `idx`.
-    #[inline(always)]
+    ///
+    /// Not inlined: there is a call for every shape of partition.
+    #[inline(never)]
     pub fn cabac_mvd(&mut self, list: usize, idx: usize) -> R<(i32, i32)> {
         let c = &self.mvd_cache[list];
         let (a, b) = (c[idx - 1], c[idx - 8]);
-        let x = self.cabac_mvd_comp(40, a[0] as u32 + b[0] as u32)?;
-        let y = self.cabac_mvd_comp(47, a[1] as u32 + b[1] as u32)?;
-        Ok((x, y))
+        let sum = [a[0] as u32 + b[0] as u32, a[1] as u32 + b[1] as u32];
+        let (x, y) = with_bins!(self, e, (e.mvd_comp(40, sum[0]), e.mvd_comp(47, sum[1])));
+        Ok((x?, y?))
     }
 
     /// Decode `coded_block_flag` for a block of category `cat` with context increment `inc`.
