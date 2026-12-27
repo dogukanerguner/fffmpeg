@@ -1,10 +1,11 @@
-//! Vorbis decoder (`vorbis`) bridged from `symphonia-codec-vorbis` and `lewton`.
+//! Vorbis decoder (`vorbis`): the native one of `fffmpeg-vorbis`, and bridges to
+//! `symphonia-codec-vorbis` and `lewton` for what it leaves out (floor type 0).
 //!
-//! Mono and stereo streams go to Symphonia (the faster of the two). Streams with more
-//! channels go to lewton: Symphonia 0.6.1 does not reproduce the reference decode for
+//! Of the bridges, mono and stereo streams go to Symphonia (the faster of the two), and
+//! streams with more channels to lewton: Symphonia 0.6.1 does not reproduce the reference decode for
 //! 3, 4, 5, 7 and 8 channel streams (30-60 dB SNR against libavcodec, where lewton
-//! reaches 130 dB). With only one of the two features compiled in, that backend
-//! decodes everything.
+//! reaches 130 dB). With only one of the two features compiled in, that bridge takes
+//! both.
 //!
 //! `extradata` is the Xiph-laced header block (Matroska `CodecPrivate` layout); the
 //! 16-bit-length-prefixed layout some tools use is converted. Output: planar `f32`
@@ -98,7 +99,21 @@ fn normalise_extradata(extradata: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// Vorbis channel order -> WAVE order.
+#[cfg(any(feature = "native-vorbis", feature = "lewton"))]
+fn to_native_order(planes: Vec<Vec<f32>>) -> AudioData {
+    let channels = planes.len();
+    let mut native: Vec<Vec<f32>> = vec![Vec::new(); channels];
+    for (i, plane) in planes.into_iter().enumerate() {
+        let to = crate::util::VORBIS_TO_NATIVE.get(channels).map_or(i, |m| m.get(i).copied().unwrap_or(i));
+        native[to.min(channels - 1)] = plane;
+    }
+    AudioData::F32(native)
+}
+
 enum Backend {
+    #[cfg(feature = "native-vorbis")]
+    Native(Box<fffmpeg_vorbis::VorbisDecoder>),
     #[cfg(feature = "symphonia")]
     Symphonia(crate::sym::BoxedDecoder),
     #[cfg(feature = "lewton")]
@@ -132,13 +147,7 @@ impl LewtonState {
         if planes.len() != channels {
             return Err(Error::invalid("vorbis: unexpected channel count"));
         }
-        // Vorbis channel order -> WAVE order.
-        let mut native: Vec<Vec<f32>> = vec![Vec::new(); channels];
-        for (i, plane) in planes.into_iter().enumerate() {
-            let to = crate::util::VORBIS_TO_NATIVE.get(channels).map_or(i, |m| m.get(i).copied().unwrap_or(i));
-            native[to.min(channels - 1)] = plane;
-        }
-        Ok((fffmpeg_core::AudioData::F32(native), self.ident.audio_sample_rate))
+        Ok((to_native_order(planes), self.ident.audio_sample_rate))
     }
 }
 
@@ -152,6 +161,8 @@ impl Kernel for Backend {
 
     fn reset(&mut self) {
         match self {
+            #[cfg(feature = "native-vorbis")]
+            Backend::Native(dec) => dec.reset(),
             #[cfg(feature = "symphonia")]
             Backend::Symphonia(dec) => dec.reset(),
             #[cfg(feature = "lewton")]
@@ -168,6 +179,11 @@ impl Kernel for Backend {
         }
         let data = &packet.data[..];
         let decoded = match self {
+            #[cfg(feature = "native-vorbis")]
+            Backend::Native(dec) => {
+                let rate = dec.setup().sample_rate;
+                dec.decode(data).map(|planes| (to_native_order(planes), rate))
+            }
             #[cfg(feature = "symphonia")]
             Backend::Symphonia(dec) => crate::sym::decode(dec.as_mut(), "vorbis", data, 0, 32),
             #[cfg(feature = "lewton")]
@@ -246,16 +262,22 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
     if channels == 0 {
         return Err(Error::invalid("vorbis: identification header declares no channels"));
     }
+    #[cfg(feature = "native-vorbis")]
+    let setup = match fffmpeg_vorbis::Setup::read(headers[0], headers[2]) {
+        Ok(setup) => Some(std::sync::Arc::new(setup)),
+        Err(Error::Unsupported(_)) => None,
+        Err(e) => return Err(e),
+    };
     let make = move || {
+        #[cfg(feature = "native-vorbis")]
+        if let Some(setup) = &setup {
+            return Ok(Backend::Native(Box::new(fffmpeg_vorbis::VorbisDecoder::new(setup.clone()))));
+        }
         let headers = xiph_unlace(&extradata).ok_or_else(|| Error::invalid("vorbis: bad header lacing"))?;
         make_backend(channels, &headers, &extradata)
     };
     let stage = VorbisStage { out: DecoderOutput::new(params.initial_padding) };
-    // More than two channels take the slower decoder, and what a second thread of a
-    // core adds to it costs more processor time than it saves: half the threads.
-    let budget = chunkdec::thread_budget(opts);
-    let budget = if channels > 2 { (budget / 2).max(1) } else { budget };
-    Ok(Box::new(ChunkedDecoder::new(make, stage, CHUNKS, budget)?))
+    Ok(Box::new(ChunkedDecoder::new(make, stage, CHUNKS, chunkdec::thread_budget(opts))?))
 }
 
 #[cfg(all(feature = "symphonia", feature = "lewton"))]
@@ -273,6 +295,11 @@ fn make_backend(channels: u8, _headers: &[&[u8]], extradata: &[u8]) -> Result<Ba
         return Err(Error::unsupported("vorbis: more than two channels need the `lewton` feature"));
     }
     symphonia_backend(extradata.to_vec())
+}
+
+#[cfg(not(any(feature = "lewton", feature = "symphonia")))]
+fn make_backend(_channels: u8, _headers: &[&[u8]], _extradata: &[u8]) -> Result<Backend> {
+    Err(Error::unsupported("vorbis: this stream needs the `lewton` or the `symphonia` feature"))
 }
 
 #[cfg(all(feature = "lewton", not(feature = "symphonia")))]

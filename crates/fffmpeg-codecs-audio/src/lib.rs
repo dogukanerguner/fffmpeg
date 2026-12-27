@@ -60,7 +60,7 @@ pub mod flac;
 pub mod mp3;
 #[cfg(feature = "symphonia")]
 pub mod pcm;
-#[cfg(any(feature = "symphonia", feature = "lewton"))]
+#[cfg(any(feature = "symphonia", feature = "lewton", feature = "native-vorbis"))]
 pub mod vorbis;
 
 #[cfg(feature = "opus")]
@@ -86,12 +86,12 @@ pub fn register(reg: &mut Registry) {
     #[cfg(feature = "symphonia")]
     register_symphonia(reg);
 
-    #[cfg(any(feature = "symphonia", feature = "lewton"))]
+    #[cfg(any(feature = "symphonia", feature = "lewton", feature = "native-vorbis"))]
     {
         use fffmpeg_core::{CodecDesc, CodecId};
         reg.add_codec(CodecDesc {
             decoder: Some(vorbis::make_decoder),
-            ..CodecDesc::new(CodecId::Vorbis, "vorbis", "Vorbis (Symphonia / lewton)")
+            ..CodecDesc::new(CodecId::Vorbis, "vorbis", "Vorbis")
         });
     }
 
