@@ -264,8 +264,8 @@ fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
 
 **Missing**: the rendezvous mode, connection groups (bonding), the packet filter (forward error correction), the
 file and buffer modes (`transtype=file`, `messageapi=0`), AES-GCM, serving several callers from one listener, and
-peers older than SRT 1.3. The first four are refused with an error. `lossmaxttl` and `sndbuf` are accepted and do nothing: a gap
-is reported at once.
+peers older than SRT 1.3. The first four are refused with an error. `lossmaxttl` and `sndbuf` are accepted and do
+nothing: how long a gap may be one of packets out of order is learned from the stream.
 
 #### Sockets (`tcp://`, `unix:`)
 

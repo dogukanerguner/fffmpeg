@@ -134,6 +134,10 @@ for s in $PEERS; do
     sleep 5; u="srt://127.0.0.1:19411?passphrase=dummypassphrase&streamid"
     through "mediamtx, encrypted: fffmpeg publishes, fffmpeg pulls" "$FF" "$u=publish:live/b1" "$FF" "$u=read:live/b1"
     through "mediamtx, encrypted, 256 bits: fffmpeg publishes, ffmpeg pulls" "$FF" "$u=publish:live/b2&pbkeylen=32" ffmpeg "$u=read:live/b2"
+    for b in ffmpeg "$FF"; do
+      timeout -k 5 30 "$b" -v info -nostdin -i src.ts -c copy -f mpegts "srt://127.0.0.1:19411?passphrase=wrongpassphrase&streamid=publish:live/b4" 2> no.log; r=$?
+      say "     wrong passphrase, $(basename "$b"): exit $r: $(grep -iE 'srt|error' no.log | grep -v configuration | cut -c1-200 | head -4 | tr '\n' '|')"
+    done
     timeout -k 5 60 "$FF" -v error -nostdin -re -stream_loop -1 -i src.ts -c copy -f mpegts -reconnect 1 \
       "srt://127.0.0.1:19411?passphrase=wrongpassphrase&streamid=publish:live/b3" 2> no.log; r=$?
     [ $r != 0 ] && [ $r != 124 ] && say "ok   mediamtx: wrong passphrase with -reconnect 1, exit $r: $(grep -v '^ ' no.log | head -2 | tr '\n' ' ' | cut -c1-330)" ||

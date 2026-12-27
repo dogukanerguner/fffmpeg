@@ -227,6 +227,9 @@ impl Core {
             }
             let overdue = self.rx.overdue(now);
             self.nak(s, &overdue, now);
+        } else if self.rx.has_unreported() {
+            let overdue = self.rx.overdue(now);
+            self.nak(s, &overdue, now);
         }
         self.pump(s, now);
         if now.saturating_duration_since(self.said) >= KEEPALIVE {
@@ -259,7 +262,7 @@ fn run(s: &Shared) {
             if core.closed || core.end.is_some() {
                 return;
             }
-            Duration::from_millis(if core.tx.waiting() { 1 } else { 5 })
+            Duration::from_millis(if core.tx.waiting() || core.rx.has_unreported() { 1 } else { 5 })
         };
         if wanted != timeout {
             timeout = wanted;

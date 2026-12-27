@@ -7,8 +7,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 enum Slot {
-    /// Not here; when it was asked for.
-    Missing(Instant),
+    /// Not here: since when, and when it was asked for.
+    Missing(Instant, Option<Instant>),
     /// The sender has given it up.
     Gone,
     /// When it was sent, on the peer's clock.
@@ -42,6 +42,10 @@ pub struct Receiver {
     latency: i64,
     drop_late: bool,
     repeat: bool,
+    /// Packets overtake each other: a gap is only reported after so many microseconds.
+    patience: i64,
+    /// Gaps that were not reported yet.
+    unreported: bool,
     start: Instant,
     /// Our time (microseconds from `start`) less the peer's.
     offset: i64,
@@ -81,6 +85,8 @@ impl Receiver {
             latency: latency.as_micros() as i64,
             drop_late: o.drop_late,
             repeat: o.periodic_nak,
+            patience: 0,
+            unreported: false,
             start,
             offset: at.saturating_duration_since(start).as_micros() as i64 - time as i64,
             last_time: time as i64,
@@ -134,14 +140,26 @@ impl Receiver {
         }
         let known = self.slots.len();
         while self.slots.len() <= at {
-            self.slots.push_back(Slot::Missing(now));
+            self.slots.push_back(Slot::Missing(now, (self.patience == 0).then_some(now)));
         }
-        if matches!(self.slots[at], Slot::Here(..)) {
-            return None;
+        match self.slots[at] {
+            Slot::Here(..) => return None,
+            // It was not lost, only slower than the ones behind it.
+            Slot::Missing(since, _) if at < known && !d.retransmitted => {
+                let late = now.saturating_duration_since(since).as_micros() as i64 * 5 / 4;
+                self.patience = self.patience.max(late).min(self.latency / 8);
+            }
+            // (forgotten slowly)
+            Slot::Missing(..) if at < known => self.patience -= (self.patience + 63) / 64,
+            _ => {}
         }
         self.slots[at] = Slot::Here(time, payload);
         self.totals.packets += 1;
         self.since_ack += 1;
+        if at > known && self.patience > 0 {
+            self.unreported = true;
+            return None;
+        }
         (at > known).then(|| (seq_add(self.base, known as u32), seq_add(self.base, at as u32 - 1)))
     }
 
@@ -149,7 +167,7 @@ impl Receiver {
     pub fn dropped(&mut self, first: u32, last: u32) {
         let (a, b) = (seq_diff(first, self.base).max(0), seq_diff(last, self.base));
         for i in a..=b.min(self.slots.len() as i32 - 1) {
-            if let s @ Slot::Missing(_) = &mut self.slots[i as usize] {
+            if let s @ Slot::Missing(..) = &mut self.slots[i as usize] {
                 *s = Slot::Gone;
             }
         }
@@ -165,7 +183,7 @@ impl Receiver {
             if due > clock && !all {
                 return Some(self.start + Duration::from_micros(due.max(0) as u64));
             }
-            let missing = self.slots.iter().take(next).any(|s| matches!(s, Slot::Missing(_)));
+            let missing = self.slots.iter().take(next).any(|s| matches!(s, Slot::Missing(..)));
             if missing && !self.drop_late && !all {
                 return None;
             }
@@ -180,7 +198,7 @@ impl Receiver {
 
     /// The first one that is not here.
     fn next_missing(&self) -> u32 {
-        let n = self.slots.iter().position(|s| matches!(s, Slot::Missing(_))).unwrap_or(self.slots.len());
+        let n = self.slots.iter().position(|s| matches!(s, Slot::Missing(..))).unwrap_or(self.slots.len());
         seq_add(self.base, n as u32)
     }
 
@@ -242,19 +260,27 @@ impl Receiver {
         }
     }
 
-    /// What is still missing although it was asked for a while ago.
+    pub fn has_unreported(&self) -> bool {
+        self.unreported
+    }
+
+    /// What has to be asked for now: for the first time, or again after a while.
     pub fn overdue(&mut self, now: Instant) -> Vec<(u32, u32)> {
         let mut out: Vec<(u32, u32)> = Vec::new();
-        if !self.repeat {
-            return out;
-        }
+        self.unreported = false;
+        let patience = Duration::from_micros(self.patience as u64);
         let wait = Duration::from_micros((self.rtt + 4 * self.rtt_var).max(20_000) as u64);
         for (i, s) in self.slots.iter_mut().enumerate() {
-            let Slot::Missing(asked) = s else { continue };
-            if now.saturating_duration_since(*asked) < wait {
+            let Slot::Missing(since, asked) = s else { continue };
+            let due = match asked {
+                Some(t) => self.repeat && now.saturating_duration_since(*t) >= wait,
+                None => now.saturating_duration_since(*since) >= patience,
+            };
+            if !due {
+                self.unreported |= asked.is_none();
                 continue;
             }
-            *asked = now;
+            *asked = Some(now);
             let seq = seq_add(self.base, i as u32);
             match out.last_mut() {
                 Some((_, b)) if seq_add(*b, 1) == seq => *b = seq,
