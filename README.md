@@ -76,7 +76,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | Codec | Decode | Encode | Library | Language |
 |---|---|---|---|---|
 | MP3 / MP2 / MP1 (the MP2 encoder is ours) | ✓ | MP3 | Symphonia, rusty_mp3 | Rust |
-| Vorbis | ✓ | ✓ | Symphonia, lewton, vorbis-enc | Rust |
+| Vorbis (the decoder is ours; Symphonia and lewton for floor type 0) | ✓ | ✓ | vorbis-enc | Rust |
 | Opus | ✓ | ✓ | opus-pure | Rust |
 | ALAC (decoder; the encoder is ours) | ✓ | – | Symphonia | Rust |
 | AV1 | ✓ | ✓ | rav1d, rav1e | Rust + assembly |
@@ -536,7 +536,7 @@ ffmpeg's (128–135 MB against 108 MB at 10 threads on macOS).
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz
 1.5–1.7×, float stereo 44.1 → 96 kHz 1.8–1.9×, with less processor time than ffmpeg (these were
-0.7–1.0× before the kernels processed channels together). Not ahead: Opus decoding (about 1.0×) and
+0.7–1.0× before the kernels processed channels together). Little ahead:
 PCM-to-PCM copies of multichannel float audio (1.1–1.2×, bound by writing the output).
 The other x86 kernels (JPEG DCT + quantiser, PNG
 Paeth filter, CRC-32 via PCLMULQDQ, the polyphase scaler, `hflip`, the pixel format converter
@@ -751,6 +751,7 @@ crates/
   fffmpeg/                the engine: CLI parsing, filter graph, threaded pipeline, fffmpeg + fffprobe binaries
   fffmpeg-mp4, -matroska, -mpegts, -formats, -audio, -pcm, -image, -jpeg, -raw     containers + native codecs
   fffmpeg-aac             native AAC-LC encoder, AAC-LC / HE-AAC / HE-AAC v2 decoder
+  fffmpeg-vorbis          native Vorbis decoder
   fffmpeg-vfilters, -vfx, -afilters                                              filters
   fffmpeg-codecs-audio, -codecs-video, -videotoolbox                             bridges
 docs/ARCHITECTURE.md      the contracts between the crates

@@ -14,7 +14,9 @@ pub mod decoder;
 pub mod encoder;
 mod huff;
 mod latm;
-mod mdct;
+/// The transforms, also used by the Vorbis decoder.
+#[doc(hidden)]
+pub mod mdct;
 mod ps;
 mod psy;
 mod sbr;
