@@ -388,10 +388,10 @@ impl Params {
             return Err(Error::unsupported(format!("libfffh264: {width}x{height} is larger than 8192x8192")));
         }
         match cfg.params.pix_fmt {
-            None | Some(PixelFormat::Yuv420p) => {}
+            None | Some(PixelFormat::Yuv420p | PixelFormat::Gray8) => {}
             Some(f) => {
                 return Err(Error::unsupported(format!(
-                    "libfffh264: pixel format {f} is not supported (only yuv420p); add -pix_fmt yuv420p"
+                    "libfffh264: pixel format {f} is not supported (only yuv420p, and gray coded as yuv420p); add -pix_fmt yuv420p"
                 )))
             }
         }
@@ -834,7 +834,9 @@ impl Params {
             ColorMatrix::Bt2020 => 9,
             ColorMatrix::Unspecified => 2,
         };
-        p.full_range = c.range == ColorRange::Full;
+        // Gray is full range unless it says otherwise.
+        p.full_range = c.range == ColorRange::Full
+            || (cfg.params.pix_fmt == Some(PixelFormat::Gray8) && c.range == ColorRange::Unspecified);
 
         // ---- threads
         let threads = num::<usize>(o, &["threads"])?.unwrap_or(cfg.threads);

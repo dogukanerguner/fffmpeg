@@ -87,7 +87,7 @@ pub const PRIORITY: i32 = 5;
 pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         encoder: Some(make_encoder),
-        pix_fmts: &[PixelFormat::Yuv420p],
+        pix_fmts: &[PixelFormat::Yuv420p, PixelFormat::Gray8],
         priority: PRIORITY,
         ..CodecDesc::new(
             CodecId::H264,

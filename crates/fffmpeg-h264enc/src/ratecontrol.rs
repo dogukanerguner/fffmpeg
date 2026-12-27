@@ -42,6 +42,8 @@ pub struct RateCtl {
     qcomp: f64,
     crf_offset: f64,
     cplx_floor: f64,
+    /// Added to the look-ahead cost of a picture to predict its size: headers and skips.
+    still_cost: f64,
     ip: f64,
     pb: f64,
     mbtree: bool,
@@ -60,6 +62,8 @@ pub struct RateCtl {
     cplxr_sum: f64,
     wanted_window: f64,
     window_decay: f64,
+    /// The bitrate is the rate at which the buffer fills.
+    constant: bool,
     total_bits: f64,
     wanted_bits: f64,
     started: bool,
@@ -93,6 +97,7 @@ impl RateCtl {
         RateCtl {
             mode: p.rc,
             fps,
+            still_cost: 8.0 * (p.mb_w * p.mb_h) as f64,
             mbs: (p.mb_w * p.mb_h) as f64,
             qcomp: p.qcomp as f64,
             crf_offset: p.crf_offset,
@@ -112,6 +117,10 @@ impl RateCtl {
             cplxr_sum: 0.0,
             wanted_window: 0.0,
             window_decay,
+            constant: vbv
+                && first_pass.is_none()
+                && matches!(p.rc, RateControl::Abr(_))
+                && bitrate * 1.02 >= p.vbv_maxrate as f64,
             total_bits: 0.0,
             wanted_bits: 0.0,
             started: false,
@@ -209,7 +218,8 @@ impl RateCtl {
 
     /// Quantiser scale at which the pictures the look-ahead knows meet the bitrate.
     fn first_qscale(&self, slice_type: u8, cost: f64) -> f64 {
-        let weight = |t: u8, c: f64| self.pred[t as usize] * c / fmath::exp2(self.type_offset(t) / 6.0);
+        let weight =
+            |t: u8, c: f64| self.pred[t as usize] * (c + self.still_cost) / fmath::exp2(self.type_offset(t) / 6.0);
         let first = weight(slice_type, cost);
         let per_frame = self.bitrate / self.fps;
         if self.plan.len() < 4 {
@@ -228,9 +238,27 @@ impl RateCtl {
         if !self.vbv {
             return qp;
         }
-        let fits = |qp: f64| self.simulate(slice_type, cost.max(1), qp);
+        let fits = |qp: f64| self.simulate(slice_type, cost.max(1), qp).0;
         if fits(qp) {
-            return qp;
+            let (mut lo, mut hi) = ((qp - 8.0).max(self.qmin.max(8.0)), qp);
+            // At a constant bitrate what does not fit into the full buffer is lost: spend it.
+            if !self.constant
+                || slice_type == SLICE_B
+                || lo >= hi
+                || self.simulate(slice_type, cost.max(1), qp).1 <= 0.0
+            {
+                return qp;
+            }
+            for _ in 0..7 {
+                let mid = (lo + hi) / 2.0;
+                let (ok, lost) = self.simulate(slice_type, cost.max(1), mid);
+                if ok && lost > 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return hi;
         }
         let (mut lo, mut hi) = (qp, self.qmax.max(qp));
         for _ in 0..8 {
@@ -245,17 +273,20 @@ impl RateCtl {
     }
 
     /// Run the buffer over the known pictures, and on with pictures like the last ones
-    /// until a buffer's worth of time has passed.
-    fn simulate(&self, slice_type: u8, cost: u64, qp: f64) -> bool {
+    /// until a buffer's worth of time has passed. Returns whether the buffer holds, and
+    /// the bits that come in while it is full.
+    fn simulate(&self, slice_type: u8, cost: u64, qp: f64) -> (bool, f64) {
         let per = self.max_rate / self.fps;
         let base = qp - self.type_offset(slice_type);
-        let size =
-            |t: u8, c: u64| self.pred[t as usize] * c as f64 / qp2qscale((base + self.type_offset(t)).max(self.qmin));
+        let size = |t: u8, c: u64| {
+            self.pred[t as usize] * (c as f64 + self.still_cost)
+                / qp2qscale((base + self.type_offset(t)).max(self.qmin))
+        };
         // What a wrong prediction may take without harm.
         let floor = 0.1 * self.buf_size;
         let mut fill = self.fill - 1.1 * size(slice_type, cost);
         if fill < floor {
-            return false;
+            return (false, 0.0);
         }
         let horizon = ((self.buf_size / per) as usize).clamp(self.plan.len().max(1), self.plan.len().max(250));
         let p_cost = if slice_type == SLICE_P { cost } else { self.last_cost[SLICE_P as usize].max(cost / 3) };
@@ -270,7 +301,11 @@ impl RateCtl {
         let usual = if n >= 4 { sum / n as f64 } else { size(SLICE_P, p_cost) };
         let mut to_key = self.to_key;
         for k in 0..horizon {
-            fill = (fill + per).min(self.buf_size);
+            fill += per;
+            if fill > self.buf_size {
+                // Full again: what comes after does not depend on this picture any more.
+                return (true, fill - self.buf_size);
+            }
             fill -= match self.plan.get(k) {
                 Some(f) => size(f.slice_type, f.cost.max(1)),
                 None if to_key == 0 => {
@@ -283,11 +318,11 @@ impl RateCtl {
                 }
             };
             if fill < floor {
-                return false;
+                return (false, 0.0);
             }
         }
         // Some room for what the look-ahead cannot see.
-        fill >= (0.3 * self.buf_size).min(0.8 * self.fill)
+        (fill >= (0.3 * self.buf_size).min(0.8 * self.fill), 0.0)
     }
 
     fn rceq(&mut self, slice_type: u8, cost: f64) -> f64 {
@@ -318,7 +353,7 @@ impl RateCtl {
         let bits = bits as f64;
         let q = qp2qscale(base);
         if cost > 0 {
-            let k = bits * q / cost as f64;
+            let k = bits * q / (cost as f64 + self.still_cost);
             let p = &mut self.pred[slice_type as usize];
             *p = *p * 0.5 + k * 0.5;
             self.last_cost[slice_type as usize] = cost;

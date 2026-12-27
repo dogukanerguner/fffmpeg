@@ -340,7 +340,8 @@ impl H264Encoder {
 
     fn load(&mut self, v: &VideoFrame) -> Result<Picture> {
         let p = &self.p;
-        if v.format != PixelFormat::Yuv420p {
+        let gray = v.format == PixelFormat::Gray8;
+        if v.format != PixelFormat::Yuv420p && !gray {
             return Err(Error::unsupported(format!("libfffh264: frame is {}, expected yuv420p", v.format)));
         }
         if v.width != p.width || v.height != p.height {
@@ -349,10 +350,11 @@ impl H264Encoder {
                 p.width, p.height, v.width, v.height
             )));
         }
-        if v.planes.len() < 3 {
+        let planes = if gray { 1 } else { 3 };
+        if v.planes.len() < planes {
             return Err(Error::invalid("libfffh264: video frame has too few planes"));
         }
-        for (i, pl) in v.planes.iter().take(3).enumerate() {
+        for (i, pl) in v.planes.iter().take(planes).enumerate() {
             let (w, h) = if i == 0 { (p.width, p.height) } else { (p.width / 2, p.height / 2) };
             if pl.stride < w || pl.data.len() < pl.stride * (h - 1) + w {
                 return Err(Error::invalid(format!("libfffh264: video frame plane {i} is smaller than the picture")));
@@ -360,8 +362,15 @@ impl H264Encoder {
         }
         let mut pic = self.pics.pop().unwrap_or_else(|| Picture::new(p.mb_w, p.mb_h, 0));
         pic.y.load(&v.planes[0].data, v.planes[0].stride, p.width, p.height);
-        pic.u.load(&v.planes[1].data, v.planes[1].stride, p.width / 2, p.height / 2);
-        pic.v.load(&v.planes[2].data, v.planes[2].stride, p.width / 2, p.height / 2);
+        let (cw, ch) = (p.width / 2, p.height / 2);
+        if gray {
+            let neutral = vec![128u8; cw];
+            pic.u.load(&neutral, 0, cw, ch);
+            pic.v.load(&neutral, 0, cw, ch);
+        } else {
+            pic.u.load(&v.planes[1].data, v.planes[1].stride, cw, ch);
+            pic.v.load(&v.planes[2].data, v.planes[2].stride, cw, ch);
+        }
         Ok(pic)
     }
 
@@ -1661,6 +1670,25 @@ mod tests {
     }
 
     #[test]
+    fn gray_is_full_range_with_neutral_chroma() {
+        let mut cfg = config(64, 48, &[("crf", "20"), ("verify", "1")]);
+        cfg.params.pix_fmt = Some(PixelFormat::Gray8);
+        let mut enc = H264Encoder::new(&cfg).unwrap();
+        assert!(enc.p.full_range);
+        for _ in 0..3 {
+            let ramp: Vec<u8> = (0..64 * 48).map(|i| (i % 64 * 4) as u8).collect();
+            enc.send_frame(&Frame::Video(VideoFrame::from_packed_bytes(PixelFormat::Gray8, 64, 48, &ramp).unwrap()))
+                .unwrap();
+        }
+        enc.flush().unwrap();
+        let mut dec = fffmpeg_h264::H264Decoder::with_threads(&enc.params().clone(), 1).unwrap();
+        dec.send_packet(&enc.receive_packet().unwrap()).unwrap();
+        dec.flush().unwrap();
+        let Frame::Video(v) = dec.receive_frame().unwrap() else { panic!("no picture") };
+        assert!(v.planes[1].data.iter().chain(&v.planes[2].data).all(|&c| c == 128));
+    }
+
+    #[test]
     fn bitrates_are_met() {
         let stats = std::env::temp_dir().join(format!("fffh264-stats-{}", std::process::id()));
         let stats = stats.to_str().unwrap();
@@ -1734,15 +1762,15 @@ mod tests {
     #[test]
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
-            (&[("preset", "ultrafast"), ("crf", "23")], 0x5276_8708_0e40_ad30),
-            (&[("preset", "superfast"), ("crf", "30")], 0xe0f9_2611_a56d_8612),
-            (&[("preset", "veryfast"), ("crf", "26")], 0x5a68_ca91_983f_09c4),
+            (&[("preset", "ultrafast"), ("crf", "23")], 0x3d7a_6c9b_13c2_7519),
+            (&[("preset", "superfast"), ("crf", "30")], 0xd6aa_fc78_4a9a_7afd),
+            (&[("preset", "veryfast"), ("crf", "26")], 0xc1f6_a2a9_97a8_98f0),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x883e_f4b0_af01_bcb0,
+                0x4c39_1a5a_b2c1_41f7,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x23e3_33f1_eb32_18b2),
-            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xe87a_9e93_503b_ad21),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xf45d_c5a1_6983_6cbc),
+            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x86e2_2f14_3af1_106e),
         ];
         let got: Vec<u64> = cases
             .iter()

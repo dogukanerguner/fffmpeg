@@ -49,7 +49,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install ffmpeg (the oracle)
         run: brew install ffmpeg
-      - name: Build like the prebuilt binaries, without libx264 and without hardware codecs
+      - name: Build without libx264 (as the prebuilt binaries are) and without hardware codecs
         run: >-
           cargo build --release -p fffmpeg --no-default-features
           --features native,codecs-audio,codecs-video,network
