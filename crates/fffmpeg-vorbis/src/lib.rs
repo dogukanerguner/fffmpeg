@@ -11,8 +11,6 @@ mod bits;
 mod codebook;
 mod floor;
 mod residue;
-#[cfg(test)]
-mod tests;
 
 use bits::{Bits, PADDING};
 use codebook::{ilog, Codebook};
@@ -21,6 +19,10 @@ use fffmpeg_core::{Error, Result};
 use floor::Floor;
 use residue::Residue;
 use std::sync::Arc;
+
+/// Bound for the entries and numbers of all codebooks together, so that a damaged header
+/// cannot ask for gigabytes (streams use some ten thousand).
+const MAX_VALUES: usize = 1 << 23;
 
 struct Mapping {
     /// Pairs of magnitude and angle channels.
@@ -91,7 +93,14 @@ impl Setup {
         let body = header_body(setup, 5)?;
         let mut b = Bits::new(&body);
         let b = &mut b;
-        let books = (0..b.get(8) + 1).map(|_| Codebook::read(b)).collect::<Result<Vec<_>>>()?;
+        let count = b.get(8) + 1;
+        let mut books = Vec::with_capacity(count as usize);
+        let mut room = MAX_VALUES;
+        for _ in 0..count {
+            let book = Codebook::read(b, room)?;
+            room -= book.entries.max(book.values.len());
+            books.push(book);
+        }
         for _ in 0..b.get(6) + 1 {
             if b.get(16) != 0 {
                 return Err(bad("bad time domain transform"));
@@ -162,6 +171,7 @@ impl Setup {
 }
 
 /// Undo the coupling of a magnitude and an angle vector.
+#[inline(never)]
 fn decouple(magnitude: &mut [f32], angle: &mut [f32]) {
     for (m, a) in magnitude.iter_mut().zip(angle) {
         // The angle, with the sign of the magnitude, is subtracted from one of the two.
@@ -302,21 +312,108 @@ impl VorbisDecoder {
 /// mirror image, those of the second half the negated mirror image of `y[..n/2]`
 /// followed by its negation. `tail` is `y[..n/2]` of the previous block and `head` is
 /// `y[n/2..]` of this one. `slope` is the window over the samples both blocks share.
+#[inline(never)]
 fn overlap(tail: &[f32], head: &[f32], slope: &[f32]) -> Vec<f32> {
+    /// Numbers handled at a time; every half block is a multiple of it.
+    const W: usize = 8;
     let half = slope.len() / 2;
     let (before, after) = (tail.len() - half, head.len() - half);
-    let mut out = Vec::with_capacity(tail.len() + head.len());
+    let mut out = vec![0.0; tail.len() + head.len()];
+    let (alone, rest) = out.split_at_mut(before);
+    let (first, rest) = rest.split_at_mut(half);
+    let (second, last) = rest.split_at_mut(half);
     // The previous block alone.
-    out.extend(tail[half..].iter().rev().map(|v| -v));
+    mirror(&tail[half..], alone);
     // Both: the two halves of the shared samples come from the same numbers.
-    let old = &tail[..half];
-    let new = &head[after..];
     let (up, down) = slope.split_at(half);
-    let pairs = || new.iter().zip(old.iter().rev()).zip(up.iter().zip(down.iter().rev()));
-    out.extend(pairs().map(|((n, o), (u, d))| n * u - o * d));
-    out.extend(pairs().rev().map(|((n, o), (u, d))| -(n * d) - o * u));
+    let (new, _) = head[after..].as_chunks::<W>();
+    let (old, _) = tail[..half].as_chunks::<W>();
+    let (up, down) = (up.as_chunks::<W>().0, down.as_chunks::<W>().0);
+    let (first, second) = (first.as_chunks_mut::<W>().0, second.as_chunks_mut::<W>().0);
+    for ((((n, o), u), d), (x, y)) in new
+        .iter()
+        .zip(old.iter().rev())
+        .zip(up)
+        .zip(down.iter().rev())
+        .zip(first.iter_mut().zip(second.iter_mut().rev()))
+    {
+        let (mut p, mut q) = ([0.0; W], [0.0; W]);
+        for i in 0..W {
+            let (o, d) = (o[W - 1 - i], d[W - 1 - i]);
+            p[i] = n[i] * u[i] - o * d;
+            q[W - 1 - i] = -(n[i] * d) - o * u[i];
+        }
+        (*x, *y) = (p, q);
+    }
     // This block alone.
-    out.extend(head[..after].iter().rev().map(|v| -v));
-    debug_assert_eq!(out.len(), before + 2 * half + after);
+    mirror(&head[..after], last);
     out
+}
+
+/// `from` negated and in reverse order.
+#[inline(always)]
+fn mirror(from: &[f32], to: &mut [f32]) {
+    for (o, v) in to.iter_mut().zip(from.iter().rev()) {
+        *o = -v;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The overlap against the definition: both blocks written out in full, windowed
+    /// and added.
+    #[test]
+    fn overlap_matches_the_written_out_blocks() {
+        let noise = |n: usize, s: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * s).sin()).collect() };
+        for (p, n) in [(64, 64), (64, 512), (512, 64), (32, 4096), (1024, 1024)] {
+            let (old, new) = (noise(p, 1.3), noise(n, 0.7));
+            let shape = slope(p.min(n));
+            let got = overlap(&old[..p / 2], &new[n / 2..], &shape);
+            assert_eq!(got.len(), p / 2 + n / 2);
+            // Second half of the old block and first half of the new one.
+            let mirrored = |v: &[f32]| -> Vec<f32> { v.iter().rev().map(|x| -x).collect() };
+            let falling = [mirrored(&old[..p / 2]), old[..p / 2].iter().map(|x| -x).collect()].concat();
+            let rising = [new[n / 2..].to_vec(), mirrored(&new[n / 2..])].concat();
+            let (m, start) = (shape.len(), p / 2 - shape.len() / 2);
+            for (i, v) in got.iter().enumerate() {
+                let up = if i < start { 0.0 } else { shape.get(i - start).copied().unwrap_or(1.0) };
+                let down =
+                    if i < start { 1.0 } else { shape.get((m - 1).wrapping_sub(i - start)).copied().unwrap_or(0.0) };
+                let a = falling.get(i).copied().unwrap_or(0.0);
+                // The new block begins `n / 2` before the end of the output.
+                let b = (i + n / 2).checked_sub(p / 2).map_or(0.0, |j| rising[j]);
+                assert!((v - (a * down + b * up)).abs() < 1e-6, "{p} {n} {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn decoupling_covers_the_four_cases() {
+        let (mut m, mut a) = ([3.0, 3.0, -3.0, -3.0, 0.0], [1.0, -1.0, 1.0, -1.0, 2.0]);
+        decouple(&mut m, &mut a);
+        assert_eq!(m, [3.0, 2.0, -3.0, -2.0, 0.0]);
+        assert_eq!(a, [2.0, 3.0, -2.0, -3.0, 2.0]);
+    }
+
+    #[test]
+    fn damaged_headers_are_refused() {
+        assert!(Setup::read(b"", b"").is_err());
+        assert!(Setup::read(b"\x01vorbis", b"\x05vorbis").is_err());
+        let mut ident = b"\x01vorbis\0\0\0\0\x02\x44\xac\0\0".to_vec();
+        ident.extend([0; 12]);
+        ident.extend([0xb8, 1]);
+        for seed in 0..200u32 {
+            let mut x = seed * 7919 + 1;
+            let mut setup = b"\x05vorbis".to_vec();
+            // One codebook with a valid start, then noise.
+            setup.extend([0, 0x42, 0x43, 0x56]);
+            setup.extend((0..300).map(|_| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (x >> 24) as u8
+            }));
+            assert!(Setup::read(&ident, &setup).is_err());
+        }
+    }
 }

@@ -5,9 +5,6 @@ use fffmpeg_core::{Error, Result};
 
 /// Codes up to this length are decoded with one table lookup.
 const FAST_BITS: u32 = 10;
-/// Bound for the numbers a codebook may expand to (streams use a few thousand).
-const MAX_VALUES: usize = 1 << 22;
-
 /// `floor(log2(x)) + 1`, 0 for 0.
 pub fn ilog(x: u32) -> u32 {
     32 - x.leading_zeros()
@@ -89,13 +86,14 @@ fn assign_codes(lengths: &[u8]) -> Result<Vec<u32>> {
 }
 
 impl Codebook {
-    pub fn read(b: &mut Bits) -> Result<Codebook> {
+    /// `room`: the most entries, and numbers in all vectors, the book may have.
+    pub fn read(b: &mut Bits, room: usize) -> Result<Codebook> {
         if b.get(24) != 0x564342 {
             return Err(bad("sync pattern not found"));
         }
         let dims = b.get(16) as usize;
         let entries = b.get(24) as usize;
-        if dims == 0 || entries == 0 || entries > MAX_VALUES {
+        if dims == 0 || entries == 0 || entries > room {
             return Err(bad("bad size"));
         }
         let mut lengths = vec![0u8; entries];
@@ -131,7 +129,7 @@ impl Codebook {
             let delta = unpack_float(b.get(32));
             let bits = b.get(4) + 1;
             let sequence = b.flag();
-            let total = entries.checked_mul(dims).filter(|&n| n <= MAX_VALUES).ok_or_else(|| bad("too large"))?;
+            let total = entries.checked_mul(dims).filter(|&n| n <= room).ok_or_else(|| bad("too large"))?;
             let side = if kind == 1 { lattice_side(entries, dims) } else { total };
             if b.left() < side * bits as usize {
                 return Err(bad("truncated"));

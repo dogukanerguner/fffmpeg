@@ -72,17 +72,17 @@ fn add_partition(b: &mut Bits, book: &Codebook, out: &mut [f32]) -> std::result:
         return add_vectors_any(b, book, out);
     }
     let long_enough = b.left() >= out.len() / book.dims * 32;
-    match (book.dims, long_enough) {
-        (1, true) => add_vectors::<1, false>(b, book, out),
-        (2, true) => add_vectors::<2, false>(b, book, out),
-        (4, true) => add_vectors::<4, false>(b, book, out),
-        (8, true) => add_vectors::<8, false>(b, book, out),
-        (1, false) => add_vectors::<1, true>(b, book, out),
-        (2, false) => add_vectors::<2, true>(b, book, out),
-        (4, false) => add_vectors::<4, true>(b, book, out),
-        (8, false) => add_vectors::<8, true>(b, book, out),
-        _ => add_vectors_any(b, book, out),
+    macro_rules! by_length {
+        ($($d:literal)*) => {
+            match (book.dims, long_enough) {
+                $(($d, true) => add_vectors::<$d, false>(b, book, out),
+                ($d, false) => add_vectors::<$d, true>(b, book, out),)*
+                _ => add_vectors_any(b, book, out),
+            }
+        };
     }
+    // (Encoders use powers of two, and the channel count for coupled surround sound.)
+    by_length!(1 2 3 4 5 6 7 8 16)
 }
 
 /// Residue type 0: the numbers of a vector are spread over the partition.

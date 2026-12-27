@@ -179,16 +179,22 @@ fn line(amp: &[f32; 256], x0: i32, y0: i32, x1: i32, y1: i32, out: &mut [f32]) {
         out.iter_mut().for_each(|s| *s *= a);
         return;
     }
-    let base = dy / dx;
-    let sign = dy.signum();
-    let rest = dy.abs() - base.abs() * dx;
-    let (mut y, mut err) = (y0, 0);
-    for s in out {
-        *s *= amp[y as usize & 255];
-        err += rest;
-        let carry = (err >= dx) as i32;
-        err -= dx & -carry;
-        y += base + (sign & -carry);
+    // The distance from `y0` after `i` steps is `i * |dy| / dx`, rounded down. With
+    // `1 / dx` rounded up at 40 binary places that is one addition per step, and exact:
+    // `i * |dy|` is below 2^24, so the error stays far below the `1 / dx` by which the
+    // quotient can miss the next whole number.
+    let step = dy.unsigned_abs() as u64 * ((1u64 << 40) / dx as u64 + 1);
+    let mut far = 0u64;
+    if dy > 0 {
+        for s in out {
+            *s *= amp[(y0 as usize + (far >> 40) as usize) & 255];
+            far += step;
+        }
+    } else {
+        for s in out {
+            *s *= amp[(y0 as usize).wrapping_sub((far >> 40) as usize) & 255];
+            far += step;
+        }
     }
 }
 
@@ -208,11 +214,22 @@ mod tests {
     #[test]
     fn line_is_the_rounded_line() {
         let amp = amplitudes();
-        for (y0, y1, dx) in [(10, 200, 37), (200, 10, 37), (5, 9, 100), (90, 3, 200), (0, 255, 3), (7, 7, 9)] {
+        for (y0, y1, dx) in [
+            (10, 200, 37),
+            (200, 10, 37),
+            (5, 9, 100),
+            (90, 3, 200),
+            (0, 255, 3),
+            (7, 7, 9),
+            (0, 255, 32767),
+            (255, 0, 8191),
+            (3, 131, 4096),
+            (1, 0, 32768),
+        ] {
             let mut out = vec![1.0f32; dx as usize];
             line(amp, 50, y0, 50 + dx, y1, &mut out);
             for (i, v) in out.iter().enumerate() {
-                assert_eq!(*v, amp[on_line(50, y0, 50 + dx, y1, 50 + i as i32) as usize]);
+                assert_eq!(*v, amp[on_line(50, y0, 50 + dx, y1, 50 + i as i32) as usize], "{y0} {y1} {dx} {i}");
             }
         }
     }
