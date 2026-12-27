@@ -147,6 +147,82 @@ unsafe fn satd_avg_n<const W: usize>(
     }
 }
 
+/// 32 / `W` rows of `W` (8 or 16) samples from row `y` on, joined without a shuffle.
+///
+/// # Safety
+/// `W` bytes must be readable at each of those rows.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn stack<const W: usize>(p: *const u8, stride: usize, y: usize) -> __m256i {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if W == 16 {
+            let lo = _mm256_castsi128_si256(_mm_loadu_si128(p.add(y * stride) as *const __m128i));
+            _mm256_inserti128_si256::<1>(lo, _mm_loadu_si128(p.add((y + 1) * stride) as *const __m128i))
+        } else {
+            let r = |k: usize| _mm256_set1_epi64x((p.add((y + k) * stride) as *const i64).read_unaligned());
+            let (lo, hi) = (_mm256_blend_epi32::<0x0c>(r(0), r(1)), _mm256_blend_epi32::<0xc0>(r(2), r(3)));
+            _mm256_blend_epi32::<0xf0>(lo, hi)
+        }
+    }
+}
+
+/// The four sums that `_mm256_sad_epu8` leaves in a register, added up.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn sum_sad(v: __m256i) -> u32 {
+    let s = fold128(v);
+    _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_unpackhi_epi64(s, s))) as u32
+}
+
+/// `scalar::sad_n` for `h` a multiple of 32 / `W`.
+///
+/// # Safety
+/// AVX2 is available; all blocks are valid for `h` rows of `W` samples.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sad_n<const W: usize, const N: usize>(
+    src: *const u8,
+    ss: usize,
+    p: [*const u8; N],
+    ps: usize,
+    h: usize,
+) -> [u32; N] {
+    debug_assert!(h.is_multiple_of(32 / W));
+    let mut acc = [_mm256_setzero_si256(); N];
+    for y in (0..h).step_by(32 / W) {
+        // SAFETY: the rows `y .. y + 32 / W` are below `h`.
+        unsafe {
+            let s = stack::<W>(src, ss, y);
+            for i in 0..N {
+                acc[i] = _mm256_add_epi32(acc[i], _mm256_sad_epu8(s, stack::<W>(p[i], ps, y)));
+            }
+        }
+    }
+    let mut out = [0; N];
+    for i in 0..N {
+        out[i] = sum_sad(acc[i]);
+    }
+    out
+}
+
+/// `scalar::sad_avg` for `h` a multiple of 32 / `W`.
+///
+/// # Safety
+/// As [`sad_n`].
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sad_avg<const W: usize>(src: *const u8, ss: usize, a: *const u8, b: *const u8, ps: usize, h: usize) -> u32 {
+    debug_assert!(h.is_multiple_of(32 / W));
+    let mut acc = _mm256_setzero_si256();
+    for y in (0..h).step_by(32 / W) {
+        // SAFETY: the rows `y .. y + 32 / W` are below `h`.
+        let (s, m) = unsafe { (stack::<W>(src, ss, y), _mm256_avg_epu8(stack::<W>(a, ps, y), stack::<W>(b, ps, y))) };
+        acc = _mm256_add_epi32(acc, _mm256_sad_epu8(s, m));
+    }
+    sum_sad(acc)
+}
+
 /// The motion search's kernels with AVX2.
 pub struct Avx2;
 
@@ -159,8 +235,8 @@ impl Kernels for Avx2 {
         ps: usize,
         h: usize,
     ) -> [u32; N] {
-        // SAFETY: same contract. (Wider vectors gain nothing: the rows are apart.)
-        unsafe { crate::pixel_sse2::sad_n::<W, N>(src, ss, p, ps, h) }
+        // SAFETY: same contract; the caller has checked for AVX2.
+        unsafe { sad_n::<W, N>(src, ss, p, ps, h) }
     }
     #[inline(always)]
     unsafe fn sad_avg<const W: usize>(
@@ -171,8 +247,8 @@ impl Kernels for Avx2 {
         ps: usize,
         h: usize,
     ) -> u32 {
-        // SAFETY: same contract.
-        unsafe { crate::pixel_sse2::sad_avg::<W>(src, ss, a, b, ps, h) }
+        // SAFETY: same contract; the caller has checked for AVX2.
+        unsafe { sad_avg::<W>(src, ss, a, b, ps, h) }
     }
     #[inline(always)]
     unsafe fn satd<const W: usize>(src: *const u8, ss: usize, a: *const u8, ps: usize, h: usize) -> u32 {
