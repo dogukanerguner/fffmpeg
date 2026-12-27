@@ -3834,10 +3834,11 @@ fn video_sync_mode(
         return Ok(Mode::Passthrough);
     }
     let has_rate = has_rate || o.fo.get_for("fpsmax", ident).is_some();
-    let text = o.fo.get_for("fps_mode", ident).or_else(|| o.fo.get("vsync")).or_else(|| cl.global("vsync"));
+    let mode = o.fo.get_for("fps_mode", ident);
+    let text = mode.or_else(|| o.fo.get("vsync")).or_else(|| cl.global("vsync"));
     let requested = match text {
-        Some("vscfr") => Some(Mode::Vscfr),
-        Some(t) => Mode::parse(t).map_err(|_| Error::arg(format!("Invalid value '{t}' for option 'fps_mode'")))?,
+        Some(t) => Mode::parse(t, mode.is_none())
+            .map_err(|_| Error::arg(format!("Invalid value '{t}' for option 'fps_mode'")))?,
         None => None,
     };
     if let Some(m) = requested {
