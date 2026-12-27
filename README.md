@@ -266,7 +266,7 @@ number of threads or the platform.
 **CRF is on libx264's scale.** At the same preset and the same CRF (18, 23, 28, 33) the mean PSNR over 15
 clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, animation, screen
 captures) is within 0.05 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
-differ: the standard deviation is 0.32–0.42 dB from `veryfast` on, 0.6 dB for `superfast` and 0.8 dB for
+differ: the standard deviation is 0.32–0.42 dB from `faster` on, 0.5 dB for `veryfast`, 0.6 dB for `superfast` and 0.8 dB for
 `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
 up to 2 dB lower at CRF 18. The bit rate at the same CRF was 3–10 % lower on average (superfast 13 %, ultrafast
 33 %); with `medium` 0.68–1.11× for single clips. With `-tune ssim` and `-tune zerolatency` the match is looser.
@@ -304,13 +304,20 @@ needed fewer on each.
 Encoding time relative to libx264 at the same preset and CRF 23 (geometric mean of four camera clips and a test
 pattern, 720p and 1080p, on GitHub's 4 vCPU runners; below 1 is faster):
 
-| | x86-64 (AMD EPYC 9V74), one thread | all threads | arm64 (Neoverse N2), one thread | all threads |
+| | x86-64 (EPYC 7763 and 9V45, Xeon 6975P-C and 8573C), one thread | all threads | arm64 (Neoverse N2), one thread | all threads |
 |---|---|---|---|---|
-| `veryfast` | **1.10** | **1.24** | 0.91 | 0.95 |
-| `fast` | 0.80 | 0.86 | 0.59 | 0.60 |
-| `medium` (default) | 0.91 | 0.96 | 0.65 | 0.65 |
+| `veryfast` | 0.89–0.92 | 0.91–0.94 | 0.75 | 0.73 |
+| `faster` | 0.83–0.89 | 0.83–0.89 | 0.67 | 0.63 |
+| `fast` ¹ | 0.68–0.84 | 0.69–0.80 | 0.56 | 0.52 |
+| `medium` (default) | 0.84–0.88 | 0.81–0.84 | 0.63 | 0.58 |
 
-On x86-64 `veryfast` is still slower than libx264's, and `medium` is on clips with much motion.
+¹ x86-64: measured shortly before the last speed-up, on EPYC 7763 and 9V74 and Xeon 6973P-C and 8370C. The
+arm64 column is from that time, too.
+
+Single clips differ: on x86-64 the two clips with much motion (a crowd, ducks on water) still take longer than with
+libx264, up to 1.2 times with `veryfast` and 1.1 times with `medium`; quiet ones take 0.5 to 0.7 times as long. On the
+older Xeon 8370C `veryfast` was at 1.06 with one thread and 1.01 with all before the last speed-up; it has not been
+measured since.
 
 As of 0.4.0, whose `veryfast` to `medium` were slower: speed relative to OpenH264 (geometric mean of the same five clips on GitHub's 4 vCPU runners: AMD EPYC
 and Intel Xeon, and Neoverse N2 / V3; CRF 25 against QP 27, best of three; above 1 is slower), ours / x264:

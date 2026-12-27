@@ -4,6 +4,9 @@
 //! The Hadamard kernels work on both 128-bit halves of a register independently: the
 //! two halves hold neighbouring 8-sample columns (or the upper and lower half of an
 //! 8-sample wide block).
+//!
+//! The same SATD with AVX-512 was measured and left out: the encoder got 1 % slower with it
+//! on two generations of Xeon and 1 % faster on Zen 5.
 use crate::frame::Plane;
 use crate::pixel::{Kernels, Quant};
 use core::arch::x86_64::*;

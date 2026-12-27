@@ -381,8 +381,8 @@ impl<'a> MbEnc<'a> {
                 let c8 = &mut levels.0[b];
                 // SAFETY: the 8x8 block is inside both planes.
                 let (_, mask) = unsafe {
-                    let src = self.src[0].add((b >> 1) * 8 * self.ss + (b & 1) * 8) as *const u8;
-                    let rec = self.rec[0].add((b >> 1) * 8 * self.rs + (b & 1) * 8) as *const u8;
+                    let src = self.src[0].add((b >> 1) * 8 * self.ss + (b & 1) * 8);
+                    let rec = self.rec[0].add((b >> 1) * 8 * self.rs + (b & 1) * 8);
                     self.tq4::<false>((src, self.ss), (rec, self.rs), c8, &q, self.rdoq && !dry, 2)
                 };
                 if mask == 0 {
