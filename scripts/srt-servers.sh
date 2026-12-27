@@ -59,14 +59,14 @@ whole() {
   local to="srt://127.0.0.1:$port?mode=$role&connect_timeout=15000&$q" from="srt://127.0.0.1:$port?mode=$other&connect_timeout=15000&$q"
   local cap=
   if [ "$judge" = tail ]; then
-    sudo tcpdump -i lo -B 16384 -U -w wire.pcap udp port $port 2> cap.log & cap=$!
+    sudo tcpdump -Z root -i lo -B 16384 -U -w wire.pcap udp port $port 2> cap.log & cap=$!
     sleep 1
   fi
   timeout -k 5 60 "$rx" -v verbose -nostdin -y -i "$from" -map 0 -c copy got.ts 2> rx.log & local p=$!
   sleep 0.5
   timeout -k 5 60 "$tx" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$to" 2> tx.log; local rt=$?
   wait $p; local rr=$? missing=
-  [ -n "$cap" ] && { sleep 0.5; sudo kill $cap; wait $cap; }
+  [ -n "$cap" ] && { sleep 0.5; sudo kill $cap; wait $cap 2> /dev/null; }
   if [ "$(hash got.ts)" = "$WANT" ] && [ $rt$rr = 00 ]; then
     say "ok   $name: complete"
   elif [ -n "${LOSSY:-}" ] && [ $rt != 0 ] && [ "$tries" -lt 3 ] && grep -qE "could not connect|Connection to srt" tx.log; then
