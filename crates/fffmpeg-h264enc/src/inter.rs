@@ -662,7 +662,7 @@ impl<'a> MbEnc<'a> {
             lo,
             hi,
         };
-        me.search(p.me, p.me_range, cands, p.subme, self.tmp.0.as_mut_ptr())
+        me.search(p.me, p.me_range, cands, p.subme)
     }
 
     pub(crate) fn encode_p(&mut self, md: &mut MbData) {
