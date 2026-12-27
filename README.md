@@ -198,7 +198,10 @@ The protocol is implemented here, in Rust, from the published specifications; TL
   inputs only) opens the output again after 0, 1, 2, 4 … s, up to `-reconnect_delay_max` (120), at most
   `-reconnect_max_retries` times in a row (unlimited). The new connection gets fresh headers and starts at the
   next key frame; what was encoded meanwhile is dropped, and timestamps go on. A server that takes no
-  data for 10 s counts as lost (`-rw_timeout`). A wrong key is retried too: limit the retries to notice.
+  data for 10 s counts as lost (`-rw_timeout`). A refusal ends the run with an error: at once when it is clear
+  (wrong credentials, no such application), after five in a row when it may pass (the server hangs up, which is
+  also the answer to a wrong key, or the name is in use). Once the server has taken the stream for five seconds,
+  only a clear refusal counts, three times in a row. Network errors are retried without end.
   ffmpeg's way works as well: `-f fifo -fifo_format flv` with `-attempt_recovery`, `-recovery_wait_time`,
   `-max_recovery_attempts`, `-recover_any_error`, `-restart_with_keyframe`, `-drop_pkts_on_overflow`,
   `-queue_size`, `-recovery_wait_streamtime` and `-format_opts`, with ffmpeg's defaults (without

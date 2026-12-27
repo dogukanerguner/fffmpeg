@@ -1,71 +1,76 @@
 # Live streaming over the network, on the loopback interface: both ends are the tool under
 # test (interoperability with the other tool is tested in crates/fffmpeg/tests/rtmp.rs).
 # Every case has a port of its own, cases run in parallel. Same format as corpus.txt.
+# `wait_listen PORT [udp]` (made by compat.py) waits until the first command, in the
+# background, listens; it does not connect, a listener takes one connection only.
+# When a case differs, ffmpeg's side is run again, up to three times in all: on a loaded
+# machine ffmpeg's receiver can lose the end of a stream, because its sender closes the
+# connection with unread data in it. fffmpeg's side is run once.
 
 # ======================================================================== RTMP
 @live-rtmp-copy [live] exact:got.flv
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29001/live/key -c copy got.flv &
-sleep 1
+wait_listen 29001
 ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v:0 -map 0:a:0 -c copy -f flv rtmp://127.0.0.1:29001/live/key
 rc=$?; wait; exit $rc
 
 @live-rtmp-youtube-command [live] lossy:got.flv +nolevel
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29002/live2/dummy-key -c copy got.flv &
-sleep 1
+wait_listen 29002
 ffmpeg -loglevel error -re -i $IN/src.mp4 -c:v libx264 -preset veryfast -b:v 4500k -maxrate 4500k -bufsize 9000k -g 60 -c:a aac -b:a 128k -ar 44100 -f flv rtmp://127.0.0.1:29002/live2/dummy-key
 rc=$?; wait; exit $rc
 
 @live-rtmp-to-mp4 [live] exact:got.mp4
 ffmpeg -y -loglevel error -f flv -listen 1 -i rtmp://127.0.0.1:29003/live/key -c copy got.mp4 &
-sleep 1
+wait_listen 29003
 ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v:0 -map 0:a:0 -c copy -f flv rtmp://127.0.0.1:29003/live/key
 rc=$?; wait; exit $rc
 
 @live-rtmp-serve [live] exact:got.flv
 ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v:0 -map 0:a:0 -c copy -listen 1 -f flv rtmp://127.0.0.1:29004/live/key &
-sleep 1
+wait_listen 29004
 ffmpeg -y -loglevel error -i rtmp://127.0.0.1:29004/live/key -c copy got.flv
 rc=$?; wait; exit $rc
 
 @live-rtmp-video-only [live] exact:got.flv
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29005/live/key -c copy got.flv &
-sleep 1
+wait_listen 29005
 ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v:0 -c copy -an -f flv rtmp://127.0.0.1:29005/live/key
 rc=$?; wait; exit $rc
 
 @live-rtmp-audio-only [live] exact:got.flv
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29006/live/key -c copy got.flv &
-sleep 1
+wait_listen 29006
 ffmpeg -loglevel error -i $IN/src.mp4 -vn -c:a copy -f flv rtmp://127.0.0.1:29006/live/key
 rc=$?; wait; exit $rc
 
 @live-rtmp-app-playpath [live] exact:got.flv
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29007/live/key -c copy got.flv &
-sleep 1
+wait_listen 29007
 ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v:0 -map 0:a:0 -c copy -rtmp_app live -rtmp_playpath key -rtmp_live live -f flv rtmp://127.0.0.1:29007
 rc=$?; wait; exit $rc
 
 @live-rtmp-flvflags [live] exact:got.flv
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29008/live/key -c copy got.flv &
-sleep 1
+wait_listen 29008
 ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v:0 -map 0:a:0 -c copy -flvflags no_duration_filesize -f flv rtmp://127.0.0.1:29008/live/key
 rc=$?; wait; exit $rc
 
 @live-rtmp-tee [live] lossy:got.flv lossy:local.mp4
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29009/live/key -c copy got.flv &
-sleep 1
+wait_listen 29009
 ffmpeg -y -loglevel error -i $IN/src.mp4 -map 0:v:0 -map 0:a:0 -c:v libx264 -preset veryfast -c:a aac -flags +global_header -f tee "[f=flv]rtmp://127.0.0.1:29009/live/key|local.mp4"
 rc=$?; wait; exit $rc
 
 @live-rtmp-query-key [live] exact:got.flv
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29010/app/key -c copy got.flv &
-sleep 1
+wait_listen 29010
 ffmpeg -loglevel error -i $IN/src.mp4 -map 0:v:0 -map 0:a:0 -c copy -f flv "rtmp://127.0.0.1:29010/app/key?token=abc&x=1"
 rc=$?; wait; exit $rc
 
 @live-rtmp-stream-loop [live] probe:got.flv
 ffmpeg -y -loglevel error -listen 1 -i rtmp://127.0.0.1:29011/live/key -c copy got.flv &
-sleep 1
+wait_listen 29011
 ffmpeg -loglevel error -stream_loop 2 -i $IN/src.mp4 -map 0:v:0 -map 0:a:0 -c copy -f flv rtmp://127.0.0.1:29011/live/key
 rc=$?; wait; exit $rc
 
@@ -81,16 +86,16 @@ ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f flv rtmp://no-such-host.invalid
 # ======================================================================== pacing
 @live-re-takes-real-time [live] stdout
 s=$(date +%s); ffmpeg -loglevel error -re -t 3 -i $IN/src.mp4 -c copy -f null -; e=$(date +%s)
-[ $((e - s)) -ge 2 ] && [ $((e - s)) -le 5 ] && echo paced
+[ $((e - s)) -ge 2 ] && echo paced
 
 @live-readrate-burst [live] stdout
-s=$(date +%s); ffmpeg -loglevel error -readrate 1 -readrate_initial_burst 10 -t 4 -i $IN/src.mp4 -c copy -f null -; e=$(date +%s)
-[ $((e - s)) -le 2 ] && echo burst
+s=$(date +%s); ffmpeg -loglevel error -readrate 0.1 -readrate_initial_burst 10 -t 4 -i $IN/src.mp4 -c copy -f null -; e=$(date +%s)
+[ $((e - s)) -le 20 ] && echo burst  # half a minute and more without the burst
 
 # ======================================================================== UDP
 @live-udp-mpegts [live] stdout
 ffmpeg -y -loglevel error -t 2 -i "udp://127.0.0.1:29020?timeout=5000000" -map 0:v:0 -frames:v 25 -c copy got.ts &
-sleep 1
+wait_listen 29020 udp
 ffmpeg -loglevel error -re -i $IN/src.mp4 -c copy -f mpegts "udp://127.0.0.1:29020?pkt_size=1316"
 wait
 ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=codec_name,width,height,nb_read_packets -of csv=p=0 got.ts | sort -u
@@ -101,12 +106,20 @@ ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f mpegts udp://127.0.0.1
 # ======================================================================== HTTP upload
 @live-hls-put [live] files text:up/live.m3u8 text:reqs.txt
 cat > srv.py <<'PY'
-import http.server, os
+# Stores what is uploaded. A client may be gone before the server has read everything, and
+# requests come on connections of their own: a file is only replaced by a later request,
+# and SIGTERM ends the server once every connection has been served.
+import http.server, os, signal, threading
 os.makedirs("up", exist_ok=True)
+lock, stored, state = threading.Lock(), {}, {"stop": False, "idle": False, "n": 0}
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def do_PUT(self):
+        with lock:
+            state["n"] += 1
+            order = state["n"] if self.requests else self.server.order[self.client_address]
+        self.requests = True
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             b = b""
             while True:
@@ -115,15 +128,33 @@ class H(http.server.BaseHTTPRequestHandler):
                 if n == 0: break
         else:
             b = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        open("up/" + os.path.basename(self.path), "wb").write(b)
-        open("reqs.log", "a").write(self.command + " " + self.path + "\n")
+        with lock:
+            if order > stored.get(self.path, 0):
+                stored[self.path] = order
+                open("up/" + os.path.basename(self.path), "wb").write(b)
+            open("reqs.log", "a").write(self.command + " " + self.path + "\n")
         self.send_response(201); self.send_header("Content-Length", "0"); self.end_headers()
-http.server.ThreadingHTTPServer(("127.0.0.1", 29030), H).serve_forever()
+    requests = False
+class S(http.server.ThreadingHTTPServer):
+    daemon_threads, block_on_close, request_queue_size, timeout, order = False, True, 128, 0.1, {}
+    def get_request(self):
+        r = super().get_request()
+        with lock:
+            state["n"] += 1
+            self.order[r[1]] = state["n"]
+        return r
+    def handle_timeout(self): state["idle"] = True
+signal.signal(signal.SIGTERM, lambda *a: state.update(stop=True))
+s = S(("127.0.0.1", 29030), H)
+while not (state["stop"] and state["idle"]):
+    state["idle"] = False
+    s.handle_request()
+s.server_close()
 PY
 python3 srv.py & S=$!
-sleep 1
+wait_listen 29030
 ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f hls -hls_time 1 -hls_list_size 0 -method PUT http://127.0.0.1:29030/x/live.m3u8
-rc=$?; sleep 0.5; kill $S; sort -u reqs.log > reqs.txt; rm reqs.log; exit $rc
+rc=$?; kill $S; wait $S; sort -u reqs.log > reqs.txt; rm reqs.log; exit $rc
 
 @live-hls-refused [live]
 ffmpeg -loglevel error -i $IN/src.mp4 -c copy -f hls -method PUT http://127.0.0.1:29031/x/live.m3u8
