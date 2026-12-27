@@ -686,8 +686,13 @@ impl<'a> MbEnc<'a> {
         };
 
         // ---- early skip: the prediction at the skip vector leaves no residual
+        let mut skip_cost = 0;
         if p.fast_pskip && pskip_ok {
             self.mc_block(0, 0, 16, 16, (f.refs[0][0], pskip), None);
+            if self.rd {
+                // SAFETY: the macroblock is inside both planes.
+                skip_cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) };
+            }
             if self.enc_luma_inter(md, false, true) == 0 && self.chroma_is_zero() {
                 self.set_motion_all(&skip_motion);
                 md.class = SKIP;
@@ -729,7 +734,7 @@ impl<'a> MbEnc<'a> {
         let mut all = Cands::default();
         all.push(best, INTER);
         // ---- smaller partitions, with the reference of the 16x16 winner
-        if p.p8x8 {
+        if p.p8x8 && best.cost > lambda * p.part_min[0] {
             let r16 = best.refi[0][0];
             // Blocks may prefer another picture than the whole macroblock does.
             let each = nref > 1 && p.rd_level >= 2;
@@ -796,7 +801,8 @@ impl<'a> MbEnc<'a> {
         }
         if self.rd {
             self.cost_sum += best.cost as u64;
-            self.decide_rd(md, &mut all, pskip_ok.then_some(&skip_motion), pskip);
+            let skip = (pskip_ok && self.near(skip_cost, best.cost)).then_some(&skip_motion);
+            self.decide_rd(md, &mut all, skip, pskip);
             return;
         }
         // ---- intra
@@ -869,6 +875,12 @@ impl<'a> MbEnc<'a> {
         ((d as u64) << 8) + ((self.lambda2 as u64 * c.bits as u64) >> 4)
     }
 
+    /// Is skipping, whose prediction is `skip` (SATD) away, a rival for a macroblock that
+    /// can be had for `best`?
+    fn near(&self, skip: u32, best: u32) -> bool {
+        skip as u64 * 64 <= best as u64 * self.f.p.skip_near as u64
+    }
+
     /// Choose between skip, intra and the inter candidates by rate-distortion cost, and
     /// leave the macroblock coded as the winner.
     fn decide_rd(&mut self, md: &mut MbData, cands: &mut Cands, skip: Option<&Motion>, pskip: Mv) {
@@ -890,7 +902,8 @@ impl<'a> MbEnc<'a> {
         }
         if level < 2 {
             self.enc_inter(md, &best, class, None, pskip);
-            if self.rd_cost(md) > win.0 {
+            // Without a rival there is nothing to compare.
+            if win.0 != u64::MAX && self.rd_cost(md) > win.0 {
                 if win.1 == 0 {
                     self.enc_skip(md, skip.unwrap());
                 } else {
@@ -899,7 +912,7 @@ impl<'a> MbEnc<'a> {
             }
         } else {
             let mut bi = (u64::MAX, best, class, false);
-            let near = best.cost.saturating_add(best.cost / 8);
+            let near = best.cost.saturating_add(best.cost / self.f.p.rd_near);
             for k in 0..cands.n {
                 let (m, class) = (cands.m[k], cands.class[k]);
                 if m.cost > near {
@@ -1302,7 +1315,7 @@ impl<'a> MbEnc<'a> {
         let least = lbest[0].3.min(lbest[1].3);
         // A list that is much worse for the macroblock hardly helps a part of it.
         let lists = [0, 1].map(|l| lbest[l].3 as u64 * 64 <= least as u64 * f.p.list_slack as u64);
-        if f.p.b8x8 && best.cost > lambda * 24 {
+        if f.p.b8x8 && best.cost > lambda * f.p.part_min[1] {
             let mv16 = [lbest[0].1, lbest[1].1];
             let mut m8 = Motion { part: PART_8X8, cost: lambda * 8, ..Default::default() };
             let mut mvs8 = [[[0i16; 2]; 4]; 2];
@@ -1345,7 +1358,8 @@ impl<'a> MbEnc<'a> {
         }
         if self.rd {
             self.cost_sum += best.cost.min(u32::MAX / 2) as u64;
-            self.decide_rd(md, &mut all, direct_ok.then_some(&direct), [0; 2]);
+            let skip = (direct_ok && self.near(d8.iter().sum(), best.cost)).then_some(&direct);
+            self.decide_rd(md, &mut all, skip, [0; 2]);
             return;
         }
         // ---- intra

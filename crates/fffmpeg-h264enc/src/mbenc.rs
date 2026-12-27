@@ -297,18 +297,24 @@ impl<'a> MbEnc<'a> {
             return None;
         }
         let mut best = (I16X16, c16.min(limit));
-        if p.i4x4 {
-            if let Some(c) = self.enc_i4x4(md, best.1) {
-                best = (I4X4, c);
-                if p.i8x8 {
-                    self.snapshot(md);
+        let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
+        for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
+            if class == I8X8 {
+                if !p.i8x8 {
+                    continue;
                 }
+            } else if !p.i4x4 || (first == I8X8 && best.1 <= self.lambda * p.i4_min.unwrap_or(0)) {
+                continue;
             }
-        }
-        if p.i8x8 {
-            if let Some(c) = self.enc_i8x8(md, best.1) {
-                best = (I8X8, c);
-            } else if best.0 == I4X4 {
+            // The second of them works where the first one's result is.
+            let kept = best.0 != I16X16;
+            if kept {
+                self.snapshot(md);
+            }
+            let cost = if class == I8X8 { self.enc_i8x8(md, best.1) } else { self.enc_i4x4(md, best.1) };
+            if let Some(c) = cost {
+                best = (class, c);
+            } else if kept {
                 self.restore(md);
             }
         }
