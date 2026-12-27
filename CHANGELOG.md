@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-27
 
 - Live streaming: `rtmp://` and `rtmps://` as output (publish), as input (play) and with `-listen 1`
   for one peer, so `-f flv rtmp://a.rtmp.youtube.com/live2/KEY` has something to connect with. H.264,
