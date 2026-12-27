@@ -18,6 +18,13 @@ pub struct MeBlock<'a> {
     /// Motion vector predictor (quarter samples).
     pub mvp: [i16; 2],
     pub lambda: u32,
+    /// SAD per sample above which the hexagon search is preceded by a wide one.
+    pub wide: u32,
+    /// The starting points are those of a good search of the whole macroblock: only
+    /// look around the best of them.
+    pub quick: bool,
+    /// Take the half-sample step by SAD and only the quarter-sample one by SATD.
+    pub hpel_sad: bool,
     /// Inclusive motion vector limits in quarter samples.
     pub lo: [i32; 2],
     pub hi: [i32; 2],
@@ -100,7 +107,7 @@ impl MeBlock<'_> {
         let (mut bx, mut by) = clampf(self.mvp);
         let mut bcost = self.cost_full(bx, by);
         // Neighbouring blocks mostly agree: every candidate is tried once.
-        let mut tried = [(bx, by); 12];
+        let mut tried = [(bx, by); 14];
         let mut n_tried = 1;
         for &c in cands {
             let (cx, cy) = clampf(c);
@@ -128,6 +135,7 @@ impl MeBlock<'_> {
                 }
             }};
         }
+        let (method, range) = if self.quick { (MeMethod::Dia, 4) } else { (method, range) };
         match method {
             MeMethod::Dia => {
                 let mut from = (bx, by);
@@ -147,7 +155,9 @@ impl MeBlock<'_> {
                 }
             }
             MeMethod::Hex | MeMethod::Umh => {
-                if method == MeMethod::Umh {
+                // Blocks that hardly any starting point predicts are worth a wide search.
+                let wide = bcost > (self.w * self.h) as u32 * self.wide;
+                if method == MeMethod::Umh || wide {
                     let mut best = (bx, by);
                     // Unsymmetrical cross.
                     let (cx, cy) = (bx, by);
@@ -209,8 +219,16 @@ impl MeBlock<'_> {
             return ([mx as i16, my as i16], self.cost_sub(mx, my, true, tmp));
         }
         // (The SAD at the whole-sample vector is known.)
-        let mut bcost = if satd { self.cost_sub(mx, my, true, tmp) } else { bcost };
+        let mut bcost = if satd && !self.hpel_sad { self.cost_sub(mx, my, true, tmp) } else { bcost };
+        let hsad = satd && self.hpel_sad;
+        if hsad {
+            bcost = self.cost_sub(mx, my, false, tmp);
+        }
         for (step, iters) in [(2, hpel_iters), (1, qpel_iters)] {
+            let satd = satd && !(hsad && step == 2);
+            if hsad && step == 1 {
+                bcost = self.cost_sub(mx, my, true, tmp);
+            }
             for _ in 0..iters {
                 let mut best = (mx, my);
                 for &(dx, dy) in &DIAMOND {

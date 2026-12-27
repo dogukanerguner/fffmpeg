@@ -52,6 +52,21 @@ pub struct FrameEnc<'a> {
     /// Context states the rate estimates of mode decision start from.
     pub ctx: &'a crate::cabac::States,
     pub env: crate::syntax::SliceEnv,
+    /// Implicit weights of the list 1 reference in bi-prediction, in 64ths,
+    /// `[list 0 index][list 1 index]`; empty: always 32.
+    pub weights: Vec<Vec<i32>>,
+}
+
+impl FrameEnc<'_> {
+    /// Weight of the list 1 prediction in 64ths when references `r0` and `r1` are combined.
+    #[inline(always)]
+    pub fn bipred_weight(&self, r0: i8, r1: i8) -> i32 {
+        if self.weights.is_empty() {
+            32
+        } else {
+            self.weights[r0 as usize][r1 as usize]
+        }
+    }
 }
 
 /// Lagrange multiplier for squared error against bits, times 16, by QP.
@@ -60,7 +75,7 @@ pub fn lambda2_tab() -> &'static [u32; 52] {
     T.get_or_init(|| {
         let mut t = [0u32; 52];
         for (qp, v) in t.iter_mut().enumerate() {
-            *v = (16.0 * 0.85 * crate::fmath::exp2((qp as f64 - 12.0) / 3.0)).round().max(1.0) as u32;
+            *v = (16.0 * 0.68 * crate::fmath::exp2((qp as f64 - 12.0) / 3.0)).round().max(1.0) as u32;
         }
         t
     })
@@ -79,12 +94,12 @@ pub struct Qp {
 pub fn qparams(qp: u8, intra: bool) -> Qp {
     let div6 = qp as u32 / 6;
     let shift = 15 + div6;
-    Qp { m: (qp % 6) as usize, div6, shift, bias: (1u32 << shift) / if intra { 3 } else { 6 } }
+    Qp { m: (qp % 6) as usize, div6, shift, bias: (1u32 << shift) / if intra { 3 } else { 4 } }
 }
 
 /// Weight of one squared quantiser step of error against bits (in 1/256 bit) for
 /// rate-distortion optimised quantisation: `Qstep^2 / lambda`.
-pub(crate) const RDOQ_K: u32 = 1900;
+pub(crate) const RDOQ_K: u32 = 2400;
 
 /// Saved luma state of a macroblock, to return to an earlier candidate.
 struct LumaSnap {
@@ -182,7 +197,7 @@ impl<'a> MbEnc<'a> {
             lambda: 1,
             lambda2: 1,
             rd: f.p.rd,
-            rdoq: f.p.trellis > 0,
+            rdoq: f.p.trellis > 1 || (f.p.trellis == 1 && f.p.rd_level < 2),
             tmp: Al([0; 1024]),
             snap: Box::new(LumaSnap {
                 px: [0; 256],
@@ -257,6 +272,7 @@ impl<'a> MbEnc<'a> {
         md.cbp = 0;
         match f.slice_type {
             SLICE_I => {
+                self.rdoq = f.p.trellis > 0;
                 let i16 = self.i16_decide();
                 let cost = self.encode_intra(md, i16, u32::MAX).unwrap_or(0);
                 self.cost_sum += cost as u64;

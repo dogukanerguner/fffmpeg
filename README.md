@@ -256,38 +256,61 @@ encoder). It is `-c:v libfffh264`, and the default software H.264 encoder of a b
 libx264 come first, OpenH264 (`-c:v libopenh264`) after it.
 
 It takes libx264's usual options: `-preset ultrafast … veryslow`, `-crf`, `-qp`, `-b:v`, `-maxrate` /
-`-bufsize`, `-g`, `-bf`, `-refs`, `-profile:v`, `-level`, `-tune`, `-threads`, `-force_key_frames`, and
-`-x264-params` for the parameters it has; others are errors. **The default preset is `veryfast`**, not
-`medium`. CRF values are on a scale close to libx264's but not the same: at CRF 23 the bit rate was
-0.6–1.7× libx264's, depending on the clip. The stream does not depend on the number of threads or the platform.
+`-bufsize`, `-pass 1` / `-pass 2` / `-passlogfile`, `-g`, `-bf`, `-refs`, `-profile:v`, `-level`, `-tune`,
+`-threads`, `-force_key_frames`, and `-x264-params` for the parameters it has; others are errors. The
+default preset is `medium` and the default CRF 23, as with libx264. The stream does not depend on the
+number of threads or the platform.
 
-Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, two-pass, weighted prediction, B pictures as
-references, partitions in B macroblocks. A 4:4:4 source is converted to 4:2:0.
+**CRF is on libx264's scale.** At the same preset and the same CRF (18, 23, 28, 33) the mean PSNR over 15
+clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, animation, screen
+captures) is within 0.05 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
+differ: the standard deviation is 0.33–0.41 dB from `veryfast` on, 0.6 dB for `superfast` and 0.8 dB for
+`ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
+up to 2 dB lower at CRF 18. The bit rate at the same CRF was 3–10 % lower on average (superfast 13 %, ultrafast
+33 %); with `medium` 0.68–1.11× for single clips. With `-tune ssim` and `-tune zerolatency` the match is looser.
 
-Bits needed for equal quality (BD-rate, four CRF / QP points, mean of seven 720p and 1080p clips: six
-natural, one drawn screen capture; negative is better). Overall PSNR / SSIM:
+**Bit rate and buffer.** With `-maxrate` / `-bufsize` every coded picture is checked against the buffer and
+coded again if it does not fit, so the buffer never runs empty. The statistics file of `-pass 1` is the
+encoder's own; one written by libx264 is refused. There is no HRD signalling and no filler data.
+
+Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, lossless coding, weighted prediction in P pictures (fades
+cost more than with libx264). A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
+are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
+
+Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15
+clips; negative is better), overall PSNR / SSIM:
+
+| `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` | `slower` | `veryslow` |
+|---|---|---|---|---|---|---|---|---|
+| −33 / −35 % | −13 / −10 % | −6 / −6 % | −2 / −4 % | +1 / −2 % | −3 / −3 % | −6 / −6 % | −9 / −7 % | −7 / −5 % |
+
+From `superfast` on, single clips range from −22 % to +14 %; the worst is an animated film with fades (+14 % PSNR, +20 % SSIM
+with `medium`). Against other references (mean of five 720p and 1080p clips, Linux x86-64):
 
 | | against OpenH264 | against x264 `veryfast` | against x264 `medium` | `medium -tune psnr` / `-tune ssim` |
 |---|---|---|---|---|
-| `ultrafast` | −15 % / −29 % | +13 % / +11 % | +22 % / +17 % | +36 % PSNR / +29 % SSIM |
-| `veryfast` (default) | −23 % / −35 % | +1 % / 0 % | +10 % / +6 % | +23 % PSNR / +17 % SSIM |
-| `medium` | −25 % / −37 % | −2 % / −3 % | +7 % / +3 % | +19 % PSNR / +14 % SSIM |
+| `ultrafast` | **+26 % / +26 %** | +64 % / +82 % | +71 % / +91 % | +96 % PSNR / +111 % SSIM |
+| `superfast` | −17 % / −27 % | +7 % / +7 % | +13 % / +10 % | +31 % PSNR / +23 % SSIM |
+| `veryfast` | −27 % / −35 % | −6 % / −6 % | −1 % / −4 % | +14 % PSNR / +7 % SSIM |
+| `medium` (default) | −29 % / −37 % | −10 % / −11 % | −6 % / −8 % | +8 % PSNR / +2 % SSIM |
+| `slow` | −32 % / −39 % | −13 % / −13 % | −9 % / −11 % | +4 % PSNR / −1 % SSIM |
 
-The default preset beat OpenH264 on each of the seven clips; `ultrafast` did not on one (a crowd of
-runners: 5 % more bits at equal PSNR, 19 % fewer at equal SSIM). libx264's slower presets remain
-clearly better: use it where size matters most.
+`ultrafast` uses the tools libx264's does (Constrained Baseline: no B pictures, no CABAC, no 8x8
+transform), so it needs more bits than OpenH264 on each of the clips; `superfast` and the slower presets
+needed fewer on each.
 
-Speed relative to OpenH264 (geometric mean of five of the clips, Linux x86-64 CI runners with 4 vCPU,
-CRF 25 against QP 27; above 1 is slower):
+Speed relative to OpenH264 (geometric mean of the same five clips on GitHub's 4 vCPU runners: AMD EPYC
+and Intel Xeon, and Neoverse N2 / V3; CRF 25 against QP 27, best of three; above 1 is slower), ours / x264:
 
-| | processor time, one thread | elapsed time, all threads |
-|---|---|---|
-| `ultrafast` | 1.22× | 0.95× |
-| `superfast` | 1.38× | 1.07× |
-| `veryfast` (default) | 1.97× (1.57–2.29×) | 1.49× |
-| `medium` | 2.51× | 2.05× |
-| x264 `veryfast` | 1.77× | 1.38× |
-| x264 `medium` | 4.46× | 3.46× |
+| | x86-64, one thread | x86-64, all threads | arm64, one thread | arm64, all threads |
+|---|---|---|---|---|
+| `ultrafast` | 1.35 / 0.62 | 1.04 / 0.56 | 1.15 / 0.79 | 0.87 / 0.71 |
+| `superfast` | 1.81 / 1.10 | 1.40 / 0.89 | 1.49 / 1.20 | 1.12 / 1.02 |
+| `veryfast` | 2.50 / 1.87 | 2.00 / 1.43 | 2.15 / 1.99 | 1.64 / 1.58 |
+| `faster` | 3.27 / 3.21 | 2.60 / 2.38 | 2.87 / 3.59 | 2.29 / 2.73 |
+| `fast` | 3.47 / 4.10 | 2.85 / 3.06 | 3.05 / 4.63 | 2.55 / 3.67 |
+| `medium` (default) | 5.34 / 4.78 | 4.31 / 3.66 | 4.61 / 5.65 | 3.70 / 4.46 |
+| `slow` | 8.61 / 7.18 | 7.11 / 5.54 | 7.68 / 8.43 | 5.91 / 6.90 |
 
 ### Things ffmpeg does not have
 
@@ -447,6 +470,8 @@ PSNR), and what was printed on stdout / stderr where scripts depend on it. A row
 where ffmpeg works, (b) the output differs materially, or (c) the stdout / stderr / exit-status contract
 differs. `tests/compat/known_failures.txt` lists the rows that fail today; `--check` makes the run fail on
 any row that is not in that list.
+`tests/compat/known_failures_no_x264.txt` has the rows that fail on top of these in a build without libx264, as the
+prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` writes as 4:2:0.
 
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|

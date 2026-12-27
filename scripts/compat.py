@@ -7,6 +7,7 @@ lines with both the system ffmpeg (the oracle) and fffmpeg, and compares the res
     python3 scripts/compat.py --category probe -v  # one category, print the differences
     python3 scripts/compat.py --check              # exit 1 on failures not listed in
                                                    # tests/compat/known_failures.txt
+    python3 scripts/compat.py --check --no-x264    # the same for a build without libx264
 
 Every case is a small shell script (tests/compat/corpus*.txt). It is run twice, in two
 empty directories, with a PATH on which `ffmpeg` / `ffprobe` are once the real tools and
@@ -52,6 +53,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORPUS_DIR = os.path.join(ROOT, "tests", "compat")
 KNOWN = os.path.join(ROOT, "tests", "compat", "known_failures.txt")
+KNOWN_NO_X264 = os.path.join(ROOT, "tests", "compat", "known_failures_no_x264.txt")
 MAKE_INPUTS = os.path.join(ROOT, "tests", "compat", "make_inputs.sh")
 
 # Modifiers that may follow the checks of a case.
@@ -567,11 +569,11 @@ def evaluate(tools, case, ra, rb):
     return "PASS", "", []
 
 
-def read_known():
-    """The ids in known_failures.txt with the reason behind each `#`."""
+def read_known(path):
+    """The ids in a list of known failures with the reason behind each `#`."""
     known = {}
-    if os.path.exists(KNOWN):
-        for line in open(KNOWN):
+    if os.path.exists(path):
+        for line in open(path):
             id_, _, why = line.partition("#")
             if id_.strip():
                 known[id_.strip()] = why.strip()
@@ -588,6 +590,10 @@ def main():
     ap.add_argument("-v", action="store_true", help="print the differences of failing cases")
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--check", action="store_true", help="exit 1 on failures that are not in known_failures.txt")
+    ap.add_argument("--no-x264", action="store_true",
+                    help="fffmpeg was built without libx264 (like the prebuilt binaries): --check also accepts "
+                         "known_failures_no_x264.txt, --write-known writes what that build adds to it")
+    ap.add_argument("--also-known", metavar="FILE", help="a further list of known failures for --check, e.g. of one machine")
     ap.add_argument("--write-known", action="store_true", help="rewrite known_failures.txt from this run")
     ap.add_argument("--json", help="write all results to this file")
     ap.add_argument("--reuse-oracle", action="store_true", help="keep the oracle's results of the previous run")
@@ -683,17 +689,28 @@ def main():
                     "script": c.script, "rc": [ra["rc"], rb["rc"]]} for c, s, k, m, ra, rb in results],
                   open(args.json, "w"), indent=1)
     failed = sorted(c.id for c, s, *_ in results if s != "PASS")
-    known = read_known()
-    if args.write_known:
+    known = read_known(KNOWN)
+    if args.no_x264:
+        extra = read_known(KNOWN_NO_X264)
+        if args.write_known:
+            with open(KNOWN_NO_X264, "w") as f:
+                f.write("# Corpus cases that differ from ffmpeg only in a build without libx264 (FFFMPEG_NO_X264=1, as\n"
+                        "# the prebuilt binaries are), on top of known_failures.txt, and why.\n"
+                        "# `python3 scripts/compat.py --no-x264 --write-known` rewrites the list and keeps the reasons.\n")
+                f.write("".join(f"{i}  # {extra.get(i) or 'reason not known yet'}\n" for i in failed if i not in known))
+        known = {**known, **extra}
+    elif args.write_known:
         with open(KNOWN, "w") as f:
             f.write("# Corpus cases that are known to differ from ffmpeg, and why (scripts/compat.py --check ignores them).\n"
                     "# `python3 scripts/compat.py --write-known` rewrites the list and keeps the reasons.\n")
             f.write("".join(f"{i}  # {known.get(i) or 'reason not known yet'}\n" for i in failed))
+    if args.also_known:
+        known = {**known, **read_known(args.also_known)}
     if args.check:
         new = [i for i in failed if i not in known]
         fixed = [c.id for c, s, *_ in results if s == "PASS" and c.id in known]
         if fixed:
-            print(f"now passing, remove from known_failures.txt: {' '.join(fixed)}")
+            print(f"now passing, remove from the known failures: {' '.join(fixed)}")
         if new:
             print(f"NEW FAILURES: {' '.join(new)}")
             return 1

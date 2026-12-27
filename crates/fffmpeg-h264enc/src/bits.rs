@@ -127,6 +127,19 @@ pub fn se_len(v: i32) -> u32 {
 }
 
 /// Append one NAL unit to `out`: start code or length prefix, header byte, and the
+/// Number of emulation prevention bytes [`write_nal`] will add to `rbsp`.
+pub fn escapes(rbsp: &[u8]) -> usize {
+    let (mut n, mut zeros) = (0, 0);
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            n += 1;
+            zeros = 0;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    n
+}
+
 /// RBSP with emulation prevention bytes inserted.
 pub fn write_nal(out: &mut Vec<u8>, annexb: bool, long_start: bool, ref_idc: u8, nal_type: u8, rbsp: &[u8]) {
     let start = out.len();

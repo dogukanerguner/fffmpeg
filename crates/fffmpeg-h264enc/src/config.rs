@@ -53,12 +53,17 @@ pub struct Params {
     pub bframes: usize,
     pub b_adapt: bool,
     pub b_pyramid: bool,
+    /// Weight bi-prediction by picture distance.
+    pub weightb: bool,
     pub keyint: usize,
     pub min_keyint: usize,
     /// Scene cut sensitivity (0 = off).
     pub scenecut: i32,
     pub rc: RateControl,
     pub vbv_maxrate: u64,
+    /// Two-pass encoding: bit 0 writes the statistics file, bit 1 reads it.
+    pub pass: u8,
+    pub stats: Option<String>,
     pub vbv_bufsize: u64,
     pub qmin: i32,
     pub qmax: i32,
@@ -71,12 +76,31 @@ pub struct Params {
     pub me_range: i32,
     /// Sub-sample refinement effort, 0..=9.
     pub subme: u8,
+    /// SAD per sample of the best starting point above which a block gets a wide search.
+    pub me_wide: u32,
     pub p8x8: bool,
     pub i4x4: bool,
     pub i8x8: bool,
     pub b8x8: bool,
     /// 0 off, 1 final encode, 2 everywhere.
     pub trellis: u8,
+    /// Search partitions only around the vectors found for the macroblock.
+    pub part_quick: bool,
+    /// Half-sample refinement by SAD.
+    pub hpel_sad: bool,
+    /// B partitions use a list when its 16x16 cost is within this many 64ths of the better one's.
+    pub list_slack: u32,
+    /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost.
+    pub rect_slack: u32,
+    /// The early skip test takes the residual of a 4x4 block for nothing when its SAD
+    /// is this many times the one that surely quantises to zero, and ...
+    pub skip_sad: u32,
+    /// ... of the macroblock when its decimation score is below this.
+    pub skip_score: u32,
+    /// How much of the mode decision is made by rate-distortion cost (with `rd`):
+    /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
+    /// transform sizes; 3 also the motion vectors.
+    pub rd_level: u8,
     pub deblock: bool,
     pub deblock_alpha: i32,
     pub deblock_beta: i32,
@@ -87,6 +111,8 @@ pub struct Params {
     /// Frames of look-ahead used for frame type decisions and rate control.
     pub lookahead: usize,
     pub mbtree: bool,
+    /// Added to CRF to put it on libx264's scale (measured per preset).
+    pub crf_offset: f64,
     pub psy: bool,
     /// Packets are Annex B with in-band parameter sets (else length-prefixed NALs).
     pub annexb: bool,
@@ -207,13 +233,14 @@ const NO_EFFECT: [&str; 15] = [
 
 /// Parameter names of `x264-params` / `x264opts` that name one of our options, and
 /// their ffmpeg spelling.
-const X264_NAMES: [(&str, &str); 50] = [
+const X264_NAMES: [(&str, &str); 51] = [
     ("keyint", "g"),
     ("min-keyint", "keyint_min"),
     ("scenecut", "sc_threshold"),
     ("bframes", "bf"),
     ("b-adapt", "b_strategy"),
     ("b-pyramid", "b-pyramid"),
+    ("weightb", "weightb"),
     ("ref", "refs"),
     ("frameref", "refs"),
     ("deblock", "deblock"),
@@ -261,7 +288,7 @@ const X264_NAMES: [(&str, &str); 50] = [
 ];
 
 /// Parameters x264 knows and this encoder has no counterpart for.
-const X264_NO_EFFECT: [&str; 34] = [
+const X264_NO_EFFECT: [&str; 33] = [
     "annexb",
     "b-bias",
     "bluray-compat",
@@ -276,7 +303,6 @@ const X264_NO_EFFECT: [&str; 34] = [
     "dct-decimate",
     "direct",
     "fps",
-    "fullrange",
     "intra-refresh",
     "log",
     "lookahead-threads",
@@ -314,6 +340,7 @@ fn merge_x264_strings(from: &Options, to: &mut Options) -> Result<()> {
             match key {
                 "no-deblock" => to.set("no-deblock", value),
                 "nf" => to.set("no-deblock", value),
+                "fullrange" => to.set("color_range", if matches!(value, "1" | "on" | "true") { "pc" } else { "tv" }),
                 "cabac" => to.set("coder", if matches!(value, "0" | "false" | "no") { "cavlc" } else { "cabac" }),
                 "keyint" if value == "infinite" => to.set("g", "1000000000"),
                 "min-keyint" | "scenecut" | "level" if value == "auto" => {}
@@ -361,10 +388,10 @@ impl Params {
             return Err(Error::unsupported(format!("libfffh264: {width}x{height} is larger than 8192x8192")));
         }
         match cfg.params.pix_fmt {
-            None | Some(PixelFormat::Yuv420p) => {}
+            None | Some(PixelFormat::Yuv420p | PixelFormat::Gray8) => {}
             Some(f) => {
                 return Err(Error::unsupported(format!(
-                    "libfffh264: pixel format {f} is not supported (only yuv420p); add -pix_fmt yuv420p"
+                    "libfffh264: pixel format {f} is not supported (only yuv420p, and gray coded as yuv420p); add -pix_fmt yuv420p"
                 )))
             }
         }
@@ -394,8 +421,8 @@ impl Params {
             Rational::new(fps.den, fps.num)
         };
 
-        // The default is the slowest preset that stays near OpenH264's speed.
-        let preset = opt(o, &["preset"]).unwrap_or("veryfast").to_ascii_lowercase();
+        // As with libx264.
+        let preset = opt(o, &["preset"]).unwrap_or("medium").to_ascii_lowercase();
         let pi = PRESETS
             .iter()
             .position(|p| *p == preset)
@@ -432,25 +459,30 @@ impl Params {
             sar: cfg.params.sar,
             profile: Profile::High,
             level_idc: 0,
-            cabac: true,
-            t8x8: true,
+            // The tools of ultrafast and superfast are those libx264 has there: ultrafast is a
+            // Constrained Baseline stream.
+            cabac: pi > 0,
+            t8x8: pi > 0,
             refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
-            bframes: [3, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
+            bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
             b_adapt: pi >= 2,
-            b_pyramid: false,
+            b_pyramid: true,
+            weightb: true,
             keyint: 250,
             min_keyint: 25,
-            scenecut: 40,
+            scenecut: if pi == 0 { 0 } else { 40 },
             rc: RateControl::Crf(23.0),
             vbv_maxrate: 0,
+            pass: 0,
+            stats: None,
             vbv_bufsize: 0,
             qmin: 0,
             qmax: 51,
             ip_factor: 1.4,
             pb_factor: 1.3,
             qcomp: 0.6,
-            aq_strength: 1.0,
-            chroma_qp_offset: 0,
+            aq_strength: if pi == 0 { 0.0 } else { 1.0 },
+            chroma_qp_offset: if psy && pi >= 4 { -2 } else { 0 },
             me: [
                 MeMethod::Dia,
                 MeMethod::Dia,
@@ -465,20 +497,34 @@ impl Params {
             ][pi],
             me_range: [4, 16, 16, 16, 16, 16, 16, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
+            part_quick: pi < 6,
+            hpel_sad: pi < 6,
+            list_slack: if pi < 5 {
+                77
+            } else if pi == 5 {
+                96
+            } else {
+                1 << 20
+            },
+            rect_slack: if pi < 6 { 66 } else { 72 },
+            me_wide: [255, 255, 12, 10, 8, 8, 6, 4, 4, 4][pi],
             p8x8: pi >= 1,
             i4x4: true,
             i8x8: true,
-            b8x8: pi >= 5,
-            // Measured: 2 % better in PSNR, 1 % worse in SSIM for a third more time, so opt-in only.
-            trellis: 0,
+            b8x8: pi >= 1,
+            trellis: [0, 0, 0, 0, 0, 1, 1, 2, 2, 2][pi],
+            skip_sad: if pi < 2 { 3 } else { 1 },
+            skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
             deblock_alpha: 0,
             deblock_beta: 0,
             fast_pskip: true,
             rd: pi >= 2,
+            rd_level: [0, 0, 1, 1, 1, 2, 3, 3, 3, 3][pi],
             threads: 0,
             lookahead: [5, 10, 10, 20, 30, 40, 50, 60, 60, 60][pi],
-            mbtree: true,
+            mbtree: pi > 1,
+            crf_offset: [5.8, 5.8, 5.8, 4.85, 4.7, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
             psy,
             annexb: !cfg.global_header,
             aud: false,
@@ -507,6 +553,9 @@ impl Params {
         if let Some(v) = opt(o, &["b-pyramid", "b_pyramid"]) {
             p.b_pyramid = !matches!(v, "none" | "0" | "false");
         }
+        if let Some(v) = flag(o, &["weightb"])? {
+            p.weightb = v;
+        }
         if let Some(v) = num::<usize>(o, &["g", "keyint"])? {
             p.keyint = v.max(1);
         }
@@ -532,9 +581,14 @@ impl Params {
             p.qcomp = v.clamp(0.0, 1.0);
         }
         if let Some(v) = num::<i32>(o, &["aq-mode", "aq_mode"])? {
-            if v == 0 {
-                p.aq_strength = 0.0;
-            }
+            // Where the preset has it off, a mode switches it on.
+            p.aq_strength = if v == 0 {
+                0.0
+            } else if p.aq_strength == 0.0 {
+                1.0
+            } else {
+                p.aq_strength
+            };
         }
         if let Some(v) = num::<f32>(o, &["aq-strength", "aq_strength"])? {
             p.aq_strength = v.clamp(0.0, 3.0);
@@ -652,11 +706,26 @@ impl Params {
             p.lookahead = 0;
             p.mbtree = false;
         }
-        if p.bframes == 0 {
-            p.b_pyramid = false;
-        }
         if p.keyint == 1 {
             p.bframes = 0;
+        }
+        p.b_pyramid &= p.bframes >= 2;
+        // The decoded picture buffer holds 16 pictures, one of them the referenced B.
+        p.refs = p.refs.min(16 - p.b_pyramid as usize);
+        p.weightb &= p.bframes > 0;
+        if !p.mbtree {
+            // Measured with superfast and ultrafast, and with zerolatency (no B pictures).
+            p.crf_offset = match (p.aq_strength > 0.0, p.bframes > 0) {
+                (true, true) => 0.0,
+                (true, false) if pi < 2 => 1.2,
+                (true, false) => 2.0,
+                (false, true) => 2.8,
+                (false, false) => 4.0,
+            };
+        }
+        // Signal the lowest profile that has the tools in use, like libx264.
+        if !p.t8x8 {
+            p.profile = if p.cabac || p.bframes > 0 { Profile::Main } else { Profile::Baseline };
         }
 
         // ---- rate control
@@ -679,6 +748,14 @@ impl Params {
         } else {
             RateControl::Crf(23.0)
         };
+        if matches!(p.rc, RateControl::Crf(0.0) | RateControl::Cqp(0)) {
+            warn_once(String::from(
+                "[libfffh264] CRF 0 and QP 0 are lossless with libx264; this encoder has no lossless mode and uses its finest quantiser. For a lossless file use -c:v ffv1.",
+            ));
+            // Every picture at the finest quantiser.
+            p.rc = RateControl::Cqp(0);
+            p.pb_factor = 1.0;
+        }
         p.vbv_maxrate = bitrate(o, &["maxrate", "vbv-maxrate"])?.unwrap_or(0);
         p.vbv_bufsize = bitrate(o, &["bufsize", "vbv-bufsize"])?.unwrap_or(0);
         if (p.vbv_maxrate > 0) != (p.vbv_bufsize > 0) {
@@ -697,8 +774,25 @@ impl Params {
                 RateControl::Crf(_) => {}
             }
         }
-        if o.contains("pass") || o.contains("stats") {
-            return Err(Error::unsupported("libfffh264: two-pass encoding is not supported"));
+        if let Some(v) = num::<u8>(o, &["pass"])? {
+            if !(1..=3).contains(&v) {
+                return Err(Error::arg(format!("libfffh264: pass must be 1, 2 or 3 (got {v})")));
+            }
+            if v & 2 != 0 && !matches!(p.rc, RateControl::Abr(_)) {
+                return Err(Error::arg("libfffh264: the second pass needs a bitrate (-b:v)"));
+            }
+            p.pass = v;
+            p.stats = Some(opt(o, &["stats"]).unwrap_or("ffmpeg2pass-0.log").to_string());
+            if v == 1 && flag(o, &["fastfirstpass", "fast-firstpass"])?.unwrap_or(true) {
+                // The first pass is there for the relative sizes of the pictures.
+                p.refs = 1;
+                p.subme = p.subme.min(2);
+                p.trellis = 0;
+                p.rd_level = p.rd_level.min(1);
+                p.me = if p.me == MeMethod::Umh { MeMethod::Hex } else { p.me };
+                p.me_wide = p.me_wide.max(12);
+                p.skip_score = p.skip_score.max(3);
+            }
         }
 
         // ---- colour
@@ -749,7 +843,9 @@ impl Params {
             ColorMatrix::Bt2020 => 9,
             ColorMatrix::Unspecified => 2,
         };
-        p.full_range = c.range == ColorRange::Full;
+        // Gray is full range unless it says otherwise.
+        p.full_range = c.range == ColorRange::Full
+            || (cfg.params.pix_fmt == Some(PixelFormat::Gray8) && c.range == ColorRange::Unspecified);
 
         // ---- threads
         let threads = num::<usize>(o, &["threads"])?.unwrap_or(cfg.threads);

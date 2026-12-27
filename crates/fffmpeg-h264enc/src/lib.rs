@@ -9,31 +9,32 @@
 //! * 8-bit 4:2:0 progressive video, Constrained Baseline, Main and High profile,
 //!   Annex B or length-prefixed output with `avcC` extradata, VUI with timing,
 //!   sample aspect ratio and colour description.
-//! * I, P and B pictures; CABAC and CAVLC; the 4x4 and the 8x8 transform; every intra
-//!   prediction mode (16x16, 8x8, 4x4, chroma); inter partitions down to 8x8 in P
-//!   pictures; quarter-sample motion (diamond, hexagon or uneven multi-hexagon search
-//!   and sub-sample refinement); several reference pictures; P skip and spatial direct
-//!   prediction; the in-loop deblocking filter.
-//! * Constant quantiser (`qp`), constant rate factor (`crf`), average bitrate (`b`)
-//!   and a VBV-constrained mode (`maxrate` + `bufsize`); rate-distortion mode decision;
+//! * I, P and B pictures, the middle one of two or more B pictures as a reference
+//!   (pyramid); CABAC and CAVLC; the 4x4 and the 8x8 transform; every intra prediction
+//!   mode (16x16, 8x8, 4x4, chroma); inter partitions down to 8x8 in P and B pictures;
+//!   quarter-sample motion (diamond, hexagon or uneven multi-hexagon search and
+//!   sub-sample refinement); several reference pictures; P skip and spatial direct
+//!   prediction; implicit weighted biprediction; the in-loop deblocking filter.
+//! * Constant quantiser (`qp`), constant rate factor (`crf`, on libx264's scale), average
+//!   bitrate (`b`) in one pass or two (`pass`, `stats`), and a buffer that is never
+//!   violated (`maxrate` + `bufsize`): every coded picture is measured against the buffer
+//!   and coded again if it does not fit. Rate-distortion mode decision and quantisation;
 //!   variance adaptive quantisation; a half-resolution look-ahead with scene-cut
 //!   detection, adaptive B picture placement and macroblock-tree quantiser
 //!   propagation; `g`, `keyint_min`, `sc_threshold`.
-//! * Presets `ultrafast` … `veryslow` (the default is `veryfast`, not `medium` as with
-//!   libx264), `profile`, `level`, `tune=zerolatency`, `force_key_frames`,
-//!   `x264-params` / `x264opts` for the parameters that exist here.
+//! * Presets `ultrafast` … `veryslow`, `medium` by default as with libx264; `profile`,
+//!   `level`, `tune=zerolatency`, `force_key_frames`, `x264-params` / `x264opts` for the
+//!   parameters that exist here. `ultrafast` writes a Constrained Baseline stream.
 //! * Threads: macroblock rows of a picture are analysed as a wavefront, entropy coding
 //!   runs beside deblocking and reference interpolation. The stream is the same for
 //!   every thread count and on every platform.
 //!
 //! ## What it does not do
 //!
-//! Interlaced coding, 4:2:2 / 4:4:4 / high bit depth, B pictures as references
-//! (pyramid), weighted prediction, partitions inside B macroblocks (16x16 only),
-//! temporal direct prediction, several slices per picture, two-pass rate control.
-//! `trellis=1` (rate-distortion optimised quantisation) exists but is off in every
-//! preset: it gains about 2 % in PSNR, loses 1 % in SSIM and costs a third more time.
-//! The presets above `faster` mostly search more and gain little.
+//! Interlaced coding, 4:2:2 / 4:4:4 / high bit depth, weighted prediction in P pictures
+//! (fades cost more than they need to), partitions below 8x8 in inter macroblocks,
+//! temporal direct prediction, several slices per picture, HRD signalling and filler data
+//! (`nal-hrd`).
 //!
 //! ## `unsafe`
 //!
@@ -79,14 +80,14 @@ use fffmpeg_core::{CodecDesc, CodecId, PixelFormat, Registry};
 
 /// Priority among the H.264 encoders: below `libx264` (20) and the hardware encoder
 /// (10), above `libopenh264` (0). It is the default software encoder of a build without
-/// libx264: on every clip measured its default preset (`veryfast`) needs fewer bits than
-/// OpenH264 at equal PSNR and SSIM, in about twice OpenH264's processor time.
+/// libx264: on every clip measured `superfast` and the slower presets need fewer bits than
+/// OpenH264 at equal PSNR and SSIM (`ultrafast` needs more).
 pub const PRIORITY: i32 = 5;
 
 pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
         encoder: Some(make_encoder),
-        pix_fmts: &[PixelFormat::Yuv420p],
+        pix_fmts: &[PixelFormat::Yuv420p, PixelFormat::Gray8],
         priority: PRIORITY,
         ..CodecDesc::new(
             CodecId::H264,

@@ -113,7 +113,7 @@ impl LowRes {
                                 ss as f32 - (s as f32 * s as f32) / (n * n) as f32
                             };
                             let v = var(&pic.y, x, y, 16) + var(&pic.u, x / 2, y / 2, 8) + var(&pic.v, x / 2, y / 2, 8);
-                            energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 16.0) as f64) as f32);
+                            energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 1.0) as f64) as f32);
                         }
                     }
                 }
@@ -126,9 +126,9 @@ impl LowRes {
             }
         }
         if aq {
-            let mean = energy.iter().sum::<f32>() / energy.len() as f32;
+            // Coarser where the picture is busy, finer where it is flat (values measured).
             for e in energy.iter_mut() {
-                *e = (0.9 * (*e - mean)).clamp(-6.0, 6.0);
+                *e = (0.8 * (*e - 6.4)).clamp(-12.0, 8.0);
             }
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
@@ -446,37 +446,52 @@ pub fn estimate(
     }
 }
 
-/// Macroblock tree: add to `out[list]` what the picture described by `est` (with intra
-/// costs `intra` and its own incoming amounts `prop_in`) takes from its references.
-pub fn propagate(
-    est: &Est,
-    intra: &[u16],
-    prop_in: Option<&[f32]>,
-    mut out: [Option<&mut [f32]>; 2],
-    mb_w: usize,
-    mb_h: usize,
-) {
+/// One picture's part in the macroblock tree.
+pub struct Flow<'a> {
+    pub est: &'a Est,
+    pub intra: &'a [u16],
+    /// Adaptive quantisation offsets: finely quantised blocks carry more information.
+    pub aq: Option<&'a [f32]>,
+    /// What later pictures take from this one.
+    pub prop_in: Option<&'a [f32]>,
+    /// `est` predicts from the previous picture only, and stands in for the prediction
+    /// of a B picture whose references are this many times as far away.
+    pub scaled: Option<[i32; 2]>,
+}
+
+/// Information in a macroblock that is quantised `aq` steps coarser than the picture.
+#[inline(always)]
+pub fn aq_weight(aq: Option<&[f32]>, i: usize) -> f32 {
+    aq.map_or(1.0, |a| crate::fmath::exp2(-a[i] as f64 / 6.0) as f32)
+}
+
+/// Macroblock tree: add to `out[list]` what the picture takes from its references.
+pub fn propagate(f: &Flow, mut out: [Option<&mut [f32]>; 2], mb_w: usize, mb_h: usize) {
     for my in 0..mb_h {
         for mx in 0..mb_w {
             let i = my * mb_w + mx;
-            let mode = est.mode[i];
+            let mode = f.est.mode[i];
             if mode == 0 {
                 continue;
             }
-            let ic = intra[i].max(1) as f32;
-            let c = (est.mb_cost[i] as f32).min(ic);
-            let amount = (ic + prop_in.map_or(0.0, |p| p[i])) * (ic - c) / ic;
+            let ic = f.intra[i].max(1) as f32;
+            let c = (f.est.mb_cost[i] as f32).min(ic);
+            let amount = (ic * aq_weight(f.aq, i) + f.prop_in.map_or(0.0, |p| p[i])) * (ic - c) / ic;
             if amount <= 0.0 {
                 continue;
             }
+            let mode = if f.scaled.is_some() { 3 } else { mode };
             let amount = if mode == 3 { amount * 0.5 } else { amount };
             for l in 0..2 {
                 if mode & (1 << l) == 0 {
                     continue;
                 }
                 let Some(o) = out[l].as_deref_mut() else { continue };
-                let mv = est.mv[l][i];
-                let (x, y) = (mx as i32 * 16 + mv[0] as i32, my as i32 * 16 + mv[1] as i32);
+                let mv = match f.scaled {
+                    Some(d) => f.est.mv[0][i].map(|v| v as i32 * d[l]),
+                    None => f.est.mv[l][i].map(|v| v as i32),
+                };
+                let (x, y) = (mx as i32 * 16 + mv[0], my as i32 * 16 + mv[1]);
                 let (bx, by, fx, fy) = (x >> 4, y >> 4, (x & 15) as f32, (y & 15) as f32);
                 for (dx, dy, wgt) in [
                     (0, 0, (16.0 - fx) * (16.0 - fy)),

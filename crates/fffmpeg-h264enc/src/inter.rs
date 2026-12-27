@@ -24,6 +24,38 @@ pub(crate) struct Motion {
     pub cost: u32,
 }
 
+/// The inter candidates of a macroblock.
+#[derive(Default)]
+pub(crate) struct Cands {
+    m: [Motion; 6],
+    class: [u8; 6],
+    n: usize,
+}
+
+impl Cands {
+    fn push(&mut self, m: Motion, class: u8) {
+        (self.m[self.n], self.class[self.n]) = (m, class);
+        self.n += 1;
+    }
+    /// The one with the lowest cost, the first of equals.
+    fn best(&self) -> (Motion, u8) {
+        let k = (0..self.n).min_by_key(|&k| self.m[k].cost).expect("a candidate");
+        (self.m[k], self.class[k])
+    }
+}
+
+impl Motion {
+    /// Does partition `i` predict from `list`?
+    #[inline(always)]
+    fn uses(&self, list: usize, i: usize) -> bool {
+        match self.pred[i] {
+            PRED_BI => true,
+            PRED_DIRECT => self.refi[list][i] >= 0,
+            p => p as usize == list,
+        }
+    }
+}
+
 #[inline(always)]
 fn median(a: i16, b: i16, c: i16) -> i16 {
     a.max(b).min(a.min(b).max(c))
@@ -36,6 +68,11 @@ fn ref_bits(r: usize, nref: usize) -> u32 {
         2 => 1,
         _ => ue_len(r as u32),
     }
+}
+
+#[inline(always)]
+fn mvd_bits(mv: Mv, mvp: Mv) -> u32 {
+    crate::bits::se_len(mv[0] as i32 - mvp[0] as i32) + crate::bits::se_len(mv[1] as i32 - mvp[1] as i32)
 }
 
 impl<'a> MbEnc<'a> {
@@ -132,8 +169,7 @@ impl<'a> MbEnc<'a> {
         for i in 0..np {
             let (x4, y4, w4, h4) = part_geom(m.part, i);
             for list in 0..2 {
-                let used = m.pred[i] == PRED_BI || m.pred[i] as usize == list;
-                if used {
+                if m.uses(list, i) {
                     self.set_motion(list, x4, y4, w4, h4, m.refi[list][i], m.mv[list][i]);
                 } else {
                     self.set_motion(list, x4, y4, w4, h4, -1, [0; 2]);
@@ -144,7 +180,8 @@ impl<'a> MbEnc<'a> {
 
     /// Motion compensated prediction of one block into the reconstruction planes
     /// (luma and both chroma planes). `x`, `y`, `w`, `h` in luma samples within the
-    /// macroblock; `r1` adds a second reference for bi-prediction.
+    /// macroblock; `r1` adds a second reference for bi-prediction, with its weight in
+    /// 64ths (32: the plain average).
     pub(crate) fn mc_block(
         &mut self,
         x: usize,
@@ -152,7 +189,7 @@ impl<'a> MbEnc<'a> {
         w: usize,
         h: usize,
         r0: (&Recon, Mv),
-        r1: Option<(&Recon, Mv)>,
+        r1: Option<(&Recon, Mv, i32)>,
     ) {
         let f = self.f;
         let (px, py) = ((self.mbx * 16 + x) as i32, (self.mby * 16 + y) as i32);
@@ -164,13 +201,13 @@ impl<'a> MbEnc<'a> {
             let (mv, r) = (r0.1, r0.0);
             match r1 {
                 None => mc_luma(r, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, dst, self.rs),
-                Some((rb, mvb)) => {
+                Some((rb, mvb, wt)) => {
                     // Straight from the planes where the positions are full or half
                     // sample ones.
                     let t = self.tmp.0.as_mut_ptr();
                     let (a, sa) = ref_ptr(r, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, t);
                     let (b, sb) = ref_ptr(rb, px * 4 + mvb[0] as i32, py * 4 + mvb[1] as i32, w, h, t.add(256));
-                    pixel::avg2(dst, self.rs, a, sa, b, sb, w, h);
+                    self.bipred(dst, self.rs, a, sa, b, sb, w, h, wt);
                 }
             }
             // Chroma: eighth-sample bilinear interpolation.
@@ -186,12 +223,74 @@ impl<'a> MbEnc<'a> {
                 let src =
                     (if pl == 0 { &r.u } else { &r.v }).at(cx + (mv[0] >> 3) as isize, cy + (mv[1] >> 3) as isize);
                 (f.dsp.put_chroma[wi])(dst, src, cs, ch as i32, (mv[0] & 7) as i32, (mv[1] & 7) as i32);
-                if let Some((rb, mvb)) = r1 {
+                if let Some((rb, mvb, wt)) = r1 {
                     let src = (if pl == 0 { &rb.u } else { &rb.v })
                         .at(cx + (mvb[0] >> 3) as isize, cy + (mvb[1] >> 3) as isize);
-                    (f.dsp.avg_chroma[wi])(dst, src, cs, ch as i32, (mvb[0] & 7) as i32, (mvb[1] & 7) as i32);
+                    let (mx, my) = ((mvb[0] & 7) as i32, (mvb[1] & 7) as i32);
+                    if wt == 32 {
+                        (f.dsp.avg_chroma[wi])(dst, src, cs, ch as i32, mx, my);
+                    } else {
+                        // The second prediction is made in place of the first.
+                        let (mut first, mut second) = (Al([0u8; 64]), Al([0u8; 64]));
+                        let (u, t) = (first.0.as_mut_ptr(), second.0.as_mut_ptr());
+                        pixel::copy(u, 8, dst, self.rsc, cw, ch);
+                        (f.dsp.put_chroma[wi])(dst, src, cs, ch as i32, mx, my);
+                        pixel::copy(t, 8, dst, self.rsc, cw, ch);
+                        (f.dsp.biweight[wi + 1])(u, t, 8, ch as i32, 5, 64 - wt, wt, 0);
+                        pixel::copy(dst, self.rsc, u, 8, cw, ch);
+                    }
                 }
             }
+        }
+    }
+
+    /// Combine two luma predictions; `wt` is the weight of the second in 64ths.
+    ///
+    /// # Safety
+    /// All pointers must be valid for `h` rows of `w` samples.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    unsafe fn bipred(
+        &self,
+        dst: *mut u8,
+        ds: usize,
+        a: *const u8,
+        sa: usize,
+        b: *const u8,
+        sb: usize,
+        w: usize,
+        h: usize,
+        wt: i32,
+    ) {
+        // SAFETY: guaranteed by the caller; the scratch blocks hold 16x16 samples.
+        unsafe {
+            if wt == 32 {
+                pixel::avg2(dst, ds, a, sa, b, sb, w, h);
+                return;
+            }
+            let (mut p, mut q) = (Al([0u8; 256]), Al([0u8; 256]));
+            pixel::copy(p.0.as_mut_ptr(), 16, a, sa, w, h);
+            pixel::copy(q.0.as_mut_ptr(), 16, b, sb, w, h);
+            (self.f.dsp.biweight[(w == 8) as usize])(p.0.as_mut_ptr(), q.0.as_ptr(), 16, h as i32, 5, 64 - wt, wt, 0);
+            pixel::copy(dst, ds, p.0.as_ptr(), 16, w, h);
+        }
+    }
+
+    /// SATD of a bi-predicted luma block (`x`, `y`, `w`, `h` in samples within the
+    /// macroblock) with reference indices `r` and vectors `mv`.
+    fn bi_satd(&mut self, x: usize, y: usize, w: usize, h: usize, r: [i8; 2], mv: [Mv; 2]) -> u32 {
+        let f = self.f;
+        let (px, py) = ((self.mbx * 16 + x) as i32 * 4, (self.mby * 16 + y) as i32 * 4);
+        let wt = f.bipred_weight(r[0], r[1]);
+        // SAFETY: as in `mc_block`; `tmp` holds four 16x16 blocks.
+        unsafe {
+            let t = self.tmp.0.as_mut_ptr();
+            let (ra, rb) = (f.refs[0][r[0] as usize], f.refs[1][r[1] as usize]);
+            let (a, sa) = ref_ptr(ra, px + mv[0][0] as i32, py + mv[0][1] as i32, w, h, t);
+            let (b, sb) = ref_ptr(rb, px + mv[1][0] as i32, py + mv[1][1] as i32, w, h, t.add(256));
+            let d = t.add(512);
+            self.bipred(d, 16, a, sa, b, sb, w, h, wt);
+            pixel::satd(self.src[0].add(y * self.ss + x), self.ss, d, 16, w, h)
         }
     }
 
@@ -206,10 +305,15 @@ impl<'a> MbEnc<'a> {
         for i in 0..np {
             let (x4, y4, w4, h4) = part_geom(m.part, i);
             let get = |l: usize| (f.refs[l][m.refi[l][i] as usize], m.mv[l][i]);
-            match m.pred[i] {
-                PRED_L0 => self.mc_block(x4 * 4, y4 * 4, w4 * 4, h4 * 4, get(0), None),
-                PRED_L1 => self.mc_block(x4 * 4, y4 * 4, w4 * 4, h4 * 4, get(1), None),
-                _ => self.mc_block(x4 * 4, y4 * 4, w4 * 4, h4 * 4, get(0), Some(get(1))),
+            let (x, y, w, h) = (x4 * 4, y4 * 4, w4 * 4, h4 * 4);
+            match (m.uses(0, i), m.uses(1, i)) {
+                (true, false) => self.mc_block(x, y, w, h, get(0), None),
+                (false, _) => self.mc_block(x, y, w, h, get(1), None),
+                _ => {
+                    let ((ra, mva), (rb, mvb)) = (get(0), get(1));
+                    let wt = f.bipred_weight(m.refi[0][i], m.refi[1][i]);
+                    self.mc_block(x, y, w, h, (ra, mva), Some((rb, mvb, wt)))
+                }
             }
         }
     }
@@ -226,9 +330,11 @@ impl<'a> MbEnc<'a> {
         let mut nzmask = 0u16;
         let mut total = 0u32;
         let mut score8 = [0u32; 4];
+        // Rate-distortion optimised quantisation has already dropped what is not worth it.
+        let dec8 = if self.rdoq { 0 } else { 4 };
         let (zs4, zs8) = (f.qt.zsad4[self.qp as usize], f.qt.zsad8[self.qp as usize]);
-        // For the skip test it is enough that they very likely do.
-        let zq = if dry { zs4 * 3 } else { zs4 };
+        // For the skip test of the fastest presets it is enough that they very likely do.
+        let zq = if dry { zs4 * f.p.skip_sad } else { zs4 };
         // SAD of the four 8x8 quadrants: small ones are known to quantise to nothing.
         let mut sad8 = [0u32; 4];
         for (b, s) in sad8.iter_mut().enumerate() {
@@ -278,7 +384,7 @@ impl<'a> MbEnc<'a> {
                     lv[k] = c.0[ZIGZAG8[k] as usize];
                 }
                 score8[b] = decimate_score(lv, &DECIMATE8);
-                if score8[b] < 4 {
+                if score8[b] < dec8 {
                     lv.fill(0);
                     score8[b] = 0;
                 } else {
@@ -321,7 +427,7 @@ impl<'a> MbEnc<'a> {
                     }
                 }
                 if any {
-                    if score < 4 {
+                    if score < if dry { f.p.skip_score * 2 / 3 } else { dec8 } {
                         if !dry {
                             md.luma[64 * b..64 * b + 64].fill(0);
                         }
@@ -329,13 +435,13 @@ impl<'a> MbEnc<'a> {
                         cbp |= 1 << b;
                         total += score;
                     }
-                    if dry && total >= 6 {
+                    if dry && total >= f.p.skip_score {
                         return cbp;
                     }
                 }
             }
         }
-        if cbp != 0 && total < 6 {
+        if cbp != 0 && total < if dry { f.p.skip_score } else { dec8 * 3 / 2 } {
             if !dry {
                 md.luma.fill(0);
             }
@@ -429,7 +535,7 @@ impl<'a> MbEnc<'a> {
         } else {
             st.dcf.set(mbi, st.dcf.get(mbi) & !1);
         }
-        let direct = (self.f.slice_type == SLICE_B && (md.class == SKIP || md.class == DIRECT)) as u8;
+        let direct = self.f.slice_type == SLICE_B && (md.class == SKIP || md.class == DIRECT);
         let skip = md.class == SKIP;
         for y in 0..4 {
             let idx = g.b4(self.mbx * 4, self.mby * 4 + y);
@@ -442,7 +548,9 @@ impl<'a> MbEnc<'a> {
         }
         for y in 0..2 {
             let idx = g.b8(self.mbx * 2, self.mby * 2 + y);
-            st.direct8.set_run::<2>(idx, direct);
+            for x in 0..2 {
+                st.direct8.set(idx + x, (direct || m.pred[2 * y + x] == PRED_DIRECT) as u8);
+            }
             if skip {
                 st.nnzc[0].set_run::<2>(idx, 0);
                 st.nnzc[1].set_run::<2>(idx, 0);
@@ -479,9 +587,10 @@ impl<'a> MbEnc<'a> {
     }
 
     /// Residual coding of an inter candidate whose prediction is in the
-    /// reconstruction planes. Sets `cbp` and `t8x8` in `md`.
-    pub(crate) fn enc_inter_residual(&mut self, md: &mut MbData) {
-        let t8 = self.choose_t8();
+    /// reconstruction planes, with the given transform (`None`: by SATD). Sets `cbp`
+    /// and `t8x8` in `md`.
+    pub(crate) fn enc_inter_residual(&mut self, md: &mut MbData, t8: Option<bool>) {
+        let t8 = t8.unwrap_or_else(|| self.choose_t8());
         let cl = self.enc_luma_inter(md, t8, false);
         let cc = self.enc_chroma(md, false);
         md.cbp = cl | (cc << 4);
@@ -491,9 +600,15 @@ impl<'a> MbEnc<'a> {
     /// The look-ahead's vector for this macroblock (quarter samples), scaled to
     /// reference `r` of `list` by display distance.
     fn hint_mv(&self, list: usize, r: usize) -> Mv {
+        self.hint_at(list, r, 0, 0)
+    }
+
+    /// As [`MbEnc::hint_mv`], of the macroblock `dx`, `dy` further (inside the picture).
+    fn hint_at(&self, list: usize, r: usize, dx: usize, dy: usize) -> Mv {
         let f = self.f;
         let Some(h) = f.hint[list] else { return [0; 2] };
-        let mv = h[self.mby * f.st.g.mb_w + self.mbx];
+        let g = f.st.g;
+        let mv = h[(self.mby + dy).min(g.mb_h - 1) * g.mb_w + (self.mbx + dx).min(g.mb_w - 1)];
         let k = 4 * f.hint_scale[list];
         let (x, y) = (mv[0] as i32 * k, mv[1] as i32 * k);
         if r == 0 {
@@ -511,16 +626,16 @@ impl<'a> MbEnc<'a> {
     /// reference `r` of `list` by display distance.
     fn col_mv(&self, list: usize, r: usize) -> Mv {
         let f = self.f;
-        let c = f.refs[list][0];
-        let g = f.st.g;
-        let cref = c.col.ref_idx[(self.mby * 2) * g.mb_w * 2 + self.mbx * 2];
-        if cref < 0 || c.col.dist == 0 {
-            return [0; 2];
-        }
-        let mv = c.col.mv[(self.mby * 4 + 1) * g.mb_w * 4 + self.mbx * 4 + 1];
-        let d = (f.rec.display - f.refs[list][r].display) as i32;
-        let d0 = c.col.dist as i32 * (cref as i32 + 1);
-        [(mv[0] as i32 * d / d0).clamp(-8000, 8000) as i16, (mv[1] as i32 * d / d0).clamp(-8000, 8000) as i16]
+        let d = f.rec.display - f.refs[list][r].display;
+        f.refs[list][0].col.scaled(f.st.g.mb_w, self.mbx, self.mby, d)
+    }
+
+    /// The motion through this macroblock that the first list 1 picture of a B picture
+    /// had, scaled to reference `r` of `list`.
+    fn temporal_mv(&self, list: usize, r: usize) -> Mv {
+        let f = self.f;
+        let d = f.rec.display - f.refs[list][r].display;
+        f.refs[1][0].col.scaled(f.st.g.mb_w, self.mbx, self.mby, d)
     }
 
     /// Search one partition in one reference picture of `list`.
@@ -541,6 +656,9 @@ impl<'a> MbEnc<'a> {
             h: h4 * 4,
             mvp,
             lambda: self.lambda,
+            wide: p.me_wide,
+            quick: p.part_quick && part != PART_16X16,
+            hpel_sad: p.hpel_sad,
             lo,
             hi,
         };
@@ -583,6 +701,7 @@ impl<'a> MbEnc<'a> {
         // ---- 16x16
         let idx = g.b4(self.mbx * 4, self.mby * 4);
         let mut best = Motion { cost: u32::MAX, ..skip_motion };
+        let mut mv16s = [[0i16; 2]; 16];
         for r in 0..nref {
             let mvp = self.part_mvp(0, PART_16X16, 0, r as i8);
             let cands = [
@@ -594,8 +713,11 @@ impl<'a> MbEnc<'a> {
                 self.hint_mv(0, r),
                 self.col_mv(0, r),
                 st.mv[0].get(idx - g.s4 - 1),
+                self.hint_at(0, r, 1, 0),
+                self.hint_at(0, r, 0, 1),
             ];
             let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands);
+            mv16s[r] = mv;
             let cost = c + lambda * (1 + ref_bits(r, nref));
             if cost < best.cost {
                 best.cost = cost;
@@ -604,43 +726,68 @@ impl<'a> MbEnc<'a> {
                 best.mvp[0] = [mvp; 4];
             }
         }
+        let mut all = Cands::default();
+        all.push(best, INTER);
         // ---- smaller partitions, with the reference of the 16x16 winner
         if p.p8x8 {
-            let r = best.refi[0][0];
-            let rb = ref_bits(r as usize, nref);
-            let mv16 = best.mv[0][0];
+            let r16 = best.refi[0][0];
+            // Blocks may prefer another picture than the whole macroblock does.
+            let each = nref > 1 && p.rd_level >= 2;
             let mut m8 = Motion { part: PART_8X8, cost: lambda * (5 + 4), ..best };
             for i in 0..4 {
                 let (x4, y4, w4, h4) = part_geom(PART_8X8, i);
-                let mvp = self.part_mvp(0, PART_8X8, i, r);
-                let (mv, c) = self.search_part(0, PART_8X8, i, r as usize, mvp, &[mv16]);
-                m8.mv[0][i] = mv;
-                m8.mvp[0][i] = mvp;
-                m8.cost += c + lambda * rb;
-                self.set_motion(0, x4, y4, w4, h4, r, mv);
+                let mut bp = u32::MAX;
+                for r in 0..nref as i8 {
+                    if r != r16 && !each {
+                        continue;
+                    }
+                    let mvp = self.part_mvp(0, PART_8X8, i, r);
+                    let (mv, c) = self.search_part(0, PART_8X8, i, r as usize, mvp, &[mv16s[r as usize]]);
+                    let c = c + lambda * ref_bits(r as usize, nref);
+                    if c < bp {
+                        bp = c;
+                        m8.refi[0][i] = r;
+                        m8.mv[0][i] = mv;
+                        m8.mvp[0][i] = mvp;
+                    }
+                }
+                m8.cost += bp;
+                self.set_motion(0, x4, y4, w4, h4, m8.refi[0][i], m8.mv[0][i]);
             }
-            let mv8 = m8.mv[0];
+            all.push(m8, INTER);
+            let (mv8, r8) = (m8.mv[0], m8.refi[0]);
             if m8.cost < best.cost {
                 best = m8;
             }
             // Rectangles are only worth trying when splitting helped at all.
-            if m8.cost < best.cost + best.cost / 8 {
+            if m8.cost as u64 * 64 < best.cost as u64 * p.rect_slack as u64 {
                 for part in [PART_16X8, PART_8X16] {
                     let mut m = Motion { part, cost: lambda * 3, ..best };
                     for i in 0..2 {
                         let (x4, y4, w4, h4) = part_geom(part, i);
-                        let mvp = self.part_mvp(0, part, i, r);
-                        let cands = if part == PART_16X8 {
-                            [mv8[2 * i], mv8[2 * i + 1], mv16]
-                        } else {
-                            [mv8[i], mv8[i + 2], mv16]
-                        };
-                        let (mv, c) = self.search_part(0, part, i, r as usize, mvp, &cands);
-                        m.mv[0][i] = mv;
-                        m.mvp[0][i] = mvp;
-                        m.cost += c + lambda * rb;
-                        self.set_motion(0, x4, y4, w4, h4, r, mv);
+                        let (a, b) = if part == PART_16X8 { (2 * i, 2 * i + 1) } else { (i, i + 2) };
+                        let mut bp = u32::MAX;
+                        let mut last = -1;
+                        for r in [r8[a], r8[b]] {
+                            if r == last {
+                                continue;
+                            }
+                            last = r;
+                            let mvp = self.part_mvp(0, part, i, r);
+                            let cands = [mv8[a], mv8[b], mv16s[r as usize]];
+                            let (mv, c) = self.search_part(0, part, i, r as usize, mvp, &cands);
+                            let c = c + lambda * ref_bits(r as usize, nref);
+                            if c < bp {
+                                bp = c;
+                                m.refi[0][i] = r;
+                                m.mv[0][i] = mv;
+                                m.mvp[0][i] = mvp;
+                            }
+                        }
+                        m.cost += bp;
+                        self.set_motion(0, x4, y4, w4, h4, m.refi[0][i], m.mv[0][i]);
                     }
+                    all.push(m, INTER);
                     if m.cost < best.cost {
                         best = m;
                     }
@@ -649,7 +796,7 @@ impl<'a> MbEnc<'a> {
         }
         if self.rd {
             self.cost_sum += best.cost as u64;
-            self.decide_rd(md, &best, INTER, pskip_ok.then_some(&skip_motion), pskip);
+            self.decide_rd(md, &mut all, pskip_ok.then_some(&skip_motion), pskip);
             return;
         }
         // ---- intra
@@ -663,7 +810,7 @@ impl<'a> MbEnc<'a> {
         }
         // ---- encode the inter winner
         self.cost_sum += best.cost as u64;
-        self.enc_inter(md, &best, INTER, pskip);
+        self.enc_inter(md, &best, INTER, None, pskip);
         if md.class == SKIP {
             self.n_skip += 1;
         }
@@ -682,10 +829,10 @@ impl<'a> MbEnc<'a> {
     /// Code the macroblock with motion `m` and its residual. `class` is `INTER` or
     /// `DIRECT`; a macroblock that ends up without residual and with the predicted
     /// motion (`pskip` in P pictures) becomes a skip.
-    fn enc_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv) {
+    fn enc_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, t8: Option<bool>, pskip: Mv) {
         self.set_motion_all(m);
         self.mc_motion(m);
-        self.enc_inter_residual(md);
+        self.enc_inter_residual(md, t8);
         md.class = class;
         if md.cbp == 0 {
             let skip = if self.f.slice_type == SLICE_B {
@@ -717,9 +864,11 @@ impl<'a> MbEnc<'a> {
         ((d as u64) << 8) + ((self.lambda2 as u64 * c.bits as u64) >> 4)
     }
 
-    /// Choose between skip, intra and the best inter candidate by rate-distortion
-    /// cost, and leave the macroblock coded as the winner.
-    fn decide_rd(&mut self, md: &mut MbData, best: &Motion, class: u8, skip: Option<&Motion>, pskip: Mv) {
+    /// Choose between skip, intra and the inter candidates by rate-distortion cost, and
+    /// leave the macroblock coded as the winner.
+    fn decide_rd(&mut self, md: &mut MbData, cands: &mut Cands, skip: Option<&Motion>, pskip: Mv) {
+        let level = self.f.p.rd_level;
+        let (best, class) = cands.best();
         let mut win = (u64::MAX, 2u8);
         if let Some(sm) = skip {
             self.enc_skip(md, sm);
@@ -734,18 +883,123 @@ impl<'a> MbEnc<'a> {
                 win = (j, 1);
             }
         }
-        self.enc_inter(md, best, class, pskip);
-        if self.rd_cost(md) > win.0 {
-            if win.1 == 0 {
+        if level < 2 {
+            self.enc_inter(md, &best, class, None, pskip);
+            if self.rd_cost(md) > win.0 {
+                if win.1 == 0 {
+                    self.enc_skip(md, skip.unwrap());
+                } else {
+                    let _ = self.encode_intra(md, i16, limit);
+                }
+            }
+        } else {
+            let mut bi = (u64::MAX, best, class, false);
+            let near = best.cost.saturating_add(best.cost / 8);
+            for k in 0..cands.n {
+                let (m, class) = (cands.m[k], cands.class[k]);
+                if m.cost > near {
+                    continue;
+                }
+                let (j, t8) = self.rd_inter(md, &m, class, pskip);
+                if j < bi.0 {
+                    bi = (j, m, class, t8);
+                }
+            }
+            if level >= 3 && bi.2 == INTER && bi.0 < win.0.saturating_add(win.0 / 16) {
+                self.refine_rd(md, &mut bi, pskip);
+            }
+            // The winner is coded again, with the better quantisation if there is one.
+            let rdoq = std::mem::replace(&mut self.rdoq, self.f.p.trellis > 0);
+            if bi.0 <= win.0 {
+                self.enc_inter(md, &bi.1, bi.2, Some(bi.3), pskip);
+            } else if win.1 == 0 {
                 self.enc_skip(md, skip.unwrap());
             } else {
                 let _ = self.encode_intra(md, i16, limit);
             }
+            self.rdoq = rdoq;
         }
         if md.class == SKIP {
             self.n_skip += 1;
         } else if is_intra(md.class) {
             self.n_intra += 1;
+        }
+    }
+
+    /// Rate-distortion cost of an inter candidate with its better transform size.
+    fn rd_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv) -> (u64, bool) {
+        self.enc_inter(md, m, class, None, pskip);
+        let t8 = md.t8x8;
+        let j = self.rd_cost(md);
+        if !self.f.p.t8x8 || md.cbp & 15 == 0 {
+            return (j, t8);
+        }
+        self.enc_inter(md, m, class, Some(!t8), pskip);
+        let k = self.rd_cost(md);
+        if k < j {
+            (k, !t8)
+        } else {
+            (j, t8)
+        }
+    }
+
+    /// Move the vectors of the winner in quarter-sample steps while that lowers its
+    /// rate-distortion cost.
+    fn refine_rd(&mut self, md: &mut MbData, win: &mut (u64, Motion, u8, bool), pskip: Mv) {
+        let parts = match win.1.part {
+            PART_16X16 => 1,
+            PART_8X8 => 4,
+            _ => 2,
+        };
+        for i in 0..parts {
+            for l in 0..2 {
+                if win.1.pred[i] == PRED_DIRECT || !win.1.uses(l, i) {
+                    continue;
+                }
+                let mut from = [0i16; 2];
+                for _ in 0..2 {
+                    let c = win.1.mv[l][i];
+                    let mut moved = None;
+                    for d in [[0i16, -1i16], [-1, 0], [1, 0], [0, 1]] {
+                        if d == from {
+                            continue;
+                        }
+                        let mut m = win.1;
+                        let mv = [c[0] + d[0], c[1] + d[1]];
+                        let last = if m.part == PART_16X16 { 4 } else { i + 1 };
+                        m.mv[l][i..last].fill(mv);
+                        if !self.motion_in_range(&m) {
+                            continue;
+                        }
+                        self.update_mvp(&mut m, l);
+                        self.enc_inter(md, &m, win.2, Some(win.3), pskip);
+                        let j = self.rd_cost(md);
+                        if j < win.0 {
+                            win.0 = j;
+                            win.1 = m;
+                            moved = Some(d);
+                        }
+                    }
+                    match moved {
+                        Some(d) => from = [-d[0], -d[1]],
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Predict the vectors of all partitions again after one of them changed.
+    fn update_mvp(&mut self, m: &mut Motion, l: usize) {
+        if m.part == PART_16X16 {
+            return;
+        }
+        for i in 0..if m.part == PART_8X8 { 4 } else { 2 } {
+            let (x4, y4, w4, h4) = part_geom(m.part, i);
+            if m.pred[i] != PRED_DIRECT && m.uses(l, i) {
+                m.mvp[l][i] = self.part_mvp(l, m.part, i, m.refi[l][i]);
+            }
+            self.set_motion(l, x4, y4, w4, h4, m.refi[l][i], m.mv[l][i]);
         }
     }
 
@@ -864,6 +1118,67 @@ impl<'a> MbEnc<'a> {
         })
     }
 
+    /// Choose how partition `i` of the B candidate `m` is predicted: from one list,
+    /// both, or (with `direct`: the direct motion and its cost per block) directly.
+    /// Records the choice in `m` and in the neighbour arrays; returns its cost and the
+    /// vectors found in each list.
+    fn b_partition(
+        &mut self,
+        m: &mut Motion,
+        i: usize,
+        refs: [i8; 2],
+        rbits: [u32; 2],
+        cands: [&[Mv]; 2],
+        lists: [bool; 2],
+        direct: Option<(&Motion, &[u32; 4])>,
+    ) -> (u32, [Mv; 2]) {
+        let lambda = self.lambda;
+        let (x4, y4, w4, h4) = part_geom(m.part, i);
+        let sub = m.part == PART_8X8;
+        let mut best = (u32::MAX, PRED_DIRECT);
+        if let Some((_, d8)) = direct {
+            best.0 = d8[i] + lambda;
+        }
+        let (mut mv, mut mvp) = ([[0i16; 2]; 2], [[0i16; 2]; 2]);
+        for l in 0..2 {
+            if !lists[l] {
+                continue;
+            }
+            mvp[l] = self.part_mvp(l, m.part, i, refs[l]);
+            let (v, c) = self.search_part(l, m.part, i, refs[l] as usize, mvp[l], cands[l]);
+            mv[l] = v;
+            let c = c + lambda * (rbits[l] + if sub { 3 } else { 1 });
+            if c < best.0 {
+                best = (c, l as u8);
+            }
+        }
+        if lists == [true; 2] {
+            let bits =
+                mvd_bits(mv[0], mvp[0]) + mvd_bits(mv[1], mvp[1]) + rbits[0] + rbits[1] + if sub { 5 } else { 2 };
+            let c = self.bi_satd(x4 * 4, y4 * 4, w4 * 4, h4 * 4, refs, mv) + lambda * bits;
+            if c < best.0 {
+                best = (c, PRED_BI);
+            }
+        }
+        m.pred[i] = best.1;
+        for l in 0..2 {
+            if best.1 == PRED_DIRECT {
+                let d = direct.expect("direct was offered").0;
+                m.refi[l][i] = d.refi[l][i];
+                m.mv[l][i] = d.mv[l][i];
+                m.mvp[l][i] = d.mv[l][i];
+            } else if best.1 == PRED_BI || best.1 as usize == l {
+                m.refi[l][i] = refs[l];
+                m.mv[l][i] = mv[l];
+                m.mvp[l][i] = mvp[l];
+            } else {
+                m.refi[l][i] = -1;
+            }
+            self.set_motion(l, x4, y4, w4, h4, m.refi[l][i], m.mv[l][i]);
+        }
+        (best.0, mv)
+    }
+
     pub(crate) fn encode_b(&mut self, md: &mut MbData) {
         let f = self.f;
         let st = f.st;
@@ -873,6 +1188,8 @@ impl<'a> MbEnc<'a> {
         let direct_ok = self.motion_in_range(&direct);
         let mut best = Motion { cost: u32::MAX, ..direct };
         let mut best_class = DIRECT;
+        // Cost of direct prediction per 8x8 block.
+        let mut d8 = [u32::MAX / 8; 4];
         if direct_ok {
             self.mc_motion(&direct);
             if f.p.fast_pskip && self.enc_luma_inter(md, false, true) == 0 && self.chroma_is_zero() {
@@ -883,11 +1200,29 @@ impl<'a> MbEnc<'a> {
                 self.n_skip += 1;
                 return;
             }
-            // SAFETY: the macroblock is inside both planes.
-            best.cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) } + lambda;
+            for (b, d) in d8.iter_mut().enumerate() {
+                let (x, y) = ((b & 1) * 8, (b >> 1) * 8);
+                // SAFETY: the 8x8 block is inside both planes.
+                *d = unsafe {
+                    pixel::satd(
+                        self.src[0].add(y * self.ss + x),
+                        self.ss,
+                        self.rec[0].add(y * self.rs + x),
+                        self.rs,
+                        8,
+                        8,
+                    )
+                };
+            }
+            best.cost = d8.iter().sum::<u32>() + lambda;
+        }
+        let mut all = Cands::default();
+        if direct_ok {
+            all.push(best, DIRECT);
         }
         // ---- 16x16 from each list
         let idx = g.b4(self.mbx * 4, self.mby * 4);
+        let mut uni = None;
         let mut lbest = [(0i8, [0i16; 2], [0i16; 2], u32::MAX); 2];
         for l in 0..2 {
             let nref = f.refs[l].len();
@@ -900,6 +1235,10 @@ impl<'a> MbEnc<'a> {
                     st.mv[l].get(idx - g.s4 + 4),
                     direct.mv[l][0],
                     self.hint_mv(l, r),
+                    self.temporal_mv(l, r),
+                    self.hint_at(l, r, 1, 0),
+                    self.hint_at(l, r, 0, 1),
+                    st.mv[l].get(idx - g.s4 - 1),
                 ];
                 let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands);
                 let cost = c + lambda * ref_bits(r, nref);
@@ -915,8 +1254,11 @@ impl<'a> MbEnc<'a> {
                 best.mv[l] = [lbest[l].1; 4];
                 best.mvp[l] = [lbest[l].2; 4];
                 best_class = INTER;
+                uni = Some(best);
             }
         }
+        let refs = [lbest[0].0, lbest[1].0];
+        let rbits = [0, 1].map(|l| ref_bits(refs[l] as usize, f.refs[l].len()));
         // ---- bi-prediction from the two winners
         {
             let mut bi = Motion { part: PART_16X16, pred: [PRED_BI; 4], ..Default::default() };
@@ -925,30 +1267,65 @@ impl<'a> MbEnc<'a> {
                 bi.mv[l] = [lbest[l].1; 4];
                 bi.mvp[l] = [lbest[l].2; 4];
             }
-            self.mc_block(
-                0,
-                0,
-                16,
-                16,
-                (f.refs[0][lbest[0].0 as usize], lbest[0].1),
-                Some((f.refs[1][lbest[1].0 as usize], lbest[1].1)),
-            );
-            let mvbits = |l: usize| {
-                crate::bits::se_len(lbest[l].1[0] as i32 - lbest[l].2[0] as i32)
-                    + crate::bits::se_len(lbest[l].1[1] as i32 - lbest[l].2[1] as i32)
-                    + ref_bits(lbest[l].0 as usize, f.refs[l].len())
-            };
-            // SAFETY: the macroblock is inside both planes.
-            bi.cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) }
-                + lambda * (6 + mvbits(0) + mvbits(1));
+            let bits = |l: usize| mvd_bits(lbest[l].1, lbest[l].2) + rbits[l];
+            bi.cost = self.bi_satd(0, 0, 16, 16, refs, [lbest[0].1, lbest[1].1]) + lambda * (6 + bits(0) + bits(1));
+            if let Some(u) = uni {
+                all.push(u, INTER);
+            }
+            all.push(bi, INTER);
             if bi.cost < best.cost {
                 best = bi;
                 best_class = INTER;
             }
         }
+        // ---- smaller partitions with the references of the 16x16 winners
+        let least = lbest[0].3.min(lbest[1].3);
+        // A list that is much worse for the macroblock hardly helps a part of it.
+        let lists = [0, 1].map(|l| lbest[l].3 as u64 * 64 <= least as u64 * f.p.list_slack as u64);
+        if f.p.b8x8 && best.cost > lambda * 24 {
+            let mv16 = [lbest[0].1, lbest[1].1];
+            let mut m8 = Motion { part: PART_8X8, cost: lambda * 8, ..Default::default() };
+            let mut mvs8 = [[[0i16; 2]; 4]; 2];
+            for i in 0..4 {
+                let (c, mvs) =
+                    self.b_partition(&mut m8, i, refs, rbits, [&[mv16[0]], &[mv16[1]]], lists, Some((&direct, &d8)));
+                m8.cost += c;
+                (mvs8[0][i], mvs8[1][i]) = (mvs[0], mvs[1]);
+                if m8.cost >= best.cost + best.cost / 4 {
+                    m8.cost = u32::MAX;
+                    break;
+                }
+            }
+            if m8.cost != u32::MAX {
+                all.push(m8, INTER);
+            }
+            if m8.cost < best.cost {
+                best = m8;
+                best_class = INTER;
+            }
+            if m8.cost != u32::MAX && m8.cost as u64 * 64 < best.cost as u64 * f.p.rect_slack as u64 {
+                for part in [PART_16X8, PART_8X16] {
+                    let mut m = Motion { part, cost: lambda * 5, ..Default::default() };
+                    for i in 0..2 {
+                        let (a, b) = if part == PART_16X8 { (2 * i, 2 * i + 1) } else { (i, i + 2) };
+                        let c0 = [mvs8[0][a], mvs8[0][b], mv16[0]];
+                        let c1 = [mvs8[1][a], mvs8[1][b], mv16[1]];
+                        m.cost += self.b_partition(&mut m, i, refs, rbits, [&c0, &c1], lists, None).0;
+                        if m.cost >= best.cost {
+                            break;
+                        }
+                    }
+                    if m.cost < best.cost {
+                        all.push(m, INTER);
+                        best = m;
+                        best_class = INTER;
+                    }
+                }
+            }
+        }
         if self.rd {
             self.cost_sum += best.cost.min(u32::MAX / 2) as u64;
-            self.decide_rd(md, &best, best_class, direct_ok.then_some(&direct), [0; 2]);
+            self.decide_rd(md, &mut all, direct_ok.then_some(&direct), [0; 2]);
             return;
         }
         // ---- intra
@@ -961,7 +1338,7 @@ impl<'a> MbEnc<'a> {
             }
         }
         self.cost_sum += best.cost as u64;
-        self.enc_inter(md, &best, best_class, [0; 2]);
+        self.enc_inter(md, &best, best_class, None, [0; 2]);
         if md.class == SKIP {
             self.n_skip += 1;
         }

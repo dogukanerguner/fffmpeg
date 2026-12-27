@@ -8,7 +8,7 @@ use crate::headers::{self, SliceHeader};
 use crate::lookahead::{self, Est, LowRes};
 use crate::mbenc::{FrameEnc, MbEnc, SLICE_B, SLICE_I, SLICE_P};
 use crate::par;
-use crate::ratecontrol::RateCtl;
+use crate::ratecontrol::{FirstPass, Planned, RateCtl};
 use crate::slice;
 use crate::state::*;
 use crate::transform::quant_tables;
@@ -76,7 +76,6 @@ struct Job {
     base_qp: f64,
     hint: Option<Arc<Est>>,
     hint_scale: [i32; 2],
-    col_dist: i64,
     st: Arc<MbState>,
     qp_mb: Vec<u8>,
     hdr: SliceHeader,
@@ -96,9 +95,11 @@ struct Pending {
     st: Arc<MbState>,
     slice_type: u8,
     idr: bool,
+    is_ref: bool,
     display: i64,
     qp: i32,
     avg_qp: f64,
+    base_qp: f64,
     cost: u64,
     stats: [u64; 3],
     hist: [u32; 8],
@@ -142,6 +143,8 @@ pub struct H264Encoder {
     frame_num: u32,
     idr_pic_id: u32,
     last_idr_display: i64,
+    /// Length of the last run of B pictures.
+    last_run: usize,
     headers: Vec<u8>,
     out: VecDeque<Packet>,
     eof: bool,
@@ -165,6 +168,8 @@ pub struct H264Encoder {
     anchor_low: Option<Arc<LowRes>>,
     anchor: Option<i64>,
     print_stats: bool,
+    /// Statistics for a second pass.
+    stats_out: Option<std::io::BufWriter<std::fs::File>>,
     /// Wall-clock time per stage (printed with `FFFH264_TIMES`): load, low resolution
     /// and adjacent estimate, analysis, entropy + filter, everything.
     times: Option<[std::time::Duration; 5]>,
@@ -176,10 +181,31 @@ pub struct H264Encoder {
 
 /// Weight of the look-ahead cost of a B picture against that of a P picture: B
 /// pictures are coded coarser and their residual is mostly dropped (measured).
-const B_COST: f64 = 0.7;
+const B_COST: f64 = 0.5;
+
+/// Weight of the QP the reference pictures' macroblocks ended up with, against the one
+/// rate control gave them, in the QP of a B picture (measured).
+const B_FOLLOWS: f64 = 0.3;
 
 /// Strength of the macroblock tree at `qcomp` 0 (measured).
-const TREE_STRENGTH: f32 = 5.0;
+const TREE_STRENGTH: f32 = 4.0;
+
+/// Weight of the list 1 prediction in implicit weighted bi-prediction, in 64ths
+/// (clause 8.4.2.3.1).
+fn implicit_weight(cur: i32, poc0: i32, poc1: i32) -> i32 {
+    let tb = (cur - poc0).clamp(-128, 127);
+    let td = (poc1 - poc0).clamp(-128, 127);
+    if td == 0 {
+        return 32;
+    }
+    let tx = (16384 + (td / 2).abs()) / td;
+    let scale = ((tb * tx + 32) >> 6).clamp(-1024, 1023) >> 2;
+    if (-64..=128).contains(&scale) {
+        scale
+    } else {
+        32
+    }
+}
 
 pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     Ok(Box::new(H264Encoder::new(cfg)?))
@@ -228,7 +254,26 @@ impl H264Encoder {
         } else {
             None
         };
-        let rc = RateCtl::new(&p);
+        let first_pass = match &p.stats {
+            Some(path) if p.pass & 2 != 0 => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    Error::arg(format!("libfffh264: cannot read the statistics of the first pass ({path}): {e}"))
+                })?;
+                Some(FirstPass::parse(&text, &p)?)
+            }
+            _ => None,
+        };
+        let stats_out = match &p.stats {
+            Some(path) if p.pass & 1 != 0 => {
+                let f = std::fs::File::create(path)
+                    .map_err(|e| Error::arg(format!("libfffh264: cannot write the statistics file {path}: {e}")))?;
+                let mut f = std::io::BufWriter::new(f);
+                f.write_all(FirstPass::header(&p).as_bytes())?;
+                Some(f)
+            }
+            _ => None,
+        };
+        let rc = RateCtl::new(&p, first_pass);
         let stage = if threads.is_some() && !rc.needs_bits() {
             Some(
                 par::Stage::new("fffh264-entropy", (nthreads / 3).clamp(1, 4))
@@ -237,11 +282,7 @@ impl H264Encoder {
         } else {
             None
         };
-        let use_est = p.scenecut > 0
-            || (p.b_adapt && p.bframes > 0)
-            || (p.mbtree && !matches!(p.rc, RateControl::Cqp(_)))
-            || rc.vbv
-            || matches!(p.rc, RateControl::Abr(_));
+        let use_est = p.scenecut > 0 || (p.b_adapt && p.bframes > 0) || !matches!(p.rc, RateControl::Cqp(_));
         let look_stage = if nthreads >= 3 && !p.zerolatency {
             Some(
                 par::Stage::new("fffh264-look", 1)
@@ -253,6 +294,7 @@ impl H264Encoder {
         Ok(H264Encoder {
             threads,
             rc,
+            stats_out,
             forced: ForcedKeys::parse(&cfg.options, "libfffh264")?,
             use_est,
             last: Default::default(),
@@ -283,6 +325,7 @@ impl H264Encoder {
             low_planes: Vec::new(),
             retired: Vec::new(),
             frame_num: 0,
+            last_run: p.bframes,
             idr_pic_id: 0,
             last_idr_display: 0,
             headers,
@@ -297,7 +340,8 @@ impl H264Encoder {
 
     fn load(&mut self, v: &VideoFrame) -> Result<Picture> {
         let p = &self.p;
-        if v.format != PixelFormat::Yuv420p {
+        let gray = v.format == PixelFormat::Gray8;
+        if v.format != PixelFormat::Yuv420p && !gray {
             return Err(Error::unsupported(format!("libfffh264: frame is {}, expected yuv420p", v.format)));
         }
         if v.width != p.width || v.height != p.height {
@@ -306,10 +350,11 @@ impl H264Encoder {
                 p.width, p.height, v.width, v.height
             )));
         }
-        if v.planes.len() < 3 {
+        let planes = if gray { 1 } else { 3 };
+        if v.planes.len() < planes {
             return Err(Error::invalid("libfffh264: video frame has too few planes"));
         }
-        for (i, pl) in v.planes.iter().take(3).enumerate() {
+        for (i, pl) in v.planes.iter().take(planes).enumerate() {
             let (w, h) = if i == 0 { (p.width, p.height) } else { (p.width / 2, p.height / 2) };
             if pl.stride < w || pl.data.len() < pl.stride * (h - 1) + w {
                 return Err(Error::invalid(format!("libfffh264: video frame plane {i} is smaller than the picture")));
@@ -317,8 +362,15 @@ impl H264Encoder {
         }
         let mut pic = self.pics.pop().unwrap_or_else(|| Picture::new(p.mb_w, p.mb_h, 0));
         pic.y.load(&v.planes[0].data, v.planes[0].stride, p.width, p.height);
-        pic.u.load(&v.planes[1].data, v.planes[1].stride, p.width / 2, p.height / 2);
-        pic.v.load(&v.planes[2].data, v.planes[2].stride, p.width / 2, p.height / 2);
+        let (cw, ch) = (p.width / 2, p.height / 2);
+        if gray {
+            let neutral = vec![128u8; cw];
+            pic.u.load(&neutral, 0, cw, ch);
+            pic.v.load(&neutral, 0, cw, ch);
+        } else {
+            pic.u.load(&v.planes[1].data, v.planes[1].stride, cw, ch);
+            pic.v.load(&v.planes[2].data, v.planes[2].stride, cw, ch);
+        }
         Ok(pic)
     }
 
@@ -382,12 +434,16 @@ impl H264Encoder {
         cost
     }
 
-    /// Macroblock tree QP offsets of queue entry `a`, the anchor after `a` B pictures.
-    fn tree_offsets(&mut self, a: usize) -> Option<Vec<f32>> {
+    /// Macroblock tree QP offsets of queue entry `a`, the anchor after `a` B pictures,
+    /// and of the B picture between that serves as a reference.
+    ///
+    /// Information flows along the references the pictures will really have: anchors
+    /// predict from the anchor before, B pictures from the anchors (or the referenced B
+    /// picture) around them. Later runs of B pictures are taken to be as long as this one.
+    fn tree_offsets(&mut self, a: usize) -> [Option<Vec<f32>>; 2] {
         if !self.p.mbtree || matches!(self.p.rc, RateControl::Cqp(_)) {
-            return None;
+            return [None, None];
         }
-        let (mb_w, mb_h) = (self.p.mb_w, self.p.mb_h);
         let mut last = (self.queue.len() - 1).min(a + self.p.lookahead);
         for k in a + 1..=last {
             if self.key_due(k) || self.scenecut(k) || self.queue[k].adj.is_none() {
@@ -395,41 +451,105 @@ impl H264Encoder {
                 break;
             }
         }
-        let mut prop = vec![0f32; mb_w * mb_h];
-        let mut next = vec![0f32; mb_w * mb_h];
-        for k in (a + 1..=last).rev() {
-            let f = &self.queue[k];
-            next.fill(0.0);
-            lookahead::propagate(
-                f.adj.as_ref().unwrap(),
-                &f.low.as_ref().unwrap().intra,
-                Some(&prop),
-                [Some(&mut next), None],
-                mb_w,
-                mb_h,
-            );
-            std::mem::swap(&mut prop, &mut next);
+        if a > 0 {
+            self.last_run = a;
         }
-        if a > 0 && self.p.b_adapt {
-            let anchor = self.anchor_low.clone()?;
-            let r1 = self.queue[a].low.clone()?;
-            for k in 0..a {
-                let e = self.est(k, &anchor, Some(&r1));
-                let intra = &self.queue[k].low.as_ref().unwrap().intra;
-                lookahead::propagate(&e, intra, None, [None, Some(&mut prop)], mb_w, mb_h);
+        let run = if a > 0 { a } else { self.last_run };
+        let n = self.p.mb_w * self.p.mb_h;
+        let mut anchors = vec![a];
+        while *anchors.last().unwrap() < last {
+            anchors.push((anchors.last().unwrap() + run + 1).min(last));
+        }
+        let mut prop = vec![0f32; n];
+        for w in anchors.windows(2).rev() {
+            let r0 = self.queue[w[0]].low.clone().unwrap();
+            let mut to = vec![0f32; n];
+            self.flow_b(&r0, w[0] + 1, w[1], [&mut to, &mut prop]);
+            let e = self.est(w[1], &r0, None);
+            self.flow(w[1], &e, Some(&prop), None, [Some(&mut to), None]);
+            prop = to;
+        }
+        let mut mid = None;
+        if a > 0 {
+            if let Some(r0) = self.anchor_low.clone() {
+                mid = self.flow_b(&r0, 0, a, [&mut vec![0f32; n], &mut prop]);
             }
         }
+        [Some(self.offsets(a, &prop)), mid.map(|(k, p)| self.offsets(k, &p))]
+    }
+
+    fn offsets(&self, k: usize, prop: &[f32]) -> Vec<f32> {
         let strength = TREE_STRENGTH * (1.0 - self.p.qcomp);
-        let intra = &self.queue[a].low.as_ref()?.intra;
-        Some(
-            prop.iter()
-                .zip(intra)
-                .map(|(&p, &ic)| {
-                    let ic = ic.max(1) as f32;
-                    -strength * crate::fmath::log2(((ic + p) / ic) as f64) as f32
-                })
-                .collect(),
-        )
+        let low = self.queue[k].low.as_ref().unwrap();
+        let aq = self.aq_of(low);
+        prop.iter()
+            .zip(&low.intra)
+            .enumerate()
+            .map(|(i, (&p, &ic))| {
+                let ic = ic.max(1) as f32 * lookahead::aq_weight(aq, i);
+                -strength * crate::fmath::log2(((ic + p) / ic) as f64) as f32
+            })
+            .collect()
+    }
+
+    fn aq_of<'a>(&self, low: &'a LowRes) -> Option<&'a [f32]> {
+        (self.p.aq_strength > 0.0).then_some(&low.aq[..])
+    }
+
+    fn flow(
+        &self,
+        k: usize,
+        est: &Est,
+        prop_in: Option<&[f32]>,
+        scaled: Option<[i32; 2]>,
+        out: [Option<&mut [f32]>; 2],
+    ) {
+        let low = self.queue[k].low.as_ref().unwrap();
+        let f = lookahead::Flow { est, intra: &low.intra, aq: self.aq_of(low), prop_in, scaled };
+        lookahead::propagate(&f, out, self.p.mb_w, self.p.mb_h);
+    }
+
+    /// The flow from the B pictures `from..to` of the queue to the anchors around them:
+    /// `r0` before and entry `to` after. Returns what the referenced one passes on.
+    fn flow_b(
+        &mut self,
+        r0: &Arc<LowRes>,
+        from: usize,
+        to: usize,
+        out: [&mut Vec<f32>; 2],
+    ) -> Option<(usize, Vec<f32>)> {
+        let [o0, o1] = out;
+        let r1 = self.queue[to].low.clone().unwrap();
+        let mut mid = (self.p.b_pyramid && to - from >= 2).then(|| (from + (to - from) / 2, vec![0f32; o0.len()]));
+        let mk = mid.as_ref().map(|m| m.0);
+        let one =
+            |s: &mut Self, k: usize, l0: &Arc<LowRes>, l1: &Arc<LowRes>, p: Option<&[f32]>, o: [&mut [f32]; 2]| {
+                let [a, b] = o;
+                let d = s.queue[k].display;
+                // The motion between neighbours, scaled, instead of a search per pair.
+                if let Some(e) = s.queue[k].adj.clone() {
+                    let scale = [(d - l0.display) as i32, (d - l1.display) as i32];
+                    s.flow(k, &e, p, Some(scale), [Some(a), Some(b)]);
+                }
+            };
+        for k in from..to {
+            match (&mut mid, mk) {
+                (Some(_), Some(m)) if k == m => {}
+                (Some((_, mp)), Some(m)) => {
+                    let ml = self.queue[m].low.clone().unwrap();
+                    if k < m {
+                        one(self, k, r0, &ml, None, [o0, mp]);
+                    } else {
+                        one(self, k, &ml, &r1, None, [mp, o1]);
+                    }
+                }
+                _ => one(self, k, r0, &r1, None, [o0, o1]),
+            }
+        }
+        if let Some((m, mp)) = &mid {
+            one(self, *m, r0, &r1, Some(mp), [o0, o1]);
+        }
+        mid
     }
 
     /// Queue a picture with its look-ahead data and encode what is ready.
@@ -564,7 +684,7 @@ impl H264Encoder {
 
     /// Code queue entry `a` as an anchor (I or P) and the `a` pictures before it as B.
     fn encode_anchor(&mut self, a: usize, slice_type: u8, idr: bool) -> Result<()> {
-        let tree = self.tree_offsets(a);
+        let [tree, mid_tree] = self.tree_offsets(a);
         let prev_anchor = self.anchor_low.clone();
         let mut costs = vec![0u64; a + 1];
         if self.use_est {
@@ -585,23 +705,73 @@ impl H264Encoder {
                 }
             }
         }
+        if self.rc.needs_plan() {
+            self.plan(a, slice_type, idr, &costs);
+        }
         let anchor = self.queue.remove(a).unwrap();
         self.anchor_low = anchor.low.clone();
         self.anchor = Some(anchor.display);
-        self.encode(anchor, slice_type, idr, tree, costs[a])?;
+        self.encode(anchor, slice_type, idr, tree, costs[a], true)?;
         let between: Vec<(InFrame, u64)> =
             costs.iter().take(a).map(|&c| (self.queue.pop_front().unwrap(), c)).collect();
+        let mut between = between;
+        if self.p.b_pyramid && a >= 2 {
+            // The middle one comes first and serves the others as a reference.
+            let (inp, cost) = between.remove(a / 2);
+            self.encode(inp, SLICE_B, false, mid_tree, cost, true)?;
+        }
         self.encode_independent(between)
     }
 
+    /// Tell rate control what is coded next: anchor `a` of the queue, the B pictures
+    /// before it, and what the look-ahead holds beyond.
+    fn plan(&mut self, a: usize, slice_type: u8, idr: bool, costs: &[u64]) {
+        let mut plan = VecDeque::new();
+        plan.push_back(Planned { slice_type, cost: costs[a] });
+        plan.extend(costs.iter().take(a).map(|&cost| Planned { slice_type: SLICE_B, cost }));
+        let last_key = if idr { self.queue[a].display } else { self.last_idr_display };
+        let mut to_key = self.p.keyint as i64 - 1 - (self.queue[a].display - last_key);
+        let mut from = a;
+        let run = if a > 0 { a } else { self.last_run };
+        for k in a + 1..self.queue.len() {
+            let f = &self.queue[k];
+            if to_key == 0 || self.key_due(k) || self.scenecut(k) {
+                if to_key == 0 || f.force_key || self.scenecut(k) {
+                    to_key = self.p.keyint as i64;
+                }
+                plan.push_back(Planned { slice_type: SLICE_I, cost: f.low.as_ref().map_or(0, |l| l.intra_sum) });
+                from = k;
+            } else {
+                let cost = f.adj.as_ref().map_or(0, |e| e.cost);
+                let slice_type = if k == from + run + 1 {
+                    from = k;
+                    SLICE_P
+                } else {
+                    SLICE_B
+                };
+                plan.push_back(Planned { slice_type, cost });
+            }
+            to_key -= 1;
+        }
+        self.rc.set_plan(plan, to_key.max(0) as usize);
+    }
+
     /// Encode one picture.
-    fn encode(&mut self, inp: InFrame, slice_type: u8, idr: bool, tree: Option<Vec<f32>>, cost: u64) -> Result<()> {
-        let mut job = self.prepare(inp, slice_type, idr, tree, cost)?;
+    fn encode(
+        &mut self,
+        inp: InFrame,
+        slice_type: u8,
+        idr: bool,
+        tree: Option<Vec<f32>>,
+        cost: u64,
+        is_ref: bool,
+    ) -> Result<()> {
+        let mut job = self.prepare(inp, slice_type, idr, tree, cost, is_ref)?;
         let mut tries = 0;
         let slice = loop {
             self.set_qp(&mut job);
             self.analyse(std::slice::from_mut(&mut job));
-            match self.write(&mut job, tries < 4) {
+            match self.write(&mut job, tries < 60) {
                 Ok(slice) => break slice,
                 Err(step) => {
                     tries += 1;
@@ -617,13 +787,13 @@ impl H264Encoder {
     fn encode_independent(&mut self, frames: Vec<(InFrame, u64)>) -> Result<()> {
         if self.rc.needs_bits() || frames.len() < 2 {
             for (inp, cost) in frames {
-                self.encode(inp, SLICE_B, false, None, cost)?;
+                self.encode(inp, SLICE_B, false, None, cost, false)?;
             }
             return Ok(());
         }
         let mut jobs = Vec::with_capacity(frames.len());
         for (inp, cost) in frames {
-            let mut job = self.prepare(inp, SLICE_B, false, None, cost)?;
+            let mut job = self.prepare(inp, SLICE_B, false, None, cost, false)?;
             self.set_qp(&mut job);
             jobs.push(job);
         }
@@ -635,9 +805,21 @@ impl H264Encoder {
         Ok(())
     }
 
+    /// QP offset of B pictures; those that others refer to get a part of it.
+    fn b_offset(&self) -> f64 {
+        6.0 * crate::fmath::log2(self.p.pb_factor as f64)
+    }
+
     /// Everything about a picture that is decided before its macroblocks.
-    fn prepare(&mut self, inp: InFrame, slice_type: u8, idr: bool, tree: Option<Vec<f32>>, cost: u64) -> Result<Job> {
-        let is_ref = slice_type != SLICE_B;
+    fn prepare(
+        &mut self,
+        inp: InFrame,
+        slice_type: u8,
+        idr: bool,
+        tree: Option<Vec<f32>>,
+        cost: u64,
+        is_ref: bool,
+    ) -> Result<Job> {
         let coded = self.coded;
         self.coded += 1;
         if is_ref {
@@ -672,13 +854,15 @@ impl H264Encoder {
         rec.frame_num = self.frame_num;
         rec.display = inp.display;
         rec.is_idr = idr;
+        rec.is_b = slice_type == SLICE_B;
 
         // ---- reference lists
         let mut l0: Vec<Arc<Recon>> = Vec::new();
         let mut l1: Vec<Arc<Recon>> = Vec::new();
         match slice_type {
             SLICE_P => {
-                l0 = self.dpb.iter().rev().cloned().collect();
+                l0 = self.dpb.to_vec();
+                l0.sort_by_key(|r| std::cmp::Reverse(r.poc));
                 l0.truncate(self.p.refs);
             }
             SLICE_B => {
@@ -699,16 +883,17 @@ impl H264Encoder {
 
         // ---- quantiser
         let cqp = matches!(self.p.rc, RateControl::Cqp(_));
-        let mut base_qp = self.rc.frame_qp(slice_type, cost);
+        let mut base_qp = self.rc.frame_qp(slice_type, cost, inp.display);
         if slice_type == SLICE_B && !cqp {
-            // Follow the quality of the references: halfway between the QP their
-            // macroblocks ended up with and the one rate control asked for.
+            // Follow the quality of the references: between the QP their macroblocks ended
+            // up with and the one rate control asked for.
             let avg = (l0[0].avg_qp as f64 + l1[0].avg_qp as f64) / 2.0;
             let rcq = (l0[0].rc_qp as f64 + l1[0].rc_qp as f64) / 2.0;
-            let avg = (avg + rcq) / 2.0;
-            base_qp =
-                (avg + 6.0 * crate::fmath::log2(self.p.pb_factor as f64)).clamp(self.p.qmin as f64, self.p.qmax as f64);
+            let avg = avg * B_FOLLOWS + rcq * (1.0 - B_FOLLOWS);
+            let off = self.b_offset();
+            base_qp = (avg + off).clamp(self.p.qmin as f64, self.p.qmax as f64);
         }
+        let base_qp = self.rc.limit(slice_type, cost, base_qp);
         // Look-ahead motion towards the first reference(s), if it was estimated.
         let mut hint_scale = [1i32; 2];
         let hint: Option<Arc<Est>> = match slice_type {
@@ -729,9 +914,35 @@ impl H264Encoder {
                 }
             }
         };
-        let col_dist = if slice_type == SLICE_P { inp.display - ref_ids[0][0] as i64 } else { 0 };
         let nmb = self.p.mb_w * self.p.mb_h;
+        // ---- reference order and marking, in the terms of the slice header
+        let max_num = 1i32 << self.p.log2_max_frame_num();
+        // `PicNum` relative to this picture's.
+        let rel = |r: &Recon| -((self.frame_num as i32 - r.frame_num as i32).rem_euclid(max_num));
+        let mut reorder = [0i32; 16];
+        let mut num_reorder = 0;
+        if slice_type == SLICE_P && l0.iter().zip(self.dpb.iter().rev()).any(|(a, b)| !Arc::ptr_eq(a, b)) {
+            let mut pred = 0;
+            for r in &l0 {
+                reorder[num_reorder] = rel(r) - pred;
+                num_reorder += 1;
+                pred = rel(r);
+            }
+        }
+        let mut drop = [0u32; 4];
+        let mut num_drop = 0;
+        if is_ref && slice_type != SLICE_B && !idr {
+            // B pictures only serve as references until the next anchor.
+            for r in self.dpb.iter().filter(|r| r.is_b) {
+                drop[num_drop] = -rel(r) as u32;
+                num_drop += 1;
+            }
+        }
         let hdr = SliceHeader {
+            reorder,
+            num_reorder: num_reorder as u32,
+            drop,
+            num_drop: num_drop as u32,
             slice_type,
             idr,
             is_ref,
@@ -760,7 +971,6 @@ impl H264Encoder {
             base_qp,
             hint,
             hint_scale,
-            col_dist,
             hdr,
             stats: [0; 3],
             avg_qp: 26.0,
@@ -827,6 +1037,12 @@ impl H264Encoder {
                         ],
                         hint_scale: j.hint_scale,
                         ctx,
+                        weights: if self.p.weightb && j.slice_type == SLICE_B {
+                            let w = |a: &Arc<Recon>, b: &Arc<Recon>| implicit_weight(j.rec.poc, a.poc, b.poc);
+                            j.l0.iter().map(|a| j.l1.iter().map(|b| w(a, b)).collect()).collect()
+                        } else {
+                            Vec::new()
+                        },
                         env: crate::syntax::SliceEnv {
                             slice_type: j.slice_type,
                             num_ref: j.hdr.num_ref,
@@ -867,8 +1083,10 @@ impl H264Encoder {
         let t0 = std::time::Instant::now();
         let nmb = self.p.mb_w * self.p.mb_h;
         job.avg_qp = slice::resolve_qp(&job.st, job.hdr.qp) as f64 / nmb as f64;
-        job.rec.avg_qp = job.avg_qp as f32;
-        job.rec.rc_qp = job.base_qp as f32;
+        // In the terms of anchor pictures: the pictures between follow these.
+        let off = if job.slice_type == SLICE_B { self.b_offset() } else { 0.0 };
+        job.rec.avg_qp = (job.avg_qp - off) as f32;
+        job.rec.rc_qp = (job.base_qp - off) as f32;
         let (st, rec, hdr, is_ref) = (&job.st, &job.rec, job.hdr, job.is_ref);
         let hpel = self.p.subme > 0;
         // A picture nothing refers to is only filtered when somebody looks at it.
@@ -908,7 +1126,9 @@ impl H264Encoder {
         };
         let slice = if self.rc.vbv || self.threads.is_none() {
             let slice = write(&self.p, st);
-            let bits = slice.0.len() as u64 * 8;
+            // Everything that will be in the packet: escapes, start code, parameter sets.
+            let extra = if hdr.idr { self.headers.len() } else { 0 } + 16;
+            let bits = (slice.0.len() + crate::bits::escapes(&slice.0) + extra) as u64 * 8;
             if retry && self.rc.overflows(bits) && job.base_qp < self.p.qmax as f64 {
                 return Err(self.rc.retry_step(bits));
             }
@@ -946,12 +1166,13 @@ impl H264Encoder {
             mut rec,
             l0,
             l1,
-            col_dist,
+            ref_ids,
             st,
             qp_mb,
             hdr,
             stats,
             avg_qp,
+            base_qp,
             ..
         } = job;
         drop((l0, l1));
@@ -985,16 +1206,33 @@ impl H264Encoder {
         }
         if is_ref {
             {
-                rec.col.dist = col_dist;
+                rec.col.dist = ref_ids.map(|l| l.iter().map(|&d| inp.display as i32 - d).collect());
                 let g = st.g;
                 for y in 0..g.mb_h * 4 {
                     for x in 0..g.mb_w * 4 {
-                        rec.col.mv[y * g.mb_w * 4 + x] = st.mv[0].get(g.b4(x, y));
+                        let l = (st.refi[0].get(g.b8(x / 2, y / 2)) < 0) as usize;
+                        rec.col.mv[y * g.mb_w * 4 + x] = st.mv[l].get(g.b4(x, y));
                     }
                 }
                 for y in 0..g.mb_h * 2 {
                     for x in 0..g.mb_w * 2 {
-                        rec.col.ref_idx[y * g.mb_w * 2 + x] = st.refi[0].get(g.b8(x, y));
+                        let i = g.b8(x, y);
+                        let r = st.refi[0].get(i);
+                        rec.col.list1[y * g.mb_w * 2 + x] = r < 0;
+                        rec.col.ref_idx[y * g.mb_w * 2 + x] = if r < 0 { st.refi[1].get(i) } else { r };
+                    }
+                }
+            }
+            if slice_type != SLICE_B && !idr {
+                // As the slice header says.
+                let mut i = 0;
+                while i < self.dpb.len() {
+                    if self.dpb[i].is_b {
+                        if let Ok(r) = Arc::try_unwrap(self.dpb.remove(i)) {
+                            self.pool.push(r);
+                        }
+                    } else {
+                        i += 1;
                     }
                 }
             }
@@ -1035,9 +1273,11 @@ impl H264Encoder {
             st,
             slice_type,
             idr,
+            is_ref,
             display: inp.display,
             qp: hdr.qp,
             avg_qp,
+            base_qp,
             cost,
             stats,
             hist,
@@ -1065,7 +1305,6 @@ impl H264Encoder {
         if self.p.cabac {
             self.ctx_staged.push((f.coded, f.slice_type, states));
         }
-        self.rc.update(f.slice_type, rbsp.len() as u64 * 8, f.avg_qp, f.cost);
         if self.print_stats {
             eprintln!(
                 "frame {:4} {} qp {:2} ({:5.2}) bytes {:7} la {:8} intra {:5} skip {:5} cost {:9} [i4 {} i8 {} i16 {} 16x16 {} 16x8 {} 8x16 {} 8x8 {} skip/direct {}]",
@@ -1104,7 +1343,7 @@ impl H264Encoder {
         let ref_idc = match f.slice_type {
             SLICE_I => 3,
             SLICE_P => 2,
-            _ => 0,
+            _ => f.is_ref as u8,
         };
         let first_nal = data.is_empty();
         write_nal(&mut data, annexb, first_nal, ref_idc, if f.idr { 5 } else { 1 }, &rbsp);
@@ -1114,6 +1353,11 @@ impl H264Encoder {
         pkt.duration = f.duration;
         pkt.time_base = self.p.time_base;
         pkt.key = f.idr;
+        let bits = pkt.data.len() as u64 * 8;
+        self.rc.update(f.slice_type, bits, f.base_qp, f.cost, f.display);
+        if let Some(out) = &mut self.stats_out {
+            out.write_all(FirstPass::line(f.slice_type, bits, f.base_qp, f.display).as_bytes())?;
+        }
         if self.verifier.is_some() {
             self.verify(&pkt, false)?;
         }
@@ -1375,6 +1619,94 @@ mod tests {
         }
     }
 
+    /// Packet sizes in bits of `n` pictures that change their character every 40: calm,
+    /// noisy, fast.
+    fn sizes(n: usize, opts: &[(&str, &str)]) -> Vec<f64> {
+        let (w, h) = (160, 96);
+        let mut enc = H264Encoder::new(&config(w, h, opts)).unwrap();
+        let mut out = Vec::new();
+        for i in 0..=n {
+            if i < n {
+                let mut f = picture(w, h, if i / 40 % 3 == 2 { i * 7 } else { i });
+                if i / 40 % 3 == 1 {
+                    let mut seed = i as u32 + 1;
+                    for v in f.planes[0].data.iter_mut() {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *v = v.wrapping_add((seed >> 27) as u8);
+                    }
+                }
+                enc.send_frame(&Frame::Video(f)).unwrap();
+            } else {
+                enc.flush().unwrap();
+            }
+            while let Ok(p) = enc.receive_packet() {
+                out.push(p.data.len() as f64 * 8.0);
+            }
+        }
+        assert_eq!(out.len(), n);
+        out
+    }
+
+    /// A decoder that receives `maxrate` and holds `bufsize` bits, nine tenths full at
+    /// the start, always has the whole next picture when its time comes.
+    #[test]
+    fn the_buffer_never_underflows() {
+        for opts in [
+            &[("b", "300000"), ("maxrate", "300000"), ("bufsize", "600000"), ("g", "50")][..],
+            &[("b", "300000"), ("maxrate", "300000"), ("bufsize", "300000"), ("g", "50"), ("tune", "zerolatency")],
+            &[("b", "300000"), ("maxrate", "300000"), ("bufsize", "40000"), ("tune", "zerolatency")],
+            &[("b", "150000"), ("maxrate", "250000"), ("bufsize", "200000"), ("preset", "medium")],
+            &[("crf", "20"), ("maxrate", "250000"), ("bufsize", "125000")],
+            &[("crf", "20"), ("maxrate", "250000"), ("bufsize", "125000"), ("preset", "ultrafast")],
+        ] {
+            let num = |k: &str| opts.iter().find(|o| o.0 == k).map(|o| o.1.parse::<f64>().unwrap());
+            let (rate, size) = (num("maxrate").unwrap(), num("bufsize").unwrap());
+            let mut fill = crate::ratecontrol::VBV_INIT * size;
+            for (i, bits) in sizes(200, opts).into_iter().enumerate() {
+                assert!(bits <= fill, "{opts:?}: picture {i} has {bits} bits, the buffer {fill}");
+                fill = (fill - bits + rate / 25.0).min(size);
+            }
+        }
+    }
+
+    #[test]
+    fn gray_is_full_range_with_neutral_chroma() {
+        let mut cfg = config(64, 48, &[("crf", "20"), ("verify", "1")]);
+        cfg.params.pix_fmt = Some(PixelFormat::Gray8);
+        let mut enc = H264Encoder::new(&cfg).unwrap();
+        assert!(enc.p.full_range);
+        for _ in 0..3 {
+            let ramp: Vec<u8> = (0..64 * 48).map(|i| (i % 64 * 4) as u8).collect();
+            enc.send_frame(&Frame::Video(VideoFrame::from_packed_bytes(PixelFormat::Gray8, 64, 48, &ramp).unwrap()))
+                .unwrap();
+        }
+        enc.flush().unwrap();
+        let mut dec = fffmpeg_h264::H264Decoder::with_threads(&enc.params().clone(), 1).unwrap();
+        dec.send_packet(&enc.receive_packet().unwrap()).unwrap();
+        dec.flush().unwrap();
+        let Frame::Video(v) = dec.receive_frame().unwrap() else { panic!("no picture") };
+        assert!(v.planes[1].data.iter().chain(&v.planes[2].data).all(|&c| c == 128));
+    }
+
+    #[test]
+    fn bitrates_are_met() {
+        let stats = std::env::temp_dir().join(format!("fffh264-stats-{}", std::process::id()));
+        let stats = stats.to_str().unwrap();
+        for preset in ["ultrafast", "veryfast", "medium"] {
+            let rate = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64 * 25.0;
+            let base = [("preset", preset), ("b", "300000")];
+            let one = rate(sizes(400, &base));
+            // 16 seconds with changing scenes: what the last of them needed comes too late.
+            assert!((one / 300e3 - 1.0).abs() < 0.08, "{preset}: one pass {one}");
+            sizes(400, &[&base[..], &[("pass", "1"), ("stats", stats)]].concat());
+            let two = rate(sizes(400, &[&base[..], &[("pass", "2"), ("stats", stats)]].concat()));
+            assert!((two / 300e3 - 1.0).abs() < 0.02, "{preset}: two passes {two}");
+        }
+        std::fs::write(stats, "something else\n").unwrap();
+        assert!(H264Encoder::new(&config(160, 96, &[("b", "300000"), ("pass", "2"), ("stats", stats)])).is_err());
+        std::fs::remove_file(stats).unwrap();
+    }
+
     /// Every preset with every profile, rate mode, B picture setting and thread count,
     /// over odd picture sizes and very short sequences.
     #[test]
@@ -1430,15 +1762,15 @@ mod tests {
     #[test]
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
-            (&[("preset", "ultrafast"), ("crf", "23")], 0x5276_8708_0e40_ad30),
-            (&[("preset", "superfast"), ("crf", "30")], 0xe0f9_2611_a56d_8612),
-            (&[("preset", "veryfast"), ("crf", "26")], 0x5a68_ca91_983f_09c4),
+            (&[("preset", "ultrafast"), ("crf", "23")], 0x3d7a_6c9b_13c2_7519),
+            (&[("preset", "superfast"), ("crf", "30")], 0xd6aa_fc78_4a9a_7afd),
+            (&[("preset", "veryfast"), ("crf", "26")], 0xc1f6_a2a9_97a8_98f0),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x883e_f4b0_af01_bcb0,
+                0x4c39_1a5a_b2c1_41f7,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x23e3_33f1_eb32_18b2),
-            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xe87a_9e93_503b_ad21),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xf45d_c5a1_6983_6cbc),
+            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x86e2_2f14_3af1_106e),
         ];
         let got: Vec<u64> = cases
             .iter()
