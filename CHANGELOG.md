@@ -5,7 +5,9 @@
 - `libfffh264` is faster from `veryfast` to `medium`: motion search kernels that compare several positions at once,
   picture type decisions on a thread of their own, and partitions, Intra 4x4 and skip only tried where they can pay.
   At the same preset it needs as few bits as before (`veryfast` 0.4 % more, `faster` and `medium` slightly fewer);
-  `fast` now optimises the quantisation and needs 2.7 % fewer. CRF keeps its scale. The streams of these four
+  `fast` now optimises the quantisation and needs 2.7 % fewer. CRF keeps its scale. On x86-64, too, these presets
+  now take less time than libx264's on average (`veryfast` 0.89–0.94 times). `veryfast` looks 20 pictures ahead
+  (it was 10) and no longer decides where B pictures pay (`-b_strategy 1` brings that back). The streams of these four
   presets differ from those of 0.4.0.
 - **Stream keys and passwords are no longer printed.** Messages, reports and `fffprobe` show `***` for the key and
   the query of `rtmp(s)://` URLs and for user names and passwords in any URL.

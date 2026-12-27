@@ -95,6 +95,9 @@ pub struct Params {
     /// Partitions are only searched when the 16x16 cost is above this many lambdas, in P
     /// and in B pictures: below there is nothing for their extra bits to gain.
     pub part_min: [u32; 2],
+    /// Intra 8x8 is only tried in P and B pictures when the Intra 16x16 cost is above
+    /// this many lambdas.
+    pub i8_min: u32,
     /// Intra 8x8 goes first, and Intra 4x4 is only tried when the best intra cost is still
     /// above this many lambdas (`None`: 4x4 first, always).
     pub i4_min: Option<u32>,
@@ -123,6 +126,8 @@ pub struct Params {
     /// Frames of look-ahead used for frame type decisions and rate control.
     pub lookahead: usize,
     pub mbtree: bool,
+    /// Strength of the macroblock tree, 1 being the usual one.
+    pub tree_strength: f32,
     /// Added to CRF to put it on libx264's scale (measured per preset).
     pub crf_offset: f64,
     pub psy: bool,
@@ -477,7 +482,8 @@ impl Params {
             t8x8: pi > 0,
             refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
             bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
-            b_adapt: pi >= 2,
+            // `veryfast` can do without: comparing structures costs 5 % and saves 0.1 % of the bits.
+            b_adapt: pi >= 3,
             b_pyramid: true,
             weightb: true,
             keyint: 250,
@@ -498,7 +504,7 @@ impl Params {
             me: [
                 MeMethod::Dia,
                 MeMethod::Dia,
-                MeMethod::Hex,
+                MeMethod::Dia,
                 MeMethod::Hex,
                 MeMethod::Hex,
                 MeMethod::Hex,
@@ -531,6 +537,7 @@ impl Params {
                 _ => [0, 24],
             },
             rd_near: if pi == 5 { 16 } else { 8 },
+            i8_min: if pi == 2 { 200 } else { 0 },
             i4_min: if (2..6).contains(&pi) { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
             skip_sad: if pi < 2 { 3 } else { 1 },
@@ -542,8 +549,11 @@ impl Params {
             rd: pi >= 2,
             rd_level: [0, 0, 1, 1, 1, 2, 3, 3, 3, 3][pi],
             threads: 0,
-            lookahead: [5, 10, 10, 20, 30, 40, 50, 60, 60, 60][pi],
+            // `veryfast` looks further ahead than libx264's, which costs next to nothing, and has
+            // a gentler tree in return so that still pictures do not gain too much.
+            lookahead: [5, 10, 20, 20, 30, 40, 50, 60, 60, 60][pi],
             mbtree: pi > 1,
+            tree_strength: if pi == 2 { 0.875 } else { 1.0 },
             crf_offset: [5.8, 5.8, 5.8, 4.85, 5.0, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
             psy,
             annexb: !cfg.global_header,

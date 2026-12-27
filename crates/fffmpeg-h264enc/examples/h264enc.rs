@@ -33,16 +33,9 @@ fn main() {
     };
     let mut input = std::io::BufReader::new(std::fs::File::open(&a[1]).unwrap());
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a[5]).unwrap());
-    let size = w * h * 3 / 2;
+    let size = w * h + 2 * w.div_ceil(2) * h.div_ceil(2);
     let mut buf = vec![0u8; size];
-    let mut frames = Vec::new();
-    while frames.len() < max_frames && input.read_exact(&mut buf).is_ok() {
-        let mut f = VideoFrame::from_packed_bytes(PixelFormat::Yuv420p, w, h, &buf).unwrap();
-        f.pts = Some(frames.len() as i64);
-        f.time_base = Rational::new(fps.den, fps.num);
-        frames.push(Frame::Video(f));
-    }
-    let n = frames.len();
+    let mut n = 0;
     let t0 = std::time::Instant::now();
     let mut bytes = 0usize;
     let mut drain = |enc: &mut fffmpeg_h264enc::H264Encoder, out: &mut dyn Write| loop {
@@ -58,8 +51,24 @@ fn main() {
             }
         }
     };
-    for f in &frames {
-        if let Err(e) = enc.send_frame(f) {
+    let mut frame = Frame::Video(VideoFrame::from_packed_bytes(PixelFormat::Yuv420p, w, h, &buf).unwrap());
+    while n < max_frames && input.read_exact(&mut buf).is_ok() {
+        // The same frame again: fresh memory for each is slow.
+        let Frame::Video(f) = &mut frame else { unreachable!() };
+        let mut rest = &buf[..];
+        for (i, p) in f.planes.iter_mut().enumerate() {
+            let (pw, ph) = if i == 0 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+            let (now, later) = rest.split_at(pw * ph);
+            let stride = p.stride;
+            for (d, s) in p.data.chunks_mut(stride).zip(now.chunks(pw)) {
+                d[..pw].copy_from_slice(s);
+            }
+            rest = later;
+        }
+        f.pts = Some(n as i64);
+        f.time_base = Rational::new(fps.den, fps.num);
+        n += 1;
+        if let Err(e) = enc.send_frame(&frame) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
