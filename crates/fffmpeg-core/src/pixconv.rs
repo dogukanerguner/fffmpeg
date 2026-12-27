@@ -447,7 +447,9 @@ fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
             let one =
                 |v: &[u8], x: usize| ((words(v) - excess(words(v))).saturating_add(dither[x & 15]) >> down).min(max);
             if d == 8 {
-                let whole = w / 16 * 16;
+                let done = kernels::reduce_row(from, low, if full { d } else { 16 }, &dither, down, to);
+                let (from, to) = (&from[2 * done..], &mut to[done..]);
+                let whole = to.len() / 16 * 16;
                 for (o, v) in to.chunks_exact_mut(16).zip(from.chunks_exact(32)) {
                     for (x, o) in o.iter_mut().enumerate() {
                         *o = one(&v[2 * x..2 * x + 2], x) as u8;

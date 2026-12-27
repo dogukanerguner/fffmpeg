@@ -529,11 +529,65 @@ pub struct HFilter16 {
     blocks: Vec<(u32, [u8; 16])>,
     /// Per eight outputs and tap: the weights.
     coef: Vec<[i16; 8]>,
+    /// The same filter for AVX2, where the ratio allows it.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pairs: Option<Pairs16>,
+}
+
+/// [`Pairs`] for samples of 16 bits: the `n`th pairs of four outputs lie within eight
+/// samples (reductions up to 2:1).
+#[derive(Clone, Debug)]
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct Pairs16 {
+    /// Pairs per output.
+    n: usize,
+    /// Per eight outputs: the first samples of its halves, and the bytes behind them of the
+    /// first pairs.
+    blocks: Vec<([u32; 2], [u8; 32])>,
+    /// Weights: per block, per pair, two taps of each of the eight outputs.
+    coef: Vec<[i16; 16]>,
+}
+
+impl Pairs16 {
+    /// `None` where the ratio is too large. Covers whole groups of eight outputs only.
+    fn new(a: &Axis) -> Option<Pairs16> {
+        let used = |row: &[i16]| {
+            let first = row.iter().position(|c| *c != 0).unwrap_or(0);
+            (first, row.iter().rposition(|c| *c != 0).map_or(1, |l| l + 1 - first))
+        };
+        let n = a.coef.chunks_exact(a.taps).map(|row| used(row).1).max()?.div_ceil(2);
+        let mut p = Pairs16 { n, blocks: Vec::new(), coef: Vec::new() };
+        for (pos, coef) in a.pos.chunks_exact(8).zip(a.coef.chunks_exact(8 * a.taps)) {
+            let row = |j: usize| &coef[j * a.taps..][..a.taps];
+            // the taps that count, but none before the first or behind the last one there is
+            let skip: [usize; 8] = std::array::from_fn(|j| used(row(j)).0.min(a.taps.saturating_sub(2 * n)));
+            let at: [u32; 8] = std::array::from_fn(|j| pos[j] + skip[j] as u32);
+            let (lo, hi) = at.split_at(4);
+            let first = [*lo.iter().min()?, *hi.iter().min()?];
+            let mut pick = [0u8; 32];
+            for (j, (o, v)) in pick.chunks_exact_mut(4).zip(at).enumerate() {
+                let from = v - first[j / 4];
+                if from > 6 {
+                    return None;
+                }
+                o.iter_mut().zip(2 * from as u8..).for_each(|(o, b)| *o = b);
+            }
+            p.blocks.push((first, pick));
+            for q in 0..n {
+                let weight = |j: usize| row(j / 2).get(skip[j / 2] + 2 * q + j % 2).copied().unwrap_or(0);
+                p.coef.push(std::array::from_fn(weight));
+            }
+        }
+        Some(p)
+    }
 }
 
 impl HFilter16 {
     pub fn new(axis: Axis) -> HFilter16 {
-        let mut f = HFilter16 { used: 0, blocks: Vec::new(), coef: Vec::new(), axis };
+        let mut f = HFilter16 { used: 0, blocks: Vec::new(), coef: Vec::new(), pairs: None, axis };
+        if cfg!(target_arch = "x86_64") && !f.axis.identity {
+            f.pairs = Pairs16::new(&f.axis);
+        }
         if !cfg!(target_arch = "aarch64") || f.axis.identity {
             return f;
         }
@@ -569,6 +623,23 @@ impl HFilter16 {
             done = whole.min(out.len() / 8);
             // SAFETY: the samples of these blocks lie inside `src`, their outputs in `out`.
             unsafe { neon::h16_blocks(&self.blocks[..done], &self.coef, self.used, src, add, shift, out) };
+            done *= 8;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(p), true) = (&self.pairs, tier >= Tier::Avx2) {
+            let inside = |b: &&([u32; 2], _)| b.0[0].max(b.0[1]) as usize + 2 * p.n + 6 <= src.len();
+            done = p.blocks.iter().take_while(inside).count().min(out.len() / 8);
+            // SAFETY: the samples of these blocks lie inside `src`, their outputs in `out`;
+            // the CPU supports AVX2.
+            unsafe {
+                match p.n {
+                    1 => x86::h16_pairs::<1>(p, done, src, add, shift, out),
+                    2 => x86::h16_pairs::<2>(p, done, src, add, shift, out),
+                    3 => x86::h16_pairs::<3>(p, done, src, add, shift, out),
+                    4 => x86::h16_pairs::<4>(p, done, src, add, shift, out),
+                    _ => x86::h16_pairs::<0>(p, done, src, add, shift, out),
+                }
+            }
             done *= 8;
         }
         h16(tier, &self.axis, done, src, add, shift, &mut out[done..]);
@@ -1992,8 +2063,42 @@ mod neon {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{h16_portable, v32_portable, HFilter8, Pairs, Ramp, VFold, VPair, VTap, Weights};
+    use super::{h16_portable, v32_portable, HFilter8, Pairs, Pairs16, Ramp, VFold, VPair, VTap, Weights};
     use core::arch::x86_64::*;
+
+    /// The first `blocks` groups of eight outputs; `N`: the number of pairs, 0 for any.
+    ///
+    /// # Safety
+    /// For each of the blocks, `2 n + 6` samples from both of its first ones on lie inside
+    /// `src`; `out` has eight samples per block.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn h16_pairs<const N: usize>(
+        p: &Pairs16,
+        blocks: usize,
+        src: &[i16],
+        add: i32,
+        shift: u32,
+        out: &mut [i16],
+    ) {
+        let n = if N == 0 { p.n } else { N };
+        let (add, down) = (_mm256_set1_epi32(add), _mm_cvtsi32_si128(shift as i32));
+        let sp = src.as_ptr();
+        for (b, (first, pick)) in p.blocks.iter().enumerate().take(blocks) {
+            let (lo, hi) = (sp.add(first[0] as usize), sp.add(first[1] as usize));
+            let pick = _mm256_loadu_si256(pick.as_ptr().cast());
+            let c = p.coef.as_ptr().add(b * n);
+            let mut v = add;
+            for k in 0..n {
+                let s = _mm256_castsi128_si256(_mm_loadu_si128(lo.add(2 * k).cast()));
+                let s = _mm256_inserti128_si256::<1>(s, _mm_loadu_si128(hi.add(2 * k).cast()));
+                let c = _mm256_loadu_si256(c.add(k).cast());
+                v = _mm256_add_epi32(v, _mm256_madd_epi16(_mm256_shuffle_epi8(s, pick), c));
+            }
+            let v = _mm256_sra_epi32(v, down);
+            let v = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            _mm_storeu_si128(out.as_mut_ptr().add(8 * b).cast(), v);
+        }
+    }
 
     #[target_feature(enable = "avx2")]
     pub unsafe fn h16_avx2(a: super::HTaps<'_>, src: &[i16], add: i32, shift: u32, out: &mut [i16]) {
@@ -2763,6 +2868,33 @@ mod tests {
                         h16(t, &a, 0, &wide, 0, 7, &mut out[..dw]);
                         assert_eq!(out[..dw], want[..], "{k:?} {sw}->{dw} 16 bit {t:?}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_samples_agree() {
+        let mut r = Rng(5);
+        for (dw, taps, step, most) in
+            [(64, 4, 0.7, 4), (61, 8, 1.5, 6), (40, 8, 2.0, 8), (33, 12, 1.9, 9), (24, 12, 3.1, 12)]
+        {
+            let sw = (dw as f64 * step) as usize + taps;
+            let pos: Vec<u32> = (0..dw).map(|i| (i as f64 * step) as u32).collect();
+            let mut coef = vec![0i16; dw * taps];
+            for row in coef.chunks_exact_mut(taps) {
+                let from = r.next() as usize % (taps - most + 1);
+                row[from..from + most].fill_with(|| (r.next() % 2000) as i16 - 300);
+            }
+            let f = HFilter16::new(Axis { taps, pos, coef, identity: false, copies: false });
+            let src: Vec<i16> = (0..sw).map(|_| r.next() as i16).collect();
+            for (add, shift) in [(0, 15), (1 << 29, 15)] {
+                let mut want = vec![0; dw];
+                h16_portable((&f.axis.pos, &f.axis.coef, taps), &src, add, shift, &mut want);
+                for t in cpu::available() {
+                    let mut got = vec![0; dw];
+                    f.run(t, &src, add, shift, &mut got);
+                    assert_eq!(got, want, "{dw} {taps} {step} {t:?}");
                 }
             }
         }
