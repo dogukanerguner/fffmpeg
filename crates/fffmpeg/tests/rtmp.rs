@@ -38,14 +38,21 @@ impl Drop for Dir {
     }
 }
 
+/// Held while a program is started and while a port is tried out.
+static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// See `sockets.rs`: ports below the range the system hands out, each used once. The range
 /// is another one than there, the two run at the same time.
 fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let base = std::process::id().wrapping_mul(7919) % 1_900;
+    // programs that run at the same time have ports of their own, too
+    let base = std::process::id() % 200 * 50;
     loop {
-        let port = 30_050 + ((base + NEXT.fetch_add(1, Ordering::Relaxed)) % 1_900) as u16;
+        let port = (10_000 + base + NEXT.fetch_add(1, Ordering::Relaxed) % 50) as u16;
+        // a program that another test starts at that moment could inherit the socket, and the
+        // port would stay taken for as long as it runs
+        let _no_spawn = SPAWN.lock().unwrap();
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
@@ -53,6 +60,7 @@ fn free_port() -> u16 {
 }
 
 fn spawn(bin: &str, args: &str) -> Child {
+    let _lock = SPAWN.lock().unwrap();
     Command::new(bin)
         .args(["-hide_banner", "-v", "error", "-nostdin", "-y"])
         .args(args.split_whitespace())
@@ -358,6 +366,7 @@ fn stopped_with_q() {
     let rx = spawn(FFFMPEG, &format!("-listen 1 -i {url} -c copy {got}"));
     let start = Instant::now();
     let o = loop {
+        let _lock = SPAWN.lock().unwrap();
         let mut tx = Command::new(FFFMPEG)
             .args(["-v", "error", "-re", "-stream_loop", "-1", "-i", source(), "-c", "copy", "-f", "flv", &url])
             .stdin(Stdio::piped())
@@ -365,6 +374,7 @@ fn stopped_with_q() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(_lock);
         std::thread::sleep(Duration::from_millis(1500));
         let _ = tx.stdin.take().unwrap().write_all(b"q");
         let o = finish(tx);
@@ -412,6 +422,7 @@ fn secrets_are_not_printed() {
     let run = |args: &str, probe: bool| {
         let bin = if probe { env!("CARGO_BIN_EXE_fffprobe") } else { FFFMPEG };
         let report = d.path("report.log");
+        let _lock = SPAWN.lock().unwrap();
         let c = Command::new(bin)
             .args(["-v", "debug"])
             .args(args.split_whitespace())
@@ -422,6 +433,7 @@ fn secrets_are_not_printed() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(_lock);
         let o = finish(c);
         let all = text(&o) + &String::from_utf8_lossy(&o.stdout) + &std::fs::read_to_string(&report).unwrap();
         for secret in ["SECRETKEY", "PASSWORD", "TOKEN"] {
@@ -576,7 +588,7 @@ fn reconnecting_ends_when_refused() {
 #[test]
 fn recovery_of_fifo() {
     let fifo = "-attempt_recovery 1 -recovery_wait_time 0.3";
-    another_receiver("fifo", ("rtmp", ""), &format!("-f fifo -fifo_format flv {fifo} URL"), true);
+    another_receiver("fifo", ("rtmp", ""), &format!("-map 0 -f fifo -fifo_format flv {fifo} URL"), true);
 }
 
 /// Two servers and a file from one encode; one of the servers goes away.

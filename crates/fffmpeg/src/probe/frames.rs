@@ -164,6 +164,10 @@ impl PacketState {
                     side.discard = true;
                 }
             }
+            if self.format == "concat" && p.duration > 0 {
+                let skip = side.skip_samples.map_or(p.skip_samples as i64, |(k, _)| k);
+                side.discard |= skip > 0 && skip >= ts_to_samples(p.duration, s);
+            }
             // samples the container cuts off the end of the stream: said by the demuxer
             // (MP3 LAME tag, Matroska DiscardPadding, Ogg), or worked out from the durations
             if p.discard_padding > 0 {

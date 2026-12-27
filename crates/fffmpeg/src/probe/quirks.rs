@@ -603,13 +603,16 @@ fn display_matrix(s: &mut StreamInfo) {
 fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) {
     let movie = mp4meta::read(path);
     for (i, s) in media.streams.iter_mut().enumerate() {
-        // the base frame rate is the one all sample durations are multiples of (known
-        // already when it differs from the average)
-        if let (MediaType::Video, Some(sc), true) = (s.media, scan, s.r_frame_rate == s.avg_frame_rate) {
+        // the base frame rate is the one all sample durations are multiples of, or the clock
+        // itself when that is too fine for a frame rate
+        if let (MediaType::Video, Some(sc), false) = (s.media, scan, s.base_known) {
             let tb = sc.first.get(i).and_then(|p| p.as_ref()).map(|p| p.time_base).filter(|tb| tb.is_valid());
             let step = sc.dts_step.get(i).copied().unwrap_or(0);
             if let (Some(tb), true) = (tb, step > 0 && s.disposition & super::info::DISP_ATTACHED_PIC == 0) {
-                let rate = Rational::new(tb.den, tb.num * step).reduced();
+                let mut rate = Rational::new(tb.den, tb.num * step).reduced();
+                if rate.as_f64() >= 500.0 {
+                    rate = Rational::new(tb.den, tb.num);
+                }
                 if rate.num > 0 && rate.den > 0 {
                     s.r_frame_rate = rate;
                 }

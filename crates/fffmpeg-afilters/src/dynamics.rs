@@ -1,5 +1,4 @@
-//! Dynamics processors: `acompressor`, `agate`, `alimiter`, `compand`, `dynaudnorm`,
-//! plus the reusable look-ahead [`Limiter`].
+//! Dynamics processors: `acompressor`, `agate`, `alimiter`, `compand`, `dynaudnorm`.
 use crate::util::{
     audio_frame64, audio_inputs, db_to_lin, desc, double, into_f64, pts_in_samples, split_list, Ctx, Dsp64, FifoT, O,
 };
@@ -132,230 +131,92 @@ impl<D: Dsp64> Compensated<D> {
 // look-ahead limiter
 // ---------------------------------------------------------------------------------------
 
-/// A brick-wall look-ahead limiter.
+/// A brick-wall look-ahead limiter, as ffmpeg's `alimiter` behaves.
 ///
-/// For every sample the gain needed to stay below the ceiling is computed, passed
-/// through an instant-attack / linear-release follower, a sliding minimum over the
-/// look-ahead window and a moving average of the same length. The smoothed gain is
-/// applied to the audio delayed by the look-ahead, so the gain is already down when a
-/// peak arrives and the output never exceeds the ceiling. Channels are linked.
-///
-/// The output lags the input by [`Limiter::lookahead`] samples.
-#[derive(Clone, Debug)]
-pub struct Limiter {
-    limit: f64,
-    look: usize,
-    /// Release time in samples.
-    release: f64,
-    /// Release follower state and its current per-sample recovery step.
-    r: f64,
-    step: f64,
-    /// Sliding minimum (monotonic queue of `(sample index, value)`).
-    minq: VecDeque<(u64, f64)>,
-    /// Moving average ring over the last `look` minima.
-    ring: Vec<f64>,
-    ring_pos: usize,
-    ring_sum: f64,
-    /// Audio delay lines.
-    delay: Vec<Vec<f32>>,
-    dpos: usize,
-    n: u64,
-    /// Automatic release control: `(follower coefficient, amount)`.
-    asc: Option<(f64, f64)>,
-    asc_avg: f64,
-    env: Vec<f32>,
-}
-
-impl Limiter {
-    /// `limit` is the linear ceiling; `attack_ms` is the look-ahead, `release_ms` the
-    /// time constant with which the gain recovers.
-    pub fn new(rate: u32, channels: usize, limit: f64, attack_ms: f64, release_ms: f64) -> Limiter {
-        let look = (attack_ms * rate.max(1) as f64 / 1000.0).round() as usize;
-        Limiter::with_lookahead(rate, channels, limit, look, release_ms)
-    }
-
-    /// Like [`Limiter::new`] with the look-ahead given in samples (at least 1).
-    pub fn with_lookahead(rate: u32, channels: usize, limit: f64, lookahead: usize, release_ms: f64) -> Limiter {
-        let rate = rate.max(1) as f64;
-        let look = lookahead.max(1);
-        let release = (release_ms.max(0.01) * rate / 1000.0).max(1.0);
-        Limiter {
-            limit: limit.max(1e-9),
-            look,
-            release,
-            r: 1.0,
-            step: 0.0,
-            minq: VecDeque::new(),
-            ring: vec![1.0; look],
-            ring_pos: 0,
-            ring_sum: look as f64,
-            delay: vec![vec![0.0; look]; channels],
-            dpos: 0,
-            n: 0,
-            asc: None,
-            asc_avg: 1.0,
-            env: Vec::new(),
-        }
-    }
-
-    /// Enable automatic release control: sustained limiting slows the recovery down.
-    /// `amount` in `0..=1`.
-    pub fn set_asc(&mut self, rate: u32, release_ms: f64, amount: f64) {
-        let coef = 1.0 - (-1.0 / (release_ms.max(0.01) * 10.0 * rate.max(1) as f64 / 1000.0)).exp();
-        self.asc = Some((coef, amount.clamp(0.0, 1.0)));
-    }
-
-    pub fn set_limit(&mut self, limit: f64) {
-        self.limit = limit.max(1e-9);
-    }
-
-    /// Output latency in samples.
-    pub fn lookahead(&self) -> usize {
-        self.look
-    }
-
-    /// Limit `audio` in place (output delayed by the look-ahead). `env`, when given, is
-    /// the peak level per sample to react to (e.g. an inter-sample peak estimate);
-    /// otherwise the largest channel magnitude is used.
-    pub fn process(&mut self, audio: &mut [Vec<f32>], env: Option<&[f32]>) {
-        let n = audio.first().map_or(0, |c| c.len());
-        if n == 0 {
-            return;
-        }
-        let mut own = std::mem::take(&mut self.env);
-        let env: &[f32] = match env {
-            Some(e) => e,
-            None => {
-                own.clear();
-                own.resize(n, 0.0);
-                for c in audio.iter() {
-                    for (e, v) in own.iter_mut().zip(c) {
-                        *e = e.max(v.abs());
-                    }
-                }
-                &own
-            }
-        };
-        let look = self.look;
-        let limit = self.limit;
-        // gain signal, written into a scratch buffer reused across the channel loop
-        let mut gains = vec![0f32; n];
-        for i in 0..n {
-            let p = env[i] as f64;
-            let req = if p > limit { limit / p } else { 1.0 };
-            let target = match self.asc {
-                Some((coef, amount)) => {
-                    self.asc_avg += (req - self.asc_avg) * coef;
-                    1.0 - amount * (1.0 - self.asc_avg)
-                }
-                None => 1.0,
-            };
-            let mut r = self.r;
-            if r < target {
-                r = (r + self.step).min(target);
-            }
-            if req < r {
-                // new peak: drop at once, then recover linearly over the release time
-                r = req;
-                self.step = (1.0 - r) / self.release;
-            }
-            self.r = r;
-            // sliding minimum over the last look+1 values
-            while let Some(&(_, v)) = self.minq.back() {
-                if v >= r {
-                    self.minq.pop_back();
-                } else {
-                    break;
-                }
-            }
-            self.minq.push_back((self.n, r));
-            while let Some(&(idx, _)) = self.minq.front() {
-                if idx + (look as u64) < self.n {
-                    self.minq.pop_front();
-                } else {
-                    break;
-                }
-            }
-            let m = self.minq.front().map_or(1.0, |v| v.1);
-            // moving average over `look` minima
-            self.ring_sum += m - self.ring[self.ring_pos];
-            self.ring[self.ring_pos] = m;
-            self.ring_pos += 1;
-            if self.ring_pos == look {
-                self.ring_pos = 0;
-                // re-sum once per revolution so rounding errors cannot accumulate
-                self.ring_sum = self.ring.iter().sum();
-            }
-            gains[i] = (self.ring_sum / look as f64).min(1.0) as f32;
-            self.n += 1;
-        }
-        for (c, line) in audio.iter_mut().zip(self.delay.iter_mut()) {
-            let mut pos = self.dpos;
-            for (v, g) in c.iter_mut().zip(&gains) {
-                let d = line[pos];
-                line[pos] = *v;
-                *v = d * *g;
-                pos += 1;
-                if pos == look {
-                    pos = 0;
-                }
-            }
-        }
-        self.dpos = (self.dpos + n) % look;
-        self.env = own;
-    }
-}
-
+/// The gain is a chain of straight lines. A sample above the limit has to leave with the
+/// gain `limit / |sample|`, so from the moment it comes in the gain heads for that value,
+/// unless it already falls faster; behind the peak it rises to 1 within the release time.
+/// Peaks that arrive while the gain is under way bend the lines between them down, never
+/// up. The audio is delayed by the attack time. All channels share the gain.
 struct ALimiter {
     level_in: f64,
     level_out: f64,
     limit: f64,
     attack: f64,
     release: f64,
-    asc: bool,
-    asc_level: f64,
     auto_level: bool,
-    lim: Option<Limiter>,
+    /// Attack and release in samples.
+    look: usize,
+    fall: f64,
+    gain: f64,
+    slope: f64,
+    /// Peaks on their way through the delay: when they leave, their gain, the slope after them.
+    peaks: VecDeque<(u64, f64, f64)>,
+    delay: Vec<VecDeque<f64>>,
+    n: u64,
+}
+
+impl ALimiter {
+    /// ffmpeg's output lags by one sample less than the attack time.
+    fn lag(&self) -> usize {
+        self.look - 1
+    }
+
+    fn peak(&mut self, level: f64) {
+        let target = self.limit / level;
+        let release = (1.0 - target) / self.fall;
+        let at = self.n + self.lag() as u64;
+        let slope = (target - self.gain) / self.look as f64;
+        if slope < self.slope {
+            self.slope = slope;
+            self.peaks.clear();
+            self.peaks.push_back((at, target, release));
+            return;
+        }
+        let bend = self.peaks.iter().position(|p| (target - p.1) / ((at - p.0) as f64) < p.2);
+        if let Some(i) = bend {
+            let p = &mut self.peaks[i];
+            p.2 = (target - p.1) / (at - p.0) as f64;
+            self.peaks.truncate(i + 1);
+            self.peaks.push_back((at, target, release));
+        }
+    }
 }
 
 impl Dsp64 for ALimiter {
     fn setup(&mut self, rate: u32, channels: usize) -> Result<()> {
-        // ffmpeg's alimiter delays by floor(attack * rate) - 1 samples; do the same so
-        // both stay sample-aligned
-        let look = ((self.attack * rate as f64 / 1000.0 + 1e-9) as usize).saturating_sub(1).max(1);
-        let mut l = Limiter::with_lookahead(rate, channels, self.limit, look, self.release);
-        if self.asc {
-            l.set_asc(rate, self.release, self.asc_level);
-        }
-        self.lim = Some(l);
+        self.look = ((rate as f64 * self.attack / 1000.0) as usize).max(1);
+        self.fall = rate as f64 * self.release / 1000.0;
+        self.delay = vec![VecDeque::from(vec![0.0; self.lag()]); channels];
         Ok(())
     }
-    fn run(&mut self, wide: &mut [Vec<f64>], _ctx: &Ctx) {
-        let Some(l) = &mut self.lim else { return };
-        // (the limiter itself works in single precision)
-        let mut narrow: Vec<Vec<f32>> = wide.iter().map(|c| c.iter().map(|v| *v as f32).collect()).collect();
-        let ch = &mut narrow[..];
-        if self.level_in != 1.0 {
-            let g = self.level_in as f32;
-            for c in ch.iter_mut() {
-                for v in c.iter_mut() {
-                    *v *= g;
-                }
+    fn run(&mut self, audio: &mut [Vec<f64>], _ctx: &Ctx) {
+        let n = audio.first().map_or(0, |c| c.len());
+        let post = self.level_out * if self.auto_level { 1.0 / self.limit } else { 1.0 };
+        for i in 0..n {
+            let mut level = 0f64;
+            for (c, d) in audio.iter_mut().zip(&mut self.delay) {
+                let v = c[i] * self.level_in;
+                level = level.max(v.abs());
+                d.push_back(v);
             }
-        }
-        l.process(ch, None);
-        let post = (self.level_out * if self.auto_level { 1.0 / self.limit } else { 1.0 }) as f32;
-        if post != 1.0 {
-            for c in ch.iter_mut() {
-                for v in c.iter_mut() {
-                    *v *= post;
-                }
+            if level > self.limit && level.is_finite() {
+                self.peak(level);
             }
-        }
-        for (w, n) in wide.iter_mut().zip(&narrow) {
-            for (a, b) in w.iter_mut().zip(n) {
-                *a = *b as f64;
+            self.gain += self.slope;
+            let gain = self.gain;
+            if let Some(&(_, target, slope)) = self.peaks.front().filter(|p| p.0 == self.n) {
+                self.peaks.pop_front();
+                (self.gain, self.slope) = (target, slope);
             }
+            for (c, d) in audio.iter_mut().zip(&mut self.delay) {
+                c[i] = (d.pop_front().unwrap_or(0.0) * gain).clamp(-self.limit, self.limit) * post;
+            }
+            if self.gain > 1.0 {
+                (self.gain, self.slope) = (1.0, 0.0);
+                self.peaks.clear();
+            }
+            self.n += 1;
         }
     }
 }
@@ -368,13 +229,19 @@ fn make_alimiter(o: &Options) -> Result<Box<dyn Filter>> {
         limit: o.num_in(&["limit"], 1.0, 0.0625, 1.0)?,
         attack: o.num_in(&["attack"], 5.0, 0.1, 80.0)?,
         release: o.num_in(&["release"], 50.0, 1.0, 8000.0)?,
-        asc: o.flag(&["asc"], false),
-        asc_level: o.num_in(&["asc_level"], 0.5, 0.0, 1.0)?,
         auto_level: o.flag(&["level"], true),
-        lim: None,
+        look: 1,
+        fall: 1.0,
+        gain: 1.0,
+        slope: 0.0,
+        peaks: VecDeque::new(),
+        delay: Vec::new(),
+        n: 0,
     };
+    // (`asc` changes nothing that can be measured in ffmpeg 8.1)
+    let _ = (o.flag(&["asc"], false), o.num_in(&["asc_level"], 0.5, 0.0, 1.0)?);
     if o.flag(&["latency"], false) {
-        Ok(Box::new(Compensated::new(d, |d: &ALimiter| d.lim.as_ref().map_or(0, |l| l.lookahead()), |_| {})))
+        Ok(Box::new(Compensated::new(d, |d: &ALimiter| d.lag(), |_| {})))
     } else {
         double(d)
     }
@@ -1812,7 +1679,6 @@ mod tests {
         assert!(y[12000] <= 0.5 + 1e-6 && y[18000] <= 0.5 + 1e-6 && y[18000] > 0.499);
         assert!(y[24100] < 0.2, "still recovering right after the burst");
         assert!((y[24000 + 2400 + 300] - 0.2).abs() < 1e-6, "recovered after the release time");
-        assert_eq!(Limiter::new(48000, 1, 1.0, 10.0, 100.0).lookahead(), 480);
     }
 
     /// Without a threshold every frame counts in the smoothing, a silent one too:
@@ -1920,9 +1786,9 @@ mod tests {
             // `compress`: ffmpeg's threshold search depends on out-of-range llrint()
             // behaviour (differs between x86 and ARM builds); we follow the x86 result.
             ("dynaudnorm", "f=150:g=5:s=4", 0.05, 30.0),
-            // alimiter is an independent design: same ceiling and timing, different gain curve
-            ("alimiter", "limit=0.5:level=0", 0.5, 15.0),
-            ("alimiter", "limit=0.5:attack=10:release=200:level=0:latency=1", 0.2, 25.0),
+            ("alimiter", "limit=0.5:level=0", 1e-6, 120.0),
+            ("alimiter", "limit=0.2:attack=2:release=10:level_in=1.5:level_out=0.8", 1e-6, 120.0),
+            ("alimiter", "limit=0.5:attack=10:release=200:level=0:latency=1", 1e-6, 120.0),
         ];
         for (n, a, tol, min_snr) in cases {
             let Some((snr, err)) = ffmpeg_cmp(n, a, rate, &input) else { return };

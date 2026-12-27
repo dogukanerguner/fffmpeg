@@ -22,6 +22,8 @@ pub enum Mode {
     Vscfr,
     Vfr,
     Passthrough,
+    /// `drop` (deprecated): the times are thrown away, one frame follows the other.
+    Drop,
 }
 
 impl Mode {
@@ -31,6 +33,7 @@ impl Mode {
             "passthrough" => Mode::Passthrough,
             "cfr" => Mode::Cfr,
             "vfr" => Mode::Vfr,
+            "drop" => Mode::Drop,
             "auto" => return Ok(None),
             _ => return Err(()),
         }))
@@ -48,7 +51,7 @@ impl Mode {
     }
 
     pub fn constant(self) -> bool {
-        matches!(self, Mode::Cfr | Mode::Vscfr)
+        matches!(self, Mode::Cfr | Mode::Vscfr | Mode::Drop)
     }
 }
 
@@ -127,6 +130,7 @@ impl VideoSync {
                 }
             }
             Mode::Passthrough => self.next_pts = ipts.round() as i64,
+            Mode::Drop => out_duration = 1,
         }
         let prev = prev.min(count).max(0);
         self.history = [prev, self.history[0], self.history[1]];
@@ -144,7 +148,7 @@ impl VideoSync {
 
     /// At the end of the stream: how many more copies of the last frame a constant rate needs.
     pub fn finish(&mut self) -> i64 {
-        let constant = self.mode.constant();
+        let constant = self.mode.constant() && self.mode != Mode::Drop;
         let n = if constant { median3(self.history[0], self.history[1], self.history[2]).max(0) } else { 0 };
         if n == 0 && self.last_dropped {
             // ffmpeg counts such a frame twice

@@ -93,6 +93,7 @@ impl Failure {
     /// ffmpeg's status and words for an error.
     fn summary(e: &Error) -> Failure {
         match e {
+            Error::Io(io) if io.raw_os_error() == Some(1) => Failure::new(-1, "Operation not permitted"),
             Error::Io(io) => match io.kind() {
                 std::io::ErrorKind::NotFound => Failure::new(-2, "No such file or directory"),
                 std::io::ErrorKind::PermissionDenied => Failure::new(-13, "Permission denied"),

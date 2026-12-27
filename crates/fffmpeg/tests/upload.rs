@@ -145,7 +145,9 @@ fn one_file_and_refusals() {
 
 #[test]
 fn transport_stream_over_udp() {
-    let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // below the ports that the system hands out; trying it out with `bind` could leave it taken
+    // by a program that another test starts at that moment
+    let port = 20_000 + std::process::id() % 10_000;
     let rx = Command::new(FFFMPEG)
         .args(["-hide_banner", "-v", "error", "-nostdin", "-timeout", "60000000", "-i"])
         .arg(format!("udp://127.0.0.1:{port}"))

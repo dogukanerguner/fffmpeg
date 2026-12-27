@@ -1000,6 +1000,12 @@ fn build_plan(
             ));
             Error::arg("")
         };
+        if fo.get("f") == Some("fifo") && fo.all("map").is_empty() && fo.get("fifo_format").is_some() {
+            // as with `tee`: streams are not picked for it
+            let mut n = note.borrow_mut();
+            n.lines.push(format!("{} Output file does not contain any stream", ctx(&format!("out#{oi}/fifo"))));
+            return Err(Error::arg(""));
+        }
         // (what matters about a queue is the format behind it)
         let name = match fo.get("f") {
             Some("fifo") => fo.get("fifo_format").filter(|f| *f != "fifo"),
@@ -1010,6 +1016,19 @@ fn build_plan(
                 .muxer_by_name(name)
                 .ok_or_else(|| no_muxer(format!("Requested output format '{name}' is not known.")))?,
             None => reg.muxer_for_filename(&fo.url).ok_or_else(|| {
+                let ext = fo.url.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                let known = [("amr", "amr_nb"), ("gsm", "gsm")].into_iter().find(|k| k.0 == ext);
+                if let (Some((format, codec)), true) = (known, fo.all("c").is_empty()) {
+                    // a format ffmpeg can write, but not without an external encoder
+                    let c = ctx(&format!("aost#{oi}:0"));
+                    let mut n = note.borrow_mut();
+                    n.lines.push(format!(
+                        "{c} Automatic encoder selection failed Default encoder for format {format} (codec {codec}) is \
+                         probably disabled. Please choose an encoder manually."
+                    ));
+                    n.lines.push(format!("{c} Error selecting an encoder"));
+                    return Error::not_found("encoder");
+                }
                 no_muxer(format!(
                     "Unable to choose an output format for '{}'; use a standard extension for the filename or \
                      specify the format manually.",
@@ -3226,6 +3245,29 @@ fn drain_packets(
     }
 }
 
+/// The frame rate of pictures shown for `seconds`, which may be rounded: a whole number or an
+/// NTSC rate if one is near.
+fn rate_of_duration(seconds: f64) -> Rational {
+    let rate = 1.0 / seconds;
+    let near = |r: Rational| (r.as_f64() / rate - 1.0).abs() < 2e-4;
+    let whole = Rational::new(rate.round().max(1.0) as i64, 1);
+    let ntsc = Rational::new((rate * 1.001).round().max(1.0) as i64 * 1000, 1001);
+    match (near(whole), near(ntsc)) {
+        (true, _) => whole,
+        (_, true) => ntsc,
+        _ => Rational::from_f64(rate, 1001),
+    }
+}
+
+/// The sample rate for an encoder that takes only `rates` (empty: any): the next higher one.
+fn encoder_rate(rates: &[u32], have: u32) -> u32 {
+    if rates.is_empty() || rates.contains(&have) {
+        return have;
+    }
+    let above = rates.iter().copied().filter(|r| *r >= have).min();
+    above.or(rates.iter().copied().max()).unwrap_or(have)
+}
+
 fn create_encoder(
     job: &EncJob,
     frame: &Frame,
@@ -3241,6 +3283,10 @@ fn create_encoder(
             let link_rate = info.map(|i| i.frame_rate).filter(|r| r.is_valid());
             let rate =
                 job.forced_rate.or(link_rate).or(Some(job.src_rate).filter(|r| r.is_valid())).unwrap_or_else(|| {
+                    if v.duration > 0 && v.time_base.is_valid() {
+                        // what the first frame says
+                        return rate_of_duration(v.time_base.as_f64() * v.duration as f64);
+                    }
                     let guess = v.time_base.inv();
                     if v.time_base.is_valid() && guess.as_f64() <= 240.0 {
                         guess
@@ -3629,6 +3675,9 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                 // sample ends the stream behind its first frame, as ffmpeg does.
                 let first = *audio_first.get_or_insert(start + skip);
                 if let Some(e) = job.end_us {
+                    if e == 0 {
+                        break 'recv;
+                    }
                     let limit = rescale(e, Rational::MICROS, per_sample);
                     let left = limit - (start - first);
                     if limit == 0 {
@@ -3660,15 +3709,9 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
             tail_checked = true;
             if let Frame::Audio(a) = &frame {
                 let mut parts = Vec::new();
-                let rates = job.desc.sample_rates;
-                if !rates.is_empty() && !rates.contains(&a.sample_rate) {
-                    let best = rates
-                        .iter()
-                        .copied()
-                        .filter(|r| *r >= a.sample_rate)
-                        .min()
-                        .unwrap_or_else(|| rates.iter().copied().max().unwrap());
-                    parts.push(format!("osr={best}"));
+                let rate = encoder_rate(job.desc.sample_rates, a.sample_rate);
+                if rate != a.sample_rate {
+                    parts.push(format!("osr={rate}"));
                 }
                 if job.desc.max_channels > 0 && a.channels() as u16 > job.desc.max_channels {
                     parts.push(format!("ac={}", job.desc.max_channels));
@@ -3766,15 +3809,18 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
     if alive && st.enc.is_some() && job.media == MediaType::Video && !st.done && failure.is_none() {
         alive = finish_video(&job, &mut st, &mut tx, shared)?;
     }
+    // (an encoder that has seen nothing has nothing to say at the end)
+    let fed = st.enc.is_some();
     if alive && st.enc.is_none() && job.media == MediaType::Audio && !shared.stop.load(Ordering::Relaxed) {
         // No audio arrived (`-ss` past the end, ...). ffmpeg still sets the encoder up from
         // what the filter graph says, and writes a file with an empty stream.
         if let Some(i) = info.as_ref().filter(|i| i.sample_rate > 0 && i.channels > 0) {
+            let most = if job.desc.max_channels > 0 { job.desc.max_channels } else { u16::MAX };
             let empty = fffmpeg_core::frame::AudioFrame::silence(
                 src_fmt.unwrap_or(SampleFormat::S16),
-                i.channels as usize,
+                i.channels.min(most) as usize,
                 0,
-                i.sample_rate,
+                encoder_rate(job.desc.sample_rates, i.sample_rate),
             );
             create_encoder(&job, &Frame::Audio(empty), info.as_ref(), src_fmt, &mut st, &mut tx)?;
         }
@@ -3793,7 +3839,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
         }
     }
     if let Some(enc) = st.enc.as_mut() {
-        if alive {
+        if alive && fed {
             enc.flush().map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
             let mut guard = 0;
             loop {
@@ -3857,7 +3903,10 @@ fn video_sync_mode(
         None => None,
     };
     if let Some(m) = requested {
-        if has_rate && !m.constant() {
+        if m == Mode::Drop {
+            log_warn!("-vsync/fps_mode drop is deprecated");
+        }
+        if has_rate && (!m.constant() || m == Mode::Drop) {
             return Err(Error::arg(
                 "One of -r/-fpsmax was specified together a non-CFR -vsync/-fps_mode. This is contradictory.",
             ));

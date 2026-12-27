@@ -67,6 +67,8 @@ pub struct StreamInfo {
     pub private: Vec<(&'static str, String)>,
     pub id: Option<u64>,
     pub r_frame_rate: Rational,
+    /// The demuxer has found the base rate.
+    pub base_known: bool,
     pub avg_frame_rate: Rational,
     pub time_base: Rational,
     pub start_pts: Option<i64>,
@@ -935,6 +937,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
         private: Vec::new(),
         id: show_ids.then_some(s.id),
         r_frame_rate: s.base_rate.unwrap_or(rate),
+        base_known: s.base_rate.is_some(),
         avg_frame_rate: rate,
         time_base: s.time_base,
         start_pts: s.start_time,
@@ -1096,7 +1099,7 @@ pub fn output_info(s: &Stream, format: &str, copied: bool, clock: Option<Rationa
 
 /// Everything ffprobe prints about an open input.
 pub fn analyze(url: &str, format: &FormatDesc, d: &dyn Demuxer, options: &fffmpeg_core::Options) -> Media {
-    let streams = super::refined_streams(url, format, d);
+    let streams = super::refined_streams(url, format, d, options);
     let first_codec = streams.first().map(|s| s.params.codec_id);
     let (format_name, format_long_name, show_ids, probe_score) = ff_format(format, url, first_codec);
     let scanned = scan(url, format, &streams, options);

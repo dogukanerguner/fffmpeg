@@ -323,7 +323,12 @@ const EAC3_PROFILE_ATMOS: i32 = 30;
 /// that signals SBR / parametric stereo implicitly looks like plain AAC-LC at half the
 /// sample rate until its first frame is read. For that the file is opened a second
 /// time, so only regular files are examined.
-pub fn refined_streams(url: &str, format: &FormatDesc, d: &dyn Demuxer) -> Vec<Stream> {
+pub fn refined_streams(
+    url: &str,
+    format: &FormatDesc,
+    d: &dyn Demuxer,
+    options: &fffmpeg_core::Options,
+) -> Vec<Stream> {
     use fffmpeg_core::CodecId;
     let mut streams = d.streams().to_vec();
     // codecs whose first packet says more than the container
@@ -336,8 +341,7 @@ pub fn refined_streams(url: &str, format: &FormatDesc, d: &dyn Demuxer) -> Vec<S
     if todo == 0 || !std::path::Path::new(url).is_file() {
         return streams;
     }
-    let options = fffmpeg_core::Options::new();
-    let Ok((_, mut second)) = crate::pipeline::open_demuxer(crate::registry(), url, Some(format.name), &options) else {
+    let Ok((_, mut second)) = crate::pipeline::open_demuxer(crate::registry(), url, Some(format.name), options) else {
         return streams;
     };
     let mut seen = vec![false; streams.len()];

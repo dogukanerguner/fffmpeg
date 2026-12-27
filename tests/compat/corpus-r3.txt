@@ -1296,10 +1296,10 @@ ffmpeg -hide_banner -i $IN/src.mp4 -i $IN/src.mkv -lavfi psnr -f null - 2>&1 | g
 ffmpeg -hide_banner -i $IN/src.mp4 -i $IN/src2.mp4 -lavfi ssim -f null - 2>&1 | grep -oE 'SSIM Y:.*'
 
 @r3-ms-psnr-stats [detect] stdout
-ffmpeg -v error -i $IN/src.mp4 -i $IN/src2.mp4 -lavfi psnr=stats_file=- -frames:v 3 -f null -
+ffmpeg -v error -t 0.3 -i $IN/src.mp4 -t 0.3 -i $IN/src2.mp4 -lavfi psnr=stats_file=- -f null -
 
 @r3-ms-ssim-stats [detect] stdout
-ffmpeg -v error -i $IN/src.mp4 -i $IN/src2.mp4 -lavfi ssim=stats_file=- -frames:v 3 -f null -
+ffmpeg -v error -t 0.3 -i $IN/src.mp4 -t 0.3 -i $IN/src2.mp4 -lavfi ssim=stats_file=- -f null -
 
 @r3-ms-idet [detect] stdout
 ffmpeg -hide_banner -i $IN/src.mp4 -vf idet -an -f null - 2>&1 | grep -oE '(Repeated|Single|Multi).*'

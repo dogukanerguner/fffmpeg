@@ -35,6 +35,16 @@
 - `noformat=yuv420p`, `join` with a layout, `interleave`, `separatefields` and `tile=overlap` give ffmpeg's formats, times and
   rates; an encoder gets the RGB format that the last filter could have worked in.
 - The compatibility corpus has 703 more commands (`corpus-r3.txt`).
+- `overlay` picks its working format as ffmpeg does (`format=auto`, `rgb`, …) and gives the same samples, on a main picture with
+  an alpha channel, too. The conversions between formats with alpha are swscale's.
+- `scale` obeys its flags (`bilinear`, `accurate_rnd`, …) when only the pixel format changes. RGB made of YUV that is scaled
+  back to YUV has limited range again (it was written as full range), and `out_range` and `out_color_matrix` count for RGB input.
+- `alimiter` gives ffmpeg's samples.
+- The `r_frame_rate` guess on irregular time stamps is ffmpeg's in nearly all cases (it showed the clock of the file).
+- `libx264` gets the exact times with `-enc_time_base` or without a known frame rate: the decode times ran at a constant rate.
+- `-t 0` and other empty outputs hold no audio frame and work with `libopus` at 44.1 kHz; `-fps_mode drop`; the first of several
+  `-vsync` counts where the later ones are numbers; formats without an encoder (`amr`, `gsm`) give ffmpeg's message and status.
+- `fffprobe -safe 0` no longer complains about "Unsafe file name".
 - `-f md5`, `-f hash` and `-f streamhash` keep the frames of a variable-rate input as they are, as in ffmpeg (0.4.0 made the
   rate constant and could add a frame). `-vsync` applies to all outputs wherever it stands; `-fps_mode` no longer takes numbers.
 - `-output_ts_offset` works (it was ignored); an explicit `-avoid_negative_ts` moves Matroska output by the decode

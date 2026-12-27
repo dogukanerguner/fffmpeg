@@ -202,7 +202,7 @@ The protocol is implemented here, in Rust, from the published specifications; TL
   (wrong credentials, no such application), after five in a row when it may pass (the server hangs up, which is
   also the answer to a wrong key, or the name is in use). Once the server has taken the stream for five seconds,
   only a clear refusal counts, three times in a row. Network errors are retried without end.
-  ffmpeg's way works as well: `-f fifo -fifo_format flv` with `-attempt_recovery`, `-recovery_wait_time`,
+  ffmpeg's way works as well: `-map 0 -f fifo -fifo_format flv` with `-attempt_recovery`, `-recovery_wait_time`,
   `-max_recovery_attempts`, `-recover_any_error`, `-restart_with_keyframe`, `-drop_pkts_on_overflow`,
   `-queue_size`, `-recovery_wait_streamtime` and `-format_opts`, with ffmpeg's defaults (without
   `-drop_pkts_on_overflow` the source waits, and only what was under way is lost). `-timeshift` is not
@@ -520,6 +520,7 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,397 | 2,379 |
 | `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 553 |
+| `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses | 175 | 175 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 33 | 33 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -709,8 +710,12 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   its window. `vignette` with dithering and `noise` use other random numbers. Not supported and refused:
   `perspective=interpolation=cubic`, `framepack=frameseq`, `vibrance=alternate=1`, `tinterlace=flags`,
   `lut2=d` other than 8, the sigma options of `atadenoise`.
-* **`overlay`** of a picture whose format has to be converted keeps it without alpha; ffmpeg converts to the format with an
-  (opaque) alpha channel, which FFV1 or PNG output then shows as `yuva444p` or `bgra`.
+* **`overlay`**: `format=yuv420p10` and its relatives compose in 8 bits. Between two pictures with subsampled chroma and an
+  alpha channel ffmpeg's result depends on its number of threads; ours is that of one thread.
+* **`-fps_mode drop`** (deprecated) numbers the frames one after the other in every format. ffmpeg does so only where the
+  file has no times; its Matroska and NUT files get one tick per frame, and MP4 and MPEG-TS fail.
+* **Frame rate guesses**: where no usual rate fits the times, `r_frame_rate` is the clock of the file, as in ffmpeg, but a
+  constant-rate output takes the average rate; ffmpeg then writes up to 90000 frames a second.
 * **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
 * **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
 * **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
@@ -782,9 +787,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   *input-side* `-t` and `-ss` values with more than six decimals may still be one sample off ffmpeg's.
   `resampler=soxr` is an error; `resampler=fff` selects the previous 80-tap resampler (sharper, not ffmpeg's
   samples).
-* **Not sample-identical to ffmpeg by design**: `afftdn`, `alimiter`, `dynaudnorm` (compress mode),
+* **Not sample-identical to ffmpeg by design**: `afftdn`, `dynaudnorm` (compress mode),
   the audio visualisers, `anoisesrc`, and the test pattern sources (`testsrc`, `testsrc2`, `smptebars`, …) are
   independent implementations with the same options, not clones.
+* **`alimiter` with mono input**: when nearly every sample of the attack time needs a gain of its own (a loud low tone),
+  ffmpeg 8.1 loses track and the gain falls to nothing for a while. Ours limits as it does with two channels.
 * **Gapless audio**: packets carry no side data, so encoder delay / padding travels as `initial_padding` plus
   shortened packet durations. This is exact for sample-accurate time bases and accurate to ≤ 0.5 ms otherwise.
 * **MP4**: files larger than 4 GiB use the 64-bit box paths, which have unit tests but have never been exercised
