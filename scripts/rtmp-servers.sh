@@ -63,19 +63,50 @@ run() {
 
 ENC="-c:v libx264 -preset veryfast -b:v 3000k -maxrate 3000k -bufsize 6000k -g 30 -c:a aac -b:a 128k -ar 44100"
 
+# both NAME URL URL: one encode to two streams and a file
+both() {
+  timeout -k 5 60 "$FF" -v error -nostdin -y -re -i src.mp4 $ENC -flags +global_header -map 0:v -map 0:a \
+    -f tee "[f=flv]$2|[f=flv:use_fifo=1]$3|both.mp4" 2> pub.log & local p=$!
+  sleep 3
+  timeout -k 5 30 ffmpeg -v error -nostdin -y -i "$2" -t $PULL -c copy out.flv 2> play.log & local q=$!
+  timeout -k 5 30 ffmpeg -v error -nostdin -y -i "$3" -t $PULL -c copy out2.flv 2> play2.log; local r2=$?
+  wait $q; local r1=$?
+  wait $p; local rp=$?
+  [ $rp$r1$r2 = 000 ] || { bad "$1: exits $rp $r1 $r2: $(head -2 pub.log play.log play2.log)"; return; }
+  check "$1, first" out.flv; check "$1, second" out2.flv
+  [ "$(ffprobe -v error -select_streams v -count_packets -show_entries stream=nb_read_packets -of csv=p=0 both.mp4)" = $((SECS * 30)) ] ||
+    bad "$1: the file is not complete"
+}
+
+# restart NAME CONTAINER PORT URL: the server is killed and started while we publish
+restart() {
+  timeout -k 5 90 "$FF" -v warning -nostdin -re -stream_loop 4 -i src.mp4 -t 35 -c copy -f flv \
+    -reconnect 1 -reconnect_delay_max 2 "$4" 2> pub.log & local p=$!
+  sleep 6
+  docker kill "$2" > /dev/null; sleep 2; docker start "$2" > /dev/null; wait_port "$3"
+  sleep 7
+  timeout -k 5 30 ffmpeg -v error -nostdin -y -i "$4" -t $PULL -c copy out.flv 2> play.log; local rq=$?
+  wait $p; local rp=$?
+  [ $rp$rq = 00 ] || { bad "$1: exits $rp $rq: $(tail -4 pub.log) $(head -2 play.log)"; return; }
+  grep -q "Recovery successful" pub.log || { bad "$1: nothing was recovered: $(tail -4 pub.log)"; return; }
+  check "$1" out.flv
+}
+
 suite() { # NAME PORT APP
   local n=$1 u=rtmp://127.0.0.1:$2/$3
   run "$n: fffmpeg publishes (copy), ffmpeg pulls" "$FF" "-c copy" "$u/a1" ffmpeg "$u/a1"
   run "$n: fffmpeg publishes (encode), ffmpeg pulls" "$FF" "$ENC" "$u/a2" ffmpeg "$u/a2"
   run "$n: ffmpeg publishes, fffmpeg pulls" ffmpeg "-c copy" "$u/a3" "$FF" "$u/a3"
   run "$n: fffmpeg publishes, fffmpeg pulls" "$FF" "-c copy" "$u/a4" "$FF" "$u/a4"
+  both "$n: one encode to two streams and a file" "$u/b1" "$u/b2"
+  restart "$n: the server is killed and started again" "rt-${n%-rtmp}" "$2" "$u/r1"
 }
 
 for s in $SERVERS; do
   say "== $s"
   case $s in
   mediamtx)
-    docker run -d --rm --name rt-mediamtx -p 19350:1935 -p 19360:1936 -v "$W:/certs:ro" \
+    docker run -d --name rt-mediamtx -p 19350:1935 -p 19360:1936 -v "$W:/certs:ro" \
       -e MTX_RTMPENCRYPTION=optional -e MTX_RTMPSERVERCERT=/certs/server.crt -e MTX_RTMPSERVERKEY=/certs/server.key \
       bluenviron/mediamtx:latest > /dev/null || { bad "$s does not start"; continue; }
     wait_port 19350; wait_port 19360
@@ -85,7 +116,23 @@ for s in $SERVERS; do
     run "mediamtx: fffmpeg pulls over rtmps" "$FF" "-c copy" rtmp://127.0.0.1:19350/live/s2 \
       "$FF -tls_verify 0" rtmps://localhost:19360/live/s2
     docker logs rt-mediamtx > $s.log 2>&1; docker rm -f rt-mediamtx > /dev/null
-    grep -E "ERR|invalid|unsupported" $s.log && bad "mediamtx logged errors" ;;
+    grep -E "ERR|invalid|unsupported" $s.log && bad "mediamtx logged errors"
+    # A user name and a password (dummies). MediaMTX takes them in the query of the stream name; to the
+    # user:password@ form, whose schemes it does not know, it says no, whoever asks.
+    docker run -d --name rt-auth -p 19353:1935 -e MTX_AUTHINTERNALUSERS_0_USER=joe -e MTX_AUTHINTERNALUSERS_0_PASS=dummypw \
+      -e MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish -e MTX_AUTHINTERNALUSERS_0_PERMISSIONS_1_ACTION=read \
+      bluenviron/mediamtx:latest > /dev/null || { bad "$s with users does not start"; continue; }
+    wait_port 19353
+    run "mediamtx: user name and password in the query, both ways" "$FF" "-c copy" \
+      "rtmp://127.0.0.1:19353/live/x1?user=joe&pass=dummypw" "$FF" "rtmp://127.0.0.1:19353/live/x1?user=joe&pass=dummypw"
+    for u in "rtmp://127.0.0.1:19353/live/x2?user=joe&pass=wrongpw" rtmp://joe:dummypw@127.0.0.1:19353/live/x2; do
+      for b in ffmpeg "$FF"; do
+        timeout -k 5 30 "$b" -v error -nostdin -i src.mp4 -t 2 -c copy -f flv "$u" 2> refuse.log; r=$?
+        [ $r != 0 ] && say "ok   mediamtx refuses $(basename "$b"), exit $r: $(head -1 refuse.log | cut -c1-200)" || bad "wrong credentials accepted"
+      done
+      grep -E "wrongpw|dummypw|x2" refuse.log && bad "a secret was printed"
+    done
+    docker logs rt-auth > auth.log 2>&1; docker rm -f rt-auth > /dev/null ;;
   nginx)
     cat > nginx.conf <<'CONF'
 worker_processes 1;
@@ -93,7 +140,7 @@ error_log /dev/stderr info;
 events { worker_connections 64; }
 rtmp { server { listen 1935; chunk_size 4096; application live { live on; record off; publish_notify on; } } }
 CONF
-    docker run -d --rm --name rt-nginx -p 19351:1935 -v "$W/nginx.conf:/etc/nginx/nginx.conf:ro" \
+    docker run -d --name rt-nginx -p 19351:1935 -v "$W/nginx.conf:/etc/nginx/nginx.conf:ro" \
       tiangolo/nginx-rtmp:latest > /dev/null || { bad "$s does not start"; continue; }
     wait_port 19351
     suite nginx-rtmp 19351 live
@@ -109,7 +156,7 @@ CONF
     docker logs rt-nginx > $s.log 2>&1; docker rm -f rt-nginx > /dev/null
     grep -E "\[(error|crit|alert)\]" $s.log | grep -v nosuchapp && bad "nginx logged errors" ;;
   srs)
-    docker run -d --rm --name rt-srs -p 19352:1935 -p 19380:8080 ossrs/srs:5 ./objs/srs -c conf/http.flv.live.conf \
+    docker run -d --name rt-srs -p 19352:1935 -p 19380:8080 ossrs/srs:5 ./objs/srs -c conf/http.flv.live.conf \
       > /dev/null || { bad "$s does not start"; continue; }
     wait_port 19352; wait_port 19380
     suite srs 19352 live

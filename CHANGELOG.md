@@ -7,6 +7,14 @@
   At the same preset it needs as few bits as before (`veryfast` 0.4 % more, `faster` and `medium` slightly fewer);
   `fast` now optimises the quantisation and needs 2.7 % fewer. CRF keeps its scale. The streams of these four
   presets differ from those of 0.4.0.
+- **Stream keys and passwords are no longer printed.** Messages, reports and `fffprobe` show `***` for the key and
+  the query of `rtmp(s)://` URLs and for user names and passwords in any URL.
+- Live output can reconnect: `-reconnect 1` on `rtmp(s)://` outputs, or ffmpeg's `fifo` muxer (`-f fifo
+  -attempt_recovery 1 …`), which is new, also for the outputs of `tee` (`use_fifo`, `fifo_options`).
+- `rtmp://user:password@host/…`: the `adobe` and `llnw` authentication schemes.
+- Transcoding H.264 needs less memory: planes are recycled between decoder and encoder. Live streams (`rtmp(s)://`
+  outputs, `-re`) also keep fewer pictures in queues, and decode on half of the cores when the pictures go straight
+  to libx264.
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at
   CRF 23, `medium`), as ffmpeg does and as on the other platforms. This costs far more CPU time than the hardware
   encoder that was used before; `-c:v h264_videotoolbox` selects that one.

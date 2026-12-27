@@ -397,3 +397,133 @@ fn stopped_with_sigterm() {
     ok(finish(rx), "receiver");
     assert!(packets(&got)[0].len() > 10);
 }
+
+/// Whatever is printed, at any level and in the report, has neither key nor password in it.
+#[test]
+fn secrets_are_not_printed() {
+    let d = Dir::new("secrets");
+    let src = source();
+    let run = |args: &str, probe: bool| {
+        let bin = if probe { env!("CARGO_BIN_EXE_fffprobe") } else { FFFMPEG };
+        let report = d.path("report.log");
+        let c = Command::new(bin)
+            .args(["-v", "debug"])
+            .args(args.split_whitespace())
+            // (a colon separates the settings there)
+            .env("FFREPORT", format!("file={}:level=56", report.replace('\\', "\\\\").replace(':', "\\:")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let o = finish(c);
+        let all = text(&o) + &String::from_utf8_lossy(&o.stdout) + &std::fs::read_to_string(&report).unwrap();
+        for secret in ["SECRETKEY", "PASSWORD", "TOKEN"] {
+            assert!(!all.contains(secret), "{args}: {all}");
+        }
+        (o, all)
+    };
+    let to = |port: u16| format!("rtmp://joe:PASSWORD@127.0.0.1:{port}/live/SECRETKEY?t=TOKEN");
+    // nobody there: as an output, twice behind tee, as an input, and for fffprobe
+    let nobody = to(free_port());
+    for (args, probe) in [
+        (format!("-i {src} -c copy -f flv {nobody}"), false),
+        (format!("-i {src} -c copy -f tee [f=flv:onfail=ignore]{nobody}|[f=flv]{nobody}"), false),
+        (format!("-i {src} -c copy -f flv -reconnect 1 -reconnect_max_retries 1 {nobody}"), false),
+        (format!("-i {nobody} -f null -"), false),
+        (nobody.clone(), true),
+        (format!("-i {src} -c copy -f nosuchformat {nobody}"), false),
+        (format!("-i {src} -c copy {nobody}"), false),
+    ] {
+        let (o, all) = run(&args, probe);
+        assert!(!o.status.success(), "{args}");
+        assert!(all.contains("***"), "{args}: {all}");
+    }
+    // runs that work; ffmpeg as the server repeats the key in its answer
+    for server in [FFFMPEG, "ffmpeg"] {
+        if server == "ffmpeg" && !have_ffmpeg() {
+            continue;
+        }
+        let url = to(free_port());
+        let rx = spawn(server, &format!("-listen 1 -i {url} -c copy -f null -"));
+        let start = Instant::now();
+        while !run(&format!("-y -i {src} -c copy -f flv {url}"), false).0.status.success() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ok(finish(rx), "the receiver");
+    }
+}
+
+/// Seconds of the first packet and whether it is a key frame, and seconds of the last one.
+fn video_span(file: &str) -> (f64, bool, f64) {
+    let args = "-v error -select_streams v -show_entries packet=dts_time,flags -of csv=p=0";
+    let o = Command::new(env!("CARGO_BIN_EXE_fffprobe")).args(args.split(' ')).arg(file).output().unwrap();
+    let out = String::from_utf8(o.stdout).unwrap();
+    let time = |l: &str| l.split(',').next().unwrap().parse::<f64>().unwrap();
+    let (first, last) = (out.lines().next().expect("packets"), out.lines().last().unwrap());
+    (time(first), first.contains('K'), time(last))
+}
+
+/// The receiver goes away and another one takes its place: the stream goes on there, with
+/// new headers. `lossless`: the sender waits instead of dropping.
+fn another_receiver(name: &str, output: &str, lossless: bool) {
+    let d = Dir::new(name);
+    let port = free_port();
+    let url = format!("rtmp://127.0.0.1:{port}/live/key");
+    let (one, two) = (d.path("1.flv"), d.path("2.flv"));
+    let rx = spawn(FFFMPEG, &format!("-listen 1 -i {url} -t 2 -c copy {one}"));
+    let tx = spawn(FFFMPEG, &format!("-re -stream_loop 4 -i {} -c copy {}", source(), output.replace("URL", &url)));
+    ok(finish(rx), "the first receiver");
+    std::thread::sleep(Duration::from_millis(1200));
+    let rx = spawn(FFFMPEG, &format!("-listen 1 -i {url} -c copy -copyts {two}"));
+    ok(finish(tx), "the sender");
+    ok(finish(rx), "the second receiver");
+    let (_, key, _) = video_span(&one);
+    assert!(key);
+    let (from, key, to) = video_span(&two);
+    assert!(key || lossless, "starts with a key frame");
+    assert!(to > 12.0, "until the end: {to}");
+    if lossless {
+        assert!(from < 4.0, "goes on where it broke off: {from}");
+    } else {
+        assert!((2.5..11.0).contains(&from), "goes on in the present: {from}");
+    }
+}
+
+#[test]
+fn reconnects() {
+    another_receiver("reconnect", "-f flv -reconnect 1 -reconnect_delay_max 1 URL", false);
+}
+
+#[test]
+fn recovery_of_fifo() {
+    let fifo = "-attempt_recovery 1 -recovery_wait_time 0.3";
+    another_receiver("fifo", &format!("-f fifo -fifo_format flv {fifo} URL"), true);
+}
+
+/// Two servers and a file from one encode; one of the servers goes away.
+#[test]
+fn several_outputs_from_one_encode() {
+    let d = Dir::new("several");
+    let url = |p: u16| format!("rtmp://127.0.0.1:{p}/live/key");
+    let (a, b) = (url(free_port()), url(free_port()));
+    let (fa, fb, file) = (d.path("a.flv"), d.path("b.flv"), d.path("c.mp4"));
+    let ra = spawn(FFFMPEG, &format!("-listen 1 -i {a} -t 1 -c copy {fa}"));
+    let rb = spawn(FFFMPEG, &format!("-listen 1 -i {b} -c copy {fb}"));
+    // (a backslash is an escape character in a tee specification)
+    let to_file = file.replace('\\', "/");
+    let slave = "f=flv:onfail=ignore:use_fifo=1:fifo_options=attempt_recovery=1\\\\\\:recovery_wait_time=0.2\\\\\\:max_recovery_attempts=40";
+    let o = finish(spawn(
+        FFFMPEG,
+        &format!(
+            "-re -f lavfi -i testsrc2=s=320x240:r=25:d=5 -f lavfi -i sine=r=44100:d=5 -c:v libx264 -g 25 -c:a aac \
+             -flags +global_header -map 0:v -map 1:a -f tee [{slave}]{a}|[{slave}]{b}|{to_file}"
+        ),
+    ));
+    ok(o, "the sender");
+    ok(finish(ra), "receiver a");
+    ok(finish(rb), "receiver b");
+    assert_eq!(packets(&fb)[0].len(), 125);
+    same_packets(&fb, &file);
+}

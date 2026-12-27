@@ -170,6 +170,11 @@ fffmpeg ... -f flv rtmps://a.rtmps.youtube.com:443/live2/STREAM-KEY
 fffmpeg ... -f flv rtmp://live.twitch.tv/app/STREAM-KEY
 # a file around the clock
 fffmpeg -re -stream_loop -1 -i input.mp4 ... -f flv rtmp://...
+# connect again when the server or the network fails
+fffmpeg ... -f flv -reconnect 1 rtmp://...
+# one encode to two services and a file
+fffmpeg ... -flags +global_header -map 0:v -map 0:a -f tee \
+        "[f=flv:onfail=ignore:reconnect=1]rtmp://...|[f=flv:onfail=ignore:reconnect=1]rtmp://...|copy.mp4"
 # receive one stream, for example from OBS
 fffmpeg -listen 1 -i rtmp://0.0.0.0:1935/live/key -c copy recording.mp4
 ```
@@ -188,18 +193,35 @@ The protocol is implemented here, in Rust, from the published specifications; TL
   catches up at 1.05× after a stall (`-readrate_catchup`). A slow network shows as `speed=` below 1x;
   data waits in the source, not in memory.
 * **Stopping:** Ctrl-C, SIGTERM, or `q` on standard input ends the stream in good order. A lost connection is an
-  error with a non-zero exit status; there is no automatic reconnection.
+  error with a non-zero exit status, unless reconnecting was asked for:
+* **Reconnecting** is opt-in. `-reconnect 1` on an `rtmp(s)://` output (our spelling: ffmpeg knows it for HTTP
+  inputs only) opens the output again after 0, 1, 2, 4 … s, up to `-reconnect_delay_max` (120), at most
+  `-reconnect_max_retries` times in a row (unlimited). The new connection gets fresh headers and starts at the
+  next key frame; what was encoded meanwhile is dropped, and timestamps go on. A server that takes no
+  data for 10 s counts as lost (`-rw_timeout`). A wrong key is retried too: limit the retries to notice.
+  ffmpeg's way works as well: `-f fifo -fifo_format flv` with `-attempt_recovery`, `-recovery_wait_time`,
+  `-max_recovery_attempts`, `-recover_any_error`, `-restart_with_keyframe`, `-drop_pkts_on_overflow`,
+  `-queue_size`, `-recovery_wait_streamtime` and `-format_opts`, with ffmpeg's defaults (without
+  `-drop_pkts_on_overflow` the source waits, and only what was under way is lost). `-timeshift` is not
+  supported.
+* **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
+  the others, as in ffmpeg; `fifo_options=…` takes the options above.
+* **User name and password:** `rtmp://user:password@host/app/key` answers the `adobe` and `llnw` challenges as
+  ffmpeg does, with both parts as they are written (no percent-decoding, as in ffmpeg). The answers were compared
+  with ffmpeg's against a scripted server; none of the servers below knows these schemes. MediaMTX takes
+  `rtmp://host/app/key?user=…&pass=…`, which works.
 * **Errors** show the server's status code and text. YouTube, Twitch and Facebook answer an unknown
-  stream key by hanging up, which is reported as such. Keys are not written to the verbose log by
-  the protocol, but the output's URL, key included, is printed as ffmpeg prints it.
+  stream key by hanging up, which is reported as such. Everything we
+  print (messages, `-report` files, `fffprobe`'s file name) shows `***` for the stream key, for what follows
+  a `?`, and for user names and passwords in any URL. **ffmpeg prints them all**, in its `Output #0` line for
+  one. The command line itself stays visible to other users of the machine (`ps`).
 
 What this was tested against: ffmpeg 8.1 in all four roles, packet by packet; and in CI
 (`scripts/rtmp-servers.sh`) MediaMTX (rtmp and rtmps), nginx-rtmp and SRS, publishing and pulling.
 At YouTube, Twitch and Facebook only the connection was tried, up to the refusal of a made-up key.
 **A stream with a real key to any of these services has not been run by us.**
 
-Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe's Flash servers,
-user name / password authentication (`rtmp://user:pass@…`).
+Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe's Flash servers.
 
 #### Uploads (HTTP) and UDP
 

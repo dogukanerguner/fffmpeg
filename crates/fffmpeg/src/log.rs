@@ -136,7 +136,8 @@ pub fn start_report(option: bool, program: &str, args: &[String]) -> Result<(), 
             format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
         }
     };
-    let line: Vec<String> = std::env::args().take(1).chain(args.iter().cloned()).map(|a| quote(&a)).collect();
+    let line: Vec<String> =
+        std::env::args().take(1).chain(fffmpeg_core::redact::arguments(args)).map(|a| quote(&a)).collect();
     let started = fffmpeg_core::timefmt::strftime_now("%Y-%m-%d at %H:%M:%S");
     raw(
         INFO,

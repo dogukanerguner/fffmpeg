@@ -6,6 +6,10 @@ on:
   pull_request:
     paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "scripts/rtmp-servers.sh", ".github/workflows/rtmp.yml"]
 
+concurrency:
+  group: rtmp-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   # A quick build: this is about the protocol, not about speed.
@@ -15,11 +19,19 @@ env:
 jobs:
   servers:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
+    # A run started by hand reports in its summary; only a pull request turns red.
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: cargo build --release -p fffmpeg --bin fffmpeg
-      - run: scripts/rtmp-servers.sh target/release/fffmpeg
+      - name: Servers
+        run: |
+          set -o pipefail
+          scripts/rtmp-servers.sh target/release/fffmpeg 2>&1 | tee servers.txt
+      - name: Summary
+        if: always()
+        run: (echo '```'; grep -E "^(==|ok|FAIL|all good)" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true

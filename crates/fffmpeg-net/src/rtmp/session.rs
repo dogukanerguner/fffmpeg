@@ -1,6 +1,7 @@
 //! The command dialogue that comes before media: connecting, publishing and playing as a
 //! client, and answering one client in listen mode.
 use super::amf::Amf;
+use super::auth::{self, Next};
 use super::conn::{Command, Conn, Incoming};
 use super::link::Link;
 use super::options::{Live, RtmpOptions};
@@ -31,20 +32,53 @@ pub fn fatal_status(c: &Command) -> Option<String> {
     (matches!(c.name.as_str(), "onStatus" | "_error" | "close") && (ends || c.name == "close")).then(|| c.reason())
 }
 
-/// Connect, shake hands and send `connect`. `publish` tells the two client roles apart.
+/// Connect to the application, with a user name and password if the server asks for them.
 fn connect(o: &RtmpOptions, publish: bool) -> io::Result<Conn> {
+    let mut query = String::new();
+    // the server names a scheme, then sends a challenge, then decides
+    for _ in 0..3 {
+        let (e, description) = match connect_once(o, publish, &query)? {
+            Ok(c) => return Ok(c),
+            Err(refused) => refused,
+        };
+        let user = o.target.user.as_ref().map(|(n, p)| (n.as_str(), p.as_str()));
+        match auth::next(&description, user, &o.target.app, &nonce()) {
+            Next::Retry(q) if q != query => query = q,
+            Next::Fail(why) => return Err(io::Error::new(e.kind(), format!("{why} ({e})"))),
+            _ => return Err(e),
+        }
+        verbose!("rtmp: the server wants authentication, connecting again");
+    }
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, "the server keeps asking for authentication"))
+}
+
+/// Eight hex digits nobody can foresee.
+fn nonce() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // (the keys of the hasher are random)
+    format!("{:08x}", std::collections::hash_map::RandomState::new().build_hasher().finish() as u32)
+}
+
+/// Connect, shake hands and send `connect`. `publish` tells the two client roles apart;
+/// `query` goes behind the name of the application. The inner error is a refusal by the
+/// server, with its description.
+fn connect_once(o: &RtmpOptions, publish: bool, query: &str) -> io::Result<Result<Conn, (io::Error, String)>> {
     let t = &o.target;
+    let extended = |s: &str| match query {
+        "" => s.to_string(),
+        q => format!("{s}{}{q}", if s.contains('?') { '&' } else { '?' }),
+    };
     let limit = o.rw_timeout.unwrap_or(SETUP_TIMEOUT);
     let link = Link::connect(o, &t.host, t.port, t.tls)?;
     let mut c = Conn::client(link, limit)?;
-    verbose!("rtmp: handshake done, connecting to application '{}'", t.app);
+    verbose!("rtmp: handshake done, connecting to application '{}'", t.shown_app());
 
     // Ingest servers look at the name in the version: encoders call themselves FMLE.
     let flashver = o
         .flashver
         .clone()
         .unwrap_or_else(|| if publish { "FMLE/3.0 (compatible; FFFmpeg)" } else { "LNX 9,0,124,2" }.to_string());
-    let mut p = vec![text("app", &t.app)];
+    let mut p = vec![text("app", &extended(&t.app))];
     if publish {
         p.push(text("type", "nonprivate"));
     }
@@ -52,7 +86,7 @@ fn connect(o: &RtmpOptions, publish: bool) -> io::Result<Conn> {
     if let Some(u) = &o.swf_url {
         p.push(text("swfUrl", u));
     }
-    p.push(text("tcUrl", &t.tcurl));
+    p.push(text("tcUrl", &extended(&t.tcurl)));
     if !publish {
         // What the player can do, as bit masks (everything).
         p.push(("fpad".to_string(), Amf::Bool(false)));
@@ -71,16 +105,24 @@ fn connect(o: &RtmpOptions, publish: bool) -> io::Result<Conn> {
     command.extend(o.conn.iter().cloned());
     c.queue_command(0, &command);
     c.send()?;
-    c.wait_for("connecting to the application", limit, |r| match r.name.as_str() {
+    let mut refused = None;
+    let answer = c.wait_for("connecting to the application", limit, |r| match r.name.as_str() {
         "_result" if r.id == 1.0 => Some(Ok(())),
         _ if r.name == "_error" || fatal_status(r).is_some() => {
-            Some(Err(refusal(&format!("the application '{}'", t.app), r)))
+            refused = Some(r.info().2.to_string());
+            Some(Err(refusal(&format!("the application '{}'", t.shown_app()), r)))
         }
         _ => None,
-    })?;
+    });
+    if let Err(e) = answer {
+        return match refused {
+            Some(description) => Ok(Err((e, description))),
+            None => Err(e),
+        };
+    }
     c.queue_window();
     c.queue_chunk_size();
-    Ok(c)
+    Ok(Ok(c))
 }
 
 /// Wait for the stream id that `createStream` (transaction `id`) asks for.
@@ -175,7 +217,7 @@ pub fn serve(o: &RtmpOptions, want_publisher: bool) -> io::Result<(Conn, u32)> {
             "connect" => {
                 let app = r.args.first().and_then(|o| o.get("app")).and_then(Amf::as_str).unwrap_or("");
                 if app.trim_end_matches('/') != t.app {
-                    warning!("rtmp: the client asks for application '{app}', this is '{}'", t.app);
+                    warning!("rtmp: the client asks for another application, this is '{}'", t.shown_app());
                 }
                 c.queue_window();
                 c.queue_peer_bandwidth();
