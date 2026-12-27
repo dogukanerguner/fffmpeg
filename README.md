@@ -395,12 +395,12 @@ Two encoders are left out of the prebuilt binaries on every platform:
   encoder is named). **If you need libx264 output (for example byte-identical streams to
   ffmpeg's), build from source** on a machine that has x264 installed. In a build without it,
   `-c:v libx264` is still accepted so existing command lines run: it encodes with `libfffh264`,
-  which takes `-preset`, `-crf`, `-b:v`, `-maxrate` / `-bufsize`, `-g`, `-bf`, `-profile:v` and
-  `-tune zerolatency`, prints a warning that says so, and `-encoders` lists the name as "accepted
-  name, served by …". **Its `-crf` numbers are not on x264's scale**: on one 1080p clip `-crf 19`
-  gave 45.3 dB in 2.8 MB where x264 gave 49.3 dB in 3.9 MB, so re-tune the value rather than
-  reusing x264's. x264-specific options (`-x264opts`, `-x264-params`) are not applied; two-pass is
-  an error. `-c:v libx265` is served by the hardware HEVC encoder on macOS.
+  whose `-preset` and `-crf` values mean what they mean with x264 on average (measurements and
+  differences are in the section on `libfffh264`), prints a warning that says so, and `-encoders`
+  lists the name as "accepted name, served by …". On macOS an MP4 output without `-c:v` goes to the
+  hardware encoder, whose quality and size are not those of libx264's defaults: name `-c:v libx264`
+  or `libfffh264` for these.
+  `-c:v libx265` is served by the hardware HEVC encoder on macOS.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
 Android) have no prebuilt binary; build from source there.

@@ -215,9 +215,10 @@ impl MTrack {
     fn start_pts(&self) -> i64 {
         self.start() + self.start_cts
     }
-    /// Duration of the samples on the presentation time line.
+    /// Duration of the samples on the presentation time line. The decode times may span more
+    /// (B pictures of a variable frame rate start further ahead); ffmpeg does not count that.
     fn pts_duration(&self) -> i64 {
-        (self.end_pts - self.start_pts()).max(self.end_dts - self.start()).max(0)
+        (self.end_pts - self.start_pts()).max(0)
     }
 }
 
@@ -1400,12 +1401,11 @@ impl Mp4Muxer {
     ) -> Result<()> {
         let p = &t.params;
         let (empty, media_time, seg, track_duration) = self.edit_info(t);
-        let start = t.start();
         // ffmpeg's media duration runs to the presentation end of the last packet.
         let media_duration = if tables {
             let extra =
                 if t.start_pts() <= 0 && t.has_cto && t.min_cto != i32::MAX { t.min_cto.max(0) as i64 } else { 0 };
-            ((t.end_dts - start).max(0) + extra) as u64
+            (t.pts_duration() + extra) as u64
         } else {
             0
         };

@@ -16,6 +16,10 @@
   - `ultrafast` writes a Constrained Baseline stream without B pictures, as libx264's does. It needs a third
     fewer bits than libx264's, but about a quarter more than OpenH264 (it needed 15 % fewer before): use
     `superfast` for that place. Gray input is coded as full-range 4:2:0.
+- `h264_videotoolbox` / `hevc_videotoolbox`: with B pictures and a variable frame rate the first decode times
+  are as far apart as the pictures, so the duration and frame rate of the file are right; the
+  BT.601 matrix of PAL video is signalled.
+- MP4: the duration of a variable frame rate track with B pictures is ffmpeg's.
 - `scripts/compat.py --no-x264` and a CI job check the corpus with a build without libx264.
 
 Drop-in compatibility, second round (`scripts/compat.py`):

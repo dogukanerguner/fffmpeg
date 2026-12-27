@@ -849,8 +849,15 @@ impl VtEncoder {
             self.dts_queue.pop_front();
             e.pts
         } else if k < self.delay {
+            // Nothing is popped before the first `delay` packets are out, so the queue still
+            // starts with the first frame: shift by the real distance of the frames (the
+            // input may have a variable frame rate).
             let first = self.first_pts.unwrap_or(e.pts);
-            first - (self.delay - k) * self.frame_duration.max(1)
+            let at = |i: i64| usize::try_from(i).ok().and_then(|i| self.dts_queue.get(i)).copied();
+            match (at(k), at(self.delay)) {
+                (Some(p), Some(q)) => p - (q - first),
+                _ => first - (self.delay - k) * self.frame_duration.max(1),
+            }
         } else {
             self.dts_queue.pop_front().unwrap_or(e.pts)
         };

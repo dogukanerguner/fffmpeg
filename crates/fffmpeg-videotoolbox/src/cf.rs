@@ -430,8 +430,10 @@ pub mod color {
             _ => ColorMatrix::Unspecified,
         }
     }
-    /// Borrowed CoreVideo string for a matrix code (NULL when unknown).
+    /// Borrowed CoreVideo string for a matrix code (NULL when unknown). CoreVideo has one name
+    /// for the two codes of the BT.601 matrix (5 and 6) and only knows it as 6.
     pub fn matrix_string(code: i32) -> CFStringRef {
+        let code = if code == 5 { 6 } else { code };
         // SAFETY: pure lookup returning an immortal constant or NULL.
         unsafe { CVYCbCrMatrixGetStringForIntegerCodePoint(code) }
     }

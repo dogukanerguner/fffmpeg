@@ -496,6 +496,53 @@ fn option_errors_and_forced_key_pictures() {
     assert_eq!(keys, [0, 12, 30]);
 }
 
+/// The packet table of a variable frame rate encode is ffmpeg's with libx264: the same
+/// presentation times and durations, the same decode times, the same stream rates.
+#[test]
+fn variable_frame_rate_packets_match_libx264() {
+    if !ready() || !stdout_of("ffmpeg", &["-hide_banner", "-encoders"]).unwrap().contains(" libx264 ") {
+        eprintln!("needs an ffmpeg with libx264: skipping");
+        return;
+    }
+    let d = Dir::new("vfr-table");
+    let (y4m, theirs, ours) = (d.path("src.y4m"), d.path("theirs"), d.path("ours"));
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=128x96:r=25", "-frames:v", "60", "-pix_fmt", "yuv420p", &y4m]);
+    // Everything that does not depend on where the two encoders place their B pictures: MP4
+    // stores durations by decode position, Matroska by picture (and no decode times).
+    let table = |file: &str, mp4: bool| {
+        let text = probe(file, "packet=pts,dts,duration");
+        let (mut pts, mut durations) = (Vec::new(), Vec::new());
+        for l in text.lines() {
+            let v: Vec<&str> = l.trim_end_matches(',').split(',').collect();
+            let num = |i: usize| v[i].parse::<i64>().unwrap();
+            pts.push(num(0));
+            durations.push((if mp4 { num(1) } else { num(0) }, num(2)));
+        }
+        pts.sort_unstable();
+        durations.sort_unstable();
+        (pts, durations)
+    };
+    let streams = "stream=r_frame_rate,avg_frame_rate,duration,nb_frames,has_b_frames,time_base";
+    for vf in [
+        "setpts=2*PTS",
+        "select=not(mod(n\\,5))",
+        "select=not(mod(n\\,7))+not(mod(n\\,3))",
+        "setpts=(N+trunc(N/4))/25/TB",
+    ] {
+        for bf in ["0", "3"] {
+            let opts = ["-i", &y4m, "-vf", vf, "-fps_mode", "vfr", "-bf", bf];
+            for ext in ["mp4", "mkv"] {
+                let (a, b) = (format!("{theirs}.{ext}"), format!("{ours}.{ext}"));
+                ffmpeg(&[&opts[..], &["-c:v", "libx264", &a]].concat());
+                fff(&[&opts[..], &["-c:v", "libfffh264", &b]].concat());
+                let mp4 = ext == "mp4";
+                assert_eq!(table(&b, mp4), table(&a, mp4), "{vf} -bf {bf} {ext}");
+                assert_eq!(probe(&b, streams), probe(&a, streams), "{vf} -bf {bf} {ext}");
+            }
+        }
+    }
+}
+
 /// Without libx264 and a hardware encoder the native encoder is what `-c:v h264`,
 /// `-c:v libx264` and an MP4 output without `-c:v` mean.
 #[test]

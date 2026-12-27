@@ -506,3 +506,42 @@ fn odd_dimensions_and_crf_scale() {
     assert!(off < 0.03, "the default quality is crf 23: {default_size} bytes against {}", sizes[1]);
     assert!(default_size < sizes[0] && default_size > sizes[2], "the default sits between crf 18 and crf 28");
 }
+
+/// Frames that are not one nominal duration apart: with B-frames the first decode times start
+/// as far ahead as the frames really are apart, so decode times span what the frames span.
+#[test]
+fn variable_frame_rate_decode_times() {
+    let t = TempDir::new("vt-vfr");
+    let (w, h, n) = (320, 240, 40);
+    let mut frames = gen_raw(&t, "in.raw", "testsrc2", w, h, n, PixelFormat::Yuv420p);
+    for (i, f) in frames.iter_mut().enumerate() {
+        f.pts = Some(i as i64 * 5);
+        f.duration = 5;
+    }
+    let cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("bf", "2")]);
+    let (_, packets) = encode("h264_videotoolbox", &cfg, &frames);
+    assert_eq!(packets.len(), n);
+    for (i, p) in packets.windows(2).enumerate() {
+        assert_eq!(p[1].dts.unwrap() - p[0].dts.unwrap(), 5, "step after packet {i}");
+    }
+    assert!(packets.iter().all(|p| p.dts <= p.pts && p.duration == 5));
+}
+
+/// Both codes of the BT.601 matrix reach the stream (CoreVideo has one name for them).
+#[test]
+fn matrix_is_signalled() {
+    let t = TempDir::new("vt-matrix");
+    let (w, h) = (320, 240);
+    let frames = gen_raw(&t, "in.raw", "testsrc2", w, h, 3, PixelFormat::Yuv420p);
+    for (matrix, code) in [(ColorMatrix::Bt601, 6), (ColorMatrix::Smpte170m, 6), (ColorMatrix::Bt709, 1)] {
+        let mut cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[]);
+        cfg.params.color.matrix = matrix;
+        let (_, packets) = encode("h264_videotoolbox", &cfg, &frames);
+        let data = packets.iter().flat_map(|p| p.data.to_vec()).collect::<Vec<u8>>();
+        let path = t.s("o.h264");
+        std::fs::write(&path, data).unwrap();
+        let seen = ffprobe(&["-show_entries", "stream=color_space", "-of", "csv=p=0", &path]);
+        let want = if code == 1 { "bt709" } else { "smpte170m" };
+        assert_eq!(seen.trim(), want, "{matrix:?}");
+    }
+}
