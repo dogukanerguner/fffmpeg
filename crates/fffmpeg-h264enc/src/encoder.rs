@@ -3,12 +3,13 @@ use crate::bits::write_nal;
 use crate::cabac::CabacEncoder;
 use crate::config::{Params, RateControl};
 use crate::deblock::Deblock;
+use crate::decide::{Decider, Group, InFrame};
 use crate::frame::{Picture, Plane, Recon};
 use crate::headers::{self, SliceHeader};
 use crate::lookahead::{self, Est, LowRes};
 use crate::mbenc::{FrameEnc, MbEnc, SLICE_B, SLICE_I, SLICE_P};
 use crate::par;
-use crate::ratecontrol::{FirstPass, Planned, RateCtl};
+use crate::ratecontrol::{FirstPass, RateCtl};
 use crate::slice;
 use crate::state::*;
 use crate::transform::quant_tables;
@@ -23,21 +24,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-/// A picture waiting to be coded.
-struct InFrame {
-    pic: Picture,
-    low: Option<Arc<LowRes>>,
-    /// Cost estimate against the picture displayed just before this one.
-    adj: Option<Arc<Est>>,
-    /// Other cost estimates, by the display indices of their references.
-    ests: Vec<((i64, i64), Arc<Est>)>,
-    display: i64,
-    pts: i64,
-    duration: i64,
-    /// The caller wants a key picture here.
-    force_key: bool,
-}
 
 /// Compares the encoder's reconstruction with what the native decoder makes of the packets.
 struct Verifier {
@@ -124,7 +110,6 @@ pub struct H264Encoder {
     /// in `ctx_est` yet.
     ctx_staged: Vec<(u64, u8, Box<crate::cabac::States>)>,
     dsp: Dsp,
-    queue: VecDeque<InFrame>,
     next_display: i64,
     /// Presentation timestamps of all pictures not yet used as a decode timestamp, display order.
     pts_fifo: VecDeque<i64>,
@@ -143,8 +128,6 @@ pub struct H264Encoder {
     frame_num: u32,
     idr_pic_id: u32,
     last_idr_display: i64,
-    /// Length of the last run of B pictures.
-    last_run: usize,
     headers: Vec<u8>,
     out: VecDeque<Packet>,
     eof: bool,
@@ -164,9 +147,11 @@ pub struct H264Encoder {
     /// of a few pictures is unwanted), and the pictures that are in it.
     look_stage: Option<par::Stage<Looked>>,
     arriving: VecDeque<InFrame>,
-    /// Low resolution version and display index of the last coded I or P picture.
-    anchor_low: Option<Arc<LowRes>>,
-    anchor: Option<i64>,
+    /// Picture types and the macroblock tree, on a stage of their own next to the
+    /// look-ahead's, and the number of jobs that stage has.
+    decider: Arc<std::sync::Mutex<Decider>>,
+    decide_stage: Option<par::Stage<Vec<Group>>>,
+    deciding: usize,
     print_stats: bool,
     /// Statistics for a second pass.
     stats_out: Option<std::io::BufWriter<std::fs::File>>,
@@ -179,16 +164,9 @@ pub struct H264Encoder {
     ctx_est: [Option<Box<crate::cabac::States>>; 3],
 }
 
-/// Weight of the look-ahead cost of a B picture against that of a P picture: B
-/// pictures are coded coarser and their residual is mostly dropped (measured).
-const B_COST: f64 = 0.5;
-
 /// Weight of the QP the reference pictures' macroblocks ended up with, against the one
 /// rate control gave them, in the QP of a B picture (measured).
 const B_FOLLOWS: f64 = 0.3;
-
-/// Strength of the macroblock tree at `qcomp` 0 (measured).
-const TREE_STRENGTH: f32 = 4.0;
 
 /// Weight of the list 1 prediction in implicit weighted bi-prediction, in 64ths
 /// (clause 8.4.2.3.1).
@@ -291,17 +269,26 @@ impl H264Encoder {
         } else {
             None
         };
+        let decider = Decider::new(p.clone(), use_est, rc.needs_plan());
+        let decide_stage = match look_stage {
+            Some(_) if use_est => Some(
+                par::Stage::new("fffh264-decide", 1)
+                    .map_err(|e| Error::invalid(format!("libfffh264: cannot start threads: {e}")))?,
+            ),
+            _ => None,
+        };
         Ok(H264Encoder {
             threads,
-            rc,
             stats_out,
             forced: ForcedKeys::parse(&cfg.options, "libfffh264")?,
             use_est,
             last: Default::default(),
             look_stage,
+            rc,
             arriving: VecDeque::new(),
-            anchor_low: None,
-            anchor: None,
+            decider: Arc::new(std::sync::Mutex::new(decider)),
+            decide_stage,
+            deciding: 0,
             ctx_est: [None, None, None],
             print_stats: std::env::var_os("FFFH264_STATS").is_some(),
             times: std::env::var_os("FFFH264_TIMES").map(|_| Default::default()),
@@ -312,7 +299,6 @@ impl H264Encoder {
             pending: VecDeque::new(),
             ctx_staged: Vec::new(),
             dsp: Dsp::best(),
-            queue: VecDeque::new(),
             next_display: 0,
             pts_fifo: VecDeque::new(),
             packets_out: 0,
@@ -325,7 +311,6 @@ impl H264Encoder {
             low_planes: Vec::new(),
             retired: Vec::new(),
             frame_num: 0,
-            last_run: p.bframes,
             idr_pic_id: 0,
             last_idr_display: 0,
             headers,
@@ -376,180 +361,6 @@ impl H264Encoder {
 
     fn take_recon(&mut self) -> Recon {
         self.pool.pop().unwrap_or_else(|| Recon::new(self.p.mb_w, self.p.mb_h))
-    }
-
-    fn key_due(&self, k: usize) -> bool {
-        self.queue[k].force_key || self.queue[k].display - self.last_idr_display >= self.p.keyint as i64
-    }
-
-    /// Is picture `k` of the queue the first of a new scene?
-    fn scenecut(&self, k: usize) -> bool {
-        let f = &self.queue[k];
-        let (Some(low), Some(adj)) = (&f.low, &f.adj) else { return false };
-        if self.p.scenecut <= 0 {
-            return false;
-        }
-        let gop = (f.display - self.last_idr_display) as f64;
-        let (min_k, max_k) = (self.p.min_keyint as f64, self.p.keyint as f64);
-        let t_max = self.p.scenecut as f64 / 100.0;
-        let t_min = t_max * 0.25;
-        let bias = if gop <= min_k / 4.0 {
-            t_min / 4.0
-        } else if gop <= min_k {
-            t_min * gop / min_k
-        } else {
-            t_min + (t_max - t_min) * (gop - min_k) / (max_k - min_k).max(1.0)
-        };
-        adj.cost as f64 >= (1.0 - bias) * low.intra_sum as f64
-    }
-
-    /// Cost estimate of queue entry `k` predicted from `r0` (and `r1`), cached.
-    fn est(&mut self, k: usize, r0: &Arc<LowRes>, r1: Option<&Arc<LowRes>>) -> Arc<Est> {
-        let f = &self.queue[k];
-        if r1.is_none() && r0.display == f.display - 1 {
-            if let Some(a) = &f.adj {
-                return a.clone();
-            }
-        }
-        let key = (r0.display, r1.map_or(-1, |r| r.display));
-        if let Some((_, e)) = f.ests.iter().find(|(k, _)| *k == key) {
-            return e.clone();
-        }
-        let low = f.low.as_ref().expect("look-ahead data");
-        // Start from the motion towards the previous picture, scaled by distance.
-        let scale = [(f.display - r0.display) as i32, r1.map_or(0, |r| (f.display - r.display) as i32)];
-        let hint = f.adj.as_ref().map(|a| (&**a, scale));
-        let e = Arc::new(lookahead::estimate(self.threads.as_deref(), low, r0, r1.map(|r| &**r), hint));
-        self.queue[k].ests.push((key, e.clone()));
-        e
-    }
-
-    /// Look-ahead cost of coding queue entries `0..n` as B pictures and `n` as P.
-    fn structure_cost(&mut self, anchor: &Arc<LowRes>, n: usize) -> u64 {
-        let mut cost = self.est(n, anchor, None).cost;
-        let r1 = self.queue[n].low.clone().unwrap();
-        for k in 0..n {
-            cost += (self.est(k, anchor, Some(&r1)).cost as f64 * B_COST) as u64;
-        }
-        cost
-    }
-
-    /// Macroblock tree QP offsets of queue entry `a`, the anchor after `a` B pictures,
-    /// and of the B picture between that serves as a reference.
-    ///
-    /// Information flows along the references the pictures will really have: anchors
-    /// predict from the anchor before, B pictures from the anchors (or the referenced B
-    /// picture) around them. Later runs of B pictures are taken to be as long as this one.
-    fn tree_offsets(&mut self, a: usize) -> [Option<Vec<f32>>; 2] {
-        if !self.p.mbtree || matches!(self.p.rc, RateControl::Cqp(_)) {
-            return [None, None];
-        }
-        let mut last = (self.queue.len() - 1).min(a + self.p.lookahead);
-        for k in a + 1..=last {
-            if self.key_due(k) || self.scenecut(k) || self.queue[k].adj.is_none() {
-                last = k - 1;
-                break;
-            }
-        }
-        if a > 0 {
-            self.last_run = a;
-        }
-        let run = if a > 0 { a } else { self.last_run };
-        let n = self.p.mb_w * self.p.mb_h;
-        let mut anchors = vec![a];
-        while *anchors.last().unwrap() < last {
-            anchors.push((anchors.last().unwrap() + run + 1).min(last));
-        }
-        let mut prop = vec![0f32; n];
-        for w in anchors.windows(2).rev() {
-            let r0 = self.queue[w[0]].low.clone().unwrap();
-            let mut to = vec![0f32; n];
-            self.flow_b(&r0, w[0] + 1, w[1], [&mut to, &mut prop]);
-            let e = self.est(w[1], &r0, None);
-            self.flow(w[1], &e, Some(&prop), None, [Some(&mut to), None]);
-            prop = to;
-        }
-        let mut mid = None;
-        if a > 0 {
-            if let Some(r0) = self.anchor_low.clone() {
-                mid = self.flow_b(&r0, 0, a, [&mut vec![0f32; n], &mut prop]);
-            }
-        }
-        [Some(self.offsets(a, &prop)), mid.map(|(k, p)| self.offsets(k, &p))]
-    }
-
-    fn offsets(&self, k: usize, prop: &[f32]) -> Vec<f32> {
-        let strength = TREE_STRENGTH * (1.0 - self.p.qcomp);
-        let low = self.queue[k].low.as_ref().unwrap();
-        let aq = self.aq_of(low);
-        prop.iter()
-            .zip(&low.intra)
-            .enumerate()
-            .map(|(i, (&p, &ic))| {
-                let ic = ic.max(1) as f32 * lookahead::aq_weight(aq, i);
-                -strength * crate::fmath::log2(((ic + p) / ic) as f64) as f32
-            })
-            .collect()
-    }
-
-    fn aq_of<'a>(&self, low: &'a LowRes) -> Option<&'a [f32]> {
-        (self.p.aq_strength > 0.0).then_some(&low.aq[..])
-    }
-
-    fn flow(
-        &self,
-        k: usize,
-        est: &Est,
-        prop_in: Option<&[f32]>,
-        scaled: Option<[i32; 2]>,
-        out: [Option<&mut [f32]>; 2],
-    ) {
-        let low = self.queue[k].low.as_ref().unwrap();
-        let f = lookahead::Flow { est, intra: &low.intra, aq: self.aq_of(low), prop_in, scaled };
-        lookahead::propagate(&f, out, self.p.mb_w, self.p.mb_h);
-    }
-
-    /// The flow from the B pictures `from..to` of the queue to the anchors around them:
-    /// `r0` before and entry `to` after. Returns what the referenced one passes on.
-    fn flow_b(
-        &mut self,
-        r0: &Arc<LowRes>,
-        from: usize,
-        to: usize,
-        out: [&mut Vec<f32>; 2],
-    ) -> Option<(usize, Vec<f32>)> {
-        let [o0, o1] = out;
-        let r1 = self.queue[to].low.clone().unwrap();
-        let mut mid = (self.p.b_pyramid && to - from >= 2).then(|| (from + (to - from) / 2, vec![0f32; o0.len()]));
-        let mk = mid.as_ref().map(|m| m.0);
-        let one =
-            |s: &mut Self, k: usize, l0: &Arc<LowRes>, l1: &Arc<LowRes>, p: Option<&[f32]>, o: [&mut [f32]; 2]| {
-                let [a, b] = o;
-                let d = s.queue[k].display;
-                // The motion between neighbours, scaled, instead of a search per pair.
-                if let Some(e) = s.queue[k].adj.clone() {
-                    let scale = [(d - l0.display) as i32, (d - l1.display) as i32];
-                    s.flow(k, &e, p, Some(scale), [Some(a), Some(b)]);
-                }
-            };
-        for k in from..to {
-            match (&mut mid, mk) {
-                (Some(_), Some(m)) if k == m => {}
-                (Some((_, mp)), Some(m)) => {
-                    let ml = self.queue[m].low.clone().unwrap();
-                    if k < m {
-                        one(self, k, r0, &ml, None, [o0, mp]);
-                    } else {
-                        one(self, k, &ml, &r1, None, [mp, o1]);
-                    }
-                }
-                _ => one(self, k, r0, &r1, None, [o0, o1]),
-            }
-        }
-        if let Some((m, mp)) = &mid {
-            one(self, *m, r0, &r1, Some(mp), [o0, o1]);
-        }
-        mid
     }
 
     /// Queue a picture with its look-ahead data and encode what is ready.
@@ -621,139 +432,64 @@ impl H264Encoder {
         if let Some(t) = &mut self.times {
             t[1] += t0.elapsed();
         }
-        self.queue.push_back(frame);
-        self.process(false)
+        self.decide(frame)
     }
 
     /// Take the look-ahead data of the oldest picture under way from the stage and
-    /// let the encoder see the picture.
+    /// hand the picture on to the decisions.
     fn arrived(&mut self) -> Result<()> {
         let Some(mut frame) = self.arriving.pop_front() else { return Ok(()) };
         let (pic, low, adj) = self.look_stage.as_mut().expect("pictures only wait for a look-ahead stage").collect();
         (frame.pic, frame.low, frame.adj) = (pic, Some(low), adj);
-        self.queue.push_back(frame);
-        self.process(false)
+        self.decide(frame)
     }
 
-    /// Code the pictures that are ready. With `flush`, everything that is queued.
-    fn process(&mut self, flush: bool) -> Result<()> {
+    /// Let the decisions see a picture, and code what they release.
+    fn decide(&mut self, frame: InFrame) -> Result<()> {
+        if let Some(stage) = &self.decide_stage {
+            let decider = self.decider.clone();
+            stage.submit(move || {
+                let mut d = decider.lock().unwrap_or_else(|e| e.into_inner());
+                d.push(frame);
+                std::iter::from_fn(|| d.next(None, false)).collect()
+            });
+            self.deciding += 1;
+            // As with the look-ahead: they are made while a group of pictures is coded.
+            return if self.deciding > self.p.bframes + 1 { self.decided() } else { Ok(()) };
+        }
+        self.decider.lock().unwrap_or_else(|e| e.into_inner()).push(frame);
+        self.encode_ready(false)
+    }
+
+    /// Code what the oldest job of the decision stage released.
+    fn decided(&mut self) -> Result<()> {
+        let groups = self.decide_stage.as_mut().expect("jobs are only counted with a stage").collect();
+        self.deciding -= 1;
+        groups.into_iter().try_for_each(|g| self.encode_group(g))
+    }
+
+    /// Decide here and code the pictures that are ready. With `flush`, all there are.
+    fn encode_ready(&mut self, flush: bool) -> Result<()> {
         loop {
-            if self.queue.is_empty() {
-                return Ok(());
-            }
-            let need = if self.p.zerolatency { 1 } else { self.p.lookahead.max(self.p.bframes + 1) };
-            if !flush && self.queue.len() < need {
-                return Ok(());
-            }
-            if self.anchor.is_none() || self.key_due(0) {
-                self.encode_anchor(0, SLICE_I, true)?;
-                continue;
-            }
-            if self.scenecut(0) {
-                let idr = self.queue[0].display - self.last_idr_display >= self.p.min_keyint as i64;
-                self.encode_anchor(0, SLICE_I, idr)?;
-                continue;
-            }
-            // A run of B pictures followed by a P picture; the run does not cross a
-            // key picture or a scene cut.
-            let mut max_b = self.p.bframes.min(self.queue.len() - 1);
-            for k in 1..=max_b {
-                if self.key_due(k) || self.scenecut(k) {
-                    max_b = k - 1;
-                    break;
-                }
-            }
-            let mut nb = max_b;
-            if self.p.b_adapt && max_b > 0 {
-                if let Some(anchor) = self.anchor_low.clone() {
-                    // Compare against coding the same pictures as a chain of P pictures.
-                    let chain = |s: &Self, n: usize| -> u64 {
-                        (0..=n).map(|k| s.queue[k].adj.as_ref().map_or(0, |e| e.cost)).sum()
-                    };
-                    nb = 0;
-                    if self.structure_cost(&anchor, max_b) < chain(self, max_b) {
-                        nb = max_b;
-                    } else if max_b > 1 && self.structure_cost(&anchor, 1) < chain(self, 1) {
-                        nb = 1;
-                    }
-                }
-            }
-            self.encode_anchor(nb, SLICE_P, false)?;
+            let g = self.decider.lock().unwrap_or_else(|e| e.into_inner()).next(self.threads.as_deref(), flush);
+            let Some(g) = g else { return Ok(()) };
+            self.encode_group(g)?;
         }
     }
 
-    /// Code queue entry `a` as an anchor (I or P) and the `a` pictures before it as B.
-    fn encode_anchor(&mut self, a: usize, slice_type: u8, idr: bool) -> Result<()> {
-        let [tree, mid_tree] = self.tree_offsets(a);
-        let prev_anchor = self.anchor_low.clone();
-        let mut costs = vec![0u64; a + 1];
-        if self.use_est {
-            let low = self.queue[a].low.clone().unwrap();
-            costs[a] = match (&prev_anchor, slice_type) {
-                (Some(r0), SLICE_P) => self.est(a, r0, None).cost,
-                _ => low.intra_sum,
-            };
-            if let Some(r0) = &prev_anchor {
-                // The fast presets do without estimates of their B pictures: the cost
-                // towards the previous picture stands in, and so does its motion.
-                let light = !self.p.b_adapt;
-                for (k, c) in costs.iter_mut().enumerate().take(a) {
-                    *c = match &self.queue[k].adj {
-                        Some(adj) if light => adj.cost,
-                        _ => self.est(k, r0, Some(&low)).cost,
-                    };
-                }
-            }
+    /// Code a decided anchor and the B pictures before it.
+    fn encode_group(&mut self, g: Group) -> Result<()> {
+        if let Some((plan, to_key)) = g.plan {
+            self.rc.set_plan(plan, to_key);
         }
-        if self.rc.needs_plan() {
-            self.plan(a, slice_type, idr, &costs);
-        }
-        let anchor = self.queue.remove(a).unwrap();
-        self.anchor_low = anchor.low.clone();
-        self.anchor = Some(anchor.display);
-        self.encode(anchor, slice_type, idr, tree, costs[a], true)?;
-        let between: Vec<(InFrame, u64)> =
-            costs.iter().take(a).map(|&c| (self.queue.pop_front().unwrap(), c)).collect();
-        let mut between = between;
-        if self.p.b_pyramid && a >= 2 {
+        self.encode(g.anchor, g.slice_type, g.idr, g.tree, g.cost, true)?;
+        let mut between = g.between;
+        if self.p.b_pyramid && between.len() >= 2 {
             // The middle one comes first and serves the others as a reference.
-            let (inp, cost) = between.remove(a / 2);
-            self.encode(inp, SLICE_B, false, mid_tree, cost, true)?;
+            let (inp, cost) = between.remove(between.len() / 2);
+            self.encode(inp, SLICE_B, false, g.mid_tree, cost, true)?;
         }
         self.encode_independent(between)
-    }
-
-    /// Tell rate control what is coded next: anchor `a` of the queue, the B pictures
-    /// before it, and what the look-ahead holds beyond.
-    fn plan(&mut self, a: usize, slice_type: u8, idr: bool, costs: &[u64]) {
-        let mut plan = VecDeque::new();
-        plan.push_back(Planned { slice_type, cost: costs[a] });
-        plan.extend(costs.iter().take(a).map(|&cost| Planned { slice_type: SLICE_B, cost }));
-        let last_key = if idr { self.queue[a].display } else { self.last_idr_display };
-        let mut to_key = self.p.keyint as i64 - 1 - (self.queue[a].display - last_key);
-        let mut from = a;
-        let run = if a > 0 { a } else { self.last_run };
-        for k in a + 1..self.queue.len() {
-            let f = &self.queue[k];
-            if to_key == 0 || self.key_due(k) || self.scenecut(k) {
-                if to_key == 0 || f.force_key || self.scenecut(k) {
-                    to_key = self.p.keyint as i64;
-                }
-                plan.push_back(Planned { slice_type: SLICE_I, cost: f.low.as_ref().map_or(0, |l| l.intra_sum) });
-                from = k;
-            } else {
-                let cost = f.adj.as_ref().map_or(0, |e| e.cost);
-                let slice_type = if k == from + run + 1 {
-                    from = k;
-                    SLICE_P
-                } else {
-                    SLICE_B
-                };
-                plan.push_back(Planned { slice_type, cost });
-            }
-            to_key -= 1;
-        }
-        self.rc.set_plan(plan, to_key.max(0) as usize);
     }
 
     /// Encode one picture.
@@ -1014,12 +750,14 @@ impl H264Encoder {
                 }
             })
             .collect();
+        let costs: Vec<crate::cabac::BinCosts> = ctxs.iter().map(crate::cabac::bin_costs).collect();
         let stats: Vec<[AtomicU64; 3]> = jobs.iter().map(|_| Default::default()).collect();
         {
             let fes: Vec<FrameEnc> = jobs
                 .iter()
                 .zip(&ctxs)
-                .map(|(j, ctx)| {
+                .zip(&costs)
+                .map(|((j, ctx), costs)| {
                     let scaled = j.hint_scale != [1; 2];
                     FrameEnc {
                         p: &self.p,
@@ -1037,6 +775,7 @@ impl H264Encoder {
                         ],
                         hint_scale: j.hint_scale,
                         ctx,
+                        costs,
                         weights: if self.p.weightb && j.slice_type == SLICE_B {
                             let w = |a: &Arc<Recon>, b: &Arc<Recon>| implicit_weight(j.rec.poc, a.poc, b.poc);
                             j.l0.iter().map(|a| j.l1.iter().map(|b| w(a, b)).collect()).collect()
@@ -1473,7 +1212,10 @@ impl Encoder for H264Encoder {
             while !self.arriving.is_empty() {
                 self.arrived()?;
             }
-            self.process(true)?;
+            while self.deciding > 0 {
+                self.decided()?;
+            }
+            self.encode_ready(true)?;
             while !self.pending.is_empty() {
                 self.finish_one()?;
             }
@@ -1764,13 +1506,13 @@ mod tests {
         let cases: [(&[(&str, &str)], u64); 6] = [
             (&[("preset", "ultrafast"), ("crf", "23")], 0x3d7a_6c9b_13c2_7519),
             (&[("preset", "superfast"), ("crf", "30")], 0xd6aa_fc78_4a9a_7afd),
-            (&[("preset", "veryfast"), ("crf", "26")], 0xc1f6_a2a9_97a8_98f0),
+            (&[("preset", "veryfast"), ("crf", "26")], 0xcb3f_4cc6_a446_792c),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x4c39_1a5a_b2c1_41f7,
+                0x4fd3_809a_1338_825c,
             ),
             (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xf45d_c5a1_6983_6cbc),
-            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x86e2_2f14_3af1_106e),
+            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x2534_bb33_3fa4_8301),
         ];
         let got: Vec<u64> = cases
             .iter()

@@ -1,0 +1,369 @@
+//! The decisions about pictures as a whole that only need the look-ahead: scene cuts and
+//! key pictures, runs of B pictures, and the macroblock tree. They do not depend on how
+//! earlier pictures were coded, so they can be made beside the encoding.
+use crate::config::{Params, RateControl};
+use crate::frame::Picture;
+use crate::lookahead::{self, Est, LowRes};
+use crate::mbenc::{SLICE_B, SLICE_I, SLICE_P};
+use crate::par::Pool;
+use crate::ratecontrol::Planned;
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+/// A picture waiting to be coded.
+pub(crate) struct InFrame {
+    pub pic: Picture,
+    pub low: Option<Arc<LowRes>>,
+    /// Cost estimate against the picture displayed just before this one.
+    pub adj: Option<Arc<Est>>,
+    /// Other cost estimates, by the display indices of their references.
+    pub ests: Vec<((i64, i64), Arc<Est>)>,
+    pub display: i64,
+    pub pts: i64,
+    pub duration: i64,
+    /// The caller wants a key picture here.
+    pub force_key: bool,
+}
+
+/// An anchor picture and the B pictures displayed before it, decided and ready to be coded.
+pub(crate) struct Group {
+    pub anchor: InFrame,
+    pub slice_type: u8,
+    pub idr: bool,
+    /// Look-ahead cost of the anchor.
+    pub cost: u64,
+    /// Macroblock tree QP offsets of the anchor and of the referenced B picture.
+    pub tree: Option<Vec<f32>>,
+    pub mid_tree: Option<Vec<f32>>,
+    /// The B pictures with their look-ahead costs, in display order.
+    pub between: Vec<(InFrame, u64)>,
+    /// What rate control should expect from here on, and the pictures up to the next key.
+    pub plan: Option<(VecDeque<Planned>, usize)>,
+}
+
+/// Weight of the look-ahead cost of a B picture against that of a P picture: B
+/// pictures are coded coarser and their residual is mostly dropped (measured).
+const B_COST: f64 = 0.5;
+
+/// Strength of the macroblock tree at `qcomp` 0 (measured).
+const TREE_STRENGTH: f32 = 4.0;
+
+/// Pictures in display order that wait for a decision.
+pub(crate) struct Decider {
+    p: Arc<Params>,
+    queue: VecDeque<InFrame>,
+    last_idr_display: i64,
+    /// Length of the last run of B pictures.
+    last_run: usize,
+    /// Low resolution version and display index of the last anchor.
+    anchor_low: Option<Arc<LowRes>>,
+    anchor: Option<i64>,
+    /// The look-ahead has cost estimates.
+    use_est: bool,
+    /// Rate control wants to know what comes next.
+    want_plan: bool,
+}
+
+impl Decider {
+    pub fn new(p: Arc<Params>, use_est: bool, want_plan: bool) -> Decider {
+        Decider {
+            queue: VecDeque::new(),
+            last_idr_display: 0,
+            last_run: p.bframes,
+            anchor_low: None,
+            anchor: None,
+            use_est,
+            want_plan,
+            p,
+        }
+    }
+
+    pub fn push(&mut self, frame: InFrame) {
+        self.queue.push_back(frame);
+    }
+
+    fn key_due(&self, k: usize) -> bool {
+        self.queue[k].force_key || self.queue[k].display - self.last_idr_display >= self.p.keyint as i64
+    }
+
+    /// Is picture `k` of the queue the first of a new scene?
+    fn scenecut(&self, k: usize) -> bool {
+        let f = &self.queue[k];
+        let (Some(low), Some(adj)) = (&f.low, &f.adj) else { return false };
+        if self.p.scenecut <= 0 {
+            return false;
+        }
+        let gop = (f.display - self.last_idr_display) as f64;
+        let (min_k, max_k) = (self.p.min_keyint as f64, self.p.keyint as f64);
+        let t_max = self.p.scenecut as f64 / 100.0;
+        let t_min = t_max * 0.25;
+        let bias = if gop <= min_k / 4.0 {
+            t_min / 4.0
+        } else if gop <= min_k {
+            t_min * gop / min_k
+        } else {
+            t_min + (t_max - t_min) * (gop - min_k) / (max_k - min_k).max(1.0)
+        };
+        adj.cost as f64 >= (1.0 - bias) * low.intra_sum as f64
+    }
+
+    /// Cost estimate of queue entry `k` predicted from `r0` (and `r1`), cached.
+    fn est(&mut self, pool: Option<&Pool>, k: usize, r0: &Arc<LowRes>, r1: Option<&Arc<LowRes>>) -> Arc<Est> {
+        let f = &self.queue[k];
+        if r1.is_none() && r0.display == f.display - 1 {
+            if let Some(a) = &f.adj {
+                return a.clone();
+            }
+        }
+        let key = (r0.display, r1.map_or(-1, |r| r.display));
+        if let Some((_, e)) = f.ests.iter().find(|(k, _)| *k == key) {
+            return e.clone();
+        }
+        let low = f.low.as_ref().expect("look-ahead data");
+        // Start from the motion towards the previous picture, scaled by distance.
+        let scale = [(f.display - r0.display) as i32, r1.map_or(0, |r| (f.display - r.display) as i32)];
+        let hint = f.adj.as_ref().map(|a| (&**a, scale));
+        let e = Arc::new(lookahead::estimate(pool, low, r0, r1.map(|r| &**r), hint));
+        self.queue[k].ests.push((key, e.clone()));
+        e
+    }
+
+    /// Look-ahead cost of coding queue entries `0..n` as B pictures and `n` as P.
+    fn structure_cost(&mut self, pool: Option<&Pool>, anchor: &Arc<LowRes>, n: usize) -> u64 {
+        let mut cost = self.est(pool, n, anchor, None).cost;
+        let r1 = self.queue[n].low.clone().unwrap();
+        for k in 0..n {
+            cost += (self.est(pool, k, anchor, Some(&r1)).cost as f64 * B_COST) as u64;
+        }
+        cost
+    }
+
+    /// Macroblock tree QP offsets of queue entry `a`, the anchor after `a` B pictures,
+    /// and of the B picture between that serves as a reference.
+    ///
+    /// Information flows along the references the pictures will really have: anchors
+    /// predict from the anchor before, B pictures from the anchors (or the referenced B
+    /// picture) around them. Later runs of B pictures are taken to be as long as this one.
+    fn tree_offsets(&mut self, pool: Option<&Pool>, a: usize) -> [Option<Vec<f32>>; 2] {
+        if !self.p.mbtree || matches!(self.p.rc, RateControl::Cqp(_)) {
+            return [None, None];
+        }
+        let mut last = (self.queue.len() - 1).min(a + self.p.lookahead);
+        for k in a + 1..=last {
+            if self.key_due(k) || self.scenecut(k) || self.queue[k].adj.is_none() {
+                last = k - 1;
+                break;
+            }
+        }
+        if a > 0 {
+            self.last_run = a;
+        }
+        let run = if a > 0 { a } else { self.last_run };
+        let n = self.p.mb_w * self.p.mb_h;
+        let mut anchors = vec![a];
+        while *anchors.last().unwrap() < last {
+            anchors.push((anchors.last().unwrap() + run + 1).min(last));
+        }
+        let mut prop = vec![0f32; n];
+        for w in anchors.windows(2).rev() {
+            let r0 = self.queue[w[0]].low.clone().unwrap();
+            let mut to = vec![0f32; n];
+            self.flow_b(&r0, w[0] + 1, w[1], [&mut to, &mut prop]);
+            let e = self.est(pool, w[1], &r0, None);
+            self.flow(w[1], &e, Some(&prop), None, [Some(&mut to), None]);
+            prop = to;
+        }
+        let mut mid = None;
+        if a > 0 {
+            if let Some(r0) = self.anchor_low.clone() {
+                mid = self.flow_b(&r0, 0, a, [&mut vec![0f32; n], &mut prop]);
+            }
+        }
+        [Some(self.offsets(a, &prop)), mid.map(|(k, p)| self.offsets(k, &p))]
+    }
+
+    fn offsets(&self, k: usize, prop: &[f32]) -> Vec<f32> {
+        let strength = TREE_STRENGTH * (1.0 - self.p.qcomp);
+        let low = self.queue[k].low.as_ref().unwrap();
+        let weight = self.weight_of(low);
+        prop.iter()
+            .zip(&low.intra)
+            .enumerate()
+            .map(|(i, (&p, &ic))| {
+                let ic = ic.max(1) as f32 * weight.map_or(1.0, |w| w[i]);
+                -strength * crate::fmath::log2(((ic + p) / ic) as f64) as f32
+            })
+            .collect()
+    }
+
+    fn weight_of<'a>(&self, low: &'a LowRes) -> Option<&'a [f32]> {
+        (self.p.aq_strength > 0.0).then_some(&low.weight[..])
+    }
+
+    fn flow(
+        &self,
+        k: usize,
+        est: &Est,
+        prop_in: Option<&[f32]>,
+        scaled: Option<[i32; 2]>,
+        out: [Option<&mut [f32]>; 2],
+    ) {
+        let low = self.queue[k].low.as_ref().unwrap();
+        let f = lookahead::Flow { est, intra: &low.intra, weight: self.weight_of(low), prop_in, scaled };
+        lookahead::propagate(&f, out, self.p.mb_w, self.p.mb_h);
+    }
+
+    /// The flow from the B pictures `from..to` of the queue to the anchors around them:
+    /// `r0` before and entry `to` after. Returns what the referenced one passes on.
+    fn flow_b(
+        &mut self,
+        r0: &Arc<LowRes>,
+        from: usize,
+        to: usize,
+        out: [&mut Vec<f32>; 2],
+    ) -> Option<(usize, Vec<f32>)> {
+        let [o0, o1] = out;
+        let r1 = self.queue[to].low.clone().unwrap();
+        let mut mid = (self.p.b_pyramid && to - from >= 2).then(|| (from + (to - from) / 2, vec![0f32; o0.len()]));
+        let mk = mid.as_ref().map(|m| m.0);
+        let one =
+            |s: &mut Self, k: usize, l0: &Arc<LowRes>, l1: &Arc<LowRes>, p: Option<&[f32]>, o: [&mut [f32]; 2]| {
+                let [a, b] = o;
+                let d = s.queue[k].display;
+                // The motion between neighbours, scaled, instead of a search per pair.
+                if let Some(e) = s.queue[k].adj.clone() {
+                    let scale = [(d - l0.display) as i32, (d - l1.display) as i32];
+                    s.flow(k, &e, p, Some(scale), [Some(a), Some(b)]);
+                }
+            };
+        for k in from..to {
+            match (&mut mid, mk) {
+                (Some(_), Some(m)) if k == m => {}
+                (Some((_, mp)), Some(m)) => {
+                    let ml = self.queue[m].low.clone().unwrap();
+                    if k < m {
+                        one(self, k, r0, &ml, None, [o0, mp]);
+                    } else {
+                        one(self, k, &ml, &r1, None, [mp, o1]);
+                    }
+                }
+                _ => one(self, k, r0, &r1, None, [o0, o1]),
+            }
+        }
+        if let Some((m, mp)) = &mid {
+            one(self, *m, r0, &r1, Some(mp), [o0, o1]);
+        }
+        mid
+    }
+
+    /// The next pictures that are ready to be coded; with `flush`, no more will be pushed.
+    pub fn next(&mut self, pool: Option<&Pool>, flush: bool) -> Option<Group> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let need = if self.p.zerolatency { 1 } else { self.p.lookahead.max(self.p.bframes + 1) };
+        if !flush && self.queue.len() < need {
+            return None;
+        }
+        if self.anchor.is_none() || self.key_due(0) {
+            return Some(self.group(pool, 0, SLICE_I, true));
+        }
+        if self.scenecut(0) {
+            let idr = self.queue[0].display - self.last_idr_display >= self.p.min_keyint as i64;
+            return Some(self.group(pool, 0, SLICE_I, idr));
+        }
+        // A run of B pictures followed by a P picture; the run does not cross a
+        // key picture or a scene cut.
+        let mut max_b = self.p.bframes.min(self.queue.len() - 1);
+        for k in 1..=max_b {
+            if self.key_due(k) || self.scenecut(k) {
+                max_b = k - 1;
+                break;
+            }
+        }
+        let mut nb = max_b;
+        if self.p.b_adapt && max_b > 0 {
+            if let Some(anchor) = self.anchor_low.clone() {
+                // Compare against coding the same pictures as a chain of P pictures.
+                let chain = |s: &Self, n: usize| -> u64 {
+                    (0..=n).map(|k| s.queue[k].adj.as_ref().map_or(0, |e| e.cost)).sum()
+                };
+                nb = 0;
+                if self.structure_cost(pool, &anchor, max_b) < chain(self, max_b) {
+                    nb = max_b;
+                } else if max_b > 1 && self.structure_cost(pool, &anchor, 1) < chain(self, 1) {
+                    nb = 1;
+                }
+            }
+        }
+        Some(self.group(pool, nb, SLICE_P, false))
+    }
+
+    /// Take queue entry `a` as an anchor (I or P) and the `a` pictures before it as B.
+    fn group(&mut self, pool: Option<&Pool>, a: usize, slice_type: u8, idr: bool) -> Group {
+        let [tree, mid_tree] = self.tree_offsets(pool, a);
+        let prev_anchor = self.anchor_low.clone();
+        let mut costs = vec![0u64; a + 1];
+        if self.use_est {
+            let low = self.queue[a].low.clone().unwrap();
+            costs[a] = match (&prev_anchor, slice_type) {
+                (Some(r0), SLICE_P) => self.est(pool, a, r0, None).cost,
+                _ => low.intra_sum,
+            };
+            if let Some(r0) = &prev_anchor {
+                // The fast presets do without estimates of their B pictures: the cost
+                // towards the previous picture stands in, and so does its motion.
+                let light = !self.p.b_adapt;
+                for (k, c) in costs.iter_mut().enumerate().take(a) {
+                    *c = match &self.queue[k].adj {
+                        Some(adj) if light => adj.cost,
+                        _ => self.est(pool, k, r0, Some(&low)).cost,
+                    };
+                }
+            }
+        }
+        let plan = self.want_plan.then(|| self.plan(a, slice_type, idr, &costs));
+        let anchor = self.queue.remove(a).unwrap();
+        self.anchor_low = anchor.low.clone();
+        self.anchor = Some(anchor.display);
+        if idr {
+            self.last_idr_display = anchor.display;
+        }
+        let cost = costs[a];
+        let between = costs.iter().take(a).map(|&c| (self.queue.pop_front().unwrap(), c)).collect();
+        Group { anchor, slice_type, idr, cost, tree, mid_tree, between, plan }
+    }
+
+    /// What rate control is told is coded next: anchor `a` of the queue, the B pictures
+    /// before it, and what the look-ahead holds beyond.
+    fn plan(&self, a: usize, slice_type: u8, idr: bool, costs: &[u64]) -> (VecDeque<Planned>, usize) {
+        let mut plan = VecDeque::new();
+        plan.push_back(Planned { slice_type, cost: costs[a] });
+        plan.extend(costs.iter().take(a).map(|&cost| Planned { slice_type: SLICE_B, cost }));
+        let last_key = if idr { self.queue[a].display } else { self.last_idr_display };
+        let mut to_key = self.p.keyint as i64 - 1 - (self.queue[a].display - last_key);
+        let mut from = a;
+        let run = if a > 0 { a } else { self.last_run };
+        for k in a + 1..self.queue.len() {
+            let f = &self.queue[k];
+            if to_key == 0 || self.key_due(k) || self.scenecut(k) {
+                if to_key == 0 || f.force_key || self.scenecut(k) {
+                    to_key = self.p.keyint as i64;
+                }
+                plan.push_back(Planned { slice_type: SLICE_I, cost: f.low.as_ref().map_or(0, |l| l.intra_sum) });
+                from = k;
+            } else {
+                let cost = f.adj.as_ref().map_or(0, |e| e.cost);
+                let slice_type = if k == from + run + 1 {
+                    from = k;
+                    SLICE_P
+                } else {
+                    SLICE_B
+                };
+                plan.push_back(Planned { slice_type, cost });
+            }
+            to_key -= 1;
+        }
+        (plan, to_key.max(0) as usize)
+    }
+}

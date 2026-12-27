@@ -88,6 +88,94 @@ pub unsafe fn sad(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h:
     }
 }
 
+/// `W` (8 or 16) samples.
+///
+/// # Safety
+/// `p` must be readable for `W` bytes.
+#[inline(always)]
+unsafe fn load<const W: usize>(p: *const u8) -> __m128i {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if W == 16 {
+            load16(p)
+        } else {
+            load8(p)
+        }
+    }
+}
+
+/// The two sums that `_mm_sad_epu8` leaves in a register, added up.
+#[inline(always)]
+unsafe fn sum_sad(v: __m128i) -> u32 {
+    // SAFETY: register-only arithmetic.
+    unsafe { (_mm_cvtsi128_si32(v) + _mm_cvtsi128_si32(_mm_unpackhi_epi64(v, v))) as u32 }
+}
+
+/// # Safety
+/// As `scalar::sad_n`.
+#[inline(always)]
+pub unsafe fn sad_n<const W: usize, const N: usize>(
+    src: *const u8,
+    ss: usize,
+    p: [*const u8; N],
+    ps: usize,
+    h: usize,
+) -> [u32; N] {
+    // SAFETY: every load covers `W` samples of a row the caller vouches for.
+    unsafe {
+        let mut acc = [_mm_setzero_si128(); N];
+        for y in 0..h {
+            let s = load::<W>(src.add(y * ss));
+            for i in 0..N {
+                acc[i] = _mm_add_epi32(acc[i], _mm_sad_epu8(s, load::<W>(p[i].add(y * ps))));
+            }
+        }
+        acc.map(|a| sum_sad(a))
+    }
+}
+
+/// # Safety
+/// As `scalar::sad_avg`.
+#[inline(always)]
+pub unsafe fn sad_avg<const W: usize>(
+    src: *const u8,
+    ss: usize,
+    a: *const u8,
+    b: *const u8,
+    ps: usize,
+    h: usize,
+) -> u32 {
+    // SAFETY: as in `sad_n`.
+    unsafe {
+        let mut acc = _mm_setzero_si128();
+        for y in 0..h {
+            let m = _mm_avg_epu8(load::<W>(a.add(y * ps)), load::<W>(b.add(y * ps)));
+            acc = _mm_add_epi32(acc, _mm_sad_epu8(load::<W>(src.add(y * ss)), m));
+        }
+        sum_sad(acc)
+    }
+}
+
+/// # Safety
+/// As `scalar::satd_avg`, with `h` at most 16.
+#[inline(always)]
+pub unsafe fn satd_avg<const W: usize>(
+    src: *const u8,
+    ss: usize,
+    a: *const u8,
+    b: *const u8,
+    ps: usize,
+    h: usize,
+) -> u32 {
+    debug_assert!(h <= 16);
+    let mut t = [0u8; 256];
+    // SAFETY: same contract; `t` holds 16 rows of 16 samples.
+    unsafe {
+        avg2(t.as_mut_ptr(), 16, a, ps, b, ps, W, h);
+        satd_base(src, ss, t.as_ptr(), 16, W, h)
+    }
+}
+
 /// # Safety
 /// As `scalar::ssd`.
 #[inline(always)]
@@ -164,14 +252,14 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
         unsafe { pixel_avx2::satd(a, sa, b, sb, w, h) }
     } else {
         // SAFETY: same contract.
-        unsafe { satd_sse2(a, sa, b, sb, w, h) }
+        unsafe { satd_base(a, sa, b, sb, w, h) }
     }
 }
 
 /// # Safety
 /// As `scalar::satd`.
 #[inline(always)]
-pub unsafe fn satd_sse2(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
+pub unsafe fn satd_base(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h: usize) -> u32 {
     // SAFETY: every load covers samples of rows the caller vouches for. The sum of
     // the absolute coefficients of a block is even, so halving the total equals the
     // sum of the halved blocks.

@@ -2,8 +2,8 @@
 //! multi-hexagon) followed by half and quarter sample refinement.
 use crate::bits::se_len;
 use crate::config::MeMethod;
-use crate::frame::{ref_ptr, Recon, MV_MARGIN};
-use crate::pixel;
+use crate::frame::{ref_planes, Recon, MV_MARGIN};
+use crate::pixel::{Base, Kernels};
 
 /// One block to search for in one reference picture.
 pub struct MeBlock<'a> {
@@ -41,7 +41,7 @@ pub fn mv_limits(x: i32, y: i32, w: usize, h: usize, pw: usize, ph: usize, range
 }
 
 static HEX: [(i32, i32); 6] = [(-2, 0), (-1, -2), (1, -2), (2, 0), (1, 2), (-1, 2)];
-static SQUARE: [(i32, i32); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
+static SQUARE: [[(i32, i32); 4]; 2] = [[(-1, -1), (0, -1), (1, -1), (-1, 0)], [(1, 0), (-1, 1), (0, 1), (1, 1)]];
 static DIAMOND: [(i32, i32); 4] = [(0, -1), (-1, 0), (1, 0), (0, 1)];
 /// The 16 points of the uneven multi-hexagon pattern (scaled by the ring number).
 static UMH: [(i32, i32); 16] = [
@@ -63,31 +63,77 @@ static UMH: [(i32, i32); 16] = [
     (0, -4),
 ];
 
+/// The best whole-sample vector so far, and the search that improves it.
+struct Full<'a, 'b, K, const W: usize, const H: usize> {
+    b: &'a MeBlock<'b>,
+    /// Top-left of the co-located block in the reference.
+    p0: *const u8,
+    stride: usize,
+    /// Inclusive limits in whole samples.
+    lo: [i32; 2],
+    hi: [i32; 2],
+    best: (i32, i32),
+    cost: u32,
+    k: std::marker::PhantomData<K>,
+}
+
+impl<K: Kernels, const W: usize, const H: usize> Full<'_, '_, K, W, H> {
+    #[inline(always)]
+    fn inside(&self, (x, y): (i32, i32)) -> bool {
+        x >= self.lo[0] && x <= self.hi[0] && y >= self.lo[1] && y <= self.hi[1]
+    }
+
+    /// Try `N` displacements that are all within the limits; the first of equals wins.
+    #[inline(always)]
+    fn try_all<const N: usize>(&mut self, v: [(i32, i32); N]) {
+        debug_assert!(v.iter().all(|&v| self.inside(v)));
+        let p = v.map(|(x, y)| self.p0.wrapping_offset(y as isize * self.stride as isize + x as isize));
+        // SAFETY: the displacements are within the limits, so the blocks are inside the
+        // padded plane; the source block is `W`x`H` samples.
+        let sad = unsafe { K::sad_n::<W, N>(self.b.src, self.b.ss, p, self.stride, H) };
+        for i in 0..N {
+            let cost = sad[i] + self.b.mv_cost(v[i].0 * 4, v[i].1 * 4);
+            if cost < self.cost {
+                self.cost = cost;
+                self.best = v[i];
+            }
+        }
+    }
+
+    /// Try the displacements `c + d` for each `d`, leaving out those beyond the limits.
+    #[inline(always)]
+    fn around<const N: usize>(&mut self, c: (i32, i32), d: [(i32, i32); N]) {
+        let v = d.map(|d| (c.0 + d.0, c.1 + d.1));
+        if v.iter().all(|&v| self.inside(v)) {
+            self.try_all(v);
+        } else {
+            for v in v {
+                if self.inside(v) {
+                    self.try_all([v]);
+                }
+            }
+        }
+    }
+}
+
 impl MeBlock<'_> {
     #[inline(always)]
     fn mv_cost(&self, mx: i32, my: i32) -> u32 {
         self.lambda * (se_len(mx - self.mvp[0] as i32) + se_len(my - self.mvp[1] as i32))
     }
 
-    /// SAD at a whole-sample displacement plus the motion vector cost.
-    #[inline(always)]
-    fn cost_full(&self, fx: i32, fy: i32) -> u32 {
-        let p = self.r.luma[0].at((self.x + fx) as isize, (self.y + fy) as isize);
-        // SAFETY: the displacement is within the limits, so the block is inside the padded plane.
-        let sad = unsafe { pixel::sad(self.src, self.ss, p, self.r.luma[0].stride, self.w, self.h) };
-        sad + self.mv_cost(fx * 4, fy * 4)
-    }
-
     /// Cost at a quarter-sample vector: SATD (or SAD) plus the motion vector cost.
     #[inline(always)]
-    fn cost_sub(&self, mx: i32, my: i32, satd: bool, tmp: *mut u8) -> u32 {
-        // SAFETY: the vector is within the limits; `tmp` holds a 16x16 block.
+    fn cost_sub<K: Kernels, const W: usize, const H: usize>(&self, mx: i32, my: i32, satd: bool) -> u32 {
+        let (a, b) = ref_planes(self.r, self.x * 4 + mx, self.y * 4 + my);
+        let stride = self.r.luma[0].stride;
+        // SAFETY: the vector is within the limits, so the blocks are inside the padded planes.
         let d = unsafe {
-            let (p, ps) = ref_ptr(self.r, self.x * 4 + mx, self.y * 4 + my, self.w, self.h, tmp);
-            if satd {
-                pixel::satd(self.src, self.ss, p, ps, self.w, self.h)
-            } else {
-                pixel::sad(self.src, self.ss, p, ps, self.w, self.h)
+            match (satd, b) {
+                (true, None) => K::satd::<W>(self.src, self.ss, a, stride, H),
+                (true, Some(b)) => K::satd_avg::<W>(self.src, self.ss, a, b, stride, H),
+                (false, None) => K::sad_n::<W, 1>(self.src, self.ss, [a], stride, H)[0],
+                (false, Some(b)) => K::sad_avg::<W>(self.src, self.ss, a, b, stride, H),
             }
         };
         d + self.mv_cost(mx, my)
@@ -95,115 +141,151 @@ impl MeBlock<'_> {
 
     /// Search starting from the predictor and `cands` (quarter-sample vectors).
     /// Returns the best vector and its cost (SATD + motion vector bits * lambda).
-    ///
-    /// `tmp` must point to 256 writable bytes.
-    pub fn search(&self, method: MeMethod, range: i32, cands: &[[i16; 2]], subme: u8, tmp: *mut u8) -> ([i16; 2], u32) {
-        let flo = [(self.lo[0] + 3) >> 2, (self.lo[1] + 3) >> 2];
-        let fhi = [self.hi[0] >> 2, self.hi[1] >> 2];
-        let clampf = |v: [i16; 2]| -> (i32, i32) {
-            (((v[0] as i32 + 2) >> 2).clamp(flo[0], fhi[0]), ((v[1] as i32 + 2) >> 2).clamp(flo[1], fhi[1]))
-        };
-        let inside = |x: i32, y: i32| x >= flo[0] && x <= fhi[0] && y >= flo[1] && y <= fhi[1];
-        let (mut bx, mut by) = clampf(self.mvp);
-        let mut bcost = self.cost_full(bx, by);
-        // Neighbouring blocks mostly agree: every candidate is tried once.
-        let mut tried = [(bx, by); 14];
-        let mut n_tried = 1;
-        for &c in cands {
-            let (cx, cy) = clampf(c);
-            if tried[..n_tried].contains(&(cx, cy)) {
-                continue;
-            }
-            if n_tried < tried.len() {
-                tried[n_tried] = (cx, cy);
-                n_tried += 1;
-            }
-            let cost = self.cost_full(cx, cy);
-            if cost < bcost {
-                (bx, by, bcost) = (cx, cy, cost);
-            }
-        }
-        macro_rules! try_pt {
-            ($x:expr, $y:expr, $best:ident) => {{
-                let (x, y) = ($x, $y);
-                if inside(x, y) {
-                    let cost = self.cost_full(x, y);
-                    if cost < bcost {
-                        bcost = cost;
-                        $best = (x, y);
-                    }
+    pub fn search(&self, method: MeMethod, range: i32, cands: &[[i16; 2]], subme: u8) -> ([i16; 2], u32) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            // SAFETY: the processor has the features.
+            return unsafe {
+                match (self.w, self.h) {
+                    (16, 16) => self.search_avx2::<16, 16>(method, range, cands, subme),
+                    (16, 8) => self.search_avx2::<16, 8>(method, range, cands, subme),
+                    (8, 16) => self.search_avx2::<8, 16>(method, range, cands, subme),
+                    _ => self.search_avx2::<8, 8>(method, range, cands, subme),
                 }
-            }};
+            };
         }
+        match (self.w, self.h) {
+            (16, 16) => self.search_with::<Base, 16, 16>(method, range, cands, subme),
+            (16, 8) => self.search_with::<Base, 16, 8>(method, range, cands, subme),
+            (8, 16) => self.search_with::<Base, 8, 16>(method, range, cands, subme),
+            _ => self.search_with::<Base, 8, 8>(method, range, cands, subme),
+        }
+    }
+
+    /// # Safety
+    /// [`crate::pixel_avx2::available`] must hold.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    unsafe fn search_avx2<const W: usize, const H: usize>(
+        &self,
+        method: MeMethod,
+        range: i32,
+        cands: &[[i16; 2]],
+        subme: u8,
+    ) -> ([i16; 2], u32) {
+        self.search_with::<crate::pixel_avx2::Avx2, W, H>(method, range, cands, subme)
+    }
+
+    #[inline(always)]
+    fn search_with<K: Kernels, const W: usize, const H: usize>(
+        &self,
+        method: MeMethod,
+        range: i32,
+        cands: &[[i16; 2]],
+        subme: u8,
+    ) -> ([i16; 2], u32) {
+        debug_assert!(self.w == W && self.h == H);
+        let plane = &self.r.luma[0];
+        let mut f = Full::<K, W, H> {
+            b: self,
+            p0: plane.at(self.x as isize, self.y as isize),
+            stride: plane.stride,
+            lo: [(self.lo[0] + 3) >> 2, (self.lo[1] + 3) >> 2],
+            hi: [self.hi[0] >> 2, self.hi[1] >> 2],
+            best: (0, 0),
+            cost: u32::MAX,
+            k: std::marker::PhantomData,
+        };
+        // ---- starting points: neighbouring blocks mostly agree, every one is tried once
+        let mut start = [(0, 0); 16];
+        let mut n = 0;
+        for &v in std::iter::once(&self.mvp).chain(cands) {
+            let v =
+                (((v[0] as i32 + 2) >> 2).clamp(f.lo[0], f.hi[0]), ((v[1] as i32 + 2) >> 2).clamp(f.lo[1], f.hi[1]));
+            if n < start.len() && !start[..n].contains(&v) {
+                start[n] = v;
+                n += 1;
+            }
+        }
+        let (four, rest) = start[..n].as_chunks::<4>();
+        for &v in four {
+            f.try_all(v);
+        }
+        match *rest {
+            [a] => f.try_all([a]),
+            [a, b] => f.try_all([a, b]),
+            [a, b, c] => f.try_all([a, b, c]),
+            _ => {}
+        }
+        // ---- whole-sample search
         let (method, range) = if self.quick { (MeMethod::Dia, 4) } else { (method, range) };
         match method {
             MeMethod::Dia => {
-                let mut from = (bx, by);
                 for _ in 0..range {
-                    let mut best = (bx, by);
-                    for &(dx, dy) in &DIAMOND {
-                        // Not back to where the last step came from.
-                        if (bx + dx, by + dy) != from {
-                            try_pt!(bx + dx, by + dy, best);
-                        }
-                    }
-                    if best == (bx, by) {
+                    let c = f.best;
+                    f.around(c, DIAMOND);
+                    if f.best == c {
                         break;
                     }
-                    from = (bx, by);
-                    (bx, by) = best;
                 }
             }
             MeMethod::Hex | MeMethod::Umh => {
                 // Blocks that hardly any starting point predicts are worth a wide search.
-                let wide = bcost > (self.w * self.h) as u32 * self.wide;
-                if method == MeMethod::Umh || wide {
-                    let mut best = (bx, by);
+                if method == MeMethod::Umh || f.cost > (W * H) as u32 * self.wide {
                     // Unsymmetrical cross.
-                    let (cx, cy) = (bx, by);
+                    let c = f.best;
                     let mut d = 1;
                     while d <= range {
-                        try_pt!(cx + d, cy, best);
-                        try_pt!(cx - d, cy, best);
                         if d <= range / 2 {
-                            try_pt!(cx, cy + d, best);
-                            try_pt!(cx, cy - d, best);
+                            f.around(c, [(d, 0), (-d, 0), (0, d), (0, -d)]);
+                        } else {
+                            f.around(c, [(d, 0), (-d, 0)]);
                         }
                         d += 2;
                     }
                     // 5x5 around the best so far.
-                    let (cx, cy) = best;
+                    let c = f.best;
                     for dy in -2..=2 {
-                        for dx in -2..=2 {
-                            if dx != 0 || dy != 0 {
-                                try_pt!(cx + dx, cy + dy, best);
-                            }
+                        if dy == 0 {
+                            f.around(c, [(-2, 0), (-1, 0), (1, 0), (2, 0)]);
+                        } else {
+                            f.around(c, [(-2, dy), (-1, dy), (0, dy), (1, dy), (2, dy)]);
                         }
                     }
                     // Uneven multi-hexagon rings.
-                    let (cx, cy) = best;
+                    let c = f.best;
                     for ring in 1..=(range / 4).max(1) {
-                        for &(dx, dy) in &UMH {
-                            try_pt!(cx + dx * ring, cy + dy * ring, best);
+                        for quad in UMH.as_chunks::<4>().0 {
+                            f.around(c, quad.map(|(x, y)| (x * ring, y * ring)));
                         }
                     }
-                    (bx, by) = best;
                 }
+                // The hexagon's points in order around it: after a step to point `k` only
+                // that one and its two neighbours are new.
+                let mut from = None;
                 for _ in 0..(range / 2).max(1) {
-                    let mut best = (bx, by);
-                    for &(dx, dy) in &HEX {
-                        try_pt!(bx + dx, by + dy, best);
+                    let c = f.best;
+                    match from {
+                        None => {
+                            f.around(c, [HEX[0], HEX[1], HEX[2], HEX[3]]);
+                            f.around(c, [HEX[4], HEX[5]]);
+                        }
+                        Some(k) => {
+                            let mut three = [(k + 5) % 6, k, (k + 1) % 6];
+                            // In table order, which decides between equals.
+                            three.sort_unstable();
+                            f.around(c, three.map(|k: usize| HEX[k]));
+                        }
                     }
-                    if best == (bx, by) {
+                    if f.best == c {
                         break;
                     }
-                    (bx, by) = best;
+                    from = HEX.iter().position(|d| (c.0 + d.0, c.1 + d.1) == f.best);
                 }
-                let mut best = (bx, by);
-                for &(dx, dy) in &SQUARE {
-                    try_pt!(bx + dx, by + dy, best);
+                let c = f.best;
+                for quad in SQUARE {
+                    f.around(c, quad);
                 }
-                (bx, by) = best;
             }
         }
         // ---- sub-sample refinement
@@ -214,42 +296,56 @@ impl MeBlock<'_> {
             3 => (2, 1, true),
             _ => (2, 2, true),
         };
-        let (mut mx, mut my) = (bx * 4, by * 4);
-        if hpel_iters == 0 {
-            return ([mx as i16, my as i16], self.cost_sub(mx, my, true, tmp));
-        }
-        // (The SAD at the whole-sample vector is known.)
-        let mut bcost = if satd && !self.hpel_sad { self.cost_sub(mx, my, true, tmp) } else { bcost };
-        let hsad = satd && self.hpel_sad;
-        if hsad {
-            bcost = self.cost_sub(mx, my, false, tmp);
-        }
+        let (mut mx, mut my) = (f.best.0 * 4, f.best.1 * 4);
+        let mut bcost = f.cost;
+        // The metric `bcost` is in.
+        let mut in_satd = false;
         for (step, iters) in [(2, hpel_iters), (1, qpel_iters)] {
-            let satd = satd && !(hsad && step == 2);
-            if hsad && step == 1 {
-                bcost = self.cost_sub(mx, my, true, tmp);
+            let satd = satd && !(self.hpel_sad && step == 2);
+            if satd && !in_satd {
+                bcost = self.cost_sub::<K, W, H>(mx, my, true);
+                in_satd = true;
             }
+            let mut from = (mx, my);
             for _ in 0..iters {
-                let mut best = (mx, my);
-                for &(dx, dy) in &DIAMOND {
-                    let (x, y) = (mx + dx * step, my + dy * step);
-                    if x < self.lo[0] || x > self.hi[0] || y < self.lo[1] || y > self.hi[1] {
-                        continue;
+                let c = (mx, my);
+                let v = DIAMOND.map(|(dx, dy)| (c.0 + dx * step, c.1 + dy * step));
+                let inside =
+                    |(x, y): (i32, i32)| x >= self.lo[0] && x <= self.hi[0] && y >= self.lo[1] && y <= self.hi[1];
+                if step == 2 && !satd && v.iter().all(|&v| inside(v)) {
+                    // Half-sample positions are straight in the planes.
+                    let p = v.map(|(x, y)| ref_planes(self.r, self.x * 4 + x, self.y * 4 + y).0);
+                    // SAFETY: the vectors are within the limits, so the blocks are inside
+                    // the padded planes.
+                    let sad = unsafe { K::sad_n::<W, 4>(self.src, self.ss, p, plane.stride, H) };
+                    for i in 0..4 {
+                        let cost = sad[i] + self.mv_cost(v[i].0, v[i].1);
+                        if cost < bcost {
+                            bcost = cost;
+                            (mx, my) = v[i];
+                        }
                     }
-                    let cost = self.cost_sub(x, y, satd, tmp);
-                    if cost < bcost {
-                        bcost = cost;
-                        best = (x, y);
+                } else {
+                    for v in v {
+                        // Not back to where the last step came from.
+                        if v == from || !inside(v) {
+                            continue;
+                        }
+                        let cost = self.cost_sub::<K, W, H>(v.0, v.1, satd);
+                        if cost < bcost {
+                            bcost = cost;
+                            (mx, my) = v;
+                        }
                     }
                 }
-                if best == (mx, my) {
+                if (mx, my) == c {
                     break;
                 }
-                (mx, my) = best;
+                from = c;
             }
         }
-        if !satd {
-            bcost = self.cost_sub(mx, my, true, tmp);
+        if !in_satd {
+            bcost = self.cost_sub::<K, W, H>(mx, my, true);
         }
         ([mx as i16, my as i16], bcost)
     }

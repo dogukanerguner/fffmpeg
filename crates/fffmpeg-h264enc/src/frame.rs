@@ -323,6 +323,17 @@ pub unsafe fn ref_ptr(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, tmp: *mut
     }
 }
 
+/// The blocks whose rounded average is the prediction at a quarter-sample position; only
+/// one where the position is a full or half sample one.
+#[inline(always)]
+pub fn ref_planes(r: &Recon, qx: i32, qy: i32) -> (*const u8, Option<*const u8>) {
+    let (ix, iy) = ((qx >> 2) as isize, (qy >> 2) as isize);
+    let s = HPEL_SEL[((qy & 3) * 4 + (qx & 3)) as usize];
+    let a = r.luma[s.0 as usize].at(ix + s.1 as isize, iy + s.2 as isize) as *const u8;
+    let b = (s.3 != 0xff).then(|| r.luma[s.3 as usize & 3].at(ix + s.4 as isize, iy + s.5 as isize) as *const u8);
+    (a, b)
+}
+
 /// Per quarter-sample phase `fy * 4 + fx`: `(plane a, dx, dy, plane b or 0xff, dx, dy)`.
 /// Planes: 0 full, 1 horizontal half, 2 vertical half, 3 centre.
 static HPEL_SEL: [(u8, u8, u8, u8, u8, u8); 16] = [

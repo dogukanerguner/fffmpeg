@@ -81,6 +81,70 @@ pub mod scalar {
         sum
     }
 
+    /// [`satd`] against the rounded average of two blocks.
+    ///
+    /// # Safety
+    /// All blocks must be valid for `h` rows of `W` samples.
+    pub unsafe fn satd_avg<const W: usize>(
+        src: *const u8,
+        ss: usize,
+        a: *const u8,
+        b: *const u8,
+        ps: usize,
+        h: usize,
+    ) -> u32 {
+        let mut t = vec![0u8; W * h];
+        // SAFETY: guaranteed by the caller; `t` holds `h` rows of `W` samples.
+        unsafe {
+            avg(t.as_mut_ptr(), W, a, b, ps, W, h);
+            satd(src, ss, t.as_ptr(), W, W, h)
+        }
+    }
+
+    /// [`sad`] of one source block against `N` blocks that share the stride `ps`.
+    ///
+    /// # Safety
+    /// All blocks must be valid for `h` rows of `W` samples.
+    #[inline(always)]
+    pub unsafe fn sad_n<const W: usize, const N: usize>(
+        src: *const u8,
+        ss: usize,
+        p: [*const u8; N],
+        ps: usize,
+        h: usize,
+    ) -> [u32; N] {
+        // SAFETY: same contract.
+        p.map(|p| unsafe { sad(src, ss, p, ps, W, h) })
+    }
+
+    /// [`sad`] against the rounded average of two blocks.
+    ///
+    /// # Safety
+    /// All blocks must be valid for `h` rows of `W` samples.
+    #[inline(always)]
+    pub unsafe fn sad_avg<const W: usize>(
+        src: *const u8,
+        ss: usize,
+        a: *const u8,
+        b: *const u8,
+        ps: usize,
+        h: usize,
+    ) -> u32 {
+        let mut sum = 0;
+        for y in 0..h {
+            for x in 0..W {
+                // SAFETY: guaranteed by the caller.
+                let (s, a, b) =
+                    unsafe { (*src.add(y * ss + x) as i32, *a.add(y * ps + x) as i32, *b.add(y * ps + x) as i32) };
+                sum += (s - ((a + b + 1) >> 1)).unsigned_abs();
+            }
+        }
+        sum
+    }
+
+    /// The portable [`satd`] under the name the motion search's kernels use.
+    pub use satd as satd_base;
+
     /// Sum of squared differences of a `w`x`h` block.
     ///
     /// # Safety
@@ -378,6 +442,100 @@ use crate::pixel_sse2 as simd;
 use scalar as simd;
 
 pub use scalar::diff;
+
+/// The distortion kernels of the motion search, one implementation per instruction set
+/// that is chosen at run time. Widths `W` are 8 or 16, heights 8 or 16.
+///
+/// Every method's contract: the processor has the instruction set of the implementation,
+/// and all blocks are valid for `h` rows of `W` samples.
+pub trait Kernels {
+    /// SAD of one source block against `N` blocks that share the stride `ps`.
+    ///
+    /// # Safety
+    /// See [`Kernels`].
+    unsafe fn sad_n<const W: usize, const N: usize>(
+        src: *const u8,
+        ss: usize,
+        p: [*const u8; N],
+        ps: usize,
+        h: usize,
+    ) -> [u32; N];
+    /// SAD against the rounded average of `a` and `b`.
+    ///
+    /// # Safety
+    /// See [`Kernels`].
+    unsafe fn sad_avg<const W: usize>(
+        src: *const u8,
+        ss: usize,
+        a: *const u8,
+        b: *const u8,
+        ps: usize,
+        h: usize,
+    ) -> u32;
+    /// As [`scalar::satd`].
+    ///
+    /// # Safety
+    /// See [`Kernels`].
+    unsafe fn satd<const W: usize>(src: *const u8, ss: usize, a: *const u8, ps: usize, h: usize) -> u32;
+    /// SATD against the rounded average of `a` and `b`.
+    ///
+    /// # Safety
+    /// See [`Kernels`].
+    unsafe fn satd_avg<const W: usize>(
+        src: *const u8,
+        ss: usize,
+        a: *const u8,
+        b: *const u8,
+        ps: usize,
+        h: usize,
+    ) -> u32;
+}
+
+/// The kernels every processor of the architecture runs.
+pub struct Base;
+
+impl Kernels for Base {
+    #[inline(always)]
+    unsafe fn sad_n<const W: usize, const N: usize>(
+        src: *const u8,
+        ss: usize,
+        p: [*const u8; N],
+        ps: usize,
+        h: usize,
+    ) -> [u32; N] {
+        // SAFETY: same contract.
+        unsafe { simd::sad_n::<W, N>(src, ss, p, ps, h) }
+    }
+    #[inline(always)]
+    unsafe fn sad_avg<const W: usize>(
+        src: *const u8,
+        ss: usize,
+        a: *const u8,
+        b: *const u8,
+        ps: usize,
+        h: usize,
+    ) -> u32 {
+        // SAFETY: same contract.
+        unsafe { simd::sad_avg::<W>(src, ss, a, b, ps, h) }
+    }
+    #[inline(always)]
+    unsafe fn satd<const W: usize>(src: *const u8, ss: usize, a: *const u8, ps: usize, h: usize) -> u32 {
+        // SAFETY: same contract.
+        unsafe { simd::satd_base(src, ss, a, ps, W, h) }
+    }
+    #[inline(always)]
+    unsafe fn satd_avg<const W: usize>(
+        src: *const u8,
+        ss: usize,
+        a: *const u8,
+        b: *const u8,
+        ps: usize,
+        h: usize,
+    ) -> u32 {
+        // SAFETY: same contract.
+        unsafe { simd::satd_avg::<W>(src, ss, a, b, ps, h) }
+    }
+}
 
 /// Copy a `w`x`h` block.
 ///
@@ -689,6 +847,55 @@ mod tests {
         }
     }
 
+    fn check_search_kernels<K: Kernels, const W: usize>() {
+        for (seed, flat) in [(41u32, false), (42, true), (43, true)] {
+            let (a, b) = (noise(64 * 40, seed, flat), noise(64 * 40, seed + 100, flat && seed != 43));
+            for h in [8usize, 16] {
+                for off in [0usize, 1, 7, 30] {
+                    // SAFETY: the buffers hold 40 rows of 64 samples; blocks are at most
+                    // 16x16 and start in the first four rows.
+                    unsafe {
+                        let s = a.as_ptr().add(off);
+                        let p = [0usize, 65, 130, 3].map(|o| b.as_ptr().add(o + off / 2));
+                        let all = K::sad_n::<W, 4>(s, 64, p, 48, h);
+                        for i in 0..4 {
+                            let want = scalar::sad(s, 64, p[i], 48, W, h);
+                            assert_eq!(all[i], want, "sad_n {W}x{h}");
+                            assert_eq!(K::sad_n::<W, 1>(s, 64, [p[i]], 48, h)[0], want, "sad_n 1 {W}x{h}");
+                            assert_eq!(
+                                K::satd::<W>(s, 64, p[i], 48, h),
+                                scalar::satd(s, 64, p[i], 48, W, h),
+                                "satd {W}x{h}"
+                            );
+                            let q = p[(i + 1) % 4];
+                            assert_eq!(
+                                K::satd_avg::<W>(s, 64, p[i], q, 48, h),
+                                scalar::satd_avg::<W>(s, 64, p[i], q, 48, h),
+                                "satd_avg {W}x{h}"
+                            );
+                            assert_eq!(
+                                K::sad_avg::<W>(s, 64, p[i], q, 48, h),
+                                scalar::sad_avg::<W>(s, 64, p[i], q, 48, h),
+                                "sad_avg {W}x{h}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_kernels_match_the_reference() {
+        check_search_kernels::<Base, 16>();
+        check_search_kernels::<Base, 8>();
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            check_search_kernels::<crate::pixel_avx2::Avx2, 16>();
+            check_search_kernels::<crate::pixel_avx2::Avx2, 8>();
+        }
+    }
+
     /// The SSE2 forms that an AVX2 machine does not reach through the dispatch.
     #[cfg(target_arch = "x86_64")]
     #[test]
@@ -699,7 +906,7 @@ mod tests {
                 // SAFETY: the buffers hold 24 rows of 64 samples.
                 unsafe {
                     let (pa, pb) = (a.as_ptr().add(off), b.as_ptr().add(off / 2));
-                    assert_eq!(simd::satd_sse2(pa, 64, pb, 64, w, h), scalar::satd(pa, 64, pb, 64, w, h));
+                    assert_eq!(simd::satd_base(pa, 64, pb, 64, w, h), scalar::satd(pa, 64, pb, 64, w, h));
                     assert_eq!(simd::sa8d8(pa, 64, pb, 64), scalar::sa8d8(pa, 64, pb, 64));
                 }
             }
