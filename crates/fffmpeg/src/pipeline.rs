@@ -51,6 +51,7 @@ const INPUT_KNOWN: &[&str] = &[
     "sseof",
     "itsscale",
     "readrate_initial_burst",
+    "readrate_catchup",
     "find_stream_info",
     "hwaccel_device",
     "display_rotation",
@@ -71,7 +72,6 @@ const NO_OPS: &[&str] = &[
     "hwaccel_output_format",
     "hwaccel_device",
     "find_stream_info",
-    "readrate_initial_burst",
     "cpuflags",
     "cpucount",
     "max_alloc",
@@ -282,6 +282,9 @@ pub struct InputFile {
     loops: i64,
     /// Read at this multiple of real time (`-re` is 1); 0 = as fast as possible.
     readrate: f64,
+    /// `-readrate_initial_burst`, `-readrate_catchup`.
+    readrate_burst: f64,
+    readrate_catchup: Option<f64>,
     /// `-itsscale`: timestamps are multiplied by this before anything else.
     ts_scale: f64,
     /// `-skip_frame nokey`: only keyframes of video streams are decoded.
@@ -324,6 +327,10 @@ pub fn open_demuxer(
     forced_format: Option<&str>,
     options: &Options,
 ) -> Result<(&'static FormatDesc, Box<dyn Demuxer>)> {
+    // What the RTMP protocol delivers is FLV by definition: no waiting for bytes to probe.
+    let forced_format =
+        forced_format
+            .or(matches!(fffmpeg_core::io::protocol_of(url).as_deref(), Some("rtmp" | "rtmps")).then_some("flv"));
     if let Some(name) = forced_format {
         let desc = reg.demuxer_by_name(name).ok_or_else(|| Error::arg(format!("Unknown input format: '{name}'")))?;
         let input = if desc.no_file { Input::null(url) } else { Input::open_with(url, options)? };
@@ -513,6 +520,8 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
             _ if fo.flag("re") => 1.0,
             _ => 0.0,
         },
+        readrate_burst: fo.get("readrate_initial_burst").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.5),
+        readrate_catchup: fo.get("readrate_catchup").and_then(|v| v.parse::<f64>().ok()),
         ts_scale: fo.get("itsscale").and_then(|v| v.parse::<f64>().ok()).filter(|v| *v > 0.0).unwrap_or(1.0),
         key_only: fo.get("skip_frame") == Some("nokey"),
         force_rate,
@@ -1514,6 +1523,8 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let mut loops_left = inp.loops;
     let mut discont = crate::discont::Discontinuity::new(inp.format.name, n);
     let wall_start = Instant::now();
+    let mut pacer =
+        (inp.readrate > 0.0).then(|| crate::pace::Pacer::new(inp.readrate, inp.readrate_burst, inp.readrate_catchup));
     // Soft seek: the packets since the last video keyframe, until the position is reached.
     let mut held: Option<Vec<Packet>> = inp.soft_seek.then(Vec::new);
     let has_video = inp.streams.iter().enumerate().any(|(i, s)| s.media_type() == MediaType::Video && !done[i]);
@@ -1617,11 +1628,15 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
                     continue;
                 }
             }
-            if inp.readrate > 0.0 {
-                let target = Duration::from_micros((ts.max(0) as f64 / inp.readrate) as u64);
-                let elapsed = wall_start.elapsed();
-                if target > elapsed {
-                    std::thread::sleep(target - elapsed);
+            if let Some(p) = &mut pacer {
+                // in pieces, so that a stop request is not slept through
+                let until = Instant::now() + p.wait(ts, wall_start.elapsed());
+                loop {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() || shared.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(100)));
                 }
             }
         }
@@ -4353,6 +4368,8 @@ fn run_plan(
         let name = format!("demux:{}", inp.url);
         handles.push(spawn(name, &shared, move |sh| run_demuxer(inp, r, sh)));
     }
+
+    crate::keys::watch(cl, &shared);
 
     // ---- wait, reporting progress ----
     // ffmpeg's rule: the periodic line needs `-stats` (on by default) and is logged at

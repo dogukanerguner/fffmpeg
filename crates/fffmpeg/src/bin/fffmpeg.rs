@@ -545,13 +545,21 @@ fn main() -> ExitCode {
     let shared = Arc::new(Shared::default());
     {
         let s = shared.clone();
-        let _ = ctrlc::set_handler(move || {
+        let stop = move || {
             if s.stop.swap(true, Ordering::SeqCst) {
                 // second Ctrl-C: give up immediately
                 std::process::exit(130);
             }
+            fffmpeg_core::io::interrupt();
             eprintln!("\nStopping: finishing the output files (press Ctrl-C again to abort)...");
-        });
+        };
+        // Not through ctrlc's "termination" feature, which would take SIGHUP too and undo `nohup`.
+        #[cfg(unix)]
+        if let Ok(mut signals) = signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM]) {
+            let stop = stop.clone();
+            std::thread::spawn(move || signals.forever().for_each(|_| stop()));
+        }
+        let _ = ctrlc::set_handler(stop);
     }
     let result = pipeline::run(&cl, registry(), shared.clone());
     if cl.global_flag("benchmark") {

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- FFV1 is faster: the range coder of the encoder runs eight slices side by side in vector lanes
+  (NEON, AVX2), flat areas are coded and decoded in blocks, and slices are shared out better among threads.
+
+## 0.3.0 — 2026-12-27
+
+- Live streaming: `rtmp://` and `rtmps://` as output (publish), as input (play) and with `-listen 1`
+  for one peer, so `-f flv rtmp://a.rtmp.youtube.com/live2/KEY` has something to connect with. H.264,
+  AAC, MP3, and HEVC / AV1 / VP9 / Opus / FLAC / AC-3 in Enhanced RTMP. Certificates are verified
+  (`-tls_verify 0` and `-ca_file` change that). Tested against ffmpeg, MediaMTX, nginx-rtmp and SRS;
+  not with a real stream key at a public service.
+- `-re` / `-readrate` start with a burst of 0.5 s and catch up after a stall, as in ffmpeg:
+  `-readrate_initial_burst` and `-readrate_catchup` are implemented.
+- `q` on standard input stops a live job (network, `-re`, endless `-stream_loop`) like Ctrl-C;
+  SIGTERM ends any job that way, with the output files finished.
+- HTTP(S) output: `-f hls -method PUT http://…` uploads segments and playlists, other formats go out
+  as one chunked request. `-tls_verify` and `-ca_file` also apply to `https://` input.
+- `udp://` input and output, unicast and multicast.
+- FLV: a live stream joined in the middle starts at its own time, reading its header no longer waits
+  for tracks that never come, and timestamps wrap at 32 bits instead of stopping there.
+
 - The name of a software encoder library (`-c:v libx264`) is served by a software encoder when
   the library is not linked — `libfffh264` for H.264 — and no longer by a hardware codec that
   ignores `-crf`.
@@ -13,17 +33,6 @@
   twice the processor time; `-preset ultrafast` takes about as long as OpenH264 with all threads.
   `-c:v libopenh264` still selects the old one. 8-bit 4:2:0 progressive only, no two-pass.
 
-- FFV1 is faster: the range coder of the encoder runs eight slices side by side in vector lanes
-  (NEON, AVX2), flat areas are coded and decoded in blocks, and slices are shared out better among threads.
-
-## 0.2.0 — 2026-12-26
-
-- H.264 decoder: CABAC residual parsing with BMI2 and the engine kept in registers on x86-64
-  (one thread 1.02–1.17× → 1.07–1.27× against ffmpeg 8.0.1 across seven runner CPU models);
-  boundary strengths of a macroblock computed together; fewer thread wake-ups between pipeline
-  stages; about 25 % less peak memory with many threads.
-- `-c:v libx264` / `libx265` in a build without those libraries prints a warning naming the
-  encoder that is used, and `-encoders` lists such names as "accepted name, served by …".
 New encoders, written from the published specifications in pure Rust:
 
 - `alac`: 16 / 20 / 24 / 32-bit, mono to 7.1, in MP4 / M4A / MOV / Matroska / CAF (the CAF muxer and
@@ -41,6 +50,14 @@ New encoders, written from the published specifications in pure Rust:
   as ffmpeg's to within a few bytes, and damaged slices are filled from the picture before.
 - New pixel format `bgr0`.
 
+## 0.2.0 — 2026-12-26
+
+- H.264 decoder: CABAC residual parsing with BMI2 and the engine kept in registers on x86-64
+  (one thread 1.02–1.17× → 1.07–1.27× against ffmpeg 8.0.1 across seven runner CPU models);
+  boundary strengths of a macroblock computed together; fewer thread wake-ups between pipeline
+  stages; about 25 % less peak memory with many threads.
+- `-c:v libx264` / `libx265` in a build without those libraries prints a warning naming the
+  encoder that is used, and `-encoders` lists such names as "accepted name, served by …".
 Audio speed and trimming:
 
 - Resampler: channels are processed together (x86-64 and AArch64), frames joined by the pipeline are

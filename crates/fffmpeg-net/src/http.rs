@@ -51,6 +51,8 @@ pub struct HttpOptions {
     pub persistent: bool,
     pub seekable: Option<bool>,
     pub proxy: Option<String>,
+    /// `tls_verify`, `ca_file`; `None`: verify against the bundled roots.
+    pub tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl Default for HttpOptions {
@@ -68,6 +70,7 @@ impl Default for HttpOptions {
             persistent: true,
             seekable: None,
             proxy: None,
+            tls: None,
         }
     }
 }
@@ -161,6 +164,9 @@ impl HttpOptions {
             None => tri_state(o, "http_seekable")?,
         };
         h.proxy = o.get("http_proxy").filter(|s| !s.is_empty()).map(str::to_string);
+        if ["tls_verify", "verify", "ca_file", "cafile"].iter().any(|k| o.get(k).is_some()) {
+            h.tls = Some(crate::tls::client(o)?);
+        }
         Ok(h)
     }
 
@@ -173,8 +179,8 @@ impl HttpOptions {
         let list: Vec<&str> = self
             .cookies
             .iter()
-            .filter(|c| c.domain.as_deref().map_or(true, |d| host == d || host.ends_with(&format!(".{d}"))))
-            .filter(|c| c.path.as_deref().map_or(true, |p| path.starts_with(p)))
+            .filter(|c| c.domain.as_deref().is_none_or(|d| host == d || host.ends_with(&format!(".{d}"))))
+            .filter(|c| c.path.as_deref().is_none_or(|p| path.starts_with(p)))
             .map(|c| c.pair.as_str())
             .collect();
         (!list.is_empty()).then(|| list.join("; "))
@@ -240,6 +246,12 @@ fn is_timeout(kind: io::ErrorKind) -> bool {
     matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
 }
 
+fn connection_error(url: &str, e: io::Error) -> io::Error {
+    let kind = if is_timeout(e.kind()) { io::ErrorKind::TimedOut } else { e.kind() };
+    let what = if is_timeout(e.kind()) { "connection timed out" } else { "connection failed" };
+    io::Error::new(kind, format!("{}: {what}: {e}", split_userinfo(url).0))
+}
+
 fn status_error(url: &str, code: u16, text: &str) -> io::Error {
     let kind = match code {
         404 | 410 => io::ErrorKind::NotFound,
@@ -270,6 +282,7 @@ impl HttpClient {
             user_agent: opts.user_agent.clone(),
             keep_alive: opts.persistent,
             proxy: opts.proxy.clone(),
+            tls: opts.tls.clone(),
         });
         Ok(HttpClient { transport: Arc::new(transport), opts: Arc::new(opts) })
     }
@@ -280,6 +293,54 @@ impl HttpClient {
 
     pub fn options(&self) -> &HttpOptions {
         &self.opts
+    }
+
+    /// The headers the options ask for, in a request for `u` that began at host `origin`.
+    fn request_headers(&self, u: &str, origin: &str) -> Vec<(String, String)> {
+        let o = &*self.opts;
+        let (clean, userinfo) = split_userinfo(u);
+        let mut h: Vec<(String, String)> = Vec::new();
+        if let Some(r) = &o.referer {
+            h.push(("Referer".into(), r.clone()));
+        }
+        if let Some(c) = o.cookie_header(&clean) {
+            h.push(("Cookie".into(), c));
+        }
+        if let Some(info) = userinfo {
+            h.push(("Authorization".into(), format!("Basic {}", base64(&percent_decode(&info)))));
+        }
+        for (k, v) in &o.headers {
+            // Credentials given as raw headers stay with the host they were given for.
+            let secret = k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie");
+            if secret && host_of(u) != origin {
+                continue;
+            }
+            h.push((k.clone(), v.clone()));
+        }
+        h
+    }
+
+    /// Send `body` as a file (`PUT` or `POST`), or ask to remove one (`DELETE`, no body).
+    /// Any answer but a 2xx status is an error.
+    pub fn send(&self, url: &str, method: &str, body: Option<&[u8]>) -> io::Result<()> {
+        let origin = host_of(url);
+        let mut at = url.to_string();
+        for _ in 0..8 {
+            let mut resp = self
+                .transport
+                .send(&at, method, &self.request_headers(&at, &origin), body)
+                .map_err(|e| connection_error(url, e))?;
+            match (resp.status, resp.header("location")) {
+                (307 | 308, Some(to)) => at = crate::url::resolve(&at, to),
+                (200..=299, _) => {
+                    // read it, for the connection to be used again
+                    let _ = io::copy(&mut (&mut resp.body).take(64 * 1024), &mut io::sink());
+                    return Ok(());
+                }
+                (code, _) => return Err(status_error(&split_userinfo(url).0, code, &resp.reason)),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::InvalidData, format!("{url}: too many redirects")))
     }
 
     /// Send a GET request. `range` is `(first byte, length)`; `None` requests the whole
@@ -294,36 +355,10 @@ impl HttpClient {
         });
         let origin = host_of(url);
         let headers_for = |u: &str| -> Vec<(String, String)> {
-            let (clean, userinfo) = split_userinfo(u);
-            let mut h: Vec<(String, String)> = Vec::new();
-            if let Some(r) = &range_spec {
-                h.push(("Range".into(), r.clone()));
-            }
-            if let Some(r) = &o.referer {
-                h.push(("Referer".into(), r.clone()));
-            }
-            if let Some(c) = o.cookie_header(&clean) {
-                h.push(("Cookie".into(), c));
-            }
-            if let Some(info) = userinfo {
-                h.push(("Authorization".into(), format!("Basic {}", base64(&percent_decode(&info)))));
-            }
-            for (k, v) in &o.headers {
-                // Credentials given as raw headers stay with the host they were given for.
-                let secret = k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie");
-                if secret && host_of(u) != origin {
-                    continue;
-                }
-                h.push((k.clone(), v.clone()));
-            }
-            h
+            let range = range_spec.iter().map(|r| ("Range".to_string(), r.clone()));
+            range.chain(self.request_headers(u, &origin)).collect()
         };
-        let wrap = |e: io::Error| {
-            let kind = if is_timeout(e.kind()) { io::ErrorKind::TimedOut } else { e.kind() };
-            let what = if is_timeout(e.kind()) { "connection timed out" } else { "connection failed" };
-            io::Error::new(kind, format!("{url}: {what}: {e}"))
-        };
-        let resp = self.transport.get(url, &headers_for).map_err(wrap)?;
+        let resp = self.transport.get(url, &headers_for).map_err(|e| connection_error(url, e))?;
         let status = resp.status;
         let final_url = resp.url.clone();
         let content_length = resp.header("content-length").and_then(|v| v.trim().parse::<u64>().ok());
@@ -728,6 +763,67 @@ pub fn open_input(url: &str, options: &Options) -> Result<Input> {
         Ok(Input::from_seekable(Box::new(reader), size, url))
     } else {
         Ok(Input::from_reader(Box::new(reader), url))
+    }
+}
+
+/// `http(s)://` output: one request whose body is the file, sent as it is made. The method
+/// is `POST` unless `-method` says otherwise, as in ffmpeg.
+pub fn open_output(url: &str, options: &Options) -> Result<fffmpeg_core::Output> {
+    let client = HttpClient::from_options(options)?;
+    let method = upload_method(options, "POST")?;
+    let headers = client.request_headers(url, &host_of(url));
+    let up = client.transport.upload(url, &method, &headers).map_err(|e| connection_error(url, e))?;
+    let w = BodyWriter { client, url: url.to_string(), up: Some(up) };
+    Ok(fffmpeg_core::Output::from_writer(Box::new(io::BufWriter::with_capacity(32 * 1024, w)), url))
+}
+
+/// The `-method` option.
+pub fn upload_method(options: &Options, default: &str) -> Result<String> {
+    let m = options.get("method").filter(|m| !m.is_empty()).unwrap_or(default);
+    if !m.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err(Error::arg(format!("invalid value '{m}' for option 'method'")));
+    }
+    Ok(m.to_string())
+}
+
+struct BodyWriter {
+    client: HttpClient,
+    url: String,
+    up: Option<crate::transport::Upload>,
+}
+
+impl BodyWriter {
+    fn finish(&mut self) -> io::Result<()> {
+        let Some(up) = self.up.take() else { return Ok(()) };
+        let resp = self.client.transport.finish_upload(up, &self.url).map_err(|e| connection_error(&self.url, e))?;
+        match resp.status {
+            200..=299 => Ok(()),
+            code => Err(status_error(&split_userinfo(&self.url).0, code, &resp.reason)),
+        }
+    }
+}
+
+impl io::Write for BodyWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let Some(up) = self.up.as_mut() else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the upload has ended"));
+        };
+        match up.write(data) {
+            Ok(()) => Ok(data.len()),
+            // the server may have said why it hung up
+            Err(e) => Err(self.finish().err().unwrap_or(e)),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for BodyWriter {
+    fn drop(&mut self) {
+        if let Err(e) = self.finish() {
+            crate::log::warning!("{e}");
+        }
     }
 }
 
