@@ -333,7 +333,6 @@ struct Batch<'a> {
     key: &'a [bool],
 }
 
-
 /// Decisions a lane collects before it waits for the others.
 const ENOUGH: usize = 2048;
 
@@ -494,7 +493,12 @@ fn code<S>(lanes: &mut [Lane<S>], idle: &mut Vec<Step>) -> usize {
     for group in lanes.chunks_mut(4) {
         match group {
             [a, b, c, d] => {
-                let steps = [&a.steps[a.used..][..n], &b.steps[b.used..][..n], &c.steps[c.used..][..n], &d.steps[d.used..][..n]];
+                let steps = [
+                    &a.steps[a.used..][..n],
+                    &b.steps[b.used..][..n],
+                    &c.steps[c.used..][..n],
+                    &d.steps[d.used..][..n],
+                ];
                 RangeEncoder::run([&mut a.coder, &mut b.coder, &mut c.coder, &mut d.coder], steps);
             }
             [a, b, rest @ ..] => {
@@ -733,6 +737,17 @@ fn range_line<S: Sample>(
             let state = states[first as usize][0];
             if t.settled(state) && context.iter().fold(0, |d, c| d | (c ^ first)) == 0 {
                 steps[n..][..residual.len()].fill((state as Step) << 8 | 1);
+                n += residual.len();
+                continue;
+            }
+            // The same for several contexts, if all are settled.
+            let mut fixed = true;
+            for (out, &c) in steps[n..].iter_mut().zip(context) {
+                let state = states[c as usize][0];
+                fixed &= t.settled(state);
+                *out = (state as Step) << 8 | 1;
+            }
+            if fixed {
                 n += residual.len();
                 continue;
             }

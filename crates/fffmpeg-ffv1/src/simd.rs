@@ -68,25 +68,22 @@ impl Lanes {
         }
     }
 
-    /// Write out what is ready in the lanes that have more than [`FULL`] bits.
-    #[inline(never)]
-    fn spill(&mut self, coders: &mut [&mut RangeEncoder; LANES]) {
-        for (k, coder) in coders.iter_mut().enumerate() {
-            if self.pending[k] > FULL {
-                let range = self.range[k] as u64;
-                let (low, pending) = coder.spill(self.high[k] - range, self.pending[k] as u32);
-                self.high[k] = low + range;
-                self.pending[k] = pending as u16;
-            }
-        }
-    }
-
     fn store(&self, coders: &mut [&mut RangeEncoder; LANES]) {
         for (k, coder) in coders.iter_mut().enumerate() {
             coder.low = self.high[k] - self.range[k] as u64;
             coder.range = self.range[k] as u32;
             coder.pending = self.pending[k] as u32;
         }
+    }
+}
+
+/// Append the bytes of the lanes that `full` has a 1 for.
+#[inline(always)]
+fn emit(coders: &mut [&mut RangeEncoder; LANES], heads: &[u64; LANES], mut full: u32) {
+    while full != 0 {
+        let k = full.trailing_zeros() as usize % LANES;
+        coders[k].emit(heads[k]);
+        full &= full - 1;
     }
 }
 
@@ -149,10 +146,12 @@ fn neon(lanes: &mut Lanes, coders: &mut [&mut RangeEncoder; LANES], blocks: [&[[
                         vreinterpretq_u16_u32(vmull_u16(vget_low_u16(range), vget_low_u16(p))),
                         vreinterpretq_u16_u32(vmull_high_u16(range, p)),
                     );
-                    let new = vbslq_u16(bit, one, vsubq_u16(range, one));
+                    // `one` or `range - one`
+                    let new = vabdq_u16(one, vbicq_u16(range, bit));
                     let less = vbicq_u16(one, bit);
-                    let shift = vandq_u16(vcltq_u16(new, vdupq_n_u16(256)), vdupq_n_u16(8));
-                    range = vshlq_u16(new, vreinterpretq_s16_u16(shift));
+                    let small = vcltq_u16(new, vdupq_n_u16(256));
+                    let shift = vandq_u16(small, vdupq_n_u16(8));
+                    range = vbslq_u16(small, vshlq_n_u16::<8>(new), new);
                     pending = vaddq_u16(pending, shift);
                     let (l, s) = (
                         [vmovl_u16(vget_low_u16(less)), vmovl_high_u16(less)],
@@ -162,18 +161,34 @@ fn neon(lanes: &mut Lanes, coders: &mut [&mut RangeEncoder; LANES], blocks: [&[[
                         let s = [vmovl_u32(vget_low_u32(s[i])), vmovl_high_u32(s[i])];
                         high[2 * i] =
                             vshlq_u64(vsubw_u32(high[2 * i], vget_low_u32(l[i])), vreinterpretq_s64_u64(s[0]));
-                        high[2 * i + 1] =
-                            vshlq_u64(vsubw_high_u32(high[2 * i + 1], l[i]), vreinterpretq_s64_u64(s[1]));
+                        high[2 * i + 1] = vshlq_u64(vsubw_high_u32(high[2 * i + 1], l[i]), vreinterpretq_s64_u64(s[1]));
                     }
                 }
-                if vmaxvq_u16(pending) > FULL {
-                    for (i, h) in high.iter().enumerate() {
-                        vst1q_u64(lanes.high[2 * i..][..2].as_mut_ptr(), *h);
+                let full = vcgtq_u16(pending, vdupq_n_u16(FULL));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vmovn_u16(full)));
+                if mask != 0 {
+                    let mut heads = [0; LANES];
+                    let wide = |v: uint16x8_t| {
+                        let (a, b) = (vmovl_u16(vget_low_u16(v)), vmovl_high_u16(v));
+                        [vmovl_u32(vget_low_u32(a)), vmovl_high_u32(a), vmovl_u32(vget_low_u32(b)), vmovl_high_u32(b)]
+                    };
+                    let (r, p) = (wide(range), wide(pending));
+                    for i in 0..4 {
+                        let low = vsubq_u64(high[i], r[i]);
+                        // the bits that stay
+                        let rest = vreinterpretq_s64_u64(vsubq_u64(p[i], vdupq_n_u64(16)));
+                        vst1q_u64(heads[2 * i..][..2].as_mut_ptr(), vshlq_u64(low, vnegq_s64(rest)));
+                        let low = vbicq_u64(low, vshlq_u64(vdupq_n_u64(u64::MAX), rest));
+                        let full = vcgtq_u64(p[i], vdupq_n_u64(FULL as u64));
+                        high[i] = vbslq_u64(full, vaddq_u64(low, r[i]), high[i]);
                     }
-                    vst1q_u16(lanes.range.as_mut_ptr(), range);
-                    vst1q_u16(lanes.pending.as_mut_ptr(), pending);
-                    lanes.spill(coders);
-                    (high, range, pending) = load(lanes);
+                    pending = vsubq_u16(pending, vandq_u16(full, vdupq_n_u16(32)));
+                    // a bit from each byte
+                    emit(
+                        coders,
+                        &heads,
+                        ((mask & 0x8040_2010_0804_0201).wrapping_mul(0x0101_0101_0101_0101) >> 56) as u32,
+                    );
                 }
             }
         }
@@ -189,12 +204,7 @@ fn neon(lanes: &mut Lanes, coders: &mut [&mut RangeEncoder; LANES], blocks: [&[[
 /// The processor must have AVX2.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn avx2(
-    lanes: &mut Lanes,
-    coders: &mut [&mut RangeEncoder; LANES],
-    blocks: [&[[Step; ROWS]]; LANES],
-    n: usize,
-) {
+unsafe fn avx2(lanes: &mut Lanes, coders: &mut [&mut RangeEncoder; LANES], blocks: [&[[Step; ROWS]]; LANES], n: usize) {
     use std::arch::x86_64::*;
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -239,19 +249,20 @@ unsafe fn avx2(
             ];
             let mut rows = [_mm_setzero_si128(); 8];
             for i in 0..2 {
-                let (x, y) = (_mm_unpacklo_epi32(a[4 * i], a[4 * i + 1]), _mm_unpacklo_epi32(a[4 * i + 2], a[4 * i + 3]));
+                let (x, y) =
+                    (_mm_unpacklo_epi32(a[4 * i], a[4 * i + 1]), _mm_unpacklo_epi32(a[4 * i + 2], a[4 * i + 3]));
                 rows[4 * i] = _mm_unpacklo_epi64(x, y);
                 rows[4 * i + 1] = _mm_unpackhi_epi64(x, y);
-                let (x, y) = (_mm_unpackhi_epi32(a[4 * i], a[4 * i + 1]), _mm_unpackhi_epi32(a[4 * i + 2], a[4 * i + 3]));
+                let (x, y) =
+                    (_mm_unpackhi_epi32(a[4 * i], a[4 * i + 1]), _mm_unpackhi_epi32(a[4 * i + 2], a[4 * i + 3]));
                 rows[4 * i + 2] = _mm_unpacklo_epi64(x, y);
                 rows[4 * i + 3] = _mm_unpackhi_epi64(x, y);
             }
             for pair in rows.as_chunks::<2>().0 {
                 for &w in pair {
-                    // The lowest bit cannot reach the upper half of the product by itself, but
-                    // it can carry into it.
                     let p = _mm_andnot_si128(_mm_set1_epi16(1), w);
-                    let bit = _mm_cmpgt_epi16(_mm_xor_si128(p, w), _mm_setzero_si128());
+                    // all ones for a 1
+                    let bit = _mm_cmpgt_epi16(w, p);
                     let one = _mm_mulhi_epu16(range, p);
                     let new = _mm_blendv_epi8(_mm_sub_epi16(range, one), one, bit);
                     let less = _mm_andnot_si128(bit, one);
@@ -264,13 +275,85 @@ unsafe fn avx2(
                     high[0] = _mm256_sllv_epi64(_mm256_sub_epi64(high[0], l[0]), s[0]);
                     high[1] = _mm256_sllv_epi64(_mm256_sub_epi64(high[1], l[1]), s[1]);
                 }
-                if _mm_movemask_epi8(_mm_cmpgt_epi16(pending, _mm_set1_epi16(FULL as i16))) != 0 {
-                    store(lanes, high, range, pending);
-                    lanes.spill(coders);
-                    (high, range, pending) = load(lanes);
+                let full = _mm_cmpgt_epi16(pending, _mm_set1_epi16(FULL as i16));
+                let mask = _mm_movemask_epi8(_mm_packs_epi16(full, _mm_setzero_si128()));
+                if mask != 0 {
+                    let mut heads = [0; LANES];
+                    for i in 0..2 {
+                        let wide =
+                            |v: __m128i| _mm256_cvtepu16_epi64(if i == 0 { v } else { _mm_unpackhi_epi64(v, v) });
+                        let (r, p) = (wide(range), wide(pending));
+                        let low = _mm256_sub_epi64(high[i], r);
+                        // the bits that stay
+                        let rest = _mm256_sub_epi64(p, _mm256_set1_epi64x(16));
+                        _mm256_storeu_si256(heads[4 * i..][..4].as_mut_ptr().cast(), _mm256_srlv_epi64(low, rest));
+                        let low = _mm256_andnot_si256(_mm256_sllv_epi64(_mm256_set1_epi64x(-1), rest), low);
+                        let full = _mm256_cmpgt_epi64(p, _mm256_set1_epi64x(FULL as i64));
+                        high[i] = _mm256_blendv_epi8(high[i], _mm256_add_epi64(low, r), full);
+                    }
+                    pending = _mm_sub_epi16(pending, _mm_and_si128(full, _mm_set1_epi16(32)));
+                    emit(coders, &heads, mask as u32);
                 }
             }
         }
         store(lanes, high, range, pending);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn random(seed: u32) -> impl FnMut() -> u32 {
+        let mut v = seed;
+        move || {
+            v = v.wrapping_mul(1664525).wrapping_add(1013904223);
+            v >> 8
+        }
+    }
+
+    /// The same bytes as from one coder at a time, for all kinds of probabilities and with
+    /// calls of any length.
+    #[test]
+    fn lanes_write_what_a_single_coder_writes() {
+        if !available() {
+            return;
+        }
+        let mut next = random(5);
+        for round in 0..200 {
+            let n = ROWS * (next() as usize % 300 + 1);
+            let steps: [Vec<Step>; LANES] = std::array::from_fn(|k| {
+                let skew = (round + k) as u32 % 8;
+                let decision = |_| {
+                    let state = if skew == 0 { 1 + next() % 255 } else { (256 >> skew).max(1) };
+                    let bit = match k {
+                        0 => 0, // many carries
+                        1 => 1,
+                        _ => (next() % 256 < state) as u32,
+                    };
+                    let state = if next() % 64 == 0 { 255 } else { state };
+                    if next() % 50 == 0 {
+                        0
+                    } else {
+                        (state << 8 | bit) as Step
+                    }
+                };
+                (0..n).map(decision).collect()
+            });
+            let mut wide: [RangeEncoder; LANES] = std::array::from_fn(|_| RangeEncoder::new(Vec::new()));
+            let mut at = 0;
+            while at < n {
+                let end = n.min(at + next() as usize % 700 + ROWS);
+                let done = run(&mut wide.each_mut(), std::array::from_fn(|k| &steps[k][at..end]));
+                assert_eq!(done, (end - at) / ROWS * ROWS);
+                at += done;
+            }
+            for (k, (wide, steps)) in wide.into_iter().zip(&steps).enumerate() {
+                let mut single = RangeEncoder::new(Vec::new());
+                RangeEncoder::run([&mut single], [steps]);
+                assert_eq!(wide.range, single.range);
+                assert!(wide.finish(None) == single.finish(None), "round {round}, lane {k}");
+            }
+        }
     }
 }

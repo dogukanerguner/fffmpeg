@@ -347,3 +347,44 @@ pub fn use_custom_table(c: &mut Config) {
     c.coder = 2;
     c.one_state = CUSTOM_ONE;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::standard_sets;
+
+    /// The kernels, whatever they use, against the definition.
+    #[test]
+    fn contexts_and_residuals() {
+        let mut v = 1u32;
+        for bits in [8, 10, 13] {
+            for q in standard_sets(0).iter().chain(&standard_sets(1)) {
+                assert!(few_steps(q));
+                for n in [1, 2, 7, 31, 32, 33, 64, 100, 257] {
+                    let mut row = || -> Vec<i16> {
+                        let sample = |i: usize| {
+                            v = v.wrapping_mul(1664525).wrapping_add(1013904223);
+                            ((i as u32 * 3 + (v >> 16) % if v >> 28 == 0 { 1 << bits } else { 9 }) % (1 << bits)) as i16
+                        };
+                        (0..n + LEFT + 1).map(sample).collect()
+                    };
+                    let (x, a, b) = (row(), row(), row());
+                    let (mut context, mut residual, mut level) = (vec![0; n], vec![0i16; n], Vec::new());
+                    let mut part = vec![0; n];
+                    kernels::analyse((&x, &a, &b), q, bits, &mut context, &mut residual, &mut level);
+                    kernels::above(&a, &b, q, &mut part, &mut level);
+                    for i in 0..n {
+                        let d = |i: usize, a: i16, b: i16| q.table[i][(a.wrapping_sub(b) & 255) as usize] as i32;
+                        let j = i + LEFT;
+                        let above = d(1, a[j - 1], a[j]) + d(2, a[j], a[j + 1]) + d(4, b[j], a[j]);
+                        assert_eq!(part[i] as i32, above);
+                        let c = above + d(0, x[j - 1], a[j - 1]) + d(3, x[j - 2], x[j - 1]);
+                        let v = x[j] as i32 - predict(x[j - 1] as i32, a[j] as i32, a[j - 1] as i32);
+                        let v = golomb::fold(if c < 0 { -v } else { v }, bits);
+                        assert_eq!((context[i] as i32, residual[i] as i32), (c.abs(), v), "{bits} {n} {i}");
+                    }
+                }
+            }
+        }
+    }
+}

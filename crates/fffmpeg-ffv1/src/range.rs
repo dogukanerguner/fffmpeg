@@ -1,5 +1,7 @@
 //! The adaptive binary range coder (RFC 9043, 3.8.1).
 
+use std::sync::OnceLock;
+
 /// Default state transitions after a 1 (Figure 24).
 #[rustfmt::skip]
 pub const DEFAULT_ONE: [u8; 256] = [
@@ -214,13 +216,18 @@ impl RangeEncoder {
     }
 
     /// Move four bytes out; `pending` must be 32 to 47.
-    pub(crate) fn spill(&mut self, low: u64, pending: u32) -> (u64, u32) {
-        let head = low >> (pending - 16);
+    fn spill(&mut self, low: u64, pending: u32) -> (u64, u32) {
+        self.emit(low >> (pending - 16));
+        (low & ((1 << (pending - 16)) - 1), pending - 32)
+    }
+
+    /// Append four bytes with a carry above them.
+    #[inline(always)]
+    pub(crate) fn emit(&mut self, head: u64) {
         if head >> 32 != 0 {
             self.carry();
         }
         self.out.extend_from_slice(&(head as u32).to_be_bytes());
-        (low & ((1 << (pending - 16)) - 1), pending - 32)
     }
 
     #[cold]
@@ -277,7 +284,39 @@ impl RangeEncoder {
     }
 }
 
+/// Decisions that [`RangeDecoder::skip_ones`] takes in one go.
+pub const FAST: usize = 32;
+
+/// The range after [`FAST`] ones in the same state, for each range before them.
+pub struct Ones([u16; 1 << 16]);
+
+/// The lowest state with such a table. The range must not be scaled twice on the way, and
+/// if it is scaled, the result must be greater than the start.
+const SETTLED: u8 = 240;
+
+impl Ones {
+    /// The table for a settled state, if it can have one.
+    pub fn of(state: u8) -> Option<&'static Ones> {
+        static TABLES: [OnceLock<Box<Ones>>; 256 - SETTLED as usize] =
+            [const { OnceLock::new() }; 256 - SETTLED as usize];
+        let table = TABLES.get(state.checked_sub(SETTLED)? as usize)?;
+        Some(table.get_or_init(|| {
+            let mut ones = Box::new(Ones([0; 1 << 16]));
+            for (start, end) in ones.0.iter_mut().enumerate().skip(256) {
+                let mut range = start as u32;
+                for _ in 0..FAST {
+                    range = (range * state as u32) >> 8;
+                    range <<= ((range < 256) as u32) << 3;
+                }
+                *end = range as u16;
+            }
+            ones
+        }))
+    }
+}
+
 /// Reads what [`RangeEncoder`] writes; bytes behind the end read as 0.
+#[derive(Clone, Copy)]
 pub struct RangeDecoder<'a> {
     /// The code value relative to the interval, with `ahead` bits not yet due.
     low: u64,
@@ -338,13 +377,63 @@ impl<'a> RangeDecoder<'a> {
         bit
     }
 
+    /// [`RangeDecoder::get`] for bits that decide what happens next: with jumps, because
+    /// there will be one anyway, and if it goes the right way nothing has to wait for the
+    /// comparison.
+    #[inline(always)]
+    fn branch(&mut self, t: &Transitions, state: &mut u8) -> bool {
+        if self.ahead < 8 {
+            self.refill();
+        }
+        let next = t.0[*state as usize];
+        let one = (self.range * *state as u32) >> 8;
+        let zero = self.range - one;
+        let split = (zero as u64) << self.ahead;
+        let bit = self.low >= split;
+        if bit {
+            self.low -= split;
+            self.range = one;
+            *state = next[1] as u8;
+        } else {
+            std::hint::cold_path();
+            self.range = zero;
+            *state = next[0] as u8;
+        }
+        let shift = ((self.range < 256) as u32) << 3;
+        self.range <<= shift;
+        self.ahead -= shift;
+        bit
+    }
+
+    /// Read [`FAST`] decisions at once if all are 1 and the state, a settled one, is that
+    /// of the table. If not, nothing happens.
+    ///
+    /// A 1 leaves the upper end of the interval where it is, so what matters is only whether
+    /// the code value still lies in the interval after the last one.
+    #[inline(always)]
+    pub fn skip_ones(&mut self, ones: &Ones) -> bool {
+        if self.ahead < 8 {
+            self.refill();
+        }
+        let range = ones.0[self.range as usize & 0xffff] as u32;
+        // wider than before: then it was scaled, once
+        let ahead = self.ahead - (((range > self.range) as u32) << 3);
+        let below_end = ((self.range as u64) << self.ahead) - self.low;
+        let width = (range as u64) << ahead;
+        let fits = below_end <= width;
+        if fits {
+            (self.low, self.range, self.ahead) = (width - below_end, range, ahead);
+        }
+        fits
+    }
+
     #[inline(always)]
     pub fn get_symbol(&mut self, t: &Transitions, c: &mut Context, signed: bool) -> i32 {
-        if self.get(t, &mut c[0]) {
+        if self.branch(t, &mut c[0]) {
             return 0;
         }
         let mut e = 0usize;
-        while self.get(t, &mut c[1 + e.min(9)]) {
+        while self.branch(t, &mut c[1 + e.min(9)]) {
             e += 1;
             if e > 30 {
                 return 0; // broken data
@@ -354,11 +443,8 @@ impl<'a> RangeDecoder<'a> {
         for i in (0..e).rev() {
             a = a * 2 + self.get(t, &mut c[22 + i.min(9)]) as i32;
         }
-        if signed && self.get(t, &mut c[11 + e.min(10)]) {
-            -a
-        } else {
-            a
-        }
+        let minus = -((signed && self.get(t, &mut c[11 + e.min(10)])) as i32);
+        (a ^ minus) - minus
     }
 
     pub fn get_unsigned(&mut self, t: &Transitions, c: &mut Context) -> u32 {
@@ -410,5 +496,39 @@ mod tests {
                 assert_eq!(d.finish(Some(&t)), bytes.len(), "round {round}");
             }
         }
+    }
+
+    /// Decisions taken in blocks leave the decoder where it is after taking them one by one.
+    #[test]
+    fn ones_in_blocks() {
+        for one in [&DEFAULT_ONE, &CUSTOM_ONE] {
+            let t = Transitions::new(one);
+            for settled in (SETTLED..=255).filter(|&s| t.settled(s)) {
+                let ones = Ones::of(settled).unwrap();
+                let (mut done, mut refused) = (0, 0);
+                let mut e = RangeEncoder::new(Vec::new());
+                let bits: Vec<bool> = (0..20000u32).map(|i| i.wrapping_mul(0x9E37_79B9) >> 23 != 7).collect();
+                bits.iter().for_each(|&b| e.put(&t, &mut { settled }, b));
+                let bytes = e.finish(Some(&t));
+                let mut d = RangeDecoder::new(&bytes);
+                let mut i = 0;
+                while i + FAST <= bits.len() {
+                    let all = bits[i..][..FAST].iter().all(|&b| b);
+                    let mut slow = d;
+                    assert_eq!(d.skip_ones(ones), all);
+                    if all {
+                        (0..FAST).for_each(|_| assert!(slow.get(&t, &mut { settled })));
+                        assert_eq!((d.range, d.low >> d.ahead), (slow.range, slow.low >> slow.ahead));
+                        assert_eq!(d.consumed(), slow.consumed());
+                        (i, done) = (i + FAST, done + 1);
+                    } else {
+                        assert_eq!(d.get(&t, &mut { settled }), bits[i]);
+                        (i, refused) = (i + 1, refused + 1);
+                    }
+                }
+                assert!(done > 100 && refused > 100);
+            }
+        }
+        assert!(Ones::of(239).is_none() && Ones::of(255).is_some());
     }
 }

@@ -1,8 +1,8 @@
 //! The decoder.
 use crate::config::{crc, Config, QuantSet};
 use crate::golomb::{fold, BitReader, VlcState, LOG2_RUN};
-use crate::line::{predict, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
-use crate::range::{Context, RangeDecoder, Transitions, DEFAULT_ONE, FRESH};
+use crate::line::{few_steps, kernels, predict, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
+use crate::range::{Context, Ones, RangeDecoder, Transitions, DEFAULT_ONE, FAST, FRESH};
 use fffmpeg_core::{
     flog, CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Rational, Result,
     VideoFrame,
@@ -519,34 +519,44 @@ enum Source<'a> {
 struct LineDecoder<'a> {
     custom: &'a Transitions,
     q: &'a QuantSet,
+    /// Can the vector code compute the contexts?
+    few: bool,
     /// Samples are signed 16-bit numbers (3.3.1).
     signed: bool,
     run_index: usize,
     /// The part of the contexts that the row above decides.
     context: Vec<i16>,
+    level: Vec<i8>,
 }
 
 impl<'a> LineDecoder<'a> {
     fn new(s: &'a Stream, set: usize, width: usize) -> Self {
         let signed = !s.config.rgb && s.config.bits == 16;
-        LineDecoder { custom: &s.custom, q: &s.config.sets[set], signed, run_index: 0, context: vec![0; width] }
+        let q = &s.config.sets[set];
+        LineDecoder {
+            custom: &s.custom,
+            q,
+            few: few_steps(q),
+            signed,
+            run_index: 0,
+            context: vec![0; width],
+            level: Vec::new(),
+        }
     }
 
     fn line<S: Sample>(&mut self, source: &mut Source, states: &mut States, rows: (&mut [S], &[S], &[S]), bits: u32) {
         let (row, above, second) = rows;
         let n = self.context.len();
         let five = self.q.five();
-        let [_, q1, q2, _, q4] = &*self.q.table;
-        let (tl, t, tr) = (&above[1..][..n], &above[2..][..n], &above[3..][..n]);
-        let tt = &second[2..][..n];
-        let d = |a: S, b: S| (a.int().wrapping_sub(b.int()) & 255) as usize;
-        if five {
+        if self.few {
+            kernels::above(above, second, self.q, &mut self.context, &mut self.level);
+        } else {
+            let [_, q1, q2, _, q4] = &*self.q.table;
+            let (tl, t, tr) = (&above[1..][..n], &above[2..][..n], &above[3..][..n]);
+            let tt = &second[2..][..n];
+            let d = |a: S, b: S| (a.int().wrapping_sub(b.int()) & 255) as usize;
             for i in 0..n {
                 self.context[i] = q1[d(tl[i], t[i])] + q2[d(t[i], tr[i])] + q4[d(tt[i], t[i])];
-            }
-        } else {
-            for i in 0..n {
-                self.context[i] = q1[d(tl[i], t[i])] + q2[d(t[i], tr[i])];
             }
         }
         match (source, states) {
@@ -583,19 +593,44 @@ impl<'a> LineDecoder<'a> {
         let above = &above[..n + LEFT];
         let (mut far, mut l) = (row[0].int(), row[1].int());
         let mut tl = above[1].int();
-        for (i, &part) in self.context.iter().enumerate() {
+        let source = r;
+        let mut r = *source;
+        // how many zeros there have been
+        let mut quiet = 0;
+        let mut i = 0;
+        while i < n {
+            // In a flat area zeros can be read in blocks. As long as they last, a sample that
+            // is equal to the one above it is followed by another one.
+            if quiet >= 4 && l == tl && !FIVE {
+                while let Some(block) = self.context[i..].first_chunk::<FAST>() {
+                    if !zeros(&mut r, self.custom, states, block) {
+                        quiet = 0;
+                        break;
+                    }
+                    row[i + LEFT..][..FAST].copy_from_slice(&above[i + LEFT..][..FAST]);
+                    i += FAST;
+                }
+                (far, l, tl) = (row[i + LEFT - 2].int(), row[i + LEFT - 1].int(), above[i + LEFT - 1].int());
+                if i == n {
+                    break;
+                }
+            }
+            let part = self.context[i];
             let t = above[i + LEFT].int();
             let mut c = part as i32 + q0[(l.wrapping_sub(tl) & 255) as usize] as i32;
             if FIVE {
                 c += q3[(far.wrapping_sub(l) & 255) as usize] as i32;
             }
             let v = r.get_symbol(self.custom, &mut states[c.unsigned_abs() as usize], true);
+            quiet = if v == 0 { quiet + 1 } else { 0 };
             let sign = c >> 31;
             let v = predict(l, t, tl).wrapping_add((v ^ sign) - sign);
             let v = if SIGNED { fold(v, 16) } else { v & mask };
             row[i + LEFT] = S::of(v);
             (far, l, tl) = (l, v, t);
+            i += 1;
         }
+        *source = r;
     }
 
     fn golomb<S: Sample, const FIVE: bool>(
@@ -632,7 +667,16 @@ impl<'a> LineDecoder<'a> {
                     let whole = r.get(1) != 0;
                     let run = if whole { 1 << log2 } else { r.get(log2) as usize };
                     let left = n - i;
-                    for _ in 0..run.min(left) {
+                    let end = i + run.min(left);
+                    while i < end {
+                        if l == tl {
+                            // From here on the prediction is always the sample above.
+                            row[i + LEFT..end + LEFT].copy_from_slice(&above[i + LEFT..end + LEFT]);
+                            i = end;
+                            (far, l) = (row[i + LEFT - 2].int(), row[i + LEFT - 1].int());
+                            tl = l;
+                            break;
+                        }
                         let t = above[i + LEFT].int();
                         let v = predict(l, t, tl) & mask;
                         row[i + LEFT] = S::of(v);
@@ -663,4 +707,15 @@ impl<'a> LineDecoder<'a> {
             i += 1;
         }
     }
+}
+
+/// Read a zero for each of the contexts if that can be done at once.
+#[inline(always)]
+fn zeros(r: &mut RangeDecoder, t: &Transitions, states: &[Context], context: &[i16; FAST]) -> bool {
+    let state = states[context[0].unsigned_abs() as usize][0];
+    let differ = context.iter().fold(0, |d, c| d | (c ^ context[0])) != 0;
+    if !t.settled(state) || differ && context.iter().any(|c| states[c.unsigned_abs() as usize][0] != state) {
+        return false;
+    }
+    Ones::of(state).is_some_and(|ones| r.skip_ones(ones))
 }
