@@ -21,8 +21,10 @@ J+=[('1080->540',s('a.y4m','960:540')),('1080->360',s('a.y4m','640:360')),('1080
 ('10 bit 1080->720',s('c.y4m','1280:720')),
 ('10 bit -> 8 bit',['-i','c.y4m','-pix_fmt','yuv420p']),
 ('copy (no filter)',['-i','a.y4m'])]
+import re
+J=[j for j in J if re.search(os.environ.get('JOBS',''),j[0])]
 n=int(os.environ.get('RUNS','9'))
-for th in ([],['-threads','1','-filter_threads','1']):
+for th in ([],):
     print('##',' '.join(th) or 'all cores','(wall / user+sys / sys, best of %d)'%n,flush=True)
     for name,a in J:
         best={}
