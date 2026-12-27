@@ -9,6 +9,7 @@
 //! Written from Adobe's "Real-Time Messaging Protocol (RTMP) specification" 1.0, the FLV
 //! file format specification 10.1 and the Enhanced RTMP specification.
 pub mod amf;
+mod auth;
 pub mod chunk;
 mod conn;
 mod link;
@@ -42,6 +43,11 @@ fn to_io(e: Error) -> io::Error {
 }
 
 fn named(o: &RtmpOptions, e: io::Error) -> io::Error {
+    // a server may name the stream it does not want
+    let e = match (o.target.playpath.as_str(), e.to_string()) {
+        (key, text) if key.len() > 3 && text.contains(key) => io::Error::new(e.kind(), text.replace(key, "***")),
+        _ => e,
+    };
     link::context(o.target.shown(), e)
 }
 

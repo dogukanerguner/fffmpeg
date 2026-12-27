@@ -241,3 +241,46 @@ fn refusals() {
     });
     assert!(e.contains("RTMP") || e.contains("closed"), "{e}");
 }
+
+/// The server refuses twice, as Adobe Media Server does, and lets the right answer in.
+#[test]
+fn user_name_and_password() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let refuse = |text: &str| {
+            let mut p = Peer::accept(&l);
+            let app = p.command()[2].get("app").and_then(Amf::as_str).unwrap().to_string();
+            p.answer("_error", 1.0, info("error", "NetConnection.Connect.Rejected", text));
+            app
+        };
+        let first = refuse("[ AccessManager.Reject ] : [ code=403 need auth; authmod=adobe ] : ");
+        let second = refuse(
+            "[ AccessManager.Reject ] : [ authmod=adobe ] : ?reason=needauth&user=joe&salt=c2FsdA==&challenge=Y2hhbA==&opaque=b3Bh",
+        );
+        let mut p = Peer::accept(&l);
+        let c = p.command();
+        let third = c[2].get("app").and_then(Amf::as_str).unwrap().to_string();
+        assert!(c[2].get("tcUrl").and_then(Amf::as_str).unwrap().ends_with(third.split_once('?').unwrap().1));
+        p.answer("_result", 1.0, info("status", "NetConnection.Connect.Success", ""));
+        for _ in 0..3 {
+            p.command();
+        }
+        p.answer("_result", 4.0, Amf::Number(1.0));
+        p.command();
+        p.answer("onStatus", 0.0, info("status", "NetStream.Publish.Start", ""));
+        while p.message().is_some() {}
+        // the next client has the wrong password
+        refuse("[ AccessManager.Reject ] : [ authmod=adobe ] : ?reason=authfailed");
+        [first, second, third]
+    });
+    let url = format!("rtmp://joe:s3cret@127.0.0.1:{port}/app/KEY1");
+    let limit = opts(&[("rw_timeout", "5000000")]);
+    drop(fffmpeg_net::rtmp::open_output(&url, &limit).unwrap());
+    let e = fffmpeg_net::rtmp::open_output(&url, &limit).err().expect("an error").to_string();
+    assert!(e.contains("wrong user name or password"), "{e}");
+    assert!(!e.contains("s3cret") && !e.contains("KEY1"), "{e}");
+    let [first, second, third] = server.join().unwrap();
+    assert_eq!((first.as_str(), second.as_str()), ("app", "app?authmod=adobe&user=joe"));
+    assert!(third.starts_with("app?authmod=adobe&user=joe&challenge=") && third.ends_with("&opaque=b3Bh"), "{third}");
+}

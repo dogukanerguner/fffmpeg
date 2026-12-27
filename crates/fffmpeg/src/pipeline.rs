@@ -993,7 +993,12 @@ fn build_plan(
             ));
             Error::arg("")
         };
-        let format: &'static FormatDesc = match fo.get("f") {
+        // (what matters about a queue is the format behind it)
+        let name = match fo.get("f") {
+            Some("fifo") => fo.get("fifo_format").filter(|f| *f != "fifo"),
+            f => f,
+        };
+        let format: &'static FormatDesc = match name {
             Some(name) => reg
                 .muxer_by_name(name)
                 .ok_or_else(|| no_muxer(format!("Requested output format '{name}' is not known.")))?,
@@ -1895,6 +1900,9 @@ fn batch_channel<T>(cap: usize) -> (Sender<Batch<T>>, BatchRx<T>) {
 // ---------------------------------------------------------------------------------------------
 // Demux thread
 // ---------------------------------------------------------------------------------------------
+
+/// Decoded pictures in one queue between two stages of a live stream.
+const LIVE_QUEUE_BYTES: usize = 4 << 20;
 
 struct CopyRoute {
     tx: Sender<Batch<MuxMsg>>,
@@ -4666,10 +4674,17 @@ fn run_plan(
                 mopts.set("chapter_timebase_den", "1000000000");
             }
         }
-        let mut output =
-            if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
-        let meter = output.meter();
-        let muxer = (o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?;
+        let live = crate::segmux::fifo::wants_reconnect(&o.url, &mopts)?;
+        let (muxer, meter) = if (live || o.fo.get("f") == Some("fifo")) && !dry_run {
+            let m = crate::segmux::fifo::FifoMuxer::new(o.format, &o.url, &mopts, live)?;
+            let meter = m.meter();
+            (Box::new(m) as Box<dyn Muxer>, meter)
+        } else {
+            let mut output =
+                if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
+            let meter = output.meter();
+            ((o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?, meter)
+        };
         // metadata
         let mut metadata = Metadata::new();
         let map_md = o.fo.get("map_metadata");
@@ -4902,6 +4917,36 @@ fn run_plan(
             (md, disp)
         };
 
+    // A live stream runs for days and only has to keep up with the clock: it gets by with
+    // less memory. (Files are not treated like that: on a busy machine it cost 1080p
+    // transcodes some percent of their speed.)
+    let live = inputs.iter().any(|i| i.readrate > 0.0)
+        || outputs.iter().any(|o| ["rtmp://", "rtmps://"].iter().any(|s| o.url.contains(s)));
+    // Pictures that go from the decoder to libx264 as they are: decoding takes a small part
+    // of the time encoding does, so half of the threads keep up, and every thread less is a
+    // picture and its working memory less.
+    let slow_consumers = |at: (usize, usize)| {
+        let mut to = graphs.iter().filter(|g| g.inputs.contains(&at)).peekable();
+        to.peek().is_some()
+            && to.all(|g| {
+                let x264 = |&(o, s): &(usize, usize)| {
+                    let st = &outputs[o].streams[s];
+                    // (the fastest presets take not much longer than decoding)
+                    let fast = matches!(outputs[o].fo.get_for("preset", st.ident), Some("ultrafast" | "superfast"));
+                    st.encoder.is_some_and(|e| e.name == "libx264") && !fast
+                };
+                !g.complex && g.desc == "null" && g.outputs.iter().all(|t| t.as_ref().is_some_and(x264))
+            })
+    };
+    let half_threads: Vec<Vec<bool>> = inputs
+        .iter()
+        .enumerate()
+        .map(|(f, i)| {
+            let h264 = |s: usize| i.streams[s].params.codec_id == CodecId::H264;
+            (0..i.streams.len()).map(|s| live && h264(s) && slow_consumers((f, s))).collect()
+        })
+        .collect();
+
     // ---- graph plumbing ----
     let mut graph_jobs: Vec<GraphJob> = Vec::new();
     let mut enc_rx: Vec<Vec<Option<BatchRx<EncMsg>>>> = Vec::new();
@@ -4946,10 +4991,14 @@ fn run_plan(
                 graph.outputs[pad].accept = Some(accept);
             }
         }
+        // Pictures wait in front of the filters and behind them.
+        let picture = |p: &fffmpeg_core::CodecParameters| p.width * p.height * 3 / 2;
+        let biggest = g_inputs.iter().map(|&(f, s)| picture(&inputs[f].streams[s].params)).max().unwrap_or(0);
+        let pictures = if live { (LIVE_QUEUE_BYTES / biggest.max(1)).clamp(3, 8) } else { 8 };
         let mut in_rx = Vec::new();
         let mut in_streams = Vec::new();
         for &(f, s) in &g_inputs {
-            let cap = if inputs[f].streams[s].media_type() == MediaType::Video { 8 } else { 32 };
+            let cap = if inputs[f].streams[s].media_type() == MediaType::Video { pictures } else { 32 };
             let (tx, rx) = batch_channel::<Frame>(cap);
             dec_sinks[f][s].push(BatchTx::new(tx));
             in_rx.push(rx);
@@ -4958,7 +5007,7 @@ fn run_plan(
         let mut out_tx = Vec::new();
         let mut rxs = Vec::new();
         for _ in 0..g_outputs.len() {
-            let (tx, rx) = batch_channel::<EncMsg>(8);
+            let (tx, rx) = batch_channel::<EncMsg>(pictures);
             out_tx.push(BatchTx::new(tx));
             rxs.push(Some(rx));
         }
@@ -5244,6 +5293,17 @@ fn run_plan(
             }
             // `-threads N` before `-i` applies to this input's decoders.
             let dec_threads: usize = inp.opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
+            let dec_threads = match dec_threads {
+                0 if half_threads[f][s] => {
+                    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    if cores > 2 {
+                        (cores / 2).max(2)
+                    } else {
+                        0
+                    }
+                }
+                n => n,
+            };
             let mut dopts = inp.opts.private_options(INPUT_KNOWN, Some(ident_of(&inp.streams, s)));
             dopts.set("threads", dec_threads.to_string());
             if inp.key_only {
