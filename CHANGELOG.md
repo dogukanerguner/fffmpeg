@@ -22,7 +22,7 @@
   header instead of an empty one.
 - `noformat=yuv420p`, `join` with a layout, `interleave`, `separatefields` and `tile=overlap` give ffmpeg's formats, times and
   rates; an encoder gets the RGB format that the last filter could have worked in.
-- The compatibility corpus has 520 more commands (`corpus-r3.txt`).
+- The compatibility corpus has 614 more commands (`corpus-r3.txt`).
 - `-output_ts_offset` works (it was ignored); an explicit `-avoid_negative_ts` moves Matroska output by the decode
   times, the `duration` of FLV counts from the first packet, and `ffprobe` shows the length of an MP4 whose
   streams begin apart from the first start to the last end, all as in ffmpeg.
@@ -34,7 +34,6 @@
   than Vorbis 1.0). 5.1 on four-core CI machines: 2.3 times as fast as ffmpeg on x86-64 and 5.1 times on
   AArch64, with about two thirds of its processor time (the bridge used 1.5–2 times as much as ffmpeg).
 - MP4: the media duration of irregular frame times with B pictures and the timecode track's duration are ffmpeg's.
-
 - Scaler and pixel formats, same results as before, sample for sample (against 0.4.0, 1080p on four-core CI machines):
   - scaling 10-bit video on x86-64 takes 38 to 53 % less CPU time, and less wall time than ffmpeg, which was ahead before;
   - 10 to 8 bits on AArch64 takes 59 to 63 % less CPU time and 50 to 58 % of ffmpeg's wall time (it took two to
