@@ -17,21 +17,41 @@ fn transpose4(x: u32) -> u32 {
     x ^ t ^ (t << 6)
 }
 
-/// Boundary strengths of the four blocks along an edge from two 4-bit sets: blocks in
-/// `two` get 2, the other blocks in `one` get 1, the rest 0.
+/// Byte `i` is 1 when bit `i` of the index is set.
+const SPREAD: [u32; 16] = {
+    let mut t = [0u32; 16];
+    let mut n = 0;
+    while n < 16 {
+        t[n] = (n as u32 & 1) | (n as u32 & 2) << 7 | (n as u32 & 4) << 14 | (n as u32 & 8) << 21;
+        n += 1;
+    }
+    t
+};
+
+/// Strengths of the four blocks along an edge.
+#[derive(Clone, Copy)]
+enum Strength {
+    /// 4: the strong filter.
+    Strong,
+    /// 3 for all blocks.
+    Intra,
+    /// 4-bit sets: the blocks in the first get 2, the other blocks in the second 1,
+    /// the rest 0.
+    Sets(u32, u32),
+}
+
+/// The clipping values tC0 of the four blocks, block 0 in the lowest byte (-1: the
+/// block is not filtered), for a strength below 4.
 #[inline(always)]
-fn strengths(two: u32, one: u32) -> [u8; 4] {
-    /// Byte `i` is 1 when bit `i` of the index is set.
-    const SPREAD: [u32; 16] = {
-        let mut t = [0u32; 16];
-        let mut n = 0;
-        while n < 16 {
-            t[n] = (n as u32 & 1) | (n as u32 & 2) << 7 | (n as u32 & 4) << 14 | (n as u32 & 8) << 21;
-            n += 1;
+fn clip_word(bs: Strength, tc: &[i8; 4]) -> u32 {
+    match bs {
+        Strength::Sets(two, one) => {
+            let (two, one) = (two as usize & 15, one as usize & 15);
+            let none = !(two | one) & 15;
+            SPREAD[two] * tc[2] as u8 as u32 + SPREAD[one & !two] * tc[1] as u8 as u32 + SPREAD[none] * 0xff
         }
-        t
-    };
-    (SPREAD[(two | one) as usize & 15] + SPREAD[two as usize & 15]).to_le_bytes()
+        _ => 0x0101_0101 * tc[3] as u8 as u32,
+    }
 }
 
 /// For the 16 blocks of a macroblock and the block before each of them across a
@@ -41,13 +61,14 @@ fn strengths(two: u32, one: u32) -> [u8; 4] {
 /// across the macroblock edge (null: the blocks at that edge are compared with
 /// themselves). Returns two sets with bit `4 * edge + i` for block `i` along edge
 /// `edge`: `.0` for the vectors of the same list on both sides (list 0 or list 1
-/// differ), `.1` for the vectors of opposite lists.
+/// differ), `.1` for the vectors of opposite lists. With `ONE` only list 0 is looked
+/// at, and `.1` is not meaningful.
 ///
 /// # Safety
 /// `q[l]`, and `p[l]` when not null, must be valid for reads of 16 vectors.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) -> (u32, u32) {
+unsafe fn far_sets<const ONE: bool>(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) -> (u32, u32) {
     use std::arch::x86_64::*;
     // SAFETY: SSE2 is part of x86-64; the loads are inside the 16 vectors (4 bytes
     // each, x before y) the caller vouches for.
@@ -61,9 +82,9 @@ unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) 
         };
         let (mut same, mut cross) = (0u32, 0u32);
         for r in 0..4 {
-            let qr = [row(q[0], r), row(q[1], r)];
+            let qr = [row(q[0], r), if ONE { zero } else { row(q[1], r) }];
             let mut pr = [zero; 2];
-            for l in 0..2 {
+            for l in 0..2 - ONE as usize {
                 pr[l] = if dir == 0 {
                     // The block to the left: the row moved up one vector, with the
                     // last vector of the neighbour's row in front.
@@ -78,11 +99,13 @@ unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) 
                     row(p[l], 3)
                 };
             }
-            let s = _mm_or_si128(far(pr[0], qr[0]), far(pr[1], qr[1]));
-            let x = _mm_or_si128(far(pr[0], qr[1]), far(pr[1], qr[0]));
             let bits = |v: __m128i| _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v, zero))) as u32 ^ 15;
-            same |= bits(s) << (4 * r);
-            cross |= bits(x) << (4 * r);
+            if ONE {
+                same |= bits(far(pr[0], qr[0])) << (4 * r);
+            } else {
+                same |= bits(_mm_or_si128(far(pr[0], qr[0]), far(pr[1], qr[1]))) << (4 * r);
+                cross |= bits(_mm_or_si128(far(pr[0], qr[1]), far(pr[1], qr[0]))) << (4 * r);
+            }
         }
         if dir == 0 {
             (transpose4(same), transpose4(cross))
@@ -98,7 +121,7 @@ unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) 
 /// `q[l]`, and `p[l]` when not null, must be valid for reads of 16 vectors.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) -> (u32, u32) {
+unsafe fn far_sets<const ONE: bool>(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) -> (u32, u32) {
     use std::arch::aarch64::*;
     // SAFETY: NEON is part of AArch64; the loads are inside the 16 vectors (4 bytes
     // each, x before y) the caller vouches for.
@@ -110,9 +133,10 @@ unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) 
         let far = |a: int16x8_t, b: int16x8_t| vcgeq_u16(vreinterpretq_u16_s16(vabdq_s16(a, b)), lim);
         let (mut same, mut cross) = (0u32, 0u32);
         for r in 0..4 {
-            let qr = [row(q[0], r), row(q[1], r)];
+            let q0 = row(q[0], r);
+            let qr = [q0, if ONE { q0 } else { row(q[1], r) }];
             let mut pr = qr;
-            for l in 0..2 {
+            for l in 0..2 - ONE as usize {
                 pr[l] = if dir == 0 {
                     let first = if p[l].is_null() { q[l].add(4 * r) } else { p[l].add(4 * r + 3) };
                     let first = vdupq_n_s32(std::ptr::read_unaligned(first as *const i32));
@@ -125,11 +149,16 @@ unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) 
                     row(p[l], 3)
                 };
             }
-            let s = vreinterpretq_u32_u16(vorrq_u16(far(pr[0], qr[0]), far(pr[1], qr[1])));
-            let x = vreinterpretq_u32_u16(vorrq_u16(far(pr[0], qr[1]), far(pr[1], qr[0])));
-            let bits = |v: uint32x4_t| vaddvq_u32(vandq_u32(vtstq_u32(v, v), weights));
-            same |= bits(s) << (4 * r);
-            cross |= bits(x) << (4 * r);
+            let bits = |v: uint16x8_t| {
+                let v = vreinterpretq_u32_u16(v);
+                vaddvq_u32(vandq_u32(vtstq_u32(v, v), weights))
+            };
+            if ONE {
+                same |= bits(far(pr[0], qr[0])) << (4 * r);
+            } else {
+                same |= bits(vorrq_u16(far(pr[0], qr[0]), far(pr[1], qr[1]))) << (4 * r);
+                cross |= bits(vorrq_u16(far(pr[0], qr[1]), far(pr[1], qr[0]))) << (4 * r);
+            }
         }
         if dir == 0 {
             (transpose4(same), transpose4(cross))
@@ -145,7 +174,7 @@ unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) 
 /// `q[l]`, and `p[l]` when not null, must be valid for reads of 16 vectors.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
-unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) -> (u32, u32) {
+unsafe fn far_sets<const ONE: bool>(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) -> (u32, u32) {
     let (mut same, mut cross) = (0u32, 0u32);
     let (across, along) = if dir == 0 { (1usize, 4usize) } else { (4, 1) };
     // SAFETY: all indices are below 16.
@@ -163,7 +192,7 @@ unsafe fn far_sets(q: [*const Mv; 2], p: [*const Mv; 2], dir: usize, ylim: i32) 
                     }
                 };
                 let (pa, pb, qa, qb) = (at(0), at(1), *q[0].add(bq), *q[1].add(bq));
-                same |= ((mv_far(pa, qa, ylim) || mv_far(pb, qb, ylim)) as u32) << (4 * edge + i);
+                same |= ((mv_far(pa, qa, ylim) || (!ONE && mv_far(pb, qb, ylim))) as u32) << (4 * edge + i);
                 cross |= ((mv_far(pa, qb, ylim) || mv_far(pb, qa, ylim)) as u32) << (4 * edge + i);
             }
         }
@@ -402,9 +431,12 @@ impl Ctx {
             let b8 = |j: usize, c: usize| if dir == 0 { 2 * j + c } else { 2 * c + j };
             // Bits of the blocks where the pictures differ: list by list / crosswise.
             let (mut ne_same, mut ne_cross) = (0u32, 0u32);
+            // -1 (no picture) as long as list 1 is not used anywhere.
+            let mut list1 = -1i32;
             for j in 0..2 {
                 let (a0, b0) = (id(xy, 0, b8(j, 0)), id(xy, 1, b8(j, 0)));
                 let (a1, b1) = (id(xy, 0, b8(j, 1)), id(xy, 1, b8(j, 1)));
+                list1 &= b0 & b1;
                 // Edges 1 and 3 lie inside a quarter, edge 2 between the two.
                 ne_cross |= ((a0 != b0) as u32 * 3) << (4 + 2 * j);
                 ne_cross |= ((a1 != b1) as u32 * 3) << (12 + 2 * j);
@@ -412,6 +444,7 @@ impl Ctx {
                 ne_cross |= ((a0 != b1 || b0 != a1) as u32 * 3) << (8 + 2 * j);
                 if nxy != usize::MAX {
                     let (pa, pb) = (id(nxy, 0, b8(j, 1)), id(nxy, 1, b8(j, 1)));
+                    list1 &= pb;
                     ne_same |= ((pa != a0 || pb != b0) as u32 * 3) << (2 * j);
                     ne_cross |= ((pa != b0 || pb != a0) as u32 * 3) << (2 * j);
                 }
@@ -422,7 +455,13 @@ impl Ctx {
             } else {
                 [std::ptr::null(); 2]
             };
-            let (far_same, far_cross) = far_sets(q, p, dir, ylim);
+            if list1 == -1 && (ne_cross | if nxy == usize::MAX { 15 } else { 0 }) == 0xffff {
+                // The blocks use one picture of list 0 each (P pictures, mostly):
+                // opposite lists never refer to the same picture, and the unused
+                // vectors are all zero.
+                return ne_same | far_sets::<true>(q, p, dir, ylim).0;
+            }
+            let (far_same, far_cross) = far_sets::<false>(q, p, dir, ylim);
             // Same pictures list by list: the vectors of the same lists decide. Same
             // pictures crosswise: those of opposite lists. Both: both must differ.
             // Neither: the edge is filtered.
@@ -464,6 +503,77 @@ impl Ctx {
                     (true, _) => dsp.loop_chroma_v,
                 };
                 f(pix, stride, th.alpha, th.beta, tc.as_ptr() as *const i8);
+            }
+        }
+    }
+
+    /// Filter the same edge of all three planes (`chroma`: not only of luma). `c_same`:
+    /// the thresholds of Cr are those of Cb.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn filter_edge(
+        &self,
+        y: *mut u8,
+        c: [*mut u8; 2],
+        ls: isize,
+        cs: isize,
+        chroma: bool,
+        dir: usize,
+        bs: Strength,
+        th: &[Thresh; 3],
+        c_same: bool,
+    ) {
+        let dsp = &self.dsp;
+        // The four clipping values go to the kernels in memory, which load them as a
+        // word: stored as one, too, a load that spans several stores would have to wait
+        // until these have left the store buffer. (Volatile only for that.)
+        let word = |th: &Thresh| {
+            let mut tc = std::mem::MaybeUninit::<u32>::uninit();
+            // SAFETY: a plain store.
+            unsafe { std::ptr::write_volatile(tc.as_mut_ptr(), clip_word(bs, &th.tc).to_le()) };
+            tc
+        };
+        let on = |th: &Thresh| th.alpha != 0 && th.beta != 0;
+        // SAFETY: the caller passes an edge whose both sides lie inside the picture.
+        unsafe {
+            if let Strength::Strong = bs {
+                let (l, f) = if dir == 0 {
+                    (dsp.loop_luma_intra_h, dsp.loop_chroma_intra_h)
+                } else {
+                    (dsp.loop_luma_intra_v, dsp.loop_chroma_intra_v)
+                };
+                if on(&th[0]) {
+                    l(y, ls, th[0].alpha, th[0].beta);
+                }
+                for i in 0..2 {
+                    if chroma && on(&th[1 + i]) {
+                        f(c[i], cs, th[1 + i].alpha, th[1 + i].beta);
+                    }
+                }
+                return;
+            }
+            if on(&th[0]) {
+                let tc = word(&th[0]);
+                let f = if dir == 0 { dsp.loop_luma_h } else { dsp.loop_luma_v };
+                f(y, ls, th[0].alpha, th[0].beta, tc.as_ptr() as *const i8);
+            }
+            if !chroma {
+                return;
+            }
+            if c_same {
+                if on(&th[1]) {
+                    let tc = word(&th[1]);
+                    let f = if dir == 0 { dsp.loop_chroma_pair_h } else { dsp.loop_chroma_pair_v };
+                    f(c[0], c[1], cs, th[1].alpha, th[1].beta, tc.as_ptr() as *const i8);
+                }
+                return;
+            }
+            let f = if dir == 0 { dsp.loop_chroma_h } else { dsp.loop_chroma_v };
+            for i in 0..2 {
+                if on(&th[1 + i]) {
+                    let tc = word(&th[1 + i]);
+                    f(c[i], cs, th[1 + i].alpha, th[1 + i].beta, tc.as_ptr() as *const i8);
+                }
             }
         }
     }
@@ -664,7 +774,11 @@ impl Ctx {
                     }
                     let nt = *self.cur_mb_type.add(nxy);
                     let bs = if intra || nt & MB_INTRA != 0 {
-                        [if dir == 0 { 4 } else { m.top_intra }; 4]
+                        if dir == 0 || m.top_intra == 4 {
+                            Strength::Strong
+                        } else {
+                            Strength::Intra
+                        }
                     } else {
                         let nnz = self.nz_mask[nxy] as u32;
                         let mixed = dir == 1 && m.top_mode == 1;
@@ -689,7 +803,7 @@ impl Ctx {
                         if two | one == 0 {
                             break 'mb_edge;
                         }
-                        strengths(two, one)
+                        Strength::Sets(two, one)
                     };
                     let (qpc, inner) = inner!();
                     let nqp = self.qp_tab[nxy] as i32;
@@ -703,9 +817,8 @@ impl Ctx {
                             thresh((qpc[1] + chroma_qp(nqp, noff[1]) + 1) >> 1, a_off, b_off),
                         ]
                     };
-                    self.filter(y, ls, false, dir, bs, &th[0]);
-                    self.filter(c[0], cs, true, dir, bs, &th[1]);
-                    self.filter(c[1], cs, true, dir, bs, &th[2]);
+                    let c_same = same_offsets(&sd.chroma_qp_offset) && same_offsets(&noff);
+                    self.filter_edge(y, c, ls, cs, true, dir, bs, &th, c_same);
                 }
                 let mv_edges = if dir == 0 { mv_v } else { mv_h };
                 if !intra && nz == 0 && mv_edges == 0 {
@@ -716,7 +829,7 @@ impl Ctx {
                         continue;
                     }
                     let bs = if intra {
-                        [3; 4]
+                        Strength::Intra
                     } else {
                         let check_mv = mv_edges & (1 << edge) != 0;
                         let two = (nz_edges >> (4 * edge)) & 15;
@@ -724,36 +837,16 @@ impl Ctx {
                         if two | one == 0 {
                             continue;
                         }
-                        strengths(two, one)
+                        Strength::Sets(two, one)
                     };
                     let inner = inner!().1;
                     let step = 4 * edge as isize;
-                    self.filter(
-                        if dir == 0 { y.offset(step) } else { y.offset(step * ls) },
-                        ls,
-                        false,
-                        dir,
-                        bs,
-                        &inner[0],
-                    );
-                    if edge == 2 {
-                        self.filter(
-                            if dir == 0 { c[0].add(4) } else { c[0].offset(4 * cs) },
-                            cs,
-                            true,
-                            dir,
-                            bs,
-                            &inner[1],
-                        );
-                        self.filter(
-                            if dir == 0 { c[1].add(4) } else { c[1].offset(4 * cs) },
-                            cs,
-                            true,
-                            dir,
-                            bs,
-                            &inner[2],
-                        );
-                    }
+                    let y = if dir == 0 { y.offset(step) } else { y.offset(step * ls) };
+                    let half = if dir == 0 { 4 } else { 4 * cs };
+                    // (Edge 2 of luma is edge 1 of the two of chroma.)
+                    let c = c.map(|p| p.wrapping_offset(half));
+                    let c_same = same_offsets(&sd.chroma_qp_offset);
+                    self.filter_edge(y, c, ls, cs, edge == 2, dir, bs, &inner, c_same);
                 }
             }
         }
@@ -858,6 +951,12 @@ fn thresh(qp: i32, a_off: i32, b_off: i32) -> Thresh {
     Thresh { alpha: ALPHA[ia] as i32, beta: BETA[ib] as i32, tc: TC0[ia] }
 }
 
+/// Cb and Cr have the same quantiser offset, and with it the same thresholds.
+#[inline(always)]
+fn same_offsets(o: &[i8; 2]) -> bool {
+    o[0] == o[1]
+}
+
 #[inline(always)]
 fn chroma_qp(qp: i32, offset: i8) -> i32 {
     CHROMA_QP[(qp + offset as i32).max(0).min(51) as usize] as i32
@@ -878,10 +977,16 @@ mod tests {
     }
 
     #[test]
-    fn strengths_from_sets() {
-        assert_eq!(strengths(0b0101, 0b0011), [2, 1, 2, 0]);
-        assert_eq!(strengths(0, 0), [0; 4]);
-        assert_eq!(strengths(15, 15), [2; 4]);
+    fn clip_values_from_strengths() {
+        let tc = [-1i8, 5, 7, 11];
+        for two in 0..16u32 {
+            for one in 0..16u32 {
+                let want: [i8; 4] =
+                    std::array::from_fn(|i| tc[if two >> i & 1 != 0 { 2 } else { (one >> i & 1) as usize }]);
+                assert_eq!(clip_word(Strength::Sets(two, one), &tc).to_le_bytes().map(|b| b as i8), want);
+            }
+        }
+        assert_eq!(clip_word(Strength::Intra, &tc).to_le_bytes(), [11; 4]);
     }
 
     /// `far_sets` against the comparison written out block by block.
@@ -911,7 +1016,9 @@ mod tests {
                 for dir in 0..2usize {
                     for ylim in [2, 4] {
                         // SAFETY: the pointers are to arrays of 16 vectors.
-                        let (same, cross) = unsafe { far_sets(q, p, dir, ylim) };
+                        let (same, cross) = unsafe { far_sets::<false>(q, p, dir, ylim) };
+                        // SAFETY: as above.
+                        let (one, _) = unsafe { far_sets::<true>(q, p, dir, ylim) };
                         let (across, along) = if dir == 0 { (1usize, 4usize) } else { (4, 1) };
                         for edge in 0..4 {
                             for i in 0..4 {
@@ -928,6 +1035,11 @@ mod tests {
                                 let (pa, pb, qa, qb) = (at(0), at(1), mv[0][bq], mv[1][bq]);
                                 let bit = 4 * edge + i;
                                 let s = mv_far(pa, qa, ylim) || mv_far(pb, qb, ylim);
+                                assert_eq!(
+                                    (one >> bit) & 1,
+                                    mv_far(pa, qa, ylim) as u32,
+                                    "list 0, dir {dir} edge {edge} block {i}"
+                                );
                                 let x = mv_far(pa, qb, ylim) || mv_far(pb, qa, ylim);
                                 assert_eq!((same >> bit) & 1, s as u32, "same, dir {dir} edge {edge} block {i}");
                                 assert_eq!((cross >> bit) & 1, x as u32, "cross, dir {dir} edge {edge} block {i}");

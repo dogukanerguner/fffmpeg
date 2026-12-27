@@ -567,6 +567,18 @@ pub struct Ctx {
 // both move between threads together and are never shared.
 unsafe impl Send for Ctx {}
 
+/// Fill a `w`x`h` rectangle (in 4x4 blocks; `w` is 1, 2 or 4) of a cache starting at
+/// index `idx`. The width is tested once, so that every row is one store.
+#[inline(always)]
+pub fn fill_rect<T: Copy>(c: &mut [T; 40], idx: usize, w: usize, h: usize, v: T) {
+    let rows = (0..h).map(|y| idx + 8 * y);
+    match w {
+        4 => rows.for_each(|o| c[o..o + 4].copy_from_slice(&[v; 4])),
+        2 => rows.for_each(|o| c[o..o + 2].copy_from_slice(&[v; 2])),
+        _ => rows.for_each(|o| c[o] = v),
+    }
+}
+
 /// Cache index of each of the 24 coefficient blocks in `nnz_cache`.
 #[rustfmt::skip]
 pub static NNZ_IDX: [u8; 24] = [
@@ -1314,6 +1326,25 @@ impl Ctx {
         }
     }
 
+    /// [`Ctx::fill_mvd_cache`] and, in B slices, [`Ctx::fill_direct_cache`] for a 16x16
+    /// partition, which only looks at the first block to the left and above.
+    #[inline(always)]
+    pub fn fill_mvd_cache_corners(&mut self, lists: usize) {
+        let has = |t: u16| t != 0 && t & (MB_INTRA | MB_SKIP | MB_DIRECT) == 0;
+        let (top, left) = (has(self.top_type), has(self.left_type));
+        for list in 0..lists {
+            let (t, c) = (&self.mvd_tab[list], &mut self.mvd_cache[list]);
+            c[4] = if top { t[self.top_xy][0] } else { [0; 2] };
+            c[11] = if left { t[self.left_xy[0]][4] } else { [0; 2] };
+        }
+        if lists == 2 {
+            let top = if self.top_type != 0 { self.direct_tab[self.top_xy] } else { 0 };
+            let left = if self.left_type != 0 { self.direct_tab[self.left_xy[0]] } else { 0 };
+            self.direct_cache[4] = (top >> 2) & 1;
+            self.direct_cache[11] = (left >> 1) & 1;
+        }
+    }
+
     /// Load the "predicted in direct mode" flags of the neighbours (B slices, CABAC).
     #[inline(always)]
     pub fn fill_direct_cache(&mut self) {
@@ -1352,8 +1383,10 @@ impl Ctx {
         let c = &self.nnz_cache;
         let t = &mut self.nnz_tab[xy];
         let mut mask = 0u16;
-        for (i, v) in t.iter_mut().enumerate() {
-            *v = c[NNZ_IDX[i] as usize];
+        // The blocks lie in `NNZ_IDX` order, that is in pairs side by side.
+        for (i, v) in t.chunks_exact_mut(2).enumerate() {
+            let at = NNZ_IDX[2 * i] as usize;
+            v.copy_from_slice(&c[at..at + 2]);
         }
         if self.mb_type & MB_T8X8 != 0 {
             for b8 in 0..4 {
@@ -1363,11 +1396,11 @@ impl Ctx {
             }
         } else {
             for y in 0..4 {
-                for x in 0..4 {
-                    if c[12 + x + 8 * y] != 0 {
-                        mask |= 1 << (4 * y + x);
-                    }
-                }
+                let row = u32::from_le_bytes(c[12 + 8 * y..16 + 8 * y].try_into().unwrap());
+                // The top bit of every byte that is not zero (counts are at most 16),
+                // gathered in the top four bits.
+                let set = (row + 0x7f7f_7f7f) & 0x8080_8080;
+                mask |= ((set.wrapping_mul(0x0020_4081) >> 28) as u16) << (4 * y);
             }
         }
         self.nz_mask[xy] = mask;
@@ -1444,19 +1477,13 @@ impl Ctx {
     /// Fill a `w`x`h` rectangle (in 4x4 blocks) of the motion caches starting at cache index `idx`.
     #[inline(always)]
     pub fn fill_motion(&mut self, list: usize, idx: usize, w: usize, h: usize, r: i8, mv: Mv) {
-        for y in 0..h {
-            let o = idx + 8 * y;
-            self.mv_cache[list][o..o + w].fill(mv);
-            self.ref_cache[list][o..o + w].fill(r);
-        }
+        fill_rect(&mut self.mv_cache[list], idx, w, h, mv);
+        fill_rect(&mut self.ref_cache[list], idx, w, h, r);
     }
 
     #[inline(always)]
     pub fn fill_mvd(&mut self, list: usize, idx: usize, w: usize, h: usize, v: [u8; 2]) {
-        for y in 0..h {
-            let o = idx + 8 * y;
-            self.mvd_cache[list][o..o + w].fill(v);
-        }
+        fill_rect(&mut self.mvd_cache[list], idx, w, h, v);
     }
 }
 
