@@ -13,6 +13,9 @@
   twice the processor time; `-preset ultrafast` takes about as long as OpenH264 with all threads.
   `-c:v libopenh264` still selects the old one. 8-bit 4:2:0 progressive only, no two-pass.
 
+- FFV1 is faster: the range coder of the encoder runs eight slices side by side in vector lanes
+  (NEON, AVX2), flat areas are coded and decoded in blocks, and slices are shared out better among threads.
+
 ## 0.2.0 — 2026-12-26
 
 - H.264 decoder: CABAC residual parsing with BMI2 and the engine kept in registers on x86-64
