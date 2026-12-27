@@ -4,6 +4,7 @@ use crate::cabac::init_states;
 use crate::ctx::*;
 use crate::pic::{PicBuf, DONE};
 use crate::ps::{Pps, Sps};
+use crate::skiprun::After;
 use fffmpeg_core::{Error, Result};
 use std::sync::Arc;
 
@@ -354,6 +355,7 @@ impl Ctx {
     /// the first bit of slice data) must be set up; `rbsp_len` is the RBSP size in bytes.
     pub fn decode_slice_data(&mut self, h: &SliceHeader, rbsp_len: usize) -> R<()> {
         self.mb_addr = h.first_mb;
+        self.first_mb = h.first_mb;
         self.mb_x = h.first_mb % self.mb_w;
         self.last_qp_delta = 0;
         self.set_qp(h.qp);
@@ -393,22 +395,36 @@ impl Ctx {
     /// `IL`: the sequence allows field coding.
     fn decode_slice_mbs<const IL: bool>(&mut self, h: &SliceHeader) -> R<()> {
         if self.cabac_mode {
+            // The current macroblock is known not to be skipped.
+            let mut flag_read = false;
+            let mut skipped;
             loop {
                 if self.mb_y >= self.pic_rows {
                     return Err("slice runs past the end of the picture");
                 }
                 self.find_neighbours();
-                if h.slice_type != SLICE_I && self.cabac_skip_flag() {
+                if !flag_read && h.slice_type != SLICE_I && self.cabac_skip_flag() {
                     self.decode_skip::<IL>();
+                    skipped = true;
                 } else {
                     self.decode_mb::<true, IL>()?;
+                    skipped = false;
                 }
+                flag_read = false;
                 self.advance();
                 if self.cabac.terminate() != 0 {
                     return Ok(());
                 }
                 if self.cabac.overrun() {
                     return Err("slice data truncated");
+                }
+                if !IL && skipped {
+                    match self.skip_run::<true>(usize::MAX).1 {
+                        After::Unread => {}
+                        After::NotSkipped => flag_read = true,
+                        After::EndOfSlice => return Ok(()),
+                        After::Truncated => return Err("slice data truncated"),
+                    }
                 }
             }
         } else {
@@ -418,10 +434,15 @@ impl Ctx {
                     if run > self.pic_mbs.saturating_sub(self.mb_addr) {
                         return Err("mb_skip_run out of range");
                     }
-                    for _ in 0..run {
+                    let mut left = run;
+                    while left > 0 {
                         self.find_neighbours();
                         self.decode_skip::<IL>();
                         self.advance();
+                        left -= 1;
+                        if !IL {
+                            left -= self.skip_run::<false>(left).0;
+                        }
                     }
                     if run > 0 && self.br.pos() >= self.stop_bit {
                         return Ok(());

@@ -652,6 +652,9 @@ impl Ctx {
             self.nz_mask[xy] = 0;
             self.write_back_no_motion(1, true);
         }
+        if !IL {
+            self.still_tab[xy] = self.still_key();
+        }
     }
 
     /// Parse the residual of the current macroblock into the coefficient buffers.
