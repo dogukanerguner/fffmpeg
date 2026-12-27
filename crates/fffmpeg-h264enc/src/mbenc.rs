@@ -168,6 +168,31 @@ pub(crate) static DECIMATE4: [u8; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 
 pub(crate) static DECIMATE8: [u8; 33] =
     [3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0];
 
+/// SATD of the first three modes of an `N`x`N` block (vertical, horizontal, DC) from the
+/// edge samples `e` (as `intra::pred_nxn` takes them).
+///
+/// # Safety
+/// `src` must be valid for `N` rows of `N` samples.
+#[inline(always)]
+unsafe fn first_modes<const N: usize>(src: *const u8, ss: usize, e: &[u8; 32], top: bool, left: bool) -> [u32; 3] {
+    let mut edge = Edge { top: [128; 16], left: [128; 16], corner: 128, dc: 128 };
+    edge.top[..N].copy_from_slice(&e[N + 1..2 * N + 1]);
+    for (d, s) in edge.left[..N].iter_mut().zip(e[..N].iter().rev()) {
+        *d = *s;
+    }
+    let sum = |v: &[u8; 16]| v[..N].iter().map(|&v| v as u32).sum::<u32>();
+    let n = N as u32;
+    edge.dc = match (top, left) {
+        (true, true) => (sum(&edge.top) + sum(&edge.left) + n) / (2 * n),
+        (true, false) => (sum(&edge.top) + n / 2) / n,
+        (false, true) => (sum(&edge.left) + n / 2) / n,
+        _ => 128,
+    } as u8;
+    // SAFETY: guaranteed by the caller.
+    let [dc, v, h, _] = unsafe { pixel::satd_intra::<N>(src, ss, &edge) };
+    [v, h, dc]
+}
+
 /// The directional intra modes worth trying after the best mode so far (the fast
 /// presets try the vertical, horizontal and DC mode first).
 static NEAR: [[bool; 9]; 9] = {
@@ -685,6 +710,7 @@ impl<'a> MbEnc<'a> {
                 let src = self.src[0].add(y * 4 * self.ss + x * 4);
                 let e = edge4(dst, self.rs as isize, top, left, top && left, topright);
                 let tmp = self.tmp.0.as_mut_ptr();
+                let first = first_modes::<4>(src, self.ss, &e, top, left);
                 for mode in 0i8..9 {
                     let ok = match mode {
                         0 | 3 | 7 => top,
@@ -695,14 +721,24 @@ impl<'a> MbEnc<'a> {
                     if !ok || (mode > 2 && mode != pm && fast && !NEAR[best.0 as usize][mode as usize]) {
                         continue;
                     }
-                    pred_nxn::<4>(tmp, 4, mode as u8, &e, top, left);
-                    let c = pixel::satd4(src, self.ss, tmp, 4) + lambda * if mode == pm { 1 } else { 4 };
+                    let c = if mode < 3 {
+                        first[mode as usize]
+                    } else {
+                        pred_nxn::<4>(tmp, 4, mode as u8, &e, top, left);
+                        pixel::satd4(src, self.ss, tmp, 4)
+                    } + lambda * if mode == pm { 1 } else { 4 };
                     if c < best.1 {
                         best = (mode, c);
-                        std::ptr::copy_nonoverlapping(tmp, best_px.as_mut_ptr(), 16);
+                        if mode >= 3 {
+                            std::ptr::copy_nonoverlapping(tmp, best_px.as_mut_ptr(), 16);
+                        }
                     }
                 }
-                pixel::copy(dst, self.rs, best_px.as_ptr(), 4, 4, 4);
+                if best.0 < 3 {
+                    pred_nxn::<4>(dst, self.rs as isize, best.0 as u8, &e, top, left);
+                } else {
+                    pixel::copy(dst, self.rs, best_px.as_ptr(), 4, 4, 4);
+                }
             }
             cost += best.1;
             // Where nothing better is tried (`ultrafast`): give up when a quarter takes more than its share.
@@ -759,6 +795,7 @@ impl<'a> MbEnc<'a> {
                 let src = self.src[0].add(y * 8 * self.ss + x * 8);
                 let e = edge8(dst, self.rs as isize, top, left, top && left, topright);
                 let tmp = self.tmp.0.as_mut_ptr();
+                let first = first_modes::<8>(src, self.ss, &e, top, left);
                 for mode in 0i8..9 {
                     let ok = match mode {
                         0 | 3 | 7 => top,
@@ -769,14 +806,24 @@ impl<'a> MbEnc<'a> {
                     if !ok || (mode > 2 && mode != pm && fast && !NEAR[best.0 as usize][mode as usize]) {
                         continue;
                     }
-                    pred_nxn::<8>(tmp, 8, mode as u8, &e, top, left);
-                    let c = pixel::satd(src, self.ss, tmp, 8, 8, 8) + lambda * if mode == pm { 1 } else { 4 };
+                    let c = if mode < 3 {
+                        first[mode as usize]
+                    } else {
+                        pred_nxn::<8>(tmp, 8, mode as u8, &e, top, left);
+                        pixel::satd(src, self.ss, tmp, 8, 8, 8)
+                    } + lambda * if mode == pm { 1 } else { 4 };
                     if c < best.1 {
                         best = (mode, c);
-                        std::ptr::copy_nonoverlapping(tmp, best_px.as_mut_ptr(), 64);
+                        if mode >= 3 {
+                            std::ptr::copy_nonoverlapping(tmp, best_px.as_mut_ptr(), 64);
+                        }
                     }
                 }
-                pixel::copy(dst, self.rs, best_px.as_ptr(), 8, 8, 8);
+                if best.0 < 3 {
+                    pred_nxn::<8>(dst, self.rs as isize, best.0 as u8, &e, top, left);
+                } else {
+                    pixel::copy(dst, self.rs, best_px.as_ptr(), 8, 8, 8);
+                }
             }
             cost += best.1;
             if cost >= limit {

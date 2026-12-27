@@ -354,14 +354,18 @@ unsafe fn horizontal4(v: int16x8_t) -> int16x8_t {
 /// As `scalar::satd_intra`.
 #[inline(always)]
 pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) -> [u32; 4] {
-    // SAFETY: every load covers 8 samples of the block or of the edge.
+    // SAFETY: every load covers 4 or 8 samples of the block or of the edge.
     unsafe {
         let zero = vdupq_n_s16(0);
         // Four times the transform of the samples above, for two blocks each: they are the
         // coefficients of the first row. Those of the first column come from the left.
-        let row =
-            |x: usize| horizontal4(vshlq_n_s16::<2>(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(e.top.as_ptr().add(x))))));
-        let top = [row(0), row(N - 8)];
+        // A 4x4 block fills both halves, so that everything counts twice.
+        let load = |p: *const u8| {
+            let v = if N == 4 { vreinterpret_u8_u32(vld1_dup_u32(p as *const u32)) } else { vld1_u8(p) };
+            vreinterpretq_s16_u16(vmovl_u8(v))
+        };
+        let row = |x: usize| horizontal4(vshlq_n_s16::<2>(load(e.top.as_ptr().add(x))));
+        let top = [row(0), row(N.saturating_sub(8))];
         let first = vreinterpretq_u16_u64(vdupq_n_u64(0xffff));
         let top_ac = top.map(|t| vbslq_s16(first, zero, t));
         let dc = vreinterpretq_s16_s32(vsetq_lane_s32::<0>(0x0010_0010 * e.dc as i32, vdupq_n_s32(0)));
@@ -377,7 +381,7 @@ pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) ->
             let (a, b, c, d) = (a + b, a - b, c + d, c - d);
             let left = vld1q_s16([a, a, b, b, c, c, d, d].as_ptr());
             for x in (0..N).step_by(8) {
-                let s = |k: usize| vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src.add((y + k) * ss + x))));
+                let s = |k: usize| load(src.add((y + k) * ss + x));
                 let r = vertical4([s(0), s(1), s(2), s(3)]);
                 total = vpadalq_u16(total, abs_rows(r));
                 let row = horizontal4(r[0]);
@@ -394,7 +398,7 @@ pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) ->
             }
         }
         let total = vaddvq_u32(total) as i32;
-        change.map(|c| (total + (vaddvq_s32(c) >> 1)) as u32)
+        change.map(|c| (total + (vaddvq_s32(c) >> 1)) as u32 >> (N == 4) as u32)
     }
 }
 

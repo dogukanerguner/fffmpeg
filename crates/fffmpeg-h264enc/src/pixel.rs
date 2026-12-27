@@ -221,7 +221,7 @@ pub mod scalar {
         [a + b, a - b, c + d, c - d]
     }
 
-    /// [`satd`] of an `N`x`N` block (8 or 16) against its prediction from `e`: the mean, the
+    /// [`satd`] of an `N`x`N` block (4, 8 or 16) against its prediction from `e`: the mean, the
     /// row above, the column on the left, and the row above plus the column less the corner.
     ///
     /// The source is transformed once; each prediction only has a few coefficients.
@@ -1118,6 +1118,7 @@ mod tests {
                 corner: n[32],
                 dc: n[33],
             };
+            check::<4>(&src, &e);
             check::<8>(&src, &e);
             check::<16>(&src, &e);
         }

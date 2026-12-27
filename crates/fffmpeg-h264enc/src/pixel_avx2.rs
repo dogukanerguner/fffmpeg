@@ -327,11 +327,12 @@ pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize,
 /// `scalar::satd_intra`.
 ///
 /// # Safety
-/// AVX2 is available; `src` is valid for `N` (8 or 16) rows of `N` samples.
+/// AVX2 is available; `src` is valid for `N` (4, 8 or 16) rows of `N` samples.
 #[target_feature(enable = "avx2")]
 pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) -> [u32; 4] {
     // Each half of a register is about two blocks side by side: the halves are two pairs in a
-    // row of a wide block and two rows of a narrow one. A row starts with the first butterfly:
+    // row of a wide block and two rows of a narrow one (a single block is there four times,
+    // so that everything counts as often). A row starts with the first butterfly:
     // sums of neighbours in the lower four lanes, differences in the upper ones.
     let ones = _mm256_set1_epi16(1);
     let k = _mm256_blend_epi32::<0xcc>(_mm256_set1_epi8(1), _mm256_set1_epi16(0xff01_u16 as i16));
@@ -341,8 +342,10 @@ pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) ->
             if N == 16 {
                 let v = _mm_loadu_si128(p.add(y * stride) as *const __m128i);
                 _mm256_permute4x64_epi64::<0x50>(_mm256_castsi128_si256(v))
-            } else {
+            } else if N == 8 {
                 rows::<8>(p, stride, y)
+            } else {
+                _mm256_set1_epi32((p.add(y * stride) as *const i32).read_unaligned())
             }
         };
         _mm256_maddubs_epi16(v, k)
@@ -371,7 +374,7 @@ pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) ->
             let (a, b, c, d) = (a + b, a - b, c + d, c - d);
             [_mm_setr_epi32(a, a, b, b), _mm_setr_epi32(c, c, d, d)]
         };
-        let (lo, hi) = (left(y), if N == 16 { left(y) } else { left(y + 4) });
+        let (lo, hi) = (left(y), if N == 8 { left(y + 4) } else { left(y) });
         let l = [_mm256_set_m128i(hi[0], lo[0]), _mm256_set_m128i(hi[1], lo[1])];
         let d = [row(src, ss, y), row(src, ss, y + 1), row(src, ss, y + 2), row(src, ss, y + 3)];
         let (s01, d01) = (_mm256_add_epi16(d[0], d[1]), _mm256_sub_epi16(d[0], d[1]));
@@ -400,7 +403,7 @@ pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) ->
         add(3, col[1], abs[1], l[1]);
     }
     let total = hsum32(fold128(_mm256_madd_epi16(total, ones))) as i32;
-    change.map(|c| (total + (hsum32(fold128(c)) as i32 >> 1)) as u32)
+    change.map(|c| (total + (hsum32(fold128(c)) as i32 >> 1)) as u32 >> if N == 4 { 2 } else { 0 })
 }
 
 #[inline]
