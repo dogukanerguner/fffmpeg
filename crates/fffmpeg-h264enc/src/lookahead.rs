@@ -126,14 +126,9 @@ impl LowRes {
             }
         }
         if aq {
-            let (str_, refe, lo, hi) = (
-                crate::knob("AQS", 0.8) as f32,
-                crate::knob("AQR", 6.4) as f32,
-                crate::knob("AQLO", -12.0) as f32,
-                crate::knob("AQHI", 8.0) as f32,
-            );
+            // Coarser where the picture is busy, finer where it is flat (values measured).
             for e in energy.iter_mut() {
-                *e = (str_ * (*e - refe)).clamp(lo, hi);
+                *e = (0.8 * (*e - 6.4)).clamp(-12.0, 8.0);
             }
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();

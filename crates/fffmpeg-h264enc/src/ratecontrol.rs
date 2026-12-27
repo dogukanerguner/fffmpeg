@@ -17,10 +17,10 @@ pub fn qscale2qp(q: f64) -> f64 {
     12.0 + 6.0 * crate::fmath::log2(q / 0.85)
 }
 
-/// CRF offset that puts the rate of macroblock tree encodes on the usual scale.
-const CRF_TREE_OFFSET: f64 = 5.0;
 /// Complexity (look-ahead cost per macroblock) at which CRF equals the QP.
 const BASE_CPLX: f64 = 300.0;
+/// Complexity that even a still picture has, when adaptive quantisation is on (measured).
+const CPLX_FLOOR: f64 = 100.0;
 /// Initial guess of `bits * qscale / cost` per picture type (P, B, I).
 const PRED_INIT: [f64; 3] = [1.2, 0.8, 3.0];
 /// How bits follow the quantiser scale when a second pass moves the QP of a picture.
@@ -40,6 +40,8 @@ pub struct RateCtl {
     fps: f64,
     mbs: f64,
     qcomp: f64,
+    crf_offset: f64,
+    cplx_floor: f64,
     ip: f64,
     pb: f64,
     mbtree: bool,
@@ -93,6 +95,8 @@ impl RateCtl {
             fps,
             mbs: (p.mb_w * p.mb_h) as f64,
             qcomp: p.qcomp as f64,
+            crf_offset: p.crf_offset,
+            cplx_floor: if p.aq_strength > 0.0 { CPLX_FLOOR } else { 1.0 },
             ip: p.ip_factor as f64,
             pb: p.pb_factor as f64,
             mbtree: p.mbtree,
@@ -159,10 +163,8 @@ impl RateCtl {
                 return (q as f64 + self.type_offset(slice_type).round()).clamp(self.qmin, self.qmax)
             }
             RateControl::Crf(crf) => {
-                let crf = crf as f64 + rate;
-                if self.mbtree {
-                    crf + crate::knob("CRFO", CRF_TREE_OFFSET)
-                } else if known == 0 {
+                let crf = crf as f64 + rate + self.crf_offset;
+                if self.mbtree || known == 0 {
                     crf
                 } else if slice_type == SLICE_B {
                     self.last_qp
@@ -247,9 +249,8 @@ impl RateCtl {
     fn simulate(&self, slice_type: u8, cost: u64, qp: f64) -> bool {
         let per = self.max_rate / self.fps;
         let base = qp - self.type_offset(slice_type);
-        let size = |t: u8, c: u64| {
-            self.pred[t as usize] * c as f64 / qp2qscale((base + self.type_offset(t)).max(self.qmin))
-        };
+        let size =
+            |t: u8, c: u64| self.pred[t as usize] * c as f64 / qp2qscale((base + self.type_offset(t)).max(self.qmin));
         // What a wrong prediction may take without harm.
         let floor = 0.1 * self.buf_size;
         let mut fill = self.fill - 1.1 * size(slice_type, cost);
@@ -297,7 +298,7 @@ impl RateCtl {
             self.cplx_sum = self.cplx_sum * 0.5 + c / self.mbs;
             self.cplx_count = self.cplx_count * 0.5 + 1.0;
         }
-        self.last_rceq = fmath::pow((self.cplx_sum / self.cplx_count).max(1.0), 1.0 - self.qcomp);
+        self.last_rceq = fmath::pow(self.cplx_sum / self.cplx_count + self.cplx_floor, 1.0 - self.qcomp);
         self.last_rceq
     }
 
@@ -373,7 +374,9 @@ impl FirstPass {
         let mut lines = text.lines();
         let head = lines.next().unwrap_or("");
         if !head.starts_with(STATS_MAGIC) {
-            return Err(Error::invalid("libfffh264: the statistics file was not written by a first pass of libfffh264"));
+            return Err(Error::invalid(
+                "libfffh264: the statistics file was not written by a first pass of libfffh264",
+            ));
         }
         if head != FirstPass::header(p).trim_end() {
             return Err(Error::invalid(format!(

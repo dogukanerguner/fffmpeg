@@ -38,6 +38,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p fffmpeg --release --no-default-features --features native
 
+  compat-no-x264:
+    name: compatibility corpus, build without libx264
+    runs-on: macos-latest
+    env:
+      FFFMPEG_NO_X264: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install ffmpeg (the oracle)
+        run: brew install ffmpeg
+      - name: Build like the prebuilt binaries, without libx264 and without hardware codecs
+        run: >-
+          cargo build --release -p fffmpeg --no-default-features
+          --features native,codecs-audio,codecs-video,network
+      - name: Corpus
+        run: |
+          ffmpeg -version | head -1
+          python3 scripts/compat.py --check --no-x264 -v > compat.log || { grep -A4 -E "^(FAIL|ERR)" compat.log; tail -30 compat.log; exit 1; }
+          tail -30 compat.log
+
   lint:
     runs-on: ubuntu-latest
     steps:

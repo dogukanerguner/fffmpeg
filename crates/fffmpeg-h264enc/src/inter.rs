@@ -1287,7 +1287,8 @@ impl<'a> MbEnc<'a> {
             let mut m8 = Motion { part: PART_8X8, cost: lambda * 8, ..Default::default() };
             let mut mvs8 = [[[0i16; 2]; 4]; 2];
             for i in 0..4 {
-                let (c, mvs) = self.b_partition(&mut m8, i, refs, rbits, [&[mv16[0]], &[mv16[1]]], lists, Some((&direct, &d8)));
+                let (c, mvs) =
+                    self.b_partition(&mut m8, i, refs, rbits, [&[mv16[0]], &[mv16[1]]], lists, Some((&direct, &d8)));
                 m8.cost += c;
                 (mvs8[0][i], mvs8[1][i]) = (mvs[0], mvs[1]);
                 if m8.cost >= best.cost + best.cost / 4 {

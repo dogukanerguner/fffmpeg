@@ -183,8 +183,12 @@ pub struct H264Encoder {
 /// pictures are coded coarser and their residual is mostly dropped (measured).
 const B_COST: f64 = 0.5;
 
+/// Weight of the QP the reference pictures' macroblocks ended up with, against the one
+/// rate control gave them, in the QP of a B picture (measured).
+const B_FOLLOWS: f64 = 0.3;
+
 /// Strength of the macroblock tree at `qcomp` 0 (measured).
-const TREE_STRENGTH: f32 = 5.0;
+const TREE_STRENGTH: f32 = 4.0;
 
 /// Weight of the list 1 prediction in implicit weighted bi-prediction, in 64ths
 /// (clause 8.4.2.3.1).
@@ -278,11 +282,7 @@ impl H264Encoder {
         } else {
             None
         };
-        let use_est = p.scenecut > 0
-            || (p.b_adapt && p.bframes > 0)
-            || (p.mbtree && !matches!(p.rc, RateControl::Cqp(_)))
-            || rc.vbv
-            || matches!(p.rc, RateControl::Abr(_));
+        let use_est = p.scenecut > 0 || (p.b_adapt && p.bframes > 0) || !matches!(p.rc, RateControl::Cqp(_));
         let look_stage = if nthreads >= 3 && !p.zerolatency {
             Some(
                 par::Stage::new("fffh264-look", 1)
@@ -420,7 +420,7 @@ impl H264Encoder {
         let mut cost = self.est(n, anchor, None).cost;
         let r1 = self.queue[n].low.clone().unwrap();
         for k in 0..n {
-            cost += (self.est(k, anchor, Some(&r1)).cost as f64 * crate::knob("BC", B_COST)) as u64;
+            cost += (self.est(k, anchor, Some(&r1)).cost as f64 * B_COST) as u64;
         }
         cost
     }
@@ -470,7 +470,7 @@ impl H264Encoder {
     }
 
     fn offsets(&self, k: usize, prop: &[f32]) -> Vec<f32> {
-        let strength = crate::knob("TS", TREE_STRENGTH as f64) as f32 * (1.0 - self.p.qcomp);
+        let strength = TREE_STRENGTH * (1.0 - self.p.qcomp);
         let low = self.queue[k].low.as_ref().unwrap();
         let aq = self.aq_of(low);
         prop.iter()
@@ -484,7 +484,7 @@ impl H264Encoder {
     }
 
     fn aq_of<'a>(&self, low: &'a LowRes) -> Option<&'a [f32]> {
-        (self.p.aq_strength > 0.0 && crate::knob("TAQ", 1.0) > 0.0).then_some(&low.aq[..])
+        (self.p.aq_strength > 0.0).then_some(&low.aq[..])
     }
 
     fn flow(
@@ -510,23 +510,19 @@ impl H264Encoder {
         out: [&mut Vec<f32>; 2],
     ) -> Option<(usize, Vec<f32>)> {
         let [o0, o1] = out;
-        let light = !self.p.b_adapt || crate::knob("TL", 1.0) > 0.0;
         let r1 = self.queue[to].low.clone().unwrap();
         let mut mid = (self.p.b_pyramid && to - from >= 2).then(|| (from + (to - from) / 2, vec![0f32; o0.len()]));
         let mk = mid.as_ref().map(|m| m.0);
-        let one = |s: &mut Self, k: usize, l0: &Arc<LowRes>, l1: &Arc<LowRes>, p: Option<&[f32]>, o: [&mut [f32]; 2]| {
-            let [a, b] = o;
-            let d = s.queue[k].display;
-            if light {
+        let one =
+            |s: &mut Self, k: usize, l0: &Arc<LowRes>, l1: &Arc<LowRes>, p: Option<&[f32]>, o: [&mut [f32]; 2]| {
+                let [a, b] = o;
+                let d = s.queue[k].display;
+                // The motion between neighbours, scaled, instead of a search per pair.
                 if let Some(e) = s.queue[k].adj.clone() {
                     let scale = [(d - l0.display) as i32, (d - l1.display) as i32];
                     s.flow(k, &e, p, Some(scale), [Some(a), Some(b)]);
                 }
-            } else {
-                let e = s.est(k, l0, Some(l1));
-                s.flow(k, &e, p, None, [Some(a), Some(b)]);
-            }
-        };
+            };
         for k in from..to {
             match (&mut mid, mk) {
                 (Some(_), Some(m)) if k == m => {}
@@ -666,22 +662,10 @@ impl H264Encoder {
                         (0..=n).map(|k| s.queue[k].adj.as_ref().map_or(0, |e| e.cost)).sum()
                     };
                     nb = 0;
-                    if crate::knob("BA", 0.0) == 0.0 {
-                        if self.structure_cost(&anchor, max_b) < chain(self, max_b) {
-                            nb = max_b;
-                        } else if max_b > 1 && self.structure_cost(&anchor, 1) < chain(self, 1) {
-                            nb = 1;
-                        }
-                    } else {
-                        // Cost per picture relative to the chain of P pictures.
-                        let mut best = 1.0;
-                        for n in (1..=max_b).rev() {
-                            let c = self.structure_cost(&anchor, n) as f64 / chain(self, n).max(1) as f64;
-                            if c < best {
-                                best = c;
-                                nb = n;
-                            }
-                        }
+                    if self.structure_cost(&anchor, max_b) < chain(self, max_b) {
+                        nb = max_b;
+                    } else if max_b > 1 && self.structure_cost(&anchor, 1) < chain(self, 1) {
+                        nb = 1;
                     }
                 }
             }
@@ -813,8 +797,8 @@ impl H264Encoder {
     }
 
     /// QP offset of B pictures; those that others refer to get a part of it.
-    fn b_offset(&self, is_ref: bool) -> f64 {
-        6.0 * crate::fmath::log2(self.p.pb_factor as f64) * if is_ref { crate::knob("PBR", 1.0) } else { 1.0 }
+    fn b_offset(&self) -> f64 {
+        6.0 * crate::fmath::log2(self.p.pb_factor as f64)
     }
 
     /// Everything about a picture that is decided before its macroblocks.
@@ -892,13 +876,12 @@ impl H264Encoder {
         let cqp = matches!(self.p.rc, RateControl::Cqp(_));
         let mut base_qp = self.rc.frame_qp(slice_type, cost, inp.display);
         if slice_type == SLICE_B && !cqp {
-            // Follow the quality of the references: halfway between the QP their
-            // macroblocks ended up with and the one rate control asked for.
+            // Follow the quality of the references: between the QP their macroblocks ended
+            // up with and the one rate control asked for.
             let avg = (l0[0].avg_qp as f64 + l1[0].avg_qp as f64) / 2.0;
             let rcq = (l0[0].rc_qp as f64 + l1[0].rc_qp as f64) / 2.0;
-            let mix = crate::knob("BMIX", 0.5);
-            let avg = avg * mix + rcq * (1.0 - mix);
-            let off = self.b_offset(is_ref) * crate::knob("PB", 1.0);
+            let avg = avg * B_FOLLOWS + rcq * (1.0 - B_FOLLOWS);
+            let off = self.b_offset();
             base_qp = (avg + off).clamp(self.p.qmin as f64, self.p.qmax as f64);
         }
         let base_qp = self.rc.limit(slice_type, cost, base_qp);
@@ -1092,7 +1075,7 @@ impl H264Encoder {
         let nmb = self.p.mb_w * self.p.mb_h;
         job.avg_qp = slice::resolve_qp(&job.st, job.hdr.qp) as f64 / nmb as f64;
         // In the terms of anchor pictures: the pictures between follow these.
-        let off = if job.slice_type == SLICE_B { self.b_offset(true) * crate::knob("PB", 1.0) } else { 0.0 };
+        let off = if job.slice_type == SLICE_B { self.b_offset() } else { 0.0 };
         job.rec.avg_qp = (job.avg_qp - off) as f32;
         job.rec.rc_qp = (job.base_qp - off) as f32;
         let (st, rec, hdr, is_ref) = (&job.st, &job.rec, job.hdr, job.is_ref);

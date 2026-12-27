@@ -111,6 +111,8 @@ pub struct Params {
     /// Frames of look-ahead used for frame type decisions and rate control.
     pub lookahead: usize,
     pub mbtree: bool,
+    /// Added to CRF to put it on libx264's scale (measured per preset).
+    pub crf_offset: f64,
     pub psy: bool,
     /// Packets are Annex B with in-band parameter sets (else length-prefixed NALs).
     pub annexb: bool,
@@ -286,7 +288,7 @@ const X264_NAMES: [(&str, &str); 51] = [
 ];
 
 /// Parameters x264 knows and this encoder has no counterpart for.
-const X264_NO_EFFECT: [&str; 34] = [
+const X264_NO_EFFECT: [&str; 33] = [
     "annexb",
     "b-bias",
     "bluray-compat",
@@ -301,7 +303,6 @@ const X264_NO_EFFECT: [&str; 34] = [
     "dct-decimate",
     "direct",
     "fps",
-    "fullrange",
     "intra-refresh",
     "log",
     "lookahead-threads",
@@ -339,6 +340,7 @@ fn merge_x264_strings(from: &Options, to: &mut Options) -> Result<()> {
             match key {
                 "no-deblock" => to.set("no-deblock", value),
                 "nf" => to.set("no-deblock", value),
+                "fullrange" => to.set("color_range", if matches!(value, "1" | "on" | "true") { "pc" } else { "tv" }),
                 "cabac" => to.set("coder", if matches!(value, "0" | "false" | "no") { "cavlc" } else { "cabac" }),
                 "keyint" if value == "infinite" => to.set("g", "1000000000"),
                 "min-keyint" | "scenecut" | "level" if value == "auto" => {}
@@ -419,8 +421,8 @@ impl Params {
             Rational::new(fps.den, fps.num)
         };
 
-        // The default is the slowest preset that stays near OpenH264's speed.
-        let preset = opt(o, &["preset"]).unwrap_or("veryfast").to_ascii_lowercase();
+        // As with libx264.
+        let preset = opt(o, &["preset"]).unwrap_or("medium").to_ascii_lowercase();
         let pi = PRESETS
             .iter()
             .position(|p| *p == preset)
@@ -457,16 +459,18 @@ impl Params {
             sar: cfg.params.sar,
             profile: Profile::High,
             level_idc: 0,
-            cabac: true,
-            t8x8: true,
+            // The tools of ultrafast and superfast are those libx264 has there: ultrafast is a
+            // Constrained Baseline stream.
+            cabac: pi > 0,
+            t8x8: pi > 0,
             refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
-            bframes: [3, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
+            bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
             b_adapt: pi >= 2,
-            b_pyramid: crate::knob("PYR", 1.0) != 0.0,
-            weightb: crate::knob("WB", 1.0) != 0.0,
+            b_pyramid: true,
+            weightb: true,
             keyint: 250,
             min_keyint: 25,
-            scenecut: 40,
+            scenecut: if pi == 0 { 0 } else { 40 },
             rc: RateControl::Crf(23.0),
             vbv_maxrate: 0,
             pass: 0,
@@ -477,8 +481,8 @@ impl Params {
             ip_factor: 1.4,
             pb_factor: 1.3,
             qcomp: 0.6,
-            aq_strength: 1.0,
-            chroma_qp_offset: crate::knob("CQ", if psy && pi >= 4 { -2.0 } else { 0.0 }) as i32,
+            aq_strength: if pi == 0 { 0.0 } else { 1.0 },
+            chroma_qp_offset: if psy && pi >= 4 { -2 } else { 0 },
             me: [
                 MeMethod::Dia,
                 MeMethod::Dia,
@@ -493,28 +497,34 @@ impl Params {
             ][pi],
             me_range: [4, 16, 16, 16, 16, 16, 16, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
-            part_quick: crate::knob("K0", (pi < 5) as u8 as f64) > 0.0,
-            hpel_sad: crate::knob("K1", (pi < 5) as u8 as f64) > 0.0,
-            list_slack: crate::knob("K2", if pi < 5 { 77.0 } else { 1e6 }) as u32,
-            rect_slack: crate::knob("K4", if pi < 5 { 66.0 } else { 72.0 }) as u32,
-            me_wide: crate::knob("WT", [255, 255, 12, 10, 8, 8, 6, 4, 4, 4][pi] as f64) as u32,
+            part_quick: pi < 6,
+            hpel_sad: pi < 6,
+            list_slack: if pi < 5 {
+                77
+            } else if pi == 5 {
+                96
+            } else {
+                1 << 20
+            },
+            rect_slack: if pi < 6 { 66 } else { 72 },
+            me_wide: [255, 255, 12, 10, 8, 8, 6, 4, 4, 4][pi],
             p8x8: pi >= 1,
             i4x4: true,
             i8x8: true,
-            b8x8: pi >= crate::knob("B8P", 1.0) as usize,
-            // Measured: 2 % better in PSNR, 1 % worse in SSIM for a third more time, so opt-in only.
-            trellis: crate::knob("TR", [0, 0, 0, 0, 0, 1, 1, 2, 2, 2][pi] as f64) as u8,
-            skip_sad: crate::knob("ZM", [3, 3, 1, 1, 1, 1, 1, 1, 1, 1][pi] as f64) as u32,
-            skip_score: crate::knob("FT", [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi] as f64) as u32,
+            b8x8: pi >= 1,
+            trellis: [0, 0, 0, 0, 0, 1, 1, 2, 2, 2][pi],
+            skip_sad: if pi < 2 { 3 } else { 1 },
+            skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
             deblock_alpha: 0,
             deblock_beta: 0,
             fast_pskip: true,
             rd: pi >= 2,
-            rd_level: crate::knob("RDL", [0, 0, 1, 1, 1, 2, 3, 3, 3, 3][pi] as f64) as u8,
+            rd_level: [0, 0, 1, 1, 1, 2, 3, 3, 3, 3][pi],
             threads: 0,
             lookahead: [5, 10, 10, 20, 30, 40, 50, 60, 60, 60][pi],
-            mbtree: true,
+            mbtree: pi > 1,
+            crf_offset: [5.8, 5.8, 5.8, 4.85, 4.7, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
             psy,
             annexb: !cfg.global_header,
             aud: false,
@@ -571,9 +581,14 @@ impl Params {
             p.qcomp = v.clamp(0.0, 1.0);
         }
         if let Some(v) = num::<i32>(o, &["aq-mode", "aq_mode"])? {
-            if v == 0 {
-                p.aq_strength = 0.0;
-            }
+            // Where the preset has it off, a mode switches it on.
+            p.aq_strength = if v == 0 {
+                0.0
+            } else if p.aq_strength == 0.0 {
+                1.0
+            } else {
+                p.aq_strength
+            };
         }
         if let Some(v) = num::<f32>(o, &["aq-strength", "aq_strength"])? {
             p.aq_strength = v.clamp(0.0, 3.0);
@@ -698,6 +713,20 @@ impl Params {
         // The decoded picture buffer holds 16 pictures, one of them the referenced B.
         p.refs = p.refs.min(16 - p.b_pyramid as usize);
         p.weightb &= p.bframes > 0;
+        if !p.mbtree {
+            // Measured with superfast and ultrafast, and with zerolatency (no B pictures).
+            p.crf_offset = match (p.aq_strength > 0.0, p.bframes > 0) {
+                (true, true) => 0.0,
+                (true, false) if pi < 2 => 1.2,
+                (true, false) => 2.0,
+                (false, true) => 2.8,
+                (false, false) => 4.0,
+            };
+        }
+        // Signal the lowest profile that has the tools in use, like libx264.
+        if !p.t8x8 {
+            p.profile = if p.cabac || p.bframes > 0 { Profile::Main } else { Profile::Baseline };
+        }
 
         // ---- rate control
         let crf = num::<f32>(o, &["crf"])?;
