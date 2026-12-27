@@ -43,7 +43,7 @@ wire() {
   local sent got
   rm -f wire.ts; sent=$(python3 "$HERE/srt-wire.py" wire.pcap $port "$1" wire.ts 2>&1)
   got=$(sed -n 's/.*: \([0-9]*\) packets received.*/\1/p' rx.log)
-  echo -n "$sent; $got handed out; "
+  echo -n "$sent; $got handed out ($(grep -oE "[0-9]+ packets dropped by kernel" cap.log)); "
   [ "${sent%% *}" = "$got" ] || return 1
   case $2 in *passphrase*) return 0 ;; esac
   [ "$(hash wire.ts)" = "$(hash got.ts)" ] || case $sent in *", 0 missing"*) return 1 ;; esac
@@ -59,17 +59,17 @@ whole() {
   local to="srt://127.0.0.1:$port?mode=$role&connect_timeout=15000&$q" from="srt://127.0.0.1:$port?mode=$other&connect_timeout=15000&$q"
   local cap=
   if [ "$judge" = tail ]; then
-    sudo tcpdump -Z root -i lo -B 16384 -U -w wire.pcap udp port $port 2> cap.log & cap=$!
+    sudo tcpdump -Z root --immediate-mode -s 2000 -i lo -B 16384 -U -w wire.pcap udp port $port 2> cap.log & cap=$!
     sleep 1
   fi
   timeout -k 5 60 "$rx" -v verbose -nostdin -y -i "$from" -map 0 -c copy got.ts 2> rx.log & local p=$!
   sleep 0.5
   timeout -k 5 60 "$tx" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$to" 2> tx.log; local rt=$?
   wait $p; local rr=$? missing=
-  [ -n "$cap" ] && { sleep 0.5; sudo kill $cap; wait $cap 2> /dev/null; }
+  [ -n "$cap" ] && { sleep 1.5; sudo kill $cap; wait $cap 2> /dev/null; }
   if [ "$(hash got.ts)" = "$WANT" ] && [ $rt$rr = 00 ]; then
     say "ok   $name: complete"
-  elif [ -n "${LOSSY:-}" ] && [ $rt != 0 ] && [ "$tries" -lt 3 ] && grep -qE "could not connect|Connection to srt" tx.log; then
+  elif [ "$rx" = ffmpeg ] && [ -n "${LOSSY:-}" ] && [ $rt != 0 ] && [ "$tries" -lt 3 ] && grep -qE "could not connect|Connection to srt" tx.log; then
     # The answer to the caller was lost, and ffmpeg listens no more once it has sent it.
     say "     $name: no connection, once more"
     tries=$((tries + 1)); whole "$@"
@@ -122,12 +122,55 @@ for s in $PEERS; do
     q="passphrase=dummypassphrase&kmrefreshrate=1000&kmpreannounce=300"
     whole "fffmpeg changes keys, ffmpeg receives" "$FF" ffmpeg caller "$q"
     whole "ffmpeg changes keys, fffmpeg receives" ffmpeg "$FF" caller "$q" tail
+    # one listener, three receivers; the last one comes later
+    port=$((port + 1)); u="srt://127.0.0.1:$port"
+    timeout -k 5 60 "$FF" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$u?mode=listener&max_callers=3" 2> tx.log & p=$!
+    timeout -k 5 60 ffmpeg -v error -nostdin -y -i "$u?connect_timeout=5000" -map 0 -c copy m1.ts 2> m1.log & p1=$!
+    timeout -k 5 60 "$FF" -v error -nostdin -y -i "$u?connect_timeout=5000" -map 0 -c copy m2.ts 2> m2.log & p2=$!
+    sleep 4
+    timeout -k 5 60 ffmpeg -v error -nostdin -y -i "$u" -map 0 -c copy m3.ts 2> m3.log & p3=$!
+    wait $p; r=$?; wait $p1; r=$r$?; wait $p2; r=$r$?; wait $p3; r=$r$?
+    n=$(packets m3.ts); ends() { frames "$1" v | tail -100; }
+    if [ $r = 0000 ] && { [ "$(hash m1.ts)" = "$WANT" ] || [ "$(hash m2.ts)" = "$WANT" ]; } &&
+      for i in 1 2 3; do [ "$(ends m$i.ts)" = "$(ends src.ts)" ] || break; done && [ "$i" = 3 ] && [ "$(ends m3.ts)" = "$(ends src.ts)" ]; then
+      say "ok   fffmpeg serves ffmpeg, fffmpeg and a late ffmpeg: $(packets m1.ts)/ $(packets m2.ts)/ $n"
+    else
+      bad "several callers: exits $r, $(packets m1.ts)/ $(packets m2.ts)/ $n of $(packets src.ts) $(tail -2 tx.log)"
+    fi
+    # both ends call: the other one has an address of its own
+    if sudo ip netns add far 2> ns.log && sudo ip link add near0 type veth peer name far0 netns far 2>> ns.log; then
+      sudo ip addr add 10.99.0.1/24 dev near0; sudo ip link set near0 up
+      sudo ip netns exec far ip addr add 10.99.0.2/24 dev far0; sudo ip netns exec far ip link set far0 up
+      far() { sudo ip netns exec far sudo -u "$USER" timeout -k 5 60 "$@"; }
+      for q in "" "passphrase=dummypassphrase&pbkeylen=32"; do
+        n="rendezvous${q:+, encrypted}"
+        port=$((port + 1)); rm -f got.ts
+        far ffmpeg -v error -nostdin -y -i "srt://10.99.0.1:$port?mode=rendezvous&$q" -map 0 -c copy got.ts 2> rx.log & p=$!
+        sleep 1
+        timeout -k 5 60 "$FF" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "srt://10.99.0.2:$port?mode=rendezvous&$q" 2> tx.log; r=$?
+        wait $p; r=$r$?
+        [ $r = 00 ] && [ "$(hash got.ts)" = "$WANT" ] && say "ok   $n, fffmpeg to ffmpeg: complete" ||
+          bad "$n, fffmpeg to ffmpeg: exits $r, $(packets got.ts)of $(packets src.ts): $(tail -2 tx.log) $(tail -2 rx.log)"
+        port=$((port + 1)); rm -f got.ts
+        timeout -k 5 60 "$FF" -v error -nostdin -y -i "srt://10.99.0.2:$port?mode=rendezvous&$q" -map 0 -c copy got.ts 2> rx.log & p=$!
+        sleep 1
+        far ffmpeg -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "srt://10.99.0.1:$port?mode=rendezvous&$q" 2> tx.log; r=$?
+        wait $p; r=$r$?
+        [ $r = 00 ] && [ "$(frames got.ts v | head -250)" = "$(frames src.ts v | head -250)" ] && say "ok   $n, ffmpeg to fffmpeg: without $(prefix got.ts)" ||
+          bad "$n, ffmpeg to fffmpeg: exits $r, $(packets got.ts)of $(packets src.ts): $(tail -2 tx.log) $(tail -2 rx.log)"
+      done
+      sudo ip link del near0
+    else
+      say "ok   (skipped: no network namespaces here: $(head -1 ns.log))"
+    fi
+    sudo ip netns del far 2> /dev/null
     LOSSY=1
-    for loss in 2 10; do
+    for loss in 2 10 30; do
       if sudo tc qdisc replace dev lo root netem loss $loss% delay 20ms 5ms 2> tc.log; then
-        q="latency=800000"
+        q="latency=800000"; [ $loss = 30 ] && q="latency=4000000"
         whole "$loss % loss, fffmpeg to ffmpeg" "$FF" ffmpeg caller "$q"
         whole "$loss % loss, fffmpeg to fffmpeg" "$FF" "$FF" caller "$q"
+        whole "$loss % loss, fffmpeg to fffmpeg, AES-GCM" "$FF" "$FF" caller "$q&passphrase=dummypassphrase&cryptomode=gcm"
         whole "$loss % loss, ffmpeg to fffmpeg" ffmpeg "$FF" caller "$q" tail
         whole "$loss % loss, ffmpeg to ffmpeg" ffmpeg ffmpeg caller "$q" report
       else

@@ -1,8 +1,14 @@
 //! The encryption of SRT (draft-sharabayko-srt-01, sections 3.2.2 and 6): AES in counter mode
-//! with a stream key, which travels wrapped in a key made from the passphrase.
-use super::packet::be32;
+//! with a stream key, which travels wrapped in a key made from the passphrase. Or AES-GCM,
+//! which also notices changes on the way: the drafts name only its numbers and the 16 bytes
+//! of the tag, the rest (nonce, associated data) was found by looking at packets of libsrt.
+use super::packet::{words, HEADER};
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
+use ghash::{universal_hash::UniversalHash, GHash};
+
+/// What AES-GCM adds to a payload.
+pub const TAG: usize = 16;
 
 /// SHA-1 (FIPS 180-4), for the key derivation only.
 fn sha1(parts: &[&[u8]]) -> [u8; 20] {
@@ -13,9 +19,9 @@ fn sha1(parts: &[&[u8]]) -> [u8; 20] {
     let end = m.len() - 8;
     m[end..].copy_from_slice(&bits.to_be_bytes());
     let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
-    for block in m.chunks_exact(64) {
+    for start in (0..m.len()).step_by(64) {
         let mut w = [0u32; 80];
-        w.iter_mut().zip(block.chunks_exact(4)).for_each(|(w, b)| *w = be32(b, 0));
+        w.iter_mut().zip(words(&m[start..start + 64])).for_each(|(w, b)| *w = b);
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
@@ -34,9 +40,7 @@ fn sha1(parts: &[&[u8]]) -> [u8; 20] {
             *h = h.wrapping_add(v);
         }
     }
-    let mut out = [0; 20];
-    out.chunks_exact_mut(4).zip(h).for_each(|(o, h)| o.copy_from_slice(&h.to_be_bytes()));
-    out
+    std::array::from_fn(|i| h[i / 4].to_be_bytes()[i % 4])
 }
 
 pub fn hmac(key: &[u8], message: &[u8]) -> [u8; 20] {
@@ -162,14 +166,16 @@ pub struct Keys {
     slots: [Option<Key>; 2],
     /// The flag of the key that encrypts: 1 even, 2 odd.
     pub active: u8,
+    /// AES-GCM instead of the counter mode.
+    pub gcm: bool,
 }
 
 const KM_HEADER: usize = 16;
 
 impl Keys {
     /// A new even key of `len` bytes.
-    pub fn generate(len: usize) -> std::io::Result<Keys> {
-        let mut keys = Keys { slots: [None, None], active: 1 };
+    pub fn generate(len: usize, gcm: bool) -> std::io::Result<Keys> {
+        let mut keys = Keys { slots: [None, None], active: 1, gcm };
         keys.renew(1, len, random()?)?;
         Ok(keys)
     }
@@ -202,7 +208,8 @@ impl Keys {
         let Some(first) = keys.first() else { return Vec::new() };
         let len = first.raw.len();
         let flags = self.slots[0].is_some() as u8 | (self.slots[1].is_some() as u8) << 1;
-        let mut out = vec![0x12, 0x20, 0x29, flags, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 4, (len / 4) as u8];
+        let (cipher, auth) = if self.gcm { (4, 1) } else { (2, 0) };
+        let mut out = vec![0x12, 0x20, 0x29, flags, 0, 0, 0, 0, cipher, auth, 2, 0, 0, 0, 4, (len / 4) as u8];
         out.extend_from_slice(&first.salt);
         let Some(kek) = Aes::new(&pbkdf2(passphrase.as_bytes(), &first.salt[8..], 2048, len)) else {
             return Vec::new();
@@ -218,7 +225,8 @@ impl Keys {
         let flags = m[3] & 3;
         let (salt_len, len) = (m[14] as usize * 4, m[15] as usize * 4);
         let size = len * flags.count_ones() as usize + 8;
-        if m[..3] != [0x12, 0x20, 0x29] || flags == 0 || m[8] != 2 || m[9] != 0 || salt_len != 16 {
+        let gcm = m[8..10] == [4, 1];
+        if m[..3] != [0x12, 0x20, 0x29] || flags == 0 || !gcm && m[8..10] != [2, 0] || salt_len != 16 {
             return Err(KeyError::Unknown);
         }
         let rest = message.get(KM_HEADER..KM_HEADER + 16 + size).ok_or(KeyError::Unknown)?;
@@ -237,6 +245,7 @@ impl Keys {
                 *slot = Some(Key { raw, aes, salt });
             }
         }
+        self.gcm = gcm;
         if self.active == 0 {
             self.active = if flags & 1 == 1 { 1 } else { 2 };
         }
@@ -248,29 +257,87 @@ impl Keys {
         self.slots.iter().flatten().next().map_or(0, |k| k.raw.len())
     }
 
-    /// Encrypt or decrypt (the same thing) the payload of packet `seq` with the key `flag`.
-    /// False: there is no such key.
-    pub fn apply(&self, flag: u8, seq: u32, payload: &mut [u8]) -> bool {
-        let Some(Some(key)) = (flag as usize).checked_sub(1).and_then(|i| self.slots.get(i)) else { return false };
-        let mut counter = [0u8; 16];
-        counter[..14].copy_from_slice(&key.salt[..14]);
-        counter[10..14].iter_mut().zip(seq.to_be_bytes()).for_each(|(c, s)| *c ^= s);
+    /// Encrypt a whole packet with the active key.
+    pub fn seal(&self, seq: u32, packet: &mut Vec<u8>) {
+        let Some(key) = self.key(self.active) else { return };
+        let (header, payload) = packet.split_at_mut(HEADER);
+        key.apply(self.gcm, seq, payload);
+        if self.gcm {
+            let tag = key.tag(seq, header, payload);
+            packet.extend_from_slice(&tag);
+        }
+    }
+
+    /// Decrypt a payload. False: there is no such key, or the packet was changed on its way.
+    pub fn open(&self, flag: u8, seq: u32, header: &[u8], payload: &mut Vec<u8>) -> bool {
+        let Some(key) = self.key(flag) else { return false };
+        if self.gcm {
+            let Some(len) = payload.len().checked_sub(TAG) else { return false };
+            let tag = key.tag(seq, header, &payload[..len]);
+            // (in the same time wherever they differ)
+            if payload[len..].iter().zip(tag).fold(0, |d, (a, b)| d | (a ^ b)) != 0 {
+                return false;
+            }
+            payload.truncate(len);
+        }
+        key.apply(self.gcm, seq, payload);
+        true
+    }
+
+    fn key(&self, flag: u8) -> Option<&Key> {
+        self.slots.get((flag as usize).checked_sub(1)?)?.as_ref()
+    }
+}
+
+impl Key {
+    /// The first block of a packet's key stream; the last bytes count.
+    fn counter(&self, gcm: bool, seq: u32) -> [u8; 16] {
+        let mut c = [0u8; 16];
+        let (len, at) = if gcm { (12, 8) } else { (14, 10) };
+        c[..len].copy_from_slice(&self.salt[..len]);
+        c[at..at + 4].iter_mut().zip(seq.to_be_bytes()).for_each(|(c, s)| *c ^= s);
+        c
+    }
+
+    /// Encrypt or decrypt, which is the same thing.
+    fn apply(&self, gcm: bool, seq: u32, payload: &mut [u8]) {
+        let counter = self.counter(gcm, seq);
+        // (block 1 of GCM is for the tag)
+        let first = if gcm { 2 } else { 0 };
         let mut stream = [aes::Block::default(); 16];
         for (n, part) in payload.chunks_mut(16 * 16).enumerate() {
             for (i, b) in stream.iter_mut().enumerate() {
                 b.copy_from_slice(&counter);
-                b[14..].copy_from_slice(&((n * 16 + i) as u16).to_be_bytes());
+                b[14..].copy_from_slice(&((first + n * 16 + i) as u16).to_be_bytes());
             }
             let used = part.len().div_ceil(16);
-            key.aes.encrypt(&mut stream[..used]);
+            self.aes.encrypt(&mut stream[..used]);
             part.iter_mut().zip(stream.iter().flatten()).for_each(|(p, k)| *p ^= k);
         }
-        true
+    }
+
+    /// The tag of AES-GCM (SP 800-38D) over the header of the packet, as it was when the
+    /// packet was sent for the first time, and the encrypted payload.
+    fn tag(&self, seq: u32, header: &[u8], sealed: &[u8]) -> [u8; TAG] {
+        let mut header: [u8; HEADER] = std::array::from_fn(|i| header.get(i).copied().unwrap_or(0));
+        header[4] &= !(1 << 2);
+        let mut b = [aes::Block::default(), aes::Block::default()];
+        b[1].copy_from_slice(&self.counter(true, seq));
+        b[1][15] = 1;
+        self.aes.encrypt(&mut b);
+        let mut h = GHash::new(&b[0]);
+        h.update_padded(&header);
+        h.update_padded(sealed);
+        let bits = |n: usize| (n as u64 * 8).to_be_bytes();
+        h.update_padded(&[bits(HEADER), bits(sealed.len())].concat());
+        let h = h.finalize();
+        std::array::from_fn(|i| h[i] ^ b[1][i])
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::packet::{be32, data, mark_retransmitted};
     use super::*;
 
     fn hex(b: &[u8]) -> String {
@@ -306,29 +373,59 @@ mod tests {
 
     #[test]
     fn keys_travel_and_change() {
-        for len in [16, 24, 32] {
-            let mut tx = Keys::generate(len).unwrap();
+        for (len, gcm) in [16, 24, 32].into_iter().flat_map(|l| [(l, false), (l, true)]) {
+            let mut tx = Keys::generate(len, gcm).unwrap();
             let mut rx = Keys::default();
             assert_eq!(rx.read(&tx.message("a passphrase"), "another one"), Err(KeyError::WrongPassphrase));
             rx.read(&tx.message("a passphrase"), "a passphrase").unwrap();
+            assert_eq!(rx.gcm, gcm);
             let check = |tx: &Keys, rx: &Keys, flag: u8| {
+                assert_eq!(tx.active, flag);
                 let plain: Vec<u8> = (0..1316u32).map(|i| i as u8).collect();
-                let mut b = plain.clone();
-                assert!(tx.apply(flag, 0x7fff_fff0, &mut b) && b != plain);
-                assert!(rx.apply(flag, 0x7fff_fff0, &mut b) && b == plain);
+                let mut b = data(0x7fff_fff0, 5, flag, 6, 7, &plain);
+                tx.seal(0x7fff_fff0, &mut b);
+                assert!(b[HEADER..HEADER + 1316] != plain && b.len() == HEADER + 1316 + gcm as usize * TAG);
+                mark_retransmitted(&mut b);
+                let mut p = b[HEADER..].to_vec();
+                assert!(rx.open(flag, 0x7fff_fff0, &b[..HEADER], &mut p) && p == plain);
+                // one bit
+                b[HEADER + 9] ^= 4;
+                assert_eq!(rx.open(flag, 0x7fff_fff0, &b[..HEADER], &mut b[HEADER..].to_vec()), !gcm);
             };
             check(&tx, &rx, 1);
             tx.prepare_next().unwrap();
             rx.read(&tx.message("a passphrase"), "a passphrase").unwrap();
             tx.switch();
-            assert_eq!((tx.active, rx.active, rx.key_len()), (2, 1, len));
-            check(&tx, &rx, 1);
+            assert_eq!((rx.active, rx.key_len()), (1, len));
             check(&tx, &rx, 2);
+            tx.switch();
+            check(&tx, &rx, 1);
+            tx.switch();
             tx.forget_old();
-            assert!(!tx.apply(1, 0, &mut [0]) && tx.apply(2, 0, &mut [0]));
+            assert!(tx.key(1).is_none() && tx.key(2).is_some());
         }
-        for junk in [&[][..], &[0; 80], &Keys::generate(16).unwrap().message("a passphrase")[..50]] {
+        for junk in [&[][..], &[0; 80], &Keys::generate(16, false).unwrap().message("a passphrase")[..50]] {
             assert_eq!(Keys::default().read(junk, "a passphrase"), Err(KeyError::Unknown));
         }
+    }
+
+    /// A key message and a packet of libsrt 1.5.4 (cryptomode=2), caught on their way.
+    #[test]
+    fn a_packet_of_another_implementation() {
+        let bytes = |h: &str| -> Vec<u8> {
+            (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+        };
+        let km = "122029010000000004010200000004043c65a0f0219b42e8f8b3fc33d233ed4b\
+                  f60a2e684fa3540f03265f080aa236f9f1a473cba3e7c1f3";
+        let packet =
+            "117907e8c80000010016fe3d1d7a6866cb4051a399110ce10f17bac755ba8bc2abea27c1ff68467b7e6a1c524ec98327ded566c0";
+        let mut keys = Keys::default();
+        keys.read(&bytes(km), "correcthorse").unwrap();
+        let (header, payload) = (bytes(&packet[..32]), bytes(&packet[32..]));
+        let mut p = payload.clone();
+        assert!(keys.open(1, be32(&header, 0), &header, &mut p));
+        assert!(p.len() == 20 && p.iter().all(|b| *b == p[0] && b.is_ascii_uppercase()), "{p:?}");
+        assert!(!keys.open(1, be32(&header, 0) + 1, &header, &mut payload.clone()));
+        assert!(!keys.open(1, be32(&header, 0), &header, &mut payload[..15].to_vec()));
     }
 }

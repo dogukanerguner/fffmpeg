@@ -35,10 +35,6 @@ pub struct Totals {
 pub struct Sender {
     peer_id: u32,
     start: Instant,
-    payload: usize,
-    /// Data that does not fill a packet yet, and since when it waits.
-    partial: Vec<u8>,
-    partial_since: Instant,
     /// The packets from `base` on: sent ones that are not acknowledged, then new ones.
     store: VecDeque<Stored>,
     base: u32,
@@ -47,7 +43,10 @@ pub struct Sender {
     message: u32,
     own_window: usize,
     peer_window: usize,
-    progress: Instant,
+    /// When the peer last confirmed something (or could have begun to).
+    pub progress: Instant,
+    /// So many packets may be kept (`sndbuf`).
+    room: usize,
     pub keys: Option<Keys>,
     passphrase: String,
     encrypted: u64,
@@ -77,9 +76,6 @@ impl Sender {
         Sender {
             peer_id,
             start,
-            payload: o.payload,
-            partial: Vec::with_capacity(o.payload),
-            partial_since: now,
             store: VecDeque::new(),
             base: isn & 0x7fff_ffff,
             sent: 0,
@@ -87,6 +83,7 @@ impl Sender {
             own_window: o.window,
             peer_window: peer_window as usize,
             progress: now,
+            room: o.send_window,
             keys,
             passphrase: o.passphrase.clone().unwrap_or_default(),
             encrypted: 0,
@@ -104,46 +101,29 @@ impl Sender {
 
     /// Room for more?
     pub fn ready(&self) -> bool {
-        self.store.len() - self.sent < WAITING
+        self.store.len() - self.sent < WAITING && self.store.len() < self.room
     }
 
     /// Everything has arrived (or was given up).
     pub fn idle(&self) -> bool {
-        self.store.is_empty() && self.partial.is_empty()
+        self.store.is_empty()
     }
 
-    /// Take data, up to what fills a packet.
-    pub fn write(&mut self, data: &[u8], now: Instant) -> usize {
-        if self.partial.is_empty() {
-            self.partial_since = now;
-        }
-        let n = data.len().min(self.payload - self.partial.len());
-        self.partial.extend_from_slice(&data[..n]);
-        if self.partial.len() == self.payload {
-            self.finish_packet(now);
-        }
-        n
-    }
-
-    /// What was written goes out, though the packet is not full.
-    pub fn finish_packet(&mut self, now: Instant) {
-        if self.partial.is_empty() {
-            return;
-        }
+    /// Take the payload of a packet.
+    pub fn push(&mut self, payload: &[u8], now: Instant) {
         let seq = seq_add(self.base, self.store.len() as u32);
         let time = now.saturating_duration_since(self.start).as_micros() as u32;
         let key = self.keys.as_ref().map_or(0, |k| k.active);
-        let mut packet = packet::data(seq, self.message, key, time, self.peer_id, &self.partial);
+        let mut packet = packet::data(seq, self.message, key, time, self.peer_id, payload);
         if let Some(k) = &self.keys {
-            k.apply(key, seq, &mut packet[packet::HEADER..]);
+            k.seal(seq, &mut packet);
             self.encrypted += 1;
         }
         self.message = match self.message + 1 {
             m if m >> 26 == 0 => m,
             _ => 1,
         };
-        self.measured.1 += (self.partial.len() + OVERHEAD) as u64;
-        self.partial.clear();
+        self.measured.1 += (payload.len() + OVERHEAD) as u64;
         self.store.push_back(Stored { packet, at: now, sent: None, again: false, resent: false });
     }
 
@@ -217,11 +197,21 @@ impl Sender {
         }
     }
 
+    /// The way to the peer is slower than the stream: forget what is older than it may be, as
+    /// if it was lost.
+    pub fn catch_up(&mut self, now: Instant) {
+        let limit = self.limit.unwrap_or(Duration::from_secs(1));
+        while self.store.front().is_some_and(|p| now.saturating_duration_since(p.at) > limit) {
+            self.store.pop_front();
+            self.totals.packets += (self.sent == 0) as u64;
+            self.sent = self.sent.saturating_sub(1);
+            self.base = seq_add(self.base, 1);
+            self.totals.dropped += 1;
+        }
+    }
+
     /// Send what is due. `rto`: after this time an answer should have come.
     pub fn pump(&mut self, now: Instant, rto: Duration, send: &mut dyn FnMut(&[u8])) {
-        if !self.partial.is_empty() && now.saturating_duration_since(self.partial_since) > Duration::from_millis(20) {
-            self.finish_packet(now);
-        }
         self.change_keys(now);
         if let Some((message, at)) = &mut self.news {
             if now.saturating_duration_since(*at) >= rto {

@@ -1,7 +1,9 @@
 //! SRT URLs and options, with ffmpeg's names, units and defaults.
+use super::crypto::TAG;
 use crate::log::warning;
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::{redact, Error, Options, Result};
+use std::net::IpAddr;
 use std::time::Duration;
 
 /// The largest payload: an Ethernet frame less the headers of IP, UDP and SRT.
@@ -14,6 +16,13 @@ const HEADERS: usize = 44;
 pub enum Mode {
     Caller,
     Listener,
+    Rendezvous,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Crypto {
+    Ctr,
+    Gcm,
 }
 
 #[derive(Clone, PartialEq)]
@@ -21,9 +30,17 @@ pub struct SrtOptions {
     pub host: String,
     pub port: u16,
     pub mode: Mode,
+    /// Where a rendezvous is; `None`: any address, the port of the peer.
+    pub local_addr: Option<IpAddr>,
+    pub local_port: Option<u16>,
+    pub ipv6_only: Option<bool>,
+    /// A listener that sends can have several.
+    pub max_callers: usize,
     pub passphrase: Option<String>,
     /// Bytes; `None`: what the peer uses, or 16.
     pub key_len: Option<usize>,
+    /// `None`: a listener takes what the caller has, others use the counter mode.
+    pub crypto: Option<Crypto>,
     pub enforced_encryption: bool,
     pub stream_id: String,
     pub rcv_latency: Duration,
@@ -35,6 +52,10 @@ pub struct SrtOptions {
     pub mss: usize,
     /// Packets that may be on their way.
     pub window: usize,
+    /// Packets that may be kept until the peer has them (`sndbuf`).
+    pub send_window: usize,
+    /// Packets behind a gap before it is reported, at most; `None`: learned as a time.
+    pub loss_max_ttl: Option<usize>,
     /// Bytes per second: 0 is relative to the input, `None` as fast as possible.
     pub max_bw: Option<u64>,
     pub input_bw: u64,
@@ -87,8 +108,13 @@ impl SrtOptions {
             host: host.to_string(),
             port,
             mode: Mode::Caller,
+            local_addr: None,
+            local_port: None,
+            ipv6_only: None,
+            max_callers: 1,
             passphrase: None,
             key_len: None,
+            crypto: None,
             enforced_encryption: true,
             stream_id: String::new(),
             rcv_latency: Duration::from_millis(120),
@@ -99,6 +125,8 @@ impl SrtOptions {
             payload: TS_PAYLOAD,
             mss: 1500,
             window: 8192,
+            send_window: 8192,
+            loss_max_ttl: None,
             max_bw: None,
             input_bw: 0,
             overhead: 25,
@@ -122,11 +150,27 @@ impl SrtOptions {
         for (k, v, in_url) in given.chain(in_url) {
             o.set(k, v.trim(), in_url, name)?;
         }
-        if o.host.is_empty() && o.mode == Mode::Caller {
+        if o.host.is_empty() && o.mode != Mode::Listener {
             return Err(bad("a host to call is required (or mode=listener)".into()));
+        }
+        if o.max_callers > 1 && o.mode != Mode::Listener {
+            return Err(bad("max_callers is for mode=listener".into()));
         }
         if o.payload + HEADERS > o.mss {
             return Err(bad(format!("payload_size {} does not fit packets of {} bytes (mss)", o.payload, o.mss)));
+        }
+        if o.passphrase.is_some() && o.payload + HEADERS + TAG > o.mss {
+            match (o.crypto, o.mode) {
+                (Some(Crypto::Gcm), _) => {
+                    return Err(bad(format!(
+                        "payload_size {} leaves no room for the tag of AES-GCM (16 bytes)",
+                        o.payload
+                    )))
+                }
+                // (the caller may want it)
+                (None, Mode::Listener) => o.payload = o.mss - HEADERS - TAG,
+                _ => {}
+            }
         }
         o.key_announce = o.key_announce.min(o.key_refresh.saturating_sub(1) / 2);
         if let Some(p) = &o.passphrase {
@@ -155,7 +199,7 @@ impl SrtOptions {
                 self.mode = match v {
                     "caller" | "0" => Mode::Caller,
                     "listener" | "1" => Mode::Listener,
-                    "rendezvous" | "2" => return missing("the rendezvous mode"),
+                    "rendezvous" | "2" => Mode::Rendezvous,
                     _ => return Err(invalid()),
                 }
             }
@@ -174,6 +218,20 @@ impl SrtOptions {
                     _ => return Err(invalid()),
                 }
             }
+            "cryptomode" => {
+                self.crypto = match v {
+                    "auto" | "0" => None,
+                    "ctr" | "1" => Some(Crypto::Ctr),
+                    "gcm" | "2" => Some(Crypto::Gcm),
+                    _ => return Err(invalid()),
+                }
+            }
+            "max_callers" => {
+                self.max_callers = int()?.try_into().ok().filter(|n| (1..=1000).contains(n)).ok_or_else(invalid)?
+            }
+            "localaddr" => self.local_addr = Some(v.parse().map_err(|_| invalid())?),
+            "localport" => self.local_port = Some(v.parse().ok().filter(|p| *p != 0).ok_or_else(invalid)?),
+            "ipv6only" => self.ipv6_only = some()?.map(|n| n != 0),
             "enforced_encryption" => self.enforced_encryption = flag()?,
             "streamid" | "srt_streamid" => {
                 if v.len() > 512 {
@@ -217,6 +275,12 @@ impl SrtOptions {
                     self.window = (n as usize / (1500 - 28)).clamp(32, 1 << 20);
                 }
             }
+            "sndbuf" => {
+                if let Some(n) = some()? {
+                    self.send_window = (n as usize / (1500 - 28)).clamp(32, 1 << 20);
+                }
+            }
+            "lossmaxttl" => self.loss_max_ttl = some()?.map(|n| n as usize),
             "maxbw" => self.max_bw = some()?,
             "inputbw" => self.input_bw = some()?.unwrap_or(0),
             "oheadbw" => self.overhead = some()?.unwrap_or(25).clamp(5, 100),
@@ -242,8 +306,7 @@ impl SrtOptions {
             "messageapi" if !flag()? => return missing("the buffer mode (messageapi=0)"),
             "tsbpd" if !flag()? => return missing("delivery without timestamps (tsbpd=0)"),
             "packetfilter" if !v.is_empty() => return missing("the packet filter (FEC)"),
-            // No separate send buffer; losses are always reported at once.
-            "messageapi" | "tsbpd" | "packetfilter" | "sndbuf" | "lossmaxttl" => {}
+            "messageapi" | "tsbpd" | "packetfilter" => {}
             _ if in_url => warning!("{name}: unknown srt option '{k}' ignored"),
             // (the dictionary also has the options of the format)
             _ => {}
@@ -291,7 +354,8 @@ mod tests {
         assert_eq!((o.host.as_str(), o.port, o.mode, o.key_len), ("host", 9000, Mode::Listener, Some(32)));
         assert_eq!(o.passphrase.as_deref(), Some("a long secret!"));
         assert_eq!((o.rcv_latency, o.peer_latency), (Duration::from_millis(200), Duration::from_millis(200)));
-        assert_eq!((o.connect_timeout, o.payload), (Duration::from_millis(500), 1456));
+        // (room for the tag, if the caller wants AES-GCM)
+        assert_eq!((o.connect_timeout, o.payload), (Duration::from_millis(500), 1440));
         let o = parse("srt://[::1]:9000?streamid=#!::r=a/b,m=publish", &[("latency", "-1")]).unwrap();
         assert_eq!((o.host.as_str(), o.stream_id.as_str()), ("::1", "#!::r=a/b,m=publish"));
         assert_eq!((o.rcv_latency, o.payload), (Duration::from_millis(120), 1316));
@@ -301,7 +365,11 @@ mod tests {
             "srt://host:0",
             "srt://:9000",
             "srt://h:1?mode=x",
-            "srt://h:1?mode=rendezvous",
+            "srt://:1?mode=rendezvous",
+            "srt://h:1?max_callers=2",
+            "srt://h:1?mode=listener&max_callers=0",
+            "srt://h:1?cryptomode=3",
+            "srt://h:1?cryptomode=2&passphrase=0123456789&payload_size=1450",
             "srt://h:1?transtype=file",
             "srt://h:1?passphrase=short",
             "srt://h:1?pbkeylen=17",
