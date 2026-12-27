@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with: {path: v030, ref: v0.3.0}
       - uses: actions/checkout@v4
-        with: {path: main, ref: 6d5ea4f}
+        with: {path: main, ref: 6d5ea4f9bc3a04466ddc4c270894a26a33ed80a2}
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg nasm
       - uses: actions/cache@v4
