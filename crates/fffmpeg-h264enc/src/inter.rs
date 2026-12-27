@@ -358,6 +358,18 @@ impl<'a> MbEnc<'a> {
         if dry && sad8.iter().any(|&s| s > zs4.saturating_mul(f.p.skip_limit)) {
             return 15;
         }
+        let mut alive = 15;
+        if dry && !t8 {
+            if sad8.iter().all(|&s| s <= zq) {
+                return 0;
+            }
+            // SAFETY: as above.
+            alive =
+                unsafe { pixel::alive_quads(self.src[0], self.ss, self.rec[0], self.rs, f.qt.dead4[self.qp as usize]) };
+            if alive == 0 {
+                return 0;
+            }
+        }
         // The quantised blocks in raster order, for the reconstruction.
         let mut levels = Al([[0i16; 64]; 4]);
         let mut count = [0u8; 16];
@@ -393,7 +405,7 @@ impl<'a> MbEnc<'a> {
         } else {
             for b in 0..4 {
                 let mut score = 0;
-                if sad8[b] <= zq {
+                if sad8[b] <= zq || alive & (1 << b) == 0 {
                     if !dry {
                         md.luma[64 * b..64 * b + 64].fill(0);
                     }

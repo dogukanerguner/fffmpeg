@@ -275,6 +275,55 @@ impl Kernels for Avx2 {
     }
 }
 
+/// `scalar::alive_quads`.
+///
+/// # Safety
+/// AVX2 is available; both blocks are valid for 16 rows of 16 samples.
+#[target_feature(enable = "avx2")]
+pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize, limit: [i16; 3]) -> u8 {
+    let core = |d: [__m256i; 4]| {
+        let (a, b) = (_mm256_add_epi16(d[0], d[3]), _mm256_sub_epi16(d[0], d[3]));
+        let (e, f) = (_mm256_add_epi16(d[1], d[2]), _mm256_sub_epi16(d[1], d[2]));
+        [
+            _mm256_add_epi16(a, e),
+            _mm256_add_epi16(_mm256_add_epi16(b, b), f),
+            _mm256_sub_epi16(a, e),
+            _mm256_sub_epi16(b, _mm256_add_epi16(f, f)),
+        ]
+    };
+    // Limits along a column of coefficients, with an even and an odd row frequency.
+    let l = |a: i16, b: i16| _mm256_set1_epi32((b as i32) << 16 | a as i32);
+    let limits = [l(limit[0], limit[1]), l(limit[1], limit[2])];
+    let mut out = 0;
+    for half in 0..2 {
+        let mut any = _mm256_setzero_si256();
+        for y in [8 * half, 8 * half + 4] {
+            // SAFETY: sixteen samples of each of the rows are readable per the caller.
+            let row =
+                |k: usize| unsafe { _mm256_sub_epi16(wide16(src.add((y + k) * ss)), wide16(pred.add((y + k) * ps))) };
+            let r = core([row(0), row(1), row(2), row(3)]);
+            // Transpose the four blocks: register `k` gets the columns `k`.
+            let (t0, t1) = (_mm256_unpacklo_epi16(r[0], r[1]), _mm256_unpackhi_epi16(r[0], r[1]));
+            let (t2, t3) = (_mm256_unpacklo_epi16(r[2], r[3]), _mm256_unpackhi_epi16(r[2], r[3]));
+            let (u0, u1) = (_mm256_unpacklo_epi32(t0, t2), _mm256_unpackhi_epi32(t0, t2));
+            let (v0, v1) = (_mm256_unpacklo_epi32(t1, t3), _mm256_unpackhi_epi32(t1, t3));
+            let c = core([
+                _mm256_unpacklo_epi64(u0, v0),
+                _mm256_unpackhi_epi64(u0, v0),
+                _mm256_unpacklo_epi64(u1, v1),
+                _mm256_unpackhi_epi64(u1, v1),
+            ]);
+            let even = _mm256_max_epi16(_mm256_abs_epi16(c[0]), _mm256_abs_epi16(c[2]));
+            let odd = _mm256_max_epi16(_mm256_abs_epi16(c[1]), _mm256_abs_epi16(c[3]));
+            any = _mm256_or_si256(any, _mm256_cmpgt_epi16(even, limits[0]));
+            any = _mm256_or_si256(any, _mm256_cmpgt_epi16(odd, limits[1]));
+        }
+        let m = _mm256_movemask_epi8(any) as u32;
+        out |= ((m & 0xffff != 0) as u8 | ((m >> 16 != 0) as u8) << 1) << (2 * half);
+    }
+    out
+}
+
 /// `scalar::satd_intra`.
 ///
 /// # Safety

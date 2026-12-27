@@ -290,6 +290,53 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
     }
 }
 
+/// # Safety
+/// As `scalar::alive_quads`.
+#[inline(always)]
+pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize, limit: [i16; 3]) -> u8 {
+    // SAFETY: every load covers 16 samples of a row the caller vouches for.
+    unsafe {
+        let core = |d: [int16x8_t; 4]| {
+            let (a, b) = (vaddq_s16(d[0], d[3]), vsubq_s16(d[0], d[3]));
+            let (e, f) = (vaddq_s16(d[1], d[2]), vsubq_s16(d[1], d[2]));
+            [vaddq_s16(a, e), vaddq_s16(vaddq_s16(b, b), f), vsubq_s16(a, e), vsubq_s16(b, vaddq_s16(f, f))]
+        };
+        // Limits along a column of coefficients, with an even and an odd row frequency.
+        let l = |a: i16, b: i16| vreinterpretq_s16_s32(vdupq_n_s32((b as i32) << 16 | a as i32));
+        let limits = [l(limit[0], limit[1]), l(limit[1], limit[2])];
+        let beyond = |d: [int16x8_t; 4]| {
+            let r = core(d);
+            let (t0, t1) = (vtrn1q_s16(r[0], r[1]), vtrn2q_s16(r[0], r[1]));
+            let (t2, t3) = (vtrn1q_s16(r[2], r[3]), vtrn2q_s16(r[2], r[3]));
+            let w = |v| vreinterpretq_s32_s16(v);
+            let c = core([
+                vreinterpretq_s16_s32(vtrn1q_s32(w(t0), w(t2))),
+                vreinterpretq_s16_s32(vtrn1q_s32(w(t1), w(t3))),
+                vreinterpretq_s16_s32(vtrn2q_s32(w(t0), w(t2))),
+                vreinterpretq_s16_s32(vtrn2q_s32(w(t1), w(t3))),
+            ]);
+            let even = vmaxq_s16(vabsq_s16(c[0]), vabsq_s16(c[2]));
+            let odd = vmaxq_s16(vabsq_s16(c[1]), vabsq_s16(c[3]));
+            vorrq_u16(vcgtq_s16(even, limits[0]), vcgtq_s16(odd, limits[1]))
+        };
+        let mut out = 0;
+        for half in 0..2 {
+            let mut any = [vdupq_n_u16(0); 2];
+            for y in [8 * half, 8 * half + 4] {
+                let d = [0, 1, 2, 3]
+                    .map(|k| sub_row::<16>(vld1q_u8(src.add((y + k) * ss)), vld1q_u8(pred.add((y + k) * ps))));
+                for i in 0..2 {
+                    any[i] = vorrq_u16(any[i], beyond([d[0][i], d[1][i], d[2][i], d[3][i]]));
+                }
+            }
+            for i in 0..2 {
+                out |= ((vmaxvq_u16(any[i]) != 0) as u8) << (2 * half + i);
+            }
+        }
+        out
+    }
+}
+
 /// The transform of the four lanes of each half, lowest frequency first.
 #[inline(always)]
 unsafe fn horizontal4(v: int16x8_t) -> int16x8_t {

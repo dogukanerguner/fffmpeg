@@ -412,6 +412,22 @@ pub mod scalar {
         }
     }
 
+    /// Which 8x8 quadrants (bit `q`) of the 16x16 residual have a 4x4 transform coefficient
+    /// beyond `limit`: see `QuantTables::dead4`.
+    ///
+    /// # Safety
+    /// Both blocks must be valid for 16 rows of 16 samples.
+    pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize, limit: [i16; 3]) -> u8 {
+        (0..4).fold(0, |m, q| {
+            let (x, y) = (8 * (q & 1), 8 * (q >> 1));
+            let mut c = [0i16; 64];
+            // SAFETY: a quarter of the caller's blocks; `c` holds 64 values.
+            unsafe { sub_dct4x4(src.add(y * ss + x), ss, pred.add(y * ps + x), ps, c.as_mut_ptr()) };
+            let alive = c.iter().enumerate().any(|(i, c)| c.abs() > limit[(i & 1) + (i >> 2 & 1)]);
+            m | (alive as u8) << q
+        })
+    }
+
     /// Halve two rows: every output sample is the rounded mean of a 2x2 square.
     pub fn halve_rows(dst: &mut [u8], a: &[u8], b: &[u8]) {
         for (x, d) in dst.iter_mut().enumerate() {
@@ -671,6 +687,25 @@ pub unsafe fn sub_dct4(src: *const u8, ss: usize, pred: *const u8, ps: usize, ou
 pub unsafe fn sub_dct4x4(src: *const u8, ss: usize, pred: *const u8, ps: usize, out: *mut i16) {
     // SAFETY: same contract.
     unsafe { simd::sub_dct4x4(src, ss, pred, ps, out) }
+}
+
+/// See [`scalar::alive_quads`].
+///
+/// # Safety
+/// As [`scalar::alive_quads`].
+#[inline(always)]
+pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize, limit: [i16; 3]) -> u8 {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            return crate::pixel_avx2::alive_quads(src, ss, pred, ps, limit);
+        }
+        #[cfg(target_arch = "aarch64")]
+        return simd::alive_quads(src, ss, pred, ps, limit);
+        #[allow(unreachable_code)]
+        scalar::alive_quads(src, ss, pred, ps, limit)
+    }
 }
 
 /// See [`scalar::halve_rows`].
@@ -1029,6 +1064,26 @@ mod tests {
                 let (a, b) = (a.as_ptr().add(seed as usize % 40), b.as_ptr().add(65));
                 let want = [0, 8, 64 * 8, 64 * 8 + 8].map(|o| scalar::sad(a.add(o), 64, b.add(o), 64, 8, 8));
                 assert_eq!(sad_quads(a, 64, b, 64), want);
+                // A little noise with a stronger block somewhere, as after a good prediction.
+                let mut c: Vec<u8> = std::slice::from_raw_parts(a, 64 * 16).to_vec();
+                for (i, c) in c.iter_mut().enumerate() {
+                    let near = (i % 64) / 4 == seed as usize % 4 && i / 256 == seed as usize / 4 % 4;
+                    *c = c.saturating_add(r[i % 64] % if near { 24 } else { 6 });
+                }
+                let t = crate::transform::quant_tables();
+                for qp in 0..52u32 {
+                    let limit = t.dead4[qp as usize];
+                    let got = alive_quads(a, 64, c.as_ptr(), 64, limit);
+                    assert_eq!(got, scalar::alive_quads(a, 64, c.as_ptr(), 64, limit), "qp {qp}");
+                    // The limits are those of the quantiser.
+                    let (mf, shift) = (&t.mf4[(qp % 6) as usize], 15 + qp / 6);
+                    for q in 0..4 {
+                        let (o, mut l) = (8 * (q & 1) + 64 * 8 * (q >> 1), [0; 64]);
+                        let quant = Quant { mf, bias: (1 << shift) / 4, shift };
+                        let (_, mask) = residual4::<false>(a.add(o), 64, c.as_ptr().add(o), 64, &mut l, quant);
+                        assert_eq!(got >> q & 1 != 0, mask != 0, "qp {qp}");
+                    }
+                }
             }
         }
     }
