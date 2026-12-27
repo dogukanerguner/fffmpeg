@@ -31,7 +31,7 @@ permissions:
 
 concurrency:
   group: bench-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,7 +40,6 @@ jobs:
   bench:
     name: bench (${{ matrix.arch }})
     if: github.event.inputs.probe != 'true'
-    continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -107,7 +106,6 @@ jobs:
   h264-probe:
     name: h264 probe (x86_64)
     if: github.event.inputs.probe == 'true'
-    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -121,10 +119,7 @@ jobs:
       - name: Probe
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
-          AB_MAIN: "1"
-          AB_V3: "1"
-          AB_PGO: "1"
-        run: bash scripts/h264_ab.sh probe-out "$RUNS" || true
+        run: bash scripts/h264_probe.sh probe-out "$RUNS"
       - name: Report
         if: always()
         run: cat probe-out/report.md >> "$GITHUB_STEP_SUMMARY" || true
