@@ -90,7 +90,8 @@ pub struct Params {
     pub hpel_sad: bool,
     /// B partitions use a list when its 16x16 cost is within this many 64ths of the better one's.
     pub list_slack: u32,
-    /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost.
+    /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost
+    /// (0: never).
     pub rect_slack: u32,
     /// Partitions are only searched when the 16x16 cost is above this many lambdas, in P
     /// and in B pictures: below there is nothing for their extra bits to gain.
@@ -112,6 +113,9 @@ pub struct Params {
     pub skip_sad: u32,
     /// ... of the macroblock when its decimation score is below this.
     pub skip_score: u32,
+    /// It gives up at once when the SAD of an 8x8 block is this many times the one that surely
+    /// quantises to zero.
+    pub skip_limit: u32,
     /// How much of the mode decision is made by rate-distortion cost (with `rd`):
     /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
     /// transform sizes; 3 also the motion vectors.
@@ -513,34 +517,39 @@ impl Params {
                 MeMethod::Umh,
                 MeMethod::Umh,
             ][pi],
-            me_range: [4, 16, 16, 16, 16, 16, 16, 16, 24, 24][pi],
+            me_range: [8, 16, 16, 16, 16, 16, 16, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
             part_quick: pi < 6,
             hpel_sad: pi < 6,
-            list_slack: if pi < 5 {
+            list_slack: if pi == 1 {
+                64
+            } else if pi < 5 {
                 77
             } else if pi == 5 {
                 96
             } else {
                 1 << 20
             },
-            rect_slack: if pi < 6 { 66 } else { 72 },
+            rect_slack: [0, 0, 66, 66, 66, 66, 72, 72, 72, 72][pi],
             me_wide: [255, 255, 12, 10, 8, 8, 6, 4, 4, 4][pi],
-            p8x8: pi >= 1,
+            p8x8: true,
             i4x4: true,
             i8x8: true,
             b8x8: pi >= 1,
             trellis: [0, 0, 0, 0, 1, 1, 1, 2, 2, 2][pi],
             part_min: match pi {
+                0 => [400, 24],
+                1 => [300, 300],
                 2 => [200, 200],
                 5 => [100, 100],
                 _ => [0, 24],
             },
             rd_near: if pi == 5 { 16 } else { 8 },
-            i8_min: if pi == 2 { 200 } else { 0 },
-            i4_min: if (2..6).contains(&pi) { Some(600) } else { None },
+            i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
+            i4_min: if (1..6).contains(&pi) { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
             skip_sad: if pi < 2 { 3 } else { 1 },
+            skip_limit: if pi < 2 { 8 } else { u32::MAX },
             skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
             deblock_alpha: 0,

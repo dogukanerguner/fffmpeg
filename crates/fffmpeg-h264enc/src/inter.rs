@@ -337,6 +337,9 @@ impl<'a> MbEnc<'a> {
         // SAD of the four 8x8 quadrants: small ones are known to quantise to nothing.
         // SAFETY: the macroblock is inside both planes.
         let sad8 = unsafe { pixel::sad_quads(self.src[0], self.ss, self.rec[0], self.rs) };
+        if dry && sad8.iter().any(|&s| s > zs4.saturating_mul(f.p.skip_limit)) {
+            return 15;
+        }
         // The quantised blocks in raster order, for the reconstruction.
         let mut levels = Al([[0i16; 64]; 4]);
         let mut count = [0u8; 16];
@@ -703,7 +706,7 @@ impl<'a> MbEnc<'a> {
             // Blocks may prefer another picture than the whole macroblock does.
             let each = nref > 1 && p.rd_level >= 2;
             // Only the best candidate counts: one that has lost need not be finished.
-            let one = p.rd_level < 2 && p.rect_slack >= 64;
+            let one = p.rd_level < 2;
             let mut m8 = Motion { part: PART_8X8, cost: lambda * (5 + 4), ..best };
             for i in 0..4 {
                 let (x4, y4, w4, h4) = part_geom(PART_8X8, i);
@@ -723,7 +726,7 @@ impl<'a> MbEnc<'a> {
                     }
                 }
                 m8.cost += bp;
-                if one && m8.cost as u64 * 64 >= best.cost as u64 * p.rect_slack as u64 {
+                if one && m8.cost as u64 * 64 >= best.cost as u64 * p.rect_slack.max(64) as u64 {
                     m8.cost = u32::MAX;
                     break;
                 }
@@ -1286,6 +1289,8 @@ impl<'a> MbEnc<'a> {
         let lists = [0, 1].map(|l| lbest[l].3 as u64 * 64 <= least as u64 * f.p.list_slack as u64);
         if f.p.b8x8 && best.cost > lambda * f.p.part_min[1] {
             let mv16 = [lbest[0].1, lbest[1].1];
+            // As in P pictures; a few more stay candidates when several are compared.
+            let give_up = if f.p.rd_level < 2 { f.p.rect_slack.max(64) } else { 80 };
             let mut m8 = Motion { part: PART_8X8, cost: lambda * 8, ..Default::default() };
             let mut mvs8 = [[[0i16; 2]; 4]; 2];
             for i in 0..4 {
@@ -1293,7 +1298,7 @@ impl<'a> MbEnc<'a> {
                     self.b_partition(&mut m8, i, refs, rbits, [&[mv16[0]], &[mv16[1]]], lists, Some((&direct, &d8)));
                 m8.cost += c;
                 (mvs8[0][i], mvs8[1][i]) = (mvs[0], mvs[1]);
-                if m8.cost >= best.cost + best.cost / 4 {
+                if m8.cost as u64 * 64 >= best.cost as u64 * give_up as u64 {
                     m8.cost = u32::MAX;
                     break;
                 }
