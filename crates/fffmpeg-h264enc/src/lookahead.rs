@@ -223,8 +223,7 @@ impl Search<'_> {
     #[inline(always)]
     unsafe fn try_all<const N: usize>(&self, best: &mut ([i32; 2], u32), v: [[i32; 2]; N]) {
         // SAFETY: guaranteed by the caller.
-        let sad =
-            unsafe { Base::sad_n::<8, N>(self.cur, self.stride, v.map(|v| self.ptr(v) as *const u8), self.stride, 8) };
+        let sad = unsafe { Base::sad_n::<8, N>(self.cur, self.stride, v.map(|v| self.ptr(v)), self.stride, 8) };
         for (v, sad) in v.into_iter().zip(sad) {
             let cost = sad + self.bits(v);
             if cost < best.1 {
