@@ -12,8 +12,7 @@ const LMARGIN: i32 = 24;
 
 /// Half-resolution version of a source picture.
 pub struct LowRes {
-    /// `[full, horizontal half, vertical half, centre]` (bilinear).
-    pub planes: [Plane; 4],
+    pub plane: Plane,
     pub mb_w: usize,
     pub mb_h: usize,
     /// Intra cost of every macroblock.
@@ -49,7 +48,7 @@ fn mv_bits(d: i32) -> u32 {
 }
 
 impl LowRes {
-    /// `planes`: the planes of a picture that is no longer needed, to use again.
+    /// `plane`: the plane of a picture that is no longer needed, to use again.
     pub fn new(
         pool: Option<&Pool>,
         pic: &Picture,
@@ -57,11 +56,10 @@ impl LowRes {
         mb_h: usize,
         display: i64,
         aq: bool,
-        planes: Option<[Plane; 4]>,
+        plane: Option<Plane>,
     ) -> LowRes {
         let (w, h) = (mb_w * 8, mb_h * 8);
-        let l = || Plane::new(w, h, LPAD);
-        let planes = planes.unwrap_or_else(|| [l(), l(), l(), l()]);
+        let plane = plane.unwrap_or_else(|| Plane::new(w, h, LPAD));
         let ss = pic.y.stride;
         par::for_each(pool, mb_h, |my| {
             for y in my * 8..my * 8 + 8 {
@@ -71,31 +69,13 @@ impl LowRes {
                     let s = pic.y.at(0, 2 * y as isize) as *const u8;
                     let a = std::slice::from_raw_parts(s, 2 * w);
                     let b = std::slice::from_raw_parts(s.add(ss), 2 * w);
-                    let d = std::slice::from_raw_parts_mut(planes[0].at(0, y as isize), w);
+                    let d = std::slice::from_raw_parts_mut(plane.at(0, y as isize), w);
                     pixel::halve_rows(d, a, b);
                 }
             }
         });
-        planes[0].extend_rows(0, h);
-        let stride = planes[0].stride;
-        let n = w + 2 * LPAD - 2;
-        let rows = h + 2 * LPAD - 2;
-        par::for_each(pool, rows.div_ceil(16), |c| {
-            for r in c * 16..(c * 16 + 16).min(rows) {
-                let y = r as isize - (LPAD as isize - 1);
-                // SAFETY: rows `y`, `y + 1` and columns `-(LPAD - 1) ..= w + LPAD - 1` are
-                // inside the padded planes; destination rows are written by one thread each.
-                unsafe {
-                    let s = planes[0].at(-(LPAD as isize - 1), y) as *const u8;
-                    let a = std::slice::from_raw_parts(s, n + 1);
-                    let b = std::slice::from_raw_parts(s.add(stride), n + 1);
-                    let dh = std::slice::from_raw_parts_mut(planes[1].at(-(LPAD as isize - 1), y), n);
-                    let dv = std::slice::from_raw_parts_mut(planes[2].at(-(LPAD as isize - 1), y), n);
-                    let dc = std::slice::from_raw_parts_mut(planes[3].at(-(LPAD as isize - 1), y), n);
-                    pixel::bilinear_rows(dh, dv, dc, a, b);
-                }
-            }
-        });
+        plane.extend_rows(0, h);
+        let stride = plane.stride;
         // ---- intra costs and variances
         let mut intra = vec![0u16; mb_w * mb_h];
         let mut energy = vec![0f32; if aq { mb_w * mb_h } else { 0 }];
@@ -107,7 +87,7 @@ impl LowRes {
                     // SAFETY: the block and its neighbours (inside the padding at the
                     // picture edge) are valid; each element is written by one thread.
                     unsafe {
-                        let p = planes[0].at(mx as isize * 8, my as isize * 8) as *const u8;
+                        let p = plane.at(mx as isize * 8, my as isize * 8) as *const u8;
                         intra_s.set(my * mb_w + mx, intra_cost(p, stride, mx > 0, my > 0));
                         if aq {
                             let (x, y) = (mx as isize * 16, my as isize * 16);
@@ -136,7 +116,7 @@ impl LowRes {
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
         let weight = energy.iter().map(|&a| crate::fmath::exp2(-a as f64 / 6.0) as f32).collect();
-        LowRes { planes, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display }
+        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display }
     }
 }
 
@@ -194,6 +174,19 @@ unsafe fn intra_cost(p: *const u8, stride: usize, left: bool, top: bool) -> u16 
     }
 }
 
+/// A block of a [`LowRes`] plane, or halfway between two (`a` and `b`, rounded average).
+type Block = (*const u8, Option<*const u8>);
+
+/// The 8x8 block at `x`, `y` of `r` displaced by `mv` (half samples). Only one of the
+/// components can be odd: the search takes no diagonal half-sample step.
+#[inline(always)]
+fn block(r: &LowRes, x: i32, y: i32, mv: [i32; 2]) -> Block {
+    debug_assert!(mv[0] & mv[1] & 1 == 0);
+    let p = r.plane.at((x + (mv[0] >> 1)) as isize, (y + (mv[1] >> 1)) as isize) as *const u8;
+    let next = if mv[1] & 1 != 0 { r.plane.stride } else { 1 };
+    (p, ((mv[0] | mv[1]) & 1 != 0).then(|| p.wrapping_add(next)))
+}
+
 struct Search<'a> {
     cur: *const u8,
     stride: usize,
@@ -206,10 +199,10 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
+    /// The block at a vector of whole samples.
     #[inline(always)]
     fn ptr(&self, mv: [i32; 2]) -> *const u8 {
-        let sel = ((mv[1] & 1) * 2 + (mv[0] & 1)) as usize;
-        self.r.planes[sel].at((self.x + (mv[0] >> 1)) as isize, (self.y + (mv[1] >> 1)) as isize)
+        block(self.r, self.x, self.y, mv).0
     }
     #[inline(always)]
     fn bits(&self, mv: [i32; 2]) -> u32 {
@@ -219,11 +212,11 @@ impl Search<'_> {
     /// `v` if that is cheaper.
     ///
     /// # Safety
-    /// As [`Search::run`]; the vectors are within the limits, or half a sample beyond.
+    /// As [`Search::run`]; the vectors are whole samples within the limits.
     #[inline(always)]
-    unsafe fn try_all<const N: usize>(&self, best: &mut ([i32; 2], u32), v: [[i32; 2]; N]) {
+    unsafe fn try_all<K: Kernels, const N: usize>(&self, best: &mut ([i32; 2], u32), v: [[i32; 2]; N]) {
         // SAFETY: guaranteed by the caller.
-        let sad = unsafe { Base::sad_n::<8, N>(self.cur, self.stride, v.map(|v| self.ptr(v)), self.stride, 8) };
+        let sad = unsafe { K::sad_n::<8, N>(self.cur, self.stride, v.map(|v| self.ptr(v)), self.stride, 8) };
         for (v, sad) in v.into_iter().zip(sad) {
             let cost = sad + self.bits(v);
             if cost < best.1 {
@@ -236,7 +229,8 @@ impl Search<'_> {
     /// # Safety
     /// `cur` must be valid for 8 rows of 8 samples; the limits keep the reference
     /// block inside the padded planes.
-    unsafe fn run(&self, cands: &[[i16; 2]; 5], iters: usize) -> ([i16; 2], u32) {
+    #[inline(always)]
+    unsafe fn run<K: Kernels>(&self, cands: &[[i16; 2]; 5], iters: usize) -> ([i16; 2], u32) {
         // SAFETY: all positions are clamped to the limits.
         unsafe {
             let clampf = |mv: [i16; 2]| {
@@ -248,7 +242,7 @@ impl Search<'_> {
             let [a, b, c, d, e] = cands.map(clampf);
             // The cheapest of the vectors and what `best` holds; the first of equals.
             let mut best = ([0i32; 2], u32::MAX);
-            self.try_all(&mut best, [[0; 2], a, b, c, d, e]);
+            self.try_all::<K, _>(&mut best, [[0; 2], a, b, c, d, e]);
             let inside = |mv: [i32; 2]| {
                 mv[0] >= self.lo[0] * 2 && mv[0] <= self.hi[0] * 2 && mv[1] >= self.lo[1] * 2 && mv[1] <= self.hi[1] * 2
             };
@@ -259,9 +253,9 @@ impl Search<'_> {
                     let c = best.0;
                     let v = [[4, 0], [-4, 0], [2, 4], [2, -4], [-2, 4], [-2, -4]].map(|d| [c[0] + d[0], c[1] + d[1]]);
                     if v.iter().all(|&v| inside(v)) {
-                        self.try_all(&mut best, v);
+                        self.try_all::<K, _>(&mut best, v);
                     } else {
-                        v.into_iter().filter(|&v| inside(v)).for_each(|v| self.try_all(&mut best, [v]));
+                        v.into_iter().filter(|&v| inside(v)).for_each(|v| self.try_all::<K, _>(&mut best, [v]));
                     }
                     if best.0 == c {
                         break;
@@ -270,16 +264,28 @@ impl Search<'_> {
                 let c = best.0;
                 let v = [[2, 0], [-2, 0], [0, 2], [0, -2]].map(|d| [c[0] + d[0], c[1] + d[1]]);
                 if v.iter().all(|&v| inside(v)) {
-                    self.try_all(&mut best, v);
+                    self.try_all::<K, _>(&mut best, v);
                 } else {
-                    v.into_iter().filter(|&v| inside(v)).for_each(|v| self.try_all(&mut best, [v]));
+                    v.into_iter().filter(|&v| inside(v)).for_each(|v| self.try_all::<K, _>(&mut best, [v]));
                 }
                 // Half-sample step.
                 let c = best.0;
-                self.try_all(&mut best, [[1, 0], [-1, 0], [0, 1], [0, -1]].map(|d| [c[0] + d[0], c[1] + d[1]]));
+                for d in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
+                    let v = [c[0] + d[0], c[1] + d[1]];
+                    if let (p, Some(q)) = block(self.r, self.x, self.y, v) {
+                        let cost = K::sad_avg::<8>(self.cur, self.stride, p, q, self.stride, 8) + self.bits(v);
+                        if cost < best.1 {
+                            best = (v, cost);
+                        }
+                    }
+                }
             }
             let best = best.0;
-            let bc = pixel::satd(self.cur, self.stride, self.ptr(best), self.stride, 8, 8) + self.bits(best);
+            let satd = match block(self.r, self.x, self.y, best) {
+                (p, None) => K::satd::<8>(self.cur, self.stride, p, self.stride, 8),
+                (p, Some(q)) => K::satd_avg::<8>(self.cur, self.stride, p, q, self.stride, 8),
+            };
+            let bc = satd + self.bits(best);
             ([best[0] as i16, best[1] as i16], bc)
         }
     }
@@ -299,18 +305,21 @@ fn global_motion(cur: &LowRes, r: &LowRes, est: &Est) -> Option<[i16; 2]> {
         return None;
     }
     let step = count.div_ceil(32);
-    let stride = cur.planes[0].stride;
+    let stride = cur.plane.stride;
     let mut votes: Vec<([i32; 2], u32)> = Vec::new();
     let mut asked = 0;
     for i in (0..mb_w * mb_h).filter(bad).step_by(step) {
         asked += 1;
         let (x, y) = (((i % mb_w) * 8) as i32, ((i / mb_w) * 8) as i32);
-        let cp = cur.planes[0].at(x as isize, y as isize) as *const u8;
+        let cp = cur.plane.at(x as isize, y as isize) as *const u8;
         let sad = |mv: [i32; 2]| {
-            let sel = ((mv[1] & 1) * 2 + (mv[0] & 1)) as usize;
-            let p = r.planes[sel].at((x + (mv[0] >> 1)) as isize, (y + (mv[1] >> 1)) as isize);
-            // SAFETY: the caller keeps the block inside the picture.
-            unsafe { pixel::sad(cp, stride, p, stride, 8, 8) }
+            // SAFETY: the caller keeps the block and the sample after it inside the padded plane.
+            unsafe {
+                match block(r, x, y, mv) {
+                    (p, None) => pixel::sad(cp, stride, p, stride, 8, 8),
+                    (p, Some(q)) => Base::sad_avg::<8>(cp, stride, p, q, stride, 8),
+                }
+            }
         };
         let zero = sad([0, 0]);
         let mut best = ([0, 0], zero);
@@ -356,6 +365,110 @@ pub fn estimate_adjacent(pool: Option<&Pool>, cur: &LowRes, prev: &LowRes, prev_
     }
 }
 
+/// Where [`estimate_row`] writes; every element is written by one thread.
+struct Out<'a> {
+    cost: &'a crate::frame::Shared<u16>,
+    mode: &'a crate::frame::Shared<u8>,
+    mv: &'a [crate::frame::Shared<[i16; 2]>; 2],
+}
+
+/// # Safety
+/// [`crate::pixel_avx2::available`] must hold.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+unsafe fn estimate_row_avx2(
+    cur: &LowRes,
+    r0: &LowRes,
+    r1: Option<&LowRes>,
+    hint: Option<(&Est, [i32; 2])>,
+    my: usize,
+    out: &Out,
+) {
+    estimate_row::<crate::pixel_avx2::Avx2>(cur, r0, r1, hint, my, out)
+}
+
+/// One row of macroblocks of [`estimate`].
+#[inline(always)]
+fn estimate_row<K: Kernels>(
+    cur: &LowRes,
+    r0: &LowRes,
+    r1: Option<&LowRes>,
+    hint: Option<(&Est, [i32; 2])>,
+    my: usize,
+    out: &Out,
+) {
+    let (mb_w, mb_h) = (cur.mb_w, cur.mb_h);
+    let n = mb_w * mb_h;
+    let stride = cur.plane.stride;
+    let mut left = [[0i16; 2]; 2];
+    let mut tmp = [[0u8; 64]; 2];
+    for mx in 0..mb_w {
+        let i = my * mb_w + mx;
+        let (x, y) = ((mx * 8) as i32, (my * 8) as i32);
+        let lo = [-LMARGIN - x, -LMARGIN - y];
+        let hi = [(mb_w * 8) as i32 + LMARGIN - 8 - x, (mb_h * 8) as i32 + LMARGIN - 8 - y];
+        let cp = cur.plane.at(x as isize, y as isize) as *const u8;
+        let ic = cur.intra[i] as u32;
+        let mut best = (ic, 0u8);
+        let mut mvs = [[0i16; 2]; 2];
+        let mut blocks: [Block; 2] = [(std::ptr::null(), None); 2];
+        let mut bits = [0u32; 2];
+        for (l, r) in [Some(r0), r1].into_iter().enumerate() {
+            let Some(r) = r else { continue };
+            let s = Search { cur: cp, stride, r, x, y, lo, hi, pred: left[l] };
+            // SAFETY: the block is inside the picture; the limits keep references
+            // inside the padding (`LMARGIN` + 8 + 1 <= `LPAD`).
+            let mut cands = [left[l]; 5];
+            if let Some((h, scale)) = hint {
+                let sc = |mv: [i16; 2]| {
+                    [
+                        (mv[0] as i32 * scale[l]).clamp(-2000, 2000) as i16,
+                        (mv[1] as i32 * scale[l]).clamp(-2000, 2000) as i16,
+                    ]
+                };
+                cands[1] = sc(h.mv[0][i]);
+                cands[2] = sc(h.mv[0][(i + mb_w).min(n - 1)]);
+                cands[3] = sc(h.mv[0][(i + 1).min(n - 1)]);
+                cands[4] = sc(h.global);
+            }
+            let (mv, c) = unsafe { s.run::<K>(&cands, if hint.is_some_and(|h| h.1[0] != 1) { 3 } else { 16 }) };
+            mvs[l] = mv;
+            blocks[l] = block(r, x, y, [mv[0] as i32, mv[1] as i32]);
+            bits[l] = s.bits([mv[0] as i32, mv[1] as i32]);
+            if c < best.0 {
+                best = (c, 1 + l as u8);
+            }
+        }
+        if r1.is_some() {
+            // SAFETY: the blocks are 8x8 samples of the padded planes; `tmp` holds 64 each.
+            let c = unsafe {
+                let mut p = [(std::ptr::null::<u8>(), 0); 2];
+                for ((p, tmp), b) in p.iter_mut().zip(&mut tmp).zip(blocks) {
+                    *p = match b {
+                        (a, None) => (a, stride),
+                        (a, Some(b)) => {
+                            pixel::avg2(tmp.as_mut_ptr(), 8, a, stride, b, stride, 8, 8);
+                            (tmp.as_ptr(), 8)
+                        }
+                    };
+                }
+                let mut both = [0u8; 64];
+                pixel::avg2(both.as_mut_ptr(), 8, p[0].0, p[0].1, p[1].0, p[1].1, 8, 8);
+                K::satd::<8>(cp, stride, both.as_ptr(), 8, 8)
+            } + bits[0]
+                + bits[1];
+            if c < best.0 {
+                best = (c, 3);
+            }
+        }
+        left = mvs;
+        out.cost.set(i, best.0.min(u16::MAX as u32) as u16);
+        out.mode.set(i, best.1);
+        out.mv[0].set(i, mvs[0]);
+        out.mv[1].set(i, mvs[1]);
+    }
+}
+
 /// Estimate the cost of `cur` predicted from `r0` (and `r1` for a B picture).
 /// `hint` supplies starting vectors: the list 0 vectors of another estimate, times
 /// a factor per list.
@@ -368,67 +481,17 @@ pub fn estimate(
 ) -> Est {
     let (mb_w, mb_h) = (cur.mb_w, cur.mb_h);
     let n = mb_w * mb_h;
-    let stride = cur.planes[0].stride;
     let cost_s = crate::frame::Shared::new(n, 0u16);
     let mode_s = crate::frame::Shared::new(n, 0u8);
     let mv_s = [crate::frame::Shared::new(n, [0i16; 2]), crate::frame::Shared::new(n, [0i16; 2])];
+    let out = Out { cost: &cost_s, mode: &mode_s, mv: &mv_s };
     par::for_each(pool, mb_h, |my| {
-        let mut left = [[0i16; 2]; 2];
-        let mut tmp = [0u8; 64];
-        for mx in 0..mb_w {
-            let i = my * mb_w + mx;
-            let (x, y) = ((mx * 8) as i32, (my * 8) as i32);
-            let lo = [-LMARGIN - x, -LMARGIN - y];
-            let hi = [(mb_w * 8) as i32 + LMARGIN - 8 - x, (mb_h * 8) as i32 + LMARGIN - 8 - y];
-            let cp = cur.planes[0].at(x as isize, y as isize) as *const u8;
-            let ic = cur.intra[i] as u32;
-            let mut best = (ic, 0u8);
-            let mut mvs = [[0i16; 2]; 2];
-            let mut ptrs = [std::ptr::null::<u8>(); 2];
-            let mut bits = [0u32; 2];
-            for (l, r) in [Some(r0), r1].into_iter().enumerate() {
-                let Some(r) = r else { continue };
-                let s = Search { cur: cp, stride, r, x, y, lo, hi, pred: left[l] };
-                // SAFETY: the block is inside the picture; the limits keep references
-                // inside the padding (`LMARGIN` + 8 + 1 <= `LPAD`).
-                let mut cands = [left[l]; 5];
-                if let Some((h, scale)) = hint {
-                    let sc = |mv: [i16; 2]| {
-                        [
-                            (mv[0] as i32 * scale[l]).clamp(-2000, 2000) as i16,
-                            (mv[1] as i32 * scale[l]).clamp(-2000, 2000) as i16,
-                        ]
-                    };
-                    cands[1] = sc(h.mv[0][i]);
-                    cands[2] = sc(h.mv[0][(i + mb_w).min(n - 1)]);
-                    cands[3] = sc(h.mv[0][(i + 1).min(n - 1)]);
-                    cands[4] = sc(h.global);
-                }
-                let (mv, c) = unsafe { s.run(&cands, if hint.is_some_and(|h| h.1[0] != 1) { 3 } else { 16 }) };
-                mvs[l] = mv;
-                ptrs[l] = s.ptr([mv[0] as i32, mv[1] as i32]);
-                bits[l] = s.bits([mv[0] as i32, mv[1] as i32]);
-                if c < best.0 {
-                    best = (c, 1 + l as u8);
-                }
-            }
-            if r1.is_some() {
-                // SAFETY: both pointers address valid 8x8 blocks; `tmp` holds 64 samples.
-                let c = unsafe {
-                    pixel::avg2(tmp.as_mut_ptr(), 8, ptrs[0], stride, ptrs[1], stride, 8, 8);
-                    pixel::satd(cp, stride, tmp.as_ptr(), 8, 8, 8)
-                } + bits[0]
-                    + bits[1];
-                if c < best.0 {
-                    best = (c, 3);
-                }
-            }
-            left = mvs;
-            cost_s.set(i, best.0.min(u16::MAX as u32) as u16);
-            mode_s.set(i, best.1);
-            mv_s[0].set(i, mvs[0]);
-            mv_s[1].set(i, mvs[1]);
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            // SAFETY: the processor has the features.
+            return unsafe { estimate_row_avx2(cur, r0, r1, hint, my, &out) };
         }
+        estimate_row::<Base>(cur, r0, r1, hint, my, &out)
     });
     let mb_cost: Vec<u16> = (0..n).map(|i| cost_s.get(i)).collect();
     let mode: Vec<u8> = (0..n).map(|i| mode_s.get(i)).collect();

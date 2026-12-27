@@ -121,7 +121,7 @@ pub struct H264Encoder {
     pool: Vec<Recon>,
     /// Source pictures and look-ahead planes to use again (fresh memory is slow).
     pics: Vec<Picture>,
-    low_planes: Vec<[Plane; 4]>,
+    low_planes: Vec<Plane>,
     /// Look-ahead pictures that were encoded; their planes return to `low_planes`
     /// once nothing else refers to them.
     retired: Vec<Arc<LowRes>>,
@@ -376,17 +376,17 @@ impl H264Encoder {
             while k < self.retired.len() {
                 if Arc::strong_count(&self.retired[k]) == 1 {
                     if let Ok(l) = Arc::try_unwrap(self.retired.swap_remove(k)) {
-                        self.low_planes.push(l.planes);
+                        self.low_planes.push(l.plane);
                     }
                 } else {
                     k += 1;
                 }
             }
-            let planes = self.low_planes.pop();
+            let plane = self.low_planes.pop();
             let (mb_w, mb_h, use_est, last) = (self.p.mb_w, self.p.mb_h, self.use_est, self.last.clone());
             // The low resolution picture and the estimate against the picture before.
             let look = move |pool: Option<&par::Pool>, pic: &Picture| {
-                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, planes));
+                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, plane));
                 let mut adj = None;
                 if use_est {
                     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());

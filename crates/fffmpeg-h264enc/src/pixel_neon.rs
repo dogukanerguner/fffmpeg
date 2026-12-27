@@ -673,27 +673,6 @@ pub unsafe fn halve_rows(dst: *mut u8, a: *const u8, b: *const u8, n: usize) {
     }
 }
 
-/// `scalar::bilinear_rows` for `n` output samples.
-///
-/// # Safety
-/// `n` is a multiple of 16; the outputs are writable for `n` samples, `a` and `b`
-/// readable for `n + 1`.
-#[inline(always)]
-pub unsafe fn bilinear_rows(dh: *mut u8, dv: *mut u8, dc: *mut u8, a: *const u8, b: *const u8, n: usize) {
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        for x in (0..n).step_by(16) {
-            let (p, q) = (vld1q_u8(a.add(x)), vld1q_u8(a.add(x + 1)));
-            let (r, t) = (vld1q_u8(b.add(x)), vld1q_u8(b.add(x + 1)));
-            vst1q_u8(dh.add(x), vrhaddq_u8(p, q));
-            vst1q_u8(dv.add(x), vrhaddq_u8(p, r));
-            let lo = vaddq_u16(vaddl_u8(vget_low_u8(p), vget_low_u8(q)), vaddl_u8(vget_low_u8(r), vget_low_u8(t)));
-            let hi = vaddq_u16(vaddl_high_u8(p, q), vaddl_high_u8(r, t));
-            vst1q_u8(dc.add(x), vcombine_u8(vrshrn_n_u16::<2>(lo), vrshrn_n_u16::<2>(hi)));
-        }
-    }
-}
-
 /// See `pixel::nonzero16`.
 #[inline(always)]
 pub fn nonzero16(v: &[i16; 16]) -> u32 {

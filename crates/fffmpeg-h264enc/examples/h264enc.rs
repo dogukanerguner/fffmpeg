@@ -35,14 +35,7 @@ fn main() {
     let mut out = std::io::BufWriter::new(std::fs::File::create(&a[5]).unwrap());
     let size = w * h * 3 / 2;
     let mut buf = vec![0u8; size];
-    let mut frames = Vec::new();
-    while frames.len() < max_frames && input.read_exact(&mut buf).is_ok() {
-        let mut f = VideoFrame::from_packed_bytes(PixelFormat::Yuv420p, w, h, &buf).unwrap();
-        f.pts = Some(frames.len() as i64);
-        f.time_base = Rational::new(fps.den, fps.num);
-        frames.push(Frame::Video(f));
-    }
-    let n = frames.len();
+    let mut n = 0;
     let t0 = std::time::Instant::now();
     let mut bytes = 0usize;
     let mut drain = |enc: &mut fffmpeg_h264enc::H264Encoder, out: &mut dyn Write| loop {
@@ -58,8 +51,12 @@ fn main() {
             }
         }
     };
-    for f in &frames {
-        if let Err(e) = enc.send_frame(f) {
+    while n < max_frames && input.read_exact(&mut buf).is_ok() {
+        let mut f = VideoFrame::from_packed_bytes(PixelFormat::Yuv420p, w, h, &buf).unwrap();
+        f.pts = Some(n as i64);
+        f.time_base = Rational::new(fps.den, fps.num);
+        n += 1;
+        if let Err(e) = enc.send_frame(&Frame::Video(f)) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }

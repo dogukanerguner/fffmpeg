@@ -714,33 +714,6 @@ pub unsafe fn halve_rows(dst: *mut u8, a: *const u8, b: *const u8, n: usize) {
     }
 }
 
-/// `scalar::bilinear_rows` for `n` output samples.
-///
-/// # Safety
-/// `n` is a multiple of 16; the outputs are writable for `n` samples, `a` and `b`
-/// readable for `n + 1`.
-#[inline(always)]
-pub unsafe fn bilinear_rows(dh: *mut u8, dv: *mut u8, dc: *mut u8, a: *const u8, b: *const u8, n: usize) {
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        let (z, two) = (_mm_setzero_si128(), _mm_set1_epi16(2));
-        for x in (0..n).step_by(16) {
-            let (p, q) = (load16(a.add(x)), load16(a.add(x + 1)));
-            let (r, t) = (load16(b.add(x)), load16(b.add(x + 1)));
-            _mm_storeu_si128(dh.add(x) as *mut __m128i, _mm_avg_epu8(p, q));
-            _mm_storeu_si128(dv.add(x) as *mut __m128i, _mm_avg_epu8(p, r));
-            let sum = |p: __m128i, q: __m128i, r: __m128i, t: __m128i| {
-                let s = _mm_add_epi16(_mm_add_epi16(p, q), _mm_add_epi16(r, t));
-                _mm_srli_epi16::<2>(_mm_add_epi16(s, two))
-            };
-            let lo = |v| _mm_unpacklo_epi8(v, z);
-            let hi = |v| _mm_unpackhi_epi8(v, z);
-            let (l, h) = (sum(lo(p), lo(q), lo(r), lo(t)), sum(hi(p), hi(q), hi(r), hi(t)));
-            _mm_storeu_si128(dc.add(x) as *mut __m128i, _mm_packus_epi16(l, h));
-        }
-    }
-}
-
 /// See `pixel::nonzero16`.
 #[inline(always)]
 pub fn nonzero16(v: &[i16; 16]) -> u32 {

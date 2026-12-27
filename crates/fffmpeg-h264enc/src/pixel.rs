@@ -376,17 +376,6 @@ pub mod scalar {
         }
     }
 
-    /// Bilinear half-sample rows between row `a` and the row below it, `b`: horizontal,
-    /// vertical and diagonal. `a` and `b` have one sample more than the outputs.
-    pub fn bilinear_rows(dh: &mut [u8], dv: &mut [u8], dc: &mut [u8], a: &[u8], b: &[u8]) {
-        for x in 0..dh.len() {
-            let (p, q, r, t) = (a[x] as u16, a[x + 1] as u16, b[x] as u16, b[x + 1] as u16);
-            dh[x] = ((p + q + 1) >> 1) as u8;
-            dv[x] = ((p + r + 1) >> 1) as u8;
-            dc[x] = ((p + q + r + t + 2) >> 2) as u8;
-        }
-    }
-
     /// Compute rows `y0..y1` of the three half-sample planes from the full-sample plane
     /// (clause 8.4.2.2.1): `planes[1]` = horizontal half sample to the right of each full
     /// sample, `planes[2]` = vertical half sample below it, `planes[3]` = the centre.
@@ -653,20 +642,6 @@ pub fn halve_rows(dst: &mut [u8], a: &[u8], b: &[u8]) {
     scalar::halve_rows(&mut dst[done..], &a[2 * done..], &b[2 * done..]);
 }
 
-/// See [`scalar::bilinear_rows`].
-#[inline]
-pub fn bilinear_rows(dh: &mut [u8], dv: &mut [u8], dc: &mut [u8], a: &[u8], b: &[u8]) {
-    let n = dh.len();
-    assert!(dv.len() == n && dc.len() == n && a.len() > n && b.len() > n);
-    let done = n & !15;
-    // SAFETY: `done` samples are written to each output and `done + 1` read from each
-    // row, all within the lengths just checked.
-    unsafe {
-        simd::bilinear_rows(dh.as_mut_ptr(), dv.as_mut_ptr(), dc.as_mut_ptr(), a.as_ptr(), b.as_ptr(), done);
-    }
-    scalar::bilinear_rows(&mut dh[done..], &mut dv[done..], &mut dc[done..], &a[done..], &b[done..]);
-}
-
 /// Quantise sixteen coefficients in place: `level = (|c| * mf + bias) >> shift`,
 /// at most 2047. Returns the number of non-zero levels.
 #[inline(always)]
@@ -861,12 +836,6 @@ mod tests {
                 halve_rows(&mut p, &a[1..], &b);
                 scalar::halve_rows(&mut q, &a[1..], &b);
                 assert_eq!(p, q, "halve_rows {n}");
-                let (mut p, mut q) = ([vec![0u8; n], vec![0; n], vec![0; n]], [vec![0u8; n], vec![0; n], vec![0; n]]);
-                let [h, v, c] = &mut p;
-                bilinear_rows(h, v, c, &a[..n + 1], &b[..n + 1]);
-                let [h, v, c] = &mut q;
-                scalar::bilinear_rows(h, v, c, &a[..n + 1], &b[..n + 1]);
-                assert_eq!(p, q, "bilinear_rows {n}");
             }
         }
     }
