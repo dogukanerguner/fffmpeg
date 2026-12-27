@@ -18,6 +18,8 @@ Drop-in compatibility, second round (`scripts/compat.py`):
 - Damaged input is reported at `-v error` (so `ffmpeg -v error -i file -f null -` finds
   broken files): undecodable packets with ffmpeg's `Error submitting packet to decoder`
   line, cut Matroska files, broken Ogg pages, JPEG scans and GIF images.
+- SVT-AV1: several encoders in one process (`-chunks`, several outputs) no longer crash or hang now and
+  then; starting and stopping them is serialised, and a stopped encoder finishes its pictures first.
 - The default bit rates of MP3 and AAC follow the sample rate and channel count as in
   ffmpeg (MP3 mono at 44.1 kHz: 64 kb/s, was 128; AAC mono: 69 kb/s, was 96).
 - Corpus: 2,379 of the 2,397 commands of round one and 553 of 570 new ones do what ffmpeg 8.1.2 does.
