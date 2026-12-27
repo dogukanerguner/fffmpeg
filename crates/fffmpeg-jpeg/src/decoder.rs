@@ -911,6 +911,8 @@ impl<'a> Dec<'a> {
             pict_type: PictureType::I,
             color,
             chroma_loc: 2,
+            field: 0,
+            hold_us: 0,
             sar: self.sar,
             metadata: None,
         })

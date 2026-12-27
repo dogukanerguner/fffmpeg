@@ -441,6 +441,68 @@ fn parse_info(d: &[u8], be: bool, meta: &mut Metadata) {
     }
 }
 
+/// The broadcast extension chunk: fixed text fields, the time the recording began in samples
+/// since midnight, a 64 byte UMID, 190 reserved bytes and free text about the coding history.
+const BEXT_TEXT: [(&str, usize); 5] =
+    [("comment", 256), ("encoded_by", 32), ("originator_reference", 32), ("date", 10), ("creation_time", 8)];
+const BEXT_FIXED: usize = 602;
+
+fn parse_bext(d: &[u8], be: bool, meta: &mut Metadata) {
+    if d.len() < BEXT_FIXED {
+        return;
+    }
+    let mut set = |key: &str, value: String| {
+        if !value.is_empty() && meta.get_ci(key).is_none() {
+            meta.set(key.to_string(), value);
+        }
+    };
+    let mut at = 0;
+    for (key, n) in BEXT_TEXT {
+        set(key, text(&d[at..at + n]));
+        at += n;
+    }
+    let word = |at: usize| {
+        let b = [d[at], d[at + 1], d[at + 2], d[at + 3]];
+        u64::from(if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    set("time_reference", (word(at) | word(at + 4) << 32).to_string());
+    let version = if be { d[at + 9] } else { d[at + 8] };
+    let umid = &d[at + 10..at + 74];
+    if version >= 1 && umid.iter().any(|b| *b != 0) {
+        // the basic form has 32 bytes, the extended one 64
+        let n = if umid[32..].iter().all(|b| *b == 0) { 32 } else { 64 };
+        let hex: String = umid[..n].iter().map(|b| format!("{b:02X}")).collect();
+        set("umid", format!("0x{hex}"));
+    }
+    set("coding_history", text(&d[BEXT_FIXED..]));
+}
+
+fn build_bext(meta: &Metadata) -> Vec<u8> {
+    let mut v = Vec::with_capacity(BEXT_FIXED);
+    let keys = ["description", "originator", "originator_reference", "origination_date", "origination_time"];
+    for (key, (_, n)) in keys.iter().zip(BEXT_TEXT) {
+        let s = meta.get_ci(key).unwrap_or_default().as_bytes();
+        let end = v.len() + n;
+        v.extend_from_slice(&s[..s.len().min(n)]);
+        v.resize(end, 0);
+    }
+    let time: u64 = meta.get_ci("time_reference").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    v.extend_from_slice(&time.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    if let Some(hex) = meta.get_ci("umid").and_then(|s| s.strip_prefix("0x")).filter(|h| matches!(h.len(), 64 | 128)) {
+        let digit = |b: u8| (b as char).to_digit(16);
+        let bytes: Option<Vec<u8>> =
+            hex.as_bytes().chunks(2).map(|c| Some((digit(c[0])? << 4 | digit(c[1])?) as u8)).collect();
+        v.extend_from_slice(&bytes.unwrap_or_default());
+    }
+    v.resize(BEXT_FIXED, 0);
+    if let Some(s) = meta.get_ci("coding_history") {
+        v.extend_from_slice(s.as_bytes());
+        v.push(0);
+    }
+    v
+}
+
 /// Build the demuxer once the format and the payload location are known.
 fn finish_open(
     mut input: Input,
@@ -535,6 +597,9 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
                     fmt = Some(parse_fmt(&input.read_vec(size as usize)?, be)?);
                 }
                 b"fact" if size >= 4 => fact = r32(&mut input)? as u64,
+                b"bext" if (BEXT_FIXED as u64..=1 << 24).contains(&size) => {
+                    parse_bext(&input.read_vec(size as usize)?, be, &mut metadata);
+                }
                 b"LIST" if (4..=1 << 24).contains(&size) => {
                     if &input.read_tag()? == b"INFO" {
                         let d = input.read_vec(size as usize - 4)?;
@@ -725,6 +790,7 @@ impl MuxState {
 pub struct WavMuxer {
     out: Output,
     rf64: Rf64,
+    bext: bool,
     st: Option<MuxState>,
 }
 
@@ -735,7 +801,12 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         Some("always") | Some("1") => Rf64::Always,
         Some(v) => return Err(Error::arg(format!("wav muxer: invalid value '{v}' for option 'rf64'"))),
     };
-    Ok(Box::new(WavMuxer { out, rf64, st: None }))
+    let bext = match opts.get("write_bext") {
+        None | Some("0" | "false" | "no" | "n" | "disable" | "disabled" | "off") => false,
+        Some("1" | "true" | "yes" | "y" | "enable" | "enabled" | "on") => true,
+        Some(v) => return Err(Error::arg(format!("wav muxer: invalid value '{v}' for option 'write_bext'"))),
+    };
+    Ok(Box::new(WavMuxer { out, rf64, bext, st: None }))
 }
 
 fn not_started() -> Error {
@@ -766,6 +837,15 @@ impl Muxer for WavMuxer {
             out.put_u32le(4)?;
             fact_pos = Some(out.tell());
             out.put_u32le(0)?;
+        }
+        if self.bext {
+            let mut d = build_bext(metadata);
+            out.put_tag(b"bext")?;
+            out.put_u32le(d.len() as u32)?;
+            if d.len() % 2 == 1 {
+                d.push(0);
+            }
+            out.write(&d)?;
         }
         let mut info = Vec::new();
         let mut used: Vec<&str> = Vec::new();
@@ -967,5 +1047,49 @@ impl Muxer for W64Muxer {
             out.seek_end()?;
         }
         out.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bext_there_and_back() {
+        // the bytes ffmpeg writes for these tags
+        let mut m = Metadata::new();
+        for (k, v) in [
+            ("description", "desc"),
+            ("originator", "me"),
+            ("originator_reference", "REF"),
+            ("origination_date", "2024-01-02"),
+            ("origination_time", "10:11:12"),
+            ("time_reference", "1234567"),
+            ("umid", "0x0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20"),
+            ("coding_history", "A=PCM"),
+        ] {
+            m.set(k.to_string(), v.to_string());
+        }
+        let d = build_bext(&m);
+        assert_eq!(d.len(), 608);
+        assert_eq!(&d[320..346], b"2024-01-0210:11:12\x87\xd6\x12\0\0\0\0\0");
+        assert_eq!((&d[346..350], &d[602..]), (&[1u8, 0, 1, 2][..], &b"A=PCM\0"[..]));
+        let mut back = Metadata::new();
+        parse_bext(&d, false, &mut back);
+        for (k, v) in [
+            ("comment", "desc"),
+            ("encoded_by", "me"),
+            ("originator_reference", "REF"),
+            ("date", "2024-01-02"),
+            ("creation_time", "10:11:12"),
+            ("time_reference", "1234567"),
+            ("umid", "0x0102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F20"),
+            ("coding_history", "A=PCM"),
+        ] {
+            assert_eq!(back.get_ci(k), Some(v), "{k}");
+        }
+        // cut short: nothing is read, nothing panics
+        for n in 0..d.len() {
+            parse_bext(&d[..n], false, &mut Metadata::new());
+        }
     }
 }

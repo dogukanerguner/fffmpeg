@@ -205,10 +205,7 @@ impl Compare {
                 break; // a closer reference frame may still arrive
             }
             let mut m = self.main.pop_front().unwrap();
-            if self.cur_ref.is_none() {
-                // Main starts before the reference: pair with the first reference frame.
-                self.cur_ref = self.refs.pop_front();
-            }
+            // (frames of the main input from before the reference starts go through uncompared)
             if self.tail && self.main.is_empty() && !(self.eof[1] && self.refs.is_empty()) {
                 self.last_main = Some(m.clone());
             }

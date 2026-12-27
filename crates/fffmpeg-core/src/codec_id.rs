@@ -121,6 +121,10 @@ codec_ids! {
     PcmS16be, "pcm_s16be", Audio, "PCM signed 16-bit big-endian";
     PcmU16le, "pcm_u16le", Audio, "PCM unsigned 16-bit little-endian";
     PcmU16be, "pcm_u16be", Audio, "PCM unsigned 16-bit big-endian";
+    PcmU24le, "pcm_u24le", Audio, "PCM unsigned 24-bit little-endian";
+    PcmU24be, "pcm_u24be", Audio, "PCM unsigned 24-bit big-endian";
+    PcmU32le, "pcm_u32le", Audio, "PCM unsigned 32-bit little-endian";
+    PcmU32be, "pcm_u32be", Audio, "PCM unsigned 32-bit big-endian";
     PcmS24le, "pcm_s24le", Audio, "PCM signed 24-bit little-endian";
     PcmS24be, "pcm_s24be", Audio, "PCM signed 24-bit big-endian";
     PcmS32le, "pcm_s32le", Audio, "PCM signed 32-bit little-endian";
@@ -213,8 +217,8 @@ impl CodecId {
         Some(match self {
             PcmU8 | PcmS8 | PcmAlaw | PcmMulaw => 8,
             PcmS16le | PcmS16be | PcmU16le | PcmU16be => 16,
-            PcmS24le | PcmS24be => 24,
-            PcmS32le | PcmS32be | PcmF32le | PcmF32be => 32,
+            PcmS24le | PcmS24be | PcmU24le | PcmU24be => 24,
+            PcmS32le | PcmS32be | PcmU32le | PcmU32be | PcmF32le | PcmF32be => 32,
             PcmF64le | PcmF64be => 64,
             _ => return None,
         })

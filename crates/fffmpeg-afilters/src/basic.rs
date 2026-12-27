@@ -154,6 +154,9 @@ impl Volume {
 }
 
 impl FrameDsp for Volume {
+    fn wants_source_frames(&self) -> bool {
+        self.per_frame
+    }
     fn set_output_sample_format(&mut self, fmt: SampleFormat) {
         self.sink = Some(fmt);
     }
@@ -738,12 +741,16 @@ fn make_adelay(o: &Options) -> Result<Box<dyn Filter>> {
     let mut specs = Vec::new();
     for d in split_list(&o.string(&["delays"], ""), ',') {
         let bad = || Error::arg(format!("adelay: invalid delay '{d}'"));
-        let s = if let Some(v) = d.strip_suffix('S') {
-            DelaySpec::Samples(v.trim().parse::<f64>().map_err(|_| bad())?.round() as i64)
-        } else if let Some(v) = d.strip_suffix('s') {
-            DelaySpec::Secs(v.trim().parse().map_err(|_| bad())?)
+        // Whole numbers may count samples (`S`) or seconds (`s`); everything else is
+        // milliseconds up to where the number ends, so ffmpeg takes `1.5s` for 1.5 ms.
+        let whole = |suffix: char| d.strip_suffix(suffix).and_then(|v| v.trim().parse::<i64>().ok());
+        let s = if let Some(v) = whole('S') {
+            DelaySpec::Samples(v)
+        } else if let Some(v) = whole('s') {
+            DelaySpec::Secs(v as f64)
         } else {
-            DelaySpec::Ms(d.parse().map_err(|_| bad())?)
+            let end = d.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(d.len());
+            DelaySpec::Ms(d[..end].parse().map_err(|_| bad())?)
         };
         let neg = match s {
             DelaySpec::Ms(v) | DelaySpec::Secs(v) => v < 0.0 || !v.is_finite(),
@@ -1307,9 +1314,11 @@ mod tests {
         assert!(r.planes[1][..250].iter().all(|v| *v == 0.0));
         assert_eq!(&r.planes[1][250..3250], &x[1][..]);
         assert!(r.planes[1][3250..].iter().all(|v| *v == 0.0));
-        let r = run_chunk_invariant("adelay", "delays=0.5s:all=1", 8000, &x);
+        let r = run_chunk_invariant("adelay", "delays=500:all=1", 8000, &x);
         assert_eq!(r.samples(), 7000);
         assert_eq!(&r.planes[1][4000..], &x[1][..]);
+        // `s` belongs to whole numbers only: this is half a millisecond
+        assert_eq!(run_chunk_invariant("adelay", "delays=0.5s:all=1", 8000, &x).samples(), 3004);
         // delay longer than the stream
         let r = run_chunk_invariant("adelay", "5000S|0", 8000, &x);
         assert_eq!(r.samples(), 8000);

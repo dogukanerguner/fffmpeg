@@ -1163,6 +1163,8 @@ impl Mp4Muxer {
         let track_duration = if self.flags.fragmented && !self.flags.delay_moov {
             // No edit list: the track lasts as long as its samples decode.
             up(t.end_dts - start)
+        } else if self.flags.no_edit_list {
+            up(t.pts_duration())
         } else {
             up(tk.saturating_add(start_pts.max(0)))
         };
@@ -3113,12 +3115,31 @@ impl Muxer for Mp4Muxer {
             }
             self.out.flush()
         } else {
+            self.start_together();
             self.finish_progressive()
         }
     }
 }
 
 impl Mp4Muxer {
+    /// Without edit lists nothing says that a track starts later than the others: its first
+    /// sample is made longer instead, so that the rest is in its place.
+    fn start_together(&mut self) {
+        if !self.flags.no_edit_list {
+            return;
+        }
+        // (start of a track in microseconds)
+        let at = |t: &MTrack| mul_div(t.start(), 1_000_000, t.timescale as i64);
+        let used = |t: &&mut MTrack| !t.dropped && t.nb_samples > 0;
+        let Some(base) = self.tracks.iter_mut().filter(used).map(|t| at(t)).min() else { return };
+        for t in self.tracks.iter_mut().filter(used) {
+            let lead = mul_div(at(t) - base, t.timescale as i64, 1_000_000);
+            if let (Some(first), Some(start), true) = (t.samples.first_mut(), t.start_dts, lead > 0) {
+                first.dts -= lead;
+                t.start_dts = Some(start - lead);
+            }
+        }
+    }
     /// The chapter list as a QuickTime text track: its samples open the `mdat`.
     fn write_chapter_samples(&mut self) -> Result<()> {
         if self.chapters.is_empty() || !matches!(self.mode, Mode::Mp4 | Mode::Mov | Mode::Ipod) {
