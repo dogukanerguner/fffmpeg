@@ -201,15 +201,29 @@ struct Pairs {
     coef: Vec<[i16; 16]>,
 }
 
+/// The filters are padded to multiples of four taps, and not all outputs have the zeros at
+/// the same end: how many taps in a row hold all weights of any output, and the first of
+/// them for every output.
+fn windows(a: &Axis) -> (usize, Vec<usize>) {
+    let ends = |row: &[i16]| {
+        let first = row.iter().position(|c| *c != 0).unwrap_or(0);
+        (first, row.iter().rposition(|c| *c != 0).map_or(first + 1, |l| l + 1))
+    };
+    let ends: Vec<_> = a.coef.chunks_exact(a.taps).map(ends).collect();
+    let used = ends.iter().map(|(a, b)| b - a).max().unwrap_or(1);
+    // (never beyond the last tap there is)
+    (used, ends.iter().map(|(first, _)| *first.min(&(a.taps - used))).collect())
+}
+
 impl Pairs {
     fn new(a: &Axis) -> Option<Pairs> {
-        // the filters are padded to multiples of four taps: leave out what is always zero
-        let used = (0..a.taps).rev().find(|t| a.coef.chunks_exact(a.taps).any(|row| row[*t] != 0))? + 1;
+        let (used, skip) = windows(a);
         let n = used.div_ceil(2);
         // outputs behind the last one repeat it
         let at = |i: usize| i.min(a.pos.len() - 1);
+        let first_of = |i: usize| a.pos[i] + skip[i] as u32;
         let blocks: Vec<[u32; 8]> =
-            (0..a.pos.len().div_ceil(8)).map(|b| std::array::from_fn(|j| a.pos[at(8 * b + j)])).collect();
+            (0..a.pos.len().div_ceil(8)).map(|b| std::array::from_fn(|j| first_of(at(8 * b + j)))).collect();
         let span = |c: &[u32]| c.iter().max().unwrap_or(&0) - c.iter().min().unwrap_or(&0);
         let near = blocks.iter().all(|c| span(c) <= 14);
         let count = blocks.len();
@@ -230,8 +244,8 @@ impl Pairs {
             p.blocks.push((first, pick));
             for q in 0..n {
                 p.coef.push(std::array::from_fn(|j| {
-                    let row = &a.coef[at(8 * b + j / 2) * a.taps..][..a.taps];
-                    row.get(2 * q + j % 2).copied().unwrap_or(0)
+                    let i = at(8 * b + j / 2);
+                    a.coef[i * a.taps..][..a.taps].get(skip[i] + 2 * q + j % 2).copied().unwrap_or(0)
                 }));
             }
         }
@@ -479,7 +493,9 @@ impl HFilter8 {
                     (3, true) => x86::h8_woven::<3, true>(p, src, out),
                     (4, true) => x86::h8_woven::<4, true>(p, src, out),
                     (5, true) => x86::h8_woven::<5, true>(p, src, out),
+                    (6, true) => x86::h8_woven::<6, true>(p, src, out),
                     (2, false) => x86::h8_woven::<2, false>(p, src, out),
+                    (3, false) => x86::h8_woven::<3, false>(p, src, out),
                     (4, false) => x86::h8_woven::<4, false>(p, src, out),
                     (5, false) => x86::h8_woven::<5, false>(p, src, out),
                     (6, false) => x86::h8_woven::<6, false>(p, src, out),
@@ -551,16 +567,12 @@ struct Pairs16 {
 impl Pairs16 {
     /// `None` where the ratio is too large. Covers whole groups of eight outputs only.
     fn new(a: &Axis) -> Option<Pairs16> {
-        let used = |row: &[i16]| {
-            let first = row.iter().position(|c| *c != 0).unwrap_or(0);
-            (first, row.iter().rposition(|c| *c != 0).map_or(1, |l| l + 1 - first))
-        };
-        let n = a.coef.chunks_exact(a.taps).map(|row| used(row).1).max()?.div_ceil(2);
+        let (used, skip) = windows(a);
+        let n = used.div_ceil(2);
         let mut p = Pairs16 { n, blocks: Vec::new(), coef: Vec::new() };
-        for (pos, coef) in a.pos.chunks_exact(8).zip(a.coef.chunks_exact(8 * a.taps)) {
+        let blocks = a.pos.chunks_exact(8).zip(a.coef.chunks_exact(8 * a.taps)).zip(skip.chunks_exact(8));
+        for ((pos, coef), skip) in blocks {
             let row = |j: usize| &coef[j * a.taps..][..a.taps];
-            // the taps that count, but none before the first or behind the last one there is
-            let skip: [usize; 8] = std::array::from_fn(|j| used(row(j)).0.min(a.taps.saturating_sub(2 * n)));
             let at: [u32; 8] = std::array::from_fn(|j| pos[j] + skip[j] as u32);
             let (lo, hi) = at.split_at(4);
             let first = [*lo.iter().min()?, *hi.iter().min()?];
@@ -592,14 +604,10 @@ impl HFilter16 {
             return f;
         }
         let a = &f.axis;
-        let ends = |c: &[i16]| {
-            let first = c.iter().position(|c| *c != 0).unwrap_or(0);
-            (first, c.iter().rposition(|c| *c != 0).map_or(first + 1, |l| l + 1))
-        };
-        let used = a.coef.chunks_exact(a.taps).map(ends).map(|(a, b)| b - a).max().unwrap_or(1);
-        for (pos, coef) in a.pos.chunks_exact(8).zip(a.coef.chunks_exact(8 * a.taps)) {
+        let (used, skip) = windows(a);
+        let blocks = a.pos.chunks_exact(8).zip(a.coef.chunks_exact(8 * a.taps)).zip(skip.chunks_exact(8));
+        for ((pos, coef), from) in blocks {
             // (first tap that counts, in the picture and among the weights)
-            let from: [usize; 8] = std::array::from_fn(|i| ends(&coef[i * a.taps..][..a.taps]).0.min(a.taps - used));
             let at: [usize; 8] = std::array::from_fn(|i| pos[i] as usize + from[i]);
             let base = at.iter().copied().min().unwrap_or(0);
             if at.iter().any(|p| p - base > 7 + 8) {
@@ -1138,14 +1146,69 @@ pub fn v_deep(tier: Tier, taps: &[VTap<'_>], bits: u32, out: &mut [u16]) {
 }
 
 /// Constants of a conversion of pixels that share their chroma in pairs to RGB: a ramp
-/// `(i * step + add) >> 16` entered at the luma plus an offset for the chroma.
+/// `i + ((i * frac + add) >> 16)` entered at the luma plus an offset for the chroma.
 #[derive(Clone, Copy, Debug)]
 pub struct Ramp {
     /// Fraction of the step (its whole part is 1).
-    pub frac: i16,
-    pub add: i32,
+    frac: i16,
+    add: i32,
     /// Offsets per chroma code (V→R, U→G, V→G, U→B), 16.16.
-    pub shift: [i32; 4],
+    shift: [i32; 4],
+    /// `shift` as a whole number and the rest (at most one half), and the constant part of
+    /// the offsets, times 128.
+    whole: [i16; 4],
+    rest: [i16; 4],
+    base: [i16; 4],
+    /// Weight and addend of a ramp with a single 16-bit product and 6 fraction bits that
+    /// gives the same results after clipping, for any `i`.
+    quick: Option<(i16, i16)>,
+}
+
+impl Ramp {
+    pub fn new(frac: i16, add: i32, shift: [i32; 4]) -> Ramp {
+        let whole = shift.map(|s| (s + 32768) >> 16);
+        Ramp {
+            frac,
+            add,
+            shift,
+            whole: whole.map(|w| w as i16),
+            rest: std::array::from_fn(|i| (shift[i] - (whole[i] << 16)).min(32767) as i16),
+            base: shift.map(|s| (-(s >> 9) * 128) as i16),
+            quick: Ramp::find(frac as i32, add).filter(|_| whole.iter().all(|w| (-2..=2).contains(w))),
+        }
+    }
+
+    /// The result of the ramp at `i`.
+    #[inline(always)]
+    fn at(i: i32, frac: i32, add: i32) -> i32 {
+        (i + ((i * frac + add) >> 16)).clamp(0, 255)
+    }
+
+    /// `i * 128`, saturated, times `mul`: the rounded high half.
+    #[inline(always)]
+    fn product(i: i32, mul: i32) -> i32 {
+        ((i * 128).clamp(-32768, 32767) * mul + (1 << 14)) >> 15
+    }
+
+    fn find(frac: i32, add: i32) -> Option<(i16, i16)> {
+        let exact = (65536 + frac) / 4;
+        (exact - 2..=exact + 3).filter(|m| (1..32768).contains(m)).find_map(|m| {
+            // (the product does not change any more from 256 on in either direction)
+            let (mut lo, mut hi) = (i16::MIN as i32, i16::MAX as i32 - 32767 * m / 32768 - 1);
+            for i in -300..=300 {
+                let (v, want) = (Ramp::product(i, m), Ramp::at(i, frac, add));
+                if want > 0 {
+                    lo = lo.max(64 * want - v);
+                }
+                if want < 255 {
+                    hi = hi.min(64 * want + 63 - v);
+                }
+            }
+            // both ends stay clipped for the values not looked at
+            let ends = Ramp::at(-300, frac, add) == 0 && Ramp::at(300, frac, add) == 255;
+            (lo <= hi && ends && lo > -10000).then_some((m as i16, lo as i16))
+        })
+    }
 }
 
 /// `y.len()` pixels to R, G and B; `u` and `v` hold one sample per two pixels.
@@ -1155,21 +1218,22 @@ pub fn ramp(k: &Ramp, y: &[i16], u: &[u8], v: &[u8], rgb: [&mut [u8]; 3]) {
     assert!(r.len() >= n && g.len() >= n && b.len() >= n && u.len() >= n.div_ceil(2) && v.len() >= n.div_ceil(2));
     #[cfg(target_arch = "aarch64")]
     // SAFETY: all slices hold the samples of the whole groups of 16 pixels.
-    let done = unsafe { neon::ramp(k, y, u, v, [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()]) };
+    let done = match k.quick {
+        Some(q) => unsafe { neon::ramp(k, q, y, u, v, [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()]) },
+        None => 0,
+    };
     #[cfg(target_arch = "x86_64")]
-    let done = if crate::cpu::tier() >= Tier::Avx2 {
+    let done = match k.quick {
         // SAFETY: as above, and the CPU supports AVX2.
-        unsafe { x86::ramp(k, y, u, v, [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()]) }
-    } else {
-        0
+        Some(q) if crate::cpu::tier() >= Tier::Avx2 => unsafe {
+            x86::ramp(k, q, y, u, v, [r.as_mut_ptr(), g.as_mut_ptr(), b.as_mut_ptr()])
+        },
+        _ => 0,
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
     let offset = |c: u8, i: usize| (((c as i32 * k.shift[i]) >> 16) - (k.shift[i] >> 9)) as i16;
-    let at = |l: i16, o: i16| {
-        let i = (l + o) as i32;
-        (i + ((i * k.frac as i32 + k.add) >> 16)).clamp(0, 255) as u8
-    };
+    let at = |l: i16, o: i16| Ramp::at((l + o) as i32, k.frac as i32, k.add) as u8;
     for x in done..n {
         let (u, v) = (u[x / 2], v[x / 2]);
         r[x] = at(y[x], offset(v, 0));
@@ -1275,11 +1339,13 @@ pub fn interleave<const N: usize>(parts: [&[u8]; N], out: &mut [u8]) {
     // SAFETY: groups of 16 pixels that lie inside every part and inside `out`.
     let done = unsafe { neon::interleave::<N>(&parts, n, out.as_mut_ptr()) };
     #[cfg(target_arch = "x86_64")]
-    let done = if (N == 3 || N == 4) && crate::cpu::tier() >= Tier::Ssse3 {
+    let done = match crate::cpu::tier() {
+        _ if N != 3 && N != 4 => 0,
+        // SAFETY: as above, and the CPU supports AVX2.
+        Tier::Avx2 if n >= 32 => unsafe { x86::interleave_avx2::<N>(&parts, n, out.as_mut_ptr()) },
         // SAFETY: as above, and the CPU supports SSSE3.
-        unsafe { x86::interleave::<N>(&parts, n, out.as_mut_ptr()) }
-    } else {
-        0
+        t if t >= Tier::Ssse3 => unsafe { x86::interleave::<N>(&parts, n, out.as_mut_ptr()) },
+        _ => 0,
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let done = 0;
@@ -1660,30 +1726,25 @@ mod neon {
     ///
     /// # Safety
     /// The slices and pointers hold `y.len()` pixels (`u` and `v` one sample per two).
-    pub unsafe fn ramp(k: &Ramp, y: &[i16], u: &[u8], v: &[u8], out: [*mut u8; 3]) -> usize {
+    pub unsafe fn ramp(k: &Ramp, quick: (i16, i16), y: &[i16], u: &[u8], v: &[u8], out: [*mut u8; 3]) -> usize {
         let n = y.len() / 16 * 16;
-        let add = vdupq_n_s32(k.add);
-        let offset = |c: uint8x8_t, i: usize| -> int16x8_t {
-            let c = vmovl_u8(c);
-            let half = |c: uint16x4_t| {
-                let p = vmulq_n_s32(vreinterpretq_s32_u32(vmovl_u16(c)), k.shift[i]);
-                vsubq_s32(vshrq_n_s32::<16>(p), vdupq_n_s32(k.shift[i] >> 9))
-            };
-            vcombine_s16(vmovn_s32(half(vget_low_u16(c))), vmovn_s32(half(vget_high_u16(c))))
+        let (mul, add) = (vdupq_n_s16(quick.0), vdupq_n_s16(quick.1));
+        let part = |i: usize| [k.whole[i], k.rest[i], k.base[i]].map(|v| vdupq_n_s16(v));
+        let parts = [part(0), part(1), part(2), part(3)];
+        // (sums of 16 bits wrap around on the way, never the result)
+        let offset = |c: int16x8_t, i: usize| {
+            let [whole, rest, base] = parts[i];
+            vshrq_n_s16::<7>(vaddq_s16(vqdmulhq_s16(vshrq_n_s16::<1>(c), rest), vmlaq_s16(base, c, whole)))
         };
-        let at = |l: int16x8_t, o: int16x8_t| -> uint8x8_t {
-            let i = vaddq_s16(l, o);
-            let lo = vshrn_n_s32::<16>(vmlal_n_s16(add, vget_low_s16(i), k.frac));
-            let v = vshrn_high_n_s32::<16>(lo, vmlal_high_n_s16(add, i, k.frac));
-            vqmovun_s16(vqaddq_s16(i, v))
-        };
+        let at = |l: int16x8_t, o: int16x8_t| vaddq_s16(vqrdmulhq_s16(vqshlq_n_s16::<7>(vaddq_s16(l, o)), mul), add);
         for x in (0..n).step_by(16) {
             let (l0, l1) = (vld1q_s16(y.as_ptr().add(x)), vld1q_s16(y.as_ptr().add(x + 8)));
-            let (cu, cv) = (vld1_u8(u.as_ptr().add(x / 2)), vld1_u8(v.as_ptr().add(x / 2)));
+            let wide = |c: *const u8| vreinterpretq_s16_u16(vshll_n_u8::<7>(vld1_u8(c.add(x / 2))));
+            let (cu, cv) = (wide(u.as_ptr()), wide(v.as_ptr()));
             let offsets = [offset(cv, 0), vaddq_s16(offset(cu, 1), offset(cv, 2)), offset(cu, 3)];
             for (o, d) in offsets.into_iter().zip(out) {
-                let p = vcombine_u8(at(l0, vzip1q_s16(o, o)), at(l1, vzip2q_s16(o, o)));
-                vst1q_u8(d.add(x), p);
+                let lo = vqshrun_n_s16::<6>(at(l0, vzip1q_s16(o, o)));
+                vst1q_u8(d.add(x), vqshrun_high_n_s16::<6>(lo, at(l1, vzip2q_s16(o, o))));
             }
         }
         n
@@ -2215,29 +2276,32 @@ mod x86 {
     /// `rgb` and `y` hold `y.len()` samples, `u` and `v` half as many; the CPU must have
     /// AVX2.
     #[target_feature(enable = "avx2")]
-    pub unsafe fn ramp(k: &Ramp, y: &[i16], u: &[u8], v: &[u8], rgb: [*mut u8; 3]) -> usize {
+    pub unsafe fn ramp(k: &Ramp, quick: (i16, i16), y: &[i16], u: &[u8], v: &[u8], rgb: [*mut u8; 3]) -> usize {
         let whole = y.len() / 16 * 16;
-        let frac = _mm256_set1_epi32(k.frac as u16 as i32);
-        let add = _mm256_set1_epi32(k.add);
-        let zero = _mm256_setzero_si256();
-        // the offsets of eight chroma samples
-        let offset = |c: __m256i, i: usize| {
-            let v = _mm256_srai_epi32::<16>(_mm256_mullo_epi32(c, _mm256_set1_epi32(k.shift[i])));
-            let v = _mm256_sub_epi32(v, _mm256_set1_epi32(k.shift[i] >> 9));
-            _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+        let (mul, add) = (_mm256_set1_epi16(quick.0), _mm256_set1_epi16(quick.1));
+        let (least, most) = (_mm256_set1_epi16(-256), _mm256_set1_epi16(255));
+        let part = |i: usize| [k.whole[i], k.rest[i], k.base[i]].map(|v| _mm_set1_epi16(v));
+        let parts = [part(0), part(1), part(2), part(3)];
+        // the offsets of eight chroma samples (sums of 16 bits wrap around on the way,
+        // never the result)
+        let offset = |c: __m128i, i: usize| {
+            let [whole, rest, base] = parts[i];
+            let v = _mm_add_epi16(_mm_mulhi_epi16(c, rest), _mm_mullo_epi16(c, whole));
+            _mm_srai_epi16::<7>(_mm_add_epi16(v, base))
         };
         for x in (0..whole).step_by(16) {
             let l = _mm256_loadu_si256(y.as_ptr().add(x) as *const __m256i);
-            let u = _mm256_cvtepu8_epi32(_mm_loadl_epi64(u.as_ptr().add(x / 2) as *const __m128i));
-            let v = _mm256_cvtepu8_epi32(_mm_loadl_epi64(v.as_ptr().add(x / 2) as *const __m128i));
+            let wide =
+                |c: *const u8| _mm_slli_epi16::<7>(_mm_cvtepu8_epi16(_mm_loadl_epi64(c.add(x / 2) as *const __m128i)));
+            let (u, v) = (wide(u.as_ptr()), wide(v.as_ptr()));
             let green = _mm_add_epi16(offset(u, 1), offset(v, 2));
             for (o, p) in [offset(v, 0), green, offset(u, 3)].into_iter().zip(rgb) {
                 // every chroma sample serves two pixels
                 let o = _mm256_set_m128i(_mm_unpackhi_epi16(o, o), _mm_unpacklo_epi16(o, o));
-                let i = _mm256_add_epi16(l, o);
-                let part = |v: __m256i| _mm256_srai_epi32::<16>(_mm256_add_epi32(_mm256_madd_epi16(v, frac), add));
-                let f = _mm256_packs_epi32(part(_mm256_unpacklo_epi16(i, zero)), part(_mm256_unpackhi_epi16(i, zero)));
-                let i = _mm256_adds_epi16(i, f);
+                // (255 and -256 are as good as anything beyond)
+                let i = _mm256_max_epi16(_mm256_min_epi16(_mm256_add_epi16(l, o), most), least);
+                let i = _mm256_add_epi16(_mm256_mulhrs_epi16(_mm256_slli_epi16::<7>(i), mul), add);
+                let i = _mm256_srai_epi16::<6>(i);
                 let b = _mm_packus_epi16(_mm256_castsi256_si128(i), _mm256_extracti128_si256::<1>(i));
                 _mm_storeu_si128(p.add(x) as *mut __m128i, b);
             }
@@ -2253,19 +2317,8 @@ mod x86 {
     #[target_feature(enable = "ssse3")]
     pub unsafe fn interleave<const N: usize>(parts: &[&[u8]; N], n: usize, out: *mut u8) -> usize {
         let whole = n / 16 * 16;
-        // which byte of part `c` goes where in the `o`th output register
-        let pick = |o: usize, c: usize| {
-            let m: [u8; 16] = std::array::from_fn(|j| {
-                let at = 16 * o + j;
-                if at % N == c {
-                    (at / N) as u8
-                } else {
-                    0x80
-                }
-            });
-            _mm_loadu_si128(m.as_ptr() as *const __m128i)
-        };
-        let picks: [[__m128i; N]; N] = std::array::from_fn(|o| std::array::from_fn(|c| pick(o, c)));
+        let picks: [[__m128i; N]; N] =
+            std::array::from_fn(|o| std::array::from_fn(|c| _mm_loadu_si128(Spread::<N>::TO[o][c].as_ptr().cast())));
         for x in (0..whole).step_by(16) {
             let v: [__m128i; N] = std::array::from_fn(|c| _mm_loadu_si128(parts[c].as_ptr().add(x) as *const __m128i));
             for (o, picks) in picks.iter().enumerate() {
@@ -2275,6 +2328,69 @@ mod x86 {
                 }
                 _mm_storeu_si128(out.add(N * x + 16 * o) as *mut __m128i, r);
             }
+        }
+        whole
+    }
+
+    /// Which byte of part `c` goes where in the `o`th register of `N` interleaved parts.
+    struct Spread<const N: usize>;
+
+    impl<const N: usize> Spread<N> {
+        const TO: [[[u8; 16]; N]; N] = {
+            let mut to = [[[0x80; 16]; N]; N];
+            let mut at = 0;
+            while at < 16 * N {
+                to[at / 16][at % N][at % 16] = (at / N) as u8;
+                at += 1;
+            }
+            to
+        };
+    }
+
+    /// Whole groups of 32 pixels of [`super::interleave`]; returns how many pixels that
+    /// makes.
+    ///
+    /// # Safety
+    /// As for [`interleave`]; the CPU must have AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn interleave_avx2<const N: usize>(parts: &[&[u8]; N], n: usize, out: *mut u8) -> usize {
+        let whole = n / 32 * 32;
+        let load = |c: usize, x: usize| _mm256_loadu_si256(parts[c].as_ptr().add(x).cast());
+        if N == 4 {
+            for x in (0..whole).step_by(32) {
+                let (a, b, c, d) = (load(0, x), load(1, x), load(2, x), load(3, x));
+                let (ab, cd) = (_mm256_unpacklo_epi8(a, b), _mm256_unpacklo_epi8(c, d));
+                let (ef, gh) = (_mm256_unpackhi_epi8(a, b), _mm256_unpackhi_epi8(c, d));
+                // (pixels 0 to 3 and 16 to 19, and so on)
+                let (p, q) = (_mm256_unpacklo_epi16(ab, cd), _mm256_unpackhi_epi16(ab, cd));
+                let (r, s) = (_mm256_unpacklo_epi16(ef, gh), _mm256_unpackhi_epi16(ef, gh));
+                let halves = [
+                    _mm256_permute2x128_si256::<0x20>(p, q),
+                    _mm256_permute2x128_si256::<0x20>(r, s),
+                    _mm256_permute2x128_si256::<0x31>(p, q),
+                    _mm256_permute2x128_si256::<0x31>(r, s),
+                ];
+                for (i, v) in halves.into_iter().enumerate() {
+                    _mm256_storeu_si256(out.add(4 * x + 32 * i).cast(), v);
+                }
+            }
+            return whole;
+        }
+        let picks: [[__m256i; 3]; 3] = std::array::from_fn(|o| {
+            std::array::from_fn(|c| _mm256_broadcastsi128_si256(_mm_loadu_si128(Spread::<3>::TO[o][c].as_ptr().cast())))
+        });
+        for x in (0..whole).step_by(32) {
+            let v = [load(0, x), load(1, x), load(2, x)];
+            // registers `o` and `o + 3` of the six
+            let mix = |o: usize| {
+                let [a, b, c] = picks[o];
+                let ab = _mm256_or_si256(_mm256_shuffle_epi8(v[0], a), _mm256_shuffle_epi8(v[1], b));
+                _mm256_or_si256(ab, _mm256_shuffle_epi8(v[2], c))
+            };
+            let (p, q, r) = (mix(0), mix(1), mix(2));
+            _mm256_storeu_si256(out.add(3 * x).cast(), _mm256_permute2x128_si256::<0x20>(p, q));
+            _mm256_storeu_si256(out.add(3 * x + 32).cast(), _mm256_permute2x128_si256::<0x30>(r, p));
+            _mm256_storeu_si256(out.add(3 * x + 64).cast(), _mm256_permute2x128_si256::<0x31>(q, r));
         }
         whole
     }
@@ -2949,7 +3065,8 @@ mod tests {
     #[test]
     fn ramps_and_interleaving() {
         let mut r = Rng(11);
-        let k = Ramp { frac: 10770, add: -1220000, shift: [89831, -22049, -45756, 113538] };
+        let k = Ramp::new(10773, -1304482, [89831, -22049, -45756, 113538]);
+        assert!(k.quick.is_some());
         for n in [1usize, 2, 15, 16, 17, 32, 47, 200] {
             let y: Vec<i16> = (0..n).map(|_| (r.next() % 300) as i16 - 20).collect();
             let half = n.div_ceil(2);
@@ -2970,6 +3087,53 @@ mod tests {
             let mut px = vec![0u8; 4 * n];
             interleave([&a[..], &b[..], &c[..], &a[..]], &mut px);
             assert!((0..n).all(|x| px[4 * x..][..4] == [a[x], b[x], c[x], a[x]]), "{n}");
+        }
+    }
+
+    /// Every luma against every chroma code, for the constants of all colour matrices.
+    #[test]
+    fn ramps_of_all_matrices() {
+        for (frac, add, shifts) in [
+            (
+                10773,
+                -1304482,
+                [
+                    [100902, -12002, -29994, 118894],
+                    [89830, -22050, -45757, 113537],
+                    [94482, -10544, -36608, 120547],
+                    [100980, -14520, -30539, 116998],
+                    [89702, -21264, -45611, 114050],
+                ],
+            ),
+            (
+                0,
+                32768,
+                [
+                    [103206, -12276, -30679, 121608],
+                    [91881, -22553, -46801, 116129],
+                    [96638, -10784, -37444, 123299],
+                    [103285, -14851, -31236, 119668],
+                    [91750, -21749, -46652, 116653],
+                ],
+            ),
+        ] {
+            for shift in shifts {
+                let k = Ramp::new(frac, add, shift);
+                assert!(k.quick.is_some());
+                let slow = Ramp { quick: None, ..k };
+                let y: Vec<i16> = (-300..=596).flat_map(|l| [l; 2]).collect();
+                let y = &y[..y.len() / 16 * 16];
+                for c in 0..=255u8 {
+                    let (u, v) = (vec![c; y.len() / 2], vec![c.wrapping_mul(77); y.len() / 2]);
+                    let run = |k: &Ramp| {
+                        let mut o = [(); 3].map(|_| vec![0u8; y.len()]);
+                        let [r, g, b] = &mut o;
+                        ramp(k, y, &u, &v, [r, g, b]);
+                        o
+                    };
+                    assert!(run(&k) == run(&slow), "{shift:?} {c}");
+                }
+            }
         }
     }
 

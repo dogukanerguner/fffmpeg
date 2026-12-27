@@ -200,11 +200,11 @@ impl ToRgb {
             gu: r13(-cgu),
             gv: r13(-cgv),
             bu: r13(cbu),
-            ramp: Ramp {
-                frac: (cy16 - 65536) as i16,
-                add: if pc { 32768 } else { (342 - 16) * cy16 as i32 - (400 << 16) + 32768 },
-                shift: [step(crv), step(-cgu), step(-cgv), step(cbu)],
-            },
+            ramp: Ramp::new(
+                (cy16 - 65536) as i16,
+                if pc { 32768 } else { (342 - 16) * cy16 as i32 - (400 << 16) + 32768 },
+                [step(crv), step(-cgu), step(-cgv), step(cbu)],
+            ),
         }
     }
 }
@@ -235,7 +235,7 @@ pub(crate) fn doubled_rgb(src: &VideoFrame, dst: &mut VideoFrame) {
 }
 
 /// Pixels put together at a time (their 32-bit sums stay in the first level cache).
-const BLOCK: usize = 256;
+const BLOCK: usize = 512;
 /// Output rows per task: at least the first number, more where every thread still gets
 /// some tasks. Neighbouring tasks usually go to the same thread, which keeps the
 /// horizontally filtered rows they share; at the other borders they are made twice.
