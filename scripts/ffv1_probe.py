@@ -30,6 +30,7 @@ for c in "tn":
         th = ["-threads", t] if t else []
         for o in (["-coder", "range_def"], ["-coder", "1", "-context", "1"], ["-coder", "0"]):
             jobs.append((f"enc {name} {' '.join(o)} t={t or 'auto'}", [], ["-i", p(c + ".y4m"), "-c:v", "ffv1", *o, *th, p("o.mkv")]))
+            if not t: jobs.append((f"enc-null {name} {' '.join(o)} t=auto", [], ["-i", p(c + ".y4m"), "-c:v", "ffv1", *o, "-f", "null", "-"]))
         for k in "rg":
             jobs.append((f"dec {name} {'range' if k == 'r' else 'rice'} t={t or 'auto'}", th, ["-i", p(c + k + ".mkv"), "-f", "null", "-"]))
 only = os.environ.get("ONLY", "")
@@ -52,7 +53,7 @@ for c in "tn":
     say(f"\nmd5 {c}: {len({md5('ffmpeg', p('o.mkv')), md5('ffmpeg', p(c + '.y4m')), md5(BR, p(c + 'r.mkv')), md5(BR, p(c + 'g.mkv'))}) == 1}")
 for c in "tn":
     for o in ("-coder range_def", "-coder 1 -context 1", "-coder 0", "-coder 0 -context 1", "-coder 1 -g 1 -slices 24", "-level 1 -coder 1", "-coder 1 -pix_fmt yuv422p10le", "-coder 1 -pix_fmt bgra", "-coder 1 -pix_fmt gray16le"):
-        m = {sh(f"{e} -v error -i {p(c + '.y4m')} -frames:v 40 -c:v ffv1 {o} -f framemd5 - | md5sum") for e in (MAIN, BR, "FFFMPEG_SIMD=scalar " + BR, BR.replace("fffmpeg", "fffmpeg", 1) + " -threads 1")}
+        m = {sh(f"{e} -v error -i {p(c + '.y4m')} -frames:v 40 -c:v ffv1 {o} -f framemd5 - | grep -v software | md5sum") for e in (MAIN, BR, "FFFMPEG_SIMD=scalar " + BR, BR.replace("fffmpeg", "fffmpeg", 1) + " -threads 1")}
         say(f"\nsame packets as main, {c} {o}: {len(m) == 1} {len(m)}")
 perf = sh("ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1").strip() or shutil.which("perf")
 if perf:

@@ -25,8 +25,12 @@ use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
-/// Upper limit for the pictures encoded together, in bytes. As many can be waiting.
-const MAX_WAITING: usize = 128 << 20;
+/// Upper limit for the pictures encoded together, in bytes. There can be [`AT_ONCE`] times
+/// as many on the way, and as many again waiting.
+const MAX_WAITING: usize = 96 << 20;
+
+/// Batches encoded at the same time if they do not depend on each other.
+const AT_ONCE: usize = 2;
 
 /// An integer or one of the names of an option.
 fn choice(o: &Options, key: &str, names: &[(&str, i64)], range: std::ops::RangeInclusive<i64>) -> Result<Option<i64>> {
@@ -59,8 +63,8 @@ pub struct Ffv1Encoder {
     parallel: bool,
     pool: Option<rayon::ThreadPool>,
     waiting: Vec<VideoFrame>,
-    /// The result of the frames that are being encoded.
-    running: Option<Receiver<std::thread::Result<Done>>>,
+    /// The results of the batches that are being encoded.
+    running: VecDeque<Receiver<std::thread::Result<Done>>>,
     /// Number of the first waiting frame.
     first: u64,
     queue: VecDeque<Packet>,
@@ -164,7 +168,7 @@ impl Ffv1Encoder {
             let most = (MAX_WAITING / format.image_size(p.width, p.height).max(1)).clamp(1, 128);
             // Enough jobs to keep all threads, and with the range coder all their lanes, busy
             // to the end of the batch. Each group of pictures has one for each slice.
-            let jobs = workers * if c.coder == 0 { 3 } else { LANES };
+            let jobs = workers * if c.coder == 0 { 3 } else { LANES / AT_ONCE };
             let gop = usize::try_from(gop).unwrap_or(usize::MAX);
             let groups = jobs.div_ceil(cells.len()).max(8usize.div_ceil(gop));
             if gop <= most {
@@ -190,7 +194,7 @@ impl Ffv1Encoder {
                 .then(|| rayon::ThreadPoolBuilder::new().num_threads(cfg.threads).build().ok())
                 .flatten(),
             waiting: Vec::new(),
-            running: None,
+            running: VecDeque::new(),
             first: 0,
             queue: VecDeque::new(),
             flushed: false,
@@ -200,12 +204,13 @@ impl Ffv1Encoder {
     /// Encode the waiting frames, in the background if there are several threads, so that the
     /// next ones can be collected in the meantime.
     fn encode_waiting(&mut self) {
-        // these know the states to go on with
-        self.finish_running();
         let frames = std::mem::take(&mut self.waiting);
         if frames.is_empty() {
             return;
         }
+        // Without a key frame at the start the states of the slices before are needed.
+        let independent = self.first.is_multiple_of(self.gop);
+        self.finish_running(if independent { AT_ONCE - 1 } else { 0 });
         let key: Vec<bool> = (0..frames.len() as u64).map(|i| (self.first + i).is_multiple_of(self.gop)).collect();
         self.first += frames.len() as u64;
         // one job for each run of dependent frames and each slice
@@ -229,6 +234,7 @@ impl Ffv1Encoder {
         let batch = Batch { stream: self.stream.clone(), sar: self.params.sar, set: self.set, frames, key };
         if !self.parallel || chains.len() < 2 {
             let done = batch.encode(chains);
+            self.finish_running(0);
             return self.finish(Done { batch, runs, chains: done });
         }
         let (send, receive) = std::sync::mpsc::sync_channel(1);
@@ -246,16 +252,17 @@ impl Ffv1Encoder {
             None if rayon::current_thread_index().is_some() => job(),
             None => rayon::spawn(job),
         }
-        self.running = Some(receive);
+        self.running.push_back(receive);
     }
 
-    /// Wait for the frames that are being encoded.
-    fn finish_running(&mut self) {
-        match self.running.take().map(|r| r.recv()) {
-            Some(Ok(Ok(done))) => self.finish(done),
-            Some(Ok(Err(panic))) => std::panic::resume_unwind(panic),
-            Some(Err(_)) => unreachable!("the job always sends something"),
-            None => {}
+    /// Wait until at most `most` batches are being encoded.
+    fn finish_running(&mut self, most: usize) {
+        while self.running.len() > most {
+            match self.running.pop_front().map(|r| r.recv()) {
+                Some(Ok(Ok(done))) => self.finish(done),
+                Some(Ok(Err(panic))) => std::panic::resume_unwind(panic),
+                _ => unreachable!("the job always sends something"),
+            }
         }
     }
 
@@ -337,7 +344,7 @@ impl Encoder for Ffv1Encoder {
 
     fn flush(&mut self) -> Result<()> {
         self.encode_waiting();
-        self.finish_running();
+        self.finish_running(0);
         self.flushed = true;
         Ok(())
     }
