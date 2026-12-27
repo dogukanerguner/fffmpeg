@@ -790,6 +790,17 @@ impl MatroskaMuxer {
                 }
             }
         }
+        // Pictures that do not last as long as the track's frame rate says.
+        if media == MediaType::Video && dur > 0 {
+            let fr = self.streams[pkt.stream_index].params.frame_rate;
+            if fr.num > 0 && fr.den > 0 {
+                let ns = 1_000_000_000i128 * fr.den as i128 / fr.num as i128;
+                let ticks = ns / self.scale as i128;
+                if !(ticks..=ticks + 1).contains(&(dur as i128)) {
+                    group_dur = Some(dur as u64);
+                }
+            }
+        }
         let is_video = media == MediaType::Video;
         let is_sub = media == MediaType::Subtitle;
         let key = pkt.key || is_sub || (media == MediaType::Audio && tr.codec != CodecId::TrueHd);

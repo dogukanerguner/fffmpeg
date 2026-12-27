@@ -540,7 +540,8 @@ impl Filter for Scale {
         if let Some(want) = self.want_fmt {
             // (a change of the range alone runs through the scaler, too)
             let from = self.in_color(inp.color);
-            let range = inp.pix_fmt.is_yuv() && self.out_color(want, from).is_full() != from.is_full();
+            let range = (inp.pix_fmt.is_yuv() && self.out_color(want, from).is_full() != from.is_full())
+                || (inp.pix_fmt.is_gray() && want.is_yuv() && self.out_range == ColorRange::Full);
             if (w, h) != (inp.width, inp.height) || range {
                 self.mid = mid_format(inp.pix_fmt, want);
                 if self.mid.is_some() {

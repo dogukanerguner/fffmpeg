@@ -283,7 +283,9 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         yuv420p_to_p010(src, &mut dst);
         return Ok(dst);
     }
-    if same_color && changes_depth(src.format, dst_fmt) {
+    if (same_color && changes_depth(src.format, dst_fmt))
+        || (src.color.is_full() && sws::deep(src.format) && dst_fmt == PixelFormat::Gray8)
+    {
         let mut dst = VideoFrame::for_overwrite(dst_fmt, src.width, src.height);
         dst.copy_props(src);
         dst.color = color;
@@ -410,6 +412,8 @@ fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
     }
     for (i, (sp, dp)) in src.planes.iter().zip(&mut dst.planes).enumerate() {
         let (w, h) = (src.format.plane_width(i, src.width), src.format.plane_height(i, src.height));
+        // (white is all ones in both, with full range)
+        let full = src.color.is_full() && i == 0;
         // (interleaved chroma: both parts of every pair)
         let w = if semi && i == 1 { 2 * w } else { w };
         let (wide_src, wide_dst) = (1 + (s > 8) as usize, 1 + (d > 8) as usize);
@@ -421,11 +425,13 @@ fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
                 let up = d - s;
                 if s == 8 {
                     for (o, v) in to.chunks_exact_mut(2).zip(from) {
-                        o.copy_from_slice(&((*v as u16) << up).to_le_bytes());
+                        let low = if full { *v as u16 >> (s - up.min(s)) } else { 0 };
+                        o.copy_from_slice(&((*v as u16) << up | low).to_le_bytes());
                     }
                 } else {
                     for (o, v) in to.chunks_exact_mut(2).zip(from.chunks_exact(2)) {
-                        o.copy_from_slice(&(words(v) << up).to_le_bytes());
+                        let low = if full { words(v) >> (s - up) } else { 0 };
+                        o.copy_from_slice(&(words(v) << up | low).to_le_bytes());
                     }
                 }
                 return;
@@ -437,7 +443,9 @@ fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
                 _ => sws::DITHER[y & 7][x & 7] as u16,
             });
             let (down, max) = (s - d, (1u16 << d) - 1);
-            let one = |v: &[u8], x: usize| (words(v).saturating_add(dither[x & 15]) >> down).min(max);
+            let excess = |v: u16| if full { v >> d } else { 0 };
+            let one =
+                |v: &[u8], x: usize| ((words(v) - excess(words(v))).saturating_add(dither[x & 15]) >> down).min(max);
             if d == 8 {
                 let whole = w / 16 * 16;
                 for (o, v) in to.chunks_exact_mut(16).zip(from.chunks_exact(32)) {
