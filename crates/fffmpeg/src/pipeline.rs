@@ -1367,6 +1367,14 @@ fn build_plan(
                 }
                 graphs[graph].outputs[pad] = Some((oi, streams.len()));
             }
+            if let (MediaType::Video, true, Some(m)) =
+                (plan.media, plan.encoder.is_some(), fo.get_for("fps_mode", plan.ident))
+            {
+                if crate::vsync::Mode::parse(m).is_err() {
+                    say(format!("Invalid value {m} specified for fps_mode of #{oi}:{}.", streams.len()), false);
+                    return Err(Error::arg(""));
+                }
+            }
             streams.push(plan);
         }
         let mut attachments = Vec::new();
@@ -3842,11 +3850,10 @@ fn video_sync_mode(
         return Ok(Mode::Passthrough);
     }
     let has_rate = has_rate || o.fo.get_for("fpsmax", ident).is_some();
-    let mode = o.fo.get_for("fps_mode", ident);
-    let text = mode.or_else(|| o.fo.get("vsync")).or_else(|| cl.global("vsync"));
+    // `-vsync` is for all output files, wherever it stands
+    let text = o.fo.get_for("fps_mode", ident).or_else(|| cl.global("vsync"));
     let requested = match text {
-        Some(t) => Mode::parse(t, mode.is_none())
-            .map_err(|_| Error::arg(format!("Invalid value '{t}' for option 'fps_mode'")))?,
+        Some(t) => Mode::parse(t).map_err(|_| Error::arg(format!("Invalid value '{t}' for option 'fps_mode'")))?,
         None => None,
     };
     if let Some(m) = requested {

@@ -944,7 +944,7 @@ ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_compl
 ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]streamselect=inputs=2:map=1" -an -c:v ffv1 o.mkv
 
 @r3-f2-framepack [fcomplex] near:o.mkv:60
-ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]framepack=sbs" -an -c:v ffv1 o.mkv
+ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0][1]framepack=sbs" -frames:v 20 -an -c:v ffv1 o.mkv
 
 @r3-f2-concat-trim [fcomplex] near:o.mkv:60
 ffmpeg -y -loglevel error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]trim=0:0.5[a];[1]trim=0.2:0.6,setpts=PTS-STARTPTS[b];[a][b]concat" -an -c:v ffv1 o.mkv
@@ -1891,3 +1891,263 @@ ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechain
 
 @r3-fx-sidechaingate-2 [filters] stdout
 ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate=detection=peak:mode=upward' -t 1.5 -f s16le - | cksum
+
+# --- default frame timing of the muxers ---
+
+@r3-fs-crc-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f crc o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-crc-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f crc o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-crc-cfr [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,null" -c:v rawvideo -f crc o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-framecrc-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f framecrc o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-framecrc-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f framecrc o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-framehash-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f framehash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-framehash-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f framehash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-framemd5-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f framemd5 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-framemd5-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f framemd5 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-hash-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f hash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-hash-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f hash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-hash-cfr [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,null" -c:v rawvideo -f hash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-md5-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f md5 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-md5-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f md5 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-md5-cfr [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,null" -c:v rawvideo -f md5 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-streamhash-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f streamhash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-streamhash-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f streamhash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-streamhash-cfr [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,null" -c:v rawvideo -f streamhash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-null-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f null - | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-null-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f null - | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-nut-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f nut o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-nut-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f nut o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-avi-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f avi o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-avi-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f avi o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-matroska-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f matroska o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-matroska-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f matroska o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-matroska-cfr [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,null" -c:v rawvideo -f matroska o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-data-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f data o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-data-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f data o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-rawvideo-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v rawvideo -f rawvideo o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-rawvideo-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v rawvideo -f rawvideo o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mov-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f mov o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mov-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f mov o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mp4-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f mp4 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mp4-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f mp4 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mp4-cfr [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,null" -c:v libx264 -f mp4 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-ipod-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f ipod o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-ipod-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f ipod o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-3gp-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f 3gp o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-3gp-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f 3gp o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-3g2-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f 3g2 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-3g2-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f 3g2 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-f4v-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f f4v o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-f4v-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f f4v o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-ismv-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f ismv o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-ismv-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f ismv o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-flv-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f flv o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-flv-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f flv o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mpegts-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f mpegts o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mpegts-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f mpegts o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-h264-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f h264 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-h264-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f h264 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-dash-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v libx264 -f dash o.mpd | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-dash-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v libx264 -f dash o.mpd | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-gif-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v gif -f gif o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-gif-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v gif -f gif o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-apng-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v apng -f apng o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-apng-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v apng -f apng o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mjpeg-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v mjpeg -f mjpeg o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mjpeg-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v mjpeg -f mjpeg o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mpjpeg-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v mjpeg -f mpjpeg o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-mpjpeg-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v mjpeg -f mpjpeg o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-image2pipe-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -c:v mjpeg -f image2pipe o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-image2pipe-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -c:v mjpeg -f image2pipe o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-yuv4mpegpipe-slow [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -f yuv4mpegpipe o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-yuv4mpegpipe-fast [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/3" -f yuv4mpegpipe o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-md5-file [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(eq(mod(n,17),9))'" -c:v rawvideo -fps_mode vfr v.nut; ffmpeg -y -v error -progress - -i v.nut -f md5 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-hash-file [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(eq(mod(n,17),9))'" -c:v rawvideo -fps_mode vfr v.nut; ffmpeg -y -v error -progress - -i v.nut -f hash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-streamhash-file [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(eq(mod(n,17),9))'" -c:v rawvideo -fps_mode vfr v.nut; ffmpeg -y -v error -progress - -i v.nut -f streamhash o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-framemd5-file [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(eq(mod(n,17),9))'" -c:v rawvideo -fps_mode vfr v.nut; ffmpeg -y -v error -progress - -i v.nut -f framemd5 o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-crc-file [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(eq(mod(n,17),9))'" -c:v rawvideo -fps_mode vfr v.nut; ffmpeg -y -v error -progress - -i v.nut -f crc o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-null-file [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(eq(mod(n,17),9))'" -c:v rawvideo -fps_mode vfr v.nut; ffmpeg -y -v error -progress - -i v.nut -f null - | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-rawvideo-file [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(eq(mod(n,17),9))'" -c:v rawvideo -fps_mode vfr v.nut; ffmpeg -y -v error -progress - -i v.nut -f rawvideo o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-matroska-file [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(eq(mod(n,17),9))'" -c:v rawvideo -fps_mode vfr v.nut; ffmpeg -y -v error -progress - -i v.nut -c:v rawvideo -f matroska o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-fpsmode-number [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -fps_mode 2 -f framecrc o.x 2>&1 | grep -v deprecated; echo rc=${PIPESTATUS[0]}; grep -c '^0,' o.x
+
+@r3-fs-fpsmode-vscfr [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -fps_mode vscfr -f framecrc o.x 2>&1 | grep -v deprecated; echo rc=${PIPESTATUS[0]}; grep -c '^0,' o.x
+
+@r3-fs-vsync-word [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -vsync vfr -f framecrc o.x 2>&1 | grep -v deprecated; echo rc=${PIPESTATUS[0]}; grep -c '^0,' o.x
+
+@r3-fs-vsync-number [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -vsync 1 -f framecrc o.x 2>&1 | grep -v deprecated; echo rc=${PIPESTATUS[0]}; grep -c '^0,' o.x
+
+@r3-fs-vsync-auto [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -vsync -1 -f framecrc o.x 2>&1 | grep -v deprecated; echo rc=${PIPESTATUS[0]}; grep -c '^0,' o.x
+
+@r3-fs-vsync-bad [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -vsync foo -f framecrc o.x 2>&1 | grep -v deprecated; echo rc=${PIPESTATUS[0]}; grep -c '^0,' o.x
+
+@r3-fs-vsync-range [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -vsync 5 -f framecrc o.x 2>&1 | grep -v deprecated; echo rc=${PIPESTATUS[0]}; grep -c '^0,' o.x
+
+@r3-fs-vsync-fraction [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -vsync 1.5 -f framecrc o.x 2>&1 | grep -v deprecated; echo rc=${PIPESTATUS[0]}; grep -c '^0,' o.x
+
+@r3-fs-vsync-first [rate] stdout
+ffmpeg -y -v error -vsync 1 -i $IN/src.mp4 -an -vf 'scale=64:36,setpts=PTS*1.5' -f framecrc o.x; grep -c '^0,' o.x
+
+@r3-fs-vsync-both-outputs [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vsync cfr -an -vf 'scale=64:36,setpts=PTS*1.5' -f framecrc a.x -an -vf 'scale=64:36,setpts=PTS*1.5' -f framecrc b.x; grep -c '^0,' a.x b.x
+
+@r3-fs-vsync-overridden [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -fps_mode vfr -an -vf 'scale=64:36,setpts=PTS*1.5' -f framecrc a.x -an -vf 'scale=64:36,setpts=PTS*1.5' -f framecrc b.x -vsync cfr -an -vf 'scale=64:36,setpts=PTS*1.5' -f framecrc c.x; grep -c '^0,' a.x b.x c.x
+
+@r3-fs-fpsmode-bad-copy [rate] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -c copy -fps_mode foo o.mkv; echo rc=$?

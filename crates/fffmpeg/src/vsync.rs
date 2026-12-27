@@ -25,17 +25,13 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Value of `-fps_mode`, or of `-vsync`, which also takes numbers. `None` for `auto` (and `-1`).
-    pub fn parse(s: &str, numbers: bool) -> Result<Option<Mode>, ()> {
+    /// Value of `-fps_mode`. `None` for `auto`.
+    pub fn parse(s: &str) -> Result<Option<Mode>, ()> {
         Ok(Some(match s {
             "passthrough" => Mode::Passthrough,
             "cfr" => Mode::Cfr,
             "vfr" => Mode::Vfr,
             "auto" => return Ok(None),
-            "0" if numbers => Mode::Passthrough,
-            "1" if numbers => Mode::Cfr,
-            "2" if numbers => Mode::Vfr,
-            "-1" if numbers => return Ok(None),
             _ => return Err(()),
         }))
     }
@@ -216,5 +212,19 @@ mod tests {
         assert_eq!(v.frame(10.0, 1.0), Slot { first_pts: 10, prev: 0, count: 1, duration: 1 });
         let mut v = VideoSync::new(Mode::Cfr);
         assert_eq!(v.frame(10.0, 1.0).count, 11);
+    }
+
+    /// Which muxers ffmpeg 8.1 gives a constant rate.
+    #[test]
+    fn default_modes() {
+        for f in ["md5", "hash", "streamhash", "framemd5", "framecrc", "mp4", "mov", "matroska", "nut", "mpegts"] {
+            assert_eq!(Mode::for_format(f), Mode::Vfr, "{f}");
+        }
+        for f in ["crc", "rawvideo", "h264", "hls", "dash", "segment", "tee", "ipod", "3gp", "yuv4mpegpipe", "image2"] {
+            assert_eq!(Mode::for_format(f), Mode::Cfr, "{f}");
+        }
+        assert_eq!(Mode::for_format("null"), Mode::Passthrough);
+        assert_eq!(Mode::parse("auto"), Ok(None));
+        assert!(Mode::parse("1").is_err());
     }
 }

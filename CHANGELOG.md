@@ -32,7 +32,9 @@
   header instead of an empty one.
 - `noformat=yuv420p`, `join` with a layout, `interleave`, `separatefields` and `tile=overlap` give ffmpeg's formats, times and
   rates; an encoder gets the RGB format that the last filter could have worked in.
-- The compatibility corpus has 614 more commands (`corpus-r3.txt`).
+- The compatibility corpus has 700 more commands (`corpus-r3.txt`).
+- `-f md5`, `-f hash` and `-f streamhash` keep the frames of a variable-rate input as they are, as in ffmpeg (0.4.0 made the
+  rate constant and could add a frame). `-vsync` applies to all outputs wherever it stands; `-fps_mode` no longer takes numbers.
 - `-output_ts_offset` works (it was ignored); an explicit `-avoid_negative_ts` moves Matroska output by the decode
   times, the `duration` of FLV counts from the first packet, and `ffprobe` shows the length of an MP4 whose
   streams begin apart from the first start to the last end, all as in ffmpeg.
