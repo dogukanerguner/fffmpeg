@@ -482,8 +482,7 @@ impl Params {
             sar: cfg.params.sar,
             profile: Profile::High,
             level_idc: 0,
-            // The tools of ultrafast and superfast are those libx264 has there: ultrafast is a
-            // Constrained Baseline stream.
+            // ultrafast is a Constrained Baseline stream, as libx264's is.
             cabac: pi > 0,
             t8x8: pi > 0,
             refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
@@ -519,12 +518,14 @@ impl Params {
                 MeMethod::Umh,
                 MeMethod::Umh,
             ][pi],
-            me_range: [8, 16, 16, 16, 16, 16, 16, 16, 24, 24][pi],
+            me_range: [8, 16, 16, 16, 16, 12, 16, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
             part_quick: pi < 6,
             hpel_sad: pi < 6,
             list_slack: if pi == 1 {
                 64
+            } else if pi == 2 {
+                70
             } else if pi < 5 {
                 77
             } else if pi == 5 {
@@ -533,7 +534,7 @@ impl Params {
                 1 << 20
             },
             rect_slack: [0, 0, 66, 66, 66, 66, 72, 72, 72, 72][pi],
-            me_wide: [255, 255, 12, 10, 8, 8, 6, 4, 4, 4][pi],
+            me_wide: [255, 255, 12, 10, 8, 14, 6, 4, 4, 4][pi],
             p8x8: true,
             i4x4: true,
             i8x8: true,
@@ -542,7 +543,7 @@ impl Params {
             part_min: match pi {
                 0 => [400, 24],
                 1 => [300, 24],
-                2 => [200, 200],
+                2 => [230, 230],
                 5 => [100, 100],
                 _ => [0, 24],
             },

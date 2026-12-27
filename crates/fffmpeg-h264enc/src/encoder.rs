@@ -1530,10 +1530,10 @@ mod tests {
         let cases: [(&[(&str, &str)], u64); 6] = [
             (&[("preset", "ultrafast"), ("crf", "23")], 0xaff9_f80e_1c7c_879c),
             (&[("preset", "superfast"), ("crf", "30")], 0x0bc4_ba3f_2e90_a28b),
-            (&[("preset", "veryfast"), ("crf", "26")], 0xfa0d_ebf0_8424_1c00),
+            (&[("preset", "veryfast"), ("crf", "26")], 0x3bcb_1611_4638_468a),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x4fd3_809a_1338_825c,
+                0xe51a_04b2_3fbc_2a84,
             ),
             (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xf45d_c5a1_6983_6cbc),
             (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x2534_bb33_3fa4_8301),
