@@ -3,6 +3,7 @@ use crate::config::{crc, Config, QuantSet};
 use crate::golomb::{fold, BitReader, VlcState, LOG2_RUN};
 use crate::line::{few_steps, kernels, predict, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
 use crate::range::{Context, Ones, RangeDecoder, Transitions, DEFAULT_ONE, FAST, FRESH};
+use crate::simd;
 use fffmpeg_core::{
     flog, CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Rational, Result,
     VideoFrame,
@@ -12,7 +13,10 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 /// Upper limit for the pictures decoded together, in bytes.
-const MAX_BATCH: usize = 256 << 20;
+const MAX_BATCH: usize = 128 << 20;
+
+/// So many frames are decoded together at the start, so that the first one comes soon.
+const FIRST_BATCH: usize = 6;
 
 /// Decoder factory registered for [`fffmpeg_core::CodecId::Ffv1`].
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
@@ -28,7 +32,10 @@ pub struct Ffv1Decoder {
     /// The slices after the last frame decoded.
     chains: Vec<Chain>,
     waiting: Vec<Waiting>,
+    /// Frames to decode together: the limit for now, and what it becomes after this batch.
     batch: usize,
+    soon: usize,
+    most: usize,
     parallel: bool,
     pool: Option<rayon::ThreadPool>,
     /// Source of the pixels of broken slices.
@@ -86,6 +93,8 @@ impl Ffv1Decoder {
             chains: Vec::new(),
             waiting: Vec::new(),
             batch: 1,
+            soon: FIRST_BATCH,
+            most: FIRST_BATCH,
             parallel: workers > 1,
             pool: (threads > 1).then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()).flatten(),
             last: None,
@@ -119,8 +128,16 @@ impl Ffv1Decoder {
         let whole = 0..data.len();
         let slices = if stream.config.version < 3 { vec![whole] } else { find_slices(&stream.config, &data)? };
         if self.parallel {
+            let threads = rayon::current_num_threads();
             let size = stream.format.image_size(stream.width, stream.height).max(1);
-            self.batch = (2 * rayon::current_num_threads()).div_ceil(slices.len()).max(6).min(MAX_BATCH / size).max(1);
+            // Groups of pictures can be decoded side by side. Collect whole ones, as many as
+            // it takes to give the threads equal shares.
+            let jobs: usize = self.waiting.iter().filter(|f| f.key).map(|f| f.slices.len()).sum();
+            if key && self.waiting.len() >= FIRST_BATCH && jobs >= 8 * threads {
+                self.decode_waiting();
+            }
+            self.batch = self.soon.min(MAX_BATCH / size).max(1);
+            self.most = (2 * threads).max(24);
         }
         self.waiting.push(Waiting {
             data,
@@ -136,6 +153,7 @@ impl Ffv1Decoder {
 
     fn decode_waiting(&mut self) {
         let frames = std::mem::take(&mut self.waiting);
+        self.soon = (2 * self.soon).min(self.most);
         // one job for each run of dependent frames and each slice
         let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
         for (i, f) in frames.iter().enumerate() {
@@ -523,6 +541,7 @@ impl Decoder for Ffv1Decoder {
         self.queue.clear();
         self.chains.clear();
         self.last = None;
+        self.soon = FIRST_BATCH;
         self.flushed = false;
     }
 }
@@ -561,6 +580,34 @@ impl<'a> LineDecoder<'a> {
     }
 
     fn line<S: Sample>(&mut self, source: &mut Source, states: &mut States, rows: (&mut [S], &[S], &[S]), bits: u32) {
+        #[inline(always)]
+        fn body<S: Sample>(
+            line: &mut LineDecoder,
+            source: &mut Source,
+            states: &mut States,
+            rows: (&mut [S], &[S], &[S]),
+            bits: u32,
+        ) {
+            line.line_body(source, states, rows, bits)
+        }
+        let line = self;
+        simd::with_avx2!(body<S>(
+            line: &mut LineDecoder,
+            source: &mut Source,
+            states: &mut States,
+            rows: (&mut [S], &[S], &[S]),
+            bits: u32,
+        ))
+    }
+
+    #[inline(always)]
+    fn line_body<S: Sample>(
+        &mut self,
+        source: &mut Source,
+        states: &mut States,
+        rows: (&mut [S], &[S], &[S]),
+        bits: u32,
+    ) {
         let (row, above, second) = rows;
         let n = self.context.len();
         let five = self.q.five();
@@ -594,6 +641,7 @@ impl<'a> LineDecoder<'a> {
         row[LEFT + n] = row[LEFT + n - 1];
     }
 
+    #[inline(always)]
     fn range<S: Sample, const SIGNED: bool, const FIVE: bool>(
         &self,
         r: &mut RangeDecoder,
@@ -649,6 +697,7 @@ impl<'a> LineDecoder<'a> {
         *source = r;
     }
 
+    #[inline(always)]
     fn golomb<S: Sample, const FIVE: bool>(
         &mut self,
         r: &mut BitReader,

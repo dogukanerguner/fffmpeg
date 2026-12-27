@@ -735,6 +735,18 @@ fn range_line<S: Sample>(
     context: &[i16],
     residual: &[S],
     steps: &mut Vec<Step>,
+    n: usize,
+) -> usize {
+    simd::with_avx2!(range_line_body<S>(t: &Transitions, states: &mut [Context], context: &[i16], residual: &[S], steps: &mut Vec<Step>, n: usize,) -> usize)
+}
+
+#[inline(always)]
+fn range_line_body<S: Sample>(
+    t: &Transitions,
+    states: &mut [Context],
+    context: &[i16],
+    residual: &[S],
+    steps: &mut Vec<Step>,
     mut n: usize,
 ) -> usize {
     for (context, residual) in context.chunks(BLOCK).zip(residual.chunks(BLOCK)) {
@@ -785,6 +797,18 @@ fn range_line<S: Sample>(
 const BLOCK: usize = 32;
 
 fn golomb_line<S: Sample>(
+    w: &mut BitWriter,
+    states: &mut [VlcState],
+    context: &[i16],
+    residual: &[S],
+    run_index: &mut usize,
+    bits: u32,
+) {
+    simd::with_avx2!(golomb_line_body<S>(w: &mut BitWriter, states: &mut [VlcState], context: &[i16], residual: &[S], run_index: &mut usize, bits: u32,))
+}
+
+#[inline(always)]
+fn golomb_line_body<S: Sample>(
     w: &mut BitWriter,
     states: &mut [VlcState],
     context: &[i16],

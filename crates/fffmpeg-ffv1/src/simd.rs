@@ -10,11 +10,11 @@ use crate::range::{RangeEncoder, Step};
 /// Call an `#[inline(always)]` function, on x86-64 a copy of it compiled for AVX2 and BMI
 /// if the processor has them.
 macro_rules! with_avx2 {
-    ($f:ident<$s:ident>($($a:ident: $t:ty),*)) => {{
+    ($f:ident<$s:ident>($($a:ident: $t:ty),* $(,)?) $(-> $r:ty)?) => {{
         #[cfg(target_arch = "x86_64")]
         {
             #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
-            fn wide<$s: Sample>($($a: $t),*) {
+            fn wide<$s: Sample>($($a: $t),*) $(-> $r)? {
                 $f::<$s>($($a),*)
             }
             if $crate::simd::wide() {
