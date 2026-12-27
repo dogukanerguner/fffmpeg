@@ -1,11 +1,10 @@
 name: colorlevels probe (temporary)
-on:
-  push:
-    branches: [scale-speed2]
-    paths: ['tmpci/cl*']
+on: workflow_dispatch
+concurrency: {group: tmpcl, cancel-in-progress: false}
 jobs:
   q:
     runs-on: ubuntu-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
