@@ -214,6 +214,49 @@ pub mod scalar {
         sum >> 1
     }
 
+    /// Sums and differences of four values, lowest frequency first.
+    #[inline(always)]
+    fn hadamard4(v: [i32; 4]) -> [i32; 4] {
+        let (a, b, c, d) = (v[0] + v[1], v[2] + v[3], v[0] - v[1], v[2] - v[3]);
+        [a + b, a - b, c + d, c - d]
+    }
+
+    /// [`satd`] of an `N`x`N` block (8 or 16) against its prediction from `e`: the mean, the
+    /// row above, the column on the left, and the row above plus the column less the corner.
+    ///
+    /// The source is transformed once; each prediction only has a few coefficients.
+    ///
+    /// # Safety
+    /// `src` must be valid for `N` rows of `N` samples.
+    pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &super::Edge) -> [u32; 4] {
+        let part = |v: &[u8; 16], i: usize| hadamard4([0, 1, 2, 3].map(|k| 4 * v[i + k] as i32));
+        let mut sum = [0u32; 4];
+        for y in (0..N).step_by(4) {
+            let left = part(&e.left, y);
+            for x in (0..N).step_by(4) {
+                let top = part(&e.top, x);
+                // SAFETY: guaranteed by the caller.
+                let rows = [0, 1, 2, 3].map(|k| unsafe {
+                    let r = &*(src.add((y + k) * ss + x) as *const [u8; 4]);
+                    hadamard4(r.map(|v| v as i32))
+                });
+                for u in 0..4 {
+                    let col = hadamard4(rows.map(|r| r[u]));
+                    for v in 0..4 {
+                        let t = if v == 0 { top[u] } else { 0 };
+                        let l = if u == 0 { left[v] } else { 0 };
+                        let one = |c: i32| if u + v == 0 { 16 * c } else { 0 };
+                        let pred = [one(e.dc as i32), t, l, t + l - one(e.corner as i32)];
+                        for (sum, p) in sum.iter_mut().zip(pred) {
+                            *sum += (col[v] - p).unsigned_abs();
+                        }
+                    }
+                }
+            }
+        }
+        sum.map(|s| s >> 1)
+    }
+
     /// SATD of a `w`x`h` block (multiples of 4) as the sum over its 4x4 blocks.
     ///
     /// # Safety
@@ -803,6 +846,34 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
     unsafe { simd::satd(a, sa, b, sb, w, h) }
 }
 
+/// What an intra predicted block of up to 16x16 samples is predicted from.
+pub struct Edge {
+    pub top: [u8; 16],
+    pub left: [u8; 16],
+    pub corner: u8,
+    pub dc: u8,
+}
+
+/// SATD against the DC, vertical, horizontal and gradient predictions of a block, see
+/// [`scalar::satd_intra`].
+///
+/// # Safety
+/// As [`scalar::satd_intra`].
+#[inline(always)]
+pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) -> [u32; 4] {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            return crate::pixel_avx2::satd_intra::<N>(src, ss, e);
+        }
+        #[cfg(target_arch = "aarch64")]
+        return simd::satd_intra::<N>(src, ss, e);
+        #[allow(unreachable_code)]
+        scalar::satd_intra::<N>(src, ss, e)
+    }
+}
+
 /// 8x8 Hadamard cost summed over the 8x8 blocks of a block.
 ///
 /// # Safety
@@ -959,6 +1030,42 @@ mod tests {
                 let want = [0, 8, 64 * 8, 64 * 8 + 8].map(|o| scalar::sad(a.add(o), 64, b.add(o), 64, 8, 8));
                 assert_eq!(sad_quads(a, 64, b, 64), want);
             }
+        }
+    }
+
+    #[test]
+    fn intra_costs_are_the_satd_of_the_predictions() {
+        fn check<const N: usize>(src: &[u8], e: &Edge) {
+            // SAFETY: the buffer holds 16 rows of 64 samples.
+            let (got, want) = unsafe {
+                (satd_intra::<N>(src.as_ptr(), 64, e), scalar::satd_intra::<N>(src.as_ptr(), 64, e))
+            };
+            assert_eq!(got, want, "size {N}");
+            let pred = |f: &dyn Fn(usize, usize) -> u8| -> u32 {
+                let p: Vec<u8> = (0..N * N).map(|i| f(i % N, i / N)).collect();
+                // SAFETY: as above; `p` holds `N` rows of `N` samples.
+                unsafe { scalar::satd(src.as_ptr(), 64, p.as_ptr(), N, N, N) }
+            };
+            assert_eq!(want[..3], [pred(&|_, _| e.dc), pred(&|x, _| e.top[x]), pred(&|_, y| e.left[y])]);
+            let grad = |x: usize, y: usize| e.top[x] as i32 + e.left[y] as i32 - e.corner as i32;
+            if (0..N * N).all(|i| (0..256).contains(&grad(i % N, i / N))) {
+                assert_eq!(want[3], pred(&|x, y| grad(x, y) as u8));
+            }
+        }
+        let extreme = |v: Vec<u8>| -> Vec<u8> { v.iter().map(|&v| if v < 128 { 0 } else { 255 }).collect() };
+        for seed in 1..60u32 {
+            let (mut src, mut n) = (noise(64 * 16, seed, seed % 3 == 0), noise(40, seed + 90, seed % 2 == 0));
+            if seed % 5 == 0 {
+                (src, n) = (extreme(src), extreme(n));
+            }
+            let e = Edge {
+                top: n[..16].try_into().unwrap(),
+                left: n[16..32].try_into().unwrap(),
+                corner: n[32],
+                dc: n[33],
+            };
+            check::<8>(&src, &e);
+            check::<16>(&src, &e);
         }
     }
 

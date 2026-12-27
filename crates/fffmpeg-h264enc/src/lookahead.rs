@@ -4,7 +4,7 @@
 use crate::frame::{Picture, Plane};
 use crate::par;
 use crate::par::Pool;
-use crate::pixel::{self, Base, Kernels};
+use crate::pixel::{self, Edge, Base, Kernels};
 
 const LPAD: usize = 32;
 /// How far (whole low resolution samples) a block may reach outside the picture.
@@ -120,58 +120,45 @@ impl LowRes {
     }
 }
 
-/// Cheapest of DC, vertical and horizontal prediction from the source neighbours.
+/// Cheapest of DC, vertical, horizontal and gradient prediction from the source neighbours.
 ///
 /// # Safety
 /// The 8x8 block at `p` and the row above / column left of it must be readable.
 unsafe fn intra_cost(p: *const u8, stride: usize, left: bool, top: bool) -> u16 {
-    let mut pred = [0u8; 64];
-    let mut t = [128u8; 8];
-    let mut l = [128u8; 8];
+    let mut e = Edge { top: [128; 16], left: [128; 16], corner: 128, dc: 128 };
     // SAFETY: guaranteed by the caller.
-    unsafe {
+    let [dc, v, h, g] = unsafe {
         if top {
-            t.copy_from_slice(std::slice::from_raw_parts(p.sub(stride), 8));
+            e.top[..8].copy_from_slice(std::slice::from_raw_parts(p.sub(stride), 8));
         }
         if left {
-            for (y, v) in l.iter_mut().enumerate() {
+            for (y, v) in e.left[..8].iter_mut().enumerate() {
                 *v = *p.add(y * stride).sub(1);
             }
         }
-        let st: u32 = t.iter().map(|&v| v as u32).sum();
-        let sl: u32 = l.iter().map(|&v| v as u32).sum();
-        let dc = match (top, left) {
-            (true, true) => (st + sl + 8) >> 4,
-            (true, false) => (st + 4) >> 3,
-            (false, true) => (sl + 4) >> 3,
+        if top && left {
+            e.corner = *p.sub(stride + 1);
+        }
+        let sum = |v: &[u8; 16]| v[..8].iter().map(|&v| v as u32).sum::<u32>();
+        e.dc = match (top, left) {
+            (true, true) => (sum(&e.top) + sum(&e.left) + 8) >> 4,
+            (true, false) => (sum(&e.top) + 4) >> 3,
+            (false, true) => (sum(&e.left) + 4) >> 3,
             _ => 128,
         } as u8;
-        pred.fill(dc);
-        let mut best = pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8);
-        if top {
-            for y in 0..8 {
-                pred[y * 8..y * 8 + 8].copy_from_slice(&t);
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        if left {
-            for y in 0..8 {
-                pred[y * 8..y * 8 + 8].fill(l[y]);
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        if top && left {
-            // Plane through the neighbours' gradients.
-            let tl = *p.sub(stride + 1) as i32;
-            for y in 0..8 {
-                for x in 0..8 {
-                    pred[y * 8 + x] = (t[x] as i32 + l[y] as i32 - tl).clamp(0, 255) as u8;
-                }
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        (best + 6).min(u16::MAX as u32) as u16
+        pixel::satd_intra::<8>(p, stride, &e)
+    };
+    let mut best = dc;
+    if top {
+        best = best.min(v);
     }
+    if left {
+        best = best.min(h);
+    }
+    if top && left {
+        best = best.min(g);
+    }
+    (best + 6).min(u16::MAX as u32) as u16
 }
 
 /// A block of a [`LowRes`] plane, or halfway between two (`a` and `b`, rounded average).

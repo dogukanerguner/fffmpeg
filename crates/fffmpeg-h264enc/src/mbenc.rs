@@ -3,7 +3,7 @@
 //! record, its reconstructed samples and its entries in the neighbour arrays.
 use crate::config::Params;
 use crate::frame::{Picture, Recon};
-use crate::pixel;
+use crate::pixel::{self, Edge};
 use crate::state::*;
 use crate::transform::*;
 use fffmpeg_h264::intra::{edge4, edge8, pred16, pred_chroma, pred_nxn};
@@ -454,24 +454,40 @@ impl<'a> MbEnc<'a> {
     /// Best Intra16x16 mode by SATD.
     pub(crate) fn i16_decide(&mut self) -> (u8, u32) {
         let (top, left) = (self.mby > 0, self.mbx > 0);
-        let mut best = (2u8, u32::MAX);
-        for mode in [2u8, 0, 1, 3] {
-            let ok = match mode {
-                0 => top,
-                1 => left,
-                3 => top && left,
-                _ => true,
-            };
-            if !ok {
-                continue;
+        let mut e = Edge { top: [128; 16], left: [128; 16], corner: 128, dc: 128 };
+        // SAFETY: the macroblock and its available neighbours are inside the planes.
+        let [dc, v, h, _] = unsafe {
+            if top {
+                e.top = *(self.rec[0].sub(self.rs) as *const [u8; 16]);
             }
-            // SAFETY: the macroblock and its available neighbours are inside the plane.
+            if left {
+                for (y, v) in e.left.iter_mut().enumerate() {
+                    *v = *self.rec[0].add(y * self.rs).sub(1);
+                }
+            }
+            let sum = |v: &[u8; 16]| v.iter().map(|&v| v as u32).sum::<u32>();
+            e.dc = match (top, left) {
+                (true, true) => (sum(&e.top) + sum(&e.left) + 16) >> 5,
+                (true, false) => (sum(&e.top) + 8) >> 4,
+                (false, true) => (sum(&e.left) + 8) >> 4,
+                _ => 128,
+            } as u8;
+            pixel::satd_intra::<16>(self.src[0], self.ss, &e)
+        };
+        let mut best = (2u8, dc + self.lambda * 5);
+        for (mode, c, ok) in [(0, v, top), (1, h, left)] {
+            if ok && c + self.lambda * 7 < best.1 {
+                best = (mode, c + self.lambda * 7);
+            }
+        }
+        if top && left {
+            // SAFETY: as above.
             let c = unsafe {
-                pred16(self.rec[0], self.rs as isize, mode, top, left);
+                pred16(self.rec[0], self.rs as isize, 3, top, left);
                 pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16)
-            } + self.lambda * if mode == 2 { 5 } else { 7 };
+            } + self.lambda * 7;
             if c < best.1 {
-                best = (mode, c);
+                best = (3, c);
             }
         }
         best
