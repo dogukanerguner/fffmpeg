@@ -188,6 +188,12 @@ def build_inputs(d):
     pan = "pan=5.1|FL=FL|FR=FR|FC=0.5*FL+0.5*FR|LFE=0.1*FL|BL=0.7*FR|BR=0.7*FL"
     mk("-i", p("music.wav"), "-af", pan, "-c:a", "ac3", "-b:a", "448k", p("music51.ac3"))
     mk("-i", p("music.wav"), "-af", pan, "-c:a", "eac3", "-b:a", "384k", p("music51.eac3"))
+    # Opus and Vorbis, stereo and 5.1. Not every ffmpeg build has the encoders; the jobs are left out without them.
+    for f, args in (("music.opus", ["-c:a", "libopus", "-b:a", "128k"]),
+                    ("music51.opus", ["-af", pan, "-c:a", "libopus", "-b:a", "320k", "-mapping_family", "1"]),
+                    ("music.ogg", ["-c:a", "libvorbis", "-b:a", "160k"]),
+                    ("music51.ogg", ["-af", pan, "-c:a", "libvorbis", "-b:a", "384k"])):
+        sh([FF, "-v", "error", "-y", "-i", p("music.wav"), *args, p(f)], check=False)
     # HE-AAC needs an encoder that not every ffmpeg build has; the jobs are left out without it.
     sh([FF, "-v", "error", "-y", "-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "4", "-b:a", "64k", p("music_he.m4a")],
        check=False)
@@ -231,6 +237,9 @@ def jobs(d):
     for name, f in (("HE-AAC v1", "music_he.m4a"), ("HE-AAC v2", "music_hev2.m4a")):
         if os.path.exists(p(f)) and os.path.getsize(p(f)) > 0:
             J.append(Job("%s (m4a) → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "duration", group=a, ff_pre=["-c:a", "aac"]))
+    for name, f in (("Opus", "music.opus"), ("Opus 5.1", "music51.opus"), ("Vorbis", "music.ogg"), ("Vorbis 5.1", "music51.ogg")):
+        if os.path.exists(p(f)) and os.path.getsize(p(f)) > 0:
+            J.append(Job("%s → WAV decode" % name, ["-i", p(f)], "o_" + f + ".wav", "duration", group=a))
     c = "Container"
     J.append(Job("MP4 → MKV remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.mkv", "copy", p("h264.mp4"), group=c))
     J.append(Job("MKV → MP4 remux (-c copy)", ["-i", p("h264.mkv"), "-c", "copy"], "o.mp4", "copy", p("h264.mp4"), group=c))

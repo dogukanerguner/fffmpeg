@@ -581,9 +581,11 @@ version = "0.4.0"
 dependencies = [
  "fffmpeg-audio",
  "fffmpeg-core",
+ "fffmpeg-vorbis",
  "lewton",
  "mp3lame-encoder",
  "opus-pure",
+ "rayon",
  "rusty_mp3",
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
@@ -754,6 +756,15 @@ dependencies = [
 name = "fffmpeg-videotoolbox"
 version = "0.4.0"
 dependencies = [
+ "fffmpeg-core",
+]
+
+[[package]]
+name = "fffmpeg-vorbis"
+version = "0.4.0"
+dependencies = [
+ "fffmpeg-aac",
+ "fffmpeg-audio",
  "fffmpeg-core",
 ]
 

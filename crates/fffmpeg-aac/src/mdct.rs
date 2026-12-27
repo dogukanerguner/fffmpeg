@@ -716,7 +716,7 @@ impl Mdct {
     }
 
     /// DCT-IV of `u[..m]` scaled by `scale`, written to `out[..m]`.
-    pub(crate) fn dct4(&mut self, u: &[f32], out: &mut [f32], scale: f32) {
+    pub fn dct4(&mut self, u: &[f32], out: &mut [f32], scale: f32) {
         let m = self.m;
         let (u, out) = (&u[..m], &mut out[..m]);
         let [in_re, in_im, re, im] = &mut self.work;
