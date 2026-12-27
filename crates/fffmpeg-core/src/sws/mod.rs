@@ -117,6 +117,9 @@ struct Component {
     v: Arc<Axis>,
     /// Change of the sample range: (factor, offset).
     range: Option<(i32, i32)>,
+    /// No row has a sample below zero after the horizontal pass, so that the difference of
+    /// two fits 16 bits, and the vertical weights of a sample add up to one.
+    level: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -404,8 +407,29 @@ impl Scaler {
                 }
             }
         };
-        let luma = |source, range| Component { source, sw, sh, dw, h: Arc::clone(&lh), v: Arc::clone(&lv), range };
+        let level = |source: &Source, h: &HPass, v: &Axis, range: Option<(i32, i32)>| {
+            let positive = match h {
+                HPass::Widen => true,
+                HPass::Bytes(f) => f.positive(),
+                _ => false,
+            };
+            matches!(source, Source::Bytes { .. })
+                && positive
+                && range.map_or(true, |(_, add)| add >= 0)
+                && v.coef.chunks_exact(v.taps).all(|c| c.iter().map(|c| *c as i32).sum::<i32>() == 4096)
+        };
+        let luma = |source, range| Component {
+            source,
+            sw,
+            sh,
+            dw,
+            h: Arc::clone(&lh),
+            v: Arc::clone(&lv),
+            range,
+            level: level(&source, &lh, &lv, range),
+        };
         let chroma = |source| Component {
+            level: level(&source, &chh, &chv, cr),
             source,
             sw: csw,
             sh: csh,
@@ -830,7 +854,8 @@ impl Component {
     /// The horizontal filter, where it makes two rows at once whose samples alternate.
     fn weaves(&self, tier: cpu::Tier) -> Option<&HFilter8> {
         match (&*self.h, self.source) {
-            (HPass::Bytes(f), Source::Bytes { .. }) if f.weaves(tier) => Some(f),
+            // (two rows are mixed faster than a pair is summed)
+            (HPass::Bytes(f), Source::Bytes { .. }) if f.weaves(tier) && !(self.level && self.v.taps == 2) => Some(f),
             _ => None,
         }
     }
@@ -905,7 +930,13 @@ impl Component {
             }
             return Rows::plain((0..n).filter(used).map(|k| (row(k), 2 * coef[k])));
         }
-        Rows::plain((0..n).filter(|k| coef[*k] != 0).map(|k| (row(k), coef[k])))
+        let rows = (0..n).filter(|k| coef[*k] != 0).map(|k| (row(k), coef[k]));
+        if self.level && (cfg!(target_arch = "aarch64") || n == 2) {
+            if let Some(r) = Rows::around(rows.clone()) {
+                return r;
+            }
+        }
+        Rows::plain(rows)
     }
 
     /// A source row of bytes, followed by [`PADDING`] readable ones: in place, or
