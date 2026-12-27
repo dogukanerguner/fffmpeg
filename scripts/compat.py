@@ -593,6 +593,7 @@ def main():
     ap.add_argument("--no-x264", action="store_true",
                     help="fffmpeg was built without libx264 (like the prebuilt binaries): --check also accepts "
                          "known_failures_no_x264.txt, --write-known writes what that build adds to it")
+    ap.add_argument("--also-known", metavar="FILE", help="a further list of known failures for --check, e.g. of one machine")
     ap.add_argument("--write-known", action="store_true", help="rewrite known_failures.txt from this run")
     ap.add_argument("--json", help="write all results to this file")
     ap.add_argument("--reuse-oracle", action="store_true", help="keep the oracle's results of the previous run")
@@ -703,6 +704,8 @@ def main():
             f.write("# Corpus cases that are known to differ from ffmpeg, and why (scripts/compat.py --check ignores them).\n"
                     "# `python3 scripts/compat.py --write-known` rewrites the list and keeps the reasons.\n")
             f.write("".join(f"{i}  # {known.get(i) or 'reason not known yet'}\n" for i in failed))
+    if args.also_known:
+        known = {**known, **read_known(args.also_known)}
     if args.check:
         new = [i for i in failed if i not in known]
         fixed = [c.id for c, s, *_ in results if s == "PASS" and c.id in known]

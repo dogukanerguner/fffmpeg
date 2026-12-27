@@ -58,7 +58,7 @@ jobs:
       - name: Corpus
         run: |
           ffmpeg -version | head -1
-          python3 scripts/compat.py --check --no-x264 -v > compat.log || { grep -A4 -E "^(FAIL|ERR)" compat.log; tail -30 compat.log; exit 1; }
+          python3 scripts/compat.py --check --no-x264 --also-known tests/compat/known_failures_ci.txt -v > compat.log || { grep -A4 -E "^(FAIL|ERR)" compat.log; tail -30 compat.log; exit 1; }
           tail -30 compat.log
 
   lint:

@@ -469,6 +469,8 @@ PSNR), and what was printed on stdout / stderr where scripts depend on it. A row
 where ffmpeg works, (b) the output differs materially, or (c) the stdout / stderr / exit-status contract
 differs. `tests/compat/known_failures.txt` lists the rows that fail today; `--check` makes the run fail on
 any row that is not in that list.
+`tests/compat/known_failures_no_x264.txt` has the rows that fail on top of these in a build without libx264, as the
+prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` writes as 4:2:0.
 
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|

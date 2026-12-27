@@ -1,0 +1,17 @@
+# Corpus cases that fail only in the CI job `compat-no-x264` (GitHub's macOS runner), and why.
+live-hls-put  # timing: the test's server is not up in time on GitHub's runner
+pm-count-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-csv-compact-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-default-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-duration-nk-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-extradata-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-flat-ini-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-json-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-json-compact-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-pretty-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+pm-xml-all  # bit_rate of an MJPEG file differs by 1 bit/s; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+vf-bwdif  # floating-point filter; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+vf-bwdif-0  # floating-point filter; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+vf-vignette-opts  # floating-point filter; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+vn-xfade-squeezeh  # floating-point filter; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
+vn-xfade-squeezev  # floating-point filter; GitHub's macOS runner with ffmpeg 8.1.4 only; passes against 8.1.2 on an M5
