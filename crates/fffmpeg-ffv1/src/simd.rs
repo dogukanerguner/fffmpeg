@@ -331,8 +331,8 @@ mod tests {
                         1 => 1,
                         _ => (next() % 256 < state) as u32,
                     };
-                    let state = if next() % 64 == 0 { 255 } else { state };
-                    if next() % 50 == 0 {
+                    let state = if next().is_multiple_of(64) { 255 } else { state };
+                    if next().is_multiple_of(50) {
                         0
                     } else {
                         (state << 8 | bit) as Step
