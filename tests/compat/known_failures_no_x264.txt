@@ -1,0 +1,14 @@
+# Corpus cases that fail in a build without libx264 (FFFMPEG_NO_X264=1, the prebuilt binaries)
+# on top of known_failures.txt. Regenerate with: scripts/compat.py --no-x264 --write-known.
+cli-h-encoder
+fc-colorchannelmixer-sepia
+fc-curves
+fc-xfade
+fc-xfade-slide
+fc-xfade-wipe-acrossfade
+rc-r-with-vfr
+vn-haldclut-video
+vn-lut3d-video
+vn-mpdecimate-setpts
+web-mp4-from-webm
+web-pix-fmt-yuv444

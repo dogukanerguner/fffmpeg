@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- `libfffh264` (the H.264 encoder of builds without libx264, including `-c:v libx264` there):
+  - `-crf` is on libx264's scale: at the same preset and CRF the mean PSNR over 15 clips is within 0.05 dB of
+    libx264's, with a standard deviation of 0.33–0.41 dB between clips (0.6–0.8 dB for the two fastest presets).
+  - **The default preset is `medium`**, as with libx264; it was `veryfast`. Name `-preset veryfast` for the old speed.
+  - Better compression: B pictures as references, weighted biprediction, partitions in B pictures,
+    rate-distortion optimised quantisation from `medium` on. `medium` needs 2.8 % fewer bits than libx264's
+    `medium` at equal PSNR and at equal SSIM, `veryfast` 6 % fewer than libx264's (15 clips).
+  - Two passes: `-pass 1` / `-pass 2` with `-passlogfile`.
+  - `-maxrate` / `-bufsize`: the buffer never runs empty, and a constant bitrate is met within 2 % on a 60 s test
+    clip unless the buffer is much shorter than a second.
+  - `ultrafast` writes a Constrained Baseline stream without B pictures, as libx264's does. Gray input is
+    coded as full-range 4:2:0.
+- `scripts/compat.py --no-x264` and a CI job check the corpus with a build without libx264.
+
 ## 0.3.0 — 2026-12-27
 
 - Live streaming: `rtmp://` and `rtmps://` as output (publish), as input (play) and with `-listen 1`
