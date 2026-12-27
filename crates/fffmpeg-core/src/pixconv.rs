@@ -16,17 +16,15 @@ use crate::error::{Error, Result};
 use crate::frame::{Plane, VideoFrame};
 use crate::pixfmt::{ColorInfo, ColorMatrix, ColorRange, PixelFormat, PixelKind};
 use crate::sws;
-use rayon::prelude::*;
 
 mod kernels;
 use kernels::{Rgb2Yuv, RgbLayout, Yuv2Rgb, YuvModel};
 
-/// Below this many pixels (just above 1920x1080) a conversion runs on the calling
-/// thread: such a picture takes a fraction of a millisecond, less than it costs to
-/// wake workers, and pipelines already convert several frames at once.
-const PAR_THRESHOLD: usize = 1 << 21;
+/// Below this many pixels (1280x720 is less) a conversion runs on the calling thread: such a
+/// picture takes a fraction of a millisecond, less than it costs to wake workers.
+const PAR_THRESHOLD: usize = 1 << 20;
 /// A parallel conversion gives every band at least this many pixels.
-const BAND_PIXELS: usize = 1 << 20;
+const BAND_PIXELS: usize = 1 << 18;
 
 /// Byte offsets of (R, G, B, A) inside a packed 8-bit RGB pixel and the pixel size.
 pub fn rgb8_layout(fmt: PixelFormat) -> Option<(usize, usize, usize, Option<usize>, usize)> {
@@ -350,10 +348,22 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         return convert_with(&mid, dst_fmt, dst_color);
     }
 
-    let mut dst = VideoFrame::new(dst_fmt, src.width, src.height);
+    // (these write every byte there is; clearing a large picture first takes about as long
+    // as converting it)
+    let whole = |f: PixelFormat| is_planar_yuv8(f) && !f.desc().alpha;
+    let overwritten = match (layout(src.format), layout(dst_fmt)) {
+        (_, Some(_)) => layout(src.format).is_some() || is_planar_yuv8(src.format),
+        (Some(_), None) => whole(dst_fmt),
+        _ => false,
+    };
+    let make = if overwritten { VideoFrame::for_overwrite } else { VideoFrame::new };
+    let mut dst = make(dst_fmt, src.width, src.height);
     dst.copy_props(src);
     dst.color = color;
     if !convert_fast(src, &mut dst, same_color, same_matrix) {
+        if overwritten {
+            dst.planes.iter_mut().for_each(|p| p.data.fill(0));
+        }
         let inter = unpack(src)?;
         pack(inter, &mut dst)?;
     }
@@ -447,7 +457,9 @@ fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
             let one =
                 |v: &[u8], x: usize| ((words(v) - excess(words(v))).saturating_add(dither[x & 15]) >> down).min(max);
             if d == 8 {
-                let whole = w / 16 * 16;
+                let done = kernels::reduce_row(from, low, if full { d } else { 16 }, &dither, down, to);
+                let (from, to) = (&from[2 * done..], &mut to[done..]);
+                let whole = to.len() / 16 * 16;
                 for (o, v) in to.chunks_exact_mut(16).zip(from.chunks_exact(32)) {
                     for (x, o) in o.iter_mut().enumerate() {
                         *o = one(&v[2 * x..2 * x + 2], x) as u8;
@@ -558,12 +570,13 @@ fn band_rows(height: usize, pixels: usize, align: usize) -> usize {
 }
 
 /// Call `f(y, row)` for every `stride` long row of `data`, in parallel bands when
-/// the job (`pixels`) is large enough.
+/// the job (`pixels`) is large enough. (These jobs do little more than move the samples,
+/// so they count half: 1920x1080 stays on one thread.)
 fn for_bands<F>(data: &mut [u8], stride: usize, height: usize, pixels: usize, f: F)
 where
     F: Fn(usize, &mut [u8]) + Sync + Send,
 {
-    let rows = band_rows(height, pixels, 1);
+    let rows = band_rows(height, pixels / 2, 1);
     let band = |(i, band): (usize, &mut [u8])| {
         for (r, row) in band.chunks_exact_mut(stride).enumerate() {
             f(i * rows + r, row);
@@ -572,7 +585,7 @@ where
     if rows >= height {
         band((0, data));
     } else {
-        data.par_chunks_mut(rows * stride).enumerate().for_each(band);
+        crate::par::run_tasks(data.chunks_mut(rows * stride).enumerate().collect(), band);
     }
 }
 
@@ -627,7 +640,7 @@ fn yuv8_to_rgb8(src: &VideoFrame, dst: &mut VideoFrame, lay: RgbLayout) {
     if rows >= h {
         band((0, &mut dst.planes[0].data));
     } else {
-        dst.planes[0].data.par_chunks_mut(rows * stride).enumerate().for_each(band);
+        crate::par::run_tasks(dst.planes[0].data.chunks_mut(rows * stride).enumerate().collect(), band);
     }
 }
 
@@ -667,12 +680,10 @@ fn rgb8_to_yuv8(src: &VideoFrame, dst: &mut VideoFrame, lay: RgbLayout) {
     if rows >= h {
         work((0, ((&mut py.data, &mut pu.data), &mut pv.data)));
     } else {
-        py.data
-            .par_chunks_mut(rows * ystride)
-            .zip(pu.data.par_chunks_mut((rows >> ch) * ustride))
-            .zip(pv.data.par_chunks_mut((rows >> ch) * vstride))
-            .enumerate()
-            .for_each(work);
+        let luma = py.data.chunks_mut(rows * ystride);
+        let chroma = pu.data.chunks_mut((rows >> ch) * ustride).zip(pv.data.chunks_mut((rows >> ch) * vstride));
+        let bands = luma.zip(chroma).map(|(y, (u, v))| ((y, u), v)).enumerate();
+        crate::par::run_tasks(bands.collect(), work);
     }
 }
 
