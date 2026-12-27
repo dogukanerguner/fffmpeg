@@ -538,7 +538,11 @@ impl Filter for Scale {
         // one pass to the format wanted further down, when the picture is resized at all
         self.mid = None;
         if let Some(want) = self.want_fmt {
-            if (w, h) != (inp.width, inp.height) {
+            // (a change of the range alone runs through the scaler, too)
+            let from = self.in_color(inp.color);
+            let range = (inp.pix_fmt.is_yuv() && self.out_color(want, from).is_full() != from.is_full())
+                || (inp.pix_fmt.is_gray() && want.is_yuv() && self.out_range == ColorRange::Full);
+            if (w, h) != (inp.width, inp.height) || range {
                 self.mid = mid_format(inp.pix_fmt, want);
                 if self.mid.is_some() {
                     out.pix_fmt = want;
@@ -567,7 +571,10 @@ impl Filter for Scale {
         {
             self.change_matrix(&src, fmt, target)?
         } else if same_size {
-            src
+            match self.mid {
+                Some(want) if want != src.format => fffmpeg_core::pixconv::convert_with(&src, want, target)?,
+                _ => src,
+            }
         } else {
             let dst = self.scale_frame(&src, target)?;
             // Input planes that are large enough serve as output planes of the next frame.
@@ -584,7 +591,7 @@ impl Filter for Scale {
             }
             dst.color = target;
         }
-        if let (Some(want), false) = (self.want_fmt, same_size) {
+        if let Some(want) = self.want_fmt {
             if self.mid.is_some() && dst.format != want {
                 let mut conv = fffmpeg_core::pixconv::convert(&dst, want)?;
                 conv.copy_props(&dst);
@@ -674,6 +681,13 @@ mod tests {
                 assert_eq!((o.width, o.height, o.format), (50, 18, fmt));
                 // A flat picture stays flat: compare with a flat picture of the new size.
                 let want = flat(fmt, 50, 18, [200, 100, 50, 255]);
+                if fmt.is_rgb() && fmt.desc().depth == 16 {
+                    // through YUV, as in swscale: these are its values, not the exact ones
+                    let px: Vec<u16> = [51393u16, 25706, 12836, 65535][..3 + fmt.desc().alpha as usize].to_vec();
+                    let want: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    assert!(o.to_packed_bytes().chunks_exact(want.len()).all(|p| p == want), "{fmt} {flags}");
+                    continue;
+                }
                 assert!(o.to_packed_bytes() == want.to_packed_bytes(), "{fmt} {flags}");
             }
         }

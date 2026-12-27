@@ -240,8 +240,8 @@ coded stream is **byte-identical to ffmpeg 8.1.2's** (about 140 compared cases a
 CRF values, tunes, profiles, pixel formats, sizes, frame rates and MP4 / MKV / MPEG-TS), so frame
 hashes of the output do not change. It is not identical when the thread count differs (an x264
 property: pin `-threads N` across machines), with multi-threaded VBV (x264 itself is not
-deterministic there), or when the command scales or converts pixel formats (our scaler is not
-always bit-exact with swscale). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
+deterministic there), or, against ffmpeg on x86-64, when the command scales or converts pixel formats
+(see the scaler under known differences). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
 the statistics file under ffmpeg's name (`ffmpeg2pass-0.log`), and the second pass is the same stream. Only
 macOS arm64 with x264 build 165 has been run. **libx264 is GPL-2.0-or-later: a binary built with
 it and distributed falls under the GPL.** Build with `FFFMPEG_NO_X264=1` (or without the `x264`
@@ -452,6 +452,7 @@ any row that is not in that list.
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,397 | 2,379 |
 | `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 553 |
+| `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 33 | 33 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
 For 17 of the passing rows the reference build of ffmpeg lacks an encoder (libvorbis, libwebp); there
@@ -631,13 +632,22 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   written but not read back.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
   milliseconds, different samples.
-* **Scaler**: 8-bit results equal swscale's (measured with `-filter_threads 1`: 220 combinations of size and
-  algorithm, 550 of pixel formats). Not equal: the last column of pictures of odd width converted from YUV
-  to RGB or packed YUV, the last row of odd height from BGR to 4:2:0, and formats with more than 8 bits
-  (±1; up to 744 of 65535 from 8-bit YUV to `rgb48`). This was measured on arm64; on x86-64 ffmpeg's
-  own assembly rounds differently from its C code, and the two outputs are about 70 dB PSNR apart.
-  The exact arithmetic costs time: most scaling jobs use about 1.3 to 2 times the CPU time of
-  FFFmpeg 0.3.0, whose results were only close.
+* **Scaler**: scaling and pixel format conversion give byte for byte what swscale's portable code gives, up to
+  16 bits per sample in and 12 out, `rgb48` and `rgba64` included (`crates/fffmpeg-core/tests/data/sws_vectors.txt`:
+  2,393 conversions recorded from ffmpeg 8.1.2). Which ffmpeg that is:
+  * On arm64, ffmpeg as it comes (compare with `-filter_threads 1`; its slice threads change some pictures).
+  * On x86-64, ffmpeg with `-sws_flags +bitexact` or `+accurate_rnd`, or with `-cpuflags 0` (checked with 8.0.1 and
+    8.1.4). By default its assembly rounds the vertical pass to 8-bit planes in a shorter way: single
+    samples differ by 1, 56 to 74 dB PSNR. Outputs in RGB, NV12 and with more than 8 bits are equal without flags.
+  * Two conversions without scaling have one arithmetic in each of ffmpeg's versions; we use the one of
+    arm64: `yuv420p` / `yuv422p` to 8-bit RGB (up to 3 from x86-64 or C) and `bgr24` to `yuv420p` (up to 1).
+
+  Different on purpose, where ffmpeg leaves samples out: the last column of YUV of odd width converted to RGB or
+  packed YUV without scaling (ffmpeg: black), the last chroma row of odd height from packed YUV (ffmpeg: 0) and
+  `bgr24` (ffmpeg mixes in a row below the picture), and the last columns from `p010` when the width is not a
+  multiple of 16. `scale` with the size of its input ignores `flags=`. Another colour matrix, `yuv4xxp16`
+  outputs and `p010` with full range are close, not equal.
+  Bicubic and Lanczos scaling takes up to 1.5 times the CPU time of FFFmpeg 0.3.0, whose results were only close.
 * **HLS**: tags inside fMP4 segments are kept when a playlist is copied to another file; ffmpeg drops them.
 
 **Works, with caveats**

@@ -244,6 +244,9 @@ pub struct Stream {
     /// Duration in `time_base` units.
     pub duration: Option<i64>,
     pub nb_frames: Option<u64>,
+    /// The slowest frame rate with a tick for every frame, where it is not the average one
+    /// (`params.frame_rate`); see [`crate::rate`].
+    pub base_rate: Option<Rational>,
     pub metadata: Metadata,
     pub disposition: Disposition,
 }
@@ -258,12 +261,17 @@ impl Stream {
             start_time: None,
             duration: None,
             nb_frames: None,
+            base_rate: None,
             metadata: Metadata::new(),
             disposition: Disposition::default(),
         }
     }
     pub fn media_type(&self) -> MediaType {
         self.params.media_type
+    }
+    /// The frame rate that filters and encoders of this stream count in.
+    pub fn clock_rate(&self) -> Rational {
+        crate::rate::clock_rate(self.base_rate.unwrap_or(Rational::ZERO), self.params.frame_rate)
     }
     pub fn duration_secs(&self) -> Option<f64> {
         self.duration.map(|d| d as f64 * self.time_base.as_f64())

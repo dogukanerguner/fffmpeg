@@ -19,11 +19,36 @@ PAIRS = [("yuv420p", "yuv420p"), ("yuv420p", "rgb24"), ("rgb24", "yuv420p"), ("g
          ("yuv420p", "gbrp"), ("gbrp", "yuv444p"), ("gray", "yuv420p"), ("bgr24", "gray"), ("yuyv422", "yuv422p"),
          ("yuv410p", "yuv420p"), ("uyvy422", "rgb24"), ("yuv420p", "yuyv422")]
 FORMATS = ["yuv420p", "yuv422p", "yuv444p", "gray", "nv12", "yuyv422", "rgb24", "bgr24", "rgba", "gbrp"]
+# every kernel, and every pair of formats, at these sizes
+MATRIX_SIZES = [((64, 48), (150, 110)), ((64, 48), (33, 21)), ((100, 38), (64, 64)), ((64, 48), (32, 48)),
+                ((64, 48), (64, 24))]
+MATRIX_KERNEL_PAIRS = [("yuv420p", "yuv420p"), ("yuv420p", "rgb24"), ("rgb24", "yuv420p"), ("gray", "gray")]
+MATRIX_FORMATS = ["yuv420p", "yuv422p", "yuv444p", "yuva420p", "gray", "nv12", "yuyv422", "rgb24", "rgba", "bgra",
+                  "gbrp"]
+# the common ratios, wide enough for every vector loop
+RATIOS = [((480, 270), (320, 180)), ((320, 180), (480, 270)), ((480, 270), (240, 136)), ((480, 270), (160, 90)),
+          ((480, 270), (214, 120)), ((240, 136), (480, 270)), ((480, 270), (360, 202)), ((480, 270), (100, 56)),
+          ((480, 270), (480, 180))]
+RATIO_PAIRS = [("yuv420p", "yuv420p"), ("yuv420p", "rgb24"), ("rgb24", "yuv420p"), ("nv12", "nv12"),
+               ("yuv420p", "bgra"), ("yuv422p", "gbrp")]
+RATIO_KERNELS = ["bicubic", "bilinear", "area", "neighbor", "lanczos"]
+# more than 8 bits: every pair without scaling, and scaled by some of the ratios
+DEEP = ["yuv420p10le", "yuv422p10le", "yuv444p10le", "yuv420p12le", "yuv444p12le", "yuv420p16le", "yuv444p16le",
+        "p010le", "rgb48le", "rgba64le"]
+DEEP_WITH = ["yuv420p", "yuv444p", "nv12", "yuyv422", "gray", "rgb24", "bgra", "gbrp"]
+DEEP_SIZES = [((64, 48), (64, 48)), ((480, 270), (320, 180)), ((320, 180), (480, 272)), ((64, 48), (32, 80))]
+WIDTH = {"yuv420p": 1.5, "yuv422p": 2, "yuv444p": 3, "p0": 1.5, "rgb48le": 3, "rgba64le": 4}
 BITS = {"yuv420p": 12, "yuv422p": 16, "yuv444p": 24, "gray": 8, "nv12": 12, "yuyv422": 16, "uyvy422": 16, "rgb24": 24,
         "bgr24": 24, "rgba": 32, "bgra": 32, "gbrp": 24, "yuva420p": 20, "yuv410p": 9}
 
 
+def depth(fmt):
+    return next((b for b in (16, 12, 10) if fmt.endswith(f"p{b}le") or fmt == f"p0{b}le"), 16 if "64" in fmt or "48" in fmt else 8)
+
+
 def size(fmt, w, h):
+    if fmt in DEEP:
+        return int(w * h * 2 * next(v for k, v in WIDTH.items() if fmt.startswith(k)))
     if fmt == "yuv410p":
         return w * h + 2 * ((w + 3) // 4) * ((h + 3) // 4)
     assert w % 2 == 0 and h % 2 == 0
@@ -49,7 +74,17 @@ def run(sf, sw, sh, df, dw, dh, flags):
     vf = f"scale={dw}:{dh}:flags={flags}" if flags != "-" else "null"
     cmd = ["ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "rawvideo", "-pix_fmt", sf, "-s", f"{sw}x{sh}",
            "-i", "-", "-vf", vf, "-pix_fmt", df, "-f", "rawvideo", "-"]
-    out = subprocess.run(cmd, input=noise(size(sf, sw, sh)), capture_output=True, check=True).stdout
+    data = noise(size(sf, sw, sh))
+    if sf in DEEP:
+        # only bits that count
+        mask = 0xFFC0 if sf == "p010le" else (1 << depth(sf)) - 1
+        data = b"".join(((a | b << 8) & mask).to_bytes(2, "little") for a, b in zip(data[::2], data[1::2]))
+    out = subprocess.run(cmd, input=data, capture_output=True, check=True).stdout
+    if sf in DEEP or df in DEEP:
+        # what ffmpeg's vector code does in another way than its portable code is no reference
+        cmd[1:1] = ["-cpuflags", "0"]
+        if subprocess.run(cmd, input=data, capture_output=True, check=True).stdout != out:
+            return None
     return f"{sf} {sw} {sh} {df} {dw} {dh} {flags} {fnv(out):016x}"
 
 
@@ -65,12 +100,32 @@ def main():
         for df in FORMATS:
             if sf != df:
                 lines += [run(sf, w, h, df, w, h, "-") for w, h in [(64, 48), (100, 38)]]
+    for k in KERNELS:
+        for sf, df in MATRIX_KERNEL_PAIRS:
+            lines += [run(sf, *s, df, *d, k) for s, d in MATRIX_SIZES]
+    for sf in MATRIX_FORMATS:
+        for df in MATRIX_FORMATS:
+            if df != "yuyv422":
+                lines += [run(sf, *s, df, *d, "bicubic") for s, d in MATRIX_SIZES]
+    for k in RATIO_KERNELS:
+        for i, (sf, df) in enumerate(RATIO_PAIRS):
+            lines += [run(sf, *s, df, *d, k) for j, (s, d) in enumerate(RATIOS) if i == 0 or (i + j) % 2 == 0]
+    for sf in DEEP + DEEP_WITH:
+        for df in DEEP + DEEP_WITH:
+            if sf == df or sf not in DEEP and df not in DEEP or df.endswith("p16le"):
+                continue
+            for i, (s, d) in enumerate(DEEP_SIZES):
+                lines.append(run(sf, *s, df, *d, "bicubic" if s != d else "-"))
+                if i and (sf in DEEP[:4] or df in DEEP[:4]):
+                    lines.append(run(sf, *s, df, *d, ["bilinear", "area", "lanczos"][i - 1]))
+    skipped = sum(line is None for line in lines)
+    lines = list(dict.fromkeys(line for line in lines if line))
     root = pathlib.Path(__file__).resolve().parent.parent
     out = root / "crates/fffmpeg-core/tests/data/sws_vectors.txt"
     out.parent.mkdir(parents=True, exist_ok=True)
     version = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout.split()[2]
     out.write_text(f"# ffmpeg {version}, scripts/sws_vectors.py\n" + "\n".join(lines) + "\n")
-    print(f"{len(lines)} vectors")
+    print(f"{len(lines)} vectors, {skipped} skipped")
 
 
 if __name__ == "__main__":
