@@ -206,10 +206,12 @@ pub struct Connected {
 
 fn refused(name: &str, code: u32) -> io::Error {
     use io::ErrorKind::*;
+    // `PermissionDenied` will not get better by trying again, `ResourceBusy` may.
     let (kind, why) = match code {
-        1002 => (ConnectionRefused, "refused by the application"),
-        1003 | 1005 => (ConnectionRefused, "it is busy"),
-        1007 => (ConnectionRefused, "it is closing"),
+        // (the only answer of some servers, also to a wrong passphrase)
+        1002 => (ResourceBusy, "refused by the application (check the stream id and the passphrase)"),
+        1003 | 1005 => (ResourceBusy, "it is busy"),
+        1007 => (ResourceBusy, "it is closing"),
         1008 => (PermissionDenied, "it wants a newer version of SRT"),
         1010 => (PermissionDenied, "wrong passphrase"),
         1011 => (PermissionDenied, "one side has a passphrase and the other has none"),
@@ -223,7 +225,7 @@ fn refused(name: &str, code: u32) -> io::Error {
         1403 | 2403 => (PermissionDenied, "forbidden (stream id)"),
         1404 | 2404 => (PermissionDenied, "no such stream"),
         1409 | 2409 => (ResourceBusy, "the stream is in use"),
-        _ => (ConnectionRefused, "no reason that we know"),
+        _ => (ResourceBusy, "no reason that we know"),
     };
     io::Error::new(kind, format!("{name}: the peer refused the connection: {why} (code {code})"))
 }

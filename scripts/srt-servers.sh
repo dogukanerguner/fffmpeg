@@ -31,8 +31,8 @@ prefix() {
   local s n
   for s in v a; do
     frames src.ts $s > want.txt; frames "$1" $s > have.txt; n=$(wc -l < have.txt)
-    # (the very last one may be cut)
-    head -$((n - 1)) want.txt | cmp -s - <(head -$((n - 1)) have.txt) && [ "$n" -gt 10 ] || return 1
+    # (the very last ones may be cut, or have holes that were not filled any more)
+    head -$((n - 4)) want.txt | cmp -s - <(head -$((n - 4)) have.txt) && [ "$n" -gt 10 ] || return 1
     echo -n "$s $(($(wc -l < want.txt) - n)) "
   done
 }

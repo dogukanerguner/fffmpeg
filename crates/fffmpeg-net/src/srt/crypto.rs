@@ -229,12 +229,12 @@ impl Keys {
         let kek = Aes::new(&pbkdf2(passphrase.as_bytes(), &salt[8..], 2048, len)).ok_or(KeyError::Unknown)?;
         let raw = unwrap(&kek, wrapped).ok_or(KeyError::WrongPassphrase)?;
         let mut raw = raw.chunks_exact(len);
-        for i in 0..2 {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             if flags >> i & 1 == 1 {
                 let raw = raw.next().ok_or(KeyError::Unknown)?.to_vec();
                 let aes = Aes::new(&raw).ok_or(KeyError::Unknown)?;
                 let salt = salt.try_into().map_err(|_| KeyError::Unknown)?;
-                self.slots[i] = Some(Key { raw, aes, salt });
+                *slot = Some(Key { raw, aes, salt });
             }
         }
         if self.active == 0 {

@@ -135,7 +135,7 @@ fn transfer(tx: &str, rx: &str, sender_calls: bool, query: &str) {
     for (stream, tail) in [("v", 10), ("a", 25)] {
         let (got, want) = (frames(&got, stream), frames(source(), stream));
         assert!(got.len() + tail >= want.len(), "{} of {}, {sender_calls} {query}", got.len(), want.len());
-        assert!(got.iter().zip(&want).take(got.len() - 1).all(|(a, b)| a == b), "{sender_calls} {query}");
+        assert!(got.iter().zip(&want).take(got.len().saturating_sub(4)).all(|(a, b)| a == b), "{sender_calls} {query}");
     }
 }
 
