@@ -185,7 +185,7 @@ pub fn alloc_frame_planes(mb_w: usize, mb_h: usize) -> Vec<Plane> {
     let (w, h) = (mb_w * 16, mb_h * 16);
     [(w, h), (w / 2, h / 2), (w / 2, h / 2)]
         .iter()
-        .map(|&(w, h)| Plane { data: Vec::with_capacity(w * h + 64), stride: w })
+        .map(|&(w, h)| Plane { data: fffmpeg_core::planepool::take(w * h + 64), stride: w })
         .collect()
 }
 
@@ -398,6 +398,11 @@ pub struct Ctx {
     pub mvd_tab: [Vec<[[u8; 2]; 8]>; 2],
     /// Bit `b8` set when that 8x8 block was predicted in direct mode.
     pub direct_tab: Vec<u8>,
+    /// Motion of the skipped macroblocks that do not move (`Ctx::still_key`), 0 for all
+    /// other macroblocks. Only comparable within a slice.
+    pub still_tab: Vec<u16>,
+    /// No edge of the macroblock needs deblocking (known for runs of skipped ones).
+    pub quiet_tab: Vec<bool>,
     pub slices: Vec<SliceDeblock>,
     /// First macroblock row not yet deblocked.
     pub deblock_row: usize,
@@ -415,6 +420,8 @@ pub struct Ctx {
     // ---- slice state ----
     pub pps: Option<Arc<Pps>>,
     pub slice_num: u32,
+    /// Address of the first macroblock of the slice.
+    pub first_mb: usize,
     pub slice_type: u8,
     pub cabac_mode: bool,
     pub direct_8x8_inference: bool,
@@ -608,6 +615,8 @@ impl Ctx {
             chroma_mode_tab: Vec::new(),
             mvd_tab: [Vec::new(), Vec::new()],
             direct_tab: Vec::new(),
+            still_tab: Vec::new(),
+            quiet_tab: Vec::new(),
             slices: Vec::new(),
             deblock_row: 0,
             decoded_mbs: 0,
@@ -616,6 +625,7 @@ impl Ctx {
             mb_addr: 0,
             pps: None,
             slice_num: 0,
+            first_mb: 0,
             slice_type: SLICE_I,
             cabac_mode: false,
             direct_8x8_inference: true,
@@ -722,6 +732,8 @@ impl Ctx {
         self.chroma_mode_tab = vec![0; n];
         self.mvd_tab = [vec![[[0; 2]; 8]; n], vec![[[0; 2]; 8]; n]];
         self.direct_tab = vec![0; n];
+        self.still_tab = vec![0; n];
+        self.quiet_tab = vec![false; n];
         // Rows of a field are two frame rows apart.
         self.tmp = vec![0; 2 * ls * 16 + 64];
         self.edge = vec![0; 2 * ls * 21 + 64];
@@ -806,6 +818,7 @@ impl Ctx {
         self.open = true;
         self.final_rows = 0;
         self.slice_table.fill(u32::MAX);
+        self.quiet_tab.fill(false);
         self.slices.clear();
         self.slice_num = 0;
         self.deblock_row = 0;
@@ -1329,6 +1342,7 @@ impl Ctx {
         self.slice_table[xy] = self.slice_num;
         self.qp_tab[xy] = self.qp as u8;
         self.cbp_tab[xy] = self.cbp as u16;
+        self.still_tab[xy] = 0;
     }
 
     /// Store the coefficient counts and derive the deblocking mask.

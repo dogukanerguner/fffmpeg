@@ -196,10 +196,19 @@ impl Cabac {
     /// context, where a state in memory would be stored and loaded again for every bin.
     #[inline(always)]
     pub fn decode_reg_x<const BMI: bool>(&mut self, state: &mut State) -> u32 {
+        let bin = self.decode_ahead::<BMI>(state);
+        self.refill();
+        bin
+    }
+
+    /// [`Cabac::decode_reg_x`] without the refill, which the caller has to make up for:
+    /// a decision takes at most 7 bits and a refill leaves at least 24, so a few bins
+    /// can share one.
+    #[inline(always)]
+    pub fn decode_ahead<const BMI: bool>(&mut self, state: &mut State) -> u32 {
         let e = *state;
         let (lps, shift) = self.decide::<BMI>(state);
         self.avail -= shift as i32;
-        self.refill();
         (e as u32 & 1) ^ lps
     }
 

@@ -38,7 +38,7 @@ const CHUNK: usize = 400 * 960;
 const MAX_BUFFERED_BYTES: usize = 64 << 20;
 /// The run-up before a chunk, in units of 1/100 of a 20 ms CELT frame (which halves the
 /// influence of what was before it).
-const RUN_UP: usize = 4800;
+const RUN_UP: usize = 4000;
 /// No run-up is longer than this many packets.
 const MAX_RUN_UP: usize = 400;
 /// The end of the run-up that has to agree with the chunk before: so many samples, and

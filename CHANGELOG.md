@@ -7,6 +7,16 @@
   At the same preset it needs as few bits as before (`veryfast` 0.4 % more, `faster` and `medium` slightly fewer);
   `fast` now optimises the quantisation and needs 2.7 % fewer. CRF keeps its scale. The streams of these four
   presets differ from those of 0.4.0.
+- **Stream keys and passwords are no longer printed.** Messages, reports and `fffprobe` show `***` for the key and
+  the query of `rtmp(s)://` URLs and for user names and passwords in any URL.
+- Live output can reconnect: `-reconnect 1` on `rtmp(s)://` outputs, or ffmpeg's `fifo` muxer (`-f fifo
+  -attempt_recovery 1 …`), which is new, also for the outputs of `tee` (`use_fifo`, `fifo_options`).
+  `-reconnect 1` retries network errors without end, but stops with an error when the server refuses the stream:
+  at once for wrong credentials or an unknown application, after five refusals in a row when the server only hangs up.
+- `rtmp://user:password@host/…`: the `adobe` and `llnw` authentication schemes.
+- Transcoding H.264 needs less memory: planes are recycled between decoder and encoder. Live streams (`rtmp(s)://`
+  outputs, `-re`) also keep fewer pictures in queues, and decode on half of the cores when the pictures go straight
+  to libx264.
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at
   CRF 23, `medium`), as ffmpeg does and as on the other platforms. This costs far more CPU time than the hardware
   encoder that was used before; `-c:v h264_videotoolbox` selects that one.
@@ -30,6 +40,12 @@
   stretch is decoded again in sequence. Five minutes of stereo on four-core CI machines: 2.3–2.6 times as fast
   as ffmpeg on x86-64 and 4.6–4.9 times on AArch64 (it was about level); 5.1: 1.7–1.9 and 3.3–3.4 times, with
   7–56 % more processor time than ffmpeg.
+- H.264 decoding: runs of skipped macroblocks without motion are decoded as one, and deblocking leaves out
+  macroblocks that cannot need it earlier. On the benchmark clip (a test pattern in which most of the picture stands
+  still) 25 % faster than before on one thread and 24 % on all cores of an EPYC 7763: 1.45 and 1.52 times as fast as
+  ffmpeg 8 (1.15 and 1.23 before); Neoverse-V3: 1.78 and 1.95 times as fast as ffmpeg 6.1 (1.52 and 1.71 before). Where
+  the whole picture moves the gain is 4–5 % on one thread and 3–4 % on all cores: 1.06 and 1.23 times as fast as ffmpeg
+  on that x86-64 machine.
 - A native Vorbis decoder replaces the Symphonia and lewton bridges, which remain for floor type 0 (encoders older
   than Vorbis 1.0). 5.1 on four-core CI machines: 2.3 times as fast as ffmpeg on x86-64 and 5.1 times on
   AArch64, with about two thirds of its processor time (the bridge used 1.5–2 times as much as ffmpeg).
