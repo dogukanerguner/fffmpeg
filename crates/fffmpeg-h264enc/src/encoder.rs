@@ -1512,7 +1512,7 @@ mod tests {
                 0x4fd3_809a_1338_825c,
             ),
             (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xf45d_c5a1_6983_6cbc),
-            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x86e2_2f14_3af1_106e),
+            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x2534_bb33_3fa4_8301),
         ];
         let got: Vec<u64> = cases
             .iter()

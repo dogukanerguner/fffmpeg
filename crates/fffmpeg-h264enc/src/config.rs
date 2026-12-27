@@ -524,7 +524,7 @@ impl Params {
             i4x4: true,
             i8x8: true,
             b8x8: pi >= 1,
-            trellis: [0, 0, 0, 0, 0, 1, 1, 2, 2, 2][pi],
+            trellis: [0, 0, 0, 0, 1, 1, 1, 2, 2, 2][pi],
             part_min: match pi {
                 2 => [200, 200],
                 5 => [100, 100],
@@ -544,7 +544,7 @@ impl Params {
             threads: 0,
             lookahead: [5, 10, 10, 20, 30, 40, 50, 60, 60, 60][pi],
             mbtree: pi > 1,
-            crf_offset: [5.8, 5.8, 5.8, 4.85, 4.7, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
+            crf_offset: [5.8, 5.8, 5.8, 4.85, 5.0, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
             psy,
             annexb: !cfg.global_header,
             aud: false,
