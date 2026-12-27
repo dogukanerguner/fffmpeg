@@ -482,7 +482,8 @@ impl Params {
             t8x8: pi > 0,
             refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
             bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
-            b_adapt: pi >= 2,
+            // `veryfast` can do without: comparing structures costs 5 % and saves 0.1 % of the bits.
+            b_adapt: pi >= 3,
             b_pyramid: true,
             weightb: true,
             keyint: 250,
