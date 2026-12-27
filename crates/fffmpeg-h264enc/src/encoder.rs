@@ -861,7 +861,7 @@ impl H264Encoder {
         let mut l1: Vec<Arc<Recon>> = Vec::new();
         match slice_type {
             SLICE_P => {
-                l0 = self.dpb.iter().cloned().collect();
+                l0 = self.dpb.to_vec();
                 l0.sort_by_key(|r| std::cmp::Reverse(r.poc));
                 l0.truncate(self.p.refs);
             }

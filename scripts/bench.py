@@ -258,6 +258,10 @@ def jobs(d):
                  fff_pre=["-hwaccel", "none", "-threads", "1"], ff_pre=["-hwaccel", "none", "-threads", "1"]))
     J.append(Job("1080p → H.264 software (OpenH264 vs libx264 veryfast)", ["-i", p("v1080.y4m"), "-b:v", "4M"], "osw.mp4", "psnr",
                  p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"]))
+    for preset in ("veryfast", "medium"):
+        J.append(Job("1080p → H.264, native encoder vs libx264 (%s, CRF 23)" % preset,
+                     ["-i", p("v1080.y4m"), "-preset", preset, "-crf", "23"], "onat_%s.mp4" % preset, "psnr", p("v1080.y4m"), group=v,
+                     fff_args=["-c:v", "libfffh264"], ff_args=["-c:v", "libx264"]))
     J.append(Job("720p 8 s → AV1 (SVT-AV1 preset 10 on both sides)", ["-i", p("v720long.y4m"), "-crf", "35"], "oav1.mkv", "psnr", p("v720long.y4m"),
                  group=v, fff_args=["-c:v", "libsvtav1", "-preset", "10"], ff_args=["-c:v", "libsvtav1", "-preset", "10"]))
     J.append(Job("720p 8 s → AV1, fffmpeg with -chunks auto", ["-i", p("v720long.y4m"), "-crf", "35"], "oav1c.mkv", "psnr", p("v720long.y4m"), group=v,
