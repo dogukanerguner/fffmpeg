@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::options::Options;
 use std::fs::File;
 use std::io::{self, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
 enum Source {
@@ -84,6 +85,19 @@ pub fn protocol_of(url: &str) -> Option<String> {
 /// Is this a URL served by a network protocol (anything with a scheme other than `file`)?
 pub fn is_network_url(url: &str) -> bool {
     url_scheme(url).is_some_and(|s| s != "file")
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// The user asked the program to stop (Ctrl-C): protocols stop waiting for a peer. Input
+/// that is being waited for ends; output that was begun is finished.
+pub fn interrupt() {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Was [`interrupt`] called?
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
 }
 
 /// Buffered, optionally seekable byte source.

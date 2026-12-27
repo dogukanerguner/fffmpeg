@@ -39,6 +39,11 @@ fn io_parts(e: &std::io::Error) -> (String, u8) {
         return (text.to_string(), (256 - errno) as u8);
     }
     let text = e.to_string();
+    if e.get_ref().is_some() && text.starts_with("rtmp") {
+        // The RTMP protocol names its URL and the reason; both are printed as the detail
+        // (see `io_detail`). ffmpeg calls all of these an I/O error.
+        return (String::from("Input/output error"), 251);
+    }
     let text = match text.rfind(" (os error ") {
         Some(i) => text[..i].to_string(),
         None => text,

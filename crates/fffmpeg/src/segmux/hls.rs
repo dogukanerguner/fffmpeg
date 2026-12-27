@@ -61,6 +61,79 @@ struct Config {
     var_stream_map: Option<String>,
     master_pl_name: Option<String>,
     key: Option<KeyInfo>,
+    server: Option<Server>,
+}
+
+fn is_url(path: &str) -> bool {
+    fffmpeg_core::io::protocol_of(path).is_some_and(|p| p != "file")
+}
+
+/// Where playlists and segments go that are not local files: an HTTP server that takes
+/// each of them in a request of its own.
+struct Server {
+    #[cfg(feature = "network")]
+    client: fffmpeg_net::http::HttpClient,
+    #[cfg(feature = "network")]
+    method: String,
+    #[cfg(feature = "network")]
+    ignore_errors: bool,
+}
+
+impl Server {
+    /// `None` when all the names are local files.
+    fn for_urls(urls: &[Option<&String>], opts: &Options) -> Result<Option<Server>> {
+        let Some(url) = urls.iter().flatten().find(|u| is_url(u)) else { return Ok(None) };
+        #[cfg(feature = "network")]
+        if urls.iter().flatten().all(|u| !is_url(u) || u.starts_with("http://") || u.starts_with("https://")) {
+            return Ok(Some(Server {
+                client: fffmpeg_net::http::HttpClient::from_options(opts)?,
+                method: fffmpeg_net::http::upload_method(opts, "PUT")?,
+                ignore_errors: opts.get_bool("ignore_io_errors", false),
+            }));
+        }
+        let _ = opts;
+        Err(Error::unsupported(format!(
+            "hls: writing the playlist and segments to '{url}' is not supported (only local files and HTTP servers)"
+        )))
+    }
+}
+
+/// Write one complete file. Local files that players may be reading (`replace`) appear
+/// under their name only when they are complete.
+fn store(cfg: &Config, path: &str, data: &[u8], replace: bool) -> Result<()> {
+    #[cfg(feature = "network")]
+    if let (Some(s), true) = (&cfg.server, is_url(path)) {
+        return match s.client.send(path, &s.method, Some(data)) {
+            Err(e) if s.ignore_errors => {
+                crate::log_warn!("hls: {e}");
+                Ok(())
+            }
+            r => r.map_err(|e| super::with_context(format!("hls: {e}"), Error::Io(e))),
+        };
+    }
+    let _ = cfg;
+    let tmp = if replace { format!("{path}.tmp") } else { path.to_string() };
+    std::fs::write(&tmp, data).map_err(|e| super::with_context(format!("hls: Failed to open file '{tmp}': {e}"), e))?;
+    if replace {
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            super::with_context(format!("hls: failed to rename file {tmp} to {path}: {e}"), e)
+        })?;
+    }
+    Ok(())
+}
+
+/// Remove a segment that is not in the playlist any more; it may be gone already.
+fn remove(cfg: &Config, path: &str) {
+    #[cfg(feature = "network")]
+    if let (Some(s), true) = (&cfg.server, is_url(path)) {
+        if let Err(e) = s.client.send(path, "DELETE", None) {
+            crate::log_warn!("hls: failed to delete old segment: {e}");
+        }
+        return;
+    }
+    let _ = cfg;
+    let _ = std::fs::remove_file(path);
 }
 
 #[derive(Clone, Debug)]
@@ -217,11 +290,8 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
     if url.is_empty() || fffmpeg_core::io::is_pipe_url(&url) {
         return Err(Error::arg("hls: the output must be a playlist file name"));
     }
-    if fffmpeg_core::io::protocol_of(&url).is_some() {
-        return Err(Error::unsupported(format!(
-            "hls: writing the playlist and segments to '{url}' is not supported (only local files)"
-        )));
-    }
+    let segment_filename = opts.get("hls_segment_filename").map(|s| strip_file_url(s).to_string());
+    let server = Server::for_urls(&[Some(&url), segment_filename.as_ref()], opts)?;
     let names = flags_of(opts.get("hls_flags"), &[]);
     if let Some(bad) = names.iter().find(|n| !flag_names().contains(&n.as_str())) {
         return Err(Error::arg(format!("hls: unknown hls_flags value '{bad}'")));
@@ -252,6 +322,19 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         sls_size: has("second_level_segment_size"),
         independent_segments: has("independent_segments"),
     };
+    if server.is_some() {
+        // what needs to read a file back or to write into its middle
+        let encrypts = opts.contains("hls_key_info_file") || opts.get_bool("hls_enc", false);
+        for (on, name) in [
+            (flags.single_file, "-hls_flags single_file"),
+            (flags.append_list, "-hls_flags append_list"),
+            (encrypts && !opts.contains("hls_key_info_file"), "-hls_enc (use -hls_key_info_file)"),
+        ] {
+            if on {
+                return Err(Error::unsupported(format!("hls: {name} is not supported when writing to a server")));
+            }
+        }
+    }
     let strftime = opts.get_bool("strftime", false);
     if !strftime {
         for (on, name) in [
@@ -374,7 +457,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
             _ => None,
         },
         base_url: opts.get("hls_base_url").unwrap_or("").to_string(),
-        segment_filename: opts.get("hls_segment_filename").map(|s| strip_file_url(s).to_string()),
+        segment_filename,
         segment_opts,
         fmp4,
         init_filename: opts.get("hls_fmp4_init_filename").unwrap_or("init.mp4").to_string(),
@@ -386,6 +469,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         var_stream_map: opts.get("var_stream_map").map(|s| s.to_string()),
         master_pl_name: opts.get("master_pl_name").map(|s| s.to_string()),
         key,
+        server,
     };
     Ok(Box::new(HlsMuxer {
         cfg,
@@ -494,7 +578,7 @@ pub(crate) fn codec_string(st: &Stream) -> Option<String> {
 
 fn mkdir_for(path: &str) -> Result<()> {
     let dir = dirname(path);
-    if !dir.is_empty() {
+    if !dir.is_empty() && !is_url(path) {
         std::fs::create_dir_all(dir)?;
     }
     Ok(())
@@ -614,7 +698,7 @@ impl Variant {
             }
             return Ok(());
         }
-        let out = if cfg.key.is_some() {
+        let out = if cfg.key.is_some() || is_url(&path) {
             Output::memory()
         } else if cfg.flags.temp_file && !cfg.flags.single_file {
             let tmp = format!("{path}.tmp");
@@ -640,6 +724,8 @@ impl Variant {
     fn finish_segment(&mut self, cfg: &Config, duration: f64) -> Result<()> {
         let mut path = self.cur_path.clone();
         let (pos, size);
+        // the segment, when it is written in one piece
+        let mut whole: Option<Vec<u8>> = None;
         match self.inner.as_mut() {
             #[cfg(feature = "mpegts")]
             Some(Inner::Ts(w)) => {
@@ -659,15 +745,12 @@ impl Variant {
                         let iv = hex16(&self.iv).unwrap_or([0u8; 16]);
                         let data = encrypt(&plain, &k.key, &iv)?;
                         size = data.len() as u64;
-                        let target = if cfg.flags.temp_file { format!("{path}.tmp") } else { path.clone() };
-                        std::fs::write(&target, data)
-                            .map_err(|e| super::with_context(format!("hls: Failed to open file '{target}': {e}"), e))?;
-                        if cfg.flags.temp_file {
-                            self.cur_tmp = Some(target);
-                        }
+                        whole = Some(data);
                     } else {
                         size = end;
-                        drop(out);
+                        if is_url(&path) {
+                            whole = out.into_memory();
+                        }
                     }
                 }
             }
@@ -694,20 +777,13 @@ impl Variant {
                 } else {
                     if !self.init_written {
                         if let Some(init) = init {
-                            std::fs::write(&self.init_path, &init).map_err(|e| {
-                                super::with_context(format!("hls: Failed to open segment '{}': {e}", self.init_path), e)
-                            })?;
+                            store(cfg, &self.init_path, &init, false)?;
                             self.init_written = true;
                         }
                     }
                     pos = 0;
                     size = frag.data.len() as u64;
-                    let target = if cfg.flags.temp_file { format!("{path}.tmp") } else { path.clone() };
-                    std::fs::write(&target, &frag.data)
-                        .map_err(|e| super::with_context(format!("hls: Failed to open file '{target}': {e}"), e))?;
-                    if cfg.flags.temp_file {
-                        self.cur_tmp = Some(target);
-                    }
+                    whole = Some(frag.data);
                 }
             }
             None => return Err(Error::arg("hls: write_packet before write_header")),
@@ -722,10 +798,15 @@ impl Variant {
                 name = second_level(&name, 't', (duration * 1_000_000.0).round() as i64);
             }
             if name != path {
-                let from = self.cur_tmp.take().unwrap_or_else(|| path.clone());
-                std::fs::rename(&from, &name)?;
+                if whole.is_none() {
+                    let from = self.cur_tmp.take().unwrap_or_else(|| path.clone());
+                    std::fs::rename(&from, &name)?;
+                }
                 path = name;
             }
+        }
+        if let Some(data) = whole {
+            store(cfg, &path, &data, cfg.flags.temp_file)?;
         }
         if let Some(tmp) = self.cur_tmp.take() {
             std::fs::rename(&tmp, &path).map_err(|e| {
@@ -780,7 +861,7 @@ impl Variant {
         }
         for seg in self.old_segments.split_off(keep) {
             if !seg.path.is_empty() && !cfg.flags.single_file {
-                let _ = std::fs::remove_file(&seg.path);
+                remove(cfg, &seg.path);
             }
         }
     }
@@ -875,16 +956,7 @@ impl Variant {
             s.push_str("#EXT-X-ENDLIST\n");
         }
         // Replace atomically so that clients never see a partial playlist.
-        let tmp = format!("{}.tmp", self.playlist);
-        std::fs::write(&tmp, s)
-            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("hls: Failed to open file '{tmp}': {e}"))))?;
-        std::fs::rename(&tmp, &self.playlist).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            Error::Io(std::io::Error::new(
-                e.kind(),
-                format!("hls: failed to rename file {tmp} to {}: {e}", self.playlist),
-            ))
-        })
+        store(cfg, &self.playlist, s.as_bytes(), true)
     }
 
     /// `append_list`: continue the playlist of an earlier run.
@@ -1101,10 +1173,7 @@ impl HlsMuxer {
             }
             s.push_str(&format!("\n{}\n\n", rel(&v.playlist)));
         }
-        let tmp = format!("{path}.tmp");
-        std::fs::write(&tmp, s)
-            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("hls: Failed to open file '{tmp}': {e}"))))?;
-        std::fs::rename(&tmp, &path)?;
+        store(&self.cfg, &path, s.as_bytes(), true)?;
         self.master_written = true;
         Ok(())
     }
@@ -1300,7 +1369,7 @@ impl Muxer for HlsMuxer {
             if v.packets_written > 0 {
                 let duration = v.duration + v.dpp;
                 v.finish_segment(cfg, duration)?;
-            } else if !cfg.fmp4 && !cfg.flags.single_file {
+            } else if !cfg.fmp4 && !cfg.flags.single_file && !is_url(&v.cur_path) {
                 // nothing was ever written: do not leave an empty segment behind
                 v.out = None;
                 let _ = std::fs::remove_file(v.cur_tmp.take().unwrap_or_else(|| v.cur_path.clone()));
