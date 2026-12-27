@@ -99,7 +99,7 @@ impl Receiver {
             acks: VecDeque::new(),
             number: 0,
             confirmed: isn & 0x7fff_ffff,
-            acked: (isn & 0x7fff_ffff, 0, None),
+            acked: (isn & 0x7fff_ffff, u32::MAX, None),
             since_ack: 0,
             count: (at, 0, 0),
             rates: (0, 0),

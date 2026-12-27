@@ -261,6 +261,11 @@ fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
   URL's query (percent-encoded) or in front of the URL.
 * `-reconnect 1`, `-f fifo` and `tee` work as for RTMP (see there). A sender that listens waits for the next receiver.
 * At the end the sender waits until everything has arrived and was handed out, at most 5 s (`linger`).
+* Without `-re` a file goes out as fast as SRT allows (1 Gbit/s unless `maxbw` says less), and what the network then
+  loses can only be repaired within the latency: use `-re`, or a latency of seconds.
+
+Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in both roles and directions, with 2 and 10 %
+of the packets lost, and against MediaMTX and SRS.
 
 **Missing**: the rendezvous mode, connection groups (bonding), the packet filter (forward error correction), the
 file and buffer modes (`transtype=file`, `messageapi=0`), AES-GCM, serving several callers from one listener, and

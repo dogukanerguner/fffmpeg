@@ -31,9 +31,11 @@ prefix() {
   local s n
   for s in v a; do
     frames src.ts $s > want.txt; frames "$1" $s > have.txt; n=$(wc -l < have.txt)
-    # (the very last ones may be cut, or have holes that were not filled any more)
-    head -$((n - 4)) want.txt | cmp -s - <(head -$((n - 4)) have.txt) && [ "$n" -gt 10 ] || return 1
-    echo -n "$s $(($(wc -l < want.txt) - n)) "
+    # The very last one may be cut. With losses there can be holes in the last half second:
+    # nobody is there any more to fill them.
+    local first; first=$(cmp want.txt have.txt 2> /dev/null | sed -n 's/.*line //p'); first=${first:-$n}
+    echo -n "$s $(($(wc -l < want.txt) - n)) (the same up to $first of $n) "
+    [ "$n" -gt 100 ] && [ "$first" -ge $((n - (${LOSSY:-0} * 20 + 4))) ] || return 1
   done
 }
 
@@ -55,12 +57,12 @@ whole() {
     # The answer to the caller was lost, and ffmpeg listens no more once it has sent it.
     say "     $name: no connection, once more"
     tries=$((tries + 1)); whole "$@"
-  elif [ "$judge" = tail ] && [ $rt$rr = 00 ] && missing=$(prefix got.ts) && [ "${missing//[^0-9 ]/}" != "" ]; then
+  elif [ "$judge" = tail ] && [ $rt$rr = 00 ] && missing=$(prefix got.ts); then
     say "ok   $name: complete but for the last packets: $missing;$(grep -oE '[0-9]+ packets received.*|[0-9]+ of [0-9]+ packets were lost' rx.log | tr '\n' ' ')"
   elif [ "$judge" = report ]; then
     say "ok   $name: (not judged) exits $rt $rr, packets $(packets got.ts)of $(packets src.ts)"
   else
-    bad "$name: exits $rt $rr, packets $(packets got.ts)of $(packets src.ts): $(tail -2 tx.log) $(tail -2 rx.log)"
+    bad "$name: exits $rt $rr, packets $(packets got.ts)of $(packets src.ts): $(prefix got.ts) $(tail -2 tx.log) $(tail -2 rx.log)"
   fi
 }
 

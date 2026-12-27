@@ -62,6 +62,8 @@ struct Core {
     passphrase: String,
     answer: Option<Vec<u8>>,
     end: Option<End>,
+    /// The peer has said goodbye, but that may have overtaken some of its last packets.
+    leaving: Option<Instant>,
     /// We are done.
     closed: bool,
     heard: Instant,
@@ -114,6 +116,7 @@ impl Core {
             passphrase: o.passphrase.clone().unwrap_or_default(),
             answer: c.answer.clone(),
             end: None,
+            leaving: None,
             closed: false,
             heard: now,
             refused: false,
@@ -192,7 +195,11 @@ impl Core {
             }
             control::ACKACK => self.rx.ackack(c.info, c.time, now),
             control::DROPREQ => self.rx.dropped(word(0), word(1)),
-            control::SHUTDOWN => self.end = self.end.or(Some(End::Shutdown)),
+            control::SHUTDOWN if self.write_only => self.end = self.end.or(Some(End::Shutdown)),
+            control::SHUTDOWN => {
+                let wait = Duration::from_micros(self.rx.rtt.clamp(5_000, 100_000) as u64);
+                self.leaving = self.leaving.or(Some(now + wait));
+            }
             // a new key, or the word that ours has come
             control::USER if c.subtype == 3 => {
                 let r = self.rx.keys.get_or_insert_with(Keys::default).read(c.body, &self.passphrase);
@@ -211,7 +218,11 @@ impl Core {
         if silence > PEER_TIMEOUT || self.refused && silence > REFUSED_TIMEOUT {
             self.end = self.end.or(Some(End::Silence));
         }
-        if self.end.is_some() {
+        if self.leaving.is_some_and(|t| now >= t) {
+            self.end = self.end.or(Some(End::Shutdown));
+        }
+        // (nobody is there to talk to)
+        if self.end.is_some() || self.leaving.is_some() {
             return;
         }
         if now >= self.next_ack {
@@ -326,7 +337,7 @@ impl Connection {
     fn close(&mut self) {
         {
             let mut core = self.shared.lock();
-            if core.end.is_none() {
+            if core.end.is_none() && core.leaving.is_none() {
                 // (there is no answer to this: once more, in case it gets lost)
                 for _ in 0..2 {
                     core.control(&self.shared, control::SHUTDOWN, 0, 0, &[], Instant::now());

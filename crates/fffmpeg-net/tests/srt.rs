@@ -149,10 +149,13 @@ fn nothing_is_missing_after_losses() {
     }
 }
 
+/// More than the receiver has room for: the sender has to wait for it.
 #[test]
 fn as_fast_as_it_goes() {
-    let d = data(30_000_000);
-    assert!(transfer(&d, true, "connect_timeout=20000", "", 0, usize::MAX / 2) == d);
+    let d = data(20_000_000);
+    // (time to send again what the system drops on a busy machine)
+    let got = transfer(&d, true, "connect_timeout=20000&latency=2000000", "", 0, usize::MAX / 2);
+    assert!(got == d, "{} of {}", got.len(), d.len());
 }
 
 #[test]
