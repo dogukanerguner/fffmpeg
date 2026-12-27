@@ -183,7 +183,7 @@ impl Decider {
     }
 
     fn offsets(&self, k: usize, prop: &[f32]) -> Vec<f32> {
-        let strength = TREE_STRENGTH * (1.0 - self.p.qcomp);
+        let strength = TREE_STRENGTH * self.p.tree_strength * (1.0 - self.p.qcomp);
         let low = self.queue[k].low.as_ref().unwrap();
         let weight = self.weight_of(low);
         prop.iter()
