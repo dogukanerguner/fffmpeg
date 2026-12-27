@@ -482,6 +482,9 @@ impl H264Encoder {
         if let Some((plan, to_key)) = g.plan {
             self.rc.set_plan(plan, to_key);
         }
+        if let Some(cost) = g.start {
+            self.rc.start_scene(cost);
+        }
         self.encode(g.anchor, g.slice_type, g.idr, g.tree, g.cost, true)?;
         let mut between = g.between;
         if self.p.b_pyramid && between.len() >= 2 {

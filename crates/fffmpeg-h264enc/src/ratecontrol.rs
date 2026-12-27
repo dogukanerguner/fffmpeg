@@ -325,13 +325,20 @@ impl RateCtl {
         (fill >= (0.3 * self.buf_size).min(0.8 * self.fill), 0.0)
     }
 
+    /// The next picture starts a scene whose pictures will cost about `cost`.
+    pub fn start_scene(&mut self, cost: u64) {
+        self.cplx_sum = cost as f64 / self.mbs;
+        self.cplx_count = 1.0;
+    }
+
+    /// The complexity term of the quantizer. The average is slow: the level follows the
+    /// scene, but the pictures of a scene get much the same quantizer (measured: best).
     fn rceq(&mut self, slice_type: u8, cost: f64) -> f64 {
         // Intra costs are on a different scale than inter costs: an I picture keeps
         // the running complexity.
-        if slice_type != SLICE_I || self.cplx_count == 0.0 {
-            let c = if slice_type == SLICE_I { cost * 0.35 } else { cost };
-            self.cplx_sum = self.cplx_sum * 0.5 + c / self.mbs;
-            self.cplx_count = self.cplx_count * 0.5 + 1.0;
+        if slice_type != SLICE_I {
+            self.cplx_sum = self.cplx_sum * 0.95 + cost / self.mbs;
+            self.cplx_count = self.cplx_count * 0.95 + 1.0;
         }
         self.last_rceq = fmath::pow(self.cplx_sum / self.cplx_count + self.cplx_floor, 1.0 - self.qcomp);
         self.last_rceq

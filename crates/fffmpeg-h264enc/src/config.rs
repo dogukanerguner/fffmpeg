@@ -746,11 +746,11 @@ impl Params {
         if !p.mbtree {
             // Measured with superfast and ultrafast, and with zerolatency (no B pictures).
             p.crf_offset = match (p.aq_strength > 0.0, p.bframes > 0) {
-                (true, true) => 0.0,
+                (true, true) => 0.4,
                 (true, false) if pi < 2 => 1.2,
-                (true, false) => 2.0,
+                (true, false) => 2.5,
                 (false, true) => 2.8,
-                (false, false) => 4.0,
+                (false, false) => 4.2,
             };
         }
         // Signal the lowest profile that has the tools in use, like libx264.
