@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-27
 
 - `libfffh264` (the H.264 encoder of builds without libx264, including `-c:v libx264` there):
   - `-crf` is on libx264's scale: at the same preset and CRF the mean PSNR over 15 clips is within 0.05 dB of
