@@ -256,13 +256,25 @@ encoder). It is `-c:v libfffh264`, and the default software H.264 encoder of a b
 libx264 come first, OpenH264 (`-c:v libopenh264`) after it.
 
 It takes libx264's usual options: `-preset ultrafast … veryslow`, `-crf`, `-qp`, `-b:v`, `-maxrate` /
-`-bufsize`, `-g`, `-bf`, `-refs`, `-profile:v`, `-level`, `-tune`, `-threads`, `-force_key_frames`, and
-`-x264-params` for the parameters it has; others are errors. **The default preset is `veryfast`**, not
-`medium`. CRF values are on a scale close to libx264's but not the same: at CRF 23 the bit rate was
-0.6–1.7× libx264's, depending on the clip. The stream does not depend on the number of threads or the platform.
+`-bufsize`, `-pass 1` / `-pass 2` / `-passlogfile`, `-g`, `-bf`, `-refs`, `-profile:v`, `-level`, `-tune`,
+`-threads`, `-force_key_frames`, and `-x264-params` for the parameters it has; others are errors. The
+default preset is `medium` and the default CRF 23, as with libx264. The stream does not depend on the
+number of threads or the platform.
 
-Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, two-pass, weighted prediction, B pictures as
-references, partitions in B macroblocks. A 4:4:4 source is converted to 4:2:0.
+**CRF is on libx264's scale.** At the same preset and the same CRF (18, 23, 28, 33) the mean PSNR over 15
+clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, animation, screen
+captures) is within 0.05 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
+differ: the standard deviation is 0.33–0.41 dB from `veryfast` on, 0.6 dB for `superfast` and 0.8 dB for
+`ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
+up to 1.7 dB lower. The bit rate at the same CRF was 3–10 % lower on average (superfast 13 %, ultrafast
+33 %); with `medium` 0.68–1.11× for single clips. With `-tune ssim` and `-tune zerolatency` the match is looser.
+
+**Bit rate and buffer.** With `-maxrate` / `-bufsize` every coded picture is checked against the buffer and
+coded again if it does not fit, so the buffer never runs empty. The statistics file of `-pass 1` is the
+encoder's own; one written by libx264 is refused. There is no HRD signalling and no filler data.
+
+Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, weighted prediction in P pictures (fades cost
+more than with libx264). A 4:4:4 source is converted to 4:2:0.
 
 Bits needed for equal quality (BD-rate, four CRF / QP points, mean of seven 720p and 1080p clips: six
 natural, one drawn screen capture; negative is better). Overall PSNR / SSIM:
