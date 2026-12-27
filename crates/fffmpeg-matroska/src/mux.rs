@@ -709,7 +709,7 @@ impl MatroskaMuxer {
                 tr.fallback_dur = (ticks - prev).max(0);
             }
         }
-        tr.prev_ticks = Some(ticks);
+        let before = tr.prev_ticks.replace(ticks);
         let eff_dur = if dur > 0 { dur } else { tr.fallback_dur };
         tr.next_ticks = ticks + eff_dur;
         let end = ticks + eff_dur;
@@ -846,6 +846,10 @@ impl MatroskaMuxer {
         if grouped {
             if let Some(d) = group_dur {
                 ebml::put_uint(&mut tail, id::BLOCK_DURATION, d);
+            }
+            if media == MediaType::Video && !key {
+                // (a group has no key flag: without a reference it is a key picture)
+                ebml::put_sint(&mut tail, id::REFERENCE_BLOCK, before.map_or(-1, |b| b - ticks));
             }
             if let Some(d) = discard_ns {
                 ebml::put_sint(&mut tail, id::DISCARD_PADDING, d);
