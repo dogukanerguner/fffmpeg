@@ -5,12 +5,13 @@
 #
 # With ffmpeg: whole transfers in both directions and both roles, also over a network that
 # loses packets (tc netem on the loopback interface); every packet has to arrive. Where ffmpeg
-# sends, the last ones may be missing: it closes the connection without waiting for them.
+# sends, the capture of its packets is the measure: it does not send the last ones.
 # With a server: one publishes in real time, the other pulls the stream back while it runs.
 # Needs docker, ffmpeg with libsrt, ffprobe, sudo for tc. Names and passphrases are dummies.
 set -u
 FF=$(realpath "$1"); shift
 PEERS=${*:-ffmpeg mediamtx srs}
+HERE=$(dirname "$(realpath "$0")")
 W=$(mktemp -d); cd "$W" || exit 2
 SECS=10 # published
 PULL=4  # pulled back meanwhile
@@ -31,12 +32,21 @@ prefix() {
   local s n
   for s in v a; do
     frames src.ts $s > want.txt; frames "$1" $s > have.txt; n=$(wc -l < have.txt)
-    # The very last one may be cut. With losses there can be holes in the last half second:
-    # nobody is there any more to fill them.
     local first; first=$(cmp want.txt have.txt 2> /dev/null | sed -n 's/.*line //p'); first=${first:-$n}
     echo -n "$s $(($(wc -l < want.txt) - n)) (the same up to $first of $n) "
-    [ "$n" -gt 100 ] && [ "$first" -ge $((n - (${LOSSY:-0} * 20 + 4))) ] || return 1
   done
+}
+
+# wire ROLE_OF_THE_SENDER QUERY: did fffmpeg hand out all that ffmpeg had put on the wire (wire.pcap)?
+# What was not sent cannot arrive; what was sent has to, to the last packet.
+wire() {
+  local sent got
+  rm -f wire.ts; sent=$(python3 "$HERE/srt-wire.py" wire.pcap $port "$1" wire.ts 2>&1)
+  got=$(sed -n 's/.*: \([0-9]*\) packets received.*/\1/p' rx.log)
+  echo -n "$sent; $got handed out; "
+  [ "${sent%% *}" = "$got" ] || return 1
+  case $2 in *passphrase*) return 0 ;; esac
+  [ "$(hash wire.ts)" = "$(hash got.ts)" ] || case $sent in *", 0 missing"*) return 1 ;; esac
 }
 
 # whole NAME SENDER RECEIVER ROLE_OF_THE_SENDER QUERY [report]: every packet, the same bytes
@@ -47,22 +57,28 @@ whole() {
   [ "$role" = listener ] && other=caller
   port=$((port + 1)); rm -f got.ts
   local to="srt://127.0.0.1:$port?mode=$role&connect_timeout=15000&$q" from="srt://127.0.0.1:$port?mode=$other&connect_timeout=15000&$q"
+  local cap=
+  if [ "$judge" = tail ]; then
+    sudo tcpdump -i lo -B 16384 -U -w wire.pcap udp port $port 2> cap.log & cap=$!
+    sleep 1
+  fi
   timeout -k 5 60 "$rx" -v verbose -nostdin -y -i "$from" -map 0 -c copy got.ts 2> rx.log & local p=$!
   sleep 0.5
   timeout -k 5 60 "$tx" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$to" 2> tx.log; local rt=$?
-  wait $p; local rr=$?
+  wait $p; local rr=$? missing=
+  [ -n "$cap" ] && { sleep 0.5; sudo kill $cap; wait $cap; }
   if [ "$(hash got.ts)" = "$WANT" ] && [ $rt$rr = 00 ]; then
     say "ok   $name: complete"
   elif [ -n "${LOSSY:-}" ] && [ $rt != 0 ] && [ "$tries" -lt 3 ] && grep -qE "could not connect|Connection to srt" tx.log; then
     # The answer to the caller was lost, and ffmpeg listens no more once it has sent it.
     say "     $name: no connection, once more"
     tries=$((tries + 1)); whole "$@"
-  elif [ "$judge" = tail ] && [ $rt$rr = 00 ] && missing=$(prefix got.ts); then
-    say "ok   $name: complete but for the last packets: $missing;$(grep -oE '[0-9]+ packets received.*|[0-9]+ of [0-9]+ packets were lost' rx.log | tr '\n' ' ')"
+  elif [ "$judge" = tail ] && [ $rt$rr = 00 ] && missing=$(wire $role "$q"); then
+    say "ok   $name: all that was sent: $missing without $(prefix got.ts);$(grep -oE '[0-9]+ packets received.*|[0-9]+ of [0-9]+ packets were lost' rx.log | tr '\n' ' ')"
   elif [ "$judge" = report ]; then
     say "ok   $name: (not judged) exits $rt $rr, packets $(packets got.ts)of $(packets src.ts)"
   else
-    bad "$name: exits $rt $rr, packets $(packets got.ts)of $(packets src.ts): $(prefix got.ts) $(tail -2 tx.log) $(tail -2 rx.log)"
+    bad "$name: exits $rt $rr, packets $(packets got.ts)of $(packets src.ts): $missing $(prefix got.ts) $(tail -2 tx.log) $(tail -2 rx.log)"
   fi
 }
 
@@ -100,6 +116,8 @@ for s in $PEERS; do
         whole "ffmpeg as $n sends to fffmpeg" ffmpeg "$FF" $role "$q" tail
       done
     done
+    ffmpeg -v error -nostdin -y -i src.ts -map 0 -c copy -f mpegts ref.ts
+    say "     (the whole stream is $(stat -c %s ref.ts) bytes, $(($(stat -c %s ref.ts) / 1316 + 1)) packets)"
     whole "ffmpeg to ffmpeg, for comparison" ffmpeg ffmpeg caller "" report
     q="passphrase=dummypassphrase&kmrefreshrate=1000&kmpreannounce=300"
     whole "fffmpeg changes keys, ffmpeg receives" "$FF" ffmpeg caller "$q"

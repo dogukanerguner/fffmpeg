@@ -5,7 +5,7 @@ name: RTMP servers
 on:
   workflow_dispatch:
   pull_request:
-    paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "crates/fffmpeg-net/src/srt/**", "scripts/rtmp-servers.sh", "scripts/srt-servers.sh", ".github/workflows/rtmp.yml"]
+    paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "crates/fffmpeg-net/src/srt/**", "scripts/rtmp-servers.sh", "scripts/srt-servers.sh", "scripts/srt-wire.py", ".github/workflows/rtmp.yml"]
 
 concurrency:
   group: rtmp-${{ github.ref }}
@@ -41,3 +41,23 @@ jobs:
       - name: Summary
         if: always()
         run: (echo '```'; grep -E "^(==|ok|FAIL|all good|  )" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true
+
+  # The runner has no ffmpeg of its own, and the tests against it are skipped in ci.yml.
+  windows:
+    name: srt on Windows
+    runs-on: windows-latest
+    timeout-minutes: 40
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ffmpeg with libsrt
+        shell: bash
+        run: |
+          choco install ffmpeg -y --no-progress | tail -3
+          ffmpeg -version | head -1
+          ffmpeg -hide_banner -protocols | tr -d '\r' | grep -x ' *srt' | sort -u
+      - run: cargo test --release -p fffmpeg --test srt -- --nocapture
+        env:
+          FFFMPEG_WANT_LIBSRT: 1

@@ -148,6 +148,7 @@ fn caller_and_listener() {
 #[test]
 fn with_ffmpeg() {
     if !ffmpeg_has_srt() {
+        assert!(std::env::var_os("FFFMPEG_WANT_LIBSRT").is_none(), "no ffmpeg with libsrt");
         eprintln!("skipped: no ffmpeg with libsrt");
         return;
     }
