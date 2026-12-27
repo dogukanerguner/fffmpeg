@@ -25,7 +25,7 @@ pub fn lambda_tab() -> &'static [u32; 52] {
     T.get_or_init(|| {
         let mut t = [0u32; 52];
         for (qp, v) in t.iter_mut().enumerate() {
-            *v = (0.92 * crate::knob("L1", 1.0) * crate::fmath::exp2((qp as f64 - 12.0) / 6.0)).round().max(1.0) as u32;
+            *v = (0.92 * crate::fmath::exp2((qp as f64 - 12.0) / 6.0)).round().max(1.0) as u32;
         }
         t
     })
@@ -75,7 +75,7 @@ pub fn lambda2_tab() -> &'static [u32; 52] {
     T.get_or_init(|| {
         let mut t = [0u32; 52];
         for (qp, v) in t.iter_mut().enumerate() {
-            *v = (16.0 * 0.85 * crate::knob("L2", 0.8) * crate::fmath::exp2((qp as f64 - 12.0) / 3.0)).round().max(1.0) as u32;
+            *v = (16.0 * 0.68 * crate::fmath::exp2((qp as f64 - 12.0) / 3.0)).round().max(1.0) as u32;
         }
         t
     })
@@ -94,16 +94,12 @@ pub struct Qp {
 pub fn qparams(qp: u8, intra: bool) -> Qp {
     let div6 = qp as u32 / 6;
     let shift = 15 + div6;
-    Qp { m: (qp % 6) as usize, div6, shift, bias: ((1u32 << shift) as f64 * if intra { crate::knob("QA", 1.0 / 3.0) } else { crate::knob("QB", 0.25) }) as u32 }
+    Qp { m: (qp % 6) as usize, div6, shift, bias: (1u32 << shift) / if intra { 3 } else { 4 } }
 }
 
 /// Weight of one squared quantiser step of error against bits (in 1/256 bit) for
 /// rate-distortion optimised quantisation: `Qstep^2 / lambda`.
 pub(crate) const RDOQ_K: u32 = 2400;
-#[allow(non_snake_case)]
-fn RK() -> u32 {
-    crate::knob("RK", RDOQ_K as f64) as u32
-}
 
 /// Saved luma state of a macroblock, to return to an earlier candidate.
 struct LumaSnap {
@@ -228,7 +224,7 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn quant4(&self, c: &mut [i16; 16], q: &Qp, first: usize, cat: usize) -> u32 {
         let mf = &self.f.qt.mf4[q.m];
         if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, self.f.ctx, RK())
+            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, self.f.ctx, RDOQ_K)
         } else {
             if first == 0 {
                 pixel::quant16(c, mf, q.bias, q.shift)
@@ -247,7 +243,7 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn quant8(&self, c: &mut [i16; 64], q: &Qp) -> u32 {
         let mf = &self.f.qt.mf8[q.m];
         if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.ctx, RK())
+            crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.ctx, RDOQ_K)
         } else {
             pixel::quant64(c, mf, q.bias << 1, q.shift + 1)
         }

@@ -61,6 +61,9 @@ pub struct Params {
     pub scenecut: i32,
     pub rc: RateControl,
     pub vbv_maxrate: u64,
+    /// Two-pass encoding: bit 0 writes the statistics file, bit 1 reads it.
+    pub pass: u8,
+    pub stats: Option<String>,
     pub vbv_bufsize: u64,
     pub qmin: i32,
     pub qmax: i32,
@@ -81,6 +84,14 @@ pub struct Params {
     pub b8x8: bool,
     /// 0 off, 1 final encode, 2 everywhere.
     pub trellis: u8,
+    /// Search partitions only around the vectors found for the macroblock.
+    pub part_quick: bool,
+    /// Half-sample refinement by SAD.
+    pub hpel_sad: bool,
+    /// B partitions use a list when its 16x16 cost is within this many 64ths of the better one's.
+    pub list_slack: u32,
+    /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost.
+    pub rect_slack: u32,
     /// The early skip test takes the residual of a 4x4 block for nothing when its SAD
     /// is this many times the one that surely quantises to zero, and ...
     pub skip_sad: u32,
@@ -458,6 +469,8 @@ impl Params {
             scenecut: 40,
             rc: RateControl::Crf(23.0),
             vbv_maxrate: 0,
+            pass: 0,
+            stats: None,
             vbv_bufsize: 0,
             qmin: 0,
             qmax: 51,
@@ -480,6 +493,10 @@ impl Params {
             ][pi],
             me_range: [4, 16, 16, 16, 16, 16, 16, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
+            part_quick: crate::knob("K0", (pi < 5) as u8 as f64) > 0.0,
+            hpel_sad: crate::knob("K1", (pi < 5) as u8 as f64) > 0.0,
+            list_slack: crate::knob("K2", if pi < 5 { 77.0 } else { 1e6 }) as u32,
+            rect_slack: crate::knob("K4", if pi < 5 { 66.0 } else { 72.0 }) as u32,
             me_wide: crate::knob("WT", [255, 255, 12, 10, 8, 8, 6, 4, 4, 4][pi] as f64) as u32,
             p8x8: pi >= 1,
             i4x4: true,
@@ -720,8 +737,25 @@ impl Params {
                 RateControl::Crf(_) => {}
             }
         }
-        if o.contains("pass") || o.contains("stats") {
-            return Err(Error::unsupported("libfffh264: two-pass encoding is not supported"));
+        if let Some(v) = num::<u8>(o, &["pass"])? {
+            if !(1..=3).contains(&v) {
+                return Err(Error::arg(format!("libfffh264: pass must be 1, 2 or 3 (got {v})")));
+            }
+            if v & 2 != 0 && !matches!(p.rc, RateControl::Abr(_)) {
+                return Err(Error::arg("libfffh264: the second pass needs a bitrate (-b:v)"));
+            }
+            p.pass = v;
+            p.stats = Some(opt(o, &["stats"]).unwrap_or("ffmpeg2pass-0.log").to_string());
+            if v == 1 && flag(o, &["fastfirstpass", "fast-firstpass"])?.unwrap_or(true) {
+                // The first pass is there for the relative sizes of the pictures.
+                p.refs = 1;
+                p.subme = p.subme.min(2);
+                p.trellis = 0;
+                p.rd_level = p.rd_level.min(1);
+                p.me = if p.me == MeMethod::Umh { MeMethod::Hex } else { p.me };
+                p.me_wide = p.me_wide.max(12);
+                p.skip_score = p.skip_score.max(3);
+            }
         }
 
         // ---- colour

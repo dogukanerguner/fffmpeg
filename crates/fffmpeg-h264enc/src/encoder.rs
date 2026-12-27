@@ -8,7 +8,7 @@ use crate::headers::{self, SliceHeader};
 use crate::lookahead::{self, Est, LowRes};
 use crate::mbenc::{FrameEnc, MbEnc, SLICE_B, SLICE_I, SLICE_P};
 use crate::par;
-use crate::ratecontrol::RateCtl;
+use crate::ratecontrol::{FirstPass, Planned, RateCtl};
 use crate::slice;
 use crate::state::*;
 use crate::transform::quant_tables;
@@ -99,6 +99,7 @@ struct Pending {
     display: i64,
     qp: i32,
     avg_qp: f64,
+    base_qp: f64,
     cost: u64,
     stats: [u64; 3],
     hist: [u32; 8],
@@ -167,6 +168,8 @@ pub struct H264Encoder {
     anchor_low: Option<Arc<LowRes>>,
     anchor: Option<i64>,
     print_stats: bool,
+    /// Statistics for a second pass.
+    stats_out: Option<std::io::BufWriter<std::fs::File>>,
     /// Wall-clock time per stage (printed with `FFFH264_TIMES`): load, low resolution
     /// and adjacent estimate, analysis, entropy + filter, everything.
     times: Option<[std::time::Duration; 5]>,
@@ -247,7 +250,26 @@ impl H264Encoder {
         } else {
             None
         };
-        let rc = RateCtl::new(&p);
+        let first_pass = match &p.stats {
+            Some(path) if p.pass & 2 != 0 => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    Error::arg(format!("libfffh264: cannot read the statistics of the first pass ({path}): {e}"))
+                })?;
+                Some(FirstPass::parse(&text, &p)?)
+            }
+            _ => None,
+        };
+        let stats_out = match &p.stats {
+            Some(path) if p.pass & 1 != 0 => {
+                let f = std::fs::File::create(path)
+                    .map_err(|e| Error::arg(format!("libfffh264: cannot write the statistics file {path}: {e}")))?;
+                let mut f = std::io::BufWriter::new(f);
+                f.write_all(FirstPass::header(&p).as_bytes())?;
+                Some(f)
+            }
+            _ => None,
+        };
+        let rc = RateCtl::new(&p, first_pass);
         let stage = if threads.is_some() && !rc.needs_bits() {
             Some(
                 par::Stage::new("fffh264-entropy", (nthreads / 3).clamp(1, 4))
@@ -272,6 +294,7 @@ impl H264Encoder {
         Ok(H264Encoder {
             threads,
             rc,
+            stats_out,
             forced: ForcedKeys::parse(&cfg.options, "libfffh264")?,
             use_est,
             last: Default::default(),
@@ -689,6 +712,9 @@ impl H264Encoder {
                 }
             }
         }
+        if self.rc.needs_plan() {
+            self.plan(a, slice_type, idr, &costs);
+        }
         let anchor = self.queue.remove(a).unwrap();
         self.anchor_low = anchor.low.clone();
         self.anchor = Some(anchor.display);
@@ -702,6 +728,39 @@ impl H264Encoder {
             self.encode(inp, SLICE_B, false, mid_tree, cost, true)?;
         }
         self.encode_independent(between)
+    }
+
+    /// Tell rate control what is coded next: anchor `a` of the queue, the B pictures
+    /// before it, and what the look-ahead holds beyond.
+    fn plan(&mut self, a: usize, slice_type: u8, idr: bool, costs: &[u64]) {
+        let mut plan = VecDeque::new();
+        plan.push_back(Planned { slice_type, cost: costs[a] });
+        plan.extend(costs.iter().take(a).map(|&cost| Planned { slice_type: SLICE_B, cost }));
+        let last_key = if idr { self.queue[a].display } else { self.last_idr_display };
+        let mut to_key = self.p.keyint as i64 - 1 - (self.queue[a].display - last_key);
+        let mut from = a;
+        let run = if a > 0 { a } else { self.last_run };
+        for k in a + 1..self.queue.len() {
+            let f = &self.queue[k];
+            if to_key == 0 || self.key_due(k) || self.scenecut(k) {
+                if to_key == 0 || f.force_key || self.scenecut(k) {
+                    to_key = self.p.keyint as i64;
+                }
+                plan.push_back(Planned { slice_type: SLICE_I, cost: f.low.as_ref().map_or(0, |l| l.intra_sum) });
+                from = k;
+            } else {
+                let cost = f.adj.as_ref().map_or(0, |e| e.cost);
+                let slice_type = if k == from + run + 1 {
+                    from = k;
+                    SLICE_P
+                } else {
+                    SLICE_B
+                };
+                plan.push_back(Planned { slice_type, cost });
+            }
+            to_key -= 1;
+        }
+        self.rc.set_plan(plan, to_key.max(0) as usize);
     }
 
     /// Encode one picture.
@@ -719,7 +778,7 @@ impl H264Encoder {
         let slice = loop {
             self.set_qp(&mut job);
             self.analyse(std::slice::from_mut(&mut job));
-            match self.write(&mut job, tries < 4) {
+            match self.write(&mut job, tries < 60) {
                 Ok(slice) => break slice,
                 Err(step) => {
                     tries += 1;
@@ -831,7 +890,7 @@ impl H264Encoder {
 
         // ---- quantiser
         let cqp = matches!(self.p.rc, RateControl::Cqp(_));
-        let mut base_qp = self.rc.frame_qp(slice_type, cost);
+        let mut base_qp = self.rc.frame_qp(slice_type, cost, inp.display);
         if slice_type == SLICE_B && !cqp {
             // Follow the quality of the references: halfway between the QP their
             // macroblocks ended up with and the one rate control asked for.
@@ -842,6 +901,7 @@ impl H264Encoder {
             let off = self.b_offset(is_ref) * crate::knob("PB", 1.0);
             base_qp = (avg + off).clamp(self.p.qmin as f64, self.p.qmax as f64);
         }
+        let base_qp = self.rc.limit(slice_type, cost, base_qp);
         // Look-ahead motion towards the first reference(s), if it was estimated.
         let mut hint_scale = [1i32; 2];
         let hint: Option<Arc<Est>> = match slice_type {
@@ -1074,7 +1134,9 @@ impl H264Encoder {
         };
         let slice = if self.rc.vbv || self.threads.is_none() {
             let slice = write(&self.p, st);
-            let bits = slice.0.len() as u64 * 8;
+            // Everything that will be in the packet: escapes, start code, parameter sets.
+            let extra = if hdr.idr { self.headers.len() } else { 0 } + 16;
+            let bits = (slice.0.len() + crate::bits::escapes(&slice.0) + extra) as u64 * 8;
             if retry && self.rc.overflows(bits) && job.base_qp < self.p.qmax as f64 {
                 return Err(self.rc.retry_step(bits));
             }
@@ -1118,6 +1180,7 @@ impl H264Encoder {
             hdr,
             stats,
             avg_qp,
+            base_qp,
             ..
         } = job;
         drop((l0, l1));
@@ -1222,6 +1285,7 @@ impl H264Encoder {
             display: inp.display,
             qp: hdr.qp,
             avg_qp,
+            base_qp,
             cost,
             stats,
             hist,
@@ -1249,7 +1313,6 @@ impl H264Encoder {
         if self.p.cabac {
             self.ctx_staged.push((f.coded, f.slice_type, states));
         }
-        self.rc.update(f.slice_type, rbsp.len() as u64 * 8, f.avg_qp, f.cost);
         if self.print_stats {
             eprintln!(
                 "frame {:4} {} qp {:2} ({:5.2}) bytes {:7} la {:8} intra {:5} skip {:5} cost {:9} [i4 {} i8 {} i16 {} 16x16 {} 16x8 {} 8x16 {} 8x8 {} skip/direct {}]",
@@ -1298,6 +1361,11 @@ impl H264Encoder {
         pkt.duration = f.duration;
         pkt.time_base = self.p.time_base;
         pkt.key = f.idr;
+        let bits = pkt.data.len() as u64 * 8;
+        self.rc.update(f.slice_type, bits, f.base_qp, f.cost, f.display);
+        if let Some(out) = &mut self.stats_out {
+            out.write_all(FirstPass::line(f.slice_type, bits, f.base_qp, f.display).as_bytes())?;
+        }
         if self.verifier.is_some() {
             self.verify(&pkt, false)?;
         }
@@ -1557,6 +1625,75 @@ mod tests {
                 assert!(meta.iter().all(|m| m.1 <= m.0), "{opts:?}: dts <= pts");
             }
         }
+    }
+
+    /// Packet sizes in bits of `n` pictures that change their character every 40: calm,
+    /// noisy, fast.
+    fn sizes(n: usize, opts: &[(&str, &str)]) -> Vec<f64> {
+        let (w, h) = (160, 96);
+        let mut enc = H264Encoder::new(&config(w, h, opts)).unwrap();
+        let mut out = Vec::new();
+        for i in 0..=n {
+            if i < n {
+                let mut f = picture(w, h, if i / 40 % 3 == 2 { i * 7 } else { i });
+                if i / 40 % 3 == 1 {
+                    let mut seed = i as u32 + 1;
+                    for v in f.planes[0].data.iter_mut() {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *v = v.wrapping_add((seed >> 27) as u8);
+                    }
+                }
+                enc.send_frame(&Frame::Video(f)).unwrap();
+            } else {
+                enc.flush().unwrap();
+            }
+            while let Ok(p) = enc.receive_packet() {
+                out.push(p.data.len() as f64 * 8.0);
+            }
+        }
+        assert_eq!(out.len(), n);
+        out
+    }
+
+    /// A decoder that receives `maxrate` and holds `bufsize` bits, nine tenths full at
+    /// the start, always has the whole next picture when its time comes.
+    #[test]
+    fn the_buffer_never_underflows() {
+        for opts in [
+            &[("b", "300000"), ("maxrate", "300000"), ("bufsize", "600000"), ("g", "50")][..],
+            &[("b", "300000"), ("maxrate", "300000"), ("bufsize", "300000"), ("g", "50"), ("tune", "zerolatency")],
+            &[("b", "300000"), ("maxrate", "300000"), ("bufsize", "40000"), ("tune", "zerolatency")],
+            &[("b", "150000"), ("maxrate", "250000"), ("bufsize", "200000"), ("preset", "medium")],
+            &[("crf", "20"), ("maxrate", "250000"), ("bufsize", "125000")],
+            &[("crf", "20"), ("maxrate", "250000"), ("bufsize", "125000"), ("preset", "ultrafast")],
+        ] {
+            let num = |k: &str| opts.iter().find(|o| o.0 == k).map(|o| o.1.parse::<f64>().unwrap());
+            let (rate, size) = (num("maxrate").unwrap(), num("bufsize").unwrap());
+            let mut fill = crate::ratecontrol::VBV_INIT * size;
+            for (i, bits) in sizes(200, opts).into_iter().enumerate() {
+                assert!(bits <= fill, "{opts:?}: picture {i} has {bits} bits, the buffer {fill}");
+                fill = (fill - bits + rate / 25.0).min(size);
+            }
+        }
+    }
+
+    #[test]
+    fn bitrates_are_met() {
+        let stats = std::env::temp_dir().join(format!("fffh264-stats-{}", std::process::id()));
+        let stats = stats.to_str().unwrap();
+        for preset in ["ultrafast", "veryfast", "medium"] {
+            let rate = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64 * 25.0;
+            let base = [("preset", preset), ("b", "300000")];
+            let one = rate(sizes(400, &base));
+            // 16 seconds with changing scenes: what the last of them needed comes too late.
+            assert!((one / 300e3 - 1.0).abs() < 0.08, "{preset}: one pass {one}");
+            sizes(400, &[&base[..], &[("pass", "1"), ("stats", stats)]].concat());
+            let two = rate(sizes(400, &[&base[..], &[("pass", "2"), ("stats", stats)]].concat()));
+            assert!((two / 300e3 - 1.0).abs() < 0.02, "{preset}: two passes {two}");
+        }
+        std::fs::write(stats, "something else\n").unwrap();
+        assert!(H264Encoder::new(&config(160, 96, &[("b", "300000"), ("pass", "2"), ("stats", stats)])).is_err());
+        std::fs::remove_file(stats).unwrap();
     }
 
     /// Every preset with every profile, rate mode, B picture setting and thread count,

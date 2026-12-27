@@ -657,6 +657,8 @@ impl<'a> MbEnc<'a> {
             mvp,
             lambda: self.lambda,
             wide: p.me_wide,
+            quick: p.part_quick && part != PART_16X16,
+            hpel_sad: p.hpel_sad,
             lo,
             hi,
         };
@@ -700,7 +702,6 @@ impl<'a> MbEnc<'a> {
         let idx = g.b4(self.mbx * 4, self.mby * 4);
         let mut best = Motion { cost: u32::MAX, ..skip_motion };
         let mut mv16s = [[0i16; 2]; 16];
-        let more = crate::knob("MC", 1.0) > 0.0;
         for r in 0..nref {
             let mvp = self.part_mvp(0, PART_16X16, 0, r as i8);
             let cands = [
@@ -712,8 +713,8 @@ impl<'a> MbEnc<'a> {
                 self.hint_mv(0, r),
                 self.col_mv(0, r),
                 st.mv[0].get(idx - g.s4 - 1),
-                if more { self.hint_at(0, r, 1, 0) } else { [0; 2] },
-                if more { self.hint_at(0, r, 0, 1) } else { [0; 2] },
+                self.hint_at(0, r, 1, 0),
+                self.hint_at(0, r, 0, 1),
             ];
             let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands);
             mv16s[r] = mv;
@@ -731,7 +732,7 @@ impl<'a> MbEnc<'a> {
         if p.p8x8 {
             let r16 = best.refi[0][0];
             // Blocks may prefer another picture than the whole macroblock does.
-            let each = nref > 1 && p.rd_level >= 2 && crate::knob("PR", 1.0) > 0.0;
+            let each = nref > 1 && p.rd_level >= 2;
             let mut m8 = Motion { part: PART_8X8, cost: lambda * (5 + 4), ..best };
             for i in 0..4 {
                 let (x4, y4, w4, h4) = part_geom(PART_8X8, i);
@@ -759,7 +760,7 @@ impl<'a> MbEnc<'a> {
                 best = m8;
             }
             // Rectangles are only worth trying when splitting helped at all.
-            if m8.cost < best.cost + best.cost / 8 {
+            if m8.cost as u64 * 64 < best.cost as u64 * p.rect_slack as u64 {
                 for part in [PART_16X8, PART_8X16] {
                     let mut m = Motion { part, cost: lambda * 3, ..best };
                     for i in 0..2 {
@@ -893,7 +894,7 @@ impl<'a> MbEnc<'a> {
             }
         } else {
             let mut bi = (u64::MAX, best, class, false);
-            let near = best.cost.saturating_add((best.cost as f64 * crate::knob("RDN", 0.12)) as u32);
+            let near = best.cost.saturating_add(best.cost / 8);
             for k in 0..cands.n {
                 let (m, class) = (cands.m[k], cands.class[k]);
                 if m.cost > near {
@@ -1128,6 +1129,7 @@ impl<'a> MbEnc<'a> {
         refs: [i8; 2],
         rbits: [u32; 2],
         cands: [&[Mv]; 2],
+        lists: [bool; 2],
         direct: Option<(&Motion, &[u32; 4])>,
     ) -> (u32, [Mv; 2]) {
         let lambda = self.lambda;
@@ -1139,6 +1141,9 @@ impl<'a> MbEnc<'a> {
         }
         let (mut mv, mut mvp) = ([[0i16; 2]; 2], [[0i16; 2]; 2]);
         for l in 0..2 {
+            if !lists[l] {
+                continue;
+            }
             mvp[l] = self.part_mvp(l, m.part, i, refs[l]);
             let (v, c) = self.search_part(l, m.part, i, refs[l] as usize, mvp[l], cands[l]);
             mv[l] = v;
@@ -1147,10 +1152,13 @@ impl<'a> MbEnc<'a> {
                 best = (c, l as u8);
             }
         }
-        let bits = mvd_bits(mv[0], mvp[0]) + mvd_bits(mv[1], mvp[1]) + rbits[0] + rbits[1] + if sub { 5 } else { 2 };
-        let c = self.bi_satd(x4 * 4, y4 * 4, w4 * 4, h4 * 4, refs, mv) + lambda * bits;
-        if c < best.0 {
-            best = (c, PRED_BI);
+        if lists == [true; 2] {
+            let bits =
+                mvd_bits(mv[0], mvp[0]) + mvd_bits(mv[1], mvp[1]) + rbits[0] + rbits[1] + if sub { 5 } else { 2 };
+            let c = self.bi_satd(x4 * 4, y4 * 4, w4 * 4, h4 * 4, refs, mv) + lambda * bits;
+            if c < best.0 {
+                best = (c, PRED_BI);
+            }
         }
         m.pred[i] = best.1;
         for l in 0..2 {
@@ -1215,7 +1223,6 @@ impl<'a> MbEnc<'a> {
         // ---- 16x16 from each list
         let idx = g.b4(self.mbx * 4, self.mby * 4);
         let mut uni = None;
-        let more = crate::knob("MC", 1.0) > 0.0;
         let mut lbest = [(0i8, [0i16; 2], [0i16; 2], u32::MAX); 2];
         for l in 0..2 {
             let nref = f.refs[l].len();
@@ -1228,9 +1235,9 @@ impl<'a> MbEnc<'a> {
                     st.mv[l].get(idx - g.s4 + 4),
                     direct.mv[l][0],
                     self.hint_mv(l, r),
-                    if more { self.temporal_mv(l, r) } else { [0; 2] },
-                    if more { self.hint_at(l, r, 1, 0) } else { [0; 2] },
-                    if more { self.hint_at(l, r, 0, 1) } else { [0; 2] },
+                    self.temporal_mv(l, r),
+                    self.hint_at(l, r, 1, 0),
+                    self.hint_at(l, r, 0, 1),
                     st.mv[l].get(idx - g.s4 - 1),
                 ];
                 let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands);
@@ -1272,12 +1279,15 @@ impl<'a> MbEnc<'a> {
             }
         }
         // ---- smaller partitions with the references of the 16x16 winners
+        let least = lbest[0].3.min(lbest[1].3);
+        // A list that is much worse for the macroblock hardly helps a part of it.
+        let lists = [0, 1].map(|l| lbest[l].3 as u64 * 64 <= least as u64 * f.p.list_slack as u64);
         if f.p.b8x8 && best.cost > lambda * 24 {
             let mv16 = [lbest[0].1, lbest[1].1];
             let mut m8 = Motion { part: PART_8X8, cost: lambda * 8, ..Default::default() };
             let mut mvs8 = [[[0i16; 2]; 4]; 2];
             for i in 0..4 {
-                let (c, mvs) = self.b_partition(&mut m8, i, refs, rbits, [&[mv16[0]], &[mv16[1]]], Some((&direct, &d8)));
+                let (c, mvs) = self.b_partition(&mut m8, i, refs, rbits, [&[mv16[0]], &[mv16[1]]], lists, Some((&direct, &d8)));
                 m8.cost += c;
                 (mvs8[0][i], mvs8[1][i]) = (mvs[0], mvs[1]);
                 if m8.cost >= best.cost + best.cost / 4 {
@@ -1292,14 +1302,14 @@ impl<'a> MbEnc<'a> {
                 best = m8;
                 best_class = INTER;
             }
-            if m8.cost != u32::MAX && m8.cost < best.cost + best.cost / 8 {
+            if m8.cost != u32::MAX && m8.cost as u64 * 64 < best.cost as u64 * f.p.rect_slack as u64 {
                 for part in [PART_16X8, PART_8X16] {
                     let mut m = Motion { part, cost: lambda * 5, ..Default::default() };
                     for i in 0..2 {
                         let (a, b) = if part == PART_16X8 { (2 * i, 2 * i + 1) } else { (i, i + 2) };
                         let c0 = [mvs8[0][a], mvs8[0][b], mv16[0]];
                         let c1 = [mvs8[1][a], mvs8[1][b], mv16[1]];
-                        m.cost += self.b_partition(&mut m, i, refs, rbits, [&c0, &c1], None).0;
+                        m.cost += self.b_partition(&mut m, i, refs, rbits, [&c0, &c1], lists, None).0;
                         if m.cost >= best.cost {
                             break;
                         }

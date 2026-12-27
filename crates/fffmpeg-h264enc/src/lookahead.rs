@@ -113,7 +113,7 @@ impl LowRes {
                                 ss as f32 - (s as f32 * s as f32) / (n * n) as f32
                             };
                             let v = var(&pic.y, x, y, 16) + var(&pic.u, x / 2, y / 2, 8) + var(&pic.v, x / 2, y / 2, 8);
-                            energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + crate::knob("AQC", 1.0) as f32) as f64) as f32);
+                            energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 1.0) as f64) as f32);
                         }
                     }
                 }
