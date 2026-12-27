@@ -1,0 +1,139 @@
+#!/bin/bash
+# SRT against other implementations: ffmpeg with libsrt, and servers in containers.
+#
+#   scripts/srt-servers.sh path/to/fffmpeg [ffmpeg] [mediamtx] [srs]
+#
+# With ffmpeg: whole transfers in both directions and both roles, also over a network that
+# loses packets (tc netem on the loopback interface); every packet has to arrive.
+# With a server: one publishes in real time, the other pulls the stream back while it runs.
+# Needs docker, ffmpeg with libsrt, ffprobe, sudo for tc. Names and passphrases are dummies.
+set -u
+FF=$(realpath "$1"); shift
+PEERS=${*:-ffmpeg mediamtx srs}
+W=$(mktemp -d); cd "$W" || exit 2
+SECS=10 # published
+PULL=4  # pulled back meanwhile
+fail=0
+say() { echo "$*"; }
+bad() { echo "FAIL: $*"; fail=1; }
+
+ffmpeg -hide_banner -protocols 2> /dev/null | grep -qx ' *srt' || { echo "FAIL: this ffmpeg has no srt"; exit 1; }
+ffmpeg -v error -y -f lavfi -i testsrc2=s=1280x720:r=30:d=$SECS -f lavfi -i sine=f=440:r=48000:d=$SECS \
+  -c:v libx264 -preset veryfast -b:v 6000k -g 30 -bf 2 -c:a aac -b:a 128k -shortest src.ts || exit 2
+
+hash() { ffmpeg -v error -i "$1" -map 0:v -map 0:a -c copy -f streamhash - 2> /dev/null; }
+packets() { ffprobe -v error -count_packets -show_entries stream=codec_name,nb_read_packets -of csv=p=0 "$1" | sort -u | tr '\n' ' '; }
+WANT=$(hash src.ts)
+
+# whole NAME SENDER RECEIVER ROLE_OF_THE_SENDER QUERY [report]: every packet, the same bytes
+port=19400
+whole() {
+  local name=$1 tx=$2 rx=$3 role=$4 q=$5 judge=${6:-judge} other=listener
+  [ "$role" = listener ] && other=caller
+  port=$((port + 1)); rm -f got.ts
+  local to="srt://127.0.0.1:$port?mode=$role&connect_timeout=15000&$q" from="srt://127.0.0.1:$port?mode=$other&connect_timeout=15000&$q"
+  timeout -k 5 60 "$rx" -v error -nostdin -y -i "$from" -map 0 -c copy got.ts 2> rx.log & local p=$!
+  sleep 0.5
+  timeout -k 5 60 "$tx" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$to" 2> tx.log; local rt=$?
+  wait $p; local rr=$?
+  if [ "$(hash got.ts)" = "$WANT" ] && [ $rt$rr = 00 ]; then
+    say "ok   $name: complete"
+  elif [ "$judge" = report ]; then
+    say "ok   $name: (not judged) exits $rt $rr, packets $(packets got.ts)of $(packets src.ts)"
+  else
+    bad "$name: exits $rt $rr, packets $(packets got.ts)of $(packets src.ts): $(tail -2 tx.log) $(tail -2 rx.log)"
+  fi
+}
+
+# check NAME FILE: H.264 and AAC for the time asked for, presentation times without holes
+check() {
+  local c v a gap
+  c=$(packets "$2"); v=$(echo "$c" | tr ' ' '\n' | sed -n 's/^h264,//p'); a=$(echo "$c" | tr ' ' '\n' | sed -n 's/^aac,//p')
+  if [ "${v:-0}" -lt $((PULL * 30 - 40)) ] || [ "${a:-0}" -lt $((PULL * 40)) ]; then bad "$1: got '$c'"; return; fi
+  gap=$(ffprobe -v error -select_streams v -show_entries packet=pts_time -of csv=p=0 "$2" | tr -d , | sort -n |
+    awk '{t[NR]=$1} END {
+      for (i=4; i<=NR && t[i]<t[NR]-0.2; i++) if (t[i]-t[i-1]>0.04 || t[i]<=t[i-1]) g=g " " t[i-1] "-" t[i]
+      print g==""?"ok":g}')
+  [ "$gap" = ok ] || { bad "$1: holes at $gap"; return; }
+  say "ok   $1: video $v, audio $a packets"
+}
+
+# through NAME PUBLISHER PUBLISH_URL PLAYER PLAY_URL
+through() {
+  timeout -k 5 60 "$2" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$3" 2> tx.log & local p=$!
+  sleep 3
+  timeout -k 5 30 "$4" -v fatal -nostdin -y -i "$5" -t $PULL -map 0 -c copy out.ts 2> rx.log; local rq=$?
+  wait $p; local rp=$?
+  [ $rp$rq = 00 ] || { bad "$1: exits $rp $rq: $(tail -2 tx.log) $(tail -2 rx.log)"; return; }
+  check "$1" out.ts
+}
+
+for s in $PEERS; do
+  say "== $s"
+  case $s in
+  ffmpeg)
+    for role in caller listener; do
+      for q in "" "passphrase=dummypassphrase&pbkeylen=16" "passphrase=dummypassphrase&pbkeylen=32"; do
+        n="$role$(echo "$q" | sed -n 's/.*pbkeylen=/, key of /p')"
+        whole "fffmpeg as $n sends to ffmpeg" "$FF" ffmpeg $role "$q"
+        whole "ffmpeg as $n sends to fffmpeg" ffmpeg "$FF" $role "$q"
+      done
+    done
+    q="passphrase=dummypassphrase&kmrefreshrate=1000&kmpreannounce=300"
+    whole "fffmpeg changes keys, ffmpeg receives" "$FF" ffmpeg caller "$q"
+    whole "ffmpeg changes keys, fffmpeg receives" ffmpeg "$FF" caller "$q"
+    for loss in 2 10; do
+      if sudo tc qdisc replace dev lo root netem loss $loss% delay 20ms 5ms 2> tc.log; then
+        q="latency=800000"
+        whole "$loss % loss, fffmpeg to ffmpeg" "$FF" ffmpeg caller "$q"
+        whole "$loss % loss, fffmpeg to fffmpeg" "$FF" "$FF" caller "$q"
+        whole "$loss % loss, ffmpeg to fffmpeg" ffmpeg "$FF" caller "$q" report
+        whole "$loss % loss, ffmpeg to ffmpeg" ffmpeg ffmpeg caller "$q" report
+      else
+        say "ok   (skipped: no netem here: $(head -1 tc.log))"
+      fi
+      sudo tc qdisc del dev lo root 2> /dev/null
+    done
+    # processor time of a sender
+    for b in "$FF" ffmpeg "$FF" ffmpeg; do
+      port=$((port + 1))
+      ffmpeg -v error -nostdin -y -i "srt://127.0.0.1:$port?mode=listener" -map 0 -c copy -f null - 2> /dev/null & p=$!
+      sleep 0.5
+      t=$({ TIMEFORMAT='%U %S'; time "$b" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts \
+        "srt://127.0.0.1:$port?passphrase=dummypassphrase&enforced_encryption=0" 2> /dev/null; } 2>&1)
+      wait $p; say "     $(basename "$b") sends $SECS s at 6 Mbit/s, encrypted: user and system seconds $t"
+    done ;;
+  mediamtx)
+    docker run -d --name srt-mediamtx -p 19410:8890/udp bluenviron/mediamtx:latest > /dev/null || { bad "$s does not start"; continue; }
+    sleep 5; u="srt://127.0.0.1:19410?streamid"
+    through "mediamtx: fffmpeg publishes, ffmpeg pulls" "$FF" "$u=publish:live/a1" ffmpeg "$u=read:live/a1"
+    through "mediamtx: ffmpeg publishes, fffmpeg pulls" ffmpeg "$u=publish:live/a2" "$FF" "$u=read:live/a2"
+    through "mediamtx: fffmpeg publishes, fffmpeg pulls" "$FF" "$u=publish:live/a3" "$FF" "$u=read:live/a3"
+    # a stream that nobody publishes
+    timeout -k 5 30 "$FF" -v error -nostdin -i "$u=read:live/none" -f null - 2> no.log; r=$?
+    [ $r != 0 ] && [ $r != 124 ] && say "ok   mediamtx: no such stream, exit $r: $(head -1 no.log | cut -c1-200)" || bad "no such stream: exit $r"
+    docker logs srt-mediamtx > $s.log 2>&1; docker rm -f srt-mediamtx > /dev/null
+    grep ERR $s.log && bad "mediamtx logged errors"
+    docker run -d --name srt-secret -p 19411:8890/udp -e MTX_PATHDEFAULTS_SRTPUBLISHPASSPHRASE=dummypassphrase \
+      -e MTX_PATHDEFAULTS_SRTREADPASSPHRASE=dummypassphrase bluenviron/mediamtx:latest > /dev/null || { bad "$s does not start"; continue; }
+    sleep 5; u="srt://127.0.0.1:19411?passphrase=dummypassphrase&streamid"
+    through "mediamtx, encrypted: fffmpeg publishes, fffmpeg pulls" "$FF" "$u=publish:live/b1" "$FF" "$u=read:live/b1"
+    through "mediamtx, encrypted, 256 bits: fffmpeg publishes, ffmpeg pulls" "$FF" "$u=publish:live/b2&pbkeylen=32" ffmpeg "$u=read:live/b2"
+    timeout -k 5 60 "$FF" -v error -nostdin -re -stream_loop -1 -i src.ts -c copy -f mpegts -reconnect 1 \
+      "srt://127.0.0.1:19411?passphrase=wrongpassphrase&streamid=publish:live/b3" 2> no.log; r=$?
+    [ $r != 0 ] && [ $r != 124 ] && say "ok   mediamtx: wrong passphrase with -reconnect 1, exit $r: $(grep -v '^ ' no.log | head -2 | tr '\n' ' ' | cut -c1-330)" ||
+      bad "wrong passphrase: exit $r: $(tail -3 no.log)"
+    grep -E "wrongpass|live/b3" no.log && bad "a secret was printed"
+    docker logs srt-secret >> $s.log 2>&1; docker rm -f srt-secret > /dev/null ;;
+  srs)
+    docker run -d --name srt-srs -p 19420:10080/udp ossrs/srs:5 ./objs/srs -c conf/srt.conf > /dev/null || { bad "$s does not start"; continue; }
+    sleep 5; u="srt://127.0.0.1:19420?streamid=#!::r=live"
+    through "srs: fffmpeg publishes, ffmpeg pulls" "$FF" "$u/a1,m=publish" ffmpeg "$u/a1,m=request"
+    through "srs: ffmpeg publishes, fffmpeg pulls" ffmpeg "$u/a2,m=publish" "$FF" "$u/a2,m=request"
+    through "srs: fffmpeg publishes, fffmpeg pulls" "$FF" "$u/a3,m=publish" "$FF" "$u/a3,m=request"
+    docker logs srt-srs > $s.log 2>&1; docker rm -f srt-srs > /dev/null ;;
+  esac
+done
+[ $fail = 0 ] && say "all good" || { for s in $PEERS; do [ -f "$s.log" ] && { echo "--- $s.log"; tail -40 "$s.log"; }; done; }
+rm -rf "$W"
+exit $fail
