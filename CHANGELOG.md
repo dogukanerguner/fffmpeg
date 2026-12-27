@@ -10,6 +10,13 @@
   streams begin apart from the first start to the last end, all as in ffmpeg.
 - MP4: the media duration of irregular frame times with B pictures and the timecode track's duration are ffmpeg's.
 
+- Scaler and pixel formats, same results as before, sample for sample (against 0.4.0, 1080p on four-core CI machines):
+  - scaling 10-bit video on x86-64 takes 38 to 53 % less CPU time, and less wall time than ffmpeg, which was ahead before;
+  - 10 to 8 bits on AArch64 takes 59 to 63 % less CPU time and 50 to 58 % of ffmpeg's wall time (it took two to
+    three times as long);
+  - YUV to RGB at 1080p uses several threads: 33 to 57 % less wall time;
+  - on x86-64, bicubic and Lanczos downscaling takes 2 to 15 % less CPU time; scaled RGB output 7 to 15 % less everywhere.
+
 ## 0.4.0 — 2026-12-27
 
 - `libfffh264` (the H.264 encoder of builds without libx264, including `-c:v libx264` there):

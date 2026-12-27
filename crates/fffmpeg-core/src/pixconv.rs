@@ -570,12 +570,13 @@ fn band_rows(height: usize, pixels: usize, align: usize) -> usize {
 }
 
 /// Call `f(y, row)` for every `stride` long row of `data`, in parallel bands when
-/// the job (`pixels`) is large enough.
+/// the job (`pixels`) is large enough. (These jobs do little more than move the samples,
+/// so they count half: 1920x1080 stays on one thread.)
 fn for_bands<F>(data: &mut [u8], stride: usize, height: usize, pixels: usize, f: F)
 where
     F: Fn(usize, &mut [u8]) + Sync + Send,
 {
-    let rows = band_rows(height, pixels, 1);
+    let rows = band_rows(height, pixels / 2, 1);
     let band = |(i, band): (usize, &mut [u8])| {
         for (r, row) in band.chunks_exact_mut(stride).enumerate() {
             f(i * rows + r, row);

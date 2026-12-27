@@ -386,7 +386,9 @@ pub fn ffmpeg_vf_ex(
     }
     std::fs::write(&inp, &raw).expect("write raw input");
     let mut cmd = Command::new(ff);
-    cmd.args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", first.format.name()])
+    // One filter thread: with several, ffmpeg 8.0.1 on a loaded machine now and then left
+    // parts of a picture out.
+    cmd.args(["-v", "error", "-y", "-filter_threads", "1", "-f", "rawvideo", "-pix_fmt", first.format.name()])
         .args(["-s", &format!("{}x{}", first.width, first.height), "-r", "25", "-i"])
         .arg(&inp)
         .args(["-vf", vf, "-fps_mode", "passthrough"])
