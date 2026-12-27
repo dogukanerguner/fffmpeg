@@ -579,6 +579,21 @@ pub fn fill_rect<T: Copy>(c: &mut [T; 40], idx: usize, w: usize, h: usize, v: T)
     }
 }
 
+/// The luma blocks of the macroblock with coefficients, from `nnz_cache`: bit
+/// `4 * y + x` for the block in column `x`, row `y`.
+#[inline(always)]
+pub fn coded_blocks(c: &[u8; 64]) -> u16 {
+    let mut mask = 0;
+    for y in 0..4 {
+        let row = u32::from_le_bytes([c[12 + 8 * y], c[13 + 8 * y], c[14 + 8 * y], c[15 + 8 * y]]);
+        // The top bit of every byte that is not zero (counts are at most 16), gathered
+        // in the top four bits.
+        let set = (row + 0x7f7f_7f7f) & 0x8080_8080;
+        mask |= ((set.wrapping_mul(0x0020_4081) >> 28) as u16) << (4 * y);
+    }
+    mask
+}
+
 /// Cache index of each of the 24 coefficient blocks in `nnz_cache`.
 #[rustfmt::skip]
 pub static NNZ_IDX: [u8; 24] = [
@@ -1395,13 +1410,7 @@ impl Ctx {
                 }
             }
         } else {
-            for y in 0..4 {
-                let row = u32::from_le_bytes(c[12 + 8 * y..16 + 8 * y].try_into().unwrap());
-                // The top bit of every byte that is not zero (counts are at most 16),
-                // gathered in the top four bits.
-                let set = (row + 0x7f7f_7f7f) & 0x8080_8080;
-                mask |= ((set.wrapping_mul(0x0020_4081) >> 28) as u16) << (4 * y);
-            }
+            mask = coded_blocks(c);
         }
         self.nz_mask[xy] = mask;
     }

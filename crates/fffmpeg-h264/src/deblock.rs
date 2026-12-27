@@ -251,6 +251,10 @@ impl Ctx {
     #[inline(always)]
     fn below_filter_qp(&self, mb_x: usize, mb_y: usize) -> bool {
         let xy = mb_y * self.mb_w + mb_x;
+        // No offset is below -12: above this no slice header changes the answer.
+        if self.qp_tab[xy] >= 16 + 12 {
+            return false;
+        }
         let left = if mb_x > 0 { xy - 1 } else { xy };
         let top = if mb_y > 0 { xy - self.mb_w } else { xy };
         let sn = self.slice_table[xy];
@@ -429,14 +433,37 @@ impl Ctx {
             let id = |mb: usize, l: usize, b8: usize| *self.cur_ref_id.add((l * n + mb) * 4 + b8);
             // Quarter `j` along the edge, `c` across it.
             let b8 = |j: usize, c: usize| if dir == 0 { 2 * j + c } else { 2 * c + j };
+            let q = [self.cur_mv.add(xy * 16) as *const Mv, self.cur_mv.add((n + xy) * 16) as *const Mv];
+            let p = if nxy != usize::MAX {
+                [self.cur_mv.add(nxy * 16) as *const Mv, self.cur_mv.add((n + nxy) * 16) as *const Mv]
+            } else {
+                [std::ptr::null(); 2]
+            };
+            // Whether a macroblock does not use list 1 at all (id -1).
+            let single = |mb: usize| (self.cur_ref_id.add((n + mb) * 4) as *const u128).read_unaligned() == u128::MAX;
+            if single(xy) && (nxy == usize::MAX || single(nxy)) {
+                // One picture of list 0 per block (P pictures, mostly): opposite lists
+                // never refer to the same picture, and the unused vectors are zero.
+                let (mut ne, mut ids) = (0u32, 0i32);
+                for j in 0..2 {
+                    let (a0, a1) = (id(xy, 0, b8(j, 0)), id(xy, 0, b8(j, 1)));
+                    ids |= a0 | a1;
+                    ne |= ((a0 != a1) as u32 * 3) << (8 + 2 * j);
+                    if nxy != usize::MAX {
+                        let pa = id(nxy, 0, b8(j, 1));
+                        ids |= pa;
+                        ne |= ((pa != a0) as u32 * 3) << (2 * j);
+                    }
+                }
+                if ids >= 0 {
+                    return ne | far_sets::<true>(q, p, dir, ylim).0;
+                }
+            }
             // Bits of the blocks where the pictures differ: list by list / crosswise.
             let (mut ne_same, mut ne_cross) = (0u32, 0u32);
-            // -1 (no picture) as long as list 1 is not used anywhere.
-            let mut list1 = -1i32;
             for j in 0..2 {
                 let (a0, b0) = (id(xy, 0, b8(j, 0)), id(xy, 1, b8(j, 0)));
                 let (a1, b1) = (id(xy, 0, b8(j, 1)), id(xy, 1, b8(j, 1)));
-                list1 &= b0 & b1;
                 // Edges 1 and 3 lie inside a quarter, edge 2 between the two.
                 ne_cross |= ((a0 != b0) as u32 * 3) << (4 + 2 * j);
                 ne_cross |= ((a1 != b1) as u32 * 3) << (12 + 2 * j);
@@ -444,22 +471,9 @@ impl Ctx {
                 ne_cross |= ((a0 != b1 || b0 != a1) as u32 * 3) << (8 + 2 * j);
                 if nxy != usize::MAX {
                     let (pa, pb) = (id(nxy, 0, b8(j, 1)), id(nxy, 1, b8(j, 1)));
-                    list1 &= pb;
                     ne_same |= ((pa != a0 || pb != b0) as u32 * 3) << (2 * j);
                     ne_cross |= ((pa != b0 || pb != a0) as u32 * 3) << (2 * j);
                 }
-            }
-            let q = [self.cur_mv.add(xy * 16) as *const Mv, self.cur_mv.add((n + xy) * 16) as *const Mv];
-            let p = if nxy != usize::MAX {
-                [self.cur_mv.add(nxy * 16) as *const Mv, self.cur_mv.add((n + nxy) * 16) as *const Mv]
-            } else {
-                [std::ptr::null(); 2]
-            };
-            if list1 == -1 && (ne_cross | if nxy == usize::MAX { 15 } else { 0 }) == 0xffff {
-                // The blocks use one picture of list 0 each (P pictures, mostly):
-                // opposite lists never refer to the same picture, and the unused
-                // vectors are all zero.
-                return ne_same | far_sets::<true>(q, p, dir, ylim).0;
             }
             let (far_same, far_cross) = far_sets::<false>(q, p, dir, ylim);
             // Same pictures list by list: the vectors of the same lists decide. Same
