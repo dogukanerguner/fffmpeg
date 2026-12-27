@@ -23,10 +23,12 @@ pub mod metrics;
 #[cfg(feature = "palette")]
 pub mod palette;
 
+pub mod cadence;
 pub mod delogo;
 pub mod detect;
 pub mod extra;
 pub mod lut3d;
+pub mod restore;
 pub mod retime;
 #[cfg(feature = "draw")]
 pub mod subtitles;
@@ -50,10 +52,12 @@ pub fn register(reg: &mut Registry) {
     #[cfg(feature = "draw")]
     draw::register(reg);
     xfade::register(reg);
+    cadence::register(reg);
     delogo::register(reg);
     detect::register(reg);
     extra::register(reg);
     lut3d::register(reg);
+    restore::register(reg);
     retime::register(reg);
     #[cfg(feature = "draw")]
     subtitles::register(reg);

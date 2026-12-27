@@ -242,7 +242,7 @@ pub fn split_escaped(s: &str, sep: char) -> Vec<String> {
     let mut chars = s.chars();
     let mut quoted = false;
     while let Some(c) = chars.next() {
-        if c == '\\' {
+        if c == '\\' && !quoted {
             cur.push(c);
             if let Some(n) = chars.next() {
                 cur.push(n);

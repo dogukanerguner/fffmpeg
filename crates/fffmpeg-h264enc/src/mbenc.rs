@@ -116,21 +116,52 @@ struct LumaSnap {
 /// Decimation score of a block of levels in scan order: small isolated coefficients
 /// are cheap to drop. Returns 9 or more when the block must be kept.
 #[inline(always)]
-pub(crate) fn decimate_score(levels: &[i16], tab: &[u8]) -> u32 {
+pub(crate) fn decimate_score(levels: &[i16], nonzero: u64, tab: &[u8]) -> u32 {
     if levels.iter().fold(0, |m, l| m | l.unsigned_abs().saturating_sub(1)) != 0 {
         return 9;
     }
-    let mut score = 0u32;
-    let mut run = 0usize;
-    for &l in levels {
-        if l == 0 {
-            run += 1;
-        } else {
-            score += tab[run.min(tab.len() - 1)] as u32;
-            run = 0;
-        }
+    let (mut score, mut left) = (0, nonzero);
+    while left != 0 {
+        // The zeros before the next level, and the level itself.
+        let run = left.trailing_zeros() as usize;
+        score += tab[run.min(tab.len() - 1)] as u32;
+        left = left >> run >> 1;
     }
     score
+}
+
+/// [`decimate_score`] of a chroma 4x4 block without its DC level.
+#[inline]
+pub(crate) fn decimate_ac(c: &[i16; 16]) -> u32 {
+    let lv = zigzag4(c);
+    decimate_score(&lv[1..], pixel::nonzero16(&lv) as u64 >> 1, &DECIMATE4)
+}
+
+/// Position in the zigzag scan of every coefficient of an 8x8 block in raster order.
+static SCAN8: [u8; 64] = {
+    let mut t = [0; 64];
+    let mut k = 0;
+    while k < 64 {
+        t[ZIGZAG8[k] as usize] = k as u8;
+        k += 1;
+    }
+    t
+};
+
+/// Write the levels of an 8x8 block (raster order, `nonzero` is their mask) to `lv` in scan order. Returns the mask
+/// of the non-zero ones in scan order.
+#[inline]
+pub(crate) fn scan8(c: &[i16; 64], nonzero: u64, lv: &mut [i16; 64]) -> u64 {
+    *lv = [0; 64];
+    let (mut scan, mut left) = (0, nonzero);
+    while left != 0 {
+        let i = left.trailing_zeros() as usize;
+        let k = SCAN8[i] as usize & 63;
+        lv[k] = c[i];
+        scan |= 1 << k;
+        left &= left - 1;
+    }
+    scan
 }
 
 pub(crate) static DECIMATE4: [u8; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -240,15 +271,65 @@ impl<'a> MbEnc<'a> {
         }
     }
 
-    /// Quantise an 8x8 block (raster order).
+    /// Levels (raster order) of the residual of an 8x8 luma block, and the mask of the
+    /// non-zero ones; with rate-distortion optimised quantisation if `rdo`.
+    ///
+    /// # Safety
+    /// `src` must be 8x8 samples of the source plane, `pred` of the reconstruction plane.
     #[inline(always)]
-    pub(crate) fn quant8(&self, c: &mut [i16; 64], q: &Qp) -> u32 {
-        let mf = &self.f.qt.mf8[q.m];
-        if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.costs, RDOQ_K)
-        } else {
-            pixel::quant64(c, mf, q.bias << 1, q.shift + 1)
+    pub(crate) unsafe fn tq8(&self, src: *const u8, pred: *const u8, c: &mut [i16; 64], q: &Qp, rdo: bool) -> u64 {
+        let (mf, shift) = (&self.f.qt.mf8[q.m], q.shift + 1);
+        if !rdo {
+            // SAFETY: same contract.
+            return unsafe {
+                pixel::residual8(src, self.ss, pred, self.rs, c, pixel::Quant { mf, bias: q.bias << 1, shift })
+            };
         }
+        // SAFETY: same contract; `c` holds 64 values.
+        unsafe { pixel::diff::<8>(src, self.ss, pred, self.rs, c.as_mut_ptr()) };
+        fdct8(c);
+        if crate::rdoq::quant_rdo(c, mf, shift, &ZIGZAG8, 0, 5, self.f.costs, RDOQ_K) == 0 {
+            return 0;
+        }
+        pixel::nonzero64(c)
+    }
+
+    /// Levels of the residual of the four 4x4 blocks of an 8x8 block (coding order), and
+    /// the mask of the non-zero ones; with rate-distortion optimised quantisation if
+    /// `rdo`. With `DC` the DC coefficients are taken out and returned instead.
+    ///
+    /// # Safety
+    /// `src` and `pred` must be valid for 8 rows of 8 samples, `ss` and `ps` apart.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn tq4<const DC: bool>(
+        &self,
+        (src, ss): (*const u8, usize),
+        (pred, ps): (*const u8, usize),
+        c: &mut [i16; 64],
+        q: &Qp,
+        rdo: bool,
+        cat: usize,
+    ) -> ([i16; 4], u64) {
+        let mf = &self.f.qt.mf4[q.m];
+        if !rdo {
+            // SAFETY: same contract.
+            return unsafe {
+                pixel::residual4::<DC>(src, ss, pred, ps, c, pixel::Quant { mf, bias: q.bias, shift: q.shift })
+            };
+        }
+        // SAFETY: same contract; `c` holds 64 values.
+        unsafe { pixel::sub_dct4x4(src, ss, pred, ps, c.as_mut_ptr()) };
+        let (mut dc, mut mask) = ([0; 4], 0);
+        for (b, c) in c.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            if DC {
+                dc[b] = std::mem::take(&mut c[0]);
+            }
+            if crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, DC as usize, cat, self.f.costs, RDOQ_K) != 0 {
+                mask |= (pixel::nonzero16(c) as u64) << (16 * b);
+            }
+        }
+        (dc, mask)
     }
 
     #[inline(always)]
@@ -300,7 +381,7 @@ impl<'a> MbEnc<'a> {
         let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
         for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
             if class == I8X8 {
-                if !p.i8x8 {
+                if !p.i8x8 || (self.f.slice_type != SLICE_I && c16 <= self.lambda * p.i8_min) {
                     continue;
                 }
             } else if !p.i4x4 || (first == I8X8 && best.1 <= self.lambda * p.i4_min.unwrap_or(0)) {
@@ -526,19 +607,15 @@ impl<'a> MbEnc<'a> {
         // SAFETY: the 8x8 block is inside both planes; `c` holds 64 coefficients.
         unsafe {
             let dst = self.rec[0].add(y * 8 * self.rs + x * 8);
-            pixel::diff::<8>(self.src[0].add(y * 8 * self.ss + x * 8), self.ss, dst, self.rs, c.0.as_mut_ptr());
-            fdct8(&mut c.0);
-            let nz = self.quant8(&mut c.0, &q);
-            if nz == 0 {
+            let mask = self.tq8(self.src[0].add(y * 8 * self.ss + x * 8), dst, &mut c.0, &q, self.rdoq);
+            if mask == 0 {
                 lv[..64].fill(0);
                 return 0;
             }
-            for k in 0..64 {
-                lv[k] = c.0[ZIGZAG8[k] as usize];
-            }
+            scan8(&c.0, mask, (&mut lv[..64]).try_into().unwrap());
             dequant8(&mut c.0, &f.qt.v8[q.m], q.div6);
             (f.dsp.idct8_add)(dst, self.rs as isize, c.0.as_mut_ptr());
-            nz
+            mask.count_ones()
         }
     }
 
@@ -717,13 +794,12 @@ impl<'a> MbEnc<'a> {
         let st = f.st;
         let q = qparams(self.qpc(), intra);
         let (mf, v) = (&f.qt.mf4[q.m], &f.qt.v4[q.m]);
-        let mut coef = Al([[[0i16; 16]; 4]; 2]);
+        let mut coef = Al([[0i16; 64]; 2]);
         let mut dcl = [[0i16; 4]; 2];
         let mut nz = [[0u8; 4]; 2];
         let mut any_ac = false;
         let mut any_dc = 0u8;
         for pl in 0..2 {
-            let mut dc = [0i32; 4];
             if !intra && !self.rdoq {
                 // SAFETY: the 8x8 chroma block is inside both planes.
                 let sad = unsafe { pixel::sad(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, 8, 8) };
@@ -734,32 +810,25 @@ impl<'a> MbEnc<'a> {
                     continue;
                 }
             }
-            // SAFETY: the 8x8 chroma block is inside both planes; a plane's `coef` holds
-            // 64 values.
-            unsafe {
-                let out = coef.0[pl].as_mut_ptr() as *mut i16;
-                pixel::sub_dct4x4(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, out);
+            let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const u8, self.rsc));
+            // SAFETY: the 8x8 chroma block is inside both planes.
+            let (dc, mask) = unsafe { self.tq4::<true>(src, rec, &mut coef.0[pl], &q, self.rdoq, 4) };
+            if mask != 0 {
+                nz[pl] = std::array::from_fn(|b| ((mask >> (16 * b)) as u16).count_ones() as u8);
             }
-            for b in 0..4 {
-                let c = &mut coef.0[pl][b];
-                dc[b] = std::mem::take(&mut c[0]) as i32;
-                nz[pl][b] = self.quant4(c, &q, 1, 4) as u8;
-            }
-            if !intra && nz[pl].iter().any(|&n| n != 0) {
+            if !intra && mask != 0 {
                 // Drop a plane's AC coefficients when they are few and small.
                 let mut score = 0;
-                for b in 0..4 {
-                    score += decimate_score(&zigzag4(&coef.0[pl][b])[1..], &DECIMATE4);
+                for c in coef.0[pl].as_chunks::<16>().0 {
+                    score += decimate_ac(c);
                 }
                 if score < 7 {
-                    for b in 0..4 {
-                        coef.0[pl][b] = [0; 16];
-                        nz[pl][b] = 0;
-                    }
+                    coef.0[pl] = [0; 64];
+                    nz[pl] = [0; 4];
                 }
             }
             any_ac |= nz[pl].iter().any(|&n| n != 0);
-            let h = hadamard2(dc);
+            let h = hadamard2(dc.map(|v| v as i32));
             for b in 0..4 {
                 dcl[pl][b] = quant_dc(h[b], mf[0] as u32, q.bias, q.shift) as i16;
             }
@@ -781,7 +850,7 @@ impl<'a> MbEnc<'a> {
             let dcq = if any_dc & (2 << pl) != 0 { idct_dequant_chroma_dc(dcl[pl], v[0], q.div6) } else { [0; 4] };
             for b in 0..4 {
                 let (x, y) = (b & 1, b >> 1);
-                let c = &mut coef.0[pl][b];
+                let c = &mut coef.0[pl].as_chunks_mut::<16>().0[b];
                 let lv = &mut md.chroma_ac[pl][b];
                 lv[1..].copy_from_slice(&zigzag4(c)[1..]);
                 st.nnzc[pl].set(st.g.b8(self.mbx * 2 + x, self.mby * 2 + y), nz[pl][b]);

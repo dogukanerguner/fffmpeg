@@ -11,6 +11,21 @@ use crate::frame::Plane;
 pub mod scalar {
     use super::Plane;
 
+    /// See `pixel::nonzero16`.
+    pub fn nonzero16(v: &[i16; 16]) -> u32 {
+        v.iter().rev().fold(0, |m, &l| m << 1 | (l != 0) as u32)
+    }
+
+    /// # Safety
+    /// As `pixel::sad_quads`.
+    pub unsafe fn sad_quads(a: *const u8, sa: usize, b: *const u8, sb: usize) -> [u32; 4] {
+        // SAFETY: the quadrants are inside the blocks.
+        [0, 1, 2, 3].map(|q| unsafe {
+            let (x, y) = ((q & 1) * 8, (q >> 1) * 8);
+            sad(a.add(y * sa + x), sa, b.add(y * sb + x), sb, 8, 8)
+        })
+    }
+
     /// Copy a `w`x`h` block.
     ///
     /// # Safety
@@ -361,17 +376,6 @@ pub mod scalar {
         }
     }
 
-    /// Bilinear half-sample rows between row `a` and the row below it, `b`: horizontal,
-    /// vertical and diagonal. `a` and `b` have one sample more than the outputs.
-    pub fn bilinear_rows(dh: &mut [u8], dv: &mut [u8], dc: &mut [u8], a: &[u8], b: &[u8]) {
-        for x in 0..dh.len() {
-            let (p, q, r, t) = (a[x] as u16, a[x + 1] as u16, b[x] as u16, b[x + 1] as u16);
-            dh[x] = ((p + q + 1) >> 1) as u8;
-            dv[x] = ((p + r + 1) >> 1) as u8;
-            dc[x] = ((p + q + r + t + 2) >> 2) as u8;
-        }
-    }
-
     /// Compute rows `y0..y1` of the three half-sample planes from the full-sample plane
     /// (clause 8.4.2.2.1): `planes[1]` = horizontal half sample to the right of each full
     /// sample, `planes[2]` = vertical half sample below it, `planes[3]` = the centre.
@@ -638,20 +642,6 @@ pub fn halve_rows(dst: &mut [u8], a: &[u8], b: &[u8]) {
     scalar::halve_rows(&mut dst[done..], &a[2 * done..], &b[2 * done..]);
 }
 
-/// See [`scalar::bilinear_rows`].
-#[inline]
-pub fn bilinear_rows(dh: &mut [u8], dv: &mut [u8], dc: &mut [u8], a: &[u8], b: &[u8]) {
-    let n = dh.len();
-    assert!(dv.len() == n && dc.len() == n && a.len() > n && b.len() > n);
-    let done = n & !15;
-    // SAFETY: `done` samples are written to each output and `done + 1` read from each
-    // row, all within the lengths just checked.
-    unsafe {
-        simd::bilinear_rows(dh.as_mut_ptr(), dv.as_mut_ptr(), dc.as_mut_ptr(), a.as_ptr(), b.as_ptr(), done);
-    }
-    scalar::bilinear_rows(&mut dh[done..], &mut dv[done..], &mut dc[done..], &a[done..], &b[done..]);
-}
-
 /// Quantise sixteen coefficients in place: `level = (|c| * mf + bias) >> shift`,
 /// at most 2047. Returns the number of non-zero levels.
 #[inline(always)]
@@ -665,6 +655,132 @@ pub fn quant64(coef: &mut [i16; 64], mf: &[u16; 64], bias: u32, shift: u32) -> u
     let (c, _) = coef.as_chunks_mut::<16>();
     let (m, _) = mf.as_chunks::<16>();
     c.iter_mut().zip(m).map(|(c, m)| quant16(c, m, bias, shift)).sum()
+}
+
+/// How to quantise the residual of an 8x8 block; the fields are the parameters of [`quant16`].
+#[derive(Clone, Copy)]
+pub struct Quant<'a, const N: usize> {
+    pub mf: &'a [u16; N],
+    pub bias: u32,
+    pub shift: u32,
+}
+
+/// [`sub_dct4x4`] and [`quant16`] of the four blocks. Returns the mask of the non-zero
+/// levels (bit `16 * block + i`). With `DC` the DC coefficients are taken out first and
+/// returned as they are.
+///
+/// # Safety
+/// Both blocks must be valid for 8 rows of 8 samples.
+#[inline(always)]
+pub unsafe fn residual4<const DC: bool>(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<16>,
+) -> ([i16; 4], u64) {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            return crate::pixel_avx2::residual4::<DC>(src, ss, pred, ps, out, q);
+        }
+        residual4_base::<DC>(src, ss, pred, ps, out, q)
+    }
+}
+
+/// # Safety
+/// As [`residual4`].
+#[inline(always)]
+unsafe fn residual4_base<const DC: bool>(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<16>,
+) -> ([i16; 4], u64) {
+    // SAFETY: same contract; `out` holds 64 values.
+    unsafe { sub_dct4x4(src, ss, pred, ps, out.as_mut_ptr()) };
+    let (mut dc, mut mask) = ([0; 4], 0);
+    for (b, c) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        if DC {
+            dc[b] = std::mem::take(&mut c[0]);
+        }
+        if quant16(c, q.mf, q.bias, q.shift) != 0 {
+            mask |= (nonzero16(c) as u64) << (16 * b);
+        }
+    }
+    (dc, mask)
+}
+
+/// Residual, forward transform and quantisation of an 8x8 block, raster order. Returns
+/// the mask of the non-zero levels.
+///
+/// # Safety
+/// Both blocks must be valid for 8 rows of 8 samples.
+#[inline(always)]
+pub unsafe fn residual8(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<64>,
+) -> u64 {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            return crate::pixel_avx2::residual8(src, ss, pred, ps, out, q);
+        }
+        residual8_base(src, ss, pred, ps, out, q)
+    }
+}
+
+/// # Safety
+/// As [`residual8`].
+#[inline(always)]
+unsafe fn residual8_base(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<64>,
+) -> u64 {
+    // SAFETY: same contract; `out` holds 64 values.
+    unsafe { diff::<8>(src, ss, pred, ps, out.as_mut_ptr()) };
+    crate::transform::fdct8(out);
+    if quant64(out, q.mf, q.bias, q.shift) != 0 {
+        nonzero64(out)
+    } else {
+        0
+    }
+}
+
+/// Bit `i` of the result is set when `v[i]` is not zero.
+#[inline(always)]
+pub fn nonzero16(v: &[i16; 16]) -> u32 {
+    simd::nonzero16(v)
+}
+
+/// [`nonzero16`] of an 8x8 block.
+#[inline(always)]
+pub fn nonzero64(v: &[i16; 64]) -> u64 {
+    let (c, _) = v.as_chunks::<16>();
+    c.iter().rev().fold(0, |m, c| m << 16 | nonzero16(c) as u64)
+}
+
+/// SAD of the four 8x8 quadrants of a 16x16 block.
+///
+/// # Safety
+/// Both blocks must be valid for 16 rows of 16 samples.
+#[inline(always)]
+pub unsafe fn sad_quads(a: *const u8, sa: usize, b: *const u8, sb: usize) -> [u32; 4] {
+    // SAFETY: same contract.
+    unsafe { simd::sad_quads(a, sa, b, sb) }
 }
 
 /// SATD of one 4x4 block.
@@ -770,6 +886,38 @@ mod tests {
                 }
                 assert_eq!(x4, y4, "sub_dct4x4");
                 for qp in [0u32, 7, 20, 26, 33, 44, 51] {
+                    let m = (qp % 6) as usize;
+                    let (pa, pb) = (a[off..].as_ptr(), b[off + 3..].as_ptr());
+                    let mut mask = 0;
+                    let shift = 15 + qp / 6;
+                    let q4 = Quant { mf: &t.mf4[m], bias: (1 << shift) / 6, shift };
+                    let mut want = y4;
+                    for (b, c) in want.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                        scalar::quant16(c, q4.mf, q4.bias, q4.shift);
+                        mask |= (scalar::nonzero16(c) as u64) << (16 * b);
+                    }
+                    let mut got = [1i16; 64];
+                    // SAFETY: as above.
+                    let r = unsafe { residual4::<false>(pa, 64, pb, 64, &mut got, q4) };
+                    assert_eq!((got, r), (want, ([0; 4], mask)), "residual4 qp {qp}");
+                    // SAFETY: as above.
+                    let r = unsafe { residual4::<true>(pa, 64, pb, 64, &mut got, q4) };
+                    for b in 0..4 {
+                        want[16 * b] = 0;
+                    }
+                    let dc = [0, 16, 32, 48].map(|i| y4[i]);
+                    assert_eq!((got, r), (want, (dc, mask & !0x0001_0001_0001_0001)), "residual4 dc qp {qp}");
+                    // SAFETY: as above.
+                    unsafe { scalar::diff::<8>(pa, 64, pb, 64, want.as_mut_ptr()) };
+                    crate::transform::fdct8(&mut want);
+                    let q8 = Quant { mf: &t.mf8[m], bias: (1 << (shift + 1)) / 6, shift: shift + 1 };
+                    crate::transform::quant(&mut want, q8.mf, q8.bias, q8.shift);
+                    let mask = (0..64).fold(0u64, |m, i| m | ((want[i] != 0) as u64) << i);
+                    // SAFETY: as above.
+                    let r = unsafe { residual8(pa, 64, pb, 64, &mut got, q8) };
+                    assert_eq!((got, r), (want, mask), "residual8 qp {qp}");
+                }
+                for qp in [0u32, 7, 20, 26, 33, 44, 51] {
                     for extreme in [false, true] {
                         let mut c = x;
                         if extreme {
@@ -791,6 +939,30 @@ mod tests {
     }
 
     #[test]
+    fn residual_kernels_match_the_reference() {
+        for seed in 1..40u32 {
+            let r = noise(64, seed, false);
+            let v: [i16; 64] = std::array::from_fn(|i| match r[i] {
+                0..=150 => 0,
+                b @ 151..=200 => b as i16 - 175,
+                201..=220 => i16::MIN,
+                221..=235 => 256,
+                _ => -1,
+            });
+            let want = (0..64).fold(0u64, |m, i| m | ((v[i] != 0) as u64) << i);
+            assert_eq!(nonzero64(&v), want);
+            assert_eq!(nonzero16(v[16..32].try_into().unwrap()), (want >> 16) as u16 as u32);
+            let (a, b) = (noise(64 * 20, seed, false), noise(64 * 20, seed + 50, seed % 2 == 0));
+            // SAFETY: the buffers hold 20 rows of 64 samples; the blocks start in the first two.
+            unsafe {
+                let (a, b) = (a.as_ptr().add(seed as usize % 40), b.as_ptr().add(65));
+                let want = [0, 8, 64 * 8, 64 * 8 + 8].map(|o| scalar::sad(a.add(o), 64, b.add(o), 64, 8, 8));
+                assert_eq!(sad_quads(a, 64, b, 64), want);
+            }
+        }
+    }
+
+    #[test]
     fn look_ahead_kernels_match_the_reference() {
         for (seed, flat) in [(21u32, false), (22, true)] {
             let (a, b) = (noise(200, seed, flat), noise(200, seed + 50, flat));
@@ -799,12 +971,6 @@ mod tests {
                 halve_rows(&mut p, &a[1..], &b);
                 scalar::halve_rows(&mut q, &a[1..], &b);
                 assert_eq!(p, q, "halve_rows {n}");
-                let (mut p, mut q) = ([vec![0u8; n], vec![0; n], vec![0; n]], [vec![0u8; n], vec![0; n], vec![0; n]]);
-                let [h, v, c] = &mut p;
-                bilinear_rows(h, v, c, &a[..n + 1], &b[..n + 1]);
-                let [h, v, c] = &mut q;
-                scalar::bilinear_rows(h, v, c, &a[..n + 1], &b[..n + 1]);
-                assert_eq!(p, q, "bilinear_rows {n}");
             }
         }
     }

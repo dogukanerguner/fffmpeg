@@ -69,7 +69,6 @@ const FLAGS: &[&str] = &[
     "autorotate",
     "start_at_zero",
     "bitexact",
-    "seek_timestamp",
     "dump",
     "hex",
     "find_stream_info",
@@ -92,6 +91,7 @@ const FLAGS: &[&str] = &[
 
 /// Options that apply to the whole run rather than to the next file.
 const GLOBALS: &[&str] = &[
+    "vsync",
     "y",
     "n",
     "hide_banner",
@@ -171,7 +171,6 @@ fn normalize(name: &str, spec: &str) -> (String, String) {
         "filter_script" => (String::from("filter"), spec.to_string()),
         "v" => (String::from("loglevel"), spec.to_string()),
         "pixel_format" => (String::from("pix_fmt"), spec.to_string()),
-        "vsync" => (String::from("fps_mode"), spec.to_string()),
         "ss" | "t" | "to" | "f" | "r" | "s" | "ar" | "ac" => (name.to_string(), spec.to_string()),
         _ => (name.to_string(), spec.to_string()),
     }
@@ -185,6 +184,23 @@ fn known_option(name: &str) -> bool {
     NAMES
         .get_or_init(|| include_str!("ffmpeg_options.txt").lines().map(str::trim).filter(|l| !l.is_empty()).collect())
         .contains(name)
+}
+
+/// The `-fps_mode` that the old `-vsync` asks for: it also takes numbers.
+fn vsync_value(v: &str) -> Result<String> {
+    let why = match v.trim().parse::<f64>() {
+        _ if crate::vsync::Mode::parse(v).is_ok() => return Ok(v.to_string()),
+        Err(_) => format!("Expected number for vsync but found: {v}"),
+        Ok(n) if !(-1.0..=2.0).contains(&n) => {
+            format!("The value for vsync was {v} which is not within -1.000000 - 2.000000")
+        }
+        Ok(n) if n.fract() != 0.0 => format!("Expected int for vsync but found {v}"),
+        Ok(n) => return Ok(["auto", "passthrough", "cfr", "vfr"][(n + 1.0) as usize].to_string()),
+    };
+    Err(Error::InvalidArgument(format!(
+        "{why}\nFailed to set value '{v}' for option 'vsync': Invalid argument\n\
+         Error parsing global options: Invalid argument"
+    )))
 }
 
 /// A command line that cannot be split into options and files: the message ffmpeg prints
@@ -273,6 +289,7 @@ impl CommandLine {
                     v.clone()
                 }
             };
+            let value = if raw_name == "vsync" { vsync_value(&value)? } else { value };
             let opt = Opt { name: name.clone(), spec, value };
             if GLOBALS.contains(&name.as_str()) {
                 cl.global.push(opt);
