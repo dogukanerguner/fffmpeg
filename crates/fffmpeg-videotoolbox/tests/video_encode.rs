@@ -511,13 +511,22 @@ fn odd_dimensions_and_crf_scale() {
 /// as far ahead as the frames really are apart, so decode times span what the frames span.
 #[test]
 fn variable_frame_rate_decode_times() {
-    let t = TempDir::new("vt-vfr");
+    // Pictures made here, so this also runs where ffmpeg is not installed.
     let (w, h, n) = (320, 240, 40);
-    let mut frames = gen_raw(&t, "in.raw", "testsrc2", w, h, n, PixelFormat::Yuv420p);
-    for (i, f) in frames.iter_mut().enumerate() {
-        f.pts = Some(i as i64 * 5);
-        f.duration = 5;
-    }
+    let frames: Vec<VideoFrame> = (0..n)
+        .map(|i| {
+            let mut f = VideoFrame::new(PixelFormat::Yuv420p, w, h);
+            for (p, plane) in f.planes.iter_mut().enumerate() {
+                for (k, v) in plane.data.iter_mut().enumerate() {
+                    *v = if p == 0 { ((k % plane.stride) * 2 + k / plane.stride + i * 3) as u8 } else { 128 };
+                }
+            }
+            f.time_base = Rational::new(1, 25);
+            f.pts = Some(i as i64 * 5);
+            f.duration = 5;
+            f
+        })
+        .collect();
     let cfg = config(CodecId::H264, w, h, PixelFormat::Yuv420p, &[("bf", "2")]);
     let (_, packets) = encode("h264_videotoolbox", &cfg, &frames);
     assert_eq!(packets.len(), n);
@@ -525,11 +534,15 @@ fn variable_frame_rate_decode_times() {
         assert_eq!(p[1].dts.unwrap() - p[0].dts.unwrap(), 5, "step after packet {i}");
     }
     assert!(packets.iter().all(|p| p.dts <= p.pts && p.duration == 5));
+    assert!(packets[0].dts.unwrap() < 0, "the encoder reorders");
 }
 
 /// Both codes of the BT.601 matrix reach the stream (CoreVideo has one name for them).
 #[test]
 fn matrix_is_signalled() {
+    if !have_ffmpeg() {
+        return;
+    }
     let t = TempDir::new("vt-matrix");
     let (w, h) = (320, 240);
     let frames = gen_raw(&t, "in.raw", "testsrc2", w, h, 3, PixelFormat::Yuv420p);
