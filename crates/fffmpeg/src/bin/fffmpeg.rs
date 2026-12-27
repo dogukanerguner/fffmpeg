@@ -495,7 +495,12 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => {
             // As in ffmpeg the banner comes first, unless it is turned off.
-            if !args.iter().any(|a| a == "-hide_banner") {
+            let level = args
+                .windows(2)
+                .filter(|w| matches!(w[0].as_str(), "-v" | "-loglevel"))
+                .filter_map(|w| log::parse_spec(&w[1]).and_then(|s| s.level))
+                .last();
+            if !args.iter().any(|a| a == "-hide_banner") && level.map_or(true, |l| l >= log::INFO) {
                 eprintln!("{}", version_line());
             }
             let f = fffmpeg::fail::Failure::plain(&e);
@@ -519,16 +524,19 @@ fn main() -> ExitCode {
             }
         }
     }
+    if let Err(e) = log::start_report(cl.global_flag("report"), &program_name(), &args) {
+        log::emit(log::ERROR, &e);
+    }
     if let Some(text) = list(&cl) {
         // like ffmpeg: the banner on standard error, the answer on standard output
         if !cl.global_flag("hide_banner") && !cl.global_flag("version") && log::enabled(log::INFO) {
-            eprint!("{}", banner());
+            log::raw(log::INFO, &banner());
         }
         print!("{text}");
         return ExitCode::SUCCESS;
     }
     if !cl.global_flag("hide_banner") && log::enabled(log::INFO) {
-        eprint!("{}", banner());
+        log::raw(log::INFO, &banner());
     }
     if cl.inputs.is_empty() && cl.outputs.is_empty() && cl.globals("filter_complex").is_empty() {
         // ffmpeg's answer to being started without anything to do
@@ -579,7 +587,8 @@ fn main() -> ExitCode {
             if sum.decode_errors > 0 {
                 fffmpeg::log_warn!("{} packets could not be decoded", sum.decode_errors);
             }
-            ExitCode::SUCCESS
+            // the outputs are written, but not to be called a success
+            ExitCode::from(shared.late_code.load(Ordering::SeqCst))
         }
         Err(e) => {
             let f = shared.failure.lock().unwrap().take().unwrap_or_else(|| fffmpeg::fail::Failure::plain(&e));

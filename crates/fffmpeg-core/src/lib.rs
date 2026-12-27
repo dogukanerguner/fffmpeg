@@ -5,6 +5,7 @@
 //! [`Registry`] that ties implementations together.
 pub mod bits;
 pub mod codec_id;
+pub mod colors;
 pub mod cpu;
 pub mod error;
 pub mod expr;
@@ -15,11 +16,14 @@ pub mod h26x;
 pub mod io;
 pub mod options;
 pub mod packet;
+pub mod par;
 pub mod pixconv;
 pub mod pixfmt;
 pub mod rational;
 pub mod registry;
 pub mod sample;
+pub mod sws;
+pub mod timefmt;
 pub mod traits;
 
 pub use codec_id::{CodecId, MediaType};

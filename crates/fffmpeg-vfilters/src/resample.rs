@@ -3,17 +3,15 @@
 //! For every axis a table of integer (14-bit) coefficients is precomputed; when
 //! downscaling the kernel is widened by the scale ratio (proper anti-aliasing).
 //!
-//! Common ratios (2/3, 3/2, 1/2, 2, 3/4, 4/3 ...) of 8-bit planes take the periodic
-//! SIMD path of [`crate::fast`]; what follows describes the generic path.
+//! 8-bit pictures are scaled by [`fffmpeg_core::sws`]; this module has the samples of
+//! more than 8 bits, and the few 8-bit formats and geometries that one does not take.
 //!
 //! All planes of a picture are cut into small row bands that are scaled in parallel.
 //! The cheap vertical pass runs in 16-bit lanes; the horizontal pass (a per-pixel dot
 //! product) is the expensive one, so the pass order is chosen to run it on as few rows
 //! as possible: vertical first when shrinking (each output row is then independent and
 //! its intermediate row stays in L1), horizontal first in bands when enlarging.
-use crate::fast::PeriodicH;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 /// Coefficient precision of the integer path.
 const COEF_BITS: u32 = 14;
@@ -34,21 +32,23 @@ pub enum Kernel {
     Sinc,
 }
 
-impl Kernel {
-    pub fn from_name(name: &str) -> Option<Kernel> {
-        Some(match name {
-            "fast_bilinear" | "bilinear" => Kernel::Bilinear,
-            "bicubic" => Kernel::Bicubic(0.0, 0.6),
-            "neighbor" | "point" | "nearest" => Kernel::Nearest,
-            "area" | "experimental" => Kernel::Area,
-            "lanczos" => Kernel::Lanczos(3.0),
-            "spline" => Kernel::Spline,
-            "gauss" => Kernel::Gauss,
-            "sinc" => Kernel::Sinc,
-            _ => return None,
-        })
+impl From<fffmpeg_core::sws::Kernel> for Kernel {
+    fn from(k: fffmpeg_core::sws::Kernel) -> Kernel {
+        use fffmpeg_core::sws::Kernel as K;
+        match k {
+            K::Point => Kernel::Nearest,
+            K::Bilinear | K::FastBilinear => Kernel::Bilinear,
+            K::Bicubic(b, c) => Kernel::Bicubic(b, c),
+            K::Area | K::Cosine => Kernel::Area,
+            K::Lanczos(a) => Kernel::Lanczos(a),
+            K::Spline => Kernel::Spline,
+            K::Gauss(_) => Kernel::Gauss,
+            K::Sinc => Kernel::Sinc,
+        }
     }
+}
 
+impl Kernel {
     fn radius(self) -> f64 {
         match self {
             Kernel::Nearest | Kernel::Area => 0.5,
@@ -523,16 +523,7 @@ enum Mode {
 /// Per-thread scratch buffers.
 #[derive(Default)]
 pub struct Scratch {
-    pub(crate) tmp: Vec<i16>,
-    /// De-interleaved source row of the periodic horizontal pass.
-    pub(crate) split: Vec<i16>,
-    /// Taps of the current output row of the fast vertical pass.
-    pub(crate) vtaps: Vec<(usize, i16)>,
-    /// Plane job whose horizontally filtered rows `ring_start.max(ring_next - taps)..
-    /// ring_next` are in `tmp` (0 = none): the next band of the same job continues there.
-    pub(crate) ring_owner: u64,
-    pub(crate) ring_start: usize,
-    pub(crate) ring_next: usize,
+    tmp: Vec<i16>,
     acc: Vec<i16>,
     line: Vec<f32>,
     ftmp: Vec<f32>,
@@ -550,8 +541,6 @@ pub struct PlaneScaler {
     h: AxisFilter,
     v: AxisFilter,
     mode: Mode,
-    /// Periodic structure of `h` (8-bit single-channel fast path, see [`crate::fast`]).
-    fast: Option<PeriodicH>,
 }
 
 /// Sample positions for both axes: (src_h, dst_h, src_v, dst_v), 0.5 = centred.
@@ -562,10 +551,6 @@ pub const CENTERED: Positions = (0.5, 0.5, 0.5, 0.5);
 const HV_BAND: usize = 48;
 /// Output rows per task when rows are independent.
 const ROW_BAND: usize = 8;
-/// Output rows per task of the periodic fast path. Small, so the work spreads evenly
-/// over fast and slow cores; a worker that takes consecutive bands keeps its ring of
-/// filtered rows, so only the first band of a run re-filters `v.taps` source rows.
-const FAST_BAND: usize = 16;
 
 /// One plane to scale: 8-bit when `maxv == 0`, else 16-bit LE samples with that maximum.
 pub struct Job<'a> {
@@ -609,8 +594,6 @@ impl Job<'_> {
 /// Run several plane jobs as one pool of row-band tasks (all planes share the thread pool).
 pub fn run_jobs(jobs: Vec<Job<'_>>) {
     struct Task<'a> {
-        /// Identifies the plane job among all jobs ever run (see [`Scratch::ring_owner`]).
-        uid: u64,
         scaler: &'a PlaneScaler,
         src: &'a [u8],
         sstride: usize,
@@ -619,11 +602,9 @@ pub fn run_jobs(jobs: Vec<Job<'_>>) {
         y0: usize,
         chunk: &'a mut [u8],
     }
-    static NEXT_UID: AtomicU64 = AtomicU64::new(1);
-    let uid0 = NEXT_UID.fetch_add(jobs.len() as u64, AtomicOrdering::Relaxed);
     let mut tasks: Vec<Task<'_>> = Vec::new();
     let mut work = 0usize;
-    for (ji, j) in jobs.into_iter().enumerate() {
+    for j in jobs {
         let s = j.scaler;
         let bytes = if j.maxv != 0 { 2 } else { 1 };
         let rw = s.dw * s.ch * bytes;
@@ -639,7 +620,6 @@ pub fn run_jobs(jobs: Vec<Job<'_>>) {
         let nbands = s.dh.div_ceil(band);
         for (bi, chunk) in j.dst.chunks_mut(j.dstride * band).take(nbands).enumerate() {
             tasks.push(Task {
-                uid: uid0 + ji as u64,
                 scaler: s,
                 src: j.src,
                 sstride: j.sstride,
@@ -652,10 +632,9 @@ pub fn run_jobs(jobs: Vec<Job<'_>>) {
     }
     let run = |sc: &mut Scratch, t: Task<'_>| {
         if t.maxv != 0 {
-            sc.ring_owner = 0;
             t.scaler.band_u16(t.src, t.sstride, t.y0, t.chunk, t.dstride, t.maxv, sc);
         } else {
-            t.scaler.band_u8(t.src, t.sstride, t.y0, t.chunk, t.dstride, t.uid, sc);
+            t.scaler.band_u8(t.src, t.sstride, t.y0, t.chunk, t.dstride, sc);
         }
     };
     if work < 96 * 96 || tasks.len() < 2 {
@@ -674,18 +653,8 @@ pub fn run_jobs(jobs: Vec<Job<'_>>) {
 impl PlaneScaler {
     pub fn new(sw: usize, sh: usize, dw: usize, dh: usize, ch: usize, kernel: Kernel, pos: Positions) -> PlaneScaler {
         let ch = ch.max(1);
-        let mut h = build_axis(sw, dw, kernel, pos.0, pos.1, true);
+        let h = build_axis(sw, dw, kernel, pos.0, pos.1, true);
         let v = build_axis(sh, dh, kernel, pos.2, pos.3, false);
-        // The periodic path pays off through its NEON and SSSE3 / AVX2 kernels; its
-        // portable form (kept as the bit-exact reference in the tests) is slower than
-        // the generic code below, so other targets stay on the generic path. On x86-64
-        // the choice does not depend on the CPU: one without SSSE3 runs the portable
-        // form, so that every tier produces the same picture.
-        let fast = if ch == 1 && cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
-            PeriodicH::detect(&mut h, sw, dw)
-        } else {
-            None
-        };
         let mode = if h.identity && v.identity {
             Mode::Copy
         } else if h.identity {
@@ -706,13 +675,11 @@ impl PlaneScaler {
                 Mode::HV
             }
         };
-        PlaneScaler { sw, sh, dw, dh, ch, h, v, mode, fast }
+        PlaneScaler { sw, sh, dw, dh, ch, h, v, mode }
     }
 
     fn band(&self, wide: bool) -> usize {
-        if !wide && self.fast.is_some() {
-            FAST_BAND
-        } else if wide || self.mode == Mode::HV {
+        if wide || self.mode == Mode::HV {
             HV_BAND
         } else {
             ROW_BAND
@@ -721,21 +688,7 @@ impl PlaneScaler {
 
     /// Scale the output rows starting at `y0` that fit in `chunk` (8-bit samples).
     #[allow(clippy::too_many_arguments)]
-    fn band_u8(
-        &self,
-        src: &[u8],
-        sstride: usize,
-        y0: usize,
-        chunk: &mut [u8],
-        dstride: usize,
-        uid: u64,
-        sc: &mut Scratch,
-    ) {
-        if let Some(per) = &self.fast {
-            crate::fast::band(per, &self.h, &self.v, src, sstride, self.sw, y0, chunk, dstride, uid, sc);
-            return;
-        }
-        sc.ring_owner = 0;
+    fn band_u8(&self, src: &[u8], sstride: usize, y0: usize, chunk: &mut [u8], dstride: usize, sc: &mut Scratch) {
         let rw = self.dw * self.ch;
         let srw = self.sw * self.ch;
         let vt = self.v.taps;
@@ -977,103 +930,5 @@ mod tests {
         assert!(dst.windows(2).all(|w| w[1] >= w[0]));
         assert_eq!(dst[0], 0);
         assert_eq!(dst[dw - 1], 240);
-    }
-    /// Mismatches (count, largest) of a scaled plane against the same taps evaluated in
-    /// floating point and rounded once at the end.
-    fn errors(s: &PlaneScaler, src: &[u8]) -> (usize, i32) {
-        let mut out = vec![0u8; s.dw * s.dh];
-        s.run_u8(src, s.sw, &mut out, s.dw);
-        let (ht, vt) = (s.h.taps, s.v.taps);
-        let mut tmp = vec![0f64; s.dw * s.sh];
-        for y in 0..s.sh {
-            for x in 0..s.dw {
-                let o = s.h.offs[x] as usize;
-                tmp[y * s.dw + x] =
-                    (0..ht).map(|k| src[y * s.sw + o + k] as f64 * s.h.coefs[x * ht + k] as f64).sum::<f64>() / 16384.0;
-            }
-        }
-        let (mut bad, mut worst) = (0usize, 0i32);
-        for y in 0..s.dh {
-            let o = s.v.offs[y] as usize;
-            for x in 0..s.dw {
-                let e: f64 =
-                    (0..vt).map(|k| tmp[(o + k) * s.dw + x] * s.v.coefs[y * vt + k] as f64).sum::<f64>() / 16384.0;
-                let d = (out[y * s.dw + x] as i32 - e.round().clamp(0.0, 255.0) as i32).abs();
-                bad += (d != 0) as usize;
-                worst = worst.max(d);
-            }
-        }
-        (bad, worst)
-    }
-
-    /// The periodic fast path rounds at least as well as the generic integer path: at
-    /// most one level off, and only where the exact value is next to a rounding tie.
-    #[test]
-    fn fast_path_accuracy() {
-        let mut seed = 99u32;
-        let mut noise = |n: usize| -> Vec<u8> {
-            (0..n)
-                .map(|_| {
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    (seed >> 24) as u8
-                })
-                .collect()
-        };
-        for k in [Kernel::Bicubic(0.0, 0.6), Kernel::Lanczos(3.0), Kernel::Bilinear, Kernel::Spline] {
-            for (sw, sh, dw, dh) in
-                [(384, 216, 256, 144), (256, 144, 384, 216), (384, 216, 192, 108), (192, 108, 384, 216)]
-            {
-                let src = noise(sw * sh);
-                let fast = PlaneScaler::new(sw, sh, dw, dh, 1, k, CENTERED);
-                assert!(fast.fast.is_some(), "{k:?} {sw}x{sh} -> {dw}x{dh} should take the fast path");
-                let mut slow = fast.clone();
-                slow.fast = None;
-                let (fbad, fworst) = errors(&fast, &src);
-                let (sbad, sworst) = errors(&slow, &src);
-                let n = dw * dh;
-                eprintln!(
-                    "{k:?} {sw}x{sh}->{dw}x{dh}: fast {:.3}% off by <= {fworst}, generic {:.3}% off by <= {sworst}",
-                    fbad as f64 * 100.0 / n as f64,
-                    sbad as f64 * 100.0 / n as f64
-                );
-                assert!(fworst <= 1, "{k:?} {sw}->{dw}: off by {fworst}");
-                // Bilinear enlargement is full of exact ties, hence the 3%.
-                assert!(fbad * 100 <= n * 3, "{k:?} {sw}->{dw}: {fbad} of {n} samples differ");
-                assert!(fbad <= sbad + n / 200, "{k:?} {sw}->{dw}: fast {fbad} vs generic {sbad}");
-            }
-        }
-    }
-    /// However the bands are spread over the workers (and whether a band continues from
-    /// a ring left by the previous one or starts afresh), the result is the same.
-    #[test]
-    fn parallel_bands_equal_one_band() {
-        let mut seed = 7u32;
-        for (sw, sh, dw, dh) in [(640usize, 360usize, 960usize, 540usize), (960, 540, 640, 360), (640, 360, 320, 180)] {
-            let src: Vec<u8> = (0..sw * sh)
-                .map(|_| {
-                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                    (seed >> 24) as u8
-                })
-                .collect();
-            let s = PlaneScaler::new(sw, sh, dw, dh, 1, Kernel::Lanczos(3.0), CENTERED);
-            assert!(s.fast.is_some());
-            let mut whole = vec![0u8; dw * dh];
-            s.band_u8(&src, sw, 0, &mut whole, dw, 0, &mut Scratch::default());
-            for _ in 0..4 {
-                let mut out = vec![0u8; dw * dh];
-                s.run_u8(&src, sw, &mut out, dw);
-                assert!(out == whole, "{sw}x{sh} -> {dw}x{dh}");
-            }
-            // Bands taken out of order on one thread, sharing its scratch.
-            let mut out = vec![0u8; dw * dh];
-            let mut sc = Scratch::default();
-            let mut bands: Vec<(usize, &mut [u8])> = out.chunks_mut(dw * 16).enumerate().collect();
-            bands.reverse();
-            bands.swap(0, 3);
-            for (b, chunk) in bands {
-                s.band_u8(&src, sw, b * 16, chunk, dw, 5, &mut sc);
-            }
-            assert!(out == whole, "{sw}x{sh} -> {dw}x{dh} out of order");
-        }
     }
 }

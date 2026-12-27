@@ -372,6 +372,10 @@ impl Filter for Compare {
         }
         self.process(out)
     }
+    fn abandon(&mut self) {
+        self.main.clear();
+        self.refs.clear();
+    }
     fn input_eof(&mut self, pad: usize, out: &mut FilterOutput) -> Result<()> {
         if pad < 2 {
             self.eof[pad] = true;

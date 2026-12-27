@@ -153,6 +153,11 @@ impl FragWriter {
         self.init.as_deref()
     }
 
+    /// End the current fragment; the segment goes on with another one.
+    pub fn cut(&mut self) -> Result<()> {
+        self.mux.end_fragment()
+    }
+
     /// End the current fragment and return it as a media segment.
     pub fn flush(&mut self) -> Result<Fragment> {
         use fffmpeg_core::Output;
@@ -195,8 +200,10 @@ impl FragWriter {
         ids.sort_unstable();
         let mut out = Vec::with_capacity(media.len() + 24 + durations.len() * 52);
         put_box(&mut out, b"styp", b"msdh\0\0\0\0msdhmsix");
-        let n = durations.len();
-        for (i, (id, dur)) in durations.iter().enumerate() {
+        // several fragments (low latency streaming) go without an index
+        let whole = boxes(media).iter().filter(|b| &b.0 == b"moof").count() == 1;
+        let n = if whole { durations.len() } else { 0 };
+        for (i, (id, dur)) in durations.iter().take(n).enumerate() {
             let timescale = self.timescales.iter().find(|t| t.0 == *id).map_or(0, |t| t.1);
             let stream = ids.iter().position(|x| x == id).unwrap_or(usize::MAX);
             let earliest = match first_pts.get(stream).copied().flatten() {
@@ -233,6 +240,9 @@ impl FragWriter {
     }
     pub fn init_segment(&self) -> Option<&[u8]> {
         None
+    }
+    pub fn cut(&mut self) -> Result<()> {
+        Ok(())
     }
     pub fn flush(&mut self) -> Result<Fragment> {
         Ok(Fragment { data: Vec::new() })

@@ -13,7 +13,7 @@
 use fffmpeg_core::rational::parse_time;
 use fffmpeg_core::registry::ProbeData;
 use fffmpeg_core::traits::Demuxer;
-use fffmpeg_core::{rescale, Error, Input, Metadata, Options, Packet, Rational, Result, Stream};
+use fffmpeg_core::{rescale, Error, Input, MediaType, Metadata, Options, Packet, Rational, Result, Stream};
 use std::path::Path;
 
 struct Entry {
@@ -42,6 +42,8 @@ pub struct ConcatDemuxer {
     /// Start of the current entry on the output timeline.
     offset_us: i64,
     total_us: Option<i64>,
+    /// Packets read ahead to learn where the streams start.
+    ahead: std::collections::VecDeque<Packet>,
 }
 
 pub fn probe(p: &ProbeData) -> u32 {
@@ -190,13 +192,28 @@ impl ConcatDemuxer {
         let e = &self.entries[self.current];
         let len = Self::planned_len(e, open.demuxer.as_ref())
             .unwrap_or(open.seen_end_us)
-            .max(if e.duration_us.is_some() { 0 } else { open.seen_end_us });
+            .max(if e.duration_us.is_some() || e.outpoint_us.is_some() { 0 } else { open.seen_end_us });
         self.offset_us += len;
         self.current += 1;
         if self.current >= self.entries.len() {
             return Err(Error::Eof);
         }
-        let next = self.open_entry(self.current)?;
+        let next = match self.open_entry(self.current) {
+            Ok(next) => next,
+            Err(e) => {
+                // what has been read so far is kept: the input ends here, as with ffmpeg
+                let c = crate::fail::ctx(&format!("in#{}/concat", 0));
+                crate::log::emit(
+                    crate::log::ERROR,
+                    &format!("{c} Impossible to open '{}'", self.entries[self.current].path),
+                );
+                crate::log::emit(
+                    crate::log::ERROR,
+                    &format!("{c} Error during demuxing: {}", crate::fail::describe(&e).0),
+                );
+                return Err(Error::Eof);
+            }
+        };
         if next.demuxer.streams().len() < self.streams.len() {
             return Err(Error::invalid(format!(
                 "{}: has {} streams but the first file has {}",
@@ -220,13 +237,29 @@ impl ConcatDemuxer {
 
 pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
     let list = input.name().to_string();
-    let text = if fffmpeg_core::io::is_network_url(&list) {
+    let piped = fffmpeg_core::io::is_pipe_url(&list);
+    let text = if piped {
+        // from a pipe only for those who allow it: the files it names are opened as well
+        let allowed: Vec<&str> = options.get("protocol_whitelist").unwrap_or("").split(',').collect();
+        if !(allowed.contains(&"file") && (allowed.contains(&"pipe") || allowed.contains(&"fd"))) {
+            crate::log::emit(
+                crate::log::ERROR,
+                &format!(
+                    "{} Protocol 'fd' not on whitelist 'crypto,data'! (use -protocol_whitelist file,pipe,fd)",
+                    crate::fail::ctx("fd")
+                ),
+            );
+            return Err(Error::arg(""));
+        }
+        String::from_utf8_lossy(&Input::open_with(&list, options)?.read_up_to(4 << 20)?).into_owned()
+    } else if fffmpeg_core::io::is_network_url(&list) {
         String::from_utf8_lossy(&Input::open_with(&list, options)?.read_up_to(4 << 20)?).into_owned()
     } else {
         std::fs::read_to_string(&list).map_err(Error::Io)?
     };
     // For a URL this is everything up to the last '/', query string removed.
-    let dir_of = list.split(['?', '#']).next().unwrap_or(&list);
+    let dir_of = if piped { "" } else { &list };
+    let dir_of = dir_of.split(['?', '#']).next().unwrap_or(dir_of);
     let base = Path::new(dir_of).parent().map(Path::to_path_buf).unwrap_or_default();
     // `-safe 1` (ffmpeg's default): a list may only name files below its own directory,
     // spelled with letters, digits, `_`, `-`, and `.` inside a component.
@@ -251,6 +284,7 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
         open: None,
         offset_us: 0,
         total_us: None,
+        ahead: Default::default(),
     };
     // Total duration: needs every file's length. Opening is cheap for indexed containers.
     let mut total = Some(0i64);
@@ -291,6 +325,17 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
         .collect();
     d.total_us = total;
     d.open = Some(first);
+    // The streams start with their first packets, whatever these are for: the samples that
+    // prime an audio decoder, the frames between a key frame and an `inpoint`.
+    let timed = |s: &Stream| matches!(s.media_type(), MediaType::Video | MediaType::Audio);
+    let mut waiting: Vec<bool> = d.streams.iter().map(timed).collect();
+    while waiting.contains(&true) && d.ahead.len() < 500 {
+        let Ok(p) = d.next_packet() else { break };
+        if std::mem::take(&mut waiting[p.stream_index]) {
+            d.streams[p.stream_index].start_time = p.pts.or(p.dts).or(Some(0));
+        }
+        d.ahead.push_back(p);
+    }
     Ok(Box::new(d))
 }
 
@@ -313,6 +358,37 @@ impl Demuxer for ConcatDemuxer {
         self.total_us
     }
     fn read_packet(&mut self) -> Result<Packet> {
+        match self.ahead.pop_front() {
+            Some(p) => Ok(p),
+            None => self.next_packet(),
+        }
+    }
+    fn seek(&mut self, ts_us: i64) -> Result<()> {
+        self.ahead.clear();
+        // Find the entry that contains ts (needs known lengths for all entries before it).
+        let mut offset = 0i64;
+        let mut target = self.entries.len() - 1;
+        for i in 0..self.entries.len() {
+            let o = self.open_entry(i)?;
+            let len = ConcatDemuxer::planned_len(&self.entries[i], o.demuxer.as_ref())
+                .ok_or_else(|| Error::unsupported("cannot seek in a concat list whose file durations are unknown"))?;
+            if ts_us < offset + len || i == self.entries.len() - 1 {
+                target = i;
+                let mut o = o;
+                o.demuxer.seek(o.origin_us + (ts_us - offset).max(0))?;
+                self.open = Some(o);
+                break;
+            }
+            offset += len;
+        }
+        self.current = target;
+        self.offset_us = offset;
+        Ok(())
+    }
+}
+
+impl ConcatDemuxer {
+    fn next_packet(&mut self) -> Result<Packet> {
         loop {
             let Some(open) = self.open.as_mut() else { return Err(Error::Eof) };
             let e = &self.entries[self.current];
@@ -365,27 +441,6 @@ impl Demuxer for ConcatDemuxer {
                 Err(e) => return Err(e),
             }
         }
-    }
-    fn seek(&mut self, ts_us: i64) -> Result<()> {
-        // Find the entry that contains ts (needs known lengths for all entries before it).
-        let mut offset = 0i64;
-        let mut target = self.entries.len() - 1;
-        for i in 0..self.entries.len() {
-            let o = self.open_entry(i)?;
-            let len = Self::planned_len(&self.entries[i], o.demuxer.as_ref())
-                .ok_or_else(|| Error::unsupported("cannot seek in a concat list whose file durations are unknown"))?;
-            if ts_us < offset + len || i == self.entries.len() - 1 {
-                target = i;
-                let mut o = o;
-                o.demuxer.seek(o.origin_us + (ts_us - offset).max(0))?;
-                self.open = Some(o);
-                break;
-            }
-            offset += len;
-        }
-        self.current = target;
-        self.offset_us = offset;
-        Ok(())
     }
 }
 

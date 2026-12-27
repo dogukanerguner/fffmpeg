@@ -371,6 +371,8 @@ pub trait VideoFilter: Send {
     fn flush(&mut self, _out: &mut Vec<VideoFrame>) -> Result<()> {
         Ok(())
     }
+    /// See [`Filter::abandon`].
+    fn abandon(&mut self) {}
     fn command(&mut self, _name: &str, _arg: &str) -> Result<()> {
         Err(Error::unsupported("filter does not accept commands"))
     }
@@ -432,6 +434,9 @@ impl<T: VideoFilter> Filter for Adapter<T> {
         self.inner.filter(frame, &mut self.scratch)?;
         self.drain(out);
         Ok(())
+    }
+    fn abandon(&mut self) {
+        self.inner.abandon();
     }
     fn input_eof(&mut self, _pad: usize, out: &mut FilterOutput) -> Result<()> {
         self.finish(out)

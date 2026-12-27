@@ -19,7 +19,7 @@ pub fn level() -> u8 {
     LEVEL.load(Ordering::Relaxed)
 }
 pub fn enabled(l: u8) -> bool {
-    level() >= l
+    fffmpeg_core::flog::enabled(l)
 }
 
 static SHOW_LEVEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -68,10 +68,105 @@ pub fn emit(l: u8, text: &str) {
             continue;
         }
         match context {
-            Some(c) => eprintln!("{c}] {}{rest}", prefix(l)),
-            None => eprintln!("{}{line}", prefix(l)),
+            Some(c) => fffmpeg_core::flog::out(l, &format!("{c}] {}{rest}\n", prefix(l))),
+            None => fffmpeg_core::flog::out(l, &format!("{}{line}\n", prefix(l))),
         }
     }
+}
+
+/// One message with the prefix of its level (what the `log_*!` macros print).
+pub fn line(l: u8, text: std::fmt::Arguments) {
+    fffmpeg_core::flog::out(l, &format!("{}{text}\n", prefix(l)));
+}
+
+/// Text that is printed as it stands (banners, stream descriptions, progress).
+pub fn raw(l: u8, text: &str) {
+    fffmpeg_core::flog::out(l, text);
+}
+
+/// Start the report `-report` or the environment variable `FFREPORT` asks for:
+/// `file=NAME:level=N`, where `%p` in the name is the program and `%t` the time; `\\:` is
+/// a colon. `args`: the command line, which the report begins with.
+pub fn start_report(option: bool, program: &str, args: &[String]) -> Result<(), String> {
+    let env = std::env::var("FFREPORT").ok();
+    if !option && env.is_none() {
+        return Ok(());
+    }
+    let mut name = String::from("%p-%t.log");
+    let mut level = 48;
+    for (k, v) in report_options(env.as_deref().unwrap_or("")) {
+        match k.as_str() {
+            "file" => name = v,
+            "level" => level = v.trim().parse().map_err(|_| "Invalid report file level".to_string())?,
+            _ => {}
+        }
+    }
+    let stamp = fffmpeg_core::timefmt::strftime_now("%Y%m%d-%H%M%S");
+    let mut path = String::new();
+    let mut it = name.chars();
+    while let Some(c) = it.next() {
+        match (c, if c == '%' { it.next() } else { None }) {
+            ('%', Some('p')) => path.push_str(program),
+            ('%', Some('t')) => path.push_str(&stamp),
+            ('%', Some('%')) => path.push('%'),
+            ('%', _) => {}
+            _ => path.push(c),
+        }
+    }
+    let file = std::fs::File::create(&path).map_err(|e| {
+        format!("Failed to open report \"{path}\": {}", {
+            let t = e.to_string();
+            t.split(" (os error").next().unwrap_or("").to_string()
+        })
+    })?;
+    let internal = match level {
+        i32::MIN..=8 => FATAL,
+        9..=16 => ERROR,
+        17..=24 => WARNING,
+        25..=32 => INFO,
+        33..=40 => VERBOSE,
+        _ => DEBUG,
+    };
+    fffmpeg_core::flog::set_report(file, internal);
+    let quote = |a: &String| {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"+-./:_".contains(&b);
+        if !a.is_empty() && a.bytes().all(plain) {
+            a.clone()
+        } else {
+            format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$").replace('`', "\\`"))
+        }
+    };
+    let line: Vec<String> = std::env::args().take(1).chain(args.iter().cloned()).map(|a| quote(&a)).collect();
+    let started = fffmpeg_core::timefmt::strftime_now("%Y-%m-%d at %H:%M:%S");
+    raw(
+        INFO,
+        &format!(
+            "{program} started on {started}\nReport written to \"{path}\"\nLog level: {level}\nCommand line:\n{}\n",
+            line.join(" ")
+        ),
+    );
+    Ok(())
+}
+
+/// `key=value` pairs separated by colons; a backslash keeps the next character as it is.
+fn report_options(s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut it = s.chars();
+    let mut end = |cur: &mut String| {
+        if let Some((k, v)) = std::mem::take(cur).split_once('=') {
+            out.push((k.to_string(), v.to_string()));
+        }
+    };
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => cur.extend(it.next()),
+            ':' => end(&mut cur),
+            _ => cur.push(c),
+        }
+    }
+    end(&mut cur);
+    out
 }
 
 /// A `-loglevel` value: flags (`repeat`, `level`, `time`, `datetime`, each optionally
@@ -145,19 +240,19 @@ fn level_by_name(s: &str) -> Option<u8> {
 
 #[macro_export]
 macro_rules! log_error {
-    ($($a:tt)*) => { if $crate::log::enabled($crate::log::ERROR) { eprintln!("{}{}", $crate::log::prefix($crate::log::ERROR), format_args!($($a)*)); } };
+    ($($a:tt)*) => { if $crate::log::enabled($crate::log::ERROR) { $crate::log::line($crate::log::ERROR, format_args!($($a)*)); } };
 }
 #[macro_export]
 macro_rules! log_warn {
-    ($($a:tt)*) => { if $crate::log::enabled($crate::log::WARNING) { eprintln!("{}{}", $crate::log::prefix($crate::log::WARNING), format_args!($($a)*)); } };
+    ($($a:tt)*) => { if $crate::log::enabled($crate::log::WARNING) { $crate::log::line($crate::log::WARNING, format_args!($($a)*)); } };
 }
 #[macro_export]
 macro_rules! log_info {
-    ($($a:tt)*) => { if $crate::log::enabled($crate::log::INFO) { eprintln!("{}{}", $crate::log::prefix($crate::log::INFO), format_args!($($a)*)); } };
+    ($($a:tt)*) => { if $crate::log::enabled($crate::log::INFO) { $crate::log::line($crate::log::INFO, format_args!($($a)*)); } };
 }
 #[macro_export]
 macro_rules! log_verbose {
-    ($($a:tt)*) => { if $crate::log::enabled($crate::log::VERBOSE) { eprintln!($($a)*); } };
+    ($($a:tt)*) => { if $crate::log::enabled($crate::log::VERBOSE) { $crate::log::line($crate::log::VERBOSE, format_args!($($a)*)); } };
 }
 
 #[cfg(test)]

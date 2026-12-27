@@ -397,7 +397,11 @@ impl FlvDemuxer {
             self.input.skip(size as u64 + 4)?;
             return Ok(None);
         }
-        let body = self.input.read_vec(size)?;
+        // (a tag cut short by the end of the file is handed out as far as it goes)
+        let body = self.input.read_up_to(size)?;
+        if body.is_empty() && size > 0 {
+            return Err(Error::Eof);
+        }
         // PreviousTagSize; missing after the very last tag of truncated files.
         let _ = self.input.skip(4);
         if kind == TAG_SCRIPT {
@@ -817,10 +821,11 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         let ready = d.video.as_ref().map_or(true, Track::ready) && d.audio.as_ref().map_or(true, Track::ready);
         let all_present = (!want_video || d.video.is_some()) && (!want_audio || d.audio.is_some());
         let any = d.video.is_some() || d.audio.is_some();
-        // Where a live stream starts is only known from its first packets.
-        let started = d.input.is_seekable()
-            || (0..d.streams.len()).all(|i| d.queue.iter().any(|p| p.stream_index == i && p.pts.is_some()));
-        if any && ready && started && all_present && (want_video || want_audio || tags >= 64) {
+        // (and until each has a frame, whose time is where the stream starts; not for long,
+        // a stream may stay silent)
+        let started =
+            tags >= 200 || (0..d.streams.len()).all(|i| d.queue.iter().any(|p| p.stream_index == i && p.pts.is_some()));
+        if any && ready && all_present && started && (want_video || want_audio || tags >= 64) {
             break;
         }
         // A live source is not waited for longer than this for what it announced (or did
@@ -836,6 +841,9 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         return Err(Error::invalid("flv: no audio or video found"));
     }
     d.finalize_streams();
+    for (i, st) in d.streams.iter_mut().enumerate() {
+        st.start_time = d.queue.iter().find(|p| p.stream_index == i).and_then(Packet::pts_or_dts);
+    }
     // Packets queued before the frame rate was known get their duration now.
     if d.video_duration > 0 {
         if let Some(v) = d.video.as_ref().map(|t| t.stream) {
@@ -948,10 +956,31 @@ struct FlvMuxer {
     no_sequence_end: bool,
     /// `-flvflags no_metadata`: no `onMetaData` tag at all.
     no_metadata: bool,
+    /// `-flvflags add_keyframe_index`
+    index: Option<KeyframeIndex>,
+}
+
+/// What `add_keyframe_index` puts into `onMetaData` when the file is complete.
+#[derive(Default)]
+struct KeyframeIndex {
+    /// Where the first of its numbers is in the file.
+    datasize: u64,
+    /// Behind the count of the array of positions.
+    positions: u64,
+    /// Behind the count of the array of times.
+    times: u64,
+    /// Size of the script tag's body, and the end of the tag in the file.
+    body_len: u32,
+    end: u64,
+    /// Position and time (ms) of the tag of every key frame.
+    keys: Vec<(u64, i64)>,
+    video_size: u64,
+    audio_size: u64,
+    last_ms: i64,
 }
 
 pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
-    let (mut no_duration_filesize, mut no_sequence_end, mut no_metadata) = (false, false, false);
+    let (mut no_duration_filesize, mut no_sequence_end, mut no_metadata, mut index) = (false, false, false, false);
     for f in opts.get("flvflags").unwrap_or("").split(['+', '|', ',']).map(str::trim).filter(|f| !f.is_empty()) {
         match f {
             "no_duration_filesize" => no_duration_filesize = true,
@@ -959,9 +988,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
             "no_metadata" => no_metadata = true,
             // The AAC sequence header is always taken from the stream when it is not known.
             "aac_seq_header_detect" => {}
-            "add_keyframe_index" => {
-                return Err(Error::unsupported("flv: the add_keyframe_index flag is not supported"));
-            }
+            "add_keyframe_index" => index = true,
             other => return Err(Error::arg(format!("flv: unknown flvflags value '{other}'"))),
         }
     }
@@ -977,7 +1004,33 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         no_duration_filesize,
         no_sequence_end,
         no_metadata,
+        index: index.then(KeyframeIndex::default),
     }))
+}
+
+/// The numbers behind `datasize`.
+const INDEX_NUMBERS: [&str; 5] =
+    ["videosize", "audiosize", "lasttimestamp", "lastkeyframetimestamp", "lastkeyframelocation"];
+
+/// Move the bytes `[from, to)` of a file `by` bytes towards its end.
+fn move_tail(name: &str, from: u64, to: u64, by: u64) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let path = name.strip_prefix("file:").unwrap_or(name);
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    if !f.metadata()?.is_file() || f.metadata()?.len() != to {
+        return Err(std::io::Error::other("unexpected output size"));
+    }
+    let mut buf = vec![0u8; 4 << 20];
+    let mut end = to;
+    while end > from {
+        let n = (end - from).min(buf.len() as u64) as usize;
+        end -= n as u64;
+        f.seek(SeekFrom::Start(end))?;
+        f.read_exact(&mut buf[..n])?;
+        f.seek(SeekFrom::Start(end + by))?;
+        f.write_all(&buf[..n])?;
+    }
+    f.flush()
 }
 
 fn amf_key(b: &mut Vec<u8>, k: &str) {
@@ -1023,6 +1076,65 @@ impl FlvMuxer {
         self.out.write(&head)?;
         self.out.write(body)?;
         self.out.put_u32be(size + 11)
+    }
+
+    /// Make room for the key frame index in the script tag at the front, and fill it in.
+    fn write_index(&mut self, x: &KeyframeIndex) -> Result<()> {
+        let end = self.out.tell();
+        let n = x.keys.len() as u64;
+        // each of the two arrays grows by a type byte and a double per key frame
+        let grow = n * 18;
+        let number = |v: f64| {
+            let mut b = [0u8; 9];
+            b[1..].copy_from_slice(&v.to_be_bytes());
+            b
+        };
+        let mut b: Vec<u8> = Vec::with_capacity(grow as usize + 64);
+        b.extend(x.keys.iter().flat_map(|k| number((k.0 + grow) as f64)));
+        let between = {
+            // the name of the second array and its marker
+            let mut t = Vec::new();
+            amf_key(&mut t, "times");
+            t.push(10);
+            t.extend_from_slice(&(n as u32).to_be_bytes());
+            t
+        };
+        b.extend_from_slice(&between);
+        b.extend(x.keys.iter().flat_map(|k| number(k.1 as f64 / 1000.0)));
+        b.extend_from_slice(&[0, 0, 9, 0, 0, 9]);
+        let body_len = x.body_len + grow as u32;
+        b.extend_from_slice(&(body_len + 11).to_be_bytes());
+        self.out.flush()?;
+        if grow > 0 {
+            if body_len as usize > MAX_TAG {
+                return Err(Error::arg("flv: too many key frames for an index"));
+            }
+            move_tail(self.out.name(), x.end, end, grow)
+                .map_err(|_| Error::unsupported("flv: add_keyframe_index needs a regular output file"))?;
+        }
+        self.out.seek(x.positions - 4)?;
+        self.out.put_u32be(n as u32)?;
+        self.out.write(&b)?;
+        let last = x.keys.last().copied().unwrap_or((0, 0));
+        let numbers = [
+            (end - x.end) as f64,
+            x.video_size as f64,
+            x.audio_size as f64,
+            x.last_ms as f64 / 1000.0,
+            last.1 as f64 / 1000.0,
+            if n > 0 { (last.0 + grow) as f64 } else { 0.0 },
+        ];
+        let mut at = x.datasize;
+        for (k, v) in numbers.into_iter().enumerate() {
+            self.out.seek(at)?;
+            self.out.write(&v.to_be_bytes())?;
+            // over the name of the next number and its type byte
+            at += 8 + INDEX_NUMBERS.get(k).map_or(0, |name| 2 + name.len() as u64 + 1);
+        }
+        // the script tag is the first one, behind the 13 bytes of the file header
+        self.out.seek(14)?;
+        self.out.write(&body_len.to_be_bytes()[1..])?;
+        self.out.seek(end + grow)
     }
 
     /// Send the codec configuration of track `i` as a sequence header tag.
@@ -1073,6 +1185,9 @@ pub(crate) fn strip_adts(data: &[u8]) -> Option<(Vec<u8>, &[u8])> {
 }
 
 impl Muxer for FlvMuxer {
+    fn time_base(&self, _stream: usize) -> Option<Rational> {
+        Some(Rational::MILLIS)
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         let mut video: Option<&Stream> = None;
         let mut audio: Option<&Stream> = None;
@@ -1146,13 +1261,15 @@ impl Muxer for FlvMuxer {
                     };
                     let rate = match p.sample_rate {
                         44100 => 3,
+                        // (MP3 says its real rate itself)
+                        48000 if fmt == 2 => 3,
                         22050 => 2,
                         11025 => 1,
                         5512 => 0,
                         8000 if matches!(fmt, 7 | 8 | 14) => 0,
                         other => {
                             return Err(Error::unsupported(format!(
-                                "flv: sample rate {other} is not supported for {} (use 44100, 22050 or 11025)",
+                                "FLV does not support sample rate {other}, choose from (44100, 22050, 11025)\nAudio codec {} not compatible with flv",
                                 p.codec_id
                             )))
                         }
@@ -1261,6 +1378,29 @@ impl Muxer for FlvMuxer {
             filesize_at = Some(b.len() - 8);
             count += 1;
         }
+        let mut places = [0usize; 3];
+        if self.index.is_some() {
+            amf_bool(&mut b, "hasVideo", video.is_some());
+            amf_bool(&mut b, "hasKeyframes", true);
+            amf_bool(&mut b, "hasAudio", audio.is_some());
+            amf_bool(&mut b, "hasMetadata", true);
+            amf_bool(&mut b, "canSeekToEnd", true);
+            amf_number(&mut b, "datasize", 0.0);
+            places[0] = b.len() - 8;
+            for name in INDEX_NUMBERS {
+                amf_number(&mut b, name, 0.0);
+            }
+            amf_key(&mut b, "keyframes");
+            b.push(3);
+            for (place, name) in [(1, "filepositions"), (2, "times")] {
+                amf_key(&mut b, name);
+                b.push(10);
+                b.extend_from_slice(&[0; 4]);
+                places[place] = b.len();
+            }
+            b.extend_from_slice(&[0, 0, 9]);
+            count += 12;
+        }
         b[count_at..count_at + 4].copy_from_slice(&count.to_be_bytes());
         b.extend_from_slice(&[0, 0, 9]);
         if !self.no_metadata {
@@ -1268,6 +1408,11 @@ impl Muxer for FlvMuxer {
             self.duration_pos = duration_at.map_or(0, |at| tag_start + 11 + at as u64);
             self.filesize_pos = filesize_at.map_or(0, |at| tag_start + 11 + at as u64);
             self.write_tag(TAG_SCRIPT, 0, &b)?;
+            if let Some(x) = &mut self.index {
+                [x.datasize, x.positions, x.times] = places.map(|p| tag_start + 11 + p as u64);
+                x.body_len = b.len() as u32;
+                x.end = self.out.tell();
+            }
         }
 
         // Sequence headers that are known up front.
@@ -1394,9 +1539,22 @@ impl Muxer for FlvMuxer {
             }
         }
         body.extend_from_slice(&payload);
+        let at = self.out.tell();
         let r = self.write_tag(if video { TAG_VIDEO } else { TAG_AUDIO }, ts, &body);
         self.body = body;
         r?;
+        if let Some(x) = &mut self.index {
+            let size = self.out.tell() - at;
+            if video {
+                x.video_size += size;
+                x.last_ms = x.last_ms.max(ts);
+                if key {
+                    x.keys.push((at, ts));
+                }
+            } else {
+                x.audio_size += size;
+            }
+        }
         self.end_ms = self.end_ms.max(ts + if video { (pts - dts).max(0) } else { 0 } + dur);
         if video {
             self.last_video_ms = ts;
@@ -1411,6 +1569,9 @@ impl Muxer for FlvMuxer {
         {
             let ts = self.last_video_ms;
             self.write_tag(TAG_VIDEO, ts, &[0x17, 2, 0, 0, 0])?;
+        }
+        if let Some(x) = self.index.take().filter(|x| x.end > 0 && self.out.is_seekable()) {
+            self.write_index(&x)?;
         }
         if self.out.is_seekable() && self.duration_pos > 0 && self.filesize_pos > 0 {
             let end = self.out.tell();
@@ -1553,9 +1714,12 @@ mod tests {
         let mut b = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
         b.extend_from_slice(&[9, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0x17]);
         assert!(open(Input::from_memory(b, "m"), &Options::new()).is_err());
-        // unsupported sample rate for MP3
+        // a sample rate FLV has no code for (48 kHz MP3 is written with the code of 44.1 kHz)
         let mut m = create(SharedBuf::default().output(), &Options::new()).unwrap();
         let s = Stream::new(0, CodecParameters::audio(CodecId::Mp3, 48000, 2, SampleFormat::S16), Rational::MILLIS);
+        assert!(m.write_header(&[s], &Metadata::new()).is_ok());
+        let mut m = create(SharedBuf::default().output(), &Options::new()).unwrap();
+        let s = Stream::new(0, CodecParameters::audio(CodecId::Mp3, 32000, 2, SampleFormat::S16), Rational::MILLIS);
         assert!(m.write_header(&[s], &Metadata::new()).is_err());
     }
 

@@ -549,7 +549,8 @@ pub(crate) fn decode_parsed(p: &Parsed) -> Result<VideoFrame> {
             (buf, valid, false)
         }
     };
-    if valid < (rb + 1).min(total) && !(h.interlace && valid > 1) {
+    // half a picture is an error, as it is in ffmpeg (exit status 69)
+    if valid < total {
         return Err(Error::invalid("png: corrupt or missing image data"));
     }
     let fmt = h.pix_fmt(p.trns.is_some());

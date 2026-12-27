@@ -1354,6 +1354,8 @@ pub struct TsDemuxer {
     start_ts: Option<i64>,
     /// Duration known to a wrapper (HLS playlists).
     pub(crate) forced_duration_us: Option<i64>,
+    /// Position of the last packet of the reference stream at or before the seek target.
+    landing: Option<u64>,
     discard_corrupt: bool,
 }
 
@@ -1401,6 +1403,7 @@ impl TsDemuxer {
             duration_us: None,
             start_ts: None,
             forced_duration_us: None,
+            landing: None,
             discard_corrupt,
         };
         d.probe_streams()?;
@@ -1940,12 +1943,16 @@ impl Demuxer for TsDemuxer {
         }
     }
 
+    fn seek_landing(&self) -> Option<u64> {
+        self.landing
+    }
+
     fn seek(&mut self, ts_us: i64) -> Result<()> {
         if !self.input.is_seekable() || self.input.size().is_none() {
             return Err(Error::unsupported("cannot seek in a non-seekable transport stream"));
         }
         let start_ts = self.start_ts.unwrap_or(0);
-        let target = fffmpeg_core::rational::rescale_floor(ts_us, Rational::MICROS, TS_TIME_BASE).max(start_ts);
+        let target = fffmpeg_core::rescale(ts_us, Rational::MICROS, TS_TIME_BASE).max(start_ts);
         // Reference stream: the first video stream, else the first stream with timestamps.
         let ref_es = self
             .es
@@ -1956,6 +1963,7 @@ impl Demuxer for TsDemuxer {
         let ref_stream = self.es[ref_es].stream;
         let pid = self.es_pids[ref_es];
         let mut best: Option<u64> = None;
+        self.landing = None;
         for back in [0i64, 90000, 4 * 90000, 16 * 90000, 64 * 90000, i64::MAX / 4] {
             let from_ts = target.saturating_sub(back);
             let pos = if from_ts <= start_ts { self.data_start } else { self.find_pos(from_ts, pid) };
@@ -1967,6 +1975,9 @@ impl Demuxer for TsDemuxer {
                     }
                     if p.dts_or_pts().is_some_and(|t| t > target) {
                         break 'scan;
+                    }
+                    if p.pos.is_some() {
+                        self.landing = p.pos;
                     }
                     if p.key && p.pos.is_some() && p.pts_or_dts().is_some_and(|t| t <= target) {
                         best = p.pos;

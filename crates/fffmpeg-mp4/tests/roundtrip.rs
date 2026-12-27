@@ -445,7 +445,7 @@ fn pcm_flavours() {
         pcm_roundtrip(codec, 2, &[("mov", "1")]).unwrap();
         // not storable in plain mp4: must be refused with a clear message
         let err = pcm_roundtrip(codec, 2, &[]).unwrap_err();
-        assert!(err.contains(codec.name()) && err.contains("mp4"), "{err}");
+        assert!(err.contains(codec.name()) && err.contains("not currently supported in container"), "{err}");
     }
 }
 
@@ -665,7 +665,7 @@ fn rejects_unsupported_codecs_and_bad_options() {
         Stream::new(0, CodecParameters::audio(CodecId::Vorbis, 44100, 2, SampleFormat::F32), Rational::new(1, 44100));
     let mut m = Mp4Muxer::new(Output::memory(), &Options::new()).unwrap();
     let e = m.write_header(&[st], &Metadata::new()).unwrap_err().to_string();
-    assert!(e.contains("vorbis") && e.contains("mp4"), "{e}");
+    assert!(e.contains("vorbis") && e.contains("not currently supported in container"), "{e}");
     let mut o = Options::new();
     o.set("movflags", "+nonsense");
     assert!(Mp4Muxer::new(Output::memory(), &o).is_err());

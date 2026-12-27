@@ -104,7 +104,11 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     }
     let spf = if rate >= 32000 { 1152 } else { 576 };
     let (min_kbps, max_kbps) = if rate >= 32000 { (32, 320) } else { (8, 160) };
-    let requested = if cfg.params.bit_rate > 0 { cfg.params.bit_rate } else { 128_000 };
+    let requested = if cfg.params.bit_rate > 0 {
+        cfg.params.bit_rate
+    } else {
+        crate::mp3enc::default_bit_rate(cfg.params.sample_rate, cfg.params.channels)
+    };
     let wanted = ((requested + 500) / 1000).clamp(min_kbps, max_kbps) as u32;
     let (kbps, brate) = BITRATES
         .iter()

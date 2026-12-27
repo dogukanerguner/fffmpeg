@@ -363,7 +363,9 @@ fn packet_timing_and_padding() {
     for (k, p) in e.packets.iter().enumerate() {
         assert_eq!(p.pts, Some(k as i64 * 1024 - 1024));
         assert_eq!(p.dts, p.pts);
-        assert_eq!(p.duration, 1024);
+        // the last one says how much of it is sound, as ffmpeg's encoder does
+        let last = k + 1 == e.packets.len();
+        assert_eq!(p.duration, if last { n as i64 % 1024 } else { 1024 });
         assert_eq!(p.time_base, Rational::new(1, sr as i64));
         assert!(p.key);
         assert!(!p.data.is_empty() && p.data.len() * 8 <= 6144 * 2);
@@ -373,7 +375,7 @@ fn packet_timing_and_padding() {
     assert_eq!(e.packets[0].pts, Some(-23));
     assert_eq!(e.packets[1].pts, Some(0));
     let last = e.packets.last().unwrap();
-    assert_eq!(last.pts.unwrap() + last.duration, ((e.packets.len() as i64 - 1) * 1024 * 1000 + 22050) / 44100);
+    assert_eq!(last.pts.unwrap() + last.duration, (n as i64 * 1000 + 22050) / 44100);
     assert_eq!(last.time_base, Rational::new(1, 1000));
 }
 

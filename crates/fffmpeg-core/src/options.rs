@@ -48,8 +48,26 @@ mod usage {
         ACTIVE.store(!g.is_empty(), Ordering::Relaxed);
     }
 
+    thread_local! {
+        /// The keys looked at while [`record`] runs on this thread.
+        static RECORD: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Run `f` and return the names of all options it looked at on this thread; `None` in
+    /// place of the names when it walked a whole dictionary.
+    pub fn record<T>(f: impl FnOnce() -> T) -> (T, Option<Vec<String>>) {
+        RECORD.with(|r| *r.borrow_mut() = Some(Vec::new()));
+        let out = f();
+        (out, RECORD.with(|r| r.borrow_mut().take()))
+    }
+
     #[inline]
     pub fn read(key: &str) {
+        RECORD.with(|r| {
+            if let Some(v) = r.borrow_mut().as_mut() {
+                v.push(key.to_string());
+            }
+        });
         if ACTIVE.load(Ordering::Relaxed) {
             mark(|name| name == key);
         }
@@ -57,6 +75,7 @@ mod usage {
 
     #[inline]
     pub fn read_all(keys: &[(String, String)]) {
+        RECORD.with(|r| *r.borrow_mut() = None);
         if ACTIVE.load(Ordering::Relaxed) {
             mark(|name| keys.iter().any(|(k, _)| k == name));
         }
@@ -80,7 +99,7 @@ mod usage {
     }
 }
 
-pub use usage::{unread as unread_options, watch as watch_options};
+pub use usage::{record as record_options, unread as unread_options, watch as watch_options};
 
 impl Options {
     pub fn new() -> Self {

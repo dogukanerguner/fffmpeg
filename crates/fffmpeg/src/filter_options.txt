@@ -1,0 +1,205 @@
+acompressor level_in mode threshold ratio attack release makeup knee link detection level_sc mix
+acopy
+acrossfade inputs/n nb_samples/ns duration/d overlap/o curve1/c1 curve2/c2
+adelay delays all
+aecho in_gain out_gain delays decays
+aevalsrc exprs nb_samples/n sample_rate/s duration/d channel_layout/c
+afade type/t start_sample/ss nb_samples/ns start_time/st duration/d curve/c silence unity
+afftdn noise_reduction/nr noise_floor/nf noise_type/nt band_noise/bn residual_floor/rf track_noise/tn track_residual/tr output_mode/om adaptivity/ad floor_offset/fo noise_link/nl band_multiplier/bm sample_noise/sn gain_smooth/gs
+aformat sample_fmts/f sample_rates/r channel_layouts/cl
+agate level_in mode range threshold ratio attack release makeup knee detection link level_sc
+alimiter level_in level_out limit attack release asc asc_level level latency
+allpass frequency/f width_type/t width/w mix/m channels/c normalize/n order/o transform/a precision/r
+aloop loop size start time
+alphaextract
+alphamerge eof_action shortest repeatlast ts_sync_mode
+amerge inputs layout_mode
+ametadata mode key value function expr file direct
+amix inputs duration dropout_transition weights normalize
+amovie filename format_name/f stream_index/si seek_point/sp streams/s loop discontinuity dec_threads format_opts
+anoisesrc sample_rate/r amplitude/a duration/d color/colour/c seed/s nb_samples/n density
+anull
+anullsrc channel_layout/cl sample_rate/r nb_samples/n duration/d
+apad packet_size pad_len whole_len pad_dur whole_dur
+aphaser in_gain out_gain delay decay speed type
+aresample sample_rate isr/in_sample_rate osr out_sample_rate isf/in_sample_fmt osf out_sample_fmt tsf/internal_sample_fmt ichl/in_chlayout ochl out_chlayout uchl/used_chlayout clev/center_mix_level slev surround_mix_level lfe_mix_level rmvol/rematrix_volume rematrix_maxval flags/swr_flags dither_scale dither_method filter_size phase_shift linear_interp exact_rational cutoff/resample_cutoff resampler precision cheby min_comp min_hard_comp comp_duration max_soft_comp async first_pts matrix_encoding filter_type kaiser_beta output_sample_bits
+areverse
+aselect expr/e outputs/n
+asetnsamples nb_out_samples/n pad/p
+asetpts expr
+asetrate sample_rate/r
+asettb expr/tb
+asoftclip type threshold output param oversample
+asplit outputs
+astats length metadata reset measure_perchannel measure_overall
+atempo tempo
+atrim start/starti end/endi start_pts end_pts duration/durationi start_sample end_sample
+avectorscope mode/m rate/r size/s rc gc bc ac rf gf bf af zoom draw scale swap mirror
+avgblur sizeX planes sizeY
+bandpass frequency/f width_type/t width/w csg mix/m channels/c normalize/n transform/a precision/r blocksize/b
+bandreject frequency/f width_type/t width/w mix/m channels/c normalize/n transform/a precision/r blocksize/b
+bass frequency/f width_type/t width/w gain/g poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
+bbox min_val
+biquad a0 a1/a2/b0/b1/b2 mix/m channels/c normalize/n transform/a precision/r blocksize/b
+blackdetect d/black_min_duration picture_black_ratio_th/pic_th pixel_black_th/pix_th alpha
+blackframe amount threshold/thresh
+blend c0_mode c1_mode c2_mode c3_mode all_mode c0_expr c1_expr c2_expr c3_expr all_expr c0_opacity c1_opacity c2_opacity c3_opacity all_opacity eof_action shortest repeatlast ts_sync_mode
+boxblur luma_radius/lr luma_power/lp chroma_radius/cr chroma_power/cp alpha_radius/ar alpha_power/ap
+bwdif mode parity deint
+channelmap map channel_layout
+channelsplit channel_layout channels
+chorus in_gain out_gain delays decays speeds depths
+chromakey color similarity blend yuv
+chromashift cbh cbv crh crv edge
+colorbalance rs gs bs rm gm bm rh gh bh pl
+colorchannelmixer rr rg rb ra gr gg gb ga br bg bb ba ar ag ab aa pc pa
+colorize hue saturation lightness mix
+colorkey color similarity blend
+colorlevels rimin gimin bimin aimin rimax gimax bimax aimax romin gomin bomin aomin romax gomax bomax aomax preserve
+colormatrix src dst
+colortemperature temperature mix pl
+compand attacks decays points soft-knee gain volume delay
+concat n v a unsafe
+convolution 0m 1m 2m 3m 0rdiv 1rdiv 2rdiv 3rdiv 0bias 1bias 2bias 3bias 0mode 1mode 2mode 3mode
+copy
+crop out_w/w out_h/h x y keep_aspect exact
+cropdetect limit round reset skip reset_count max_outliers mode high low mv_threshold
+crystalizer i c
+curves preset master/m red/r green/g blue/b all psfile plot interp
+dcshift shift limitergain
+deflate threshold0 threshold1 threshold2 threshold3
+delogo x y w h show
+despill type mix expand red green blue brightness alpha
+dilation coordinates threshold0 threshold1 threshold2 threshold3
+doubleweave first_field
+drawbox x y width/w height/h color/c thickness/t replace box_source
+drawgrid x y width/w height/h color/c thickness/t replace
+dynaudnorm framelen/f gausssize/g peak/p maxgain/m targetrms/r coupling/n correctdc/c altboundary/b compress/s threshold/t channels/h overlap/o curve/v
+ebur128 video size meter framelog metadata peak dualmono panlaw target gauge scale integrated range lra_low lra_high sample_peak true_peak
+edgedetect high low mode planes
+eq contrast brightness saturation gamma gamma_r gamma_g gamma_b gamma_weight eval
+equalizer frequency/f width_type/t width/w gain/g mix/m channels/c normalize/n transform/a precision/r blocksize/b
+erosion coordinates threshold0 threshold1 threshold2 threshold3
+extractplanes planes
+extrastereo m c
+fade type/t start_frame/s nb_frames/n alpha start_time/st duration/d color/c
+field type
+fillborders left right top bottom mode color
+firequalizer gain gain_entry delay accuracy wfunc fixed multi zero_phase scale dumpfile dumpscale fft2 min_phase
+flanger delay depth regen width speed shape phase interp
+format pix_fmts color_spaces color_ranges alpha_modes
+fps fps start_time round eof_action
+framerate fps interp_start interp_end scene flags
+framestep step
+freezedetect n/noise d/duration
+gblur sigma steps planes sigmaV
+geq lum_expr/lum cb_expr/cb cr_expr/cr alpha_expr/a red_expr/r green_expr/g blue_expr/b interpolation/i
+haas level_in level_out side_gain middle_source middle_phase left_delay left_balance left_gain left_phase right_delay right_balance right_gain right_phase
+haldclut clut interp eof_action shortest repeatlast ts_sync_mode
+hflip
+highpass frequency/f width_type/t width/w poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
+highshelf frequency/f width_type/t width/w gain/g poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
+histeq strength intensity antibanding
+hqdn3d luma_spatial chroma_spatial luma_tmp chroma_tmp
+hstack inputs shortest
+hue h s H b
+idet intl_thres prog_thres rep_thres half_life analyze_interlaced_flag
+il luma_mode/l chroma_mode/c alpha_mode/a luma_swap/ls chroma_swap/cs alpha_swap/as
+inflate threshold0 threshold1 threshold2 threshold3
+interlace scan lowpass
+interleave nb_inputs/n duration
+join inputs channel_layout map
+kirsch planes scale delta
+lagfun decay planes
+lenscorrection cx cy k1 k2 i fc
+limiter min max planes
+loop loop size start time
+loudnorm I/i LRA/lra TP/tp measured_I/measured_i measured_LRA/measured_lra measured_TP/measured_tp measured_thresh offset linear dual_mono print_format stats_file
+lowpass frequency/f width_type/t width/w poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
+lowshelf frequency/f width_type/t width/w gain/g poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
+lumakey threshold tolerance softness
+lut c0 c1 c2 c3 y u v r g b a
+lut3d file clut interp
+lutrgb c0 c1 c2 c3 y u v r g b a
+lutyuv c0 c1 c2 c3 y u v r g b a
+maskedclamp undershoot overshoot planes
+maskedmax planes
+maskedmerge planes
+maskedmin planes
+maskedthreshold threshold planes mode
+median radius planes radiusV percentile
+metadata mode key value function expr file direct
+minterpolate fps mi_mode mc_mode me_mode me mb_size search_param vsbmc scd scd_threshold
+monochrome cb cr size high
+movie filename format_name/f stream_index/si seek_point/sp streams/s loop discontinuity dec_threads format_opts
+mpdecimate max keep hi lo frac
+negate components negate_alpha
+noformat pix_fmts color_spaces color_ranges alpha_modes
+noise all_seed all_strength/alls all_flags/allf c0_seed c0_strength/c0s c0_flags/c0f c1_seed c1_strength/c1s c1_flags/c1f c2_seed c2_strength/c2s c2_flags/c2f c3_seed c3_strength/c3s c3_flags/c3f
+normalize blackpt whitept smoothing independence strength
+null
+overlay x y eof_action eval shortest format repeatlast alpha eof_action shortest repeatlast ts_sync_mode
+pad width/w height/h x y color eval aspect
+palettegen max_colors reserve_transparent transparency_color stats_mode
+paletteuse dither bayer_scale diff_mode new alpha_threshold debug_kdtree
+pan args
+premultiply planes inplace
+prewitt planes scale delta
+psnr stats_file/f stats_version output_max eof_action shortest repeatlast ts_sync_mode
+reverse
+rgbashift rh rv gh gv bh bv ah av edge
+roberts planes scale delta
+rotate angle/a out_w/ow out_h/oh fillcolor/c bilinear
+scale w/width h/height flags interl size/s in_color_matrix out_color_matrix in_range out_range in_chroma_loc out_chroma_loc in_primaries out_primaries in_transfer out_transfer in_v_chr_pos in_h_chr_pos out_v_chr_pos out_h_chr_pos force_original_aspect_ratio force_divisible_by reset_sar param0 param1 eval sws_flags param0 param1 srcw srch dstw dsth src_format dst_format src_range dst_range gamma src_v_chr_pos src_h_chr_pos dst_v_chr_pos dst_h_chr_pos sws_dither alphablend threads intent eof_action shortest repeatlast ts_sync_mode
+scale2ref w/width h/height flags interl size/s in_color_matrix out_color_matrix in_range out_range in_chroma_loc out_chroma_loc in_primaries out_primaries in_transfer out_transfer in_v_chr_pos in_h_chr_pos out_v_chr_pos out_h_chr_pos force_original_aspect_ratio force_divisible_by reset_sar param0 param1 eval sws_flags param0 param1 srcw srch dstw dsth src_format dst_format src_range dst_range gamma src_v_chr_pos src_h_chr_pos dst_v_chr_pos dst_h_chr_pos sws_dither alphablend threads intent
+scdet threshold/t sc_pass/s
+scharr planes scale delta
+select expr/e outputs/n
+separatefields
+setdar dar/ratio/r max
+setpts expr strip_fps
+setsar sar/ratio/r max
+settb expr/tb
+showfreqs size/s rate/r mode ascale fscale win_size win_func overlap averaging colors cmode minamp data channels
+showinfo checksum udu_sei_as_ascii
+showspectrum size/s slide mode color scale fscale saturation win_func orientation overlap gain data rotation start stop fps legend drange limit opacity
+showspectrumpic size/s mode color scale fscale saturation win_func orientation gain legend rotation start stop drange limit opacity
+showvolume rate/r b w h f c t v dm dmc o s p m ds
+showwaves size/s mode n rate/r split_channels colors scale draw
+showwavespic size/s split_channels colors scale draw filter
+shuffleframes mapping
+shuffleplanes map0 map1 map2 map3
+signalstats stat out c/color
+silencedetect n/noise d/duration mono/m
+silenceremove start_periods start_duration start_threshold start_silence start_mode stop_periods stop_duration stop_threshold stop_silence stop_mode detection window timestamp
+sine frequency/f beep_factor/b sample_rate/r duration/d samples_per_frame
+smartblur luma_radius/lr luma_strength/ls luma_threshold/lt chroma_radius/cr chroma_strength/cs chroma_threshold/ct alpha_radius/ar alpha_strength/as alpha_threshold/at
+sobel planes scale delta
+split outputs
+ssim stats_file/f eof_action shortest repeatlast ts_sync_mode
+stereotools level_in level_out balance_in balance_out softclip mutel muter phasel phaser mode slev sbal mlev mpan base delay sclevel phase bmode_in bmode_out
+stereowiden delay feedback crossfeed drymix
+superequalizer 1b 2b 3b 4b 5b 6b 7b 8b 9b 10b 11b 12b 13b 14b 15b 16b 17b 18b
+swapuv
+tblend c0_mode c1_mode c2_mode c3_mode all_mode c0_expr c1_expr c2_expr c3_expr all_expr c0_opacity c1_opacity c2_opacity c3_opacity all_opacity
+thumbnail n log
+tile layout nb_frames margin padding color overlap init_padding
+tmix frames weights scale planes
+tpad start stop start_mode stop_mode start_duration stop_duration color
+transpose dir passthrough
+treble frequency/f width_type/t width/w gain/g poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
+tremolo f d
+trim start/starti end/endi start_pts end_pts duration/durationi start_frame end_frame
+unsharp luma_msize_x/lx luma_msize_y/ly luma_amount/la chroma_msize_x/cx chroma_msize_y/cy chroma_amount/ca alpha_msize_x/ax alpha_msize_y/ay alpha_amount/aa
+vflip
+vfrdet
+vibrato f d
+vignette angle/a x0 y0 mode eval dither aspect
+volume volume precision eval replaygain replaygain_preamp replaygain_noclip
+volumedetect
+vstack inputs shortest
+weave first_field
+xfade transition duration offset expr
+xstack inputs layout grid shortest fill
+yadif mode parity deint
+zoompan zoom/z x y d s fps

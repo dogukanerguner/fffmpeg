@@ -217,7 +217,7 @@ fn open_concat(url: &str, list: &str, options: &Options) -> Result<Input> {
 
 /// Is this URL the standard input / output pipe?
 pub fn is_pipe_url(url: &str) -> bool {
-    matches!(url, "-" | "pipe:" | "pipe:0" | "pipe:1" | "/dev/stdin" | "/dev/stdout")
+    matches!(url, "-" | "pipe:" | "fd:" | "pipe:0" | "pipe:1" | "/dev/stdin" | "/dev/stdout")
 }
 
 /// Is this URL a byte stream rather than a named local file: the standard pipes, or a URL
@@ -241,7 +241,7 @@ impl Input {
     /// the protocol handler. Local files ignore them.
     pub fn open_with(url: &str, options: &Options) -> Result<Input> {
         if is_pipe_url(url) {
-            return Ok(Input::from_reader(Box::new(io::stdin()), "pipe:0"));
+            return Ok(Input::from_reader(Box::new(io::stdin()), if url == "-" { "fd:" } else { "pipe:0" }));
         }
         if let Some(list) = strip_scheme(url, "concat") {
             return open_concat(url, list, options);
@@ -253,9 +253,7 @@ impl Input {
             };
             return match handler {
                 Some(open) => open(url, options),
-                None => {
-                    Err(Error::unsupported(format!("{url}: the '{scheme}' protocol is not available in this build")))
-                }
+                None => Err(Error::not_found(format!("{url}: the '{scheme}' protocol is not available in this build"))),
             };
         }
         let path = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(url);
@@ -764,6 +762,8 @@ pub struct Output {
     end: u64,
     seekable: bool,
     name: String,
+    /// Told how long the output is, see [`Output::meter`].
+    meter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Output {
@@ -787,7 +787,7 @@ impl Output {
             };
             return match handler {
                 Some(open) => open(url, options),
-                None => Err(Error::unsupported(format!(
+                None => Err(Error::not_found(format!(
                     "{url}: the '{scheme}' protocol is not available for output in this build"
                 ))),
             };
@@ -800,6 +800,7 @@ impl Output {
                 end: 0,
                 seekable: false,
                 name: "pipe:1".into(),
+                meter: None,
             });
         }
         let path = url.strip_prefix("file:").unwrap_or(url);
@@ -811,21 +812,29 @@ impl Output {
             end: 0,
             seekable,
             name: url.to_string(),
+            meter: None,
         })
     }
 
     /// In-memory output; retrieve the bytes with [`Output::into_memory`].
     pub fn memory() -> Output {
-        Output { sink: Sink::Mem(Cursor::new(Vec::new())), pos: 0, end: 0, seekable: true, name: "memory".into() }
+        Output {
+            sink: Sink::Mem(Cursor::new(Vec::new())),
+            pos: 0,
+            end: 0,
+            seekable: true,
+            name: "memory".into(),
+            meter: None,
+        }
     }
 
     pub fn from_writer(w: Box<dyn Write + Send>, name: &str) -> Output {
-        Output { sink: Sink::Stream(w), pos: 0, end: 0, seekable: false, name: name.to_string() }
+        Output { sink: Sink::Stream(w), pos: 0, end: 0, seekable: false, name: name.to_string(), meter: None }
     }
 
     /// Discards everything. For muxers that manage their own files (image sequences, HLS).
     pub fn null(name: &str) -> Output {
-        Output { sink: Sink::Null, pos: 0, end: 0, seekable: false, name: name.to_string() }
+        Output { sink: Sink::Null, pos: 0, end: 0, seekable: false, name: name.to_string(), meter: None }
     }
 
     pub fn name(&self) -> &str {
@@ -846,6 +855,10 @@ impl Output {
     pub fn len(&self) -> u64 {
         self.end
     }
+    /// A counter that follows [`Output::len`], for whoever is not the one that writes.
+    pub fn meter(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.meter.get_or_insert_with(Default::default).clone()
+    }
     pub fn is_empty(&self) -> bool {
         self.end == 0
     }
@@ -860,6 +873,9 @@ impl Output {
         self.pos += data.len() as u64;
         if self.pos > self.end {
             self.end = self.pos;
+            if let Some(m) = &self.meter {
+                m.store(self.end, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -1056,7 +1072,7 @@ mod tests {
         assert!(is_stream_url("-") && is_stream_url("pipe:0") && is_stream_url("unix:/x") && !is_stream_url("x.png"));
         // No handler: a clear error instead of creating a file named like the URL.
         let err = Output::create("nosuchproto://host/x").err().unwrap();
-        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(matches!(err, Error::NotFound(_)), "{err}");
     }
     #[test]
     fn output_mem() {

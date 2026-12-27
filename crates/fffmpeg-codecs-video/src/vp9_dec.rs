@@ -69,7 +69,8 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
 /// SMPTE 240 and sRGB have no FFFmpeg equivalent and stay unspecified.
 fn matrix(color_space: u8) -> ColorMatrix {
     match color_space {
-        1 | 3 => ColorMatrix::Bt601,
+        1 => ColorMatrix::Bt601,
+        3 => ColorMatrix::Smpte170m,
         2 => ColorMatrix::Bt709,
         5 => ColorMatrix::Bt2020,
         _ => ColorMatrix::Unspecified,

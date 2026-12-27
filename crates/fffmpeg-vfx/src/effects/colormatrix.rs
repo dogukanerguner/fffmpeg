@@ -79,7 +79,7 @@ fn coefficients(src: usize, dst: usize) -> [i32; 6] {
 fn mode_of(m: ColorMatrix) -> Option<i64> {
     match m {
         ColorMatrix::Bt709 => Some(0),
-        ColorMatrix::Bt601 => Some(2),
+        ColorMatrix::Bt601 | ColorMatrix::Smpte170m => Some(2),
         ColorMatrix::Bt2020 => Some(4),
         ColorMatrix::Unspecified => None,
     }

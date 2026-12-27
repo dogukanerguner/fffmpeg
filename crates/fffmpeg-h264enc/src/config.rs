@@ -830,7 +830,8 @@ impl Params {
         p.transfer = if c.transfer == 0 { 2 } else { c.transfer };
         p.matrix = match c.matrix {
             ColorMatrix::Bt709 => 1,
-            ColorMatrix::Bt601 => 6,
+            ColorMatrix::Bt601 => 5,
+            ColorMatrix::Smpte170m => 6,
             ColorMatrix::Bt2020 => 9,
             ColorMatrix::Unspecified => 2,
         };

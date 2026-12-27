@@ -106,6 +106,11 @@ impl VfrDet {
 }
 
 impl VideoFilter for VfrDet {
+    fn configure(&mut self, input: &fffmpeg_core::LinkInfo) -> Result<fffmpeg_core::LinkInfo> {
+        // The reference prints the summary of an unused instance first.
+        flog::info("vfrdet", &self.summary());
+        Ok(input.clone())
+    }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         if let Some(pts) = frame.pts {
             if let Some(prev) = self.prev_pts {

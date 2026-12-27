@@ -21,6 +21,7 @@ pub mod probe;
 pub mod segmux;
 #[cfg(feature = "vfx")]
 pub mod subs;
+pub mod timing;
 pub mod vsync;
 
 pub use fffmpeg_core as core;
@@ -103,7 +104,7 @@ fn hls_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpe
 #[cfg(feature = "hls")]
 fn net_log(level: u8, msg: &str) {
     if log::enabled(level) {
-        eprintln!("{msg}");
+        log::raw(level, &format!("{msg}\n"));
     }
 }
 

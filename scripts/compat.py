@@ -569,6 +569,17 @@ def evaluate(tools, case, ra, rb):
     return "PASS", "", []
 
 
+def read_known(path):
+    """The ids in a list of known failures with the reason behind each `#`."""
+    known = {}
+    if os.path.exists(path):
+        for line in open(path):
+            id_, _, why = line.partition("#")
+            if id_.strip():
+                known[id_.strip()] = why.strip()
+    return known
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fffmpeg", default=os.path.join(ROOT, "target", "release", "fffmpeg"))
@@ -677,23 +688,22 @@ def main():
                     "script": c.script, "rc": [ra["rc"], rb["rc"]]} for c, s, k, m, ra, rb in results],
                   open(args.json, "w"), indent=1)
     failed = sorted(c.id for c, s, *_ in results if s != "PASS")
-    def listed(path):
-        if not os.path.exists(path):
-            return set()
-        return {l.strip() for l in open(path) if l.strip() and not l.startswith("#")}
-
-    if args.write_known and args.no_x264:
-        with open(KNOWN_NO_X264, "w") as f:
-            f.write("# Corpus cases that fail in a build without libx264 (FFFMPEG_NO_X264=1, the prebuilt binaries)\n"
-                    "# on top of known_failures.txt. Regenerate with: scripts/compat.py --no-x264 --write-known.\n")
-            f.write("".join(i + "\n" for i in failed if i not in listed(KNOWN)))
+    known = read_known(KNOWN)
+    if args.no_x264:
+        extra = read_known(KNOWN_NO_X264)
+        if args.write_known:
+            with open(KNOWN_NO_X264, "w") as f:
+                f.write("# Corpus cases that differ from ffmpeg only in a build without libx264 (FFFMPEG_NO_X264=1, as\n"
+                        "# the prebuilt binaries are), on top of known_failures.txt, and why.\n"
+                        "# `python3 scripts/compat.py --no-x264 --write-known` rewrites the list and keeps the reasons.\n")
+                f.write("".join(f"{i}  # {extra.get(i) or 'reason not known yet'}\n" for i in failed if i not in known))
+        known = {**known, **extra}
     elif args.write_known:
         with open(KNOWN, "w") as f:
-            f.write("# Corpus cases that are known to differ from ffmpeg (scripts/compat.py --check ignores them).\n"
-                    "# Regenerate with: python3 scripts/compat.py --write-known. Reasons are in docs/COMPAT.md.\n")
-            f.write("".join(i + "\n" for i in failed))
+            f.write("# Corpus cases that are known to differ from ffmpeg, and why (scripts/compat.py --check ignores them).\n"
+                    "# `python3 scripts/compat.py --write-known` rewrites the list and keeps the reasons.\n")
+            f.write("".join(f"{i}  # {known.get(i) or 'reason not known yet'}\n" for i in failed))
     if args.check:
-        known = listed(KNOWN) | (listed(KNOWN_NO_X264) if args.no_x264 else set())
         new = [i for i in failed if i not in known]
         fixed = [c.id for c, s, *_ in results if s == "PASS" and c.id in known]
         if fixed:

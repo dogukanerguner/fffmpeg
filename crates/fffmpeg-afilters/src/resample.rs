@@ -775,7 +775,30 @@ struct AResample {
     downmix: Option<[f32; 3]>,
     first_pts: Option<i64>,
     forced_first_pts: Option<i64>,
+    /// `async` & co: make the samples fit their timestamps.
+    sync: Option<Sync>,
+    /// Input samples seen (with those put in, without those left out).
+    fed: i64,
+    /// Timestamp of the first input sample, in input samples.
+    origin: Option<i64>,
+    /// Input samples still to be left out.
+    drop: usize,
+    /// Output samples sent.
+    sent: i64,
     done: bool,
+}
+
+/// How samples are made to fit their timestamps, all in seconds (see ffmpeg-resampler(1)).
+#[derive(Clone, Copy, Debug)]
+struct Sync {
+    /// Differences up to this are left alone.
+    min_comp: f64,
+    /// Above this, silence goes in or samples are left out at once.
+    min_hard_comp: f64,
+    /// Over which time a smaller difference is spread ...
+    duration: f64,
+    /// ... and by which part of its length the audio may be stretched for it at most.
+    max_soft_comp: f64,
 }
 
 /// The stages of a running conversion.
@@ -890,6 +913,28 @@ fn make_aresample(o: &Options) -> Result<Box<dyn Filter>> {
         Some(_) => Some(o.int(&["first_pts"], 0)?),
         None => None,
     };
+    let amount = o.num(&["async"], 0.0)?;
+    let min_comp = match o.raw(&["min_comp"]) {
+        Some(_) => o.num_in(&["min_comp"], 0.0, 0.0, f32::MAX as f64)?,
+        None if amount > 0.0 => 0.001,
+        None => f32::MAX as f64,
+    };
+    let mut max_soft_comp = o.num(&["max_soft_comp"], 0.0)?.abs();
+    // samples per second, turned into a part of the length when the rate is known
+    if amount > 1.0 {
+        max_soft_comp = -amount;
+    }
+    if min_comp < f32::MAX as f64 {
+        if max_soft_comp != 0.0 && matches!(f.cfg, EngineConfig::Fff(_)) {
+            return Err(Error::arg("aresample: resampler=fff cannot stretch audio (async > 1, max_soft_comp)"));
+        }
+        f.sync = Some(Sync {
+            min_comp,
+            min_hard_comp: o.num_in(&["min_hard_comp"], 0.1, 0.0, i32::MAX as f64)?,
+            duration: o.num_in(&["comp_duration"], 1.0, 0.0, i32::MAX as f64)?,
+            max_soft_comp,
+        });
+    }
     Ok(Box::new(f))
 }
 
@@ -991,6 +1036,11 @@ impl AResample {
             downmix: None,
             first_pts: None,
             forced_first_pts: None,
+            sync: None,
+            fed: 0,
+            origin: None,
+            drop: 0,
+            sent: 0,
             done: false,
         }
     }
@@ -1176,84 +1226,100 @@ impl AResample {
         }
     }
 
-    fn output_count(rs: &Engine) -> i64 {
-        match rs {
-            Engine::S16(r) => r.output_count(),
-            Engine::F32(r) => r.output_count(),
-            Engine::F64(r) => r.output_count(),
-            Engine::Fff(r) => r.output_count(),
+    /// Compare the timestamp of a frame with the samples there have been, do what the
+    /// options say about a difference, and convert the frame.
+    fn push_timed(&mut self, mut a: AudioFrame, out: &mut FilterOutput) -> Result<()> {
+        let rate = self.in_rate.max(1) as i64;
+        let unit = |r: u32| fffmpeg_core::Rational::new(1, r.max(1) as i64);
+        if let Some(at) = a.pts.map(|p| fffmpeg_core::rescale(p, a.time_base, unit(self.in_rate))) {
+            let begins = self.origin.is_none();
+            let origin = *self.origin.get_or_insert_with(|| match self.forced_first_pts {
+                Some(p) => fffmpeg_core::rescale(p, unit(self.rate), unit(self.in_rate)),
+                None => at,
+            });
+            let stretched = match self.st.as_ref().and_then(|s| s.rs.as_ref()) {
+                Some(Engine::S16(r)) => r.compensated(),
+                Some(Engine::F32(r)) => r.compensated(),
+                Some(Engine::F64(r)) => r.compensated(),
+                _ => 0.0,
+            } * self.in_rate as f64
+                / self.rate.max(1) as f64;
+            let gap = at - origin - self.fed - stretched.round() as i64;
+            let seconds = gap as f64 / rate as f64;
+            let forced = begins && self.forced_first_pts.is_some();
+            match self.sync {
+                _ if gap == 0 => {}
+                // Broken timestamps can say anything: this is a new start, not a pause.
+                sync if (forced || sync.is_some()) && gap.abs() > 3600 * rate => self.origin = Some(origin + gap),
+                sync if forced
+                    || sync.is_some_and(|s| seconds.abs() > s.min_comp && seconds.abs() > s.min_hard_comp) =>
+                {
+                    self.fed += gap;
+                    if gap > 0 {
+                        let n = (gap as usize).saturating_sub(self.drop);
+                        self.drop = self.drop.saturating_sub(gap as usize);
+                        if n > 0 {
+                            let mut quiet = AudioFrame::silence(a.format(), a.channels(), n, a.sample_rate);
+                            quiet.channel_mask = a.channel_mask;
+                            quiet.downmix = a.downmix;
+                            quiet.int_gain = a.int_gain;
+                            self.convert(quiet, out)?;
+                        }
+                    } else {
+                        self.drop += (-gap) as usize;
+                    }
+                }
+                Some(s) if seconds.abs() > s.min_comp => {
+                    let most = if s.max_soft_comp < 0.0 { -s.max_soft_comp / rate as f64 } else { s.max_soft_comp };
+                    let distance = (s.duration * self.rate as f64) as i64;
+                    let extra = (seconds.clamp(-most, most) * distance as f64) as i64;
+                    if extra != 0 {
+                        let internal = self.st.as_ref().map_or(Internal::F32, |s| s.internal);
+                        if self.st.as_ref().is_some_and(|s| s.rs.is_none()) {
+                            let engine = self.make_engine(internal)?;
+                            if let Some(st) = &mut self.st {
+                                st.rs = Some(engine);
+                            }
+                        }
+                        match self.st.as_mut().and_then(|s| s.rs.as_mut()) {
+                            Some(Engine::S16(r)) => r.compensate(extra, distance),
+                            Some(Engine::F32(r)) => r.compensate(extra, distance),
+                            Some(Engine::F64(r)) => r.compensate(extra, distance),
+                            _ => {}
+                        }
+                    }
+                }
+                // too small to do something about
+                Some(_) => {}
+                // the output has the gap too
+                None => self.origin = Some(origin + gap),
+            }
+            if self.sync.is_none() && !begins && gap != 0 {
+                let d = fffmpeg_core::rescale(gap, unit(self.in_rate), unit(self.rate));
+                self.first_pts = self.first_pts.map(|p| p + d);
+            }
         }
+        self.fed += a.samples() as i64;
+        if self.drop > 0 {
+            let n = self.drop.min(a.samples());
+            self.drop -= n;
+            if n == a.samples() {
+                return Ok(());
+            }
+            a = a.part(n, a.samples() - n);
+        }
+        self.convert(a, out)
     }
 
-    /// Send on `data`: consecutive output blocks of the lengths in `blocks` (one block
-    /// when empty), with the timestamp `pts` in `tb`.
-    fn emit(
-        &mut self,
-        data: AudioData,
-        blocks: Vec<u32>,
-        pts: Option<i64>,
-        tb: Option<fffmpeg_core::Rational>,
-        out: &mut FilterOutput,
-    ) {
-        if data.samples() == 0 || data.channels() == 0 {
-            return;
-        }
-        let mut a = AudioFrame::new(data, self.rate);
-        a.pts = pts;
-        if let Some(tb) = tb {
-            a.time_base = tb;
-        }
-        a.int_gain = self.int_gain;
-        a.channel_mask = self.channel_mask;
-        a.downmix = self.downmix;
-        // the working format of swresample is planar
-        a.planar_float = true;
-        match self.out_fmt.or(self.hint_fmt) {
-            Some(f) => a.data = a.data.convert_swr_blocks(f, &blocks, true),
-            None => a.blocks = blocks,
-        }
-        out.push((0, Frame::Audio(a)));
+    /// Where the first output sample lies, in output samples; `pts` is that of the first frame.
+    fn clock(&mut self, pts: Option<i64>, tb: fffmpeg_core::Rational) -> i64 {
+        let unit = fffmpeg_core::Rational::new(1, self.rate.max(1) as i64);
+        let start = self.forced_first_pts.unwrap_or_else(|| pts.map_or(0, |p| fffmpeg_core::rescale(p, tb, unit)));
+        *self.first_pts.get_or_insert(start)
     }
-}
 
-impl Filter for AResample {
-    fn inputs(&self) -> Vec<MediaType> {
-        vec![MediaType::Audio]
-    }
-    fn outputs(&self) -> Vec<MediaType> {
-        vec![MediaType::Audio]
-    }
-    fn takes_any_sample_format(&self) -> bool {
-        true
-    }
-    fn set_output_sample_format(&mut self, fmt: SampleFormat) {
-        self.hint_fmt = Some(fmt);
-    }
-    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
-        let i = audio_inputs(inputs, 1, "aresample")?;
-        self.in_rate = i.sample_rate;
-        self.rate = self.out_rate.unwrap_or(i.sample_rate);
-        self.in_channels = i.channels as usize;
-        self.out_channels = self.out_layout.as_ref().map_or(self.in_channels, |l| l.len());
-        // swresample's rule, with its integer and single precision arithmetic: resample
-        // first unless that means resampling more channels for a smaller rate change
-        let ch = self.out_channels as i64 / (self.in_channels as i64).max(1) - 1;
-        self.resample_first = matches!(self.cfg, EngineConfig::Swr(_))
-            && self.rate != self.in_rate
-            && (ch as f64) < (self.rate as f32 / self.in_rate as f32) as f64 - 1.0;
-        self.st = None;
-        // The working format follows the first frame; build the usual engine now so
-        // that impossible conversions are reported before any data flows.
-        if self.rate != self.in_rate {
-            self.make_engine(self.internal.unwrap_or(Internal::F32))?;
-        }
-        Ok(vec![LinkInfo::audio(self.rate, self.out_channels as u16)])
-    }
-    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
-        let mut a = frame.into_audio()?;
-        if self.st.is_none() {
-            self.start(&a)?;
-        }
+    /// One frame through the stages.
+    fn convert(&mut self, mut a: AudioFrame, out: &mut FilterOutput) -> Result<()> {
         // the layout or the mix levels changed: a new matrix (the resampler goes on)
         if self.st.as_ref().is_some_and(|st| st.key != (a.channel_mask, a.downmix)) {
             let (internal, in_fmt) = self.st.as_ref().map(|st| (st.internal, st.in_fmt)).expect("checked above");
@@ -1276,33 +1342,23 @@ impl Filter for AResample {
                 a.data = crate::channels::pick_planes(&a.data, map);
                 (a.channel_mask, a.downmix) = (0, None);
             }
-            if let Some(fp) = self.forced_first_pts {
-                let n = a.samples() as i64;
-                let before = *self.first_pts.get_or_insert(0);
-                a.pts = Some(fp + before);
+            if self.sync.is_some() || self.forced_first_pts.is_some() {
+                a.pts = Some(self.clock(a.pts, a.time_base) + self.sent);
                 a.time_base = fffmpeg_core::Rational::new(1, self.rate as i64);
-                self.first_pts = Some(before + n);
             }
+            self.sent += a.samples() as i64;
             if let Some(f) = self.out_fmt {
                 a.data = a.data.convert_swr_blocks(f, &a.blocks, a.planar_float);
-                a.blocks.clear();
             }
             out.push((0, Frame::Audio(a)));
             return Ok(());
         }
-        if self.first_pts.is_none() {
-            // Anchor the output clock at the first input timestamp.
-            let p = match self.forced_first_pts {
-                Some(p) => p,
-                None => a.pts.map_or(0, |p| {
-                    fffmpeg_core::rescale(p, a.time_base, fffmpeg_core::Rational::new(1, self.rate as i64))
-                }),
-            };
-            self.first_pts = Some(p);
-        }
+        let base = self.clock(a.pts, a.time_base);
+        let st = self.st.as_mut().expect("set above");
         // With a resampler the output has its own clock; without one the frame keeps its timestamp.
         let (pts, tb) = match &st.rs {
-            Some(rs) => (Some(self.first_pts.unwrap_or(0) + Self::output_count(rs)), None),
+            Some(_) => (Some(base + self.sent), None),
+            None if self.sync.is_some() || self.forced_first_pts.is_some() => (Some(base + self.sent), None),
             None => (a.pts, Some(a.time_base)),
         };
         let n = a.samples();
@@ -1356,6 +1412,90 @@ impl Filter for AResample {
         }
         Ok(())
     }
+
+    /// Send on `data`: consecutive output blocks of the lengths in `blocks` (one block
+    /// when empty), with the timestamp `pts` in `tb`.
+    fn emit(
+        &mut self,
+        data: AudioData,
+        blocks: Vec<u32>,
+        pts: Option<i64>,
+        tb: Option<fffmpeg_core::Rational>,
+        out: &mut FilterOutput,
+    ) {
+        if data.samples() == 0 || data.channels() == 0 {
+            return;
+        }
+        self.sent += data.samples() as i64;
+        let mut a = AudioFrame::new(data, self.rate);
+        a.pts = pts;
+        if let Some(tb) = tb {
+            a.time_base = tb;
+        }
+        a.int_gain = self.int_gain;
+        a.channel_mask = self.channel_mask;
+        a.downmix = self.downmix;
+        // the working format of swresample is planar
+        a.planar_float = true;
+        if let Some(f) = self.out_fmt.or(self.hint_fmt) {
+            a.data = a.data.convert_swr_blocks(f, &blocks, true);
+        }
+        a.blocks = blocks;
+        out.push((0, Frame::Audio(a)));
+    }
+}
+
+impl Filter for AResample {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
+    fn set_output_sample_format(&mut self, fmt: SampleFormat) {
+        self.hint_fmt = Some(fmt);
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let i = audio_inputs(inputs, 1, "aresample")?;
+        self.in_rate = i.sample_rate;
+        self.rate = self.out_rate.unwrap_or(i.sample_rate);
+        self.in_channels = i.channels as usize;
+        self.out_channels = self.out_layout.as_ref().map_or(self.in_channels, |l| l.len());
+        // swresample's rule, with its integer and single precision arithmetic: resample
+        // first unless that means resampling more channels for a smaller rate change
+        let ch = self.out_channels as i64 / (self.in_channels as i64).max(1) - 1;
+        self.resample_first = matches!(self.cfg, EngineConfig::Swr(_))
+            && self.rate != self.in_rate
+            && (ch as f64) < (self.rate as f32 / self.in_rate as f32) as f64 - 1.0;
+        self.st = None;
+        // The working format follows the first frame; build the usual engine now so
+        // that impossible conversions are reported before any data flows.
+        if self.rate != self.in_rate {
+            self.make_engine(self.internal.unwrap_or(Internal::F32))?;
+        }
+        Ok(vec![LinkInfo::audio(self.rate, self.out_channels as u16)])
+    }
+    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        let a = frame.into_audio()?;
+        if self.st.is_none() {
+            self.start(&a)?;
+        }
+        if self.sync.is_some_and(|s| s.max_soft_comp != 0.0) && a.blocks.len() > 1 {
+            // the difference is looked at once per frame of ffmpeg
+            let lens = a.blocks.clone();
+            let mut at = 0;
+            for len in lens.into_iter().map(|l| l as usize) {
+                let part = a.part(at, len);
+                at += len;
+                self.push_timed(part, out)?;
+            }
+            return Ok(());
+        }
+        self.push_timed(a, out)
+    }
     fn flush(&mut self, out: &mut FilterOutput) -> Result<()> {
         if self.done {
             return Ok(());
@@ -1364,7 +1504,7 @@ impl Filter for AResample {
         let first = self.resample_first;
         let Some(st) = self.st.as_mut() else { return Ok(()) };
         if let Some(rs) = st.rs.as_mut() {
-            let pts = Some(self.first_pts.unwrap_or(0) + Self::output_count(rs));
+            let pts = Some(self.first_pts.unwrap_or(0) + self.sent);
             let mut data = match rs {
                 Engine::S16(r) => AudioData::S16(r.flush()),
                 Engine::F32(r) => AudioData::F32(r.flush()),

@@ -22,6 +22,21 @@ use rusty_mp3::{Mp3Encoder as RustyEncoder, Mp3EncoderConfig, StereoMode};
 use crate::mpa::MpaHeader;
 use crate::util::{audio_frame, check_sample_format, PacketClock, PacketQueue, SampleFifo};
 
+/// The bit rate LAME takes when none is asked for: about eleven bits of PCM become one,
+/// so it depends on the sample rate and the number of channels.
+pub(crate) fn default_bit_rate(sample_rate: u32, channels: u16) -> u64 {
+    let (mono, stereo) = match sample_rate {
+        0 => (128, 128),
+        1..=8000 => (8, 24),
+        8001..=12000 => (16, 32),
+        12001..=16000 => (24, 48),
+        16001..=24000 => (32, 64),
+        24001..=32000 => (48, 96),
+        _ => (64, 128),
+    };
+    1000 * if channels == 1 { mono } else { stereo }
+}
+
 /// Sample rates Layer III can carry.
 pub(crate) const SAMPLE_RATES: &[u32] = &[44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000];
 
@@ -81,7 +96,11 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     let spf = if rate >= 32000 { 1152 } else { 576 };
     // Legal Layer III rates: 32–320 kb/s for MPEG-1, 8–160 kb/s below 32 kHz.
     let (min_kbps, max_kbps) = if rate >= 32000 { (32, 320) } else { (8, 160) };
-    let requested = if cfg.params.bit_rate > 0 { cfg.params.bit_rate } else { 128_000 };
+    let requested = if cfg.params.bit_rate > 0 {
+        cfg.params.bit_rate
+    } else {
+        crate::mp3enc::default_bit_rate(cfg.params.sample_rate, cfg.params.channels)
+    };
     let kbps = ((requested + 500) / 1000).clamp(min_kbps, max_kbps) as u32;
     let stereo_mode = if opts.get_bool("joint_stereo", true) { StereoMode::Joint } else { StereoMode::Stereo };
     let vbr_target = quality.map(rusty_mp3::vbr_quality_index);

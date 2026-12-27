@@ -28,6 +28,12 @@ pub trait Demuxer: Send {
     fn seek(&mut self, _ts_us: i64) -> Result<()> {
         Err(Error::unsupported("seeking is not supported by this demuxer"))
     }
+    /// After a `seek` in a format that can be entered at any packet: the byte position of
+    /// the packet at the target. `seek` itself goes back to the keyframe a decoder needs;
+    /// a stream copy starts here, as ffmpeg's does. `None`: no difference.
+    fn seek_landing(&self) -> Option<u64> {
+        None
+    }
     /// Chapters, if the container has any.
     fn chapters(&self) -> &[Chapter] {
         &[]
@@ -65,6 +71,12 @@ pub trait Muxer: Send {
     /// that has one queued, as (stream index, microseconds), announced once before the
     /// first packet is written.
     fn first_timestamps(&mut self, _firsts: &[(usize, i64)]) {}
+    /// The clock a stream is stored with, once the header is written. The caller then
+    /// converts the timestamps itself, which it can do better: it knows how long the
+    /// packets are and evens out what a coarse source clock has rounded.
+    fn time_base(&self, _stream: usize) -> Option<Rational> {
+        None
+    }
 }
 
 /// Turns packets into frames.
@@ -232,10 +244,19 @@ pub trait Filter: Send {
     fn takes_any_sample_format(&self) -> bool {
         false
     }
+    /// Nobody takes the filter's output any more (`-frames:v` was reached): the input it
+    /// holds back is to be dropped at the end, not worked off.
+    fn abandon(&mut self) {}
     /// Told before `configure` to the audio filter that feeds a graph output: the
     /// sample format its frames will be converted to (by an encoder). A converter
     /// uses it the way libswresample uses its output format; most filters ignore it.
     fn set_output_sample_format(&mut self, _fmt: crate::sample::SampleFormat) {}
+    /// The pixel formats a video source can draw in, the preferred one first. The graph
+    /// picks the first that the filters behind it take (`negotiate_output_pix_fmt` tells
+    /// the source which), so `color=red,format=rgba` never goes through YUV.
+    fn source_pix_fmts(&self) -> Option<Vec<PixelFormat>> {
+        None
+    }
     /// Asked before `configure` of a video filter with one input whose frames would be
     /// converted from `input` to `want` further down the chain: can the filter deliver
     /// `want` itself? A scaler answers yes (ffmpeg's `scale` scales and converts in one
@@ -244,6 +265,10 @@ pub trait Filter: Send {
     fn negotiate_output_pix_fmt(&mut self, _input: PixelFormat, _want: PixelFormat) -> bool {
         false
     }
+    /// Asked together with [`Filter::negotiate_output_pix_fmt`] when the frames are wanted
+    /// in full range (`-pix_fmt yuvj420p`); a filter that can convert does it in the same
+    /// pass, the others leave it to the graph.
+    fn negotiate_full_range(&mut self) {}
     /// Given the format of each input, set up and return the format of each output.
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>>;
     /// Consume one frame on input `pad`; append any produced frames to `out`.

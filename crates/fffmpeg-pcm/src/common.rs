@@ -176,7 +176,7 @@ pub(crate) fn single_audio<'a>(streams: &'a [Stream], format: &str) -> Result<&'
             }
             Ok(s)
         }
-        _ => Err(Error::arg(format!("{format} muxer supports exactly one audio stream"))),
+        _ => Err(Error::arg(format!("{format} muxer does not support more than one stream of type audio"))),
     }
 }
 

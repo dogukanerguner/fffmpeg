@@ -112,6 +112,13 @@ pub fn library_version() -> String {
 // Configuration
 // ---------------------------------------------------------------------------------
 
+/// Starting and tearing down an encoder touch tables all encoders of the process share:
+/// one at a time.
+fn setup_lock() -> std::sync::MutexGuard<'static, ()> {
+    static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SETUP.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Owns the library handle; tears the encoder down on drop.
 struct Handle {
     ptr: *mut ffi::EbComponentType,
@@ -122,6 +129,7 @@ impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: `ptr` came from `svt_av1_enc_init_handle` and is released exactly once;
         // `svt_av1_enc_deinit` is only called after a successful `svt_av1_enc_init`.
+        let _setup = setup_lock();
         unsafe {
             if self.initialized {
                 ffi::svt_av1_enc_deinit(self.ptr);
@@ -202,7 +210,8 @@ fn kbps(bits_per_second: u64) -> String {
 fn matrix_code(m: ColorMatrix) -> Option<u8> {
     match m {
         ColorMatrix::Bt709 => Some(1),
-        ColorMatrix::Bt601 => Some(6),
+        ColorMatrix::Bt601 => Some(5),
+        ColorMatrix::Smpte170m => Some(6),
         ColorMatrix::Bt2020 => Some(9),
         ColorMatrix::Unspecified => None,
     }
@@ -382,8 +391,10 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
             err,
         ));
     }
+    let setup = setup_lock();
     // SAFETY: valid, configured handle.
     let err = unsafe { ffi::svt_av1_enc_init(handle.ptr) };
+    drop(setup);
     // The library needs `svt_av1_enc_deinit` even after a failed init to free what it
     // allocated so far.
     handle.initialized = true;
@@ -588,6 +599,20 @@ fn blank_header() -> ffi::InputHeader {
             metadata: std::ptr::null_mut(),
         },
         _slack: [0; 16],
+    }
+}
+
+impl Drop for SvtAv1Encoder {
+    /// Let the library finish the pictures it still holds: `svt_av1_enc_deinit` frees
+    /// buffers its threads are working on, which crashed now and then when an encoder was
+    /// dropped in the middle of a stream.
+    fn drop(&mut self) {
+        if self.sent == 0 || self.done || (!self.flushing && self.flush().is_err()) {
+            return;
+        }
+        while !self.done && matches!(self.pull(true), Ok(true)) {
+            self.out.clear();
+        }
     }
 }
 

@@ -42,7 +42,7 @@ const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday",
 /// Expand `fmt` for `unix_secs` shifted by `utc_offset` seconds (C locale). Conversions:
 /// `%Y %y %C %m %d %e %H %I %M %S %p %b %h %B %a %A %j %u %w %T %R %D %F %z %s %n %t %%`;
 /// anything else is kept as written.
-pub(crate) fn strftime_at(fmt: &str, unix_secs: i64, utc_offset: i64) -> String {
+pub fn strftime_at(fmt: &str, unix_secs: i64, utc_offset: i64) -> String {
     let total = unix_secs.saturating_add(utc_offset).clamp(-62_000_000_000_000, 62_000_000_000_000);
     let days = total.div_euclid(86400);
     let rem = total.rem_euclid(86400);
@@ -115,7 +115,7 @@ pub(crate) fn strftime_at(fmt: &str, unix_secs: i64, utc_offset: i64) -> String 
 }
 
 /// Expand `fmt` with the current local time.
-pub(crate) fn strftime_now(fmt: &str) -> String {
+pub fn strftime_now(fmt: &str) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     strftime_at(fmt, now, local_offset())
 }

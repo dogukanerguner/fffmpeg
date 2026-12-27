@@ -470,9 +470,42 @@ impl Filter for ASetPts {
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let mut a = into_f32(frame)?;
-        let n = a.samples();
-        let tb = a.time_base.as_f64();
-        let pts = a.pts.map_or(f64::NAN, |p| p as f64);
+        if a.blocks.len() < 2 {
+            a.pts = self.stamp(a.samples(), a.pts, a.time_base.as_f64());
+            out.push((0, Frame::Audio(a)));
+            return Ok(());
+        }
+        // Each frame ffmpeg would have seen gets its own timestamp; those that still
+        // follow one another stay together.
+        let tb = a.time_base;
+        let unit = Rational::new(1, a.sample_rate.max(1) as i64);
+        let starts = |pts: Option<i64>, n: usize| pts.map(|p| p + rescale(n as i64, unit, tb));
+        let (mut from, mut at, mut first) = (0usize, 0usize, None);
+        for len in a.blocks.clone().into_iter().map(|l| l as usize) {
+            let pts = self.stamp(len, starts(a.pts, at), tb.as_f64());
+            if at == 0 {
+                first = pts;
+            } else if pts != starts(first, at - from) {
+                let mut part = a.part(from, at - from);
+                part.pts = first;
+                out.push((0, Frame::Audio(part)));
+                (from, first) = (at, pts);
+            }
+            at += len;
+        }
+        if from > 0 {
+            a = a.part(from, a.samples() - from);
+        }
+        a.pts = first;
+        out.push((0, Frame::Audio(a)));
+        Ok(())
+    }
+}
+
+impl ASetPts {
+    /// The timestamp the expression gives a frame of `n` samples.
+    fn stamp(&mut self, n: usize, pts: Option<i64>, tb: f64) -> Option<i64> {
+        let pts = pts.map_or(f64::NAN, |p| p as f64);
         let t = pts * tb;
         let (sp, st) = *self.start.get_or_insert((pts, t));
         let vals = [
@@ -500,11 +533,10 @@ impl Filter for ASetPts {
         ];
         let v = self.expr.eval(&vals);
         self.prev_in = (pts, t);
-        a.pts = if v.is_finite() { Some(v.round_ties_even() as i64) } else { None };
-        self.prev_out = (a.pts.map_or(f64::NAN, |p| p as f64), a.pts.map_or(f64::NAN, |p| p as f64 * tb));
+        let pts = if v.is_finite() { Some(v.round_ties_even() as i64) } else { None };
+        self.prev_out = (pts.map_or(f64::NAN, |p| p as f64), pts.map_or(f64::NAN, |p| p as f64 * tb));
         self.consumed += n as i64;
-        out.push((0, Frame::Audio(a)));
-        Ok(())
+        pts
     }
 }
 

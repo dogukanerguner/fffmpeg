@@ -1,5 +1,5 @@
 //! ID3v1 and ID3v2.2 / 2.3 / 2.4 tags: parsing into metadata and writing.
-use fffmpeg_core::{Input, Metadata, Result};
+use fffmpeg_core::{Chapter, Input, Metadata, Result};
 
 /// Largest ID3v2 tag we are willing to buffer (the format maximum is 256 MiB).
 const MAX_TAG: usize = 256 << 20;
@@ -313,7 +313,41 @@ fn add_tag(meta: &mut Metadata, key: &str, value: String) {
     }
 }
 
-fn parse_frame(id: &str, d: &[u8], meta: &mut Metadata, pics: &mut Option<&mut Vec<Picture>>) {
+/// What a tag holds besides text.
+#[derive(Default)]
+pub struct Extras {
+    /// `APIC` frames.
+    pub pictures: Vec<Picture>,
+    /// `CHAP` frames (ID3v2 chapter frame addendum), in the order of the tag.
+    pub chapters: Vec<Chapter>,
+}
+
+/// A chapter: element id, start and end in milliseconds, two byte offsets, and frames of
+/// its own, of which the title matters here.
+fn parse_chapter(d: &[u8], version: u8) -> Option<Chapter> {
+    let id_end = d.iter().position(|b| *b == 0)?;
+    let times = d.get(id_end + 1..id_end + 17)?;
+    let ms = |at: usize| u32::from_be_bytes([times[at], times[at + 1], times[at + 2], times[at + 3]]) as i64;
+    let mut title = String::new();
+    let mut rest = &d[id_end + 17..];
+    while rest.len() > 10 && rest[0] != 0 {
+        let size = if version == 4 {
+            syncsafe(&rest[4..8])
+        } else {
+            u32::from_be_bytes([rest[4], rest[5], rest[6], rest[7]]) as usize
+        };
+        let Some(data) = rest.get(10..10usize.saturating_add(size)) else { break };
+        if &rest[..4] == b"TIT2" {
+            let mut m = Metadata::new();
+            parse_frame("TIT2", data, &mut m, &mut None);
+            title = m.get("title").unwrap_or("").to_string();
+        }
+        rest = &rest[10 + size..];
+    }
+    Some(Chapter { start_us: ms(0) * 1000, end_us: ms(4) * 1000, title })
+}
+
+fn parse_frame(id: &str, d: &[u8], meta: &mut Metadata, pics: &mut Option<&mut Extras>) {
     if d.is_empty() {
         return;
     }
@@ -321,7 +355,7 @@ fn parse_frame(id: &str, d: &[u8], meta: &mut Metadata, pics: &mut Option<&mut V
     let mut body = &d[1..];
     match id {
         "APIC" | "PIC" => {
-            let Some(pics) = pics.as_mut() else { return };
+            let Some(pics) = pics.as_mut().map(|x| &mut x.pictures) else { return };
             let mime = if id == "PIC" {
                 // v2.2: a three character image format
                 if body.len() < 3 {
@@ -509,6 +543,8 @@ impl Picture {
         params.media_type = fffmpeg_core::MediaType::Video;
         params.width = w;
         params.height = h;
+        // (one picture; its rate is that of the clock, as ffmpeg has it)
+        params.frame_rate = fffmpeg_core::Rational::new(90000, 1);
         let mut st = fffmpeg_core::Stream::new(index, params, fffmpeg_core::Rational::new(1, 90000));
         st.disposition.attached_pic = true;
         if !self.description.is_empty() {
@@ -539,7 +575,7 @@ pub fn parse_id3v2(tag: &[u8], meta: &mut Metadata) {
 }
 
 /// [`parse_id3v2`] that also collects the attached pictures (`APIC` frames).
-pub fn parse_id3v2_pictures(tag: &[u8], meta: &mut Metadata, mut pics: Option<&mut Vec<Picture>>) {
+pub fn parse_id3v2_pictures(tag: &[u8], meta: &mut Metadata, mut pics: Option<&mut Extras>) {
     if tag.len() < 10 || &tag[..3] != b"ID3" {
         return;
     }
@@ -615,10 +651,16 @@ pub fn parse_id3v2_pictures(tag: &[u8], meta: &mut Metadata, mut pics: Option<&m
             continue;
         }
         data = &data[skip..];
+        let clean;
         if unsync {
-            let clean = remove_unsync(data);
-            parse_frame(id, &clean, meta, &mut pics);
-        } else {
+            clean = remove_unsync(data);
+            data = &clean;
+        }
+        if id == "CHAP" {
+            if let Some(x) = pics.as_mut().filter(|x| x.chapters.len() < 10_000) {
+                x.chapters.extend(parse_chapter(data, version));
+            }
+        } else if id != "CTOC" {
             parse_frame(id, data, meta, &mut pics);
         }
     }
@@ -646,7 +688,7 @@ pub fn read_id3v2(input: &mut Input, meta: &mut Metadata) -> Result<u64> {
 }
 
 /// [`read_id3v2`] that also collects the attached pictures.
-pub fn read_id3v2_pictures(input: &mut Input, meta: &mut Metadata, mut pics: Option<&mut Vec<Picture>>) -> Result<u64> {
+pub fn read_id3v2_pictures(input: &mut Input, meta: &mut Metadata, mut pics: Option<&mut Extras>) -> Result<u64> {
     let mut total = 0u64;
     loop {
         let head = input.peek(10)?;
@@ -781,11 +823,12 @@ fn text_frame_id<'a>(key: &'a str, lower: &str, v4: bool) -> std::result::Result
 
 /// Build an ID3v2 tag (`version` 3 or 4) from metadata (a tag without frames is still a tag).
 pub fn build_id3v2(meta: &Metadata, version: u8) -> Vec<u8> {
-    build_id3v2_pictures(meta, version, &[])
+    build_id3v2_with(meta, version, &[], &[])
 }
 
-/// [`build_id3v2`] with attached pictures (`APIC` frames after the text frames).
-pub fn build_id3v2_pictures(meta: &Metadata, version: u8, pics: &[Picture]) -> Vec<u8> {
+/// [`build_id3v2`] with chapters (a table of contents and `CHAP` frames) and attached
+/// pictures (`APIC` frames) after the text frames.
+pub fn build_id3v2_with(meta: &Metadata, version: u8, pics: &[Picture], chapters: &[Chapter]) -> Vec<u8> {
     let v4 = version != 3;
     let mut frames = Vec::new();
     let encode = |s: &str, out: &mut Vec<u8>| {
@@ -875,6 +918,29 @@ pub fn build_id3v2_pictures(meta: &Metadata, version: u8, pics: &[Picture]) -> V
                 described(desc, value, &mut data);
                 put_frame("TXXX", &data, &mut frames);
             }
+        }
+    }
+    if !chapters.is_empty() {
+        // a table that lists all of them (as many as its counter can say), in order
+        let mut toc = b"toc\0\x03".to_vec();
+        toc.push(chapters.len().min(255) as u8);
+        for i in 0..chapters.len().min(255) {
+            toc.extend_from_slice(format!("ch{i}\0").as_bytes());
+        }
+        put_frame("CTOC", &toc, &mut frames);
+        for (i, c) in chapters.iter().enumerate() {
+            let mut data = format!("ch{i}\0").into_bytes();
+            for us in [c.start_us, c.end_us] {
+                data.extend_from_slice(&((us.max(0) + 500) / 1000).min(u32::MAX as i64 - 1).to_be_bytes()[4..]);
+            }
+            // no byte offsets
+            data.extend_from_slice(&[0xff; 8]);
+            if !c.title.is_empty() {
+                let mut text = Vec::new();
+                encode(&c.title, &mut text);
+                put_frame("TIT2", &text, &mut data);
+            }
+            put_frame("CHAP", &data, &mut frames);
         }
     }
     for pic in pics {

@@ -53,6 +53,8 @@ pub struct VideoFrame {
     pub key: bool,
     pub pict_type: PictureType,
     pub color: ColorInfo,
+    /// Where the chroma samples sit: 0 unknown, 1 left, 2 center (ffmpeg's numbers).
+    pub chroma_loc: u8,
     /// Sample (pixel) aspect ratio; 0/1 or 1/1 = square.
     pub sar: Rational,
     /// Per-frame metadata set by analysis filters (`lavfi.scene_score`, ...). `None`
@@ -81,6 +83,7 @@ impl VideoFrame {
             key: true,
             pict_type: PictureType::Unknown,
             color: ColorInfo::UNSPECIFIED,
+            chroma_loc: 0,
             sar: Rational::new(1, 1),
             metadata: None,
         }
@@ -184,6 +187,7 @@ impl VideoFrame {
         self.key = src.key;
         self.pict_type = src.pict_type;
         self.sar = src.sar;
+        self.chroma_loc = if self.format == src.format { src.chroma_loc } else { 0 };
         if src.metadata.is_some() || self.metadata.is_some() {
             self.metadata = src.metadata.clone();
         }
@@ -344,6 +348,26 @@ impl AudioFrame {
     }
     pub fn silence(format: SampleFormat, channels: usize, samples: usize, sample_rate: u32) -> AudioFrame {
         AudioFrame::new(AudioData::new(format, channels, samples), sample_rate)
+    }
+    /// The `len` samples from `at` on as a frame of their own.
+    pub fn part(&self, at: usize, len: usize) -> AudioFrame {
+        let unit = Rational::new(1, self.sample_rate.max(1) as i64);
+        let mut blocks = Vec::new();
+        let mut from = 0usize;
+        for b in self.blocks.iter().map(|b| *b as usize) {
+            let (lo, hi) = (from.max(at), (from + b).min(at + len));
+            if hi > lo {
+                blocks.push((hi - lo) as u32);
+            }
+            from += b;
+        }
+        AudioFrame {
+            data: self.data.slice(at, len),
+            pts: self.pts.map(|p| p + crate::rational::rescale(at as i64, unit, self.time_base)),
+            blocks,
+            metadata: self.metadata.clone(),
+            ..*self
+        }
     }
     pub fn format(&self) -> SampleFormat {
         self.data.format()

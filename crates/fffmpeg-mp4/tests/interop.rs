@@ -478,6 +478,12 @@ fn other_codecs() {
         ("mp3.mp4", "-c:v libx264 -preset veryfast -c:a libmp3lame", false),
     ] {
         let Some(src) = generate(&tmp, name, args) else { continue };
+        // A file ffmpeg cannot decode right after writing it says nothing about the muxer.
+        let broken = decode_errors(&src);
+        if !broken.is_empty() {
+            eprintln!("{name}: ffmpeg's own file is damaged, skipping: {broken}");
+            continue;
+        }
         check_demux(&src, strict);
         check_remux(&tmp, &src, &format!("{name}-plain"), &[], true);
         check_remux(

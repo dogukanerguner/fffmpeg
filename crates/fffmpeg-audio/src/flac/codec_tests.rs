@@ -1,6 +1,6 @@
 //! Tests for the FLAC codec and container (round trips and ffmpeg interop).
 use super::decoder::make_decoder;
-use super::encoder::{FlacEncoder, BLOCK_SIZE};
+use super::encoder::{block_size, FlacEncoder};
 use super::format;
 use super::*;
 use crate::util::testutil::{ffmpeg, have, synth, TempDir};
@@ -112,7 +112,7 @@ fn noise(channels: usize, samples: usize, bits: u32, mut seed: u64) -> Vec<Vec<i
 fn check_roundtrip(pcm: &[Vec<i32>], rate: u32, bits: u32, level: u32, threads: usize) -> usize {
     let enc = encode(pcm, rate, bits, level, threads, 3000);
     let total = pcm[0].len();
-    assert_eq!(enc.packets.len(), total.div_ceil(BLOCK_SIZE));
+    assert_eq!(enc.packets.len(), total.div_ceil(block_size(rate, level)));
     let mut pts = 0;
     for p in &enc.packets {
         assert_eq!(p.pts, Some(pts));
@@ -279,9 +279,9 @@ fn seeking_lands_on_the_right_frame() {
         let target = ((target_s * 44100.0) as i64).min(44100 * 30 - 1);
         let pts = p.pts.unwrap();
         assert!(pts <= target && target < pts + p.duration, "seek to {target}: got frame at {pts}");
-        assert_eq!(pts % BLOCK_SIZE as i64, 0);
+        assert_eq!(pts % block_size(44100, 3) as i64, 0);
         // The data is really that frame.
-        assert_eq!(p.data, enc.packets[(pts / BLOCK_SIZE as i64) as usize].data);
+        assert_eq!(p.data, enc.packets[(pts / block_size(44100, 3) as i64) as usize].data);
     }
 }
 

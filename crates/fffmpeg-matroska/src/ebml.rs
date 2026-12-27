@@ -53,6 +53,11 @@ pub mod id {
     pub const FLAG_ENABLED: u32 = 0xB9;
     pub const FLAG_DEFAULT: u32 = 0x88;
     pub const FLAG_FORCED: u32 = 0x55AA;
+    pub const FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
+    pub const FLAG_VISUAL_IMPAIRED: u32 = 0x55AC;
+    pub const FLAG_TEXT_DESCRIPTIONS: u32 = 0x55AD;
+    pub const FLAG_ORIGINAL: u32 = 0x55AE;
+    pub const FLAG_COMMENTARY: u32 = 0x55AF;
     pub const FLAG_LACING: u32 = 0x9C;
     pub const DEFAULT_DURATION: u32 = 0x23_E383;
     pub const NAME: u32 = 0x536E;
@@ -70,6 +75,8 @@ pub mod id {
     pub const DISPLAY_WIDTH: u32 = 0x54B0;
     pub const DISPLAY_HEIGHT: u32 = 0x54BA;
     pub const DISPLAY_UNIT: u32 = 0x54B2;
+    pub const PROJECTION: u32 = 0x7670;
+    pub const PROJECTION_POSE_ROLL: u32 = 0x7675;
     pub const UNCOMPRESSED_FOURCC: u32 = 0x2E_B524;
     pub const COLOUR: u32 = 0x55B0;
     pub const MATRIX_COEFFICIENTS: u32 = 0x55B1;

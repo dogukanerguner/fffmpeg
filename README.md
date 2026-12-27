@@ -241,7 +241,7 @@ CRF values, tunes, profiles, pixel formats, sizes, frame rates and MP4 / MKV / M
 hashes of the output do not change. It is not identical when the thread count differs (an x264
 property: pin `-threads N` across machines), with multi-threaded VBV (x264 itself is not
 deterministic there), or when the command scales or converts pixel formats (our scaler is not
-bit-exact with swscale). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
+always bit-exact with swscale). Speed is a tie: it is the same library. Two-pass (`-pass 1` / `2` / `3`, `-passlogfile`) writes and reads
 the statistics file under ffmpeg's name (`ffmpeg2pass-0.log`), and the second pass is the same stream. Only
 macOS arm64 with x264 build 165 has been run. **libx264 is GPL-2.0-or-later: a binary built with
 it and distributed falls under the GPL.** Build with `FFFMPEG_NO_X264=1` (or without the `x264`
@@ -470,6 +470,18 @@ where ffmpeg works, (b) the output differs materially, or (c) the stdout / stder
 differs. `tests/compat/known_failures.txt` lists the rows that fail today; `--check` makes the run fail on
 any row that is not in that list.
 
+| Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
+|---|---|---|
+| `corpus.txt` and the files it is split into | 2,397 | 2,379 |
+| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 553 |
+| `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
+
+For 17 of the passing rows the reference build of ffmpeg lacks an encoder (libvorbis, libwebp); there
+the corpus only checks that FFFmpeg runs the command.
+
+`crates/fffmpeg/tests/dropin.txt` holds a smaller set with ffmpeg's output written down, which runs with
+`cargo test` and needs no ffmpeg.
+
 ## Benchmarks
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the full, generated table (machine,
@@ -581,7 +593,7 @@ This list is long on purpose.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
   HEVC and ProRes always use VideoToolbox. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
-* `-attach`, `-dump_attachment`, `-report` / `FFREPORT`, two-pass rate control for encoders other than
+* Two-pass rate control for encoders other than
   libx264.
 
 **Known differences from the ffmpeg command line**
@@ -590,9 +602,8 @@ Measured by the compatibility corpus (`scripts/compat.py`, see *Testing*). Nothi
 an option that is accepted without doing what ffmpeg does prints a warning.
 
 * **Accepted with a warning, not implemented**: `-seek_timestamp`, `-display_hflip`, `-display_vflip`,
-  `-isync`, `-muxdelay`, `-muxpreload`, `-copytb`, `-frame_drop_threshold`, `-autoscale`, `-force_fps`,
-  `-copy_unknown`, `-benchmark_all`, `-report`, `-max_error_rate`, `-debug_ts`, `-print_graphs`, `-qphist`,
-  `-dump`, `-hex`, `-recast_media`, `-fix_sub_duration`, `-sdp_file`, `-abort_on`, `-vstats`;
+  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-force_fps`, `-copy_unknown`, `-benchmark_all`,
+  `-debug_ts`, `-print_graphs`, `-dump`, `-hex`, `-recast_media`, `-sdp_file`;
   `-display_rotation` with an angle that is not a multiple of 90°; `-fflags` values other than `bitexact`,
   `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
 * **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
@@ -621,8 +632,35 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **Log lines**: error messages, exit statuses, the `-progress` block and the final status line follow
   ffmpeg's wording because scripts match them; pointer values in `[ctx @ 0x…]` are made up, and `-v debug`
   / `-v trace` print far less than ffmpeg.
-* **Timestamps of seeks**: `-ss` in front of an MPEG-TS or Matroska input with `-c copy` may start on a
-  different keyframe than ffmpeg (ffmpeg seeks those by byte position and decode time).
+* **Seeks**: decoding an MPEG-TS file from `-ss` starts at the exact frame, where ffmpeg starts at the next
+  keyframe it finds; `-seek2any` has no effect; `-noaccurate_seek` that lands at the very start keeps the
+  priming samples of an AAC track.
+* **Audio with async**: `aresample=async=1000` stretches or squeezes without losing samples (ffmpeg drops
+  some when the input and output rates are equal). A gap of more than an hour is taken as a new start.
+* **Covers**: `cover.mp3 → x.m4a` copies the picture. ffmpeg encodes it as H.264 and fails.
+* **MP3**: the encoder delay is written as 1057 samples (ffmpeg: 1105), so start times differ by a
+  millisecond. A damaged file is concealed and ends with status 0 where ffmpeg may end with 69.
+* **Subtitles**: with `-ss` behind the input, converted text subtitles move with the picture and the sound;
+  ffmpeg leaves their old times. `-t` in front of a subtitle input is obeyed; ffmpeg reads all cues. WebVTT output escapes `&`, `<` and `>`. Font sizes in `mov_text` are not
+  read back, bold inside italic is written nested. `-fix_sub_duration` keeps the last cue.
+* **Chapters** have a title and no other metadata. In Ogg files ffmpeg writes some start times a second late;
+  here they are right.
+* **MP4**: raw H.264 copied into MP4 gets correct times (ffmpeg writes a time base of 1/1200000 and loses
+  the last frames). A copied chapter track (`-map 0`) is not duplicated. `-fs` stops earlier than ffmpeg's.
+* **FLV**: `-flvflags add_keyframe_index` writes the real sizes; ffmpeg's `datasize` and
+  `lastkeyframelocation` are too small by the size of the index.
+* **AAC in WAV or AVI**: ADTS headers are removed and the copy works; ffmpeg refuses. FLAC in WAV can be
+  written but not read back.
+* **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
+  milliseconds, different samples.
+* **Scaler**: 8-bit results equal swscale's (measured with `-filter_threads 1`: 220 combinations of size and
+  algorithm, 550 of pixel formats). Not equal: the last column of pictures of odd width converted from YUV
+  to RGB or packed YUV, the last row of odd height from BGR to 4:2:0, and formats with more than 8 bits
+  (±1; up to 744 of 65535 from 8-bit YUV to `rgb48`). This was measured on arm64; on x86-64 ffmpeg's
+  own assembly rounds differently from its C code, and the two outputs are about 70 dB PSNR apart.
+  The exact arithmetic costs time: most scaling jobs use about 1.3 to 2 times the CPU time of
+  FFFmpeg 0.3.0, whose results were only close.
+* **HLS**: tags inside fMP4 segments are kept when a playlist is copied to another file; ffmpeg drops them.
 
 **Works, with caveats**
 

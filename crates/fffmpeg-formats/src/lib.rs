@@ -106,7 +106,6 @@ pub fn register(reg: &mut Registry) {
         muxer: Some(nut::create),
         default_video: CodecId::Mpeg4,
         default_audio: CodecId::Mp3,
-        default_subtitle: CodecId::Ass,
         codecs: nut::CODECS,
         ..FormatDesc::new("nut", "NUT")
     });

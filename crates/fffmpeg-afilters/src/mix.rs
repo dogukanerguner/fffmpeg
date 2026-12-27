@@ -660,18 +660,31 @@ impl AMix {
                     self.done = true;
                     break;
                 }
-                // ffmpeg mixes what the input with the least data has, and that input
-                // gets one frame at a time: the output frames follow the input frames.
+                // The output frames are those of the first input, cut where another one
+                // ends; without the first input it is what all others have to give.
                 for i in 0..self.n_inputs {
                     if self.active[i] && self.ready[i] == 0 {
                         self.ready[i] = self.queued[i].pop_front().unwrap_or(0);
                     }
                 }
-                let n = (0..self.n_inputs)
-                    .filter(|&i| self.active[i])
-                    .map(|i| al.avail(i).min(if self.ready[i] == 0 { usize::MAX } else { self.ready[i] }))
-                    .min()
-                    .unwrap_or(0);
+                let others = (1..self.n_inputs).filter(|&i| self.active[i]);
+                let n = if self.active[0] {
+                    let frame = match self.ready[0] {
+                        0 => al.avail(0),
+                        n => al.avail(0).min(n),
+                    };
+                    let least = others.clone().map(|i| al.avail(i)).min().unwrap_or(usize::MAX);
+                    if least < frame && others.clone().any(|i| al.avail(i) < frame && !al.is_eof(i)) {
+                        0
+                    } else {
+                        least.min(frame)
+                    }
+                } else {
+                    others
+                        .map(|i| al.avail(i).min(if self.ready[i] == 0 { usize::MAX } else { self.ready[i] }))
+                        .min()
+                        .unwrap_or(0)
+                };
                 if n == 0 {
                     break;
                 }
@@ -702,7 +715,7 @@ impl AMix {
                     };
                     for (m, d) in mix.iter_mut().zip(&data) {
                         for (mv, dv) in m.iter_mut().zip(d) {
-                            *mv += dv * gain;
+                            *mv = crate::util::fma32(*dv, gain, *mv);
                         }
                     }
                 }
