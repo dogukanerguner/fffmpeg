@@ -349,25 +349,17 @@ impl<'a> MbEnc<'a> {
                 }
                 let c = &mut levels.0[b];
                 // SAFETY: the 8x8 block is inside both planes.
-                unsafe {
-                    pixel::diff::<8>(
-                        self.src[0].add(y * 8 * self.ss + x * 8),
-                        self.ss,
-                        self.rec[0].add(y * 8 * self.rs + x * 8),
-                        self.rs,
-                        c.as_mut_ptr(),
-                    );
-                }
-                fdct8(c);
-                let nz =
-                    if dry { pixel::quant64(c, &f.qt.mf8[q.m], q.bias << 1, q.shift + 1) } else { self.quant8(c, &q) };
+                let mask = unsafe {
+                    let src = self.src[0].add(y * 8 * self.ss + x * 8);
+                    self.tq8(src, self.rec[0].add(y * 8 * self.rs + x * 8), c, &q, self.rdoq && !dry)
+                };
                 let lv = &mut md.luma[64 * b..64 * b + 64];
-                if nz == 0 {
+                if mask == 0 {
                     lv.fill(0);
                     continue;
                 }
-                let scan = scan8(c, (&mut *lv).try_into().unwrap());
-                count[4 * b] = nz as u8;
+                let scan = scan8(c, mask, (&mut *lv).try_into().unwrap());
+                count[4 * b] = mask.count_ones() as u8;
                 score8[b] = decimate_score(c, scan, &DECIMATE8);
                 if score8[b] < dec8 {
                     lv.fill(0);
@@ -380,7 +372,6 @@ impl<'a> MbEnc<'a> {
         } else {
             for b in 0..4 {
                 let mut score = 0;
-                let mut any = false;
                 if sad8[b] <= zq {
                     if !dry {
                         md.luma[64 * b..64 * b + 64].fill(0);
@@ -388,42 +379,40 @@ impl<'a> MbEnc<'a> {
                     continue;
                 }
                 let c8 = &mut levels.0[b];
-                // SAFETY: the 8x8 block is inside both planes; `c8` holds 64 values.
-                unsafe {
-                    pixel::sub_dct4x4(
-                        self.src[0].add((b >> 1) * 8 * self.ss + (b & 1) * 8),
-                        self.ss,
-                        self.rec[0].add((b >> 1) * 8 * self.rs + (b & 1) * 8),
-                        self.rs,
-                        c8.as_mut_ptr(),
-                    );
+                // SAFETY: the 8x8 block is inside both planes.
+                let (_, mask) = unsafe {
+                    let src = self.src[0].add((b >> 1) * 8 * self.ss + (b & 1) * 8) as *const u8;
+                    let rec = self.rec[0].add((b >> 1) * 8 * self.rs + (b & 1) * 8) as *const u8;
+                    self.tq4::<false>((src, self.ss), (rec, self.rs), c8, &q, self.rdoq && !dry, 2)
+                };
+                if mask == 0 {
+                    if !dry {
+                        md.luma[64 * b..64 * b + 64].fill(0);
+                    }
+                    continue;
                 }
-                for (k, c) in c8.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-                    let nz =
-                        if dry { pixel::quant16(c, &f.qt.mf4[q.m], q.bias, q.shift) } else { self.quant4(c, &q, 0, 2) };
+                for (k, c) in c8.as_chunks::<16>().0.iter().enumerate() {
+                    let nz = (mask >> (16 * k)) as u16;
                     let mut lv = [0; 16];
                     if nz != 0 {
-                        any = true;
                         lv = zigzag4(c);
-                        count[4 * b + k] = nz as u8;
+                        count[4 * b + k] = nz.count_ones() as u8;
                         score += decimate_score(&lv, pixel::nonzero16(&lv) as u64, &DECIMATE4);
                     }
                     if !dry {
                         md.luma[64 * b + 16 * k..][..16].copy_from_slice(&lv);
                     }
                 }
-                if any {
-                    if score < if dry { f.p.skip_score * 2 / 3 } else { dec8 } {
-                        if !dry {
-                            md.luma[64 * b..64 * b + 64].fill(0);
-                        }
-                    } else {
-                        cbp |= 1 << b;
-                        total += score;
+                if score < if dry { f.p.skip_score * 2 / 3 } else { dec8 } {
+                    if !dry {
+                        md.luma[64 * b..64 * b + 64].fill(0);
                     }
-                    if dry && total >= f.p.skip_score {
-                        return cbp;
-                    }
+                } else {
+                    cbp |= 1 << b;
+                    total += score;
+                }
+                if dry && total >= f.p.skip_score {
+                    return cbp;
                 }
             }
         }
@@ -1035,24 +1024,20 @@ impl<'a> MbEnc<'a> {
             if s8 <= zs4 * 2 && (s8 as u64 * mf[0] as u64 + 2 * q.bias as u64) < (1u64 << (q.shift + 1)) {
                 continue;
             }
-            let mut dc = [0i32; 4];
             let mut score = 0;
-            let mut c4 = Al([[0i16; 16]; 4]);
-            // SAFETY: the 8x8 chroma block is inside both planes; `c4` holds 64 values.
-            unsafe {
-                let out = c4.0.as_mut_ptr() as *mut i16;
-                pixel::sub_dct4x4(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, out);
-            }
-            for (c, dc) in c4.0.iter_mut().zip(&mut dc) {
-                *dc = std::mem::take(&mut c[0]) as i32;
-                if pixel::quant16(c, mf, q.bias, q.shift) != 0 {
+            let mut c4 = Al([0i16; 64]);
+            let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const u8, self.rsc));
+            // SAFETY: the 8x8 chroma block is inside both planes.
+            let (dc, mask) = unsafe { self.tq4::<true>(src, rec, &mut c4.0, &q, false, 4) };
+            for (b, c) in c4.0.as_chunks::<16>().0.iter().enumerate() {
+                if (mask >> (16 * b)) as u16 != 0 {
                     score += decimate_ac(c);
                 }
             }
             if score >= 7 {
                 return false;
             }
-            let h = hadamard2(dc);
+            let h = hadamard2(dc.map(|v| v as i32));
             if h.iter().any(|&v| quant_dc(v, mf[0] as u32, q.bias, q.shift) != 0) {
                 return false;
             }

@@ -657,6 +657,109 @@ pub fn quant64(coef: &mut [i16; 64], mf: &[u16; 64], bias: u32, shift: u32) -> u
     c.iter_mut().zip(m).map(|(c, m)| quant16(c, m, bias, shift)).sum()
 }
 
+/// How to quantise the residual of an 8x8 block; the fields are the parameters of [`quant16`].
+#[derive(Clone, Copy)]
+pub struct Quant<'a, const N: usize> {
+    pub mf: &'a [u16; N],
+    pub bias: u32,
+    pub shift: u32,
+}
+
+/// [`sub_dct4x4`] and [`quant16`] of the four blocks. Returns the mask of the non-zero
+/// levels (bit `16 * block + i`). With `DC` the DC coefficients are taken out first and
+/// returned as they are.
+///
+/// # Safety
+/// Both blocks must be valid for 8 rows of 8 samples.
+#[inline(always)]
+pub unsafe fn residual4<const DC: bool>(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<16>,
+) -> ([i16; 4], u64) {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            return crate::pixel_avx2::residual4::<DC>(src, ss, pred, ps, out, q);
+        }
+        residual4_base::<DC>(src, ss, pred, ps, out, q)
+    }
+}
+
+/// # Safety
+/// As [`residual4`].
+#[inline(always)]
+unsafe fn residual4_base<const DC: bool>(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<16>,
+) -> ([i16; 4], u64) {
+    // SAFETY: same contract; `out` holds 64 values.
+    unsafe { sub_dct4x4(src, ss, pred, ps, out.as_mut_ptr()) };
+    let (mut dc, mut mask) = ([0; 4], 0);
+    for (b, c) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        if DC {
+            dc[b] = std::mem::take(&mut c[0]);
+        }
+        if quant16(c, q.mf, q.bias, q.shift) != 0 {
+            mask |= (nonzero16(c) as u64) << (16 * b);
+        }
+    }
+    (dc, mask)
+}
+
+/// Residual, forward transform and quantisation of an 8x8 block, raster order. Returns
+/// the mask of the non-zero levels.
+///
+/// # Safety
+/// Both blocks must be valid for 8 rows of 8 samples.
+#[inline(always)]
+pub unsafe fn residual8(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<64>,
+) -> u64 {
+    // SAFETY: same contract; AVX2 is only used when it is there.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            return crate::pixel_avx2::residual8(src, ss, pred, ps, out, q);
+        }
+        residual8_base(src, ss, pred, ps, out, q)
+    }
+}
+
+/// # Safety
+/// As [`residual8`].
+#[inline(always)]
+unsafe fn residual8_base(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<64>,
+) -> u64 {
+    // SAFETY: same contract; `out` holds 64 values.
+    unsafe { diff::<8>(src, ss, pred, ps, out.as_mut_ptr()) };
+    crate::transform::fdct8(out);
+    if quant64(out, q.mf, q.bias, q.shift) != 0 {
+        nonzero64(out)
+    } else {
+        0
+    }
+}
+
 /// Bit `i` of the result is set when `v[i]` is not zero.
 #[inline(always)]
 pub fn nonzero16(v: &[i16; 16]) -> u32 {
@@ -782,6 +885,38 @@ mod tests {
                     scalar::sub_dct4x4(a.as_ptr().add(off), 64, b.as_ptr().add(off + 3), 64, y4.as_mut_ptr());
                 }
                 assert_eq!(x4, y4, "sub_dct4x4");
+                for qp in [0u32, 7, 20, 26, 33, 44, 51] {
+                    let m = (qp % 6) as usize;
+                    let (pa, pb) = (a[off..].as_ptr(), b[off + 3..].as_ptr());
+                    let mut mask = 0;
+                    let shift = 15 + qp / 6;
+                    let q4 = Quant { mf: &t.mf4[m], bias: (1 << shift) / 6, shift };
+                    let mut want = y4;
+                    for (b, c) in want.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                        scalar::quant16(c, q4.mf, q4.bias, q4.shift);
+                        mask |= (scalar::nonzero16(c) as u64) << (16 * b);
+                    }
+                    let mut got = [1i16; 64];
+                    // SAFETY: as above.
+                    let r = unsafe { residual4::<false>(pa, 64, pb, 64, &mut got, q4) };
+                    assert_eq!((got, r), (want, ([0; 4], mask)), "residual4 qp {qp}");
+                    // SAFETY: as above.
+                    let r = unsafe { residual4::<true>(pa, 64, pb, 64, &mut got, q4) };
+                    for b in 0..4 {
+                        want[16 * b] = 0;
+                    }
+                    let dc = [0, 16, 32, 48].map(|i| y4[i]);
+                    assert_eq!((got, r), (want, (dc, mask & !0x0001_0001_0001_0001)), "residual4 dc qp {qp}");
+                    // SAFETY: as above.
+                    unsafe { scalar::diff::<8>(pa, 64, pb, 64, want.as_mut_ptr()) };
+                    crate::transform::fdct8(&mut want);
+                    let q8 = Quant { mf: &t.mf8[m], bias: (1 << (shift + 1)) / 6, shift: shift + 1 };
+                    crate::transform::quant(&mut want, q8.mf, q8.bias, q8.shift);
+                    let mask = (0..64).fold(0u64, |m, i| m | ((want[i] != 0) as u64) << i);
+                    // SAFETY: as above.
+                    let r = unsafe { residual8(pa, 64, pb, 64, &mut got, q8) };
+                    assert_eq!((got, r), (want, mask), "residual8 qp {qp}");
+                }
                 for qp in [0u32, 7, 20, 26, 33, 44, 51] {
                     for extreme in [false, true] {
                         let mut c = x;
