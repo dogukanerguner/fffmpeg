@@ -1,12 +1,12 @@
 //! Decode a Vorbis stream in an Ogg file on one thread and report the speed.
 //!
-//! `cargo run --release -p fffmpeg-vorbis --example decode_bench -- input.ogg [loops]`
+//! `cargo run --release -p fffmpeg-vorbis --example vorbis_bench -- input.ogg [loops]`
 use fffmpeg_core::{CodecId, Error, Input, Options};
 use std::sync::Arc;
 use std::time::Instant;
 
 fn main() {
-    let path = std::env::args().nth(1).expect("usage: decode_bench <input.ogg> [loops]");
+    let path = std::env::args().nth(1).expect("usage: vorbis_bench <input.ogg> [loops]");
     let loops: usize = std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(1);
     let input = Input::open(&path).expect("open input");
     let mut demux = fffmpeg_audio::ogg::open(input, &Options::new()).expect("open ogg");

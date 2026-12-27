@@ -8,6 +8,13 @@
 - `-output_ts_offset` works (it was ignored); an explicit `-avoid_negative_ts` moves Matroska output by the decode
   times, the `duration` of FLV counts from the first packet, and `ffprobe` shows the length of an MP4 whose
   streams begin apart from the first start to the last end, all as in ffmpeg.
+- Opus decoding runs on several cores. Every join is checked: where two decoders do not agree bit for bit, the
+  stretch is decoded again in sequence. Five minutes of stereo on four-core CI machines: 2.3–2.6 times as fast
+  as ffmpeg on x86-64 and 4.6–4.9 times on AArch64 (it was about level); 5.1: 1.7–1.9 and 3.3–3.4 times, with
+  7–56 % more processor time than ffmpeg.
+- A native Vorbis decoder replaces the Symphonia and lewton bridges, which remain for floor type 0 (encoders older
+  than Vorbis 1.0). 5.1 on four-core CI machines: 2.3 times as fast as ffmpeg on x86-64 and 5.1 times on
+  AArch64, with about two thirds of its processor time (the bridge used 1.5–2 times as much as ffmpeg).
 - MP4: the media duration of irregular frame times with B pictures and the timecode track's duration are ffmpeg's.
 
 ## 0.4.0 — 2026-12-27

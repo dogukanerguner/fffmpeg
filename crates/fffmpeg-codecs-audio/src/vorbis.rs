@@ -174,10 +174,14 @@ impl Kernel for Backend {
 
     fn render(&mut self, packet: &Packet, _parsed: &(), _carry: u64) -> Decoded {
         let mut out = Decoded::default();
+        let data = &packet.data[..];
         if !is_audio(packet) {
+            // (as in ffmpeg: what is neither audio nor a repeated header is damaged)
+            if !data.is_empty() && ![1, 3, 5].iter().any(|&kind| is_header(data, kind)) {
+                out.error = Some(Error::invalid("vorbis: not an audio packet"));
+            }
             return out;
         }
-        let data = &packet.data[..];
         let decoded = match self {
             #[cfg(feature = "native-vorbis")]
             Backend::Native(dec) => {

@@ -993,8 +993,7 @@ fn torture(what: &str, clean: &[Packet], make: &dyn Fn() -> Box<dyn Decoder>) {
         }
     }
     eprintln!("{what}: {errors} of {rounds} damaged packets rejected");
-    // (Symphonia's Vorbis decoder conceals everything: it never rejects a packet.)
-    assert!(errors > 0 || what == "vorbis", "{what}: no damaged packet was ever rejected");
+    assert!(errors > 0, "{what}: no damaged packet was ever rejected");
 
     // Not poisoned: after a reset the clean stream decodes again.
     dec.reset();
@@ -1040,7 +1039,7 @@ fn decoders_survive_damaged_packets() {
     params.extradata = extradata;
     torture("vorbis", &packets, &|| reg.make_decoder(&params, &Options::new()).unwrap());
 
-    // Vorbis with six channels (the lewton backend)
+    // Vorbis with six channels
     #[cfg(feature = "vorbis-encoder")]
     {
         let input = distinct_channels(6, 48000, 1.5);
