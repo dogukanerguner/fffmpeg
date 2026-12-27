@@ -273,8 +273,9 @@ up to 1.7 dB lower. The bit rate at the same CRF was 3–10 % lower on average (
 coded again if it does not fit, so the buffer never runs empty. The statistics file of `-pass 1` is the
 encoder's own; one written by libx264 is refused. There is no HRD signalling and no filler data.
 
-Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, weighted prediction in P pictures (fades cost
-more than with libx264). A 4:4:4 source is converted to 4:2:0.
+Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, lossless coding, weighted prediction in P pictures (fades
+cost more than with libx264). A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
+are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
 
 Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15
 clips; negative is better), overall PSNR / SSIM:

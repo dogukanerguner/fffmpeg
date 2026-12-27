@@ -748,6 +748,14 @@ impl Params {
         } else {
             RateControl::Crf(23.0)
         };
+        if matches!(p.rc, RateControl::Crf(0.0) | RateControl::Cqp(0)) {
+            warn_once(String::from(
+                "[libfffh264] CRF 0 and QP 0 are lossless with libx264; this encoder has no lossless mode and uses its finest quantiser. For a lossless file use -c:v ffv1.",
+            ));
+            // Every picture at the finest quantiser.
+            p.rc = RateControl::Cqp(0);
+            p.pb_factor = 1.0;
+        }
         p.vbv_maxrate = bitrate(o, &["maxrate", "vbv-maxrate"])?.unwrap_or(0);
         p.vbv_bufsize = bitrate(o, &["bufsize", "vbv-bufsize"])?.unwrap_or(0);
         if (p.vbv_maxrate > 0) != (p.vbv_bufsize > 0) {
