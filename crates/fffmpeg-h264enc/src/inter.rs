@@ -74,6 +74,10 @@ fn mvd_bits(mv: Mv, mvp: Mv) -> u32 {
     crate::bits::se_len(mv[0] as i32 - mvp[0] as i32) + crate::bits::se_len(mv[1] as i32 - mvp[1] as i32)
 }
 
+/// Which planes to predict (bits).
+const LUMA: u8 = 1;
+const CHROMA: u8 = 2;
+
 impl<'a> MbEnc<'a> {
     /// Reference index and motion vector of the neighbours A (left), B (above) and C
     /// (above right, or above left when that is unavailable) of the partition whose
@@ -177,27 +181,27 @@ impl<'a> MbEnc<'a> {
         }
     }
 
-    /// Motion compensated prediction of one block into the reconstruction planes
-    /// (luma and both chroma planes). `x`, `y`, `w`, `h` in luma samples within the
-    /// macroblock; `r1` adds a second reference for bi-prediction, with its weight in
-    /// 64ths (32: the plain average).
-    pub(crate) fn mc_block(
-        &mut self,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-        r0: (&Recon, Mv),
-        r1: Option<(&Recon, Mv, i32)>,
-    ) {
-        let f = self.f;
+    /// Motion compensated prediction of a block (`x`, `y`, `w`, `h` in luma samples within
+    /// the macroblock) into the reconstruction planes, from one reference picture and
+    /// vector or two; the second one comes with its weight in 64ths.
+    #[inline(always)]
+    fn mc_block<const P: u8>(&mut self, at: [usize; 4], r0: (&Recon, Mv), r1: Option<(&Recon, Mv, i32)>) {
+        if P & LUMA != 0 {
+            self.mc_luma_block(at, r0, r1);
+        }
+        if P & CHROMA != 0 {
+            self.mc_chroma_block(at, r0, r1);
+        }
+    }
+
+    #[inline(always)]
+    fn mc_luma_block(&mut self, [x, y, w, h]: [usize; 4], (r, mv): (&Recon, Mv), r1: Option<(&Recon, Mv, i32)>) {
         let (px, py) = ((self.mbx * 16 + x) as i32, (self.mby * 16 + y) as i32);
         // SAFETY: the block is inside the macroblock; reference positions respect the
         // motion vector limits, so they are inside the padded planes; `tmp` holds two
         // 16x16 blocks.
         unsafe {
             let dst = self.rec[0].add(y * self.rs + x);
-            let (mv, r) = (r0.1, r0.0);
             match r1 {
                 None => mc_luma(r, px * 4 + mv[0] as i32, py * 4 + mv[1] as i32, w, h, dst, self.rs),
                 Some((rb, mvb, wt)) => {
@@ -209,15 +213,24 @@ impl<'a> MbEnc<'a> {
                     self.bipred(dst, self.rs, a, sa, b, sb, w, h, wt);
                 }
             }
-            // Chroma: eighth-sample bilinear interpolation.
-            let (cx, cy, cw, ch) = ((px / 2) as isize, (py / 2) as isize, w / 2, h / 2);
-            let wi = match cw {
-                8 => 0,
-                4 => 1,
-                _ => 2,
-            };
-            let cs = self.rsc as isize;
-            for pl in 0..2 {
+        }
+    }
+
+    /// Chroma: eighth-sample bilinear interpolation.
+    #[inline(always)]
+    fn mc_chroma_block(&mut self, [x, y, w, h]: [usize; 4], (r, mv): (&Recon, Mv), r1: Option<(&Recon, Mv, i32)>) {
+        let f = self.f;
+        let (px, py) = (self.mbx * 16 + x, self.mby * 16 + y);
+        let (cx, cy, cw, ch) = ((px / 2) as isize, (py / 2) as isize, w / 2, h / 2);
+        let wi = match cw {
+            8 => 0,
+            4 => 1,
+            _ => 2,
+        };
+        let cs = self.rsc as isize;
+        for pl in 0..2 {
+            // SAFETY: as in `mc_luma_block`.
+            unsafe {
                 let dst = self.rec[1 + pl].add(y / 2 * self.rsc + x / 2);
                 let src =
                     (if pl == 0 { &r.u } else { &r.v }).at(cx + (mv[0] >> 3) as isize, cy + (mv[1] >> 3) as isize);
@@ -295,6 +308,11 @@ impl<'a> MbEnc<'a> {
 
     /// Motion compensate a whole candidate into the reconstruction planes.
     pub(crate) fn mc_motion(&mut self, m: &Motion) {
+        self.mc_planes::<{ LUMA | CHROMA }>(m);
+    }
+
+    /// [`MbEnc::mc_motion`] for some of the planes only.
+    fn mc_planes<const P: u8>(&mut self, m: &Motion) {
         let f = self.f;
         let np = match m.part {
             PART_16X16 => 1,
@@ -304,14 +322,14 @@ impl<'a> MbEnc<'a> {
         for i in 0..np {
             let (x4, y4, w4, h4) = part_geom(m.part, i);
             let get = |l: usize| (f.refs[l][m.refi[l][i] as usize], m.mv[l][i]);
-            let (x, y, w, h) = (x4 * 4, y4 * 4, w4 * 4, h4 * 4);
+            let at = [x4 * 4, y4 * 4, w4 * 4, h4 * 4];
             match (m.uses(0, i), m.uses(1, i)) {
-                (true, false) => self.mc_block(x, y, w, h, get(0), None),
-                (false, _) => self.mc_block(x, y, w, h, get(1), None),
+                (true, false) => self.mc_block::<P>(at, get(0), None),
+                (false, _) => self.mc_block::<P>(at, get(1), None),
                 _ => {
                     let ((ra, mva), (rb, mvb)) = (get(0), get(1));
                     let wt = f.bipred_weight(m.refi[0][i], m.refi[1][i]);
-                    self.mc_block(x, y, w, h, (ra, mva), Some((rb, mvb, wt)))
+                    self.mc_block::<P>(at, (ra, mva), Some((rb, mvb, wt)))
                 }
             }
         }
@@ -655,12 +673,12 @@ impl<'a> MbEnc<'a> {
         // ---- early skip: the prediction at the skip vector leaves no residual
         let mut skip_cost = 0;
         if p.fast_pskip && pskip_ok {
-            self.mc_block(0, 0, 16, 16, (f.refs[0][0], pskip), None);
+            self.mc_planes::<LUMA>(&skip_motion);
             if self.rd {
                 // SAFETY: the macroblock is inside both planes.
                 skip_cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) };
             }
-            if self.enc_luma_inter(md, false, true) == 0 && self.chroma_is_zero() {
+            if self.enc_luma_inter(md, false, true) == 0 && self.skips_chroma(&skip_motion) {
                 self.set_motion_all(&skip_motion);
                 md.class = SKIP;
                 md.t8x8 = false;
@@ -1012,6 +1030,13 @@ impl<'a> MbEnc<'a> {
         }
     }
 
+    /// The last part of the early skip test: predict chroma, which is only worth it when
+    /// luma has passed, and see whether anything is left of it.
+    fn skips_chroma(&mut self, m: &Motion) -> bool {
+        self.mc_planes::<CHROMA>(m);
+        self.chroma_is_zero()
+    }
+
     /// Would the chroma residual of the prediction in the reconstruction planes
     /// quantise to nothing?
     fn chroma_is_zero(&mut self) -> bool {
@@ -1196,8 +1221,8 @@ impl<'a> MbEnc<'a> {
         // Cost of direct prediction per 8x8 block.
         let mut d8 = [u32::MAX / 8; 4];
         if direct_ok {
-            self.mc_motion(&direct);
-            if f.p.fast_pskip && self.enc_luma_inter(md, false, true) == 0 && self.chroma_is_zero() {
+            self.mc_planes::<LUMA>(&direct);
+            if f.p.fast_pskip && self.enc_luma_inter(md, false, true) == 0 && self.skips_chroma(&direct) {
                 self.set_motion_all(&direct);
                 md.class = SKIP;
                 md.t8x8 = false;

@@ -1037,9 +1037,8 @@ mod tests {
     fn intra_costs_are_the_satd_of_the_predictions() {
         fn check<const N: usize>(src: &[u8], e: &Edge) {
             // SAFETY: the buffer holds 16 rows of 64 samples.
-            let (got, want) = unsafe {
-                (satd_intra::<N>(src.as_ptr(), 64, e), scalar::satd_intra::<N>(src.as_ptr(), 64, e))
-            };
+            let (got, want) =
+                unsafe { (satd_intra::<N>(src.as_ptr(), 64, e), scalar::satd_intra::<N>(src.as_ptr(), 64, e)) };
             assert_eq!(got, want, "size {N}");
             let pred = |f: &dyn Fn(usize, usize) -> u8| -> u32 {
                 let p: Vec<u8> = (0..N * N).map(|i| f(i % N, i / N)).collect();

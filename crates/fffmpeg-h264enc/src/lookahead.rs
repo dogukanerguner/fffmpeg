@@ -4,7 +4,7 @@
 use crate::frame::{Picture, Plane};
 use crate::par;
 use crate::par::Pool;
-use crate::pixel::{self, Edge, Base, Kernels};
+use crate::pixel::{self, Base, Edge, Kernels};
 
 const LPAD: usize = 32;
 /// How far (whole low resolution samples) a block may reach outside the picture.

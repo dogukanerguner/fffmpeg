@@ -312,9 +312,8 @@ pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) ->
         let zero = vdupq_n_s16(0);
         // Four times the transform of the samples above, for two blocks each: they are the
         // coefficients of the first row. Those of the first column come from the left.
-        let row = |x: usize| {
-            horizontal4(vshlq_n_s16::<2>(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(e.top.as_ptr().add(x))))))
-        };
+        let row =
+            |x: usize| horizontal4(vshlq_n_s16::<2>(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(e.top.as_ptr().add(x))))));
         let top = [row(0), row(N - 8)];
         let first = vreinterpretq_u16_u64(vdupq_n_u64(0xffff));
         let top_ac = top.map(|t| vbslq_s16(first, zero, t));
