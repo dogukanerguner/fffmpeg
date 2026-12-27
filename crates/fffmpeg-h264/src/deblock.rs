@@ -386,19 +386,19 @@ impl Ctx {
     /// `xp` and block `bq` of macroblock `xq` (raster block indices).
     #[inline(always)]
     fn motion_bs(&self, xp: usize, bp: usize, xq: usize, bq: usize, ylim: i32) -> u8 {
-        let n = self.mbs;
+        let n = self.list_mbs;
         let b8 = |b: usize| (b >> 3) * 2 + ((b & 3) >> 1);
         // SAFETY: macroblock and block indices are inside the picture tables.
         unsafe {
             let (p8, q8) = (b8(bp), b8(bq));
-            let pa = *self.cur_ref_id.add(xp * 4 + p8);
-            let pb = *self.cur_ref_id.add((n + xp) * 4 + p8);
-            let qa = *self.cur_ref_id.add(xq * 4 + q8);
-            let qb = *self.cur_ref_id.add((n + xq) * 4 + q8);
-            let mpa = *self.cur_mv.add(xp * 16 + bp);
-            let mpb = *self.cur_mv.add((n + xp) * 16 + bp);
-            let mqa = *self.cur_mv.add(xq * 16 + bq);
-            let mqb = *self.cur_mv.add((n + xq) * 16 + bq);
+            let pa = *self.cur_ref_id.wrapping_add(xp * 4 + p8);
+            let pb = *self.cur_ref_id.wrapping_add((n + xp) * 4 + p8);
+            let qa = *self.cur_ref_id.wrapping_add(xq * 4 + q8);
+            let qb = *self.cur_ref_id.wrapping_add((n + xq) * 4 + q8);
+            let mpa = *self.cur_mv.wrapping_add(xp * 16 + bp);
+            let mpb = *self.cur_mv.wrapping_add((n + xp) * 16 + bp);
+            let mqa = *self.cur_mv.wrapping_add(xq * 16 + bq);
+            let mqb = *self.cur_mv.wrapping_add((n + xq) * 16 + bq);
             if pa == qa && pb == qb {
                 let straight = mv_far(mpa, mqa, ylim) || mv_far(mpb, mqb, ylim);
                 if pa == pb {
@@ -427,20 +427,21 @@ impl Ctx {
     /// `xy`, and `nxy` when given, must be macroblocks of the current picture.
     #[inline(always)]
     unsafe fn motion_mask(&self, xy: usize, nxy: usize, dir: usize, ylim: i32) -> u32 {
-        let n = self.mbs;
+        let n = self.list_mbs;
         // SAFETY: the tables hold 4 reference ids and 16 vectors per macroblock and list.
         unsafe {
-            let id = |mb: usize, l: usize, b8: usize| *self.cur_ref_id.add((l * n + mb) * 4 + b8);
+            let id = |mb: usize, l: usize, b8: usize| *self.cur_ref_id.wrapping_add((l * n + mb) * 4 + b8);
             // Quarter `j` along the edge, `c` across it.
             let b8 = |j: usize, c: usize| if dir == 0 { 2 * j + c } else { 2 * c + j };
-            let q = [self.cur_mv.add(xy * 16) as *const Mv, self.cur_mv.add((n + xy) * 16) as *const Mv];
+            let q = [self.cur_mv.wrapping_add(xy * 16) as *const Mv, self.cur_mv.add((n + xy) * 16) as *const Mv];
             let p = if nxy != usize::MAX {
-                [self.cur_mv.add(nxy * 16) as *const Mv, self.cur_mv.add((n + nxy) * 16) as *const Mv]
+                [self.cur_mv.wrapping_add(nxy * 16) as *const Mv, self.cur_mv.add((n + nxy) * 16) as *const Mv]
             } else {
                 [std::ptr::null(); 2]
             };
             // Whether a macroblock does not use list 1 at all (id -1).
-            let single = |mb: usize| (self.cur_ref_id.add((n + mb) * 4) as *const u128).read_unaligned() == u128::MAX;
+            let single =
+                |mb: usize| (self.cur_ref_id.wrapping_add((n + mb) * 4) as *const u128).read_unaligned() == u128::MAX;
             if single(xy) && (nxy == usize::MAX || single(nxy)) {
                 // One picture of list 0 per block (P pictures, mostly): opposite lists
                 // never refer to the same picture, and the unused vectors are zero.

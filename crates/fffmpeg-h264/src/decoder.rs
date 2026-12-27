@@ -978,6 +978,11 @@ impl H264Decoder {
         let second_field = second.is_some();
         // A picture nothing predicts from is decoded straight into its output frame.
         let direct = !is_ref && !field && frame_planes_possible(sps.mb_width, sps.crop);
+        // Until a worker is free the picture needs no memory; what the pictures that end
+        // meanwhile release is used again.
+        if let Some(pool) = &self.pool {
+            pool.wait_slot();
+        }
         let slot = match &second {
             Some(ff) => ff.slot,
             None => self.alloc_picture(!direct)?,
