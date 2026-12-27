@@ -33,5 +33,5 @@ for th in ([],['-threads','1','-filter_threads','1']):
                 w=time.perf_counter()-t; r1=resource.getrusage(resource.RUSAGE_CHILDREN)
                 if p.returncode: w=9
                 sy=r1.ru_stime-r0.ru_stime; c=r1.ru_utime-r0.ru_utime+sy
-                q=best.get(k,(9e9,9e9,9e9)); best[k]=(min(q[0],w),min(q[1],c),min(q[2],sy))
-        print(f"{name:20s}",'  '.join(f"{k} {v[0]:.3f}/{v[1]:.3f}/{v[2]:.3f}" for k,v in best.items()),flush=True)
+                q=best.get(k,(9e9,9e9,9e9,9e9)); best[k]=(min(q[0],w),min(q[1],c),min(q[2],sy),min(q[3],r1.ru_minflt-r0.ru_minflt))
+        print(f"{name:20s}",'  '.join(f"{k} {v[0]:.3f}/{v[1]:.3f}/{v[2]:.3f}/{v[3]//1000}k" for k,v in best.items()),flush=True)

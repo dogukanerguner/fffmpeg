@@ -106,18 +106,6 @@ enum HPass {
     },
 }
 
-/// Rows without samples below zero (the difference of any two fits 16 bits), whose vertical
-/// weights add up to one, can be summed up as differences: see [`Rows::around`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Sign {
-    /// There are none.
-    Positive,
-    /// There may be some: noted per row.
-    Mixed,
-    /// The sums are not taken that way.
-    Any,
-}
-
 #[derive(Clone, Debug)]
 struct Component {
     source: Source,
@@ -129,8 +117,10 @@ struct Component {
     v: Arc<Axis>,
     /// Change of the sample range: (factor, offset).
     range: Option<(i32, i32)>,
-    /// What is known of the rows after the horizontal pass.
-    sign: Sign,
+    /// No row has a sample below zero after the horizontal pass, so that the difference of
+    /// two fits 16 bits, and the vertical weights of a sample add up to one: they can be
+    /// summed up as differences, see [`Rows::around`].
+    level: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -262,8 +252,6 @@ impl Ring {
             self.width = width;
             self.tags.clear();
             self.tags.resize(slots, u32::MAX);
-            self.below.clear();
-            self.below.resize(slots, false);
             self.data.resize(width * slots, 0);
         }
     }
@@ -275,8 +263,6 @@ struct Ring {
     owner: u64,
     width: usize,
     tags: Vec<u32>,
-    /// Which rows have samples below zero (kept for [`Sign::Mixed`]).
-    below: Vec<bool>,
     data: Vec<i16>,
 }
 
@@ -422,16 +408,17 @@ impl Scaler {
                 }
             }
         };
-        let sign = |source: &Source, h: &HPass, v: &Axis, range: Option<(i32, i32)>| {
-            let one = v.coef.chunks_exact(v.taps).all(|c| c.iter().map(|c| *c as i32).sum::<i32>() == 4096);
-            let above = range.map_or(true, |(_, add)| add >= 0);
-            match h {
-                _ if !one || !matches!(source, Source::Bytes { .. }) => Sign::Any,
-                HPass::Widen if above => Sign::Positive,
-                HPass::Bytes(f) if above && f.positive() => Sign::Positive,
-                HPass::Bytes(_) if (3..=MOST_AROUND).contains(&v.taps) => Sign::Mixed,
-                _ => Sign::Any,
-            }
+        let level = |source: &Source, h: &HPass, v: &Axis, range: Option<(i32, i32)>| {
+            let positive = match h {
+                HPass::Widen => true,
+                HPass::Bytes(f) => f.positive(),
+                _ => false,
+            };
+            positive
+                && v.taps <= MOST_AROUND
+                && matches!(source, Source::Bytes { .. })
+                && range.map_or(true, |(_, add)| add >= 0)
+                && v.coef.chunks_exact(v.taps).all(|c| c.iter().map(|c| *c as i32).sum::<i32>() == 4096)
         };
         let luma = |source, range| Component {
             source,
@@ -441,10 +428,10 @@ impl Scaler {
             h: Arc::clone(&lh),
             v: Arc::clone(&lv),
             range,
-            sign: sign(&source, &lh, &lv, range),
+            level: level(&source, &lh, &lv, range),
         };
         let chroma = |source| Component {
-            sign: sign(&source, &chh, &chv, cr),
+            level: level(&source, &chh, &chv, cr),
             source,
             sw: csw,
             sh: csh,
@@ -843,11 +830,6 @@ impl Component {
                     kernels::change_range(&mut ring.data[slot * width..][..width], mul, add);
                     kernels::change_range(&mut ring.data[next * width..][..width], mul, add);
                 }
-                if self.sign == Sign::Mixed {
-                    for slot in [slot, next] {
-                        ring.below[slot] = kernels::has_negative(&ring.data[slot * width..][..width]);
-                    }
-                }
                 continue;
             }
             ring.tags[slot] = row;
@@ -855,9 +837,6 @@ impl Component {
             self.filter_row(tier, src, row as usize, out, bytes, words);
             if let Some((mul, add)) = self.range {
                 kernels::change_range(out, mul, add);
-            }
-            if self.sign == Sign::Mixed {
-                ring.below[slot] = kernels::has_negative(out);
             }
         }
     }
@@ -954,20 +933,13 @@ impl Component {
         }
         let mut rows = List::new((&[][..], 0));
         let mut at = start;
-        let mut below = false;
         for c in coef {
             if *c != 0 {
-                below |= ring.below[at];
                 rows.push((&ring.data[at * ring.width..][..ring.width], *c));
             }
             at = if at + 1 == slots { 0 } else { at + 1 };
         }
-        let positive = match self.sign {
-            Sign::Positive => rows.len() <= MOST_AROUND,
-            Sign::Mixed => !below,
-            Sign::Any => false,
-        };
-        if positive {
+        if self.level {
             if let Some(r) = Rows::around(&rows) {
                 return r;
             }

@@ -600,11 +600,6 @@ impl<T: Copy> List<T> {
     }
 
     #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.n
-    }
-
-    #[inline(always)]
     fn collect(blank: T, items: impl Iterator<Item = T>) -> List<T> {
         let mut l = List::new(blank);
         items.for_each(|v| l.push(v));
@@ -621,14 +616,13 @@ impl<T: Copy> List<T> {
     }
 }
 
-/// How many taps of a vertical filter are worth summing up as [`Rows::around`]. It saves
-/// one product per sample and most of the narrowing for a subtraction per tap: a gain where
-/// products are the bottleneck. (Two rows need only the high halves of the products. x86
-/// sums up pairs of rows at once, which is faster still.)
+/// How many taps of a vertical filter are worth summing up as [`Rows::around`]. Two rows
+/// need only the high halves of the products; more of them trade one product per sample
+/// for a subtraction per tap. (x86 sums up pairs of rows at once, which is faster still.)
 pub const MOST_AROUND: usize = match () {
     _ if !cfg!(target_arch = "aarch64") => 0,
     _ if cfg!(target_vendor = "apple") => 2,
-    _ => 12,
+    _ => 4,
 };
 
 /// The rows a row of output is made of, with their weights.
@@ -735,11 +729,6 @@ impl<'a> Rows<'a> {
             Rows::Around(r, l) => v32(tier, Rows::spread(r, l).as_slice(), round, shift, out),
         }
     }
-}
-
-/// Whether a row has a sample below zero.
-pub fn has_negative(row: &[i16]) -> bool {
-    row.chunks(64).any(|c| c.iter().fold(0, |a, v| a | v) < 0)
 }
 
 /// Vertical pass to 8 bits: `(sum + (dither[x & 7] << 12)) >> 19`, clipped. The plain
@@ -1751,7 +1740,7 @@ mod neon {
                 }
             };
         }
-        go!(0 1 2 3 4 5 6 7 8 9 10 11)
+        go!(0 1 2 3 4 5)
     }
 
     /// `ROUND`: the dither is 64 everywhere.
