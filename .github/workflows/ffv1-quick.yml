@@ -1,0 +1,38 @@
+name: FFV1 quick
+on:
+  push:
+    branches: [ffv1-speed]
+jobs:
+  quick:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 40 }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          sudo apt-get update; sudo apt-get install -y ffmpeg linux-tools-common linux-tools-generic || true
+          lscpu | grep Model
+          export CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=1
+          cargo test --release -p fffmpeg-ffv1 --target-dir /tmp/tt 2>&1 | grep -E "^test |result|panicked"
+          for c in $(git log --format=%h -n 5 -- crates/fffmpeg-ffv1); do
+            git worktree add -q -f /tmp/w-$c $c; mkdir -p /tmp/b
+            (cd /tmp/w-$c && cargo build -q --release -p fffmpeg-ffv1 --example ffv1bench --target-dir /tmp/t 2>/dev/null && cp /tmp/t/release/examples/ffv1bench /tmp/b/$c)
+          done
+          ffmpeg -v error -f lavfi -i "testsrc2=s=1920x1080:r=30" -frames:v 24 -pix_fmt yuv420p -f rawvideo /tmp/t.yuv
+          ffmpeg -v error -f lavfi -i "testsrc2=s=1920x1080:r=30,gblur=sigma=1.5,noise=alls=7:allf=t" -frames:v 24 -pix_fmt yuv420p -f rawvideo /tmp/n.yuv
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          P=$(ls /usr/lib/linux-tools*/*/perf /usr/lib/linux-tools/*/perf 2>/dev/null | tail -1)
+          for r in 1 2; do for f in t n; do for o in 2 0; do for c in $(git log --format=%h -n 5 -- crates/fffmpeg-ffv1); do
+            echo "$f coder=$o $c: $(THREADS=1 RUNS=5 /tmp/b/$c /tmp/$f.yuv 1920 1080 yuv420p coder=$o)"; done; done; done; done
+          c=$(git log --format=%h -n 1 -- crates/fffmpeg-ffv1)
+          for m in enc dec; do for f in t n; do for o in 2 0; do
+            echo "=== $m $f coder=$o"
+            THREADS=1 RUNS=20 ONLY=$m $P stat -e cycles,instructions,branch-misses,L1-dcache-load-misses /tmp/b/$c /tmp/$f.yuv 1920 1080 yuv420p coder=$o 2>&1 | grep -E "cyc|instr|miss" || true
+            THREADS=1 RUNS=20 ONLY=$m $P record -q -o /tmp/p.data /tmp/b/$c /tmp/$f.yuv 1920 1080 yuv420p coder=$o >/dev/null 2>&1
+            $P report -i /tmp/p.data --stdio --percent-limit 2 2>/dev/null | grep -v '^#' | grep . | cut -c1-150
+          done; done; done

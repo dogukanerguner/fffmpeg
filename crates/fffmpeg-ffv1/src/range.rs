@@ -318,7 +318,8 @@ impl Ones {
 /// Reads what [`RangeEncoder`] writes; bytes behind the end read as 0.
 #[derive(Clone, Copy)]
 pub struct RangeDecoder<'a> {
-    /// The code value relative to the interval, with `ahead` bits not yet due.
+    /// The code value relative to the interval, with `ahead` bits not yet due. There are
+    /// always at least 8 of them, enough for the next decision.
     low: u64,
     range: u32,
     ahead: u32,
@@ -331,6 +332,7 @@ impl<'a> RangeDecoder<'a> {
     pub fn new(data: &'a [u8]) -> RangeDecoder<'a> {
         let mut r = RangeDecoder { low: 0, range: 0xff00, ahead: 0, data, pos: 0 };
         r.low = (r.byte() << 8 | r.byte()).min(0xff00);
+        r.refill();
         r
     }
 
@@ -357,23 +359,31 @@ impl<'a> RangeDecoder<'a> {
         (0..4).fold(0, |v, i| v << 8 | self.data.get(self.pos + i).copied().unwrap_or(0) as u32)
     }
 
+    /// Scale a range that has become too small. That happens once in 8 bits of the stream,
+    /// too seldom to make all decisions wait for it.
+    #[inline(always)]
+    fn scale(&mut self) {
+        if self.range < 256 {
+            std::hint::cold_path();
+            self.range <<= 8;
+            self.ahead -= 8;
+            if self.ahead < 8 {
+                self.refill();
+            }
+        }
+    }
+
     #[inline(always)]
     pub fn get(&mut self, t: &Transitions, state: &mut u8) -> bool {
-        if self.ahead < 8 {
-            self.refill();
-        }
         let s = *state as usize;
         let one = (self.range * s as u32) >> 8;
         let zero = self.range - one;
         let split = (zero as u64) << self.ahead;
         let bit = self.low >= split;
-        let mask = (bit as u32).wrapping_neg();
-        self.low -= split & (mask as i32 as i64 as u64);
-        let range = zero ^ ((zero ^ one) & mask);
+        self.low = std::hint::select_unpredictable(bit, self.low.wrapping_sub(split), self.low);
+        self.range = std::hint::select_unpredictable(bit, one, zero);
         *state = t.0[s][bit as usize] as u8;
-        let shift = ((range < 256) as u32) << 3;
-        self.range = range << shift;
-        self.ahead -= shift;
+        self.scale();
         bit
     }
 
@@ -382,9 +392,6 @@ impl<'a> RangeDecoder<'a> {
     /// comparison.
     #[inline(always)]
     fn branch(&mut self, t: &Transitions, state: &mut u8) -> bool {
-        if self.ahead < 8 {
-            self.refill();
-        }
         let next = t.0[*state as usize];
         let one = (self.range * *state as u32) >> 8;
         let zero = self.range - one;
@@ -399,9 +406,7 @@ impl<'a> RangeDecoder<'a> {
             self.range = zero;
             *state = next[0] as u8;
         }
-        let shift = ((self.range < 256) as u32) << 3;
-        self.range <<= shift;
-        self.ahead -= shift;
+        self.scale();
         bit
     }
 
@@ -412,9 +417,6 @@ impl<'a> RangeDecoder<'a> {
     /// the code value still lies in the interval after the last one.
     #[inline(always)]
     pub fn skip_ones(&mut self, ones: &Ones) -> bool {
-        if self.ahead < 8 {
-            self.refill();
-        }
         let range = ones.0[self.range as usize & 0xffff] as u32;
         // wider than before: then it was scaled, once
         let ahead = self.ahead - (((range > self.range) as u32) << 3);
@@ -423,6 +425,9 @@ impl<'a> RangeDecoder<'a> {
         let fits = below_end <= width;
         if fits {
             (self.low, self.range, self.ahead) = (width - below_end, range, ahead);
+            if ahead < 8 {
+                self.refill();
+            }
         }
         fits
     }

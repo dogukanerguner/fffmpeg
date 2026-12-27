@@ -51,13 +51,11 @@ impl VlcState {
             self.error_sum >>= 1;
         }
         self.count += 1;
-        if drift <= -self.count {
-            self.bias = (self.bias - 1).max(-128);
-            drift = (drift + self.count).max(1 - self.count);
-        } else if drift > 0 {
-            self.bias = (self.bias + 1).min(127);
-            drift = (drift - self.count).min(0);
-        }
+        // Without jumps, for which way it goes is hard to foretell.
+        let (under, over) = (drift <= -self.count, drift > 0);
+        self.bias = (self.bias + over as i16 - under as i16).clamp(-128, 127);
+        let step = if under { self.count } else { 0 } - if over { self.count } else { 0 };
+        drift = (drift + step).max(1 - self.count).min(0);
         self.drift = drift as i16;
     }
 }
