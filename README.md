@@ -549,6 +549,8 @@ workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 
 The Linux tables have more jobs than that of the M5, among them ten that decode H.264 clips of camera pictures.
 (GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 7 runs.)
+Their two rows of the native H.264 encoder were measured before its latest speed-up, see
+[H.264 encoding without libx264](#h264-encoding-without-libx264-libfffh264).
 
 **The closest jobs on x86-64:**
 
