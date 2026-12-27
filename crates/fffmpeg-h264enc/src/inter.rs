@@ -738,6 +738,8 @@ impl<'a> MbEnc<'a> {
             let r16 = best.refi[0][0];
             // Blocks may prefer another picture than the whole macroblock does.
             let each = nref > 1 && p.rd_level >= 2;
+            // Only the best candidate counts: one that has lost need not be finished.
+            let one = p.rd_level < 2 && p.rect_slack >= 64;
             let mut m8 = Motion { part: PART_8X8, cost: lambda * (5 + 4), ..best };
             for i in 0..4 {
                 let (x4, y4, w4, h4) = part_geom(PART_8X8, i);
@@ -757,6 +759,10 @@ impl<'a> MbEnc<'a> {
                     }
                 }
                 m8.cost += bp;
+                if one && m8.cost as u64 * 64 >= best.cost as u64 * p.rect_slack as u64 {
+                    m8.cost = u32::MAX;
+                    break;
+                }
                 self.set_motion(0, x4, y4, w4, h4, m8.refi[0][i], m8.mv[0][i]);
             }
             all.push(m8, INTER);
@@ -790,6 +796,9 @@ impl<'a> MbEnc<'a> {
                             }
                         }
                         m.cost += bp;
+                        if one && m.cost >= best.cost {
+                            break;
+                        }
                         self.set_motion(0, x4, y4, w4, h4, m.refi[0][i], m.mv[0][i]);
                     }
                     all.push(m, INTER);
