@@ -53,10 +53,10 @@ r3-gif-text-free  # another palette than ffmpeg's: 27.98 dB from its GIF
 r3-ms-bitplane  # `bitplanenoise` is not implemented
 r3-ms-drmeter  # `drmeter` is not implemented
 r3-ms-entropy  # `entropy` is not implemented
-r3-ms-psnr-stats  # one frame more is compared before `-frames:v` ends the run
+r3-ms-psnr-stats  # now and then one frame more is compared before `-frames:v` ends the run
 r3-ms-replaygain  # `replaygain` is not implemented
 r3-ms-siti  # `siti` is not implemented
-r3-ms-ssim-stats  # one frame more is compared before `-frames:v` ends the run
+r3-ms-ssim-stats  # now and then one frame more is compared before `-frames:v` ends the run
 r3-so-amr-no  # no AMR container: refused with another message and status
 r3-so-eac3  # `eac3` is not implemented
 r3-so-g722  # `g722` is not implemented

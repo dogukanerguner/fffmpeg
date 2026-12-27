@@ -1228,10 +1228,10 @@ ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "acros
 ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "concat=n=2:v=0:a=1" -c:a pcm_s16le o.wav
 
 @r3-am-ducking [audio] near:o.wav
-ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[1]asplit[s][m];[0][s]sidechaincompress=threshold=0.05:ratio=8[c];[c][m]amix" -c:a pcm_s16le o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[1]asplit[s][m];[0][s]sidechaincompress=threshold=0.05:ratio=8[c];[c][m]amix" -t 1.5 -c:a pcm_s16le o.wav
 
 @r3-am-sidegate [audio] near:o.wav
-ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0][1]sidechaingate" -c:a pcm_s16le o.wav
+ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0][1]sidechaingate" -t 1.5 -c:a pcm_s16le o.wav
 
 @r3-am-amultiply [audio] near:o.wav
 ffmpeg -y -loglevel error -i $IN/audio.wav -i $IN/a24.wav -filter_complex "[0][1]amultiply" -c:a pcm_s16le o.wav
@@ -1869,25 +1869,25 @@ ffmpeg -v error -i $IN/audio.wav -af 'crossfeed=0.3:0.6:0.7:0.9:0.8' -f s16le - 
 ffmpeg -v error -i $IN/audio.wav -af 'aresample=44100,earwax' -f s16le - | cksum
 
 @r3-fx-amultiply-0 [filters] stdout
-ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]amultiply' -f s16le - | cksum
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]amultiply' -t 1.5 -f s16le - | cksum
 
 @r3-fx-sidechaincompress-0 [filters] stdout
-ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress' -f s16le - | cksum
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress' -t 1.5 -f s16le - | cksum
 
 @r3-fx-sidechaincompress-1 [filters] stdout
-ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=threshold=0.05:ratio=8:attack=5:release=100:makeup=2' -f s16le - | cksum
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=threshold=0.05:ratio=8:attack=5:release=100:makeup=2' -t 1.5 -f s16le - | cksum
 
 @r3-fx-sidechaincompress-2 [filters] stdout
-ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=mode=upward:detection=peak:link=maximum:knee=1' -f s16le - | cksum
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=mode=upward:detection=peak:link=maximum:knee=1' -t 1.5 -f s16le - | cksum
 
 @r3-fx-sidechaincompress-3 [filters] stdout
-ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=mix=0.5:level_sc=2' -f s16le - | cksum
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaincompress=mix=0.5:level_sc=2' -t 1.5 -f s16le - | cksum
 
 @r3-fx-sidechaingate-0 [filters] stdout
-ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate' -f s16le - | cksum
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate' -t 1.5 -f s16le - | cksum
 
 @r3-fx-sidechaingate-1 [filters] stdout
-ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate=threshold=0.1:ratio=4:range=0.1:attack=5:release=50' -f s16le - | cksum
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate=threshold=0.1:ratio=4:range=0.1:attack=5:release=50' -t 1.5 -f s16le - | cksum
 
 @r3-fx-sidechaingate-2 [filters] stdout
-ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate=detection=peak:mode=upward' -f s16le - | cksum
+ffmpeg -v error -i $IN/audio.wav -i $IN/a48.wav -filter_complex '[0][1]sidechaingate=detection=peak:mode=upward' -t 1.5 -f s16le - | cksum

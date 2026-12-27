@@ -849,7 +849,7 @@ impl VideoFilter for Weave {
         } else {
             o.time_base = twice(prev.time_base);
             // the time is that of the second field
-            o.pts = frame.pts.map(|p| rescale(p, frame.time_base, o.time_base));
+            o.pts = frame.pts.map(|p| fffmpeg_core::rational::rescale_floor(p, frame.time_base, o.time_base));
         }
         self.count += 1;
         out.push(o);
@@ -1147,7 +1147,7 @@ mod tests {
     #[test]
     fn plane_and_frame_order_match_ffmpeg() {
         exact("swapuv", "", PixelFormat::Yuv420p);
-        exact("shuffleplanes", "0:2:1", PixelFormat::Yuv444p);
+        exact("shuffleplanes", "0:2:1", PixelFormat::Yuva444p);
         exact("shuffleplanes", "map0=1:map1=0", PixelFormat::Gbrp);
         exact("shuffleframes", "0 2 1", PixelFormat::Yuv420p);
         exact("shuffleframes", "2 -1 0 1", PixelFormat::Yuv420p);
