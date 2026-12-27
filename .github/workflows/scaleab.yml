@@ -2,6 +2,7 @@ name: scale A/B (temporary)
 on:
   push:
     branches: [scale-speed]
+    paths: ['.github/ab-trigger']
 jobs:
   ab:
     strategy:

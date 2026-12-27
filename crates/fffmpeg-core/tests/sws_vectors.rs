@@ -49,7 +49,7 @@ fn pictures_are_those_of_swscale() {
             bad.push(line);
         }
     }
-    assert!(n > 200);
+    assert!(n > 1100);
     assert!(bad.is_empty(), "{} of {n} differ:\n{}", bad.len(), bad.join("\n"));
 }
 

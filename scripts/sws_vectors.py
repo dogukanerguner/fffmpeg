@@ -19,6 +19,19 @@ PAIRS = [("yuv420p", "yuv420p"), ("yuv420p", "rgb24"), ("rgb24", "yuv420p"), ("g
          ("yuv420p", "gbrp"), ("gbrp", "yuv444p"), ("gray", "yuv420p"), ("bgr24", "gray"), ("yuyv422", "yuv422p"),
          ("yuv410p", "yuv420p"), ("uyvy422", "rgb24"), ("yuv420p", "yuyv422")]
 FORMATS = ["yuv420p", "yuv422p", "yuv444p", "gray", "nv12", "yuyv422", "rgb24", "bgr24", "rgba", "gbrp"]
+# every kernel, and every pair of formats, at these sizes
+MATRIX_SIZES = [((64, 48), (150, 110)), ((64, 48), (33, 21)), ((100, 38), (64, 64)), ((64, 48), (32, 48)),
+                ((64, 48), (64, 24))]
+MATRIX_KERNEL_PAIRS = [("yuv420p", "yuv420p"), ("yuv420p", "rgb24"), ("rgb24", "yuv420p"), ("gray", "gray")]
+MATRIX_FORMATS = ["yuv420p", "yuv422p", "yuv444p", "yuva420p", "gray", "nv12", "yuyv422", "rgb24", "rgba", "bgra",
+                  "gbrp"]
+# the common ratios, wide enough for every vector loop
+RATIOS = [((480, 270), (320, 180)), ((320, 180), (480, 270)), ((480, 270), (240, 136)), ((480, 270), (160, 90)),
+          ((480, 270), (214, 120)), ((240, 136), (480, 270)), ((480, 270), (360, 202)), ((480, 270), (100, 56)),
+          ((480, 270), (480, 180))]
+RATIO_PAIRS = [("yuv420p", "yuv420p"), ("yuv420p", "rgb24"), ("rgb24", "yuv420p"), ("nv12", "nv12"),
+               ("yuv420p", "bgra"), ("yuv422p", "gbrp")]
+RATIO_KERNELS = ["bicubic", "bilinear", "area", "neighbor", "lanczos"]
 BITS = {"yuv420p": 12, "yuv422p": 16, "yuv444p": 24, "gray": 8, "nv12": 12, "yuyv422": 16, "uyvy422": 16, "rgb24": 24,
         "bgr24": 24, "rgba": 32, "bgra": 32, "gbrp": 24, "yuva420p": 20, "yuv410p": 9}
 
@@ -65,6 +78,17 @@ def main():
         for df in FORMATS:
             if sf != df:
                 lines += [run(sf, w, h, df, w, h, "-") for w, h in [(64, 48), (100, 38)]]
+    for k in KERNELS:
+        for sf, df in MATRIX_KERNEL_PAIRS:
+            lines += [run(sf, *s, df, *d, k) for s, d in MATRIX_SIZES]
+    for sf in MATRIX_FORMATS:
+        for df in MATRIX_FORMATS:
+            if df != "yuyv422":
+                lines += [run(sf, *s, df, *d, "bicubic") for s, d in MATRIX_SIZES]
+    for k in RATIO_KERNELS:
+        for i, (sf, df) in enumerate(RATIO_PAIRS):
+            lines += [run(sf, *s, df, *d, k) for j, (s, d) in enumerate(RATIOS) if i == 0 or (i + j) % 2 == 0]
+    lines = list(dict.fromkeys(lines))
     root = pathlib.Path(__file__).resolve().parent.parent
     out = root / "crates/fffmpeg-core/tests/data/sws_vectors.txt"
     out.parent.mkdir(parents=True, exist_ok=True)

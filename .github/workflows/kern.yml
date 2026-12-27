@@ -1,0 +1,31 @@
+name: kernel bench (temporary)
+on:
+  push:
+    branches: [scale-speed]
+jobs:
+  k:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    env: {CARGO_PROFILE_RELEASE_STRIP: none, CARGO_PROFILE_RELEASE_DEBUG: '1', CARGO_PROFILE_RELEASE_LTO: 'false', CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: new}
+      - uses: actions/checkout@v4
+        with: {path: v030, ref: v0.3.0}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: lscpu | grep -i "model name"; if [ "$(uname -m)" = aarch64 ]; then rustc -O -o tp new/scripts/tmp/tp.rs && ./tp; fi
+      - run: cd new && cargo test --release -p fffmpeg-core sws 2>&1 | tail -30
+      - run: |
+          for w in v030 new; do (cd $w && cargo build --release -p fffmpeg-vfilters --example bench_scale 2>&1 | tail -1); cp $w/target/release/examples/bench_scale bs_$w; done
+          python3 new/scripts/tmp/kern.py bs_v030 bs_new
+          sudo apt-get install -y linux-tools-common linux-tools-generic linux-tools-$(uname -r) >/dev/null 2>&1 || true
+          PERF=$(find /usr/lib -name perf | head -1); echo "perf: $PERF"
+          for w in v030 new; do for a in "a1080.yuv 1920 1080 1280:720" "a720.yuv 1280 720 1920:1080"; do
+            echo "== $w $a"
+            sudo RAYON_NUM_THREADS=1 BENCH_ROUNDS=30 $PERF record -q -e cpu-clock -F 5000 -o p.data ./bs_$w $a
+            sudo $PERF report -i p.data --stdio --percent-limit 1.5 2>/dev/null | grep -v "^#" | grep -v "^$" | head -14
+            sudo $PERF annotate -i p.data --stdio -l 2>/dev/null | grep -E "^ +[0-9]+\.[0-9]+ .*:" | sort -rn | head -0 || true
+          done; done

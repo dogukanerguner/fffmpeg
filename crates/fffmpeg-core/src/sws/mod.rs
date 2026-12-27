@@ -22,7 +22,7 @@ mod kernels;
 
 pub use filter::Kernel;
 use filter::{build, chroma_position, Axis, Geometry};
-use kernels::{HFilter8, Ramp, VTap, Weights, PADDING};
+use kernels::{HFilter8, Ramp, Rows, Weights, PADDING};
 
 /// Options of a [`Scaler`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -500,7 +500,7 @@ impl Scaler {
                         out.fill(128);
                     } else {
                         c.prepare(tier, src, id, y, &mut rings[comp], bytes, words);
-                        kernels::v8(tier, &c.taps(y, &rings[comp]), &ROUND, out);
+                        c.taps(tier, y, &rings[comp]).v8(tier, &ROUND, out);
                     }
                 }
                 Sink::Pair { comps, .. } => {
@@ -513,7 +513,7 @@ impl Scaler {
                             continue;
                         }
                         c.prepare(tier, src, id, y, &mut rings[comp], bytes, words);
-                        kernels::v8(tier, &c.taps(y, &rings[comp]), &ROUND, half);
+                        c.taps(tier, y, &rings[comp]).v8(tier, &ROUND, half);
                     }
                     let (a, b) = pair.split_at(dw);
                     let (data, stride) = &mut t.out[0];
@@ -532,7 +532,7 @@ impl Scaler {
                     let two = self.comps.iter().take(2).all(|c| c.v.taps == 2);
                     let dither = if two { [0; 8] } else { ROUND };
                     for (i, out) in [&mut *yy, &mut *uu, &mut *vv].into_iter().enumerate() {
-                        kernels::v8(tier, &self.comps[i].taps(y, &rings[i]), &dither, out);
+                        self.comps[i].taps(tier, y, &rings[i]).v8(tier, &dither, out);
                     }
                     let (data, stride) = &mut t.out[0];
                     let row = data[r * *stride..][..4 * cw].chunks_exact_mut(4);
@@ -598,19 +598,19 @@ impl Scaler {
     ) {
         let k = &self.to_rgb;
         let dw = self.dst.1;
-        let taps: [Vec<VTap<'_>>; 3] = std::array::from_fn(|i| self.comps[i].taps(y, &rings[i]));
-        let at = |t: &[VTap<'_>], x: usize, n: usize, round: i32, shift: u32, out: &mut [i32]| {
-            let part: Vec<VTap<'_>> = t.iter().map(|(r, c)| (&r[x..x + n], *c)).collect();
-            kernels::v32(tier, &part, round, shift, &mut out[..n]);
+        let taps: [Rows<'_>; 3] = std::array::from_fn(|i| self.comps[i].taps(tier, y, &rings[i]));
+        let at = |t: &Rows<'_>, x: usize, n: usize, round: i32, shift: u32, out: &mut [i32]| {
+            t.from(x).v32(tier, round, shift, &mut out[..n]);
         };
-        // Two rows are blended without rounding, a single one is taken as it is.
+        // Two rows are blended without rounding for packed pixels, a single one is taken as
+        // it is.
         let (lt, ct) = (self.comps[0].v.taps, self.comps[1].v.taps);
-        let two = lt == 2 && ct == 2;
+        let two = lt == 2 && ct == 2 && !matches!(self.sinks[0], Sink::Planar { .. });
         let one = lt == 1 && ct == 1;
         let (mut yy, mut uu, mut vv) = ([0i32; BLOCK], [0i32; BLOCK], [0i32; BLOCK]);
         let (mut ly, mut cu, mut cv) = ([0i16; BLOCK], [0u8; BLOCK / 2], [0u8; BLOCK / 2]);
         let (mut r, mut g, mut b, mut a) = ([0u8; BLOCK], [0u8; BLOCK], [0u8; BLOCK], [255u8; BLOCK]);
-        let alpha = self.comps.get(3).filter(|_| alpha).map(|c| (c.taps(y, &rings[3]), c));
+        let alpha = self.comps.get(3).filter(|_| alpha).map(|c| c.taps(tier, y, &rings[3]));
         for x in (0..dw).step_by(BLOCK) {
             let n = BLOCK.min(dw - x);
             if k.full {
@@ -640,17 +640,14 @@ impl Scaler {
             } else {
                 let (round, dither) = if two { (0, [0; 8]) } else { (1 << 18, [64; 8]) };
                 let half = n.div_ceil(2);
-                let l: Vec<VTap<'_>> = taps[0].iter().map(|(r, c)| (&r[x..x + n], *c)).collect();
-                kernels::v16(tier, &l, round, &mut ly[..n]);
+                taps[0].from(x).v16(tier, round, &mut ly[..n]);
                 for (t, out) in [(&taps[1], &mut cu), (&taps[2], &mut cv)] {
-                    let c: Vec<VTap<'_>> = t.iter().map(|(r, c)| (&r[x / 2..x / 2 + half], *c)).collect();
-                    kernels::v8(tier, &c, &dither, &mut out[..half]);
+                    t.from(x / 2).v8(tier, &dither, &mut out[..half]);
                 }
                 kernels::ramp(&k.ramp, &ly[..n], &cu, &cv, [&mut r, &mut g, &mut b]);
             }
-            if let Some((t, _)) = &alpha {
-                let part: Vec<VTap<'_>> = t.iter().map(|(r, c)| (&r[x..x + n], *c)).collect();
-                kernels::v8(tier, &part, &[64; 8], &mut a[..n]);
+            if let Some(t) = &alpha {
+                t.from(x).v8(tier, &[64; 8], &mut a[..n]);
             }
             put(x, [&r[..n], &g[..n], &b[..n], &a[..n]]);
         }
@@ -693,8 +690,11 @@ impl Component {
         bytes: &mut Vec<u8>,
         words: &mut Vec<i16>,
     ) {
+        if let Some(f) = self.weaves(tier) {
+            return self.prepare_woven(f, tier, src, id, y, ring, bytes);
+        }
         let taps = self.v.taps;
-        let width = self.dw.next_multiple_of(4);
+        let width = self.dw.next_multiple_of(8);
         let slots = taps + 1;
         if ring.owner != id || ring.width != width || ring.tags.len() != slots {
             ring.owner = id;
@@ -747,13 +747,97 @@ impl Component {
         Some([line(row)?, line(row + 1)?])
     }
 
+    /// The horizontal filter, where it makes two rows at once whose samples alternate.
+    fn weaves(&self, tier: cpu::Tier) -> Option<&HFilter8> {
+        match &*self.h {
+            HPass::Bytes(f) if f.weaves(tier) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// [`Component::prepare`] with pairs of source rows, an even one and the next, in the
+    /// ring (the tags count pairs).
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_woven(
+        &self,
+        f: &HFilter8,
+        tier: cpu::Tier,
+        src: &VideoFrame,
+        id: u64,
+        y: usize,
+        ring: &mut Ring,
+        bytes: &mut Vec<u8>,
+    ) {
+        let taps = self.v.taps;
+        let width = 2 * self.dw.next_multiple_of(32);
+        let slots = taps.div_ceil(2) + 1;
+        if ring.owner != id || ring.width != width || ring.tags.len() != slots {
+            ring.owner = id;
+            ring.width = width;
+            ring.tags.clear();
+            ring.tags.resize(slots, u32::MAX);
+            ring.data.resize(width * slots, 0);
+        }
+        for (pair, _) in self.pairs(y) {
+            let slot = pair % slots;
+            if ring.tags[slot] == pair as u32 {
+                continue;
+            }
+            ring.tags[slot] = pair as u32;
+            let out = &mut ring.data[slot * width..][..width];
+            // (the row behind the last one is not used)
+            let rows = [2 * pair, (2 * pair + 1).min(self.sh - 1)];
+            let len = self.sw + PADDING;
+            bytes.resize((2 * len).max(bytes.len()), 0);
+            let (a, b) = bytes.split_at_mut(len);
+            f.run_woven(tier, [self.samples(src, rows[0], a), self.samples(src, rows[1], b)], out);
+            if let Some((mul, add)) = self.range {
+                kernels::change_range(out, mul, add);
+            }
+        }
+    }
+
+    /// The pairs of source rows output row `y` is made of, and their weights.
+    fn pairs(&self, y: usize) -> impl Iterator<Item = (usize, [i16; 2])> + '_ {
+        let n = self.v.taps;
+        let first = self.v.pos[y] as usize;
+        let coef = &self.v.coef[y * n..][..n];
+        let at = move |row: usize| row.checked_sub(first).and_then(|k| coef.get(k)).copied().unwrap_or(0);
+        (first / 2..(first + n).div_ceil(2)).map(move |p| (p, [at(2 * p), at(2 * p + 1)])).filter(|(_, c)| *c != [0; 2])
+    }
+
     /// The rows of the ring that make up output row `y`, with their weights.
-    fn taps<'a>(&self, y: usize, ring: &'a Ring) -> Vec<VTap<'a>> {
+    fn taps<'a>(&self, tier: cpu::Tier, y: usize, ring: &'a Ring) -> Rows<'a> {
+        if self.weaves(tier).is_some() {
+            let row = |p: usize| &ring.data[p % ring.tags.len() * ring.width..][..ring.width];
+            return Rows::woven(self.pairs(y).map(|(p, c)| (row(p), c)));
+        }
         let n = self.v.taps;
         let first = self.v.pos[y] as usize;
         let coef = &self.v.coef[y * n..][..n];
         let row = |k: usize| &ring.data[(first + k) % ring.tags.len() * ring.width..][..ring.width];
-        (0..n).filter(|k| coef[*k] != 0).map(|k| (row(k), coef[k])).collect()
+        Rows::plain((0..n).filter(|k| coef[*k] != 0).map(|k| (row(k), coef[k])))
+    }
+
+    /// A source row of bytes, followed by [`PADDING`] readable ones: in place, or
+    /// collected in `buf` (which holds that many).
+    fn samples<'a>(&self, src: &'a VideoFrame, row: usize, buf: &'a mut [u8]) -> &'a [u8] {
+        let Source::Bytes { plane, step, at } = self.source else { return buf };
+        let n = self.sw;
+        let p = &src.planes[plane];
+        let data = &p.data[row * p.stride..];
+        if step == 1 && data.len() >= n + PADDING {
+            // the bytes behind the row are only read, never used
+            return &data[..n + PADDING];
+        }
+        if step == 1 {
+            buf[..n].copy_from_slice(&data[..n]);
+        } else {
+            for (o, s) in buf[..n].iter_mut().zip(data[at..].iter().step_by(step)) {
+                *o = *s;
+            }
+        }
+        &buf[..n + PADDING]
     }
 
     fn filter_row(
@@ -769,22 +853,9 @@ impl Component {
         let n = self.sw;
         match self.source {
             Source::Neutral => out.fill(1 << 14),
-            Source::Bytes { plane, step, at } => {
-                let data = line(plane);
-                let samples: &[u8] = if step == 1 && data.len() >= n + PADDING {
-                    // the bytes behind the row are only read, never used
-                    &data[..n + PADDING]
-                } else {
-                    bytes.resize((n + PADDING).max(bytes.len()), 0);
-                    if step == 1 {
-                        bytes[..n].copy_from_slice(&data[..n]);
-                    } else {
-                        for (o, s) in bytes[..n].iter_mut().zip(data[at..].iter().step_by(step)) {
-                            *o = *s;
-                        }
-                    }
-                    &bytes[..n + PADDING]
-                };
+            Source::Bytes { .. } => {
+                bytes.resize((n + PADDING).max(bytes.len()), 0);
+                let samples = self.samples(src, row, bytes);
                 match &*self.h {
                     HPass::Bytes(f) => f.run(tier, samples, out),
                     HPass::Fast { step, chroma } => fast_bilinear(&samples[..n], *step, *chroma, &mut out[..self.dw]),
