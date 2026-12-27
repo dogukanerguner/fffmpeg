@@ -3,13 +3,12 @@ on: workflow_dispatch
 concurrency: {group: tmpcl, cancel-in-progress: false}
 jobs:
   q:
+    strategy: {matrix: {n: [1, 2, 3]}}
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg nasm
-      - run: cargo build --release -p fffmpeg --bin fffmpeg --config profile.release.lto=false --config profile.release.codegen-units=16
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: |
-          lscpu | grep "Model name"; cd tmpci; python3 -c "import random;random.seed(1);open('in.raw','wb').write(random.randbytes(96*64*3*2))"
-          python3 cl.py ../target/release/fffmpeg,ffmpeg 3000
+          lscpu | grep "Model name"; cd tmpci
+          for w in 1 4 24; do echo "== $w at a time"; timeout 1200 python3 cl.py ffmpeg 12000 $w || true; done
