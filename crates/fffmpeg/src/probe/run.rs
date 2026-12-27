@@ -419,7 +419,7 @@ pub fn main(args: &[String]) -> u8 {
         Err(Early::Fail(msg)) => {
             // ffmpeg logs these as fatal
             if log::enabled(1) {
-                eprintln!("{msg}");
+                eprintln!("{}", fffmpeg_core::redact::redact(&msg));
             }
             return 1;
         }
@@ -775,7 +775,7 @@ fn show_stream(w: &mut Writer, cli: &Cli, s: &StreamInfo, in_program: bool, deco
 fn show_format(w: &mut Writer, cli: &Cli, m: &Media) {
     let f = &m.format;
     w.header(Sec::Format);
-    w.str("filename", cli.print_filename.as_deref().unwrap_or(&f.filename));
+    w.str("filename", cli.print_filename.as_deref().unwrap_or(&fffmpeg_core::redact::redact(&f.filename)));
     w.int("nb_streams", f.nb_streams as i64);
     w.int("nb_programs", f.nb_programs as i64);
     w.int("nb_stream_groups", 0);

@@ -21,6 +21,7 @@ pub mod pixconv;
 pub mod pixfmt;
 pub mod rate;
 pub mod rational;
+pub mod redact;
 pub mod registry;
 pub mod sample;
 pub mod sws;

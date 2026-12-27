@@ -15,13 +15,25 @@ pub struct Target {
     pub playpath: String,
     /// The `tcUrl` of the connect command.
     pub tcurl: String,
+    /// User name and password, as they are written in the URL.
+    pub user: Option<(String, String)>,
 }
 
 impl Target {
     /// For messages: everything but the stream key.
     pub fn shown(&self) -> String {
         let host = bracketed(&self.host);
-        format!("{}://{host}:{}/{}", if self.tls { "rtmps" } else { "rtmp" }, self.port, self.app)
+        let scheme = if self.tls { "rtmps" } else { "rtmp" };
+        format!("{scheme}://{host}:{}/{}", self.port, self.shown_app())
+    }
+
+    /// The application for messages. Without a stream name it may be the key itself.
+    pub fn shown_app(&self) -> String {
+        match (self.app.as_str(), self.playpath.as_str()) {
+            ("", "") => String::new(),
+            (_, "") => "***".to_string(),
+            (app, _) => format!("{}/***", app.split('?').next().unwrap_or("")),
+        }
     }
 }
 
@@ -131,12 +143,11 @@ pub fn parse_url(url: &str, options: &Options) -> Result<Target> {
         Some(i) => (&rest[..i], rest[i..].trim_start_matches('/')),
         None => (rest, ""),
     };
-    if authority.contains('@') {
-        return Err(Error::unsupported(
-            "rtmp: user names and passwords in the URL (Adobe authentication) are not supported; servers that take \
-             them as part of the stream name do work (rtmp://host/app/name?user=...&pass=...)",
-        ));
-    }
+    let (user, authority) = match authority.rsplit_once('@') {
+        Some((u, a)) => (Some(u.split_once(':').unwrap_or((u, ""))), a),
+        None => (None, authority),
+    };
+    let user = user.map(|(name, password)| (name.to_string(), password.to_string()));
     let bad_port = || bad("invalid port in the URL");
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let (h, after) = v6.split_once(']').ok_or_else(|| bad("missing ']' in the address"))?;
@@ -158,7 +169,7 @@ pub fn parse_url(url: &str, options: &Options) -> Result<Target> {
     let playpath = text(options, "rtmp_playpath").unwrap_or_else(|| stream_name(url_playpath));
     let tcurl = text(options, "rtmp_tcurl")
         .unwrap_or_else(|| format!("{}://{}:{port}/{app}", if tls { "rtmps" } else { "rtmp" }, bracketed(host)));
-    Ok(Target { tls, host: host.to_string(), port, app, playpath, tcurl })
+    Ok(Target { tls, host: host.to_string(), port, app, playpath, tcurl, user })
 }
 
 /// The value of `-rtmp_conn`: `B:1 S:text N:2 O:1 NS:name:text NN:name:3 O:0 Z:`. A type
@@ -301,7 +312,7 @@ mod tests {
         assert_eq!(t("rtmp://h/ondemand/x/y"), s("h", 1935, "ondemand", "x/y", "rtmp://h:1935/ondemand"));
         assert_eq!(t("rtmp://h/stream"), s("h", 1935, "stream", "", "rtmp://h:1935/stream"));
         assert_eq!(t("rtmp://h"), s("h", 1935, "", "", "rtmp://h:1935/"));
-        for u in ["rtmp://h:0/a", "rtmp://h:99999/a", "rtmp://[::1/a", "http://h/a", "rtmp:h", "rtmp://u:p@h/a/b"] {
+        for u in ["rtmp://h:0/a", "rtmp://h:99999/a", "rtmp://[::1/a", "http://h/a", "rtmp:h"] {
             assert!(parse_url(u, &Options::new()).is_err(), "{u}");
         }
         // options win over the URL
@@ -310,8 +321,14 @@ mod tests {
         assert_eq!((r.app.as_str(), r.playpath.as_str(), r.tcurl.as_str()), ("x/y", "k", "rtmp://z/w"));
         let r = parse_url("rtmp://h/key", &opts(&[("rtmp_app", "live")])).unwrap();
         assert_eq!((r.app.as_str(), r.playpath.as_str()), ("live", "key"));
+        // user name and password go nowhere but into the authentication
+        let r = parse_url("rtmp://joe:p%40:w@h:19/a/b", &Options::new()).unwrap();
+        assert_eq!((r.host.as_str(), r.port, r.tcurl.as_str()), ("h", 19, "rtmp://h:19/a"));
+        assert_eq!(r.user, Some(("joe".to_string(), "p%40:w".to_string())));
+        assert_eq!(r.shown(), "rtmp://h:19/a/***");
         // the key is not shown
-        assert_eq!(parse_url("rtmp://h/a/SECRET", &Options::new()).unwrap().shown(), "rtmp://h:1935/a");
+        assert_eq!(parse_url("rtmp://h/a/SECRET", &Options::new()).unwrap().shown(), "rtmp://h:1935/a/***");
+        assert_eq!(parse_url("rtmp://h/SECRET", &Options::new()).unwrap().shown(), "rtmp://h:1935/***");
     }
 
     #[test]

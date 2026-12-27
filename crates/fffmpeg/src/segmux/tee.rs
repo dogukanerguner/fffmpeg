@@ -1,7 +1,7 @@
 //! The `tee` muxer: the same packets to several outputs
 //! (`-f tee "[f=mp4]a.mp4|[f=hls:hls_time=4]b.m3u8"`), with `select`, `onfail` and
 //! per-output muxer options.
-use super::{create_inner, inner_format, strip_file_url};
+use super::{create_inner, dict, fifo, inner_format, strip_file_url};
 use fffmpeg_core::traits::Chapter;
 use fffmpeg_core::{rescale, Error, MediaType, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream};
 
@@ -12,6 +12,9 @@ struct Slave {
     options: Options,
     select: Option<Vec<String>>,
     ignore_failure: bool,
+    /// `use_fifo`, `fifo_options`: the output on a thread of its own.
+    use_fifo: Option<bool>,
+    fifo_options: Option<String>,
     muxer: Option<Box<dyn Muxer>>,
     /// Outer stream index → index in this output.
     map: Vec<Option<usize>>,
@@ -55,6 +58,14 @@ fn split_tokens(s: &str, sep: char, stop: Option<char>) -> (Vec<String>, Option<
     (out, None)
 }
 
+fn truth(v: &str) -> Result<bool> {
+    match v.trim() {
+        "1" | "true" | "yes" | "on" | "y" => Ok(true),
+        "0" | "false" | "no" | "off" | "n" => Ok(false),
+        v => Err(Error::arg(format!("tee: invalid value '{v}' for option 'use_fifo'"))),
+    }
+}
+
 /// One output, already without the escaping that protected `|`.
 fn parse_slave(spec: &str) -> Result<Slave> {
     let spec_trim = spec.trim_start();
@@ -72,6 +83,8 @@ fn parse_slave(spec: &str) -> Result<Slave> {
         options: Options::new(),
         select: None,
         ignore_failure: false,
+        use_fifo: None,
+        fifo_options: None,
         muxer: None,
         map: Vec::new(),
         shift_us: None,
@@ -103,8 +116,8 @@ fn parse_slave(spec: &str) -> Result<Slave> {
                     }
                 }
             }
-            // a FIFO only moves the output to its own thread
-            "use_fifo" | "fifo_options" => {}
+            "use_fifo" => slave.use_fifo = Some(truth(&v)?),
+            "fifo_options" => slave.fifo_options = Some(v),
             k if k == "bsfs" || k.starts_with("bsfs/") => {
                 // the muxers here convert between the MP4 and the Annex B / ADTS forms themselves
                 for b in v.split(',').map(str::trim).filter(|b| !b.is_empty()) {
@@ -150,13 +163,18 @@ fn spec_matches(spec: &str, st: &Stream, type_index: usize) -> Result<bool> {
 }
 
 pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
-    let _ = opts;
+    let use_fifo = opts.get("use_fifo").map(truth).transpose()?.unwrap_or(false);
     let mut slaves = Vec::new();
     for spec in split_tokens(out.name(), '|', None).0 {
         if spec.trim().is_empty() {
             continue;
         }
-        slaves.push(parse_slave(&spec)?);
+        let mut slave = parse_slave(&spec)?;
+        slave.use_fifo.get_or_insert(use_fifo);
+        if slave.fifo_options.is_none() {
+            slave.fifo_options = opts.get("fifo_options").map(str::to_string);
+        }
+        slaves.push(slave);
     }
     if slaves.is_empty() {
         return Err(Error::arg("tee: no outputs given"));
@@ -166,7 +184,15 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
 
 impl Slave {
     fn open(&mut self, streams: &[Stream], metadata: &Metadata, chapters: &[Chapter]) -> Result<()> {
-        let desc = inner_format(self.format.as_deref(), &self.filename)?;
+        // (a queue does not change what the format behind it can take)
+        let format = match self.format.as_deref() {
+            Some("fifo") => {
+                self.use_fifo = Some(true);
+                self.options.get("fifo_format").map(str::to_string)
+            }
+            f => f.map(str::to_string),
+        };
+        let desc = inner_format(format.as_deref(), &self.filename)?;
         if desc.name == "tee" {
             return Err(Error::arg("tee: an output of tee cannot be tee"));
         }
@@ -218,7 +244,16 @@ impl Slave {
             // only an output of its own gets the 0.7 s of the command line's -muxdelay
             self.options.set("muxdelay", "0");
         }
-        let mut m = create_inner(desc, &self.filename, &self.options)?;
+        let live = fifo::wants_reconnect(&self.filename, &self.options)?;
+        let mut m: Box<dyn Muxer> = if live || self.use_fifo == Some(true) {
+            let mut options = self.options.clone();
+            for (k, v) in dict(self.fifo_options.as_deref()).iter() {
+                options.set(k, v);
+            }
+            Box::new(fifo::FifoMuxer::new(desc, &self.filename, &options, live)?)
+        } else {
+            create_inner(desc, &self.filename, &self.options)?
+        };
         if !chapters.is_empty() {
             m.set_chapters(chapters);
         }

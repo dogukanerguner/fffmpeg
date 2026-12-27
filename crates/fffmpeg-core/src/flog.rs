@@ -31,8 +31,9 @@ pub fn reporting() -> bool {
 }
 
 /// Write `text`, a message of level `l`, to standard error and to the report, as far as
-/// each of them takes that level.
+/// each of them takes that level. Stream keys and passwords do not get through.
 pub fn out(l: u8, text: &str) {
+    let text = &*crate::redact::redact(text);
     if level() >= l {
         eprint!("{text}");
     }

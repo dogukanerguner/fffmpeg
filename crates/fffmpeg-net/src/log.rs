@@ -6,7 +6,7 @@ pub type LogFn = fn(level: u8, msg: &str);
 
 fn default_log(level: u8, msg: &str) {
     if level <= 3 {
-        eprintln!("{msg}");
+        eprintln!("{}", fffmpeg_core::redact::redact(msg));
     }
 }
 

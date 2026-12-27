@@ -993,7 +993,12 @@ fn build_plan(
             ));
             Error::arg("")
         };
-        let format: &'static FormatDesc = match fo.get("f") {
+        // (what matters about a queue is the format behind it)
+        let name = match fo.get("f") {
+            Some("fifo") => fo.get("fifo_format").filter(|f| *f != "fifo"),
+            f => f,
+        };
+        let format: &'static FormatDesc = match name {
             Some(name) => reg
                 .muxer_by_name(name)
                 .ok_or_else(|| no_muxer(format!("Requested output format '{name}' is not known.")))?,
@@ -4666,10 +4671,17 @@ fn run_plan(
                 mopts.set("chapter_timebase_den", "1000000000");
             }
         }
-        let mut output =
-            if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
-        let meter = output.meter();
-        let muxer = (o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?;
+        let live = crate::segmux::fifo::wants_reconnect(&o.url, &mopts)?;
+        let (muxer, meter) = if (live || o.fo.get("f") == Some("fifo")) && !dry_run {
+            let m = crate::segmux::fifo::FifoMuxer::new(o.format, &o.url, &mopts, live)?;
+            let meter = m.meter();
+            (Box::new(m) as Box<dyn Muxer>, meter)
+        } else {
+            let mut output =
+                if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
+            let meter = output.meter();
+            ((o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?, meter)
+        };
         // metadata
         let mut metadata = Metadata::new();
         let map_md = o.fo.get("map_metadata");
