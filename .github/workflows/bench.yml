@@ -31,7 +31,7 @@ permissions:
 
 concurrency:
   group: bench-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,6 +40,7 @@ jobs:
   bench:
     name: bench (${{ matrix.arch }})
     if: github.event.inputs.probe != 'true'
+    continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -104,9 +105,14 @@ jobs:
   # Where the native H.264 decoder spends its time on this runner: decode time per
   # SIMD tier against ffmpeg, time per kernel, and a sampling profile.
   h264-probe:
-    name: h264 probe (x86_64)
+    name: h264 probe (${{ matrix.os }})
     if: github.event.inputs.probe == 'true'
-    runs-on: ubuntu-latest
+    continue-on-error: true
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -115,17 +121,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg binutils nasm pkg-config
-          sudo apt-get install -y linux-tools-common linux-tools-generic || echo "perf is not available"
+          sudo apt-get install -y linux-tools-common linux-tools-generic || sudo apt-get install -y linux-perf || echo "perf is not available"
+          find -L /usr/lib/linux-tools* /usr/lib/linux-perf* /usr/bin -maxdepth 3 -name 'perf*' 2>/dev/null | head || true
       - name: Probe
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
-        run: bash scripts/h264_probe.sh probe-out "$RUNS"
+          TEST: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+        run: bash scripts/h264_ab.sh probe-out "$RUNS" || true
       - name: Report
         if: always()
         run: cat probe-out/report.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: h264-probe
+          name: h264-probe-${{ matrix.os }}
           path: probe-out
           if-no-files-found: warn
