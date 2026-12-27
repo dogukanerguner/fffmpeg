@@ -27,6 +27,8 @@ import bench
 out, runs = sys.argv[1], int(sys.argv[2])
 clips = bench.camera_clips(os.environ.get("CLIPS") or os.path.expanduser("~/.cache/fffmpeg-bench"))
 names = ["ffmpeg"] + [n for n in ["base", "new"] + sorted(os.path.basename(p)[:-6] for p in glob.glob("scripts/ab/*.patch")) if os.path.exists(f"{out}/dec-{n}")]
+# The allocator settings of the command line tool, which decode_bench does not make.
+cli_env = dict(os.environ, MALLOC_MMAP_THRESHOLD_="33554432", MALLOC_TRIM_THRESHOLD_="268435456")
 ratio = {}
 def md5(p):
     h = hashlib.md5()
@@ -44,7 +46,7 @@ for label, c in clips:
         for t in (1, 0):
             for n in names[i % len(names):] + names[:i % len(names)]:
                 a, w = os.times(), time.time()
-                subprocess.run(cmd(n, t), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(cmd(n, t), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=None if n == "ffmpeg" else cli_env)
                 w, b = time.time() - w, os.times()
                 u = b.children_user + b.children_system - a.children_user - a.children_system
                 o = best.get((n, t), (9e9, 9e9))

@@ -140,7 +140,7 @@ jobs:
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
           TEST: ${{ matrix.n == 2 && '1' || '' }}
-          SWEEP: '1'
+          SWEEP: ''
         run: bash scripts/h264_ab.sh probe-out "$RUNS" || true
       - name: Report
         if: always()
