@@ -7,8 +7,9 @@
 - Live output can reconnect: `-reconnect 1` on `rtmp(s)://` outputs, or ffmpeg's `fifo` muxer (`-f fifo
   -attempt_recovery 1 …`), which is new, also for the outputs of `tee` (`use_fifo`, `fifo_options`).
 - `rtmp://user:password@host/…`: the `adobe` and `llnw` authentication schemes.
-- Transcoding to libx264 needs less memory: planes are recycled between decoder and encoder, fewer pictures wait
-  in queues, and the H.264 decoder uses half of the cores when its pictures go straight to libx264.
+- Transcoding H.264 needs less memory: planes are recycled between decoder and encoder. Live streams (`rtmp(s)://`
+  outputs, `-re`) also keep fewer pictures in queues, and decode on half of the cores when the pictures go straight
+  to libx264.
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at
   CRF 23, `medium`), as ffmpeg does and as on the other platforms. This costs far more CPU time than the hardware
   encoder that was used before; `-c:v h264_videotoolbox` selects that one.

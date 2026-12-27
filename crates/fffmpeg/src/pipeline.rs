@@ -1901,8 +1901,8 @@ fn batch_channel<T>(cap: usize) -> (Sender<Batch<T>>, BatchRx<T>) {
 // Demux thread
 // ---------------------------------------------------------------------------------------------
 
-/// Decoded pictures in one queue between two stages.
-const QUEUED_PICTURE_BYTES: usize = 4 << 20;
+/// Decoded pictures in one queue between two stages of a live stream.
+const LIVE_QUEUE_BYTES: usize = 4 << 20;
 
 struct CopyRoute {
     tx: Sender<Batch<MuxMsg>>,
@@ -4917,6 +4917,11 @@ fn run_plan(
             (md, disp)
         };
 
+    // A live stream runs for days and only has to keep up with the clock: it gets by with
+    // less memory. (Files are not treated like that: on a busy machine it cost 1080p
+    // transcodes some percent of their speed.)
+    let live = inputs.iter().any(|i| i.readrate > 0.0)
+        || outputs.iter().any(|o| ["rtmp://", "rtmps://"].iter().any(|s| o.url.contains(s)));
     // Pictures that go from the decoder to libx264 as they are: decoding takes a small part
     // of the time encoding does, so half of the threads keep up, and every thread less is a
     // picture and its working memory less.
@@ -4938,7 +4943,7 @@ fn run_plan(
         .enumerate()
         .map(|(f, i)| {
             let h264 = |s: usize| i.streams[s].params.codec_id == CodecId::H264;
-            (0..i.streams.len()).map(|s| h264(s) && slow_consumers((f, s))).collect()
+            (0..i.streams.len()).map(|s| live && h264(s) && slow_consumers((f, s))).collect()
         })
         .collect();
 
@@ -4986,11 +4991,10 @@ fn run_plan(
                 graph.outputs[pad].accept = Some(accept);
             }
         }
-        // Pictures wait in front of the filters and behind them. Three of them already even
-        // out what the stages do differently (measured: as fast as eight, two are slower).
+        // Pictures wait in front of the filters and behind them.
         let picture = |p: &fffmpeg_core::CodecParameters| p.width * p.height * 3 / 2;
         let biggest = g_inputs.iter().map(|&(f, s)| picture(&inputs[f].streams[s].params)).max().unwrap_or(0);
-        let pictures = (QUEUED_PICTURE_BYTES / biggest.max(1)).clamp(3, 8);
+        let pictures = if live { (LIVE_QUEUE_BYTES / biggest.max(1)).clamp(3, 8) } else { 8 };
         let mut in_rx = Vec::new();
         let mut in_streams = Vec::new();
         for &(f, s) in &g_inputs {

@@ -506,12 +506,14 @@ fn several_outputs_from_one_encode() {
     let (fa, fb, file) = (d.path("a.flv"), d.path("b.flv"), d.path("c.mp4"));
     let ra = spawn(FFFMPEG, &format!("-listen 1 -i {a} -t 1 -c copy {fa}"));
     let rb = spawn(FFFMPEG, &format!("-listen 1 -i {b} -c copy {fb}"));
+    // (a backslash is an escape character in a tee specification)
+    let to_file = file.replace('\\', "/");
     let slave = "f=flv:onfail=ignore:use_fifo=1:fifo_options=attempt_recovery=1\\\\\\:recovery_wait_time=0.2\\\\\\:max_recovery_attempts=40";
     let o = finish(spawn(
         FFFMPEG,
         &format!(
             "-re -f lavfi -i testsrc2=s=320x240:r=25:d=5 -f lavfi -i sine=r=44100:d=5 -c:v libx264 -g 25 -c:a aac \
-             -flags +global_header -map 0:v -map 1:a -f tee [{slave}]{a}|[{slave}]{b}|{file}"
+             -flags +global_header -map 0:v -map 1:a -f tee [{slave}]{a}|[{slave}]{b}|{to_file}"
         ),
     ));
     ok(o, "the sender");
