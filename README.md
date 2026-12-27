@@ -637,7 +637,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   (±1; up to 744 of 65535 from 8-bit YUV to `rgb48`). This was measured on arm64; on x86-64 ffmpeg's
   own assembly rounds differently from its C code, and the two outputs are about 70 dB PSNR apart.
   The exact arithmetic costs time: most scaling jobs use about 1.3 to 2 times the CPU time of
-  FFFmpeg 0.2.0, whose results were only close.
+  FFFmpeg 0.3.0, whose results were only close.
 * **HLS**: tags inside fMP4 segments are kept when a playlist is copied to another file; ffmpeg drops them.
 
 **Works, with caveats**

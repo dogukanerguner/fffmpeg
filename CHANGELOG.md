@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+Drop-in compatibility, second round (`scripts/compat.py`):
+
+- Damaged input is reported at `-v error` (so `ffmpeg -v error -i file -f null -` finds
+  broken files): undecodable packets with ffmpeg's `Error submitting packet to decoder`
+  line, cut Matroska files, broken Ogg pages, JPEG scans and GIF images.
+- SVT-AV1: several encoders in one process (`-chunks`, several outputs) no longer crash or hang now and
+  then; starting and stopping them is serialised, and a stopped encoder finishes its pictures first.
+- The default bit rates of MP3 and AAC follow the sample rate and channel count as in
+  ffmpeg (MP3 mono at 44.1 kHz: 64 kb/s, was 128; AAC mono: 69 kb/s, was 96).
+- Corpus: 2,379 of the 2,397 commands of round one and 553 of 570 new ones do what ffmpeg 8.1.2 does.
+- Scaler: the default bicubic and every other `flags=` value, the pixel format conversions and the
+  colour range handling of `scale` compute what swscale computes (8-bit; exceptions in the README).
+  Most scaling jobs are slower than in 0.3.0 for it (about 1.3 to 2 times the CPU time; ratios that
+  the old scaler had no fast path for, such as 1080p to 854x480, are faster).
+- Timing: seeks and stream copies land where ffmpeg's do in MP4, Matroska, MPEG-TS and FLV; edit lists
+  are applied when decoding; gaps in audio reach the output; `aresample=async`, `min_comp`,
+  `min_hard_comp`, `comp_duration`, `max_soft_comp`, `first_pts`; `-frames` ends the other streams;
+  `.m4v`, `.m4a`, `.3gp` and `.f4v` get a constant frame rate; `-muxdelay`, `-muxpreload`, `-copytb`.
+- Options that only gave a warning now work: `-report` / `FFREPORT`, `-vstats` / `-vstats_file`,
+  `-max_error_rate`, `-abort_on`, `-qphist`, `-fix_sub_duration`; also `-attach`, `-dump_attachment`,
+  `-use_editlist`.
+- Streams: covers of MP3 / FLAC survive conversion; MP4 and MOV get subtitles only when asked, `.mka`
+  no video; unlabeled outputs of `-filter_complex` join the first file whatever is mapped there, and
+  several `-filter_complex` graphs can feed each other; `-map 0 -c copy` of an MP4 with chapters works.
+- Containers: chapters in MP3 and Ogg; `-flvflags add_keyframe_index`; DASH `-hls_playlist` and
+  `-streaming`; `-movflags global_sidx`; HLS master playlists as ffmpeg writes them; 48 kHz MP3 in FLV.
+- Errors: the text and exit status of streams a container refuses, wrong stream specifiers, wrong graphs,
+  unknown filter options and protocols.
+
+## 0.3.0 — 2026-12-27
+
 - Live streaming: `rtmp://` and `rtmps://` as output (publish), as input (play) and with `-listen 1`
   for one peer, so `-f flv rtmp://a.rtmp.youtube.com/live2/KEY` has something to connect with. H.264,
   AAC, MP3, and HEVC / AV1 / VP9 / Opus / FLAC / AC-3 in Enhanced RTMP. Certificates are verified
@@ -27,35 +58,6 @@
   binaries): 23 % fewer bits at equal PSNR and 35 % fewer at equal SSIM (mean of seven clips) in about
   twice the processor time; `-preset ultrafast` takes about as long as OpenH264 with all threads.
   `-c:v libopenh264` still selects the old one. 8-bit 4:2:0 progressive only, no two-pass.
-
-Drop-in compatibility, second round (`scripts/compat.py`):
-
-- Damaged input is reported at `-v error` (so `ffmpeg -v error -i file -f null -` finds
-  broken files): undecodable packets with ffmpeg's `Error submitting packet to decoder`
-  line, cut Matroska files, broken Ogg pages, JPEG scans and GIF images.
-- SVT-AV1: several encoders in one process (`-chunks`, several outputs) no longer crash or hang now and
-  then; starting and stopping them is serialised, and a stopped encoder finishes its pictures first.
-- The default bit rates of MP3 and AAC follow the sample rate and channel count as in
-  ffmpeg (MP3 mono at 44.1 kHz: 64 kb/s, was 128; AAC mono: 69 kb/s, was 96).
-- Corpus: 2,379 of the 2,397 commands of round one and 553 of 570 new ones do what ffmpeg 8.1.2 does.
-- Scaler: the default bicubic and every other `flags=` value, the pixel format conversions and the
-  colour range handling of `scale` compute what swscale computes (8-bit; exceptions in the README).
-  Most scaling jobs are slower than in 0.2.0 for it (about 1.3 to 2 times the CPU time; ratios that
-  the old scaler had no fast path for, such as 1080p to 854x480, are faster).
-- Timing: seeks and stream copies land where ffmpeg's do in MP4, Matroska, MPEG-TS and FLV; edit lists
-  are applied when decoding; gaps in audio reach the output; `aresample=async`, `min_comp`,
-  `min_hard_comp`, `comp_duration`, `max_soft_comp`, `first_pts`; `-frames` ends the other streams;
-  `.m4v`, `.m4a`, `.3gp` and `.f4v` get a constant frame rate; `-muxdelay`, `-muxpreload`, `-copytb`.
-- Options that only gave a warning now work: `-report` / `FFREPORT`, `-vstats` / `-vstats_file`,
-  `-max_error_rate`, `-abort_on`, `-qphist`, `-fix_sub_duration`; also `-attach`, `-dump_attachment`,
-  `-use_editlist`.
-- Streams: covers of MP3 / FLAC survive conversion; MP4 and MOV get subtitles only when asked, `.mka`
-  no video; unlabeled outputs of `-filter_complex` join the first file whatever is mapped there, and
-  several `-filter_complex` graphs can feed each other; `-map 0 -c copy` of an MP4 with chapters works.
-- Containers: chapters in MP3 and Ogg; `-flvflags add_keyframe_index`; DASH `-hls_playlist` and
-  `-streaming`; `-movflags global_sidx`; HLS master playlists as ffmpeg writes them; 48 kHz MP3 in FLV.
-- Errors: the text and exit status of streams a container refuses, wrong stream specifiers, wrong graphs,
-  unknown filter options and protocols.
 
 New encoders, written from the published specifications in pure Rust:
 
