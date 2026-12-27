@@ -16,6 +16,7 @@
 //! | `http_persistent` | 0 sends `Connection: close` (default 1: keep-alive) |
 //! | `seekable` | -1 auto (default), 0 never use range requests for seeking, 1 assume they work |
 //! | `http_proxy` | `http://host:port` proxy (the `http_proxy` / `no_proxy` environment variables are honoured for non-local hosts) |
+use crate::base64;
 use crate::log::{verbose, warning};
 use crate::transport::{Transport, TransportConfig};
 use crate::url::{host_of, path_of, split_userinfo};
@@ -185,19 +186,6 @@ impl HttpOptions {
             .collect();
         (!list.is_empty()).then(|| list.join("; "))
     }
-}
-
-fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    out
 }
 
 fn percent_decode(s: &str) -> Vec<u8> {

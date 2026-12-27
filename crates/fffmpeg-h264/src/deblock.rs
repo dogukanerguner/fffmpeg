@@ -205,11 +205,34 @@ impl Ctx {
     pub fn deblock_row(&mut self, mb_y: usize) {
         if self.structure == PICT_FRAME {
             for mb_x in 0..self.mb_w {
+                if self.quiet_tab[mb_y * self.mb_w + mb_x] || self.below_filter_qp(mb_x, mb_y) {
+                    continue;
+                }
                 self.deblock_mb(mb_x, mb_y);
             }
         } else {
             self.deblock_field_row(mb_y);
         }
+    }
+
+    /// Whether the quantisers of the macroblock and of its neighbours to the left and
+    /// above are so low that no edge of it is filtered: alpha is 0 below index 16, and
+    /// so is beta. The index of an edge is at most the larger QP of its two sides plus
+    /// the offset of the slice, and a chroma QP at most the luma QP plus its offset.
+    #[inline(always)]
+    fn below_filter_qp(&self, mb_x: usize, mb_y: usize) -> bool {
+        let xy = mb_y * self.mb_w + mb_x;
+        let left = if mb_x > 0 { xy - 1 } else { xy };
+        let top = if mb_y > 0 { xy - self.mb_w } else { xy };
+        let sn = self.slice_table[xy];
+        // (Another slice may have other chroma offsets.)
+        if sn == u32::MAX || self.slice_table[left] != sn || self.slice_table[top] != sn {
+            return false;
+        }
+        let sd = &self.slices[sn as usize];
+        let qp = self.qp_tab[xy].max(self.qp_tab[left]).max(self.qp_tab[top]) as i32;
+        let chroma = sd.chroma_qp_offset[0].max(sd.chroma_qp_offset[1]).max(0) as i32;
+        qp + chroma + (sd.alpha_offset as i32).min(sd.beta_offset as i32) < 16
     }
 
     #[inline(always)]
@@ -585,9 +608,17 @@ impl Ctx {
             let t8 = t & MB_T8X8 != 0;
             let y = m.y;
             let c = m.c;
-            let qpc = [chroma_qp(qp, sd.chroma_qp_offset[0]), chroma_qp(qp, sd.chroma_qp_offset[1])];
-            // Thresholds of the internal edges: luma, Cb, Cr.
-            let inner = [thresh(qp, a_off, b_off), thresh(qpc[0], a_off, b_off), thresh(qpc[1], a_off, b_off)];
+            // The chroma QPs and the thresholds of the internal edges (luma, Cb, Cr): most
+            // macroblocks of a P or B picture have no edge to filter and need neither.
+            let mut known = None;
+            macro_rules! inner {
+                () => {
+                    *known.get_or_insert_with(|| {
+                        let qpc = sd.chroma_qp_offset.map(|o| chroma_qp(qp, o));
+                        (qpc, [thresh(qp, a_off, b_off), thresh(qpc[0], a_off, b_off), thresh(qpc[1], a_off, b_off)])
+                    })
+                };
+            }
             // Which internal edges can have differing motion.
             let uniform = t & MB_UNIFORM != 0;
             let (mv_v, mv_h): (u8, u8) = if intra || uniform {
@@ -628,7 +659,7 @@ impl Ctx {
                         break 'mb_edge;
                     }
                     if dir == 1 && m.top_mode == 2 {
-                        self.deblock_top_field_pair(m, &sd, sn, qp, qpc);
+                        self.deblock_top_field_pair(m, &sd, sn, qp, inner!().0);
                         break 'mb_edge;
                     }
                     let nt = *self.cur_mb_type.add(nxy);
@@ -660,6 +691,7 @@ impl Ctx {
                         }
                         strengths(two, one)
                     };
+                    let (qpc, inner) = inner!();
                     let nqp = self.qp_tab[nxy] as i32;
                     let noff = if nsn == sn { sd.chroma_qp_offset } else { self.slices[nsn as usize].chroma_qp_offset };
                     let th = if nqp == qp && noff == sd.chroma_qp_offset {
@@ -694,6 +726,7 @@ impl Ctx {
                         }
                         strengths(two, one)
                     };
+                    let inner = inner!().1;
                     let step = 4 * edge as isize;
                     self.filter(
                         if dir == 0 { y.offset(step) } else { y.offset(step * ls) },

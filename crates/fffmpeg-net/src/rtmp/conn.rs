@@ -134,7 +134,7 @@ impl Conn {
         while done < out.len() {
             if self.pos == self.end && !self.fill(Some(until.saturating_duration_since(Instant::now())))? {
                 return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
+                    io::ErrorKind::ConnectionReset,
                     "the connection was closed during the RTMP handshake",
                 ));
             }
@@ -374,6 +374,11 @@ impl Conn {
                     })
                 }
                 Ok(_) => continue,
+                // (hung up in the dialogue, with or without good manners, see `session::refusal`)
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    let e = context(what, e);
+                    return Err(io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string()));
+                }
                 Err(e) => return Err(context(what, e)),
             };
             match accept(&c) {

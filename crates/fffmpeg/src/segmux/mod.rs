@@ -9,6 +9,7 @@ use fffmpeg_core::{
 
 pub mod clock;
 pub mod dash;
+pub mod fifo;
 pub mod fmp4;
 pub mod hls;
 pub mod segment;
@@ -388,6 +389,11 @@ pub fn register(reg: &mut Registry) {
         no_file: true,
         global_header: true,
         ..FormatDesc::new("dash", "DASH Muxer")
+    });
+    reg.add_format(FormatDesc {
+        muxer: Some(fifo::create),
+        no_file: true,
+        ..FormatDesc::new("fifo", "FIFO queue pseudo-muxer")
     });
     reg.add_format(FormatDesc {
         muxer: Some(tee::create),
