@@ -3864,7 +3864,9 @@ fn video_sync_mode(
         }
         return Ok(m);
     }
-    let mut mode = if has_rate { Mode::Cfr } else { Mode::for_format(o.format.name) };
+    // `fifo` counts as itself, not as the format inside
+    let muxer = if o.fo.get("f") == Some("fifo") { "fifo" } else { o.format.name };
+    let mut mode = if has_rate { Mode::Cfr } else { Mode::for_format(muxer) };
     if mode == Mode::Cfr {
         // a file with nothing but this stream may start late without the gap being filled
         let alone = src.map_or(false, |(f, _)| inputs[f].streams.len() == 1 && inputs[f].ts_offset_us == 0);

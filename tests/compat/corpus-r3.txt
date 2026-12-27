@@ -2151,3 +2151,12 @@ ffmpeg -y -v error -i $IN/src.mp4 -fps_mode vfr -an -vf 'scale=64:36,setpts=PTS*
 
 @r3-fs-fpsmode-bad-copy [rate] stdout
 ffmpeg -y -v error -i $IN/src.mp4 -an -c copy -fps_mode foo o.mkv; echo rc=$?
+
+@r3-fs-fifo-mpegts [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -map 0:v -vf 'scale=64:36,setpts=PTS*1.5' -c:v libx264 -f fifo -fifo_format mpegts o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-fifo-flv [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -map 0:v -vf 'scale=64:36,setpts=PTS*1.5' -c:v libx264 -f fifo -fifo_format flv o.x | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
+
+@r3-fs-tee-mp4 [rate] stdout
+ffmpeg -y -v error -progress - -i $IN/src.mp4 -map 0:v -vf 'scale=64:36,setpts=PTS*1.5' -c:v libx264 -f tee '[f=mp4]o.x' | grep -E '^(frame|dup_frames|drop_frames)=' | tail -3
