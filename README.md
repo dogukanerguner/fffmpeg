@@ -301,7 +301,18 @@ with `medium`). Against other references (mean of five 720p and 1080p clips, Lin
 transform), so it needs more bits than OpenH264 on each of the clips; `superfast` and the slower presets
 needed fewer on each.
 
-Speed relative to OpenH264 (geometric mean of the same five clips on GitHub's 4 vCPU runners: AMD EPYC
+Encoding time relative to libx264 at the same preset and CRF 23 (geometric mean of four camera clips and a test
+pattern, 720p and 1080p, on GitHub's 4 vCPU runners; below 1 is faster):
+
+| | x86-64 (AMD EPYC 9V74), one thread | all threads | arm64 (Neoverse N2), one thread | all threads |
+|---|---|---|---|---|
+| `veryfast` | **1.10** | **1.24** | 0.91 | 0.95 |
+| `fast` | 0.80 | 0.86 | 0.59 | 0.60 |
+| `medium` (default) | 0.91 | 0.96 | 0.65 | 0.65 |
+
+On x86-64 `veryfast` is still slower than libx264's, and `medium` is on clips with much motion.
+
+As of 0.4.0, whose `veryfast` to `medium` were slower: speed relative to OpenH264 (geometric mean of the same five clips on GitHub's 4 vCPU runners: AMD EPYC
 and Intel Xeon, and Neoverse N2 / V3; CRF 25 against QP 27, best of three; above 1 is slower), ours / x264:
 
 | | x86-64, one thread | x86-64, all threads | arm64, one thread | arm64, all threads |
