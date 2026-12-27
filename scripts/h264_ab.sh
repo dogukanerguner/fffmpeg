@@ -66,6 +66,29 @@ print("\n### geometric mean\n\n| | 1 thread | all |\n|---|---|---|")
 for n in names:
     print(f"| {n} | " + " | ".join("%.3f" % math.exp(sum(map(math.log, ratio[n, t])) / len(clips)) for t in (1, 0)) + " |")
 PY
+if [ -n "${SWEEP:-}" ]; then
+python3 - "$out" "$runs" >>"$rep" 2>>"$out/measure.log" <<'PY'
+# Wall time, processor time and peak memory against the number of pictures in flight.
+import os, resource, subprocess, sys, time
+sys.path.insert(0, "scripts")
+import bench
+out, runs = sys.argv[1], int(sys.argv[2])
+n = os.cpu_count()
+sweep = sorted({n, n + 1, n + 2, n + 3, n + 4, 2 * n, 2 * n + 2, 3 * n})
+print("\n### sweep\n\n| clip | ffmpeg | " + " | ".join(map(str, sweep)) + " |\n|" + "---|" * (len(sweep) + 2))
+for label, c in bench.camera_clips(os.environ.get("CLIPS") or os.path.expanduser("~/.cache/fffmpeg-bench")):
+    cmds = [["ffmpeg", "-v", "error", "-hwaccel", "none", "-i", c, "-an", "-f", "null", "-"]]
+    cmds += [[f"{out}/dec-new", c, "--stream", "--threads", str(t)] for t in sweep]
+    best = [(9e9, 0, 0)] * len(cmds)
+    for _ in range(runs):
+        for i, cmd in enumerate(cmds):
+            w = time.time()
+            p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _, _, ru = os.wait4(p.pid, 0)
+            best[i] = min(best[i], (time.time() - w, ru.ru_utime + ru.ru_stime, ru.ru_maxrss >> 10))
+    print(f"| {label} | " + " | ".join("%.3f s, %.2f cpu, %d MB" % b for b in best) + " |")
+PY
+fi
 perf=$(find -L /usr/lib/linux-tools* /usr/lib/linux-perf* /usr/bin/perf -maxdepth 3 -name 'perf' -type f -size +100k 2>/dev/null | tail -n 1)
 echo "perf: ${perf:-none}" >>"$rep"
 if [ -n "$perf" ]; then
