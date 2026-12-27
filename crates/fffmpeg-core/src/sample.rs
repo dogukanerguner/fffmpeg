@@ -87,6 +87,21 @@ pub fn channel_mask_layout_name(mask: u64) -> String {
     name.to_string()
 }
 
+/// The channel mask of an ALAC stream: the format has one layout per channel count.
+pub fn alac_channel_mask(channels: u16) -> u64 {
+    match channels {
+        1 => 0x4,
+        2 => 0x3,
+        3 => 0x7,
+        4 => 0x107,
+        5 => 0x37,
+        6 => 0x3f,
+        7 => 0x13f,
+        8 => 0xff,
+        _ => 0,
+    }
+}
+
 /// Human readable layout name for a channel count (`mono`, `stereo`, `5.1`, ...).
 pub fn channel_layout_name(channels: u16) -> String {
     match channels {

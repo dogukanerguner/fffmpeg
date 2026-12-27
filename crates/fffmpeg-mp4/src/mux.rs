@@ -568,7 +568,7 @@ impl Mp4Muxer {
             }
             Mode::F4v => matches!(p.codec_id, H264 | Aac | Mp3),
             _ => match p.codec_id {
-                H264 | Hevc | Av1 | Vp9 | Mpeg4 | Mjpeg | Png | Mpeg2Video | Mpeg1Video => true,
+                H264 | Hevc | Av1 | Vp9 | Mpeg4 | Mjpeg | Png | Mpeg2Video | Mpeg1Video | Ffv1 => true,
                 Vp8 | ProRes => mov,
                 Aac | Mp3 | Mp2 | Alac | Flac | Opus | Ac3 | Eac3 => true,
                 AmrNb | AmrWb => mov,
@@ -1704,12 +1704,14 @@ impl Mp4Muxer {
             Av1 => &[b"av01"],
             Vp9 => &[b"vp09"],
             Vp8 => &[b"vp08"],
+            Ffv1 => &[b"FFV1"],
             Mjpeg if mov => &[b"jpeg", b"mjpa", b"mjpb"],
             Png if mov => &[b"png "],
             Mpeg4 | Mjpeg | Png | Mpeg2Video | Mpeg1Video => &[b"mp4v"],
             ProRes => &[b"apcn", b"apch", b"apcs", b"apco", b"ap4h", b"ap4x"],
             Aac => &[b"mp4a"],
-            Mp3 | Mp2 if mov => &[b".mp3"],
+            Mp2 if mov => &[b".mp2"],
+            Mp3 if mov => &[b".mp3"],
             Mp3 | Mp2 => &[b"mp4a"],
             Alac => &[b"alac"],
             Flac => &[b"fLaC"],
@@ -1855,6 +1857,7 @@ impl Mp4Muxer {
                     Png if !mov => esds(w, 0x6D, 4, &[]),
                     Mpeg2Video => esds(w, 0x61, 4, &[]),
                     Mpeg1Video => esds(w, 0x6A, 4, &[]),
+                    Ffv1 if !p.extradata.is_empty() => w.bx(b"glbl", |w| w.bytes(&p.extradata)),
                     _ => {}
                 }
                 // ffmpeg's encoders declare progressive frames for everything but H.264 and MPEG-4.

@@ -11,8 +11,10 @@ pub mod fail;
 pub mod gfilters;
 pub mod gopdec;
 pub mod graph;
+pub mod keys;
 pub mod lavfi;
 pub mod log;
+pub mod pace;
 pub mod pardec;
 pub mod pipeline;
 pub mod probe;
@@ -136,6 +138,8 @@ fn build_registry() -> Registry {
     fffmpeg_aac::register(&mut reg);
     #[cfg(feature = "ac3")]
     fffmpeg_ac3::register(&mut reg);
+    #[cfg(feature = "ffv1")]
+    fffmpeg_ffv1::register(&mut reg);
     #[cfg(feature = "h264")]
     fffmpeg_h264::register(&mut reg);
     #[cfg(feature = "h264enc")]

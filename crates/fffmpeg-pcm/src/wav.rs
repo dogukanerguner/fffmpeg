@@ -14,6 +14,7 @@ const TAG_MULAW: u16 = 0x0007;
 const TAG_IMA_ADPCM: u16 = 0x0011;
 const TAG_MP2: u16 = 0x0050;
 const TAG_MP3: u16 = 0x0055;
+const TAG_AC3: u16 = 0x2000;
 const TAG_EXTENSIBLE: u16 = 0xFFFE;
 
 /// Tail of the `KSDATAFORMAT_SUBTYPE_*` GUIDs (after the 16-bit format tag and two zero bytes).
@@ -173,7 +174,7 @@ pub(crate) fn fmt_to_params(f: &WaveFormat, be: bool) -> Result<CodecParameters>
             p.bits_per_sample = f.bits as u32;
             p.block_align = f.block_align as u32;
             p.bit_rate = f.avg_bytes as u64 * 8;
-            if !matches!(id, CodecId::Mp2 | CodecId::Mp3) {
+            if !matches!(id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Ac3) {
                 p.extradata = f.extra.clone();
             }
             p
@@ -210,6 +211,8 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
         AdpcmImaWav => (TAG_IMA_ADPCM, 4),
         AdpcmMs => (TAG_MS_ADPCM, 4),
         Mp3 => (TAG_MP3, 0),
+        Mp2 => (TAG_MP2, 0),
+        Ac3 => (TAG_AC3, 16),
         id => return Err(Error::unsupported(format!("wav muxer: codec '{id}' is not supported"))),
     };
     let mut extra = Vec::new();
@@ -240,6 +243,22 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
             block_samples = 0;
             (ba, p.bit_rate / 8)
         }
+        Mp2 => {
+            // MPEG1WAVEFORMAT: layer, bit rate, mode, mode extension, emphasis, flags, pts
+            extra.extend_from_slice(&2u16.to_le_bytes());
+            extra.extend_from_slice(&(p.bit_rate as u32).to_le_bytes());
+            extra.extend_from_slice(&(if ch == 1 { 8u16 } else { 1 }).to_le_bytes());
+            extra.extend_from_slice(&0u16.to_le_bytes());
+            extra.extend_from_slice(&1u16.to_le_bytes());
+            extra.extend_from_slice(&16u16.to_le_bytes());
+            extra.extend_from_slice(&0u64.to_le_bytes());
+            block_samples = 0;
+            ((144 * p.bit_rate).div_ceil(sr.max(1) as u64) as u32, p.bit_rate / 8)
+        }
+        Ac3 => {
+            block_samples = 0;
+            (3840, p.bit_rate / 8)
+        }
         _ => {
             let ba = ch * bits as u32 / 8;
             (ba, sr as u64 * ba as u64)
@@ -251,7 +270,7 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
     // WAVE_FORMAT_EXTENSIBLE exactly where ffmpeg uses it: more than two channels, a
     // layout that is not plain mono / stereo, more than 48 kHz, or integer PCM deeper
     // than 16 bits (float and the companded formats keep their plain tag otherwise).
-    let waveformatex = matches!(tag, TAG_PCM | TAG_FLOAT | TAG_ALAW | TAG_MULAW);
+    let waveformatex = matches!(tag, TAG_PCM | TAG_FLOAT | TAG_ALAW | TAG_MULAW | TAG_AC3);
     let mask = if p.channel_mask != 0 && p.channel_mask.count_ones() == ch && p.channel_mask <= u32::MAX as u64 {
         p.channel_mask as u32
     } else {
@@ -288,10 +307,34 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
 }
 
 // ---------------------------------------------------------------------------------
-// MPEG audio framing (MP2 / MP3 inside WAV)
+// Framing of MPEG audio and AC-3 inside WAV
 // ---------------------------------------------------------------------------------
 
-/// Parse an MPEG audio frame header: `(frame bytes, samples per frame)`.
+/// Parse the header of an AC-3 or MPEG audio frame: `(frame bytes, samples per frame)`.
+fn frame_header(ac3: bool, h: &[u8]) -> Option<(usize, u32)> {
+    if ac3 {
+        ac3_frame(h)
+    } else {
+        mpeg_frame(h)
+    }
+}
+
+fn ac3_frame(h: &[u8]) -> Option<(usize, u32)> {
+    if h.len() < 5 || h[0] != 0x0B || h[1] != 0x77 {
+        return None;
+    }
+    const KBPS: [usize; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640];
+    let code = (h[4] & 63) as usize;
+    let kbps = *KBPS.get(code >> 1)?;
+    let words = match h[4] >> 6 {
+        0 => 2 * kbps,
+        1 => kbps * 320 / 147 + (code & 1),
+        2 => 3 * kbps,
+        _ => return None,
+    };
+    Some((2 * words, 1536))
+}
+
 fn mpeg_frame(h: &[u8]) -> Option<(usize, u32)> {
     if h.len() < 4 || h[0] != 0xFF || h[1] & 0xE0 != 0xE0 {
         return None;
@@ -339,8 +382,8 @@ fn mpeg_frame(h: &[u8]) -> Option<(usize, u32)> {
 enum Mode {
     /// PCM frames / ADPCM blocks.
     Blocks,
-    /// One MPEG audio frame per packet; the value is the running sample count.
-    Mpeg(i64),
+    /// One frame of MPEG audio or AC-3 per packet; the value is the running sample count.
+    Frames(i64),
     /// Opaque compressed bytes.
     Raw,
 }
@@ -407,7 +450,7 @@ fn finish_open(
     let sr = params.sample_rate as u64;
     let mode = match params.codec_id {
         id if id.is_pcm() || matches!(id, CodecId::AdpcmImaWav | CodecId::AdpcmMs) => Mode::Blocks,
-        CodecId::Mp2 | CodecId::Mp3 => Mode::Mpeg(0),
+        CodecId::Mp2 | CodecId::Mp3 | CodecId::Ac3 => Mode::Frames(0),
         _ => Mode::Raw,
     };
     let mut ck = Chunker::new(input, data_start, data_end, &params);
@@ -534,19 +577,20 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
 }
 
 impl WavDemuxer {
-    fn read_mpeg(&mut self, mut samples: i64) -> Result<Packet> {
+    fn read_frame(&mut self, mut samples: i64) -> Result<Packet> {
+        let ac3 = self.streams[0].params.codec_id == CodecId::Ac3;
         let ck = &mut self.ck;
         let mut skipped = 0u32;
         loop {
             let left = ck.end.map_or(u64::MAX, |e| e.saturating_sub(ck.pos));
-            if left < 4 {
+            if left < 5 {
                 return Err(Error::Eof);
             }
-            let head = ck.input.peek(4)?;
-            if head.len() < 4 {
+            let head = ck.input.peek(5)?;
+            if head.len() < 5 {
                 return Err(Error::Eof);
             }
-            if let Some((len, n)) = mpeg_frame(head) {
+            if let Some((len, n)) = frame_header(ac3, head) {
                 let pos = ck.pos;
                 let data = ck.read_bytes(len)?;
                 ck.pos += data.len() as u64;
@@ -558,14 +602,14 @@ impl WavDemuxer {
                 pkt.key = true;
                 pkt.pos = Some(pos);
                 samples += n as i64;
-                self.mode = Mode::Mpeg(samples);
+                self.mode = Mode::Frames(samples);
                 return Ok(pkt);
             }
             ck.input.skip(1)?;
             ck.pos += 1;
             skipped += 1;
             if skipped > 1 << 20 {
-                return Err(Error::invalid("wav: no MPEG audio frame found"));
+                return Err(Error::invalid("wav: no audio frame found"));
             }
         }
     }
@@ -581,7 +625,7 @@ impl Demuxer for WavDemuxer {
     fn read_packet(&mut self) -> Result<Packet> {
         match self.mode {
             Mode::Blocks => self.ck.read_packet(),
-            Mode::Mpeg(samples) => self.read_mpeg(samples),
+            Mode::Frames(samples) => self.read_frame(samples),
             Mode::Raw => {
                 let offset = self.ck.pos - self.ck.start;
                 let mut pkt = self.ck.read_packet()?;
@@ -613,8 +657,8 @@ impl Demuxer for WavDemuxer {
                 }
                 let samples = (off as u128 * 8 * p.sample_rate as u128 / p.bit_rate as u128) as i64;
                 self.ck.seek_abs(self.ck.start + off)?;
-                if let Mode::Mpeg(_) = self.mode {
-                    self.mode = Mode::Mpeg(samples);
+                if let Mode::Frames(_) = self.mode {
+                    self.mode = Mode::Frames(samples);
                 }
                 Ok(())
             }

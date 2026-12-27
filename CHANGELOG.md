@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Live streaming: `rtmp://` and `rtmps://` as output (publish), as input (play) and with `-listen 1`
+  for one peer, so `-f flv rtmp://a.rtmp.youtube.com/live2/KEY` has something to connect with. H.264,
+  AAC, MP3, and HEVC / AV1 / VP9 / Opus / FLAC / AC-3 in Enhanced RTMP. Certificates are verified
+  (`-tls_verify 0` and `-ca_file` change that). Tested against ffmpeg, MediaMTX, nginx-rtmp and SRS;
+  not with a real stream key at a public service.
+- `-re` / `-readrate` start with a burst of 0.5 s and catch up after a stall, as in ffmpeg:
+  `-readrate_initial_burst` and `-readrate_catchup` are implemented.
+- `q` on standard input stops a live job (network, `-re`, endless `-stream_loop`) like Ctrl-C;
+  SIGTERM ends any job that way, with the output files finished.
+- HTTP(S) output: `-f hls -method PUT http://…` uploads segments and playlists, other formats go out
+  as one chunked request. `-tls_verify` and `-ca_file` also apply to `https://` input.
+- `udp://` input and output, unicast and multicast.
+- FLV: a live stream joined in the middle starts at its own time, reading its header no longer waits
+  for tracks that never come, and timestamps wrap at 32 bits instead of stopping there.
+
 - The name of a software encoder library (`-c:v libx264`) is served by a software encoder when
   the library is not linked — `libfffh264` for H.264 — and no longer by a hardware codec that
   ignores `-crf`.
@@ -13,6 +28,23 @@
   twice the processor time; `-preset ultrafast` takes about as long as OpenH264 with all threads.
   `-c:v libopenh264` still selects the old one. 8-bit 4:2:0 progressive only, no two-pass.
 
+New encoders, written from the published specifications in pure Rust:
+
+- `alac`: 16 / 20 / 24 / 32-bit, mono to 7.1, in MP4 / M4A / MOV / Matroska / CAF (the CAF muxer and
+  demuxer handle compressed packets now). Smaller files than ffmpeg's encoder at the default setting on the
+  music, speech and 5.1 material tried (1.6-11.7 %), on several cores. ALAC streams report their real layout and
+  depth.
+- `ac3`: 32 / 44.1 / 48 kHz, mono to 5.1 with LFE, 32-640 kbit/s, with ffmpeg's defaults and metadata
+  options; block switching, rematrixing and (on request) coupling. On music, speech and 5.1 at 64-448
+  kbit/s its SNR is 0.8 dB above ffmpeg's encoder on average. AC-3 and MP2 can be stored in WAV, and the
+  AC-3 decoder drops the encoder delay that MP4 and Matroska signal.
+- `mp2`: 16 to 48 kHz, mono and stereo, all bit rates of the format. On music and speech at 48-384 kbit/s
+  its SNR is 4 dB above ffmpeg's encoder on average and the noise-to-mask ratio 8 dB lower.
+- `ffv1` (encoder and decoder): versions 0, 1 and 3 with slices and checksums, both entropy coders, both
+  context models, 8 to 16 bit in 25 pixel formats, in Matroska, AVI, MOV, MP4 and NUT. Files are as large
+  as ffmpeg's to within a few bytes, and damaged slices are filled from the picture before.
+- New pixel format `bgr0`.
+
 ## 0.2.0 — 2026-12-26
 
 - H.264 decoder: CABAC residual parsing with BMI2 and the engine kept in registers on x86-64
@@ -21,7 +53,6 @@
   stages; about 25 % less peak memory with many threads.
 - `-c:v libx264` / `libx265` in a build without those libraries prints a warning naming the
   encoder that is used, and `-encoders` lists such names as "accepted name, served by …".
-
 Audio speed and trimming:
 
 - Resampler: channels are processed together (x86-64 and AArch64), frames joined by the pipeline are

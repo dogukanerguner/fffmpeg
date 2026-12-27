@@ -57,6 +57,8 @@ const WAV_CODECS: &[CodecId] = &[
     CodecId::AdpcmImaWav,
     CodecId::AdpcmMs,
     CodecId::Mp3,
+    CodecId::Mp2,
+    CodecId::Ac3,
 ];
 
 /// Register everything this crate provides.
@@ -158,6 +160,7 @@ pub fn register(reg: &mut Registry) {
             CodecId::PcmF64le,
             CodecId::PcmAlaw,
             CodecId::PcmMulaw,
+            CodecId::Alac,
         ],
         ..FormatDesc::new("caf", "Apple CAF (Core Audio Format)")
     });

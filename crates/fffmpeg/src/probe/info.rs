@@ -563,6 +563,19 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
         CodecId::RawVideo => {
             info.field_order = Some("progressive");
         }
+        #[cfg(feature = "ffv1")]
+        CodecId::Ffv1 => {
+            info.field_order = Some("progressive");
+            if let Some(d) = fffmpeg_ffv1::describe(p, data) {
+                info.pix_fmt = Some(d.pix_fmt.into());
+                info.bits_per_raw_sample = Some(d.bits as i64);
+                info.codec_sar = d.sar;
+                if d.rgb {
+                    info.color_range = Some("pc");
+                    info.color_space = Some("gbr".into());
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -867,6 +880,9 @@ fn layout_of(s: &Stream, format: &str) -> Option<String> {
     if p.channel_mask != 0 && p.channel_mask.count_ones() == p.channels as u32 {
         return Some(fffmpeg_core::sample::channel_mask_layout_name(p.channel_mask));
     }
+    if p.codec_id == CodecId::Alac && (1..=8).contains(&p.channels) {
+        return Some(super::layout_name(p));
+    }
     // Uncompressed audio has no layout of its own: the container must say.
     let raw = p.codec_id.is_pcm() || matches!(p.codec_id, CodecId::AdpcmImaWav | CodecId::AdpcmMs);
     if raw && !matches!(format, "mp4" | "mov" | "matroska" | "webm" | "lavfi" | "caf") {
@@ -1001,6 +1017,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
                 _ => 0,
             };
             info.initial_padding = match p.codec_id {
+                CodecId::Mp2 if matches!(format.name, "matroska" | "webm") => p.initial_padding as i64,
                 CodecId::Mp3 | CodecId::Mp2 | CodecId::Mp1 => 0,
                 CodecId::Aac if matches!(format.name, "mp4" | "mov") => 0,
                 _ => p.initial_padding as i64,
@@ -1019,6 +1036,10 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
                     if p.bits_per_sample > 0 {
                         info.bits_per_raw_sample = Some(p.bits_per_sample as i64);
                     }
+                }
+                CodecId::Alac => {
+                    // the depth is in the magic cookie
+                    info.bits_per_raw_sample = p.extradata.get(17).filter(|b| **b > 0).map(|b| *b as i64);
                 }
                 CodecId::Opus => info.mime = Some("opus".into()),
                 CodecId::Vorbis => info.mime = Some("vorbis".into()),

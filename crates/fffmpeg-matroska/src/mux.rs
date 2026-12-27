@@ -1171,7 +1171,13 @@ fn known_progressive(par: &fffmpeg_core::CodecParameters) -> bool {
             };
             sps.and_then(|s| fffmpeg_core::h26x::parse_h264_sps(&s).ok()).map_or(false, |i| i.frame_mbs_only)
         }
-        CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1 | CodecId::Hevc | CodecId::RawVideo | CodecId::Theora => true,
+        CodecId::Vp8
+        | CodecId::Vp9
+        | CodecId::Av1
+        | CodecId::Hevc
+        | CodecId::RawVideo
+        | CodecId::Theora
+        | CodecId::Ffv1 => true,
         _ => false,
     }
 }

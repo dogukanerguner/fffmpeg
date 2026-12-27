@@ -220,6 +220,7 @@ impl Mp4Demuxer {
             }
         }
         d.finish_streams();
+        d.find_mpeg_layers();
         d.read_chapter_track();
         d.read_timecodes();
         // chpl only stores start times: the last chapter runs to the end of the file.
@@ -704,6 +705,30 @@ impl Mp4Demuxer {
 
     /// The first sample of a time code track is the frame number the movie starts at:
     /// shown as a `timecode` tag on the track and on the streams that refer to it.
+    /// The object type in `esds` and the tag `.mp3` cover all layers of MPEG audio: ask the
+    /// first frame.
+    fn find_mpeg_layers(&mut self) {
+        if !self.input.is_seekable() {
+            return;
+        }
+        let back = self.input.tell();
+        for (stream, track) in self.streams.iter_mut().zip(&self.tracks) {
+            let (CodecId::Mp3, Some(s)) = (stream.params.codec_id, track.samples.first()) else { continue };
+            if s.size < 4 || self.input.seek(s.offset).is_err() {
+                continue;
+            }
+            let Ok(d) = self.input.read_vec(2) else { continue };
+            if d[0] == 0xff && d[1] & 0xe0 == 0xe0 {
+                match d[1] >> 1 & 3 {
+                    2 => stream.params.codec_id = CodecId::Mp2,
+                    3 => stream.params.codec_id = CodecId::Mp1,
+                    _ => {}
+                }
+            }
+        }
+        let _ = self.input.seek(back);
+    }
+
     fn read_timecodes(&mut self) {
         if self.timecode_tracks.is_empty() || !self.input.is_seekable() {
             return;

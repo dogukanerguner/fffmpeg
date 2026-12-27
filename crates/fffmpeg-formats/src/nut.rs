@@ -199,6 +199,7 @@ const RAW_TAGS: &[(PixelFormat, [u8; 4])] = &[
     (PixelFormat::Bgra, *b"BGRA"),
     (PixelFormat::Argb, *b"ARGB"),
     (PixelFormat::Abgr, *b"ABGR"),
+    (PixelFormat::Bgr0, tag(b'B', b'G', b'R', 0)),
     (PixelFormat::Rgb48le, tag(b'R', b'G', b'B', 48)),
     (PixelFormat::Rgba64le, tag(b'R', b'B', b'A', 64)),
     (PixelFormat::Gbrp, tag(b'G', b'3', 0, 8)),
