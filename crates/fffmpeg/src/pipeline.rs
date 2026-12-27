@@ -528,6 +528,7 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
     if let Some(r) = force_rate {
         for st in streams.iter_mut().filter(|s| s.media_type() == MediaType::Video) {
             st.params.frame_rate = r;
+            st.base_rate = None;
         }
     }
     let mut ss = time_opt(fo, "ss")?.unwrap_or(0);
@@ -2675,7 +2676,7 @@ fn graph_sar(sar: Rational, stream: &Stream) -> Rational {
 fn link_info_from_frame(f: &Frame, stream: &Stream) -> LinkInfo {
     match f {
         Frame::Video(v) => {
-            let rate = if stream.params.frame_rate.is_valid() { stream.params.frame_rate } else { Rational::ZERO };
+            let rate = Some(stream.clock_rate()).filter(|r| r.is_valid()).unwrap_or(Rational::ZERO);
             let mut li = LinkInfo::video(v.width, v.height, v.format, rate, v.time_base);
             li.sar = graph_sar(v.sar, stream);
             li.color = v.color;
@@ -2693,7 +2694,7 @@ fn link_info_from_params(stream: &Stream) -> Option<LinkInfo> {
     let p = &stream.params;
     match p.media_type {
         MediaType::Video if p.width > 0 && p.height > 0 && p.pix_fmt.is_some() => {
-            let mut li = LinkInfo::video(p.width, p.height, p.pix_fmt.unwrap(), p.frame_rate, stream.time_base);
+            let mut li = LinkInfo::video(p.width, p.height, p.pix_fmt.unwrap(), stream.clock_rate(), stream.time_base);
             li.sar = graph_sar(p.sar, stream);
             li.color = p.color;
             Some(li)
@@ -5125,7 +5126,7 @@ fn run_plan(
                             .get_for("enc_time_base", st.ident)
                             .and_then(Rational::parse)
                             .filter(|r| r.is_valid()),
-                        src_rate: src.map(|s| s.params.frame_rate).unwrap_or(Rational::ZERO),
+                        src_rate: src.map(|s| s.clock_rate()).unwrap_or(Rational::ZERO),
                         sample_fmt_req,
                         ss_us: o.ss_us,
                         end_us: o.end_us,

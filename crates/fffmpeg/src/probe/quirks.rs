@@ -600,8 +600,9 @@ fn display_matrix(s: &mut StreamInfo) {
 fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) {
     let movie = mp4meta::read(path);
     for (i, s) in media.streams.iter_mut().enumerate() {
-        // the base frame rate is the one all sample durations are multiples of
-        if let (MediaType::Video, Some(sc)) = (s.media, scan) {
+        // the base frame rate is the one all sample durations are multiples of (known
+        // already when it differs from the average)
+        if let (MediaType::Video, Some(sc), true) = (s.media, scan, s.r_frame_rate == s.avg_frame_rate) {
             let tb = sc.first.get(i).and_then(|p| p.as_ref()).map(|p| p.time_base).filter(|tb| tb.is_valid());
             let step = sc.dts_step.get(i).copied().unwrap_or(0);
             if let (Some(tb), true) = (tb, step > 0 && s.disposition & super::info::DISP_ATTACHED_PIC == 0) {

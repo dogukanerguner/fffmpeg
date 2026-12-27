@@ -934,7 +934,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
         initial_padding: 0,
         private: Vec::new(),
         id: show_ids.then_some(s.id),
-        r_frame_rate: rate,
+        r_frame_rate: s.base_rate.unwrap_or(rate),
         avg_frame_rate: rate,
         time_base: s.time_base,
         start_pts: s.start_time,

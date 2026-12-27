@@ -37,24 +37,33 @@ fn nearest_common_rate(dts: &[i64], tb: Rational) -> Option<Rational> {
     let twelfths = (12..=60 * 12).map(|n| Rational::new(n, 12));
     let ntsc = [24, 30, 48, 60, 120, 240].map(|n| Rational::new(n * 1000, 1001));
     let fast = [80, 120, 240].map(|n| Rational::new(n, 1));
-    let mut best: Option<(f64, Rational)> = None;
-    for r in twelfths.chain(ntsc).chain(fast) {
+    // no grid is coarser than the frames on it
+    let span = (dts[dts.len() - 1] - dts[0]) as f64 * tb.as_f64();
+    let slowest = 0.98 * (dts.len() - 1) as f64 / span;
+    // how far the positions between two ticks are spread, wherever the grid begins
+    let spread = |r: &Rational| {
         let k = tb.as_f64() * r.as_f64();
-        // the spread of the positions between two ticks, wherever the grid begins
         let (mut re, mut im) = (0.0, 0.0);
         for t in dts {
-            let a = (((t - dts[0]) as f64 * k).fract()) * std::f64::consts::TAU;
+            let a = ((t - dts[0]) as f64 * k).fract() * std::f64::consts::TAU;
             re += a.cos();
             im += a.sin();
         }
-        let spread = 1.0 - (re * re + im * im).sqrt() / dts.len() as f64;
-        // (a faster grid has more ways to come close)
-        let cost = spread * r.as_f64();
-        if spread < 0.1 && best.map_or(true, |(b, _)| cost < b) {
-            best = Some((cost, r.reduced()));
-        }
+        1.0 - f64::hypot(re, im) / dts.len() as f64
+    };
+    let mut fits: Vec<(f64, Rational)> = twelfths
+        .chain(ntsc)
+        .chain(fast)
+        .filter(|r| r.as_f64() >= slowest)
+        .map(|r| (spread(&r), r))
+        .filter(|(s, _)| *s < 0.1)
+        .collect();
+    // The multiples of a rate fit as well: look around the slowest that fits well.
+    let close = |s: f64| s < 0.034;
+    if let Some(r) = fits.iter().filter(|(s, _)| close(*s)).map(|(_, r)| r.as_f64()).min_by(f64::total_cmp) {
+        fits.retain(|(_, f)| (r..1.1 * r).contains(&f.as_f64()));
     }
-    best.map(|(_, r)| r)
+    fits.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, r)| r.reduced())
 }
 
 /// The rate that clocks what is made of a stream: the base rate, unless it is a fine grid
@@ -102,6 +111,8 @@ mod tests {
         assert_eq!(rate(|n| n * 9000 + n % 2 * 777), Some((55, 1)));
         assert_eq!(rate(|n| n * 3750 + (n > 30) as i64 * 1111), Some((240, 1)));
         assert_eq!(rate(|n| n * 3000 + n * 37 % 11 * 40), Some((30, 1)));
+        // (ffprobe says 38; what matters is that it is not below the average)
+        assert_eq!(rate(|n| n * 3003 + n * 37 % 11 * 400), Some((229, 6)));
     }
 
     #[test]

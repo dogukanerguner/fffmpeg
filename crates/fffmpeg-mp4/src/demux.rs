@@ -1,6 +1,7 @@
 //! ISO base media file format / QuickTime demuxer.
 use crate::boxes::{boxes, find, Rd};
 use crate::codec::{self, parse_asc, parse_esds};
+use fffmpeg_core::rate::base_rate;
 use fffmpeg_core::rational::Rational;
 use fffmpeg_core::{
     rescale, Chapter, CodecId, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Demuxer, Error, Input, MediaType,
@@ -739,6 +740,9 @@ impl Mp4Demuxer {
                 if r.num > 0 && r.den > 0 {
                     st.params.frame_rate = r;
                 }
+            }
+            if st.params.is_video() && !self.fragmented {
+                st.base_rate = base_rate(t.samples.iter().map(|s| s.dts), st.time_base);
             }
             if !t.bitrate_known && t.total_duration > 0 && t.data_size > 0 {
                 st.params.bit_rate = ((t.data_size as u128 * 8 * t.timescale as u128) / t.total_duration as u128)
