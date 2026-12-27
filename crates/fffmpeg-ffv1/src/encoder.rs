@@ -12,8 +12,9 @@
 //! | `remap_mode`, `remap_optimizer` | accepted, only matter for floating point video | |
 use crate::config::{crc, slice_raster, standard_sets, Config, QuantSet};
 use crate::golomb::{BitWriter, VlcState, LOG2_RUN};
-use crate::line::{analyse, use_custom_table, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
+use crate::line::{kernels, use_custom_table, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
 use crate::range::{symbol_steps, zero_step, Context, RangeEncoder, Step, Transitions, FRESH, MAX_STEPS};
+use crate::simd::{self, LANES, ROWS};
 use fffmpeg_core::rational::rescale;
 use fffmpeg_core::{
     CodecId, CodecParameters, ColorRange, Encoder, EncoderConfig, Error, Frame, Options, Packet, PixelFormat, Rational,
@@ -21,6 +22,7 @@ use fffmpeg_core::{
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
+use std::sync::Mutex;
 
 /// Upper limit for the pictures waiting to be encoded together, in bytes.
 const MAX_WAITING: usize = 256 << 20;
@@ -154,11 +156,17 @@ impl Ffv1Encoder {
             n => n,
         };
         let batch = if workers > 1 {
-            // enough jobs to keep all threads busy to the end of the batch
-            let frames = (3 * workers).div_ceil(cells.len()).max(8) as u64;
-            let frames = if gop < 8 { frames } else { frames.next_multiple_of(gop) };
-            let size = format.image_size(p.width, p.height).max(1);
-            frames.min((MAX_WAITING / size) as u64).clamp(1, 128) as usize
+            let most = (MAX_WAITING / format.image_size(p.width, p.height).max(1)).clamp(1, 128);
+            // Enough jobs to keep all threads, and with the range coder all their lanes, busy
+            // to the end of the batch. Each group of pictures has one for each slice.
+            let jobs = workers * if c.coder == 0 { 3 } else { LANES };
+            let gop = usize::try_from(gop).unwrap_or(usize::MAX);
+            let groups = jobs.div_ceil(cells.len()).max(8usize.div_ceil(gop));
+            if gop <= most {
+                groups.min(most / gop) * gop
+            } else {
+                (3 * workers).div_ceil(cells.len()).max(8).min(most)
+            }
         } else {
             1
         };
@@ -207,14 +215,15 @@ impl Ffv1Encoder {
         let batch = Batch { stream: &self.stream, sar: self.params.sar, set: self.set, frames: &frames, key: &key };
         let mut done: Vec<Chain> = if self.parallel && chains.len() > 1 {
             let run = || {
-                // groups of chains, for the lanes, but enough of them for all threads
-                let size = (chains.len() / (3 * rayon::current_num_threads())).clamp(1, LANES);
-                let mut groups = Vec::new();
-                let mut chains = chains.into_iter();
-                while chains.len() > 0 {
-                    groups.push(chains.by_ref().take(size).collect::<Vec<_>>());
+                if batch.stream.config.coder == 0 {
+                    return chains.into_par_iter().with_max_len(1).map(|c| batch.golomb(c)).collect();
                 }
-                groups.into_par_iter().with_max_len(1).flat_map_iter(|g| batch.encode(g)).collect()
+                let threads = rayon::current_num_threads().min(chains.len());
+                let queue = Queue::new(chains, threads);
+                let work = |_| batch.range_from(&queue);
+                let mut done: Vec<_> = (0..threads).into_par_iter().with_max_len(1).flat_map_iter(work).collect();
+                done.sort_unstable_by_key(|d| d.0);
+                done.into_iter().map(|d| d.1).collect()
             };
             match &self.pool {
                 Some(pool) => pool.install(run),
@@ -324,8 +333,6 @@ struct Batch<'a> {
     key: &'a [bool],
 }
 
-/// Range coders working side by side in one thread.
-const LANES: usize = 4;
 
 /// Decisions a lane collects before it waits for the others.
 const ENOUGH: usize = 2048;
@@ -333,10 +340,20 @@ const ENOUGH: usize = 2048;
 impl Batch<'_> {
     /// Encode chains on the calling thread.
     fn encode(&self, chains: Vec<Chain>) -> Vec<Chain> {
-        match (self.stream.config.coder, self.stream.narrow()) {
-            (0, _) => chains.into_iter().map(|c| self.golomb(c)).collect(),
-            (_, true) => self.range::<i16>(chains),
-            (_, false) => self.range::<i32>(chains),
+        if self.stream.config.coder == 0 {
+            return chains.into_iter().map(|c| self.golomb(c)).collect();
+        }
+        let mut done = self.range_from(&Queue::new(chains, 1));
+        done.sort_unstable_by_key(|d| d.0);
+        done.into_iter().map(|d| d.1).collect()
+    }
+
+    /// Range code chains on the calling thread until there are none left.
+    fn range_from(&self, queue: &Queue) -> Vec<(usize, Chain)> {
+        if self.stream.narrow() {
+            self.range::<i16>(queue)
+        } else {
+            self.range::<i32>(queue)
         }
     }
 
@@ -405,14 +422,14 @@ impl Batch<'_> {
         chain
     }
 
-    fn range<S: Sample>(&self, chains: Vec<Chain>) -> Vec<Chain> {
-        let mut done: Vec<Option<Chain>> = chains.iter().map(|_| None).collect();
-        let mut todo = chains.into_iter().enumerate();
+    fn range<S: Sample>(&self, queue: &Queue) -> Vec<(usize, Chain)> {
+        let mut done = Vec::new();
         let mut lanes: Vec<Lane<S>> = Vec::new();
+        let mut idle = Vec::new();
         loop {
             // new work for lanes without any
-            while lanes.len() < LANES {
-                let Some((index, mut chain)) = todo.next() else { break };
+            while lanes.len() < queue.lanes {
+                let Some((index, mut chain)) = queue.next() else { break };
                 let f = chain.frames.start;
                 let coder = self.head(&mut chain, f);
                 let rect = chain.cell.rect(&self.stream.config, self.stream.width, self.stream.height);
@@ -420,41 +437,78 @@ impl Batch<'_> {
                 lanes.push(Lane { index, chain, walk, coder, steps: Vec::new(), have: 0, used: 0, ended: false });
             }
             if lanes.is_empty() {
-                return done.into_iter().flatten().collect();
+                return done;
             }
             for lane in &mut lanes {
                 lane.fill(self);
             }
-            let n = match &mut lanes[..] {
-                [a, b, c, d] => {
-                    let steps = [
-                        &a.steps[a.used..a.have],
-                        &b.steps[b.used..b.have],
-                        &c.steps[c.used..c.have],
-                        &d.steps[d.used..d.have],
-                    ];
-                    RangeEncoder::run([&mut a.coder, &mut b.coder, &mut c.coder, &mut d.coder], steps)
-                }
-                [a, b, c] => {
-                    let steps = [&a.steps[a.used..a.have], &b.steps[b.used..b.have], &c.steps[c.used..c.have]];
-                    RangeEncoder::run([&mut a.coder, &mut b.coder, &mut c.coder], steps)
-                }
-                [a, b] => {
-                    let steps = [&a.steps[a.used..a.have], &b.steps[b.used..b.have]];
-                    RangeEncoder::run([&mut a.coder, &mut b.coder], steps)
-                }
-                [a, ..] => RangeEncoder::run([&mut a.coder], [&a.steps[a.used..a.have]]),
-                [] => 0,
-            };
+            let n = code(&mut lanes, &mut idle);
             for i in (0..lanes.len()).rev() {
                 lanes[i].used += n;
                 if lanes[i].end(self) {
                     let lane = lanes.swap_remove(i);
-                    done[lane.index] = Some(lane.chain);
+                    done.push((lane.index, lane.chain));
                 }
             }
         }
     }
+}
+
+/// Chains for the threads to take.
+struct Queue {
+    chains: Mutex<std::iter::Enumerate<std::vec::IntoIter<Chain>>>,
+    /// How many a thread should work on at the same time.
+    lanes: usize,
+}
+
+impl Queue {
+    fn new(chains: Vec<Chain>, threads: usize) -> Queue {
+        // as many in the last round as in those before
+        let each = chains.len().div_ceil(threads).max(1);
+        let lanes = each.div_ceil(each.div_ceil(LANES));
+        Queue { chains: Mutex::new(chains.into_iter().enumerate()), lanes }
+    }
+
+    fn next(&self) -> Option<(usize, Chain)> {
+        self.chains.lock().unwrap_or_else(|e| e.into_inner()).next()
+    }
+}
+
+/// Carry out decisions of all lanes, the same number for each; returns how many. `idle`
+/// is something to do for the lanes without work.
+fn code<S>(lanes: &mut [Lane<S>], idle: &mut Vec<Step>) -> usize {
+    let n = lanes.iter().map(|l| l.have - l.used).min().unwrap_or(0);
+    if lanes.len() > 2 && simd::available() {
+        if idle.len() < n {
+            idle.resize(n, 0);
+        }
+        let mut spare: [RangeEncoder; LANES] = std::array::from_fn(|_| RangeEncoder::new(Vec::new()));
+        let mut steps = [&idle[..n]; LANES];
+        let mut coders = spare.each_mut();
+        for ((lane, coder), steps) in lanes.iter_mut().zip(&mut coders).zip(&mut steps) {
+            *coder = &mut lane.coder;
+            *steps = &lane.steps[lane.used..lane.have];
+        }
+        return simd::run(&mut coders, steps);
+    }
+    for group in lanes.chunks_mut(4) {
+        match group {
+            [a, b, c, d] => {
+                let steps = [&a.steps[a.used..][..n], &b.steps[b.used..][..n], &c.steps[c.used..][..n], &d.steps[d.used..][..n]];
+                RangeEncoder::run([&mut a.coder, &mut b.coder, &mut c.coder, &mut d.coder], steps);
+            }
+            [a, b, rest @ ..] => {
+                let steps = [&a.steps[a.used..][..n], &b.steps[b.used..][..n]];
+                RangeEncoder::run([&mut a.coder, &mut b.coder], steps);
+                for a in rest {
+                    RangeEncoder::run([&mut a.coder], [&a.steps[a.used..][..n]]);
+                }
+            }
+            [a] => RangeEncoder::run([&mut a.coder], [&a.steps[a.used..][..n]]),
+            [] => {}
+        }
+    }
+    n
 }
 
 /// A chain on its way through a range coder.
@@ -483,9 +537,16 @@ impl<S: Sample> Lane<S> {
                 break;
             };
             if let States::Range(states) = &mut self.chain.states[i] {
-                let (context, residual) = (&self.walk.context, &self.walk.residual);
-                self.have = range_line(&batch.stream.custom, states, context, residual, &mut self.steps, self.have);
+                let (t, context, residual) = (&batch.stream.custom, &self.walk.context, &self.walk.residual);
+                self.have = range_line(t, states, context, residual, &mut self.steps, self.have);
             }
+        }
+        if self.ended {
+            // whole blocks, with decisions that change nothing
+            let whole = self.have.next_multiple_of(ROWS);
+            self.steps.resize(self.steps.len().max(whole), 0);
+            self.steps[self.have..whole].fill(0);
+            self.have = whole;
         }
     }
 
@@ -524,6 +585,7 @@ struct Walk<S> {
     /// Contexts and residuals of the last line.
     context: Vec<i16>,
     residual: Vec<S>,
+    level: Vec<i8>,
 }
 
 impl<S: Sample> Walk<S> {
@@ -547,6 +609,7 @@ impl<S: Sample> Walk<S> {
             run_index: 0,
             context: Vec::new(),
             residual: Vec::new(),
+            level: Vec::new(),
         }
     }
 
@@ -581,7 +644,7 @@ impl<S: Sample> Walk<S> {
         self.context.resize(p.area.w, 0);
         self.residual.resize(p.area.w, S::default());
         let rows = self.rows[self.plane].current();
-        analyse(rows, &self.quant, self.bits, &mut self.context, &mut self.residual);
+        kernels::analyse(rows, &self.quant, self.bits, &mut self.context, &mut self.residual, &mut self.level);
         if self.rgb.is_some() {
             self.plane += 1;
         } else {
@@ -657,13 +720,23 @@ fn range_line<S: Sample>(
     steps: &mut Vec<Step>,
     mut n: usize,
 ) -> usize {
-    for (context, residual) in context.chunks(256).zip(residual.chunks(256)) {
+    for (context, residual) in context.chunks(BLOCK).zip(residual.chunks(BLOCK)) {
         // room for the longest symbols
-        if steps.len() < n + 257 * MAX_STEPS {
-            steps.resize(n + 257 * MAX_STEPS, 0);
+        if steps.len() < n + (BLOCK + 1) * MAX_STEPS {
+            steps.resize(n + 65 * (BLOCK + 1) * MAX_STEPS, 0);
         }
-        // In flat areas it can be foretold that a value is 0.
+        // In flat areas it can be foretold that a value is 0, ...
         let zeros = residual.iter().map(|v| (v.int() == 0) as usize).sum::<usize>();
+        if zeros == residual.len() {
+            // ... and with a settled state in a single context all decisions are the same.
+            let first = context[0];
+            let state = states[first as usize][0];
+            if t.settled(state) && context.iter().fold(0, |d, c| d | (c ^ first)) == 0 {
+                steps[n..][..residual.len()].fill((state as Step) << 8 | 1);
+                n += residual.len();
+                continue;
+            }
+        }
         let flat = zeros > residual.len() * 7 / 8;
         for (&c, v) in context.iter().zip(residual) {
             let v = v.int();
@@ -679,6 +752,9 @@ fn range_line<S: Sample>(
     }
     n
 }
+
+/// Values looked at together.
+const BLOCK: usize = 32;
 
 fn golomb_line<S: Sample>(
     w: &mut BitWriter,

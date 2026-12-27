@@ -48,14 +48,14 @@ pub const CONTEXT_SIZE: usize = 32;
 pub type Context = [u8; CONTEXT_SIZE];
 pub const FRESH: Context = [128; CONTEXT_SIZE];
 
-/// The coming state for each (state, bit), and for the encoder what the decision does to
-/// the range: it becomes `(range * factor + round) >> 8`.
+/// The coming state for each (state, bit), and for the encoder the [`Step`] in the bits
+/// above it.
 #[derive(Clone)]
-pub struct Transitions([[Step; 2]; 256]);
+pub struct Transitions([[u32; 2]; 256]);
 
-/// `next state | factor << 8 | round << 16`. `round` is 0 for a 1, whose part of the
-/// interval is the upper one, and 255 for a 0.
-pub type Step = u32;
+/// A binary decision: `state << 8 | bit`. The state is the probability of a 1 in 256ths,
+/// so 0 in all is a decision that leaves the coder as it is.
+pub type Step = u16;
 
 impl Transitions {
     pub fn new(one: &[u8; 256]) -> Transitions {
@@ -63,10 +63,26 @@ impl Transitions {
         for i in 1..256 {
             // No valid table leads to state 0; a broken one must not stall the coder.
             let zero = one[256 - i].wrapping_neg().max(1);
-            t[i] = [zero as u32 | (256 - i as u32) << 8 | 255 << 16, one[i].max(1) as u32 | (i as u32) << 8];
+            let step = (i as u32) << 16;
+            t[i] = [step | zero as u32, step | 1 << 8 | one[i].max(1) as u32];
         }
         t[0] = t[1];
         Transitions(t)
+    }
+
+    /// Does a 1 leave this state as it is? Then so do all that follow. The custom table has
+    /// such states at 242 and from 252 on, the default one at 248.
+    #[inline(always)]
+    pub fn settled(&self, state: u8) -> bool {
+        self.0[state as usize][1] as u8 == state
+    }
+
+    /// Code a bit: moves the state on and returns the decision.
+    #[inline(always)]
+    fn step(&self, state: &mut u8, bit: bool) -> Step {
+        let t = self.0[*state as usize][bit as usize];
+        *state = t as u8;
+        (t >> 8) as Step
     }
 }
 
@@ -91,9 +107,7 @@ pub fn symbol_steps(t: &Transitions, c: &mut Context, v: i32, out: &mut [Step; M
 /// [`symbol_steps`] for 0, which is a single decision.
 #[inline(always)]
 pub fn zero_step(t: &Transitions, c: &mut Context) -> Step {
-    let step = t.0[c[0] as usize][1];
-    c[0] = step as u8;
-    step
+    t.step(&mut c[0], true)
 }
 
 /// [`symbol_steps`] for `0 <= a < 4` without any jump, because most values are like that
@@ -101,20 +115,21 @@ pub fn zero_step(t: &Transitions, c: &mut Context) -> Step {
 /// worked out, but those that do not leave no trace.
 #[inline(always)]
 fn small_steps(t: &Transitions, c: &mut Context, a: usize, negative: bool, out: &mut [Step; MAX_STEPS]) -> usize {
-    let mut n = 0;
-    let mut put = |state: &mut u8, bit: bool, real: bool| {
-        let step = t.0[*state as usize][bit as usize];
-        *state = if real { step as u8 } else { *state };
-        out[n % MAX_STEPS] = step;
-        n += real as usize;
+    let mut put = |i: usize, bit: bool, real: bool| {
+        let step = t.0[c[i] as usize][bit as usize];
+        c[i] = if real { step as u8 } else { c[i] };
+        (step >> 8) as Step
     };
     let (any, two) = (a > 0, a > 1);
-    put(&mut c[0], !any, true);
-    put(&mut c[1], two, any);
-    put(&mut c[2], false, two);
-    put(&mut c[22], a & 1 != 0, two);
-    put(&mut c[11 + two as usize], negative, any);
-    n
+    out[0] = put(0, !any, true);
+    out[1] = put(1, two, any);
+    let more = put(2, false, two);
+    out[3] = put(22, a & 1 != 0, two);
+    let sign = put(11 + two as usize, negative, any);
+    // the sign comes third or fifth
+    out[2] = if two { more } else { sign };
+    out[4] = sign;
+    1 + 2 * (any as usize + two as usize)
 }
 
 const LARGE: usize = 99;
@@ -124,9 +139,7 @@ const LARGE: usize = 99;
 fn steps<const BITS: usize>(t: &Transitions, c: &mut Context, v: i32, out: &mut [Step; MAX_STEPS]) -> usize {
     let mut n = 0;
     let mut put = |state: &mut u8, bit: bool| {
-        let step = t.0[*state as usize][bit as usize];
-        *state = step as u8;
-        out[n % MAX_STEPS] = step;
+        out[n % MAX_STEPS] = t.step(state, bit);
         n += 1;
     };
     put(&mut c[0], BITS == 0);
@@ -151,9 +164,9 @@ pub const MAX_STEPS: usize = 64;
 /// Writes binary decisions. The low end of the interval lives in the lower
 /// `16 + pending` bits of `low`; a carry can show up in the bit above them.
 pub struct RangeEncoder {
-    low: u64,
-    range: u32,
-    pending: u32,
+    pub(crate) low: u64,
+    pub(crate) range: u32,
+    pub(crate) pending: u32,
     out: Vec<u8>,
 }
 
@@ -163,15 +176,14 @@ impl RangeEncoder {
     }
 
     pub fn put(&mut self, t: &Transitions, state: &mut u8, bit: bool) {
-        let step = t.0[*state as usize][bit as usize];
-        *state = step as u8;
+        let step = t.step(state, bit);
         RangeEncoder::run([self], [&[step]]);
     }
 
     /// Carry out the decisions of `K` independent streams side by side, as many as there
-    /// are for all of them, and return how many. Each decision has to wait for the range
+    /// are for all of them. Each decision has to wait for the range
     /// the one before it leaves, so several streams at once keep the processor busy.
-    pub fn run<const K: usize>(streams: [&mut RangeEncoder; K], steps: [&[Step]; K]) -> usize {
+    pub fn run<const K: usize>(streams: [&mut RangeEncoder; K], steps: [&[Step]; K]) {
         let n = steps.iter().map(|s| s.len()).min().unwrap_or(0);
         let steps = steps.map(|s| &s[..n]);
         let mut low = [0; K];
@@ -183,13 +195,12 @@ impl RangeEncoder {
         #[allow(clippy::needless_range_loop)] // over the second index of `steps`
         for i in 0..n {
             for k in 0..K {
-                let step = steps[k][i];
-                let round = step >> 16;
-                let x = range[k] * (step >> 8 & 255) + round;
-                let below = if round == 0 { range[k] - (x >> 8) } else { 0 };
-                let small = x < 1 << 16;
-                let shift = (small as u32) << 3;
-                range[k] = if small { x & !255 } else { x >> 8 };
+                let step = steps[k][i] as u32;
+                let one = (range[k] * (step >> 8)) >> 8;
+                let zero = range[k] - one;
+                let (new, below) = if step & 1 != 0 { (one, zero) } else { (zero, 0) };
+                let shift = ((new < 256) as u32) << 3;
+                range[k] = new << shift;
                 low[k] = (low[k] + below as u64) << shift;
                 pending[k] += shift;
                 if pending[k] >= 40 {
@@ -200,11 +211,10 @@ impl RangeEncoder {
         for k in 0..K {
             (streams[k].low, streams[k].range, streams[k].pending) = (low[k], range[k], pending[k]);
         }
-        n
     }
 
-    /// Move four bytes out.
-    fn spill(&mut self, low: u64, pending: u32) -> (u64, u32) {
+    /// Move four bytes out; `pending` must be 32 to 47.
+    pub(crate) fn spill(&mut self, low: u64, pending: u32) -> (u64, u32) {
         let head = low >> (pending - 16);
         if head >> 32 != 0 {
             self.carry();

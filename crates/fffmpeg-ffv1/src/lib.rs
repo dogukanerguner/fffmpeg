@@ -6,7 +6,7 @@
 //! Both work on *chains*. A slice depends only on the slice at the same place in the
 //! frame before it, up to the last key frame, so a batch of frames falls apart into one
 //! independent job for each slice of the raster and each group of pictures.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 use fffmpeg_core::{CodecDesc, CodecId, Registry};
 
 pub mod config;
@@ -15,6 +15,7 @@ mod encoder;
 mod golomb;
 mod line;
 mod range;
+mod simd;
 #[cfg(test)]
 mod tests;
 
