@@ -52,6 +52,7 @@ pub mod bits;
 pub mod cabac;
 pub mod config;
 pub mod deblock;
+mod decide;
 pub mod encoder;
 pub mod fmath;
 pub mod frame;

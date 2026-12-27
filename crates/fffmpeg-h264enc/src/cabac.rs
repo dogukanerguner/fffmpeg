@@ -3,8 +3,9 @@
 use fffmpeg_h264::cabac_tables::{CABAC_INIT, RANGE_LPS};
 use std::sync::OnceLock;
 
-/// Number of context variables of frame-coded 4:2:0 streams.
-pub const NUM_CTX: usize = 460;
+/// Room for the 460 context variables of frame-coded 4:2:0 streams, rounded up so that a
+/// masked index needs no check.
+pub const NUM_CTX: usize = 512;
 
 /// `transIdxLps` (Table 9-45).
 const LPS_NEXT: [u8; 64] = [
@@ -13,6 +14,7 @@ const LPS_NEXT: [u8; 64] = [
     38, 38, 63,
 ];
 
+/// State transition `[is_lps][state]`, state = `pStateIdx << 1 | valMPS`.
 const fn build_trans() -> [[u8; 128]; 2] {
     let mut t = [[0u8; 128]; 2];
     let mut s = 0;
@@ -28,9 +30,6 @@ const fn build_trans() -> [[u8; 128]; 2] {
     t
 }
 
-/// State transition `[is_lps][state]`, state = `pStateIdx << 1 | valMPS`.
-static TRANS: [[u8; 128]; 2] = build_trans();
-
 const fn build_trans2() -> [u8; 256] {
     let t = build_trans();
     let mut r = [0u8; 256];
@@ -45,26 +44,33 @@ const fn build_trans2() -> [u8; 256] {
 /// The same, as `[state * 2 + is_lps]`.
 static TRANS2: [u8; 256] = build_trans2();
 
-/// Cost in 1/256 bit of coding a bin: `[pStateIdx][is_lps]`.
-fn entropy() -> &'static [[u16; 2]; 64] {
-    static T: OnceLock<[[u16; 2]; 64]> = OnceLock::new();
+/// By `state * 2 + bin`: the state after coding the bin in the low 8 bits, and above
+/// them the cost of coding it in 1/256 bit.
+fn cost_table() -> &'static [u32; 256] {
+    static T: OnceLock<[u32; 256]> = OnceLock::new();
     T.get_or_init(|| {
-        let mut t = [[0u16; 2]; 64];
         let alpha = crate::fmath::pow(0.01875 / 0.5, 1.0 / 63.0);
-        for (s, e) in t.iter_mut().enumerate() {
-            let p = 0.5 * crate::fmath::pow(alpha, s as f64);
-            e[0] = (-crate::fmath::log2(1.0 - p) * 256.0).round().max(1.0) as u16;
-            e[1] = (-crate::fmath::log2(p) * 256.0).round() as u16;
-        }
-        t
+        std::array::from_fn(|i| {
+            let (state, bin) = (i >> 1, i & 1);
+            let p = 0.5 * crate::fmath::pow(alpha, (state >> 1) as f64);
+            let lps = bin != state & 1;
+            let cost = if lps {
+                (-crate::fmath::log2(p) * 256.0).round()
+            } else {
+                (-crate::fmath::log2(1.0 - p) * 256.0).round().max(1.0)
+            };
+            ((cost as u32) << 8) | TRANS2[state * 2 + lps as usize] as u32
+        })
     })
 }
 
-/// Cost in 1/256 bit of coding `bin` with context `ctx` in its current state.
-#[inline(always)]
-pub fn bin_cost(states: &States, ctx: usize, bin: u32) -> u32 {
-    let s = states[ctx] as usize;
-    entropy()[s >> 1][(bin != (s & 1) as u32) as usize] as u32
+/// Cost in 1/256 bit of coding a 0 and a 1 with every context.
+pub type BinCosts = [[u32; 2]; NUM_CTX];
+
+/// The costs of single bins in the given states.
+pub fn bin_costs(states: &States) -> BinCosts {
+    let t = cost_table();
+    states.map(|s| [0, 1].map(|bin| t[s as usize % 128 * 2 + bin] >> 8))
 }
 
 /// The context variables of a slice: `pStateIdx << 1 | valMPS` each.
@@ -241,7 +247,9 @@ impl BinSink for CabacEncoder {
     fn bin(&mut self, ctx: usize, bin: u32) {
         // Without a branch on the value of the bin: which way it goes is the very
         // thing the coder cannot predict, and neither can the processor.
-        let s = self.states[ctx] as usize;
+        debug_assert!(ctx < NUM_CTX);
+        let ctx = ctx % NUM_CTX;
+        let s = self.states[ctx] as usize & 127;
         let lps = RANGE_LPS[s >> 1][((self.range >> 6) & 3) as usize] as u32;
         let is_lps = bin ^ (s as u32 & 1);
         let mask = 0u32.wrapping_sub(is_lps);
@@ -287,22 +295,22 @@ impl BinSink for CabacEncoder {
 pub struct CabacCost {
     pub states: States,
     pub bits: u32,
-    ent: &'static [[u16; 2]; 64],
+    table: &'static [u32; 256],
 }
 
 impl CabacCost {
     pub fn new(states: &States) -> CabacCost {
-        CabacCost { states: *states, bits: 0, ent: entropy() }
+        CabacCost { states: *states, bits: 0, table: cost_table() }
     }
 }
 
 impl BinSink for CabacCost {
     #[inline(always)]
     fn bin(&mut self, ctx: usize, bin: u32) {
-        let s = self.states[ctx] as usize;
-        let lps = (bin != (s & 1) as u32) as usize;
-        self.bits += self.ent[s >> 1][lps] as u32;
-        self.states[ctx] = TRANS[lps][s];
+        let s = &mut self.states[ctx % NUM_CTX];
+        let e = self.table[(*s as usize * 2 + bin as usize) & 255];
+        *s = e as u8;
+        self.bits += e >> 8;
     }
     #[inline(always)]
     fn bypass(&mut self, _bin: u32) {

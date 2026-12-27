@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `libfffh264` is faster from `veryfast` to `medium`: motion search kernels that compare several positions at once,
+  picture type decisions on a thread of their own, and partitions, Intra 4x4 and skip only tried where they can pay.
+  At the same preset it needs as few bits as before (`veryfast` 0.4 % more, `faster` and `medium` slightly fewer);
+  `fast` now optimises the quantisation and needs 2.7 % fewer. CRF keeps its scale. The streams of these four
+  presets differ from those of 0.4.0.
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at
   CRF 23, `medium`), as ffmpeg does and as on the other platforms. This costs far more CPU time than the hardware
   encoder that was used before; `-c:v h264_videotoolbox` selects that one.

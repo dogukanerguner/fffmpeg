@@ -92,6 +92,18 @@ pub struct Params {
     pub list_slack: u32,
     /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost.
     pub rect_slack: u32,
+    /// Partitions are only searched when the 16x16 cost is above this many lambdas, in P
+    /// and in B pictures: below there is nothing for their extra bits to gain.
+    pub part_min: [u32; 2],
+    /// Intra 8x8 goes first, and Intra 4x4 is only tried when the best intra cost is still
+    /// above this many lambdas (`None`: 4x4 first, always).
+    pub i4_min: Option<u32>,
+    /// Candidates whose SATD cost is within 1/this of the best are compared by
+    /// rate-distortion cost.
+    pub rd_near: u32,
+    /// Skipping competes by rate-distortion cost when its SATD is within this many 64ths
+    /// of the best candidate's cost.
+    pub skip_near: u32,
     /// The early skip test takes the residual of a 4x4 block for nothing when its SAD
     /// is this many times the one that surely quantises to zero, and ...
     pub skip_sad: u32,
@@ -512,7 +524,15 @@ impl Params {
             i4x4: true,
             i8x8: true,
             b8x8: pi >= 1,
-            trellis: [0, 0, 0, 0, 0, 1, 1, 2, 2, 2][pi],
+            trellis: [0, 0, 0, 0, 1, 1, 1, 2, 2, 2][pi],
+            part_min: match pi {
+                2 => [200, 200],
+                5 => [100, 100],
+                _ => [0, 24],
+            },
+            rd_near: if pi == 5 { 16 } else { 8 },
+            i4_min: if (2..6).contains(&pi) { Some(600) } else { None },
+            skip_near: if pi < 6 { 72 } else { u32::MAX },
             skip_sad: if pi < 2 { 3 } else { 1 },
             skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
@@ -524,7 +544,7 @@ impl Params {
             threads: 0,
             lookahead: [5, 10, 10, 20, 30, 40, 50, 60, 60, 60][pi],
             mbtree: pi > 1,
-            crf_offset: [5.8, 5.8, 5.8, 4.85, 4.7, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
+            crf_offset: [5.8, 5.8, 5.8, 4.85, 5.0, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
             psy,
             annexb: !cfg.global_header,
             aud: false,
