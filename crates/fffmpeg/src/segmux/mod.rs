@@ -178,7 +178,7 @@ pub(crate) fn is_mov_family(name: &str) -> bool {
 
 /// Create a muxer of `desc` writing to `path`.
 pub(crate) fn create_inner(desc: &FormatDesc, path: &str, opts: &Options) -> Result<Box<dyn Muxer>> {
-    let out = if desc.no_file { Output::null(path) } else { Output::create(path)? };
+    let out = if desc.no_file { Output::null(path) } else { Output::create_with(path, opts)? };
     (desc.muxer.ok_or_else(|| Error::arg(format!("'{}' is not an output format", desc.name)))?)(out, opts)
 }
 

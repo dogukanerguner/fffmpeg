@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Live streaming: `rtmp://` and `rtmps://` as output (publish), as input (play) and with `-listen 1`
+  for one peer, so `-f flv rtmp://a.rtmp.youtube.com/live2/KEY` has something to connect with. H.264,
+  AAC, MP3, and HEVC / AV1 / VP9 / Opus / FLAC / AC-3 in Enhanced RTMP. Certificates are verified
+  (`-tls_verify 0` and `-ca_file` change that). Tested against ffmpeg, MediaMTX, nginx-rtmp and SRS;
+  not with a real stream key at a public service.
+- `-re` / `-readrate` start with a burst of 0.5 s and catch up after a stall, as in ffmpeg:
+  `-readrate_initial_burst` and `-readrate_catchup` are implemented.
+- `q` on standard input stops a live job (network, `-re`, endless `-stream_loop`) like Ctrl-C;
+  SIGTERM ends any job that way, with the output files finished.
+- HTTP(S) output: `-f hls -method PUT http://…` uploads segments and playlists, other formats go out
+  as one chunked request. `-tls_verify` and `-ca_file` also apply to `https://` input.
+- `udp://` input and output, unicast and multicast.
+- FLV: a live stream joined in the middle starts at its own time, reading its header no longer waits
+  for tracks that never come, and timestamps wrap at 32 bits instead of stopping there.
+
 - The name of a software encoder library (`-c:v libx264`) is served by a software encoder when
   the library is not linked — `libfffh264` for H.264 — and no longer by a hardware codec that
   ignores `-crf`.
