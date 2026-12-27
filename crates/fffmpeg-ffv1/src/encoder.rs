@@ -22,10 +22,11 @@ use fffmpeg_core::{
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
-/// Upper limit for the pictures waiting to be encoded together, in bytes.
-const MAX_WAITING: usize = 256 << 20;
+/// Upper limit for the pictures encoded together, in bytes. As many can be waiting.
+const MAX_WAITING: usize = 128 << 20;
 
 /// An integer or one of the names of an option.
 fn choice(o: &Options, key: &str, names: &[(&str, i64)], range: std::ops::RangeInclusive<i64>) -> Result<Option<i64>> {
@@ -44,7 +45,7 @@ fn choice(o: &Options, key: &str, names: &[(&str, i64)], range: std::ops::RangeI
 pub struct Ffv1Encoder {
     params: CodecParameters,
     time_base: Rational,
-    stream: Stream,
+    stream: Arc<Stream>,
     /// Quantisation table set used for all planes.
     set: usize,
     gop: u64,
@@ -58,6 +59,8 @@ pub struct Ffv1Encoder {
     parallel: bool,
     pool: Option<rayon::ThreadPool>,
     waiting: Vec<VideoFrame>,
+    /// The result of the frames that are being encoded.
+    running: Option<Receiver<std::thread::Result<Done>>>,
     /// Number of the first waiting frame.
     first: u64,
     queue: VecDeque<Packet>,
@@ -175,7 +178,7 @@ impl Ffv1Encoder {
         Ok(Ffv1Encoder {
             params,
             time_base,
-            stream: Stream::new(c, format, p.width, p.height),
+            stream: Arc::new(Stream::new(c, format, p.width, p.height)),
             set,
             gop,
             states: cells.iter().map(|_| Vec::new()).collect(),
@@ -187,18 +190,24 @@ impl Ffv1Encoder {
                 .then(|| rayon::ThreadPoolBuilder::new().num_threads(cfg.threads).build().ok())
                 .flatten(),
             waiting: Vec::new(),
+            running: None,
             first: 0,
             queue: VecDeque::new(),
             flushed: false,
         })
     }
 
+    /// Encode the waiting frames, in the background if there are several threads, so that the
+    /// next ones can be collected in the meantime.
     fn encode_waiting(&mut self) {
+        // these know the states to go on with
+        self.finish_running();
         let frames = std::mem::take(&mut self.waiting);
         if frames.is_empty() {
             return;
         }
         let key: Vec<bool> = (0..frames.len() as u64).map(|i| (self.first + i).is_multiple_of(self.gop)).collect();
+        self.first += frames.len() as u64;
         // one job for each run of dependent frames and each slice
         let mut runs = Vec::new();
         let mut from = 0;
@@ -217,26 +226,42 @@ impl Ffv1Encoder {
                 chains.push(Chain { frames: run.clone(), cell, first, states, out: Vec::new(), weight });
             }
         }
-        let batch = Batch { stream: &self.stream, sar: self.params.sar, set: self.set, frames: &frames, key: &key };
-        let mut done: Vec<Chain> = if self.parallel && chains.len() > 1 {
-            let run = || {
-                if batch.stream.config.coder == 0 {
-                    return chains.into_par_iter().with_max_len(1).map(|c| batch.golomb(c)).collect();
-                }
-                let threads = rayon::current_num_threads().min(chains.len());
-                let queue = Queue::new(chains, threads);
-                let work = |_| batch.range_from(&queue);
-                let mut done: Vec<_> = (0..threads).into_par_iter().with_max_len(1).flat_map_iter(work).collect();
-                done.sort_unstable_by_key(|d| d.0);
-                done.into_iter().map(|d| d.1).collect()
+        let batch = Batch { stream: self.stream.clone(), sar: self.params.sar, set: self.set, frames, key };
+        if !self.parallel || chains.len() < 2 {
+            let done = batch.encode(chains);
+            return self.finish(Done { batch, runs, chains: done });
+        }
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let job = move || {
+            // A panic must reach the caller; here it would end the process.
+            let work = || {
+                let done = batch.encode_parallel(chains);
+                Done { batch, runs, chains: done }
             };
-            match &self.pool {
-                Some(pool) => pool.install(run),
-                None => run(),
-            }
-        } else {
-            batch.encode(chains)
+            let _ = send.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
         };
+        match &self.pool {
+            Some(pool) => pool.spawn(job),
+            // A thread of the pool must not wait for others.
+            None if rayon::current_thread_index().is_some() => job(),
+            None => rayon::spawn(job),
+        }
+        self.running = Some(receive);
+    }
+
+    /// Wait for the frames that are being encoded.
+    fn finish_running(&mut self) {
+        match self.running.take().map(|r| r.recv()) {
+            Some(Ok(Ok(done))) => self.finish(done),
+            Some(Ok(Err(panic))) => std::panic::resume_unwind(panic),
+            Some(Err(_)) => unreachable!("the job always sends something"),
+            None => {}
+        }
+    }
+
+    /// Make packets of the slices.
+    fn finish(&mut self, done: Done) {
+        let Done { batch: Batch { frames, key, .. }, runs, chains: mut done } = done;
         let cells = self.cells.len();
         let last = done.len() - cells;
         self.sizes = done[last..].iter().map(|c| c.out.last().map_or(0, |o| o.len())).collect();
@@ -269,7 +294,6 @@ impl Ffv1Encoder {
         for (states, chain) in self.states.iter_mut().zip(done.drain(last..)) {
             *states = chain.states;
         }
-        self.first += frames.len() as u64;
     }
 }
 
@@ -313,6 +337,7 @@ impl Encoder for Ffv1Encoder {
 
     fn flush(&mut self) -> Result<()> {
         self.encode_waiting();
+        self.finish_running();
         self.flushed = true;
         Ok(())
     }
@@ -332,19 +357,41 @@ struct Chain {
 }
 
 /// What all chains share.
-struct Batch<'a> {
-    stream: &'a Stream,
+struct Batch {
+    stream: Arc<Stream>,
     /// Pixel aspect ratio for frames without one.
     sar: Rational,
     set: usize,
-    frames: &'a [VideoFrame],
-    key: &'a [bool],
+    frames: Vec<VideoFrame>,
+    key: Vec<bool>,
+}
+
+/// A batch with its slices encoded.
+struct Done {
+    batch: Batch,
+    /// Frames that depend on each other. There is a chain for each of these runs and each
+    /// slice of the raster.
+    runs: Vec<std::ops::Range<usize>>,
+    chains: Vec<Chain>,
 }
 
 /// Decisions a lane collects before it waits for the others.
 const ENOUGH: usize = 2048;
 
-impl Batch<'_> {
+impl Batch {
+    /// Encode chains with all threads of the pool this is called in.
+    fn encode_parallel(&self, chains: Vec<Chain>) -> Vec<Chain> {
+        if self.stream.config.coder == 0 {
+            return chains.into_par_iter().with_max_len(1).map(|c| self.golomb(c)).collect();
+        }
+        let threads = rayon::current_num_threads().min(chains.len());
+        let queue = Queue::new(chains, threads);
+        let work = |_| self.range_from(&queue);
+        let mut done: Vec<_> = (0..threads).into_par_iter().with_max_len(1).flat_map_iter(work).collect();
+        done.sort_unstable_by_key(|d| d.0);
+        done.into_iter().map(|d| d.1).collect()
+    }
+
     /// Encode chains on the calling thread.
     fn encode(&self, chains: Vec<Chain>) -> Vec<Chain> {
         if self.stream.config.coder == 0 {
@@ -366,7 +413,7 @@ impl Batch<'_> {
 
     /// The start of a slice up to its samples.
     fn head(&self, chain: &mut Chain, f: usize) -> RangeEncoder {
-        let (s, frame, key) = (self.stream, &self.frames[f], self.key[f]);
+        let (s, frame, key) = (&*self.stream, &self.frames[f], self.key[f]);
         let c = &s.config;
         let rect = chain.cell.rect(c, s.width, s.height);
         let mut r = RangeEncoder::new(Vec::with_capacity(rect.w * rect.h * c.bits as usize / 8 + 256));
@@ -415,7 +462,7 @@ impl Batch<'_> {
 
     fn golomb(&self, mut chain: Chain) -> Chain {
         let rect = chain.cell.rect(&self.stream.config, self.stream.width, self.stream.height);
-        let mut walk = Walk::<i16>::new(self.stream, self.set, rect);
+        let mut walk = Walk::<i16>::new(&self.stream, self.set, rect);
         for f in chain.frames.clone() {
             let head = self.head(&mut chain, f).finish(self.sentinel());
             let mut w = BitWriter::new(head);
@@ -440,7 +487,7 @@ impl Batch<'_> {
                 let f = chain.frames.start;
                 let coder = self.head(&mut chain, f);
                 let rect = chain.cell.rect(&self.stream.config, self.stream.width, self.stream.height);
-                let walk = Walk::new(self.stream, self.set, rect);
+                let walk = Walk::new(&self.stream, self.set, rect);
                 lanes.push(Lane { index, chain, walk, coder, steps: Vec::new(), have: 0, used: 0, ended: false });
             }
             if lanes.is_empty() {
