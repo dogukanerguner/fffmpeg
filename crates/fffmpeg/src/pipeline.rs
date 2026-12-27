@@ -1901,6 +1901,9 @@ fn batch_channel<T>(cap: usize) -> (Sender<Batch<T>>, BatchRx<T>) {
 // Demux thread
 // ---------------------------------------------------------------------------------------------
 
+/// Decoded pictures in one queue between two stages.
+const QUEUED_PICTURE_BYTES: usize = 4 << 20;
+
 struct CopyRoute {
     tx: Sender<Batch<MuxMsg>>,
     out_index: usize,
@@ -4914,6 +4917,31 @@ fn run_plan(
             (md, disp)
         };
 
+    // Pictures that go from the decoder to libx264 as they are: decoding takes a small part
+    // of the time encoding does, so half of the threads keep up, and every thread less is a
+    // picture and its working memory less.
+    let slow_consumers = |at: (usize, usize)| {
+        let mut to = graphs.iter().filter(|g| g.inputs.contains(&at)).peekable();
+        to.peek().is_some()
+            && to.all(|g| {
+                let x264 = |&(o, s): &(usize, usize)| {
+                    let st = &outputs[o].streams[s];
+                    // (the fastest presets take not much longer than decoding)
+                    let fast = matches!(outputs[o].fo.get_for("preset", st.ident), Some("ultrafast" | "superfast"));
+                    st.encoder.is_some_and(|e| e.name == "libx264") && !fast
+                };
+                !g.complex && g.desc == "null" && g.outputs.iter().all(|t| t.as_ref().is_some_and(x264))
+            })
+    };
+    let half_threads: Vec<Vec<bool>> = inputs
+        .iter()
+        .enumerate()
+        .map(|(f, i)| {
+            let h264 = |s: usize| i.streams[s].params.codec_id == CodecId::H264;
+            (0..i.streams.len()).map(|s| h264(s) && slow_consumers((f, s))).collect()
+        })
+        .collect();
+
     // ---- graph plumbing ----
     let mut graph_jobs: Vec<GraphJob> = Vec::new();
     let mut enc_rx: Vec<Vec<Option<BatchRx<EncMsg>>>> = Vec::new();
@@ -4958,10 +4986,15 @@ fn run_plan(
                 graph.outputs[pad].accept = Some(accept);
             }
         }
+        // Pictures wait in front of the filters and behind them. Three of them already even
+        // out what the stages do differently (measured: as fast as eight, two are slower).
+        let picture = |p: &fffmpeg_core::CodecParameters| p.width * p.height * 3 / 2;
+        let biggest = g_inputs.iter().map(|&(f, s)| picture(&inputs[f].streams[s].params)).max().unwrap_or(0);
+        let pictures = (QUEUED_PICTURE_BYTES / biggest.max(1)).clamp(3, 8);
         let mut in_rx = Vec::new();
         let mut in_streams = Vec::new();
         for &(f, s) in &g_inputs {
-            let cap = if inputs[f].streams[s].media_type() == MediaType::Video { 8 } else { 32 };
+            let cap = if inputs[f].streams[s].media_type() == MediaType::Video { pictures } else { 32 };
             let (tx, rx) = batch_channel::<Frame>(cap);
             dec_sinks[f][s].push(BatchTx::new(tx));
             in_rx.push(rx);
@@ -4970,7 +5003,7 @@ fn run_plan(
         let mut out_tx = Vec::new();
         let mut rxs = Vec::new();
         for _ in 0..g_outputs.len() {
-            let (tx, rx) = batch_channel::<EncMsg>(8);
+            let (tx, rx) = batch_channel::<EncMsg>(pictures);
             out_tx.push(BatchTx::new(tx));
             rxs.push(Some(rx));
         }
@@ -5256,6 +5289,17 @@ fn run_plan(
             }
             // `-threads N` before `-i` applies to this input's decoders.
             let dec_threads: usize = inp.opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(threads_global);
+            let dec_threads = match dec_threads {
+                0 if half_threads[f][s] => {
+                    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+                    if cores > 2 {
+                        (cores / 2).max(2)
+                    } else {
+                        0
+                    }
+                }
+                n => n,
+            };
             let mut dopts = inp.opts.private_options(INPUT_KNOWN, Some(ident_of(&inp.streams, s)));
             dopts.set("threads", dec_threads.to_string());
             if inp.key_only {

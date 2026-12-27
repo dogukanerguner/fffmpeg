@@ -185,7 +185,7 @@ pub fn alloc_frame_planes(mb_w: usize, mb_h: usize) -> Vec<Plane> {
     let (w, h) = (mb_w * 16, mb_h * 16);
     [(w, h), (w / 2, h / 2), (w / 2, h / 2)]
         .iter()
-        .map(|&(w, h)| Plane { data: Vec::with_capacity(w * h + 64), stride: w })
+        .map(|&(w, h)| Plane { data: fffmpeg_core::planepool::take(w * h + 64), stride: w })
         .collect()
 }
 

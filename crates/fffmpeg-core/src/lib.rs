@@ -19,6 +19,7 @@ pub mod packet;
 pub mod par;
 pub mod pixconv;
 pub mod pixfmt;
+pub mod planepool;
 pub mod rate;
 pub mod rational;
 pub mod redact;

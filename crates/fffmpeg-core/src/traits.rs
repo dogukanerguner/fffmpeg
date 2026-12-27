@@ -138,7 +138,9 @@ pub trait Encoder: Send {
     /// Same as [`Encoder::send_frame`] for callers that no longer need the frame; encoders
     /// that can reuse its buffers (raw video) override it to avoid a copy.
     fn send_frame_owned(&mut self, frame: Frame) -> Result<()> {
-        self.send_frame(&frame)
+        self.send_frame(&frame)?;
+        crate::planepool::give(frame);
+        Ok(())
     }
     /// Returned packets must have `pts`, `dts`, `duration`, `key` and `time_base` set.
     /// `stream_index` is assigned by the caller.
