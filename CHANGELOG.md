@@ -28,14 +28,6 @@
   twice the processor time; `-preset ultrafast` takes about as long as OpenH264 with all threads.
   `-c:v libopenh264` still selects the old one. 8-bit 4:2:0 progressive only, no two-pass.
 
-## 0.2.0 — 2026-12-26
-
-- H.264 decoder: CABAC residual parsing with BMI2 and the engine kept in registers on x86-64
-  (one thread 1.02–1.17× → 1.07–1.27× against ffmpeg 8.0.1 across seven runner CPU models);
-  boundary strengths of a macroblock computed together; fewer thread wake-ups between pipeline
-  stages; about 25 % less peak memory with many threads.
-- `-c:v libx264` / `libx265` in a build without those libraries prints a warning naming the
-  encoder that is used, and `-encoders` lists such names as "accepted name, served by …".
 New encoders, written from the published specifications in pure Rust:
 
 - `alac`: 16 / 20 / 24 / 32-bit, mono to 7.1, in MP4 / M4A / MOV / Matroska / CAF (the CAF muxer and
@@ -51,6 +43,15 @@ New encoders, written from the published specifications in pure Rust:
 - `ffv1` (encoder and decoder): versions 0, 1 and 3 with slices and checksums, both entropy coders, both
   context models, 8 to 16 bit in 25 pixel formats, in Matroska, AVI, MOV, MP4 and NUT. Files are as large
   as ffmpeg's to within a few bytes, and damaged slices are filled from the picture before.
+
+## 0.2.0 — 2026-12-26
+
+- H.264 decoder: CABAC residual parsing with BMI2 and the engine kept in registers on x86-64
+  (one thread 1.02–1.17× → 1.07–1.27× against ffmpeg 8.0.1 across seven runner CPU models);
+  boundary strengths of a macroblock computed together; fewer thread wake-ups between pipeline
+  stages; about 25 % less peak memory with many threads.
+- `-c:v libx264` / `libx265` in a build without those libraries prints a warning naming the
+  encoder that is used, and `-encoders` lists such names as "accepted name, served by …".
 - New pixel format `bgr0`.
 
 Audio speed and trimming:
