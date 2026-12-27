@@ -1191,7 +1191,11 @@ impl Encoder for H264Encoder {
         };
         self.next_pts = pts.saturating_add(duration);
         self.pts_fifo.push_back(pts);
-        let r = self.enqueue(pic, pts, duration);
+        let mut r = self.enqueue(pic, pts, duration);
+        // Do not keep the picture that is in the entropy stage until the next one comes.
+        while self.p.zerolatency && r.is_ok() && !self.pending.is_empty() {
+            r = self.finish_one();
+        }
         if let Some(t) = &mut self.times {
             t[4] += t_all.elapsed();
         }
@@ -1357,6 +1361,21 @@ mod tests {
                     assert!(pair[1].1 > pair[0].1, "{opts:?}: decode timestamps must increase");
                 }
                 assert!(meta.iter().all(|m| m.1 <= m.0), "{opts:?}: dts <= pts");
+            }
+        }
+    }
+
+    #[test]
+    fn zerolatency_has_no_delay() {
+        for preset in crate::config::PRESETS.iter().copied() {
+            for threads in ["1", "4"] {
+                let opts = [("preset", preset), ("tune", "zerolatency"), ("threads", threads)];
+                let mut enc = H264Encoder::new(&config(160, 96, &opts)).unwrap();
+                for i in 0..6 {
+                    enc.send_frame(&Frame::Video(picture(160, 96, i))).unwrap();
+                    let p = enc.receive_packet().unwrap_or_else(|e| panic!("{opts:?}: picture {i} is held back: {e}"));
+                    assert_eq!(p.pts, Some(i as i64), "{opts:?}");
+                }
             }
         }
     }
