@@ -4,7 +4,7 @@ on:
     branches: [ffv1-speed]
 concurrency:
   group: ffv1-probe
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   probe:
     runs-on: ${{ matrix.os }}
