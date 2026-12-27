@@ -543,8 +543,18 @@ fn variable_frame_rate_packets_match_libx264() {
     }
 }
 
-/// Without libx264 and a hardware encoder the native encoder is what `-c:v h264`,
-/// `-c:v libx264` and an MP4 output without `-c:v` mean.
+/// Hardware encoders and OpenH264 are only used when they are named: of what is left without
+/// libx264 the native encoder comes first, on every platform.
+#[test]
+fn native_encoder_comes_before_hardware() {
+    let reg = fffmpeg::registry();
+    let of_h264 = |c: &&fffmpeg_core::CodecDesc| c.id == fffmpeg_core::CodecId::H264 && c.encoder.is_some();
+    let first = reg.codecs.iter().filter(of_h264).filter(|c| c.name != "libx264").max_by_key(|c| c.priority);
+    assert_eq!(first.map(|c| c.name), Some("libfffh264"));
+}
+
+/// Without libx264 the native encoder is what `-c:v h264`, `-c:v libx264` and an MP4 output
+/// without `-c:v` mean.
 #[test]
 fn default_software_encoder() {
     if !ready() {
@@ -554,8 +564,8 @@ fn default_software_encoder() {
     let real = |name: &str| {
         list.lines().any(|l| l.split_whitespace().nth(1) == Some(name) && !l.contains("accepted name, served by"))
     };
-    if real("libx264") || real("h264_videotoolbox") {
-        eprintln!("libx264 or VideoToolbox comes first in this build: skipping");
+    if real("libx264") {
+        eprintln!("libx264 comes first in this build: skipping");
         return;
     }
     let d = Dir::new("default");

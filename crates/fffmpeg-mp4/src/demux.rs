@@ -1118,7 +1118,19 @@ impl Demuxer for Mp4Demuxer {
         &self.chapters
     }
     fn duration(&self) -> Option<i64> {
-        let d = self.streams.iter().filter_map(|s| s.duration.map(|d| rescale(d, s.time_base, Rational::MICROS))).max();
+        let us = |t: i64, s: &Stream| rescale(t, s.time_base, Rational::MICROS);
+        let longest = self.streams.iter().filter_map(|s| s.duration.map(|d| us(d, s))).max();
+        // From where the first picture or sound begins to where the last one ends, which is
+        // longer than every stream where they begin apart.
+        let span = {
+            let timed = self
+                .streams
+                .iter()
+                .filter(|s| matches!(s.media_type(), MediaType::Video | MediaType::Audio))
+                .filter_map(|s| Some((us(s.start_time?, s), us(s.start_time? + s.duration.filter(|d| *d > 0)?, s))));
+            timed.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).map(|(start, end)| end - start)
+        };
+        let d = longest.max(span);
         match d {
             Some(d) if d > 0 => Some(d),
             _ if self.mehd_duration > 0 => Some(rescale(

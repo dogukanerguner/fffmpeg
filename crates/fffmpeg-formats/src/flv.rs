@@ -944,6 +944,8 @@ struct FlvMuxer {
     tracks: Vec<MuxTrack>,
     /// Added to every timestamp so that the file starts at 0.
     offset: Option<i64>,
+    /// Where the first packet is: `duration` counts from there (`-output_ts_offset`).
+    first_ms: Option<i64>,
     end_ms: i64,
     /// Time stamp of the last video tag (the end-of-sequence tag repeats it).
     last_video_ms: i64,
@@ -996,6 +998,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         out,
         tracks: Vec::new(),
         offset: None,
+        first_ms: None,
         end_ms: 0,
         last_video_ms: 0,
         duration_pos: 0,
@@ -1441,6 +1444,7 @@ impl Muxer for FlvMuxer {
         let pts = packet.pts_or_dts().map_or(dts, |p| rescale(p, tb, Rational::MILLIS));
         let offset = *self.offset.get_or_insert(if dts < 0 { -dts } else { 0 });
         let ts = (dts + offset).max(0);
+        self.first_ms.get_or_insert(ts);
         let cts = (pts - dts).clamp(-0x80_0000, 0x7f_ffff);
         let dur = rescale(packet.duration.max(0), tb, Rational::MILLIS);
 
@@ -1576,7 +1580,8 @@ impl Muxer for FlvMuxer {
         if self.out.is_seekable() && self.duration_pos > 0 && self.filesize_pos > 0 {
             let end = self.out.tell();
             self.out.seek(self.duration_pos)?;
-            self.out.write(&(self.end_ms as f64 / 1000.0).to_be_bytes())?;
+            let length_ms = self.end_ms - self.first_ms.unwrap_or(0);
+            self.out.write(&(length_ms as f64 / 1000.0).to_be_bytes())?;
             self.out.seek(self.filesize_pos)?;
             self.out.write(&(end as f64).to_be_bytes())?;
             self.out.seek(end)?;

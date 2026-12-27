@@ -19,6 +19,12 @@
 - `h264_videotoolbox` / `hevc_videotoolbox`: with B pictures and a variable frame rate the first decode times
   are as far apart as the pictures, so the duration and frame rate of the file are right; the
   BT.601 matrix of PAL video is signalled.
+- **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at
+  CRF 23, `medium`), as ffmpeg does and as on the other platforms. This costs far more CPU time than the hardware
+  encoder that was used before; `-c:v h264_videotoolbox` selects that one.
+- `-output_ts_offset` works (it was ignored); an explicit `-avoid_negative_ts` moves Matroska output by the decode
+  times, the `duration` of FLV counts from the first packet, and `ffprobe` shows the length of an MP4 whose
+  streams begin apart from the first start to the last end, all as in ffmpeg.
 - MP4: the duration of a variable frame rate track with B pictures is ffmpeg's.
 - `scripts/compat.py --no-x264` and a CI job check the corpus with a build without libx264.
 

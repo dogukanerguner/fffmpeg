@@ -180,6 +180,7 @@ const OUTPUT_KNOWN: &[&str] = &[
     "vol",
     "max_muxing_queue_size",
     "avoid_negative_ts",
+    "output_ts_offset",
     "strict",
     "copytb",
     "muxpreload",
@@ -3849,6 +3850,8 @@ struct MuxJob {
     video_stream: Option<usize>,
     allow_negative_ts: bool,
     shift: TsShift,
+    /// `-output_ts_offset` in microseconds, added before the start is looked at.
+    ts_offset_us: i64,
     pts_only: bool,
     primary: bool,
     out_stop: Arc<AtomicI64>,
@@ -4086,27 +4089,35 @@ impl MuxState {
             }
             // ffmpeg's `time=` is taken before the muxer moves the timestamps
             let end_us = p.dts_or_pts().map(|t| rescale(t + p.duration.max(0), p.time_base, Rational::MICROS));
+            let offset_us = self.job.ts_offset_us;
+            if offset_us != 0 {
+                let d = rescale(offset_us, Rational::MICROS, p.time_base);
+                p.pts = p.pts.map(|v| v + d);
+                p.dts = p.dts.map(|v| v + d);
+            }
             // shift so that timestamps do not start below zero
             if self.shift.is_none() {
-                // Containers that only store pts (Matroska) are shifted by the smallest pts, others by dts.
-                let mut first = t;
-                if self.job.pts_only {
+                // Containers that only store pts (Matroska) are shifted by the smallest pts, others by dts;
+                // an explicit `-avoid_negative_ts` always goes by dts, as in ffmpeg.
+                let by_pts = self.job.pts_only && self.job.shift == TsShift::Auto;
+                let mut first = pkt_us(&p).unwrap_or(t);
+                if by_pts {
                     let us = |p: &Packet| p.pts.or(p.dts).map(|v| rescale(v, p.time_base, Rational::MICROS));
                     first = us(&p).unwrap_or(t);
                     for q in &self.queues {
                         if let Some(v) = q.front().and_then(us) {
-                            first = first.min(v);
+                            first = first.min(v + offset_us);
                         }
                     }
                 }
                 let known = first != i64::MIN;
-                if known && self.job.pts_only && matches!(self.job.shift, TsShift::Auto) {
+                if known && by_pts {
                     // Matroska places the start itself, in whole ticks
                     let us = |p: &Packet| p.pts.or(p.dts).map(|v| rescale(v, p.time_base, Rational::MICROS));
                     let mut firsts: Vec<(usize, i64)> = us(&p).map(|v| (fi, v)).into_iter().collect();
                     for (qi, q) in self.queues.iter().enumerate() {
                         if let (Some(v), Some(idx)) = (q.front().and_then(us), self.final_idx[qi]) {
-                            firsts.push((idx, v));
+                            firsts.push((idx, v + offset_us));
                         }
                     }
                     self.job.muxer.first_timestamps(&firsts);
@@ -4121,7 +4132,7 @@ impl MuxState {
                 // The shift is counted on the clock the first packet is written with, so
                 // that the first packet lands on zero exactly.
                 let tb = p.time_base;
-                self.shift = Some(match (wanted, self.job.pts_only) {
+                self.shift = Some(match (wanted, by_pts) {
                     (false, _) => (0, Rational::MICROS),
                     (true, true) => (-first, Rational::MICROS),
                     (true, false) => (-rescale(p.dts_or_pts().unwrap_or(0), p.time_base, tb), tb),
@@ -4794,6 +4805,7 @@ fn run_plan(
                     }
                     _ => TsShift::Auto,
                 },
+                ts_offset_us: time_opt(&o.fo, "output_ts_offset")?.unwrap_or(0),
                 pts_only: matches!(o.format.name, "matroska" | "webm"),
                 primary: o.index == 0,
                 out_stop: out_stop.clone(),

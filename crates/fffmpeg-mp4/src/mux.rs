@@ -190,7 +190,9 @@ struct MTrack {
     /// Decode time just after the last sample.
     end_dts: i64,
     last_dts: i64,
-    min_cto: i32,
+    /// Smallest composition offset of the first sample and the samples decoded up to time zero:
+    /// the media duration counts from there.
+    early_cto: i64,
     data_size: u64,
     has_cto: bool,
     all_key: bool,
@@ -219,6 +221,10 @@ impl MTrack {
     /// (B pictures of a variable frame rate start further ahead); ffmpeg does not count that.
     fn pts_duration(&self) -> i64 {
         (self.end_pts - self.start_pts()).max(0)
+    }
+    /// Duration in the media header.
+    fn media_duration(&self) -> u64 {
+        (self.end_pts - self.start() - self.early_cto).max(0) as u64
     }
 }
 
@@ -808,7 +814,7 @@ impl Mp4Muxer {
             t.start_cts = pts - dts;
             t.last_dts = dts;
             t.end_pts = i64::MIN;
-            t.min_cto = i32::MAX;
+            t.early_cto = pts - dts;
         } else if dts < t.last_dts {
             // Never go backwards: clamp like a tolerant player would.
             dts = t.last_dts;
@@ -817,7 +823,9 @@ impl Mp4Muxer {
         if cto != 0 {
             t.has_cto = true;
         }
-        t.min_cto = t.min_cto.min(cto);
+        if dts <= 0 {
+            t.early_cto = t.early_cto.min(cto as i64);
+        }
         t.all_key &= key;
         t.any_key |= key;
         let duration = duration.clamp(0, u32::MAX as i64);
@@ -1401,14 +1409,7 @@ impl Mp4Muxer {
     ) -> Result<()> {
         let p = &t.params;
         let (empty, media_time, seg, track_duration) = self.edit_info(t);
-        // ffmpeg's media duration runs to the presentation end of the last packet.
-        let media_duration = if tables {
-            let extra =
-                if t.start_pts() <= 0 && t.has_cto && t.min_cto != i32::MAX { t.min_cto.max(0) as i64 } else { 0 };
-            (t.pts_duration() + extra) as u64
-        } else {
-            0
-        };
+        let media_duration = if tables { t.media_duration() } else { 0 };
         let track_duration = if tables { track_duration } else { 0 };
         let rotate: i32 = t
             .stream
@@ -2431,10 +2432,8 @@ impl Mp4Muxer {
     fn write_timecode_trak(&self, w: &mut W, c: &TimecodeTrack, id: u32, offset_delta: u64, co64: bool) {
         let Some(v) = self.tracks.get(c.video) else { return };
         let mts = self.movie_timescale as u128;
-        let media = ((v.end_dts - v.start()).max(0)
-            + if v.start_pts() <= 0 && v.has_cto && v.min_cto != i32::MAX { v.min_cto.max(0) as i64 } else { 0 })
-            as u64;
-        let played = (v.end_dts - v.start()).max(0) as u64;
+        let media = v.media_duration();
+        let played = v.pts_duration() as u64;
         let up = |x: u64| ((x as u128 * mts + v.timescale as u128 - 1) / v.timescale as u128) as u64;
         w.bx(b"trak", |w| {
             let id_m = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
@@ -2897,7 +2896,7 @@ impl Muxer for Mp4Muxer {
                 end_pts: 0,
                 end_dts: 0,
                 last_dts: 0,
-                min_cto: i32::MAX,
+                early_cto: 0,
                 data_size: 0,
                 has_cto: false,
                 all_key: true,

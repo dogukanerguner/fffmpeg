@@ -165,3 +165,114 @@ ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration,flags -
 ffmpeg -y -loglevel error -i $IN/src.mp4 -vf "select='not(eq(mod(n,7),3))'" -fps_mode vfr -an -c:v libx264 -preset ultrafast v.mp4
 ffmpeg -y -loglevel error -i v.mp4 -fps_mode passthrough -enc_time_base demux -c:v libx264 -preset ultrafast -bf 0 out.mkv
 ffprobe -v error -select_streams v -show_entries packet=pts,dts,duration,flags -of csv=p=0 out.mkv
+
+# -output_ts_offset: every time stamp moves before the start of the file is looked at.
+
+@sync-ts-offset-10-mp4 [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 10 out.mp4
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mp4
+
+@sync-ts-offset-neg-mp4 [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset -0.5 out.mp4
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mp4
+
+@sync-ts-offset-time-mp4 [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 0:00:01.5 out.mp4
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mp4
+
+@sync-ts-offset-zero-mp4 [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 1.5 -avoid_negative_ts make_zero out.mp4
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mp4
+
+@sync-ts-offset-10-mov [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 10 out.mov
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mov
+
+@sync-ts-offset-neg-mov [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset -0.5 out.mov
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mov
+
+@sync-ts-offset-time-mov [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 0:00:01.5 out.mov
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mov
+
+@sync-ts-offset-zero-mov [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 1.5 -avoid_negative_ts make_zero out.mov
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mov
+
+@sync-ts-offset-10-mkv [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 10 out.mkv
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mkv
+
+@sync-ts-offset-neg-mkv [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset -0.5 out.mkv
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mkv
+
+@sync-ts-offset-time-mkv [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 0:00:01.5 out.mkv
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mkv
+
+@sync-ts-offset-zero-mkv [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 1.5 -avoid_negative_ts make_zero out.mkv
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mkv
+
+@sync-ts-offset-10-ts [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 10 out.ts
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.ts
+
+@sync-ts-offset-neg-ts [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset -0.5 out.ts
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.ts
+
+@sync-ts-offset-time-ts [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 0:00:01.5 out.ts
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.ts
+
+@sync-ts-offset-zero-ts [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 1.5 -avoid_negative_ts make_zero out.ts
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.ts
+
+@sync-ts-offset-10-flv [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 10 out.flv
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.flv
+
+@sync-ts-offset-neg-flv [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset -0.5 out.flv
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.flv
+
+@sync-ts-offset-time-flv [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 0:00:01.5 out.flv
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.flv
+
+@sync-ts-offset-zero-flv [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 1.5 -avoid_negative_ts make_zero out.flv
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.flv
+
+@sync-ts-offset-frag [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -output_ts_offset 5 -movflags frag_keyframe+empty_moov out.mp4
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mp4
+
+@sync-ts-offset-ts-muxdelay [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -t 1 -muxdelay 0 -output_ts_offset 2 out.ts
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.ts
+
+@sync-ts-offset-x264 [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -c:v libx264 -preset ultrafast -t 1 -output_ts_offset 3 out.mp4
+ffprobe -v error -show_entries packet=stream_index,pts,dts,duration:stream=start_time,duration:format=start_time,duration -of compact=p=0 out.mp4
+
+@sync-ts-offset-invalid [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -c copy -output_ts_offset later out.mp4
+
+# The media duration of irregular frame times with B pictures.
+
+@sync-irregular-a [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "select=not(mod(n\,11))+not(mod(n\,3))" -fps_mode vfr -c:v libx264 -bf 3 out.mp4
+ffprobe -v error -show_entries stream=duration,duration_ts,avg_frame_rate:format=duration -of csv=p=0 out.mp4
+
+@sync-irregular-b [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "select=eq(n\,0)+gt(n\,10)*not(mod(n\,7))+not(mod(n\,13))" -fps_mode vfr -c:v libx264 -bf 3 out.mp4
+ffprobe -v error -show_entries stream=duration,duration_ts,avg_frame_rate:format=duration -of csv=p=0 out.mp4
+
+@sync-irregular-c [sync] stdout
+ffmpeg -y -loglevel error -i $IN/src.mp4 -an -vf "select=eq(n\,0)+eq(n\,11)+eq(n\,13)+eq(n\,14)+gt(n\,30)" -fps_mode vfr -c:v libx264 -bf 3 out.mp4
+ffprobe -v error -show_entries stream=duration,duration_ts,avg_frame_rate:format=duration -of csv=p=0 out.mp4

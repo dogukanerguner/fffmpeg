@@ -12,7 +12,6 @@ vn-haldclut-video  # libfffh264 encodes 4:2:0 only: a 4:4:4 result becomes yuv42
 vn-lut3d-video  # libfffh264 encodes 4:2:0 only: a 4:4:4 result becomes yuv420p
 vn-mpdecimate-setpts  # libfffh264 encodes 4:2:0 only: a 4:4:4 result becomes yuv420p
 web-crf-lossless  # libfffh264 has no lossless mode: -crf 0 is the finest quantiser, with a warning
-web-format-gray  # with the hardware encoder as the default (macOS): it takes 4:2:0 only, as ffmpeg's h264_videotoolbox does
 web-hevc  # HEVC is only encoded by hardware, which the build of this check leaves out
 web-mp4-from-webm  # the build of this check has no VP9 decoder
 web-pix-fmt-yuv444  # libfffh264 encodes 4:2:0 only: a 4:4:4 result becomes yuv420p

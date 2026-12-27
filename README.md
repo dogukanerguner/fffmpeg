@@ -245,15 +245,17 @@ deterministic there), or, against ffmpeg on x86-64, when the command scales or c
 the statistics file under ffmpeg's name (`ffmpeg2pass-0.log`), and the second pass is the same stream. Only
 macOS arm64 with x264 build 165 has been run. **libx264 is GPL-2.0-or-later: a binary built with
 it and distributed falls under the GPL.** Build with `FFFMPEG_NO_X264=1` (or without the `x264`
-feature) to leave it out; the prebuilt release binaries do. On macOS the hardware encoder is then
-selected with `-c:v h264_videotoolbox`.
+feature) to leave it out; the prebuilt release binaries do. H.264 is then encoded by `libfffh264`.
 
 #### H.264 encoding without libx264 (`libfffh264`)
 
 FFFmpeg has its own H.264 encoder, written in Rust from the standard (no C, no code of another
 encoder). It is `-c:v libfffh264`, and the default software H.264 encoder of a build without libx264
-(`-c:v h264`, `-c:v libx264` with a warning, or an MP4 output with no `-c:v`); hardware encoders and
-libx264 come first, OpenH264 (`-c:v libopenh264`) after it.
+(`-c:v h264`, `-c:v libx264` with a warning, or an MP4 output with no `-c:v`), on every platform. libx264
+comes first where it is built in; hardware encoders and OpenH264 (`-c:v libopenh264`) are used when they
+are named. **A software encoder costs far more CPU time than the hardware encoder of a Mac**: for speed
+or battery life rather than size, name that one, `-c:v h264_videotoolbox` with `-b:v`, `-q:v` (1–100)
+or `-crf` (mapped to its quality scale).
 
 It takes libx264's usual options: `-preset ultrafast … veryslow`, `-crf`, `-qp`, `-b:v`, `-maxrate` /
 `-bufsize`, `-pass 1` / `-pass 2` / `-passlogfile`, `-g`, `-bf`, `-refs`, `-profile:v`, `-level`, `-tune`,
@@ -391,15 +393,13 @@ Two encoders are left out of the prebuilt binaries on every platform:
   The prebuilt binaries encode AV1 with rav1e, which is much slower. (The Homebrew formula
   `fffmpeg-source` links Homebrew's SVT-AV1.)
 * **x264** (`libx264`): libx264 is GPL and the prebuilt binaries are MIT / Apache-2.0. They encode
-  H.264 with the native encoder `libfffh264` (and with VideoToolbox on macOS when no software
-  encoder is named). **If you need libx264 output (for example byte-identical streams to
+  H.264 with the native encoder `libfffh264`. **If you need libx264 output (for example byte-identical streams to
   ffmpeg's), build from source** on a machine that has x264 installed. In a build without it,
   `-c:v libx264` is still accepted so existing command lines run: it encodes with `libfffh264`,
   whose `-preset` and `-crf` values mean what they mean with x264 on average (measurements and
   differences are in the section on `libfffh264`), prints a warning that says so, and `-encoders`
-  lists the name as "accepted name, served by …". On macOS an MP4 output without `-c:v` goes to the
-  hardware encoder, whose quality and size are not those of libx264's defaults: name `-c:v libx264`
-  or `libfffh264` for these.
+  lists the name as "accepted name, served by …". On macOS the hardware encoder
+  (`-c:v h264_videotoolbox`) needs far less CPU time; earlier releases used it there when no encoder was named.
   `-c:v libx265` is served by the hardware HEVC encoder on macOS.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,

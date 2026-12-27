@@ -78,11 +78,10 @@ pub mod transform;
 pub use encoder::{make_encoder, H264Encoder};
 use fffmpeg_core::{CodecDesc, CodecId, PixelFormat, Registry};
 
-/// Priority among the H.264 encoders: below `libx264` (20) and the hardware encoder
-/// (10), above `libopenh264` (0). It is the default software encoder of a build without
-/// libx264: on every clip measured `superfast` and the slower presets need fewer bits than
-/// OpenH264 at equal PSNR and SSIM (`ultrafast` needs more).
-pub const PRIORITY: i32 = 5;
+/// Priority among the H.264 encoders: below `libx264` (20), above the hardware encoders (10)
+/// and `libopenh264` (0). An output without `-c:v` gets what it gets from ffmpeg, a software
+/// encoder at CRF 23, on every platform; hardware encoders are used when they are named.
+pub const PRIORITY: i32 = 15;
 
 pub fn register(reg: &mut Registry) {
     reg.add_codec(CodecDesc {
