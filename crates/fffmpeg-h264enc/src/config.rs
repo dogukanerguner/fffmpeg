@@ -129,6 +129,8 @@ pub struct Params {
     pub threads: usize,
     /// Frames of look-ahead used for frame type decisions and rate control.
     pub lookahead: usize,
+    /// Look at every other macroblock only, when there is no macroblock tree.
+    pub sparse_look: bool,
     pub mbtree: bool,
     /// Strength of the macroblock tree, 1 being the usual one.
     pub tree_strength: f32,
@@ -561,6 +563,7 @@ impl Params {
             // `veryfast` looks further ahead than libx264's, which costs next to nothing, and has
             // a gentler tree in return so that still pictures do not gain too much.
             lookahead: [5, 10, 20, 20, 30, 40, 50, 60, 60, 60][pi],
+            sparse_look: pi == 0,
             mbtree: pi > 1,
             tree_strength: if pi == 2 { 0.875 } else { 1.0 },
             crf_offset: [5.8, 5.8, 5.8, 4.85, 5.0, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
@@ -759,7 +762,7 @@ impl Params {
                 (true, false) if pi < 2 => 1.2,
                 (true, false) => 2.5,
                 (false, true) => 2.8,
-                (false, false) => 4.2,
+                (false, false) => 3.85,
             };
         }
         // Signal the lowest profile that has the tools in use, like libx264.

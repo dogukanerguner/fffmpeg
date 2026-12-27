@@ -705,7 +705,8 @@ impl<'a> MbEnc<'a> {
                 pixel::copy(dst, self.rs, best_px.as_ptr(), 4, 4, 4);
             }
             cost += best.1;
-            if cost >= limit {
+            // Where nothing better is tried (`ultrafast`): give up when a quarter takes more than its share.
+            if cost >= limit || (fast && !f.p.i8x8 && z == 3 && cost as u64 * 7 > limit as u64 * 2) {
                 return None;
             }
             st.i4mode.set(idx, best.0);

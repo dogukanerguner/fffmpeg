@@ -385,8 +385,10 @@ impl H264Encoder {
             let plane = self.low_planes.pop();
             let (mb_w, mb_h, use_est, last) = (self.p.mb_w, self.p.mb_h, self.use_est, self.last.clone());
             // The low resolution picture and the estimate against the picture before.
+            // Nothing but sums and starting vectors are taken from it without the tree.
+            let sparse = self.p.sparse_look && !self.p.mbtree;
             let look = move |pool: Option<&par::Pool>, pic: &Picture| {
-                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, plane));
+                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, sparse, plane));
                 let mut adj = None;
                 if use_est {
                     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());

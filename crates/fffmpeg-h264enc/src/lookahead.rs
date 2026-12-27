@@ -24,6 +24,15 @@ pub struct LowRes {
     /// more information. Empty without adaptive quantisation.
     pub weight: Vec<f32>,
     pub display: i64,
+    /// Only every other macroblock is looked at, see [`copies_left`].
+    pub sparse: bool,
+}
+
+/// Does a macroblock take over the costs and vectors of the one on its left in a `sparse`
+/// picture? They form a checkerboard.
+#[inline(always)]
+fn copies_left(sparse: bool, mx: usize, my: usize) -> bool {
+    sparse && mx > 0 && (mx + my) & 1 == 1
 }
 
 /// Cost estimate of one picture predicted from one or two others.
@@ -56,6 +65,7 @@ impl LowRes {
         mb_h: usize,
         display: i64,
         aq: bool,
+        sparse: bool,
         plane: Option<Plane>,
     ) -> LowRes {
         let (w, h) = (mb_w * 8, mb_h * 8);
@@ -87,8 +97,13 @@ impl LowRes {
                     // SAFETY: the block and its neighbours (inside the padding at the
                     // picture edge) are valid; each element is written by one thread.
                     unsafe {
-                        let p = plane.at(mx as isize * 8, my as isize * 8) as *const u8;
-                        intra_s.set(my * mb_w + mx, intra_cost(p, stride, mx > 0, my > 0));
+                        let i = my * mb_w + mx;
+                        if copies_left(sparse, mx, my) {
+                            intra_s.set(i, intra_s.get(i - 1));
+                        } else {
+                            let p = plane.at(mx as isize * 8, my as isize * 8) as *const u8;
+                            intra_s.set(i, intra_cost(p, stride, mx > 0, my > 0));
+                        }
                         if aq {
                             let (x, y) = (mx as isize * 16, my as isize * 16);
                             let var = |pl: &Plane, x: isize, y: isize, n: usize| {
@@ -116,7 +131,7 @@ impl LowRes {
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
         let weight = energy.iter().map(|&a| crate::fmath::exp2(-a as f64 / 6.0) as f32).collect();
-        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display }
+        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display, sparse }
     }
 }
 
@@ -391,6 +406,13 @@ fn estimate_row<K: Kernels>(
     let mut tmp = [[0u8; 64]; 2];
     for mx in 0..mb_w {
         let i = my * mb_w + mx;
+        if copies_left(cur.sparse, mx, my) {
+            out.cost.set(i, out.cost.get(i - 1));
+            out.mode.set(i, out.mode.get(i - 1));
+            out.mv[0].set(i, left[0]);
+            out.mv[1].set(i, left[1]);
+            continue;
+        }
         let (x, y) = ((mx * 8) as i32, (my * 8) as i32);
         let lo = [-LMARGIN - x, -LMARGIN - y];
         let hi = [(mb_w * 8) as i32 + LMARGIN - 8 - x, (mb_h * 8) as i32 + LMARGIN - 8 - y];
