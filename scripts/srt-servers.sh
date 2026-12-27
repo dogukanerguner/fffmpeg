@@ -169,7 +169,8 @@ for s in $PEERS; do
     sudo ip addr add 10.99.0.1/24 dev near0; sudo ip link set near0 up
     sudo ip netns exec far ip addr add 10.99.0.2/24 dev far0; sudo ip netns exec far ip link set far0 up
     far() { sudo ip netns exec far sudo -u "$USER" timeout -k 5 40 "$@"; }
-    # libsrt's own tool; it does not wait for its last packets either, and wants a pipe
+    # libsrt's own tool; it does not wait for its last packets either, wants a pipe and stays
+    # when that has ended
     for q in "" "&passphrase=dummypassphrase&pbkeylen=32"; do
       n="rendezvous with srt-live-transmit${q:+, encrypted}"
       port=$((port + 1))
@@ -181,12 +182,13 @@ for s in $PEERS; do
         bad "$n, fffmpeg sends: exit $r, $(packets got.ts)of $(packets src.ts): $(tail -4 tx.log) $(tail -4 rx.log)"
       port=$((port + 1)); rm -f got.ts
       timeout -k 5 40 "$FF" -v error -nostdin -y -i "srt://10.99.0.2:$port?mode=rendezvous$q" -map 0 -c copy got.ts 2> rx.log & p=$!
-      { sleep 3; ffmpeg -v error -re -i src.ts -map 0 -c copy -f mpegts -; } | far srt-live-transmit -q -chunk:1316 file://con "srt://10.99.0.1:$port?mode=rendezvous$q" 2> tx.log
+      { sleep 3; ffmpeg -v error -re -i src.ts -map 0 -c copy -f mpegts -; } |
+        far timeout 16 srt-live-transmit -q -chunk:1316 file://con "srt://10.99.0.1:$port?mode=rendezvous$q" 2> tx.log
       wait $p; r=$?
       [ $r = 0 ] && [ "$(frames got.ts v | head -250)" = "$(frames src.ts v | head -250)" ] && say "ok   $n, fffmpeg receives: without $(prefix got.ts)" ||
         bad "$n, fffmpeg receives: exit $r, $(packets got.ts)of $(packets src.ts), without $(prefix got.ts): $(tail -4 tx.log) $(tail -4 rx.log)"
     done
-    # ffmpeg, first with itself
+    # ffmpeg (6.1) cannot do it: it binds its socket to the address of the other end
     for b in ffmpeg "$FF"; do
       port=$((port + 1)); rm -f got.ts
       far ffmpeg -v info -nostdin -y -i "srt://10.99.0.1:$port?mode=rendezvous" -map 0 -c copy got.ts 2> rx.log & p=$!
