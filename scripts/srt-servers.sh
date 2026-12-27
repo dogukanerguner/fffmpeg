@@ -39,6 +39,7 @@ prefix() {
 
 # whole NAME SENDER RECEIVER ROLE_OF_THE_SENDER QUERY [report]: every packet, the same bytes
 port=19400
+tries=0
 whole() {
   local name=$1 tx=$2 rx=$3 role=$4 q=$5 judge=${6:-judge} other=listener
   [ "$role" = listener ] && other=caller
@@ -50,6 +51,10 @@ whole() {
   wait $p; local rr=$?
   if [ "$(hash got.ts)" = "$WANT" ] && [ $rt$rr = 00 ]; then
     say "ok   $name: complete"
+  elif [ -n "${LOSSY:-}" ] && [ $rt != 0 ] && [ "$tries" -lt 3 ] && grep -qE "could not connect|Connection to srt" tx.log; then
+    # The answer to the caller was lost, and ffmpeg listens no more once it has sent it.
+    say "     $name: no connection, once more"
+    tries=$((tries + 1)); whole "$@"
   elif [ "$judge" = tail ] && [ $rt$rr = 00 ] && missing=$(prefix got.ts) && [ "${missing//[^0-9 ]/}" != "" ]; then
     say "ok   $name: complete but for the last packets: $missing;$(grep -oE '[0-9]+ packets received.*|[0-9]+ of [0-9]+ packets were lost' rx.log | tr '\n' ' ')"
   elif [ "$judge" = report ]; then
@@ -97,6 +102,7 @@ for s in $PEERS; do
     q="passphrase=dummypassphrase&kmrefreshrate=1000&kmpreannounce=300"
     whole "fffmpeg changes keys, ffmpeg receives" "$FF" ffmpeg caller "$q"
     whole "ffmpeg changes keys, fffmpeg receives" ffmpeg "$FF" caller "$q" tail
+    LOSSY=1
     for loss in 2 10; do
       if sudo tc qdisc replace dev lo root netem loss $loss% delay 20ms 5ms 2> tc.log; then
         q="latency=800000"
@@ -109,6 +115,7 @@ for s in $PEERS; do
       fi
       sudo tc qdisc del dev lo root 2> /dev/null
     done
+    LOSSY=
     # processor time of a sender
     for b in "$FF" ffmpeg "$FF" ffmpeg; do
       port=$((port + 1))
