@@ -43,6 +43,7 @@ New encoders, written from the published specifications in pure Rust:
 - `ffv1` (encoder and decoder): versions 0, 1 and 3 with slices and checksums, both entropy coders, both
   context models, 8 to 16 bit in 25 pixel formats, in Matroska, AVI, MOV, MP4 and NUT. Files are as large
   as ffmpeg's to within a few bytes, and damaged slices are filled from the picture before.
+- New pixel format `bgr0`.
 
 ## 0.2.0 — 2026-12-26
 
@@ -52,8 +53,6 @@ New encoders, written from the published specifications in pure Rust:
   stages; about 25 % less peak memory with many threads.
 - `-c:v libx264` / `libx265` in a build without those libraries prints a warning naming the
   encoder that is used, and `-encoders` lists such names as "accepted name, served by …".
-- New pixel format `bgr0`.
-
 Audio speed and trimming:
 
 - Resampler: channels are processed together (x86-64 and AArch64), frames joined by the pipeline are
