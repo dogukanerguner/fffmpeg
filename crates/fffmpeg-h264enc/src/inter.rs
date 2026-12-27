@@ -9,7 +9,6 @@ use crate::pixel;
 use crate::state::*;
 use crate::syntax::{part_geom, write_mb_cabac, CabacMbState};
 use crate::transform::*;
-use fffmpeg_h264::tables::{ZIGZAG4, ZIGZAG8};
 
 type Mv = [i16; 2];
 
@@ -336,21 +335,11 @@ impl<'a> MbEnc<'a> {
         // For the skip test of the fastest presets it is enough that they very likely do.
         let zq = if dry { zs4 * f.p.skip_sad } else { zs4 };
         // SAD of the four 8x8 quadrants: small ones are known to quantise to nothing.
-        let mut sad8 = [0u32; 4];
-        for (b, s) in sad8.iter_mut().enumerate() {
-            let (x, y) = (b & 1, b >> 1);
-            // SAFETY: the 8x8 block is inside both planes.
-            *s = unsafe {
-                pixel::sad(
-                    self.src[0].add(y * 8 * self.ss + x * 8),
-                    self.ss,
-                    self.rec[0].add(y * 8 * self.rs + x * 8),
-                    self.rs,
-                    8,
-                    8,
-                )
-            };
-        }
+        // SAFETY: the macroblock is inside both planes.
+        let sad8 = unsafe { pixel::sad_quads(self.src[0], self.ss, self.rec[0], self.rs) };
+        // The quantised blocks in raster order, for the reconstruction.
+        let mut levels = Al([[0i16; 64]; 4]);
+        let mut count = [0u8; 16];
         if t8 {
             for b in 0..4 {
                 let (x, y) = (b & 1, b >> 1);
@@ -358,7 +347,7 @@ impl<'a> MbEnc<'a> {
                     md.luma[64 * b..64 * b + 64].fill(0);
                     continue;
                 }
-                let mut c = Al([0i16; 64]);
+                let c = &mut levels.0[b];
                 // SAFETY: the 8x8 block is inside both planes.
                 unsafe {
                     pixel::diff::<8>(
@@ -366,24 +355,20 @@ impl<'a> MbEnc<'a> {
                         self.ss,
                         self.rec[0].add(y * 8 * self.rs + x * 8),
                         self.rs,
-                        c.0.as_mut_ptr(),
+                        c.as_mut_ptr(),
                     );
                 }
-                fdct8(&mut c.0);
-                let nz = if dry {
-                    pixel::quant64(&mut c.0, &f.qt.mf8[q.m], q.bias << 1, q.shift + 1)
-                } else {
-                    self.quant8(&mut c.0, &q)
-                };
+                fdct8(c);
+                let nz =
+                    if dry { pixel::quant64(c, &f.qt.mf8[q.m], q.bias << 1, q.shift + 1) } else { self.quant8(c, &q) };
                 let lv = &mut md.luma[64 * b..64 * b + 64];
                 if nz == 0 {
                     lv.fill(0);
                     continue;
                 }
-                for k in 0..64 {
-                    lv[k] = c.0[ZIGZAG8[k] as usize];
-                }
-                score8[b] = decimate_score(lv, &DECIMATE8);
+                let scan = scan8(c, (&mut *lv).try_into().unwrap());
+                count[4 * b] = nz as u8;
+                score8[b] = decimate_score(c, scan, &DECIMATE8);
                 if score8[b] < dec8 {
                     lv.fill(0);
                     score8[b] = 0;
@@ -402,25 +387,26 @@ impl<'a> MbEnc<'a> {
                     }
                     continue;
                 }
-                let mut c4 = Al([[0i16; 16]; 4]);
-                // SAFETY: the 8x8 block is inside both planes; `c4` holds 64 values.
+                let c8 = &mut levels.0[b];
+                // SAFETY: the 8x8 block is inside both planes; `c8` holds 64 values.
                 unsafe {
                     pixel::sub_dct4x4(
                         self.src[0].add((b >> 1) * 8 * self.ss + (b & 1) * 8),
                         self.ss,
                         self.rec[0].add((b >> 1) * 8 * self.rs + (b & 1) * 8),
                         self.rs,
-                        c4.0.as_mut_ptr() as *mut i16,
+                        c8.as_mut_ptr(),
                     );
                 }
-                for (k, c) in c4.0.iter_mut().enumerate() {
+                for (k, c) in c8.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                     let nz =
                         if dry { pixel::quant16(c, &f.qt.mf4[q.m], q.bias, q.shift) } else { self.quant4(c, &q, 0, 2) };
                     let mut lv = [0; 16];
                     if nz != 0 {
                         any = true;
                         lv = zigzag4(c);
-                        score += decimate_score(&lv, &DECIMATE4);
+                        count[4 * b + k] = nz as u8;
+                        score += decimate_score(&lv, pixel::nonzero16(&lv) as u64, &DECIMATE4);
                     }
                     if !dry {
                         md.luma[64 * b + 16 * k..][..16].copy_from_slice(&lv);
@@ -455,44 +441,33 @@ impl<'a> MbEnc<'a> {
             let (bx, by) = (b & 1, b >> 1);
             if t8 {
                 let lv = &md.luma[64 * b..64 * b + 64];
-                let nz = if cbp & (1 << b) != 0 { lv.iter().filter(|&&l| l != 0).count() as u32 } else { 0 };
+                let nz = if cbp & (1 << b) != 0 { count[4 * b] as u32 } else { 0 };
                 self.set_nnz8(b, lv, nz);
                 if nz != 0 {
                     nzmask |= 0x33 << (bx * 2 + by * 8);
-                    let mut c = Al([0i16; 64]);
-                    for k in 0..64 {
-                        c.0[ZIGZAG8[k] as usize] = lv[k];
-                    }
-                    dequant8(&mut c.0, &f.qt.v8[q.m], q.div6);
+                    let c = &mut levels.0[b];
+                    dequant8(c, &f.qt.v8[q.m], q.div6);
                     // SAFETY: the 8x8 block is inside the plane.
                     unsafe {
-                        (f.dsp.idct8_add)(
-                            self.rec[0].add(by * 8 * self.rs + bx * 8),
-                            self.rs as isize,
-                            c.0.as_mut_ptr(),
-                        )
+                        (f.dsp.idct8_add)(self.rec[0].add(by * 8 * self.rs + bx * 8), self.rs as isize, c.as_mut_ptr())
                     };
                 }
             } else {
                 for k in 0..4 {
                     let z = 4 * b + k;
                     let (x, y) = (2 * bx + (k & 1), 2 * by + (k >> 1));
-                    let lv = &md.luma[16 * z..16 * z + 16];
-                    let nz = if cbp & (1 << b) != 0 { lv.iter().filter(|&&l| l != 0).count() as u32 } else { 0 };
-                    st.nnz.set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz as u8);
+                    let nz = if cbp & (1 << b) != 0 { count[z] } else { 0 };
+                    st.nnz.set(st.g.b4(self.mbx * 4 + x, self.mby * 4 + y), nz);
                     if nz != 0 {
                         nzmask |= 1 << (y * 4 + x);
-                        let mut c = Al([0i16; 16]);
-                        for i in 0..16 {
-                            c.0[ZIGZAG4[i] as usize] = lv[i];
-                        }
-                        dequant4(&mut c.0, &f.qt.v4[q.m], q.div6, false);
+                        let c = &mut levels.0[b].as_chunks_mut::<16>().0[k];
+                        dequant4(c, &f.qt.v4[q.m], q.div6, false);
                         // SAFETY: the 4x4 block is inside the plane.
                         unsafe {
                             (f.dsp.idct4_add)(
                                 self.rec[0].add(y * 4 * self.rs + x * 4),
                                 self.rs as isize,
-                                c.0.as_mut_ptr(),
+                                c.as_mut_ptr(),
                             )
                         };
                     }
@@ -1071,7 +1046,7 @@ impl<'a> MbEnc<'a> {
             for (c, dc) in c4.0.iter_mut().zip(&mut dc) {
                 *dc = std::mem::take(&mut c[0]) as i32;
                 if pixel::quant16(c, mf, q.bias, q.shift) != 0 {
-                    score += decimate_score(&zigzag4(c)[1..], &DECIMATE4);
+                    score += decimate_ac(c);
                 }
             }
             if score >= 7 {

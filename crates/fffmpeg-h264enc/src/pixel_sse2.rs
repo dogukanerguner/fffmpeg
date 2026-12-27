@@ -740,3 +740,34 @@ pub unsafe fn bilinear_rows(dh: *mut u8, dv: *mut u8, dc: *mut u8, a: *const u8,
         }
     }
 }
+
+/// See `pixel::nonzero16`.
+#[inline(always)]
+pub fn nonzero16(v: &[i16; 16]) -> u32 {
+    // SAFETY: the array holds two vectors; SSE2 is part of the x86-64 baseline.
+    unsafe {
+        let p = v.as_ptr() as *const __m128i;
+        // Saturation keeps what is not zero from becoming zero.
+        let b = _mm_packs_epi16(_mm_loadu_si128(p), _mm_loadu_si128(p.add(1)));
+        !_mm_movemask_epi8(_mm_cmpeq_epi8(b, _mm_setzero_si128())) as u32 & 0xffff
+    }
+}
+
+/// # Safety
+/// As `pixel::sad_quads`.
+#[inline(always)]
+pub unsafe fn sad_quads(a: *const u8, sa: usize, b: *const u8, sb: usize) -> [u32; 4] {
+    // SAFETY: every load covers a row the caller vouches for.
+    unsafe {
+        let mut out = [0; 4];
+        for half in 0..2 {
+            let mut acc = _mm_setzero_si128();
+            for y in 8 * half..8 * half + 8 {
+                acc = _mm_add_epi32(acc, _mm_sad_epu8(load16(a.add(y * sa)), load16(b.add(y * sb))));
+            }
+            out[2 * half] = _mm_cvtsi128_si32(acc) as u32;
+            out[2 * half + 1] = _mm_cvtsi128_si32(_mm_unpackhi_epi64(acc, acc)) as u32;
+        }
+        out
+    }
+}

@@ -11,6 +11,21 @@ use crate::frame::Plane;
 pub mod scalar {
     use super::Plane;
 
+    /// See `pixel::nonzero16`.
+    pub fn nonzero16(v: &[i16; 16]) -> u32 {
+        v.iter().rev().fold(0, |m, &l| m << 1 | (l != 0) as u32)
+    }
+
+    /// # Safety
+    /// As `pixel::sad_quads`.
+    pub unsafe fn sad_quads(a: *const u8, sa: usize, b: *const u8, sb: usize) -> [u32; 4] {
+        // SAFETY: the quadrants are inside the blocks.
+        [0, 1, 2, 3].map(|q| unsafe {
+            let (x, y) = ((q & 1) * 8, (q >> 1) * 8);
+            sad(a.add(y * sa + x), sa, b.add(y * sb + x), sb, 8, 8)
+        })
+    }
+
     /// Copy a `w`x`h` block.
     ///
     /// # Safety
@@ -667,6 +682,29 @@ pub fn quant64(coef: &mut [i16; 64], mf: &[u16; 64], bias: u32, shift: u32) -> u
     c.iter_mut().zip(m).map(|(c, m)| quant16(c, m, bias, shift)).sum()
 }
 
+/// Bit `i` of the result is set when `v[i]` is not zero.
+#[inline(always)]
+pub fn nonzero16(v: &[i16; 16]) -> u32 {
+    simd::nonzero16(v)
+}
+
+/// [`nonzero16`] of an 8x8 block.
+#[inline(always)]
+pub fn nonzero64(v: &[i16; 64]) -> u64 {
+    let (c, _) = v.as_chunks::<16>();
+    c.iter().rev().fold(0, |m, c| m << 16 | nonzero16(c) as u64)
+}
+
+/// SAD of the four 8x8 quadrants of a 16x16 block.
+///
+/// # Safety
+/// Both blocks must be valid for 16 rows of 16 samples.
+#[inline(always)]
+pub unsafe fn sad_quads(a: *const u8, sa: usize, b: *const u8, sb: usize) -> [u32; 4] {
+    // SAFETY: same contract.
+    unsafe { simd::sad_quads(a, sa, b, sb) }
+}
+
 /// SATD of one 4x4 block.
 ///
 /// # Safety
@@ -786,6 +824,30 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn residual_kernels_match_the_reference() {
+        for seed in 1..40u32 {
+            let r = noise(64, seed, false);
+            let v: [i16; 64] = std::array::from_fn(|i| match r[i] {
+                0..=150 => 0,
+                b @ 151..=200 => b as i16 - 175,
+                201..=220 => i16::MIN,
+                221..=235 => 256,
+                _ => -1,
+            });
+            let want = (0..64).fold(0u64, |m, i| m | ((v[i] != 0) as u64) << i);
+            assert_eq!(nonzero64(&v), want);
+            assert_eq!(nonzero16(v[16..32].try_into().unwrap()), (want >> 16) as u16 as u32);
+            let (a, b) = (noise(64 * 20, seed, false), noise(64 * 20, seed + 50, seed % 2 == 0));
+            // SAFETY: the buffers hold 20 rows of 64 samples; the blocks start in the first two.
+            unsafe {
+                let (a, b) = (a.as_ptr().add(seed as usize % 40), b.as_ptr().add(65));
+                let want = [0, 8, 64 * 8, 64 * 8 + 8].map(|o| scalar::sad(a.add(o), 64, b.add(o), 64, 8, 8));
+                assert_eq!(sad_quads(a, 64, b, 64), want);
             }
         }
     }

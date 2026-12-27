@@ -116,21 +116,52 @@ struct LumaSnap {
 /// Decimation score of a block of levels in scan order: small isolated coefficients
 /// are cheap to drop. Returns 9 or more when the block must be kept.
 #[inline(always)]
-pub(crate) fn decimate_score(levels: &[i16], tab: &[u8]) -> u32 {
+pub(crate) fn decimate_score(levels: &[i16], nonzero: u64, tab: &[u8]) -> u32 {
     if levels.iter().fold(0, |m, l| m | l.unsigned_abs().saturating_sub(1)) != 0 {
         return 9;
     }
-    let mut score = 0u32;
-    let mut run = 0usize;
-    for &l in levels {
-        if l == 0 {
-            run += 1;
-        } else {
-            score += tab[run.min(tab.len() - 1)] as u32;
-            run = 0;
-        }
+    let (mut score, mut left) = (0, nonzero);
+    while left != 0 {
+        // The zeros before the next level, and the level itself.
+        let run = left.trailing_zeros() as usize;
+        score += tab[run.min(tab.len() - 1)] as u32;
+        left = left >> run >> 1;
     }
     score
+}
+
+/// [`decimate_score`] of a chroma 4x4 block without its DC level.
+#[inline]
+pub(crate) fn decimate_ac(c: &[i16; 16]) -> u32 {
+    let lv = zigzag4(c);
+    decimate_score(&lv[1..], pixel::nonzero16(&lv) as u64 >> 1, &DECIMATE4)
+}
+
+/// Position in the zigzag scan of every coefficient of an 8x8 block in raster order.
+static SCAN8: [u8; 64] = {
+    let mut t = [0; 64];
+    let mut k = 0;
+    while k < 64 {
+        t[ZIGZAG8[k] as usize] = k as u8;
+        k += 1;
+    }
+    t
+};
+
+/// Write the levels of an 8x8 block (raster order) to `lv` in scan order. Returns the mask
+/// of the non-zero ones in scan order.
+#[inline]
+pub(crate) fn scan8(c: &[i16; 64], lv: &mut [i16; 64]) -> u64 {
+    *lv = [0; 64];
+    let (mut scan, mut left) = (0, pixel::nonzero64(c));
+    while left != 0 {
+        let i = left.trailing_zeros() as usize;
+        let k = SCAN8[i] as usize & 63;
+        lv[k] = c[i];
+        scan |= 1 << k;
+        left &= left - 1;
+    }
+    scan
 }
 
 pub(crate) static DECIMATE4: [u8; 16] = [3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -533,9 +564,7 @@ impl<'a> MbEnc<'a> {
                 lv[..64].fill(0);
                 return 0;
             }
-            for k in 0..64 {
-                lv[k] = c.0[ZIGZAG8[k] as usize];
-            }
+            scan8(&c.0, (&mut lv[..64]).try_into().unwrap());
             dequant8(&mut c.0, &f.qt.v8[q.m], q.div6);
             (f.dsp.idct8_add)(dst, self.rs as isize, c.0.as_mut_ptr());
             nz
@@ -749,7 +778,7 @@ impl<'a> MbEnc<'a> {
                 // Drop a plane's AC coefficients when they are few and small.
                 let mut score = 0;
                 for b in 0..4 {
-                    score += decimate_score(&zigzag4(&coef.0[pl][b])[1..], &DECIMATE4);
+                    score += decimate_ac(&coef.0[pl][b]);
                 }
                 if score < 7 {
                     for b in 0..4 {
