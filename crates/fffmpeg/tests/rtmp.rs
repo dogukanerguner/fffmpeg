@@ -439,15 +439,20 @@ fn secrets_are_not_printed() {
         assert!(!o.status.success(), "{args}");
         assert!(all.contains("***"), "{args}: {all}");
     }
-    // a run that works
-    let url = to(free_port());
-    let rx = spawn(FFFMPEG, &format!("-listen 1 -i {url} -c copy -f null -"));
-    let start = Instant::now();
-    while !run(&format!("-y -i {src} -c copy -f flv {url}"), false).0.status.success() {
-        assert!(start.elapsed() < Duration::from_secs(30));
-        std::thread::sleep(Duration::from_millis(50));
+    // runs that work; ffmpeg as the server repeats the key in its answer
+    for server in [FFFMPEG, "ffmpeg"] {
+        if server == "ffmpeg" && !have_ffmpeg() {
+            continue;
+        }
+        let url = to(free_port());
+        let rx = spawn(server, &format!("-listen 1 -i {url} -c copy -f null -"));
+        let start = Instant::now();
+        while !run(&format!("-y -i {src} -c copy -f flv {url}"), false).0.status.success() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ok(finish(rx), "the receiver");
     }
-    ok(finish(rx), "the receiver");
 }
 
 /// Seconds of the first packet and whether it is a key frame, and seconds of the last one.

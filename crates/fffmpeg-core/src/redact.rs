@@ -1,6 +1,7 @@
 //! Keeps secrets out of what is printed: the stream key of `rtmp://` URLs, user names and
 //! passwords in any URL, the pass phrase and stream id of `srt://`.
 use std::borrow::Cow;
+use std::sync::RwLock;
 
 const HIDDEN: &str = "***";
 /// Values of a URL's query (or of an option list) that open doors.
@@ -9,6 +10,47 @@ const SECRET_KEYS: [&str; 5] = ["passphrase=", "streamid=", "srt_streamid=", "rt
 const SECRET_OPTIONS: [&str; 6] =
     ["passphrase", "streamid", "srt_streamid", "rtmp_playpath", "rtmp_conn", "rtmp_subscribe"];
 
+/// What is known to be secret, see [`secret`].
+static KNOWN: RwLock<Vec<String>> = RwLock::new(Vec::new());
+/// From this length on a secret is masked wherever it stands alone; a shorter one (`key`,
+/// `test`) could be an ordinary word and is masked in messages about RTMP only.
+const DISTINCT: usize = 8;
+
+/// From now on `text` is masked in everything that is printed: a server may repeat a stream
+/// key in its answers, without the URL around it.
+pub fn secret(text: &str) {
+    let mut known = KNOWN.write().unwrap_or_else(|e| e.into_inner());
+    if !text.is_empty() && !known.iter().any(|k| k == text) {
+        known.push(text.to_string());
+        // (a key may contain another one)
+        known.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    }
+}
+
+/// `text` without the words `secrets`.
+fn hide_words<'a>(text: &'a str, secrets: &[String]) -> Cow<'a, str> {
+    let mut text = Cow::Borrowed(text);
+    let about_rtmp = text.contains("rtmp");
+    for s in secrets.iter().filter(|s| s.len() >= DISTINCT || about_rtmp) {
+        if !text.contains(s.as_str()) {
+            continue;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = &text[..];
+        while let Some(i) = rest.find(s.as_str()) {
+            let (head, tail) = (&rest[..i], &rest[i + s.len()..]);
+            let part_of_word = head.chars().next_back().is_some_and(char::is_alphanumeric)
+                || tail.chars().next().is_some_and(char::is_alphanumeric);
+            out.push_str(head);
+            out.push_str(if part_of_word { s } else { HIDDEN });
+            rest = tail;
+        }
+        out.push_str(rest);
+        text = Cow::Owned(out);
+    }
+    text
+}
+
 /// Does a URL inside a message end here?
 fn ends_url(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\'' | '"' | '|' | '`')
@@ -16,6 +58,16 @@ fn ends_url(c: char) -> bool {
 
 /// `text` with secrets replaced by `***`. Doing it twice changes nothing more.
 pub fn redact(text: &str) -> Cow<'_, str> {
+    let urls = redact_urls(text);
+    let known = KNOWN.read().unwrap_or_else(|e| e.into_inner());
+    match urls {
+        _ if known.is_empty() => urls,
+        Cow::Borrowed(t) => hide_words(t, &known),
+        Cow::Owned(t) => Cow::Owned(hide_words(&t, &known).into_owned()),
+    }
+}
+
+fn redact_urls(text: &str) -> Cow<'_, str> {
     if !text.contains("://") && !SECRET_KEYS.iter().any(|k| text.contains(k)) {
         return Cow::Borrowed(text);
     }
@@ -156,6 +208,19 @@ mod tests {
             assert_eq!(r, shown);
             assert_eq!(redact(&r), shown, "a second time");
         }
+    }
+
+    #[test]
+    fn known_secrets() {
+        let k = ["abcd-efgh-1234".to_string(), "key".to_string()];
+        let h = |t: &str| hide_words(t, &k).into_owned();
+        assert_eq!(
+            h("rtmp: received onStatus: abcd-efgh-1234 is now published"),
+            "rtmp: received onStatus: *** is now published"
+        );
+        assert_eq!(h("Start: abcd-efgh-1234"), "Start: ***");
+        assert_eq!(h("rtmp: 'key' refused, no keyframe"), "rtmp: '***' refused, no keyframe");
+        assert_eq!(h("a key frame"), "a key frame");
     }
 
     #[test]

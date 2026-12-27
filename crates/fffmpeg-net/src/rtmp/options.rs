@@ -167,6 +167,11 @@ pub fn parse_url(url: &str, options: &Options) -> Result<Target> {
     let (url_app, url_playpath) = split_path(path, app.is_some());
     let app = app.unwrap_or(url_app);
     let playpath = text(options, "rtmp_playpath").unwrap_or_else(|| stream_name(url_playpath));
+    // servers repeat the name in their answers, with or without its query
+    let (_, password) = user.as_ref().map_or(("", ""), |(n, p)| (n.as_str(), p.as_str()));
+    for s in [playpath.as_str(), playpath.split('?').next().unwrap_or(""), password] {
+        fffmpeg_core::redact::secret(s);
+    }
     let tcurl = text(options, "rtmp_tcurl")
         .unwrap_or_else(|| format!("{}://{}:{port}/{app}", if tls { "rtmps" } else { "rtmp" }, bracketed(host)));
     Ok(Target { tls, host: host.to_string(), port, app, playpath, tcurl, user })
