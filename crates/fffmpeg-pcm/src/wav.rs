@@ -211,6 +211,9 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
         AdpcmImaWav => (TAG_IMA_ADPCM, 4),
         AdpcmMs => (TAG_MS_ADPCM, 4),
         Mp3 => (TAG_MP3, 0),
+        // copies only: the packets go in as they are
+        Aac => (0x00FF, 32),
+        Flac => (0xF1AC, if p.bits_per_sample > 0 { p.bits_per_sample as u16 } else { 16 }),
         Mp2 => (TAG_MP2, 0),
         Ac3 => (TAG_AC3, 16),
         id => return Err(Error::unsupported(format!("wav muxer: codec '{id}' is not supported"))),
@@ -241,6 +244,15 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
             extra.extend_from_slice(&1u16.to_le_bytes());
             extra.extend_from_slice(&1393u16.to_le_bytes());
             block_samples = 0;
+            (ba, p.bit_rate / 8)
+        }
+        Aac | Flac => {
+            extra = p.extradata.clone();
+            block_samples = 0;
+            let ba = match p.codec_id {
+                Aac => 768 * ch,
+                _ => ch * bits as u32 / 8,
+            };
             (ba, p.bit_rate / 8)
         }
         Mp2 => {

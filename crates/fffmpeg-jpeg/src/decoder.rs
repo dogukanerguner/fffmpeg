@@ -631,6 +631,7 @@ impl<'a> Dec<'a> {
                 }
             }
             if let Some(rows_done) = failed_after {
+                fffmpeg_core::flog::damage("mjpeg", &format!("damaged data in macroblock row {}", rows_done - 1));
                 // Neutral grey for everything that could not be decoded.
                 for c in sc.iter() {
                     let from = rows_done * c.v * 8 * c.bw * 8;
@@ -909,6 +910,7 @@ impl<'a> Dec<'a> {
             key: true,
             pict_type: PictureType::I,
             color,
+            chroma_loc: 2,
             sar: self.sar,
             metadata: None,
         })

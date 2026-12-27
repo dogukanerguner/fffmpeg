@@ -317,10 +317,9 @@ fn stream_signalling() {
         "30",
         "-vf",
         "setsar=12/11",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
+        // (`-color_primaries` / `-color_trc` lose against what the pictures say, as in ffmpeg)
+        "-x264-params",
+        "colorprim=bt709:transfer=bt709",
         "-colorspace",
         "bt709",
         "-color_range",
@@ -381,7 +380,7 @@ fn containers_carry_timing_and_signalling() {
                 #[rustfmt::skip]
                 fff(&[
                     "-i", &y4m, "-frames:v", frames, "-c:v", "libfffh264", "-bf", bf, "-crf", "30", "-vf", "setsar=4/3",
-                    "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", &out,
+                    "-x264-params", "colorprim=bt709:transfer=bt709", "-colorspace", "bt709", "-color_range", "tv", &out,
                 ]);
                 let n: usize = frames.parse().unwrap();
                 assert_eq!(decode_both(&d, &out).len(), 322 * 242 * 3 / 2 * n, "{what}");
@@ -389,7 +388,11 @@ fn containers_carry_timing_and_signalling() {
                     "stream=width,height,sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries";
                 // (MPEG-TS lists the stream a second time under its program.)
                 let sig = probe(&out, sig);
-                assert_eq!(sig.lines().next(), Some("322,242,4:3,tv,bt709,bt709,bt709"), "{what}");
+                let line = sig.lines().next().unwrap_or_default();
+                // (Matroska has fields of its own, which say "unspecified" here, as ffmpeg's files
+                // do; which of the two an ffprobe shows depends on its version.)
+                let mkv = ext == "mkv" && line == "322,242,4:3,tv,bt709,unknown,unknown";
+                assert!(mkv || line == "322,242,4:3,tv,bt709,bt709,bt709", "{what}: {line}");
                 if ext == "h264" {
                     continue; // no timestamps
                 }

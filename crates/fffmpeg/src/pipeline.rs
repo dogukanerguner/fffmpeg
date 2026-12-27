@@ -10,6 +10,7 @@
 //! ```
 use crate::cli::{spec_matches, CommandLine, FileOpts, StreamIdent};
 use crate::graph::Graph;
+use crate::timing::{DecodeClock, SampleClock};
 use crate::{log_error, log_info, log_verbose, log_warn};
 use crossbeam_channel::{bounded, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use fffmpeg_core::options::parse_size;
@@ -17,7 +18,7 @@ use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
 use fffmpeg_core::traits::{Chapter, Decoder, Demuxer, Encoder, EncoderConfig, LinkInfo, Muxer};
 use fffmpeg_core::{
-    AudioData, CodecId, CodecParameters, Error, Frame, Input, MediaType, Metadata, Options, Output, Packet,
+    AudioData, CodecId, CodecParameters, ColorRange, Error, Frame, Input, MediaType, Metadata, Options, Output, Packet,
     PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
 };
 use std::collections::VecDeque;
@@ -33,6 +34,7 @@ const INPUT_KNOWN: &[&str] = &[
     "to",
     "sseof",
     "itsoffset",
+    "dump_attachment",
     "stream_loop",
     "re",
     "c",
@@ -63,7 +65,9 @@ const INPUT_KNOWN: &[&str] = &[
 /// Options of ffmpeg that are accepted and do nothing here, because what they tune does
 /// not exist in this program or cannot change the result: queue sizes and thread counts
 /// of ffmpeg's own scheduler, CPU feature overrides, the gate for experimental codecs
-/// (nothing here is behind it), hardware device selection.
+/// (nothing here is behind it), hardware device selection. `-copytb` and `-qphist` change
+/// nothing in ffmpeg 8 either (the muxers choose their time bases themselves), and
+/// `-muxpreload` is only read by its MPEG program stream muxer.
 const NO_OPS: &[&str] = &[
     "thread_queue_size",
     "max_muxing_queue_size",
@@ -81,6 +85,9 @@ const NO_OPS: &[&str] = &[
     "ignore_unknown",
     "stdin",
     "hide_banner",
+    "copytb",
+    "qphist",
+    "muxpreload",
 ];
 
 /// Options of ffmpeg that are accepted but not implemented: each use is answered with a
@@ -90,26 +97,17 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "display_hflip",
     "display_vflip",
     "isync",
-    "muxdelay",
-    "muxpreload",
-    "copytb",
     "frame_drop_threshold",
     "autoscale",
     "force_fps",
     "copy_unknown",
     "benchmark_all",
-    "report",
-    "max_error_rate",
     "debug_ts",
     "print_graphs",
-    "qphist",
     "dump",
     "hex",
     "recast_media",
-    "fix_sub_duration",
     "sdp_file",
-    "abort_on",
-    "vstats",
 ];
 
 /// Bitstream filters ffmpeg applies by itself where they are needed, as the muxers here
@@ -184,7 +182,6 @@ const OUTPUT_KNOWN: &[&str] = &[
     "avoid_negative_ts",
     "strict",
     "copytb",
-    "muxdelay",
     "muxpreload",
     "bsf",
     "q",
@@ -202,7 +199,66 @@ const OUTPUT_KNOWN: &[&str] = &[
     "sws_flags",
     "ignore_unknown",
     "copy_unknown",
+    "color_range",
+    "colorspace",
+    // (like ffmpeg, which then writes what the frames say)
+    "color_primaries",
+    "color_trc",
+    "chroma_sample_location",
+    "attach",
 ];
+
+/// The chapters of an input on the clock of an output: moved by the seek, those that lie
+/// outside of the output left out and the others cut to it.
+fn cut_chapters(inp: &InputFile, o: &OutputPlan) -> Vec<fffmpeg_core::Chapter> {
+    let offset = o.ss_us - inp.ts_offset_us;
+    let length = o.end_us.unwrap_or(i64::MAX);
+    let mut kept = Vec::new();
+    for c in inp.demuxer.chapters() {
+        if c.end_us < offset {
+            continue;
+        }
+        if c.start_us.saturating_sub(offset) > length {
+            break;
+        }
+        kept.push(fffmpeg_core::Chapter {
+            start_us: (c.start_us - offset).max(0),
+            end_us: (c.end_us - offset).min(length),
+            title: c.title.clone(),
+        });
+    }
+    kept
+}
+
+/// `-dump_attachment[:spec] file`: write the attached files of an input out. Without a
+/// name (an empty argument) the file is called what the container says.
+fn dump_attachments(inp: &InputFile, index: usize, cl: &CommandLine) -> std::result::Result<(), crate::fail::Failure> {
+    let ctx = |i: usize| crate::fail::ctx(&format!("aist#{index}:{i}/none"));
+    for (i, st) in inp.streams.iter().enumerate() {
+        let Some(wanted) = inp.opts.get_for("dump_attachment", ident_of(&inp.streams, i)) else { continue };
+        if st.media_type() != MediaType::Attachment || st.params.extradata.is_empty() {
+            continue;
+        }
+        let name = if wanted.is_empty() { st.metadata.get_ci("filename").unwrap_or("") } else { wanted };
+        let refuse = |line: String| crate::fail::Failure {
+            code: 254,
+            text: format!(
+                "{line}\nError opening input file {0}.\nError opening input files: No such file or directory",
+                inp.url
+            ),
+        };
+        // a name out of the file stays in this directory
+        let safe = !wanted.is_empty() || !(name.contains('/') || name.contains('\\') || name == "..");
+        if name.is_empty() || !safe {
+            return Err(refuse(format!("{} No filename specified and no 'filename' tag", ctx(i))));
+        }
+        confirm_overwrite(name, cl)?;
+        std::fs::write(name, &st.params.extradata)
+            .map_err(|_| refuse(format!("{} Could not open file {name} for writing.", ctx(i))))?;
+        log_info!("{} Wrote attachment ({} bytes) to '{name}'", ctx(i), st.params.extradata.len());
+    }
+    Ok(())
+}
 
 /// State shared by all threads of a run.
 #[derive(Default)]
@@ -228,6 +284,9 @@ pub struct Shared {
     /// The first output has a video stream, and whether it is a stream copy.
     pub has_video: AtomicBool,
     pub video_copy: AtomicBool,
+    /// Exit status of a run whose outputs are complete, but which ffmpeg does not call a
+    /// success: too many decoding errors, `-abort_on`.
+    pub late_code: std::sync::atomic::AtomicU8,
     /// `-vstats_file`: one line per encoded video frame.
     pub vstats: Mutex<Option<std::fs::File>>,
     /// Why the run failed, in ffmpeg's words, with its exit status.
@@ -296,6 +355,10 @@ pub struct InputFile {
     soft_seek: bool,
     /// `-noaccurate_seek`: the duration (`-t`) counts from where the seek really landed.
     relative_end: bool,
+    /// Where the file begins, when that is what its timestamps are moved by (no `-copyts`).
+    start_us: i64,
+    /// Copied streams are read up to the duration (`-t`) counted from here.
+    copy_from_us: i64,
 }
 
 impl InputFile {
@@ -376,7 +439,8 @@ pub fn open_demuxer(
                 Err(_) => input.buffered().to_vec(),
             };
             let (desc, _score) = reg.probe(&ProbeData { buf: &head, filename: url }).ok_or_else(|| {
-                Error::invalid(format!("{url}: could not detect the input format (use -f to force one)"))
+                log_verbose!("{url}: could not detect the input format (use -f to force one)");
+                Error::invalid("")
             })?;
             let input = if desc.no_file { Input::null(url) } else { input };
             let d = (desc.demuxer.unwrap())(input, options).map_err(|e| annotate(url, e))?;
@@ -397,6 +461,8 @@ pub fn open_demuxer(
 
 fn annotate(url: &str, e: Error) -> Error {
     match e {
+        // (ffmpeg says this one without the file name)
+        Error::InvalidData(m) if m == "moov atom not found" => Error::InvalidData(m),
         Error::InvalidData(m) => Error::InvalidData(format!("{url}: {m}")),
         Error::Unsupported(m) => Error::Unsupported(format!("{url}: {m}")),
         Error::Eof => Error::InvalidData(format!("{url}: unexpected end of file")),
@@ -404,7 +470,10 @@ fn annotate(url: &str, e: Error) -> Error {
     }
 }
 
-fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool) -> Result<InputFile> {
+fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool, from_zero: bool) -> Result<InputFile> {
+    if let Some((line, _)) = bad_specifier(fo, "") {
+        return Err(Error::arg(line));
+    }
     let mut options = fo.private_options(INPUT_KNOWN, None);
     take_fflags(&mut options, true);
     // Friendly aliases for raw formats.
@@ -486,7 +555,15 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
     let mut seek_failed = false;
     if ss > 0 {
         seeking = fo.get("accurate_seek") != Some("0");
-        if let Err(e) = demuxer.seek(start_us + ss) {
+        // formats that seek by decode time: pictures shown at the position are decoded earlier
+        let lead = if !crate::timing::seeks_by_pts(format.name)
+            && streams.iter().any(|s| s.media_type() == MediaType::Video && crate::timing::reorder_depth(&s.params) > 0)
+        {
+            crate::timing::SEEK_LEAD_US
+        } else {
+            0
+        };
+        if let Err(e) = demuxer.seek(start_us + ss - lead) {
             log_verbose!("{}: seek not available ({e}); reading from the start", fo.url);
             seek_failed = true;
         }
@@ -496,7 +573,6 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         (None, Some(to)) if to <= ss => {
             return Err(Error::arg(format!("-to value smaller than -ss; aborting ({})", fo.url)));
         }
-        (None, Some(to)) if copyts => Some(to),
         (None, Some(to)) => Some(to - ss),
         _ => None,
     };
@@ -509,10 +585,14 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         streams,
         opts: fo.clone(),
         // `-copyts`: timestamps stay what they are in the file; only `-itsoffset` moves them.
-        ts_offset_us: if copyts { itsoffset } else { -start_us - ss + itsoffset },
+        ts_offset_us: if copyts {
+            itsoffset - if from_zero { start_us } else { 0 }
+        } else {
+            -start_us - ss + itsoffset
+        },
         ss_us: ss,
         end_us,
-        cut_us: if copyts && ss > 0 { start_us + ss } else { 0 },
+        cut_us: if copyts && ss > 0 { ss + if from_zero { 0 } else { start_us } } else { 0 },
         seeking,
         loops,
         readrate: match fo.get("readrate").and_then(|v| v.parse::<f64>().ok()) {
@@ -527,6 +607,8 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
         force_rate,
         soft_seek: seek_failed,
         relative_end: ss > 0 && !seeking && !copyts,
+        start_us: if copyts { 0 } else { start_us },
+        copy_from_us: if copyts { ss + if from_zero { 0 } else { start_us } } else { 0 },
     })
 }
 
@@ -536,8 +618,16 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool)
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Source {
-    Stream { file: usize, stream: usize },
-    Graph { graph: usize, pad: usize },
+    Stream {
+        file: usize,
+        stream: usize,
+    },
+    Graph {
+        graph: usize,
+        pad: usize,
+    },
+    /// `-attach`: one of `OutputPlan::attachments`.
+    File(usize),
 }
 
 struct OutStreamPlan {
@@ -557,6 +647,8 @@ struct OutputPlan {
     format: &'static FormatDesc,
     fo: FileOpts,
     streams: Vec<OutStreamPlan>,
+    /// The files named by `-attach`: name and contents.
+    attachments: Vec<(String, Vec<u8>)>,
     ss_us: i64,
     end_us: Option<i64>,
 }
@@ -594,6 +686,18 @@ fn resolve_stream_spec(inputs: &[InputFile], spec: &str) -> Result<Vec<(usize, u
         .filter(|&i| !inp.ignores(inp.streams[i].media_type()) && spec_matches(rest, ident_of(&inp.streams, i)))
         .map(|i| (file, i))
         .collect())
+}
+
+/// The stream an input label of a filter graph names. A label that names no stream but a
+/// file, or nothing at all (`[foo]`), stands for any stream of that file, or the first.
+fn resolve_label(inputs: &[InputFile], label: &str) -> Result<Vec<(usize, usize)>> {
+    let digits = label.bytes().take_while(u8::is_ascii_digit).count();
+    let file = if digits == 0 { "0" } else { &label[..digits] };
+    let rest = label[digits..].trim_start_matches(':');
+    let known = rest.split(':').next().is_some_and(|k| {
+        k.parse::<usize>().is_ok() || matches!(k, "" | "v" | "V" | "a" | "s" | "d" | "t" | "m" | "p" | "i" | "u" | "#")
+    });
+    resolve_stream_spec(inputs, &if known { format!("{file}:{rest}") } else { file.to_string() })
 }
 
 /// `-map 0:m:language:fra` and `-map 0:a:m:language:fra`: streams of a file selected by a
@@ -685,12 +789,78 @@ struct PlanNote {
     lines: Vec<String>,
     /// Replaces the closing lines (errors in `-filter_complex`, which belong to no file).
     tail: Option<String>,
+    /// The exit status, where it is not the one of the error's category.
+    code: Option<u8>,
+}
+
+/// What ffmpeg's muxers say to a codec they cannot store, and its exit status.
+fn cannot_store(format: &str, codec: CodecId, media: MediaType, index: usize) -> (Vec<String>, u8) {
+    use crate::fail::ctx;
+    let (line, why, code) = match format {
+        "webm" => (
+            String::from(
+                "Only VP8 or VP9 or AV1 video and Vorbis or Opus audio and WebVTT subtitles are supported for WebM.",
+            ),
+            "Invalid argument",
+            234,
+        ),
+        "mp3" | "flac" => {
+            let name = format.to_ascii_uppercase();
+            (format!("Invalid audio stream. Exactly one {name} audio stream is required."), "Invalid argument", 234)
+        }
+        "ogg" | "oga" | "ogv" | "opus" | "spx" => {
+            (format!("Unsupported codec id in stream {index}"), "Invalid argument", 234)
+        }
+        "webvtt" | "ass" | "srt" if media == MediaType::Subtitle => {
+            let line = match format {
+                "srt" => format!("Unsupported subtitles codec: {codec}"),
+                f => format!("{f} muxer supports only codec {f} for type subtitle"),
+            };
+            (line, "Invalid argument", 234)
+        }
+        "webvtt" | "ass" | "srt" | "wav" if media != MediaType::Audio || format != "wav" => {
+            (format!("{format} muxer does not support any stream of type {}", media.name()), "Invalid argument", 234)
+        }
+        "flv" => {
+            let kind = if media == MediaType::Audio { "Audio" } else { "Video" };
+            (format!("{kind} codec {codec} not compatible with flv"), "Function not implemented", 178)
+        }
+        "mov" | "ipod" if codec == CodecId::BinData => (
+            String::from("Tag text incompatible with output codec id '98314' ([0][0][0][0])"),
+            "Invalid data found when processing input",
+            183,
+        ),
+        "wav" => (format!("Codec {codec} not supported in WAVE format"), "Function not implemented", 178),
+        "avi" => (String::new(), "Operation not permitted", 255),
+        "gif" => (String::from("gif muxer supports only codec gif for type video"), "Invalid argument", 234),
+        "adts" => (String::from("adts muxer supports only codec aac for type audio"), "Invalid argument", 234),
+        "h264" | "hevc" | "ac3" | "eac3" => {
+            (format!("{format} muxer does not support any stream of type {}", media.name()), "Invalid argument", 234)
+        }
+        _ => (
+            format!(
+                "Could not find tag for codec {codec} in stream #{index}, codec not currently supported in container"
+            ),
+            "Invalid argument",
+            234,
+        ),
+    };
+    let mut lines = Vec::new();
+    if !line.is_empty() {
+        lines.push(format!("{} {line}", ctx(format)));
+    }
+    lines.push(format!(
+        "{} Could not write header (incorrect codec parameters ?): {why}",
+        ctx(&format!("out#0/{format}"))
+    ));
+    (lines, code)
 }
 
 impl PlanNote {
     fn failure(self, cl: &CommandLine, e: &Error) -> crate::fail::Failure {
         use crate::fail::{describe, detail, Failure};
         let (what, code) = describe(e);
+        let code = self.code.unwrap_or(code);
         let mut lines = self.lines;
         let msg = detail(e).unwrap_or("");
         if lines.is_empty() {
@@ -725,12 +895,26 @@ fn build_plan(
     // ---- complex filter graphs ----
     let mut graphs: Vec<GraphPlan> = Vec::new();
     let mut used: Vec<Vec<bool>> = inputs.iter().map(|i| vec![false; i.streams.len()]).collect();
-    for desc in cl.globals("filter_complex") {
+    // (an unlabeled input takes a stream nothing else uses, `-map` included)
+    let mut mapped = used.clone();
+    for m in cl.outputs.iter().flat_map(|fo| fo.all("map")) {
+        let spec = m.value.trim().trim_end_matches('?');
+        if spec.starts_with(['-', '[']) {
+            continue;
+        }
+        for (f, s) in resolve_stream_spec(inputs, spec).unwrap_or_default() {
+            mapped[f][s] = true;
+        }
+    }
+    for desc in &joined_graphs(cl.globals("filter_complex")) {
         let graph = Graph::parse(desc, reg).map_err(|e| {
-            note.borrow_mut().tail = Some(format!(
-                "Failed to set value '{desc}' for option 'filter_complex': {{what}}\nError parsing global options: {{what}}"
-            ));
-            e
+            note.borrow_mut().tail = Some(String::from("Error : {what}"));
+            match (crate::fail::detail(&e), &e) {
+                (Some(m), Error::NotFound(_)) if m.contains("[fc#-1 ") => {
+                    Error::not_found(m.replace("[fc#-1 ", &format!("[fc#{} ", graphs.len())))
+                }
+                _ => e,
+            }
         })?;
         let fc = graphs.len();
         let unbound = |line: String| {
@@ -742,8 +926,8 @@ fn build_plan(
         let mut ins = Vec::new();
         for gi in &graph.inputs {
             let found = match &gi.label {
-                Some(label) => {
-                    let cands = resolve_stream_spec(inputs, label).map_err(|_| {
+                Some(label) if label != "in" => {
+                    let cands = resolve_label(inputs, label).map_err(|_| {
                         unbound(format!(
                             "{} Invalid file index {} in filtergraph description {desc}.",
                             ctx(&format!("fc#{fc}")),
@@ -766,11 +950,11 @@ fn build_plan(
                         ))
                     })?
                 }
-                None => {
+                _ => {
                     let mut pick = None;
                     'outer: for (f, inp) in inputs.iter().enumerate() {
                         for (s, st) in inp.streams.iter().enumerate() {
-                            if st.media_type() == gi.media && !used[f][s] && !inp.ignores(gi.media) {
+                            if st.media_type() == gi.media && !used[f][s] && !mapped[f][s] && !inp.ignores(gi.media) {
                                 pick = Some((f, s));
                                 break 'outer;
                             }
@@ -778,9 +962,10 @@ fn build_plan(
                     }
                     pick.ok_or_else(|| {
                         unbound(format!(
-                            "{} Cannot find a matching stream for unlabeled input pad {}",
+                            "{} Cannot find an unused {} input stream to feed the unlabeled input pad {}.",
                             ctx(&format!("fc#{fc}")),
-                            gi.media.name()
+                            gi.media.name(),
+                            gi.pad_name
                         ))
                     })?
                 }
@@ -819,6 +1004,15 @@ fn build_plan(
             })?,
         };
         let octx = ctx(&format!("out#{oi}/{}", format.name));
+        for o in fo.all("frames") {
+            if o.value.trim().parse::<f64>().is_err() {
+                let mut n = note.borrow_mut();
+                let spec = if o.spec.is_empty() { String::new() } else { format!(":{}", o.spec) };
+                n.lines.push(format!("Expected number for frames{spec} but found: {}", o.value));
+                n.parsing = true;
+                return Err(Error::arg(""));
+            }
+        }
         let say = |line: String, parsing: bool| {
             let mut n = note.borrow_mut();
             n.lines.push(line);
@@ -830,9 +1024,26 @@ fn build_plan(
             MediaType::Subtitle => fo.flag("sn"),
             MediaType::Data | MediaType::Attachment => fo.flag("dn"),
         };
+        if let Some((line, parsing)) = bad_specifier(fo, &octx) {
+            say(line, parsing);
+            return Err(Error::arg(""));
+        }
         // (source, media, explicit)
         let mut picks: Vec<(Source, MediaType, bool)> = Vec::new();
         let maps = fo.all("map");
+        // unlabeled outputs of the complex graphs go to the first output file, whatever is
+        // mapped or switched off there
+        let mut covered: Vec<MediaType> = Vec::new();
+        if oi == 0 {
+            for (g, gp) in graphs.iter().enumerate() {
+                for (pad, o) in gp.graph.outputs.iter().enumerate() {
+                    if o.label.is_none() {
+                        picks.push((Source::Graph { graph: g, pad }, o.media, true));
+                        covered.push(o.media);
+                    }
+                }
+            }
+        }
         if !maps.is_empty() {
             for m in maps {
                 let v = m.value.trim();
@@ -887,9 +1098,9 @@ fn build_plan(
                     continue;
                 }
                 if sel.is_empty() && !optional {
-                    return Err(bad_map(format!(
-                        "Stream map '{}' matches no streams.\nTo ignore this, add a trailing '?' to the map.",
-                        m.value
+                    return Err(bad_map(String::from(
+                        // (what follows the stream specifier would be named here: nothing)
+                        "Stream map '' matches no streams.\nTo ignore this, add a trailing '?' to the map.",
                     )));
                 }
                 for (f, s) in sel {
@@ -897,36 +1108,35 @@ fn build_plan(
                 }
             }
         } else {
-            // unlabeled complex outputs go to the first output file
-            let mut covered: Vec<MediaType> = Vec::new();
-            if oi == 0 {
-                for (g, gp) in graphs.iter().enumerate() {
-                    for (pad, o) in gp.graph.outputs.iter().enumerate() {
-                        if o.label.is_none() {
-                            picks.push((Source::Graph { graph: g, pad }, o.media, true));
-                            covered.push(o.media);
-                        }
-                    }
-                }
-            }
             for media in [MediaType::Video, MediaType::Audio, MediaType::Subtitle] {
                 if covered.contains(&media) {
                     continue;
                 }
                 // ffmpeg only picks a kind of stream the container has a default codec for
                 // (`ffmpeg -i film.mp4 sound.wav` takes the audio and nothing else).
-                let storable = match media {
-                    MediaType::Video => format.default_video != CodecId::Unknown,
-                    MediaType::Audio => format.default_audio != CodecId::Unknown,
-                    _ => true,
-                } || format.guess_codec.is_some_and(|g| g(&fo.url, media).is_some());
+                // Audio files have room for a cover and for no other picture.
+                let covers = media == MediaType::Video && matches!(format.name, "mp3" | "flac");
+                let storable = covers
+                    || match media {
+                        MediaType::Video => format.default_video != CodecId::Unknown,
+                        MediaType::Audio => format.default_audio != CodecId::Unknown,
+                        MediaType::Subtitle => {
+                            format.default_subtitle != CodecId::Unknown
+                                || fo.all("c").iter().any(|o| o.spec == "s" || o.spec.starts_with("s:"))
+                        }
+                        _ => true,
+                    }
+                    || format.guess_codec.is_some_and(|g| g(&fo.url, media).is_some());
                 if !storable {
                     continue;
                 }
                 let mut best: Option<((usize, usize), u64)> = None;
                 for (f, inp) in inputs.iter().enumerate() {
                     for (s, st) in inp.streams.iter().enumerate() {
-                        if st.media_type() != media || used[f][s] || inp.ignores(media) {
+                        if st.media_type() != media || inp.ignores(media) {
+                            continue;
+                        }
+                        if covers && !st.disposition.attached_pic {
                             continue;
                         }
                         let sc = stream_score(st);
@@ -941,9 +1151,22 @@ fn build_plan(
             }
         }
 
+        let no_encoder = |id: StreamIdent| {
+            let c = ctx(&format!("{}ost#{oi}:{}", id.media.letter(), id.index));
+            say(
+                format!(
+                    "{c} Automatic encoder selection failed Default encoder for format {} (codec none) is probably \
+                     disabled. Please choose an encoder manually.",
+                    format.name
+                ),
+                false,
+            );
+            say(format!("{c} Error selecting an encoder"), false);
+            Error::not_found("encoder")
+        };
         let mut streams: Vec<OutStreamPlan> = Vec::new();
         for (source, media, explicit) in picks {
-            if disabled(media) {
+            if disabled(media) && matches!(source, Source::Stream { .. }) {
                 continue;
             }
             let ident = StreamIdent {
@@ -953,7 +1176,7 @@ fn build_plan(
             };
             let src_codec = match source {
                 Source::Stream { file, stream } => Some(inputs[file].streams[stream].params.codec_id),
-                Source::Graph { .. } => None,
+                _ => None,
             };
             let requested = fo.get_for("c", ident);
             let default_id = || -> CodecId {
@@ -963,6 +1186,7 @@ fn build_plan(
                     }
                 }
                 match media {
+                    MediaType::Video if matches!(format.name, "mp3" | "flac") => CodecId::Png,
                     MediaType::Video => format.default_video,
                     MediaType::Audio => format.default_audio,
                     MediaType::Subtitle => format.default_subtitle,
@@ -971,8 +1195,17 @@ fn build_plan(
             };
             let plan = match (media, requested) {
                 (_, Some("copy")) => {
-                    let id = src_codec
-                        .ok_or_else(|| Error::arg("streams produced by a filtergraph cannot be stream-copied"))?;
+                    let id = src_codec.ok_or_else(|| {
+                        say(
+                            format!(
+                                "{} Streamcopy requested for output stream fed from a complex filtergraph. Filtering \
+                                 and streamcopy cannot be used together.",
+                                ctx(&format!("{}ost#{oi}:{}", media.letter(), ident.index))
+                            ),
+                            false,
+                        );
+                        Error::arg("")
+                    })?;
                     Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: id, sub_from: None })
                 }
                 (MediaType::Video | MediaType::Audio, Some(name)) => {
@@ -993,15 +1226,22 @@ fn build_plan(
                     }
                     Some(OutStreamPlan { source, media, ident, encoder: Some(enc), codec_id: enc.id, sub_from: None })
                 }
+                // The MP4 family takes covers as JPEG or PNG only. (ffmpeg encodes them as
+                // H.264 and then refuses the file.)
+                (MediaType::Video, None)
+                    if matches!(format.name, "mp4" | "mov" | "ipod")
+                        && matches!(source, Source::Stream { file, stream }
+                            if inputs[file].streams[stream].disposition.attached_pic)
+                        && matches!(src_codec, Some(CodecId::Png | CodecId::Mjpeg | CodecId::Bmp)) =>
+                {
+                    let codec_id = src_codec.unwrap_or(CodecId::Png);
+                    Some(OutStreamPlan { source, media, ident, encoder: None, codec_id, sub_from: None })
+                }
                 (MediaType::Video | MediaType::Audio, None) => {
                     let id = default_id();
                     if id == CodecId::Unknown {
                         if explicit {
-                            return Err(Error::arg(format!(
-                                "the '{}' format cannot store {} streams",
-                                format.name,
-                                media.name()
-                            )));
+                            return Err(no_encoder(ident));
                         }
                         None
                     } else {
@@ -1025,14 +1265,13 @@ fn build_plan(
                     };
                     if target == CodecId::Unknown {
                         if explicit {
-                            return Err(Error::arg(format!(
-                                "the '{}' format cannot store subtitle streams",
-                                format.name
-                            )));
+                            return Err(no_encoder(ident));
                         }
                         None
                     } else if target == src {
-                        Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: src, sub_from: None })
+                        // decoded and written anew, as every stream without `-c copy`
+                        let sub_from = Some(src).filter(|s| is_text_sub(*s) && cfg!(feature = "formats"));
+                        Some(OutStreamPlan { source, media, ident, encoder: None, codec_id: src, sub_from })
                     } else if is_text_sub(src) && is_text_sub(target) && cfg!(feature = "formats") {
                         Some(OutStreamPlan {
                             source,
@@ -1066,26 +1305,74 @@ fn build_plan(
                 }
             };
             let Some(plan) = plan else { continue };
-            if !format.supports_codec(plan.codec_id) {
+            {
+                let name = match plan.encoder.map_or("copy", |e| e.name) {
+                    "rawvideo" if format.name == "null" => "wrapped_avframe",
+                    n => n,
+                };
+                let c = ctx(&format!("{}ost#{oi}:{}/{name}", media.letter(), ident.index));
+                if let Some(line) = bad_stream_option(fo, ident, plan.encoder.is_none(), &c) {
+                    say(line, false);
+                    return Err(Error::arg(""));
+                }
+            }
+            // ffmpeg copies text subtitles as they are, and MP4 has no place for SubRip
+            let foreign_text = requested == Some("copy")
+                && matches!(format.name, "mp4" | "mov" | "ipod" | "3gp" | "3g2")
+                && (matches!(plan.codec_id, CodecId::Subrip | CodecId::Text)
+                    || plan.codec_id == CodecId::BinData && format.name != "mp4")
+                || requested == Some("copy")
+                    && media == MediaType::Subtitle
+                    && match format.name {
+                        "webvtt" => plan.codec_id != CodecId::WebVtt,
+                        "ass" => plan.codec_id != CodecId::Ass,
+                        "srt" => !matches!(plan.codec_id, CodecId::Subrip | CodecId::Text),
+                        _ => false,
+                    };
+            if foreign_text || !format.supports_codec(plan.codec_id) {
                 if explicit || requested.is_some() {
+                    let (mut lines, code) = cannot_store(format.name, plan.codec_id, media, streams.len());
+                    let mut n = note.borrow_mut();
+                    n.tail = lines.pop().map(|l| l.replace("out#0/", &format!("out#{oi}/")));
+                    n.lines.extend(lines);
+                    n.code = Some(code);
                     return Err(Error::arg(format!(
-                        "the '{}' format cannot store '{}' streams{}",
-                        format.name,
-                        plan.codec_id,
-                        if plan.encoder.is_none() { " (stream copy)" } else { "" }
+                        "the '{}' format cannot store '{}' streams",
+                        format.name, plan.codec_id
                     )));
                 }
                 continue;
             }
             if let Source::Graph { graph, pad } = plan.source {
                 if graphs[graph].outputs[pad].is_some() {
-                    return Err(Error::arg(
-                        "a filtergraph output can only be mapped once (use the split/asplit filter)",
-                    ));
+                    let label = graphs[graph].graph.outputs[pad].label.as_deref().unwrap_or("");
+                    return Err(Error::arg(format!(
+                        "{octx} Output with label '{label}' does not exist in any defined filter graph, or was \
+                         already used elsewhere."
+                    )));
                 }
                 graphs[graph].outputs[pad] = Some((oi, streams.len()));
             }
             streams.push(plan);
+        }
+        let mut attachments = Vec::new();
+        for a in fo.all("attach") {
+            let path = a.value.strip_prefix("file:").unwrap_or(&a.value);
+            let data = std::fs::read(path).map_err(|e| {
+                say(format!("{octx} Could not open attachment file {}.", a.value), false);
+                Error::Io(e)
+            })?;
+            let name = a.value.rsplit(['/', ':']).next().unwrap_or(&a.value).to_string();
+            let type_index = streams.iter().filter(|s: &&OutStreamPlan| s.media == MediaType::Attachment).count();
+            attachments.push((name, data));
+            streams.push(OutStreamPlan {
+                source: Source::File(attachments.len() - 1),
+                media: MediaType::Attachment,
+                ident: StreamIdent { index: streams.len(), media: MediaType::Attachment, type_index },
+                encoder: None,
+                codec_id: CodecId::Unknown,
+                sub_from: None,
+            });
         }
         if streams.is_empty() && format.name != "ffmetadata" {
             say(format!("{octx} Output file does not contain any stream"), false);
@@ -1097,20 +1384,59 @@ fn build_plan(
             (None, Some(to)) => Some((to - ss_us).max(0)),
             _ => None,
         };
-        outputs.push(OutputPlan { index: oi, url: fo.url.clone(), format, fo: fo.clone(), streams, ss_us, end_us });
+        outputs.push(OutputPlan {
+            index: oi,
+            url: fo.url.clone(),
+            format,
+            fo: fo.clone(),
+            streams,
+            attachments,
+            ss_us,
+            end_us,
+        });
     }
 
     note.borrow_mut().out = None;
-    for gp in &graphs {
+    for (fc, gp) in graphs.iter().enumerate() {
         if let Some(p) = gp.outputs.iter().position(|o| o.is_none()) {
-            let label = gp.graph.outputs[p].label.clone().unwrap_or_else(|| format!("#{p}"));
-            return Err(Error::arg(format!("filtergraph output [{label}] is not connected to any output file")));
+            let o = &gp.graph.outputs[p];
+            let mut n = note.borrow_mut();
+            n.lines.push(format!(
+                "{} Filter '{}' has output {} ({}) unconnected",
+                ctx(&format!("fc#{fc}")),
+                o.from.0,
+                o.from.1,
+                o.label.as_deref().unwrap_or("unlabeled")
+            ));
+            n.tail = Some(String::from("Error binding filtergraph inputs/outputs: {what}"));
+            return Err(Error::arg(""));
         }
     }
 
     // ---- simple graphs for transcoded streams ----
     for out in outputs.iter_mut() {
         for (si, st) in out.streams.iter_mut().enumerate() {
+            if let Source::Graph { graph, pad } = st.source {
+                // Options that filter apply behind a `-filter_complex` as well.
+                note.borrow_mut().out = Some(out.index);
+                if let Some(f) = out.fo.get_for("filter", st.ident).filter(|f| !f.trim().is_empty()) {
+                    return Err(Error::arg(format!(
+                        "{} Filtergraph '{f}' was specified for a stream fed from a complex filtergraph. Simple and \
+                         complex filtering cannot be used together for the same stream.",
+                        ctx(&format!(
+                            "{}ost#{}:{si}/{}",
+                            st.media.letter(),
+                            out.index,
+                            st.encoder.map_or("copy", |e| e.name)
+                        ))
+                    )));
+                }
+                let desc = simple_filter_desc(reg, &out.fo, st.ident, None)?;
+                if desc != "null" && desc != "anull" {
+                    graphs[graph].graph.extend_output(pad, &desc, reg)?;
+                }
+                continue;
+            }
             let Source::Stream { file, stream } = st.source else { continue };
             if st.encoder.is_none() {
                 continue;
@@ -1123,16 +1449,24 @@ fn build_plan(
                 desc = if desc == "null" { turn.to_string() } else { format!("{turn},{desc}") };
             }
             let graph = Graph::parse(&desc, reg)?;
+            let c = ctx(&format!("{}f#{}:{}", st.media.letter(), out.index, st.ident.index));
             if graph.inputs.len() != 1 || graph.outputs.len() != 1 {
                 return Err(Error::arg(format!(
-                    "simple filtergraph '{desc}' must have exactly one input and one output; use -filter_complex"
+                    "{c} Simple filtergraph '{desc}' was expected to have exactly 1 input and 1 output. However, it \
+                     had {} input(s) and {} output(s). Please adjust, or use a complex filtergraph (-filter_complex) \
+                     instead.",
+                    graph.inputs.len(),
+                    graph.outputs.len()
                 )));
             }
-            if graph.inputs[0].media != st.media || graph.outputs[0].media != st.media {
-                return Err(Error::arg(format!(
-                    "filtergraph '{desc}' does not match the {} stream it is applied to",
-                    st.media.name()
-                )));
+            for (end, what) in [(graph.outputs[0].media, "output"), (graph.inputs[0].media, "input")] {
+                if end != st.media {
+                    return Err(Error::arg(format!(
+                        "{c} Filtergraph has a {} {what}, cannot connect it to {} {what} stream",
+                        end.name(),
+                        st.media.name()
+                    )));
+                }
             }
             graphs.push(GraphPlan {
                 graph,
@@ -1145,6 +1479,149 @@ fn build_plan(
         }
     }
     Ok(Plan { outputs, graphs })
+}
+
+/// The value of `-aspect`: `4:3`, or a number that stands for a ratio of small numbers
+/// (up to 255, as in ffmpeg: `1.333` is 4:3).
+fn aspect_ratio(a: &str) -> Result<Rational> {
+    Rational::parse(&a.replace(':', "/"))
+        .filter(|r| r.is_valid() && r.num > 0)
+        .map(|r| if r.num.max(r.den) > 255 { Rational::from_f64(r.as_f64(), 255) } else { r })
+        .ok_or_else(|| Error::arg(format!("Invalid aspect ratio: {a}")))
+}
+
+/// What is wrong with the options of an output stream, in ffmpeg's words.
+fn bad_stream_option(fo: &FileOpts, id: StreamIdent, copy: bool, c: &str) -> Option<String> {
+    if copy && matches!(id.media, MediaType::Video | MediaType::Audio) {
+        let f = fo.get_for("filter", id).filter(|f| !f.trim().is_empty())?;
+        return Some(format!(
+            "{c} Filtergraph '{f}' was specified, but codec copy was selected. Filtering and streamcopy cannot be \
+             used together."
+        ));
+    }
+    if id.media != MediaType::Video {
+        return None;
+    }
+    if let Some(r) = fo.get_for("r", id).filter(|r| !Rational::parse(r).is_some_and(|r| r.is_valid())) {
+        return Some(format!("{c} Invalid framerate value: {r}"));
+    }
+    if let Some(s) = fo.get_for("s", id).filter(|s| fffmpeg_raw::rawvideo::parse_size(s).is_none()) {
+        return Some(format!("{c} Invalid frame size: {s}."));
+    }
+    let fmt = fo.get_for("pix_fmt", id).filter(|f| PixelFormat::parse(big_endian(f)).is_none())?;
+    Some(format!("{c} Unknown pixel format requested: {fmt}."))
+}
+
+/// The `-filter_complex` graphs. Those that feed each other (an output label of one is an
+/// input label of another) become one graph.
+fn joined_graphs(descs: Vec<&str>) -> Vec<String> {
+    let labels = |d: &str| {
+        let (mut ins, mut outs) = (Vec::new(), Vec::new());
+        for f in crate::graph::parse_graph(d).unwrap_or_default().into_iter().flatten() {
+            ins.extend(f.in_labels);
+            outs.extend(f.out_labels);
+        }
+        (ins, outs)
+    };
+    let mut list: Vec<(String, Vec<String>, Vec<String>)> = Vec::new();
+    for d in descs {
+        let (mut ins, mut outs) = labels(d);
+        let mut text = d.to_string();
+        while let Some(i) = list.iter().position(|(_, i, o)| {
+            let meets = |a: &[String], b: &[String]| a.iter().any(|l| b.contains(l));
+            meets(i, &outs) || meets(o, &ins)
+        }) {
+            let (t, i, o) = list.remove(i);
+            text = format!("{};{text}", t.trim_end().trim_end_matches(';'));
+            ins.extend(i);
+            outs.extend(o);
+        }
+        list.push((text, ins, outs));
+    }
+    list.into_iter().map(|(t, ..)| t).collect()
+}
+
+/// Say that a packet could not be decoded, in the words scripts look for that check files
+/// with `ffmpeg -v error -i file -f null -`. `label` is `aist#0:1/aac`.
+fn report_damage(label: &str, e: &Error, count: u64) {
+    if count > 50 {
+        return;
+    }
+    let codec = label.split_once('/').map_or("", |(_, c)| c);
+    let msg = crate::fail::detail(e).unwrap_or("damaged data");
+    log_error!("{} {msg}", crate::fail::ctx(codec));
+    log_error!(
+        "{} {} Error submitting packet to decoder: Invalid data found when processing input",
+        crate::fail::ctx(label),
+        crate::fail::ctx(&format!("dec:{codec}"))
+    );
+    if count == 50 {
+        log_error!("(further decoding errors are not shown)");
+    }
+}
+
+/// The first option whose stream specifier makes no sense: what ffmpeg says about it, and
+/// whether that happens while it reads the options of the file. Specifiers that make sense
+/// but are not supported get a warning.
+fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
+    let mut late = None;
+    for o in &fo.opts {
+        let mut spec = o.spec.as_str();
+        let own = matches!(
+            o.name.as_str(),
+            "c" | "frames"
+                | "disposition"
+                | "r"
+                | "s"
+                | "aspect"
+                | "pix_fmt"
+                | "filter"
+                | "filter_script"
+                | "q"
+                | "tag"
+                | "bsf"
+                | "fps_mode"
+                | "force_key_frames"
+                | "ar"
+                | "ac"
+                | "sample_fmt"
+                | "pass"
+                | "channel_layout"
+        );
+        if o.name == "metadata" {
+            match spec.split_once(':').unwrap_or((spec, "")) {
+                ("s", rest) => spec = rest,
+                ("" | "g" | "c" | "p", _) => continue,
+                (kind, _) => {
+                    late.get_or_insert((format!("{c} Invalid metadata type {kind}."), false));
+                    continue;
+                }
+            }
+        } else if matches!(o.name.as_str(), "map_metadata" | "map_channel" | "map" | "map_chapters") {
+            continue;
+        }
+        if let Some(rest) = crate::cli::spec_garbage(spec) {
+            let line = format!("Trailing garbage at the end of a stream specifier: {rest}");
+            if own {
+                return Some((line, true));
+            }
+            late.get_or_insert((line, false));
+        } else if crate::cli::spec_unsupported(spec) {
+            log_warn!("-{}:{}: this stream specifier is not supported here; the option is ignored.", o.name, o.spec);
+        }
+    }
+    late
+}
+
+/// 16-bit samples are in memory in the order of this program whatever they are called; PNG
+/// stores them big-endian, which is what its ffmpeg names say.
+fn big_endian(name: &str) -> &str {
+    match name {
+        "gray16be" => "gray16le",
+        "rgb48be" => "rgb48le",
+        "rgba64be" => "rgba64le",
+        n => n,
+    }
 }
 
 /// The filters that undo a stream's rotation tag, when automatic rotation applies to it.
@@ -1166,9 +1643,7 @@ fn autorotate_filters(inp: &InputFile, stream: usize) -> Option<&'static str> {
 fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Option<&str>) -> Result<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some(f) = fo.get_for("filter", id) {
-        if !f.trim().is_empty() {
-            parts.push(f.to_string());
-        }
+        parts.push(f.to_string());
     }
     match id.media {
         MediaType::Video => {
@@ -1187,8 +1662,12 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
                     .filter(|r| r.is_valid())
                     .ok_or_else(|| Error::arg(format!("Invalid frame rate: {r}.")))?;
             }
+            if let Some(m) = fo.get_for("colorspace", id).filter(|m| !matches!(*m, "unknown" | "unspecified" | "2")) {
+                parts.push(format!("scale=out_color_matrix={m}"));
+            }
             if let Some(a) = fo.get_for("aspect", id) {
-                parts.push(format!("setdar={}", a.replace(':', "/")));
+                let dar = aspect_ratio(a)?;
+                parts.push(format!("setdar={}/{}:max=1000000", dar.num, dar.den));
             }
             if parts.is_empty() {
                 parts.push("null".into());
@@ -1237,7 +1716,8 @@ fn simple_filter_desc(reg: &Registry, fo: &FileOpts, id: StreamIdent, _hint: Opt
         for chain in crate::graph::parse_graph(p)? {
             for f in chain {
                 if reg.filter(&f.name).is_none() {
-                    return Err(Error::not_found(format!("no such filter: '{}'", f.name)));
+                    return Err(crate::graph::unnamed_option(p, &f, None)
+                        .unwrap_or_else(|| Error::not_found(format!("no such filter: '{}'", f.name))));
                 }
             }
         }
@@ -1431,6 +1911,13 @@ struct CopyRoute {
     count: u64,
     sub: Option<(CodecId, CodecId)>,
     sub_counter: u64,
+    /// `-fix_sub_duration`: a cue ends where the next one begins, so each waits for it.
+    fix_sub: bool,
+    held: Option<Packet>,
+    /// Priming samples the first packet is to be marked with.
+    skip: u32,
+    /// Its container leaves out a packet that is priming as a whole (edit list).
+    skip_hides: bool,
 }
 
 enum Route {
@@ -1440,7 +1927,7 @@ enum Route {
 
 #[cfg(feature = "formats")]
 fn convert_subtitle(from: CodecId, to: CodecId, data: &[u8], n: u64) -> Result<Vec<u8>> {
-    fffmpeg_formats::subtitles::convert_packet(from, to, data, n)
+    fffmpeg_formats::subtitles::reencode_packet(from, to, data, n)
 }
 #[cfg(not(feature = "formats"))]
 fn convert_subtitle(_from: CodecId, _to: CodecId, _data: &[u8], _n: u64) -> Result<Vec<u8>> {
@@ -1457,8 +1944,8 @@ impl CopyRoute {
     /// and everything from there on is copied, with timestamps below zero: muxers
     /// that can express it (MP4 edit lists) hide the lead-in, others shift the file.
     /// The copy ends at the first packet whose dts reaches the end of the window.
-    fn send(&mut self, pkt: Packet) -> Result<bool> {
-        let ts = pkt.dts_or_pts().map(|t| rescale(t, pkt.time_base, Rational::MICROS)).unwrap_or(0);
+    /// `ts`: the packet's decode time in microseconds.
+    fn send(&mut self, pkt: Packet, ts: i64) -> Result<bool> {
         if ts - self.ss_us > self.out_stop.load(Ordering::Relaxed) {
             return Ok(false);
         }
@@ -1501,6 +1988,21 @@ impl CopyRoute {
             p.data = convert_subtitle(from, to, &p.data, self.sub_counter)?;
             self.sub_counter += 1;
         }
+        if self.fix_sub {
+            let next = p.pts.map(|t| (t, p.time_base));
+            let Some(mut cue) = self.held.replace(p) else { return Ok(true) };
+            if let (Some(at), Some((next, tb))) = (cue.pts, next) {
+                let gap = rescale(next, tb, cue.time_base) - at;
+                if gap >= 0 && cue.duration > gap {
+                    cue.duration = gap;
+                }
+            }
+            p = cue;
+        }
+        p.skip_samples = std::mem::take(&mut self.skip);
+        if p.skip_samples > 0 && self.skip_hides {
+            p.discard = p.pts.is_some_and(|t| t + p.duration <= 0);
+        }
         p.stream_index = self.out_index;
         self.count += 1;
         Ok(self.tx.send(Batch::One(MuxMsg::Packet(p))).is_ok())
@@ -1511,6 +2013,10 @@ impl Drop for CopyRoute {
     /// The muxer has to learn that a copied stream is over (for `-shortest`, and to stop
     /// waiting for it when it interleaves).
     fn drop(&mut self) {
+        if let Some(mut cue) = self.held.take() {
+            cue.stream_index = self.out_index;
+            let _ = self.tx.send(Batch::One(MuxMsg::Packet(cue)));
+        }
         let _ = self.tx.send(Batch::One(MuxMsg::End(self.out_index, None)));
     }
 }
@@ -1519,9 +2025,17 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
     let n = inp.streams.len();
     let mut done: Vec<bool> = routes.iter().map(|r| r.is_empty()).collect();
     let mut loop_offset_us = 0i64;
-    let mut pass_end_us = 0i64;
+    // the span of the timestamps read so far
+    let (mut pass_start_us, mut pass_end_us) = (i64::MAX, i64::MIN);
+    // the first timestamp of each stream that is not in front of the seek position
+    let mut from_us: Vec<Option<i64>> = vec![None; n];
     let mut loops_left = inp.loops;
     let mut discont = crate::discont::Discontinuity::new(inp.format.name, n);
+    let mut clocks: Vec<DecodeClock> = inp.streams.iter().map(DecodeClock::new).collect();
+    // `-ss` in a format that is read from any packet on: copies begin right there, not at
+    // the keyframe in front of it that decoding needs
+    let copy_from = inp.demuxer.seek_landing();
+    let mut landed = vec![copy_from.is_none(); n];
     let wall_start = Instant::now();
     let mut pacer =
         (inp.readrate > 0.0).then(|| crate::pace::Pacer::new(inp.readrate, inp.readrate_burst, inp.readrate_catchup));
@@ -1542,7 +2056,10 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
                     if loops_left > 0 {
                         loops_left -= 1;
                     }
-                    loop_offset_us = pass_end_us;
+                    if pass_end_us > pass_start_us {
+                        loop_offset_us += pass_end_us - pass_start_us;
+                    }
+                    (pass_start_us, pass_end_us) = (i64::MAX, i64::MIN);
                     continue;
                 }
                 break;
@@ -1567,6 +2084,12 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
             let off = rescale(inp.ts_offset_us + loop_offset_us, Rational::MICROS, pkt.time_base);
             pkt.pts = pkt.pts.map(|t| t + off);
             pkt.dts = pkt.dts.map(|t| t + off);
+        }
+        let cover = inp.streams[si].disposition.attached_pic;
+        if cover {
+            // a cover belongs to the whole file, wherever reading starts
+            let at = Some(rescale(inp.cut_us.max(0), Rational::MICROS, pkt.time_base));
+            (pkt.pts, pkt.dts) = (at, at);
         }
         if !from_replay {
             discont.apply(&mut pkt, inp.streams[si].media_type());
@@ -1605,26 +2128,38 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
             held = None;
             continue;
         }
-        if let Some(ts) = ts_us {
+        let has_ts = ts_us.is_some();
+        let stored_dts = pkt.dts;
+        let dts_us = clocks[si].next(&mut pkt);
+        let guessed_dts = pkt.dts.or_else(|| Some(rescale(dts_us, Rational::MICROS, pkt.time_base)));
+        pkt.dts = stored_dts;
+        if has_ts {
+            let ts = dts_us;
             let first = *first_ts.get_or_insert(ts);
-            let end = ts + rescale(pkt.duration.max(0), pkt.time_base, Rational::MICROS);
-            if end > pass_end_us {
-                pass_end_us = end;
+            let shown = rescale(pkt.pts.or(pkt.dts).unwrap_or(0), pkt.time_base, Rational::MICROS);
+            let length = rescale(pkt.duration.max(0), pkt.time_base, Rational::MICROS);
+            pass_start_us = pass_start_us.min(shown);
+            pass_end_us = pass_end_us.max(shown + length);
+            if shown >= inp.cut_us {
+                from_us[si].get_or_insert(shown);
             }
             if let Some(limit) = inp.end_us {
-                // A stream ends at the first packet whose dts reaches the limit, as in ffmpeg
-                // (decoders then trim to the exact time). A packet that only carries a pts
-                // may still be followed by earlier pictures: video gets slack for reordering.
-                // Audio is not cut at all when the limit is less than half a sample (no
-                // limit then, see `run_decoder`).
+                // A copied stream ends at the first packet whose dts reaches the limit, as in
+                // ffmpeg; decoded ones are cut to the exact time behind the decoder, so that
+                // reading only has to go far enough for that. Audio is not cut at all when
+                // the limit is less than half a sample (no limit then, see `run_decoder`).
                 let st = &inp.streams[si];
-                let slack = if pkt.dts.is_none() && st.media_type() == MediaType::Video { 1_000_000 } else { 0 };
                 let none = st.media_type() == MediaType::Audio
                     && rescale(limit, Rational::MICROS, Rational::new(1, st.params.sample_rate.max(1) as i64)) == 0;
-                let limit = if inp.relative_end { limit + first.min(0) } else { limit };
-                if !none && ts >= limit + slack {
+                let from = if inp.relative_end { first.min(0) } else { inp.copy_from_us };
+                let past_copy = !none && ts >= limit + from;
+                let past_decode = !none && from_us[si].is_some_and(|from| ts >= limit + from + 2 * length);
+                routes[si].retain(|r| match r {
+                    Route::Decode(_) => !past_decode,
+                    Route::Copy(_) => !past_copy,
+                });
+                if routes[si].is_empty() {
                     done[si] = true;
-                    routes[si].clear();
                     continue;
                 }
             }
@@ -1640,6 +2175,7 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
                 }
             }
         }
+        landed[si] |= cover || pkt.pos >= copy_from && pkt.pos.is_some();
         let list = &mut routes[si];
         let mut i = 0;
         // The last consumer gets the packet itself; only fan-out pays for copies.
@@ -1647,9 +2183,21 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
         while i < list.len() {
             let Some(p) = (if i + 1 == list.len() { pkt.take() } else { pkt.clone() }) else { break };
             let alive = match &mut list[i] {
+                // decoded, it lies in front of a seek position like any frame at zero
+                Route::Decode(_) if cover && inp.ss_us > 0 => true,
                 Route::Decode(_) if inp.key_only && !p.key && inp.streams[si].media_type() == MediaType::Video => true,
                 Route::Decode(tx) => tx.send(Batch::One(p)).is_ok(),
-                Route::Copy(c) => c.send(p)?,
+                Route::Copy(c) => {
+                    let mut p = p;
+                    if !landed[si] {
+                        true
+                    } else {
+                        if p.dts.is_none() && c.sub.is_none() {
+                            p.dts = guessed_dts;
+                        }
+                        c.send(p, dts_us)?
+                    }
+                }
             };
             if alive {
                 i += 1;
@@ -1686,6 +2234,23 @@ fn slice_blocks(blocks: &mut Vec<u32>, start: usize, len: usize) {
     *blocks = kept;
 }
 
+/// The timestamp `pts`, rounded to `tb`, in the finer `unit`: `expected` if that rounds to
+/// it, otherwise the nearest value that does.
+fn count_within(pts: i64, tb: Rational, unit: Rational, expected: Option<i64>) -> i64 {
+    let ratio = tb.as_f64() / unit.as_f64();
+    let (lo, hi) = (((pts as f64 - 0.5) * ratio).floor() as i64, ((pts as f64 + 0.5) * ratio).ceil() as i64);
+    match expected {
+        Some(e) if lo <= hi => e.clamp(lo, hi),
+        _ => rescale(pts, tb, unit),
+    }
+}
+
+/// A share between 0 and 1 as C's `%g` prints it.
+fn six_digits(v: f64) -> String {
+    let s = format!("{v:.6}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 struct DecJob {
     label: String,
     stream: Stream,
@@ -1695,6 +2260,8 @@ struct DecJob {
     cut_us: i64,
     /// `-xerror`: a packet that cannot be decoded ends the run.
     strict: bool,
+    /// `-max_error_rate`: the share of packets that may fail before the run is no success.
+    max_error_rate: f64,
     /// `-r` as an input option: frame `n` is shown at `n / rate`.
     force_rate: Option<Rational>,
     /// Where the audio of the stream ends, in samples on the shifted timeline, when
@@ -1734,9 +2301,16 @@ fn run_decoder(
     mut sinks: Vec<BatchTx<Frame>>,
     shared: &Shared,
 ) -> Result<()> {
+    // what ffmpeg's decoders say about the chroma samples, for the ones that do not themselves
+    let chroma_loc = match job.stream.params.codec_id {
+        CodecId::H264 | CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 | CodecId::Mpeg2Video => 1,
+        CodecId::Mjpeg => 2,
+        _ => 0,
+    };
     let mut next_pts: Option<(i64, Rational)> = None;
     // the first audio sample let through, in samples (input `-t` counts from it)
     let mut audio_first: Option<i64> = None;
+    let mut video_first: Option<i64> = None;
     let mut errors = 0u64;
     let mut decoded = 0u64;
     let frame_dur_us = if job.stream.params.frame_rate.is_valid() {
@@ -1795,7 +2369,9 @@ fn run_decoder(
                 if job.trim_start && t_us < job.cut_us {
                     return true;
                 }
-                if job.end_us.map_or(false, |e| t_us >= e) {
+                // the duration runs from the first picture kept, as in ffmpeg's `trim`
+                let from = *video_first.get_or_insert(t_us);
+                if job.end_us.map_or(false, |e| t_us - from >= e) {
                     return true;
                 }
             }
@@ -1844,6 +2420,9 @@ fn run_decoder(
                 }
             }
         }
+        if let (Frame::Video(v), 1..) = (&mut frame, chroma_loc) {
+            v.chroma_loc = chroma_loc;
+        }
         if job.drop_pictures {
             if let Frame::Video(v) = &mut frame {
                 if *dropped_fmt.get_or_insert(v.format) == v.format {
@@ -1872,16 +2451,28 @@ fn run_decoder(
     // one channel hop, graph pass and encoder call per block instead of per codec frame.
     const AUDIO_BLOCK: usize = 16384;
     let mut pending: Option<Frame> = None;
+    // where the next audio frame begins going by the samples so far
+    let mut counted: Option<i64> = None;
     #[allow(clippy::type_complexity)]
     fn feed(
         f: Frame,
         pending: &mut Option<Frame>,
+        counted: &mut Option<i64>,
         handle: &mut dyn FnMut(Frame, &mut Vec<BatchTx<Frame>>) -> bool,
         sinks: &mut Vec<BatchTx<Frame>>,
     ) -> bool {
-        let Frame::Audio(a) = f else {
+        let Frame::Audio(mut a) = f else {
             return handle(f, sinks);
         };
+        // A container that counts in milliseconds rounds: as long as the count of the
+        // samples agrees with what it says, that is the better timestamp.
+        let unit = Rational::new(1, a.sample_rate.max(1) as i64);
+        if let Some(pts) = a.pts.filter(|_| a.time_base.is_valid() && a.time_base.as_f64() > unit.as_f64()) {
+            let at = count_within(pts, a.time_base, unit, *counted);
+            *counted = Some(at + a.samples() as i64);
+            a.pts = Some(at);
+            a.time_base = unit;
+        }
         let a = match pending.take() {
             Some(Frame::Audio(mut p)) => {
                 let contiguous = p.sample_rate == a.sample_rate
@@ -1944,7 +2535,16 @@ fn run_decoder(
         }
     }
 
+    // Frames that are only decoded because others need them (`Packet::discard`).
+    let mut unseen: std::collections::BTreeSet<i64> = Default::default();
+    let hidden = |f: &Frame, unseen: &mut std::collections::BTreeSet<i64>| {
+        !unseen.is_empty() && f.is_video() && f.pts().is_some_and(|t| unseen.remove(&t))
+    };
+
     'outer: while let Ok(pkt) = rx.recv() {
+        if let (true, Some(t)) = (pkt.discard, pkt.pts) {
+            unseen.insert(t);
+        }
         match dec.send_packet_owned(pkt) {
             Ok(()) => {}
             Err(Error::Again) => {}
@@ -1954,12 +2554,7 @@ fn run_decoder(
                 }
                 errors += 1;
                 shared.decode_errors.fetch_add(1, Ordering::Relaxed);
-                if errors <= 5 {
-                    log_warn!("[{}] error while decoding: {e}", job.label);
-                }
-                if decoded == 0 && errors >= 200 {
-                    return Err(Error::invalid(format!("{}: decoding failed for every packet ({e})", job.label)));
-                }
+                report_damage(&job.label, &e, errors);
                 continue;
             }
             Err(e) => return Err(e),
@@ -1968,7 +2563,10 @@ fn run_decoder(
             match dec.receive_frame() {
                 Ok(f) => {
                     decoded += 1;
-                    if !feed(f, &mut pending, &mut handle, &mut sinks) {
+                    if hidden(&f, &mut unseen) {
+                        continue;
+                    }
+                    if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break 'outer;
                     }
                 }
@@ -1976,9 +2574,7 @@ fn run_decoder(
                 Err(e @ (Error::InvalidData(_) | Error::Unsupported(_))) => {
                     errors += 1;
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
-                    if errors <= 5 {
-                        log_warn!("[{}] error while decoding: {e}", job.label);
-                    }
+                    report_damage(&job.label, &e, errors);
                     break;
                 }
                 Err(e) => return Err(e),
@@ -2005,7 +2601,11 @@ fn run_decoder(
         loop {
             match dec.receive_frame() {
                 Ok(f) => {
-                    if !feed(f, &mut pending, &mut handle, &mut sinks) {
+                    decoded += 1;
+                    if hidden(&f, &mut unseen) {
+                        continue;
+                    }
+                    if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break;
                     }
                 }
@@ -2015,8 +2615,10 @@ fn run_decoder(
                         break;
                     }
                 }
-                Err(Error::InvalidData(_)) | Err(Error::Unsupported(_)) => {
+                Err(e @ (Error::InvalidData(_) | Error::Unsupported(_))) => {
+                    errors += 1;
                     shared.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    report_damage(&job.label, &e, errors);
                     guard += 1;
                     if guard > 1000 {
                         break;
@@ -2024,6 +2626,21 @@ fn run_decoder(
                 }
                 Err(_) => break,
             }
+        }
+    }
+    if errors > 0 {
+        let rate = errors as f64 / (errors + decoded) as f64;
+        if rate > job.max_error_rate {
+            crate::log::emit(
+                crate::log::FATAL,
+                &format!(
+                    "{} Decode error rate {} exceeds maximum {}",
+                    crate::fail::ctx(&job.label),
+                    six_digits(rate),
+                    six_digits(job.max_error_rate)
+                ),
+            );
+            shared.late_code.store(69, Ordering::SeqCst);
         }
     }
     if let Some(p) = pending.take() {
@@ -2299,6 +2916,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
             }
         }
         if graph.all_outputs_done() {
+            graph.abandon();
             break;
         }
     }
@@ -2347,6 +2965,13 @@ struct EncJob {
     end_us: Option<i64>,
     max_frames: Option<u64>,
     metadata: Metadata,
+    /// `-tag`, 0 = none.
+    tag: u32,
+    /// The container has a field for the range of the samples: ffmpeg's H.264 / HEVC
+    /// encoders say "limited" there when nothing is known.
+    signal_range: bool,
+    /// PCM for a format that lists its packets: keep the frames apart that travelled together.
+    per_frame: bool,
     disposition: fffmpeg_core::Disposition,
     threads: usize,
     primary_video: bool,
@@ -2354,6 +2979,26 @@ struct EncJob {
     shortest: bool,
     out_stop: Arc<AtomicI64>,
     reg: &'static Registry,
+}
+
+impl EncJob {
+    /// The stream as the muxer gets to see it.
+    fn output_stream(&self, params: &CodecParameters, time_base: Rational) -> Stream {
+        let mut params = params.clone();
+        if self.tag != 0 {
+            params.codec_tag = self.tag;
+        }
+        if self.signal_range
+            && matches!(params.codec_id, CodecId::H264 | CodecId::Hevc)
+            && params.color.range == ColorRange::Unspecified
+        {
+            params.color.range = ColorRange::Limited;
+        }
+        let mut stream = Stream::new(self.out_index, params, time_base);
+        stream.metadata = self.metadata.clone();
+        stream.disposition = self.disposition;
+        stream
+    }
 }
 
 /// Pick the encoder sample format closest to the source.
@@ -2372,7 +3017,51 @@ fn choose_sample_fmt(src: SampleFormat, accepted: &[SampleFormat]) -> SampleForm
     pref.iter().copied().find(|f| accepted.contains(f)).unwrap_or(accepted[0])
 }
 
+/// Where the audio given to an encoder lies in time. Encoders count samples from the first
+/// timestamp on; a gap (or an overlap) in the input has to show in the packets again, or
+/// everything behind it would move against the picture.
+#[derive(Default)]
+struct AudioClock {
+    rate: i64,
+    /// Timestamp of the first sample, in samples.
+    base: Option<i64>,
+    /// Samples given to the encoder so far.
+    fed: i64,
+    /// From which sample on the timestamps are how far off a plain count.
+    shifts: std::collections::VecDeque<(i64, i64)>,
+}
+
+impl AudioClock {
+    fn feed(&mut self, a: &fffmpeg_core::frame::AudioFrame) {
+        let n = a.samples() as i64;
+        self.rate = a.sample_rate.max(1) as i64;
+        if let Some(at) = a.pts.map(|p| rescale(p, a.time_base, Rational::new(1, self.rate))) {
+            let base = *self.base.get_or_insert(at - self.fed);
+            let shift = at - base - self.fed;
+            if shift != self.shifts.back().map_or(0, |s| s.1) {
+                self.shifts.push_back((self.fed, shift));
+            }
+        }
+        self.fed += n;
+    }
+
+    fn place(&mut self, p: &mut Packet) {
+        let (Some(base), Some(pts), false) = (self.base, p.pts, self.shifts.is_empty()) else { return };
+        let unit = Rational::new(1, self.rate);
+        let at = rescale(pts, p.time_base, unit) - base;
+        while self.shifts.len() > 1 && self.shifts[1].0 <= at {
+            self.shifts.pop_front();
+        }
+        if let Some((_, shift)) = self.shifts.front().filter(|s| s.0 <= at) {
+            let d = rescale(*shift, unit, p.time_base);
+            p.pts = Some(pts + d);
+            p.dts = p.dts.map(|t| t + d);
+        }
+    }
+}
+
 struct EncState {
+    audio: AudioClock,
     enc: Option<Box<dyn Encoder>>,
     time_base: Rational,
     sample_fmt: SampleFormat,
@@ -2441,6 +3130,7 @@ fn drain_packets(
     enc: &mut dyn Encoder,
     job: &EncJob,
     tb: Rational,
+    clock: &mut AudioClock,
     tx: &mut BatchTx<MuxMsg>,
     stats: Option<(&mut VStats, &Shared)>,
 ) -> Result<bool> {
@@ -2452,6 +3142,7 @@ fn drain_packets(
                 if !p.time_base.is_valid() {
                     p.time_base = tb;
                 }
+                clock.place(&mut p);
                 if let Some((v, shared)) = stats.as_mut() {
                     vstats_line(job, &p, enc.params().frame_rate, v, shared);
                 }
@@ -2565,9 +3256,14 @@ fn create_encoder(
         }
         _ => make(&cfg).map_err(open_err)?,
     };
-    let mut stream = Stream::new(job.out_index, enc.params().clone(), tb);
-    stream.metadata = job.metadata.clone();
-    stream.disposition = job.disposition;
+    let mut stream = job.output_stream(enc.params(), tb);
+    if let Frame::Audio(a) = frame {
+        // the speakers, when the filters say which (`channelsplit`)
+        let p = &mut stream.params;
+        if p.channel_mask == 0 && a.channel_mask.count_ones() == p.channels as u32 {
+            p.channel_mask = a.channel_mask;
+        }
+    }
     st.time_base = tb;
     st.enc = Some(enc);
     let _ = tx.send(MuxMsg::Ready(job.out_index, Box::new(stream)));
@@ -2582,11 +3278,14 @@ fn send_to_encoder(
     tx: &mut BatchTx<MuxMsg>,
     shared: &Shared,
 ) -> Result<bool> {
+    if let Frame::Audio(a) = &frame {
+        st.audio.feed(a);
+    }
     let enc = st.enc.as_mut().unwrap();
     enc.send_frame_owned(frame).map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
     st.frames += 1;
     let stats = if job.vstats { Some((&mut st.vstats, shared)) } else { None };
-    drain_packets(enc.as_mut(), job, st.time_base, tx, stats)
+    drain_packets(enc.as_mut(), job, st.time_base, &mut st.audio, tx, stats)
 }
 
 /// Send a video frame on `count` consecutive ticks starting at `first`.
@@ -2736,7 +3435,22 @@ fn encode_frame(
                 // block per frame ffmpeg would have seen.
                 a.data = a.data.convert_swr_blocks(st.sample_fmt, &a.blocks, a.planar_float);
             }
-            a.blocks.clear();
+            let blocks = std::mem::take(&mut a.blocks);
+            if job.per_frame && blocks.iter().map(|b| *b as usize).sum::<usize>() == a.samples() {
+                // One packet for each frame ffmpeg would have seen: these outputs list them.
+                let per_sample = Rational::new(1, a.sample_rate.max(1) as i64);
+                let mut at = 0usize;
+                for len in blocks.into_iter().map(|b| b as usize).filter(|b| *b > 0) {
+                    let mut part = a.clone();
+                    part.data = a.data.slice(at, len);
+                    part.pts = a.pts.map(|t| t + rescale(at as i64, per_sample, a.time_base));
+                    if !send_to_encoder(job, Frame::Audio(part), st, tx, shared)? {
+                        return Ok(false);
+                    }
+                    at += len;
+                }
+                return Ok(true);
+            }
         }
     }
     send_to_encoder(job, frame, st, tx, shared)
@@ -2746,6 +3460,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
     let mut info: Option<LinkInfo> = None;
     let mut src_fmt: Option<SampleFormat> = None;
     let mut st = EncState {
+        audio: AudioClock::default(),
         enc: None,
         time_base: Rational::MICROS,
         sample_fmt: SampleFormat::F32,
@@ -2806,6 +3521,16 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                     break 'recv;
                 }
                 if job.ss_us != 0 {
+                    // (the start may lie between two ticks of a coarse clock)
+                    let mut tb = tb;
+                    while tb.den < 1 << 20
+                        && rescale(rescale(job.ss_us, Rational::MICROS, tb), tb, Rational::MICROS) != job.ss_us
+                    {
+                        tb.den *= 2;
+                        v.pts = v.pts.map(|p| p * 2);
+                        v.duration *= 2;
+                    }
+                    v.time_base = tb;
                     v.pts = v.pts.map(|p| p - rescale(job.ss_us, Rational::MICROS, tb));
                 }
             }
@@ -2904,17 +3629,6 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
             None => vec![frame],
         };
         for mut f in frames {
-            let tb = f.time_base();
-            if let Some(start) = f.pts().map(|p| rescale(p, tb, Rational::MICROS)) {
-                let length = match &f {
-                    Frame::Audio(a) => a.samples() as i64 * 1_000_000 / a.sample_rate.max(1) as i64,
-                    Frame::Video(v) => rescale(v.duration.max(0), tb, Rational::MICROS),
-                };
-                fed_end = fed_end.max(Some(start + length));
-                if job.shortest {
-                    let _ = tx.send(MuxMsg::Fed(job.out_index, start + length));
-                }
-            }
             // `-frames:a N` counts the frames ffmpeg would have seen, not our merged blocks
             let mut last = false;
             if let (Frame::Audio(a), Some(max)) = (&mut f, job.max_frames) {
@@ -2935,6 +3649,17 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                 audio_frames += lens.len().min(left) as u64;
                 if a.samples() == 0 {
                     break 'recv;
+                }
+            }
+            let tb = f.time_base();
+            if let Some(start) = f.pts().map(|p| rescale(p, tb, Rational::MICROS)) {
+                let length = match &f {
+                    Frame::Audio(a) => a.samples() as i64 * 1_000_000 / a.sample_rate.max(1) as i64,
+                    Frame::Video(v) => rescale(v.duration.max(0), tb, Rational::MICROS),
+                };
+                fed_end = fed_end.max(Some(start + length));
+                if job.shortest {
+                    let _ = tx.send(MuxMsg::Fed(job.out_index, start + length));
                 }
             }
             match encode_frame(&job, f, info.as_ref(), src_fmt, &mut st, &mut tx, shared) {
@@ -2995,6 +3720,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                         if !p.time_base.is_valid() {
                             p.time_base = st.time_base;
                         }
+                        st.audio.place(&mut p);
                         if job.vstats {
                             vstats_line(&job, &p, enc.params().frame_rate, &mut st.vstats, shared);
                         }
@@ -3014,9 +3740,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
             }
         }
         // Encoders may only know their final parameters (e.g. FLAC STREAMINFO) after flushing.
-        let mut stream = Stream::new(job.out_index, enc.params().clone(), st.time_base);
-        stream.metadata = job.metadata.clone();
-        stream.disposition = job.disposition;
+        let stream = job.output_stream(enc.params(), st.time_base);
         let _ = tx.send(MuxMsg::Ready(job.out_index, Box::new(stream)));
     } else if !shared.stop.load(Ordering::Relaxed) {
         log_warn!("[{}] no frames were produced for this stream", job.label);
@@ -3116,18 +3840,23 @@ struct MuxJob {
     metadata: Metadata,
     chapters: Vec<Chapter>,
     shortest: bool,
+    /// Per stream: the others stop where it ends (`-shortest`, or `-frames` on it).
+    limiting: Vec<bool>,
     sparse: Vec<bool>,
     /// Per stream: copied rather than encoded.
     copied: Vec<bool>,
     video_stream: Option<usize>,
     allow_negative_ts: bool,
-    /// The container's clock is in milliseconds (Matroska, FLV).
-    ms_ticks: bool,
     shift: TsShift,
     pts_only: bool,
     primary: bool,
     out_stop: Arc<AtomicI64>,
     size_limit: Option<u64>,
+    /// How long the output file is so far.
+    meter: Arc<std::sync::atomic::AtomicU64>,
+    /// `-abort_on empty_output` / `empty_output_stream`.
+    abort_empty: bool,
+    abort_empty_stream: bool,
 }
 
 fn pkt_us(p: &Packet) -> Option<i64> {
@@ -3141,7 +3870,8 @@ struct MuxState {
     queues: Vec<VecDeque<Packet>>,
     final_idx: Vec<Option<usize>>,
     header_written: bool,
-    shift_us: Option<i64>,
+    /// Added to every timestamp, in ticks of the time base next to it.
+    shift: Option<(i64, Rational)>,
     shortest_end: Option<i64>,
     last_dts: Vec<Option<i64>>,
     written: u64,
@@ -3158,6 +3888,12 @@ struct MuxState {
     cut: Vec<bool>,
     /// `-shortest`: how far each stream's source has got.
     fed: Vec<Option<i64>>,
+    /// Per written stream: the muxer's clock, the sample count, what is written.
+    clocks: Vec<Option<Rational>>,
+    sample_clocks: Vec<SampleClock>,
+    params: Vec<CodecParameters>,
+    /// Per stream: the packet at the front of the queue is on the muxer's clock already.
+    converted: Vec<bool>,
 }
 
 impl MuxState {
@@ -3167,8 +3903,10 @@ impl MuxState {
             return Ok(());
         }
         let mut list = Vec::new();
+        let mut origin = Vec::new();
         for i in 0..n {
             if let Some(s) = &self.streams[i] {
+                origin.push(i);
                 let mut s = s.clone();
                 self.final_idx[i] = Some(list.len());
                 self.kinds.push(match s.media_type() {
@@ -3192,6 +3930,9 @@ impl MuxState {
                 "{} Output file is empty, nothing was encoded(check -ss / -t / -frames parameters if used)",
                 crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name))
             );
+            if self.job.abort_empty {
+                shared.late_code.store(234, Ordering::SeqCst);
+            }
             self.empty = true;
             self.header_written = true;
             return Ok(());
@@ -3200,25 +3941,65 @@ impl MuxState {
             self.job.muxer.set_chapters(&self.job.chapters);
         }
         self.job.muxer.write_header(&list, &self.job.metadata).map_err(|e| match e {
-            // ffmpeg's verdict on a stream the container cannot take: EINVAL, in these words
+            // ffmpeg's verdict on a stream the container cannot take: ENOSYS from some muxers,
+            // EINVAL from the others
+            Error::Unsupported(m) if m.ends_with(" is not supported.") || m.ends_with("not compatible with flv") => {
+                let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
+                let own = crate::fail::ctx(&self.job.format_name);
+                let m = m.replace('\n', &format!("\n{own} "));
+                Error::arg(format!(
+                    "{own} {m}\n{c} Could not write header (incorrect codec parameters ?): Function not implemented"
+                ))
+            }
             Error::Unsupported(m) | Error::InvalidArgument(m) | Error::InvalidData(m) => {
                 let c = crate::fail::ctx(&format!("out#{}/{}", self.job.index, self.job.format_name));
+                let own = crate::fail::ctx(&self.job.format_name);
                 Error::arg(format!(
-                    "{c} {m}\n{c} Could not write header (incorrect codec parameters ?): Invalid argument"
+                    "{own} {m}\n{c} Could not write header (incorrect codec parameters ?): Invalid argument"
                 ))
             }
             e => annotate(&self.job.url, e),
         })?;
         self.header_written = true;
+        self.clocks = (0..list.len()).map(|i| self.job.muxer.time_base(i)).collect();
+        self.sample_clocks = list.iter().map(|_| SampleClock::default()).collect();
+        self.params = list.iter().map(|s| s.params.clone()).collect();
         if crate::log::enabled(crate::log::INFO) {
             // what ffmpeg prints once the output is set up
             let mut text = format!("Output #{}, {}, to '{}':\n", self.job.index, self.job.format_name, self.job.url);
             for st in &list {
-                text.push_str(&crate::probe::describe_stream(self.job.index, st));
+                text.push_str(&crate::probe::describe_output_stream(
+                    self.job.index,
+                    self.job.format_name,
+                    st,
+                    self.job.copied.get(origin[st.index]).copied().unwrap_or(false),
+                    self.clocks[st.index],
+                ));
             }
-            eprint!("{text}");
+            crate::log::raw(crate::log::INFO, &text);
         }
         Ok(())
+    }
+
+    /// Put the next packet of a stream on the clock the muxer stores.
+    fn convert_front(&mut self, i: usize) {
+        if self.converted[i] {
+            return;
+        }
+        let (Some(p), Some(fi)) = (self.queues[i].front_mut(), self.final_idx[i]) else { return };
+        self.converted[i] = true;
+        let Some(tb) = self.clocks.get(fi).copied().flatten() else { return };
+        let rate = self.params[fi].sample_rate as i64;
+        match p.dts_or_pts() {
+            Some(d) if self.kinds[fi] == 1 && rate > 0 => {
+                let samples = crate::timing::packet_samples(&self.params[fi], p.data.len());
+                let d = self.sample_clocks[fi].convert(d, p.time_base, tb, rate, samples);
+                p.duration = rescale(p.duration, p.time_base, tb);
+                p.time_base = tb;
+                (p.pts, p.dts) = (Some(d), Some(d));
+            }
+            _ => p.rescale_ts(tb),
+        }
     }
 
     fn write_ready(&mut self, force: bool, shared: &Shared) -> Result<()> {
@@ -3227,21 +4008,22 @@ impl MuxState {
             return Ok(());
         }
         loop {
-            let mut best: Option<(usize, i64)> = None;
+            // (stream, time in microseconds, the same in nanoseconds: a tick can be shorter)
+            let mut best: Option<(usize, i64, i128)> = None;
             let mut waiting = false;
             let mut total = 0usize;
             let (mut lo, mut hi) = (i64::MAX, i64::MIN);
             for i in 0..n {
+                self.convert_front(i);
                 total += self.queues[i].len();
                 match self.queues[i].front() {
                     Some(p) => {
-                        // (containers that count in milliseconds interleave by the rounded value)
-                        let t = match p.dts_or_pts() {
-                            Some(d) if self.job.ms_ticks => rescale(d, p.time_base, Rational::MILLIS) * 1000,
-                            _ => pkt_us(p).unwrap_or(i64::MIN),
-                        };
-                        if best.map_or(true, |(_, b)| t < b) {
-                            best = Some((i, t));
+                        let t = pkt_us(p).unwrap_or(i64::MIN);
+                        let exact = p.dts_or_pts().map_or(i128::MIN, |d| {
+                            d as i128 * p.time_base.num as i128 * 1_000_000_000 / (p.time_base.den as i128).max(1)
+                        });
+                        if best.is_none_or(|(_, _, b)| exact < b) {
+                            best = Some((i, t, exact));
                         }
                         lo = lo.min(t);
                         if let Some(b) = self.queues[i].back().and_then(pkt_us) {
@@ -3255,7 +4037,7 @@ impl MuxState {
                     }
                 }
             }
-            let Some((i, t)) = best else { return Ok(()) };
+            let Some((i, t, _)) = best else { return Ok(()) };
             let overflow = total > 8192 || (hi > lo && lo != i64::MIN && hi - lo > 10_000_000);
             if waiting && !force && !overflow {
                 return Ok(());
@@ -3278,6 +4060,7 @@ impl MuxState {
                 }
             }
             let mut p = self.queues[i].pop_front().unwrap();
+            self.converted[i] = false;
             let Some(fi) = self.final_idx[i] else { continue };
             if self.size_hit {
                 continue;
@@ -3288,7 +4071,9 @@ impl MuxState {
                 // where it starts; a copied stream is over at the first packet past it.
                 let start = p.pts_or_dts().map_or(t, |v| rescale(v, p.time_base, Rational::MICROS));
                 let audio = self.kinds.get(fi) == Some(&1);
-                let over = if audio {
+                // (where `-frames` ended it, video goes by the end of a picture too)
+                let by_count = !self.job.limiting.iter().all(|l| *l);
+                let over = if audio || (by_count && self.kinds.get(fi) == Some(&0)) {
                     start + rescale(p.duration.max(0), p.time_base, Rational::MICROS) > e
                 } else {
                     start >= e
@@ -3301,7 +4086,7 @@ impl MuxState {
             // ffmpeg's `time=` is taken before the muxer moves the timestamps
             let end_us = p.dts_or_pts().map(|t| rescale(t + p.duration.max(0), p.time_base, Rational::MICROS));
             // shift so that timestamps do not start below zero
-            if self.shift_us.is_none() {
+            if self.shift.is_none() {
                 // Containers that only store pts (Matroska) are shifted by the smallest pts, others by dts.
                 let mut first = t;
                 if self.job.pts_only {
@@ -3325,17 +4110,30 @@ impl MuxState {
                     }
                     self.job.muxer.first_timestamps(&firsts);
                 }
-                self.shift_us = Some(match self.job.shift {
-                    TsShift::Disabled => 0,
-                    TsShift::MakeZero if known => -first,
-                    TsShift::NonNegative if known && first < 0 => -first,
-                    TsShift::Auto if known && first < 0 && !self.job.allow_negative_ts => -first,
-                    _ => 0,
+                let wanted = known
+                    && match self.job.shift {
+                        TsShift::Disabled => false,
+                        TsShift::MakeZero => true,
+                        TsShift::NonNegative => first < 0,
+                        TsShift::Auto => first < 0 && !self.job.allow_negative_ts,
+                    };
+                // The shift is counted on the clock the first packet is written with, so
+                // that the first packet lands on zero exactly.
+                let tb = p.time_base;
+                self.shift = Some(match (wanted, self.job.pts_only) {
+                    (false, _) => (0, Rational::MICROS),
+                    (true, true) => (-first, Rational::MICROS),
+                    (true, false) => (-rescale(p.dts_or_pts().unwrap_or(0), p.time_base, tb), tb),
                 });
             }
-            let sh = self.shift_us.unwrap();
+            let (sh, sh_tb) = self.shift.unwrap();
             if sh != 0 {
-                let d = rescale(sh, Rational::MICROS, p.time_base);
+                // (the other streams: rounded up, as ffmpeg does)
+                let (num, den) = (
+                    sh as i128 * sh_tb.num as i128 * p.time_base.den as i128,
+                    sh_tb.den as i128 * p.time_base.num as i128,
+                );
+                let d = -(-num).div_euclid(den.max(1)) as i64;
                 p.pts = p.pts.map(|v| v + d);
                 p.dts = p.dts.map(|v| v + d);
             }
@@ -3375,7 +4173,8 @@ impl MuxState {
                 }
             }
             if let Some(limit) = self.job.size_limit {
-                if self.bytes >= limit {
+                // (the payload, and what the container adds to it once that is written)
+                if self.bytes.max(self.job.meter.load(Ordering::Relaxed)) >= limit {
                     self.size_hit = true;
                     self.job.out_stop.store(i64::MIN, Ordering::Relaxed);
                 }
@@ -3393,7 +4192,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
         queues: (0..n).map(|_| VecDeque::new()).collect(),
         final_idx: vec![None; n],
         header_written: false,
-        shift_us: None,
+        shift: None,
         shortest_end: None,
         last_dts: vec![None; n],
         written: 0,
@@ -3405,6 +4204,10 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
         shortest_owner: None,
         cut: vec![false; n],
         fed: vec![None; n],
+        clocks: Vec::new(),
+        sample_clocks: Vec::new(),
+        params: Vec::new(),
+        converted: vec![false; n],
     };
     // end (pts + duration, microseconds) of what each stream delivered: with B-frames the
     // last packets in decoding order are not the last pictures
@@ -3437,7 +4240,7 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
             }
             MuxMsg::End(i, fed_end) => {
                 m.ended[i] = true;
-                if m.job.shortest && !m.job.sparse[i] && !m.cut[i] {
+                if m.job.limiting[i] && !m.job.sparse[i] && !m.cut[i] {
                     // where the stream ends: the end of its last pictures / samples
                     let end_of = |p: &Packet| {
                         p.pts_or_dts().map(|t| rescale(t + p.duration.max(0), p.time_base, Rational::MICROS))
@@ -3465,10 +4268,30 @@ fn run_muxer(job: MuxJob, mut rx: BatchRx<MuxMsg>, shared: &Shared) -> Result<()
     for e in m.ended.iter_mut() {
         *e = true;
     }
+    if m.job.abort_empty_stream && !shared.failed.load(Ordering::SeqCst) && m.streams.iter().any(|s| s.is_none()) {
+        crate::log::emit(
+            crate::log::FATAL,
+            &format!("{} Empty output stream", crate::fail::ctx(&format!("out#{}/{}", m.job.index, m.job.format_name))),
+        );
+        shared.late_code.store(234, Ordering::SeqCst);
+    }
     m.try_header(true, shared)?;
     m.write_ready(true, shared)?;
     if !m.empty {
         m.job.muxer.write_trailer().map_err(|e| annotate(&m.job.url, e))?;
+    }
+    if !m.empty && m.written == 0 && !shared.failed.load(Ordering::SeqCst) {
+        // streams were set up, but nothing came (a FLAC encoder always closes with a packet
+        // of its own in ffmpeg, which is not nothing)
+        let c = crate::fail::ctx(&format!("out#{}/{}", m.job.index, m.job.format_name));
+        if m.job.copied.iter().all(|c| *c) {
+            log_warn!("{c} Output file is empty, nothing was encoded");
+        } else if !m.params.iter().any(|p| p.codec_id == CodecId::Flac) {
+            log_warn!("{c} Output file is empty, nothing was encoded(check -ss / -t / -frames parameters if used)");
+        }
+        if m.job.abort_empty {
+            shared.late_code.store(234, Ordering::SeqCst);
+        }
     }
     let _ = m.job.video_stream;
     log_verbose!("[{}] wrote {} packets, {} bytes of payload", m.job.url, m.written, m.bytes);
@@ -3606,7 +4429,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     fffmpeg_core::options::watch_options(&passed);
     let mut inputs = Vec::new();
     for (i, fo) in cl.inputs.iter().enumerate() {
-        let inp = open_input(reg, fo, i, cl.global_flag("copyts")).map_err(|e| {
+        let inp = open_input(reg, fo, i, cl.global_flag("copyts"), cl.global_flag("start_at_zero")).map_err(|e| {
             shared.give_up(Failure::open_input(i, &fo.url, &e));
             e
         })?;
@@ -3628,8 +4451,12 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
             }
         }
         if crate::log::enabled(crate::log::INFO) {
-            eprint!("{}", crate::probe::dump_input(i, &inp.url, inp.format, inp.demuxer.as_ref()));
+            crate::log::raw(crate::log::INFO, &crate::probe::dump_input(i, &inp.url, inp.format, inp.demuxer.as_ref()));
         }
+        dump_attachments(&inp, i, cl).map_err(|f| {
+            shared.give_up(f);
+            Error::arg("")
+        })?;
         inputs.push(inp);
     }
     if cl.outputs.is_empty() {
@@ -3649,7 +4476,23 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     for o in &plan.outputs {
         // The null muxer writes nowhere: its name (`-`, `/dev/null`, `NUL`) is never a file.
         if !dry_run && o.format.name != "null" {
-            if let Err(f) = confirm_overwrite(&o.url, cl) {
+            let same = |a: &str, b: &str| {
+                let file = |u: &str| std::fs::canonicalize(u.strip_prefix("file:").unwrap_or(u)).ok();
+                file(a).filter(|p| p.is_file()).is_some_and(|p| Some(p) == file(b))
+            };
+            let twin = cl.inputs.iter().position(|i| i.get("f") != Some("lavfi") && same(&i.url, &o.url));
+            let checked = confirm_overwrite(&o.url, cl).and_then(|()| match twin {
+                Some(i) => Err(Failure {
+                    code: 234,
+                    text: format!(
+                        "Output {0} same as Input #{i} - exiting\nError opening output file {0}.\nError opening output \
+                         files: Invalid argument",
+                        o.url
+                    ),
+                }),
+                None => Ok(()),
+            });
+            if let Err(f) = checked {
                 let e = Error::arg(f.text.lines().next().unwrap_or("").to_string());
                 shared.give_up(f);
                 return Err(e);
@@ -3658,6 +4501,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     }
     // From here on a failure while setting up belongs to the output it happens in.
     let setup = std::cell::Cell::new(0usize);
+    let formats: Vec<&str> = plan.outputs.iter().map(|o| o.format.name).collect();
     let r = run_plan(cl, reg, &shared, inputs, plan, started, &setup);
     if r.is_ok() && !dry_run {
         for name in fffmpeg_core::options::unread_options() {
@@ -3675,8 +4519,11 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
             (Error::Io(_), None) => {
                 let o = cl.outputs.get(setup.get());
                 let fmt = o.and_then(|o| o.get("f").map(str::to_string)).unwrap_or_default();
-                let name =
-                    if fmt.is_empty() { format!("out#{}", setup.get()) } else { format!("out#{}/{fmt}", setup.get()) };
+                let name = match formats.get(setup.get()) {
+                    _ if !fmt.is_empty() => format!("out#{}/{fmt}", setup.get()),
+                    Some(f) => format!("out#{}/{f}", setup.get()),
+                    None => format!("out#{}", setup.get()),
+                };
                 let c = crate::fail::ctx(&name);
                 let mut lines: Vec<String> = crate::fail::io_detail(e, o.map_or("", |o| o.url.as_str()))
                     .map(|more| format!("{c} {more}"))
@@ -3704,18 +4551,44 @@ fn run_plan(
     cl: &CommandLine,
     reg: &'static Registry,
     shared: &Arc<Shared>,
-    inputs: Vec<InputFile>,
+    mut inputs: Vec<InputFile>,
     plan: Plan,
     started: Instant,
     setup: &std::cell::Cell<usize>,
 ) -> Result<Summary> {
     let dry_run = cl.global_flag("plan");
     let shared = shared.clone();
-    if let Some(path) = cl.global("vstats_file") {
+    let vstats_name = fffmpeg_core::timefmt::strftime_now("vstats_%H%M%S.log");
+    let vstats_file = match cl.global("vstats_file") {
+        None if cl.global_flag("vstats") => Some(vstats_name.as_str()),
+        named => named,
+    };
+    if let Some(path) = vstats_file {
         *shared.vstats.lock().unwrap() = Some(std::fs::File::create(path)?);
     }
     let Plan { outputs, graphs } = plan;
     let threads_global: usize = cl.global("threads").and_then(|v| v.parse().ok()).unwrap_or(0);
+
+    // Broadcast formats begin anywhere on their clock: time zero is where the first of the
+    // streams that are used begins, not the first of all.
+    for (f, inp) in inputs.iter_mut().enumerate() {
+        // (after a seek the position counts from the beginning of the file)
+        if inp.ss_us != 0 || inp.start_us == 0 || !matches!(inp.format.name, "mpegts" | "mpeg" | "hls") {
+            continue;
+        }
+        let in_graph = |s: usize| graphs.iter().any(|g| g.inputs.contains(&(f, s)));
+        let copied = |s: usize| {
+            let source = Source::Stream { file: f, stream: s };
+            outputs.iter().any(|o| o.streams.iter().any(|st| st.source == source))
+        };
+        let first = (0..inp.streams.len())
+            .filter(|&s| in_graph(s) || copied(s))
+            .filter_map(|s| inp.streams[s].start_time.map(|v| rescale(v, inp.streams[s].time_base, Rational::MICROS)))
+            .min();
+        if let Some(first) = first {
+            inp.ts_offset_us += inp.start_us - first;
+        }
+    }
 
     // ---- channels ----
     let mut routes: Vec<Vec<Vec<Route>>> =
@@ -3741,6 +4614,15 @@ fn run_plan(
         .max()
         .unwrap_or(0);
     let mux_cap = if biggest_picture == 0 { 256 } else { ((8 << 20) / biggest_picture).clamp(2, 256) };
+    let abort_on = |flag: &str| cl.globals("abort_on").iter().any(|v| v.split(['+', ',']).any(|f| f.trim() == flag));
+    // Streams that end the output for the others: all of them with `-shortest`, and those
+    // whose number of frames is limited (`-frames:v 10` keeps the audio of ten pictures).
+    let limiting = |o: &OutputPlan| -> Vec<bool> {
+        let several = o.streams.iter().filter(|s| s.media != MediaType::Attachment).count() > 1;
+        let shortest = o.fo.flag("shortest");
+        o.streams.iter().map(|s| shortest || (several && o.fo.get_for("frames", s.ident).is_some())).collect()
+    };
+    let limited = |o: &OutputPlan| limiting(o).contains(&true);
     for o in &outputs {
         setup.set(o.index);
         let (tx, rx) = batch_channel::<MuxMsg>(mux_cap);
@@ -3750,6 +4632,12 @@ fn run_plan(
         if take_fflags(&mut mopts, false) || o.fo.flag("bitexact") {
             // the muxers know the flag under its own name
             mopts.set("bitexact", "1");
+        }
+        if let (Some(us), false) =
+            (mopts.get("max_delay").and_then(|v| v.parse::<f64>().ok()), mopts.contains("muxdelay"))
+        {
+            // libavformat's name for the same thing, in microseconds
+            mopts.set("muxdelay", (us / 1e6).to_string());
         }
         if let Some(v) = o.fo.get("r") {
             if !mopts.contains("framerate") {
@@ -3766,8 +4654,9 @@ fn run_plan(
                 mopts.set("chapter_timebase_den", "1000000000");
             }
         }
-        let output =
+        let mut output =
             if o.format.no_file || dry_run { Output::null(&o.url) } else { Output::create_with(&o.url, &mopts)? };
+        let meter = output.meter();
         let muxer = (o.format.muxer.unwrap())(output, &mopts).map_err(|e| annotate(&o.url, e))?;
         // metadata
         let mut metadata = Metadata::new();
@@ -3827,16 +4716,24 @@ fn run_plan(
         if let Some(t) = metadata.get_ci("creation_time").map(str::to_string) {
             metadata.set_reordering("creation_time", t);
         }
-        let chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
+        let mut chapters = match o.fo.get("map_chapters").and_then(|v| v.parse::<i64>().ok()) {
             Some(i) if i < 0 => Vec::new(),
-            Some(i) => inputs.get(i as usize).map(|inp| inp.demuxer.chapters().to_vec()).unwrap_or_default(),
+            Some(i) => inputs.get(i as usize).map(|inp| cut_chapters(inp, o)).unwrap_or_default(),
             None => inputs
                 .iter()
-                .map(|inp| inp.demuxer.chapters())
-                .find(|c| !c.is_empty())
-                .map(|c| c.to_vec())
+                .find(|inp| !inp.demuxer.chapters().is_empty())
+                .map(|inp| cut_chapters(inp, o))
                 .unwrap_or_default(),
         };
+        for m in o.fo.all("metadata") {
+            // `-metadata:c:0 title=...`: a tag of one chapter
+            let index = m.spec.strip_prefix("c:").and_then(|i| i.parse::<usize>().ok());
+            let Some(chapter) = index.and_then(|i| chapters.get_mut(i)) else { continue };
+            match m.value.split_once('=') {
+                Some((k, v)) if k.eq_ignore_ascii_case("title") => chapter.title = v.to_string(),
+                _ => log_warn!("-metadata:{} {}: chapters only have a title here; ignored.", m.spec, m.value),
+            }
+        }
         let sparse: Vec<bool> =
             o.streams.iter().map(|s| !matches!(s.media, MediaType::Video | MediaType::Audio)).collect();
         mux_jobs.push((
@@ -3848,7 +4745,8 @@ fn run_plan(
                 nstreams: o.streams.len(),
                 metadata,
                 chapters,
-                shortest: o.fo.flag("shortest"),
+                shortest: limited(o),
+                limiting: limiting(o),
                 sparse,
                 copied: o.streams.iter().map(|s| s.encoder.is_none()).collect(),
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
@@ -3858,6 +4756,8 @@ fn run_plan(
                 allow_negative_ts: matches!(
                     o.format.name,
                     "mp4"
+                        | "ogg"
+                        | "oga" | "ogv" | "spx" | "opus"
                         | "lrc"
                         // (Matroska moves a negative start to zero itself, in whole ticks)
                         | "matroska"
@@ -3866,7 +4766,6 @@ fn run_plan(
                         | "ipod"
                         | "3gp"
                         | "3g2"
-                        | "f4v"
                         | "psp"
                         | "ismv"
                         | "dash"
@@ -3882,17 +4781,25 @@ fn run_plan(
                         | "crc"
                         | "streamhash"
                 ),
-                ms_ticks: matches!(o.format.name, "matroska" | "webm" | "flv"),
                 shift: match o.fo.get("avoid_negative_ts") {
                     Some("make_zero" | "2") => TsShift::MakeZero,
                     Some("make_non_negative" | "1") => TsShift::NonNegative,
                     Some("disabled" | "0") => TsShift::Disabled,
+                    // no edit list to hold what lies in front of zero
+                    _ if matches!(o.format.name, "mp4" | "mov" | "ipod" | "3gp" | "3g2")
+                        && o.fo.get("use_editlist") == Some("0") =>
+                    {
+                        TsShift::NonNegative
+                    }
                     _ => TsShift::Auto,
                 },
                 pts_only: matches!(o.format.name, "matroska" | "webm"),
                 primary: o.index == 0,
                 out_stop: out_stop.clone(),
                 size_limit: o.fo.get("fs").and_then(parse_size),
+                meter,
+                abort_empty: abort_on("empty_output"),
+                abort_empty_stream: abort_on("empty_output_stream"),
             },
             rx,
         ));
@@ -3900,19 +4807,40 @@ fn run_plan(
         out_stops.push(out_stop);
     }
 
+    // The stream an output of a simple graph is made of; what comes out of a
+    // `-filter_complex` belongs to none.
+    let graph_origin: Vec<Option<(usize, usize)>> =
+        graphs.iter().map(|g| if g.complex { None } else { g.inputs.first().copied() }).collect();
+
     // per output stream metadata / disposition helpers
     let stream_meta =
         |o: &OutputPlan, st: &OutStreamPlan, src: Option<&Stream>| -> (Metadata, fffmpeg_core::Disposition) {
             let mut md = src.map(|s| s.metadata.clone()).unwrap_or_default();
-            let mut disp = src.map(|s| s.disposition).unwrap_or_default();
-            if o.fo.get("map_metadata").map_or(false, |v| v.starts_with('-')) {
+            let mut disp = match st.source {
+                Source::Graph { graph, .. } if graph_origin[graph].is_none() => Default::default(),
+                _ => src.map(|s| s.disposition).unwrap_or_default(),
+            };
+            if o.fo.get("map_metadata").map_or(false, |v| v.starts_with('-'))
+                || matches!(st.source, Source::Graph { graph, .. } if graph_origin[graph].is_none())
+            {
                 md = Metadata::new();
+            }
+            let encoder = st.encoder.map(|e| e.name).or(st.sub_from.map(|_| st.codec_id.name()));
+            if encoder.is_some() {
+                md.remove("encoder");
             }
             for m in o.fo.all("metadata") {
                 if let Some(spec) = m.spec.strip_prefix("s") {
                     let spec = spec.trim_start_matches(':');
                     if spec_matches(spec, st.ident) {
                         if let Some((k, v)) = m.value.split_once('=') {
+                            // `rotate` is a tag like any other to ffmpeg 8 and turns nothing; in
+                            // lower case it stands for the display matrix here
+                            let k = match k.eq_ignore_ascii_case("rotate") {
+                                true if md.get("rotate").is_some() => continue,
+                                true => "ROTATE",
+                                false => k,
+                            };
                             if v.is_empty() {
                                 md.remove(k);
                             } else {
@@ -3922,16 +4850,41 @@ fn run_plan(
                     }
                 }
             }
+            if let Some(name) = encoder.filter(|_| md.get_ci("encoder").is_none()) {
+                let bitexact = o.fo.flag("bitexact")
+                    || ["flags", "fflags"]
+                        .iter()
+                        .any(|f| o.fo.get_for(f, st.ident).is_some_and(|v| v.contains("+bitexact")));
+                let program = if bitexact { String::from("FFFmpeg") } else { crate::ident() };
+                md.set("encoder", format!("{program} {name}"));
+            }
             if let Some(d) = o.fo.get_for("disposition", st.ident) {
-                disp = fffmpeg_core::Disposition::default();
-                for flag in d.split('+') {
-                    match flag {
-                        "default" => disp.default = true,
-                        "forced" => disp.forced = true,
-                        "attached_pic" => disp.attached_pic = true,
-                        _ => {}
-                    }
+                // `+flag` / `-flag` change what the source has, `flag+flag` replaces it
+                if !d.starts_with(['+', '-']) {
+                    disp = Default::default();
                 }
+                let mut rest = d;
+                while !rest.is_empty() {
+                    let on = !rest.starts_with('-');
+                    rest = rest.trim_start_matches(['+', '-']);
+                    let end = rest.find(['+', '-']).unwrap_or(rest.len());
+                    disp.set(&rest[..end], on);
+                    rest = &rest[end..];
+                }
+            } else if o.fo.all("disposition").is_empty() && !disp.default && !disp.attached_pic {
+                // Of several streams of a kind of which none is marked, the first one is.
+                let source = |s: &OutStreamPlan| match s.source {
+                    Source::Stream { file, stream } => inputs[file].streams[stream].disposition,
+                    Source::Graph { graph, .. } => graph_origin[graph]
+                        .map(|(f, i): (usize, usize)| inputs[f].streams[i].disposition)
+                        .unwrap_or_default(),
+                    Source::File(_) => Default::default(),
+                };
+                let mut same = o.streams.iter().filter(|s| s.media == st.media);
+                let first = same.clone().find(|s| !source(s).attached_pic);
+                disp.default = same.clone().count() > 1
+                    && !same.any(|s| source(s).default)
+                    && first.is_some_and(|f| std::ptr::eq(f, st));
             }
             (md, disp)
         };
@@ -3957,8 +4910,9 @@ fn run_plan(
                 accept = fffmpeg_raw::y4m::Y4M_PIX_FMTS.to_vec();
             }
             if let Some(name) = o.fo.get_for("pix_fmt", st.ident) {
-                let (fmt, _full) =
-                    PixelFormat::parse(name).ok_or_else(|| Error::arg(format!("unknown pixel format '{name}'")))?;
+                let (fmt, full) = PixelFormat::parse(if enc.id == CodecId::Png { big_endian(name) } else { name })
+                    .ok_or_else(|| Error::arg(format!("unknown pixel format '{name}'")))?;
+                graph.outputs[pad].full_range = full;
                 if accept.is_empty() || accept.contains(&fmt) {
                     accept = vec![fmt];
                 } else {
@@ -3971,6 +4925,9 @@ fn run_plan(
                     );
                     accept = vec![alt];
                 }
+            }
+            if o.fo.get_for("color_range", st.ident).and_then(ColorRange::parse) == Some(ColorRange::Full) {
+                graph.outputs[pad].full_range = true;
             }
             if !accept.is_empty() {
                 graph.outputs[pad].accept = Some(accept);
@@ -4037,6 +4994,16 @@ fn run_plan(
                     } else if inputs[file].format.name != o.format.name {
                         params.codec_tag = 0;
                     }
+                    if let Some(a) = o.fo.get_for("aspect", st.ident).filter(|_| params.is_video()) {
+                        let dar = aspect_ratio(a)?;
+                        params.sar =
+                            Rational::new(dar.num * params.height as i64, dar.den * params.width as i64).reduced();
+                    }
+                    if o.format.name == "f4v" || inputs[file].format.name == "concat" {
+                        // The first moves everything up to zero, the second (as in ffmpeg)
+                        // does not know: what primes the decoder is written like the rest.
+                        params.initial_padding = 0;
+                    }
                     let mut out_st = Stream::new(si, params, src.time_base);
                     out_st.metadata = md;
                     out_st.disposition = disp;
@@ -4057,7 +5024,28 @@ fn run_plan(
                         count: 0,
                         sub: st.sub_from.map(|f| (f, st.codec_id)),
                         sub_counter: 0,
+                        fix_sub: st.sub_from.is_some() && inputs[file].opts.flag("fix_sub_duration"),
+                        held: None,
+                        skip: if o.format.name == "framecrc" && inputs[file].ss_us <= 0 {
+                            src.params.initial_padding
+                        } else {
+                            0
+                        },
+                        skip_hides: matches!(inputs[file].format.name, "mp4" | "mov"),
                     })));
+                }
+                Source::File(n) => {
+                    let (name, data) = &o.attachments[n];
+                    let mut params = CodecParameters::new(CodecId::Unknown);
+                    params.media_type = MediaType::Attachment;
+                    params.extradata = data.clone();
+                    let mut out_st = Stream::new(si, params, Rational::MICROS);
+                    out_st.metadata.set("filename", name.clone());
+                    for (k, v) in stream_meta(o, st, None).0.iter() {
+                        out_st.metadata.set(k, v);
+                    }
+                    let _ = tx.send(Batch::One(MuxMsg::Ready(si, Box::new(out_st))));
+                    let _ = tx.send(Batch::One(MuxMsg::End(si, None)));
                 }
                 Source::Graph { graph, pad } => {
                     setup.set(o.index);
@@ -4115,7 +5103,7 @@ fn run_plan(
                     let job = EncJob {
                         label: format!("out#{}:{}/{}", o.index, si, enc.name),
                         file_index: o.index,
-                        vstats: st.media == MediaType::Video && cl.global("vstats_file").is_some(),
+                        vstats: st.media == MediaType::Video && vstats_file.is_some(),
                         out_index: si,
                         media: st.media,
                         desc: enc,
@@ -4144,9 +5132,21 @@ fn run_plan(
                         max_frames,
                         metadata: md,
                         disposition: disp,
+                        tag: o
+                            .fo
+                            .get_for("tag", st.ident)
+                            .and_then(|t| <&[u8; 4]>::try_from(t.as_bytes()).ok())
+                            .map_or(0, fffmpeg_core::fourcc),
+                        per_frame: enc.id.is_pcm()
+                            && (o.fo.get("fs").is_some()
+                                || matches!(
+                                    o.format.name,
+                                    "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv"
+                                )),
+                        signal_range: matches!(o.format.name, "matroska" | "webm" | "tee"),
                         threads,
                         primary_video,
-                        shortest: o.fo.flag("shortest"),
+                        shortest: limited(o),
                         out_stop: out_stops[o.index].clone(),
                         reg,
                     };
@@ -4188,7 +5188,7 @@ fn run_plan(
     }
 
     if crate::log::enabled(crate::log::INFO) {
-        eprint!("{}", describe_plan(&inputs, &outputs, &graph_jobs));
+        crate::log::raw(crate::log::INFO, &describe_plan(&inputs, &outputs, &graph_jobs));
     }
 
     // ---- start muxers, graphs, decoders, demuxers ----
@@ -4223,7 +5223,7 @@ fn run_plan(
             // stream, which behind a seek is somewhere else: the samples it would drop
             // are wanted, and those of a stream that is read from its start after all
             // lie before the seek point and go with everything else there.
-            if inp.seeking && stream.media_type() == MediaType::Audio {
+            if inp.ss_us > 0 && stream.media_type() == MediaType::Audio {
                 let rate = Rational::new(1, stream.params.sample_rate.max(1) as i64);
                 if rescale(inp.ss_us, Rational::MICROS, rate) >= stream.params.initial_padding as i64 {
                     stream.params.initial_padding = 0;
@@ -4346,13 +5346,13 @@ fn run_plan(
             rx.ahead = ahead;
             routes[f][s].push(Route::Decode(tx));
             let job = DecJob {
-                label: format!("in#{f}:{s}/{}", stream.params.codec_id),
+                label: format!("{}ist#{f}:{s}/{}", stream.media_type().letter(), stream.params.codec_id),
                 stream,
-                // with an inexact seek the duration is counted by the demuxer alone
-                end_us: if inp.relative_end { None } else { inp.end_us },
+                end_us: inp.end_us,
                 trim_start: inp.seeking,
                 cut_us: inp.cut_us,
                 strict: cl.global_flag("xerror"),
+                max_error_rate: cl.global("max_error_rate").and_then(|v| v.parse().ok()).unwrap_or(2.0 / 3.0),
                 force_rate: inp.force_rate,
                 audio_end,
                 drop_pictures: drop_pictures.contains(&(f, s)),
@@ -4377,8 +5377,9 @@ fn run_plan(
     // The last line is always logged at "info".
     let info = crate::log::enabled(crate::log::INFO);
     let stats_opt = cl.global("stats");
-    let periodic = stats_opt.map_or(info, |v| v != "0");
-    let last_line = info || stats_opt.is_some_and(|v| v != "0");
+    let shown = crate::log::level() >= crate::log::INFO;
+    let periodic = stats_opt.map_or(shown, |v| v != "0");
+    let last_line = shown || stats_opt.is_some_and(|v| v != "0");
     let period = cl
         .global("stats_period")
         .and_then(|v| v.parse::<f64>().ok())
@@ -4433,11 +5434,17 @@ fn run_plan(
     let r = Report::take(&shared, elapsed, if no_file { Some(None) } else { file_size.map(Some) });
     if info && !failed {
         if let Some((_, format)) = &first_output {
-            eprintln!("{} {}", crate::fail::ctx(&format!("out#0/{format}")), r.summary(*format == "null"));
+            crate::log::raw(
+                crate::log::INFO,
+                &format!("{} {}\n", crate::fail::ctx(&format!("out#0/{format}")), r.summary(*format == "null")),
+            );
         }
     }
     if last_line && !failed {
         eprintln!("{}    ", r.line(true));
+    }
+    if !shown && info && !failed {
+        crate::log::raw(crate::log::INFO, &format!("{}\n", r.line(true)));
     }
     if let Some(p) = &mut progress_out {
         let _ = p.write(r.block(true).as_bytes());
@@ -4448,7 +5455,12 @@ fn run_plan(
         let code = shared.exit_code.load(Ordering::SeqCst);
         shared.give_up(crate::fail::Failure {
             code: if code == 0 { 1 } else { code },
-            text: format!("{msg}\nConversion failed!"),
+            // (a muxer that refuses its streams has said it all, as in ffmpeg)
+            text: if msg.contains("Could not write header") {
+                msg.clone()
+            } else {
+                format!("{msg}\nConversion failed!")
+            },
         });
         return Err(Error::InvalidData(msg));
     }
@@ -4672,6 +5684,10 @@ fn describe_plan(inputs: &[InputFile], outputs: &[OutputPlan], graphs: &[GraphJo
             match st.source {
                 Source::Stream { file, stream } => {
                     s.push_str(&format!("  Stream #{file}:{stream} -> #{}:{si} (copy)\n", o.index));
+                }
+                Source::File(n) => {
+                    let name = &o.attachments[n].0;
+                    s.push_str(&format!("  File {name} -> Stream #{}:{si}\n", o.index));
                 }
                 Source::Graph { graph, .. } => {
                     let enc = st.encoder.map_or_else(|| String::from("?"), |e| named(e.id, e.name));

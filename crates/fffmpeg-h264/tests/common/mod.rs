@@ -134,13 +134,15 @@ pub fn read_packets(file: &Path) -> (CodecParameters, Vec<Packet>) {
     (stream.params, packets)
 }
 
-fn drain(dec: &mut dyn Decoder, frames: &mut Vec<VideoFrame>) -> bool {
+fn drain(dec: &mut dyn Decoder, frames: &mut Vec<VideoFrame>, flushed: bool) -> bool {
     loop {
         match dec.receive_frame() {
             Ok(Frame::Video(f)) => frames.push(f),
             Ok(_) => {}
             Err(Error::Again) => return false,
             Err(Error::Eof) => return true,
+            // (what the last decode jobs ran into)
+            Err(Error::InvalidData(_) | Error::Unsupported(_)) if flushed => {}
             Err(e) => panic!("receive_frame: {e}"),
         }
     }
@@ -154,10 +156,10 @@ pub fn decode_all(dec: &mut dyn Decoder, packets: &[Packet]) -> (Vec<VideoFrame>
         if let Err(e) = dec.send_packet(p) {
             errors.push(e);
         }
-        drain(dec, &mut frames);
+        drain(dec, &mut frames, false);
     }
     dec.flush().expect("flush");
-    assert!(drain(dec, &mut frames), "decoder must report end of stream after flush");
+    assert!(drain(dec, &mut frames, true), "decoder must report end of stream after flush");
     (frames, errors)
 }
 

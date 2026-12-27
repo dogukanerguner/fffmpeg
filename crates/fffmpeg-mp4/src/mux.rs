@@ -61,6 +61,8 @@ impl Mode {
 
 #[derive(Clone, Copy, Default, Debug)]
 struct Flags {
+    /// `-use_editlist 0`: tracks begin with their first sample, whenever that is.
+    no_edit_list: bool,
     faststart: bool,
     /// Any fragmented layout.
     fragmented: bool,
@@ -352,6 +354,7 @@ impl Mp4Muxer {
             flags.empty_moov = true;
             flags.separate_moof = true;
         }
+        flags.no_edit_list = opts.get("use_editlist").is_some_and(|v| matches!(v, "0" | "false" | "no" | "n" | "off"));
         if let Some(d) = opts.get_parsed::<i64>("frag_duration")? {
             flags.frag_duration = d.max(0);
         }
@@ -576,8 +579,9 @@ impl Mp4Muxer {
                 | PcmF64be => true,
                 PcmU8 | PcmS8 | PcmAlaw | PcmMulaw => mov,
                 MovText | WebVtt | Subrip | Text => true,
-                // A QuickTime text track (ffmpeg's chapter tracks read back as data streams).
-                BinData => p.codec_tag == fffmpeg_core::fourcc(b"text"),
+                // A chapter track (it reads back as a data stream) or timed metadata: stored
+                // the way ffmpeg copies them, as `gpmd`
+                BinData => !mov && [b"text", b"gpmd"].iter().any(|t| p.codec_tag == fffmpeg_core::fourcc(t)),
                 _ => false,
             },
         };
@@ -585,9 +589,8 @@ impl Mp4Muxer {
             Ok(())
         } else {
             Err(Error::arg(format!(
-                "Could not find tag for codec {} in stream #{index}, codec not currently supported in container ({})",
+                "Could not find tag for codec {} in stream #{index}, codec not currently supported in container",
                 p.codec_id.name(),
-                self.mode.name()
             )))
         }
     }
@@ -1410,7 +1413,7 @@ impl Mp4Muxer {
         let rotate: i32 = t
             .stream
             .metadata
-            .get_ci("rotate")
+            .get("rotate")
             .and_then(|v| v.trim().parse::<f64>().ok())
             .map_or(0, |v| v.round() as i32)
             .rem_euclid(360);
@@ -1449,7 +1452,9 @@ impl Mp4Muxer {
                 m,
                 (disp_w << 16, disp_h << 16),
             );
-            if !self.flags.fragmented {
+            if self.flags.no_edit_list {
+                // nothing says where the track belongs
+            } else if !self.flags.fragmented {
                 Self::write_edts(w, empty, seg, media_time);
             } else if self.flags.delay_moov {
                 Self::write_edts(w, empty, 0, media_time);
@@ -1469,6 +1474,7 @@ impl Mp4Muxer {
                 let (handler, default_name): (&[u8; 4], &str) = match p.media_type {
                     MediaType::Video => (b"vide", "VideoHandler"),
                     MediaType::Audio => (b"soun", "SoundHandler"),
+                    _ if p.codec_id == CodecId::BinData => (b"meta", "MetadataHandler"),
                     _ if p.codec_id == CodecId::WebVtt || qt_text => (b"text", "SubtitleHandler"),
                     _ => (b"sbtl", "SubtitleHandler"),
                 };
@@ -1479,7 +1485,7 @@ impl Mp4Muxer {
                         MediaType::Video => w.full(b"vmhd", 0, 1, |w| w.zeros(8)),
                         MediaType::Audio => w.full(b"smhd", 0, 0, |w| w.zeros(4)),
                         _ if p.codec_id == CodecId::WebVtt => w.full(b"sthd", 0, 0, |_| {}),
-                        _ if qt_text => write_gmhd_text(w),
+                        _ if qt_text => write_gmhd(w, p.codec_id == CodecId::BinData),
                         _ => w.full(b"nmhd", 0, 0, |_| {}),
                     }
                     self.write_dinf(w);
@@ -1494,8 +1500,26 @@ impl Mp4Muxer {
                 })
             })?;
             // The stream title is a `name` atom in the track's user data.
-            if let Some(title) = t.stream.metadata.get_ci("title").filter(|v| !v.is_empty()) {
-                w.bx(b"udta", |w| w.bx(b"name", |w| w.bytes(title.as_bytes())));
+            let title = t.stream.metadata.get_ci("title").filter(|v| !v.is_empty());
+            let roles: Vec<&str> = crate::demux::ROLE_NAMES
+                .iter()
+                .filter(|(_, flags)| self.mode == Mode::Mp4 && flags.iter().any(|f| t.stream.disposition.has(f)))
+                .map(|(role, _)| *role)
+                .collect();
+            if title.is_some() || !roles.is_empty() {
+                w.bx(b"udta", |w| {
+                    if let Some(title) = title {
+                        w.bx(b"name", |w| w.bytes(title.as_bytes()));
+                    }
+                    for role in roles {
+                        w.full(b"kind", 0, 0, |w| {
+                            for text in [crate::demux::DASH_ROLES, role] {
+                                w.bytes(text.as_bytes());
+                                w.bytes(&[0]);
+                            }
+                        });
+                    }
+                });
             }
             Ok(())
         })
@@ -1734,7 +1758,7 @@ impl Mp4Muxer {
             WebVtt => &[b"wvtt"],
             MovText | Subrip | Text if mov => &[b"text", b"tx3g"],
             MovText | Subrip | Text => &[b"tx3g", b"text"],
-            BinData => &[b"text"],
+            BinData => &[b"gpmd"],
             _ => &[],
         }
     }
@@ -1750,7 +1774,7 @@ impl Mp4Muxer {
             return Err(Error::arg(format!("mp4: no sample entry for codec {}", p.codec_id.name())));
         }
         let ct = p.codec_tag.to_le_bytes();
-        if p.codec_tag != 0 {
+        if p.codec_tag != 0 && p.codec_id != BinData {
             if allowed.iter().any(|a| **a == ct) {
                 return Ok(ct);
             }
@@ -1862,7 +1886,8 @@ impl Mp4Muxer {
                 }
                 // ffmpeg's encoders declare progressive frames for everything but H.264 and MPEG-4.
                 // (An MJPEG stream copied from AVI has none; one ffmpeg encodes does.)
-                if !matches!(p.codec_id, H264 | Mpeg4 | Mjpeg) {
+                let encoded = t.stream.metadata.get_ci("encoder").is_some();
+                if !matches!(p.codec_id, H264 | Mpeg4 | Mjpeg) || (p.codec_id == Mjpeg && encoded) {
                     w.bx(b"fiel", |w| w.u16(0x0100));
                 }
                 let c = &p.color;
@@ -2063,7 +2088,11 @@ impl Mp4Muxer {
         }
         // Subtitles.
         if p.codec_id == BinData {
-            w.bx(b"text", |w| write_chapter_text_entry(w));
+            w.bx(b"gpmd", |w| {
+                w.zeros(6);
+                w.u16(1);
+                w.u32(0);
+            });
         } else if p.codec_id == WebVtt {
             w.bx(b"wvtt", |w| {
                 w.zeros(6);
@@ -2346,7 +2375,7 @@ impl Mp4Muxer {
                 self.write_mdhd(w, 1000, total, 0);
                 self.write_hdlr(w, if self.mov() { b"mhlr" } else { &[0; 4] }, b"text", "SubtitleHandler");
                 w.bx(b"minf", |w| {
-                    write_gmhd_text(w);
+                    write_gmhd(w, false);
                     self.write_dinf(w);
                     w.bx(b"stbl", |w| {
                         w.full(b"stsd", 0, 0, |w| {
@@ -2577,8 +2606,8 @@ impl Mp4Muxer {
     }
 }
 
-/// The generic media header of QuickTime text media.
-fn write_gmhd_text(w: &mut W) {
+/// The generic media header of QuickTime text media, or of copied timed metadata.
+fn write_gmhd(w: &mut W, gpmd: bool) {
     w.bx(b"gmhd", |w| {
         w.full(b"gmin", 0, 0, |w| {
             w.u16(0x40);
@@ -2592,6 +2621,9 @@ fn write_gmhd_text(w: &mut W) {
                 w.i32(m);
             }
         });
+        if gpmd {
+            w.bx(b"gpmd", |w| w.u32(0));
+        }
     });
 }
 
@@ -2670,7 +2702,8 @@ fn iso_speaker(bit: u32) -> u8 {
 fn matrix_code(m: ColorMatrix) -> u8 {
     match m {
         ColorMatrix::Bt709 => 1,
-        ColorMatrix::Bt601 => 6,
+        ColorMatrix::Bt601 => 5,
+        ColorMatrix::Smpte170m => 6,
         ColorMatrix::Bt2020 => 9,
         ColorMatrix::Unspecified => 2,
     }
@@ -2761,6 +2794,10 @@ fn shift_file(name: &str, from: u64, to: u64, moov: &[u8]) -> std::io::Result<()
 }
 
 impl Muxer for Mp4Muxer {
+    fn time_base(&self, stream: usize) -> Option<Rational> {
+        let t = self.tracks.get(self.map.get(stream).copied().flatten()?)?;
+        (t.timescale > 0).then(|| Rational::new(1, t.timescale as i64))
+    }
     fn set_chapters(&mut self, chapters: &[Chapter]) {
         self.chapters = chapters.to_vec();
     }
@@ -2881,7 +2918,7 @@ impl Muxer for Mp4Muxer {
         // Fail on what the flavour cannot store before anything is written.
         for t in &self.tracks {
             self.sample_tag(t)?;
-            if self.mov() && matches!(t.params.codec_id, CodecId::Opus | CodecId::Flac) {
+            if self.mov() && matches!(t.params.codec_id, CodecId::Vp9 | CodecId::Opus | CodecId::Flac) {
                 return Err(Error::arg(format!("{} only supported in MP4.", t.params.codec_id.name())));
             }
         }
@@ -2953,18 +2990,6 @@ impl Muxer for Mp4Muxer {
             } else {
                 rescale(packet.duration.max(0), tb, to)
             };
-            // Samples the decoder is to drop from the end of a packet do not play: ffmpeg
-            // stores the shortened duration for AAC and Opus (MP3 keeps whole frames). A
-            // demuxer with a fine time base has shortened the duration already.
-            if packet.discard_padding > 0 && matches!(t.params.codec_id, CodecId::Opus | CodecId::Aac) && duration > 0 {
-                let rate = if t.params.codec_id == CodecId::Opus { 48000 } else { t.params.sample_rate.max(1) as i64 };
-                let cut = mul_div(packet.discard_padding as i64, t.timescale as i64, rate);
-                let nominal = match t.samples.last() {
-                    Some(_) if dts > t.last_dts => duration.max(dts - t.last_dts),
-                    _ => duration,
-                };
-                duration = duration.min((nominal - cut).max(0));
-            }
             key = packet.key || t.params.media_type != MediaType::Video;
             let have_ts = packet.dts.is_some() || packet.pts.is_some();
             if shifting && have_ts {
@@ -3081,7 +3106,7 @@ impl Muxer for Mp4Muxer {
         if self.flags.fragmented {
             self.flush_fragment()?;
             self.ensure_moov_for_fragments()?;
-            if self.flags.global_sidx && self.flags.dash && !self.sidx_refs.is_empty() {
+            if self.flags.global_sidx && !self.sidx_refs.is_empty() {
                 self.insert_global_sidx()?;
             }
             if !self.flags.skip_trailer {

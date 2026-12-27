@@ -291,7 +291,8 @@ pub fn parse_sps(br: &mut BitReader) -> Result<Sps> {
                 color.transfer = br.read(8) as u8;
                 color.matrix = match br.read(8) {
                     1 => ColorMatrix::Bt709,
-                    5 | 6 => ColorMatrix::Bt601,
+                    5 => ColorMatrix::Bt601,
+                    6 => ColorMatrix::Smpte170m,
                     9 | 10 => ColorMatrix::Bt2020,
                     _ => ColorMatrix::Unspecified,
                 };

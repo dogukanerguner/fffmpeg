@@ -756,6 +756,9 @@ ffmpeg -y -f concat -safe 0 -i $IN/list_img.txt -vsync vfr -pix_fmt yuv420p out.
 @concat-demuxer-stdin-list [concat] exact:out.mkv
 printf "file '%s/src.mp4'\nfile '%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" | ffmpeg -y -f concat -safe 0 -protocol_whitelist file,pipe -i - -c copy out.mkv
 
+@concat-demuxer-stdin-list-fd [concat] exact:out.mkv
+printf "file 'file:%s/src.mp4'\nfile 'file:%s/src2.mp4'\n" "$(cd $IN && pwd)" "$(cd $IN && pwd)" | ffmpeg -y -f concat -safe 0 -protocol_whitelist file,pipe,fd -i - -c copy out.mkv
+
 @concat-filter-va [concat] lossy:out.mp4
 ffmpeg -y -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0:v][0:a][1:v][1:a]concat=n=2:v=1:a=1[v][a]" -map "[v]" -map "[a]" out.mp4
 
@@ -1606,8 +1609,8 @@ ffmpeg -hide_banner -nostats -i $IN/src.mp4 -i $IN/src.mp4 -lavfi psnr -f null -
 @detect-ssim [detect] stderr:SSIM Y:\S+ \(\S+\) U:\S+ \(\S+\) V:\S+ \(\S+\) All:\S+ \(\S+\)
 ffmpeg -hide_banner -nostats -i $IN/src.mp4 -i $IN/noaudio.mp4 -lavfi "ssim" -f null -
 
-@detect-psnr-stats-file [detect] text:psnr.log
-ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -i $IN/noaudio.mp4 -lavfi "psnr=stats_file=psnr.log" -frames:v 5 -f null -
+@detect-psnr-stats-file [detect] stdout
+ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -i $IN/noaudio.mp4 -lavfi "psnr=stats_file=psnr.log" -frames:v 5 -f null -; head -n 5 psnr.log
 
 @detect-signalstats-metadata [detect] stdout
 ffmpeg -hide_banner -loglevel error -i $IN/src.mp4 -vf "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" -frames:v 3 -an -f null -
@@ -1678,7 +1681,7 @@ ffmpeg -y -hide_banner -nostats -i $IN/audio.wav out.flac 2>&1 | grep -c "^size=
 ffmpeg -y -hide_banner -i $IN/src.mp4 -c copy out.mkv
 
 @cli-stats-final-line-audio [cli] stderr:size=\s*\S+ time=\S+ bitrate=
-ffmpeg -y -hide_banner -i $IN/audio.wav out.flac
+ffmpeg -y -hide_banner -i $IN/audio.wav out.wav
 
 @cli-stats-time-value [cli] stdout
 ffmpeg -y -hide_banner -i $IN/audio.wav -c copy out.wav 2>&1 | tr '\r' '\n' | grep -o "time=[0-9:.]*" | tail -1
@@ -1817,8 +1820,8 @@ ffmpeg -y -v quiet -stats_period 0.1 -progress pipe:2 -i $IN/audio.wav out.flac 
 @cli-stats-period [cli] exact:out.flac
 ffmpeg -y -stats_period 0.5 -i $IN/audio.wav out.flac
 
-@cli-benchmark [cli] stderr:bench: utime=\S+ stime=\S+ rtime=
-ffmpeg -y -benchmark -i $IN/audio.wav out.flac
+@cli-benchmark [cli] stdout
+ffmpeg -y -benchmark -i $IN/audio.wav out.flac 2>&1 | grep -cE '^bench: utime=[0-9]+\.[0-9]{3}s stime=[0-9]+\.[0-9]{3}s rtime=[0-9]+\.[0-9]{3}s$'
 
 @cli-benchmark-maxrss [cli] stderr:bench: maxrss=
 ffmpeg -benchmark -i $IN/audio.wav -f null -

@@ -34,7 +34,6 @@ mod simd;
 mod testutil;
 mod tga;
 mod tiff;
-mod timefmt;
 mod util;
 mod zlib;
 

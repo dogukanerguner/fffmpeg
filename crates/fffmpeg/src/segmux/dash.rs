@@ -70,6 +70,12 @@ pub struct DashMuxer {
     format_opts: Options,
     update_period: i64,
     utc_timing_url: Option<String>,
+    /// `-frag_type every_frame`, `-streaming 1`
+    every_frame: bool,
+    /// `-hls_playlist 1`: the name of the master playlist.
+    hls_master: Option<String>,
+    /// Wall clock of the first packet, in seconds.
+    start_unix: i64,
     streams: Vec<OutStream>,
     sets: Vec<AdaptationSet>,
     has_video: bool,
@@ -90,7 +96,7 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
             "dash: writing the manifest and segments to '{url}' is not supported (only local files)"
         )));
     }
-    for unsupported in ["hls_playlist", "streaming", "lhls", "ldash", "write_prft", "global_sidx", "index_correction"] {
+    for unsupported in ["lhls", "ldash", "write_prft", "global_sidx", "index_correction"] {
         if opts.get_bool(unsupported, false) {
             return Err(Error::unsupported(format!("dash: the option '{unsupported}' is not supported")));
         }
@@ -99,11 +105,13 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         None | Some("auto") | Some("mp4") | Some("0") | Some("1") => {}
         Some(o) => return Err(Error::unsupported(format!("dash: segment type '{o}' is not supported (only mp4)"))),
     }
-    if let Some(v) = opts.get("frag_type") {
-        if !matches!(v, "none" | "auto" | "0") {
-            return Err(Error::unsupported(format!("dash: frag_type '{v}' is not supported")));
-        }
-    }
+    let streaming = opts.get_bool("streaming", false);
+    let every_frame = match opts.get("frag_type") {
+        // pieces of a frame each is what streaming a segment while it grows is about
+        None | Some("none" | "auto" | "0") => streaming,
+        Some("every_frame" | "1") => true,
+        Some(v) => return Err(Error::unsupported(format!("dash: frag_type '{v}' is not supported"))),
+    };
     let seg_duration = parse_duration_us(opts, "seg_duration")?.unwrap_or(5_000_000);
     if seg_duration <= 0 {
         return Err(Error::arg("dash: seg_duration must be greater than zero"));
@@ -129,6 +137,11 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         format_opts: super::dict(opts.get("format_options")),
         update_period: opts.get_parsed::<i64>("update_period")?.unwrap_or(0),
         utc_timing_url: opts.get("utc_timing_url").map(|s| s.to_string()),
+        every_frame,
+        hls_master: opts
+            .get_bool("hls_playlist", false)
+            .then(|| opts.get("hls_master_name").unwrap_or("master.m3u8").to_string()),
+        start_unix: 0,
         streams: Vec::new(),
         sets: Vec::new(),
         has_video: false,
@@ -442,7 +455,92 @@ impl DashMuxer {
                 }
             }
         }
-        self.write_manifest(last)
+        self.write_manifest(last)?;
+        match self.hls_master.clone() {
+            Some(name) => self.write_playlists(&name, last),
+            None => Ok(()),
+        }
+    }
+
+    /// `-hls_playlist 1`: the same segments as HLS, a playlist per stream and one for all.
+    fn write_playlists(&self, master: &str, last: bool) -> Result<()> {
+        let dir = self.dir();
+        let put = |name: &str, text: String| -> Result<()> {
+            let (path, tmp) = (format!("{dir}{name}"), format!("{dir}{name}.tmp"));
+            std::fs::write(&tmp, text)
+                .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("dash: {tmp}: {e}"))))?;
+            Ok(std::fs::rename(&tmp, &path)?)
+        };
+        for (i, os) in self.streams.iter().enumerate() {
+            let seconds = |n: i64| n as f64 * os.tb.as_f64();
+            let from = if self.window_size > 0 { os.segments.len().saturating_sub(self.window_size) } else { 0 };
+            let shown = &os.segments[from..];
+            let Some(first) = shown.first() else { return Ok(()) };
+            let longest = shown.iter().map(|s| seconds(s.duration)).fold(0.0, f64::max);
+            let mut s = format!(
+                "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:{}\n#EXT-X-MAP:URI=\"{}\"",
+                longest.round_ties_even() as i64,
+                first.n,
+                os.init_name
+            );
+            if self.single_file {
+                s.push_str(&format!(",BYTERANGE=\"{}@0\"", os.init_range));
+            }
+            s.push('\n');
+            for seg in shown {
+                s.push_str(&format!("#EXTINF:{:.6},\n", seconds(seg.duration)));
+                if self.single_file {
+                    s.push_str(&format!("#EXT-X-BYTERANGE:{}@{}\n", seg.range_length, seg.start_pos));
+                }
+                let ms = self.start_unix * 1000 + (seconds(seg.time) * 1000.0).round() as i64;
+                let t = clock::broken_down(ms / 1000, 0, clock::local_offset(ms / 1000));
+                let stamp = clock::strftime("%Y-%m-%dT%H:%M:%S", &t).unwrap_or_default();
+                let zone = clock::strftime("%z", &t).unwrap_or_default();
+                s.push_str(&format!("#EXT-X-PROGRAM-DATE-TIME:{stamp}.{:03}{zone}\n", ms % 1000));
+                s.push_str(if self.single_file { &os.init_name } else { &seg.file });
+                s.push('\n');
+            }
+            if last {
+                s.push_str("#EXT-X-ENDLIST\n");
+            }
+            put(&format!("media_{i}.m3u8"), s)?;
+        }
+        let rate = |os: &OutStream| {
+            let bytes: u64 = os.segments.iter().map(|s| s.range_length).sum();
+            let length: f64 = os.segments.iter().map(|s| s.duration as f64 * os.tb.as_f64()).sum();
+            if length > 0.0 {
+                (bytes as f64 * 8.0 / length) as u64
+            } else {
+                os.bit_rate
+            }
+        };
+        let mut s = String::from("#EXTM3U\n#EXT-X-VERSION:7\n");
+        let of = |media| self.streams.iter().enumerate().filter(move |(_, o)| o.media == media);
+        let mut sound: Option<(u64, &str)> = None;
+        if self.has_video {
+            for (i, os) in of(MediaType::Audio) {
+                s.push_str(&format!(
+                    "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"group_A1\",NAME=\"audio_{i}\",DEFAULT={},CHANNELS=\"{}\",URI=\"media_{i}.m3u8\"\n",
+                    if sound.is_none() { "YES" } else { "NO" },
+                    os.channels
+                ));
+                let most = sound.map_or(0, |s| s.0).max(rate(os));
+                sound = Some((most, sound.map_or(os.codecs.as_str(), |s| s.1)));
+            }
+        }
+        for (i, os) in of(if self.has_video { MediaType::Video } else { MediaType::Audio }) {
+            s.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={}", rate(os) + sound.map_or(0, |s| s.0)));
+            if os.media == MediaType::Video {
+                s.push_str(&format!(",RESOLUTION={}x{}", os.width, os.height));
+            }
+            let more = sound.map_or(String::new(), |s| format!(",{}", s.1));
+            s.push_str(&format!(",CODECS=\"{}{more}\"", os.codecs));
+            if sound.is_some() {
+                s.push_str(",AUDIO=\"group_A1\"");
+            }
+            s.push_str(&format!("\nmedia_{i}.m3u8\n\n"));
+        }
+        put(master, s)
     }
 
     fn write_manifest(&self, last: bool) -> Result<()> {
@@ -748,6 +846,8 @@ impl Muxer for DashMuxer {
         }
         if self.availability_start.is_none() {
             self.availability_start = Some(clock::now());
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            self.start_unix = now.map_or(0, |d| d.as_secs() as i64);
         }
         let (use_template, use_timeline, has_video) = (self.use_template, self.use_timeline, self.has_video);
         let os = &mut self.streams[i];
@@ -780,12 +880,16 @@ impl Muxer for DashMuxer {
         os.max_pts = Some(os.max_pts.map_or(pts + dur, |m| m.max(pts + dur)));
         os.packets_written += 1;
         if i == 0 {
-            os.writer.write_packet(packet)
+            os.writer.write_packet(packet)?;
         } else {
             let mut p = packet.clone();
             p.stream_index = 0;
-            os.writer.write_packet(&p)
+            os.writer.write_packet(&p)?;
         }
+        if self.every_frame {
+            os.writer.cut()?;
+        }
+        Ok(())
     }
 
     fn write_trailer(&mut self) -> Result<()> {

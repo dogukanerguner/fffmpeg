@@ -236,6 +236,7 @@ pub struct Mp3Demuxer {
     input: Input,
     /// Attached pictures not yet delivered.
     pending_pics: VecDeque<Packet>,
+    chapters: Vec<fffmpeg_core::Chapter>,
     streams: Vec<Stream>,
     metadata: Metadata,
     first: MpaHeader,
@@ -248,6 +249,8 @@ pub struct Mp3Demuxer {
     scale: i64,
     /// Samples to cut from the end of the last frame (LAME tag padding).
     end_trim: i64,
+    /// The next packet follows the one before it (no seek in between).
+    contiguous: bool,
     /// Samples before the frame at the current position.
     sample_pos: i64,
     /// Frames before the current position.
@@ -256,6 +259,8 @@ pub struct Mp3Demuxer {
     index: Vec<(u64, i64)>,
     /// Timestamps are exact (false after a TOC based seek).
     exact: bool,
+    /// Position of the frame that holds the target of the last seek.
+    landing: Option<u64>,
 }
 
 /// Find the next frame start at or after the current position: a valid header that is
@@ -315,8 +320,9 @@ fn sync(input: &mut Input, like: Option<&MpaHeader>, end: Option<u64>, max_scan:
 /// instead of scanning frame by frame: faster on huge files, approximate timestamps).
 pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     let mut metadata = Metadata::new();
-    let mut pictures = Vec::new();
-    id3::read_id3v2_pictures(&mut input, &mut metadata, Some(&mut pictures))?;
+    let mut extras = id3::Extras::default();
+    id3::read_id3v2_pictures(&mut input, &mut metadata, Some(&mut extras))?;
+    let id3::Extras { pictures, chapters } = extras;
     let first = match sync(&mut input, None, None, 8 << 20) {
         Ok(h) => h,
         Err(Error::Eof) => return Err(Error::invalid("no MPEG audio frame found")),
@@ -379,6 +385,13 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         if let (Some(d), true) = (stream.duration, frames.is_some()) {
             stream.duration = Some((d - (skip as i64 + end_trim) * scale).max(0));
         }
+        // Files glued together: the first one's header does not know where the end is.
+        if let (Some(told), Some(end)) = (vbr.as_ref().and_then(|v| v.bytes), data_end) {
+            let real = end.saturating_sub(data_start);
+            if real > told as u64 + told as u64 / 16 {
+                end_trim = 0;
+            }
+        }
     }
     // Attached pictures (APIC): one video stream each, delivered as a single packet.
     let mut streams = vec![stream];
@@ -397,6 +410,8 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
     }
     Ok(Box::new(Mp3Demuxer {
         input,
+        landing: None,
+        chapters,
         pending_pics,
         streams,
         metadata,
@@ -411,6 +426,7 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         frame_pos: 0,
         index: Vec::new(),
         exact: true,
+        contiguous: false,
     }))
 }
 
@@ -426,9 +442,6 @@ impl Mp3Demuxer {
             let end = self.data_end;
             let buf = self.input.peek(8 << 10)?;
             let Some(h) = MpaHeader::parse(buf).filter(|h| h.compatible(&first)) else { break };
-            if end.is_some_and(|e| pos + h.frame_size as u64 > e) {
-                return Err(Error::Eof);
-            }
             // In sync when another frame follows (or the stream ends here).
             let fs = h.frame_size;
             let at_end = buf.len() < fs + 4 || end.is_some_and(|e| pos + fs as u64 + 4 > e);
@@ -459,6 +472,9 @@ impl Mp3Demuxer {
 }
 
 impl Demuxer for Mp3Demuxer {
+    fn chapters(&self) -> &[fffmpeg_core::Chapter] {
+        &self.chapters
+    }
     fn streams(&self) -> &[Stream] {
         &self.streams
     }
@@ -470,30 +486,42 @@ impl Demuxer for Mp3Demuxer {
         if let Some(p) = self.pending_pics.pop_front() {
             return Ok(p);
         }
+        let before = self.input.tell();
         let h = self.next_header()?;
         self.note_index();
-        let pos = self.input.tell();
-        let data = match self.input.read_vec(h.frame_size) {
-            Ok(d) => d,
-            // A truncated last frame is dropped.
-            Err(Error::Eof) => return Err(Error::Eof),
-            Err(e) => return Err(e),
-        };
+        let mut pos = self.input.tell();
+        // Junk in the middle (the tags of the next file in `concat:a.mp3|b.mp3`) goes out
+        // in front of the frame behind it, as from ffmpeg's parser: a decoder drops both.
+        let mut junk = if self.contiguous { (pos - before).min(1024) } else { 0 };
+        self.contiguous = true;
+        if junk > 0 {
+            // (a pipe can only go back within what is still buffered)
+            match self.input.seek(pos - junk) {
+                Ok(()) => pos -= junk,
+                Err(_) => junk = 0,
+            }
+        }
+        // (what there is of a truncated last frame is handed out, as ffmpeg does)
+        let left = self.data_end.map_or(u64::MAX, |e| e.saturating_sub(pos));
+        let data = self.input.read_up_to((junk as usize + h.frame_size).min(left.min(1 << 20) as usize))?;
         let pts = self.sample_pos * self.scale;
         self.sample_pos += h.samples as i64;
         self.frame_pos += 1;
-        let mut duration = h.samples as i64;
+        let duration = h.samples as i64;
         let mut discard = 0u32;
-        if self.end_trim > 0 {
-            let last = match (self.data_end, self.vbr.as_ref().and_then(|v| v.frames)) {
-                (Some(end), _) => self.input.tell() + 4 > end,
+        // (ffmpeg does not know where a pipe ends and leaves the padding in)
+        if self.end_trim > 0 && !self.input.name().starts_with("pipe:") {
+            let at_end = self.data_end.map(|end| self.input.tell() + 4 > end);
+            let last = match (at_end, self.vbr.as_ref().and_then(|v| v.frames)) {
+                // (a file that was cut short has no padding at its end)
+                (Some(end), Some(frames)) if self.exact => end && self.frame_pos >= frames as u64,
+                (Some(end), _) => end,
                 (None, Some(frames)) => self.frame_pos >= frames as u64,
                 (None, None) => false,
             };
             if last {
                 let kept = (duration - self.end_trim).max(1);
                 discard = (duration - kept) as u32;
-                duration = kept;
             }
         }
         Ok(Packet {
@@ -510,7 +538,13 @@ impl Demuxer for Mp3Demuxer {
         })
     }
 
+    fn seek_landing(&self) -> Option<u64> {
+        self.landing
+    }
+
     fn seek(&mut self, ts_us: i64) -> Result<()> {
+        self.landing = None;
+        self.contiguous = false;
         if !self.input.is_seekable() {
             return Err(Error::unsupported("cannot seek in a non-seekable MPEG audio stream"));
         }
@@ -563,21 +597,34 @@ impl Demuxer for Mp3Demuxer {
             self.frame_pos = 0;
             self.sample_pos = 0;
         }
+        self.walk_to(goal)?;
+        // a copy begins with the frame at the target itself
+        let start = (self.input.tell(), self.frame_pos, self.sample_pos);
+        self.walk_to(target)?;
+        self.landing = Some(self.input.tell());
+        self.input.seek(start.0)?;
+        (self.frame_pos, self.sample_pos) = (start.1, start.2);
+        Ok(())
+    }
+}
+
+impl Mp3Demuxer {
+    /// Step over frame headers up to the frame that holds sample `goal`.
+    fn walk_to(&mut self, goal: i64) -> Result<()> {
         loop {
             let h = match self.next_header() {
                 Ok(h) => h,
-                Err(Error::Eof) => break,
+                Err(Error::Eof) => return Ok(()),
                 Err(e) => return Err(e),
             };
             self.note_index();
             if self.sample_pos + h.samples as i64 > goal {
-                break;
+                return Ok(());
             }
             self.input.skip(h.frame_size as u64)?;
             self.sample_pos += h.samples as i64;
             self.frame_pos += 1;
         }
-        Ok(())
     }
 }
 
@@ -611,6 +658,7 @@ pub struct Mp3Muxer {
     audio_index: usize,
     pic_streams: Vec<(usize, Stream)>,
     pictures: Vec<Option<id3::Picture>>,
+    chapters: Vec<fffmpeg_core::Chapter>,
     /// The ID3v2 tag is written once every picture has arrived; audio waits here.
     started: bool,
     queue: Vec<Packet>,
@@ -666,6 +714,7 @@ fn new_muxer(out: Output, opts: &Options, rich: bool) -> Result<Box<dyn Muxer>> 
         audio_index: 0,
         pic_streams: Vec::new(),
         pictures: Vec::new(),
+        chapters: Vec::new(),
         started: false,
         queue: Vec::new(),
         music_crc: 0,
@@ -754,6 +803,9 @@ impl Mp3Muxer {
 }
 
 impl Muxer for Mp3Muxer {
+    fn set_chapters(&mut self, chapters: &[fffmpeg_core::Chapter]) {
+        self.chapters = chapters.to_vec();
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         let is_audio = |s: &Stream| matches!(s.params.codec_id, CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3);
         let audio: Vec<usize> = (0..streams.len()).filter(|&i| is_audio(&streams[i])).collect();
@@ -837,7 +889,7 @@ impl Mp3Muxer {
         self.started = true;
         if self.rich && self.id3v2_version != 0 {
             let pics: Vec<id3::Picture> = self.pictures.drain(..).flatten().collect();
-            let tag = id3::build_id3v2_pictures(&self.metadata, self.id3v2_version, &pics);
+            let tag = id3::build_id3v2_with(&self.metadata, self.id3v2_version, &pics, &self.chapters);
             self.out.write(&tag)?;
         }
         for p in std::mem::take(&mut self.queue) {
@@ -1053,15 +1105,20 @@ mod tests {
         raw.truncate(raw.len() - 100); // truncated last frame
         let mut d = open(Input::from_memory(raw.clone(), "junk.mp3"), &Options::new()).unwrap();
         let packets = read_all(d.as_mut());
-        assert_eq!(packets.len(), 59);
-        for (p, f) in packets.iter().zip(&frames) {
-            assert_eq!(&p.data, f);
+        assert_eq!(packets.len(), 60);
+        assert_eq!(packets[59].data, frames[59][..frames[59].len() - 100]);
+        for (i, (p, f)) in packets[..59].iter().zip(&frames).enumerate() {
+            // (what lies between two frames comes in front of the second one, as from ffmpeg)
+            let junk = if i == 21 { 7 } else { 0 };
+            assert_eq!(&p.data[junk..], &f[..], "frame {i}");
         }
         assert!(open(Input::from_memory(vec![0u8; 5000], "zero.mp3"), &Options::new()).is_err());
         assert!(open(Input::from_memory(vec![0xffu8; 5000], "ff.mp3"), &Options::new()).is_err());
         // Non-seekable input works too.
         let mut d = open(Input::from_reader(Box::new(std::io::Cursor::new(raw)), "pipe"), &Options::new()).unwrap();
-        assert_eq!(read_all(d.as_mut()).len(), 59);
+        let piped = read_all(d.as_mut());
+        assert_eq!(piped.len(), 60);
+        assert!(piped[..59].iter().zip(&frames).all(|(p, f)| p.data.ends_with(f)));
         assert!(d.seek(0).is_err());
     }
 

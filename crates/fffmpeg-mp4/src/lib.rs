@@ -59,6 +59,7 @@ const CODECS: &[CodecId] = &[
     CodecId::WebVtt,
     CodecId::Subrip,
     CodecId::Text,
+    CodecId::BinData,
 ];
 
 /// Register everything this crate provides.
@@ -76,7 +77,6 @@ pub fn register(reg: &mut Registry) {
         muxer: Some(muxer),
         default_video: CodecId::H264,
         default_audio: CodecId::Aac,
-        default_subtitle: CodecId::MovText,
         codecs: CODECS,
         global_header: true,
         ..FormatDesc::new(name, long_name)
@@ -97,7 +97,7 @@ pub fn register(reg: &mut Registry) {
         muxer: Some(mux::create),
         default_video: CodecId::H264,
         default_audio: CodecId::Aac,
-        default_subtitle: CodecId::MovText,
+        // (no default subtitle codec, as in ffmpeg: subtitles go in when asked for)
         codecs: CODECS,
         global_header: true,
         ..FormatDesc::new("mp4", "MP4 (MPEG-4 Part 14) / QuickTime MOV")
@@ -140,7 +140,7 @@ mod tests {
         assert!(f.global_header);
         assert_eq!(
             (f.default_video, f.default_audio, f.default_subtitle),
-            (CodecId::H264, CodecId::Aac, CodecId::MovText)
+            (CodecId::H264, CodecId::Aac, CodecId::Unknown)
         );
         assert!(f.supports_codec(CodecId::Hevc) && !f.supports_codec(CodecId::Vorbis));
         let head = b"\0\0\0\x1cftypisom\0\0\x02\0isomiso2mp41\0\0\0\x08free";

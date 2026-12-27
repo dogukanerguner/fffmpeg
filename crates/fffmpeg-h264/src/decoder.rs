@@ -1525,6 +1525,7 @@ impl H264Decoder {
             key: p.idr,
             pict_type: p.pict_type,
             color: self.color,
+            chroma_loc: 1,
             sar: self.sar,
             metadata: None,
         };
@@ -1631,7 +1632,8 @@ impl Decoder for H264Decoder {
     fn receive_frame(&mut self) -> Result<Frame> {
         loop {
             match self.out.front() {
-                None if self.eof => return Err(Error::Eof),
+                // (what the last jobs ran into; no packet is left to report it)
+                None if self.eof => return Err(self.pool.as_ref().and_then(|p| p.take_error()).unwrap_or(Error::Eof)),
                 None => return Err(Error::Again),
                 Some(Output::Ready(_)) => {}
                 Some(Output::Pending(job, ..)) => {

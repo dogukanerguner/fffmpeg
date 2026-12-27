@@ -117,6 +117,12 @@ fn format_duration(ns: u64) -> String {
 }
 
 fn tag_name(key: &str) -> String {
+    // the names the specification has for them
+    match key.to_ascii_lowercase().as_str() {
+        "performer" => return "LEAD_PERFORMER".into(),
+        "track" => return "PART_NUMBER".into(),
+        _ => {}
+    }
     key.chars().map(|c| if c == ' ' { '_' } else { c.to_ascii_uppercase() }).collect()
 }
 
@@ -219,6 +225,22 @@ impl MatroskaMuxer {
         if st.disposition.forced {
             ebml::put_uint(b, id::FLAG_FORCED, 1);
         }
+        if !self.webm {
+            let d = &st.disposition;
+            for (name, flag) in [
+                ("hearing_impaired", id::FLAG_HEARING_IMPAIRED),
+                ("visual_impaired", id::FLAG_VISUAL_IMPAIRED),
+                ("comment", id::FLAG_COMMENTARY),
+            ] {
+                if d.has(name) {
+                    ebml::put_uint(b, flag, 1);
+                }
+            }
+            // a dub is what is explicitly not the original
+            if d.has("original") != d.has("dub") {
+                ebml::put_uint(b, id::FLAG_ORIGINAL, d.has("original") as u64);
+            }
+        }
         ebml::put_uint(b, id::FLAG_LACING, 0);
         if let Some(title) = st.metadata.get_ci("title").filter(|t| !t.is_empty()) {
             ebml::put_string(b, id::NAME, title);
@@ -257,7 +279,7 @@ impl MatroskaMuxer {
                 let v = ebml::begin_master(b, id::VIDEO);
                 ebml::put_uint(b, id::PIXEL_WIDTH, par.width as u64);
                 ebml::put_uint(b, id::PIXEL_HEIGHT, par.height as u64);
-                if known_progressive(par) {
+                if known_progressive(par, st.metadata.get_ci("encoder")) {
                     ebml::put_uint(b, id::FLAG_INTERLACED, 2);
                 }
                 let sar = par.sar;
@@ -300,6 +322,20 @@ impl MatroskaMuxer {
                         ebml::put_uint(b, id::DISPLAY_HEIGHT, dar.den.max(1) as u64);
                         ebml::put_uint(b, id::DISPLAY_UNIT, 3);
                     }
+                } else if !self.webm && (sar.num <= 0 || sar.den <= 0) {
+                    // unknown, which is not the same as square
+                    ebml::put_uint(b, id::DISPLAY_UNIT, 4);
+                }
+                // the rotation of the picture, counter-clockwise in -180..=180 here
+                let turn = st.metadata.get("rotate").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0);
+                if turn.rem_euclid(360) != 0 {
+                    let roll = match (-(turn as i64)).rem_euclid(360) {
+                        r if r > 180 => r - 360,
+                        r => r,
+                    };
+                    let p = ebml::begin_master(b, id::PROJECTION);
+                    ebml::put_float(b, id::PROJECTION_POSE_ROLL, roll as f64);
+                    ebml::end_master(b, p);
                 }
                 if let Some(f) = tr.desc.uncompressed_fourcc {
                     ebml::put_binary(b, id::UNCOMPRESSED_FOURCC, &f);
@@ -308,6 +344,7 @@ impl MatroskaMuxer {
                 let matrix = match c.matrix {
                     ColorMatrix::Bt709 => 1,
                     ColorMatrix::Bt601 => 5,
+                    ColorMatrix::Smpte170m => 6,
                     ColorMatrix::Bt2020 => 9,
                     ColorMatrix::Unspecified => 2,
                 };
@@ -390,7 +427,10 @@ impl MatroskaMuxer {
                 .metadata
                 .iter()
                 .filter(|(k, v)| {
-                    !v.is_empty() && !k.is_empty() && !skip_track.iter().any(|s| k.eq_ignore_ascii_case(s))
+                    *k != "rotate"
+                        && !v.is_empty()
+                        && !k.is_empty()
+                        && !skip_track.iter().any(|s| k.eq_ignore_ascii_case(s))
                 })
                 .collect();
             if tags.is_empty() && self.live {
@@ -484,9 +524,9 @@ impl MatroskaMuxer {
             ebml::put_uint(&mut b, id::EDITION_FLAG_DEFAULT, 1);
             for (i, ch) in self.chapters.iter().enumerate() {
                 let a = ebml::begin_master(&mut b, id::CHAPTER_ATOM);
-                ebml::put_uint(&mut b, id::CHAPTER_UID, splitmix64(0xC4A9 + i as u64) | 1);
+                ebml::put_uint(&mut b, id::CHAPTER_UID, i as u64 + 1);
                 ebml::put_uint(&mut b, id::CHAPTER_TIME_START, (ch.start_us.max(0) as u64).saturating_mul(1000));
-                if ch.end_us > ch.start_us {
+                if ch.end_us >= ch.start_us {
                     ebml::put_uint(&mut b, id::CHAPTER_TIME_END, (ch.end_us.max(0) as u64).saturating_mul(1000));
                 }
                 if !ch.title.is_empty() {
@@ -661,7 +701,10 @@ impl MatroskaMuxer {
         }
         let dur = if pkt.duration > 0 { rescale(pkt.duration, pkt.time_base, tb).clamp(0, i64::MAX / 4) } else { 0 };
         let ticks = Self::packet_ticks(pkt, tr, self.scale, &mut self.ts_shift);
-        if dur == 0 && tr.media != MediaType::Video {
+        if pkt.duration > 0 || tr.codec.is_pcm() {
+            // known, if only to be less than a tick
+            tr.fallback_dur = 0;
+        } else if tr.media != MediaType::Video {
             if let Some(prev) = tr.prev_ticks {
                 tr.fallback_dur = (ticks - prev).max(0);
             }
@@ -922,6 +965,9 @@ impl HeadBuf<'_> {
 }
 
 impl Muxer for MatroskaMuxer {
+    fn time_base(&self, _stream: usize) -> Option<Rational> {
+        Some(self.tb)
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         if !self.tracks.is_empty() || self.header_written {
             return Err(Error::arg("matroska: write_header called twice"));
@@ -1161,7 +1207,7 @@ mod tests {
 /// Whether the stream is certainly progressive, which ffmpeg records as `FlagInterlaced = 2`
 /// (ffprobe: `field_order=progressive`). Codecs that may carry fields say nothing unless
 /// their headers rule it out.
-fn known_progressive(par: &fffmpeg_core::CodecParameters) -> bool {
+fn known_progressive(par: &fffmpeg_core::CodecParameters, encoder: Option<&str>) -> bool {
     match par.codec_id {
         CodecId::H264 => {
             let sps = if fffmpeg_core::h26x::is_mp4_extradata(&par.extradata) {
@@ -1171,6 +1217,8 @@ fn known_progressive(par: &fffmpeg_core::CodecParameters) -> bool {
             };
             sps.and_then(|s| fffmpeg_core::h26x::parse_h264_sps(&s).ok()).map_or(false, |i| i.frame_mbs_only)
         }
+        // encoded, not copied out of a container that says nothing
+        CodecId::Mjpeg => encoder.is_some(),
         CodecId::Vp8
         | CodecId::Vp9
         | CodecId::Av1

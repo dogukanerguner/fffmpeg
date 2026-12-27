@@ -565,6 +565,9 @@ impl VideoFilter for Idet {
         self.step(Some(frame), out);
         Ok(())
     }
+    fn abandon(&mut self) {
+        self.cur = None;
+    }
     fn flush(&mut self, out: &mut Vec<VideoFrame>) -> Result<()> {
         self.step(None, out);
         Ok(())

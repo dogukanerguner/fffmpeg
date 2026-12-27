@@ -51,6 +51,62 @@ fn raw_video_tag(pix_fmt: &str) -> u32 {
     u32::from_le_bytes(*tag)
 }
 
+/// The codec tag ffmpeg shows for a stream of an output: the one its muxer stores, 0 where
+/// the container has none.
+pub fn output_tag(format: &str, s: &super::info::StreamInfo, own: u32) -> u32 {
+    use CodecId::*;
+    let cc = |t: &[u8; 4]| u32::from_le_bytes(*t);
+    let riff = matches!(format, "matroska" | "avi" | "wav" | "nut" | "asf");
+    if matches!(format, "webm" | "null") {
+        return 0;
+    }
+    match (format, s.codec_id) {
+        ("mp4" | "mov" | "ipod" | "3gp", H264) => cc(b"avc1"),
+        ("mp4" | "mov" | "ipod" | "3gp", Hevc) if own != cc(b"hvc1") => cc(b"hev1"),
+        ("mp4" | "mov" | "ipod" | "3gp", Aac | Mpeg4) => {
+            cc(if s.media == MediaType::Audio { b"mp4a" } else { b"mp4v" })
+        }
+        ("mp4" | "ipod", Mp3) => cc(b"mp4a"),
+        ("mov", Mp3) => cc(b".mp3"),
+        ("mov", Mjpeg) => cc(b"jpeg"),
+        ("mp4", Mjpeg) => cc(b"mp4v"),
+        ("mov", PcmS16le) => cc(b"sowt"),
+        ("mov", PcmS24le) => cc(b"in24"),
+        ("mp4", PcmS16le | PcmS24le | PcmS32le) => cc(b"ipcm"),
+        ("mp4", Opus) => cc(b"Opus"),
+        ("mp4" | "mov", Vp9) => cc(b"vp09"),
+        ("mp4" | "mov", Av1) => cc(b"av01"),
+        ("mp4" | "mov" | "ipod", MovText) => cc(if format == "mov" { b"text" } else { b"tx3g" }),
+        ("flv", H264) => 7,
+        ("flv", Aac) => 10,
+        ("flv", Mp3) => 2,
+        ("aiff", PcmS16be) => cc(b"NONE"),
+        ("caf", c) if c.is_pcm() => cc(b"lpcm"),
+        ("rawvideo" | "nut", RawVideo) => raw_video_tag(s.pix_fmt.as_deref().unwrap_or("")),
+        // a tag brought along stays where the container has no list of its own
+        ("mpegts", _) => own,
+        _ if !riff => 0,
+        (_, H264) if own != 0 => own,
+        (_, H264) => cc(b"H264"),
+        (_, Mjpeg) => cc(b"MJPG"),
+        ("asf", Mpeg4) => cc(b"M4S2"),
+        (_, Mpeg4) => cc(b"FMP4"),
+        (_, Vp8) => cc(b"VP80"),
+        (_, Vp9) => cc(b"VP90"),
+        (_, Aac) => 0xff,
+        (_, Mp3) => 0x55,
+        (_, Mp2) => 0x50,
+        (_, Ac3) => 0x2000,
+        (_, Flac) => 0xf1ac,
+        (_, PcmAlaw) => 6,
+        (_, PcmMulaw) => 7,
+        ("nut", c) if c.is_pcm() => 0,
+        (_, PcmU8 | PcmS16le | PcmS24le | PcmS32le) => 1,
+        (_, PcmF32le | PcmF64le) => 3,
+        _ => 0,
+    }
+}
+
 /// Headerless PCM: `-sample_rate` and `-ch_layout` are the demuxer's, `-ar` only reaches the
 /// decoder, so with `-ar` alone ffprobe shows that rate over a 44100 Hz time base and
 /// derives the length from the bit rate.
@@ -120,6 +176,7 @@ pub fn apply(
     scan: Option<&Scan>,
     options: &fffmpeg_core::Options,
 ) {
+    media.streams.iter_mut().for_each(display_matrix);
     let path = url.strip_prefix("file:").unwrap_or(url);
     match format.name {
         "mp3" => {
@@ -139,7 +196,12 @@ pub fn apply(
                 }
             }
         }
-        "ogg" => ogg(media, streams),
+        "ogg" => {
+            ogg(media, streams);
+            for (i, c) in media.chapters.iter_mut().enumerate() {
+                retime_chapter(c, i as i64, Rational::new(1, 1000));
+            }
+        }
         "mp4" | "mov" => mov(media, path, format, scan),
         "matroska" | "webm" => matroska(media, scan, path),
         "mpegts" => mpegts(media, path, scan),
@@ -224,6 +286,19 @@ pub fn apply(
             }
         }
         _ => {}
+    }
+    // Cover pictures have the frame rate of their clock, and last as long as the file.
+    let length = media.format.duration;
+    for s in &mut media.streams {
+        if s.disposition & super::info::DISP_ATTACHED_PIC != 0 && s.time_base.is_valid() {
+            s.nb_frames = None;
+            if s.r_frame_rate.num == 0 {
+                s.r_frame_rate = Rational::new(s.time_base.den, s.time_base.num);
+            }
+            if s.duration_ts.is_none() {
+                s.duration_ts = length.map(|us| rescale(us, s.time_base.den, s.time_base.num * 1_000_000));
+            }
+        }
     }
 }
 
@@ -322,6 +397,9 @@ fn mp3_header(h: &[u8]) -> Option<Mp3Head> {
 
 /// Returns whether the duration had to be estimated from the bit rate.
 fn mp3(media: &mut Media, path: &str) -> bool {
+    for (i, c) in media.chapters.iter_mut().enumerate() {
+        retime_chapter(c, i as i64, Rational::new(1, 1000));
+    }
     let size = media.format.size.unwrap_or(0) as i64;
     let Some(s) = media.streams.first_mut() else { return false };
     let tb = Rational::new(1, 14_112_000);
@@ -501,6 +579,24 @@ fn ogg(media: &mut Media, streams: &[Stream]) {
 // ---------------------------------------------------------------------------------------
 // MOV / MP4
 
+/// A stream's rotation (which demuxers report as a `rotate` entry) as a display matrix.
+fn display_matrix(s: &mut StreamInfo) {
+    if let Some(i) = s.tags.iter().position(|(k, _)| k == "rotate") {
+        let rot = s.tags.remove(i).1.parse::<i32>();
+        let Ok(rot) = rot else { return };
+        let one = 1 << 16;
+        let m = match rot.rem_euclid(360) {
+            90 => Some([0, one, 0, -one, 0, 0, 0, 0, 1 << 30]),
+            180 => Some([-one, 0, 0, 0, -one, 0, 0, 0, 1 << 30]),
+            270 => Some([0, -one, 0, one, 0, 0, 0, 0, 1 << 30]),
+            _ => None,
+        };
+        if let Some(m) = m {
+            s.side_data.push(SideData::DisplayMatrix(m));
+        }
+    }
+}
+
 fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) {
     let movie = mp4meta::read(path);
     for (i, s) in media.streams.iter_mut().enumerate() {
@@ -515,22 +611,20 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) 
                 }
             }
         }
-        if let Some(rot) = remove_tag(&mut s.tags, "rotate").and_then(|r| r.parse::<i32>().ok()) {
-            let one = 1 << 16;
-            let m = match rot.rem_euclid(360) {
-                90 => Some([0, one, 0, -one, 0, 0, 0, 0, 1 << 30]),
-                180 => Some([-one, 0, 0, 0, -one, 0, 0, 0, 1 << 30]),
-                270 => Some([0, -one, 0, one, 0, 0, 0, 0, 1 << 30]),
-                _ => None,
-            };
-            if let Some(m) = m {
-                s.side_data.push(SideData::DisplayMatrix(m));
-            }
-        }
         let Some(t) = movie.as_ref().and_then(|m| m.tracks.iter().find(|t| Some(t.id as u64) == s.id)) else {
             continue;
         };
         let quicktime = movie.as_ref().is_some_and(|m| m.quicktime);
+        if let (None, MediaType::Video, Some(f)) = (s.field_order, s.media, t.fields) {
+            s.field_order = match f {
+                (1, _) => Some("progressive"),
+                (2, 1) => Some("tt"),
+                (2, 6) => Some("bb"),
+                (2, 9) => Some("tb"),
+                (2, 14) => Some("bt"),
+                _ => None,
+            };
+        }
         // ffmpeg's order: language, handler_name, vendor_id, encoder, then the rest
         let mut tags = Vec::new();
         remove_tag(&mut s.tags, "creation_time");

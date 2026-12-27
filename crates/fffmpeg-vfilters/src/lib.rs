@@ -3,7 +3,6 @@ use fffmpeg_core::registry::MakeFilterFn;
 use fffmpeg_core::{FilterDesc, Registry};
 
 pub mod color;
-mod fast;
 pub mod geom;
 pub mod multi;
 pub mod resample;
@@ -67,6 +66,7 @@ pub fn register(reg: &mut Registry) {
         "Pick one continuous section from the input, drop the rest.",
     );
     add(reg, "select", "V->N", &["expr"], timing::make_select, "Select video frames to pass in output.");
+    add(reg, "aselect", "A->N", &["expr"], timing::make_aselect, "Select audio frames to pass in output.");
     add(reg, "framestep", "V->V", &["step"], timing::make_framestep, "Select one frame every N frames.");
     add(reg, "loop", "V->V", &["loop", "size", "start"], timing::make_loop, "Loop video frames.");
     add(reg, "reverse", "V->V", &[], timing::make_reverse, "Reverse a clip.");

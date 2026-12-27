@@ -3,7 +3,9 @@ use fffmpeg_core::expr::Expr;
 use fffmpeg_core::flog;
 use fffmpeg_core::pixconv;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
-use fffmpeg_core::{AudioData, Error, Frame, MediaType, PixelFormat, Registry, Result, SampleFormat};
+use fffmpeg_core::{
+    AudioData, ColorInfo, ColorRange, Error, Frame, MediaType, PixelFormat, Registry, Result, SampleFormat,
+};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -14,6 +16,12 @@ pub struct ParsedFilter {
     pub args: String,
     pub in_labels: Vec<String>,
     pub out_labels: Vec<String>,
+}
+
+/// The description from the chain that holds position `at` on, for a message about it.
+fn chain_start(s: &[char], at: usize) -> String {
+    let start = s[..at].iter().rposition(|&c| c == ';').map_or(0, |p| p + 1);
+    s[start..].iter().collect()
 }
 
 /// Parse a filtergraph description into chains of filters.
@@ -36,7 +44,13 @@ pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
             if *i < s.len() && s[*i] == '[' {
                 let start = *i + 1;
                 let Some(end) = s[start..].iter().position(|&c| c == ']') else {
-                    return Err(Error::arg(format!("unterminated '[' in filtergraph '{desc}'")));
+                    let (c, open) = (crate::fail::ctx("AVFilterGraph"), s[start - 1..].iter().collect::<String>());
+                    let chain = chain_start(&s, start - 1);
+                    return Err(Error::arg(format!(
+                        "{c} Mismatched '[' found in the following: \"{open}\".\n\
+                         {c} Error parsing a filter description around: \n\
+                         {c} Error parsing filterchain '{chain}' around: "
+                    )));
                 };
                 labels.push(s[start..start + end].iter().collect::<String>().trim().to_string());
                 *i = start + end + 1;
@@ -62,7 +76,7 @@ pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
             name.truncate(at);
         }
         if name.is_empty() {
-            return Err(Error::arg(format!("missing filter name in filtergraph '{desc}'")));
+            return Err(Error::not_found("no such filter: ''"));
         }
         skip_ws(&mut i);
         let mut args = String::new();
@@ -102,14 +116,24 @@ pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
                 i += 1;
                 chains.push(std::mem::take(&mut chain));
             }
-            c => return Err(Error::arg(format!("unexpected '{c}' in filtergraph '{desc}'"))),
+            _ => {
+                let c = crate::fail::ctx("AVFilterGraph");
+                let (chain, rest) = (chain_start(&s, i), s[i..].iter().collect::<String>());
+                return Err(Error::arg(format!(
+                    "{c} Trailing garbage after a filter: {rest}\n\
+                     {c} Error parsing filterchain '{chain}' around: {rest}"
+                )));
+            }
         }
     }
     if !chain.is_empty() {
         chains.push(chain);
     }
     if chains.is_empty() {
-        return Err(Error::arg("empty filtergraph"));
+        return Err(Error::arg(format!(
+            "{} No filters specified in the graph description",
+            crate::fail::ctx("AVFilterGraph")
+        )));
     }
     Ok(chains)
 }
@@ -127,6 +151,12 @@ struct Node {
     in_media: Vec<MediaType>,
     out_media: Vec<MediaType>,
     in_info: Vec<Option<LinkInfo>>,
+    /// What the links carry before the conversion to `in_info`.
+    fed: Vec<Option<LinkInfo>>,
+    /// The colour range the pictures of a pad are converted to.
+    in_range: Vec<Option<ColorRange>>,
+    /// The scalers in front of this node were asked for full range already.
+    asked_range: bool,
     in_connected: Vec<bool>,
     in_eof: Vec<bool>,
     out_links: Vec<Target>,
@@ -416,6 +446,8 @@ fn in_ctx<R>(ctx: &Arc<str>, f: impl FnOnce() -> R) -> R {
 /// An unconnected input pad of the graph.
 pub struct GraphInput {
     pub label: Option<String>,
+    /// How ffmpeg's messages name the pad.
+    pub pad_name: String,
     pub media: MediaType,
     target: Target,
     info: Option<LinkInfo>,
@@ -425,11 +457,15 @@ pub struct GraphInput {
 /// An unconnected output pad of the graph.
 pub struct GraphOutput {
     pub label: Option<String>,
+    /// The filter it belongs to, and which of its outputs it is.
+    pub from: (String, usize),
     pub media: MediaType,
     /// Format of the frames delivered on this output; valid after `configure`.
     pub info: Option<LinkInfo>,
     /// Restrict the pixel format of this output (encoder constraint).
     pub accept: Option<Vec<PixelFormat>>,
+    /// YUV pictures leave this output in full range (`-pix_fmt yuvj420p`).
+    pub full_range: bool,
     pub eof: bool,
     /// Set by the consumer when it wants no more frames.
     pub closed: bool,
@@ -555,10 +591,65 @@ fn frame_secs(f: &Frame) -> Option<f64> {
     f.pts().map(|p| p as f64 * f.time_base().as_f64())
 }
 
+/// The options of ffmpeg's filters in their order, one filter to a line:
+/// `name option option/alias ...`.
+const FILTER_OPTIONS: &str = include_str!("filter_options.txt");
+
+fn filter_options(filter: &str) -> Option<impl Iterator<Item = &'static str>> {
+    let mut lines = FILTER_OPTIONS.lines().map(|l| l.split(' '));
+    lines.find_map(|mut l| (l.next() == Some(filter)).then_some(l))
+}
+
+/// What arguments without a name stand for, one after the other: ffmpeg's order, with the
+/// spelling the filter here knows where it says so (`known`).
+fn positional_names(filter: &str, known: &'static [&'static str]) -> Vec<&'static str> {
+    match filter_options(filter) {
+        Some(all) => all
+            .map(|group| group.split('/').find(|n| known.contains(n)).or(group.split('/').next()).unwrap_or(group))
+            .collect(),
+        None => known.to_vec(),
+    }
+}
+
+/// An option the filter did not ask for: an error, as in ffmpeg, unless ffmpeg's filter has
+/// it. Then it is something missing here, which must not pass in silence either.
+fn check_options(filter: &str, opts: &fffmpeg_core::Options, read: &[String]) -> Result<()> {
+    let given: Vec<String> = opts.iter().map(|(k, _)| k.to_string()).collect();
+    let unread = given.iter().filter(|k| !read.contains(k));
+    for key in unread {
+        let Some(mut known) = filter_options(filter) else { continue };
+        if !known.any(|group| group.split('/').any(|k| k == key)) {
+            return Err(Error::not_found(format!(
+                "{} Error applying option '{key}' to filter '{filter}': Option not found",
+                crate::fail::ctx("fc#-1")
+            )));
+        }
+        crate::log_warn!("Option '{key}' of filter '{filter}' is not implemented: it is ignored.");
+    }
+    Ok(())
+}
+
+/// Arguments without a name need a filter that has names for them: ffmpeg finds that out
+/// before it looks whether there is such a filter.
+pub(crate) fn unnamed_option(graph: &str, pf: &ParsedFilter, positional: Option<&[&str]>) -> Option<Error> {
+    let first = pf.args.split(':').next().unwrap_or("");
+    if first.is_empty() || first.contains('=') || !positional.map_or(true, |p| p.is_empty()) {
+        return None;
+    }
+    let rest = graph.split_once(&format!("{}={}", pf.name, pf.args)).map_or("", |(_, r)| r);
+    let c = crate::fail::ctx("AVFilterGraph");
+    Some(Error::arg(format!(
+        "{c} No option name near '{}'\n{c} Error parsing a filter description around: {rest}\n{c} Error parsing \
+         filterchain '{graph}' around: {rest}",
+        pf.args
+    )))
+}
+
 impl Graph {
     /// Build an (unconfigured) graph from a description.
     pub fn parse(desc: &str, reg: &Registry) -> Result<Graph> {
         let chains = parse_graph(desc)?;
+        let whole = desc;
         let mut g = Graph {
             nodes: Vec::new(),
             inputs: Vec::new(),
@@ -582,9 +673,15 @@ impl Graph {
             // output pads of the previous filter in this chain that are still free
             let mut prev_free: Vec<(usize, usize)> = Vec::new();
             for (ci, pf) in chain.iter().enumerate() {
-                let desc =
-                    reg.filter(&pf.name).ok_or_else(|| Error::not_found(format!("no such filter: '{}'", pf.name)))?;
-                let mut opts = fffmpeg_core::registry::parse_filter_args(&pf.args, desc.positional);
+                let desc = reg.filter(&pf.name).ok_or_else(|| {
+                    unnamed_option(whole, pf, None)
+                        .unwrap_or_else(|| Error::not_found(format!("no such filter: '{}'", pf.name)))
+                })?;
+                let positional = positional_names(&pf.name, desc.positional);
+                if let Some(e) = unnamed_option(whole, pf, Some(&positional)) {
+                    return Err(e);
+                }
+                let mut opts = fffmpeg_core::registry::parse_filter_args(&pf.args, &positional);
                 // timeline editing is the graph's business
                 let enable = match opts.remove("enable") {
                     Some(e) => {
@@ -600,7 +697,11 @@ impl Graph {
                     }
                     None => None,
                 };
-                let filter = (desc.make)(&opts).map_err(|e| match e {
+                let (filter, read) = fffmpeg_core::options::record_options(|| (desc.make)(&opts));
+                if let Some(read) = read {
+                    check_options(&pf.name, &opts, &read)?;
+                }
+                let filter = filter.map_err(|e| match e {
                     Error::NotFound(m) => Error::NotFound(m),
                     other => Error::arg(format!("filter '{}': {}", pf.name, other)),
                 })?;
@@ -627,6 +728,9 @@ impl Graph {
                     name: pf.name.clone(),
                     filter,
                     in_info: vec![None; in_media.len()],
+                    fed: vec![None; in_media.len()],
+                    in_range: vec![None; in_media.len()],
+                    asked_range: false,
                     in_connected: vec![false; in_media.len()],
                     in_eof: vec![false; in_media.len()],
                     out_links: vec![Target::None; out_media.len()],
@@ -682,6 +786,7 @@ impl Graph {
             g.nodes[node].in_connected[pad] = true;
             g.inputs.push(GraphInput {
                 label: Some(label),
+                pad_name: String::new(),
                 media: g.nodes[node].in_media[pad],
                 target: Target::Node(node, pad),
                 info: None,
@@ -692,6 +797,11 @@ impl Graph {
             g.nodes[node].in_connected[pad] = true;
             g.inputs.push(GraphInput {
                 label: None,
+                pad_name: match (g.nodes[node].in_media.len(), g.nodes[node].name.as_str()) {
+                    (1, name) => format!("{name}:default"),
+                    (_, "overlay") => ["main", "overlay"][pad.min(1)].to_string(),
+                    (_, name) => name.to_string(),
+                },
                 media: g.nodes[node].in_media[pad],
                 target: Target::Node(node, pad),
                 info: None,
@@ -703,9 +813,18 @@ impl Graph {
             g.nodes[node].out_links[pad] = Target::Output(oi);
             g.outputs.push(GraphOutput {
                 label: Some(label),
+                from: (
+                    // (a filter with one output is shown with the name of its pad)
+                    match g.nodes[node].out_media.len() {
+                        1 => format!("{}:default", g.nodes[node].name),
+                        _ => g.nodes[node].name.clone(),
+                    },
+                    pad,
+                ),
                 media: g.nodes[node].out_media[pad],
                 info: None,
                 accept: None,
+                full_range: false,
                 eof: false,
                 closed: false,
             });
@@ -715,9 +834,18 @@ impl Graph {
             g.nodes[node].out_links[pad] = Target::Output(oi);
             g.outputs.push(GraphOutput {
                 label: None,
+                from: (
+                    // (a filter with one output is shown with the name of its pad)
+                    match g.nodes[node].out_media.len() {
+                        1 => format!("{}:default", g.nodes[node].name),
+                        _ => g.nodes[node].name.clone(),
+                    },
+                    pad,
+                ),
                 media: g.nodes[node].out_media[pad],
                 info: None,
                 accept: None,
+                full_range: false,
                 eof: false,
                 closed: false,
             });
@@ -737,6 +865,34 @@ impl Graph {
         }
         self.nodes[from].out_links[from_pad] = Target::Node(to, to_pad);
         self.nodes[to].in_connected[to_pad] = true;
+        Ok(())
+    }
+
+    /// Put a chain of filters behind output `o`: what the options of an output file
+    /// (`-s`, `-ar`, ...) ask for on top of a `-filter_complex`.
+    pub fn extend_output(&mut self, o: usize, desc: &str, reg: &Registry) -> Result<()> {
+        let tail = Graph::parse(desc, reg)?;
+        let (&[Target::Node(first, pad)], 1) =
+            (tail.inputs.iter().map(|i| i.target).collect::<Vec<_>>().as_slice(), tail.outputs.len())
+        else {
+            return Err(Error::arg(format!("'{desc}' is not a simple chain of filters")));
+        };
+        let base = self.nodes.len();
+        for mut n in tail.nodes {
+            for t in &mut n.out_links {
+                *t = match *t {
+                    Target::Node(i, p) => Target::Node(base + i, p),
+                    Target::Output(_) => Target::Output(o),
+                    Target::None => Target::None,
+                };
+            }
+            self.nodes.push(n);
+        }
+        for t in self.nodes[..base].iter_mut().flat_map(|n| n.out_links.iter_mut()) {
+            if matches!(t, Target::Output(x) if *x == o) {
+                *t = Target::Node(base + first, pad);
+            }
+        }
         Ok(())
     }
 
@@ -761,6 +917,7 @@ impl Graph {
         self.inputs.len() == 1
             && self.outputs.len() == 1
             && self.outputs[0].accept.is_none()
+            && !self.outputs[0].full_range
             && self.nodes.iter().all(|n| n.name == "null")
     }
 
@@ -783,6 +940,7 @@ impl Graph {
         match target {
             Target::None => {}
             Target::Node(n, pad) => {
+                self.nodes[n].fed[pad] = Some(info.clone());
                 if info.media == MediaType::Video {
                     if let Some(acc) = self.nodes[n].filter.accepted_pix_fmts(pad) {
                         info.pix_fmt = choose_pix_fmt(info.pix_fmt, &acc);
@@ -794,6 +952,9 @@ impl Graph {
                 if info.media == MediaType::Video {
                     if let Some(acc) = &self.outputs[o].accept {
                         info.pix_fmt = choose_pix_fmt(info.pix_fmt, acc);
+                    }
+                    if self.outputs[o].full_range && info.pix_fmt.is_yuv() {
+                        info.color.range = ColorRange::Full;
                     }
                 }
                 self.outputs[o].info = Some(info);
@@ -838,7 +999,7 @@ impl Graph {
                 if self.nodes[i].configured || self.nodes[i].in_info.iter().any(|x| x.is_none()) {
                     continue;
                 }
-                if self.insert_audio_converters(i)? {
+                if self.insert_audio_converters(i)? || self.unify_ranges(i) {
                     progress = true;
                     continue;
                 }
@@ -875,6 +1036,9 @@ impl Graph {
     /// at a link further down and every filter in between takes the new format too,
     /// the node is asked to deliver that format itself.
     fn negotiate_pix_fmt(&mut self, i: usize, infos: &[LinkInfo]) {
+        if let Some(can) = self.nodes[i].filter.source_pix_fmts().filter(|_| infos.is_empty()) {
+            return self.negotiate_source(i, can);
+        }
         let node = &self.nodes[i];
         if infos.len() != 1 || infos[0].media != MediaType::Video || node.out_links.len() != 1 {
             return;
@@ -882,7 +1046,11 @@ impl Graph {
         let have = infos[0].pix_fmt;
         let mut between: Vec<(usize, usize)> = Vec::new();
         let mut t = node.out_links[0];
+        let mut full = false;
         let want = loop {
+            if let Target::Output(o) = t {
+                full = self.outputs[o].full_range;
+            }
             let accept: Option<Vec<PixelFormat>> = match t {
                 Target::None => return,
                 Target::Output(o) => self.outputs[o].accept.clone(),
@@ -902,6 +1070,7 @@ impl Graph {
                     between.push((n, pad));
                     t = self.nodes[n].out_links[0];
                 }
+                _ if full => break have,
                 _ => return,
             }
         };
@@ -909,8 +1078,173 @@ impl Graph {
             .iter()
             .all(|&(n, pad)| self.nodes[n].filter.accepted_pix_fmts(pad).is_none_or(|a| a.contains(&want)));
         if passes {
-            self.nodes[i].filter.negotiate_output_pix_fmt(have, want);
+            if full && want.is_yuv() {
+                self.nodes[i].filter.negotiate_full_range();
+            }
+            if want != have {
+                self.nodes[i].filter.negotiate_output_pix_fmt(have, want);
+            }
         }
+    }
+
+    /// Pick the format of a source that can draw in any of `can`: the first one that every
+    /// filter takes up to the next scaler or the next filter with several inputs.
+    fn negotiate_source(&mut self, i: usize, mut can: Vec<PixelFormat>) {
+        let Some(&have) = can.first() else { return };
+        let Some(&(mut t)) = self.nodes[i].out_links.first() else { return };
+        for _ in 0..64 {
+            let accept = match t {
+                Target::None => None,
+                Target::Output(o) => self.outputs[o].accept.clone(),
+                Target::Node(n, pad) => self.nodes[n].filter.accepted_pix_fmts(pad),
+            };
+            if let Some(acc) = accept {
+                let both: Vec<PixelFormat> = can.iter().copied().filter(|f| acc.contains(f)).collect();
+                if both.is_empty() {
+                    break;
+                }
+                can = both;
+            }
+            match t {
+                Target::Node(n, _)
+                    if self.nodes[n].out_links.len() == 1
+                        && self.nodes[n].in_media.len() == 1
+                        && self.nodes[n].name != "scale" =>
+                {
+                    t = self.nodes[n].out_links[0];
+                }
+                _ => break,
+            }
+        }
+        if can[0] != have {
+            self.nodes[i].filter.negotiate_output_pix_fmt(have, can[0]);
+        }
+    }
+
+    /// The pixel format that pictures in `have` are converted to behind node `i`.
+    fn wanted_behind(&self, i: usize, have: PixelFormat) -> PixelFormat {
+        let mut t = self.nodes[i].out_links.first().copied().unwrap_or(Target::None);
+        for _ in 0..64 {
+            let accept = match t {
+                Target::None => None,
+                Target::Output(o) => self.outputs[o].accept.clone(),
+                Target::Node(n, pad) => self.nodes[n].filter.accepted_pix_fmts(pad),
+            };
+            if let Some(f) = accept.map(|a| choose_pix_fmt(have, &a)).filter(|f| *f != have) {
+                return f;
+            }
+            match t {
+                Target::Node(n, _) if self.nodes[n].out_links.len() == 1 && self.nodes[n].name != "scale" => {
+                    t = self.nodes[n].out_links[0];
+                }
+                _ => break,
+            }
+        }
+        have
+    }
+
+    /// The scaler that the pictures on input `pad` of node `n` come out of (through filters
+    /// with one input), and the nodes between: their range is the scaler's to choose.
+    fn scaler_before(&self, n: usize, pad: usize) -> Option<Vec<usize>> {
+        let mut t = Target::Node(n, pad);
+        let mut chain = Vec::new();
+        while chain.len() < 64 {
+            let (from, node) = self.nodes.iter().enumerate().find(|(_, x)| x.out_links.contains(&t))?;
+            chain.push(from);
+            if node.name == "scale" {
+                return (node.out_links.len() == 1).then_some(chain);
+            }
+            if node.in_media.len() != 1 || node.out_links.len() != 1 {
+                return None;
+            }
+            t = Target::Node(from, 0);
+        }
+        None
+    }
+
+    /// ffmpeg's colour range negotiation for a filter with several video inputs: they
+    /// come in one range, that of the first YUV input that has a say in it (full range
+    /// wins among pictures from scalers), and the others are converted. Without it a
+    /// JPEG next to a video would show wrong levels. True when nodes in front of this
+    /// one have to be configured again.
+    fn unify_ranges(&mut self, i: usize) -> bool {
+        let node = &self.nodes[i];
+        let pads: Vec<usize> = (0..node.in_media.len()).filter(|p| node.in_media[*p] == MediaType::Video).collect();
+        if pads.len() < 2 || matches!(node.name.as_str(), "alphamerge" | "paletteuse") {
+            return false;
+        }
+        let info = |v: &[Option<LinkInfo>], p: usize| v.get(p).cloned().flatten();
+        let yuv = |p: usize| info(&node.fed, p).filter(|l| l.pix_fmt.is_yuv());
+        if !pads.iter().any(|p| yuv(*p).is_some_and(|l| l.color.is_full())) {
+            // what is not marked joins what is: all of it is limited range then
+            let range = |p: usize| yuv(p).map(|l| l.color.range);
+            if pads.iter().any(|p| range(*p) == Some(ColorRange::Limited)) {
+                let open: Vec<usize> =
+                    pads.iter().copied().filter(|p| range(*p) == Some(ColorRange::Unspecified)).collect();
+                for p in open {
+                    self.nodes[i].in_range[p] = Some(ColorRange::Limited);
+                    if let Some(l) = &mut self.nodes[i].in_info[p] {
+                        l.color.range = ColorRange::Limited;
+                    }
+                }
+            }
+            return false;
+        }
+        let open: Vec<Option<Vec<usize>>> = pads.iter().map(|p| self.scaler_before(i, *p)).collect();
+        let full = match pads.iter().zip(&open).find(|(p, o)| o.is_none() && yuv(**p).is_some()) {
+            Some((p, _)) => yuv(*p).is_some_and(|l| l.color.is_full()),
+            None => true,
+        };
+        let first = info(&node.in_info, pads[0])
+            .map(|l| if l.pix_fmt.is_yuv() { l.pix_fmt } else { self.wanted_behind(i, l.pix_fmt) })
+            .filter(|f| f.is_yuv());
+        let mut todo = Vec::new();
+        for (&p, chain) in pads.iter().zip(open) {
+            let (Some(have), Some(want)) = (info(&node.fed, p), info(&node.in_info, p)) else { continue };
+            let to = match (have.pix_fmt.is_yuv(), want.pix_fmt.is_yuv()) {
+                (true, true) if have.color.is_full() != full => want.pix_fmt,
+                (false, true) if full && !have.pix_fmt.is_gray() => want.pix_fmt,
+                (false, false) if full && have.pix_fmt.is_rgb() => match (first, node.filter.accepted_pix_fmts(p)) {
+                    (Some(f), Some(a)) if a.contains(&f) => f,
+                    (Some(f), None) => f,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            todo.push((p, have.pix_fmt, to, chain));
+        }
+        if full && !self.nodes[i].asked_range {
+            self.nodes[i].asked_range = true;
+            let mut again = false;
+            for (p, have, to, chain) in &todo {
+                let Some(chain) = chain else { continue };
+                let scaler = &mut self.nodes[*chain.last().expect("a chain ends with its scaler")];
+                scaler.filter.negotiate_full_range();
+                if have != to {
+                    scaler.filter.negotiate_output_pix_fmt(*have, *to);
+                }
+                for &n in chain {
+                    self.nodes[n].configured = false;
+                    if n != chain[chain.len() - 1] {
+                        self.nodes[n].in_info = vec![None];
+                    }
+                }
+                self.nodes[i].in_info[*p] = None;
+                again = true;
+            }
+            if again {
+                return true;
+            }
+        }
+        let range = if full { ColorRange::Full } else { ColorRange::Limited };
+        for (p, _, to, _) in todo {
+            self.nodes[i].in_range[p] = Some(range);
+            if let Some(l) = &mut self.nodes[i].in_info[p] {
+                l.pix_fmt = to;
+                l.color.range = range;
+            }
+        }
+        false
     }
 
     /// ffmpeg's format negotiation for a filter with several audio inputs: where an
@@ -955,55 +1289,69 @@ impl Graph {
             let desc = self.aresample.clone().expect("checked above");
             let opts = fffmpeg_core::registry::parse_filter_args(&args, desc.positional);
             let filter = (desc.make)(&opts)?;
-            let new = self.nodes.len();
-            let target = Target::Node(i, pad);
-            let name = format!("auto_aresample_{}", self.auto_inserted);
-            flog::log(
-                flog::VERBOSE,
-                &self.nodes[i].name,
-                &format!(
-                    "auto-inserting filter '{name}' in front of input {pad} of the filter '{}'",
-                    self.nodes[i].name
-                ),
-            );
-            // whoever fed the pad now feeds the converter
-            for node in &mut self.nodes {
-                for l in &mut node.out_links {
-                    if *l == target {
-                        *l = Target::Node(new, 0);
-                    }
-                }
-            }
-            for inp in &mut self.inputs {
-                if inp.target == target {
-                    inp.target = Target::Node(new, 0);
-                }
-            }
-            self.nodes.push(Node {
-                name: "aresample".to_string(),
-                filter,
-                in_media: vec![MediaType::Audio],
-                out_media: vec![MediaType::Audio],
-                in_info: vec![Some(have)],
-                in_connected: vec![true],
-                in_eof: vec![false],
-                out_links: vec![target],
-                out_info: Vec::new(),
-                configured: false,
-                finished: false,
-                source_time: f64::NEG_INFINITY,
-                log_ctx: flog::instance_prefix(&name, new, false),
-                enable: None,
-                frames_in: 0,
-                tail: false,
-                adopt_fmt: keep_fmt,
-                split_blocks: false,
-            });
-            self.auto_inserted += 1;
-            self.nodes[i].in_info[pad] = None;
+            self.insert_before(i, pad, "aresample", filter, have, keep_fmt);
             inserted = true;
         }
         Ok(inserted)
+    }
+
+    /// Put a converter for frames as `have` describes in front of input `pad` of node `i`.
+    fn insert_before(
+        &mut self,
+        i: usize,
+        pad: usize,
+        kind: &str,
+        filter: Box<dyn Filter>,
+        have: LinkInfo,
+        adopt_fmt: bool,
+    ) {
+        let media = have.media;
+        let new = self.nodes.len();
+        let target = Target::Node(i, pad);
+        let name = format!("auto_{kind}_{}", self.auto_inserted);
+        flog::log(
+            flog::VERBOSE,
+            &self.nodes[i].name,
+            &format!("auto-inserting filter '{name}' in front of input {pad} of the filter '{}'", self.nodes[i].name),
+        );
+        // whoever fed the pad now feeds the converter
+        for node in &mut self.nodes {
+            for l in &mut node.out_links {
+                if *l == target {
+                    *l = Target::Node(new, 0);
+                }
+            }
+        }
+        for inp in &mut self.inputs {
+            if inp.target == target {
+                inp.target = Target::Node(new, 0);
+            }
+        }
+        self.nodes.push(Node {
+            name: kind.to_string(),
+            filter,
+            in_media: vec![media],
+            out_media: vec![media],
+            fed: vec![Some(have.clone())],
+            in_range: vec![None],
+            asked_range: false,
+            in_info: vec![Some(have)],
+            in_connected: vec![true],
+            in_eof: vec![false],
+            out_links: vec![target],
+            out_info: Vec::new(),
+            configured: false,
+            finished: false,
+            source_time: f64::NEG_INFINITY,
+            log_ctx: flog::instance_prefix(&name, new, false),
+            enable: None,
+            frames_in: 0,
+            tail: false,
+            adopt_fmt,
+            split_blocks: false,
+        });
+        self.auto_inserted += 1;
+        self.nodes[i].in_info[pad] = None;
     }
 
     fn expected(&self, t: Target) -> Option<&LinkInfo> {
@@ -1025,11 +1373,29 @@ impl Graph {
                         exp.width, exp.height, v.width, v.height
                     )));
                 }
-                if v.format != exp.pix_fmt {
-                    Ok(Frame::Video(pixconv::convert(&v, exp.pix_fmt)?))
-                } else {
-                    Ok(Frame::Video(v))
+                let mark =
+                    matches!(t, Target::Node(n, pad) if self.nodes[n].in_range[pad] == Some(ColorRange::Limited));
+                let range = match t {
+                    Target::Output(o) if self.outputs[o].full_range => Some(ColorRange::Full),
+                    Target::Node(n, pad) => self.nodes[n].in_range[pad],
+                    _ => None,
                 }
+                .filter(|r| {
+                    let full = *r == ColorRange::Full;
+                    exp.pix_fmt.is_yuv() && if v.format.is_yuv() { v.color.is_full() != full } else { full }
+                });
+                let mut v = if let Some(range) = range {
+                    let color = ColorInfo { range, ..ColorInfo::UNSPECIFIED };
+                    pixconv::convert_with(&v, exp.pix_fmt, color)?
+                } else if v.format != exp.pix_fmt {
+                    pixconv::convert(&v, exp.pix_fmt)?
+                } else {
+                    v
+                };
+                if mark && v.format.is_yuv() && v.color.range == ColorRange::Unspecified {
+                    v.color.range = ColorRange::Limited;
+                }
+                Ok(Frame::Video(v))
             }
             Frame::Audio(mut a) => {
                 // Filters work on planar f32 unless they ask for the frames as they are;
@@ -1213,6 +1579,13 @@ impl Graph {
         }
         self.queue.push_back(Item::Frame(t, frame));
         self.run()
+    }
+
+    /// Every consumer is gone: filters drop what they hold back.
+    pub fn abandon(&mut self) {
+        for n in self.nodes.iter_mut().filter(|n| !n.finished) {
+            n.filter.abandon();
+        }
     }
 
     /// Signal the end of graph input `i`.

@@ -54,6 +54,8 @@ struct Track {
     constant_delta: u32,
     header_duration: u64,
     bitrate_known: bool,
+    /// The timestamps a video track's edit plays, `[start, end)`; frames outside are decoded only.
+    shown: Option<(i64, i64)>,
 }
 
 impl Track {
@@ -62,11 +64,25 @@ impl Track {
     }
 }
 
+/// The scheme of the roles in a track's `kind` boxes (ISO/IEC 23009-1, 5.8.5.5).
+pub(crate) const DASH_ROLES: &str = "urn:mpeg:dash:role:2011";
+
+/// The roles that stand for dispositions; writing a track, the first match is taken.
+pub(crate) const ROLE_NAMES: &[(&str, &[&str])] = &[
+    ("caption", &["hearing_impaired", "captions"]),
+    ("commentary", &["comment"]),
+    ("description", &["visual_impaired", "descriptions"]),
+    ("dub", &["dub"]),
+    ("forced-subtitle", &["forced"]),
+];
+
 /// Everything collected from one `trak` box before the index is built.
 #[derive(Default)]
 struct Trak {
     track_id: u32,
     enabled: bool,
+    /// What the `kind` boxes of the track say.
+    kinds: fffmpeg_core::Disposition,
     tk_width: u32,
     tk_height: u32,
     matrix: [i32; 9],
@@ -499,6 +515,7 @@ impl Mp4Demuxer {
                 constant_delta: 0,
                 header_duration: 0,
                 bitrate_known: true,
+                shown: None,
             });
         }
         Ok(())
@@ -563,6 +580,27 @@ impl Mp4Demuxer {
                 }
             })?;
         let mut samples = samples;
+        // What the edit plays of a video track. The first frame of it is shown at once, also
+        // when the edit begins between two frames (ffmpeg's rule).
+        let mut shown = None;
+        if params.is_video() && !self.fragmented && header_duration > 0 {
+            if let Some(end) = edit_end {
+                let start = media_start.saturating_sub(time_offset);
+                let pts = |s: &Sample| s.dts.saturating_add(s.cto as i64);
+                if let Some(first) = samples.iter().map(pts).filter(|t| *t >= start).min() {
+                    let late = first - start;
+                    if late > 0 {
+                        for s in &mut samples {
+                            s.dts = s.dts.saturating_sub(late);
+                        }
+                    }
+                    shown = Some((start, end));
+                }
+            }
+        }
+        if edit_end.is_some() && !self.fragmented && total_duration > 0 {
+            header_duration = header_duration.min(total_duration);
+        }
         if let (Some(end), false, false) = (edit_end, params.is_video(), self.fragmented) {
             // Like ffmpeg: audio / text past the end of the edit (encoder padding) is not delivered.
             if let Some(cut) = samples.iter().position(|s| s.dts.saturating_add(s.cto as i64) >= end) {
@@ -596,6 +634,7 @@ impl Mp4Demuxer {
         let index = self.streams.len();
         let mut st = Stream::new(index, params, Rational::new(1, timescale as i64));
         st.id = trak.track_id as u64;
+        st.disposition = trak.kinds;
         st.disposition.default = trak.enabled;
         if !trak.language.is_empty() {
             st.metadata.set("language", trak.language.clone());
@@ -654,6 +693,7 @@ impl Mp4Demuxer {
             },
             header_duration,
             bitrate_known: entry.bitrate_known,
+            shown,
         });
         self.streams.push(st);
         Ok(())
@@ -679,7 +719,11 @@ impl Mp4Demuxer {
                 st.nb_frames = Some(declared);
             }
             if let Some(min_pts) = t.samples.iter().take(32).map(|s| t.pts(s)).min() {
-                st.start_time = Some(if t.is_audio { min_pts.max(0) } else { min_pts });
+                st.start_time = Some(match t.shown {
+                    Some((start, _)) => start,
+                    None if t.is_audio => min_pts.max(0),
+                    None => min_pts,
+                });
             }
             if st.params.is_video() && t.constant_delta > 0 {
                 let r = Rational::new(t.timescale as i64, t.constant_delta as i64).reduced();
@@ -1117,6 +1161,7 @@ impl Demuxer for Mp4Demuxer {
                 data,
                 pts: Some(t.pts(&s)),
                 dts: Some(s.dts),
+                discard: t.shown.is_some_and(|(start, end)| t.pts(&s) < start || t.pts(&s) >= end),
                 duration: s.duration as i64,
                 time_base: tb,
                 key: s.key,
@@ -1240,6 +1285,18 @@ fn parse_trak(trak: &[u8], is_qt: bool) -> Trak {
                 if let Some(name) = find(body, b"name") {
                     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
                     t.name = String::from_utf8_lossy(&name[..end.min(1024)]).into_owned();
+                }
+                for kind in boxes(body).filter(|(ty, _, _)| ty == b"kind").filter_map(|(_, b, _)| b.get(4..)) {
+                    let mut text = kind.split(|c| *c == 0);
+                    if text.next() != Some(DASH_ROLES.as_bytes()) {
+                        continue;
+                    }
+                    let role = text.next().unwrap_or_default();
+                    for (_, flags) in ROLE_NAMES.iter().filter(|(r, _)| r.as_bytes() == role) {
+                        for f in *flags {
+                            t.kinds.set(f, true);
+                        }
+                    }
                 }
             }
             b"mdia" => parse_mdia(body, &mut t, is_qt),
@@ -1752,7 +1809,8 @@ fn parse_video_entry(fourcc: [u8; 4], body: &[u8]) -> Option<Entry> {
                     c.transfer = trc.min(255) as u8;
                     c.matrix = match mat {
                         1 => ColorMatrix::Bt709,
-                        5 | 6 => ColorMatrix::Bt601,
+                        5 => ColorMatrix::Bt601,
+                        6 => ColorMatrix::Smpte170m,
                         9 | 10 => ColorMatrix::Bt2020,
                         _ => ColorMatrix::Unspecified,
                     };

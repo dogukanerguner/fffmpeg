@@ -68,6 +68,7 @@ impl AdtsHeader {
 struct Adts;
 
 impl Framing for Adts {
+    const KEEP_TRUNCATED: bool = true;
     type Header = AdtsHeader;
     const HEADER_LEN: usize = 7;
     fn parse(buf: &[u8]) -> Option<AdtsHeader> {

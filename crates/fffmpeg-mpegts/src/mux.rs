@@ -187,6 +187,32 @@ impl NalConv {
             let has_aud = self.is_aud(data[ranges[0].0]);
             let has_sps = ranges.iter().any(|r| self.is_sps(data[r.0]));
             let add_ps = key && !has_sps && !self.ps.is_empty();
+            if !self.hevc {
+                // As ffmpeg lays it out: the parameter sets stand right in front of the
+                // first IDR slice, and only the first unit has a long start code.
+                let mut add_ps = add_ps;
+                if !has_aud {
+                    self.push_aud(out);
+                }
+                if add_ps && !ranges.iter().any(|r| self.nal_type(data[r.0]) == 5) {
+                    out.extend_from_slice(&self.ps);
+                    add_ps = false;
+                }
+                for (k, r) in ranges.iter().enumerate() {
+                    let t = self.nal_type(data[r.0]);
+                    let mut long = k == 0 || t == 7 || t == 8;
+                    if add_ps && t == 5 {
+                        out.extend_from_slice(&self.ps);
+                        (add_ps, long) = (false, false);
+                    }
+                    if long {
+                        out.push(0);
+                    }
+                    out.extend_from_slice(&[0, 0, 1]);
+                    out.extend_from_slice(&data[r.0..r.1]);
+                }
+                return;
+            }
             if !has_aud {
                 self.push_aud(out);
                 if add_ps {
@@ -332,7 +358,7 @@ impl TsWriter {
         }
         let pat_period = (float_opt(opts, "pat_period", 0.1)? * 90000.0).clamp(0.0, 3.6e9) as i64;
         let sdt_period = (float_opt(opts, "sdt_period", 0.5)? * 90000.0).clamp(0.0, 3.6e9) as i64;
-        let pcr_period = int_opt(opts, "pcr_period", 20)?.clamp(1, 100) * 27000;
+        let pcr_ms = int_opt(opts, "pcr_period", -1)?;
         let muxdelay = float_opt(opts, "muxdelay", 0.7)?.clamp(0.0, 10.0);
         let delay = (muxdelay * 90000.0).round() as i64;
         let copyts = opts.get_bool("mpegts_copyts", false);
@@ -450,7 +476,15 @@ impl TsWriter {
                 }
                 CodecId::BinData => (0x06, 0xBD),
                 other => {
-                    return Err(Error::unsupported(format!("mpegts: codec '{other}' cannot be muxed into MPEG-TS")));
+                    // stored all the same, as by ffmpeg; few readers will know what it is
+                    fffmpeg_core::flog::warning(
+                        "mpegts",
+                        &format!(
+                            "Stream {}, codec {other}, is muxed as a private data stream and may not be recognized upon reading.",
+                            st.index
+                        ),
+                    );
+                    (0x06, if p.media_type == MediaType::Video { 0xE0 } else { 0xBD })
                 }
             };
             // Opus pre-skip goes into the first control header.
@@ -492,6 +526,26 @@ impl TsWriter {
             .or_else(|| out.iter().position(|s| s.media == MediaType::Audio))
             .unwrap_or(0);
         pmt.pcr_pid = out[pcr_stream].pid;
+        // Without a period of its own the clock is sent with as many whole frames in
+        // between as fit into 100 ms; at a constant bit rate every 20 ms.
+        let pcr_period = if pcr_ms >= 0 {
+            pcr_ms.min(100_000) * 27_000
+        } else if muxrate > 1 {
+            20 * 27_000
+        } else {
+            let p = &streams[pcr_stream].params;
+            let (num, den) = if p.is_video() {
+                (p.frame_rate.den, p.frame_rate.num)
+            } else {
+                (p.frame_size as i64, p.sample_rate as i64)
+            };
+            let frame = if num > 0 && den > 0 { num as i128 * 27_000_000 / den as i128 } else { 0 };
+            if frame > 0 && frame <= 2_700_000 {
+                (frame * (2_700_000 / frame)) as i64
+            } else {
+                1
+            }
+        };
         let name = metadata.get_ci("service_name").or_else(|| metadata.get_ci("title")).unwrap_or("Service01");
         let provider = metadata.get_ci("service_provider").unwrap_or("FFFmpeg");
         Ok(TsWriter {
@@ -700,11 +754,18 @@ impl TsWriter {
             let now = if cbr { self.cbr_pcr() } else { (dts - self.delay) * PCR_PER_TICK };
             let due = match self.last_pcr {
                 None => true,
-                Some(l) => now > l && (now - l >= self.pcr_period || (key && !cbr)),
+                Some(l) => now - l >= self.pcr_period,
             };
             if due {
                 pcr = Some(now);
-                self.last_pcr = Some(now);
+                // on the grid of the period, so that rounded timestamps do not skip a beat
+                self.last_pcr = Some(match self.last_pcr {
+                    Some(l) if !cbr => (now - self.pcr_period).max(l + self.pcr_period),
+                    _ => now,
+                });
+            } else if key && !cbr && self.streams[idx].media == MediaType::Video {
+                // a place to start reading has a clock of its own
+                pcr = Some(now);
             }
         }
 
@@ -921,7 +982,9 @@ impl TsWriter {
                 // opus_control_header (ETSI TS 103 491 / "Opus in MPEG-TS")
                 let trim = std::mem::take(&mut st.opus_trim);
                 st.payload.push(0x7F);
-                st.payload.push(0xE0 | if trim > 0 { 0x10 } else { 0 });
+                // (in the unit of the format: 48 kHz)
+                let end_trim = pkt.discard_padding.min(u16::MAX as u32) as u16;
+                st.payload.push(0xE0 | if trim > 0 { 0x10 } else { 0 } | if end_trim > 0 { 0x08 } else { 0 });
                 let mut n = pkt.data.len();
                 while n >= 255 {
                     st.payload.push(0xFF);
@@ -930,6 +993,9 @@ impl TsWriter {
                 st.payload.push(n as u8);
                 if trim > 0 {
                     st.payload.extend_from_slice(&trim.to_be_bytes());
+                }
+                if end_trim > 0 {
+                    st.payload.extend_from_slice(&end_trim.to_be_bytes());
                 }
                 st.payload.extend_from_slice(&pkt.data);
                 st.opus_samples += opus_samples;
@@ -964,6 +1030,9 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
 }
 
 impl Muxer for TsMuxer {
+    fn time_base(&self, _stream: usize) -> Option<fffmpeg_core::Rational> {
+        Some(fffmpeg_core::Rational::new(1, 90_000))
+    }
     fn write_header(&mut self, streams: &[Stream], metadata: &Metadata) -> Result<()> {
         self.writer = Some(TsWriter::new(streams, metadata, &self.opts)?);
         Ok(())
@@ -1018,8 +1087,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_codec() {
+    fn unsupported_codec_is_private_data() {
         let st = Stream::new(0, fffmpeg_core::CodecParameters::new(CodecId::Vp9), TS_TIME_BASE);
-        assert!(TsWriter::new(&[st], &Metadata::new(), &Options::new()).is_err());
+        // like ffmpeg: what MPEG-TS has no stream type for goes in as private data
+        assert!(TsWriter::new(&[st], &Metadata::new(), &Options::new()).is_ok());
     }
 }
