@@ -28,6 +28,20 @@ const TRIM_WINDOW: usize = 16;
 /// Upper bound for the number of decoding threads.
 const MAX_THREADS: usize = 64;
 
+/// Number of pictures decoded concurrently for a given number of CPUs when the caller
+/// leaves the choice to the decoder: a quarter more than CPUs, at least one more.
+///
+/// A picture spends part of its time waiting for rows of its reference pictures, most
+/// of all a cheap B picture behind an expensive P picture. With one picture per CPU
+/// these waits leave CPUs idle. More pictures than this gain little and cost memory.
+fn auto_threads(cpus: usize) -> usize {
+    if cpus <= 1 {
+        1
+    } else {
+        cpus + (cpus / 4).max(1)
+    }
+}
+
 /// Timestamp information taken from the packet that carried a picture.
 #[derive(Clone, Copy)]
 struct PacketInfo {
@@ -255,7 +269,7 @@ impl H264Decoder {
     }
 
     /// Create a decoder that decodes up to `threads` pictures concurrently
-    /// (0 = one per available CPU, 1 = everything on the calling thread).
+    /// (0 = chosen from the available CPUs, 1 = everything on the calling thread).
     pub fn with_threads(params: &CodecParameters, threads: usize) -> Result<H264Decoder> {
         let mut d = H264Decoder::new(params)?;
         d.set_threads(threads);
@@ -265,7 +279,11 @@ impl H264Decoder {
     /// Change the number of decoding threads (see [`H264Decoder::with_threads`]).
     /// Pictures that are being decoded are abandoned, as with `reset`.
     pub fn set_threads(&mut self, threads: usize) {
-        let n = if threads == 0 { std::thread::available_parallelism().map_or(1, |n| n.get()) } else { threads };
+        let n = if threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| auto_threads(n.get()))
+        } else {
+            threads
+        };
         let n = n.min(MAX_THREADS);
         if n != self.threads {
             Decoder::reset(self);
@@ -1712,8 +1730,8 @@ impl Decoder for H264Decoder {
 
 /// Factory with the signature the registry expects.
 ///
-/// Option `threads`: number of pictures decoded concurrently; 0 or absent = one per
-/// available CPU, 1 = decode on the calling thread.
+/// Option `threads`: number of pictures decoded concurrently; 0 or absent =
+/// chosen from the available CPUs, 1 = decode on the calling thread.
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
     let threads = opts.get("threads").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     Ok(Box::new(H264Decoder::with_threads(params, threads)?))
