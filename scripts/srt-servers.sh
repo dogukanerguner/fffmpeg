@@ -1,16 +1,16 @@
 #!/bin/bash
 # SRT against other implementations: ffmpeg with libsrt, and servers in containers.
 #
-#   scripts/srt-servers.sh path/to/fffmpeg [ffmpeg] [mediamtx] [srs]
+#   scripts/srt-servers.sh path/to/fffmpeg [ffmpeg] [rendezvous] [mediamtx] [srs]
 #
 # With ffmpeg: whole transfers in both directions and both roles, also over a network that
 # loses packets (tc netem on the loopback interface); every packet has to arrive. Where ffmpeg
 # sends, the capture of its packets is the measure: it does not send the last ones.
 # With a server: one publishes in real time, the other pulls the stream back while it runs.
-# Needs docker, ffmpeg with libsrt, ffprobe, sudo for tc. Names and passphrases are dummies.
+# Needs docker, ffmpeg with libsrt, srt-live-transmit (srt-tools), ffprobe, sudo for tc. Names and passphrases are dummies.
 set -u
 FF=$(realpath "$1"); shift
-PEERS=${*:-ffmpeg mediamtx srs}
+PEERS=${*:-ffmpeg rendezvous mediamtx srs}
 HERE=$(dirname "$(realpath "$0")")
 W=$(mktemp -d); cd "$W" || exit 2
 SECS=10 # published
@@ -137,33 +137,6 @@ for s in $PEERS; do
     else
       bad "several callers: exits $r, $(packets m1.ts)/ $(packets m2.ts)/ $n of $(packets src.ts) $(tail -2 tx.log)"
     fi
-    # both ends call: the other one has an address of its own
-    if sudo ip netns add far 2> ns.log && sudo ip link add near0 type veth peer name far0 netns far 2>> ns.log; then
-      sudo ip addr add 10.99.0.1/24 dev near0; sudo ip link set near0 up
-      sudo ip netns exec far ip addr add 10.99.0.2/24 dev far0; sudo ip netns exec far ip link set far0 up
-      far() { sudo ip netns exec far sudo -u "$USER" timeout -k 5 60 "$@"; }
-      for q in "" "passphrase=dummypassphrase&pbkeylen=32"; do
-        n="rendezvous${q:+, encrypted}"
-        port=$((port + 1)); rm -f got.ts
-        far ffmpeg -v error -nostdin -y -i "srt://10.99.0.1:$port?mode=rendezvous&$q" -map 0 -c copy got.ts 2> rx.log & p=$!
-        sleep 1
-        timeout -k 5 60 "$FF" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "srt://10.99.0.2:$port?mode=rendezvous&$q" 2> tx.log; r=$?
-        wait $p; r=$r$?
-        [ $r = 00 ] && [ "$(hash got.ts)" = "$WANT" ] && say "ok   $n, fffmpeg to ffmpeg: complete" ||
-          bad "$n, fffmpeg to ffmpeg: exits $r, $(packets got.ts)of $(packets src.ts): $(tail -2 tx.log) $(tail -2 rx.log)"
-        port=$((port + 1)); rm -f got.ts
-        timeout -k 5 60 "$FF" -v error -nostdin -y -i "srt://10.99.0.2:$port?mode=rendezvous&$q" -map 0 -c copy got.ts 2> rx.log & p=$!
-        sleep 1
-        far ffmpeg -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "srt://10.99.0.1:$port?mode=rendezvous&$q" 2> tx.log; r=$?
-        wait $p; r=$r$?
-        [ $r = 00 ] && [ "$(frames got.ts v | head -250)" = "$(frames src.ts v | head -250)" ] && say "ok   $n, ffmpeg to fffmpeg: without $(prefix got.ts)" ||
-          bad "$n, ffmpeg to fffmpeg: exits $r, $(packets got.ts)of $(packets src.ts): $(tail -2 tx.log) $(tail -2 rx.log)"
-      done
-      sudo ip link del near0
-    else
-      say "ok   (skipped: no network namespaces here: $(head -1 ns.log))"
-    fi
-    sudo ip netns del far 2> /dev/null
     LOSSY=1
     for loss in 2 10 30; do
       if sudo tc qdisc replace dev lo root netem loss $loss% delay 20ms 5ms 2> tc.log; then
@@ -188,6 +161,41 @@ for s in $PEERS; do
         "srt://127.0.0.1:$port?passphrase=dummypassphrase" 2> /dev/null; } 2>&1)
       wait $p; say "     $(basename "$b") sends $SECS s at 6 Mbit/s, encrypted: user and system seconds $t"
     done ;;
+  rendezvous)
+    # both ends call; the other one has an address of its own
+    if ! { sudo ip netns add far && sudo ip link add near0 type veth peer name far0 netns far; } 2> ns.log; then
+      say "ok   (skipped: no network namespaces here: $(head -1 ns.log))"; continue
+    fi
+    sudo ip addr add 10.99.0.1/24 dev near0; sudo ip link set near0 up
+    sudo ip netns exec far ip addr add 10.99.0.2/24 dev far0; sudo ip netns exec far ip link set far0 up
+    far() { sudo ip netns exec far sudo -u "$USER" timeout -k 5 40 "$@"; }
+    # libsrt's own tool; it does not wait for its last packets either, and wants a pipe
+    for q in "" "&passphrase=dummypassphrase&pbkeylen=32"; do
+      n="rendezvous with srt-live-transmit${q:+, encrypted}"
+      port=$((port + 1))
+      far srt-live-transmit -q "srt://10.99.0.1:$port?mode=rendezvous$q" file://con > got.ts 2> rx.log & p=$!
+      sleep 1
+      timeout -k 5 40 "$FF" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "srt://10.99.0.2:$port?mode=rendezvous$q" 2> tx.log; r=$?
+      sleep 1; wait $p 2> /dev/null
+      [ $r = 0 ] && [ "$(hash got.ts)" = "$WANT" ] && say "ok   $n, fffmpeg sends: complete" ||
+        bad "$n, fffmpeg sends: exit $r, $(packets got.ts)of $(packets src.ts): $(tail -4 tx.log) $(tail -4 rx.log)"
+      port=$((port + 1)); rm -f got.ts
+      timeout -k 5 40 "$FF" -v error -nostdin -y -i "srt://10.99.0.2:$port?mode=rendezvous$q" -map 0 -c copy got.ts 2> rx.log & p=$!
+      { sleep 3; ffmpeg -v error -re -i src.ts -map 0 -c copy -f mpegts -; } | far srt-live-transmit -q -chunk:1316 file://con "srt://10.99.0.1:$port?mode=rendezvous$q" 2> tx.log
+      wait $p; r=$?
+      [ $r = 0 ] && [ "$(frames got.ts v | head -250)" = "$(frames src.ts v | head -250)" ] && say "ok   $n, fffmpeg receives: without $(prefix got.ts)" ||
+        bad "$n, fffmpeg receives: exit $r, $(packets got.ts)of $(packets src.ts), without $(prefix got.ts): $(tail -4 tx.log) $(tail -4 rx.log)"
+    done
+    # ffmpeg, first with itself
+    for b in ffmpeg "$FF"; do
+      port=$((port + 1)); rm -f got.ts
+      far ffmpeg -v info -nostdin -y -i "srt://10.99.0.1:$port?mode=rendezvous" -map 0 -c copy got.ts 2> rx.log & p=$!
+      sleep 1
+      timeout -k 5 40 "$b" -v info -nostdin -re -i src.ts -map 0 -c copy -f mpegts "srt://10.99.0.2:$port?mode=rendezvous&connect_timeout=1000" 2> tx.log; r=$?
+      wait $p; r="$r $?"
+      say "     rendezvous of $(basename "$b") with ffmpeg: exits $r, $(packets got.ts)of $(packets src.ts); $(grep -iE 'srt|error|assign' rx.log | grep -v configuration | head -5 | cut -c1-200 | tr '\n' '|') $(grep -iE 'srt|error' tx.log | grep -v configuration | head -4 | cut -c1-200 | tr '\n' '|')"
+    done
+    sudo ip link del near0; sudo ip netns del far ;;
   mediamtx)
     docker run -d --name srt-mediamtx -p 19410:8890/udp bluenviron/mediamtx:latest > /dev/null || { bad "$s does not start"; continue; }
     sleep 5; u="srt://127.0.0.1:19410?streamid"
