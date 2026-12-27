@@ -527,9 +527,9 @@ impl Scaler {
                 _ => false,
             };
             positive
-                && v.taps <= MOST_AROUND
+                && v.taps < MOST_AROUND + 1
                 && matches!(source, Source::Bytes { .. })
-                && range.map_or(true, |(_, add)| add >= 0)
+                && range.is_none_or(|(_, add)| add >= 0)
                 && adds_up(v, 4096)
         };
         let luma = |source, range| Component {

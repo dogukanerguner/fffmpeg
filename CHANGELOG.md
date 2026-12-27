@@ -14,7 +14,11 @@ Drop-in compatibility, second round (`scripts/compat.py`):
 - Corpus: 2,379 of the 2,397 commands of round one and 553 of 570 new ones do what ffmpeg 8.1.2 does.
 - Scaler: scaling with every `flags=` value, pixel format conversion and the range handling of `scale` compute
   what swscale computes, for 8-bit formats, for more bits (`yuv4xxp10/12/16`, `p010`) and for `rgb48` /
-  `rgba64`. The README says which configuration of ffmpeg that is. @SPEED@
+  `rgba64`. The README says which configuration of ffmpeg that is.
+  Against 0.3.0 in CPU time (1080p jobs on four-core CI machines): 1080p to 854x480 takes 1/2 to 1/5, 10-bit scaling 1/2 to 2/3,
+  10-bit to 8-bit 1/5 to 1/13; neighbour and most bilinear, area and x86-64 upscaling jobs about the same;
+  bicubic and Lanczos downscaling 1.15 to 1.4 times as much, on AArch64 servers up to 1.5 times for upscaling, too,
+  and scaled RGB output 1.4 to 1.6 times. ffmpeg needs more than FFFmpeg in all 8-bit scaling jobs measured.
 - Frame timing: the clock of filters and encoders is the base frame rate of an MP4 (30 where some frames
   come late, not the average 29.94), so time stamps of files with small jumps are those ffmpeg writes;
   `ffprobe` shows it as `r_frame_rate`. Matroska output notes the duration of pictures that last longer.

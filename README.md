@@ -647,6 +647,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `bgr24` (ffmpeg mixes in a row below the picture), and the last columns from `p010` when the width is not a
   multiple of 16. `scale` with the size of its input ignores `flags=`. Another colour matrix, `yuv4xxp16`
   outputs and `p010` with full range are close, not equal.
+  Bicubic and Lanczos scaling takes up to 1.5 times the CPU time of FFFmpeg 0.3.0, whose results were only close.
 * **HLS**: tags inside fMP4 segments are kept when a playlist is copied to another file; ffmpeg drops them.
 
 **Works, with caveats**
