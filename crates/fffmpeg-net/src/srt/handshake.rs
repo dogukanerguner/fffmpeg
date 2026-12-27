@@ -573,6 +573,41 @@ mod tests {
         }
     }
 
+    /// Nothing that arrives may stop the program.
+    #[test]
+    fn damaged_handshakes() {
+        let o = options("passphrase=0123456789");
+        let mut h = Handshake::new(CONCLUSION, 77, &o);
+        h.extensions.push((extension::HSREQ, hello(&o, o.rcv_latency, o.peer_latency)));
+        h.extensions.push((extension::KMREQ, Keys::generate(16).unwrap().message("0123456789")));
+        h.extensions.push((extension::STREAM_ID, swap_words(b"live/x")));
+        let good = packet::control(control::HANDSHAKE, 0, 0, 0, 0, &h.write(&"10.0.0.1:5".parse().unwrap()));
+        let mut x = 1u32;
+        let mut random = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        for _ in 0..20_000 {
+            let mut b = good[..good.len() - random(3) * random(good.len() / 3)].to_vec();
+            for _ in 0..1 + random(4) {
+                let at = random(b.len());
+                b[at] = random(256) as u8;
+            }
+            if let Some((_, h)) = incoming(&b) {
+                // (making a key from a passphrase takes long)
+                if h.get(extension::KMREQ)
+                    .is_none_or(|m| m.len() < 16 || m[8..14] != [2, 0, 2, 0, 0, 0] || random(50) == 0)
+                {
+                    let _ = agree("", &o, &h);
+                }
+            }
+            let _ = packet::parse(&b[random(b.len())..]);
+            packet::read_losses(&b);
+        }
+    }
+
     #[test]
     fn terms_of_a_listener() {
         let ask = |caller: &str, change: &dyn Fn(&mut Handshake)| {

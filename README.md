@@ -239,6 +239,34 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
   query or as options. MPEG-TS is sent as seven whole packets per datagram (1316 bytes) unless `pkt_size`
   is given; ffmpeg fills 1472 bytes.
 
+#### SRT
+
+`srt://host:port` for input and output, in pure Rust, written from the protocol's Internet-Draft:
+
+```sh
+fffmpeg -re -i in.mp4 -c copy -f mpegts 'srt://host:9000?streamid=publish:live/x&passphrase=...&latency=200000'
+fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
+```
+
+* Caller and listener (one peer), each of them sending or receiving; `connect_timeout` (ms), `listen_timeout`,
+  `timeout` / `rw_timeout` (µs).
+* Live mode: lost packets are sent again, everything is handed out `latency` µs after it was sent (default
+  120 ms, the larger value of the two sides counts; also `rcvlatency`, `peerlatency`), and what comes later than
+  that is dropped (`tlpktdrop`, `snddropdelay`). How much was lost is said at the end.
+* Encryption with a `passphrase`: AES-128, 192 or 256 in counter mode (`pbkeylen`), changing keys
+  (`kmrefreshrate`, `kmpreannounce`). A peer without the right passphrase is refused unless `enforced_encryption`
+  is 0. Passphrases and stream ids are not printed.
+* `streamid`, `payload_size` / `pkt_size` (default 1316), `maxbw`, `inputbw`, `oheadbw`, `mss`, `ffs`, `nakreport`,
+  `linger`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`. Units are ffmpeg's. Options go in the
+  URL's query (percent-encoded) or in front of the URL.
+* `-reconnect 1`, `-f fifo` and `tee` work as for RTMP (see there). A sender that listens waits for the next receiver.
+* At the end the sender waits until everything has arrived and was handed out, at most 5 s (`linger`).
+
+**Missing**: the rendezvous mode, connection groups (bonding), the packet filter (forward error correction), the
+file and buffer modes (`transtype=file`, `messageapi=0`), AES-GCM, serving several callers from one listener, and
+peers older than SRT 1.3. The first four are refused with an error. `lossmaxttl` and `sndbuf` are accepted and do nothing: a gap
+is reported at once.
+
 #### Sockets (`tcp://`, `unix:`)
 
 Inputs and outputs can be TCP or Unix domain sockets, connecting or listening, as in ffmpeg:
@@ -619,8 +647,8 @@ This list is long on purpose.
 
 **Missing entirely**
 
-* Network protocols: `rtmp(s)://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
-  sections above). Everything else is missing: no `rtsp://`, `srt://`, `rtp://`, `rist://`, no MPEG-DASH
+* Network protocols: `rtmp(s)://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
+  sections above). Everything else is missing: no `rtsp://`, `rtp://`, `rist://`, no MPEG-DASH
   (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or

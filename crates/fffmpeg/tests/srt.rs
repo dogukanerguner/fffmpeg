@@ -106,6 +106,14 @@ fn hash(file: &str) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
+/// The checksums of the packets of a stream.
+fn frames(file: &str, stream: &str) -> Vec<String> {
+    let args = format!("-i {file} -map 0:{stream} -c copy -f framemd5 -");
+    let o = ok(finish(spawn(FFFMPEG, "error", &args)), file);
+    let lines = String::from_utf8(o.stdout).unwrap();
+    lines.lines().filter(|l| !l.starts_with('#')).map(|l| l.rsplit(',').next().unwrap().to_string()).collect()
+}
+
 /// From `tx` to `rx` in real time; everything has to arrive.
 fn transfer(tx: &str, rx: &str, sender_calls: bool, query: &str) {
     let d = Dir::new(&format!("{}{}{sender_calls}{}", tx.len(), rx.len(), query.len()));
@@ -119,7 +127,16 @@ fn transfer(tx: &str, rx: &str, sender_calls: bool, query: &str) {
     let sender = spawn(tx, "error", &args);
     ok(finish(sender), "the sender");
     ok(finish(receiver), "the receiver");
-    assert_eq!(hash(&got), hash(source()), "{tx} to {rx}, {sender_calls} {query}");
+    if tx == FFFMPEG {
+        assert_eq!(hash(&got), hash(source()), "{tx} to {rx}, {sender_calls} {query}");
+        return;
+    }
+    // ffmpeg closes the connection without waiting for its last packets.
+    for (stream, tail) in [("v", 10), ("a", 25)] {
+        let (got, want) = (frames(&got, stream), frames(source(), stream));
+        assert!(got.len() + tail >= want.len(), "{} of {}, {sender_calls} {query}", got.len(), want.len());
+        assert!(got.iter().zip(&want).take(got.len() - 1).all(|(a, b)| a == b), "{sender_calls} {query}");
+    }
 }
 
 #[test]

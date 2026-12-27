@@ -37,7 +37,7 @@ jobs:
       - name: Servers
         run: |
           set -o pipefail
-          scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg 2>&1 | tee servers.txt
+          timeout -k 10 1500 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg 2>&1 | tee servers.txt
       - name: Summary
         if: always()
         run: (echo '```'; grep -E "^(==|ok|FAIL|all good|  )" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true

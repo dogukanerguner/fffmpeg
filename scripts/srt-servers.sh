@@ -4,7 +4,8 @@
 #   scripts/srt-servers.sh path/to/fffmpeg [ffmpeg] [mediamtx] [srs]
 #
 # With ffmpeg: whole transfers in both directions and both roles, also over a network that
-# loses packets (tc netem on the loopback interface); every packet has to arrive.
+# loses packets (tc netem on the loopback interface); every packet has to arrive. Where ffmpeg
+# sends, the last ones may be missing: it closes the connection without waiting for them.
 # With a server: one publishes in real time, the other pulls the stream back while it runs.
 # Needs docker, ffmpeg with libsrt, ffprobe, sudo for tc. Names and passphrases are dummies.
 set -u
@@ -24,6 +25,17 @@ ffmpeg -v error -y -f lavfi -i testsrc2=s=1280x720:r=30:d=$SECS -f lavfi -i sine
 hash() { ffmpeg -v error -i "$1" -map 0:v -map 0:a -c copy -f streamhash - 2> /dev/null; }
 packets() { ffprobe -v error -count_packets -show_entries stream=codec_name,nb_read_packets -of csv=p=0 "$1" | sort -u | tr '\n' ' '; }
 WANT=$(hash src.ts)
+# prefix FILE: how many packets are missing at the end of each stream; fails when others are
+frames() { ffmpeg -v error -i "$1" -map "0:$2" -c copy -f framemd5 - 2> /dev/null | grep -v '^#' | awk -F, '{print $5 $6}'; }
+prefix() {
+  local s n
+  for s in v a; do
+    frames src.ts $s > want.txt; frames "$1" $s > have.txt; n=$(wc -l < have.txt)
+    # (the very last one may be cut)
+    head -$((n - 1)) want.txt | cmp -s - <(head -$((n - 1)) have.txt) && [ "$n" -gt 10 ] || return 1
+    echo -n "$s $(($(wc -l < want.txt) - n)) "
+  done
+}
 
 # whole NAME SENDER RECEIVER ROLE_OF_THE_SENDER QUERY [report]: every packet, the same bytes
 port=19400
@@ -32,12 +44,14 @@ whole() {
   [ "$role" = listener ] && other=caller
   port=$((port + 1)); rm -f got.ts
   local to="srt://127.0.0.1:$port?mode=$role&connect_timeout=15000&$q" from="srt://127.0.0.1:$port?mode=$other&connect_timeout=15000&$q"
-  timeout -k 5 60 "$rx" -v error -nostdin -y -i "$from" -map 0 -c copy got.ts 2> rx.log & local p=$!
+  timeout -k 5 60 "$rx" -v verbose -nostdin -y -i "$from" -map 0 -c copy got.ts 2> rx.log & local p=$!
   sleep 0.5
   timeout -k 5 60 "$tx" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$to" 2> tx.log; local rt=$?
   wait $p; local rr=$?
   if [ "$(hash got.ts)" = "$WANT" ] && [ $rt$rr = 00 ]; then
     say "ok   $name: complete"
+  elif [ "$judge" = tail ] && [ $rt$rr = 00 ] && missing=$(prefix got.ts) && [ "${missing//[^0-9 ]/}" != "" ]; then
+    say "ok   $name: complete but for the last packets: $missing;$(grep -oE '[0-9]+ packets received.*|[0-9]+ of [0-9]+ packets were lost' rx.log | tr '\n' ' ')"
   elif [ "$judge" = report ]; then
     say "ok   $name: (not judged) exits $rt $rr, packets $(packets got.ts)of $(packets src.ts)"
   else
@@ -76,18 +90,19 @@ for s in $PEERS; do
       for q in "" "passphrase=dummypassphrase&pbkeylen=16" "passphrase=dummypassphrase&pbkeylen=32"; do
         n="$role$(echo "$q" | sed -n 's/.*pbkeylen=/, key of /p')"
         whole "fffmpeg as $n sends to ffmpeg" "$FF" ffmpeg $role "$q"
-        whole "ffmpeg as $n sends to fffmpeg" ffmpeg "$FF" $role "$q"
+        whole "ffmpeg as $n sends to fffmpeg" ffmpeg "$FF" $role "$q" tail
       done
     done
+    whole "ffmpeg to ffmpeg, for comparison" ffmpeg ffmpeg caller "" report
     q="passphrase=dummypassphrase&kmrefreshrate=1000&kmpreannounce=300"
     whole "fffmpeg changes keys, ffmpeg receives" "$FF" ffmpeg caller "$q"
-    whole "ffmpeg changes keys, fffmpeg receives" ffmpeg "$FF" caller "$q"
+    whole "ffmpeg changes keys, fffmpeg receives" ffmpeg "$FF" caller "$q" tail
     for loss in 2 10; do
       if sudo tc qdisc replace dev lo root netem loss $loss% delay 20ms 5ms 2> tc.log; then
         q="latency=800000"
         whole "$loss % loss, fffmpeg to ffmpeg" "$FF" ffmpeg caller "$q"
         whole "$loss % loss, fffmpeg to fffmpeg" "$FF" "$FF" caller "$q"
-        whole "$loss % loss, ffmpeg to fffmpeg" ffmpeg "$FF" caller "$q" report
+        whole "$loss % loss, ffmpeg to fffmpeg" ffmpeg "$FF" caller "$q" tail
         whole "$loss % loss, ffmpeg to ffmpeg" ffmpeg ffmpeg caller "$q" report
       else
         say "ok   (skipped: no netem here: $(head -1 tc.log))"
@@ -97,10 +112,10 @@ for s in $PEERS; do
     # processor time of a sender
     for b in "$FF" ffmpeg "$FF" ffmpeg; do
       port=$((port + 1))
-      ffmpeg -v error -nostdin -y -i "srt://127.0.0.1:$port?mode=listener" -map 0 -c copy -f null - 2> /dev/null & p=$!
+      timeout -k 5 40 ffmpeg -v error -nostdin -y -i "srt://127.0.0.1:$port?mode=listener&passphrase=dummypassphrase" -map 0 -c copy -f null - 2> /dev/null & p=$!
       sleep 0.5
-      t=$({ TIMEFORMAT='%U %S'; time "$b" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts \
-        "srt://127.0.0.1:$port?passphrase=dummypassphrase&enforced_encryption=0" 2> /dev/null; } 2>&1)
+      t=$({ TIMEFORMAT='%U %S'; time timeout -k 5 40 "$b" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts \
+        "srt://127.0.0.1:$port?passphrase=dummypassphrase" 2> /dev/null; } 2>&1)
       wait $p; say "     $(basename "$b") sends $SECS s at 6 Mbit/s, encrypted: user and system seconds $t"
     done ;;
   mediamtx)
