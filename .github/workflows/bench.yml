@@ -121,7 +121,10 @@ jobs:
       - name: Probe
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
-        run: bash scripts/h264_probe.sh probe-out "$RUNS"
+          AB_MAIN: "1"
+          AB_V3: "1"
+          AB_PGO: "1"
+        run: bash scripts/h264_ab.sh probe-out "$RUNS" || true
       - name: Report
         if: always()
         run: cat probe-out/report.md >> "$GITHUB_STEP_SUMMARY" || true
