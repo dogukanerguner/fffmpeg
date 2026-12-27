@@ -1,7 +1,7 @@
 //! Rate-distortion optimised quantisation: every coefficient chooses between the
 //! two levels around its value, and the block chooses where its last coefficient is,
 //! by squared error plus the estimated CABAC bits.
-use crate::cabac::{bin_cost, States};
+use crate::cabac::{BinCosts, NUM_CTX};
 use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
 use crate::transform::MAX_LEVEL;
 use fffmpeg_h264::tables::{LAST_CTX_8X8, SIG_CTX_8X8};
@@ -11,51 +11,66 @@ use fffmpeg_h264::tables::{LAST_CTX_8X8, SIG_CTX_8X8};
 /// the entropy coder, `k256` the weight of one squared quantiser step of error in
 /// 1/256 bit. Returns the number of non-zero levels.
 #[allow(clippy::too_many_arguments)]
-pub fn quant_rdo(
-    coef: &mut [i16],
-    mf: &[u16],
+pub fn quant_rdo<const N: usize>(
+    coef: &mut [i16; N],
+    mf: &[u16; N],
     shift: u32,
-    scan: &[u8],
+    scan: &[u8; N],
     first: usize,
     cat: usize,
-    ctx: &States,
+    costs: &BinCosts,
     k256: u32,
 ) -> u32 {
-    let n = scan.len() - first;
-    let (sigb, lastb, absb) = (SIG_BASE[cat], LAST_BASE[cat], ABS_BASE[cat]);
     let half = 1u32 << (shift - 1);
-    let mut lev = [0u16; 64];
-    // Cost of a zero (distortion only), cost of the chosen level (distortion, its bits
-    // and "not the last"), and what being the last one changes.
-    let mut jz = [0u32; 65];
-    let mut jk = [0u32; 64];
-    let mut lastd = [0i32; 64];
-    let mut any = false;
-    let c1 = [bin_cost(ctx, absb + 1, 0), bin_cost(ctx, absb + 1, 1)];
-    let c2 = [bin_cost(ctx, absb + 5, 0), bin_cost(ctx, absb + 5, 1)];
-    for p in 0..n {
-        let idx = scan[first + p] as usize;
-        let u = coef[idx].unsigned_abs() as u32 * mf[idx] as u32;
+    // The magnitudes in units of `1 << shift`.
+    let mut mag = [0u32; N];
+    let mut top = 0;
+    for i in 0..N {
+        mag[i] = coef[i].unsigned_abs() as u32 * mf[i] as u32;
+        top |= (mag[i] + half) * (i >= first) as u32;
+    }
+    // No level survives rounding to nearest: nothing to decide. (The coefficient that
+    // is left out with `first` 1 is the one at raster position 0.)
+    let dc = coef[0];
+    if top >> shift == 0 {
+        *coef = [0; N];
+        if first != 0 {
+            coef[0] = dc;
+        }
+        return 0;
+    }
+    let n = N - first;
+    let at = |p: usize| mag[scan[first + p] as usize % N];
+    // Beyond the last level that rounding to nearest keeps everything is zero.
+    let end = (0..n).rev().find(|&p| at(p) + half >= 1 << shift).map_or(0, |p| p + 1);
+    let (sigb, lastb, absb) = (SIG_BASE[cat], LAST_BASE[cat], ABS_BASE[cat]);
+    let cost = |ctx: usize| costs[ctx % NUM_CTX];
+    let (c1, c2) = (cost(absb + 1), cost(absb + 5));
+    let mut lev = [0u16; N];
+    // The costs so far with every position as chosen, relative to all of them being
+    // zero after the last one, and the best place to end.
+    let (mut sum, mut best_sum) = (0i64, 0i64);
+    let mut keep = 0;
+    for p in 0..end {
+        let u = at(p);
         let dist = |l: u32| -> u32 {
-            let e = (u as i64 - ((l as i64) << shift)) >> (shift - 8);
-            (((e * e) as u64 * k256 as u64) >> 16).min(u32::MAX as u64 / 4) as u32
+            let e = (u as i32 - (l << shift) as i32) >> (shift - 8);
+            (((e as i64 * e as i64) as u64 * k256 as u64) >> 16).min(u32::MAX as u64 / 4) as u32
         };
         let d0 = dist(0);
-        jz[p] = d0;
         let coded = p + 1 < n;
         let (cs, cl) = if cat == 5 {
             (sigb + SIG_CTX_8X8[p.min(62)] as usize, lastb + LAST_CTX_8X8[p.min(62)] as usize)
         } else {
             (sigb + p.min(14), lastb + p.min(14))
         };
-        let s0 = if coded { bin_cost(ctx, cs, 0) } else { 0 };
+        let (sig, last) = if coded { (cost(cs), cost(cl)) } else { ([0; 2], [0; 2]) };
         let hi = ((u + half) >> shift).min(MAX_LEVEL as u32);
         if hi == 0 {
-            jk[p] = d0 + s0;
+            sum += sig[0] as i64;
             continue;
         }
-        let s1 = if coded { bin_cost(ctx, cs, 1) + bin_cost(ctx, cl, 0) } else { 0 };
-        let mut best = (d0 + s0, 0u32);
+        let mut best = (d0 + sig[0], 0u32);
         for l in [hi, hi - 1] {
             if l == 0 {
                 break;
@@ -67,45 +82,33 @@ pub fn quant_rdo(
             } else {
                 c1[1] + 13 * c2[1] + 256 * (2 * (32 - (l - 14).leading_zeros()) - 1)
             };
-            let j = dist(l).saturating_add(s1 + mag + 256);
+            let j = dist(l).saturating_add(sig[1] + last[0] + mag + 256);
             if j < best.0 {
                 best = (j, l);
             }
         }
         lev[p] = best.1 as u16;
-        jk[p] = best.0;
+        sum += best.0 as i64 - d0 as i64;
         if best.1 != 0 {
-            any = true;
-            lastd[p] = if coded { bin_cost(ctx, cl, 1) as i32 - bin_cost(ctx, cl, 0) as i32 } else { 0 };
-        }
-    }
-    let mut last = None;
-    if any {
-        // tail[p]: distortion of zeroing everything from `p` on.
-        let mut tail = [0u64; 65];
-        for p in (0..n).rev() {
-            tail[p] = tail[p + 1] + jz[p] as u64;
-        }
-        let mut best = tail[0];
-        let mut prefix = 0u64;
-        for p in 0..n {
-            if lev[p] != 0 {
-                let total = (prefix + jk[p] as u64 + tail[p + 1]).saturating_add_signed(lastd[p] as i64);
-                if total < best {
-                    best = total;
-                    last = Some(p);
-                }
+            let total = sum + last[1] as i64 - last[0] as i64;
+            if total < best_sum {
+                best_sum = total;
+                keep = p + 1;
             }
-            prefix += jk[p] as u64;
         }
     }
+    let mut out = [0i16; N];
     let mut nz = 0;
-    for p in 0..n {
-        let idx = scan[first + p] as usize;
-        let l = if last.is_some_and(|b| p <= b) { lev[p] as i16 } else { 0 };
+    for p in 0..keep {
+        let idx = scan[first + p] as usize % N;
+        let l = lev[p] as i16;
         nz += (l != 0) as u32;
-        coef[idx] = if coef[idx] < 0 { -l } else { l };
+        out[idx] = if coef[idx] < 0 { -l } else { l };
     }
+    if first != 0 {
+        out[0] = dc;
+    }
+    *coef = out;
     nz
 }
 
@@ -127,6 +130,7 @@ mod tests {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed >> 16) as i32
         };
+        let ctx = crate::cabac::bin_costs(&ctx);
         let (mut total, mut differ) = (0u32, 0u32);
         for qp in [10usize, 24, 30, 41] {
             let (m, shift) = (qp % 6, 15 + qp as u32 / 6);

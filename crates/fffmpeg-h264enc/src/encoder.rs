@@ -750,12 +750,14 @@ impl H264Encoder {
                 }
             })
             .collect();
+        let costs: Vec<crate::cabac::BinCosts> = ctxs.iter().map(crate::cabac::bin_costs).collect();
         let stats: Vec<[AtomicU64; 3]> = jobs.iter().map(|_| Default::default()).collect();
         {
             let fes: Vec<FrameEnc> = jobs
                 .iter()
                 .zip(&ctxs)
-                .map(|(j, ctx)| {
+                .zip(&costs)
+                .map(|((j, ctx), costs)| {
                     let scaled = j.hint_scale != [1; 2];
                     FrameEnc {
                         p: &self.p,
@@ -773,6 +775,7 @@ impl H264Encoder {
                         ],
                         hint_scale: j.hint_scale,
                         ctx,
+                        costs,
                         weights: if self.p.weightb && j.slice_type == SLICE_B {
                             let w = |a: &Arc<Recon>, b: &Arc<Recon>| implicit_weight(j.rec.poc, a.poc, b.poc);
                             j.l0.iter().map(|a| j.l1.iter().map(|b| w(a, b)).collect()).collect()

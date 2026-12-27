@@ -51,6 +51,8 @@ pub struct FrameEnc<'a> {
     pub hint_scale: [i32; 2],
     /// Context states the rate estimates of mode decision start from.
     pub ctx: &'a crate::cabac::States,
+    /// What single bins cost in those states.
+    pub costs: &'a crate::cabac::BinCosts,
     pub env: crate::syntax::SliceEnv,
     /// Implicit weights of the list 1 reference in bi-prediction, in 64ths,
     /// `[list 0 index][list 1 index]`; empty: always 32.
@@ -224,7 +226,7 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn quant4(&self, c: &mut [i16; 16], q: &Qp, first: usize, cat: usize) -> u32 {
         let mf = &self.f.qt.mf4[q.m];
         if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, self.f.ctx, RDOQ_K)
+            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, self.f.costs, RDOQ_K)
         } else {
             if first == 0 {
                 pixel::quant16(c, mf, q.bias, q.shift)
@@ -243,7 +245,7 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn quant8(&self, c: &mut [i16; 64], q: &Qp) -> u32 {
         let mf = &self.f.qt.mf8[q.m];
         if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.ctx, RDOQ_K)
+            crate::rdoq::quant_rdo(c, mf, q.shift + 1, &ZIGZAG8, 0, 5, self.f.costs, RDOQ_K)
         } else {
             pixel::quant64(c, mf, q.bias << 1, q.shift + 1)
         }

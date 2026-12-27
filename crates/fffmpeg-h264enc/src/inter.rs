@@ -833,6 +833,11 @@ impl<'a> MbEnc<'a> {
         self.set_motion_all(m);
         self.mc_motion(m);
         self.enc_inter_residual(md, t8);
+        self.settle_inter(md, m, class, pskip);
+    }
+
+    /// The class of an inter macroblock whose residual is coded, and its neighbour arrays.
+    fn settle_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv) {
         md.class = class;
         if md.cbp == 0 {
             let skip = if self.f.slice_type == SLICE_B {
@@ -928,13 +933,28 @@ impl<'a> MbEnc<'a> {
 
     /// Rate-distortion cost of an inter candidate with its better transform size.
     fn rd_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv) -> (u64, bool) {
-        self.enc_inter(md, m, class, None, pskip);
+        self.set_motion_all(m);
+        self.mc_motion(m);
+        // The luma prediction, for a second attempt.
+        let mut pred = Al([0u8; 256]);
+        if self.f.p.t8x8 {
+            // SAFETY: the macroblock is inside the plane; `pred` holds 16 rows of 16.
+            unsafe { pixel::copy(pred.0.as_mut_ptr(), 16, self.rec[0], self.rs, 16, 16) };
+        }
+        self.enc_inter_residual(md, None);
+        self.settle_inter(md, m, class, pskip);
         let t8 = md.t8x8;
         let j = self.rd_cost(md);
         if !self.f.p.t8x8 || md.cbp & 15 == 0 {
             return (j, t8);
         }
-        self.enc_inter(md, m, class, Some(!t8), pskip);
+        // The other transform; the chroma planes stay as they are.
+        // SAFETY: as above.
+        unsafe { pixel::copy(self.rec[0], self.rs, pred.0.as_ptr(), 16, 16, 16) };
+        let cl = self.enc_luma_inter(md, !t8, false);
+        md.cbp = cl | (md.cbp & 0x30);
+        md.t8x8 = !t8 && cl != 0;
+        self.settle_inter(md, m, class, pskip);
         let k = self.rd_cost(md);
         if k < j {
             (k, !t8)
