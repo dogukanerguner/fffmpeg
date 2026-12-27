@@ -229,3 +229,42 @@ fn garbage_is_survived() {
         }
     }
 }
+
+/// Several batches, encoded in the background and decoded in groups, inside and outside
+/// of the threads that do the work.
+#[test]
+fn long_streams() {
+    let format = PixelFormat::Yuv420p;
+    let frames: Vec<VideoFrame> = (0..100)
+        .map(|n| {
+            // large flat areas, in some frames nothing else
+            let mut f = picture(format, 150, 90, n);
+            for p in &mut f.planes {
+                let (stride, rows) = (p.stride, if n % 7 == 3 { 90 } else { 30 });
+                p.data.chunks_exact_mut(stride).take(rows).for_each(|r| r.fill(100));
+            }
+            f
+        })
+        .collect();
+    for options in [[("coder", "1"), ("g", "5")], [("coder", "2"), ("g", "1000")], [("coder", "0"), ("g", "7")]] {
+        let cfg = |threads| config(format, 150, 90, &options, threads);
+        let (params, packets) = encode(&cfg(1), &frames);
+        assert_eq!(packets.len(), frames.len());
+        let same = |other: Vec<Packet>| {
+            let key = |p: &Packet| (p.data.clone(), p.pts, p.key);
+            assert!(packets.iter().map(key).eq(other.iter().map(key)), "{options:?}");
+        };
+        same(encode(&cfg(3), &frames).1);
+        same(encode(&cfg(0), &frames).1);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        same(pool.install(|| encode(&cfg(0), &frames).1));
+        for threads in [0, 1, 3] {
+            let got = decode(&params, &packets, threads);
+            assert_eq!(got.len(), frames.len());
+            assert!(got.iter().zip(&frames).all(|(g, f)| g.as_ref().unwrap().planes == f.planes), "{options:?}");
+        }
+        // an encoder that is not asked for its packets
+        let mut e = Ffv1Encoder::new(&cfg(3)).unwrap();
+        frames.iter().for_each(|f| e.send_frame(&Frame::Video(f.clone())).unwrap());
+    }
+}

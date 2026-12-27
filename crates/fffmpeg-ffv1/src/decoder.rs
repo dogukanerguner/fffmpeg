@@ -1,18 +1,22 @@
 //! The decoder.
 use crate::config::{crc, Config, QuantSet};
 use crate::golomb::{fold, BitReader, VlcState, LOG2_RUN};
-use crate::line::{predict, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
-use crate::range::{Context, RangeDecoder, Transitions, DEFAULT_ONE, FRESH};
+use crate::line::{few_steps, kernels, predict, Cell, PlaneAt, Rect, Rows, Sample, States, Stream, LEFT};
+use crate::range::{Context, Ones, RangeDecoder, Transitions, DEFAULT_ONE, FAST, FRESH};
+use crate::simd;
 use fffmpeg_core::{
     flog, CodecParameters, Decoder, Error, Frame, Options, Packet, PictureType, PixelFormat, Rational, Result,
     VideoFrame,
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Upper limit for the pictures decoded together, in bytes.
-const MAX_BATCH: usize = 256 << 20;
+const MAX_BATCH: usize = 128 << 20;
+
+/// So many frames are decoded together at the start, so that the first one comes soon.
+const FIRST_BATCH: usize = 6;
 
 /// Decoder factory registered for [`fffmpeg_core::CodecId::Ffv1`].
 pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
@@ -28,7 +32,10 @@ pub struct Ffv1Decoder {
     /// The slices after the last frame decoded.
     chains: Vec<Chain>,
     waiting: Vec<Waiting>,
+    /// Frames to decode together: the limit for now, and what it becomes after this batch.
     batch: usize,
+    soon: usize,
+    most: usize,
     parallel: bool,
     pool: Option<rayon::ThreadPool>,
     /// Source of the pixels of broken slices.
@@ -63,6 +70,9 @@ struct Piece {
     sar: Rational,
 }
 
+/// Numbers of a run of frames and of a slice, and what the slice needs to know.
+type Job = (usize, usize, Chain);
+
 impl Ffv1Decoder {
     pub fn new(params: &CodecParameters, opts: &Options) -> Result<Ffv1Decoder> {
         if params.width == 0 || params.height == 0 || params.width > 65535 || params.height > 65535 {
@@ -83,6 +93,8 @@ impl Ffv1Decoder {
             chains: Vec::new(),
             waiting: Vec::new(),
             batch: 1,
+            soon: FIRST_BATCH,
+            most: FIRST_BATCH,
             parallel: workers > 1,
             pool: (threads > 1).then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().ok()).flatten(),
             last: None,
@@ -116,8 +128,16 @@ impl Ffv1Decoder {
         let whole = 0..data.len();
         let slices = if stream.config.version < 3 { vec![whole] } else { find_slices(&stream.config, &data)? };
         if self.parallel {
+            let threads = rayon::current_num_threads();
             let size = stream.format.image_size(stream.width, stream.height).max(1);
-            self.batch = (2 * rayon::current_num_threads()).div_ceil(slices.len()).max(6).min(MAX_BATCH / size).max(1);
+            // Groups of pictures can be decoded side by side. Collect whole ones, as many as
+            // it takes to give the threads equal shares.
+            let jobs: usize = self.waiting.iter().filter(|f| f.key).map(|f| f.slices.len()).sum();
+            if key && self.waiting.len() >= FIRST_BATCH && jobs >= 8 * threads {
+                self.decode_waiting();
+            }
+            self.batch = self.soon.min(MAX_BATCH / size).max(1);
+            self.most = (2 * threads).max(24);
         }
         self.waiting.push(Waiting {
             data,
@@ -133,6 +153,7 @@ impl Ffv1Decoder {
 
     fn decode_waiting(&mut self) {
         let frames = std::mem::take(&mut self.waiting);
+        self.soon = (2 * self.soon).min(self.most);
         // one job for each run of dependent frames and each slice
         let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
         for (i, f) in frames.iter().enumerate() {
@@ -149,7 +170,7 @@ impl Ffv1Decoder {
                 jobs.push((n, i, chain.unwrap_or_default()));
             }
         }
-        let work = |(n, i, mut chain): (usize, usize, Chain)| {
+        let work = |(n, i, mut chain): Job| {
             let pieces: Vec<Option<Piece>> = frames[runs[n].clone()]
                 .iter()
                 .map(|f| match f.slices.get(i) {
@@ -165,7 +186,20 @@ impl Ffv1Decoder {
         let put_together = |(f, pieces): (&Waiting, Vec<Option<Piece>>)| (assemble(f, &pieces, None), pieces);
         let run_all = |parallel: bool| {
             let done: Vec<_> = if parallel {
-                jobs.into_par_iter().with_max_len(1).map(work).collect()
+                // The heaviest first, so that all threads finish at about the same time.
+                let bytes = |&(n, i, _): &Job| -> usize {
+                    frames[runs[n].clone()].iter().filter_map(|f| f.slices.get(i)).map(|s| s.len()).sum()
+                };
+                let mut order: Vec<(usize, usize, Job)> =
+                    jobs.into_iter().enumerate().map(|(at, job)| (bytes(&job), at, job)).collect();
+                order.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
+                let queue = Mutex::new(order.into_iter());
+                let take = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let worker = |_| std::iter::from_fn(take).map(|(_, at, job)| (at, work(job))).collect::<Vec<_>>();
+                let threads = rayon::current_num_threads();
+                let mut done: Vec<_> = (0..threads).into_par_iter().with_max_len(1).flat_map_iter(worker).collect();
+                done.sort_unstable_by_key(|d| d.0);
+                done.into_iter().map(|d| d.1).collect()
             } else {
                 jobs.into_iter().map(work).collect()
             };
@@ -507,6 +541,7 @@ impl Decoder for Ffv1Decoder {
         self.queue.clear();
         self.chains.clear();
         self.last = None;
+        self.soon = FIRST_BATCH;
         self.flushed = false;
     }
 }
@@ -519,34 +554,72 @@ enum Source<'a> {
 struct LineDecoder<'a> {
     custom: &'a Transitions,
     q: &'a QuantSet,
+    /// Can the vector code compute the contexts?
+    few: bool,
     /// Samples are signed 16-bit numbers (3.3.1).
     signed: bool,
     run_index: usize,
     /// The part of the contexts that the row above decides.
     context: Vec<i16>,
+    level: Vec<i8>,
 }
 
 impl<'a> LineDecoder<'a> {
     fn new(s: &'a Stream, set: usize, width: usize) -> Self {
         let signed = !s.config.rgb && s.config.bits == 16;
-        LineDecoder { custom: &s.custom, q: &s.config.sets[set], signed, run_index: 0, context: vec![0; width] }
+        let q = &s.config.sets[set];
+        LineDecoder {
+            custom: &s.custom,
+            q,
+            few: few_steps(q),
+            signed,
+            run_index: 0,
+            context: vec![0; width],
+            level: Vec::new(),
+        }
     }
 
     fn line<S: Sample>(&mut self, source: &mut Source, states: &mut States, rows: (&mut [S], &[S], &[S]), bits: u32) {
+        #[inline(always)]
+        fn body<S: Sample>(
+            line: &mut LineDecoder,
+            source: &mut Source,
+            states: &mut States,
+            rows: (&mut [S], &[S], &[S]),
+            bits: u32,
+        ) {
+            line.line_body(source, states, rows, bits)
+        }
+        let line = self;
+        simd::with_avx2!(body<S>(
+            line: &mut LineDecoder,
+            source: &mut Source,
+            states: &mut States,
+            rows: (&mut [S], &[S], &[S]),
+            bits: u32,
+        ))
+    }
+
+    #[inline(always)]
+    fn line_body<S: Sample>(
+        &mut self,
+        source: &mut Source,
+        states: &mut States,
+        rows: (&mut [S], &[S], &[S]),
+        bits: u32,
+    ) {
         let (row, above, second) = rows;
         let n = self.context.len();
         let five = self.q.five();
-        let [_, q1, q2, _, q4] = &*self.q.table;
-        let (tl, t, tr) = (&above[1..][..n], &above[2..][..n], &above[3..][..n]);
-        let tt = &second[2..][..n];
-        let d = |a: S, b: S| (a.int().wrapping_sub(b.int()) & 255) as usize;
-        if five {
+        if self.few {
+            kernels::above(above, second, self.q, &mut self.context, &mut self.level);
+        } else {
+            let [_, q1, q2, _, q4] = &*self.q.table;
+            let (tl, t, tr) = (&above[1..][..n], &above[2..][..n], &above[3..][..n]);
+            let tt = &second[2..][..n];
+            let d = |a: S, b: S| (a.int().wrapping_sub(b.int()) & 255) as usize;
             for i in 0..n {
                 self.context[i] = q1[d(tl[i], t[i])] + q2[d(t[i], tr[i])] + q4[d(tt[i], t[i])];
-            }
-        } else {
-            for i in 0..n {
-                self.context[i] = q1[d(tl[i], t[i])] + q2[d(t[i], tr[i])];
             }
         }
         match (source, states) {
@@ -568,6 +641,7 @@ impl<'a> LineDecoder<'a> {
         row[LEFT + n] = row[LEFT + n - 1];
     }
 
+    #[inline(always)]
     fn range<S: Sample, const SIGNED: bool, const FIVE: bool>(
         &self,
         r: &mut RangeDecoder,
@@ -583,21 +657,47 @@ impl<'a> LineDecoder<'a> {
         let above = &above[..n + LEFT];
         let (mut far, mut l) = (row[0].int(), row[1].int());
         let mut tl = above[1].int();
-        for (i, &part) in self.context.iter().enumerate() {
+        let source = r;
+        let mut r = *source;
+        // how many zeros there have been
+        let mut quiet = 0;
+        let mut i = 0;
+        while i < n {
+            // In a flat area zeros can be read in blocks. As long as they last, a sample that
+            // is equal to the one above it is followed by another one.
+            if quiet >= 4 && l == tl && !FIVE {
+                while let Some(block) = self.context[i..].first_chunk::<FAST>() {
+                    if !zeros(&mut r, self.custom, states, block) {
+                        quiet = 0;
+                        break;
+                    }
+                    row[i + LEFT..][..FAST].copy_from_slice(&above[i + LEFT..][..FAST]);
+                    i += FAST;
+                }
+                (far, l, tl) = (row[i + LEFT - 2].int(), row[i + LEFT - 1].int(), above[i + LEFT - 1].int());
+                if i == n {
+                    break;
+                }
+            }
+            let part = self.context[i];
             let t = above[i + LEFT].int();
             let mut c = part as i32 + q0[(l.wrapping_sub(tl) & 255) as usize] as i32;
             if FIVE {
                 c += q3[(far.wrapping_sub(l) & 255) as usize] as i32;
             }
             let v = r.get_symbol(self.custom, &mut states[c.unsigned_abs() as usize], true);
+            quiet = if v == 0 { quiet + 1 } else { 0 };
             let sign = c >> 31;
             let v = predict(l, t, tl).wrapping_add((v ^ sign) - sign);
             let v = if SIGNED { fold(v, 16) } else { v & mask };
             row[i + LEFT] = S::of(v);
             (far, l, tl) = (l, v, t);
+            i += 1;
         }
+        *source = r;
     }
 
+    #[inline(always)]
     fn golomb<S: Sample, const FIVE: bool>(
         &mut self,
         r: &mut BitReader,
@@ -632,7 +732,16 @@ impl<'a> LineDecoder<'a> {
                     let whole = r.get(1) != 0;
                     let run = if whole { 1 << log2 } else { r.get(log2) as usize };
                     let left = n - i;
-                    for _ in 0..run.min(left) {
+                    let end = i + run.min(left);
+                    while i < end {
+                        if l == tl {
+                            // From here on the prediction is always the sample above.
+                            row[i + LEFT..end + LEFT].copy_from_slice(&above[i + LEFT..end + LEFT]);
+                            i = end;
+                            (far, l) = (row[i + LEFT - 2].int(), row[i + LEFT - 1].int());
+                            tl = l;
+                            break;
+                        }
                         let t = above[i + LEFT].int();
                         let v = predict(l, t, tl) & mask;
                         row[i + LEFT] = S::of(v);
@@ -663,4 +772,15 @@ impl<'a> LineDecoder<'a> {
             i += 1;
         }
     }
+}
+
+/// Read a zero for each of the contexts if that can be done at once.
+#[inline(always)]
+fn zeros(r: &mut RangeDecoder, t: &Transitions, states: &[Context], context: &[i16; FAST]) -> bool {
+    let state = states[context[0].unsigned_abs() as usize][0];
+    let differ = context.iter().fold(0, |d, c| d | (c ^ context[0])) != 0;
+    if !t.settled(state) || differ && context.iter().any(|c| states[c.unsigned_abs() as usize][0] != state) {
+        return false;
+    }
+    Ones::of(state).is_some_and(|ones| r.skip_ones(ones))
 }

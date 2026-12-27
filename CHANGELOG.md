@@ -30,6 +30,8 @@ Drop-in compatibility, second round (`scripts/compat.py`):
   `-streaming`; `-movflags global_sidx`; HLS master playlists as ffmpeg writes them; 48 kHz MP3 in FLV.
 - Errors: the text and exit status of streams a container refuses, wrong stream specifiers, wrong graphs,
   unknown filter options and protocols.
+- FFV1 is faster: the range coder of the encoder runs eight slices side by side in vector lanes
+  (NEON, AVX2), flat areas are coded and decoded in blocks, and slices are shared out better among threads.
 
 ## 0.3.0 — 2026-12-27
 

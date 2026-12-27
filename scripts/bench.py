@@ -43,8 +43,8 @@ def timed(cmd, runs):
     return best, ""
 
 
-def md5_decoded(path, args=()):
-    r = sh([FF, "-v", "error", "-i", path, *args, "-f", "md5", "-"])
+def md5_decoded(path, args=(), tool=None):
+    r = sh([tool or FF, "-v", "error", "-i", path, *args, "-f", "md5", "-"])
     return r.stdout.decode().strip()
 
 
@@ -194,6 +194,9 @@ def build_inputs(d):
     sh([FF, "-v", "error", "-y", "-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "28", "-b:a", "32k",
         p("music_hev2.m4a")], check=False)
     mk("-i", p("v1080.y4m"), "-frames:v", "60", "-c:v", "mjpeg", "-q:v", "3", p("mjpeg.avi"))
+    # FFV1 with both entropy coders
+    mk("-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "rice", p("ffv1.mkv"))
+    mk("-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def", p("ffv1r.mkv"))
     os.makedirs(p("png_in"), exist_ok=True)
     mk("-i", p("v1080.y4m"), "-frames:v", "30", p("png_in/f_%03d.png"))
 
@@ -243,6 +246,9 @@ def jobs(d):
     J.append(Job("1080p → FFV1 (lossless)", ["-i", p("v1080.y4m"), "-c:v", "ffv1"], "offv1.mkv", "lossless-video", p("v1080.y4m"), group=v))
     J.append(Job("1080p → FFV1, range coder", ["-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def"], "offv1r.mkv", "lossless-video",
                  p("v1080.y4m"), group=v))
+    J.append(Job("FFV1 1080p decode → null", ["-i", p("ffv1.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"), group=v))
+    J.append(Job("FFV1 1080p decode → null, range coder", ["-i", p("ffv1r.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"),
+                 group=v))
     J.append(Job("MJPEG 1080p decode → raw", ["-i", p("mjpeg.avi"), "-pix_fmt", "yuv420p"], "omj.y4m", "psnr-cross", group=v))
     J.append(Job("1080p → PNG sequence (30 frames)", ["-i", p("v1080.y4m"), "-frames:v", "30"], "png_out/f_%03d.png", "png", p("v1080.y4m"),
                  group=v))
@@ -318,6 +324,10 @@ def run_job(job, d, runs):
         elif res.get("fffmpeg") and job.verify == "lossless-video":
             # (frames only: Matroska rounds the times, which would misalign a PSNR)
             check = "bit-exact ✓" if md5_decoded(b, ["-map", "0:v"]) == md5_decoded(job.ref, ["-map", "0:v"]) else "MISMATCH ✗"
+        elif res.get("fffmpeg") and job.verify == "lossless-input":
+            # fffmpeg decodes the input to the frames of the original
+            same = md5_decoded(job.args[1], ["-map", "0:v"], FFF) == md5_decoded(job.ref, ["-map", "0:v"])
+            check = "bit-exact ✓" if same else "MISMATCH ✗"
         elif res.get("fffmpeg") and job.verify == "copy":
             same = md5_decoded(b, ["-map", "0", "-c", "copy"]) == md5_decoded(a, ["-map", "0", "-c", "copy"]) if res.get("ffmpeg") else False
             dec = md5_decoded(b, ["-map", "0:v"]) == md5_decoded(job.ref, ["-map", "0:v"])
