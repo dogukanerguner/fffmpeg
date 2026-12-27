@@ -266,7 +266,7 @@ clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, ani
 captures) is within 0.05 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
 differ: the standard deviation is 0.33–0.41 dB from `veryfast` on, 0.6 dB for `superfast` and 0.8 dB for
 `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
-up to 1.7 dB lower. The bit rate at the same CRF was 3–10 % lower on average (superfast 13 %, ultrafast
+up to 2 dB lower at CRF 18. The bit rate at the same CRF was 3–10 % lower on average (superfast 13 %, ultrafast
 33 %); with `medium` 0.68–1.11× for single clips. With `-tune ssim` and `-tune zerolatency` the match is looser.
 
 **Bit rate and buffer.** With `-maxrate` / `-bufsize` every coded picture is checked against the buffer and
