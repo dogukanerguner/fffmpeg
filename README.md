@@ -655,6 +655,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `lastkeyframelocation` are too small by the size of the index.
 * **AAC in WAV or AVI**: ADTS headers are removed and the copy works; ffmpeg refuses. FLAC in WAV can be
   written but not read back.
+* **Stream copy from MP4 to AVI** keeps the frame rate of the video (25/1). ffmpeg writes a rate of 600/1 with empty
+  chunks between the pictures.
+* **`silenceremove=start_silence`** keeps the last samples of the silence in their order; ffmpeg 8.1.2 repeats some and
+  mixes up others.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
   milliseconds, different samples.
 * **Scaler**: scaling and pixel format conversion give byte for byte what swscale's portable code gives, up to

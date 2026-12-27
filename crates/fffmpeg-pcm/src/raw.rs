@@ -107,6 +107,10 @@ pub(crate) const FORMATS: &[(&str, &str, CodecId, &[&str])] = &[
     ("u16be", "PCM unsigned 16-bit big-endian", CodecId::PcmU16be, &[]),
     ("s24le", "PCM signed 24-bit little-endian", CodecId::PcmS24le, &[]),
     ("s24be", "PCM signed 24-bit big-endian", CodecId::PcmS24be, &[]),
+    ("u24le", "PCM unsigned 24-bit little-endian", CodecId::PcmU24le, &[]),
+    ("u24be", "PCM unsigned 24-bit big-endian", CodecId::PcmU24be, &[]),
+    ("u32le", "PCM unsigned 32-bit little-endian", CodecId::PcmU32le, &[]),
+    ("u32be", "PCM unsigned 32-bit big-endian", CodecId::PcmU32be, &[]),
     ("s32le", "PCM signed 32-bit little-endian", CodecId::PcmS32le, &[]),
     ("s32be", "PCM signed 32-bit big-endian", CodecId::PcmS32be, &[]),
     ("f32le", "PCM 32-bit floating-point little-endian", CodecId::PcmF32le, &[]),
@@ -147,6 +151,10 @@ raw_fns! {
     raw_s16be => PcmS16be;
     raw_u16le => PcmU16le;
     raw_u16be => PcmU16be;
+    raw_u24le => PcmU24le;
+    raw_u24be => PcmU24be;
+    raw_u32le => PcmU32le;
+    raw_u32be => PcmU32be;
     raw_s24le => PcmS24le;
     raw_s24be => PcmS24be;
     raw_s32le => PcmS32le;

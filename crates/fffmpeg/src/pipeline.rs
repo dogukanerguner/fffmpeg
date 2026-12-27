@@ -67,8 +67,10 @@ const INPUT_KNOWN: &[&str] = &[
 /// of ffmpeg's own scheduler, CPU feature overrides, the gate for experimental codecs
 /// (nothing here is behind it), hardware device selection. `-copytb` and `-qphist` change
 /// nothing in ffmpeg 8 either (the muxers choose their time bases themselves), and
-/// `-muxpreload` is only read by its MPEG program stream muxer.
+/// `-muxpreload` is only read by its MPEG program stream muxer. `-force_fps` keeps ffmpeg
+/// from choosing a frame rate that the encoder supports: no encoder here has such a list.
 const NO_OPS: &[&str] = &[
+    "force_fps",
     "thread_queue_size",
     "max_muxing_queue_size",
     "filter_threads",
@@ -93,13 +95,11 @@ const NO_OPS: &[&str] = &[
 /// Options of ffmpeg that are accepted but not implemented: each use is answered with a
 /// warning, never silently. (README, "Known differences", lists them.)
 const NOT_IMPLEMENTED: &[&str] = &[
-    "seek_timestamp",
     "display_hflip",
     "display_vflip",
     "isync",
     "frame_drop_threshold",
     "autoscale",
-    "force_fps",
     "copy_unknown",
     "benchmark_all",
     "debug_ts",
@@ -125,6 +125,10 @@ fn warn_not_implemented(cl: &CommandLine) {
     for o in all {
         let name = o.name.as_str();
         if seen.contains(&name) {
+            continue;
+        }
+        // (`-autoscale` asks for what is done anyway)
+        if name == "autoscale" && o.value.trim() != "0" {
             continue;
         }
         if NOT_IMPLEMENTED.contains(&name) {
@@ -553,6 +557,13 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         .filter_map(|s| s.start_time.map(|v| rescale(v, s.time_base, Rational::MICROS)))
         .min()
         .unwrap_or(0);
+    // `-seek_timestamp 1`: `-ss` is a timestamp of the file, not a time from its start on
+    let mut origin_us = start_us + ss;
+    let asked_ss = ss;
+    if fo.get("seek_timestamp").is_some_and(|v| v.trim() != "0") {
+        origin_us = ss;
+        ss = (ss - start_us).max(0);
+    }
     let mut seeking = false;
     let mut seek_failed = false;
     if ss > 0 {
@@ -572,10 +583,10 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
     }
     let end_us = match (t, to) {
         (Some(t), _) => Some(t),
-        (None, Some(to)) if to <= ss => {
+        (None, Some(to)) if to <= asked_ss => {
             return Err(Error::arg(format!("-to value smaller than -ss; aborting ({})", fo.url)));
         }
-        (None, Some(to)) => Some(to - ss),
+        (None, Some(to)) => Some(to - asked_ss),
         _ => None,
     };
     let loops = fo.get("stream_loop").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
@@ -587,11 +598,7 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         streams,
         opts: fo.clone(),
         // `-copyts`: timestamps stay what they are in the file; only `-itsoffset` moves them.
-        ts_offset_us: if copyts {
-            itsoffset - if from_zero { start_us } else { 0 }
-        } else {
-            -start_us - ss + itsoffset
-        },
+        ts_offset_us: if copyts { itsoffset - if from_zero { start_us } else { 0 } } else { itsoffset - origin_us },
         ss_us: ss,
         end_us,
         cut_us: if copyts && ss > 0 { ss + if from_zero { 0 } else { start_us } } else { 0 },
@@ -2001,7 +2008,7 @@ impl CopyRoute {
             }
             p = cue;
         }
-        p.skip_samples = std::mem::take(&mut self.skip);
+        p.skip_samples = std::mem::take(&mut self.skip).max(p.skip_samples);
         if p.skip_samples > 0 && self.skip_hides {
             p.discard = p.pts.is_some_and(|t| t + p.duration <= 0);
         }
@@ -2543,10 +2550,26 @@ fn run_decoder(
         !unseen.is_empty() && f.is_video() && f.pts().is_some_and(|t| unseen.remove(&t))
     };
 
+    // Samples to drop that the decoder does not know of (a later file of a concat list).
+    let mut skip = 0usize;
+    let trimmed = |f: Frame, skip: &mut usize| match f {
+        Frame::Audio(mut a) if *skip > 0 => {
+            let n = (*skip).min(a.samples());
+            *skip -= n;
+            a.data.drain_front(n);
+            a.blocks.clear();
+            let unit = Rational::new(1, a.sample_rate.max(1) as i64);
+            a.pts = a.pts.map(|t| t + rescale(n as i64, unit, a.time_base));
+            (a.samples() > 0).then_some(Frame::Audio(a))
+        }
+        f => Some(f),
+    };
+
     'outer: while let Ok(pkt) = rx.recv() {
         if let (true, Some(t)) = (pkt.discard, pkt.pts) {
             unseen.insert(t);
         }
+        skip += pkt.skip_samples as usize;
         match dec.send_packet_owned(pkt) {
             Ok(()) => {}
             Err(Error::Again) => {}
@@ -2568,6 +2591,7 @@ fn run_decoder(
                     if hidden(&f, &mut unseen) {
                         continue;
                     }
+                    let Some(f) = trimmed(f, &mut skip) else { continue };
                     if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break 'outer;
                     }
@@ -2607,6 +2631,7 @@ fn run_decoder(
                     if hidden(&f, &mut unseen) {
                         continue;
                     }
+                    let Some(f) = trimmed(f, &mut skip) else { continue };
                     if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break;
                     }

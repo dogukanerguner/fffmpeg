@@ -421,11 +421,49 @@ fn sidechain(ch: &[Vec<f64>], gain: f64, maximum: bool, rms: bool, out: &mut Vec
     }
 }
 
+pub(crate) const COMPRESSOR_ARGS: &[&str] = &[
+    "level_in",
+    "mode",
+    "threshold",
+    "ratio",
+    "attack",
+    "release",
+    "makeup",
+    "knee",
+    "link",
+    "detection",
+    "level_sc",
+    "mix",
+];
+pub(crate) const GATE_ARGS: &[&str] = &[
+    "level_in",
+    "mode",
+    "range",
+    "threshold",
+    "ratio",
+    "attack",
+    "release",
+    "makeup",
+    "knee",
+    "detection",
+    "link",
+    "level_sc",
+];
+
+/// A dynamics processor whose detector may listen to another stream than the one it works on.
+pub(crate) trait Keyed: Send + 'static {
+    fn start(&mut self, rate: u32);
+    /// Gain of the key stream in front of the detector.
+    fn level_sc(&self) -> f64;
+    /// Process `ch`; the detector listens to `key` (or to `ch` itself), scaled by `level`.
+    fn run_keyed(&mut self, ch: &mut [Vec<f64>], key: Option<&[Vec<f64>]>, level: f64);
+}
+
 fn time_coef(ms: f64, rate: u32) -> f64 {
     (1.0 / (ms * rate as f64 / 4000.0)).min(1.0)
 }
 
-struct Compressor {
+pub(crate) struct Compressor {
     level_in: f64,
     upward: bool,
     threshold: f64,
@@ -494,14 +532,16 @@ impl Compressor {
     }
 }
 
-impl Dsp64 for Compressor {
-    fn setup(&mut self, rate: u32, _channels: usize) -> Result<()> {
+impl Keyed for Compressor {
+    fn start(&mut self, rate: u32) {
         self.derive(rate);
-        Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
+    fn level_sc(&self) -> f64 {
+        self.level_sc
+    }
+    fn run_keyed(&mut self, ch: &mut [Vec<f64>], key: Option<&[Vec<f64>]>, level: f64) {
         let mut sc = std::mem::take(&mut self.sc);
-        sidechain(ch, self.level_in, self.link_max, self.rms, &mut sc);
+        sidechain(key.unwrap_or(ch), level, self.link_max, self.rms, &mut sc);
         let mut lin_slope = self.lin_slope;
         // turn the side-chain into the gain, in place
         for s in sc.iter_mut() {
@@ -525,6 +565,16 @@ impl Dsp64 for Compressor {
         }
         self.sc = sc;
     }
+}
+
+impl Dsp64 for Compressor {
+    fn setup(&mut self, rate: u32, _channels: usize) -> Result<()> {
+        self.derive(rate);
+        Ok(())
+    }
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
+        self.run_keyed(ch, None, self.level_in);
+    }
     fn command(&mut self, name: &str, arg: &str) -> Result<()> {
         let v = crate::util::parse_num(arg)?;
         match name {
@@ -544,8 +594,9 @@ impl Dsp64 for Compressor {
     }
 }
 
-struct Gate {
+pub(crate) struct Gate {
     level_in: f64,
+    level_sc: f64,
     upward: bool,
     range: f64,
     threshold: f64,
@@ -601,8 +652,8 @@ impl Gate {
     }
 }
 
-impl Dsp64 for Gate {
-    fn setup(&mut self, rate: u32, _channels: usize) -> Result<()> {
+impl Keyed for Gate {
+    fn start(&mut self, rate: u32) {
         self.attack_coef = time_coef(self.attack, rate);
         self.release_coef = time_coef(self.release, rate);
         let thr = if self.rms { self.threshold * self.threshold } else { self.threshold };
@@ -611,11 +662,13 @@ impl Dsp64 for Gate {
         self.thres = thr.ln();
         self.knee_start = self.lin_knee_start.ln();
         self.knee_stop = self.lin_knee_stop.ln();
-        Ok(())
     }
-    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
+    fn level_sc(&self) -> f64 {
+        self.level_sc
+    }
+    fn run_keyed(&mut self, ch: &mut [Vec<f64>], key: Option<&[Vec<f64>]>, level: f64) {
         let mut sc = std::mem::take(&mut self.sc);
-        sidechain(ch, self.level_in, self.link_max, self.rms, &mut sc);
+        sidechain(key.unwrap_or(ch), level, self.link_max, self.rms, &mut sc);
         let mut lin_slope = self.lin_slope;
         for s in sc.iter_mut() {
             let a = *s;
@@ -642,9 +695,27 @@ impl Dsp64 for Gate {
     }
 }
 
+impl Dsp64 for Gate {
+    fn setup(&mut self, rate: u32, _channels: usize) -> Result<()> {
+        self.start(rate);
+        Ok(())
+    }
+    fn run(&mut self, ch: &mut [Vec<f64>], _ctx: &Ctx) {
+        self.run_keyed(ch, None, self.level_in);
+    }
+}
+
 fn make_acompressor(o: &Options) -> Result<Box<dyn Filter>> {
+    double(compressor(o)?)
+}
+
+fn make_agate(o: &Options) -> Result<Box<dyn Filter>> {
+    double(gate(o)?)
+}
+
+pub(crate) fn compressor(o: &Options) -> Result<Compressor> {
     let o = O(o);
-    double(Compressor {
+    Ok(Compressor {
         level_in: o.num_in(&["level_in"], 1.0, 0.015625, 64.0)?,
         upward: o.choice(&["mode"], &["downward", "upward"], 0)? == 1,
         threshold: o.num_in(&["threshold"], 0.125, 0.000976563, 1.0)?,
@@ -672,12 +743,12 @@ fn make_acompressor(o: &Options) -> Result<Box<dyn Filter>> {
     })
 }
 
-fn make_agate(o: &Options) -> Result<Box<dyn Filter>> {
+pub(crate) fn gate(o: &Options) -> Result<Gate> {
     let o = O(o);
-    // `level_sc` only matters for the side-chain variant; validate and ignore it.
-    o.num_in(&["level_sc"], 1.0, 0.015625, 64.0)?;
-    double(Gate {
+    Ok(Gate {
         level_in: o.num_in(&["level_in"], 1.0, 0.015625, 64.0)?,
+        // (only the side-chain variant uses it)
+        level_sc: o.num_in(&["level_sc"], 1.0, 0.015625, 64.0)?,
         upward: o.choice(&["mode"], &["downward", "upward"], 0)? == 1,
         range: o.num_in(&["range"], 0.06125, 0.0, 1.0)?,
         threshold: o.num_in(&["threshold"], 0.125, 0.0, 1.0)?.max(1e-12),
@@ -1425,8 +1496,8 @@ fn make_dynaudnorm(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 pub fn register(reg: &mut Registry) {
-    reg.add_filter(desc("acompressor", "Audio compressor", "A->A", &[], make_acompressor));
-    reg.add_filter(desc("agate", "Audio gate / expander", "A->A", &[], make_agate));
+    reg.add_filter(desc("acompressor", "Audio compressor.", "A->A", COMPRESSOR_ARGS, make_acompressor));
+    reg.add_filter(desc("agate", "Audio gate.", "A->A", GATE_ARGS, make_agate));
     reg.add_filter(desc("alimiter", "Look-ahead audio limiter", "A->A", &[], make_alimiter));
     reg.add_filter(desc(
         "compand",

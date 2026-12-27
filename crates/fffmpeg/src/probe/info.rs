@@ -475,7 +475,7 @@ fn sample_fmt_of(s: &Stream) -> Option<&'static str> {
         PcmU8 => "u8",
         PcmS8 | PcmS16le | PcmS16be | PcmU16le | PcmU16be | PcmAlaw | PcmMulaw | AdpcmMs | Gsm | Speex => "s16",
         AdpcmImaWav | AdpcmImaQt => "s16p",
-        PcmS24le | PcmS24be | PcmS32le | PcmS32be => "s32",
+        PcmS24le | PcmS24be | PcmS32le | PcmS32be | PcmU24le | PcmU24be | PcmU32le | PcmU32be => "s32",
         PcmF32le | PcmF32be | AmrNb | AmrWb => "flt",
         PcmF64le | PcmF64be => "dbl",
         _ => return p.sample_fmt.map(|f| f.name()),

@@ -298,6 +298,12 @@ pub trait Filter: Send {
     fn set_enabled(&mut self, _enabled: bool) -> bool {
         false
     }
+    /// The sample rate and channel count that this filter works with and no other (a
+    /// stereo effect, coefficients made for 44100 Hz): the graph puts an `aresample` in
+    /// front of every audio input that differs.
+    fn fixed_audio_input(&self) -> (Option<u32>, Option<u16>) {
+        (None, None)
+    }
     /// For a filter with several audio inputs: the input pad whose sample rate (and,
     /// when the flag is true, channel count) input `pad` must share, like ffmpeg's
     /// format negotiation; the graph inserts `aresample` where they differ. `None`

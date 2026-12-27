@@ -1685,7 +1685,81 @@ fn make_silencedetect(o: &Options) -> Result<Box<dyn Filter>> {
     })
 }
 
+// ---------------------------------------------------------------------------------------
+// ashowinfo
+// ---------------------------------------------------------------------------------------
+
+#[derive(Default)]
+struct AShowInfo {
+    n: u64,
+}
+
+/// Adler-32 the way ffmpeg's log filters start it: with zero.
+fn adler32(mut sum: (u32, u32), bytes: impl Iterator<Item = u8>) -> (u32, u32) {
+    for v in bytes {
+        sum.0 = (sum.0 + v as u32) % 65521;
+        sum.1 = (sum.1 + sum.0) % 65521;
+    }
+    sum
+}
+
+/// The bytes of a frame, plane by plane; interleaved samples are one plane.
+fn sample_bytes(data: &AudioData, planar: bool) -> Vec<Vec<u8>> {
+    fn lay<const N: usize, T: Copy>(ch: &[Vec<T>], planar: bool, bytes: impl Fn(T) -> [u8; N]) -> Vec<Vec<u8>> {
+        if planar {
+            return ch.iter().map(|c| c.iter().flat_map(|v| bytes(*v)).collect()).collect();
+        }
+        let n = ch.iter().map(|c| c.len()).min().unwrap_or(0);
+        vec![(0..n).flat_map(|i| ch.iter().map(move |c| c[i])).flat_map(bytes).collect()]
+    }
+    match data {
+        AudioData::U8(c) => lay(c, planar, |v| [v]),
+        AudioData::S16(c) => lay(c, planar, i16::to_le_bytes),
+        AudioData::S32(c) => lay(c, planar, i32::to_le_bytes),
+        AudioData::F32(c) => lay(c, planar, f32::to_le_bytes),
+        AudioData::F64(c) => lay(c, planar, f64::to_le_bytes),
+    }
+}
+
+impl FrameDsp for AShowInfo {
+    fn wants_source_frames(&self) -> bool {
+        true
+    }
+    fn run(&mut self, a: &mut AudioFrame, _ctx: &Ctx) {
+        use fffmpeg_core::sample::{channel_layout_name, channel_mask_layout_name};
+        let planar = a.planar_float && matches!(a.data, AudioData::F32(_));
+        let planes = sample_bytes(&a.data, planar);
+        let word = |s: (u32, u32)| format!("{:08X}", s.1 << 16 | s.0);
+        let all = planes.iter().fold((0, 0), |sum, p| adler32(sum, p.iter().copied()));
+        let each: String = planes.iter().map(|p| word(adler32((0, 0), p.iter().copied())) + " ").collect();
+        let layout = match a.channel_mask {
+            0 => channel_layout_name(a.channels() as u16),
+            m => channel_mask_layout_name(m),
+        };
+        let (pts, time) = match a.pts {
+            Some(t) => (t.to_string(), fmt_ts(t as f64 * a.time_base.as_f64())),
+            None => ("NOPTS".into(), "NOPTS".into()),
+        };
+        flog::info(
+            "ashowinfo",
+            &format!(
+                "n:{} pts:{pts} pts_time:{time} fmt:{}{} channels:{} chlayout:{layout} rate:{} nb_samples:{} checksum:{} plane_checksums: [ {each}]",
+                self.n,
+                a.data.format().name(),
+                if planar { "p" } else { "" },
+                a.channels(),
+                a.sample_rate,
+                a.samples(),
+                word(all),
+            ),
+        );
+        self.n += 1;
+    }
+}
+
 pub fn register(reg: &mut Registry) {
+    let what = "Show textual information for each audio frame.";
+    reg.add_filter(desc("ashowinfo", what, "A->A", &[], |_| native(AShowInfo::default())));
     reg.add_filter(desc("volumedetect", "Detect audio volume (report on stderr)", "A->A", &[], make_volumedetect));
     reg.add_filter(desc(
         "astats",

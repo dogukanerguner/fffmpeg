@@ -211,8 +211,11 @@ pub fn apply(
             remove_tag(&mut media.format.tags, "loop");
         }
         "hls" => hls(media, path, d),
+        "concat" => concat(media, path),
         "u8" | "s8" | "s16le" | "s16be" | "s24le" | "s24be" | "s32le" | "s32be" | "f32le" | "f32be" | "f64le"
-        | "f64be" | "alaw" | "mulaw" => raw_pcm(media, options),
+        | "f64be" | "u16le" | "u16be" | "u24le" | "u24be" | "u32le" | "u32be" | "alaw" | "mulaw" => {
+            raw_pcm(media, options)
+        }
         "rawvideo" => {
             let size = media.format.size.unwrap_or(0) as i64;
             for s in &mut media.streams {
@@ -782,6 +785,19 @@ fn flv(media: &mut Media, scan: Option<&Scan>) {
     }
 }
 
+/// ffmpeg looks at a file of the list when it gets there: the length is known in advance
+/// only if every entry says it.
+fn concat(media: &mut Media, path: &str) {
+    for s in &mut media.streams {
+        s.duration_ts = None;
+    }
+    let list = std::fs::read_to_string(path).unwrap_or_default();
+    let count = |word: &str| list.lines().filter(|l| l.split_whitespace().next() == Some(word)).count();
+    if count("duration") < count("file") {
+        media.format.duration = None;
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // AVI
 
@@ -801,10 +817,9 @@ fn avi(media: &mut Media, scan: Option<&Scan>) {
                 if let (None, Some(sc)) = (s.bit_rate, scan.filter(|sc| sc.full && sc.packets[i] > 1)) {
                     let span = sc.duration[i] - sc.duration[i] / sc.packets[i] as i64;
                     if span > 0 && s.time_base.is_valid() {
-                        s.bit_rate = Some(
-                            (sc.bytes[i] as i128 * 8 * s.time_base.den as i128
-                                / (span as i128 * s.time_base.num as i128)) as i64,
-                        );
+                        let (bits, time) =
+                            (sc.bytes[i] as i128 * 8 * s.time_base.den as i128, span as i128 * s.time_base.num as i128);
+                        s.bit_rate = Some(((bits + time / 2) / time) as i64);
                     }
                 }
             }

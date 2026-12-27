@@ -90,6 +90,7 @@ pub fn make_fps(o: &Options) -> Result<Box<dyn Filter>> {
     let spec = get(o, &["fps"]).unwrap_or("25");
     let rate = match spec.trim() {
         "source_fps" => Rational::ZERO,
+        "ntsc_film" => Rational::new(24000, 1001),
         s => Rational::parse(s)
             .filter(|r| r.num > 0 && r.den > 0)
             .ok_or_else(|| Error::arg(format!("fps: invalid frame rate '{spec}'")))?,

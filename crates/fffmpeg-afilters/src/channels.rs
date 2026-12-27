@@ -760,6 +760,9 @@ struct Join {
     maps: Vec<(usize, String, String)>,
     out_layout: Option<Vec<String>>,
     routes: Vec<Option<(usize, usize)>>,
+    /// Channels of every input, and what they are called once a frame has told.
+    counts: Vec<usize>,
+    names: Vec<Option<Vec<String>>>,
     al: Option<Aligner>,
     rate: u32,
     done: bool,
@@ -776,6 +779,8 @@ fn make_amerge(o: &Options) -> Result<Box<dyn Filter>> {
         maps: Vec::new(),
         out_layout: None,
         routes: Vec::new(),
+        counts: Vec::new(),
+        names: Vec::new(),
         al: None,
         rate: 0,
         done: false,
@@ -807,6 +812,8 @@ fn make_join(o: &Options) -> Result<Box<dyn Filter>> {
         maps,
         out_layout: Some(layout),
         routes: Vec::new(),
+        counts: Vec::new(),
+        names: Vec::new(),
         al: None,
         rate: 0,
         done: false,
@@ -816,6 +823,69 @@ fn make_join(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Join {
+    /// Decide which channel goes where.
+    fn route(&mut self) -> Result<()> {
+        let counts = &self.counts;
+        self.routes.clear();
+        match &self.out_layout {
+            None => {
+                for (i, &c) in counts.iter().enumerate() {
+                    for k in 0..c {
+                        self.routes.push(Some((i, k)));
+                    }
+                }
+            }
+            Some(layout) => {
+                let names: Vec<Vec<String>> = counts
+                    .iter()
+                    .zip(&self.names)
+                    .map(|(&c, n)| n.clone().map_or_else(|| input_names(c, None), Ok))
+                    .collect::<Result<_>>()?;
+                let mut routes: Vec<Option<(usize, usize)>> = vec![None; layout.len()];
+                let mut used: Vec<Vec<bool>> = counts.iter().map(|&c| vec![false; c]).collect();
+                for (idx, ch, dst) in &self.maps {
+                    let ci = channel_index(ch, &names[*idx])
+                        .ok_or_else(|| Error::arg(format!("join: input {idx} has no channel '{ch}'")))?;
+                    let di = channel_index(dst, layout)
+                        .ok_or_else(|| Error::arg(format!("join: output has no channel '{dst}'")))?;
+                    routes[di] = Some((*idx, ci));
+                    used[*idx][ci] = true;
+                }
+                // Unmapped outputs: first an unused input channel of the same name, then
+                // any unused input channel.
+                for (di, name) in layout.iter().enumerate() {
+                    if routes[di].is_some() {
+                        continue;
+                    }
+                    let mut found = None;
+                    'a: for (i, n) in names.iter().enumerate() {
+                        for (c, nm) in n.iter().enumerate() {
+                            if !used[i][c] && nm == name {
+                                found = Some((i, c));
+                                break 'a;
+                            }
+                        }
+                    }
+                    if found.is_none() {
+                        'b: for (i, u) in used.iter().enumerate() {
+                            for (c, &taken) in u.iter().enumerate() {
+                                if !taken {
+                                    found = Some((i, c));
+                                    break 'b;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((i, c)) = found {
+                        used[i][c] = true;
+                        routes[di] = Some((i, c));
+                    }
+                }
+                self.routes = routes;
+            }
+        }
+        Ok(())
+    }
     fn drain(&mut self, out: &mut FilterOutput) {
         let Some(al) = self.al.as_mut() else { return };
         if self.done || !al.ready() {
@@ -885,64 +955,13 @@ impl Filter for Join {
         }
         self.rate = first.sample_rate;
         let counts: Vec<usize> = inputs.iter().map(|i| i.channels as usize).collect();
-        self.routes.clear();
-        match &self.out_layout {
-            None => {
-                for (i, &c) in counts.iter().enumerate() {
-                    for k in 0..c {
-                        self.routes.push(Some((i, k)));
-                    }
-                }
-            }
-            Some(layout) => {
-                let names: Vec<Vec<String>> = counts.iter().map(|&c| input_names(c, None)).collect::<Result<_>>()?;
-                let mut routes: Vec<Option<(usize, usize)>> = vec![None; layout.len()];
-                let mut used: Vec<Vec<bool>> = counts.iter().map(|&c| vec![false; c]).collect();
-                for (idx, ch, dst) in &self.maps {
-                    let ci = channel_index(ch, &names[*idx])
-                        .ok_or_else(|| Error::arg(format!("join: input {idx} has no channel '{ch}'")))?;
-                    let di = channel_index(dst, layout)
-                        .ok_or_else(|| Error::arg(format!("join: output has no channel '{dst}'")))?;
-                    routes[di] = Some((*idx, ci));
-                    used[*idx][ci] = true;
-                }
-                // Unmapped outputs: first an unused input channel of the same name, then
-                // any unused input channel.
-                for (di, name) in layout.iter().enumerate() {
-                    if routes[di].is_some() {
-                        continue;
-                    }
-                    let mut found = None;
-                    'a: for (i, n) in names.iter().enumerate() {
-                        for (c, nm) in n.iter().enumerate() {
-                            if !used[i][c] && nm == name {
-                                found = Some((i, c));
-                                break 'a;
-                            }
-                        }
-                    }
-                    if found.is_none() {
-                        'b: for (i, u) in used.iter().enumerate() {
-                            for (c, &taken) in u.iter().enumerate() {
-                                if !taken {
-                                    found = Some((i, c));
-                                    break 'b;
-                                }
-                            }
-                        }
-                    }
-                    if let Some((i, c)) = found {
-                        used[i][c] = true;
-                        routes[di] = Some((i, c));
-                    }
-                }
-                self.routes = routes;
-            }
-        }
+        self.names = vec![None; counts.len()];
+        self.counts = counts;
+        self.route()?;
         if self.routes.is_empty() || self.routes.len() > 64 {
             return Err(Error::arg(format!("{}: unsupported output channel count {}", self.who, self.routes.len())));
         }
-        self.al = Some(Aligner::new(&counts, self.rate));
+        self.al = Some(Aligner::new(&self.counts, self.rate));
         let mut o = first;
         o.channels = self.routes.len() as u16;
         Ok(vec![o])
@@ -950,6 +969,15 @@ impl Filter for Join {
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let a = frame.into_audio()?;
         self.s16 &= a.format() == SampleFormat::S16;
+        // the channels of a stream may have other names than its channel count suggests
+        // (`channelsplit` hands out single channels that keep theirs)
+        if a.channel_mask != 0 && self.names.get(pad).is_some_and(|n| n.is_none()) {
+            let names = crate::util::frame_channel_names(a.channels(), a.channel_mask);
+            if names.len() == self.counts[pad] {
+                self.names[pad] = Some(names);
+                self.route()?;
+            }
+        }
         let a = into_f32(Frame::Audio(a))?;
         let al = self.al.as_mut().ok_or_else(|| Error::invalid("filter not configured"))?;
         if !self.done {

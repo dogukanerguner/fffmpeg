@@ -4,6 +4,7 @@ use fffmpeg_core::{FilterDesc, Registry};
 
 pub mod color;
 pub mod geom;
+pub mod joint;
 pub mod multi;
 pub mod resample;
 pub mod scale;
@@ -85,6 +86,21 @@ pub fn register(reg: &mut Registry) {
     add(reg, "vstack", "N->V", &[], multi::make_vstack, "Stack video inputs vertically.");
     add(reg, "xstack", "N->V", &[], multi::make_xstack, "Stack video inputs into a custom layout.");
     add(reg, "blend", "VV->V", &[], multi::make_blend, "Blend two video frames into each other.");
+    add(
+        reg,
+        "mix",
+        "N->V",
+        &["inputs", "weights", "scale", "planes", "duration"],
+        joint::make_mix,
+        "Mix video inputs.",
+    );
+    let what = "Compute and apply a lookup table from two video inputs.";
+    add(reg, "lut2", "VV->V", &["c0", "c1", "c2", "c3", "d"], joint::make_lut2, what);
+    let what = "Displace pixels.";
+    add(reg, "displace", "VVV->V", &["edge"], joint::make_displace, what);
+    add(reg, "streamselect", "N->N", &["inputs", "map"], joint::make_streamselect, "Select video streams");
+    let what = "Generate a frame packed stereoscopic video.";
+    add(reg, "framepack", "VV->V", &["format"], joint::make_framepack, what);
     add(reg, "tblend", "V->V", &[], multi::make_tblend, "Blend successive frames.");
     add(reg, "concat", "N->N", &["n", "v", "a"], multi::make_concat, "Concatenate audio and video streams.");
     add(reg, "interleave", "N->V", &["nb_inputs"], multi::make_interleave, "Temporally interleave video inputs.");

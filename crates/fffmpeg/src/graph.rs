@@ -13,6 +13,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedFilter {
     pub name: String,
+    /// The name given to the instance: `a` in `scale@a=...`.
+    pub instance: Option<String>,
     pub args: String,
     pub in_labels: Vec<String>,
     pub out_labels: Vec<String>,
@@ -72,8 +74,9 @@ pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
             i += 1;
         }
         let mut name: String = s[start..i].iter().collect();
+        let mut instance = None;
         if let Some(at) = name.find('@') {
-            name.truncate(at);
+            instance = Some(name.split_off(at).split_off(1));
         }
         if name.is_empty() {
             return Err(Error::not_found("no such filter: ''"));
@@ -82,30 +85,40 @@ pub fn parse_graph(desc: &str) -> Result<Vec<Vec<ParsedFilter>>> {
         let mut args = String::new();
         if i < s.len() && s[i] == '=' {
             i += 1;
-            let mut quoted = false;
-            while i < s.len() {
-                let c = s[i];
-                if c == '\\' && i + 1 < s.len() {
-                    args.push(c);
-                    args.push(s[i + 1]);
-                    i += 2;
-                    continue;
+            // The graph takes off one level of quotes and escapes, the filter's option
+            // string is parsed with a second one. White space at the ends does not count
+            // unless it is quoted or escaped.
+            skip_ws(&mut i);
+            let mut kept = 0;
+            while i < s.len() && !matches!(s[i], ',' | ';' | '[') {
+                match s[i] {
+                    '\\' if i + 1 < s.len() => {
+                        args.push(s[i + 1]);
+                        i += 2;
+                        kept = args.len();
+                    }
+                    '\'' => {
+                        i += 1;
+                        while i < s.len() && s[i] != '\'' {
+                            args.push(s[i]);
+                            i += 1;
+                        }
+                        i += 1;
+                        kept = args.len();
+                    }
+                    c => {
+                        args.push(c);
+                        i += 1;
+                        if !c.is_whitespace() {
+                            kept = args.len();
+                        }
+                    }
                 }
-                if c == '\'' {
-                    quoted = !quoted;
-                    args.push(c);
-                    i += 1;
-                    continue;
-                }
-                if !quoted && matches!(c, ',' | ';' | '[') {
-                    break;
-                }
-                args.push(c);
-                i += 1;
             }
+            args.truncate(kept);
         }
         let out_labels = read_labels(&mut i)?;
-        chain.push(ParsedFilter { name, args: args.trim().to_string(), in_labels, out_labels });
+        chain.push(ParsedFilter { name, instance, args, in_labels, out_labels });
         skip_ws(&mut i);
         if i >= s.len() {
             break;
@@ -740,7 +753,10 @@ impl Graph {
                     configured: false,
                     finished: false,
                     source_time: f64::NEG_INFINITY,
-                    log_ctx: flog::instance_prefix(&pf.name, idx, true),
+                    log_ctx: match &pf.instance {
+                        Some(i) => flog::instance_prefix(&format!("{}@{i}", pf.name), idx, false),
+                        None => flog::instance_prefix(&pf.name, idx, true),
+                    },
                     enable,
                     frames_in: 0,
                     tail: false,
@@ -1252,7 +1268,8 @@ impl Graph {
     /// with, an `aresample` is put in front of it. True when a filter was inserted.
     fn insert_audio_converters(&mut self, i: usize) -> Result<bool> {
         let n_audio = self.nodes[i].in_media.iter().filter(|m| **m == MediaType::Audio).count();
-        if n_audio < 2 || self.aresample.is_none() {
+        let fixed = self.nodes[i].filter.fixed_audio_input();
+        if (n_audio < 2 && fixed == (None, None)) || self.aresample.is_none() {
             return Ok(false);
         }
         let mut inserted = false;
@@ -1260,22 +1277,23 @@ impl Graph {
             if self.nodes[i].in_media[pad] != MediaType::Audio {
                 continue;
             }
-            let Some((r, same_layout)) = self.nodes[i].filter.audio_input_ref(pad) else { continue };
-            let (Some(Some(want)), Some(Some(have))) = (self.nodes[i].in_info.get(r), self.nodes[i].in_info.get(pad))
-            else {
-                continue;
+            let Some(Some(have)) = self.nodes[i].in_info.get(pad) else { continue };
+            let (rate, channels) = if fixed != (None, None) {
+                (fixed.0.unwrap_or(have.sample_rate), fixed.1.unwrap_or(have.channels))
+            } else {
+                let Some((r, same_layout)) = self.nodes[i].filter.audio_input_ref(pad) else { continue };
+                let Some(Some(want)) = self.nodes[i].in_info.get(r) else { continue };
+                if want.media != MediaType::Audio || r == pad {
+                    continue;
+                }
+                (want.sample_rate, if same_layout { want.channels } else { have.channels })
             };
-            if want.media != MediaType::Audio || r == pad {
+            if rate == have.sample_rate && channels == have.channels {
                 continue;
             }
-            let rate_differs = want.sample_rate != have.sample_rate;
-            let layout_differs = same_layout && want.channels != have.channels;
-            if !rate_differs && !layout_differs {
-                continue;
-            }
-            let mut args = format!("{}", want.sample_rate);
-            if layout_differs {
-                args.push_str(&format!(":ochl={}", default_layout_name(want.channels)));
+            let mut args = format!("{rate}");
+            if channels != have.channels {
+                args.push_str(&format!(":ochl={}", default_layout_name(channels)));
             }
             // a filter that works in floating point gets it straight from the converter
             // (to a planar integer format swresample goes through floating point, which
@@ -1699,7 +1717,7 @@ mod tests {
         assert_eq!(c[0][0].in_labels, vec!["0:v"]);
         assert_eq!(c[0][0].out_labels, vec!["a"]);
         assert_eq!(c[1][0].in_labels, vec!["a", "1:v"]);
-        assert_eq!(c[1][0].args, "x='if(gt(t,1),10,0)':y=5");
+        assert_eq!(c[1][0].args, "x=if(gt(t,1),10,0):y=5");
         assert_eq!(c[1][0].out_labels, vec!["out"]);
         assert!(parse_graph("[a").is_err());
         assert!(parse_graph("").is_err());

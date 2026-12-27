@@ -14,8 +14,8 @@ pub fn pcm_layout(id: CodecId) -> Option<(usize, SampleFormat)> {
         PcmU8 | PcmS8 => (1, SampleFormat::U8),
         PcmAlaw | PcmMulaw => (1, SampleFormat::S16),
         PcmS16le | PcmS16be | PcmU16le | PcmU16be => (2, SampleFormat::S16),
-        PcmS24le | PcmS24be => (3, SampleFormat::S32),
-        PcmS32le | PcmS32be => (4, SampleFormat::S32),
+        PcmS24le | PcmS24be | PcmU24le | PcmU24be => (3, SampleFormat::S32),
+        PcmS32le | PcmS32be | PcmU32le | PcmU32be => (4, SampleFormat::S32),
         PcmF32le | PcmF32be => (4, SampleFormat::F32),
         PcmF64le | PcmF64be => (8, SampleFormat::F64),
         _ => return None,
@@ -264,6 +264,10 @@ pub fn decode_pcm(id: CodecId, data: &[u8], channels: usize) -> Result<AudioData
         PcmS16be => AudioData::S16(deint::<2, _>(data, ch, i16::from_be_bytes)),
         PcmU16le => AudioData::S16(deint::<2, _>(data, ch, |b| (u16::from_le_bytes(b) ^ 0x8000) as i16)),
         PcmU16be => AudioData::S16(deint::<2, _>(data, ch, |b| (u16::from_be_bytes(b) ^ 0x8000) as i16)),
+        PcmU24le => AudioData::S32(deint::<3, _>(data, ch, |b| i32::from_le_bytes([0, b[0], b[1], b[2] ^ 0x80]))),
+        PcmU24be => AudioData::S32(deint::<3, _>(data, ch, |b| i32::from_be_bytes([b[0] ^ 0x80, b[1], b[2], 0]))),
+        PcmU32le => AudioData::S32(deint::<4, _>(data, ch, |b| i32::from_le_bytes(b) ^ i32::MIN)),
+        PcmU32be => AudioData::S32(deint::<4, _>(data, ch, |b| i32::from_be_bytes(b) ^ i32::MIN)),
         PcmS24le => AudioData::S32(deint::<3, _>(data, ch, |b| i32::from_le_bytes([0, b[0], b[1], b[2]]))),
         PcmS24be => AudioData::S32(deint::<3, _>(data, ch, |b| i32::from_be_bytes([b[0], b[1], b[2], 0]))),
         PcmS32le => AudioData::S32(deint::<4, _>(data, ch, i32::from_le_bytes)),
@@ -296,6 +300,16 @@ pub fn encode_pcm(id: CodecId, data: &AudioData) -> Result<Vec<u8>> {
             let b = s.to_be_bytes();
             [b[0], b[1], b[2]]
         }),
+        (PcmU24le, AudioData::S32(p)) => inter::<3, _>(p, |s| {
+            let b = s.to_le_bytes();
+            [b[1], b[2], b[3] ^ 0x80]
+        }),
+        (PcmU24be, AudioData::S32(p)) => inter::<3, _>(p, |s| {
+            let b = s.to_be_bytes();
+            [b[0] ^ 0x80, b[1], b[2]]
+        }),
+        (PcmU32le, AudioData::S32(p)) => inter::<4, _>(p, |s| (s ^ i32::MIN).to_le_bytes()),
+        (PcmU32be, AudioData::S32(p)) => inter::<4, _>(p, |s| (s ^ i32::MIN).to_be_bytes()),
         (PcmS32le, AudioData::S32(p)) => inter::<4, _>(p, i32::to_le_bytes),
         (PcmS32be, AudioData::S32(p)) => inter::<4, _>(p, i32::to_be_bytes),
         (PcmF32le, AudioData::F32(p)) => inter::<4, _>(p, f32::to_le_bytes),
@@ -577,6 +591,10 @@ mod tests {
         CodecId::PcmS16be,
         CodecId::PcmU16le,
         CodecId::PcmU16be,
+        CodecId::PcmU24le,
+        CodecId::PcmU24be,
+        CodecId::PcmU32le,
+        CodecId::PcmU32be,
         CodecId::PcmS24le,
         CodecId::PcmS24be,
         CodecId::PcmS32le,
