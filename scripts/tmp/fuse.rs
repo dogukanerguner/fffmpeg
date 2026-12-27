@@ -2,7 +2,11 @@
 use std::arch::{aarch64::*,asm}; use std::time::Instant;
 #[inline(always)] unsafe fn mm(mut a:int32x4_t,s:uint8x16_t,c:int8x16_t)->int32x4_t{asm!(".arch_extension i8mm","usmmla {0:v}.4s, {1:v}.16b, {2:v}.16b",inout(vreg) a,in(vreg) s,in(vreg) c,options(pure,nomem,nostack));a}
 #[inline(always)] unsafe fn dt(mut a:int32x4_t,s:uint8x16_t,c:int8x16_t)->int32x4_t{asm!(".arch_extension i8mm","usdot {0:v}.4s, {1:v}.16b, {2:v}.16b",inout(vreg) a,in(vreg) s,in(vreg) c,options(pure,nomem,nostack));a}
-#[inline(always)] unsafe fn sd(mut a:int64x2_t,s:int16x8_t,c:int16x8_t)->int64x2_t{asm!(".arch_extension sve","sdot {0:z}.d, {1:z}.h, {2:z}.h",inout(vreg) a,in(vreg) s,in(vreg) c,options(pure,nomem,nostack));a}
+#[inline(always)] unsafe fn sd8(a:&mut [int64x2_t;8],p:*const i16,c:int16x8_t){let [a0,a1,a2,a3,a4,a5,a6,a7]=a;
+ asm!(".arch_extension sve","ldp q24,q25,[{p}]","ldp q26,q27,[{p},#32]","ldp q28,q29,[{p},#64]","ldp q30,q31,[{p},#96]",
+ "sdot z16.d,z24.h,z7.h","sdot z17.d,z25.h,z7.h","sdot z18.d,z26.h,z7.h","sdot z19.d,z27.h,z7.h","sdot z20.d,z28.h,z7.h","sdot z21.d,z29.h,z7.h","sdot z22.d,z30.h,z7.h","sdot z23.d,z31.h,z7.h",
+ p=in(reg) p,in("v7") c,inout("v16") *a0,inout("v17") *a1,inout("v18") *a2,inout("v19") *a3,inout("v20") *a4,inout("v21") *a5,inout("v22") *a6,inout("v23") *a7,
+ out("v24") _,out("v25") _,out("v26") _,out("v27") _,out("v28") _,out("v29") _,out("v30") _,out("v31") _,options(readonly,nostack));}
 static UP:[u8;16]=[255,0,1,2,255,4,5,6,255,8,9,10,255,12,13,14];
 // r0 r1 of outputs 0..3 in turn
 static WE:[u8;16]=[1,2,17,18,5,6,21,22,9,10,25,26,13,14,29,30];
@@ -14,7 +18,7 @@ static WD:[u8;16]=[1,2,9,10,17,18,25,26,5,6,13,14,21,22,29,30];
 #[inline(never)] unsafe fn v4<const Q:usize>(r:&[*const i16;Q],c:&[int16x8_t;Q],o:*mut u8,w:usize){
  let d=vdupq_n_s64(1<<18);
  for x in (0..w).step_by(16){let mut a=[d;8];
-  for k in 0..Q{for i in 0..8{a[i]=sd(a[i],vld1q_s16(r[k].add(4*x+8*i)),c[k]);}}
+  for k in 0..Q{sd8(&mut a,r[k].add(4*x),c[k]);}
   let n=|p,q|vreinterpretq_s16_s32(vuzp1q_s32(vreinterpretq_s32_s64(p),vreinterpretq_s32_s64(q)));
   let h=|p,q|vuzp2q_s16(p,q);
   let(l,m)=(h(n(a[0],a[1]),n(a[2],a[3])),h(n(a[4],a[5]),n(a[6],a[7])));
