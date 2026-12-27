@@ -1148,7 +1148,7 @@ mod tests {
     fn plane_and_frame_order_match_ffmpeg() {
         exact("swapuv", "", PixelFormat::Yuv420p);
         exact("shuffleplanes", "0:2:1", PixelFormat::Yuva444p);
-        exact("shuffleplanes", "map0=1:map1=0", PixelFormat::Gbrp);
+        exact("shuffleplanes", "map0=1:map1=0", PixelFormat::Gbrap);
         exact("shuffleframes", "0 2 1", PixelFormat::Yuv420p);
         exact("shuffleframes", "2 -1 0 1", PixelFormat::Yuv420p);
         assert!(registry().make_filter("shuffleframes", "0 5").is_err());
