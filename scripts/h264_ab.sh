@@ -37,7 +37,7 @@ def md5(p):
             h.update(b)
     return h.hexdigest()
 for label, c in clips:
-    best = {}
+    best, rss = {}, {}
     def cmd(n, t):
         if n == "ffmpeg":
             return ["ffmpeg", "-v", "error", "-hwaccel", "none", "-threads", str(t), "-i", c, "-an", "-f", "null", "-"]
@@ -45,13 +45,15 @@ for label, c in clips:
     for i in range(runs):
         for t in (1, 0):
             for n in names[i % len(names):] + names[:i % len(names)]:
-                a, w = os.times(), time.time()
-                subprocess.run(cmd(n, t), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=None if n == "ffmpeg" else cli_env)
-                w, b = time.time() - w, os.times()
-                u = b.children_user + b.children_system - a.children_user - a.children_system
+                w = time.time()
+                q = subprocess.Popen(cmd(n, t), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=None if n == "ffmpeg" else cli_env)
+                _, _, ru = os.wait4(q.pid, 0)
+                q.returncode = 0
+                w, u = time.time() - w, ru.ru_utime + ru.ru_stime
                 o = best.get((n, t), (9e9, 9e9))
                 best[n, t] = (min(o[0], w), min(o[1], u))
-    print(f"\n### {label} ({os.path.getsize(c) >> 20} MiB)\n\n| | 1 thread wall | CPU | vs ffmpeg | all wall | CPU | vs ffmpeg |\n|---|---|---|---|---|---|---|")
+                rss.setdefault((n, t), []).append(ru.ru_maxrss >> 10)
+    print(f"\n### {label} ({os.path.getsize(c) >> 20} MiB)\n\n| | 1 thread wall | CPU | vs ffmpeg | all wall | CPU | vs ffmpeg | MB 1t | MB all |\n|---|---|---|---|---|---|---|---|---|")
     for n in names:
         row = [n]
         for t in (1, 0):
@@ -59,6 +61,7 @@ for label, c in clips:
             q = best["ffmpeg", t][0] / w
             ratio.setdefault((n, t), []).append(q)
             row += [f"{w:.3f}", f"{u:.3f}", f"{q:.2f}"]
+        row += [str(sorted(rss[n, t])[runs // 2]) for t in (1, 0)]
         print("| " + " | ".join(row) + " |")
     ref = md5(["ffmpeg", "-v", "error", "-hwaccel", "none", "-i", c, "-an", "-fps_mode", "passthrough", "-f", "rawvideo", "-"])
     bad = [f"{n}/{t}" for n in names[1:] for t in ("1", "0") if md5([f"{out}/dec-{n}", c, "--stream", "--threads", t, "--out", "-"]) != ref]

@@ -1,0 +1,13 @@
+diff --git a/crates/fffmpeg-h264/src/decoder.rs b/crates/fffmpeg-h264/src/decoder.rs
+index 0632dd4..14bbb0f 100644
+--- a/crates/fffmpeg-h264/src/decoder.rs
++++ b/crates/fffmpeg-h264/src/decoder.rs
+@@ -22,7 +22,7 @@ const POC_HISTORY: usize = 16;
+ const MAX_PICTURES: usize = 40;
+ /// Frame threading: finished pictures allowed to queue up behind an unfinished one,
+ /// beyond one per thread, before new packets wait.
+-const QUEUE_SLACK: usize = 2;
++const QUEUE_SLACK: usize = 0;
+ /// Picture buffers that were idle for this many pictures in a row are released.
+ const TRIM_WINDOW: usize = 16;
+ /// Upper bound for the number of decoding threads.
