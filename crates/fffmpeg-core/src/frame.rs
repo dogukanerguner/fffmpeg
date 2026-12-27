@@ -30,6 +30,26 @@ impl Plane {
     }
 }
 
+/// `n` bytes with unspecified contents, for buffers that are overwritten completely
+/// before anything reads them. Skipping the zero fill matters for full frames: zeroed
+/// megabyte-sized blocks come back from the allocator as untouched pages and every
+/// one of them faults on first use.
+pub fn bytes_for_overwrite(n: usize) -> Vec<u8> {
+    bytes_for_overwrite_in(n, n)
+}
+
+/// [`bytes_for_overwrite`] with room for `capacity` bytes in all.
+pub fn bytes_for_overwrite_in(n: usize, capacity: usize) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(capacity.max(n));
+    // SAFETY: the capacity is at least `n` and `u8` has no invalid values or destructor; callers
+    // write every byte before the buffer is read (see the call sites).
+    #[allow(clippy::uninit_vec)]
+    unsafe {
+        v.set_len(n)
+    };
+    v
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PictureType {
     #[default]
@@ -87,6 +107,21 @@ impl VideoFrame {
             sar: Rational::new(1, 1),
             metadata: None,
         }
+    }
+
+    /// [`VideoFrame::new`] with unspecified pixels: the caller must overwrite every plane
+    /// completely.
+    pub fn for_overwrite(format: PixelFormat, width: usize, height: usize) -> VideoFrame {
+        let mut f = VideoFrame::new(format, 0, 0);
+        (f.width, f.height) = (width, height);
+        for (i, p) in f.planes.iter_mut().enumerate() {
+            p.stride = format.plane_row_bytes(i, width);
+            let n = p.stride * format.plane_height(i, height);
+            // the other planes may end up behind the first (`into_packed_bytes`)
+            let room = if i == 0 { format.image_size(width, height) } else { n };
+            p.data = bytes_for_overwrite_in(n, room);
+        }
+        f
     }
 
     /// Allocate a black frame (correct black for YUV formats).

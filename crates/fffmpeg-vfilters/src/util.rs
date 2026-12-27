@@ -359,20 +359,8 @@ pub fn blit(dst: &mut VideoFrame, src: &VideoFrame, x: usize, y: usize) {
 
 pub use fffmpeg_core::par::run_tasks;
 
-/// `n` bytes with unspecified contents, for buffers that are overwritten completely
-/// before anything reads them. Skipping the zero fill matters for full frames: zeroed
-/// megabyte-sized blocks come back from the allocator as untouched pages and every
-/// one of them faults on first use.
-pub fn bytes_for_overwrite(n: usize) -> Vec<u8> {
-    let mut v: Vec<u8> = Vec::with_capacity(n);
-    // SAFETY: the capacity is `n` and `u8` has no invalid values or destructor; callers
-    // write every byte before the buffer is read (see the call sites).
-    #[allow(clippy::uninit_vec)]
-    unsafe {
-        v.set_len(n)
-    };
-    v
-}
+pub use fffmpeg_core::frame::bytes_for_overwrite;
+use fffmpeg_core::frame::bytes_for_overwrite_in;
 
 /// A frame with tight strides whose pixels are unspecified: the caller must overwrite
 /// every plane completely. Plane buffers are taken from `pool` when one fits (its
@@ -398,6 +386,8 @@ pub fn frame_for_overwrite(format: PixelFormat, width: usize, height: usize, poo
                 b.truncate(n);
                 b
             }
+            // the rest of the picture may end up behind the first plane
+            None if p == 0 => bytes_for_overwrite_in(n, format.image_size(width, height)),
             None => bytes_for_overwrite(n),
         };
         plane.stride = stride;

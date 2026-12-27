@@ -126,6 +126,8 @@ enum Sink {
         plane: usize,
         comp: usize,
     },
+    /// The chroma of packed RGB, halved in width, to two planes.
+    Chroma,
     /// Two components alternating in one plane.
     Pair {
         plane: usize,
@@ -232,10 +234,23 @@ pub fn convert(src: &VideoFrame, format: PixelFormat, color: ColorInfo) -> Optio
             s
         }
     };
-    let mut dst = VideoFrame::new(format, w, h);
+    let mut dst = VideoFrame::for_overwrite(format, w, h);
     dst.copy_props(src);
     dst.color = color;
     scaler.run(src, &mut dst).then_some(dst)
+}
+
+impl Ring {
+    /// Make room for `slots` rows of picture `id`, forgetting those of another one.
+    fn claim(&mut self, id: u64, width: usize, slots: usize) {
+        if self.owner != id || self.width != width || self.tags.len() != slots {
+            self.owner = id;
+            self.width = width;
+            self.tags.clear();
+            self.tags.resize(slots, u32::MAX);
+            self.data.resize(width * slots, 0);
+        }
+    }
 }
 
 /// Rows of one component after the horizontal pass, addressed by row number.
@@ -415,6 +430,10 @@ impl Scaler {
                 None => (0..dd.planes as usize).map(|i| plane(i, i)).collect(),
             },
         };
+        let mut sinks = sinks;
+        if comps[1].halves_pixels() && matches!(sinks[..], [_, Sink::Plane { .. }, Sink::Plane { .. }, ..]) {
+            sinks.splice(1..3, [Sink::Chroma]);
+        }
         Some(Scaler { src: (sf, sw, sh), dst: (df, dw, dh), comps, sinks, to_rgb: ToRgb::new(&sc, full) })
     }
 
@@ -453,6 +472,7 @@ impl Scaler {
             let used: Vec<usize> = match sink {
                 Sink::Plane { plane, .. } | Sink::Pair { plane, .. } => vec![plane],
                 Sink::Packed { .. } | Sink::Yuv422 { .. } => vec![0],
+                Sink::Chroma => vec![1, 2],
                 Sink::Planar { alpha } => (0..3 + alpha as usize).collect(),
             };
             let first = tasks.len();
@@ -495,12 +515,19 @@ impl Scaler {
                     if let Some(row) = c.copied_row(src, y) {
                         out.copy_from_slice(row);
                     } else if let Some((row, picks)) = c.picked_row(src, y) {
-                        picks.run(row, out);
+                        picks.run(tier, row, out);
                     } else if matches!(c.source, Source::Neutral) {
                         out.fill(128);
-                    } else {
+                    } else if !c.weighed_row(tier, src, y, out) {
                         c.prepare(tier, src, id, y, &mut rings[comp], bytes, words);
                         c.taps(tier, y, &rings[comp]).v8(tier, &ROUND, out);
+                    }
+                }
+                Sink::Chroma => {
+                    let [_, u, v, _] = &mut *rings;
+                    self.prepare_chroma(tier, src, id, y, [&mut *u, &mut *v]);
+                    for ((data, stride), (c, ring)) in t.out.iter_mut().zip(self.comps[1..3].iter().zip([u, v])) {
+                        c.taps(tier, y, ring).v8(tier, &ROUND, &mut data[r * *stride..][..c.dw]);
                     }
                 }
                 Sink::Pair { comps, .. } => {
@@ -567,6 +594,33 @@ impl Scaler {
                         }
                     });
                 }
+            }
+        }
+    }
+
+    /// [`Component::prepare`] for both chroma components of RGB.
+    fn prepare_chroma(&self, tier: cpu::Tier, src: &VideoFrame, id: u64, y: usize, rings: [&mut Ring; 2]) {
+        let [u, v] = [&self.comps[1], &self.comps[2]];
+        let (Source::Rgb { r, g, b, step, w, .. }, Source::Rgb { w: w2, .. }) = (u.source, v.source) else { return };
+        let [ur, vr] = rings;
+        let taps = u.v.taps;
+        let width = u.dw.next_multiple_of(8);
+        ur.claim(id, width, taps + 1);
+        vr.claim(id, width, taps + 1);
+        let first = u.v.pos[y] as usize;
+        for row in (first..first + taps).filter(|row| u.v.coef[y * taps + row - first] != 0) {
+            let slot = row % (taps + 1);
+            if ur.tags[slot] == row as u32 && vr.tags[slot] == row as u32 {
+                continue;
+            }
+            (ur.tags[slot], vr.tags[slot]) = (row as u32, row as u32);
+            let p = &src.planes[0];
+            let px = &p.data[row * p.stride..][..src.width * step];
+            let out = [&mut ur.data[slot * width..][..u.dw], &mut vr.data[slot * width..][..u.dw]];
+            let at = [r.1, g.1, b.1];
+            match step {
+                3 => kernels::weigh_pair::<3>(tier, px, at, [w, w2], out),
+                _ => kernels::weigh_pair::<4>(tier, px, at, [w, w2], out),
             }
         }
     }
@@ -666,6 +720,34 @@ impl Component {
         }
     }
 
+    /// Whether the samples come out of the horizontal pass with 14 bits (those of RGB
+    /// without a change of size) instead of 15.
+    fn keeps_14_bits(&self) -> bool {
+        matches!(&*self.h, HPass::Words(a) if a.identity)
+            && matches!(self.source, Source::Rgb { .. })
+            && self.range.is_none()
+    }
+
+    /// Whether this is a chroma component made of two packed RGB pixels per sample.
+    fn halves_pixels(&self) -> bool {
+        self.keeps_14_bits() && matches!(self.source, Source::Rgb { half: true, step, .. } if step > 1)
+    }
+
+    /// Output row `y` straight from packed RGB, when no sample is filtered.
+    fn weighed_row(&self, tier: cpu::Tier, src: &VideoFrame, y: usize, out: &mut [u8]) -> bool {
+        let Source::Rgb { r, g, b, step, w, half: false } = self.source else { return false };
+        if step == 1 || !self.v.identity || !self.keeps_14_bits() {
+            return false;
+        }
+        let p = &src.planes[0];
+        let (px, at) = (&p.data[y * p.stride..][..src.width * step], [r.1, g.1, b.1]);
+        match step {
+            3 => kernels::weigh8::<3>(tier, px, at, w, out),
+            _ => kernels::weigh8::<4>(tier, px, at, w, out),
+        }
+        true
+    }
+
     /// The source row and the columns output row `y` picks its samples from, when every
     /// sample is a copy (`neighbor`).
     fn picked_row<'a>(&self, src: &'a VideoFrame, y: usize) -> Option<(&'a [u8], &kernels::Picks)> {
@@ -696,13 +778,7 @@ impl Component {
         let taps = self.v.taps;
         let width = self.dw.next_multiple_of(8);
         let slots = taps + 1;
-        if ring.owner != id || ring.width != width || ring.tags.len() != slots {
-            ring.owner = id;
-            ring.width = width;
-            ring.tags.clear();
-            ring.tags.resize(slots, u32::MAX);
-            ring.data.resize(width * slots, 0);
-        }
+        ring.claim(id, width, slots);
         let first = self.v.pos[y];
         for row in first..first + taps as u32 {
             let slot = row as usize % slots;
@@ -739,7 +815,8 @@ impl Component {
     /// Source rows `row` and `row + 1` where the filter can read them in place.
     fn row_pair<'a>(&self, src: &'a VideoFrame, row: usize) -> Option<[&'a [u8]; 2]> {
         let (HPass::Bytes(_), Source::Bytes { plane, step: 1, .. }) = (&*self.h, self.source) else { return None };
-        if row + 1 >= self.sh || self.v.taps == 1 {
+        // (single rows may be picked with gaps between them)
+        if row + 1 >= self.sh || (self.v.taps == 1 && !self.v.identity) {
             return None;
         }
         let p = &src.planes[plane];
@@ -749,8 +826,8 @@ impl Component {
 
     /// The horizontal filter, where it makes two rows at once whose samples alternate.
     fn weaves(&self, tier: cpu::Tier) -> Option<&HFilter8> {
-        match &*self.h {
-            HPass::Bytes(f) if f.weaves(tier) => Some(f),
+        match (&*self.h, self.source) {
+            (HPass::Bytes(f), Source::Bytes { .. }) if f.weaves(tier) => Some(f),
             _ => None,
         }
     }
@@ -771,13 +848,7 @@ impl Component {
         let taps = self.v.taps;
         let width = 2 * self.dw.next_multiple_of(32);
         let slots = taps.div_ceil(2) + 1;
-        if ring.owner != id || ring.width != width || ring.tags.len() != slots {
-            ring.owner = id;
-            ring.width = width;
-            ring.tags.clear();
-            ring.tags.resize(slots, u32::MAX);
-            ring.data.resize(width * slots, 0);
-        }
+        ring.claim(id, width, slots);
         for (pair, _) in self.pairs(y) {
             let slot = pair % slots;
             if ring.tags[slot] == pair as u32 {
@@ -816,6 +887,14 @@ impl Component {
         let first = self.v.pos[y] as usize;
         let coef = &self.v.coef[y * n..][..n];
         let row = |k: usize| &ring.data[(first + k) % ring.tags.len() * ring.width..][..ring.width];
+        if self.keeps_14_bits() {
+            // the missing bit goes to the weights
+            let used = |k: &usize| coef[*k] != 0;
+            if n % 2 == 0 && (0..n / 2).all(|k| coef[k] == coef[n - 1 - k]) {
+                return Rows::folded((0..n / 2).filter(used).map(|k| (row(k), row(n - 1 - k), 2 * coef[k])));
+            }
+            return Rows::plain((0..n).filter(used).map(|k| (row(k), 2 * coef[k])));
+        }
         Rows::plain((0..n).filter(|k| coef[*k] != 0).map(|k| (row(k), coef[k])))
     }
 
@@ -895,6 +974,10 @@ impl Component {
     fn filter_words(&self, tier: cpu::Tier, samples: &[i16], out: &mut [i16]) {
         match &*self.h {
             HPass::Words(a) if a.identity => {
+                if self.keeps_14_bits() {
+                    out[..samples.len()].copy_from_slice(samples);
+                    return;
+                }
                 for (o, s) in out.iter_mut().zip(samples) {
                     *o = ((*s as i32) << 1).min(32767) as i16;
                 }
