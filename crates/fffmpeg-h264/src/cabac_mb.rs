@@ -103,6 +103,12 @@ impl Ctx {
         self.bin(base + inc) != 0
     }
 
+    /// `mb_skip_flag` with a known context.
+    #[inline(always)]
+    pub fn cabac_skip_bin(&mut self, ctx: usize) -> bool {
+        self.bin(ctx) != 0
+    }
+
     /// The part of `mb_type` shared by all slice types once the macroblock is known to
     /// be intra. Returns 0 for I_NxN, 1..=24 for Intra16x16, 25 for I_PCM.
     fn cabac_intra_mb_type(&mut self, base: usize, intra_slice: bool) -> u32 {
@@ -573,7 +579,8 @@ impl Ctx {
             let mut cur = *st.get_unchecked(abs + 1);
             while k > 0 {
                 k -= 1;
-                if cabac.decode_reg_x::<BMI>(&mut cur) != 0 {
+                // (The sign refills for both bins, as does the first bin after this one.)
+                if cabac.decode_ahead::<BMI>(&mut cur) != 0 {
                     let level = above_one!(0usize);
                     gt1 = 1;
                     put!(k, level);
@@ -592,7 +599,7 @@ impl Ctx {
                 let mut first = *st.get_unchecked(abs);
                 while k > 0 {
                     k -= 1;
-                    let level = if cabac.decode_reg_x::<BMI>(&mut first) != 0 {
+                    let level = if cabac.decode_ahead::<BMI>(&mut first) != 0 {
                         let level = above_one!(gt1);
                         gt1 += 1;
                         level

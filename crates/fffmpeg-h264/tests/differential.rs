@@ -65,6 +65,14 @@ fn run(name: &str, ext: &str, src: &str, frames: usize, enc: &str) {
     }
 }
 
+/// A test card on which small objects move, some with parts of a sample per frame.
+const STILL: &str =
+    "smptehdbars=s=640x368:r=25[a];testsrc2=s=96x64:r=25[b];[a][b]overlay=x='100+t*37':y='90+20*sin(t*3)'";
+const STILL_FADE: &str =
+    "smptehdbars=s=640x368:r=25[a];testsrc2=s=96x64:r=25[b];[a][b]overlay=x='100+t*37':y=90,fade=in:0:50";
+/// Noise that changes in part of the picture only.
+const STILL_NOISE: &str = "smptehdbars=s=640x368:r=25[a];nullsrc=s=256x128:r=25,geq=random(1)*255:128:128[b];[a][b]overlay=x='100+t*20':y=100";
+
 macro_rules! cases {
     ($($name:ident: $ext:literal, $src:expr, $frames:literal, $enc:literal;)*) => {
         $(
@@ -140,6 +148,24 @@ cases! {
     // Other content.
     mandelbrot: "mp4", MANDEL, 40, "-c:v libx264 -profile:v high -bf 3 -refs 4 -crf 28";
     life: "mp4", LIFE, 40, "-c:v libx264 -profile:v main -bf 2";
+    // Pictures that mostly stand still: runs of skipped macroblocks without motion.
+    // Quantisers around the lowest one at which an edge is filtered.
+    deblock_qp_15: "mp4", MOTION, 20, "-c:v libx264 -profile:v high -bf 2 -qp 15 -x264-params ipratio=1.0:pbratio=1.2:chroma-qp-offset=0";
+    deblock_qp_13_offsets: "mp4", MOTION, 20, "-c:v libx264 -profile:v high -bf 2 -qp 13 -x264-params deblock=2,1:chroma-qp-offset=3";
+    deblock_qp_20_offsets: "mp4", MOTION, 20, "-c:v libx264 -profile:v high -bf 2 -qp 20 -x264-params deblock=-3,-2:chroma-qp-offset=-4";
+    deblock_qp_mixed: "mp4", STILL, 40, "-c:v libx264 -profile:v high -bf 2 -crf 11 -x264-params aq-mode=2:aq-strength=2.0:slices=3:chroma-qp-offset=2";
+    still_cabac: "mp4", STILL, 60, "-c:v libx264 -profile:v high -bf 2 -refs 3";
+    still_cavlc: "mp4", STILL, 60, "-c:v libx264 -profile:v main -coder 0 -bf 2 -refs 3";
+    still_baseline: "mp4", STILL, 60, "-c:v libx264 -profile:v baseline -refs 2";
+    still_weightb_pyramid: "mp4", STILL, 80, "-c:v libx264 -profile:v high -bf 4 -refs 5 -b_strategy 0 -x264-params weightb=1:b-pyramid=normal:direct=spatial";
+    still_no_weightb: "mp4", STILL, 60, "-c:v libx264 -profile:v high -bf 3 -x264-params weightb=0:direct=spatial";
+    still_temporal: "mp4", STILL, 60, "-c:v libx264 -profile:v high -bf 3 -x264-params direct=temporal";
+    still_fade: "mp4", STILL_FADE, 60, "-c:v libx264 -profile:v high -bf 2 -x264-params weightp=2";
+    still_fade_cavlc: "mp4", STILL_FADE, 60, "-c:v libx264 -profile:v main -coder 0 -bf 0 -x264-params weightp=2";
+    still_slices: "h264", STILL, 60, "-c:v libx264 -profile:v high -bf 2 -x264-params slice-max-mbs=101";
+    still_slices_cavlc: "h264", STILL, 60, "-c:v libx264 -profile:v main -coder 0 -bf 2 -x264-params slice-max-mbs=57";
+    still_deblock_strong: "mp4", STILL, 60, "-c:v libx264 -profile:v high -bf 2 -qp 40 -x264-params deblock=6,6";
+    still_noise: "mp4", STILL_NOISE, 60, "-c:v libx264 -profile:v high -bf 3 -refs 4 -qp 34";
     // Annex B elementary streams.
     annexb_high: "h264", MOTION, 40, "-c:v libx264 -profile:v high -bf 3 -refs 4";
     annexb_baseline: "h264", MOTION, 40, "-c:v libx264 -profile:v baseline";

@@ -15,9 +15,9 @@ fn sha1(parts: &[&[u8]]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
     for block in m.chunks_exact(64) {
         let mut w = [0u32; 80];
-        for i in 0..80 {
-            w[i] =
-                if i < 16 { be32(block, i * 4) } else { (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1) };
+        w.iter_mut().zip(block.chunks_exact(4)).for_each(|(w, b)| *w = be32(b, 0));
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
         let [mut a, mut b, mut c, mut d, mut e] = h;
         for (i, w) in w.iter().enumerate() {
