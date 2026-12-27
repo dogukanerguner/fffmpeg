@@ -57,7 +57,7 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 
 | Job | ffmpeg | fffmpeg | Speed-up | CPU ffmpeg / fffmpeg | Output ffmpeg / fffmpeg | Check |
 |---|---:|---:|---:|---:|---:|---|
-| H.264 1080p software decode → null (all cores) | 0.903 s | 0.738 s | **1.22×** | 6.02 / 4.53 s | – | – |
+| H.264 decode → null, synthetic static pattern 1080p (all cores) | 0.903 s | 0.738 s | **1.22×** | 6.02 / 4.53 s | – | – |
 | 1080p → 720p bicubic scale (raw) | 0.164 s | 0.097 s | **1.70×** | 0.77 / 0.53 s | 395.5 MiB / 395.5 MiB | PSNR vs ffmpeg output: 79.363343 dB |
 | 1080p → 720p lanczos scale (raw) | 0.207 s | 0.101 s | **2.04×** | 1.03 / 0.59 s | 395.5 MiB / 395.5 MiB | PSNR vs ffmpeg output: 77.746720 dB |
 | 1080p → MJPEG (q=3) | 0.354 s | 0.104 s | **3.42×** | 2.53 / 0.62 s | 29.8 MiB / 29.8 MiB | PSNR 27.469796 dB (ffmpeg 27.471585 dB) |
@@ -68,7 +68,7 @@ read the per-job rows. Jobs under ~0.1 s are dominated by process start-up and a
 | gblur sigma=3 (1080p) | 1.267 s | 0.390 s | **3.25×** | 4.82 / 2.93 s | 889.9 MiB / 889.9 MiB | PSNR vs ffmpeg output: 109.044961 dB |
 | H.264 → H.264 720p + AAC (hardware) | 3.391 s | 3.365 s | **1.01×** | 9.71 / 6.60 s | 29.7 MiB / 29.1 MiB | valid ✓ (60.00 s, ffmpeg 60.00 s) |
 | H.264 → HEVC 1080p (hardware) | 6.988 s | 6.959 s | **1.00×** | 4.73 / 3.07 s | 36.0 MiB / 35.6 MiB | PSNR 42.994770 dB (ffmpeg 42.870041 dB) |
-| H.264 1080p software decode → null (one thread) | 3.645 s | 2.474 s | **1.47×** | 3.68 / 2.54 s | – | – |
+| H.264 decode → null, synthetic static pattern 1080p (one thread) | 3.645 s | 2.474 s | **1.47×** | 3.68 / 2.54 s | – | – |
 | 1080p → H.264 software (OpenH264 vs libx264 veryfast) | 0.633 s | 0.506 s | **1.25×** | 4.02 / 1.39 s | 4.8 MiB / 4.8 MiB | PSNR 39.433769 dB (ffmpeg 40.697533 dB) |
 | 720p 8 s → AV1 (SVT-AV1 preset 10 on both sides) | 0.379 s | 0.375 s | **1.01×** | 2.45 / 2.46 s | 3.4 MiB / 3.4 MiB | PSNR 27.744536 dB (ffmpeg 27.744536 dB) |
 | 720p 8 s → AV1, fffmpeg with -chunks auto | 0.378 s | 0.372 s | **1.02×** | 2.43 / 2.89 s | 3.4 MiB / 3.4 MiB | PSNR 28.005085 dB (ffmpeg 27.744536 dB) |
