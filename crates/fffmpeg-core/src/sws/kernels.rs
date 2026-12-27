@@ -2009,8 +2009,9 @@ mod neon {
                 acc[2] = vmlal_n_s16(acc[2], vget_low_s16(b), *c);
                 acc[3] = vmlal_high_n_s16(acc[3], b, *c);
             }
-            let lo = vshrq_n_s16::<3>(vshrn_high_n_s32::<16>(vshrn_n_s32::<16>(acc[0]), acc[1]));
-            let hi = vshrq_n_s16::<3>(vshrn_high_n_s32::<16>(vshrn_n_s32::<16>(acc[2]), acc[3]));
+            // (the upper halves, then what is left of the 19 bits)
+            let high = |a, b| vshrq_n_s16::<3>(vuzp2q_s16(vreinterpretq_s16_s32(a), vreinterpretq_s16_s32(b)));
+            let (lo, hi) = (high(acc[0], acc[1]), high(acc[2], acc[3]));
             vst1q_s16(out.as_mut_ptr().add(x), lo);
             vst1q_s16(out.as_mut_ptr().add(x + 8), hi);
         }
