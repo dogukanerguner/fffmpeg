@@ -11,28 +11,28 @@
 class Fffmpeg < Formula
   desc "Media toolkit written in Rust with an ffmpeg-compatible command-line"
   homepage "https://github.com/dogukanerguner/fffmpeg"
-  version "0.3.0"
+  version "0.4.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
     on_arm do
-      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.3.0/fffmpeg-0.3.0-aarch64-apple-darwin.tar.gz"
-      sha256 "fbc6dde3f21cff6d0ae77c44a4648d69f6b06b92f50c2ae3fd08596871cd7838"
+      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.4.0/fffmpeg-0.4.0-aarch64-apple-darwin.tar.gz"
+      sha256 "7b440615fd4ce50b033388e5ee2fe32c900ec2553a5f4e556e41007476545e6a"
     end
     on_intel do
-      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.3.0/fffmpeg-0.3.0-x86_64-apple-darwin.tar.gz"
-      sha256 "3a2aee9f7093cdc2bb2f952969acdcf17d932a26b795f7659706030c237e2c21"
+      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.4.0/fffmpeg-0.4.0-x86_64-apple-darwin.tar.gz"
+      sha256 "3013bc37dd4ac4d5982c55386d44193e759bcf0b3b9cd941642e79bb744dfc24"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.3.0/fffmpeg-0.3.0-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "fb15e6deecf88fabaec273af3c3b118db5aaa94e4734f9bd05e87c3044b4d6c0"
+      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.4.0/fffmpeg-0.4.0-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "ec8f494f8a606091923bd4e441bcf924f4b9bc5da7bb9e18a9bd4a79e8a48d54"
     end
     on_intel do
-      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.3.0/fffmpeg-0.3.0-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "3219a06d6077dc345635dfa54b8913dd7c52ad3d92067fa2d3946ee256fbff11"
+      url "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.4.0/fffmpeg-0.4.0-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "6ea39f4c7f07ee13b94d2d7754ec8785a09c854bad24a18146f500d66474f477"
     end
   end
 
