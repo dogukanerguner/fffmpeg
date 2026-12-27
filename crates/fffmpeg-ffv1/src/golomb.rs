@@ -193,10 +193,20 @@ mod tests {
         {
             let n = bits.len();
             let data = (u32::from_str_radix(bits, 2).unwrap() << (32 - n)).to_be_bytes();
-            let mut s = VlcState { error_sum: 1 << k, ..FRESH };
+            let mut s = VlcState { error_sum: 1 << k, k, ..FRESH };
             // unsigned 2n is the signed value n, 2n + 1 is -n - 1
             let signed = if want & 1 == 0 { want / 2 } else { -(want / 2) - 1 };
             assert_eq!(BitReader::new(&data).get_vlc(&mut s, 8), fold(signed, 8));
+        }
+    }
+
+    #[test]
+    fn worked_out_ahead() {
+        let mut s = FRESH;
+        for i in 0..20_000i32 {
+            let k = (0..).find(|k| (s.count as i32) << k >= s.error_sum).unwrap();
+            assert_eq!((s.k, s.flip < 0), (k, 2 * s.drift as i32 + (s.count as i32) < 0));
+            s.update((i * 7919 % 511 - 250) >> (i / 1000 % 9));
         }
     }
 
