@@ -399,7 +399,7 @@ Two encoders are left out of the prebuilt binaries on every platform:
   whose `-preset` and `-crf` values mean what they mean with x264 on average (measurements and
   differences are in the section on `libfffh264`), prints a warning that says so, and `-encoders`
   lists the name as "accepted name, served by …". On macOS the hardware encoder
-  (`-c:v h264_videotoolbox`) needs far less CPU time; earlier releases used it there when no encoder was named.
+  (`-c:v h264_videotoolbox`) needs far less CPU time; releases up to 0.4.0 used it there when no encoder was named.
   `-c:v libx265` is served by the hardware HEVC encoder on macOS.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
