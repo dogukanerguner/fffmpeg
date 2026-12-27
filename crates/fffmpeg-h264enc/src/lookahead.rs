@@ -4,7 +4,7 @@
 use crate::frame::{Picture, Plane};
 use crate::par;
 use crate::par::Pool;
-use crate::pixel;
+use crate::pixel::{self, Base, Kernels};
 
 const LPAD: usize = 32;
 /// How far (whole low resolution samples) a block may reach outside the picture.
@@ -215,77 +215,71 @@ impl Search<'_> {
     fn bits(&self, mv: [i32; 2]) -> u32 {
         mv_bits(mv[0] - self.pred[0] as i32) + mv_bits(mv[1] - self.pred[1] as i32)
     }
+    /// Replace `best` (vector and cost: SAD + vector bits) by the first of the cheapest of
+    /// `v` if that is cheaper.
+    ///
+    /// # Safety
+    /// As [`Search::run`]; the vectors are within the limits, or half a sample beyond.
+    #[inline(always)]
+    unsafe fn try_all<const N: usize>(&self, best: &mut ([i32; 2], u32), v: [[i32; 2]; N]) {
+        // SAFETY: guaranteed by the caller.
+        let sad =
+            unsafe { Base::sad_n::<8, N>(self.cur, self.stride, v.map(|v| self.ptr(v) as *const u8), self.stride, 8) };
+        for (v, sad) in v.into_iter().zip(sad) {
+            let cost = sad + self.bits(v);
+            if cost < best.1 {
+                *best = (v, cost);
+            }
+        }
+    }
     /// Best vector (half-sample units) and its cost (SATD + vector bits).
     ///
     /// # Safety
     /// `cur` must be valid for 8 rows of 8 samples; the limits keep the reference
     /// block inside the padded planes.
-    unsafe fn run(&self, cands: &[[i16; 2]], iters: usize) -> ([i16; 2], u32) {
+    unsafe fn run(&self, cands: &[[i16; 2]; 5], iters: usize) -> ([i16; 2], u32) {
         // SAFETY: all positions are clamped to the limits.
         unsafe {
-            let sad = |mv: [i32; 2]| pixel::sad(self.cur, self.stride, self.ptr(mv), self.stride, 8, 8) + self.bits(mv);
             let clampf = |mv: [i16; 2]| {
                 [
                     ((mv[0] as i32) >> 1).clamp(self.lo[0], self.hi[0]) * 2,
                     ((mv[1] as i32) >> 1).clamp(self.lo[1], self.hi[1]) * 2,
                 ]
             };
-            let mut best = [0i32; 2];
-            let mut bc = sad(best);
-            for &c in cands {
-                let mv = clampf(c);
-                if mv != best {
-                    let s = sad(mv);
-                    if s < bc {
-                        bc = s;
-                        best = mv;
-                    }
-                }
-            }
+            let [a, b, c, d, e] = cands.map(clampf);
+            // The cheapest of the vectors and what `best` holds; the first of equals.
+            let mut best = ([0i32; 2], u32::MAX);
+            self.try_all(&mut best, [[0; 2], a, b, c, d, e]);
             let inside = |mv: [i32; 2]| {
                 mv[0] >= self.lo[0] * 2 && mv[0] <= self.hi[0] * 2 && mv[1] >= self.lo[1] * 2 && mv[1] <= self.hi[1] * 2
             };
             // A match this good needs no search.
-            if bc >= 96 {
+            if best.1 >= 96 {
                 // Hexagon steps, then the four neighbours.
                 for _ in 0..iters {
-                    let c = best;
-                    for d in [[4, 0], [-4, 0], [2, 4], [2, -4], [-2, 4], [-2, -4]] {
-                        let mv = [c[0] + d[0], c[1] + d[1]];
-                        if inside(mv) {
-                            let s = sad(mv);
-                            if s < bc {
-                                bc = s;
-                                best = mv;
-                            }
-                        }
+                    let c = best.0;
+                    let v = [[4, 0], [-4, 0], [2, 4], [2, -4], [-2, 4], [-2, -4]].map(|d| [c[0] + d[0], c[1] + d[1]]);
+                    if v.iter().all(|&v| inside(v)) {
+                        self.try_all(&mut best, v);
+                    } else {
+                        v.into_iter().filter(|&v| inside(v)).for_each(|v| self.try_all(&mut best, [v]));
                     }
-                    if best == c {
+                    if best.0 == c {
                         break;
                     }
                 }
-                let c = best;
-                for d in [[2, 0], [-2, 0], [0, 2], [0, -2]] {
-                    let mv = [c[0] + d[0], c[1] + d[1]];
-                    if inside(mv) {
-                        let s = sad(mv);
-                        if s < bc {
-                            bc = s;
-                            best = mv;
-                        }
-                    }
+                let c = best.0;
+                let v = [[2, 0], [-2, 0], [0, 2], [0, -2]].map(|d| [c[0] + d[0], c[1] + d[1]]);
+                if v.iter().all(|&v| inside(v)) {
+                    self.try_all(&mut best, v);
+                } else {
+                    v.into_iter().filter(|&v| inside(v)).for_each(|v| self.try_all(&mut best, [v]));
                 }
                 // Half-sample step.
-                let c = best;
-                for d in [[1, 0], [-1, 0], [0, 1], [0, -1]] {
-                    let mv = [c[0] + d[0], c[1] + d[1]];
-                    let s = sad(mv);
-                    if s < bc {
-                        bc = s;
-                        best = mv;
-                    }
-                }
+                let c = best.0;
+                self.try_all(&mut best, [[1, 0], [-1, 0], [0, 1], [0, -1]].map(|d| [c[0] + d[0], c[1] + d[1]]));
             }
+            let best = best.0;
             let bc = pixel::satd(self.cur, self.stride, self.ptr(best), self.stride, 8, 8) + self.bits(best);
             ([best[0] as i16, best[1] as i16], bc)
         }
