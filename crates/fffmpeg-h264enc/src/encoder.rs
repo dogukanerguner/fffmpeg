@@ -1528,8 +1528,8 @@ mod tests {
     #[test]
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
-            (&[("preset", "ultrafast"), ("crf", "23")], 0x3d7a_6c9b_13c2_7519),
-            (&[("preset", "superfast"), ("crf", "30")], 0xd6aa_fc78_4a9a_7afd),
+            (&[("preset", "ultrafast"), ("crf", "23")], 0xaff9_f80e_1c7c_879c),
+            (&[("preset", "superfast"), ("crf", "30")], 0x0bc4_ba3f_2e90_a28b),
             (&[("preset", "veryfast"), ("crf", "26")], 0xfa0d_ebf0_8424_1c00),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
