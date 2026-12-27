@@ -65,6 +65,8 @@ pub mod vorbis;
 
 #[cfg(feature = "opus")]
 pub mod opus;
+#[cfg(feature = "opus")]
+mod opusdec;
 
 #[cfg(feature = "mp3-encoder")]
 pub mod mp3enc;

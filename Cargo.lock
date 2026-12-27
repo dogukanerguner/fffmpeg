@@ -584,6 +584,7 @@ dependencies = [
  "lewton",
  "mp3lame-encoder",
  "opus-pure",
+ "rayon",
  "rusty_mp3",
  "symphonia-bundle-flac",
  "symphonia-bundle-mp3",
