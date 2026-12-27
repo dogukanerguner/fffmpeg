@@ -22,7 +22,7 @@ mod kernels;
 
 pub use filter::Kernel;
 use filter::{build, chroma_position, Axis, Geometry};
-use kernels::{HFilter8, Ramp, Rows, Weights, PADDING};
+use kernels::{HFilter8, List, Ramp, Rows, Weights, MOST_AROUND, PADDING};
 
 /// Options of a [`Scaler`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,6 +106,18 @@ enum HPass {
     },
 }
 
+/// Rows without samples below zero (the difference of any two fits 16 bits), whose vertical
+/// weights add up to one, can be summed up as differences: see [`Rows::around`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sign {
+    /// There are none.
+    Positive,
+    /// There may be some: noted per row.
+    Mixed,
+    /// The sums are not taken that way.
+    Any,
+}
+
 #[derive(Clone, Debug)]
 struct Component {
     source: Source,
@@ -117,9 +129,8 @@ struct Component {
     v: Arc<Axis>,
     /// Change of the sample range: (factor, offset).
     range: Option<(i32, i32)>,
-    /// No row has a sample below zero after the horizontal pass, so that the difference of
-    /// two fits 16 bits, and the vertical weights of a sample add up to one.
-    level: bool,
+    /// What is known of the rows after the horizontal pass.
+    sign: Sign,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -251,6 +262,8 @@ impl Ring {
             self.width = width;
             self.tags.clear();
             self.tags.resize(slots, u32::MAX);
+            self.below.clear();
+            self.below.resize(slots, false);
             self.data.resize(width * slots, 0);
         }
     }
@@ -262,6 +275,8 @@ struct Ring {
     owner: u64,
     width: usize,
     tags: Vec<u32>,
+    /// Which rows have samples below zero (kept for [`Sign::Mixed`]).
+    below: Vec<bool>,
     data: Vec<i16>,
 }
 
@@ -407,16 +422,16 @@ impl Scaler {
                 }
             }
         };
-        let level = |source: &Source, h: &HPass, v: &Axis, range: Option<(i32, i32)>| {
-            let positive = match h {
-                HPass::Widen => true,
-                HPass::Bytes(f) => f.positive(),
-                _ => false,
-            };
-            matches!(source, Source::Bytes { .. })
-                && positive
-                && range.map_or(true, |(_, add)| add >= 0)
-                && v.coef.chunks_exact(v.taps).all(|c| c.iter().map(|c| *c as i32).sum::<i32>() == 4096)
+        let sign = |source: &Source, h: &HPass, v: &Axis, range: Option<(i32, i32)>| {
+            let one = v.coef.chunks_exact(v.taps).all(|c| c.iter().map(|c| *c as i32).sum::<i32>() == 4096);
+            let above = range.map_or(true, |(_, add)| add >= 0);
+            match h {
+                _ if !one || !matches!(source, Source::Bytes { .. }) => Sign::Any,
+                HPass::Widen if above => Sign::Positive,
+                HPass::Bytes(f) if above && f.positive() => Sign::Positive,
+                HPass::Bytes(_) if (3..=MOST_AROUND).contains(&v.taps) => Sign::Mixed,
+                _ => Sign::Any,
+            }
         };
         let luma = |source, range| Component {
             source,
@@ -426,10 +441,10 @@ impl Scaler {
             h: Arc::clone(&lh),
             v: Arc::clone(&lv),
             range,
-            level: level(&source, &lh, &lv, range),
+            sign: sign(&source, &lh, &lv, range),
         };
         let chroma = |source| Component {
-            level: level(&source, &chh, &chv, cr),
+            sign: sign(&source, &chh, &chv, cr),
             source,
             sw: csw,
             sh: csh,
@@ -828,6 +843,11 @@ impl Component {
                     kernels::change_range(&mut ring.data[slot * width..][..width], mul, add);
                     kernels::change_range(&mut ring.data[next * width..][..width], mul, add);
                 }
+                if self.sign == Sign::Mixed {
+                    for slot in [slot, next] {
+                        ring.below[slot] = kernels::has_negative(&ring.data[slot * width..][..width]);
+                    }
+                }
                 continue;
             }
             ring.tags[slot] = row;
@@ -835,6 +855,9 @@ impl Component {
             self.filter_row(tier, src, row as usize, out, bytes, words);
             if let Some((mul, add)) = self.range {
                 kernels::change_range(out, mul, add);
+            }
+            if self.sign == Sign::Mixed {
+                ring.below[slot] = kernels::has_negative(out);
             }
         }
     }
@@ -854,8 +877,7 @@ impl Component {
     /// The horizontal filter, where it makes two rows at once whose samples alternate.
     fn weaves(&self, tier: cpu::Tier) -> Option<&HFilter8> {
         match (&*self.h, self.source) {
-            // (two rows are mixed faster than a pair is summed)
-            (HPass::Bytes(f), Source::Bytes { .. }) if f.weaves(tier) && !(self.level && self.v.taps == 2) => Some(f),
+            (HPass::Bytes(f), Source::Bytes { .. }) if f.weaves(tier) => Some(f),
             _ => None,
         }
     }
@@ -930,13 +952,27 @@ impl Component {
             }
             return Rows::plain((0..n).filter(used).map(|k| (row(k), 2 * coef[k])));
         }
-        let rows = (0..n).filter(|k| coef[*k] != 0).map(|k| (row(k), coef[k]));
-        if self.level && (cfg!(target_arch = "aarch64") || n == 2) {
-            if let Some(r) = Rows::around(rows.clone()) {
+        let mut rows = List::new((&[][..], 0));
+        let mut at = start;
+        let mut below = false;
+        for c in coef {
+            if *c != 0 {
+                below |= ring.below[at];
+                rows.push((&ring.data[at * ring.width..][..ring.width], *c));
+            }
+            at = if at + 1 == slots { 0 } else { at + 1 };
+        }
+        let positive = match self.sign {
+            Sign::Positive => rows.len() <= MOST_AROUND,
+            Sign::Mixed => !below,
+            Sign::Any => false,
+        };
+        if positive {
+            if let Some(r) = Rows::around(&rows) {
                 return r;
             }
         }
-        Rows::plain(rows)
+        Rows::Plain(rows)
     }
 
     /// A source row of bytes, followed by [`PADDING`] readable ones: in place, or

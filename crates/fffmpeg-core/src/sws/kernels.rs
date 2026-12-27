@@ -126,7 +126,7 @@ impl Duos {
 /// `a (1 - w) + b w = a + (b - a) w`: a single product, whose high half has all that is
 /// left of the result, and a shift.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 struct Lerp {
     /// Per eight outputs: the first sample, which of the 16 bytes behind it are the ones
     /// with more and with less weight, and the smaller weights.
@@ -337,7 +337,7 @@ impl HFilter8 {
             picks: a.copies.then(|| Picks::new(a.pos.clone())),
             pairs: if cfg!(target_arch = "x86_64") { Pairs::new(a) } else { None },
             duos: if cfg!(target_arch = "aarch64") { Duos::new(a, scale) } else { None },
-            lerp: Lerp::new(a),
+            lerp: if cfg!(target_arch = "aarch64") { Lerp::new(a) } else { None },
         };
         for b in 0..blocks {
             let p: [u32; 4] = std::array::from_fn(|k| a.pos[at(4 * b + k)]);
@@ -415,9 +415,7 @@ impl HFilter8 {
         if tier >= Tier::Ssse3 {
             // SAFETY: as above, and the CPU supports `tier`.
             unsafe {
-                if let (Some(l), true) = (&self.lerp, tier >= Tier::Avx2) {
-                    x86::h8_lerp(l, src, out)
-                } else if tier >= Tier::Avx2 {
+                if tier >= Tier::Avx2 {
                     x86::h8_avx2(self, src, out)
                 } else {
                     x86::h8_ssse3(self, src, out)
@@ -576,23 +574,41 @@ pub type VTap<'a> = (&'a [i16], i16);
 #[derive(Clone, Debug)]
 pub struct List<T> {
     few: [T; 8],
+    /// How many.
     n: usize,
-    /// All of them, when they are more.
+    /// All of them, when they are more than eight.
     many: Vec<T>,
 }
 
 impl<T: Copy> List<T> {
     #[inline(always)]
-    fn collect(blank: T, mut items: impl Iterator<Item = T>) -> List<T> {
-        let mut n = 0;
-        let few = std::array::from_fn(|_| items.next().inspect(|_| n += 1).unwrap_or(blank));
-        let mut many = Vec::new();
-        if let (8, Some(v)) = (n, items.next()) {
-            many.extend_from_slice(&few);
-            many.push(v);
-            many.extend(items);
+    pub fn new(blank: T) -> List<T> {
+        List { few: [blank; 8], n: 0, many: Vec::new() }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, v: T) {
+        if let Some(o) = self.few.get_mut(self.n) {
+            *o = v;
+        } else {
+            if self.n == self.few.len() {
+                self.many.extend_from_slice(&self.few);
+            }
+            self.many.push(v);
         }
-        List { few, n, many }
+        self.n += 1;
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    #[inline(always)]
+    fn collect(blank: T, items: impl Iterator<Item = T>) -> List<T> {
+        let mut l = List::new(blank);
+        items.for_each(|v| l.push(v));
+        l
     }
 
     #[inline(always)]
@@ -605,6 +621,16 @@ impl<T: Copy> List<T> {
     }
 }
 
+/// How many taps of a vertical filter are worth summing up as [`Rows::around`]. It saves
+/// one product per sample and most of the narrowing for a subtraction per tap: a gain where
+/// products are the bottleneck. (Two rows need only the high halves of the products. x86
+/// sums up pairs of rows at once, which is faster still.)
+pub const MOST_AROUND: usize = match () {
+    _ if !cfg!(target_arch = "aarch64") => 0,
+    _ if cfg!(target_vendor = "apple") => 2,
+    _ => 12,
+};
+
 /// The rows a row of output is made of, with their weights.
 #[derive(Clone, Debug)]
 pub enum Rows<'a> {
@@ -612,7 +638,7 @@ pub enum Rows<'a> {
     Woven(List<VPair<'a>>),
     /// Symmetric filters over samples of 14 bits: two rows that have the same weight.
     Folded(List<VFold<'a>>),
-    /// One row and the weights (16 fractional bits) of the differences to it.
+    /// One row and the weights (15 fractional bits) of the differences to it.
     Around(&'a [i16], List<VTap<'a>>),
 }
 
@@ -633,31 +659,34 @@ impl<'a> Rows<'a> {
 
     /// Rows with weights that add up to 4096, as what the others add to the one with most
     /// weight. No two rows may differ by more than 32767 anywhere, and the other weights
-    /// must be below 2048 (or a single 2048); `None` if they are not.
+    /// must add up to less than one, whatever their signs; `None` if they do not.
     ///
     /// `sum (c_k s_k) >> 12 = s_0 + (sum (c_k (s_k - s_0)) >> 12)`, so one tap needs no
     /// product, and the high halves of the sums are all that is needed of them.
-    pub fn around(items: impl Iterator<Item = VTap<'a>> + Clone) -> Option<Rows<'a>> {
-        let (at, (center, _)) = items.clone().enumerate().max_by_key(|(_, t)| t.1)?;
-        let others = items.enumerate().filter(|(k, _)| *k != at).map(|(_, t)| t);
-        let count = others.clone().count();
-        // the products add up to less than 2^31
-        let small = |c: i16| c.unsigned_abs() < 2048;
-        let total: u32 = others.clone().map(|(_, c)| c.unsigned_abs() as u32).sum();
-        let ok = match count {
-            0 => true,
-            1 => others.clone().all(|(_, c)| (0..=2048).contains(&c)),
-            _ => others.clone().all(|(_, c)| small(c)) && total < 4096,
-        };
-        // (2048 << 4 is stored as -32768 and handled as 32768 with a single row)
-        ok.then(|| Rows::Around(center, List::collect((&[][..], 0), others.map(|(r, c)| (r, c.wrapping_shl(4))))))
+    pub fn around(rows: &List<VTap<'a>>) -> Option<Rows<'a>> {
+        let rows = rows.as_slice();
+        let mut at = 0;
+        for (k, r) in rows.iter().enumerate() {
+            if r.1 > rows[at].1 {
+                at = k;
+            }
+        }
+        let mut others = List::new((&[][..], 0));
+        let mut total = 0;
+        for (k, (r, c)) in rows.iter().enumerate() {
+            if k != at {
+                others.push((*r, c.wrapping_shl(3)));
+                total += c.unsigned_abs() as u32;
+            }
+        }
+        // (so twice the products add up to less than 2^31)
+        Some(Rows::Around(rows.get(at)?.0, others)).filter(|_| total < 4096)
     }
 
     /// The same as plain rows.
     fn spread(center: &'a [i16], others: &List<VTap<'a>>) -> List<VTap<'a>> {
-        let weight = |c: i16| if c == i16::MIN && others.n == 1 { 2048 } else { c >> 4 };
-        let rest: i16 = others.as_slice().iter().map(|(_, c)| weight(*c)).sum();
-        let all = std::iter::once((center, 4096 - rest)).chain(others.as_slice().iter().map(|(r, c)| (*r, weight(*c))));
+        let rest: i16 = others.as_slice().iter().map(|(_, c)| c >> 3).sum();
+        let all = std::iter::once((center, 4096 - rest)).chain(others.as_slice().iter().map(|(r, c)| (*r, c >> 3)));
         List::collect((&[][..], 0), all)
     }
 
@@ -708,6 +737,11 @@ impl<'a> Rows<'a> {
     }
 }
 
+/// Whether a row has a sample below zero.
+pub fn has_negative(row: &[i16]) -> bool {
+    row.chunks(64).any(|c| c.iter().fold(0, |a, v| a | v) < 0)
+}
+
 /// Vertical pass to 8 bits: `(sum + (dither[x & 7] << 12)) >> 19`, clipped. The plain
 /// rounding is a dither of 64 everywhere.
 pub fn v8(tier: Tier, taps: &[VTap<'_>], dither: &[u8; 8], out: &mut [u8]) {
@@ -753,23 +787,12 @@ fn v8_around(tier: Tier, center: &[i16], others: &[VTap<'_>], dither: &[u8; 8], 
     #[cfg(target_arch = "aarch64")]
     // SAFETY: every row holds the samples that are read (checked above).
     let done = unsafe { neon::v8_around(center, others, dither, out) };
-    #[cfg(target_arch = "x86_64")]
-    let done = if tier >= Tier::Avx2 && others.len() <= 1 {
-        // SAFETY: as above, and the CPU has AVX2.
-        unsafe { x86::v8_blend(center, others.first().copied(), dither, out) }
-    } else {
-        0
-    };
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "aarch64"))]
     let done = 0;
-    let single = others.len() == 1;
     for (x, o) in out.iter_mut().enumerate().skip(done) {
         let c = center[x] as i32;
-        let more = others.iter().fold(0, |v, (r, w)| {
-            let w = if single { *w as u16 as i32 } else { *w as i32 };
-            v + (r[x] as i32 - c) * w
-        });
-        *o = ((c + (more >> 16) + dither[x & 7] as i32) >> 7).clamp(0, 255) as u8;
+        let more = others.iter().fold(0, |v, (r, w)| v + (r[x] as i32 - c) * *w as i32);
+        *o = ((c + (more >> 15) + dither[x & 7] as i32) >> 7).clamp(0, 255) as u8;
     }
 }
 
@@ -1743,23 +1766,21 @@ mod neon {
         let c = center.as_ptr();
         let rows: [*const i16; N] = core::array::from_fn(|k| others[k].0.as_ptr());
         let w: [int16x4_t; N] = core::array::from_fn(|k| vdup_n_s16(others[k].1));
-        // half the weight of a single row, which may be 32768
-        let half = vdupq_n_s16(others.first().map_or(0, |t| (t.1 as u16 >> 1) as i16));
         let d = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(dither.as_ptr())));
         let eight = |x: usize| {
             let c = vld1q_s16(c.add(x));
             let more = |k: usize| vsubq_s16(vld1q_s16(rows[k].add(x)), c);
             let sum = match N {
                 0 => c,
-                1 => vaddq_s16(c, vqdmulhq_s16(more(0), half)),
+                1 => vqaddq_s16(c, vqdmulhq_lane_s16::<0>(more(0), w[0])),
                 _ => {
                     let a = more(0);
-                    let mut lo = vmull_lane_s16::<0>(vget_low_s16(a), w[0]);
-                    let mut hi = vmull_high_lane_s16::<0>(a, w[0]);
+                    let mut lo = vqdmull_lane_s16::<0>(vget_low_s16(a), w[0]);
+                    let mut hi = vqdmull_high_lane_s16::<0>(a, w[0]);
                     for k in 1..N {
                         let a = more(k);
-                        lo = vmlal_lane_s16::<0>(lo, vget_low_s16(a), w[k]);
-                        hi = vmlal_high_lane_s16::<0>(hi, a, w[k]);
+                        lo = vqdmlal_lane_s16::<0>(lo, vget_low_s16(a), w[k]);
+                        hi = vqdmlal_high_lane_s16::<0>(hi, a, w[k]);
                     }
                     vqaddq_s16(c, vuzp2q_s16(vreinterpretq_s16_s32(lo), vreinterpretq_s16_s32(hi)))
                 }
@@ -1800,7 +1821,7 @@ mod neon {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{h16_portable, v32_portable, Axis, HFilter8, Lerp, Pairs, Ramp, VFold, VPair, VTap, Weights};
+    use super::{h16_portable, v32_portable, Axis, HFilter8, Pairs, Ramp, VFold, VPair, VTap, Weights};
     use core::arch::x86_64::*;
 
     #[target_feature(enable = "avx2")]
@@ -1836,59 +1857,6 @@ mod x86 {
 
     /// Whole groups of 16 samples of [`super::v16`]; returns how many samples that makes.
     ///
-    /// # Safety
-    /// The row holds `f.reach()` samples, `out` eight samples per block; the CPU has AVX2.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn h8_lerp(f: &Lerp, src: &[u8], out: &mut [i16]) {
-        let both = |a: *const u8, b: *const u8| {
-            _mm256_inserti128_si256::<1>(
-                _mm256_castsi128_si256(_mm_loadu_si128(a as *const _)),
-                _mm_loadu_si128(b as *const _),
-            )
-        };
-        for (i, b) in f.blocks.chunks(2).enumerate() {
-            let (p, q) = (&b[0], &b[b.len() - 1]);
-            let v = both(src.as_ptr().add(p.first as usize), src.as_ptr().add(q.first as usize));
-            let near = _mm256_shuffle_epi8(v, both(p.near.as_ptr(), q.near.as_ptr()));
-            let far = _mm256_shuffle_epi8(v, both(p.far.as_ptr(), q.far.as_ptr()));
-            // samples times 128
-            let (near, far) = (_mm256_srli_epi16::<1>(near), _mm256_srli_epi16::<1>(far));
-            // times minus four times the weight, which is at most 32768
-            let w = both(p.weight.as_ptr() as *const u8, q.weight.as_ptr() as *const u8);
-            let w = _mm256_sub_epi16(_mm256_setzero_si256(), _mm256_slli_epi16::<2>(w));
-            let r = _mm256_add_epi16(near, _mm256_mulhi_epi16(_mm256_sub_epi16(near, far), w));
-            let o = out.as_mut_ptr().add(16 * i) as *mut __m128i;
-            if b.len() == 2 {
-                _mm256_storeu_si256(o as *mut __m256i, r);
-            } else {
-                _mm_storeu_si128(o, _mm256_castsi256_si128(r));
-            }
-        }
-    }
-
-    /// Whole groups of 32 samples; returns how many.
-    ///
-    /// # Safety
-    /// Every row holds at least `out.len()` samples; the CPU has AVX2.
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn v8_blend(center: &[i16], other: Option<VTap<'_>>, dither: &[u8; 8], out: &mut [u8]) -> usize {
-        let n = out.len() / 32 * 32;
-        let load = |r: &[i16], x: usize| _mm256_loadu_si256(r.as_ptr().add(x) as *const __m256i);
-        let (row, w) = other.unwrap_or((center, 0));
-        let w = _mm256_set1_epi16(w.wrapping_neg());
-        let d = _mm256_broadcastsi128_si256(_mm_cvtepu8_epi16(_mm_loadl_epi64(dither.as_ptr() as *const __m128i)));
-        let sixteen = |x: usize| {
-            let c = load(center, x);
-            let v = _mm256_add_epi16(c, _mm256_mulhi_epi16(_mm256_sub_epi16(c, load(row, x)), w));
-            _mm256_srai_epi16::<7>(_mm256_adds_epi16(v, d))
-        };
-        for x in (0..n).step_by(32) {
-            let v = _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi16(sixteen(x), sixteen(x + 16)));
-            _mm256_storeu_si256(out.as_mut_ptr().add(x) as *mut __m256i, v);
-        }
-        n
-    }
-
     /// # Safety
     /// Every row of `taps` holds `out.len()` samples; the CPU must have AVX2.
     #[target_feature(enable = "avx2")]
@@ -2597,10 +2565,12 @@ mod tests {
                 &[-300, 2000, 2047, 349],
                 &[10, 700, 1338, 1338, 700, 10],
                 &[-200, 1900, 1900, -200, 696],
+                &[-900, 2200, 2200, -900, 1496],
+                &[-1000, 5096],
             ] {
                 let taps: Vec<VTap<'_>> = rows.iter().map(|r| &r[..]).zip(weights.iter().copied()).collect();
-                let around = Rows::around(taps.iter().copied());
-                assert_eq!(around.is_some(), weights[0] != -300 || weights[1] == 2000, "{weights:?}");
+                let around = Rows::around(&List::collect((&[][..], 0), taps.iter().copied()));
+                assert_eq!(around.is_some(), *weights != [-900, 2200, 2200, -900, 1496], "{weights:?}");
                 let Some(around) = around else { continue };
                 for n in [3, 16, 47, 64, 99] {
                     for dither in [[64u8; 8], [0; 8], [0, 9, 127, 3, 64, 1, 77, 100]] {
