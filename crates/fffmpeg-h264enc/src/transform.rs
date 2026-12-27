@@ -122,7 +122,7 @@ pub fn fdct4(b: &mut [i16; 16]) {
 }
 
 /// 8x8 forward transform of a residual block (raster order), in place.
-#[inline]
+#[inline(always)]
 pub fn fdct8(b: &mut [i16; 64]) {
     let rows: [V8; 8] = std::array::from_fn(|y| std::array::from_fn(|x| b[8 * y + x]));
     let r = fwd8_v(transpose8(fwd8_v(transpose8(rows))));

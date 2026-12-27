@@ -4,8 +4,11 @@
 //! The Hadamard kernels work on both 128-bit halves of a register independently: the
 //! two halves hold neighbouring 8-sample columns (or the upper and lower half of an
 //! 8-sample wide block).
+//!
+//! The same SATD with AVX-512 was measured and left out: the encoder got 1 % slower with it
+//! on two generations of Xeon and 1 % faster on Zen 5.
 use crate::frame::Plane;
-use crate::pixel::Kernels;
+use crate::pixel::{Kernels, Quant};
 use core::arch::x86_64::*;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -407,4 +410,127 @@ pub unsafe fn hpel_outputs(planes: &[Plane; 4], y: isize, mid: &[i16]) -> usize 
         x += 16;
     }
     x
+}
+
+/// `scalar::quant16` of a register full of coefficients.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn quant(c: __m256i, mf: __m256i, bias: __m256i, shift: __m128i) -> __m256i {
+    let a = _mm256_abs_epi16(c);
+    let (pl, ph) = (_mm256_mullo_epi16(a, mf), _mm256_mulhi_epu16(a, mf));
+    let lo = _mm256_srl_epi32(_mm256_add_epi32(_mm256_unpacklo_epi16(pl, ph), bias), shift);
+    let hi = _mm256_srl_epi32(_mm256_add_epi32(_mm256_unpackhi_epi16(pl, ph), bias), shift);
+    // The sums stay below 2^31, so the signed saturation clamps what exceeds 16 bits to
+    // 32767 and the minimum finishes the job.
+    let l = _mm256_min_epi16(_mm256_packs_epi32(lo, hi), _mm256_set1_epi16(2047));
+    _mm256_sign_epi16(l, c)
+}
+
+/// Bit `i` is set when lane `i` of `a`, then `b`, is not zero.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn nonzero(a: __m256i, b: __m256i) -> u32 {
+    let z = _mm256_cmpeq_epi8(_mm256_packs_epi16(a, b), _mm256_setzero_si256());
+    !_mm256_movemask_epi8(_mm256_permute4x64_epi64::<0xd8>(z)) as u32
+}
+
+/// # Safety
+/// AVX2 is available; otherwise as `pixel::residual4`.
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+pub unsafe fn residual4<const DC: bool>(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<16>,
+) -> ([i16; 4], u64) {
+    // Rows `y` and `y + 4` of the residual in the two halves.
+    // SAFETY: rows below 8 of both blocks are readable for 8 samples.
+    let row = |y: usize| unsafe {
+        let pair = |p: *const u8, s: usize| {
+            let r = |y: usize| _mm_loadl_epi64(p.add(y * s) as *const __m128i);
+            _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(r(y), r(y + 4)))
+        };
+        _mm256_sub_epi16(pair(src, ss), pair(pred, ps))
+    };
+    let fwd = |d: [__m256i; 4]| {
+        let a0 = _mm256_add_epi16(d[0], d[3]);
+        let a1 = _mm256_add_epi16(d[1], d[2]);
+        let a2 = _mm256_sub_epi16(d[1], d[2]);
+        let a3 = _mm256_sub_epi16(d[0], d[3]);
+        [
+            _mm256_add_epi16(a0, a1),
+            _mm256_add_epi16(_mm256_add_epi16(a3, a3), a2),
+            _mm256_sub_epi16(a0, a1),
+            _mm256_sub_epi16(a3, _mm256_add_epi16(a2, a2)),
+        ]
+    };
+    // Transposes the 4x4 matrix in every quarter.
+    let transpose = |r: [__m256i; 4]| {
+        let (l0, l1) = (_mm256_unpacklo_epi16(r[0], r[1]), _mm256_unpacklo_epi16(r[2], r[3]));
+        let (h0, h1) = (_mm256_unpackhi_epi16(r[0], r[1]), _mm256_unpackhi_epi16(r[2], r[3]));
+        let (l01, l23) = (_mm256_unpacklo_epi32(l0, l1), _mm256_unpackhi_epi32(l0, l1));
+        let (h01, h23) = (_mm256_unpacklo_epi32(h0, h1), _mm256_unpackhi_epi32(h0, h1));
+        [
+            _mm256_unpacklo_epi64(l01, h01),
+            _mm256_unpackhi_epi64(l01, h01),
+            _mm256_unpacklo_epi64(l23, h23),
+            _mm256_unpackhi_epi64(l23, h23),
+        ]
+    };
+    let v = fwd(transpose(fwd(transpose([row(0), row(1), row(2), row(3)]))));
+    let (l01, l23) = (_mm256_unpacklo_epi64(v[0], v[1]), _mm256_unpacklo_epi64(v[2], v[3]));
+    let (h01, h23) = (_mm256_unpackhi_epi64(v[0], v[1]), _mm256_unpackhi_epi64(v[2], v[3]));
+    let mut c = [
+        _mm256_permute2x128_si256::<0x20>(l01, l23),
+        _mm256_permute2x128_si256::<0x20>(h01, h23),
+        _mm256_permute2x128_si256::<0x31>(l01, l23),
+        _mm256_permute2x128_si256::<0x31>(h01, h23),
+    ];
+    let mut dc = [0i16; 4];
+    if DC {
+        let no_dc = _mm256_setr_epi16(0, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+        for (c, dc) in c.iter_mut().zip(&mut dc) {
+            *dc = _mm_cvtsi128_si32(_mm256_castsi256_si128(*c)) as i16;
+            *c = _mm256_and_si256(*c, no_dc);
+        }
+    }
+    // SAFETY: `mf` holds sixteen values.
+    let mf = unsafe { _mm256_loadu_si256(q.mf.as_ptr() as *const __m256i) };
+    let (bias, shift) = (_mm256_set1_epi32(q.bias as i32), _mm_cvtsi32_si128(q.shift as i32));
+    let l = c.map(|c| quant(c, mf, bias, shift));
+    for (o, l) in out.as_chunks_mut::<16>().0.iter_mut().zip(l) {
+        // SAFETY: a chunk holds sixteen values.
+        unsafe { _mm256_storeu_si256(o.as_mut_ptr() as *mut __m256i, l) };
+    }
+    (dc, nonzero(l[0], l[1]) as u64 | (nonzero(l[2], l[3]) as u64) << 32)
+}
+
+/// # Safety
+/// AVX2 is available; otherwise as `pixel::residual8`.
+#[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+pub unsafe fn residual8(
+    src: *const u8,
+    ss: usize,
+    pred: *const u8,
+    ps: usize,
+    out: &mut [i16; 64],
+    q: Quant<64>,
+) -> u64 {
+    // SAFETY: both blocks are valid for 8 rows of 8 samples, `out` for 64 values.
+    unsafe { crate::pixel::scalar::diff::<8>(src, ss, pred, ps, out.as_mut_ptr()) };
+    crate::transform::fdct8(out);
+    let (bias, shift) = (_mm256_set1_epi32(q.bias as i32), _mm_cvtsi32_si128(q.shift as i32));
+    let mut l = [_mm256_setzero_si256(); 4];
+    let (o, _) = out.as_chunks_mut::<16>();
+    for ((l, o), m) in l.iter_mut().zip(o).zip(q.mf.as_chunks::<16>().0) {
+        // SAFETY: both chunks hold sixteen values.
+        unsafe {
+            let p = o.as_mut_ptr() as *mut __m256i;
+            *l = quant(_mm256_loadu_si256(p), _mm256_loadu_si256(m.as_ptr() as *const __m256i), bias, shift);
+            _mm256_storeu_si256(p, *l);
+        }
+    }
+    nonzero(l[0], l[1]) as u64 | (nonzero(l[2], l[3]) as u64) << 32
 }
