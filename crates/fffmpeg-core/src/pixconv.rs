@@ -223,6 +223,13 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         bgr24_to_yuv420p(src, &mut dst);
         return Ok(dst);
     }
+    if same_color && changes_depth(src.format, dst_fmt) {
+        let mut dst = VideoFrame::for_overwrite(dst_fmt, src.width, src.height);
+        dst.copy_props(src);
+        dst.color = color;
+        change_depth(src, &mut dst);
+        return Ok(dst);
+    }
     let packed_yuv = matches!(src.format, PixelFormat::Yuyv422 | PixelFormat::Uyvy422);
     if packed_yuv && same_color && matches!(dst_fmt, PixelFormat::Yuv420p | PixelFormat::Yuva420p) {
         let mut dst = VideoFrame::new(dst_fmt, src.width, src.height);
@@ -271,6 +278,67 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         pack(inter, &mut dst)?;
     }
     Ok(dst)
+}
+
+/// Whether the two formats differ in nothing but the number of bits per sample.
+fn changes_depth(src: PixelFormat, dst: PixelFormat) -> bool {
+    let (s, d) = (src.desc(), dst.desc());
+    s.kind == PixelKind::PlanarYuv
+        && d.kind == PixelKind::PlanarYuv
+        && (s.planes, s.log2_cw, s.log2_ch) == (d.planes, d.log2_cw, d.log2_ch)
+        && s.depth != d.depth
+        && [s.depth, d.depth].iter().all(|b| matches!(b, 8 | 10 | 12))
+}
+
+/// Ordered dithers that swscale adds before it drops two or four bits, per row and column.
+const DITHER_2_BITS: [[u16; 4]; 4] = [[1, 2, 1, 2], [3, 0, 3, 0], [1, 2, 1, 2], [3, 0, 3, 0]];
+const DITHER_4_BITS: [[u16; 4]; 4] = [[4, 8, 7, 11], [12, 0, 15, 3], [6, 10, 5, 9], [14, 2, 13, 1]];
+
+/// More bits: a shift; fewer: a shift after an ordered dither.
+fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
+    let (s, d) = (src.format.desc().depth as u32, dst.format.desc().depth as u32);
+    let pixels = src.width * src.height;
+    for (i, (sp, dp)) in src.planes.iter().zip(&mut dst.planes).enumerate() {
+        let (w, h) = (src.format.plane_width(i, src.width), src.format.plane_height(i, src.height));
+        let (wide_src, wide_dst) = (1 + (s > 8) as usize, 1 + (d > 8) as usize);
+        for_bands(&mut dp.data, dp.stride, h, pixels, |y, row| {
+            let from = &sp.data[y * sp.stride..][..w * wide_src];
+            let to = &mut row[..w * wide_dst];
+            let words = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
+            if s < d {
+                let up = d - s;
+                if s == 8 {
+                    for (o, v) in to.chunks_exact_mut(2).zip(from) {
+                        o.copy_from_slice(&((*v as u16) << up).to_le_bytes());
+                    }
+                } else {
+                    for (o, v) in to.chunks_exact_mut(2).zip(from.chunks_exact(2)) {
+                        o.copy_from_slice(&(words(v) << up).to_le_bytes());
+                    }
+                }
+                return;
+            }
+            let dither = if s - d == 2 { DITHER_2_BITS[y & 3] } else { DITHER_4_BITS[y & 3] };
+            let dither: [u16; 16] = std::array::from_fn(|x| dither[x & 3]);
+            let (down, max) = (s - d, (1u16 << d) - 1);
+            let one = |v: &[u8], x: usize| (words(v).saturating_add(dither[x & 15]) >> down).min(max);
+            if d == 8 {
+                let whole = w / 16 * 16;
+                for (o, v) in to.chunks_exact_mut(16).zip(from.chunks_exact(32)) {
+                    for (x, o) in o.iter_mut().enumerate() {
+                        *o = one(&v[2 * x..2 * x + 2], x) as u8;
+                    }
+                }
+                for (x, (o, v)) in to[whole..].iter_mut().zip(from[2 * whole..].chunks_exact(2)).enumerate() {
+                    *o = one(v, x) as u8;
+                }
+            } else {
+                for (x, (o, v)) in to.chunks_exact_mut(2).zip(from.chunks_exact(2)).enumerate() {
+                    o.copy_from_slice(&one(v, x).to_le_bytes());
+                }
+            }
+        });
+    }
 }
 
 /// Run the fixed-point path for this pair, if there is one.

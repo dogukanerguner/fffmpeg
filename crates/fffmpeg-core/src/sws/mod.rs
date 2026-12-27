@@ -780,15 +780,18 @@ impl Component {
         let slots = taps + 1;
         ring.claim(id, width, slots);
         let first = self.v.pos[y];
-        for row in first..first + taps as u32 {
-            let slot = row as usize % slots;
-            if ring.tags[slot] == row || self.v.coef[y * taps + (row - first) as usize] == 0 {
+        let coef = &self.v.coef[y * taps..][..taps];
+        let mut next_slot = first as usize % slots;
+        for (row, c) in (first..).zip(coef) {
+            let slot = next_slot;
+            next_slot = if slot + 1 == slots { 0 } else { slot + 1 };
+            if ring.tags[slot] == row || *c == 0 {
                 continue;
             }
             // Two rows at a time where they lie in the picture: the second is usually
             // needed next (the spare slot has room for one row too many).
             if let Some(pair) = self.row_pair(src, row as usize) {
-                let next = (row as usize + 1) % slots;
+                let next = next_slot;
                 let (a, b) = (slot.min(next), slot.max(next));
                 let (head, tail) = ring.data.split_at_mut(b * width);
                 let (a, b) = (&mut head[a * width..][..width], &mut tail[..width]);
@@ -878,6 +881,7 @@ impl Component {
     }
 
     /// The rows of the ring that make up output row `y`, with their weights.
+    #[inline]
     fn taps<'a>(&self, tier: cpu::Tier, y: usize, ring: &'a Ring) -> Rows<'a> {
         if self.weaves(tier).is_some() {
             let row = |p: usize| &ring.data[p % ring.tags.len() * ring.width..][..ring.width];
@@ -886,7 +890,13 @@ impl Component {
         let n = self.v.taps;
         let first = self.v.pos[y] as usize;
         let coef = &self.v.coef[y * n..][..n];
-        let row = |k: usize| &ring.data[(first + k) % ring.tags.len() * ring.width..][..ring.width];
+        let slots = ring.tags.len();
+        let start = first % slots;
+        // (a window of rows is never longer than the ring)
+        let row = |k: usize| {
+            let at = if start + k >= slots { start + k - slots } else { start + k };
+            &ring.data[at * ring.width..][..ring.width]
+        };
         if self.keeps_14_bits() {
             // the missing bit goes to the weights
             let used = |k: &usize| coef[*k] != 0;
