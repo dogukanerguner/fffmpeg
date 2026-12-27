@@ -9,7 +9,7 @@ use fffmpeg_core::{
 };
 use rayon::prelude::*;
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Upper limit for the pictures decoded together, in bytes.
 const MAX_BATCH: usize = 256 << 20;
@@ -62,6 +62,9 @@ struct Piece {
     planes: Vec<Vec<u8>>,
     sar: Rational,
 }
+
+/// Numbers of a run of frames and of a slice, and what the slice needs to know.
+type Job = (usize, usize, Chain);
 
 impl Ffv1Decoder {
     pub fn new(params: &CodecParameters, opts: &Options) -> Result<Ffv1Decoder> {
@@ -149,7 +152,7 @@ impl Ffv1Decoder {
                 jobs.push((n, i, chain.unwrap_or_default()));
             }
         }
-        let work = |(n, i, mut chain): (usize, usize, Chain)| {
+        let work = |(n, i, mut chain): Job| {
             let pieces: Vec<Option<Piece>> = frames[runs[n].clone()]
                 .iter()
                 .map(|f| match f.slices.get(i) {
@@ -165,7 +168,20 @@ impl Ffv1Decoder {
         let put_together = |(f, pieces): (&Waiting, Vec<Option<Piece>>)| (assemble(f, &pieces, None), pieces);
         let run_all = |parallel: bool| {
             let done: Vec<_> = if parallel {
-                jobs.into_par_iter().with_max_len(1).map(work).collect()
+                // The heaviest first, so that all threads finish at about the same time.
+                let bytes = |&(n, i, _): &Job| -> usize {
+                    frames[runs[n].clone()].iter().filter_map(|f| f.slices.get(i)).map(|s| s.len()).sum()
+                };
+                let mut order: Vec<(usize, usize, Job)> =
+                    jobs.into_iter().enumerate().map(|(at, job)| (bytes(&job), at, job)).collect();
+                order.sort_unstable_by_key(|o| std::cmp::Reverse(o.0));
+                let queue = Mutex::new(order.into_iter());
+                let take = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let worker = |_| std::iter::from_fn(take).map(|(_, at, job)| (at, work(job))).collect::<Vec<_>>();
+                let threads = rayon::current_num_threads();
+                let mut done: Vec<_> = (0..threads).into_par_iter().with_max_len(1).flat_map_iter(worker).collect();
+                done.sort_unstable_by_key(|d| d.0);
+                done.into_iter().map(|d| d.1).collect()
             } else {
                 jobs.into_iter().map(work).collect()
             };

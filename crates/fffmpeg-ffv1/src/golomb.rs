@@ -22,41 +22,38 @@ pub struct VlcState {
     error_sum: i32,
     drift: i16,
     bias: i16,
-    count: i32,
+    count: i16,
+    /// What follows from the above for the next code. A decoder waits for these two, so they
+    /// are worked out ahead of time: the smallest `k` with `count << k >= error_sum`, and
+    /// all ones if the sign of the codes is flipped.
+    k: u8,
+    flip: i8,
 }
 
-pub const FRESH: VlcState = VlcState { error_sum: 4, drift: 0, bias: 0, count: 1 };
+pub const FRESH: VlcState = VlcState { error_sum: 4, drift: 0, bias: 0, count: 1, k: 2, flip: 0 };
 
 impl VlcState {
-    /// The smallest `k` with `count << k >= error_sum`.
-    #[inline(always)]
-    fn k(&self) -> u32 {
-        let k = self.count.leading_zeros().saturating_sub(self.error_sum.leading_zeros());
-        k + ((self.count << k) < self.error_sum) as u32
-    }
-
-    /// All ones if the sign of the codes is flipped.
-    #[inline(always)]
-    fn flip(&self) -> i32 {
-        (2 * self.drift as i32 + self.count) >> 31
-    }
-
     #[inline(always)]
     fn update(&mut self, v: i32) {
-        let mut drift = self.drift as i32 + v;
-        self.error_sum += v.abs();
-        if self.count == 128 {
-            self.count = 64;
+        let (mut drift, mut error_sum, mut count) =
+            (self.drift as i32 + v, self.error_sum + v.abs(), self.count as i32);
+        if count == 128 {
+            count = 64;
             drift >>= 1;
-            self.error_sum >>= 1;
+            error_sum >>= 1;
         }
-        self.count += 1;
-        // Without jumps, for which way it goes is hard to foretell.
-        let (under, over) = (drift <= -self.count, drift > 0);
-        self.bias = (self.bias + over as i16 - under as i16).clamp(-128, 127);
-        let step = if under { self.count } else { 0 } - if over { self.count } else { 0 };
-        drift = (drift + step).max(1 - self.count).min(0);
-        self.drift = drift as i16;
+        count += 1;
+        if drift <= -count {
+            self.bias = (self.bias - 1).max(-128);
+            drift = (drift + count).max(1 - count);
+        } else if drift > 0 {
+            self.bias = (self.bias + 1).min(127);
+            drift = (drift - count).min(0);
+        }
+        (self.drift, self.error_sum, self.count) = (drift as i16, error_sum, count as i16);
+        let k = count.leading_zeros().saturating_sub(error_sum.leading_zeros());
+        self.k = (k + ((count << k) < error_sum) as u32) as u8;
+        self.flip = ((2 * drift + count) >> 31) as i8;
     }
 }
 
@@ -85,8 +82,8 @@ impl BitWriter {
     #[inline(always)]
     pub fn put_vlc(&mut self, s: &mut VlcState, v: i32, bits: u32) {
         let v = fold(v - s.bias as i32, bits);
-        let k = s.k();
-        let code = v ^ s.flip();
+        let k = s.k as u32;
+        let code = v ^ s.flip as i32;
         let u = (code << 1 ^ code >> 31) as u32;
         let prefix = u >> k;
         if prefix < LIMIT {
@@ -165,7 +162,7 @@ impl<'a> BitReader<'a> {
     pub fn get_vlc(&mut self, s: &mut VlcState, bits: u32) -> i32 {
         // Codes have at most 12 + k bits, and k stays below 11 for 9-bit values.
         self.refill();
-        let k = s.k();
+        let k = s.k as u32;
         let prefix = self.acc.leading_zeros();
         let u = if prefix < LIMIT {
             let v = (self.acc << prefix << 1 >> 32) as u32;
@@ -177,7 +174,7 @@ impl<'a> BitReader<'a> {
             self.skip(bits);
             v + LIMIT - 1
         };
-        let v = ((u >> 1) as i32 ^ -((u & 1) as i32)) ^ s.flip();
+        let v = ((u >> 1) as i32 ^ -((u & 1) as i32)) ^ s.flip as i32;
         let value = fold(v + s.bias as i32, bits);
         s.update(v);
         value

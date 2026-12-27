@@ -51,6 +51,8 @@ pub struct Ffv1Encoder {
     cells: Vec<Cell>,
     /// The states of the slices after the last frame encoded.
     states: Vec<Vec<States>>,
+    /// The bytes of these slices, a hint for the work the next ones take.
+    sizes: Vec<usize>,
     /// Frames encoded together.
     batch: usize,
     parallel: bool,
@@ -177,6 +179,7 @@ impl Ffv1Encoder {
             set,
             gop,
             states: cells.iter().map(|_| Vec::new()).collect(),
+            sizes: vec![1; cells.len()],
             cells,
             batch,
             parallel: workers > 1,
@@ -209,7 +212,9 @@ impl Ffv1Encoder {
         for (n, run) in runs.iter().enumerate() {
             for (i, states) in self.states.iter_mut().enumerate() {
                 let states = if n == 0 { std::mem::take(states) } else { Vec::new() };
-                chains.push(Chain { frames: run.clone(), cell: self.cells[i], first: i == 0, states, out: Vec::new() });
+                let weight = self.sizes[i] * run.len();
+                let (cell, first) = (self.cells[i], i == 0);
+                chains.push(Chain { frames: run.clone(), cell, first, states, out: Vec::new(), weight });
             }
         }
         let batch = Batch { stream: &self.stream, sar: self.params.sar, set: self.set, frames: &frames, key: &key };
@@ -233,6 +238,8 @@ impl Ffv1Encoder {
             batch.encode(chains)
         };
         let cells = self.cells.len();
+        let last = done.len() - cells;
+        self.sizes = done[last..].iter().map(|c| c.out.last().map_or(0, |o| o.len())).collect();
         for (n, run) in runs.iter().enumerate() {
             for (k, f) in run.clone().enumerate() {
                 let slices = &mut done[n * cells..][..cells];
@@ -259,7 +266,6 @@ impl Ffv1Encoder {
                 });
             }
         }
-        let last = done.len() - cells;
         for (states, chain) in self.states.iter_mut().zip(done.drain(last..)) {
             *states = chain.states;
         }
@@ -321,6 +327,8 @@ struct Chain {
     first: bool,
     states: Vec<States>,
     out: Vec<Vec<u8>>,
+    /// Bytes to expect.
+    weight: usize,
 }
 
 /// What all chains share.
@@ -455,7 +463,7 @@ impl Batch<'_> {
 
 /// Chains for the threads to take.
 struct Queue {
-    chains: Mutex<std::iter::Enumerate<std::vec::IntoIter<Chain>>>,
+    chains: Mutex<std::vec::IntoIter<(usize, Chain)>>,
     /// How many a thread should work on at the same time.
     lanes: usize,
 }
@@ -465,7 +473,12 @@ impl Queue {
         // as many in the last round as in those before
         let each = chains.len().div_ceil(threads).max(1);
         let lanes = each.div_ceil(each.div_ceil(LANES));
-        Queue { chains: Mutex::new(chains.into_iter().enumerate()), lanes }
+        let mut chains: Vec<_> = chains.into_iter().enumerate().collect();
+        if threads > 1 {
+            // the longest first, so that all threads finish at about the same time
+            chains.sort_by_key(|(_, c)| std::cmp::Reverse(c.weight));
+        }
+        Queue { chains: Mutex::new(chains.into_iter()), lanes }
     }
 
     fn next(&self) -> Option<(usize, Chain)> {
