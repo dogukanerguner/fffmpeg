@@ -537,11 +537,11 @@ impl Params {
             p8x8: true,
             i4x4: true,
             i8x8: true,
-            b8x8: pi >= 1,
+            b8x8: pi >= 2,
             trellis: [0, 0, 0, 0, 1, 1, 1, 2, 2, 2][pi],
             part_min: match pi {
                 0 => [400, 24],
-                1 => [300, 300],
+                1 => [300, 24],
                 2 => [200, 200],
                 5 => [100, 100],
                 _ => [0, 24],
@@ -550,7 +550,7 @@ impl Params {
             i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
             i4_min: if (1..6).contains(&pi) { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
-            skip_sad: if pi < 2 { 3 } else { 1 },
+            skip_sad: [4, 5, 1, 1, 1, 1, 1, 1, 1, 1][pi],
             skip_limit: if pi < 2 { 8 } else { u32::MAX },
             skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
@@ -563,7 +563,7 @@ impl Params {
             // `veryfast` looks further ahead than libx264's, which costs next to nothing, and has
             // a gentler tree in return so that still pictures do not gain too much.
             lookahead: [5, 10, 20, 20, 30, 40, 50, 60, 60, 60][pi],
-            sparse_look: pi == 0,
+            sparse_look: pi < 2,
             mbtree: pi > 1,
             tree_strength: if pi == 2 { 0.875 } else { 1.0 },
             crf_offset: [5.8, 5.8, 5.8, 4.85, 5.0, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
@@ -758,7 +758,7 @@ impl Params {
         if !p.mbtree {
             // Measured with superfast and ultrafast, and with zerolatency (no B pictures).
             p.crf_offset = match (p.aq_strength > 0.0, p.bframes > 0) {
-                (true, true) => 0.4,
+                (true, true) => 0.1,
                 (true, false) if pi < 2 => 1.2,
                 (true, false) => 2.5,
                 (false, true) => 2.8,
