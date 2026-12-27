@@ -276,30 +276,40 @@ encoder's own; one written by libx264 is refused. There is no HRD signalling and
 Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, weighted prediction in P pictures (fades cost
 more than with libx264). A 4:4:4 source is converted to 4:2:0.
 
-Bits needed for equal quality (BD-rate, four CRF / QP points, mean of seven 720p and 1080p clips: six
-natural, one drawn screen capture; negative is better). Overall PSNR / SSIM:
+Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15
+clips; negative is better), overall PSNR / SSIM:
+
+| `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` | `slower` | `veryslow` |
+|---|---|---|---|---|---|---|---|---|
+| −33 / −35 % | −13 / −10 % | −6 / −6 % | −2 / −4 % | +1 / −2 % | −3 / −3 % | −6 / −6 % | −9 / −7 % | −7 / −5 % |
+
+From `superfast` on, single clips range from −22 % to +14 %; the worst is an animated film with fades (+14 % PSNR, +20 % SSIM
+with `medium`). Against other references (mean of five 720p and 1080p clips, Linux x86-64):
 
 | | against OpenH264 | against x264 `veryfast` | against x264 `medium` | `medium -tune psnr` / `-tune ssim` |
 |---|---|---|---|---|
-| `ultrafast` | −15 % / −29 % | +13 % / +11 % | +22 % / +17 % | +36 % PSNR / +29 % SSIM |
-| `veryfast` (default) | −23 % / −35 % | +1 % / 0 % | +10 % / +6 % | +23 % PSNR / +17 % SSIM |
-| `medium` | −25 % / −37 % | −2 % / −3 % | +7 % / +3 % | +19 % PSNR / +14 % SSIM |
+| `ultrafast` | **+26 % / +26 %** | +64 % / +82 % | +71 % / +91 % | +96 % PSNR / +111 % SSIM |
+| `superfast` | −17 % / −27 % | +7 % / +7 % | +13 % / +10 % | +31 % PSNR / +23 % SSIM |
+| `veryfast` | −27 % / −35 % | −6 % / −6 % | −1 % / −4 % | +14 % PSNR / +7 % SSIM |
+| `medium` (default) | −29 % / −37 % | −10 % / −11 % | −6 % / −8 % | +8 % PSNR / +2 % SSIM |
+| `slow` | −32 % / −39 % | −13 % / −13 % | −9 % / −11 % | +4 % PSNR / −1 % SSIM |
 
-The default preset beat OpenH264 on each of the seven clips; `ultrafast` did not on one (a crowd of
-runners: 5 % more bits at equal PSNR, 19 % fewer at equal SSIM). libx264's slower presets remain
-clearly better: use it where size matters most.
+`ultrafast` uses the tools libx264's does (Constrained Baseline: no B pictures, no CABAC, no 8x8
+transform), so it needs more bits than OpenH264 on each of the clips; `superfast` and the slower presets
+needed fewer on each.
 
-Speed relative to OpenH264 (geometric mean of five of the clips, Linux x86-64 CI runners with 4 vCPU,
-CRF 25 against QP 27; above 1 is slower):
+Speed relative to OpenH264 (geometric mean of the same five clips on GitHub's 4 vCPU runners: AMD EPYC
+and Intel Xeon, and Neoverse N2 / V3; CRF 25 against QP 27, best of three; above 1 is slower), ours / x264:
 
-| | processor time, one thread | elapsed time, all threads |
-|---|---|---|
-| `ultrafast` | 1.22× | 0.95× |
-| `superfast` | 1.38× | 1.07× |
-| `veryfast` (default) | 1.97× (1.57–2.29×) | 1.49× |
-| `medium` | 2.51× | 2.05× |
-| x264 `veryfast` | 1.77× | 1.38× |
-| x264 `medium` | 4.46× | 3.46× |
+| | x86-64, one thread | x86-64, all threads | arm64, one thread | arm64, all threads |
+|---|---|---|---|---|
+| `ultrafast` | 1.35 / 0.62 | 1.04 / 0.56 | 1.15 / 0.79 | 0.87 / 0.71 |
+| `superfast` | 1.81 / 1.10 | 1.40 / 0.89 | 1.49 / 1.20 | 1.12 / 1.02 |
+| `veryfast` | 2.50 / 1.87 | 2.00 / 1.43 | 2.15 / 1.99 | 1.64 / 1.58 |
+| `faster` | 3.27 / 3.21 | 2.60 / 2.38 | 2.87 / 3.59 | 2.29 / 2.73 |
+| `fast` | 3.47 / 4.10 | 2.85 / 3.06 | 3.05 / 4.63 | 2.55 / 3.67 |
+| `medium` (default) | 5.34 / 4.78 | 4.31 / 3.66 | 4.61 / 5.65 | 3.70 / 4.46 |
+| `slow` | 8.61 / 7.18 | 7.11 / 5.54 | 7.68 / 8.43 | 5.91 / 6.90 |
 
 ### Things ffmpeg does not have
 

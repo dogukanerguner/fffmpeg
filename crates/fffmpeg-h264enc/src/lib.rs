@@ -80,8 +80,8 @@ use fffmpeg_core::{CodecDesc, CodecId, PixelFormat, Registry};
 
 /// Priority among the H.264 encoders: below `libx264` (20) and the hardware encoder
 /// (10), above `libopenh264` (0). It is the default software encoder of a build without
-/// libx264: on every clip measured its default preset (`veryfast`) needs fewer bits than
-/// OpenH264 at equal PSNR and SSIM, in about twice OpenH264's processor time.
+/// libx264: on every clip measured `superfast` and the slower presets need fewer bits than
+/// OpenH264 at equal PSNR and SSIM (`ultrafast` needs more).
 pub const PRIORITY: i32 = 5;
 
 pub fn register(reg: &mut Registry) {
