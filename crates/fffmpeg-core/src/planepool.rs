@@ -77,7 +77,8 @@ mod tests {
         let b = take(size);
         assert!(b.is_empty() && b.as_ptr() == at);
         // the next one is new, and small ones are never kept
-        assert_ne!(take(size).as_ptr(), at);
+        let c = take(size);
+        assert_ne!(c.as_ptr(), at);
         assert_eq!(take(100).capacity(), 100);
     }
 }

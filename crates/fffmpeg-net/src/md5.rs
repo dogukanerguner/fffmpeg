@@ -8,7 +8,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     let at = message.len() - 8;
     message[at..].copy_from_slice(&(data.len() as u64 * 8).to_le_bytes());
     let mut state = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for block in message.chunks_exact(64) {
+    for block in message.chunks(64) {
         let [mut a, mut b, mut c, mut d] = state;
         for i in 0..64 {
             let (f, word) = match i / 16 {
@@ -29,7 +29,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         }
     }
     let mut out = [0; 16];
-    for (o, s) in out.chunks_exact_mut(4).zip(state) {
+    for (o, s) in out.chunks_mut(4).zip(state) {
         o.copy_from_slice(&s.to_le_bytes());
     }
     out

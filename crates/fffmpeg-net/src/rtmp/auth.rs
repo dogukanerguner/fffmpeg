@@ -1,5 +1,5 @@
 //! User name and password for the `connect` command: the challenge and response schemes
-//! `adobe` (Adobe Media Server, Wowza, MediaMTX) and `llnw` (Limelight).
+//! `adobe` (Adobe Media Server, Wowza) and `llnw` (Limelight).
 //!
 //! The server refuses the first `connect` and names a scheme in the description of the
 //! error, refuses the second one, which names the user, with a challenge, and accepts the

@@ -190,6 +190,9 @@ impl Drop for Farewell {
     }
 }
 
+/// An output, and what counts its bytes.
+type Opened = (Box<dyn Muxer>, Option<Arc<AtomicU64>>);
+
 /// What it takes to open the output, any number of times.
 struct Target {
     desc: &'static FormatDesc,
@@ -201,7 +204,7 @@ struct Target {
 }
 
 impl Target {
-    fn open(&self, out: Option<Output>) -> Result<(Box<dyn Muxer>, Option<Arc<AtomicU64>>)> {
+    fn open(&self, out: Option<Output>) -> Result<Opened> {
         let (mut m, meter) = if self.desc.no_file && out.is_none() {
             (create_inner(self.desc, &self.url, &self.options)?, None)
         } else {
@@ -228,7 +231,7 @@ struct Worker {
     size: Arc<AtomicU64>,
     /// Bytes written before the current connection.
     before: u64,
-    out: Option<(Box<dyn Muxer>, Option<Arc<AtomicU64>>)>,
+    out: Option<Opened>,
     opened: Instant,
     attempts: u32,
     next: Instant,

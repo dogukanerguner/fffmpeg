@@ -117,22 +117,22 @@ for s in $SERVERS; do
       "$FF -tls_verify 0" rtmps://localhost:19360/live/s2
     docker logs rt-mediamtx > $s.log 2>&1; docker rm -f rt-mediamtx > /dev/null
     grep -E "ERR|invalid|unsupported" $s.log && bad "mediamtx logged errors"
-    # a user name and a password (dummies); ffmpeg shows what the server supports
+    # A user name and a password (dummies). MediaMTX takes them in the query of the stream name; to the
+    # user:password@ form, whose schemes it does not know, it says no, whoever asks.
     docker run -d --name rt-auth -p 19353:1935 -e MTX_AUTHINTERNALUSERS_0_USER=joe -e MTX_AUTHINTERNALUSERS_0_PASS=dummypw \
       -e MTX_AUTHINTERNALUSERS_0_PERMISSIONS_0_ACTION=publish -e MTX_AUTHINTERNALUSERS_0_PERMISSIONS_1_ACTION=read \
       bluenviron/mediamtx:latest > /dev/null || { bad "$s with users does not start"; continue; }
     wait_port 19353
-    local_u=rtmp://joe:dummypw@127.0.0.1:19353/live
-    for b in ffmpeg "$FF"; do
-      timeout -k 5 30 "$b" -v error -nostdin -re -i src.mp4 -t 2 -c copy -f flv $local_u/x1 2> pub.log; r=$?
-      say "info mediamtx with a password, publishing with $(basename "$b"): exit $r $(head -2 pub.log | cut -c1-200)"
+    run "mediamtx: user name and password in the query, both ways" "$FF" "-c copy" \
+      "rtmp://127.0.0.1:19353/live/x1?user=joe&pass=dummypw" "$FF" "rtmp://127.0.0.1:19353/live/x1?user=joe&pass=dummypw"
+    for u in "rtmp://127.0.0.1:19353/live/x2?user=joe&pass=wrongpw" rtmp://joe:dummypw@127.0.0.1:19353/live/x2; do
+      for b in ffmpeg "$FF"; do
+        timeout -k 5 30 "$b" -v error -nostdin -i src.mp4 -t 2 -c copy -f flv "$u" 2> refuse.log; r=$?
+        [ $r != 0 ] && say "ok   mediamtx refuses $(basename "$b"), exit $r: $(head -1 refuse.log | cut -c1-200)" || bad "wrong credentials accepted"
+      done
+      grep -E "wrongpw|dummypw|x2" refuse.log && bad "a secret was printed"
     done
-    [ $r = 0 ] && run "mediamtx: user name and password, both ways" "$FF" "-c copy" $local_u/x2 "$FF" $local_u/x2 \
-      || bad "mediamtx: user name and password"
-    timeout -k 5 30 "$FF" -v error -nostdin -i src.mp4 -t 2 -c copy -f flv rtmp://joe:wrong@127.0.0.1:19353/live/x3 2> refuse.log
-    r=$?; [ $r != 0 ] && say "ok   mediamtx: wrong password, exit $r: $(head -1 refuse.log | cut -c1-200)" || bad "wrong password accepted"
-    grep -E "wrong|dummypw|x3" refuse.log | grep -v "wrong user name" && bad "a secret was printed"
-    docker logs rt-auth > auth.log 2>&1; tail -15 auth.log; docker rm -f rt-auth > /dev/null ;;
+    docker logs rt-auth > auth.log 2>&1; docker rm -f rt-auth > /dev/null ;;
   nginx)
     cat > nginx.conf <<'CONF'
 worker_processes 1;

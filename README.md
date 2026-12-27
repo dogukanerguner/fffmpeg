@@ -207,7 +207,9 @@ The protocol is implemented here, in Rust, from the published specifications; TL
 * **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
   the others, as in ffmpeg; `fifo_options=…` takes the options above.
 * **User name and password:** `rtmp://user:password@host/app/key` answers the `adobe` and `llnw` challenges as
-  ffmpeg does, with both parts as they are written (no percent-decoding, as in ffmpeg).
+  ffmpeg does, with both parts as they are written (no percent-decoding, as in ffmpeg). The answers were compared
+  with ffmpeg's against a scripted server; none of the servers below knows these schemes. MediaMTX takes
+  `rtmp://host/app/key?user=…&pass=…`, which works.
 * **Errors** show the server's status code and text. YouTube, Twitch and Facebook answer an unknown
   stream key by hanging up, which is reported as such. Everything we
   print (messages, `-report` files, `fffprobe`'s file name) shows `***` for the stream key, for what follows
