@@ -106,7 +106,14 @@ impl Refusal {
 
 fn is_live(url: &str) -> bool {
     let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
-    matches!(scheme.as_deref(), Some("rtmp" | "rtmps"))
+    matches!(scheme.as_deref(), Some("rtmp" | "rtmps" | "srt"))
+}
+
+/// An SRT output that waits for its receiver: whoever calls may leave again.
+fn is_served(url: &str, opts: &Options) -> bool {
+    let query = url.split_once('?').map_or("", |(_, q)| q);
+    let mode = query.split('&').filter_map(|p| p.strip_prefix("mode=")).next_back().or(opts.get("mode"));
+    url.starts_with("srt:") && matches!(mode, Some("listener" | "1"))
 }
 
 /// `-reconnect 1` on an output that is a live stream.
@@ -484,7 +491,8 @@ pub struct FifoMuxer {
 impl FifoMuxer {
     /// `desc`: the format behind the queue. `live`: with the settings of `-reconnect 1`.
     pub(crate) fn new(desc: &'static FormatDesc, url: &str, opts: &Options, live: bool) -> Result<FifoMuxer> {
-        let config = Config::parse(opts, live)?;
+        let mut config = Config::parse(opts, live)?;
+        config.heed_refusals &= !is_served(url, opts);
         let mut options = Options::new();
         for (k, v) in opts.iter().filter(|(k, _)| !OWN.contains(k)) {
             options.set(k, v);
@@ -683,6 +691,10 @@ mod tests {
         }
         assert!(wants_reconnect("rtmp://h/a/b", &opts(&[("reconnect", "1")])).unwrap());
         assert!(!wants_reconnect("rtmp://h/a/b", &Options::new()).unwrap());
+        assert!(wants_reconnect("srt://h:9", &opts(&[("reconnect", "1")])).unwrap());
+        assert!(is_served("srt://:9?latency=1&mode=listener", &Options::new()));
+        assert!(is_served("srt://:9", &opts(&[("mode", "listener")])));
+        assert!(!is_served("srt://h:9?mode=caller", &opts(&[("mode", "listener")])));
         assert!(!wants_reconnect("out.flv", &opts(&[("reconnect", "1")])).unwrap());
     }
 }

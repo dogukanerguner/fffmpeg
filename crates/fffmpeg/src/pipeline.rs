@@ -5002,7 +5002,7 @@ fn run_plan(
     // less memory. (Files are not treated like that: on a busy machine it cost 1080p
     // transcodes some percent of their speed.)
     let live = inputs.iter().any(|i| i.readrate > 0.0)
-        || outputs.iter().any(|o| ["rtmp://", "rtmps://"].iter().any(|s| o.url.contains(s)));
+        || outputs.iter().any(|o| ["rtmp://", "rtmps://", "srt://"].iter().any(|s| o.url.contains(s)));
     // Pictures that go from the decoder to libx264 as they are: decoding takes a small part
     // of the time encoding does, so half of the threads keep up, and every thread less is a
     // picture and its working memory less.

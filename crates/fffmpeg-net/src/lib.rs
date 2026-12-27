@@ -7,6 +7,7 @@
 //! * `tcp://` and `unix://` input and output: plain byte streams over a socket, connecting
 //!   or listening (feature `sockets`).
 //! * `udp://` input and output: a stream in datagrams, unicast or multicast (feature `sockets`).
+//! * `srt://` input and output: the live mode of SRT, calling or listening (feature `sockets`).
 //! * `rtmp://` and `rtmps://`: publishing, playing, and listening for one peer (feature
 //!   `sockets`; TLS needs `http`).
 //! * The HLS demuxer: master and media playlists, MPEG-TS / fragmented MP4 / packed audio
@@ -23,6 +24,8 @@ pub mod rtmp;
 #[cfg(feature = "sockets")]
 pub mod socket;
 pub mod source;
+#[cfg(feature = "sockets")]
+pub mod srt;
 #[cfg(feature = "http")]
 mod tls;
 #[cfg(feature = "http")]
@@ -46,7 +49,7 @@ fn base64(data: &[u8]) -> String {
 }
 
 /// Register the `http` and `https` protocols with [`fffmpeg_core::Input::open`] (feature
-/// `http`), and `tcp`, `unix`, `rtmp` and `rtmps` for both input and output (feature `sockets`).
+/// `http`), and `tcp`, `unix`, `udp`, `srt`, `rtmp` and `rtmps` for both input and output (feature `sockets`).
 pub fn register_protocols() {
     #[cfg(feature = "http")]
     {
@@ -65,6 +68,8 @@ pub fn register_protocols() {
         register_output_protocol("unix", socket::open_unix_output);
         register_protocol("udp", udp::open_input);
         register_output_protocol("udp", udp::open_output);
+        register_protocol("srt", srt::open_input);
+        register_output_protocol("srt", srt::open_output);
         register_protocol("rtmp", rtmp::open_input);
         register_output_protocol("rtmp", rtmp::open_output);
         // (says so when the build has no TLS)
@@ -120,6 +125,38 @@ pub const OPTION_NAMES: &[&str] = &[
     "reuse",
     "ttl",
     "broadcast",
+    "mode",
+    "passphrase",
+    "pbkeylen",
+    "enforced_encryption",
+    "streamid",
+    "srt_streamid",
+    "latency",
+    "rcvlatency",
+    "peerlatency",
+    "connect_timeout",
+    "payload_size",
+    "mss",
+    "ffs",
+    "rcvbuf",
+    "sndbuf",
+    "maxbw",
+    "inputbw",
+    "oheadbw",
+    "tlpktdrop",
+    "snddropdelay",
+    "nakreport",
+    "linger",
+    "kmrefreshrate",
+    "kmpreannounce",
+    "minversion",
+    "iptos",
+    "ipttl",
+    "transtype",
+    "smoother",
+    "messageapi",
+    "tsbpd",
+    "lossmaxttl",
     "rtmp_app",
     "rtmp_buffer",
     "rtmp_conn",
