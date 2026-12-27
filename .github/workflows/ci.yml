@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, h264-skip-runs]
+    branches: [main]
   pull_request:
 
 env:
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,7 +40,6 @@ jobs:
 
   compat-no-x264:
     name: compatibility corpus, build without libx264
-    if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
     runs-on: macos-latest
     env:
       FFFMPEG_NO_X264: 1
