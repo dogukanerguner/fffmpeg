@@ -266,7 +266,7 @@ number of threads or the platform.
 **CRF is on libx264's scale.** At the same preset and the same CRF (18, 23, 28, 33) the mean PSNR over 15
 clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, animation, screen
 captures) is within 0.05 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
-differ: the standard deviation is 0.33–0.41 dB from `veryfast` on, 0.6 dB for `superfast` and 0.8 dB for
+differ: the standard deviation is 0.32–0.42 dB from `veryfast` on, 0.6 dB for `superfast` and 0.8 dB for
 `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
 up to 2 dB lower at CRF 18. The bit rate at the same CRF was 3–10 % lower on average (superfast 13 %, ultrafast
 33 %); with `medium` 0.68–1.11× for single clips. With `-tune ssim` and `-tune zerolatency` the match is looser.
@@ -284,7 +284,7 @@ clips; negative is better), overall PSNR / SSIM:
 
 | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` | `slower` | `veryslow` |
 |---|---|---|---|---|---|---|---|---|
-| −33 / −35 % | −13 / −10 % | −6 / −6 % | −2 / −4 % | +1 / −2 % | −3 / −3 % | −6 / −6 % | −9 / −7 % | −7 / −5 % |
+| −33 / −35 % | −13 / −10 % | −6 / −5 % | −2 / −4 % | −2 / −2 % | −3 / −3 % | −6 / −6 % | −9 / −7 % | −7 / −5 % |
 
 From `superfast` on, single clips range from −22 % to +14 %; the worst is an animated film with fades (+14 % PSNR, +20 % SSIM
 with `medium`). Against other references (mean of five 720p and 1080p clips, Linux x86-64):
