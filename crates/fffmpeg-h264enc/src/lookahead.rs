@@ -21,6 +21,9 @@ pub struct LowRes {
     pub intra_sum: u64,
     /// Adaptive quantisation: QP offset of every macroblock at strength 1.
     pub aq: Vec<f32>,
+    /// Weight of every macroblock in the macroblock tree: a finely quantised one carries
+    /// more information. Empty without adaptive quantisation.
+    pub weight: Vec<f32>,
     pub display: i64,
 }
 
@@ -132,7 +135,8 @@ impl LowRes {
             }
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
-        LowRes { planes, mb_w, mb_h, intra, intra_sum, aq: energy, display }
+        let weight = energy.iter().map(|&a| crate::fmath::exp2(-a as f64 / 6.0) as f32).collect();
+        LowRes { planes, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display }
     }
 }
 
@@ -450,19 +454,13 @@ pub fn estimate(
 pub struct Flow<'a> {
     pub est: &'a Est,
     pub intra: &'a [u16],
-    /// Adaptive quantisation offsets: finely quantised blocks carry more information.
-    pub aq: Option<&'a [f32]>,
+    /// [`LowRes::weight`], if it applies.
+    pub weight: Option<&'a [f32]>,
     /// What later pictures take from this one.
     pub prop_in: Option<&'a [f32]>,
     /// `est` predicts from the previous picture only, and stands in for the prediction
     /// of a B picture whose references are this many times as far away.
     pub scaled: Option<[i32; 2]>,
-}
-
-/// Information in a macroblock that is quantised `aq` steps coarser than the picture.
-#[inline(always)]
-pub fn aq_weight(aq: Option<&[f32]>, i: usize) -> f32 {
-    aq.map_or(1.0, |a| crate::fmath::exp2(-a[i] as f64 / 6.0) as f32)
 }
 
 /// Macroblock tree: add to `out[list]` what the picture takes from its references.
@@ -476,7 +474,7 @@ pub fn propagate(f: &Flow, mut out: [Option<&mut [f32]>; 2], mb_w: usize, mb_h: 
             }
             let ic = f.intra[i].max(1) as f32;
             let c = (f.est.mb_cost[i] as f32).min(ic);
-            let amount = (ic * aq_weight(f.aq, i) + f.prop_in.map_or(0.0, |p| p[i])) * (ic - c) / ic;
+            let amount = (ic * f.weight.map_or(1.0, |w| w[i]) + f.prop_in.map_or(0.0, |p| p[i])) * (ic - c) / ic;
             if amount <= 0.0 {
                 continue;
             }
