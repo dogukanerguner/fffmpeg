@@ -236,9 +236,10 @@ pub(crate) fn doubled_rgb(src: &VideoFrame, dst: &mut VideoFrame) {
 
 /// Pixels put together at a time (their 32-bit sums stay in the first level cache).
 const BLOCK: usize = 256;
-/// Output rows per task. Neighbouring tasks usually go to the same thread, which keeps
-/// the horizontally filtered rows they share.
-const BAND: usize = 16;
+/// Output rows per task: at least the first number, more where every thread still gets
+/// some tasks. Neighbouring tasks usually go to the same thread, which keeps the
+/// horizontally filtered rows they share; at the other borders they are made twice.
+const BAND: (usize, usize) = (16, 64);
 
 /// A scaler for one source and destination geometry.
 #[derive(Debug)]
@@ -602,6 +603,8 @@ impl Scaler {
         let id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
         let df = self.dst.0;
         let dh = self.dst.2;
+        let share = dh / (4 * rayon::current_num_threads().max(1));
+        let band = share.clamp(BAND.0, BAND.1) / 16 * 16;
         let mut tasks: Vec<Task<'_>> = Vec::new();
         let mut planes: Vec<Option<(&mut [u8], usize, usize)>> = dst
             .planes
@@ -619,10 +622,10 @@ impl Scaler {
             let first = tasks.len();
             for p in used {
                 let Some((data, stride, rows)) = planes.get_mut(p).and_then(|p| p.take()) else { return false };
-                for (i, chunk) in data.chunks_mut(stride * BAND).take(rows.div_ceil(BAND)).enumerate() {
-                    let y0 = i * BAND;
+                for (i, chunk) in data.chunks_mut(stride * band).take(rows.div_ceil(band)).enumerate() {
+                    let y0 = i * band;
                     if tasks.len() <= first + i {
-                        tasks.push(Task { sink, y0, rows: BAND.min(rows - y0), out: Vec::with_capacity(1) });
+                        tasks.push(Task { sink, y0, rows: band.min(rows - y0), out: Vec::with_capacity(1) });
                     }
                     tasks[first + i].out.push((chunk, stride));
                 }

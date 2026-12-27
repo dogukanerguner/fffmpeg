@@ -12,10 +12,12 @@ Drop-in compatibility, second round (`scripts/compat.py`):
 - The default bit rates of MP3 and AAC follow the sample rate and channel count as in
   ffmpeg (MP3 mono at 44.1 kHz: 64 kb/s, was 128; AAC mono: 69 kb/s, was 96).
 - Corpus: 2,379 of the 2,397 commands of round one and 553 of 570 new ones do what ffmpeg 8.1.2 does.
-- Scaler: the default bicubic and every other `flags=` value, the pixel format conversions and the
-  colour range handling of `scale` compute what swscale computes (8-bit; exceptions in the README).
-  Most scaling jobs are slower than in 0.3.0 for it (about 1.3 to 2 times the CPU time; ratios that
-  the old scaler had no fast path for, such as 1080p to 854x480, are faster).
+- Scaler: scaling with every `flags=` value, pixel format conversion and the range handling of `scale` compute
+  what swscale computes, for 8-bit formats, for more bits (`yuv4xxp10/12/16`, `p010`) and for `rgb48` /
+  `rgba64`. The README says which configuration of ffmpeg that is. @SPEED@
+- Frame timing: the clock of filters and encoders is the base frame rate of an MP4 (30 where some frames
+  come late, not the average 29.94), so time stamps of files with small jumps are those ffmpeg writes;
+  `ffprobe` shows it as `r_frame_rate`. Matroska output notes the duration of pictures that last longer.
 - Timing: seeks and stream copies land where ffmpeg's do in MP4, Matroska, MPEG-TS and FLV; edit lists
   are applied when decoding; gaps in audio reach the output; `aresample=async`, `min_comp`,
   `min_hard_comp`, `comp_duration`, `max_soft_comp`, `first_pts`; `-frames` ends the other streams;
