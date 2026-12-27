@@ -672,7 +672,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   mixes up others.
 * **Filters that are close, not equal** (8-bit input, measured against ffmpeg 8.1.2): `cas` and `vibrance` differ by 1 in
   some samples, `colorhold` with `blend` by up to 2. `deflicker=mode=median` takes the median; ffmpeg takes one fixed frame of
-  its window. `vignette` with dithering, `noise` and `random` use other random numbers. Not supported and refused:
+  its window. `vignette` with dithering and `noise` use other random numbers. Not supported and refused:
   `perspective=interpolation=cubic`, `framepack=frameseq`, `vibrance=alternate=1`, `tinterlace=flags`,
   `lut2=d` other than 8, the sigma options of `atadenoise`.
 * **`overlay`** of a picture whose format has to be converted keeps it without alpha; ffmpeg converts to the format with an

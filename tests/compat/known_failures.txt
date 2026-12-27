@@ -83,7 +83,7 @@ r3-vc-scale-in-range  # ffmpeg marks the full range picture as limited range in 
 r3-vc-super2xsai  # `super2xsai` is not implemented
 r3-vc-vignette  # the dither is another one
 r3-vc-xbr  # `xbr` is not implemented
-r3-vx-random  # another random number generator
+r3-vx-random  # `random` is not implemented
 r3-vx-tile-nb  # ffmpeg leaves the unused cells as they are in memory, ours have the background colour
 rc-map-missing-optional  # default audio of Matroska: Vorbis here, AC-3 in an ffmpeg without libvorbis
 thumb-image-to-webp-q  # this ffmpeg has no libwebp
