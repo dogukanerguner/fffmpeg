@@ -549,14 +549,16 @@ the CPU model per run, so compare ratios, not seconds, between runs):
 | 720p → GIF (0.1 s job) | 0.088 s | 0.081 s | 1.08× |
 | H.264 1080p software decode, all cores | 2.59 s | 2.19 s | 1.18× |
 
-No job is 10 % or more behind ffmpeg in this run, but **on x86-64 the H.264 software decoder is
-only a little ahead of ffmpeg's and its margin depends on the CPU model.** Measured against ffmpeg
-8.0.1 in the same job on seven runner CPU models: 1.07–1.27× on one thread and 1.10–1.23× on all
-cores (EPYC 9V74 lowest, EPYC 9V45 highest; the table run above, on a 9V74, shows 1.05×). On
-AArch64 it is 1.4–1.7×. It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels;
-CABAC residual parsing is 32 % of the time, already in assembly and bound by a bit-serial
-dependency chain, and nothing else is above 10 %. Peak memory with many threads is about 1.2×
-ffmpeg's (128–135 MB against 108 MB at 10 threads on macOS).
+No job is 10 % or more behind ffmpeg in this run. **The H.264 rows are from before the decoder handled
+runs of skipped macroblocks as one**; since then, on the same clip against ffmpeg 8 (best of 5 runs):
+1.45× on one thread and 1.52× on all cores of an EPYC 7763, 1.55× and 1.70× of an EPYC 9V45, and
+on AArch64 (ffmpeg 6.1) 1.8× and 1.9×. That clip is a test pattern in which 83 % of the macroblocks are
+skipped. **Where the whole picture moves, the decoder is only a little ahead on x86-64**: 1.06× on one
+thread and 1.23× on all cores of the EPYC 7763 for a panning, noisy clip (AArch64: 1.5× and 1.7×).
+It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels; CABAC residual parsing is
+about a third of the time on the first clip, already in assembly and bound by a bit-serial
+dependency chain. Peak memory with many threads is about 1.2× ffmpeg's (128–135 MB against 108 MB at
+10 threads on macOS).
 
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz

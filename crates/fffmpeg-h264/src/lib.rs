@@ -41,6 +41,7 @@ pub mod ps;
 mod recon;
 #[cfg(test)]
 mod rewrite_tests;
+mod skiprun;
 mod slice;
 pub mod tables;
 mod thread;

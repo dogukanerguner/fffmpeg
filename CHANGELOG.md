@@ -27,6 +27,12 @@
   stretch is decoded again in sequence. Five minutes of stereo on four-core CI machines: 2.3–2.6 times as fast
   as ffmpeg on x86-64 and 4.6–4.9 times on AArch64 (it was about level); 5.1: 1.7–1.9 and 3.3–3.4 times, with
   7–56 % more processor time than ffmpeg.
+- H.264 decoding: runs of skipped macroblocks without motion are decoded as one, and deblocking leaves out
+  macroblocks that cannot need it earlier. On the benchmark clip (a test pattern in which most of the picture stands
+  still) 25 % faster than before on one thread and 24 % on all cores of an EPYC 7763: 1.45 and 1.52 times as fast as
+  ffmpeg 8 (1.15 and 1.23 before); Neoverse-V3: 1.78 and 1.95 times as fast as ffmpeg 6.1 (1.52 and 1.71 before). Where
+  the whole picture moves the gain is 4–5 % on one thread and 3–4 % on all cores: 1.06 and 1.23 times as fast as ffmpeg
+  on that x86-64 machine.
 - A native Vorbis decoder replaces the Symphonia and lewton bridges, which remain for floor type 0 (encoders older
   than Vorbis 1.0). 5.1 on four-core CI machines: 2.3 times as fast as ffmpeg on x86-64 and 5.1 times on
   AArch64, with about two thirds of its processor time (the bridge used 1.5–2 times as much as ffmpeg).
