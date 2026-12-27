@@ -34,6 +34,12 @@ pub struct HFilter8 {
     /// Sum of the weights of every output (what the offset of 128 contributes).
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     bias: Vec<i32>,
+    /// `split`, `bias` and `duos` hold twice the weights: the sums then have 8 surplus bits
+    /// instead of 7 and whole bytes can be moved around. Only where the doubled weights and
+    /// the sums have the room, and where shuffles are cheaper than shifts (not on Apple's
+    /// cores, which do both at the same rate).
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    doubled: bool,
     /// The four outputs of a block span more than 16 samples: every output has a base
     /// of its own.
     wide: bool,
@@ -66,8 +72,17 @@ struct Duos {
     coef: Vec<[i8; 32]>,
 }
 
+/// Whether twice the weights fit two signed bytes, and the results 16 bits after 16384 is
+/// taken off.
+fn has_room(a: &Axis) -> bool {
+    a.coef.chunks_exact(a.taps).all(|row| {
+        let part = |sign: i32| row.iter().map(|c| (*c as i32 * sign).max(0)).sum::<i32>() * 255 >> 7;
+        row.iter().all(|c| (-16384..=16319).contains(c)) && part(1) < 49152 && part(-1) <= 16384
+    })
+}
+
 impl Duos {
-    fn new(a: &Axis) -> Option<Duos> {
+    fn new(a: &Axis, scale: i32) -> Option<Duos> {
         let pairs = a.pos.len().next_multiple_of(8) / 2;
         // outputs behind the last one repeat it
         let taps = |i: usize| {
@@ -90,8 +105,9 @@ impl Duos {
                 for (p, c) in taps(2 * b + o) {
                     let at = (p - lo) as usize;
                     let part = &mut coef[b * n + at / 8];
+                    let c = c as i32 * scale;
                     let l = c as i8;
-                    part[8 * o + at % 8] = ((c as i32 - l as i32) >> 8) as i8;
+                    part[8 * o + at % 8] = ((c - l as i32) >> 8) as i8;
                     part[16 + 8 * o + at % 8] = l;
                 }
             }
@@ -241,9 +257,12 @@ impl HFilter8 {
             let lo = p.iter().min().unwrap();
             p.iter().max().unwrap() - lo + 4 > 16
         });
+        let doubled = cfg!(target_arch = "aarch64") && !cfg!(target_vendor = "apple") && has_room(a);
+        let scale = 1 + doubled as i32;
         let mut f = HFilter8 {
             dw,
             quads,
+            doubled,
             base: Vec::new(),
             pick: Vec::new(),
             coef: Vec::with_capacity(blocks * quads * 16),
@@ -254,7 +273,7 @@ impl HFilter8 {
             reach: 0,
             picks: a.copies.then(|| Picks::new(a.pos.clone())),
             pairs: if cfg!(target_arch = "x86_64") { Pairs::new(a) } else { None },
-            duos: if cfg!(target_arch = "aarch64") { Duos::new(a) } else { None },
+            duos: if cfg!(target_arch = "aarch64") { Duos::new(a, scale) } else { None },
         };
         for b in 0..blocks {
             let p: [u32; 4] = std::array::from_fn(|k| a.pos[at(4 * b + k)]);
@@ -272,15 +291,16 @@ impl HFilter8 {
                     for t in 0..4 {
                         let c = row.get(4 * q + t).copied().unwrap_or(0);
                         f.coef.push(c);
+                        let c = c as i32 * scale;
                         let l = c as i8;
                         split[16 + 4 * k + t] = l;
-                        split[4 * k + t] = ((c as i32 - l as i32) >> 8) as i8;
+                        split[4 * k + t] = ((c - l as i32) >> 8) as i8;
                     }
                 }
                 f.split.push(split);
             }
             for k in 0..4 {
-                f.bias.push(a.coef[at(4 * b + k) * a.taps..][..a.taps].iter().map(|c| *c as i32).sum());
+                f.bias.push(a.coef[at(4 * b + k) * a.taps..][..a.taps].iter().map(|c| *c as i32 * scale).sum());
             }
         }
         let spread = |p: &[u8; 16]| p.iter().max().map_or(0, |m| *m as usize + 1);
@@ -344,10 +364,9 @@ impl HFilter8 {
             // SAFETY: as in `run`.
             unsafe {
                 if std::arch::is_aarch64_feature_detected!("i8mm") {
-                    match &self.duos {
-                        Some(d) if d.n == 1 => neon::h8_duo::<1>(d, [s0, s1], [o0, o1]),
-                        Some(d) if d.n == 2 => neon::h8_duo::<2>(d, [s0, s1], [o0, o1]),
-                        Some(d) if d.n == 3 => neon::h8_duo::<3>(d, [s0, s1], [o0, o1]),
+                    match (&self.duos, self.doubled) {
+                        (Some(d), true) => neon::h8_duo::<true>(d, [s0, s1], [o0, o1]),
+                        (Some(d), false) => neon::h8_duo::<false>(d, [s0, s1], [o0, o1]),
                         _ => neon::h8_dot::<true, 2>(self, [s0, s1], [o0, o1]),
                     }
                 } else {
@@ -975,14 +994,48 @@ mod neon {
         acc
     }
 
-    /// [`Duos`] with `N` groups of samples.
+    /// `v * 256`. (With `TWICE`, see `doubled`, by shuffles.)
+    #[inline(always)]
+    unsafe fn shift_up<const TWICE: bool>(v: int32x4_t) -> int32x4_t {
+        if TWICE {
+            const UP: [u8; 16] = [255, 0, 1, 2, 255, 4, 5, 6, 255, 8, 9, 10, 255, 12, 13, 14];
+            vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(v), vld1q_u8(UP.as_ptr())))
+        } else {
+            vshlq_n_s32::<8>(v)
+        }
+    }
+
+    /// The sums without their surplus bits, saturated to 32767 (they cannot fall below
+    /// -32768).
+    #[inline(always)]
+    unsafe fn settle<const TWICE: bool>(a: int32x4_t, b: int32x4_t) -> int16x8_t {
+        if TWICE {
+            const MIDDLE: [u8; 16] = [1, 2, 5, 6, 9, 10, 13, 14, 17, 18, 21, 22, 25, 26, 29, 30];
+            let v = uint8x16x2_t(vreinterpretq_u8_s32(a), vreinterpretq_u8_s32(b));
+            let v = vreinterpretq_s16_u8(vqtbl2q_u8(v, vld1q_u8(MIDDLE.as_ptr())));
+            let off = vdupq_n_s16(1 << 14);
+            vqaddq_s16(vsubq_s16(v, off), off)
+        } else {
+            vqshrn_high_n_s32::<7>(vqshrn_n_s32::<7>(a), b)
+        }
+    }
+
+    /// See [`HFilter8::doubled`] for `TWICE`.
     ///
     /// # Safety
     /// The rows hold `f.reach()` samples, `out` a sample per output of the tables; the CPU
     /// must have the matrix extension (i8mm).
-    pub unsafe fn h8_duo<const N: usize>(f: &Duos, src: [&[u8]; 2], out: [&mut [i16]; 2]) {
-        let [s0, s1] = src.map(|s| s.as_ptr());
-        let [o0, o1] = out.map(|o| o.as_mut_ptr());
+    pub unsafe fn h8_duo<const TWICE: bool>(f: &Duos, src: [&[u8]; 2], out: [&mut [i16]; 2]) {
+        let (src, out) = (src.map(|s| s.as_ptr()), out.map(|o| o.as_mut_ptr()));
+        match f.n {
+            1 => duo::<1, TWICE>(f, src, out),
+            2 => duo::<2, TWICE>(f, src, out),
+            _ => duo::<3, TWICE>(f, src, out),
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn duo<const N: usize, const TWICE: bool>(f: &Duos, [s0, s1]: [*const u8; 2], [o0, o1]: [*mut i16; 2]) {
         let mut cp = f.coef.as_ptr() as *const i8;
         for (i, base) in f.base.chunks_exact(4).enumerate() {
             let mut v = [vdupq_n_s32(0); 4];
@@ -1001,15 +1054,15 @@ mod neon {
                 for (k, s) in s.iter().enumerate() {
                     *v = matrix(*v, *s, vld1q_s8(cp.add(32 * k)));
                 }
-                *v = vshlq_n_s32::<8>(*v);
+                *v = shift_up::<TWICE>(*v);
                 for (k, s) in s.iter().enumerate() {
                     *v = matrix(*v, *s, vld1q_s8(cp.add(32 * k + 16)));
                 }
                 cp = cp.add(32 * N);
             }
             // both outputs of the first row, then of the second
-            let a = vreinterpretq_s32_s16(vqshrn_high_n_s32::<7>(vqshrn_n_s32::<7>(v[0]), v[1]));
-            let b = vreinterpretq_s32_s16(vqshrn_high_n_s32::<7>(vqshrn_n_s32::<7>(v[2]), v[3]));
+            let a = vreinterpretq_s32_s16(settle::<TWICE>(v[0], v[1]));
+            let b = vreinterpretq_s32_s16(settle::<TWICE>(v[2], v[3]));
             vst1q_s16(o0.add(8 * i), vreinterpretq_s16_s32(vuzp1q_s32(a, b)));
             vst1q_s16(o1.add(8 * i), vreinterpretq_s16_s32(vuzp2q_s32(a, b)));
         }
@@ -1018,11 +1071,11 @@ mod neon {
     /// What is added to the high sums before the low ones: without mixed-sign products the
     /// samples enter as `s - 128`.
     #[inline(always)]
-    unsafe fn carry<const MIXED: bool>(hi: int32x4_t, bias: *const i32) -> int32x4_t {
+    unsafe fn carry<const MIXED: bool, const TWICE: bool>(hi: int32x4_t, bias: *const i32) -> int32x4_t {
         if MIXED {
-            vshlq_n_s32::<8>(hi)
+            shift_up::<TWICE>(hi)
         } else {
-            vshlq_n_s32::<7>(vaddq_s32(vshlq_n_s32::<1>(hi), vld1q_s32(bias)))
+            vshlq_n_s32::<7>(vaddq_s32(vaddq_s32(hi, hi), vld1q_s32(bias)))
         }
     }
 
@@ -1038,16 +1091,17 @@ mod neon {
     /// The loop for a number of taps known at compile time, over `R` rows at once (which
     /// share the loads of the tables). `ONCE`: 16 source bytes hold all taps of a block.
     #[inline(always)]
-    unsafe fn near<const Q: usize, const ONCE: bool, const MIXED: bool, const R: usize>(
+    unsafe fn near<const Q: usize, const ONCE: bool, const MIXED: bool, const TWICE: bool, const R: usize>(
         f: &HFilter8,
         src: [*const u8; R],
         out: [*mut i16; R],
     ) {
-        let mut cp = f.split.as_ptr() as *const i8;
+        let cp = f.split.as_ptr() as *const i8;
         let four = vdupq_n_u8(4);
-        for (b, (base, pick)) in f.base.iter().zip(&f.pick).enumerate() {
-            let at = *base as usize;
-            let mut idx = [vld1q_u8(pick.as_ptr()); Q];
+        let block = |b: usize| -> [int32x4_t; R] {
+            let at = *f.base.as_ptr().add(b) as usize;
+            let cp = cp.add(32 * Q * b);
+            let mut idx = [vld1q_u8(f.pick.as_ptr().add(b) as *const u8); Q];
             if ONCE {
                 for q in 1..Q {
                     idx[q] = vaddq_u8(idx[q - 1], four);
@@ -1065,24 +1119,27 @@ mod neon {
                     t[q] = vqtbl1q_u8(v, idx[q]);
                     sums[r] = dot::<MIXED>(sums[r], t[q], vld1q_s8(cp.add(32 * q)));
                 }
-                sums[r] = carry::<MIXED>(sums[r], bias);
+                sums[r] = carry::<MIXED, TWICE>(sums[r], bias);
                 for (q, t) in t.iter().enumerate() {
                     sums[r] = dot::<MIXED>(sums[r], *t, vld1q_s8(cp.add(32 * q + 16)));
                 }
             }
-            cp = cp.add(32 * Q);
+            sums
+        };
+        // (the number of blocks is even)
+        for b in (0..f.base.len()).step_by(2) {
+            let (lo, hi) = (block(b), block(b + 1));
             for r in 0..R {
-                // (it cannot fall below -32768)
-                vst1_s16(out[r].add(4 * b), vqshrn_n_s32::<7>(sums[r]));
+                vst1q_s16(out[r].add(4 * b), settle::<TWICE>(lo[r], hi[r]));
             }
         }
     }
 
-    unsafe fn any<const MIXED: bool>(f: &HFilter8, src: *const u8, out: *mut i16) {
-        for (b, c) in f.split.chunks_exact(f.quads).enumerate() {
+    unsafe fn any<const MIXED: bool, const TWICE: bool>(f: &HFilter8, src: *const u8, out: *mut i16) {
+        let block = |b: usize| -> int32x4_t {
             let mut hi = vdupq_n_s32(0);
             let mut lo = vdupq_n_s32(0);
-            for (q, c) in c.iter().enumerate() {
+            for (q, c) in f.split[b * f.quads..][..f.quads].iter().enumerate() {
                 let v = if f.wide {
                     gather(src, f.base.as_ptr().add(4 * b), q)
                 } else {
@@ -1092,8 +1149,10 @@ mod neon {
                 hi = dot::<MIXED>(hi, v, vld1q_s8(c.as_ptr()));
                 lo = dot::<MIXED>(lo, v, vld1q_s8(c.as_ptr().add(16)));
             }
-            let sum = vaddq_s32(carry::<MIXED>(hi, f.bias.as_ptr().add(4 * b)), lo);
-            vst1_s16(out.add(4 * b), vqshrn_n_s32::<7>(sum));
+            vaddq_s32(carry::<MIXED, TWICE>(hi, f.bias.as_ptr().add(4 * b)), lo)
+        };
+        for b in (0..f.split.len() / f.quads).step_by(2) {
+            vst1q_s16(out.add(4 * b), settle::<TWICE>(block(b), block(b + 1)));
         }
     }
 
@@ -1112,14 +1171,27 @@ mod neon {
     /// See [`HFilter8::run`]; the CPU must have the dot product extension, and the one
     /// with mixed signs (i8mm) for `MIXED`.
     pub unsafe fn h8_dot<const MIXED: bool, const R: usize>(f: &HFilter8, src: [&[u8]; R], out: [&mut [i16]; R]) {
-        let (sp, op) = (src.map(|s| s.as_ptr()), out.map(|o| o.as_mut_ptr()));
+        let (src, out) = (src.map(|s| s.as_ptr()), out.map(|o| o.as_mut_ptr()));
+        if f.doubled {
+            h8_kind::<MIXED, true, R>(f, src, out)
+        } else {
+            h8_kind::<MIXED, false, R>(f, src, out)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn h8_kind<const MIXED: bool, const TWICE: bool, const R: usize>(
+        f: &HFilter8,
+        sp: [*const u8; R],
+        op: [*mut i16; R],
+    ) {
         match (f.wide, f.quads, f.span <= 16) {
-            (false, 1, _) => near::<1, true, MIXED, R>(f, sp, op),
-            (false, 2, true) => near::<2, true, MIXED, R>(f, sp, op),
-            (false, 2, false) => near::<2, false, MIXED, R>(f, sp, op),
-            (false, 3, true) => near::<3, true, MIXED, R>(f, sp, op),
-            (false, 3, false) => near::<3, false, MIXED, R>(f, sp, op),
-            _ => (0..R).for_each(|r| any::<MIXED>(f, sp[r], op[r])),
+            (false, 1, _) => near::<1, true, MIXED, TWICE, R>(f, sp, op),
+            (false, 2, true) => near::<2, true, MIXED, TWICE, R>(f, sp, op),
+            (false, 2, false) => near::<2, false, MIXED, TWICE, R>(f, sp, op),
+            (false, 3, true) => near::<3, true, MIXED, TWICE, R>(f, sp, op),
+            (false, 3, false) => near::<3, false, MIXED, TWICE, R>(f, sp, op),
+            _ => (0..R).for_each(|r| any::<MIXED, TWICE>(f, sp[r], op[r])),
         }
     }
 
