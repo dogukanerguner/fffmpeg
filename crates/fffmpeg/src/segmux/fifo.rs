@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 const SLICE: Duration = Duration::from_millis(100);
 /// A connection that lasted less than this was no recovery: the count goes on.
 const STABLE: Duration = Duration::from_secs(5);
+/// So often in a row a server may turn us down in a way that could pass, before it has ever
+/// taken the stream.
+const UNCERTAIN_REFUSALS: u32 = 5;
+/// So often it may say a clear no once it has taken the stream: it may be starting up.
+const LATE_REFUSALS: u32 = 3;
 /// With recovery a network output gives up on a silent peer after this, in microseconds.
 const STALL_US: &str = "10000000";
 
@@ -59,6 +64,44 @@ struct Config {
     max_attempts: u32,
     wait: Wait,
     stream_time: bool,
+    /// `-reconnect 1`: stop when the server does not want the stream.
+    heed_refusals: bool,
+}
+
+/// What an error says about trying again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refusal {
+    /// Nothing: the network failed, or nobody is there.
+    No,
+    /// The server hung up on us, or the name is taken: a wrong key, or a passing state.
+    Perhaps,
+    /// Wrong credentials, no such application.
+    Clear,
+}
+
+impl Refusal {
+    /// `early`: the output was open, but not for long.
+    fn of(e: &Error, early: bool) -> Refusal {
+        use std::io::ErrorKind::*;
+        let Error::Io(e) = e else { return Refusal::No };
+        match e.kind() {
+            PermissionDenied => Refusal::Clear,
+            ResourceBusy | ConnectionAborted => Refusal::Perhaps,
+            // (the server closed the connection)
+            BrokenPipe if early => Refusal::Perhaps,
+            _ => Refusal::No,
+        }
+    }
+
+    /// How many in a row are too many. `proven`: the server has taken the stream before.
+    fn limit(self, proven: bool) -> Option<u32> {
+        match (self, proven) {
+            (Refusal::Clear, false) => Some(1),
+            (Refusal::Clear, true) => Some(LATE_REFUSALS),
+            (Refusal::Perhaps, false) => Some(UNCERTAIN_REFUSALS),
+            _ => None,
+        }
+    }
 }
 
 fn is_live(url: &str) -> bool {
@@ -121,6 +164,7 @@ impl Config {
             max_attempts: number(opts, "max_recovery_attempts", 0)?.or(retries).unwrap_or(0),
             wait,
             stream_time: flag(opts, "recovery_wait_streamtime", false)?,
+            heed_refusals: live,
         };
         if c.stream_time && !c.drop_on_overflow {
             return Err(Error::arg(
@@ -234,6 +278,10 @@ struct Worker {
     out: Option<Opened>,
     opened: Instant,
     attempts: u32,
+    /// Refusals in a row.
+    refusals: u32,
+    /// A connection has lasted.
+    proven: bool,
     next: Instant,
     /// With `recovery_wait_streamtime`: the time of the first packet since the last failure.
     stream_start: Option<i64>,
@@ -248,15 +296,37 @@ fn say(level: u8, text: std::fmt::Arguments) {
 impl Worker {
     /// The output failed with `e`. An error if that is final.
     fn failed(&mut self, e: Error) -> Result<()> {
+        let mut early = false;
         if let Some((m, meter)) = self.out.take() {
             self.before += meter.map_or(0, |m| m.load(Ordering::Relaxed));
             drop(m);
-            if self.opened.elapsed() >= STABLE {
+            early = self.opened.elapsed() < STABLE;
+            if !early {
                 self.attempts = 0;
+                self.refusals = 0;
+                self.proven = true;
             }
         }
         if !self.config.recoverable(&e) {
             return Err(e);
+        }
+        if self.config.heed_refusals {
+            let refusal = Refusal::of(&e, early);
+            self.refusals = if refusal == Refusal::No { 0 } else { self.refusals + 1 };
+            if refusal.limit(self.proven).is_some_and(|n| self.refusals >= n) {
+                let times = match self.refusals {
+                    1 => String::new(),
+                    n => format!(" ({n} times in a row)"),
+                };
+                say(
+                    crate::log::ERROR,
+                    format_args!(
+                        "The server does not take the stream{times}, giving up. Check the URL, the stream key and \
+                         the credentials."
+                    ),
+                );
+                return Err(e);
+            }
         }
         if self.config.max_attempts > 0 && self.attempts >= self.config.max_attempts {
             say(
@@ -531,6 +601,8 @@ impl Muxer for FifoMuxer {
             out: None,
             opened: now,
             attempts: 0,
+            refusals: 0,
+            proven: false,
             next: now,
             stream_start: None,
             until_key: false,
@@ -597,6 +669,18 @@ mod tests {
             assert!(Config::parse(&opts(&[bad]), false).is_err(), "{bad:?}");
         }
         assert!(Config::parse(&opts(&[("recovery_wait_streamtime", "1")]), false).is_err());
+        // what the RTMP protocol reports, and what the network does
+        use std::io::ErrorKind::*;
+        let of = |k: std::io::ErrorKind, early| Refusal::of(&Error::Io(k.into()), early);
+        assert_eq!(of(PermissionDenied, false).limit(false), Some(1));
+        assert_eq!(of(PermissionDenied, false).limit(true), Some(LATE_REFUSALS));
+        for (kind, early) in [(ConnectionAborted, false), (ResourceBusy, false), (BrokenPipe, true)] {
+            assert_eq!(of(kind, early).limit(false), Some(UNCERTAIN_REFUSALS));
+            assert_eq!(of(kind, early).limit(true), None);
+        }
+        for kind in [ConnectionRefused, ConnectionReset, TimedOut, BrokenPipe, Other, HostUnreachable] {
+            assert_eq!(of(kind, false).limit(false), None);
+        }
         assert!(wants_reconnect("rtmp://h/a/b", &opts(&[("reconnect", "1")])).unwrap());
         assert!(!wants_reconnect("rtmp://h/a/b", &Options::new()).unwrap());
         assert!(!wants_reconnect("out.flv", &opts(&[("reconnect", "1")])).unwrap());

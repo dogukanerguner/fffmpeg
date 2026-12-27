@@ -128,6 +128,27 @@ class Tools:
         self.fffprobe = os.path.join(os.path.dirname(self.fffmpeg), "fffprobe")
 
 
+# For cases with a client and a server: waits, without connecting, until somebody listens.
+WAIT_LISTEN = r"""#!/bin/bash
+# wait_listen PORT [udp]
+port=$1; proto=${2:-tcp}
+for _ in $(seq 600); do
+  if [ -r /proc/net/$proto ]; then
+    [ $proto = tcp ] && state=0A || state=07
+    awk -v p="$(printf ':%04X' "$port")" -v s=$state 'substr($2, 9) == p && $4 == s {f=1} END {exit !f}' \
+      /proc/net/$proto && exit 0
+  else
+    # (macOS; netstat -p prints nothing there when Python has started it)
+    [ $proto = tcp ] && only=(-iTCP:$port -sTCP:LISTEN) || only=(-iUDP:$port)
+    lsof -nP "${only[@]}" > /dev/null 2>&1 && exit 0
+  fi
+  sleep 0.1
+done
+echo "[compat] nobody listens on port $port" >&2
+exit 1
+"""
+
+
 def run_case(case, tool, work, indir, shim, timeout):
     d = os.path.join(work, tool, case.id)
     shutil.rmtree(d, ignore_errors=True)
@@ -623,6 +644,9 @@ def main():
         os.makedirs(d)
         os.symlink(a, os.path.join(d, "ffmpeg"))
         os.symlink(b, os.path.join(d, "ffprobe"))
+        with open(os.path.join(d, "wait_listen"), "w") as f:
+            f.write(WAIT_LISTEN)
+        os.chmod(os.path.join(d, "wait_listen"), 0o755)
         shims[name] = d
     cases = load_corpus(CORPUS_DIR)
     total = len(cases)
@@ -644,10 +668,19 @@ def main():
         else:
             ra = run_case(case, "ffmpeg", work, indir, shims["ffmpeg"], args.timeout)
         rb = run_case(case, "fffmpeg", work, indir, shims["fffmpeg"], args.timeout)
-        try:
-            status, cls, msgs = evaluate(tools, case, ra, rb)
-        except Exception as e:  # a broken check must not hide the other cases
-            status, cls, msgs = "ERROR", "-", [f"{type(e).__name__}: {e}"]
+        def judge():
+            try:
+                return evaluate(tools, case, ra, rb)
+            except Exception as e:  # a broken check must not hide the other cases
+                return "ERROR", "-", [f"{type(e).__name__}: {e}"]
+        status, cls, msgs = judge()
+        # ffmpeg's result over a live connection depends on timing (see corpus-live.txt)
+        for again in range(2 if case.cat == "live" else 0):
+            if status == "PASS":
+                break
+            print(f"     [live] {case.id}: ffmpeg once more, because of {msgs[0] if msgs else status}")
+            ra = run_case(case, "ffmpeg", work, indir, shims["ffmpeg"], args.timeout)
+            status, cls, msgs = judge()
         return case, status, cls, msgs, ra, rb, key
 
     results = []

@@ -11,6 +11,8 @@
   the query of `rtmp(s)://` URLs and for user names and passwords in any URL.
 - Live output can reconnect: `-reconnect 1` on `rtmp(s)://` outputs, or ffmpeg's `fifo` muxer (`-f fifo
   -attempt_recovery 1 …`), which is new, also for the outputs of `tee` (`use_fifo`, `fifo_options`).
+  `-reconnect 1` retries network errors without end, but stops with an error when the server refuses the stream:
+  at once for wrong credentials or an unknown application, after five refusals in a row when the server only hangs up.
 - `rtmp://user:password@host/…`: the `adobe` and `llnw` authentication schemes.
 - Transcoding H.264 needs less memory: planes are recycled between decoder and encoder. Live streams (`rtmp(s)://`
   outputs, `-re`) also keep fewer pictures in queues, and decode on half of the cores when the pictures go straight

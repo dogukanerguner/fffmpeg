@@ -20,8 +20,21 @@ fn number(k: &str, v: f64) -> (String, Amf) {
     (k.to_string(), Amf::Number(v))
 }
 
+/// The kind of the error tells who connects again (`-reconnect 1`) what to expect:
+/// `PermissionDenied` will not get better by trying again. `ResourceBusy` may: the stream
+/// exists already, perhaps as the remains of our own last connection. So may
+/// `ConnectionAborted`, a server that hangs up in the middle of the dialogue, although that
+/// is also how the big services answer a wrong key.
 fn refusal(what: &str, c: &Command) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, format!("the server refused {what}: {}", c.reason()))
+    let (_, code, text) = c.info();
+    let text = text.to_ascii_lowercase();
+    let is = |parts: &[&str]| parts.iter().any(|p| code.contains(p));
+    let kind = if is(&["Rejected", "InvalidApp", "Unauthorized", "Denied"]) || text.contains("auth") {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::ResourceBusy
+    };
+    io::Error::new(kind, format!("the server refused {what}: {}", c.reason()))
 }
 
 /// A status that ends things: an error, or the server closing the connection.
@@ -44,7 +57,7 @@ fn connect(o: &RtmpOptions, publish: bool) -> io::Result<Conn> {
         let user = o.target.user.as_ref().map(|(n, p)| (n.as_str(), p.as_str()));
         match auth::next(&description, user, &o.target.app, &nonce()) {
             Next::Retry(q) if q != query => query = q,
-            Next::Fail(why) => return Err(io::Error::new(e.kind(), format!("{why} ({e})"))),
+            Next::Fail(why) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{why} ({e})"))),
             _ => return Err(e),
         }
         verbose!("rtmp: the server wants authentication, connecting again");

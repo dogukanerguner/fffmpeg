@@ -78,18 +78,30 @@ both() {
     bad "$1: the file is not complete"
 }
 
-# restart NAME CONTAINER PORT URL: the server is killed and started while we publish
+# restart NAME CONTAINER PORT URL [PULL_URL] [OPTIONS]: the server is killed and started while we publish
 restart() {
-  timeout -k 5 90 "$FF" -v warning -nostdin -re -stream_loop 4 -i src.mp4 -t 35 -c copy -f flv \
+  local pull=${5:-$4} options=${6:-}
+  timeout -k 5 90 "$FF" -v warning -nostdin -re -stream_loop 4 -i src.mp4 -t 35 -c copy $options -f flv \
     -reconnect 1 -reconnect_delay_max 2 "$4" 2> pub.log & local p=$!
   sleep 6
   docker kill "$2" > /dev/null; sleep 2; docker start "$2" > /dev/null; wait_port "$3"
   sleep 7
-  timeout -k 5 30 ffmpeg -v error -nostdin -y -i "$4" -t $PULL -c copy out.flv 2> play.log; local rq=$?
+  timeout -k 5 30 ffmpeg -v error -nostdin -y -i "$pull" -t $PULL -c copy out.flv 2> play.log; local rq=$?
   wait $p; local rp=$?
   [ $rp$rq = 00 ] || { bad "$1: exits $rp $rq: $(tail -4 pub.log) $(head -2 play.log)"; return; }
   grep -q "Recovery successful" pub.log || { bad "$1: nothing was recovered: $(tail -4 pub.log)"; return; }
   check "$1" out.flv
+}
+
+# gives_up NAME URL: with -reconnect 1, a server that does not want the stream ends the run
+gives_up() {
+  local t=$SECONDS
+  timeout -k 5 60 "$FF" -v error -nostdin -re -stream_loop -1 -i src.mp4 -c copy -f flv -reconnect 1 "$2" 2> refuse.log; local r=$?
+  if [ $r != 0 ] && [ $r != 124 ] && grep -q "giving up" refuse.log; then
+    say "ok   $1: gives up after $((SECONDS - t)) s, exit $r: $(grep "giving up" refuse.log | head -1 | cut -c1-200)"
+  else
+    bad "$1: exit $r after $((SECONDS - t)) s: $(tail -3 refuse.log)"
+  fi
 }
 
 suite() { # NAME PORT APP
@@ -115,6 +127,8 @@ for s in $SERVERS; do
       ffmpeg rtmp://127.0.0.1:19350/live/s1
     run "mediamtx: fffmpeg pulls over rtmps" "$FF" "-c copy" rtmp://127.0.0.1:19350/live/s2 \
       "$FF -tls_verify 0" rtmps://localhost:19360/live/s2
+    restart "mediamtx: the server is killed and started again, rtmps" rt-mediamtx 19360 rtmps://localhost:19360/live/s3 \
+      rtmp://127.0.0.1:19350/live/s3 "-ca_file server.crt"
     docker logs rt-mediamtx > $s.log 2>&1; docker rm -f rt-mediamtx > /dev/null
     grep -E "ERR|invalid|unsupported" $s.log && bad "mediamtx logged errors"
     # A user name and a password (dummies). MediaMTX takes them in the query of the stream name; to the
@@ -132,6 +146,7 @@ for s in $SERVERS; do
       done
       grep -E "wrongpw|dummypw|x2" refuse.log && bad "a secret was printed"
     done
+    gives_up "mediamtx: wrong password with -reconnect 1" "rtmp://127.0.0.1:19353/live/x4?user=joe&pass=wrongpw"
     docker logs rt-auth > auth.log 2>&1; docker rm -f rt-auth > /dev/null ;;
   nginx)
     cat > nginx.conf <<'CONF'
@@ -153,6 +168,7 @@ CONF
     # an application that does not exist: refused, with an exit status
     $FF -v error -i src.mp4 -c copy -f flv rtmp://127.0.0.1:19351/nosuchapp/x 2> refuse.log
     r=$?; [ $r != 0 ] && say "ok   nginx-rtmp: wrong application, exit $r: $(head -1 refuse.log | cut -c1-160)" || bad "wrong application accepted"
+    gives_up "nginx-rtmp: wrong application with -reconnect 1" rtmp://127.0.0.1:19351/nosuchapp/x
     docker logs rt-nginx > $s.log 2>&1; docker rm -f rt-nginx > /dev/null
     grep -E "\[(error|crit|alert)\]" $s.log | grep -v nosuchapp && bad "nginx logged errors" ;;
   srs)
