@@ -302,7 +302,10 @@ fffmpeg -rtsp_transport tcp -i rtsp://user:password@camera/stream -c copy out.mp
 * `timeout` / `rw_timeout` (µs; default: 15 seconds for connecting and answers, no limit for media), `buffer_size`,
   `min_port` / `max_port`, `user_agent`.
 
-@CHECKED@
+Checked in CI (`scripts/rtsp-servers.sh`) against MediaMTX, GStreamer's RTSP server and live555, and with RTP packets
+made by ffmpeg, over UDP and TCP: H.264 with AAC and Opus and H.265 with Opus everywhere, A-law with MediaMTX and
+ffmpeg's packets. The pictures and audio packets are those of the source, and sound and picture are as far apart as
+with ffmpeg as the client. Not checked against another implementation: µ-law, IPv6, redirections.
 
 **Missing**: RTSP output, waiting for a sender (`-rtsp_flags listen`), multicast, tunnels through HTTP, SRTP, seeking,
 SHA-256 authentication, MP4A-LATM and other payload formats. These are refused with an error or left out with a warning.

@@ -781,7 +781,7 @@ fn look(live: &mut Live, params: &mut [CodecParameters], describe: Describe) -> 
         }
         seen = live.ready.len();
         // The clocks of all streams, if they come soon.
-        let mut missing = start.elapsed() < REPORT_SOON && live.first.is_some() && !live.all_synced();
+        let mut missing = start.elapsed() < REPORT_SOON && (live.first.is_none() || !live.all_synced());
         for (i, c) in params.iter_mut().enumerate().filter(|(_, c)| c.media_type == MediaType::Video) {
             missing |= c.width == 0;
             if !c.frame_rate.is_valid() || c.frame_rate.num == 0 {
