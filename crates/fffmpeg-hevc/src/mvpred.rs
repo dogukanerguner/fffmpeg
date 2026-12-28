@@ -1,7 +1,7 @@
 //! Prediction units: their syntax, merge candidates, motion vector prediction
 //! (H.265 clauses 7.3.8.6 and 8.5.3.2) and the prediction itself.
 use crate::cabac::*;
-use crate::ctu::{Cu, Part, SliceDecoder, MODE_INTRA};
+use crate::ctu::{paint, Cu, Part, SliceDecoder, MODE_INTRA};
 use crate::inter::{self, Plane, Spare, Target, Weighting};
 use crate::pic::{Motion, Mv, Pixel, DONE};
 use crate::slice::SliceType;
@@ -115,19 +115,10 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             self.coded_motion(cu, pb)
         };
         let stride = self.info.unit_w;
-        let row = [motion; 16];
-        for r in 0..h / 4 {
-            let at = (y / 4 + r) * stride + x / 4;
-            // SAFETY: blocks of this picture that are not published yet.
-            let to = unsafe { self.pic.motion.get_mut(at..at + w / 4) };
-            // (copies of a fixed size need no call)
-            match w / 4 {
-                2 => to.copy_from_slice(&row[..2]),
-                4 => to.copy_from_slice(&row[..4]),
-                8 => to.copy_from_slice(&row[..8]),
-                n => to.copy_from_slice(&row[..n]),
-            }
-        }
+        let at = y / 4 * stride + x / 4;
+        // SAFETY: blocks of this picture that are not published yet.
+        let map = unsafe { self.pic.motion.get_mut(at..at + (h / 4 - 1) * stride + w / 4) };
+        paint(map, stride, (w / 4, h / 4), motion);
         self.predict_inter(x, y, w, h, &motion);
         Ok(merge)
     }
@@ -319,10 +310,20 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             })
         };
         let left = [(pb.x - 1, pb.y + pb.h), (pb.x - 1, pb.y + pb.h - 1)].map(|(x, y)| self.neighbour(pb, x, y));
+        let have_left = left[0].is_some() || left[1].is_some();
+        let [a0, a1] = &left;
+        let a0 = a0.as_ref();
+        let a1 = a1.as_ref();
+        let mut a = a0
+            .and_then(exact)
+            .or_else(|| a1.and_then(exact))
+            .or_else(|| a0.and_then(scaled))
+            .or_else(|| a1.and_then(scaled));
+        if let (Some(a), 0) = (a, wanted) {
+            return a;
+        }
         let above = [(pb.x + pb.w, pb.y - 1), (pb.x + pb.w - 1, pb.y - 1), (pb.x - 1, pb.y - 1)]
             .map(|(x, y)| self.neighbour(pb, x, y));
-        let have_left = left.iter().any(|m| m.is_some());
-        let mut a = left.iter().flatten().find_map(exact).or_else(|| left.iter().flatten().find_map(scaled));
         let mut b = above.iter().flatten().find_map(exact);
         if !have_left {
             if b.is_some() {
@@ -382,23 +383,33 @@ impl<P: Pixel> SliceDecoder<'_, P> {
     // ------------------------------------------------------------------ prediction
 
     fn predict_inter(&mut self, x: usize, y: usize, w: usize, h: usize, m: &Motion) {
+        let lists: &[usize] = match m.ref_idx {
+            [_, -1] => &[0],
+            [-1, _] => &[1],
+            _ => &[0, 1],
+        };
+        // Wait for the rows the filters take in. For chroma that is up to one row of luma more
+        // than for luma.
+        let mut there = [0; 2];
+        for &l in lists {
+            let height = self.sps.height;
+            let (_, end) = inter::rows(y as i32, h, m.mv[l], false, height);
+            let rows = if end + 1 >= height { DONE } else { end + 1 };
+            there[l] = self.refs[l][m.ref_idx[l] as usize].pic.wait(rows);
+        }
         for c in 0..3 {
             let sub = (c > 0) as usize;
             let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
             let (px, py, size) = (x >> sub, y >> sub, (w >> sub, h >> sub));
             let (pw, ph) = self.pic.size[c];
-            let lists: &[usize] = match m.ref_idx {
-                [_, -1] => &[0],
-                [-1, _] => &[1],
-                _ => &[0, 1],
-            };
             // weights that change nothing are none
             let weight = |l: usize| {
                 let t = self.h.weights.as_ref()?;
                 t[l].get(usize::try_from(m.ref_idx[l]).ok()?).map(|r| r[c])
             };
             let plain = (1 << self.h.weight_shift[sub], 0);
-            let weights = lists.iter().any(|l| weight(*l).is_some_and(|w| w != plain)).then(|| Weighting {
+            let weighted = self.h.weights.is_some() && lists.iter().any(|l| weight(*l).is_some_and(|w| w != plain));
+            let weights = weighted.then(|| Weighting {
                 shift: self.h.weight_shift[sub],
                 by_list: [lists[0], lists[lists.len() - 1]].map(|l| weight(l).unwrap_or(plain)),
             });
@@ -408,11 +419,9 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             let [a, b, spare] = &mut *scratch.blocks;
             for (n, &l) in lists.iter().enumerate() {
                 let r = m.ref_idx[l] as usize;
-                let pic = &self.refs[l][r].pic;
                 // the rows the filter takes in, and one more for vectors that read past the block
                 let (first, end) = inter::rows(py as i32, size.1, m.mv[l], c > 0, ph);
-                let there = pic.wait(if end == ph { DONE } else { end << sub }) >> sub;
-                let end = (end + 1).min(there).min(ph);
+                let end = (end + 1).min(there[l] >> sub).min(ph);
                 // SAFETY: these rows are published.
                 let data = unsafe { self.ref_planes[l][r][c].get(first * pw..end * pw) };
                 let plane = Plane { data, first, w: pw, h: ph };

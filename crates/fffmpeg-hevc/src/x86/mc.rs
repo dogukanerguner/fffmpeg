@@ -17,6 +17,9 @@ pub trait Lanes: Copy {
     unsafe fn widen(p: *const u8) -> Self;
     /// Store lanes as bytes, saturated.
     unsafe fn narrow(self, p: *mut u8);
+    /// The first two, four or six lanes only, as bytes and as they are.
+    unsafe fn narrow_some(self, p: *mut u8, n: usize);
+    unsafe fn store_some(self, p: *mut i16, n: usize);
     unsafe fn all16(v: i16) -> Self;
     unsafe fn all32(v: i32) -> Self;
     /// The bytes at `a` and `b` in turns.
@@ -116,6 +119,31 @@ lanes!(__m128i, 8, _mm_loadu_si128 _mm_storeu_si128 _mm_cvtepu8_epi16 _mm_set1_e
         unsafe { _mm_storel_epi64(p.cast(), _mm_packus_epi16(self, self)) }
     }
     #[inline(always)]
+    unsafe fn narrow_some(self, p: *mut u8, n: usize) {
+        unsafe {
+            let v = _mm_packus_epi16(self, self);
+            if n >= 4 {
+                p.cast::<i32>().write_unaligned(_mm_cvtsi128_si32(v));
+            }
+            if n != 4 {
+                let last = if n == 2 { _mm_extract_epi16::<0>(v) } else { _mm_extract_epi16::<2>(v) };
+                p.add(n - 2).cast::<i16>().write_unaligned(last as i16);
+            }
+        }
+    }
+    #[inline(always)]
+    unsafe fn store_some(self, p: *mut i16, n: usize) {
+        unsafe {
+            if n >= 4 {
+                _mm_storel_epi64(p.cast(), self);
+            }
+            if n != 4 {
+                let last = if n == 2 { _mm_extract_epi32::<0>(self) } else { _mm_extract_epi32::<2>(self) };
+                p.add(n - 2).cast::<i32>().write_unaligned(last);
+            }
+        }
+    }
+    #[inline(always)]
     unsafe fn pairs(a: *const u8, b: *const u8) -> Self {
         unsafe { _mm_unpacklo_epi8(_mm_loadl_epi64(a.cast()), _mm_loadl_epi64(b.cast())) }
     }
@@ -136,6 +164,14 @@ lanes!(__m256i, 16, _mm256_loadu_si256 _mm256_storeu_si256 _mm256_cvtepu8_epi16 
             let v = _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi16(self, self));
             _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(v))
         }
+    }
+    #[inline(always)]
+    unsafe fn narrow_some(self, p: *mut u8, n: usize) {
+        unsafe { _mm256_castsi256_si128(self).narrow_some(p, n) }
+    }
+    #[inline(always)]
+    unsafe fn store_some(self, p: *mut i16, n: usize) {
+        unsafe { _mm256_castsi256_si128(self).store_some(p, n) }
     }
     #[inline(always)]
     unsafe fn pairs(a: *const u8, b: *const u8) -> Self {
@@ -164,6 +200,11 @@ pub trait Px: Copy + Default {
     /// # Safety
     /// See [`Lanes`].
     unsafe fn put<T: Lanes>(v: T, max: i16, p: *mut Self);
+    /// The first two, four or six of them.
+    ///
+    /// # Safety
+    /// See [`Lanes`].
+    unsafe fn put_some<T: Lanes>(v: T, max: i16, p: *mut Self, n: usize);
 }
 
 impl Px for u8 {
@@ -176,6 +217,10 @@ impl Px for u8 {
     unsafe fn put<T: Lanes>(v: T, _max: i16, p: *mut u8) {
         unsafe { v.narrow(p) }
     }
+    #[inline(always)]
+    unsafe fn put_some<T: Lanes>(v: T, _max: i16, p: *mut u8, n: usize) {
+        unsafe { v.narrow_some(p, n) }
+    }
 }
 
 impl Px for u16 {
@@ -187,6 +232,10 @@ impl Px for u16 {
     #[inline(always)]
     unsafe fn put<T: Lanes>(v: T, max: i16, p: *mut u16) {
         unsafe { v.limit(T::all16(max)).store(p.cast()) }
+    }
+    #[inline(always)]
+    unsafe fn put_some<T: Lanes>(v: T, max: i16, p: *mut u16, n: usize) {
+        unsafe { v.limit(T::all16(max)).store_some(p.cast(), n) }
     }
 }
 
@@ -228,13 +277,7 @@ unsafe fn put<P: Px, T: Lanes>(s: ToPicture<P>, v: T, x: usize, y: usize, n: usi
         if n == T::L {
             P::put(v, s.max, p);
         } else {
-            let mut some = [P::default(); 16];
-            P::put(v, s.max, some.as_mut_ptr());
-            match n {
-                4 => std::ptr::copy_nonoverlapping(some.as_ptr(), p, 4),
-                2 => std::ptr::copy_nonoverlapping(some.as_ptr(), p, 2),
-                _ => std::ptr::copy_nonoverlapping(some.as_ptr(), p, n),
-            }
+            P::put_some(v, s.max, p, n);
         }
     }
 }
@@ -520,6 +563,7 @@ pub fn predict<'a, P: Px, const N: usize>(
     // whole groups of 16 samples and 8 more are read
     let reads = (s.h + N - 2) * s.stride + s.w.next_multiple_of(16) + 8;
     assert!((1..=ROW).contains(&s.w) && (1..=ROWS).contains(&s.h) && src.len() >= reads && (8..=12).contains(&depth));
+    assert!(s.w % 2 == 0);
     if let Target::Picture(dst, stride, _) = &target {
         assert!(*stride >= s.w && dst.len() >= (s.h - 1) * stride + s.w);
     }

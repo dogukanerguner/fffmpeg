@@ -1167,6 +1167,9 @@ struct Seen {
 /// periods it waits in the decoder, so that `pts >= dts` always holds.
 pub(crate) struct PtsGenerator {
     parser: AnyParser,
+    /// For streams with a configuration record, whose units may have lengths in place of
+    /// start codes: only what is analysed is converted.
+    convert: Option<ToAnnexB>,
     ts: Option<Timestamper>,
     /// Packets waiting for the stream parameters (the reorder depth).
     pending: Vec<Seen>,
@@ -1191,6 +1194,7 @@ impl PtsGenerator {
         };
         Some(PtsGenerator {
             parser,
+            convert: None,
             ts: None,
             pending: Vec::new(),
             inside: VecDeque::new(),
@@ -1199,6 +1203,13 @@ impl PtsGenerator {
             gave_up: false,
             keep_key: false,
         })
+    }
+
+    /// For H.264 and HEVC in the form of MP4 files.
+    pub fn with_config(codec: CodecId, extradata: &[u8]) -> Option<PtsGenerator> {
+        let mut g = PtsGenerator::new(codec)?;
+        g.convert = Some(ToAnnexB::new(codec, extradata).ok()?);
+        Some(g)
     }
 
     /// Parameters found in the bitstream, once known.
@@ -1238,7 +1249,12 @@ impl PtsGenerator {
             self.ready.push_back(packet);
             return;
         }
-        let info = self.parser.analyze(&packet.data);
+        let start_codes = packet.data.starts_with(&[0, 0, 0, 1]) || packet.data.starts_with(&[0, 0, 1]);
+        let converted = match self.convert.as_mut() {
+            Some(c) if !start_codes => c.convert(&packet.data, packet.key).ok(),
+            _ => None,
+        };
+        let info = self.parser.analyze(converted.as_deref().unwrap_or(&packet.data));
         if self.ts.is_some() {
             self.feed(Seen { packet, info });
             return;
@@ -1248,9 +1264,13 @@ impl PtsGenerator {
                 packet.key = i.key;
             }
         }
+        let si = match (&converted, self.pending.first()) {
+            (Some(first), _) => self.parser.info(first),
+            (None, Some(first)) => self.parser.info(&first.packet.data),
+            (None, None) => self.parser.info(&packet.data),
+        };
         self.pending.push(Seen { packet, info });
-        let first = &self.pending[0].packet.data;
-        if let Some(si) = self.parser.info(first) {
+        if let Some(si) = si {
             self.ts = Some(Timestamper::new(si.delay));
             self.info = Some(BitstreamInfo {
                 width: si.width,
