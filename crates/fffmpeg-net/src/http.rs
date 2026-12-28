@@ -18,7 +18,7 @@
 //! | `http_proxy` | `http://host:port` proxy (the `http_proxy` / `no_proxy` environment variables are honoured for non-local hosts) |
 use crate::base64;
 use crate::log::{verbose, warning};
-use crate::transport::{Transport, TransportConfig};
+use crate::transport::{RawResponse, Transport, TransportConfig};
 use crate::url::{host_of, path_of, split_userinfo};
 use fffmpeg_core::{Error, Input, Options, Result};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -311,20 +311,30 @@ impl HttpClient {
     /// Send `body` as a file (`PUT` or `POST`), or ask to remove one (`DELETE`, no body).
     /// Any answer but a 2xx status is an error.
     pub fn send(&self, url: &str, method: &str, body: Option<&[u8]>) -> io::Result<()> {
-        let origin = host_of(url);
+        let mut resp = self.request(url, &host_of(url), method, &[], body)?;
+        // read it, for the connection to be used again
+        let _ = io::copy(&mut (&mut resp.body).take(64 * 1024), &mut io::sink());
+        Ok(())
+    }
+
+    /// The same with headers of its own, and with what the server has to say. `origin`: the
+    /// host that may see the credentials of the options.
+    pub(crate) fn request(
+        &self,
+        url: &str,
+        origin: &str,
+        method: &str,
+        more: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> io::Result<RawResponse> {
         let mut at = url.to_string();
         for _ in 0..8 {
-            let mut resp = self
-                .transport
-                .send(&at, method, &self.request_headers(&at, &origin), body)
-                .map_err(|e| connection_error(url, e))?;
+            let mut headers = self.request_headers(&at, origin);
+            headers.extend(more.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            let resp = self.transport.send(&at, method, &headers, body).map_err(|e| connection_error(url, e))?;
             match (resp.status, resp.header("location")) {
                 (307 | 308, Some(to)) => at = crate::url::resolve(&at, to),
-                (200..=299, _) => {
-                    // read it, for the connection to be used again
-                    let _ = io::copy(&mut (&mut resp.body).take(64 * 1024), &mut io::sink());
-                    return Ok(());
-                }
+                (200..=299, _) => return Ok(resp),
                 (code, _) => return Err(status_error(&split_userinfo(url).0, code, &resp.reason)),
             }
         }
