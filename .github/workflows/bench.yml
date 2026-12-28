@@ -31,7 +31,7 @@ permissions:
 
 concurrency:
   group: bench-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,7 +40,6 @@ jobs:
   bench:
     name: bench (${{ matrix.arch }})
     if: github.event.inputs.probe != 'true'
-    continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -108,20 +107,61 @@ jobs:
             bench-${{ matrix.arch }}.json
           if-no-files-found: warn
 
-  speed-probe:
-    name: speed probe (${{ matrix.os }} ${{ matrix.n }})
-    if: github.event.inputs.probe == 'true'
-    continue-on-error: true
+  # The native H.264 encoder preset by preset, against libx264 and OpenH264.
+  encoder:
+    name: encoder presets (${{ matrix.arch }})
+    if: github.event.inputs.probe != 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        n: [1, 2]
         include:
+          - os: ubuntu-latest
+            arch: x86_64
           - os: ubuntu-24.04-arm
-            n: 1
-    timeout-minutes: 90
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.arch }}
+      - name: Install ffmpeg and nasm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg nasm pkg-config
+      - name: Build (release)
+        run: cargo build --release -p fffmpeg
+      # Kept without loss; not in the cache of the other jobs, which must stay small.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/fffmpeg-bench-raw
+          key: bench-raw-clips-1
+      - name: Benchmark
+        run: |
+          python3 scripts/bench.py --encoder --runs 3 --clips ~/.cache/fffmpeg-bench-raw \
+            --out "encoder-${{ matrix.arch }}.md" --json "encoder-${{ matrix.arch }}.json" \
+            --note "GitHub-hosted runner (${{ matrix.os }}), shared hardware: timings are noisy."
+      - name: Report
+        if: always()
+        run: cat "encoder-${{ matrix.arch }}.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: encoder-${{ matrix.arch }}
+          path: |
+            encoder-${{ matrix.arch }}.md
+            encoder-${{ matrix.arch }}.json
+          if-no-files-found: warn
+
+  # Where the native H.264 decoder spends its time on this runner: decode time per
+  # SIMD tier against ffmpeg, time per kernel, and a sampling profile.
+  h264-probe:
+    name: h264 probe (x86_64)
+    if: github.event.inputs.probe == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -129,48 +169,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg binutils nasm pkg-config
-          sudo apt-get install -y linux-tools-common linux-tools-generic || sudo apt-get install -y linux-perf || echo "perf is not available"
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/fffmpeg-bench
-          key: bench-clips-1-${{ runner.arch == 'X64' && 'x86_64' || 'aarch64' }}
+          sudo apt-get install -y linux-tools-common linux-tools-generic || echo "perf is not available"
       - name: Probe
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
-          JOBS: ${{ github.event.inputs.only || '' }}
-          H264: ${{ contains(github.event.inputs.only, 'threads') && '1' || '' }}
-          TESTS: ''
-          AB: ${{ contains(github.event.inputs.only, 'variants') && '1' || '' }}
-          BASE: 'speed-r3'
-        run: bash scripts/speed_probe.sh probe-out "$RUNS" || true
+        run: bash scripts/h264_probe.sh probe-out "$RUNS"
       - name: Report
         if: always()
         run: cat probe-out/report.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: probe-${{ matrix.os }}-${{ matrix.n }}
+          name: h264-probe
           path: probe-out
-          if-no-files-found: warn
-
-  vfx-tests:
-    name: filter tests (${{ matrix.os }})
-    if: github.event.inputs.probe == 'true' && contains(github.event.inputs.only, 'vfx')
-    continue-on-error: true
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04-arm, ubuntu-24.04]
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg nasm pkg-config || true
-      - run: bash scripts/speed_vfx.sh vfx-out || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: vfx-${{ matrix.os }}
-          path: vfx-out
           if-no-files-found: warn

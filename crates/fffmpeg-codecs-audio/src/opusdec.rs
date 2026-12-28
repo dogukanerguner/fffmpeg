@@ -31,9 +31,11 @@ const RATE: u32 = 48_000;
 const PROBE_PACKETS: usize = 16;
 /// Chunks are decoded in parallel while audio arrives this much faster than real time.
 const FAST: f64 = 10.0;
-/// Length of the first chunk and of the later ones, in samples.
-const FIRST_CHUNK: usize = 100 * 960;
-const CHUNK: usize = 400 * 960;
+/// Length of the first chunk and of the later ones, in samples. Longer ones spend less
+/// time on run-ups (400 packets: 6 to 8 % less in all) and need more memory (5.1 on four
+/// cores: about 70 MB instead of 50).
+const FIRST_CHUNK: usize = 50 * 960;
+const CHUNK: usize = 200 * 960;
 /// Bound for the decoded audio of all chunks in flight.
 const MAX_BUFFERED_BYTES: usize = 64 << 20;
 /// The run-up before a chunk, in units of 1/100 of a 20 ms CELT frame (which halves the
