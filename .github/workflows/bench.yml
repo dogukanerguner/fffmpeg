@@ -138,7 +138,7 @@ jobs:
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
           JOBS: ${{ github.event.inputs.only || '' }}
-          TESTS: ''
+          TESTS: '-p opus-pure --lib'
           BASE: ''
         run: bash scripts/speed_probe.sh probe-out "$RUNS" || true
       - name: Report

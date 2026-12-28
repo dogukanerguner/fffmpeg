@@ -16,7 +16,7 @@ if not os.path.exists(p("music51.opus")):
 clips = bench.camera_clips(os.path.expanduser("~/.cache/fffmpeg-bench")) if os.environ.get("CI") else []
 null = ["-f", "null", "-"]
 raw = lambda *vf: ["-i", p("v1080.y4m"), "-vf", ",".join(vf)] + null
-J = [("opus51", ["-i", p("music51.opus")] + null), ("opus51 wav", ["-i", p("music51.opus"), p("o.wav")]), ("opus", ["-i", p("music.opus")] + null),
+J = [("opus51", ["-i", p("music51.opus")] + null), ("opus51 wav", ["-i", p("music51.opus"), p("o.wav")]), ("opus51 t1", ["-threads", "1", "-i", p("music51.opus")] + null), ("opus", ["-i", p("music.opus")] + null),
      ("sws bicubic 720", raw("scale=1280:720")), ("sws lanczos 720", raw("scale=1280:720:flags=lanczos")),
      ("sws bicubic 480", raw("scale=854:480")), ("sws bilinear 720", raw("scale=1280:720:flags=bilinear")),
      ("sws rgb24 720", raw("scale=1280:720", "format=rgb24")), ("sws bgra 720", raw("scale=1280:720", "format=bgra")),
