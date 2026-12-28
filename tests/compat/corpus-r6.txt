@@ -163,3 +163,365 @@ ffmpeg -hide_banner -nostats -i $IN/a51.wav -af replaygain -f null - 2>&1 | grep
 
 @r6-ms-rg-a24 [filters] stdout
 ffmpeg -hide_banner -nostats -i $IN/a24.wav -af replaygain -f null - 2>&1 | grep track_ | sed 's/.*] //'
+
+# video filters: new ones, and the 10- and 12-bit paths
+
+@r6-cs-2020 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "colorspace=bt2020:iall=bt709" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-cs-601 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "colorspace=space=bt470bg:trc=gamma28:primaries=bt470bg:iall=bt709" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-cs-fast [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "colorspace=bt2020:iall=bt709:fast=1:format=yuv422p10" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-cs-pc [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "colorspace=bt709:iall=bt601-6-625:range=pc:format=yuv444p" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-cs-wp [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "colorspace=bt2020:iall=bt709:iprimaries=smpte431:wpadapt=vonkries" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-cs-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,colorspace=bt709:iall=bt2020:format=yuv420p" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-deband-opt [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "deband=1thr=0.05:2thr=0.04:3thr=0.1:r=30:d=-1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-deband-b [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "deband=b=0:r=-9" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-deband-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p12le,deband=1thr=0.04" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-hqx-2 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=80:60,format=bgr0,hqx=2" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-xbr-2 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=80:60,format=bgr0,xbr=2" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-hqx-3 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=80:60,format=bgr0,hqx=3" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-xbr-3 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=80:60,format=bgr0,xbr=3" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-hqx-4 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=80:60,format=bgr0,hqx=4" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-xbr-4 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=80:60,format=bgr0,xbr=4" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-2xsai [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=80:60,format=bgr0,super2xsai" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-photosens [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "photosensitivity=f=3:t=0.5:skip=3" -frames:v 20 -an -c:v rawvideo o.nut
+
+@r6-random-long [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "random=frames=100" -frames:v 30 -an -c:v rawvideo o.nut
+
+@r6-tmix-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,tmix=frames=3:weights=1 2 1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-lagfun-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,lagfun=decay=0.9" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-chromashift-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,chromashift=cbh=3:crv=-2" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-erosion-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,erosion=threshold0=50,dilation" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-inflate-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,inflate,deflate" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-sepfields-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,separatefields,weave" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-interlace-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,interlace" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-telecine-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,telecine" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-tinterlace-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,tinterlace=mode=interleave_top" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-tinterlace-m-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,tinterlace=mode=merge" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-scroll-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,scroll=h=0.02" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-pixelize-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,pixelize=8:8" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-field-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,field=bottom" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-il-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,il=l=d:c=d" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-negate-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,negate" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-limiter-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,limiter=min=200:max=700" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-colorize-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,colorize=hue=200:saturation=0.5:lightness=0.4" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-hue-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,hue=h=30:s=1.3:b=0.4" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-lutyuv-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,lutyuv=y=negval:u=val*1.1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-fillborders-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,fillborders=8:8:4:4:mode=mirror" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-convolution-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,convolution='0 -1 0 -1 5 -1 0 -1 0:0 -1 0 -1 5 -1 0 -1 0'" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-sobel-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,sobel" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-boxblur-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,boxblur=3:2" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-avgblur-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,avgblur=5:sizeY=3" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-median-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,median=3" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-hqdn3d-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,hqdn3d=8:6:10:8" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-yadif-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,yadif=1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-bwdif-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,bwdif" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-idet-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,idet" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-bbox-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,bbox" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-atadenoise-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,atadenoise" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-amplify-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,amplify=radius=2:factor=2" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-deflicker-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,deflicker" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-blackdetect-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,blackdetect=d=0.1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-cropdetect-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,cropdetect" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-lens-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,lenscorrection=k1=-0.2:k2=-0.02" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-signalstats-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,signalstats=out=brng" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-rotate-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,rotate=PI/6:c=red" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-rotate-odd-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,rotate=PI/3:ow=rotw(PI/3):oh=roth(PI/3)" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-crop-exact-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,crop=101:51:3:5:exact=1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-pad-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,pad=240:140:9:7:red" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-tblend-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,tblend=all_mode=overlay" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-tblend-op-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,tblend=all_mode=screen:all_opacity=0.5" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-tblend-ex-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,tblend=all_expr='A*0.7+B*0.3'" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-thumbnail-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,thumbnail=5" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-scdet-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,scdet" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-fade-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,fade=in:0:5" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-chromakey-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,chromakey=0x70de77:0.1:0.1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-rgbashift-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,rgbashift=rh=5:bv=-4" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-curves-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,curves=vintage" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-curves-p-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,curves=all='0/0 0.3/0.5 1/1':interp=pchip" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-colorbalance-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,colorbalance=rs=0.3:bm=-0.2:gh=0.1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-mixer-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-levels-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,colorlevels=rimin=0.058:gimin=0.058:bimin=0.058:romax=0.9" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-ctemp-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,colortemperature=temperature=4500" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-lutrgb-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,lutrgb=r=negval:g=val/2" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-geq-rgb-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,geq=r='g(X+0.5,Y)':b='b(X,Y)/2'" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-normalize-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,normalize=smoothing=4" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-vibrance-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv422p10le,vibrance=intensity=0.4" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-premultiply-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,format=yuva444p10le,premultiply=inplace=1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-extract-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,extractplanes=u" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-boxblur-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,boxblur=3:2" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-bwdif-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,bwdif" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-yadif-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,yadif=1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-hqdn3d-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,hqdn3d=8:6:10:8" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-colorize-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,colorize=hue=200:saturation=0.5:lightness=0.4" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-fade-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,fade=in:0:5" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-median-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,median=3" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-rotate-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,rotate=PI/6:c=red" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-tblend-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,tblend=all_mode=overlay" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-curves-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,curves=vintage" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-hue-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,hue=h=30:s=1.3:b=0.4" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-lutyuv-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,lutyuv=y=negval:u=val*1.1" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-convolution-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,convolution='0 -1 0 -1 5 -1 0 -1 0:0 -1 0 -1 5 -1 0 -1 0'" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-atadenoise-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,atadenoise" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-thumbnail-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p12le,thumbnail=5" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-ov-10-420 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v]scale=208:120,format=yuv420p10le[m];[1:v]format=yuva420p10le[l];[m][l]overlay=30:20:format=yuv420p10" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-ov-10-422 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v]scale=208:120,format=yuv422p10le[m];[1:v]format=yuva422p10le[l];[m][l]overlay=31:21:format=yuv422p10" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-ov-10-444 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v]scale=208:120,format=yuv444p10le[m];[1:v]format=yuva444p10le[l];[m][l]overlay=-9:21:format=yuv444p10" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-ov-10-alpha [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v]scale=208:120,format=yuva420p10le[m];[1:v]format=yuva420p10le[l];[m][l]overlay=13:9:format=yuv420p10" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-ov-10-auto [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v]scale=208:120,format=yuv420p10le[m];[1:v]format=rgba[l];[m][l]overlay=13:9:format=auto" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-ov-10-default [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v]scale=208:120,format=yuv420p10le[m];[1:v]format=rgba[l];[m][l]overlay=13:9" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-ov-10-auto-yuv [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0:v]scale=208:120,format=yuv422p10le[m];[1:v]format=yuv420p[l];[m][l]overlay=13:9:format=auto" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-conv-yuv420p10le-gbrp10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,null,format=gbrp10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-yuv420p10le-gray10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,null,format=gray10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-yuv420p10le-yuva420p10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,null,format=yuva420p10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-yuv420p10le-gbrp12le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,null,format=gbrp12le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-yuv444p-gbrp10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv444p,null,format=gbrp10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-yuv444p-gray10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv444p,null,format=gray10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-yuv444p-yuva420p10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv444p,null,format=yuva420p10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-yuv444p-gbrp12le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv444p,null,format=gbrp12le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gray10le-gbrp10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray10le,null,format=gbrp10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gray10le-yuva420p10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray10le,null,format=yuva420p10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gray10le-gbrp12le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray10le,null,format=gbrp12le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gbrp-gbrp10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gbrp,null,format=gbrp10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gbrp-gray10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gbrp,null,format=gray10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gbrp-yuva420p10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gbrp,null,format=yuva420p10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gbrp-gbrp12le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gbrp,null,format=gbrp12le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gray-gbrp10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,null,format=gbrp10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gray-gray10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,null,format=gray10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gray-yuva420p10le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,null,format=yuva420p10le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-conv-gray-gbrp12le [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,null,format=gbrp12le" -frames:v 2 -an -c:v rawvideo o.nut

@@ -8,7 +8,7 @@
 //! runs row-parallel, the vertical and temporal ones run in parallel column strips, and
 //! the planes run concurrently. The results are identical to the single-pass order.
 use super::{col_strips, nplanes, strip_width, Pool};
-use crate::common::{self, VideoFilter};
+use crate::common::{self, by_depth, Sample, VideoFilter};
 use fffmpeg_core::{Filter, LinkInfo, Options, PixelFormat, Plane, Registry, Result, VideoFrame};
 use rayon::prelude::*;
 
@@ -80,8 +80,8 @@ fn table(dist25: f64) -> Vec<i16> {
 }
 
 #[inline(always)]
-fn load(v: u8) -> i32 {
-    ((v as i32) << 8) + 127
+fn load<T: Sample>(v: T, up: u32) -> i32 {
+    (v.get() << up) + (1 << (up - 1)) - 1
 }
 
 #[inline(always)]
@@ -92,7 +92,7 @@ fn lowpass(prev: i32, cur: i32, coef: &[i16]) -> i32 {
 
 impl VideoFilter for Hqdn3d {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::yuv8_gray())
+        Some(common::fmts(&[&common::yuv8_gray(), common::YUV10, common::YUV12]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.prev.clear();
@@ -108,8 +108,10 @@ impl VideoFilter for Hqdn3d {
             self.prev = dims.iter().map(|(w, h)| vec![0u16; w * h]).collect();
             self.work = dims.iter().map(|(w, h)| vec![0u16; w * h]).collect();
         }
+        let bytes = fmt.desc().depth.div_ceil(8) as usize;
         let mut dsts: Vec<Plane> =
-            dims.iter().map(|(w, h)| Plane { data: self.pool.take(w * h), stride: *w }).collect();
+            dims.iter().map(|(w, h)| Plane { data: self.pool.take(w * h * bytes), stride: w * bytes }).collect();
+        let up = 16 - fmt.desc().depth as u32;
         let coefs = &self.coefs;
         frame.planes[..n]
             .par_iter()
@@ -121,7 +123,7 @@ impl VideoFilter for Hqdn3d {
                 let (w, h) = dims[p];
                 let (spatial, temporal) = if p == 0 { (&coefs[0], &coefs[1]) } else { (&coefs[2], &coefs[3]) };
                 if w > 0 && h > 0 {
-                    denoise(src, dst, prev, work, w, h, spatial, temporal, first);
+                    by_depth!(fmt, T => denoise::<T>(src, dst, prev, work, w, h, spatial, temporal, first, up));
                 }
             });
         for (p, pl) in dsts.into_iter().enumerate() {
@@ -136,7 +138,7 @@ impl VideoFilter for Hqdn3d {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn denoise(
+fn denoise<T: Sample>(
     src: &Plane,
     dst: &mut Plane,
     prev: &mut [u16],
@@ -146,14 +148,15 @@ fn denoise(
     spatial: &[i16],
     temporal: &[i16],
     first: bool,
+    up: u32,
 ) {
-    let (ss, sdata) = (src.stride, &src.data);
+    let line = |y: usize| T::line(src, y, w);
     // Horizontal recursion (row 0 also filters its first sample against itself). The
     // recursion is a serial chain through the lookup table, so four rows are interleaved.
     hbuf.par_chunks_mut(4 * w).enumerate().for_each(|(i, chunk)| {
         let y0 = i * 4;
         let start = |y: usize| {
-            let v = load(sdata[y * ss]);
+            let v = load(line(y)[0], up);
             if y == 0 {
                 lowpass(v, v, spatial)
             } else {
@@ -165,20 +168,20 @@ fn denoise(
             let (h1, rest) = rest.split_at_mut(w);
             let (h2, h3) = rest.split_at_mut(w);
             let h3 = &mut h3[..w];
-            let s0 = &sdata[y0 * ss..y0 * ss + w];
-            let s1 = &sdata[(y0 + 1) * ss..(y0 + 1) * ss + w];
-            let s2 = &sdata[(y0 + 2) * ss..(y0 + 2) * ss + w];
-            let s3 = &sdata[(y0 + 3) * ss..(y0 + 3) * ss + w];
+            let s0 = line(y0);
+            let s1 = line(y0 + 1);
+            let s2 = line(y0 + 2);
+            let s3 = line(y0 + 3);
             let (mut a0, mut a1, mut a2, mut a3) = (start(y0), start(y0 + 1), start(y0 + 2), start(y0 + 3));
             h0[0] = a0 as u16;
             h1[0] = a1 as u16;
             h2[0] = a2 as u16;
             h3[0] = a3 as u16;
             for x in 1..w {
-                a0 = lowpass(a0, load(s0[x]), spatial);
-                a1 = lowpass(a1, load(s1[x]), spatial);
-                a2 = lowpass(a2, load(s2[x]), spatial);
-                a3 = lowpass(a3, load(s3[x]), spatial);
+                a0 = lowpass(a0, load(s0[x], up), spatial);
+                a1 = lowpass(a1, load(s1[x], up), spatial);
+                a2 = lowpass(a2, load(s2[x], up), spatial);
+                a3 = lowpass(a3, load(s3[x], up), spatial);
                 h0[x] = a0 as u16;
                 h1[x] = a1 as u16;
                 h2[x] = a2 as u16;
@@ -187,11 +190,11 @@ fn denoise(
         } else {
             for (j, hrow) in chunk.chunks_mut(w).enumerate() {
                 let y = y0 + j;
-                let srow = &sdata[y * ss..y * ss + w];
+                let srow = line(y);
                 let mut ant = start(y);
                 hrow[0] = ant as u16;
                 for (d, s) in hrow[1..].iter_mut().zip(&srow[1..]) {
-                    ant = lowpass(ant, load(*s), spatial);
+                    ant = lowpass(ant, load(*s, up), spatial);
                     *d = ant as u16;
                 }
             }
@@ -200,15 +203,15 @@ fn denoise(
     if first {
         // The temporal history starts as the unfiltered first picture.
         prev.par_chunks_mut(w).enumerate().for_each(|(y, prow)| {
-            for (d, s) in prow.iter_mut().zip(&sdata[y * ss..y * ss + w]) {
-                *d = load(*s) as u16;
+            for (d, s) in prow.iter_mut().zip(line(y)) {
+                *d = load(*s, up) as u16;
             }
         });
     }
     // Vertical + temporal recursions, column strips in parallel.
     let sw = strip_width(w);
     let pstrips = col_strips(prev, w, w, h, sw);
-    let dstrips = col_strips(&mut dst.data, w, w, h, sw);
+    let dstrips = col_strips(T::row_mut(&mut dst.data), w, w, h, sw);
     let hbuf = &*hbuf;
     pstrips.into_par_iter().zip(dstrips).for_each(|((x0, mut prows), (_, mut drows))| {
         let sw = prows[0].len();
@@ -221,8 +224,8 @@ fn denoise(
                 *l = v as u16;
                 let t = lowpass(*pv as i32, v, temporal);
                 *pv = t as u16;
-                // Samples are loaded at the centre of their 8-bit bin, so storing truncates.
-                *d = (t >> 8).clamp(0, 255) as u8;
+                // Samples are loaded at the centre of their bin, so storing truncates.
+                *d = T::put((t >> up).clamp(0, 65535 >> up));
             }
         }
     });

@@ -2,8 +2,8 @@
 //! and `epx`.
 use crate::color::parse_color;
 use crate::common::{
-    add, check_known, clip_u8, like, opt, opt_bool, opt_enum, opt_f64_range, opt_flags, opt_i64_range, par_rows,
-    planar8, wrap, VideoFilter, GBR8, RGB8,
+    add, by_depth, check_known, like, opt, opt_bool, opt_enum, opt_f64_range, opt_flags, opt_i64_range, par_rows, peak,
+    planar, wrap, Sample, VideoFilter, GBR8, GBR_DEEP, RGB8,
 };
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::pixconv::rgb8_layout;
@@ -29,33 +29,35 @@ struct Cas {
 
 impl VideoFilter for Cas {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let mut o = frame.clone();
         // the weight of the four neighbours is between -1/16 and almost -1/4 where contrast is low
-        let peak = -(16.0 + (4.01 - 16.0) * self.strength);
+        let sharp = -(16.0 + (4.01 - 16.0) * self.strength);
+        let max = peak(frame.format);
         for p in (0..planes_of(&frame)).filter(|p| self.planes >> p & 1 != 0) {
             let (w, h) = dims(&frame, p);
             let src = &frame.planes[p];
-            par_rows(&mut o.planes[p], h, |y, row| {
-                let line = |y: usize| &src.data[y * src.stride..y * src.stride + w];
+            by_depth!(frame.format, T => par_rows(&mut o.planes[p], h, |y, row| {
+                let row = T::row_mut(row);
+                let line = |y: usize| T::line(src, y, w);
                 let (up, mid, down) = (line(y.saturating_sub(1)), line(y), line((y + 1).min(h - 1)));
                 for x in 0..w {
                     let (l, r) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                    let cross = [up[x], mid[l], mid[r], down[x]].map(|v| v as i32);
-                    let e = mid[x] as i32;
-                    let corners = [up[l], up[r], down[l], down[r]].map(|v| v as i32);
+                    let cross = [up[x], mid[l], mid[r], down[x]].map(T::get);
+                    let e = mid[x].get();
+                    let corners = [up[l], up[r], down[l], down[r]].map(T::get);
                     let (mut lo, mut hi) = cross.iter().fold((e, e), |(a, b), v| (a.min(*v), b.max(*v)));
                     let (lo2, hi2) = corners.iter().fold((lo, hi), |(a, b), v| (a.min(*v), b.max(*v)));
                     lo += lo2;
                     hi += hi2;
-                    let amp = (lo.min(511 - hi) as f32 / hi as f32).clamp(0.0, 1.0).sqrt();
-                    let k = amp / peak;
+                    let amp = (lo.min(2 * max + 1 - hi) as f32 / hi as f32).clamp(0.0, 1.0).sqrt();
+                    let k = amp / sharp;
                     let v = (cross.iter().sum::<i32>() as f32 * k + e as f32) / (1.0 + 4.0 * k);
-                    row[x] = v.clamp(0.0, 255.0) as u8;
+                    row[x] = T::put(v.clamp(0.0, max as f32) as i32);
                 }
-            });
+            }));
         }
         out.push(o);
         Ok(())
@@ -69,7 +71,7 @@ impl VideoFilter for Cas {
 struct Ata {
     size: usize,
     /// Per plane: limit of a single difference and of the sum of the differences.
-    limits: [(i32, i32); 3],
+    limits: [(f64, f64); 3],
     planes: i64,
     serial: bool,
     window: VecDeque<VideoFrame>,
@@ -85,10 +87,10 @@ fn make_atadenoise(o: &Options) -> Result<Box<dyn Filter>> {
             return Err(Error::unsupported(format!("atadenoise: option {n} is not supported")));
         }
     }
-    let limit = |a: &str, b: &str| -> Result<(i32, i32)> {
+    let limit = |a: &str, b: &str| -> Result<(f64, f64)> {
         let a = opt_f64_range(o, &[a], 0.02, 0.0, 0.3)?;
         let b = opt_f64_range(o, &[b], 0.04, 0.0, 5.0)?;
-        Ok(((a * 255.0) as i32, (b * 255.0) as i32))
+        Ok((a, b))
     };
     let size = opt_i64_range(o, &["s"], 9, 5, 129)? as usize;
     if size % 2 == 0 {
@@ -111,10 +113,13 @@ impl Ata {
         for p in (0..planes_of(&o).min(3)).filter(|p| self.planes >> p & 1 != 0) {
             let (w, h) = dims(&o, p);
             let ((one, all), serial, window) = (self.limits[p], self.serial, &self.window);
-            par_rows(&mut o.planes[p], h, |y, row| {
-                let lines: Vec<&[u8]> = window.iter().map(|f| &f.planes[p].row(y)[..w]).collect();
+            let max = peak(o.format) as f64;
+            let (one, all) = ((one * max) as i32, (all * max) as i32);
+            by_depth!(o.format, T => par_rows(&mut o.planes[p], h, |y, row| {
+                let row = T::row_mut(row);
+                let lines: Vec<&[T]> = window.iter().map(|f| T::line(&f.planes[p], y, w)).collect();
                 for x in 0..w {
-                    let c = lines[mid][x] as i32;
+                    let c = lines[mid][x].get();
                     let (mut sum, mut n) = (c, 1);
                     let (mut acc, mut open) = ([0i32; 2], [true; 2]);
                     'steps: for k in 1..=mid {
@@ -122,7 +127,7 @@ impl Ata {
                             if !open[side] {
                                 continue;
                             }
-                            let v = lines[if side == 0 { mid - k } else { mid + k }][x] as i32;
+                            let v = lines[if side == 0 { mid - k } else { mid + k }][x].get();
                             let d = (c - v).abs();
                             acc[side] += d;
                             if d >= one || acc[side] >= all {
@@ -136,9 +141,9 @@ impl Ata {
                             n += 1;
                         }
                     }
-                    row[x] = ((sum + n / 2) / n) as u8;
+                    row[x] = T::put((sum + n / 2) / n);
                 }
-            });
+            }));
         }
         out.push(o);
     }
@@ -156,7 +161,7 @@ impl Ata {
 
 impl VideoFilter for Ata {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         if self.window.is_empty() {
@@ -216,7 +221,7 @@ fn make_amplify(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for Amplify {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let size = 2 * self.radius + 1;
@@ -239,20 +244,22 @@ impl VideoFilter for Amplify {
             let (factor, threshold, tolerance) = (self.factor, self.threshold, self.tolerance);
             let (low, high) = (-self.low, self.high);
             let part = 1.0 / size as f32;
-            par_rows(&mut o.planes[p], h, |y, row| {
+            let max = peak(o.format) as f32;
+            by_depth!(o.format, T => par_rows(&mut o.planes[p], h, |y, row| {
                 let mut sum = vec![0i32; w];
                 for f in window {
-                    sum.iter_mut().zip(f.planes[p].row(y)).for_each(|(s, v)| *s += *v as i32);
+                    sum.iter_mut().zip(T::line(&f.planes[p], y, w)).for_each(|(s, v)| *s += v.get());
                 }
-                for (v, s) in row[..w].iter_mut().zip(&sum) {
+                for (v, s) in T::row_mut(row)[..w].iter_mut().zip(&sum) {
                     let avg = *s as f32 * part;
-                    let d = *v as f32 - avg;
+                    let own = v.get() as f32;
+                    let d = own - avg;
                     if d.abs() < threshold && d.abs() > tolerance {
                         let much = (d * factor).max(low).min(high);
-                        *v = (*v as f32 + much).round_ties_even().clamp(0.0, 255.0) as u8;
+                        *v = T::put((own + much).round_ties_even().clamp(0.0, max) as i32);
                     }
                 }
-            });
+            }));
         }
         // the picture in the middle leaves with the time of the oldest one
         o.pts = window[0].pts;
@@ -370,9 +377,10 @@ impl Deflicker {
         };
         let k = mean / own;
         if !self.bypass && k.is_finite() {
-            let lut: [u8; 256] = std::array::from_fn(|i| clip_u8((i as f32 * k) as i32));
+            let max = peak(f.format);
+            let lut: Vec<u16> = (0..=max).map(|i| ((i as f32 * k) as i32).clamp(0, max) as u16).collect();
             let (w, h) = dims(&f, 0);
-            crate::common::apply_lut(&mut f.planes[0], w, h, &lut);
+            crate::common::apply_table(&mut f.planes[0], w, h, max > 255, &lut);
         }
         out.push(f);
     }
@@ -380,11 +388,13 @@ impl Deflicker {
 
 impl VideoFilter for Deflicker {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8().into_iter().filter(|f| !f.is_rgb()).collect())
+        Some(planar().into_iter().filter(|f| !f.is_rgb()).collect())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let (w, h) = dims(&frame, 0);
-        let sum: u64 = (0..h).flat_map(|y| frame.planes[0].row(y)[..w].iter()).map(|v| *v as u64).sum();
+        let luma = &frame.planes[0];
+        let sum: u64 =
+            by_depth!(frame.format, T => (0..h).flat_map(|y| T::line(luma, y, w)).map(|v| v.get() as u64).sum());
         self.queue.push_back((frame, sum as f32 / (w * h) as f32));
         if self.queue.len() == self.size {
             self.emit(out);
@@ -485,7 +495,7 @@ impl Perspective {
 
 impl VideoFilter for Perspective {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(crate::common::planar8())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.setup(input.width, input.height)?;
@@ -504,9 +514,9 @@ impl VideoFilter for Perspective {
             let chroma = frame.format.is_yuv() && (p == 1 || p == 2);
             let (cw, ch) = if chroma { (d.log2_cw as u32, d.log2_ch as u32) } else { (0, 0) };
             let src = &frame.planes[p];
-            par_rows(&mut o.planes[p], h, |y, row| {
+            by_depth!(frame.format, T => par_rows(&mut o.planes[p], h, |y, row| {
                 let v = ((y as u64) << ch) as f64;
-                for (x, r) in row[..w].iter_mut().enumerate() {
+                for (x, r) in T::row_mut(row)[..w].iter_mut().enumerate() {
                     let u = ((x as u64) << cw) as f64;
                     let q = m[6] * u + m[7] * v + m[8];
                     // places in 1/256 of a sample
@@ -515,13 +525,12 @@ impl VideoFilter for Perspective {
                     let (fx, fy) = ((sx & 255) as u32, (sy & 255) as u32);
                     let at = |v: i64, n: usize| (v >> 8).clamp(0, n as i64 - 1) as usize;
                     let (x0, x1) = (at(sx, w), at(sx.saturating_add(256), w));
-                    let (y0, y1) = (at(sy, h) * src.stride, at(sy.saturating_add(256), h) * src.stride);
-                    let px = |i: usize| src.data[i] as u32;
-                    let top = (256 - fx) * px(y0 + x0) + fx * px(y0 + x1);
-                    let bottom = (256 - fx) * px(y1 + x0) + fx * px(y1 + x1);
-                    *r = (((256 - fy) * top + fy * bottom + (1 << 15)) >> 16) as u8;
+                    let (l0, l1) = (T::line(src, at(sy, h), w), T::line(src, at(sy.saturating_add(256), h), w));
+                    let top = (256 - fx) * l0[x0].get() as u32 + fx * l0[x1].get() as u32;
+                    let bottom = (256 - fx) * l1[x0].get() as u32 + fx * l1[x1].get() as u32;
+                    *r = T::put((((256 - fy) * top + fy * bottom + (1 << 15)) >> 16) as i32);
                 }
-            });
+            }));
         }
         out.push(o);
         Ok(())
@@ -561,20 +570,29 @@ struct Vibrance {
 
 impl VideoFilter for Vibrance {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(GBR8.to_vec())
+        Some(crate::common::fmts(&[GBR8, GBR_DEEP]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let (amount, luma) = (self.amount, self.luma);
-        map_rgb(&mut frame, |c| {
-            let c = c.map(|v| v as f32 / 255.0);
+        let max = peak(frame.format) as f32;
+        let change = |c: [i32; 3]| -> [i32; 3] {
+            let c = c.map(|v| v as f32 / max);
             let sat = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
             let l = c[0] * luma[0] + c[1] * luma[1] + c[2] * luma[2];
             std::array::from_fn(|i| {
                 let a = amount[i];
                 let k = 1.0 + a * (1.0 + a.signum() * sat);
-                ((l + (c[i] - l) * k) * 255.0).round_ties_even().clamp(0.0, 255.0) as u8
+                ((l + (c[i] - l) * k) * max).round_ties_even().clamp(0.0, max) as i32
             })
-        });
+        };
+        if max > 255.0 {
+            crate::colour::map_rgb_deep(&mut frame, |c| {
+                let v = change([c[0], c[1], c[2]]);
+                [v[0], v[1], v[2], c[3]]
+            });
+        } else {
+            map_rgb(&mut frame, |c| change(c.map(i32::from)).map(|v| v as u8));
+        }
         out.push(frame);
         Ok(())
     }

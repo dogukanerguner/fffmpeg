@@ -764,11 +764,12 @@ fn rotate_formats() -> Vec<PixelFormat> {
         .copied()
         .filter(|f| {
             let d = f.desc();
-            d.depth == 8
-                && matches!(
-                    d.kind,
-                    PixelKind::PlanarYuv | PixelKind::PlanarRgb | PixelKind::PackedRgb | PixelKind::Gray
-                )
+            match d.kind {
+                PixelKind::PlanarYuv => d.depth <= 12,
+                PixelKind::PlanarRgb | PixelKind::Gray => d.depth <= 12,
+                PixelKind::PackedRgb => d.depth == 8,
+                _ => false,
+            }
         })
         .collect()
 }
@@ -821,6 +822,8 @@ fn rotate_plane(
     cos: f64,
     sin: f64,
     bilinear: bool,
+    // two bytes per sample (`px` is 2 then)
+    deep: bool,
     fill: Option<&[u8]>,
 ) {
     // Reconstructed from ffmpeg's output on coordinate ramps: 16.16 fixed point,
@@ -850,12 +853,21 @@ fn rotate_plane(
                     let (r0, r1) = (y0 * sstride, y1 * sstride);
                     let (w00, w01) = ((FP - fx) * (FP - fy), fx * (FP - fy));
                     let (w10, w11) = ((FP - fx) * fy, fx * fy);
-                    for (k, dk) in d.iter_mut().enumerate() {
-                        let p00 = src[r0 + x0 * px + k] as i64;
-                        let p01 = src[r0 + x1 * px + k] as i64;
-                        let p10 = src[r1 + x0 * px + k] as i64;
-                        let p11 = src[r1 + x1 * px + k] as i64;
-                        *dk = ((p00 * w00 + p01 * w01 + p10 * w10 + p11 * w11) >> 32) as u8;
+                    if deep {
+                        let at = |o: usize| u16::from_le_bytes([src[o], src[o + 1]]) as i64;
+                        let v = at(r0 + x0 * 2) * w00
+                            + at(r0 + x1 * 2) * w01
+                            + at(r1 + x0 * 2) * w10
+                            + at(r1 + x1 * 2) * w11;
+                        d.copy_from_slice(&((v >> 32) as u16).to_le_bytes());
+                    } else {
+                        for (k, dk) in d.iter_mut().enumerate() {
+                            let p00 = src[r0 + x0 * px + k] as i64;
+                            let p01 = src[r0 + x1 * px + k] as i64;
+                            let p10 = src[r1 + x0 * px + k] as i64;
+                            let p11 = src[r1 + x1 * px + k] as i64;
+                            *dk = ((p00 * w00 + p01 * w01 + p10 * w10 + p11 * w11) >> 32) as u8;
+                        }
                     }
                 } else {
                     let o = y0 * sstride + x0 * px;
@@ -906,11 +918,9 @@ impl Filter for Rotate {
         if !w1.is_finite() || !h0.is_finite() {
             return Err(Error::arg("rotate: cannot evaluate the output size"));
         }
-        // Round to the chroma grid like ffmpeg (sizes are rounded up from the float value).
-        let hm = (1i64 << hs) - 1;
-        let vm = (1i64 << vs) - 1;
-        let w = ((w1 + 0.5).floor() as i64 + hm) & !hm;
-        let h = ((h0 + 0.5).floor() as i64 + vm) & !vm;
+        // (odd sizes stay odd, whatever the chroma grid)
+        let w = (w1 + 0.5).floor() as i64;
+        let h = (h0 + 0.5).floor() as i64;
         let (w, h) = util::check_dims(w, h, "rotate")?;
         self.ow = w;
         self.oh = h;
@@ -971,6 +981,7 @@ impl Filter for Rotate {
                 cos,
                 sin,
                 self.bilinear,
+                f.format.desc().depth > 8,
                 fill,
             );
         }

@@ -4,7 +4,7 @@
 //! Borders are mirrored around the edge sample (`-1 → 1`), sums are exact integers and
 //! only the final scale/bias step is done in single precision, truncating like ffmpeg.
 use super::{map_planes, reflect_idx, Pool};
-use crate::common::{self, VideoFilter};
+use crate::common::{self, by_depth, peak, Sample, VideoFilter};
 use fffmpeg_core::{Error, Filter, Options, PixelFormat, Plane, Registry, Result, VideoFrame};
 use rayon::prelude::*;
 
@@ -137,7 +137,7 @@ fn make_convolution(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for Convolution {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let mut mask = 0;
@@ -147,40 +147,39 @@ impl VideoFilter for Convolution {
             }
         }
         let kernels = &self.kernels;
-        map_planes(&mut frame, mask, &mut self.pool, |p, w, h, src, dst| convolve_plane(src, dst, w, h, &kernels[p]));
+        let max = peak(frame.format);
+        by_depth!(frame.format, T => map_planes(&mut frame, mask, &mut self.pool, |p, w, h, src, dst| {
+            convolve_plane::<T>(src, dst, w, h, &kernels[p], max)
+        }));
         out.push(frame);
         Ok(())
     }
 }
 
-fn convolve_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, k: &Kernel) {
-    let (ss, sdata) = (src.stride, &src.data);
+fn convolve_plane<T: Sample>(src: &Plane, dst: &mut Plane, w: usize, h: usize, k: &Kernel, max: i32) {
     let rx = k.rx;
     // Columns [x0, x1) have their whole window inside the row and read the source directly.
     let (x0, x1) = if w > 2 * rx { (rx, w - rx) } else { (0, 0) };
-    dst.data.par_chunks_mut(w).enumerate().for_each_init(
+    dst.data.par_chunks_mut(dst.stride).enumerate().for_each_init(
         || vec![0i32; w],
         |acc, (y, drow)| {
-            let row = |dy: isize| {
-                let sy = reflect_idx(y as isize + dy, h);
-                &sdata[sy * ss..sy * ss + w]
-            };
+            let row = |dy: isize| T::line(src, reflect_idx(y as isize + dy, h), w);
             acc.fill(0);
             for (dx, dy, c) in &k.taps {
                 let r = row(*dy);
                 if x1 > x0 {
                     let off = (x0 as isize + *dx) as usize;
                     for (a, s) in acc[x0..x1].iter_mut().zip(&r[off..off + (x1 - x0)]) {
-                        *a += *c * *s as i32;
+                        *a += *c * s.get();
                     }
                 }
                 // Mirrored borders.
                 for x in (0..x0).chain(x1..w) {
-                    acc[x] += *c * r[reflect_idx(x as isize + *dx, w)] as i32;
+                    acc[x] += *c * r[reflect_idx(x as isize + *dx, w)].get();
                 }
             }
-            for (d, a) in drow.iter_mut().zip(acc.iter()) {
-                *d = ((*a as f32 * k.rdiv + k.bias + 0.5) as i32).clamp(0, 255) as u8;
+            for (d, a) in T::row_mut(drow).iter_mut().zip(acc.iter()) {
+                *d = T::put(((*a as f32 * k.rdiv + k.bias + 0.5) as i32).clamp(0, max));
             }
         },
     );
@@ -220,54 +219,56 @@ fn make_edge(o: &Options, op: Op) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for Edge {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let (op, scale, delta) = (self.op, self.scale, self.delta);
-        map_planes(&mut frame, self.planes, &mut self.pool, |_, w, h, src, dst| {
-            edge_plane(src, dst, w, h, op, scale, delta)
-        });
+        let max = peak(frame.format);
+        by_depth!(frame.format, T => map_planes(&mut frame, self.planes, &mut self.pool, |_, w, h, src, dst| {
+            edge_plane::<T>(src, dst, w, h, op, scale, delta, max)
+        }));
         out.push(frame);
         Ok(())
     }
 }
 
 #[inline(always)]
-fn finish(mag: f32, scale: f32, delta: f32) -> u8 {
-    ((mag * scale + delta) as i32).clamp(0, 255) as u8
+fn finish<T: Sample>(mag: f32, scale: f32, delta: f32, max: i32) -> T {
+    T::put(((mag * scale + delta) as i32).clamp(0, max))
 }
 
 /// One run of pixels: `t*`, `m*`, `b*` are the left/centre/right neighbours in the row
 /// above, the row itself and the row below (all as long as `out`).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn edge_run(
+fn edge_run<T: Sample>(
     op: Op,
     scale: f32,
     delta: f32,
-    [t0, t1, t2]: [&[u8]; 3],
-    [m0, m1, m2]: [&[u8]; 3],
-    [b0, b1, b2]: [&[u8]; 3],
-    out: &mut [u8],
+    [t0, t1, t2]: [&[T]; 3],
+    [m0, m1, m2]: [&[T]; 3],
+    [b0, b1, b2]: [&[T]; 3],
+    out: &mut [T],
+    max: i32,
 ) {
     let n = out.len();
     let (t0, t1, t2) = (&t0[..n], &t1[..n], &t2[..n]);
     let (m0, m1, m2) = (&m0[..n], &m1[..n], &m2[..n]);
     let (b0, b1, b2) = (&b0[..n], &b1[..n], &b2[..n]);
-    let px = |s: &[u8], x: usize| s[x] as i32;
+    let px = |s: &[T], x: usize| s[x].get();
     match op {
         Op::Sobel => {
             for (x, d) in out.iter_mut().enumerate() {
                 let gx = px(t2, x) - px(t0, x) + 2 * (px(m2, x) - px(m0, x)) + px(b2, x) - px(b0, x);
                 let gy = px(b0, x) - px(t0, x) + 2 * (px(b1, x) - px(t1, x)) + px(b2, x) - px(t2, x);
-                *d = finish(((gx * gx + gy * gy) as f32).sqrt(), scale, delta);
+                *d = finish(((gx * gx + gy * gy) as f32).sqrt(), scale, delta, max);
             }
         }
         Op::Prewitt => {
             for (x, d) in out.iter_mut().enumerate() {
                 let gx = px(t2, x) - px(t0, x) + px(m2, x) - px(m0, x) + px(b2, x) - px(b0, x);
                 let gy = px(b0, x) - px(t0, x) + px(b1, x) - px(t1, x) + px(b2, x) - px(t2, x);
-                *d = finish(((gx * gx + gy * gy) as f32).sqrt(), scale, delta);
+                *d = finish(((gx * gx + gy * gy) as f32).sqrt(), scale, delta, max);
             }
         }
         Op::Scharr => {
@@ -275,7 +276,7 @@ fn edge_run(
                 let gx = 47 * (px(t2, x) - px(t0, x)) + 162 * (px(m2, x) - px(m0, x)) + 47 * (px(b2, x) - px(b0, x));
                 let gy = 47 * (px(b0, x) - px(t0, x)) + 162 * (px(b1, x) - px(t1, x)) + 47 * (px(b2, x) - px(t2, x));
                 let (fx, fy) = (gx as f32 / 256.0, gy as f32 / 256.0);
-                *d = finish((fx * fx + fy * fy).sqrt(), scale, delta);
+                *d = finish((fx * fx + fy * fy).sqrt(), scale, delta, max);
             }
         }
         Op::Roberts => {
@@ -283,7 +284,7 @@ fn edge_run(
             for (x, d) in out.iter_mut().enumerate() {
                 let ga = px(t0, x) - px(t1, x);
                 let gb = px(m1, x) - px(m0, x);
-                *d = finish(((ga * ga + gb * gb) as f32).sqrt(), scale, delta);
+                *d = finish(((ga * ga + gb * gb) as f32).sqrt(), scale, delta, max);
             }
         }
         Op::Kirsch => {
@@ -297,19 +298,17 @@ fn edge_run(
                     let three = v[r] + v[(r + 1) & 7] + v[(r + 2) & 7];
                     best = best.max(8 * three - 3 * total);
                 }
-                *d = finish(best as f32, scale, delta);
+                *d = finish(best as f32, scale, delta, max);
             }
         }
     }
 }
 
-fn edge_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, op: Op, scale: f32, delta: f32) {
-    let (ss, sdata) = (src.stride, &src.data);
-    dst.data.par_chunks_mut(w).enumerate().for_each(|(y, drow)| {
-        let row = |dy: isize| {
-            let sy = reflect_idx(y as isize + dy, h);
-            &sdata[sy * ss..sy * ss + w]
-        };
+#[allow(clippy::too_many_arguments)]
+fn edge_plane<T: Sample>(src: &Plane, dst: &mut Plane, w: usize, h: usize, op: Op, scale: f32, delta: f32, max: i32) {
+    dst.data.par_chunks_mut(dst.stride).enumerate().for_each(|(y, drow)| {
+        let drow = T::row_mut(drow);
+        let row = |dy: isize| T::line(src, reflect_idx(y as isize + dy, h), w);
         let (t, m, b) = (row(-1), row(0), row(1));
         // Interior columns read the source rows directly.
         if w > 2 {
@@ -322,12 +321,13 @@ fn edge_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, op: Op, scale: f
                 [&m[..n], &m[1..n + 1], &m[2..]],
                 [&b[..n], &b[1..n + 1], &b[2..]],
                 &mut drow[1..w - 1],
+                max,
             );
         }
         // First and last column: mirrored neighbours.
         for x in [0, w - 1] {
             let (l, r) = (reflect_idx(x as isize - 1, w), reflect_idx(x as isize + 1, w));
-            let col = |s: &[u8]| [[s[l]], [s[x]], [s[r]]];
+            let col = |s: &[T]| [[s[l]], [s[x]], [s[r]]];
             let (tc, mc, bc) = (col(t), col(m), col(b));
             edge_run(
                 op,
@@ -337,6 +337,7 @@ fn edge_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, op: Op, scale: f
                 [&mc[0], &mc[1], &mc[2]],
                 [&bc[0], &bc[1], &bc[2]],
                 &mut drow[x..x + 1],
+                max,
             );
         }
     });

@@ -2,7 +2,10 @@
 //!
 //! Each filter builds its log line with a plain function / method (unit-testable) and
 //! prints it through `fffmpeg_core::flog` (`[Parsed_<name>_<n> @ 0x…]` prefix, `-loglevel`).
-use crate::common::{check_known, opt_bool, opt_f64_range, opt_i64_range, yuv8_gray, VideoFilter};
+use crate::common::{
+    by_depth, check_known, fmts, opt_bool, opt_f64_range, opt_i64_range, peak, yuv8_gray, Sample, VideoFilter, YUV10,
+    YUV12,
+};
 use fffmpeg_core::flog;
 use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::rational::ts_to_secs;
@@ -318,10 +321,11 @@ impl BlackDetect {
     }
 
     /// Luma threshold for a frame (limited range scales into 16..235 like ffmpeg).
-    fn threshold(&self, f: &VideoFrame) -> u8 {
+    fn threshold(&self, f: &VideoFrame) -> i32 {
         let full = f.color.range == ColorRange::Full;
-        let t = if full { self.pix_th * 255.0 } else { 16.0 + self.pix_th * (235.0 - 16.0) };
-        t.clamp(0.0, 255.0) as u8
+        let (max, unit) = (peak(f.format) as f64, (1 << (f.format.desc().depth - 8)) as f64);
+        let t = if full { self.pix_th * max } else { 16.0 * unit + self.pix_th * (235.0 - 16.0) * unit };
+        t.clamp(0.0, max) as i32
     }
 
     fn end_interval(&mut self, end: i64) {
@@ -347,11 +351,17 @@ impl BlackDetect {
 }
 
 /// Number of samples `<= th` in the visible part of plane 0.
-fn count_black(f: &VideoFrame, th: u8) -> u64 {
+fn count_black(f: &VideoFrame, th: i32) -> u64 {
+    by_depth!(f.format, T => count_dark::<T>(f, T::put(th)))
+}
+
+fn count_dark<T: Sample>(f: &VideoFrame, th: T) -> u64 {
     let (w, h, pl) = (f.width, f.height, &f.planes[0]);
     let one = |y: usize| -> u64 {
-        let row = &pl.data[y * pl.stride..y * pl.stride + w];
-        row.chunks(1 << 16).map(|c| c.iter().map(|&v| (v <= th) as u32).sum::<u32>() as u64).sum()
+        T::line(pl, y, w)
+            .chunks(1 << 16)
+            .map(|c| c.iter().map(|&v| (v.get() <= th.get()) as u32).sum::<u32>() as u64)
+            .sum()
     };
     if w * h >= crate::common::PAR_THRESHOLD {
         (0..h).into_par_iter().map(one).sum()
@@ -362,7 +372,7 @@ fn count_black(f: &VideoFrame, th: u8) -> u64 {
 
 impl VideoFilter for BlackDetect {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(yuv8_gray())
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.tb = input.time_base;
@@ -450,7 +460,7 @@ impl CropDetect {
         let limit = opt_f64_range(o, &["limit"], 24.0 / 255.0, 0.0, 65535.0)? as f32;
         Ok(CropDetect {
             limit,
-            limit_upscaled: if limit < 1.0 { limit * 255.0 } else { limit },
+            limit_upscaled: 0.0,
             round: opt_i64_range(o, &["round"], 16, 0, i32::MAX as i64)?,
             reset: opt_i64_range(o, &["reset", "reset_count"], 0, 0, i32::MAX as i64)?,
             max_outliers: opt_i64_range(o, &["max_outliers"], 0, 0, i32::MAX as i64)?,
@@ -469,13 +479,17 @@ impl CropDetect {
     fn analyse(&mut self, f: &VideoFrame) -> CropArea {
         let (w, h) = (f.width as i64, f.height as i64);
         let pl = &f.planes[0];
+        // (a limit of one or more is a sample value of the format)
+        self.limit_upscaled = if self.limit < 1.0 { self.limit * peak(f.format) as f32 } else { self.limit };
         let (limit, max_out) = (self.limit_upscaled, self.max_outliers);
         let row_mean = |y: i64| -> i64 {
-            let r = &pl.data[y as usize * pl.stride..y as usize * pl.stride + w as usize];
-            (r.iter().map(|&v| v as u64).sum::<u64>() / w as u64) as i64
+            let (y, n) = (y as usize, w as usize);
+            let s: u64 = by_depth!(f.format, T => T::line(pl, y, n).iter().map(|v| v.get() as u64).sum());
+            (s / w as u64) as i64
         };
         let col_mean = |x: i64| -> i64 {
-            let s: u64 = (0..h as usize).map(|y| pl.data[y * pl.stride + x as usize] as u64).sum();
+            let (x, n) = (x as usize, w as usize);
+            let s: u64 = by_depth!(f.format, T => (0..h as usize).map(|y| T::line(pl, y, n)[x].get() as u64).sum());
             (s / h as u64) as i64
         };
         // Walk from `from` in direction `dir` while `go(pos)`; the new bound is the last
@@ -527,7 +541,7 @@ impl CropDetect {
 
 impl VideoFilter for CropDetect {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(yuv8_gray())
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.x1 = input.width as i64 - 1;

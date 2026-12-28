@@ -1,5 +1,5 @@
-//! Blur, sharpen, edge and denoise filters. All of them work plane by plane on 8-bit
-//! planar formats; rows, bands or column strips are processed in parallel.
+//! Blur, sharpen, edge and denoise filters. All of them work plane by plane on planar
+//! formats; rows, bands or column strips are processed in parallel.
 use fffmpeg_core::{PixelFormat, Plane, Registry, VideoFrame};
 
 mod boxblur;
@@ -62,7 +62,7 @@ impl Pool {
 }
 
 /// Replace every plane selected by `mask` (bit `p` = plane `p`) with the result of
-/// `f(p, w, h, src, dst)`. `dst` has a tight stride (`w`) and **unspecified contents**:
+/// `f(p, w, h, src, dst)`. `dst` has a tight stride (`w` samples) and **unspecified contents**:
 /// `f` must write every sample.
 pub(crate) fn map_planes<F>(frame: &mut VideoFrame, mask: u32, pool: &mut Pool, mut f: F)
 where
@@ -77,10 +77,26 @@ where
         if w == 0 || h == 0 {
             continue;
         }
-        let mut dst = Plane { data: pool.take(w * h), stride: w };
+        let stride = fmt.plane_row_bytes(p, frame.width);
+        let mut dst = Plane { data: pool.take(stride * h), stride };
         f(p, w, h, &frame.planes[p], &mut dst);
         let old = std::mem::replace(&mut frame.planes[p], dst);
         pool.give(old.data);
+    }
+}
+
+/// The same for formats with more than eight bits: `f(p, w, h, src)` gives the new samples.
+pub(crate) fn map_deep<F>(frame: &mut VideoFrame, mask: u32, mut f: F)
+where
+    F: FnMut(usize, usize, usize, &[u16]) -> Vec<u16>,
+{
+    let fmt = frame.format;
+    for p in 0..nplanes(fmt).min(frame.planes.len()) {
+        let (w, h) = (fmt.plane_width(p, frame.width), fmt.plane_height(p, frame.height));
+        if mask & (1 << p) != 0 && w > 0 && h > 0 {
+            let v = f(p, w, h, &crate::common::samples(&frame.planes[p], w, h, true));
+            crate::common::store(&mut frame.planes[p], w, h, true, &v);
+        }
     }
 }
 

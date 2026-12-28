@@ -127,7 +127,7 @@ pub fn takes_scaler(src: &VideoFrame, dst_fmt: PixelFormat, color: &ColorInfo) -
             return true;
         }
         grid(sf) != grid(dst_fmt) || src.color.is_full() != color.is_full() || packed(sf) != packed(dst_fmt)
-    } else if sws::deep(sf) || sws::deep(dst_fmt) || sf.desc().depth == 16 || dst_fmt.desc().depth == 16 {
+    } else if sf.desc().depth > 8 || dst_fmt.desc().depth > 8 {
         // (between the RGB formats of 16 bits: copies)
         !(sf.is_rgb() && dst_fmt.is_rgb() && sf.desc().depth == dst_fmt.desc().depth)
     } else if sf.is_yuv() && dst_fmt.is_rgb() {
@@ -399,8 +399,10 @@ fn changes_depth(src: PixelFormat, dst: PixelFormat) -> bool {
     if (src, dst) == (PixelFormat::P010le, PixelFormat::Nv12) {
         return true;
     }
-    s.kind == PixelKind::PlanarYuv
-        && d.kind == PixelKind::PlanarYuv
+    s.kind == d.kind
+        && (s.kind == PixelKind::PlanarYuv
+            || s.kind == PixelKind::PlanarRgb
+            || (s.kind == PixelKind::Gray && !s.alpha && !d.alpha))
         && (s.log2_cw, s.log2_ch) == (d.log2_cw, d.log2_ch)
         && (s.planes == d.planes || (s.planes < d.planes && d.depth == 8))
         && s.depth != d.depth
@@ -847,7 +849,7 @@ fn unpack(src: &VideoFrame) -> Result<Inter> {
                 let o = y * w;
                 for x in 0..w {
                     match src.format {
-                        PixelFormat::Gray16le => it.c[0][o + x] = rd(r, x, true) / 65535.0,
+                        _ if wide => it.c[0][o + x] = rd(r, x, true) / maxv,
                         PixelFormat::Ya8 => {
                             it.c[0][o + x] = r[2 * x] as f32 / 255.0;
                             it.a.as_mut().unwrap()[o + x] = r[2 * x + 1] as f32 / 255.0;
@@ -908,7 +910,7 @@ fn unpack(src: &VideoFrame) -> Result<Inter> {
                 for y in 0..h {
                     let r = &p.data[y * p.stride..];
                     for x in 0..w {
-                        it.c[c][y * w + x] = r[x] as f32 / 255.0;
+                        it.c[c][y * w + x] = rd(r, x, wide) / maxv;
                     }
                 }
             }
@@ -916,7 +918,7 @@ fn unpack(src: &VideoFrame) -> Result<Inter> {
                 let p = &src.planes[3];
                 for y in 0..h {
                     for x in 0..w {
-                        a[y * w + x] = p.data[y * p.stride + x] as f32 / 255.0;
+                        a[y * w + x] = rd(&p.data[y * p.stride..], x, wide) / maxv;
                     }
                 }
             }
@@ -1103,7 +1105,7 @@ fn pack(mut it: Inter, dst: &mut VideoFrame) -> Result<()> {
                 for x in 0..w {
                     let v = it.c[0][y * w + x];
                     match fmt {
-                        PixelFormat::Gray16le => wr(row, x, true, v * 65535.0, 65535.0),
+                        _ if wide => wr(row, x, true, v * maxv, maxv),
                         PixelFormat::Ya8 => {
                             wr(row, 2 * x, false, v * 255.0, 255.0);
                             wr(row, 2 * x + 1, false, alpha(&it, y * w + x) * 255.0, 255.0);
@@ -1165,7 +1167,7 @@ fn pack(mut it: Inter, dst: &mut VideoFrame) -> Result<()> {
                 for y in 0..h {
                     let row = &mut dst.planes[pi].data[y * s..(y + 1) * s];
                     for x in 0..w {
-                        wr(row, x, false, it.c[c][y * w + x] * 255.0, 255.0);
+                        wr(row, x, wide, it.c[c][y * w + x] * maxv, maxv);
                     }
                 }
             }
@@ -1174,7 +1176,7 @@ fn pack(mut it: Inter, dst: &mut VideoFrame) -> Result<()> {
                 for y in 0..h {
                     let row = &mut dst.planes[3].data[y * s..(y + 1) * s];
                     for x in 0..w {
-                        wr(row, x, false, alpha(&it, y * w + x) * 255.0, 255.0);
+                        wr(row, x, wide, alpha(&it, y * w + x) * maxv, maxv);
                     }
                 }
             }

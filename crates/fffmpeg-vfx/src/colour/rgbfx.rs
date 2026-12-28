@@ -1,6 +1,6 @@
 //! RGB-domain colour grading: `colorbalance`, `colorchannelmixer`, `colorlevels`,
 //! `colortemperature`.
-use super::{apply_rgb_luts, lrint, map_rgb, non_identity, rgb_formats};
+use super::{apply_rgb_luts, apply_rgb_tables, lrint, map_rgb, map_rgb_deep, non_identity, rgb_formats};
 use crate::common::{self, VideoFilter};
 use fffmpeg_core::{Filter, Options, PixelFormat, Registry, Result, VideoFrame};
 
@@ -33,24 +33,28 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 fn round_u8(v: f32) -> u8 {
     v.round_ties_even().clamp(0.0, 255.0) as u8
 }
+#[inline(always)]
+fn round_to(v: f32, max: f32) -> i32 {
+    v.round_ties_even().clamp(0.0, max) as i32
+}
 
 /// "Preserve colour" measures shared by `colorchannelmixer` and `colorlevels`.
 const PRESERVE: &[(&str, i64)] = &[("none", 0), ("lum", 1), ("max", 2), ("avg", 3), ("sum", 4), ("nrm", 5), ("pwr", 6)];
 
-/// The colour measure of a pixel for a preserve mode (components in 0..=255).
+/// The colour measure of a pixel for a preserve mode (components in 0..=`max`).
 #[inline(always)]
-fn measure(mode: i64, r: f32, g: f32, b: f32) -> f32 {
+fn measure(mode: i64, r: f32, g: f32, b: f32, max: f32) -> f32 {
     match mode {
         1 => max3(r, g, b) + min3(r, g, b),
         2 => max3(r, g, b),
         3 => (r + g + b + 1.0) / 3.0,
         4 => r + g + b,
         5 => {
-            let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
+            let (r, g, b) = (r / max, g / max, b / max);
             (r * r + g * g + b * b).sqrt()
         }
         6 => {
-            let (r, g, b) = (r / 255.0, g / 255.0, b / 255.0);
+            let (r, g, b) = (r / max, g / max, b / max);
             (r * r * r + g * g * g + b * b * b).cbrt()
         }
         _ => 0.0,
@@ -125,10 +129,11 @@ impl VideoFilter for ColorBalance {
             out.push(frame);
             return Ok(());
         }
-        map_rgb(&mut frame, |p| {
-            let r = p[0] as f32 / 255.0;
-            let g = p[1] as f32 / 255.0;
-            let b = p[2] as f32 / 255.0;
+        let max = common::peak(frame.format) as f32;
+        let grade = |p: [i32; 4]| {
+            let r = p[0] as f32 / max;
+            let g = p[1] as f32 / max;
+            let b = p[2] as f32 / max;
             let l = max3(r, g, b) + min3(r, g, b);
             // Tonal range weights: shadows fade out and highlights fade in around 1/3 and 2/3.
             const A: f32 = 4.0;
@@ -142,8 +147,13 @@ impl VideoFilter for ColorBalance {
             if pl {
                 (r, g, b) = preserve_lightness(r, g, b, l);
             }
-            [round_u8(r * 255.0), round_u8(g * 255.0), round_u8(b * 255.0), p[3]]
-        });
+            [round_to(r * max, max), round_to(g * max, max), round_to(b * max, max), p[3]]
+        };
+        if max > 255.0 {
+            map_rgb_deep(&mut frame, grade);
+        } else {
+            map_rgb(&mut frame, |p| grade(p.map(i32::from)).map(|v| v as u8));
+        }
         out.push(frame);
         Ok(())
     }
@@ -187,6 +197,27 @@ impl VideoFilter for Mixer {
             out.push(frame);
             return Ok(());
         }
+        let max = common::peak(frame.format);
+        if max > 255 {
+            let gains = self.m;
+            let (pc, pa, top) = (self.pc, self.pa, max as f32);
+            map_rgb_deep(&mut frame, |p| {
+                let mix = |o: usize| (0..nin).map(|i| lrint(p[i] as f64 * gains[o][i]) as i32).sum::<i32>();
+                let v = [mix(0), mix(1), mix(2)];
+                let a = if alpha { mix(3).clamp(0, max) } else { p[3] };
+                if pc == 0 || pa <= 0.0 {
+                    return [v[0].clamp(0, max), v[1].clamp(0, max), v[2].clamp(0, max), a];
+                }
+                let c = v.map(|v| v.clamp(0, max) as f32);
+                let lin = measure(pc, p[0] as f32, p[1] as f32, p[2] as f32, top);
+                let lout = measure(pc, c[0], c[1], c[2], top);
+                let ratio = if lout > 0.0 { lin / lout } else { 0.0 };
+                let o = |i: usize| round_to(lerp(v[i] as f32, c[i] * ratio, pa), top);
+                [o(0), o(1), o(2), a]
+            });
+            out.push(frame);
+            return Ok(());
+        }
         // One table of rounded products per matrix entry: the mix is three or four adds.
         let mut lut = vec![[[0i32; 256]; 4]; 4];
         for o in 0..4 {
@@ -206,8 +237,8 @@ impl VideoFilter for Mixer {
             map_rgb(&mut frame, |p| {
                 let (ro, go, bo) = (mix(0, &p), mix(1, &p), mix(2, &p));
                 let (fr, fg, fb) = (ro.clamp(0, 255) as f32, go.clamp(0, 255) as f32, bo.clamp(0, 255) as f32);
-                let lin = measure(pc, p[0] as f32, p[1] as f32, p[2] as f32);
-                let lout = measure(pc, fr, fg, fb);
+                let lin = measure(pc, p[0] as f32, p[1] as f32, p[2] as f32, 255.0);
+                let lout = measure(pc, fr, fg, fb, 255.0);
                 let ratio = if lout > 0.0 { lin / lout } else { 0.0 };
                 let a = if alpha { mix(3, &p).clamp(0, 255) as u8 } else { p[3] };
                 [
@@ -272,8 +303,21 @@ struct Levels {
 }
 
 /// Per-channel (min, max) of the frame (R, G, B, A order).
-fn channel_ranges(frame: &mut VideoFrame) -> [(u8, u8); 4] {
+fn channel_ranges(frame: &mut VideoFrame) -> [(i32, i32); 4] {
     use std::sync::atomic::{AtomicU8, Ordering};
+    let max = common::peak(frame.format);
+    if max > 255 {
+        // (planes G, B, R, A)
+        let mut out = [(0, max); 4];
+        for (p, c) in [(0usize, 1usize), (1, 2), (2, 0), (3, 3)] {
+            let Some(pl) = frame.planes.get(p) else { continue };
+            let row = 2 * frame.width;
+            let v = (0..frame.height).flat_map(|y| pl.data[y * pl.stride..][..row].chunks_exact(2));
+            let v = v.map(|b| u16::from_le_bytes([b[0], b[1]]) as i32);
+            out[c] = v.fold((max, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        }
+        return out;
+    }
     let mins = [const { AtomicU8::new(255) }; 4];
     let maxs = [const { AtomicU8::new(0) }; 4];
     // Rows are visited in parallel; fold per-pixel extrema through atomics per row batch.
@@ -288,9 +332,9 @@ fn channel_ranges(frame: &mut VideoFrame) -> [(u8, u8); 4] {
         }
         p
     });
-    let mut out = [(0u8, 255u8); 4];
+    let mut out = [(0, 255); 4];
     for c in 0..4 {
-        out[c] = (mins[c].load(Ordering::Relaxed), maxs[c].load(Ordering::Relaxed));
+        out[c] = (mins[c].load(Ordering::Relaxed) as i32, maxs[c].load(Ordering::Relaxed) as i32);
     }
     out
 }
@@ -303,27 +347,45 @@ impl VideoFilter for Levels {
         let alpha = frame.format.has_alpha();
         let nch = if alpha { 4 } else { 3 };
         let auto = (0..nch).any(|c| self.imin[c] < 0.0 || self.imax[c] < 0.0);
-        let ranges = if auto { channel_ranges(&mut frame) } else { [(0, 255); 4] };
+        let ranges = if auto { channel_ranges(&mut frame) } else { [(0, 0); 4] };
+        let max = common::peak(frame.format);
+        let top = max as f64;
         // out = (in - imin) * coeff + omin, truncated.
         let mut imin = [0f32; 4];
         let mut omin = [0f32; 4];
         let mut coeff = [1f32; 4];
         for c in 0..nch {
-            let lo = if self.imin[c] < 0.0 { ranges[c].0 as i64 } else { lrint(self.imin[c] * 255.0) };
-            let hi = if self.imax[c] < 0.0 { ranges[c].1 as i64 } else { lrint(self.imax[c] * 255.0) };
-            let (olo, ohi) = (lrint(self.omin[c] * 255.0), lrint(self.omax[c] * 255.0));
+            let lo = if self.imin[c] < 0.0 { ranges[c].0 as i64 } else { lrint(self.imin[c] * top) };
+            let hi = if self.imax[c] < 0.0 { ranges[c].1 as i64 } else { lrint(self.imax[c] * top) };
+            let (olo, ohi) = (lrint(self.omin[c] * top), lrint(self.omax[c] * top));
             let span = if hi == lo { 1 } else { hi - lo };
             imin[c] = lo as f32;
             omin[c] = olo as f32;
             coeff[c] = ((ohi - olo) as f64 / span as f64) as f32;
         }
-        let level = |c: usize, v: u8| -> f32 { (v as f32 - imin[c]) * coeff[c] + omin[c] };
-        if self.preserve == 0 {
+        let level = |c: usize, v: i32| -> f32 { (v as f32 - imin[c]) * coeff[c] + omin[c] };
+        if max > 255 {
+            let (mode, topf) = (self.preserve, max as f32);
+            map_rgb_deep(&mut frame, |p| {
+                let a = if alpha { level(3, p[3]).clamp(0.0, topf) as i32 } else { p[3] };
+                let v: [f32; 3] = std::array::from_fn(|c| level(c, p[c]));
+                if mode == 0 {
+                    let v = v.map(|v| v.clamp(0.0, topf) as i32);
+                    return [v[0], v[1], v[2], a];
+                }
+                let v = v.map(f32::trunc);
+                let lin = measure(mode, p[0] as f32, p[1] as f32, p[2] as f32, topf);
+                let lout = measure(mode, v[0], v[1], v[2], topf);
+                let ratio = if lout > 0.0 { lin / lout } else { 1.0 };
+                let v = v.map(|v| (v * ratio).clamp(0.0, topf) as i32);
+                [v[0], v[1], v[2], a]
+            });
+        } else if self.preserve == 0 {
             let mut luts = [None; 4];
             for (c, slot) in luts.iter_mut().enumerate().take(nch) {
                 let mut l = [0u8; 256];
                 for (i, v) in l.iter_mut().enumerate() {
-                    *v = level(c, i as u8).clamp(0.0, 255.0) as u8;
+                    *v = level(c, i as i32).clamp(0.0, 255.0) as u8;
                 }
                 *slot = non_identity(l);
             }
@@ -332,11 +394,12 @@ impl VideoFilter for Levels {
             let mode = self.preserve;
             map_rgb(&mut frame, |p| {
                 // The levelled values are truncated to integers (unclipped) before measuring.
-                let (r, g, b) = (level(0, p[0]).trunc(), level(1, p[1]).trunc(), level(2, p[2]).trunc());
-                let lin = measure(mode, p[0] as f32, p[1] as f32, p[2] as f32);
-                let lout = measure(mode, r, g, b);
+                let (r, g, b) = (level(0, p[0] as i32), level(1, p[1] as i32), level(2, p[2] as i32));
+                let (r, g, b) = (r.trunc(), g.trunc(), b.trunc());
+                let lin = measure(mode, p[0] as f32, p[1] as f32, p[2] as f32, 255.0);
+                let lout = measure(mode, r, g, b, 255.0);
                 let ratio = if lout > 0.0 { lin / lout } else { 1.0 };
-                let a = if alpha { level(3, p[3]).clamp(0.0, 255.0) as u8 } else { p[3] };
+                let a = if alpha { level(3, p[3] as i32).clamp(0.0, 255.0) as u8 } else { p[3] };
                 [
                     (r * ratio).clamp(0.0, 255.0) as u8,
                     (g * ratio).clamp(0.0, 255.0) as u8,
@@ -395,7 +458,15 @@ impl VideoFilter for Temperature {
             out.push(frame);
             return Ok(());
         }
-        if pl == 0.0 {
+        let max = common::peak(frame.format);
+        if max > 255 && pl == 0.0 {
+            let mut tables: [Option<Vec<u16>>; 4] = Default::default();
+            for c in 0..3 {
+                let one = |x: f32| lerp(x, x * gains[c], mix).clamp(0.0, max as f32) as u16;
+                tables[c] = Some((0..=max).map(|i| one(i as f32)).collect());
+            }
+            apply_rgb_tables(&mut frame, &tables);
+        } else if pl == 0.0 {
             let mut luts = [None; 4];
             for c in 0..3 {
                 let mut l = [0u8; 256];
@@ -407,7 +478,8 @@ impl VideoFilter for Temperature {
             }
             apply_rgb_luts(&mut frame, &luts);
         } else {
-            map_rgb(&mut frame, |p| {
+            let top = max as f32;
+            let shift = |p: [i32; 4]| {
                 let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
                 // Mix first, then pull the result back towards the source lightness.
                 let mut nr = lerp(r, r * gains[0], mix);
@@ -419,8 +491,13 @@ impl VideoFilter for Temperature {
                 nr = lerp(nr, nr * l, pl);
                 ng = lerp(ng, ng * l, pl);
                 nb = lerp(nb, nb * l, pl);
-                [nr.clamp(0.0, 255.0) as u8, ng.clamp(0.0, 255.0) as u8, nb.clamp(0.0, 255.0) as u8, p[3]]
-            });
+                [nr.clamp(0.0, top) as i32, ng.clamp(0.0, top) as i32, nb.clamp(0.0, top) as i32, p[3]]
+            };
+            if max > 255 {
+                map_rgb_deep(&mut frame, shift);
+            } else {
+                map_rgb(&mut frame, |p| shift(p.map(i32::from)).map(|v| v as u8));
+            }
         }
         out.push(frame);
         Ok(())

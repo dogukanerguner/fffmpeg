@@ -8,7 +8,7 @@
 //! Every output row depends only on input rows, so rows are processed in parallel
 //! bands; the inner loops are branch-free integer code over equal-length slices so the
 //! compiler vectorises them.
-use crate::common::{band_rows, check_known, like, opt_enum, par_bands, planar8, VideoFilter};
+use crate::common::{band_rows, by_depth, check_known, like, opt_enum, par_bands, peak, planar, Sample, VideoFilter};
 use fffmpeg_core::{Error, LinkInfo, Options, PixelFormat, Rational, Result, VideoFrame};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,10 +75,12 @@ impl Deint {
             };
             let parity = tff ^ (1 - second);
             match self.kind {
-                Kind::Yadif => render_yadif(&mut o, prev, cur, next, parity, tff, self.mode & 2 != 0),
+                Kind::Yadif => {
+                    by_depth!(cur.format, T => render_yadif::<T>(&mut o, prev, cur, next, parity, tff, self.mode & 2 != 0))
+                }
                 Kind::Bwdif => {
                     let intra = if second == 0 { self.field_end } else { self.at_eof };
-                    render_bwdif(&mut o, prev, cur, next, parity, tff, intra)
+                    by_depth!(cur.format, T => render_bwdif::<T>(&mut o, prev, cur, next, parity, tff, intra))
                 }
             }
             self.field_end = false;
@@ -100,7 +102,7 @@ impl Deint {
 
 impl VideoFilter for Deint {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let mut o = input.clone();
@@ -139,9 +141,8 @@ impl VideoFilter for Deint {
 }
 
 #[inline(always)]
-fn row(f: &VideoFrame, p: usize, y: usize, w: usize) -> &[u8] {
-    let pl = &f.planes[p];
-    &pl.data[y * pl.stride..y * pl.stride + w]
+fn row<T: Sample>(f: &VideoFrame, p: usize, y: usize, w: usize) -> &[T] {
+    T::line(&f.planes[p], y, w)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -150,17 +151,10 @@ fn row(f: &VideoFrame, p: usize, y: usize, w: usize) -> &[u8] {
 
 /// Edge-directed spatial prediction of one missing row from the rows above (`a`) and
 /// below (`b`). The outer 3 pixels on each side use the plain vertical average.
-fn yadif_spatial(sp: &mut [u8], a: &[u8], b: &[u8]) {
+fn yadif_spatial<T: Sample>(sp: &mut [T], a: &[T], b: &[T]) {
     let w = sp.len();
     let (a, b) = (&a[..w], &b[..w]);
-    #[inline(always)]
-    fn avg(x: u8, y: u8) -> u8 {
-        ((x as u16 + y as u16) >> 1) as u8
-    }
-    #[inline(always)]
-    fn ad(x: u8, y: u8) -> i16 {
-        x.abs_diff(y) as i16
-    }
+    let (avg, ad) = (T::mean, T::dist);
     let edge = 3.min(w);
     for x in (0..edge).chain(w.saturating_sub(3).max(edge)..w) {
         sp[x] = avg(a[x], b[x]);
@@ -199,53 +193,53 @@ fn yadif_spatial(sp: &mut [u8], a: &[u8], b: &[u8]) {
 }
 
 /// The rows the temporal stage reads.
-struct YadifRows<'a> {
+struct YadifRows<'a, T> {
     /// Current frame: rows above / below the missing one.
-    c: &'a [u8],
-    e: &'a [u8],
+    c: &'a [T],
+    e: &'a [T],
     /// Same-parity fields before / after: the missing row itself.
-    p2: &'a [u8],
-    n2: &'a [u8],
+    p2: &'a [T],
+    n2: &'a [T],
     /// Previous / next frame: rows above / below.
-    pa: &'a [u8],
-    pb: &'a [u8],
-    na: &'a [u8],
-    nb: &'a [u8],
+    pa: &'a [T],
+    pb: &'a [T],
+    na: &'a [T],
+    nb: &'a [T],
     /// Same-parity fields two rows up / down (only read when `FULL`).
-    p2m: &'a [u8],
-    n2m: &'a [u8],
-    p2p: &'a [u8],
-    n2p: &'a [u8],
+    p2m: &'a [T],
+    n2m: &'a [T],
+    p2p: &'a [T],
+    n2p: &'a [T],
 }
 
 /// Clamp the spatial prediction `sp` around the temporal average.
-fn yadif_temporal<const FULL: bool>(dst: &mut [u8], sp: &[u8], r: &YadifRows) {
+fn yadif_temporal<T: Sample, const FULL: bool>(dst: &mut [T], sp: &[T], r: &YadifRows<T>) {
     let w = dst.len();
     let sp = &sp[..w];
     let (c, e, p2, n2) = (&r.c[..w], &r.e[..w], &r.p2[..w], &r.n2[..w]);
     let (pa, pb, na, nb) = (&r.pa[..w], &r.pb[..w], &r.na[..w], &r.nb[..w]);
     let (p2m, n2m, p2p, n2p) = (&r.p2m[..w], &r.n2m[..w], &r.p2p[..w], &r.n2p[..w]);
     for x in 0..w {
-        let (cv, ev) = (c[x] as i16, e[x] as i16);
-        let (pv, nv) = (p2[x] as i16, n2[x] as i16);
+        let (cv, ev) = (c[x].get16(), e[x].get16());
+        let (pv, nv) = (p2[x].get16(), n2[x].get16());
         let d = (pv + nv) >> 1;
         let td0 = (pv - nv).abs() >> 1;
-        let td1 = ((pa[x] as i16 - cv).abs() + (pb[x] as i16 - ev).abs()) >> 1;
-        let td2 = ((na[x] as i16 - cv).abs() + (nb[x] as i16 - ev).abs()) >> 1;
+        let td1 = ((pa[x].get16() - cv).abs() + (pb[x].get16() - ev).abs()) >> 1;
+        let td2 = ((na[x].get16() - cv).abs() + (nb[x].get16() - ev).abs()) >> 1;
         let mut diff = td0.max(td1).max(td2);
         if FULL {
-            let bv = ((p2m[x] as i16 + n2m[x] as i16) >> 1) - cv;
-            let fv = ((p2p[x] as i16 + n2p[x] as i16) >> 1) - ev;
+            let bv = ((p2m[x].get16() + n2m[x].get16()) >> 1) - cv;
+            let fv = ((p2p[x].get16() + n2p[x].get16()) >> 1) - ev;
             let (dc, de) = (d - cv, d - ev);
             let mx = de.max(dc).max(bv.min(fv));
             let mn = de.min(dc).min(bv.max(fv));
             diff = diff.max(mn).max(-mx);
         }
-        dst[x] = (sp[x] as i16).min(d + diff).max(d - diff) as u8;
+        dst[x] = T::put((sp[x].get16()).min(d + diff).max(d - diff) as i32);
     }
 }
 
-fn render_yadif(
+fn render_yadif<T: Sample>(
     dst: &mut VideoFrame,
     prev: &VideoFrame,
     cur: &VideoFrame,
@@ -262,10 +256,10 @@ fn render_yadif(
         let (w, h) = (fmt.plane_width(p, cur.width), fmt.plane_height(p, cur.height));
         let stride = dst.planes[p].stride;
         par_bands(&mut dst.planes[p], h, band_rows(h), |y0, band| {
-            let mut sp = vec![0u8; w];
+            let mut sp = vec![T::default(); w];
             for (i, drow) in band.chunks_mut(stride).enumerate() {
                 let y = y0 + i;
-                let drow = &mut drow[..w];
+                let drow = &mut T::row_mut(drow)[..w];
                 if (y ^ parity) & 1 == 0 || h < 2 {
                     drow.copy_from_slice(row(cur, p, y, w));
                     continue;
@@ -294,9 +288,9 @@ fn render_yadif(
                 };
                 yadif_spatial(&mut sp, rows.c, rows.e);
                 if full {
-                    yadif_temporal::<true>(drow, &sp, &rows);
+                    yadif_temporal::<T, true>(drow, &sp, &rows);
                 } else {
-                    yadif_temporal::<false>(drow, &sp, &rows);
+                    yadif_temporal::<T, false>(drow, &sp, &rows);
                 }
             }
         });
@@ -312,53 +306,53 @@ const HF: [i32; 3] = [5570, 3801, 1016];
 const SP: [i32; 2] = [5077, 981];
 
 /// Intra-only cubic interpolation (stream boundaries).
-fn bwdif_intra(dst: &mut [u8], c: &[u8], e: &[u8], c3: &[u8], e3: &[u8]) {
+fn bwdif_intra<T: Sample>(dst: &mut [T], c: &[T], e: &[T], c3: &[T], e3: &[T], max: i32) {
     let w = dst.len();
     let (c, e, c3, e3) = (&c[..w], &e[..w], &c3[..w], &e3[..w]);
     for x in 0..w {
-        let v = (SP[0] * (c[x] as i32 + e[x] as i32) - SP[1] * (c3[x] as i32 + e3[x] as i32)) >> 13;
-        dst[x] = v.clamp(0, 255) as u8;
+        let v = (SP[0] * (c[x].get() + e[x].get()) - SP[1] * (c3[x].get() + e3[x].get())) >> 13;
+        dst[x] = T::put(v.clamp(0, max));
     }
 }
 
-struct BwdifRows<'a> {
+struct BwdifRows<'a, T> {
     /// Current frame rows y∓1 and y∓3.
-    c: &'a [u8],
-    e: &'a [u8],
-    c3: &'a [u8],
-    e3: &'a [u8],
+    c: &'a [T],
+    e: &'a [T],
+    c3: &'a [T],
+    e3: &'a [T],
     /// Same-parity fields: row y, y∓2, y∓4.
-    p2: &'a [u8],
-    n2: &'a [u8],
-    p2m2: &'a [u8],
-    n2m2: &'a [u8],
-    p2p2: &'a [u8],
-    n2p2: &'a [u8],
-    p2m4: &'a [u8],
-    n2m4: &'a [u8],
-    p2p4: &'a [u8],
-    n2p4: &'a [u8],
+    p2: &'a [T],
+    n2: &'a [T],
+    p2m2: &'a [T],
+    n2m2: &'a [T],
+    p2p2: &'a [T],
+    n2p2: &'a [T],
+    p2m4: &'a [T],
+    n2m4: &'a [T],
+    p2p4: &'a [T],
+    n2p4: &'a [T],
     /// Previous / next frame rows y∓1.
-    pa: &'a [u8],
-    pb: &'a [u8],
-    na: &'a [u8],
-    nb: &'a [u8],
+    pa: &'a [T],
+    pb: &'a [T],
+    na: &'a [T],
+    nb: &'a [T],
 }
 
 /// Stage 1 of the full filter: the spatio-temporal interpolation (32-bit maths) into `ip`.
-fn bwdif_interpolate(ip: &mut [i16], r: &BwdifRows) {
+fn bwdif_interpolate<T: Sample>(ip: &mut [i16], r: &BwdifRows<T>) {
     let w = ip.len();
     let (c, e, c3, e3) = (&r.c[..w], &r.e[..w], &r.c3[..w], &r.e3[..w]);
     let (p2, n2) = (&r.p2[..w], &r.n2[..w]);
     let (p2m2, n2m2, p2p2, n2p2) = (&r.p2m2[..w], &r.n2m2[..w], &r.p2p2[..w], &r.n2p2[..w]);
     let (p2m4, n2m4, p2p4, n2p4) = (&r.p2m4[..w], &r.n2m4[..w], &r.p2p4[..w], &r.n2p4[..w]);
     for x in 0..w {
-        let (cv, ev) = (c[x] as i32, e[x] as i32);
-        let (pv, nv) = (p2[x] as i32, n2[x] as i32);
-        let outer = c3[x] as i32 + e3[x] as i32;
+        let (cv, ev) = (c[x].get(), e[x].get());
+        let (pv, nv) = (p2[x].get(), n2[x].get());
+        let outer = c3[x].get() + e3[x].get();
         let low = SP[0] * (cv + ev) - SP[1] * outer;
-        let high = ((HF[0] * (pv + nv) - HF[1] * (p2m2[x] as i32 + n2m2[x] as i32 + p2p2[x] as i32 + n2p2[x] as i32)
-            + HF[2] * (p2m4[x] as i32 + n2m4[x] as i32 + p2p4[x] as i32 + n2p4[x] as i32))
+        let high = ((HF[0] * (pv + nv) - HF[1] * (p2m2[x].get() + n2m2[x].get() + p2p2[x].get() + n2p2[x].get())
+            + HF[2] * (p2m4[x].get() + n2m4[x].get() + p2p4[x].get() + n2p4[x].get()))
             >> 2)
             + LF[0] * (cv + ev)
             - LF[1] * outer;
@@ -370,7 +364,7 @@ fn bwdif_interpolate(ip: &mut [i16], r: &BwdifRows) {
 /// Stage 2: clamp the interpolation around the temporal average (16-bit maths).
 /// `LEVEL`: 0 = edge row without the spatial check, 1 = edge row with it, 2 = full filter
 /// (`ip` holds stage 1; the edge levels interpolate linearly themselves).
-fn bwdif_row<const LEVEL: u8>(dst: &mut [u8], ip: &[i16], r: &BwdifRows) {
+fn bwdif_row<T: Sample, const LEVEL: u8>(dst: &mut [T], ip: &[i16], r: &BwdifRows<T>, max: i16) {
     let w = dst.len();
     let ip = &ip[..w];
     let (c, e) = (&r.c[..w], &r.e[..w]);
@@ -378,29 +372,29 @@ fn bwdif_row<const LEVEL: u8>(dst: &mut [u8], ip: &[i16], r: &BwdifRows) {
     let (p2m2, n2m2, p2p2, n2p2) = (&r.p2m2[..w], &r.n2m2[..w], &r.p2p2[..w], &r.n2p2[..w]);
     let (pa, pb, na, nb) = (&r.pa[..w], &r.pb[..w], &r.na[..w], &r.nb[..w]);
     for x in 0..w {
-        let (cv, ev) = (c[x] as i16, e[x] as i16);
-        let (pv, nv) = (p2[x] as i16, n2[x] as i16);
+        let (cv, ev) = (c[x].get16(), e[x].get16());
+        let (pv, nv) = (p2[x].get16(), n2[x].get16());
         let d = (pv + nv) >> 1;
         let td0 = (pv - nv).abs();
-        let td1 = ((pa[x] as i16 - cv).abs() + (pb[x] as i16 - ev).abs()) >> 1;
-        let td2 = ((na[x] as i16 - cv).abs() + (nb[x] as i16 - ev).abs()) >> 1;
+        let td1 = ((pa[x].get16() - cv).abs() + (pb[x].get16() - ev).abs()) >> 1;
+        let td2 = ((na[x].get16() - cv).abs() + (nb[x].get16() - ev).abs()) >> 1;
         let mut diff = (td0 >> 1).max(td1).max(td2);
         let still = diff == 0;
         if LEVEL >= 1 {
-            let bv = ((p2m2[x] as i16 + n2m2[x] as i16) >> 1) - cv;
-            let fv = ((p2p2[x] as i16 + n2p2[x] as i16) >> 1) - ev;
+            let bv = ((p2m2[x].get16() + n2m2[x].get16()) >> 1) - cv;
+            let fv = ((p2p2[x].get16() + n2p2[x].get16()) >> 1) - ev;
             let (dc, de) = (d - cv, d - ev);
             let mx = de.max(dc).max(bv.min(fv));
             let mn = de.min(dc).min(bv.max(fv));
             diff = diff.max(mn).max(-mx);
         }
         let interpol = if LEVEL == 2 { ip[x] } else { (cv + ev) >> 1 };
-        let v = interpol.min(d + diff).max(d - diff).clamp(0, 255);
-        dst[x] = (if still { d } else { v }) as u8;
+        let v = interpol.min(d + diff).max(d - diff).clamp(0, max);
+        dst[x] = T::put((if still { d } else { v }) as i32);
     }
 }
 
-fn render_bwdif(
+fn render_bwdif<T: Sample>(
     dst: &mut VideoFrame,
     prev: &VideoFrame,
     cur: &VideoFrame,
@@ -412,6 +406,8 @@ fn render_bwdif(
     let fmt = cur.format;
     let n = fmt.desc().planes as usize;
     let (prev2, next2) = if parity ^ tff != 0 { (prev, cur) } else { (cur, next) };
+    let max = peak(fmt);
+    let unit = fmt.bytes_per_sample();
     for p in 0..n {
         let (w, h) = (fmt.plane_width(p, cur.width), fmt.plane_height(p, cur.height));
         let stride = dst.planes[p].stride;
@@ -419,22 +415,24 @@ fn render_bwdif(
             let mut ip = vec![0i16; w];
             for (i, drow) in band.chunks_mut(stride).enumerate() {
                 let y = y0 + i;
-                let drow = &mut drow[..w];
+                let drow = &mut T::row_mut(drow)[..w];
                 if (y ^ parity) & 1 == 0 || h < 2 {
                     drow.copy_from_slice(row(cur, p, y, w));
                     continue;
                 }
-                let up = if y > 0 { y - 1 } else { 1 };
-                let down = if y + 1 < h { y + 1 } else { y - 1 };
+                // (ffmpeg counts the rows near the border in bytes per sample)
+                let up = if y >= unit { y - 1 } else { (y + 1).min(h - 1) };
+                let down = if y + unit < h || y == 0 { y + 1 } else { y - 1 };
                 // At stream boundaries the interior uses the intra-only filter; rows whose
                 // outer taps would leave the picture go through the edge filter instead.
-                if intra && y > 2 && y + 3 < h {
+                if intra && y >= 3 * unit && y + 3 * unit < h {
                     bwdif_intra(
                         drow,
                         row(cur, p, up, w),
                         row(cur, p, down, w),
                         row(cur, p, y - 3, w),
                         row(cur, p, y + 3, w),
+                        max,
                     );
                     continue;
                 }
@@ -466,10 +464,10 @@ fn render_bwdif(
                 match (edge, spat) {
                     (false, _) => {
                         bwdif_interpolate(&mut ip, &rows);
-                        bwdif_row::<2>(drow, &ip, &rows)
+                        bwdif_row::<T, 2>(drow, &ip, &rows, max as i16)
                     }
-                    (true, true) => bwdif_row::<1>(drow, &ip, &rows),
-                    (true, false) => bwdif_row::<0>(drow, &ip, &rows),
+                    (true, true) => bwdif_row::<T, 1>(drow, &ip, &rows, max as i16),
+                    (true, false) => bwdif_row::<T, 0>(drow, &ip, &rows, max as i16),
                 }
             }
         });

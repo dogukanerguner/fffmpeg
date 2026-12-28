@@ -539,6 +539,16 @@ fn overlay_main_format(
         return if main.desc().alpha && main != Pal8 { Argb } else { Rgb24 };
     }
     let d = main.desc();
+    if (d.kind == PixelKind::PlanarYuv && d.depth > 8) || main == P010le {
+        return match (d.log2_cw, d.log2_ch) {
+            (1, 1) => Yuva420p10le,
+            (1, 0) => Yuva422p10le,
+            _ => Yuva444p10le,
+        };
+    }
+    if d.depth > 8 && matches!(d.kind, PixelKind::PlanarRgb | PixelKind::Gray) {
+        return Yuva444p10le;
+    }
     match (d.kind, d.log2_cw, d.log2_ch) {
         (PixelKind::PlanarYuv | PixelKind::SemiPlanarYuv, 1, 1) => Yuva420p,
         (PixelKind::PlanarYuv | PixelKind::SemiPlanarYuv, 1, 0) => Yuva422p,
@@ -554,6 +564,9 @@ fn overlay_logo_format(main: PixelFormat) -> PixelFormat {
         Yuv420p => Yuva420p,
         Yuv422p => Yuva422p,
         Yuv444p => Yuva444p,
+        Yuv420p10le => Yuva420p10le,
+        Yuv422p10le => Yuva422p10le,
+        Yuv444p10le => Yuva444p10le,
         Gbrp => Gbrap,
         Rgb24 | Bgr24 => Rgba,
         m => m,

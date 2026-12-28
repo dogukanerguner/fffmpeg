@@ -2,8 +2,8 @@
 //! `tinterlace`, `decimate`, `fieldorder`, `untile`, `scroll`, `pixelize`, and the ones
 //! that only relabel frames: `setfield`, `setrange`, `setparams`.
 use crate::common::{
-    add, band_rows, check_known, fmts, like, opt, opt_bool, opt_enum, opt_f64_range, opt_flags, opt_i64_range,
-    par_bands, par_rows, planar8, wrap, yuv8_gray, VideoFilter, YUV8,
+    add, band_rows, by_depth, check_known, fmts, like, opt, opt_bool, opt_enum, opt_f64_range, opt_flags,
+    opt_i64_range, par_bands, par_rows, planar, planar8, wrap, yuv8_gray, Sample, VideoFilter, YUV10, YUV12, YUV8,
 };
 use fffmpeg_core::{
     rational::rescale, ColorMatrix, ColorRange, Error, Filter, LinkInfo, Options, PixelFormat, Rational, Registry,
@@ -83,7 +83,7 @@ impl Telecine {
 
 impl VideoFilter for Telecine {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         if input.frame_rate.num <= 0 || input.frame_rate.den <= 0 {
@@ -171,7 +171,7 @@ fn make_tinterlace(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for TInterlace {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(yuv8_gray())
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         use Interlacing::*;
@@ -228,7 +228,9 @@ impl VideoFilter for TInterlace {
                 };
                 for p in 0..planes_of(&o) {
                     let v = if frame.format.is_yuv() || p == 0 || p == 3 { black[p] } else { 0 };
-                    o.planes[p].data.fill(v);
+                    by_depth!(frame.format, T => {
+                        T::row_mut(&mut o.planes[p].data).fill(T::put((v as i32) << (frame.format.desc().depth - 8)));
+                    });
                 }
                 copy_rows(&mut o, odd as usize, 2, &frame, 0, 1);
                 out.push(o);
@@ -726,7 +728,7 @@ struct Scroll {
 
 impl VideoFilter for Scroll {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let fmt = frame.format;
@@ -742,11 +744,11 @@ impl VideoFilter for Scroll {
                 if fmt.is_yuv() && (p == 1 || p == 2) { (fmt.desc().log2_cw, fmt.desc().log2_ch) } else { (0, 0) };
             let (dx, dy) = (dx.div_ceil(1 << cw) % w, dy.div_ceil(1 << ch) % h);
             let src = &frame.planes[p];
-            par_rows(&mut o.planes[p], h, |y, row| {
-                let s = &src.data[(y + dy) % h * src.stride..][..w];
+            by_depth!(fmt, T => par_rows(&mut o.planes[p], h, |y, row| {
+                let (s, row) = (T::line(src, (y + dy) % h, w), T::row_mut(row));
                 row[..w - dx].copy_from_slice(&s[dx..]);
                 row[w - dx..w].copy_from_slice(&s[..dx]);
-            });
+            }));
         }
         // (rounded once, as ffmpeg's arm64 build does it)
         let step = |pos: f32, speed: f32, n: f32| speed.mul_add(n, pos) % n;
@@ -775,7 +777,7 @@ struct Pixelize {
 
 impl VideoFilter for Pixelize {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let fmt = frame.format;
@@ -793,23 +795,24 @@ impl VideoFilter for Pixelize {
             let mode = self.mode;
             let plane = &mut frame.planes[p];
             let stride = plane.stride;
-            par_bands(plane, h, bh * band_rows(h).div_ceil(bh), |_, band| {
+            by_depth!(fmt, T => par_bands(plane, h, bh * band_rows(h).div_ceil(bh), |_, band| {
                 for rows in band.chunks_mut(bh * stride) {
                     let n = rows.len().div_ceil(stride);
+                    let (rows, stride) = (T::row_mut(rows), stride / size_of::<T>());
                     for x in (0..w).step_by(bw) {
                         let end = (x + bw).min(w);
-                        let block = (0..n).flat_map(|y| rows[y * stride + x..y * stride + end].iter().copied());
+                        let block = (0..n).flat_map(|y| rows[y * stride + x..y * stride + end].iter().map(|v| v.get()));
                         let v = match mode {
                             1 => block.min().unwrap_or(0),
                             2 => block.max().unwrap_or(0),
-                            _ => (block.map(|v| v as u32).sum::<u32>() / ((end - x) * n) as u32) as u8,
+                            _ => (block.map(|v| v as i64).sum::<i64>() / ((end - x) * n) as i64) as i32,
                         };
                         for y in 0..n {
-                            rows[y * stride + x..y * stride + end].fill(v);
+                            rows[y * stride + x..y * stride + end].fill(T::put(v));
                         }
                     }
                 }
-            });
+            }));
         }
         out.push(frame);
         Ok(())

@@ -329,7 +329,8 @@ fn round_off(raw: &[i32], shift: u32, offset: i32, peak: i32) -> Vec<u16> {
     raw.par_iter().map(|v| ((v.wrapping_add(half) >> shift) + offset).clamp(0, peak) as u16).collect()
 }
 
-/// The same with the rounding error going to the neighbours (Floyd and Steinberg). The
+/// The same with the rounding error going to the neighbours (Floyd and Steinberg; not used
+/// where one matrix does it all, as in the reference). The
 /// samples are visited in blocks of `bw` x `bh`, so some errors come too early or too late:
 /// two lines of errors take turns, and the samples of a block share them.
 fn dither(raw: &[i32], w: usize, (bw, bh): (usize, usize), shift: u32, offset: i32, peak: i32) -> Vec<u16> {
@@ -573,8 +574,11 @@ impl VideoFilter for ColorSpace {
         for (p, (r, offset)) in raw.iter().zip(to.offsets()).enumerate() {
             let (pw, ph) = plane_dims(format, p, w, h);
             let block = if p == 0 { (sx, sy) } else { (1, 1) };
-            let v =
-                if self.dither { dither(r, pw, block, shift, offset, peak) } else { round_off(r, shift, offset, peak) };
+            let v = if self.dither && plan.direct.is_none() {
+                dither(r, pw, block, shift, offset, peak)
+            } else {
+                round_off(r, shift, offset, peak)
+            };
             store(&mut dst.planes[p], pw, ph, to.depth > 8, &v);
         }
         out.push(dst);

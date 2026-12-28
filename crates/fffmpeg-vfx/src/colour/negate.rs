@@ -1,6 +1,6 @@
 //! `negate`: invert the selected components.
 use super::map_rgb;
-use crate::common::{self, VideoFilter};
+use crate::common::{self, Sample, VideoFilter};
 use fffmpeg_core::{Filter, Options, PixelFormat, Registry, Result, VideoFrame};
 
 pub fn register(reg: &mut Registry) {
@@ -32,7 +32,15 @@ struct Negate {
 
 impl VideoFilter for Negate {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::YUV8, common::YUVA8, &[PixelFormat::Gray8], common::RGB8, common::GBR8]))
+        Some(common::fmts(&[
+            common::YUV8,
+            common::YUVA8,
+            &[PixelFormat::Gray8],
+            common::RGB8,
+            common::GBR8,
+            common::YUV10,
+            common::YUV12,
+        ]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let fmt = frame.format;
@@ -58,6 +66,15 @@ impl VideoFilter for Negate {
                     continue;
                 }
                 let (pw, ph) = common::plane_dims(fmt, p, w, h);
+                if fmt.desc().depth > 8 {
+                    let max = common::peak(fmt);
+                    common::par_rows(&mut frame.planes[p], ph, |_, row| {
+                        for v in &mut <[u8; 2]>::row_mut(row)[..pw] {
+                            *v = Sample::put(max - v.get());
+                        }
+                    });
+                    continue;
+                }
                 super::simple_rows(&mut frame.planes[p], pw, ph, |row| {
                     for v in row {
                         *v = !*v;

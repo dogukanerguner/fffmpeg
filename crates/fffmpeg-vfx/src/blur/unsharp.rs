@@ -98,7 +98,7 @@ fn kind(p: usize) -> usize {
 impl VideoFilter for Unsharp {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         // YUV only, like ffmpeg: RGB input is sharpened on its luma after conversion.
-        Some(common::yuv8_gray())
+        Some(common::fmts(&[&common::yuv8_gray(), common::YUV10, common::YUV12]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let params = self.params;
@@ -107,6 +107,12 @@ impl VideoFilter for Unsharp {
             if params[kind(p)].amount != 0 {
                 mask |= 1 << p;
             }
+        }
+        let max = common::peak(frame.format);
+        if max > 255 {
+            super::map_deep(&mut frame, mask, |p, w, h, src| unsharp_deep(src, w, h, params[kind(p)], max));
+            out.push(frame);
+            return Ok(());
         }
         let tier = cpu::tier();
         map_planes(&mut frame, mask, &mut self.pool, |p, w, h, src, dst| {
@@ -248,6 +254,39 @@ impl Job<'_> {
         let _ = tier;
         self.band_portable(sc, bi, out)
     }
+}
+
+/// [`unsharp_plane`] for samples of up to `max`.
+fn unsharp_deep(src: &[u16], w: usize, h: usize, p: Param, max: i32) -> Vec<u16> {
+    let (kx, ky) = (binomial(2 * p.sx), binomial(2 * p.sy));
+    let bits = 2 * (p.sx + p.sy);
+    let mut across = vec![0u64; w * h];
+    across.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(sums, row)| {
+        for (k, c) in kx.iter().enumerate() {
+            for (x, a) in sums.iter_mut().enumerate() {
+                *a += *c as u64 * row[clamp_idx((x + k) as isize - p.sx as isize, w)] as u64;
+            }
+        }
+    });
+    let mut dst = vec![0u16; w * h];
+    dst.par_chunks_mut(w).enumerate().for_each_init(
+        || vec![0u64; w],
+        |acc, (y, row)| {
+            acc.fill(1 << (bits - 1));
+            for (k, c) in ky.iter().enumerate() {
+                let r = clamp_idx((y + k) as isize - p.sy as isize, h);
+                for (a, v) in acc.iter_mut().zip(&across[r * w..][..w]) {
+                    *a += *c as u64 * v;
+                }
+            }
+            for ((d, s), a) in row.iter_mut().zip(&src[y * w..]).zip(acc.iter()) {
+                let s = *s as i64;
+                let blur = (a >> bits) as i64;
+                *d = (s + (((s - blur) * p.amount as i64) >> 16)).clamp(0, max as i64) as u16;
+            }
+        },
+    );
+    dst
 }
 
 fn unsharp_plane(tier: Tier, src: &Plane, dst: &mut Plane, w: usize, h: usize, p: Param) {
