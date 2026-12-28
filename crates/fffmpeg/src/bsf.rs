@@ -842,16 +842,16 @@ mod tests {
         let sevens = [7u8; 4];
         assert_eq!(run("noise", &[&sevens])[0].data, [8, 16, 24, 32]);
         // a packet that is dropped counts one, one that is kept its bytes
-        let one = [0u8; 3];
-        let got: Vec<_> = run("noise=dropamount=5", &[&one; 9]).iter().map(|p| p.pts.unwrap() / 10).collect();
+        let one: &[u8] = &[0; 3];
+        let got: Vec<_> = run("noise=dropamount=5", &[one; 9]).iter().map(|p| p.pts.unwrap() / 10).collect();
         assert_eq!(got, [1, 2, 3, 5, 6, 7]);
-        assert_eq!(run("noise=drop=eq(n\\,1)", &[&one; 3]).len(), 2);
+        assert_eq!(run("noise=drop=eq(n\\,1)", &[one; 3]).len(), 2);
     }
 
     #[test]
     fn setts_expressions() {
-        let d = [0u8; 1];
-        let got = |spec: &str| -> Vec<_> { run(spec, &[&d; 3]).iter().map(|p| (p.pts, p.dts, p.duration)).collect() };
+        let d: &[u8] = &[0];
+        let got = |spec: &str| -> Vec<_> { run(spec, &[d; 3]).iter().map(|p| (p.pts, p.dts, p.duration)).collect() };
         assert_eq!(got("setts=ts=TS+5")[1], (Some(15), Some(15), 10));
         assert_eq!(got("setts=pts=N*2.5")[1], (Some(2), Some(10), 10));
         assert_eq!(
