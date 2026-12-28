@@ -397,26 +397,6 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             let rows = if end + 1 >= height { DONE } else { end + 1 };
             there[l] = self.refs[l][m.ref_idx[l] as usize].pic.wait(rows);
         }
-        // Rows of a picture are too far apart for the processor to see where this is going:
-        // ask for what comes after the first prediction while that is under way.
-        for (n, &l) in lists.iter().enumerate() {
-            let planes = self.ref_planes[l][m.ref_idx[l] as usize];
-            for c in (n == 0) as usize..3 {
-                let (sub, frac) = if c == 0 { (0, 2) } else { (1, 3) };
-                let (pw, ph) = self.pic.size[c];
-                let (first, end) = inter::rows((y >> sub) as i32, h >> sub, m.mv[l], c > 0, ph);
-                let left = (x >> sub) as i32 + (m.mv[l].x as i32 >> frac) - if c > 0 { 1 } else { 3 };
-                let left = left.clamp(0, pw as i32 - 1) as usize;
-                let line = 64 / std::mem::size_of::<P>();
-                // (the lines a row lies in)
-                let count = (left % line + (w >> sub) + 7).div_ceil(line);
-                for y in first..end {
-                    for k in 0..count {
-                        planes[c].prefetch(y * pw + left + k * line);
-                    }
-                }
-            }
-        }
         for c in 0..3 {
             let sub = (c > 0) as usize;
             let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;

@@ -283,8 +283,20 @@ fn predict<P: Pixel>(
     let target = match target {
         Target::Picture(dst, stride, None) if part == (0, 0) => {
             let rows = src[lead * s.stride + lead..].chunks(s.stride);
-            for (d, row) in dst.chunks_mut(stride).zip(rows).take(s.h) {
-                d[..s.w].copy_from_slice(&row[..s.w]);
+            let rows = dst.chunks_mut(stride).zip(rows).take(s.h);
+            // (copies of a fixed size need no call)
+            #[inline(always)]
+            fn copy<'a, P: Pixel, const W: usize>(rows: impl Iterator<Item = (&'a mut [P], &'a [P])>) {
+                for (d, s) in rows {
+                    *d.first_chunk_mut::<W>().expect("a row") = *s.first_chunk::<W>().expect("a row");
+                }
+            }
+            match s.w {
+                4 => copy::<P, 4>(rows),
+                8 => copy::<P, 8>(rows),
+                16 => copy::<P, 16>(rows),
+                32 => copy::<P, 32>(rows),
+                w => rows.for_each(|(d, s)| d[..w].copy_from_slice(&s[..w])),
             }
             return;
         }

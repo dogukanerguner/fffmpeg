@@ -1185,7 +1185,12 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let ones = if cu.lossless { [1, -1] } else { [scale(1, 16), scale(-1, 16)] };
         let flat = factors.is_none() || cu.lossless;
         let coeffs = &mut self.scratch.coeffs[..n * n];
-        coeffs.fill(0);
+        // (small ones without a call)
+        match log2 {
+            2 => coeffs[..16].fill(0),
+            3 => coeffs[..64].fill(0),
+            _ => coeffs.fill(0),
+        }
         // (copies that can stay in registers)
         let mut e = self.cabac.engine.local();
         let ctx = &mut self.cabac.ctx;
