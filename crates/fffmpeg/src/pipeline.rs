@@ -3307,8 +3307,8 @@ struct EncJob {
     vsync: crate::vsync::Mode,
     /// `-frame_drop_threshold`, 0 = not given.
     drop_threshold: f64,
-    /// `-enc_time_base` as a rational, when given.
-    enc_tb: Option<Rational>,
+    /// `-enc_time_base`, when it asks for something else than the default.
+    enc_tb: Option<EncTimeBase>,
     src_rate: Rational,
     sample_fmt_req: Option<SampleFormat>,
     ss_us: i64,
@@ -3329,6 +3329,33 @@ struct EncJob {
     shortest: bool,
     out_stop: Arc<AtomicI64>,
     reg: &'static Registry,
+}
+
+/// Where the time base of an encoder comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EncTimeBase {
+    Is(Rational),
+    /// The one of the frames that leave the filters.
+    Filter,
+}
+
+/// `-enc_time_base`: `demux` or -1 is the time base of the input stream, `filter` or -2 that
+/// of the filters, a positive number itself; everything else is the default.
+fn parse_encoder_time_base(value: &str, source: Option<Rational>) -> Option<Option<EncTimeBase>> {
+    let demux = source.filter(|r| r.is_valid()).map(EncTimeBase::Is);
+    match value.trim() {
+        "demux" => return Some(demux),
+        "filter" => return Some(Some(EncTimeBase::Filter)),
+        _ => {}
+    }
+    let r = Rational::parse(value)?;
+    Some(match r.num.signum() * r.den.signum() {
+        1 => Some(EncTimeBase::Is(r)),
+        0 => None,
+        _ if r.num.abs() == 1 => demux,
+        _ if r.num.abs() == 2 => Some(EncTimeBase::Filter),
+        _ => None,
+    })
 }
 
 impl EncJob {
@@ -3587,10 +3614,11 @@ fn create_encoder(
             p.color = v.color;
             p.bit_rate = job.bit_rate;
             let tb = match (job.enc_tb, known) {
-                (Some(tb), _) => tb,
-                (None, Some(r)) => r.inv(),
-                (None, None) if v.time_base.is_valid() => v.time_base,
-                (None, None) => rate.inv(),
+                (Some(EncTimeBase::Is(tb)), _) => tb,
+                (Some(EncTimeBase::Filter), _) if v.time_base.is_valid() => v.time_base,
+                (_, Some(r)) => r.inv(),
+                (_, None) if v.time_base.is_valid() => v.time_base,
+                (_, None) => rate.inv(),
             };
             st.link_rate = link_rate.unwrap_or(Rational::ZERO);
             st.vs = Some(crate::vsync::VideoSync::new(job.vsync).drop_below(job.drop_threshold));
@@ -4154,6 +4182,29 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// `-enc_time_base` for an output stream made from `src`.
+fn encoder_time_base(
+    o: &OutputPlan,
+    ident: StreamIdent,
+    name: &str,
+    index: usize,
+    src: Option<&Stream>,
+) -> Result<Option<EncTimeBase>> {
+    let Some(value) = o.fo.get_for("enc_time_base", ident) else { return Ok(None) };
+    let label = || crate::fail::ctx(&format!("{}ost#{}:{index}/{name}", ident.media.letter(), o.index));
+    let Some(tb) = parse_encoder_time_base(value, src.map(|s| s.time_base)) else {
+        return Err(Error::arg(format!("{} Invalid time base: {value}", label())));
+    };
+    if ident.media == MediaType::Audio
+        && matches!(tb, Some(EncTimeBase::Is(_)))
+        && Rational::parse(value).is_some_and(|r| r.as_f64() > 0.0)
+    {
+        log_warn!("{} -enc_time_base is not applied to audio: its time base is the sample rate", label());
+        return Ok(None);
+    }
+    Ok(tb)
 }
 
 /// `-fps_mode` for one video output stream, with ffmpeg's defaults: a constant rate when
@@ -5658,11 +5709,7 @@ fn run_plan(
                                 )),
                                 e => e,
                             })?,
-                        enc_tb: o
-                            .fo
-                            .get_for("enc_time_base", st.ident)
-                            .and_then(Rational::parse)
-                            .filter(|r| r.is_valid()),
+                        enc_tb: encoder_time_base(o, st.ident, enc.name, si, src)?,
                         src_rate: src.map(|s| s.clock_rate()).unwrap_or(Rational::ZERO),
                         sample_fmt_req,
                         ss_us: o.ss_us,
@@ -6294,6 +6341,24 @@ fn log_error_marker() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_time_bases() {
+        let src = Some(Rational::new(1, 12800));
+        let get = |v| parse_encoder_time_base(v, src);
+        let demux = Some(Some(EncTimeBase::Is(Rational::new(1, 12800))));
+        for v in ["demux", "-1", "-1/2", "-0.5"] {
+            assert_eq!(get(v), demux, "{v}");
+        }
+        for v in ["filter", "-2"] {
+            assert_eq!(get(v), Some(Some(EncTimeBase::Filter)), "{v}");
+        }
+        assert_eq!(get("1:100"), Some(Some(EncTimeBase::Is(Rational::new(1, 100)))));
+        assert_eq!(get("0"), Some(None));
+        assert_eq!(get("-3"), Some(None));
+        assert_eq!(get("abc"), None);
+        assert_eq!(parse_encoder_time_base("demux", None), Some(None));
+    }
 
     #[test]
     fn picture_queues_grow() {

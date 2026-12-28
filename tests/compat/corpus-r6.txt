@@ -236,7 +236,10 @@ ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,erosion=
 ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,inflate,deflate" -frames:v 5 -an -c:v rawvideo o.nut
 
 @r6-sepfields-10 [filters] exact:o.nut
-ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,separatefields,weave" -frames:v 5 -an -c:v rawvideo o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,separatefields" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-weave-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,weave" -frames:v 5 -an -c:v rawvideo o.nut
 
 @r6-interlace-10 [filters] exact:o.nut
 ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=yuv420p10le,interlace" -frames:v 5 -an -c:v rawvideo o.nut
@@ -525,3 +528,90 @@ ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,null,format=yuv
 
 @r6-conv-gray-gbrp12le [filters] exact:o.nut
 ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,null,format=gbrp12le" -frames:v 2 -an -c:v rawvideo o.nut
+
+@r6-psnr-10 [filters] stdout
+ffmpeg -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv420p10le,split[a][b];[b]boxblur=2[c];[c][a]psnr,metadata=print:key=lavfi.psnr.psnr_avg:file=-" -frames:v 5 -an -f null -
+
+@r6-ssim-10 [filters] stdout
+ffmpeg -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv422p10le,split[a][b];[b]boxblur=2[c];[c][a]ssim,metadata=print:key=lavfi.ssim.All:file=-" -frames:v 5 -an -f null -
+
+@r6-ssim-gbr [filters] stdout
+ffmpeg -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=gbrp12le,split[a][b];[b]boxblur=2[c];[c][a]ssim,metadata=print:key=lavfi.ssim.All:file=-" -frames:v 5 -an -f null -
+
+@r6-psnr-12 [filters] stdout
+ffmpeg -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv420p12le,split[a][b];[b]boxblur=2[c];[c][a]psnr,metadata=print:key=lavfi.psnr.psnr_avg:file=-" -frames:v 5 -an -f null -
+
+@r6-identity-10 [filters] stdout
+ffmpeg -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv420p10le,split[a][b];[b]boxblur=2[c];[c][a]identity,metadata=print:key=lavfi.identity.identity_avg:file=-" -frames:v 5 -an -f null -
+
+@r6-psnr-gray [filters] stdout
+ffmpeg -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=gray10le,split[a][b];[b]boxblur=2[c];[c][a]psnr,metadata=print:key=lavfi.psnr.psnr_avg:file=-" -frames:v 5 -an -f null -
+
+@r6-lut2-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv420p10le,split[a][b];[b]negate[c];[a][c]lut2=c0=(x+y)/2:c1=x*0.3+y*0.7:c2=y-x" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-lut2-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv422p12le,split[a][b];[b]negate[c];[a][c]lut2=c0=bdx*100+x/2" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-mix-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv420p10le,split[a][b];[b]negate[c];[a][c]mix=weights=1 3" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-xfade-gbr10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=gbrp10le,split[a][b];[b]negate[c];[a][c]xfade=duration=0.2:offset=0.1" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-xfade-yuva10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuva444p10le,split[a][b];[b]negate[c];[a][c]xfade=wipeleft:duration=0.2:offset=0.1" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-blend-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv420p10le,split[a][b];[b]negate[c];[a][c]blend=all_mode=softlight" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-blend-12 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=yuv422p12le,split[a][b];[b]negate[c];[a][c]blend=all_mode=glow:all_opacity=0.7" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-blend-gbr [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=gbrp10le,split[a][b];[b]negate[c];[a][c]blend=all_mode=difference" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-blend-rgb-ex [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=rgb24,split[a][b];[b]negate[c];[a][c]blend=all_expr=(A+B)/2" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-blend-rgb-c0 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -filter_complex "[0:v]scale=208:120,format=rgb24,split[a][b];[b]negate[c];[a][c]blend=c0_mode=screen:c1_mode=multiply" -frames:v 6 -an -c:v rawvideo o.nut
+
+@r6-siti-10 [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,siti" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-signalstats-gray [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,signalstats" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-noise-gray [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,lutyuv=y=val/2" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-hqdn3d-gray [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=gray,hqdn3d" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-swapuv-rgb [filters] exact:o.nut
+ffmpeg -y -v error -i $IN/src.mp4 -vf "scale=208:120,format=rgb24,swapuv" -frames:v 5 -an -c:v rawvideo o.nut
+
+@r6-enc-tb-demux [rate] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf settb=1/700 -enc_time_base demux -t 0.4 -an -c:v rawvideo -f framecrc - | grep -v software
+
+@r6-enc-tb-filter [rate] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf settb=1/700 -enc_time_base filter -t 0.4 -an -c:v rawvideo -f framecrc - | grep -v software
+
+@r6-enc-tb-m1 [rate] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf settb=1/700 -enc_time_base -1 -t 0.4 -an -c:v rawvideo -f framecrc - | grep -v software
+
+@r6-enc-tb-m2 [rate] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf settb=1/700 -enc_time_base -2 -t 0.4 -an -c:v rawvideo -f framecrc - | grep -v software
+
+@r6-seek2any-mkv [seek] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -c copy a.mkv; for s in 0.2 0.5 0.9 1.33 1.7; do ffmpeg -v error -seek2any 1 -ss $s -i a.mkv -c copy -copyinkf -f framecrc - | grep -v '^#'; done
+
+@r6-seek2any-mkv-video [seek] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -c copy a.mkv; for s in 0.2 0.5 0.9 1.33 1.7; do ffmpeg -v error -seek2any 1 -ss $s -i a.mkv -an -c copy -copyinkf -f framecrc - | grep -v '^#' | cut -d, -f5,6; done
+
+@r6-tta-mka [audio] exact:o.mka
+ffmpeg -y -v error -i $IN/audio.wav -t 1 -c:a tta o.mka
+
+@r6-tta-mka-in [audio] exact:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -t 2 -c:a tta a.mka; ffmpeg -y -v error -i a.mka o.wav

@@ -765,8 +765,9 @@ fn rotate_formats() -> Vec<PixelFormat> {
         .filter(|f| {
             let d = f.desc();
             match d.kind {
-                PixelKind::PlanarYuv => d.depth <= 12,
-                PixelKind::PlanarRgb | PixelKind::Gray => d.depth <= 12,
+                // (as in ffmpeg: no 4:2:2, planar RGB or gray with more than eight bits)
+                PixelKind::PlanarYuv => d.depth == 8 || (d.depth <= 12 && d.log2_cw == d.log2_ch),
+                PixelKind::PlanarRgb | PixelKind::Gray => d.depth == 8,
                 PixelKind::PackedRgb => d.depth == 8,
                 _ => false,
             }

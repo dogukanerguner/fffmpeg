@@ -146,7 +146,7 @@ impl VideoFilter for Lut {
             Mode::Yuv => common::fmts(yuv),
             Mode::Rgb => common::fmts(rgb),
             Mode::Any => {
-                let deep: &[&[PixelFormat]] = &[common::YUV10, common::YUV12, common::YUVA10];
+                let deep: &[&[PixelFormat]] = &[common::YUV10, common::YUV12, common::YUVA10, common::GRAY_DEEP];
                 common::fmts(&[&yuv[..3], rgb, deep].concat())
             }
         })
@@ -157,7 +157,9 @@ impl VideoFilter for Lut {
         let default = Expr::parse("clipval", VARS)?;
         for c in 0..4 {
             let unit = (1 << (fmt.desc().depth - 8)) as f64;
-            let top = common::peak(fmt) as f64;
+            let peak = common::peak(fmt) as f64;
+            // (of planar RGB and gray with more bits ffmpeg only uses the values up to white with eight)
+            let top = if fmt.is_yuv() { peak } else { 255.0 * unit };
             let (min, max) = match (limited, c) {
                 (true, 0) => (16.0 * unit, 235.0 * unit),
                 (true, 1) | (true, 2) => (16.0 * unit, 240.0 * unit),

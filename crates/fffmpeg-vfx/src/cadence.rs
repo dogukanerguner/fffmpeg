@@ -4,6 +4,7 @@
 use crate::common::{
     add, band_rows, by_depth, check_known, fmts, like, opt, opt_bool, opt_enum, opt_f64_range, opt_flags,
     opt_i64_range, par_bands, par_rows, planar, planar8, wrap, yuv8_gray, Sample, VideoFilter, YUV10, YUV12, YUV8,
+    YUVA10,
 };
 use fffmpeg_core::{
     rational::rescale, ColorMatrix, ColorRange, Error, Filter, LinkInfo, Options, PixelFormat, Rational, Registry,
@@ -171,7 +172,7 @@ fn make_tinterlace(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for TInterlace {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(fmts(&[&yuv8_gray(), YUV10, YUV12]))
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12, YUVA10]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         use Interlacing::*;
@@ -457,7 +458,7 @@ impl VideoFilter for FieldOrder {
         // lines are moved by one: no format whose chroma lines are shared by two of them
         use PixelFormat::*;
         let mut v = vec![Yuyv422, Uyvy422];
-        v.extend(planar8().into_iter().filter(|f| f.desc().log2_ch == 0));
+        v.extend(planar().into_iter().filter(|f| f.desc().log2_ch == 0));
         v.extend([Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr, Bgr0]);
         Some(v)
     }

@@ -425,13 +425,13 @@ fn render_bwdif<T: Sample>(
                 let down = if y + unit < h || y == 0 { y + 1 } else { y - 1 };
                 // At stream boundaries the interior uses the intra-only filter; rows whose
                 // outer taps would leave the picture go through the edge filter instead.
-                if intra && y >= 3 * unit && y + 3 * unit < h {
+                if intra && y >= 3 && y + 3 < h {
                     bwdif_intra(
                         drow,
                         row(cur, p, up, w),
                         row(cur, p, down, w),
-                        row(cur, p, y - 3, w),
-                        row(cur, p, y + 3, w),
+                        row(cur, p, if y >= 3 * unit { y - 3 } else { y + 1 }, w),
+                        row(cur, p, if y + 3 * unit < h { y + 3 } else { y - 1 }, w),
                         max,
                     );
                     continue;

@@ -317,6 +317,9 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         sws::doubled_rgb(src, &mut dst);
         return Ok(dst);
     }
+    if let Some(dst) = planar_rgb_words(src, dst_fmt) {
+        return Ok(dst);
+    }
     if same_matrix && takes_scaler(src, dst_fmt, &color) {
         if let Some(out) = sws::convert(src, dst_fmt, color) {
             return Ok(out);
@@ -371,6 +374,59 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
     Ok(dst)
 }
 
+/// Between planar RGB with 10 or 12 bits and packed RGB with 16: bits are dropped, or filled
+/// up with the highest ones.
+fn planar_rgb_words(src: &VideoFrame, format: PixelFormat) -> Option<VideoFrame> {
+    let deep = |f: PixelFormat| f.desc().kind == PixelKind::PlanarRgb && f.desc().depth > 8;
+    let packed = |f: PixelFormat| match f {
+        PixelFormat::Rgb48le => Some(3),
+        PixelFormat::Rgba64le => Some(4),
+        _ => None,
+    };
+    let (w, h) = (src.width, src.height);
+    // (planes in the order of the packed components)
+    const PLANES: [usize; 4] = [2, 0, 1, 3];
+    let mut dst = VideoFrame::for_overwrite(format, w, h);
+    dst.copy_props(src);
+    dst.color = resolve_dst_color(src, format, ColorInfo::UNSPECIFIED);
+    if let (true, Some(n)) = (deep(src.format), packed(format)) {
+        let bits = src.format.desc().depth as u32;
+        for (c, p) in PLANES.into_iter().enumerate().take(n) {
+            let stride = dst.planes[0].stride;
+            for (y, row) in dst.planes[0].data.chunks_mut(stride).take(h).enumerate() {
+                let out = row[2 * c..].chunks_mut(2 * n).take(w);
+                let Some(sp) = src.planes.get(p) else {
+                    out.for_each(|o| o[..2].fill(255));
+                    continue;
+                };
+                for (o, s) in out.zip(sp.data[y * sp.stride..].chunks_exact(2)) {
+                    let v = u16::from_le_bytes([s[0], s[1]]);
+                    o[..2].copy_from_slice(&(v << (16 - bits) | v >> (2 * bits - 16)).to_le_bytes());
+                }
+            }
+        }
+        return Some(dst);
+    }
+    if let (Some(n), true) = (packed(src.format), deep(format)) {
+        let down = 16 - format.desc().depth as u32;
+        for (c, p) in PLANES.into_iter().enumerate() {
+            let Some(dp) = dst.planes.get_mut(p) else { continue };
+            for (y, row) in dp.data.chunks_mut(dp.stride).take(h).enumerate() {
+                let from = src.planes[0].data[y * src.planes[0].stride..].chunks_exact(2).skip(c).step_by(n);
+                if c >= n {
+                    row.chunks_exact_mut(2).for_each(|o| o.copy_from_slice(&(u16::MAX >> down).to_le_bytes()));
+                    continue;
+                }
+                for (o, s) in row[..2 * w].chunks_exact_mut(2).zip(from) {
+                    o.copy_from_slice(&(u16::from_le_bytes([s[0], s[1]]) >> down).to_le_bytes());
+                }
+            }
+        }
+        return Some(dst);
+    }
+    None
+}
+
 /// Moves the samples to the top of their words; bits below the tenth stay.
 fn yuv420p_to_p010(src: &VideoFrame, dst: &mut VideoFrame) {
     let up = 16 - src.format.desc().depth as u32;
@@ -400,11 +456,9 @@ fn changes_depth(src: PixelFormat, dst: PixelFormat) -> bool {
         return true;
     }
     s.kind == d.kind
-        && (s.kind == PixelKind::PlanarYuv
-            || s.kind == PixelKind::PlanarRgb
-            || (s.kind == PixelKind::Gray && !s.alpha && !d.alpha))
+        && (s.kind == PixelKind::PlanarYuv || (s.kind == PixelKind::Gray && !s.alpha && !d.alpha))
         && (s.log2_cw, s.log2_ch) == (d.log2_cw, d.log2_ch)
-        && (s.planes == d.planes || (s.planes < d.planes && d.depth == 8))
+        && (s.planes == d.planes || s.planes > d.planes || d.depth == 8 || s.depth > d.depth)
         && s.depth != d.depth
         && (s.depth.max(d.depth) < 16 || s.depth > d.depth)
 }
@@ -421,12 +475,17 @@ fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
     let (s, d) = (if semi { 10 } else { src.format.desc().depth as u32 }, dst.format.desc().depth as u32);
     let pixels = src.width * src.height;
     if let Some(alpha) = dst.planes.get_mut(src.planes.len()) {
-        alpha.data.fill(255);
+        if d == 8 {
+            alpha.data.fill(255);
+        } else {
+            let opaque = ((1u16 << d) - 1).to_le_bytes();
+            alpha.data.chunks_exact_mut(2).for_each(|o| o.copy_from_slice(&opaque));
+        }
     }
     for (i, (sp, dp)) in src.planes.iter().zip(&mut dst.planes).enumerate() {
         let (w, h) = (src.format.plane_width(i, src.width), src.format.plane_height(i, src.height));
         // (white is all ones in both, with full range)
-        let full = src.color.is_full() && i == 0;
+        let full = (src.color.is_full() && i == 0) || i == 3 || src.format.is_gray();
         // (interleaved chroma: both parts of every pair)
         let w = if semi && i == 1 { 2 * w } else { w };
         let (wide_src, wide_dst) = (1 + (s > 8) as usize, 1 + (d > 8) as usize);

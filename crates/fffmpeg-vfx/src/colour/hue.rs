@@ -99,7 +99,7 @@ fn rotate_row(tier: Tier, u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
 
 impl VideoFilter for Hue {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10]))
+        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10, common::YUVA10]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.rate =

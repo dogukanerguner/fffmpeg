@@ -280,6 +280,11 @@ impl BitReader<'_> {
         self.n -= n;
         Ok(v as u32)
     }
+    /// Nothing is left but less than a byte of zeros.
+    fn at_padding(&mut self) -> bool {
+        self.fill();
+        self.n < 8 && self.acc == 0
+    }
     /// The number of ones in front of the next zero.
     fn ones(&mut self) -> Result<u32> {
         let mut total = 0;
@@ -320,16 +325,38 @@ fn encode_frame(planes: &[Vec<i32>], bits: u16) -> Vec<u8> {
     d
 }
 
-fn decode_frame(data: &[u8], channels: usize, bits: u16, samples: usize) -> Result<Vec<Vec<i32>>> {
+/// `least`: the length is not known exactly (Matroska rounds it to milliseconds). The frame
+/// has this many samples or more, up to `samples`, and ends with its data. The zeros that fill
+/// the last byte can look like samples: `about`, the length by the header, decides then.
+fn decode_frame(
+    data: &[u8],
+    channels: usize,
+    bits: u16,
+    samples: usize,
+    least: Option<usize>,
+    about: usize,
+) -> Result<Vec<Vec<i32>>> {
     let mut chans: Vec<Channel> = (0..channels).map(|_| Channel::new(bits)).collect();
     let mut r = BitReader { data, acc: 0, n: 0 };
     // (a sample takes a bit at least: no memory for more than there can be)
     let samples = samples.min(data.len().saturating_mul(8) / channels.max(1) + 1);
     let mut out = vec![Vec::with_capacity(samples); channels];
     let mut row = vec![0i32; channels];
-    for _ in 0..samples {
+    let mut may_end = None;
+    for i in 0..samples {
+        if may_end.is_none() && least.is_some_and(|n| i >= n) && r.at_padding() {
+            may_end = Some(i);
+        }
+        let mut whole = Ok(());
         for (v, ch) in row.iter_mut().zip(&mut chans) {
-            *v = ch.decode(&mut r)?;
+            match ch.decode(&mut r) {
+                Ok(x) => *v = x,
+                Err(e) => whole = Err(e),
+            }
+        }
+        match whole {
+            Err(_) if may_end.is_some() => break,
+            r => r?,
         }
         if channels > 1 {
             row[channels - 1] = row[channels - 1].wrapping_add(row[channels - 2] / 2);
@@ -340,6 +367,10 @@ fn decode_frame(data: &[u8], channels: usize, bits: u16, samples: usize) -> Resu
         for (o, v) in out.iter_mut().zip(&row) {
             o.push(*v);
         }
+    }
+    if let Some(first) = may_end {
+        let n = about.clamp(first, out[0].len());
+        out.iter_mut().for_each(|o| o.truncate(n));
     }
     Ok(out)
 }
@@ -482,10 +513,24 @@ impl Decoder for TtaDecoder {
         }
         let rate = Rational::new(1, f.rate as i64);
         let mut samples = f.frame_len();
+        let mut least = None;
         if packet.duration > 0 && packet.time_base.is_valid() {
-            samples = samples.min(rescale(packet.duration, packet.time_base, rate).max(1) as usize);
+            let given = rescale(packet.duration, packet.time_base, rate).max(1) as usize;
+            // two ticks: the times of both ends are rounded
+            let play = rescale(2, packet.time_base, rate).max(0) as usize;
+            if play > 2 {
+                least = Some(given.saturating_sub(play));
+            } else {
+                samples = samples.min(given);
+            }
+        } else {
+            least = Some(0);
         }
-        let planes = decode_frame(data, f.channels as usize, f.bits, samples)?;
+        let about = match f.samples as usize % f.frame_len() {
+            0 => f.frame_len(),
+            n => n,
+        };
+        let planes = decode_frame(data, f.channels as usize, f.bits, samples, least, about)?;
         let n = planes[0].len();
         let data = match f.bits {
             8 => AudioData::U8(planes.iter().map(|p| p.iter().map(|v| (v + 128) as u8).collect()).collect()),
@@ -685,8 +730,10 @@ mod tests {
         for (channels, bits) in [(1, 8), (1, 16), (2, 16), (2, 24), (6, 16), (3, 24)] {
             let planes: Vec<Vec<i32>> = (0..channels).map(|c| noise(3000, bits, c as u32 + 7)).collect();
             let d = encode_frame(&planes, bits);
-            assert!(decode_frame(&d[..d.len() - 4], channels, bits, 3000).unwrap() == planes, "{channels} {bits}");
-            assert!(decode_frame(&d[..d.len() / 2], channels, bits, 3000).is_err());
+            let body = &d[..d.len() - 4];
+            assert!(decode_frame(body, channels, bits, 3000, None, 0).unwrap() == planes, "{channels} {bits}");
+            assert!(decode_frame(body, channels, bits, 9000, Some(2950), 3000).unwrap() == planes, "{channels} {bits}");
+            assert!(decode_frame(&d[..d.len() / 2], channels, bits, 3000, None, 0).is_err());
         }
         // silence takes next to nothing
         assert!(encode_frame(&[vec![0; 5000]], 16).len() < 1000);

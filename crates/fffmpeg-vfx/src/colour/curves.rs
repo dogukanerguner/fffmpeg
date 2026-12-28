@@ -255,6 +255,7 @@ impl VideoFilter for Curves {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::clip;
     use crate::testutil::*;
 
     #[test]

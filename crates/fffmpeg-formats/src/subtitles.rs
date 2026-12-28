@@ -491,7 +491,12 @@ struct Run {
     end: usize,
     /// 1 bold, 2 italic, 4 underlined.
     face: u8,
+    /// In points.
+    size: u8,
 }
+
+/// The font size of the sample descriptions ffmpeg and we write.
+const TX3G_SIZE: u8 = 16;
 
 /// The style runs of a timed text sample (3GPP TS 26.245, 5.17.1.1): `boxes` is what
 /// follows the text.
@@ -504,7 +509,7 @@ fn parse_styl(mut boxes: &[u8]) -> Vec<Run> {
             for e in body[2..].chunks_exact(12).take(u16::from_be_bytes([body[0], body[1]]) as usize) {
                 let at = |i: usize| u16::from_be_bytes([e[i], e[i + 1]]) as usize;
                 if at(0) < at(2) {
-                    runs.push(Run { start: at(0), end: at(2), face: e[6] });
+                    runs.push(Run { start: at(0), end: at(2), face: e[6], size: e[7] });
                 }
             }
         }
@@ -525,7 +530,7 @@ fn push_styled(out: &mut Vec<Piece>, text: &str, runs: &[Run]) {
         *at = (*at).max(to);
         head
     };
-    for r in runs.iter().filter(|r| r.face & 7 != 0) {
+    for r in runs.iter().filter(|r| r.face & 7 != 0 || r.size != TX3G_SIZE) {
         if r.start < at {
             continue;
         }
@@ -535,16 +540,19 @@ fn push_styled(out: &mut Vec<Piece>, text: &str, runs: &[Run]) {
                 out.push(piece);
             }
         }
+        if r.size != TX3G_SIZE {
+            out.push(Piece::Size(Some(r.size.into())));
+        }
         push_lines(out, take(r.end, &mut at));
         out.push(Piece::Reset);
     }
     push_lines(out, take(usize::MAX, &mut at));
 }
 
-/// The `styl` box for the bold, italic and underlined parts of a cue, if it has any.
+/// The `styl` box for the bold, italic, underlined and larger or smaller parts of a cue, if it has any.
 fn render_styl(pieces: &[Piece]) -> Vec<u8> {
     let mut runs: Vec<Run> = Vec::new();
-    let (mut face, mut at) = (0u8, 0usize);
+    let (mut face, mut size, mut at) = (0u8, TX3G_SIZE, 0usize);
     let set = |face: &mut u8, bit: u8, on: bool| *face = if on { *face | bit } else { *face & !bit };
     for p in pieces {
         let n = match p {
@@ -560,18 +568,22 @@ fn render_styl(pieces: &[Piece]) -> Vec<u8> {
                 set(&mut face, 4, *on);
                 0
             }
+            Piece::Size(n) => {
+                size = n.map_or(TX3G_SIZE, |n| n.clamp(0, 255) as u8);
+                0
+            }
             Piece::Reset => {
-                face = 0;
+                (face, size) = (0, TX3G_SIZE);
                 0
             }
             Piece::Newline => 1,
             Piece::Text(t) => t.chars().count(),
             _ => 0,
         };
-        if n > 0 && face != 0 {
-            match runs.last_mut().filter(|r| r.end == at && r.face == face) {
+        if n > 0 && (face != 0 || size != TX3G_SIZE) {
+            match runs.last_mut().filter(|r| r.end == at && (r.face, r.size) == (face, size)) {
                 Some(r) => r.end += n,
-                None => runs.push(Run { start: at, end: at + n, face }),
+                None => runs.push(Run { start: at, end: at + n, face, size }),
             }
         }
         at += n;
@@ -587,8 +599,8 @@ fn render_styl(pieces: &[Piece]) -> Vec<u8> {
     for r in &runs {
         b.extend_from_slice(&(r.start as u16).to_be_bytes());
         b.extend_from_slice(&(r.end as u16).to_be_bytes());
-        // font 1 in 16 points and white, the defaults of the sample description
-        b.extend_from_slice(&[0, 1, r.face, 16, 255, 255, 255, 255]);
+        // font 1 in white, the defaults of the sample description
+        b.extend_from_slice(&[0, 1, r.face, r.size, 255, 255, 255, 255]);
     }
     b
 }

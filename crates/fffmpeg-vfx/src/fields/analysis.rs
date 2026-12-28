@@ -3,8 +3,8 @@
 //! Each filter builds its log line with a plain function / method (unit-testable) and
 //! prints it through `fffmpeg_core::flog` (`[Parsed_<name>_<n> @ 0x…]` prefix, `-loglevel`).
 use crate::common::{
-    by_depth, check_known, fmts, opt_bool, opt_f64_range, opt_i64_range, peak, yuv8_gray, Sample, VideoFilter, YUV10,
-    YUV12,
+    by_depth, check_known, fmts, opt_bool, opt_f64_range, opt_i64_range, peak, yuv8_gray, Sample, VideoFilter,
+    GRAY_DEEP, YUV10, YUV12, YUVA10,
 };
 use fffmpeg_core::flog;
 use fffmpeg_core::frame::meta_set;
@@ -372,7 +372,7 @@ fn count_dark<T: Sample>(f: &VideoFrame, th: T) -> u64 {
 
 impl VideoFilter for BlackDetect {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(fmts(&[&yuv8_gray(), YUV10, YUV12]))
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12, YUVA10, GRAY_DEEP]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.tb = input.time_base;

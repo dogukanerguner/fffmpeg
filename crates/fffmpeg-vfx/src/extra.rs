@@ -4,7 +4,7 @@
 //! `inflate`, `deflate`, `separatefields`, `weave`, `doubleweave`.
 use crate::common::{
     add, add_sig, by_depth, check_frame, check_known, fmts, like, normalize_planes, opt, opt_bool, opt_enum,
-    opt_f64_range, opt_i64_range, par_rows, peak, planar8, wrap, Sample, VideoFilter, GBR8, GBR_DEEP, YUV10, YUV12,
+    opt_f64_range, opt_i64_range, par_rows, peak, planar, wrap, Sample, VideoFilter, GBR8, GBR_DEEP, YUV10, YUV12,
     YUV8, YUVA10, YUVA8,
 };
 use fffmpeg_core::{
@@ -21,17 +21,6 @@ fn dims(f: &VideoFrame, p: usize) -> (usize, usize) {
     (f.format.plane_width(p, f.width), f.format.plane_height(p, f.height))
 }
 
-fn all_planar() -> Vec<PixelFormat> {
-    let mut v = planar8();
-    for f in [PixelFormat::Gray8, PixelFormat::Gbrp, PixelFormat::Gbrap] {
-        if !v.contains(&f) {
-            v.push(f);
-        }
-    }
-    v.extend(fmts(&[YUV10, YUV12]));
-    v
-}
-
 // ---------------------------------------------------------------------------------------
 // swapuv / shuffleplanes
 // ---------------------------------------------------------------------------------------
@@ -45,7 +34,8 @@ impl VideoFilter for ShufflePlanes {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         // a plane that is asked for has to exist: `map3` is 3 unless it is given
         let four = self.name == "shuffleplanes" && self.map.contains(&3);
-        Some(all_planar().into_iter().filter(|f| !four || f.desc().planes == 4).collect())
+        let yuv = self.name == "swapuv";
+        Some(planar().into_iter().filter(|f| if yuv { f.is_yuv() } else { !four || f.desc().planes == 4 }).collect())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let fmt = input.pix_fmt;
@@ -164,7 +154,7 @@ fn make_tmix(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for TMix {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         if self
@@ -235,7 +225,7 @@ struct LagFun {
 
 impl VideoFilter for LagFun {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let shape = (frame.format, frame.width, frame.height);
@@ -503,7 +493,7 @@ impl Filter for MaskedMerge {
         vec![MediaType::Video]
     }
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
-        Some(all_planar())
+        Some(planar())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         if inputs.len() != self.inputs {
@@ -627,7 +617,7 @@ const NEIGHBOURS: [(i64, i64); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1)
 
 impl VideoFilter for Neighbor {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let mut o = like(&frame);
@@ -749,7 +739,7 @@ struct SeparateFields {
 
 impl VideoFilter for SeparateFields {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let fmt = input.pix_fmt;
@@ -834,7 +824,7 @@ impl Weave {
 
 impl VideoFilter for Weave {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let mut o = input.clone();
@@ -887,7 +877,7 @@ struct Interlace {
 
 impl VideoFilter for Interlace {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let mut o = input.clone();

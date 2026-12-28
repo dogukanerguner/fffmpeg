@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- Encoders for E-AC-3, WavPack, G.722 and SBC (the last two write ffmpeg's bytes), decoders for WavPack, G.722 and SBC, and
+  their file formats. TTA in Matroska, read and written.
+- **Filters with 10 and 12 bits per sample.** The blur, colour, deinterlace, field, keying, denoise and analysis filters keep
+  `yuv420p10le` and its relatives, where they went through 8 bits before; `overlay` composes in 10 bits
+  (`format=yuv420p10`, `yuv422p10`, `yuv444p10`, `auto`), and `psnr`, `ssim` and `identity` measure all bits.
+- Pixel formats `yuva420p10le`, `yuva422p10le`, `yuva444p10le`, `gray10le`, `gray12le`, `gbrp10le`, `gbrp12le`, `gbrap10le`
+  and `gbrap12le`, with the scaler and the conversions to and from the others.
+- The filters `colorspace`, `deband`, `hqx`, `xbr`, `super2xsai`, `photosensitivity`, `random`, `replaygain`, `drmeter`,
+  `speechnorm`, `deesser`, `asubboost` and `anlmdn`.
+- `-enc_time_base demux`, `filter`, `-1` and `-2`: `-1` was taken for a time base and left a file with one picture.
+- MP3 files of different sample rates put one behind the other are read to the end; only the first one was heard.
+- `-seek2any` for Matroska and WebM. Font sizes in `mov_text` are read and written.
+- `swapuv` on RGB pictures works on their chroma (it swapped blue and red), blend expressions and modes per component work on
+  RGB pictures, and `siti`, `signalstats` and ten other filters take gray pictures with their full range, as ffmpeg's do.
+- `rotate=ow=rotw(…)` gives ffmpeg's size where it is odd.
+
 ## 0.5.1 — 2026-12-28
 
 - `libfffh264` codes fades and flashes with explicit weighted prediction in P pictures, from `superfast` on (`-weightp 0`
@@ -44,7 +62,6 @@
 - `-itsscale` counts from the start of the file, and `-copyts -start_at_zero` from the first of the streams that are used.
 - `fffprobe -safe 0` no longer complains about "Unsafe file name".
 - The filters `identity`, `entropy`, `siti` and `bitplanenoise`; VOC files and True Audio (`tta`), read and written.
-- Encoders for E-AC-3, G.722 and SBC (both with ffmpeg's bytes) and WavPack, decoders for the last three, and their file formats.
 - `-seek2any` for MP4 and MOV. The last frame of an MP3 or MP2 file that was cut off is decoded as far as it goes.
 - `srt://`: rendezvous (`mode=rendezvous`), AES-GCM (`cryptomode=gcm`), several receivers at once from one listener
   (`max_callers`); `sndbuf` and `lossmaxttl` do what they say; everything arrives before a sender hangs up, however

@@ -72,7 +72,7 @@ impl VideoFilter for Deband {
         if self.coupling {
             return Some(vec![Yuv444p, Yuva444p, Gbrp, Gbrap, Yuv444p10le, Yuv444p12le]);
         }
-        Some(fmts(&[YUV8, YUVA8, &[Gray8], GBR8, YUV10, YUV12]))
+        Some(fmts(&[YUV8, YUVA8, &[Gray8], GBR8, YUVA10, YUV12, GRAY_DEEP, GBR_DEEP]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let (range, direction) = (self.range, self.direction);

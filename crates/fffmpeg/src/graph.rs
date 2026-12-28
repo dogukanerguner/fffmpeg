@@ -573,6 +573,23 @@ fn overlay_logo_format(main: PixelFormat) -> PixelFormat {
     }
 }
 
+/// Filters without a path for gray in ffmpeg that name the full range formats (`yuvj444p`)
+/// among theirs: they get gray pictures as YUV with that range.
+const FULL_GRAY: &[&str] = &[
+    "chromashift",
+    "colorize",
+    "framerate",
+    "hqdn3d",
+    "lutyuv",
+    "monochrome",
+    "mpdecimate",
+    "noise",
+    "signalstats",
+    "siti",
+    "swapuv",
+    "unsharp",
+];
+
 /// Pick the accepted pixel format that loses the least information.
 pub fn choose_pix_fmt(src: PixelFormat, accepted: &[PixelFormat]) -> PixelFormat {
     if accepted.is_empty() || accepted.contains(&src) {
@@ -1082,7 +1099,14 @@ impl Graph {
     /// The formats that input `pad` of node `n` takes for pictures in `have`.
     fn node_accepts(&self, n: usize, pad: usize, have: PixelFormat) -> Option<Vec<PixelFormat>> {
         let node = &self.nodes[n];
-        let accept = node.filter.accepted_pix_fmts(pad)?;
+        let mut accept = node.filter.accepted_pix_fmts(pad)?;
+        if have.is_gray() && FULL_GRAY.contains(&&*node.name) {
+            accept.retain(|f| !f.is_gray());
+        }
+        if node.name == "siti" && have.desc().log2_cw == 0 {
+            // (4:4:4, gray and RGB alike)
+            accept.retain(|f| f.desc().log2_ch == 1);
+        }
         if node.name != "overlay" || node.in_media.len() != 2 {
             return Some(accept);
         }
@@ -1169,7 +1193,16 @@ impl Graph {
                 self.nodes[n].fed[pad] = Some(info.clone());
                 if info.media == MediaType::Video {
                     if let Some(acc) = self.node_accepts(n, pad, info.pix_fmt) {
+                        let gray = info.pix_fmt.is_gray();
                         info.pix_fmt = choose_pix_fmt(info.pix_fmt, &acc);
+                        if gray
+                            && info.pix_fmt.is_yuv()
+                            && info.pix_fmt.desc().depth == 8
+                            && FULL_GRAY.contains(&&*self.nodes[n].name)
+                        {
+                            info.color.range = ColorRange::Full;
+                            self.nodes[n].in_range[pad] = Some(ColorRange::Full);
+                        }
                     }
                 }
                 self.nodes[n].in_info[pad] = Some(info);

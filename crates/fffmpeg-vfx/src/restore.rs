@@ -582,7 +582,12 @@ impl VideoFilter for Vibrance {
             std::array::from_fn(|i| {
                 let a = amount[i];
                 let k = 1.0 + a * (1.0 + a.signum() * sat);
-                ((l + (c[i] - l) * k) * max).round_ties_even().clamp(0.0, max) as i32
+                {
+                    let v = (l + (c[i] - l) * k) * max;
+                    // (more than eight bits are rounded down)
+                    let v = if max > 255.0 { v.trunc() } else { v.round_ties_even() };
+                    v.clamp(0.0, max) as i32
+                }
             })
         };
         if max > 255.0 {

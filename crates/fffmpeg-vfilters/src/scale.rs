@@ -749,6 +749,15 @@ mod tests {
                     assert!(o.to_packed_bytes().chunks_exact(want.len()).all(|p| p == want), "{fmt} {flags}");
                     continue;
                 }
+                if matches!(fmt, PixelFormat::Gbrp12le | PixelFormat::Gbrap12le) {
+                    // the same: ffmpeg 8.1.2 makes 802 of a blue of 803, whatever the kernel
+                    let px = [1606u16, 802, 3212, 4095];
+                    for (plane, v) in o.planes.iter().zip(px) {
+                        let row = &plane.data[..2 * 50];
+                        assert!(row.chunks_exact(2).all(|p| p == v.to_le_bytes()), "{fmt} {flags} {v}");
+                    }
+                    continue;
+                }
                 assert!(o.to_packed_bytes() == want.to_packed_bytes(), "{fmt} {flags}");
             }
         }

@@ -1449,9 +1449,20 @@ struct BlendParams {
 }
 
 impl BlendParams {
+    /// Packed pixels only where all components are treated alike; the others are blended in
+    /// planar formats, as everything is in ffmpeg.
+    fn formats(&self) -> Vec<PixelFormat> {
+        let alike = self.exprs.iter().all(|e| e.is_none())
+            && self.modes.windows(2).all(|m| m[0] == m[1])
+            && self.opacity.windows(2).all(|o| o[0] == o[1]);
+        let mut formats = blend_formats();
+        formats.retain(|f| alike || !matches!(f.desc().kind, PixelKind::PackedRgb | PixelKind::PackedYuv));
+        formats
+    }
+
     fn configure(&mut self, fmt: PixelFormat, name: &str) -> Result<()> {
         let planes = fmt.desc().planes as usize;
-        if self.exprs.iter().any(|e| e.is_some()) && planes == 1 && fmt != PixelFormat::Gray8 {
+        if self.exprs.iter().any(|e| e.is_some()) && planes == 1 && !fmt.is_gray() {
             return Err(Error::unsupported(format!("{name}: expressions need a planar pixel format (got {fmt})")));
         }
         // Packed formats have one plane holding every component: one mode for all.
@@ -1591,11 +1602,11 @@ pub fn make_tblend(o: &Options) -> Result<Box<dyn Filter>> {
 impl Filter for TBlend {
     crate::geom::one_in_one_out!();
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
-        Some(blend_formats())
+        Some(self.params.formats())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let a = inputs.first().ok_or_else(|| Error::arg("tblend: needs an input"))?;
-        if !blend_formats().contains(&a.pix_fmt) {
+        if !self.params.formats().contains(&a.pix_fmt) {
             return Err(Error::unsupported(format!("tblend: unsupported pixel format {}", a.pix_fmt)));
         }
         self.params.configure(a.pix_fmt, "tblend")?;
@@ -1676,7 +1687,7 @@ impl Filter for Blend {
         vec![MediaType::Video]
     }
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
-        Some(blend_formats())
+        Some(self.params.formats())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         if inputs.len() != 2 {
@@ -1689,7 +1700,7 @@ impl Filter for Blend {
                 a.width, a.height, b.width, b.height
             )));
         }
-        if !blend_formats().contains(&a.pix_fmt) {
+        if !self.params.formats().contains(&a.pix_fmt) {
             return Err(Error::unsupported(format!("blend: unsupported pixel format {}", a.pix_fmt)));
         }
         self.format = a.pix_fmt;

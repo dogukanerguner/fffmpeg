@@ -1,7 +1,9 @@
 //! `bbox` (bounding box of the non-black pixels of every frame) and `vfrdet` (variable
 //! frame rate detection). Both pass the frames through and report in the log.
 use super::analysis::time_str;
-use crate::common::{by_depth, check_known, fmts, opt_i64_range, yuv8_gray, Sample, VideoFilter, YUV10, YUV12};
+use crate::common::{
+    by_depth, check_known, fmts, opt_i64_range, yuv8_gray, Sample, VideoFilter, GRAY_DEEP, YUV10, YUV12, YUVA10,
+};
 use fffmpeg_core::flog;
 use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::rational::ts_to_secs;
@@ -50,7 +52,7 @@ impl BBox {
 
 impl VideoFilter for BBox {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(fmts(&[&yuv8_gray(), YUV10, YUV12]))
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12, YUVA10, GRAY_DEEP]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let pts = frame.pts.unwrap_or(self.n);

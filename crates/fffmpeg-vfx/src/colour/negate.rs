@@ -40,6 +40,9 @@ impl VideoFilter for Negate {
             common::GBR8,
             common::YUV10,
             common::YUV12,
+            common::YUVA10,
+            common::GRAY_DEEP,
+            common::GBR_DEEP,
         ]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
