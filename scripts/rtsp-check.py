@@ -41,7 +41,8 @@ for kind in "va":
     same = sum(1 for i, (_, h) in enumerate(run) if start + i < len(s) and s[start + i][1] == h)
     known = sum(1 for _, h in run if h in at)
     holes = sum(1 for a, b in zip(run, run[1:]) if not 0.4 * step < b[0] - a[0] < 1.6 * step)
-    delay[kind] = run[0][0] - s[start][0]
+    # (at the end: ffmpeg starts without the clock of the sender and jumps later)
+    delay[kind] = next((t - s[at[h]][0] for t, h in reversed(run) if h in at), 0)
     say.append(f"{kind} {len(g)} ({known if lossy else same} right, from {start}, {holes} holes)")
     if len(g) < (secs - 1.5) / step * (0.5 if lossy else 1):
         bad.append(f"{kind}: too few")

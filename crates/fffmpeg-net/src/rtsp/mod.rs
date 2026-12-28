@@ -264,6 +264,8 @@ struct Live {
     ready: VecDeque<Packet>,
     heard: Instant,
     over: bool,
+    /// The first packets have been handed out.
+    running: bool,
 }
 
 /// Seconds between two NTP times.
@@ -475,6 +477,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
         ready: VecDeque::new(),
         heard: now,
         over: false,
+        running: false,
     };
     Ok(Opened { live, params, title: session.name })
 }
@@ -573,16 +576,17 @@ impl Live {
             let t = &mut self.tracks[i];
             let shift = base + ntp_seconds(n, ntp) - a;
             let off = shift - t.shift as f64 / t.clock as f64;
-            // Small differences are the inaccuracy of the reports; an absurd one is a server
-            // whose streams have different clocks.
-            // A stream that runs is only moved when two reports in a row say so.
-            let far = off.abs() >= if t.synced { 0.04 } else { 0.001 } && off.abs() < 30.0;
+            // Small differences are the inaccuracy of the reports, and not worth a hole in a
+            // stream that runs already; an absurd one is a server whose streams have different
+            // clocks. After the first report, two in a row have to say so.
+            let far = off.abs() >= if self.running { 0.04 } else { 0.001 } && off.abs() < 30.0;
             if far && t.synced && !std::mem::replace(&mut t.astray, true) {
                 continue;
             }
             t.astray = false;
             if far {
-                verbose!("rtsp: stream {i} moved by {:.1} ms", off * 1000.0);
+                let after = self.playing.elapsed().as_secs_f64();
+                verbose!("rtsp: stream {i} moved by {:.1} ms after {after:.1} s", off * 1000.0);
                 t.shift = (shift * t.clock as f64).round() as i64;
             }
             t.synced = true;
@@ -832,6 +836,7 @@ impl Demuxer for Rtsp {
     fn read_packet(&mut self) -> Result<Packet> {
         loop {
             if let Some(mut p) = self.live.ready.pop_front() {
+                self.live.running = true;
                 let t = &mut self.live.tracks[p.stream_index];
                 p.pts = p.pts.map(|v| v + t.shift);
                 if self.streams[p.stream_index].media_type() == MediaType::Audio {

@@ -172,9 +172,9 @@ P
     kill $g; wait $g 2> /dev/null ;;
   live555)
     mkdir -p files && cp h264-aac.mkv h264-opus.mkv files/
-    # (Ubuntu has no package of it any more)
-    docker run -d --name rtsp-live555 --network host -v "$W/files:/files:ro" -w /files debian:11 \
-      sh -c "apt-get -qq update && apt-get -qq install -y livemedia-utils && exec live555MediaServer" > /dev/null
+    # (Ubuntu and Debian have no package of it any more)
+    docker run -d --name rtsp-live555 --network host -v "$W/files:/files:ro" -w /files alpine:latest \
+      sh -c "apk add -q live-media-utils && exec live555MediaServer" > /dev/null
     for _ in $(seq 60); do docker logs rtsp-live555 > live555.log 2>&1; grep -q rtsp:// live555.log && break; sleep 2; done
     grep -q rtsp:// live555.log || { say "ok   (skipped: live555 does not start: $(tail -1 live555.log))"; docker rm -f rtsp-live555 > /dev/null; continue; }
     u=$(grep -oE 'rtsp://[^ <]*/' live555.log | head -1); say "     serves at ${u:=rtsp://127.0.0.1:8554/}"
