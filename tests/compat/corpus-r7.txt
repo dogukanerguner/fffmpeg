@@ -230,3 +230,54 @@ ffmpeg -y -v error -i $IN/src.mp4 -frames:v 1 -pix_fmt pal8 o.png
 
 @r7-pal8-gif [gif] exact:out.gif
 ffmpeg -y -v error -i $IN/src.mp4 -t 0.5 -vf scale=200:-2,format=pal8 out.gif
+
+@r7-ffv1-gray10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gray10le -c:v ffv1 out.mkv
+
+@r7-ffv1-gray12le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gray12le -c:v ffv1 out.mkv
+
+@r7-ffv1-yuva420p10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=yuva420p10le -c:v ffv1 out.mkv
+
+@r7-ffv1-yuva422p10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=yuva422p10le -c:v ffv1 out.mkv
+
+@r7-ffv1-yuva444p10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=yuva444p10le -c:v ffv1 out.mkv
+
+@r7-ffv1-gbrp10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrp10le -c:v ffv1 out.mkv
+
+@r7-ffv1-gbrp12le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrp12le -c:v ffv1 out.mkv
+
+@r7-ffv1-gbrap10le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrap10le -c:v ffv1 out.mkv
+
+@r7-ffv1-gbrap12le [ffv1] exact:out.mkv
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrap12le -c:v ffv1 out.mkv
+
+@r7-ffv1-read-gray10le [ffv1] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gray10le -c:v ffv1 -coder 1 -context 1 in.mkv && ffmpeg -v error -i in.mkv -f framemd5 - | grep -v '^#software'
+
+@r7-ffv1-read-yuva444p10le [ffv1] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=yuva444p10le -c:v ffv1 -coder 1 -context 1 in.mkv && ffmpeg -v error -i in.mkv -f framemd5 - | grep -v '^#software'
+
+@r7-ffv1-read-gbrp12le [ffv1] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrp12le -c:v ffv1 -coder 1 -context 1 in.mkv && ffmpeg -v error -i in.mkv -f framemd5 - | grep -v '^#software'
+
+@r7-ffv1-read-gbrap10le [ffv1] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=322x182:r=10 -frames:v 6 -vf format=gbrap10le -c:v ffv1 -coder 1 -context 1 in.mkv && ffmpeg -v error -i in.mkv -f framemd5 - | grep -v '^#software'
+
+@r7-colorkey-16 [filters] near:o.mkv:90
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=rgba64le,colorkey=0x0080c0:0.2:0.1 -an -c:v ffv1 o.mkv
+
+@r7-colorkey-10bit [filters] near:o.mkv:90
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=yuv420p10le,colorkey=0x0080c0:0.2:0.1 -an -c:v ffv1 o.mkv
+
+@r7-colorhold-16 [filters] near:o.mkv:90
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=rgba64le,colorhold=0xc08020:0.2:0.1 -an -c:v ffv1 o.mkv
+
+@r7-colorhold-10bit [filters] near:o.mkv:90
+ffmpeg -y -v error -i $IN/src.mp4 -frames:v 5 -vf format=yuv420p10le,colorhold=0xc08020:0.2 -an -c:v ffv1 o.mkv

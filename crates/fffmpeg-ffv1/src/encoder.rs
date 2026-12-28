@@ -644,6 +644,8 @@ impl<S: Sample> Lane<S> {
 struct Walk<S> {
     planes: Vec<PlaneAt>,
     rgb: Option<([usize; 4], usize)>,
+    /// For planar RGB: the planes of green, blue, red and alpha.
+    order: Option<[usize; 4]>,
     /// Bits of a sample and of a residual.
     depth: u32,
     bits: u32,
@@ -672,6 +674,7 @@ impl<S: Sample> Walk<S> {
             rows: planes.iter().map(|p: &PlaneAt| Rows::new(p.area.w)).collect(),
             planes,
             rgb: c.rgb.then(|| s.rgb_layout()),
+            order: s.rgb_planes(),
             depth: c.bits,
             bits: s.coded_bits(),
             quant: c.sets[set].clone(),
@@ -747,20 +750,29 @@ impl<S: Sample> Walk<S> {
     fn load_rgb(&mut self, frame: &VideoFrame) {
         let Some(([g, b, r, a], size)) = self.rgb else { return };
         let Rect { x, y, w, .. } = self.planes[0].area;
-        let src = &frame.planes[0].row(y + self.y)[x * size..][..w * size];
         let offset = 1i32 << self.depth;
         let mut rows = self.rows.iter_mut().map(|r| &mut r.next().0[LEFT..LEFT + w + 1]);
         let (Some(luma), Some(cb), Some(cr), mut alpha) = (rows.next(), rows.next(), rows.next(), rows.next()) else {
             return;
         };
+        let packed = || &frame.planes[0].row(y + self.y)[x * size..][..w * size];
         let mut put = |i: usize, g: i32, b: i32, r: i32| {
             let (b, r) = (b - g, r - g);
             luma[i] = S::of(g + ((b + r) >> 2));
             cb[i] = S::of(b + offset);
             cr[i] = S::of(r + offset);
         };
-        if self.depth <= 8 {
-            let src = src.as_chunks::<4>().0;
+        if let Some([g, b, r, a]) = self.order {
+            let row = |plane: usize| &frame.planes[plane].row(y + self.y).as_chunks::<2>().0[x..][..w];
+            let int = |v: [u8; 2]| u16::from_le_bytes(v) as i32;
+            for (i, ((&g, &b), &r)) in row(g).iter().zip(row(b)).zip(row(r)).enumerate() {
+                put(i, int(g), int(b), int(r));
+            }
+            if let Some(alpha) = &mut alpha {
+                alpha.iter_mut().zip(row(a)).for_each(|(d, &v)| *d = S::of(int(v)));
+            }
+        } else if self.depth <= 8 {
+            let src = packed().as_chunks::<4>().0;
             for (i, p) in src.iter().enumerate() {
                 put(i, p[g] as i32, p[b] as i32, p[r] as i32);
             }
@@ -769,6 +781,7 @@ impl<S: Sample> Walk<S> {
             }
         } else {
             let at = |p: &[u8], o: usize| u16::from_le_bytes([p[o], p[o + 1]]) as i32;
+            let src = packed();
             for (i, p) in src.chunks_exact(size).enumerate() {
                 put(i, at(p, g), at(p, b), at(p, r));
             }

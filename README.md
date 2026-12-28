@@ -609,7 +609,7 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
 | `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
 | `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
-| `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate` | 70 | 69 |
+| `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits | 87 | 86 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -698,7 +698,8 @@ Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1
 | 44.1 → 48 kHz resample (bit-identical output) | 0.12 s | 0.05 s | 2.2× |
 | `atempo=1.25` | 0.24 s | 0.11 s | 2.2× |
 | MJPEG decode, PNG decode, 1080p → 720p lanczos, thumbnail from a seek | | | 2.0–2.1× |
-| 720p → GIF ³, 1080p → 720p bicubic, WAV → Opus (opus-pure vs libopus) ² | | | 1.7–1.8× |
+| 720p → GIF ³ | 0.06 s | 0.03 s | 1.9× |
+| 1080p → 720p bicubic, WAV → Opus (opus-pure vs libopus) ² | | | 1.7–1.8× |
 | **H.264 decode of a static test pattern, one thread** (bit-exact output) | 3.65 s | 2.47 s | 1.47× |
 | AC-3 5.1 → stereo 16 kHz WAV | 0.33 s | 0.22 s | 1.46× |
 | Remuxing (MP4 ↔ MKV, MP4 → TS), jobs of about 40 ms | | | 1.4–1.7× |
@@ -874,8 +875,10 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **More than eight bits**: most filters work on planar YUV, gray and planar RGB with 10 and 12 bits, as in ffmpeg. In 8 bits,
   here as there, work `drawbox`, `drawgrid`, `eq`, `colormatrix`, `histeq`, `delogo`, `edgedetect`, `zoompan`, `vignette`,
   `minterpolate`, `perspective`, `smartblur`, `mpdecimate`, `blackframe` and `hqx`.
-  ffmpeg has more in `noise`, `colorkey` and `colorhold`, which take 8 bits here. No filter takes 9, 14 or 16 bits unless it only
-  moves pixels, and FFV1 does not store the 10- and 12-bit formats with alpha, in gray or in planar RGB.
+  ffmpeg's `noise` works with 16 bits, ours with 8. `colorkey` and `colorhold` take 16 bits (`rgba64le`; samples can be 1 or 2 of
+  65535 off). No other filter takes 9, 14 or 16 bits unless it only moves pixels.
+* **FFV1** has gray, RGB and alpha with 10 bits, gray and RGB with 12 bits. Files with 9 or 14 bits, or with YUV and an alpha channel
+  in 12 or 16 bits, are refused, and 16-bit RGB comes out as `rgb48le` instead of `gbrp16le`: the same samples, packed.
 * **Where ffmpeg goes wrong with more than eight bits**, ours does the same as with eight: `unsharp` (ffmpeg applies 1/256 of the
   amount), `colorlevels` with an input or output black point (it is subtracted 64 times too large), `chromashift` (the alpha
   channel is lost), `crop=exact=1` at odd positions of subsampled chroma (samples are cut in half), and planar RGB that gains or
