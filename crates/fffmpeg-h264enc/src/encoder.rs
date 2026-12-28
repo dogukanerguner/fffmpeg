@@ -1664,6 +1664,19 @@ mod tests {
         }
     }
 
+    /// With a buffer for hardly more than a picture every picture has to have the right size.
+    #[test]
+    fn small_buffers_are_made_use_of() {
+        let rate = [("b", "1000000"), ("maxrate", "1000000"), ("bufsize", "44000"), ("tune", "zerolatency")];
+        for preset in ["ultrafast", "medium"] {
+            let opts = [&rate[..], &[("preset", preset), ("intra-refresh", "1"), ("g", "25")]].concat();
+            let sizes = sizes(100, &opts);
+            assert!(sizes.iter().all(|&bits| bits <= 44000.0), "{opts:?}: {sizes:?}");
+            let mean = sizes.iter().sum::<f64>() / sizes.len() as f64;
+            assert!(mean > 0.75 * 40000.0, "{opts:?}: {mean} of 40000 bits per picture");
+        }
+    }
+
     #[test]
     fn supplemental_information_layout() {
         assert_eq!(headers::sei(&Sei::default()), None);
@@ -1883,6 +1896,13 @@ mod tests {
                 let many = encode(160, 128, 10, &[("preset", preset), ("crf", "25"), ("threads", threads)]).0;
                 assert!(one == many, "preset {preset}: {threads} threads change the stream");
             }
+            // The quantiser of the rows follows the size of the picture.
+            let live = |threads: &str| {
+                let rate = [("b", "900000"), ("maxrate", "900000"), ("bufsize", "40000")];
+                let more = [("preset", preset), ("tune", "zerolatency"), ("intra-refresh", "1"), ("threads", threads)];
+                encode(160, 128, 10, &[&rate[..], &more[..]].concat()).0
+            };
+            assert!(live("1") == live("5"), "preset {preset}: threads change the stream at a constant bitrate");
         }
     }
 
