@@ -22,13 +22,9 @@ pub(crate) fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
 struct Bin {
     count: u32,
     sum: [u32; 3],
-    /// The first colour that fell into this bin.
-    first: u32,
-    /// Mean of every channel in 1/256 steps: the sort keys of the median cut.
-    key: [u32; 3],
 }
 
-const EMPTY_BIN: Bin = Bin { count: 0, sum: [0; 3], first: 0, key: [0; 3] };
+const EMPTY_BIN: Bin = Bin { count: 0, sum: [0; 3] };
 
 /// A palette plus the machinery to map colours onto it.
 pub(crate) struct Quantizer {
@@ -39,8 +35,8 @@ pub(crate) struct Quantizer {
     exact: Option<HashMap<u32, u8>>,
     /// Every colour of the picture can be mapped through `cache` alone.
     cached_samples: bool,
-    /// The palette as one array per channel, for the vectorised nearest-colour search.
-    channels: Box<[[i32; 256]; 3]>,
+    /// The palette laid out for the vectorised nearest-colour search.
+    channels: Box<Channels>,
 }
 
 struct BoxRange {
@@ -82,18 +78,29 @@ fn eval_box(order: &[u16], bins: &[Bin], start: usize, end: usize) -> BoxRange {
     BoxRange { start, end, axis, score }
 }
 
-/// Index of the palette entry closest to a colour (weighted squared distance; the
-/// lowest index wins ties). Distance and index share one integer so that the search is
-/// a plain minimum the compiler turns into SIMD.
+/// A palette as one array per channel. Entries behind the palette repeat its last colour,
+/// so that a search in groups never finds them: the lower index wins.
+pub(crate) struct Channels {
+    pub(crate) rgb: [[i16; 256]; 3],
+    pub(crate) n: usize,
+}
+
+/// Index of the palette entry closest to every colour of `of` (weighted squared distance;
+/// the lowest index wins ties).
+fn nearest_in(channels: &Channels, of: &[[i32; 3]], out: &mut Vec<u16>) {
+    out.clear();
+    if !crate::simd::nearest(channels, of, out) {
+        out.extend(of.iter().map(|c| nearest_one(channels, *c)));
+    }
+}
+
+/// Distance and index share one integer so that the search is a plain minimum.
 #[inline]
-fn nearest_in(channels: &[[i32; 256]; 3], n: usize, r: i32, g: i32, b: i32) -> u16 {
-    let n = n.min(256);
-    let (pr, pg, pb) = (&channels[0][..n], &channels[1][..n], &channels[2][..n]);
+fn nearest_one(channels: &Channels, [r, g, b]: [i32; 3]) -> u16 {
+    let [pr, pg, pb] = channels.rgb.each_ref().map(|c| &c[..channels.n]);
     let mut best = u32::MAX;
-    for i in 0..n {
-        let dr = r - pr[i];
-        let dg = g - pg[i];
-        let db = b - pb[i];
+    for i in 0..channels.n {
+        let (dr, dg, db) = (r - pr[i] as i32, g - pg[i] as i32, b - pb[i] as i32);
         // at most 255 * 255 * 10: fits 20 bits
         let d = (dr * dr * 3 + dg * dg * 5 + db * db * 2) as u32;
         best = best.min((d << 8) | i as u32);
@@ -101,11 +108,12 @@ fn nearest_in(channels: &[[i32; 256]; 3], n: usize, r: i32, g: i32, b: i32) -> u
     (best & 0xff) as u16
 }
 
-fn split_channels(palette: &[[u8; 3]]) -> Box<[[i32; 256]; 3]> {
-    let mut c = Box::new([[0i32; 256]; 3]);
-    for (i, p) in palette.iter().take(256).enumerate() {
-        for k in 0..3 {
-            c[k][i] = p[k] as i32;
+fn split_channels(palette: &[[u8; 3]]) -> Box<Channels> {
+    let last = palette.last().copied().unwrap_or_default();
+    let mut c = Box::new(Channels { rgb: [[0; 256]; 3], n: palette.len().min(256) });
+    for (k, channel) in c.rgb.iter_mut().enumerate() {
+        for (i, v) in channel.iter_mut().enumerate() {
+            *v = palette.get(i).unwrap_or(&last)[k] as i16;
         }
     }
     c
@@ -147,20 +155,15 @@ impl Quantizer {
     pub(crate) fn build_packed(samples: &[u32], max_colors: usize) -> Quantizer {
         let max_colors = max_colors.clamp(1, 256);
         let mut bins = vec![EMPTY_BIN; BINS];
-        // Occupied bins in order of first appearance; `mixed`: some bin holds more than
-        // one colour.
+        // Occupied bins in order of first appearance.
         let mut occupied: Vec<u16> = Vec::with_capacity(1024);
-        let mut mixed = false;
         for &p in samples {
-            let key = p & 0x00ff_ffff;
-            let [r, g, b, _] = key.to_le_bytes();
+            let [r, g, b, _] = p.to_le_bytes();
             let i = bin_of(r, g, b);
             let e = &mut bins[i];
             if e.count == 0 {
-                e.first = key;
                 occupied.push(i as u16);
             }
-            mixed |= e.first != key;
             e.count += 1;
             e.sum[0] += r as u32;
             e.sum[1] += g as u32;
@@ -168,18 +171,10 @@ impl Quantizer {
         }
         // No more colours than palette entries: keep them all, in order of appearance.
         if occupied.len() <= max_colors {
-            let list = if mixed {
-                distinct_colours(samples, max_colors)
-            } else {
-                Some(
-                    occupied
-                        .iter()
-                        .map(|&i| bins[i as usize].first.to_le_bytes())
-                        .map(|[r, g, b, _]| [r, g, b])
-                        .collect(),
-                )
-            };
+            let list = distinct_colours(samples, max_colors);
             if let Some(mut list) = list {
+                // some bin holds more than one colour
+                let mixed = list.len() != occupied.len();
                 if list.is_empty() {
                     list.push([0, 0, 0]);
                 }
@@ -198,11 +193,11 @@ impl Quantizer {
         }
         let mut order = occupied;
         order.sort_unstable();
+        // Mean of every channel in 1/256 steps: the sort keys of the median cut.
+        let mut keys = vec![[0u32; 3]; BINS];
         for &i in &order {
-            let b = &mut bins[i as usize];
-            for k in 0..3 {
-                b.key[k] = (b.sum[k] as u64 * 256 / b.count as u64) as u32;
-            }
+            let b = &bins[i as usize];
+            keys[i as usize] = b.sum.map(|s| (s as u64 * 256 / b.count as u64) as u32);
         }
         let mut boxes: Vec<BoxRange> = Vec::with_capacity(max_colors);
         if !order.is_empty() {
@@ -220,7 +215,7 @@ impl Quantizer {
             }
             let BoxRange { start, end, axis, .. } = boxes[bi];
             let slice = &mut order[start..end];
-            slice.sort_unstable_by_key(|&i| bins[i as usize].key[axis]);
+            slice.sort_unstable_by_key(|&i| keys[i as usize][axis]);
             let total: u64 = slice.iter().map(|&i| bins[i as usize].count as u64).sum();
             let mut acc = 0u64;
             let mut cut = 1;
@@ -266,11 +261,12 @@ impl Quantizer {
             })
             .collect();
         let mut channels = split_channels(&palette);
+        let mut entries = Vec::with_capacity(means.len());
         for round in 0..3 {
             let mut acc = vec![(0u64, [0u64; 3]); palette.len()];
-            for (&i, m) in order.iter().zip(&means) {
+            nearest_in(&channels, &means, &mut entries);
+            for (&i, &pi) in order.iter().zip(&entries) {
                 let b = &bins[i as usize];
-                let pi = nearest_in(&channels, palette.len(), m[0], m[1], m[2]);
                 cache[i as usize] = pi;
                 let a = &mut acc[pi as usize];
                 a.0 += b.count as u64;
@@ -292,7 +288,7 @@ impl Quantizer {
     }
 
     fn nearest(&self, r: i32, g: i32, b: i32) -> u16 {
-        nearest_in(&self.channels, self.palette.len(), r, g, b)
+        nearest_one(&self.channels, [r, g, b])
     }
 
     /// Palette index of a colour that was among the samples the palette was built from.
@@ -374,6 +370,30 @@ impl Quantizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_nearest_entry_is_found_on_every_tier() {
+        let mut seed = 5u32;
+        let mut byte = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for n in [1, 2, 7, 8, 9, 100, 255, 256] {
+            let palette: Vec<[u8; 3]> = (0..n).map(|_| [byte() & 0xf8, byte() & 0xf0, byte()]).collect();
+            let of: Vec<[i32; 3]> = (0..500).map(|_| [byte(), byte(), byte()].map(i32::from)).collect();
+            let channels = split_channels(&palette);
+            let mut out = Vec::new();
+            nearest_in(&channels, &of, &mut out);
+            for (c, &i) in of.iter().zip(&out) {
+                let far = |p: &[u8; 3]| {
+                    let d: [i32; 3] = std::array::from_fn(|k| (c[k] - p[k] as i32).pow(2));
+                    3 * d[0] + 5 * d[1] + 2 * d[2]
+                };
+                let want = (0..n).min_by_key(|&i| far(&palette[i])).unwrap();
+                assert_eq!((i as usize, nearest_one(&channels, *c) as usize), (want, want));
+            }
+        }
+    }
 
     #[test]
     fn exact_when_few_colours() {

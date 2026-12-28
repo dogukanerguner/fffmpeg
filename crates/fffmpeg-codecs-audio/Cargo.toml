@@ -68,7 +68,7 @@ symphonia-codec-adpcm = { version = "0.6.1", optional = true, default-features =
 
 lewton = { version = "0.10.2", optional = true, default-features = false }
 
-opus-pure = { version = "0.2.7", optional = true, default-features = false }
+opus-pure = { path = "../opus-pure", optional = true, default-features = false }
 rusty_mp3 = { version = "1.7.1", optional = true, default-features = false }
 vorbis-enc = { version = "0.1.2", optional = true, default-features = false }
 mp3lame-encoder = { version = "0.3.0", optional = true, default-features = false }
