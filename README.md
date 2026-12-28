@@ -86,6 +86,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | H.264 (software encoder, when the library is installed) | – | ✓ | libx264, found at build time (**GPL**) | **C** |
 | H.264 (software encoder without libx264: `libfffh264`, the default) | – | ✓ | this repository (`fffmpeg-h264enc`) | Rust |
 | H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
+| H.265 / HEVC (Main and Main 10) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -499,10 +500,10 @@ in CI with `winget validate` and a local `winget install --manifest`, but it has
 |---|---|---|
 | macOS, Apple Silicon | macOS 11 or newer (run on 15 and 26 only) | SVT-AV1, libx264 |
 | macOS, Intel | macOS 11 or newer (hardware encode not verified) | SVT-AV1, libx264 |
-| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
 | Windows ARM64 | none; there is no native build: the installer and Scoop install the x86-64 build, which Windows runs under emulation (tested on the Windows 11 ARM CI machine) | as Windows x86-64 |
 
 The binaries depend on nothing but the operating system (on Linux only glibc, on macOS only system
@@ -562,7 +563,7 @@ Feature groups of the `fffmpeg` crate:
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
 hardware codecs are macOS-only, so on other platforms H.264 is decoded by the native decoder and
-encoded by the native encoder (or libx264 when it is linked), and there is no HEVC or ProRes codec yet.
+encoded by the native encoder (or libx264 when it is linked), HEVC is decoded by the native decoder, and there is no HEVC encoder and no ProRes codec yet.
 
 SIMD: on AArch64 the NEON kernels are compiled in unconditionally. On x86-64 the binary
 is built for the baseline (SSE2) and carries SSSE3, SSE4.1 (+PCLMULQDQ) and AVX2 versions
@@ -731,7 +732,8 @@ This list is long on purpose.
   (WHIP), no MPEG-DASH
   (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
-* Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
+* Codecs: no HEVC encoder in software, and HEVC other than Main and Main 10 (4:2:2, 4:4:4, 12 bits) only with
+  VideoToolbox; no ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no
   E-AC-3 encoder (decoding is native; E-AC-3 enhanced coupling is not supported, as in ffmpeg);
   no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
@@ -739,7 +741,7 @@ This list is long on purpose.
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
-  HEVC and ProRes always use VideoToolbox. There is no hardware path on Linux or Windows.
+  HEVC (unless `-c:v hevc` is given before `-i`) and ProRes use VideoToolbox. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
 * Two-pass rate control for encoders other than
   libx264.

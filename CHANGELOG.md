@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **An H.265 / HEVC decoder in pure Rust** (`hevc`): Main and Main 10, on every platform. Until now H.265 was decoded only
+  on macOS, by the system. All 147 streams of the JCT-VC conformance suite for version 1 are bit-exact. It runs on one thread
+  so far and is slower than ffmpeg's. macOS goes on using the hardware; `-c:v hevc` before `-i` picks this decoder.
 - `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
   was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).
 - `libfffh264 -preset slower` needs 0.7 % fewer bits at equal PSNR in 1 % more time, `veryslow` 1.4 % fewer in 13 % more: 10 %
