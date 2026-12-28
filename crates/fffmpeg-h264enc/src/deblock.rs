@@ -114,26 +114,28 @@ impl Deblock<'_> {
                 }
                 if bs[0] == 0 {
                     let nnz = if edge == 0 { st.nzmask.get(n_mbi) } else { nz };
-                    if edge == 0 && uni && nz == 0 && nnz == 0 && st.uni.get(n_mbi) != 0 {
-                        // One motion on each side: one decision for the whole edge.
-                        let q = g.b4(mbx * 4, mby * 4);
-                        let p = if dir == 0 { q - 1 } else { q - g.s4 };
-                        if self.motion_bs(p, q) == 0 {
-                            continue;
-                        }
-                        bs = [1; 4];
+                    // One bit in every fourth for each block along the edge that has
+                    // coefficients on either side.
+                    let coded = if dir == 0 {
+                        ((nz >> edge) | (nnz >> ((edge + 3) & 3))) & 0x1111
                     } else {
-                        for (i, b) in bs.iter_mut().enumerate() {
-                            // Block q is in this macroblock, p across the edge.
-                            let (qx, qy) = if dir == 0 { (edge, i) } else { (i, edge) };
-                            let (pxb, pyb) = if dir == 0 { ((edge + 3) & 3, i) } else { (i, (edge + 3) & 3) };
-                            if (nz >> (qy * 4 + qx)) & 1 != 0 || (nnz >> (pyb * 4 + pxb)) & 1 != 0 {
-                                *b = 2;
-                            } else {
-                                let q = g.b4(mbx * 4 + qx, mby * 4 + qy);
-                                let p = if dir == 0 { q - 1 } else { q - g.s4 };
-                                *b = self.motion_bs(p, q);
-                            }
+                        let row = ((nz >> (4 * edge)) | (nnz >> (4 * ((edge + 3) & 3)))) & 15;
+                        (row & 1) | (row & 2) << 3 | (row & 4) << 6 | (row & 8) << 9
+                    };
+                    // Motion is constant within 8x8 blocks: it matters on the edges between
+                    // them only, and there is one decision for each half of an edge.
+                    let one = if edge == 0 { uni && st.uni.get(n_mbi) != 0 } else { uni };
+                    if coded != 0x1111 && edge & 1 == 0 && (edge == 0 || !uni) {
+                        let q = g.b4(mbx * 4, mby * 4);
+                        let (across, along) = if dir == 0 { (1, g.s4) } else { (g.s4, 1) };
+                        let q = q + edge * across;
+                        let v = self.motion_bs(q - across, q);
+                        let w = if one { v } else { self.motion_bs(q + 2 * along - across, q + 2 * along) };
+                        bs = [v, v, w, w];
+                    }
+                    for (i, b) in bs.iter_mut().enumerate() {
+                        if coded >> (4 * i) & 1 != 0 {
+                            *b = 2;
                         }
                     }
                     if bs == [0; 4] {

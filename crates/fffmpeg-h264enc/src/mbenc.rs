@@ -408,13 +408,14 @@ impl<'a> MbEnc<'a> {
             return None;
         }
         let mut best = (I16X16, c16.min(limit));
+        let whole = p.quick_intra && self.f.slice_type != SLICE_I && c16 <= self.lambda * 300;
         let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
         for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
             if class == I8X8 {
                 if !p.i8x8 || (self.f.slice_type != SLICE_I && c16 <= self.lambda * p.i8_min) {
                     continue;
                 }
-            } else if !p.i4x4 || (first == I8X8 && best.1 <= self.lambda * p.i4_min.unwrap_or(0)) {
+            } else if !p.i4x4 || whole || (first == I8X8 && best.1 <= self.lambda * p.i4_min.unwrap_or(0)) {
                 continue;
             }
             // The second of them works where the first one's result is.
@@ -510,7 +511,7 @@ impl<'a> MbEnc<'a> {
                 best = (mode, c + self.lambda * 7);
             }
         }
-        if top && left {
+        if top && left && !self.f.p.quick_intra {
             // SAFETY: as above.
             let c = unsafe {
                 pred16(self.rec[0], self.rs as isize, 3, top, left);
@@ -527,7 +528,7 @@ impl<'a> MbEnc<'a> {
     fn chroma_decide(&mut self) -> u8 {
         let (top, left) = (self.mby > 0, self.mbx > 0);
         let mut best = (0u8, u32::MAX);
-        for mode in 0u8..4 {
+        for mode in 0u8..if self.f.p.quick_intra { 3 } else { 4 } {
             let ok = match mode {
                 1 => left,
                 2 => top,

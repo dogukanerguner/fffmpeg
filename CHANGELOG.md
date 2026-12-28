@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
+  was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).
+- `libfffh264 -preset slower` needs 0.7 % fewer bits at equal PSNR in 1 % more time, `veryslow` 1.4 % fewer in 13 % more: 10 %
+  and 9 % fewer than libx264's, in 0.86–0.89 and 0.63–0.64 times its time on x86-64.
+- `libfffh264 -preset ultrafast` takes 8 % less time on x86-64 and arm64, for 0.3 points of its advantage: 37 % fewer bits
+  than libx264's `ultrafast`, which is still faster on x86-64 (1.65–1.68 times as long with one thread; it was 1.80–1.83).
+- `libfffh264` uses fewer B pictures in fades where that predicts better (`faster` and slower): 1 % fewer bits on average on
+  five such clips with `medium`, from 5 % fewer to 2 % more.
+- `-tune ssim` with `libfffh264`: CRF is on libx264's scale (it came out 0.4 dB lower on average).
+- `scripts/bench.py --encoder --only slower,veryslow` times the slowest presets, too.
 - Opus 5.1 decoding on x86-64 needs a third less CPU time, 0.9 to 1.0 times that of ffmpeg 8 (it was 1.35 to 1.5 times)
   and is 2.7 to 3.1 times as fast on four cores (1.8 to 2.0 before); on one thread 1.1 to 1.2 times as fast (0.8 before).
   WAV → Opus is 1.6 to 1.75 times as fast as ffmpeg with libopus there (1.35 to 1.45 before), with the same bitstream as
@@ -10,6 +20,7 @@
   (1.45 to 1.55 before), 2.1 to 2.2 times on camera pictures on x86-64 (1.7 before). Sizes change by −2 to +1 %.
 - GIF encoding on x86-64: 1.3 to 1.8 times as fast as ffmpeg (1.0 to 1.25 before), same files. `gblur` there needs 5 to
   8 % less CPU time.
+
 
 ## 0.5.1 — 2026-12-28
 
