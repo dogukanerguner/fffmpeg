@@ -613,7 +613,7 @@ impl Params {
             sparse_look: pi < 2,
             mbtree: pi > 1,
             tree_strength: if pi == 2 { 0.875 } else { 1.0 },
-            crf_offset: [5.8, 5.8, 5.8, 4.85, 5.0, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
+            crf_offset: [5.8, 5.8, 5.8, 4.85, 4.9, 5.05, 5.2, 5.3, 5.6, 5.6][pi],
             psy,
             annexb: !cfg.global_header,
             aud: false,
@@ -830,9 +830,11 @@ impl Params {
                 (false, false) => 3.85,
             };
         }
+        // libx264's CRF gives more with these tunings (measured, `veryfast` to `slow`).
         if tune_ssim {
-            // libx264's CRF gives more with this tuning (measured, `veryfast` to `slow`).
-            p.crf_offset -= 0.7;
+            p.crf_offset -= 1.55;
+        } else if !psy && p.mbtree {
+            p.crf_offset -= 0.45;
         }
         // Signal the lowest profile that has the tools in use, like libx264.
         if !p.t8x8 {

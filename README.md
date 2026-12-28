@@ -375,8 +375,35 @@ as many as before. `-weightp 0` turns it off; `1` and `2` mean the same here. B 
 where the estimates favour it, a fade gets fewer of them (`faster` and slower).
 
 **Bit rate and buffer.** With `-maxrate` / `-bufsize` every coded picture is checked against the buffer and
-coded again if it does not fit, so the buffer never runs empty. The statistics file of `-pass 1` is the
-encoder's own; one written by libx264 is refused. There is no HRD signalling and no filler data.
+coded again if it does not fit; with a small buffer the quantiser also follows the size of the picture row by row. The
+statistics file of `-pass 1` is the encoder's own; one written by libx264 is refused.
+
+For live streaming and broadcast, under libx264's names:
+
+* **`-nal-hrd cbr`** (with `-b:v` = `-maxrate` and `-bufsize`): the buffer parameters and the time of every picture are in the
+  stream (buffering period and picture timing messages), and filler data keeps the rate constant. `-nal-hrd vbr` only
+  signals. `-x264-params filler=1` fills without signalling, `vbv-init` sets how full the buffer starts (0.9).
+* **`-intra-refresh 1`**: instead of key pictures a column of intra macroblocks moves across the pictures, once per `-g`.
+  No picture is much larger than the others. A decoder can start where one begins (marked in the stream, and the packet is a key
+  packet) and has exact pictures when it is through. There are no B pictures then.
+* `-tune zerolatency` hands out every picture at once.
+
+Against libx264 at the same settings, on 530 pictures of six 720p clips one after another at 1, 2, 4 and 8 Mbit/s
+(PSNR; a replay of the standard's buffer model finds violations):
+
+| | bits at equal PSNR | filler data, ours / x264 | buffer empty (pictures), ours / x264 |
+|---|---|---|---|
+| `veryfast`, CBR, buffer 1 s | −8 % | 1–6 % / 14–24 % | 0 / 0 |
+| `medium`, CBR, buffer 2 s | −14 % | 1–7 % / 11–13 % | 0 / 0 |
+| `medium`, average at half the maximum rate, buffer 1 s | −9 % | – | 0 / 0 |
+| `veryfast -tune zerolatency`, CBR, buffer 0.5 s | +2 % | 1–10 % / 7–12 % | 0 / 0 |
+| the same with `-intra-refresh 1`, buffer 0.1 s | +2 % | 2–12 % / 9–14 % | 1 / 0 |
+| `ultrafast`, likewise | −45 % | 2–11 % / 8–12 % | 5 / 0 |
+| `superfast`, likewise, buffer for one picture | −24 % | 14–18 % / 15–22 % | 13 / 55 |
+
+The bit rate is met within 1.1 % (libx264: 1.1 %, but 6 % below the average with `medium`). The worst single picture is 0.3 to 4 dB lower than
+libx264's in most of these runs. A buffer for one picture at 1 Mbit/s is too small for some of these pictures even with the coarsest
+quantiser.
 
 Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
 are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
