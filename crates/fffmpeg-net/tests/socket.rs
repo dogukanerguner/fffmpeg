@@ -38,9 +38,10 @@ fn opts(pairs: &[(&str, &str)]) -> Options {
 fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let base = std::process::id().wrapping_mul(7919) % 10_000;
+    // programs that run at the same time have ports of their own, too
+    let base = std::process::id() % 100 * 40;
     loop {
-        let port = 20_000 + ((base + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000) as u16;
+        let port = (26_000 + base + NEXT.fetch_add(1, Ordering::Relaxed) % 40) as u16;
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }

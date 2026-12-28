@@ -69,6 +69,7 @@ fn args<'a>(parts: &[&[&'a str]]) -> Vec<&'a str> {
 }
 
 fn spawn(bin: &str, args: &[&str]) -> Child {
+    let _lock = SPAWN.lock().unwrap();
     Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -120,6 +121,9 @@ fn run_ok(bin: &str, a: &[&str]) -> Output {
     finish_ok(spawn(bin, a), &format!("{bin} {a:?}"))
 }
 
+/// Held while a program is started and while a port is tried out.
+static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A port for a listener that is created later (by another thread or process). Ports come
 /// from below the range the system hands out for `bind(port 0)` and outgoing connections,
 /// and every call gets a different one: two tests running side by side can never be given
@@ -127,9 +131,13 @@ fn run_ok(bin: &str, a: &[&str]) -> Output {
 fn free_port() -> u16 {
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let base = std::process::id().wrapping_mul(7919) % 10_000;
+    // programs that run at the same time have ports of their own, too
+    let base = std::process::id() % 120 * 50;
     loop {
-        let port = 20_000 + ((base + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000) as u16;
+        let port = (20_000 + base + NEXT.fetch_add(1, Ordering::Relaxed) % 50) as u16;
+        // a program that another test starts at that moment could inherit the socket, and the
+        // port would stay taken for as long as it runs
+        let _no_spawn = SPAWN.lock().unwrap();
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
@@ -149,8 +157,9 @@ fn connect_retry(addr: &str) -> TcpStream {
 }
 
 /// Run a program that connects to a listener which another process is still setting up:
-/// "connection refused" means "not yet", and the program is started again.
-fn run_connecting(bin: &str, a: &[&str]) -> Output {
+/// "connection refused" means "not yet", and the program is started again. When the
+/// listener `peer` has failed there is nothing to wait for.
+fn run_connecting(peer: &mut Child, bin: &str, a: &[&str]) -> Output {
     let start = Instant::now();
     loop {
         let o = finish(spawn(bin, a));
@@ -160,6 +169,11 @@ fn run_connecting(bin: &str, a: &[&str]) -> Output {
         if o.status.success() || !refused || start.elapsed() > Duration::from_secs(30) {
             assert!(o.status.success(), "{bin} {a:?} failed:\n{}", stderr(&o));
             return o;
+        }
+        if let Some(status) = peer.try_wait().unwrap().filter(|s| !s.success()) {
+            let mut said = String::new();
+            let _ = peer.stderr.take().unwrap().read_to_string(&mut said);
+            panic!("the listener ended with {status}:\n{said}");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -338,6 +352,7 @@ fn every_piped_format_also_works_over_tcp() {
         } else {
             &["-f", "s16le", "pipe:1"]
         };
+        let _lock = SPAWN.lock().unwrap();
         let mut pipe_reader = Command::new(FFFMPEG)
             .args(args(&[&["-i", "-"], decode]))
             .stdin(Stdio::piped())
@@ -345,6 +360,7 @@ fn every_piped_format_also_works_over_tcp() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        drop(_lock);
         let mut stdin = pipe_reader.stdin.take().unwrap();
         let bytes = piped.clone();
         let feeder = std::thread::spawn(move || {
@@ -379,8 +395,8 @@ fn fffmpeg_to_fffmpeg() {
     let out = d.path("out.raw");
     let source = ["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25", "-frames:v", "30", "-pix_fmt", "rgba"];
     let raw = ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "320x240", "-r", "25"];
-    let receiver = spawn(FFFMPEG, &args(&[&raw, &["-i", &listen, "-c:v", "rawvideo", "-f", "rawvideo", &out]]));
-    run_connecting(FFFMPEG, &args(&[&source, &["-f", "rawvideo", &connect]]));
+    let mut receiver = spawn(FFFMPEG, &args(&[&raw, &["-i", &listen, "-c:v", "rawvideo", "-f", "rawvideo", &out]]));
+    run_connecting(&mut receiver, FFFMPEG, &args(&[&source, &["-f", "rawvideo", &connect]]));
     finish_ok(receiver, "receiver");
     let reference = d.path("ref.raw");
     run_ok(FFFMPEG, &args(&[&source, &["-f", "rawvideo", &reference]]));
@@ -401,6 +417,7 @@ fn a_slow_stream_is_probed_without_waiting_for_a_large_buffer() {
     let port = free_port();
     let url = format!("tcp://127.0.0.1:{port}?listen");
     let out = d.path("out.pcm");
+    let _lock = SPAWN.lock().unwrap();
     let mut child = Command::new(FFFMPEG)
         .args(["-hide_banner", "-nostdin", "-nostats", "-y", "-i", &url, "-f", "s16le", &out])
         .stdin(Stdio::null())
@@ -408,6 +425,7 @@ fn a_slow_stream_is_probed_without_waiting_for_a_large_buffer() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    drop(_lock);
     let mut s = connect_retry(&format!("127.0.0.1:{port}"));
     s.write_all(&wav).unwrap();
     // The connection stays open and silent. The receiver has to recognise the format from
@@ -518,8 +536,8 @@ fn ffmpeg_sends_and_fffmpeg_receives() {
     let listen = format!("tcp://127.0.0.1:{port}?listen");
     let connect = format!("tcp://127.0.0.1:{port}");
     let out = d.path("a.raw");
-    let receiver = spawn(FFFMPEG, &args(&[RAW_QVGA, &["-i", &listen, "-c:v", "rawvideo", "-f", "rawvideo", &out]]));
-    run_connecting("ffmpeg", &args(&[TESTSRC, &["-f", "rawvideo", &connect]]));
+    let mut receiver = spawn(FFFMPEG, &args(&[RAW_QVGA, &["-i", &listen, "-c:v", "rawvideo", "-f", "rawvideo", &out]]));
+    run_connecting(&mut receiver, "ffmpeg", &args(&[TESTSRC, &["-f", "rawvideo", &connect]]));
     finish_ok(receiver, "fffmpeg listening");
     assert!(d.read("a.raw") == reference, "ffmpeg -> fffmpeg (we listen)");
 
@@ -528,8 +546,12 @@ fn ffmpeg_sends_and_fffmpeg_receives() {
     let listen = format!("tcp://127.0.0.1:{port}?listen");
     let connect = format!("tcp://127.0.0.1:{port}");
     let out = d.path("b.raw");
-    let sender = spawn("ffmpeg", &args(&[TESTSRC, &["-f", "rawvideo", &listen]]));
-    run_connecting(FFFMPEG, &args(&[RAW_QVGA, &["-i", &connect, "-c:v", "rawvideo", "-f", "rawvideo", &out]]));
+    let mut sender = spawn("ffmpeg", &args(&[TESTSRC, &["-f", "rawvideo", &listen]]));
+    run_connecting(
+        &mut sender,
+        FFFMPEG,
+        &args(&[RAW_QVGA, &["-i", &connect, "-c:v", "rawvideo", "-f", "rawvideo", &out]]),
+    );
     finish_ok(sender, "ffmpeg listening");
     assert!(d.read("b.raw") == reference, "ffmpeg -> fffmpeg (ffmpeg listens)");
 
@@ -540,8 +562,8 @@ fn ffmpeg_sends_and_fffmpeg_receives() {
     let port = free_port();
     let listen = format!("tcp://127.0.0.1:{port}?listen");
     let connect = format!("tcp://127.0.0.1:{port}");
-    let receiver = spawn(FFFMPEG, &args(&[&["-i", &listen, "-f", "s16le", &d.path("c.pcm")]]));
-    run_connecting("ffmpeg", &args(&[wav_args, &["-f", "wav", &connect]]));
+    let mut receiver = spawn(FFFMPEG, &args(&[&["-i", &listen, "-f", "s16le", &d.path("c.pcm")]]));
+    run_connecting(&mut receiver, "ffmpeg", &args(&[wav_args, &["-f", "wav", &connect]]));
     finish_ok(receiver, "fffmpeg listening for wav");
     assert_eq!(d.read("ref.pcm").len(), 96_000);
     assert!(d.read("c.pcm") == d.read("ref.pcm"), "wav from ffmpeg");
@@ -562,8 +584,13 @@ fn fffmpeg_sends_and_ffmpeg_receives() {
     let listen = format!("tcp://127.0.0.1:{port}?listen");
     let connect = format!("tcp://127.0.0.1:{port}");
     let out = d.path("a.raw");
-    let receiver = spawn("ffmpeg", &args(&[RAW_QVGA, &["-i", &listen, "-c:v", "rawvideo", "-f", "rawvideo", &out]]));
-    run_connecting(FFFMPEG, &args(&[RAW_QVGA, &["-i", &source, "-c:v", "rawvideo", "-f", "rawvideo", &connect]]));
+    let mut receiver =
+        spawn("ffmpeg", &args(&[RAW_QVGA, &["-i", &listen, "-c:v", "rawvideo", "-f", "rawvideo", &out]]));
+    run_connecting(
+        &mut receiver,
+        FFFMPEG,
+        &args(&[RAW_QVGA, &["-i", &source, "-c:v", "rawvideo", "-f", "rawvideo", &connect]]),
+    );
     finish_ok(receiver, "ffmpeg listening");
     assert!(d.read("a.raw") == reference, "fffmpeg -> ffmpeg (ffmpeg listens)");
 
@@ -572,8 +599,13 @@ fn fffmpeg_sends_and_ffmpeg_receives() {
     let listen = format!("tcp://127.0.0.1:{port}?listen");
     let connect = format!("tcp://127.0.0.1:{port}");
     let out = d.path("b.raw");
-    let sender = spawn(FFFMPEG, &args(&[RAW_QVGA, &["-i", &source, "-c:v", "rawvideo", "-f", "rawvideo", &listen]]));
-    run_connecting("ffmpeg", &args(&[RAW_QVGA, &["-i", &connect, "-c:v", "rawvideo", "-f", "rawvideo", &out]]));
+    let mut sender =
+        spawn(FFFMPEG, &args(&[RAW_QVGA, &["-i", &source, "-c:v", "rawvideo", "-f", "rawvideo", &listen]]));
+    run_connecting(
+        &mut sender,
+        "ffmpeg",
+        &args(&[RAW_QVGA, &["-i", &connect, "-c:v", "rawvideo", "-f", "rawvideo", &out]]),
+    );
     finish_ok(sender, "fffmpeg listening");
     assert!(d.read("b.raw") == reference, "fffmpeg -> ffmpeg (we listen)");
 
@@ -585,8 +617,8 @@ fn fffmpeg_sends_and_ffmpeg_receives() {
     let port = free_port();
     let listen = format!("tcp://127.0.0.1:{port}?listen");
     let connect = format!("tcp://127.0.0.1:{port}");
-    let receiver = spawn("ffmpeg", &args(&[&["-i", &listen, "-c", "copy", "-f", "framemd5", &d.path("c.md5")]]));
-    run_connecting(FFFMPEG, &args(&[RAW_QVGA, &["-i", &source], mkv_args, &[&connect]]));
+    let mut receiver = spawn("ffmpeg", &args(&[&["-i", &listen, "-c", "copy", "-f", "framemd5", &d.path("c.md5")]]));
+    run_connecting(&mut receiver, FFFMPEG, &args(&[RAW_QVGA, &["-i", &source], mkv_args, &[&connect]]));
     finish_ok(receiver, "ffmpeg listening for matroska");
     let packets = String::from_utf8(d.read("ref.md5")).unwrap();
     assert_eq!(packets.lines().filter(|l| !l.starts_with('#')).count(), 25, "{packets}");
@@ -701,11 +733,11 @@ mod unix {
         let path = sock("ff-a");
         let url = format!("unix:{path}");
         let out = d.path("a.raw");
-        let receiver = spawn(
+        let mut receiver = spawn(
             FFFMPEG,
             &args(&[RAW_QVGA, &["-listen", "1", "-i", &url, "-c:v", "rawvideo", "-f", "rawvideo", &out]]),
         );
-        run_connecting("ffmpeg", &args(&[TESTSRC, &["-f", "rawvideo", &url]]));
+        run_connecting(&mut receiver, "ffmpeg", &args(&[TESTSRC, &["-f", "rawvideo", &url]]));
         finish_ok(receiver, "fffmpeg listening on a unix socket");
         assert!(d.read("a.raw") == reference, "ffmpeg -> fffmpeg");
 
@@ -713,11 +745,15 @@ mod unix {
         let path = sock("ff-b");
         let url = format!("unix:{path}");
         let out = d.path("b.raw");
-        let receiver = spawn(
+        let mut receiver = spawn(
             "ffmpeg",
             &args(&[RAW_QVGA, &["-listen", "1", "-i", &url, "-c:v", "rawvideo", "-f", "rawvideo", &out]]),
         );
-        run_connecting(FFFMPEG, &args(&[RAW_QVGA, &["-i", &source, "-c:v", "rawvideo", "-f", "rawvideo", &url]]));
+        run_connecting(
+            &mut receiver,
+            FFFMPEG,
+            &args(&[RAW_QVGA, &["-i", &source, "-c:v", "rawvideo", "-f", "rawvideo", &url]]),
+        );
         finish_ok(receiver, "ffmpeg listening on a unix socket");
         assert!(d.read("b.raw") == reference, "fffmpeg -> ffmpeg");
     }

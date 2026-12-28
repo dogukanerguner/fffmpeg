@@ -114,7 +114,7 @@ fn doubles_bytes(src: &VideoFrame) -> bool {
 /// Whether swscale runs this pair of 8-bit formats through its scaler although the size
 /// stays: wherever the chroma grid or the sample range changes. The other pairs have
 /// direct conversions with an arithmetic of their own (see `yuv_model` for YUV to RGB).
-fn takes_scaler(src: &VideoFrame, dst_fmt: PixelFormat, color: &ColorInfo) -> bool {
+pub fn takes_scaler(src: &VideoFrame, dst_fmt: PixelFormat, color: &ColorInfo) -> bool {
     let sf = src.format;
     if !sws::Scaler::supports(sf, dst_fmt) {
         return false;
@@ -131,9 +131,10 @@ fn takes_scaler(src: &VideoFrame, dst_fmt: PixelFormat, color: &ColorInfo) -> bo
         // (between the RGB formats of 16 bits: copies)
         !(sf.is_rgb() && dst_fmt.is_rgb() && sf.desc().depth == dst_fmt.desc().depth)
     } else if sf.is_yuv() && dst_fmt.is_rgb() {
-        !copies_chroma(src)
+        // (nothing is there for these two formats with alpha)
+        !copies_chroma(src) || sf == PixelFormat::Yuva422p || dst_fmt == PixelFormat::Gbrap
     } else if sf.is_rgb() && dst_fmt.is_yuv() {
-        grid(dst_fmt) != (0, 0) || planar_rgb(sf) || color.is_full()
+        grid(dst_fmt) != (0, 0) || planar_rgb(sf) || color.is_full() || dst_fmt == PixelFormat::Yuva444p
     } else {
         (sf.is_gray() && dst_fmt.is_yuv() && color.is_full()) || (planar_rgb(sf) && dst_fmt.is_gray())
     }

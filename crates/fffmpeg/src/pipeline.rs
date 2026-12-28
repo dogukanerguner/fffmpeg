@@ -18,8 +18,8 @@ use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
 use fffmpeg_core::traits::{Chapter, Decoder, Demuxer, Encoder, EncoderConfig, LinkInfo, Muxer};
 use fffmpeg_core::{
-    AudioData, CodecId, CodecParameters, ColorRange, Error, Frame, Input, MediaType, Metadata, Options, Output, Packet,
-    PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
+    AudioData, CodecId, CodecParameters, ColorRange, Error, Frame, Input, MediaType, Metadata, Options, Orientation,
+    Output, Packet, PixelFormat, Rational, Registry, Result, SampleFormat, Stream,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -83,8 +83,6 @@ const NO_OPS: &[&str] = &[
     "max_alloc",
     "strict",
     "shortest_buf_duration",
-    "reinit_filter",
-    "ignore_unknown",
     "stdin",
     "hide_banner",
     "copytb",
@@ -94,21 +92,7 @@ const NO_OPS: &[&str] = &[
 
 /// Options of ffmpeg that are accepted but not implemented: each use is answered with a
 /// warning, never silently. (README, "Known differences", lists them.)
-const NOT_IMPLEMENTED: &[&str] = &[
-    "display_hflip",
-    "display_vflip",
-    "isync",
-    "frame_drop_threshold",
-    "autoscale",
-    "copy_unknown",
-    "benchmark_all",
-    "debug_ts",
-    "print_graphs",
-    "dump",
-    "hex",
-    "recast_media",
-    "sdp_file",
-];
+const NOT_IMPLEMENTED: &[&str] = &["benchmark_all", "print_graphs", "dump", "hex", "recast_media"];
 
 /// Bitstream filters ffmpeg applies by itself where they are needed, as the muxers here
 /// do: naming them changes nothing.
@@ -125,10 +109,6 @@ fn warn_not_implemented(cl: &CommandLine) {
     for o in all {
         let name = o.name.as_str();
         if seen.contains(&name) {
-            continue;
-        }
-        // (`-autoscale` asks for what is done anyway)
-        if name == "autoscale" && o.value.trim() != "0" {
             continue;
         }
         if NOT_IMPLEMENTED.contains(&name) {
@@ -334,6 +314,11 @@ pub struct InputFile {
     pub opts: FileOpts,
     /// Added to every timestamp (microseconds).
     ts_offset_us: i64,
+    /// The time in the file that reading starts at, and whether the file says when it begins.
+    origin_us: i64,
+    has_start: bool,
+    /// `-isync`: the input to keep in step with, -1 = none.
+    isync: i64,
     /// `-ss` / `-sseof` of the input, from its start.
     ss_us: i64,
     /// Stop reading at this (offset-adjusted) time.
@@ -377,6 +362,39 @@ impl InputFile {
             MediaType::Data | MediaType::Attachment => "dn",
         })
     }
+}
+
+/// `-isync N`: an input is shifted as much as input `N` is, so that both keep the distance
+/// they have on the clock their timestamps come from.
+fn sync_inputs(cl: &CommandLine, inputs: &mut [InputFile]) -> Result<()> {
+    let refs: Vec<i64> = inputs.iter().map(|i| i.isync).collect();
+    if refs.iter().enumerate().all(|(i, r)| *r < 0 || *r == i as i64) {
+        return Ok(());
+    }
+    if cl.global_flag("copyts") && !cl.global_flag("start_at_zero") {
+        return Err(Error::arg("Use of -isync requires that start_at_zero be set if copyts is set."));
+    }
+    // (where reading starts, seeks included)
+    let starts: Vec<Option<i64>> = inputs.iter().map(|i| i.has_start.then_some(i.origin_us)).collect();
+    for (i, &r) in refs.iter().enumerate() {
+        if r < 0 || r == i as i64 {
+            continue;
+        }
+        let r = r as usize;
+        let Some(other) = refs.get(r) else {
+            return Err(Error::arg(format!("-isync for input {i} references non-existent input {r}.")));
+        };
+        if *other >= 0 && *other != r as i64 {
+            log_warn!("-isync for input {i} references a resynced input {r}. Sync not set.");
+            continue;
+        }
+        let (Some(own), Some(first)) = (starts[i], starts[r]) else {
+            log_warn!("Unable to identify start times for Inputs #{i} and {r} both. Sync skipped.");
+            continue;
+        };
+        inputs[i].ts_offset_us += own - first;
+    }
+    Ok(())
 }
 
 fn time_opt(fo: &FileOpts, name: &str) -> Result<Option<i64>> {
@@ -504,27 +522,29 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
             }
         }
     }
-    // `-display_rotation`: the picture is to be shown turned by that angle (counter-clockwise),
-    // whatever the file says. Quarter turns are carried the way the demuxers report them.
+    // `-display_rotation` (counter-clockwise), `-display_hflip`, `-display_vflip`: how the
+    // picture is to be shown, whatever the file says.
     for i in 0..streams.len() {
         if streams[i].media_type() != MediaType::Video {
             continue;
         }
-        if let Some(v) = fo.get_for("display_rotation", ident_of(&streams, i)) {
-            match v.trim().parse::<f64>() {
-                Ok(deg) if (deg / 90.0).fract() == 0.0 => {
-                    let tag = (360 - (deg as i64).rem_euclid(360)) % 360;
-                    if tag == 0 {
-                        streams[i].metadata.remove("rotate");
-                    } else {
-                        streams[i].metadata.set("rotate", tag.to_string());
-                    }
-                }
-                Ok(_) => log_warn!(
-                    "-display_rotation {v}: only multiples of 90 degrees are implemented; the stream keeps its rotation."
-                ),
-                Err(_) => return Err(Error::arg(format!("Expected number for display_rotation but found: {v}"))),
-            }
+        let id = ident_of(&streams, i);
+        let turn = match fo.get_for("display_rotation", id) {
+            Some(v) => Some(
+                v.trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|d| d.is_finite())
+                    .ok_or_else(|| Error::arg(format!("Expected number for display_rotation but found: {v}")))?,
+            ),
+            None => None,
+        };
+        let on = |name| fo.get_for(name, id).is_some_and(|v| v.trim() != "0");
+        let (h, v) = (on("display_hflip"), on("display_vflip"));
+        if turn.is_some() || h || v {
+            // top and bottom exchanged is a mirror image turned by half
+            let half = if v { 180.0 } else { 0.0 };
+            Orientation::new(half - turn.unwrap_or(0.0), h != v).store(&mut streams[i].metadata);
         }
     }
     // `-r` in front of an input: its video frames are evenly spaced at that rate,
@@ -555,8 +575,9 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         .iter()
         .filter(|s| matches!(s.media_type(), MediaType::Video | MediaType::Audio))
         .filter_map(|s| s.start_time.map(|v| rescale(v, s.time_base, Rational::MICROS)))
-        .min()
-        .unwrap_or(0);
+        .min();
+    let streams_start = start_us;
+    let start_us = start_us.unwrap_or(0);
     // `-seek_timestamp 1`: `-ss` is a timestamp of the file, not a time from its start on
     let mut origin_us = start_us + ss;
     let asked_ss = ss;
@@ -576,7 +597,9 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         } else {
             0
         };
-        if let Err(e) = demuxer.seek(start_us + ss - lead) {
+        let any = fo.get("seek2any").is_some_and(|v| v.trim() != "0");
+        let at = start_us + ss - lead;
+        if let Err(e) = if any { demuxer.seek_any(at) } else { demuxer.seek(at) } {
             log_verbose!("{}: seek not available ({e}); reading from the start", fo.url);
             seek_failed = true;
         }
@@ -588,6 +611,12 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         }
         (None, Some(to)) => Some(to - asked_ss),
         _ => None,
+    };
+    let isync = match fo.get("isync") {
+        Some(v) => {
+            v.trim().parse::<i64>().map_err(|_| Error::arg(format!("Expected number for isync but found: {v}")))?
+        }
+        None => -1,
     };
     let loops = fo.get("stream_loop").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
     Ok(InputFile {
@@ -601,6 +630,9 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         ts_offset_us: if copyts { itsoffset - if from_zero { start_us } else { 0 } } else { itsoffset - origin_us },
         ss_us: ss,
         end_us,
+        isync,
+        origin_us,
+        has_start: streams_start.is_some(),
         cut_us: if copyts && ss > 0 { ss + if from_zero { 0 } else { start_us } } else { 0 },
         seeking,
         loops,
@@ -616,7 +648,7 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         force_rate,
         soft_seek: seek_failed,
         relative_end: ss > 0 && !seeking && !copyts,
-        start_us: if copyts { 0 } else { start_us },
+        start_us: if copyts && !from_zero { 0 } else { start_us },
         copy_from_us: if copyts { ss + if from_zero { 0 } else { start_us } } else { 0 },
     })
 }
@@ -637,6 +669,12 @@ enum Source {
     },
     /// `-attach`: one of `OutputPlan::attachments`.
     File(usize),
+}
+
+/// Whether nothing is known about a stream, not even its kind: a stream type of MPEG-TS that
+/// no codec belongs to.
+pub fn untyped(format: &str, st: &Stream) -> bool {
+    format == "mpegts" && st.media_type() == MediaType::Data && st.params.codec_id == CodecId::Unknown
 }
 
 struct OutStreamPlan {
@@ -916,7 +954,7 @@ fn build_plan(
         }
     }
     for desc in &joined_graphs(cl.globals("filter_complex")) {
-        let graph = Graph::parse(desc, reg).map_err(|e| {
+        let mut graph = Graph::parse(desc, reg).map_err(|e| {
             note.borrow_mut().tail = Some(String::from("Error : {what}"));
             match (crate::fail::detail(&e), &e) {
                 (Some(m), Error::NotFound(_)) if m.contains("[fc#-1 ") => {
@@ -983,6 +1021,11 @@ fn build_plan(
             ins.push(found);
         }
         let nout = graph.outputs.len();
+        for (i, &(f, s)) in ins.iter().enumerate() {
+            if let Some(turn) = autorotate_filters(&inputs[f], s) {
+                graph.extend_input(i, &turn, reg)?;
+            }
+        }
         graphs.push(GraphPlan { graph, complex: true, desc: desc.to_string(), inputs: ins, outputs: vec![None; nout] });
     }
 
@@ -1000,6 +1043,12 @@ fn build_plan(
             ));
             Error::arg("")
         };
+        if fo.get("f") == Some("fifo") && fo.all("map").is_empty() && fo.get("fifo_format").is_some() {
+            // as with `tee`: streams are not picked for it
+            let mut n = note.borrow_mut();
+            n.lines.push(format!("{} Output file does not contain any stream", ctx(&format!("out#{oi}/fifo"))));
+            return Err(Error::arg(""));
+        }
         // (what matters about a queue is the format behind it)
         let name = match fo.get("f") {
             Some("fifo") => fo.get("fifo_format").filter(|f| *f != "fifo"),
@@ -1010,6 +1059,29 @@ fn build_plan(
                 .muxer_by_name(name)
                 .ok_or_else(|| no_muxer(format!("Requested output format '{name}' is not known.")))?,
             None => reg.muxer_for_filename(&fo.url).ok_or_else(|| {
+                let ext = fo.url.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                let known = [("amr", "amr_nb"), ("gsm", "gsm")].into_iter().find(|k| k.0 == ext);
+                let asked = fo.all("c").into_iter().rfind(|o| o.spec.is_empty() || o.spec.starts_with('a'));
+                let asked = asked.map(|o| o.value.trim().to_string());
+                let unknown = asked.as_deref().filter(|c| *c != "copy" && reg.encoder_by_name(c).is_none());
+                if let (Some(_), Some(codec)) = (known, unknown) {
+                    let c = ctx(&format!("aost#{oi}:0"));
+                    let mut n = note.borrow_mut();
+                    n.lines.push(format!("{c} Unknown encoder '{codec}'"));
+                    n.lines.push(format!("{c} Error selecting an encoder"));
+                    return Error::not_found("encoder");
+                }
+                if let (Some((format, codec)), None) = (known, asked) {
+                    // a format ffmpeg can write, but not without an external encoder
+                    let c = ctx(&format!("aost#{oi}:0"));
+                    let mut n = note.borrow_mut();
+                    n.lines.push(format!(
+                        "{c} Automatic encoder selection failed Default encoder for format {format} (codec {codec}) is \
+                         probably disabled. Please choose an encoder manually."
+                    ));
+                    n.lines.push(format!("{c} Error selecting an encoder"));
+                    return Error::not_found("encoder");
+                }
                 no_muxer(format!(
                     "Unable to choose an output format for '{}'; use a standard extension for the filename or \
                      specify the format manually.",
@@ -1118,7 +1190,22 @@ fn build_plan(
                     )));
                 }
                 for (f, s) in sel {
-                    picks.push((Source::Stream { file: f, stream: s }, inputs[f].streams[s].media_type(), true));
+                    let st = &inputs[f].streams[s];
+                    if untyped(inputs[f].format.name, st) && !cl.global_flag("copy_unknown") {
+                        if cl.global_flag("ignore_unknown") {
+                            continue;
+                        }
+                        say(
+                            format!(
+                                "{octx} Cannot map stream #{f}:{s} - unsupported type.\n{octx} If you want unsupported \
+                                 types ignored instead of failing, please use the -ignore_unknown option\nIf you want \
+                                 them copied, please use -copy_unknown"
+                            ),
+                            false,
+                        );
+                        return Err(Error::arg(""));
+                    }
+                    picks.push((Source::Stream { file: f, stream: s }, st.media_type(), true));
                 }
             }
         } else {
@@ -1468,7 +1555,7 @@ fn build_plan(
             // ffmpeg turns pictures upright before anything else when the stream carries a
             // rotation (phones), unless `-noautorotate` is given for the input.
             if let Some(turn) = autorotate_filters(&inputs[file], stream) {
-                desc = if desc == "null" { turn.to_string() } else { format!("{turn},{desc}") };
+                desc = if desc == "null" { turn } else { format!("{turn},{desc}") };
             }
             let graph = Graph::parse(&desc, reg)?;
             let c = ctx(&format!("{}f#{}:{}", st.media.letter(), out.index, st.ident.index));
@@ -1646,19 +1733,29 @@ fn big_endian(name: &str) -> &str {
     }
 }
 
-/// The filters that undo a stream's rotation tag, when automatic rotation applies to it.
-fn autorotate_filters(inp: &InputFile, stream: usize) -> Option<&'static str> {
+/// The filters that show a stream's pictures the way it says, when automatic rotation
+/// applies to it. As in ffmpeg, angles count in whole degrees, and of a picture that is
+/// both mirrored and turned by anything but quarter turns only the angle of its first
+/// matrix row is looked at.
+fn autorotate_filters(inp: &InputFile, stream: usize) -> Option<String> {
     let st = &inp.streams[stream];
     if st.media_type() != MediaType::Video || inp.opts.get("autorotate") == Some("0") {
         return None;
     }
-    let degrees: f64 = st.metadata.get("rotate")?.trim().parse().ok()?;
-    match (degrees.rem_euclid(360.0)).round() as i64 {
-        90 => Some("transpose=clock"),
-        180 => Some("hflip,vflip"),
-        270 => Some("transpose=cclock"),
-        _ => None,
-    }
+    let o = Orientation::of(&st.metadata);
+    let degrees = crate::probe::display_rotation(&o.matrix()).round() as i64;
+    let f = match (o.degrees.round() as i64, o.mirrored) {
+        (0 | 360, false) => return None,
+        (0 | 360, true) => "hflip",
+        (90, false) => "transpose=clock",
+        (90, true) => "transpose=cclock_flip",
+        (180, false) => "hflip,vflip",
+        (180, true) => "vflip",
+        (270, false) => "transpose=cclock",
+        (270, true) => "transpose=clock_flip",
+        _ => return Some(format!("rotate={}*PI/180", -degrees)),
+    };
+    Some(f.to_string())
 }
 
 /// Filters implied by output options (`-vf`, `-s`, `-r`, `-aspect`, `-af`, `-ar`, `-ac`, `-vol`).
@@ -1943,6 +2040,8 @@ struct CopyRoute {
     skip: u32,
     /// Its container leaves out a packet that is priming as a whole (edit list).
     skip_hides: bool,
+    /// Take ADTS headers off: the container has no use for them.
+    bare_aac: bool,
 }
 
 enum Route {
@@ -1957,6 +2056,17 @@ fn convert_subtitle(from: CodecId, to: CodecId, data: &[u8], n: u64) -> Result<V
 #[cfg(not(feature = "formats"))]
 fn convert_subtitle(_from: CodecId, _to: CodecId, _data: &[u8], _n: u64) -> Result<Vec<u8>> {
     Err(Error::unsupported("subtitle conversion is not available in this build"))
+}
+
+/// Take the ADTS header off an AAC frame that has one: demuxers leave it where the parameters
+/// change on the way.
+fn strip_adts(d: &mut Vec<u8>) {
+    if d.len() > 9 && d[0] == 0xff && d[1] & 0xf6 == 0xf0 {
+        let len = ((d[3] as usize & 3) << 11) | ((d[4] as usize) << 3) | (d[5] as usize >> 5);
+        if len == d.len() {
+            d.drain(..if d[1] & 1 != 0 { 7 } else { 9 });
+        }
+    }
 }
 
 impl CopyRoute {
@@ -2027,6 +2137,9 @@ impl CopyRoute {
         p.skip_samples = std::mem::take(&mut self.skip).max(p.skip_samples);
         if p.skip_samples > 0 && self.skip_hides {
             p.discard = p.pts.is_some_and(|t| t + p.duration <= 0);
+        }
+        if self.bare_aac {
+            strip_adts(&mut p.data);
         }
         p.stream_index = self.out_index;
         self.count += 1;
@@ -2099,16 +2212,21 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
         if !pkt.time_base.is_valid() {
             pkt.time_base = inp.streams[si].time_base;
         }
+        let place = (inp.index, inp.streams[si].media_type(), inp.streams[si].params.codec_id.name());
+        let trace = crate::debug_ts::on() && !from_replay;
+        if trace {
+            crate::debug_ts::demuxed(0, place.0, place.1, place.2, &pkt, 0);
+        }
         if !from_replay {
+            let off = rescale(inp.ts_offset_us + loop_offset_us, Rational::MICROS, pkt.time_base);
+            pkt.pts = pkt.pts.map(|t| t + off);
+            pkt.dts = pkt.dts.map(|t| t + off);
             if inp.ts_scale != 1.0 {
-                // timestamps only: ffmpeg leaves the durations as they are
+                // counted from the start; timestamps only: ffmpeg leaves the durations as they are
                 let scale = |v: i64| (v as f64 * inp.ts_scale).round() as i64;
                 pkt.pts = pkt.pts.map(scale);
                 pkt.dts = pkt.dts.map(scale);
             }
-            let off = rescale(inp.ts_offset_us + loop_offset_us, Rational::MICROS, pkt.time_base);
-            pkt.pts = pkt.pts.map(|t| t + off);
-            pkt.dts = pkt.dts.map(|t| t + off);
         }
         let cover = inp.streams[si].disposition.attached_pic;
         if cover {
@@ -2116,8 +2234,15 @@ fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared)
             let at = Some(rescale(inp.cut_us.max(0), Rational::MICROS, pkt.time_base));
             (pkt.pts, pkt.dts) = (at, at);
         }
+        if trace {
+            crate::debug_ts::demuxed(1, place.0, place.1, place.2, &pkt, 0);
+        }
         if !from_replay {
             discont.apply(&mut pkt, inp.streams[si].media_type());
+        }
+        if trace {
+            let off = inp.ts_offset_us + loop_offset_us + discont.offset_us();
+            crate::debug_ts::demuxed(2, place.0, place.1, place.2, &pkt, off);
         }
         let ts_us = pkt.dts_or_pts().map(|t| rescale(t, pkt.time_base, Rational::MICROS));
         if let Some(buf) = &mut held {
@@ -2634,6 +2759,9 @@ fn run_decoder(
                     if hidden(&f, &mut unseen) {
                         continue;
                     }
+                    if crate::debug_ts::on() {
+                        crate::debug_ts::decoded(&job.label, &f);
+                    }
                     let Some(f) = trimmed(f, &mut skips) else { continue };
                     if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
                         break 'outer;
@@ -2673,6 +2801,9 @@ fn run_decoder(
                     decoded += 1;
                     if hidden(&f, &mut unseen) {
                         continue;
+                    }
+                    if crate::debug_ts::on() {
+                        crate::debug_ts::decoded(&job.label, &f);
                     }
                     let Some(f) = trimmed(f, &mut skips) else { continue };
                     if !feed(f, &mut pending, &mut counted, &mut handle, &mut sinks) {
@@ -2785,10 +2916,82 @@ struct GraphJob {
     /// Per output with an audio encoder behind it: the requested sample format and
     /// the formats the encoder takes.
     out_fmts: Vec<Option<(Option<SampleFormat>, &'static [SampleFormat])>>,
+    /// Per input: build the graph anew when its frames change (`-reinit_filter`).
+    reinit: Vec<bool>,
+    /// Per output: pictures keep the size of the first one (`-autoscale`).
+    autoscale: Vec<bool>,
+    reg: &'static Registry,
+}
+
+/// Whether a graph that was configured for `known` has to be built anew for frames like `new`.
+fn frames_changed(known: &LinkInfo, new: &LinkInfo) -> bool {
+    match new.media {
+        MediaType::Video => (known.width, known.height, known.pix_fmt) != (new.width, new.height, new.pix_fmt),
+        MediaType::Audio => (known.sample_rate, known.channels) != (new.sample_rate, new.channels),
+        _ => false,
+    }
+}
+
+/// `old` for inputs like `infos`, with outputs like those of `old`: what ffmpeg does when
+/// the size of the pictures or the kind of sound changes on the way. As there, the filters
+/// start from nothing, and what the old ones held back is gone.
+fn rebuild_graph(old: &Graph, infos: &[LinkInfo], autoscale: &[bool], reg: &Registry) -> Result<Graph> {
+    let mut g = old.renewed(reg)?;
+    let formats = old.output_sample_formats();
+    for (o, fmt) in &formats {
+        g.set_output_sample_format(*o, *fmt);
+    }
+    g.configure(infos)?;
+    let mut tails = Vec::new();
+    for (o, (new, first)) in g.outputs.iter().zip(&old.outputs).enumerate() {
+        let (Some(new), Some(first)) = (&new.info, &first.info) else { continue };
+        match first.media {
+            MediaType::Video if (new.width, new.height) != (first.width, first.height) => {
+                if autoscale.get(o).copied().unwrap_or(true) {
+                    tails.push((o, format!("scale={}:{}", first.width, first.height)));
+                }
+            }
+            MediaType::Audio if (new.sample_rate, new.channels) != (first.sample_rate, first.channels) => {
+                let mut desc = Vec::new();
+                if new.sample_rate != first.sample_rate {
+                    desc.push(format!("aresample={}", first.sample_rate));
+                }
+                if new.channels != first.channels {
+                    let layout = crate::probe::info::default_layout(first.channels);
+                    desc.push(format!("aformat=channel_layouts={}", layout.replace(" channels", "c")));
+                }
+                tails.push((o, desc.join(",")));
+            }
+            _ => {}
+        }
+    }
+    if !tails.is_empty() {
+        g = old.renewed(reg)?;
+        for (o, desc) in tails {
+            g.extend_output(o, &desc, reg)?;
+        }
+        for (o, fmt) in &formats {
+            g.set_output_sample_format(*o, *fmt);
+        }
+        g.configure(infos)?;
+    }
+    for (o, (new, first)) in g.outputs.iter_mut().zip(&old.outputs).enumerate() {
+        if !autoscale.get(o).copied().unwrap_or(true) {
+            continue;
+        }
+        // (a later change counts from the first pictures as well)
+        match (&mut new.info, &first.info) {
+            (Some(n), Some(f)) if f.media == MediaType::Video && (n.width, n.height) != (f.width, f.height) => {
+                n.pix_fmt = f.pix_fmt;
+            }
+            (n, f) => n.clone_from(f),
+        }
+    }
+    Ok(g)
 }
 
 fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
-    let GraphJob { mut graph, desc, in_streams, in_rx, out_tx, out_fmts, .. } = job;
+    let GraphJob { mut graph, desc, in_streams, in_rx, out_tx, out_fmts, reinit, autoscale, reg, .. } = job;
     let n_in = in_rx.len();
     let mut rx: Vec<Option<BatchRx<Frame>>> = in_rx.into_iter().map(Some).collect();
     let mut out_tx: Vec<Option<BatchTx<EncMsg>>> = out_tx.into_iter().map(Some).collect();
@@ -2846,7 +3049,7 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
             return Ok(());
         }
     }
-    let infos: Vec<LinkInfo> = infos.into_iter().map(|i| i.unwrap()).collect();
+    let mut infos: Vec<LinkInfo> = infos.into_iter().map(|i| i.unwrap()).collect();
     // A converter at the end of the graph works towards the format of the encoder,
     // as the conversion ffmpeg inserts there does.
     for (o, f) in out_fmts.iter().enumerate() {
@@ -2969,6 +3172,16 @@ fn run_graph(job: GraphJob, shared: &Shared) -> Result<()> {
                         graph.pull_sources_until(t)?;
                     }
                 }
+                let now = link_info_from_frame(&frame, &in_streams[i]);
+                if frames_changed(&infos[i], &now) && (reinit[i] || !graph.let_sizes_through()) {
+                    log_verbose!("Reconfiguring filter graph because the parameters of input {i} changed");
+                    dispatch(&mut graph, &mut out_tx);
+                    infos[i] = now;
+                    graph = rebuild_graph(&graph, &infos, &autoscale, reg)?;
+                    for (j, _) in eof.iter().enumerate().filter(|(_, e)| **e) {
+                        graph.input_eof(j)?;
+                    }
+                }
                 graph.push(i, frame)?;
             }
             None => {
@@ -3027,6 +3240,8 @@ struct EncJob {
     max_rate: Option<Rational>,
     /// `-fps_mode` / `-vsync`, already resolved for the muxer.
     vsync: crate::vsync::Mode,
+    /// `-frame_drop_threshold`, 0 = not given.
+    drop_threshold: f64,
     /// `-enc_time_base` as a rational, when given.
     enc_tb: Option<Rational>,
     src_rate: Rational,
@@ -3052,6 +3267,11 @@ struct EncJob {
 }
 
 impl EncJob {
+    /// What ffmpeg's messages call the stream.
+    fn stream_label(&self) -> String {
+        format!("{}ost#{}:{}/{}", self.media.letter(), self.file_index, self.out_index, self.desc.name)
+    }
+
     /// The stream as the muxer gets to see it.
     fn output_stream(&self, params: &CodecParameters, time_base: Rational) -> Stream {
         let mut params = params.clone();
@@ -3213,6 +3433,9 @@ fn drain_packets(
                     p.time_base = tb;
                 }
                 clock.place(&mut p);
+                if crate::debug_ts::on() {
+                    crate::debug_ts::encoder_gives(&job.stream_label(), job.media, &p);
+                }
                 if let Some((v, shared)) = stats.as_mut() {
                     vstats_line(job, &p, enc.params().frame_rate, v, shared);
                 }
@@ -3224,6 +3447,29 @@ fn drain_packets(
             Err(e) => return Err(e),
         }
     }
+}
+
+/// The frame rate of pictures shown for `seconds`, which may be rounded: a whole number or an
+/// NTSC rate if one is near.
+fn rate_of_duration(seconds: f64) -> Rational {
+    let rate = 1.0 / seconds;
+    let near = |r: Rational| (r.as_f64() / rate - 1.0).abs() < 2e-4;
+    let whole = Rational::new(rate.round().max(1.0) as i64, 1);
+    let ntsc = Rational::new((rate * 1.001).round().max(1.0) as i64 * 1000, 1001);
+    match (near(whole), near(ntsc)) {
+        (true, _) => whole,
+        (_, true) => ntsc,
+        _ => Rational::from_f64(rate, 1001),
+    }
+}
+
+/// The sample rate for an encoder that takes only `rates` (empty: any): the next higher one.
+fn encoder_rate(rates: &[u32], have: u32) -> u32 {
+    if rates.is_empty() || rates.contains(&have) {
+        return have;
+    }
+    let above = rates.iter().copied().filter(|r| *r >= have).min();
+    above.or(rates.iter().copied().max()).unwrap_or(have)
 }
 
 fn create_encoder(
@@ -3241,6 +3487,10 @@ fn create_encoder(
             let link_rate = info.map(|i| i.frame_rate).filter(|r| r.is_valid());
             let rate =
                 job.forced_rate.or(link_rate).or(Some(job.src_rate).filter(|r| r.is_valid())).unwrap_or_else(|| {
+                    if v.duration > 0 && v.time_base.is_valid() {
+                        // what the first frame says
+                        return rate_of_duration(v.time_base.as_f64() * v.duration as f64);
+                    }
                     let guess = v.time_base.inv();
                     if v.time_base.is_valid() && guess.as_f64() <= 240.0 {
                         guess
@@ -3278,7 +3528,7 @@ fn create_encoder(
                 (None, None) => rate.inv(),
             };
             st.link_rate = link_rate.unwrap_or(Rational::ZERO);
-            st.vs = Some(crate::vsync::VideoSync::new(job.vsync));
+            st.vs = Some(crate::vsync::VideoSync::new(job.vsync).drop_below(job.drop_threshold));
             (p, tb)
         }
         Frame::Audio(a) => {
@@ -3352,6 +3602,9 @@ fn send_to_encoder(
         st.audio.feed(a);
     }
     let enc = st.enc.as_mut().unwrap();
+    if crate::debug_ts::on() {
+        crate::debug_ts::encoder_takes(&job.stream_label(), &frame);
+    }
     enc.send_frame_owned(frame).map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
     st.frames += 1;
     let stats = if job.vstats { Some((&mut st.vstats, shared)) } else { None };
@@ -3569,6 +3822,9 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
             }
             EncMsg::Frame(f) => f,
         };
+        if crate::debug_ts::on() {
+            crate::debug_ts::filtered(job.file_index, job.out_index, &frame);
+        }
         // ---- output time window (-ss / -t / -to on the output) ----
         let tb = frame.time_base();
         let t_us = rescale(frame.pts().unwrap_or(0), tb, Rational::MICROS);
@@ -3629,6 +3885,9 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
                 // sample ends the stream behind its first frame, as ffmpeg does.
                 let first = *audio_first.get_or_insert(start + skip);
                 if let Some(e) = job.end_us {
+                    if e == 0 {
+                        break 'recv;
+                    }
                     let limit = rescale(e, Rational::MICROS, per_sample);
                     let left = limit - (start - first);
                     if limit == 0 {
@@ -3660,15 +3919,9 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
             tail_checked = true;
             if let Frame::Audio(a) = &frame {
                 let mut parts = Vec::new();
-                let rates = job.desc.sample_rates;
-                if !rates.is_empty() && !rates.contains(&a.sample_rate) {
-                    let best = rates
-                        .iter()
-                        .copied()
-                        .filter(|r| *r >= a.sample_rate)
-                        .min()
-                        .unwrap_or_else(|| rates.iter().copied().max().unwrap());
-                    parts.push(format!("osr={best}"));
+                let rate = encoder_rate(job.desc.sample_rates, a.sample_rate);
+                if rate != a.sample_rate {
+                    parts.push(format!("osr={rate}"));
                 }
                 if job.desc.max_channels > 0 && a.channels() as u16 > job.desc.max_channels {
                     parts.push(format!("ac={}", job.desc.max_channels));
@@ -3766,15 +4019,18 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
     if alive && st.enc.is_some() && job.media == MediaType::Video && !st.done && failure.is_none() {
         alive = finish_video(&job, &mut st, &mut tx, shared)?;
     }
+    // (an encoder that has seen nothing has nothing to say at the end)
+    let fed = st.enc.is_some();
     if alive && st.enc.is_none() && job.media == MediaType::Audio && !shared.stop.load(Ordering::Relaxed) {
         // No audio arrived (`-ss` past the end, ...). ffmpeg still sets the encoder up from
         // what the filter graph says, and writes a file with an empty stream.
         if let Some(i) = info.as_ref().filter(|i| i.sample_rate > 0 && i.channels > 0) {
+            let most = if job.desc.max_channels > 0 { job.desc.max_channels } else { u16::MAX };
             let empty = fffmpeg_core::frame::AudioFrame::silence(
                 src_fmt.unwrap_or(SampleFormat::S16),
-                i.channels as usize,
+                i.channels.min(most) as usize,
                 0,
-                i.sample_rate,
+                encoder_rate(job.desc.sample_rates, i.sample_rate),
             );
             create_encoder(&job, &Frame::Audio(empty), info.as_ref(), src_fmt, &mut st, &mut tx)?;
         }
@@ -3793,7 +4049,7 @@ fn run_encoder(job: EncJob, mut rx: BatchRx<EncMsg>, mut tx: BatchTx<MuxMsg>, sh
         }
     }
     if let Some(enc) = st.enc.as_mut() {
-        if alive {
+        if alive && fed {
             enc.flush().map_err(|e| Error::InvalidData(format!("encoder '{}': {e}", job.desc.name)))?;
             let mut guard = 0;
             loop {
@@ -3857,7 +4113,10 @@ fn video_sync_mode(
         None => None,
     };
     if let Some(m) = requested {
-        if has_rate && !m.constant() {
+        if m == Mode::Drop {
+            log_warn!("-vsync/fps_mode drop is deprecated");
+        }
+        if has_rate && (!m.constant() || m == Mode::Drop) {
             return Err(Error::arg(
                 "One of -r/-fpsmax was specified together a non-CFR -vsync/-fps_mode. This is contradictory.",
             ));
@@ -3930,6 +4189,8 @@ struct MuxJob {
     sparse: Vec<bool>,
     /// Per stream: copied rather than encoded.
     copied: Vec<bool>,
+    /// What messages call the streams.
+    labels: Vec<String>,
     video_stream: Option<usize>,
     allow_negative_ts: bool,
     shift: TsShift,
@@ -4252,6 +4513,9 @@ impl MuxState {
                 self.last_dts[i] = p.dts;
             }
             p.stream_index = fi;
+            if crate::debug_ts::on() {
+                crate::debug_ts::muxed(&self.job.labels[fi], &p);
+            }
             self.job.muxer.write_packet(&p).map_err(|e| annotate(&self.job.url, e))?;
             self.written += 1;
             self.bytes += p.data.len() as u64;
@@ -4516,6 +4780,7 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
     use crate::fail::Failure;
     let started = Instant::now();
     warn_not_implemented(cl);
+    crate::debug_ts::set(cl.global_flag("debug_ts"));
     // Options that are passed on to demuxers, muxers and codecs: remember which of them
     // anybody looks at, to say so when one is not used (ffmpeg warns as well: "has not
     // been used for any stream").
@@ -4574,6 +4839,15 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         }
     };
     let dry_run = cl.global_flag("plan");
+    if cl.global("sdp_file").is_some() && !dry_run {
+        // a description of RTP outputs, which there are none of
+        let line = "No output streams in the SDP.";
+        shared.give_up(Failure {
+            code: 234,
+            text: format!("{line}\n{} Error writing the SDP.", crate::fail::ctx("Scheduler")),
+        });
+        return Err(Error::arg(line));
+    }
     for o in &plan.outputs {
         // The null muxer writes nowhere: its name (`-`, `/dev/null`, `NUL`) is never a file.
         if !dry_run && o.format.name != "null" {
@@ -4673,8 +4947,7 @@ fn run_plan(
     // Broadcast formats begin anywhere on their clock: time zero is where the first of the
     // streams that are used begins, not the first of all.
     for (f, inp) in inputs.iter_mut().enumerate() {
-        // (after a seek the position counts from the beginning of the file)
-        if inp.ss_us != 0 || inp.start_us == 0 || !matches!(inp.format.name, "mpegts" | "mpeg" | "hls") {
+        if inp.start_us == 0 || !matches!(inp.format.name, "mpegts" | "mpeg" | "hls") {
             continue;
         }
         let in_graph = |s: usize| graphs.iter().any(|g| g.inputs.contains(&(f, s)));
@@ -4687,9 +4960,18 @@ fn run_plan(
             .filter_map(|s| inp.streams[s].start_time.map(|v| rescale(v, inp.streams[s].time_base, Rational::MICROS)))
             .min();
         if let Some(first) = first {
-            inp.ts_offset_us += inp.start_us - first;
+            // (after a seek the position counts from the beginning of the file)
+            if inp.ss_us == 0 {
+                inp.ts_offset_us += inp.start_us - first;
+            }
+            inp.origin_us += first - inp.start_us;
         }
     }
+    sync_inputs(cl, &mut inputs).map_err(|e| {
+        let text = format!("{}\nError : Invalid argument", crate::fail::detail(&e).unwrap_or_default());
+        shared.give_up(crate::fail::Failure { code: 234, text });
+        e
+    })?;
 
     // ---- channels ----
     let mut routes: Vec<Vec<Vec<Route>>> =
@@ -4857,6 +5139,15 @@ fn run_plan(
                 limiting: limiting(o),
                 sparse,
                 copied: o.streams.iter().map(|s| s.encoder.is_none()).collect(),
+                labels: o
+                    .streams
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let codec = s.encoder.map_or("copy", |e| e.name);
+                        format!("{}ost#{}:{i}/{codec}", s.media.letter(), o.index)
+                    })
+                    .collect(),
                 video_stream: o.streams.iter().position(|s| s.media == MediaType::Video),
                 // `dash` keeps timestamps below zero (edit lists); `segment`, `hls` and `tee` move
                 // them in the time bases of the formats they write. The checksum muxers print
@@ -5095,7 +5386,35 @@ fn run_plan(
         graph_src.push(if g_inputs.len() == 1 { Some(g_inputs[0]) } else { None });
         enc_rx.push(rxs);
         let out_fmts = vec![None; out_tx.len()];
+        let given = |v: Option<&str>| v.is_none_or(|v| v.trim() != "0");
+        let raw = g_outputs
+            .iter()
+            .flatten()
+            .all(|&(oi, si)| outputs[oi].streams[si].encoder.is_some_and(|e| e.name == "rawvideo"));
+        let reinit = g_inputs
+            .iter()
+            .map(|&(f, s)| !raw || given(inputs[f].opts.get_for("reinit_filter", ident_of(&inputs[f].streams, s))))
+            .collect();
+        let autoscale = g_outputs
+            .iter()
+            .map(|t| {
+                let Some((oi, si)) = *t else { return true };
+                let st = &outputs[oi].streams[si];
+                let on = given(outputs[oi].fo.get_for("autoscale", st.ident));
+                let raw = st.encoder.is_some_and(|e| e.name == "rawvideo");
+                if !on && !raw {
+                    log_warn!(
+                        "-noautoscale: only raw video can change its size on the way; the pictures of stream #{oi}:{si} \
+                         are scaled to the size of the first one."
+                    );
+                }
+                on || !raw
+            })
+            .collect();
         graph_jobs.push(GraphJob {
+            reinit,
+            autoscale,
+            reg,
             graph,
             complex,
             desc,
@@ -5178,6 +5497,9 @@ fn run_plan(
                             0
                         },
                         skip_hides: matches!(inputs[file].format.name, "mp4" | "mov"),
+                        bare_aac: src.params.codec_id == CodecId::Aac
+                            && !src.params.extradata.is_empty()
+                            && !matches!(o.format.name, "adts" | "mpegts" | "hls" | "segment" | "tee"),
                     })));
                 }
                 Source::File(n) => {
@@ -5247,6 +5569,10 @@ fn run_plan(
                         }
                     }
                     let job = EncJob {
+                        drop_threshold: cl
+                            .global("frame_drop_threshold")
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0.0),
                         label: format!("out#{}:{}/{}", o.index, si, enc.name),
                         file_index: o.index,
                         vstats: st.media == MediaType::Video && vstats_file.is_some(),
@@ -5287,7 +5613,7 @@ fn run_plan(
                             && (o.fo.get("fs").is_some()
                                 || matches!(
                                     o.format.name,
-                                    "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv"
+                                    "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv" | "voc"
                                 )),
                         signal_range: matches!(o.format.name, "matroska" | "webm" | "tee"),
                         threads,

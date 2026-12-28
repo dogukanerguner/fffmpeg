@@ -547,6 +547,9 @@ fn main() -> ExitCode {
         log::emit(log::WARNING, "Use -h to get full help or, even better, run 'man ffmpeg'");
         return ExitCode::from(1);
     }
+    for text in &cl.remarks {
+        log::emit(log::WARNING, text);
+    }
     if cl.trailing {
         log::emit(log::WARNING, "Trailing option(s) found in the command: may be ignored.");
     }

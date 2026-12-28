@@ -4,6 +4,7 @@ use fffmpeg_core::{CodecDesc, CodecId, FormatDesc, Registry, SampleFormat};
 pub mod ac3;
 pub mod adts;
 pub mod alac;
+mod ape;
 pub mod chunkdec;
 pub mod flac;
 pub mod id3;
@@ -11,6 +12,7 @@ pub mod mp2;
 pub mod mp3;
 pub mod ogg;
 mod rawaudio;
+pub mod tta;
 pub mod util;
 
 /// Register everything this crate provides.
@@ -37,6 +39,23 @@ pub fn register(reg: &mut Registry) {
         sample_fmts: &[SampleFormat::S32, SampleFormat::S16],
         max_channels: 8,
         ..CodecDesc::new(CodecId::Alac, "alac", "ALAC (Apple Lossless Audio Codec)")
+    });
+
+    reg.add_codec(CodecDesc {
+        decoder: Some(tta::make_decoder),
+        encoder: Some(tta::make_encoder),
+        sample_fmts: &[SampleFormat::U8, SampleFormat::S16, SampleFormat::S32],
+        max_channels: 16,
+        ..CodecDesc::new(CodecId::Tta, "tta", "TTA (True Audio)")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["tta"],
+        probe: Some(tta::probe),
+        demuxer: Some(tta::open),
+        muxer: Some(tta::create),
+        default_audio: CodecId::Tta,
+        codecs: &[CodecId::Tta],
+        ..FormatDesc::new("tta", "TTA (True Audio)")
     });
 
     reg.add_codec(CodecDesc {

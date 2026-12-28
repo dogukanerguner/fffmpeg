@@ -4,7 +4,7 @@ use super::info::{ChapterInfo, Media, ProgramInfo, Scan, SideData, StreamInfo};
 use super::mp4meta;
 use fffmpeg_core::registry::FormatDesc;
 use fffmpeg_core::traits::Demuxer;
-use fffmpeg_core::{CodecId, MediaType, Rational, Stream};
+use fffmpeg_core::{CodecId, MediaType, Metadata, Orientation, Rational, Stream};
 use std::io::Read;
 
 fn head(path: &str, n: usize) -> Vec<u8> {
@@ -585,31 +585,25 @@ fn ogg(media: &mut Media, streams: &[Stream]) {
 /// A stream's rotation (which demuxers report as a `rotate` entry) as a display matrix.
 fn display_matrix(s: &mut StreamInfo) {
     if let Some(i) = s.tags.iter().position(|(k, _)| k == "rotate") {
-        let rot = s.tags.remove(i).1.parse::<i32>();
-        let Ok(rot) = rot else { return };
-        let one = 1 << 16;
-        let m = match rot.rem_euclid(360) {
-            90 => Some([0, one, 0, -one, 0, 0, 0, 0, 1 << 30]),
-            180 => Some([-one, 0, 0, 0, -one, 0, 0, 0, 1 << 30]),
-            270 => Some([0, -one, 0, one, 0, 0, 0, 0, 1 << 30]),
-            _ => None,
-        };
-        if let Some(m) = m {
-            s.side_data.push(SideData::DisplayMatrix(m));
-        }
+        let mut md = Metadata::new();
+        md.set("rotate", s.tags.remove(i).1);
+        s.side_data.push(SideData::DisplayMatrix(Orientation::of(&md).matrix()));
     }
 }
 
 fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) {
     let movie = mp4meta::read(path);
     for (i, s) in media.streams.iter_mut().enumerate() {
-        // the base frame rate is the one all sample durations are multiples of (known
-        // already when it differs from the average)
-        if let (MediaType::Video, Some(sc), true) = (s.media, scan, s.r_frame_rate == s.avg_frame_rate) {
+        // the base frame rate is the one all sample durations are multiples of, or the clock
+        // itself when that is too fine for a frame rate
+        if let (MediaType::Video, Some(sc), false) = (s.media, scan, s.base_known) {
             let tb = sc.first.get(i).and_then(|p| p.as_ref()).map(|p| p.time_base).filter(|tb| tb.is_valid());
             let step = sc.dts_step.get(i).copied().unwrap_or(0);
             if let (Some(tb), true) = (tb, step > 0 && s.disposition & super::info::DISP_ATTACHED_PIC == 0) {
-                let rate = Rational::new(tb.den, tb.num * step).reduced();
+                let mut rate = Rational::new(tb.den, tb.num * step).reduced();
+                if rate.as_f64() >= 500.0 {
+                    rate = Rational::new(tb.den, tb.num);
+                }
                 if rate.num > 0 && rate.den > 0 {
                     s.r_frame_rate = rate;
                 }
@@ -984,6 +978,9 @@ fn psi(path: &str) -> Psi {
 }
 
 fn mpegts(media: &mut Media, path: &str, scan: Option<&Scan>) {
+    for s in &mut media.streams {
+        s.untyped = s.media == MediaType::Data && s.codec_id == CodecId::Unknown;
+    }
     let psi = psi(path);
     remove_tag(&mut media.format.tags, "service_name");
     remove_tag(&mut media.format.tags, "service_provider");

@@ -19,6 +19,26 @@
   (1.20 / 1.24), EPYC 7763 1.24 / 1.25 (1.16 / 1.17); Neoverse-N2 1.55 / 1.73 times as fast as ffmpeg 6.1 (1.46 / 1.64).
   Rush hour, the slowest clip on x86-64, is 8–11 % faster on one thread.
 - H.264 decoding with many threads needs less memory: 131 MB instead of 145 MB at 1080p on ten cores (ffmpeg: 112 MB).
+- `overlay` picks its working format as ffmpeg does (`format=auto`, `rgb`, …) and gives the same samples, on a main picture with
+  an alpha channel, too. The conversions between formats with alpha are swscale's.
+- `scale` obeys its flags (`bilinear`, `accurate_rnd`, …) when only the pixel format changes. RGB made of YUV that is scaled
+  back to YUV has limited range again (it was written as full range), and `out_range` and `out_color_matrix` count for RGB input.
+- `alimiter` gives ffmpeg's samples.
+- The `r_frame_rate` guess on irregular time stamps is ffmpeg's in nearly all cases (it showed the clock of the file).
+- `libx264` gets the exact times with `-enc_time_base` or without a known frame rate: the decode times ran at a constant rate.
+- `-t 0` and other empty outputs hold no audio frame and work with `libopus` at 44.1 kHz; `-fps_mode drop`; the first of several
+  `-vsync` counts where the later ones are numbers; formats without an encoder (`amr`, `gsm`) give ffmpeg's message and status.
+- **The rotation of phone videos counts in `-filter_complex` too** (they were filtered as stored). `-display_hflip` and
+  `-display_vflip`, any angle for `-display_rotation`, and mirrored pictures in MP4 and Matroska files, read and written.
+- A stream may change on the way: pictures of another size, sound of another rate or number of channels (AAC in ADTS and MPEG-TS,
+  AC-3). The filters start anew and the output stays as it began, as in ffmpeg. Such pictures were an error, and raw `.aac` and
+  `.ac3` files ended at the change; in MPEG-TS the sound went on at the wrong pitch. `-noautoscale`, `-reinit_filter 0`.
+- `-isync`, `-frame_drop_threshold`, `-debug_ts`; streams of unknown type in MPEG-TS stop a `-map` that names them unless
+  `-copy_unknown` or `-ignore_unknown` is given; `-sdp_file` without an RTP output is an error.
+- `-itsscale` counts from the start of the file, and `-copyts -start_at_zero` from the first of the streams that are used.
+- `fffprobe -safe 0` no longer complains about "Unsafe file name".
+- The filters `identity`, `entropy`, `siti` and `bitplanenoise`; VOC files and True Audio (`tta`), read and written.
+- `-seek2any` for MP4 and MOV. The last frame of an MP3 or MP2 file that was cut off is decoded as far as it goes.
 
 ## 0.5.0 — 2026-12-28
 

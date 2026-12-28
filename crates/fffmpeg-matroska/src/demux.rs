@@ -7,6 +7,7 @@
 //! any special casing.
 use crate::codec::{self, AudioHint, PayloadForm};
 use crate::ebml::{self, get_float, get_string, get_uint, id, Elements, UNKNOWN_SIZE};
+use fffmpeg_core::Orientation;
 use fffmpeg_core::{
     Chapter, CodecId, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Demuxer, Error, Input, MediaType, Metadata,
     Options, Packet, ProbeData, Rational, Result, Stream,
@@ -629,7 +630,7 @@ impl MatroskaDemuxer {
         let mut flags = fffmpeg_core::Disposition::default();
         let mut codec_delay = 0u64;
         let (mut pw, mut ph, mut dw, mut dh, mut dunit) = (0u64, 0u64, 0u64, 0u64, 0u64);
-        let mut roll = 0.0f64;
+        let (mut roll, mut yaw) = (0.0f64, 0.0f64);
         let mut color = ColorInfo::UNSPECIFIED;
         let mut raw_fourcc: Vec<u8> = Vec::new();
         let (mut sf, mut osf, mut channels, mut bits) = (8000.0f64, 0.0f64, 1u64, 0u64);
@@ -664,8 +665,10 @@ impl MatroskaDemuxer {
                             id::DISPLAY_UNIT => dunit = get_uint(v),
                             id::PROJECTION => {
                                 for (pid, p) in Elements::new(v) {
-                                    if pid == id::PROJECTION_POSE_ROLL {
-                                        roll = get_float(p);
+                                    match pid {
+                                        id::PROJECTION_POSE_ROLL => roll = get_float(p),
+                                        id::PROJECTION_POSE_YAW => yaw = get_float(p),
+                                        _ => {}
                                     }
                                 }
                             }
@@ -867,12 +870,11 @@ impl MatroskaDemuxer {
         if !name.is_empty() {
             st.metadata.set("title", name);
         }
-        // quarter turns, clockwise, in the way all demuxers report them
-        if roll != 0.0 && roll % 90.0 == 0.0 && roll.abs() <= 360.0 {
-            let turn = (-(roll as i64)).rem_euclid(360);
-            if turn != 0 {
-                st.metadata.set("rotate", turn.to_string());
-            }
+        // (a yaw other than half a turn belongs to pictures of a sphere)
+        if yaw == 0.0 {
+            Orientation::new(-roll, false).store(&mut st.metadata);
+        } else if yaw.abs() == 180.0 {
+            Orientation::new(roll, true).store(&mut st.metadata);
         }
         st.disposition = flags;
         st.disposition.default = flag_default;

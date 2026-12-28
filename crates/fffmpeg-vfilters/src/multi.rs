@@ -340,6 +340,67 @@ fn blend8(d: u8, s: u8, a: u8) -> u8 {
     ((t + (t >> 8)) >> 8) as u8
 }
 
+/// The weight of a picture with opacity `sa` on one with opacity `da`, whose colours are not
+/// premultiplied: `sa / (sa + da - sa * da)`.
+#[inline(always)]
+fn weight8(sa: u8, da: u8) -> u8 {
+    if sa == 0 || sa == 255 || da == 255 {
+        return sa;
+    }
+    let (sa, da) = (sa as u32, da as u32);
+    (sa * 255 * 255 / ((sa + da) * 255 - sa * da)) as u8
+}
+
+/// The alpha plane of a picture, read for its subsampled chroma planes.
+struct ChromaAlpha<'a> {
+    data: &'a [u8],
+    stride: usize,
+    /// Size of the picture.
+    size: (usize, usize),
+    /// log2 of the chroma subsampling.
+    sub: (usize, usize),
+}
+
+impl ChromaAlpha<'_> {
+    /// Opacity of the chroma samples from `(x, y)` on, as ffmpeg averages it: the four pixels
+    /// of a 2x2 block; elsewhere the mean of the horizontal and the vertical average, where
+    /// a direction without a neighbour counts with the pixel itself. `last` is the number of
+    /// samples in front of the column that has no right neighbour, `bottom` tells the same
+    /// of the row below.
+    fn row(&self, out: &mut [u8], x: usize, y: usize, last: usize, bottom: bool) {
+        let (hs, vs) = self.sub;
+        let (w, h) = self.size;
+        let y = (y << vs).min(h - 1);
+        let line = |y: usize| self.data.get(y * self.stride..).and_then(|l| l.get(..w)).unwrap_or(&[]);
+        let top = line(y);
+        let below = if vs > 0 && !bottom && y + 1 < h { Some(line(y + 1)) } else { None };
+        // (whole pairs of pixels in front of the edge)
+        let pairs = if hs > 0 { last.min((w >> 1).saturating_sub(x)).min(out.len()) } else { 0 };
+        let (inner, edge) = out.split_at_mut(pairs);
+        if pairs > 0 {
+            let t = top[2 * x..].chunks_exact(2);
+            match below {
+                Some(b) => {
+                    for ((o, t), b) in inner.iter_mut().zip(t).zip(b[2 * x..].chunks_exact(2)) {
+                        *o = ((t[0] as u32 + t[1] as u32 + b[0] as u32 + b[1] as u32) >> 2) as u8;
+                    }
+                }
+                None => {
+                    for (o, t) in inner.iter_mut().zip(t) {
+                        *o = ((t[0] as u32 + ((t[0] as u32 + t[1] as u32) >> 1)) >> 1) as u8;
+                    }
+                }
+            }
+        }
+        for (i, o) in edge.iter_mut().enumerate() {
+            let at = (x + pairs + i) << hs;
+            let a = top.get(at).copied().unwrap_or(0) as u32;
+            let b = below.and_then(|b| b.get(at)).map_or(a, |&b| b as u32);
+            *o = ((a + ((a + b) >> 1)) >> 1) as u8;
+        }
+    }
+}
+
 /// Blend `ov` (which carries alpha) onto `main` with its top-left corner at `(x, y)`.
 pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
     if ov.width == 0 || ov.height == 0 {
@@ -364,11 +425,15 @@ pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
         if ov.planes.len() < 4 || main.planes.len() < 3 {
             return;
         }
-        let (oplanes, ostride_a) = (&ov.planes, ov.planes[3].stride);
-        let alpha = &ov.planes[3].data;
-        let nplanes = main.planes.len();
-        for p in 0..nplanes.min(4) {
-            let sub = md.kind == PixelKind::PlanarYuv && (p == 1 || p == 2);
+        let (ow, oh) = (ov.width, ov.height);
+        let (mw, mh) = (main.width, main.height);
+        let alpha = &ov.planes[3];
+        let of_ov = ChromaAlpha { data: &alpha.data, stride: alpha.stride, size: (ow, oh), sub: (hs, vs) };
+        let (colour, main_alpha) = main.planes.split_at_mut(3);
+        // (the colours need the opacity of the main picture from before)
+        for (p, dp) in colour.iter_mut().enumerate() {
+            let main_alpha = main_alpha.first().map(|a| (&a.data[..], a.stride));
+            let sub = (hs, vs) != (0, 0) && p > 0;
             let (phs, pvs) = if sub { (hs, vs) } else { (0, 0) };
             // Plane rectangle.
             let px0 = x0 >> phs;
@@ -376,40 +441,45 @@ pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
             let pw = ((x0 + w + (1 << phs) - 1) >> phs) - px0;
             let ph = ((y0 + h + (1 << pvs) - 1) >> pvs) - py0;
             let (sox, soy) = (ox >> phs, oy >> pvs);
-            let src = &oplanes[p.min(oplanes.len() - 1)];
-            let (sdata, sstride) = (&src.data, src.stride);
-            let dp = &mut main.planes[p];
+            // The last column and row of the overlay picture's plane.
+            let last = (ow.div_ceil(1 << phs) - 1).saturating_sub(sox);
+            let bottom = oh.div_ceil(1 << pvs) - 1;
+            let src = &ov.planes[p];
             let dstride = dp.stride;
-            let ow = ov.width;
-            let oh = ov.height;
             let row = |(r, drow): (usize, &mut [u8])| {
-                let d = &mut drow[px0..px0 + pw];
-                let ay = ((soy + r) << pvs).min(oh - 1);
-                let Some(a0) = alpha.get(ay * ostride_a..ay * ostride_a + ow) else { return };
-                if sox >= ow {
-                    return;
-                }
-                if p == 3 {
-                    // Destination alpha: a + da * (1 - a).
-                    for (dv, &a) in d.iter_mut().zip(&a0[sox..]) {
-                        *dv = blend8(*dv, 255, a);
-                    }
-                    return;
-                }
-                let Some(s) = sdata.get((soy + r) * sstride + sox..) else { return };
-                if phs == 0 && pvs == 0 {
-                    for ((dv, &sv), &a) in d.iter_mut().zip(s).zip(&a0[sox..]) {
-                        *dv = blend8(*dv, sv, a);
-                    }
+                let Some(d) = drow.get_mut(px0..px0 + pw) else { return };
+                let Some(s) = src.data.get((soy + r) * src.stride + sox..) else { return };
+                let mut own = Vec::new();
+                let a: &[u8] = if sub {
+                    own.resize(pw, 0);
+                    of_ov.row(&mut own, sox, soy + r, last, soy + r >= bottom);
+                    &own
                 } else {
-                    // Average the alpha over the chroma sample's footprint.
-                    let ay1 = (ay + pvs).min(oh - 1);
-                    let Some(a1) = alpha.get(ay1 * ostride_a..ay1 * ostride_a + ow) else { return };
-                    for (i, (dv, &sv)) in d.iter_mut().zip(s).enumerate() {
-                        let ax = ((sox + i) << phs).min(ow - 1);
-                        let ax1 = (ax + phs).min(ow - 1);
-                        let a = (a0[ax] as u32 + a0[ax1] as u32 + a1[ax] as u32 + a1[ax1] as u32 + 2) >> 2;
-                        *dv = blend8(*dv, sv, a as u8);
+                    let at = (soy + r) * alpha.stride + sox;
+                    let Some(a) = alpha.data.get(at..at + pw) else { return };
+                    a
+                };
+                match main_alpha {
+                    None => {
+                        for ((dv, &sv), &a) in d.iter_mut().zip(s).zip(a) {
+                            *dv = blend8(*dv, sv, a);
+                        }
+                    }
+                    Some((data, stride)) => {
+                        let mut below = Vec::new();
+                        let da: &[u8] = if sub {
+                            below.resize(pw, 0);
+                            let m = ChromaAlpha { data, stride, size: (mw, mh), sub: (hs, vs) };
+                            m.row(&mut below, px0, py0 + r, last, soy + r >= bottom);
+                            &below
+                        } else {
+                            let at = (py0 + r) * stride + px0;
+                            let Some(a) = data.get(at..at + pw) else { return };
+                            a
+                        };
+                        for (((dv, &sv), &a), &da) in d.iter_mut().zip(s).zip(a).zip(da) {
+                            *dv = blend8(*dv, sv, weight8(a, da));
+                        }
                     }
                 }
             };
@@ -417,6 +487,16 @@ pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
                 dp.data[py0 * dstride..].par_chunks_mut(dstride).take(ph).enumerate().for_each(row);
             } else {
                 dp.data[py0 * dstride..].chunks_mut(dstride).take(ph).enumerate().for_each(row);
+            }
+        }
+        if let Some(dp) = main_alpha.first_mut() {
+            // Alpha of both: a + da * (1 - a).
+            for (r, drow) in dp.data.chunks_mut(dp.stride).skip(y0).take(h).enumerate() {
+                let at = (oy + r) * alpha.stride + ox;
+                let (Some(d), Some(a)) = (drow.get_mut(x0..x0 + w), alpha.data.get(at..at + w)) else { return };
+                for (dv, &a) in d.iter_mut().zip(a) {
+                    *dv = blend8(*dv, 255, a);
+                }
             }
         }
         return;
@@ -433,11 +513,13 @@ pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
         let s = &sp.data[(oy + r) * sp.stride + ox * opx..];
         for (dpx, spx) in d.chunks_exact_mut(mpx).zip(s.chunks_exact(opx)) {
             let a = spx[oa];
+            let over = a;
+            let a = ml.3.map_or(a, |ma| weight8(a, dpx[ma]));
             dpx[ml.0] = blend8(dpx[ml.0], spx[ol.0], a);
             dpx[ml.1] = blend8(dpx[ml.1], spx[ol.1], a);
             dpx[ml.2] = blend8(dpx[ml.2], spx[ol.2], a);
             if let Some(ma) = ml.3 {
-                dpx[ma] = blend8(dpx[ma], 255, a);
+                dpx[ma] = blend8(dpx[ma], 255, over);
             }
         }
     };

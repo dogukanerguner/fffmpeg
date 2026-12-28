@@ -495,11 +495,11 @@ ffmpeg -y -i $IN/audio.wav -af "agate" out.wav
 @afl-dyn-24 [audio] exact:out.wav
 ffmpeg -y -i $IN/audio.wav -af "agate=threshold=0.1:ratio=2" out.wav
 
-# the look-ahead limiter and compand with a delay are our own algorithms: level and length only
-@afl-dyn-lossy-0 [audio] lossy:out.wav
+# compand with a delay is our own algorithm: level and length only
+@afl-dyn-lossy-0 [audio] exact:out.wav
 ffmpeg -y -i $IN/audio.wav -af "alimiter=limit=0.2" out.wav
 
-@afl-dyn-lossy-1 [audio] lossy:out.wav
+@afl-dyn-lossy-1 [audio] exact:out.wav
 ffmpeg -y -i $IN/audio.wav -af "alimiter=limit=0.3:attack=2:release=20:level=0" out.wav
 
 @afl-dyn-lossy-2 [audio] lossy:out.wav

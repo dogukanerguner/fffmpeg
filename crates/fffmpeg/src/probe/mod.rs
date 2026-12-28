@@ -15,6 +15,7 @@ use fffmpeg_core::rational::rescale;
 use fffmpeg_core::registry::FormatDesc;
 use fffmpeg_core::traits::Demuxer;
 use fffmpeg_core::{MediaType, Rational, Stream};
+pub use info::display_rotation;
 use info::{Media, StreamInfo, DISPOSITIONS};
 use std::fmt::Write as _;
 
@@ -91,7 +92,7 @@ pub fn describe_stream_info(file: usize, s: &StreamInfo, show_ids: bool) -> Stri
     if let Some((_, l)) = s.tags.iter().find(|(k, _)| k == "language") {
         let _ = write!(line, "({l})");
     }
-    let _ = write!(line, ": {}: {}", capitalize(s.media.name()), s.codec_name);
+    let _ = write!(line, ": {}: {}", capitalize(s.kind()), if s.untyped { "none" } else { &s.codec_name });
     if !s.decoder_name.is_empty() {
         let _ = write!(line, " ({})", s.decoder_name);
     }
@@ -323,7 +324,12 @@ const EAC3_PROFILE_ATMOS: i32 = 30;
 /// that signals SBR / parametric stereo implicitly looks like plain AAC-LC at half the
 /// sample rate until its first frame is read. For that the file is opened a second
 /// time, so only regular files are examined.
-pub fn refined_streams(url: &str, format: &FormatDesc, d: &dyn Demuxer) -> Vec<Stream> {
+pub fn refined_streams(
+    url: &str,
+    format: &FormatDesc,
+    d: &dyn Demuxer,
+    options: &fffmpeg_core::Options,
+) -> Vec<Stream> {
     use fffmpeg_core::CodecId;
     let mut streams = d.streams().to_vec();
     // codecs whose first packet says more than the container
@@ -336,8 +342,7 @@ pub fn refined_streams(url: &str, format: &FormatDesc, d: &dyn Demuxer) -> Vec<S
     if todo == 0 || !std::path::Path::new(url).is_file() {
         return streams;
     }
-    let options = fffmpeg_core::Options::new();
-    let Ok((_, mut second)) = crate::pipeline::open_demuxer(crate::registry(), url, Some(format.name), &options) else {
+    let Ok((_, mut second)) = crate::pipeline::open_demuxer(crate::registry(), url, Some(format.name), options) else {
         return streams;
     };
     let mut seen = vec![false; streams.len()];
