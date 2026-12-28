@@ -36,7 +36,7 @@ use crate::bits::BitReader;
 use crate::latm::{self, copy_bits, LatmState};
 use crate::mdct::{kbd_window, sine_window, Mdct};
 use crate::sbr::{self, SbrBits, SbrFrame, SbrPayload};
-use crate::sbr_dsp::{SbrSynth, StereoBack, StereoJob};
+use crate::sbr_dsp::{SbrSynth, StereoBack, StereoJob, StereoOut};
 use crate::tables::{SWB_LONG, SWB_SHORT};
 use crate::vlc::{decode_tables, DecodeTables};
 use fffmpeg_audio::chunkdec::{self, ChunkConfig, ChunkedDecoder, Decoded, Kernel, Stage};
@@ -848,7 +848,7 @@ struct AacStage {
     /// Finishes the frames a decoder with [`AacDecoder::defer_stereo`] left open.
     stereo: Option<Box<StereoBack>>,
     /// Its output; a frame without an SBR element repeats it.
-    stereo_out: Vec<Vec<f32>>,
+    stereo_out: StereoOut,
 }
 
 /// One frame of priming restores the overlap-add state of AAC-LC.
@@ -2287,7 +2287,7 @@ impl AacStage {
             first_pts: None,
             after_reset: false,
             stereo: None,
-            stereo_out: Vec::new(),
+            stereo_out: [vec![0.0; 2 * FRAME], vec![0.0; 2 * FRAME]],
         }
     }
 
@@ -2350,19 +2350,50 @@ impl AacStage {
 
     /// The second half of a frame a decoder with `defer_stereo` left open.
     fn finish_stereo(&mut self, job: Option<StereoJob>) -> AudioData {
-        if self.stereo_out.len() != 2 {
-            self.stereo_out = vec![vec![0.0; 2 * FRAME]; 2];
-        }
         if let Some(job) = job {
             let back = self.stereo.get_or_insert_with(|| Box::new(StereoBack::new()));
-            let (l, r) = self.stereo_out.split_at_mut(1);
-            back.finish(job, [&mut l[0], &mut r[0]]);
+            back.finish(job, &mut self.stereo_out);
         }
-        AudioData::F32(self.stereo_out.clone())
+        AudioData::F32(self.stereo_out.to_vec())
     }
 }
 
 impl Stage for AacStage {
+    /// The second half of the frames of a batch, on all cores: afterwards the blocks of
+    /// `decoded` are complete.
+    fn finish_batch(&mut self, decoded: &mut [Decoded]) {
+        // the open blocks, and for each whether it has a frame of its own
+        let mut open: Vec<(&mut AudioData, bool)> = Vec::new();
+        let mut jobs = Vec::new();
+        for d in decoded.iter_mut() {
+            let mut deferred = std::mem::take(&mut d.deferred).into_iter();
+            for (data, _) in d.blocks.iter_mut().filter(|(data, _)| data.channels() == 0) {
+                let Some(job) = deferred.next().and_then(|d| d.downcast::<Option<StereoJob>>().ok()) else { continue };
+                open.push((data, job.is_some()));
+                jobs.extend(*job);
+            }
+        }
+        if open.is_empty() {
+            return;
+        }
+        let mut out = if jobs.is_empty() {
+            Vec::new().into_iter()
+        } else {
+            self.stereo.get_or_insert_with(|| Box::new(StereoBack::new())).finish_all(jobs).into_iter()
+        };
+        let mut open = open.into_iter().peekable();
+        while let Some((data, own)) = open.next() {
+            if own {
+                self.stereo_out = out.next().unwrap_or_default();
+            }
+            // kept only where the next frame repeats it, or for the next batch
+            *data = AudioData::F32(match open.peek() {
+                Some((_, true)) => std::mem::take(&mut self.stereo_out).into(),
+                _ => self.stereo_out.to_vec(),
+            });
+        }
+    }
+
     fn emit(&mut self, packet: &Packet, blocks: Vec<(AudioData, u32)>, out: &mut VecDeque<Frame>) {
         self.emit_deferred(packet, blocks, Vec::new(), out)
     }
