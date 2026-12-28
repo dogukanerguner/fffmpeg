@@ -91,21 +91,6 @@ impl Picture {
             ctb_w: s.ctb_w,
         }
     }
-
-    /// Mid grey without motion: what stands in for a picture that is missing.
-    pub fn fill_grey(&mut self, luma: u32, chroma: u32) {
-        match &mut self.samples {
-            Samples::Eight(p) => p.iter_mut().for_each(|p| p.fill(128)),
-            Samples::High(p) => {
-                for (c, p) in p.iter_mut().enumerate() {
-                    p.fill(1 << (if c == 0 { luma } else { chroma } - 1));
-                }
-            }
-        }
-        self.motion.fill(Motion::NONE);
-        self.slices = vec![SliceRefs::default()];
-        self.slice_of.fill(0);
-    }
 }
 
 impl Picture {

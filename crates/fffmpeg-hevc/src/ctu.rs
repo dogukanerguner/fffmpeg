@@ -831,7 +831,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             v += 1;
         }
         if v == 5 {
-            v += self.cabac.exp_golomb(0) as i32;
+            v += self.cabac.exp_golomb(0).min(1 << 16) as i32;
         }
         let offset = 3 * (self.sps.bit_depth_luma as i32 - 8);
         if v > 26 + offset {

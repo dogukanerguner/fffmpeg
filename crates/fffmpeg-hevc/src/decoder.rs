@@ -81,6 +81,8 @@ pub struct HevcDecoder {
     duration: i64,
     time_base: Rational,
     eof: bool,
+    /// What went wrong with a picture that ended when the next one began.
+    late_error: Option<Error>,
     check: Option<Md5>,
     /// Pictures whose hash was right, and wrong.
     pub checked: (usize, usize),
@@ -111,6 +113,7 @@ impl HevcDecoder {
             duration: 0,
             time_base: Rational::new(1, 25),
             eof: false,
+            late_error: None,
             check: None,
             checked: (0, 0),
         };
@@ -238,7 +241,10 @@ impl HevcDecoder {
                 // nothing to refer to
                 self.skipping = true;
             }
-            finished?;
+            if let Err(e) = finished {
+                // that is about the picture before: this one is decoded all the same
+                self.late_error.get_or_insert(e);
+            }
         }
         if self.skipping {
             return Ok(());
@@ -255,7 +261,10 @@ impl HevcDecoder {
         let last = self.current.as_ref().and_then(|c| c.last.as_ref());
         let header = SliceHeader::parse(data, nal_type, &sps, &pps, last)?;
         if first {
+            // (the rest of a picture that cannot be decoded is passed over)
+            self.skipping = true;
             self.start_picture(nal_type, temporal_id, sps, pps, &header)?;
+            self.skipping = false;
         }
         let Some(c) = &mut self.current else { return Ok(()) };
         let refs = c.ref_lists(&header)?;
@@ -312,6 +321,7 @@ impl HevcDecoder {
         let sets = self.reference_sets(h, poc, &sps, is_idr(nal_type));
         self.dpb.retain(|p| p.marking != Marking::Unused || p.waiting.is_some());
         self.bump(&sps, true);
+        let sets = sets?;
         let output = h.pic_output && !(self.skip_leading && matches!(nal_type, RASL_N | RASL_R));
         let frame = output.then(|| self.frame(&sps, irap));
         let mut info = self.spare.take().filter(|i| i.fits(&sps)).unwrap_or_else(|| Info::new(&sps));
@@ -375,12 +385,12 @@ impl HevcDecoder {
         }
     }
 
-    /// The reference picture set (8.3.2): marks the pictures, and stands in for missing ones.
-    fn reference_sets(&mut self, h: &SliceHeader, poc: i32, sps: &Arc<Sps>, idr: bool) -> [Vec<Reference>; 3] {
+    /// The reference picture set (8.3.2): marks the pictures, and finds those the current one refers to.
+    fn reference_sets(&mut self, h: &SliceHeader, poc: i32, sps: &Arc<Sps>, idr: bool) -> Result<[Vec<Reference>; 3]> {
         let mut sets: [Vec<Reference>; 3] = Default::default();
         if idr {
             self.dpb.iter_mut().for_each(|p| p.marking = Marking::Unused);
-            return sets;
+            return Ok(sets);
         }
         let low = (1i32 << sps.log2_max_poc_lsb) - 1;
         let mut keep = vec![Marking::Unused; self.dpb.len()];
@@ -409,6 +419,7 @@ impl HevcDecoder {
         for (p, k) in self.dpb.iter_mut().zip(keep) {
             p.marking = k;
         }
+        let mut missing = None;
         for (set, value, used, found, marking) in wanted {
             let fits = |p: &Stored| {
                 p.sps.width == sps.width
@@ -416,18 +427,14 @@ impl HevcDecoder {
                     && (p.sps.bit_depth_luma, p.sps.bit_depth_chroma) == (sps.bit_depth_luma, sps.bit_depth_chroma)
                     && p.sps.log2_ctb == sps.log2_ctb
             };
-            let pic = match found.filter(|i| fits(&self.dpb[*i])) {
-                Some(i) => self.dpb[i].pic.clone(),
-                None if !used => continue,
-                None => {
-                    let mut pic = Picture::new(sps);
-                    pic.fill_grey(sps.bit_depth_luma as u32, sps.bit_depth_chroma as u32);
-                    let pic = Arc::new(pic);
-                    let (pic2, sps) = (pic.clone(), sps.clone());
-                    self.dpb.push(Stored { pic: pic2, poc: value, marking, waiting: None, latency: 0, sps });
-                    pic
+            let Some(i) = found.filter(|i| fits(&self.dpb[*i])) else {
+                // the picture was lost, or could not be decoded for want of another
+                if used && missing.is_none() {
+                    missing = Some(value);
                 }
+                continue;
             };
+            let pic = self.dpb[i].pic.clone();
             if used {
                 sets[set].push(Reference { pic, poc: value, long_term: marking == Marking::Long });
             }
@@ -438,7 +445,10 @@ impl HevcDecoder {
                 r.poc = p.poc;
             }
         }
-        sets
+        match missing {
+            Some(poc) => Err(invalid(&format!("the reference picture with POC {poc} is missing"))),
+            None => Ok(sets),
+        }
     }
 
     // ------------------------------------------------------------------ output
@@ -584,6 +594,9 @@ impl Current {
     fn decode(&mut self, h: &SliceHeader, refs: &[Vec<Reference>; 2], data: &[u8]) -> Result<()> {
         let (index, pic) = (self.pic.slices.len() as u16, &mut self.pic);
         pic.slices.push(SliceRefs([0, 1].map(|l| refs[l].iter().map(|r| (r.poc, r.long_term)).collect())));
+        if self.info.headers.len() >= u16::MAX as usize {
+            return Err(invalid("too many slices"));
+        }
         self.info.headers.push(Arc::new(h.clone()));
         debug_assert_eq!(index as usize + 1, self.info.headers.len());
         let (sps, pps) = (&*self.sps, &*self.pps);
@@ -664,7 +677,8 @@ impl Decoder for HevcDecoder {
             }
             None => self.decode_nals(&annexb_nals(&packet.data), false),
         };
-        r.and(self.finish_picture())
+        let r = r.and(self.finish_picture());
+        r.and(self.late_error.take().map_or(Ok(()), Err))
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {

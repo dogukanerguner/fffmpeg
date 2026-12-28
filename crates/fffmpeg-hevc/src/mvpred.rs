@@ -169,7 +169,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         let mut v = [0i32; 2];
         for i in 0..2 {
             if some[i] {
-                let a = 1 + if more[i] { 1 + self.cabac.exp_golomb(1) as i32 } else { 0 };
+                let a = 1 + if more[i] { 1 + (self.cabac.exp_golomb(1) & 0xffff) as i32 } else { 0 };
                 v[i] = if self.cabac.bypass() { -a } else { a };
             }
         }

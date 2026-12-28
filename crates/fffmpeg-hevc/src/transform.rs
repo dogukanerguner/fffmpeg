@@ -82,8 +82,8 @@ mod tests {
         assert_eq!(DCT[31][..4], [4, -13, 22, -31]);
         // a flat block
         let mut c = vec![0; 64];
-        c[0] = 64;
+        c[0] = 512;
         inverse(&mut c, 3, false, 8, 1);
-        assert_eq!(c, vec![8; 64]);
+        assert_eq!(c, vec![4; 64]);
     }
 }
