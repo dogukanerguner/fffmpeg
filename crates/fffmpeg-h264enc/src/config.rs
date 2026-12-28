@@ -519,10 +519,10 @@ impl Params {
                 MeMethod::Umh,
                 MeMethod::Umh,
             ][pi],
-            me_range: [8, 16, 16, 16, 16, 12, 16, 16, 24, 24][pi],
+            me_range: [8, 16, 16, 12, 16, 12, 12, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
             part_quick: pi < 6,
-            hpel_sad: pi < 6,
+            hpel_sad: pi < 7,
             list_slack: if pi == 1 {
                 64
             } else if pi == 2 {
@@ -535,7 +535,7 @@ impl Params {
                 1 << 20
             },
             rect_slack: [0, 0, 66, 66, 66, 66, 72, 72, 72, 72][pi],
-            me_wide: [255, 255, 12, 10, 8, 14, 6, 4, 4, 4][pi],
+            me_wide: [255, 255, 12, 14, 8, 14, 10, 4, 4, 4][pi],
             p8x8: true,
             i4x4: true,
             i8x8: true,
@@ -550,7 +550,7 @@ impl Params {
             },
             rd_near: if pi == 5 { 16 } else { 8 },
             i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
-            i4_min: if (1..6).contains(&pi) { Some(600) } else { None },
+            i4_min: if (1..7).contains(&pi) { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
             skip_sad: [4, 5, 1, 1, 1, 1, 1, 1, 1, 1][pi],
             skip_limit: if pi < 2 { 8 } else { u32::MAX },
