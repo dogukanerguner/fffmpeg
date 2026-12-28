@@ -17,7 +17,7 @@ def run(t,c,n,err=subprocess.DEVNULL):
     return time.time()-w,ru.ru_utime+ru.ru_stime,ru.ru_maxrss/1024,ru.ru_nvcsw,e
 print("| clip | tool | threads | wall | CPU | busy | MB | switches |\n|---|---|---|---|---|---|---|---|")
 for c in clips:
-    J=[(t,n) for t in tools for n in ((0,1) if t=="ffmpeg" else (0,1,4,6,7,8,10))]
+    J=[(t,n) for t in tools for n in ((0,1) if t=="ffmpeg" else (0,1))]
     R={j:[] for j in J}
     for i in range(runs):
         for j in J: R[j].append(run(tools[j[0]],c,j[1])[:4])

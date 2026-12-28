@@ -4,10 +4,10 @@ out=${1:-probe-out}; runs=${2:-5}; mkdir -p "$out"; out=$(cd "$out" && pwd); roo
 export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
 { echo "## Speed probe"; uname -srm; lscpu | grep 'Model name'; nproc; ffmpeg -version | head -n 1; } >"$rep"
 T=()
-build() { (cd "$2" && cargo build --release --target-dir "$root/target/ab" -p fffmpeg) >"$out/build-$1.log" 2>&1 && cp "$root/target/ab/release/fffmpeg" "target/bin-$1" \
+build() { (cd "$2" && cargo build --release --target-dir "$root/target/ab" -p fffmpeg $F) >"$out/build-$1.log" 2>&1 && cp "$root/target/ab/release/fffmpeg" "target/bin-$1" \
     && T+=("$1=$root/target/bin-$1") || { echo "build of $1 failed" >>"$rep"; tail -n 20 "$out/build-$1.log" >>"$rep"; }; }
-mkdir -p target
-case $(uname -m) in x86_64) a=x86_64 ;; *) a=aarch64 ;; esac
+mkdir -p target; F=
+case $(uname -m) in x86_64) a=x86_64; F='--features fffmpeg-codecs-video/asm' ;; *) a=aarch64 ;; esac
 v3=fffmpeg-0.3.0-$a-unknown-linux-gnu.tar.gz
 mkdir -p target/v3 && curl -fsSL -o target/v3.tgz "https://github.com/${GITHUB_REPOSITORY}/releases/download/v0.3.0/$v3" && tar -xzf target/v3.tgz -C target/v3 \
     && b=$(find target/v3 -name fffmpeg -type f | head -n 1) && [ -n "$b" ] && T+=("v030=$root/$b")

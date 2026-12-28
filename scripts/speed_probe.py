@@ -17,16 +17,16 @@ def make(f, *a):
     if not os.path.exists(p(f)):
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *a, p(f)])
 make("av1.mkv", "-i", p("v720long.y4m"), "-c:v", "libsvtav1", "-preset", "10", "-crf", "35")
-if not os.path.exists(p("hev2.aac")):
+if not os.path.exists(p("hev2.m4a")):
     subprocess.run(["curl", "-fsSL", "-o", p("ps.mp4"), "https://fate-suite.ffmpeg.org/aac/al_sbr_ps_06_new.mp4"])
-    make("hev2.aac", "-stream_loop", "40", "-i", p("ps.mp4"), "-c", "copy", "-f", "adts")
-for f in ("av1.mkv", "hev2.aac"):
+    make("hev2.m4a", "-stream_loop", "40", "-i", p("ps.mp4"), "-c", "copy")
+for f in ("av1.mkv", "hev2.m4a"):
     print(f, os.path.getsize(p(f)) if os.path.exists(p(f)) else "missing", "\n")
 
 clips = bench.camera_clips(os.path.expanduser("~/.cache/fffmpeg-bench")) if os.environ.get("CI") else []
 null = ["-f", "null", "-"]
 raw = lambda *vf: ["-i", p("v1080.y4m"), "-vf", ",".join(vf)] + null
-J = [("av1 dec", ["-i", p("av1.mkv")] + null), ("av1 dec t1", ["-threads", "1", "-i", p("av1.mkv")] + null), ("hev2 dec", ["-i", p("hev2.aac")] + null), ("hev2 dec t1", ["-threads", "1", "-i", p("hev2.aac")] + null),
+J = [("av1 dec", ["-i", p("av1.mkv")] + null), ("av1 dec t1", ["-threads", "1", "-i", p("av1.mkv")] + null), ("hev2 dec", ["-i", p("hev2.m4a")] + null), ("hev2 dec t1", ["-threads", "1", "-i", p("hev2.m4a")] + null),
      ("vstack", ["-i", p("v720long.y4m"), "-i", p("v720long.y4m"), "-filter_complex", "vstack"] + null), ("hstack plain", ["-i", p("v720long.y4m"), "-i", p("v720long.y4m"), "-filter_complex", "hstack"] + null),
      ("opus51", ["-i", p("music51.opus")] + null), ("opus51 wav", ["-i", p("music51.opus"), p("o.wav")]), ("opus51 t1", ["-threads", "1", "-i", p("music51.opus")] + null), ("opus", ["-i", p("music.opus")] + null),
      ("sws bicubic 720", raw("scale=1280:720")), ("sws lanczos 720", raw("scale=1280:720:flags=lanczos")),
