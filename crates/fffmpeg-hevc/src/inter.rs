@@ -581,10 +581,12 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             // (whichever kernels another test gets meanwhile, their results are the same)
-            crate::x86::mc::NARROW.store(true, std::sync::atomic::Ordering::Relaxed);
-            predictions::<u8>(8);
-            predictions::<u16>(10);
-            crate::x86::mc::NARROW.store(false, std::sync::atomic::Ordering::Relaxed);
+            use crate::x86::mc::AT_MOST;
+            for tier in [2, 1, 3] {
+                AT_MOST.store(tier, std::sync::atomic::Ordering::Relaxed);
+                predictions::<u8>(8);
+                predictions::<u16>(10);
+            }
         }
     }
 }
