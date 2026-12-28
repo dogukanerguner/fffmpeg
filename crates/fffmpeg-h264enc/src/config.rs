@@ -95,6 +95,9 @@ pub struct Params {
     /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost
     /// (0: never).
     pub rect_slack: u32,
+    /// Blocks of a P macroblock only try the references whose cost for the whole macroblock
+    /// is within this many 64ths of the best one's.
+    pub ref_slack: u32,
     /// Partitions are only searched when the 16x16 cost is above this many lambdas, in P
     /// and in B pictures: below there is nothing for their extra bits to gain.
     pub part_min: [u32; 2],
@@ -488,7 +491,7 @@ impl Params {
             // ultrafast is a Constrained Baseline stream, as libx264's is.
             cabac: pi > 0,
             t8x8: pi > 0,
-            refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
+            refs: [1, 1, 1, 2, 2, 3, 4, 6, 12, 15][pi],
             bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
             // `veryfast` can do without: comparing structures costs 5 % and saves 0.1 % of the bits.
             b_adapt: pi >= 3,
@@ -525,7 +528,7 @@ impl Params {
             me_range: [8, 16, 16, 12, 16, 12, 12, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
             part_quick: pi < 6,
-            hpel_sad: pi < 7,
+            hpel_sad: pi < 9,
             list_slack: if pi == 1 {
                 64
             } else if pi == 2 {
@@ -537,8 +540,9 @@ impl Params {
             } else {
                 1 << 20
             },
-            rect_slack: [0, 0, 66, 66, 66, 66, 72, 72, 72, 72][pi],
-            me_wide: [255, 255, 12, 14, 8, 14, 10, 4, 4, 4][pi],
+            ref_slack: if pi == 6 { 80 } else { 1 << 20 },
+            rect_slack: [0, 0, 66, 66, 66, 66, 72, 80, 80, 80][pi],
+            me_wide: [255, 255, 12, 14, 8, 14, 14, 4, 4, 4][pi],
             p8x8: true,
             i4x4: true,
             i8x8: true,
@@ -551,10 +555,10 @@ impl Params {
                 5 => [100, 100],
                 _ => [0, 24],
             },
-            rd_near: if pi == 5 { 16 } else { 8 },
+            rd_near: [8, 8, 8, 8, 8, 16, 16, 8, 4, 4][pi],
             i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
             quick_intra: pi == 0,
-            i4_min: if (1..7).contains(&pi) { Some(600) } else { None },
+            i4_min: if pi > 0 { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
             skip_sad: [4, 5, 1, 1, 1, 1, 1, 1, 1, 1][pi],
             skip_limit: if pi < 2 { 8 } else { u32::MAX },
