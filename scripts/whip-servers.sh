@@ -131,14 +131,14 @@ Y
     cc -o whip-gst "$HERE/whip-gst.c" $(pkg-config --cflags --libs gstreamer-webrtc-1.0 gstreamer-sdp-1.0) || { bad "whip-gst.c"; continue; }
     for x in "h264-opus" "baseline-opus" "h264-opus -whip_flags dtls_active" "baseline-opus -map 0:v"; do
       set -- $x; port=$((port + 1)); rm -f got.mkv
-      timeout -k 5 60 python3 "$HERE/whip-gst.py" $port ./whip-gst got.mkv > $s-$port.log 2>&1 & g=$!
+      GST_DEBUG=2 timeout -k 5 60 python3 "$HERE/whip-gst.py" $port ./whip-gst got.mkv > $s-$port.log 2>&1 & g=$!
       for _ in $(seq 50); do grep -q ready $s-$port.log && break; sleep 0.2; done
       m="-map 0"; [ $# = 3 ] && [ "$2" = -map ] && m=
       timeout -k 5 40 "$FF" -v verbose -nostdin -re -i "$1.mkv" -t 7 $m -c copy "${@:2}" -f whip http://127.0.0.1:$port/whip > tx.log 2>&1; r=$?
       wait $g
       if [ -n "$m" ]; then judge "gstreamer, $x" "$1.mkv" $r tx.log anysync
       else n=$(ffprobe -v error -count_frames -show_entries stream=nb_read_frames -of csv=p=0 got.mkv); [ $r = 0 ] && [ "${n:-0}" -gt 180 ] && say "ok   gstreamer, only the picture: $n" || bad "only the picture: exit $r, $n"; fi
-      noted tx.log; cat $s-$port.log >> $s.log
+      noted tx.log; grep -E "WARN|ERROR|error|pad " $s-$port.log | cut -c1-260 | head -20; cat $s-$port.log >> $s.log
     done ;;
   aiortc)
     for l in 0 5; do

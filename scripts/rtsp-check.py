@@ -53,7 +53,15 @@ for kind in "va":
     if len(g) < (secs - 1.5) / step * (0.5 if lossy else 1):
         bad.append(f"{kind}: too few")
     if not lossy and (same != len(run) or not fine or first > (70 if kind == "v" else 2)):
-        bad.append(f"{kind}: not the same")
+        # which ones they are in the source; "x": unknown
+        runs = []
+        for h in (h for _, h in g):
+            i = at.get(h)
+            if runs and (runs[-1][1] is None) == (i is None) and (i is None or i == runs[-1][1] + 1):
+                runs[-1][1:] = [i, runs[-1][2] + 1]
+            else:
+                runs.append([i, i, 1])
+        bad.append(f"{kind}: not the same: " + " ".join(f"{n}x" if a is None else f"{a}-{b}" for a, b, n in runs[:12]))
 if len(delay) == 2:
     off = (delay["a"] - delay["v"]) * 1000
     say.append(f"sound {off:+.0f} ms")
