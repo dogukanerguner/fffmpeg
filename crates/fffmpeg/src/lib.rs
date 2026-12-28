@@ -200,6 +200,14 @@ fn build_registry() -> Registry {
         no_file: true,
         ..FormatDesc::new("rtp", "RTP")
     });
+    #[cfg(feature = "network")]
+    reg.add_format(FormatDesc {
+        muxer: Some(fffmpeg_net::whip::muxer),
+        default_video: CodecId::H264,
+        default_audio: CodecId::Opus,
+        no_file: true,
+        ..FormatDesc::new("whip", "WebRTC-HTTP ingestion protocol")
+    });
     #[cfg(all(feature = "network", feature = "mpegts"))]
     reg.add_format(FormatDesc {
         extensions: &["sdp"],

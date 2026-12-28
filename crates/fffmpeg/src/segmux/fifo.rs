@@ -104,9 +104,9 @@ impl Refusal {
     }
 }
 
-fn is_live(url: &str) -> bool {
+fn is_live(format: &str, url: &str) -> bool {
     let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
-    matches!(scheme.as_deref(), Some("rtmp" | "rtmps" | "srt" | "rtsp" | "rtsps" | "icecast"))
+    matches!(scheme.as_deref(), Some("rtmp" | "rtmps" | "srt" | "rtsp" | "rtsps" | "icecast")) || format == "whip"
 }
 
 /// An SRT output that waits for its receiver: whoever calls may leave again.
@@ -117,8 +117,8 @@ fn is_served(url: &str, opts: &Options) -> bool {
 }
 
 /// `-reconnect 1` on an output that is a live stream.
-pub(crate) fn wants_reconnect(url: &str, opts: &Options) -> Result<bool> {
-    Ok(is_live(url) && flag(opts, "reconnect", false)?)
+pub(crate) fn wants_reconnect(format: &str, url: &str, opts: &Options) -> Result<bool> {
+    Ok(is_live(format, url) && flag(opts, "reconnect", false)?)
 }
 
 fn invalid(key: &str, v: &str) -> Error {
@@ -500,7 +500,7 @@ impl FifoMuxer {
         for (k, v) in dict(opts.get("format_opts")).iter() {
             options.set(k, v);
         }
-        if config.recover && is_live(url) && !options.contains("rw_timeout") {
+        if config.recover && is_live(desc.name, url) && !options.contains("rw_timeout") {
             // a server that is gone without a word must be noticed
             options.set("rw_timeout", STALL_US);
         }
@@ -689,12 +689,14 @@ mod tests {
         for kind in [ConnectionRefused, ConnectionReset, TimedOut, BrokenPipe, Other, HostUnreachable] {
             assert_eq!(of(kind, false).limit(false), None);
         }
-        assert!(wants_reconnect("rtmp://h/a/b", &opts(&[("reconnect", "1")])).unwrap());
-        assert!(!wants_reconnect("rtmp://h/a/b", &Options::new()).unwrap());
-        assert!(wants_reconnect("srt://h:9", &opts(&[("reconnect", "1")])).unwrap());
+        assert!(wants_reconnect("flv", "rtmp://h/a/b", &opts(&[("reconnect", "1")])).unwrap());
+        assert!(!wants_reconnect("flv", "rtmp://h/a/b", &Options::new()).unwrap());
+        assert!(wants_reconnect("flv", "srt://h:9", &opts(&[("reconnect", "1")])).unwrap());
         assert!(is_served("srt://:9?latency=1&mode=listener", &Options::new()));
         assert!(is_served("srt://:9", &opts(&[("mode", "listener")])));
         assert!(!is_served("srt://h:9?mode=caller", &opts(&[("mode", "listener")])));
-        assert!(!wants_reconnect("out.flv", &opts(&[("reconnect", "1")])).unwrap());
+        assert!(wants_reconnect("whip", "https://h/a", &opts(&[("reconnect", "1")])).unwrap());
+        assert!(!wants_reconnect("mp4", "https://h/a", &opts(&[("reconnect", "1")])).unwrap());
+        assert!(!wants_reconnect("mp4", "out.flv", &opts(&[("reconnect", "1")])).unwrap());
     }
 }
