@@ -460,6 +460,12 @@ ffmpeg -y -v error -i $IN/src.mp4 -vn -ss 100 o.opus; echo rc=$?
 @r4-err-amr [errors] stdout
 ffmpeg -y -v error -i $IN/src.mp4 -vn o.amr 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
 
+@r4-err-gsm-codec [errors] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -c:a gsm o.gsm 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
+
+@r4-err-amr-codec [errors] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -c:a libopencore_amrnb o.amr 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
+
 @r4-err-gsm [errors] stdout
 ffmpeg -y -v error -i $IN/src.mp4 -vn o.gsm 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
 

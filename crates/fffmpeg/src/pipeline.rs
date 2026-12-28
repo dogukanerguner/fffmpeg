@@ -1061,7 +1061,17 @@ fn build_plan(
             None => reg.muxer_for_filename(&fo.url).ok_or_else(|| {
                 let ext = fo.url.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
                 let known = [("amr", "amr_nb"), ("gsm", "gsm")].into_iter().find(|k| k.0 == ext);
-                if let (Some((format, codec)), true) = (known, fo.all("c").is_empty()) {
+                let asked = fo.all("c").into_iter().rfind(|o| o.spec.is_empty() || o.spec.starts_with('a'));
+                let asked = asked.map(|o| o.value.trim().to_string());
+                let unknown = asked.as_deref().filter(|c| *c != "copy" && reg.encoder_by_name(c).is_none());
+                if let (Some(_), Some(codec)) = (known, unknown) {
+                    let c = ctx(&format!("aost#{oi}:0"));
+                    let mut n = note.borrow_mut();
+                    n.lines.push(format!("{c} Unknown encoder '{codec}'"));
+                    n.lines.push(format!("{c} Error selecting an encoder"));
+                    return Error::not_found("encoder");
+                }
+                if let (Some((format, codec)), None) = (known, asked) {
                     // a format ffmpeg can write, but not without an external encoder
                     let c = ctx(&format!("aost#{oi}:0"));
                     let mut n = note.borrow_mut();
