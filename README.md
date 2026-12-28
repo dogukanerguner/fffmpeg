@@ -369,8 +369,8 @@ relies on `ring` for its cryptography, as TLS does here: that crate has parts in
 Checked in CI (`scripts/whip-servers.sh`) against MediaMTX 1.23 (on Linux and Windows, also with TLS, passwords, a restart
 of the server and lost packets), GStreamer 1.28's `webrtcbin` and aiortc: every picture and every packet of sound arrives as
 in the source, in step. With 10 % of all UDP packets lost, MediaMTX still passes on every picture of a 0.8 Mbit/s stream
-(and nine of ten packets of sound); at 4 Mbit/s it gives up on a missing packet before it can be sent again, and pictures
-break already at 2 %. Browsers, and hosted services such as Twitch or Cloudflare, have not been tried.
+(and nine of ten packets of sound); at 4 Mbit/s it often gives up on a missing packet before it can be sent again, and
+pictures break already at 2 %. Browsers, and hosted services such as Twitch or Cloudflare, have not been tried.
 
 **Missing**: STUN and TURN servers and ICE over TCP (the server has to be reachable by UDP), trickle ICE and ICE restarts,
 RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and AV1, simulcast, and receiving (WHEP).

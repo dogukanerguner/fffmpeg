@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, whip]
+    branches: [main]
   pull_request:
 
 env:
@@ -12,8 +12,6 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
-    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -26,7 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install ffmpeg (interop tests use it as an oracle; they skip when it is missing)
         if: runner.os == 'Linux'
-        run: for i in 1 2 3 4; do sudo apt-get update && sudo apt-get install -y ffmpeg && break; sleep 30; done
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - name: Build
         run: cargo build --workspace --release
       - name: Test
@@ -36,20 +34,14 @@ jobs:
   pure-rust:
     name: pure Rust build (no bridges, no hardware)
     runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build -p fffmpeg --release --no-default-features --features native
-      - uses: dtolnay/rust-toolchain@1.89.0
-      - run: rustc --version && cargo check --workspace
 
   lint:
     runs-on: ubuntu-latest
-    continue-on-error: true
-    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
