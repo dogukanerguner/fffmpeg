@@ -302,7 +302,7 @@ const WINDOW4: [f32; 21] = [
     3.837_202e-3,
     3.892_051_5e-3,
     1.865_816_9e-3,
-    -3.060_122_9e-3,
+    -3.060_123e-3,
     1.091_376_2e-2,
     2.043_850_9e-2,
     2.887_573_9e-2,
@@ -333,7 +333,7 @@ impl Synthesis {
             .map(|i| {
                 let j = i.min(n - i);
                 // the sign of the second half changes with every other block
-                let odd = i != j && (i / (2 * bands) + j / (2 * bands)) % 2 != 0;
+                let odd = i != j && !(i / (2 * bands) + j / (2 * bands)).is_multiple_of(2);
                 half[j] * bands as f32 * if odd { 1.0 } else { -1.0 }
             })
             .collect();

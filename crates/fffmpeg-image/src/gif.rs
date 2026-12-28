@@ -1091,7 +1091,7 @@ fn encode_picture(p: &Picture) -> Vec<u8> {
         } else {
             rect = (x_min, y_min, x_max - x_min + 1, y_max - y_min + 1);
         }
-        changed = Some(mask).filter(|_| p.flags.transdiff);
+        changed = p.flags.transdiff.then_some(mask);
     }
     // Decoders clear to "transparent" only when the disposed picture declares a
     // transparent index (otherwise to the background colour), so force one.

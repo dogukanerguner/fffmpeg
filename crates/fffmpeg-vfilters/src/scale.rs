@@ -765,7 +765,7 @@ mod tests {
                     let px = [1606u16, 802, 3212, 4095];
                     for (plane, v) in o.planes.iter().zip(px) {
                         let row = &plane.data[..2 * 50];
-                        assert!(row.chunks_exact(2).all(|p| p == v.to_le_bytes()), "{fmt} {flags} {v}");
+                        assert!(row.as_chunks::<2>().0.iter().all(|p| *p == v.to_le_bytes()), "{fmt} {flags} {v}");
                     }
                     continue;
                 }

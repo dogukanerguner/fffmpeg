@@ -235,7 +235,7 @@ fn ssim_deep(a: &Plane, b: &Plane, w: usize, h: usize, peak: i32) -> Option<f64>
         let mut out = vec![[0i64; 4]; zw];
         for y in 4 * by..4 * by + 4 {
             let (ra, rb) = (<[u8; 2]>::line(a, y, 4 * zw), <[u8; 2]>::line(b, y, 4 * zw));
-            for ((s, ca), cb) in out.iter_mut().zip(ra.chunks_exact(4)).zip(rb.chunks_exact(4)) {
+            for ((s, ca), cb) in out.iter_mut().zip(ra.as_chunks::<4>().0.iter()).zip(rb.as_chunks::<4>().0.iter()) {
                 for (x, y) in ca.iter().zip(cb) {
                     let (x, y) = (x.get() as i64, y.get() as i64);
                     s[0] += x;

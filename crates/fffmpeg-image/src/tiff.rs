@@ -131,7 +131,7 @@ fn parse(d: &[u8]) -> Result<(Reader<'_>, Ifd)> {
                 let at = r.u32(e + 8)? as usize;
                 let part = |o: usize| r.u32(at.saturating_add(o)).map(i64::from);
                 if let (5, Ok(num), Ok(den)) = (r.u16(e + 2)?, part(0), part(4)) {
-                    ifd.density[tag as usize - 282] = Some(Rational::new(num, den)).filter(|_| num > 0 && den > 0);
+                    ifd.density[tag as usize - 282] = (num > 0 && den > 0).then(|| Rational::new(num, den));
                 }
             }
             284 => ifd.planar = one(&r)?,
@@ -342,7 +342,7 @@ fn decode_picture(d: &[u8], r: &Reader<'_>, i: &Ifd) -> Result<VideoFrame> {
         Some(b) => (b.across(w), b.down(h), i.rows_per_strip.div_ceil(b.high)),
         None => (w, h, i.rows_per_strip),
     };
-    let row_bytes = blocks.as_ref().map_or((w * chans * bits + 7) / 8, |b| w * b.bytes());
+    let row_bytes = blocks.as_ref().map_or((w * chans * bits).div_ceil(8), |b| w * b.bytes());
     let rps = rows_per_strip.min(h);
     let strips_per_plane = (h + rps - 1) / rps;
     // Decode every plane into a contiguous buffer.
@@ -788,7 +788,7 @@ mod tests {
                     let mut f = test_frame(fmt, w, h);
                     if fmt == PixelFormat::Pal8 {
                         // (the colours of a TIFF have no alpha)
-                        f.planes[1].data.chunks_exact_mut(4).for_each(|c| c[3] = 255);
+                        f.planes[1].data.as_chunks_mut::<4>().0.iter_mut().for_each(|c| c[3] = 255);
                     }
                     let n = f.planes[0].data.len();
                     f.planes[0].data[n / 3..n / 2].fill(0);
@@ -862,7 +862,7 @@ mod tests {
                 // the others, not even its own)
                 let mut f = test_frame(fmt, width, 40);
                 if fmt == PixelFormat::Pal8 {
-                    f.planes[1].data.chunks_exact_mut(4).for_each(|c| c[3] = 255);
+                    f.planes[1].data.as_chunks_mut::<4>().0.iter_mut().for_each(|c| c[3] = 255);
                 }
                 let seen = if fmt == PixelFormat::Pal8 { PixelFormat::Bgra } else { fmt };
                 let path = dir.file(&format!("o_{}_{comp:?}.tiff", fmt.name()));

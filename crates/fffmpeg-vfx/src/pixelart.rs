@@ -30,7 +30,7 @@ fn blend(a: Px, b: Px, s: i32) -> Px {
     let one = |i: usize| match s {
         4 => (a[i] >> 1) + (b[i] >> 1),
         8 => b[i],
-        _ => (a[i] as i32 + ((b[i] as i32 - a[i] as i32) * s >> 3)) as u8,
+        _ => (a[i] as i32 + (((b[i] as i32 - a[i] as i32) * s) >> 3)) as u8,
     };
     [one(0), one(1), one(2), if s == 8 { b[3] } else { 0 }]
 }

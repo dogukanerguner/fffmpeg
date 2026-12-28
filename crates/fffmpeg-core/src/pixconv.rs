@@ -436,7 +436,7 @@ impl Converter {
 /// 4:2:0 as 4:2:2 with every chroma row twice: swscale takes the chroma of such pictures as it
 /// is, without a blend of rows, for RGB with one byte per pixel in the same size.
 pub fn for_small_rgb(src: &VideoFrame) -> Option<VideoFrame> {
-    if !matches!(src.format, PixelFormat::Yuv420p | PixelFormat::Yuva420p) || src.width % 2 != 0 {
+    if !matches!(src.format, PixelFormat::Yuv420p | PixelFormat::Yuva420p) || !src.width.is_multiple_of(2) {
         return None;
     }
     let mut dst = VideoFrame::new(PixelFormat::Yuv422p, src.width, src.height);
@@ -457,7 +457,7 @@ pub fn for_small_rgb(src: &VideoFrame) -> Option<VideoFrame> {
 /// `bgr8` as a picture with a palette: the bytes stay, their colours are written down.
 fn with_fixed_palette(mut picture: VideoFrame) -> VideoFrame {
     let mut colors = VideoFrame::new(PixelFormat::Pal8, picture.width, picture.height).planes.swap_remove(1);
-    for (i, c) in (0u8..=255).zip(colors.data.chunks_exact_mut(4)) {
+    for (i, c) in (0u8..=255).zip(colors.data.as_chunks_mut::<4>().0.iter_mut()) {
         c.copy_from_slice(&[(i >> 6) * 85, (i >> 3 & 7) * 36, (i & 7) * 36, 255]);
     }
     picture.format = PixelFormat::Pal8;
@@ -473,7 +473,7 @@ fn widen_small(src: &VideoFrame, bgr: bool) -> VideoFrame {
     dst.color = src.color;
     let (sp, dp) = (&src.planes[0], &mut dst.planes[0]);
     for (from, to) in sp.data.chunks(sp.stride.max(1)).zip(dp.data.chunks_mut(dp.stride)) {
-        for (v, o) in from.iter().zip(to.chunks_exact_mut(3)).take(src.width) {
+        for (v, o) in from.iter().zip(to.as_chunks_mut::<3>().0.iter_mut()).take(src.width) {
             let (r, g, b) = if bgr { (v & 7, v >> 3 & 7, v >> 6) } else { (v >> 5, v >> 2 & 7, v & 3) };
             o.copy_from_slice(&[r * 36, g * 36, b * 85]);
         }
@@ -513,7 +513,7 @@ fn rgb_to_words(src: &VideoFrame, format: PixelFormat, color: ColorInfo) -> Opti
         let stride = plane.stride;
         for_bands(&mut plane.data, stride, h, w * h, |y, row| {
             let lines = at.map(|(p, first, _)| &src.planes[p].data[y * src.planes[p].stride + first..]);
-            for (x, o) in row.chunks_exact_mut(2).take(w).enumerate() {
+            for (x, o) in row.as_chunks_mut::<2>().0.iter_mut().take(w).enumerate() {
                 let sample = |i: usize| {
                     let k = x * at[i].2;
                     if bytes == 1 {
@@ -560,7 +560,7 @@ fn planar_rgb_words(src: &VideoFrame, format: PixelFormat) -> Option<VideoFrame>
                     out.for_each(|o| o[..2].fill(255));
                     continue;
                 };
-                for (o, s) in out.zip(sp.data[y * sp.stride..].chunks_exact(2)) {
+                for (o, s) in out.zip(sp.data[y * sp.stride..].as_chunks::<2>().0.iter()) {
                     let v = u16::from_le_bytes([s[0], s[1]]);
                     o[..2].copy_from_slice(&(v << (16 - bits) | v >> (2 * bits - 16)).to_le_bytes());
                 }
@@ -573,12 +573,15 @@ fn planar_rgb_words(src: &VideoFrame, format: PixelFormat) -> Option<VideoFrame>
         for (c, p) in PLANES.into_iter().enumerate() {
             let Some(dp) = dst.planes.get_mut(p) else { continue };
             for (y, row) in dp.data.chunks_mut(dp.stride).take(h).enumerate() {
-                let from = src.planes[0].data[y * src.planes[0].stride..].chunks_exact(2).skip(c).step_by(n);
+                let from = src.planes[0].data[y * src.planes[0].stride..].as_chunks::<2>().0.iter().skip(c).step_by(n);
                 if c >= n {
-                    row.chunks_exact_mut(2).for_each(|o| o.copy_from_slice(&(u16::MAX >> down).to_le_bytes()));
+                    row.as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .for_each(|o| o.copy_from_slice(&(u16::MAX >> down).to_le_bytes()));
                     continue;
                 }
-                for (o, s) in row[..2 * w].chunks_exact_mut(2).zip(from) {
+                for (o, s) in row[..2 * w].as_chunks_mut::<2>().0.iter_mut().zip(from) {
                     o.copy_from_slice(&(u16::from_le_bytes([s[0], s[1]]) >> down).to_le_bytes());
                 }
             }
@@ -640,7 +643,7 @@ fn change_depth(src: &VideoFrame, dst: &mut VideoFrame) {
             alpha.data.fill(255);
         } else {
             let opaque = ((1u16 << d) - 1).to_le_bytes();
-            alpha.data.chunks_exact_mut(2).for_each(|o| o.copy_from_slice(&opaque));
+            alpha.data.as_chunks_mut::<2>().0.iter_mut().for_each(|o| o.copy_from_slice(&opaque));
         }
     }
     for (i, (sp, dp)) in src.planes.iter().zip(&mut dst.planes).enumerate() {

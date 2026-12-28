@@ -456,7 +456,7 @@ impl Diffusion {
         for (row, out) in from.data.chunks(from.stride).zip(to.data.chunks_mut(to.stride)).take(h) {
             // `last`: the error of the pixel to the left; `corner`: of the one above it
             let (mut last, mut corner) = ([0i32; 3], above[0]);
-            for (x, (px, o)) in row.chunks_exact(3).zip(&mut out[..w]).enumerate() {
+            for (x, (px, o)) in row.as_chunks::<3>().0.iter().zip(&mut out[..w]).enumerate() {
                 let (up, right) = (above[x + 1], above[x + 2]);
                 let mut level = [0u8; 3];
                 for c in 0..3 {
@@ -1000,12 +1000,16 @@ impl Scaler {
                 for x in (0..c.dw).step_by(BLOCK) {
                     let n = BLOCK.min(c.dw - x);
                     t.from(x).v32(tier, 1 << 18, 27 - bits, &mut yy[..n]);
-                    for (o, v) in row[2 * x..].chunks_exact_mut(2).zip(&yy[..n]) {
+                    for (o, v) in row[2 * x..].as_chunks_mut::<2>().0.iter_mut().zip(&yy[..n]) {
                         o.copy_from_slice(&((*v).clamp(0, (1 << bits) - 1) as u16).to_le_bytes());
                     }
                 }
             }
-            None => row.chunks_exact_mut(2).for_each(|o| o.copy_from_slice(&((1u16 << bits) - 1).to_le_bytes())),
+            None => row
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .for_each(|o| o.copy_from_slice(&((1u16 << bits) - 1).to_le_bytes())),
         }
     }
 
@@ -1534,7 +1538,7 @@ impl Component {
                 }
             }
             Source::DeepAlpha { bits } => {
-                for (o, s) in words[..n].iter_mut().zip(line(3).chunks_exact(2)) {
+                for (o, s) in words[..n].iter_mut().zip(line(3).as_chunks::<2>().0.iter()) {
                     *o = (u16::from_le_bytes([s[0], s[1]]) << (14 - bits)) as i16;
                 }
             }
