@@ -534,7 +534,8 @@ impl HevcDecoder {
     /// A picture nobody uses, for the slices given.
     fn picture(&mut self, sps: &Sps, slices: Vec<SliceRefs>) -> Arc<Picture> {
         self.pictures.retain(|p| Arc::strong_count(p) > 1 || p.fits(sps));
-        for p in &mut self.pictures {
+        // (one of another size may have been let go of by a thread since the line above)
+        for p in self.pictures.iter_mut().filter(|p| p.fits(sps)) {
             if let Some(free) = Arc::get_mut(p) {
                 free.restart(slices);
                 return p.clone();
