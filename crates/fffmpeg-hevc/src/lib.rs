@@ -18,6 +18,7 @@ mod simd;
 pub mod slice;
 mod thread;
 mod transform;
+mod v8;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 

@@ -2,7 +2,7 @@
 //! (H.265 clauses 7.3.8.6 and 8.5.3.2) and the prediction itself.
 use crate::cabac::*;
 use crate::ctu::{Cu, Part, SliceDecoder, MODE_INTRA};
-use crate::inter::{self, Plane, Weighting};
+use crate::inter::{self, Plane, Spare, Target, Weighting};
 use crate::pic::{Motion, Mv, Pixel, DONE};
 use crate::slice::SliceType;
 use fffmpeg_core::Result;
@@ -115,10 +115,18 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             self.coded_motion(cu, pb)
         };
         let stride = self.info.unit_w;
+        let row = [motion; 16];
         for r in 0..h / 4 {
-            let row = (y / 4 + r) * stride + x / 4;
+            let at = (y / 4 + r) * stride + x / 4;
             // SAFETY: blocks of this picture that are not published yet.
-            unsafe { self.pic.motion.get_mut(row..row + w / 4) }.fill(motion);
+            let to = unsafe { self.pic.motion.get_mut(at..at + w / 4) };
+            // (copies of a fixed size need no call)
+            match w / 4 {
+                2 => to.copy_from_slice(&row[..2]),
+                4 => to.copy_from_slice(&row[..4]),
+                8 => to.copy_from_slice(&row[..8]),
+                n => to.copy_from_slice(&row[..n]),
+            }
         }
         self.predict_inter(x, y, w, h, &motion);
         Ok(merge)
@@ -223,25 +231,28 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         let stacked = matches!(part, Part::Rows | Part::RowsUp | Part::RowsDown);
         let mut list = [Motion::NONE; 6];
         let mut n = 0;
-        let mut add = |m: Option<Motion>| {
-            if let Some(m) = m {
-                list[n] = m;
-                n += 1;
-            }
-        };
+        // the next candidate, and the end of the search if it is the one
+        macro_rules! add {
+            ($m:expr) => {
+                if let Some(m) = $m {
+                    if n == wanted {
+                        return m;
+                    }
+                    list[n] = m;
+                    n += 1;
+                }
+            };
+        }
         let a1 = if second && beside { None } else { near(pb.x - 1, pb.y + pb.h - 1) };
-        let b1 = if second && stacked { None } else { near(pb.x + pb.w - 1, pb.y - 1) };
-        let b1 = b1.filter(|m| a1 != Some(*m));
-        // what B0 and B2 are compared with is the motion at B1 even where B1 itself was
+        add!(a1);
+        // what B0 and B2 are compared with is the motion at B1 even where B1 itself is
         // dropped for being that of A1
-        let at_b1 = if second && stacked { None } else { near(pb.x + pb.w - 1, pb.y - 1) };
-        let b0 = near(pb.x + pb.w, pb.y - 1).filter(|m| at_b1 != Some(*m));
-        let a0 = near(pb.x - 1, pb.y + pb.h).filter(|m| a1 != Some(*m));
-        let all = a1.is_some() && b1.is_some() && b0.is_some() && a0.is_some();
-        let b2 = if all { None } else { near(pb.x - 1, pb.y - 1).filter(|m| a1 != Some(*m) && at_b1 != Some(*m)) };
-        [a1, b1, b0, a0, b2].into_iter().for_each(&mut add);
-        if n > wanted {
-            return list[wanted];
+        let b1 = if second && stacked { None } else { near(pb.x + pb.w - 1, pb.y - 1) };
+        add!(b1.filter(|m| a1 != Some(*m)));
+        add!(near(pb.x + pb.w, pb.y - 1).filter(|m| b1 != Some(*m)));
+        add!(near(pb.x - 1, pb.y + pb.h).filter(|m| a1 != Some(*m)));
+        if n < 4 {
+            add!(near(pb.x - 1, pb.y - 1).filter(|m| a1 != Some(*m) && b1 != Some(*m)));
         }
         let b_slice = self.h.kind == SliceType::B;
         if self.h.temporal_mvp && n < self.h.max_merge {
@@ -376,34 +387,49 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
             let (px, py, size) = (x >> sub, y >> sub, (w >> sub, h >> sub));
             let (pw, ph) = self.pic.size[c];
-            let mut used = [0; 2];
-            let mut n = 0;
-            for l in 0..2 {
-                let r = m.ref_idx[l];
-                if r < 0 {
-                    continue;
-                }
-                let pic = &self.refs[l][r as usize].pic;
+            let lists: &[usize] = match m.ref_idx {
+                [_, -1] => &[0],
+                [-1, _] => &[1],
+                _ => &[0, 1],
+            };
+            // weights that change nothing are none
+            let weight = |l: usize| {
+                let t = self.h.weights.as_ref()?;
+                t[l].get(usize::try_from(m.ref_idx[l]).ok()?).map(|r| r[c])
+            };
+            let plain = (1 << self.h.weight_shift[sub], 0);
+            let weights = lists.iter().any(|l| weight(*l).is_some_and(|w| w != plain)).then(|| Weighting {
+                shift: self.h.weight_shift[sub],
+                by_list: [lists[0], lists[lists.len() - 1]].map(|l| weight(l).unwrap_or(plain)),
+            });
+            // SAFETY: as in `samples`.
+            let dst = unsafe { self.planes[c].get_mut(py * pw + px..(py + size.1) * pw) };
+            let scratch = &mut *self.scratch;
+            let [a, b, spare] = &mut *scratch.blocks;
+            for (n, &l) in lists.iter().enumerate() {
+                let r = m.ref_idx[l] as usize;
+                let pic = &self.refs[l][r].pic;
                 // the rows the filter takes in, and one more for vectors that read past the block
                 let (first, end) = inter::rows(py as i32, size.1, m.mv[l], c > 0, ph);
                 let there = pic.wait(if end == ph { DONE } else { end << sub }) >> sub;
                 let end = (end + 1).min(there).min(ph);
                 // SAFETY: these rows are published.
-                let data = unsafe { self.ref_planes[l][r as usize][c].get(first * pw..end * pw) };
+                let data = unsafe { self.ref_planes[l][r][c].get(first * pw..end * pw) };
                 let plane = Plane { data, first, w: pw, h: ph };
-                let out = &mut self.scratch.blocks[n];
-                inter::fetch(plane, px as i32, py as i32, size, m.mv[l], c > 0, depth, out);
-                used[n] = l;
-                n += 1;
+                let last = n + 1 == lists.len() && weights.is_none();
+                // the last prediction goes to the picture at once, the others wait in `a` and `b`
+                let target = match (n, last) {
+                    (0, true) => Target::Picture(&mut *dst, pw, None),
+                    (0, false) => Target::Block(&mut *a),
+                    (_, true) => Target::Picture(&mut *dst, pw, Some(&*a)),
+                    (_, false) => Target::Block(&mut *b),
+                };
+                let spare = Spare { area: &mut *scratch.area, block: &mut *spare };
+                inter::fetch(plane, px as i32, py as i32, size, m.mv[l], c > 0, depth, spare, target);
             }
-            let weights = self.h.weights.as_ref().map(|t| Weighting {
-                shift: self.h.weight_shift[sub],
-                by_list: used.map(|l| m.ref_idx[l].try_into().map_or((0, 0), |r: usize| t[l][r][c])),
-            });
-            let [a, b] = &*self.scratch.blocks;
-            // SAFETY: as in `samples`.
-            let dst = unsafe { self.planes[c].get_mut(py * pw + px..(py + size.1) * pw) };
-            P::combine(dst, pw, size, (a, (n == 2).then_some(b)), weights, depth);
+            if weights.is_some() {
+                P::combine(dst, pw, size, (a, (lists.len() == 2).then_some(b)), weights, depth);
+            }
         }
     }
 }

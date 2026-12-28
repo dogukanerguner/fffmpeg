@@ -1,21 +1,25 @@
 //! Pictures: sample planes and the motion that later pictures refer to.
 use crate::ps::Sps;
-use crate::simd::Kernels;
+use crate::simd::{Kernels, Native};
+use crate::v8::V8;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 
 /// A sample of 8 bits, or of up to 16.
-pub trait Pixel: Kernels + Copy + Default + Send + Sync + 'static {
+pub trait Pixel: Kernels + Native + Copy + Default + Send + Sync + 'static {
     fn new(v: i32) -> Self;
     fn get(self) -> i32;
     /// The same in 16 bits, which vector code has more of at once.
     fn narrow(v: i16) -> Self;
     fn wide(self) -> i16;
+    fn load(v: &[Self; 8]) -> V8;
+    /// The lanes are values of samples.
+    fn store(v: V8, to: &mut [Self; 8]);
 }
 
 macro_rules! pixel {
-    ($($t:ty)*) => {
+    ($($t:ty: $from:ident $to:ident,)*) => {
         $(impl Pixel for $t {
             #[inline(always)]
             fn new(v: i32) -> $t {
@@ -33,10 +37,21 @@ macro_rules! pixel {
             fn wide(self) -> i16 {
                 self as i16
             }
+            #[inline(always)]
+            fn load(v: &[$t; 8]) -> V8 {
+                V8::$from(v)
+            }
+            #[inline(always)]
+            fn store(v: V8, to: &mut [$t; 8]) {
+                v.$to(to)
+            }
         })*
     };
 }
-pixel! { u8 u16 }
+pixel! {
+    u8: from_bytes to_bytes,
+    u16: from_words to_words,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mv {

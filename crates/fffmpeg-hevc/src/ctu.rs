@@ -2,7 +2,7 @@
 //! reconstruction as it is read.
 use crate::cabac::*;
 use crate::filter::{Filter, Lines};
-use crate::inter::{Block, NO_BLOCK};
+use crate::inter::{Area, Block, NO_BLOCK};
 use crate::intra::Edges;
 use crate::pic::{Motion, Picture, Pixel, Shared};
 use crate::ps::{Layout, Pps, Sps};
@@ -151,7 +151,8 @@ pub struct Reference {
 /// Buffers of a decoding thread for one kind of samples.
 pub struct Scratch<P> {
     coeffs: Box<Coeffs>,
-    pub blocks: Box<[Block; 2]>,
+    pub blocks: Box<[Block; 3]>,
+    pub area: Box<Area<P>>,
     edges: Box<Edges>,
     pub lines: Lines<P>,
 }
@@ -160,7 +161,8 @@ impl<P: Pixel> Scratch<P> {
     pub fn new() -> Scratch<P> {
         Scratch {
             coeffs: Box::new([0; 2048]),
-            blocks: Box::new([NO_BLOCK; 2]),
+            blocks: Box::new([NO_BLOCK; 3]),
+            area: vec![P::default(); std::mem::size_of::<Area<u8>>()].try_into().unwrap_or_else(|_| unreachable!()),
             edges: Box::new(Edges { left: [0; 129], top: [0; 129] }),
             lines: Lines::new(),
         }
