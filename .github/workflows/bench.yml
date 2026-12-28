@@ -1,191 +1,43 @@
-# Head-to-head benchmark against the distribution's ffmpeg on GitHub's Linux runners,
-# x86-64 and AArch64. The numbers in the README come from an Apple M5; this workflow is
-# where the Linux figures come from. Shared runners are noisy (2-4 vCPUs, neighbours on
-# the same host), so read the result as an order of magnitude, not as a lab measurement.
-#
-# Run it by hand (Actions -> Bench -> Run workflow) or wait for the weekly run. The
-# report is written to the job summary and uploaded as the artifact `bench-<arch>`.
+# TEMPORARY on compat-r7: SVT-AV1 teardown stress on Linux. Restored before hand-back.
 name: Bench
-
 on:
   workflow_dispatch:
-    inputs:
-      runs:
-        description: Runs per job (the best wall-clock time counts)
-        required: false
-        default: "5"
-      only:
-        description: Only jobs whose name contains this text (empty = all)
-        required: false
-        default: ""
-      presets:
-        description: "Encoder presets, comma separated (empty = ultrafast to slow; also: slower, veryslow)"
-        required: false
-        default: ""
-      probe:
-        description: "Run the H.264 decoder probe instead (per-tier timing, kernel timing, profile): true / false"
-        required: false
-        default: "false"
-  schedule:
-    # Mondays 03:17 UTC
-    - cron: "17 3 * * 1"
-
 permissions:
   contents: read
-
 concurrency:
-  group: bench-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-
+  group: svt-stress-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
-  bench:
-    name: bench (${{ matrix.arch }})
-    if: github.event.inputs.probe != 'true'
+  stress:
+    name: svt stress (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: bench-${{ matrix.arch }}
-      - name: Install ffmpeg and optional build inputs
-        run: |
-          sudo apt-get update
-          # ffmpeg / ffprobe: the opponent and the referee. nasm: lets the bundled
-          # OpenH264 build its x86 assembly (it builds without, only slower).
-          sudo apt-get install -y ffmpeg nasm pkg-config
-          # SVT-AV1: the bridge needs the 4.x ABI. An older distribution package makes
-          # the build disable the bridge with a warning, and the benchmark then lists
-          # the AV1 jobs as skipped.
-          sudo apt-get install -y libsvtav1enc-dev || echo "libsvtav1enc-dev is not available"
-          pkg-config --modversion SvtAv1Enc || true
-      - name: Describe the machine
-        run: |
-          uname -srm
-          nproc
-          lscpu | grep -E 'Model name|^CPU\(s\)|Thread|Core|Flags|Features' || true
-          ffmpeg -hide_banner -version | head -n 1
-      - name: Build (release)
-        run: cargo build --release -p fffmpeg
-      # The camera clips of the H.264 decode jobs: fetched and encoded once. Without
-      # them (site not reachable) the benchmark leaves those jobs out.
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/fffmpeg-bench
-          key: bench-clips-1-${{ matrix.arch }}
-      - name: Benchmark
-        env:
-          RUNS: ${{ github.event.inputs.runs || '5' }}
-          ONLY: ${{ github.event.inputs.only || '' }}
-        run: |
-          case "$RUNS" in ''|*[!0-9]*) echo "runs must be a number"; exit 1 ;; esac
-          python3 scripts/bench.py --runs "$RUNS" --only "$ONLY" \
-            --out "bench-${{ matrix.arch }}.md" --json "bench-${{ matrix.arch }}.json" \
-            --note "GitHub-hosted runner (${{ matrix.os }}), shared hardware: timings are noisy."
-      - name: Report
-        if: always()
-        run: |
-          if [ -f "bench-${{ matrix.arch }}.md" ]; then
-            cat "bench-${{ matrix.arch }}.md" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "The benchmark did not produce a report." >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: bench-${{ matrix.arch }}
-          path: |
-            bench-${{ matrix.arch }}.md
-            bench-${{ matrix.arch }}.json
-          if-no-files-found: warn
-
-  # The native H.264 encoder preset by preset, against libx264 and OpenH264.
-  encoder:
-    name: encoder presets (${{ matrix.arch }})
-    if: github.event.inputs.probe != 'true'
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            arch: x86_64
-          - os: ubuntu-24.04-arm
-            arch: aarch64
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: bench-${{ matrix.arch }}
-      - name: Install ffmpeg and nasm
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg nasm pkg-config
-      - name: Build (release)
-        run: cargo build --release -p fffmpeg
-      # Kept without loss; not in the cache of the other jobs, which must stay small.
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/fffmpeg-bench-raw
-          key: bench-raw-clips-1
-      - name: Benchmark
-        env:
-          PRESETS: ${{ github.event.inputs.presets || '' }}
-        run: |
-          python3 scripts/bench.py --encoder --only "$PRESETS" --runs 3 --clips ~/.cache/fffmpeg-bench-raw \
-            --out "encoder-${{ matrix.arch }}.md" --json "encoder-${{ matrix.arch }}.json" \
-            --note "GitHub-hosted runner (${{ matrix.os }}), shared hardware: timings are noisy."
-      - name: Report
-        if: always()
-        run: cat "encoder-${{ matrix.arch }}.md" >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: encoder-${{ matrix.arch }}
-          path: |
-            encoder-${{ matrix.arch }}.md
-            encoder-${{ matrix.arch }}.json
-          if-no-files-found: warn
-
-  # Where the native H.264 decoder spends its time on this runner: decode time per
-  # SIMD tier against ffmpeg, time per kernel, and a sampling profile.
-  h264-probe:
-    name: h264 probe (x86_64)
-    if: github.event.inputs.probe == 'true'
-    runs-on: ubuntu-latest
+    continue-on-error: true
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install ffmpeg and perf
+      - uses: Swatinem/rust-cache@v2
+      - name: Stress
+        continue-on-error: true
+        shell: bash {0}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg binutils nasm pkg-config
-          sudo apt-get install -y linux-tools-common linux-tools-generic || echo "perf is not available"
-      - name: Probe
-        env:
-          RUNS: ${{ github.event.inputs.runs || '5' }}
-        run: bash scripts/h264_probe.sh probe-out "$RUNS"
-      - name: Report
-        if: always()
-        run: cat probe-out/report.md >> "$GITHUB_STEP_SUMMARY" || true
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: h264-probe
-          path: probe-out
-          if-no-files-found: warn
+          sudo apt-get update -q >/dev/null; sudo apt-get install -y -q ffmpeg nasm cmake pkg-config >/dev/null
+          git clone -q --depth 1 -b v4.1.0 https://gitlab.com/AOMediaCodec/SVT-AV1.git "$RUNNER_TEMP/svt"
+          cmake -S "$RUNNER_TEMP/svt" -B "$RUNNER_TEMP/svt/b" -DCMAKE_BUILD_TYPE=Release -DBUILD_APPS=OFF -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/inst" >/dev/null
+          cmake --build "$RUNNER_TEMP/svt/b" -j4 --target install 2>&1 | tail -2
+          L=$(dirname "$(find "$RUNNER_TEMP/inst" -name libSvtAv1Enc.so | head -1)"); echo "lib: $L"
+          export SVTAV1_LIB_DIR="$L" LD_LIBRARY_PATH="$L"
+          cargo test --release -p fffmpeg-svtav1 2>&1 | grep -E "^test |test result|warning|error|panicked"
+          B=$(cargo test --release -p fffmpeg-svtav1 --test interop --no-run 2>&1 | sed -n 's/.*(\(.*interop-[^)]*\)).*/\1/p'); echo "bin: $B"
+          export FFFMPEG_SVTAV1_STRESS=20
+          for j in 1 4 16; do
+            echo "== $j processes at a time, 300 x 20 encodes (exit code counts; 124 = hang)"
+            seq 300 | xargs -P $j -I{} sh -c "timeout 120 $B encoders_end_safely flush_without >/dev/null 2>&1; echo \$?" | sort | uniq -c
+          done
+          echo "== one process, 2000 encodes: peak memory"
+          FFFMPEG_SVTAV1_STRESS=2000 /usr/bin/time -v timeout 900 $B encoders_end_safely 2>&1 | grep -E "Maximum resident|Exit status|test result"
+          exit 0
