@@ -1249,7 +1249,8 @@ impl PtsGenerator {
             self.ready.push_back(packet);
             return;
         }
-        let start_codes = packet.data.starts_with(&[0, 0, 0, 1]) || packet.data.starts_with(&[0, 0, 1]);
+        // (0, 0, 1 may just as well be the length of a unit of 256 to 511 bytes: then the lengths add up)
+        let start_codes = packet.data.starts_with(&[0, 0, 0, 1]);
         let converted = match self.convert.as_mut() {
             Some(c) if !start_codes => c.convert(&packet.data, packet.key).ok(),
             _ => None,
