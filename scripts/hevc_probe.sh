@@ -59,34 +59,42 @@ for i, (label, path) in enumerate(clips):
                         os.path.join(sys.argv[1], f"clip{i}-{bits}.hevc")], check=False)
 PY
 
-best_of() { # LABEL CMD...: best wall and CPU time of $runs runs
-    local label=$1
-    shift
-    python3 - "$runs" "$label" "$@" <<'PY' >>"$rep"
+compare() { # NAME (LABEL WORDS... ,)...: best wall and CPU time and memory of $runs rounds, in turns
+    python3 - "$runs" "$@" <<'PY' >>"$rep"
 import os, subprocess, sys, time
-runs, label, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
-wall = cpu = memory = 1e9
-for _ in range(runs):
-    t0 = time.time()
-    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    _, _, used = os.wait4(p.pid, 0)
-    wall = min(wall, time.time() - t0)
-    cpu = min(cpu, used.ru_utime + used.ru_stime)
-    memory = min(memory, used.ru_maxrss / 1024)
-print(f"| {label} | {wall:.3f} | {cpu:.3f} | {memory:.0f} |")
+runs, name, words = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
+cmds = []
+while words:
+    end = words.index(",")
+    cmds.append((words[0], words[1:end]))
+    words = words[end + 1:]
+best = {label: [1e9] * 3 for label, _ in cmds}
+for i in range(runs):
+    # (every other round the other way about)
+    for label, cmd in cmds[::-1] if i % 2 else cmds:
+        t0 = time.time()
+        p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _, status, used = os.wait4(p.pid, 0)
+        if status:
+            print(f"{name} {label}: exit status {status}")
+        now = [time.time() - t0, used.ru_utime + used.ru_stime, used.ru_maxrss / 1024]
+        best[label] = [min(a, b) for a, b in zip(best[label], now)]
+for label, (wall, cpu, memory) in best.items():
+    print(f"| {name} {label} | {wall:.3f} | {cpu:.3f} | {memory:.0f} |")
 PY
 }
 printf '\n| clip, threads | wall s | CPU s | MiB |\n|---|---:|---:|---:|\n' >>"$rep"
 for clip in "$out"/clip*.hevc; do
     name=$(basename "$clip" .hevc)
     for t in 1 0; do
-        best_of "$name t=$t ffmpeg" ffmpeg -nostdin -v error -threads $t -i "$clip" -f null -
-        best_of "$name t=$t fffmpeg" "$bench" "$clip" --threads $t
+        cmds=(ffmpeg ffmpeg -nostdin -v error -threads $t -i "$clip" -f null - ,
+            fffmpeg "$bench" "$clip" --threads $t ,)
         [ -n "$program" ] &&
-            best_of "$name t=$t program" $program -nostdin -v error -threads $t -c:v hevc -i "$clip" -f null -
+            cmds+=(program "$program" -nostdin -v error -threads $t -c:v hevc -i "$clip" -f null - ,)
         for c in ${others[@]+"${others[@]}"}; do
-            best_of "$name t=$t $c" "$out/bench-$c" "$clip" --threads $t
+            cmds+=("$c" "$out/bench-$c" "$clip" --threads $t ,)
         done
+        compare "$name t=$t" "${cmds[@]}"
     done
     if perf record -o "$out/perf.data" "$bench" "$clip" --loops 3 >/dev/null 2>"$out/perf.err"; then
         {

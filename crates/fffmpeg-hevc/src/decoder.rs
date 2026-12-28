@@ -2,15 +2,15 @@
 //! decoded picture buffer and its output (H.265 clauses 8.1 to 8.3 and C.5.2).
 use crate::cabac::SliceData;
 use crate::ctu::Reference;
-use crate::pic::{Area, Output, Picture, Samples, SliceRefs, DONE};
+use crate::pic::{Picture, Samples, SliceRefs, DONE};
 use crate::ps::{Layout, Pps, Sps};
 use crate::slice::{is_idr, is_irap, SliceHeader, SliceType};
 use crate::thread::{Checked, Job, Pool, Slice, Worker};
 use fffmpeg_core::bits::BitReader;
 use fffmpeg_core::h26x::{annexb_nals, is_annexb, length_prefixed_nals, unescape_rbsp};
 use fffmpeg_core::{
-    CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet, PictureType,
-    PixelFormat, Plane, Rational, Result, VideoFrame,
+    planepool, CodecParameters, ColorInfo, ColorMatrix, ColorRange, Decoder, Error, Frame, Options, Packet,
+    PictureType, PixelFormat, Plane, Rational, Result, VideoFrame,
 };
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,7 +82,7 @@ pub struct HevcDecoder {
     pictures: Vec<Arc<Picture>>,
     dpb: Vec<Stored>,
     /// Frames in output order; their samples are copied when they are taken.
-    out: VecDeque<(VideoFrame, Arc<Picture>)>,
+    out: VecDeque<(VideoFrame, Arc<Picture>, Arc<Sps>)>,
     /// Pictures decoded at a time, and the threads for it if there are several.
     threads: usize,
     pool: Option<Pool>,
@@ -518,7 +518,7 @@ impl HevcDecoder {
         let Some(i) = next else { return };
         let p = &mut self.dpb[i];
         if let Some(f) = p.waiting.take() {
-            self.out.push_back((f, p.pic.clone()));
+            self.out.push_back((f, p.pic.clone(), p.sps.clone()));
         }
         if self.dpb[i].marking == Marking::Unused {
             self.dpb.remove(i);
@@ -562,7 +562,6 @@ impl HevcDecoder {
         }
         let sps = c.sps;
         let pic = self.picture(&sps, refs);
-        *pic.output.lock().unwrap_or_else(|e| e.into_inner()) = c.frame.is_some().then(|| output(&pic, &sps));
         let waiting = c.frame.map(|mut f| {
             f.pict_type = match c.kinds {
                 [true, ..] => PictureType::B,
@@ -614,32 +613,46 @@ fn matrix_of(code: u8) -> ColorMatrix {
     }
 }
 
-/// Buffers for the visible part of a picture.
-fn output(p: &Picture, s: &Sps) -> Output {
-    let high = matches!(p.samples, Samples::High(_));
-    let area = [0, 1, 1].map(|sub| Area {
-        x: s.crop[0] >> sub,
-        y: s.crop[2] >> sub,
-        w: (s.width - s.crop[0] - s.crop[1]) >> sub,
-        h: (s.height - s.crop[2] - s.crop[3]) >> sub,
-    });
-    // planes of fewer bits than the format are brought up to it
-    let depths = [s.bit_depth_luma, s.bit_depth_chroma, s.bit_depth_chroma];
-    Output {
-        area,
-        up: depths.map(|d| if high { 10 - d as u32 } else { 0 }),
-        planes: area.map(|a| fffmpeg_core::planepool::take((a.w * a.h) << high as u32)),
-    }
-}
-
-/// The planes for the frame of a picture, once it is finished.
-fn planes(p: &Picture) -> Vec<Plane> {
+/// Copy the visible part of a picture into the planes of a frame, once it is finished.
+fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
     p.wait(DONE);
-    // (does nothing but where decoding was given up)
-    p.deliver(DONE);
-    let Some(o) = p.output.lock().unwrap_or_else(|e| e.into_inner()).take() else { return Vec::new() };
-    let bytes = 1 + matches!(p.samples, Samples::High(_)) as usize;
-    o.planes.into_iter().zip(o.area).map(|(data, a)| Plane { data, stride: a.w * bytes }).collect()
+    let depths = [s.bit_depth_luma, s.bit_depth_chroma, s.bit_depth_chroma];
+    (0..3)
+        .map(|c| {
+            let sub = (c > 0) as u32;
+            let (x, y) = (s.crop[0] >> sub, s.crop[2] >> sub);
+            let (w, h) = ((s.width - s.crop[0] - s.crop[1]) >> sub, (s.height - s.crop[2] - s.crop[3]) >> sub);
+            let (stride, len) = (p.size[c].0, p.size[c].0 * p.size[c].1);
+            let rows = (y..y + h).map(|r| r * stride + x..r * stride + x + w);
+            match &p.samples {
+                Samples::Eight(d) => {
+                    // SAFETY (both kinds): finished, and not used again while it is held here.
+                    let d = unsafe { d[c].get(0..len) };
+                    let mut data = planepool::take(w * h);
+                    rows.for_each(|r| data.extend_from_slice(&d[r]));
+                    Plane { data, stride: w }
+                }
+                Samples::High(d) => {
+                    let d = unsafe { d[c].get(0..len) };
+                    // planes of fewer bits than the format are brought up to it
+                    let up = 10 - depths[c] as u32;
+                    let mut data = planepool::take(w * h * 2);
+                    for r in rows {
+                        let row = &d[r];
+                        if up == 0 && cfg!(target_endian = "little") {
+                            // SAFETY: samples without padding, as the bytes they are made of.
+                            data.extend_from_slice(unsafe {
+                                std::slice::from_raw_parts(row.as_ptr().cast::<u8>(), 2 * row.len())
+                            });
+                        } else {
+                            data.extend(row.iter().flat_map(|v| (v << up).to_le_bytes()));
+                        }
+                    }
+                    Plane { data, stride: w * 2 }
+                }
+            }
+        })
+        .collect()
 }
 
 impl Current {
@@ -690,10 +703,10 @@ impl Decoder for HevcDecoder {
         // a frame that is still being decoded is worth waiting for only at the end, or when
         // enough others are under way
         let ready = self.eof || self.out.len() > self.threads || self.threads == 1;
-        let next = self.out.front().is_some_and(|(_, p)| ready || p.finished());
+        let next = self.out.front().is_some_and(|(_, p, _)| ready || p.finished());
         match next.then(|| self.out.pop_front()).flatten() {
-            Some((mut f, pic)) => {
-                f.planes = planes(&pic);
+            Some((mut f, pic, sps)) => {
+                f.planes = planes(&pic, &sps);
                 Ok(Frame::Video(f))
             }
             None if self.eof => Err(Error::Eof),
