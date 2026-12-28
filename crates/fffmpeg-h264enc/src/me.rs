@@ -2,14 +2,15 @@
 //! multi-hexagon) followed by half and quarter sample refinement.
 use crate::bits::se_len;
 use crate::config::MeMethod;
-use crate::frame::{ref_planes, Recon, MV_MARGIN};
+use crate::frame::{ref_planes, Plane, MV_MARGIN};
 use crate::pixel::{Base, Kernels};
 
 /// One block to search for in one reference picture.
 pub struct MeBlock<'a> {
     pub src: *const u8,
     pub ss: usize,
-    pub r: &'a Recon,
+    /// The full and half sample planes of that picture.
+    pub r: &'a [Plane; 4],
     /// Position of the block in the picture, in samples.
     pub x: i32,
     pub y: i32,
@@ -126,7 +127,7 @@ impl MeBlock<'_> {
     #[inline(always)]
     fn cost_sub<K: Kernels, const W: usize, const H: usize>(&self, mx: i32, my: i32, satd: bool) -> u32 {
         let (a, b) = ref_planes(self.r, self.x * 4 + mx, self.y * 4 + my);
-        let stride = self.r.luma[0].stride;
+        let stride = self.r[0].stride;
         // SAFETY: the vector is within the limits, so the blocks are inside the padded planes.
         let d = unsafe {
             match (satd, b) {
@@ -185,7 +186,7 @@ impl MeBlock<'_> {
         subme: u8,
     ) -> ([i16; 2], u32) {
         debug_assert!(self.w == W && self.h == H);
-        let plane = &self.r.luma[0];
+        let plane = &self.r[0];
         let mut f = Full::<K, W, H> {
             b: self,
             p0: plane.at(self.x as isize, self.y as isize),
@@ -283,8 +284,13 @@ impl MeBlock<'_> {
                     from = HEX.iter().position(|d| (c.0 + d.0, c.1 + d.1) == f.best);
                 }
                 let c = f.best;
-                for quad in SQUARE {
-                    f.around(c, quad);
+                if from.is_none() {
+                    // The whole hexagon was worse: the corners would hardly ever win.
+                    f.around(c, DIAMOND);
+                } else {
+                    for quad in SQUARE {
+                        f.around(c, quad);
+                    }
                 }
             }
         }
@@ -300,6 +306,8 @@ impl MeBlock<'_> {
         let mut bcost = f.cost;
         // The metric `bcost` is in.
         let mut in_satd = false;
+        // Quarter-sample steps worth a try, in the order of `DIAMOND`.
+        let mut toward = [true; 4];
         for (step, iters) in [(2, hpel_iters), (1, qpel_iters)] {
             let satd = satd && !(self.hpel_sad && step == 2);
             if satd && !in_satd {
@@ -318,15 +326,26 @@ impl MeBlock<'_> {
                     // SAFETY: the vectors are within the limits, so the blocks are inside
                     // the padded planes.
                     let sad = unsafe { K::sad_n::<W, 4>(self.src, self.ss, p, plane.stride, H) };
+                    let costs: [u32; 4] = std::array::from_fn(|i| sad[i] + self.mv_cost(v[i].0, v[i].1));
+                    if costs.iter().all(|&c| c >= bcost) {
+                        // No half-sample step helped: the minimum is on the cheaper side of each axis.
+                        for i in 0..4 {
+                            let other = 3 - i; // the point across, see `DIAMOND`
+                            toward[i] = costs[i] < costs[other] || (costs[i] == costs[other] && i < other);
+                        }
+                    }
                     for i in 0..4 {
-                        let cost = sad[i] + self.mv_cost(v[i].0, v[i].1);
+                        let cost = costs[i];
                         if cost < bcost {
                             bcost = cost;
                             (mx, my) = v[i];
                         }
                     }
                 } else {
-                    for v in v {
+                    for (i, v) in v.into_iter().enumerate() {
+                        if step == 1 && iters == 1 && !toward[i] {
+                            continue;
+                        }
                         // Not back to where the last step came from.
                         if v == from || !inside(v) {
                             continue;

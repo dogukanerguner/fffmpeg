@@ -57,6 +57,9 @@ struct Job {
     l0: Vec<Arc<Recon>>,
     l1: Vec<Arc<Recon>>,
     /// Display indices of the references.
+    /// Explicit weights of `l0`, and weighted luma planes (none: as they are).
+    wp: Vec<crate::weight::Planes>,
+    weighted: Vec<Option<[Plane; 4]>>,
     ref_ids: [Vec<i32>; 2],
     /// QP before the adaptive offsets.
     base_qp: f64,
@@ -122,6 +125,8 @@ pub struct H264Encoder {
     /// Source pictures and look-ahead planes to use again (fresh memory is slow).
     pics: Vec<Picture>,
     low_planes: Vec<Plane>,
+    /// Weighted reference planes to use again.
+    weighted: Vec<[Plane; 4]>,
     /// Look-ahead pictures that were encoded; their planes return to `low_planes`
     /// once nothing else refers to them.
     retired: Vec<Arc<LowRes>>,
@@ -309,6 +314,7 @@ impl H264Encoder {
             pool: Vec::new(),
             pics: Vec::new(),
             low_planes: Vec::new(),
+            weighted: Vec::new(),
             retired: Vec::new(),
             frame_num: 0,
             idr_pic_id: 0,
@@ -387,8 +393,9 @@ impl H264Encoder {
             // The low resolution picture and the estimate against the picture before.
             // Nothing but sums and starting vectors are taken from it without the tree.
             let sparse = self.p.sparse_look && !self.p.mbtree;
+            let stats = self.p.weightp && use_est;
             let look = move |pool: Option<&par::Pool>, pic: &Picture| {
-                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, sparse, plane));
+                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, sparse, stats, plane));
                 let mut adj = None;
                 if use_est {
                     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
@@ -655,6 +662,28 @@ impl H264Encoder {
                 }
             }
         };
+        // ---- weights: the look-ahead has seen that they help
+        rec.stats = inp.low.as_ref().and_then(|l| l.stats);
+        let (mut wp, mut weight_denom, mut weighted) = (Vec::new(), [0; 2], Vec::new());
+        if slice_type == SLICE_P && hint.as_ref().is_some_and(|e| e.weight.is_some()) {
+            let refs: Option<Vec<_>> = l0.iter().map(|r| r.stats).collect();
+            if let (Some(cur), Some(refs)) = (&rec.stats, refs) {
+                (wp, weight_denom) = crate::weight::table(cur, &refs);
+                for (r, w) in l0.iter().zip(&wp) {
+                    weighted.push(w[0].map(|w| {
+                        let (mb_w, mb_h) = (self.p.mb_w, self.p.mb_h);
+                        let to = self.weighted.pop().unwrap_or_else(|| Recon::luma_planes(mb_w, mb_h));
+                        let n = if self.p.subme > 0 { 4 } else { 1 };
+                        for (from, to) in r.luma.iter().zip(&to).take(n) {
+                            crate::weight::copy_plane(self.threads.as_deref(), &self.dsp, from, to, w);
+                        }
+                        to
+                    }));
+                }
+            }
+        }
+        let mut weights = [[None; 3]; 16];
+        weights[..wp.len()].copy_from_slice(&wp);
         let nmb = self.p.mb_w * self.p.mb_h;
         // ---- reference order and marking, in the terms of the slice header
         let max_num = 1i32 << self.p.log2_max_frame_num();
@@ -691,6 +720,8 @@ impl H264Encoder {
             idr_pic_id: self.idr_pic_id,
             poc_lsb: poc as u32,
             num_ref: [l0.len().max(1) as u32, l1.len().max(1) as u32],
+            weights,
+            weight_denom,
             qp: 26,
             cabac_init_idc: 0,
         };
@@ -708,6 +739,8 @@ impl H264Encoder {
             rec,
             l0,
             l1,
+            wp,
+            weighted,
             ref_ids,
             base_qp,
             hint,
@@ -771,6 +804,8 @@ impl H264Encoder {
                         src: &j.inp.pic,
                         rec: &j.rec,
                         refs: [j.l0.iter().map(|r| &**r).collect(), j.l1.iter().map(|r| &**r).collect()],
+                        wp: j.wp.clone(),
+                        weighted: j.weighted.iter().map(|w| w.as_ref()).collect(),
                         qp_mb: &j.qp_mb,
                         dsp: self.dsp,
                         qt: quant_tables(),
@@ -910,6 +945,7 @@ impl H264Encoder {
             mut rec,
             l0,
             l1,
+            weighted,
             ref_ids,
             st,
             qp_mb,
@@ -920,6 +956,7 @@ impl H264Encoder {
             ..
         } = job;
         drop((l0, l1));
+        self.weighted.extend(weighted.into_iter().flatten());
         self.free_qp.push(qp_mb);
         let mut hist = [0u32; 8];
         if self.print_stats {
@@ -1305,6 +1342,15 @@ mod tests {
 
     /// Encode `n` pictures; returns the stream and the packets' (pts, dts, key).
     fn encode(w: usize, h: usize, n: usize, opts: &[(&str, &str)]) -> (Vec<u8>, Vec<(i64, i64, bool)>) {
+        encode_pictures(w, h, (0..n).map(|i| picture(w, h, i)), opts)
+    }
+
+    fn encode_pictures(
+        w: usize,
+        h: usize,
+        pictures: impl Iterator<Item = VideoFrame>,
+        opts: &[(&str, &str)],
+    ) -> (Vec<u8>, Vec<(i64, i64, bool)>) {
         let mut enc = H264Encoder::new(&config(w, h, opts)).unwrap();
         let (mut out, mut meta) = (Vec::new(), Vec::new());
         let mut drain = |enc: &mut H264Encoder| loop {
@@ -1317,8 +1363,8 @@ mod tests {
                 Err(e) => panic!("{opts:?}: {e}"),
             }
         };
-        for i in 0..n {
-            enc.send_frame(&Frame::Video(picture(w, h, i))).unwrap_or_else(|e| panic!("{opts:?}: {e}"));
+        for picture in pictures {
+            enc.send_frame(&Frame::Video(picture)).unwrap_or_else(|e| panic!("{opts:?}: {e}"));
             drain(&mut enc);
         }
         enc.flush().unwrap_or_else(|e| panic!("{opts:?}: {e}"));
@@ -1343,6 +1389,7 @@ mod tests {
             &[("preset", "medium"), ("b", "200000")],
             &[("preset", "medium"), ("b", "150000"), ("maxrate", "150000"), ("bufsize", "80000")],
             &[("preset", "slow"), ("qp", "12")],
+            &[("preset", "slow"), ("crf", "24"), ("subq", "0")],
             &[("preset", "slow"), ("qp", "45")],
             &[("preset", "veryslow"), ("crf", "27"), ("threads", "3")],
             &[("preset", "medium"), ("profile", "baseline"), ("crf", "25")],
@@ -1367,6 +1414,45 @@ mod tests {
                 }
                 assert!(meta.iter().all(|m| m.1 <= m.0), "{opts:?}: dts <= pts");
             }
+        }
+    }
+
+    /// Fades to black and white and back, coded with explicit weights: the decoder agrees
+    /// with the reconstruction, and the pictures take fewer bits than without.
+    #[test]
+    fn fades_are_weighted() {
+        let (w, h, n) = (112, 80, 24);
+        let fade = |i: usize| {
+            let mut v = picture(w, h, i);
+            let k = (i % 12) as i32;
+            let (gain, end) = (64 - 5 * k, if i / 12 == 0 { 16 } else { 235 });
+            for (pl, plane) in v.planes.iter_mut().enumerate() {
+                let end = if pl == 0 { end } else { 128 };
+                let data: Vec<u8> =
+                    plane.data.iter().map(|&s| (end + (((s as i32 - end) * gain) >> 6)).clamp(0, 255) as u8).collect();
+                plane.data = data;
+            }
+            v
+        };
+        let cases: &[&[(&str, &str)]] = &[
+            &[("preset", "superfast"), ("crf", "26")],
+            &[("preset", "veryfast"), ("crf", "24"), ("coder", "cavlc")],
+            &[("preset", "medium"), ("crf", "24")],
+            &[("preset", "medium"), ("crf", "24"), ("profile", "main"), ("bf", "0"), ("threads", "3")],
+            &[("preset", "slow"), ("crf", "30"), ("subq", "0")],
+            &[("preset", "medium"), ("b", "150000"), ("maxrate", "150000"), ("bufsize", "80000")],
+        ];
+        for opts in cases {
+            let size = |weightp: &str| {
+                let mut o = opts.to_vec();
+                o.extend([("verify", "1"), ("sc_threshold", "0"), ("weightp", weightp)]);
+                encode_pictures(w, h, (0..n).map(fade), &o).0.len()
+            };
+            let (with, without) = (size("1"), size("0"));
+            // With a bit rate to meet the sizes say nothing, and with whole-sample vectors the
+            // difference is lost in the noise of so few blocks: these check the decoding only.
+            let sized = !opts.iter().any(|o| o.0 == "b" || o.0 == "subq");
+            assert!(!sized || with < without, "{opts:?}: {with} bytes with weights, {without} without");
         }
     }
 
@@ -1528,15 +1614,15 @@ mod tests {
     #[test]
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
-            (&[("preset", "ultrafast"), ("crf", "23")], 0xaff9_f80e_1c7c_879c),
-            (&[("preset", "superfast"), ("crf", "30")], 0x0bc4_ba3f_2e90_a28b),
-            (&[("preset", "veryfast"), ("crf", "26")], 0x3bcb_1611_4638_468a),
+            (&[("preset", "ultrafast"), ("crf", "23")], 0x666c_e577_548c_22ba),
+            (&[("preset", "superfast"), ("crf", "30")], 0xe6d2_d2c7_5ffd_e730),
+            (&[("preset", "veryfast"), ("crf", "26")], 0xbda2_f481_1bb7_837a),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0xe51a_04b2_3fbc_2a84,
+                0x2879_8de3_5db1_54c9,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xf45d_c5a1_6983_6cbc),
-            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x2534_bb33_3fa4_8301),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xe181_f27e_48a3_7a32),
+            (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x9467_fb17_f677_3e8e),
         ];
         let got: Vec<u64> = cases
             .iter()
