@@ -240,19 +240,33 @@ fn handshake_with_openssl() {
         (false, "SRTP_AEAD_AES_128_GCM", 56),
         (false, "SRTP_AES128_CM_SHA1_80", 60),
     ] {
-        let ours = UdpSocket::bind("127.0.0.1:0").unwrap();
-        ours.set_read_timeout(Some(TICK)).unwrap();
+        let ours = Port::open(65_536).unwrap();
+        let at = format!("127.0.0.1:{}", ours.socket.local_addr().unwrap().port());
         // (a server of openssl has to be told its port)
         let free = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let mut cmd = Command::new("openssl");
         match client {
             true => cmd.args(["s_server", "-accept", &free.to_string(), "-Verify", "1"]),
-            false => cmd.args(["s_client", "-connect", &ours.local_addr().unwrap().to_string()]),
+            false => cmd.args(["s_client", "-connect", &at]),
         };
         cmd.args(["-dtls1_2", "-use_srtp", profile, "-keymatexport", "EXTRACTOR-dtls_srtp"]);
         cmd.args(["-keymatexportlen", &len.to_string(), "-cert"]).arg(&c).arg("-key").arg(&k);
         let mut child =
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("openssl starts");
+        // What it says is collected, and that it is there is waited for: that can take seconds.
+        let mut stdout = child.stdout.take().unwrap();
+        let (tell, said) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let (mut all, mut part) = (Vec::new(), [0; 4096]);
+            while let Ok(n @ 1..) = stdout.read(&mut part) {
+                all.extend_from_slice(&part[..n]);
+                let _ = tell.send(());
+            }
+            all
+        });
+        if client {
+            let _ = said.recv_timeout(Duration::from_secs(30));
+        }
         let ends = Ends {
             own: Login::new(),
             peer: Login::new(),
@@ -267,29 +281,29 @@ fn handshake_with_openssl() {
         let mut buf = [0; 2048];
         while !s.is_ready() && s.failure().is_none() && begun.elapsed() < Duration::from_secs(20) {
             let mut out = Out::new();
-            match ours.recv_from(&mut buf) {
-                Ok((n, from)) => {
+            match ours.receive(&mut buf) {
+                Some((n, from)) => {
                     s.assume(Some(from));
                     s.input(from, &buf[..n], Instant::now(), &mut out);
                 }
-                Err(_) => s.poll(Instant::now(), &mut out),
+                None => s.poll(Instant::now(), &mut out),
             }
             // (its checks for the way are nothing that openssl could answer)
-            for (to, d) in out.iter().filter(|(_, d)| d[0] >= 20) {
-                let _ = ours.send_to(d, to);
-            }
+            out.retain(|(_, d)| d[0] >= 20);
+            ours.send(&out);
         }
         let (ready, why) = (s.is_ready(), s.failure().map(str::to_string));
         std::thread::sleep(Duration::from_millis(300));
         let mut out = Out::new();
         s.close(&mut out);
-        out.iter().for_each(|(to, d)| drop(ours.send_to(d, to)));
+        ours.send(&out);
         // it ends with its input, or has to be ended: it is ours
         drop(child.stdin.take());
         std::thread::sleep(Duration::from_millis(300));
         let _ = child.kill();
         let o = child.wait_with_output().unwrap();
-        let text = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        let text =
+            format!("{}\n{}", String::from_utf8_lossy(&reader.join().unwrap()), String::from_utf8_lossy(&o.stderr));
         assert!(ready, "client {client}, {profile}: {why:?}\n{text}");
         let hex: String = s.material.iter().map(|b| format!("{b:02X}")).collect();
         let mut exported =

@@ -97,7 +97,10 @@ impl Session {
             // (ICE has shown already that the address is the peer's)
             .use_server_cookie(false)
             .mtu(HANDSHAKE_SIZE)
-            .flight_start_rto(Duration::from_millis(200))
+            // The pauses double. How often it is tried is up to `limit` alone: with the four times
+            // that are usual, bad networks and slow servers were given up on early.
+            .flight_start_rto(Duration::from_millis(100))
+            .flight_retries(1000)
             .handshake_timeout(limit)
             .build()?;
         let mut dtls = Dtls::new_12(Arc::new(config), certificate, now);
@@ -415,7 +418,7 @@ mod tests {
     fn with_loss() {
         for client in [true, false] {
             for k in [10, 5, 3] {
-                for seed in 1..6u32 {
+                for seed in 1..21u32 {
                     let (mut a, mut b, mut now) = two(client, false);
                     let mut x = seed.wrapping_mul(0x9e37_79b9);
                     let mut lost = || {

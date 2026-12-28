@@ -134,6 +134,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p fffmpeg
+      - run: cargo test --release -p fffmpeg-net --lib --features http,sockets whip
       - run: scripts/whip-windows.sh target/release 2>&1 | tee servers.txt; exit ${PIPESTATUS[0]}
         env:
           GH_TOKEN: ${{ github.token }}
