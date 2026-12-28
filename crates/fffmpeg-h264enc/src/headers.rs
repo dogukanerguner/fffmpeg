@@ -156,7 +156,7 @@ pub fn pps(p: &Params) -> Vec<u8> {
     w.ue(0); // num_slice_groups_minus1
     w.ue(p.refs.max(1) as u32 - 1);
     w.ue(0);
-    w.put(1, 0); // weighted_pred_flag
+    w.put(1, p.weightp as u32); // weighted_pred_flag
     w.put(2, if p.weightb { 2 } else { 0 }); // weighted_bipred_idc: implicit
     w.se(0); // pic_init_qp_minus26
     w.se(0); // pic_init_qs_minus26
@@ -189,6 +189,9 @@ pub struct SliceHeader {
     pub idr_pic_id: u32,
     pub poc_lsb: u32,
     pub num_ref: [u32; 2],
+    /// Explicit weights of the references of a P picture, and their denominators.
+    pub weights: [crate::weight::Planes; 16],
+    pub weight_denom: [u8; 2],
     pub qp: i32,
     /// 0..=2 for P / B slices with CABAC.
     pub cabac_init_idc: u32,
@@ -233,6 +236,26 @@ pub fn slice_header(w: &mut BitWriter, p: &Params, h: &SliceHeader) {
         }
         if h.slice_type == SLICE_B {
             w.put(1, 0); // ref_pic_list_modification_flag_l1
+        }
+        if h.slice_type == SLICE_P && p.weightp {
+            let d = h.weight_denom.map(|d| d as u32);
+            w.ue(d[0]); // luma_log2_weight_denom
+            w.ue(d[1]); // chroma_log2_weight_denom
+            for [y, u, v] in &h.weights[..h.num_ref[0] as usize] {
+                w.put(1, y.is_some() as u32); // luma_weight_l0_flag
+                if let Some(y) = y {
+                    w.se(y.w as i32);
+                    w.se(y.o as i32);
+                }
+                let chroma = u.is_some() || v.is_some();
+                w.put(1, chroma as u32); // chroma_weight_l0_flag
+                if chroma {
+                    for c in [u, v] {
+                        w.se(c.map_or(1 << d[1], |c| c.w as i32));
+                        w.se(c.map_or(0, |c| c.o as i32));
+                    }
+                }
+            }
         }
     }
     if h.is_ref {

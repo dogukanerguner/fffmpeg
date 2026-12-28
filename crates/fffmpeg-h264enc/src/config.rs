@@ -55,6 +55,8 @@ pub struct Params {
     pub b_pyramid: bool,
     /// Weight bi-prediction by picture distance.
     pub weightb: bool,
+    /// Explicit weights in P pictures where the brightness changes.
+    pub weightp: bool,
     pub keyint: usize,
     pub min_keyint: usize,
     /// Scene cut sensitivity (0 = off).
@@ -236,11 +238,9 @@ fn warn_once(line: String) {
 }
 
 /// ffmpeg names of libx264 options for tools this encoder does not have.
-const NO_EFFECT: [&str; 15] = [
+const NO_EFFECT: [&str; 13] = [
     "intra-refresh",
     "nal-hrd",
-    "weightp",
-    "wpredp",
     "slices",
     "slice-max-size",
     "psy-rd",
@@ -256,7 +256,8 @@ const NO_EFFECT: [&str; 15] = [
 
 /// Parameter names of `x264-params` / `x264opts` that name one of our options, and
 /// their ffmpeg spelling.
-const X264_NAMES: [(&str, &str); 51] = [
+const X264_NAMES: [(&str, &str); 52] = [
+    ("weightp", "weightp"),
     ("keyint", "g"),
     ("min-keyint", "keyint_min"),
     ("scenecut", "sc_threshold"),
@@ -311,7 +312,7 @@ const X264_NAMES: [(&str, &str); 51] = [
 ];
 
 /// Parameters x264 knows and this encoder has no counterpart for.
-const X264_NO_EFFECT: [&str; 33] = [
+const X264_NO_EFFECT: [&str; 32] = [
     "annexb",
     "b-bias",
     "bluray-compat",
@@ -344,7 +345,6 @@ const X264_NO_EFFECT: [&str; 33] = [
     "stitchable",
     "sync-lookahead",
     "videoformat",
-    "weightp",
 ];
 
 /// Merge `x264opts` and `x264-params` (`key=value:key=value`) over the other options:
@@ -491,6 +491,7 @@ impl Params {
             b_adapt: pi >= 3,
             b_pyramid: true,
             weightb: true,
+            weightp: pi > 0,
             keyint: 250,
             min_keyint: 25,
             scenecut: if pi == 0 { 0 } else { 40 },
@@ -598,6 +599,10 @@ impl Params {
         }
         if let Some(v) = flag(o, &["weightb"])? {
             p.weightb = v;
+        }
+        // libx264's 1 and 2 differ in how references are weighted; here there is one way.
+        if let Some(v) = num::<i32>(o, &["weightp", "wpredp"])? {
+            p.weightp = v > 0;
         }
         if let Some(v) = num::<usize>(o, &["g", "keyint"])? {
             p.keyint = v.max(1);
@@ -756,6 +761,7 @@ impl Params {
         // The decoded picture buffer holds 16 pictures, one of them the referenced B.
         p.refs = p.refs.min(16 - p.b_pyramid as usize);
         p.weightb &= p.bframes > 0;
+        p.weightp &= p.profile != Profile::Baseline && p.keyint > 1;
         if !p.mbtree {
             // Measured with superfast and ultrafast, and with zerolatency (no B pictures).
             p.crf_offset = match (p.aq_strength > 0.0, p.bframes > 0) {

@@ -2,14 +2,15 @@
 //! multi-hexagon) followed by half and quarter sample refinement.
 use crate::bits::se_len;
 use crate::config::MeMethod;
-use crate::frame::{ref_planes, Recon, MV_MARGIN};
+use crate::frame::{ref_planes, Plane, MV_MARGIN};
 use crate::pixel::{Base, Kernels};
 
 /// One block to search for in one reference picture.
 pub struct MeBlock<'a> {
     pub src: *const u8,
     pub ss: usize,
-    pub r: &'a Recon,
+    /// The full and half sample planes of that picture.
+    pub r: &'a [Plane; 4],
     /// Position of the block in the picture, in samples.
     pub x: i32,
     pub y: i32,
@@ -126,7 +127,7 @@ impl MeBlock<'_> {
     #[inline(always)]
     fn cost_sub<K: Kernels, const W: usize, const H: usize>(&self, mx: i32, my: i32, satd: bool) -> u32 {
         let (a, b) = ref_planes(self.r, self.x * 4 + mx, self.y * 4 + my);
-        let stride = self.r.luma[0].stride;
+        let stride = self.r[0].stride;
         // SAFETY: the vector is within the limits, so the blocks are inside the padded planes.
         let d = unsafe {
             match (satd, b) {
@@ -185,7 +186,7 @@ impl MeBlock<'_> {
         subme: u8,
     ) -> ([i16; 2], u32) {
         debug_assert!(self.w == W && self.h == H);
-        let plane = &self.r.luma[0];
+        let plane = &self.r[0];
         let mut f = Full::<K, W, H> {
             b: self,
             p0: plane.at(self.x as isize, self.y as isize),

@@ -256,6 +256,24 @@ impl<'a> MbEnc<'a> {
         }
     }
 
+    /// Apply explicit weights to a prediction in the reconstruction planes.
+    #[inline(never)]
+    fn weight_block<const P: u8>(&mut self, [x, y, w, h]: [usize; 4], weights: &crate::weight::Planes) {
+        for (pl, wt) in weights.iter().enumerate() {
+            let Some(wt) = wt else { continue };
+            if P & if pl == 0 { LUMA } else { CHROMA } == 0 {
+                continue;
+            }
+            let (c, stride) = if pl == 0 { (1, self.rs) } else { (2, self.rsc) };
+            let f = self.f.dsp.weight[(w / c == 8) as usize + 2 * (w / c == 4) as usize];
+            // SAFETY: the block, 16, 8 or 4 samples wide, is inside the macroblock.
+            unsafe {
+                let p = self.rec[pl].add(y / c * stride + x / c);
+                f(p, stride as isize, (h / c) as i32, wt.denom as i32, wt.w as i32, wt.o as i32);
+            }
+        }
+    }
+
     /// Combine two luma predictions; `wt` is the weight of the second in 64ths.
     ///
     /// # Safety
@@ -324,7 +342,12 @@ impl<'a> MbEnc<'a> {
             let get = |l: usize| (f.refs[l][m.refi[l][i] as usize], m.mv[l][i]);
             let at = [x4 * 4, y4 * 4, w4 * 4, h4 * 4];
             match (m.uses(0, i), m.uses(1, i)) {
-                (true, false) => self.mc_block::<P>(at, get(0), None),
+                (true, false) => {
+                    self.mc_block::<P>(at, get(0), None);
+                    if let Some(w) = f.wp.get(m.refi[0][i] as usize) {
+                        self.weight_block::<P>(at, w);
+                    }
+                }
                 (false, _) => self.mc_block::<P>(at, get(1), None),
                 _ => {
                     let ((ra, mva), (rb, mvb)) = (get(0), get(1));
@@ -646,7 +669,10 @@ impl<'a> MbEnc<'a> {
             // SAFETY: the partition is inside the source macroblock.
             src: unsafe { self.src[0].add(y4 * 4 * self.ss + x4 * 4) },
             ss: self.ss,
-            r: f.refs[list][r],
+            r: match f.weighted.get(r) {
+                Some(Some(planes)) => planes,
+                _ => &f.refs[list][r].luma,
+            },
             x,
             y,
             w: w4 * 4,

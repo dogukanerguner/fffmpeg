@@ -39,6 +39,11 @@ pub struct FrameEnc<'a> {
     pub src: &'a Picture,
     pub rec: &'a Recon,
     pub refs: [Vec<&'a Recon>; 2],
+    /// Explicit weights of the list 0 references (empty: none), and weighted copies of their
+    /// luma planes to search in. Between two of their samples these are off by a rounding, so
+    /// the prediction itself is weighted after interpolation.
+    pub wp: Vec<crate::weight::Planes>,
+    pub weighted: Vec<Option<&'a [crate::frame::Plane; 4]>>,
     /// Quantiser of every macroblock (picture QP plus adaptive offsets).
     pub qp_mb: &'a [u8],
     pub dsp: Dsp,

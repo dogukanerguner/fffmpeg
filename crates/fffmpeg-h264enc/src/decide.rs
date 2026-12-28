@@ -125,7 +125,10 @@ impl Decider {
         // Start from the motion towards the previous picture, scaled by distance.
         let scale = [(f.display - r0.display) as i32, r1.map_or(0, |r| (f.display - r.display) as i32)];
         let hint = f.adj.as_ref().map(|a| (&**a, scale));
-        let e = Arc::new(lookahead::estimate(pool, low, r0, r1.map(|r| &**r), hint));
+        let e = Arc::new(match r1 {
+            Some(r1) => lookahead::estimate(pool, low, &r0.plane, Some(&r1.plane), hint),
+            None => lookahead::estimate_p(pool, low, r0, hint),
+        });
         self.queue[k].ests.push((key, e.clone()));
         e
     }
