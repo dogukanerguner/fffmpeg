@@ -57,8 +57,7 @@ pub fn channel_mask_names(mask: u64) -> Vec<&'static str> {
     (0..64).filter(|b| mask >> b & 1 != 0).map(|b| NAMES.get(b).copied().unwrap_or("?")).collect()
 }
 
-/// ffmpeg's name of a channel mask (`5.1(side)`, `7.1`, ...), or the names of its
-/// channels joined with `+`.
+/// ffmpeg's name of a channel mask (`5.1(side)`, `7.1`, ...), or `N channels (FL+...)`.
 pub fn channel_mask_layout_name(mask: u64) -> String {
     let name = match mask {
         0x4 => "mono",
@@ -82,7 +81,12 @@ pub fn channel_mask_layout_name(mask: u64) -> String {
         0x63f => "7.1",
         0xff => "7.1(wide)",
         0x6cf => "7.1(wide-side)",
-        _ => return channel_mask_names(mask).join("+"),
+        0x6c3 => "6.0(front)",
+        0x6cb => "6.1(front)",
+        0x6c7 => "7.0(front)",
+        0x137 => "hexagonal",
+        0x737 => "octagonal",
+        _ => return format!("{} channels ({})", mask.count_ones(), channel_mask_names(mask).join("+")),
     };
     name.to_string()
 }

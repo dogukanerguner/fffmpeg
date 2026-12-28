@@ -521,6 +521,7 @@ dependencies = [
  "fffmpeg-formats",
  "fffmpeg-h264",
  "fffmpeg-h264enc",
+ "fffmpeg-hevc",
  "fffmpeg-image",
  "fffmpeg-jpeg",
  "fffmpeg-matroska",
@@ -577,6 +578,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fffmpeg-av1-asm"
+version = "0.6.0"
+dependencies = [
+ "rav1e",
+ "re_rav1d",
+]
+
+[[package]]
 name = "fffmpeg-codecs-audio"
 version = "0.6.0"
 dependencies = [
@@ -603,6 +612,7 @@ dependencies = [
 name = "fffmpeg-codecs-video"
 version = "0.6.0"
 dependencies = [
+ "fffmpeg-av1-asm",
  "fffmpeg-core",
  "filmcraft-vp9",
  "image-webp",
@@ -660,6 +670,16 @@ dependencies = [
  "fffmpeg-core",
  "fffmpeg-h264",
  "fffmpeg-h264dsp",
+]
+
+[[package]]
+name = "fffmpeg-hevc"
+version = "0.6.0"
+dependencies = [
+ "fffmpeg-core",
+ "fffmpeg-formats",
+ "fffmpeg-h264",
+ "fffmpeg-mp4",
 ]
 
 [[package]]

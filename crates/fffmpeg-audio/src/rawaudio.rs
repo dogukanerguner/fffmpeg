@@ -33,7 +33,8 @@ pub(crate) trait Framing: Send + 'static {
     fn payload_offset(_h: &Self::Header) -> usize {
         0
     }
-    fn params(h: &Self::Header) -> CodecParameters;
+    /// The parameters of a stream that starts with the frame `h`; `buf` starts with it, too.
+    fn params(h: &Self::Header, buf: &[u8]) -> CodecParameters;
 }
 
 /// Number of consecutive compatible frames starting at `buf[pos]` (at most `max`).
@@ -145,7 +146,7 @@ impl<F: Framing> FramedDemuxer<F> {
         };
         let data_start = input.tell();
         let rate = F::sample_rate(&first).max(1);
-        let mut stream = Stream::new(0, F::params(&first), Rational::new(1, rate as i64));
+        let mut stream = Stream::new(0, F::params(&first, input.peek(WINDOW)?), Rational::new(1, rate as i64));
         stream.start_time = Some(0);
         // Estimate duration and bit rate from the frames at the start of the file.
         let buf = input.peek(WINDOW)?;

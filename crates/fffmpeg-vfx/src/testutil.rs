@@ -311,22 +311,38 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
 /// `(major, minor)` of the system ffmpeg. `None` without ffmpeg and for builds that do not
 /// carry a release number (git snapshots, which are newer than any release we care about).
 pub fn ffmpeg_version() -> Option<(u32, u32)> {
-    static VERSION: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    ffmpeg_release().map(|v| (v.0, v.1))
+}
+
+/// The same with the third number (0 when there is none).
+pub fn ffmpeg_release() -> Option<(u32, u32, u32)> {
+    static VERSION: std::sync::OnceLock<Option<(u32, u32, u32)>> = std::sync::OnceLock::new();
     *VERSION.get_or_init(|| {
         let out = Command::new(ffmpeg_path()?).arg("-version").stderr(Stdio::null()).output().ok()?;
         // "ffmpeg version 8.0.1-3ubuntu2 Copyright ...", "ffmpeg version n8.1.2-..."
         let text = String::from_utf8_lossy(&out.stdout);
         let word = text.strip_prefix("ffmpeg version ")?.split_whitespace().next()?;
-        let mut nums = word.trim_start_matches('n').split(|c: char| !c.is_ascii_digit());
-        let major = nums.next()?.parse().ok()?;
-        let minor = nums.next()?.parse().ok()?;
-        Some((major, minor))
+        let word = word.trim_start_matches('n');
+        let number = &word[..word.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(word.len())];
+        let mut nums = number.split('.').map(|n| n.parse().ok());
+        Some((nums.next()??, nums.next()??, nums.next().flatten().unwrap_or(0)))
     })
 }
 
 /// True when the system ffmpeg is a release older than `major.minor`.
 pub fn ffmpeg_older_than(major: u32, minor: u32) -> bool {
     ffmpeg_version().is_some_and(|v| v < (major, minor))
+}
+
+/// True, with a note, when the system ffmpeg is a release before 8: it gives other output
+/// than the version we follow for `what`, and comparing says nothing.
+pub fn differs_before_8(what: &str) -> bool {
+    let old = ffmpeg_older_than(8, 0);
+    if old {
+        let (major, minor) = ffmpeg_version().unwrap_or_default();
+        eprintln!("skipping {what}: ffmpeg {major}.{minor} is installed, the output changed before ffmpeg 8");
+    }
+    old
 }
 
 /// Filters ffmpeg implements in vf_convolution.c (`roberts` too, but its 2x2 kernel never

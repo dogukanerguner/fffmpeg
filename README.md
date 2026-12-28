@@ -88,6 +88,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | H.264 (software encoder, when the library is installed) | – | ✓ | libx264, found at build time (**GPL**) | **C** |
 | H.264 (software encoder without libx264: `libfffh264`, the default) | – | ✓ | this repository (`fffmpeg-h264enc`) | Rust |
 | H.264 (`-c:v libopenh264`; fallback decoder) | ✓ | ✓ | Cisco OpenH264 | **C++** |
+| H.265 / HEVC (Main and Main 10) | ✓ | – | this repository (`fffmpeg-hevc`) | Rust |
 | H.264, HEVC, ProRes, AAC (hardware / OS) | ✓ | ✓ | Apple VideoToolbox / AudioToolbox | **OS framework, macOS only** |
 
 So: FFFmpeg is *written* in Rust, but a default build on macOS links OpenH264 (C++), calls
@@ -531,10 +532,10 @@ in CI with `winget validate` and a local `winget install --manifest`, but it has
 |---|---|---|
 | macOS, Apple Silicon | macOS 11 or newer (run on 15 and 26 only) | SVT-AV1, libx264 |
 | macOS, Intel | macOS 11 or newer (hardware encode not verified) | SVT-AV1, libx264 |
-| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
-| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC or ProRes |
+| Linux x86-64 | glibc 2.28 or newer (Debian 10, RHEL / Alma / Rocky 8, Ubuntu 20.04, and later) | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Linux AArch64 | glibc 2.28 or newer | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Linux x86-64 / AArch64, static | none: any Linux, including Alpine (musl) and distributions older than the ones above. 0.2.0 and later | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
+| Windows x86-64 | no Visual C++ runtime needed (tested on Windows Server 2022 / 2025 only) | SVT-AV1, libx264; no hardware codecs, so no HEVC encoder and no ProRes |
 | Windows ARM64 | none; there is no native build: the installer and Scoop install the x86-64 build, which Windows runs under emulation (tested on the Windows 11 ARM CI machine) | as Windows x86-64 |
 
 The binaries depend on nothing but the operating system (on Linux only glibc, on macOS only system
@@ -569,14 +570,14 @@ Android) have no prebuilt binary; build from source there.
 cargo install --git https://github.com/dogukanerguner/fffmpeg fffmpeg
 ```
 
-This needs a Rust toolchain and a C/C++ compiler, and installs `fffmpeg` and `fffprobe` to
+This needs a Rust toolchain, a C/C++ compiler and, on x86-64, [`nasm`](https://nasm.us), and installs `fffmpeg` and `fffprobe` to
 `~/.cargo/bin`. A source build picks up SVT-AV1 4.x and x264 when they are installed
 (`brew install svt-av1 x264`, or your distribution's development packages).
 
 ## Building
 
 ```sh
-cargo build --release            # everything (needs a C/C++ compiler for OpenH264 and the AV1 assembly)
+cargo build --release            # everything (needs a C/C++ compiler, and nasm on x86-64)
 cargo build --release --no-default-features --features native   # only the code in this repository
 ```
 
@@ -589,11 +590,12 @@ Feature groups of the `fffmpeg` crate:
 | `native` | ✓ | All containers, filters and the codecs implemented in this repository |
 | `bridges` | ✓ | Third-party codec libraries (Symphonia, Opus, MP3, Vorbis, OpenH264, rav1e, rav1d, SVT-AV1 and libx264 if installed, WebP) |
 | `hardware` | ✓ | VideoToolbox / AudioToolbox on macOS (compiles to nothing elsewhere) |
+| `asm` | ✓ | The x86-64 assembly of rav1e and rav1d; needs `nasm` there, nothing on other processors |
 | `vpx-experimental` | – | Software VP8 / VP9 decoders. Off by default: the two backing crates are very new and have not been audited |
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
 hardware codecs are macOS-only, so on other platforms H.264 is decoded by the native decoder and
-encoded by the native encoder (or libx264 when it is linked), and there is no HEVC or ProRes codec yet.
+encoded by the native encoder (or libx264 when it is linked), HEVC is decoded by the native decoder, and there is no HEVC encoder and no ProRes codec yet.
 
 SIMD: on AArch64 the NEON kernels are compiled in unconditionally. On x86-64 the binary
 is built for the baseline (SSE2) and carries SSSE3, SSE4.1 (+PCLMULQDQ) and AVX2 versions
@@ -601,8 +603,10 @@ of the kernels; the best tier the CPU supports is detected once at start-up, so 
 binary runs on any x86-64 machine and no `-C target-cpu` flag is needed. All tiers
 produce identical output. `FFFMPEG_SIMD=scalar|sse2|ssse3|sse4.1|avx2` caps the tier
 (for debugging, or to reproduce what an older CPU runs). The bundled OpenH264 builds its
-x86 assembly when `nasm` is on the PATH; rav1e / rav1d assembly on x86 is opt-in
-(`--features fffmpeg-codecs-video/asm`, also needs `nasm`).
+x86 assembly when `nasm` is on the PATH; that of rav1e and rav1d is part of the default
+features, so an x86-64 build stops with a message when `nasm` is missing. To build without it
+(AV1 then decodes about three times slower):
+`cargo build --release --no-default-features --features native,bridges,hardware,network`.
 
 ## Testing
 
@@ -639,7 +643,7 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
 | `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
 | `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
-| `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits | 87 | 86 |
+| `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits; AAC with a program config element, bitstream filters | 107 | 106 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -762,7 +766,8 @@ This list is long on purpose.
   input and output, `icecast://` for output (see the sections above). Everything else is missing: no SRTP, `rist://`,
   WebRTC (WHIP), no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
-* Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
+* Codecs: no HEVC encoder in software, and HEVC other than Main and Main 10 (4:2:2, 4:4:4, 12 bits) only with
+  VideoToolbox; no ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
@@ -771,7 +776,7 @@ This list is long on purpose.
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
 * Bitmap subtitles (DVD, PGS, DVB) can be copied but not rendered or converted; there is no `subtitles`/`ass` burn-in filter.
 * `-hwaccel` only knows `none` and `videotoolbox` / `auto` (macOS). H.264 is decoded in software by default, as in ffmpeg;
-  HEVC and ProRes always use VideoToolbox. There is no hardware path on Linux or Windows.
+  HEVC (unless `-c:v hevc` is given before `-i`) and ProRes use VideoToolbox. There is no hardware path on Linux or Windows.
 * Filter timeline editing (`enable=`), `sendcmd`, `zmq`, and several hundred of ffmpeg's less common filters.
 * Two-pass rate control for encoders other than
   libx264.
@@ -793,8 +798,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
   `-shortest_buf_duration`, `-stdin`; the bitstream filters ffmpeg
-  inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `null`: the muxers do
-  that work). Any other `-bsf` prints a warning and is not applied.
+  inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `vp9_superframe`,
+  `av1_frame_merge`, `extract_extradata`, `null`: the muxers do that work).
+* **Bitstream filters**: `noise`, `setts`, `dump_extra`, `remove_extra` (H.264, HEVC, MPEG-1/2/4), `filter_units` (H.264,
+  HEVC, MPEG-2) and `chomp` are applied to the packets of an output. The others ffmpeg has are refused, as is `-bsf` for an
+  input; `showinfo` and `trace_headers` let the packets pass and print a warning.
 * **Options nothing reads**: a codec, format or filter option that no component of the conversion takes is
   reported ("Option 'x' has not been used for any stream or file … It is ignored.") and the conversion goes
   on. ffmpeg does the same for options of the wrong kind, but rejects names it does not know at all; here an

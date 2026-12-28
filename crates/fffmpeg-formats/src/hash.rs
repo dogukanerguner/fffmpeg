@@ -505,6 +505,8 @@ struct HashMuxer {
     per_stream: Vec<(char, Hasher)>,
     /// `-format_version` of the per-frame hash formats.
     version: u32,
+    /// The parameter sets were written anew (`-bsf`).
+    filtered: bool,
 }
 
 impl HashMuxer {
@@ -526,6 +528,7 @@ impl HashMuxer {
                 .and_then(|v| v.parse().ok())
                 .filter(|v| (1..=2).contains(v))
                 .unwrap_or(2),
+            filtered: opts.get("bsf_extradata").is_some(),
         })
     }
 }
@@ -569,7 +572,10 @@ impl Muxer for HashMuxer {
             }
             // Parameter sets that were collected from the stream: ffmpeg's copy of them
             // begins with a short start code.
-            if e.starts_with(&[0, 0, 0, 1]) && matches!(s.params.codec_id, CodecId::H264 | CodecId::Hevc) {
+            if !self.filtered
+                && e.starts_with(&[0, 0, 0, 1])
+                && matches!(s.params.codec_id, CodecId::H264 | CodecId::Hevc)
+            {
                 e = &e[1..];
             }
             match per_frame {
