@@ -8,6 +8,14 @@
   (1.20 / 1.24), EPYC 7763 1.24 / 1.25 (1.16 / 1.17); Neoverse-N2 1.55 / 1.73 times as fast as ffmpeg 6.1 (1.46 / 1.64).
   Rush hour, the slowest clip on x86-64, is 8–11 % faster on one thread.
 - H.264 decoding with many threads needs less memory: 131 MB instead of 145 MB at 1080p on ten cores (ffmpeg: 112 MB).
+- Opus 5.1 decoding on x86-64 needs a third less CPU time, 0.9 to 1.0 times that of ffmpeg 8 (it was 1.35 to 1.5 times)
+  and is 2.7 to 3.1 times as fast on four cores (1.8 to 2.0 before); on one thread 1.1 to 1.2 times as fast (0.8 before).
+  WAV → Opus is 1.65 to 1.75 times as fast as ffmpeg with libopus there (1.35 to 1.45 before), with the same bitstream as
+  before. opus-pure is now part of the repository, with these changes (`crates/opus-pure`).
+- PNG files are compressed by a deflate encoder of our own: 2.3 to 2.5 times as fast as ffmpeg on synthetic pictures
+  (1.45 to 1.55 before), 2.1 to 2.2 times on camera pictures on x86-64 (1.7 before). Sizes change by −2 to +1 %.
+- GIF encoding on x86-64: 1.3 to 1.8 times as fast as ffmpeg (1.0 to 1.25 before), same files. `gblur` there needs 5 to
+  8 % less CPU time.
 
 ## 0.5.0 — 2026-12-28
 
