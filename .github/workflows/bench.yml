@@ -18,6 +18,10 @@ on:
         description: Only jobs whose name contains this text (empty = all)
         required: false
         default: ""
+      presets:
+        description: "Encoder presets, comma separated (empty = ultrafast to slow; also: slower, veryslow)"
+        required: false
+        default: ""
       probe:
         description: "Run the H.264 decoder probe instead (per-tier timing, kernel timing, profile): true / false"
         required: false
@@ -139,8 +143,10 @@ jobs:
           path: ~/.cache/fffmpeg-bench-raw
           key: bench-raw-clips-1
       - name: Benchmark
+        env:
+          PRESETS: ${{ github.event.inputs.presets || '' }}
         run: |
-          python3 scripts/bench.py --encoder --runs 3 --clips ~/.cache/fffmpeg-bench-raw \
+          python3 scripts/bench.py --encoder --only "$PRESETS" --runs 3 --clips ~/.cache/fffmpeg-bench-raw \
             --out "encoder-${{ matrix.arch }}.md" --json "encoder-${{ matrix.arch }}.json" \
             --note "GitHub-hosted runner (${{ matrix.os }}), shared hardware: timings are noisy."
       - name: Report

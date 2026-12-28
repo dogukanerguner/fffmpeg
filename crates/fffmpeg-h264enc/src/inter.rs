@@ -730,6 +730,7 @@ impl<'a> MbEnc<'a> {
         let idx = g.b4(self.mbx * 4, self.mby * 4);
         let mut best = Motion { cost: u32::MAX, ..skip_motion };
         let mut mv16s = [[0i16; 2]; 16];
+        let mut c16s = [u32::MAX; 16];
         for r in 0..nref {
             let mvp = self.part_mvp(0, PART_16X16, 0, r as i8);
             let cands = [
@@ -747,6 +748,7 @@ impl<'a> MbEnc<'a> {
             let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands);
             mv16s[r] = mv;
             let cost = c + lambda * (1 + ref_bits(r, nref));
+            c16s[r] = cost;
             if cost < best.cost {
                 best.cost = cost;
                 best.refi[0] = [r as i8; 4];
@@ -758,7 +760,7 @@ impl<'a> MbEnc<'a> {
         all.push(best, INTER);
         // ---- smaller partitions, with the reference of the 16x16 winner
         if p.p8x8 && best.cost > lambda * p.part_min[0] {
-            let r16 = best.refi[0][0];
+            let (r16, c16) = (best.refi[0][0], best.cost);
             // Blocks may prefer another picture than the whole macroblock does.
             let each = nref > 1 && p.rd_level >= 2;
             // Only the best candidate counts: one that has lost need not be finished.
@@ -768,7 +770,8 @@ impl<'a> MbEnc<'a> {
                 let (x4, y4, w4, h4) = part_geom(PART_8X8, i);
                 let mut bp = u32::MAX;
                 for r in 0..nref as i8 {
-                    if r != r16 && !each {
+                    let close = c16s[r as usize] as u64 * 64 <= c16 as u64 * p.ref_slack as u64;
+                    if r != r16 && !(each && close) {
                         continue;
                     }
                     let mvp = self.part_mvp(0, PART_8X8, i, r);

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
+  was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).
+- `libfffh264 -preset slower` needs 0.7 % fewer bits at equal PSNR in 1 % more time, `veryslow` 1.4 % fewer in 13 % more: 10 %
+  and 9 % fewer than libx264's, in 0.86–0.89 and 0.63–0.64 times its time on x86-64.
+- `libfffh264 -preset ultrafast` takes 8 % less time on x86-64 and arm64, for 0.3 points of its advantage: 37 % fewer bits
+  than libx264's `ultrafast`, which is still faster on x86-64 (1.65–1.68 times as long with one thread; it was 1.80–1.83).
+- `libfffh264` uses fewer B pictures in fades where that predicts better (`faster` and slower): 1 % fewer bits on average on
+  five such clips with `medium`, from 5 % fewer to 2 % more.
+- `-tune ssim` with `libfffh264`: CRF is on libx264's scale (it came out 0.4 dB lower on average).
+- `scripts/bench.py --encoder --only slower,veryslow` times the slowest presets, too.
 - **`rtsp://` and `rtsps://` input**, in pure Rust: H.264, H.265, AAC, Opus and G.711 over UDP or TCP, with
   authentication, reordering and the sender's clock; also by multicast, through an HTTP tunnel, and as a listener that a
   sender publishes to (`-listen_timeout 60`, `-rtsp_flags listen`).
