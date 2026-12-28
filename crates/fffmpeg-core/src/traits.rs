@@ -96,6 +96,9 @@ pub trait Decoder: Send {
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Whether whoever takes the frames still has some waiting. A decoder that works ahead on
+    /// several threads can do with less of a lead then, and with less memory.
+    fn supplied(&mut self, _supplied: bool) {}
     /// Drop all buffered state after a seek.
     fn reset(&mut self) {}
 }

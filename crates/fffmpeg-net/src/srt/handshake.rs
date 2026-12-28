@@ -60,6 +60,9 @@ const KM_NOSECRET: u32 = 3;
 const KM_BADSECRET: u32 = 4;
 const KM_BADCRYPTO: u32 = 5;
 
+/// Kind and contents.
+type Extensions = Vec<(u16, Vec<u8>)>;
+
 #[derive(Debug, PartialEq)]
 struct Handshake {
     version: u32,
@@ -71,7 +74,7 @@ struct Handshake {
     kind: u32,
     id: u32,
     cookie: u32,
-    extensions: Vec<(u16, Vec<u8>)>,
+    extensions: Extensions,
 }
 
 impl Handshake {
@@ -301,7 +304,8 @@ fn incoming(b: &[u8]) -> Option<(Control<'_>, Handshake)> {
     }
 }
 
-fn request(o: &SrtOptions, advertised: u16) -> io::Result<(Vec<(u16, Vec<u8>)>, Option<Keys>)> {
+/// The extensions of a request, and the keys in them if there is a passphrase.
+fn request(o: &SrtOptions, advertised: u16) -> io::Result<(Extensions, Option<Keys>)> {
     let mut extensions = vec![(extension::HSREQ, hello(o, o.rcv_latency, o.peer_latency))];
     let Some(p) = &o.passphrase else { return Ok((extensions, None)) };
     let advertised = match advertised {
@@ -450,7 +454,7 @@ struct Terms {
     rcv_latency: Duration,
     peer_latency: Duration,
     keys: Option<Keys>,
-    extensions: Vec<(u16, Vec<u8>)>,
+    extensions: Extensions,
 }
 
 fn agree(name: &str, o: &SrtOptions, h: &Handshake) -> Result<Terms, u32> {

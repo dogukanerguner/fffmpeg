@@ -1916,8 +1916,9 @@ fn batch_channel<T>(cap: usize) -> (Sender<Batch<T>>, BatchRx<T>) {
 // Demux thread
 // ---------------------------------------------------------------------------------------------
 
-/// Decoded pictures in one queue between two stages of a live stream.
-const LIVE_QUEUE_BYTES: usize = 4 << 20;
+/// Decoded pictures in one queue between two stages: two are enough to keep both sides busy,
+/// small ones may be more, they cost little.
+const QUEUE_BYTES: usize = 3 << 20;
 
 struct CopyRoute {
     tx: Sender<Batch<MuxMsg>>,
@@ -2613,6 +2614,7 @@ fn run_decoder(
             let tb = if pkt.time_base.is_valid() { pkt.time_base } else { job.stream.time_base };
             skips.push_back((pkt.pts.map(|t| t as f64 * tb.as_f64()), pkt.skip_samples as usize));
         }
+        dec.supplied(!sinks.is_empty() && sinks.iter().all(|s| !s.tx.is_empty()));
         match dec.send_packet_owned(pkt) {
             Ok(()) => {}
             Err(Error::Again) => {}
@@ -5075,7 +5077,7 @@ fn run_plan(
         // Pictures wait in front of the filters and behind them.
         let picture = |p: &fffmpeg_core::CodecParameters| p.width * p.height * 3 / 2;
         let biggest = g_inputs.iter().map(|&(f, s)| picture(&inputs[f].streams[s].params)).max().unwrap_or(0);
-        let pictures = if live { (LIVE_QUEUE_BYTES / biggest.max(1)).clamp(3, 8) } else { 8 };
+        let pictures = (QUEUE_BYTES / biggest.max(1)).clamp(2, 8);
         let mut in_rx = Vec::new();
         let mut in_streams = Vec::new();
         for &(f, s) in &g_inputs {
