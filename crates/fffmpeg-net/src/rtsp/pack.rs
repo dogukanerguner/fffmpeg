@@ -175,6 +175,11 @@ impl Packer {
         Ok(o)
     }
 
+    /// `profile-level-id` of H.264, if the parameter sets are known.
+    pub fn profile(&self) -> Option<[u8; 3]> {
+        self.sets.iter().find(|s| self.is_set(s)).and_then(|s| s.get(1..)?.first_chunk().copied())
+    }
+
     /// This stream in a session description (RFC 8866).
     pub fn describe(&self, port: u16, more: &str) -> String {
         let kind = if self.video { "video" } else { "audio" };

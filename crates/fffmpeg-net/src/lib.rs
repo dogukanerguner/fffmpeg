@@ -10,6 +10,7 @@
 //! * `srt://` input and output: the live mode of SRT, calling or listening (feature `sockets`).
 //! * `rtmp://` and `rtmps://`: publishing, playing, and listening for one peer (feature
 //!   `sockets`; TLS needs `http`).
+//! * WHIP output: a live stream over WebRTC (features `http` and `sockets` together).
 //! * The HLS demuxer: master and media playlists, MPEG-TS / fragmented MP4 / packed audio
 //!   segments, AES-128, byte ranges, discontinuities, alternate audio renditions and live
 //!   playlists, for both local files and HTTP.
@@ -41,6 +42,8 @@ mod transport;
 #[cfg(feature = "sockets")]
 pub mod udp;
 pub mod url;
+#[cfg(all(feature = "http", feature = "sockets"))]
+pub mod whip;
 
 #[cfg(any(feature = "http", feature = "sockets"))]
 fn base64(data: &[u8]) -> String {

@@ -14,12 +14,15 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = { version = "1", optional = true }
 socket2 = { version = "0.6", optional = true, features = ["all"] }
 getrandom = { version = "0.3", optional = true }
+# DTLS for WHIP, without any cryptography of its own: that is ring (as for TLS) and aes.
+dimpl = { version = "0.10", default-features = false, optional = true }
+ring = { version = "0.17", optional = true }
 
 [features]
 default = ["http", "sockets"]
 # The HTTP/HTTPS client (own HTTP/1.1 transport, TLS by rustls). Without it only local
-# playlists can be read.
-http = ["dep:rustls", "dep:webpki-roots"]
+# playlists can be read. With `sockets` also WHIP.
+http = ["dep:rustls", "dep:webpki-roots", "dep:dimpl", "dep:ring"]
 # The tcp://, unix://, udp://, srt:// and rtmp:// protocols, for input and output.
 sockets = ["dep:socket2", "dep:getrandom", "dep:ghash"]
 
