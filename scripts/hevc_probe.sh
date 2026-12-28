@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Where the H.265 decoder spends its time on this machine (Linux), against ffmpeg.
+#
+#   scripts/hevc_probe.sh OUT_DIR [RUNS]
+#
+# Writes OUT_DIR/report.md: CPU and wall time of camera clips with one and with all threads,
+# whether the frames are the same, and, when `perf` works, a profile. Never fails: what goes
+# wrong is in the report.
+set -u
+out=${1:-probe-out}
+runs=${2:-5}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+rep=$out/report.md
+{
+    echo "## H.265 decoder probe"
+    echo
+    echo '```'
+    uname -srm
+    lscpu | grep -E 'Model name|^CPU\(s\)'
+    ffmpeg -hide_banner -version | head -n 1
+    echo '```'
+} >"$rep" 2>&1
+
+export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
+{
+    echo
+    echo '```'
+    cargo test --release -p fffmpeg-hevc 2>&1 | grep -E '^test |panicked|^error' | tail -n 40
+    echo '```'
+} >>"$rep"
+cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 20
+bench=target/release/examples/decode_bench
+
+# Camera clips as raw H.265 (the H.264 versions are those of scripts/bench.py).
+python3 - "$out" <<'PY'
+import os, subprocess, sys
+sys.path.insert(0, "scripts")
+import bench
+cache = os.path.join(os.path.expanduser("~"), ".cache", "fffmpeg-bench")
+os.makedirs(cache, exist_ok=True)
+clips = [c for c in bench.camera_clips(cache) if c[0].endswith("CRF 23")][:2]
+for i, (label, path) in enumerate(clips):
+    for bits, fmt in ((8, "yuv420p"), (10, "yuv420p10le")):
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path, "-an", "-frames:v", "150", "-c:v", "libx265",
+                        "-preset", "medium", "-crf", "25", "-pix_fmt", fmt, "-x265-params", "log-level=error",
+                        os.path.join(sys.argv[1], f"clip{i}-{bits}.hevc")], check=False)
+PY
+
+best_of() { # LABEL CMD...: best wall and CPU time of $runs runs
+    local label=$1
+    shift
+    python3 - "$runs" "$label" "$@" <<'PY' >>"$rep"
+import os, subprocess, sys, time
+runs, label, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
+wall = cpu = 1e9
+for _ in range(runs):
+    t0, c0 = time.time(), os.times()
+    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    c1 = os.times()
+    wall = min(wall, time.time() - t0)
+    cpu = min(cpu, c1.children_user + c1.children_system - c0.children_user - c0.children_system)
+print(f"| {label} | {wall:.3f} | {cpu:.3f} |")
+PY
+}
+printf '\n| clip, threads | wall s | CPU s |\n|---|---:|---:|\n' >>"$rep"
+for clip in "$out"/clip*.hevc; do
+    name=$(basename "$clip" .hevc)
+    for t in 1 0; do
+        best_of "$name t=$t ffmpeg" ffmpeg -nostdin -v error -threads $t -i "$clip" -f null -
+        best_of "$name t=$t fffmpeg" "$bench" "$clip" --threads $t
+    done
+    if perf record -o "$out/perf.data" "$bench" "$clip" --loops 3 >/dev/null 2>"$out/perf.err"; then
+        {
+            printf '\n### %s\n\n```\n' "$name"
+            perf report -i "$out/perf.data" --stdio --percent-limit 0.7 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-150
+            echo '```'
+        } >>"$out/profile.md"
+        perf annotate -i "$out/perf.data" --stdio -l 2>/dev/null | grep -E '^ +[0-9]+\.[0-9]+ ' | sort -rn | head -n 120 \
+            >"$out/lines-$name.txt"
+    fi
+done
+[ -f "$out/profile.md" ] && cat "$out/profile.md" >>"$rep"
+rm -f "$out"/*.hevc "$out/perf.data"
+exit 0

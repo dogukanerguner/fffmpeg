@@ -434,7 +434,8 @@ def jobs(d, clips=()):
     # (the software decoder on both sides, also where the default would be the hardware)
     for name, bits in (("hevc8.mp4", 8), ("hevc10.mp4", 10)):
         if os.path.exists(p(name)) and os.path.getsize(p(name)):
-            J.append(Job(f"H.265 1080p {bits}-bit decode → null", ["-c:v", "hevc", "-i", p(name), "-an", "-f", "null"], "-", "same-frames", group=v))
+            J.append(Job(f"H.265 1080p {bits}-bit decode → null", ["-i", p(name), "-an", "-f", "null"], "-", "same-frames", group=v,
+                         fff_pre=["-c:v", "hevc"], ff_pre=["-c:v", "hevc"]))
     if os.path.exists(p("av1.mp4")) and os.path.getsize(p("av1.mp4")):
         J.append(Job("AV1 1080p decode → null", ["-i", p("av1.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v))
     J.append(Job("FFV1 1080p decode → null", ["-i", p("ffv1.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"), group=v))

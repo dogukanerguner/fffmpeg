@@ -18,6 +18,8 @@ mod simd;
 pub mod slice;
 mod thread;
 mod transform;
+#[cfg(target_arch = "x86_64")]
+mod x86;
 
 pub use decoder::{make_decoder, HevcDecoder};
 use fffmpeg_core::{CodecDesc, CodecId, Registry};
