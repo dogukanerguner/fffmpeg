@@ -376,6 +376,50 @@ impl Filter<'_> {
     }
 }
 
+/// Four rows of eight samples as eight columns.
+#[inline(always)]
+fn columns_of(rows: &[[i16; 8]; 4]) -> [[i16; 4]; 8] {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of x86-64; the arrays have the size of the vectors.
+    unsafe {
+        use std::arch::x86_64::*;
+        let r: [__m128i; 4] = std::mem::transmute(*rows);
+        let (a, b) = (_mm_unpacklo_epi16(r[0], r[1]), _mm_unpacklo_epi16(r[2], r[3]));
+        let (c, d) = (_mm_unpackhi_epi16(r[0], r[1]), _mm_unpackhi_epi16(r[2], r[3]));
+        std::mem::transmute([
+            _mm_unpacklo_epi32(a, b),
+            _mm_unpackhi_epi32(a, b),
+            _mm_unpacklo_epi32(c, d),
+            _mm_unpackhi_epi32(c, d),
+        ])
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::array::from_fn(|i| std::array::from_fn(|k| rows[k][i]))
+}
+
+/// The reverse of [`columns_of`].
+#[inline(always)]
+fn rows_of(v: &[[i16; 4]; 8]) -> [[i16; 8]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above.
+    unsafe {
+        use std::arch::x86_64::*;
+        // two columns each
+        let c: [__m128i; 4] = std::mem::transmute(*v);
+        let pairs = c.map(|c| _mm_unpacklo_epi16(c, _mm_unpackhi_epi64(c, c)));
+        let (a, b) = (_mm_unpacklo_epi32(pairs[0], pairs[1]), _mm_unpackhi_epi32(pairs[0], pairs[1]));
+        let (c, d) = (_mm_unpacklo_epi32(pairs[2], pairs[3]), _mm_unpackhi_epi32(pairs[2], pairs[3]));
+        std::mem::transmute([
+            _mm_unpacklo_epi64(a, c),
+            _mm_unpackhi_epi64(a, c),
+            _mm_unpacklo_epi64(b, d),
+            _mm_unpackhi_epi64(b, d),
+        ])
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    std::array::from_fn(|k| std::array::from_fn(|i| v[i][k]))
+}
+
 /// Four samples along a luma edge; `at`: the first sample behind it.
 #[inline(always)]
 pub fn luma_edge<P: Pixel>(
@@ -393,12 +437,14 @@ pub fn luma_edge<P: Pixel>(
     let mut v = [[0i16; 4]; 8];
     let from = at - if vertical { 4 } else { 4 * stride };
     if vertical {
+        let mut rows = [[0i16; 8]; 4];
         for k in 0..4 {
             let line = &d[from + k * stride..][..8];
             for i in 0..8 {
-                v[i][k] = line[i].wide();
+                rows[k][i] = line[i].wide();
             }
         }
+        v = columns_of(&rows);
     } else {
         for i in 0..8 {
             let line = &d[from + i * stride..][..4];
@@ -458,10 +504,12 @@ pub fn luma_edge<P: Pixel>(
         (v[4], v[5], v[6]) = (q0, q1, q2);
     }
     if vertical {
+        let rows = rows_of(&v);
         for k in 0..4 {
             let line = &mut d[from + k * stride..][..8];
-            for i in 1..7 {
-                line[i] = P::narrow(v[i][k]);
+            // (the outer two are what they were)
+            for i in 0..8 {
+                line[i] = P::narrow(rows[k][i]);
             }
         }
     } else {
@@ -520,5 +568,18 @@ pub fn band_offset<P: Pixel>(d: &mut [P], v: &[P], first: u8, offset: &[i16; 4],
             + if k == 2 { offset[2] } else { 0 }
             + if k == 3 { offset[3] } else { 0 };
         d[i] = P::narrow((x + o).max(0).min(max));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_and_columns() {
+        let rows = std::array::from_fn(|k| std::array::from_fn(|i| (k * 8 + i) as i16));
+        let columns = columns_of(&rows);
+        assert_eq!(columns, std::array::from_fn(|i| std::array::from_fn(|k| (k * 8 + i) as i16)));
+        assert_eq!(rows_of(&columns), rows);
     }
 }

@@ -76,8 +76,12 @@ for clip in "$out"/clip*.hevc; do
             perf report -i "$out/perf.data" --stdio --percent-limit 0.7 2>/dev/null | grep -v '^#' | grep -v '^$' | cut -c1-150
             echo '```'
         } >>"$out/profile.md"
-        perf annotate -i "$out/perf.data" --stdio -l 2>/dev/null | grep -E '^ +[0-9]+\.[0-9]+ ' | sort -rn | head -n 120 \
-            >"$out/lines-$name.txt"
+        # source lines of the functions at the top
+        perf report -i "$out/perf.data" --stdio --percent-limit 4 2>/dev/null | grep -v '^#' | sed -n 's/.*\[\.\] //p' |
+            sed 's/ *$//' | while read -r f; do
+            echo "== $f"
+            perf annotate -i "$out/perf.data" --stdio -l -s "$f" 2>/dev/null | grep -E '^ +[0-9]+\.[0-9]+ +[a-z_0-9]+\.rs:[0-9]+' | head -n 25
+        done >"$out/lines-$name.txt"
     fi
 done
 [ -f "$out/profile.md" ] && cat "$out/profile.md" >>"$rep"
