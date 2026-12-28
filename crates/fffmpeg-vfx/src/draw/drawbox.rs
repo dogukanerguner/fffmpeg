@@ -44,10 +44,10 @@ fn blend_lut(src: u8, alpha: u8) -> [u8; 256] {
     let a = alpha as f64 / 255.0;
     let mut l = [0u8; 256];
     for (d, o) in l.iter_mut().enumerate() {
-        // ffmpeg evaluates this in C doubles. Compilers targeting AArch64 contract it into
-        // a fused multiply-add (always available there), x86-64 builds do not; follow the
-        // platform so the result is bit-exact with the ffmpeg built for the same machine.
-        *o = if cfg!(target_arch = "aarch64") {
+        // ffmpeg evaluates this in C doubles. Clang on Apple's AArch64 contracts it into a
+        // fused multiply-add, the GCC builds for Linux and those for x86-64 do not; follow
+        // the platform so the result is bit-exact with the ffmpeg built for the same machine.
+        *o = if cfg!(all(target_arch = "aarch64", target_vendor = "apple")) {
             (1.0 - a).mul_add(d as f64, a * src as f64) as u8
         } else {
             ((1.0 - a) * d as f64 + a * src as f64) as u8

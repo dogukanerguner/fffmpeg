@@ -740,15 +740,16 @@ pub fn native<D: FrameDsp>(dsp: D) -> Result<Box<dyn Filter>> {
 }
 
 /// `a * b + c` the way the reference build of ffmpeg evaluates it inside one C
-/// expression: fused on AArch64 (its compiler contracts the expression into one
-/// multiply-add), separate operations elsewhere.
+/// expression: fused on Apple's AArch64 (Clang contracts the expression into one
+/// multiply-add), separate operations elsewhere (also on AArch64 Linux, where GCC
+/// builds it).
 #[inline(always)]
 pub fn fma64(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     {
         a.mul_add(b, c)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
     {
         a * b + c
     }
@@ -756,11 +757,11 @@ pub fn fma64(a: f64, b: f64, c: f64) -> f64 {
 /// [`fma64`] in single precision.
 #[inline(always)]
 pub fn fma32(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     {
         a.mul_add(b, c)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
     {
         a * b + c
     }

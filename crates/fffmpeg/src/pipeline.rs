@@ -2225,6 +2225,12 @@ impl Drop for CopyRoute {
 
 fn run_demuxer(mut inp: InputFile, mut routes: Vec<Vec<Route>>, shared: &Shared) -> Result<()> {
     let n = inp.streams.len();
+    let only_decoded = |(s, r): (&Stream, &Vec<Route>)| {
+        s.params.codec_id == CodecId::RawVideo && r.iter().all(|r| matches!(r, Route::Decode(_)))
+    };
+    if inp.streams.iter().zip(&routes).all(only_decoded) {
+        inp.demuxer.split_planes();
+    }
     let mut done: Vec<bool> = routes.iter().map(|r| r.is_empty()).collect();
     let mut loop_offset_us = 0i64;
     // the span of the timestamps read so far
@@ -3462,7 +3468,7 @@ fn vstats_line(job: &EncJob, p: &Packet, rate: Rational, v: &mut VStats, shared:
     let Some(file) = g.as_mut() else { return };
     let time = p.dts_or_pts().map_or(0.0, |t| t as f64 * p.time_base.as_f64()).max(0.01);
     let fps = if rate.is_valid() { rate.as_f64() } else { 25.0 };
-    let size = p.data.len() as f64;
+    let size = p.size() as f64;
     let _ = writeln!(
         file,
         "out= {:2} st= {:2} frame= {:5} q= {:2.1} f_size= {:6} s_size= {:8.0}KiB time= {:.3} br= {:7.1}kbits/s avg_br= {:7.1}kbits/s type= {}",
@@ -3470,7 +3476,7 @@ fn vstats_line(job: &EncJob, p: &Packet, rate: Rational, v: &mut VStats, shared:
         job.out_index,
         v.frames,
         -1.0,
-        p.data.len(),
+        p.size(),
         v.bytes as f64 / 1024.0,
         time,
         size * 8.0 * fps / 1000.0,
@@ -3478,7 +3484,7 @@ fn vstats_line(job: &EncJob, p: &Packet, rate: Rational, v: &mut VStats, shared:
         if p.key { 'I' } else { 'P' }
     );
     v.frames += 1;
-    v.bytes += p.data.len() as u64;
+    v.bytes += p.size() as u64;
 }
 
 fn drain_packets(
@@ -4583,10 +4589,10 @@ impl MuxState {
             }
             self.job.muxer.write_packet(&p).map_err(|e| annotate(&self.job.url, e))?;
             self.written += 1;
-            self.bytes += p.data.len() as u64;
+            self.bytes += p.size() as u64;
             if self.job.primary {
-                shared.payload[self.kinds[fi]].fetch_add(p.data.len() as u64, Ordering::Relaxed);
-                shared.bytes.fetch_add(p.data.len() as u64, Ordering::Relaxed);
+                shared.payload[self.kinds[fi]].fetch_add(p.size() as u64, Ordering::Relaxed);
+                shared.bytes.fetch_add(p.size() as u64, Ordering::Relaxed);
                 shared.packets_out.fetch_add(1, Ordering::Relaxed);
                 if self.job.video_stream == Some(i) {
                     // ffmpeg's `frame=`: packets of the first video stream that were written
@@ -5616,6 +5622,12 @@ fn run_plan(
                     let discard = o.format.name == "null" && enc.name == "rawvideo";
                     if discard {
                         options.set("discard", "1");
+                    }
+                    if matches!(o.format.name, "yuv4mpegpipe" | "rawvideo")
+                        && enc.name == "rawvideo"
+                        && o.streams.len() == 1
+                    {
+                        options.set("split", "1");
                     }
                     let mut tx = BatchTx::new(tx);
                     // When this encoder is all that a decoder works for, and the graph in

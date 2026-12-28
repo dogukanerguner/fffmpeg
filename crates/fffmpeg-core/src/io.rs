@@ -117,6 +117,8 @@ pub struct Input {
 }
 
 const IN_BUF: usize = 128 * 1024;
+/// From this size on [`Output::write_pieces`] goes around the buffer.
+const OUT_DIRECT: usize = 256 * 1024;
 
 /// The part of `url` after `scheme:` (ASCII case-insensitive), when it has that scheme.
 fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
@@ -436,6 +438,63 @@ impl Input {
             done += n;
         }
         Ok(())
+    }
+
+    /// Read a payload that consists of pieces of the given sizes, each into a vector of its
+    /// own ([`Error::Eof`] if it is cut short). From a file that is one system call and no
+    /// copy besides the kernel's.
+    pub fn read_vecs(&mut self, sizes: &[usize]) -> Result<Vec<Vec<u8>>> {
+        let total = sizes.iter().try_fold(0usize, |a, n| a.checked_add(*n)).unwrap_or(usize::MAX);
+        if self.remaining().is_some_and(|rem| self.seekable && total as u64 > rem) {
+            return Err(Error::Eof);
+        }
+        let buffered = self.wend - self.rpos;
+        let direct = matches!(self.src, Source::File(_)) && !self.at_eof && total.saturating_sub(buffered) >= IN_BUF;
+        if !direct {
+            return sizes.iter().map(|n| self.read_vec(*n)).collect();
+        }
+        let mut out = Vec::with_capacity(sizes.len());
+        for n in sizes {
+            let mut v = Vec::new();
+            v.try_reserve_exact(*n).map_err(|_| Error::invalid("allocation too large"))?;
+            // SAFETY: the capacity is there and `u8` has no invalid values; the vectors are
+            // only handed out when all of their bytes have been read.
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                v.set_len(*n)
+            };
+            out.push(v);
+        }
+        // what is buffered first
+        let mut skip = 0;
+        for v in out.iter_mut() {
+            let take = (self.wend - self.rpos).min(v.len());
+            v[..take].copy_from_slice(&self.buf[self.rpos..self.rpos + take]);
+            self.rpos += take;
+            skip += take;
+        }
+        self.buf_pos += self.rpos as u64;
+        (self.rpos, self.wend) = (0, 0);
+        let mut slices: Vec<io::IoSliceMut<'_>> = out.iter_mut().map(|v| io::IoSliceMut::new(v)).collect();
+        let mut left = &mut slices[..];
+        io::IoSliceMut::advance_slices(&mut left, skip);
+        while !left.is_empty() {
+            let Source::File(f) = &mut self.src else { unreachable!() };
+            match f.read_vectored(left) {
+                Ok(0) => {
+                    self.at_eof = true;
+                    return Err(Error::Eof);
+                }
+                Ok(n) => {
+                    self.buf_pos += n as u64;
+                    io::IoSliceMut::advance_slices(&mut left, n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(self.stream_error(e).into()),
+            }
+        }
+        drop(slices);
+        Ok(out)
     }
 
     /// Read exactly `n` bytes into a new vector ([`Error::Eof`] if short).
@@ -870,13 +929,42 @@ impl Output {
             Sink::Stream(s) => s.write_all(data)?,
             Sink::Null => {}
         }
-        self.pos += data.len() as u64;
+        self.advance(data.len());
+        Ok(())
+    }
+
+    /// `n` more bytes have been written.
+    fn advance(&mut self, n: usize) {
+        self.pos += n as u64;
         if self.pos > self.end {
             self.end = self.pos;
             if let Some(m) = &self.meter {
                 m.store(self.end, std::sync::atomic::Ordering::Relaxed);
             }
         }
+    }
+
+    /// [`Output::write`] of several pieces that follow each other. Long ones go to a file in
+    /// one system call, without a copy into the buffer.
+    pub fn write_pieces(&mut self, pieces: &[&[u8]]) -> Result<()> {
+        let total: usize = pieces.iter().map(|p| p.len()).sum();
+        let Sink::File(f) = &mut self.sink else { return pieces.iter().try_for_each(|p| self.write(p)) };
+        if total < OUT_DIRECT {
+            return pieces.iter().try_for_each(|p| self.write(p));
+        }
+        f.flush()?;
+        let mut slices: Vec<io::IoSlice<'_>> = pieces.iter().map(|p| io::IoSlice::new(p)).collect();
+        let mut left = &mut slices[..];
+        io::IoSlice::advance_slices(&mut left, 0);
+        while !left.is_empty() {
+            match f.get_mut().write_vectored(left) {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
+                Ok(n) => io::IoSlice::advance_slices(&mut left, n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.advance(total);
         Ok(())
     }
 
@@ -1037,6 +1125,41 @@ mod tests {
         assert_eq!(i.read_u8().unwrap(), data[250_000]);
         assert!(i.seek(0).is_err());
     }
+    #[test]
+    fn pieces_are_written_in_order() {
+        let path = std::env::temp_dir().join(format!("fffmpeg-write-pieces-{}", std::process::id()));
+        let long = vec![7u8; 400_000];
+        let mut o = Output::create(path.to_str().unwrap()).unwrap();
+        o.write(b"head").unwrap();
+        o.write_pieces(&[b"", b"ab", &long, b"cd"]).unwrap();
+        o.write_pieces(&[b"e", b"f"]).unwrap();
+        assert_eq!((o.tell(), o.len()), (400_010, 400_010));
+        o.flush().unwrap();
+        assert!(std::fs::read(&path).unwrap() == [b"headab", &long[..], b"cdef"].concat());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn pieces_are_read_like_the_whole() {
+        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i ^ i >> 9) as u8).collect();
+        let path = std::env::temp_dir().join(format!("fffmpeg-read-vecs-{}", std::process::id()));
+        std::fs::write(&path, &data).unwrap();
+        for sizes in [[600_000, 150_000, 150_000], [10, 0, 5], [200_000, 7, 300_000]] {
+            for from in [0usize, 6, 99_000] {
+                let mut i = Input::open(path.to_str().unwrap()).unwrap();
+                i.read_vec(from).unwrap();
+                let v = i.read_vecs(&sizes).unwrap();
+                assert_eq!(v.iter().map(Vec::len).collect::<Vec<_>>(), sizes);
+                let n: usize = sizes.iter().sum();
+                assert!(v.concat() == data[from..from + n], "{sizes:?} from {from}");
+                assert_eq!(i.tell(), (from + n) as u64);
+                assert!(i.read_vec(9).unwrap() == data[from + n..from + n + 9]);
+                assert!(matches!(i.read_vecs(&[900_000, 200_000]), Err(Error::Eof)));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn concat_protocol() {
         let dir = std::env::temp_dir().join(format!("fffmpeg-core-concat-{}", std::process::id()));
