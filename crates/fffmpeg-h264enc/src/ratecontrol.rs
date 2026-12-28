@@ -27,7 +27,9 @@ const PRED_INIT: [f64; 3] = [1.2, 0.8, 3.0];
 /// The part of the buffer that a picture may take, and how much larger than planned it may
 /// become if it fits.
 const ROOM: f64 = 0.94;
-const OVER: f64 = 2.0;
+const OVER: f64 = 1.5;
+/// The largest step of a size prediction, as a factor.
+const LEARN: f64 = 1.7;
 /// How bits follow the quantiser scale when a second pass moves the QP of a picture.
 const PASS_SLOPE: f64 = 1.15;
 
@@ -447,7 +449,7 @@ impl RateCtl {
         let plan: Vec<f64> = costs.iter().map(|&c| k * (c as f64 + still)).collect();
         let size: f64 = plan.iter().sum();
         let per = self.max_rate / self.fps;
-        let most = (ROOM * self.fill).max(1.0).min((OVER * size).max(per).max(0.5 * self.fill));
+        let most = (ROOM * self.fill).max(1.0).min((OVER * size).max(per).max(0.35 * self.fill));
         let least = if self.constant { (self.fill + per - self.buf_size).min(0.98 * most) } else { 0.0 };
         if size < 0.2 * self.fill && size > 1.5 * least {
             return None;
@@ -487,7 +489,8 @@ impl RateCtl {
         if cost > 0 {
             let k = bits * q / (cost as f64 + self.still_cost);
             let p = &mut self.pred[slice_type as usize];
-            *p = *p * 0.5 + k * 0.5;
+            // A picture of skipped macroblocks says little about the next one: no big steps.
+            *p = *p * 0.5 + k.clamp(*p / LEARN, *p * LEARN) * 0.5;
             self.last_cost[slice_type as usize] = cost;
         }
         if let Some(s) = &mut self.passes {
