@@ -138,7 +138,7 @@ jobs:
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
           JOBS: ${{ github.event.inputs.only || '' }}
-          TESTS: '-p opus-pure -p fffmpeg-image --lib'
+          TESTS: '-p opus-pure -p fffmpeg-image -p fffmpeg-vfx --lib'
           BASE: 'h264-inter'
         run: bash scripts/speed_probe.sh probe-out "$RUNS" || true
       - name: Report
