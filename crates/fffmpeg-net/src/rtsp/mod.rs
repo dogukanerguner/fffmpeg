@@ -264,6 +264,8 @@ struct Live {
     ready: VecDeque<Packet>,
     heard: Instant,
     over: bool,
+    /// Comes after the packets that are ready.
+    failed: Option<Error>,
     /// The first packets have been handed out.
     running: bool,
 }
@@ -477,6 +479,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
         ready: VecDeque::new(),
         heard: now,
         over: false,
+        failed: None,
         running: false,
     };
     Ok(Opened { live, params, title: session.name })
@@ -801,8 +804,18 @@ fn look(live: &mut Live, params: &mut [CodecParameters], describe: Describe) -> 
                 }
             }
         }
-        if !missing || start.elapsed() >= LOOK || !live.step()? {
+        if !missing || start.elapsed() >= LOOK {
             break;
+        }
+        match live.step() {
+            Ok(true) => {}
+            Ok(false) => break,
+            // What has arrived is handed out first.
+            Err(e) if !live.ready.is_empty() => {
+                live.failed = Some(e);
+                break;
+            }
+            Err(e) => return Err(e),
         }
     }
     for (i, _) in params.iter().enumerate().filter(|(_, c)| c.media_type == MediaType::Video && c.width == 0) {
@@ -850,6 +863,9 @@ impl Demuxer for Rtsp {
                     (p.pts, p.dts, t.dts) = (Some(at), Some(at), Some(at));
                 }
                 return Ok(p);
+            }
+            if let Some(e) = self.live.failed.take() {
+                return Err(e);
             }
             if !self.live.step()? {
                 self.live.over = true;
