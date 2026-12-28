@@ -534,7 +534,7 @@ impl Params {
             // ultrafast is a Constrained Baseline stream, as libx264's is.
             cabac: pi > 0,
             t8x8: pi > 0,
-            refs: [1, 1, 1, 2, 2, 3, 4, 6, 12, 15][pi],
+            refs: [1, 1, 1, 2, 2, if thorough { 4 } else { 3 }, 4, 6, 12, 15][pi],
             bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
             // `veryfast` can do without: comparing structures costs 5 % and saves 0.1 % of the bits.
             b_adapt: pi >= 3,
@@ -560,18 +560,12 @@ impl Params {
             qcomp: 0.6,
             aq_strength: if pi == 0 { 0.0 } else { 1.0 },
             chroma_qp_offset: if psy && pi >= 4 { -2 } else { 0 },
-            me: [
-                MeMethod::Dia,
-                MeMethod::Dia,
-                MeMethod::Dia,
-                MeMethod::Hex,
-                MeMethod::Hex,
-                MeMethod::Hex,
-                MeMethod::Hex,
-                MeMethod::Umh,
-                MeMethod::Umh,
-                MeMethod::Umh,
-            ][pi],
+            me: match pi {
+                0..=2 => MeMethod::Dia,
+                3 | 4 => MeMethod::Hex,
+                5 | 6 if !thorough => MeMethod::Hex,
+                _ => MeMethod::Umh,
+            },
             me_range: [8, 16, 16, 12, 16, 12, 12, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
             part_quick: pi < 6,
@@ -602,7 +596,7 @@ impl Params {
                 5 => [100, 100],
                 _ => [0, 24],
             },
-            rd_near: [8, 8, 8, 8, 8, 16, 16, 8, 4, 4][pi],
+            rd_near: [8, 8, 8, 8, 8, if thorough { 16 } else { 24 }, 16, if thorough { 8 } else { 16 }, 4, 4][pi],
             i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
             quick_intra: pi == 0,
             i4_min: if pi > 0 { Some(600) } else { None },
@@ -619,12 +613,10 @@ impl Params {
             // What costs more time than it is worth is left to the slowest presets, and to the tunings
             // that ask for nothing but quality.
             modes_rd: if thorough && pi > 5 { 2 } else { (pi >= 5) as u8 },
-            intra_near: if thorough || pi == 4 || pi == 3 {
-                2
-            } else if pi < 3 {
-                5
-            } else {
-                4
+            intra_near: match pi {
+                0..=2 => 5,
+                5 if !thorough => 4,
+                _ => 2,
             },
             second_look: 64,
             qpel_side: !thorough && pi >= 5,

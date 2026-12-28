@@ -1772,6 +1772,9 @@ mod tests {
             &[("b", "150000"), ("maxrate", "250000"), ("bufsize", "200000"), ("preset", "medium")],
             &[("crf", "20"), ("maxrate", "250000"), ("bufsize", "125000")],
             &[("crf", "20"), ("maxrate", "250000"), ("bufsize", "125000"), ("preset", "ultrafast")],
+            // Not even the highest quantiser is enough here.
+            &[("b", "40000"), ("maxrate", "40000"), ("bufsize", "2200"), ("tune", "zerolatency"), ("verify", "1")],
+            &[("b", "40000"), ("maxrate", "40000"), ("bufsize", "2200"), ("preset", "ultrafast"), ("verify", "1")],
         ] {
             let num = |k: &str| opts.iter().find(|o| o.0 == k).map(|o| o.1.parse::<f64>().unwrap());
             let (rate, size) = (num("maxrate").unwrap(), num("bufsize").unwrap());
@@ -1881,9 +1884,9 @@ mod tests {
             (&[("preset", "veryfast"), ("crf", "26")], 0xbda2_f481_1bb7_837a),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x7917_6590_d305_480c,
+                0x3cd8_8be4_7de1_8aa3,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xe64e_a2e5_fe0c_487d),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0x3eae_a65b_5c99_b959),
             (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0xb7e0_4e74_e452_a143),
         ];
         let got: Vec<u64> = cases
