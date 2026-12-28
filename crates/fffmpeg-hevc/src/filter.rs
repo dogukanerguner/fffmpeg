@@ -88,7 +88,6 @@ impl Filter<'_> {
             }
         }
         let rows = if last { DONE } else { self.pic.rows_after(row) };
-        self.pic.deliver(rows);
         self.pic.publish(rows);
     }
 
