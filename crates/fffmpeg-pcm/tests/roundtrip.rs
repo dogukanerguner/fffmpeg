@@ -303,7 +303,8 @@ fn wav_layout_variants() {
     file.truncate(file.len() - 101); // also cuts a sample in half
     let d = open_wav(file, true).unwrap();
     assert_eq!(d.data, AudioData::S16(vec![expect[..249].to_vec()]));
-    assert_eq!(d.stream.duration, Some(249));
+    // 249.5 samples: ffmpeg states the rounded number
+    assert_eq!(d.stream.duration, Some(250));
 
     // RIFX: everything big-endian
     let mut rifx = b"RIFX".to_vec();
