@@ -32,6 +32,9 @@ export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
 } >>"$rep"
 cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 20
 bench=target/release/examples/decode_bench
+# FULL=1: the command as well
+program=
+[ -n "${FULL:-}" ] && cargo build --release 2>&1 | tail -n 5 && [ -x target/release/fffmpeg ] && program=target/release/fffmpeg
 others=()
 for c in ${BASES:-}; do
     if git worktree add -q --detach "$out/tree" "$c" &&
@@ -62,22 +65,25 @@ best_of() { # LABEL CMD...: best wall and CPU time of $runs runs
     python3 - "$runs" "$label" "$@" <<'PY' >>"$rep"
 import os, subprocess, sys, time
 runs, label, cmd = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
-wall = cpu = 1e9
+wall = cpu = memory = 1e9
 for _ in range(runs):
-    t0, c0 = time.time(), os.times()
-    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    c1 = os.times()
+    t0 = time.time()
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _, _, used = os.wait4(p.pid, 0)
     wall = min(wall, time.time() - t0)
-    cpu = min(cpu, c1.children_user + c1.children_system - c0.children_user - c0.children_system)
-print(f"| {label} | {wall:.3f} | {cpu:.3f} |")
+    cpu = min(cpu, used.ru_utime + used.ru_stime)
+    memory = min(memory, used.ru_maxrss / 1024)
+print(f"| {label} | {wall:.3f} | {cpu:.3f} | {memory:.0f} |")
 PY
 }
-printf '\n| clip, threads | wall s | CPU s |\n|---|---:|---:|\n' >>"$rep"
+printf '\n| clip, threads | wall s | CPU s | MiB |\n|---|---:|---:|---:|\n' >>"$rep"
 for clip in "$out"/clip*.hevc; do
     name=$(basename "$clip" .hevc)
     for t in 1 0; do
         best_of "$name t=$t ffmpeg" ffmpeg -nostdin -v error -threads $t -i "$clip" -f null -
         best_of "$name t=$t fffmpeg" "$bench" "$clip" --threads $t
+        [ -n "$program" ] &&
+            best_of "$name t=$t program" $program -nostdin -v error -threads $t -c:v hevc -i "$clip" -f null -
         for c in ${others[@]+"${others[@]}"}; do
             best_of "$name t=$t $c" "$out/bench-$c" "$clip" --threads $t
         done
