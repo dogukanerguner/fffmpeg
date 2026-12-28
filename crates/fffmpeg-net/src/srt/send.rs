@@ -52,6 +52,11 @@ pub struct Sender {
     encrypted: u64,
     refresh: u64,
     announce: u64,
+    /// The next key is made (and announced), after so many packets with this one.
+    prepared: bool,
+    announced: u64,
+    /// The first packet with this key.
+    key_since: u32,
     /// The announcement of the next key until it is confirmed, and when it was sent.
     news: Option<(Vec<u8>, Instant)>,
     options: SrtOptions,
@@ -89,6 +94,9 @@ impl Sender {
             encrypted: 0,
             refresh: o.key_refresh,
             announce: o.key_announce,
+            prepared: false,
+            announced: 0,
+            key_since: isn & 0x7fff_ffff,
             news: None,
             options: o.clone(),
             next: now,
@@ -129,20 +137,24 @@ impl Sender {
 
     /// Announce, change and forget keys.
     fn change_keys(&mut self, now: Instant) {
+        let behind = seq_diff(self.key_since, self.base) > 0;
+        let next = seq_add(self.base, self.store.len() as u32);
         let Some(k) = &mut self.keys else { return };
-        if self.encrypted + self.announce == self.refresh && self.news.is_none() && k.prepare_next().is_ok() {
+        if self.encrypted >= self.announce && !self.prepared {
+            k.forget_old();
+        }
+        // The next key takes the place of the last one at the peer, who must not need that for
+        // packets that are still to be sent (again): it would make rubbish of them.
+        if self.encrypted + self.announce >= self.refresh && !self.prepared && !behind && k.prepare_next().is_ok() {
             let long_ago = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
             self.news = Some((k.message(&self.passphrase), long_ago));
-            // (counted once)
-            self.encrypted += 1;
+            (self.prepared, self.announced) = (true, self.encrypted);
         }
         // A peer that has not confirmed the new key could not read it.
-        if self.encrypted > self.refresh && self.news.is_none() {
+        let noticed = self.encrypted >= self.refresh.max(self.announced + self.announce);
+        if self.prepared && noticed && self.news.is_none() {
             k.switch();
-            self.encrypted = 0;
-        }
-        if self.encrypted == self.announce {
-            k.forget_old();
+            (self.encrypted, self.prepared, self.key_since) = (0, false, next);
         }
     }
 
@@ -272,5 +284,44 @@ impl Sender {
     /// Is there anything that only waits for its time?
     pub fn waiting(&self) -> bool {
         self.store.len() > self.sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_waits_for_the_packets_of_the_one_it_replaces() {
+        let url = "srt://h:1?passphrase=correct horse&kmrefreshrate=20&kmpreannounce=5";
+        let o = SrtOptions::parse(url, &Default::default()).unwrap();
+        let start = Instant::now();
+        let keys = Keys::generate(16, false).unwrap();
+        let mut s = Sender::new(&o, (1, 0, start), Some(keys), (8192, Duration::ZERO, false), start);
+        let (mut key_of, mut announced) = (Vec::new(), 0);
+        let mut run = |s: &mut Sender, n: usize, acknowledge: bool| {
+            for _ in 0..n {
+                let now = start + Duration::from_millis(10 * key_of.len() as u64);
+                s.push(&[0; 100], now);
+                s.pump(now, Duration::from_millis(50), &mut |p| match packet::parse(p) {
+                    Some(packet::Packet::Data(d)) if d.seq as usize == key_of.len() => key_of.push(d.key),
+                    Some(packet::Packet::Control(_)) => announced += 1,
+                    _ => {}
+                });
+                if let Some((m, _)) = s.news.clone() {
+                    s.key_confirmed(&m);
+                }
+                if acknowledge {
+                    s.acknowledged(key_of.len() as u32, None, now);
+                }
+            }
+            (key_of.last().copied(), announced)
+        };
+        // the first key replaces none
+        let first = run(&mut s, 10, true).0;
+        assert_eq!(run(&mut s, 13, false), (Some(3 - first.unwrap()), 1));
+        // packet 10 is not there yet: no third key, however long it takes
+        assert_eq!(run(&mut s, 100, false), (Some(3 - first.unwrap()), 1));
+        assert_eq!(run(&mut s, 10, true), (first, 2));
     }
 }

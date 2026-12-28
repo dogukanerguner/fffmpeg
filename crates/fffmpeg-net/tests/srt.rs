@@ -37,8 +37,8 @@ struct Network {
 }
 
 impl Network {
-    /// Of 1000 datagrams `loss` are lost each way; 10 come twice, 10 late.
-    fn new(to: u16, loss: u32) -> Network {
+    /// Of 1000 datagrams `loss` are lost each way; 10 come twice, 10 late. All need `way`.
+    fn new(to: u16, loss: u32, way: Duration) -> Network {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
         let port = s.local_addr().unwrap().port();
@@ -71,7 +71,10 @@ impl Network {
                     r if r < loss => {
                         l.fetch_add(1, Ordering::Relaxed);
                     }
-                    r if r >= 990 => late.push((Instant::now() + Duration::from_millis(15), to, buf[..n].to_vec())),
+                    r if r >= 990 => {
+                        late.push((Instant::now() + way + Duration::from_millis(15), to, buf[..n].to_vec()))
+                    }
+                    _ if !way.is_zero() => late.push((Instant::now() + way, to, buf[..n].to_vec())),
                     r => {
                         for _ in 0..1 + (r >= 980) as usize {
                             let _ = s.send_to(&buf[..n], to);
@@ -112,8 +115,19 @@ fn write_all(mut o: Output, data: &[u8], rate: usize) {
 
 /// What arrives of `data`. `sender_calls`: the other end listens.
 fn transfer(data: &[u8], sender_calls: bool, tx: &str, rx: &str, loss: u32, rate: usize) -> Vec<u8> {
+    transfer_over(data, sender_calls, tx, rx, (loss, Duration::ZERO), rate)
+}
+
+fn transfer_over(
+    data: &[u8],
+    sender_calls: bool,
+    tx: &str,
+    rx: &str,
+    (loss, way): (u32, Duration),
+    rate: usize,
+) -> Vec<u8> {
     let port = free_port();
-    let net = (loss > 0).then(|| Network::new(port, loss));
+    let net = (loss > 0).then(|| Network::new(port, loss, way));
     let to = net.as_ref().map_or(port, |n| n.port);
     let url = |calls: bool| match calls {
         true => format!("srt://127.0.0.1:{to}"),
@@ -179,6 +193,16 @@ fn both_ends_call() {
     assert!(e.contains("wrong passphrase"), "{e}");
     let e = reader.join().unwrap();
     assert!(e.contains("wrong passphrase"), "{e}");
+}
+
+/// Packets of an old key still have to be sent again when the next but one is due: there are
+/// only two places for keys.
+#[test]
+fn keys_change_slowly_enough() {
+    let d = data(3_000_000);
+    let q = "passphrase=correct horse&connect_timeout=20000&latency=5000000&kmrefreshrate=300&kmpreannounce=100";
+    let got = transfer_over(&d, true, q, q, (200, Duration::from_millis(60)), 1_500_000);
+    assert!(got == d, "{} of {} bytes", got.len(), d.len());
 }
 
 /// Callers come and go while the output runs; every one gets whole packets from then on.
