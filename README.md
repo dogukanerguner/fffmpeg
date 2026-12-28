@@ -324,17 +324,21 @@ number of threads or the platform.
 **CRF is on libx264's scale.** At the same preset and the same CRF (18, 23, 28, 33) the mean PSNR over 15
 clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, animation, screen
 captures) is within 0.05 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
-differ: the standard deviation is 0.33–0.42 dB from `faster` on, 0.5 dB for `veryfast`, 0.4 dB for `superfast` and
+differ: the standard deviation is 0.31–0.40 dB from `faster` on, 0.5 dB for `veryfast`, 0.4 dB for `superfast` and
 0.85 dB for `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
-up to 2 dB lower at CRF 18. The bit rate at the same CRF was 5–10 % lower on average (`superfast` 11 %, `ultrafast`
+up to 2 dB lower at CRF 18. The bit rate at the same CRF was 5–11 % lower on average (`superfast` 12 %, `ultrafast`
 34 %); with `medium` 0.70–1.12× for single clips. With `-tune ssim` and `-tune zerolatency` the match is looser.
+
+**Fades and flashes** are coded with explicit weights in P pictures from `superfast` on (not in Baseline streams):
+the look-ahead finds the change of brightness and checks that a weight pays. On five clips with fades, a cross-fade
+and flashes this saves 15 to 16 % of the bits at each of `superfast`, `veryfast`, `medium` and `slow`; other clips take
+as many as before. `-weightp 0` turns it off; `1` and `2` mean the same here. B pictures have no weights of their own.
 
 **Bit rate and buffer.** With `-maxrate` / `-bufsize` every coded picture is checked against the buffer and
 coded again if it does not fit, so the buffer never runs empty. The statistics file of `-pass 1` is the
 encoder's own; one written by libx264 is refused. There is no HRD signalling and no filler data.
 
-Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, lossless coding, weighted prediction in P pictures (fades
-cost more than with libx264). A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
+Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
 are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
 
 Bits needed for equal quality against **libx264 at the same preset** (BD-rate, CRF 18–33, mean of the 15
@@ -342,19 +346,18 @@ clips; negative is better), overall PSNR / SSIM:
 
 | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` | `slower` | `veryslow` |
 |---|---|---|---|---|---|---|---|---|
-| −37 / −39 % | −11 / −8 % | −5 / −4 % | −2 / −4 % | −2 / −2 % | −3 / −3 % | −6 / −5 % | −9 / −7 % | −7 / −4 % |
+| −37 / −39 % | −12 / −9 % | −6 / −5 % | −3 / −5 % | −3 / −2 % | −4 / −4 % | −6 / −6 % | −9 / −8 % | −7 / −5 % |
 
-From `superfast` on, single clips range from −25 % to +13 % (PSNR); the worst is mostly an animated film with fades
-(+13 % PSNR, +19 % SSIM with `medium`). Against other references (mean of the same 15 clips; OpenH264 with a fixed
+From `superfast` on, single clips range from −25 % to +7 % (PSNR), with `medium` from −12 % to +4 %. Against other references (mean of the same 15 clips; OpenH264 with a fixed
 quantiser):
 
 | | against OpenH264 | against x264 `veryfast` | against x264 `medium` | `medium -tune psnr` / `-tune ssim` |
 |---|---|---|---|---|
 | `ultrafast` | **+9 % / +8 %** | +41 % / +69 % | +54 % / +83 % | +73 % PSNR / +97 % SSIM |
-| `superfast` | −16 % / −27 % | +9 % / +12 % | +20 % / +21 % | +36 % PSNR / +31 % SSIM |
-| `veryfast` | −27 % / −39 % | −5 % / −4 % | +5 % / +4 % | +18 % PSNR / +13 % SSIM |
-| `medium` (default) | −31 % / −41 % | −12 % / −10 % | −3 % / −3 % | +9 % PSNR / +6 % SSIM |
-| `slow` | −34 % / −44 % | −15 % / −13 % | −7 % / −6 % | +5 % PSNR / +2 % SSIM |
+| `superfast` | −16 % / −28 % | +8 % / +11 % | +19 % / +20 % | +35 % PSNR / +30 % SSIM |
+| `veryfast` | −27 % / −39 % | −6 % / −5 % | +4 % / +3 % | +17 % PSNR / +12 % SSIM |
+| `medium` (default) | −31 % / −42 % | −13 % / −11 % | −4 % / −4 % | +8 % PSNR / +4 % SSIM |
+| `slow` | −34 % / −44 % | −16 % / −14 % | −7 % / −7 % | +4 % PSNR / +1 % SSIM |
 
 `ultrafast` stays within Constrained Baseline, as libx264's does (no B pictures, no CABAC, no 8x8 transform), for
 cheap decoding and low delay. OpenH264 uses CABAC by default, which is the whole difference: against
