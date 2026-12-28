@@ -4,6 +4,8 @@ use super::Options;
 use crate::link::{context, Link};
 use crate::log::verbose;
 use crate::md5::md5;
+use crate::sha256::sha256;
+use crate::url::percent_decoded;
 use fffmpeg_core::io::url_scheme;
 use fffmpeg_core::{Error, Result};
 use std::collections::VecDeque;
@@ -20,28 +22,11 @@ pub struct Url {
     pub tls: bool,
     pub host: String,
     pub port: u16,
+    /// The URL names the port.
+    pub given_port: bool,
     /// Without user name and password: what requests are made for.
     pub plain: String,
     pub login: Option<(String, String)>,
-}
-
-fn percent_decoded(text: &str) -> String {
-    let b = text.as_bytes();
-    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-    while i < b.len() {
-        let code = (b[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
-        match code.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(c) => {
-                out.push(c);
-                i += 3;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Url {
@@ -78,6 +63,7 @@ impl Url {
         if host.is_empty() {
             return Err(bad("the URL names no host"));
         }
+        let given_port = port.is_some_and(|p| !p.is_empty());
         let port = match port.filter(|p| !p.is_empty()) {
             Some(p) => p.parse().map_err(|_| bad("invalid port in the URL"))?,
             None if tls => 322,
@@ -87,7 +73,7 @@ impl Url {
         if plain.contains(|c: char| c.is_control() || c == ' ') {
             return Err(bad("the URL contains characters that are not allowed"));
         }
-        Ok(Url { tls, host: host.to_string(), port, plain, login })
+        Ok(Url { tls, host: host.to_string(), port, given_port, plain, login })
     }
 }
 
@@ -115,42 +101,60 @@ fn hex(b: &[u8]) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Challenge {
     Basic,
-    Digest { realm: String, nonce: String, opaque: Option<String>, qop: bool },
+    Digest { realm: String, nonce: String, opaque: Option<String>, qop: bool, sha: bool },
 }
 
 impl Challenge {
+    fn name(&self) -> &'static str {
+        match self {
+            Challenge::Basic => "Basic",
+            Challenge::Digest { sha: false, .. } => "Digest, MD5",
+            Challenge::Digest { sha: true, .. } => "Digest, SHA-256",
+        }
+    }
+
     /// The best of the `WWW-Authenticate` headers.
     fn choose<'a>(headers: impl Iterator<Item = &'a str>) -> Option<Challenge> {
-        let mut basic = None;
+        let mut found: Option<Challenge> = None;
         for h in headers {
             let (scheme, rest) = h.trim().split_once(char::is_whitespace).unwrap_or((h.trim(), ""));
             if scheme.eq_ignore_ascii_case("basic") {
-                basic = Some(Challenge::Basic);
+                found = found.or(Some(Challenge::Basic));
             } else if scheme.eq_ignore_ascii_case("digest") {
                 let f = fields(rest);
                 let get = |n: &str| f.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
-                if get("algorithm").is_some_and(|a| !a.eq_ignore_ascii_case("md5")) {
-                    continue;
-                }
+                let sha = match get("algorithm").map(|a| a.to_ascii_lowercase()).as_deref() {
+                    None | Some("md5") => false,
+                    Some("sha-256") => true,
+                    // (SHA-512/256 and the session variants have not been seen)
+                    Some(_) => continue,
+                };
                 let qop = get("qop").is_some_and(|q| q.split(',').any(|q| q.trim().eq_ignore_ascii_case("auth")));
                 let (realm, nonce) = (get("realm").unwrap_or_default(), get("nonce").unwrap_or_default());
-                return Some(Challenge::Digest { realm, nonce, opaque: get("opaque"), qop });
+                // The strongest one of what is offered.
+                if !matches!(found, Some(Challenge::Digest { sha: old, .. }) if old || !sha) {
+                    found = Some(Challenge::Digest { realm, nonce, opaque: get("opaque"), qop, sha });
+                }
             }
         }
-        basic
+        found
     }
 
     fn answer(&self, (user, password): &(String, String), method: &str, uri: &str, count: u32, own: &str) -> String {
         match self {
             Challenge::Basic => format!("Basic {}", crate::base64(format!("{user}:{password}").as_bytes())),
-            Challenge::Digest { realm, nonce, opaque, qop } => {
-                let who = hex(&md5(format!("{user}:{realm}:{password}").as_bytes()));
-                let what = hex(&md5(format!("{method}:{uri}").as_bytes()));
+            Challenge::Digest { realm, nonce, opaque, qop, sha } => {
+                let hash = |s: String| if *sha { hex(&sha256(s.as_bytes())) } else { hex(&md5(s.as_bytes())) };
+                let who = hash(format!("{user}:{realm}:{password}"));
+                let what = hash(format!("{method}:{uri}"));
                 let middle = if *qop { format!("{nonce}:{count:08x}:{own}:auth") } else { nonce.clone() };
-                let response = hex(&md5(format!("{who}:{middle}:{what}").as_bytes()));
+                let response = hash(format!("{who}:{middle}:{what}"));
                 let mut a = format!(
                     "Digest username=\"{user}\", realm=\"{realm}\", nonce=\"{nonce}\", uri=\"{uri}\", response=\"{response}\""
                 );
+                if *sha {
+                    a += ", algorithm=SHA-256";
+                }
                 if *qop {
                     a += &format!(", qop=auth, nc={count:08x}, cnonce=\"{own}\"");
                 }
@@ -177,17 +181,35 @@ impl Answer {
     }
 }
 
+/// What the other side asks for.
+pub struct Request {
+    pub method: String,
+    pub uri: String,
+    /// Its headers and body.
+    pub with: Answer,
+}
+
 enum Message {
     /// Interleaved data and its channel.
     Data(u8, Vec<u8>),
     Answer(Answer),
-    /// From the server; the `CSeq` of it.
-    Request(String, String),
+    Request(Request),
+}
+
+/// A packet as it goes through the control connection.
+pub fn interleaved(channel: u8, data: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&[b'$', channel]);
+    out.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    out.extend_from_slice(data);
 }
 
 pub struct Client {
     pub url: Url,
     pub link: Link,
+    /// The other side is the client.
+    serving: bool,
+    /// The other half of an HTTP tunnel.
+    post: Option<Link>,
     buf: Vec<u8>,
     at: usize,
     challenge: Option<Challenge>,
@@ -208,11 +230,65 @@ pub struct Client {
 
 impl Client {
     pub fn connect(url: Url, o: &Options) -> Result<Client> {
-        let link = Link::connect(&o.link, &url.host, url.port, url.tls)?;
-        Ok(Client {
+        let Some(tls) = o.tunnel else {
+            let link = Link::connect(&o.link, &url.host, url.port, url.tls)?;
+            return Ok(Client::new(url, link, None, o));
+        };
+        // Through HTTP: what comes to us is the answer to a GET, what we send is the body of
+        // a POST, in Base64. A cookie says that both belong together.
+        let port = match (url.given_port, tls) {
+            (true, _) => url.port,
+            (false, true) => 443,
+            (false, false) => 80,
+        };
+        let path = url.plain.find("://").and_then(|i| url.plain[i + 3..].split_once('/')).map_or("", |(_, p)| p);
+        let cookie = format!("{:08x}{:08x}", super::random(), super::random());
+        let common = format!("Host: {}:{port}\r\nUser-Agent: {}\r\nx-sessioncookie: {cookie}\r\n", url.host, o.agent);
+        let none = "Pragma: no-cache\r\nCache-Control: no-cache\r\n\r\n";
+        let mut link = Link::connect(&o.link, &url.host, port, tls)?;
+        let get = format!("GET /{path} HTTP/1.0\r\n{common}Accept: application/x-rtsp-tunnelled\r\n{none}");
+        link.write_all(get.as_bytes())?;
+        let (mut head, limit) = (Vec::new(), o.link.rw_timeout.unwrap_or(ANSWER));
+        let end = loop {
+            if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i;
+            }
+            let mut b = [0; 4096];
+            let n = link.read(&mut b, Some(limit)).map_err(|e| context("no answer to the HTTP tunnel", e))?;
+            if n == 0 || head.len() > 65_536 {
+                return Err(Error::invalid("rtsp: the server does not answer the HTTP tunnel"));
+            }
+            head.extend_from_slice(&b[..n]);
+        };
+        let text = String::from_utf8_lossy(&head[..end]).into_owned();
+        let first = text.lines().next().unwrap_or("").to_string();
+        if first.split(' ').nth(1) != Some("200") || !first.starts_with("HTTP/") {
+            return Err(io::Error::other(format!("rtsp: the server refuses the HTTP tunnel: {first}")).into());
+        }
+        let mut post = Link::connect(&o.link, &url.host, port, tls)?;
+        // (the length is a formality of this scheme: the body has no end)
+        let ask = format!(
+            "POST /{path} HTTP/1.0\r\n{common}Content-Type: application/x-rtsp-tunnelled\r\nContent-Length: 32767\r\n{none}"
+        );
+        post.write_all(ask.as_bytes())?;
+        verbose!("rtsp: through an HTTP tunnel on port {port}");
+        let mut c = Client::new(url, link, Some(post), o);
+        c.buf = head.split_off(end + 4);
+        Ok(c)
+    }
+
+    /// The serving side of a connection.
+    pub fn accepted(url: Url, link: Link, o: &Options) -> Client {
+        Client { serving: true, ..Client::new(url, link, None, o) }
+    }
+
+    fn new(url: Url, link: Link, post: Option<Link>, o: &Options) -> Client {
+        Client {
             control: url.plain.clone(),
             url,
             link,
+            serving: false,
+            post,
             buf: Vec::new(),
             at: 0,
             challenge: None,
@@ -224,10 +300,10 @@ impl Client {
             agent: o.agent.clone(),
             pending: VecDeque::new(),
             asked: Instant::now(),
-        })
+        }
     }
 
-    fn send(&mut self, method: &str, uri: &str, headers: &[(&str, String)]) -> io::Result<()> {
+    fn send(&mut self, method: &str, uri: &str, headers: &[(&str, String)], body: &str) -> io::Result<()> {
         self.cseq += 1;
         let mut r = format!("{method} {uri} RTSP/1.0\r\nCSeq: {}\r\nUser-Agent: {}\r\n", self.cseq, self.agent);
         for (k, v) in headers {
@@ -241,10 +317,14 @@ impl Client {
             let own = format!("{:08x}", super::random());
             r += &format!("Authorization: {}\r\n", c.answer(login, method, uri, self.count, &own));
         }
+        if !body.is_empty() {
+            r += &format!("Content-Length: {}\r\n", body.len());
+        }
         r += "\r\n";
+        r += body;
         verbose!("rtsp: {method} {uri}");
         self.asked = Instant::now();
-        self.link.write_all(r.as_bytes())
+        self.put(r.as_bytes())
     }
 
     /// A message that is complete in the buffer.
@@ -296,8 +376,9 @@ impl Client {
                     Message::Answer(a)
                 }
                 None => {
-                    let method = first.split(' ').next().unwrap_or("").to_string();
-                    Message::Request(method, a.header("CSeq").unwrap_or("0").to_string())
+                    let mut w = first.split(' ').map(str::to_string);
+                    let (method, uri) = (w.next().unwrap_or_default(), w.next().unwrap_or_default());
+                    Message::Request(Request { method, uri, with: a })
                 }
             }));
         }
@@ -321,10 +402,42 @@ impl Client {
         }
     }
 
-    fn refuse(&mut self, method: &str, cseq: &str) -> io::Result<()> {
-        // (a server that asks whether we are there is told so)
-        let status = if matches!(method, "OPTIONS" | "GET_PARAMETER") { "200 OK" } else { "501 Not Implemented" };
-        self.link.write_all(format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n\r\n").as_bytes())
+    fn refuse(&mut self, r: &Request) -> io::Result<()> {
+        let known = matches!(r.method.as_str(), "OPTIONS" | "GET_PARAMETER" | "SET_PARAMETER");
+        if r.method == "TEARDOWN" {
+            self.reply(r, "200 OK", "")?;
+            self.session = None;
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.reply(r, if known { "200 OK" } else { "501 Not Implemented" }, "")
+    }
+
+    /// `headers`: whole lines.
+    pub fn reply(&mut self, r: &Request, status: &str, headers: &str) -> io::Result<()> {
+        verbose!("rtsp: {} from the other side: {status}", r.method);
+        let cseq = r.with.header("CSeq").unwrap_or("0");
+        let session = self.session.as_ref().map(|s| format!("Session: {s}\r\n")).unwrap_or_default();
+        self.put(format!("RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n{session}{headers}\r\n").as_bytes())
+    }
+
+    /// The next request, for the serving side.
+    pub fn asked(&mut self) -> io::Result<Request> {
+        let limit = self.link.timeout().unwrap_or(ANSWER);
+        loop {
+            match self.parse()? {
+                Some(Message::Request(r)) => return Ok(r),
+                Some(_) => {}
+                None => self.fill(Some(limit)).map(|_| ())?,
+            }
+        }
+    }
+
+    /// To the other side, through the tunnel if there is one.
+    fn put(&mut self, data: &[u8]) -> io::Result<()> {
+        match &mut self.post {
+            Some(p) => p.write_all(crate::base64(data).as_bytes()),
+            None => self.link.write_all(data),
+        }
     }
 
     fn answer(&mut self) -> io::Result<Answer> {
@@ -339,7 +452,7 @@ impl Client {
                     }
                 }
                 Some(Message::Data(c, d)) => self.pending.push_back((c, d)),
-                Some(Message::Request(method, cseq)) => self.refuse(&method, &cseq)?,
+                Some(Message::Request(r)) => self.refuse(&r)?,
                 None => {
                     let left = limit.saturating_sub(start.elapsed());
                     if left.is_zero() {
@@ -356,9 +469,13 @@ impl Client {
 
     /// Ask, and once more with the password if the server wants one.
     pub fn request(&mut self, method: &str, uri: &str, headers: &[(&str, String)]) -> Result<Answer> {
+        self.request_with(method, uri, headers, "")
+    }
+
+    pub fn request_with(&mut self, method: &str, uri: &str, headers: &[(&str, String)], body: &str) -> Result<Answer> {
         let mut tries = 0;
         loop {
-            self.send(method, uri, headers)?;
+            self.send(method, uri, headers, body)?;
             let a = self.answer()?;
             verbose!("rtsp: {} {}", a.status, a.reason);
             if let Some(s) = a.header("Session") {
@@ -399,6 +516,9 @@ impl Client {
     fn learn(&mut self, a: &Answer) {
         let headers = a.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("WWW-Authenticate"));
         self.challenge = Challenge::choose(headers.map(|(_, v)| v.as_str()));
+        if let Some(c) = &self.challenge {
+            verbose!("rtsp: authentication: {}", c.name());
+        }
         self.count = 0;
     }
 
@@ -412,9 +532,9 @@ impl Client {
 
     /// Tell the server from time to time that we are still there.
     pub fn keep_alive(&mut self) -> io::Result<()> {
-        if self.asked.elapsed() >= self.session_time / 2 {
+        if !self.serving && self.asked.elapsed() >= self.session_time / 2 {
             let uri = self.control.clone();
-            self.send(if self.get_parameter { "GET_PARAMETER" } else { "OPTIONS" }, &uri, &[])?;
+            self.send(if self.get_parameter { "GET_PARAMETER" } else { "OPTIONS" }, &uri, &[], "")?;
         }
         Ok(())
     }
@@ -435,7 +555,7 @@ impl Client {
                     self.asked = Instant::now().checked_sub(self.session_time * 2 / 5).unwrap_or(self.asked);
                 }
                 Some(Message::Answer(_)) => {}
-                Some(Message::Request(method, cseq)) => self.refuse(&method, &cseq)?,
+                Some(Message::Request(r)) => self.refuse(&r)?,
                 None => {
                     let left = wait.map(|w| w.saturating_sub(start.elapsed()));
                     if left.is_some_and(|l| l.is_zero()) {
@@ -453,17 +573,23 @@ impl Client {
     }
 
     pub fn send_data(&mut self, channel: u8, data: &[u8]) -> io::Result<()> {
-        let mut b = vec![b'$', channel];
-        b.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        b.extend_from_slice(data);
-        self.link.write_all(&b)
+        let mut b = Vec::with_capacity(data.len() + 4);
+        interleaved(channel, data, &mut b);
+        self.send_frames(&b)
+    }
+
+    /// Several of them at once.
+    pub fn send_frames(&mut self, frames: &[u8]) -> io::Result<()> {
+        self.put(frames)
     }
 
     /// Say goodbye, without insisting on an answer.
     pub fn teardown(&mut self) {
-        if self.session.is_some() {
+        if self.serving {
+            self.link.close(Duration::from_millis(300));
+        } else if self.session.is_some() {
             let uri = self.control.clone();
-            if self.send("TEARDOWN", &uri, &[]).is_ok() {
+            if self.send("TEARDOWN", &uri, &[], "").is_ok() {
                 self.link.close(Duration::from_millis(300));
             }
             self.session = None;
@@ -499,11 +625,26 @@ mod tests {
         assert!(a.contains("response=\"6629fae49393a05397450978507c4ef1\""), "{a}");
         assert!(a.contains("nc=00000001") && a.contains("opaque=\"5ccc069c403ebaf9f0171e9517f40e41\""));
         let c = Challenge::choose(["digest realm=r,nonce=n"].into_iter()).unwrap();
-        assert_eq!(c, Challenge::Digest { realm: "r".into(), nonce: "n".into(), opaque: None, qop: false });
+        assert_eq!(c, Challenge::Digest { realm: "r".into(), nonce: "n".into(), opaque: None, qop: false, sha: false });
         assert!(!c.answer(&login, "GET", "/", 1, "x").contains("qop"));
         let sha = "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256";
-        assert_eq!(Challenge::choose([sha, "Basic realm=\"r\""].into_iter()), Some(Challenge::Basic));
-        assert_eq!(Challenge::choose([sha].into_iter()), None);
+        for offers in [[sha, "Basic realm=\"r\""], ["Digest realm=r, nonce=n", sha], [sha, "Digest realm=r, nonce=n"]] {
+            let c = Challenge::choose(offers.into_iter()).unwrap();
+            assert!(matches!(c, Challenge::Digest { sha: true, .. }), "{offers:?}");
+        }
+        let other = "Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256";
+        assert_eq!(Challenge::choose([other].into_iter()), None);
+        // the example of RFC 7616, 3.9.1
+        let h = "Digest realm=\"http-auth@example.org\", qop=\"auth, auth-int\", algorithm=SHA-256, \
+                 nonce=\"7ypf/xlj9XXwfDPEoM4URrv/xwf94BcCAzFZH4GiTo0v\", opaque=\"FQhe/qaU925kfnzjCev0ciny7QMkPqMAFRtzCUYo5tdS\"";
+        let a = Challenge::choose([h].into_iter()).unwrap().answer(
+            &("Mufasa".to_string(), "Circle of Life".to_string()),
+            "GET",
+            "/dir/index.html",
+            1,
+            "f2/wE4q74E6zIJEtWaHKaf5wv/H5QzzpXusqGemxURZJ",
+        );
+        assert!(a.contains("response=\"753927fa0e85d155564e2e272a28d1802ca10daf4496794697cf8db5856cb6c1\""), "{a}");
         assert_eq!(Challenge::Basic.answer(&("a".into(), "b".into()), "", "", 0, ""), "Basic YTpi");
     }
 }

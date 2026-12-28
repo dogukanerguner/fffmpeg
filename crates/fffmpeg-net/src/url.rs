@@ -86,6 +86,26 @@ pub fn resolve(base: &str, reference: &str) -> String {
     }
 }
 
+#[cfg(feature = "sockets")]
+pub(crate) fn percent_decoded(text: &str) -> String {
+    let b = text.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let code = (b[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
+        match code.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+            Some(c) => {
+                out.push(c);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// `user:password` embedded in a URL, and the URL without it.
 pub fn split_userinfo(url: &str) -> (String, Option<String>) {
     let Some(i) = url.find("://") else { return (url.to_string(), None) };

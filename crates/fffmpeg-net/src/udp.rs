@@ -108,11 +108,11 @@ fn parse(url: &str, options: &Options) -> Result<UdpOptions> {
     Ok(o)
 }
 
-fn io_error(url: &str, what: &str, e: io::Error) -> Error {
+pub(crate) fn io_error(url: &str, what: &str, e: io::Error) -> Error {
     Error::Io(io::Error::new(e.kind(), format!("{url}: {what}: {e}")))
 }
 
-fn resolve(url: &str, host: &str, port: u16) -> Result<SocketAddr> {
+pub(crate) fn resolve(url: &str, host: &str, port: u16) -> Result<SocketAddr> {
     let mut all =
         (host, port).to_socket_addrs().map_err(|e| io_error(url, "could not resolve the host", e))?.collect::<Vec<_>>();
     // IPv4 first: `localhost` means 127.0.0.1 to most senders and receivers
@@ -120,12 +120,12 @@ fn resolve(url: &str, host: &str, port: u16) -> Result<SocketAddr> {
     all.first().copied().ok_or_else(|| Error::arg(format!("{url}: no address for '{host}'")))
 }
 
-fn socket(url: &str, addr: &SocketAddr) -> Result<Socket> {
+pub(crate) fn socket(url: &str, addr: &SocketAddr) -> Result<Socket> {
     Socket::new(Domain::for_address(*addr), Type::DGRAM, Some(Protocol::UDP))
         .map_err(|e| io_error(url, "could not create a socket", e))
 }
 
-fn bind(url: &str, s: &Socket, addr: SocketAddr, reuse: bool) -> Result<()> {
+pub(crate) fn bind(url: &str, s: &Socket, addr: SocketAddr, reuse: bool) -> Result<()> {
     if reuse {
         s.set_reuse_address(true).map_err(|e| io_error(url, "could not set SO_REUSEADDR", e))?;
         #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
@@ -148,22 +148,27 @@ pub fn open_output(url: &str, options: &Options) -> Result<Output> {
     if let Some(n) = o.buffer_size {
         let _ = s.set_send_buffer_size(n);
     }
-    let set = |what: &str, r: io::Result<()>| r.map_err(|e| io_error(url, &format!("could not set the {what}"), e));
-    set("broadcast mode", s.set_broadcast(o.broadcast))?;
-    if to.ip().is_multicast() {
-        match (to.ip(), o.local_addr) {
-            (IpAddr::V4(_), from) => {
-                set("ttl", s.set_multicast_ttl_v4(o.ttl))?;
-                if let Some(IpAddr::V4(i)) = from {
-                    set("multicast interface", s.set_multicast_if_v4(&i))?;
-                }
-            }
-            (IpAddr::V6(_), _) => set("ttl", s.set_multicast_hops_v6(o.ttl))?,
-        }
-    }
+    s.set_broadcast(o.broadcast).map_err(|e| io_error(url, "could not set the broadcast mode", e))?;
+    to_group(url, &s, to.ip(), o.ttl, o.local_addr)?;
     // Not connected: a receiver that is not there yet would make sending fail.
     let w = Sender { socket: s.into(), to, size: o.pkt_size, buf: Vec::with_capacity(PACKET), since: Instant::now() };
     Ok(Output::from_writer(Box::new(w), url))
+}
+
+/// What sending to a multicast group takes; nothing for other addresses.
+pub(crate) fn to_group(url: &str, s: &Socket, to: IpAddr, ttl: u32, local: Option<IpAddr>) -> Result<()> {
+    let set = |what: &str, r: io::Result<()>| r.map_err(|e| io_error(url, &format!("could not set the {what}"), e));
+    match (to, local) {
+        (to, _) if !to.is_multicast() => {}
+        (IpAddr::V4(_), from) => {
+            set("ttl", s.set_multicast_ttl_v4(ttl))?;
+            if let Some(IpAddr::V4(i)) = from {
+                set("multicast interface", s.set_multicast_if_v4(&i))?;
+            }
+        }
+        (IpAddr::V6(_), _) => set("ttl", s.set_multicast_hops_v6(ttl))?,
+    }
+    Ok(())
 }
 
 /// Cuts the stream into datagrams.
@@ -177,23 +182,28 @@ struct Sender {
     since: Instant,
 }
 
+/// One datagram, whether somebody is there for it or not.
+pub(crate) fn send(socket: &UdpSocket, d: &[u8], to: SocketAddr) -> io::Result<()> {
+    loop {
+        match socket.send_to(d, to) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // The queue of the network interface is full (BSD systems do not wait).
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(55) && cfg!(unix) => {
+                std::thread::sleep(Duration::from_micros(500))
+            }
+            // "nobody listens there": not a reason to stop
+            Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset) => {
+                return Ok(())
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl Sender {
     fn send(&self, d: &[u8]) -> io::Result<()> {
-        loop {
-            match self.socket.send_to(d, self.to) {
-                Ok(_) => return Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                // The queue of the network interface is full (BSD systems do not wait).
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.raw_os_error() == Some(55) && cfg!(unix) => {
-                    std::thread::sleep(Duration::from_micros(500))
-                }
-                // "nobody listens there": not a reason to stop
-                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset) => {
-                    return Ok(())
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        send(&self.socket, d, self.to)
     }
     fn size(&self) -> usize {
         match self.size {

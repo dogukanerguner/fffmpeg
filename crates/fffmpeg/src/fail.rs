@@ -39,7 +39,13 @@ fn io_parts(e: &std::io::Error) -> (String, u8) {
         return (text.to_string(), (256 - errno) as u8);
     }
     let text = e.to_string();
-    if e.get_ref().is_some() && (text.starts_with("rtmp") || text.starts_with("srt")) {
+    if e.get_ref().is_some()
+        && (text.starts_with("rtmp")
+            || text.starts_with("rtsp:")
+            || text.starts_with("rtp:")
+            || text.starts_with("icecast:")
+            || text.starts_with("srt"))
+    {
         // These protocols name their URL and the reason; both are printed as the detail
         // (see `io_detail`). ffmpeg calls all of these an I/O error.
         return (String::from("Input/output error"), 251);

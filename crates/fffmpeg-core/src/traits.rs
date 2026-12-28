@@ -85,6 +85,11 @@ pub trait Muxer: Send {
     fn time_base(&self, _stream: usize) -> Option<Rational> {
         None
     }
+    /// For streams that say nothing about themselves (RTP): the session description (SDP) a
+    /// receiver needs, once the header is written.
+    fn description(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Turns packets into frames.

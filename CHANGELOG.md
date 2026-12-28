@@ -11,14 +11,26 @@
   `veryslow` 13 % (10 and 9 %), `fast` 4 % (3 %). With `-tune psnr` on both sides `medium` is 1 % behind (7 % before), with `-tune ssim`
   1 % ahead (6 % behind before). **It takes more time**: `medium` and `slow` 30 to 37 % more than before, `slower` 22 to 28 %, `fast` 11 to
   13 %, which makes `medium` to `slower` 2 to 12 % slower than libx264 on x86-64 (`medium` 0.67–0.80 times its time on arm64).
+- `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
+
+## 0.6.0 — 2026-12-29
+
+- `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
+  was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).
+- `libfffh264 -preset slower` needs 0.7 % fewer bits at equal PSNR in 1 % more time, `veryslow` 1.4 % fewer in 13 % more: 10 %
+  and 9 % fewer than libx264's, in 0.86–0.89 and 0.63–0.64 times its time on x86-64.
 - `libfffh264 -preset ultrafast` takes 8 % less time on x86-64 and arm64, for 0.3 points of its advantage: 37 % fewer bits
   than libx264's `ultrafast`, which is still faster on x86-64 (1.65–1.68 times as long with one thread; it was 1.80–1.83).
 - `libfffh264` uses fewer B pictures in fades where that predicts better (`faster` and slower): 1 % fewer bits on average on
   five such clips with `medium`, from 5 % fewer to 2 % more.
-- `-tune ssim` and `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB (`-tune ssim` came out 0.4 dB lower on average).
+- `-tune ssim` with `libfffh264`: CRF is on libx264's scale (it came out 0.4 dB lower on average).
 - `scripts/bench.py --encoder --only slower,veryslow` times the slowest presets, too.
 - **`rtsp://` and `rtsps://` input**, in pure Rust: H.264, H.265, AAC, Opus and G.711 over UDP or TCP, with
-  authentication, reordering and the sender's clock.
+  authentication, reordering and the sender's clock; also by multicast, through an HTTP tunnel, and as a listener that a
+  sender publishes to (`-listen_timeout 60`, `-rtsp_flags listen`).
+- **RTSP output** (`-f rtsp rtsp://server/live`) and **RTP** without a server: `-f rtp rtp://host:port` with `-sdp_file`,
+  `.sdp` files as inputs, and `-f rtp_mpegts`.
+- **Icecast output**: `-f mp3 icecast://source:password@host:8000/live.mp3`.
 - `srt://` as receiver decrypts every packet with the key of its time, for senders that change keys too early on a bad
   network (0.5.0 and libsrt with a small `kmrefreshrate`).
 - `rtmp://` and `udp://` on Windows no longer go on with a socket after a timed out call, which the system does not
