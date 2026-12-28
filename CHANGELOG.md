@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
+  was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).
+- `libfffh264 -preset slower` needs 0.7 % fewer bits at equal PSNR in 1 % more time, `veryslow` 1.4 % fewer in 13 % more: 10 %
+  and 9 % fewer than libx264's, in 0.86–0.89 and 0.63–0.64 times its time on x86-64.
+- `libfffh264 -preset ultrafast` takes 8 % less time on x86-64 and arm64, for 0.3 points of its advantage: 37 % fewer bits
+  than libx264's `ultrafast`, which is still faster on x86-64 (1.65–1.68 times as long with one thread; it was 1.80–1.83).
+- `libfffh264` uses fewer B pictures in fades where that predicts better (`faster` and slower): 1 % fewer bits on average on
+  five such clips with `medium`, from 5 % fewer to 2 % more.
+- `-tune ssim` with `libfffh264`: CRF is on libx264's scale (it came out 0.4 dB lower on average).
+- `scripts/bench.py --encoder --only slower,veryslow` times the slowest presets, too.
 - Opus 5.1 decoding on x86-64 needs about 30 % less CPU time, as much as ffmpeg 6.1 on four cores (in 0.5.1 1.35 to 1.5
   times that of ffmpeg 8), and is 2.6 to 2.7 times as fast there (1.8 to 2.0 before); on one thread 1.15 to 1.2 times as
   fast (0.8 before). On four cores it needs 53 to 56 MB, no more than ffmpeg (57 to 58).
