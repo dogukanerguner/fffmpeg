@@ -1,6 +1,6 @@
 //! Keying: `colorkey` (RGB distance), `chromakey` (UV distance), `lumakey` and `despill`.
 use crate::color::Rgba;
-use crate::common::{self, VideoFilter};
+use crate::common::{self, Sample, VideoFilter};
 use fffmpeg_core::pixconv::rgb8_layout;
 use fffmpeg_core::{Filter, LinkInfo, Options, PixelFormat, Plane, Registry, Result, VideoFrame};
 use rayon::prelude::*;
@@ -41,10 +41,16 @@ const RGB_ALPHA: &[PixelFormat] = &[PixelFormat::Rgba, PixelFormat::Bgra, PixelF
 /// Alpha for a normalised colour distance (shared by colorkey and chromakey).
 #[inline(always)]
 fn key_alpha(diff: f64, similarity: f64, blend: f64) -> u8 {
+    key_level(diff, similarity, blend, 255) as u8
+}
+
+/// [`key_alpha`] with `max` for opaque.
+#[inline(always)]
+fn key_level(diff: f64, similarity: f64, blend: f64, max: i32) -> i32 {
     if blend > 0.0001 {
-        (((diff - similarity) / blend).clamp(0.0, 1.0) * 255.0) as u8
+        (((diff - similarity) / blend).clamp(0.0, 1.0) * max as f64) as i32
     } else if diff > similarity {
-        255
+        max
     } else {
         0
     }
@@ -129,28 +135,37 @@ fn make_chromakey(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for ChromaKey {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::YUVA8.to_vec())
+        Some(common::fmts(&[common::YUVA8, common::YUVA10]))
     }
     fn filter(&mut self, mut f: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
+        common::by_depth!(f.format, T => self.run::<T>(&mut f));
+        out.push(f);
+        Ok(())
+    }
+}
+
+impl ChromaKey {
+    fn run<T: Sample>(&mut self, f: &mut VideoFrame) {
         let d = f.format.desc();
         let (hs, vs) = (d.log2_cw as usize, d.log2_ch as usize);
         let (w, h) = (f.width, f.height);
         let (cw, ch) = common::plane_dims(f.format, 1, w, h);
-        let (ku, kv, sim, blend) = (self.ku, self.kv, self.similarity, self.blend);
-        let mut alpha = super::take_plane(&mut f, 3);
+        let (ku, kv, sim, blend) = (self.ku << (d.depth - 8), self.kv << (d.depth - 8), self.similarity, self.blend);
+        let max = common::peak(f.format);
+        let mut alpha = super::take_plane(f, 3);
         let (up, vp): (&Plane, &Plane) = (&f.planes[1], &f.planes[2]);
         // Horizontal pass: for every chroma row, the sum of the three horizontal
         // neighbours' distances at luma resolution.
-        const SCALE: f64 = 1.0 / (255.0 * 255.0 * 2.0);
+        let scale = 1.0 / (max as f64 * max as f64 * 2.0);
         self.hsum.resize(w * ch, 0.0);
         let hsum = &mut self.hsum;
         hsum.par_chunks_mut(w).enumerate().for_each_init(
             || vec![0f64; cw],
             |dist, (cy, hrow)| {
-                let (ur, vr) = (&up.row(cy)[..cw], &vp.row(cy)[..cw]);
-                for ((d, &u), &v) in dist.iter_mut().zip(ur).zip(vr) {
-                    let (du, dv) = (u as i32 - ku, v as i32 - kv);
-                    *d = ((du * du + dv * dv) as f64 * SCALE).sqrt();
+                let (ur, vr) = (T::line(up, cy, cw), T::line(vp, cy, cw));
+                for ((d, u), v) in dist.iter_mut().zip(ur).zip(vr) {
+                    let (du, dv) = (u.get() - ku, v.get() - kv);
+                    *d = ((du * du + dv * dv) as f64 * scale).sqrt();
                 }
                 // Neighbours outside the picture repeat the edge sample. (ffmpeg leaves them
                 // undefined: its border pixels depend on stale state and on the slice layout.)
@@ -167,13 +182,11 @@ impl VideoFilter for ChromaKey {
             let r1 = y >> vs;
             let r2 = (y + 1).min(h - 1) >> vs;
             let (a0, a1, a2) = (&hsum[r0 * w..r0 * w + w], &hsum[r1 * w..r1 * w + w], &hsum[r2 * w..r2 * w + w]);
-            for (((o, &p), &q), &r) in row[..w].iter_mut().zip(a0).zip(a1).zip(a2) {
-                *o = key_alpha((p + q + r) / 9.0, sim, blend);
+            for (((o, &p), &q), &r) in T::row_mut(row)[..w].iter_mut().zip(a0).zip(a1).zip(a2) {
+                *o = T::put(key_level((p + q + r) / 9.0, sim, blend, max));
             }
         });
         f.planes[3] = alpha;
-        out.push(f);
-        Ok(())
     }
 }
 

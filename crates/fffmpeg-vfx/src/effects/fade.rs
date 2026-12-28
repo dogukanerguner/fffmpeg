@@ -1,6 +1,6 @@
 //! `fade`: fade the picture in from / out to a colour (or fade the alpha channel).
 use crate::color::Rgba;
-use crate::common::{self, VideoFilter};
+use crate::common::{self, by_depth, Sample, VideoFilter};
 use fffmpeg_core::pixconv::rgb8_layout;
 use fffmpeg_core::{
     rescale, Filter, LinkInfo, Options, PixelFormat, PixelKind, Rational, Registry, Result, VideoFrame,
@@ -131,13 +131,16 @@ impl Fade {
 
 /// `((v - level) * factor + (level << 16) + 32768) >> 16` over a whole plane.
 fn fade_plane(f: &mut VideoFrame, p: usize, factor: i32, level: i32, round: i32) {
-    let (w, h) = (f.format.plane_row_bytes(p, f.width), f.format.plane_height(p, f.height));
-    let add = (level << 16) + round;
-    common::par_rows(&mut f.planes[p], h, |_, row| {
-        for v in &mut row[..w] {
-            *v = (((*v as i32 - level) * factor + add) >> 16) as u8;
+    let (w, h) = (
+        f.format.plane_row_bytes(p, f.width) / f.format.desc().depth.div_ceil(8) as usize,
+        f.format.plane_height(p, f.height),
+    );
+    let add = ((level as i64) << 16) + round as i64;
+    by_depth!(f.format, T => common::par_rows(&mut f.planes[p], h, |_, row| {
+        for v in &mut T::row_mut(row)[..w] {
+            *v = T::put((((v.get() - level) as i64 * factor as i64 + add) >> 16) as i32);
         }
-    });
+    }));
 }
 
 fn lut_to(c: u8, factor: i32) -> [u8; 256] {
@@ -152,9 +155,18 @@ fn lut_to(c: u8, factor: i32) -> [u8; 256] {
 impl VideoFilter for Fade {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         Some(if self.alpha {
-            common::fmts(&[common::YUVA8, RGB_ALPHA, &[PixelFormat::Gbrap]])
+            common::fmts(&[common::YUVA8, RGB_ALPHA, &[PixelFormat::Gbrap], common::YUVA10])
         } else if self.black {
-            common::fmts(&[common::YUV8, common::YUVA8, &[PixelFormat::Gray8], common::RGB8, common::GBR8])
+            common::fmts(&[
+                common::YUV8,
+                common::YUVA8,
+                &[PixelFormat::Gray8],
+                common::RGB8,
+                common::GBR8,
+                common::YUV10,
+                common::YUV12,
+                common::YUVA10,
+            ])
         } else {
             common::fmts(&[common::RGB8, common::GBR8])
         })
@@ -218,11 +230,14 @@ impl VideoFilter for Fade {
                 _ => {
                     // Like ffmpeg, only limited-range YUV without alpha fades to luma 16;
                     // gray, YUVA and full-range pictures fade to 0.
-                    let level = if common::YUV8.contains(&fmt) && !f.color.is_full() { 16 } else { 0 };
+                    let unit = 1 << (d.depth - 8);
+                    let chroma_round = if d.depth > 8 { 32768 } else { 32759 };
+                    let level =
+                        if (common::YUV8.contains(&fmt) || d.depth > 8) && !f.color.is_full() { 16 * unit } else { 0 };
                     fade_plane(&mut f, 0, factor, level, 32768);
                     if d.kind == PixelKind::PlanarYuv {
-                        fade_plane(&mut f, 1, factor, 128, 32759);
-                        fade_plane(&mut f, 2, factor, 128, 32759);
+                        fade_plane(&mut f, 1, factor, 128 * unit, chroma_round);
+                        fade_plane(&mut f, 2, factor, 128 * unit, chroma_round);
                     }
                 }
             }

@@ -24,11 +24,16 @@ pub mod metrics;
 pub mod palette;
 
 pub mod cadence;
+mod colorspace;
+mod deband;
 pub mod delogo;
 pub mod detect;
 pub mod extra;
+mod flash;
+mod hqx;
 pub mod lut3d;
 mod measure;
+mod pixelart;
 pub mod restore;
 pub mod retime;
 #[cfg(feature = "draw")]
@@ -54,6 +59,11 @@ pub fn register(reg: &mut Registry) {
     draw::register(reg);
     xfade::register(reg);
     cadence::register(reg);
+    colorspace::register(reg);
+    deband::register(reg);
+    flash::register(reg);
+    hqx::register(reg);
+    pixelart::register(reg);
     delogo::register(reg);
     detect::register(reg);
     measure::register(reg);

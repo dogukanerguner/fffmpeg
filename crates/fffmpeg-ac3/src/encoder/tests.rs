@@ -299,3 +299,91 @@ fn metadata_and_options() {
         assert_eq!(Ac3Encoder::new(&config(48000, FL | FR, asked, &[])).unwrap().params().bit_rate, got * 1000);
     }
 }
+
+fn eac3(rate: u32, mask: u64, bits: u64, options: &[(&str, &str)]) -> EncoderConfig {
+    let mut c = config(rate, mask, 0, options);
+    c.params.codec_id = CodecId::Eac3;
+    c.params.bit_rate = bits;
+    c
+}
+
+#[test]
+fn eac3_layouts_and_sizes() {
+    for (mask, acmod) in LAYOUTS {
+        for rate in SAMPLE_RATES {
+            let lfe = (mask & (LFE - 1)).count_ones() as usize;
+            let low = |c: usize| mask & LFE != 0 && c == lfe;
+            let x: Vec<Vec<f32>> = (0..mask.count_ones() as usize)
+                .map(|c| tone(if low(c) { 60.0 } else { 400.0 + 370.0 * c as f64 }, rate, 9000))
+                .collect();
+            let packets = encode(&eac3(rate, mask, 0, &[]), &x);
+            for p in &packets {
+                let h = parse_header_bytes(&p.data).unwrap();
+                assert!(h.eac3 && h.num_blocks == 6);
+                assert_eq!((h.acmod, h.lfe, h.sample_rate), (acmod, mask & LFE != 0, rate));
+                assert_eq!(h.frame_size, p.data.len());
+                assert_eq!(crc16(&p.data[2..]), 0);
+            }
+            for (c, (x, y)) in x.iter().zip(&decode(&packets, &[])).enumerate() {
+                let floor = if low(c) { 25.0 } else { 40.0 };
+                assert!(snr(x, y) > floor, "layout {mask:#x}, {rate} Hz, channel {c}: {:.1} dB", snr(x, y));
+            }
+        }
+    }
+    // the sizes ffmpeg's encoder uses
+    let x = vec![tone(1000.0, 44100, 12000); 2];
+    let sizes = |bits| encode(&eac3(44100, FL | FR, bits, &[]), &x).iter().map(|p| p.data.len()).collect::<Vec<_>>();
+    assert_eq!(sizes(192_000)[..5], [834, 836, 836, 836, 836]);
+    assert_eq!(sizes(200_000)[..5], [870, 872, 870, 872, 870]);
+    assert_eq!(sizes(123_456)[..5], [536, 538, 538, 538, 536]);
+}
+
+#[test]
+fn eac3_hostile_input() {
+    let mut rng = Rng(78);
+    let n = 5000;
+    for (mask, _) in [LAYOUTS[0], LAYOUTS[1], LAYOUTS[8], LAYOUTS[11]] {
+        for kind in 0..4 {
+            let x: Vec<Vec<f32>> = (0..mask.count_ones())
+                .map(|_| {
+                    let v = |i: usize, r: &mut Rng| match kind {
+                        0 => 0.0,
+                        1 => r.next() * 3.0,
+                        2 if i < 2100 => r.next() * 1e-5,
+                        _ => [f32::NAN, f32::INFINITY, -1e30, 0.3][i % 4] * r.next(),
+                    };
+                    (0..n).map(|i| v(i, &mut rng)).collect()
+                })
+                .collect();
+            for (i, bits) in [48_000, 70_001, 97_531, 256_000, 640_000, 660_000].into_iter().enumerate() {
+                for o in [&[][..], &[("channel_coupling", "1"), ("cutoff", "20000")]] {
+                    let y = decode(&encode(&eac3(SAMPLE_RATES[(i + kind) % 3], mask, bits, o), &x), &[]);
+                    assert!(y.iter().flatten().all(|v| v.is_finite()));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn eac3_options() {
+    let mask = FL | FR | FC | LFE | SL | SR;
+    for bits in [100, 1_100_000] {
+        assert!(Ac3Encoder::new(&eac3(48000, mask, bits, &[])).is_err());
+    }
+    let x = vec![tone(500.0, 48000, 3000); 6];
+    // too little for the side information: an error and not a broken frame
+    let mut e = Ac3Encoder::new(&eac3(48000, mask, 8000, &[])).unwrap();
+    let f = AudioFrame::new(AudioData::F32(x.clone()), 48000);
+    assert!(e.send_frame(&Frame::Audio(f)).and_then(|_| e.flush()).is_err());
+    // bytes of ffmpeg's encoder up to the exponent strategies
+    let start = |o: &[(&str, &str)]| encode(&eac3(48000, mask, 0, o), &x)[0].data[4..9].to_vec();
+    let plain = start(&[]);
+    assert_eq!([plain[0], plain[1], plain[2] & 0xfc], [0b0011_1111, 0b1000_0111, 0b1100_0000]);
+    assert_eq!(start(&[("dmix_mode", "ltrt")]), [0b0011_1111, 0b1000_0111, 0b1101_0110, 0b1101_1101, 0b1000_0000]);
+    assert_eq!(start(&[("ltrt_surmixlev", "0.5")])[2..], [0b1101_0010, 0b1101_1101, 0b1000_0000]);
+    let x = &x[..2];
+    let start = |o: &[(&str, &str)]| encode(&eac3(48000, FL | FR, 0, o), x)[0].data[4..9].to_vec();
+    assert_eq!(start(&[("dsur_mode", "on")])[..4], [0b0011_0100, 0b1000_0111, 0b1100_1000, 0b0110_0000]);
+    assert_eq!(start(&[("mixing_level", "90")])[..4], [0b0011_0100, 0b1000_0111, 0b1100_1000, 0b0100_0010]);
+}

@@ -3,8 +3,9 @@
 //! `rgbashift`, `premultiply` (in place), `maskedmerge`, `erosion`, `dilation`,
 //! `inflate`, `deflate`, `separatefields`, `weave`, `doubleweave`.
 use crate::common::{
-    add, add_sig, check_frame, check_known, fmts, like, normalize_planes, opt, opt_bool, opt_enum, opt_f64_range,
-    opt_i64_range, par_rows, planar8, wrap, VideoFilter, GBR8, YUV8, YUVA8,
+    add, add_sig, by_depth, check_frame, check_known, fmts, like, normalize_planes, opt, opt_bool, opt_enum,
+    opt_f64_range, opt_i64_range, par_rows, peak, planar, wrap, Sample, VideoFilter, GBR8, GBR_DEEP, YUV10, YUV12,
+    YUV8, YUVA10, YUVA8,
 };
 use fffmpeg_core::{
     rational::rescale_floor, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Rational,
@@ -20,16 +21,6 @@ fn dims(f: &VideoFrame, p: usize) -> (usize, usize) {
     (f.format.plane_width(p, f.width), f.format.plane_height(p, f.height))
 }
 
-fn all_planar8() -> Vec<PixelFormat> {
-    let mut v = planar8();
-    for f in [PixelFormat::Gray8, PixelFormat::Gbrp, PixelFormat::Gbrap] {
-        if !v.contains(&f) {
-            v.push(f);
-        }
-    }
-    v
-}
-
 // ---------------------------------------------------------------------------------------
 // swapuv / shuffleplanes
 // ---------------------------------------------------------------------------------------
@@ -43,7 +34,8 @@ impl VideoFilter for ShufflePlanes {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         // a plane that is asked for has to exist: `map3` is 3 unless it is given
         let four = self.name == "shuffleplanes" && self.map.contains(&3);
-        Some(all_planar8().into_iter().filter(|f| !four || f.desc().planes == 4).collect())
+        let yuv = self.name == "swapuv";
+        Some(planar().into_iter().filter(|f| if yuv { f.is_yuv() } else { !four || f.desc().planes == 4 }).collect())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let fmt = input.pix_fmt;
@@ -162,7 +154,7 @@ fn make_tmix(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for TMix {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar8())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         if self
@@ -193,27 +185,27 @@ impl VideoFilter for TMix {
             let w0 = weights[0];
             let average =
                 w0 > 0.0 && weights.iter().all(|w| *w == w0) && (scale * w0 * weights.len() as f32 - 1.0).abs() < 1e-6;
-            par_rows(&mut o.planes[p], h, |y, row| {
+            let max = peak(newest.format) as f32;
+            by_depth!(newest.format, T => par_rows(&mut o.planes[p], h, |y, row| {
+                let row = &mut T::row_mut(row)[..w];
                 let mut acc = vec![0f32; w];
                 for (f, &wt) in queue.iter().zip(weights.iter()) {
-                    let pl = &f.planes[p];
-                    let src = &pl.data[y * pl.stride..y * pl.stride + w];
-                    for (a, s) in acc.iter_mut().zip(src) {
-                        *a += *s as f32 * wt;
+                    for (a, s) in acc.iter_mut().zip(T::line(&f.planes[p], y, w)) {
+                        *a += s.get() as f32 * wt;
                     }
                 }
                 if average {
                     // A plain average is done in integers, halves rounding up.
                     let n = queue.len() as f32;
-                    for (d, a) in row[..w].iter_mut().zip(&acc) {
-                        *d = ((a / w0 + (queue.len() / 2) as f32) / n).floor().clamp(0.0, 255.0) as u8;
+                    for (d, a) in row.iter_mut().zip(&acc) {
+                        *d = T::put(((a / w0 + (queue.len() / 2) as f32) / n).floor().clamp(0.0, max) as i32);
                     }
                 } else {
-                    for (d, a) in row[..w].iter_mut().zip(&acc) {
-                        *d = (a * scale).round_ties_even().clamp(0.0, 255.0) as u8;
+                    for (d, a) in row.iter_mut().zip(&acc) {
+                        *d = T::put((a * scale).round_ties_even().clamp(0.0, max) as i32);
                     }
                 }
-            });
+            }));
         }
         out.push(o);
         Ok(())
@@ -233,7 +225,7 @@ struct LagFun {
 
 impl VideoFilter for LagFun {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar8())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let shape = (frame.format, frame.width, frame.height);
@@ -244,7 +236,7 @@ impl VideoFilter for LagFun {
                 .map(|p| {
                     let (w, h) = dims(&frame, p);
                     let pl = &frame.planes[p];
-                    (0..h).flat_map(|y| pl.data[y * pl.stride..y * pl.stride + w].iter().map(|v| *v as f32)).collect()
+                    by_depth!(frame.format, T => (0..h).flat_map(|y| T::line(pl, y, w)).map(|v| v.get() as f32).collect())
                 })
                 .collect();
             out.push(frame);
@@ -258,14 +250,15 @@ impl VideoFilter for LagFun {
             let (w, h) = dims(&o, p);
             let decay = self.decay;
             let stride = o.planes[p].stride;
-            for (y, st) in self.state[p].chunks_mut(w.max(1)).take(h).enumerate() {
-                let row = &mut o.planes[p].data[y * stride..y * stride + w];
+            let max = peak(o.format) as f32;
+            by_depth!(o.format, T => for (y, st) in self.state[p].chunks_mut(w.max(1)).take(h).enumerate() {
+                let row = &mut T::row_mut(&mut o.planes[p].data[y * stride..])[..w];
                 for (d, s) in row.iter_mut().zip(st.iter_mut()) {
-                    let v = (*d as f32).max(*s * decay);
+                    let v = (d.get() as f32).max(*s * decay);
                     *s = v;
-                    *d = v.round_ties_even().clamp(0.0, 255.0) as u8;
+                    *d = T::put(v.round_ties_even().clamp(0.0, max) as i32);
                 }
-            }
+            })
         }
         out.push(o);
         Ok(())
@@ -299,13 +292,12 @@ impl VideoFilter for PlaneShift {
             let wrap = self.wrap;
             let edge = move |v: i64, n: i64| if wrap { v.rem_euclid(n) } else { v.clamp(0, n - 1) } as usize;
             let src = &frame.planes[p];
-            par_rows(&mut o.planes[p], h, |y, row| {
-                let sy = edge(y as i64 - sv, hi);
-                let s = &src.data[sy * src.stride..sy * src.stride + w];
-                for (x, d) in row[..w].iter_mut().enumerate() {
+            by_depth!(frame.format, T => par_rows(&mut o.planes[p], h, |y, row| {
+                let s = T::line(src, edge(y as i64 - sv, hi), w);
+                for (x, d) in T::row_mut(row)[..w].iter_mut().enumerate() {
                     *d = s[edge(x as i64 - sh, wi)];
                 }
-            });
+            }));
         }
         out.push(o);
         Ok(())
@@ -318,7 +310,7 @@ fn make_chromashift(o: &Options) -> Result<Box<dyn Filter>> {
     Ok(wrap(PlaneShift {
         shift: [(0, 0), (g("cbh")?, g("cbv")?), (g("crh")?, g("crv")?), (0, 0)],
         wrap: opt_enum(o, &["edge"], &[("smear", 0), ("wrap", 1)], 0)? == 1,
-        formats: fmts(&[YUV8, YUVA8]),
+        formats: fmts(&[YUV8, YUVA8, YUV10, YUV12, YUVA10]),
     }))
 }
 
@@ -329,7 +321,7 @@ fn make_rgbashift(o: &Options) -> Result<Box<dyn Filter>> {
     Ok(wrap(PlaneShift {
         shift: [(g("gh")?, g("gv")?), (g("bh")?, g("bv")?), (g("rh")?, g("rv")?), (g("ah")?, g("av")?)],
         wrap: opt_enum(o, &["edge"], &[("smear", 0), ("wrap", 1)], 0)? == 1,
-        formats: GBR8.to_vec(),
+        formats: fmts(&[GBR8, GBR_DEEP]),
     }))
 }
 
@@ -343,13 +335,21 @@ struct Premultiply {
 
 impl VideoFilter for Premultiply {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(vec![PixelFormat::Yuva444p, PixelFormat::Gbrap])
+        Some(vec![
+            PixelFormat::Yuva444p,
+            PixelFormat::Gbrap,
+            PixelFormat::Yuva444p10le,
+            PixelFormat::Gbrap10le,
+            PixelFormat::Gbrap12le,
+        ])
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         if planes_of(&frame) < 4 {
             return Err(Error::invalid("premultiply: the input has no alpha plane"));
         }
-        let rgb = frame.format == PixelFormat::Gbrap;
+        let rgb = frame.format.is_rgb();
+        let depth = frame.format.desc().depth as u32;
+        let (unit, half, max) = (1 << (depth - 8), 1 << (depth - 1), peak(frame.format));
         let full = rgb || frame.color.is_full();
         let (w, h) = (frame.width, frame.height);
         let alpha = frame.planes[3].clone();
@@ -364,19 +364,18 @@ impl VideoFilter for Premultiply {
                     if full {
                         0
                     } else {
-                        16
+                        16 * unit
                     }
                 }
-                _ => 128,
+                _ => half,
             };
-            par_rows(&mut frame.planes[p], h, |y, row| {
-                let a = &alpha.data[y * alpha.stride..y * alpha.stride + w];
-                // Chroma is scaled without rounding.
-                let round = if offset == 128 { 0 } else { 128 };
-                for (d, al) in row[..w].iter_mut().zip(a) {
-                    *d = ((((*d as i32 - offset) * *al as i32 + round) >> 8) + offset).clamp(0, 255) as u8;
+            // Chroma is scaled without rounding.
+            let round = if offset == half { 0 } else { half };
+            by_depth!(frame.format, T => par_rows(&mut frame.planes[p], h, |y, row| {
+                for (d, al) in T::row_mut(row)[..w].iter_mut().zip(T::line(&alpha, y, w)) {
+                    *d = T::put(((((d.get() - offset) * al.get() + round) >> depth) + offset).clamp(0, max));
                 }
-            });
+            }));
         }
         out.push(frame);
         Ok(())
@@ -414,10 +413,13 @@ enum MaskOp {
 
 impl MaskOp {
     #[inline(always)]
-    fn apply(self, a: u8, b: u8, c: u8) -> u8 {
-        let (x, y, z) = (a as i32, b as i32, c as i32);
+    fn apply<T: Sample>(self, a: T, b: T, c: T, depth: u32) -> T {
+        let (x, y, z) = (a.get(), b.get(), c.get());
         match self {
-            MaskOp::Merge => (((255 - z) * x + z * y + 127) / 255) as u8,
+            MaskOp::Merge => {
+                let max = (1 << depth) - 1;
+                T::put(((max - z) * x + z * y + max / 2) / max)
+            }
             MaskOp::Min => {
                 if (x - y).abs() <= (x - z).abs() {
                     b
@@ -432,7 +434,7 @@ impl MaskOp {
                     c
                 }
             }
-            MaskOp::Clamp(under, over) => x.max(y - under).min(z + over).clamp(0, 255) as u8,
+            MaskOp::Clamp(under, over) => T::put(x.max(y - under).min(z + over).clamp(0, (1 << depth) - 1)),
             MaskOp::Threshold(t) => {
                 if (x - y).abs() <= t {
                     a
@@ -470,14 +472,13 @@ impl MaskedMerge {
                 }
                 let (w, h) = dims(&base, p);
                 let (bp, op2, mp) = (&base.planes[p], &second.planes[p], &third.planes[p]);
-                par_rows(&mut o.planes[p], h, |y, row| {
-                    let b = &bp.data[y * bp.stride..y * bp.stride + w];
-                    let v = &op2.data[y * op2.stride..y * op2.stride + w];
-                    let m = &mp.data[y * mp.stride..y * mp.stride + w];
-                    for x in 0..w {
-                        row[x] = op.apply(b[x], v[x], m[x]);
+                let depth = base.format.desc().depth as u32;
+                by_depth!(base.format, T => par_rows(&mut o.planes[p], h, |y, row| {
+                    let (b, v, m) = (T::line(bp, y, w), T::line(op2, y, w), T::line(mp, y, w));
+                    for (x, d) in T::row_mut(row)[..w].iter_mut().enumerate() {
+                        *d = op.apply(b[x], v[x], m[x], depth);
                     }
-                });
+                }));
             }
             out.push((0, Frame::Video(o)));
         }
@@ -492,7 +493,7 @@ impl Filter for MaskedMerge {
         vec![MediaType::Video]
     }
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
-        Some(all_planar8())
+        Some(planar())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         if inputs.len() != self.inputs {
@@ -616,7 +617,7 @@ const NEIGHBOURS: [(i64, i64); 8] = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1)
 
 impl VideoFilter for Neighbor {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar8())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let mut o = like(&frame);
@@ -629,10 +630,11 @@ impl VideoFilter for Neighbor {
                 continue;
             }
             let (op, coords) = (self.op, self.coordinates);
-            par_rows(&mut o.planes[p], h, |y, row| {
+            let max = peak(frame.format);
+            by_depth!(frame.format, T => par_rows(&mut o.planes[p], h, |y, row| {
                 // Rows repeat at the top and bottom, columns mirror at the sides.
                 let ry = |dy: i64| (y as i64 + dy).clamp(0, h as i64 - 1) as usize;
-                let rows = [ry(-1), y, ry(1)].map(|r| &src.data[r * src.stride..r * src.stride + w]);
+                let rows = [ry(-1), y, ry(1)].map(|r| T::line(src, r, w));
                 let cx = |x: i64| -> usize {
                     if w == 1 {
                         0
@@ -644,11 +646,11 @@ impl VideoFilter for Neighbor {
                         x as usize
                     }
                 };
-                for (x, d) in row[..w].iter_mut().enumerate() {
-                    let cur = rows[1][x] as i32;
+                for (x, d) in T::row_mut(row)[..w].iter_mut().enumerate() {
+                    let cur = rows[1][x].get();
                     let at = |i: usize| -> i32 {
                         let (dy, dx) = NEIGHBOURS[i];
-                        rows[(dy + 1) as usize][cx(x as i64 + dx)] as i32
+                        rows[(dy + 1) as usize][cx(x as i64 + dx)].get()
                     };
                     let v = match op {
                         Morph::Erosion => {
@@ -674,9 +676,9 @@ impl VideoFilter for Neighbor {
                             cur.min(avg).max(cur - th)
                         }
                     };
-                    *d = v.clamp(0, 255) as u8;
+                    *d = T::put(v.clamp(0, max));
                 }
-            });
+            }));
         }
         out.push(o);
         Ok(())
@@ -737,7 +739,7 @@ struct SeparateFields {
 
 impl VideoFilter for SeparateFields {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar8())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let fmt = input.pix_fmt;
@@ -822,7 +824,7 @@ impl Weave {
 
 impl VideoFilter for Weave {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar8())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let mut o = input.clone();
@@ -875,7 +877,7 @@ struct Interlace {
 
 impl VideoFilter for Interlace {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(all_planar8())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let mut o = input.clone();
@@ -900,13 +902,14 @@ impl VideoFilter for Interlace {
         for p in 0..planes_of(&first) {
             let (w, h) = dims(&first, p);
             let (a, b) = (&first.planes[p], &frame.planes[p]);
-            par_rows(&mut o.planes[p], h, |y, row| {
+            by_depth!(first.format, T => par_rows(&mut o.planes[p], h, |y, row| {
+                let row = &mut T::row_mut(row)[..w];
                 // Even rows come from the first frame (odd ones with scan=bff).
                 let src = if (y & 1 == 0) != bff { a } else { b };
-                let line = |r: usize| &src.data[r * src.stride..r * src.stride + w];
+                let line = |r: usize| T::line(src, r, w);
                 let cur = line(y);
                 if !lowpass {
-                    row[..w].copy_from_slice(cur);
+                    row.copy_from_slice(cur);
                     return;
                 }
                 // Vertical [1 2 1] filter; the first and the last line of each field
@@ -914,9 +917,9 @@ impl VideoFilter for Interlace {
                 let above = line(if y >= 2 { y - 1 } else { y });
                 let below = line(if y + 2 < h { y + 1 } else { y });
                 for x in 0..w {
-                    row[x] = ((above[x] as u32 + 2 * cur[x] as u32 + below[x] as u32 + 1) >> 2) as u8;
+                    row[x] = T::put((above[x].get() + 2 * cur[x].get() + below[x].get() + 1) >> 2);
                 }
-            });
+            }));
         }
         out.push(o);
         Ok(())
@@ -1222,15 +1225,15 @@ mod tests {
         use super::MaskOp;
         // Checked against ffmpeg: ties go to the first candidate, the clamp applies the
         // lower bound first, the threshold is inclusive.
-        assert_eq!(MaskOp::Min.apply(100, 103, 97), 103);
-        assert_eq!(MaskOp::Min.apply(100, 104, 97), 97);
-        assert_eq!(MaskOp::Max.apply(100, 103, 97), 103);
-        assert_eq!(MaskOp::Max.apply(100, 102, 97), 97);
-        assert_eq!(MaskOp::Clamp(0, 0).apply(100, 110, 105), 105);
-        assert_eq!(MaskOp::Clamp(3, 2).apply(100, 110, 120), 107);
-        assert_eq!(MaskOp::Clamp(3, 2).apply(130, 110, 120), 122);
-        assert_eq!(MaskOp::Threshold(3).apply(100, 103, 0), 100);
-        assert_eq!(MaskOp::Threshold(3).apply(100, 104, 0), 104);
+        assert_eq!(MaskOp::Min.apply(100, 103, 97, 8), 103);
+        assert_eq!(MaskOp::Min.apply(100, 104, 97, 8), 97);
+        assert_eq!(MaskOp::Max.apply(100, 103, 97, 8), 103);
+        assert_eq!(MaskOp::Max.apply(100, 102, 97, 8), 97);
+        assert_eq!(MaskOp::Clamp(0, 0).apply(100, 110, 105, 8), 105);
+        assert_eq!(MaskOp::Clamp(3, 2).apply(100, 110, 120, 8), 107);
+        assert_eq!(MaskOp::Clamp(3, 2).apply(130, 110, 120, 8), 122);
+        assert_eq!(MaskOp::Threshold(3).apply(100, 103, 0, 8), 100);
+        assert_eq!(MaskOp::Threshold(3).apply(100, 104, 0, 8), 104);
         let a = pattern(PixelFormat::Yuv420p, 32, 16, 0);
         let b = pattern(PixelFormat::Yuv420p, 32, 16, 3);
         let mut h = Harness::new("maskedthreshold", "threshold=300", &[&a, &b]).unwrap();

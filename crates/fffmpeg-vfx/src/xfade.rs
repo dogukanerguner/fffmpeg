@@ -707,6 +707,13 @@ const FORMATS: &[PixelFormat] = &[
     PixelFormat::Yuv444p12le,
     PixelFormat::Yuv444p16le,
     PixelFormat::Gray16le,
+    PixelFormat::Yuva444p10le,
+    PixelFormat::Gray10le,
+    PixelFormat::Gray12le,
+    PixelFormat::Gbrp10le,
+    PixelFormat::Gbrap10le,
+    PixelFormat::Gbrp12le,
+    PixelFormat::Gbrap12le,
 ];
 
 const CUSTOM_VARS: &[&str] = &["X", "Y", "W", "H", "A", "B", "PLANE", "P"];
