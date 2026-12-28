@@ -61,12 +61,26 @@ pub struct Mv {
 
 /// Motion of a 4x4 block; a list without a reference has index -1, an intra block two.
 // (12 bytes in words: it is written and compared a lot)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C, align(4))]
 pub struct Motion {
     pub mv: [Mv; 2],
     pub ref_idx: [i8; 2],
 }
+
+// (all at once: field by field is up to six jumps)
+impl PartialEq for Motion {
+    #[inline(always)]
+    fn eq(&self, b: &Motion) -> bool {
+        let vectors = |m: &Motion| {
+            let part = |v: i16, at: u32| (v as u16 as u64) << at;
+            part(m.mv[0].x, 0) | part(m.mv[0].y, 16) | part(m.mv[1].x, 32) | part(m.mv[1].y, 48)
+        };
+        let refs = |m: &Motion| u16::from_ne_bytes(m.ref_idx.map(|r| r as u8)) as u64;
+        (vectors(self) ^ vectors(b)) | (refs(self) ^ refs(b)) == 0
+    }
+}
+impl Eq for Motion {}
 
 impl Motion {
     pub const NONE: Motion = Motion { mv: [Mv { x: 0, y: 0 }; 2], ref_idx: [-1; 2] };
@@ -138,6 +152,24 @@ pub enum Samples {
     High([Shared<u16>; 3]),
 }
 
+/// The visible part of the planes for the frame of a picture. The thread that decodes it
+/// copies rows as they become final, when they are still in its cache.
+pub struct Output {
+    /// Of every plane: the visible area, and by how many bits samples are brought up to the
+    /// depth of the format.
+    pub area: [Area; 3],
+    pub up: [u32; 3],
+    pub planes: [Vec<u8>; 3],
+}
+
+#[derive(Clone, Copy)]
+pub struct Area {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
 /// Progress of a picture that is finished.
 pub const DONE: usize = usize::MAX;
 
@@ -151,6 +183,8 @@ pub const DONE: usize = usize::MAX;
 /// `DONE` there is no writer until the decoder reuses the picture as its only owner.
 pub struct Picture {
     pub samples: Samples,
+    /// What the frame made of the picture gets, if it is shown.
+    pub output: Mutex<Option<Output>>,
     /// Width and height of the planes.
     pub size: [(usize, usize); 3],
     pub motion: Shared<Motion>,
@@ -184,6 +218,7 @@ impl Picture {
         let motion_w = s.width / 4;
         Picture {
             samples,
+            output: Mutex::new(None),
             size,
             motion: Shared::new(Motion::NONE, motion_w * (s.height / 4)),
             motion_w,
@@ -219,6 +254,37 @@ impl Picture {
         if self.waiting.swap(false, Ordering::SeqCst) {
             drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
             self.changed.notify_all();
+        }
+    }
+
+    /// Copy the rows that `publish(rows)` makes final to the output.
+    pub fn deliver(&self, rows: usize) {
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(o) = output.as_mut() else { return };
+        for c in 0..3 {
+            let (area, up, to) = (o.area[c], o.up[c], &mut o.planes[c]);
+            let (stride, height) = self.size[c];
+            let end = if rows == DONE { height } else { rows >> (c > 0) as u32 };
+            let bytes = area.w * if matches!(self.samples, Samples::High(_)) { 2 } else { 1 };
+            let first = area.y + to.len() / bytes.max(1);
+            for y in first..end.min(area.y + area.h) {
+                let row = y * stride + area.x..y * stride + area.x + area.w;
+                // SAFETY (both): rows that are final, so nobody writes to them.
+                match &self.samples {
+                    Samples::Eight(p) => to.extend_from_slice(unsafe { p[c].get(row) }),
+                    Samples::High(p) => {
+                        let row = unsafe { p[c].get(row) };
+                        if up == 0 && cfg!(target_endian = "little") {
+                            // SAFETY: samples without padding, as the bytes they are made of.
+                            to.extend_from_slice(unsafe {
+                                std::slice::from_raw_parts(row.as_ptr().cast(), 2 * row.len())
+                            });
+                        } else {
+                            to.extend(row.iter().flat_map(|v| (v << up).to_le_bytes()));
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -87,7 +87,9 @@ impl Filter<'_> {
                 self.offset_band(&planes[c], c, row, lines);
             }
         }
-        self.pic.publish(if last { DONE } else { self.pic.rows_after(row) });
+        let rows = if last { DONE } else { self.pic.rows_after(row) };
+        self.pic.deliver(rows);
+        self.pic.publish(rows);
     }
 
     /// Is motion on both sides of an edge different enough to filter it?
@@ -95,8 +97,18 @@ impl Filter<'_> {
         // SAFETY: decoded blocks of this picture, which nobody writes to any more.
         let (a, b) = unsafe { (self.pic.motion.at(p), self.pic.motion.at(q)) };
         let (a, b) = (&a, &b);
-        if a == b && self.pic.slices.len() == 1 {
-            return false;
+        let far = |i: usize, j: usize| {
+            let (u, v) = (a.mv[i], b.mv[j]);
+            ((u.x as i32 - v.x as i32).abs() >= 4) | ((u.y as i32 - v.y as i32).abs() >= 4)
+        };
+        if self.pic.slices.len() == 1 && a.ref_idx == b.ref_idx {
+            // the usual cases: nothing changes, or a vector to the same picture does
+            match a.ref_idx {
+                [_, -1] => return far(0, 0),
+                [-1, _] => return far(1, 1),
+                _ if a == b => return false,
+                _ => {}
+            }
         }
         let refs = |m: &Motion, unit: usize| {
             // (most pictures are one slice, and divisions are slow)
@@ -109,10 +121,6 @@ impl Filter<'_> {
             };
             let s = &self.pic.slices[slice].0;
             [0, 1].map(|l| (m.ref_idx[l] >= 0).then(|| s[l][m.ref_idx[l] as usize].0))
-        };
-        let far = |i: usize, j: usize| {
-            let (u, v) = (a.mv[i], b.mv[j]);
-            (u.x as i32 - v.x as i32).abs() >= 4 || (u.y as i32 - v.y as i32).abs() >= 4
         };
         let (ra, rb) = (refs(a, p), refs(b, q));
         match (ra, rb) {
