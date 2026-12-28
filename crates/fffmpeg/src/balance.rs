@@ -273,9 +273,11 @@ mod tests {
         // (the last one is ahead of the second output's other stream)
         b.arrived(1, 1, Some(5_000_000));
         assert_eq!(held(&b), [false, false, true]);
+        // level with the slowest one is not ahead
         b.arrived(1, 0, Some(5_000_000));
-        assert_eq!(held(&b), [false, true, false]);
+        assert_eq!(held(&b), [false, false, false]);
         b.arrived(1, 0, Some(6_000_000));
+        assert_eq!(held(&b), [false, true, false]);
         b.arrived(0, 0, Some(5_000_000));
         assert_eq!(held(&b), [false, false, false]);
         b.closed(1);

@@ -41,27 +41,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  old-new:
-    name: old-new (${{ matrix.os }})
-    if: github.event.inputs.only == 'old-new'
-    runs-on: ${{ matrix.os }}
-    continue-on-error: true
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
-        with: { ref: main, path: old }
-      - uses: dtolnay/rust-toolchain@stable
-      - run: for i in 1 2 3 4; do sudo apt-get update && sudo apt-get install -y ffmpeg nasm time && break; sleep 30; done
-      - run: cargo build --release -p fffmpeg --bins && cd old && cargo build --release -p fffmpeg --bins
-      - run: bash scripts/old-new.sh 2>&1 || true
   bench:
     name: bench (${{ matrix.arch }})
-    if: github.event.inputs.probe != 'true' && github.event.inputs.only != 'old-new'
+    if: github.event.inputs.probe != 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -81,8 +63,8 @@ jobs:
       - name: Install ffmpeg and optional build inputs
         run: |
           sudo apt-get update
-          # ffmpeg / ffprobe: the opponent and the referee. nasm: lets the bundled
-          # OpenH264 build its x86 assembly (it builds without, only slower).
+          # ffmpeg / ffprobe: the opponent and the referee. nasm: the x86
+          # assembly of OpenH264, rav1e and rav1d, as in the released binaries.
           sudo apt-get install -y ffmpeg nasm pkg-config
           # SVT-AV1: the bridge needs the 4.x ABI. An older distribution package makes
           # the build disable the bridge with a warning, and the benchmark then lists
