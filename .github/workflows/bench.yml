@@ -31,7 +31,7 @@ permissions:
 
 concurrency:
   group: bench-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,7 +40,6 @@ jobs:
   bench:
     name: bench (${{ matrix.arch }})
     if: github.event.inputs.probe != 'true'
-    continue-on-error: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
@@ -111,19 +110,10 @@ jobs:
   # Where the native H.264 decoder spends its time on this runner: decode time per
   # SIMD tier against ffmpeg, time per kernel, and a sampling profile.
   h264-probe:
-    name: h264 probe (${{ matrix.os }} ${{ matrix.n }})
+    name: h264 probe (x86_64)
     if: github.event.inputs.probe == 'true'
-    continue-on-error: true
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        n: [1, 2, 3]
-        include:
-          - os: ubuntu-24.04-arm
-            n: 1
-    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -131,23 +121,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg binutils nasm pkg-config
-          sudo apt-get install -y linux-tools-common linux-tools-generic || sudo apt-get install -y linux-perf || echo "perf is not available"
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/fffmpeg-bench
-          key: bench-clips-1-${{ runner.arch == 'X64' && 'x86_64' || 'aarch64' }}
+          sudo apt-get install -y linux-tools-common linux-tools-generic || echo "perf is not available"
       - name: Probe
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
-          TEST: ${{ matrix.n == 2 && '1' || '' }}
-          SWEEP: ''
-        run: bash scripts/h264_ab.sh probe-out "$RUNS" || true
+        run: bash scripts/h264_probe.sh probe-out "$RUNS"
       - name: Report
         if: always()
         run: cat probe-out/report.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: h264-probe-${{ matrix.os }}-${{ matrix.n }}
+          name: h264-probe
           path: probe-out
           if-no-files-found: warn
