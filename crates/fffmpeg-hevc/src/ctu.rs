@@ -1005,7 +1005,10 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         };
         let rows = unsafe { self.planes[c].get(py * stride..((py + 2 * n) * stride).min(self.planes[c].len())) };
         let (xi, yi) = (x as i32, y as i32);
-        if self.pps.constrained_intra_pred {
+        // (where a slice begins in the middle of a row, the block above is that of another slice
+        // and the one to its right need not be)
+        let gap = |d: &Self| !d.available(xi, yi, xi, yi - 1) && d.available(xi, yi, xi + ((n as i32) << sub), yi - 1);
+        if self.pps.constrained_intra_pred || !self.around[1] && gap(self) {
             let e = self.patchy_edges(c, (x, y), n, above, rows);
             *self.scratch.edges = e;
         } else {
@@ -1056,16 +1059,18 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         P::predict_intra(dst, stride, e, log2, mode, c == 0 && n < 32, depth);
     }
 
-    /// The edges of a block at (x, y) in luma samples for constrained intra prediction,
-    /// where blocks between others may be missing (8.4.4.2.2).
+    /// The edges of a block at (x, y) in luma samples where blocks between others may be
+    /// missing (8.4.4.2.2).
     fn patchy_edges(&self, c: usize, (x, y): (usize, usize), n: usize, above: &[P], rows: &[P]) -> Edges {
         let sub = (c > 0) as u32;
         let (px, stride) = (x >> sub, self.pic.size[c].0);
         let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
         let (xi, yi) = (x as i32, y as i32);
         let step = 4i32 >> sub;
-        let usable =
-            |xn: i32, yn: i32| self.available(xi, yi, xn, yn) && self.mode_at(xn as usize, yn as usize) == MODE_INTRA;
+        let limit = self.pps.constrained_intra_pred;
+        let usable = |xn: i32, yn: i32| {
+            self.available(xi, yi, xn, yn) && !(limit && self.mode_at(xn as usize, yn as usize) != MODE_INTRA)
+        };
         // from the lower left up to the corner and on to the upper right
         let mut line = [None; 129];
         let n = n as i32;
