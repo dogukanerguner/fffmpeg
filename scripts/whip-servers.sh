@@ -22,6 +22,7 @@ stop() { kill "$1" 2> /dev/null; wait "$1" 2> /dev/null; }
 source_file() { ffmpeg -v error -y -f lavfi -i testsrc2=s=1280x720:r=30:d=14 -f lavfi -i "sine=f=440:r=48000:d=14,aeval=val(0)*(0.6+0.4*sin(t*2.7)):c=same" -g 30 "${@:2}" "$1" || exit 2; }
 H264="-c:v libx264 -preset veryfast -b:v 4M"
 source_file h264-opus.mkv $H264 -bf 0 -c:a libopus
+source_file slow-opus.mkv -c:v libx264 -preset veryfast -b:v 800k -maxrate 800k -bufsize 200k -bf 0 -c:a libopus
 source_file baseline-opus.mkv $H264 -profile:v baseline -c:a libopus -ac 2
 source_file bframes-opus.mkv $H264 -bf 2 -c:a libopus
 
@@ -57,6 +58,7 @@ rtspTransports: [tcp]
 rtmp: no
 hls: no
 srt: no
+moq: no
 webrtcAddress: :$2
 webrtcEncryption: $3
 webrtcServerKey: /cfg/server.key
@@ -105,10 +107,13 @@ Y
     stop $p; k=$(grep -c "asks for a key picture" tx.log)
     [ "${n%%,*}" = 0 ] && [ "${n##*,}" -gt 40 ] && [ "$k" -gt 0 ] && say "ok   mediamtx, libx264 and libopus, no -bf given: B pictures, pictures: $n; key pictures asked for: $k" || bad "encoded: $n, asked $k: $(tail -3 tx.log)"
     # what is lost is sent again
-    for l in 2 10; do
+    ffmpeg -hide_banner -h muxer=whip 2>&1 | head -1
+    # (MediaMTX waits for a missing packet until 64 others have come: at 4 Mbit/s that is not long)
+    for x in "2 h264-opus" "10 h264-opus" "2 slow-opus" "10 slow-opus"; do
+      set -- $x; l=$1
       sudo tc qdisc replace dev lo root handle 1: prio && sudo tc qdisc replace dev lo parent 1:3 handle 30: netem loss $l% &&
         sudo tc filter replace dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff flowid 1:3 || bad "no netem"
-      ENC="-c:v copy -c:a copy" to "" h264-opus.mkv $u live/lossy$l 8554; judge "mediamtx, $l% of UDP lost" h264-opus.mkv $? tx.log anysync lossy; noted tx.log
+      to "" $2.mkv $u live/lossy-$2-$l 8554; judge "mediamtx, $2, $l% of UDP lost" $2.mkv $? tx.log anysync lossy; noted tx.log
       sudo tc qdisc del dev lo root
     done
     # the server goes away and comes back

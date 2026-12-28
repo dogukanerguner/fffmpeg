@@ -3,6 +3,7 @@ name = "fffmpeg-aac"
 description = "FFFmpeg: Native AAC-LC encoder"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

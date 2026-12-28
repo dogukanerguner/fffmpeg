@@ -3,6 +3,7 @@ name = "fffmpeg-audio"
 description = "FFFmpeg: FLAC codec and container, Ogg, MP3 and ADTS containers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

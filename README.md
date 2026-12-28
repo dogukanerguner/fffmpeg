@@ -335,6 +335,42 @@ without gaps, and sound and picture as far apart as there.
 **Missing**: SRTP, serving players (RTSP output listens to nobody), seeking, MP4A-LATM and other payload formats. These
 are refused with an error or left out with a warning.
 
+#### WHIP (WebRTC) output
+
+`-f whip https://server/path/whip` publishes to a WebRTC server (RFC 9725), whose viewers see the stream in a browser
+without the seconds of HLS:
+
+```
+fffmpeg -re -i in.mp4 -c:v libx264 -preset veryfast -g 60 -c:a libopus -f whip -authorization TOKEN https://server/live/whip
+```
+
+H.264 and Opus, one stream of each at most; other codecs are refused. WebRTC has no B pictures: libx264 and libfffh264
+get `-bf 0` unless you say otherwise, and a copied stream that has some is refused. A key picture is made when the server
+asks for one (with `-c copy` the next one has to do), and packets that the server misses are sent again. Some servers take
+no profile but baseline: `-profile:v baseline`.
+
+| option | meaning |
+|---|---|
+| `authorization` | token for the server (`Authorization: Bearer`); never shown in logs. `user:password@` in the URL works, too |
+| `handshake_timeout` | milliseconds for finding the way and the DTLS handshake, default 10000 |
+| `rtp_history` | so many packets of each stream can be sent again, 64 to 2048, default 512 |
+| `pkt_size` | largest packet, default 1200 bytes |
+| `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
+| `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
+| `reconnect 1` | come back when the server was away, as for `rtmp://` |
+
+and those of `https://` (`ca_file`, `tls_verify`, `headers`, `timeout`).
+
+The media is encrypted (DTLS 1.2, SRTP with AES-GCM or AES-CM/HMAC-SHA1), and the server's certificate has to be the one
+that its answer names. ICE, SRTP, the certificates and the session are implemented here from the RFCs and checked with
+their test vectors; the state machine of DTLS is that of the crate `dimpl`. WHIP is part of the feature `network` and
+relies on `ring` for its cryptography, as TLS does here: that crate has parts in C and assembly.
+
+Checked in CI (`scripts/whip-servers.sh`) @@CI@@
+
+**Missing**: STUN and TURN servers and ICE over TCP (the server has to be reachable by UDP), trickle ICE and ICE restarts,
+RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and AV1, simulcast, and receiving (WHEP).
+
 #### Icecast output
 
 `-f mp3 icecast://source:password@host:8000/live.mp3`, and `ogg`, `adts` and other formats without a length:
@@ -757,8 +793,8 @@ This list is long on purpose.
 **Missing entirely**
 
 * Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
-  input and output, `icecast://` for output (see the sections above). Everything else is missing: no SRTP, `rist://`,
-  WebRTC (WHIP), no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
+  input and output, `icecast://` and `-f whip` (WebRTC) for output (see the sections above). Everything else is missing: no
+  SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);

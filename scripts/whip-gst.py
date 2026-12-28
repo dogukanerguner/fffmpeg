@@ -4,6 +4,7 @@
 whip-gst.py PORT OUT.mkv
 
 Writes what arrives (H.264 and Opus) to a file until the session is deleted."""
+import faulthandler
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -16,9 +17,11 @@ gi.require_version("GstSdp", "1.0")
 from gi.repository import GLib, Gst, GstSdp, GstWebRTC  # noqa: E402
 
 Gst.init(None)
+faulthandler.enable()
 pipe = Gst.parse_launch(f"webrtcbin name=w bundle-policy=max-bundle latency=200 matroskamux name=m ! filesink location={sys.argv[2]}")
 peer = pipe.get_by_name("w")
-answer, gathered = [], threading.Event()
+# (what these hold must live as long as the replies that point into them)
+promises, gathered = [], threading.Event()
 loop = GLib.MainLoop()
 
 
@@ -55,6 +58,7 @@ pipe.get_bus().connect("message", on_message)
 
 def wait(name, *args):
     p = Gst.Promise.new()
+    promises.append(p)
     peer.emit(name, *args, p)
     p.wait()
     return p.get_reply()
@@ -70,8 +74,7 @@ class Http(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        _, sdp = GstSdp.SDPMessage.new()
-        GstSdp.sdp_message_parse_buffer(self.rfile.read(int(self.headers["Content-Length"])), sdp)
+        _, sdp = GstSdp.SDPMessage.new_from_text(self.rfile.read(int(self.headers["Content-Length"])).decode())
         pipe.set_state(Gst.State.PLAYING)
         offer = GstWebRTC.WebRTCSessionDescription.new(GstWebRTC.WebRTCSDPType.OFFER, sdp)
         wait("set-remote-description", offer)

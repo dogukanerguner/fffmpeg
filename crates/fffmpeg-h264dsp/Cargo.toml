@@ -3,6 +3,7 @@ name = "fffmpeg-h264dsp"
 description = "FFFmpeg: H.264 pixel kernels (inverse transforms, motion compensation, weighted prediction, deblocking) with NEON, SSE2, SSSE3 and AVX2 implementations"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

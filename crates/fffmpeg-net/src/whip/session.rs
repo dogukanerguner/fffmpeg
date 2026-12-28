@@ -293,7 +293,7 @@ impl Session {
             match (kind, first & 31) {
                 (205, 1) if one.len() >= 12 => {
                     let ssrc = u32::from_be_bytes([one[8], one[9], one[10], one[11]]);
-                    for lost in one[12..].chunks_exact(4) {
+                    for lost in one[12..].as_chunks::<4>().0 {
                         let (seq, more) =
                             (u16::from_be_bytes([lost[0], lost[1]]), u16::from_be_bytes([lost[2], lost[3]]));
                         self.again(ssrc, seq, now, out);

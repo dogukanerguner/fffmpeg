@@ -96,7 +96,7 @@ struct Message<'a> {
 impl<'a> Message<'a> {
     fn parse(b: &'a [u8]) -> Option<Message<'a>> {
         let len = u16::from_be_bytes([*b.get(2)?, *b.get(3)?]) as usize;
-        if b[0] & 0xc0 != 0 || b.len() != len + 20 || len % 4 != 0 || b[4..8] != COOKIE.to_be_bytes() {
+        if b[0] & 0xc0 != 0 || b.len() != len + 20 || !len.is_multiple_of(4) || b[4..8] != COOKIE.to_be_bytes() {
             return None;
         }
         let mut m = Message {

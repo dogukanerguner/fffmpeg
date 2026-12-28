@@ -7,8 +7,8 @@ FF=$(cd "$1" && pwd)/fffmpeg.exe; FP=$(cd "$1" && pwd)/fffprobe.exe
 W=$(mktemp -d); cd "$W" || exit 2
 fail=0
 for i in 1 2 3; do gh release download -R bluenviron/mediamtx -p '*windows_amd64.zip' -O m.zip --clobber && break; sleep 20; done
-unzip -q m.zip -d m || { echo "FAIL: no MediaMTX"; exit 1; }
-printf 'logLevel: debug\nrtspTransports: [tcp]\nrtmp: no\nhls: no\nsrt: no\nwebrtcAddress: :8889\npaths:\n  all_others:\n' > c.yml
+7z x -om m.zip > /dev/null || { echo "FAIL: no MediaMTX"; exit 1; }
+printf 'logLevel: debug\nrtspTransports: [tcp]\nrtmp: no\nhls: no\nsrt: no\nmoq: no\nwebrtcAddress: :8889\npaths:\n  all_others:\n' > c.yml
 m/mediamtx.exe c.yml > server.log 2>&1 & m=$!
 sleep 5; grep -m1 MediaMTX server.log
 "$FF" -v error -y -f lavfi -i testsrc2=s=1280x720:r=30:d=14 -f lavfi -i sine=1000:r=48000:d=14 -c:v libx264 -preset veryfast -b:v 4M -bf 0 -g 30 -c:a libopus s.mkv || exit 2

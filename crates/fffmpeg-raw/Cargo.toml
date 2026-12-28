@@ -3,6 +3,7 @@ name = "fffmpeg-raw"
 description = "FFFmpeg: Raw video codec, YUV4MPEG2 and raw video containers"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

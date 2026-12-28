@@ -28,7 +28,7 @@ fn request(s: &mut TcpStream) -> (String, String) {
             let len = head
                 .lines()
                 .filter_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
-            if body.len() >= len.last().unwrap_or(0) {
+            if body.len() >= len.max().unwrap_or(0) {
                 return (format!("{head}\r\n"), body.to_string());
             }
         }
@@ -38,8 +38,11 @@ fn request(s: &mut TcpStream) -> (String, String) {
     }
 }
 
+/// The heads of the requests, the offer, what came, and whether the end was announced.
+type Seen = (Vec<String>, String, Vec<Vec<u8>>, bool);
+
 /// A server that is made of the same parts; `active`: it begins the handshake.
-fn server(active: bool) -> (String, std::thread::JoinHandle<(Vec<String>, String, Vec<Vec<u8>>, bool)>) {
+fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}/live/whip", http.local_addr().unwrap());
     let run = move || {
@@ -289,8 +292,9 @@ fn handshake_with_openssl() {
         let text = format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
         assert!(ready, "client {client}, {profile}: {why:?}\n{text}");
         let hex: String = s.material.iter().map(|b| format!("{b:02X}")).collect();
-        let exported = text.lines().filter_map(|l| l.split_once("Keying material:")).map(|(_, k)| k.trim().to_string());
-        assert_eq!(exported.last().as_deref(), Some(&hex[..]), "client {client}, {profile}\n{text}");
+        let mut exported =
+            text.lines().filter_map(|l| l.split_once("Keying material:")).map(|(_, k)| k.trim().to_string());
+        assert_eq!(exported.next_back().as_deref(), Some(&hex[..]), "client {client}, {profile}\n{text}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
