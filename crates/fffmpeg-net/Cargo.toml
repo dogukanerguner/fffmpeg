@@ -26,3 +26,7 @@ sockets = ["dep:socket2", "dep:getrandom", "dep:ghash"]
 [[example]]
 name = "rawsend"
 required-features = ["sockets"]
+
+[[example]]
+name = "waits"
+required-features = ["sockets"]
