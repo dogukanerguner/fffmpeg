@@ -558,7 +558,10 @@ Two encoders are left out of the prebuilt binaries on every platform:
   differences are in the section on `libfffh264`), prints a warning that says so, and `-encoders`
   lists the name as "accepted name, served by …". On macOS the hardware encoder
   (`-c:v h264_videotoolbox`) needs far less CPU time; releases up to 0.4.0 used it there when no encoder was named.
-  `-c:v libx265` is served by the hardware HEVC encoder on macOS.
+* **HEVC encoding is Apple's hardware encoder, or nothing.** On macOS `-c:v libx265` and `-c:v hevc` run
+  `hevc_videotoolbox` with constant quality (`libx265` with a warning): 1.28 and 1.77 times the size of x265's default on
+  two test clips, at 0.5 dB less and 2.6 dB more. On Linux and Windows both names are an error (`Unknown encoder`): there is no HEVC
+  encoder in this project.
 
 Other CPU architectures (32-bit x86 and ARM, RISC-V, ...) and other operating systems (the BSDs,
 Android) have no prebuilt binary; build from source there.
