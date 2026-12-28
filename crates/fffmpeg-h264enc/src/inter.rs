@@ -658,6 +658,25 @@ impl<'a> MbEnc<'a> {
         f.refs[1][0].col.scaled(f.st.g.mb_w, self.mbx, self.mby, d)
     }
 
+    /// SATD of both chroma planes for one vector into list 0 reference `r`. The prediction is
+    /// made in the reconstruction planes.
+    fn chroma_satd(&mut self, at: [usize; 4], r: usize, mv: Mv) -> u32 {
+        let f = self.f;
+        self.mc_chroma_block(at, (f.refs[0][r], mv), None);
+        if let Some(w) = f.wp.get(r) {
+            self.weight_block::<CHROMA>(at, w);
+        }
+        let [x, y, w, h] = at.map(|v| v / 2);
+        // SAFETY: the block is inside the macroblock.
+        [1, 2]
+            .iter()
+            .map(|&k| unsafe {
+                let (src, rec) = (self.src[k].add(y * self.ssc + x), self.rec[k].add(y * self.rsc + x));
+                pixel::satd(src, self.ssc, rec, self.rsc, w, h)
+            })
+            .sum()
+    }
+
     /// Search one partition in one reference picture of `list`.
     fn search_part(&mut self, list: usize, part: u8, i: usize, r: usize, mvp: Mv, cands: &[Mv]) -> (Mv, u32) {
         let f = self.f;
@@ -685,7 +704,28 @@ impl<'a> MbEnc<'a> {
             lo,
             hi,
         };
-        me.search(p.me, p.me_range, cands, p.subme)
+        let found = me.search(p.me, p.me_range, cands, p.subme);
+        if !(p.chroma_me && p.subme > 0 && self.rd && f.slice_type == SLICE_P) {
+            return found;
+        }
+        // Chroma has a say in the last step and in the cost.
+        let at = [x4 * 4, y4 * 4, w4 * 4, h4 * 4];
+        let (from, luma) = found;
+        let mut best = (from, luma + self.chroma_satd(at, r, from));
+        for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
+            let v = [from[0] + dx, from[1] + dy];
+            if (0..2).any(|k| (v[k] as i32) < lo[k] || v[k] as i32 > hi[k]) {
+                continue;
+            }
+            let c = me.cost_at(v);
+            if c < best.1 {
+                let c = c + self.chroma_satd(at, r, v);
+                if c < best.1 {
+                    best = (v, c);
+                }
+            }
+        }
+        best
     }
 
     pub(crate) fn encode_p(&mut self, md: &mut MbData) {
@@ -902,8 +942,8 @@ impl<'a> MbEnc<'a> {
 
     /// Rate-distortion cost of the macroblock as it is coded now: squared error plus
     /// lambda times the bits of its syntax elements (estimated with the context
-    /// states the picture started with).
-    fn rd_cost(&mut self, md: &MbData) -> u64 {
+    /// states so far).
+    pub(crate) fn rd_cost(&mut self, md: &MbData) -> u64 {
         let f = self.f;
         // SAFETY: the macroblock is inside all planes.
         let d = unsafe {
@@ -911,7 +951,7 @@ impl<'a> MbEnc<'a> {
                 + pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, 8, 8)
                 + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, 8, 8)
         };
-        let mut c = CabacCost::new(f.ctx);
+        let mut c = CabacCost::new(&self.live.states);
         let mut cs = CabacMbState::default();
         write_mb_cabac(&mut c, f.st, md, self.mbx, self.mby, &f.env, 0, &mut cs);
         ((d as u64) << 8) + ((self.lambda2 as u64 * c.bits as u64) >> 4)
@@ -953,30 +993,54 @@ impl<'a> MbEnc<'a> {
                 }
             }
         } else {
-            let mut bi = (u64::MAX, best, class, false);
+            // What has been tried, by cost: 0 is skipping, 1 intra coding, 2 and up the inter
+            // candidates.
+            let mut trials = [(u64::MAX, 0usize, false); 8];
+            let mut n = 0;
+            if win.0 != u64::MAX {
+                (trials[0], n) = ((win.0, win.1 as usize, false), 1);
+            }
             let near = best.cost.saturating_add(best.cost / self.f.p.rd_near);
             for k in 0..cands.n {
-                let (m, class) = (cands.m[k], cands.class[k]);
-                if m.cost > near {
-                    continue;
-                }
-                let (j, t8) = self.rd_inter(md, &m, class, pskip);
-                if j < bi.0 {
-                    bi = (j, m, class, t8);
+                if cands.m[k].cost <= near {
+                    let m = cands.m[k];
+                    let (j, t8) = self.rd_inter(md, &m, cands.class[k], pskip);
+                    trials[n] = (j, k + 2, t8);
+                    n += 1;
                 }
             }
+            let trials = &mut trials[..n];
+            trials.sort_by_key(|t| t.0);
             // (Whole-sample vectors stay so: the planes between the samples do not exist then.)
-            if level >= 3 && self.f.p.subme > 0 && bi.2 == INTER && bi.0 < win.0.saturating_add(win.0 / 16) {
-                self.refine_rd(md, &mut bi, pskip);
+            if level >= 3 && self.f.p.subme > 0 {
+                let least = trials[0].0;
+                if let Some(t) = trials.iter_mut().find(|t| t.1 >= 2) {
+                    let k = t.1 - 2;
+                    if cands.class[k] == INTER && t.0 < least.saturating_add(least / 16) {
+                        let mut w = (t.0, cands.m[k], INTER, t.2);
+                        self.refine_rd(md, &mut w, pskip);
+                        (t.0, cands.m[k]) = (w.0, w.1);
+                    }
+                }
+                trials.sort_by_key(|t| t.0);
             }
-            // The winner is coded again, with the better quantisation if there is one.
+            // The winner is coded again, with the better quantisation if there is one. That
+            // may decide between those that came close.
             let rdoq = std::mem::replace(&mut self.rdoq, self.f.p.trellis > 0);
-            if bi.0 <= win.0 {
-                self.enc_inter(md, &bi.1, bi.2, Some(bi.3), pskip);
-            } else if win.1 == 0 {
-                self.enc_skip(md, skip.unwrap());
-            } else {
-                let _ = self.encode_intra(md, i16, limit);
+            let limit_rd = trials[0].0 + trials[0].0 / 64;
+            let close = if rdoq { 1 } else { trials.iter().take(3).filter(|t| t.0 <= limit_rd).count() };
+            let mut win = (u64::MAX, 0);
+            for i in (0..close).rev() {
+                self.code_trial(md, cands, trials[i], (i16, limit), skip, pskip);
+                if close > 1 {
+                    let j = self.rd_cost(md);
+                    if j <= win.0 {
+                        win = (j, i);
+                    }
+                }
+            }
+            if win.1 != 0 {
+                self.code_trial(md, cands, trials[win.1], (i16, limit), skip, pskip);
             }
             self.rdoq = rdoq;
         }
@@ -984,6 +1048,25 @@ impl<'a> MbEnc<'a> {
             self.n_skip += 1;
         } else if is_intra(md.class) {
             self.n_intra += 1;
+        }
+    }
+
+    /// Code the macroblock in a way [`Self::decide_rd`] has tried.
+    fn code_trial(
+        &mut self,
+        md: &mut MbData,
+        cands: &Cands,
+        (_, what, t8): (u64, usize, bool),
+        (i16, limit): ((u8, u32), u32),
+        skip: Option<&Motion>,
+        pskip: Mv,
+    ) {
+        match (what, skip) {
+            (0, Some(m)) => self.enc_skip(md, m),
+            (0 | 1, _) => {
+                let _ = self.encode_intra(md, i16, limit);
+            }
+            _ => self.enc_inter(md, &cands.m[what - 2], cands.class[what - 2], Some(t8), pskip),
         }
     }
 

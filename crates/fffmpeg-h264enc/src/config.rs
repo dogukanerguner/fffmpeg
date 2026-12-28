@@ -147,6 +147,10 @@ pub struct Params {
     /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
     /// transform sizes; 3 also the motion vectors.
     pub rd_level: u8,
+    /// Chroma counts in the motion search of P pictures.
+    pub chroma_me: bool,
+    /// Rate estimates follow the context states through the picture.
+    pub adapt: bool,
     pub deblock: bool,
     pub deblock_alpha: i32,
     pub deblock_beta: i32,
@@ -285,7 +289,8 @@ const NO_EFFECT: [&str; 11] = [
 
 /// Parameter names of `x264-params` / `x264opts` that name one of our options, and
 /// their ffmpeg spelling.
-const X264_NAMES: [(&str, &str); 56] = [
+const X264_NAMES: [(&str, &str); 57] = [
+    ("chroma-me", "chroma-me"),
     ("nal-hrd", "nal-hrd"),
     ("filler", "filler"),
     ("vbv-init", "vbv-init"),
@@ -345,11 +350,10 @@ const X264_NAMES: [(&str, &str); 56] = [
 ];
 
 /// Parameters x264 knows and this encoder has no counterpart for.
-const X264_NO_EFFECT: [&str; 30] = [
+const X264_NO_EFFECT: [&str; 29] = [
     "annexb",
     "b-bias",
     "bluray-compat",
-    "chroma-me",
     "chromaloc",
     "constrained-intra",
     "cplxblur",
@@ -599,6 +603,8 @@ impl Params {
             fast_pskip: true,
             rd: pi >= 2,
             rd_level: [0, 0, 1, 1, 1, 2, 3, 3, 3, 3][pi],
+            chroma_me: pi >= 5,
+            adapt: pi >= 4,
             threads: 0,
             // `veryfast` looks further ahead than libx264's, which costs next to nothing, and has
             // a gentler tree in return so that still pictures do not gain too much.
@@ -634,6 +640,9 @@ impl Params {
         }
         if let Some(v) = opt(o, &["b-pyramid", "b_pyramid"]) {
             p.b_pyramid = !matches!(v, "none" | "0" | "false");
+        }
+        if let Some(v) = flag(o, &["chroma-me"])? {
+            p.chroma_me = v;
         }
         if let Some(v) = flag(o, &["weightb"])? {
             p.weightb = v;

@@ -1,14 +1,17 @@
 //! Macroblock analysis and encoding: prediction, mode decision, transform,
 //! quantisation and reconstruction. The result of a macroblock is its `MbData`
 //! record, its reconstructed samples and its entries in the neighbour arrays.
+use crate::cabac::{Live, States};
 use crate::config::Params;
 use crate::frame::{Picture, Recon};
 use crate::pixel::{self, Edge};
 use crate::state::*;
+use crate::syntax::{write_mb_cabac, CabacMbState};
 use crate::transform::*;
 use fffmpeg_h264::intra::{edge4, edge8, pred16, pred_chroma, pred_nxn};
 use fffmpeg_h264::tables::{BLK_XY, CHROMA_QP, ZIGZAG4, ZIGZAG8};
 use fffmpeg_h264dsp::Dsp;
+use std::sync::Mutex;
 
 pub const SLICE_P: u8 = 0;
 pub const SLICE_B: u8 = 1;
@@ -29,6 +32,24 @@ pub fn lambda_tab() -> &'static [u32; 52] {
         }
         t
     })
+}
+
+/// Context states for the rate estimates. Every row carries on from the second macroblock of
+/// the row above it, so they do not depend on the number of threads.
+pub struct Contexts {
+    /// What the picture starts with.
+    start: States,
+    /// By row, after its last macroblock so far and after its second (none: they stay as they
+    /// are at the start).
+    now: Vec<Mutex<States>>,
+    second: Vec<Mutex<States>>,
+}
+
+impl Contexts {
+    pub fn new(start: States, rows: usize) -> Contexts {
+        let states = || (0..rows).map(|_| Mutex::new(start)).collect();
+        Contexts { start, now: states(), second: states() }
+    }
 }
 
 /// A picture of an intra refresh.
@@ -69,10 +90,7 @@ pub struct FrameEnc<'a> {
     /// What the look-ahead vectors are multiplied by (1 when they were estimated
     /// towards the reference itself, else the display distance, signed).
     pub hint_scale: [i32; 2],
-    /// Context states the rate estimates of mode decision start from.
-    pub ctx: &'a crate::cabac::States,
-    /// What single bins cost in those states.
-    pub costs: &'a crate::cabac::BinCosts,
+    pub contexts: &'a Contexts,
     pub env: crate::syntax::SliceEnv,
     /// Implicit weights of the list 1 reference in bi-prediction, in 64ths,
     /// `[list 0 index][list 1 index]`; empty: always 32.
@@ -144,10 +162,6 @@ pub fn qparams(qp: u8, intra: bool) -> Qp {
     let shift = 15 + div6;
     Qp { m: (qp % 6) as usize, div6, shift, bias: (1u32 << shift) / if intra { 3 } else { 4 } }
 }
-
-/// Weight of one squared quantiser step of error against bits (in 1/256 bit) for
-/// rate-distortion optimised quantisation: `Qstep^2 / lambda`.
-pub(crate) const RDOQ_K: u32 = 2400;
 
 /// Saved luma state of a macroblock, to return to an earlier candidate.
 struct LumaSnap {
@@ -280,6 +294,9 @@ pub struct MbEnc<'a> {
     pub(crate) tmp: Al<[u8; 1024]>,
     /// The last column of a refresh: nothing may depend on the one to the right of it.
     last_fresh: bool,
+    /// Contexts as they are before the macroblock `at` (column, row), for rate estimates.
+    pub(crate) live: Box<Live>,
+    at: (usize, usize),
     snap: Box<LumaSnap>,
     /// Approximate cost (SATD + header bits) accumulated over the row, for statistics.
     pub cost_sum: u64,
@@ -306,6 +323,8 @@ impl<'a> MbEnc<'a> {
             rdoq: f.p.trellis > 1 || (f.p.trellis == 1 && f.p.rd_level < 2),
             tmp: Al([0; 1024]),
             last_fresh: false,
+            live: Box::new(Live::new(&f.contexts.start)),
+            at: (0, 0),
             snap: Box::new(LumaSnap {
                 px: [0; 256],
                 luma: [0; 256],
@@ -331,7 +350,7 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn quant4(&self, c: &mut [i16; 16], q: &Qp, first: usize, cat: usize) -> u32 {
         let mf = &self.f.qt.mf4[q.m];
         if self.rdoq {
-            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, self.f.costs, RDOQ_K)
+            crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, first, cat, &self.live.costs)
         } else {
             if first == 0 {
                 pixel::quant16(c, mf, q.bias, q.shift)
@@ -362,7 +381,7 @@ impl<'a> MbEnc<'a> {
         // SAFETY: same contract; `c` holds 64 values.
         unsafe { pixel::diff::<8>(src, self.ss, pred, self.rs, c.as_mut_ptr()) };
         fdct8(c);
-        if crate::rdoq::quant_rdo(c, mf, shift, &ZIGZAG8, 0, 5, self.f.costs, RDOQ_K) == 0 {
+        if crate::rdoq::quant_rdo(c, mf, shift, &ZIGZAG8, 0, 5, &self.live.costs) == 0 {
             return 0;
         }
         pixel::nonzero64(c)
@@ -399,7 +418,7 @@ impl<'a> MbEnc<'a> {
             if DC {
                 dc[b] = std::mem::take(&mut c[0]);
             }
-            if crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, DC as usize, cat, self.f.costs, RDOQ_K) != 0 {
+            if crate::rdoq::quant_rdo(c, mf, q.shift, &ZIGZAG4, DC as usize, cat, &self.live.costs) != 0 {
                 mask |= (pixel::nonzero16(c) as u64) << (16 * b);
             }
         }
@@ -414,7 +433,25 @@ impl<'a> MbEnc<'a> {
     /// Encode the macroblock at (`mbx`, `mby`). All macroblocks to the left and in the
     /// rows above (up to one past the above-right neighbour) must be finished.
     pub fn encode_mb(&mut self, mbx: usize, mby: usize) {
+        let (cx, w) = (self.f.contexts, self.f.st.g.mb_w);
+        let adapt = !cx.now.is_empty();
+        if adapt && self.at != (mbx, mby) {
+            // A row starts, or another worker coded what is to the left.
+            let from = if mbx > 0 { &cx.now[mby] } else { &cx.second[mby - 1] };
+            *self.live = Live::new(&from.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         self.decide_mb(mbx, mby);
+        if adapt {
+            let st = self.f.st;
+            let md = st.mb.at(mby * w + mbx);
+            write_mb_cabac(&mut *self.live, st, md, mbx, mby, &self.f.env, 0, &mut CabacMbState::default());
+            let to = |v: &[Mutex<States>]| *v[mby].lock().unwrap_or_else(|e| e.into_inner()) = self.live.states;
+            if mbx == 1.min(w - 1) {
+                to(&cx.second);
+            }
+            to(&cx.now);
+            self.at = (mbx + 1, mby);
+        }
         if let Some(rows) = self.f.rows {
             rows.add(mby, rough_size(self.md()));
         }
@@ -476,6 +513,9 @@ impl<'a> MbEnc<'a> {
     /// Returns the cost, or `None` when nothing was encoded.
     pub(crate) fn encode_intra(&mut self, md: &mut MbData, (m16, c16): (u8, u32), limit: u32) -> Option<u32> {
         let p = self.f.p;
+        if self.rd && p.rd_level >= 2 {
+            return self.encode_intra_rd(md, (m16, c16));
+        }
         if c16 >= limit && !(p.i4x4 || p.i8x8) {
             return None;
         }
@@ -522,6 +562,135 @@ impl<'a> MbEnc<'a> {
         md.cbp = (md.cbp & 15) | (cc << 4);
         self.finish_intra(md);
         Some(best.1)
+    }
+
+    /// As [`Self::encode_intra`], but the three ways compete by rate-distortion cost.
+    fn encode_intra_rd(&mut self, md: &mut MbData, (m16, c16): (u8, u32)) -> Option<u32> {
+        let p = self.f.p;
+        self.enc_i16(md, m16);
+        let cmode = self.chroma_decide();
+        md.chroma_mode = cmode;
+        let (has_top, has_left) = (self.mby > 0, self.mbx > 0);
+        // SAFETY: the macroblock's chroma blocks and their available neighbours are inside the planes.
+        unsafe {
+            pred_chroma(self.rec[1], self.rsc as isize, cmode, has_top, has_left);
+            pred_chroma(self.rec[2], self.rsc as isize, cmode, has_top, has_left);
+        }
+        let cc = self.enc_chroma(md, true) << 4;
+        let mbi = self.f.st.g.mb(self.mbx, self.mby);
+        let dcf = self.f.st.dcf.get(mbi);
+        md.cbp = (md.cbp & 15) | cc;
+        (md.class, md.t8x8) = (I16X16, false);
+        self.finish_intra(md);
+        let mut best = (I16X16, c16, self.rd_cost(md));
+        for class in [I8X8, I4X4] {
+            if !(if class == I8X8 { p.i8x8 && !self.last_fresh } else { p.i4x4 }) {
+                continue;
+            }
+            let kept = best.0 != I16X16;
+            if kept {
+                self.snapshot(md);
+            }
+            // Far worse by SATD is worse.
+            let limit = best.1 + best.1 / 4;
+            let cost = if class == I8X8 { self.enc_i8x8(md, limit) } else { self.enc_i4x4(md, limit) };
+            if let Some(c) = cost {
+                md.cbp = (md.cbp & 15) | cc;
+                (md.class, md.t8x8) = (class, class == I8X8);
+                self.finish_intra(md);
+                let j = self.rd_cost(md);
+                if j < best.2 {
+                    best = (class, c, j);
+                    continue;
+                }
+            }
+            if kept {
+                self.restore(md);
+            }
+        }
+        if best.0 == I16X16 {
+            self.enc_i16(md, m16);
+            self.f.st.dcf.set(mbi, dcf);
+        }
+        md.cbp = (md.cbp & 15) | cc;
+        (md.class, md.t8x8) = (best.0, best.0 == I8X8);
+        self.finish_intra(md);
+        Some(best.1)
+    }
+
+    /// The rate-distortion cost of an intra block with levels `lv`, `mode_bits` (in 1/256 bit)
+    /// for its mode, and its reconstruction in place.
+    ///
+    /// # Safety
+    /// `x`, `y` in units of `N` samples must be inside the macroblock.
+    unsafe fn rd_block<const N: usize>(&self, x: usize, y: usize, lv: &[i16], nz: u32, mode_bits: u32) -> u64 {
+        // SAFETY: guaranteed by the caller.
+        let d = unsafe {
+            pixel::ssd(
+                self.src[0].add(y * N * self.ss + x * N),
+                self.ss,
+                self.rec[0].add(y * N * self.rs + x * N),
+                self.rs,
+                N,
+                N,
+            )
+        };
+        let costs = &self.live.costs;
+        let mut c = crate::cabac::StaticCost { costs, bits: mode_bits };
+        if nz != 0 {
+            crate::syntax::cabac_block(&mut c, if N == 4 { 2 } else { 5 }, lv);
+        }
+        if N == 4 {
+            // Whether the block is coded: the middle of its contexts.
+            let k = (nz != 0) as usize;
+            c.bits += (costs[94][k] + costs[95][k]) / 2;
+        }
+        ((d as u64) << 8) + ((self.lambda2 as u64 * c.bits as u64) >> 4)
+    }
+
+    /// Do the modes of an intra block compete by rate-distortion cost? What a key picture
+    /// gains lasts for the pictures after it.
+    fn modes_rd(&self) -> bool {
+        self.rd && (self.f.p.rd_level >= 3 || self.f.p.rd_level == 2 && self.f.slice_type == SLICE_I)
+    }
+
+    /// The mode of an intra block with the least rate-distortion cost among the three with the
+    /// lowest `costs` (SATD), and that cost; its prediction is left in place. `pm` is the mode
+    /// the neighbours predict, `predict(to, mode)` makes a prediction.
+    ///
+    /// # Safety
+    /// The block at `x`, `y` (in units of `N` samples) must be inside the macroblock.
+    unsafe fn best_mode<const N: usize, P: Fn(*mut u8, i8)>(
+        &self,
+        (x, y): (usize, usize),
+        mut costs: [u32; 9],
+        pm: i8,
+        q: Qp,
+        predict: P,
+    ) -> (i8, u32) {
+        // SAFETY: guaranteed by the caller.
+        let dst = unsafe { self.rec[0].add(y * N * self.rs + x * N) };
+        let least = costs.iter().copied().min().unwrap_or(0);
+        let mut win = (u64::MAX, (2, u32::MAX));
+        let mut lv = [0i16; 64];
+        for _ in 0..3 {
+            let m = (0..9).min_by_key(|&m| costs[m]).unwrap_or(2);
+            let c = std::mem::replace(&mut costs[m], u32::MAX);
+            if c > least + least / 4 {
+                break;
+            }
+            predict(dst, m as i8);
+            let nz = if N == 4 { self.tq_rec4(x, y, q, &mut lv[..16]) } else { self.tq_rec8(x, y, q, &mut lv) };
+            let flag = self.live.costs[68];
+            let mode_bits = if m as i8 == pm { flag[1] } else { flag[0] + 3 * 256 };
+            // SAFETY: guaranteed by the caller.
+            let j = unsafe { self.rd_block::<N>(x, y, &lv[..N * N], nz, mode_bits) };
+            if j < win.0 {
+                win = (j, (m as i8, c));
+            }
+        }
+        predict(dst, win.1 .0);
+        win.1
     }
 
     fn snapshot(&mut self, md: &MbData) {
@@ -768,6 +937,7 @@ impl<'a> MbEnc<'a> {
         let q = qparams(self.qp, true);
         let lambda = self.lambda;
         let fast = f.p.subme <= 1;
+        let modes_rd = self.modes_rd();
         let mut cost = lambda * 4;
         let mut cbp = 0u8;
         let w4 = g.mb_w * 4;
@@ -783,6 +953,7 @@ impl<'a> MbEnc<'a> {
             let pm = if ma < 0 || mb < 0 { 2 } else { ma.min(mb) };
             let mut best = (2i8, u32::MAX);
             let mut best_px = [0u8; 16];
+            let mut all = [u32::MAX; 9];
             // SAFETY: the block and its available neighbours are inside the planes; the
             // scratch buffer holds a 4x4 block.
             unsafe {
@@ -810,6 +981,7 @@ impl<'a> MbEnc<'a> {
                         pred_nxn::<4>(tmp, 4, mode as u8, &e, top, left);
                         pixel::satd4(src, self.ss, tmp, 4)
                     } + lambda * if mode == pm { 1 } else { 4 };
+                    all[mode as usize] = c;
                     if c < best.1 {
                         best = (mode, c);
                         if mode >= 3 {
@@ -817,7 +989,11 @@ impl<'a> MbEnc<'a> {
                         }
                     }
                 }
-                if best.0 < 3 {
+                if modes_rd {
+                    best = self.best_mode::<4, _>((x, y), all, pm, q, |to, m| {
+                        pred_nxn::<4>(to, self.rs as isize, m as u8, &e, top, left)
+                    });
+                } else if best.0 < 3 {
                     pred_nxn::<4>(dst, self.rs as isize, best.0 as u8, &e, top, left);
                 } else {
                     pixel::copy(dst, self.rs, best_px.as_ptr(), 4, 4, 4);
@@ -854,6 +1030,7 @@ impl<'a> MbEnc<'a> {
         let q = qparams(self.qp, true);
         let lambda = self.lambda;
         let fast = f.p.subme <= 1;
+        let modes_rd = self.modes_rd();
         let mut cost = lambda * 4;
         let mut cbp = 0u8;
         for b in 0..4 {
@@ -871,6 +1048,7 @@ impl<'a> MbEnc<'a> {
             let pm = if ma < 0 || mb < 0 { 2 } else { ma.min(mb) };
             let mut best = (2i8, u32::MAX);
             let mut best_px = [0u8; 64];
+            let mut all = [u32::MAX; 9];
             // SAFETY: the block and its available neighbours are inside the planes; the
             // scratch buffer holds an 8x8 block.
             unsafe {
@@ -895,6 +1073,7 @@ impl<'a> MbEnc<'a> {
                         pred_nxn::<8>(tmp, 8, mode as u8, &e, top, left);
                         pixel::satd(src, self.ss, tmp, 8, 8, 8)
                     } + lambda * if mode == pm { 1 } else { 4 };
+                    all[mode as usize] = c;
                     if c < best.1 {
                         best = (mode, c);
                         if mode >= 3 {
@@ -902,7 +1081,11 @@ impl<'a> MbEnc<'a> {
                         }
                     }
                 }
-                if best.0 < 3 {
+                if modes_rd {
+                    best = self.best_mode::<8, _>((x, y), all, pm, q, |to, m| {
+                        pred_nxn::<8>(to, self.rs as isize, m as u8, &e, top, left)
+                    });
+                } else if best.0 < 3 {
                     pred_nxn::<8>(dst, self.rs as isize, best.0 as u8, &e, top, left);
                 } else {
                     pixel::copy(dst, self.rs, best_px.as_ptr(), 8, 8, 8);

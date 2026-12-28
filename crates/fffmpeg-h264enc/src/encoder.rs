@@ -7,7 +7,7 @@ use crate::decide::{Decider, Group, InFrame};
 use crate::frame::{Picture, Plane, Recon};
 use crate::headers::{self, Sei, SliceHeader};
 use crate::lookahead::{self, Est, LowRes};
-use crate::mbenc::{FrameEnc, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
+use crate::mbenc::{Contexts, FrameEnc, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
 use crate::par;
 use crate::ratecontrol::{FirstPass, RateCtl};
 use crate::slice;
@@ -854,27 +854,26 @@ impl H264Encoder {
     /// the pictures, which must not refer to each other.
     fn analyse(&mut self, jobs: &mut [Job]) {
         let t0 = std::time::Instant::now();
-        let ctxs: Vec<crate::cabac::States> = jobs
+        let rows = if self.p.adapt { self.p.mb_h } else { 0 };
+        let contexts: Vec<Contexts> = jobs
             .iter()
             .map(|j| match &j.ctx {
                 // Rate estimates start from where an earlier picture of this type ended.
-                Some(c) => **c,
+                Some(c) => Contexts::new(**c, rows),
                 None => {
                     let mut c = [0u8; crate::cabac::NUM_CTX];
                     let variant = if j.slice_type == SLICE_I { 0 } else { 1 };
                     crate::cabac::init_states(&mut c, variant, j.hdr.qp);
-                    c
+                    Contexts::new(c, rows)
                 }
             })
             .collect();
-        let costs: Vec<crate::cabac::BinCosts> = ctxs.iter().map(crate::cabac::bin_costs).collect();
         let stats: Vec<[AtomicU64; 3]> = jobs.iter().map(|_| Default::default()).collect();
         {
             let fes: Vec<FrameEnc> = jobs
                 .iter()
-                .zip(&ctxs)
-                .zip(&costs)
-                .map(|((j, ctx), costs)| {
+                .zip(&contexts)
+                .map(|(j, contexts)| {
                     let scaled = j.hint_scale != [1; 2];
                     FrameEnc {
                         p: &self.p,
@@ -895,8 +894,7 @@ impl H264Encoder {
                             j.hint.as_ref().filter(|_| j.slice_type == SLICE_B).map(|e| &e.mv[scaled as usize ^ 1][..]),
                         ],
                         hint_scale: j.hint_scale,
-                        ctx,
-                        costs,
+                        contexts,
                         weights: if self.p.weightb && j.slice_type == SLICE_B {
                             let w = |a: &Arc<Recon>, b: &Arc<Recon>| implicit_weight(j.rec.poc, a.poc, b.poc);
                             j.l0.iter().map(|a| j.l1.iter().map(|b| w(a, b)).collect()).collect()

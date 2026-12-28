@@ -140,6 +140,34 @@ impl MeBlock<'_> {
         d + self.mv_cost(mx, my)
     }
 
+    /// SATD plus vector cost at one vector.
+    pub fn cost_at(&self, mv: [i16; 2]) -> u32 {
+        let [mx, my] = mv.map(|v| v as i32);
+        #[cfg(target_arch = "x86_64")]
+        if crate::pixel_avx2::available() {
+            /// # Safety
+            /// [`crate::pixel_avx2::available`] must hold.
+            #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+            unsafe fn go(m: &MeBlock, mx: i32, my: i32) -> u32 {
+                type K = crate::pixel_avx2::Avx2;
+                match (m.w, m.h) {
+                    (16, 16) => m.cost_sub::<K, 16, 16>(mx, my, true),
+                    (16, 8) => m.cost_sub::<K, 16, 8>(mx, my, true),
+                    (8, 16) => m.cost_sub::<K, 8, 16>(mx, my, true),
+                    _ => m.cost_sub::<K, 8, 8>(mx, my, true),
+                }
+            }
+            // SAFETY: the processor has the features.
+            return unsafe { go(self, mx, my) };
+        }
+        match (self.w, self.h) {
+            (16, 16) => self.cost_sub::<Base, 16, 16>(mx, my, true),
+            (16, 8) => self.cost_sub::<Base, 16, 8>(mx, my, true),
+            (8, 16) => self.cost_sub::<Base, 8, 16>(mx, my, true),
+            _ => self.cost_sub::<Base, 8, 8>(mx, my, true),
+        }
+    }
+
     /// Search starting from the predictor and `cands` (quarter-sample vectors).
     /// Returns the best vector and its cost (SATD + motion vector bits * lambda).
     pub fn search(&self, method: MeMethod, range: i32, cands: &[[i16; 2]], subme: u8) -> ([i16; 2], u32) {
