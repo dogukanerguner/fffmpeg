@@ -312,7 +312,7 @@ fn channel_ranges(frame: &mut VideoFrame) -> [(i32, i32); 4] {
         for (p, c) in [(0usize, 1usize), (1, 2), (2, 0), (3, 3)] {
             let Some(pl) = frame.planes.get(p) else { continue };
             let row = 2 * frame.width;
-            let v = (0..frame.height).flat_map(|y| pl.data[y * pl.stride..][..row].chunks_exact(2));
+            let v = (0..frame.height).flat_map(|y| pl.data[y * pl.stride..][..row].as_chunks::<2>().0.iter());
             let v = v.map(|b| u16::from_le_bytes([b[0], b[1]]) as i32);
             out[c] = v.fold((max, 0), |(lo, hi), v| (lo.min(v), hi.max(v)));
         }

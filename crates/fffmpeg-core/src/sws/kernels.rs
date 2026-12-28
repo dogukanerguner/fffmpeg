@@ -1178,6 +1178,11 @@ impl Ramp {
         }
     }
 
+    /// The ramp that is exactly 0 at `black`, as swscale has it for one byte per pixel.
+    pub fn unshifted(&self, black: i32) -> Ramp {
+        Ramp::new(self.frac, 32768 - black * (65536 + self.frac as i32), self.shift)
+    }
+
     /// The result of the ramp at `i`.
     #[inline(always)]
     fn at(i: i32, frac: i32, add: i32) -> i32 {

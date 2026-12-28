@@ -263,7 +263,8 @@ pub(crate) fn enlarged_frame(src: &VideoFrame, n: usize) -> VideoFrame {
 /// The pixels of a frame with four bytes each.
 pub(crate) fn pixels(f: &VideoFrame) -> Vec<[u8; 4]> {
     let p = &f.planes[0];
-    let row = |y: usize| p.data[y * p.stride..][..f.width * 4].chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]);
+    let row =
+        |y: usize| p.data[y * p.stride..][..f.width * 4].as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]);
     (0..f.height).flat_map(row).collect()
 }
 

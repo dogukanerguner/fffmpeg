@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- **GIF files are ffmpeg's by default**: the same decoded pictures (its fixed palette, ordered dither or error diffusion, whichever
+  ffmpeg takes for the input) and the same size within 0.1 %. Before, every picture got a palette of its own, and files were
+  1.5 to 2.6 times as large as ffmpeg's. `-gifflags` works. For a palette made for the pictures use `palettegen` and
+  `paletteuse`, as with ffmpeg.
+- APNG: only the rectangle that changed is written (a third of the size for a test pattern of which a part moves), and `-plays`
+  is 1 unless given, as in ffmpeg; animations used to repeat for ever.
+- TIFF: PackBits is the default, YUV pictures are stored as YUV (before: uncompressed RGB, twice ffmpeg's size), `-compression_algo
+  lzw`, `-dpi`, palettes, the pixel aspect ratio; YCbCr files are read.
+- FFV1 reads and writes `gray10le`, `gray12le`, `yuva420p10le`, `yuva422p10le`, `yuva444p10le`, `gbrp10le`, `gbrp12le`,
+  `gbrap10le` and `gbrap12le`; such files were refused.
+- Pixel formats `rgb8` and `bgr8`, with ffmpeg's dithers; `format=pal8` gives ffmpeg's palette and pixels.
+- `colorkey` and `colorhold` work with 16 bits on deep pictures, as ffmpeg's do.
+- RGB to `gray16le` and `yuv444p16le` gives ffmpeg's samples (they were up to 246 too low), and `framerate` with 10 and 12 bits
+  those of ffmpeg's `framerate` (up to 4 off).
+
 ## 0.6.0 — 2026-12-29
 
 - `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it

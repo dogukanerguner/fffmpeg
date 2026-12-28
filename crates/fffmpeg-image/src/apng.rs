@@ -237,7 +237,7 @@ struct ApngMuxer {
 }
 
 pub(crate) fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
-    let plays = opts.get_parsed::<i64>("plays")?.unwrap_or(0).clamp(0, u32::MAX as i64) as u32;
+    let plays = opts.get_parsed::<i64>("plays")?.unwrap_or(1).clamp(0, u32::MAX as i64) as u32;
     let final_delay = match opts.get("final_delay") {
         Some(s) => Some(
             Rational::parse(s.trim())
@@ -427,8 +427,9 @@ mod tests {
             pending: None,
             last_delay: 0,
         };
+        let mut enc = png::ApngEncoder::new(Default::default());
         for (i, f) in fr.iter().enumerate() {
-            let mut p = Packet::new(0, png::encode(f, &Default::default()).unwrap());
+            let mut p = Packet::new(0, enc.encode(f).unwrap());
             p.time_base = Rational::new(1, 20);
             p.pts = Some(i as i64);
             p.duration = 1;
@@ -492,6 +493,28 @@ mod tests {
         // a plain PNG is not an APNG
         let plain = png::encode(&test_frame(PixelFormat::Rgb24, 8, 8), &Default::default()).unwrap();
         assert_eq!(probe(&ProbeData { buf: &plain, filename: "x.png" }), 0);
+    }
+
+    #[test]
+    fn only_the_changed_rectangle_is_written() {
+        for (fmt, bpp) in [(PixelFormat::Rgb24, 3), (PixelFormat::Rgba64le, 8), (PixelFormat::Gray8, 1)] {
+            let base = test_frame(fmt, 40, 30);
+            let stride = base.planes[0].stride;
+            let mut dot = base.clone();
+            dot.planes[0].data[7 * stride + 5 * bpp] ^= 1;
+            dot.planes[0].data[20 * stride + 11 * bpp + bpp - 1] ^= 1;
+            let mut enc = png::ApngEncoder::new(Default::default());
+            let mut area = |f: &VideoFrame| {
+                let data = enc.encode(f).unwrap();
+                let p = png::parse(&data, false).unwrap();
+                p.fctl.map(|c| (c.x, c.y, p.hdr.width, p.hdr.height, c.dispose, c.blend))
+            };
+            assert_eq!(area(&base), None);
+            assert_eq!(area(&dot), Some((5, 7, 7, 14, 0, 0)), "{fmt}");
+            assert_eq!(area(&dot), Some((0, 0, 1, 1, 0, 0)));
+            // another size starts anew
+            assert_eq!(area(&test_frame(fmt, 41, 30)), None);
+        }
     }
 
     #[test]

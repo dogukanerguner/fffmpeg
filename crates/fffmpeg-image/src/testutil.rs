@@ -42,6 +42,16 @@ pub(crate) fn test_frame(fmt: PixelFormat, w: usize, h: usize) -> VideoFrame {
                 ]);
             }
         }
+        _ if d.planes > 1 => {
+            for (p, plane) in f.planes.iter_mut().enumerate().take(d.planes as usize) {
+                let (n, stride) = (fmt.plane_row_bytes(p, w), plane.stride);
+                for (y, row) in plane.data.chunks_mut(stride).enumerate() {
+                    for (x, v) in row[..n].iter_mut().enumerate() {
+                        *v = (x * (p + 2) + y * 3) as u8 ^ (rnd() % 8) as u8;
+                    }
+                }
+            }
+        }
         _ => {
             let comps = d.components as usize;
             let wide = d.depth > 8;

@@ -51,6 +51,10 @@ pub enum PixelFormat {
     Bgr0,
     Rgb48le,
     Rgba64le,
+    /// One byte per pixel: three bits of red (the highest), three of green, two of blue.
+    Rgb8,
+    /// The same with blue in the highest bits.
+    Bgr8,
     // planar RGB (plane order G, B, R [, A])
     Gbrp,
     Gbrap,
@@ -142,6 +146,8 @@ impl PixelFormat {
             Bgr0,
             Rgb48le,
             Rgba64le,
+            Rgb8,
+            Bgr8,
             Gbrp,
             Gbrap,
             Gbrp10le,
@@ -217,6 +223,8 @@ impl PixelFormat {
             Gbrap10le => d("gbrap10le", PlanarRgb, 4, 4, 10, 0, 0, true, 40),
             Gbrp12le => d("gbrp12le", PlanarRgb, 3, 3, 12, 0, 0, false, 36),
             Gbrap12le => d("gbrap12le", PlanarRgb, 4, 4, 12, 0, 0, true, 48),
+            Rgb8 => d("rgb8", PackedRgb, 1, 3, 3, 0, 0, false, 8),
+            Bgr8 => d("bgr8", PackedRgb, 1, 3, 3, 0, 0, false, 8),
             Pal8 => d("pal8", Palette, 2, 4, 8, 0, 0, true, 8),
             MonoWhite => d("monow", Mono, 1, 1, 1, 0, 0, false, 1),
             MonoBlack => d("monob", Mono, 1, 1, 1, 0, 0, false, 1),

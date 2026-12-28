@@ -14,7 +14,6 @@ r2-fc-adelay-mix  # native AAC decoder: single samples off by one 16-bit step
 r2-fc-pip  # native AAC decoder: single samples off by one 16-bit step
 r2-flv-keyframe-index  # ffmpeg's datasize and lastkeyframelocation leave out the index
 r2-hls-from-fmp4  # ours keeps the tags inside the fMP4 segments
-r2-img-tiff  # ffmpeg stores YUV in TIFF, ours RGB
 r2-rc-wav-two-audio  # ffmpeg prints more lines about its threads
 r2-ss-noacc-0_5  # -noaccurate_seek landing at the start keeps the AAC priming
 r2-ss-webm  # Opus after a seek: 48 samples less
@@ -38,7 +37,6 @@ r3-gif-pal-floyd  # another palette than ffmpeg's
 r3-gif-pal-heck  # another palette than ffmpeg's
 r3-gif-pal-none  # another palette than ffmpeg's
 r3-gif-pal-sierra  # another palette than ffmpeg's
-r3-gif-text-free  # another palette than ffmpeg's: 27.98 dB from its GIF
 r3-ms-bitplane  # ffmpeg takes the neighbours of the first column from outside the picture
 r3-ms-siti  # ffmpeg prints another summary, of no frames, before it starts
 r3-sum-framecrc-aac  # the copy of ADTS AAC is listed without its headers, in ticks of the sample rate
@@ -60,6 +58,12 @@ r5-voc-pcm_alaw-6  # ffmpeg cuts six-channel samples in its VOC reader and loses
 r5-voc-pcm_mulaw-6  # ffmpeg cuts six-channel samples in its VOC reader and loses some
 r5-voc-pcm_s16le-6  # ffmpeg cuts six-channel samples in its VOC reader and loses some
 r5-voc-pcm_u8-6  # ffmpeg cuts six-channel samples in its VOC reader and loses some
+r6-af-speech-link  # in the last half-wave ffmpeg fades to a gain it takes from left-over data
+r6-chromakey-10  # ffmpeg takes the neighbours of the first row from outside the picture
+r6-crop-exact-10  # with 10 bits ffmpeg begins in the middle of a chroma sample
+r6-levels-10  # with 10 bits ffmpeg subtracts a black point 64 times too large
+r6-seek2any-mkv  # after the seek the first pictures have other decode times than ffmpeg's
+r7-gif-full  # `scale=out_range=pc` writes full range YUV here, and it is that which is dithered
 rc-map-missing-optional  # default audio of Matroska: Vorbis here, AC-3 in an ffmpeg without libvorbis
 thumb-image-to-webp-q  # this ffmpeg has no libwebp
 thumb-webp  # this ffmpeg has no libwebp
@@ -68,8 +72,3 @@ tools-recipe-start-at-zero  # with -copyts -start_at_zero ffmpeg's first video t
 tools-recipe-webm-two-pass  # no VP9 encoder
 tools-ytdlp-split-chapter  # length of the chapter text track after a cut
 web-webm-vp9  # no VP9 encoder
-r6-af-speech-link  # in the last half-wave ffmpeg fades to a gain it takes from left-over data
-r6-chromakey-10  # ffmpeg takes the neighbours of the first row from outside the picture
-r6-crop-exact-10  # with 10 bits ffmpeg begins in the middle of a chroma sample
-r6-levels-10  # with 10 bits ffmpeg subtracts a black point 64 times too large
-r6-seek2any-mkv  # after the seek the first pictures have other decode times than ffmpeg's
