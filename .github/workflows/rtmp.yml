@@ -50,18 +50,22 @@ jobs:
         protocol: ${{ fromJSON(inputs.protocols || '["rtmp", "srt", "rtsp", "rtp"]') }}
     name: ${{ matrix.protocol }}
     runs-on: ubuntu-latest
-    # (installing can take 20 minutes when the package mirror is slow)
-    timeout-minutes: 90
+    # (Installing can take 20 minutes when the package mirror is slow. The steps have limits of their own: a job
+    # that runs out of time counts as cancelled, whatever continue-on-error says.)
+    timeout-minutes: 120
     # A run started by hand reports in its summary; only a pull request turns red.
     continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y ffmpeg srt-tools
+      - timeout-minutes: 25
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg srt-tools
       - if: matrix.protocol == 'rtsp' || matrix.protocol == 'rtp'
+        timeout-minutes: 25
         run: sudo apt-get install -y python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
       - if: matrix.protocol == 'rtp'
+        timeout-minutes: 15
         run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y icecast2 gstreamer1.0-tools gstreamer1.0-rtsp && (sudo systemctl stop icecast2 || true)
       - run: cargo build --release -p fffmpeg --bin fffmpeg
       - name: Servers

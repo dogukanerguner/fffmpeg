@@ -248,6 +248,8 @@ Y
     to "publishing to mediamtx, no transport given" "$FF" $f.mkv $u live/any
     to "publishing to mediamtx with a password" "$FF" $f.mkv "rtsp://camera:dummypassword@127.0.0.1:8554" closed -v verbose
     grep -o "authentication: .*" tx.log | sort -u
+    # (the same stream for a puller that does not guess times)
+    PULL="$FF -rtsp_transport tcp" to "the same pulled by us" "$FF" $f.mkv "rtsp://camera:dummypassword@127.0.0.1:8554" closed
     to "publishing to mediamtx, rtsps" "$FF" $f.mkv "rtsps://localhost:8322" live/tls -ca_file ca.crt
     apart true; FROM=rtsp://10.77.0.1:8554; GO=apart
     PULL="$FF -rtsp_transport udp_multicast" to "pulling from mediamtx by multicast" "$FF" $f.mkv $u live/group

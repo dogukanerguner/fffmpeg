@@ -43,10 +43,11 @@ for kind in "va":
         run = run[:-4]  # (-t cuts in decoding order: with B pictures some of the last are missing)
     same = sum(1 for i, (_, h) in enumerate(run) if start + i < len(s) and s[start + i][1] == h)
     known = sum(1 for _, h in run if h in at)
-    holes = sum(1 for a, b in zip(run, run[1:]) if not 0.4 * step < b[0] - a[0] < 1.6 * step)
+    where = [f"{i + 1}: {(b[0] - a[0]) * 1000:.0f} ms" for i, (a, b) in enumerate(zip(run, run[1:])) if not 0.4 * step < b[0] - a[0] < 1.6 * step]
+    holes = len(where)
     # (at the end: ffmpeg starts without the clock of the sender and jumps later)
     delay[kind] = next((t - s[at[h]][0] for t, h in reversed(run) if h in at), 0)
-    say.append(f"{kind} {len(g)} ({known if lossy else same} right, from {start}, {holes} holes)")
+    say.append(f"{kind} {len(g)} ({known if lossy else same} right, from {start}, {holes} holes{' at ' * (holes > 0)}{', '.join(where[:5])})")
     if len(g) < (secs - 1.5) / step * (0.5 if lossy else 1):
         bad.append(f"{kind}: too few")
     if not lossy and (same != len(run) or holes > ("hole" in sys.argv) or first > (70 if kind == "v" else 2)):
