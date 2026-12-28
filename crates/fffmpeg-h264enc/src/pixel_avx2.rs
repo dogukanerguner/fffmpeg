@@ -8,7 +8,7 @@
 //! The same SATD with AVX-512 was measured and left out: the encoder got 1 % slower with it
 //! on two generations of Xeon and 1 % faster on Zen 5.
 use crate::frame::Plane;
-use crate::pixel::{Kernels, Quant};
+use crate::pixel::{Edge, Kernels, Quant};
 use core::arch::x86_64::*;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -57,6 +57,17 @@ unsafe fn wide16(p: *const u8) -> __m256i {
     unsafe { _mm256_cvtepu8_epi16(_mm_loadu_si128(p as *const __m128i)) }
 }
 
+/// The second horizontal butterfly joins neighbouring lanes. Its outputs `a + b` and `a - b`
+/// have absolute values that add up to twice the larger one of `|a|` and `|b|`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn larger(u: __m256i, v: __m256i) -> __m256i {
+    let (u, v) = (_mm256_abs_epi16(u), _mm256_abs_epi16(v));
+    let a = _mm256_blend_epi16::<0xaa>(u, _mm256_slli_epi32::<16>(v));
+    let b = _mm256_blend_epi16::<0xaa>(_mm256_srli_epi32::<16>(u), v);
+    _mm256_max_epi16(a, b)
+}
+
 /// `scalar::satd` (halved sum of absolute 4x4 Hadamard coefficients) of `h` rows. `src`
 /// and `pred` return the samples of row `y` as [`rows`] lays them out for width `W`.
 #[inline]
@@ -68,14 +79,6 @@ fn satd_rows<const W: usize>(h: usize, src: impl Fn(usize) -> __m256i, pred: imp
     let ss = _mm256_set1_epi8(1);
     let k = if W == 16 { _mm256_blend_epi32::<0xf0>(ss, sd) } else { _mm256_blend_epi32::<0xcc>(ss, sd) };
     let row = |y: usize| _mm256_sub_epi16(_mm256_maddubs_epi16(src(y), k), _mm256_maddubs_epi16(pred(y), k));
-    // The second one joins neighbouring lanes. Its outputs `a + b` and `a - b` have
-    // absolute values that add up to twice the larger one of `|a|` and `|b|`.
-    let last = |u: __m256i, v: __m256i| {
-        let (u, v) = (_mm256_abs_epi16(u), _mm256_abs_epi16(v));
-        let a = _mm256_blend_epi16::<0xaa>(u, _mm256_slli_epi32::<16>(v));
-        let b = _mm256_blend_epi16::<0xaa>(_mm256_srli_epi32::<16>(u), v);
-        _mm256_max_epi16(a, b)
-    };
     let mut acc = _mm256_setzero_si256();
     // Two groups of four rows at once when the block is 8 wide.
     let step = if W == 16 { 4 } else { 8 };
@@ -84,8 +87,8 @@ fn satd_rows<const W: usize>(h: usize, src: impl Fn(usize) -> __m256i, pred: imp
         let (s01, d01) = (_mm256_add_epi16(d[0], d[1]), _mm256_sub_epi16(d[0], d[1]));
         let (s23, d23) = (_mm256_add_epi16(d[2], d[3]), _mm256_sub_epi16(d[2], d[3]));
         // A lane is at most 8 * 255, the sums over 16 rows at most 8 * 8 * 255.
-        acc = _mm256_add_epi16(acc, last(_mm256_add_epi16(s01, s23), _mm256_sub_epi16(s01, s23)));
-        acc = _mm256_add_epi16(acc, last(_mm256_add_epi16(d01, d23), _mm256_sub_epi16(d01, d23)));
+        acc = _mm256_add_epi16(acc, larger(_mm256_add_epi16(s01, s23), _mm256_sub_epi16(s01, s23)));
+        acc = _mm256_add_epi16(acc, larger(_mm256_add_epi16(d01, d23), _mm256_sub_epi16(d01, d23)));
     }
     hsum32(fold128(_mm256_madd_epi16(acc, _mm256_set1_epi16(1))))
 }
@@ -270,6 +273,137 @@ impl Kernels for Avx2 {
         // SAFETY: same contract; the caller has checked for AVX2.
         unsafe { satd_avg_n::<W>(src, ss, a, b, ps, h) }
     }
+}
+
+/// `scalar::alive_quads`.
+///
+/// # Safety
+/// AVX2 is available; both blocks are valid for 16 rows of 16 samples.
+#[target_feature(enable = "avx2")]
+pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize, limit: [i16; 3]) -> u8 {
+    let core = |d: [__m256i; 4]| {
+        let (a, b) = (_mm256_add_epi16(d[0], d[3]), _mm256_sub_epi16(d[0], d[3]));
+        let (e, f) = (_mm256_add_epi16(d[1], d[2]), _mm256_sub_epi16(d[1], d[2]));
+        [
+            _mm256_add_epi16(a, e),
+            _mm256_add_epi16(_mm256_add_epi16(b, b), f),
+            _mm256_sub_epi16(a, e),
+            _mm256_sub_epi16(b, _mm256_add_epi16(f, f)),
+        ]
+    };
+    // Limits along a column of coefficients, with an even and an odd row frequency.
+    let l = |a: i16, b: i16| _mm256_set1_epi32((b as i32) << 16 | a as i32);
+    let limits = [l(limit[0], limit[1]), l(limit[1], limit[2])];
+    let mut out = 0;
+    for half in 0..2 {
+        let mut any = _mm256_setzero_si256();
+        for y in [8 * half, 8 * half + 4] {
+            // SAFETY: sixteen samples of each of the rows are readable per the caller.
+            let row =
+                |k: usize| unsafe { _mm256_sub_epi16(wide16(src.add((y + k) * ss)), wide16(pred.add((y + k) * ps))) };
+            let r = core([row(0), row(1), row(2), row(3)]);
+            // Transpose the four blocks: register `k` gets the columns `k`.
+            let (t0, t1) = (_mm256_unpacklo_epi16(r[0], r[1]), _mm256_unpackhi_epi16(r[0], r[1]));
+            let (t2, t3) = (_mm256_unpacklo_epi16(r[2], r[3]), _mm256_unpackhi_epi16(r[2], r[3]));
+            let (u0, u1) = (_mm256_unpacklo_epi32(t0, t2), _mm256_unpackhi_epi32(t0, t2));
+            let (v0, v1) = (_mm256_unpacklo_epi32(t1, t3), _mm256_unpackhi_epi32(t1, t3));
+            let c = core([
+                _mm256_unpacklo_epi64(u0, v0),
+                _mm256_unpackhi_epi64(u0, v0),
+                _mm256_unpacklo_epi64(u1, v1),
+                _mm256_unpackhi_epi64(u1, v1),
+            ]);
+            let even = _mm256_max_epi16(_mm256_abs_epi16(c[0]), _mm256_abs_epi16(c[2]));
+            let odd = _mm256_max_epi16(_mm256_abs_epi16(c[1]), _mm256_abs_epi16(c[3]));
+            any = _mm256_or_si256(any, _mm256_cmpgt_epi16(even, limits[0]));
+            any = _mm256_or_si256(any, _mm256_cmpgt_epi16(odd, limits[1]));
+        }
+        let m = _mm256_movemask_epi8(any) as u32;
+        out |= ((m & 0xffff != 0) as u8 | ((m >> 16 != 0) as u8) << 1) << (2 * half);
+    }
+    out
+}
+
+/// `scalar::satd_intra`.
+///
+/// # Safety
+/// AVX2 is available; `src` is valid for `N` (4, 8 or 16) rows of `N` samples.
+#[target_feature(enable = "avx2")]
+pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) -> [u32; 4] {
+    // Each half of a register is about two blocks side by side: the halves are two pairs in a
+    // row of a wide block and two rows of a narrow one (a single block is there four times,
+    // so that everything counts as often). A row starts with the first butterfly:
+    // sums of neighbours in the lower four lanes, differences in the upper ones.
+    let ones = _mm256_set1_epi16(1);
+    let k = _mm256_blend_epi32::<0xcc>(_mm256_set1_epi8(1), _mm256_set1_epi16(0xff01_u16 as i16));
+    let row = |p: *const u8, stride: usize, y: usize| {
+        // SAFETY: `N` samples of the rows `y` and, for `N` 8, `y + 4` are readable.
+        let v = unsafe {
+            if N == 16 {
+                let v = _mm_loadu_si128(p.add(y * stride) as *const __m128i);
+                _mm256_permute4x64_epi64::<0x50>(_mm256_castsi128_si256(v))
+            } else if N == 8 {
+                rows::<8>(p, stride, y)
+            } else {
+                _mm256_set1_epi32((p.add(y * stride) as *const i32).read_unaligned())
+            }
+        };
+        _mm256_maddubs_epi16(v, k)
+    };
+    // The second butterfly: all coefficients of a row, in two registers.
+    let alternate = _mm256_set1_epi32(0xffff_0001_u32 as i32);
+    let both = |v: __m256i| [_mm256_madd_epi16(v, ones), _mm256_madd_epi16(v, alternate)];
+    // Four times the transform of the samples above are the coefficients of the first row of
+    // the vertical prediction, and those on the left the first column of the horizontal one.
+    let t = both(_mm256_slli_epi16::<2>(row(e.top.as_ptr(), 0, 0)));
+    let zero = _mm256_setzero_si256();
+    let t_ac = _mm256_blend_epi32::<0x33>(t[0], zero);
+    let dc = _mm256_blend_epi32::<0xcc>(_mm256_set1_epi32(16 * e.dc as i32), zero);
+    let corner = _mm256_set1_epi32(16 * e.corner as i32);
+    let mut total = zero;
+    // What the prediction changes: the sum of `|c - p| - |c|`.
+    let mut change = [zero; 4];
+    let mut add = |k: usize, c: __m256i, abs: __m256i, p: __m256i| {
+        let d = _mm256_sub_epi32(_mm256_abs_epi32(_mm256_sub_epi32(c, p)), abs);
+        change[k] = _mm256_add_epi32(change[k], d);
+    };
+    for y in (0..N).step_by(if N == 16 { 4 } else { 8 }) {
+        let left = |y: usize| {
+            let l = |k: usize| 4 * e.left[y + k] as i32;
+            let (a, b, c, d) = (l(0) + l(1), l(2) + l(3), l(0) - l(1), l(2) - l(3));
+            let (a, b, c, d) = (a + b, a - b, c + d, c - d);
+            [_mm_setr_epi32(a, a, b, b), _mm_setr_epi32(c, c, d, d)]
+        };
+        let (lo, hi) = (left(y), if N == 8 { left(y + 4) } else { left(y) });
+        let l = [_mm256_set_m128i(hi[0], lo[0]), _mm256_set_m128i(hi[1], lo[1])];
+        let d = [row(src, ss, y), row(src, ss, y + 1), row(src, ss, y + 2), row(src, ss, y + 3)];
+        let (s01, d01) = (_mm256_add_epi16(d[0], d[1]), _mm256_sub_epi16(d[0], d[1]));
+        let (s23, d23) = (_mm256_add_epi16(d[2], d[3]), _mm256_sub_epi16(d[2], d[3]));
+        let r = [
+            _mm256_add_epi16(s01, s23),
+            _mm256_sub_epi16(s01, s23),
+            _mm256_add_epi16(d01, d23),
+            _mm256_sub_epi16(d01, d23),
+        ];
+        // A lane is at most 2 * 8 * 255, the sums over 16 rows at most 8 * 8 * 255.
+        total = _mm256_add_epi16(total, _mm256_add_epi16(larger(r[0], r[1]), larger(r[2], r[3])));
+        let first = both(r[0]);
+        for i in 0..2 {
+            let abs = _mm256_abs_epi32(first[i]);
+            add(1, first[i], abs, t[i]);
+            add(3, first[i], abs, [t_ac, t[1]][i]);
+        }
+        let col = [0, 2].map(|i| _mm256_madd_epi16(_mm256_unpacklo_epi64(r[i], r[i + 1]), ones));
+        let abs = col.map(|c| _mm256_abs_epi32(c));
+        add(0, col[0], abs[0], dc);
+        add(2, col[0], abs[0], l[0]);
+        add(2, col[1], abs[1], l[1]);
+        let g = _mm256_sub_epi32(_mm256_add_epi32(l[0], t[0]), corner);
+        add(3, col[0], abs[0], _mm256_blend_epi32::<0x33>(l[0], g));
+        add(3, col[1], abs[1], l[1]);
+    }
+    let total = hsum32(fold128(_mm256_madd_epi16(total, ones))) as i32;
+    change.map(|c| (total + (hsum32(fold128(c)) as i32 >> 1)) as u32 >> if N == 4 { 2 } else { 0 })
 }
 
 #[inline]

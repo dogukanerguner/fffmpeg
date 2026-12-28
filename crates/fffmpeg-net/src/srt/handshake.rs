@@ -1,22 +1,25 @@
-//! Making a connection as a caller or as a listener (draft-sharabayko-srt-01, sections 3.2.1
-//! and 4.3.1).
+//! Making a connection as a caller, as a listener or by rendezvous (draft-sharabayko-srt-01,
+//! sections 3.2.1 and 4.3).
 use super::crypto::{hmac, random, KeyError, Keys};
-use super::options::{shown, Mode, SrtOptions};
+use super::options::{shown, Crypto, Mode, SrtOptions};
 use super::packet::{self, be32, control, Control, Packet};
 use crate::log::{verbose, warning};
 use fffmpeg_core::io::interrupted;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
-/// What we say we are: the features of this version without the optional ones.
-const VERSION: u32 = 0x01_05_00;
+/// What we say we are: the features of this version without the optional ones. (libsrt 1.5.4
+/// cannot read the AES-GCM packets of a peer that claims to be older.)
+const VERSION: u32 = 0x01_05_04;
 /// Older peers shake hands in another way.
 const OLDEST: u32 = 0x01_03_00;
 const MAGIC: u16 = 0x4a17;
 const INDUCTION: u32 = 1;
-const CONCLUSION: u32 = 0xffff_ffff;
+pub const CONCLUSION: u32 = 0xffff_ffff;
+const WAVEAHAND: u32 = 0;
+const AGREEMENT: u32 = 0xffff_fffe;
 /// A handshake is repeated this often until it is answered.
 const REPEAT: Duration = Duration::from_millis(250);
 
@@ -41,6 +44,7 @@ pub mod flag {
 
 mod reject {
     pub const ROGUE: u32 = 1004;
+    pub const BACKLOG: u32 = 1005;
     pub const VERSION: u32 = 1008;
     pub const BADSECRET: u32 = 1010;
     pub const UNSECURE: u32 = 1011;
@@ -48,11 +52,16 @@ mod reject {
     pub const CONGESTION: u32 = 1013;
     pub const FILTER: u32 = 1014;
     pub const GROUP: u32 = 1015;
+    pub const CRYPTO: u32 = 1017;
 }
 
 /// Instead of the keys, a KMRSP can hold one word that says what is wrong.
 const KM_NOSECRET: u32 = 3;
 const KM_BADSECRET: u32 = 4;
+const KM_BADCRYPTO: u32 = 5;
+
+/// Kind and contents.
+type Extensions = Vec<(u16, Vec<u8>)>;
 
 #[derive(Debug, PartialEq)]
 struct Handshake {
@@ -65,7 +74,7 @@ struct Handshake {
     kind: u32,
     id: u32,
     cookie: u32,
-    extensions: Vec<(u16, Vec<u8>)>,
+    extensions: Extensions,
 }
 
 impl Handshake {
@@ -138,10 +147,7 @@ impl Handshake {
 
 /// Texts travel as words with the bytes the other way round.
 fn swap_words(text: &[u8]) -> Vec<u8> {
-    let mut b = text.to_vec();
-    b.resize(b.len().next_multiple_of(4), 0);
-    b.chunks_exact_mut(4).for_each(|w| w.reverse());
-    b
+    (0..text.len().next_multiple_of(4)).map(|i| text.get(i ^ 3).copied().unwrap_or(0)).collect()
 }
 
 fn read_text(body: &[u8]) -> String {
@@ -185,8 +191,9 @@ impl Hello {
 
 /// A connection that has just been made.
 pub struct Connected {
-    pub socket: UdpSocket,
     pub peer: SocketAddr,
+    /// `None`: the socket is connected to the peer.
+    pub to: Option<SocketAddr>,
     /// Zero of our timestamps.
     pub start: Instant,
     pub own_id: u32,
@@ -200,7 +207,7 @@ pub struct Connected {
     pub keys: Option<Keys>,
     pub peer_window: u32,
     pub peer_flags: u32,
-    /// The listener's last word, for a caller that asks again.
+    /// The last word of the handshake, for a peer that asks again.
     pub answer: Option<Vec<u8>>,
 }
 
@@ -219,6 +226,7 @@ fn refused(name: &str, code: u32) -> io::Error {
         1013 => (PermissionDenied, "it uses another congestion control (file mode)"),
         1014 => (PermissionDenied, "it wants a packet filter"),
         1015 => (PermissionDenied, "it wants a connection group"),
+        1017 => (PermissionDenied, "the two sides want different ciphers (cryptomode)"),
         // The codes for access control follow HTTP.
         1400 | 2400 => (PermissionDenied, "the stream id is not understood"),
         1401 | 2401 => (PermissionDenied, "not authorised (stream id)"),
@@ -260,7 +268,11 @@ fn random_u32() -> io::Result<u32> {
     random().map(u32::from_le_bytes)
 }
 
-pub fn establish(url: &str, o: &SrtOptions) -> io::Result<Option<Connected>> {
+/// The first connection, the socket, and what takes more callers.
+type Established = (Connected, UdpSocket, Option<Listener>);
+
+/// `None`: the program was asked to stop.
+pub fn establish(url: &str, o: &SrtOptions) -> io::Result<Option<Established>> {
     let name = shown(url);
     let host = if o.host.is_empty() { "0.0.0.0" } else { &o.host };
     let mut all: Vec<SocketAddr> =
@@ -271,6 +283,7 @@ pub fn establish(url: &str, o: &SrtOptions) -> io::Result<Option<Connected>> {
     match o.mode {
         Mode::Caller => call(name, o, addr),
         Mode::Listener => listen(name, o, addr),
+        Mode::Rendezvous => meet(name, o, addr),
     }
 }
 
@@ -291,11 +304,63 @@ fn incoming(b: &[u8]) -> Option<(Control<'_>, Handshake)> {
     }
 }
 
-fn call(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Connected>> {
+/// The extensions of a request, and the keys in them if there is a passphrase.
+fn request(o: &SrtOptions, advertised: u16) -> io::Result<(Extensions, Option<Keys>)> {
+    let mut extensions = vec![(extension::HSREQ, hello(o, o.rcv_latency, o.peer_latency))];
+    let Some(p) = &o.passphrase else { return Ok((extensions, None)) };
+    let advertised = match advertised {
+        n @ 2..=4 => n as usize * 8,
+        _ => 16,
+    };
+    let k = Keys::generate(o.key_len.unwrap_or(advertised), o.crypto == Some(Crypto::Gcm))?;
+    extensions.push((extension::KMREQ, k.message(p)));
+    Ok((extensions, Some(k)))
+}
+
+/// Look at the answer to our request (HSRSP, KMRSP). An error is final.
+fn accept(name: &str, o: &SrtOptions, h: &Handshake, encrypted: bool) -> io::Result<Hello> {
+    let Some(hello) = h.get(extension::HSRSP).and_then(Hello::read) else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name}: the peer's handshake is incomplete")));
+    };
+    if hello.version < o.min_version {
+        return Err(refused(name, reject::VERSION));
+    }
+    if hello.flags & flag::STREAM != 0 {
+        return Err(refused(name, reject::MESSAGEAPI));
+    }
+    let trouble = match (encrypted, h.get(extension::KMRSP)) {
+        (true, Some(a)) if a.len() > 4 => None,
+        (true, Some(a)) if be32(a, 0) == KM_BADSECRET => Some(reject::BADSECRET),
+        (true, Some(a)) if be32(a, 0) == KM_BADCRYPTO => Some(reject::CRYPTO),
+        (true, _) => Some(reject::UNSECURE),
+        (false, Some(a)) if !a.is_empty() => Some(reject::UNSECURE),
+        (false, _) => None,
+    };
+    if let Some(code) = trouble {
+        if o.enforced_encryption {
+            return Err(refused(name, code));
+        }
+        warning!("{name}: connected, but the peer cannot read what we send ({})", refused(name, code));
+    }
+    Ok(hello)
+}
+
+fn too_late(name: &str, limit: Duration, unreachable: bool) -> io::Error {
+    let why = if unreachable { "nobody listens there" } else { "no answer" };
+    io::Error::new(io::ErrorKind::TimedOut, format!("{name}: could not connect within {limit:?}: {why}"))
+}
+
+fn too_old(name: &str) -> io::Error {
+    let text = format!("{name}: the peer speaks an old version of SRT (before 1.3) or UDT, which is not supported");
+    io::Error::new(io::ErrorKind::Unsupported, text)
+}
+
+fn call(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Established>> {
     let s = socket(name, o, &addr)?;
     s.connect(&addr.into()).map_err(|e| error(name, "could not set the peer", e))?;
     let s: UdpSocket = s.into();
-    s.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let wait = Duration::from_millis(50);
+    super::set_wait(&s, wait)?;
     let start = Instant::now();
     let own_id = random_u32()? >> 2 | 1;
     let isn = random_u32()? >> 1;
@@ -310,9 +375,7 @@ fn call(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Conne
                 return Ok(None);
             }
             if start.elapsed() >= o.connect_timeout {
-                let why = if unreachable { "nobody listens there" } else { "no answer" };
-                let text = format!("{name}: could not connect within {:?}: {why}", o.connect_timeout);
-                return Err(io::Error::new(io::ErrorKind::TimedOut, text));
+                return Err(too_late(name, o.connect_timeout, unreachable));
             }
             if Instant::now() >= next {
                 let time = start.elapsed().as_micros() as u32;
@@ -321,7 +384,7 @@ fn call(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Conne
                     _ => next = Instant::now() + REPEAT,
                 }
             }
-            let n = match s.recv(&mut buf) {
+            let (n, _) = match super::receive(&s, &mut buf, wait) {
                 Ok(n) => n,
                 Err(e) if silent(&e) => {
                     unreachable |= e.kind() == io::ErrorKind::ConnectionRefused;
@@ -346,59 +409,30 @@ fn call(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Conne
     (first.version, first.extension, first.isn) = (4, 2, isn);
     let Some((induction, ..)) = ask(&first, 0)? else { return Ok(None) };
     if induction.version != 5 || induction.extension != MAGIC {
-        let text = format!("{name}: the peer speaks an old version of SRT (before 1.3) or UDT, which is not supported");
-        return Err(io::Error::new(io::ErrorKind::Unsupported, text));
+        return Err(too_old(name));
     }
 
     let mut second = Handshake::new(CONCLUSION, own_id, o);
     (second.isn, second.cookie, second.extension) = (isn, induction.cookie, 1);
-    second.extensions.push((extension::HSREQ, hello(o, o.rcv_latency, o.peer_latency)));
-    let mut keys = None;
-    if let Some(p) = &o.passphrase {
-        let advertised = match induction.encryption {
-            n @ 2..=4 => n as usize * 8,
-            _ => 16,
-        };
-        let k = Keys::generate(o.key_len.unwrap_or(advertised))?;
+    let keys;
+    (second.extensions, keys) = request(o, induction.encryption)?;
+    if let Some(k) = &keys {
         second.encryption = (k.key_len() / 8) as u16;
         second.extension |= 2;
-        second.extensions.push((extension::KMREQ, k.message(p)));
-        keys = Some(k);
     }
     if !o.stream_id.is_empty() {
         second.extension |= 4;
         second.extensions.push((extension::STREAM_ID, swap_words(o.stream_id.as_bytes())));
     }
     let Some((h, at, time)) = ask(&second, 0)? else { return Ok(None) };
-    let Some(hello) = h.get(extension::HSRSP).and_then(Hello::read) else {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{name}: the peer's handshake is incomplete")));
-    };
-    if hello.version < o.min_version {
-        return Err(refused(name, reject::VERSION));
-    }
-    if hello.flags & flag::STREAM != 0 {
-        return Err(refused(name, reject::MESSAGEAPI));
-    }
-    let answer = h.get(extension::KMRSP);
-    let trouble = match (keys.is_some(), answer) {
-        (true, Some(a)) if a.len() > 4 => None,
-        (true, Some(a)) if be32(a, 0) == KM_BADSECRET => Some(reject::BADSECRET),
-        (true, _) => Some(reject::UNSECURE),
-        (false, Some(a)) if !a.is_empty() => Some(reject::UNSECURE),
-        (false, _) => None,
-    };
-    if let Some(code) = trouble {
-        if o.enforced_encryption {
-            // It believes to be connected.
-            let time = start.elapsed().as_micros() as u32;
-            let _ = s.send(&packet::control(control::SHUTDOWN, 0, 0, time, h.id, &[]));
-            return Err(refused(name, code));
-        }
-        warning!("{name}: connected, but the peer cannot read what we send ({})", refused(name, code));
-    }
-    Ok(Some(Connected {
-        socket: s,
+    let hello = accept(name, o, &h, keys.is_some()).inspect_err(|_| {
+        // It believes to be connected.
+        let time = start.elapsed().as_micros() as u32;
+        let _ = s.send(&packet::control(control::SHUTDOWN, 0, 0, time, h.id, &[]));
+    })?;
+    let c = Connected {
         peer: addr,
+        to: None,
         start,
         own_id,
         peer_id: h.id,
@@ -411,7 +445,8 @@ fn call(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Conne
         peer_window: h.window,
         peer_flags: hello.flags,
         answer: None,
-    }))
+    };
+    Ok(Some((c, s, None)))
 }
 
 /// What a listener makes of a caller's conclusion: its answer, or why not.
@@ -420,7 +455,7 @@ struct Terms {
     rcv_latency: Duration,
     peer_latency: Duration,
     keys: Option<Keys>,
-    extensions: Vec<(u16, Vec<u8>)>,
+    extensions: Extensions,
 }
 
 fn agree(name: &str, o: &SrtOptions, h: &Handshake) -> Result<Terms, u32> {
@@ -453,6 +488,7 @@ fn agree(name: &str, o: &SrtOptions, h: &Handshake) -> Result<Terms, u32> {
         (Some(m), Some(p)) => {
             let mut k = Keys::default();
             match k.read(m, p) {
+                Ok(()) if o.crypto.is_some_and(|c| (c == Crypto::Gcm) != k.gcm) => return Err(reject::CRYPTO),
                 Ok(()) => (keys, km) = (Some(k), Some(m.to_vec())),
                 Err(_) if o.enforced_encryption => return Err(reject::BADSECRET),
                 Err(e) => {
@@ -470,82 +506,267 @@ fn agree(name: &str, o: &SrtOptions, h: &Handshake) -> Result<Terms, u32> {
     Ok(Terms { hello, rcv_latency, peer_latency, keys, extensions })
 }
 
-fn listen(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Connected>> {
-    let s = socket(name, o, &addr)?;
-    s.bind(&addr.into()).map_err(|e| error(name, &format!("could not listen on {addr}"), e))?;
-    let s: UdpSocket = s.into();
-    s.set_read_timeout(Some(Duration::from_millis(100)))?;
-    verbose!("{name}: waiting for a caller");
-    let start = Instant::now();
-    let own_id = random_u32()? >> 2 | 1;
-    let secret = random::<20>()?;
-    let mut buf = [0u8; 2048];
-    loop {
-        if interrupted() {
-            return Ok(None);
-        }
-        if o.listen_timeout.is_some_and(|t| start.elapsed() >= t) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name}: nobody called in time")));
-        }
-        let (n, from) = match s.recv_from(&mut buf) {
-            Ok(r) => r,
-            Err(e) if silent(&e) => continue,
-            Err(e) => return Err(error(name, "could not receive", e)),
-        };
-        let Some((c, h)) = incoming(&buf[..n]).filter(|(c, _)| c.to == 0 || c.to == own_id) else { continue };
+/// The end that waits. It keeps nothing about callers it has not accepted.
+pub struct Listener {
+    name: String,
+    options: SrtOptions,
+    start: Instant,
+    id: u32,
+    secret: [u8; 20],
+}
+
+impl Listener {
+    fn new(name: &str, o: &SrtOptions) -> io::Result<Listener> {
+        let id = random_u32()? >> 2 | 1;
+        Ok(Listener { name: name.into(), options: o.clone(), start: Instant::now(), id, secret: random()? })
+    }
+
+    /// Look at a datagram that belongs to no connection and answer it. Returns a new
+    /// connection, unless there is no room (`full`).
+    pub fn hear(&self, s: &UdpSocket, b: &[u8], from: SocketAddr, full: bool) -> io::Result<Option<Connected>> {
+        let (name, o) = (&self.name[..], &self.options);
+        let Some((c, h)) = incoming(b).filter(|(c, _)| c.to == 0 || c.to == self.id) else { return Ok(None) };
         // The cookie proves that the caller gets what is sent to its address.
-        let cookie = |minutes: u64| be32(&hmac(&secret, format!("{from} {minutes}").as_bytes()), 0);
-        let minutes = start.elapsed().as_secs() / 60;
-        let time = start.elapsed().as_micros() as u32;
-        let caller = h.id;
-        let send = |h: &Handshake| {
-            let p = packet::control(control::HANDSHAKE, 0, 0, time, caller, &h.write(&from));
+        let cookie = |minutes: u64| be32(&hmac(&self.secret, format!("{from} {minutes}").as_bytes()), 0);
+        let minutes = self.start.elapsed().as_secs() / 60;
+        let send = |h_: &Handshake, start: Instant| {
+            let time = start.elapsed().as_micros() as u32;
+            let p = packet::control(control::HANDSHAKE, 0, 0, time, h.id, &h_.write(&from));
             s.send_to(&p, from).map(|_| p)
         };
-        let mut reply = Handshake::new(h.kind, own_id, o);
+        let mut reply = Handshake::new(h.kind, self.id, o);
         reply.isn = h.isn;
         if h.kind == INDUCTION {
             reply.cookie = cookie(minutes);
             reply.extension = MAGIC;
             reply.encryption = o.key_len.filter(|_| o.passphrase.is_some()).unwrap_or(0) as u16 / 8;
-            let _ = send(&reply);
-            continue;
+            let _ = send(&reply, self.start);
+            return Ok(None);
         }
         let known = [minutes, minutes.saturating_sub(1)].into_iter().any(|m| cookie(m) == h.cookie);
         if h.kind != CONCLUSION || !known {
-            continue;
+            return Ok(None);
         }
-        let terms = if h.version == 5 { agree(name, o, &h) } else { Err(reject::VERSION) };
+        let terms = match h.version {
+            _ if full => Err(reject::BACKLOG),
+            5 => agree(name, o, &h),
+            _ => Err(reject::VERSION),
+        };
         let terms = match terms {
             Ok(t) => t,
             Err(code) => {
                 warning!("{name}: turned down a caller from {from}: {}", refused(name, code));
                 reply.kind = code;
-                let _ = send(&reply);
-                continue;
+                let _ = send(&reply, self.start);
+                return Ok(None);
             }
         };
+        let (start, own_id) = (Instant::now(), random_u32()? >> 2 | 1);
+        reply.id = own_id;
         reply.encryption = h.encryption;
         reply.extension = if terms.extensions.len() > 1 { 3 } else { 1 };
         reply.extensions = terms.extensions;
-        let answer = send(&reply).map_err(|e| error(name, "could not answer", e))?;
-        s.connect(from).map_err(|e| error(name, "could not set the peer", e))?;
-        return Ok(Some(Connected {
+        let answer = send(&reply, start).map_err(|e| error(name, "could not answer", e))?;
+        Ok(Some(Connected {
             peer: from,
+            to: Some(from),
             start,
             own_id,
             peer_id: h.id,
             send_isn: h.isn,
             receive_isn: h.isn,
-            peer_time: (Instant::now(), c.time),
+            peer_time: (start, c.time),
             rcv_latency: terms.rcv_latency,
             peer_latency: terms.peer_latency,
             keys: terms.keys,
             peer_window: h.window,
             peer_flags: terms.hello.flags,
             answer: Some(answer),
-            socket: s,
-        }));
+        }))
+    }
+}
+
+fn listen(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Established>> {
+    let s = socket(name, o, &addr)?;
+    if let (true, Some(only)) = (addr.is_ipv6(), o.ipv6_only) {
+        s.set_only_v6(only).map_err(|e| error(name, "ipv6only", e))?;
+    }
+    s.bind(&addr.into()).map_err(|e| error(name, &format!("could not listen on {addr}"), e))?;
+    let s: UdpSocket = s.into();
+    let wait = Duration::from_millis(100);
+    super::set_wait(&s, wait)?;
+    verbose!("{name}: waiting for a caller");
+    let door = Listener::new(name, o)?;
+    let mut buf = [0u8; 2048];
+    loop {
+        if interrupted() {
+            return Ok(None);
+        }
+        if o.listen_timeout.is_some_and(|t| door.start.elapsed() >= t) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name}: nobody called in time")));
+        }
+        let (n, from) = match super::receive(&s, &mut buf, wait) {
+            Ok(r) => r,
+            Err(e) if silent(&e) => continue,
+            Err(e) => return Err(error(name, "could not receive", e)),
+        };
+        let Some(mut c) = door.hear(&s, &buf[..n], from, false)? else { continue };
+        if o.max_callers > 1 {
+            return Ok(Some((c, s, Some(door))));
+        }
+        s.connect(from).map_err(|e| error(name, "could not set the peer", e))?;
+        c.to = None;
+        return Ok(Some((c, s, None)));
+    }
+}
+
+/// A rendezvous: both ends call each other, from the port that the other one calls. The
+/// greater of two random numbers decides who makes the request and who answers it.
+fn meet(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Established>> {
+    let any = if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let local = SocketAddr::new(o.local_addr.unwrap_or(any), o.local_port.unwrap_or(addr.port()));
+    let s = socket(name, o, &addr)?;
+    s.bind(&local.into()).map_err(|e| error(name, &format!("could not use {local}"), e))?;
+    s.connect(&addr.into()).map_err(|e| error(name, "could not set the peer", e))?;
+    let s: UdpSocket = s.into();
+    let wait = Duration::from_millis(20);
+    super::set_wait(&s, wait)?;
+    if !o.stream_id.is_empty() {
+        warning!("{name}: a rendezvous has no stream id, it is not sent");
+    }
+    let (start, limit) = (Instant::now(), o.connect_timeout * 10);
+    let (own_id, isn, cookie) = (random_u32()? >> 2 | 1, random_u32()? >> 1, random_u32()?);
+    let send = |h: &Handshake, to: u32| -> io::Result<Vec<u8>> {
+        let time = start.elapsed().as_micros() as u32;
+        let p = packet::control(control::HANDSHAKE, 0, 0, time, to, &h.write(&addr));
+        match s.send(&p) {
+            Err(e) if !silent(&e) => Err(error(name, "could not send", e)),
+            _ => Ok(p),
+        }
+    };
+    let mut ours = Handshake::new(WAVEAHAND, own_id, o);
+    (ours.isn, ours.cookie) = (isn, cookie);
+    ours.encryption = o.key_len.filter(|_| o.passphrase.is_some()).unwrap_or(0) as u16 / 8;
+    // Once the peer is known: its id, and whether we make the request.
+    let mut peer: Option<(u32, bool)> = None;
+    let mut keys = None;
+    // What we have agreed to, until the peer shows that it knows.
+    let mut agreed: Option<(Connected, Vec<u8>)> = None;
+    let mut next = start;
+    let mut buf = [0u8; 2048];
+    loop {
+        if interrupted() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(start) >= limit {
+            return Err(too_late(name, limit, false));
+        }
+        if now >= next {
+            let p = send(&ours, peer.map_or(0, |p| p.0))?;
+            if let Some((_, answer)) = &mut agreed {
+                *answer = p;
+            }
+            next = now + REPEAT;
+        }
+        let (n, _) = match super::receive(&s, &mut buf, wait) {
+            Ok(n) => n,
+            Err(e) if silent(&e) => continue,
+            Err(e) => return Err(error(name, "could not receive", e)),
+        };
+        let Some((c, h)) = incoming(&buf[..n]) else {
+            // Anything else for us comes from a peer that is connected.
+            match agreed.take() {
+                Some((mut c, answer)) if be32(&buf[..n], 12) == own_id => {
+                    c.answer = Some(answer);
+                    return Ok(Some((c, s, None)));
+                }
+                a => agreed = a,
+            }
+            continue;
+        };
+        let at = Instant::now();
+        if (1000..0xffff_0000).contains(&h.kind) {
+            return Err(refused(name, h.kind));
+        }
+        if h.version != 5 {
+            return Err(too_old(name));
+        }
+        // (our own words come back: the address is our own)
+        if h.cookie == cookie && h.kind != AGREEMENT {
+            continue;
+        }
+        let (_, asks) = match peer {
+            Some(p) if p.0 == h.id => p,
+            // It may have been started again.
+            _ if h.kind == AGREEMENT => continue,
+            _ => {
+                let asks = cookie.wrapping_sub(h.cookie) >> 31 == 0;
+                (agreed, keys, ours.extension) = (None, None, 0);
+                ours.extensions.clear();
+                if asks {
+                    (ours.extensions, keys) = request(o, h.encryption)?;
+                    ours.extension = ours.extensions.len() as u16 * 2 - 1;
+                    ours.encryption = keys.as_ref().map_or(0, |k: &Keys| k.key_len() as u16 / 8);
+                }
+                ours.kind = CONCLUSION;
+                *peer.insert((h.id, asks))
+            }
+        };
+        let connected = |rcv_latency, peer_latency, keys, peer_flags| Connected {
+            peer: addr,
+            to: None,
+            start,
+            own_id,
+            peer_id: h.id,
+            send_isn: isn,
+            receive_isn: h.isn,
+            peer_time: (at, c.time),
+            rcv_latency,
+            peer_latency,
+            keys,
+            peer_window: h.window,
+            peer_flags,
+            answer: None,
+        };
+        match h.kind {
+            CONCLUSION if asks && h.get(extension::HSRSP).is_some() => {
+                let hello = accept(name, o, &h, keys.is_some()).inspect_err(|_| {
+                    let time = start.elapsed().as_micros() as u32;
+                    let _ = s.send(&packet::control(control::SHUTDOWN, 0, 0, time, h.id, &[]));
+                })?;
+                ours.kind = AGREEMENT;
+                (ours.extension, ours.extensions) = (0, Vec::new());
+                let answer = send(&ours, h.id)?;
+                let latency = (o.rcv_latency.max(hello.send), o.peer_latency.max(hello.receive));
+                let c = connected(latency.0, latency.1, keys, hello.flags);
+                return Ok(Some((Connected { answer: Some(answer), ..c }, s, None)));
+            }
+            CONCLUSION if !asks && agreed.is_none() && h.get(extension::HSREQ).is_some() => {
+                let terms = match agree(name, o, &h) {
+                    Ok(t) => t,
+                    Err(code) => {
+                        ours.kind = code;
+                        send(&ours, h.id)?;
+                        return Err(refused(name, code));
+                    }
+                };
+                ours.encryption = h.encryption;
+                ours.extension = if terms.extensions.len() > 1 { 3 } else { 1 };
+                ours.extensions = terms.extensions;
+                let c = connected(terms.rcv_latency, terms.peer_latency, terms.keys, terms.hello.flags);
+                agreed = Some((c, Vec::new()));
+            }
+            AGREEMENT => {
+                if let Some((c, answer)) = agreed {
+                    return Ok(Some((Connected { answer: Some(answer), ..c }, s, None)));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        // Answer at once, but not faster and faster.
+        next = next.min(at + Duration::from_millis(5));
     }
 }
 
@@ -581,7 +802,7 @@ mod tests {
         let o = options("passphrase=0123456789");
         let mut h = Handshake::new(CONCLUSION, 77, &o);
         h.extensions.push((extension::HSREQ, hello(&o, o.rcv_latency, o.peer_latency)));
-        h.extensions.push((extension::KMREQ, Keys::generate(16).unwrap().message("0123456789")));
+        h.extensions.push((extension::KMREQ, Keys::generate(16, false).unwrap().message("0123456789")));
         h.extensions.push((extension::STREAM_ID, swap_words(b"live/x")));
         let good = packet::control(control::HANDSHAKE, 0, 0, 0, 0, &h.write(&"10.0.0.1:5".parse().unwrap()));
         let mut x = 1u32;
@@ -617,7 +838,7 @@ mod tests {
             let mut h = Handshake::new(CONCLUSION, 1, &o);
             h.extensions.push((extension::HSREQ, hello(&o, o.rcv_latency, o.peer_latency)));
             if let Some(p) = &o.passphrase {
-                h.extensions.push((extension::KMREQ, Keys::generate(16).unwrap().message(p)));
+                h.extensions.push((extension::KMREQ, Keys::generate(16, false).unwrap().message(p)));
             }
             change(&mut h);
             h
@@ -634,6 +855,13 @@ mod tests {
         assert_eq!(code(a, ask(b, &plain)), Some(reject::BADSECRET));
         assert_eq!(code(a, ask("", &plain)), Some(reject::UNSECURE));
         assert_eq!(code("", ask(a, &plain)), Some(reject::UNSECURE));
+        let gcm = "passphrase=0123456789&cryptomode=gcm";
+        let gcm_ask = |h: &mut Handshake| {
+            h.extensions[1].1 = Keys::generate(16, true).unwrap().message("0123456789");
+        };
+        assert_eq!(code(gcm, ask(a, &plain)), Some(reject::CRYPTO));
+        assert_eq!(code("passphrase=0123456789&cryptomode=ctr", ask(a, &gcm_ask)), Some(reject::CRYPTO));
+        assert_eq!((code(gcm, ask(a, &gcm_ask)), code(a, ask(a, &gcm_ask))), (None, None));
         assert_eq!(code("enforced_encryption=0", ask(a, &plain)), None);
         assert_eq!(code("minversion=0x020000", ask("", &plain)), Some(reject::VERSION));
         for (kind, text, want) in [

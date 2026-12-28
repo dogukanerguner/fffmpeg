@@ -1,0 +1,837 @@
+# Fourth batch: overlay formats, alpha conversions, scaler flags at the same size, the limiter,
+# empty outputs, frame rate guesses (see corpus.txt for the format).
+
+@r4-ov-auto-m-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]null[b];[a][b]overlay=5:7:format=auto,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-auto-m-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=auto,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-auto-m-lx [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgb24[b];[a][b]overlay=5:7:format=auto,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-auto-m-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=auto,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-auto-ms-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]null[b];[a][b]overlay=5:7:format=auto,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-auto-ms-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=auto,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-auto-ms-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=auto,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-rgb-m-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]null[b];[a][b]overlay=5:7:format=rgb,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-rgb-m-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=rgb,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-rgb-m-lx [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgb24[b];[a][b]overlay=5:7:format=rgb,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-rgb-m-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=rgb,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-rgb-ms-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]null[b];[a][b]overlay=5:7:format=rgb,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-rgb-ms-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=rgb,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-rgb-ms-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=rgb,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-m-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]null[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-m-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-m-lx [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgb24[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-m-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-ms-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]null[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-ms-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-ms-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-mj-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]format=yuv444p[a];[1]null[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-mj-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]format=yuv444p[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv422-mj-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]format=yuv444p[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=yuv422,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-m-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]null[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-m-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-m-lx [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgb24[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-m-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-ms-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]null[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-ms-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-ms-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-mj-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]format=yuv444p[a];[1]null[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-mj-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]format=yuv444p[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-yuv444-mj-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]format=yuv444p[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=yuv444,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-gbrp-m-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]null[b];[a][b]overlay=5:7:format=gbrp,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-gbrp-m-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=gbrp,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-gbrp-m-lx [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgb24[b];[a][b]overlay=5:7:format=gbrp,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-gbrp-m-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]null[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=gbrp,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-gbrp-ms-l [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]null[b];[a][b]overlay=5:7:format=gbrp,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-gbrp-ms-ls [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]scale=40:30[b];[a][b]overlay=5:7:format=gbrp,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-gbrp-ms-lh [overlay] stdout
+ffmpeg -v error -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=200:100[a];[1]format=rgba,colorchannelmixer=aa=0.5[b];[a][b]overlay=5:7:format=gbrp,format=yuv420p" -an -frames:v 4 -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva420p-5 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva420p[b];[a][b]overlay=5:7:format=yuv420" -an -frames:v 2 -pix_fmt yuva420p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva420p-m7 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva420p[b];[a][b]overlay=-7:-9:format=yuv420" -an -frames:v 2 -pix_fmt yuva420p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva420p-Wmwp9 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva420p[b];[a][b]overlay=W-w+9:H-h+7:format=yuv420" -an -frames:v 2 -pix_fmt yuva420p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva422p-5 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva422p[b];[a][b]overlay=5:7:format=yuv422" -an -frames:v 2 -pix_fmt yuva422p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva422p-m7 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva422p[b];[a][b]overlay=-7:-9:format=yuv422" -an -frames:v 2 -pix_fmt yuva422p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva422p-Wmwp9 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva422p[b];[a][b]overlay=W-w+9:H-h+7:format=yuv422" -an -frames:v 2 -pix_fmt yuva422p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva444p-5 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva444p[b];[a][b]overlay=5:7:format=yuv444" -an -frames:v 2 -pix_fmt yuva444p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva444p-m7 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva444p[b];[a][b]overlay=-7:-9:format=yuv444" -an -frames:v 2 -pix_fmt yuva444p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-yuva444p-Wmwp9 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=yuva444p[b];[a][b]overlay=W-w+9:H-h+7:format=yuv444" -an -frames:v 2 -pix_fmt yuva444p -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-rgba-5 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=rgba[b];[a][b]overlay=5:7:format=rgb" -an -frames:v 2 -pix_fmt rgba -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-rgba-m7 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=rgba[b];[a][b]overlay=-7:-9:format=rgb" -an -frames:v 2 -pix_fmt rgba -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-rgba-Wmwp9 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=rgba[b];[a][b]overlay=W-w+9:H-h+7:format=rgb" -an -frames:v 2 -pix_fmt rgba -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-gbrap-5 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=gbrap[b];[a][b]overlay=5:7:format=gbrp" -an -frames:v 2 -pix_fmt gbrap -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-gbrap-m7 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=gbrap[b];[a][b]overlay=-7:-9:format=gbrp" -an -frames:v 2 -pix_fmt gbrap -f framemd5 - | grep -v '^#software'
+
+@r4-ov-alpha-gbrap-Wmwp9 [overlay] stdout
+ffmpeg -v error -filter_complex_threads 1 -i $IN/src.mp4 -i $IN/logo.png -filter_complex "[0]scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap[a];[1]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*5+Y*11,256)',format=gbrap[b];[a][b]overlay=W-w+9:H-h+7:format=gbrp" -an -frames:v 2 -pix_fmt gbrap -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva420p-rgba [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva420p-gbrap [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p,format=gbrap" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva420p-yuva422p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p,format=yuva422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva420p-yuva444p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p,format=yuva444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva422p-rgba [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva422p-gbrap [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p,format=gbrap" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva422p-yuva420p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva422p-yuva444p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p,format=yuva444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva444p-rgba [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva444p-gbrap [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p,format=gbrap" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva444p-yuva420p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-yuva444p-yuva422p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p,format=yuva422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-gbrap-rgba [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-gbrap-yuva420p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-gbrap-yuva422p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap,format=yuva422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-gbrap-yuva444p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap,format=yuva444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-rgba-gbrap [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba,format=gbrap" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-rgba-yuva420p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-rgba-yuva422p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba,format=yuva422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-rgba-yuva444p [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba,format=yuva444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-yuva420p-rgba-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p,scale=200:120:flags=bilinear,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-yuva420p-yuva420p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva420p,scale=200:120:flags=bilinear,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-yuva422p-rgba-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p,scale=100:90:flags=area,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-yuva422p-yuva420p-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva422p,scale=100:90:flags=area,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-yuva444p-rgba-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p,scale=160:60:flags=neighbor,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-yuva444p-yuva420p-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=yuva444p,scale=160:60:flags=neighbor,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-gbrap-rgba-bicubic [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap,scale=100:50:flags=bicubic,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-gbrap-yuva420p-bicubic [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=gbrap,scale=100:50:flags=bicubic,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-rgba-rgba-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba,scale=320:180:flags=bilinear,format=rgba" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-al-scale-rgba-yuva420p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=160:90,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='mod(X*7+Y*3,256)',format=rgba,scale=320:180:flags=bilinear,format=yuva420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-rgb24-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=bilinear,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-rgb24-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=neighbor,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-rgb24-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=area,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-rgb24-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=full_chroma_int,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-rgb24-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv444p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=bilinear,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv444p-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=neighbor,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv444p-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=area,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv444p-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=full_chroma_int,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv444p-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv422p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=bilinear,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv422p-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=neighbor,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv422p-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=area,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv422p-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=full_chroma_int,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv420p-yuv422p-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv420p,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-rgb24-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=bilinear,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-rgb24-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=neighbor,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-rgb24-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=area,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-rgb24-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=full_chroma_int,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-rgb24-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv420p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=bilinear,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv420p-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=neighbor,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv420p-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=area,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv420p-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=full_chroma_int,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv420p-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv422p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=bilinear,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv422p-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=neighbor,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv422p-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=area,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv422p-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=full_chroma_int,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-yuv444p-yuv422p-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=yuv444p,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-rgb24-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=bilinear,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-rgb24-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=neighbor,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-rgb24-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=area,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-rgb24-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=full_chroma_int,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-rgb24-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv420p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=bilinear,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv420p-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=neighbor,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv420p-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=area,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv420p-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=full_chroma_int,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv420p-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv444p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=bilinear,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv444p-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=neighbor,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv444p-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=area,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv444p-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=full_chroma_int,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv444p-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv444p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv422p-bilinear [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=bilinear,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv422p-neighbor [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=neighbor,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv422p-area [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=area,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv422p-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=full_chroma_int,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-sz-rgba-yuv422p-lanczos-accurate_rnd-full_chroma_int [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgba,scale=iw:ih:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv422p" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-lim-0 [audio] exact:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "alimiter=limit=0.3" -c:a pcm_s16le o.wav
+
+@r4-lim-1 [audio] exact:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "alimiter=limit=0.1:attack=20:release=400" -c:a pcm_s16le o.wav
+
+@r4-lim-2 [audio] exact:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "alimiter=limit=0.2:attack=0.5:release=5:level=0" -c:a pcm_s16le o.wav
+
+@r4-lim-3 [audio] exact:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "alimiter=limit=0.25:asc=1:asc_level=0.8" -c:a pcm_s16le o.wav
+
+@r4-lim-4 [audio] exact:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "alimiter=limit=0.25:latency=1" -c:a pcm_s16le o.wav
+
+@r4-lim-5 [audio] exact:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "alimiter=level_in=4:limit=0.5:level_out=0.5" -c:a pcm_s16le o.wav
+
+@r4-lim-6 [audio] exact:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "alimiter=limit=0.0625:attack=80:release=8000" -c:a pcm_s16le o.wav
+
+@r4-empty-wav [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -t 0 o.wav; echo rc=$?; wc -c < o.wav | awk '{print ($1==0)}'
+
+@r4-empty-aac [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -t 0 o.aac; echo rc=$?; wc -c < o.aac | awk '{print ($1==0)}'
+
+@r4-empty-ac3 [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -t 0 o.ac3; echo rc=$?; wc -c < o.ac3 | awk '{print ($1==0)}'
+
+@r4-empty-s16 [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -t 0 -f s16le o.x; echo rc=$?; wc -c < o.x | awk '{print ($1==0)}'
+
+@r4-empty-m4a [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -t 0 -c:a aac o.m4a; echo rc=$?; wc -c < o.m4a | awk '{print ($1==0)}'
+
+@r4-empty-mkvpcm [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -t 0 -c:a pcm_s16le o.mkv; echo rc=$?; wc -c < o.mkv | awk '{print ($1==0)}'
+
+@r4-empty-mp2 [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -t 0 o.mp2; echo rc=$?; wc -c < o.mp2 | awk '{print ($1==0)}'
+
+@r4-empty-opus [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -t 0 o.opus; echo rc=$?
+
+@r4-empty-opus-ss [edge] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -ss 100 o.opus; echo rc=$?
+
+@r4-err-amr [errors] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn o.amr 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
+
+@r4-err-gsm-codec [errors] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -c:a gsm o.gsm 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
+
+@r4-err-amr-codec [errors] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn -c:a libopencore_amrnb o.amr 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
+
+@r4-err-gsm [errors] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -vn o.gsm 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
+
+@r4-err-fifo-nomap [errors] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -t 1 -f fifo -fifo_format null - 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
+
+@r4-err-drop-rate [errors] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -an -fps_mode drop -r 10 -c:v rawvideo -f null - 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'; echo rc=${PIPESTATUS[0]}
+
+@r4-drop-0 [rate] stdout
+ffmpeg -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*1.5" -fps_mode drop -f framecrc - | grep -v '^#software'
+
+@r4-drop-1 [rate] stdout
+ffmpeg -v error -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS/2" -fps_mode drop -f framecrc - | grep -v '^#software'
+
+@r4-drop-2 [rate] stdout
+ffmpeg -v error -i $IN/src.mp4 -an -vf "scale=64:36,select='not(mod(n\,3))'" -fps_mode drop -f framecrc - | grep -v '^#software'
+
+@r4-drop-warn [rate] stdout
+ffmpeg -v warning -i $IN/src.mp4 -an -vf scale=64:36 -vsync drop -f null - 2>&1 | grep -c deprecated
+
+@r4-safe0-list [probe] stdout
+printf "file '$PWD/a.mp4'\nfile '$PWD/a.mp4'\n" > l.txt; cp $IN/src.mp4 a.mp4; ffprobe -v error -f concat -safe 0 -i l.txt -show_entries stream=codec_name,r_frame_rate:format=duration -of csv 2>&1
+
+@r4-safe1-list [probe] stdout
+printf "file '/x/a.mp4'\n" > l.txt; ffprobe -v error -f concat -i l.txt -show_entries format=duration -of csv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'
+
+@r4-rfr-0 [probe] stdout
+ffmpeg -y -v error -f lavfi -i color=s=32x32:r=25:d=5 -vf "settb=1/12800,setpts='trunc(N*512+mod(N,3)*64)'" -fps_mode passthrough -enc_time_base 1/12800 -video_track_timescale 12800 -c:v libx264 -bf 0 o.mp4; ffprobe -v error -show_entries stream=r_frame_rate,avg_frame_rate -of csv=p=0 o.mp4
+
+@r4-rfr-1 [probe] stdout
+ffmpeg -y -v error -f lavfi -i color=s=32x32:r=24:d=5 -vf "settb=1/24000,setpts='trunc(N*1001+gte(N,20)*500)'" -fps_mode passthrough -enc_time_base 1/24000 -video_track_timescale 24000 -c:v libx264 -bf 0 o.mp4; ffprobe -v error -show_entries stream=r_frame_rate,avg_frame_rate -of csv=p=0 o.mp4
+
+@r4-rfr-2 [probe] stdout
+ffmpeg -y -v error -f lavfi -i color=s=32x32:r=25:d=5 -vf "settb=1/1000,setpts='trunc(N*40+mod(N,2)*8)'" -fps_mode passthrough -enc_time_base 1/1000 -video_track_timescale 1000 -c:v libx264 -bf 0 o.mp4; ffprobe -v error -show_entries stream=r_frame_rate,avg_frame_rate -of csv=p=0 o.mp4
+
+@r4-rfr-3 [probe] stdout
+ffmpeg -y -v error -f lavfi -i color=s=32x32:r=60:d=5 -vf "settb=1/90000,setpts='trunc(N*1500+mod(N,4)*300)'" -fps_mode passthrough -enc_time_base 1/90000 -video_track_timescale 90000 -c:v libx264 -bf 0 o.mp4; ffprobe -v error -show_entries stream=r_frame_rate,avg_frame_rate -of csv=p=0 o.mp4
+
+@r4-rfr-4 [probe] stdout
+ffmpeg -y -v error -f lavfi -i color=s=32x32:r=24:d=5 -vf "settb=1/12800,setpts='trunc(N*533.3333+gte(N,40)*100)'" -fps_mode passthrough -enc_time_base 1/12800 -video_track_timescale 12800 -c:v libx264 -bf 0 o.mp4; ffprobe -v error -show_entries stream=r_frame_rate,avg_frame_rate -of csv=p=0 o.mp4
+
+@r4-vsync-many [rate] stdout
+ffmpeg -v warning -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*2" -vsync 0 -vsync cfr -vsync foo -f framecrc - 2>/dev/null | grep -c '^0,'
+
+@r4-interleave-rate [fcomplex] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -i $IN/src2.mp4 -filter_complex "[0]fps=15,scale=64:36[a];[1]fps=15,scale=64:36[b];[a][b]interleave" -an -c:v ffv1 o.mkv; ffprobe -v error -show_entries stream=r_frame_rate,avg_frame_rate -of csv=p=0 o.mkv
+
+@r4-rgb-scale-yuv [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgb24,scale=320:180,format=yuv420p" -an -frames:v 3 -f framemd5 - | grep -v '^#software'
+
+@r4-rgb-scale-709 [pixfmt] stdout
+ffmpeg -v error -i $IN/logo.png -vf "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p" -f framemd5 - | grep -v '^#software'
+
+@r4-rgb-scale-709-size [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "format=rgb24,scale=200:100:out_color_matrix=bt709:out_range=pc,format=yuv444p" -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-vsync-many-numbers [rate] stdout
+ffmpeg -v warning -i $IN/src.mp4 -an -vf "scale=64:36,setpts=PTS*2" -vsync 0 -vsync 1 -f framecrc - 2>&1 | grep -c -e '^0,' -e deprecated
+
+@r4-sz-yuv420p-rgb24-accurate_rnd [pixfmt] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf "scale=iw:ih:flags=accurate_rnd,format=rgb24" -an -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-enc-tb-vfr [rate] stdout
+ffmpeg -y -v error -f lavfi -i testsrc2=s=64x36:r=25:d=1 -vf "settb=1/12800,setpts='trunc(N*512+mod(N,3)*64)'" -fps_mode passthrough -enc_time_base 1/12800 -c:v libx264 -bf 2 o.mp4; ffprobe -v error -show_entries packet=pts,dts,duration -of csv=p=0 o.mp4
+
+# Part two: how a picture is to be shown, streams that change on the way, -isync, -frame_drop_threshold,
+# streams of unknown type.
+
+@r4-show-hflip [input] stdout
+ffmpeg -v error -display_hflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-hflip [input] stdout
+ffmpeg -v error -display_hflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-hflip [mux] stdout
+ffmpeg -y -v error -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-hflip [mux] stdout
+ffmpeg -y -v error -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-vflip [input] stdout
+ffmpeg -v error -display_vflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-vflip [input] stdout
+ffmpeg -v error -display_vflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-vflip [mux] stdout
+ffmpeg -y -v error -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-vflip [mux] stdout
+ffmpeg -y -v error -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-90h [input] stdout
+ffmpeg -v error -display_rotation 90 -display_hflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-90h [input] stdout
+ffmpeg -v error -display_rotation 90 -display_hflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-90h [mux] stdout
+ffmpeg -y -v error -display_rotation 90 -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-90h [mux] stdout
+ffmpeg -y -v error -display_rotation 90 -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-90v [input] stdout
+ffmpeg -v error -display_rotation 90 -display_vflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-90v [input] stdout
+ffmpeg -v error -display_rotation 90 -display_vflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-90v [mux] stdout
+ffmpeg -y -v error -display_rotation 90 -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-90v [mux] stdout
+ffmpeg -y -v error -display_rotation 90 -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-m90v [input] stdout
+ffmpeg -v error -display_rotation -90 -display_vflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-m90v [input] stdout
+ffmpeg -v error -display_rotation -90 -display_vflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-m90v [mux] stdout
+ffmpeg -y -v error -display_rotation -90 -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-m90v [mux] stdout
+ffmpeg -y -v error -display_rotation -90 -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-hv [input] stdout
+ffmpeg -v error -display_hflip -display_vflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-hv [input] stdout
+ffmpeg -v error -display_hflip -display_vflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-hv [mux] stdout
+ffmpeg -y -v error -display_hflip -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-hv [mux] stdout
+ffmpeg -y -v error -display_hflip -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-30 [input] stdout
+ffmpeg -v error -display_rotation 30 -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-30 [input] stdout
+ffmpeg -v error -display_rotation 30 -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-30 [mux] stdout
+ffmpeg -y -v error -display_rotation 30 -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-30 [mux] stdout
+ffmpeg -y -v error -display_rotation 30 -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-100h [input] stdout
+ffmpeg -v error -display_rotation 100.4 -display_hflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-100h [input] stdout
+ffmpeg -v error -display_rotation 100.4 -display_hflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-100h [mux] stdout
+ffmpeg -y -v error -display_rotation 100.4 -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-100h [mux] stdout
+ffmpeg -y -v error -display_rotation 100.4 -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-0_4 [input] stdout
+ffmpeg -v error -display_rotation 0.4 -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-0_4 [input] stdout
+ffmpeg -v error -display_rotation 0.4 -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-180 [input] stdout
+ffmpeg -v error -display_rotation 180 -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-180 [input] stdout
+ffmpeg -v error -display_rotation 180 -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-180 [mux] stdout
+ffmpeg -y -v error -display_rotation 180 -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-180 [mux] stdout
+ffmpeg -y -v error -display_rotation 180 -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-off [input] stdout
+ffmpeg -v error -noautorotate -display_hflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-rot [input] stdout
+ffmpeg -v error -i $IN/rot.mp4 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-plain [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-off-raw [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -noautoscale -f framemd5 - | grep -v '^#software'
+
+@r4-resize-on [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -autoscale 1 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-reverse [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf reverse -f framemd5 - | grep -v '^#software'
+
+@r4-resize-setpts [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf setpts=N/25/TB -f framemd5 - | grep -v '^#software'
+
+@r4-resize-fps [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf fps=25 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-size [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf scale=100:50 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-tmix [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf tmix -f framemd5 - | grep -v '^#software'
+
+@r4-resize-rgb [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -pix_fmt rgb24 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-stack [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -filter_complex "[0:v]split[a][b];[a][b]hstack" -f framemd5 - | grep -v '^#software'
+
+@r4-resize-no-reinit [filters] stdout
+ffmpeg -v error -reinit_filter 0 -i $IN/resize.h264 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-x264 [filters] near:o.mp4:38
+ffmpeg -y -v error -i $IN/resize.h264 -c:v libx264 -crf 10 o.mp4
+
+@r4-params-aac [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.aac o.wav
+
+@r4-params-af-aac [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.aac -af volume=0.5 -ar 32000 o.wav
+
+@r4-params-ts [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.ts o.wav
+
+@r4-params-af-ts [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.ts -af volume=0.5 -ar 32000 o.wav
+
+# (AC-3 fills what has no bits with noise, which differs behind the change)
+@r4-params-ac3 [audio] lossy:o.wav
+ffmpeg -y -v error -i $IN/params.ac3 o.wav
+
+@r4-params-af-ac3 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.ac3 -af volume=0.5 -ar 32000 o.wav
+
+@r4-params-copy-ts [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.ts -c copy o.ts; ffmpeg -y -v error -i o.ts o.wav
+
+@r4-params-copy-aac [audio] stdout
+ffmpeg -y -v error -i $IN/params.aac -c copy -f adts o.aac; cmp o.aac $IN/params.aac; echo $?
+
+@r4-unknown-map [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -map 0 -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-copy [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -map 0 -copy_unknown -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-ignore [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -map 0 -ignore_unknown -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-nomap [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -copy_unknown -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-only [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -map 0:1 -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-probe [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_type,codec_name,codec_tag -of csv=p=0 $IN/unknown.ts
+
+@r4-sdp-none [streams] stdout
+ffmpeg -y -v error -sdp_file o.sdp -i $IN/src.mp4 -c copy -t 1 o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'
+
+@r4-isync-second [time] stdout
+ffmpeg -v warning -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-first [time] stdout
+ffmpeg -v warning -isync 1 -i $IN/late10.ts -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-back [time] stdout
+ffmpeg -v warning -isync 1 -i $IN/late14.ts -i $IN/late10.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-missing [time] stdout
+ffmpeg -v warning -isync 5 -i $IN/late14.ts -i $IN/late10.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-self [time] stdout
+ffmpeg -v warning -isync 0 -i $IN/late14.ts -i $IN/late10.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-both [time] stdout
+ffmpeg -v warning -isync 1 -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-copyts [time] stdout
+ffmpeg -v warning -copyts -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-copyts0 [time] stdout
+ffmpeg -v warning -copyts -start_at_zero -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-ss2 [time] stdout
+ffmpeg -v warning -i $IN/late10.ts -isync 0 -ss 1 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-ss1 [time] stdout
+ffmpeg -v warning -ss 1 -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-off [time] stdout
+ffmpeg -v warning -i $IN/late10.ts -itsoffset 2 -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-word [time] stdout
+ffmpeg -v warning -isync x -i $IN/late10.ts -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-mp4 [time] stdout
+ffmpeg -v warning -i $IN/late10.ts -isync 0 -i $IN/src.mp4 -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-drop-5-2 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 2 -i $IN/src.mp4 -an -vf scale=64:36 -r 5 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-5-3 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 3 -i $IN/src.mp4 -an -vf scale=64:36 -r 5 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-5-5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 5 -i $IN/src.mp4 -an -vf scale=64:36 -r 5 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-5--0.5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold -0.5 -i $IN/src.mp4 -an -vf scale=64:36 -r 5 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-10-2 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 2 -i $IN/src.mp4 -an -vf scale=64:36 -r 10 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-10-3 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 3 -i $IN/src.mp4 -an -vf scale=64:36 -r 10 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-10-5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 5 -i $IN/src.mp4 -an -vf scale=64:36 -r 10 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-10--0.5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold -0.5 -i $IN/src.mp4 -an -vf scale=64:36 -r 10 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-20-2 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 2 -i $IN/src.mp4 -an -vf scale=64:36 -r 20 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-20-3 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 3 -i $IN/src.mp4 -an -vf scale=64:36 -r 20 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-20-5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 5 -i $IN/src.mp4 -an -vf scale=64:36 -r 20 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-20--0.5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold -0.5 -i $IN/src.mp4 -an -vf scale=64:36 -r 20 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-50-2 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 2 -i $IN/src.mp4 -an -vf scale=64:36 -r 50 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-50-3 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 3 -i $IN/src.mp4 -an -vf scale=64:36 -r 50 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-50-5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 5 -i $IN/src.mp4 -an -vf scale=64:36 -r 50 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-50--0.5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold -0.5 -i $IN/src.mp4 -an -vf scale=64:36 -r 50 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-word [rate] stdout
+ffmpeg -v error -frame_drop_threshold 0x -i $IN/src.mp4 -an -f null - 2>&1
+
+@r4-itsscale-late [time] stdout
+ffmpeg -v error -itsscale 2 -i $IN/late10.ts -map 0:v -c copy -t 1 -f framecrc - | grep -v '^#' | cut -d, -f1-6
+
+@r4-debug-ts-demux [log] stdout
+ffmpeg -y -v info -debug_ts -ss 0.5 -i $IN/src.mp4 -c copy o.mkv 2>&1 | grep ' demuxer' | sed -E 's/ @ 0x[0-9a-f]+//; s/ latency.*//' | grep '^.vi\|^.vo\|^.ao' | sort | head -8
+
+@r4-debug-ts-mux [log] stdout
+ffmpeg -y -v info -debug_ts -ss 0.5 -i $IN/src.mp4 -c copy -t 0.3 o.mkv 2>&1 | grep ' muxer' | sed -E 's/ @ 0x[0-9a-f]+//; s/ latency.*//' | grep '^.vi\|^.vo\|^.ao' | sort | head -8

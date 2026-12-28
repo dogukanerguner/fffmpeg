@@ -528,12 +528,18 @@ fn finish_open(
         _ => Mode::Raw,
     };
     let mut ck = Chunker::new(input, data_start, data_end, &params);
+    ck.keep_tail = true;
     let total = match mode {
         Mode::Blocks => {
             let t = ck.total_samples();
             match t {
                 // `fact` trims the padding of the last ADPCM block.
                 Some(n) if ck.block_samples > 1 && fact > 0 && fact < n => Some(fact),
+                // a cut file: ffmpeg rounds its size to whole sample frames
+                Some(_) if ck.block_samples == 1 => {
+                    let bytes = data_end.unwrap_or(data_start) - data_start;
+                    Some((bytes + ck.block as u64 / 2) / ck.block as u64)
+                }
                 Some(n) => Some(n),
                 None if fact > 0 && fact != 0xFFFF_FFFF => Some(fact),
                 None => None,

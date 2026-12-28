@@ -4,7 +4,8 @@
 use crate::frame::{Picture, Plane};
 use crate::par;
 use crate::par::Pool;
-use crate::pixel::{self, Base, Kernels};
+use crate::pixel::{self, Base, Edge, Kernels};
+use crate::weight::{self, Stats};
 
 const LPAD: usize = 32;
 /// How far (whole low resolution samples) a block may reach outside the picture.
@@ -24,6 +25,17 @@ pub struct LowRes {
     /// more information. Empty without adaptive quantisation.
     pub weight: Vec<f32>,
     pub display: i64,
+    /// Only every other macroblock is looked at, see [`copies_left`].
+    pub sparse: bool,
+    /// Brightness and contrast, if weighted prediction wants them.
+    pub stats: Option<Stats>,
+}
+
+/// Does a macroblock take over the costs and vectors of the one on its left in a `sparse`
+/// picture? They form a checkerboard.
+#[inline(always)]
+fn copies_left(sparse: bool, mx: usize, my: usize) -> bool {
+    sparse && mx > 0 && (mx + my) & 1 == 1
 }
 
 /// Cost estimate of one picture predicted from one or two others.
@@ -40,6 +52,8 @@ pub struct Est {
     /// A vector a good part of the picture moves by that the block search did not find
     /// from the usual starting points (scrolling, fast pans); zero when there is none.
     pub global: [i16; 2],
+    /// The luma weight the picture was predicted with.
+    pub weight: Option<weight::Weight>,
 }
 
 #[inline(always)]
@@ -56,6 +70,8 @@ impl LowRes {
         mb_h: usize,
         display: i64,
         aq: bool,
+        sparse: bool,
+        want_stats: bool,
         plane: Option<Plane>,
     ) -> LowRes {
         let (w, h) = (mb_w * 8, mb_h * 8);
@@ -78,28 +94,54 @@ impl LowRes {
         let stride = plane.stride;
         // ---- intra costs and variances
         let mut intra = vec![0u16; mb_w * mb_h];
+        let stats;
         let mut energy = vec![0f32; if aq { mb_w * mb_h } else { 0 }];
         {
             let intra_s = crate::frame::Shared::new(mb_w * mb_h, 0u16);
             let energy_s = crate::frame::Shared::new(energy.len(), 0f32);
+            let sums_s = crate::frame::Shared::new(if want_stats { mb_h } else { 0 }, [[0u64; 2]; 3]);
             par::for_each(pool, mb_h, |my| {
+                let mut sums = [[0u64; 2]; 3];
                 for mx in 0..mb_w {
                     // SAFETY: the block and its neighbours (inside the padding at the
                     // picture edge) are valid; each element is written by one thread.
                     unsafe {
-                        let p = plane.at(mx as isize * 8, my as isize * 8) as *const u8;
-                        intra_s.set(my * mb_w + mx, intra_cost(p, stride, mx > 0, my > 0));
-                        if aq {
+                        let i = my * mb_w + mx;
+                        if copies_left(sparse, mx, my) {
+                            intra_s.set(i, intra_s.get(i - 1));
+                        } else {
+                            let p = plane.at(mx as isize * 8, my as isize * 8) as *const u8;
+                            intra_s.set(i, intra_cost(p, stride, mx > 0, my > 0));
+                        }
+                        if aq || want_stats {
                             let (x, y) = (mx as isize * 16, my as isize * 16);
-                            let var = |pl: &Plane, x: isize, y: isize, n: usize| {
+                            let mut var = |k: usize, pl: &Plane, x: isize, y: isize, n: usize| {
                                 let (s, ss) = pixel::var_sums(pl.at(x, y), pl.stride, n, n);
+                                sums[k][0] += s as u64;
+                                sums[k][1] += ss as u64;
                                 ss as f32 - (s as f32 * s as f32) / (n * n) as f32
                             };
-                            let v = var(&pic.y, x, y, 16) + var(&pic.u, x / 2, y / 2, 8) + var(&pic.v, x / 2, y / 2, 8);
-                            energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 1.0) as f64) as f32);
+                            let v = var(0, &pic.y, x, y, 16)
+                                + var(1, &pic.u, x / 2, y / 2, 8)
+                                + var(2, &pic.v, x / 2, y / 2, 8);
+                            if aq {
+                                energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 1.0) as f64) as f32);
+                            }
                         }
                     }
                 }
+                if want_stats {
+                    sums_s.set(my, sums);
+                }
+            });
+            stats = want_stats.then(|| {
+                let mut sums = [[0u64; 2]; 3];
+                for my in 0..mb_h {
+                    for (t, s) in sums.iter_mut().flatten().zip(sums_s.get(my).iter().flatten()) {
+                        *t += s;
+                    }
+                }
+                Stats::new(sums, mb_w * mb_h * 256)
             });
             for (i, v) in intra.iter_mut().enumerate() {
                 *v = intra_s.get(i);
@@ -116,62 +158,49 @@ impl LowRes {
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
         let weight = energy.iter().map(|&a| crate::fmath::exp2(-a as f64 / 6.0) as f32).collect();
-        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display }
+        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display, sparse, stats }
     }
 }
 
-/// Cheapest of DC, vertical and horizontal prediction from the source neighbours.
+/// Cheapest of DC, vertical, horizontal and gradient prediction from the source neighbours.
 ///
 /// # Safety
 /// The 8x8 block at `p` and the row above / column left of it must be readable.
 unsafe fn intra_cost(p: *const u8, stride: usize, left: bool, top: bool) -> u16 {
-    let mut pred = [0u8; 64];
-    let mut t = [128u8; 8];
-    let mut l = [128u8; 8];
+    let mut e = Edge { top: [128; 16], left: [128; 16], corner: 128, dc: 128 };
     // SAFETY: guaranteed by the caller.
-    unsafe {
+    let [dc, v, h, g] = unsafe {
         if top {
-            t.copy_from_slice(std::slice::from_raw_parts(p.sub(stride), 8));
+            e.top[..8].copy_from_slice(std::slice::from_raw_parts(p.sub(stride), 8));
         }
         if left {
-            for (y, v) in l.iter_mut().enumerate() {
+            for (y, v) in e.left[..8].iter_mut().enumerate() {
                 *v = *p.add(y * stride).sub(1);
             }
         }
-        let st: u32 = t.iter().map(|&v| v as u32).sum();
-        let sl: u32 = l.iter().map(|&v| v as u32).sum();
-        let dc = match (top, left) {
-            (true, true) => (st + sl + 8) >> 4,
-            (true, false) => (st + 4) >> 3,
-            (false, true) => (sl + 4) >> 3,
+        if top && left {
+            e.corner = *p.sub(stride + 1);
+        }
+        let sum = |v: &[u8; 16]| v[..8].iter().map(|&v| v as u32).sum::<u32>();
+        e.dc = match (top, left) {
+            (true, true) => (sum(&e.top) + sum(&e.left) + 8) >> 4,
+            (true, false) => (sum(&e.top) + 4) >> 3,
+            (false, true) => (sum(&e.left) + 4) >> 3,
             _ => 128,
         } as u8;
-        pred.fill(dc);
-        let mut best = pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8);
-        if top {
-            for y in 0..8 {
-                pred[y * 8..y * 8 + 8].copy_from_slice(&t);
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        if left {
-            for y in 0..8 {
-                pred[y * 8..y * 8 + 8].fill(l[y]);
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        if top && left {
-            // Plane through the neighbours' gradients.
-            let tl = *p.sub(stride + 1) as i32;
-            for y in 0..8 {
-                for x in 0..8 {
-                    pred[y * 8 + x] = (t[x] as i32 + l[y] as i32 - tl).clamp(0, 255) as u8;
-                }
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        (best + 6).min(u16::MAX as u32) as u16
+        pixel::satd_intra::<8>(p, stride, &e)
+    };
+    let mut best = dc;
+    if top {
+        best = best.min(v);
     }
+    if left {
+        best = best.min(h);
+    }
+    if top && left {
+        best = best.min(g);
+    }
+    (best + 6).min(u16::MAX as u32) as u16
 }
 
 /// A block of a [`LowRes`] plane, or halfway between two (`a` and `b`, rounded average).
@@ -180,17 +209,17 @@ type Block = (*const u8, Option<*const u8>);
 /// The 8x8 block at `x`, `y` of `r` displaced by `mv` (half samples). Only one of the
 /// components can be odd: the search takes no diagonal half-sample step.
 #[inline(always)]
-fn block(r: &LowRes, x: i32, y: i32, mv: [i32; 2]) -> Block {
+fn block(r: &Plane, x: i32, y: i32, mv: [i32; 2]) -> Block {
     debug_assert!(mv[0] & mv[1] & 1 == 0);
-    let p = r.plane.at((x + (mv[0] >> 1)) as isize, (y + (mv[1] >> 1)) as isize) as *const u8;
-    let next = if mv[1] & 1 != 0 { r.plane.stride } else { 1 };
+    let p = r.at((x + (mv[0] >> 1)) as isize, (y + (mv[1] >> 1)) as isize) as *const u8;
+    let next = if mv[1] & 1 != 0 { r.stride } else { 1 };
     (p, ((mv[0] | mv[1]) & 1 != 0).then(|| p.wrapping_add(next)))
 }
 
 struct Search<'a> {
     cur: *const u8,
     stride: usize,
-    r: &'a LowRes,
+    r: &'a Plane,
     x: i32,
     y: i32,
     lo: [i32; 2],
@@ -297,7 +326,7 @@ const GLOBAL_RANGE: i32 = 96;
 /// Look for one displacement that many of the badly predicted blocks of `est` (`cur`
 /// predicted from `r`) share: each of a sample of them searches a long way along both
 /// axes, and the vector most of them agree on wins.
-fn global_motion(cur: &LowRes, r: &LowRes, est: &Est) -> Option<[i16; 2]> {
+fn global_motion(cur: &LowRes, r: &Plane, est: &Est) -> Option<[i16; 2]> {
     let (mb_w, mb_h) = (cur.mb_w, cur.mb_h);
     let bad = |i: &usize| cur.intra[*i] >= 200 && est.mb_cost[*i] as u32 * 2 > cur.intra[*i] as u32;
     let count = (0..mb_w * mb_h).filter(bad).count();
@@ -347,22 +376,88 @@ fn global_motion(cur: &LowRes, r: &LowRes, est: &Est) -> Option<[i16; 2]> {
     (n * 4 >= asked && n >= 3).then_some([mv[0] as i16, mv[1] as i16])
 }
 
-/// [`estimate`] towards the picture before, with a search for motion that is out of
+/// [`estimate_p`] towards the picture before, with a search for motion that is out of
 /// reach of the block search when the result is poor.
 pub fn estimate_adjacent(pool: Option<&Pool>, cur: &LowRes, prev: &LowRes, prev_est: Option<&Est>) -> Est {
-    let est = estimate(pool, cur, prev, None, prev_est.map(|a| (a, [1, 0])));
+    let (est, weighted) = estimate_weighted(pool, cur, prev, prev_est.map(|a| (a, [1, 0])));
+    let prev = weighted.as_ref().unwrap_or(&prev.plane);
     match global_motion(cur, prev, &est) {
         Some(global) if global != est.global => {
             let start = Est { global, ..est };
             let again = estimate(pool, cur, prev, None, Some((&start, [1, 0])));
             if again.cost < start.cost {
-                again
+                Est { weight: start.weight, ..again }
             } else {
                 Est { global: [0; 2], ..start }
             }
         }
         _ => est,
     }
+}
+
+/// [`estimate`] of a P picture, from the weighted reference if that is the better one.
+pub fn estimate_p(pool: Option<&Pool>, cur: &LowRes, r: &LowRes, hint: Option<(&Est, [i32; 2])>) -> Est {
+    estimate_weighted(pool, cur, r, hint).0
+}
+
+/// [`estimate_p`] and the weighted reference, if it is used.
+fn estimate_weighted(
+    pool: Option<&Pool>,
+    cur: &LowRes,
+    r: &LowRes,
+    hint: Option<(&Est, [i32; 2])>,
+) -> (Est, Option<Plane>) {
+    let est = estimate(pool, cur, &r.plane, None, hint);
+    let (Some(cs), Some(rs)) = (&cur.stats, &r.stats) else { return (est, None) };
+    if !cs.differs(rs) {
+        return (est, None);
+    }
+    let Some(w) = weight::luma(cs, rs) else { return (est, None) };
+    let dsp = fffmpeg_h264dsp::Dsp::best();
+    // The vectors of `est` have adapted to the wrong brightness, so they only tell for small
+    // changes; where the change is plain, the search decides.
+    if !cs.differs_much(rs) && !weight_helps(cur, &r.plane, &est, w, &dsp) {
+        return (est, None);
+    }
+    let plane = Plane::new(r.plane.w, r.plane.h, r.plane.pad);
+    weight::copy_plane(pool, &dsp, &r.plane, &plane, w);
+    let again = estimate(pool, cur, &plane, None, hint);
+    if again.cost * 100 < est.cost * 98 {
+        (Est { weight: Some(w), ..again }, Some(plane))
+    } else {
+        (est, None)
+    }
+}
+
+/// Does the weight make the prediction clearly better, with the motion of `est`?
+fn weight_helps(cur: &LowRes, r: &Plane, est: &Est, w: weight::Weight, dsp: &fffmpeg_h264dsp::Dsp) -> bool {
+    let (mut plain, mut weighted) = (0u64, 0u64);
+    let stride = cur.plane.stride;
+    for (i, mv) in est.mv[0].iter().enumerate() {
+        let (mx, my) = (i % cur.mb_w, i / cur.mb_w);
+        // A quarter of the blocks is enough.
+        if mx & 1 != 0 || my & 1 != 0 {
+            continue;
+        }
+        let (x, y) = ((mx * 8) as i32, (my * 8) as i32);
+        let mut t = [0u8; 64];
+        // SAFETY: the vectors are those of a search of this plane, which keeps blocks inside
+        // its padding; `t` holds 8 rows of 8 samples.
+        let (a, b) = unsafe {
+            let cp = cur.plane.at(x as isize, y as isize) as *const u8;
+            match block(r, x, y, [mv[0] as i32, mv[1] as i32]) {
+                (p, None) => pixel::copy(t.as_mut_ptr(), 8, p, stride, 8, 8),
+                (p, Some(q)) => pixel::avg2(t.as_mut_ptr(), 8, p, stride, q, stride, 8, 8),
+            }
+            let a = pixel::satd(cp, stride, t.as_ptr(), 8, 8, 8);
+            (dsp.weight[1])(t.as_mut_ptr(), 8, 8, w.denom as i32, w.w as i32, w.o as i32);
+            (a, pixel::satd(cp, stride, t.as_ptr(), 8, 8, 8))
+        };
+        let ic = cur.intra[i] as u32;
+        plain += a.min(ic) as u64;
+        weighted += b.min(ic) as u64;
+    }
+    weighted * 100 < plain * 98
 }
 
 /// Where [`estimate_row`] writes; every element is written by one thread.
@@ -378,8 +473,8 @@ struct Out<'a> {
 #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
 unsafe fn estimate_row_avx2(
     cur: &LowRes,
-    r0: &LowRes,
-    r1: Option<&LowRes>,
+    r0: &Plane,
+    r1: Option<&Plane>,
     hint: Option<(&Est, [i32; 2])>,
     my: usize,
     out: &Out,
@@ -391,8 +486,8 @@ unsafe fn estimate_row_avx2(
 #[inline(always)]
 fn estimate_row<K: Kernels>(
     cur: &LowRes,
-    r0: &LowRes,
-    r1: Option<&LowRes>,
+    r0: &Plane,
+    r1: Option<&Plane>,
     hint: Option<(&Est, [i32; 2])>,
     my: usize,
     out: &Out,
@@ -404,6 +499,13 @@ fn estimate_row<K: Kernels>(
     let mut tmp = [[0u8; 64]; 2];
     for mx in 0..mb_w {
         let i = my * mb_w + mx;
+        if copies_left(cur.sparse, mx, my) {
+            out.cost.set(i, out.cost.get(i - 1));
+            out.mode.set(i, out.mode.get(i - 1));
+            out.mv[0].set(i, left[0]);
+            out.mv[1].set(i, left[1]);
+            continue;
+        }
         let (x, y) = ((mx * 8) as i32, (my * 8) as i32);
         let lo = [-LMARGIN - x, -LMARGIN - y];
         let hi = [(mb_w * 8) as i32 + LMARGIN - 8 - x, (mb_h * 8) as i32 + LMARGIN - 8 - y];
@@ -475,8 +577,8 @@ fn estimate_row<K: Kernels>(
 pub fn estimate(
     pool: Option<&Pool>,
     cur: &LowRes,
-    r0: &LowRes,
-    r1: Option<&LowRes>,
+    r0: &Plane,
+    r1: Option<&Plane>,
     hint: Option<(&Est, [i32; 2])>,
 ) -> Est {
     let (mb_w, mb_h) = (cur.mb_w, cur.mb_h);
@@ -500,6 +602,7 @@ pub fn estimate(
         intra_mbs: mode.iter().filter(|&&m| m == 0).count() as u32,
         mb_cost,
         mode,
+        weight: None,
         global: hint
             .map_or([0; 2], |(h, scale)| [0, 1].map(|k| (h.global[k] as i32 * scale[0]).clamp(-2000, 2000) as i16)),
         mv: [(0..n).map(|i| mv_s[0].get(i)).collect(), (0..n).map(|i| mv_s[1].get(i)).collect()],

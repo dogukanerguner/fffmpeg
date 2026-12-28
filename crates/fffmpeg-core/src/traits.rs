@@ -28,6 +28,11 @@ pub trait Demuxer: Send {
     fn seek(&mut self, _ts_us: i64) -> Result<()> {
         Err(Error::unsupported("seeking is not supported by this demuxer"))
     }
+    /// `-seek2any`: seek to the packet at `ts_us` itself, keyframe or not. Formats that make no
+    /// difference seek as usual.
+    fn seek_any(&mut self, ts_us: i64) -> Result<()> {
+        self.seek(ts_us)
+    }
     /// After a `seek` in a format that can be entered at any packet: the byte position of
     /// the packet at the target. `seek` itself goes back to the keyframe a decoder needs;
     /// a stream copy starts here, as ffmpeg's does. `None`: no difference.
@@ -96,6 +101,9 @@ pub trait Decoder: Send {
     fn flush(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Whether whoever takes the frames still has some waiting. A decoder that works ahead on
+    /// several threads can do with less of a lead then, and with less memory.
+    fn supplied(&mut self, _supplied: bool) {}
     /// Drop all buffered state after a seek.
     fn reset(&mut self) {}
 }

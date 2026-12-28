@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "crossbeam-channel",
  "ctrlc",
@@ -543,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-aac"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-audio",
  "fffmpeg-core",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-ac3"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-audio",
  "fffmpeg-core",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-afilters"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-audio"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-codecs-audio"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-audio",
  "fffmpeg-core",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-codecs-video"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "filmcraft-vp9",
@@ -616,14 +616,14 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
 name = "fffmpeg-ffv1"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -631,14 +631,14 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-formats"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-h264"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "fffmpeg-formats",
@@ -648,14 +648,14 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-h264dsp"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-h264enc"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "fffmpeg-h264",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-image"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "miniz_oxide",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-jpeg"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -682,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-matroska"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "miniz_oxide",
@@ -690,25 +690,26 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-mp4"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-mpegts"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-net"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes",
  "fffmpeg-core",
  "getrandom 0.3.4",
+ "ghash",
  "rustls",
  "socket2",
  "webpki-roots",
@@ -716,21 +717,21 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-pcm"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-raw"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-svtav1"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-codecs-video",
  "fffmpeg-core",
@@ -739,7 +740,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-vfilters"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "rayon",
@@ -747,7 +748,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-vfx"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
  "fontdue",
@@ -756,14 +757,14 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-videotoolbox"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
 ]
 
 [[package]]
 name = "fffmpeg-vorbis"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-aac",
  "fffmpeg-audio",
@@ -772,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "fffmpeg-x264"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "fffmpeg-core",
 ]
@@ -858,6 +859,16 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi 7.2.0",
+]
+
+[[package]]
+name = "ghash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
+dependencies = [
+ "opaque-debug",
+ "polyval",
 ]
 
 [[package]]
@@ -1210,6 +1221,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "opaque-debug"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
 name = "openh264"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1277,6 +1294,18 @@ checksum = "2562f7914a879222f3cd7641f89ed8f7f0d9784cd17252fb6ca092e7eab03560"
 dependencies = [
  "base64",
  "serde_core",
+]
+
+[[package]]
+name = "polyval"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d1fe60d06143b2430aa532c94cfe9e29783047f06c0d7fd359a9a51b729fa25"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "opaque-debug",
+ "universal-hash",
 ]
 
 [[package]]
@@ -2027,6 +2056,16 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "universal-hash"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
+dependencies = [
+ "crypto-common",
+ "subtle",
+]
 
 [[package]]
 name = "untrusted"

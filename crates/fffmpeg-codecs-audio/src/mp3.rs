@@ -79,11 +79,24 @@ impl Kernel for MpaKernel {
                 break;
             };
             let len = if h.frame_len == 0 { data.len() - off } else { h.frame_len };
-            if len <= 4 || off + len > data.len() {
-                // The file was cut here. ffmpeg drops such a frame without a word.
+            if len <= 4 {
                 return out;
             }
-            let frame = &data[off..off + len];
+            // The file was cut inside this frame. What is there is decoded, like in ffmpeg: the
+            // audio of a layer III frame often lies in the frames before it.
+            let cut = off + len > data.len();
+            let padded;
+            let frame = if cut {
+                if data.len() - off < MIN_CUT_FRAME {
+                    return out;
+                }
+                let mut whole = data[off..].to_vec();
+                whole.resize(len, 0);
+                padded = whole;
+                &padded[..]
+            } else {
+                &data[off..off + len]
+            };
             off += len;
             let dec = match self.decoder_for(&h) {
                 Ok(d) => d,
@@ -94,6 +107,7 @@ impl Kernel for MpaKernel {
             };
             match sym::decode(dec.as_mut(), "mpeg audio", frame, h.samples as u64, 32) {
                 Ok(block) => out.blocks.push(block),
+                Err(_) if cut => return out,
                 Err(e) => out.error = Some(e),
             }
         }
@@ -127,6 +141,9 @@ impl Stage for MpaStage {
         self.out.reset();
     }
 }
+
+/// A frame cut off before this many bytes has nothing to decode.
+const MIN_CUT_FRAME: usize = 8;
 
 /// Bytes of a frame that never hold main data: header, CRC and the largest side info.
 const MAX_FRAME_OVERHEAD: usize = 4 + 2 + 32;

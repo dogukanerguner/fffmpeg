@@ -37,6 +37,8 @@ pub(crate) struct Group {
     pub mid_tree: Option<Vec<f32>>,
     /// The B pictures with their look-ahead costs, in display order.
     pub between: Vec<(InFrame, u64)>,
+    /// Of the first picture of a scene: what the pictures of the scene will cost.
+    pub start: Option<u64>,
     /// What rate control should expect from here on, and the pictures up to the next key.
     pub plan: Option<(VecDeque<Planned>, usize)>,
 }
@@ -123,7 +125,10 @@ impl Decider {
         // Start from the motion towards the previous picture, scaled by distance.
         let scale = [(f.display - r0.display) as i32, r1.map_or(0, |r| (f.display - r.display) as i32)];
         let hint = f.adj.as_ref().map(|a| (&**a, scale));
-        let e = Arc::new(lookahead::estimate(pool, low, r0, r1.map(|r| &**r), hint));
+        let e = Arc::new(match r1 {
+            Some(r1) => lookahead::estimate(pool, low, &r0.plane, Some(&r1.plane), hint),
+            None => lookahead::estimate_p(pool, low, r0, hint),
+        });
         self.queue[k].ests.push((key, e.clone()));
         e
     }
@@ -322,6 +327,7 @@ impl Decider {
                 }
             }
         }
+        let start = (slice_type == SLICE_I && (self.anchor.is_none() || self.scenecut(a))).then(|| self.scene_cost(a));
         let plan = self.want_plan.then(|| self.plan(a, slice_type, idr, &costs));
         let anchor = self.queue.remove(a).unwrap();
         self.anchor_low = anchor.low.clone();
@@ -331,7 +337,20 @@ impl Decider {
         }
         let cost = costs[a];
         let between = costs.iter().take(a).map(|&c| (self.queue.pop_front().unwrap(), c)).collect();
-        Group { anchor, slice_type, idr, cost, tree, mid_tree, between, plan }
+        Group { anchor, slice_type, idr, cost, tree, mid_tree, between, plan, start }
+    }
+
+    /// What a picture of the scene that starts with queue entry `a` will cost: the mean
+    /// of those the look-ahead holds, or a guess from the first picture.
+    fn scene_cost(&self, a: usize) -> u64 {
+        let costs = (a + 1..self.queue.len())
+            .take_while(|&k| !self.scenecut(k))
+            .filter_map(|k| self.queue[k].adj.as_ref().map(|e| e.cost));
+        let (sum, n) = costs.fold((0, 0), |(sum, n), c| (sum + c, n + 1));
+        match n {
+            0 => self.queue[a].low.as_ref().map_or(0, |l| l.intra_sum) * 3 / 20,
+            _ => sum / n,
+        }
     }
 
     /// What rate control is told is coded next: anchor `a` of the queue, the B pictures

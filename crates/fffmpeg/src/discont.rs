@@ -31,6 +31,11 @@ impl Discontinuity {
         }
     }
 
+    /// What has been added to the timestamps of the last packet (microseconds).
+    pub fn offset_us(&self) -> i64 {
+        self.offset_us
+    }
+
     /// Correct the timestamps of the next packet read from the input.
     pub fn apply(&mut self, pkt: &mut Packet, media: MediaType) {
         if !self.enabled || !pkt.time_base.is_valid() {

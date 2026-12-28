@@ -663,10 +663,7 @@ impl Mp4Demuxer {
             self.timecode_refs.push((index, trak.tmcd_refs.clone()));
         }
         if st.params.is_video() {
-            let rot = rotation_from_matrix(&trak.matrix);
-            if rot != 0 {
-                st.metadata.set("rotate", rot.to_string());
-            }
+            fffmpeg_core::Orientation::from_matrix(&trak.matrix).store(&mut st.metadata);
         }
         let trex = self.trex.iter().find(|(id, _)| *id == trak.track_id).map(|(_, t)| *t).unwrap_or_default();
         let nb = if samples.is_empty() { 0 } else { trak.sample_count.max(1) as u64 };
@@ -1188,6 +1185,17 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn seek(&mut self, ts_us: i64) -> Result<()> {
+        self.seek_to(ts_us, false)
+    }
+
+    fn seek_any(&mut self, ts_us: i64) -> Result<()> {
+        self.seek_to(ts_us, true)
+    }
+}
+
+impl Mp4Demuxer {
+    /// `any`: stay at the sample at the position, even if it is no key frame.
+    fn seek_to(&mut self, ts_us: i64, any: bool) -> Result<()> {
         if !self.input.is_seekable() {
             return Err(Error::unsupported("cannot seek in a non-seekable mp4 input"));
         }
@@ -1201,14 +1209,16 @@ impl Demuxer for Mp4Demuxer {
         let t = &self.tracks[ri];
         let target =
             fffmpeg_core::rational::rescale_floor(ts_us, Rational::MICROS, Rational::new(1, t.timescale as i64));
+        // ffmpeg's `-seek2any` compares with decode times counted from the first sample
+        let target = if any { target + t.samples[0].dts.min(0) } else { target };
         // Last sample whose dts <= target, then walk back to a key frame presented at or before the target.
         let mut i = t.samples.partition_point(|s| s.dts <= target).saturating_sub(1);
         // B-frames: a sample decoded slightly later may still be presented before the target; that
         // never moves the key frame choice forward, so walking back is enough.
-        while i > 0 && !(t.samples[i].key && t.pts(&t.samples[i]) <= target) {
+        while !any && i > 0 && !(t.samples[i].key && t.pts(&t.samples[i]) <= target) {
             i -= 1;
         }
-        if !t.samples[i].key {
+        if !any && !t.samples[i].key {
             if let Some(k) = t.samples.iter().position(|s| s.key) {
                 i = k;
             }
@@ -1228,7 +1238,7 @@ impl Demuxer for Mp4Demuxer {
             }
             let target = rescale(ref_us, Rational::MICROS, Rational::new(1, t.timescale as i64));
             let mut j = t.samples.partition_point(|s| s.dts <= target).saturating_sub(1);
-            while j > 0 && !t.samples[j].key {
+            while !any && j > 0 && !t.samples[j].key {
                 j -= 1;
             }
             t.cur = j;
@@ -2131,16 +2141,6 @@ fn wvtt_text(sample: &[u8]) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Clockwise rotation in degrees (0, 90, 180, 270, ...) described by a tkhd matrix.
-fn rotation_from_matrix(m: &[i32; 9]) -> i32 {
-    let (a, b) = (m[0] as f64, m[1] as f64);
-    if a == 0.0 && b == 0.0 {
-        return 0;
-    }
-    let deg = b.atan2(a).to_degrees().round() as i32;
-    deg.rem_euclid(360)
-}
-
 /// Seconds since 1904-01-01 → ISO 8601.
 /// Four bytes the way ffmpeg prints a fourcc: anything unusual as `[n]`.
 fn fourcc_text(v: [u8; 4]) -> String {
@@ -2410,15 +2410,6 @@ fn data_value(tag: &[u8; 4], d: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rotation() {
-        let id = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
-        assert_eq!(rotation_from_matrix(&id), 0);
-        assert_eq!(rotation_from_matrix(&[0, 0x10000, 0, -0x10000, 0, 0, 0, 0, 0x4000_0000]), 90);
-        assert_eq!(rotation_from_matrix(&[-0x10000, 0, 0, 0, -0x10000, 0, 0, 0, 0x4000_0000]), 180);
-        assert_eq!(rotation_from_matrix(&[0, -0x10000, 0, 0x10000, 0, 0, 0, 0, 0x4000_0000]), 270);
-    }
 
     #[test]
     fn dates() {

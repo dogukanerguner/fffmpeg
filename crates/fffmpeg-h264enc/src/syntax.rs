@@ -89,27 +89,33 @@ fn nc_of(a: u8, b: u8) -> i32 {
     }
 }
 
-/// Write one residual block (levels in scan order). `nc` selects the coefficient
-/// token table; -1 = chroma DC.
-pub fn cavlc_block(w: &mut BitWriter, levels: &[i16], nc: i32) {
-    let max = levels.len();
+/// Write one residual block: the levels from `first` on, of `max`, in scan order (those
+/// before and after are ignored). `nc` selects the coefficient token table; -1 = chroma DC.
+pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
+    debug_assert!(first + max <= 16);
+    let mut mask = (crate::pixel::nonzero16(levels) >> first) & ((1 << max) - 1);
+    let n = mask.count_ones() as usize;
+    // The levels from the highest frequency down, and the zeros before each of them.
     let mut lv = [0i32; 16];
-    let mut pos = [0usize; 16];
-    let mut n = 0usize;
-    for i in (0..max).rev() {
-        if levels[i] != 0 {
-            lv[n] = levels[i] as i32;
-            pos[n] = i;
-            n += 1;
-        }
+    let mut runs = [0u8; 16];
+    let mut last = 31 - (mask | 1).leading_zeros();
+    let tz = last as usize + 1 - n.max(1);
+    for i in 0..n {
+        lv[i & 15] = levels[(first + last as usize) & 15] as i32;
+        mask &= !(1 << last);
+        let next = 31 - (mask | 1).leading_zeros();
+        runs[i & 15] = (last - next).wrapping_sub(1) as u8;
+        last = next;
     }
     let mut t1 = 0usize;
+    let mut signs = 0;
     while t1 < n.min(3) && lv[t1].abs() == 1 {
+        signs = signs << 1 | (lv[t1] < 0) as u32;
         t1 += 1;
     }
     let ti = 4 * n + t1;
-    if nc < 0 {
-        w.put(CHROMA_DC_TOKEN_LEN[ti] as u32, CHROMA_DC_TOKEN_BITS[ti] as u32);
+    let (len, bits) = if nc < 0 {
+        (CHROMA_DC_TOKEN_LEN[ti], CHROMA_DC_TOKEN_BITS[ti])
     } else {
         let tab = match nc {
             0..=1 => 0,
@@ -117,17 +123,14 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16], nc: i32) {
             4..=7 => 2,
             _ => 3,
         };
-        w.put(COEFF_TOKEN_LEN[tab][ti] as u32, COEFF_TOKEN_BITS[tab][ti] as u32);
-    }
+        (COEFF_TOKEN_LEN[tab][ti], COEFF_TOKEN_BITS[tab][ti])
+    };
+    w.put(len as u32 + t1 as u32, (bits as u32) << t1 | signs);
     if n == 0 {
         return;
     }
-    for &l in &lv[..t1] {
-        w.put(1, (l < 0) as u32);
-    }
     let mut suffix_len = if n > 10 && t1 < 3 { 1u32 } else { 0 };
-    for i in t1..n {
-        let l = lv[i];
+    for (i, &l) in lv[..n].iter().enumerate().skip(t1) {
         let mut code = if l > 0 { 2 * l - 2 } else { -2 * l - 1 } as u32;
         if i == t1 && t1 < 3 {
             code -= 2;
@@ -136,44 +139,48 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16], nc: i32) {
             if code < 14 {
                 w.put(code + 1, 1);
             } else if code < 30 {
-                w.put(15, 1);
-                w.put(4, code - 14);
+                w.put(19, 1 << 4 | (code - 14));
             } else {
-                w.put(16, 1);
-                w.put(12, code - 30);
+                w.put(28, 1 << 12 | (code - 30));
             }
-        } else if (code >> suffix_len) < 15 {
-            w.put((code >> suffix_len) + 1, 1);
-            w.put(suffix_len, code & ((1 << suffix_len) - 1));
-        } else {
-            w.put(16, 1);
-            w.put(12, code - (15 << suffix_len));
-        }
-        if suffix_len == 0 {
             suffix_len = 1;
+        } else if (code >> suffix_len) < 15 {
+            w.put((code >> suffix_len) + 1 + suffix_len, 1 << suffix_len | (code & ((1 << suffix_len) - 1)));
+        } else {
+            w.put(28, 1 << 12 | (code - (15 << suffix_len)));
         }
         if l.unsigned_abs() > (3 << (suffix_len - 1)) && suffix_len < 6 {
             suffix_len += 1;
         }
     }
-    let tz = pos[0] + 1 - n;
+    // All the zeros fit: at most 9 bits for their number, 3 for each run, and 8 more for
+    // long ones.
+    let (mut len, mut bits) = (0u32, 0u64);
+    let mut add = |n: u8, v: u8| {
+        len += n as u32;
+        bits = bits << n | v as u64;
+    };
     if n < max {
         if nc < 0 {
-            w.put(CHROMA_DC_TOTAL_ZEROS_LEN[n - 1][tz] as u32, CHROMA_DC_TOTAL_ZEROS_BITS[n - 1][tz] as u32);
+            add(CHROMA_DC_TOTAL_ZEROS_LEN[n - 1][tz], CHROMA_DC_TOTAL_ZEROS_BITS[n - 1][tz]);
         } else {
-            w.put(TOTAL_ZEROS_LEN[n - 1][tz] as u32, TOTAL_ZEROS_BITS[n - 1][tz] as u32);
+            add(TOTAL_ZEROS_LEN[n - 1][tz], TOTAL_ZEROS_BITS[n - 1][tz]);
         }
     }
     let mut left = tz;
-    for i in 0..n - 1 {
+    for &run in &runs[..n - 1] {
         if left == 0 {
             break;
         }
-        let run = pos[i] - pos[i + 1] - 1;
-        let t = left.min(7) - 1;
-        w.put(RUN_LEN[t][run] as u32, RUN_BITS[t][run] as u32);
+        let (t, run) = (left.min(7) - 1, run as usize);
+        add(RUN_LEN[t][run], RUN_BITS[t][run]);
         left -= run;
     }
+    if len > 32 {
+        w.put(len - 32, (bits >> 32) as u32);
+        len = 32;
+    }
+    w.put(len, bits as u32);
 }
 
 /// Write the macroblock layer of a non-skipped macroblock with CAVLC.
@@ -268,8 +275,9 @@ pub fn write_mb_cavlc(
         nc_of(st.nnz.get(idx - 1), st.nnz.get(idx - g.s4))
     };
     if md.class == I16X16 {
-        cavlc_block(w, &md.luma_dc, nc_luma(0, 0));
+        cavlc_block(w, &md.luma_dc, 0, 16, nc_luma(0, 0));
     }
+    let luma = md.luma.as_chunks::<16>().0;
     for b8 in 0..4 {
         if md.cbp & (1 << b8) == 0 {
             continue;
@@ -278,29 +286,31 @@ pub fn write_mb_cavlc(
             let z = 4 * b8 + k;
             let nc = nc_luma(BLK_XY[z].0 as usize, BLK_XY[z].1 as usize);
             if md.class == I16X16 {
-                cavlc_block(w, &md.luma[16 * z + 1..16 * z + 16], nc);
+                cavlc_block(w, &luma[z], 1, 15, nc);
             } else if md.t8x8 {
                 let mut t = [0i16; 16];
                 for (i, v) in t.iter_mut().enumerate() {
                     *v = md.luma[64 * b8 + 4 * i + k];
                 }
-                cavlc_block(w, &t, nc);
+                cavlc_block(w, &t, 0, 16, nc);
             } else {
-                cavlc_block(w, &md.luma[16 * z..16 * z + 16], nc);
+                cavlc_block(w, &luma[z], 0, 16, nc);
             }
         }
     }
     let cc = md.cbp >> 4;
     if cc != 0 {
         for pl in 0..2 {
-            cavlc_block(w, &md.chroma_dc[pl], -1);
+            let mut t = [0; 16];
+            t[..4].copy_from_slice(&md.chroma_dc[pl]);
+            cavlc_block(w, &t, 0, 4, -1);
         }
         if cc == 2 {
             for pl in 0..2 {
                 for b in 0..4 {
                     let idx = g.b8(mbx * 2 + (b & 1), mby * 2 + (b >> 1));
                     let nc = nc_of(st.nnzc[pl].get(idx - 1), st.nnzc[pl].get(idx - g.s8));
-                    cavlc_block(w, &md.chroma_ac[pl][b][1..16], nc);
+                    cavlc_block(w, &md.chroma_ac[pl][b], 1, 15, nc);
                 }
             }
         }

@@ -2,12 +2,6 @@
 
 ## Unreleased
 
-- H.264 decoding needs 5–7 % less time on camera pictures: less work to set up inter macroblocks and to find the
-  edges that the deblocking filter changes, and Cb and Cr filtered together. The decoder alone, one thread / all cores,
-  same five clips: Intel Xeon 6975P-C 1.23 / 1.23 times as fast as ffmpeg 8 (1.17 / 1.18 before), EPYC 9V74 1.26 / 1.30
-  (1.20 / 1.24), EPYC 7763 1.24 / 1.25 (1.16 / 1.17); Neoverse-N2 1.55 / 1.73 times as fast as ffmpeg 6.1 (1.46 / 1.64).
-  Rush hour, the slowest clip on x86-64, is 8–11 % faster on one thread.
-- H.264 decoding with many threads needs less memory: 131 MB instead of 145 MB at 1080p on ten cores (ffmpeg: 112 MB).
 - Opus 5.1 decoding on x86-64 needs a third less CPU time, 0.9 to 1.0 times that of ffmpeg 8 (it was 1.35 to 1.5 times)
   and is 2.7 to 3.1 times as fast on four cores (1.8 to 2.0 before); on one thread 1.1 to 1.2 times as fast (0.8 before).
   WAV → Opus is 1.6 to 1.75 times as fast as ffmpeg with libopus there (1.35 to 1.45 before), with the same bitstream as
@@ -16,6 +10,60 @@
   (1.45 to 1.55 before), 2.1 to 2.2 times on camera pictures on x86-64 (1.7 before). Sizes change by −2 to +1 %.
 - GIF encoding on x86-64: 1.3 to 1.8 times as fast as ffmpeg (1.0 to 1.25 before), same files. `gblur` there needs 5 to
   8 % less CPU time.
+
+## 0.5.1 — 2026-12-28
+
+- `libfffh264` codes fades and flashes with explicit weighted prediction in P pictures, from `superfast` on (`-weightp 0`
+  turns it off). Five clips with fades, a cross-fade and flashes need 15 to 16 % fewer bits at equal PSNR; an animated
+  film with fades went from 12 % more bits than libx264's `medium` to 1 % more. Other clips are as before.
+- `libfffh264 -preset slow` takes about a fifth less time on clips with much motion and needs as many bits as before
+  on average; on x86-64 it now takes 0.85–0.91 times as long as libx264's (it was 1.01–1.08). `faster` also takes 7 % less
+  time on such clips, for 0.2 % more bits.
+- `libfffh264 -preset ultrafast` and `superfast`: better motion search and skip decisions, cheaper intra decisions and a
+  steadier quantiser. On x86-64 `ultrafast` now takes 0.96–1.04 times as long as OpenH264 with one thread and 0.81–0.86 times with
+  all of four, `superfast` 1.06–1.14 and 0.85–0.90 times (0.4.0, in earlier runs on such machines: 1.35 and 1.04, 1.81 and 1.40).
+  `ultrafast` needs 6 % fewer bits at equal PSNR than before and is still a Constrained Baseline stream: 9 % more bits
+  than OpenH264, which uses CABAC (it was 17 %), and 37 % fewer than libx264's `ultrafast` (15 clips). `superfast` needs
+  about 1 % more bits than before, 16 % fewer than OpenH264 and 12 % fewer than libx264's.
+- `libfffh264 -preset veryfast` to `medium` are faster once more: on x86-64 `veryfast` takes 0.84–0.90 times as long as
+  libx264's, `medium` 0.79–0.82 times.
+- `libfffh264 -tune zerolatency` hands out every picture at once with several threads, too; it was one picture late.
+- Fixed: `libfffh264 -subq 0` with `-preset slow` and slower wrote streams that decoders show with growing errors.
+- `scripts/bench.py --encoder` times the native H.264 encoder preset by preset against libx264 and OpenH264.
+- H.264 decoding needs 5–7 % less time on camera pictures: less work to set up inter macroblocks and to find the
+  edges that the deblocking filter changes, and Cb and Cr filtered together. The decoder alone, one thread / all cores,
+  same five clips: Intel Xeon 6975P-C 1.23 / 1.23 times as fast as ffmpeg 8 (1.17 / 1.18 before), EPYC 9V74 1.26 / 1.30
+  (1.20 / 1.24), EPYC 7763 1.24 / 1.25 (1.16 / 1.17); Neoverse-N2 1.55 / 1.73 times as fast as ffmpeg 6.1 (1.46 / 1.64).
+  Rush hour, the slowest clip on x86-64, is 8–11 % faster on one thread.
+- H.264 decoding with many threads needs less memory: 131 MB instead of 145 MB at 1080p on ten cores (ffmpeg: 112 MB).
+- `overlay` picks its working format as ffmpeg does (`format=auto`, `rgb`, …) and gives the same samples, on a main picture with
+  an alpha channel, too. The conversions between formats with alpha are swscale's.
+- `scale` obeys its flags (`bilinear`, `accurate_rnd`, …) when only the pixel format changes. RGB made of YUV that is scaled
+  back to YUV has limited range again (it was written as full range), and `out_range` and `out_color_matrix` count for RGB input.
+- `alimiter` gives ffmpeg's samples.
+- The `r_frame_rate` guess on irregular time stamps is ffmpeg's in nearly all cases (it showed the clock of the file).
+- `libx264` gets the exact times with `-enc_time_base` or without a known frame rate: the decode times ran at a constant rate.
+- `-t 0` and other empty outputs hold no audio frame and work with `libopus` at 44.1 kHz; `-fps_mode drop`; the first of several
+  `-vsync` counts where the later ones are numbers; formats without an encoder (`amr`, `gsm`) give ffmpeg's message and status.
+- **The rotation of phone videos counts in `-filter_complex` too** (they were filtered as stored). `-display_hflip` and
+  `-display_vflip`, any angle for `-display_rotation`, and mirrored pictures in MP4 and Matroska files, read and written.
+- A stream may change on the way: pictures of another size, sound of another rate or number of channels (AAC in ADTS and MPEG-TS,
+  AC-3). The filters start anew and the output stays as it began, as in ffmpeg. Such pictures were an error, and raw `.aac` and
+  `.ac3` files ended at the change; in MPEG-TS the sound went on at the wrong pitch. `-noautoscale`, `-reinit_filter 0`.
+- `-isync`, `-frame_drop_threshold`, `-debug_ts`; streams of unknown type in MPEG-TS stop a `-map` that names them unless
+  `-copy_unknown` or `-ignore_unknown` is given; `-sdp_file` without an RTP output is an error.
+- `-itsscale` counts from the start of the file, and `-copyts -start_at_zero` from the first of the streams that are used.
+- `fffprobe -safe 0` no longer complains about "Unsafe file name".
+- The filters `identity`, `entropy`, `siti` and `bitplanenoise`; VOC files and True Audio (`tta`), read and written.
+- `-seek2any` for MP4 and MOV. The last frame of an MP3 or MP2 file that was cut off is decoded as far as it goes.
+- `srt://`: rendezvous (`mode=rendezvous`), AES-GCM (`cryptomode=gcm`), several receivers at once from one listener
+  (`max_callers`); `sndbuf` and `lossmaxttl` do what they say; everything arrives before a sender hangs up, however
+  much the network loses. A sender with a small `kmrefreshrate` on a bad network no longer changes keys too early,
+  which made the receiver decrypt repeated packets with the wrong one (wrong data in 0.5.0). Sending without `-re`
+  no longer leaves too little time to repeat a lost packet. On Windows SRT sockets no longer use timeouts.
+- Transcoding files needs less memory (6–14 % on four-core servers with libx264): the queues of pictures between the stages
+  start short and only grow when a stage runs late, and the H.264 decoder keeps a smaller lead while the encoder has
+  pictures waiting.
 
 ## 0.5.0 — 2026-12-28
 

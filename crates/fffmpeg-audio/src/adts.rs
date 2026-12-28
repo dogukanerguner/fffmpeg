@@ -69,6 +69,7 @@ struct Adts;
 
 impl Framing for Adts {
     const KEEP_TRUNCATED: bool = true;
+    const EVEN_STEPS: bool = true;
     type Header = AdtsHeader;
     const HEADER_LEN: usize = 7;
     fn parse(buf: &[u8]) -> Option<AdtsHeader> {
@@ -156,13 +157,12 @@ pub struct AdtsMuxer {
     /// (object type, sample rate index, channel configuration)
     config: Option<(u8, u8, u8)>,
     /// Packets already carry ADTS headers (stream without extradata).
-    passthrough: Option<bool>,
     header_written: bool,
 }
 
 /// `adts` muxer factory.
 pub fn create(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
-    Ok(Box::new(AdtsMuxer { out, config: None, passthrough: None, header_written: false }))
+    Ok(Box::new(AdtsMuxer { out, config: None, header_written: false }))
 }
 
 impl Muxer for AdtsMuxer {
@@ -173,7 +173,6 @@ impl Muxer for AdtsMuxer {
         let p = &streams[0].params;
         if !p.extradata.is_empty() {
             self.config = Some(parse_asc(&p.extradata)?);
-            self.passthrough = Some(false);
         } else if let Some(index) = AAC_SAMPLE_RATES.iter().position(|&r| r == p.sample_rate) {
             // No AudioSpecificConfig: assume AAC-LC unless the packets turn out to be ADTS already.
             let channels = match p.channels {
@@ -195,9 +194,8 @@ impl Muxer for AdtsMuxer {
         if d.is_empty() {
             return Ok(());
         }
-        let passthrough =
-            *self.passthrough.get_or_insert_with(|| AdtsHeader::parse(d).is_some_and(|h| h.frame_size == d.len()));
-        if passthrough {
+        // (no raw frame begins like a header: that would be its end)
+        if AdtsHeader::parse(d).is_some_and(|h| h.frame_size == d.len()) {
             return self.out.write(d);
         }
         let Some((aot, index, channels)) = self.config else {

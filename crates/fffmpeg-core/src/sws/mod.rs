@@ -947,7 +947,17 @@ impl Scaler {
                 kernels::ramp(&k.ramp, &ly[..n], &cu, &cv, [&mut r, &mut g, &mut b]);
             }
             if let Some(t) = &alpha {
-                t.from(x).v8(tier, &[64; 8], &mut a[..n]);
+                if k.full || !(two || lt == 1 && ct <= 2) {
+                    t.from(x).v8(tier, &[64; 8], &mut a[..n]);
+                } else if two {
+                    t.from(x).v8(tier, &[0; 8], &mut a[..n]);
+                } else {
+                    // (255 / 256 of it: opaque becomes 254)
+                    at(t, x, n, 0, 12, &mut yy);
+                    for (a, v) in a[..n].iter_mut().zip(&yy) {
+                        *a = ((v * 255 + (1 << 14)) >> 15).clamp(0, 255) as u8;
+                    }
+                }
             }
             put(x, [&r[..n], &g[..n], &b[..n], &a[..n]]);
         }
@@ -1266,7 +1276,8 @@ impl Component {
             }
             Source::Alpha { at, step } => {
                 for (o, s) in words[..n].iter_mut().zip(line(at.0)[at.1..].iter().step_by(step)) {
-                    *o = (*s as i16) << 6 | (*s as i16) >> 2;
+                    // (a plane is only shifted, a byte between others is spread over all bits)
+                    *o = (*s as i16) << 6 | if step == 1 { 0 } else { (*s as i16) >> 2 };
                 }
             }
             Source::Rgb { r, g, b, step, w, half } => {

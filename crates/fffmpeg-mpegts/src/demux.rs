@@ -294,6 +294,8 @@ struct Es {
     next_ts: Option<i64>,
     // ---- probing / seeking ----
     params_done: bool,
+    /// The parameters of ADTS frames unlike the first ones.
+    other_kind: Option<(u8, u8, u8)>,
     packets: u64,
     first_pts: Option<i64>,
     end_ts: Option<i64>,
@@ -329,6 +331,7 @@ impl Es {
             last_dts: None,
             next_ts: None,
             params_done: false,
+            other_kind: None,
             packets: 0,
             first_pts: None,
             end_ts: None,
@@ -948,7 +951,22 @@ impl Es {
                             vec![(h.object_type << 3) | (h.sr_index >> 1), (h.sr_index << 7) | (h.channel_config << 3)];
                         self.params_done = true;
                     }
-                    (size, strip, samples, rate) = (h.frame_size, h.header_size, h.samples, h.sample_rate);
+                    // Another rate or other channels than at the start: the frame keeps its header,
+                    // which tells the decoder (two frames that agree, not a damaged one).
+                    let kind = |h: &es::AdtsHeader| (h.object_type, h.sr_index, h.channel_config);
+                    let asc = |(o, r, c): (u8, u8, u8)| [(o << 3) | (r >> 1), (r << 7) | (c << 3)];
+                    let first = cx.st.params.extradata.as_slice();
+                    let next = d.get(h.frame_size..).and_then(es::parse_adts);
+                    let known = self.other_kind == Some(kind(&h));
+                    let other = first.len() == 2
+                        && h.channel_config != 0
+                        && first != asc(kind(&h)).as_slice()
+                        && (known || next.is_some_and(|n| kind(&n) == kind(&h)));
+                    if other {
+                        self.other_kind = Some(kind(&h));
+                    }
+                    let strip_len = if other { 0 } else { h.header_size };
+                    (size, strip, samples, rate) = (h.frame_size, strip_len, h.samples, h.sample_rate);
                 }
                 Framing::Ac3 => {
                     if d.len() < 8 {

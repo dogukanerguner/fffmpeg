@@ -14,6 +14,7 @@ pub mod caf;
 mod common;
 pub mod pcm;
 pub mod raw;
+pub mod voc;
 pub mod wav;
 
 const PCM_CODECS: &[CodecId] = &[
@@ -147,6 +148,15 @@ pub fn register(reg: &mut Registry) {
         ..FormatDesc::new("au", "Sun AU")
     });
     reg.add_format(FormatDesc {
+        extensions: &["voc"],
+        probe: Some(voc::probe),
+        demuxer: Some(voc::open),
+        muxer: Some(voc::create),
+        default_audio: CodecId::PcmS16le,
+        codecs: &[CodecId::PcmS16le, CodecId::PcmU8, CodecId::PcmAlaw, CodecId::PcmMulaw],
+        ..FormatDesc::new("voc", "Creative Voice")
+    });
+    reg.add_format(FormatDesc {
         extensions: &["caf"],
         probe: Some(caf::probe),
         demuxer: Some(caf::open),
@@ -207,7 +217,7 @@ mod tests {
         assert_eq!(reg.encoder(CodecId::PcmS24be).unwrap().sample_fmts, &[SampleFormat::S32]);
         assert_eq!(reg.encoder(CodecId::PcmS8).unwrap().sample_fmts, &[SampleFormat::U8]);
         for name in [
-            "wav", "w64", "aiff", "au", "caf", "s16le", "s16be", "u8", "s8", "s24le", "s24be", "s32le", "s32be",
+            "wav", "w64", "aiff", "au", "voc", "caf", "s16le", "s16be", "u8", "s8", "s24le", "s24be", "s32le", "s32be",
             "f32le", "f32be", "f64le", "f64be", "alaw", "mulaw", "u16le", "u16be",
         ] {
             assert!(reg.demuxer_by_name(name).is_some(), "demuxer {name}");

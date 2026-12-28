@@ -1413,13 +1413,6 @@ impl Mp4Muxer {
         let (empty, media_time, seg, track_duration) = self.edit_info(t);
         let media_duration = if tables { t.media_duration() } else { 0 };
         let track_duration = if tables { track_duration } else { 0 };
-        let rotate: i32 = t
-            .stream
-            .metadata
-            .get("rotate")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .map_or(0, |v| v.round() as i32)
-            .rem_euclid(360);
         let (disp_w, disp_h) = if p.is_video() {
             let mut dw = p.width as u64;
             if p.sar.num > 0 && p.sar.den > 0 && p.sar.num != p.sar.den {
@@ -1432,14 +1425,15 @@ impl Mp4Muxer {
         // QuickTime's own text media: subtitles in .mov, and copied chapter tracks.
         let qt_text = p.codec_id == CodecId::BinData || (p.media_type == MediaType::Subtitle && self.mov());
         w.bx(b"trak", |w| -> Result<()> {
-            let one = 0x10000i32;
             let (wf, hf) = ((disp_w as i32) << 16, (disp_h as i32) << 16);
-            let m: [i32; 9] = match rotate {
-                90 => [0, one, 0, -one, 0, 0, hf, 0, 0x4000_0000],
-                180 => [-one, 0, 0, 0, -one, 0, wf, hf, 0x4000_0000],
-                270 => [0, -one, 0, one, 0, 0, 0, wf, 0x4000_0000],
-                _ => [one, 0, 0, 0, one, 0, 0, 0, 0x4000_0000],
-            };
+            let mut m = fffmpeg_core::Orientation::of(&t.stream.metadata).matrix();
+            // quarter turns, not mirrored: move the picture back into view
+            match (m[0].signum(), m[1].signum(), m[3].signum(), m[4].signum()) {
+                (0, 1, -1, 0) => m[6] = hf,
+                (-1, 0, 0, -1) => (m[6], m[7]) = (wf, hf),
+                (0, -1, 1, 0) => m[7] = wf,
+                _ => {}
+            }
             let alt = match p.media_type {
                 MediaType::Audio => 1,
                 MediaType::Subtitle => 3,

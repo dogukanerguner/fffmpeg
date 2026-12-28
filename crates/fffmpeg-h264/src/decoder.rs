@@ -20,6 +20,13 @@ const POC_HISTORY: usize = 16;
 /// Upper bound for the picture pool: 16 references, 16 delayed pictures, the current
 /// picture and some slack for synthetic ones.
 const MAX_PICTURES: usize = 40;
+/// Pictures decoded ahead in the beginning, and when whoever takes them has some waiting: it is
+/// the slower one, and each of them takes memory twice (as a reference and as a frame).
+const AHEAD_SUPPLIED: usize = 4;
+/// Otherwise there is one more of them with every so many packets, up to one per thread.
+const AHEAD_GROWS: usize = 2;
+/// Idle picture buffers that are kept then.
+const IDLE_SUPPLIED: usize = 2;
 /// Picture buffers that were idle for this many pictures in a row are released.
 const TRIM_WINDOW: usize = 16;
 /// Upper bound for the number of decoding threads.
@@ -142,6 +149,10 @@ pub struct H264Decoder {
     /// Number of pictures decoded concurrently; 1 = decode on the calling thread.
     threads: usize,
     pool: Option<Pool>,
+    /// See [`Decoder::supplied`].
+    supplied: bool,
+    /// Pictures decoded ahead, times `AHEAD_GROWS`.
+    ahead: usize,
     /// Test aid, see `set_poison`.
     poison: bool,
     pics: Vec<Picture>,
@@ -215,6 +226,8 @@ impl H264Decoder {
             active_sps: None,
             ctx: Box::new(Ctx::new(crate::dsp::default_dsp())),
             dsp: crate::dsp::default_dsp(),
+            supplied: false,
+            ahead: AHEAD_SUPPLIED * AHEAD_GROWS,
             threads: 1,
             pool: None,
             poison: false,
@@ -559,6 +572,10 @@ impl H264Decoder {
     /// Find or create a free picture slot. With `need_buf` the slot gets sample and
     /// motion storage; pictures decoded straight into their output frame do without.
     fn alloc_picture(&mut self, need_buf: bool) -> Result<usize> {
+        if self.supplied && need_buf {
+            let idle = self.pics.iter_mut().filter(|p| p.is_free() && p.buf.is_some());
+            idle.skip(IDLE_SUPPLIED).for_each(|p| p.buf = None);
+        }
         let sps = self.active_sps.clone().ok_or_else(|| Error::invalid("H.264: no active SPS"))?;
         let slot = loop {
             // Prefer a slot that matches, so that buffers do not sit idle in slots used
@@ -1604,7 +1621,12 @@ impl H264Decoder {
     /// the queue stays bounded (one per thread; more take memory and gain nothing).
     fn throttle(&mut self) {
         let Some(pool) = &self.pool else { return };
-        if self.out.len() >= self.threads {
+        let most = self.threads;
+        self.ahead = match self.supplied {
+            true => self.ahead.saturating_sub(AHEAD_GROWS).max(AHEAD_SUPPLIED * AHEAD_GROWS),
+            false => (self.ahead + 1).min(most * AHEAD_GROWS),
+        };
+        if self.out.len() >= most.min(self.ahead / AHEAD_GROWS) {
             if let Some(Output::Pending(job, ..)) = self.out.front() {
                 pool.wait_job(job);
             }
@@ -1700,6 +1722,10 @@ impl Decoder for H264Decoder {
         self.close_first_field();
         self.flush_delayed();
         Ok(())
+    }
+
+    fn supplied(&mut self, supplied: bool) {
+        self.supplied = supplied;
     }
 
     fn reset(&mut self) {

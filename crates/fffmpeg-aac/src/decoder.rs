@@ -871,6 +871,7 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
         inner: None,
         latm: None,
         started: false,
+        original: None,
         retired: VecDeque::new(),
         flushed: false,
     }))
@@ -900,6 +901,9 @@ struct AutoDecoder {
     /// `Some` for a LOAS stream.
     latm: Option<LatmState>,
     started: bool,
+    /// The configuration the stream came with, while frames with their own headers have
+    /// replaced it.
+    original: Option<CodecParameters>,
     /// Frames of a decoder that was replaced after a configuration change.
     retired: VecDeque<Frame>,
     flushed: bool,
@@ -947,6 +951,39 @@ impl AutoDecoder {
         };
         self.inner = Some(Box::new(ChunkedDecoder::new(make, stage, chunks, threads)?));
         Ok(())
+    }
+
+    /// A stream may go on with another rate or other channels (a broadcast, files joined end
+    /// to end). Demuxers then leave the frames their ADTS headers; frames without one are
+    /// like the start of the stream.
+    fn follow_header(&mut self, data: &[u8]) {
+        let base = self.original.as_ref().unwrap_or(&self.params);
+        // (nothing to compare with, or a configuration that a header cannot express)
+        if base.extradata.len() < 2 || !(2..=4).contains(&(base.extradata[0] >> 3)) {
+            return;
+        }
+        let header = parse_adts(data).filter(|h| h.frame_len == data.len() && h.channel_config != 0);
+        let asc = header.map(|h| {
+            let rate = AAC_SAMPLE_RATES.iter().position(|r| *r == h.sample_rate).unwrap_or(4) as u8;
+            vec![(h.object_type << 3) | (rate >> 1), (rate << 7) | (h.channel_config << 3)]
+        });
+        let like_base = asc.as_ref().is_none_or(|a| a[0] == base.extradata[0] && a[1] == base.extradata[1] & 0xf8);
+        if like_base {
+            if let Some(p) = self.original.take() {
+                self.retire();
+                self.params = p;
+            }
+            return;
+        }
+        let (Some(h), Some(asc)) = (header, asc) else { return };
+        if self.params.extradata != asc {
+            self.retire();
+            self.original.get_or_insert_with(|| self.params.clone());
+            self.params.extradata = asc;
+            self.params.sample_rate = h.sample_rate;
+            self.params.channels = if h.channel_config == 7 { 8 } else { h.channel_config as u16 };
+            self.params.channel_mask = 0;
+        }
     }
 
     fn send_raw(&mut self, packet: &Packet) -> Result<()> {
@@ -1023,6 +1060,7 @@ impl Decoder for AutoDecoder {
         if self.latm.is_some() {
             self.send_loas(packet)
         } else {
+            self.follow_header(&packet.data);
             self.send_raw(packet)
         }
     }
