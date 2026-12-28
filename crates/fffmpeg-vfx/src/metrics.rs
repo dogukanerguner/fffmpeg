@@ -5,8 +5,8 @@
 //! SSIM uses 8×8 windows on a 4 pixel grid built from integer sums of 4×4 blocks and
 //! "All" weights the planes by their sample count.
 //!
-//! Supported formats: every 8-bit format with one byte per sample per plane
-//! (planar YUV(A), gray, GBR(A)P). No conversion or copy is made.
+//! Supported formats: planar YUV(A), gray and GBR(A)P with 8, 10 and 12 bits. No conversion or copy is made.
+use crate::common::{peak, Sample};
 use fffmpeg_core::{Error, PixelFormat, PixelKind, Plane, Result, VideoFrame};
 use rayon::prelude::*;
 
@@ -48,15 +48,18 @@ pub fn ssim_db(ssim: f64, weight: f64) -> f64 {
     10.0 * (weight / (weight - ssim)).log10()
 }
 
-/// PSNR in dB of a mean squared error for 8-bit samples.
-pub fn mse_to_psnr(mse: f64) -> f64 {
-    10.0 * (255.0 * 255.0 / mse).log10()
+/// PSNR in dB of a mean squared error for samples up to `peak`.
+pub fn mse_to_psnr(mse: f64, peak: i32) -> f64 {
+    10.0 * (peak as f64 * peak as f64 / mse).log10()
 }
 
 /// Is `fmt` usable by [`psnr`] / [`ssim`]?
 pub fn supported(fmt: PixelFormat) -> bool {
     let d = fmt.desc();
-    d.depth == 8 && (matches!(d.kind, PixelKind::PlanarYuv | PixelKind::PlanarRgb) || fmt == PixelFormat::Gray8)
+    match d.kind {
+        PixelKind::PlanarYuv | PixelKind::PlanarRgb => d.depth <= 12,
+        _ => matches!(fmt, PixelFormat::Gray8 | PixelFormat::Gray10le | PixelFormat::Gray12le),
+    }
 }
 
 /// Validate a pair and return `(width, height)` of every plane.
@@ -82,7 +85,8 @@ fn geometry(a: &VideoFrame, b: &VideoFrame) -> Result<Vec<(usize, usize)>> {
         let (w, h) = (a.format.plane_width(p, a.width), a.format.plane_height(p, a.height));
         for f in [a, b] {
             let pl = f.planes.get(p).ok_or_else(|| Error::invalid("metrics: missing plane"))?;
-            if pl.stride < w || pl.data.len() < pl.stride * (h - 1) + w {
+            let bytes = w * a.format.bytes_per_sample();
+            if pl.stride < bytes || pl.data.len() < pl.stride * (h - 1) + bytes {
                 return Err(Error::invalid("metrics: plane is smaller than its declared size"));
             }
         }
@@ -122,29 +126,40 @@ fn sse_plane(a: &Plane, b: &Plane, w: usize, h: usize) -> u64 {
     }
 }
 
+/// The same of samples with more than eight bits.
+fn sse_deep(a: &Plane, b: &Plane, w: usize, h: usize) -> u64 {
+    let one = |y: usize| -> u64 {
+        let (ra, rb) = (<[u8; 2]>::line(a, y, w), <[u8; 2]>::line(b, y, w));
+        ra.iter().zip(rb).map(|(x, y)| x.get().abs_diff(y.get()) as u64).map(|d| d * d).sum()
+    };
+    if w * h >= crate::common::PAR_THRESHOLD {
+        (0..h).into_par_iter().map(one).sum()
+    } else {
+        (0..h).map(one).sum()
+    }
+}
+
 /// Sum of squared differences per plane and the plane sample counts.
 pub(crate) fn sse_planes(a: &VideoFrame, b: &VideoFrame) -> Result<Vec<(u64, u64)>> {
     let dims = geometry(a, b)?;
-    Ok(dims
-        .iter()
-        .enumerate()
-        .map(|(p, &(w, h))| (sse_plane(&a.planes[p], &b.planes[p], w, h), (w * h) as u64))
-        .collect())
+    let sse = if a.format.desc().depth > 8 { sse_deep } else { sse_plane };
+    Ok(dims.iter().enumerate().map(|(p, &(w, h))| (sse(&a.planes[p], &b.planes[p], w, h), (w * h) as u64)).collect())
 }
 
 /// PSNR between two frames of the same format and size.
 pub fn psnr(a: &VideoFrame, b: &VideoFrame) -> Result<Psnr> {
     let sse = sse_planes(a, b)?;
     let mut out = Psnr { planes: sse.len(), mse: [0.0; 4], psnr: [0.0; 4], mse_avg: 0.0, psnr_avg: 0.0 };
+    let peak = peak(a.format);
     let (mut total, mut count) = (0u64, 0u64);
     for (p, &(s, n)) in sse.iter().enumerate() {
         out.mse[p] = s as f64 / n as f64;
-        out.psnr[p] = mse_to_psnr(out.mse[p]);
+        out.psnr[p] = mse_to_psnr(out.mse[p], peak);
         total += s;
         count += n;
     }
     out.mse_avg = total as f64 / count as f64;
-    out.psnr_avg = mse_to_psnr(out.mse_avg);
+    out.psnr_avg = mse_to_psnr(out.mse_avg, peak);
     Ok(out)
 }
 
@@ -207,14 +222,60 @@ fn ssim_plane(a: &Plane, b: &Plane, w: usize, h: usize) -> Option<f64> {
     Some(total / ((zh - 1) * (zw - 1)) as f64)
 }
 
+/// SSIM of one plane whose samples have more than eight bits and go up to `peak`.
+fn ssim_deep(a: &Plane, b: &Plane, w: usize, h: usize, peak: i32) -> Option<f64> {
+    let (zw, zh) = (w >> 2, h >> 2);
+    if zw < 2 || zh < 2 {
+        return None;
+    }
+    let square = peak as f64 * peak as f64;
+    let c1 = (0.01 * 0.01 * square * 64.0 + 0.5) as i64;
+    let c2 = (0.03 * 0.03 * square * 64.0 * 63.0 + 0.5) as i64;
+    let block_row = |by: usize| {
+        let mut out = vec![[0i64; 4]; zw];
+        for y in 4 * by..4 * by + 4 {
+            let (ra, rb) = (<[u8; 2]>::line(a, y, 4 * zw), <[u8; 2]>::line(b, y, 4 * zw));
+            for ((s, ca), cb) in out.iter_mut().zip(ra.chunks_exact(4)).zip(rb.chunks_exact(4)) {
+                for (x, y) in ca.iter().zip(cb) {
+                    let (x, y) = (x.get() as i64, y.get() as i64);
+                    s[0] += x;
+                    s[1] += y;
+                    s[2] += x * x + y * y;
+                    s[3] += x * y;
+                }
+            }
+        }
+        out
+    };
+    let sums: Vec<Vec<[i64; 4]>> = (0..zh).into_par_iter().map(block_row).collect();
+    let window_row = |r: &[Vec<[i64; 4]>]| -> f64 {
+        (0..zw - 1)
+            .map(|x| {
+                let s = |k: usize| r[0][x][k] + r[0][x + 1][k] + r[1][x][k] + r[1][x + 1][k];
+                let (s1, s2) = (s(0), s(1));
+                let vars = s(2) * 64 - s1 * s1 - s2 * s2;
+                let covar = s(3) * 64 - s1 * s2;
+                ((2 * s1 * s2 + c1) as f32 * (2 * covar + c2) as f32
+                    / ((s1 * s1 + s2 * s2 + c1) as f32 * (vars + c2) as f32)) as f64
+            })
+            .sum()
+    };
+    let total: f64 = sums.windows(2).map(window_row).sum();
+    Some(total / ((zh - 1) * (zw - 1)) as f64)
+}
+
 /// SSIM between two frames of the same format and size (every plane must be ≥ 8×8).
 pub fn ssim(a: &VideoFrame, b: &VideoFrame) -> Result<Ssim> {
     let dims = geometry(a, b)?;
     let mut out = Ssim { planes: dims.len(), ssim: [0.0; 4], all: 0.0 };
     let count: usize = dims.iter().map(|d| d.0 * d.1).sum();
     for (p, &(w, h)) in dims.iter().enumerate() {
-        let v = ssim_plane(&a.planes[p], &b.planes[p], w, h)
-            .ok_or_else(|| Error::arg("ssim: every plane must be at least 8x8 samples"))?;
+        let v = if a.format.desc().depth > 8 {
+            ssim_deep(&a.planes[p], &b.planes[p], w, h, peak(a.format))
+        } else {
+            ssim_plane(&a.planes[p], &b.planes[p], w, h)
+        };
+        let v = v.ok_or_else(|| Error::arg("ssim: every plane must be at least 8x8 samples"))?;
         out.ssim[p] = v;
         out.all += v * (w * h) as f64;
     }
@@ -257,6 +318,18 @@ mod tests {
         // Constant offsets barely change structure.
         let s = ssim(&a, &b).unwrap();
         assert!(s.ssim[0] > 0.99 && s.ssim[0] < 1.0 && s.ssim[1] == 1.0);
+    }
+
+    #[test]
+    fn more_bits_same_numbers() {
+        // samples times four, with a peak of 1020 in place of 1023
+        let (a, b) = (pattern(PixelFormat::Yuv420p, 64, 48, 0), pattern(PixelFormat::Yuv420p, 64, 48, 3));
+        let deep = |f: &VideoFrame| fffmpeg_core::pixconv::convert(f, PixelFormat::Yuv420p10le).unwrap();
+        let (p, q) = (psnr(&a, &b).unwrap(), psnr(&deep(&a), &deep(&b)).unwrap());
+        assert_eq!(p.mse.map(|v| v * 16.0), q.mse);
+        assert!((q.psnr_avg - p.psnr_avg - 20.0 * (1023.0f64 / 1020.0).log10()).abs() < 1e-9);
+        let (s, t) = (ssim(&a, &b).unwrap(), ssim(&deep(&a), &deep(&b)).unwrap());
+        assert!((s.all - t.all).abs() < 1e-3, "{} {}", s.all, t.all);
     }
 
     #[test]

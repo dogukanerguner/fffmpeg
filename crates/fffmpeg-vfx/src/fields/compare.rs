@@ -1,6 +1,6 @@
 //! `psnr`, `ssim` and `identity`: two inputs (main, reference); main frames pass through untouched
 //! while per-frame statistics are collected. The summary line is printed at the end.
-use crate::common::{check_frame, check_known, normalize_planes, opt, planar8};
+use crate::common::{check_frame, check_known, normalize_planes, opt, planar};
 use crate::metrics;
 use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::{
@@ -52,10 +52,15 @@ fn components(fmt: PixelFormat, upper: bool) -> Vec<(char, usize)> {
 fn same_samples(a: &VideoFrame, b: &VideoFrame, plane: usize) -> f64 {
     let (w, h) = crate::common::plane_dims(a.format, plane, a.width, a.height);
     let (Some(p), Some(q)) = (a.planes.get(plane), b.planes.get(plane)) else { return 0.0 };
+    let unit = a.format.bytes_per_sample();
     let same: usize = (0..h)
         .map(|y| {
-            let (r, s) = (&p.data[y * p.stride..][..w], &q.data[y * q.stride..][..w]);
-            r.iter().zip(s).filter(|(x, y)| x == y).count()
+            let (r, s) = (&p.data[y * p.stride..][..w * unit], &q.data[y * q.stride..][..w * unit]);
+            if unit == 1 {
+                r.iter().zip(s).filter(|(x, y)| x == y).count()
+            } else {
+                r.chunks_exact(unit).zip(s.chunks_exact(unit)).filter(|(x, y)| x == y).count()
+            }
         })
         .sum();
     same as f64 / (w * h).max(1) as f64
@@ -99,6 +104,8 @@ fn common_time_base(a: Rational, b: Rational) -> Rational {
 /// The `psnr` / `ssim` filter.
 pub struct Compare {
     metric: Metric,
+    /// The highest sample value.
+    peak: i32,
     comps: Vec<(char, usize)>,
     main: VecDeque<VideoFrame>,
     refs: VecDeque<VideoFrame>,
@@ -127,6 +134,7 @@ impl Compare {
         check_known(name, o, if metric == Metric::Identity { &known[4..] } else { &known })?;
         Ok(Compare {
             metric,
+            peak: 255,
             comps: Vec::new(),
             main: VecDeque::new(),
             refs: VecDeque::new(),
@@ -297,13 +305,13 @@ impl Compare {
             Metric::Psnr => {
                 line.push_str("PSNR ");
                 for &(c, pl) in &self.comps {
-                    line.push_str(&format!("{c}:{:.6} ", metrics::mse_to_psnr(s.sum[pl] / n)));
+                    line.push_str(&format!("{c}:{:.6} ", metrics::mse_to_psnr(s.sum[pl] / n, self.peak)));
                 }
                 line.push_str(&format!(
                     "average:{:.6} min:{:.6} max:{:.6}",
-                    metrics::mse_to_psnr(s.sum_all / n),
-                    metrics::mse_to_psnr(s.max_mse),
-                    metrics::mse_to_psnr(s.min_mse)
+                    metrics::mse_to_psnr(s.sum_all / n, self.peak),
+                    metrics::mse_to_psnr(s.max_mse, self.peak),
+                    metrics::mse_to_psnr(s.min_mse, self.peak)
                 ));
             }
             Metric::Ssim => {
@@ -350,7 +358,10 @@ impl Filter for Compare {
         vec![MediaType::Video]
     }
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        let mut formats = planar();
+        // (ffmpeg's `ssim` leaves the alpha channel out)
+        formats.retain(|f| self.metric != Metric::Ssim || !f.desc().alpha);
+        Some(formats)
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         if inputs.len() != 2 || inputs.iter().any(|l| l.media != MediaType::Video) {
@@ -382,6 +393,7 @@ impl Filter for Compare {
                 ),
             );
         }
+        self.peak = crate::common::peak(a.pix_fmt);
         self.comps = components(a.pix_fmt, self.metric != Metric::Psnr);
         if let Some(path) = &self.stats_path {
             self.stats_file = Some(if path == "-" {
@@ -401,7 +413,7 @@ impl Filter for Compare {
             return Err(Error::arg("psnr/ssim have two inputs"));
         }
         let mut f = frame.into_video()?;
-        check_frame(&f, Some(&planar8()))?;
+        check_frame(&f, Some(&planar()))?;
         normalize_planes(&mut f);
         if self.comps.is_empty() {
             self.comps = components(f.format, self.metric != Metric::Psnr);

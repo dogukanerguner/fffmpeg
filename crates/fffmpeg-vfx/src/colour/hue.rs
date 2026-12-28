@@ -1,6 +1,6 @@
 //! `hue`: rotate the chroma plane (hue), scale it (saturation) and offset luma (brightness).
 use super::lrint;
-use crate::common::{self, VideoFilter, PAR_THRESHOLD};
+use crate::common::{self, Sample, VideoFilter, PAR_THRESHOLD};
 use fffmpeg_core::cpu::{self, Tier};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{Error, Filter, LinkInfo, Options, PixelFormat, Registry, Result, VideoFrame};
@@ -49,6 +49,18 @@ fn rotate_row_portable(u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
     }
 }
 
+/// The same for samples of up to `max` in two bytes.
+fn rotate_row_deep(u: &mut [[u8; 2]], v: &mut [[u8; 2]], c: i32, s: i32, max: i32) {
+    let mid = (max + 1) / 2;
+    let rnd = ((mid as i64) << 16) + (1 << 15);
+    let (c, s) = (c as i64, s as i64);
+    for (pu, pv) in u.iter_mut().zip(v.iter_mut()) {
+        let (a, b) = ((pu.get() - mid) as i64, (pv.get() - mid) as i64);
+        *pu = Sample::put(((c * a - s * b + rnd) >> 16).clamp(0, max as i64) as i32);
+        *pv = Sample::put(((s * a + c * b + rnd) >> 16).clamp(0, max as i64) as i32);
+    }
+}
+
 /// [`rotate_row_portable`] compiled for the instruction set of `tier` (capped at what
 /// the CPU supports). The loop is all 32-bit multiplies and clamps, which baseline
 /// x86-64 (SSE2) has no instruction for: `pmulld`, `pminsd` and `packusdw` arrive
@@ -87,7 +99,7 @@ fn rotate_row(tier: Tier, u: &mut [u8], v: &mut [u8], c: i32, s: i32) {
 
 impl VideoFilter for Hue {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::YUV8, common::YUVA8]))
+        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10, common::YUVA10]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.rate =
@@ -116,18 +128,18 @@ impl VideoFilter for Hue {
 
         let fmt = frame.format;
         let (w, h) = (frame.width, frame.height);
+        let (max, deep) = (common::peak(fmt), fmt.desc().depth > 8);
         if bright != 0.0 {
-            let mut lut = [0u8; 256];
-            for (i, v) in lut.iter_mut().enumerate() {
-                *v = ((i as f64 + bright as f64 * 25.5) as i32).clamp(0, 255) as u8;
-            }
-            super::apply_lut(&mut frame.planes[0], w, h, &lut);
+            let step = max as f64 / 10.0;
+            let lut: Vec<u16> =
+                (0..=max).map(|i| ((i as f64 + bright as f64 * step) as i32).clamp(0, max) as u16).collect();
+            common::apply_table(&mut frame.planes[0], w, h, deep, &lut);
         }
         let (cw, ch) = common::plane_dims(fmt, 1, w, h);
         if c == 0 && s == 0 {
             // Saturation 0: plain grey chroma.
             for p in 1..3 {
-                super::simple_rows(&mut frame.planes[p], cw, ch, |row| row.fill(128));
+                common::fill_plane(&mut frame.planes[p], cw, ch, deep, (max + 1) / 2);
             }
         } else if !(c == 65536 && s == 0) {
             let (up, vp) = frame.planes[1..3].split_at_mut(1);
@@ -137,6 +149,10 @@ impl VideoFilter for Hue {
             let tier = cpu::tier();
             let band = |(ub, vb): (&mut [u8], &mut [u8])| {
                 for (u, v) in ub.chunks_mut(us).zip(vb.chunks_mut(vs)) {
+                    if deep {
+                        rotate_row_deep(&mut <[u8; 2]>::row_mut(u)[..cw], &mut <[u8; 2]>::row_mut(v)[..cw], c, s, max);
+                        continue;
+                    }
                     let n = cw.min(u.len()).min(v.len());
                     rotate_row(tier, &mut u[..n], &mut v[..n], c, s);
                 }

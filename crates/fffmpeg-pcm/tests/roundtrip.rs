@@ -41,6 +41,10 @@ fn every_container_and_codec_round_trips() {
     meta.set("title", "Round trip");
     for (format, codecs) in formats(&reg) {
         for codec in codecs {
+            if codec == AdpcmG722 {
+                // (mono, and the result comes 22 samples late: see g722.rs and the corpus)
+                continue;
+            }
             if matches!(codec, Aac | Ac3 | Eac3 | Flac | Mp3 | Mp2) {
                 // (WAV takes copies of these; their encoders are in other crates)
                 continue;

@@ -2,7 +2,7 @@
 //! average, replicated edges, truncated). Both are running-sum based: O(1) per pixel
 //! whatever the radius.
 use super::{clamp_idx, col_strips, map_planes, strip_width, Pool};
-use crate::common::{self, VideoFilter};
+use crate::common::{self, by_depth, peak, Sample, VideoFilter};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{Error, Filter, LinkInfo, Options, PixelFormat, Plane, Registry, Result, VideoFrame};
 use rayon::prelude::*;
@@ -81,7 +81,7 @@ fn plane_kind(p: usize) -> usize {
 
 impl VideoFilter for BoxBlur {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
 
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
@@ -125,10 +125,10 @@ impl VideoFilter for BoxBlur {
             }
         }
         let (radius, powers) = (self.radius, self.powers);
-        map_planes(&mut frame, mask, &mut self.pool, |p, w, h, src, dst| {
+        by_depth!(frame.format, T => map_planes(&mut frame, mask, &mut self.pool, |p, w, h, src, dst| {
             let k = plane_kind(p);
-            box_plane(src, dst, w, h, radius[k], powers[k]);
-        });
+            box_plane::<T>(src, dst, w, h, radius[k], powers[k]);
+        }));
         out.push(frame);
         Ok(())
     }
@@ -142,15 +142,16 @@ fn box_inv(r: usize) -> u32 {
 
 /// One box pass over a line: window `[x-r, x+r]`, edges mirrored *including* the edge
 /// sample (`-1 → 0`, `-2 → 1`), result rounded. Needs `2r + 1 <= len`.
-fn blur_line(src: &[u8], dst: &mut [u8], r: usize) {
+fn blur_line<T: Sample>(src: &[T], dst: &mut [T], r: usize) {
     let len = src.len();
     debug_assert!(2 * r < len && dst.len() == len);
     let inv = box_inv(r);
-    let q = |sum: u32| ((sum * inv + (1 << 15)) >> 16) as u8;
-    let mut sum: u32 = src[r] as u32 + 2 * src[..r].iter().map(|v| *v as u32).sum::<u32>();
+    let q = |sum: u32| T::put(((sum * inv + (1 << 15)) >> 16) as i32);
+    let g = |v: &T| v.get() as u32;
+    let mut sum: u32 = g(&src[r]) + 2 * src[..r].iter().map(g).sum::<u32>();
     dst[0] = q(sum);
     for x in 1..=r {
-        sum = sum + src[r + x] as u32 - src[r - x] as u32;
+        sum = sum + g(&src[r + x]) - g(&src[r - x]);
         dst[x] = q(sum);
     }
     let mid_end = len - r;
@@ -159,12 +160,12 @@ fn blur_line(src: &[u8], dst: &mut [u8], r: usize) {
         let sub = &src[..len - 2 * r - 1];
         for ((d, a), s) in dst[r + 1..mid_end].iter_mut().zip(add).zip(sub) {
             // (delta first: keeps the loop-carried dependency to a single add)
-            sum = sum.wrapping_add((*a as u32).wrapping_sub(*s as u32));
+            sum = sum.wrapping_add(g(a).wrapping_sub(g(s)));
             *d = q(sum);
         }
     }
     for x in mid_end.max(r + 1)..len {
-        sum = sum + src[2 * len - r - x - 1] as u32 - src[x - r - 1] as u32;
+        sum = sum + g(&src[2 * len - r - x - 1]) - g(&src[x - r - 1]);
         dst[x] = q(sum);
     }
 }
@@ -183,7 +184,7 @@ fn sym(i: isize, len: usize) -> usize {
 
 /// One vertical box pass over a strip (`sw` columns, contiguous rows), same semantics as
 /// [`blur_line`] but vectorised across the columns.
-fn blur_cols(src: &[u8], dst: &mut [u8], sw: usize, h: usize, r: usize, sum: &mut [u32]) {
+fn blur_cols<T: Sample>(src: &[T], dst: &mut [T], sw: usize, h: usize, r: usize, sum: &mut [u32]) {
     let inv = box_inv(r);
     let row = |i: isize| {
         let y = sym(i, h);
@@ -192,7 +193,7 @@ fn blur_cols(src: &[u8], dst: &mut [u8], sw: usize, h: usize, r: usize, sum: &mu
     sum.fill(0);
     for k in -(r as isize)..=r as isize {
         for (s, v) in sum.iter_mut().zip(row(k)) {
-            *s += *v as u32;
+            *s += v.get() as u32;
         }
     }
     for y in 0..h {
@@ -200,22 +201,21 @@ fn blur_cols(src: &[u8], dst: &mut [u8], sw: usize, h: usize, r: usize, sum: &mu
         let add = row(y as isize + r as isize + 1);
         let sub = row(y as isize - r as isize);
         for (((d, s), a), b) in d.iter_mut().zip(sum.iter_mut()).zip(add).zip(sub) {
-            *d = ((*s * inv + (1 << 15)) >> 16) as u8;
-            *s = s.wrapping_add(*a as u32).wrapping_sub(*b as u32);
+            *d = T::put(((*s * inv + (1 << 15)) >> 16) as i32);
+            *s = s.wrapping_add(a.get() as u32).wrapping_sub(b.get() as u32);
         }
     }
 }
 
-fn box_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, r: usize, power: usize) {
-    let (ss, sdata) = (src.stride, &src.data);
+fn box_plane<T: Sample>(src: &Plane, dst: &mut Plane, w: usize, h: usize, r: usize, power: usize) {
     // The radius was validated against the picture, but stay safe for odd plane sizes.
     let rh = if 2 * r < w { r } else { 0 };
     let rv = if 2 * r < h { r } else { 0 };
     // Horizontal: `power` passes per row, ping-ponging between two row buffers.
-    dst.data.par_chunks_mut(w).enumerate().for_each_init(
-        || (vec![0u8; w], vec![0u8; w]),
+    dst.data.par_chunks_mut(dst.stride).enumerate().for_each_init(
+        || (vec![T::default(); w], vec![T::default(); w]),
         |(a, b), (y, drow)| {
-            let srow = &sdata[y * ss..y * ss + w];
+            let (srow, drow) = (T::line(src, y, w), T::row_mut(drow));
             if rh == 0 {
                 drow.copy_from_slice(srow);
                 return;
@@ -238,11 +238,11 @@ fn box_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, r: usize, power: 
     }
     // Vertical: column strips in parallel, `power` passes each.
     let sw = strip_width(w);
-    let strips = col_strips(&mut dst.data, w, w, h, sw);
+    let strips = col_strips(T::row_mut(&mut dst.data), w, w, h, sw);
     strips.into_par_iter().for_each(|(_, mut rows)| {
         let sw = rows[0].len();
-        let mut a = vec![0u8; sw * h];
-        let mut b = vec![0u8; sw * h];
+        let mut a = vec![T::default(); sw * h];
+        let mut b = vec![T::default(); sw * h];
         let mut sum = vec![0u32; sw];
         for (y, r) in rows.iter().enumerate() {
             a[y * sw..y * sw + sw].copy_from_slice(r);
@@ -285,7 +285,7 @@ fn make_avgblur(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for AvgBlur {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         // Like ffmpeg, the radius is limited to half of the smallest plane (the chroma
@@ -295,6 +295,11 @@ impl VideoFilter for AvgBlur {
         let min_w = (0..n).map(|p| fmt.plane_width(p, frame.width)).min().unwrap_or(frame.width);
         let min_h = (0..n).map(|p| fmt.plane_height(p, frame.height)).min().unwrap_or(frame.height);
         let (sx, sy) = (self.size_x.min(min_w / 2), self.size_y.min(min_h / 2));
+        if peak(fmt) > 255 {
+            super::map_deep(&mut frame, self.planes, |_, w, h, src| avg_deep(src, w, h, sx.min(w / 2), sy.min(h / 2)));
+            out.push(frame);
+            return Ok(());
+        }
         map_planes(&mut frame, self.planes, &mut self.pool, |_, w, h, src, dst| {
             avg_plane(src, dst, w, h, sx.min(w / 2), sy.min(h / 2));
         });
@@ -321,6 +326,39 @@ fn divide_row(sums: &[u32], dst: &mut [u8], area: u32) {
             *d = ((*s as u64 * mul) >> RECIP_SHIFT) as u8;
         }
     }
+}
+
+/// [`avg_plane`] for more than eight bits.
+fn avg_deep(src: &[u16], w: usize, h: usize, rx: usize, ry: usize) -> Vec<u16> {
+    let area = ((2 * rx + 1) * (2 * ry + 1)) as u64;
+    let band = common::band_rows(h).max(2 * ry + 1);
+    let mut dst = vec![0u16; w * h];
+    dst.par_chunks_mut(band * w).enumerate().for_each(|(bi, out)| {
+        let y0 = (bi * band) as isize;
+        let srow = |i: isize| &src[clamp_idx(i, h) * w..][..w];
+        let mut col = vec![0u32; w];
+        for k in -(ry as isize)..=ry as isize {
+            for (c, v) in col.iter_mut().zip(srow(y0 + k)) {
+                *c += *v as u32;
+            }
+        }
+        for (i, drow) in out.chunks_mut(w).enumerate() {
+            let y = y0 + i as isize;
+            if i > 0 {
+                for ((c, a), s) in col.iter_mut().zip(srow(y + ry as isize)).zip(srow(y - ry as isize - 1)) {
+                    *c = *c + *a as u32 - *s as u32;
+                }
+            }
+            let at = |x: isize| col[clamp_idx(x, w)] as u64;
+            let r = rx as isize;
+            let mut sum: u64 = (-r..=r).map(at).sum();
+            for (x, d) in drow.iter_mut().enumerate() {
+                *d = (sum / area) as u16;
+                sum = sum + at(x as isize + r + 1) - at(x as isize - r);
+            }
+        }
+    });
+    dst
 }
 
 fn avg_plane(src: &Plane, dst: &mut Plane, w: usize, h: usize, rx: usize, ry: usize) {

@@ -266,6 +266,7 @@ fn ff_format(desc: &FormatDesc, url: &str, first: Option<CodecId>) -> (String, S
             }
         }
         "lavfi" => ("lavfi", "Libavfilter virtual input device", false, 100),
+        "sbc" | "g722" => (desc.name, desc.long_name, false, 50),
         other => (other, desc.long_name, false, 100),
     };
     (name.to_string(), long.to_string(), ids, score)
@@ -473,7 +474,13 @@ fn sample_fmt_of(s: &Stream) -> Option<&'static str> {
     Some(match p.codec_id {
         Aac | Mp3 | Mp1 | Opus | Vorbis | Ac3 | Eac3 | Dts | Wmav1 | Wmav2 => "fltp",
         Mp2 => "s16p",
-        Flac | TrueHd | WavPack => {
+        WavPack => match p.sample_fmt {
+            Some(fffmpeg_core::SampleFormat::F32) => "fltp",
+            _ if p.bits_per_sample > 16 => "s32p",
+            _ => "s16p",
+        },
+        Sbc => "s16p",
+        Flac | TrueHd => {
             if p.bits_per_sample > 16 {
                 "s32"
             } else {
@@ -488,7 +495,9 @@ fn sample_fmt_of(s: &Stream) -> Option<&'static str> {
             }
         }
         PcmU8 => "u8",
-        PcmS8 | PcmS16le | PcmS16be | PcmU16le | PcmU16be | PcmAlaw | PcmMulaw | AdpcmMs | Gsm | Speex => "s16",
+        PcmS8 | PcmS16le | PcmS16be | PcmU16le | PcmU16be | PcmAlaw | PcmMulaw | AdpcmMs | AdpcmG722 | Gsm | Speex => {
+            "s16"
+        }
         AdpcmImaWav | AdpcmImaQt => "s16p",
         PcmS24le | PcmS24be | PcmS32le | PcmS32be | PcmU24le | PcmU24be | PcmU32le | PcmU32be => "s32",
         PcmF32le | PcmF32be | AmrNb | AmrWb => "flt",
@@ -1012,9 +1021,11 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
             info.channel_layout = layout_of(s, format.name);
             info.bits_per_sample = match p.codec_id {
                 c if c.is_pcm() => c.pcm_bits().unwrap_or(0) as i64,
-                CodecId::AdpcmImaWav | CodecId::AdpcmMs | CodecId::AdpcmImaQt | CodecId::AdpcmG726 => {
-                    p.bits_per_sample.min(8) as i64
-                }
+                CodecId::AdpcmImaWav
+                | CodecId::AdpcmMs
+                | CodecId::AdpcmImaQt
+                | CodecId::AdpcmG726
+                | CodecId::AdpcmG722 => p.bits_per_sample.min(8) as i64,
                 _ => 0,
             };
             info.initial_padding = match p.codec_id {
@@ -1038,7 +1049,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
                         info.bits_per_raw_sample = Some(p.bits_per_sample as i64);
                     }
                 }
-                CodecId::Tta => info.bits_per_raw_sample = Some(p.bits_per_sample as i64),
+                CodecId::WavPack | CodecId::Tta => info.bits_per_raw_sample = Some(p.bits_per_sample as i64),
                 CodecId::Alac => {
                     // the depth is in the magic cookie
                     info.bits_per_raw_sample = p.extradata.get(17).filter(|b| **b > 0).map(|b| *b as i64);

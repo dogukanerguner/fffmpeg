@@ -1,7 +1,9 @@
 //! `bbox` (bounding box of the non-black pixels of every frame) and `vfrdet` (variable
 //! frame rate detection). Both pass the frames through and report in the log.
 use super::analysis::time_str;
-use crate::common::{check_known, opt_i64_range, yuv8_gray, VideoFilter};
+use crate::common::{
+    by_depth, check_known, fmts, opt_i64_range, yuv8_gray, Sample, VideoFilter, GRAY_DEEP, YUV10, YUV12, YUVA10,
+};
 use fffmpeg_core::flog;
 use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::rational::ts_to_secs;
@@ -9,12 +11,15 @@ use fffmpeg_core::{Options, PixelFormat, Result, VideoFrame};
 
 /// The smallest rectangle holding every luma sample above `min_val`:
 /// `(x1, y1, x2, y2)` inclusive, `None` when no sample is.
-pub fn bounding_box(f: &VideoFrame, min_val: u8) -> Option<(usize, usize, usize, usize)> {
+pub fn bounding_box(f: &VideoFrame, min_val: i32) -> Option<(usize, usize, usize, usize)> {
+    by_depth!(f.format, T => lit_box::<T>(f, min_val))
+}
+
+fn lit_box<T: Sample>(f: &VideoFrame, min_val: i32) -> Option<(usize, usize, usize, usize)> {
     let (w, h) = (f.width, f.height);
     let pl = f.planes.first()?;
-    let stride = pl.stride.max(1);
-    let row = |y: usize| pl.data.get(y * stride..y * stride + w).unwrap_or(&[]);
-    let lit = |v: &u8| *v > min_val;
+    let row = |y: usize| T::line(pl, y, w);
+    let lit = |v: &T| v.get() > min_val;
     let y1 = (0..h).find(|&y| row(y).iter().any(lit))?;
     let y2 = (y1..h).rev().find(|&y| row(y).iter().any(lit))?;
     let mut x1 = w;
@@ -32,7 +37,7 @@ pub fn bounding_box(f: &VideoFrame, min_val: u8) -> Option<(usize, usize, usize,
 }
 
 pub struct BBox {
-    min_val: u8,
+    min_val: i32,
     n: i64,
     /// The log line of the most recent frame (without the log prefix).
     pub last_line: String,
@@ -41,17 +46,13 @@ pub struct BBox {
 impl BBox {
     pub fn new(o: &Options) -> Result<BBox> {
         check_known("bbox", o, &["min_val"])?;
-        Ok(BBox {
-            min_val: opt_i64_range(o, &["min_val"], 16, 0, 65535)?.min(255) as u8,
-            n: 0,
-            last_line: String::new(),
-        })
+        Ok(BBox { min_val: opt_i64_range(o, &["min_val"], 16, 0, 65535)? as i32, n: 0, last_line: String::new() })
     }
 }
 
 impl VideoFilter for BBox {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(yuv8_gray())
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12, YUVA10, GRAY_DEEP]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let pts = frame.pts.unwrap_or(self.n);

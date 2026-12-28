@@ -5,8 +5,8 @@
 //! and number formatting are the reference's, so scripts that parse them keep working.
 use crate::color::Rgba;
 use crate::common::{
-    check_known, fmts, opt, opt_bool, opt_enum, opt_f64_range, opt_flags, opt_i64_range, opt_time, wrap, yuv8_gray,
-    VideoFilter, RGB8, YUV8,
+    by_depth, check_known, fmts, opt, opt_bool, opt_enum, opt_f64_range, opt_flags, opt_i64_range, opt_time, wrap,
+    yuv8_gray, Sample, VideoFilter, RGB8, YUV10, YUV12, YUV8,
 };
 use fffmpeg_core::frame::meta_set;
 use fffmpeg_core::rational::ts_to_secs;
@@ -276,6 +276,7 @@ impl VideoFilter for ScDet {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         Some(fmts(&[
             YUV8,
+            YUV12,
             &[PixelFormat::Gray8, PixelFormat::Rgb24, PixelFormat::Bgr24, PixelFormat::Rgba, PixelFormat::Bgra],
             &[PixelFormat::Yuv420p10le, PixelFormat::Yuv422p10le, PixelFormat::Yuv444p10le],
         ]))
@@ -354,10 +355,10 @@ pub struct Idet {
 
 /// `sum |a + c - 2 b|` over a row.
 #[inline]
-fn idet_line(a: &[u8], b: &[u8], c: &[u8]) -> u64 {
+fn idet_line<T: Sample>(a: &[T], b: &[T], c: &[T]) -> u64 {
     let mut s = 0u64;
     for ((x, y), z) in a.iter().zip(b.iter()).zip(c.iter()) {
-        s += (*x as i32 + *z as i32 - 2 * *y as i32).unsigned_abs() as u64;
+        s += (x.get() + z.get() - 2 * y.get()).unsigned_abs() as u64;
     }
     s
 }
@@ -433,21 +434,18 @@ impl Idet {
                 continue;
             }
             let (pp, cp, np) = (&prev.planes[p], &cur.planes[p], &next.planes[p]);
-            fn row(pl: &fffmpeg_core::Plane, y: usize, w: usize) -> &[u8] {
-                &pl.data[y * pl.stride..y * pl.stride + w]
-            }
-            let sums: Vec<[u64; 5]> = (2..h - 2)
+            let sums: Vec<[u64; 5]> = by_depth!(fmt, T => (2..h - 2)
                 .into_par_iter()
                 .map(|y| {
-                    let (above, below) = (row(cp, y - 1, w), row(cp, y + 1, w));
+                    let (above, below) = (T::line(cp, y - 1, w), T::line(cp, y + 1, w));
                     let mut s = [0u64; 5];
-                    s[y & 1] = idet_line(above, row(pp, y, w), below);
-                    s[(y ^ 1) & 1] += idet_line(above, row(np, y, w), below);
-                    s[2] = idet_line(above, row(cp, y, w), below);
-                    s[3 + ((y ^ 1) & 1)] = idet_line(row(cp, y, w), row(pp, y, w), row(cp, y, w));
+                    s[y & 1] = idet_line(above, T::line(pp, y, w), below);
+                    s[(y ^ 1) & 1] += idet_line(above, T::line(np, y, w), below);
+                    s[2] = idet_line(above, T::line(cp, y, w), below);
+                    s[3 + ((y ^ 1) & 1)] = idet_line(T::line(cp, y, w), T::line(pp, y, w), T::line(cp, y, w));
                     s
                 })
-                .collect();
+                .collect());
             for s in sums {
                 alpha[0] += s[0];
                 alpha[1] += s[1];
@@ -551,7 +549,7 @@ impl Idet {
 
 impl VideoFilter for Idet {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(yuv8_gray())
+        Some(fmts(&[&yuv8_gray(), YUV10, YUV12]))
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         if !self.configured {
@@ -650,51 +648,61 @@ fn hist_stats(h: &[u64], count: u64) -> Hist {
 }
 
 #[inline]
-fn tout_outlier(x: i32, y: i32, z: i32) -> bool {
-    ((x - y).abs() + (z - y).abs()) / 2 - (z - x).abs() > 4
+fn tout_outlier(x: i32, y: i32, z: i32, unit: i32) -> bool {
+    ((x - y).abs() + (z - y).abs()) / 2 - (z - x).abs() > 4 * unit
 }
 
 impl VideoFilter for SignalStats {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(YUV8.to_vec())
+        Some(fmts(&[YUV8, YUV10, YUV12]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
+        by_depth!(frame.format, T => self.measure::<T>(&mut frame));
+        out.push(frame);
+        Ok(())
+    }
+}
+
+impl SignalStats {
+    fn measure<T: Sample>(&mut self, frame: &mut VideoFrame) {
         let fmt = frame.format;
+        let levels = 1usize << fmt.desc().depth;
+        let unit = levels as i32 / 256;
         let (w, h) = (frame.width, frame.height);
         let (cw, ch) = (fmt.plane_width(1, w), fmt.plane_height(1, h));
         let (hs, vs) = (fmt.desc().log2_cw as usize, fmt.desc().log2_ch as usize);
         let (fs, cfs) = ((w * h) as u64, (cw * ch) as u64);
-        let prev = self.prev.take().filter(|p| same_shape(p, &frame));
+        let prev = self.prev.take().filter(|p| same_shape(p, frame));
         let (py, pu, pv) = (&frame.planes[0], &frame.planes[1], &frame.planes[2]);
 
-        let mut hy = [0u64; 256];
-        let mut masky = 0u8;
+        let mut hy = vec![0u64; levels];
+        let mut masky = 0i32;
         for y in 0..h {
-            for v in &py.data[y * py.stride..y * py.stride + w] {
-                hy[*v as usize] += 1;
-                masky |= *v;
+            for v in T::line(py, y, w) {
+                hy[(v.get() as usize).min(levels - 1)] += 1;
+                masky |= v.get();
             }
         }
-        let mut hu = [0u64; 256];
-        let mut hv = [0u64; 256];
-        let mut hsat = vec![0u64; 256];
+        let mut hu = vec![0u64; levels];
+        let mut hv = vec![0u64; levels];
+        let mut hsat = vec![0u64; levels];
         let mut hhue = vec![0u64; 360];
-        let (mut masku, mut maskv) = (0u8, 0u8);
+        let (mut masku, mut maskv) = (0i32, 0i32);
         let (mut totsat, mut tothue) = (0u64, 0u64);
         for y in 0..ch {
-            let ru = &pu.data[y * pu.stride..y * pu.stride + cw];
-            let rv = &pv.data[y * pv.stride..y * pv.stride + cw];
-            for (u, v) in ru.iter().zip(rv.iter()) {
-                hu[*u as usize] += 1;
-                hv[*v as usize] += 1;
-                masku |= *u;
-                maskv |= *v;
-                let (du, dv) = (*u as f32 - 128.0, *v as f32 - 128.0);
+            for (u, v) in T::line(pu, y, cw).iter().zip(T::line(pv, y, cw)) {
+                let (u, v) = (u.get(), v.get());
+                hu[(u as usize).min(levels - 1)] += 1;
+                hv[(v as usize).min(levels - 1)] += 1;
+                masku |= u;
+                maskv |= v;
+                let mid = (levels / 2) as f32;
+                let (du, dv) = (u as f32 - mid, v as f32 - mid);
                 let sat = du.hypot(dv) as usize;
                 let hue = ((du as f64).atan2(dv as f64) * (180.0 / std::f64::consts::PI) + 180.0).floor() as i64;
                 // 360 degrees wraps to 0.
                 let hue = hue.rem_euclid(360) as usize;
-                hsat[sat.min(255)] += 1;
+                hsat[sat.min(levels - 1)] += 1;
                 hhue[hue] += 1;
                 totsat += sat as u64;
                 tothue += hue as u64;
@@ -714,7 +722,7 @@ impl VideoFilter for SignalStats {
         }
         let dif = |p: usize, n: u64| -> f64 {
             match &prev {
-                Some(pf) => plane_sad(pf, &frame, p) as f64 / n.max(1) as f64,
+                Some(pf) => plane_sad(pf, frame, p) as f64 / n.max(1) as f64,
                 None => 0.0,
             }
         };
@@ -724,12 +732,14 @@ impl VideoFilter for SignalStats {
         let mut tout_mask: Vec<(usize, usize)> = Vec::new();
         let mut vrep_rows: Vec<usize> = Vec::new();
         let mut brng_mask: Vec<(usize, usize)> = Vec::new();
-        let lum = |x: usize, y: usize| py.data[y * py.stride + x] as i32;
+        let lum = |x: usize, y: usize| T::line(py, y, w)[x].get();
         if self.stat & STAT_TOUT != 0 {
             for y in 1..h.saturating_sub(1) {
                 for x in 1..w.saturating_sub(1) {
                     let f3 = |j: usize| {
-                        (0..3).all(|i| tout_outlier(lum(x + i - 1, y - j), lum(x + i - 1, y), lum(x + i - 1, y + j)))
+                        (0..3).all(|i| {
+                            tout_outlier(lum(x + i - 1, y - j), lum(x + i - 1, y), lum(x + i - 1, y + j), unit)
+                        })
                     };
                     let hit = if y >= 2 && y + 2 < h { f3(2) && f3(1) } else { f3(1) };
                     if hit {
@@ -740,9 +750,8 @@ impl VideoFilter for SignalStats {
         }
         if self.stat & STAT_VREP != 0 {
             for y in 4..h {
-                let a = &py.data[(y - 4) * py.stride..(y - 4) * py.stride + w];
-                let b = &py.data[y * py.stride..y * py.stride + w];
-                let tot: u64 = a.iter().zip(b.iter()).map(|(p, q)| p.abs_diff(*q) as u64).sum();
+                let (a, b) = (T::line(py, y - 4, w), T::line(py, y, w));
+                let tot: u64 = a.iter().zip(b).map(|(p, q)| p.get().abs_diff(q.get()) as u64).sum();
                 if tot < w as u64 {
                     vrep_rows.push(y);
                 }
@@ -752,9 +761,10 @@ impl VideoFilter for SignalStats {
             for y in 0..h {
                 for x in 0..w {
                     let l = lum(x, y);
-                    let u = pu.data[(y >> vs) * pu.stride + (x >> hs)];
-                    let v = pv.data[(y >> vs) * pv.stride + (x >> hs)];
-                    if !(16..=235).contains(&l) || !(16..=240).contains(&u) || !(16..=240).contains(&v) {
+                    let u = T::line(pu, y >> vs, cw)[x >> hs].get();
+                    let v = T::line(pv, y >> vs, cw)[x >> hs].get();
+                    let (low, chroma) = (16 * unit, 16 * unit..=240 * unit);
+                    if !(low..=235 * unit).contains(&l) || !chroma.contains(&u) || !chroma.contains(&v) {
                         brng_mask.push((x, y));
                     }
                 }
@@ -803,15 +813,15 @@ impl VideoFilter for SignalStats {
             // The highlight colour is converted with the classic 8-bit integer matrix.
             let (r, g, b) = (self.color.r as i32, self.color.g as i32, self.color.b as i32);
             let yuv = [
-                (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8,
-                (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8,
-                (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8,
+                (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) * unit,
+                (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) * unit,
+                (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) * unit,
             ];
             let mut burn = |x: usize, y: usize| {
-                let (sy, su, sv) = (frame.planes[0].stride, frame.planes[1].stride, frame.planes[2].stride);
-                frame.planes[0].data[y * sy + x] = yuv[0];
-                frame.planes[1].data[(y >> vs) * su + (x >> hs)] = yuv[1];
-                frame.planes[2].data[(y >> vs) * sv + (x >> hs)] = yuv[2];
+                for (p, (x, y)) in [(x, y), (x >> hs, y >> vs), (x >> hs, y >> vs)].into_iter().enumerate() {
+                    let pl = &mut frame.planes[p];
+                    T::row_mut(&mut pl.data[y * pl.stride..])[x] = T::put(yuv[p]);
+                }
             };
             match self.out {
                 0 => tout_mask.iter().for_each(|&(x, y)| burn(x, y)),
@@ -819,8 +829,6 @@ impl VideoFilter for SignalStats {
                 _ => brng_mask.iter().for_each(|&(x, y)| burn(x, y)),
             }
         }
-        out.push(frame);
-        Ok(())
     }
 }
 

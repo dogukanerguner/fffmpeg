@@ -101,6 +101,8 @@ enum Resume {
     AtKey(i64),
     /// From the first keyframe of this stream.
     WithStream(usize),
+    /// From the first packet that is not before this time, keyframe or not.
+    At(i64),
 }
 
 struct RawBlock {
@@ -402,6 +404,13 @@ impl MatroskaDemuxer {
             for s in &mut self.streams {
                 s.duration = Some(dur.round() as i64);
             }
+        }
+        let ms = if dur.is_finite() { dur.max(0.0) * self.scale as f64 / 1e6 } else { 0.0 };
+        for s in self.streams.iter_mut().filter(|s| s.params.codec_id == CodecId::Tta) {
+            let p = &mut s.params;
+            let bits = if p.bits_per_sample != 0 { p.bits_per_sample as u16 } else { 16 };
+            let samples = (ms * p.sample_rate as f64 / 1000.0) as u32;
+            p.extradata = codec::tta_header(p.channels, bits, p.sample_rate, samples);
         }
         self.apply_tags();
         self.fix_chapter_ends();
@@ -1746,12 +1755,13 @@ impl Demuxer for MatroskaDemuxer {
         loop {
             if let Some(p) = self.queue.pop_front() {
                 if self.resume != Resume::Now && self.streams[p.stream_index].params.media_type != MediaType::Subtitle {
-                    let go = p.key
-                        && match self.resume {
-                            Resume::AtKey(t) => p.pts_or_dts().is_none_or(|v| v >= t),
-                            Resume::WithStream(i) => p.stream_index == i,
-                            Resume::Now => true,
-                        };
+                    let go = match self.resume {
+                        Resume::At(t) => p.pts_or_dts().is_none_or(|v| v >= t),
+                        _ if !p.key => false,
+                        Resume::AtKey(t) => p.pts_or_dts().is_none_or(|v| v >= t),
+                        Resume::WithStream(i) => p.stream_index == i,
+                        Resume::Now => true,
+                    };
                     if !go {
                         continue;
                     }
@@ -1793,6 +1803,16 @@ impl Demuxer for MatroskaDemuxer {
         self.cluster_ts = 0;
         self.done = false;
         self.resume = resume;
+        Ok(())
+    }
+
+    fn seek_any(&mut self, ts_us: i64) -> Result<()> {
+        self.seek(ts_us)?;
+        if ts_us > 0 && self.first_cluster.is_some() {
+            let scale = self.scale.max(1) as i128;
+            let target = ((ts_us as i128 * 1000 + scale / 2) / scale).min(i64::MAX as i128) as i64;
+            self.resume = Resume::At(target);
+        }
         Ok(())
     }
 

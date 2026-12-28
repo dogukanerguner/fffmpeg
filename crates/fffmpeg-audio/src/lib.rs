@@ -12,8 +12,10 @@ pub mod mp2;
 pub mod mp3;
 pub mod ogg;
 mod rawaudio;
+pub mod sbc;
 pub mod tta;
 pub mod util;
+pub mod wavpack;
 
 /// Register everything this crate provides.
 pub fn register(reg: &mut Registry) {
@@ -56,6 +58,39 @@ pub fn register(reg: &mut Registry) {
         default_audio: CodecId::Tta,
         codecs: &[CodecId::Tta],
         ..FormatDesc::new("tta", "TTA (True Audio)")
+    });
+
+    reg.add_codec(CodecDesc {
+        decoder: Some(wavpack::make_decoder),
+        encoder: Some(wavpack::make_encoder),
+        sample_fmts: &[SampleFormat::U8, SampleFormat::S16, SampleFormat::S32, SampleFormat::F32],
+        ..CodecDesc::new(CodecId::WavPack, "wavpack", "WavPack")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["wv"],
+        probe: Some(wavpack::probe),
+        demuxer: Some(wavpack::open),
+        muxer: Some(wavpack::create),
+        default_audio: CodecId::WavPack,
+        codecs: &[CodecId::WavPack],
+        ..FormatDesc::new("wv", "WavPack")
+    });
+    reg.add_codec(CodecDesc {
+        decoder: Some(sbc::make_decoder),
+        encoder: Some(sbc::make_encoder),
+        sample_fmts: &[SampleFormat::S16],
+        sample_rates: &[16000, 32000, 44100, 48000],
+        max_channels: 2,
+        ..CodecDesc::new(CodecId::Sbc, "sbc", "SBC (low-complexity subband codec)")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["sbc", "msbc"],
+        probe: Some(sbc::probe),
+        demuxer: Some(sbc::open),
+        muxer: Some(sbc::create),
+        default_audio: CodecId::Sbc,
+        codecs: &[CodecId::Sbc],
+        ..FormatDesc::new("sbc", "raw SBC (low-complexity subband codec)")
     });
 
     reg.add_codec(CodecDesc {

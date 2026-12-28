@@ -1,13 +1,14 @@
 //! `normalize`: per-channel contrast stretching of RGB video with temporal smoothing.
 use crate::color::Rgba;
-use crate::common::{self, VideoFilter};
+use crate::common::{self, Sample, VideoFilter};
 use fffmpeg_core::pixconv::rgb8_layout;
 use fffmpeg_core::{Filter, LinkInfo, Options, PixelFormat, PixelKind, Registry, Result, VideoFrame};
 use rayon::prelude::*;
 
 struct Normalize {
-    blackpt: [f32; 3],
-    whitept: [f32; 3],
+    /// Eight bits per component.
+    blackpt: [u8; 3],
+    whitept: [u8; 3],
     smoothing: usize,
     independence: f32,
     strength: f32,
@@ -35,8 +36,8 @@ fn make(o: &Options) -> Result<Box<dyn Filter>> {
     let w = Rgba::parse(common::opt_str(o, &["whitept"], "white"))?;
     let smoothing = common::opt_i64_range(o, &["smoothing"], 0, 0, i32::MAX as i64 / 8)? as usize;
     Ok(common::wrap(Normalize {
-        blackpt: [pt(b.r), pt(b.g), pt(b.b)],
-        whitept: [pt(w.r), pt(w.g), pt(w.b)],
+        blackpt: [b.r, b.g, b.b],
+        whitept: [w.r, w.g, w.b],
         smoothing,
         independence: common::opt_f64_range(o, &["independence"], 1.0, 0.0, 1.0)? as f32,
         strength: common::opt_f64_range(o, &["strength"], 1.0, 0.0, 1.0)? as f32,
@@ -48,13 +49,13 @@ fn make(o: &Options) -> Result<Box<dyn Filter>> {
     }))
 }
 
-/// Scale a colour component to the working depth the way ffmpeg does for 8-bit video:
+/// Scale a colour component to the working depth the way ffmpeg does:
 /// odd values are bumped by one (so `white` targets 256 and the top value clips to 255).
-fn pt(v: u8) -> f32 {
-    (v as u32 + (v as u32 & 1)) as f32
+fn pt(v: u8, depth: u32) -> f32 {
+    (((v as u32) << (depth - 8)) + (v as u32 & 1) * (1 << (depth - 8))) as f32
 }
 
-type MinMax = ([u8; 3], [u8; 3]);
+type MinMax = ([u16; 3], [u16; 3]);
 
 fn merge(a: MinMax, b: MinMax) -> MinMax {
     let mut r = a;
@@ -65,7 +66,7 @@ fn merge(a: MinMax, b: MinMax) -> MinMax {
     r
 }
 
-const EMPTY: MinMax = ([255; 3], [0; 3]);
+const EMPTY: MinMax = ([u16::MAX; 3], [0; 3]);
 
 /// Per-channel (R, G, B) minimum and maximum of a frame.
 fn min_max(f: &VideoFrame) -> MinMax {
@@ -75,12 +76,13 @@ fn min_max(f: &VideoFrame) -> MinMax {
         let mut mm = EMPTY;
         for (p, c) in [(0usize, 1usize), (1, 2), (2, 0)] {
             let pl = &f.planes[p];
-            let (lo, hi) = pl
-                .data
-                .par_chunks(pl.stride.max(1))
-                .take(h)
-                .map(|row| row[..w].iter().fold((255u8, 0u8), |(lo, hi), &v| (lo.min(v), hi.max(v))))
-                .reduce(|| (255, 0), |a, b| (a.0.min(b.0), a.1.max(b.1)));
+            let (lo, hi) = common::by_depth!(f.format, T => (0..h)
+                .into_par_iter()
+                .map(|y| {
+                    let row = T::line(pl, y, w).iter().map(|v| v.get() as u16);
+                    row.fold((u16::MAX, 0), |(lo, hi), v| (lo.min(v), hi.max(v)))
+                })
+                .reduce(|| (u16::MAX, 0), |a, b| (a.0.min(b.0), a.1.max(b.1))));
             mm.0[c] = lo;
             mm.1[c] = hi;
         }
@@ -95,8 +97,8 @@ fn min_max(f: &VideoFrame) -> MinMax {
                 let mut mm = EMPTY;
                 for px in row[..w * step].chunks_exact(step) {
                     for (c, o) in [ro, go, bo].into_iter().enumerate() {
-                        mm.0[c] = mm.0[c].min(px[o]);
-                        mm.1[c] = mm.1[c].max(px[o]);
+                        mm.0[c] = mm.0[c].min(px[o] as u16);
+                        mm.1[c] = mm.1[c].max(px[o] as u16);
                     }
                 }
                 mm
@@ -106,7 +108,8 @@ fn min_max(f: &VideoFrame) -> MinMax {
 }
 
 impl Normalize {
-    fn luts(&mut self, (min_in, max_in): MinMax) -> [[u8; 256]; 3] {
+    fn luts(&mut self, (min_in, max_in): MinMax, depth: u32) -> [Vec<u16>; 3] {
+        let top = (1usize << depth) - 1;
         let len = self.smoothing + 1;
         let idx = (self.frame_num % len as u64) as usize;
         let nvals = (self.frame_num + 1).min(len as u64) as f32;
@@ -120,8 +123,8 @@ impl Normalize {
                 self.sum_min[c] -= self.hist_min[c][idx] as u64;
                 self.sum_max[c] -= self.hist_max[c][idx] as u64;
             }
-            self.hist_min[c][idx] = min_in[c] as u16;
-            self.hist_max[c][idx] = max_in[c] as u16;
+            self.hist_min[c][idx] = min_in[c];
+            self.hist_max[c][idx] = max_in[c];
             self.sum_min[c] += min_in[c] as u64;
             self.sum_max[c] += max_in[c] as u64;
             min_s[c] = self.sum_min[c] as f32 / nvals;
@@ -131,28 +134,25 @@ impl Normalize {
         let rgb_min = min_s[0].min(min_s[1]).min(min_s[2]);
         let rgb_max = max_s[0].max(max_s[1]).max(max_s[2]);
         let (ind, st) = (self.independence, self.strength);
-        let mut luts = [[0u8; 256]; 3];
+        // (identity outside the input range: those values do not occur in this frame)
+        let mut luts: [Vec<u16>; 3] = std::array::from_fn(|_| (0..=top as u16).collect());
         for c in 0..3 {
-            // Identity outside the input range (those values do not occur in this frame).
-            for (i, v) in luts[c].iter_mut().enumerate() {
-                *v = i as u8;
-            }
             let smin = min_s[c] * ind + rgb_min * (1.0 - ind);
             let smax = max_s[c] * ind + rgb_max * (1.0 - ind);
-            let omin = self.blackpt[c] * st + min_in[c] as f32 * (1.0 - st);
-            let omax = self.whitept[c] * st + max_in[c] as f32 * (1.0 - st);
+            let omin = pt(self.blackpt[c], depth) * st + min_in[c] as f32 * (1.0 - st);
+            let omax = pt(self.whitept[c], depth) * st + max_in[c] as f32 * (1.0 - st);
             if min_in[c] > max_in[c] {
                 continue;
             }
             if smin == smax {
                 for v in min_in[c]..=max_in[c] {
-                    luts[c][v as usize] = omin as i32 as u8;
+                    luts[c][v as usize] = omin as i32 as u16;
                 }
             } else {
                 let scale = (omax - omin) / (smax - smin);
                 for v in min_in[c]..=max_in[c] {
                     let o = ((v as f32 - smin) * scale + omin + 0.5) as i32;
-                    luts[c][v as usize] = o.clamp(0, 255) as u8;
+                    luts[c][v as usize] = o.clamp(0, top as i32) as u16;
                 }
             }
         }
@@ -162,7 +162,7 @@ impl Normalize {
 
 impl VideoFilter for Normalize {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::RGB8, common::GBR8]))
+        Some(common::fmts(&[common::RGB8, common::GBR8, common::GBR_DEEP]))
     }
 
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
@@ -177,24 +177,25 @@ impl VideoFilter for Normalize {
     }
 
     fn filter(&mut self, mut f: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
-        let luts = self.luts(min_max(&f));
+        let depth = f.format.desc().depth as u32;
+        let luts = self.luts(min_max(&f), depth);
         let (w, h) = (f.width, f.height);
-        if luts.iter().all(|l| l.iter().enumerate().all(|(i, v)| *v == i as u8)) {
+        if luts.iter().all(|l| l.iter().enumerate().all(|(i, v)| *v as usize == i)) {
             out.push(f);
             return Ok(());
         }
         if f.format.desc().kind == PixelKind::PlanarRgb {
             for (p, c) in [(0usize, 1usize), (1, 2), (2, 0)] {
-                common::apply_lut(&mut f.planes[p], w, h, &luts[c]);
+                common::apply_table(&mut f.planes[p], w, h, depth > 8, &luts[c]);
             }
         } else {
             let (ro, go, bo, _, step) = rgb8_layout(f.format).unwrap_or((0, 1, 2, None, 3));
             let luts = &luts;
             common::par_rows(&mut f.planes[0], h, |_, row| {
                 for px in row[..w * step].chunks_exact_mut(step) {
-                    px[ro] = luts[0][px[ro] as usize];
-                    px[go] = luts[1][px[go] as usize];
-                    px[bo] = luts[2][px[bo] as usize];
+                    px[ro] = luts[0][px[ro] as usize] as u8;
+                    px[go] = luts[1][px[go] as usize] as u8;
+                    px[bo] = luts[2][px[bo] as usize] as u8;
                 }
             });
         }

@@ -43,7 +43,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
-| FLAC, MP3, ADTS AAC, AC-3 / E-AC-3 elementary streams | ✓ | ✓ |
+| FLAC, MP3, ADTS AAC, AC-3 / E-AC-3, WavPack, TTA, SBC, G.722 files | ✓ | ✓ |
 | Raw H.264 / HEVC / AV1 OBU / MPEG video | ✓ | ✓ |
 | Image sequences and single images (`image2`), GIF, APNG | ✓ | ✓ |
 | YUV4MPEG, raw video | ✓ | ✓ |
@@ -59,11 +59,13 @@ hundreds of people; this project covers the common paths and is honest about the
 |---|---|---|
 | FLAC | ✓ | ✓ |
 | ALAC encoder (16 / 20 / 24 / 32 bit, up to 8 channels) | – | ✓ |
+| WavPack (lossless: 8 to 32 bit and float, any number of channels; no hybrid or DSD streams) | ✓ | ✓ |
+| G.722, SBC (and mSBC) | ✓ | ✓ |
 | TTA (True Audio; 8 / 16 / 24 bit; in `.tta` files only, not in Matroska) | ✓ | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
 | H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
-| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | AC-3 |
+| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | ✓ (up to 5.1) |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
@@ -629,10 +631,11 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,417 | 2,399 |
-| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 556 |
-| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 655 |
+| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 557 |
+| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 670 |
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
-| `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 70 |
+| `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
+| `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -756,8 +759,9 @@ This list is long on purpose.
   (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
-  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no
-  E-AC-3 encoder (decoding is native; E-AC-3 enhanced coupling is not supported, as in ffmpeg);
+  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
+  E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
+  frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
   no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
   monochrome (4:0:0) H.264 is not decoded. FFV1 has no version 4 (experimental in ffmpeg), no two-pass
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.
@@ -809,16 +813,23 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg's wording because scripts match them; pointer values in `[ctx @ 0x…]` are made up, and `-v debug`
   / `-v trace` print far less than ffmpeg.
 * **Seeks**: decoding an MPEG-TS file from `-ss` starts at the exact frame, where ffmpeg starts at the next
-  keyframe it finds; `-seek2any` counts for MP4 and MOV only; `-noaccurate_seek` that lands at the very start keeps the
+  keyframe it finds; `-seek2any` counts for MP4, MOV and Matroska; `-noaccurate_seek` that lands at the very start keeps the
   priming samples of an AAC track.
 * **Audio with async**: `aresample=async=1000` stretches or squeezes without losing samples (ffmpeg drops
   some when the input and output rates are equal). A gap of more than an hour is taken as a new start.
 * **Covers**: `cover.mp3 → x.m4a` copies the picture. ffmpeg encodes it as H.264 and fails.
+* **`-enc_time_base`** with a number counts for video; for audio it prints a warning. **Joined MP3 files** of different sample
+  rates play at the rate of the first one (ffmpeg takes the last one it sees while it probes).
+* **`-seek2any`** copies begin with the packet ffmpeg begins with; the decode times of the first pictures differ in Matroska.
+* **WavPack** files are lossless, but not of ffmpeg's size: 0.99 to 1.06 times as large in twelve test encodes. **SBC** and **E-AC-3** files show another duration in
+  `ffprobe` where ffmpeg guesses it from the bit rate.
+* **TTA in Matroska** is read whatever its length; ffmpeg fails on files that do not last whole milliseconds.
+  The container only knows the length to the millisecond, so up to seven samples can be missing or too many at the very end.
 * **MP3**: the encoder delay is written as 1057 samples (ffmpeg: 1105), so start times differ by a
   millisecond. A damaged file is concealed and ends with status 0 where ffmpeg may end with 69.
 * **Subtitles**: with `-ss` behind the input, converted text subtitles move with the picture and the sound;
-  ffmpeg leaves their old times. `-t` in front of a subtitle input is obeyed; ffmpeg reads all cues. WebVTT output escapes `&`, `<` and `>`. Font sizes in `mov_text` are not
-  read back, bold inside italic is written nested. `-fix_sub_duration` keeps the last cue.
+  ffmpeg leaves their old times. `-t` in front of a subtitle input is obeyed; ffmpeg reads all cues. WebVTT output escapes `&`, `<` and `>`. Colours in
+  `mov_text` are not read, bold inside italic is written nested. `-fix_sub_duration` keeps the last cue.
 * **Chapters** have a title and no other metadata. In Ogg files ffmpeg writes some start times a second late;
   here they are right.
 * **MP4**: raw H.264 copied into MP4 gets correct times (ffmpeg writes a time base of 1/1200000 and loses
@@ -833,10 +844,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   mixes up others.
 * **Filters that are close, not equal** (8-bit input, measured against ffmpeg 8.1.2): `cas` and `vibrance` differ by 1 in
   some samples, `colorhold` with `blend` by up to 2. `deflicker=mode=median` takes the median; ffmpeg takes one fixed frame of
-  its window. `vignette` with dithering and `noise` use other random numbers. Not supported and refused:
+  its window. `vignette` with dithering, `noise` and `random` use other random numbers. Not supported and refused: `colorspace` to
+  `smpte240m`, `fcc`, `ycgco` or `gbr`, `replaygain` at other rates than 44.1 and 48 kHz,
   `perspective=interpolation=cubic`, `framepack=frameseq`, `vibrance=alternate=1`, `tinterlace=flags`,
   `lut2=d` other than 8, the sigma options of `atadenoise`.
-* **`overlay`**: `format=yuv420p10` and its relatives compose in 8 bits. Between two pictures with subsampled chroma and an
+* **`overlay`**: between two pictures with subsampled chroma and an
   alpha channel ffmpeg's result depends on its number of threads; ours is that of one thread.
 * **`-fps_mode drop`** (deprecated) numbers the frames one after the other in every format. ffmpeg does so only where the
   file has no times; its Matroska and NUT files get one tick per frame, and MP4 and MPEG-TS fail.
@@ -885,14 +897,21 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.
 * **MP3 timestamps** start at 0, where ffmpeg reports a start time of 0.025 s (the decoder delay), so `-ss` on MP3
   input lands 1105 samples away from ffmpeg's cut.
-* **Colour, blur, deinterlace, keying and drawing filters are 8-bit only.** There are no 10/12/16-bit paths yet;
-  higher bit depth input is converted down before these filters.
+* **More than eight bits**: most filters work on planar YUV, gray and planar RGB with 10 and 12 bits, as in ffmpeg. In 8 bits,
+  here as there, work `drawbox`, `drawgrid`, `eq`, `colormatrix`, `histeq`, `delogo`, `edgedetect`, `zoompan`, `vignette`,
+  `minterpolate`, `perspective`, `smartblur`, `mpdecimate`, `blackframe` and `hqx`.
+  ffmpeg has more in `noise`, `colorkey` and `colorhold`, which take 8 bits here. No filter takes 9, 14 or 16 bits unless it only
+  moves pixels, and FFV1 does not store the 10- and 12-bit formats with alpha, in gray or in planar RGB.
+* **Where ffmpeg goes wrong with more than eight bits**, ours does the same as with eight: `unsharp` (ffmpeg applies 1/256 of the
+  amount), `colorlevels` with an input or output black point (it is subtracted 64 times too large), `chromashift` (the alpha
+  channel is lost), `crop=exact=1` at odd positions of subsampled chroma (samples are cut in half), and planar RGB that gains or
+  loses an alpha channel (parts of the lines are black). `gblur`, `cas`, `vibrance` and `framerate` differ by 1 in some samples.
 * **`bwdif`** is several times slower than ffmpeg's; `yadif` is the faster deinterlacer here.
 * **Interlacing flags are not carried on frames**, so `yadif` / `bwdif` with `parity=auto` assume top field first
   and `deint=interlaced` behaves like `deint=all`.
 * **`drawtext`** uses a built-in stroke font unless `fontfile=` is given; there is no text shaping, no lookup by
   font name, and its output has not been compared with ffmpeg's (the reference build has no `drawtext`).
-* **`siti`** and **`bitplanenoise`**: gray input counts as limited range in `siti`, and its summary is printed once (ffmpeg
+* **`siti`** and **`bitplanenoise`**: the summary of `siti` is printed once (ffmpeg
   prints one of no frames first). ffmpeg's `bitplanenoise` looks at memory outside the picture for the first column, so the
   third decimal can differ.
 * `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.

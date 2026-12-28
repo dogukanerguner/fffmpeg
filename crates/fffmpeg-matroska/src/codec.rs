@@ -173,6 +173,7 @@ const WAV_TAGS: &[(u16, CodecId)] = &[
     (0x0011, CodecId::AdpcmImaWav),
     (0x0031, CodecId::Gsm),
     (0x0045, CodecId::AdpcmG726),
+    (0x028f, CodecId::AdpcmG722),
     (0x0050, CodecId::Mp2),
     (0x0055, CodecId::Mp3),
     (0x0057, CodecId::AmrNb),
@@ -257,6 +258,25 @@ fn synth_asc(codec_id: &str, hint: &AudioHint) -> Vec<u8> {
         asc.extend_from_slice(&[0x56, 0xe5, 0x80 | (eidx << 3)]);
     }
     asc
+}
+
+/// The header of a TTA file for a track without one: format, channels, bits per sample, sample
+/// rate, number of samples and a CRC-32.
+pub fn tta_header(channels: u16, bits: u16, rate: u32, samples: u32) -> Vec<u8> {
+    let mut h = b"TTA1\x01\0".to_vec();
+    h.extend_from_slice(&channels.to_le_bytes());
+    h.extend_from_slice(&bits.to_le_bytes());
+    h.extend_from_slice(&rate.to_le_bytes());
+    h.extend_from_slice(&samples.to_le_bytes());
+    let mut crc = u32::MAX;
+    for b in &h {
+        crc ^= *b as u32;
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
+        }
+    }
+    h.extend_from_slice(&(!crc).to_le_bytes());
+    h
 }
 
 /// Resolve a track's `CodecID` + `CodecPrivate` into FFFmpeg terms.
@@ -414,6 +434,8 @@ pub fn resolve(codec_id: &str, private: &[u8], hint: &AudioHint, uncompressed_fo
             r.extradata = extra.to_vec();
             r
         }
+        // (its header is made up from the track, see `tta_header`)
+        "A_TTA1" => Resolved::new(Tta),
         "A_WAVPACK4" => {
             let version = if p.len() >= 2 { le16(p, 0) as u16 } else { 0x403 };
             Resolved { form: PayloadForm::WavPack { version }, extradata: p.to_vec(), ..Resolved::new(WavPack) }
@@ -728,6 +750,10 @@ pub fn describe(par: &CodecParameters, webm: bool) -> Result<MuxCodec> {
         Alac => {
             m.codec_id = "A_ALAC";
             m.private = if x.len() >= 36 && &x[4..8] == b"alac" { x[12..].to_vec() } else { x.clone() };
+        }
+        Tta => {
+            m.codec_id = "A_TTA1";
+            m.bit_depth = if x.len() >= 10 { u16::from_le_bytes([x[8], x[9]]) as u32 } else { 16 };
         }
         WavPack => {
             m.codec_id = "A_WAVPACK4";
@@ -1393,6 +1419,7 @@ pub fn audio_packet_ns(
             ns(samples, rate)
         }
         CodecId::Ac3 => ns(1536, sample_rate),
+        CodecId::AdpcmG722 => ns(2 * data.len() as u64, sample_rate),
         CodecId::Eac3 => {
             if data.len() < 5 || data[0] != 0x0b || data[1] != 0x77 {
                 return 0;
