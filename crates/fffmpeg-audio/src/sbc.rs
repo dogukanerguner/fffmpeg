@@ -758,7 +758,7 @@ impl Framing for Raw {
     fn compatible(a: &Header, b: &Header) -> bool {
         (a.msbc, a.rate, a.channels()) == (b.msbc, b.rate, b.channels())
     }
-    fn params(h: &Header) -> CodecParameters {
+    fn params(h: &Header, _: &[u8]) -> CodecParameters {
         let mut p = CodecParameters::audio(CodecId::Sbc, RATES[h.rate], h.channels() as u16, SampleFormat::S16);
         p.frame_size = h.samples() as u32;
         p

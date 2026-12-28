@@ -413,6 +413,14 @@ pub fn ffmpeg_version() -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// True, with a note, when the installed ffmpeg is a release before 8, whose output for
+/// `what` is not the one we follow.
+pub fn differs_before_8(what: &str) -> bool {
+    let Some((major, minor)) = ffmpeg_version().filter(|v| v.0 < 8) else { return false };
+    eprintln!("skipping {what}: ffmpeg {major}.{minor} is installed, the output changed before ffmpeg 8");
+    true
+}
+
 /// True where the resampler and the mixer have been verified to produce the bits of
 /// the installed ffmpeg's libswresample: ffmpeg 8 and later on macOS / AArch64, Linux /
 /// x86-64, Linux / AArch64 and Windows / x86-64, ffmpeg 9.1 and later on macOS / x86-64

@@ -499,6 +499,9 @@ mod tests {
 
     #[test]
     fn sine_vs_ffmpeg() {
+        if differs_before_8("sine") {
+            return;
+        }
         for args in ["frequency=1000:sample_rate=48000:duration=0.5", "f=333:b=3:r=22050:d=2.2"] {
             let Some(t) = ffmpeg_filter(&format!("sine={args}"), &[], 1, &[]) else { return };
             let r = run_source("sine", args);

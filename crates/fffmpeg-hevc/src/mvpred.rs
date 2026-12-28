@@ -1,0 +1,409 @@
+//! Prediction units: their syntax, merge candidates, motion vector prediction
+//! (H.265 clauses 7.3.8.6 and 8.5.3.2) and the prediction itself.
+use crate::cabac::*;
+use crate::ctu::{Cu, Part, SliceDecoder, MODE_INTRA};
+use crate::inter::{self, Plane, Weighting};
+use crate::pic::{Motion, Mv, Pixel, DONE};
+use crate::slice::SliceType;
+use fffmpeg_core::Result;
+
+/// A prediction block, and the coding block it is in.
+#[derive(Clone, Copy)]
+struct Pb {
+    cx: i32,
+    cy: i32,
+    cs: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    index: usize,
+}
+
+/// Scale a vector by the ratio of two POC distances.
+fn scale(mv: Mv, td: i32, tb: i32) -> Mv {
+    let (td, tb) = (td.clamp(-128, 127), tb.clamp(-128, 127));
+    if td == 0 {
+        return mv;
+    }
+    let tx = (16384 + td.abs() / 2) / td;
+    let factor = ((tb * tx + 32) >> 6).clamp(-4096, 4095);
+    let one = |v: i16| {
+        let p = factor * v as i32;
+        (p.signum() * ((p.abs() + 127) >> 8)).clamp(-32768, 32767) as i16
+    };
+    Mv { x: one(mv.x), y: one(mv.y) }
+}
+
+impl<P: Pixel> SliceDecoder<'_, P> {
+    /// All prediction units of a coding unit; whether the first one is merged.
+    pub(crate) fn prediction_units(&mut self, cu: &Cu) -> Result<bool> {
+        let n = 1usize << cu.log2;
+        let (h, q) = (n / 2, n / 4);
+        let parts: &[(usize, usize, usize, usize)] = match cu.part {
+            Part::Whole => &[(0, 0, n, n)],
+            Part::Rows => &[(0, 0, n, h), (0, h, n, h)],
+            Part::Columns => &[(0, 0, h, n), (h, 0, h, n)],
+            Part::Quarters => &[(0, 0, h, h), (h, 0, h, h), (0, h, h, h), (h, h, h, h)],
+            Part::RowsUp => &[(0, 0, n, q), (0, q, n, n - q)],
+            Part::RowsDown => &[(0, 0, n, n - q), (0, n - q, n, q)],
+            Part::ColumnsLeft => &[(0, 0, q, n), (q, 0, n - q, n)],
+            Part::ColumnsRight => &[(0, 0, n - q, n), (n - q, 0, q, n)],
+        };
+        let mut merged = false;
+        for (i, (dx, dy, w, h)) in parts.iter().copied().enumerate() {
+            let m = self.prediction_unit(cu, cu.x + dx, cu.y + dy, w, h, i, false)?;
+            merged |= i == 0 && m;
+            self.mark_part(cu, dx, dy, w, h);
+        }
+        Ok(merged)
+    }
+
+    /// Edges between prediction units, for the deblocking filter.
+    fn mark_part(&mut self, cu: &Cu, dx: usize, dy: usize, w: usize, h: usize) {
+        if self.h.deblocking_disabled {
+            return;
+        }
+        let stride = self.info.unit_w;
+        let at = (cu.y + dy) / 4 * stride + (cu.x + dx) / 4;
+        if dx > 0 && (cu.x + dx) % 8 == 0 {
+            for r in 0..h / 4 {
+                let e = &mut self.info.edge_v[at + r * stride];
+                *e = (*e).max(1);
+            }
+        }
+        if dy > 0 && (cu.y + dy) % 8 == 0 {
+            for e in &mut self.info.edge_h[at..at + w / 4] {
+                *e = (*e).max(1);
+            }
+        }
+    }
+
+    /// Read a prediction unit and predict it; whether it is merged.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prediction_unit(
+        &mut self,
+        cu: &Cu,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        index: usize,
+        skip: bool,
+    ) -> Result<bool> {
+        let pb = Pb {
+            cx: cu.x as i32,
+            cy: cu.y as i32,
+            cs: 1 << cu.log2,
+            x: x as i32,
+            y: y as i32,
+            w: w as i32,
+            h: h as i32,
+            index,
+        };
+        let merge = skip || self.cabac.bin(MERGE_FLAG);
+        let motion = if merge {
+            let mut at = 0;
+            if self.h.max_merge > 1 && self.cabac.bin(MERGE_IDX) {
+                at = 1;
+                while at < self.h.max_merge - 1 && self.cabac.bypass() {
+                    at += 1;
+                }
+            }
+            self.merge_candidate(cu.part, pb, at)
+        } else {
+            self.coded_motion(cu, pb)
+        };
+        let stride = self.info.unit_w;
+        for r in 0..h / 4 {
+            let row = (y / 4 + r) * stride + x / 4;
+            // SAFETY: blocks of this picture that are not published yet.
+            unsafe { self.pic.motion.get_mut(row..row + w / 4) }.fill(motion);
+        }
+        self.predict_inter(x, y, w, h, &motion);
+        Ok(merge)
+    }
+
+    fn coded_motion(&mut self, cu: &Cu, pb: Pb) -> Motion {
+        let mut lists = [true, false];
+        if self.h.kind == SliceType::B {
+            let depth = (self.sps.log2_ctb - cu.log2) as usize;
+            if pb.w + pb.h != 12 && self.cabac.bin(INTER_PRED_IDC + depth) {
+                lists = [true, true];
+            } else if self.cabac.bin(INTER_PRED_IDC + 4) {
+                lists = [false, true];
+            }
+        }
+        let mut m = Motion::NONE;
+        let mut coded = [(Mv::default(), false); 2];
+        for l in 0..2 {
+            if !lists[l] {
+                continue;
+            }
+            m.ref_idx[l] = self.ref_idx(self.h.num_refs[l]) as i8;
+            if !(l == 1 && self.h.mvd_l1_zero && lists[0]) {
+                coded[l].0 = self.mvd();
+            }
+            coded[l].1 = self.cabac.bin(MVP_FLAG);
+        }
+        for l in 0..2 {
+            if lists[l] {
+                let p = self.predict_mv(pb, l, m.ref_idx[l] as usize, coded[l].1 as usize);
+                let d = coded[l].0;
+                m.mv[l] = Mv { x: p.x.wrapping_add(d.x), y: p.y.wrapping_add(d.y) };
+            }
+        }
+        m
+    }
+
+    fn ref_idx(&mut self, count: usize) -> usize {
+        let mut v = 0;
+        while v + 1 < count && if v < 2 { self.cabac.bin(REF_IDX + v) } else { self.cabac.bypass() } {
+            v += 1;
+        }
+        v
+    }
+
+    fn mvd(&mut self) -> Mv {
+        let some = [self.cabac.bin(MVD_GREATER0), self.cabac.bin(MVD_GREATER0)];
+        let more = some.map(|s| s && self.cabac.bin(MVD_GREATER1));
+        let mut v = [0i32; 2];
+        for i in 0..2 {
+            if some[i] {
+                let a = 1 + if more[i] { 1 + (self.cabac.exp_golomb(1) & 0xffff) as i32 } else { 0 };
+                v[i] = if self.cabac.bypass() { -a } else { a };
+            }
+        }
+        Mv { x: v[0] as i16, y: v[1] as i16 }
+    }
+
+    /// The motion at a neighbouring position, if it may be used (6.4.2).
+    fn neighbour(&self, pb: Pb, x: i32, y: i32) -> Option<Motion> {
+        let inside = x >= pb.cx && y >= pb.cy && x < pb.cx + pb.cs && y < pb.cy + pb.cs;
+        let there = if inside {
+            // the second quarter comes before the third
+            !(pb.w * 2 == pb.cs && pb.h * 2 == pb.cs && pb.index == 1 && pb.cy + pb.h <= y && pb.cx + pb.w > x)
+        } else {
+            self.available(pb.x, pb.y, x, y)
+        };
+        if !there || self.mode_at(x as usize, y as usize) == MODE_INTRA {
+            return None;
+        }
+        // SAFETY: a block of this picture, which only this thread writes.
+        Some(unsafe { self.pic.motion.at(y as usize / 4 * self.info.unit_w + x as usize / 4) })
+    }
+
+    // ------------------------------------------------------------------ merge mode
+
+    fn merge_candidate(&self, part: Part, own: Pb, wanted: usize) -> Motion {
+        let level = self.pps.log2_par_mrg_level;
+        let mut pb = own;
+        if level > 2 && pb.cs == 8 {
+            // all parts of the unit share the candidates of the whole
+            pb = Pb { x: pb.cx, y: pb.cy, w: 8, h: 8, index: 0, ..pb };
+        }
+        let mut m = self.merge_list(part, pb, wanted);
+        if own.w + own.h == 12 && m.ref_idx[0] >= 0 && m.ref_idx[1] >= 0 {
+            m.ref_idx[1] = -1;
+            m.mv[1] = Mv::default();
+        }
+        m
+    }
+
+    fn merge_list(&self, part: Part, pb: Pb, wanted: usize) -> Motion {
+        let level = self.pps.log2_par_mrg_level;
+        let near = |x: i32, y: i32| {
+            if pb.x >> level == x >> level && pb.y >> level == y >> level {
+                return None;
+            }
+            self.neighbour(pb, x, y)
+        };
+        let second = pb.index == 1;
+        let beside = matches!(part, Part::Columns | Part::ColumnsLeft | Part::ColumnsRight);
+        let stacked = matches!(part, Part::Rows | Part::RowsUp | Part::RowsDown);
+        let mut list = [Motion::NONE; 6];
+        let mut n = 0;
+        let mut add = |m: Option<Motion>| {
+            if let Some(m) = m {
+                list[n] = m;
+                n += 1;
+            }
+        };
+        let a1 = if second && beside { None } else { near(pb.x - 1, pb.y + pb.h - 1) };
+        let b1 = if second && stacked { None } else { near(pb.x + pb.w - 1, pb.y - 1) };
+        let b1 = b1.filter(|m| a1 != Some(*m));
+        // what B0 and B2 are compared with is the motion at B1 even where B1 itself was
+        // dropped for being that of A1
+        let at_b1 = if second && stacked { None } else { near(pb.x + pb.w - 1, pb.y - 1) };
+        let b0 = near(pb.x + pb.w, pb.y - 1).filter(|m| at_b1 != Some(*m));
+        let a0 = near(pb.x - 1, pb.y + pb.h).filter(|m| a1 != Some(*m));
+        let all = a1.is_some() && b1.is_some() && b0.is_some() && a0.is_some();
+        let b2 = if all { None } else { near(pb.x - 1, pb.y - 1).filter(|m| a1 != Some(*m) && at_b1 != Some(*m)) };
+        [a1, b1, b0, a0, b2].into_iter().for_each(&mut add);
+        if n > wanted {
+            return list[wanted];
+        }
+        let b_slice = self.h.kind == SliceType::B;
+        if self.h.temporal_mvp && n < self.h.max_merge {
+            let mut m = Motion::NONE;
+            for l in 0..1 + b_slice as usize {
+                if let Some(mv) = self.temporal(pb, l, 0) {
+                    (m.mv[l], m.ref_idx[l]) = (mv, 0);
+                }
+            }
+            if m != Motion::NONE {
+                list[n] = m;
+                n += 1;
+            }
+        }
+        if n > wanted {
+            return list[wanted];
+        }
+        if b_slice && n > 1 && n < self.h.max_merge {
+            const PAIRS: [(usize, usize); 12] =
+                [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1), (0, 3), (3, 0), (1, 3), (3, 1), (2, 3), (3, 2)];
+            let first = n;
+            for (a, b) in &PAIRS[..first * (first - 1)] {
+                let (a, b) = (list[*a], list[*b]);
+                if a.ref_idx[0] >= 0 && b.ref_idx[1] >= 0 {
+                    let same = self.refs[0][a.ref_idx[0] as usize].poc == self.refs[1][b.ref_idx[1] as usize].poc;
+                    if !same || a.mv[0] != b.mv[1] {
+                        list[n] = Motion { mv: [a.mv[0], b.mv[1]], ref_idx: [a.ref_idx[0], b.ref_idx[1]] };
+                        n += 1;
+                        if n == self.h.max_merge {
+                            break;
+                        }
+                    }
+                }
+            }
+            if n > wanted {
+                return list[wanted];
+            }
+        }
+        let refs = if b_slice { self.h.num_refs[0].min(self.h.num_refs[1]) } else { self.h.num_refs[0] };
+        let i = wanted - n;
+        let i = if i < refs { i as i8 } else { 0 };
+        Motion { mv: [Mv::default(); 2], ref_idx: [i, if b_slice { i } else { -1 }] }
+    }
+
+    // ------------------------------------------------------------------ vector prediction
+
+    fn predict_mv(&self, pb: Pb, l: usize, idx: usize, wanted: usize) -> Mv {
+        let target = &self.refs[l][idx];
+        // a vector to the very picture
+        let exact = |m: &Motion| {
+            [l, 1 - l].into_iter().find_map(|k| {
+                let r = m.ref_idx[k];
+                (r >= 0 && self.refs[k][r as usize].poc == target.poc).then(|| m.mv[k])
+            })
+        };
+        // a vector to another one, scaled
+        let scaled = |m: &Motion| {
+            [l, 1 - l].into_iter().find_map(|k| {
+                let r = self.refs[k].get(usize::try_from(m.ref_idx[k]).ok()?)?;
+                if r.long_term != target.long_term {
+                    return None;
+                }
+                Some(if r.long_term { m.mv[k] } else { scale(m.mv[k], self.poc - r.poc, self.poc - target.poc) })
+            })
+        };
+        let left = [(pb.x - 1, pb.y + pb.h), (pb.x - 1, pb.y + pb.h - 1)].map(|(x, y)| self.neighbour(pb, x, y));
+        let above = [(pb.x + pb.w, pb.y - 1), (pb.x + pb.w - 1, pb.y - 1), (pb.x - 1, pb.y - 1)]
+            .map(|(x, y)| self.neighbour(pb, x, y));
+        let have_left = left.iter().any(|m| m.is_some());
+        let mut a = left.iter().flatten().find_map(exact).or_else(|| left.iter().flatten().find_map(scaled));
+        let mut b = above.iter().flatten().find_map(exact);
+        if !have_left {
+            if b.is_some() {
+                a = b;
+            }
+            b = above.iter().flatten().find_map(scaled);
+        }
+        let mut list = [Mv::default(); 3];
+        let mut n = 0;
+        for m in [a, b.filter(|b| a != Some(*b))].into_iter().flatten() {
+            list[n] = m;
+            n += 1;
+        }
+        if n < 2 && n <= wanted && self.h.temporal_mvp {
+            if let Some(m) = self.temporal(pb, l, idx) {
+                list[n] = m;
+            }
+        }
+        list[wanted]
+    }
+
+    /// The vector of the collocated picture (8.5.3.2.8).
+    fn temporal(&self, pb: Pb, l: usize, idx: usize) -> Option<Mv> {
+        let (x, y) = (pb.x + pb.w, pb.y + pb.h);
+        let ctb = self.sps.log2_ctb;
+        let mut mv = None;
+        if pb.y >> ctb == y >> ctb && (y as usize) < self.sps.height && (x as usize) < self.sps.width {
+            mv = self.collocated(x, y, l, idx);
+        }
+        mv.or_else(|| self.collocated(pb.x + pb.w / 2, pb.y + pb.h / 2, l, idx))
+    }
+
+    fn collocated(&self, x: i32, y: i32, l: usize, idx: usize) -> Option<Mv> {
+        let col = &self.refs[self.h.collocated_list][self.h.collocated_ref];
+        let (x, y) = (x as usize >> 4 << 4, y as usize >> 4 << 4);
+        let p = &*col.pic;
+        p.wait(p.rows_after(y >> p.log2_ctb));
+        // SAFETY (both): the row of the block is decoded.
+        let m = unsafe { p.motion.at(y / 4 * p.motion_w + x / 4) };
+        let k = match m.ref_idx {
+            [-1, -1] => return None,
+            [-1, _] => 1,
+            [_, -1] => 0,
+            _ if self.no_backward => l,
+            _ => 1 - self.h.collocated_list,
+        };
+        let slice = unsafe { p.slice_of.at((y >> p.log2_ctb) * p.ctb_w + (x >> p.log2_ctb)) };
+        let (poc, long_term) = *p.slices.get(slice as usize)?.0[k].get(m.ref_idx[k] as usize)?;
+        let target = &self.refs[l][idx];
+        if long_term != target.long_term {
+            return None;
+        }
+        let (td, tb) = (col.poc - poc, self.poc - target.poc);
+        Some(if long_term || td == tb { m.mv[k] } else { scale(m.mv[k], td, tb) })
+    }
+
+    // ------------------------------------------------------------------ prediction
+
+    fn predict_inter(&mut self, x: usize, y: usize, w: usize, h: usize, m: &Motion) {
+        for c in 0..3 {
+            let sub = (c > 0) as usize;
+            let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
+            let (px, py, size) = (x >> sub, y >> sub, (w >> sub, h >> sub));
+            let (pw, ph) = self.pic.size[c];
+            let mut used = [0; 2];
+            let mut n = 0;
+            for l in 0..2 {
+                let r = m.ref_idx[l];
+                if r < 0 {
+                    continue;
+                }
+                let pic = &self.refs[l][r as usize].pic;
+                // the rows the filter takes in, and one more for vectors that read past the block
+                let (first, end) = inter::rows(py as i32, size.1, m.mv[l], c > 0, ph);
+                let there = pic.wait(if end == ph { DONE } else { end << sub }) >> sub;
+                let end = (end + 1).min(there).min(ph);
+                // SAFETY: these rows are published.
+                let data = unsafe { self.ref_planes[l][r as usize][c].get(first * pw..end * pw) };
+                let plane = Plane { data, first, w: pw, h: ph };
+                let out = &mut self.scratch.blocks[n];
+                inter::fetch(plane, px as i32, py as i32, size, m.mv[l], c > 0, depth, out);
+                used[n] = l;
+                n += 1;
+            }
+            let weights = self.h.weights.as_ref().map(|t| Weighting {
+                shift: self.h.weight_shift[sub],
+                by_list: used.map(|l| m.ref_idx[l].try_into().map_or((0, 0), |r: usize| t[l][r][c])),
+            });
+            let [a, b] = &*self.scratch.blocks;
+            // SAFETY: as in `samples`.
+            let dst = unsafe { self.planes[c].get_mut(py * pw + px..(py + size.1) * pw) };
+            P::combine(dst, pw, size, (a, (n == 2).then_some(b)), weights, depth);
+        }
+    }
+}

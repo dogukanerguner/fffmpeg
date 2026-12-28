@@ -303,6 +303,9 @@ mod tests {
             ("convolution", "1 1 1 1 1 1 1 1 1:0 0 0 0 2 0 0 0 0:1 0 1 0 1 0 1 0 1:0 0 0 0 1 0 0 0 0:0.1:0.4", 100.0),
             ("noise", "", 100.0),
         ] {
+            if args.contains(":0.1:0.4") && crate::testutil::differs_before_8("convolution with positional rdiv") {
+                continue;
+            }
             let vf = if args.is_empty() { name.to_string() } else { format!("{name}={args}") };
             assert_matches_ffmpeg(name, args, &vf, &frames, min);
         }

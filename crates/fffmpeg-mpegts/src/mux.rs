@@ -289,6 +289,8 @@ struct MuxStream {
     conv: Option<NalConv>,
     /// AAC: (object type, sample rate index, channel configuration).
     adts: Option<(u8, u8, u8)>,
+    /// The channels of AAC with channel configuration 0, for its first frame.
+    pce: Option<h26x::AacPce>,
     /// Aggregated audio frames waiting to be written as one PES packet.
     payload: Vec<u8>,
     payload_pts: Option<i64>,
@@ -506,6 +508,7 @@ impl TsWriter {
                 time_base: st.time_base,
                 conv,
                 adts,
+                pce: (p.codec_id == CodecId::Aac).then(|| h26x::AacPce::of_config(&p.extradata)).flatten(),
                 payload: Vec::new(),
                 payload_pts: None,
                 payload_dts: 0,
@@ -974,7 +977,10 @@ impl TsWriter {
         match codec {
             CodecId::Aac => {
                 if let Some((ot, sri, ch)) = st.adts.filter(|_| !es::is_adts_frame(&pkt.data)) {
-                    st.payload.extend_from_slice(&es::make_adts(ot, sri, ch, pkt.data.len()));
+                    let pce = st.pce.take().filter(|_| h26x::AacPce::of_frame(&pkt.data).is_none());
+                    let pce = pce.map_or(Vec::new(), |p| p.frame_start());
+                    st.payload.extend_from_slice(&es::make_adts(ot, sri, ch, pce.len() + pkt.data.len()));
+                    st.payload.extend_from_slice(&pce);
                 }
                 st.payload.extend_from_slice(&pkt.data);
             }

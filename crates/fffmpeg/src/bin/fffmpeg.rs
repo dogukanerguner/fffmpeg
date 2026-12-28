@@ -364,9 +364,8 @@ fn list(cl: &CommandLine) -> Option<String> {
         return Some(s);
     }
     if cl.global_flag("bsfs") {
-        // The conversions the muxers apply on their own: naming them with -bsf is accepted.
         s.push_str("Bitstream filters:\n");
-        for name in fffmpeg::pipeline::AUTOMATIC_BSFS {
+        for name in fffmpeg::bsf::SUPPORTED {
             s.push_str(name);
             s.push('\n');
         }

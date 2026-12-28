@@ -4,6 +4,7 @@
 //! This crate is the engine: it gathers every format, codec and filter into one
 //! [`Registry`] and runs the threaded transcoding pipeline.
 mod balance;
+pub mod bsf;
 pub mod chunked;
 pub mod cli;
 pub mod concat;
@@ -167,6 +168,8 @@ fn build_registry() -> Registry {
     fffmpeg_h264::register(&mut reg);
     #[cfg(feature = "h264enc")]
     fffmpeg_h264enc::register(&mut reg);
+    #[cfg(feature = "hevc")]
+    fffmpeg_hevc::register(&mut reg);
     #[cfg(feature = "codecs-audio")]
     fffmpeg_codecs_audio::register(&mut reg);
     #[cfg(feature = "codecs-video")]

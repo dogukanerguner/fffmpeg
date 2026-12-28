@@ -161,3 +161,6 @@ for o in range(0, len(d), 188):
             d[k] = random.randrange(256)
 open("unknown.ts", "wb").write(d)
 EOF_PY
+# a layout without a channel configuration: AAC with a program config element
+"${F[@]}" -f lavfi -i "aevalsrc=0.3*sin(440*2*PI*t)|0.3*sin(660*2*PI*t)|0.3*sin(880*2*PI*t)|0.3*sin(1100*2*PI*t):c=quad:s=48000:d=3" -c:a aac -b:a 256k quad.m4a
+"${F[@]}" -i quad.m4a -c copy quad.aac

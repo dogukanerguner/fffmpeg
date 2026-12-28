@@ -16,11 +16,13 @@
 //!
 //! All features are on by default and need nothing but a C/C++ compiler (for
 //! OpenH264 and, on aarch64, the NEON assembly of rav1e / rav1d). On x86 the assembly
-//! of rav1e / rav1d needs `nasm` and is therefore opt-in through the `asm` feature.
+//! of rav1e / rav1d needs `nasm`: the `asm` feature, on by default in the `fffmpeg` crate.
 //!
 //! There is no VP8 / VP9 encoder: no pure-Rust one exists and libvpx is not wanted.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(unsafe_code)]
+#[cfg(feature = "asm")]
+use fffmpeg_av1_asm as _;
 #[cfg(feature = "openh264")]
 use fffmpeg_core::PixelFormat;
 use fffmpeg_core::Registry;

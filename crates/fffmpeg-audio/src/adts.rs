@@ -1,7 +1,7 @@
 //! AAC in ADTS framing: `aac` demuxer and `adts` muxer.
 use crate::rawaudio::{probe_score, FramedDemuxer, Framing};
 use fffmpeg_core::bits::BitReader;
-use fffmpeg_core::h26x::AAC_SAMPLE_RATES;
+use fffmpeg_core::h26x::{AacPce, AAC_SAMPLE_RATES};
 use fffmpeg_core::{
     CodecId, CodecParameters, Demuxer, Error, Input, Metadata, Muxer, Options, Output, Packet, ProbeData, Result,
     SampleFormat, Stream,
@@ -65,6 +65,18 @@ impl AdtsHeader {
     }
 }
 
+/// The program config element of the first frame that has one (usually the very first).
+fn channel_elements(mut buf: &[u8]) -> Option<AacPce> {
+    loop {
+        let h = AdtsHeader::parse(buf)?;
+        let frame = buf.get(..h.frame_size)?;
+        if let Some(pce) = AacPce::of_frame(&frame[h.header_size..]) {
+            return Some(pce);
+        }
+        buf = &buf[h.frame_size..];
+    }
+}
+
 struct Adts;
 
 impl Framing for Adts {
@@ -92,9 +104,13 @@ impl Framing for Adts {
     fn payload_offset(h: &AdtsHeader) -> usize {
         h.header_size
     }
-    fn params(h: &AdtsHeader) -> CodecParameters {
+    fn params(h: &AdtsHeader, buf: &[u8]) -> CodecParameters {
         let mut p = CodecParameters::audio(CodecId::Aac, h.sample_rate, h.channels(), SampleFormat::F32);
         p.extradata = h.audio_specific_config();
+        if let Some(pce) = channel_elements(buf).filter(|_| h.channel_config == 0) {
+            p.extradata = pce.config(h.object_type, h.sample_rate_index);
+            (p.channels, p.channel_mask) = (pce.channels as u16, pce.mask);
+        }
         p.profile = Some(h.object_type as i32 - 1);
         p.frame_size = 1024;
         p
@@ -144,10 +160,10 @@ fn parse_asc(asc: &[u8]) -> Result<(u8, u8, u8)> {
     if index as usize >= AAC_SAMPLE_RATES.len() {
         return Err(Error::invalid("adts muxer: invalid sample rate index"));
     }
-    if channels == 0 || channels > 7 {
-        return Err(Error::unsupported(
-            "adts muxer: channel layouts defined by a program config element are not supported",
-        ));
+    if channels > 7 || channels == 0 && AacPce::of_config(asc).is_none() {
+        return Err(Error::unsupported(format!(
+            "adts muxer: channel configuration {channels} cannot be stored in ADTS"
+        )));
     }
     Ok((aot as u8, index, channels))
 }
@@ -158,11 +174,13 @@ pub struct AdtsMuxer {
     config: Option<(u8, u8, u8)>,
     /// Packets already carry ADTS headers (stream without extradata).
     header_written: bool,
+    /// The channels of configuration 0, for the first frame.
+    pce: Option<AacPce>,
 }
 
 /// `adts` muxer factory.
 pub fn create(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
-    Ok(Box::new(AdtsMuxer { out, config: None, header_written: false }))
+    Ok(Box::new(AdtsMuxer { out, config: None, header_written: false, pce: None }))
 }
 
 impl Muxer for AdtsMuxer {
@@ -173,6 +191,7 @@ impl Muxer for AdtsMuxer {
         let p = &streams[0].params;
         if !p.extradata.is_empty() {
             self.config = Some(parse_asc(&p.extradata)?);
+            self.pce = AacPce::of_config(&p.extradata);
         } else if let Some(index) = AAC_SAMPLE_RATES.iter().position(|&r| r == p.sample_rate) {
             // No AudioSpecificConfig: assume AAC-LC unless the packets turn out to be ADTS already.
             let channels = match p.channels {
@@ -201,7 +220,9 @@ impl Muxer for AdtsMuxer {
         let Some((aot, index, channels)) = self.config else {
             return Err(Error::arg("adts muxer: the AAC stream has no AudioSpecificConfig"));
         };
-        let len = d.len() + 7;
+        // (a frame may bring them itself)
+        let pce = self.pce.take().filter(|_| AacPce::of_frame(d).is_none()).map_or(Vec::new(), |p| p.frame_start());
+        let len = d.len() + pce.len() + 7;
         if len >= 1 << 13 {
             return Err(Error::invalid("adts muxer: AAC frame is too large for ADTS"));
         }
@@ -215,6 +236,7 @@ impl Muxer for AdtsMuxer {
             0xfc,
         ];
         self.out.write(&header)?;
+        self.out.write(&pce)?;
         self.out.write(d)
     }
 
@@ -299,7 +321,7 @@ mod tests {
         // HE-AAC with explicit signalling: AOT 5, 24 kHz core, stereo, 48 kHz extension, AOT 2
         assert_eq!(parse_asc(&[0x2b, 0x11, 0x88, 0x00]).unwrap(), (2, 6, 2));
         assert!(parse_asc(&[0x12]).is_err());
-        assert!(parse_asc(&[0x12, 0x00]).is_err()); // channel configuration 0
+        assert!(parse_asc(&[0x12, 0x00]).is_err()); // channel configuration 0 without its elements
         assert!(parse_asc(&[0xb8, 0x90]).is_err()); // AOT 23 is not allowed in ADTS
     }
 
