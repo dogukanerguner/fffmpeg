@@ -3,7 +3,6 @@ name = "fffmpeg-pcm"
 description = "FFFmpeg: PCM, G.711 and ADPCM codecs; WAV, AIFF, AU, W64, CAF and raw PCM containers"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

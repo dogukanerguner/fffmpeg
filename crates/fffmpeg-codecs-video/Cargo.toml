@@ -3,7 +3,6 @@ name = "fffmpeg-codecs-video"
 description = "FFFmpeg: Video codec bridges (H.264, AV1, VP8, VP9, WebP)"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

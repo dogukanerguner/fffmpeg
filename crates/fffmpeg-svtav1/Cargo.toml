@@ -3,7 +3,6 @@ name = "fffmpeg-svtav1"
 description = "FFFmpeg: SVT-AV1 encoder bridge (libsvtav1) over the system SvtAv1Enc library"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 build = "build.rs"

@@ -3,7 +3,6 @@ name = "fffmpeg"
 description = "FFFmpeg — Fast, Forward, Fearless: a media toolkit written in Rust with an ffmpeg-compatible command line"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../../README.md"

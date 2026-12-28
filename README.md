@@ -366,11 +366,13 @@ that its answer names. ICE, SRTP, the certificates and the session are implement
 their test vectors; the state machine of DTLS is that of the crate `dimpl`. WHIP is part of the feature `network` and
 relies on `ring` for its cryptography, as TLS does here: that crate has parts in C and assembly.
 
-Checked in CI (`scripts/whip-servers.sh`) against MediaMTX 1.23 (on Linux and Windows, also with TLS, passwords, a restart
-of the server and lost packets), GStreamer 1.28's `webrtcbin` and aiortc: every picture and every packet of sound arrives as
-in the source, in step. With 10 % of all UDP packets lost, MediaMTX still passes on every picture of a 0.8 Mbit/s stream
-(and nine of ten packets of sound); at 4 Mbit/s it often gives up on a missing packet before it can be sent again, and
-pictures break already at 2 %. Browsers, and hosted services such as Twitch or Cloudflare, have not been tried.
+Checked in CI on Linux (`scripts/whip-servers.sh`) against MediaMTX 1.23 (also with TLS, passwords, a restart of the server
+and lost packets), GStreamer 1.28's `webrtcbin` and aiortc: without loss, the pictures and packets of sound that are compared
+arrive as in the source and in step. With 10 % of all UDP packets lost, MediaMTX still passes on the pictures of a 0.8 Mbit/s
+stream and about nine of ten packets of sound; at 4 Mbit/s it often gives up on a missing packet before it can be sent again,
+and pictures can break at 2 % already. On Windows (`scripts/whip-windows.sh`) it is only checked that MediaMTX connects in
+both roles and that picture and sound come through. Browsers, and hosted services such as Twitch or Cloudflare, have not
+been tried.
 
 **Missing**: STUN and TURN servers and ICE over TCP (the server has to be reachable by UDP), trickle ICE and ICE restarts,
 RTX, congestion control (the bit rate is what you ask for), H.265, VP8, VP9 and AV1, simulcast, and receiving (WHEP).

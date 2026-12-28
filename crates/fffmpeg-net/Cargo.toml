@@ -3,7 +3,6 @@ name = "fffmpeg-net"
 description = "FFFmpeg: HTTP/HTTPS input, TCP and Unix socket input/output, and the HLS demuxer"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

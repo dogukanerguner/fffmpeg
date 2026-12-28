@@ -3,7 +3,6 @@ name = "fffmpeg-h264"
 description = "FFFmpeg: native H.264 / AVC video decoder"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 

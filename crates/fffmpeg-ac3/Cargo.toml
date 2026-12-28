@@ -3,7 +3,6 @@ name = "fffmpeg-ac3"
 description = "FFFmpeg: Native AC-3 and E-AC-3 (Dolby Digital / Dolby Digital Plus) decoders, AC-3 encoder"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
