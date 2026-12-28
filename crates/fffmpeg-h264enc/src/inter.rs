@@ -677,8 +677,18 @@ impl<'a> MbEnc<'a> {
             .sum()
     }
 
-    /// Search one partition in one reference picture of `list`.
-    fn search_part(&mut self, list: usize, part: u8, i: usize, r: usize, mvp: Mv, cands: &[Mv]) -> (Mv, u32) {
+    /// Search one partition in one reference picture of `list`. A cost of `limit` and more loses
+    /// and need not be exact.
+    fn search_part(
+        &mut self,
+        list: usize,
+        part: u8,
+        i: usize,
+        r: usize,
+        mvp: Mv,
+        cands: &[Mv],
+        limit: u32,
+    ) -> (Mv, u32) {
         let f = self.f;
         let p = f.p;
         let (x4, y4, w4, h4) = part_geom(part, i);
@@ -705,27 +715,10 @@ impl<'a> MbEnc<'a> {
             hi,
         };
         let found = me.search(p.me, p.me_range, cands, p.subme);
-        if !(p.chroma_me && p.subme > 0 && self.rd && f.slice_type == SLICE_P) {
+        if found.1 >= limit || !(p.chroma_me && p.subme > 0 && self.rd && f.slice_type == SLICE_P) {
             return found;
         }
-        // Chroma has a say in the last step and in the cost.
-        let at = [x4 * 4, y4 * 4, w4 * 4, h4 * 4];
-        let (from, luma) = found;
-        let mut best = (from, luma + self.chroma_satd(at, r, from));
-        for (dx, dy) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
-            let v = [from[0] + dx, from[1] + dy];
-            if (0..2).any(|k| (v[k] as i32) < lo[k] || v[k] as i32 > hi[k]) {
-                continue;
-            }
-            let c = me.cost_at(v);
-            if c < best.1 {
-                let c = c + self.chroma_satd(at, r, v);
-                if c < best.1 {
-                    best = (v, c);
-                }
-            }
-        }
-        best
+        (found.0, found.1 + self.chroma_satd([x4 * 4, y4 * 4, w4 * 4, h4 * 4], r, found.0))
     }
 
     pub(crate) fn encode_p(&mut self, md: &mut MbData) {
@@ -791,7 +784,7 @@ impl<'a> MbEnc<'a> {
                 self.hint_at(0, r, 1, 0),
                 self.hint_at(0, r, 0, 1),
             ];
-            let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands);
+            let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands, best.cost);
             mv16s[r] = mv;
             let cost = c + lambda * (1 + ref_bits(r, nref));
             c16s[r] = cost;
@@ -822,7 +815,7 @@ impl<'a> MbEnc<'a> {
                         continue;
                     }
                     let mvp = self.part_mvp(0, PART_8X8, i, r);
-                    let (mv, c) = self.search_part(0, PART_8X8, i, r as usize, mvp, &[mv16s[r as usize]]);
+                    let (mv, c) = self.search_part(0, PART_8X8, i, r as usize, mvp, &[mv16s[r as usize]], bp);
                     let c = c + lambda * ref_bits(r as usize, nref);
                     if c < bp {
                         bp = c;
@@ -859,7 +852,7 @@ impl<'a> MbEnc<'a> {
                             last = r;
                             let mvp = self.part_mvp(0, part, i, r);
                             let cands = [mv8[a], mv8[b], mv16s[r as usize]];
-                            let (mv, c) = self.search_part(0, part, i, r as usize, mvp, &cands);
+                            let (mv, c) = self.search_part(0, part, i, r as usize, mvp, &cands, bp);
                             let c = c + lambda * ref_bits(r as usize, nref);
                             if c < bp {
                                 bp = c;
@@ -1028,7 +1021,7 @@ impl<'a> MbEnc<'a> {
             // may decide between those that came close.
             let rdoq = std::mem::replace(&mut self.rdoq, self.f.p.trellis > 0);
             let limit_rd = trials[0].0 + trials[0].0 / 64;
-            let close = if rdoq { 1 } else { trials.iter().take(3).filter(|t| t.0 <= limit_rd).count() };
+            let close = if rdoq { 1 } else { trials.iter().take(2).filter(|t| t.0 <= limit_rd).count() };
             let mut win = (u64::MAX, 0);
             for i in (0..close).rev() {
                 self.code_trial(md, cands, trials[i], (i16, limit), skip, pskip);
@@ -1321,7 +1314,7 @@ impl<'a> MbEnc<'a> {
                 continue;
             }
             mvp[l] = self.part_mvp(l, m.part, i, refs[l]);
-            let (v, c) = self.search_part(l, m.part, i, refs[l] as usize, mvp[l], cands[l]);
+            let (v, c) = self.search_part(l, m.part, i, refs[l] as usize, mvp[l], cands[l], u32::MAX);
             mv[l] = v;
             let c = c + lambda * (rbits[l] + if sub { 3 } else { 1 });
             if c < best.0 {
@@ -1416,7 +1409,7 @@ impl<'a> MbEnc<'a> {
                     self.hint_at(l, r, 0, 1),
                     st.mv[l].get(idx - g.s4 - 1),
                 ];
-                let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands);
+                let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands, u32::MAX);
                 let cost = c + lambda * ref_bits(r, nref);
                 if cost < lbest[l].3 {
                     lbest[l] = (r as i8, mv, mvp, cost);

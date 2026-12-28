@@ -147,7 +147,7 @@ pub struct Params {
     /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
     /// transform sizes; 3 also the motion vectors.
     pub rd_level: u8,
-    /// Chroma counts in the motion search of P pictures.
+    /// Chroma counts when vectors of P pictures are compared.
     pub chroma_me: bool,
     /// Rate estimates follow the context states through the picture.
     pub adapt: bool,
