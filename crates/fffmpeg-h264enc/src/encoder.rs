@@ -1429,8 +1429,8 @@ mod tests {
             for (pl, plane) in v.planes.iter_mut().enumerate() {
                 let end = if pl == 0 { end } else { 128 };
                 let data: Vec<u8> =
-                    plane.data.iter().map(|&s| (end + ((s as i32 - end) * gain >> 6)).clamp(0, 255) as u8).collect();
-                plane.data = data.into();
+                    plane.data.iter().map(|&s| (end + (((s as i32 - end) * gain) >> 6)).clamp(0, 255) as u8).collect();
+                plane.data = data;
             }
             v
         };
