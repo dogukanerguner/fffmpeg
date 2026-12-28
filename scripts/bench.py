@@ -369,6 +369,8 @@ def build_inputs(d):
        check=False)
     sh([FF, "-v", "error", "-y", "-i", p("music.wav"), "-c:a", "aac_at", "-profile:a", "28", "-b:a", "32k",
         p("music_hev2.m4a")], check=False)
+    # AV1, 10 s 1080p; left out without the encoder
+    sh([FF, "-v", "error", "-y", "-i", p("v1080.y4m"), "-c:v", "libsvtav1", "-preset", "10", "-crf", "30", p("av1.mp4")], check=False)
     mk("-i", p("v1080.y4m"), "-frames:v", "60", "-c:v", "mjpeg", "-q:v", "3", p("mjpeg.avi"))
     # FFV1 with both entropy coders
     mk("-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "rice", p("ffv1.mkv"))
@@ -425,6 +427,8 @@ def jobs(d, clips=()):
     J.append(Job("1080p → FFV1 (lossless)", ["-i", p("v1080.y4m"), "-c:v", "ffv1"], "offv1.mkv", "lossless-video", p("v1080.y4m"), group=v))
     J.append(Job("1080p → FFV1, range coder", ["-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def"], "offv1r.mkv", "lossless-video",
                  p("v1080.y4m"), group=v))
+    if os.path.exists(p("av1.mp4")) and os.path.getsize(p("av1.mp4")):
+        J.append(Job("AV1 1080p decode → null", ["-i", p("av1.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v))
     J.append(Job("FFV1 1080p decode → null", ["-i", p("ffv1.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"), group=v))
     J.append(Job("FFV1 1080p decode → null, range coder", ["-i", p("ffv1r.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"),
                  group=v))
