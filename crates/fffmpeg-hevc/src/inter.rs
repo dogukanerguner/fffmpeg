@@ -290,26 +290,38 @@ fn predict<P: Pixel>(
         }
         t => t,
     };
+    let four = (CHROMA.get(part.0).filter(|_| part.0 > 0), CHROMA.get(part.1).filter(|_| part.1 > 0));
+    let eight = (LUMA.get(part.0).filter(|_| part.0 > 0), LUMA.get(part.1).filter(|_| part.1 > 0));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = spare;
+        if chroma {
+            crate::arm::mc::predict::<P, 4>(src, s, four, bit_depth, target)
+        } else {
+            crate::arm::mc::predict::<P, 8>(src, s, eight, bit_depth, target)
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     let target = {
         let left = if chroma {
-            let f = (CHROMA.get(part.0).filter(|_| part.0 > 0), CHROMA.get(part.1).filter(|_| part.1 > 0));
-            crate::x86::mc::predict::<P, 4>(src, s, f, bit_depth, target)
+            crate::x86::mc::predict::<P, 4>(src, s, four, bit_depth, target)
         } else {
-            let f = (LUMA.get(part.0).filter(|_| part.0 > 0), LUMA.get(part.1).filter(|_| part.1 > 0));
-            crate::x86::mc::predict::<P, 8>(src, s, f, bit_depth, target)
+            crate::x86::mc::predict::<P, 8>(src, s, eight, bit_depth, target)
         };
         match left {
             Some(t) => t,
             None => return,
         }
     };
-    let size = (s.w, s.h);
-    match target {
-        Target::Block(b) => P::interpolate(src, s.stride, size, part, chroma, bit_depth, b),
-        Target::Picture(dst, stride, other) => {
-            P::interpolate(src, s.stride, size, part, chroma, bit_depth, spare);
-            P::combine(dst, stride, size, (spare, other), None, bit_depth)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let size = (s.w, s.h);
+        match target {
+            Target::Block(b) => P::interpolate(src, s.stride, size, part, chroma, bit_depth, b),
+            Target::Picture(dst, stride, other) => {
+                P::interpolate(src, s.stride, size, part, chroma, bit_depth, spare);
+                P::combine(dst, stride, size, (spare, other), None, bit_depth)
+            }
         }
     }
 }

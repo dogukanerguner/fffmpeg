@@ -4,12 +4,14 @@ use crate::inter::{Block, Weighting};
 use crate::intra::Edges;
 use crate::transform::{Coeffs, Residual};
 
+#[cfg(target_arch = "aarch64")]
+pub use crate::arm::mc::Px as Native;
 /// What the kernels written for a processor need of samples.
 #[cfg(target_arch = "x86_64")]
 pub use crate::x86::mc::Px as Native;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub trait Native {}
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl<T> Native for T {}
 
 /// The kernels for one kind of sample. All are safe to call with any arguments: what they
