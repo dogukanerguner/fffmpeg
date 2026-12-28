@@ -45,7 +45,9 @@ pub struct Mv {
 }
 
 /// Motion of a 4x4 block; a list without a reference has index -1, an intra block two.
+// (12 bytes in words: it is written and compared a lot)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(4))]
 pub struct Motion {
     pub mv: [Mv; 2],
     pub ref_idx: [i8; 2],

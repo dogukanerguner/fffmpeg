@@ -7,7 +7,7 @@ use crate::intra::Edges;
 use crate::pic::{Motion, Picture, Pixel, Shared};
 use crate::ps::{Layout, Pps, Sps};
 use crate::slice::{SliceHeader, SliceType};
-use crate::transform::{Residual, Transform};
+use crate::transform::{Coeffs, Residual, Transform};
 use fffmpeg_core::{Error, Result};
 use fffmpeg_h264::cabac::{Cabac as Engine, State};
 use std::ops::Range;
@@ -150,7 +150,7 @@ pub struct Reference {
 
 /// Buffers of a decoding thread for one kind of samples.
 pub struct Scratch<P> {
-    coeffs: Box<[i16; 1024]>,
+    coeffs: Box<Coeffs>,
     pub blocks: Box<[Block; 2]>,
     edges: Box<Edges>,
     pub lines: Lines<P>,
@@ -159,7 +159,7 @@ pub struct Scratch<P> {
 impl<P: Pixel> Scratch<P> {
     pub fn new() -> Scratch<P> {
         Scratch {
-            coeffs: Box::new([0; 1024]),
+            coeffs: Box::new([0; 2048]),
             blocks: Box::new([NO_BLOCK; 2]),
             edges: Box::new(Edges { left: [0; 129], top: [0; 129] }),
             lines: Lines::new(),
@@ -225,6 +225,9 @@ pub struct SliceDecoder<'a, P: Pixel> {
     ctb_ts: usize,
     /// It has been started on.
     begun: bool,
+    /// Whether the blocks to the left, above, to the upper right and to the upper left are
+    /// decoded, in this slice and in this tile.
+    around: [bool; 4],
     /// QP of the last coding unit, and of the current one.
     qp: i32,
     cu_qp: i32,
@@ -283,9 +286,10 @@ fn invalid(what: &str) -> Error {
 
 /// Order of 4x4 blocks inside a coding tree block.
 #[inline]
-fn z_order(x: usize, y: usize) -> usize {
-    let spread = |v: usize| (v & 1) | (v & 2) << 1 | (v & 4) << 2 | (v & 8) << 3;
-    spread(x >> 2 & 15) | spread(y >> 2 & 15) << 1
+fn z_order(x: usize, y: usize) -> u8 {
+    /// The bits of a number, one place apart.
+    const SPREAD: [u8; 16] = [0, 1, 4, 5, 16, 17, 20, 21, 64, 65, 68, 69, 80, 81, 84, 85];
+    SPREAD[x >> 2 & 15] | SPREAD[y >> 2 & 15] << 1
 }
 
 impl<'a, P: Pixel> SliceDecoder<'a, P> {
@@ -317,6 +321,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             ctb: 0,
             ctb_ts: 0,
             begun: false,
+            around: [false; 4],
             qp: h.qp,
             cu_qp: h.qp,
             qp_pred: h.qp,
@@ -391,6 +396,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         loop {
             self.ctb = l.ts_to_rs[self.ctb_ts] as usize;
             let (cx, cy) = (self.ctb % s.ctb_w, self.ctb / s.ctb_w);
+            self.look_around(cx as isize, cy as isize);
             let tile = l.tile_id[self.ctb];
             let new_tile = self.ctb_ts == 0 || l.tile_id[l.ts_to_rs[self.ctb_ts - 1] as usize] != tile;
             let row_start = cx == 0 || l.tile_id[self.ctb - 1] != tile;
@@ -458,16 +464,34 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         if xn < 0 || yn < 0 || xn >= self.sps.width as i32 || yn >= self.sps.height as i32 {
             return false;
         }
-        let (xc, yc, xn, yn) = (xc as usize, yc as usize, xn as usize, yn as usize);
         let l = self.sps.log2_ctb;
-        if xc >> l == xn >> l && yc >> l == yn >> l {
-            let m = (1 << l) - 1;
-            return z_order(xn & m, yn & m) <= z_order(xc & m, yc & m);
+        let at = ((xn >> l) - (xc >> l), (yn >> l) - (yc >> l));
+        match at {
+            (0, 0) => {
+                let m = (1 << l) - 1;
+                z_order((xn & m) as usize, (yn & m) as usize) <= z_order((xc & m) as usize, (yc & m) as usize)
+            }
+            (-1, 0) => self.around[0],
+            (0, -1) => self.around[1],
+            (1, -1) => self.around[2],
+            (-1, -1) => self.around[3],
+            _ => false,
         }
-        let n = (yn >> l) * self.sps.ctb_w + (xn >> l);
-        self.info.slice_addr[n] == self.h.slice_addr as u32
-            && self.layout.tile_id[n] == self.layout.tile_id[self.ctb]
-            && self.layout.rs_to_ts[n] < self.ctb_ts as u32
+    }
+
+    /// Find out which neighbours of the coding tree block can be used.
+    fn look_around(&mut self, cx: isize, cy: isize) {
+        let (w, tile) = (self.sps.ctb_w as isize, self.layout.tile_id[self.ctb]);
+        self.around = [(-1, 0), (0, -1), (1, -1), (-1, -1)].map(|(dx, dy)| {
+            let (x, y) = (cx + dx, cy + dy);
+            if x < 0 || y < 0 || x >= w {
+                return false;
+            }
+            let n = (y * w + x) as usize;
+            self.info.slice_addr[n] == self.h.slice_addr as u32
+                && self.layout.tile_id[n] == tile
+                && self.layout.rs_to_ts[n] < self.ctb_ts as u32
+        });
     }
 
     #[inline]

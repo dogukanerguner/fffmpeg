@@ -28,8 +28,9 @@ fn pictures(data: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The MD5 of all frames, and the picture hashes that were right and wrong.
-fn decode(name: &str, data: &[u8]) -> (String, (usize, usize)) {
+fn decode(name: &str, data: &[u8], threads: usize) -> (String, (usize, usize)) {
     let mut dec = HevcDecoder::new(&CodecParameters::video(CodecId::Hevc, 0, 0, PixelFormat::Yuv420p)).unwrap();
+    dec.set_threads(threads);
     dec.check_hashes(md5);
     let mut sum = Md5::new();
     let mut drain = |dec: &mut HevcDecoder| loop {
@@ -71,10 +72,17 @@ fn conformance_streams_are_bit_exact() {
     let mut wrong = Vec::new();
     for f in &files {
         let name = f.file_stem().unwrap().to_string_lossy().to_string();
-        let (sum, (good, bad)) = decode(&name, &std::fs::read(f).unwrap());
+        let data = std::fs::read(f).unwrap();
+        let (sum, (good, bad)) = decode(&name, &data, 1);
+        // the same with several pictures at a time
+        let same = decode(&name, &data, 5) == (sum.clone(), (good, bad));
         let want = std::fs::read_to_string(f.with_extension("md5")).unwrap_or_default().to_lowercase();
-        let ok = want.contains(&sum) && bad == 0;
-        println!("{} {name}: {sum}, {good} picture hashes right, {bad} wrong", if ok { "ok  " } else { "FAIL" });
+        let ok = want.contains(&sum) && bad == 0 && same;
+        println!(
+            "{} {name}: {sum}, {good} picture hashes right, {bad} wrong{}",
+            if ok { "ok  " } else { "FAIL" },
+            if same { "" } else { "; threads differ" }
+        );
         if !ok {
             wrong.push(name);
         }
