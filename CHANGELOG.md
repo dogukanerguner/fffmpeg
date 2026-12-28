@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 — 2026-12-29
+## Unreleased
 
 - **GIF files are ffmpeg's by default**: the same decoded pictures (its fixed palette, ordered dither or error diffusion, whichever
   ffmpeg takes for the input) and the same size within 0.1 %. Before, every picture got a palette of its own, and files were
@@ -16,6 +16,9 @@
 - `colorkey` and `colorhold` work with 16 bits on deep pictures, as ffmpeg's do.
 - RGB to `gray16le` and `yuv444p16le` gives ffmpeg's samples (they were up to 246 too low), and `framerate` with 10 and 12 bits
   those of ffmpeg's `framerate` (up to 4 off).
+
+## 0.6.0 — 2026-12-29
+
 - `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
   was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).
 - `libfffh264 -preset slower` needs 0.7 % fewer bits at equal PSNR in 1 % more time, `veryslow` 1.4 % fewer in 13 % more: 10 %
