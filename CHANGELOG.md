@@ -9,7 +9,8 @@
   much the network loses. A sender with a small `kmrefreshrate` on a bad network no longer changes keys too early,
   which made the receiver decrypt repeated packets with the wrong one; and as receiver we now decrypt every packet
   with the key of its time, for senders that do that.
-- RTMP on Windows no longer goes on with a socket after a timed out call, which the system does not allow.
+- `rtmp://` and `udp://` on Windows no longer go on with a socket after a timed out call, which the system does not
+  allow.
 - Values of `password=`, `passwd=` and `pwd=` are masked in all output, as in the addresses of some cameras.
 - Transcoding files needs less memory (6–14 % on four-core servers with libx264): the queues of pictures between the stages
   start short and only grow when a stage runs late, and the H.264 decoder keeps a smaller lead while the encoder has
