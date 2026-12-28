@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-28
 
 - `libfffh264` is faster from `veryfast` to `medium`: motion search kernels that compare several positions at once,
   picture type decisions on a thread of their own, and partitions, Intra 4x4 and skip only tried where they can pay.
