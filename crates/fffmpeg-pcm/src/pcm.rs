@@ -468,7 +468,11 @@ impl Decoder for PcmDecoder {
                 let data = decode_pcm(self.id, &packet.data[..whole], self.channels)?;
                 self.emit(data);
             }
-            self.leftover.extend_from_slice(&packet.data[whole..]);
+            // Bytes a packet's duration does not count are the end of a cut file, not the first half
+            // of a sample frame: with `-stream_loop` they would shift everything behind them.
+            if packet.duration <= 0 || packet.duration != (whole / fb) as i64 {
+                self.leftover.extend_from_slice(&packet.data[whole..]);
+            }
         } else {
             self.leftover.extend_from_slice(&packet.data);
             let whole = self.leftover.len() - self.leftover.len() % fb;

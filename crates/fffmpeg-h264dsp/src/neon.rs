@@ -1673,6 +1673,26 @@ pub unsafe fn loop_chroma_h(pix: *mut u8, stride: isize, alpha: i32, beta: i32, 
     chroma_store_h(pix, stride, np0, nq0);
 }
 
+/// See [`crate::Dsp::loop_chroma_pair_v`].
+///
+/// # Safety
+/// Both planes as for [`loop_chroma_v`].
+#[target_feature(enable = "neon")]
+pub unsafe fn loop_chroma_pair_v(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8) {
+    loop_chroma_v(cb, stride, alpha, beta, tc0);
+    loop_chroma_v(cr, stride, alpha, beta, tc0);
+}
+
+/// See [`crate::Dsp::loop_chroma_pair_h`].
+///
+/// # Safety
+/// Both planes as for [`loop_chroma_h`].
+#[target_feature(enable = "neon")]
+pub unsafe fn loop_chroma_pair_h(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8) {
+    loop_chroma_h(cb, stride, alpha, beta, tc0);
+    loop_chroma_h(cr, stride, alpha, beta, tc0);
+}
+
 /// See [`crate::Dsp::loop_chroma_intra_v`].
 #[target_feature(enable = "neon")]
 pub unsafe fn loop_chroma_intra_v(pix: *mut u8, stride: isize, alpha: i32, beta: i32) {

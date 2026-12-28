@@ -41,6 +41,7 @@ bandreject frequency/f width_type/t width/w mix/m channels/c normalize/n transfo
 bass frequency/f width_type/t width/w gain/g poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
 bbox min_val
 biquad a0 a1/a2/b0/b1/b2 mix/m channels/c normalize/n transform/a precision/r blocksize/b
+bitplanenoise bitplane filter
 blackdetect d/black_min_duration picture_black_ratio_th/pic_th pixel_black_th/pix_th alpha
 blackframe amount threshold/thresh
 blend c0_mode c1_mode c2_mode c3_mode all_mode c0_expr c1_expr c2_expr c3_expr all_expr c0_opacity c1_opacity c2_opacity c3_opacity all_opacity eof_action shortest repeatlast ts_sync_mode
@@ -77,6 +78,7 @@ drawgrid x y width/w height/h color/c thickness/t replace
 dynaudnorm framelen/f gausssize/g peak/p maxgain/m targetrms/r coupling/n correctdc/c altboundary/b compress/s threshold/t channels/h overlap/o curve/v
 ebur128 video size meter framelog metadata peak dualmono panlaw target gauge scale integrated range lra_low lra_high sample_peak true_peak
 edgedetect high low mode planes
+entropy mode
 eq contrast brightness saturation gamma gamma_r gamma_g gamma_b gamma_weight eval
 equalizer frequency/f width_type/t width/w gain/g mix/m channels/c normalize/n transform/a precision/r blocksize/b
 erosion coordinates threshold0 threshold1 threshold2 threshold3
@@ -103,6 +105,7 @@ histeq strength intensity antibanding
 hqdn3d luma_spatial chroma_spatial luma_tmp chroma_tmp
 hstack inputs shortest
 hue h s H b
+identity eof_action shortest repeatlast ts_sync_mode
 idet intl_thres prog_thres rep_thres half_life analyze_interlaced_flag
 il luma_mode/l chroma_mode/c alpha_mode/a luma_swap/ls chroma_swap/cs alpha_swap/as
 inflate threshold0 threshold1 threshold2 threshold3
@@ -173,6 +176,7 @@ signalstats stat out c/color
 silencedetect n/noise d/duration mono/m
 silenceremove start_periods start_duration start_threshold start_silence start_mode stop_periods stop_duration stop_threshold stop_silence stop_mode detection window timestamp
 sine frequency/f beep_factor/b sample_rate/r duration/d samples_per_frame
+siti print_summary
 smartblur luma_radius/lr luma_strength/ls luma_threshold/lt chroma_radius/cr chroma_strength/cs chroma_threshold/ct alpha_radius/ar alpha_strength/as alpha_threshold/at
 sobel planes scale delta
 split outputs

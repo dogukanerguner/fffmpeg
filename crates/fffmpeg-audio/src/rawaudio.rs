@@ -25,7 +25,11 @@ pub(crate) trait Framing: Send + 'static {
     /// A frame cut short by the end of the stream is still delivered (as ffmpeg's
     /// parsers do for these codecs; the decoder conceals it).
     const KEEP_TRUNCATED: bool = false;
-    /// Bytes to strip from the start of each frame to get the packet payload.
+    /// Every frame lasts as long as one of the first rate, whatever its own is (what ffmpeg
+    /// counts for ADTS).
+    const EVEN_STEPS: bool = false;
+    /// Bytes to strip from the start of each frame to get the packet payload. (A frame unlike
+    /// the first one keeps them: they say how to decode it.)
     fn payload_offset(_h: &Self::Header) -> usize {
         0
     }
@@ -65,11 +69,15 @@ pub(crate) fn probe_score<F: Framing>(buf: &[u8], accept: impl Fn(&F::Header) ->
 
 const INDEX_STEP: u64 = 32;
 const WINDOW: usize = 64 << 10;
+/// Frames in a row that show that the stream goes on with other parameters.
+const NEW_KIND: usize = 4;
 
 pub(crate) struct FramedDemuxer<F: Framing> {
     input: Input,
     streams: Vec<Stream>,
     metadata: Metadata,
+    /// The kind of frames at the start of the file, and at the current position.
+    origin: F::Header,
     first: F::Header,
     data_start: u64,
     sample_pos: i64,
@@ -92,14 +100,18 @@ fn sync<F: Framing>(input: &mut Input, like: Option<&F::Header>, max_scan: u64) 
         let mut hit = None;
         for pos in 0..usable {
             let Some(h) = F::parse(&buf[pos..]) else { continue };
-            if like.is_some_and(|l| !F::compatible(l, &h)) || F::continues_packet(&h) {
+            if F::continues_packet(&h) {
                 continue;
             }
+            let other = like.is_some_and(|l| !F::compatible(l, &h));
+            let need = if other { NEW_KIND } else { need };
             let chain = chain_len::<F>(buf, pos, need);
             let size = F::frame_size(&h);
             // At the end of the file fewer frames can follow.
-            let tail_ok =
-                at_eof && chain >= 1 && pos + size <= buf.len() && pos + size * chain + F::HEADER_LEN > buf.len();
+            let tail_ok = at_eof
+                && chain >= if other { 2 } else { 1 }
+                && pos + size <= buf.len()
+                && pos + size * chain + F::HEADER_LEN > buf.len();
             if chain >= need || tail_ok {
                 hit = Some((pos, h));
                 break;
@@ -159,6 +171,7 @@ impl<F: Framing> FramedDemuxer<F> {
             input,
             streams: vec![stream],
             metadata,
+            origin: first,
             first,
             data_start,
             sample_pos: 0,
@@ -190,7 +203,18 @@ impl<F: Framing> FramedDemuxer<F> {
                 None => return Ok(h),
             }
         }
-        sync::<F>(&mut self.input, Some(&self.first), 16 << 20)
+        let h = sync::<F>(&mut self.input, Some(&self.first), 16 << 20)?;
+        self.first = h;
+        Ok(h)
+    }
+
+    /// How long a frame lasts, in samples of the first rate.
+    fn duration(&self, h: &F::Header) -> i64 {
+        let (n, rate, first) = (F::samples(h) as i64, F::sample_rate(h), F::sample_rate(&self.origin));
+        if F::EVEN_STEPS || rate == first {
+            return n;
+        }
+        rescale(n, Rational::new(1, rate.max(1) as i64), Rational::new(1, first.max(1) as i64))
     }
 
     fn note_index(&mut self) {
@@ -226,7 +250,8 @@ impl<F: Framing> Demuxer for FramedDemuxer<F> {
             size = size.min(left);
         }
         let mut frame = self.input.read_vec(size)?;
-        let skip = F::payload_offset(&h).min(frame.len());
+        let same = F::compatible(&self.origin, &h);
+        let skip = if same { F::payload_offset(&h).min(frame.len()) } else { 0 };
         if skip > 0 {
             frame.drain(..skip);
         }
@@ -247,7 +272,7 @@ impl<F: Framing> Demuxer for FramedDemuxer<F> {
             }
         }
         let pts = self.sample_pos;
-        let duration = F::samples(&h) as i64;
+        let duration = self.duration(&h);
         self.sample_pos += duration;
         self.frame_pos += 1;
         Ok(Packet {
@@ -294,7 +319,7 @@ impl<F: Framing> Demuxer for FramedDemuxer<F> {
                 continue;
             }
             self.note_index();
-            if self.sample_pos + F::samples(&h) as i64 > goal {
+            if self.sample_pos + self.duration(&h) > goal {
                 return Ok(());
             }
             last = Some((self.input.tell(), self.sample_pos, self.frame_pos));

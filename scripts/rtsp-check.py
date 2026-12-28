@@ -3,10 +3,13 @@
 
 Pictures are compared decoded, sound as packets. From the first one that is the same, all
 have to be there in their order, with times without holes. Prints how far sound and picture
-are apart, compared with the source. "lossy": some may be missing."""
+are apart, compared with the source; "sync=MS": how far they may be, give or take 60 ms.
+"lossy": some may be missing."""
 import subprocess, sys
 
-src, got, secs, lossy = sys.argv[1], sys.argv[2], float(sys.argv[3]), len(sys.argv) > 4
+src, got, secs, lossy = sys.argv[1], sys.argv[2], float(sys.argv[3]), "lossy" in sys.argv
+# where the server itself moves the sound: what another client measured
+should = next((float(a[5:]) for a in sys.argv if a.startswith("sync=")), 0)
 
 
 def units(path, kind):
@@ -47,7 +50,7 @@ for kind in "va":
 if len(delay) == 2:
     off = (delay["a"] - delay["v"]) * 1000
     say.append(f"sound {off:+.0f} ms")
-    if abs(off) > 60:
+    if abs(off - should) > 60:
         bad.append("not in sync")
 print(", ".join(say), "; ".join(bad))
 sys.exit(1 if bad else 0)

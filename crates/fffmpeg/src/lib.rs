@@ -6,6 +6,7 @@
 pub mod chunked;
 pub mod cli;
 pub mod concat;
+pub mod debug_ts;
 pub mod discont;
 pub mod fail;
 pub mod gfilters;

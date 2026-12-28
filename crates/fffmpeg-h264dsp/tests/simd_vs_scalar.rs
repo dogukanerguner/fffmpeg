@@ -747,6 +747,32 @@ fn deblock_all_tier(n: Dsp) {
                 &|p| (s.loop_chroma_h)(p, st, alpha, beta, tc.as_ptr()),
                 &|p| (n.loop_chroma_h)(p, st, alpha, beta, tc.as_ptr()),
             );
+            // Cb and Cr next to each other along the edge.
+            deblock_case(
+                &g,
+                &mut rng,
+                "chroma_pair_v",
+                false,
+                16,
+                2,
+                2,
+                iter,
+                &|p| (s.loop_chroma_pair_v)(p, p.add(8), st, alpha, beta, tc.as_ptr()),
+                &|p| (n.loop_chroma_pair_v)(p, p.add(8), st, alpha, beta, tc.as_ptr()),
+            );
+            // Cb and Cr next to each other along the edge.
+            deblock_case(
+                &g,
+                &mut rng,
+                "chroma_pair_h",
+                true,
+                16,
+                2,
+                2,
+                iter,
+                &|p| (s.loop_chroma_pair_h)(p, p.add(8 * STRIDE), st, alpha, beta, tc.as_ptr()),
+                &|p| (n.loop_chroma_pair_h)(p, p.add(8 * STRIDE), st, alpha, beta, tc.as_ptr()),
+            );
             deblock_case(
                 &g,
                 &mut rng,

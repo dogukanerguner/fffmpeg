@@ -22,6 +22,8 @@ pub enum Mode {
     Vscfr,
     Vfr,
     Passthrough,
+    /// `drop` (deprecated): the times are thrown away, one frame follows the other.
+    Drop,
 }
 
 impl Mode {
@@ -31,6 +33,7 @@ impl Mode {
             "passthrough" => Mode::Passthrough,
             "cfr" => Mode::Cfr,
             "vfr" => Mode::Vfr,
+            "drop" => Mode::Drop,
             "auto" => return Ok(None),
             _ => return Err(()),
         }))
@@ -48,7 +51,7 @@ impl Mode {
     }
 
     pub fn constant(self) -> bool {
-        matches!(self, Mode::Cfr | Mode::Vscfr)
+        matches!(self, Mode::Cfr | Mode::Vscfr | Mode::Drop)
     }
 }
 
@@ -72,6 +75,8 @@ pub struct VideoSync {
     history: [i64; 3],
     /// The last frame that came in was left out.
     last_dropped: bool,
+    /// `-frame_drop_threshold`, 0 = not given.
+    threshold: f64,
     pub dup: u64,
     pub drop: u64,
 }
@@ -82,7 +87,23 @@ fn median3(a: i64, b: i64, c: i64) -> i64 {
 
 impl VideoSync {
     pub fn new(mode: Mode) -> VideoSync {
-        VideoSync { mode, next_pts: 0, frames_out: 0, history: [0; 3], last_dropped: false, dup: 0, drop: 0 }
+        VideoSync {
+            mode,
+            next_pts: 0,
+            frames_out: 0,
+            history: [0; 3],
+            last_dropped: false,
+            threshold: 0.0,
+            dup: 0,
+            drop: 0,
+        }
+    }
+
+    /// `-frame_drop_threshold`: at a constant rate, frames that end less than `ticks` behind
+    /// the tick that is due are left out (the first frame never is).
+    pub fn drop_below(mut self, ticks: f64) -> VideoSync {
+        self.threshold = ticks;
+        self
     }
 
     /// Place a frame whose timestamp is `ipts` ticks (fractional) and that lasts `duration` ticks.
@@ -109,7 +130,9 @@ impl VideoSync {
                     delta0 = 0.0;
                     self.next_pts = ipts.round() as i64;
                 }
-                if delta < -1.1 {
+                // (an end that lies on the threshold but for the rounding does not count)
+                let short = self.threshold != 0.0 && self.frames_out > 0 && delta < self.threshold - 1e-6;
+                if short || delta < -1.1 {
                     count = 0;
                 } else if delta > 1.1 {
                     count = delta.round() as i64;
@@ -127,6 +150,7 @@ impl VideoSync {
                 }
             }
             Mode::Passthrough => self.next_pts = ipts.round() as i64,
+            Mode::Drop => out_duration = 1,
         }
         let prev = prev.min(count).max(0);
         self.history = [prev, self.history[0], self.history[1]];
@@ -144,7 +168,7 @@ impl VideoSync {
 
     /// At the end of the stream: how many more copies of the last frame a constant rate needs.
     pub fn finish(&mut self) -> i64 {
-        let constant = self.mode.constant();
+        let constant = self.mode.constant() && self.mode != Mode::Drop;
         let n = if constant { median3(self.history[0], self.history[1], self.history[2]).max(0) } else { 0 };
         if n == 0 && self.last_dropped {
             // ffmpeg counts such a frame twice
@@ -212,6 +236,33 @@ mod tests {
         assert_eq!(v.frame(10.0, 1.0), Slot { first_pts: 10, prev: 0, count: 1, duration: 1 });
         let mut v = VideoSync::new(Mode::Cfr);
         assert_eq!(v.frame(10.0, 1.0).count, 11);
+    }
+
+    /// 25 frames of 1/25 s with `-frame_drop_threshold`, as many as ffmpeg writes in the
+    /// first second.
+    #[test]
+    fn drop_threshold() {
+        for (rate, ticks, n) in [
+            (5.0, 3.0, 4),
+            (5.0, 5.0, 1),
+            (10.0, 0.0, 10),
+            (10.0, 2.0, 9),
+            (10.0, 5.0, 6),
+            (12.0, 3.0, 10),
+            (20.0, 5.0, 16),
+            (24.0, 3.0, 24),
+            (25.0, 5.0, 21),
+            (50.0, 5.0, 50),
+        ] {
+            let mut v = VideoSync::new(Mode::Cfr).drop_below(ticks);
+            let mut out = Vec::new();
+            for i in 0..25 {
+                let s = v.frame(i as f64 * rate / 25.0, rate / 25.0);
+                out.extend((0..s.count).map(|k| s.first_pts + k));
+            }
+            let kept = out.iter().filter(|t| (**t as f64) < rate).count();
+            assert_eq!(kept, n, "rate {rate}, threshold {ticks}");
+        }
     }
 
     /// Which muxers ffmpeg 8.1 gives a constant rate.

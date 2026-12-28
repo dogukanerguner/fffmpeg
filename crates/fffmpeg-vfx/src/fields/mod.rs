@@ -52,6 +52,14 @@ pub fn register(reg: &mut Registry) {
     });
     add(reg, "bbox", "Compute bounding box for each frame.", &["min_val"], |o| Ok(wrap(bbox::BBox::new(o)?)));
     add(reg, "vfrdet", "Variable frame rate detect filter.", &[], |o| Ok(wrap(bbox::VfrDet::new(o)?)));
+    add_sig(
+        reg,
+        "identity",
+        "Calculate the Identity between two video streams.",
+        &["eof_action"],
+        "VV->V",
+        compare::make_identity,
+    );
     add_sig(reg, "psnr", "Calculate the PSNR between two video streams.", &["stats_file"], "VV->V", compare::make_psnr);
     add_sig(reg, "ssim", "Calculate the SSIM between two video streams.", &["stats_file"], "VV->V", compare::make_ssim);
 }

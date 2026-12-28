@@ -2,6 +2,7 @@
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::flog;
 use fffmpeg_core::pixconv;
+use fffmpeg_core::pixfmt::PixelKind;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
 use fffmpeg_core::{
     AudioData, ColorInfo, ColorRange, Error, Frame, MediaType, PixelFormat, Registry, Result, SampleFormat,
@@ -278,7 +279,6 @@ const TIMELINE: &[&str] = &[
     "backgroundkey",
     "bbox",
     "bilateral",
-    "bitplanenoise",
     "blend",
     "bm3d",
     "boxblur",
@@ -320,7 +320,6 @@ const TIMELINE: &[&str] = &[
     "drawbox",
     "drawgrid",
     "edgedetect",
-    "entropy",
     "eq",
     "erosion",
     "estdif",
@@ -349,7 +348,6 @@ const TIMELINE: &[&str] = &[
     "hue",
     "huesaturation",
     "hysteresis",
-    "identity",
     "il",
     "inflate",
     "kirsch",
@@ -502,6 +500,68 @@ pub struct Graph {
     auto_inserted: usize,
     /// Number of nodes that turned into sources after their inputs ended.
     tails: usize,
+    /// Pictures of another size than expected are let through (`-reinit_filter 0`).
+    loose: bool,
+    /// What the graph was made from.
+    recipe: Vec<Step>,
+    /// What [`Graph::set_output_sample_format`] was told.
+    formats: Vec<(usize, SampleFormat)>,
+}
+
+/// A step of making a [`Graph`].
+enum Step {
+    Parse(String),
+    /// A chain in front of an input.
+    Input(usize, String),
+    /// A chain behind an output.
+    Output(usize, String),
+}
+
+/// The format in which `overlay` composes a main picture in `main` with a picture in `logo`
+/// (measured on ffmpeg 8.1). `mains` and `logos` is what its `format` option allows.
+fn overlay_main_format(
+    main: PixelFormat,
+    logo: PixelFormat,
+    mains: &[PixelFormat],
+    logos: &[PixelFormat],
+) -> PixelFormat {
+    use PixelFormat::*;
+    let auto = mains.len() > 2 && mains.contains(&Yuv420p);
+    if mains.len() <= 2 {
+        // One family: a picture that has to be converted gets an alpha channel. (NV12 is what
+        // hardware decoders have for ffmpeg's yuv420p)
+        let as_is = mains.contains(&main) || (main == Nv12 && mains.contains(&Yuv420p));
+        return if as_is { choose_pix_fmt(main, mains) } else { mains[mains.len() - 1] };
+    }
+    if main.desc().alpha && mains.contains(&main) || !auto && mains.contains(&main) {
+        return main;
+    }
+    if logos.contains(&logo) {
+        return logo;
+    }
+    if !auto {
+        return if main.desc().alpha && main != Pal8 { Argb } else { Rgb24 };
+    }
+    let d = main.desc();
+    match (d.kind, d.log2_cw, d.log2_ch) {
+        (PixelKind::PlanarYuv | PixelKind::SemiPlanarYuv, 1, 1) => Yuva420p,
+        (PixelKind::PlanarYuv | PixelKind::SemiPlanarYuv, 1, 0) => Yuva422p,
+        (PixelKind::PlanarYuv | PixelKind::SemiPlanarYuv, ..) => Yuva444p,
+        _ => Argb,
+    }
+}
+
+/// The alpha-carrying format that `overlay` wants of the picture for a main one in `main`.
+fn overlay_logo_format(main: PixelFormat) -> PixelFormat {
+    use PixelFormat::*;
+    match main {
+        Yuv420p => Yuva420p,
+        Yuv422p => Yuva422p,
+        Yuv444p => Yuva444p,
+        Gbrp => Gbrap,
+        Rgb24 | Bgr24 => Rgba,
+        m => m,
+    }
 }
 
 /// Pick the accepted pixel format that loses the least information.
@@ -675,6 +735,9 @@ impl Graph {
             aresample: reg.filter("aresample").cloned(),
             auto_inserted: 0,
             tails: 0,
+            loose: false,
+            formats: Vec::new(),
+            recipe: vec![Step::Parse(desc.to_string())],
         };
         // (label, node, out pad)
         let mut open_outs: Vec<(String, usize, usize)> = Vec::new();
@@ -910,12 +973,61 @@ impl Graph {
                 *t = Target::Node(base + first, pad);
             }
         }
+        self.recipe.push(Step::Output(o, desc.to_string()));
         Ok(())
+    }
+
+    /// Put a chain of filters in front of input `i`.
+    pub fn extend_input(&mut self, i: usize, desc: &str, reg: &Registry) -> Result<()> {
+        let head = Graph::parse(desc, reg)?;
+        let (&[Target::Node(first, pad)], 1) =
+            (head.inputs.iter().map(|i| i.target).collect::<Vec<_>>().as_slice(), head.outputs.len())
+        else {
+            return Err(Error::arg(format!("'{desc}' is not a simple chain of filters")));
+        };
+        let base = self.nodes.len();
+        let old = std::mem::replace(&mut self.inputs[i].target, Target::Node(base + first, pad));
+        for mut n in head.nodes {
+            for t in &mut n.out_links {
+                *t = match *t {
+                    Target::Node(i, p) => Target::Node(base + i, p),
+                    Target::Output(_) => old,
+                    Target::None => Target::None,
+                };
+            }
+            self.nodes.push(n);
+        }
+        self.recipe.push(Step::Input(i, desc.to_string()));
+        Ok(())
+    }
+
+    /// The sample formats that the audio outputs were told of.
+    pub fn output_sample_formats(&self) -> Vec<(usize, SampleFormat)> {
+        self.formats.clone()
+    }
+
+    /// The same graph as it was before [`Graph::configure`], for pictures or sound of another
+    /// kind than this one was configured for.
+    pub fn renewed(&self, reg: &Registry) -> Result<Graph> {
+        let mut g = Graph::parse("null", reg)?;
+        for step in &self.recipe {
+            match step {
+                Step::Parse(desc) => g = Graph::parse(desc, reg)?,
+                Step::Input(i, desc) => g.extend_input(*i, desc, reg)?,
+                Step::Output(o, desc) => g.extend_output(*o, desc, reg)?,
+            }
+        }
+        for (new, old) in g.outputs.iter_mut().zip(&self.outputs) {
+            new.accept = old.accept.clone();
+            (new.full_range, new.closed) = (old.full_range, old.closed);
+        }
+        Ok(g)
     }
 
     /// Tell the filter that feeds audio output `o` which sample format its frames
     /// will be converted to. Call before [`Graph::configure`].
     pub fn set_output_sample_format(&mut self, o: usize, fmt: SampleFormat) {
+        self.formats.push((o, fmt));
         for n in &mut self.nodes {
             if n.out_links.iter().any(|t| matches!(t, Target::Output(x) if *x == o)) {
                 n.filter.set_output_sample_format(fmt);
@@ -938,6 +1050,12 @@ impl Graph {
             && self.nodes.iter().all(|n| n.name == "null")
     }
 
+    /// Pass on pictures of any size, if there is no filter that looks at them.
+    pub fn let_sizes_through(&mut self) -> bool {
+        self.loose = self.nodes.iter().all(|n| n.name == "null");
+        self.loose
+    }
+
     /// Number of source filters (nodes without inputs).
     pub fn has_sources(&self) -> bool {
         self.nodes.iter().any(|n| n.in_media.is_empty())
@@ -952,6 +1070,88 @@ impl Graph {
         })
     }
 
+    /// The formats that input `pad` of node `n` takes for pictures in `have`.
+    fn node_accepts(&self, n: usize, pad: usize, have: PixelFormat) -> Option<Vec<PixelFormat>> {
+        let node = &self.nodes[n];
+        let accept = node.filter.accepted_pix_fmts(pad)?;
+        if node.name != "overlay" || node.in_media.len() != 2 {
+            return Some(accept);
+        }
+        let logos = node.filter.accepted_pix_fmts(1)?;
+        let mains = node.filter.accepted_pix_fmts(0)?;
+        let pick = |main, logo| overlay_main_format(main, logo, &mains, &logos);
+        if pad == 0 {
+            // (without the other picture's format: as if it had no alpha channel)
+            let logo = self.format_at(n, 1).unwrap_or(PixelFormat::Rgb24);
+            return Some(vec![pick(have, logo)]);
+        }
+        let Some(main) = self.format_at(n, 0) else { return Some(accept) };
+        Some(vec![overlay_logo_format(pick(main, have))])
+    }
+
+    /// The format of the pictures for input `pad` of node `n`: what arrives there, or what the
+    /// scaler in front of it gets, which can deliver any format.
+    fn format_at(&self, n: usize, pad: usize) -> Option<PixelFormat> {
+        if let Some(l) = &self.nodes[n].fed[pad] {
+            return Some(l.pix_fmt);
+        }
+        let mut t = Target::Node(n, pad);
+        for _ in 0..64 {
+            let from = self.nodes.iter().find(|x| x.out_links.contains(&t))?;
+            if from.configured || from.in_media.len() != 1 {
+                return None;
+            }
+            if let Some(l) = from.fed[0].as_ref().filter(|_| from.name == "scale") {
+                return Some(l.pix_fmt);
+            }
+            if from.filter.accepted_pix_fmts(0).is_some() {
+                return None;
+            }
+            t = self.inputs_target(from)?;
+        }
+        None
+    }
+
+    /// Input 0 of `node` as a link target.
+    fn inputs_target(&self, node: &Node) -> Option<Target> {
+        self.nodes.iter().position(|x| std::ptr::eq(x, node)).map(|i| Target::Node(i, 0))
+    }
+
+    /// Whether node `i` is a scaler in front of an `overlay` whose other input is not known
+    /// yet: that one has a say in the format to scale to.
+    fn waits_for_overlay(&self, i: usize) -> bool {
+        if self.nodes[i].name != "scale" {
+            return false;
+        }
+        let mut t = self.nodes[i].out_links.first().copied().unwrap_or(Target::None);
+        for _ in 0..64 {
+            let Target::Node(n, pad) = t else { return false };
+            let node = &self.nodes[n];
+            if node.name == "overlay" && node.in_media.len() == 2 {
+                return self.format_at(n, 1 - pad).is_none();
+            }
+            if node.in_media.len() != 1 || node.out_links.len() != 1 {
+                return false;
+            }
+            t = node.out_links[0];
+        }
+        false
+    }
+
+    /// Settle the formats of an `overlay` once both of its inputs are known.
+    fn settle_overlay(&mut self, i: usize) {
+        if self.nodes[i].name != "overlay" || self.nodes[i].in_media.len() != 2 {
+            return;
+        }
+        for pad in 0..2 {
+            let Some(have) = self.nodes[i].fed[pad].as_ref().map(|l| l.pix_fmt) else { return };
+            let want = self.node_accepts(i, pad, have).map(|a| choose_pix_fmt(have, &a));
+            if let (Some(want), Some(l)) = (want, &mut self.nodes[i].in_info[pad]) {
+                l.pix_fmt = want;
+            }
+        }
+    }
+
     /// Adapt `info` to what `target` accepts and record it.
     fn set_link_info(&mut self, target: Target, mut info: LinkInfo) -> Result<()> {
         match target {
@@ -959,7 +1159,7 @@ impl Graph {
             Target::Node(n, pad) => {
                 self.nodes[n].fed[pad] = Some(info.clone());
                 if info.media == MediaType::Video {
-                    if let Some(acc) = self.nodes[n].filter.accepted_pix_fmts(pad) {
+                    if let Some(acc) = self.node_accepts(n, pad, info.pix_fmt) {
                         info.pix_fmt = choose_pix_fmt(info.pix_fmt, &acc);
                     }
                 }
@@ -1012,22 +1212,23 @@ impl Graph {
             }
             let t = self.inputs[i].target;
             self.set_link_info(t, info.clone())?;
-            // remember the (possibly converted) format the first node expects
-            if let Target::Node(n, pad) = t {
-                self.inputs[i].info = self.nodes[n].in_info[pad].clone();
-            }
         }
         for n in &self.nodes {
             if let Some(p) = n.in_connected.iter().position(|c| !c) {
                 return Err(Error::arg(format!("input pad {} of filter '{}' is not connected", p, n.name)));
             }
         }
+        let mut patient = true;
         loop {
             let mut progress = false;
             for i in 0..self.nodes.len() {
                 if self.nodes[i].configured || self.nodes[i].in_info.iter().any(|x| x.is_none()) {
                     continue;
                 }
+                if patient && self.waits_for_overlay(i) {
+                    continue;
+                }
+                self.settle_overlay(i);
                 if self.insert_audio_converters(i)? || self.unify_ranges(i) {
                     progress = true;
                     continue;
@@ -1049,12 +1250,19 @@ impl Graph {
                     self.set_link_info(t, info)?;
                 }
             }
-            if !progress {
+            if !progress && !patient {
                 break;
             }
+            patient = progress;
         }
         if let Some(n) = self.nodes.iter().find(|n| !n.configured) {
             return Err(Error::arg(format!("filter '{}' could not be configured (cycle in the graph?)", n.name)));
+        }
+        // remember the (possibly converted) format the first node expects
+        for i in 0..self.inputs.len() {
+            if let Target::Node(n, pad) = self.inputs[i].target {
+                self.inputs[i].info = self.nodes[n].in_info[pad].clone();
+            }
         }
         self.configured = true;
         Ok(())
@@ -1083,7 +1291,7 @@ impl Graph {
             let accept: Option<Vec<PixelFormat>> = match t {
                 Target::None => return,
                 Target::Output(o) => self.outputs[o].accept.clone(),
-                Target::Node(n, pad) => self.nodes[n].filter.accepted_pix_fmts(pad),
+                Target::Node(n, pad) => self.node_accepts(n, pad, have),
             };
             if let Some(acc) = &accept {
                 let c = choose_pix_fmt(have, acc);
@@ -1157,7 +1365,7 @@ impl Graph {
             let accept = match t {
                 Target::None => None,
                 Target::Output(o) => self.outputs[o].accept.clone(),
-                Target::Node(n, pad) => self.nodes[n].filter.accepted_pix_fmts(pad),
+                Target::Node(n, pad) => self.node_accepts(n, pad, have),
             };
             if let Some(f) = accept.map(|a| choose_pix_fmt(have, &a)).filter(|f| *f != have) {
                 return f;
@@ -1398,6 +1606,9 @@ impl Graph {
         let Some(exp) = self.expected(t) else { return Ok(frame) };
         match frame {
             Frame::Video(v) => {
+                if self.loose && (v.width, v.height) != (exp.width, exp.height) {
+                    return Ok(Frame::Video(v));
+                }
                 if v.width != exp.width || v.height != exp.height {
                     return Err(Error::unsupported(format!(
                         "video size changed mid-stream ({}x{} -> {}x{}); insert a scale filter",

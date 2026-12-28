@@ -45,6 +45,9 @@ const PATIENCE: Duration = Duration::from_secs(5);
 const LOOK: Duration = Duration::from_secs(5);
 /// Pictures needed for an estimate of the frame rate.
 const PICTURES: usize = 12;
+/// How long the first reports of the sender are waited for: they say how the streams belong
+/// together, and later they would move a stream that is already running.
+const REPORT_SOON: Duration = Duration::from_millis(1500);
 const REPORTS: Duration = Duration::from_secs(5);
 /// Datagrams that wait for a slow reader.
 const QUEUE: usize = 16_384;
@@ -238,6 +241,8 @@ struct Track {
     shift: i64,
     report: Option<(rtp::SenderReport, Instant)>,
     synced: bool,
+    /// The last report did not fit.
+    astray: bool,
     bye: bool,
     /// Parameter sets of the description, for pictures without their own.
     headers: Vec<u8>,
@@ -422,6 +427,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
             shift: 0,
             report: None,
             synced: false,
+            astray: false,
             bye: false,
             headers: if p.media_type == MediaType::Video { p.extradata.clone() } else { Vec::new() },
             hevc: p.codec_id == fffmpeg_core::CodecId::Hevc,
@@ -569,13 +575,23 @@ impl Live {
             let off = shift - t.shift as f64 / t.clock as f64;
             // Small differences are the inaccuracy of the reports; an absurd one is a server
             // whose streams have different clocks.
-            let least = if t.synced { 0.04 } else { 0.001 };
-            if off.abs() >= least && off.abs() < 30.0 {
+            // A stream that runs is only moved when two reports in a row say so.
+            let far = off.abs() >= if t.synced { 0.04 } else { 0.001 } && off.abs() < 30.0;
+            if far && t.synced && !std::mem::replace(&mut t.astray, true) {
+                continue;
+            }
+            t.astray = false;
+            if far {
                 verbose!("rtsp: stream {i} moved by {:.1} ms", off * 1000.0);
                 t.shift = (shift * t.clock as f64).round() as i64;
             }
             t.synced = true;
         }
+    }
+
+    fn all_synced(&self) -> bool {
+        let main = self.main();
+        self.tracks.iter().enumerate().all(|(i, t)| i == main || t.synced)
     }
 
     /// The stream that the others follow: the first picture stream, or the first one.
@@ -621,7 +637,8 @@ impl Live {
                 self.ready.push_back(Packet {
                     stream_index: i,
                     data: u.data,
-                    pts: Some(u.time + t.shift),
+                    // (the shift is added when it is handed out: until then a report may change it)
+                    pts: Some(u.time),
                     duration: u.duration,
                     time_base: Rational::new(1, t.clock as i64),
                     key: u.key,
@@ -754,7 +771,8 @@ fn look(live: &mut Live, params: &mut [CodecParameters], describe: Describe) -> 
             }
         }
         seen = live.ready.len();
-        let mut missing = false;
+        // The clocks of all streams, if they come soon.
+        let mut missing = start.elapsed() < REPORT_SOON && live.first.is_some() && !live.all_synced();
         for (i, c) in params.iter_mut().enumerate().filter(|(_, c)| c.media_type == MediaType::Video) {
             missing |= c.width == 0;
             if !c.frame_rate.is_valid() || c.frame_rate.num == 0 {
@@ -815,6 +833,7 @@ impl Demuxer for Rtsp {
         loop {
             if let Some(mut p) = self.live.ready.pop_front() {
                 let t = &mut self.live.tracks[p.stream_index];
+                p.pts = p.pts.map(|v| v + t.shift);
                 if self.streams[p.stream_index].media_type() == MediaType::Audio {
                     // (a stream that was moved back does not run backwards)
                     let at = p.pts.unwrap_or(0).max(t.dts.map_or(i64::MIN, |d| d + 1));

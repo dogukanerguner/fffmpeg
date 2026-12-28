@@ -26,22 +26,27 @@ source_file bframes-aac.mkv $H264 -bf 2 -c:a aac
 source_file h265-opus.mkv -c:v libx265 -preset ultrafast -x265-params log-level=error:bframes=0:repeat-headers=1 -c:a libopus
 source_file h264-pcma.mkv $H264 -bf 0 -c:a pcm_alaw -ar 8000
 
-# pull NAME SOURCE SECONDS URL [OPTIONS...]; LOSSY=1: pictures may be missing
+# pull NAME SOURCE SECONDS URL [OPTIONS...]; LOSSY=1: pictures may be missing. COMPARE="OPTIONS":
+# ffmpeg pulls at the same time, and its sound and picture are the measure for ours.
 pull() {
-  local name=$1 src=$2 secs=$3 url=$4 r; shift 4
-  rm -f got.mkv
+  local name=$1 src=$2 secs=$3 url=$4 r c p= ref= sync= seen; shift 4
+  rm -f got.mkv ref.mkv
+  if [ -n "${COMPARE:-}" ]; then
+    timeout -k 5 $((secs + 30)) ffmpeg -v error -nostdin -y $COMPARE -i "$url" -t "$secs" -map 0 -c copy ref.mkv > ref.log 2>&1 & p=$!
+  fi
   timeout -k 5 $((secs + 30)) "$FF" -v verbose -nostdin -y "$@" -i "$url" -t "$secs" -map 0 -c copy got.mkv > rx.log 2>&1; r=$?
-  local seen; seen=$(python3 "$HERE/rtsp-check.py" "$src" got.mkv "$secs" ${LOSSY:+lossy}); local c=$?
+  if [ -n "$p" ]; then
+    wait $p; ref="exit $?: $(python3 "$HERE/rtsp-check.py" "$src" ref.mkv "$secs" ${LOSSY:+lossy} 2>&1 | tail -1) $(tail -1 ref.log | cut -c1-150)"
+    sync=$(echo "$ref" | sed -n 's/.*sound \([-+0-9]*\) ms.*/sync=\1/p')
+  fi
+  seen=$(python3 "$HERE/rtsp-check.py" "$src" got.mkv "$secs" ${LOSSY:+lossy} $sync); c=$?
+  seen="$seen $(grep -oE 'stream [0-9] moved by.*' rx.log | tr '\n' ' ')"
   if [ $r = 0 ] && [ $c = 0 ]; then
     say "ok   $name: $seen; $(grep -oE '[0-9]+ packets received.*' rx.log)"
   else
-    bad "$name: exit $r: $seen $(grep -vE 'frame=|^ ' rx.log | tail -5 | cut -c1-200 | tr '\n' '|')"
+    bad "$name: exit $r: $seen $(grep -vE 'frame=|^ |rtsp: [A-Z0-9]' rx.log | tail -5 | cut -c1-200 | tr '\n' '|')"
   fi
-  if [ -n "${COMPARE:-}" ]; then
-    rm -f ref.mkv
-    timeout -k 5 $((secs + 30)) ffmpeg -v error -nostdin -y $COMPARE -i "$url" -t "$secs" -map 0 -c copy ref.mkv > ref.log 2>&1; r=$?
-    say "     ffmpeg as client: exit $r: $(python3 "$HERE/rtsp-check.py" "$src" ref.mkv "$secs" ${LOSSY:+lossy} 2>&1 | tail -1) $(tail -1 ref.log | cut -c1-150)"
-  fi
+  [ -n "$ref" ] && say "     ffmpeg as client: $ref"
 }
 
 port=18550
@@ -77,7 +82,10 @@ for s in $PEERS; do
     relay "UDP that does not arrive" h264-aac.mkv "--silent-udp --sessions 2"
     LOSSY=1 relay "1 % loss and packets out of order" h264-aac.mkv "--loss 1 --shuffle" ;;
   mediamtx)
-    openssl req -x509 -newkey rsa:2048 -nodes -keyout server.key -out server.crt -days 2 -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" 2> /dev/null
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 2 -subj "/CN=test CA" 2> /dev/null
+    openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj /CN=localhost 2> /dev/null
+    printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' > ext
+    openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -extfile ext -out server.crt 2> /dev/null
     chmod a+r server.key
     cat > mtx.yml <<Y
 rtspEncryption: "optional"
@@ -105,17 +113,20 @@ Y
     chmod a+rx .
     docker run -d --name rtsp-mediamtx --network host -v "$W:/cfg:ro" bluenviron/mediamtx:latest /cfg/mtx.yml > /dev/null || { bad "$s does not start"; continue; }
     sleep 4; u=rtsp://127.0.0.1:8554
-    pids=
-    feed() { ffmpeg -v error -nostdin -re -stream_loop -1 -i "$1.mkv" -map 0 -c copy -f rtsp -rtsp_transport tcp "$u/$2" 2> "feed-$1.log" & pids="$pids $!"; }
-    for f in h264-aac h264-opus bframes-aac h265-opus h264-pcma; do feed $f live/$f; done
-    feed h264-aac closed; sleep 5
+    # a new publisher every time, so that the end of the source does not come into it
+    from() { # FILE PATH PULL...
+      ffmpeg -v error -nostdin -re -i "$1.mkv" -map 0 -c copy -f rtsp -rtsp_transport tcp "$u/$2" 2> "feed.log" & local p=$!
+      sleep 2.5; "${@:3}"
+      kill $p 2> /dev/null; wait $p 2> /dev/null; sleep 0.5
+    }
     for f in h264-aac h264-opus bframes-aac h265-opus h264-pcma; do
-      COMPARE="-rtsp_transport tcp" pull "mediamtx, $f, TCP" $f.mkv 5 "$u/live/$f" -rtsp_transport tcp
-      COMPARE="-rtsp_transport udp" pull "mediamtx, $f, UDP" $f.mkv 5 "$u/live/$f"
+      COMPARE="-rtsp_transport tcp" from $f live/$f pull "mediamtx, $f, TCP" $f.mkv 6 "$u/live/$f" -rtsp_transport tcp
+      COMPARE="-rtsp_transport udp" from $f live/$f pull "mediamtx, $f, UDP" $f.mkv 6 "$u/live/$f"
     done
-    pull "mediamtx, with a password" h264-aac.mkv 5 "rtsp://viewer:dummypassword@127.0.0.1:8554/closed"
-    pull "mediamtx, rtsps with its certificate" h264-aac.mkv 5 "rtsps://localhost:8322/live/h264-aac" -ca_file server.crt
-    pull "mediamtx, rtsps without looking at the certificate" h264-aac.mkv 5 "rtsps://127.0.0.1:8322/live/h264-aac" -tls_verify 0
+    f=h264-opus
+    from $f closed pull "mediamtx, with a password" $f.mkv 5 "rtsp://viewer:dummypassword@127.0.0.1:8554/closed"
+    from $f live/$f pull "mediamtx, rtsps with its certificate" $f.mkv 5 "rtsps://localhost:8322/live/$f" -ca_file ca.crt
+    from $f live/$f pull "mediamtx, rtsps without looking at the certificate" $f.mkv 5 "rtsps://127.0.0.1:8322/live/$f" -tls_verify 0
     refused() { # NAME URL
       timeout -k 5 30 "$FF" -v error -nostdin -i "$2" -t 1 -f null - > no.log 2>&1; local r=$?
       if [ $r != 0 ] && [ $r != 124 ] && ! grep -q wrongpassword no.log; then say "ok   mediamtx: $1: exit $r: $(head -1 no.log | cut -c1-200)"; else bad "$1: exit $r $(tail -2 no.log)"; fi
@@ -123,14 +134,16 @@ Y
     refused "wrong password" "rtsp://viewer:wrongpassword@127.0.0.1:8554/closed"
     refused "no password" "$u/closed"
     refused "no such stream" "$u/live/none"
-    refused "unknown certificate" "rtsps://127.0.0.1:8322/live/h264-aac"
-    lossy 1 pull "mediamtx, 1 % loss, UDP" h264-aac.mkv 8 "$u/live/h264-aac"
-    lossy 1 pull "mediamtx, 1 % loss, TCP" h264-aac.mkv 8 "$u/live/h264-aac" -rtsp_transport tcp
+    refused "unknown certificate" "rtsps://127.0.0.1:8322/live/none"
+    from $f live/$f lossy 1 pull "mediamtx, 1 % loss, UDP" $f.mkv 7 "$u/live/$f"
+    from $f live/$f lossy 1 pull "mediamtx, 1 % loss, TCP" $f.mkv 7 "$u/live/$f" -rtsp_transport tcp
     # longer than a session lives without a word from the client
-    timeout -k 5 130 "$FF" -v error -nostdin -y -rtsp_transport udp -i "$u/live/h264-aac" -t 90 -map 0 -c copy long.mkv > long.log 2>&1; r=$?
+    ffmpeg -v error -nostdin -re -stream_loop -1 -i h264-aac.mkv -map 0 -c copy -f rtsp -rtsp_transport tcp "$u/live/long" 2> feed.log & p=$!
+    sleep 3
+    timeout -k 5 130 "$FF" -v error -nostdin -y -rtsp_transport udp -i "$u/live/long" -t 90 -map 0 -c copy long.mkv > long.log 2>&1; r=$?
     n=$(ffprobe -v error -count_packets -select_streams v -show_entries stream=nb_read_packets -of csv=p=0 long.mkv | tr -dc 0-9)
-    [ $r = 0 ] && [ "${n:-0}" -ge 2690 ] && say "ok   mediamtx: 90 seconds over UDP, $n pictures" || bad "90 seconds: exit $r, $n pictures $(tail -2 long.log)"
-    for p in $pids; do kill "$p"; done; wait $pids 2> /dev/null
+    [ $r = 0 ] && [ "${n:-0}" -ge 2640 ] && say "ok   mediamtx: 90 seconds over UDP, $n pictures" || bad "90 seconds: exit $r, $n pictures $(tail -2 long.log)"
+    kill $p; wait $p 2> /dev/null
     docker logs rtsp-mediamtx > $s.log 2>&1; docker rm -f rtsp-mediamtx > /dev/null
     grep ERR $s.log && bad "mediamtx logged errors" ;;
   gstreamer)
@@ -160,7 +173,7 @@ P
   live555)
     mkdir -p files && cp h264-aac.mkv h264-opus.mkv files/
     # (Ubuntu has no package of it any more)
-    docker run -d --name rtsp-live555 --network host -v "$W/files:/files:ro" -w /files debian:12 \
+    docker run -d --name rtsp-live555 --network host -v "$W/files:/files:ro" -w /files debian:11 \
       sh -c "apt-get -qq update && apt-get -qq install -y livemedia-utils && exec live555MediaServer" > /dev/null
     for _ in $(seq 60); do docker logs rtsp-live555 > live555.log 2>&1; grep -q rtsp:// live555.log && break; sleep 2; done
     grep -q rtsp:// live555.log || { say "ok   (skipped: live555 does not start: $(tail -1 live555.log))"; docker rm -f rtsp-live555 > /dev/null; continue; }

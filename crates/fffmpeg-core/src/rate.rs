@@ -8,8 +8,16 @@ use crate::rational::Rational;
 
 /// Decode timestamps looked at: ffmpeg does not notice a gap behind them.
 const WINDOW: usize = 99;
+/// It makes a first guess after this many of them, and keeps it when nothing fits in the end.
+/// (More with a clock below [`COARSE`] ticks per second.)
+const FIRST: usize = 22;
+const FIRST_COARSE: usize = 42;
+const COARSE: i128 = 2000;
 /// Faster grids are taken for jitter.
 const FASTEST: i128 = 500;
+/// The largest spread (see [`nearest_common_rate`]) that is still a grid.
+const FITS: f64 = 0.1915;
+const FITS_FIRST: f64 = 0.2176;
 
 fn gcd(mut a: i64, mut b: i64) -> i64 {
     while b != 0 {
@@ -29,19 +37,23 @@ pub fn base_rate(dts: impl Iterator<Item = i64>, tb: Rational) -> Option<Rationa
     if step > 0 && ticks < FASTEST * per {
         return Some(Rational::new(tb.den, tb.num.checked_mul(step)?).reduced());
     }
-    nearest_common_rate(&dts, tb)
+    nearest_common_rate(&dts, tb, FITS).or_else(|| {
+        let first = if ticks < COARSE * tb.num as i128 { FIRST_COARSE } else { FIRST };
+        dts.get(..first).and_then(|dts| nearest_common_rate(dts, tb, FITS_FIRST))
+    })
 }
 
 /// The usual rate whose grid the timestamps are closest to, when they are close to one.
-fn nearest_common_rate(dts: &[i64], tb: Rational) -> Option<Rational> {
-    let twelfths = (12..=60 * 12).map(|n| Rational::new(n, 12));
+fn nearest_common_rate(dts: &[i64], tb: Rational, limit: f64) -> Option<Rational> {
+    // twelfths up to 30, then whole rates
+    let slow = (12..30 * 12).map(|n| Rational::new(n, 12));
+    let whole = (30..=60).chain([80, 120, 240]).map(|n| Rational::new(n, 1));
     let ntsc = [24, 30, 48, 60, 120, 240].map(|n| Rational::new(n * 1000, 1001));
-    let fast = [80, 120, 240].map(|n| Rational::new(n, 1));
     // no grid is coarser than the frames on it
     let span = (dts[dts.len() - 1] - dts[0]) as f64 * tb.as_f64();
     let slowest = 0.98 * (dts.len() - 1) as f64 / span;
     // how far the positions between two ticks are spread, wherever the grid begins
-    let spread = |r: &Rational| {
+    let spread = |r: Rational| {
         let k = tb.as_f64() * r.as_f64();
         let (mut re, mut im) = (0.0, 0.0);
         for t in dts {
@@ -51,19 +63,15 @@ fn nearest_common_rate(dts: &[i64], tb: Rational) -> Option<Rational> {
         }
         1.0 - f64::hypot(re, im) / dts.len() as f64
     };
-    let mut fits: Vec<(f64, Rational)> = twelfths
-        .chain(ntsc)
-        .chain(fast)
-        .filter(|r| r.as_f64() >= slowest)
-        .map(|r| (spread(&r), r))
-        .filter(|(s, _)| *s < 0.1)
-        .collect();
-    // The multiples of a rate fit as well: look around the slowest that fits well.
-    let close = |s: f64| s < 0.034;
-    if let Some(r) = fits.iter().filter(|(s, _)| close(*s)).map(|(_, r)| r.as_f64()).min_by(f64::total_cmp) {
-        fits.retain(|(_, f)| (r..1.1 * r).contains(&f.as_f64()));
+    let mut best = (limit, None);
+    for r in slow.chain(whole).chain(ntsc).filter(|r| r.as_f64() >= slowest) {
+        // (the multiples of a rate fit as well as the rate itself)
+        let s = spread(r);
+        if s < best.0 - if best.1.is_some() { 5e-4 } else { 0.0 } {
+            best = (s, Some(r.reduced()));
+        }
     }
-    fits.iter().min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, r)| r.reduced())
+    best.1
 }
 
 /// The rate that clocks what is made of a stream: the base rate, unless it is a fine grid
@@ -111,8 +119,7 @@ mod tests {
         assert_eq!(rate(|n| n * 9000 + n % 2 * 777), Some((55, 1)));
         assert_eq!(rate(|n| n * 3750 + (n > 30) as i64 * 1111), Some((240, 1)));
         assert_eq!(rate(|n| n * 3000 + n * 37 % 11 * 40), Some((30, 1)));
-        // (ffprobe says 38; what matters is that it is not below the average)
-        assert_eq!(rate(|n| n * 3003 + n * 37 % 11 * 400), Some((229, 6)));
+        assert_eq!(rate(|n| n * 3003 + n * 37 % 11 * 400), Some((38, 1)));
     }
 
     #[test]

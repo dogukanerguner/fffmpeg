@@ -31,6 +31,9 @@ pub(crate) struct Chunker {
     pub block: usize,
     pub block_samples: u64,
     pub packet_blocks: usize,
+    /// Hand out the odd bytes at the end of a cut file with the last packet, like ffmpeg's WAV
+    /// reader (its duration counts whole sample frames only).
+    pub keep_tail: bool,
     pub time_base: Rational,
 }
 
@@ -54,6 +57,7 @@ impl Chunker {
             block,
             block_samples,
             packet_blocks,
+            keep_tail: false,
             time_base: Rational::new(1, params.sample_rate.max(1) as i64),
         }
     }
@@ -91,7 +95,7 @@ impl Chunker {
             if self.block_samples > 1 && got % block >= 16 {
                 // A truncated final ADPCM block still decodes partially.
                 blocks += 1;
-            } else {
+            } else if !(self.keep_tail && self.block_samples == 1 && blocks > 0) {
                 // Never emit a split sample frame.
                 data.truncate(blocks * block);
                 if data.is_empty() {

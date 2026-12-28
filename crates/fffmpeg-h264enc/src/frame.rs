@@ -233,13 +233,19 @@ pub struct Recon {
     pub is_idr: bool,
     /// A B picture other pictures refer to.
     pub is_b: bool,
+    /// Brightness and contrast of the source, for weighted prediction.
+    pub stats: Option<crate::weight::Stats>,
 }
 
 impl Recon {
+    /// The luma planes of a picture, with their padding.
+    pub fn luma_planes(mb_w: usize, mb_h: usize) -> [Plane; 4] {
+        [(); 4].map(|_| Plane::new(mb_w * 16, mb_h * 16, PAD))
+    }
+
     pub fn new(mb_w: usize, mb_h: usize) -> Recon {
-        let l = || Plane::new(mb_w * 16, mb_h * 16, PAD);
         Recon {
-            luma: [l(), l(), l(), l()],
+            luma: Recon::luma_planes(mb_w, mb_h),
             u: Plane::new(mb_w * 8, mb_h * 8, PAD / 2),
             v: Plane::new(mb_w * 8, mb_h * 8, PAD / 2),
             poc: 0,
@@ -255,6 +261,7 @@ impl Recon {
             rc_qp: 0.0,
             is_idr: false,
             is_b: false,
+            stats: None,
         }
     }
 
@@ -326,11 +333,11 @@ pub unsafe fn ref_ptr(r: &Recon, qx: i32, qy: i32, w: usize, h: usize, tmp: *mut
 /// The blocks whose rounded average is the prediction at a quarter-sample position; only
 /// one where the position is a full or half sample one.
 #[inline(always)]
-pub fn ref_planes(r: &Recon, qx: i32, qy: i32) -> (*const u8, Option<*const u8>) {
+pub fn ref_planes(luma: &[Plane; 4], qx: i32, qy: i32) -> (*const u8, Option<*const u8>) {
     let (ix, iy) = ((qx >> 2) as isize, (qy >> 2) as isize);
     let s = HPEL_SEL[((qy & 3) * 4 + (qx & 3)) as usize];
-    let a = r.luma[s.0 as usize].at(ix + s.1 as isize, iy + s.2 as isize) as *const u8;
-    let b = (s.3 != 0xff).then(|| r.luma[s.3 as usize & 3].at(ix + s.4 as isize, iy + s.5 as isize) as *const u8);
+    let a = luma[s.0 as usize].at(ix + s.1 as isize, iy + s.2 as isize) as *const u8;
+    let b = (s.3 != 0xff).then(|| luma[s.3 as usize & 3].at(ix + s.4 as isize, iy + s.5 as isize) as *const u8);
     (a, b)
 }
 

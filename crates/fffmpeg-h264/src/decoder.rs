@@ -20,9 +20,6 @@ const POC_HISTORY: usize = 16;
 /// Upper bound for the picture pool: 16 references, 16 delayed pictures, the current
 /// picture and some slack for synthetic ones.
 const MAX_PICTURES: usize = 40;
-/// Frame threading: finished pictures allowed to queue up behind an unfinished one,
-/// beyond one per thread, before new packets wait.
-const QUEUE_SLACK: usize = 2;
 /// Pictures decoded ahead in the beginning, and when whoever takes them has some waiting: it is
 /// the slower one, and each of them takes memory twice (as a reference and as a frame).
 const AHEAD_SUPPLIED: usize = 4;
@@ -995,6 +992,11 @@ impl H264Decoder {
         let second_field = second.is_some();
         // A picture nothing predicts from is decoded straight into its output frame.
         let direct = !is_ref && !field && frame_planes_possible(sps.mb_width, sps.crop);
+        // Until a worker is free the picture needs no memory; what the pictures that end
+        // meanwhile release is used again.
+        if let Some(pool) = &self.pool {
+            pool.wait_slot();
+        }
         let slot = match &second {
             Some(ff) => ff.slot,
             None => self.alloc_picture(!direct)?,
@@ -1616,10 +1618,10 @@ impl H264Decoder {
     }
 
     /// Frame threading: wait when decoded pictures pile up behind a slow one, so that
-    /// the queue stays bounded.
+    /// the queue stays bounded (one per thread; more take memory and gain nothing).
     fn throttle(&mut self) {
         let Some(pool) = &self.pool else { return };
-        let most = self.threads + QUEUE_SLACK;
+        let most = self.threads;
         self.ahead = match self.supplied {
             true => self.ahead.saturating_sub(AHEAD_GROWS).max(AHEAD_SUPPLIED * AHEAD_GROWS),
             false => (self.ahead + 1).min(most * AHEAD_GROWS),
@@ -1630,7 +1632,7 @@ impl H264Decoder {
             }
         }
         // The caller does not take the frames: they must not hold on to buffers.
-        if self.out.len() >= 2 * (self.threads + QUEUE_SLACK) {
+        if self.out.len() >= 2 * self.threads {
             self.copy_queued_outputs();
         }
     }

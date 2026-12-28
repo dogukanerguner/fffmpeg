@@ -317,6 +317,7 @@ impl Ctx {
                 self.deblock_row += 1;
                 self.rows_final(r);
             }
+            self.slide_window();
             if self.slice_type == SLICE_B && self.mb_y < self.pic_rows {
                 self.need_col_row();
             }

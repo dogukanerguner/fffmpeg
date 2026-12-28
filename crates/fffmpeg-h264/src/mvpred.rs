@@ -41,15 +41,15 @@ impl Ctx {
                 // in the bottom field macroblock.
                 let mb = self.left_xy[0] + self.mb_w;
                 let r4 = (self.mb_bottom as usize) * 2 + (row == 3) as usize;
-                let m = *self.cur_mv.add((list * self.mbs + mb) * 16 + r4 * 4 + 3);
-                let rf = *self.cur_ref_idx.add((list * self.mbs + mb) * 4 + (r4 >> 1) * 2 + 1);
+                let m = *self.cur_mv.wrapping_add((list * self.list_mbs + mb) * 16 + r4 * 4 + 3);
+                let rf = *self.cur_ref_idx.wrapping_add((list * self.list_mbs + mb) * 4 + (r4 >> 1) * 2 + 1);
                 (if rf >= 0 { rf >> 1 } else { rf }, Mv { x: m.x, y: m.y.wrapping_mul(2) })
             } else {
                 // Field macroblock, frame pair.
                 let mb = self.left_xy[(row == 3) as usize];
                 let r4 = (2 * row + 3) & 3;
-                let m = *self.cur_mv.add((list * self.mbs + mb) * 16 + r4 * 4 + 3);
-                let rf = *self.cur_ref_idx.add((list * self.mbs + mb) * 4 + (r4 >> 1) * 2 + 1);
+                let m = *self.cur_mv.wrapping_add((list * self.list_mbs + mb) * 16 + r4 * 4 + 3);
+                let rf = *self.cur_ref_idx.wrapping_add((list * self.list_mbs + mb) * 4 + (r4 >> 1) * 2 + 1);
                 // An unused list turns into "unavailable" here; both count as no match.
                 (rf.wrapping_mul(2), Mv { x: m.x, y: m.y / 2 })
             }

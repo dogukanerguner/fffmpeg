@@ -832,8 +832,13 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     let fmt = cfg.params.pix_fmt.unwrap_or(PixelFormat::Yuv420p);
     let (csp, depth, planes) = csp_of(fmt)?;
     let fps = frame_rate_of(cfg);
-    let enc_tb = Rational::new(fps.den, fps.num);
-    let time_base = if cfg.time_base.num > 0 && cfg.time_base.den > 0 { cfg.time_base } else { enc_tb };
+    let time_base =
+        if cfg.time_base.num > 0 && cfg.time_base.den > 0 { cfg.time_base } else { Rational::new(fps.den, fps.num) };
+    // The library works in the clock of the packets, as with ffmpeg: its decode times are
+    // presentation times of earlier pictures, which another clock would only blur.
+    let fits = |v: i64| u32::try_from(v).is_ok();
+    let exact = time_base.reduced();
+    let enc_tb = if fits(exact.num) && fits(exact.den) { exact } else { Rational::new(fps.den, fps.num) };
 
     let mut x264_params = configure(cfg, fmt, fps, enc_tb)?;
     let annexb = x264_params.0.b_annexb != 0;
@@ -911,7 +916,7 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         height: cfg.params.height,
         time_base,
         enc_tb,
-        frame_duration: rescale(1, enc_tb, time_base).max(1),
+        frame_duration: rescale(1, Rational::new(fps.den, fps.num), time_base).max(1),
         next_pts: 0,
         last_enc_pts: None,
         last_dts: None,
@@ -1058,8 +1063,7 @@ impl Encoder for X264Encoder {
             )));
         }
         let (pts, duration) = self.stamp(v);
-        // What ffmpeg hands the library: the presentation time in units of one frame
-        // period. The library needs it strictly increasing.
+        // (the library needs the times strictly increasing)
         let mut enc_pts = rescale(pts, self.time_base, self.enc_tb);
         if let Some(last) = self.last_enc_pts {
             enc_pts = enc_pts.max(last + 1);

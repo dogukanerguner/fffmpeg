@@ -381,12 +381,12 @@ impl Client {
             }
             let had = self.challenge.is_some();
             self.learn(&a);
-            if self.challenge.is_none() {
+            if self.challenge.is_none() && !had {
                 return Err(Error::Unsupported("rtsp: the server wants an authentication we do not have".into()));
             }
             tries += 1;
             // (a second time: the nonce may have been too old)
-            if tries > 1 + had as u32 {
+            if tries > 1 + had as u32 || self.challenge.is_none() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "the server refuses the user name or password",

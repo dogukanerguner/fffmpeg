@@ -942,7 +942,7 @@ impl TsWriter {
         let mut frame_extra = 0usize;
         let mut opus_samples = 0;
         match codec {
-            CodecId::Aac if st.adts.is_some() => {
+            CodecId::Aac if st.adts.is_some() && !es::is_adts_frame(&pkt.data) => {
                 if pkt.data.len() + 7 > 0x1FFF {
                     return Err(Error::invalid("mpegts: AAC frame too large for ADTS"));
                 }
@@ -973,7 +973,7 @@ impl TsWriter {
         }
         match codec {
             CodecId::Aac => {
-                if let Some((ot, sri, ch)) = st.adts {
+                if let Some((ot, sri, ch)) = st.adts.filter(|_| !es::is_adts_frame(&pkt.data)) {
                     st.payload.extend_from_slice(&es::make_adts(ot, sri, ch, pkt.data.len()));
                 }
                 st.payload.extend_from_slice(&pkt.data);

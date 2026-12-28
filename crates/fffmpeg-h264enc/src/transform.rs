@@ -179,7 +179,11 @@ pub struct QuantTables {
     /// Per QP: the largest SAD of an inter 4x4 residual block that is certain to
     /// quantise to nothing (inter dead zone).
     pub zsad4: [u32; 52],
-    /// The same for 8x8 blocks and the 8x8 transform.
+    /// Per QP: the largest 4x4 transform coefficients that quantise to nothing (inter dead
+    /// zone), for the positions (0, 0), (1, 0) and (1, 1) and all others like them: with two
+    /// even, one odd and two odd frequencies.
+    pub dead4: [[i16; 3]; 52],
+    /// The same as `zsad4` for 8x8 blocks and the 8x8 transform.
     pub zsad8: [u32; 52],
 }
 
@@ -228,6 +232,7 @@ pub fn quant_tables() -> &'static QuantTables {
             mf8: [[0; 64]; 6],
             v8: [[0; 64]; 6],
             zsad4: [0; 52],
+            dead4: [[0; 3]; 52],
             zsad8: [0; 52],
         };
         let g8 = gains8();
@@ -277,6 +282,9 @@ pub fn quant_tables() -> &'static QuantTables {
             let shift = 15 + qp as u32 / 6;
             let bias = (1u64 << shift) / 6;
             let k4 = (0..16).map(|i| g4[i] * t.mf4[m][i] as f64).fold(0.0, f64::max);
+            // With the dead zone of `mbenc::qparams` for inter residuals.
+            t.dead4[qp] =
+                [0, 1, 5].map(|i| ((1u64 << shift) - (1 << shift) / 4 - 1) / t.mf4[m][i] as u64).map(|v| v as i16);
             t.zsad4[qp] = (((1u64 << shift) - bias - 1) as f64 / k4).floor() as u32;
             let k8 = (0..64).map(|i| g8w[i] * t.mf8[m][i] as f64).fold(0.0, f64::max);
             let e8 = 4.0 * t.mf8[m].iter().copied().max().unwrap() as f64;
