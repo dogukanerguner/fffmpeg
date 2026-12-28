@@ -3,9 +3,9 @@
 use super::amf::Amf;
 use super::auth::{self, Next};
 use super::conn::{Command, Conn, Incoming};
-use super::link::Link;
 use super::options::{Live, RtmpOptions};
 use super::SETUP_TIMEOUT;
+use crate::link::Link;
 use crate::log::{verbose, warning};
 use std::io;
 
@@ -82,7 +82,7 @@ fn connect_once(o: &RtmpOptions, publish: bool, query: &str) -> io::Result<Resul
         q => format!("{s}{}{q}", if s.contains('?') { '&' } else { '?' }),
     };
     let limit = o.rw_timeout.unwrap_or(SETUP_TIMEOUT);
-    let link = Link::connect(o, &t.host, t.port, t.tls)?;
+    let link = Link::connect(&o.link(), &t.host, t.port, t.tls)?;
     let mut c = Conn::client(link, limit)?;
     verbose!("rtmp: handshake done, connecting to application '{}'", t.shown_app());
 
@@ -221,7 +221,7 @@ fn status(c: &mut Conn, stream: u32, code: &str, description: &str) {
 pub fn serve(o: &RtmpOptions, want_publisher: bool) -> io::Result<(Conn, u32)> {
     let limit = o.rw_timeout.unwrap_or(SETUP_TIMEOUT);
     let t = &o.target;
-    let link = Link::accept(o, &t.host, t.port, t.tls)?;
+    let link = Link::accept(&o.link(), &t.host, t.port, t.tls)?;
     let mut c = Conn::server(link, limit)?;
     loop {
         let r = c.wait_for("waiting for the commands of the client", limit, |_| Some(Ok(())))?;

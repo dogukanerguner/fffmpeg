@@ -1,8 +1,8 @@
-//! The connection under RTMP: TCP or TLS, connecting or accepting one peer, with waits
-//! that end at a timeout or when the program is asked to stop.
-use super::options::RtmpOptions;
+//! The connection under RTMP and RTSP: TCP or TLS, connecting or accepting one peer, with
+//! waits that end at a timeout or when the program is asked to stop.
 use crate::log::verbose;
 use fffmpeg_core::io::interrupted;
+use fffmpeg_core::Options;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -10,30 +10,107 @@ use std::time::{Duration, Instant};
 /// How long one connection attempt may take when no timeout is given (as ffmpeg's tcp).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A blocked call returns this often to look at the clock and at the stop request. On
-/// Windows a socket must not be used on after a timed-out call, so there a wait lasts
-/// until the timeout the user gave.
-const SLICE: Option<Duration> = if cfg!(unix) { Some(Duration::from_millis(200)) } else { None };
+/// A blocked call returns this often to look at the clock and at the stop request.
+const SLICE: Duration = Duration::from_millis(200);
+
+/// How long setting up a TLS connection may take when no timeout is given.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Once the program was asked to stop, a peer that takes no data is given up after this.
 const LAST_WORDS: Duration = Duration::from_secs(5);
 
+/// What a connection is made with.
+#[derive(Clone, Debug, Default)]
+pub struct LinkOptions {
+    /// Limit for connecting and for every wait on the connection.
+    pub rw_timeout: Option<Duration>,
+    /// How long to wait for the peer in listen mode.
+    pub listen_timeout: Option<Duration>,
+    /// Unset: on.
+    pub tcp_nodelay: Option<bool>,
+    /// For the TLS configuration.
+    pub tls: Options,
+}
+
+/// A TCP socket whose calls return `WouldBlock` after at most a [`SLICE`].
+///
+/// Not with the timeouts of the socket on Windows: a call that ended with one leaves the
+/// socket in a state that is not specified, and the system may still hold the buffer. There
+/// the socket never waits, and the waiting is done here.
+struct Tcp {
+    s: TcpStream,
+    /// False: do not wait at all.
+    wait: bool,
+}
+
+impl Tcp {
+    fn new(s: TcpStream) -> io::Result<Tcp> {
+        if cfg!(windows) {
+            s.set_nonblocking(true)?;
+        } else {
+            s.set_read_timeout(Some(SLICE))?;
+            s.set_write_timeout(Some(SLICE))?;
+        }
+        Ok(Tcp { s, wait: true })
+    }
+
+    fn set_wait(&mut self, wait: bool) -> io::Result<()> {
+        self.wait = wait;
+        if cfg!(windows) {
+            return Ok(());
+        }
+        self.s.set_nonblocking(!wait)
+    }
+
+    fn patiently<T>(&mut self, mut call: impl FnMut(&mut TcpStream) -> io::Result<T>) -> io::Result<T> {
+        let start = Instant::now();
+        loop {
+            match call(&mut self.s) {
+                Err(e)
+                    if cfg!(windows)
+                        && self.wait
+                        && e.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < SLICE =>
+                {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+impl Read for Tcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.patiently(|s| s.read(buf))
+    }
+}
+
+impl Write for Tcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.patiently(|s| s.write(buf))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 enum Sock {
-    Plain(TcpStream),
+    Plain(Tcp),
     #[cfg(feature = "http")]
-    Client(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    Client(Box<rustls::StreamOwned<rustls::ClientConnection, Tcp>>),
     #[cfg(feature = "http")]
-    Server(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+    Server(Box<rustls::StreamOwned<rustls::ServerConnection, Tcp>>),
 }
 
 impl Sock {
-    fn tcp(&self) -> &TcpStream {
+    fn tcp(&mut self) -> &mut Tcp {
         match self {
             Sock::Plain(s) => s,
             #[cfg(feature = "http")]
-            Sock::Client(s) => &s.sock,
+            Sock::Client(s) => &mut s.sock,
             #[cfg(feature = "http")]
-            Sock::Server(s) => &s.sock,
+            Sock::Server(s) => &mut s.sock,
         }
     }
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -72,8 +149,6 @@ fn would_block(e: &io::Error) -> bool {
 pub struct Link {
     sock: Sock,
     timeout: Option<Duration>,
-    /// The timeout set on the socket, where a wait is one call.
-    read_limit: Option<Duration>,
     /// Bytes received.
     pub received: u64,
 }
@@ -102,20 +177,14 @@ fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 }
 
 impl Link {
-    fn new(tcp: TcpStream, o: &RtmpOptions) -> io::Result<Link> {
+    fn new(tcp: TcpStream, o: &LinkOptions) -> io::Result<Link> {
         // Every message is handed over in one piece, so nothing is gained by holding back
         // small segments.
         let _ = tcp.set_nodelay(o.tcp_nodelay.unwrap_or(true));
-        let slice = match (SLICE, o.rw_timeout) {
-            (Some(s), Some(t)) => Some(s.min(t)),
-            (s, t) => s.or(t),
-        };
-        tcp.set_read_timeout(slice)?;
-        tcp.set_write_timeout(slice)?;
-        Ok(Link { sock: Sock::Plain(tcp), timeout: o.rw_timeout, read_limit: slice, received: 0 })
+        Ok(Link { sock: Sock::Plain(Tcp::new(tcp)?), timeout: o.rw_timeout, received: 0 })
     }
 
-    pub fn connect(o: &RtmpOptions, host: &str, port: u16, tls: bool) -> io::Result<Link> {
+    pub fn connect(o: &LinkOptions, host: &str, port: u16, tls: bool) -> io::Result<Link> {
         let limit = o.rw_timeout.unwrap_or(CONNECT_TIMEOUT);
         let mut last = None;
         for addr in resolve(host, port)? {
@@ -135,11 +204,11 @@ impl Link {
     }
 
     /// Wait for one peer. Later connections are refused.
-    pub fn accept(o: &RtmpOptions, host: &str, port: u16, tls: bool) -> io::Result<Link> {
+    pub fn accept(o: &LinkOptions, host: &str, port: u16, tls: bool) -> io::Result<Link> {
         // Before the wait, so that a missing certificate is not found out only then.
         #[cfg(feature = "http")]
         let config = match tls {
-            true => Some(crate::tls::server("rtmps", &o.tls).map_err(super::to_io)?),
+            true => Some(crate::tls::server("rtmps", &o.tls).map_err(crate::to_io)?),
             false => None,
         };
         let addrs = resolve(if host.is_empty() { "0.0.0.0" } else { host }, port)?;
@@ -187,15 +256,13 @@ impl Link {
     }
 
     #[cfg(feature = "http")]
-    fn client_tls(self, o: &RtmpOptions, host: &str) -> io::Result<Link> {
-        let config = crate::tls::client(&o.tls).map_err(super::to_io)?;
+    fn client_tls(self, o: &LinkOptions, host: &str) -> io::Result<Link> {
+        let config = crate::tls::client(&o.tls).map_err(crate::to_io)?;
         let conn = crate::tls::client_session(config, host)?;
-        let Link { sock: Sock::Plain(tcp), timeout, read_limit, received } = self else {
-            unreachable!("a new link is plain")
-        };
+        let Link { sock: Sock::Plain(tcp), timeout, received } = self else { unreachable!("a new link is plain") };
         let mut tls = rustls::StreamOwned::new(conn, tcp);
         let start = Instant::now();
-        let limit = timeout.unwrap_or(super::SETUP_TIMEOUT);
+        let limit = timeout.unwrap_or(SETUP_TIMEOUT);
         while tls.conn.is_handshaking() {
             match tls.conn.complete_io(&mut tls.sock) {
                 Ok(_) => {}
@@ -206,11 +273,11 @@ impl Link {
                 Err(e) => return Err(context("TLS handshake failed", e)),
             }
         }
-        Ok(Link { sock: Sock::Client(Box::new(tls)), timeout, read_limit, received })
+        Ok(Link { sock: Sock::Client(Box::new(tls)), timeout, received })
     }
 
     #[cfg(not(feature = "http"))]
-    fn client_tls(self, _: &RtmpOptions, _: &str) -> io::Result<Link> {
+    fn client_tls(self, _: &LinkOptions, _: &str) -> io::Result<Link> {
         Err(io::Error::new(io::ErrorKind::Unsupported, "TLS is not available in this build"))
     }
 
@@ -223,11 +290,6 @@ impl Link {
     /// the connection, or the program is to stop.
     pub fn read(&mut self, buf: &mut [u8], limit: Option<Duration>) -> io::Result<usize> {
         let start = Instant::now();
-        if SLICE.is_none() && limit != self.read_limit {
-            // (zero is not a valid timeout)
-            self.sock.tcp().set_read_timeout(limit.map(|t| t.max(Duration::from_millis(1))))?;
-            self.read_limit = limit;
-        }
         loop {
             match self.sock.read(buf) {
                 Ok(n) => {
@@ -241,7 +303,7 @@ impl Link {
                     if interrupted() {
                         return Ok(0);
                     }
-                    if SLICE.is_none() || limit.is_some_and(|t| start.elapsed() >= t) {
+                    if limit.is_some_and(|t| start.elapsed() >= t) {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for data"));
                     }
                 }
@@ -252,14 +314,14 @@ impl Link {
 
     /// Read without waiting. `None`: nothing there.
     pub fn poll(&mut self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        self.sock.tcp().set_nonblocking(true)?;
+        self.sock.tcp().set_wait(false)?;
         let r = loop {
             match self.sock.read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 r => break r,
             }
         };
-        self.sock.tcp().set_nonblocking(false)?;
+        self.sock.tcp().set_wait(true)?;
         match r {
             Ok(n) => {
                 self.received += n as u64;
@@ -292,7 +354,7 @@ impl Link {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) if would_block(&e) => {
                     let limit = if interrupted() { Some(LAST_WORDS) } else { self.timeout };
-                    if SLICE.is_none() || limit.is_some_and(|t| since.elapsed() >= t) {
+                    if limit.is_some_and(|t| since.elapsed() >= t) {
                         return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out sending data"));
                     }
                 }
@@ -319,13 +381,11 @@ impl Link {
             }
         }
         let tcp = self.sock.tcp();
-        if tcp.shutdown(std::net::Shutdown::Write).is_err() {
+        if tcp.s.shutdown(std::net::Shutdown::Write).is_err() {
             return;
         }
-        let _ = tcp.set_read_timeout(Some(Duration::from_millis(100)));
         let start = Instant::now();
         let mut sink = [0u8; 4096];
-        let mut tcp = tcp;
         while start.elapsed() < limit {
             match tcp.read(&mut sink) {
                 Ok(0) => break,
