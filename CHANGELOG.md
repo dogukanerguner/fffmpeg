@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- H.264 decoding needs 5–7 % less time on camera pictures: less work to set up inter macroblocks and to find the
+  edges that the deblocking filter changes, and Cb and Cr filtered together. The decoder alone, one thread / all cores,
+  same five clips: Intel Xeon 6975P-C 1.23 / 1.23 times as fast as ffmpeg 8 (1.17 / 1.18 before), EPYC 9V74 1.26 / 1.30
+  (1.20 / 1.24), EPYC 7763 1.24 / 1.25 (1.16 / 1.17); Neoverse-N2 1.55 / 1.73 times as fast as ffmpeg 6.1 (1.46 / 1.64).
+  Rush hour, the slowest clip on x86-64, is 8–11 % faster on one thread.
+- H.264 decoding with many threads needs less memory: 131 MB instead of 145 MB at 1080p on ten cores (ffmpeg: 112 MB).
+
 ## 0.5.0 — 2026-12-28
 
 - `libfffh264` is faster from `veryfast` to `medium`: motion search kernels that compare several positions at once,
@@ -57,12 +66,6 @@
   five clips of camera pictures on four-core CI machines: 1.21 times as fast as ffmpeg 8 on an EPYC 9V74 (0.98
   before), 1.28–1.30 on EPYC 9V45 (1.03–1.07) and 1.64 times as fast as ffmpeg 6.1 on a Neoverse-N2 (1.31). An Intel
   Xeon 6975P-C now reaches 1.16.
-- H.264 decoding needs another 5–7 % less time on camera pictures: less work to set up inter macroblocks and to find the
-  edges that the deblocking filter changes, and Cb and Cr filtered together. The decoder alone, one thread / all cores,
-  same five clips: Intel Xeon 6975P-C 1.23 / 1.23 times as fast as ffmpeg 8 (1.17 / 1.18 before), EPYC 9V74 1.26 / 1.30
-  (1.20 / 1.24), EPYC 7763 1.24 / 1.25 (1.16 / 1.17); Neoverse-N2 1.55 / 1.73 times as fast as ffmpeg 6.1 (1.46 / 1.64).
-  Rush hour, the slowest clip on x86-64, gains 8–11 % on one thread.
-- H.264 decoding with many threads needs less memory: 131 MB instead of 145 MB at 1080p on ten cores (ffmpeg: 112 MB).
 - The benchmark decodes H.264 clips of camera pictures as well; the clip it used so far is labelled as what it is,
   a test pattern in which most of the picture stands still.
 - A native Vorbis decoder replaces the Symphonia and lewton bridges, which remain for floor type 0 (encoders older
