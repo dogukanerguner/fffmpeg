@@ -22,13 +22,9 @@ pub(crate) fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
 struct Bin {
     count: u32,
     sum: [u32; 3],
-    /// The first colour that fell into this bin.
-    first: u32,
-    /// Mean of every channel in 1/256 steps: the sort keys of the median cut.
-    key: [u32; 3],
 }
 
-const EMPTY_BIN: Bin = Bin { count: 0, sum: [0; 3], first: 0, key: [0; 3] };
+const EMPTY_BIN: Bin = Bin { count: 0, sum: [0; 3] };
 
 /// A palette plus the machinery to map colours onto it.
 pub(crate) struct Quantizer {
@@ -159,20 +155,15 @@ impl Quantizer {
     pub(crate) fn build_packed(samples: &[u32], max_colors: usize) -> Quantizer {
         let max_colors = max_colors.clamp(1, 256);
         let mut bins = vec![EMPTY_BIN; BINS];
-        // Occupied bins in order of first appearance; `mixed`: some bin holds more than
-        // one colour.
+        // Occupied bins in order of first appearance.
         let mut occupied: Vec<u16> = Vec::with_capacity(1024);
-        let mut mixed = false;
         for &p in samples {
-            let key = p & 0x00ff_ffff;
-            let [r, g, b, _] = key.to_le_bytes();
+            let [r, g, b, _] = p.to_le_bytes();
             let i = bin_of(r, g, b);
             let e = &mut bins[i];
             if e.count == 0 {
-                e.first = key;
                 occupied.push(i as u16);
             }
-            mixed |= e.first != key;
             e.count += 1;
             e.sum[0] += r as u32;
             e.sum[1] += g as u32;
@@ -180,18 +171,10 @@ impl Quantizer {
         }
         // No more colours than palette entries: keep them all, in order of appearance.
         if occupied.len() <= max_colors {
-            let list = if mixed {
-                distinct_colours(samples, max_colors)
-            } else {
-                Some(
-                    occupied
-                        .iter()
-                        .map(|&i| bins[i as usize].first.to_le_bytes())
-                        .map(|[r, g, b, _]| [r, g, b])
-                        .collect(),
-                )
-            };
+            let list = distinct_colours(samples, max_colors);
             if let Some(mut list) = list {
+                // some bin holds more than one colour
+                let mixed = list.len() != occupied.len();
                 if list.is_empty() {
                     list.push([0, 0, 0]);
                 }
@@ -210,11 +193,11 @@ impl Quantizer {
         }
         let mut order = occupied;
         order.sort_unstable();
+        // Mean of every channel in 1/256 steps: the sort keys of the median cut.
+        let mut keys = vec![[0u32; 3]; BINS];
         for &i in &order {
-            let b = &mut bins[i as usize];
-            for k in 0..3 {
-                b.key[k] = (b.sum[k] as u64 * 256 / b.count as u64) as u32;
-            }
+            let b = &bins[i as usize];
+            keys[i as usize] = b.sum.map(|s| (s as u64 * 256 / b.count as u64) as u32);
         }
         let mut boxes: Vec<BoxRange> = Vec::with_capacity(max_colors);
         if !order.is_empty() {
@@ -232,7 +215,7 @@ impl Quantizer {
             }
             let BoxRange { start, end, axis, .. } = boxes[bi];
             let slice = &mut order[start..end];
-            slice.sort_unstable_by_key(|&i| bins[i as usize].key[axis]);
+            slice.sort_unstable_by_key(|&i| keys[i as usize][axis]);
             let total: u64 = slice.iter().map(|&i| bins[i as usize].count as u64).sum();
             let mut acc = 0u64;
             let mut cut = 1;
