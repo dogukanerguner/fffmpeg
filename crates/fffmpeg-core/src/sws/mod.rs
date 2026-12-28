@@ -86,6 +86,10 @@ enum Source {
     Deep { plane: usize, step: usize, at: usize, down: u32 },
     /// A weighted sum of R, G and B: 14 bits. `half`: of two neighbouring pixels.
     Rgb { r: Tap, g: Tap, b: Tap, step: usize, w: Weights, half: bool },
+    /// The same of the words of the planes G, B and R, which hold `bits` bits.
+    RgbPlanes { bits: u32, w: [i16; 3], base: i32, half: bool },
+    /// Opacity in words of `bits` bits, brought to 14.
+    DeepAlpha { bits: u32 },
     /// The same of 16-bit words, `at` those of R, G and B: 16 bits.
     Rgb16 { at: [usize; 3], step: usize, w: [i16; 3], add: i32, half: bool },
     /// The alpha byte of a pixel, expanded to 14 bits.
@@ -344,9 +348,17 @@ fn rgb16(f: PixelFormat) -> Option<usize> {
     }
 }
 
-/// Planar and semi-planar YUV with more than 8 bits.
+/// Planar and semi-planar YUV and gray with more than 8 bits.
 pub(crate) fn deep(f: PixelFormat) -> bool {
-    f == PixelFormat::P010le || (f.desc().kind == PixelKind::PlanarYuv && f.desc().depth > 8)
+    use PixelFormat::*;
+    matches!(f, P010le | Gray10le | Gray12le | Gray16le)
+        || (f.desc().kind == PixelKind::PlanarYuv && f.desc().depth > 8)
+}
+
+/// Bits of planar RGB with more than 8.
+fn deep_planar(f: PixelFormat) -> Option<u32> {
+    let d = f.desc();
+    (d.kind == PixelKind::PlanarRgb && d.depth > 8).then_some(d.depth as u32)
 }
 
 /// Bits per sample where they are not 8.
@@ -376,9 +388,9 @@ impl Scaler {
         use PixelFormat::*;
         let common =
             |f: PixelFormat| planar8(f) || rgb8_layout(f).is_some() || matches!(f, Nv12 | Nv21 | Gray8 | Gbrp | Gbrap);
-        let any = |f: PixelFormat| common(f) || deep(f) || matches!(f, Yuyv422 | Uyvy422);
+        let any = |f: PixelFormat| common(f) || deep(f) || deep_planar(f).is_some() || matches!(f, Yuyv422 | Uyvy422);
         let wide = |f: PixelFormat| rgb16(f).is_some();
-        (any(src) || wide(src)) && (any(dst) || wide(dst)) && !(deep(dst) && deep_bits(dst) == 16)
+        (any(src) || wide(src) || src == Ya8) && (any(dst) || wide(dst)) && !(deep(dst) && deep_bits(dst) == 16)
     }
 
     /// Prepare the conversion. `None`: a format this module does not handle, or a
@@ -393,7 +405,7 @@ impl Scaler {
         }
         let (sd, dd) = (sf.desc(), df.desc());
         let (s_rgb, d_rgb) = (sf.is_rgb(), df.is_rgb());
-        let (s_gray, d_gray) = (sf == PixelFormat::Gray8, df == PixelFormat::Gray8);
+        let (s_gray, d_gray) = (sf.is_gray(), df.is_gray());
         let s_packed = rgb8_layout(sf);
         // RGB stands for limited-range BT.601 between its two conversions; gray is full range
         let (mut sc, mut dc) = (sc, dc);
@@ -414,7 +426,11 @@ impl Scaler {
         }
         // reducing RGB to half the width or less (and `fast_bilinear` at any size): the
         // chroma of two pixels at a time (never with an odd width)
-        if s_rgb && sw % 2 == 0 && ((dw >> dcw) <= (sw >> 1) || p.kernel == Kernel::FastBilinear) {
+        if s_rgb
+            && deep_planar(sf).is_none()
+            && sw % 2 == 0
+            && ((dw >> dcw) <= (sw >> 1) || p.kernel == Kernel::FastBilinear)
+        {
             scw = 1;
         }
         let up = |n: usize, s: u32| (n + (1 << s) - 1) >> s;
@@ -485,6 +501,11 @@ impl Scaler {
                 half,
             };
             [part(0, 16, false), part(1, 128, scw == 1), part(2, 128, scw == 1)]
+        } else if let Some(bits) = deep_planar(sf) {
+            alpha = sd.alpha.then_some(Source::DeepAlpha { bits });
+            let w = rgb_weights(&dc);
+            let part = |i: usize, base: i32, half| Source::RgbPlanes { bits, w: w[i], base, half };
+            [part(0, 16, false), part(1, 128, scw == 1), part(2, 128, scw == 1)]
         } else if s_rgb {
             let (r, g, b, a, step) = match s_packed {
                 Some((r, g, b, a, bpp)) => ((0, r), (0, g), (0, b), a.map(|a| (0, a)), bpp),
@@ -503,6 +524,8 @@ impl Scaler {
             if sf == PixelFormat::P010le {
                 let high = |plane, step, at| Source::Deep { plane, step, at, down: 16 - bits };
                 [high(0, 1, 0), high(1, 2, 0), high(1, 2, 1)]
+            } else if s_gray {
+                [words(0, 1, 0), Source::Neutral, Source::Neutral]
             } else {
                 alpha = sd.alpha.then_some(words(3, 1, 0));
                 [words(0, 1, 0), words(1, 1, 0), words(2, 1, 0)]
@@ -514,6 +537,10 @@ impl Scaler {
                 PixelFormat::Yuyv422 => [bytes(0, 2, 0), bytes(0, 4, 1), bytes(0, 4, 3)],
                 PixelFormat::Uyvy422 => [bytes(0, 2, 1), bytes(0, 4, 0), bytes(0, 4, 2)],
                 PixelFormat::Gray8 => [bytes(0, 1, 0), Source::Neutral, Source::Neutral],
+                PixelFormat::Ya8 => {
+                    alpha = Some(bytes(0, 2, 1));
+                    [bytes(0, 2, 0), Source::Neutral, Source::Neutral]
+                }
                 _ => {
                     alpha = sd.alpha.then_some(bytes(3, 1, 0));
                     [bytes(0, 1, 0), bytes(1, 1, 0), bytes(2, 1, 0)]
@@ -557,12 +584,12 @@ impl Scaler {
 
         let plane = |plane, comp| Sink::Plane { plane, comp };
         let sinks = match df {
-            PixelFormat::Gray8 => vec![plane(0, 0)],
+            PixelFormat::Gray8 | PixelFormat::Gray10le | PixelFormat::Gray12le => vec![plane(0, 0)],
             PixelFormat::Nv12 | PixelFormat::P010le => vec![plane(0, 0), Sink::Pair { plane: 1, comps: [1, 2] }],
             PixelFormat::Nv21 => vec![plane(0, 0), Sink::Pair { plane: 1, comps: [2, 1] }],
             PixelFormat::Yuyv422 => vec![Sink::Yuv422 { y: 0, u: 1, v: 3 }],
             PixelFormat::Uyvy422 => vec![Sink::Yuv422 { y: 1, u: 0, v: 2 }],
-            PixelFormat::Gbrp | PixelFormat::Gbrap => vec![Sink::Planar { alpha: dd.alpha }],
+            _ if dd.kind == PixelKind::PlanarRgb => vec![Sink::Planar { alpha: dd.alpha }],
             _ => match rgb8_layout(df) {
                 _ if rgb16(df).is_some() => vec![Sink::Packed16 { step: 3 + dd.alpha as usize }],
                 Some((r, g, b, a, bpp)) => vec![Sink::Packed { r, g, b, a, bpp }],
@@ -575,7 +602,7 @@ impl Scaler {
             sinks.splice(1..3, [Sink::Chroma]);
         }
         // eight bits of more are dithered, except for RGB
-        let dither = words.is_some_and(|b| b != 14) && !deep(df) && !d_rgb;
+        let dither = (words.is_some_and(|b| b != 14) || deep_planar(sf).is_some()) && !deep(df) && !d_rgb;
         Some(Scaler { src: (sf, sw, sh), dst: (df, dw, dh), comps, sinks, to_rgb: ToRgb::new(&sc, full), dither })
     }
 
@@ -787,6 +814,10 @@ impl Scaler {
                     });
                 }
                 Sink::Packed16 { .. } => {}
+                Sink::Planar { alpha } if deep_planar(self.dst.0).is_some() => {
+                    self.prepare_all(tier, src, id, y, rings, bytes, words);
+                    self.deep_rgb_row(tier, y, rings, r, alpha, &mut t.out);
+                }
                 Sink::Planar { alpha } => {
                     self.prepare_all(tier, src, id, y, rings, bytes, words);
                     let out = &mut t.out;
@@ -797,6 +828,61 @@ impl Scaler {
                     });
                 }
             }
+        }
+    }
+
+    /// Row `r` of the band, output row `y`, of planar RGB with more than eight bits: the
+    /// arithmetic of [`Scaler::rgb_row`] with fewer bits dropped at the end.
+    fn deep_rgb_row(
+        &self,
+        tier: cpu::Tier,
+        y: usize,
+        rings: &[Ring; 4],
+        r: usize,
+        alpha: bool,
+        out: &mut [(&mut [u8], usize)],
+    ) {
+        let k = &self.to_rgb;
+        let bits = deep_planar(self.dst.0).unwrap_or(8);
+        let taps: [Rows<'_>; 3] = std::array::from_fn(|i| self.comps[i].taps(tier, y, &rings[i]));
+        let clip = |v: i32| (v.clamp(0, (1 << 30) - 1) >> (30 - bits)) as u16;
+        let (mut yy, mut uu, mut vv) = ([0i32; BLOCK], [0i32; BLOCK], [0i32; BLOCK]);
+        for x in (0..self.dst.1).step_by(BLOCK) {
+            let n = BLOCK.min(self.dst.1 - x);
+            taps[0].from(x).v32(tier, 1 << 9, 10, &mut yy[..n]);
+            taps[1].from(x).v32(tier, (1 << 9) - (128 << 19), 10, &mut uu[..n]);
+            taps[2].from(x).v32(tier, (1 << 9) - (128 << 19), 10, &mut vv[..n]);
+            for i in 0..n {
+                let l = (yy[i] - (k.y_offset << 9)).wrapping_mul(k.cy).wrapping_add(1 << (29 - bits));
+                let (u, v) = (uu[i], vv[i]);
+                let rgb = [
+                    clip(l.wrapping_add(v.wrapping_mul(k.gv)).wrapping_add(u.wrapping_mul(k.gu))),
+                    clip(l.wrapping_add(u.wrapping_mul(k.bu))),
+                    clip(l.wrapping_add(v.wrapping_mul(k.rv))),
+                ];
+                for ((data, stride), v) in out.iter_mut().zip(rgb) {
+                    data[r * *stride + 2 * (x + i)..][..2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        if !alpha {
+            return;
+        }
+        let Some((data, stride)) = out.get_mut(3) else { return };
+        let row = &mut data[r * *stride..][..2 * self.dst.1];
+        match self.comps.get(3) {
+            Some(c) => {
+                // (rounded like ten bits, whatever the depth)
+                let t = c.taps(tier, y, &rings[3]);
+                for x in (0..c.dw).step_by(BLOCK) {
+                    let n = BLOCK.min(c.dw - x);
+                    t.from(x).v32(tier, 1 << 18, 27 - bits, &mut yy[..n]);
+                    for (o, v) in row[2 * x..].chunks_exact_mut(2).zip(&yy[..n]) {
+                        o.copy_from_slice(&((*v).clamp(0, (1 << bits) - 1) as u16).to_le_bytes());
+                    }
+                }
+            }
+            None => row.chunks_exact_mut(2).for_each(|o| o.copy_from_slice(&((1u16 << bits) - 1).to_le_bytes())),
         }
     }
 
@@ -1237,7 +1323,14 @@ impl Component {
         let n = self.sw;
         words.resize(n.max(words.len()), 0);
         match self.source {
-            Source::Neutral => words[..n].fill(128),
+            Source::Neutral => {
+                let mid = match &*self.h {
+                    HPass::Words(_, 16) => 0,
+                    HPass::Words(_, bits) => 1 << (bits - 1),
+                    _ => 128,
+                };
+                words[..n].fill(mid);
+            }
             Source::Bytes { plane, step, at } => {
                 for (o, s) in words[..n].iter_mut().zip(line(plane)[at..].iter().step_by(step)) {
                     *o = *s as i16;
@@ -1273,6 +1366,27 @@ impl Component {
                     for (o, p) in words[..n].iter_mut().zip(px.chunks(2 * step)) {
                         *o = put([0, 1, 2].map(|i| get(p, i)));
                     }
+                }
+            }
+            Source::RgbPlanes { bits, w, base, half } => {
+                let w = w.map(|w| w as i64);
+                let planes = [line(2), line(0), line(1)];
+                let get = |x: usize| planes.map(|p| u16::from_le_bytes([p[2 * x], p[2 * x + 1]]) as i64);
+                let down = bits + 1;
+                let add = ((base as i64) << (7 + bits)) + (1 << bits);
+                for (x, o) in words[..n].iter_mut().enumerate() {
+                    let sum = |p: [i64; 3]| p[0] * w[0] + p[1] * w[1] + p[2] * w[2];
+                    *o = if half {
+                        let (a, b) = (get(2 * x), get((2 * x + 1).min(src.width - 1)));
+                        (sum(a) + sum(b) + 2 * add) >> (down + 1)
+                    } else {
+                        (sum(get(x)) + add) >> down
+                    } as i16;
+                }
+            }
+            Source::DeepAlpha { bits } => {
+                for (o, s) in words[..n].iter_mut().zip(line(3).chunks_exact(2)) {
+                    *o = (u16::from_le_bytes([s[0], s[1]]) << (14 - bits)) as i16;
                 }
             }
             Source::Alpha { at, step } => {

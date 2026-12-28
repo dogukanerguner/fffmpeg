@@ -189,6 +189,10 @@ pub fn apply(
             estimated(media, d, "aac");
         }
         "wav" => wav(media),
+        "g722" => {
+            media.format.start_time = None;
+            media.streams.iter_mut().for_each(|s| s.start_pts = None);
+        }
         "flac" => {
             for s in &mut media.streams {
                 if s.codec_id == CodecId::Flac {
@@ -549,6 +553,10 @@ fn aac(media: &mut Media, scan: Option<&Scan>) {
 fn wav(media: &mut Media) {
     for s in &mut media.streams {
         s.start_pts = None;
+        if s.codec_id == CodecId::AdpcmG722 {
+            // what the header says: a byte per sample
+            s.bit_rate = Some(s.sample_rate as i64 * 8);
+        }
     }
 }
 

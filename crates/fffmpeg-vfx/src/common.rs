@@ -22,6 +22,10 @@ pub const YUV8: &[PixelFormat] = &[
 ];
 /// 8-bit planar YUV with alpha.
 pub const YUVA8: &[PixelFormat] = &[PixelFormat::Yuva420p, PixelFormat::Yuva422p, PixelFormat::Yuva444p];
+/// 10-bit planar YUV.
+pub const YUV10: &[PixelFormat] = &[PixelFormat::Yuv420p10le, PixelFormat::Yuv422p10le, PixelFormat::Yuv444p10le];
+/// 12-bit planar YUV.
+pub const YUV12: &[PixelFormat] = &[PixelFormat::Yuv420p12le, PixelFormat::Yuv422p12le, PixelFormat::Yuv444p12le];
 /// 8-bit packed RGB (with and without alpha).
 pub const RGB8: &[PixelFormat] = &[
     PixelFormat::Rgb24,
@@ -33,6 +37,10 @@ pub const RGB8: &[PixelFormat] = &[
 ];
 /// 8-bit planar RGB.
 pub const GBR8: &[PixelFormat] = &[PixelFormat::Gbrp, PixelFormat::Gbrap];
+pub const YUVA10: &[PixelFormat] = &[PixelFormat::Yuva420p10le, PixelFormat::Yuva422p10le, PixelFormat::Yuva444p10le];
+pub const GRAY_DEEP: &[PixelFormat] = &[PixelFormat::Gray10le, PixelFormat::Gray12le];
+pub const GBR_DEEP: &[PixelFormat] =
+    &[PixelFormat::Gbrp10le, PixelFormat::Gbrap10le, PixelFormat::Gbrp12le, PixelFormat::Gbrap12le];
 
 /// Concatenate format groups into the `Vec` that `accepted_pix_fmts` wants.
 pub fn fmts(groups: &[&[PixelFormat]]) -> Vec<PixelFormat> {
@@ -48,6 +56,11 @@ pub fn yuv8_gray() -> Vec<PixelFormat> {
 /// planar YUV(A), gray, GBR(A)P. Plane-wise filters (blur, median, ...) accept these.
 pub fn planar8() -> Vec<PixelFormat> {
     fmts(&[YUV8, YUVA8, &[PixelFormat::Gray8], GBR8])
+}
+
+/// [`planar8`] and the same with 10 and 12 bits.
+pub fn planar() -> Vec<PixelFormat> {
+    fmts(&[&planar8(), YUV10, YUV12, YUVA10, GRAY_DEEP, GBR_DEEP])
 }
 
 /// (width, height) of plane `p` of a `w`×`h` picture.
@@ -228,6 +241,134 @@ pub fn frame_time(f: &VideoFrame) -> f64 {
     }
 }
 
+/// How a sample is stored: one byte, or two in little-endian order. Lets one loop work on
+/// both (see [`by_depth`](crate::common::by_depth)).
+pub trait Sample: Copy + Default + Send + Sync + 'static {
+    fn get(self) -> i32;
+    /// The low bits of `v`: clamp before.
+    fn put(v: i32) -> Self;
+    /// (All but 16-bit samples fit.)
+    fn get16(self) -> i16;
+    /// The average, rounded down.
+    fn mean(self, o: Self) -> Self;
+    /// The distance.
+    fn dist(self, o: Self) -> i16;
+    fn row(r: &[u8]) -> &[Self];
+    fn row_mut(r: &mut [u8]) -> &mut [Self];
+    /// The first `w` samples of row `y`.
+    #[inline(always)]
+    fn line(p: &Plane, y: usize, w: usize) -> &[Self] {
+        &Self::row(&p.data[y * p.stride..])[..w]
+    }
+}
+
+impl Sample for u8 {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        self as i32
+    }
+    #[inline(always)]
+    fn put(v: i32) -> u8 {
+        v as u8
+    }
+    #[inline(always)]
+    fn get16(self) -> i16 {
+        self as i16
+    }
+    #[inline(always)]
+    fn mean(self, o: u8) -> u8 {
+        ((self as u16 + o as u16) >> 1) as u8
+    }
+    #[inline(always)]
+    fn dist(self, o: u8) -> i16 {
+        self.abs_diff(o) as i16
+    }
+    #[inline(always)]
+    fn row(r: &[u8]) -> &[u8] {
+        r
+    }
+    #[inline(always)]
+    fn row_mut(r: &mut [u8]) -> &mut [u8] {
+        r
+    }
+}
+
+impl Sample for [u8; 2] {
+    #[inline(always)]
+    fn get(self) -> i32 {
+        u16::from_le_bytes(self) as i32
+    }
+    #[inline(always)]
+    fn put(v: i32) -> [u8; 2] {
+        (v as u16).to_le_bytes()
+    }
+    #[inline(always)]
+    fn get16(self) -> i16 {
+        i16::from_le_bytes(self)
+    }
+    #[inline(always)]
+    fn mean(self, o: [u8; 2]) -> [u8; 2] {
+        Self::put((self.get() + o.get()) >> 1)
+    }
+    #[inline(always)]
+    fn dist(self, o: [u8; 2]) -> i16 {
+        u16::from_le_bytes(self).abs_diff(u16::from_le_bytes(o)) as i16
+    }
+    #[inline(always)]
+    fn row(r: &[u8]) -> &[[u8; 2]] {
+        r.as_chunks().0
+    }
+    #[inline(always)]
+    fn row_mut(r: &mut [u8]) -> &mut [[u8; 2]] {
+        r.as_chunks_mut().0
+    }
+}
+
+/// Evaluate an expression with `T` as the [`Sample`] type of a pixel format.
+macro_rules! by_depth {
+    ($format:expr, $t:ident => $body:expr) => {
+        if $format.desc().depth > 8 {
+            type $t = [u8; 2];
+            $body
+        } else {
+            type $t = u8;
+            $body
+        }
+    };
+}
+pub(crate) use by_depth;
+
+/// The largest sample value of a format.
+pub fn peak(fmt: PixelFormat) -> i32 {
+    (1 << fmt.desc().depth) - 1
+}
+
+/// The samples of a plane without padding, whatever their size (`deep`: two bytes each).
+pub fn samples(p: &Plane, w: usize, h: usize, deep: bool) -> Vec<u16> {
+    let mut v = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let line = &p.data[y * p.stride..];
+        if deep {
+            v.extend(line[..2 * w].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+        } else {
+            v.extend(line[..w].iter().map(|b| *b as u16));
+        }
+    }
+    v
+}
+
+/// Write what [`samples`] read.
+pub fn store(p: &mut Plane, w: usize, h: usize, deep: bool, v: &[u16]) {
+    for (y, src) in v.chunks_exact(w.max(1)).take(h).enumerate() {
+        let line = &mut p.data[y * p.stride..];
+        if deep {
+            line[..2 * w].chunks_exact_mut(2).zip(src).for_each(|(d, s)| d.copy_from_slice(&s.to_le_bytes()));
+        } else {
+            line[..w].iter_mut().zip(src).for_each(|(d, s)| *d = *s as u8);
+        }
+    }
+}
+
 /// A new frame with the same geometry, format and properties as `src` (pixels zeroed).
 pub fn like(src: &VideoFrame) -> VideoFrame {
     like_fmt(src, src.format)
@@ -343,6 +484,34 @@ pub fn apply_lut(plane: &mut Plane, w: usize, h: usize, lut: &[u8; 256]) {
             *v = lut[*v as usize];
         }
     });
+}
+
+/// Replace the samples of the first `h` rows with those of a table that has an entry for
+/// every value of the format's depth (larger samples use the last one).
+pub fn apply_table(plane: &mut Plane, w: usize, h: usize, deep: bool, lut: &[u16]) {
+    let last = lut.len().saturating_sub(1);
+    if deep {
+        par_rows(plane, h, |_, row| {
+            for v in &mut <[u8; 2]>::row_mut(row)[..w] {
+                *v = lut[(u16::from_le_bytes(*v) as usize).min(last)].to_le_bytes();
+            }
+        });
+    } else {
+        par_rows(plane, h, |_, row| {
+            for v in &mut row[..w] {
+                *v = lut[(*v as usize).min(last)] as u8;
+            }
+        });
+    }
+}
+
+/// Set every sample of a plane to `v`.
+pub fn fill_plane(plane: &mut Plane, w: usize, h: usize, deep: bool, v: i32) {
+    if deep {
+        par_rows(plane, h, |_, row| <[u8; 2]>::row_mut(row)[..w].fill(Sample::put(v)));
+    } else {
+        par_rows(plane, h, |_, row| row[..w].fill(v as u8));
+    }
 }
 
 #[inline(always)]

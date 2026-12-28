@@ -41,7 +41,7 @@ fn make(o: &Options) -> Result<Box<dyn Filter>> {
 
 impl VideoFilter for Median {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         // Like ffmpeg, the radii are limited by the smallest plane and shared by all planes.
@@ -54,7 +54,9 @@ impl VideoFilter for Median {
         // Rank of the output sample inside the sorted window.
         let half = 2 * rx * ry + rx + ry;
         let rank = ((half as f32 * 2.0 * self.percentile) as usize).min(2 * half);
-        if rx > 0 || ry > 0 {
+        if (rx > 0 || ry > 0) && common::peak(fmt) > 255 {
+            super::map_deep(&mut frame, self.planes, |_, w, h, src| median_deep(src, w, h, rx, ry, rank));
+        } else if rx > 0 || ry > 0 {
             map_planes(&mut frame, self.planes, &mut self.pool, |_, w, h, src, dst| {
                 if rx == 1 && ry == 1 && rank == 4 {
                     median3x3(src, dst, w, h);
@@ -173,6 +175,47 @@ fn scan16(h: &[u16; 16], rank: usize, mut acc: usize) -> (usize, usize) {
         i += 1;
     }
     (i, acc)
+}
+
+/// Any window for samples of up to twelve bits: a histogram in two levels of 64 bins that
+/// moves along the row.
+fn median_deep(src: &[u16], w: usize, h: usize, rx: usize, ry: usize, rank: usize) -> Vec<u16> {
+    let mut dst = vec![0u16; w * h];
+    dst.par_chunks_mut(w).enumerate().for_each_init(
+        || (vec![0u32; 64], vec![0u32; 4096]),
+        |(coarse, fine), (y, row)| {
+            coarse.fill(0);
+            fine.fill(0);
+            let lines: Vec<&[u16]> =
+                (0..=2 * ry).map(|k| &src[clamp_idx((y + k) as isize - ry as isize, h) * w..][..w]).collect();
+            let column = |coarse: &mut [u32], fine: &mut [u32], x: isize, add: bool| {
+                for l in &lines {
+                    let v = l[clamp_idx(x, w)].min(4095) as usize;
+                    let d = if add { 1 } else { u32::MAX };
+                    coarse[v >> 6] = coarse[v >> 6].wrapping_add(d);
+                    fine[v] = fine[v].wrapping_add(d);
+                }
+            };
+            let r = rx as isize;
+            (-r..=r).for_each(|x| column(coarse, fine, x, true));
+            for (x, d) in row.iter_mut().enumerate() {
+                let (mut below, mut c) = (0usize, 0usize);
+                while c < 63 && below + coarse[c] as usize <= rank {
+                    below += coarse[c] as usize;
+                    c += 1;
+                }
+                let mut v = c << 6;
+                while v & 63 != 63 && below + fine[v] as usize <= rank {
+                    below += fine[v] as usize;
+                    v += 1;
+                }
+                *d = v as u16;
+                column(coarse, fine, x as isize - r, false);
+                column(coarse, fine, x as isize + r + 1, true);
+            }
+        },
+    );
+    dst
 }
 
 fn median_hist(src: &Plane, dst: &mut Plane, w: usize, h: usize, rx: usize, ry: usize, rank: usize) {

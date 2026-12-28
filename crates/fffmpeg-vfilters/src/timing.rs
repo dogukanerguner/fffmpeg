@@ -1128,11 +1128,11 @@ pub fn make_thumbnail(o: &Options) -> Result<Box<dyn Filter>> {
 
 /// Histogram of a frame the way ffmpeg's thumbnail builds it: one set of bins per colour
 /// component (R, G, B of packed RGB; every plane of planar formats, alpha included), with
-/// `1 << depth` bins each.
+/// 256 bins each: of deeper samples the highest eight bits count.
 fn histogram(f: &VideoFrame) -> Vec<u32> {
     let d = f.format.desc();
-    let depth = (d.depth as usize).clamp(8, 16);
-    let nbins = 1usize << depth;
+    let down = (d.depth as u32).clamp(8, 16) - 8;
+    let nbins = 256;
     if d.kind == fffmpeg_core::PixelKind::PackedRgb && d.depth == 8 {
         let bpp = f.format.plane_row_bytes(0, 1).max(3);
         // Byte offsets of R, G, B inside a pixel.
@@ -1167,7 +1167,7 @@ fn histogram(f: &VideoFrame) -> Vec<u32> {
             let Some(row) = pl.data.get(y * pl.stride..y * pl.stride + rb) else { break };
             if wide {
                 for c in row.chunks_exact(2) {
-                    bins[(u16::from_le_bytes([c[0], c[1]]) as usize) & (nbins - 1)] += 1;
+                    bins[(u16::from_le_bytes([c[0], c[1]]) >> down) as usize & (nbins - 1)] += 1;
                 }
             } else {
                 for &b in row {

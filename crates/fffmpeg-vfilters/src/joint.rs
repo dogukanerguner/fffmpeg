@@ -192,6 +192,15 @@ fn bytes8() -> Vec<PixelFormat> {
     util::byte_formats().into_iter().filter(|f| f.desc().depth == 8 && f.plane_row_bytes(0, 8) == 8).collect()
 }
 
+/// Planar formats with 10 or 12 bits per sample.
+fn words() -> impl Iterator<Item = PixelFormat> {
+    use fffmpeg_core::PixelKind::*;
+    PixelFormat::ALL.iter().copied().filter(|f| {
+        let d = f.desc();
+        matches!(d.kind, PlanarYuv | PlanarRgb | Gray) && !(d.kind == Gray && d.alpha) && matches!(d.depth, 10 | 12)
+    })
+}
+
 fn count(o: &Options, names: &[&str], max: i64) -> Result<usize> {
     let n = util::get_i64(o, names, 2)?;
     if !(2..=max).contains(&n) {
@@ -214,12 +223,33 @@ impl Joint for Mix {
         use PixelFormat::*;
         let mut v = bytes8();
         v.extend([Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr]);
+        v.extend(words());
         Some(v)
     }
     fn join(&mut self, set: &[&VideoFrame], out: &mut Vec<(usize, VideoFrame)>) -> Result<()> {
         let mut o = set[0].clone();
+        let deep = o.format.desc().depth > 8;
+        let peak = ((1u32 << o.format.desc().depth) - 1) as f32;
         for p in 0..o.format.desc().planes as usize {
             if self.planes >> p & 1 == 0 {
+                continue;
+            }
+            if deep {
+                let (w, h) = (o.format.plane_width(p, o.width), o.format.plane_height(p, o.height));
+                let mut acc = vec![0f32; w];
+                for y in 0..h {
+                    acc.fill(0.0);
+                    for (f, k) in set.iter().zip(&self.weights) {
+                        for (a, v) in acc.iter_mut().zip(f.planes[p].row(y).chunks_exact(2)) {
+                            *a += u16::from_le_bytes([v[0], v[1]]) as f32 * k;
+                        }
+                    }
+                    let stride = o.planes[p].stride;
+                    for (d, a) in o.planes[p].data[y * stride..][..2 * w].chunks_exact_mut(2).zip(&acc) {
+                        let v = (a * self.scale).round_ties_even().clamp(0.0, peak) as u16;
+                        d.copy_from_slice(&v.to_le_bytes());
+                    }
+                }
                 continue;
             }
             let (w, h) = (o.format.plane_row_bytes(p, o.width), o.format.plane_height(p, o.height));
@@ -344,6 +374,11 @@ struct Lut2 {
     exprs: [Expr; 4],
     /// One table of 256 x 256 results for each component.
     tables: Vec<Vec<u8>>,
+    /// With more bits: the result plus one for each pair that has come up, 0 for the others.
+    deep: Vec<Vec<u16>>,
+    /// `d`, 0 = not given.
+    depth: u8,
+    size: (f64, f64),
 }
 
 const LUT2_VARS: &[&str] = &["w", "h", "x", "y", "bdx", "bdy"];
@@ -351,20 +386,56 @@ const LUT2_VARS: &[&str] = &["w", "h", "x", "y", "bdx", "bdy"];
 pub fn make_lut2(o: &Options) -> Result<Box<dyn Filter>> {
     let expr = |name: &str| Expr::parse(get(o, &[name]).unwrap_or("x"), LUT2_VARS);
     let exprs = [expr("c0")?, expr("c1")?, expr("c2")?, expr("c3")?];
-    if !matches!(get(o, &["d"]), None | Some("0" | "8")) {
-        return Err(Error::unsupported("lut2: only 8-bit output is supported"));
+    let depth = util::get_i64(o, &["d"], 0)?;
+    if !(0..=16).contains(&depth) {
+        return Err(Error::arg("lut2: d is out of range [0 - 16]"));
     }
     let until = if util::get_bool(o, &["shortest"], false) { Until::Shortest } else { Until::Longest };
-    Ok(joined(Lut2 { exprs, tables: Vec::new() }, 2, until))
+    Ok(joined(Lut2 { exprs, tables: Vec::new(), deep: Vec::new(), depth: depth as u8, size: (0.0, 0.0) }, 2, until))
+}
+
+impl Lut2 {
+    /// Plane `p` of a picture with more than eight bits per sample.
+    fn words(&mut self, p: usize, o: &mut VideoFrame, other: &VideoFrame) {
+        let bits = o.format.desc().depth as u32;
+        let peak = (1usize << bits) - 1;
+        let (w, h) = (o.format.plane_width(p, o.width), o.format.plane_height(p, o.height));
+        let (e, t) = (&self.exprs[p], &mut self.deep[p]);
+        let stride = o.planes[p].stride;
+        for y in 0..h {
+            let b = other.planes[p].row(y).chunks_exact(2);
+            for (d, b) in o.planes[p].data[y * stride..][..2 * w].chunks_exact_mut(2).zip(b) {
+                let (x, y) = (u16::from_le_bytes([d[0], d[1]]), u16::from_le_bytes([b[0], b[1]]));
+                let (x, y) = (x as usize & peak, y as usize & peak);
+                let known = &mut t[x | y << bits];
+                if *known == 0 {
+                    let v = e.eval(&[self.size.0, self.size.1, x as f64, y as f64, bits as f64, bits as f64]) as i64;
+                    *known = if v < 0 { peak } else { (v as usize).min(peak) } as u16 + 1;
+                }
+                d.copy_from_slice(&(*known - 1).to_le_bytes());
+            }
+        }
+    }
 }
 
 impl Joint for Lut2 {
     const NAME: &'static str = "lut2";
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(bytes8())
+        let mut v = bytes8();
+        v.extend(words());
+        Some(v)
     }
     fn configure(&mut self, inputs: &[LinkInfo], out: Vec<LinkInfo>) -> Result<Vec<LinkInfo>> {
         let (w, h) = (inputs[0].width as f64, inputs[0].height as f64);
+        let depth = inputs[0].pix_fmt.desc().depth;
+        if self.depth != 0 && self.depth != depth {
+            return Err(Error::unsupported("lut2: the output has as many bits as the input"));
+        }
+        self.size = (w, h);
+        if depth > 8 {
+            self.deep = (0..inputs[0].pix_fmt.desc().planes).map(|_| vec![0; 1 << (2 * depth)]).collect();
+            return Ok(out);
+        }
         self.tables = self
             .exprs
             .iter()
@@ -388,6 +459,10 @@ impl Joint for Lut2 {
     fn join(&mut self, set: &[&VideoFrame], out: &mut Vec<(usize, VideoFrame)>) -> Result<()> {
         let mut o = set[0].clone();
         for p in 0..o.format.desc().planes as usize {
+            if o.format.desc().depth > 8 {
+                self.words(p, &mut o, set[1]);
+                continue;
+            }
             // (by plane: `c0` is green)
             let t = &self.tables[p];
             let (w, h) = (o.format.plane_width(p, o.width), o.format.plane_height(p, o.height));

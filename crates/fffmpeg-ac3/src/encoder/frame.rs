@@ -1,4 +1,4 @@
-//! One AC-3 syncframe: transform, coupling, rematrixing, exponent strategies, bit
+//! One AC-3 or E-AC-3 syncframe: transform, coupling, rematrixing, exponent strategies, bit
 //! allocation and packing. A frame depends on nothing but its samples, so that frames
 //! can be encoded in parallel.
 use super::bitwriter::{BitWriter, Sink};
@@ -6,6 +6,7 @@ use crate::bitalloc::{calc_mask, calc_psd, BitAllocParams, Dba};
 use crate::header::crc16;
 use crate::mdct::Mdct;
 use crate::tables::*;
+use fffmpeg_core::{Error, Result};
 
 /// Samples per channel of a syncframe.
 pub const FRAME_SIZE: usize = 1536;
@@ -34,6 +35,8 @@ pub struct Metadata {
     pub xbsi1: Option<[u8; 5]>,
     /// `dsurexmod`, `dheadphonmod`, `adconvtyp`.
     pub xbsi2: Option<[u8; 3]>,
+    /// E-AC-3: whether the informational metadata is sent at all.
+    pub info: bool,
 }
 
 pub struct FrameConfig {
@@ -50,6 +53,8 @@ pub struct FrameConfig {
     /// `(cplbegf, cplendf)`.
     pub coupling: Option<(usize, usize)>,
     pub meta: Metadata,
+    /// Bit rate in bit/s of an E-AC-3 stream; `None` for AC-3.
+    pub eac3: Option<u64>,
 }
 
 impl FrameConfig {
@@ -60,6 +65,13 @@ impl FrameConfig {
     /// Size in 16-bit words of frame number `index`. At 44.1 kHz it varies between two
     /// values so that the average rate is exact.
     pub fn frame_words(&self, index: u64) -> usize {
+        if let Some(rate) = self.eac3 {
+            // rate * 96 / sample rate words on average: rounded down in the first frame,
+            // then up whenever the stream is behind
+            let (num, den) = (rate * 96, SAMPLE_RATES[self.sr_code] as u64);
+            let total = |n: u64| if n == 0 { 0 } else { (n * num - num % den).div_ceil(den) };
+            return (total(index + 1) - total(index)) as usize;
+        }
         let kbps = BITRATES[self.rate_index] as u64;
         match self.sr_code {
             0 => 2 * kbps as usize,
@@ -278,7 +290,7 @@ impl FrameEncoder {
 
     /// Encode frame number `index`. `x` holds the channels of the input, each with
     /// [`OVERLAP`] samples of the past and [`FRAME_SIZE`] new ones.
-    pub fn encode(&mut self, cfg: &FrameConfig, x: &[&[f32]], index: u64) -> Vec<u8> {
+    pub fn encode(&mut self, cfg: &FrameConfig, x: &[&[f32]], index: u64) -> Result<Vec<u8>> {
         let words = cfg.frame_words(index);
         self.ba_codes = BA;
         self.ba = BitAllocParams {
@@ -320,12 +332,15 @@ impl FrameEncoder {
         }
         if self.side_bits(cfg) > budget {
             self.economize(cfg, budget);
+            if self.side_bits(cfg) > budget {
+                return Err(Error::arg("bit allocation failed, try increasing the bit rate"));
+            }
         }
         self.allocate(cfg, budget, false);
         let mut out = vec![0u8; words * 2];
         loop {
             match self.write(cfg, words, &mut out) {
-                true => return out,
+                true => return Ok(out),
                 // The first two blocks have to end within the first 5/8 of the frame.
                 false => {
                     self.snr = (self.snr - 8).max(0);
@@ -809,6 +824,9 @@ impl FrameEncoder {
 
     fn write_header(&self, cfg: &FrameConfig, w: &mut impl Sink, words: usize) {
         let m = &cfg.meta;
+        if cfg.eac3.is_some() {
+            return self.write_eac3_header(cfg, w, words);
+        }
         w.put(16, 0x0b77);
         w.put(16, 0);
         w.put(2, cfg.sr_code as u32);
@@ -855,6 +873,129 @@ impl FrameEncoder {
         w.flag(false); // addbsie
     }
 
+    /// `syncinfo`, `bsi` and `audfrm` of an independent substream with six blocks.
+    fn write_eac3_header(&self, cfg: &FrameConfig, w: &mut impl Sink, words: usize) {
+        let m = &cfg.meta;
+        w.put(16, 0x0b77);
+        w.put(2, 0); // strmtyp: independent
+        w.put(3, 0); // substreamid
+        w.put(11, words.saturating_sub(1) as u32);
+        w.put(2, cfg.sr_code as u32);
+        w.put(2, 3); // numblkscod: six
+        w.put(3, cfg.acmod as u32);
+        w.flag(cfg.lfe);
+        w.put(5, 16); // bsid
+        w.put(5, m.dialnorm as u32);
+        w.flag(false); // compre
+        let (center, surround) = (cfg.acmod & 1 != 0 && cfg.acmod > 2, cfg.acmod & 4 != 0);
+        w.flag(m.xbsi1.is_some());
+        if let Some([mode, ltrt_center, ltrt_surround, loro_center, loro_surround]) = m.xbsi1 {
+            if cfg.acmod > 2 {
+                w.put(2, mode as u32);
+            }
+            if center {
+                w.put(3, ltrt_center as u32);
+                w.put(3, loro_center as u32);
+            }
+            if surround {
+                w.put(3, ltrt_surround as u32);
+                w.put(3, loro_surround as u32);
+            }
+            if cfg.lfe {
+                w.flag(false); // lfemixlevcode
+            }
+            w.flag(false); // pgmscle
+            w.flag(false); // extpgmscle
+            w.put(2, 0); // mixdef
+            if cfg.acmod < 2 {
+                w.flag(false); // paninfoe
+            }
+            w.flag(false); // frmmixcfginfoe
+        }
+        w.flag(m.info);
+        if m.info {
+            w.put(3, 0); // bsmod: complete main
+            w.flag(m.copyright);
+            w.flag(m.original);
+            let [ex, headphone, adc] = m.xbsi2.unwrap_or_default();
+            if cfg.acmod == 2 {
+                w.put(2, m.dsur_mode as u32);
+                w.put(2, headphone as u32);
+            }
+            if cfg.acmod >= 6 {
+                w.put(2, ex as u32);
+            }
+            w.flag(m.production.is_some());
+            if let Some((level, room)) = m.production {
+                w.put(5, level as u32);
+                w.put(2, room as u32);
+                w.flag(adc != 0);
+            }
+            w.flag(false); // sourcefscod
+        }
+        w.flag(false); // addbsie
+
+        // audfrm
+        let c = &self.cpl;
+        let first = !c.on as usize;
+        let strategies = |ch: usize| {
+            let mut s = [REUSE; BLOCKS];
+            for r in &self.runs[ch] {
+                s[r.first] = r.strategy;
+            }
+            s
+        };
+        let frame_code = |ch: usize| FRAME_EXP_STRATEGY.iter().position(|f| *f == strategies(ch));
+        let per_block = (first..=cfg.fbw).any(|ch| frame_code(ch).is_none());
+        w.flag(per_block); // expstre
+        w.flag(false); // ahte
+        w.put(2, 0); // snroffststr: one offset per frame
+        w.flag(false); // transproce
+        w.flag(self.any_short(cfg)); // blkswe
+        w.flag(self.any_short(cfg)); // dithflage
+        w.flag(true); // bamode
+        w.flag(false); // frmfgaincode
+        w.flag(false); // dbaflde
+        w.flag(false); // skipflde
+        w.flag(false); // spxattene
+        if cfg.acmod > 1 {
+            w.flag(c.on);
+            for _ in 1..BLOCKS {
+                w.flag(false); // cplstre
+            }
+        }
+        if per_block {
+            for blk in 0..BLOCKS {
+                for ch in first..=cfg.fbw {
+                    w.put(2, strategies(ch)[blk] as u32);
+                }
+            }
+        } else {
+            for ch in first..=cfg.fbw {
+                w.put(5, frame_code(ch).unwrap_or(0) as u32);
+            }
+        }
+        if cfg.lfe {
+            for s in strategies(cfg.channels()) {
+                w.flag(s != REUSE);
+            }
+        }
+        // The strategies for a conversion to AC-3: the nearest there is.
+        for ch in 1..=cfg.fbw {
+            let s = strategies(ch);
+            let distance = |f: &[u8; BLOCKS]| f.iter().zip(&s).map(|(&a, &b)| a.abs_diff(b) as u32).sum::<u32>();
+            let code = (0..32).min_by_key(|&i| distance(&FRAME_EXP_STRATEGY[i])).unwrap_or(0);
+            w.put(5, code as u32);
+        }
+        w.put(6, self.snr as u32 >> 4);
+        w.put(4, self.snr as u32 & 15);
+        w.flag(false); // blkstrtinfoe
+    }
+
+    fn any_short(&self, cfg: &FrameConfig) -> bool {
+        self.short[1..=cfg.fbw].iter().any(|s| s.contains(&true))
+    }
+
     /// Everything but the mantissas.
     fn write_side_info(&self, cfg: &FrameConfig, words: usize, w: &mut impl Sink) {
         self.write_header(cfg, w, words);
@@ -866,34 +1007,54 @@ impl FrameEncoder {
     fn write_block_info(&self, cfg: &FrameConfig, blk: usize, w: &mut impl Sink) {
         let (fbw, channels) = (cfg.fbw, cfg.channels());
         let c = &self.cpl;
-        for ch in 1..=fbw {
-            w.flag(self.short[ch][blk]);
-        }
-        for ch in 1..=fbw {
-            // no noise where it would spread over a transient
-            w.flag(!self.short[ch][blk]);
+        let eac3 = cfg.eac3.is_some();
+        if !eac3 || self.any_short(cfg) {
+            for ch in 1..=fbw {
+                w.flag(self.short[ch][blk]);
+            }
+            for ch in 1..=fbw {
+                // no noise where it would spread over a transient
+                w.flag(!self.short[ch][blk]);
+            }
         }
         w.flag(false); // dynrnge
-        w.flag(blk == 0); // cplstre
+        if eac3 {
+            w.flag(false); // spxinu in the first block, spxstre in the others
+        } else {
+            w.flag(blk == 0); // cplstre
+        }
         if blk == 0 {
-            w.flag(c.on);
+            if !eac3 {
+                w.flag(c.on);
+            }
             if c.on {
-                for _ in 0..fbw {
-                    w.flag(true);
+                if eac3 {
+                    w.flag(false); // ecplinu
+                }
+                if !eac3 || cfg.acmod != 2 {
+                    for _ in 0..fbw {
+                        w.flag(true);
+                    }
                 }
                 if cfg.acmod == 2 {
                     w.flag(c.phase[..c.bands].contains(&true));
                 }
                 w.put(4, c.begin as u32);
                 w.put(4, (c.begin + c.sub_bands - 3) as u32);
-                for sb in 1..c.sub_bands {
-                    w.flag(c.structure[sb]);
+                if eac3 {
+                    w.flag(false); // cplbndstrce: the default structure
+                } else {
+                    for sb in 1..c.sub_bands {
+                        w.flag(c.structure[sb]);
+                    }
                 }
             }
         }
         if c.on {
             for ch in 0..fbw {
-                w.flag(c.fresh[blk]);
+                if !eac3 || blk > 0 {
+                    w.flag(c.fresh[blk]);
+                }
                 if c.fresh[blk] {
                     w.put(2, c.master[blk][ch] as u32);
                     for &(e, m) in &c.coords[blk][ch][..c.bands] {
@@ -910,7 +1071,9 @@ impl FrameEncoder {
         }
         if cfg.acmod == 2 {
             let fresh = blk == 0 || self.rematrix[blk] != self.rematrix[blk - 1];
-            w.flag(fresh);
+            if !eac3 || blk > 0 {
+                w.flag(fresh);
+            }
             if fresh {
                 for &f in &self.rematrix[blk][..self.rematrix_bands] {
                     w.flag(f);
@@ -919,11 +1082,13 @@ impl FrameEncoder {
         }
         let first = !c.on as usize;
         let new = |ch: usize| self.runs[ch].iter().find(|r| r.first == blk);
-        for ch in first..=fbw {
-            w.put(2, new(ch).map_or(REUSE, |r| r.strategy) as u32);
-        }
-        if cfg.lfe {
-            w.flag(new(channels).is_some());
+        if !eac3 {
+            for ch in first..=fbw {
+                w.put(2, new(ch).map_or(REUSE, |r| r.strategy) as u32);
+            }
+            if cfg.lfe {
+                w.flag(new(channels).is_some());
+            }
         }
         if !c.on {
             for ch in 1..=fbw {
@@ -966,8 +1131,12 @@ impl FrameEncoder {
             w.put(2, b.db_per_bit as u32);
             w.put(3, b.floor as u32);
         }
-        w.flag(blk == 0); // snroffste
-        if blk == 0 {
+        if eac3 {
+            w.flag(false); // convsnroffste
+        } else {
+            w.flag(blk == 0); // snroffste
+        }
+        if blk == 0 && !eac3 {
             w.put(6, self.snr as u32 >> 4);
             for _ in first..=channels {
                 w.put(4, self.snr as u32 & 15);
@@ -975,14 +1144,18 @@ impl FrameEncoder {
             }
         }
         if c.on {
-            w.flag(blk == 0); // cplleake
+            if !eac3 || blk > 0 {
+                w.flag(blk == 0); // cplleake
+            }
             if blk == 0 {
                 w.put(3, LEAK as u32);
                 w.put(3, LEAK as u32);
             }
         }
-        w.flag(false); // deltbaie
-        w.flag(false); // skiple
+        if !eac3 {
+            w.flag(false); // deltbaie
+            w.flag(false); // skiple
+        }
     }
 
     /// Quantize and write the mantissas of a block.
@@ -1043,7 +1216,7 @@ impl FrameEncoder {
         for blk in 0..BLOCKS {
             self.write_block_info(cfg, blk, &mut w);
             self.write_mantissas(cfg, blk, &mut w);
-            if blk == 1 && w.len() > part * 16 && self.snr > 0 {
+            if cfg.eac3.is_none() && blk == 1 && w.len() > part * 16 && self.snr > 0 {
                 *out = w.finish();
                 return false;
             }
@@ -1053,8 +1226,10 @@ impl FrameEncoder {
         out.resize(words * 2, 0);
         // the first check word makes the CRC of the first 5/8 zero, the second that of
         // everything after the sync word
-        let crc = divide_by_x(crc16(&out[4..part * 2]), part * 16 - 16);
-        out[2..4].copy_from_slice(&crc.to_be_bytes());
+        if cfg.eac3.is_none() {
+            let crc = divide_by_x(crc16(&out[4..part * 2]), part * 16 - 16);
+            out[2..4].copy_from_slice(&crc.to_be_bytes());
+        }
         let n = words * 2;
         let mut crc = crc16(&out[2..n - 2]);
         if crc == 0x0b77 {

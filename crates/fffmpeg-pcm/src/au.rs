@@ -18,6 +18,7 @@ fn codec_of(encoding: u32) -> Option<CodecId> {
         5 => CodecId::PcmS32be,
         6 => CodecId::PcmF32be,
         7 => CodecId::PcmF64be,
+        24 => CodecId::AdpcmG722,
         27 => CodecId::PcmAlaw,
         _ => return None,
     })
@@ -62,7 +63,12 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
     if channels == 0 || channels > 65535 {
         return Err(Error::invalid("au: invalid channel count"));
     }
-    let params = pcm_params(id, rate, channels as u16)?;
+    let params = match id {
+        CodecId::AdpcmG722 if rate > 0 => {
+            fffmpeg_core::CodecParameters { codec_tag: encoding, ..crate::g722::params(rate) }
+        }
+        _ => pcm_params(id, rate, channels as u16)?,
+    };
     let mut metadata = Metadata::new();
     let ann = header as u64 - 24;
     if ann > 0 && ann <= 1 << 20 {

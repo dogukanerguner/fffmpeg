@@ -56,31 +56,32 @@ fn parse_points(s: &str) -> Result<Vec<(f64, f64)>> {
     Ok(pts)
 }
 
-fn clip255(v: f64) -> u8 {
+fn clip(v: f64, max: usize) -> u16 {
     // Truncation (not rounding) of the scaled value, as observed from ffmpeg's tables.
-    (v * 255.0).clamp(0.0, 255.0) as u8
+    let max = max as f64;
+    (v * max).clamp(0.0, max) as u16
 }
 
-/// Build a 256-entry table through the key points (normalised coordinates). Segment
+/// Build a table of `max + 1` entries through the key points (normalised coordinates). Segment
 /// boundaries are the truncated table positions of the key points; outside the first /
 /// last point the curve is flat.
-fn build_curve(points: &[(f64, f64)], pchip: bool) -> [u8; 256] {
-    let mut lut = super::identity_lut();
+fn build_curve(points: &[(f64, f64)], pchip: bool, max: usize) -> Vec<u16> {
+    let mut lut: Vec<u16> = (0..=max as u16).collect();
     let n = points.len();
     if n == 0 {
         return lut;
     }
-    let pos = |x: f64| ((x * 255.0) as usize).min(255);
+    let pos = |x: f64| ((x * max as f64) as usize).min(max);
     let first = pos(points[0].0);
     let last = pos(points[n - 1].0);
     for v in lut.iter_mut().take(first) {
-        *v = clip255(points[0].1);
+        *v = clip(points[0].1, max);
     }
     for v in lut.iter_mut().skip(last) {
-        *v = clip255(points[n - 1].1);
+        *v = clip(points[n - 1].1, max);
     }
     if n == 1 {
-        lut[first] = clip255(points[0].1);
+        lut[first] = clip(points[0].1, max);
         return lut;
     }
     let xs: Vec<f64> = points.iter().map(|p| p.0).collect();
@@ -157,14 +158,14 @@ fn build_curve(points: &[(f64, f64)], pchip: bool) -> [u8; 256] {
         if pchip {
             // PCHIP is evaluated at the true abscissa, including the segment's end position.
             for (x, out) in lut.iter_mut().enumerate().take(x1 + 1).skip(x0) {
-                let t = x as f64 / 255.0 - xs[i];
-                *out = clip255(a + b * t + c * t * t + d * t * t * t);
+                let t = x as f64 / max as f64 - xs[i];
+                *out = clip(a + b * t + c * t * t + d * t * t * t, max);
             }
         } else {
             // The natural spline is evaluated relative to the truncated start position.
             for (x, out) in lut.iter_mut().enumerate().take(x1).skip(x0) {
-                let t = (x - x0) as f64 / 255.0;
-                *out = clip255(a + b * t + c * t * t + d * t * t * t);
+                let t = (x - x0) as f64 / max as f64;
+                *out = clip(a + b * t + c * t * t + d * t * t * t, max);
             }
         }
     }
@@ -196,25 +197,40 @@ fn make(o: &Options) -> Result<Box<dyn Filter>> {
         pick(&["blue", "b"], true, preset.3),
         pick(&["master", "m"], false, preset.4),
     ];
-    let mut curves = [super::identity_lut(); 4];
-    for (c, s) in specs.iter().enumerate() {
+    let mut points: [Points; 4] = Default::default();
+    for (p, s) in points.iter_mut().zip(&specs) {
         if let Some(s) = s {
-            curves[c] = build_curve(&parse_points(s)?, pchip);
+            *p = parse_points(s)?;
         }
     }
-    let mut luts = [None; 4];
-    for c in 0..3 {
-        let mut l = [0u8; 256];
-        for (i, v) in l.iter_mut().enumerate() {
-            *v = curves[3][curves[c][i] as usize];
-        }
-        luts[c] = non_identity(l);
-    }
-    Ok(common::wrap(Curves { luts }))
+    let mut c = Curves { points, pchip, luts: [None; 4], deep: Default::default() };
+    c.luts = c.tables(255).map(|t| non_identity(std::array::from_fn(|i| t.get(i).map_or(i as u8, |v| *v as u8))));
+    Ok(common::wrap(c))
 }
 
+/// Key points (x, y).
+type Points = Vec<(f64, f64)>;
+
 struct Curves {
+    /// Of red, green, blue and the curve behind all of them.
+    points: [Points; 4],
+    pchip: bool,
     luts: [Option<[u8; 256]>; 4],
+    /// Tables for samples with more than eight bits.
+    deep: [Option<Vec<u16>>; 4],
+}
+
+impl Curves {
+    /// The tables for samples of up to `max`; none (empty) for alpha.
+    fn tables(&self, max: usize) -> [Vec<u16>; 4] {
+        let curves = self.points.each_ref().map(|p| build_curve(p, self.pchip, max));
+        std::array::from_fn(|c| {
+            if c == 3 {
+                return Vec::new();
+            }
+            curves[c].iter().map(|v| curves[3][*v as usize]).collect()
+        })
+    }
 }
 
 impl VideoFilter for Curves {
@@ -222,7 +238,15 @@ impl VideoFilter for Curves {
         Some(rgb_formats())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
-        apply_rgb_luts(&mut frame, &self.luts);
+        let max = common::peak(frame.format) as usize;
+        if max > 255 {
+            if self.deep[0].as_ref().is_none_or(|t| t.len() != max + 1) {
+                self.deep = self.tables(max).map(|t| Some(t).filter(|t| !t.is_empty()));
+            }
+            super::apply_rgb_tables(&mut frame, &self.deep);
+        } else {
+            apply_rgb_luts(&mut frame, &self.luts);
+        }
         out.push(frame);
         Ok(())
     }
@@ -231,25 +255,26 @@ impl VideoFilter for Curves {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::clip;
     use crate::testutil::*;
 
     #[test]
     fn spline_properties() {
         // Two points: a straight line; flat outside the points; values truncated.
-        let l = build_curve(&[(0.25, 0.1), (0.75, 0.9)], false);
+        let l = build_curve(&[(0.25, 0.1), (0.75, 0.9)], false, 255);
         assert_eq!((l[0], l[63], l[64], l[65], l[191], l[255]), (25, 25, 27, 28, 229, 229));
         // One point: constant.
-        assert!(build_curve(&[(0.5, 0.8)], false).iter().all(|v| *v == 204));
+        assert!(build_curve(&[(0.5, 0.8)], false, 255).iter().all(|v| *v == 204));
         // Identity through the end points, both interpolators.
         for pchip in [false, true] {
-            let l = build_curve(&[(0.0, 0.0), (1.0, 1.0)], pchip);
-            assert!(crate::colour::is_identity(&l));
+            let l = build_curve(&[(0.0, 0.0), (1.0, 1.0)], pchip, 255);
+            assert!(l.iter().enumerate().all(|(i, v)| *v as usize == i));
         }
         // The spline passes through its key points and PCHIP stays monotone.
         let pts = [(0.0, 0.0), (0.2, 0.6), (0.6, 0.65), (1.0, 1.0)];
-        let l = build_curve(&pts, false);
+        let l = build_curve(&pts, false, 255);
         assert_eq!((l[0], l[51], l[153], l[255]), (0, 153, 165, 255));
-        let l = build_curve(&pts, true);
+        let l = build_curve(&pts, true, 255);
         assert!(l.windows(2).all(|w| w[0] <= w[1]));
         assert!(parse_points("0.5/0.5 0.4/1").is_err());
         assert!(parse_points("0.5/1.5").is_err());

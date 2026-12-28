@@ -1,6 +1,6 @@
 //! Field shuffling without interpolation: `field` (extract one field) and `il`
 //! (interleave / deinterleave the fields of each plane).
-use crate::common::{check_known, like, opt_bool, opt_enum, par_rows, planar8, VideoFilter};
+use crate::common::{check_known, like, opt_bool, opt_enum, par_rows, planar, VideoFilter};
 use fffmpeg_core::{LinkInfo, Options, PixelFormat, Result, VideoFrame};
 
 /// `field=type=top|bottom`: keep every second line, halving the height.
@@ -20,7 +20,7 @@ impl Field {
 
 impl VideoFilter for Field {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         let mut o = input.clone();
@@ -33,7 +33,7 @@ impl VideoFilter for Field {
         let mut o = VideoFrame::new(fmt, frame.width, oh);
         o.copy_props(&frame);
         for p in 0..fmt.desc().planes as usize {
-            let w = fmt.plane_width(p, frame.width);
+            let w = fmt.plane_row_bytes(p, frame.width);
             let (sh, dh) = (fmt.plane_height(p, frame.height), fmt.plane_height(p, oh));
             let src = &frame.planes[p];
             let bottom = self.bottom;
@@ -99,7 +99,7 @@ impl Il {
 
 impl VideoFilter for Il {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(planar8())
+        Some(planar())
     }
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         if self.is_identity() {
@@ -109,7 +109,7 @@ impl VideoFilter for Il {
         let fmt = frame.format;
         let mut o = like(&frame);
         for p in 0..fmt.desc().planes as usize {
-            let (w, h) = (fmt.plane_width(p, frame.width), fmt.plane_height(p, frame.height));
+            let (w, h) = (fmt.plane_row_bytes(p, frame.width), fmt.plane_height(p, frame.height));
             // GBR planes are all treated as "luma", like ffmpeg does for RGB.
             let (mode, swap) = match p {
                 3 => self.cfg[2],
