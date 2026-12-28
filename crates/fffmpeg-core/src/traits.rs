@@ -23,6 +23,9 @@ pub trait Demuxer: Send {
     /// Read the next packet. `Err(Error::Eof)` at the end.
     /// `packet.time_base` must be set to the stream's time base.
     fn read_packet(&mut self) -> Result<Packet>;
+    /// All packets go to the raw video decoder and nowhere else: a demuxer of raw pictures
+    /// may read every plane into a buffer of its own ([`Packet::rest`]).
+    fn split_planes(&mut self) {}
     /// Seek so that the next packets are at or before `ts_us` (microseconds), on keyframes
     /// where possible.
     fn seek(&mut self, _ts_us: i64) -> Result<()> {

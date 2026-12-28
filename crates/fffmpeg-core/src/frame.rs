@@ -276,6 +276,22 @@ impl VideoFrame {
         out
     }
 
+    /// The planes themselves if they are tightly packed, otherwise the frame again.
+    pub fn into_plane_vecs(mut self) -> std::result::Result<Vec<Vec<u8>>, VideoFrame> {
+        let packed = |(i, p): (usize, &Plane)| {
+            p.stride == self.format.plane_row_bytes(i, self.width)
+                && p.data.len() >= p.stride * self.format.plane_height(i, self.height)
+        };
+        if self.planes.is_empty() || !self.planes.iter().enumerate().all(packed) {
+            return Err(self);
+        }
+        let size = |i| self.format.plane_row_bytes(i, self.width) * self.format.plane_height(i, self.height);
+        for (i, p) in self.planes.iter_mut().enumerate() {
+            p.data.truncate(size(i));
+        }
+        Ok(self.planes.into_iter().map(|p| p.data).collect())
+    }
+
     pub fn write_packed(&self, out: &mut Vec<u8>) {
         for (i, p) in self.planes.iter().enumerate() {
             let rb = self.format.plane_row_bytes(i, self.width);
@@ -310,6 +326,23 @@ impl VideoFrame {
         f.width = width;
         f.height = height;
         f.planes = planes;
+        Ok(f)
+    }
+
+    /// A frame around tightly packed planes, taken over as they are.
+    pub fn from_plane_vecs(format: PixelFormat, width: usize, height: usize, data: Vec<Vec<u8>>) -> Result<VideoFrame> {
+        let mut f = VideoFrame::new(format, 0, 0);
+        (f.width, f.height) = (width, height);
+        if data.len() != f.planes.len() {
+            return Err(Error::invalid(format!("raw picture of {} planes instead of {}", data.len(), f.planes.len())));
+        }
+        for (i, (p, data)) in f.planes.iter_mut().zip(data).enumerate() {
+            p.stride = format.plane_row_bytes(i, width);
+            if data.len() != p.stride * format.plane_height(i, height) {
+                return Err(Error::invalid(format!("raw picture: wrong size of plane {i}")));
+            }
+            p.data = data;
+        }
         Ok(f)
     }
 
