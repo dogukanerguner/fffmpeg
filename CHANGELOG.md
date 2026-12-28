@@ -21,7 +21,6 @@
 - GIF encoding on x86-64: 1.3 to 1.8 times as fast as ffmpeg (1.0 to 1.25 before), same files. `gblur` there needs 5 to
   8 % less CPU time.
 
-
 ## 0.5.1 — 2026-12-28
 
 - `libfffh264` codes fades and flashes with explicit weighted prediction in P pictures, from `superfast` on (`-weightp 0`
