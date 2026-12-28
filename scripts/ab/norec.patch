@@ -1,0 +1,13 @@
+diff --git a/crates/fffmpeg-codecs-audio/src/opusdec.rs b/crates/fffmpeg-codecs-audio/src/opusdec.rs
+index ce42fc2..31b8673 100644
+--- a/crates/fffmpeg-codecs-audio/src/opusdec.rs
++++ b/crates/fffmpeg-codecs-audio/src/opusdec.rs
+@@ -127,7 +127,7 @@ struct Used(Mutex<Vec<Pcm>>);
+ 
+ impl Used {
+     /// More than this many are given back to the system.
+-    const MOST: usize = 256;
++    const MOST: usize = 0;
+ 
+     fn take(&self) -> Pcm {
+         self.0.lock().ok().and_then(|mut u| u.pop()).unwrap_or_default()
