@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `libsvtav1` on macOS: no more crash at the end of an encode ("Semaphore object deallocated while in use", a fault of SVT-AV1
+  that also ends ffmpeg now and then). On every system an encoder dropped after an error now lets the library finish first.
 - **GIF files are ffmpeg's by default**: the same decoded pictures (its fixed palette, ordered dither or error diffusion, whichever
   ffmpeg takes for the input) and the same size within 0.1 %. Before, every picture got a palette of its own, and files were
   1.5 to 2.6 times as large as ffmpeg's. `-gifflags` works. For a palette made for the pictures use `palettegen` and

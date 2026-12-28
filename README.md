@@ -898,6 +898,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **AV1 encoding depends on what is installed**: with the SVT-AV1 library the speed matches ffmpeg's `libsvtav1` (same
   library, same output). Without it rav1e is used, which measured about 20× slower. SVT-AV1 4.1 itself can deadlock when
   many encoders run at once on an overloaded machine; the same hang was reproduced with ffmpeg.
+  On macOS the memory of a finished SVT-AV1 encoder is given back when the process ends, not before (0.6 GB for 1080p; this
+  matters to programs that use the library for many files): SVT-AV1 can end the process when it is freed, and does so in ffmpeg.
 * **MP3 timestamps** start at 0, where ffmpeg reports a start time of 0.025 s (the decoder delay), so `-ss` on MP3
   input lands 1105 samples away from ffmpeg's cut.
 * **More than eight bits**: most filters work on planar YUV, gray and planar RGB with 10 and 12 bits, as in ffmpeg. In 8 bits,

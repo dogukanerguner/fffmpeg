@@ -590,6 +590,61 @@ fn options() {
     assert!(open(&cfg).is_err(), "yuv444p is not supported by the library");
 }
 
+/// Short encodes that end in every way an application can end them, several at a time. The
+/// failure this looks for is a crash or a hang. `FFFMPEG_SVTAV1_STRESS` sets their number.
+#[test]
+fn encoders_end_safely_at_any_point() {
+    if !have_bridge() {
+        return;
+    }
+    let total: usize = std::env::var("FFFMPEG_SVTAV1_STRESS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= total {
+                    break;
+                }
+                let fmt = PixelFormat::Yuv420p;
+                let size = (128, 96);
+                let mut enc = open(&config(fmt, size, &[("preset", "12")])).unwrap();
+                let frames = [0usize, 1, 2, 3, 7, 20][n / 5 % 6];
+                for i in 0..frames {
+                    let mut f = VideoFrame::black(fmt, size.0, size.1);
+                    f.pts = Some(i as i64);
+                    f.time_base = TB;
+                    enc.send_frame(&Frame::Video(f)).unwrap();
+                }
+                match n % 5 {
+                    // To the end, as an application should.
+                    0 | 1 => {
+                        enc.flush().unwrap();
+                        let mut packets = 0;
+                        loop {
+                            match enc.receive_packet() {
+                                Ok(_) => packets += 1,
+                                Err(Error::Eof) => break,
+                                Err(e) => panic!("{e}"),
+                            }
+                        }
+                        assert_eq!(packets, frames);
+                    }
+                    // Dropped in the middle of the stream.
+                    2 => {}
+                    // Dropped with everything still to fetch.
+                    3 => enc.flush().unwrap(),
+                    // Dropped after the first packet.
+                    _ => {
+                        enc.flush().unwrap();
+                        assert_eq!(enc.receive_packet().is_ok(), frames > 0);
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn timestamps_follow_the_frames() {
     if !have_bridge() {
