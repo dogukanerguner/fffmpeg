@@ -68,7 +68,7 @@ pub fn from_base64(text: &str) -> Vec<u8> {
 
 fn from_hex(text: &str) -> Vec<u8> {
     let digits: Vec<u8> = text.chars().filter_map(|c| c.to_digit(16)).map(|d| d as u8).collect();
-    digits.chunks_exact(2).map(|d| d[0] << 4 | d[1]).collect()
+    digits.chunks(2).filter(|d| d.len() == 2).map(|d| d[0] << 4 | d[1]).collect()
 }
 
 /// Parameter sets in the description, as an Annex B stream.
