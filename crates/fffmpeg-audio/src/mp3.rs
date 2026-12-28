@@ -240,6 +240,8 @@ pub struct Mp3Demuxer {
     streams: Vec<Stream>,
     metadata: Metadata,
     first: MpaHeader,
+    /// The last frame found: joined files may change the rate on the way.
+    current: MpaHeader,
     data_start: u64,
     /// End of the audio data (start of an ID3v1 tag), when known.
     data_end: Option<u64>,
@@ -263,6 +265,9 @@ pub struct Mp3Demuxer {
     landing: Option<u64>,
 }
 
+/// So many frames of another version or sample rate in a row are a new part of the stream.
+const OTHER_RUN: usize = 4;
+
 /// Find the next frame start at or after the current position: a valid header that is
 /// followed by further compatible frames. Leaves the input positioned on it.
 fn sync(input: &mut Input, like: Option<&MpaHeader>, end: Option<u64>, max_scan: u64) -> Result<MpaHeader> {
@@ -281,14 +286,20 @@ fn sync(input: &mut Input, like: Option<&MpaHeader>, end: Option<u64>, max_scan:
                 continue;
             }
             let Some(h) = MpaHeader::parse(&buf[pos..]) else { continue };
-            if like.is_some_and(|l| !l.compatible(&h)) {
+            // (files put one behind the other may differ in the rate: only a longer run of
+            // such frames is no accident)
+            let other = like.is_some_and(|l| !l.compatible(&h));
+            if other && like.is_some_and(|l| l.layer != h.layer) {
                 continue;
             }
-            let need = if like.is_some() { 2 } else { 3 };
+            let need = if other { OTHER_RUN } else { 2 + like.is_none() as usize };
             let chain = chain_len(buf, pos, need);
             // Near the end of the file fewer frames can follow.
-            let tail_ok =
-                at_eof && chain >= 1 && pos + h.frame_size * chain + 4 > buf.len() && pos + h.frame_size <= buf.len();
+            let tail_ok = at_eof
+                && !other
+                && chain >= 1
+                && pos + h.frame_size * chain + 4 > buf.len()
+                && pos + h.frame_size <= buf.len();
             if chain >= need || tail_ok {
                 hit = Some((pos, h));
                 break;
@@ -416,6 +427,7 @@ pub fn open(mut input: Input, opts: &Options) -> Result<Box<dyn Demuxer>> {
         streams,
         metadata,
         first,
+        current: first,
         data_start,
         data_end,
         vbr,
@@ -438,7 +450,7 @@ impl Mp3Demuxer {
         }
         loop {
             let pos = self.input.tell();
-            let first = self.first;
+            let first = self.current;
             let end = self.data_end;
             let buf = self.input.peek(8 << 10)?;
             let Some(h) = MpaHeader::parse(buf).filter(|h| h.compatible(&first)) else { break };
@@ -460,7 +472,28 @@ impl Mp3Demuxer {
                 None => return Ok(h),
             }
         }
-        sync(&mut self.input, Some(&self.first), self.data_end, 16 << 20)
+        let h = sync(&mut self.input, Some(&self.current), self.data_end, 16 << 20)?;
+        self.current = h;
+        Ok(h)
+    }
+
+    /// Go to a frame found before; the frames there may have another rate than the last one.
+    fn rejoin(&mut self, pos: u64) -> Result<()> {
+        self.input.seek(pos)?;
+        self.current = MpaHeader::parse(self.input.peek(4)?).unwrap_or(self.first);
+        Ok(())
+    }
+
+    /// The length of a frame in samples at the rate the stream began with.
+    fn length_of(&self, h: &MpaHeader) -> i64 {
+        if h.sample_rate == self.first.sample_rate {
+            return h.samples as i64;
+        }
+        rescale(
+            h.samples as i64,
+            Rational::new(1, h.sample_rate.max(1) as i64),
+            Rational::new(1, self.first.sample_rate as i64),
+        )
     }
 
     fn note_index(&mut self) {
@@ -505,9 +538,9 @@ impl Demuxer for Mp3Demuxer {
         let left = self.data_end.map_or(u64::MAX, |e| e.saturating_sub(pos));
         let data = self.input.read_up_to((junk as usize + h.frame_size).min(left.min(1 << 20) as usize))?;
         let pts = self.sample_pos * self.scale;
-        self.sample_pos += h.samples as i64;
+        let duration = self.length_of(&h);
+        self.sample_pos += duration;
         self.frame_pos += 1;
-        let duration = h.samples as i64;
         let mut discard = 0u32;
         // (ffmpeg does not know where a pipe ends and leaves the padding in)
         if self.end_trim > 0 && !self.input.name().starts_with("pipe:") {
@@ -568,6 +601,7 @@ impl Demuxer for Mp3Demuxer {
             let xing_start = self.data_start.saturating_sub(self.first.frame_size as u64);
             let offset = (xing_start + (frac * bytes as f64) as u64).max(self.data_start);
             self.input.seek(offset)?;
+            self.current = self.first;
             sync(&mut self.input, Some(&self.first), self.data_end, 16 << 20)?;
             let frame = (target / self.first.samples as i64).max(0);
             self.frame_pos = frame as u64;
@@ -581,7 +615,7 @@ impl Demuxer for Mp3Demuxer {
         let goal = (target - backoff).max(0);
         if !self.exact || self.index.is_empty() {
             self.index.clear();
-            self.input.seek(self.data_start)?;
+            self.rejoin(self.data_start)?;
             self.frame_pos = 0;
             self.sample_pos = 0;
             self.exact = true;
@@ -589,11 +623,11 @@ impl Demuxer for Mp3Demuxer {
         // Largest indexed frame at or before the goal.
         let slot = self.index.partition_point(|&(_, s)| s <= goal).saturating_sub(1);
         if let Some(&(pos, sample)) = self.index.get(slot) {
-            self.input.seek(pos)?;
+            self.rejoin(pos)?;
             self.frame_pos = slot as u64 * INDEX_STEP;
             self.sample_pos = sample;
         } else {
-            self.input.seek(self.data_start)?;
+            self.rejoin(self.data_start)?;
             self.frame_pos = 0;
             self.sample_pos = 0;
         }
@@ -602,7 +636,7 @@ impl Demuxer for Mp3Demuxer {
         let start = (self.input.tell(), self.frame_pos, self.sample_pos);
         self.walk_to(target)?;
         self.landing = Some(self.input.tell());
-        self.input.seek(start.0)?;
+        self.rejoin(start.0)?;
         (self.frame_pos, self.sample_pos) = (start.1, start.2);
         Ok(())
     }
@@ -618,11 +652,12 @@ impl Mp3Demuxer {
                 Err(e) => return Err(e),
             };
             self.note_index();
-            if self.sample_pos + h.samples as i64 > goal {
+            let length = self.length_of(&h);
+            if self.sample_pos + length > goal {
                 return Ok(());
             }
             self.input.skip(h.frame_size as u64)?;
-            self.sample_pos += h.samples as i64;
+            self.sample_pos += length;
             self.frame_pos += 1;
         }
     }
@@ -1090,6 +1125,28 @@ mod tests {
         let p = d.read_packet().unwrap();
         let landed = frames.iter().position(|f| *f == p.data).expect("a real frame");
         assert!((190..=210).contains(&landed), "TOC seek landed on frame {landed}");
+    }
+
+    #[test]
+    fn joined_files_of_different_rates() {
+        let a: Vec<Vec<u8>> = (0..20u64).map(|i| fake_frame([0xff, 0xfb, 0x90, 0x64], i)).collect();
+        let b: Vec<Vec<u8>> = (0..20u64).map(|i| fake_frame([0xff, 0xf3, 0x80, 0x64], i)).collect();
+        let raw = [a.concat(), b"ID3\x03\0\0\0\0\0\x05hello".to_vec(), b.concat()].concat();
+        let mut d = open(Input::from_memory(raw, "joined.mp3"), &Options::new()).unwrap();
+        let packets = read_all(d.as_mut());
+        assert_eq!(packets.len(), 40);
+        // 1152 samples at 44.1 kHz last as long as 576 at 22.05 kHz
+        assert!(packets.windows(2).all(|p| p[1].pts.unwrap() - p[0].pts.unwrap() == p[0].duration));
+        assert!(packets.iter().all(|p| p.duration == packets[0].duration));
+        // into the second part, and back to the last frames of the first one
+        for (us, from, to) in [(700_000, 22, 27), (500_000, 15, 20), (0, 0, 1)] {
+            d.seek(us).unwrap();
+            let p = d.read_packet().unwrap();
+            let i = packets.iter().position(|q| q.pts == p.pts).unwrap();
+            assert!((from..to).contains(&i), "{us}: {i}");
+            assert_eq!(p.data, packets[i].data);
+            assert_eq!(read_all(d.as_mut()).len(), 39 - i);
+        }
     }
 
     #[test]

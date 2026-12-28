@@ -74,7 +74,7 @@ fn coef(sigma: f64, steps: usize) -> Option<Coef> {
 
 impl VideoFilter for GBlur {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let ch = coef(self.sigma, self.steps);
@@ -83,6 +83,14 @@ impl VideoFilter for GBlur {
             let steps = self.steps;
             let bufs = &mut self.bufs;
             let kern = Kern::for_tier(cpu::tier());
+            let max = common::peak(frame.format);
+            if max > 255 {
+                super::map_deep(&mut frame, self.planes, |p, w, h, src| {
+                    gblur_deep(kern, src, &mut bufs[p & 3], w, h, (ch, cv), steps, max as f32)
+                });
+                out.push(frame);
+                return Ok(());
+            }
             map_planes(&mut frame, self.planes, &mut self.pool, |p, w, h, src, dst| {
                 gblur_plane(kern, src, dst, &mut bufs[p & 3], w, h, ch, cv, steps)
             });
@@ -300,6 +308,50 @@ fn hrows(kern: Kern, src: &[u8], ss: usize, chunk: &mut [f32], w: usize, c: Opti
     }
     let _ = kern;
     hrows_portable(src, ss, chunk, w, c, steps)
+}
+
+/// [`gblur_plane`] for samples of up to `max`.
+#[allow(clippy::too_many_arguments)]
+fn gblur_deep(
+    kern: Kern,
+    src: &[u16],
+    buf: &mut Vec<f32>,
+    w: usize,
+    h: usize,
+    (ch, cv): (Option<Coef>, Option<Coef>),
+    steps: usize,
+    max: f32,
+) -> Vec<u16> {
+    buf.resize(w * h, 0.0);
+    buf.par_chunks_mut(4 * w).zip(src.par_chunks(4 * w)).for_each(|(chunk, src)| {
+        for (d, s) in chunk.iter_mut().zip(src) {
+            *d = *s as f32;
+        }
+        let Some(c) = ch else { return };
+        if chunk.len() == 4 * w {
+            iir_rows4(chunk, w, c, steps);
+        } else {
+            chunk.chunks_mut(w).for_each(|row| iir_line(row, c, steps));
+        }
+    });
+    if let Some(c) = cv {
+        col_strips(buf, w, w, h, strip_width(w)).into_par_iter().for_each(|(_, mut rows)| {
+            for _ in 0..steps {
+                rows[0].iter_mut().for_each(|v| *v *= c.bscale);
+                for y in 1..h {
+                    let (a, b) = rows.split_at_mut(y);
+                    axpy(kern, b[0], a[y - 1], c.nu);
+                }
+                rows[h - 1].iter_mut().for_each(|v| *v *= c.bscale);
+                for y in (1..h).rev() {
+                    let (a, b) = rows.split_at_mut(y);
+                    axpy(kern, a[y - 1], b[0], c.nu);
+                }
+            }
+        });
+    }
+    let post = ch.map_or(1.0, |c| c.postscale) * cv.map_or(1.0, |c| c.postscale);
+    buf.par_iter().map(|v| (v * post).clamp(0.0, max).round_ties_even() as u16).collect()
 }
 
 #[allow(clippy::too_many_arguments)]

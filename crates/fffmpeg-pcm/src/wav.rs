@@ -12,6 +12,7 @@ const TAG_FLOAT: u16 = 0x0003;
 const TAG_ALAW: u16 = 0x0006;
 const TAG_MULAW: u16 = 0x0007;
 const TAG_IMA_ADPCM: u16 = 0x0011;
+const TAG_G722: u16 = 0x028F;
 const TAG_MP2: u16 = 0x0050;
 const TAG_MP3: u16 = 0x0055;
 const TAG_AC3: u16 = 0x2000;
@@ -137,6 +138,7 @@ pub(crate) fn fmt_to_params(f: &WaveFormat, be: bool) -> Result<CodecParameters>
         },
         TAG_ALAW => pcm_params(CodecId::PcmAlaw, sr, ch)?,
         TAG_MULAW => pcm_params(CodecId::PcmMulaw, sr, ch)?,
+        TAG_G722 => crate::g722::params(sr),
         TAG_MS_ADPCM | TAG_IMA_ADPCM => {
             let id = if f.tag == TAG_MS_ADPCM { CodecId::AdpcmMs } else { CodecId::AdpcmImaWav };
             if f.bits != 4 && f.bits != 0 {
@@ -210,6 +212,7 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
         PcmMulaw => (TAG_MULAW, 8),
         AdpcmImaWav => (TAG_IMA_ADPCM, 4),
         AdpcmMs => (TAG_MS_ADPCM, 4),
+        AdpcmG722 => (TAG_G722, 4),
         Mp3 => (TAG_MP3, 0),
         // copies only: the packets go in as they are
         Aac => (0x00FF, 32),
@@ -234,6 +237,11 @@ fn build_fmt(p: &CodecParameters) -> Result<MuxFormat> {
                 extra.extend_from_slice(&(spb.min(65535) as u16).to_le_bytes());
             }
             (ba, sr as u64 * ba as u64 / spb)
+        }
+        // (ffmpeg writes a byte per sample as the rate, too)
+        AdpcmG722 => {
+            block_samples = 2;
+            (1, sr as u64)
         }
         Mp3 => {
             let ba: u32 = if sr <= 28000 { 576 } else { 1152 };
@@ -523,7 +531,7 @@ fn finish_open(
     input.seek(data_start)?;
     let sr = params.sample_rate as u64;
     let mode = match params.codec_id {
-        id if id.is_pcm() || matches!(id, CodecId::AdpcmImaWav | CodecId::AdpcmMs) => Mode::Blocks,
+        id if id.is_pcm() || matches!(id, CodecId::AdpcmImaWav | CodecId::AdpcmMs | CodecId::AdpcmG722) => Mode::Blocks,
         CodecId::Mp2 | CodecId::Mp3 | CodecId::Ac3 => Mode::Frames(0),
         _ => Mode::Raw,
     };

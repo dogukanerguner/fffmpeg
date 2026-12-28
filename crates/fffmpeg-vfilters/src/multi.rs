@@ -253,6 +253,9 @@ enum OvFormat {
     Yuv420,
     Yuv422,
     Yuv444,
+    Yuv420p10,
+    Yuv422p10,
+    Yuv444p10,
     Rgb,
     Gbrp,
     Auto,
@@ -277,9 +280,12 @@ const OVERLAY_OFF: &str = "\u{0}overlay.disabled";
 
 pub fn make_overlay(o: &Options) -> Result<Box<dyn Filter>> {
     let format = match get(o, &["format"]).unwrap_or("yuv420") {
-        "yuv420" | "yuv420p10" => OvFormat::Yuv420,
-        "yuv422" | "yuv422p10" => OvFormat::Yuv422,
-        "yuv444" | "yuv444p10" => OvFormat::Yuv444,
+        "yuv420" => OvFormat::Yuv420,
+        "yuv420p10" => OvFormat::Yuv420p10,
+        "yuv422" => OvFormat::Yuv422,
+        "yuv422p10" => OvFormat::Yuv422p10,
+        "yuv444" => OvFormat::Yuv444,
+        "yuv444p10" => OvFormat::Yuv444p10,
         "rgb" => OvFormat::Rgb,
         "gbrp" => OvFormat::Gbrp,
         "auto" => OvFormat::Auto,
@@ -311,12 +317,33 @@ fn overlay_main_formats(f: OvFormat) -> Vec<PixelFormat> {
         OvFormat::Yuv420 => vec![Yuv420p, Yuva420p],
         OvFormat::Yuv422 => vec![Yuv422p, Yuva422p],
         OvFormat::Yuv444 => vec![Yuv444p, Yuva444p],
+        OvFormat::Yuv420p10 => vec![Yuv420p10le, Yuva420p10le],
+        OvFormat::Yuv422p10 => vec![Yuv422p10le, Yuva422p10le],
+        OvFormat::Yuv444p10 => vec![Yuv444p10le, Yuva444p10le],
         OvFormat::Rgb => vec![Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr],
         OvFormat::Gbrp => vec![Gbrp, Gbrap],
         OvFormat::Auto => {
             vec![
-                Yuv420p, Yuva420p, Yuv422p, Yuva422p, Yuv444p, Yuva444p, Rgb24, Bgr24, Rgba, Bgra, Argb, Abgr, Gbrp,
+                Yuv420p,
+                Yuva420p,
+                Yuv422p,
+                Yuva422p,
+                Yuv444p,
+                Yuva444p,
+                Rgb24,
+                Bgr24,
+                Rgba,
+                Bgra,
+                Argb,
+                Abgr,
+                Gbrp,
                 Gbrap,
+                Yuv420p10le,
+                Yuva420p10le,
+                Yuv422p10le,
+                Yuva422p10le,
+                Yuv444p10le,
+                Yuva444p10le,
             ]
         }
     }
@@ -329,6 +356,9 @@ fn overlay_format_for(main: PixelFormat) -> PixelFormat {
         Yuv420p | Yuva420p => Yuva420p,
         Yuv422p | Yuva422p => Yuva422p,
         Yuv444p | Yuva444p => Yuva444p,
+        Yuv420p10le | Yuva420p10le => Yuva420p10le,
+        Yuv422p10le | Yuva422p10le => Yuva422p10le,
+        Yuv444p10le | Yuva444p10le => Yuva444p10le,
         Gbrp | Gbrap => Gbrap,
         _ => Rgba,
     }
@@ -351,6 +381,83 @@ fn weight8(sa: u8, da: u8) -> u8 {
     (sa * 255 * 255 / ((sa + da) * 255 - sa * da)) as u8
 }
 
+/// A sample of planar video.
+trait Px: Copy + Default + Sync {
+    fn of(bytes: &[u8]) -> &[Self];
+    fn of_mut(bytes: &mut [u8]) -> &mut [Self];
+    fn get(self) -> u32;
+    fn put(v: u32) -> Self;
+    /// `s` with opacity `a` on `d`.
+    fn blend(d: Self, s: Self, a: i32) -> Self;
+    /// The weight of a picture with opacity `sa` on one with opacity `da`.
+    fn weight(sa: Self, da: Self) -> i32;
+    const OPAQUE: u32;
+}
+
+impl Px for u8 {
+    fn of(b: &[u8]) -> &[u8] {
+        b
+    }
+    fn of_mut(b: &mut [u8]) -> &mut [u8] {
+        b
+    }
+    #[inline(always)]
+    fn get(self) -> u32 {
+        self as u32
+    }
+    #[inline(always)]
+    fn put(v: u32) -> u8 {
+        v as u8
+    }
+    #[inline(always)]
+    fn blend(d: u8, s: u8, a: i32) -> u8 {
+        blend8(d, s, a as u8)
+    }
+    #[inline(always)]
+    fn weight(sa: u8, da: u8) -> i32 {
+        weight8(sa, da) as i32
+    }
+    const OPAQUE: u32 = 255;
+}
+
+/// Ten bits.
+impl Px for [u8; 2] {
+    fn of(b: &[u8]) -> &[[u8; 2]] {
+        b.as_chunks().0
+    }
+    fn of_mut(b: &mut [u8]) -> &mut [[u8; 2]] {
+        b.as_chunks_mut().0
+    }
+    #[inline(always)]
+    fn get(self) -> u32 {
+        u16::from_le_bytes(self) as u32
+    }
+    #[inline(always)]
+    fn put(v: u32) -> [u8; 2] {
+        (v as u16).to_le_bytes()
+    }
+    #[inline(always)]
+    fn blend(d: [u8; 2], s: [u8; 2], a: i32) -> [u8; 2] {
+        let v = (d.get() as i32).wrapping_mul(1023 - a).wrapping_add((s.get() as i32).wrapping_mul(a)) / 1023;
+        (v as u16).to_le_bytes()
+    }
+    /// (ffmpeg takes the low byte of the lower picture's opacity and the constants of eight
+    /// bits; the result can lie outside 0..=1023.)
+    #[inline(always)]
+    fn weight(sa: [u8; 2], da: [u8; 2]) -> i32 {
+        let (sa, da) = (sa.get() as i32, da[0] as i32);
+        if sa == 0 || sa == 1023 {
+            return sa;
+        }
+        let below = (sa + da) * 255 - sa * da;
+        if below == 0 {
+            return sa;
+        }
+        (sa.wrapping_mul(255 * 255)) / below
+    }
+    const OPAQUE: u32 = 1023;
+}
+
 /// The alpha plane of a picture, read for its subsampled chroma planes.
 struct ChromaAlpha<'a> {
     data: &'a [u8],
@@ -367,11 +474,11 @@ impl ChromaAlpha<'_> {
     /// a direction without a neighbour counts with the pixel itself. `last` is the number of
     /// samples in front of the column that has no right neighbour, `bottom` tells the same
     /// of the row below.
-    fn row(&self, out: &mut [u8], x: usize, y: usize, last: usize, bottom: bool) {
+    fn row<T: Px>(&self, out: &mut [T], x: usize, y: usize, last: usize, bottom: bool) {
         let (hs, vs) = self.sub;
         let (w, h) = self.size;
         let y = (y << vs).min(h - 1);
-        let line = |y: usize| self.data.get(y * self.stride..).and_then(|l| l.get(..w)).unwrap_or(&[]);
+        let line = |y: usize| self.data.get(y * self.stride..).and_then(|l| T::of(l).get(..w)).unwrap_or(&[]);
         let top = line(y);
         let below = if vs > 0 && !bottom && y + 1 < h { Some(line(y + 1)) } else { None };
         // (whole pairs of pixels in front of the edge)
@@ -382,21 +489,111 @@ impl ChromaAlpha<'_> {
             match below {
                 Some(b) => {
                     for ((o, t), b) in inner.iter_mut().zip(t).zip(b[2 * x..].chunks_exact(2)) {
-                        *o = ((t[0] as u32 + t[1] as u32 + b[0] as u32 + b[1] as u32) >> 2) as u8;
+                        *o = T::put((t[0].get() + t[1].get() + b[0].get() + b[1].get()) >> 2);
                     }
                 }
                 None => {
                     for (o, t) in inner.iter_mut().zip(t) {
-                        *o = ((t[0] as u32 + ((t[0] as u32 + t[1] as u32) >> 1)) >> 1) as u8;
+                        *o = T::put((t[0].get() + ((t[0].get() + t[1].get()) >> 1)) >> 1);
                     }
                 }
             }
         }
         for (i, o) in edge.iter_mut().enumerate() {
             let at = (x + pairs + i) << hs;
-            let a = top.get(at).copied().unwrap_or(0) as u32;
-            let b = below.and_then(|b| b.get(at)).map_or(a, |&b| b as u32);
-            *o = ((a + ((a + b) >> 1)) >> 1) as u8;
+            let a = top.get(at).map_or(0, |a| a.get());
+            let b = below.and_then(|b| b.get(at)).map_or(a, |b| b.get());
+            *o = T::put((a + ((a + b) >> 1)) >> 1);
+        }
+    }
+}
+
+/// [`overlay_frame`] for planar formats: the corner in the main picture, the one in the
+/// other and the size of the area the two share.
+#[allow(clippy::type_complexity)]
+fn overlay_planes<T: Px>(
+    main: &mut VideoFrame,
+    ov: &VideoFrame,
+    ((x0, y0), (ox, oy), (w, h)): ((usize, usize), (usize, usize), (usize, usize)),
+) {
+    let par = w * h >= PAR_PIXELS;
+    let md = main.format.desc();
+    let (hs, vs) = if md.kind == PixelKind::PlanarYuv { (md.log2_cw as usize, md.log2_ch as usize) } else { (0, 0) };
+    if ov.planes.len() < 4 || main.planes.len() < 3 {
+        return;
+    }
+    let (ow, oh) = (ov.width, ov.height);
+    let (mw, mh) = (main.width, main.height);
+    let alpha = &ov.planes[3];
+    let of_ov = ChromaAlpha { data: &alpha.data, stride: alpha.stride, size: (ow, oh), sub: (hs, vs) };
+    let (colour, main_alpha) = main.planes.split_at_mut(3);
+    // (the colours need the opacity of the main picture from before)
+    for (p, dp) in colour.iter_mut().enumerate() {
+        let main_alpha = main_alpha.first().map(|a| (&a.data[..], a.stride));
+        let sub = (hs, vs) != (0, 0) && p > 0;
+        let (phs, pvs) = if sub { (hs, vs) } else { (0, 0) };
+        // Plane rectangle.
+        let px0 = x0 >> phs;
+        let py0 = y0 >> pvs;
+        let pw = ((x0 + w + (1 << phs) - 1) >> phs) - px0;
+        let ph = ((y0 + h + (1 << pvs) - 1) >> pvs) - py0;
+        let (sox, soy) = (ox >> phs, oy >> pvs);
+        // The last column and row of the overlay picture's plane.
+        let last = (ow.div_ceil(1 << phs) - 1).saturating_sub(sox);
+        let bottom = oh.div_ceil(1 << pvs) - 1;
+        let src = &ov.planes[p];
+        let dstride = dp.stride;
+        let row = |(r, drow): (usize, &mut [u8])| {
+            let Some(d) = T::of_mut(drow).get_mut(px0..px0 + pw) else { return };
+            let Some(s) = src.data.get((soy + r) * src.stride..).and_then(|s| T::of(s).get(sox..)) else { return };
+            let mut own = Vec::new();
+            let a: &[T] = if sub {
+                own.resize(pw, T::default());
+                of_ov.row(&mut own, sox, soy + r, last, soy + r >= bottom);
+                &own
+            } else {
+                let a = alpha.data.get((soy + r) * alpha.stride..).and_then(|a| T::of(a).get(sox..sox + pw));
+                let Some(a) = a else { return };
+                a
+            };
+            match main_alpha {
+                None => {
+                    for ((dv, &sv), &a) in d.iter_mut().zip(s).zip(a) {
+                        *dv = T::blend(*dv, sv, a.get() as i32);
+                    }
+                }
+                Some((data, stride)) => {
+                    let mut below = Vec::new();
+                    let da: &[T] = if sub {
+                        below.resize(pw, T::default());
+                        let m = ChromaAlpha { data, stride, size: (mw, mh), sub: (hs, vs) };
+                        m.row(&mut below, px0, py0 + r, last, soy + r >= bottom);
+                        &below
+                    } else {
+                        let a = data.get((py0 + r) * stride..).and_then(|a| T::of(a).get(px0..px0 + pw));
+                        let Some(a) = a else { return };
+                        a
+                    };
+                    for (((dv, &sv), &a), &da) in d.iter_mut().zip(s).zip(a).zip(da) {
+                        *dv = T::blend(*dv, sv, T::weight(a, da));
+                    }
+                }
+            }
+        };
+        if par {
+            dp.data[py0 * dstride..].par_chunks_mut(dstride).take(ph).enumerate().for_each(row);
+        } else {
+            dp.data[py0 * dstride..].chunks_mut(dstride).take(ph).enumerate().for_each(row);
+        }
+    }
+    if let Some(dp) = main_alpha.first_mut() {
+        // Alpha of both: a + da * (1 - a).
+        for (r, drow) in dp.data.chunks_mut(dp.stride).skip(y0).take(h).enumerate() {
+            let a = alpha.data.get((oy + r) * alpha.stride..).and_then(|a| T::of(a).get(ox..ox + w));
+            let (Some(d), Some(a)) = (T::of_mut(drow).get_mut(x0..x0 + w), a) else { return };
+            for (dv, &a) in d.iter_mut().zip(a) {
+                *dv = T::blend(*dv, T::put(T::OPAQUE), a.get() as i32);
+            }
         }
     }
 }
@@ -420,86 +617,15 @@ pub fn overlay_frame(main: &mut VideoFrame, ov: &VideoFrame, x: i64, y: i64) {
     let par = w * h >= PAR_PIXELS;
     let md = main.format.desc();
     if matches!(md.kind, PixelKind::PlanarYuv | PixelKind::PlanarRgb) {
-        let (hs, vs) =
-            if md.kind == PixelKind::PlanarYuv { (md.log2_cw as usize, md.log2_ch as usize) } else { (0, 0) };
-        if ov.planes.len() < 4 || main.planes.len() < 3 {
+        if (md.depth > 8) != (ov.format.desc().depth > 8) {
             return;
         }
-        let (ow, oh) = (ov.width, ov.height);
-        let (mw, mh) = (main.width, main.height);
-        let alpha = &ov.planes[3];
-        let of_ov = ChromaAlpha { data: &alpha.data, stride: alpha.stride, size: (ow, oh), sub: (hs, vs) };
-        let (colour, main_alpha) = main.planes.split_at_mut(3);
-        // (the colours need the opacity of the main picture from before)
-        for (p, dp) in colour.iter_mut().enumerate() {
-            let main_alpha = main_alpha.first().map(|a| (&a.data[..], a.stride));
-            let sub = (hs, vs) != (0, 0) && p > 0;
-            let (phs, pvs) = if sub { (hs, vs) } else { (0, 0) };
-            // Plane rectangle.
-            let px0 = x0 >> phs;
-            let py0 = y0 >> pvs;
-            let pw = ((x0 + w + (1 << phs) - 1) >> phs) - px0;
-            let ph = ((y0 + h + (1 << pvs) - 1) >> pvs) - py0;
-            let (sox, soy) = (ox >> phs, oy >> pvs);
-            // The last column and row of the overlay picture's plane.
-            let last = (ow.div_ceil(1 << phs) - 1).saturating_sub(sox);
-            let bottom = oh.div_ceil(1 << pvs) - 1;
-            let src = &ov.planes[p];
-            let dstride = dp.stride;
-            let row = |(r, drow): (usize, &mut [u8])| {
-                let Some(d) = drow.get_mut(px0..px0 + pw) else { return };
-                let Some(s) = src.data.get((soy + r) * src.stride + sox..) else { return };
-                let mut own = Vec::new();
-                let a: &[u8] = if sub {
-                    own.resize(pw, 0);
-                    of_ov.row(&mut own, sox, soy + r, last, soy + r >= bottom);
-                    &own
-                } else {
-                    let at = (soy + r) * alpha.stride + sox;
-                    let Some(a) = alpha.data.get(at..at + pw) else { return };
-                    a
-                };
-                match main_alpha {
-                    None => {
-                        for ((dv, &sv), &a) in d.iter_mut().zip(s).zip(a) {
-                            *dv = blend8(*dv, sv, a);
-                        }
-                    }
-                    Some((data, stride)) => {
-                        let mut below = Vec::new();
-                        let da: &[u8] = if sub {
-                            below.resize(pw, 0);
-                            let m = ChromaAlpha { data, stride, size: (mw, mh), sub: (hs, vs) };
-                            m.row(&mut below, px0, py0 + r, last, soy + r >= bottom);
-                            &below
-                        } else {
-                            let at = (py0 + r) * stride + px0;
-                            let Some(a) = data.get(at..at + pw) else { return };
-                            a
-                        };
-                        for (((dv, &sv), &a), &da) in d.iter_mut().zip(s).zip(a).zip(da) {
-                            *dv = blend8(*dv, sv, weight8(a, da));
-                        }
-                    }
-                }
-            };
-            if par {
-                dp.data[py0 * dstride..].par_chunks_mut(dstride).take(ph).enumerate().for_each(row);
-            } else {
-                dp.data[py0 * dstride..].chunks_mut(dstride).take(ph).enumerate().for_each(row);
-            }
-        }
-        if let Some(dp) = main_alpha.first_mut() {
-            // Alpha of both: a + da * (1 - a).
-            for (r, drow) in dp.data.chunks_mut(dp.stride).skip(y0).take(h).enumerate() {
-                let at = (oy + r) * alpha.stride + ox;
-                let (Some(d), Some(a)) = (drow.get_mut(x0..x0 + w), alpha.data.get(at..at + w)) else { return };
-                for (dv, &a) in d.iter_mut().zip(a) {
-                    *dv = blend8(*dv, 255, a);
-                }
-            }
-        }
-        return;
+        let area = ((x0, y0), (ox, oy), (w, h));
+        return if md.depth > 8 {
+            overlay_planes::<[u8; 2]>(main, ov, area)
+        } else {
+            overlay_planes::<u8>(main, ov, area)
+        };
     }
     // Packed RGB.
     let (Some(ml), Some(ol)) = (pixconv::rgb8_layout(main.format), pixconv::rgb8_layout(ov.format)) else { return };
@@ -614,9 +740,24 @@ impl Filter for Overlay {
             OvFormat::Yuv420 => vec![Yuva420p],
             OvFormat::Yuv422 => vec![Yuva422p],
             OvFormat::Yuv444 => vec![Yuva444p],
+            OvFormat::Yuv420p10 => vec![Yuva420p10le],
+            OvFormat::Yuv422p10 => vec![Yuva422p10le],
+            OvFormat::Yuv444p10 => vec![Yuva444p10le],
             OvFormat::Rgb => vec![Rgba, Bgra, Argb, Abgr],
             OvFormat::Gbrp => vec![Gbrap],
-            OvFormat::Auto => vec![Yuva420p, Yuva422p, Yuva444p, Rgba, Bgra, Argb, Abgr, Gbrap],
+            OvFormat::Auto => vec![
+                Yuva420p,
+                Yuva422p,
+                Yuva444p,
+                Rgba,
+                Bgra,
+                Argb,
+                Abgr,
+                Gbrap,
+                Yuva420p10le,
+                Yuva422p10le,
+                Yuva444p10le,
+            ],
         })
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
@@ -1113,122 +1254,125 @@ const BLEND_MODES: &[&str] = &[
     "hardoverlay",
 ];
 
-/// The blend function `f(top, bottom)` of a mode, on 0..255 values.
-fn blend_fn(mode: &str, a: i32, b: i32) -> i32 {
+/// The blend function `f(top, bottom)` of a mode, on samples of `depth` bits.
+fn blend_fn(mode: &str, a: i32, b: i32, depth: u32) -> i32 {
+    let max = (1i32 << depth) - 1;
+    let half = 1i32 << (depth - 1);
+    let (maxf, halff) = (max as f64, half as f64);
     let (af, bf) = (a as f64, b as f64);
-    let burn = |a: i32, b: i32| if a == 0 { a } else { (255 - ((255 - b) << 8) / a).max(0) };
-    let dodge = |a: i32, b: i32| if a == 255 { a } else { ((b << 8) / (255 - a)).min(255) };
+    let burn = |a: i32, b: i32| if a == 0 { a } else { (max - ((max - b) << depth) / a).max(0) };
+    let dodge = |a: i32, b: i32| if a == max { a } else { ((b << depth) / (max - a)).min(max) };
     let v = match mode {
         "normal" => a,
         "addition" => a + b,
-        "grainmerge" => a + b - 128,
+        "grainmerge" => a + b - half,
         "and" => a & b,
         "average" => (a + b) / 2,
         "burn" => burn(a, b),
         "darken" => a.min(b),
         "difference" => (a - b).abs(),
-        "grainextract" => 128 + a - b,
+        "grainextract" => half + a - b,
         "divide" => {
             if b == 0 {
-                255
+                max
             } else {
-                255 * a / b
+                max * a / b
             }
         }
         "dodge" => dodge(a, b),
-        "exclusion" => a + b - 2 * a * b / 255,
+        "exclusion" => a + b - 2 * a * b / max,
         "freeze" => {
             if b == 0 {
                 0
             } else {
-                255 - (255 - a) * (255 - a) / b
+                max - (max - a) * (max - a) / b
             }
         }
         "glow" => {
-            if a == 255 {
+            if a == max {
                 a
             } else {
-                b * b / (255 - a)
+                b * b / (max - a)
             }
         }
         "hardlight" => {
-            if b < 128 {
-                2 * (a * b / 255)
+            if b < half {
+                2 * (a * b / max)
             } else {
-                255 - 2 * ((255 - a) * (255 - b) / 255)
+                max - 2 * ((max - a) * (max - b) / max)
             }
         }
         "hardmix" => {
-            if a < 255 - b {
+            if a < max - b {
                 0
             } else {
-                255
+                max
             }
         }
         "heat" => {
             if a == 0 {
                 0
             } else {
-                255 - (255 - b) * (255 - b) / a
+                max - (max - b) * (max - b) / a
             }
         }
         "lighten" => a.max(b),
         "linearlight" => {
-            if b < 128 {
-                b + 2 * a - 255
+            if b < half {
+                b + 2 * a - max
             } else {
-                b + 2 * (a - 128)
+                b + 2 * (a - half)
             }
         }
-        "multiply" => a * b / 255,
-        "multiply128" => ((af - 128.0) * bf / 32.0 + 128.0).clamp(0.0, 255.0) as i32,
-        "negation" => 255 - (255 - a - b).abs(),
+        "multiply" => a * b / max,
+        "multiply128" => ((af - halff) * bf / (halff / 4.0) + halff).clamp(0.0, maxf) as i32,
+        "negation" => max - (max - a - b).abs(),
         "or" => a | b,
         "overlay" => {
-            if a < 128 {
-                2 * (a * b / 255)
+            if a < half {
+                2 * (a * b / max)
             } else {
-                255 - 2 * ((255 - a) * (255 - b) / 255)
+                max - 2 * ((max - a) * (max - b) / max)
             }
         }
-        "phoenix" => a.min(b) - a.max(b) + 255,
+        "phoenix" => a.min(b) - a.max(b) + max,
         "pinlight" => {
-            if b < 128 {
+            if b < half {
                 a.min(2 * b)
             } else {
-                a.max(2 * (b - 128))
+                a.max(2 * (b - half))
             }
         }
         "reflect" => {
-            if b == 255 {
+            if b == max {
                 b
             } else {
-                a * a / (255 - b)
+                a * a / (max - b)
             }
         }
-        "screen" => 255 - (255 - a) * (255 - b) / 255,
-        "softlight" => a * a / 255 + 2 * (b * (a * (255 - a) / 255) / 255),
+        "screen" => max - (max - a) * (max - b) / max,
+        "softlight" => a * a / max + 2 * (b * (a * (max - a) / max) / max),
         "subtract" => a - b,
         "vividlight" => {
-            if a < 128 {
+            if a < half {
                 burn(2 * a, b)
             } else {
-                dodge(2 * (a - 128), b)
+                dodge(2 * (a - half), b)
             }
         }
         "xor" => a ^ b,
-        "extremity" => (255 - a - b).abs(),
+        "extremity" => (max - a - b).abs(),
         "softdifference" => {
             if a > b {
-                if b == 255 {
+                if b == max {
                     0
                 } else {
-                    (a - b) * 255 / (255 - b)
+                    (a - b) * max / (max - b)
                 }
             } else if b == 0 {
                 0
             } else {
-                (b - a) * 255 / b
+                (b - a) * max / b
             }
         }
         "geometric" => (af * bf).sqrt().round() as i32,
@@ -1239,24 +1383,24 @@ fn blend_fn(mode: &str, a: i32, b: i32) -> i32 {
                 2 * a * b / (a + b)
             }
         }
-        "bleach" => ((255 - b) + (255 - a) - 255) & 255,
-        "stain" => (2 * 255 - a - b) & 255,
+        "bleach" => ((max - b) + (max - a) - max) & max,
+        "stain" => (2 * max - a - b) & max,
         "interpolate" => {
             let pi = std::f64::consts::PI;
-            (255.0 * (2.0 - (af * pi / 255.0).cos() - (bf * pi / 255.0).cos()) * 0.25).round() as i32
+            (maxf * (2.0 - (af * pi / maxf).cos() - (bf * pi / maxf).cos()) * 0.25).round() as i32
         }
         "hardoverlay" => {
-            if a == 255 {
-                255
-            } else if a > 128 {
-                255 * b / (2 * 255 - 2 * a)
+            if a == max {
+                max
+            } else if a > half {
+                max * b / (2 * max - 2 * a)
             } else {
-                2 * a * b / 255
+                2 * a * b / max
             }
         }
         _ => a,
     };
-    v.clamp(0, 255)
+    v.clamp(0, max)
 }
 
 /// Blend table for one plane: `lut[(top << 8) | bottom]`, or `None` for "keep top".
@@ -1273,12 +1417,24 @@ fn blend_lut(mode: &str, opacity: f64) -> Option<Vec<u8>> {
                 "normal" => b as f64 + (a - b) as f64 * opacity,
                 "bleach" => a as f64 + (255 - a - b - a) as f64 * opacity,
                 "stain" => a as f64 + (2 * 255 - a - b - a) as f64 * opacity,
-                _ => a as f64 + (blend_fn(mode, a, b) - a) as f64 * opacity,
+                _ => a as f64 + (blend_fn(mode, a, b, 8) - a) as f64 * opacity,
             };
             lut[((a << 8) | b) as usize] = v as i32 as u8;
         }
     }
     Some(lut)
+}
+
+/// One sample of `depth` > 8 bits.
+fn blend_deep(mode: &str, opacity: f64, a: u16, b: u16, depth: u32) -> u16 {
+    let (a, b, max) = (a as i32, b as i32, (1i32 << depth) - 1);
+    let v = match mode {
+        "normal" => b as f64 + (a - b) as f64 * opacity,
+        "bleach" => a as f64 + (max - a - b - a) as f64 * opacity,
+        "stain" => a as f64 + (2 * max - a - b - a) as f64 * opacity,
+        _ => a as f64 + (blend_fn(mode, a, b, depth) - a) as f64 * opacity,
+    };
+    v as i32 as u16
 }
 
 const BLEND_VARS: &[&str] = &["X", "Y", "W", "H", "SW", "SH", "T", "N", "A", "B", "TOP", "BOTTOM"];
@@ -1293,13 +1449,27 @@ struct BlendParams {
 }
 
 impl BlendParams {
+    /// Packed pixels only where all components are treated alike; the others are blended in
+    /// planar formats, as everything is in ffmpeg.
+    fn formats(&self) -> Vec<PixelFormat> {
+        let alike = self.exprs.iter().all(|e| e.is_none())
+            && self.modes.windows(2).all(|m| m[0] == m[1])
+            && self.opacity.windows(2).all(|o| o[0] == o[1]);
+        let mut formats = blend_formats();
+        formats.retain(|f| alike || !matches!(f.desc().kind, PixelKind::PackedRgb | PixelKind::PackedYuv));
+        formats
+    }
+
     fn configure(&mut self, fmt: PixelFormat, name: &str) -> Result<()> {
         let planes = fmt.desc().planes as usize;
-        if self.exprs.iter().any(|e| e.is_some()) && planes == 1 && fmt != PixelFormat::Gray8 {
+        if self.exprs.iter().any(|e| e.is_some()) && planes == 1 && !fmt.is_gray() {
             return Err(Error::unsupported(format!("{name}: expressions need a planar pixel format (got {fmt})")));
         }
         // Packed formats have one plane holding every component: one mode for all.
-        self.luts = (0..planes).map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)])).collect();
+        // (more than eight bits: computed as needed)
+        self.luts = (0..if fmt.desc().depth > 8 { 0 } else { planes })
+            .map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)]))
+            .collect();
         Ok(())
     }
 
@@ -1307,6 +1477,9 @@ impl BlendParams {
     fn apply(&self, top: &mut VideoFrame, bottom: &VideoFrame, n: i64) {
         let planes = top.format.desc().planes as usize;
         let t = top.pts.map_or(f64::NAN, |p| p as f64 * top.time_base.as_f64());
+        if top.format.desc().depth > 8 {
+            return self.apply_deep(top, bottom, n, t);
+        }
         for p in 0..planes.min(top.planes.len()).min(bottom.planes.len()) {
             let rb = top.format.plane_row_bytes(p, top.width);
             let rows = top.format.plane_height(p, top.height);
@@ -1346,6 +1519,43 @@ impl BlendParams {
             } else {
                 tp.data.chunks_mut(ts).take(rows).enumerate().for_each(row);
             }
+        }
+    }
+}
+
+impl BlendParams {
+    /// [`BlendParams::apply`] for planar formats with more than eight bits.
+    fn apply_deep(&self, top: &mut VideoFrame, bottom: &VideoFrame, n: i64, t: f64) {
+        let fmt = top.format;
+        let depth = fmt.desc().depth as u32;
+        let get = |s: &[u8]| u16::from_le_bytes([s[0], s[1]]);
+        for p in 0..(fmt.desc().planes as usize).min(top.planes.len()).min(bottom.planes.len()) {
+            let (w, rows) = (fmt.plane_width(p, top.width), fmt.plane_height(p, top.height));
+            let (sw, sh) = (w as f64 / top.width.max(1) as f64, rows as f64 / top.height.max(1) as f64);
+            let (mode, opacity, expr) = (self.modes[p.min(3)].as_str(), self.opacity[p.min(3)], &self.exprs[p.min(3)]);
+            if expr.is_none() && mode == "normal" && opacity >= 1.0 {
+                continue;
+            }
+            let (tp, bp) = (&mut top.planes[p], &bottom.planes[p]);
+            tp.data.par_chunks_mut(tp.stride).take(rows).enumerate().for_each(|(y, trow)| {
+                let pairs = trow[..2 * w].chunks_exact_mut(2).zip(bp.data[y * bp.stride..].chunks_exact(2));
+                if let Some(e) = expr {
+                    let mut st = fffmpeg_core::expr::ExprState::new();
+                    let mut v = [0.0, y as f64, w as f64, rows as f64, sw, sh, t, (n + 1) as f64, 0.0, 0.0, 0.0, 0.0];
+                    for (x, (o, b)) in pairs.enumerate() {
+                        let (a, b) = (get(o) as f64, get(b) as f64);
+                        v[0] = x as f64;
+                        (v[8], v[9], v[10], v[11]) = (a, b, a, b);
+                        let r = e.eval_state(&v, &mut st);
+                        o.copy_from_slice(&(if r.is_finite() { r as i64 as u16 } else { 0 }).to_le_bytes());
+                    }
+                } else {
+                    for (o, b) in pairs {
+                        let r = blend_deep(mode, opacity, get(o), get(b), depth);
+                        o.copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+            });
         }
     }
 }
@@ -1392,11 +1602,11 @@ pub fn make_tblend(o: &Options) -> Result<Box<dyn Filter>> {
 impl Filter for TBlend {
     crate::geom::one_in_one_out!();
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
-        Some(blend_formats())
+        Some(self.params.formats())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let a = inputs.first().ok_or_else(|| Error::arg("tblend: needs an input"))?;
-        if !blend_formats().contains(&a.pix_fmt) {
+        if !self.params.formats().contains(&a.pix_fmt) {
             return Err(Error::unsupported(format!("tblend: unsupported pixel format {}", a.pix_fmt)));
         }
         self.params.configure(a.pix_fmt, "tblend")?;
@@ -1430,7 +1640,14 @@ pub struct Blend {
 }
 
 fn blend_formats() -> Vec<PixelFormat> {
-    util::byte_formats().into_iter().filter(|f| f.desc().depth == 8).collect()
+    util::byte_formats()
+        .into_iter()
+        .filter(|f| {
+            let d = f.desc();
+            d.depth == 8
+                || (matches!(d.kind, PixelKind::PlanarYuv | PixelKind::PlanarRgb | PixelKind::Gray) && d.depth <= 12)
+        })
+        .collect()
 }
 
 pub fn make_blend(o: &Options) -> Result<Box<dyn Filter>> {
@@ -1470,7 +1687,7 @@ impl Filter for Blend {
         vec![MediaType::Video]
     }
     fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
-        Some(blend_formats())
+        Some(self.params.formats())
     }
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         if inputs.len() != 2 {
@@ -1483,7 +1700,7 @@ impl Filter for Blend {
                 a.width, a.height, b.width, b.height
             )));
         }
-        if !blend_formats().contains(&a.pix_fmt) {
+        if !self.params.formats().contains(&a.pix_fmt) {
             return Err(Error::unsupported(format!("blend: unsupported pixel format {}", a.pix_fmt)));
         }
         self.format = a.pix_fmt;
@@ -1982,7 +2199,22 @@ impl Filter for Tile {
 
 fn alpha_formats() -> Vec<PixelFormat> {
     use PixelFormat::*;
-    vec![Yuva420p, Yuva422p, Yuva444p, Rgba, Bgra, Argb, Abgr, Gbrap, Ya8]
+    vec![
+        Yuva420p,
+        Yuva422p,
+        Yuva444p,
+        Rgba,
+        Bgra,
+        Argb,
+        Abgr,
+        Gbrap,
+        Ya8,
+        Yuva420p10le,
+        Yuva422p10le,
+        Yuva444p10le,
+        Gbrap10le,
+        Gbrap12le,
+    ]
 }
 
 /// Byte offset of the alpha sample inside a packed pixel and the pixel size.
@@ -2007,17 +2239,17 @@ impl Filter for AlphaExtract {
     fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
         let inp = inputs.first().ok_or_else(|| Error::arg("alphaextract: missing input"))?;
         let mut out = inp.clone();
-        out.pix_fmt = PixelFormat::Gray8;
+        out.pix_fmt = ExtractPlanes::out_format(inp.pix_fmt);
         out.color = ColorInfo { range: ColorRange::Full, ..inp.color };
         Ok(vec![out])
     }
     fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let f = frame.into_video()?;
         util::check_frame(&f, "alphaextract")?;
-        let mut g = VideoFrame::new(PixelFormat::Gray8, f.width, f.height);
+        let mut g = VideoFrame::new(ExtractPlanes::out_format(f.format), f.width, f.height);
         g.copy_props(&f);
         g.color = ColorInfo { range: ColorRange::Full, ..f.color };
-        let w = f.width;
+        let w = f.width * f.format.bytes_per_sample();
         if let Some((ao, px)) = packed_alpha(f.format) {
             let sp = &f.planes[0];
             for (y, drow) in g.planes[0].data.chunks_exact_mut(w).enumerate() {
@@ -2026,7 +2258,7 @@ impl Filter for AlphaExtract {
                     *d = s[ao];
                 }
             }
-        } else if f.format.has_alpha() && f.planes.len() >= 4 && f.format.bytes_per_sample() == 1 {
+        } else if f.format.has_alpha() && f.planes.len() >= 4 {
             let sp = &f.planes[3];
             for (y, drow) in g.planes[0].data.chunks_exact_mut(w).enumerate() {
                 drow.copy_from_slice(&sp.data[y * sp.stride..y * sp.stride + w]);
@@ -2199,10 +2431,11 @@ impl ExtractPlanes {
         }
     }
     fn out_format(fmt: PixelFormat) -> PixelFormat {
-        if fmt.bytes_per_sample() == 2 {
-            PixelFormat::Gray16le
-        } else {
-            PixelFormat::Gray8
+        match fmt.desc().depth {
+            10 => PixelFormat::Gray10le,
+            12 => PixelFormat::Gray12le,
+            8 => PixelFormat::Gray8,
+            _ => PixelFormat::Gray16le,
         }
     }
 }
@@ -2219,7 +2452,7 @@ impl Filter for ExtractPlanes {
             PixelFormat::ALL
                 .iter()
                 .copied()
-                .filter(|f| f.desc().planes > 1 || *f == PixelFormat::Gray8 || *f == PixelFormat::Gray16le)
+                .filter(|f| f.desc().planes > 1 || (f.desc().kind == PixelKind::Gray && !f.desc().alpha))
                 .filter(|f| self.planes.iter().all(|c| Self::plane_index(*f, *c).is_some()))
                 .collect(),
         )

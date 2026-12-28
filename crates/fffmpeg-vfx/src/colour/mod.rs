@@ -23,9 +23,9 @@ pub fn register(reg: &mut Registry) {
     misc::register(reg);
 }
 
-/// 8-bit RGB formats the per-pixel RGB filters work on natively (packed and planar).
+/// RGB formats the per-pixel RGB filters work on natively (packed and planar).
 pub(crate) fn rgb_formats() -> Vec<PixelFormat> {
-    crate::common::fmts(&[crate::common::RGB8, crate::common::GBR8])
+    crate::common::fmts(&[crate::common::RGB8, crate::common::GBR8, crate::common::GBR_DEEP])
 }
 
 /// Apply `f([r, g, b, a]) -> [r, g, b, a]` to every pixel of an 8-bit RGB frame (packed
@@ -270,6 +270,58 @@ pub(crate) fn non_identity(l: [u8; 256]) -> Option<[u8; 256]> {
 #[inline]
 pub(crate) fn lrint(v: f64) -> i64 {
     v.round_ties_even() as i64
+}
+
+/// [`map_rgb`] for planar RGB with more than eight bits; an alpha of `peak` where there is
+/// none.
+pub(crate) fn map_rgb_deep<F>(frame: &mut VideoFrame, f: F)
+where
+    F: Fn([i32; 4]) -> [i32; 4] + Sync + Send,
+{
+    let (w, h, max) = (frame.width, frame.height, crate::common::peak(frame.format));
+    let (gp, rest) = frame.planes.split_at_mut(1);
+    let (bp, rest) = rest.split_at_mut(1);
+    let (rp, ap) = rest.split_at_mut(1);
+    let (gs, bs, rs) = (gp[0].stride, bp[0].stride, rp[0].stride);
+    let get = |r: &[u8], x: usize| u16::from_le_bytes([r[2 * x], r[2 * x + 1]]) as i32;
+    let put = |r: &mut [u8], x: usize, v: i32| r[2 * x..2 * x + 2].copy_from_slice(&(v as u16).to_le_bytes());
+    let mut none: Vec<u8> = Vec::new();
+    let (alpha, astride, has) = match ap.first_mut() {
+        Some(a) => (&mut a.data, a.stride, true),
+        None => {
+            none.resize(h, 0);
+            (&mut none, 1, false)
+        }
+    };
+    gp[0]
+        .data
+        .par_chunks_mut(gs)
+        .zip(bp[0].data.par_chunks_mut(bs))
+        .zip(rp[0].data.par_chunks_mut(rs))
+        .zip(alpha.par_chunks_mut(astride))
+        .take(h)
+        .for_each(|(((g, b), r), a)| {
+            for x in 0..w {
+                let o = f([get(r, x), get(g, x), get(b, x), if has { get(a, x) } else { max }]);
+                put(r, x, o[0]);
+                put(g, x, o[1]);
+                put(b, x, o[2]);
+                if has {
+                    put(a, x, o[3]);
+                }
+            }
+        });
+}
+
+/// [`apply_rgb_luts`] for planar RGB with more than eight bits: a table per channel, in the
+/// order R, G, B, A.
+pub(crate) fn apply_rgb_tables(frame: &mut VideoFrame, tables: &[Option<Vec<u16>>; 4]) {
+    let (w, h) = (frame.width, frame.height);
+    for (p, c) in [(0usize, 1usize), (1, 2), (2, 0), (3, 3)] {
+        if let (Some(l), Some(pl)) = (&tables[c], frame.planes.get_mut(p)) {
+            crate::common::apply_table(pl, w, h, true, l);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! `fillborders`: overwrite the borders of the picture (smear, mirror, fixed, reflect,
-//! wrap, fade). Works plane by plane on 8-bit planar formats.
+//! wrap, fade). Works plane by plane on planar formats.
 use super::drawbox::rgb_to_yuv_ccir;
 use crate::color::Rgba;
-use crate::common::{self, VideoFilter};
+use crate::common::{self, by_depth, Sample, VideoFilter};
 use fffmpeg_core::{Error, Filter, LinkInfo, Options, PixelFormat, PixelKind, Plane, Registry, Result, VideoFrame};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -36,7 +36,7 @@ struct Geo {
 }
 
 /// Fill the left and right borders of one row from pixels of the same row.
-fn fill_row(row: &mut [u8], g: Geo, mode: Mode) {
+fn fill_row<T: Sample>(row: &mut [T], g: Geo, mode: Mode) {
     let (w, l, r) = (g.w, g.l, g.r);
     let last = w - 1;
     match mode {
@@ -85,18 +85,20 @@ fn copy_row(p: &mut Plane, w: usize, dst: usize, src: usize) {
 /// ffmpeg's fade interpolation, as observed from its output: both weighted terms are
 /// divided separately in 8.8 fixed point, then added and shifted.
 #[inline]
-fn fade_in(fill: u8, src: u8, pos: usize, len: usize) -> u8 {
+fn fade_in<T: Sample>(fill: T, src: T, pos: usize, len: usize) -> T {
+    let (fill, src) = (fill.get() as usize, src.get() as usize);
     // Fully `fill` at pos 0, approaching `src` towards the picture.
-    ((fill as usize * 256 * (len - pos) / len + src as usize * 256 * pos / len) >> 8) as u8
+    T::put(((fill * 256 * (len - pos) / len + src * 256 * pos / len) >> 8) as i32)
 }
 
 #[inline]
-fn fade_out(fill: u8, src: u8, pos: usize, len: usize) -> u8 {
+fn fade_out<T: Sample>(fill: T, src: T, pos: usize, len: usize) -> T {
+    let (fill, src) = (fill.get() as usize, src.get() as usize);
     // `src` at pos 0, approaching `fill` towards the edge.
-    ((fill as usize * 256 * pos / len + src as usize * 256 * (len - pos) / len) >> 8) as u8
+    T::put(((fill * 256 * pos / len + src * 256 * (len - pos) / len) >> 8) as i32)
 }
 
-fn fill_plane(p: &mut Plane, g: Geo, mode: Mode, fill: u8) {
+fn fill_plane<T: Sample>(p: &mut Plane, g: Geo, mode: Mode, fill: T) {
     let Geo { w, h, l, r, t, b } = g;
     if w == 0 || h == 0 {
         return;
@@ -105,7 +107,7 @@ fn fill_plane(p: &mut Plane, g: Geo, mode: Mode, fill: u8) {
     match mode {
         Mode::Fixed => {
             for y in 0..h {
-                let row = &mut p.data[y * s..y * s + w];
+                let row = &mut T::row_mut(&mut p.data[y * s..])[..w];
                 if y < t || y >= h - b {
                     row.fill(fill);
                 } else {
@@ -116,18 +118,18 @@ fn fill_plane(p: &mut Plane, g: Geo, mode: Mode, fill: u8) {
         }
         Mode::Fade => {
             for y in 0..t {
-                for v in &mut p.data[y * s..y * s + w] {
+                for v in &mut T::row_mut(&mut p.data[y * s..])[..w] {
                     *v = fade_in(fill, *v, y, t);
                 }
             }
             for i in 0..b {
                 let y = h - b + i;
-                for v in &mut p.data[y * s..y * s + w] {
+                for v in &mut T::row_mut(&mut p.data[y * s..])[..w] {
                     *v = fade_out(fill, *v, i, b);
                 }
             }
             for y in 0..h {
-                let row = &mut p.data[y * s..y * s + w];
+                let row = &mut T::row_mut(&mut p.data[y * s..])[..w];
                 for x in 0..l {
                     row[x] = fade_in(fill, row[x], x, l);
                 }
@@ -138,7 +140,7 @@ fn fill_plane(p: &mut Plane, g: Geo, mode: Mode, fill: u8) {
         }
         _ => {
             for y in t..h - b {
-                fill_row(&mut p.data[y * s..y * s + w], g, mode);
+                fill_row(&mut T::row_mut(&mut p.data[y * s..])[..w], g, mode);
             }
             let last = h - 1;
             for y in 0..t {
@@ -148,7 +150,7 @@ fn fill_plane(p: &mut Plane, g: Geo, mode: Mode, fill: u8) {
                     Mode::Reflect => 2 * t - y,
                     _ => h - b - t + y,
                 };
-                copy_row(p, w, y, src.min(last));
+                copy_row(p, w * size_of::<T>(), y, src.min(last));
             }
             for y in 0..b {
                 let base = h - b;
@@ -158,7 +160,7 @@ fn fill_plane(p: &mut Plane, g: Geo, mode: Mode, fill: u8) {
                     Mode::Reflect => base.saturating_sub(2 + y),
                     _ => t + y,
                 };
-                copy_row(p, w, base + y, src.min(last));
+                copy_row(p, w * size_of::<T>(), base + y, src.min(last));
             }
         }
     }
@@ -166,7 +168,7 @@ fn fill_plane(p: &mut Plane, g: Geo, mode: Mode, fill: u8) {
 
 impl VideoFilter for FillBorders {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
 
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
@@ -210,7 +212,8 @@ impl VideoFilter for FillBorders {
             if g.l + g.r > w || g.t + g.b > h {
                 continue;
             }
-            fill_plane(&mut frame.planes[p], g, self.mode, fills[p.min(3)]);
+            let fill = (fills[p.min(3)] as i32) << (d.depth - 8);
+            by_depth!(fmt, T => fill_plane(&mut frame.planes[p], g, self.mode, T::put(fill)));
         }
         out.push(frame);
         Ok(())

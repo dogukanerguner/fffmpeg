@@ -122,7 +122,7 @@ fn make(o: &Options, mode: Mode, name: &'static str) -> Result<Box<dyn Filter>> 
             None => exprs.push(None),
         }
     }
-    Ok(common::wrap(Lut { mode, name, exprs, luts: [None; 4] }))
+    Ok(common::wrap(Lut { mode, name, exprs, luts: [None; 4], deep: Default::default() }))
 }
 
 struct Lut {
@@ -131,19 +131,23 @@ struct Lut {
     /// `None` = default (`clipval`).
     exprs: Vec<Option<Expr>>,
     luts: [Option<[u8; 256]>; 4],
+    /// The tables of formats with more than eight bits.
+    deep: [Vec<u16>; 4],
 }
 
 impl VideoFilter for Lut {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         // Gray is handled as its luma plane (ffmpeg converts it to full range 4:4:4 first,
         // which leaves the same luma).
-        let yuv: &[&[PixelFormat]] = &[common::YUV8, common::YUVA8, &[PixelFormat::Gray8]];
-        let rgb: &[&[PixelFormat]] = &[common::RGB8, common::GBR8];
+        let yuv: &[&[PixelFormat]] =
+            &[common::YUV8, common::YUVA8, &[PixelFormat::Gray8], common::YUV10, common::YUV12, common::YUVA10];
+        let rgb: &[&[PixelFormat]] = &[common::RGB8, common::GBR8, common::GBR_DEEP];
         Some(match self.mode {
             Mode::Yuv => common::fmts(yuv),
             Mode::Rgb => common::fmts(rgb),
             Mode::Any => {
-                common::fmts(&[common::YUV8, common::YUVA8, &[PixelFormat::Gray8], common::RGB8, common::GBR8])
+                let deep: &[&[PixelFormat]] = &[common::YUV10, common::YUV12, common::YUVA10, common::GRAY_DEEP];
+                common::fmts(&[&yuv[..3], rgb, deep].concat())
             }
         })
     }
@@ -152,13 +156,17 @@ impl VideoFilter for Lut {
         let limited = fmt.is_yuv() && !input.color.is_full();
         let default = Expr::parse("clipval", VARS)?;
         for c in 0..4 {
+            let unit = (1 << (fmt.desc().depth - 8)) as f64;
+            let peak = common::peak(fmt) as f64;
+            // (of planar RGB and gray with more bits ffmpeg only uses the values up to white with eight)
+            let top = if fmt.is_yuv() { peak } else { 255.0 * unit };
             let (min, max) = match (limited, c) {
-                (true, 0) => (16.0, 235.0),
-                (true, 1) | (true, 2) => (16.0, 240.0),
-                _ => (0.0, 255.0),
+                (true, 0) => (16.0 * unit, 235.0 * unit),
+                (true, 1) | (true, 2) => (16.0 * unit, 240.0 * unit),
+                _ => (0.0, top),
             };
             let e = self.exprs[c].as_ref().unwrap_or(&default);
-            let mut lut = [0u8; 256];
+            let mut lut = vec![0u16; common::peak(fmt) as usize + 1];
             for (i, out) in lut.iter_mut().enumerate() {
                 let val = i as f64;
                 let clipval = val.clamp(min, max);
@@ -170,15 +178,26 @@ impl VideoFilter for Lut {
                         self.name
                     )));
                 }
-                *out = r.clamp(0.0, 255.0) as u8;
+                *out = r.clamp(0.0, top) as u16;
             }
-            self.luts[c] = non_identity(lut);
+            if fmt.desc().depth > 8 {
+                self.deep[c] = lut;
+            } else {
+                self.luts[c] = non_identity(std::array::from_fn(|i| lut[i] as u8));
+            }
         }
         Ok(input.clone())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let fmt = frame.format;
-        if fmt.is_rgb() {
+        if fmt.desc().depth > 8 {
+            for p in 0..frame.planes.len().min(4) {
+                // (planes G, B, R, A)
+                let lut = &self.deep[if fmt.is_rgb() { [1, 2, 0, 3][p] } else { p }];
+                let (w, h) = common::plane_dims(fmt, p, frame.width, frame.height);
+                common::apply_table(&mut frame.planes[p], w, h, true, lut);
+            }
+        } else if fmt.is_rgb() {
             apply_rgb_luts(&mut frame, &self.luts);
         } else {
             for p in 0..frame.planes.len().min(4) {
