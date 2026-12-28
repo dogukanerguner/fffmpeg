@@ -42,6 +42,19 @@ judge() {
 stop() { kill "$1" 2> /dev/null; wait "$1" 2> /dev/null; }
 short() { basename "$1" | cut -c1-20; }
 
+# For multicast the receiver is another machine: servers hold on to the port, and send once
+# through every interface of their own.
+apart() {
+  if [ -z "${APART:-}" ]; then
+    APART=1
+    sudo ip netns add rtpc && sudo ip link add rtph type veth peer name rtpv netns rtpc && sudo ip addr add 10.77.0.1/24 dev rtph &&
+      sudo ip link set rtph up && sudo ip netns exec rtpc ip link set lo up && sudo ip netns exec rtpc ip addr add 10.77.0.2/24 dev rtpv &&
+      sudo ip netns exec rtpc ip link set rtpv up && sudo ip netns exec rtpc ip route add default via 10.77.0.1 &&
+      sudo ip route add 239.0.0.0/8 dev rtph || bad "no second network"
+  fi
+  sudo ip netns exec rtpc "$@"
+}
+
 port=21000
 # session NAME SENDER RECEIVER SOURCE: two rtp:// outputs, and the description of both. LATE=1:
 # the receiver comes when the sender is running already.
@@ -83,7 +96,8 @@ for s in $PEERS; do
   case $s in
   ffmpeg)
     for f in h264-aac h264-opus bframes-aac h265-opus h264-pcma; do
-      session "rtp, $f, ours to ffmpeg" "$FF" ffmpeg $f.mkv
+      # (it cannot write pictures without a dts to a file: B pictures go to GStreamer below)
+      [ $f = bframes-aac ] || session "rtp, $f, ours to ffmpeg" "$FF" ffmpeg $f.mkv
       # (ffmpeg gives its two outputs clocks of their own: the check is what it makes of them itself)
       SHOWN=1 session "rtp, $f, ffmpeg to ffmpeg" ffmpeg ffmpeg $f.mkv
       session "rtp, $f, ffmpeg to ours" ffmpeg "$FF" $f.mkv anysync
@@ -102,7 +116,7 @@ for s in $PEERS; do
       publish "rtsp, bframes-aac, $t, ours to ours" "$FF" "$FF" bframes-aac.mkv $t
     done ;;
   gstreamer)
-    for x in "h264-aac rtph264depay!h264parse rtpmp4gdepay!aacparse" "h264-opus rtph264depay!h264parse rtpopusdepay!opusparse" \
+    for x in "h264-aac rtph264depay!h264parse rtpmp4gdepay!aacparse" "bframes-aac rtph264depay!h264parse!h264timestamper rtpmp4gdepay!aacparse" "h264-opus rtph264depay!h264parse rtpopusdepay!opusparse" \
       "h265-opus rtph265depay!h265parse rtpopusdepay!opusparse" "h264-pcma rtph264depay!h264parse rtppcmadepay"; do
       set -- $x; port=$((port + 10)); rm -f s.sdp got.mkv
       "$FF" -v error -nostdin -re -i "$1.mkv" -map 0:v -c copy -f rtp "rtp://127.0.0.1:$port" -map 0:a -c copy -f rtp "rtp://127.0.0.1:$((port + 4))" -sdp_file s.sdp > tx.log 2>&1 & p=$!
@@ -161,11 +175,12 @@ P
     python3 gst.py > gstreamer.log 2>&1 & g=$!
     sleep 4
     for x in "http any" "udp_multicast group"; do
-      set -- $x; rm -f got.mkv
-      timeout -k 5 40 "$FF" -v error -nostdin -y -rtsp_transport "$1" -i "rtsp://127.0.0.1:18610/$2" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1
+      set -- $x; rm -f got.mkv; go=; [ "$1" = udp_multicast ] && go=apart && apart true
+      host=127.0.0.1; [ -n "$go" ] && host=10.77.0.1
+      $go timeout -k 5 40 "$FF" -v verbose -nostdin -y -rtsp_transport "$1" -i "rtsp://$host:18610/$2" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1
       judge "gstreamer's server, $1" h264-opus.mkv 5 $? rx.log
       rm -f got.mkv
-      timeout -k 5 40 ffmpeg -v error -nostdin -y -rtsp_transport "$1" -i "rtsp://127.0.0.1:18610/$2" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1
+      $go timeout -k 5 40 ffmpeg -v error -nostdin -y -rtsp_transport "$1" -i "rtsp://$host:18610/$2" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1
       SHOWN=1 judge "gstreamer's server, $1, ffmpeg" h264-opus.mkv 5 $? rx.log
     done
     stop $g ;;
@@ -206,12 +221,14 @@ Y
       local s r; rm -f got.mkv
       "$2" -v error -nostdin -re -i "$3" -map 0 -c copy "${@:6}" -f rtsp "$4/$5" > tx.log 2>&1 & s=$!
       sleep 2.5
-      timeout -k 5 40 ${PULL:-ffmpeg -rtsp_transport tcp} -v error -nostdin -y -i "$u/$5" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1; r=$?
+      ${GO:-} timeout -k 5 40 ${PULL:-ffmpeg -rtsp_transport tcp} -v error -nostdin -y -i "${FROM:-$u}/$5" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1; r=$?
       stop $s
       [ $r = 0 ] || tail -3 tx.log
       judge "$1" "$3" 5 $r rx.log hole
     }
-    for f in h264-aac h264-opus bframes-aac h265-opus h264-pcma; do
+    PULL="$FF -rtsp_transport tcp" to "publishing to mediamtx, bframes-aac, tcp, pulled by us" "$FF" bframes-aac.mkv $u live/b
+    SHOWN=1 PULL="$FF -rtsp_transport tcp" to "the same published by ffmpeg" ffmpeg bframes-aac.mkv $u live/bf
+    for f in h264-aac h264-opus h265-opus h264-pcma; do
       for t in tcp udp; do
         to "publishing to mediamtx, $f, $t" "$FF" $f.mkv $u live/$f-$t -rtsp_transport $t
         SHOWN=1 to "the same by ffmpeg" ffmpeg $f.mkv $u live/$f-$t-f -rtsp_transport $t
@@ -221,8 +238,10 @@ Y
     to "publishing to mediamtx, no transport given" "$FF" $f.mkv $u live/any
     to "publishing to mediamtx with a password" "$FF" $f.mkv "rtsp://camera:dummypassword@127.0.0.1:8554" closed
     to "publishing to mediamtx, rtsps" "$FF" $f.mkv "rtsps://localhost:8322" live/tls -ca_file ca.crt
+    apart true; FROM=rtsp://10.77.0.1:8554; GO=apart
     PULL="$FF -rtsp_transport udp_multicast" to "pulling from mediamtx by multicast" "$FF" $f.mkv $u live/group
     PULL="ffmpeg -rtsp_transport udp_multicast" SHOWN=1 to "the same by ffmpeg" "$FF" $f.mkv $u live/group2
+    FROM=; GO=
     refused() { # NAME URL
       timeout -k 5 30 "$FF" -v error -nostdin -re -i $f.mkv -t 3 -c copy -f rtsp "$2" > no.log 2>&1; local r=$?
       if [ $r != 0 ] && [ $r != 124 ] && ! grep -q wrongpassword no.log; then say "ok   mediamtx: $1: exit $r: $(head -1 no.log | cut -c1-200)"; else bad "$1: exit $r $(tail -2 no.log)"; fi
@@ -230,6 +249,11 @@ Y
     refused "wrong password" "rtsp://camera:wrongpassword@127.0.0.1:8554/closed"
     refused "no password" "$u/closed"
     refused "unknown certificate" "rtsps://127.0.0.1:8322/live/none"
+    # longer than a session lives without a word from us
+    "$FF" -v error -nostdin -re -stream_loop -1 -i $f.mkv -t 80 -map 0 -c copy -rtsp_transport udp -f rtsp "$u/live/long" > tx.log 2>&1 & p=$!
+    sleep 70; n=$(timeout 30 ffprobe -v error -rtsp_transport tcp -read_intervals %+3 -count_packets -select_streams v -show_entries stream=nb_read_packets -of csv=p=0 "$u/live/long" | tr -dc 0-9)
+    wait $p; r=$?
+    [ $r = 0 ] && [ "${n:-0}" -gt 40 ] && say "ok   mediamtx: 80 seconds over UDP" || bad "80 seconds: exit $r, $n pictures $(tail -2 tx.log)"
     # the server goes away and comes back
     "$FF" -v warning -nostdin -re -stream_loop -1 -i $f.mkv -t 32 -map 0 -c copy -rtsp_transport tcp -reconnect 1 -reconnect_delay_max 2 -f rtsp "$u/live/again" > tx.log 2>&1 & p=$!
     sleep 5; docker restart -t 1 rtp-mediamtx > /dev/null; sleep 9; rm -f got.mkv

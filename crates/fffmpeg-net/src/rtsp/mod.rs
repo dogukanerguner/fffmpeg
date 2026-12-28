@@ -509,6 +509,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
     let server = client.link.peer()?.ip().to_canonical();
     let (mut tracks, mut params, mut from) = (Vec::new(), Vec::new(), vec![server]);
     let mut starts = Vec::new();
+    let mut from_anywhere = false;
     for m in &session.media {
         if o.unwanted.contains(&m.kind.as_str()) {
             continue;
@@ -554,6 +555,10 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
             };
             verbose!("rtsp: stream {} comes to {group}, port {}", n / 2, ports.0);
             pair = Some(Pair::at(group, ports, None, o)?);
+            // It sends to a group from any of its addresses, not only from the one we know.
+            if transport_field(&t, "source").and_then(|s| s.parse::<IpAddr>().ok()).is_none_or(|s| s.is_unspecified()) {
+                from_anywhere = true;
+            }
         }
         match &mut pair {
             None => {
@@ -589,7 +594,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
         Lower::Udp | Lower::Multicast => {
             // (what arrives by UDP is numbered by our sockets, whatever the server says)
             let pairs: Vec<&Pair> = tracks.iter().filter_map(|t| t.pair.as_ref()).collect();
-            Some(Pump::start(&pairs, from)?)
+            Some(Pump::start(&pairs, if from_anywhere { Vec::new() } else { from })?)
         }
     };
     let uri = client.control.clone();

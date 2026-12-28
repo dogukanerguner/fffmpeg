@@ -16,6 +16,10 @@ on:
         description: "Only these parts of the SRT checks: ffmpeg, rendezvous, mediamtx, srs (empty = all)"
         required: false
         default: ""
+      rtp_parts:
+        description: "Only these parts of the RTP checks: ffmpeg, gstreamer, mediamtx, live555, icecast (empty = all)"
+        required: false
+        default: ""
       stress:
         description: "Only the stress test on Windows, for so many minutes"
         required: false
@@ -62,7 +66,7 @@ jobs:
       - name: Servers
         run: |
           set -o pipefail
-          timeout -k 10 1500 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} 2>&1 | tee servers.txt
+          timeout -k 10 2000 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} ${{ matrix.protocol == 'rtp' && inputs.rtp_parts || '' }} 2>&1 | tee servers.txt
       - name: Summary
         if: always()
         run: (echo '```'; grep -E "^(==|ok|FAIL|all good|  )" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true

@@ -3,7 +3,11 @@
 ## Unreleased
 
 - **`rtsp://` and `rtsps://` input**, in pure Rust: H.264, H.265, AAC, Opus and G.711 over UDP or TCP, with
-  authentication, reordering and the sender's clock.
+  authentication, reordering and the sender's clock; also by multicast, through an HTTP tunnel, and as a listener that a
+  sender publishes to (`-listen_timeout 60`, `-rtsp_flags listen`).
+- **RTSP output** (`-f rtsp rtsp://server/live`) and **RTP** without a server: `-f rtp rtp://host:port` with `-sdp_file`,
+  `.sdp` files as inputs, and `-f rtp_mpegts`.
+- **Icecast output**: `-f mp3 icecast://source:password@host:8000/live.mp3`.
 - `srt://` as receiver decrypts every packet with the key of its time, for senders that change keys too early on a bad
   network (0.5.0 and libsrt with a small `kmrefreshrate`).
 - `rtmp://` and `udp://` on Windows no longer go on with a socket after a timed out call, which the system does not
