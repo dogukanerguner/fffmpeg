@@ -349,7 +349,7 @@ pub fn samples(p: &Plane, w: usize, h: usize, deep: bool) -> Vec<u16> {
     for y in 0..h {
         let line = &p.data[y * p.stride..];
         if deep {
-            v.extend(line[..2 * w].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+            v.extend(line[..2 * w].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])));
         } else {
             v.extend(line[..w].iter().map(|b| *b as u16));
         }
@@ -362,7 +362,12 @@ pub fn store(p: &mut Plane, w: usize, h: usize, deep: bool, v: &[u16]) {
     for (y, src) in v.chunks_exact(w.max(1)).take(h).enumerate() {
         let line = &mut p.data[y * p.stride..];
         if deep {
-            line[..2 * w].chunks_exact_mut(2).zip(src).for_each(|(d, s)| d.copy_from_slice(&s.to_le_bytes()));
+            line[..2 * w]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(src)
+                .for_each(|(d, s)| d.copy_from_slice(&s.to_le_bytes()));
         } else {
             line[..w].iter_mut().zip(src).for_each(|(d, s)| *d = *s as u8);
         }

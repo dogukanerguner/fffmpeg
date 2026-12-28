@@ -240,12 +240,12 @@ impl Joint for Mix {
                 for y in 0..h {
                     acc.fill(0.0);
                     for (f, k) in set.iter().zip(&self.weights) {
-                        for (a, v) in acc.iter_mut().zip(f.planes[p].row(y).chunks_exact(2)) {
+                        for (a, v) in acc.iter_mut().zip(f.planes[p].row(y).as_chunks::<2>().0.iter()) {
                             *a += u16::from_le_bytes([v[0], v[1]]) as f32 * k;
                         }
                     }
                     let stride = o.planes[p].stride;
-                    for (d, a) in o.planes[p].data[y * stride..][..2 * w].chunks_exact_mut(2).zip(&acc) {
+                    for (d, a) in o.planes[p].data[y * stride..][..2 * w].as_chunks_mut::<2>().0.iter_mut().zip(&acc) {
                         let v = (a * self.scale).round_ties_even().clamp(0.0, peak) as u16;
                         d.copy_from_slice(&v.to_le_bytes());
                     }
@@ -403,8 +403,8 @@ impl Lut2 {
         let (e, t) = (&self.exprs[p], &mut self.deep[p]);
         let stride = o.planes[p].stride;
         for y in 0..h {
-            let b = other.planes[p].row(y).chunks_exact(2);
-            for (d, b) in o.planes[p].data[y * stride..][..2 * w].chunks_exact_mut(2).zip(b) {
+            let b = other.planes[p].row(y).as_chunks::<2>().0.iter();
+            for (d, b) in o.planes[p].data[y * stride..][..2 * w].as_chunks_mut::<2>().0.iter_mut().zip(b) {
                 let (x, y) = (u16::from_le_bytes([d[0], d[1]]), u16::from_le_bytes([b[0], b[1]]));
                 let (x, y) = (x as usize & peak, y as usize & peak);
                 let known = &mut t[x | y << bits];

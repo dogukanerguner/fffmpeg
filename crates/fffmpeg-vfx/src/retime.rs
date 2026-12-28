@@ -145,6 +145,7 @@ pub struct Framerate {
     /// Output frame duration in `out_tb`.
     step: i64,
     in_frame_dur: i64,
+    in_tb: Rational,
     /// The two frames around the next output time (timestamps already in `out_tb`).
     prev: Option<VideoFrame>,
     queue: VecDeque<VideoFrame>,
@@ -167,6 +168,7 @@ pub fn make_framerate(o: &Options) -> Result<Box<dyn Filter>> {
         out_tb: Rational::new(1, 50),
         step: 1,
         in_frame_dur: 1,
+        in_tb: Rational::MICROS,
         prev: None,
         queue: VecDeque::new(),
         next_pts: None,
@@ -179,8 +181,10 @@ pub fn make_framerate(o: &Options) -> Result<Box<dyn Filter>> {
 impl Framerate {
     fn emit(&self, mut f: VideoFrame, pts: i64, out: &mut FilterOutput) {
         f.pts = Some(pts);
+        // (the duration keeps the number it had in the time base of the input, whatever the new one
+        // makes of it: with a constant rate at the output ffmpeg repeats pictures by it)
+        f.duration = ts(f.duration, self.out_tb, self.in_tb);
         f.time_base = self.out_tb;
-        f.duration = self.step;
         out.push((0, Frame::Video(f)));
     }
 
@@ -250,9 +254,14 @@ impl Framerate {
                     self.prev.clone()
                 }
             } else {
-                let w = ((delta as i128 * 256 + interval as i128) / (2 * interval as i128)) as u32;
                 match (self.prev.as_ref(), self.queue.front()) {
-                    (Some(a), Some(b)) => Some(blend_frames(a, b, w.min(128), 7)),
+                    (Some(a), Some(b)) => {
+                        // the weights have 7 bits with 8-bit samples and 15 with deeper ones
+                        let shift = if a.format.desc().depth > 8 { 15 } else { 7 };
+                        let (delta, interval) = (delta as i128, interval as i128);
+                        let w = ((delta << (shift + 1)) + interval) / (2 * interval);
+                        Some(blend_frames(a, b, (w as u32).min(1 << shift), shift))
+                    }
                     _ => None,
                 }
             };
@@ -303,6 +312,7 @@ impl Filter for Framerate {
         let tb = f.time_base;
         f.pts = Some(ts(f.pts.unwrap_or(0), tb, self.out_tb));
         f.duration = ts(f.duration, tb, self.out_tb);
+        self.in_tb = tb;
         self.queue.push_back(f);
         self.run(out)
     }
