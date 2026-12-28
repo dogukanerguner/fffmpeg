@@ -228,6 +228,7 @@ def camera_clips(cache):
 # Presets that --encoder measures, and the fixed settings: equal CRF for the encoders whose
 # scales agree, a fixed quantiser of about the same quality for OpenH264.
 ENC_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"]
+ENC_SLOW_PRESETS = ["slower", "veryslow"]  # measured only when --only names them
 ENC_CRF, ENC_OPENH264_QP = "25", "27"
 
 
@@ -270,7 +271,7 @@ def encoder_inputs(d, cache):
 def encoder_table(a, d):
     """Time every preset of libfffh264, libx264 and OpenH264; returns (markdown, results)."""
     import math
-    presets = [p for p in ENC_PRESETS if not a.only or p in a.only.split(",")]
+    presets = [p for p in ENC_PRESETS + ENC_SLOW_PRESETS if (p in a.only.split(",") if a.only else p in ENC_PRESETS)]
     clips = encoder_inputs(d, a.clips or os.path.join(d, "clips"))
     base = lambda exe, clip: [exe, "-hide_banner", "-v", "error", "-nostats", "-y", "-i", clip]
     results, geo = [], lambda xs: math.exp(sum(map(math.log, xs)) / len(xs)) if xs else float("nan")
