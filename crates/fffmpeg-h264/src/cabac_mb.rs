@@ -261,7 +261,13 @@ impl<const BMI: bool> Bins<BMI> {
     /// absolute differences. Returns the signed difference.
     #[inline(always)]
     fn mvd_comp(&mut self, base: usize, sum: u32) -> R<i32> {
-        let inc = (sum >= 3) as usize + (sum > 32) as usize;
+        let inc = if sum < 3 {
+            0
+        } else if sum > 32 {
+            2
+        } else {
+            1
+        };
         if self.bin(base + inc) == 0 {
             return Ok(0);
         }

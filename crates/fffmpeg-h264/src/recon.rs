@@ -37,38 +37,6 @@ fn prefetch_rows(p: *const u8, stride: isize, rows: isize) {
     }
 }
 
-/// The last two cache line columns of reference pictures that were prefetched.
-#[derive(Clone, Copy, Default)]
-pub struct Prefetched {
-    /// Column (the line that row 0 would have) and first row.
-    seen: [(usize, isize); 2],
-}
-
-impl Prefetched {
-    /// The rows (first one and number) not asked for yet of the `rows` cache lines from
-    /// row `y` on, the first of them holding address `at`.
-    #[inline(always)]
-    fn missing(&mut self, at: usize, stride: isize, y: isize, rows: isize) -> Option<(isize, isize)> {
-        let column = (at >> 6).wrapping_sub((y * (stride >> 6)) as usize);
-        for s in self.seen.iter_mut() {
-            if s.0 == column {
-                let d = y - s.1;
-                if d == 0 {
-                    return None;
-                }
-                s.1 = y;
-                return Some(match d {
-                    d if d.abs() >= rows => (0, rows),
-                    d if d > 0 => (rows - d, d),
-                    d => (0, -d),
-                });
-            }
-        }
-        self.seen = [self.seen[1], (column, y)];
-        Some((0, rows))
-    }
-}
-
 impl Ctx {
     /// Prefetch the part of the current picture that the macroblocks four to seven
     /// positions further on are written to (macroblocks of one row share cache lines,
@@ -117,16 +85,20 @@ impl Ctx {
             let luma = planes[0].wrapping_offset((y - 2) * self.ls + x - 2);
             let chroma = (y >> 1) * self.cs + (x >> 1);
             let (cb, cr) = (planes[1].wrapping_offset(chroma), planes[2].wrapping_offset(chroma));
-            let [seen_luma, seen_chroma] = &mut self.prefetched[list];
             for k in 0..2 {
                 // Neighbouring macroblocks mostly ask for the same lines again.
-                if let Some((from, rows)) = seen_luma.missing(luma as usize + 64 * k, self.ls, y, 21) {
-                    prefetch_rows(luma.wrapping_offset(64 * k as isize + from * self.ls), self.ls, rows);
+                let line = (luma as usize >> 6) + k;
+                let seen = &mut self.prefetched[list][0];
+                if !seen.contains(&line) {
+                    *seen = [seen[1], line];
+                    prefetch_rows(luma.wrapping_add(64 * k), self.ls, 21);
                 }
-                if let Some((from, rows)) = seen_chroma.missing(cb as usize + 64 * k, self.cs, y >> 1, 9) {
-                    let at = 64 * k as isize + from * self.cs;
-                    prefetch_rows(cb.wrapping_offset(at), self.cs, rows);
-                    prefetch_rows(cr.wrapping_offset(at), self.cs, rows);
+                let line = (cb as usize >> 6) + k;
+                let seen = &mut self.prefetched[list][1];
+                if !seen.contains(&line) {
+                    *seen = [seen[1], line];
+                    prefetch_rows(cb.wrapping_add(64 * k), self.cs, 9);
+                    prefetch_rows(cr.wrapping_add(64 * k), self.cs, 9);
                 }
             }
         }
