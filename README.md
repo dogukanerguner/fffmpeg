@@ -393,17 +393,17 @@ Against libx264 at the same settings, on 530 pictures of six 720p clips one afte
 
 | | bits at equal PSNR | filler data, ours / x264 | buffer empty (pictures), ours / x264 |
 |---|---|---|---|
-| `veryfast`, CBR, buffer 1 s | −8 % | 1–6 % / 14–24 % | 0 / 0 |
-| `medium`, CBR, buffer 2 s | −14 % | 1–7 % / 11–13 % | 0 / 0 |
-| `medium`, average at half the maximum rate, buffer 1 s | −9 % | – | 0 / 0 |
-| `veryfast -tune zerolatency`, CBR, buffer 0.5 s | +2 % | 1–10 % / 7–12 % | 0 / 0 |
-| the same with `-intra-refresh 1`, buffer 0.1 s | +2 % | 2–12 % / 9–14 % | 1 / 0 |
-| `ultrafast`, likewise | −45 % | 2–11 % / 8–12 % | 5 / 0 |
-| `superfast`, likewise, buffer for one picture | −24 % | 14–18 % / 15–22 % | 13 / 55 |
+| `veryfast`, CBR, buffer 1 s | −12 % | 0–6 % / 14–24 % | 0 / 0 |
+| `medium`, CBR, buffer 2 s | −13 % | 0–6 % / 11–13 % | 0 / 0 |
+| `medium`, average at half the maximum rate, buffer 1 s | −11 % | – | 0 / 0 |
+| `veryfast -tune zerolatency`, CBR, buffer 0.5 s | −5 % | 2–11 % / 7–12 % | 0 / 0 |
+| the same with `-intra-refresh 1`, buffer 0.1 s | −1 % | 3–12 % / 9–14 % | 1 / 0 |
+| `ultrafast`, likewise | −47 % | 2–11 % / 8–12 % | 2 / 0 |
+| `superfast`, likewise, buffer for one picture | −25 % | 15–18 % / 15–22 % | 12 / 55 |
 
-The bit rate is met within 1.1 % (libx264: 1.1 %, but 6 % below the average with `medium`). The worst single picture is 0.3 to 4 dB lower than
-libx264's in most of these runs. A buffer for one picture at 1 Mbit/s is too small for some of these pictures even with the coarsest
-quantiser.
+The bit rate is met within 1.2 % (libx264: 1.1 %, and up to 6 % below the average in the third row). At a constant rate with a
+buffer of 0.5 to 2 s the worst single picture is 0.3 to 1.4 dB lower than libx264's. A buffer for one picture is too small for
+some of these pictures at 1 and 2 Mbit/s, even with the coarsest quantiser.
 
 Not there: interlaced coding, 4:2:2 / 4:4:4, 10-bit, lossless coding. A 4:4:4 source is converted to 4:2:0. **`-crf 0` / `-qp 0` are not lossless**, as they
 are with libx264: they select the finest quantiser and print a warning (`-c:v ffv1` is lossless).
