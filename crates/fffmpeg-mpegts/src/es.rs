@@ -136,6 +136,11 @@ pub fn parse_adts(h: &[u8]) -> Option<AdtsHeader> {
     })
 }
 
+/// Whether a packet is one AAC frame that has its header (no raw frame begins like one).
+pub fn is_adts_frame(d: &[u8]) -> bool {
+    parse_adts(d).is_some_and(|h| h.frame_size == d.len())
+}
+
 /// Build a 7 byte ADTS header for a raw AAC frame of `payload_len` bytes.
 pub fn make_adts(object_type: u8, sr_index: u8, channel_config: u8, payload_len: usize) -> [u8; 7] {
     let len = payload_len + 7;

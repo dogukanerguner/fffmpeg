@@ -677,6 +677,24 @@ pub unsafe fn loop_chroma_h(pix: *mut u8, stride: isize, alpha: i32, beta: i32, 
     loop_chroma(pix, 1, stride, alpha, beta, tc0)
 }
 
+/// See [`crate::Dsp::loop_chroma_pair_v`].
+///
+/// # Safety
+/// Both planes as for [`loop_chroma_v`].
+pub unsafe fn loop_chroma_pair_v(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8) {
+    loop_chroma_v(cb, stride, alpha, beta, tc0);
+    loop_chroma_v(cr, stride, alpha, beta, tc0);
+}
+
+/// See [`crate::Dsp::loop_chroma_pair_h`].
+///
+/// # Safety
+/// Both planes as for [`loop_chroma_h`].
+pub unsafe fn loop_chroma_pair_h(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8) {
+    loop_chroma_h(cb, stride, alpha, beta, tc0);
+    loop_chroma_h(cr, stride, alpha, beta, tc0);
+}
+
 /// Chroma, horizontal edge above `pix`, bS == 4.
 ///
 /// # Safety

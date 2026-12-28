@@ -152,7 +152,9 @@ fn drain(dec: &mut dyn Decoder, frames: &mut Vec<VideoFrame>, flushed: bool) -> 
 pub fn decode_all(dec: &mut dyn Decoder, packets: &[Packet]) -> (Vec<VideoFrame>, Vec<Error>) {
     let mut frames = Vec::new();
     let mut errors = Vec::new();
-    for p in packets {
+    for (i, p) in packets.iter().enumerate() {
+        // Now and then the frames are said to be taken slowly.
+        dec.supplied(i % 70 > 40);
         if let Err(e) = dec.send_packet(p) {
             errors.push(e);
         }

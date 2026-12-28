@@ -241,6 +241,8 @@ pub struct Scale {
     want_fmt: Option<PixelFormat>,
     /// The planar format the planes are scaled into, when it is not the input's.
     mid: Option<PixelFormat>,
+    /// `accurate_rnd`: YUV becomes RGB in the scaler even where there is a direct way.
+    accurate: bool,
     /// Every pixel of an RGB output gets a chroma value of its own (`full_chroma_int`).
     full_chroma: bool,
     /// The scaler for 8-bit pictures and what it was built for.
@@ -303,6 +305,7 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
         out_sar: Rational::new(1, 1),
         want_fmt: None,
         mid: None,
+        accurate: flags_text.split(['+', '|']).any(|f| f.trim() == "accurate_rnd"),
         full_chroma: flags_text.split(['+', '|']).any(|f| f.trim() == "full_chroma_int"),
         sws: None,
         key: None,
@@ -358,6 +361,10 @@ impl Scale {
 
     fn out_color(&self, fmt: PixelFormat, input: ColorInfo) -> ColorInfo {
         let mut c = input;
+        if fmt.is_rgb() && self.mid.is_some_and(|f| f.is_yuv()) {
+            // the range and the matrix of RGB say nothing about the YUV made of it
+            (c.range, c.matrix) = (self.out_range, self.out_matrix);
+        }
         if fmt.is_yuv() || fmt.is_gray() {
             if self.out_range != ColorRange::Unspecified {
                 c.range = self.out_range;
@@ -415,6 +422,14 @@ impl Scale {
             }
         }
         self.key = Some((fmt, sw, sh));
+    }
+
+    /// Whether the options ask for another conversion than the usual one of the same size.
+    fn own_filter(&self) -> bool {
+        let usual = sws::Params::default();
+        (self.kernel, self.chroma_kernel, self.full_chroma) != (usual.kernel, usual.chroma_kernel, usual.full_chroma)
+            || self.accurate
+            || (self.in_chr, self.out_chr) != (usual.src_chroma, usual.dst_chroma)
     }
 
     /// Scale (and convert) an 8-bit picture the way swscale does. `None`: the formats or
@@ -566,8 +581,11 @@ impl Filter for Scale {
             // (a change of the range alone runs through the scaler, too)
             let from = self.in_color(inp.color);
             let range = (inp.pix_fmt.is_yuv() && self.out_color(want, from).is_full() != from.is_full())
-                || (inp.pix_fmt.is_gray() && want.is_yuv() && self.out_range == ColorRange::Full);
-            if (w, h) != (inp.width, inp.height) || range {
+                || (inp.pix_fmt.is_gray() && want.is_yuv() && self.out_range == ColorRange::Full)
+                || (inp.pix_fmt.is_rgb()
+                    && want.is_yuv()
+                    && (self.out_range, self.out_matrix) != (ColorRange::Unspecified, ColorMatrix::Unspecified));
+            if (w, h) != (inp.width, inp.height) || range || self.own_filter() {
                 self.mid = mid_format(inp.pix_fmt, want);
                 if self.mid.is_some() {
                     out.pix_fmt = want;
@@ -607,7 +625,15 @@ impl Filter for Scale {
             self.change_matrix(&src, fmt, target)?
         } else if same_size {
             match self.mid {
-                Some(want) if want != src.format => fffmpeg_core::pixconv::convert_with(&src, want, target)?,
+                Some(want) if want != src.format => {
+                    let filtered = self.accurate && src.format.is_yuv() && want.is_rgb()
+                        || fffmpeg_core::pixconv::takes_scaler(&src, want, &target);
+                    let own = if filtered && self.own_filter() { self.scale_exact(&src, target) } else { None };
+                    match own {
+                        Some(dst) => dst,
+                        None => fffmpeg_core::pixconv::convert_with(&src, want, target)?,
+                    }
+                }
                 _ => src,
             }
         } else {

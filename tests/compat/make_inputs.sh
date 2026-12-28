@@ -109,3 +109,55 @@ printf "file 'src.mp4'\nfile 'src2.mp4'\n" > list.txt
 printf "file 'audio.wav'\nfile 'audio.wav'\n" > list_wav.txt
 printf "file 'src.mp4'\ninpoint 1\noutpoint 2\nfile 'src2.mp4'\nduration 2\n" > list_points.txt
 printf "file 'frames/f_001.png'\nduration 0.5\nfile 'frames/f_010.png'\nduration 0.5\nfile 'frames/f_020.png'\nduration 0.5\nfile 'frames/f_020.png'\n" > list_img.txt
+
+# --- streams that change on the way, a stream of unknown type, late clocks -----------------------
+"${F[@]}" -f lavfi -i testsrc2=s=64x64:r=25:d=0.2 "${H264[@]}" -g 5 part1.h264
+"${F[@]}" -f lavfi -i testsrc2=s=96x48:r=25:d=0.2 "${H264[@]}" -g 5 part2.h264
+cat part1.h264 part2.h264 > resize.h264
+"${F[@]}" -i audio.wav -t 0.3 -ar 48000 -ac 1 -c:a aac -aac_pns 0 part2.aac
+"${F[@]}" -i audio.wav -t 0.3 -c:a aac -aac_pns 0 part1.aac
+cat part1.aac part2.aac > params.aac
+"${F[@]}" -i part1.aac -c copy part1.ts
+"${F[@]}" -i part2.aac -c copy part2.ts
+cat part1.ts part2.ts > params.ts
+"${F[@]}" -i audio.wav -t 0.3 -c:a ac3 part1.ac3
+"${F[@]}" -i a51.wav -t 0.3 -c:a ac3 part2.ac3
+cat part1.ac3 part2.ac3 > params.ac3
+"${F[@]}" -i src.mp4 -c copy -output_ts_offset 10 late10.ts
+"${F[@]}" -i src.mp4 -c copy -output_ts_offset 14 late14.ts
+# the audio of src.ts as stream type 0x99, with contents that no decoder knows
+python3 - <<'EOF_PY'
+import random
+
+random.seed(1)
+d = bytearray(open("src.ts", "rb").read())
+
+
+def crc(b):
+    c = 0xFFFFFFFF
+    for x in b:
+        c ^= x << 24
+        for _ in range(8):
+            c = ((c << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if c & 0x80000000 else c << 1
+    return c
+
+
+for o in range(0, len(d), 188):
+    pid = (d[o + 1] & 31) << 8 | d[o + 2]
+    p = o + 4 + (1 + d[o + 4] if d[o + 3] & 0x20 else 0)
+    if pid == 0x1000:
+        p += 1 + d[p]
+        end = p + 3 + ((d[p + 1] & 15) << 8 | d[p + 2]) - 4
+        q = p + 12 + ((d[p + 10] & 15) << 8 | d[p + 11])
+        while q < end:
+            if d[q] == 0x0F:
+                d[q] = 0x99
+            q += 5 + ((d[q + 3] & 15) << 8 | d[q + 4])
+        d[end : end + 4] = crc(d[p:end]).to_bytes(4, "big")
+    elif pid == 0x101:
+        if d[o + 1] & 0x40:
+            p += 9 + d[p + 8]
+        for k in range(p, o + 188):
+            d[k] = random.randrange(256)
+open("unknown.ts", "wb").write(d)
+EOF_PY

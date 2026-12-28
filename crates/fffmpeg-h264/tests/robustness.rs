@@ -257,6 +257,9 @@ fn damaged_streams() {
             "-c:v libx264 -profile:v high -flags +ildct+ilme -bf 3 -refs 4 -x264-params b-pyramid=normal:weightb=1:direct=temporal",
         ),
         ("mbaff_cavlc.h264", "-c:v libx264 -profile:v main -coder 0 -flags +ildct+ilme -bf 2 -refs 3 -slices 2 -g 10"),
+        // Many more rows than the decoder keeps the motion of in pictures that nothing
+        // predicts from, with slices that get lost at the start, middle and end.
+        ("tall.mp4", "-s 96x416 -c:v libx264 -profile:v high -bf 4 -refs 2 -slices 4 -x264-params b-pyramid=none"),
     ];
     let tmp = TempDir::new("robust");
     let seed = seed();
@@ -268,7 +271,7 @@ fn damaged_streams() {
         // else, and a damaged sequence parameter set that still parses changes the
         // cropping or the picture size from there on, as it does in ffmpeg. Only
         // streams that carry them outside the packets must keep their frame size.
-        let fixed_size = name.ends_with(".mp4").then_some((176, 144));
+        let fixed_size = name.ends_with(".mp4").then_some(if name == "tall.mp4" { (96, 416) } else { (176, 144) });
         inputs.push((name.to_string(), file, fixed_size));
     }
     // Field pictures (with and without adaptive frames), when the conformance streams

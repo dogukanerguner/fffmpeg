@@ -92,6 +92,13 @@ pub fn log(level: u8, name: &str, text: &str) {
     self::out(level, &out);
 }
 
+/// A block of lines at `info` level with one prefix in front of all.
+pub fn info_block(name: &str, text: &str) {
+    if enabled(INFO) {
+        self::out(INFO, &format!("[{}] {text}\n", prefix(name)));
+    }
+}
+
 /// A line at `info` level.
 pub fn info(name: &str, text: &str) {
     log(INFO, name, text)

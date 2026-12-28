@@ -59,6 +59,7 @@ hundreds of people; this project covers the common paths and is honest about the
 |---|---|---|
 | FLAC | ✓ | ✓ |
 | ALAC encoder (16 / 20 / 24 / 32 bit, up to 8 channels) | – | ✓ |
+| TTA (True Audio; 8 / 16 / 24 bit; in `.tta` files only, not in Matroska) | ✓ | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
 | H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
@@ -202,7 +203,7 @@ The protocol is implemented here, in Rust, from the published specifications; TL
   (wrong credentials, no such application), after five in a row when it may pass (the server hangs up, which is
   also the answer to a wrong key, or the name is in use). Once the server has taken the stream for five seconds,
   only a clear refusal counts, three times in a row. Network errors are retried without end.
-  ffmpeg's way works as well: `-f fifo -fifo_format flv` with `-attempt_recovery`, `-recovery_wait_time`,
+  ffmpeg's way works as well: `-map 0 -f fifo -fifo_format flv` with `-attempt_recovery`, `-recovery_wait_time`,
   `-max_recovery_attempts`, `-recover_any_error`, `-restart_with_keyframe`, `-drop_pkts_on_overflow`,
   `-queue_size`, `-recovery_wait_streamtime` and `-format_opts`, with ffmpeg's defaults (without
   `-drop_pkts_on_overflow` the source waits, and only what was under way is lost). `-timeshift` is not
@@ -248,29 +249,37 @@ fffmpeg -re -i in.mp4 -c copy -f mpegts 'srt://host:9000?streamid=publish:live/x
 fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
 ```
 
-* Caller and listener (one peer), each of them sending or receiving; `connect_timeout` (ms), `listen_timeout`,
-  `timeout` / `rw_timeout` (µs).
+* Caller, listener or `mode=rendezvous` (both ends call each other, from the port that they call; `localaddr` and
+  `localport` say otherwise), each of them sending or receiving; `connect_timeout` (ms, ten times as long for a
+  rendezvous, as in ffmpeg; the rendezvous of ffmpeg 6.1 did not even work between two ffmpegs in our checks, that
+  of libsrt's own tool works with ours), `listen_timeout`, `timeout` / `rw_timeout` (µs), `ipv6only`.
+* `max_callers=N` with a listener that sends (not in ffmpeg): up to N receivers at once, who come and go while the
+  output runs. It starts with the first one. A receiver whose connection is too slow for the stream misses parts of
+  it, the others do not wait.
 * Live mode: lost packets are sent again, everything is handed out `latency` µs after it was sent (default
   120 ms, the larger value of the two sides counts; also `rcvlatency`, `peerlatency`), and what comes later than
   that is dropped (`tlpktdrop`, `snddropdelay`). How much was lost is said at the end.
 * Encryption with a `passphrase`: AES-128, 192 or 256 in counter mode (`pbkeylen`), changing keys
-  (`kmrefreshrate`, `kmpreannounce`). A peer without the right passphrase is refused unless `enforced_encryption`
-  is 0. Passphrases and stream ids are not printed.
+  (`kmrefreshrate`, `kmpreannounce`); `cryptomode=gcm` for AES-GCM, which notices changed packets (checked
+  against libsrt 1.5.4 only, where it is a preview and off by default; ffmpeg has no such option). A peer without the
+  right passphrase is refused unless `enforced_encryption` is 0. Passphrases and stream ids are not printed.
 * `streamid`, `payload_size` / `pkt_size` (default 1316), `maxbw`, `inputbw`, `oheadbw`, `mss`, `ffs`, `nakreport`,
-  `linger`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`. Units are ffmpeg's. Options go in the
-  URL's query (percent-encoded) or in front of the URL.
+  `linger`, `sndbuf`, `rcvbuf`, `lossmaxttl`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`.
+  Units are ffmpeg's. Options go in the URL's query (percent-encoded) or in front of the URL.
 * `-reconnect 1`, `-f fifo` and `tee` work as for RTMP (see there). A sender that listens waits for the next receiver.
-* At the end the sender waits until everything has arrived and was handed out, at most 5 s (`linger`).
+* At the end the sender waits until everything has arrived and was handed out (`linger`: at most so many seconds).
+  ffmpeg does not: the last packets that it sends are often lost.
+* How long a gap may just be packets out of order is learned from the stream; with `lossmaxttl=N` it is counted in
+  packets, at most N.
 * Without `-re` a file goes out as fast as SRT allows (1 Gbit/s unless `maxbw` says less), and what the network then
   loses can only be repaired within the latency: use `-re`, or a latency of seconds.
 
-Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in both roles and directions, with 2 and 10 %
-of the packets lost, and against MediaMTX and SRS.
+Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in all roles and both directions, with 2, 10 and
+30 % of the packets lost, and against MediaMTX and SRS.
 
-**Missing**: the rendezvous mode, connection groups (bonding), the packet filter (forward error correction), the
-file and buffer modes (`transtype=file`, `messageapi=0`), AES-GCM, serving several callers from one listener, and
-peers older than SRT 1.3. The first four are refused with an error. `lossmaxttl` and `sndbuf` are accepted and do
-nothing: how long a gap may be one of packets out of order is learned from the stream.
+**Missing**: connection groups (bonding), the packet filter (forward error correction), the file and buffer modes
+(`transtype=file`, `messageapi=0`), several callers for an input, and peers older than SRT 1.3. The first three are
+refused with an error.
 
 #### Sockets (`tcp://`, `unix:`)
 
@@ -557,9 +566,12 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|
-| `corpus.txt` and the files it is split into | 2,397 | 2,379 |
-| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 553 |
-| `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 33 | 33 |
+| `corpus.txt` and the files it is split into | 2,417 | 2,399 |
+| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 556 |
+| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 655 |
+| `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
+| `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 70 |
+| `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
 For 17 of the passing rows the reference build of ffmpeg lacks an encoder (libvorbis, libwebp); there
@@ -612,8 +624,8 @@ a video call; encoded by libx264 `medium`), every decoded frame identical to ffm
 
 On x86-64 the rush hour clip is the closest: 1.07× on one thread and 1.04× on all cores.
 CABAC residual parsing takes between 9 % (rush hour) and 41 % (50 Mbit/s) of the time there; it is already
-in assembly and bound by a bit-serial dependency chain. Peak memory with many threads is about 1.3× ffmpeg's
-(145 MB against 112 MB at 1080p on the ten cores of the M5).
+in assembly and bound by a bit-serial dependency chain. Peak memory with many threads is about 1.2× ffmpeg's
+(131 MB against 112 MB at 1080p on the ten cores of the M5).
 
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz
@@ -698,15 +710,19 @@ This list is long on purpose.
 Measured by the compatibility corpus (`scripts/compat.py`, see *Testing*). Nothing in this list is silent:
 an option that is accepted without doing what ffmpeg does prints a warning.
 
-* **Accepted with a warning, not implemented**: `-display_hflip`, `-display_vflip`,
-  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-copy_unknown`, `-benchmark_all`,
-  `-debug_ts`, `-print_graphs`, `-dump`, `-hex`, `-recast_media`, `-sdp_file`;
-  `-display_rotation` with an angle that is not a multiple of 90°; `-fflags` values other than `bitexact`,
-  `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
+* **Accepted with a warning, not implemented**: `-benchmark_all`, `-print_graphs`, `-dump`, `-hex`, `-recast_media`;
+  `-fflags` values other than `bitexact`, `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
+* **Pictures that change their size on the way** (and sound that changes its rate or channels): the filters start anew and
+  the output keeps its first size, as in ffmpeg. `-noautoscale` lets the size of raw video change; with any other encoder the
+  pictures are scaled all the same, with a warning (ffmpeg writes files whose header does not fit them). `-reinit_filter 0`
+  counts for raw video without filters.
+* `-debug_ts` prints ffmpeg's lines for the demuxer, decoder, filter output, encoder and muxer, without the latencies, the
+  `pkt_dts` of a decoder and the second `filter ->` line; sound is decoded in larger pieces, so there are fewer lines for it.
+* `-sdp_file` is refused as ffmpeg refuses it without an RTP output: there is no RTP muxer here.
 * **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
-  `-shortest_buf_duration`, `-reinit_filter`, `-ignore_unknown`, `-stdin`; the bitstream filters ffmpeg
+  `-shortest_buf_duration`, `-stdin`; the bitstream filters ffmpeg
   inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `null`: the muxers do
   that work). Any other `-bsf` prints a warning and is not applied.
 * **Options nothing reads**: a codec, format or filter option that no component of the conversion takes is
@@ -730,7 +746,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg's wording because scripts match them; pointer values in `[ctx @ 0x…]` are made up, and `-v debug`
   / `-v trace` print far less than ffmpeg.
 * **Seeks**: decoding an MPEG-TS file from `-ss` starts at the exact frame, where ffmpeg starts at the next
-  keyframe it finds; `-seek2any` has no effect; `-noaccurate_seek` that lands at the very start keeps the
+  keyframe it finds; `-seek2any` counts for MP4 and MOV only; `-noaccurate_seek` that lands at the very start keeps the
   priming samples of an AAC track.
 * **Audio with async**: `aresample=async=1000` stretches or squeezes without losing samples (ffmpeg drops
   some when the input and output rates are equal). A gap of more than an hour is taken as a new start.
@@ -757,8 +773,12 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   its window. `vignette` with dithering and `noise` use other random numbers. Not supported and refused:
   `perspective=interpolation=cubic`, `framepack=frameseq`, `vibrance=alternate=1`, `tinterlace=flags`,
   `lut2=d` other than 8, the sigma options of `atadenoise`.
-* **`overlay`** of a picture whose format has to be converted keeps it without alpha; ffmpeg converts to the format with an
-  (opaque) alpha channel, which FFV1 or PNG output then shows as `yuva444p` or `bgra`.
+* **`overlay`**: `format=yuv420p10` and its relatives compose in 8 bits. Between two pictures with subsampled chroma and an
+  alpha channel ffmpeg's result depends on its number of threads; ours is that of one thread.
+* **`-fps_mode drop`** (deprecated) numbers the frames one after the other in every format. ffmpeg does so only where the
+  file has no times; its Matroska and NUT files get one tick per frame, and MP4 and MPEG-TS fail.
+* **Frame rate guesses**: where no usual rate fits the times, `r_frame_rate` is the clock of the file, as in ffmpeg, but a
+  constant-rate output takes the average rate; ffmpeg then writes up to 90000 frames a second.
 * **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
 * **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
 * **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
@@ -791,8 +811,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg mixes such input down to 6.1 instead. ffmpeg's CAF demuxer drops the end of the last packet of ALAC files,
   its own included.
 * **Native H.264 decoder**: frame-threaded, bit-exact with ffmpeg on the test corpus at every thread count, and
-  faster than ffmpeg's decoder in the benchmark above. It holds about 1.3× the memory of ffmpeg's on ten cores
-  (145 MB against 112 MB at 1080p). Interlaced streams (field pictures, MBAFF and
+  faster than ffmpeg's decoder in the benchmark above. It holds about 1.2× the memory of ffmpeg's on ten cores
+  (131 MB against 112 MB at 1080p). Interlaced streams (field pictures, MBAFF and
   mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
   does not take (10-bit, 4:2:2 / 4:4:4, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is
@@ -809,7 +829,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   and `deint=interlaced` behaves like `deint=all`.
 * **`drawtext`** uses a built-in stroke font unless `fontfile=` is given; there is no text shaping, no lookup by
   font name, and its output has not been compared with ffmpeg's (the reference build has no `drawtext`).
-* **Per-frame metadata** (`lavfi.psnr.*`, `lavfi.cropdetect.*`, …) is not exported; the analysis filters only log.
+* **`siti`** and **`bitplanenoise`**: gray input counts as limited range in `siti`, and its summary is printed once (ffmpeg
+  prints one of no frames first). ffmpeg's `bitplanenoise` looks at memory outside the picture for the first column, so the
+  third decimal can differ.
 * `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.
 * **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear
   mode at any rate, float output is bit-identical to ffmpeg's and the printed statistics are the same text
@@ -830,9 +852,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   *input-side* `-t` and `-ss` values with more than six decimals may still be one sample off ffmpeg's.
   `resampler=soxr` is an error; `resampler=fff` selects the previous 80-tap resampler (sharper, not ffmpeg's
   samples).
-* **Not sample-identical to ffmpeg by design**: `afftdn`, `alimiter`, `dynaudnorm` (compress mode),
+* **Not sample-identical to ffmpeg by design**: `afftdn`, `dynaudnorm` (compress mode),
   the audio visualisers, `anoisesrc`, and the test pattern sources (`testsrc`, `testsrc2`, `smptebars`, …) are
   independent implementations with the same options, not clones.
+* **`alimiter` with mono input**: when nearly every sample of the attack time needs a gain of its own (a loud low tone),
+  ffmpeg 8.1 loses track and the gain falls to nothing for a while. Ours limits as it does with two channels.
 * **Gapless audio**: packets carry no side data, so encoder delay / padding travels as `initial_padding` plus
   shortened packet durations. This is exact for sample-accurate time bases and accurate to ≤ 0.5 ms otherwise.
 * **MP4**: files larger than 4 GiB use the 64-bit box paths, which have unit tests but have never been exercised

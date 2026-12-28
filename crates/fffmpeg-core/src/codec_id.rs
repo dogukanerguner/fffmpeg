@@ -155,6 +155,7 @@ codec_ids! {
     Opus, "opus", Audio, "Opus (Opus Interactive Audio Codec)";
     Speex, "speex", Audio, "Speex";
     WavPack, "wavpack", Audio, "WavPack";
+    Tta, "tta", Audio, "TTA (True Audio)";
     Wmav1, "wmav1", Audio, "Windows Media Audio 1";
     Wmav2, "wmav2", Audio, "Windows Media Audio 2";
     AmrNb, "amr_nb", Audio, "AMR-NB (Adaptive Multi-Rate NarrowBand)";
@@ -275,6 +276,7 @@ impl CodecId {
                     | Flac
                     | Alac
                     | WavPack
+                    | Tta
                     | TrueHd
                     | Fffv
             )

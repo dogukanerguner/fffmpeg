@@ -14,9 +14,10 @@ const BURST: Duration = Duration::from_millis(2);
 const OVERHEAD: usize = 44;
 
 struct Stored {
-    /// The whole packet, encrypted.
+    /// The payload; from its first transmission on the whole packet, encrypted.
     packet: Vec<u8>,
-    /// When the program gave it to us.
+    message: u32,
+    /// When the program gave it to us; then its time stamp (`Sender::seal`).
     at: Instant,
     /// When it was sent last.
     sent: Option<Instant>,
@@ -35,10 +36,6 @@ pub struct Totals {
 pub struct Sender {
     peer_id: u32,
     start: Instant,
-    payload: usize,
-    /// Data that does not fill a packet yet, and since when it waits.
-    partial: Vec<u8>,
-    partial_since: Instant,
     /// The packets from `base` on: sent ones that are not acknowledged, then new ones.
     store: VecDeque<Stored>,
     base: u32,
@@ -47,12 +44,20 @@ pub struct Sender {
     message: u32,
     own_window: usize,
     peer_window: usize,
-    progress: Instant,
+    /// When the peer last confirmed something (or could have begun to).
+    pub progress: Instant,
+    /// So many packets may be kept (`sndbuf`).
+    room: usize,
     pub keys: Option<Keys>,
     passphrase: String,
     encrypted: u64,
     refresh: u64,
     announce: u64,
+    /// The next key is made (and announced), after so many packets with this one.
+    prepared: bool,
+    announced: u64,
+    /// The first packet with this key.
+    key_since: u32,
     /// The announcement of the next key until it is confirmed, and when it was sent.
     news: Option<(Vec<u8>, Instant)>,
     options: SrtOptions,
@@ -61,6 +66,8 @@ pub struct Sender {
     measured: (Instant, u64),
     /// Older packets are given up.
     limit: Option<Duration>,
+    /// A time stamp may be so much older than the transmission.
+    backdated: Duration,
     pub totals: Totals,
 }
 
@@ -77,9 +84,6 @@ impl Sender {
         Sender {
             peer_id,
             start,
-            payload: o.payload,
-            partial: Vec::with_capacity(o.payload),
-            partial_since: now,
             store: VecDeque::new(),
             base: isn & 0x7fff_ffff,
             sent: 0,
@@ -87,82 +91,90 @@ impl Sender {
             own_window: o.window,
             peer_window: peer_window as usize,
             progress: now,
+            room: o.send_window,
             keys,
             passphrase: o.passphrase.clone().unwrap_or_default(),
             encrypted: 0,
             refresh: o.key_refresh,
             announce: o.key_announce,
+            prepared: false,
+            announced: 0,
+            key_since: isn & 0x7fff_ffff,
             news: None,
             options: o.clone(),
             next: now,
             rate: o.rate(0),
             measured: (now, 0),
             limit: limit.map(|d| (d + peer_latency).max(Duration::from_secs(1)) + Duration::from_millis(20)),
+            backdated: peer_latency / 8,
             totals: Totals::default(),
         }
     }
 
     /// Room for more?
     pub fn ready(&self) -> bool {
-        self.store.len() - self.sent < WAITING
+        self.store.len() - self.sent < WAITING && self.store.len() < self.room
     }
 
     /// Everything has arrived (or was given up).
     pub fn idle(&self) -> bool {
-        self.store.is_empty() && self.partial.is_empty()
+        self.store.is_empty()
     }
 
-    /// Take data, up to what fills a packet.
-    pub fn write(&mut self, data: &[u8], now: Instant) -> usize {
-        if self.partial.is_empty() {
-            self.partial_since = now;
-        }
-        let n = data.len().min(self.payload - self.partial.len());
-        self.partial.extend_from_slice(&data[..n]);
-        if self.partial.len() == self.payload {
-            self.finish_packet(now);
-        }
-        n
-    }
-
-    /// What was written goes out, though the packet is not full.
-    pub fn finish_packet(&mut self, now: Instant) {
-        if self.partial.is_empty() {
-            return;
-        }
-        let seq = seq_add(self.base, self.store.len() as u32);
-        let time = now.saturating_duration_since(self.start).as_micros() as u32;
-        let key = self.keys.as_ref().map_or(0, |k| k.active);
-        let mut packet = packet::data(seq, self.message, key, time, self.peer_id, &self.partial);
-        if let Some(k) = &self.keys {
-            k.apply(key, seq, &mut packet[packet::HEADER..]);
-            self.encrypted += 1;
-        }
-        self.message = match self.message + 1 {
+    /// Take the payload of a packet.
+    pub fn push(&mut self, payload: &[u8], now: Instant) {
+        let message = self.message;
+        self.message = match message + 1 {
             m if m >> 26 == 0 => m,
             _ => 1,
         };
-        self.measured.1 += (self.partial.len() + OVERHEAD) as u64;
-        self.partial.clear();
-        self.store.push_back(Stored { packet, at: now, sent: None, again: false, resent: false });
+        self.measured.1 += (payload.len() + OVERHEAD) as u64;
+        self.store.push_back(Stored {
+            packet: payload.to_vec(),
+            message,
+            at: now,
+            sent: None,
+            again: false,
+            resent: false,
+        });
+    }
+
+    /// Make the packet of a payload that is sent for the first time.
+    fn seal(&mut self, i: usize, now: Instant) {
+        let seq = seq_add(self.base, i as u32);
+        let p = &mut self.store[i];
+        // The peer hands it out a fixed time after its time stamp. If it had to wait here (for
+        // room at the peer), that must not be taken from the time there is to send it again.
+        p.at = p.at.max(now.checked_sub(self.backdated).unwrap_or(p.at));
+        let time = p.at.saturating_duration_since(self.start).as_micros() as u32;
+        let key = self.keys.as_ref().map_or(0, |k| k.active);
+        p.packet = packet::data(seq, p.message, key, time, self.peer_id, &p.packet);
+        if let Some(k) = &self.keys {
+            k.seal(seq, &mut p.packet);
+            self.encrypted += 1;
+        }
     }
 
     /// Announce, change and forget keys.
     fn change_keys(&mut self, now: Instant) {
+        let behind = seq_diff(self.key_since, self.base) > 0;
+        let next = seq_add(self.base, self.sent as u32);
         let Some(k) = &mut self.keys else { return };
-        if self.encrypted + self.announce == self.refresh && self.news.is_none() && k.prepare_next().is_ok() {
+        if self.encrypted >= self.announce && !self.prepared {
+            k.forget_old();
+        }
+        // The next key takes the place of the last one at the peer, who must not need that for
+        // packets that are still to be sent (again): it would make rubbish of them.
+        if self.encrypted + self.announce >= self.refresh && !self.prepared && !behind && k.prepare_next().is_ok() {
             let long_ago = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
             self.news = Some((k.message(&self.passphrase), long_ago));
-            // (counted once)
-            self.encrypted += 1;
+            (self.prepared, self.announced) = (true, self.encrypted);
         }
         // A peer that has not confirmed the new key could not read it.
-        if self.encrypted > self.refresh && self.news.is_none() {
+        let noticed = self.encrypted >= self.refresh.max(self.announced + self.announce);
+        if self.prepared && noticed && self.news.is_none() {
             k.switch();
-            self.encrypted = 0;
-        }
-        if self.encrypted == self.announce {
-            k.forget_old();
+            (self.encrypted, self.prepared, self.key_since) = (0, false, next);
         }
     }
 
@@ -217,11 +229,21 @@ impl Sender {
         }
     }
 
+    /// The way to the peer is slower than the stream: forget what is older than it may be, as
+    /// if it was lost.
+    pub fn catch_up(&mut self, now: Instant) {
+        let limit = self.limit.unwrap_or(Duration::from_secs(1));
+        while self.store.front().is_some_and(|p| now.saturating_duration_since(p.at) > limit) {
+            self.store.pop_front();
+            self.totals.packets += (self.sent == 0) as u64;
+            self.sent = self.sent.saturating_sub(1);
+            self.base = seq_add(self.base, 1);
+            self.totals.dropped += 1;
+        }
+    }
+
     /// Send what is due. `rto`: after this time an answer should have come.
     pub fn pump(&mut self, now: Instant, rto: Duration, send: &mut dyn FnMut(&[u8])) {
-        if !self.partial.is_empty() && now.saturating_duration_since(self.partial_since) > Duration::from_millis(20) {
-            self.finish_packet(now);
-        }
         self.change_keys(now);
         if let Some((message, at)) = &mut self.news {
             if now.saturating_duration_since(*at) >= rto {
@@ -259,6 +281,9 @@ impl Sender {
                     self.sent
                 }
             };
+            if i == self.sent {
+                self.seal(i, now);
+            }
             let p = &mut self.store[i];
             if p.sent.is_some() {
                 packet::mark_retransmitted(&mut p.packet);
@@ -282,5 +307,66 @@ impl Sender {
     /// Is there anything that only waits for its time?
     pub fn waiting(&self) -> bool {
         self.store.len() > self.sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_waits_for_the_packets_of_the_one_it_replaces() {
+        let url = "srt://h:1?passphrase=correct horse&kmrefreshrate=20&kmpreannounce=5";
+        let o = SrtOptions::parse(url, &Default::default()).unwrap();
+        let start = Instant::now();
+        let keys = Keys::generate(16, false).unwrap();
+        let mut s = Sender::new(&o, (1, 0, start), Some(keys), (8192, Duration::ZERO, false), start);
+        let (mut key_of, mut announced) = (Vec::new(), 0);
+        let mut run = |s: &mut Sender, n: usize, acknowledge: bool| {
+            for _ in 0..n {
+                let now = start + Duration::from_millis(10 * key_of.len() as u64);
+                s.push(&[0; 100], now);
+                s.pump(now, Duration::from_millis(50), &mut |p| match packet::parse(p) {
+                    Some(packet::Packet::Data(d)) if d.seq as usize == key_of.len() => key_of.push(d.key),
+                    Some(packet::Packet::Control(_)) => announced += 1,
+                    _ => {}
+                });
+                if let Some((m, _)) = s.news.clone() {
+                    s.key_confirmed(&m);
+                }
+                if acknowledge {
+                    s.acknowledged(key_of.len() as u32, None, now);
+                }
+            }
+            (key_of.last().copied(), announced)
+        };
+        // the first key replaces none
+        let first = run(&mut s, 10, true).0;
+        assert_eq!(run(&mut s, 13, false), (Some(3 - first.unwrap()), 1));
+        // packet 10 is not there yet: no third key, however long it takes
+        assert_eq!(run(&mut s, 100, false), (Some(3 - first.unwrap()), 1));
+        assert_eq!(run(&mut s, 10, true), (first, 2));
+    }
+
+    #[test]
+    fn waiting_for_room_takes_nothing_from_the_latency() {
+        let o = SrtOptions::parse("srt://h:1", &Default::default()).unwrap();
+        let start = Instant::now();
+        // room for two packets
+        let mut s = Sender::new(&o, (1, 0, start), None, (2, Duration::from_millis(800), true), start);
+        let mut times = Vec::new();
+        let mut pump = |s: &mut Sender, at: u64| {
+            s.pump(start + Duration::from_millis(at), Duration::from_secs(9), &mut |p| {
+                if let Some(packet::Packet::Data(d)) = packet::parse(p) {
+                    times.push(d.time / 1000);
+                }
+            });
+        };
+        (0..4).for_each(|i| s.push(&[0; 100], start + Duration::from_millis(i)));
+        pump(&mut s, 5);
+        s.acknowledged(2, Some(2), start + Duration::from_millis(700));
+        pump(&mut s, 700);
+        // the first two keep the time when they were written, the others are at most 100 ms old
+        assert_eq!(times, [0, 1, 600, 600]);
     }
 }

@@ -14,7 +14,7 @@
 //!
 //! No kernel reads outside the region its entry of [`crate::Dsp`] documents.
 
-use crate::{BiweightFn, ChromaFn, Dsp, IdctFn, LoopFn, LoopIntraFn, QpelFn, WeightFn};
+use crate::{BiweightFn, ChromaFn, Dsp, IdctFn, LoopFn, LoopIntraFn, LoopPairFn, QpelFn, WeightFn};
 use core::arch::x86_64::*;
 
 // ---------------------------------------------------------------------------
@@ -1260,6 +1260,52 @@ unsafe fn loop_chroma_h(pix: *mut u8, stride: isize, alpha: i32, beta: i32, tc0:
     }
 }
 
+/// bS < 4 filter of the same edge of two chroma planes: Cb in the low and Cr in the
+/// high halves. Returns the new `(p0, q0)`, or `None` when no sample changes.
+#[inline(always)]
+unsafe fn chroma_pair_core<W: Wide>(
+    cb: [__m128i; 4],
+    cr: [__m128i; 4],
+    alpha: i32,
+    beta: i32,
+    tc0: *const i8,
+) -> Option<(__m128i, __m128i)> {
+    if alpha == 0 || beta == 0 {
+        return None;
+    }
+    let v = |i: usize| _mm_unpacklo_epi64(cb[i], cr[i]);
+    let (p1, p0, q0, q1) = (v(0), v(1), v(2), v(3));
+    let t = spread_tc0(tc0, false);
+    let t = _mm_unpacklo_epi64(t, t);
+    let valid = _mm_cmpgt_epi8(t, _mm_set1_epi8(-1));
+    let mask = _mm_and_si128(edge_mask(p1, p0, q0, q1, alpha, beta), valid);
+    if _mm_movemask_epi8(mask) == 0 {
+        return None;
+    }
+    let tc = _mm_and_si128(_mm_add_epi8(t, _mm_set1_epi8(1)), mask);
+    Some(delta_p0q0::<W>(p1, p0, q0, q1, tc))
+}
+
+#[inline(always)]
+unsafe fn loop_chroma_pair_v<W: Wide>(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8) {
+    let (b, r) = (chroma_rows(cb, stride), chroma_rows(cr, stride));
+    if let Some((p0, q0)) = chroma_pair_core::<W>(b, r, alpha, beta, tc0) {
+        st8(cb.offset(-stride), p0);
+        st8(cb, q0);
+        st8(cr.offset(-stride), _mm_unpackhi_epi64(p0, p0));
+        st8(cr, _mm_unpackhi_epi64(q0, q0));
+    }
+}
+
+#[inline(always)]
+unsafe fn loop_chroma_pair_h<W: Wide>(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8) {
+    let (b, r) = (chroma_cols(cb, stride), chroma_cols(cr, stride));
+    if let Some((p0, q0)) = chroma_pair_core::<W>(b, r, alpha, beta, tc0) {
+        store_chroma_cols(cb, stride, p0, q0);
+        store_chroma_cols(cr, stride, _mm_unpackhi_epi64(p0, p0), _mm_unpackhi_epi64(q0, q0));
+    }
+}
+
 #[inline(always)]
 unsafe fn loop_chroma_intra_v(pix: *mut u8, stride: isize, alpha: i32, beta: i32) {
     if let Some((p0, q0)) = chroma_intra_core(chroma_rows(pix, stride), alpha, beta) {
@@ -1446,6 +1492,32 @@ macro_rules! tier {
                 super::loop_chroma_h(pix, stride, alpha, beta, tc0)
             }
 
+            /// See [`crate::Dsp::loop_chroma_pair_v`].
+            #[target_feature(enable = $feature)]
+            pub unsafe fn loop_chroma_pair_v(
+                cb: *mut u8,
+                cr: *mut u8,
+                stride: isize,
+                alpha: i32,
+                beta: i32,
+                tc0: *const i8,
+            ) {
+                super::loop_chroma_pair_v::<$wide>(cb, cr, stride, alpha, beta, tc0)
+            }
+
+            /// See [`crate::Dsp::loop_chroma_pair_h`].
+            #[target_feature(enable = $feature)]
+            pub unsafe fn loop_chroma_pair_h(
+                cb: *mut u8,
+                cr: *mut u8,
+                stride: isize,
+                alpha: i32,
+                beta: i32,
+                tc0: *const i8,
+            ) {
+                super::loop_chroma_pair_h::<$wide>(cb, cr, stride, alpha, beta, tc0)
+            }
+
             /// See [`crate::Dsp::loop_chroma_intra_v`].
             #[target_feature(enable = $feature)]
             pub unsafe fn loop_chroma_intra_v(pix: *mut u8, stride: isize, alpha: i32, beta: i32) {
@@ -1510,6 +1582,8 @@ macro_rules! tier {
                     loop_luma_intra_h: loop_luma_intra_h as LoopIntraFn,
                     loop_chroma_v: loop_chroma_v as LoopFn,
                     loop_chroma_h: loop_chroma_h as LoopFn,
+                    loop_chroma_pair_v: loop_chroma_pair_v as LoopPairFn,
+                    loop_chroma_pair_h: loop_chroma_pair_h as LoopPairFn,
                     loop_chroma_intra_v: loop_chroma_intra_v as LoopIntraFn,
                     loop_chroma_intra_h: loop_chroma_intra_h as LoopIntraFn,
                 }

@@ -24,6 +24,8 @@ pub struct CommandLine {
     pub outputs: Vec<FileOpts>,
     /// Options were given after the last output file (they apply to nothing).
     pub trailing: bool,
+    /// Remarks on old spellings, to be printed as warnings.
+    pub remarks: Vec<&'static str>,
 }
 
 /// Options that take no argument.
@@ -81,6 +83,8 @@ const FLAGS: &[&str] = &[
     "copyinkf",
     "force_fps",
     "autoscale",
+    "display_hflip",
+    "display_vflip",
     "license",
     "colors",
     "dispositions",
@@ -139,6 +143,7 @@ const GLOBALS: &[&str] = &[
     "ignore_unknown",
     "copy_unknown",
     "sdp_file",
+    "frame_drop_threshold",
     "abort_on",
     "copyts",
     "start_at_zero",
@@ -289,7 +294,26 @@ impl CommandLine {
                     v.clone()
                 }
             };
-            let value = if raw_name == "vsync" { vsync_value(&value)? } else { value };
+            let value = if raw_name == "vsync" {
+                cl.remarks.push("-vsync is deprecated. Use -fps_mode");
+                if cl.global("vsync").is_some() && crate::vsync::Mode::parse(&value).is_err() {
+                    // (behind another one only the names count, and nothing else is an error)
+                    continue;
+                }
+                if value.trim().parse::<f64>().is_ok() {
+                    cl.remarks.push(
+                        "Passing a number to -vsync is deprecated, use a string argument as described in the manual.",
+                    );
+                }
+                vsync_value(&value)?
+            } else {
+                value
+            };
+            if name == "frame_drop_threshold" && value.trim().parse::<f64>().is_err() {
+                return Err(Error::InvalidArgument(format!(
+                    "Expected number for {name} but found: {value}\nError parsing global options: Invalid argument"
+                )));
+            }
             let opt = Opt { name: name.clone(), spec, value };
             if GLOBALS.contains(&name.as_str()) {
                 cl.global.push(opt);
