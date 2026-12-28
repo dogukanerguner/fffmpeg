@@ -40,4 +40,9 @@ jobs:
           done
           echo "== one process, 2000 encodes: peak memory"
           FFFMPEG_SVTAV1_STRESS=2000 /usr/bin/time -v timeout 900 $B encoders_end_safely 2>&1 | grep -E "Maximum resident|Exit status|test result"
+          echo "== comparison with the distribution's ffmpeg"
+          cargo test --release -p fffmpeg-svtav1 --test interop matches -- --nocapture 2>&1 | grep -E "ours|skipping|test result|panicked" -A2
+          echo "== HEVC names"
+          cargo build --release -p fffmpeg 2>&1 | tail -1
+          for c in libx265 hevc hevc_videotoolbox; do echo "-- $c"; target/release/fffmpeg -nostdin -y -v warning -f lavfi -i testsrc2=d=0.2 -c:v $c o.mp4 2>&1 | head -5; done
           exit 0

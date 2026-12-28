@@ -5725,7 +5725,9 @@ fn run_plan(
                     if enc.name.ends_with("_videotoolbox") && o.fo.get_for("c", st.ident) != Some(enc.name) {
                         // Asked for as `libx265` or `hevc`: the defaults are those of a software
                         // encoder, constant quality among them, not VideoToolbox's.
-                        if bit_rate == 0 && !["q", "crf", "constant_quality", "global_quality"].iter().any(|n| options.contains(n)) {
+                        if bit_rate == 0
+                            && !["q", "crf", "constant_quality", "global_quality"].iter().any(|n| options.contains(n))
+                        {
                             options.set("crf", "23");
                         }
                         for (name, value) in [("g", "250"), ("bf", "2")] {

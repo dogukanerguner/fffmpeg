@@ -55,6 +55,23 @@ fn ffmpeg_has_svtav1() -> bool {
     ok
 }
 
+/// Whether ffmpeg runs the SVT-AV1 version this crate is linked with: versions differ in what
+/// they make of the same settings.
+fn same_library_version() -> bool {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-nostdin", "-f", "lavfi", "-i", "color=s=64x64", "-frames:v", "1"])
+        .args(["-c:v", "libsvtav1", "-f", "null", "-"])
+        .output();
+    let log = out.map(|o| String::from_utf8_lossy(&o.stderr).to_string()).unwrap_or_default();
+    let theirs = log.split("Encoder Lib v").nth(1).and_then(|t| t.split_whitespace().next()).unwrap_or("unknown");
+    let ours = fffmpeg_svtav1::library_version().unwrap_or_default();
+    let same = ours.trim_start_matches('v').split('-').next() == theirs.split('-').next();
+    if !same {
+        eprintln!("ffmpeg has SVT-AV1 {theirs}, this build {ours}: skipping the comparison");
+    }
+    same
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -365,7 +382,7 @@ fn compare_with_ffmpeg(tag: &str, fmt: PixelFormat, size: (usize, usize), frames
         assert!(w[1].1 > w[0].1, "dts must be strictly increasing in the file");
     }
 
-    if !ffmpeg_has_svtav1() {
+    if !ffmpeg_has_svtav1() || !same_library_version() {
         assert!(ours > 30.0, "{tag}: PSNR {ours:.2} dB is implausibly low");
         return;
     }
