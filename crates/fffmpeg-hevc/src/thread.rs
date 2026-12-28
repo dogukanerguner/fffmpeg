@@ -5,6 +5,7 @@
 //! picture publishes which rows are final, and readers wait for those they need. Jobs are
 //! started in decoding order, a picture depends on earlier ones only, and a job publishes the
 //! end of its picture whatever happens to it, so all waits end.
+use crate::cabac::SliceData;
 use crate::ctu::{Info, Reference, Scratch, SliceDecoder, SliceInput};
 use crate::decoder::Md5;
 use crate::filter::Filter;
@@ -21,7 +22,7 @@ use std::thread::JoinHandle;
 pub struct Slice {
     pub header: Arc<SliceHeader>,
     pub refs: [Vec<Reference>; 2],
-    pub data: Vec<u8>,
+    pub data: SliceData,
 }
 
 /// Pictures whose hash was right, and wrong.

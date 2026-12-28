@@ -1,4 +1,6 @@
-//! CABAC: arithmetic decoder and context tables (H.265 clause 9.3).
+//! CABAC: context tables (H.265 clause 9.3). The arithmetic decoder is the one of H.264.
+use fffmpeg_h264::bits::PADDING;
+use fffmpeg_h264::cabac::{context, Cabac as Engine, State};
 
 // Offsets of the syntax elements in the context array.
 pub const SAO_MERGE: usize = 0;
@@ -75,94 +77,7 @@ const INIT: [[u8; CONTEXTS]; 3] = [
     ],
 ];
 
-/// `rangeTabLPS[pStateIdx][qCodIRangeIdx]`.
-#[rustfmt::skip]
-static RANGE_LPS: [[u8; 4]; 64] = [
-    [128, 176, 208, 240],
-    [128, 167, 197, 227],
-    [128, 158, 187, 216],
-    [123, 150, 178, 205],
-    [116, 142, 169, 195],
-    [111, 135, 160, 185],
-    [105, 128, 152, 175],
-    [100, 122, 144, 166],
-    [95, 116, 137, 158],
-    [90, 110, 130, 150],
-    [85, 104, 123, 142],
-    [81, 99, 117, 135],
-    [77, 94, 111, 128],
-    [73, 89, 105, 122],
-    [69, 85, 100, 116],
-    [66, 80, 95, 110],
-    [62, 76, 90, 104],
-    [59, 72, 86, 99],
-    [56, 69, 81, 94],
-    [53, 65, 77, 89],
-    [51, 62, 73, 85],
-    [48, 59, 69, 80],
-    [46, 56, 66, 76],
-    [43, 53, 63, 72],
-    [41, 50, 59, 69],
-    [39, 48, 56, 65],
-    [37, 45, 54, 62],
-    [35, 43, 51, 59],
-    [33, 41, 48, 56],
-    [32, 39, 46, 53],
-    [30, 37, 43, 50],
-    [29, 35, 41, 48],
-    [27, 33, 39, 45],
-    [26, 31, 37, 43],
-    [24, 30, 35, 41],
-    [23, 28, 33, 39],
-    [22, 27, 32, 37],
-    [21, 26, 30, 35],
-    [20, 24, 29, 33],
-    [19, 23, 27, 31],
-    [18, 22, 26, 30],
-    [17, 21, 25, 28],
-    [16, 20, 23, 27],
-    [15, 19, 22, 25],
-    [14, 18, 21, 24],
-    [14, 17, 20, 23],
-    [13, 16, 19, 22],
-    [12, 15, 18, 21],
-    [12, 14, 17, 20],
-    [11, 14, 16, 19],
-    [11, 13, 15, 18],
-    [10, 12, 15, 17],
-    [10, 12, 14, 16],
-    [9, 11, 13, 15],
-    [9, 11, 12, 14],
-    [8, 10, 12, 14],
-    [8, 9, 11, 13],
-    [7, 9, 11, 12],
-    [7, 9, 10, 12],
-    [7, 8, 10, 11],
-    [6, 8, 9, 11],
-    [6, 7, 9, 10],
-    [6, 7, 8, 9],
-    [2, 2, 2, 2],
-];
-
-/// The next state (`pStateIdx << 1 | valMps`) after the more and the less probable symbol.
-static NEXT: [[u8; 128]; 2] = {
-    const LPS: [u8; 64] = [
-        0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21, 21, 22, 22, 23,
-        24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34, 34, 35, 35, 35, 36, 36, 36, 37,
-        37, 37, 38, 38, 63,
-    ];
-    let mut t = [[0; 128]; 2];
-    let mut s = 0;
-    while s < 128 {
-        let (p, mps) = (s >> 1, s & 1);
-        t[0][s] = ((if p < 62 { p + 1 } else { p }) << 1 | mps) as u8;
-        t[1][s] = LPS[p] << 1 | (if p == 0 { mps ^ 1 } else { mps }) as u8;
-        s += 1;
-    }
-    t
-};
-
-pub type Contexts = [u8; CONTEXTS];
+pub type Contexts = [State; CONTEXTS];
 
 /// Contexts for a slice of `init_type` with this quantiser (9.3.2.2).
 pub fn init_contexts(init_type: usize, qp: i32) -> Contexts {
@@ -171,121 +86,92 @@ pub fn init_contexts(init_type: usize, qp: i32) -> Contexts {
         let slope = (v >> 4) as i32 * 5 - 45;
         let offset = (((v & 15) as i32) << 3) - 16;
         let pre = (((slope * qp) >> 4) + offset).clamp(1, 126);
-        if pre <= 63 {
-            ((63 - pre) << 1) as u8
-        } else {
-            ((pre - 64) << 1 | 1) as u8
-        }
+        context(if pre <= 63 { (63 - pre) << 1 } else { (pre - 64) << 1 | 1 } as u8)
     })
 }
 
-/// The arithmetic decoder. `value` holds the offset with `avail` further bits behind it.
-#[derive(Clone)]
+/// Slice data, followed by the padding the arithmetic decoder reads into.
+pub struct SliceData(Vec<u8>);
+
+impl SliceData {
+    pub fn new(data: &[u8]) -> SliceData {
+        let mut v = Vec::with_capacity(data.len() + PADDING);
+        v.extend_from_slice(data);
+        v.resize(data.len() + PADDING, 0);
+        SliceData(v)
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.0[..self.0.len() - PADDING]
+    }
+}
+
+/// The arithmetic decoder with its contexts.
 pub struct Cabac<'a> {
-    data: &'a [u8],
-    pos: usize,
-    value: u64,
-    avail: i32,
-    range: u32,
+    data: &'a SliceData,
+    /// Where it began last.
+    from: usize,
+    pub engine: Engine,
     pub ctx: Contexts,
+    /// The processor has BMI2 and LZCNT.
+    pub bmi: bool,
+}
+
+/// Can the variant of the engine for BMI2 and LZCNT be used?
+fn has_bmi() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("bmi2") && std::arch::is_x86_feature_detected!("lzcnt");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
 }
 
 impl<'a> Cabac<'a> {
-    pub fn new(data: &'a [u8], at: usize, ctx: Contexts) -> Cabac<'a> {
-        let mut c = Cabac { data, pos: at, value: 0, avail: 0, range: 510, ctx };
+    pub fn new(data: &'a SliceData, at: usize) -> Cabac<'a> {
+        let mut c = Cabac { data, from: 0, engine: Engine::empty(), ctx: [0; CONTEXTS], bmi: has_bmi() };
         c.start(at);
         c
     }
 
     /// Begin anew at a byte position.
     pub fn start(&mut self, at: usize) {
-        (self.pos, self.value, self.avail, self.range) = (at, 0, -9, 510);
-        self.refill();
+        let rest = &self.data.0[at.min(self.data.bytes().len())..];
+        self.from = self.data.0.len() - rest.len();
+        // SAFETY: the padding follows, and `data` lives as long as the decoder.
+        unsafe { self.engine.init(rest.as_ptr(), rest.len() - PADDING) };
     }
 
     /// More data than there is was used.
     pub fn overrun(&self) -> bool {
-        self.position() > self.data.len() + 2
+        self.position() > self.data.bytes().len() + 2
     }
 
     /// The first byte that was not touched yet: where a terminating bin leaves the reader.
     pub fn position(&self) -> usize {
-        (self.pos * 8 - self.avail.max(0) as usize).div_ceil(8)
+        self.from + self.engine.byte_pos()
     }
 
     pub fn data(&self) -> &'a [u8] {
-        self.data
-    }
-
-    #[inline]
-    fn refill(&mut self) {
-        // six bytes leave room for the nine bits of the offset
-        while self.avail <= 40 {
-            self.value = self.value << 8 | self.data.get(self.pos).copied().unwrap_or(0) as u64;
-            self.pos += 1;
-            self.avail += 8;
-        }
+        self.data.bytes()
     }
 
     #[inline]
     pub fn bin(&mut self, ctx: usize) -> bool {
-        let state = self.ctx[ctx];
-        let lps = RANGE_LPS[(state >> 1) as usize][(self.range >> 6 & 3) as usize] as u32;
-        self.range -= lps;
-        let scaled = (self.range as u64) << self.avail;
-        let bit = if self.value < scaled {
-            self.ctx[ctx] = NEXT[0][state as usize];
-            let shift = (self.range < 256) as u32;
-            self.range <<= shift;
-            self.avail -= shift as i32;
-            state & 1
-        } else {
-            self.value -= scaled;
-            self.ctx[ctx] = NEXT[1][state as usize];
-            let shift = lps.leading_zeros() - 23;
-            self.range = lps << shift;
-            self.avail -= shift as i32;
-            state & 1 ^ 1
-        };
-        if self.avail < 8 {
-            self.refill();
-        }
-        bit != 0
+        self.engine.decode_x::<false>(&mut self.ctx[ctx]) != 0
     }
 
     #[inline]
     pub fn bypass(&mut self) -> bool {
-        self.avail -= 1;
-        let scaled = (self.range as u64) << self.avail;
-        let bit = self.value >= scaled;
-        if bit {
-            self.value -= scaled;
-        }
-        if self.avail < 8 {
-            self.refill();
-        }
-        bit
+        self.engine.bypass() != 0
     }
 
+    /// Up to 32 bypass bins.
     #[inline]
     pub fn bypass_bits(&mut self, n: u32) -> u32 {
-        (0..n).fold(0, |v, _| v << 1 | self.bypass() as u32)
+        bypass_bits(&mut self.engine, n)
     }
 
     pub fn terminate(&mut self) -> bool {
-        self.range -= 2;
-        let scaled = (self.range as u64) << self.avail;
-        if self.value >= scaled {
-            return true;
-        }
-        if self.range < 256 {
-            self.range <<= 1;
-            self.avail -= 1;
-            if self.avail < 8 {
-                self.refill();
-            }
-        }
-        false
+        self.engine.terminate() != 0
     }
 
     /// k-th order Exp-Golomb code of bypass bins.
@@ -296,5 +182,16 @@ impl<'a> Cabac<'a> {
             k += 1;
         }
         v + self.bypass_bits(k)
+    }
+}
+
+/// Up to 32 bypass bins.
+#[inline(always)]
+pub fn bypass_bits(e: &mut Engine, n: u32) -> u32 {
+    if n > 16 {
+        let high = e.bypass_bits(n - 16);
+        high << 16 | e.bypass_bits(16)
+    } else {
+        e.bypass_bits(n)
     }
 }

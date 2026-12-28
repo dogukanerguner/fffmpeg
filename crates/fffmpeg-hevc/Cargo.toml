@@ -8,6 +8,8 @@ repository.workspace = true
 
 [dependencies]
 fffmpeg-core.workspace = true
+# the arithmetic decoder, which both standards share
+fffmpeg-h264 = { path = "../fffmpeg-h264" }
 
 [dev-dependencies]
 fffmpeg-mp4 = { path = "../fffmpeg-mp4" }

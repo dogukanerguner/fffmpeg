@@ -94,6 +94,9 @@ impl Filter<'_> {
         // SAFETY: decoded blocks of this picture, which nobody writes to any more.
         let (a, b) = unsafe { (self.pic.motion.at(p), self.pic.motion.at(q)) };
         let (a, b) = (&a, &b);
+        if a == b && self.pic.slices.len() == 1 {
+            return false;
+        }
         let refs = |m: &Motion, unit: usize| {
             let (x, y) = (unit % self.info.unit_w * 4, unit / self.info.unit_w * 4);
             let l = self.sps.log2_ctb;

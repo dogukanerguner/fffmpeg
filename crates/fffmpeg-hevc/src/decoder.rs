@@ -1,5 +1,6 @@
 //! From packets to frames: NAL units, picture order count, reference picture sets, the
 //! decoded picture buffer and its output (H.265 clauses 8.1 to 8.3 and C.5.2).
+use crate::cabac::SliceData;
 use crate::ctu::Reference;
 use crate::pic::{Picture, Samples, SliceRefs, DONE};
 use crate::ps::{Layout, Pps, Sps};
@@ -314,7 +315,7 @@ impl HevcDecoder {
         if c.slices.len() >= u16::MAX as usize {
             return Err(invalid("too many slices"));
         }
-        c.slices.push(Slice { header, refs, data: data.to_vec() });
+        c.slices.push(Slice { header, refs, data: SliceData::new(data) });
         Ok(())
     }
 

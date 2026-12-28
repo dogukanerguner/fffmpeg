@@ -9,6 +9,7 @@ use crate::ps::{Layout, Pps, Sps};
 use crate::slice::{SliceHeader, SliceType};
 use crate::transform::{Residual, Transform};
 use fffmpeg_core::{Error, Result};
+use fffmpeg_h264::cabac::{Cabac as Engine, State};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -241,6 +242,10 @@ pub struct SliceDecoder<'a, P: Pixel> {
 struct Scans {
     /// [diagonal, horizontal, vertical][log2]
     order: [[Vec<(u8, u8)>; 4]; 3],
+    /// `sigCtx` of the coefficients of a 4x4 block, by kind of scan and position in it: for
+    /// blocks inside a larger one by which neighbours have coefficients (right 1, below 2),
+    /// and last for a transform block of 4x4.
+    significant: [[[u8; 16]; 5]; 3],
 }
 
 fn scans() -> &'static Scans {
@@ -249,13 +254,26 @@ fn scans() -> &'static Scans {
         let raster = |log2: u32| -> Vec<(u8, u8)> {
             (0..1u8 << log2).flat_map(|y| (0..1u8 << log2).map(move |x| (x, y))).collect()
         };
-        Scans {
-            order: [
-                std::array::from_fn(|l| crate::ps::diagonal(l as u32)),
-                std::array::from_fn(|l| raster(l as u32)),
-                std::array::from_fn(|l| raster(l as u32).into_iter().map(|(x, y)| (y, x)).collect()),
-            ],
-        }
+        /// `ctxIdxMap`
+        const SMALL: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
+        let order: [[Vec<(u8, u8)>; 4]; 3] = [
+            std::array::from_fn(|l| crate::ps::diagonal(l as u32)),
+            std::array::from_fn(|l| raster(l as u32)),
+            std::array::from_fn(|l| raster(l as u32).into_iter().map(|(x, y)| (y, x)).collect()),
+        ];
+        let context = |near: usize, (x, y): (u8, u8)| match near {
+            0 if x + y == 0 => 2,
+            0 => (x + y < 3) as u8,
+            1 if y == 0 => 2,
+            1 => (y == 1) as u8,
+            2 if x == 0 => 2,
+            2 => (x == 1) as u8,
+            3 => 2,
+            _ => SMALL[(y * 4 + x) as usize],
+        };
+        let significant =
+            std::array::from_fn(|s| std::array::from_fn(|n| std::array::from_fn(|k| context(n, order[s][2][k]))));
+        Scans { order, significant }
     })
 }
 
@@ -274,7 +292,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         input: &SliceInput<'a>,
-        data: &'a [u8],
+        data: &'a SliceData,
         ref_planes: [Vec<&'a [Shared<P>; 3]>; 2],
         pic: &'a Picture,
         planes: &'a [Shared<P>; 3],
@@ -295,7 +313,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             planes,
             info,
             scratch,
-            cabac: Cabac::new(data, h.data_offset, [0; CONTEXTS]),
+            cabac: Cabac::new(data, h.data_offset),
             ctb: 0,
             ctb_ts: 0,
             begun: false,
@@ -1033,10 +1051,26 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
     // ------------------------------------------------------------------ residuals
 
     /// `residual_coding()`, scaling, transformation, and adding it to the prediction.
+    #[inline]
     fn residual(&mut self, cu: &Cu, c: usize, x: usize, y: usize, log2: u32, mode: u8) -> Result<()> {
+        if self.cabac.bmi {
+            self.residual_with::<true>(cu, c, x, y, log2, mode)
+        } else {
+            self.residual_with::<false>(cu, c, x, y, log2, mode)
+        }
+    }
+
+    /// `BMI`: the processor has BMI2 and LZCNT.
+    fn residual_with<const BMI: bool>(
+        &mut self,
+        cu: &Cu,
+        c: usize,
+        x: usize,
+        y: usize,
+        log2: u32,
+        mode: u8,
+    ) -> Result<()> {
         const LEVELS: [i32; 6] = [40, 45, 51, 57, 64, 72];
-        /// `ctxIdxMap` of 4x4 blocks
-        const SMALL: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
         let s = self.sps;
         let n = 1usize << log2;
         let chroma = c > 0;
@@ -1087,7 +1121,11 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             4 => &l.m16[matrix][..],
             _ => &l.m32[matrix / 3][..],
         });
-        self.scratch.coeffs[..n * n].fill(0);
+        let coeffs = &mut *self.scratch.coeffs;
+        coeffs[..n * n].fill(0);
+        // (copies that can stay in registers)
+        let mut e = self.cabac.engine.local();
+        let ctx = &mut self.cabac.ctx;
         let mut coded = [false; 64];
         let wide = n / 4;
         let mut greater1_state = 1u32;
@@ -1101,7 +1139,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             let mut infer = false;
             let here = if i < last_block && i > 0 {
                 infer = true;
-                self.cabac.bin(CODED_SUB_BLOCK + (near != 0) as usize + 2 * chroma as usize)
+                e.decode_x::<BMI>(&mut ctx[CODED_SUB_BLOCK + (near != 0) as usize + 2 * chroma as usize]) != 0
             } else {
                 true
             };
@@ -1117,59 +1155,37 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 count = 1;
                 from = last_pos as i32 - 1;
             }
-            for k in (0..=from).rev() {
-                let (px, py) = (inside[k as usize].0 as usize, inside[k as usize].1 as usize);
-                let bit = if k > 0 || !infer {
-                    let ctx = if log2 == 2 {
-                        SMALL[py * 4 + px] as usize
-                    } else if k == 0 && i == 0 {
-                        0
-                    } else {
-                        let base = match near {
-                            0 => {
-                                if px + py == 0 {
-                                    2
-                                } else {
-                                    (px + py < 3) as usize
-                                }
-                            }
-                            1 => {
-                                if py == 0 {
-                                    2
-                                } else {
-                                    (py == 1) as usize
-                                }
-                            }
-                            2 => {
-                                if px == 0 {
-                                    2
-                                } else {
-                                    (px == 1) as usize
-                                }
-                            }
-                            _ => 2,
-                        };
-                        if chroma {
-                            base + if log2 == 3 { 9 } else { 12 }
-                        } else {
-                            base + if i > 0 { 3 } else { 0 }
-                                + match (log2, scan) {
-                                    (3, 0) => 9,
-                                    (3, _) => 15,
-                                    _ => 21,
-                                }
-                        }
-                    };
-                    self.cabac.bin(SIG_COEFF + ctx + 27 * chroma as usize)
-                } else {
-                    // nothing else in a block that is coded
-                    true
+            let table = &scans.significant[scan][if log2 == 2 { 4 } else { near as usize }];
+            let base = SIG_COEFF
+                + if chroma { 27 } else { 0 }
+                + match log2 {
+                    2 => 0,
+                    3 if chroma => 9,
+                    _ if chroma => 12,
+                    3 => (if scan == 0 { 9 } else { 15 }) + if i > 0 { 3 } else { 0 },
+                    _ => 21 + if i > 0 { 3 } else { 0 },
                 };
-                if bit {
-                    found[count] = k as u8;
-                    count += 1;
-                    infer = false;
-                }
+            let set = <&mut [State; 9]>::try_from(&mut ctx[base..base + 9]).expect("nine");
+            for k in (1..=from).rev() {
+                let bit = e.decode_x::<BMI>(&mut set[table[k as usize & 15] as usize % 9]) as usize;
+                found[count & 15] = k as u8;
+                count += bit;
+            }
+            if from >= 0 {
+                // nothing else in a block that is coded: the first is there without a flag
+                let bit = if infer && count == 0 {
+                    1
+                } else {
+                    // (the DC coefficient has a context of its own)
+                    let at = match (log2, i) {
+                        (2, _) => base + table[0] as usize,
+                        (_, 0) => SIG_COEFF + if chroma { 27 } else { 0 },
+                        _ => base + table[0] as usize,
+                    };
+                    e.decode_x::<BMI>(&mut ctx[at]) as usize
+                };
+                found[count & 15] = 0;
+                count += bit;
             }
             if count == 0 {
                 continue;
@@ -1182,8 +1198,8 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             let mut levels = [1i32; 16];
             let mut first_greater = None;
             for (k, l) in levels.iter_mut().enumerate().take(count.min(8)) {
-                let ctx = GREATER1 + set * 4 + greater1_state.min(3) as usize + 16 * chroma as usize;
-                if self.cabac.bin(ctx) {
+                let at = GREATER1 + set * 4 + greater1_state.min(3) as usize + 16 * chroma as usize;
+                if e.decode_x::<BMI>(&mut ctx[at]) != 0 {
                     *l = 2;
                     greater1_state = 0;
                     first_greater.get_or_insert(k);
@@ -1192,11 +1208,11 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 }
             }
             if let Some(k) = first_greater {
-                levels[k] += self.cabac.bin(GREATER2 + set + 4 * chroma as usize) as i32;
+                levels[k] += e.decode_x::<BMI>(&mut ctx[GREATER2 + set + 4 * chroma as usize]) as i32;
             }
             let hidden = self.pps.sign_data_hiding && !cu.lossless && found[0] - found[count - 1] > 3;
             let signs = count - hidden as usize;
-            let sign_bits = self.cabac.bypass_bits(signs as u32) << (16 - signs);
+            let sign_bits = e.bypass_bits(signs as u32) << (16 - signs);
             let mut rice = 0;
             let mut sum = 0i32;
             for k in 0..count {
@@ -1210,7 +1226,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                     2
                 };
                 if levels[k] == base {
-                    let v = self.remaining(rice);
+                    let v = remaining(&mut e, rice);
                     levels[k] = levels[k].saturating_add(v);
                     if levels[k] > 3 << rice {
                         rice = (rice + 1).min(4);
@@ -1228,7 +1244,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 let (px, py) = (bx * 4 + at.0 as usize, by * 4 + at.1 as usize);
                 reach = reach.max(px).max(py);
                 let at = py * n + px;
-                self.scratch.coeffs[at] = if cu.lossless {
+                coeffs[at] = if cu.lossless {
                     v as i16
                 } else {
                     let m = factors.map_or(16, |f| f[at] as i64);
@@ -1237,6 +1253,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 };
             }
         }
+        self.cabac.engine = e;
         let kind = match () {
             _ if cu.lossless => Transform::None,
             _ if skip => Transform::Skip,
@@ -1252,21 +1269,6 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         P::add_residual(dst, stride, &mut self.scratch.coeffs, r, depth);
         Ok(())
     }
-
-    /// `coeff_abs_level_remaining`
-    fn remaining(&mut self, rice: u32) -> i32 {
-        let mut prefix = 0;
-        while prefix < 32 && self.cabac.bypass() {
-            prefix += 1;
-        }
-        if prefix <= 3 {
-            (prefix << rice | self.cabac.bypass_bits(rice)) as i32
-        } else {
-            let bits = (prefix - 3 + rice).min(31);
-            let base = (((1u64 << (prefix - 3)) + 2) << rice) as i64;
-            (base + self.cabac.bypass_bits(bits) as i64).min(i32::MAX as i64 / 2) as i32
-        }
-    }
 }
 
 /// Table 8-10: the chroma quantiser for 4:2:0.
@@ -1275,5 +1277,21 @@ pub fn chroma_qp(i: i32) -> i32 {
         ..=29 => i,
         30..=42 => [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37][i as usize - 30],
         _ => i - 6,
+    }
+}
+
+/// `coeff_abs_level_remaining`
+#[inline(always)]
+fn remaining(e: &mut Engine, rice: u32) -> i32 {
+    let mut prefix = 0;
+    while prefix < 32 && e.bypass() != 0 {
+        prefix += 1;
+    }
+    if prefix <= 3 {
+        (prefix << rice | e.bypass_bits(rice)) as i32
+    } else {
+        let bits = (prefix - 3 + rice).min(31);
+        let base = (((1u64 << (prefix - 3)) + 2) << rice) as i64;
+        (base + bypass_bits(e, bits) as i64).min(i32::MAX as i64 / 2) as i32
     }
 }
