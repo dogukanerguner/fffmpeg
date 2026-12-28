@@ -36,16 +36,78 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
-  copies:
+  servers:
+    if: ${{ !inputs.stress }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        ref: ["", "3d06c05dd5453bbd1d8313bc5b33460ace4f05dd"]
-    name: copies ${{ matrix.os }} ${{ matrix.ref }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+        protocol: ${{ fromJSON(inputs.protocols || '["rtmp", "srt", "rtsp"]') }}
+    name: ${{ matrix.protocol }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # A run started by hand reports in its summary; only a pull request turns red.
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg srt-tools
+      - if: matrix.protocol == 'rtsp'
+        run: sudo apt-get install -y python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+      - run: cargo build --release -p fffmpeg --bin fffmpeg
+      - name: Servers
+        run: |
+          set -o pipefail
+          timeout -k 10 1500 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} 2>&1 | tee servers.txt
+      - name: Summary
+        if: always()
+        run: (echo '```'; grep -E "^(==|ok|FAIL|all good|  )" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true
+
+  # The runner has no ffmpeg of its own, and the tests against it are skipped in ci.yml.
+  windows:
+    if: ${{ !inputs.stress && contains(inputs.protocols || 'srt', 'srt') }}
+    name: srt on Windows
+    runs-on: windows-latest
+    timeout-minutes: 40
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: ffmpeg with libsrt
+        shell: bash
+        run: |
+          choco install ffmpeg -y --no-progress | tail -3
+          ffmpeg -version | head -1
+          ffmpeg -hide_banner -protocols | tr -d '\r' | grep -x ' *srt' | sort -u
+      - run: cargo test --release -p fffmpeg --test srt -- --nocapture
+        env:
+          FFFMPEG_WANT_LIBSRT: 1
+      - name: Both ends ours, five times
+        shell: bash
+        run: |
+          cargo test --release -p fffmpeg-net --test srt --no-run
+          bad=0
+          for i in 1 2 3 4 5; do cargo test --release -p fffmpeg-net --test srt || bad=1; done
+          exit $bad
+
+  # Looks for rare crashes; never red, the log has the findings (WAIT, FAILED, ROUNDS, DUMP).
+  windows-stress:
+    if: ${{ inputs.stress }}
+    name: stress on Windows (${{ matrix.ref || 'this commit' }})
+    runs-on: windows-latest
+    timeout-minutes: 120
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(inputs.stress_refs || '[""]') }}
+    env:
+      # As in a release, where the crash of December 2026 was seen, but with symbols.
+      CARGO_PROFILE_RELEASE_LTO: "fat"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: "1"
+      CARGO_PROFILE_RELEASE_STRIP: "none"
     defaults:
       run:
         shell: bash
@@ -56,8 +118,17 @@ jobs:
           ref: ${{ matrix.ref }}
           path: code
       - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          cd code
-          cargo test --release -p fffmpeg-net -p fffmpeg --test srt --no-run 2>&1 | tee ../bins.txt | tail -5
-          bins=$(sed -nE 's/.*Executable.*\((.*)\).*/\1/p' ../bins.txt | tr '\\' '/' | sed "s|^|$PWD/|")
-          timeout 1800 bash ../scripts/copies.sh 8 $bins || true
+      - name: What timeouts do to buffers
+        run: cargo run --release -p fffmpeg-net --example waits 120 || true
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+      - name: Stress
+        working-directory: code
+        run: bash ../scripts/windows-stress.sh "${{ inputs.stress }}" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dumps-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/dumps
+          if-no-files-found: ignore
+          retention-days: 5
