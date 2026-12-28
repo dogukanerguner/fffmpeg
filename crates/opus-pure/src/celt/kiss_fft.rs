@@ -38,6 +38,9 @@ pub struct KissFftState {
     factors: [i16; 2 * MAXFACTORS],
     pub bitrev: Vec<i16>,
     twiddles: Vec<KissCpx>,
+    /// The twiddles in the order a stage takes them, all of the second part first.
+    #[cfg(target_arch = "x86_64")]
+    stages: Vec<Vec<KissCpx>>,
 }
 
 fn kf_factor(n_orig: usize, factors: &mut [i16; 2 * MAXFACTORS]) -> bool {
@@ -118,6 +121,23 @@ fn compute_twiddles(nfft: usize) -> Vec<KissCpx> {
         .collect()
 }
 
+#[cfg(target_arch = "x86_64")]
+fn stage_twiddles(factors: &[i16; 2 * MAXFACTORS], twiddles: &[KissCpx]) -> Vec<Vec<KissCpx>> {
+    let mut stride = twiddles.len() / (factors[0] as usize * factors[1] as usize);
+    let mut stages = Vec::new();
+    for f in factors.as_chunks::<2>().0 {
+        let (p, m) = (f[0] as usize, f[1] as usize);
+        if m > 1 {
+            stages.push((1..p).flat_map(|q| (0..m).map(move |j| twiddles[q * j * stride])).collect());
+        }
+        stride *= p;
+        if m <= 1 {
+            break;
+        }
+    }
+    stages
+}
+
 impl KissFftState {
     pub fn new(nfft: usize) -> Option<Self> {
         let mut factors = [0i16; 2 * MAXFACTORS];
@@ -131,7 +151,16 @@ impl KissFftState {
         let mut bitrev = vec![0i16; nfft];
         compute_bitrev_table(0, &mut bitrev, 1, 1, &factors);
 
-        Some(Self { nfft, scale, shift: -1, factors, bitrev, twiddles })
+        Some(Self {
+            nfft,
+            scale,
+            shift: -1,
+            factors,
+            bitrev,
+            #[cfg(target_arch = "x86_64")]
+            stages: stage_twiddles(&factors, &twiddles),
+            twiddles,
+        })
     }
 
     pub fn new_sub(base: &KissFftState, nfft: usize) -> Option<Self> {
@@ -151,7 +180,16 @@ impl KissFftState {
         let mut bitrev = vec![0i16; nfft];
         compute_bitrev_table(0, &mut bitrev, 1, 1, &factors);
 
-        Some(Self { nfft, scale: 1.0 / nfft as f32, shift, factors, bitrev, twiddles: base.twiddles.clone() })
+        Some(Self {
+            nfft,
+            scale: 1.0 / nfft as f32,
+            shift,
+            factors,
+            bitrev,
+            #[cfg(target_arch = "x86_64")]
+            stages: stage_twiddles(&factors, &base.twiddles),
+            twiddles: base.twiddles.clone(),
+        })
     }
 
     #[inline]
@@ -350,7 +388,7 @@ unsafe fn kf_bfly4_m1_neon(fout: &mut [KissCpx], n: usize) {
 /// The `m == 1` radix-4 butterfly, scalar. See [`kf_bfly2_m1_scalar`] for why
 /// this is a named function.
 #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
-fn kf_bfly4_m1_scalar(fout: &mut [KissCpx], n: usize) {
+pub(super) fn kf_bfly4_m1_scalar(fout: &mut [KissCpx], n: usize) {
     for i in 0..n {
         let base = i * 4;
 
@@ -822,7 +860,44 @@ unsafe fn kf_bfly5_neon_inner(
     }
 }
 
+/// The stages from the last factor to the first with AVX2, if they are of the sizes CELT has.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn opus_fft_avx2(st: &KissFftState, fout: &mut [KissCpx]) -> bool {
+    use super::fft_avx2::*;
+    let last = st.stages.len();
+    let factor = |i: usize| (st.factors[2 * i] as usize, st.factors[2 * i + 1] as usize);
+    let fits = |i: usize| {
+        let (p, m) = factor(i);
+        m % 4 == 0 && (p != 2 || m == 4)
+    };
+    if fout.len() != st.nfft || factor(last) != (4, 1) || !(0..last).all(fits) {
+        return false;
+    }
+    bfly4_first(fout, st.nfft / 4);
+    for i in (0..last).rev() {
+        let (p, m) = factor(i);
+        let w = &st.stages[i];
+        match p {
+            2 => bfly2(fout, st.nfft / 8),
+            3 => bfly3(fout, w, m),
+            4 => bfly4(fout, w, m),
+            _ => bfly5(fout, w, m),
+        }
+    }
+    true
+}
+
 pub fn opus_fft_impl(st: &KissFftState, fout: &mut [KissCpx]) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the processor has AVX2.
+    if super::have_avx2_fma() && unsafe { opus_fft_avx2(st, fout) } {
+        return;
+    }
+    opus_fft_plain(st, fout);
+}
+
+fn opus_fft_plain(st: &KissFftState, fout: &mut [KissCpx]) {
     let factors = &st.factors;
     let twiddles = &st.twiddles;
 
@@ -886,6 +961,27 @@ mod tests {
         opus_fft_impl(st, fout);
         for v in fout.iter_mut().take(st.nfft) {
             v.i = -v.i;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_transforms_have_the_same_bits() {
+        if !crate::celt::have_avx2_fma() {
+            return;
+        }
+        let base = KissFftState::new(480).unwrap();
+        for nfft in [480, 240, 120, 60] {
+            let st = if nfft == 480 { None } else { KissFftState::new_sub(&base, nfft) };
+            let st = st.as_ref().unwrap_or(&base);
+            let mut a = cpx_noise(nfft, 7 + nfft as u32);
+            a[3] = KissCpx::default();
+            let mut b = a.clone();
+            opus_fft_plain(st, &mut a);
+            assert!(unsafe { opus_fft_avx2(st, &mut b) });
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!((a.r.to_bits(), a.i.to_bits()), (b.r.to_bits(), b.i.to_bits()), "{nfft}");
+            }
         }
     }
 

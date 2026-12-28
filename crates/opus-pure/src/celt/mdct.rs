@@ -190,13 +190,33 @@ impl MdctLookup {
         #[cfg(target_arch = "aarch64")]
         mdct_backward_pre_rotation_neon(input, f2, trig, &st.bitrev[..n4], n4, n2, stride);
         #[cfg(not(target_arch = "aarch64"))]
-        mdct_backward_pre_rotation_scalar(input, f2, trig, &st.bitrev[..n4], n4, n2, stride);
+        {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the processor has AVX2.
+            let from = if stride == 1 && super::have_avx2_fma() {
+                unsafe { super::fft_avx2::backward_pre_rotation(input, f2, trig, &st.bitrev[..n4], n4) }
+            } else {
+                0
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let from = 0;
+            mdct_backward_pre_rotation_scalar(input, f2, trig, &st.bitrev[..n4], from, n4, n2, stride);
+        }
 
         opus_fft_impl(st, f2);
 
         assert!(output.len() >= overlap2 + n2);
 
-        mdct_backward_post_rotation_scalar(f2, trig, output, n4, n2, overlap2);
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the processor has AVX2.
+        let from = if super::have_avx2_fma() {
+            unsafe { super::fft_avx2::backward_post_rotation(f2, trig, &mut output[overlap2..overlap2 + n2], n4) }
+        } else {
+            0
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let from = 0;
+        mdct_backward_post_rotation_scalar(f2, trig, output, from, n4, n2, overlap2);
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         unsafe {
@@ -265,11 +285,12 @@ fn mdct_backward_pre_rotation_scalar(
     f2: &mut [KissCpx],
     trig: &[f32],
     bitrev: &[i16],
+    from: usize,
     n4: usize,
     n2: usize,
     stride: usize,
 ) {
-    for i in 0..n4 {
+    for i in from..n4 {
         let rev = bitrev[i] as usize;
         let x1 = input[2 * i * stride];
         let x2 = input[stride * (n2 - 1 - 2 * i)];
@@ -287,11 +308,12 @@ fn mdct_backward_post_rotation_scalar(
     f2: &[KissCpx],
     trig: &[f32],
     output: &mut [f32],
+    from: usize,
     n4: usize,
     n2: usize,
     overlap2: usize,
 ) {
-    for i in 0..((n4 + 1) >> 1) {
+    for i in from..((n4 + 1) >> 1) {
         let im0 = f2[i].r;
         let re0 = f2[i].i;
         let t0_0 = trig[i];
@@ -855,6 +877,33 @@ mod mdct_tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_backward_rotations_have_the_same_bits() {
+        use crate::celt::fft_avx2::{backward_post_rotation, backward_pre_rotation};
+        if !crate::celt::have_avx2_fma() {
+            return;
+        }
+        for n4 in [480, 240, 120, 60] {
+            let n2 = 2 * n4;
+            let (input, trig, bitrev) = (noise(n2, 5), noise(n2, 6), bitrev_of(n4));
+            let bits = |v: &[KissCpx]| v.iter().map(|c| (c.r.to_bits(), c.i.to_bits())).collect::<Vec<_>>();
+            let mut a = vec![KissCpx::default(); n4];
+            let mut b = a.clone();
+            mdct_backward_pre_rotation_scalar(&input, &mut a, &trig, &bitrev, 0, n4, n2, 1);
+            let from = unsafe { backward_pre_rotation(&input, &mut b, &trig, &bitrev, n4) };
+            assert!(from + 8 > n4);
+            mdct_backward_pre_rotation_scalar(&input, &mut b, &trig, &bitrev, from, n4, n2, 1);
+            assert_eq!(bits(&a), bits(&b));
+            let (mut x, mut y) = (vec![0f32; n2], vec![0f32; n2]);
+            mdct_backward_post_rotation_scalar(&a, &trig, &mut x, 0, n4, n2, 0);
+            let from = unsafe { backward_post_rotation(&a, &trig, &mut y, n4) };
+            mdct_backward_post_rotation_scalar(&a, &trig, &mut y, from, n4, n2, 0);
+            let bits = |v: &[f32]| v.iter().map(|c| c.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&x), bits(&y));
+        }
+    }
+
     #[test]
     fn simd_mdct_rotations_match_their_scalar_definitions() {
         for &n4 in &[4usize, 8, 15, 16, 30, 60, 120, 240] {
@@ -917,9 +966,9 @@ mod mdct_tests {
                 #[allow(unused_mut)]
                 let mut got = vec![KissCpx::new(0.0, 0.0); n4];
                 #[cfg(target_arch = "aarch64")]
-                mdct_backward_pre_rotation_neon(&input, &mut got, &trig, &bitrev, n4, n2, stride);
+                mdct_backward_pre_rotation_neon(&input, &mut got, &trig, &bitrev, 0, n4, n2, stride);
                 #[cfg(not(target_arch = "aarch64"))]
-                mdct_backward_pre_rotation_scalar(&input, &mut got, &trig, &bitrev, n4, n2, stride);
+                mdct_backward_pre_rotation_scalar(&input, &mut got, &trig, &bitrev, 0, n4, n2, stride);
                 let flat_g: Vec<f32> = got.iter().flat_map(|c| [c.r, c.i]).collect();
                 let flat_w: Vec<f32> = want.iter().flat_map(|c| [c.r, c.i]).collect();
                 close(&flat_g, &flat_w, &format!("mdct backward pre-rotation n4={n4} stride={stride}"));
@@ -943,7 +992,7 @@ mod mdct_tests {
                 }
                 #[allow(unused_mut)]
                 let mut got = vec![0.0f32; overlap2 + n2];
-                mdct_backward_post_rotation_scalar(&f2, &trig, &mut got, n4, n2, overlap2);
+                mdct_backward_post_rotation_scalar(&f2, &trig, &mut got, 0, n4, n2, overlap2);
                 close(&got, &want, &format!("mdct backward post-rotation n4={n4}"));
             }
         }

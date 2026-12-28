@@ -402,6 +402,14 @@ pub struct OpusMSDecoder {
     buf_rebuilt: Vec<u8>,
 }
 
+/// The samples of a channel as its stream has them.
+enum Samples<'a> {
+    Mono(&'a [f32]),
+    Left(&'a [[f32; 2]]),
+    Right(&'a [[f32; 2]]),
+    Silence(usize),
+}
+
 /// Shows the layout, not the decoders' coding state.
 impl std::fmt::Debug for OpusMSDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -460,6 +468,28 @@ impl OpusMSDecoder {
         result
     }
 
+    /// Decode one multistream packet into a new plane for every channel, each sample times
+    /// `gain`. Returns the number of samples per channel.
+    pub fn decode_planar(
+        &mut self,
+        packet: &[u8],
+        frame_size: usize,
+        gain: f32,
+        planes: &mut [Vec<f32>],
+    ) -> Result<usize> {
+        if planes.len() < self.layout.nb_channels {
+            return Err(Error::buffer_too_small(self.layout.nb_channels, planes.len()));
+        }
+        self.decode_streams(packet, frame_size, false, |chan, samples| {
+            planes[chan] = match samples {
+                Samples::Mono(s) => s.iter().map(|&v| v * gain).collect(),
+                Samples::Left(s) => s.iter().map(|s| s[0] * gain).collect(),
+                Samples::Right(s) => s.iter().map(|s| s[1] * gain).collect(),
+                Samples::Silence(n) => vec![0.0; n],
+            }
+        })
+    }
+
     fn decode_native(
         &mut self,
         packet: &[u8],
@@ -474,12 +504,33 @@ impl OpusMSDecoder {
         if output.len() < frame_size * nch {
             return Err(Error::buffer_too_small(frame_size * nch, output.len()));
         }
+        self.decode_streams(packet, frame_size, soft_clip, |chan, samples| {
+            let out = output[chan..].iter_mut().step_by(nch);
+            match samples {
+                Samples::Mono(s) => out.zip(s).for_each(|(o, &v)| *o = v),
+                Samples::Left(s) => out.zip(s).for_each(|(o, v)| *o = v[0]),
+                Samples::Right(s) => out.zip(s).for_each(|(o, v)| *o = v[1]),
+                Samples::Silence(n) => out.take(n).for_each(|o| *o = 0.0),
+            }
+        })
+    }
+
+    /// Decodes the streams of a packet and hands the samples of every channel to `put`.
+    fn decode_streams(
+        &mut self,
+        packet: &[u8],
+        frame_size: usize,
+        soft_clip: bool,
+        mut put: impl FnMut(usize, Samples<'_>),
+    ) -> Result<usize> {
+        let nch = self.layout.nb_channels;
         // Taken out of `self` so a stream's decoder can borrow `self` mutably
         // at the same time; put back before the return.
         let mut buf = std::mem::take(&mut self.buf_stream);
         let mut rebuilt = std::mem::take(&mut self.buf_rebuilt);
-        buf.clear();
-        buf.resize(frame_size * 2, 0.0);
+        if buf.len() < frame_size * 2 {
+            buf.resize(frame_size * 2, 0.0);
+        }
         let mut data = packet;
         let mut produced = frame_size;
 
@@ -500,21 +551,16 @@ impl OpusMSDecoder {
                 produced = n;
                 // Remux this stream's channel(s) to the output.
                 if coupled {
+                    let pairs = &buf.as_chunks::<2>().0[..n];
                     for chan in self.layout.channels_for(ChannelLayout::left_target(s)) {
-                        for i in 0..n {
-                            output[i * nch + chan] = buf[i * 2];
-                        }
+                        put(chan, Samples::Left(pairs));
                     }
                     for chan in self.layout.channels_for(ChannelLayout::right_target(s)) {
-                        for i in 0..n {
-                            output[i * nch + chan] = buf[i * 2 + 1];
-                        }
+                        put(chan, Samples::Right(pairs));
                     }
                 } else {
                     for chan in self.layout.channels_for(self.layout.mono_target(s)) {
-                        for i in 0..n {
-                            output[i * nch + chan] = buf[i];
-                        }
+                        put(chan, Samples::Mono(&buf[..n]));
                     }
                 }
                 if !last {
@@ -524,9 +570,7 @@ impl OpusMSDecoder {
             // Unmapped channels (mapping == 255) are silenced.
             for c in 0..nch {
                 if self.layout.mapping.get(c).copied() == Some(255) {
-                    for i in 0..produced {
-                        output[i * nch + c] = 0.0;
-                    }
+                    put(c, Samples::Silence(produced));
                 }
             }
             Ok(produced)

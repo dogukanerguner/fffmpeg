@@ -265,6 +265,175 @@ pub fn cwrsi(n: u32, k: u32, mut i: u32, y: &mut [i32]) {
     y[j] = (curr_k + s1) ^ s1;
 }
 
+/// U(n, k) for k < 16, a cache line for each n; what does not fit 32 bits is `u32::MAX`.
+#[repr(C, align(64))]
+struct Columns([[u32; 16]; 177]);
+
+static COLUMNS: Columns = {
+    let mut t = [[u32::MAX; 16]; 177];
+    let mut n = 0;
+    while n < 177 {
+        let mut k = 0;
+        while k < 16 {
+            let (r, c) = if n < k { (n, k) } else { (k, n) };
+            if r < 15 && c <= TABLE_ENDS[r] as usize {
+                t[n][k] = CELT_PVQ_U_DATA[CELT_PVQ_U_ROW[r] as usize + c];
+            }
+            k += 1;
+        }
+        n += 1;
+    }
+    Columns(t)
+};
+
+/// How many of the 16 are not above `i`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn count_up_to(row: &[u32; 16], i: u32) -> usize {
+    use std::arch::aarch64::*;
+    // SAFETY: reads the 16 values of `row`.
+    unsafe {
+        let i = vdupq_n_u32(i);
+        let v = vld1q_u32_x4(row.as_ptr());
+        let a = vuzp1q_u16(vreinterpretq_u16_u32(vcgeq_u32(i, v.0)), vreinterpretq_u16_u32(vcgeq_u32(i, v.1)));
+        let b = vuzp1q_u16(vreinterpretq_u16_u32(vcgeq_u32(i, v.2)), vreinterpretq_u16_u32(vcgeq_u32(i, v.3)));
+        // The set bytes are the lowest.
+        let m = vshrn_n_u16::<4>(vreinterpretq_u16_u8(vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b))));
+        (!vget_lane_u64::<0>(vreinterpret_u64_u8(m))).trailing_zeros() as usize / 4
+    }
+}
+
+/// How many of the 16 are not above `i`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,popcnt")]
+#[inline]
+fn count_up_to_avx2(row: &[u32; 16], i: u32) -> usize {
+    use crate::x86_intrinsics::*;
+    // SAFETY: reads the 16 values of `row`.
+    let (a, b) = unsafe { (_mm256_loadu_si256(row.as_ptr().cast()), _mm256_loadu_si256(row.as_ptr().add(8).cast())) };
+    let i = _mm256_set1_epi32(i as i32);
+    let a = _mm256_cmpeq_epi32(_mm256_min_epu32(a, i), a);
+    let b = _mm256_cmpeq_epi32(_mm256_min_epu32(b, i), b);
+    // (`packs` leaves the halves out of order, which does not change the number.)
+    _mm256_movemask_epi8(_mm256_packs_epi32(a, b)).count_ones() as usize / 2
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn count_up_to(row: &[u32; 16], i: u32) -> usize {
+    row.iter().map(|&u| (u <= i) as usize).sum()
+}
+
+/// [`cwrsi`] with fewer branches, and the band made of its pulses: writes them to `y`, and to `x`
+/// scaled to `gain`.
+///
+/// # Safety
+///
+/// `table_covers(n, k + 1)`, n >= 2, k >= 1.
+#[inline]
+unsafe fn cwrsi_band(k: usize, i: u32, y: &mut [i32], x: &mut [f32], gain: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx2_fma() {
+        #[target_feature(enable = "avx2,popcnt")]
+        unsafe fn avx2(k: usize, i: u32, y: &mut [i32], x: &mut [f32], gain: f32) {
+            // SAFETY: the caller's promise.
+            let square = unsafe { cwrsi_with(k, i, y, |row, i| count_up_to_avx2(row, i)) };
+            scale_pulses(y, x, square, gain);
+        }
+        // SAFETY: the processor has these instructions; the rest is the caller's promise.
+        return unsafe { avx2(k, i, y, x, gain) };
+    }
+    // SAFETY: the caller's promise.
+    let square = unsafe { cwrsi_with(k, i, y, count_up_to) };
+    scale_pulses(y, x, square, gain);
+}
+
+#[inline(always)]
+fn scale_pulses(y: &[i32], x: &mut [f32], square: i32, gain: f32) {
+    let g = gain / (1e-15 + square as f32).sqrt();
+    for (x, &y) in x.iter_mut().zip(y) {
+        *x = y as f32 * g;
+    }
+}
+
+/// Bands with more positions than this per pulse are searched for the next pulse.
+const RUN: usize = 6;
+
+/// Writes the pulses of all positions and returns the sum of their squares.
+#[inline(always)]
+unsafe fn cwrsi_with(k: usize, mut i: u32, y: &mut [i32], count_up_to: impl Fn(&[u32; 16], u32) -> usize) -> i32 {
+    let mut n = y.len();
+    let mut k = k;
+    debug_assert!(table_covers(n as u32, k as u32 + 1));
+    let end = y.as_mut_ptr_range().end;
+    let mut square = 0;
+    // The pulse of the position with `n` of them left.
+    let mut put = |n: usize, height: usize, negative: bool| {
+        let (v, s) = (height as i32, -(negative as i32));
+        square += v * v;
+        // SAFETY: n goes from the length down to 1.
+        unsafe { *end.sub(n) = (v ^ s) - s };
+    };
+    // SAFETY: n only gets smaller, and so do the indices into the tables, which hold
+    // U(n, k + 1): with k + 1 above 14, n is at most 14 and a row of the first table.
+    unsafe {
+        while n > 2 && k > 14 {
+            let row = CELT_PVQ_U_DATA.as_ptr().add(*CELT_PVQ_U_ROW.get_unchecked(n) as usize);
+            let (before, p) = (k, *row.add(k + 1));
+            let negative = i >= p;
+            i -= if negative { p } else { 0 };
+            // (The row begins with column n.)
+            while k > n && *row.add(k) > i {
+                k -= 1;
+            }
+            if *row.add(k) > i {
+                let u = COLUMNS.0.get_unchecked(n);
+                k = count_up_to(u, i) - 1;
+                i -= *u.get_unchecked(k);
+            } else {
+                i -= *row.add(k);
+            }
+            put(n, before - k, negative);
+            n -= 1;
+        }
+        while n > 2 {
+            if n > RUN * k {
+                if k == 0 {
+                    std::slice::from_raw_parts_mut(end.sub(n), n).fill(0);
+                    return square;
+                }
+                loop {
+                    let u = COLUMNS.0.get_unchecked(n);
+                    let (p, q) = (*u.get_unchecked(k), *u.get_unchecked(k + 1));
+                    if i.wrapping_sub(p) >= q - p || n == 3 {
+                        break;
+                    }
+                    i -= p;
+                    *end.sub(n) = 0;
+                    n -= 1;
+                }
+            }
+            let u = COLUMNS.0.get_unchecked(n);
+            let p = *u.get_unchecked(k + 1);
+            let negative = i >= p;
+            i -= if negative { p } else { 0 };
+            let before = k;
+            k = count_up_to(u, i) - 1;
+            i -= *u.get_unchecked(k);
+            put(n, before - k, negative);
+            n -= 1;
+        }
+    }
+    let p = 2 * k as u32 + 1;
+    let negative = i >= p;
+    i -= if negative { p } else { 0 };
+    let last = i.div_ceil(2) as usize;
+    i -= (2 * last as u32).saturating_sub(1);
+    put(2, k - last, negative);
+    put(1, last, i != 0);
+    square
+}
+
 #[inline(always)]
 pub fn encode_pulses(y: &[i32], n: u32, k: u32, rc: &mut RangeCoder) {
     if k == 0 {
@@ -1755,6 +1924,17 @@ pub fn alg_unquant(
     rc: &mut RangeCoder,
     gain: f32,
 ) -> u32 {
+    let kk = k as u32;
+    if k > 0 && n >= 2 && table_covers(n as u32, kk + 1) {
+        let ft = celt_pvq_v(n as u32, kk);
+        let index = rc.dec_uint(ft).min(ft.saturating_sub(1));
+        // SAFETY: the table covers (n, k + 1).
+        unsafe { cwrsi_band(k as usize, index, &mut y[..n], &mut x[..n], gain) };
+        let mask = extract_collapse_mask(&y[..n], n, stride);
+        exp_rotation(x, n, -1, stride, k, spread);
+        return mask;
+    }
+
     decode_pulses(&mut y[..n], n as u32, k as u32, rc);
 
     let mask = extract_collapse_mask(&y[..n], n, stride);
@@ -1773,6 +1953,27 @@ pub fn alg_unquant(
     mask
 }
 
+/// Does the table hold U(n, k) and U of everything smaller? The rows get shorter from one to
+/// the next, so it does when it holds this one.
+#[inline(always)]
+fn table_covers(n: u32, k: u32) -> bool {
+    let (r, c) = (n.min(k) as usize, n.max(k));
+    r < TABLE_ENDS.len() && c <= TABLE_ENDS[r]
+}
+
+/// The last column of each row of the table.
+const TABLE_ENDS: [u32; 15] = {
+    let mut ends = [0; 15];
+    let mut r = 0;
+    while r < 14 {
+        // the row after it begins with column r + 1
+        ends[r] = CELT_PVQ_U_ROW[r + 1] + r as u32 - CELT_PVQ_U_ROW[r];
+        r += 1;
+    }
+    ends[14] = CELT_PVQ_U_DATA.len() as u32 - 1 - CELT_PVQ_U_ROW[14];
+    ends
+};
+
 // ---- SIMD kernels vs their scalar definitions ---------------------------
 //
 // The PVQ search runs on every encoded band, so a vectorised path that
@@ -1782,6 +1983,37 @@ pub fn alg_unquant(
 #[cfg(test)]
 mod simd_tests {
     use super::*;
+
+    #[test]
+    fn sparse_pulses_match_the_plain_decoder() {
+        let mut seed = 1u32;
+        for n in 2..=176usize {
+            for k in 1..=128u32 {
+                if !table_covers(n as u32, k + 1) {
+                    continue;
+                }
+                let total = celt_pvq_v(n as u32, k);
+                for t in 0..200u32 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let i = match t {
+                        0..=20 => t.min(total - 1),
+                        21..=40 => total - 1 - (t - 21).min(total - 1),
+                        _ => ((seed as u64 * total as u64) >> 32) as u32,
+                    };
+                    let (mut want, mut got, mut x) = ([0i32; 176], [0i32; 176], [0f32; 176]);
+                    cwrsi(n as u32, k, i, &mut want[..n]);
+                    unsafe { cwrsi_band(k as usize, i, &mut got[..n], &mut x[..n], 1.0) };
+                    let square: i32 = want.iter().map(|v| v * v).sum();
+                    let plain = unsafe {
+                        cwrsi_with(k as usize, i, &mut got[..n], |row, i| row.iter().filter(|u| **u <= i).count())
+                    };
+                    assert_eq!(square, plain);
+                    assert!(x.iter().zip(want).all(|(x, v)| *x == v as f32 * (1.0 / (square as f32).sqrt())));
+                    assert_eq!(want, got, "n={n} k={k} i={i}");
+                }
+            }
+        }
+    }
 
     fn noise(n: usize, seed: u32) -> Vec<f32> {
         let mut s = seed | 1;

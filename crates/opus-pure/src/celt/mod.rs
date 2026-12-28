@@ -1,4 +1,6 @@
 pub(crate) mod bands;
+#[cfg(target_arch = "x86_64")]
+mod fft_avx2;
 pub(crate) mod kiss_fft;
 pub(crate) mod lpc;
 pub(crate) mod mdct;

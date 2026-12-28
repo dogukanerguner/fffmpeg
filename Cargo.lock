@@ -1232,8 +1232,6 @@ dependencies = [
 [[package]]
 name = "opus-pure"
 version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da4787754eb8715b77c17af519b5de1e1c37d8fdb009c5aac8ae4c14da8fa79"
 
 [[package]]
 name = "parking_lot"
