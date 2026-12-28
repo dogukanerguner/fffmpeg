@@ -497,7 +497,8 @@ impl Params {
                     psy = false;
                     tune_aq = Some(0.0);
                 }
-                "ssim" => (psy, tune_ssim) = (false, true),
+                // More adaptive quantisation pays in this measure.
+                "ssim" => (psy, tune_ssim, tune_aq) = (false, true, Some(1.3)),
                 "film" | "animation" | "grain" | "stillimage" | "fastdecode" => {}
                 other => {
                     return Err(Error::arg(format!(
@@ -625,7 +626,7 @@ impl Params {
             dump_recon: None,
         };
         if let Some(a) = tune_aq {
-            p.aq_strength = a;
+            p.aq_strength = if pi == 0 { 0.0 } else { a };
         }
 
         // ---- explicit options
