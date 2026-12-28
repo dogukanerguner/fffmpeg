@@ -1,0 +1,87 @@
+# The order of packets from several inputs. Every script makes its own inputs: a picture that takes
+# long to encode next to sound that does not. (NUT and AVI: only which stream comes next, the readers'
+# timestamps differ. MPEG-TS, where a PES packet holds several of sound: crates/fffmpeg/tests/interleave.rs.)
+
+@order-encode-mp4 [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.mp4
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mp4
+
+@order-copy-mp4 [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p v.mp4
+ffmpeg -v error -f lavfi -i sine=d=40 -c:a aac a.m4a
+ffmpeg -v error -i v.mp4 -i a.m4a -c copy o.mp4
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mp4
+
+@order-encode-mkv [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.mkv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mkv
+
+@order-copy-mkv [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p v.mp4
+ffmpeg -v error -f lavfi -i sine=d=40 -c:a aac a.m4a
+ffmpeg -v error -i v.mp4 -i a.m4a -c copy o.mkv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mkv
+
+@order-encode-flv [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.flv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.flv
+
+@order-copy-flv [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p v.mp4
+ffmpeg -v error -f lavfi -i sine=d=40 -c:a aac a.m4a
+ffmpeg -v error -i v.mp4 -i a.m4a -c copy o.flv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.flv
+
+@order-encode-mov [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.mov
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mov
+
+@order-copy-mov [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p v.mp4
+ffmpeg -v error -f lavfi -i sine=d=40 -c:a aac a.m4a
+ffmpeg -v error -i v.mp4 -i a.m4a -c copy o.mov
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mov
+
+@order-encode-nut [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.nut
+ffprobe -v error -show_entries packet=stream_index -of csv=p=0 o.nut
+
+@order-copy-nut [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p v.mp4
+ffmpeg -v error -f lavfi -i sine=d=40 -c:a aac a.m4a
+ffmpeg -v error -i v.mp4 -i a.m4a -c copy o.nut
+ffprobe -v error -show_entries packet=stream_index -of csv=p=0 o.nut
+
+@order-encode-avi [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.avi
+ffprobe -v error -show_entries packet=stream_index -of csv=p=0 o.avi
+
+@order-copy-avi [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p v.mp4
+ffmpeg -v error -f lavfi -i sine=d=40 -c:a aac a.m4a
+ffmpeg -v error -i v.mp4 -i a.m4a -c copy o.avi
+ffprobe -v error -show_entries packet=stream_index -of csv=p=0 o.avi
+
+@order-three-inputs [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -f lavfi -i sine=f=880:d=40 -map 0 -map 1 -map 2 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.mkv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mkv
+
+@order-subtitles [mux] stdout
+printf '1\n00:00:02,000 --> 00:00:03,000\nearly\n\n2\n00:00:33,000 --> 00:00:34,000\nlate\n' > s.srt
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -i s.srt -map 0 -map 1 -map 2 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac -c:s srt o.mkv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mkv
+
+@order-graph-source [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -filter_complex 'sine=d=40[a]' -map 0 -map '[a]' -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.mkv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mkv
+
+@order-apad-shortest [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=15 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac -af apad -shortest o.mkv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mkv
+
+@order-later-sound [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -itsoffset 5 -f lavfi -i sine=d=30 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a aac o.mkv
+ffprobe -v error -show_entries packet=stream_index,dts_time -of csv=p=0 o.mkv
+
+@order-framecrc [mux] stdout
+ffmpeg -v error -f lavfi -i testsrc2=s=320x240:r=25:d=40 -f lavfi -i sine=d=40 -c:v libx264 -bf 0 -g 50 -pix_fmt yuv420p -c:a pcm_s16le -f framecrc - | grep -v '^#' | cut -d, -f1-4

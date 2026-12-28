@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Packets of several inputs lie in the right order in the file.** With picture and sound from two files (`-i video -i audio`),
+  encoded or copied, the sound could be written up to 30 s and more ahead of the picture in every format (MP4, Matroska,
+  MPEG-TS, FLV, ...): players that read a file from a slow disk or over the network stalled, or played no sound. Inputs that
+  are ahead now wait. All versions so far do this; files made from one input are not affected. A file can be put right with
+  `-map 0 -c copy`, by this version or by ffmpeg.
+- `-max_interleave_delta`, `-max_muxing_queue_size` and `-muxing_queue_data_threshold` work.
 - **GIF files are ffmpeg's by default**: the same decoded pictures (its fixed palette, ordered dither or error diffusion, whichever
   ffmpeg takes for the input) and the same size within 0.1 %. Before, every picture got a palette of its own, and files were
   1.5 to 2.6 times as large as ffmpeg's. `-gifflags` works. For a palette made for the pictures use `palettegen` and
