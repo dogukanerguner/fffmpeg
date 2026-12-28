@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Where the H.265 decoder spends its time on this machine (Linux), against ffmpeg.
 #
-#   scripts/hevc_probe.sh OUT_DIR [RUNS]
+#   [BASES="COMMIT..."] scripts/hevc_probe.sh OUT_DIR [RUNS]
 #
+# With BASES the decoders of those commits are timed beside the current one.
 # Writes OUT_DIR/report.md: CPU and wall time of camera clips with one and with all threads,
 # whether the frames are the same, and, when `perf` works, a profile. Never fails: what goes
 # wrong is in the report.
@@ -31,6 +32,14 @@ export CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=false
 } >>"$rep"
 cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 20
 bench=target/release/examples/decode_bench
+others=()
+for c in ${BASES:-}; do
+    if git worktree add -q --detach "$out/tree" "$c" &&
+        (cd "$out/tree" && CARGO_TARGET_DIR="$OLDPWD/target/base" cargo build --release -p fffmpeg-hevc --example decode_bench 2>&1 | tail -n 5); then
+        cp target/base/release/examples/decode_bench "$out/bench-$c" && others+=("$c")
+    fi
+    git worktree remove --force "$out/tree"
+done
 
 # Camera clips as raw H.265 (the H.264 versions are those of scripts/bench.py).
 python3 - "$out" <<'PY'
@@ -69,6 +78,9 @@ for clip in "$out"/clip*.hevc; do
     for t in 1 0; do
         best_of "$name t=$t ffmpeg" ffmpeg -nostdin -v error -threads $t -i "$clip" -f null -
         best_of "$name t=$t fffmpeg" "$bench" "$clip" --threads $t
+        for c in ${others[@]+"${others[@]}"}; do
+            best_of "$name t=$t $c" "$out/bench-$c" "$clip" --threads $t
+        done
     done
     if perf record -o "$out/perf.data" "$bench" "$clip" --loops 3 >/dev/null 2>"$out/perf.err"; then
         {
@@ -81,9 +93,13 @@ for clip in "$out"/clip*.hevc; do
             sed 's/ *$//' | while read -r f; do
             echo "== $f"
             perf annotate -i "$out/perf.data" --stdio -l -s "$f" 2>/dev/null | grep -E '^ +[0-9]+\.[0-9]+ +[a-z_0-9]+\.rs:[0-9]+' | head -n 25
+            # and the instructions
+            perf annotate -i "$out/perf.data" --stdio --stdio-color never -s "$f" 2>/dev/null |
+                grep -E '^ +[0-9]+\.[0-9]+ ' >"$out/asm.tmp"
+            sort -rn "$out/asm.tmp" | head -n 45
         done >"$out/lines-$name.txt"
     fi
 done
 [ -f "$out/profile.md" ] && cat "$out/profile.md" >>"$rep"
-rm -f "$out"/*.hevc "$out/perf.data"
+rm -rf "$out"/*.hevc "$out"/perf.data* "$out"/bench-* "$out"/asm.tmp
 exit 0

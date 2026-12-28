@@ -130,6 +130,21 @@ impl<T: Copy> Shared<T> {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.add(r.start), r.end - r.start) }
     }
 
+    /// Have the cache line of an element fetched, if there is such an element.
+    #[inline(always)]
+    pub fn prefetch(&self, i: usize) {
+        if i < self.len {
+            // SAFETY: inside the allocation; a prefetch changes nothing but the cache.
+            unsafe {
+                let _p = self.ptr.add(i);
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(_p.cast());
+                #[cfg(target_arch = "aarch64")]
+                std::arch::asm!("prfm pldl1keep, [{}]", in(reg) _p, options(nostack, readonly, preserves_flags));
+            }
+        }
+    }
+
     /// # Safety
     /// Nobody writes to the element at the same time.
     #[inline]
