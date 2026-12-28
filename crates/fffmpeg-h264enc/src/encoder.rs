@@ -1343,6 +1343,7 @@ mod tests {
             &[("preset", "medium"), ("b", "200000")],
             &[("preset", "medium"), ("b", "150000"), ("maxrate", "150000"), ("bufsize", "80000")],
             &[("preset", "slow"), ("qp", "12")],
+            &[("preset", "slow"), ("crf", "24"), ("subq", "0")],
             &[("preset", "slow"), ("qp", "45")],
             &[("preset", "veryslow"), ("crf", "27"), ("threads", "3")],
             &[("preset", "medium"), ("profile", "baseline"), ("crf", "25")],

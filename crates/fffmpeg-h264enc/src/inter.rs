@@ -929,7 +929,8 @@ impl<'a> MbEnc<'a> {
                     bi = (j, m, class, t8);
                 }
             }
-            if level >= 3 && bi.2 == INTER && bi.0 < win.0.saturating_add(win.0 / 16) {
+            // (Whole-sample vectors stay so: the planes between the samples do not exist then.)
+            if level >= 3 && self.f.p.subme > 0 && bi.2 == INTER && bi.0 < win.0.saturating_add(win.0 / 16) {
                 self.refine_rd(md, &mut bi, pskip);
             }
             // The winner is coded again, with the better quantisation if there is one.
