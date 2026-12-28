@@ -953,8 +953,9 @@ impl Scaler {
                     t.from(x).v8(tier, &[0; 8], &mut a[..n]);
                 } else {
                     // (255 / 256 of it: opaque becomes 254)
-                    at(t, x, n, 0, 12, &mut yy);
-                    for (a, v) in a[..n].iter_mut().zip(&yy) {
+                    let mut aa = [0i32; BLOCK];
+                    at(t, x, n, 0, 12, &mut aa);
+                    for (a, v) in a[..n].iter_mut().zip(&aa) {
                         *a = ((v * 255 + (1 << 14)) >> 15).clamp(0, 255) as u8;
                     }
                 }

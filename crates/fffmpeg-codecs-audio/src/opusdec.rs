@@ -18,7 +18,7 @@
 //! when packets arrive slowly, and `threads=1` switches all of this off.
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -31,7 +31,7 @@ const RATE: u32 = 48_000;
 const PROBE_PACKETS: usize = 16;
 /// Chunks are decoded in parallel while audio arrives this much faster than real time.
 const FAST: f64 = 10.0;
-/// Length of the first chunks (one per thread) and of the later ones, in samples.
+/// Length of the first chunk and of the later ones, in samples.
 const FIRST_CHUNK: usize = 100 * 960;
 const CHUNK: usize = 400 * 960;
 /// Bound for the decoded audio of all chunks in flight.
@@ -51,7 +51,8 @@ pub(crate) type Pcm = Vec<Vec<f32>>;
 /// The packet decoder that is run in several copies.
 pub(crate) trait Kernel: Send + 'static {
     fn reset(&mut self);
-    fn decode(&mut self, data: &[u8]) -> Result<Pcm>;
+    /// Decode a packet, into the buffers of `reuse` if it has any.
+    fn decode(&mut self, data: &[u8], reuse: Pcm) -> Result<Pcm>;
 }
 
 type Make<K> = Arc<dyn Fn() -> Result<K> + Send + Sync>;
@@ -104,12 +105,41 @@ fn same_bits(a: &Pcm, b: &Pcm) -> bool {
         })
 }
 
-struct ChunkResult<K> {
-    /// The decoder, in the state after the chunk.
-    kernel: K,
+/// What a worker reports of its chunk, in this order. The channel closes without
+/// [`Part::Done`] when the worker failed: the rest is then decoded sequentially.
+enum Part<K> {
     /// Output for the last packets of the run-up; `None` when one of them failed.
-    check: Option<Vec<Pcm>>,
-    out: Vec<Result<Pcm>>,
+    Check(Option<Vec<Pcm>>),
+    /// Output for the next packets of the chunk.
+    Out(Vec<Result<Pcm>>),
+    /// The decoder, in the state after the chunk.
+    Done(K),
+}
+
+/// Packets per [`Part::Out`].
+const PART: usize = 8;
+
+/// Buffers whose samples have been handed on, for the workers to fill again. Many small
+/// blocks that one thread allocates and another one frees would leave the heap several
+/// times as large as what is in use.
+#[derive(Default)]
+struct Used(Mutex<Vec<Pcm>>);
+
+impl Used {
+    /// More than this many are given back to the system.
+    const MOST: usize = 256;
+
+    fn take(&self) -> Pcm {
+        self.0.lock().ok().and_then(|mut u| u.pop()).unwrap_or_default()
+    }
+
+    fn put(&self, pcm: Pcm) {
+        if let Ok(mut u) = self.0.lock() {
+            if u.len() < Self::MOST {
+                u.push(pcm);
+            }
+        }
+    }
 }
 
 struct Chunk<K> {
@@ -118,15 +148,35 @@ struct Chunk<K> {
     start: usize,
     /// How many packets at the end of the run-up are compared.
     check: usize,
-    /// `None` when the worker failed: the chunk is then decoded sequentially.
-    rx: Receiver<Option<ChunkResult<K>>>,
+    rx: Receiver<Part<K>>,
 }
 
-fn run_chunk<K: Kernel>(mut kernel: K, packets: &[Packet], start: usize, check: usize) -> ChunkResult<K> {
+/// How far the oldest chunk in flight has been taken over.
+#[derive(Default)]
+struct Progress {
+    /// Packets handed on.
+    pos: usize,
+    /// Packets that `ParallelDecoder::tail` has decoded.
+    tail_pos: usize,
+    /// The decoder of the chunk is known to be in the right state.
+    switched: bool,
+    /// The last packets, and their samples, for which it agreed with `tail`.
+    run: usize,
+    run_samples: usize,
+}
+
+fn run_chunk<K: Kernel>(
+    mut kernel: K,
+    packets: &[Packet],
+    start: usize,
+    check: usize,
+    used: &Used,
+    tx: &Sender<Part<K>>,
+) {
     kernel.reset();
     let mut checked = Some(Vec::with_capacity(check));
     for (i, p) in packets[..start].iter().enumerate() {
-        let r = kernel.decode(&p.data);
+        let r = kernel.decode(&p.data, Pcm::new());
         if i + check >= start {
             match (r, &mut checked) {
                 (Ok(pcm), Some(c)) => c.push(pcm),
@@ -134,8 +184,12 @@ fn run_chunk<K: Kernel>(mut kernel: K, packets: &[Packet], start: usize, check: 
             }
         }
     }
-    let out = packets[start..].iter().map(|p| kernel.decode(&p.data)).collect();
-    ChunkResult { kernel, check: checked, out }
+    // (nobody listens when the decoder has been dropped)
+    let _ = tx.send(Part::Check(checked));
+    for part in packets[start..].chunks(PART) {
+        let _ = tx.send(Part::Out(part.iter().map(|p| kernel.decode(&p.data, used.take())).collect()));
+    }
+    let _ = tx.send(Part::Done(kernel));
 }
 
 pub(crate) struct ParallelDecoder<K: Kernel> {
@@ -150,6 +204,7 @@ pub(crate) struct ParallelDecoder<K: Kernel> {
     /// The last packets decoded or handed to a worker.
     history: VecDeque<Packet>,
     spare: Arc<Mutex<Vec<K>>>,
+    used: Arc<Used>,
     parallel: bool,
     /// Packets and samples since `since`, which measure the arrival rate.
     count: usize,
@@ -159,6 +214,8 @@ pub(crate) struct ParallelDecoder<K: Kernel> {
     pending_samples: usize,
     dispatched: usize,
     in_flight: VecDeque<Chunk<K>>,
+    /// Of the first of `in_flight`.
+    front: Progress,
     out: DecoderOutput,
     errors: VecDeque<Error>,
     flushed: bool,
@@ -192,6 +249,7 @@ impl<K: Kernel> ParallelDecoder<K> {
             recent: VecDeque::new(),
             history: VecDeque::new(),
             spare: Arc::default(),
+            used: Arc::default(),
             parallel: false,
             count: 0,
             arrived: 0,
@@ -200,6 +258,7 @@ impl<K: Kernel> ParallelDecoder<K> {
             pending_samples: 0,
             dispatched: 0,
             in_flight: VecDeque::new(),
+            front: Progress::default(),
             out,
             errors: VecDeque::new(),
             flushed: false,
@@ -222,7 +281,7 @@ impl<K: Kernel> ParallelDecoder<K> {
     }
 
     fn decode_now(&mut self, packet: &Packet) -> Result<()> {
-        let r = self.tail.decode(&packet.data);
+        let r = self.tail.decode(&packet.data, Pcm::new());
         if self.threads > 1 {
             self.remember(packet);
             match &r {
@@ -269,95 +328,114 @@ impl<K: Kernel> ParallelDecoder<K> {
         let packets = Arc::new(packets);
         let (tx, rx) = channel();
         let (make, spare, shared) = (self.make.clone(), self.spare.clone(), packets.clone());
+        let used = self.used.clone();
         rayon::spawn(move || {
             let run = || {
-                let kernel = spare.lock().ok().and_then(|mut s| s.pop()).map_or_else(|| make(), Ok).ok()?;
-                Some(run_chunk(kernel, &shared, start, check))
+                if let Ok(kernel) = spare.lock().ok().and_then(|mut s| s.pop()).map_or_else(|| make(), Ok) {
+                    run_chunk(kernel, &shared, start, check, &used, &tx);
+                }
             };
-            let _ = tx.send(catch_unwind(AssertUnwindSafe(run)).unwrap_or(None));
+            let _ = catch_unwind(AssertUnwindSafe(run));
         });
         self.in_flight.push_back(Chunk { packets, start, check, rx });
     }
 
-    /// Take over finished chunks, oldest first. With `wait` the oldest one is awaited.
+    /// Take over what the workers have finished, in order. With `wait` at least one part
+    /// is awaited.
     fn collect(&mut self, mut wait: bool) {
         while let Some(front) = self.in_flight.front() {
-            let result = if wait {
-                front.rx.recv().unwrap_or(None)
+            let part = if wait {
+                front.rx.recv().ok()
             } else {
                 match front.rx.try_recv() {
-                    Ok(r) => r,
+                    Ok(p) => Some(p),
                     Err(TryRecvError::Empty) => return,
                     Err(TryRecvError::Disconnected) => None,
                 }
             };
             wait = false;
-            if let Some(chunk) = self.in_flight.pop_front() {
-                self.accept_chunk(&chunk.packets[chunk.start..], chunk.check, result);
+            let packets = front.packets.clone();
+            let (packets, check) = (&packets[front.start..], front.check);
+            match part {
+                Some(Part::Check(c)) => self.begin_chunk(check, c),
+                Some(Part::Out(out)) => self.accept_part(packets, out),
+                Some(Part::Done(kernel)) => {
+                    self.in_flight.pop_front();
+                    let done = std::mem::take(&mut self.front);
+                    let idle = if done.switched { std::mem::replace(&mut self.tail, kernel) } else { kernel };
+                    if let Ok(mut s) = self.spare.lock() {
+                        s.push(idle);
+                    }
+                }
+                None => {
+                    self.in_flight.pop_front();
+                    let Progress { pos, tail_pos, .. } = std::mem::take(&mut self.front);
+                    for (i, p) in packets.iter().enumerate().skip(tail_pos) {
+                        let r = self.tail.decode(&p.data, Pcm::new());
+                        if i >= pos {
+                            self.hand_on(p, r);
+                        }
+                    }
+                    self.recent.clear();
+                }
             }
         }
     }
 
-    fn accept_chunk(&mut self, packets: &[Packet], check: usize, result: Option<ChunkResult<K>>) {
+    fn begin_chunk(&mut self, check: usize, output: Option<Vec<Pcm>>) {
         #[cfg(test)]
         {
             self.stats.chunks += 1;
         }
-        let Some(mut result) = result else {
-            for p in packets {
-                let r = self.tail.decode(&p.data);
-                self.hand_on(p, r);
-            }
-            self.recent.clear();
-            return;
-        };
-        let agreed = result.check.as_ref().is_some_and(|c| {
+        let agreed = output.is_some_and(|c| {
             c.len() == check
                 && self.recent.len() >= check
                 && c.iter().zip(self.recent.iter().skip(self.recent.len() - check)).all(|(a, b)| same_bits(a, b))
         });
-        // Without agreement the previous decoder carries on until there is.
-        let mut switched = agreed;
-        if !agreed {
-            let (mut run, mut run_samples) = (0, 0);
-            for (p, guess) in packets.iter().zip(&mut result.out) {
-                let r = self.tail.decode(&p.data);
+        #[cfg(test)]
+        {
+            self.stats.repaired += !agreed as usize;
+        }
+        self.front.switched = agreed;
+        self.recent.clear();
+    }
+
+    fn accept_part(&mut self, packets: &[Packet], out: Vec<Result<Pcm>>) {
+        for mut r in out {
+            let p = &packets[self.front.pos];
+            if !self.front.switched {
+                // Without agreement the previous decoder carries on until there is.
+                let right = self.tail.decode(&p.data, Pcm::new());
+                self.front.tail_pos += 1;
                 #[cfg(test)]
                 {
                     self.stats.redone += 1;
                 }
-                match (&r, &*guess) {
+                match (&right, &r) {
                     (Ok(a), Ok(b)) if same_bits(a, b) => {
-                        run += 1;
-                        run_samples += samples(p);
+                        self.front.run += 1;
+                        self.front.run_samples += samples(p);
                     }
-                    _ => (run, run_samples) = (0, 0),
+                    _ => (self.front.run, self.front.run_samples) = (0, 0),
                 }
-                *guess = r;
-                if run >= 2 && run_samples >= CHECK {
-                    switched = true;
-                    break;
+                self.front.switched = self.front.run >= 2 && self.front.run_samples >= CHECK;
+                r = right;
+            }
+            self.front.pos += 1;
+            // The end of this chunk is what the next one is compared with.
+            if self.front.pos + 32 > packets.len() {
+                match &r {
+                    Ok(pcm) => self.recent.push_back(pcm.clone()),
+                    Err(_) => self.recent.clear(),
                 }
             }
-            #[cfg(test)]
-            {
-                self.stats.repaired += 1;
-            }
-        }
-        // The end of this chunk is what the next one is compared with.
-        self.recent.clear();
-        for r in result.out.iter().rev().take(32) {
             match r {
-                Ok(pcm) => self.recent.push_front(pcm.clone()),
-                Err(_) => break,
+                Ok(pcm) => {
+                    self.emit(p, pcm.clone());
+                    self.used.put(pcm);
+                }
+                Err(e) => self.errors.push_back(e),
             }
-        }
-        let idle = if switched { std::mem::replace(&mut self.tail, result.kernel) } else { result.kernel };
-        if let Ok(mut s) = self.spare.lock() {
-            s.push(idle);
-        }
-        for (p, r) in packets.iter().zip(result.out) {
-            self.hand_on(p, r);
         }
     }
 
@@ -400,7 +478,10 @@ impl<K: Kernel> ParallelDecoder<K> {
         }
         self.pending_samples += samples(packet);
         self.pending.push(packet.clone());
-        let target = if self.dispatched < self.threads { FIRST_CHUNK } else { CHUNK };
+        // The first chunks differ in length, so that the workers finish one after the other
+        // from then on: the chunk being handed on is never far ahead of the others, whose
+        // output has to be kept.
+        let target = (CHUNK * (self.dispatched + 1) / self.threads).clamp(FIRST_CHUNK, CHUNK);
         if !fast {
             self.dispatch();
             self.parallel = false;
@@ -455,10 +536,13 @@ impl<K: Kernel> Decoder for ParallelDecoder<K> {
     fn reset(&mut self) {
         // Let the running chunks finish (their decoders are used again), drop the results.
         while let Some(c) = self.in_flight.pop_front() {
-            if let (Ok(Some(r)), Ok(mut s)) = (c.rx.recv(), self.spare.lock()) {
-                s.push(r.kernel);
+            for part in c.rx {
+                if let (Part::Done(kernel), Ok(mut s)) = (part, self.spare.lock()) {
+                    s.push(kernel);
+                }
             }
         }
+        self.front = Progress::default();
         self.pending.clear();
         self.pending_samples = 0;
         self.history.clear();
@@ -476,7 +560,7 @@ impl<K: Kernel> Drop for ParallelDecoder<K> {
     fn drop(&mut self) {
         // Workers only hold `Arc`s, so nothing dangles; waiting keeps shutdown orderly.
         while let Some(c) = self.in_flight.pop_front() {
-            let _ = c.rx.recv();
+            for _ in c.rx {}
         }
     }
 }
@@ -496,7 +580,7 @@ mod tests {
         fn reset(&mut self) {
             self.state = 0.0;
         }
-        fn decode(&mut self, data: &[u8]) -> Result<Pcm> {
+        fn decode(&mut self, data: &[u8], _: Pcm) -> Result<Pcm> {
             if data[1] == 13 {
                 return Err(Error::invalid("toy: bad packet"));
             }

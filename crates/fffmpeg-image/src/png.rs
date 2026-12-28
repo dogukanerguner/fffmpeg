@@ -9,6 +9,7 @@ use fffmpeg_core::{
 };
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 
 pub(crate) const SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -920,8 +921,14 @@ pub(crate) fn filter_row_portable(
     }
 }
 
+thread_local! {
+    /// Kept from picture to picture: one per worker, however many bands there are.
+    static BAND_STATE: RefCell<Option<BandState>> = const { RefCell::new(None) };
+}
+
 /// Per-thread working state of the band compressor.
 struct BandState {
+    level: u8,
     /// LZ77 + Huffman (zlib "default" strategy).
     lz: Deflater,
     /// Huffman only: best for noisy (photographic) residuals, and very fast.
@@ -1107,6 +1114,7 @@ pub(crate) fn encode_with(frame: &VideoFrame, o: &EncOptions, extra: &[u8]) -> R
         Band { chunk, adler: adler32(&state.filt), raw_len: state.filt.len() as u64 }
     };
     let init = || BandState {
+        level,
         lz: Deflater::new(level, 0),
         huff: Deflater::new(level.max(1), 2),
         filt: Vec::new(),
@@ -1114,7 +1122,15 @@ pub(crate) fn encode_with(frame: &VideoFrame, o: &EncOptions, extra: &[u8]) -> R
         scratch: [Vec::new(), Vec::new(), Vec::new()],
     };
     let bands: Vec<Band> = if parallel && nbands > 1 {
-        (0..nbands).into_par_iter().map_init(init, |st, b| do_band(st, b)).collect()
+        let on_worker = |b: usize| {
+            BAND_STATE.with_borrow_mut(|kept| {
+                if kept.as_ref().is_some_and(|st| st.level != level) {
+                    *kept = None;
+                }
+                do_band(kept.get_or_insert_with(init), b)
+            })
+        };
+        (0..nbands).into_par_iter().map(on_worker).collect()
     } else {
         let mut st = init();
         (0..nbands).map(|b| do_band(&mut st, b)).collect()
