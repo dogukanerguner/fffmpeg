@@ -352,6 +352,7 @@ pub fn wavefront<C>(
     w: usize,
     section: usize,
     sections: usize,
+    window: usize,
     init: impl Fn() -> C + Sync,
     f: impl Fn(&mut C, usize, usize) + Sync,
     done: impl Fn(C) + Sync,
@@ -380,6 +381,9 @@ pub fn wavefront<C>(
     let ready = |y: usize| -> usize {
         if y.is_multiple_of(section) {
             return w;
+        }
+        if y % section >= window && rows[y - window].done.load(Ordering::Acquire) < w {
+            return 0;
         }
         let above = rows[y - 1].done.load(Ordering::Acquire);
         if above == w {
@@ -523,6 +527,7 @@ mod tests {
         let pool = Pool::new(4).unwrap();
         for round in 0..50 {
             let (w, h) = (13 + round % 5, 9 + round % 3);
+            let window = [usize::MAX, 3, 1][round % 3];
             let seen = Mutex::new(vec![false; w * h]);
             let contexts = AtomicUsize::new(0);
             wavefront(
@@ -530,11 +535,13 @@ mod tests {
                 w,
                 h,
                 1,
+                window,
                 || 0usize,
                 |n, x, y| {
                     let mut s = seen.lock().unwrap();
                     assert!(x == 0 || s[y * w + x - 1]);
                     assert!(y == 0 || s[(y - 1) * w + (x + 1).min(w - 1)]);
+                    assert!(y < window || s[(y - window) * w..][..w].iter().all(|&d| d));
                     assert!(!s[y * w + x], "({x}, {y}) ran twice");
                     s[y * w + x] = true;
                     *n += 1;
@@ -579,7 +586,7 @@ mod tests {
     fn a_panic_in_a_worker_reaches_the_caller() {
         let pool = Pool::new(3).unwrap();
         let r = catch_unwind(AssertUnwindSafe(|| {
-            wavefront(Some(&pool), 8, 8, 1, || (), |_, x, y| assert!((x, y) != (5, 5), "boom"), |_| ())
+            wavefront(Some(&pool), 8, 8, 1, usize::MAX, || (), |_, x, y| assert!((x, y) != (5, 5), "boom"), |_| ())
         }));
         assert!(r.is_err());
         // The pool is still usable.

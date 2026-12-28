@@ -57,6 +57,8 @@ pub struct FrameEnc<'a> {
     pub wp: Vec<crate::weight::Planes>,
     pub weighted: Vec<Option<&'a [crate::frame::Plane; 4]>>,
     pub refresh: Option<Refresh>,
+    /// The quantiser follows the size of the picture while it is coded.
+    pub rows: Option<&'a crate::ratecontrol::Rows>,
     /// Quantiser of every macroblock (picture QP plus adaptive offsets).
     pub qp_mb: &'a [u8],
     pub dsp: Dsp,
@@ -87,6 +89,32 @@ impl FrameEnc<'_> {
             self.weights[r0 as usize][r1 as usize]
         }
     }
+}
+
+/// About how many bits a macroblock takes. Only the proportions matter.
+fn rough_size(md: &MbData) -> u32 {
+    if md.class == SKIP {
+        return 1;
+    }
+    let levels = |l: &[i16]| l.iter().map(|&v| 3 * (v != 0) as u32 + 2 * v.unsigned_abs().min(16) as u32).sum::<u32>();
+    let mut n = 8;
+    if md.class == INTER {
+        n += md.mvd.iter().flatten().flatten().map(|&d| 16 - d.unsigned_abs().leading_zeros()).sum::<u32>();
+    } else if md.class != I16X16 {
+        n += 24;
+    } else {
+        n += levels(&md.luma_dc);
+    }
+    for b in (0..4).filter(|b| md.cbp >> b & 1 != 0) {
+        n += levels(&md.luma[b * 64..][..64]);
+    }
+    if md.cbp >> 4 != 0 {
+        n += md.chroma_dc.iter().map(|l| levels(l)).sum::<u32>();
+    }
+    if md.cbp >> 4 == 2 {
+        n += md.chroma_ac.iter().flatten().map(|l| levels(&l[1..])).sum::<u32>();
+    }
+    n
 }
 
 /// Lagrange multiplier for squared error against bits, times 16, by QP.
@@ -386,6 +414,13 @@ impl<'a> MbEnc<'a> {
     /// Encode the macroblock at (`mbx`, `mby`). All macroblocks to the left and in the
     /// rows above (up to one past the above-right neighbour) must be finished.
     pub fn encode_mb(&mut self, mbx: usize, mby: usize) {
+        self.decide_mb(mbx, mby);
+        if let Some(rows) = self.f.rows {
+            rows.add(mby, rough_size(self.md()));
+        }
+    }
+
+    fn decide_mb(&mut self, mbx: usize, mby: usize) {
         let f = self.f;
         self.mbx = mbx;
         self.mby = mby;
@@ -393,6 +428,12 @@ impl<'a> MbEnc<'a> {
         self.src = [f.src.y.at(px, py), f.src.u.at(px / 2, py / 2), f.src.v.at(px / 2, py / 2)];
         self.rec = [f.rec.luma[0].at(px, py), f.rec.u.at(px / 2, py / 2), f.rec.v.at(px / 2, py / 2)];
         self.qp = f.qp_mb[mby * f.st.g.mb_w + mbx];
+        if let Some(rows) = f.rows {
+            if mbx == 0 {
+                rows.start(mby);
+            }
+            self.qp = (self.qp as i32 + rows.step(mby)).clamp(f.p.qmin, f.p.qmax) as u8;
+        }
         self.lambda = lambda_tab()[self.qp as usize];
         self.lambda2 = lambda2_tab()[self.qp as usize];
         let md = self.md();

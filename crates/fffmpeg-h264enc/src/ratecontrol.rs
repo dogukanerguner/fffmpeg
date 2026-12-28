@@ -6,6 +6,7 @@ use crate::fmath;
 use crate::mbenc::{SLICE_B, SLICE_I, SLICE_P};
 use fffmpeg_core::{Error, Result};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 #[inline]
 pub fn qp2qscale(qp: f64) -> f64 {
@@ -23,8 +24,79 @@ const BASE_CPLX: f64 = 300.0;
 const CPLX_FLOOR: f64 = 100.0;
 /// Initial guess of `bits * qscale / cost` per picture type (P, B, I).
 const PRED_INIT: [f64; 3] = [1.2, 0.8, 3.0];
+/// The part of the buffer that a picture may take, and how much larger than planned it may
+/// become if it fits.
+const ROOM: f64 = 0.94;
+const OVER: f64 = 2.0;
 /// How bits follow the quantiser scale when a second pass moves the QP of a picture.
 const PASS_SLOPE: f64 = 1.15;
+
+/// How bits follow the quantiser scale within a picture.
+const ROW_SLOPE: f64 = 1.1;
+/// Bits of an intra macroblock against those of an inter macroblock of the same look-ahead
+/// cost.
+pub const INTRA_COST: f64 = PRED_INIT[2] / PRED_INIT[0];
+
+/// The size of a picture, watched while its macroblock rows are coded: they are quantised
+/// so that it ends within its limits. A row goes by the rows that are at least `window` above
+/// it, whatever is finished besides: the stream is the same for any number of threads.
+pub struct Rows {
+    pub window: usize,
+    /// Bits expected of the rows, and the limits of the picture.
+    plan: Vec<f64>,
+    least: f64,
+    most: f64,
+    /// Bits by unit of `size`.
+    unit: f64,
+    /// What the rows have come to, in units.
+    size: Vec<AtomicU64>,
+    /// QP relative to the plan.
+    step: Vec<AtomicI32>,
+}
+
+impl Rows {
+    pub fn step(&self, y: usize) -> i32 {
+        self.step[y].load(Ordering::Relaxed)
+    }
+
+    pub fn add(&self, y: usize, units: u32) {
+        self.size[y].fetch_add(units as u64, Ordering::Relaxed);
+    }
+
+    /// All units.
+    pub fn units(&self) -> u64 {
+        self.size.iter().map(|s| s.load(Ordering::Relaxed)).sum()
+    }
+
+    /// The QP step of the picture as a whole.
+    pub fn mean_step(&self) -> f64 {
+        let all: f64 = self.plan.iter().sum();
+        self.plan.iter().enumerate().map(|(y, p)| p * self.step(y) as f64).sum::<f64>() / all.max(1.0)
+    }
+
+    /// Choose the QP of row `y`, before its first macroblock.
+    pub fn start(&self, y: usize) {
+        if y < self.window {
+            return;
+        }
+        let scale = |step: f64| fmath::exp2(-step * ROW_SLOPE / 6.0);
+        let known = y - self.window + 1;
+        let at = |r: usize| self.plan[r] * scale(self.step(r) as f64);
+        let done = self.size[..known].iter().map(|s| s.load(Ordering::Relaxed)).sum::<u64>() as f64 * self.unit;
+        let planned: f64 = (0..known).map(at).sum();
+        let all: f64 = self.plan.iter().sum();
+        // What the first rows say about the rest: more, the more of them there are.
+        let trust = 0.08 * all;
+        let ratio = (done + trust) / (planned + trust);
+        let fixed = done + ratio * (known..y).map(at).sum::<f64>();
+        let rest = ratio * self.plan[y..].iter().sum::<f64>();
+        let step_for = |bits: f64| 6.0 / ROW_SLOPE * fmath::log2(rest / (bits - fixed).max(rest * 0.03));
+        let (hi, lo) = (step_for(self.least).floor(), step_for(self.most).ceil());
+        let last = self.step(y - 1);
+        let step = (0.0f64.min(hi).max(lo) as i32).clamp(last - 2, last + 2).clamp(-8, 25);
+        self.step[y].store(step, Ordering::Relaxed);
+    }
+}
 
 /// A picture the look-ahead already knows: its type and look-ahead cost.
 #[derive(Clone, Copy, Debug)]
@@ -73,6 +145,8 @@ pub struct RateCtl {
     max_rate: f64,
     pub fill: f64,
     pred: [f64; 3],
+    /// Bits by unit of [`Rows`], per picture type.
+    unit: [f64; 3],
     /// Look-ahead cost of the last picture of each type.
     last_cost: [u64; 3],
     /// QP (before picture type offsets) of the last P picture.
@@ -130,6 +204,7 @@ impl RateCtl {
             max_rate: p.vbv_maxrate as f64,
             fill: p.vbv_bufsize as f64 * p.vbv_init.max(p.vbv_maxrate as f64 / fps / p.vbv_bufsize.max(1) as f64),
             pred: PRED_INIT,
+            unit: [1.0; 3],
             last_cost: [0; 3],
             last_qp: 26.0,
         }
@@ -361,6 +436,39 @@ impl RateCtl {
         [now as u32, (all.floor() - now).max(0.0) as u32]
     }
 
+    /// Watch the size of a picture while it is coded, if a wrong guess would matter. `costs`
+    /// are the look-ahead costs of its rows.
+    pub fn rows(&self, slice_type: u8, costs: &[u64], qp: f64) -> Option<Rows> {
+        if !self.vbv || costs.len() < 6 {
+            return None;
+        }
+        let still = self.still_cost / costs.len() as f64;
+        let k = self.pred[slice_type as usize] / qp2qscale(qp);
+        let plan: Vec<f64> = costs.iter().map(|&c| k * (c as f64 + still)).collect();
+        let size: f64 = plan.iter().sum();
+        let per = self.max_rate / self.fps;
+        let most = (ROOM * self.fill).max(1.0).min((OVER * size).max(per).max(0.5 * self.fill));
+        let least = if self.constant { (self.fill + per - self.buf_size).min(0.98 * most) } else { 0.0 };
+        if size < 0.2 * self.fill && size > 1.5 * least {
+            return None;
+        }
+        Some(Rows {
+            window: (costs.len() / 6).clamp(3, 12),
+            least,
+            most,
+            unit: self.unit[slice_type as usize],
+            size: plan.iter().map(|_| AtomicU64::new(0)).collect(),
+            step: plan.iter().map(|_| AtomicI32::new(0)).collect(),
+            plan,
+        })
+    }
+
+    /// A watched picture came to `bits`.
+    pub fn learn_unit(&mut self, slice_type: u8, units: u64, bits: u64) {
+        let u = &mut self.unit[slice_type as usize];
+        *u = 0.5 * *u + 0.5 * bits as f64 / units.max(1) as f64;
+    }
+
     /// Would a picture of `bits` underflow the buffer?
     pub fn overflows(&self, bits: u64) -> bool {
         self.vbv && bits as f64 > self.fill
@@ -394,7 +502,8 @@ impl RateCtl {
             self.wanted_bits += self.bitrate / self.fps;
         }
         if self.vbv {
-            self.fill = (self.fill - bits - filler as f64).max(0.0);
+            // Below zero: the picture is late, and those after it have to make up for that.
+            self.fill -= bits + filler as f64;
             self.fill = (self.fill + self.max_rate / self.fps).min(self.buf_size);
         }
     }

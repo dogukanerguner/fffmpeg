@@ -62,6 +62,9 @@ struct Job {
     weighted: Vec<Option<[Plane; 4]>>,
     /// Columns that are refreshed in this picture, and those of the references.
     refresh: Option<Refresh>,
+    /// Look-ahead costs of the macroblock rows, for a rate limit, and the watch over it.
+    row_costs: Vec<u64>,
+    rows: Option<crate::ratecontrol::Rows>,
     ref_ids: [Vec<i32>; 2],
     /// QP before the adaptive offsets.
     base_qp: f64,
@@ -514,6 +517,11 @@ impl H264Encoder {
         self.encode_independent(between)
     }
 
+    /// The QP at which every macroblock has the highest one, whatever its adaptive offset.
+    fn last_resort(&self) -> f64 {
+        self.p.qmax as f64 + 16.0
+    }
+
     /// Encode one picture.
     fn encode(
         &mut self,
@@ -528,15 +536,20 @@ impl H264Encoder {
         let mut tries = 0;
         let slice = loop {
             self.set_qp(&mut job);
+            job.rows = self.rc.rows(slice_type, &job.row_costs, job.base_qp);
             self.analyse(std::slice::from_mut(&mut job));
             match self.write(&mut job, tries < 60) {
                 Ok(slice) => break slice,
                 Err(step) => {
                     tries += 1;
-                    job.base_qp = (job.base_qp + step).min(self.p.qmax as f64);
+                    job.base_qp = (job.base_qp + step).min(self.last_resort());
                 }
             }
         };
+        if let Some(rows) = &job.rows {
+            job.base_qp += rows.mean_step();
+        }
+        job.base_qp = job.base_qp.min(self.p.qmax as f64);
         self.complete(job, slice)
     }
 
@@ -639,6 +652,26 @@ impl H264Encoder {
         let ref_ids: [Vec<i32>; 2] =
             [l0.iter().map(|r| r.display as i32).collect(), l1.iter().map(|r| r.display as i32).collect()];
 
+        // ---- what the macroblock rows will take
+        let refresh = self.refresh_columns(inp.display, idr);
+        let (mut row_costs, mut cost) = (Vec::new(), cost);
+        if self.rc.vbv {
+            let nr = [l0.first(), l1.first()].map(|r| r.map_or(-1, |r| r.display));
+            let est = inp.ests.iter().find(|(k, _)| *k == (nr[0], nr[1])).map(|(_, e)| e);
+            let est = est.or(inp.adj.as_ref()).filter(|_| slice_type != SLICE_I).map(|e| &e.mb_cost[..]);
+            let intra = inp.low.as_ref().map(|l| &l.intra[..]);
+            if let Some(costs) = est.or(intra).filter(|_| cost > 0) {
+                row_costs.extend(costs.chunks_exact(self.p.mb_w).map(|r| r.iter().map(|&c| c as u64).sum::<u64>()));
+                if let (Some(cols), Some(intra), Some(_)) = (&refresh, intra, est) {
+                    for (y, sum) in row_costs.iter_mut().enumerate() {
+                        for i in cols.clone().map(|x| y * self.p.mb_w + x) {
+                            *sum += (intra[i] as f64 * crate::ratecontrol::INTRA_COST) as u64 - costs[i] as u64;
+                        }
+                    }
+                    cost = row_costs.iter().sum();
+                }
+            }
+        }
         // ---- quantiser
         let cqp = matches!(self.p.rc, RateControl::Cqp(_));
         let mut base_qp = self.rc.frame_qp(slice_type, cost, inp.display);
@@ -718,7 +751,6 @@ impl H264Encoder {
                 num_drop += 1;
             }
         }
-        let refresh = self.refresh_columns(inp.display, idr);
         rec.refresh = (self.refresh.0, refresh.as_ref().map_or(self.p.mb_w, |c| c.end));
         let refresh = refresh.map(|cols| {
             let of = |id: u32| {
@@ -765,6 +797,8 @@ impl H264Encoder {
             wp,
             weighted,
             refresh,
+            row_costs,
+            rows: None,
             ref_ids,
             base_qp,
             hint,
@@ -852,6 +886,7 @@ impl H264Encoder {
                         wp: j.wp.clone(),
                         weighted: j.weighted.iter().map(|w| w.as_ref()).collect(),
                         refresh: j.refresh.clone(),
+                        rows: j.rows.as_ref(),
                         qp_mb: &j.qp_mb,
                         dsp: self.dsp,
                         qt: quant_tables(),
@@ -877,11 +912,13 @@ impl H264Encoder {
                 })
                 .collect();
             let h = self.p.mb_h;
+            let window = jobs.iter().filter_map(|j| j.rows.as_ref()).map(|r| r.window).min();
             par::wavefront(
                 self.threads.as_deref(),
                 self.p.mb_w,
                 h,
                 fes.len(),
+                window.unwrap_or(usize::MAX),
                 || fes.iter().map(MbEnc::new).collect::<Vec<_>>(),
                 |mbs, x, y| mbs[y / h].encode_mb(x, y % h),
                 |mbs| {
@@ -911,7 +948,8 @@ impl H264Encoder {
         // In the terms of anchor pictures: the pictures between follow these.
         let off = if job.slice_type == SLICE_B { self.b_offset() } else { 0.0 };
         job.rec.avg_qp = (job.avg_qp - off) as f32;
-        job.rec.rc_qp = (job.base_qp - off) as f32;
+        let step = job.rows.as_ref().map_or(0.0, |r| r.mean_step());
+        job.rec.rc_qp = (job.base_qp + step - off) as f32;
         let (st, rec, hdr, is_ref) = (&job.st, &job.rec, job.hdr, job.is_ref);
         let hpel = self.p.subme > 0;
         // A picture nothing refers to is only filtered when somebody looks at it.
@@ -928,7 +966,16 @@ impl H264Encoder {
                     chroma_qp_offset: self.p.chroma_qp_offset,
                     ref_ids: ref_ids.clone(),
                 };
-                par::wavefront(threads, self.p.mb_w, self.p.mb_h, 1, || (), |_, x, y| db.filter_mb(x, y), |_| ());
+                par::wavefront(
+                    threads,
+                    self.p.mb_w,
+                    self.p.mb_h,
+                    1,
+                    usize::MAX,
+                    || (),
+                    |_, x, y| db.filter_mb(x, y),
+                    |_| (),
+                );
             }
             if is_ref {
                 rec.extend_borders();
@@ -956,7 +1003,10 @@ impl H264Encoder {
             let sei = if self.p.hrd != Hrd::None { 48 } else { 0 } + if self.p.refresh > 0 { 16 } else { 0 };
             let extra = if key { self.headers.len() } else { 0 } + if self.p.aud { 8 } else { 0 } + sei + 16;
             let bits = (slice.0.len() + crate::bits::escapes(&slice.0) + extra) as u64 * 8;
-            if retry && self.rc.overflows(bits) && job.base_qp < self.p.qmax as f64 {
+            if let Some(rows) = &job.rows {
+                self.rc.learn_unit(job.slice_type, rows.units(), bits);
+            }
+            if retry && self.rc.overflows(bits) && job.base_qp < self.last_resort() {
                 return Err(self.rc.retry_step(bits));
             }
             post(self.threads.as_deref());
