@@ -29,6 +29,16 @@ pub enum RateControl {
     Abr(u64),
 }
 
+/// Hypothetical reference decoder signalling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hrd {
+    None,
+    /// The bitrate stays below the signalled one.
+    Vbr,
+    /// The bitrate is the signalled one, with filler data where the pictures need less.
+    Cbr,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MeMethod {
     Dia,
@@ -58,6 +68,9 @@ pub struct Params {
     /// Explicit weights in P pictures where the brightness changes.
     pub weightp: bool,
     pub keyint: usize,
+    /// Instead of key pictures, a column of intra macroblocks passes through the P pictures
+    /// every this many pictures (0: off).
+    pub refresh: usize,
     pub min_keyint: usize,
     /// Scene cut sensitivity (0 = off).
     pub scenecut: i32,
@@ -67,6 +80,12 @@ pub struct Params {
     pub pass: u8,
     pub stats: Option<String>,
     pub vbv_bufsize: u64,
+    /// Share of the buffer that is full at the start.
+    pub vbv_init: f64,
+    /// Buffer parameters in the stream.
+    pub hrd: Hrd,
+    /// Pad the stream so that the buffer never runs over.
+    pub filler: bool,
     pub qmin: i32,
     pub qmax: i32,
     pub ip_factor: f32,
@@ -164,6 +183,11 @@ impl Params {
     pub fn log2_max_frame_num(&self) -> u32 {
         8
     }
+    /// Pictures an intra refresh takes: all there are until the next one, if the picture is
+    /// wide enough.
+    pub fn refresh_len(&self) -> usize {
+        self.refresh.min(self.mb_w).min(1 << (self.log2_max_frame_num() - 1))
+    }
     pub fn log2_max_poc_lsb(&self) -> u32 {
         8
     }
@@ -176,27 +200,28 @@ impl Params {
     }
 }
 
-/// `(level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR in kbit/s, vertical MV range in samples)` (Table A-1).
-pub static LEVELS: [(u8, u32, u32, u32, u32, i32); 19] = [
-    (10, 1485, 99, 396, 64, 64),
-    (11, 3000, 396, 900, 192, 128),
-    (12, 6000, 396, 2376, 384, 128),
-    (13, 11880, 396, 2376, 768, 128),
-    (20, 11880, 396, 2376, 2000, 128),
-    (21, 19800, 792, 4752, 4000, 256),
-    (22, 20250, 1620, 8100, 4000, 256),
-    (30, 40500, 1620, 8100, 10000, 256),
-    (31, 108000, 3600, 18000, 14000, 512),
-    (32, 216000, 5120, 20480, 20000, 512),
-    (40, 245760, 8192, 32768, 20000, 512),
-    (41, 245760, 8192, 32768, 50000, 512),
-    (42, 522240, 8704, 34816, 50000, 512),
-    (50, 589824, 22080, 110400, 135000, 512),
-    (51, 983040, 36864, 184320, 240000, 512),
-    (52, 2073600, 36864, 184320, 240000, 512),
-    (60, 4177920, 139264, 696320, 240000, 512),
-    (61, 8355840, 139264, 696320, 480000, 512),
-    (62, 16711680, 139264, 696320, 800000, 512),
+/// `(level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR in kbit/s, vertical MV range in samples,
+/// MaxCPB in kbit)` (Table A-1).
+pub static LEVELS: [(u8, u32, u32, u32, u32, i32, u32); 19] = [
+    (10, 1485, 99, 396, 64, 64, 175),
+    (11, 3000, 396, 900, 192, 128, 500),
+    (12, 6000, 396, 2376, 384, 128, 1000),
+    (13, 11880, 396, 2376, 768, 128, 2000),
+    (20, 11880, 396, 2376, 2000, 128, 2000),
+    (21, 19800, 792, 4752, 4000, 256, 4000),
+    (22, 20250, 1620, 8100, 4000, 256, 4000),
+    (30, 40500, 1620, 8100, 10000, 256, 10000),
+    (31, 108000, 3600, 18000, 14000, 512, 14000),
+    (32, 216000, 5120, 20480, 20000, 512, 20000),
+    (40, 245760, 8192, 32768, 20000, 512, 25000),
+    (41, 245760, 8192, 32768, 50000, 512, 62500),
+    (42, 522240, 8704, 34816, 50000, 512, 62500),
+    (50, 589824, 22080, 110400, 135000, 512, 135000),
+    (51, 983040, 36864, 184320, 240000, 512, 240000),
+    (52, 2073600, 36864, 184320, 240000, 512, 240000),
+    (60, 4177920, 139264, 696320, 240000, 512, 240000),
+    (61, 8355840, 139264, 696320, 480000, 512, 480000),
+    (62, 16711680, 139264, 696320, 800000, 512, 800000),
 ];
 
 fn opt<'a>(o: &'a Options, names: &[&str]) -> Option<&'a str> {
@@ -244,9 +269,7 @@ fn warn_once(line: String) {
 }
 
 /// ffmpeg names of libx264 options for tools this encoder does not have.
-const NO_EFFECT: [&str; 13] = [
-    "intra-refresh",
-    "nal-hrd",
+const NO_EFFECT: [&str; 11] = [
     "slices",
     "slice-max-size",
     "psy-rd",
@@ -262,7 +285,11 @@ const NO_EFFECT: [&str; 13] = [
 
 /// Parameter names of `x264-params` / `x264opts` that name one of our options, and
 /// their ffmpeg spelling.
-const X264_NAMES: [(&str, &str); 52] = [
+const X264_NAMES: [(&str, &str); 56] = [
+    ("nal-hrd", "nal-hrd"),
+    ("filler", "filler"),
+    ("vbv-init", "vbv-init"),
+    ("intra-refresh", "intra-refresh"),
     ("weightp", "weightp"),
     ("keyint", "g"),
     ("min-keyint", "keyint_min"),
@@ -318,7 +345,7 @@ const X264_NAMES: [(&str, &str); 52] = [
 ];
 
 /// Parameters x264 knows and this encoder has no counterpart for.
-const X264_NO_EFFECT: [&str; 32] = [
+const X264_NO_EFFECT: [&str; 30] = [
     "annexb",
     "b-bias",
     "bluray-compat",
@@ -333,12 +360,10 @@ const X264_NO_EFFECT: [&str; 32] = [
     "dct-decimate",
     "direct",
     "fps",
-    "intra-refresh",
     "log",
     "lookahead-threads",
     "mixed-refs",
     "mvrange",
-    "nal-hrd",
     "nr",
     "open-gop",
     "overscan",
@@ -500,6 +525,7 @@ impl Params {
             weightb: true,
             weightp: pi > 0,
             keyint: 250,
+            refresh: 0,
             min_keyint: 25,
             scenecut: if pi == 0 { 0 } else { 40 },
             rc: RateControl::Crf(23.0),
@@ -507,6 +533,9 @@ impl Params {
             pass: 0,
             stats: None,
             vbv_bufsize: 0,
+            vbv_init: 0.9,
+            hrd: Hrd::None,
+            filler: false,
             qmin: 0,
             qmax: 51,
             ip_factor: 1.4,
@@ -620,6 +649,16 @@ impl Params {
             num::<usize>(o, &["keyint_min", "min-keyint"])?.unwrap_or((p.keyint / 10).max(1)).clamp(1, p.keyint);
         if let Some(v) = num::<i32>(o, &["sc_threshold", "scenecut"])? {
             p.scenecut = v.clamp(0, 100);
+        }
+        if flag(o, &["intra-refresh", "intra_refresh"])?.unwrap_or(false) && p.keyint > 1 {
+            // The only key pictures are the first one and forced ones.
+            p.refresh = p.keyint;
+            p.keyint = 1 << 40;
+            p.scenecut = 0;
+            if p.bframes > 0 && opt(o, &["bf", "bframes"]).is_some() {
+                warn_once(String::from("[libfffh264] -intra-refresh works without B pictures: -bf is ignored."));
+            }
+            p.bframes = 0;
         }
         if let Some(v) = num::<i32>(o, &["qmin"])? {
             p.qmin = v.clamp(0, 51);
@@ -836,6 +875,37 @@ impl Params {
                 RateControl::Crf(_) => {}
             }
         }
+        let vbv = p.vbv_maxrate > 0 && !matches!(p.rc, RateControl::Cqp(_));
+        if let Some(v) = num::<f64>(o, &["vbv-init", "vbv_init"])? {
+            // Above 1 it is an amount in kbit.
+            let share = if v > 1.0 { v * 1000.0 / p.vbv_bufsize.max(1) as f64 } else { v };
+            p.vbv_init = share.clamp(0.0, 1.0);
+        }
+        p.hrd = match opt(o, &["nal-hrd", "nal_hrd"]).map(|s| s.to_ascii_lowercase()).as_deref() {
+            None | Some("none" | "0" | "-1" | "false") => Hrd::None,
+            Some("vbr" | "1") => Hrd::Vbr,
+            Some("cbr" | "2") => Hrd::Cbr,
+            Some(other) => return Err(Error::arg(format!("libfffh264: unknown nal-hrd '{other}' (none, vbr, cbr)"))),
+        };
+        p.filler = flag(o, &["filler"])?.unwrap_or(false) || p.hrd == Hrd::Cbr;
+        let constant = matches!(p.rc, RateControl::Abr(b) if b == p.vbv_maxrate);
+        if (p.hrd != Hrd::None || p.filler) && !vbv {
+            warn_once(String::from("[libfffh264] nal-hrd and filler need -maxrate and -bufsize: ignored."));
+            (p.hrd, p.filler) = (Hrd::None, false);
+        } else if p.filler && !constant {
+            warn_once(String::from("[libfffh264] A constant bitrate needs -b:v equal to -maxrate: no filler data."));
+            p.filler = false;
+            p.hrd = if p.hrd == Hrd::Cbr { Hrd::Vbr } else { p.hrd };
+        }
+        if p.hrd != Hrd::None {
+            // As the stream can express them.
+            p.vbv_maxrate = (p.vbv_maxrate & !63).max(64);
+            p.vbv_bufsize = (p.vbv_bufsize & !15)
+                .max(((p.vbv_maxrate as f64 / fps.as_f64().max(1.0)).ceil() as u64).next_multiple_of(16));
+            if constant {
+                p.rc = RateControl::Abr(p.vbv_maxrate);
+            }
+        }
         if let Some(v) = num::<u8>(o, &["pass"])? {
             if !(1..=3).contains(&v) {
                 return Err(Error::arg(format!("libfffh264: pass must be 1, 2 or 3 (got {v})")));
@@ -936,7 +1006,11 @@ impl Params {
         let fs = (p.mb_w * p.mb_h) as u32;
         let mbps = (fs as f64 * fps.as_f64()).ceil() as u32;
         let dpb = fs * crate::headers::dpb_frames(&p);
-        let auto = LEVELS.iter().find(|l| mbps <= l.1 && fs <= l.2 && dpb <= l.3).map_or(62, |l| l.0);
+        // The limits are for the NAL units of a stream; High has a quarter more.
+        let kilo = if p.profile == Profile::High { 1500 } else { 1200 };
+        let (rate, size) = if vbv { (p.vbv_maxrate, p.vbv_bufsize) } else { (0, 0) };
+        let fits = |l: &(u8, u32, u32, u32, u32, i32, u32)| rate <= l.4 as u64 * kilo && size <= l.6 as u64 * kilo;
+        let auto = LEVELS.iter().find(|l| mbps <= l.1 && fs <= l.2 && dpb <= l.3 && fits(l)).map_or(62, |l| l.0);
         p.level_idc = match explicit_level {
             None => auto,
             Some(l) => {
@@ -945,6 +1019,12 @@ impl Params {
                         "[libfffh264] {width}x{height} at {:.2} pictures/s with {} reference pictures needs level {:.1}, not {:.1}.",
                         fps.as_f64(),
                         crate::headers::dpb_frames(&p),
+                        auto as f32 / 10.0,
+                        l.0 as f32 / 10.0
+                    ));
+                } else if !fits(l) {
+                    warn_once(format!(
+                        "[libfffh264] -maxrate {rate} with -bufsize {size} needs level {:.1}, not {:.1}.",
                         auto as f32 / 10.0,
                         l.0 as f32 / 10.0
                     ));

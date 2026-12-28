@@ -1,13 +1,13 @@
 //! The encoder object: picture scheduling, reference management, packet output.
 use crate::bits::write_nal;
 use crate::cabac::CabacEncoder;
-use crate::config::{Params, RateControl};
+use crate::config::{Hrd, Params, RateControl};
 use crate::deblock::Deblock;
 use crate::decide::{Decider, Group, InFrame};
 use crate::frame::{Picture, Plane, Recon};
-use crate::headers::{self, SliceHeader};
+use crate::headers::{self, Sei, SliceHeader};
 use crate::lookahead::{self, Est, LowRes};
-use crate::mbenc::{FrameEnc, MbEnc, SLICE_B, SLICE_I, SLICE_P};
+use crate::mbenc::{FrameEnc, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
 use crate::par;
 use crate::ratecontrol::{FirstPass, RateCtl};
 use crate::slice;
@@ -60,6 +60,8 @@ struct Job {
     /// Explicit weights of `l0`, and weighted luma planes (none: as they are).
     wp: Vec<crate::weight::Planes>,
     weighted: Vec<Option<[Plane; 4]>>,
+    /// Columns that are refreshed in this picture, and those of the references.
+    refresh: Option<Refresh>,
     ref_ids: [Vec<i32>; 2],
     /// QP before the adaptive offsets.
     base_qp: f64,
@@ -85,6 +87,8 @@ struct Pending {
     slice_type: u8,
     idr: bool,
     is_ref: bool,
+    /// Pictures after which a decoder that starts here is right.
+    recovery: Option<u32>,
     display: i64,
     qp: i32,
     avg_qp: f64,
@@ -133,6 +137,10 @@ pub struct H264Encoder {
     frame_num: u32,
     idr_pic_id: u32,
     last_idr_display: i64,
+    /// Number and first picture of the current refresh, or of the last one.
+    refresh: (u32, i64),
+    /// Position in coding order of the start of the buffering period.
+    buffering: u64,
     headers: Vec<u8>,
     out: VecDeque<Packet>,
     eof: bool,
@@ -319,6 +327,8 @@ impl H264Encoder {
             frame_num: 0,
             idr_pic_id: 0,
             last_idr_display: 0,
+            refresh: (0, 0),
+            buffering: 0,
             headers,
             out: VecDeque::new(),
             eof: false,
@@ -708,6 +718,19 @@ impl H264Encoder {
                 num_drop += 1;
             }
         }
+        let refresh = self.refresh_columns(inp.display, idr);
+        rec.refresh = (self.refresh.0, refresh.as_ref().map_or(self.p.mb_w, |c| c.end));
+        let refresh = refresh.map(|cols| {
+            let of = |id: u32| {
+                let n = |r: &Arc<Recon>| match r.refresh.0.wrapping_sub(id) {
+                    0 => r.refresh.1,
+                    1 => self.p.mb_w,
+                    _ => 0,
+                };
+                l0.iter().map(n).collect()
+            };
+            Refresh { cols, fresh: of(self.refresh.0), before: of(self.refresh.0.wrapping_sub(1)) }
+        });
         let hdr = SliceHeader {
             reorder,
             num_reorder: num_reorder as u32,
@@ -741,6 +764,7 @@ impl H264Encoder {
             l1,
             wp,
             weighted,
+            refresh,
             ref_ids,
             base_qp,
             hint,
@@ -749,6 +773,27 @@ impl H264Encoder {
             stats: [0; 3],
             avg_qp: 26.0,
         })
+    }
+
+    /// The macroblock columns that picture `display` refreshes (none before the first refresh
+    /// after a key picture; an empty range at the right edge once all are).
+    fn refresh_columns(&mut self, display: i64, idr: bool) -> Option<std::ops::Range<usize>> {
+        if self.p.refresh == 0 {
+            return None;
+        }
+        if idr {
+            self.refresh = (self.refresh.0 + 1, display);
+            return None;
+        }
+        if display - self.refresh.1 >= self.p.refresh as i64 {
+            self.refresh = (self.refresh.0 + 1, display);
+        }
+        if self.refresh.1 == self.last_idr_display {
+            return None;
+        }
+        let (n, mb_w) = (self.p.refresh_len(), self.p.mb_w);
+        let k = (display - self.refresh.1) as usize;
+        Some((k * mb_w / n).min(mb_w)..((k + 1) * mb_w / n).min(mb_w))
     }
 
     /// The quantiser of every macroblock, from the picture's and the adaptive offsets.
@@ -806,6 +851,7 @@ impl H264Encoder {
                         refs: [j.l0.iter().map(|r| &**r).collect(), j.l1.iter().map(|r| &**r).collect()],
                         wp: j.wp.clone(),
                         weighted: j.weighted.iter().map(|w| w.as_ref()).collect(),
+                        refresh: j.refresh.clone(),
                         qp_mb: &j.qp_mb,
                         dsp: self.dsp,
                         qt: quant_tables(),
@@ -906,7 +952,9 @@ impl H264Encoder {
         let slice = if self.rc.vbv || self.threads.is_none() {
             let slice = write(&self.p, st);
             // Everything that will be in the packet: escapes, start code, parameter sets.
-            let extra = if hdr.idr { self.headers.len() } else { 0 } + 16;
+            let key = hdr.idr || self.recovery(job.inp.display).is_some();
+            let sei = if self.p.hrd != Hrd::None { 48 } else { 0 } + if self.p.refresh > 0 { 16 } else { 0 };
+            let extra = if key { self.headers.len() } else { 0 } + if self.p.aud { 8 } else { 0 } + sei + 16;
             let bits = (slice.0.len() + crate::bits::escapes(&slice.0) + extra) as u64 * 8;
             if retry && self.rc.overflows(bits) && job.base_qp < self.p.qmax as f64 {
                 return Err(self.rc.retry_step(bits));
@@ -931,6 +979,12 @@ impl H264Encoder {
             t[3] += t0.elapsed();
         }
         Ok(slice)
+    }
+
+    /// How many more pictures a refresh that starts with picture `display` takes.
+    fn recovery(&self, display: i64) -> Option<u32> {
+        let starts = self.p.refresh > 0 && self.refresh.1 == display && display != self.last_idr_display;
+        starts.then(|| self.p.refresh_len() as u32 - 1)
     }
 
     /// Store the reconstruction and queue the packet of a coded picture.
@@ -1055,6 +1109,7 @@ impl H264Encoder {
             slice_type,
             idr,
             is_ref,
+            recovery: if idr { None } else { self.recovery(inp.display) },
             display: inp.display,
             qp: hdr.qp,
             avg_qp,
@@ -1118,8 +1173,24 @@ impl H264Encoder {
             };
             write_nal(&mut data, annexb, true, 0, 9, &[(pic_type << 5) | 0x10]);
         }
-        if f.idr && annexb {
+        let key = f.idr || f.recovery.is_some();
+        if key && annexb {
             data.extend_from_slice(&self.headers);
+        }
+        let mut sei = Sei { recovery: f.recovery, ..Default::default() };
+        if self.p.hrd != Hrd::None {
+            // Two ticks are a picture. Output waits for the pictures that are coded early.
+            let removal = 2 * (f.coded - self.buffering) as u32;
+            let output = 2 * (f.display + headers::reorder_frames(&self.p) as i64 - f.coded as i64).max(0) as u32;
+            sei.timing = Some([removal, output]);
+            if key {
+                sei.buffering = Some(self.rc.delays());
+                self.buffering = f.coded;
+            }
+        }
+        if let Some(rbsp) = headers::sei(&sei) {
+            let first = data.is_empty();
+            write_nal(&mut data, annexb, first, 0, 6, &rbsp);
         }
         let ref_idc = match f.slice_type {
             SLICE_I => 3,
@@ -1128,14 +1199,22 @@ impl H264Encoder {
         };
         let first_nal = data.is_empty();
         write_nal(&mut data, annexb, first_nal, ref_idc, if f.idr { 5 } else { 1 }, &rbsp);
+        let bits = data.len() as u64 * 8;
+        // Filler data: start code or length, header and trailing bits count.
+        let filler = self.rc.filler(bits).div_ceil(8) as usize;
+        if filler > 0 {
+            let mut rbsp = vec![0xff; filler.saturating_sub(if annexb { 5 } else { 6 })];
+            rbsp.push(0x80);
+            write_nal(&mut data, annexb, false, 0, 12, &rbsp);
+        }
+        let filler = data.len() as u64 * 8 - bits;
         let mut pkt = Packet::new(0, data);
         pkt.pts = Some(f.pts);
         pkt.dts = Some(f.dts);
         pkt.duration = f.duration;
         pkt.time_base = self.p.time_base;
-        pkt.key = f.idr;
-        let bits = pkt.data.len() as u64 * 8;
-        self.rc.update(f.slice_type, bits, f.base_qp, f.cost, f.display);
+        pkt.key = key;
+        self.rc.update(f.slice_type, bits, filler, f.base_qp, f.cost, f.display);
         if let Some(out) = &mut self.stats_out {
             out.write_all(FirstPass::line(f.slice_type, bits, f.base_qp, f.display).as_bytes())?;
         }
@@ -1395,6 +1474,9 @@ mod tests {
             &[("preset", "medium"), ("profile", "baseline"), ("crf", "25")],
             &[("preset", "medium"), ("profile", "main"), ("crf", "25")],
             &[("preset", "medium"), ("tune", "zerolatency"), ("crf", "25")],
+            &[("preset", "medium"), ("b", "150000"), ("maxrate", "150000"), ("bufsize", "80000"), ("nal-hrd", "cbr")],
+            &[("preset", "medium"), ("intra-refresh", "1"), ("g", "5"), ("refs", "4"), ("crf", "25")],
+            &[("preset", "ultrafast"), ("intra-refresh", "1"), ("g", "4"), ("crf", "25")],
             &[("preset", "fast"), ("bf", "1"), ("refs", "4"), ("crf", "25")],
             &[("preset", "fast"), ("b-adapt", "0"), ("bf", "2"), ("crf", "25"), ("scenecut", "0")],
         ];
@@ -1499,6 +1581,114 @@ mod tests {
         out
     }
 
+    /// With `nal-hrd=cbr` the buffer of a decoder at a constant bitrate neither runs empty nor
+    /// over, and the stream says what it needs.
+    #[test]
+    fn a_constant_bitrate_is_filled_up() {
+        for (rate, size, extra) in [
+            (320_000u32, 160_000u32, ("tune", "")),
+            (4_000_000, 2_000_000, ("bf", "3")),
+            (640_000, 40_000, ("tune", "zerolatency")),
+        ] {
+            let (r, b) = (rate.to_string(), size.to_string());
+            let opts = [("b", &r[..]), ("maxrate", &r), ("bufsize", &b), ("nal-hrd", "cbr"), ("g", "12"), extra];
+            let mut enc = H264Encoder::new(&config(96, 80, &opts)).unwrap();
+            let (mut fill, mut n, mut filler) = (size as f64 * 0.9, 0, 0);
+            for k in 0..=50 {
+                if k < 50 {
+                    enc.send_frame(&Frame::Video(picture(96, 80, k))).unwrap();
+                } else {
+                    enc.flush().unwrap();
+                }
+                while let Ok(p) = enc.receive_packet() {
+                    let bits = p.data.len() as f64 * 8.0;
+                    assert!(bits <= fill, "{opts:?}: picture {n} has {bits} bits, the buffer {fill}");
+                    fill += rate as f64 / 25.0 - bits;
+                    assert!(fill <= size as f64 + 0.5, "{opts:?}: the buffer runs over at picture {n}");
+                    let nals: Vec<u8> = p.data.windows(4).filter(|w| w[..3] == [0, 0, 1]).map(|w| w[3] & 31).collect();
+                    assert!(nals.contains(&6), "{opts:?}: no timing in picture {n}");
+                    filler += nals.contains(&12) as u32;
+                    n += 1;
+                }
+            }
+            assert_eq!(n, 50);
+            assert!(rate < 4_000_000 || filler > 20, "{filler} pictures with filler data");
+        }
+    }
+
+    #[test]
+    fn supplemental_information_layout() {
+        assert_eq!(headers::sei(&Sei::default()), None);
+        let s = Sei { buffering: Some([90000, 1]), recovery: Some(4), timing: Some([6, 2]) };
+        let want = [
+            &[0u8, 9, 0x80, 0, 0xaf, 0xc8, 0, 0, 0, 0, 0xc0][..],
+            &[1, 5, 0, 0, 0, 6, 2],
+            &[6, 2, 0b0010_1100, 0b0100_0000],
+            &[0x80],
+        ];
+        assert_eq!(headers::sei(&s).unwrap(), want.concat());
+    }
+
+    /// A decoder that starts at a recovery point has the right pictures when the refresh that
+    /// starts there is through, whatever it lacked before.
+    #[test]
+    fn an_intra_refresh_heals_everything() {
+        for (preset, refs) in [("ultrafast", "1"), ("veryfast", "3"), ("medium", "5"), ("slow", "2")] {
+            let opts = [("preset", preset), ("refs", refs), ("crf", "24"), ("intra-refresh", "1"), ("g", "9")];
+            let mut enc = H264Encoder::new(&config(128, 80, &opts)).unwrap();
+            let mut packets = Vec::new();
+            for k in 0..=45 {
+                if k < 45 {
+                    enc.send_frame(&Frame::Video(picture(128, 80, k))).unwrap();
+                } else {
+                    enc.flush().unwrap();
+                }
+                while let Ok(p) = enc.receive_packet() {
+                    packets.push(p);
+                }
+            }
+            let keys: Vec<usize> = (0..packets.len()).filter(|&i| packets[i].key).collect();
+            assert_eq!(keys, [0, 9, 18, 27, 36], "{opts:?}");
+            // Garbage in place of what was missed: the same stream decoded after another start.
+            let decode = |from: usize| -> BTreeMap<i64, Vec<u8>> {
+                let mut dec = fffmpeg_h264::H264Decoder::with_threads(enc.params(), 1).unwrap();
+                let mut out = BTreeMap::new();
+                let mut take = |dec: &mut fffmpeg_h264::H264Decoder| {
+                    while let Ok(Frame::Video(f)) = dec.receive_frame() {
+                        out.insert(f.pts.unwrap(), f.to_packed_bytes());
+                    }
+                };
+                if from > 0 {
+                    let mut other = H264Encoder::new(&config(128, 80, &opts)).unwrap();
+                    for k in 0..from {
+                        other.send_frame(&Frame::Video(picture(128, 80, 200 + 3 * k))).unwrap();
+                    }
+                    other.flush().unwrap();
+                    while let Ok(mut p) = other.receive_packet() {
+                        p.pts = p.pts.map(|t| t - 1000);
+                        dec.send_packet(&p).unwrap();
+                        take(&mut dec);
+                    }
+                }
+                for p in &packets[from..] {
+                    dec.send_packet(p).unwrap();
+                    take(&mut dec);
+                }
+                dec.flush().unwrap();
+                take(&mut dec);
+                out
+            };
+            let all = decode(0);
+            for from in [9, 18, 27] {
+                let late = decode(from);
+                for t in from as i64 + 7..45 {
+                    assert!(all[&t] == late[&t], "{opts:?}: picture {t} is wrong after a start at {from}");
+                }
+                assert!(all[&(from as i64)] != late[&(from as i64)], "the start is not a key picture");
+            }
+        }
+    }
+
     /// A decoder that receives `maxrate` and holds `bufsize` bits, nine tenths full at
     /// the start, always has the whole next picture when its time comes.
     #[test]
@@ -1513,7 +1703,7 @@ mod tests {
         ] {
             let num = |k: &str| opts.iter().find(|o| o.0 == k).map(|o| o.1.parse::<f64>().unwrap());
             let (rate, size) = (num("maxrate").unwrap(), num("bufsize").unwrap());
-            let mut fill = crate::ratecontrol::VBV_INIT * size;
+            let mut fill = 0.9 * size;
             for (i, bits) in sizes(200, opts).into_iter().enumerate() {
                 assert!(bits <= fill, "{opts:?}: picture {i} has {bits} bits, the buffer {fill}");
                 fill = (fill - bits + rate / 25.0).min(size);
@@ -1619,7 +1809,7 @@ mod tests {
             (&[("preset", "veryfast"), ("crf", "26")], 0xbda2_f481_1bb7_837a),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x2879_8de3_5db1_54c9,
+                0xf7b1_0bac_d115_bac8,
             ),
             (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xaeda_50ca_a38c_bedd),
             (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x9467_fb17_f677_3e8e),

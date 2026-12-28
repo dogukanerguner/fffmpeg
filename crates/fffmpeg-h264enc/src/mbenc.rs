@@ -31,6 +31,18 @@ pub fn lambda_tab() -> &'static [u32; 52] {
     })
 }
 
+/// A picture of an intra refresh.
+#[derive(Clone)]
+pub struct Refresh {
+    /// The macroblock columns that are intra coded in it. Those to the left are refreshed.
+    pub cols: std::ops::Range<usize>,
+    /// By list 0 reference, how many of its columns refreshed columns may depend on: those
+    /// that this refresh has been through.
+    pub fresh: Vec<usize>,
+    /// The same for the other columns: they must be right after the refresh before.
+    pub before: Vec<usize>,
+}
+
 /// Everything shared by the macroblocks of one picture.
 pub struct FrameEnc<'a> {
     pub p: &'a Params,
@@ -44,6 +56,7 @@ pub struct FrameEnc<'a> {
     /// the prediction itself is weighted after interpolation.
     pub wp: Vec<crate::weight::Planes>,
     pub weighted: Vec<Option<&'a [crate::frame::Plane; 4]>>,
+    pub refresh: Option<Refresh>,
     /// Quantiser of every macroblock (picture QP plus adaptive offsets).
     pub qp_mb: &'a [u8],
     pub dsp: Dsp,
@@ -237,6 +250,8 @@ pub struct MbEnc<'a> {
     /// Rate-distortion optimised quantisation.
     pub(crate) rdoq: bool,
     pub(crate) tmp: Al<[u8; 1024]>,
+    /// The last column of a refresh: nothing may depend on the one to the right of it.
+    last_fresh: bool,
     snap: Box<LumaSnap>,
     /// Approximate cost (SATD + header bits) accumulated over the row, for statistics.
     pub cost_sum: u64,
@@ -262,6 +277,7 @@ impl<'a> MbEnc<'a> {
             rd: f.p.rd,
             rdoq: f.p.trellis > 1 || (f.p.trellis == 1 && f.p.rd_level < 2),
             tmp: Al([0; 1024]),
+            last_fresh: false,
             snap: Box::new(LumaSnap {
                 px: [0; 256],
                 luma: [0; 256],
@@ -391,7 +407,22 @@ impl<'a> MbEnc<'a> {
                 self.cost_sum += cost as u64;
                 self.n_intra += 1;
             }
-            SLICE_P => self.encode_p(md),
+            SLICE_P => {
+                self.last_fresh = false;
+                if let Some(Refresh { cols, .. }) = &f.refresh {
+                    if cols.contains(&mbx) {
+                        self.last_fresh = mbx + 1 == cols.end && cols.end < f.st.g.mb_w;
+                        let rdoq = std::mem::replace(&mut self.rdoq, f.p.trellis > 0);
+                        let i16 = self.i16_decide();
+                        let cost = self.encode_intra(md, i16, u32::MAX).unwrap_or(0);
+                        self.rdoq = rdoq;
+                        self.cost_sum += cost as u64;
+                        self.n_intra += 1;
+                        return;
+                    }
+                }
+                self.encode_p(md)
+            }
             _ => self.encode_b(md),
         }
     }
@@ -412,7 +443,7 @@ impl<'a> MbEnc<'a> {
         let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
         for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
             if class == I8X8 {
-                if !p.i8x8 || (self.f.slice_type != SLICE_I && c16 <= self.lambda * p.i8_min) {
+                if !p.i8x8 || self.last_fresh || (self.f.slice_type != SLICE_I && c16 <= self.lambda * p.i8_min) {
                     continue;
                 }
             } else if !p.i4x4 || whole || (first == I8X8 && best.1 <= self.lambda * p.i4_min.unwrap_or(0)) {
@@ -705,6 +736,8 @@ impl<'a> MbEnc<'a> {
             let idx = g.b4(fx, fy);
             let (top, left) = (fy > 0, fx > 0);
             let topright = top && if y == 0 { fx + 1 < w4 } else { x < 3 && !(x == 1 && (y == 1 || y == 3)) };
+            // The macroblock above on the right is not refreshed yet.
+            let stale = self.last_fresh && x == 3 && y == 0;
             let (ma, mb) = (st.i4mode.get(idx - 1), st.i4mode.get(idx - g.s4));
             let pm = if ma < 0 || mb < 0 { 2 } else { ma.min(mb) };
             let mut best = (2i8, u32::MAX);
@@ -724,7 +757,10 @@ impl<'a> MbEnc<'a> {
                         2 => true,
                         _ => top && left,
                     };
-                    if !ok || (mode > 2 && mode != pm && fast && !NEAR[best.0 as usize][mode as usize]) {
+                    if !ok
+                        || (stale && (mode == 3 || mode == 7))
+                        || (mode > 2 && mode != pm && fast && !NEAR[best.0 as usize][mode as usize])
+                    {
                         continue;
                     }
                     let c = if mode < 3 {

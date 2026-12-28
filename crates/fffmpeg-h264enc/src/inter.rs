@@ -664,7 +664,7 @@ impl<'a> MbEnc<'a> {
         let p = f.p;
         let (x4, y4, w4, h4) = part_geom(part, i);
         let (x, y) = ((self.mbx * 16 + x4 * 4) as i32, (self.mby * 16 + y4 * 4) as i32);
-        let (lo, hi) = mv_limits(x, y, w4 * 4, h4 * 4, p.mb_w * 16, p.mb_h * 16, p.mv_range_v());
+        let (lo, hi) = self.limits(x, y, w4 * 4, h4 * 4, if list == 0 { r } else { usize::MAX });
         let me = MeBlock {
             // SAFETY: the partition is inside the source macroblock.
             src: unsafe { self.src[0].add(y4 * 4 * self.ss + x4 * 4) },
@@ -696,8 +696,7 @@ impl<'a> MbEnc<'a> {
         let lambda = self.lambda;
         let nref = f.refs[0].len();
         let pskip = self.pskip_mv();
-        let (plo, phi) =
-            mv_limits((self.mbx * 16) as i32, (self.mby * 16) as i32, 16, 16, p.mb_w * 16, p.mb_h * 16, p.mv_range_v());
+        let (plo, phi) = self.limits((self.mbx * 16) as i32, (self.mby * 16) as i32, 16, 16, 0);
         let pskip_ok = (0..2).all(|k| (pskip[k] as i32) >= plo[k] && (pskip[k] as i32) <= phi[k]);
         let skip_motion = Motion {
             part: PART_16X16,
@@ -732,6 +731,13 @@ impl<'a> MbEnc<'a> {
         let mut mv16s = [[0i16; 2]; 16];
         let mut c16s = [u32::MAX; 16];
         for r in 0..nref {
+            if f.refresh.is_some() {
+                // Nothing within reach that is right?
+                let (lo, hi) = self.limits((self.mbx * 16) as i32, (self.mby * 16) as i32, 16, 16, r);
+                if self.fresh_cols(r) == Some(0) || lo[0] > hi[0] {
+                    continue;
+                }
+            }
             let mvp = self.part_mvp(0, PART_16X16, 0, r as i8);
             let cands = [
                 [0, 0],
@@ -770,7 +776,8 @@ impl<'a> MbEnc<'a> {
                 let (x4, y4, w4, h4) = part_geom(PART_8X8, i);
                 let mut bp = u32::MAX;
                 for r in 0..nref as i8 {
-                    let close = c16s[r as usize] as u64 * 64 <= c16 as u64 * p.ref_slack as u64;
+                    let c = c16s[r as usize];
+                    let close = c != u32::MAX && c as u64 * 64 <= c16 as u64 * p.ref_slack as u64;
                     if r != r16 && !(each && close) {
                         continue;
                     }
@@ -1165,9 +1172,29 @@ impl<'a> MbEnc<'a> {
         m
     }
 
+    /// Limits of the vectors of a block into list 0 reference `r` (list 1: `usize::MAX`).
+    #[inline(always)]
+    fn limits(&self, x: i32, y: i32, w: usize, h: usize, r: usize) -> ([i32; 2], [i32; 2]) {
+        let p = self.f.p;
+        let (lo, mut hi) = mv_limits(x, y, w, h, p.mb_w * 16, p.mb_h * 16, p.mv_range_v());
+        if let Some(cols) = self.fresh_cols(r) {
+            // Three samples left of the edge are changed by the deblocking filter, and the
+            // interpolation reaches three samples to the right.
+            hi[0] = hi[0].min((cols as i32 * 16 - 6 - x - w as i32) * 4);
+        }
+        (lo, hi)
+    }
+
+    /// The columns of reference `r` that this macroblock may use, if not all of them.
+    #[inline(always)]
+    fn fresh_cols(&self, r: usize) -> Option<usize> {
+        let f = self.f.refresh.as_ref()?;
+        let &n = if self.mbx < f.cols.end { &f.fresh } else { &f.before }.get(r)?;
+        (n < self.f.st.g.mb_w).then_some(n)
+    }
+
     /// Are all vectors of a candidate inside the limits of their blocks?
     fn motion_in_range(&self, m: &Motion) -> bool {
-        let p = self.f.p;
         let np = match m.part {
             PART_16X16 => 1,
             PART_8X8 => 4,
@@ -1175,16 +1202,10 @@ impl<'a> MbEnc<'a> {
         };
         (0..np).all(|i| {
             let (x4, y4, w4, h4) = part_geom(m.part, i);
-            let (lo, hi) = mv_limits(
-                (self.mbx * 16 + x4 * 4) as i32,
-                (self.mby * 16 + y4 * 4) as i32,
-                w4 * 4,
-                h4 * 4,
-                p.mb_w * 16,
-                p.mb_h * 16,
-                p.mv_range_v(),
-            );
+            let (x, y) = ((self.mbx * 16 + x4 * 4) as i32, (self.mby * 16 + y4 * 4) as i32);
             (0..2).all(|l| {
+                let r = if l == 0 && m.refi[0][i] >= 0 { m.refi[0][i] as usize } else { usize::MAX };
+                let (lo, hi) = self.limits(x, y, w4 * 4, h4 * 4, r);
                 m.refi[l][i] < 0 || (0..2).all(|k| (m.mv[l][i][k] as i32) >= lo[k] && (m.mv[l][i][k] as i32) <= hi[k])
             })
         })

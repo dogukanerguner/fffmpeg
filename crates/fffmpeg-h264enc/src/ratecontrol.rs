@@ -25,8 +25,6 @@ const CPLX_FLOOR: f64 = 100.0;
 const PRED_INIT: [f64; 3] = [1.2, 0.8, 3.0];
 /// How bits follow the quantiser scale when a second pass moves the QP of a picture.
 const PASS_SLOPE: f64 = 1.15;
-/// Share of the buffer that is full at the start.
-pub const VBV_INIT: f64 = 0.9;
 
 /// A picture the look-ahead already knows: its type and look-ahead cost.
 #[derive(Clone, Copy, Debug)]
@@ -71,6 +69,7 @@ pub struct RateCtl {
     // ---- VBV
     pub vbv: bool,
     buf_size: f64,
+    filler: bool,
     max_rate: f64,
     pub fill: f64,
     pred: [f64; 3],
@@ -127,8 +126,9 @@ impl RateCtl {
             passes: first_pass.map(|f| SecondPass::new(f, p, bitrate / fps)),
             vbv,
             buf_size: p.vbv_bufsize as f64,
+            filler: p.filler && vbv,
             max_rate: p.vbv_maxrate as f64,
-            fill: p.vbv_bufsize as f64 * VBV_INIT,
+            fill: p.vbv_bufsize as f64 * p.vbv_init.max(p.vbv_maxrate as f64 / fps / p.vbv_bufsize.max(1) as f64),
             pred: PRED_INIT,
             last_cost: [0; 3],
             last_qp: 26.0,
@@ -344,6 +344,23 @@ impl RateCtl {
         self.last_rceq
     }
 
+    /// Bits that must be added to a picture of `bits` so that the buffer does not run over
+    /// before the next one is taken out.
+    pub fn filler(&self, bits: u64) -> u64 {
+        if !self.filler {
+            return 0;
+        }
+        (self.fill - bits as f64 + self.max_rate / self.fps - self.buf_size).max(0.0).ceil() as u64
+    }
+
+    /// Initial removal delay and offset of a buffering period that starts with the next
+    /// picture, in units of a 90 kHz clock.
+    pub fn delays(&self) -> [u32; 2] {
+        let all = 90000.0 * self.buf_size / self.max_rate;
+        let now = (90000.0 * self.fill / self.max_rate).floor().max(1.0);
+        [now as u32, (all.floor() - now).max(0.0) as u32]
+    }
+
     /// Would a picture of `bits` underflow the buffer?
     pub fn overflows(&self, bits: u64) -> bool {
         self.vbv && bits as f64 > self.fill
@@ -354,9 +371,9 @@ impl RateCtl {
         (6.0 * fmath::log2(bits as f64 / (self.fill * 0.9).max(1.0))).ceil().max(1.0)
     }
 
-    /// Account for a coded picture: `base` is the QP it was given, before the adaptive
-    /// offsets.
-    pub fn update(&mut self, slice_type: u8, bits: u64, base: f64, cost: u64, display: i64) {
+    /// Account for a coded picture and the filler data after it: `base` is the QP it was
+    /// given, before the adaptive offsets.
+    pub fn update(&mut self, slice_type: u8, bits: u64, filler: u64, base: f64, cost: u64, display: i64) {
         let bits = bits as f64;
         let q = qp2qscale(base);
         if cost > 0 {
@@ -373,11 +390,11 @@ impl RateCtl {
             let w = if slice_type == SLICE_I && self.keyint > 1 { 0.25 } else { 1.0 };
             self.cplxr_sum = self.cplxr_sum * self.window_decay + norm * w;
             self.wanted_window = self.wanted_window * self.window_decay + self.bitrate / self.fps * w;
-            self.total_bits += bits;
+            self.total_bits += bits + filler as f64;
             self.wanted_bits += self.bitrate / self.fps;
         }
         if self.vbv {
-            self.fill = (self.fill - bits).max(0.0);
+            self.fill = (self.fill - bits - filler as f64).max(0.0);
             self.fill = (self.fill + self.max_rate / self.fps).min(self.buf_size);
         }
     }
