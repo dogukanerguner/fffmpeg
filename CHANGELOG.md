@@ -19,7 +19,8 @@
   with AES-128 to 256 (counter mode or GCM) and key changes, stream ids, ffmpeg's options; a listener can serve several
   receivers at once (`max_callers`). No bonding, FEC or file mode (see the README).
 - `rtmp://user:password@host/…`: the `adobe` and `llnw` authentication schemes.
-- Transcoding H.264 needs less memory: planes are recycled between decoder and encoder. Live streams (`rtmp(s)://`
+- Transcoding H.264 needs less memory: planes are recycled between decoder and encoder, fewer pictures wait between the
+  stages, and the decoder keeps a smaller lead while the encoder has pictures waiting. Live streams (`rtmp(s)://`
   outputs, `-re`) also keep fewer pictures in queues, and decode on half of the cores when the pictures go straight
   to libx264.
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at

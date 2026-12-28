@@ -250,7 +250,8 @@ fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
 
 * Caller, listener or `mode=rendezvous` (both ends call each other, from the port that they call; `localaddr` and
   `localport` say otherwise), each of them sending or receiving; `connect_timeout` (ms, ten times as long for a
-  rendezvous, as in ffmpeg), `listen_timeout`, `timeout` / `rw_timeout` (µs), `ipv6only`.
+  rendezvous, as in ffmpeg; the rendezvous of ffmpeg 6.1 did not even work between two ffmpegs in our checks, that
+  of libsrt's own tool works with ours), `listen_timeout`, `timeout` / `rw_timeout` (µs), `ipv6only`.
 * `max_callers=N` with a listener that sends (not in ffmpeg): up to N receivers at once, who come and go while the
   output runs. It starts with the first one. A receiver whose connection is too slow for the stream misses parts of
   it, the others do not wait.
@@ -259,11 +260,11 @@ fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
   that is dropped (`tlpktdrop`, `snddropdelay`). How much was lost is said at the end.
 * Encryption with a `passphrase`: AES-128, 192 or 256 in counter mode (`pbkeylen`), changing keys
   (`kmrefreshrate`, `kmpreannounce`); `cryptomode=gcm` for AES-GCM, which notices changed packets (checked
-  against libsrt 1.5.4, where it is a preview and off by default; ffmpeg has no such option). A peer without the right passphrase is refused unless `enforced_encryption`
-  is 0. Passphrases and stream ids are not printed.
+  against libsrt 1.5.4 only, where it is a preview and off by default; ffmpeg has no such option). A peer without the
+  right passphrase is refused unless `enforced_encryption` is 0. Passphrases and stream ids are not printed.
 * `streamid`, `payload_size` / `pkt_size` (default 1316), `maxbw`, `inputbw`, `oheadbw`, `mss`, `ffs`, `nakreport`,
-  `linger`, `sndbuf`, `rcvbuf`, `lossmaxttl`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`. Units are ffmpeg's. Options go in the
-  URL's query (percent-encoded) or in front of the URL.
+  `linger`, `sndbuf`, `rcvbuf`, `lossmaxttl`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`.
+  Units are ffmpeg's. Options go in the URL's query (percent-encoded) or in front of the URL.
 * `-reconnect 1`, `-f fifo` and `tee` work as for RTMP (see there). A sender that listens waits for the next receiver.
 * At the end the sender waits until everything has arrived and was handed out (`linger`: at most so many seconds).
   ffmpeg does not: the last packets that it sends are often lost.
