@@ -1,4 +1,5 @@
 //! Session descriptions (RFC 8866), as far as RTSP servers use them.
+use std::net::IpAddr;
 
 /// One `m=` section.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16,6 +17,12 @@ pub struct Media {
     pub fmtp: Vec<(String, String)>,
     pub control: Option<String>,
     pub frame_rate: Option<f64>,
+    /// Where the stream is sent to, if this section says so itself.
+    pub address: Option<IpAddr>,
+    /// The port of the reports, if it is not the next one.
+    pub report_port: Option<u16>,
+    /// The only addresses it comes from (`a=source-filter`).
+    pub sources: Vec<IpAddr>,
 }
 
 impl Media {
@@ -31,11 +38,13 @@ impl Media {
 pub struct Session {
     pub name: String,
     pub control: Option<String>,
+    pub address: Option<IpAddr>,
+    pub sources: Vec<IpAddr>,
     pub media: Vec<Media>,
 }
 
 /// What the fixed payload types of RFC 3551 stand for.
-fn fixed(payload: u8) -> Option<(&'static str, u32, u16)> {
+pub fn fixed(payload: u8) -> Option<(&'static str, u32, u16)> {
     Some(match payload {
         0 => ("PCMU", 8000, 1),
         8 => ("PCMA", 8000, 1),
@@ -50,12 +59,60 @@ fn fixed(payload: u8) -> Option<(&'static str, u32, u16)> {
     })
 }
 
+/// `IN IP4 239.1.1.1/16`
+fn address(value: &str) -> Option<IpAddr> {
+    value.split_whitespace().nth(2)?.split('/').next()?.parse().ok()
+}
+
+/// `incl IN IP4 239.1.1.1 10.0.0.1 ...` (RFC 4570)
+fn sources(value: &str) -> Vec<IpAddr> {
+    match value.strip_prefix("incl") {
+        Some(rest) => rest.split_whitespace().skip(3).filter_map(|a| a.parse().ok()).collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The description of one stream in a session.
+pub fn write(title: &str, to: Option<IpAddr>, media: &str) -> String {
+    let family = if to.is_some_and(|a| a.is_ipv6()) { "IP6 ::1" } else { "IP4 127.0.0.1" };
+    let title = title.replace(['\r', '\n'], " ");
+    let title = if title.trim().is_empty() { "No Name" } else { title.trim() };
+    let mut s = format!("v=0\r\no=- 0 0 IN {family}\r\ns={title}\r\n");
+    if let Some(a) = to {
+        // (IPv4 groups are written with their time to live)
+        let ttl = if a.is_multicast() && a.is_ipv4() { "/16" } else { "" };
+        s += &format!("c=IN {} {a}{ttl}\r\n", if a.is_ipv4() { "IP4" } else { "IP6" });
+    }
+    s + concat!("t=0 0\r\na=tool:fffmpeg ", env!("CARGO_PKG_VERSION"), "\r\n") + media
+}
+
+/// One description of what several outputs send, each of which has one of its own.
+pub fn join(all: &[String]) -> String {
+    let [first, _, ..] = all else { return all.concat() };
+    let split = |s: &str| {
+        let (head, media) = s.split_at(s.find("m=").unwrap_or(s.len()));
+        let (to, head): (Vec<&str>, Vec<&str>) = head.split_inclusive('\n').partition(|l| l.starts_with("c="));
+        (head.concat(), to.concat(), media.to_string())
+    };
+    let mut out = split(first).0;
+    for s in all {
+        let (_, to, media) = split(s);
+        let (line, rest) = media.split_at(media.find('\n').map_or(media.len(), |i| i + 1));
+        out += &format!("{line}{to}{rest}");
+    }
+    out
+}
+
 pub fn parse(text: &str) -> Session {
     let mut s = Session::default();
     for line in text.lines() {
         let Some((kind, value)) = line.trim_end().split_once('=') else { continue };
         match kind.trim_start() {
             "s" => s.name = value.trim().to_string(),
+            "c" => match s.media.last_mut() {
+                Some(m) => m.address = address(value),
+                None => s.address = address(value),
+            },
             "m" => {
                 let mut w = value.split_whitespace();
                 let mut m = Media { kind: w.next().unwrap_or("").to_string(), ..Default::default() };
@@ -70,8 +127,10 @@ pub fn parse(text: &str) -> Session {
                 let (name, value) = value.split_once(':').unwrap_or((value, ""));
                 let value = value.trim();
                 let Some(m) = s.media.last_mut() else {
-                    if name == "control" {
-                        s.control = Some(value.to_string());
+                    match name {
+                        "control" => s.control = Some(value.to_string()),
+                        "source-filter" => s.sources = sources(value),
+                        _ => {}
                     }
                     continue;
                 };
@@ -81,6 +140,8 @@ pub fn parse(text: &str) -> Session {
                     (p.parse() == Ok(m.payload)).then_some(rest.trim())
                 };
                 match name {
+                    "rtcp" => m.report_port = value.split_whitespace().next().and_then(|p| p.parse().ok()),
+                    "source-filter" => m.sources = sources(value),
                     "control" => m.control = Some(value.to_string()),
                     "framerate" => m.frame_rate = value.parse().ok().filter(|r: &f64| *r > 0.0 && *r < 1000.0),
                     "rtpmap" => {
@@ -134,8 +195,27 @@ mod tests {
             ("PCMA", 8000, 1, Some("trackID=2"))
         );
         // nothing here may panic
+        let s = parse(
+            "v=0\nc=IN IP4 239.1.1.1/16\na=source-filter: incl IN IP4 * 10.0.0.5\nm=audio 5004 RTP/AVP 0\n\
+             m=audio 5006/2 RTP/AVP 8\nc=IN IP6 ff02::1\na=rtcp:6000 IN IP4 1.2.3.4\n",
+        );
+        assert_eq!((s.address, &s.sources[..]), (Some([239, 1, 1, 1].into()), &[IpAddr::from([10, 0, 0, 5])][..]));
+        assert_eq!((s.media[0].address, s.media[0].port), (None, 5004));
+        assert_eq!((s.media[1].address, s.media[1].report_port), (Some("ff02::1".parse().unwrap()), Some(6000)));
         for bad in ["m=", "a=rtpmap:", "m=video\na=fmtp:96", "m=video x y z\na=rtpmap:255 /", "=", "a=:"] {
             parse(bad);
         }
+    }
+
+    #[test]
+    fn several() {
+        let v = write("A\r\nb", Some([127, 0, 0, 1].into()), "m=video 5000 RTP/AVP 96\r\na=x\r\n");
+        assert!(v.contains("s=A  b\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n") && v.ends_with("a=x\r\n"), "{v}");
+        assert_eq!(join(&[v.clone()]), v);
+        let a = write("", Some([239, 0, 0, 1].into()), "m=audio 5002 RTP/AVP 0\r\n");
+        let both = parse(&join(&[v, a]));
+        assert_eq!((both.address, both.name.as_str()), (None, "A  b"));
+        let to: Vec<_> = both.media.iter().map(|m| (m.port, m.address.unwrap().to_string())).collect();
+        assert_eq!(to, [(5000, "127.0.0.1".into()), (5002, "239.0.0.1".into())]);
     }
 }

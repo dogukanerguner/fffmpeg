@@ -4240,7 +4240,43 @@ fn utc_now() -> String {
     )
 }
 
+/// The description of all RTP outputs together: into the file of `-sdp_file`, or shown.
+struct Sdp {
+    file: Option<String>,
+    /// One place per output; done when all are taken.
+    parts: Mutex<Vec<(usize, Option<String>)>>,
+}
+
+impl Sdp {
+    fn add(&self, output: usize, text: String) -> Result<()> {
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = parts.iter_mut().find(|(o, _)| *o == output) {
+            p.1 = Some(text);
+        }
+        let Some(all) = parts.iter().map(|(_, t)| t.clone()).collect::<Option<Vec<String>>>() else { return Ok(()) };
+        #[cfg(feature = "network")]
+        let all = fffmpeg_net::rtsp::join_descriptions(&all);
+        #[cfg(not(feature = "network"))]
+        let all = all.concat();
+        use std::io::Write;
+        match &self.file {
+            Some(f) => {
+                let mut out = fffmpeg_core::Output::create(f)?;
+                out.write_all(all.as_bytes())?;
+                out.flush()?;
+            }
+            // as ffmpeg does, for copying (a closed standard output is no reason to stop)
+            None => {
+                let mut out = std::io::stdout();
+                let _ = write!(out, "SDP:\n{all}\n").and_then(|()| out.flush());
+            }
+        }
+        Ok(())
+    }
+}
+
 struct MuxJob {
+    sdp: Option<Arc<Sdp>>,
     url: String,
     index: usize,
     format_name: &'static str,
@@ -4373,6 +4409,9 @@ impl MuxState {
             }
             e => annotate(&self.job.url, e),
         })?;
+        if let (Some(sdp), Some(text)) = (&self.job.sdp, self.job.muxer.description()) {
+            sdp.add(self.job.index, text)?;
+        }
         self.header_written = true;
         self.clocks = (0..list.len()).map(|i| self.job.muxer.time_base(i)).collect();
         self.sample_clocks = list.iter().map(|_| SampleClock::default()).collect();
@@ -4904,7 +4943,8 @@ pub fn run(cl: &CommandLine, reg: &'static Registry, shared: Arc<Shared>) -> Res
         }
     };
     let dry_run = cl.global_flag("plan");
-    if cl.global("sdp_file").is_some() && !dry_run {
+    let describes = |o: &OutputPlan| o.format.name == "rtp" && o.fo.get("f") != Some("fifo");
+    if cl.global("sdp_file").is_some() && !dry_run && !plan.outputs.iter().any(describes) {
         // a description of RTP outputs, which there are none of
         let line = "No output streams in the SDP.";
         shared.give_up(Failure {
@@ -5071,6 +5111,11 @@ fn run_plan(
         o.streams.iter().map(|s| shortest || (several && o.fo.get_for("frames", s.ident).is_some())).collect()
     };
     let limited = |o: &OutputPlan| limiting(o).contains(&true);
+    let describes = |o: &&OutputPlan| o.format.name == "rtp" && o.fo.get("f") != Some("fifo");
+    let sdp = Arc::new(Sdp {
+        file: cl.global("sdp_file").map(str::to_string),
+        parts: Mutex::new(outputs.iter().filter(describes).map(|o| (o.index, None)).collect()),
+    });
     for o in &outputs {
         setup.set(o.index);
         let (tx, rx) = batch_channel::<MuxMsg>(mux_cap);
@@ -5193,6 +5238,7 @@ fn run_plan(
             o.streams.iter().map(|s| !matches!(s.media, MediaType::Video | MediaType::Audio)).collect();
         mux_jobs.push((
             MuxJob {
+                sdp: describes(&o).then(|| sdp.clone()),
                 url: o.url.clone(),
                 index: o.index,
                 format_name: o.format.name,
@@ -5236,6 +5282,9 @@ fn run_plan(
                         | "tee"
                         | "segment"
                         | "hls"
+                        // (its clock has no beginning, and outputs that belong together may
+                        // not be shifted one by one)
+                        | "rtp"
                         | "framecrc"
                         | "framemd5"
                         | "framehash"
@@ -5358,7 +5407,9 @@ fn run_plan(
     // less memory. (Files are not treated like that: on a busy machine it cost 1080p
     // transcodes some percent of their speed.)
     let live = inputs.iter().any(|i| i.readrate > 0.0)
-        || outputs.iter().any(|o| ["rtmp://", "rtmps://", "srt://"].iter().any(|s| o.url.contains(s)));
+        || outputs.iter().any(|o| {
+            ["rtmp://", "rtmps://", "srt://", "rtsp://", "rtsps://", "rtp://"].iter().any(|s| o.url.contains(s))
+        });
     // Pictures that go from the decoder to libx264 as they are: decoding takes a small part
     // of the time encoding does, so half of the threads keep up, and every thread less is a
     // picture and its working memory less.

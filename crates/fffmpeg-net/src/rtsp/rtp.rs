@@ -65,10 +65,16 @@ impl Order {
         }
     }
 
+    /// The next packet is the first one of another sender.
+    pub fn restart(&mut self) {
+        self.held.clear();
+        self.next = None;
+    }
+
     pub fn push(&mut self, seq: u16, packet: Vec<u8>, now: Instant) {
         let next = *self.next.get_or_insert_with(|| {
             self.first = seq as i64;
-            self.reported.0 = seq as i64 - 1;
+            self.reported = (seq as i64 - 1, self.received);
             seq as i64
         });
         let ahead = seq.wrapping_sub(next as u16) as i16 as i64;

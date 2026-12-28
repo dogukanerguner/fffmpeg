@@ -1,33 +1,16 @@
 //! `srt://` both ways on this machine, with a network in between that loses, doubles and
 //! swaps datagrams.
 #![cfg(feature = "sockets")]
+#[path = "common/ports.rs"]
+mod ports;
+
 use fffmpeg_core::{Input, Options, Output};
 use fffmpeg_net::srt::{open_input, open_output};
-use std::net::{SocketAddr, TcpListener, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use ports::free_port;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// Each port once, from a block that a TCP socket reserves for this process; see the test of
-/// the same name in `fffmpeg`, which takes its blocks from the same range.
-fn free_port() -> u16 {
-    const BLOCK: u32 = 50;
-    const BLOCKS: u32 = 120;
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    static BASE: OnceLock<(TcpListener, u32)> = OnceLock::new();
-    let (_, base) = BASE.get_or_init(|| {
-        let mut blocks = (0..BLOCKS).map(|i| 26_000 + (std::process::id() + i) % BLOCKS * BLOCK);
-        blocks.find_map(|b| Some((TcpListener::bind(("127.0.0.1", b as u16)).ok()?, b))).expect("a free block of ports")
-    });
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        assert!(n < BLOCK, "all ports of the block are used");
-        let port = (base + n) as u16;
-        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
 
 fn options(query: &str) -> Options {
     let mut o = Options::new();

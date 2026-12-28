@@ -1,10 +1,12 @@
-//! RTSP input: `rtsp://` and `rtsps://` (RFC 2326), the way cameras and media servers offer
+//! RTSP and RTP. Here: RTSP input, `rtsp://` and `rtsps://` (RFC 2326), the way cameras and media servers offer
 //! their streams.
 //!
 //! | option | meaning |
 //! |---|---|
-//! | `rtsp_transport` | `udp`, `tcp` (through the control connection) or both, `udp+tcp`; default: UDP, then TCP if the server refuses it or nothing arrives |
-//! | `rtsp_flags` | `prefer_tcp`: TCP first |
+//! | `rtsp_transport` | `udp`, `tcp` (through the control connection) or both, `udp+tcp`; default: UDP, then TCP if the server refuses it or nothing arrives; `udp_multicast`; `http`, `https`: all through an HTTP connection |
+//! | `rtsp_flags` | `prefer_tcp`: TCP first; `listen`: wait for a sender (ANNOUNCE and RECORD) |
+//! | `listen_timeout` | wait for it so many seconds; implies `listen` |
+//! | `allowed_media_types` | `video`, `audio`: only these |
 //! | `timeout`, `rw_timeout` | limit in microseconds for connecting and for every wait |
 //! | `max_delay` | how long a missing datagram is waited for, in microseconds (default 100000) |
 //! | `reorder_queue_size` | how many datagrams may wait behind a missing one (default 500) |
@@ -13,11 +15,22 @@
 //! | `user_agent` | what we call ourselves |
 //!
 //! H.264, H.265, AAC, Opus and G.711. Streams of other kinds are left out with a warning.
-//! Not here: multicast, tunnels through HTTP, SRTP, and listening for a sender.
+//! Not here: SRTP.
+//!
+//! The same without a server is in `session.rs` (`rtp://` and `.sdp`), sending in `out.rs`.
 mod client;
+mod listen;
+mod out;
+mod pack;
 mod payload;
 mod rtp;
 mod sdp;
+mod send;
+mod session;
+
+pub use out::{open_ts_output, refuse_output, rtp_muxer, rtsp_muxer};
+pub use sdp::join as join_descriptions;
+pub use session::{open_rtp, open_sdp, probe_rtp, probe_sdp};
 
 use crate::link::LinkOptions;
 use crate::log::{verbose, warning};
@@ -49,6 +62,8 @@ const PICTURES: usize = 12;
 /// together, and later they would move a stream that is already running.
 const REPORT_SOON: Duration = Duration::from_millis(1500);
 const REPORTS: Duration = Duration::from_secs(5);
+/// Silence after which another sender may take over.
+const AGAIN: Duration = Duration::from_millis(300);
 /// Datagrams that wait for a slow reader.
 const QUEUE: usize = 16_384;
 
@@ -56,6 +71,7 @@ const QUEUE: usize = 16_384;
 enum Lower {
     Udp,
     Tcp,
+    Multicast,
 }
 
 pub(crate) struct Options {
@@ -67,6 +83,12 @@ pub(crate) struct Options {
     queue: usize,
     buffer: usize,
     ports: (u16, u16),
+    /// Through HTTP, or HTTPS.
+    tunnel: Option<bool>,
+    /// Wait for a sender instead of asking a server.
+    listen: bool,
+    /// Kinds of streams that are left out.
+    unwanted: Vec<&'static str>,
 }
 
 fn random() -> u32 {
@@ -83,35 +105,66 @@ impl Options {
             v.trim().parse().map(Some).map_err(|_| Error::arg(format!("rtsp: invalid value '{v}' for option '{key}'")))
         };
         let time = |key: &str| Ok::<_, Error>(number(key)?.filter(|t| *t > 0).map(|t| Duration::from_micros(t as u64)));
-        let limit = match time("timeout")? {
-            Some(t) => Some(t),
-            None => time("rw_timeout")?,
+        // (`stimeout` is what `timeout` was called until ffmpeg 5)
+        let limit = match (time("timeout")?, time("stimeout")?) {
+            (None, None) => time("rw_timeout")?,
+            (a, b) => a.or(b),
         };
-        let mut prefer_tcp = false;
-        for f in options.get("rtsp_flags").unwrap_or("").split(['+', '|']).filter(|f| !f.is_empty()) {
-            match f {
+        let unsupported = |what: String| Err(Error::Unsupported(format!("rtsp: {what}")));
+        let flags = |key: &str| {
+            let v = options.get(key).unwrap_or("").to_string();
+            v.split(['+', '|', ',']).filter(|f| !f.is_empty() && *f != "0").map(str::to_string).collect::<Vec<_>>()
+        };
+        let (mut prefer_tcp, mut listen) = (false, false);
+        for f in flags("rtsp_flags") {
+            match f.as_str() {
                 "prefer_tcp" => prefer_tcp = true,
-                other => return Err(Error::Unsupported(format!("rtsp: the flag '{other}' of -rtsp_flags"))),
+                "listen" => listen = true,
+                // (data from elsewhere never counts here)
+                "filter_src" => {}
+                other => return unsupported(format!("the flag '{other}' of -rtsp_flags")),
             }
         }
-        let mut lower = Vec::new();
-        for t in options.get("rtsp_transport").unwrap_or("").split(['+', '|', ',']).filter(|t| !t.is_empty()) {
-            match t {
+        // In seconds, and it implies listening.
+        let listen_timeout = number("listen_timeout")?.filter(|t| *t >= 0).map(|t| Duration::from_secs(t as u64));
+        listen |= listen_timeout.is_some();
+        let mut unwanted = Vec::new();
+        if options.get("allowed_media_types").is_some() {
+            let wanted = flags("allowed_media_types");
+            if let Some(w) = wanted.iter().find(|w| !["video", "audio", "data", "subtitle"].contains(&w.as_str())) {
+                return Err(Error::arg(format!("rtsp: unknown media type '{w}' in -allowed_media_types")));
+            }
+            unwanted = ["video", "audio"].into_iter().filter(|k| !wanted.iter().any(|w| w == k)).collect();
+        }
+        let (mut lower, mut tunnel) = (Vec::new(), None);
+        for t in flags("rtsp_transport") {
+            match t.as_str() {
                 "udp" => lower.push(Lower::Udp),
                 "tcp" => lower.push(Lower::Tcp),
-                other => return Err(Error::Unsupported(format!("rtsp: the transport '{other}'"))),
+                "udp_multicast" => lower.push(Lower::Multicast),
+                "http" => tunnel = Some(false),
+                "https" => tunnel = Some(true),
+                other => return Err(Error::arg(format!("rtsp: unknown transport '{other}'"))),
             }
         }
-        if tls && lower == [Lower::Udp] {
-            return Err(Error::Unsupported("rtsp: UDP with rtsps:// (it needs SRTP)".into()));
+        if tls && !lower.is_empty() && !lower.contains(&Lower::Tcp) {
+            return unsupported("UDP with rtsps:// (it needs SRTP)".into());
         }
-        if tls {
-            // Not outside of the encrypted connection.
+        if tunnel.is_some() && (listen || !lower.is_empty()) {
+            return Err(Error::arg("rtsp: the HTTP tunnel goes with no other transport, and not with listening"));
+        }
+        if tls || tunnel.is_some() {
+            // Not outside of the encrypted connection, or of the tunnel.
             lower = vec![Lower::Tcp];
         } else if lower.is_empty() {
             lower = vec![Lower::Udp, Lower::Tcp];
         }
-        lower.sort_by_key(|l| (*l == Lower::Tcp) != prefer_tcp);
+        // In ffmpeg's order: UDP, TCP, multicast.
+        lower.sort_by_key(|l| match l {
+            Lower::Udp => 1,
+            Lower::Tcp => 2 * !prefer_tcp as u8,
+            Lower::Multicast => 3,
+        });
         lower.dedup();
         let port = |key: &str, default: u16| Ok::<_, Error>(number(key)?.map_or(default, |n| n.clamp(1, 65535) as u16));
         let ports = (port("min_port", 5000)?, port("max_port", 65000)?);
@@ -120,13 +173,16 @@ impl Options {
         }
         let agent = options.get("user_agent").unwrap_or(concat!("fffmpeg/", env!("CARGO_PKG_VERSION")));
         Ok(Options {
-            link: LinkOptions { rw_timeout: limit, tls: options.clone(), ..Default::default() },
+            link: LinkOptions { rw_timeout: limit, listen_timeout, tls: options.clone(), ..Default::default() },
             agent: agent.replace(['\r', '\n'], " "),
             lower,
             max_delay: time("max_delay")?.unwrap_or(Duration::from_millis(100)),
             queue: number("reorder_queue_size")?.filter(|n| *n > 0).map_or(500, |n| n as usize),
             buffer: number("buffer_size")?.filter(|n| *n > 0).map_or(1 << 20, |n| n as usize),
             ports,
+            tunnel,
+            listen,
+            unwanted,
         })
     }
 }
@@ -139,15 +195,66 @@ struct Pair {
     to: Option<(SocketAddr, SocketAddr)>,
 }
 
+impl Pair {
+    /// Where a description says that the data comes to: a port of ours, or a group.
+    /// `local`: the address of the interface.
+    fn at(to: IpAddr, ports: (u16, u16), local: Option<IpAddr>, o: &Options) -> io::Result<Pair> {
+        let open = |port: u16, buffer: usize| -> io::Result<UdpSocket> {
+            let what = |e| crate::link::context(format_args!("cannot receive on {to}, port {port}"), e);
+            let s = if to.is_multicast() {
+                group(to, port, local).map_err(what)?
+            } else {
+                // (an address that is not ours is that of the sender)
+                let own = local.filter(|l| l.is_ipv4() == to.is_ipv4()).or(to.is_loopback().then_some(to));
+                UdpSocket::bind((own.unwrap_or(any(to)), port)).map_err(what)?
+            };
+            prepare(&s, buffer)?;
+            Ok(s)
+        };
+        Ok(Pair { media: Arc::new(open(ports.0, o.buffer)?), reports: Arc::new(open(ports.1, 65_536)?), to: None })
+    }
+}
+
+/// A socket that has joined a multicast group.
+fn group(to: IpAddr, port: u16, local: Option<IpAddr>) -> io::Result<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = if to.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
+    let s = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    s.set_reuse_address(true)?;
+    #[cfg(all(unix, not(any(target_os = "solaris", target_os = "illumos"))))]
+    let _ = s.set_reuse_port(true);
+    // (Windows cannot bind the address of a group)
+    let at = if cfg!(windows) { any(to) } else { to };
+    s.bind(&SocketAddr::new(at, port).into())?;
+    match (to, local) {
+        (IpAddr::V4(g), Some(IpAddr::V4(l))) => s.join_multicast_v4(&g, &l)?,
+        (IpAddr::V4(g), _) => s.join_multicast_v4(&g, &std::net::Ipv4Addr::UNSPECIFIED)?,
+        (IpAddr::V6(g), _) => s.join_multicast_v6(&g, 0)?,
+    }
+    Ok(s.into())
+}
+
+fn any(like: IpAddr) -> IpAddr {
+    if like.is_ipv4() {
+        [0, 0, 0, 0].into()
+    } else {
+        [0u16; 8].into()
+    }
+}
+
 fn bind(ip: IpAddr, port: u16, buffer: usize) -> io::Result<UdpSocket> {
-    let any: IpAddr = if ip.is_ipv4() { [0, 0, 0, 0].into() } else { [0u16; 8].into() };
-    let s = UdpSocket::bind((any, port))?;
+    let s = UdpSocket::bind((any(ip), port))?;
+    prepare(&s, buffer)?;
+    Ok(s)
+}
+
+fn prepare(s: &UdpSocket, buffer: usize) -> io::Result<()> {
     s.set_nonblocking(true)?;
-    let (r, mut size) = (socket2::SockRef::from(&s), buffer);
+    let (r, mut size) = (socket2::SockRef::from(s), buffer);
     while r.set_recv_buffer_size(size).is_err() && size > 65_536 {
         size /= 2;
     }
-    Ok(s)
+    Ok(())
 }
 
 /// Neighbouring ports, the first one even.
@@ -175,7 +282,7 @@ struct Pump {
 
 impl Pump {
     /// Channels are numbered like the interleaved ones: twice the number of the stream, plus
-    /// one for reports. Only what comes from `from` counts.
+    /// one for reports. Only what comes from `from` counts; empty: from anywhere.
     fn start(pairs: &[&Pair], from: Vec<IpAddr>) -> io::Result<Pump> {
         let sockets: Vec<Arc<UdpSocket>> = pairs.iter().flat_map(|p| [p.media.clone(), p.reports.clone()]).collect();
         let stop = Arc::new(AtomicBool::new(false));
@@ -199,7 +306,7 @@ fn pump(sockets: &[Arc<UdpSocket>], from: &[IpAddr], send: &SyncSender<(u8, Vec<
                 // sent. Neither ends anything.
                 let Ok((n, a)) = s.recv_from(&mut buf) else { break };
                 idle = false;
-                if !from.contains(&a.ip().to_canonical()) {
+                if !from.is_empty() && !from.contains(&a.ip().to_canonical()) {
                     continue;
                 }
                 if send.try_send((i as u8, buf[..n].to_vec())).is_err() && !full {
@@ -232,6 +339,8 @@ struct Track {
     pair: Option<Pair>,
     order: rtp::Order,
     ssrc: u32,
+    /// When something came from this source.
+    heard: Option<Instant>,
     /// What the server said about the beginning (`RTP-Info`).
     start: Option<u32>,
     /// RTP time that counts as 0, and the last time seen, counted from there.
@@ -250,9 +359,48 @@ struct Track {
     dts: Option<i64>,
 }
 
+impl Track {
+    fn new(
+        m: &sdp::Media,
+        payload: Payload,
+        p: &CodecParameters,
+        channels: (u8, u8),
+        pair: Option<Pair>,
+        o: &Options,
+    ) -> Track {
+        Track {
+            payload,
+            kind: m.payload,
+            clock: m.clock,
+            channels,
+            order: match pair {
+                Some(_) => rtp::Order::new(o.max_delay, o.queue),
+                None => rtp::Order::new(Duration::ZERO, 1),
+            },
+            pair,
+            ssrc: 0,
+            heard: None,
+            start: None,
+            zero: None,
+            last: 0,
+            shift: 0,
+            report: None,
+            synced: false,
+            astray: false,
+            bye: false,
+            headers: if p.media_type == MediaType::Video { p.extradata.clone() } else { Vec::new() },
+            hevc: p.codec_id == fffmpeg_core::CodecId::Hevc,
+            dts: None,
+        }
+    }
+}
+
 /// All that ends when the connection does.
 struct Live {
-    client: Client,
+    /// The connection to a server; none for streams that just arrive.
+    client: Option<Client>,
+    /// Longest silence.
+    limit: Option<Duration>,
     pump: Option<Pump>,
     tracks: Vec<Track>,
     /// The first packet arrived at this time.
@@ -362,6 +510,9 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
     let (mut tracks, mut params, mut from) = (Vec::new(), Vec::new(), vec![server]);
     let mut starts = Vec::new();
     for m in &session.media {
+        if o.unwanted.contains(&m.kind.as_str()) {
+            continue;
+        }
         let (payload, p) = match Payload::new(m) {
             Ok(r) => r,
             Err(e) => {
@@ -376,6 +527,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
         let mut pair = None;
         let wish = match lower {
             Lower::Tcp => format!("RTP/AVP/TCP;unicast;interleaved={n}-{}", n + 1),
+            Lower::Multicast => "RTP/AVP;multicast".to_string(),
             Lower::Udp => {
                 let p = pair.insert(bind_pair(server, o)?);
                 let port = p.media.local_addr()?.port();
@@ -392,6 +544,17 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
         }
         let t = a.header("Transport").unwrap_or("").to_string();
         let mut channels = (n, n + 1);
+        if lower == Lower::Multicast {
+            // The server says where: the group is ours to join.
+            let group = transport_field(&t, "destination").and_then(|d| d.parse::<IpAddr>().ok());
+            let group = group.or(m.address).or(session.address).filter(|g| g.is_multicast());
+            let ports = transport_field(&t, "port").and_then(number_pair);
+            let (Some(group), Some(ports)) = (group, ports) else {
+                return Err(Error::invalid(format!("rtsp: the server names no group: '{t}'")).into());
+            };
+            verbose!("rtsp: stream {} comes to {group}, port {}", n / 2, ports.0);
+            pair = Some(Pair::at(group, ports, None, o)?);
+        }
         match &mut pair {
             None => {
                 if let Some((a, b)) = transport_field(&t, "interleaved").and_then(number_pair) {
@@ -404,7 +567,8 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
                 if !from.contains(&ip.to_canonical()) {
                     from.push(ip.to_canonical());
                 }
-                if let Some((a, b)) = transport_field(&t, "server_port").and_then(number_pair) {
+                let answer = transport_field(&t, "server_port").and_then(number_pair);
+                if let (Some((a, b)), Lower::Udp) = (answer, lower) {
                     let to = (SocketAddr::new(ip, a), SocketAddr::new(ip, b));
                     // Opens the way back through a router: an empty RTP and an empty RTCP packet.
                     let _ = p.media.send_to(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], to.0);
@@ -414,29 +578,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
             }
         }
         starts.push(uri);
-        tracks.push(Track {
-            payload,
-            kind: m.payload,
-            clock: m.clock,
-            channels,
-            pair,
-            order: match lower {
-                Lower::Udp => rtp::Order::new(o.max_delay, o.queue),
-                Lower::Tcp => rtp::Order::new(Duration::ZERO, 1),
-            },
-            ssrc: 0,
-            start: None,
-            zero: None,
-            last: 0,
-            shift: 0,
-            report: None,
-            synced: false,
-            astray: false,
-            bye: false,
-            headers: if p.media_type == MediaType::Video { p.extradata.clone() } else { Vec::new() },
-            hevc: p.codec_id == fffmpeg_core::CodecId::Hevc,
-            dts: None,
-        });
+        tracks.push(Track::new(m, payload, &p, channels, pair, o));
         params.push(p);
     }
     if tracks.is_empty() {
@@ -444,7 +586,7 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
     }
     let pump = match lower {
         Lower::Tcp => None,
-        Lower::Udp => {
+        Lower::Udp | Lower::Multicast => {
             // (what arrives by UDP is numbered by our sockets, whatever the server says)
             let pairs: Vec<&Pair> = tracks.iter().filter_map(|t| t.pair.as_ref()).collect();
             Some(Pump::start(&pairs, from)?)
@@ -466,33 +608,40 @@ fn play(url: &Url, o: &Options, lower: Lower) -> std::result::Result<Opened, Ref
         t.start = e.and_then(|e| transport_field(e, "rtptime")).and_then(|t| t.parse().ok());
     }
     verbose!("rtsp: playing {} streams over {lower:?}", tracks.len());
-    let now = Instant::now();
-    let live = Live {
-        client,
-        pump,
-        tracks,
-        first: None,
-        playing: now,
-        reported: now,
-        own: random(),
-        units: Vec::new(),
-        ready: VecDeque::new(),
-        heard: now,
-        over: false,
-        failed: None,
-        running: false,
-    };
+    let live = Live::new(Some(client), pump, tracks, o.link.rw_timeout);
     Ok(Opened { live, params, title: session.name })
 }
 
 impl Live {
+    fn new(client: Option<Client>, pump: Option<Pump>, tracks: Vec<Track>, limit: Option<Duration>) -> Live {
+        let now = Instant::now();
+        Live {
+            client,
+            limit,
+            pump,
+            tracks,
+            first: None,
+            playing: now,
+            reported: now,
+            own: random(),
+            units: Vec::new(),
+            ready: VecDeque::new(),
+            heard: now,
+            over: false,
+            failed: None,
+            running: false,
+        }
+    }
+
     /// Wait a moment for data and take it in. False: there will be no more.
     fn step(&mut self) -> Result<bool> {
         let now = Instant::now();
         if self.over || interrupted() {
             return Ok(false);
         }
-        self.client.keep_alive()?;
+        if let Some(c) = &mut self.client {
+            c.keep_alive()?;
+        }
         if now.duration_since(self.reported) >= REPORTS {
             self.reported = now;
             self.report(now)?;
@@ -501,7 +650,7 @@ impl Live {
         let waiting = self.tracks.iter().any(|t| t.order.is_waiting());
         let wait = Duration::from_millis(if waiting { 5 } else { 100 });
         let got = match &self.pump {
-            None => match self.client.data(Some(wait)) {
+            None => match self.client.as_mut().map_or(Ok(None), |c| c.data(Some(wait))) {
                 Ok(d) => d,
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
                 Err(e) => return Err(e.into()),
@@ -515,7 +664,7 @@ impl Live {
                     }
                     Err(RecvTimeoutError::Timeout) => {
                         // Nothing to do: a look at the control connection.
-                        match self.client.data(None) {
+                        match self.client.as_mut().map_or(Ok(None), |c| c.data(None)) {
                             Ok(_) => None,
                             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
                             Err(e) => return Err(e.into()),
@@ -529,7 +678,7 @@ impl Live {
         if let Some((channel, data)) = got {
             self.heard = now;
             self.take(channel, data, now);
-        } else if self.client.link.timeout().is_some_and(|t| now.duration_since(self.heard) >= t) {
+        } else if self.limit.is_some_and(|t| now.duration_since(self.heard) >= t) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "rtsp: timed out waiting for data").into());
         } else if self.tracks.iter().all(|t| t.bye) && now.duration_since(self.heard) > Duration::from_secs(1) {
             return Ok(false);
@@ -541,13 +690,34 @@ impl Live {
     }
 
     fn take(&mut self, channel: u8, data: Vec<u8>, now: Instant) {
+        // Reports may come with the media (RFC 5761).
+        let mixed = data.get(1).is_some_and(|k| (200..=207).contains(k));
+        let channel = match self.tracks.iter().find(|t| t.channels.0 == channel) {
+            Some(t) if mixed => t.channels.1,
+            _ => channel,
+        };
         if let Some(i) = self.tracks.iter().position(|t| t.channels.0 == channel) {
+            let bare = self.client.is_none();
             let t = &mut self.tracks[i];
             let Some((h, _)) = rtp::parse(&data) else { return };
-            if h.payload == t.kind {
-                (t.ssrc, t.bye) = (h.ssrc, false);
-                t.order.push(h.seq, data, now);
+            if h.payload != t.kind {
+                return;
             }
+            if h.ssrc != t.ssrc && t.heard.is_some() && bare {
+                // Another sender on this port: not while the first one still sends.
+                if t.heard.is_some_and(|h| now.duration_since(h) < AGAIN) {
+                    return;
+                }
+                verbose!("rtp: stream {i} has started again");
+                t.order.restart();
+                // its times go on where the ones before ended
+                let silent = t.heard.map_or(0.0, |h| now.duration_since(h).as_secs_f64());
+                let at = t.last + (silent * t.clock as f64) as i64;
+                (t.zero, t.last) = (Some(h.time.wrapping_sub(at as u32)), at);
+                (t.report, t.synced, t.astray) = (None, false, false);
+            }
+            (t.ssrc, t.bye, t.heard) = (h.ssrc, false, Some(now));
+            t.order.push(h.seq, data, now);
         } else if let Some(i) = self.tracks.iter().position(|t| t.channels.1 == channel) {
             let (report, bye) = rtp::parse_rtcp(&data);
             self.tracks[i].bye |= bye;
@@ -661,7 +831,11 @@ impl Live {
             let last = t.report.map(|(r, at)| (r.ntp, at));
             let r = rtp::receiver_report(self.own, t.ssrc, &mut t.order, last, now);
             match &t.pair {
-                None => self.client.send_data(t.channels.1, &r)?,
+                None => {
+                    if let Some(c) = &mut self.client {
+                        c.send_data(t.channels.1, &r)?;
+                    }
+                }
                 Some(p) => {
                     if let Some((_, to)) = p.to {
                         let _ = p.reports.send_to(&r, to);
@@ -679,7 +853,9 @@ impl Drop for Live {
         let all: u64 = self.tracks.iter().map(|t| t.order.received).sum();
         verbose!("rtsp: {all} packets received, {lost} lost");
         self.pump = None;
-        self.client.teardown();
+        if let Some(c) = &mut self.client {
+            c.teardown();
+        }
     }
 }
 
@@ -716,7 +892,10 @@ pub fn open(input: Input, options: &fffmpeg_core::Options, describe: Describe) -
     let url = Url::parse(input.name())?;
     let o = Options::parse(options, url.tls)?;
     let mut opened = None;
-    for (n, &lower) in o.lower.iter().enumerate() {
+    if o.listen {
+        opened = Some(listen::accept(url.clone(), &o)?);
+    }
+    for (n, &lower) in o.lower.iter().enumerate().filter(|_| !o.listen) {
         let last = n + 1 == o.lower.len();
         let mut r = match play(&url, &o, lower) {
             Ok(r) => r,
@@ -748,6 +927,10 @@ pub fn open(input: Input, options: &fffmpeg_core::Options, describe: Describe) -
     if !title.is_empty() && title != "-" {
         metadata.set("title", title);
     }
+    Ok(demuxer(live, params, metadata))
+}
+
+fn demuxer(live: Live, params: Vec<CodecParameters>, metadata: Metadata) -> Box<dyn Demuxer> {
     let streams = params
         .into_iter()
         .zip(&live.tracks)
@@ -759,7 +942,7 @@ pub fn open(input: Input, options: &fffmpeg_core::Options, describe: Describe) -
             s
         })
         .collect();
-    Ok(Box::new(Rtsp { live, streams, metadata }))
+    Box::new(Rtsp { live, streams, metadata })
 }
 
 /// Read the beginning until all is known that a decoder or a muxer asks for. Nothing of it
@@ -903,7 +1086,16 @@ mod tests {
         assert_eq!(get(&[("rtsp_transport", "tcp")], false).unwrap(), [Tcp]);
         assert_eq!(get(&[("rtsp_transport", "tcp+udp")], false).unwrap(), [Udp, Tcp]);
         assert_eq!(get(&[], true).unwrap(), [Tcp]);
-        for bad in [[("rtsp_transport", "udp_multicast")], [("rtsp_flags", "listen")], [("max_delay", "x")]] {
+        assert_eq!(get(&[("rtsp_transport", "udp_multicast")], false).unwrap(), [Multicast]);
+        assert_eq!(get(&[("rtsp_transport", "http")], false).unwrap(), [Tcp]);
+        assert_eq!(get(&[("allowed_media_types", "video")], false).unwrap(), [Udp, Tcp]);
+        for bad in [
+            [("rtsp_transport", "carrier_pigeon")],
+            [("rtsp_transport", "http+tcp")],
+            [("rtsp_flags", "satip_raw")],
+            [("allowed_media_types", "smell")],
+            [("max_delay", "x")],
+        ] {
             assert!(get(&bad, false).is_err());
         }
         assert!(get(&[("rtsp_transport", "udp")], true).is_err());
