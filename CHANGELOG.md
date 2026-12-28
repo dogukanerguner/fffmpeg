@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 — 2026-12-29
 
 - `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
   was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).

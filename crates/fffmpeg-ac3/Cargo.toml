@@ -10,4 +10,4 @@ repository.workspace = true
 [dependencies]
 fffmpeg-core.workspace = true
 rayon.workspace = true
-fffmpeg-audio = { path = "../fffmpeg-audio", version = "0.5.1" }
+fffmpeg-audio = { path = "../fffmpeg-audio", version = "0.6.0" }
