@@ -281,6 +281,35 @@ Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in all roles
 (`transtype=file`, `messageapi=0`), several callers for an input, and peers older than SRT 1.3. The first three are
 refused with an error.
 
+#### RTSP input
+
+`rtsp://` and `rtsps://`, the way cameras and media servers offer their streams, in pure Rust, written from the RFCs:
+
+```sh
+fffmpeg -rtsp_transport tcp -i rtsp://user:password@camera/stream -c copy out.mp4
+```
+
+* H.264, H.265, AAC, Opus and G.711 (A-law, µ-law). Streams of other kinds, such as a camera's metadata, are left out
+  with a warning.
+* `-rtsp_transport udp`, `tcp` (through the control connection) or `udp+tcp`. Without it: UDP, and TCP if the server
+  refuses UDP or nothing arrives within 5 seconds; `-rtsp_flags prefer_tcp` turns that around. `rtsps://` always uses TCP.
+* Datagrams are put in order; a missing one is waited for `max_delay` µs (default 100000) or until
+  `reorder_queue_size` (500) wait behind it. A picture without all of its parts is left out. How much was lost is
+  said with `-v verbose`.
+* Sound and picture are brought in step with the sender's clock (RTCP reports, `RTP-Info`).
+* Basic and Digest (MD5) authentication; passwords are not printed, and not sent on to another server after a
+  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`).
+* `timeout` / `rw_timeout` (µs; default: 15 seconds for connecting and answers, no limit for media), `buffer_size`,
+  `min_port` / `max_port`, `user_agent`.
+
+Checked in CI (`scripts/rtsp-servers.sh`) against MediaMTX, GStreamer's RTSP server and live555, and with RTP packets
+made by ffmpeg, over UDP and TCP: H.264 with AAC and Opus and H.265 with Opus everywhere, A-law with MediaMTX and
+ffmpeg's packets. The pictures and audio packets are those of the source, and sound and picture are as far apart as
+with ffmpeg as the client. Not checked against another implementation: µ-law, IPv6, redirections.
+
+**Missing**: RTSP output, waiting for a sender (`-rtsp_flags listen`), multicast, tunnels through HTTP, SRTP, seeking,
+SHA-256 authentication, MP4A-LATM and other payload formats. These are refused with an error or left out with a warning.
+
 #### Sockets (`tcp://`, `unix:`)
 
 Inputs and outputs can be TCP or Unix domain sockets, connecting or listening, as in ffmpeg:
@@ -698,7 +727,8 @@ This list is long on purpose.
 **Missing entirely**
 
 * Network protocols: `rtmp(s)://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
-  sections above). Everything else is missing: no `rtsp://`, `rtp://`, `rist://`, no MPEG-DASH
+  sections above), `rtsp(s)://` for input. Everything else is missing: no RTSP output, `rtp://`, `rist://`, WebRTC
+  (WHIP), no MPEG-DASH
   (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or

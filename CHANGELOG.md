@@ -12,6 +12,13 @@
   five such clips with `medium`, from 5 % fewer to 2 % more.
 - `-tune ssim` with `libfffh264`: CRF is on libx264's scale (it came out 0.4 dB lower on average).
 - `scripts/bench.py --encoder --only slower,veryslow` times the slowest presets, too.
+- **`rtsp://` and `rtsps://` input**, in pure Rust: H.264, H.265, AAC, Opus and G.711 over UDP or TCP, with
+  authentication, reordering and the sender's clock.
+- `srt://` as receiver decrypts every packet with the key of its time, for senders that change keys too early on a bad
+  network (0.5.0 and libsrt with a small `kmrefreshrate`).
+- `rtmp://` and `udp://` on Windows no longer go on with a socket after a timed out call, which the system does not
+  allow.
+- Values of `password=`, `passwd=` and `pwd=` are masked in all output, as in the addresses of some cameras.
 - Opus 5.1 decoding on x86-64 needs about 30 % less CPU time, as much as ffmpeg 6.1 on four cores (in 0.5.1 1.35 to 1.5
   times that of ffmpeg 8), and is 2.6 to 2.7 times as fast there (1.8 to 2.0 before); on one thread 1.15 to 1.2 times as
   fast (0.8 before). On four cores it needs 53 to 56 MB, no more than ffmpeg (57 to 58).

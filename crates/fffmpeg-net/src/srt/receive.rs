@@ -11,8 +11,9 @@ enum Slot {
     Missing(Instant, Option<Instant>),
     /// The sender has given it up.
     Gone,
-    /// When it was sent, on the peer's clock.
-    Here(i64, Vec<u8>),
+    /// When it was sent, on the peer's clock, and the flag of the key that it needs: in counter
+    /// mode it is decrypted when it is handed out. The message with the key may come later.
+    Here(i64, Vec<u8>, u8),
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -56,6 +57,8 @@ pub struct Receiver {
     last_time: i64,
     drift: (i64, i64),
     pub keys: Option<Keys>,
+    /// The last packets with the first and with the second key.
+    last: [Option<u32>; 2],
     /// Round trip and its variance, in microseconds.
     pub rtt: i64,
     pub rtt_var: i64,
@@ -98,6 +101,7 @@ impl Receiver {
             last_time: time as i64,
             drift: (0, 0),
             keys,
+            last: [None; 2],
             rtt: 100_000,
             rtt_var: 50_000,
             measured: false,
@@ -139,14 +143,18 @@ impl Receiver {
             return None;
         }
         let time = self.unwrap_time(d.time);
+        if let Some(last) = (d.key as usize).checked_sub(1).and_then(|i| self.last.get_mut(i)) {
+            *last = Some(last.filter(|l| seq_diff(*l, d.seq) > 0).unwrap_or(d.seq));
+        }
         let mut payload = d.payload.to_vec();
-        if d.key != 0 && !self.keys.as_ref().is_some_and(|k| k.open(d.key, d.seq, d.header, &mut payload)) {
-            self.totals.unreadable += 1;
+        let mut key = d.key;
+        if key != 0 && self.keys.as_ref().is_some_and(|k| k.gcm) {
             // (a changed packet: ask for it again, there may still be time)
-            if self.keys.as_ref().is_some_and(|k| k.gcm) {
+            if !self.keys.as_ref().is_some_and(|k| k.open(key, d.seq, d.header, &mut payload)) {
+                self.totals.unreadable += 1;
                 return None;
             }
-            payload.clear();
+            key = 0;
         }
         let known = self.slots.len();
         let tolerant = if self.most_behind.is_some() { self.behind > 0 } else { self.patience > 0 };
@@ -167,7 +175,7 @@ impl Receiver {
             Slot::Missing(..) if at < known => self.patience -= (self.patience + 63) / 64,
             _ => {}
         }
-        self.slots[at] = Slot::Here(time, payload);
+        self.slots[at] = Slot::Here(time, payload, key);
         self.totals.packets += 1;
         self.since_ack += 1;
         if at > known && tolerant {
@@ -175,6 +183,11 @@ impl Receiver {
             return None;
         }
         (at > known).then(|| (seq_add(self.base, known as u32), seq_add(self.base, at as u32 - 1)))
+    }
+
+    /// The peer announces a key. False: we cannot read that.
+    pub fn new_key(&mut self, message: &[u8], passphrase: &str) -> bool {
+        self.keys.get_or_insert_with(Keys::default).read_next(message, passphrase, self.last).is_ok()
     }
 
     /// The sender does not have these any more.
@@ -192,7 +205,7 @@ impl Receiver {
         let clock = self.micros(now);
         loop {
             let next = self.slots.iter().position(|s| matches!(s, Slot::Here(..)))?;
-            let Slot::Here(time, _) = self.slots[next] else { return None };
+            let Slot::Here(time, ..) = self.slots[next] else { return None };
             let due = time + self.offset + self.latency;
             if due > clock && !all {
                 return Some(self.start + Duration::from_micros(due.max(0) as u64));
@@ -203,10 +216,15 @@ impl Receiver {
             }
             self.totals.lost += next as u64;
             self.slots.drain(..next);
-            if let Some(Slot::Here(_, data)) = self.slots.pop_front() {
+            self.base = seq_add(self.base, next as u32 + 1);
+            if let Some(Slot::Here(_, mut data, key)) = self.slots.pop_front() {
+                let seq = seq_add(self.base, 0x7fff_ffff);
+                if key != 0 && !self.keys.as_ref().is_some_and(|k| k.open(key, seq, &[], &mut data)) {
+                    self.totals.unreadable += 1;
+                    data.clear();
+                }
                 out(&data);
             }
-            self.base = seq_add(self.base, next as u32 + 1);
         }
     }
 
@@ -307,5 +325,59 @@ impl Receiver {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::packet::{self, Packet};
+    use super::*;
+
+    /// A sender that takes a third key while packets with the first are still missing.
+    #[test]
+    fn packets_with_a_replaced_key() {
+        for gcm in [false, true] {
+            let o = SrtOptions::parse("srt://h:1?tlpktdrop=0", &Default::default()).unwrap();
+            let now = Instant::now();
+            let isn = 0x7fff_fffc;
+            let mut keys = Keys::generate(16, gcm).unwrap();
+            let mut ours = Keys::default();
+            ours.read(&keys.message("correct horse"), "correct horse").unwrap();
+            let mut r = Receiver::new(&o, isn, Some(ours), Duration::ZERO, now, (now, 0));
+            let send = |keys: &Keys, n: u32| {
+                let mut p = packet::data(seq_add(isn, n), n + 1, keys.active, 0, 1, &[n as u8; 50]);
+                keys.seal(seq_add(isn, n), &mut p);
+                p
+            };
+            let take = |r: &mut Receiver, p: &[u8]| match packet::parse(p) {
+                Some(Packet::Data(d)) => drop(r.data(&d, now)),
+                _ => panic!("no data"),
+            };
+            // three packets with each key; 1 and 2 are lost, and 7 (with the third key)
+            let mut late = Vec::new();
+            for n in 0..9 {
+                if n > 0 && n % 3 == 0 {
+                    keys.switch();
+                }
+                if n % 3 == 1 {
+                    keys.prepare_next().unwrap();
+                }
+                let p = send(&keys, n);
+                // (the message may come more than once; with GCM it has to come in time)
+                if n == if gcm { 4 } else { 7 } || n == 1 {
+                    (0..2).for_each(|_| assert!(r.new_key(&keys.message("correct horse"), "correct horse")));
+                }
+                if [1, 2, 7].contains(&n) {
+                    late.push(p);
+                } else {
+                    take(&mut r, &p);
+                }
+            }
+            late.iter().rev().for_each(|p| take(&mut r, p));
+            let mut got = Vec::new();
+            r.deliver(now, true, &mut |d| got.push(d.to_vec()));
+            assert_eq!(got, (0..9).map(|n| vec![n; 50]).collect::<Vec<_>>(), "gcm {gcm}");
+            assert_eq!(r.totals.unreadable, 0);
+        }
     }
 }

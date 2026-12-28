@@ -271,18 +271,43 @@ pub fn open_input(url: &str, options: &Options) -> Result<Input> {
     }
     verbose!("{url}: receiving on {at}, port {}", o.port);
     let socket: UdpSocket = s.into();
-    // The thread looks this often whether it is still wanted.
-    socket
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .map_err(|e| io_error(url, "could not set the read timeout", e))?;
+    set_wait(&socket, LOOK).map_err(|e| io_error(url, "could not set the read timeout", e))?;
     let shared = Arc::new(Shared::default());
     let (queue, name) = (shared.clone(), url.to_string());
     std::thread::Builder::new()
         .name("udp".into())
-        .spawn(move || receive(&socket, &queue, o.fifo, &name))
+        .spawn(move || collect(&socket, &queue, o.fifo, &name))
         .map_err(Error::Io)?;
     let r = Receiver { shared, timeout: o.timeout, url: url.to_string(), received: false };
     Ok(Input::from_reader(Box::new(r), url))
+}
+
+/// A thread that receives looks this often whether it is still wanted.
+const LOOK: Duration = Duration::from_millis(200);
+
+/// How long [`receive`] waits. Not with the timeout of the socket on Windows: there a call can
+/// return at its end although the system still holds the buffer (error 997, "Overlapped I/O
+/// operation is in progress") and writes to it later. A socket that never waits has no such
+/// operations.
+pub(crate) fn set_wait(s: &UdpSocket, time: Duration) -> io::Result<()> {
+    if cfg!(windows) {
+        s.set_nonblocking(true)
+    } else {
+        s.set_read_timeout(Some(time))
+    }
+}
+
+/// The next datagram, if there is one within `time`, which [`set_wait`] knows.
+pub(crate) fn receive(s: &UdpSocket, buf: &mut [u8], time: Duration) -> io::Result<(usize, SocketAddr)> {
+    let start = Instant::now();
+    loop {
+        match s.recv_from(buf) {
+            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < time => {
+                std::thread::sleep(Duration::from_millis(1))
+            }
+            r => return r,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -298,19 +323,19 @@ struct Shared {
     closed: AtomicBool,
 }
 
-fn receive(socket: &UdpSocket, shared: &Shared, limit: usize, url: &str) {
+fn collect(socket: &UdpSocket, shared: &Shared, limit: usize, url: &str) {
     let mut buf = vec![0u8; 65_536];
     let mut told = false;
     while !shared.closed.load(Ordering::Relaxed) {
-        let r = socket.recv(&mut buf);
+        let r = receive(socket, &mut buf, LOOK);
         let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         match r {
-            Ok(n) if q.data.len() + n > limit => {
+            Ok((n, _)) if q.data.len() + n > limit => {
                 if !std::mem::replace(&mut told, true) {
                     warning!("{url}: the receive queue is full, data is lost (-fifo_size makes it larger)");
                 }
             }
-            Ok(n) => q.data.extend(&buf[..n]),
+            Ok((n, _)) => q.data.extend(&buf[..n]),
             Err(e)
                 if matches!(
                     e.kind(),
