@@ -1784,6 +1784,10 @@ enum MuxMsg {
 //   pictures back instead would keep more of them alive and cost more in cache misses
 //   than the wake-ups do. A stage sends what it holds before it waits for input, so
 //   nothing is held back while the input is slow or live.
+//
+// Queues of pictures are most of the memory of a transcode, and two pictures in each keep
+// both sides busy, unless the machine has other work and a woken stage runs late. So these
+// queues start short and get longer when that happens (`picture_channel`).
 
 /// What travels on a channel: one item, or several collected by a `BatchTx`.
 enum Batch<T> {
@@ -1804,12 +1808,27 @@ struct BatchTx<T> {
     held: Vec<T>,
     limit: usize,
     seen: usize,
+    /// One for every message that may be sent (`picture_channel`), and whether there was
+    /// none at some time.
+    room: Option<(Receiver<()>, Arc<AtomicBool>)>,
 }
 
 impl<T> BatchTx<T> {
     /// A sender that hands every item on at once (`limit` 1).
     fn new(tx: Sender<Batch<T>>) -> BatchTx<T> {
-        BatchTx { tx, held: Vec::new(), limit: 1, seen: 0 }
+        BatchTx { tx, held: Vec::new(), limit: 1, seen: 0, room: None }
+    }
+
+    fn put(&self, msg: Batch<T>) -> bool {
+        if let Some((room, waited)) = &self.room {
+            if room.try_recv().is_err() {
+                waited.store(true, Ordering::Relaxed);
+                if room.recv().is_err() {
+                    return false;
+                }
+            }
+        }
+        self.tx.send(msg).is_ok()
     }
 
     /// Queue an item. Returns false when the receiver is gone.
@@ -1818,7 +1837,7 @@ impl<T> BatchTx<T> {
         // A consumer with messages still queued is not waiting: it is fed at once.
         let direct = self.limit <= 1 || self.seen <= BATCH_SLOW_START || !self.tx.is_empty();
         if direct && self.held.is_empty() {
-            return self.tx.send(Batch::One(item)).is_ok();
+            return self.put(Batch::One(item));
         }
         self.held.push(item);
         if direct || self.held.len() >= self.limit {
@@ -1834,7 +1853,7 @@ impl<T> BatchTx<T> {
             1 => Batch::One(self.held.pop().unwrap()),
             _ => Batch::Many(std::mem::replace(&mut self.held, Vec::with_capacity(self.limit))),
         };
-        self.tx.send(msg).is_ok()
+        self.put(msg)
     }
 }
 
@@ -1850,14 +1869,26 @@ struct BatchRx<T> {
     local: VecDeque<T>,
     /// Queued messages taken along with the one that was waited for.
     ahead: usize,
+    room: Option<Room>,
+}
+
+/// The receiving end's part of a `picture_channel`.
+struct Room {
+    free: Sender<()>,
+    waited: Arc<AtomicBool>,
+    /// By how much the queue may still grow.
+    spare: usize,
 }
 
 impl<T> BatchRx<T> {
     fn new(rx: Receiver<Batch<T>>) -> BatchRx<T> {
-        BatchRx { rx, local: VecDeque::new(), ahead: 0 }
+        BatchRx { rx, local: VecDeque::new(), ahead: 0, room: None }
     }
 
     fn unpack(&mut self, b: Batch<T>) {
+        if let Some(room) = &self.room {
+            let _ = room.free.try_send(());
+        }
         match b {
             Batch::One(v) => self.local.push_back(v),
             Batch::Many(v) => self.local.extend(v),
@@ -1875,17 +1906,33 @@ impl<T> BatchRx<T> {
         self.local.pop_front().expect("a batch is never empty")
     }
 
+    /// About to wait for a message. A queue that is empty although its producer had to wait
+    /// for room since the last time is too short.
+    fn grow(&mut self) {
+        let Some(room) = &mut self.room else { return };
+        if room.spare > 0 && self.rx.is_empty() && room.waited.swap(false, Ordering::Relaxed) {
+            room.spare -= 1;
+            let _ = room.free.try_send(());
+        }
+    }
+
     fn recv(&mut self) -> std::result::Result<T, RecvError> {
         match self.local.pop_front() {
             Some(v) => Ok(v),
-            None => self.rx.recv().map(|b| self.take(b)),
+            None => {
+                self.grow();
+                self.rx.recv().map(|b| self.take(b))
+            }
         }
     }
 
     fn recv_timeout(&mut self, d: Duration) -> std::result::Result<T, RecvTimeoutError> {
         match self.local.pop_front() {
             Some(v) => Ok(v),
-            None => self.rx.recv_timeout(d).map(|b| self.take(b)),
+            None => {
+                self.grow();
+                self.rx.recv_timeout(d).map(|b| self.take(b))
+            }
         }
     }
 
@@ -1903,7 +1950,10 @@ impl<T> BatchRx<T> {
 
     /// The producer cannot send without waiting.
     fn is_full(&self) -> bool {
-        self.rx.is_full()
+        match &self.room {
+            Some(room) => room.free.is_empty(),
+            None => self.rx.is_full(),
+        }
     }
 }
 
@@ -1912,13 +1962,26 @@ fn batch_channel<T>(cap: usize) -> (Sender<Batch<T>>, BatchRx<T>) {
     (tx, BatchRx::new(rx))
 }
 
+/// A channel for pictures: with room for `first` messages, later for up to `most`.
+fn picture_channel<T>(first: usize, most: usize) -> (BatchTx<T>, BatchRx<T>) {
+    let (tx, mut rx) = batch_channel(most);
+    let mut tx = BatchTx::new(tx);
+    let (free, room) = bounded(most);
+    (0..first.min(most)).for_each(|_| free.send(()).expect("room for all"));
+    let waited = Arc::new(AtomicBool::new(false));
+    tx.room = Some((room, waited.clone()));
+    rx.room = Some(Room { free, waited, spare: most.saturating_sub(first) });
+    (tx, rx)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Demux thread
 // ---------------------------------------------------------------------------------------------
 
-/// Decoded pictures in one queue between two stages: two are enough to keep both sides busy,
-/// small ones may be more, they cost little.
+/// Decoded pictures in one queue between two stages in the beginning, small ones may be more.
 const QUEUE_BYTES: usize = 3 << 20;
+/// What such a queue may grow to in a live stream.
+const LIVE_QUEUE_BYTES: usize = 4 << 20;
 
 struct CopyRoute {
     tx: Sender<Batch<MuxMsg>>,
@@ -5078,20 +5141,21 @@ fn run_plan(
         let picture = |p: &fffmpeg_core::CodecParameters| p.width * p.height * 3 / 2;
         let biggest = g_inputs.iter().map(|&(f, s)| picture(&inputs[f].streams[s].params)).max().unwrap_or(0);
         let pictures = (QUEUE_BYTES / biggest.max(1)).clamp(2, 8);
+        let most = if live { (LIVE_QUEUE_BYTES / biggest.max(1)).clamp(3, 8) } else { 8 };
         let mut in_rx = Vec::new();
         let mut in_streams = Vec::new();
         for &(f, s) in &g_inputs {
-            let cap = if inputs[f].streams[s].media_type() == MediaType::Video { pictures } else { 32 };
-            let (tx, rx) = batch_channel::<Frame>(cap);
-            dec_sinks[f][s].push(BatchTx::new(tx));
+            let video = inputs[f].streams[s].media_type() == MediaType::Video;
+            let (tx, rx) = if video { picture_channel(pictures, most) } else { picture_channel(32, 32) };
+            dec_sinks[f][s].push(tx);
             in_rx.push(rx);
             in_streams.push(inputs[f].streams[s].clone());
         }
         let mut out_tx = Vec::new();
         let mut rxs = Vec::new();
         for _ in 0..g_outputs.len() {
-            let (tx, rx) = batch_channel::<EncMsg>(pictures);
-            out_tx.push(BatchTx::new(tx));
+            let (tx, rx) = picture_channel(pictures, most);
+            out_tx.push(tx);
             rxs.push(Some(rx));
         }
         graph_src.push(if g_inputs.len() == 1 { Some(g_inputs[0]) } else { None });
@@ -5899,4 +5963,44 @@ fn _assert_send() {
 fn log_error_marker() {
     log_error!("");
     log_info!("");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_queues_grow() {
+        let (mut tx, mut rx) = picture_channel::<usize>(2, 4);
+        let sent = Arc::new(AtomicU64::new(0));
+        let count = sent.clone();
+        let producer = std::thread::spawn(move || {
+            // until the other end is gone
+            for i in 0.. {
+                if !tx.send(i) {
+                    break;
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut taken = 0;
+        for room in [2, 3, 4, 4, 4] {
+            // the producer fills the queue and has to wait
+            let gate = rx.room.as_ref().unwrap();
+            while sent.load(Ordering::SeqCst) < taken as u64 + room || !gate.waited.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            assert!(rx.is_full());
+            assert_eq!(sent.load(Ordering::SeqCst), taken as u64 + room);
+            // it is taken empty before the producer runs again: from now on there is room for one more
+            for _ in 0..room {
+                assert!(matches!(rx.rx.try_recv(), Ok(Batch::One(v)) if v == taken));
+                taken += 1;
+            }
+            rx.grow();
+            (0..room).for_each(|_| rx.room.as_ref().unwrap().free.send(()).unwrap());
+        }
+        drop(rx);
+        producer.join().unwrap();
+    }
 }
