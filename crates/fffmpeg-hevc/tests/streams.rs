@@ -77,6 +77,20 @@ fn pictures_have_the_hashes_of_the_encoder() {
     }
 }
 
+/// Pictures are used again, but not for a stream of another size or depth.
+#[test]
+fn a_stream_changes_its_size_and_depth() {
+    let one: Vec<_> = [TOOLS_8, SMALL, TOOLS_10].iter().flat_map(|d| nals(d)).collect();
+    let all: Vec<_> = (0..12).flat_map(|_| one.clone()).collect();
+    for threads in [1, 6] {
+        let mut dec = decoder(&[]);
+        dec.set_threads(threads);
+        dec.check_hashes(md5);
+        let (frames, errors) = decode(&mut dec, &all);
+        assert_eq!((frames.len(), errors, dec.checked()), (12 * 34, 0, (12 * 34, 0)));
+    }
+}
+
 #[test]
 fn length_prefixed_packets_with_parameter_sets_in_the_extradata() {
     let all = nals(SMALL);
