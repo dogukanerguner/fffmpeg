@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 — 2026-12-28
 
 - `libfffh264` codes fades and flashes with explicit weighted prediction in P pictures, from `superfast` on (`-weightp 0`
   turns it off). Five clips with fades, a cross-fade and flashes need 15 to 16 % fewer bits at equal PSNR; an animated
@@ -48,7 +48,8 @@
 - `srt://`: rendezvous (`mode=rendezvous`), AES-GCM (`cryptomode=gcm`), several receivers at once from one listener
   (`max_callers`); `sndbuf` and `lossmaxttl` do what they say; everything arrives before a sender hangs up, however
   much the network loses. A sender with a small `kmrefreshrate` on a bad network no longer changes keys too early,
-  which made the receiver decrypt repeated packets with the wrong one.
+  which made the receiver decrypt repeated packets with the wrong one (wrong data in 0.5.0). Sending without `-re`
+  no longer leaves too little time to repeat a lost packet. On Windows SRT sockets no longer use timeouts.
 - Transcoding files needs less memory (6–14 % on four-core servers with libx264): the queues of pictures between the stages
   start short and only grow when a stage runs late, and the H.264 decoder keeps a smaller lead while the encoder has
   pictures waiting.
