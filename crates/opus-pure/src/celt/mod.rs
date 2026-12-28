@@ -101,6 +101,50 @@ const MAX_TRANSIENT_LEN: usize = 3000;
 
 pub(crate) use crate::analysis::AnalysisInfo;
 
+/// The energy of pairs of samples behind a high-pass filter, with what masks it before and
+/// after, for `N` channels whose samples `at` gives. Returns the mean and the greatest energy
+/// of each.
+#[inline(always)]
+fn transient_energy<const N: usize>(
+    at: impl Fn(usize) -> [f32; N],
+    len2: usize,
+    forward_decay: f32,
+    out: [&mut [f32]; N],
+) -> [(f32, f32); N] {
+    let (mut mem0, mut mem1) = ([0.0f32; N], [0.0f32; N]);
+    let (mut mean, mut mask) = ([0.0f32; N], [0.0f32; N]);
+    for i in 0..len2 {
+        let mut x2 = [0.0f32; N];
+        for k in [2 * i, 2 * i + 1] {
+            let x = at(k);
+            for c in 0..N {
+                let y = if k < 12 { 0.0 } else { mem0[c] + x[c] };
+                let mem00 = mem0[c];
+                mem0[c] = mem0[c] - x[c] + 0.5 * mem1[c];
+                mem1[c] = x[c] - mem00;
+                x2[c] = if k % 2 == 0 { y * y } else { x2[c] + y * y };
+            }
+        }
+        for c in 0..N {
+            let x2 = x2[c] / 16.0;
+            mean[c] += x2 / 4096.0;
+            mask[c] = x2 + (1.0 - forward_decay) * mask[c];
+            out[c][i] = forward_decay * mask[c];
+        }
+    }
+    let (mut mask, mut max) = ([0.0f32; N], [0.0f32; N]);
+    for i in (0..len2).rev() {
+        for c in 0..N {
+            mask[c] = out[c][i] + 0.875 * mask[c];
+            out[c][i] = 0.125 * mask[c];
+            if out[c][i] > max[c] {
+                max[c] = out[c][i];
+            }
+        }
+    }
+    std::array::from_fn(|c| (mean[c], max[c]))
+}
+
 fn transient_analysis(
     input: &[f32],
     len: usize,
@@ -111,7 +155,6 @@ fn transient_analysis(
     weak_transient: &mut bool,
     _tone_freq: f32,
     toneishness: f32,
-    tmp: &mut [f32],
     tmp2: &mut [f32],
 ) -> bool {
     let mut mask_metric = 0.0f32;
@@ -125,46 +168,25 @@ fn transient_analysis(
     let len2 = len / 2;
     debug_assert!(len <= MAX_TRANSIENT_LEN);
 
+    // Every value needs the one before, so two channels at once take hardly longer than one.
+    let (energy0, energy1) = tmp2.split_at_mut(len2);
+    let ends = if channels == 2 {
+        let lanes = |i: usize| [input[i], input[len + i]];
+        transient_energy(lanes, len2, forward_decay, [&mut energy0[..len2], &mut energy1[..len2]])
+    } else {
+        let [one] = transient_energy(|i| [input[i]], len2, forward_decay, [&mut energy0[..len2]]);
+        [one, (0.0, 0.0)]
+    };
+
     for c in 0..channels {
-        let mut mem0 = 0.0f32;
-        let mut mem1 = 0.0f32;
-
-        for i in 0..len {
-            let x = input[c * len + i];
-            let y = mem0 + x;
-            let mem00 = mem0;
-            mem0 = mem0 - x + 0.5 * mem1;
-            mem1 = x - mem00;
-            tmp[i] = y;
-        }
-
-        tmp[..12].fill(0.0);
-
-        let mut mean = 0.0f32;
-        mem0 = 0.0f32;
-        for i in 0..len2 {
-            let x2 = (tmp[2 * i] * tmp[2 * i] + tmp[2 * i + 1] * tmp[2 * i + 1]) / 16.0;
-            mean += x2 / 4096.0;
-            mem0 = x2 + (1.0 - forward_decay) * mem0;
-            tmp2[i] = forward_decay * mem0;
-        }
-
-        mem0 = 0.0f32;
-        let mut max_e = 0.0f32;
-        for i in (0..len2).rev() {
-            mem0 = tmp2[i] + 0.875 * mem0;
-            tmp2[i] = 0.125 * mem0;
-            if tmp2[i] > max_e {
-                max_e = tmp2[i];
-            }
-        }
-
+        let (mut mean, max_e) = ends[c];
+        let tmp2 = if c == 0 { &*energy0 } else { &*energy1 };
         mean = (mean * max_e * 0.5 * (len2 as f32)).sqrt();
         let norm = (len2 as f32) / (1e-10 + mean);
 
         let mut unmask = 0.0f32;
         for i in (12..(len2 - 5)).step_by(4) {
-            let id = (64.0 * norm * (tmp2[i] + 1e-10)).floor() as i32;
+            let id = (64.0 * norm * (tmp2[i] + 1e-10)) as i32;
             let id = id.clamp(0, 127) as usize;
             unmask += INV_TABLE[id] as f32;
         }
@@ -1684,7 +1706,6 @@ pub struct CeltEncoder {
     w_prefilter_pre: Vec<f32>,
     w_prefilter_pitch_buf: Vec<f32>,
 
-    w_transient_tmp: Vec<f32>,
     w_transient_tmp2: Vec<f32>,
 
     pub(crate) analysis: AnalysisInfo,
@@ -2074,8 +2095,7 @@ impl CeltEncoder {
 
             w_prefilter_pre: vec![0.0; channels * (COMBFILTER_MAXPERIOD + MAX_FRAME_SIZE)],
             w_prefilter_pitch_buf: vec![0.0; (COMBFILTER_MAXPERIOD + MAX_FRAME_SIZE) >> 1],
-            w_transient_tmp: vec![0.0; MAX_TRANSIENT_LEN],
-            w_transient_tmp2: vec![0.0; MAX_TRANSIENT_LEN / 2],
+            w_transient_tmp2: vec![0.0; MAX_TRANSIENT_LEN],
             consec_transient: 0,
 
             analysis: AnalysisInfo::default(),
@@ -2296,7 +2316,6 @@ impl CeltEncoder {
                 &mut weak_transient,
                 0.0,
                 0.0,
-                &mut self.w_transient_tmp,
                 &mut self.w_transient_tmp2,
             )
         } else {

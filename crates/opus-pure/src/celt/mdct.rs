@@ -966,7 +966,7 @@ mod mdct_tests {
                 #[allow(unused_mut)]
                 let mut got = vec![KissCpx::new(0.0, 0.0); n4];
                 #[cfg(target_arch = "aarch64")]
-                mdct_backward_pre_rotation_neon(&input, &mut got, &trig, &bitrev, 0, n4, n2, stride);
+                mdct_backward_pre_rotation_neon(&input, &mut got, &trig, &bitrev, n4, n2, stride);
                 #[cfg(not(target_arch = "aarch64"))]
                 mdct_backward_pre_rotation_scalar(&input, &mut got, &trig, &bitrev, 0, n4, n2, stride);
                 let flat_g: Vec<f32> = got.iter().flat_map(|c| [c.r, c.i]).collect();

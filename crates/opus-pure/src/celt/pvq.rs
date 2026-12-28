@@ -305,7 +305,7 @@ fn count_up_to(row: &[u32; 16], i: u32) -> usize {
 
 /// How many of the 16 are not above `i`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,bmi1,popcnt")]
+#[target_feature(enable = "avx2,popcnt")]
 #[inline]
 fn count_up_to_avx2(row: &[u32; 16], i: u32) -> usize {
     use crate::x86_intrinsics::*;
@@ -1518,6 +1518,30 @@ fn exp_rotation1(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
 #[inline]
 fn exp_rotation1_scalar(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32) {
     let ms = -s;
+    if stride == 1 && len >= 2 {
+        // Every step needs a result of the one before: from a register, not from memory.
+        let x = &mut x[..len];
+        let mut a = x[0];
+        for i in 1..len {
+            let b = x[i];
+            x[i - 1] = c * a + ms * b;
+            a = c * b + s * a;
+        }
+        x[len - 1] = a;
+        let mut b = x[len - 2];
+        for i in (1..len - 1).rev() {
+            let a = x[i - 1];
+            x[i] = c * b + s * a;
+            b = c * a + ms * b;
+        }
+        x[0] = b;
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if stride >= 4 && stride <= len {
+        exp_rotation1_sse(&mut x[..len], stride, c, s);
+        return;
+    }
     for i in 0..(len - stride) {
         let x1 = x[i];
         let x2 = x[i + stride];
@@ -1532,6 +1556,34 @@ fn exp_rotation1_scalar(x: &mut [f32], len: usize, stride: usize, c: f32, s: f32
             x[i] = c * x1 + ms * x2;
         }
     }
+}
+
+/// Four steps at a time, which do not need each other's results with this stride.
+#[cfg(target_arch = "x86_64")]
+fn exp_rotation1_sse(x: &mut [f32], stride: usize, c: f32, s: f32) {
+    use std::arch::x86_64::*;
+    let len = x.len();
+    assert!((4..=len).contains(&stride));
+    let p = x.as_mut_ptr();
+    // SAFETY (of the calls): i + stride + 4 <= len.
+    let four = |i: usize| unsafe {
+        let (vc, vs) = (_mm_set1_ps(c), _mm_set1_ps(s));
+        let (x1, x2) = (_mm_loadu_ps(p.add(i)), _mm_loadu_ps(p.add(i + stride)));
+        _mm_storeu_ps(p.add(i + stride), _mm_add_ps(_mm_mul_ps(vc, x2), _mm_mul_ps(vs, x1)));
+        _mm_storeu_ps(p.add(i), _mm_sub_ps(_mm_mul_ps(vc, x1), _mm_mul_ps(vs, x2)));
+    };
+    // SAFETY (of the calls): i + stride < len.
+    let one = |i: usize| unsafe {
+        let (x1, x2) = (*p.add(i), *p.add(i + stride));
+        *p.add(i + stride) = c * x2 + s * x1;
+        *p.add(i) = c * x1 - s * x2;
+    };
+    let n = len - stride;
+    (0..n / 4).for_each(|i| four(4 * i));
+    (n / 4 * 4..n).for_each(one);
+    let n = len.saturating_sub(2 * stride);
+    (n / 4 * 4..n).rev().for_each(one);
+    (0..n / 4).rev().for_each(|i| four(4 * i));
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1578,11 +1630,19 @@ unsafe fn exp_rotation1_neon(x: &mut [f32], len: usize, stride: usize, c: f32, s
     }
 
     if len >= 2 * stride {
-        for j in (0..(len - 2 * stride)).rev() {
+        let n = len - 2 * stride;
+        for j in (n / 4 * 4..n).rev() {
             let x1 = x[j];
             let x2 = x[j + stride];
             x[j + stride] = c * x2 + s * x1;
             x[j] = c * x1 - s * x2;
+        }
+        // (without fused products, like the code for single steps)
+        for j in (0..n / 4).rev().map(|j| 4 * j) {
+            let vx1 = vld1q_f32(x.as_ptr().add(j));
+            let vx2 = vld1q_f32(x.as_ptr().add(j + stride));
+            vst1q_f32(x.as_mut_ptr().add(j + stride), vaddq_f32(vmulq_f32(vx2, vc), vmulq_f32(vx1, vs)));
+            vst1q_f32(x.as_mut_ptr().add(j), vsubq_f32(vmulq_f32(vx1, vc), vmulq_f32(vx2, vs)));
         }
     }
 }
@@ -1983,6 +2043,25 @@ const TABLE_ENDS: [u32; 15] = {
 #[cfg(test)]
 mod simd_tests {
     use super::*;
+
+    #[test]
+    fn rotations_have_the_bits_of_the_definition() {
+        for len in 2..60 {
+            for stride in 1..=len {
+                let mut a = noise(len, (len * 100 + stride) as u32);
+                let mut b = a.clone();
+                let (c, s) = (0.8f32, 0.6f32);
+                exp_rotation1_scalar(&mut a, len, stride, c, s);
+                let pair = |x: &mut [f32], i: usize| {
+                    let (x1, x2) = (x[i], x[i + stride]);
+                    (x[i + stride], x[i]) = (c * x2 + s * x1, c * x1 - s * x2);
+                };
+                (0..len - stride).for_each(|i| pair(&mut b, i));
+                (0..len.saturating_sub(2 * stride)).rev().for_each(|i| pair(&mut b, i));
+                assert!(a.iter().zip(&b).all(|(a, b)| a.to_bits() == b.to_bits()), "{len} {stride}");
+            }
+        }
+    }
 
     #[test]
     fn sparse_pulses_match_the_plain_decoder() {

@@ -1676,8 +1676,13 @@ impl OpusEncoder {
             let ch = self.channels;
             let delay = celt_delay_samples(self.sampling_rate, self.application);
             debug_assert_eq!(self.celt_delay.len(), delay * ch);
-            let timeline = |celt_delay: &[f32], c: usize, i: usize| -> f32 {
-                if i < delay { celt_delay[c * delay + i] } else { input[(i - delay) * ch + c] }
+            // `out` gets the timeline of channel `c` from `from` on.
+            let timeline = |celt_delay: &[f32], c: usize, from: usize, out: &mut [f32]| {
+                let old = delay.saturating_sub(from).min(out.len());
+                let (head, tail) = out.split_at_mut(old);
+                head.copy_from_slice(&celt_delay[c * delay + from.min(delay)..][..old]);
+                let new = input[(from + old).saturating_sub(delay) * ch..].iter().skip(c).step_by(ch);
+                tail.iter_mut().zip(new).for_each(|(o, v)| *o = *v);
             };
 
             // What CELT codes this frame: `frame_size` samples from the start of
@@ -1685,9 +1690,7 @@ impl OpusEncoder {
             if mode != OpusMode::SilkOnly {
                 self.buf_celt_input.resize(frame_size * ch, 0.0);
                 for c in 0..ch {
-                    for i in 0..frame_size {
-                        self.buf_celt_input[c * frame_size + i] = timeline(&self.celt_delay, c, i);
-                    }
+                    timeline(&self.celt_delay, c, 0, &mut self.buf_celt_input[c * frame_size..][..frame_size]);
                 }
             }
 
@@ -1700,10 +1703,8 @@ impl OpusEncoder {
             if frame_size >= prefill {
                 self.celt_prefill_tail.resize(prefill * ch, 0.0);
                 for c in 0..ch {
-                    for i in 0..prefill {
-                        self.celt_prefill_tail[c * prefill + i] =
-                            timeline(&self.celt_delay, c, frame_size - prefill + i);
-                    }
+                    let out = &mut self.celt_prefill_tail[c * prefill..][..prefill];
+                    timeline(&self.celt_delay, c, frame_size - prefill, out);
                 }
             } else {
                 self.celt_prefill_tail.clear();
@@ -1719,9 +1720,7 @@ impl OpusEncoder {
                 next.clear();
                 next.resize(delay * ch, 0.0);
                 for c in 0..ch {
-                    for i in 0..delay {
-                        next[c * delay + i] = timeline(&self.celt_delay, c, frame_size + i);
-                    }
+                    timeline(&self.celt_delay, c, frame_size, &mut next[c * delay..][..delay]);
                 }
                 self.celt_delay_next = std::mem::replace(&mut self.celt_delay, next);
             }

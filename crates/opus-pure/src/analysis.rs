@@ -93,7 +93,7 @@ fn tansig_approx(x: f32) -> f32 {
         return 0.0;
     }
     let (x, sign) = if x < 0.0 { (-x, -1.0f32) } else { (x, 1.0f32) };
-    let i = (0.5 + 25.0 * x).floor() as usize;
+    let i = (0.5 + 25.0 * x) as usize;
     let x = x - 0.04 * i as f32;
     let y = TANSIG_TABLE[i];
     let dy = 1.0 - y * y;
@@ -197,6 +197,7 @@ fn compute_gru(gru: &GruLayer, state: &mut [f32], input: &[f32]) {
 
 // ------------------------------------------------------- helpers (analysis.c)
 
+#[inline(always)]
 fn fast_atan2f(y: f32, x: f32) -> f32 {
     const CA: f32 = 0.43157974;
     const CB: f32 = 0.678_484;
@@ -204,16 +205,77 @@ fn fast_atan2f(y: f32, x: f32) -> f32 {
     const CE: f32 = std::f32::consts::PI / 2.0;
     let x2 = x * x;
     let y2 = y * y;
-    if x2 + y2 < 1e-18 {
-        return 0.0;
+    // (Selections instead of branches, so that several angles can be found at once.)
+    let steep = x2 < y2;
+    let (p, q, s) = if steep { (y2, x2, -x) } else { (x2, y2, x) };
+    let den = (p + CB * q) * (p + CC * q);
+    let v = s * y * (p + CA * q) / den + if y < 0.0 { -CE } else { CE };
+    let flat = v - if x * y < 0.0 { -CE } else { CE };
+    let v = if steep { v } else { flat };
+    if x2 + y2 < 1e-18 { 0.0 } else { v }
+}
+
+/// The nearest whole number, the even one of two, for values far below 2^23 (`rintf` is a
+/// function call where the target has no instruction for it).
+#[inline(always)]
+fn nearest(x: f32) -> f32 {
+    let big = 8388608f32.copysign(x);
+    (x + big) - big
+}
+
+/// Sums and differences of the bins of both halves of the spectrum: the two signals that went
+/// into the transform.
+struct Bins {
+    x1r: [f32; 240],
+    x1i: [f32; 240],
+    x2r: [f32; 240],
+    x2i: [f32; 240],
+}
+
+/// How far the angle of every bin is from turning evenly.
+struct Turns {
+    tonality: [f32; 240],
+    tonality2: [f32; 240],
+    noisiness: [f32; 240],
+}
+
+#[inline(always)]
+fn turns(b: &Bins, a: &mut [f32; 240], da: &mut [f32; 240], d2a: &mut [f32; 240], pi4: f32, t: &mut Turns) {
+    for i in 1..240 {
+        let angle = (0.5 / std::f64::consts::PI) as f32 * fast_atan2f(b.x1i[i], b.x1r[i]);
+        let d_angle = angle - a[i];
+        let d2_angle = d_angle - da[i];
+
+        let angle2 = (0.5 / std::f64::consts::PI) as f32 * fast_atan2f(b.x2i[i], b.x2r[i]);
+        let d_angle2 = angle2 - angle;
+        let d2_angle2 = d_angle2 - d_angle;
+
+        let mut mod1 = d2_angle - nearest(d2_angle);
+        let noise = mod1.abs();
+        mod1 *= mod1;
+        mod1 *= mod1;
+
+        let mut mod2 = d2_angle2 - nearest(d2_angle2);
+        t.noisiness[i] = noise + mod2.abs();
+        mod2 *= mod2;
+        mod2 *= mod2;
+
+        let avg_mod = 0.25 * (d2a[i] + mod1 + 2.0 * mod2);
+        // This introduces an extra delay of 2 frames in the detection.
+        t.tonality[i] = 1.0 / (1.0 + 40.0 * 16.0 * pi4 * avg_mod) - 0.015;
+        // No delay on this detection, but it's less reliable.
+        t.tonality2[i] = 1.0 / (1.0 + 40.0 * 16.0 * pi4 * mod2) - 0.015;
+
+        a[i] = angle2;
+        da[i] = d_angle2;
+        d2a[i] = mod2;
     }
-    if x2 < y2 {
-        let den = (y2 + CB * x2) * (y2 + CC * x2);
-        -x * y * (y2 + CA * x2) / den + if y < 0.0 { -CE } else { CE }
-    } else {
-        let den = (x2 + CB * y2) * (x2 + CC * y2);
-        x * y * (x2 + CA * y2) / den + if y < 0.0 { -CE } else { CE } - if x * y < 0.0 { -CE } else { CE }
-    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn turns_avx2(b: &Bins, a: &mut [f32; 240], da: &mut [f32; 240], d2a: &mut [f32; 240], pi4: f32, t: &mut Turns) {
+    turns(b, a, da, d2a, pi4, t);
 }
 
 /// silk_resampler_down2_hp (float build): 2:1 all-pass halfband with a
@@ -622,8 +684,6 @@ fn tonality_analysis(
 
     let mut fft_in = [KissCpx::new(0.0, 0.0); N];
     let mut fft_out = [KissCpx::new(0.0, 0.0); N];
-    let mut tonality = [0.0f32; 240];
-    let mut noisiness = [0.0f32; 240];
     for i in 0..N2 {
         let w = ANALYSIS_WINDOW[i];
         fft_in[i] = KissCpx::new(w * tonal.inmem[i], w * tonal.inmem[N2 + i]);
@@ -668,44 +728,25 @@ fn tonality_analysis(
         return;
     }
 
-    let a = &mut tonal.angle;
-    let da = &mut tonal.d_angle;
-    let d2a = &mut tonal.d2_angle;
-    let mut tonality2 = [0.0f32; 240];
+    let mut bins = Bins { x1r: [0.0; 240], x1i: [0.0; 240], x2r: [0.0; 240], x2i: [0.0; 240] };
     for i in 1..N2 {
-        let x1r = out[i].r + out[N - i].r;
-        let x1i = out[i].i - out[N - i].i;
-        let x2r = out[i].i + out[N - i].i;
-        let x2i = out[N - i].r - out[i].r;
-
-        let angle = (0.5 / std::f64::consts::PI) as f32 * fast_atan2f(x1i, x1r);
-        let d_angle = angle - a[i];
-        let d2_angle = d_angle - da[i];
-
-        let angle2 = (0.5 / std::f64::consts::PI) as f32 * fast_atan2f(x2i, x2r);
-        let d_angle2 = angle2 - angle;
-        let d2_angle2 = d_angle2 - d_angle;
-
-        let mut mod1 = d2_angle - d2_angle.round_ties_even();
-        noisiness[i] = mod1.abs();
-        mod1 *= mod1;
-        mod1 *= mod1;
-
-        let mut mod2 = d2_angle2 - d2_angle2.round_ties_even();
-        noisiness[i] += mod2.abs();
-        mod2 *= mod2;
-        mod2 *= mod2;
-
-        let avg_mod = 0.25 * (d2a[i] + mod1 + 2.0 * mod2);
-        // This introduces an extra delay of 2 frames in the detection.
-        tonality[i] = 1.0 / (1.0 + 40.0 * 16.0 * pi4 * avg_mod) - 0.015;
-        // No delay on this detection, but it's less reliable.
-        tonality2[i] = 1.0 / (1.0 + 40.0 * 16.0 * pi4 * mod2) - 0.015;
-
-        a[i] = angle2;
-        da[i] = d_angle2;
-        d2a[i] = mod2;
+        bins.x1r[i] = out[i].r + out[N - i].r;
+        bins.x1i[i] = out[i].i - out[N - i].i;
+        bins.x2r[i] = out[i].i + out[N - i].i;
+        bins.x2i[i] = out[N - i].r - out[i].r;
     }
+    let mut t = Turns { tonality: [0.0; 240], tonality2: [0.0; 240], noisiness: [0.0; 240] };
+    let (a, da, d2a) = (&mut tonal.angle, &mut tonal.d_angle, &mut tonal.d2_angle);
+    #[cfg(target_arch = "x86_64")]
+    if crate::celt::have_avx2_fma() {
+        // SAFETY: the processor has AVX2.
+        unsafe { turns_avx2(&bins, a, da, d2a, pi4, &mut t) };
+    } else {
+        turns(&bins, a, da, d2a, pi4, &mut t);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    turns(&bins, a, da, d2a, pi4, &mut t);
+    let Turns { mut tonality, tonality2, noisiness } = t;
     for i in 2..N2 - 1 {
         let tt = tonality2[i].min(tonality2[i - 1].max(tonality2[i + 1]));
         tonality[i] = 0.9 * tonality[i].max(tt - 0.1);
