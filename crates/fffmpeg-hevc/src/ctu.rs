@@ -2,7 +2,7 @@
 //! reconstruction as it is read.
 use crate::cabac::*;
 use crate::filter::{Filter, Lines};
-use crate::inter::Block;
+use crate::inter::{Block, NO_BLOCK};
 use crate::intra::Edges;
 use crate::pic::{Motion, Picture, Pixel, Shared};
 use crate::ps::{Layout, Pps, Sps};
@@ -159,7 +159,7 @@ impl<P: Pixel> Scratch<P> {
     pub fn new() -> Scratch<P> {
         Scratch {
             coeffs: Box::new([0; 1024]),
-            blocks: Box::new([[0; 64 * 64]; 2]),
+            blocks: Box::new([NO_BLOCK; 2]),
             edges: Box::new(Edges { left: [0; 129], top: [0; 129] }),
             lines: Lines::new(),
         }

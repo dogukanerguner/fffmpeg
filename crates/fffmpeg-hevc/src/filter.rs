@@ -130,7 +130,8 @@ impl Filter<'_> {
     /// Deblock the edges of one direction in a row of coding tree blocks.
     fn deblock<P: Pixel>(&self, planes: &[Shared<P>; 3], vertical: bool, row: usize) {
         let (s, info) = (self.sps, self.info);
-        let min = s.log2_min_cb;
+        // from 4x4 to coding blocks
+        let min = s.log2_min_cb - 2;
         let edges = if vertical { &info.edge_v } else { &info.edge_h };
         let back = if vertical { 1 } else { info.unit_w };
         let units_h = s.height / 4;
@@ -139,18 +140,27 @@ impl Filter<'_> {
         for uy in (first..end).step_by(if vertical { 1 } else { 2 }) {
             let line = &edges[uy * info.unit_w..][..info.unit_w];
             // vertical ones 8 columns
-            for ux in (0..info.unit_w).step_by(if vertical { 2 } else { 1 }) {
+            let step = if vertical { 2 } else { 1 };
+            let mut next = 0;
+            while next < line.len() {
+                let ux = next;
+                // most blocks have no edge: look at eight at a time
+                if let Some(Ok(eight)) = line.get(ux..ux + 8).map(<[u8; 8]>::try_from) {
+                    if u64::from_ne_bytes(eight) == 0 {
+                        next += 8;
+                        continue;
+                    }
+                }
+                next += step;
                 let kind = line[ux];
                 if kind == 0 {
                     continue;
                 }
                 let q = uy * info.unit_w + ux;
                 let p = q - back;
-                let cb = |u: usize| {
-                    let (x, y) = (u % info.unit_w * 4, u / info.unit_w * 4);
-                    (y >> min) * info.cb_w + (x >> min)
-                };
-                let (cp, cq) = (cb(p), cb(q));
+                let cb = |x: usize, y: usize| (y >> min) * info.cb_w + (x >> min);
+                let cq = cb(ux, uy);
+                let cp = if vertical { cb(ux - 1, uy) } else { cb(ux, uy - 1) };
                 let strength = if info.mode[cp] == MODE_INTRA || info.mode[cq] == MODE_INTRA {
                     2
                 } else if kind == 2 && (info.coded[p] || info.coded[q]) || self.differs(p, q) {
@@ -178,12 +188,10 @@ impl Filter<'_> {
                 };
                 let tc_luma = tc(qp, s.bit_depth_luma);
                 if beta > 0 {
-                    let (across, along) = if vertical { (1, s.width) } else { (s.width, 1) };
-                    let max = (1 << s.bit_depth_luma) - 1;
                     let (range, at) = window(0, x, y, 4, 4);
                     // SAFETY: rows that are not published yet.
                     let d = unsafe { planes[0].get_mut(range) };
-                    luma_edge(d, at, across, along, beta, tc_luma, keep, max);
+                    P::luma_edge(d, at, s.width, vertical, (beta, tc_luma), keep, s.bit_depth_luma as u32);
                 }
                 if strength == 2 && (if vertical { x } else { y }) % 16 == 0 {
                     let w = s.width / 2;
@@ -366,74 +374,98 @@ impl Filter<'_> {
 }
 
 /// Four samples along a luma edge; `at`: the first sample behind it.
-#[allow(clippy::too_many_arguments)]
-fn luma_edge<P: Pixel>(
+#[inline(always)]
+pub fn luma_edge<P: Pixel>(
     d: &mut [P],
     at: usize,
-    across: usize,
-    along: usize,
-    beta: i32,
-    tc: i32,
+    stride: usize,
+    vertical: bool,
+    (beta, tc): (i32, i32),
     keep: (bool, bool),
-    max: i32,
+    bit_depth: u32,
 ) {
-    let line = |d: &[P], k: usize| -> ([i32; 4], [i32; 4]) {
-        let o = at + k * along;
-        ([1, 2, 3, 4].map(|i| d[o - i * across].get()), [0, 1, 2, 3].map(|i| d[o + i * across].get()))
-    };
-    let bend = |v: &[i32; 4]| (v[2] - 2 * v[1] + v[0]).abs();
-    let ((p0, q0), (p3, q3)) = (line(d, 0), line(d, 3));
-    let (dp0, dq0, dp3, dq3) = (bend(&p0), bend(&q0), bend(&p3), bend(&q3));
+    let max = ((1 << bit_depth) - 1) as i16;
+    let (beta, tc) = (beta as i16, tc as i16);
+    // the samples by their distance: v[3], v[2].. before the edge, v[4], v[5].. behind it
+    let mut v = [[0i16; 4]; 8];
+    let from = at - if vertical { 4 } else { 4 * stride };
+    if vertical {
+        for k in 0..4 {
+            let line = &d[from + k * stride..][..8];
+            for i in 0..8 {
+                v[i][k] = line[i].wide();
+            }
+        }
+    } else {
+        for i in 0..8 {
+            let line = &d[from + i * stride..][..4];
+            for k in 0..4 {
+                v[i][k] = line[k].wide();
+            }
+        }
+    }
+    let [p3, p2, p1, p0, q0, q1, q2, q3] = v;
+    let bend = |a: &[i16; 4], b: &[i16; 4], c: &[i16; 4], k: usize| (a[k] - 2 * b[k] + c[k]).abs();
+    let (dp0, dp3) = (bend(&p2, &p1, &p0, 0), bend(&p2, &p1, &p0, 3));
+    let (dq0, dq3) = (bend(&q2, &q1, &q0, 0), bend(&q2, &q1, &q0, 3));
     if dp0 + dq0 + dp3 + dq3 >= beta {
         return;
     }
-    let flat = |p: &[i32; 4], q: &[i32; 4], dpq: i32| {
-        2 * dpq < beta >> 2
-            && (p[3] - p[0]).abs() + (q[0] - q[3]).abs() < beta >> 3
-            && (p[0] - q[0]).abs() < (5 * tc + 1) >> 1
+    let flat = |k: usize, bent: i16| {
+        2 * bent < beta >> 2
+            && (p3[k] - p0[k]).abs() + (q0[k] - q3[k]).abs() < beta >> 3
+            && (p0[k] - q0[k]).abs() < (5 * tc + 1) >> 1
     };
-    let strong = flat(&p0, &q0, dp0 + dq0) && flat(&p3, &q3, dp3 + dq3);
-    let limit = (beta + (beta >> 1)) >> 3;
-    let (more_p, more_q) = (dp0 + dp3 < limit, dq0 + dq3 < limit);
-    for k in 0..4 {
-        let (p, q) = line(d, k);
-        let o = at + k * along;
-        let (mut np, mut nq) = (p, q);
-        if strong {
-            let side = |a: &[i32; 4], b: &[i32; 4]| {
-                let c = |v: i32, old: i32| v.clamp(old - 2 * tc, old + 2 * tc);
-                [
-                    c((a[2] + 2 * a[1] + 2 * a[0] + 2 * b[0] + b[1] + 4) >> 3, a[0]),
-                    c((a[2] + a[1] + a[0] + b[0] + 2) >> 2, a[1]),
-                    c((2 * a[3] + 3 * a[2] + a[1] + a[0] + b[0] + 4) >> 3, a[2]),
-                    a[3],
-                ]
-            };
-            (np, nq) = (side(&p, &q), side(&q, &p));
-        } else {
-            let delta = (9 * (q[0] - p[0]) - 3 * (q[1] - p[1]) + 8) >> 4;
-            if delta.abs() >= tc * 10 {
-                continue;
-            }
-            let delta = delta.clamp(-tc, tc);
-            np[0] = (p[0] + delta).clamp(0, max);
-            nq[0] = (q[0] - delta).clamp(0, max);
-            let half = tc >> 1;
-            if more_p {
-                let v = ((((p[2] + p[0] + 1) >> 1) - p[1] + delta) >> 1).clamp(-half, half);
-                np[1] = (p[1] + v).clamp(0, max);
-            }
-            if more_q {
-                let v = ((((q[2] + q[0] + 1) >> 1) - q[1] - delta) >> 1).clamp(-half, half);
-                nq[1] = (q[1] + v).clamp(0, max);
+    if flat(0, dp0 + dq0) && flat(3, dp3 + dq3) {
+        let limit = |x: i16, old: i16| x.max(old - 2 * tc).min(old + 2 * tc);
+        for k in 0..4 {
+            let (p3, p2, p1, p0) = (p3[k], p2[k], p1[k], p0[k]);
+            let (q0, q1, q2, q3) = (q0[k], q1[k], q2[k], q3[k]);
+            v[3][k] = limit((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3, p0);
+            v[2][k] = limit((p2 + p1 + p0 + q0 + 2) >> 2, p1);
+            v[1][k] = limit((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3, p2);
+            v[4][k] = limit((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3, q0);
+            v[5][k] = limit((p0 + q0 + q1 + q2 + 2) >> 2, q1);
+            v[6][k] = limit((p0 + q0 + q1 + 3 * q2 + 2 * q3 + 4) >> 3, q2);
+        }
+    } else {
+        let few = (beta + (beta >> 1)) >> 3;
+        // the second sample of a side moves only where the side is smooth
+        let half = tc >> 1;
+        let half_p = if dp0 + dp3 < few { half } else { 0 };
+        let half_q = if dq0 + dq3 < few { half } else { 0 };
+        for k in 0..4 {
+            let (p2, p1, p0) = (p2[k], p1[k], p0[k]);
+            let (q0, q1, q2) = (q0[k], q1[k], q2[k]);
+            let delta = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+            let on = if delta.abs() < tc * 10 { -1i16 } else { 0 };
+            let delta = delta.max(-tc).min(tc);
+            let more_p = ((((p2 + p0 + 1) >> 1) - p1 + delta) >> 1).max(-half_p).min(half_p);
+            let more_q = ((((q2 + q0 + 1) >> 1) - q1 - delta) >> 1).max(-half_q).min(half_q);
+            v[3][k] = (p0 + (delta & on)).max(0).min(max);
+            v[4][k] = (q0 - (delta & on)).max(0).min(max);
+            v[2][k] = (p1 + (more_p & on)).max(0).min(max);
+            v[5][k] = (q1 + (more_q & on)).max(0).min(max);
+        }
+    }
+    if keep.0 {
+        (v[1], v[2], v[3]) = (p2, p1, p0);
+    }
+    if keep.1 {
+        (v[4], v[5], v[6]) = (q0, q1, q2);
+    }
+    if vertical {
+        for k in 0..4 {
+            let line = &mut d[from + k * stride..][..8];
+            for i in 1..7 {
+                line[i] = P::narrow(v[i][k]);
             }
         }
-        for i in 0..3 {
-            if !keep.0 {
-                d[o - (i + 1) * across] = P::new(np[i]);
-            }
-            if !keep.1 {
-                d[o + i * across] = P::new(nq[i]);
+    } else {
+        for i in 1..7 {
+            let line = &mut d[from + i * stride..][..4];
+            for k in 0..4 {
+                line[k] = P::narrow(v[i][k]);
             }
         }
     }

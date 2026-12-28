@@ -23,10 +23,12 @@ const CHROMA: [[i16; 4]; 8] = [
 
 /// Distance of the rows of a [`Block`].
 const ROW: usize = 64;
-/// A prediction block of up to 64x64 with 14 bits of precision.
-pub type Block = [i16; ROW * 64];
-/// Room for the rows between two passes: 64 and those the filter takes in around them.
-type Mid = [i16; ROW * 72];
+/// Rows of a prediction block.
+const ROWS: usize = 64;
+/// A prediction block of up to 64x64 with 14 bits of precision, and behind it room for the
+/// rows between two passes: 64 and those the filter takes in around them.
+pub type Block = [i16; ROW * (ROWS + 72)];
+pub const NO_BLOCK: Block = [0; ROW * (ROWS + 72)];
 /// Side of the scratch area for blocks that reach over the edge of the picture: 64 samples,
 /// the taps, and what whole vectors read on top.
 const AREA: usize = 96;
@@ -159,8 +161,8 @@ fn interpolate<P: Pixel + Sample, const N: usize>(
         (Some(f), None) => pass(&src[lead * stride..], stride, 1, size, f, shift, out),
         (None, Some(f)) => pass(&src[lead..], stride, stride, size, f, shift, out),
         (Some(fx), Some(fy)) => {
-            let mut mid: Mid = [0; ROW * 72];
-            pass(src, stride, 1, (size.0, size.1 + N - 1), fx, shift, &mut mid);
+            let (out, mid) = out.split_at_mut(ROW * ROWS);
+            pass(src, stride, 1, (size.0, size.1 + N - 1), fx, shift, mid);
             pass(&mid[..], ROW, ROW, size, fy, 6, out);
         }
     }
