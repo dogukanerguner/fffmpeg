@@ -26,9 +26,9 @@ pub mod palette;
 pub mod cadence;
 pub mod delogo;
 pub mod detect;
-mod measure;
 pub mod extra;
 pub mod lut3d;
+mod measure;
 pub mod restore;
 pub mod retime;
 #[cfg(feature = "draw")]

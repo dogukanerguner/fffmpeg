@@ -17,16 +17,13 @@ r2-hls-from-fmp4  # ours keeps the tags inside the fMP4 segments
 r2-img-tiff  # ffmpeg stores YUV in TIFF, ours RGB
 r2-rc-wav-two-audio  # ffmpeg prints more lines about its threads
 r2-ss-noacc-0_5  # -noaccurate_seek landing at the start keeps the AAC priming
-r2-ss-seek2any  # -seek2any is not implemented
 r2-ss-webm  # Opus after a seek: 48 samples less
-r2-sub-srt-out-ss  # ffmpeg does not move converted subtitles by the output `-ss`
-r2-sub-srt-ss-t  # ffmpeg ignores the input `-t` for text subtitles
+r2-sub-srt-out-ss  # on purpose: ffmpeg leaves the cues of a cut file at their old times, ours move with the picture
+r2-sub-srt-ss-t  # on purpose: ffmpeg ignores the input `-t` for text subtitles
 r2-sub-text-font-movtext  # font sizes in mov_text are not read
-r2-sub-text-tags-movtext  # italic and underline nest in another order
+r2-sub-text-tags-movtext  # ffmpeg loses the outer style of nested tags in mov_text, ours keeps both
 r2-sync-setpts-half  # atempo is another algorithm
 r2-tool-stream-size  # `-fs` stops one packet earlier
-r2-trunc-mp3-decode  # ffmpeg returns two concealed frames at the end of a cut file
-r2-trunc-packets-wav  # ffmpeg returns the odd bytes at the end of a cut file
 r3-af-afftdn  # another algorithm
 r3-af-anlmdn  # `anlmdn` is not implemented
 r3-af-asubboost  # `asubboost` is not implemented
@@ -35,7 +32,6 @@ r3-af-silenceremove-both  # ffmpeg repeats some samples of start_silence and mix
 r3-af-speechnorm  # `speechnorm` is not implemented
 r3-concat-flac  # ffmpeg writes the length of the first file only
 r3-concat-ss  # native AAC decoder: single samples off by one 16-bit step
-r3-f2-identity  # `identity` is not implemented
 r3-f2-interleave  # the file states the frame rate of the first frame, ffmpeg states none
 r3-f2-xfade-slide  # in the first frame of the transition ffmpeg takes one line from outside the picture
 r3-fx-acrusher-4  # computed in 32-bit floats: single samples off by one 16-bit step
@@ -48,16 +44,13 @@ r3-gif-pal-heck  # another palette than ffmpeg's
 r3-gif-pal-none  # another palette than ffmpeg's
 r3-gif-pal-sierra  # another palette than ffmpeg's
 r3-gif-text-free  # another palette than ffmpeg's: 27.98 dB from its GIF
-r3-ms-bitplane  # `bitplanenoise` is not implemented
+r3-ms-bitplane  # ffmpeg takes the neighbours of the first column from outside the picture
 r3-ms-drmeter  # `drmeter` is not implemented
-r3-ms-entropy  # `entropy` is not implemented
 r3-ms-replaygain  # `replaygain` is not implemented
-r3-ms-siti  # `siti` is not implemented
+r3-ms-siti  # ffmpeg prints another summary, of no frames, before it starts
 r3-so-eac3  # `eac3` is not implemented
 r3-so-g722  # `g722` is not implemented
 r3-so-sbc-no  # `sbc` is not implemented
-r3-so-tta  # `tta` is not implemented
-r3-so-voc  # `voc` is not implemented
 r3-so-wv  # `wv` is not implemented
 r3-sum-framecrc-aac  # the copy of ADTS AAC is listed without its headers, in ticks of the sample rate
 r3-sum-framecrc-gif  # ffmpeg prints the aspect ratio 1:1 as 64/64
@@ -79,6 +72,11 @@ r3-vc-vignette  # the dither is another one
 r3-vc-xbr  # `xbr` is not implemented
 r3-vx-random  # `random` is not implemented
 r3-vx-tile-nb  # ffmpeg leaves the unused cells as they are in memory, ours have the background colour
+r5-siti-gray  # gray is made limited range YUV here, full range in ffmpeg
+r5-voc-pcm_alaw-6  # ffmpeg cuts six-channel samples in its VOC reader and loses some
+r5-voc-pcm_mulaw-6  # ffmpeg cuts six-channel samples in its VOC reader and loses some
+r5-voc-pcm_s16le-6  # ffmpeg cuts six-channel samples in its VOC reader and loses some
+r5-voc-pcm_u8-6  # ffmpeg cuts six-channel samples in its VOC reader and loses some
 rc-map-missing-optional  # default audio of Matroska: Vorbis here, AC-3 in an ffmpeg without libvorbis
 thumb-image-to-webp-q  # this ffmpeg has no libwebp
 thumb-webp  # this ffmpeg has no libwebp

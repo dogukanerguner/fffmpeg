@@ -1209,6 +1209,8 @@ impl Mp4Demuxer {
         let t = &self.tracks[ri];
         let target =
             fffmpeg_core::rational::rescale_floor(ts_us, Rational::MICROS, Rational::new(1, t.timescale as i64));
+        // ffmpeg's `-seek2any` compares with decode times counted from the first sample
+        let target = if any { target + t.samples[0].dts.min(0) } else { target };
         // Last sample whose dts <= target, then walk back to a key frame presented at or before the target.
         let mut i = t.samples.partition_point(|s| s.dts <= target).saturating_sub(1);
         // B-frames: a sample decoded slightly later may still be presented before the target; that

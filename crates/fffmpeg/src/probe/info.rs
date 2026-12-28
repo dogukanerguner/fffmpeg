@@ -1038,6 +1038,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
                         info.bits_per_raw_sample = Some(p.bits_per_sample as i64);
                     }
                 }
+                CodecId::Tta => info.bits_per_raw_sample = Some(p.bits_per_sample as i64),
                 CodecId::Alac => {
                     // the depth is in the magic cookie
                     info.bits_per_raw_sample = p.extradata.get(17).filter(|b| **b > 0).map(|b| *b as i64);

@@ -59,6 +59,7 @@ hundreds of people; this project covers the common paths and is honest about the
 |---|---|---|
 | FLAC | ✓ | ✓ |
 | ALAC encoder (16 / 20 / 24 / 32 bit, up to 8 channels) | – | ✓ |
+| TTA (True Audio; 8 / 16 / 24 bit; in `.tta` files only, not in Matroska) | ✓ | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
 | H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
@@ -729,7 +730,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg's wording because scripts match them; pointer values in `[ctx @ 0x…]` are made up, and `-v debug`
   / `-v trace` print far less than ffmpeg.
 * **Seeks**: decoding an MPEG-TS file from `-ss` starts at the exact frame, where ffmpeg starts at the next
-  keyframe it finds; `-seek2any` has no effect; `-noaccurate_seek` that lands at the very start keeps the
+  keyframe it finds; `-seek2any` counts for MP4 and MOV only; `-noaccurate_seek` that lands at the very start keeps the
   priming samples of an AAC track.
 * **Audio with async**: `aresample=async=1000` stretches or squeezes without losing samples (ffmpeg drops
   some when the input and output rates are equal). A gap of more than an hour is taken as a new start.
@@ -812,7 +813,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   and `deint=interlaced` behaves like `deint=all`.
 * **`drawtext`** uses a built-in stroke font unless `fontfile=` is given; there is no text shaping, no lookup by
   font name, and its output has not been compared with ffmpeg's (the reference build has no `drawtext`).
-* **Per-frame metadata** (`lavfi.psnr.*`, `lavfi.cropdetect.*`, …) is not exported; the analysis filters only log.
+* **`siti`** and **`bitplanenoise`**: gray input counts as limited range in `siti`, and its summary is printed once (ffmpeg
+  prints one of no frames first). ffmpeg's `bitplanenoise` looks at memory outside the picture for the first column, so the
+  third decimal can differ.
 * `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.
 * **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear
   mode at any rate, float output is bit-identical to ffmpeg's and the printed statistics are the same text

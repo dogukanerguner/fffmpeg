@@ -5613,7 +5613,7 @@ fn run_plan(
                             && (o.fo.get("fs").is_some()
                                 || matches!(
                                     o.format.name,
-                                    "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv"
+                                    "framecrc" | "framemd5" | "framehash" | "matroska" | "nut" | "avi" | "flv" | "voc"
                                 )),
                         signal_range: matches!(o.format.name, "matroska" | "webm" | "tee"),
                         threads,

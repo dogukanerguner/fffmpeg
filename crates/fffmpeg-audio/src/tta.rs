@@ -309,11 +309,7 @@ fn encode_frame(planes: &[Vec<i32>], bits: u16) -> Vec<u8> {
         let mut before = 0i32;
         for (c, ch) in chans.iter_mut().enumerate() {
             let x = planes[c][i];
-            let v = if c < last {
-                planes[c + 1][i].wrapping_sub(x)
-            } else {
-                x.wrapping_sub(before / 2)
-            };
+            let v = if c < last { planes[c + 1][i].wrapping_sub(x) } else { x.wrapping_sub(before / 2) };
             before = v;
             ch.encode(v, &mut w);
         }
@@ -433,17 +429,13 @@ impl Encoder for TtaEncoder {
             (8, AudioData::U8(p)) => {
                 self.buf.iter_mut().zip(p).for_each(|(b, p)| b.extend(p.iter().map(|v| *v as i32 - 128)))
             }
-            (8, d) => self
-                .buf
-                .iter_mut()
-                .zip(&d.to_s16())
-                .for_each(|(b, p)| b.extend(p.iter().map(|v| (*v >> 8) as i32))),
+            (8, d) => {
+                self.buf.iter_mut().zip(&d.to_s16()).for_each(|(b, p)| b.extend(p.iter().map(|v| (*v >> 8) as i32)))
+            }
             (16, AudioData::S16(p)) => {
                 self.buf.iter_mut().zip(p).for_each(|(b, p)| b.extend(p.iter().map(|v| *v as i32)))
             }
-            (16, d) => {
-                self.buf.iter_mut().zip(&d.to_s16()).for_each(|(b, p)| b.extend(p.iter().map(|v| *v as i32)))
-            }
+            (16, d) => self.buf.iter_mut().zip(&d.to_s16()).for_each(|(b, p)| b.extend(p.iter().map(|v| *v as i32))),
             (_, d) => self.buf.iter_mut().zip(&d.to_s32()).for_each(|(b, p)| b.extend(p.iter().map(|v| *v >> 8))),
         }
         self.code(false);

@@ -18,10 +18,11 @@ fn row(p: &Plane, y: usize, w: usize, deep: bool) -> Vec<u16> {
     }
 }
 
-/// Component letters in plane order.
+/// Component letters in plane order. (For planar RGB, stored as G, B, R, these are the wrong
+/// names; they are what the reference prints.)
 fn letters(f: PixelFormat) -> &'static [char] {
     match f.desc().kind {
-        PixelKind::PlanarRgb => &['G', 'B', 'R'],
+        PixelKind::PlanarRgb => &['B', 'R', 'G'],
         _ => &['Y', 'U', 'V'],
     }
 }
@@ -79,14 +80,14 @@ impl VideoFilter for Entropy {
             }
             found.push((letters(frame.format)[p], entropy(&histogram, w * h, self.diff)));
         }
-        if frame.format.desc().kind == PixelKind::PlanarRgb {
-            // printed as B, R, G
-            found.rotate_left(1);
-        }
         for (c, e) in found {
             meta_set(&mut frame.metadata, &format!("lavfi.entropy.entropy.{mode}.{c}"), format!("{e:.6}"));
             let share = e / depth as f32;
-            meta_set(&mut frame.metadata, &format!("lavfi.entropy.normalized_entropy.{mode}.{c}"), format!("{share:.6}"));
+            meta_set(
+                &mut frame.metadata,
+                &format!("lavfi.entropy.normalized_entropy.{mode}.{c}"),
+                format!("{share:.6}"),
+            );
         }
         out.push(frame);
         Ok(())
@@ -110,8 +111,9 @@ struct Siti {
 
 fn deviation(v: &[f32]) -> f32 {
     let n = v.len().max(1) as f64;
-    let mean = v.iter().map(|x| *x as f64).sum::<f64>() / n;
-    (v.iter().map(|x| (*x as f64 - mean).powi(2)).sum::<f64>() / n).sqrt() as f32
+    // (the mean and the squares in single precision, as the reference has them)
+    let mean = (v.iter().map(|x| *x as f64).sum::<f64>() / n) as f32;
+    (v.iter().map(|x| ((x - mean) * (x - mean)) as f64).sum::<f64>() / n).sqrt() as f32
 }
 
 impl Siti {
@@ -196,7 +198,7 @@ impl VideoFilter for Siti {
                     v[2]
                 )
             };
-            flog::info(
+            flog::info_block(
                 "siti",
                 &format!(
                     "SITI Summary:\nTotal frames: {}\n\n{}\n\n{}",
