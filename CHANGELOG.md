@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `srt://`: rendezvous (`mode=rendezvous`), AES-GCM (`cryptomode=gcm`), several receivers at once from one listener
+  (`max_callers`); `sndbuf` and `lossmaxttl` do what they say; everything arrives before a sender hangs up, however
+  much the network loses.
+- Transcoding files needs less memory (10–20 % on four-core servers with libx264): the queues of pictures between the stages
+  start short and only grow when a stage runs late, and the H.264 decoder keeps a smaller lead while the encoder has
+  pictures waiting.
+
 ## 0.5.0 — 2026-12-28
 
 - `libfffh264` is faster from `veryfast` to `medium`: motion search kernels that compare several positions at once,
@@ -15,12 +24,10 @@
   -attempt_recovery 1 …`), which is new, also for the outputs of `tee` (`use_fifo`, `fifo_options`).
   `-reconnect 1` retries network errors without end, but stops with an error when the server refuses the stream:
   at once for wrong credentials or an unknown application, after five refusals in a row when the server only hangs up.
-- **`srt://` input and output**, caller, listener and rendezvous, in pure Rust: retransmission, latency, passphrase
-  with AES-128 to 256 (counter mode or GCM) and key changes, stream ids, ffmpeg's options; a listener can serve several
-  receivers at once (`max_callers`). No bonding, FEC or file mode (see the README).
+- **`srt://` input and output**, caller and listener, in pure Rust: retransmission, latency, passphrase with AES-128 to
+  256 and key changes, stream ids, ffmpeg's options. No rendezvous mode, bonding, FEC or file mode (see the README).
 - `rtmp://user:password@host/…`: the `adobe` and `llnw` authentication schemes.
-- Transcoding H.264 needs less memory: planes are recycled between decoder and encoder, fewer pictures wait between the
-  stages, and the decoder keeps a smaller lead while the encoder has pictures waiting. Live streams (`rtmp(s)://`
+- Transcoding H.264 needs less memory: planes are recycled between decoder and encoder. Live streams (`rtmp(s)://`
   outputs, `-re`) also keep fewer pictures in queues, and decode on half of the cores when the pictures go straight
   to libx264.
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at

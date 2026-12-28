@@ -291,6 +291,8 @@ fn silent(e: &io::Error) -> bool {
     use io::ErrorKind::*;
     // (nobody listens there yet: the caller asks again until its time is over)
     matches!(e.kind(), WouldBlock | TimedOut | Interrupted | ConnectionReset | ConnectionRefused)
+        // Windows' other word for a timeout, after a packet that found nobody ("I/O pending")
+        || cfg!(windows) && e.raw_os_error() == Some(997)
 }
 
 /// The handshake in a packet for `own_id`, or in a request for a connection (0).
