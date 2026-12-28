@@ -28,6 +28,8 @@ J = [("opus51", ["-i", p("music51.opus")] + null), ("opus51 wav", ["-i", p("musi
      ("opusenc", ["-i", p("music.wav"), "-c:a", "libopus", "-b:a", "96k"] + null),
      ("flac dec", ["-i", p("music.flac")] + null), ("eq comp", ["-i", p("music.wav"), "-af", "equalizer=f=1000:t=q:w=1:g=3,acompressor"] + null)]
 for label, c in clips[:1]:
+    J.append(("png crowd", ["-i", c, "-an", "-frames:v", "40", "-c:v", "png"] + null))
+    J.append(("gif crowd", ["-i", c, "-an", "-frames:v", "100", "-vf", "scale=480:-2", p("o.gif")]))
     J.append(("h264 crowd", ["-i", c, "-an"] + null))
     J.append(("transcode crowd", ["-i", c, "-an", "-c:v", "libx264", "-preset", "ultrafast"] + null))
 want = re.compile(os.environ.get("JOBS") or ".")
