@@ -393,8 +393,11 @@ impl VideoFilter for Deflicker {
     fn filter(&mut self, frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let (w, h) = dims(&frame, 0);
         let luma = &frame.planes[0];
-        let sum: u64 =
-            by_depth!(frame.format, T => (0..h).flat_map(|y| T::line(luma, y, w)).map(|v| v.get() as u64).sum());
+        let sum: u64 = by_depth!(frame.format, T => (0..h)
+                // (32 bits hold the sum of so many samples, and add faster)
+                .flat_map(|y| T::line(luma, y, w).chunks(4096))
+                .map(|c| c.iter().map(|v| v.get() as u32).sum::<u32>() as u64)
+                .sum());
         self.queue.push_back((frame, sum as f32 / (w * h) as f32));
         if self.queue.len() == self.size {
             self.emit(out);
@@ -568,35 +571,37 @@ struct Vibrance {
     luma: [f32; 3],
 }
 
+impl Vibrance {
+    /// `DEEP`: more than eight bits, which are rounded down.
+    #[inline(always)]
+    fn change<const DEEP: bool>(&self, c: [f32; 3], max: f32) -> [f32; 3] {
+        let (amount, luma) = (self.amount, self.luma);
+        let c = c.map(|v| v / max);
+        let sat = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+        let l = c[0] * luma[0] + c[1] * luma[1] + c[2] * luma[2];
+        std::array::from_fn(|i| {
+            let a = amount[i];
+            let k = 1.0 + a * (1.0 + a.signum() * sat);
+            let v = (l + (c[i] - l) * k) * max;
+            let v = if DEEP { v.trunc() } else { v.round_ties_even() };
+            v.clamp(0.0, max)
+        })
+    }
+}
+
 impl VideoFilter for Vibrance {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
         Some(crate::common::fmts(&[GBR8, GBR_DEEP]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
-        let (amount, luma) = (self.amount, self.luma);
         let max = peak(frame.format) as f32;
-        let change = |c: [i32; 3]| -> [i32; 3] {
-            let c = c.map(|v| v as f32 / max);
-            let sat = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
-            let l = c[0] * luma[0] + c[1] * luma[1] + c[2] * luma[2];
-            std::array::from_fn(|i| {
-                let a = amount[i];
-                let k = 1.0 + a * (1.0 + a.signum() * sat);
-                {
-                    let v = (l + (c[i] - l) * k) * max;
-                    // (more than eight bits are rounded down)
-                    let v = if max > 255.0 { v.trunc() } else { v.round_ties_even() };
-                    v.clamp(0.0, max) as i32
-                }
-            })
-        };
         if max > 255.0 {
             crate::colour::map_rgb_deep(&mut frame, |c| {
-                let v = change([c[0], c[1], c[2]]);
+                let v = self.change::<true>([c[0], c[1], c[2]].map(|v| v as f32), max).map(|v| v as i32);
                 [v[0], v[1], v[2], c[3]]
             });
         } else {
-            map_rgb(&mut frame, |c| change(c.map(i32::from)).map(|v| v as u8));
+            map_rgb(&mut frame, |c| self.change::<false>(c.map(f32::from), 255.0).map(|v| v as u8));
         }
         out.push(frame);
         Ok(())

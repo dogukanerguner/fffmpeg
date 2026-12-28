@@ -458,7 +458,7 @@ fn changes_depth(src: PixelFormat, dst: PixelFormat) -> bool {
     s.kind == d.kind
         && (s.kind == PixelKind::PlanarYuv || (s.kind == PixelKind::Gray && !s.alpha && !d.alpha))
         && (s.log2_cw, s.log2_ch) == (d.log2_cw, d.log2_ch)
-        && (s.planes == d.planes || s.planes > d.planes || d.depth == 8 || s.depth > d.depth)
+        && (s.planes >= d.planes || d.depth == 8 || s.depth > d.depth)
         && s.depth != d.depth
         && (s.depth.max(d.depth) < 16 || s.depth > d.depth)
 }
