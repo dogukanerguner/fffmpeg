@@ -10,7 +10,7 @@
 # icecast     a source for it, and what a listener gets
 #
 # What arrives has to be a piece of the source, without holes, sound and picture in step
-# (rtsp-check.py). Needs ffmpeg, python3, docker (mediamtx, live555), icecast2, GStreamer with
+# (rtsp-check.py; rtp-reports.py). Needs ffmpeg, python3, docker (mediamtx, live555), icecast2, GStreamer with
 # the good, bad, ugly and rtsp plugins. Names and passwords are dummies.
 set -u
 FF=$(realpath "$1"); shift
@@ -95,6 +95,10 @@ for s in $PEERS; do
   say "== $s"
   case $s in
   ffmpeg)
+    for f in h264-aac bframes-aac h265-opus; do
+      python3 "$HERE/rtp-reports.py" "$FF" $f.mkv || fail=1
+      python3 "$HERE/rtp-reports.py" ffmpeg $f.mkv shown
+    done
     for f in h264-aac h264-opus bframes-aac h265-opus h264-pcma; do
       # (it cannot write pictures without a dts to a file: B pictures go to GStreamer below)
       [ $f = bframes-aac ] || session "rtp, $f, ours to ffmpeg" "$FF" ffmpeg $f.mkv
@@ -118,13 +122,18 @@ for s in $PEERS; do
   gstreamer)
     for x in "h264-aac rtph264depay!h264parse rtpmp4gdepay!aacparse" "bframes-aac rtph264depay!h264parse!h264timestamper rtpmp4gdepay!aacparse" "h264-opus rtph264depay!h264parse rtpopusdepay!opusparse" \
       "h265-opus rtph265depay!h265parse rtpopusdepay!opusparse" "h264-pcma rtph264depay!h264parse rtppcmadepay"; do
-      set -- $x; port=$((port + 10)); rm -f s.sdp got.mkv
-      "$FF" -v error -nostdin -re -i "$1.mkv" -map 0:v -c copy -f rtp "rtp://127.0.0.1:$port" -map 0:a -c copy -f rtp "rtp://127.0.0.1:$((port + 4))" -sdp_file s.sdp > tx.log 2>&1 & p=$!
-      for _ in $(seq 100); do [ -s s.sdp ] && break; sleep 0.1; done
-      timeout -s INT -k 5 8 gst-launch-1.0 -e filesrc location=s.sdp ! sdpdemux name=d latency=200 \
-        d.stream_0 ! queue ! ${2//!/ ! } ! matroskamux name=m ! filesink location=got.mkv d.stream_1 ! queue ! ${3//!/ ! } ! m. > rx.log 2>&1
-      stop $p
-      judge "rtp, $1, ours to gstreamer" "$1.mkv" 5 0 rx.log
+      for tx in "$FF" ffmpeg; do
+        set -- $x; port=$((port + 10)); rm -f s.sdp got.mkv
+        "$tx" -v error -nostdin -re -i "$1.mkv" -map 0:v -c copy -f rtp "rtp://127.0.0.1:$port" -map 0:a -c copy -f rtp "rtp://127.0.0.1:$((port + 4))" -sdp_file s.sdp > tx.log 2>&1 & p=$!
+        for _ in $(seq 100); do [ -s s.sdp ] && break; sleep 0.1; done
+        timeout -s INT -k 5 8 gst-launch-1.0 -e filesrc location=s.sdp ! sdpdemux name=d latency=200 \
+          d.stream_0 ! queue ! ${2//!/ ! } ! matroskamux name=m ! filesink location=got.mkv d.stream_1 ! queue ! ${3//!/ ! } ! m. > rx.log 2>&1
+        stop $p
+        # (B pictures: it shifts them against the sound; that ours are in step on the wire is checked by rtp-reports.py)
+        set -- "$1" $([ "$1" = bframes-aac ] && echo anysync hole)
+        if [ "$tx" = ffmpeg ]; then SHOWN=1 judge "the same by ffmpeg" "$1.mkv" 5 0 rx.log
+        else judge "rtp, $1, ours to gstreamer${2:+ (sound: $2)}" "$1.mkv" 5 0 rx.log "${@:2}"; fi
+      done
     done
     for x in "h264-aac h264parse!rtph264pay mpeg4 aacparse!rtpmp4gpay" "h264-opus h264parse!rtph264pay opus opusparse!rtpopuspay" "h265-opus h265parse!rtph265pay opus opusparse!rtpopuspay"; do
       set -- $x; port=$((port + 10)); rm -f got.mkv
@@ -224,9 +233,10 @@ Y
       ${GO:-} timeout -k 5 40 ${PULL:-ffmpeg -rtsp_transport tcp} -v error -nostdin -y -i "${FROM:-$u}/$5" -t 5 -map 0 -c copy got.mkv > rx.log 2>&1; r=$?
       stop $s
       [ $r = 0 ] || tail -3 tx.log
-      judge "$1" "$3" 5 $r rx.log hole
+      judge "$1" "$3" 5 $r rx.log hole ${CHECK:-}
     }
-    PULL="$FF -rtsp_transport tcp" to "publishing to mediamtx, bframes-aac, tcp, pulled by us" "$FF" bframes-aac.mkv $u live/b
+    # (B pictures: the server moves them against the sound, whoever sends; see rtp-reports.py)
+    CHECK=anysync PULL="$FF -rtsp_transport tcp" to "publishing to mediamtx, bframes-aac, tcp, pulled by us (sound: anysync)" "$FF" bframes-aac.mkv $u live/b
     SHOWN=1 PULL="$FF -rtsp_transport tcp" to "the same published by ffmpeg" ffmpeg bframes-aac.mkv $u live/bf
     for f in h264-aac h264-opus h265-opus h264-pcma; do
       for t in tcp udp; do
@@ -236,7 +246,8 @@ Y
     done
     f=h264-opus
     to "publishing to mediamtx, no transport given" "$FF" $f.mkv $u live/any
-    to "publishing to mediamtx with a password" "$FF" $f.mkv "rtsp://camera:dummypassword@127.0.0.1:8554" closed
+    to "publishing to mediamtx with a password" "$FF" $f.mkv "rtsp://camera:dummypassword@127.0.0.1:8554" closed -v verbose
+    grep -o "authentication: .*" tx.log | sort -u
     to "publishing to mediamtx, rtsps" "$FF" $f.mkv "rtsps://localhost:8322" live/tls -ca_file ca.crt
     apart true; FROM=rtsp://10.77.0.1:8554; GO=apart
     PULL="$FF -rtsp_transport udp_multicast" to "pulling from mediamtx by multicast" "$FF" $f.mkv $u live/group

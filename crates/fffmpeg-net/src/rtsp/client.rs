@@ -105,6 +105,14 @@ pub enum Challenge {
 }
 
 impl Challenge {
+    fn name(&self) -> &'static str {
+        match self {
+            Challenge::Basic => "Basic",
+            Challenge::Digest { sha: false, .. } => "Digest, MD5",
+            Challenge::Digest { sha: true, .. } => "Digest, SHA-256",
+        }
+    }
+
     /// The best of the `WWW-Authenticate` headers.
     fn choose<'a>(headers: impl Iterator<Item = &'a str>) -> Option<Challenge> {
         let mut found: Option<Challenge> = None;
@@ -508,6 +516,9 @@ impl Client {
     fn learn(&mut self, a: &Answer) {
         let headers = a.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("WWW-Authenticate"));
         self.challenge = Challenge::choose(headers.map(|(_, v)| v.as_str()));
+        if let Some(c) = &self.challenge {
+            verbose!("rtsp: authentication: {}", c.name());
+        }
         self.count = 0;
     }
 

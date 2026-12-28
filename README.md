@@ -316,7 +316,18 @@ fffmpeg -i s.sdp -c copy out.mp4
 * `.sdp` inputs end with an error after 10 seconds of silence (`-listen_timeout` in seconds), or when the sender says
   goodbye.
 
-@CHECKED@
+Checked in CI against other implementations, over UDP and TCP: that pictures and audio packets are those of the source,
+without gaps, and sound and picture as far apart as there.
+
+* Inputs (`scripts/rtsp-servers.sh`): MediaMTX, GStreamer's RTSP server, live555 and ffmpeg's packets.
+* `rtp://` with `.sdp` files (`scripts/rtp-servers.sh`), sending and receiving: ffmpeg and GStreamer. Publishing: to
+  MediaMTX (also `rtsps://`, with a password, over a restart with `-reconnect 1`) and to ffmpeg as the listener.
+  Listening: to ffmpeg and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555. Multicast:
+  GStreamer's server and MediaMTX.
+* H.264 with B pictures: MediaMTX and GStreamer as receivers move them about 0.13 s against the sound, although they
+  leave here in step (`scripts/rtp-reports.py` reads that off the wire). MediaMTX does so with ffmpeg as the sender, too.
+  `-bf 0` avoids it.
+* Not checked against another implementation: IPv6, redirections, tunnels through HTTPS, `-reconnect 1` over UDP.
 
 **Missing**: SRTP, serving players (RTSP output listens to nobody), seeking, MP4A-LATM and other payload formats. These
 are refused with an error or left out with a warning.
@@ -325,7 +336,8 @@ are refused with an error or left out with a warning.
 
 `-f mp3 icecast://source:password@host:8000/live.mp3`, and `ogg`, `adts` and other formats without a length:
 `content_type` (default: by the ending of the mountpoint, or `audio/mpeg`), `ice_name`, `ice_description`, `ice_genre`,
-`ice_url`, `ice_public`, `password`, `legacy_icecast`, `tls`, `user_agent`. @ICE@
+`ice_url`, `ice_public`, `password`, `legacy_icecast`, `tls`, `user_agent`. Checked in CI against Icecast 2 with MP3, Opus
+and AAC; `tls` is not.
 
 #### Sockets (`tcp://`, `unix:`)
 
