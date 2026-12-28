@@ -1,4 +1,5 @@
 //! PNG decoder / encoder (ISO/IEC 15948) and the APNG frame compositor.
+use crate::deflate::literal_bits;
 use crate::util::{check_dims, stamp, ImageDecoder, ImageEncoder};
 use crate::zlib::{adler32, adler32_combine, crc32, crc32_update, inflate_band, inflate_zlib, zlib_header, Deflater};
 use fffmpeg_core::pixconv;
@@ -958,9 +959,7 @@ fn choose_strategy(state: &mut BandState, level: u8) -> Strategy {
         state.sample.clear();
         state.lz.compress(probe, true, &mut state.sample);
         let lz = state.sample.len();
-        state.sample.clear();
-        state.huff.compress(probe, true, &mut state.sample);
-        let huff = state.sample.len();
+        let huff = (literal_bits(probe) / 8) as usize;
         if lz * 10 < huff * 8 {
             // part of the band is clearly repetitive
             return Strategy::Lz;

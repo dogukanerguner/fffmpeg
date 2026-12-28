@@ -1,15 +1,18 @@
-//! The two kernels of this crate that use CPU specific instructions, each with a
+//! The kernels of this crate that use CPU specific instructions, each with a
 //! portable twin that produces the same result:
 //!
 //! * CRC-32 with the ARMv8 CRC instructions, or by carry-less multiplication
 //!   (PCLMULQDQ, selected at run time) on x86-64;
-//! * PNG Paeth reconstruction of several rows at once with NEON or SSE2.
+//! * PNG Paeth reconstruction of several rows at once with NEON or SSE2;
+//! * the search for the nearest palette entry with NEON or AVX2 (selected at run time).
 //!
 //! This is the only module of the crate that contains `unsafe` code. Every `unsafe`
 //! block only executes instructions of a target feature that the `cfg` guarding it
 //! proves to be statically enabled, or that was detected on the running CPU; all memory
 //! access goes through bounds checked slices.
 #![allow(unsafe_code)]
+
+use crate::quant::Channels;
 
 /// [`filter_row_portable`](crate::png::filter_row_portable) compiled for the
 /// instruction set of `tier` (capped at what the running CPU supports). The filters and
@@ -78,6 +81,94 @@ pub(crate) fn crc32_update(crc: u32, data: &[u8]) -> Option<u32> {
     {
         let _ = (crc, data);
         None
+    }
+}
+
+/// The palette entry closest to every colour of `of`, as `quant::nearest_one` finds it, sixteen
+/// or eight entries at a time. `false`: there is no fast way here.
+pub(crate) fn nearest(channels: &Channels, of: &[[i32; 3]], out: &mut Vec<u16>) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if fffmpeg_core::cpu::tier() >= fffmpeg_core::cpu::Tier::Avx2 {
+        // SAFETY: the processor has AVX2.
+        unsafe { nearest_avx2(channels, of, out) };
+        return true;
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        nearest_neon(channels, of, out);
+        return true;
+    }
+    #[allow(unreachable_code)]
+    {
+        let _ = (channels, of, out);
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn nearest_avx2(channels: &Channels, of: &[[i32; 3]], out: &mut Vec<u16>) {
+    use core::arch::x86_64::*;
+    // SAFETY: 32 bytes.
+    let load = |a: &[i16; 16]| unsafe { _mm256_loadu_si256(a.as_ptr().cast()) };
+    let [pr, pg, pb] = channels.rgb.each_ref().map(|c| c.as_chunks::<16>().0);
+    let groups = channels.n.div_ceil(16);
+    let (weights, zero) = (_mm256_set1_epi32(5 << 16 | 3), _mm256_setzero_si256());
+    // (`unpack` leaves the lanes where they are)
+    let low = _mm256_setr_epi32(0, 1, 2, 3, 8, 9, 10, 11);
+    let high = _mm256_setr_epi32(4, 5, 6, 7, 12, 13, 14, 15);
+    out.extend(of.iter().map(|&[r, g, b]| {
+        let [r, g, b] = [r, g, b].map(|v| _mm256_set1_epi16(v as i16));
+        let mut best = _mm256_set1_epi32(i32::MAX);
+        let mut first = zero;
+        for ((pr, pg), pb) in pr.iter().zip(pg).zip(pb).take(groups) {
+            let (dr, dg) = (_mm256_sub_epi16(r, load(pr)), _mm256_sub_epi16(g, load(pg)));
+            let db = _mm256_sub_epi16(b, load(pb));
+            for (rg, b0, index) in [
+                (_mm256_unpacklo_epi16(dr, dg), _mm256_unpacklo_epi16(db, zero), low),
+                (_mm256_unpackhi_epi16(dr, dg), _mm256_unpackhi_epi16(db, zero), high),
+            ] {
+                let d = _mm256_madd_epi16(rg, _mm256_mullo_epi16(rg, weights));
+                let e = _mm256_madd_epi16(b0, _mm256_add_epi16(b0, b0));
+                let key = _mm256_or_si256(_mm256_slli_epi32::<8>(_mm256_add_epi32(d, e)), index);
+                best = _mm256_min_epi32(best, _mm256_add_epi32(key, first));
+            }
+            first = _mm256_add_epi32(first, _mm256_set1_epi32(16));
+        }
+        let best = _mm_min_epi32(_mm256_castsi256_si128(best), _mm256_extracti128_si256::<1>(best));
+        let best = _mm_min_epi32(best, _mm_shuffle_epi32::<0b01_00_11_10>(best));
+        let best = _mm_min_epi32(best, _mm_shuffle_epi32::<0b10_11_00_01>(best));
+        (_mm_cvtsi128_si32(best) & 0xff) as u16
+    }));
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn nearest_neon(channels: &Channels, of: &[[i32; 3]], out: &mut Vec<u16>) {
+    use core::arch::aarch64::*;
+    let [pr, pg, pb] = channels.rgb.each_ref().map(|c| c.as_chunks::<8>().0);
+    let groups = channels.n.div_ceil(8);
+    // SAFETY: NEON is always there, and every load has eight or four values.
+    unsafe {
+        let start = vld1q_u32([0, 1, 2, 3].as_ptr());
+        out.extend(of.iter().map(|&[r, g, b]| {
+            let [r, g, b] = [r, g, b].map(|v| vdupq_n_s16(v as i16));
+            let (mut best0, mut best1) = (vdupq_n_u32(u32::MAX), vdupq_n_u32(u32::MAX));
+            let (mut low, mut high) = (start, vaddq_u32(start, vdupq_n_u32(4)));
+            for ((pr, pg), pb) in pr.iter().zip(pg).zip(pb).take(groups) {
+                let dr = vsubq_s16(r, vld1q_s16(pr.as_ptr()));
+                let dg = vsubq_s16(g, vld1q_s16(pg.as_ptr()));
+                let db = vsubq_s16(b, vld1q_s16(pb.as_ptr()));
+                let (r3, g5, b2) = (vmulq_n_s16(dr, 3), vmulq_n_s16(dg, 5), vaddq_s16(db, db));
+                let d0 = vmull_s16(vget_low_s16(dr), vget_low_s16(r3));
+                let d0 = vmlal_s16(d0, vget_low_s16(dg), vget_low_s16(g5));
+                let d0 = vmlal_s16(d0, vget_low_s16(db), vget_low_s16(b2));
+                let d1 = vmlal_high_s16(vmlal_high_s16(vmull_high_s16(dr, r3), dg, g5), db, b2);
+                best0 = vminq_u32(best0, vsliq_n_u32::<8>(low, vreinterpretq_u32_s32(d0)));
+                best1 = vminq_u32(best1, vsliq_n_u32::<8>(high, vreinterpretq_u32_s32(d1)));
+                (low, high) = (vaddq_u32(low, vdupq_n_u32(8)), vaddq_u32(high, vdupq_n_u32(8)));
+            }
+            (vminvq_u32(vminq_u32(best0, best1)) & 0xff) as u16
+        }));
     }
 }
 
