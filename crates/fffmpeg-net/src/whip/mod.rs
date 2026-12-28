@@ -29,7 +29,9 @@ use crate::log::{verbose, warning};
 use crate::rtsp::pack::Packer;
 use crate::rtsp::send::{Clock, Flags, Sending};
 use crate::url;
-use fffmpeg_core::{force_key, redact, CodecId, Error, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream};
+use fffmpeg_core::{
+    force_key, redact, CodecId, Error, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream,
+};
 use ice::{Login, Out};
 use session::{Ends, Session};
 use std::io::{self, Read};
@@ -42,6 +44,8 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(10);
 /// At the end, for what is still missing at the server.
 const LINGER: Duration = Duration::from_millis(200);
+/// So many packets go out at once, then there is a pause of a millisecond.
+const BURST: usize = 16;
 const AUDIO: u8 = 111;
 const VIDEO: u8 = 106;
 
@@ -119,7 +123,11 @@ impl Port {
     }
 
     fn send(&self, all: &Out) {
-        for (to, data) in all {
+        for (i, (to, data)) in all.iter().enumerate() {
+            // A key picture is a burst that not every buffer on the way has room for.
+            if i > 0 && i % BURST == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let to = match (to, self.six) {
                 (SocketAddr::V4(a), true) => SocketAddr::from((a.ip().to_ipv6_mapped(), a.port())),
                 _ => *to,
@@ -201,6 +209,11 @@ impl Connection {
         if self.thread.is_some() && self.shared.session().failure().is_none() {
             std::thread::sleep(LINGER);
         }
+        if let Some(r) = self.resource.take() {
+            if let Err(e) = self.client.request(&r, &self.origin, "DELETE", &[], None) {
+                verbose!("whip: could not end the session: {e}");
+            }
+        }
         let mut out = Out::new();
         let resent = {
             let mut s = self.shared.session();
@@ -212,11 +225,6 @@ impl Connection {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
             verbose!("whip: {resent} packets were sent again");
-        }
-        if let Some(r) = self.resource.take() {
-            if let Err(e) = self.client.request(&r, &self.origin, "DELETE", &[], None) {
-                verbose!("whip: could not end the session: {e}");
-            }
         }
     }
 }
@@ -303,11 +311,19 @@ fn local_address(target: &str) -> Option<std::net::IpAddr> {
     let (host, port) = target.rsplit_once(':').and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
     let to = crate::udp::resolve("whip", host, port).ok()?;
-    let any: SocketAddr =
-        if to.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
-    let s = UdpSocket::bind(any).ok()?;
-    s.connect(to).ok()?;
-    s.local_addr().ok().map(|a| a.ip().to_canonical())
+    let towards = |to: SocketAddr| {
+        let any: SocketAddr =
+            if to.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+        let s = UdpSocket::bind(any).ok()?;
+        s.connect(to).ok()?;
+        s.local_addr().ok().map(|a| a.ip().to_canonical())
+    };
+    // 127.0.0.1 must not be a candidate (RFC 8445, 5.1.1.1): a server on this machine gets
+    // the address that the world would see. (Nothing is sent to that example address.)
+    towards(to)
+        .filter(|a| !a.is_loopback())
+        .or_else(|| towards((Ipv4Addr::new(192, 0, 2, 1), 9).into()))
+        .filter(|a| !a.is_loopback() && !a.is_unspecified())
 }
 
 /// `host:port` of a URL.
@@ -400,10 +416,17 @@ impl Whip {
         }
         for (t, s) in offered.iter().zip(&a.sections) {
             if !s.accepted || !s.payloads.contains(&t.payload) {
-                return Err(trouble(io::ErrorKind::Other, format!("the server does not take {} ({})", t.map, t.format)));
+                let hint = if t.video && !t.format.contains("id=42") { "; -profile:v baseline may help" } else { "" };
+                let what = format!("the server does not take {} ({}){hint}", t.map, t.format);
+                return Err(trouble(io::ErrorKind::Other, what));
             }
         }
-        verbose!("whip: {} at {:?}, setup:{}", if c.resource.is_some() { "session" } else { "server" }, a.candidates, a.setup);
+        verbose!(
+            "whip: {} at {:?}, setup:{}",
+            if c.resource.is_some() { "session" } else { "server" },
+            a.candidates,
+            a.setup
+        );
 
         let (begun, shared) = (Instant::now(), c.shared.clone());
         c.thread = Some(std::thread::Builder::new().name("whip".into()).spawn(move || shared.listen())?);

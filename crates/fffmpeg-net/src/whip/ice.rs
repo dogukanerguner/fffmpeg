@@ -41,9 +41,8 @@ pub fn random<const N: usize>() -> [u8; N] {
 }
 
 fn crc32(b: &[u8]) -> u32 {
-    !b.iter().fold(!0u32, |c, b| {
-        (0..8).fold(c ^ *b as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 })
-    })
+    !b.iter()
+        .fold(!0u32, |c, b| (0..8).fold(c ^ *b as u32, |c, _| if c & 1 != 0 { c >> 1 ^ 0xedb8_8320 } else { c >> 1 }))
 }
 
 struct Writer(Vec<u8>);
@@ -100,8 +99,12 @@ impl<'a> Message<'a> {
         if b[0] & 0xc0 != 0 || b.len() != len + 20 || len % 4 != 0 || b[4..8] != COOKIE.to_be_bytes() {
             return None;
         }
-        let mut m =
-            Message { kind: u16::from_be_bytes([b[0], b[1]]), id: *b[8..].first_chunk()?, attributes: vec![], signed: None };
+        let mut m = Message {
+            kind: u16::from_be_bytes([b[0], b[1]]),
+            id: *b[8..].first_chunk()?,
+            attributes: vec![],
+            signed: None,
+        };
         let mut at = 20;
         while at < b.len() {
             let kind = u16::from_be_bytes([b[at], b[at + 1]]);

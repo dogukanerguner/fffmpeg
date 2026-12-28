@@ -225,10 +225,9 @@ impl Session {
                     return;
                 }
                 Output::PeerCert(der) => {
-                    self.trusted = self
-                        .fingerprints
-                        .iter()
-                        .any(|(hash, value)| cert::fingerprint(hash, der).is_some_and(|f| f.eq_ignore_ascii_case(value)));
+                    self.trusted = self.fingerprints.iter().any(|(hash, value)| {
+                        cert::fingerprint(hash, der).is_some_and(|f| f.eq_ignore_ascii_case(value))
+                    });
                     if !self.trusted {
                         trouble = Some(String::from("the certificate is not the one that the server has announced"));
                     }
@@ -274,11 +273,7 @@ impl Session {
         if t.history.len() >= self.keep {
             t.history.pop_front();
         }
-        t.history.push_back(Sent {
-            seq: u16::from_be_bytes([packet[2], packet[3]]),
-            data: data.clone(),
-            again: None,
-        });
+        t.history.push_back(Sent { seq: u16::from_be_bytes([packet[2], packet[3]]), data: data.clone(), again: None });
         out.push((to, data));
     }
 
@@ -299,7 +294,8 @@ impl Session {
                 (205, 1) if one.len() >= 12 => {
                     let ssrc = u32::from_be_bytes([one[8], one[9], one[10], one[11]]);
                     for lost in one[12..].chunks_exact(4) {
-                        let (seq, more) = (u16::from_be_bytes([lost[0], lost[1]]), u16::from_be_bytes([lost[2], lost[3]]));
+                        let (seq, more) =
+                            (u16::from_be_bytes([lost[0], lost[1]]), u16::from_be_bytes([lost[2], lost[3]]));
                         self.again(ssrc, seq, now, out);
                         for i in (0..16).filter(|i| more >> i & 1 != 0) {
                             self.again(ssrc, seq.wrapping_add(i + 1), now, out);
@@ -353,7 +349,10 @@ mod tests {
         let print = |c: &DtlsCertificate| {
             let c = if wrong { &b"another"[..] } else { &c.certificate };
             // (hashes that nobody knows are passed over)
-            vec![("md2".into(), "00".into()), ("SHA-256".into(), cert::fingerprint("sha-256", c).unwrap().to_lowercase())]
+            vec![
+                ("md2".into(), "00".into()),
+                ("SHA-256".into(), cert::fingerprint("sha-256", c).unwrap().to_lowercase()),
+            ]
         };
         let (pa, pb): (SocketAddr, SocketAddr) = ("10.0.0.1:1000".parse().unwrap(), "10.0.0.2:2000".parse().unwrap());
         let side = |own: &Login, peer: &Login, candidates, fingerprints, client, c, at| Side {
@@ -452,7 +451,8 @@ mod tests {
     fn wishes_of_the_server() {
         let (mut a, mut b, mut now) = two(false, false);
         run(&mut a, &mut b, &mut now, 1000, &mut || false);
-        let packet = |seq: u16| [&[0x80, 106][..], &seq.to_be_bytes(), &[0, 0, 0, 1, 0, 0, 0, 7], &[seq as u8; 50]].concat();
+        let packet =
+            |seq: u16| [&[0x80, 106][..], &seq.to_be_bytes(), &[0, 0, 0, 1, 0, 0, 0, 7], &[seq as u8; 50]].concat();
         let mut sent = Out::new();
         // over the end of the numbers
         (0..100u16).for_each(|i| a.s.send(false, &packet(65_500u16.wrapping_add(i)), &mut sent));

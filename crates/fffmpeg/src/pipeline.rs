@@ -13,6 +13,7 @@ use crate::graph::Graph;
 use crate::timing::{DecodeClock, SampleClock};
 use crate::{log_error, log_info, log_verbose, log_warn};
 use crossbeam_channel::{bounded, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
+use fffmpeg_core::force_key::REQUESTS;
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
@@ -1720,6 +1721,11 @@ fn bad_specifier(fo: &FileOpts, c: &str) -> Option<(String, bool)> {
         }
     }
     late
+}
+
+/// An output whose viewers can ask for key pictures.
+fn takes_requests(o: &OutputPlan) -> bool {
+    o.format.name == "whip" || o.format.name == "tee" && o.url.contains("f=whip")
 }
 
 /// 16-bit samples are in memory in the order of this program whatever they are called; PNG
@@ -5174,6 +5180,9 @@ fn run_plan(
         file: cl.global("sdp_file").map(str::to_string),
         parts: Mutex::new(outputs.iter().filter(describes).map(|o| (o.index, None)).collect()),
     });
+    static RUNS: AtomicU64 = AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let requests_of = |output: usize| format!("{run}:{output}");
     for o in &outputs {
         setup.set(o.index);
         let (tx, rx) = batch_channel::<MuxMsg>(mux_cap);
@@ -5205,7 +5214,10 @@ fn run_plan(
                 mopts.set("chapter_timebase_den", "1000000000");
             }
         }
-        let live = crate::segmux::fifo::wants_reconnect(&o.url, &mopts)?;
+        if takes_requests(o) {
+            mopts.set(REQUESTS, requests_of(o.index));
+        }
+        let live = crate::segmux::fifo::wants_reconnect(o.format.name, &o.url, &mopts)?;
         let (muxer, meter) = if (live || o.fo.get("f") == Some("fifo")) && !dry_run {
             let m = crate::segmux::fifo::FifoMuxer::new(o.format, &o.url, &mopts, live)?;
             let meter = m.meter();
@@ -5469,6 +5481,7 @@ fn run_plan(
             ["rtmp://", "rtmps://", "srt://", "rtsp://", "rtsps://", "rtp://", "icecast://"]
                 .iter()
                 .any(|s| o.url.contains(s))
+                || o.format.name == "whip"
         });
     // Pictures that go from the decoder to libx264 as they are: decoding takes a small part
     // of the time encoding does, so half of the threads keep up, and every thread less is a
@@ -5716,6 +5729,15 @@ fn run_plan(
                     }
                     if let Some(q) = o.fo.get_for_default("q", st.ident, MediaType::Video) {
                         options.set("q", q);
+                    }
+                    if st.media == MediaType::Video && takes_requests(o) {
+                        options.set(REQUESTS, requests_of(o.index));
+                        // WebRTC has no B pictures (ffmpeg wants to be told so)
+                        let said = ["x264-params", "x264opts"].iter().filter_map(|k| options.get(k));
+                        let said = options.contains("bf") || said.into_iter().any(|p| p.contains("bframes"));
+                        if o.format.name == "whip" && !said {
+                            options.set("bf", "0");
+                        }
                     }
                     let bit_rate =
                         o.fo.get_for_default("b", st.ident, MediaType::Video)

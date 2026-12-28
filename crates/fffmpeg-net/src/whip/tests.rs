@@ -16,11 +16,7 @@ fn streams() -> Vec<Stream> {
     v.extradata = [&[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..], &[0, 0, 0, 1, 0x68, 0xce, 0x3c]].concat();
     let mut a = CodecParameters::new(CodecId::Opus);
     (a.sample_rate, a.channels) = (48_000, 2);
-    [v, a]
-        .into_iter()
-        .enumerate()
-        .map(|(i, params)| Stream::new(i, params, Rational::new(1, 1000)))
-        .collect()
+    [v, a].into_iter().enumerate().map(|(i, params)| Stream::new(i, params, Rational::new(1, 1000))).collect()
 }
 
 fn request(s: &mut TcpStream) -> (String, String) {
@@ -29,7 +25,9 @@ fn request(s: &mut TcpStream) -> (String, String) {
     loop {
         let text = String::from_utf8_lossy(&b).into_owned();
         if let Some((head, body)) = text.split_once("\r\n\r\n") {
-            let len = head.lines().filter_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+            let len = head
+                .lines()
+                .filter_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
             if body.len() >= len.last().unwrap_or(0) {
                 return (format!("{head}\r\n"), body.to_string());
             }
@@ -62,17 +60,23 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<(Vec<String>, String
             cert::fingerprint("sha-256", &c.certificate).unwrap(),
             if active { "active" } else { "passive" },
         );
-        let head = "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nLocation: /live/whip/77\r\nConnection: close";
+        let head =
+            "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\nLocation: /live/whip/77\r\nConnection: close";
         write!(s, "{head}\r\nContent-Length: {}\r\n\r\n{answer}", answer.len()).unwrap();
         drop(s);
-        let ends = Ends { own: login, peer: theirs.login, candidates: vec![], fingerprints: theirs.fingerprints, client: active };
-        let mut session =
-            Session::new(ends, c, Duration::from_secs(10), 64, Arc::default(), Instant::now()).unwrap();
+        let ends = Ends {
+            own: login,
+            peer: theirs.login,
+            candidates: vec![],
+            fingerprints: theirs.fingerprints,
+            client: active,
+        };
+        let mut session = Session::new(ends, c, Duration::from_secs(10), 64, Arc::default(), Instant::now()).unwrap();
         // (the caller names the way)
         session.obey();
         http.set_nonblocking(true).unwrap();
         let (mut got, mut buf, mut out) = (Vec::new(), [0; 2048], Out::new());
-        let mut asked = false;
+        let (mut asked, begun) = (false, Instant::now());
         loop {
             match port.receive(&mut buf) {
                 Some((n, from)) => {
@@ -93,7 +97,9 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<(Vec<String>, String
                 s.set_nonblocking(false).unwrap();
                 heads.push(request(&mut s).0);
                 write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-                let closed = session.failure() == Some("the server closed the connection");
+            }
+            let closed = session.failure() == Some("the server closed the connection");
+            if closed || begun.elapsed() > Duration::from_secs(20) {
                 return (heads, offer, got, closed);
             }
         }
@@ -177,8 +183,12 @@ fn no_way() {
              a=fingerprint:sha-256 AA\r\na=candidate:1 1 udp 1 127.0.0.1 9 typ host\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n";
         let (mut s, _) = http.accept().unwrap();
         request(&mut s);
-        write!(s, "HTTP/1.1 201 Created\r\nLocation: s/1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}", answer.len())
-            .unwrap();
+        write!(
+            s,
+            "HTTP/1.1 201 Created\r\nLocation: s/1\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+            answer.len()
+        )
+        .unwrap();
         drop(s);
         let (mut s, _) = http.accept().unwrap();
         let head = request(&mut s).0;
@@ -194,7 +204,8 @@ fn no_way() {
 /// `openssl` of at least 1.1.1. CI must have it; elsewhere the test may be left out.
 fn openssl() -> bool {
     let out = Command::new("openssl").arg("version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    let there = out.is_ok_and(|v| v.starts_with("OpenSSL ") && !v.starts_with("OpenSSL 0") && !v.starts_with("OpenSSL 1.0"));
+    let there =
+        out.is_ok_and(|v| v.starts_with("OpenSSL ") && !v.starts_with("OpenSSL 0") && !v.starts_with("OpenSSL 1.0"));
     assert!(there || std::env::var_os("GITHUB_ACTIONS").is_none(), "CI needs openssl for this test");
     there
 }
