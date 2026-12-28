@@ -14,6 +14,7 @@ mod intra;
 mod mvpred;
 mod pic;
 pub mod ps;
+mod simd;
 pub mod slice;
 mod transform;
 

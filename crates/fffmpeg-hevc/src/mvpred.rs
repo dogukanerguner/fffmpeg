@@ -381,7 +381,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                 }
                 let plane = Plane { data: &self.ref_planes[l][r as usize][c], w: pw, h: ph };
                 let out = &mut self.blocks[n];
-                inter::fetch(plane, px as i32, py as i32, size, m.mv[l], 2 + sub as u32, depth, out);
+                inter::fetch(plane, px as i32, py as i32, size, m.mv[l], c > 0, depth, out);
                 used[n] = l;
                 n += 1;
             }
@@ -391,7 +391,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             });
             let [a, b] = &*self.blocks;
             let dst = &mut self.planes[c][py * pw + px..];
-            inter::store(dst, pw, size, a, (n == 2).then_some(b), weights, depth);
+            P::combine(dst, pw, size, (a, (n == 2).then_some(b)), weights, depth);
         }
     }
 }

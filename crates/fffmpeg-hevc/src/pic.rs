@@ -1,33 +1,39 @@
 //! Pictures: sample planes and the motion that later pictures refer to.
 use crate::ps::Sps;
+use crate::simd::Kernels;
 
 /// A sample of 8 bits, or of up to 16.
-pub trait Pixel: Copy + Default + Send + Sync + 'static {
+pub trait Pixel: Kernels + Copy + Default + Send + Sync + 'static {
     fn new(v: i32) -> Self;
     fn get(self) -> i32;
+    /// The same in 16 bits, which vector code has more of at once.
+    fn narrow(v: i16) -> Self;
+    fn wide(self) -> i16;
 }
 
-impl Pixel for u8 {
-    #[inline(always)]
-    fn new(v: i32) -> u8 {
-        v as u8
-    }
-    #[inline(always)]
-    fn get(self) -> i32 {
-        self as i32
-    }
+macro_rules! pixel {
+    ($($t:ty)*) => {
+        $(impl Pixel for $t {
+            #[inline(always)]
+            fn new(v: i32) -> $t {
+                v as $t
+            }
+            #[inline(always)]
+            fn get(self) -> i32 {
+                self as i32
+            }
+            #[inline(always)]
+            fn narrow(v: i16) -> $t {
+                v as $t
+            }
+            #[inline(always)]
+            fn wide(self) -> i16 {
+                self as i16
+            }
+        })*
+    };
 }
-
-impl Pixel for u16 {
-    #[inline(always)]
-    fn new(v: i32) -> u16 {
-        v as u16
-    }
-    #[inline(always)]
-    fn get(self) -> i32 {
-        self as i32
-    }
-}
+pixel! { u8 u16 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mv {

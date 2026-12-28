@@ -6,7 +6,7 @@ use crate::intra::Edges;
 use crate::pic::{Motion, Picture, Pixel};
 use crate::ps::{Layout, Pps, Sps};
 use crate::slice::{SliceHeader, SliceType};
-use crate::transform;
+use crate::transform::{Residual, Transform};
 use fffmpeg_core::{Error, Result};
 use std::sync::Arc;
 
@@ -181,7 +181,7 @@ pub struct SliceDecoder<'a, P: Pixel> {
     /// The next quantisation group is the first of a slice, a tile or a row with its own state.
     qp_fresh: bool,
     qp_c: [i32; 2],
-    coeffs: Box<[i32; 1024]>,
+    coeffs: Box<[i16; 1024]>,
     pub blocks: Box<[Block; 2]>,
     edges: Box<Edges>,
     scans: &'static Scans,
@@ -931,7 +931,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             e.smooth(log2, mode, self.sps.strong_intra_smoothing, depth);
         }
         let dst = &mut self.planes[c][py * stride + px..];
-        e.predict(log2, mode, c == 0 && n < 32, depth, |i, j, v| dst[j * stride + i] = P::new(v as i32));
+        P::predict_intra(dst, stride, e, log2, mode, c == 0 && n < 32, depth);
     }
 
     // ------------------------------------------------------------------ residuals
@@ -1133,29 +1133,25 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 reach = reach.max(px).max(py);
                 let at = py * n + px;
                 self.coeffs[at] = if cu.lossless {
-                    v as i16 as i32
+                    v as i16
                 } else {
                     let m = factors.map_or(16, |f| f[at] as i64);
                     let v = v as i16 as i64 * m * level as i64 + (1 << (down - 1));
-                    (v >> down).clamp(-32768, 32767) as i32
+                    (v >> down).clamp(-32768, 32767) as i16
                 };
             }
         }
-        let block = &mut self.coeffs[..n * n];
-        if skip {
-            transform::skip(block, log2, depth);
-        } else if !cu.lossless {
-            transform::inverse(block, log2, log2 == 2 && !chroma && cu.intra, depth, reach + 1);
-        }
+        let kind = match () {
+            _ if cu.lossless => Transform::None,
+            _ if skip => Transform::Skip,
+            _ if log2 == 2 && !chroma && cu.intra => Transform::Dst,
+            _ => Transform::Dct,
+        };
         let sub = chroma as u32;
         let stride = self.size[c].0;
         let at = (y >> sub) * stride + (x >> sub);
-        let max = (1 << depth) - 1;
-        for (j, r) in block.chunks_exact(n).enumerate() {
-            for (d, r) in self.planes[c][at + j * stride..].iter_mut().zip(r) {
-                *d = P::new((d.get() + r).clamp(0, max));
-            }
-        }
+        let r = Residual { log2, kind, reach: reach + 1 };
+        P::add_residual(&mut self.planes[c][at..], stride, &mut self.coeffs, r, depth);
         Ok(())
     }
 

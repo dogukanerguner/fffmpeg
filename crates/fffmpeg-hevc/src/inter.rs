@@ -1,13 +1,16 @@
 //! Motion compensation (H.265 clause 8.5.3.3).
+//!
+//! The kernels are plain loops over groups of 8 or 16 samples, which the compiler turns into
+//! vector code; on x86-64 they are compiled a second time for AVX2 and picked at run time.
 use crate::pic::{Mv, Pixel};
 
-const LUMA: [[i32; 8]; 4] = [
+const LUMA: [[i16; 8]; 4] = [
     [0, 0, 0, 64, 0, 0, 0, 0],
     [-1, 4, -10, 58, 17, -5, 1, 0],
     [-1, 4, -11, 40, 40, -11, 4, -1],
     [0, 1, -5, 17, 58, -10, 4, -1],
 ];
-const CHROMA: [[i32; 4]; 8] = [
+const CHROMA: [[i16; 4]; 8] = [
     [0, 64, 0, 0],
     [-2, 58, 10, -2],
     [-4, 54, 16, -2],
@@ -18,8 +21,15 @@ const CHROMA: [[i32; 4]; 8] = [
     [-2, 10, 58, -2],
 ];
 
+/// Distance of the rows of a [`Block`].
+const ROW: usize = 64;
 /// A prediction block of up to 64x64 with 14 bits of precision.
-pub type Block = [i16; 64 * 64];
+pub type Block = [i16; ROW * 64];
+/// Room for the rows between two passes: 64 and those the filter takes in around them.
+type Mid = [i16; ROW * 72];
+/// Side of the scratch area for blocks that reach over the edge of the picture: 64 samples,
+/// the taps, and what whole vectors read on top.
+const AREA: usize = 96;
 
 /// A plane to predict from.
 #[derive(Clone, Copy)]
@@ -29,93 +39,193 @@ pub struct Plane<'a, P> {
     pub h: usize,
 }
 
-/// Fetch a block of samples for `mv` into `out` (rows of 64). `frac` bits of the vector are
-/// the fraction: 2 for luma, 3 for chroma.
+/// What a filter pass reads: samples, or the result of the pass before.
+pub trait Sample: Copy {
+    /// Sums of products with these samples fit 16 bits.
+    const NARROW: bool;
+    fn value(self) -> i16;
+}
+
+impl Sample for u8 {
+    const NARROW: bool = true;
+    #[inline(always)]
+    fn value(self) -> i16 {
+        self as i16
+    }
+}
+
+impl Sample for u16 {
+    const NARROW: bool = false;
+    #[inline(always)]
+    fn value(self) -> i16 {
+        self as i16
+    }
+}
+
+impl Sample for i16 {
+    const NARROW: bool = false;
+    #[inline(always)]
+    fn value(self) -> i16 {
+        self
+    }
+}
+
+/// One pass of a filter over a block, `L` columns at a time: `step` is the distance of the
+/// samples it takes in. Writes whole groups of `L` columns.
+#[inline(always)]
+fn pass_by<S: Sample, const N: usize, const L: usize>(
+    src: &[S],
+    stride: usize,
+    step: usize,
+    (w, h): (usize, usize),
+    f: &[i16; N],
+    shift: u32,
+    out: &mut [i16],
+) {
+    for y in 0..h {
+        let s = &src[y * stride..];
+        let o = &mut out[y * ROW..][..ROW];
+        for (x, o) in (0..w).step_by(L).zip(o.chunks_exact_mut(L)) {
+            // (one check for all taps)
+            let s = &s[x..x + (N - 1) * step + L];
+            if S::NARROW {
+                let mut sum = [0i16; L];
+                for k in 0..N {
+                    let t = &s[k * step..k * step + L];
+                    for i in 0..L {
+                        sum[i] = sum[i].wrapping_add(t[i].value().wrapping_mul(f[k]));
+                    }
+                }
+                o.copy_from_slice(&sum);
+            } else {
+                let mut sum = [0i32; L];
+                for k in 0..N {
+                    let t = &s[k * step..k * step + L];
+                    for i in 0..L {
+                        sum[i] += t[i].value() as i32 * f[k] as i32;
+                    }
+                }
+                for i in 0..L {
+                    o[i] = (sum[i] >> shift) as i16;
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn pass<S: Sample, const N: usize>(
+    src: &[S],
+    stride: usize,
+    step: usize,
+    size: (usize, usize),
+    f: &[i16; N],
+    shift: u32,
+    out: &mut [i16],
+) {
+    if size.0 % 16 == 0 {
+        pass_by::<S, N, 16>(src, stride, step, size, f, shift, out)
+    } else {
+        pass_by::<S, N, 8>(src, stride, step, size, f, shift, out)
+    }
+}
+
+/// Interpolate: `src` begins `N / 2 - 1` samples left of and above the block.
+#[inline(always)]
+fn interpolate<P: Pixel + Sample, const N: usize>(
+    src: &[P],
+    stride: usize,
+    size: (usize, usize),
+    (fx, fy): (Option<&[i16; N]>, Option<&[i16; N]>),
+    bit_depth: u32,
+    out: &mut Block,
+) {
+    let lead = N / 2 - 1;
+    let shift = bit_depth - 8;
+    match (fx, fy) {
+        (None, None) => {
+            let up = 14 - bit_depth;
+            for y in 0..size.1 {
+                let s = &src[(y + lead) * stride + lead..];
+                let o = &mut out[y * ROW..][..ROW];
+                for (o, s) in o.chunks_exact_mut(8).zip(s.chunks_exact(8)).take(size.0.div_ceil(8)) {
+                    for i in 0..8 {
+                        o[i] = s[i].value() << up;
+                    }
+                }
+            }
+        }
+        (Some(f), None) => pass(&src[lead * stride..], stride, 1, size, f, shift, out),
+        (None, Some(f)) => pass(&src[lead..], stride, stride, size, f, shift, out),
+        (Some(fx), Some(fy)) => {
+            let mut mid: Mid = [0; ROW * 72];
+            pass(src, stride, 1, (size.0, size.1 + N - 1), fx, shift, &mut mid);
+            pass(&mid[..], ROW, ROW, size, fy, 6, out);
+        }
+    }
+}
+
+#[inline(always)]
+pub fn interpolate_any<P: Pixel + Sample>(
+    src: &[P],
+    stride: usize,
+    size: (usize, usize),
+    (fx, fy): (usize, usize),
+    chroma: bool,
+    bit_depth: u32,
+    out: &mut Block,
+) {
+    if chroma {
+        let f = (CHROMA.get(fx).filter(|_| fx > 0), CHROMA.get(fy).filter(|_| fy > 0));
+        interpolate::<P, 4>(src, stride, size, f, bit_depth, out)
+    } else {
+        let f = (LUMA.get(fx).filter(|_| fx > 0), LUMA.get(fy).filter(|_| fy > 0));
+        interpolate::<P, 8>(src, stride, size, f, bit_depth, out)
+    }
+}
+
+/// Fetch a block of samples for `mv` into `out` (rows of 64; more columns than asked for may
+/// be written). The vector has 2 fractional bits for luma, 3 for chroma.
+#[allow(clippy::too_many_arguments)]
 pub fn fetch<P: Pixel>(
     src: Plane<P>,
     x: i32,
     y: i32,
-    (w, h): (usize, usize),
+    size: (usize, usize),
     mv: Mv,
-    frac: u32,
+    chroma: bool,
     bit_depth: u32,
     out: &mut Block,
 ) {
-    let taps = if frac == 2 { 8usize } else { 4 };
+    let (taps, frac) = if chroma { (4usize, 3) } else { (8, 2) };
     let lead = taps as i32 / 2 - 1;
     let mask = (1 << frac) - 1;
-    let (fx, fy) = ((mv.x as i32 & mask) as usize, (mv.y as i32 & mask) as usize);
+    let part = ((mv.x as i32 & mask) as usize, (mv.y as i32 & mask) as usize);
     let (x0, y0) = (x + (mv.x as i32 >> frac) - lead, y + (mv.y as i32 >> frac) - lead);
-    // the samples around the block, repeated beyond the picture
-    let (ew, eh) = (w + taps, h + taps);
-    let mut area = [0i16; 72 * 72];
+    // samples needed, and the columns that are read
+    let (ew, eh) = (size.0 + taps, size.1 + taps);
+    let wide = size.0.next_multiple_of(16) + taps;
+    let inside = x0 >= 0 && y0 >= 0 && x0 as usize + ew <= src.w && y0 as usize + eh <= src.h;
+    let from = if inside { y0 as usize * src.w + x0 as usize } else { 0 };
+    if inside && from + (eh - 1) * src.w + wide <= src.data.len() {
+        return P::interpolate(&src.data[from..], src.w, size, part, chroma, bit_depth, out);
+    }
+    let mut area = [P::default(); AREA * 72];
     let (mw, mh) = (src.w as i32 - 1, src.h as i32 - 1);
-    for j in 0..eh {
+    for (j, to) in area.chunks_exact_mut(AREA).take(eh).enumerate() {
         let row = (y0 + j as i32).clamp(0, mh) as usize * src.w;
         let line = &src.data[row..row + src.w];
-        let to = &mut area[j * 72..j * 72 + ew];
-        if x0 >= 0 && x0 + ew as i32 <= src.w as i32 {
-            for (t, s) in to.iter_mut().zip(&line[x0 as usize..]) {
-                *t = s.get() as i16;
-            }
-        } else {
-            for (i, t) in to.iter_mut().enumerate() {
-                *t = line[(x0 + i as i32).clamp(0, mw) as usize].get() as i16;
-            }
+        // the first sample, the row, the last sample
+        let left = (-x0).clamp(0, ew as i32) as usize;
+        let right = (x0 + ew as i32 - 1 - mw).clamp(0, ew as i32) as usize;
+        to[..left].fill(line[0]);
+        if left + right < ew {
+            let a = (x0 + left as i32) as usize;
+            to[left..ew - right].copy_from_slice(&line[a..a + ew - left - right]);
         }
+        to[ew - right..ew].fill(line[mw as usize]);
     }
-    let filter = |f: usize| -> &[i32] {
-        if frac == 2 {
-            &LUMA[f]
-        } else {
-            &CHROMA[f]
-        }
-    };
-    let (shift1, shift3) = (bit_depth - 8, 14 - bit_depth);
-    let lead = lead as usize;
-    if fx == 0 && fy == 0 {
-        for j in 0..h {
-            for i in 0..w {
-                out[j * 64 + i] = area[(j + lead) * 72 + i + lead] << shift3;
-            }
-        }
-        return;
-    }
-    if fy == 0 {
-        let f = filter(fx);
-        for j in 0..h {
-            for i in 0..w {
-                let s = &area[(j + lead) * 72 + i..][..taps];
-                out[j * 64 + i] = (s.iter().zip(f).map(|(s, f)| *s as i32 * f).sum::<i32>() >> shift1) as i16;
-            }
-        }
-        return;
-    }
-    if fx == 0 {
-        let f = filter(fy);
-        for j in 0..h {
-            for i in 0..w {
-                let sum: i32 = (0..taps).map(|k| area[(j + k) * 72 + i + lead] as i32 * f[k]).sum();
-                out[j * 64 + i] = (sum >> shift1) as i16;
-            }
-        }
-        return;
-    }
-    let mut mid = [0i16; 72 * 72];
-    let f = filter(fx);
-    for j in 0..h + taps - 1 {
-        for i in 0..w {
-            let s = &area[j * 72 + i..][..taps];
-            mid[j * 72 + i] = (s.iter().zip(f).map(|(s, f)| *s as i32 * f).sum::<i32>() >> shift1) as i16;
-        }
-    }
-    let f = filter(fy);
-    for j in 0..h {
-        for i in 0..w {
-            let sum: i32 = (0..taps).map(|k| mid[(j + k) * 72 + i] as i32 * f[k]).sum();
-            out[j * 64 + i] = (sum >> 6) as i16;
-        }
-    }
+    P::interpolate(&area, AREA, size, part, chroma, bit_depth, out)
 }
 
 /// Explicit weights of a prediction: log2 of the denominator, then (weight, offset) by list.
@@ -125,47 +235,82 @@ pub struct Weighting {
     pub by_list: [(i32, i32); 2],
 }
 
+/// Write a row of up to 8 samples.
+#[inline(always)]
+fn put<P: Pixel>(d: &mut [P], v: &[P; 8]) {
+    match d.len() {
+        8 => d.copy_from_slice(v),
+        4 => d.copy_from_slice(&v[..4]),
+        2 => d.copy_from_slice(&v[..2]),
+        _ => {
+            for (d, v) in d.iter_mut().zip(v) {
+                *d = *v;
+            }
+        }
+    }
+}
+
 /// Combine one or two fetched blocks into samples.
-pub fn store<P: Pixel>(
+#[inline(always)]
+pub fn combine<P: Pixel>(
     dst: &mut [P],
     stride: usize,
     (w, h): (usize, usize),
-    a: &Block,
-    b: Option<&Block>,
+    (a, b): (&Block, Option<&Block>),
     weights: Option<Weighting>,
     bit_depth: u32,
 ) {
-    let max = (1 << bit_depth) - 1;
+    let max = ((1 << bit_depth) - 1) as i16;
     let shift = 14 - bit_depth;
     for y in 0..h {
         let row = &mut dst[y * stride..y * stride + w];
-        let a = &a[y * 64..y * 64 + w];
+        let a = a[y * ROW..][..ROW].chunks_exact(8);
+        let mut v = [P::default(); 8];
         match (b, weights) {
             (None, None) => {
-                let round = if shift > 0 { 1 << (shift - 1) } else { 0 };
-                for (d, a) in row.iter_mut().zip(a) {
-                    *d = P::new(((*a as i32 + round) >> shift).clamp(0, max));
+                let round = 1i16 << (shift - 1);
+                for (d, a) in row.chunks_mut(8).zip(a) {
+                    for i in 0..8 {
+                        v[i] = P::narrow((a[i].wrapping_add(round) >> shift).max(0).min(max));
+                    }
+                    put(d, &v);
                 }
             }
             (Some(b), None) => {
-                for ((d, a), b) in row.iter_mut().zip(a).zip(&b[y * 64..]) {
-                    *d = P::new(((*a as i32 + *b as i32 + (1 << shift)) >> (shift + 1)).clamp(0, max));
+                // (a sum that saturates is beyond the largest sample anyway)
+                let round = 1i16 << shift;
+                let b = b[y * ROW..][..ROW].chunks_exact(8);
+                for ((d, a), b) in row.chunks_mut(8).zip(a).zip(b) {
+                    for i in 0..8 {
+                        let s = a[i].saturating_add(b[i]).saturating_add(round) >> (shift + 1);
+                        v[i] = P::narrow(s.max(0).min(max));
+                    }
+                    put(d, &v);
                 }
             }
             (None, Some(g)) => {
                 let log2 = g.shift + shift;
                 let (w0, o0) = g.by_list[0];
-                let round = if log2 >= 1 { 1 << (log2 - 1) } else { 0 };
-                for (d, a) in row.iter_mut().zip(a) {
-                    *d = P::new((((*a as i32 * w0 + round) >> log2) + o0).clamp(0, max));
+                let round = 1 << (log2 - 1);
+                for (d, a) in row.chunks_mut(8).zip(a) {
+                    for i in 0..8 {
+                        let s = ((a[i] as i32 * w0 + round) >> log2) + o0;
+                        v[i] = P::narrow(s.max(0).min(max as i32) as i16);
+                    }
+                    put(d, &v);
                 }
             }
             (Some(b), Some(g)) => {
                 let log2 = g.shift + shift;
                 let [(w0, o0), (w1, o1)] = g.by_list;
-                for ((d, a), b) in row.iter_mut().zip(a).zip(&b[y * 64..]) {
-                    let v = (*a as i32 * w0 + *b as i32 * w1 + ((o0 + o1 + 1) << log2)) >> (log2 + 1);
-                    *d = P::new(v.clamp(0, max));
+                let round = (o0 + o1 + 1) << log2;
+                let b = b[y * ROW..][..ROW].chunks_exact(8);
+                for ((d, a), b) in row.chunks_mut(8).zip(a).zip(b) {
+                    for i in 0..8 {
+                        let s = (a[i] as i32 * w0 + b[i] as i32 * w1 + round) >> (log2 + 1);
+                        v[i] = P::narrow(s.max(0).min(max as i32) as i16);
+                    }
+                    put(d, &v);
                 }
             }
         }
