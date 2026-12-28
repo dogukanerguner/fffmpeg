@@ -2077,6 +2077,8 @@ fn picture_channel<T>(first: usize, most: usize) -> (BatchTx<T>, BatchRx<T>) {
 
 /// Decoded pictures in one queue between two stages in the beginning, small ones may be more.
 const QUEUE_BYTES: usize = 3 << 20;
+/// Samples per channel of the blocks that decoded audio travels in.
+const AUDIO_BLOCK: usize = 16384;
 /// What such a queue may grow to in a live stream.
 const LIVE_QUEUE_BYTES: usize = 4 << 20;
 
@@ -2679,7 +2681,6 @@ fn run_decoder(
 
     // Small audio frames (1024 / 1152 samples) are merged into blocks before they travel on:
     // one channel hop, graph pass and encoder call per block instead of per codec frame.
-    const AUDIO_BLOCK: usize = 16384;
     let mut pending: Option<Frame> = None;
     // where the next audio frame begins going by the samples so far
     let mut counted: Option<i64> = None;
@@ -5443,7 +5444,14 @@ fn run_plan(
         let mut in_streams = Vec::new();
         for &(f, s) in &g_inputs {
             let video = inputs[f].streams[s].media_type() == MediaType::Video;
-            let (tx, rx) = if video { picture_channel(pictures, most) } else { picture_channel(32, 32) };
+            let (tx, rx) = if video {
+                picture_channel(pictures, most)
+            } else {
+                // blocks of samples, of all channels
+                let block = AUDIO_BLOCK * 4 * inputs[f].streams[s].params.channels.max(1) as usize;
+                let blocks = (QUEUE_BYTES / block).clamp(4, 32);
+                picture_channel(blocks, blocks)
+            };
             dec_sinks[f][s].push(tx);
             in_rx.push(rx);
             in_streams.push(inputs[f].streams[s].clone());
