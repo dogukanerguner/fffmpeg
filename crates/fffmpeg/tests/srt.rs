@@ -1,11 +1,13 @@
 //! `srt://` end to end through the `fffmpeg` binary on the loopback interface, with itself
 //! and, where it is built with libsrt, with the system `ffmpeg`.
 #![cfg(all(feature = "network", feature = "native", feature = "bridges"))]
-use std::net::{TcpListener, UdpSocket};
+#[path = "../../fffmpeg-net/tests/common/ports.rs"]
+mod ports;
+
+use ports::{free_port, no_sockets};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const FFFMPEG: &str = env!("CARGO_BIN_EXE_fffmpeg");
@@ -40,36 +42,8 @@ impl Drop for Dir {
     }
 }
 
-/// Held while a program is started and while a port is tried out.
-static SPAWN: Mutex<()> = Mutex::new(());
-
-/// See `sockets.rs`: ports below the range the system hands out, each used once, from a
-/// range that no other test has. The block of this process is reserved with a TCP socket on
-/// its first port, which UDP does not mind: copies of this program never share one.
-fn free_port() -> u16 {
-    const BLOCK: u32 = 50;
-    const BLOCKS: u32 = 120;
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    static BASE: OnceLock<(TcpListener, u32)> = OnceLock::new();
-    // a program that another test starts at that moment could inherit a socket, and the port
-    // would stay taken for as long as it runs
-    let _no_spawn = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
-    let (_, base) = BASE.get_or_init(|| {
-        let mut blocks = (0..BLOCKS).map(|i| 26_000 + (std::process::id() + i) % BLOCKS * BLOCK);
-        blocks.find_map(|b| Some((TcpListener::bind(("127.0.0.1", b as u16)).ok()?, b))).expect("a free block of ports")
-    });
-    loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        assert!(n < BLOCK, "all ports of the block are used");
-        let port = (base + n) as u16;
-        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 fn spawn(bin: &str, level: &str, args: &str) -> Child {
-    let _lock = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = no_sockets();
     Command::new(bin)
         .args(["-hide_banner", "-v", level, "-nostdin", "-y"])
         .args(args.split_whitespace())

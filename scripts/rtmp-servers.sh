@@ -178,6 +178,9 @@ CONF
     suite srs 19352 live
     run "srs: fffmpeg publishes, ffmpeg pulls HTTP-FLV" "$FF" "-c copy" rtmp://127.0.0.1:19352/live/h1 \
       ffmpeg http://127.0.0.1:19380/live/h1.flv
+    # (that has no end and no length)
+    run "srs: ffmpeg publishes, fffmpeg pulls HTTP-FLV" ffmpeg "-c copy" rtmp://127.0.0.1:19352/live/h2 \
+      "$FF" http://127.0.0.1:19380/live/h2.flv
     docker logs rt-srs > $s.log 2>&1; docker rm -f rt-srs > /dev/null
     grep -E "\[(ERROR|error)\]" $s.log | head -5 && say "(srs log lines above are shown, not judged)" ;;
   esac

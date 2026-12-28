@@ -189,6 +189,8 @@ fn known_option(name: &str) -> bool {
     NAMES
         .get_or_init(|| include_str!("ffmpeg_options.txt").lines().map(str::trim).filter(|l| !l.is_empty()).collect())
         .contains(name)
+        // (of ffmpeg up to version 4, and in many command lines for cameras; now `timeout`)
+        || name == "stimeout"
 }
 
 /// The `-fps_mode` that the old `-vsync` asks for: it also takes numbers.
