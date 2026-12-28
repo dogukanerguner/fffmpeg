@@ -385,8 +385,10 @@ impl H264Encoder {
             let plane = self.low_planes.pop();
             let (mb_w, mb_h, use_est, last) = (self.p.mb_w, self.p.mb_h, self.use_est, self.last.clone());
             // The low resolution picture and the estimate against the picture before.
+            // Nothing but sums and starting vectors are taken from it without the tree.
+            let sparse = self.p.sparse_look && !self.p.mbtree;
             let look = move |pool: Option<&par::Pool>, pic: &Picture| {
-                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, plane));
+                let low = Arc::new(LowRes::new(pool, pic, mb_w, mb_h, display, want_aq, sparse, plane));
                 let mut adj = None;
                 if use_est {
                     let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
@@ -481,6 +483,9 @@ impl H264Encoder {
     fn encode_group(&mut self, g: Group) -> Result<()> {
         if let Some((plan, to_key)) = g.plan {
             self.rc.set_plan(plan, to_key);
+        }
+        if let Some(cost) = g.start {
+            self.rc.start_scene(cost);
         }
         self.encode(g.anchor, g.slice_type, g.idr, g.tree, g.cost, true)?;
         let mut between = g.between;
@@ -1191,7 +1196,11 @@ impl Encoder for H264Encoder {
         };
         self.next_pts = pts.saturating_add(duration);
         self.pts_fifo.push_back(pts);
-        let r = self.enqueue(pic, pts, duration);
+        let mut r = self.enqueue(pic, pts, duration);
+        // Do not keep the picture that is in the entropy stage until the next one comes.
+        while self.p.zerolatency && r.is_ok() && !self.pending.is_empty() {
+            r = self.finish_one();
+        }
         if let Some(t) = &mut self.times {
             t[4] += t_all.elapsed();
         }
@@ -1361,6 +1370,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn zerolatency_has_no_delay() {
+        for preset in crate::config::PRESETS.iter().copied() {
+            for threads in ["1", "4"] {
+                let opts = [("preset", preset), ("tune", "zerolatency"), ("threads", threads)];
+                let mut enc = H264Encoder::new(&config(160, 96, &opts)).unwrap();
+                for i in 0..6 {
+                    enc.send_frame(&Frame::Video(picture(160, 96, i))).unwrap();
+                    let p = enc.receive_packet().unwrap_or_else(|e| panic!("{opts:?}: picture {i} is held back: {e}"));
+                    assert_eq!(p.pts, Some(i as i64), "{opts:?}");
+                }
+            }
+        }
+    }
+
     /// Packet sizes in bits of `n` pictures that change their character every 40: calm,
     /// noisy, fast.
     fn sizes(n: usize, opts: &[(&str, &str)]) -> Vec<f64> {
@@ -1504,12 +1528,12 @@ mod tests {
     #[test]
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
-            (&[("preset", "ultrafast"), ("crf", "23")], 0x3d7a_6c9b_13c2_7519),
-            (&[("preset", "superfast"), ("crf", "30")], 0xd6aa_fc78_4a9a_7afd),
-            (&[("preset", "veryfast"), ("crf", "26")], 0xfa0d_ebf0_8424_1c00),
+            (&[("preset", "ultrafast"), ("crf", "23")], 0xaff9_f80e_1c7c_879c),
+            (&[("preset", "superfast"), ("crf", "30")], 0x0bc4_ba3f_2e90_a28b),
+            (&[("preset", "veryfast"), ("crf", "26")], 0x3bcb_1611_4638_468a),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
-                0x4fd3_809a_1338_825c,
+                0xe51a_04b2_3fbc_2a84,
             ),
             (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xf45d_c5a1_6983_6cbc),
             (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x2534_bb33_3fa4_8301),

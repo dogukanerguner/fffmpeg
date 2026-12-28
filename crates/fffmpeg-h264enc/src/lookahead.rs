@@ -4,7 +4,7 @@
 use crate::frame::{Picture, Plane};
 use crate::par;
 use crate::par::Pool;
-use crate::pixel::{self, Base, Kernels};
+use crate::pixel::{self, Base, Edge, Kernels};
 
 const LPAD: usize = 32;
 /// How far (whole low resolution samples) a block may reach outside the picture.
@@ -24,6 +24,15 @@ pub struct LowRes {
     /// more information. Empty without adaptive quantisation.
     pub weight: Vec<f32>,
     pub display: i64,
+    /// Only every other macroblock is looked at, see [`copies_left`].
+    pub sparse: bool,
+}
+
+/// Does a macroblock take over the costs and vectors of the one on its left in a `sparse`
+/// picture? They form a checkerboard.
+#[inline(always)]
+fn copies_left(sparse: bool, mx: usize, my: usize) -> bool {
+    sparse && mx > 0 && (mx + my) & 1 == 1
 }
 
 /// Cost estimate of one picture predicted from one or two others.
@@ -56,6 +65,7 @@ impl LowRes {
         mb_h: usize,
         display: i64,
         aq: bool,
+        sparse: bool,
         plane: Option<Plane>,
     ) -> LowRes {
         let (w, h) = (mb_w * 8, mb_h * 8);
@@ -87,8 +97,13 @@ impl LowRes {
                     // SAFETY: the block and its neighbours (inside the padding at the
                     // picture edge) are valid; each element is written by one thread.
                     unsafe {
-                        let p = plane.at(mx as isize * 8, my as isize * 8) as *const u8;
-                        intra_s.set(my * mb_w + mx, intra_cost(p, stride, mx > 0, my > 0));
+                        let i = my * mb_w + mx;
+                        if copies_left(sparse, mx, my) {
+                            intra_s.set(i, intra_s.get(i - 1));
+                        } else {
+                            let p = plane.at(mx as isize * 8, my as isize * 8) as *const u8;
+                            intra_s.set(i, intra_cost(p, stride, mx > 0, my > 0));
+                        }
                         if aq {
                             let (x, y) = (mx as isize * 16, my as isize * 16);
                             let var = |pl: &Plane, x: isize, y: isize, n: usize| {
@@ -116,62 +131,49 @@ impl LowRes {
         }
         let intra_sum = intra.iter().map(|&c| c as u64).sum();
         let weight = energy.iter().map(|&a| crate::fmath::exp2(-a as f64 / 6.0) as f32).collect();
-        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display }
+        LowRes { plane, mb_w, mb_h, intra, intra_sum, aq: energy, weight, display, sparse }
     }
 }
 
-/// Cheapest of DC, vertical and horizontal prediction from the source neighbours.
+/// Cheapest of DC, vertical, horizontal and gradient prediction from the source neighbours.
 ///
 /// # Safety
 /// The 8x8 block at `p` and the row above / column left of it must be readable.
 unsafe fn intra_cost(p: *const u8, stride: usize, left: bool, top: bool) -> u16 {
-    let mut pred = [0u8; 64];
-    let mut t = [128u8; 8];
-    let mut l = [128u8; 8];
+    let mut e = Edge { top: [128; 16], left: [128; 16], corner: 128, dc: 128 };
     // SAFETY: guaranteed by the caller.
-    unsafe {
+    let [dc, v, h, g] = unsafe {
         if top {
-            t.copy_from_slice(std::slice::from_raw_parts(p.sub(stride), 8));
+            e.top[..8].copy_from_slice(std::slice::from_raw_parts(p.sub(stride), 8));
         }
         if left {
-            for (y, v) in l.iter_mut().enumerate() {
+            for (y, v) in e.left[..8].iter_mut().enumerate() {
                 *v = *p.add(y * stride).sub(1);
             }
         }
-        let st: u32 = t.iter().map(|&v| v as u32).sum();
-        let sl: u32 = l.iter().map(|&v| v as u32).sum();
-        let dc = match (top, left) {
-            (true, true) => (st + sl + 8) >> 4,
-            (true, false) => (st + 4) >> 3,
-            (false, true) => (sl + 4) >> 3,
+        if top && left {
+            e.corner = *p.sub(stride + 1);
+        }
+        let sum = |v: &[u8; 16]| v[..8].iter().map(|&v| v as u32).sum::<u32>();
+        e.dc = match (top, left) {
+            (true, true) => (sum(&e.top) + sum(&e.left) + 8) >> 4,
+            (true, false) => (sum(&e.top) + 4) >> 3,
+            (false, true) => (sum(&e.left) + 4) >> 3,
             _ => 128,
         } as u8;
-        pred.fill(dc);
-        let mut best = pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8);
-        if top {
-            for y in 0..8 {
-                pred[y * 8..y * 8 + 8].copy_from_slice(&t);
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        if left {
-            for y in 0..8 {
-                pred[y * 8..y * 8 + 8].fill(l[y]);
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        if top && left {
-            // Plane through the neighbours' gradients.
-            let tl = *p.sub(stride + 1) as i32;
-            for y in 0..8 {
-                for x in 0..8 {
-                    pred[y * 8 + x] = (t[x] as i32 + l[y] as i32 - tl).clamp(0, 255) as u8;
-                }
-            }
-            best = best.min(pixel::satd(p, stride, pred.as_ptr(), 8, 8, 8));
-        }
-        (best + 6).min(u16::MAX as u32) as u16
+        pixel::satd_intra::<8>(p, stride, &e)
+    };
+    let mut best = dc;
+    if top {
+        best = best.min(v);
     }
+    if left {
+        best = best.min(h);
+    }
+    if top && left {
+        best = best.min(g);
+    }
+    (best + 6).min(u16::MAX as u32) as u16
 }
 
 /// A block of a [`LowRes`] plane, or halfway between two (`a` and `b`, rounded average).
@@ -404,6 +406,13 @@ fn estimate_row<K: Kernels>(
     let mut tmp = [[0u8; 64]; 2];
     for mx in 0..mb_w {
         let i = my * mb_w + mx;
+        if copies_left(cur.sparse, mx, my) {
+            out.cost.set(i, out.cost.get(i - 1));
+            out.mode.set(i, out.mode.get(i - 1));
+            out.mv[0].set(i, left[0]);
+            out.mv[1].set(i, left[1]);
+            continue;
+        }
         let (x, y) = ((mx * 8) as i32, (my * 8) as i32);
         let lo = [-LMARGIN - x, -LMARGIN - y];
         let hi = [(mb_w * 8) as i32 + LMARGIN - 8 - x, (mb_h * 8) as i32 + LMARGIN - 8 - y];

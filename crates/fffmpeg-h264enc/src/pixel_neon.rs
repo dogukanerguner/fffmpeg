@@ -2,7 +2,7 @@
 //! Bit-exact with `pixel::scalar`; block sizes without a vector version fall back
 //! to the reference.
 use crate::frame::Plane;
-use crate::pixel::scalar;
+use crate::pixel::{scalar, Edge};
 use core::arch::aarch64::*;
 
 /// Two rows of four samples in one vector.
@@ -98,16 +98,30 @@ pub unsafe fn ssd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h:
     }
 }
 
+/// Vertical transform of four rows, lane by lane, lowest frequency first.
+#[inline(always)]
+unsafe fn vertical4(d: [int16x8_t; 4]) -> [int16x8_t; 4] {
+    // SAFETY: register-only arithmetic.
+    unsafe {
+        let (s01, d01, s23, d23) =
+            (vaddq_s16(d[0], d[1]), vsubq_s16(d[0], d[1]), vaddq_s16(d[2], d[3]), vsubq_s16(d[2], d[3]));
+        [vaddq_s16(s01, s23), vsubq_s16(s01, s23), vaddq_s16(d01, d23), vsubq_s16(d01, d23)]
+    }
+}
+
 /// Half the sum of the absolute Hadamard coefficients of the two 4x4 blocks whose
 /// difference rows are `d` (eight lanes = two blocks side by side), per 32-bit lane pair.
 #[inline(always)]
 unsafe fn hadamard_8x4(d: [int16x8_t; 4]) -> uint16x8_t {
     // SAFETY: register-only arithmetic.
+    unsafe { abs_rows(vertical4(d)) }
+}
+
+/// The rest of [`hadamard_8x4`] after [`vertical4`].
+#[inline(always)]
+unsafe fn abs_rows(r: [int16x8_t; 4]) -> uint16x8_t {
+    // SAFETY: register-only arithmetic.
     unsafe {
-        // Vertical transform, lane by lane.
-        let (s01, d01, s23, d23) =
-            (vaddq_s16(d[0], d[1]), vsubq_s16(d[0], d[1]), vaddq_s16(d[2], d[3]), vsubq_s16(d[2], d[3]));
-        let r = [vaddq_s16(s01, s23), vsubq_s16(s01, s23), vaddq_s16(d01, d23), vsubq_s16(d01, d23)];
         // Transpose each 4x4 so that vector `k` holds column `k` of both blocks.
         let (t0, t1) = (vtrn1q_s16(r[0], r[1]), vtrn2q_s16(r[0], r[1]));
         let (t2, t3) = (vtrn1q_s16(r[2], r[3]), vtrn2q_s16(r[2], r[3]));
@@ -273,6 +287,118 @@ pub unsafe fn satd(a: *const u8, sa: usize, b: *const u8, sb: usize, w: usize, h
         } else {
             scalar::satd(a, sa, b, sb, w, h)
         }
+    }
+}
+
+/// # Safety
+/// As `scalar::alive_quads`.
+#[inline(always)]
+pub unsafe fn alive_quads(src: *const u8, ss: usize, pred: *const u8, ps: usize, limit: [i16; 3]) -> u8 {
+    // SAFETY: every load covers 16 samples of a row the caller vouches for.
+    unsafe {
+        let core = |d: [int16x8_t; 4]| {
+            let (a, b) = (vaddq_s16(d[0], d[3]), vsubq_s16(d[0], d[3]));
+            let (e, f) = (vaddq_s16(d[1], d[2]), vsubq_s16(d[1], d[2]));
+            [vaddq_s16(a, e), vaddq_s16(vaddq_s16(b, b), f), vsubq_s16(a, e), vsubq_s16(b, vaddq_s16(f, f))]
+        };
+        // Limits along a column of coefficients, with an even and an odd row frequency.
+        let l = |a: i16, b: i16| vreinterpretq_s16_s32(vdupq_n_s32((b as i32) << 16 | a as i32));
+        let limits = [l(limit[0], limit[1]), l(limit[1], limit[2])];
+        let beyond = |d: [int16x8_t; 4]| {
+            let r = core(d);
+            let (t0, t1) = (vtrn1q_s16(r[0], r[1]), vtrn2q_s16(r[0], r[1]));
+            let (t2, t3) = (vtrn1q_s16(r[2], r[3]), vtrn2q_s16(r[2], r[3]));
+            let w = |v| vreinterpretq_s32_s16(v);
+            let c = core([
+                vreinterpretq_s16_s32(vtrn1q_s32(w(t0), w(t2))),
+                vreinterpretq_s16_s32(vtrn1q_s32(w(t1), w(t3))),
+                vreinterpretq_s16_s32(vtrn2q_s32(w(t0), w(t2))),
+                vreinterpretq_s16_s32(vtrn2q_s32(w(t1), w(t3))),
+            ]);
+            let even = vmaxq_s16(vabsq_s16(c[0]), vabsq_s16(c[2]));
+            let odd = vmaxq_s16(vabsq_s16(c[1]), vabsq_s16(c[3]));
+            vorrq_u16(vcgtq_s16(even, limits[0]), vcgtq_s16(odd, limits[1]))
+        };
+        let mut out = 0;
+        for half in 0..2 {
+            let mut any = [vdupq_n_u16(0); 2];
+            for y in [8 * half, 8 * half + 4] {
+                let d = [0, 1, 2, 3]
+                    .map(|k| sub_row::<16>(vld1q_u8(src.add((y + k) * ss)), vld1q_u8(pred.add((y + k) * ps))));
+                for i in 0..2 {
+                    any[i] = vorrq_u16(any[i], beyond([d[0][i], d[1][i], d[2][i], d[3][i]]));
+                }
+            }
+            for i in 0..2 {
+                out |= ((vmaxvq_u16(any[i]) != 0) as u8) << (2 * half + i);
+            }
+        }
+        out
+    }
+}
+
+/// The transform of the four lanes of each half, lowest frequency first.
+#[inline(always)]
+unsafe fn horizontal4(v: int16x8_t) -> int16x8_t {
+    // SAFETY: register-only arithmetic.
+    unsafe {
+        let (a, b) = (vtrn1q_s16(v, v), vtrn2q_s16(v, v));
+        let u = vreinterpretq_s32_s16(vtrn1q_s16(vaddq_s16(a, b), vsubq_s16(a, b)));
+        let (a, b) = (vreinterpretq_s16_s32(vtrn1q_s32(u, u)), vreinterpretq_s16_s32(vtrn2q_s32(u, u)));
+        let w = |v| vreinterpretq_s32_s16(v);
+        vreinterpretq_s16_s32(vtrn1q_s32(w(vaddq_s16(a, b)), w(vsubq_s16(a, b))))
+    }
+}
+
+/// # Safety
+/// As `scalar::satd_intra`.
+#[inline(always)]
+pub unsafe fn satd_intra<const N: usize>(src: *const u8, ss: usize, e: &Edge) -> [u32; 4] {
+    // SAFETY: every load covers 4 or 8 samples of the block or of the edge.
+    unsafe {
+        let zero = vdupq_n_s16(0);
+        // Four times the transform of the samples above, for two blocks each: they are the
+        // coefficients of the first row. Those of the first column come from the left.
+        // A 4x4 block fills both halves, so that everything counts twice.
+        let load = |p: *const u8| {
+            let v = if N == 4 { vreinterpret_u8_u32(vld1_dup_u32(p as *const u32)) } else { vld1_u8(p) };
+            vreinterpretq_s16_u16(vmovl_u8(v))
+        };
+        let row = |x: usize| horizontal4(vshlq_n_s16::<2>(load(e.top.as_ptr().add(x))));
+        let top = [row(0), row(N.saturating_sub(8))];
+        let first = vreinterpretq_u16_u64(vdupq_n_u64(0xffff));
+        let top_ac = top.map(|t| vbslq_s16(first, zero, t));
+        let dc = vreinterpretq_s16_s32(vsetq_lane_s32::<0>(0x0010_0010 * e.dc as i32, vdupq_n_s32(0)));
+        let mut total = vdupq_n_u32(0);
+        // What the prediction changes: the sum of `|c - p| - |c|`.
+        let mut change = [vdupq_n_s32(0); 4];
+        let mut add = |k: usize, c: int16x8_t, abs: int16x8_t, p: int16x8_t| {
+            change[k] = vpadalq_s16(change[k], vsubq_s16(vabdq_s16(c, p), abs));
+        };
+        for y in (0..N).step_by(4) {
+            let l = |k: usize| 4 * e.left[y + k] as i16;
+            let (a, b, c, d) = (l(0) + l(1), l(2) + l(3), l(0) - l(1), l(2) - l(3));
+            let (a, b, c, d) = (a + b, a - b, c + d, c - d);
+            let left = vld1q_s16([a, a, b, b, c, c, d, d].as_ptr());
+            for x in (0..N).step_by(8) {
+                let s = |k: usize| load(src.add((y + k) * ss + x));
+                let r = vertical4([s(0), s(1), s(2), s(3)]);
+                total = vpadalq_u16(total, abs_rows(r));
+                let row = horizontal4(r[0]);
+                let col = vpaddq_s16(vpaddq_s16(r[0], r[1]), vpaddq_s16(r[2], r[3]));
+                let (arow, acol) = (vabsq_s16(row), vabsq_s16(col));
+                let t = top[x / 8];
+                add(0, col, acol, dc);
+                add(1, row, arow, t);
+                add(2, col, acol, left);
+                add(3, row, arow, top_ac[x / 8]);
+                let g = a - 16 * e.corner as i16;
+                let l = vsetq_lane_s16::<0>(g + vgetq_lane_s16::<0>(t), left);
+                add(3, col, acol, vsetq_lane_s16::<1>(g + vgetq_lane_s16::<4>(t), l));
+            }
+        }
+        let total = vaddvq_u32(total) as i32;
+        change.map(|c| (total + (vaddvq_s32(c) >> 1)) as u32 >> (N == 4) as u32)
     }
 }
 

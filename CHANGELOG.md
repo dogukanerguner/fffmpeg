@@ -4,11 +4,19 @@
 
 - `libfffh264` is faster from `veryfast` to `medium`: motion search kernels that compare several positions at once,
   picture type decisions on a thread of their own, and partitions, Intra 4x4 and skip only tried where they can pay.
-  At the same preset it needs as few bits as before (`veryfast` 0.4 % more, `faster` and `medium` slightly fewer);
+  At the same preset it needs about as few bits as before (`veryfast` 1 % more);
   `fast` now optimises the quantisation and needs 2.7 % fewer. CRF keeps its scale. On x86-64, too, these presets
-  now take less time than libx264's on average (`veryfast` 0.89–0.94 times). `veryfast` looks 20 pictures ahead
+  now take less time than libx264's on average (`veryfast` 0.80–0.89 times, `medium` 0.74–0.80 times). `veryfast` looks 20 pictures ahead
   (it was 10) and no longer decides where B pictures pay (`-b_strategy 1` brings that back). The streams of these four
   presets differ from those of 0.4.0.
+- `libfffh264 -preset ultrafast` and `superfast`: better motion search and skip decisions, cheaper intra decisions and a steadier
+  quantiser. On x86-64 `ultrafast` now takes 0.98 times as long as OpenH264 with one thread and 0.82 times with all of
+  four, `superfast` 1.11 and 0.88 times (0.4.0, in earlier runs on such machines: 1.35 and
+  1.04, 1.81 and 1.40).
+  `ultrafast` needs 6 % fewer bits at equal PSNR than before and is still a Constrained Baseline stream: 9 % more bits
+  than OpenH264, which uses CABAC (it was 17 %), and 37 % fewer than libx264's `ultrafast` (15 clips). `superfast` needs
+  1.7 % more bits than before, 16 % fewer than OpenH264 and 11 % fewer than libx264's.
+- `libfffh264 -tune zerolatency` hands out every picture at once with several threads, too; it was one picture late.
 - **Stream keys and passwords are no longer printed.** Messages, reports and `fffprobe` show `***` for the key and
   the query of `rtmp(s)://` URLs and for user names and passwords in any URL.
 - Live output can reconnect: `-reconnect 1` on `rtmp(s)://` outputs, or ffmpeg's `fifo` muxer (`-f fifo
