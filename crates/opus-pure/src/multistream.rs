@@ -468,8 +468,8 @@ impl OpusMSDecoder {
         result
     }
 
-    /// Decode one multistream packet into a new plane for every channel, each sample times
-    /// `gain`. Returns the number of samples per channel.
+    /// Decode one multistream packet into one plane for every channel (what they held is
+    /// replaced), each sample times `gain`. Returns the number of samples per channel.
     pub fn decode_planar(
         &mut self,
         packet: &[u8],
@@ -481,11 +481,13 @@ impl OpusMSDecoder {
             return Err(Error::buffer_too_small(self.layout.nb_channels, planes.len()));
         }
         self.decode_streams(packet, frame_size, false, |chan, samples| {
-            planes[chan] = match samples {
-                Samples::Mono(s) => s.iter().map(|&v| v * gain).collect(),
-                Samples::Left(s) => s.iter().map(|s| s[0] * gain).collect(),
-                Samples::Right(s) => s.iter().map(|s| s[1] * gain).collect(),
-                Samples::Silence(n) => vec![0.0; n],
+            let out = &mut planes[chan];
+            out.clear();
+            match samples {
+                Samples::Mono(s) => out.extend(s.iter().map(|&v| v * gain)),
+                Samples::Left(s) => out.extend(s.iter().map(|s| s[0] * gain)),
+                Samples::Right(s) => out.extend(s.iter().map(|s| s[1] * gain)),
+                Samples::Silence(n) => out.resize(n, 0.0),
             }
         })
     }

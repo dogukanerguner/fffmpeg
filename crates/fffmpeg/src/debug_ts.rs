@@ -107,7 +107,7 @@ pub fn encoder_gives(label: &str, media: MediaType, p: &Packet) {
 }
 
 pub fn muxed(label: &str, p: &Packet) {
-    log_info!("{} muxer <- {} size:{}", ctx(label), times(p, ""), p.data.len());
+    log_info!("{} muxer <- {} size:{}", ctx(label), times(p, ""), p.size());
 }
 
 /// A frame that leaves the filters for output stream `file`:`o`.
