@@ -14,9 +14,10 @@ const BURST: Duration = Duration::from_millis(2);
 const OVERHEAD: usize = 44;
 
 struct Stored {
-    /// The whole packet, encrypted.
+    /// The payload; from its first transmission on the whole packet, encrypted.
     packet: Vec<u8>,
-    /// When the program gave it to us.
+    message: u32,
+    /// When the program gave it to us; then its time stamp (`Sender::seal`).
     at: Instant,
     /// When it was sent last.
     sent: Option<Instant>,
@@ -65,6 +66,8 @@ pub struct Sender {
     measured: (Instant, u64),
     /// Older packets are given up.
     limit: Option<Duration>,
+    /// A time stamp may be so much older than the transmission.
+    backdated: Duration,
     pub totals: Totals,
 }
 
@@ -103,6 +106,7 @@ impl Sender {
             rate: o.rate(0),
             measured: (now, 0),
             limit: limit.map(|d| (d + peer_latency).max(Duration::from_secs(1)) + Duration::from_millis(20)),
+            backdated: peer_latency / 8,
             totals: Totals::default(),
         }
     }
@@ -119,26 +123,42 @@ impl Sender {
 
     /// Take the payload of a packet.
     pub fn push(&mut self, payload: &[u8], now: Instant) {
-        let seq = seq_add(self.base, self.store.len() as u32);
-        let time = now.saturating_duration_since(self.start).as_micros() as u32;
-        let key = self.keys.as_ref().map_or(0, |k| k.active);
-        let mut packet = packet::data(seq, self.message, key, time, self.peer_id, payload);
-        if let Some(k) = &self.keys {
-            k.seal(seq, &mut packet);
-            self.encrypted += 1;
-        }
-        self.message = match self.message + 1 {
+        let message = self.message;
+        self.message = match message + 1 {
             m if m >> 26 == 0 => m,
             _ => 1,
         };
         self.measured.1 += (payload.len() + OVERHEAD) as u64;
-        self.store.push_back(Stored { packet, at: now, sent: None, again: false, resent: false });
+        self.store.push_back(Stored {
+            packet: payload.to_vec(),
+            message,
+            at: now,
+            sent: None,
+            again: false,
+            resent: false,
+        });
+    }
+
+    /// Make the packet of a payload that is sent for the first time.
+    fn seal(&mut self, i: usize, now: Instant) {
+        let seq = seq_add(self.base, i as u32);
+        let p = &mut self.store[i];
+        // The peer hands it out a fixed time after its time stamp. If it had to wait here (for
+        // room at the peer), that must not be taken from the time there is to send it again.
+        p.at = p.at.max(now.checked_sub(self.backdated).unwrap_or(p.at));
+        let time = p.at.saturating_duration_since(self.start).as_micros() as u32;
+        let key = self.keys.as_ref().map_or(0, |k| k.active);
+        p.packet = packet::data(seq, p.message, key, time, self.peer_id, &p.packet);
+        if let Some(k) = &self.keys {
+            k.seal(seq, &mut p.packet);
+            self.encrypted += 1;
+        }
     }
 
     /// Announce, change and forget keys.
     fn change_keys(&mut self, now: Instant) {
         let behind = seq_diff(self.key_since, self.base) > 0;
-        let next = seq_add(self.base, self.store.len() as u32);
+        let next = seq_add(self.base, self.sent as u32);
         let Some(k) = &mut self.keys else { return };
         if self.encrypted >= self.announce && !self.prepared {
             k.forget_old();
@@ -261,6 +281,9 @@ impl Sender {
                     self.sent
                 }
             };
+            if i == self.sent {
+                self.seal(i, now);
+            }
             let p = &mut self.store[i];
             if p.sent.is_some() {
                 packet::mark_retransmitted(&mut p.packet);
@@ -323,5 +346,27 @@ mod tests {
         // packet 10 is not there yet: no third key, however long it takes
         assert_eq!(run(&mut s, 100, false), (Some(3 - first.unwrap()), 1));
         assert_eq!(run(&mut s, 10, true), (first, 2));
+    }
+
+    #[test]
+    fn waiting_for_room_takes_nothing_from_the_latency() {
+        let o = SrtOptions::parse("srt://h:1", &Default::default()).unwrap();
+        let start = Instant::now();
+        // room for two packets
+        let mut s = Sender::new(&o, (1, 0, start), None, (2, Duration::from_millis(800), true), start);
+        let mut times = Vec::new();
+        let mut pump = |s: &mut Sender, at: u64| {
+            s.pump(start + Duration::from_millis(at), Duration::from_secs(9), &mut |p| {
+                if let Some(packet::Packet::Data(d)) = packet::parse(p) {
+                    times.push(d.time / 1000);
+                }
+            });
+        };
+        (0..4).for_each(|i| s.push(&[0; 100], start + Duration::from_millis(i)));
+        pump(&mut s, 5);
+        s.acknowledged(2, Some(2), start + Duration::from_millis(700));
+        pump(&mut s, 700);
+        // the first two keep the time when they were written, the others are at most 100 ms old
+        assert_eq!(times, [0, 1, 600, 600]);
     }
 }

@@ -292,6 +292,17 @@ fn as_fast_as_it_goes() {
     assert!(got == d, "{} of {}", got.len(), d.len());
 }
 
+/// Packets wait for room at the receiver. That does not count as part of the latency, or there
+/// would be no time to repeat what gets lost.
+#[test]
+fn as_fast_as_it_goes_with_losses() {
+    let d = data(15_000_000);
+    for q in ["", "&passphrase=correct horse&cryptomode=gcm"] {
+        let got = transfer(&d, true, &format!("connect_timeout=20000&latency=1000000{q}"), q, 10, usize::MAX / 2);
+        assert!(got == d, "{} of {}", got.len(), d.len());
+    }
+}
+
 #[test]
 fn late_packets_are_skipped() {
     // No time to send anything again: holes, but the stream goes on and ends.
