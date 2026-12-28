@@ -1,4 +1,5 @@
-//! AC-3 (Dolby Digital) encoder, written from ATSC A/52 / ETSI TS 102 366.
+//! AC-3 (Dolby Digital) and E-AC-3 (Dolby Digital Plus) encoder, written from ATSC A/52 /
+//! ETSI TS 102 366.
 //!
 //! * 32, 44.1 and 48 kHz, every channel mode from mono to 3/2 with and without LFE, the
 //!   nineteen nominal bit rates from 32 to 640 kbit/s at a constant rate.
@@ -6,6 +7,9 @@
 //!   flags, D15 / D25 / D45 / reused exponents chosen by cost, parametric bit
 //!   allocation with one SNR offset per frame.
 //! * Not used: delta bit allocation, dynamic range control words, dual mono (1+1).
+//! * E-AC-3 streams are one independent substream with six blocks per frame at any bit
+//!   rate that fits (at most 2048 words per frame); the adaptive hybrid transform,
+//!   spectral extension and enhanced coupling are not used.
 //!
 //! | option | values |
 //! |---|---|
@@ -98,7 +102,7 @@ fn level(o: &Options, name: &str, levels: &[(f32, u8)], range: std::ops::RangeIn
     Ok(levels.iter().find(|l| (l.0 - v).abs() < 0.01).map(|l| l.1))
 }
 
-fn metadata(o: &Options) -> Result<Metadata> {
+fn metadata(o: &Options, eac3: bool) -> Result<Metadata> {
     const MODE: &[(&str, i64)] = &[("notindicated", 0), ("off", 1), ("on", 2)];
     use std::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
     const FULL: [(f32, u8); 8] =
@@ -135,6 +139,13 @@ fn metadata(o: &Options) -> Result<Metadata> {
     let xbsi2 = (ex.is_some() || headphone.is_some() || adc.is_some())
         .then(|| [ex.unwrap_or(0) as u8, headphone.unwrap_or(0) as u8, adc.unwrap_or(0) as u8]);
     let dialnorm = choice(o, "dialnorm", &[], -31..=-1)?.unwrap_or(-31);
+    if eac3 && adc.is_some() && production.is_none() {
+        // sent as part of the production information
+        return Err(Error::arg("eac3: mixing_level must be set if ad_conv_type is set"));
+    }
+    let info = production.is_some()
+        || xbsi2.is_some()
+        || ["dsur_mode", "copyright", "original"].iter().any(|n| o.get(n).is_some_and(|v| v.trim() != "-1"));
     Ok(Metadata {
         center_mix: center.unwrap_or(1),
         surround_mix: surround.unwrap_or(1),
@@ -145,6 +156,7 @@ fn metadata(o: &Options) -> Result<Metadata> {
         original: choice(o, "original", &[], -1..=1)? != Some(0),
         xbsi1,
         xbsi2,
+        info,
     })
 }
 
@@ -190,7 +202,7 @@ pub struct Ac3Encoder {
     flushed: bool,
 }
 
-/// Encoder factory registered for [`CodecId::Ac3`]; the options are listed in the
+/// Encoder factory registered for [`CodecId::Ac3`] and [`CodecId::Eac3`]; the options are listed in the
 /// module documentation.
 pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     Ok(Box::new(Ac3Encoder::new(cfg)?))
@@ -217,16 +229,29 @@ impl Ac3Encoder {
             )));
         };
         let fbw = FBW_CHANNELS[acmod as usize] as usize;
+        let eac3 = p.codec_id == CodecId::Eac3;
         let kbps = match p.bit_rate {
             0 => default_rate(fbw),
             b => b.div_ceil(1000).max(1),
         };
         let rate_index = (0..BITRATES.len()).min_by_key(|&i| (BITRATES[i] as u64).abs_diff(kbps)).unwrap_or(0);
-        let kbps = BITRATES[rate_index] as f64;
-        let meta = metadata(o)?;
+        let bit_rate = match p.bit_rate {
+            b if eac3 && b > 0 => b,
+            _ => BITRATES[rate_index] as u64 * 1000,
+        };
+        if eac3 {
+            // one to 2048 words per frame
+            let (low, high) = ((p.sample_rate as u64).div_ceil(96), 2048 * p.sample_rate as u64 / 96);
+            if !(low..=high).contains(&bit_rate) {
+                return Err(Error::arg(format!(
+                    "eac3: invalid bit rate {bit_rate}, must be {low} to {high} for this sample rate"
+                )));
+            }
+        }
+        let meta = metadata(o, eac3)?;
         // the metadata of an option that never changes: accepted for ffmpeg's sake
         let _ = o.get_bool("per_frame_metadata", false);
-        let rate = kbps * 1000.0 / fbw as f64;
+        let rate = bit_rate as f64 / fbw as f64;
         let cutoff = match o.get_parsed::<f64>("cutoff")? {
             Some(c) if c > 0.0 => c,
             _ => cutoff_for_rate(rate * 48000.0 / p.sample_rate as f64).min(p.sample_rate as f64 / 2.0),
@@ -238,9 +263,9 @@ impl Ac3Encoder {
         let coupling = coupling_range(mode, band, fbw, rate, bandwidth_code);
         let rematrix = o.get_bool("stereo_rematrixing", true);
 
-        let mut params = CodecParameters::audio(CodecId::Ac3, p.sample_rate, p.channels, SampleFormat::F32);
+        let mut params = CodecParameters::audio(if eac3 { CodecId::Eac3 } else { CodecId::Ac3 }, p.sample_rate, p.channels, SampleFormat::F32);
         params.channel_mask = mask;
-        params.bit_rate = BITRATES[rate_index] as u64 * 1000;
+        params.bit_rate = bit_rate;
         params.frame_size = FRAME_SIZE as u32;
         params.initial_padding = OVERLAP as u32;
         let time_base = if cfg.time_base.num > 0 && cfg.time_base.den > 0 {
@@ -254,7 +279,19 @@ impl Ac3Encoder {
         };
         Ok(Ac3Encoder {
             params,
-            cfg: FrameConfig { acmod, fbw, lfe, order, sr_code, rate_index, bandwidth_code, rematrix, coupling, meta },
+            cfg: FrameConfig {
+                acmod,
+                fbw,
+                lfe,
+                order,
+                sr_code,
+                rate_index,
+                bandwidth_code,
+                rematrix,
+                coupling,
+                meta,
+                eac3: eac3.then_some(bit_rate),
+            },
             time_base,
             buf: vec![vec![0.0; OVERLAP]; p.channels as usize],
             batch: if workers > 1 { (workers * 4).clamp(8, 256) } else { 1 },
@@ -271,7 +308,7 @@ impl Ac3Encoder {
         })
     }
 
-    fn encode_buffered(&mut self, flush: bool) {
+    fn encode_buffered(&mut self, flush: bool) -> Result<()> {
         // The overlap of the last frame has to be coded too.
         let frames = if flush && self.samples_in > 0 {
             let total = (self.samples_in + OVERLAP as u64).div_ceil(FRAME_SIZE as u64);
@@ -284,7 +321,7 @@ impl Ac3Encoder {
             (self.buf[0].len() - OVERLAP) / FRAME_SIZE
         };
         if frames == 0 || (!flush && frames < self.batch) {
-            return;
+            return Ok(());
         }
         let (cfg, buf, first) = (&self.cfg, &self.buf, self.frames_out);
         let one = |i: usize, enc: &mut FrameEncoder| {
@@ -294,7 +331,7 @@ impl Ac3Encoder {
             }
             enc.encode(cfg, &x[..buf.len()], first + i as u64)
         };
-        let packets: Vec<Vec<u8>> = if self.parallel && frames > 1 {
+        let packets: Result<Vec<Vec<u8>>> = if self.parallel && frames > 1 {
             let run = || {
                 (0..frames).into_par_iter().with_min_len(2).map_init(FrameEncoder::new, |enc, i| one(i, enc)).collect()
             };
@@ -308,7 +345,7 @@ impl Ac3Encoder {
         let rate = Rational::new(1, self.params.sample_rate as i64);
         let start = self.start_pts.unwrap_or(0);
         let at = |samples: i64| start + rescale(samples - OVERLAP as i64, rate, self.time_base);
-        for data in packets {
+        for data in packets? {
             let from = self.frames_out as i64 * FRAME_SIZE as i64;
             self.frames_out += 1;
             let mut to = from + FRAME_SIZE as i64;
@@ -328,6 +365,7 @@ impl Ac3Encoder {
         for ch in &mut self.buf {
             ch.drain(..frames * FRAME_SIZE);
         }
+        Ok(())
     }
 }
 
@@ -384,8 +422,7 @@ impl Encoder for Ac3Encoder {
             AudioData::F32(p) => append(p),
             other => append(&other.to_f32()),
         }
-        self.encode_buffered(false);
-        Ok(())
+        self.encode_buffered(false)
     }
 
     fn receive_packet(&mut self) -> Result<Packet> {
@@ -398,7 +435,7 @@ impl Encoder for Ac3Encoder {
 
     fn flush(&mut self) -> Result<()> {
         if !self.flushed {
-            self.encode_buffered(true);
+            self.encode_buffered(true)?;
             self.flushed = true;
         }
         Ok(())
