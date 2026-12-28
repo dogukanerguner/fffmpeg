@@ -87,6 +87,9 @@ impl Eq {
                 p[i] = LOW[i];
             }
         }
+        // (ffmpeg keeps the values as `float`: 0.06 is a little less than that, which the
+        // truncation in the table shows)
+        let p = p.map(|v| v as f32 as f64);
         let contrast = p[0].clamp(-1000.0, 1000.0);
         let brightness = p[1].clamp(-1.0, 1.0);
         let saturation = p[2].clamp(0.0, 3.0);
@@ -180,6 +183,8 @@ mod tests {
         let frames = clip(PixelFormat::Yuv420p, 128, 96, 3);
         for a in [
             "contrast=1.2:brightness=0.05:saturation=1.3",
+            "brightness=0.06",
+            "contrast=1.3:brightness=-0.1:saturation=2",
             "gamma=1.6:gamma_r=1.2:gamma_b=0.8:gamma_weight=0.7",
             "contrast=9:brightness=-0.2",
             "contrast=-1.5:saturation=0.4:gamma=0.7",

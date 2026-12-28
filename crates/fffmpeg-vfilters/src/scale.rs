@@ -11,8 +11,14 @@ use fffmpeg_core::{
 
 const VARS: &[&str] = &[
     "in_w", "iw", "in_h", "ih", "out_w", "ow", "out_h", "oh", "a", "sar", "dar", "hsub", "vsub", "ohsub", "ovsub", "n",
-    "t", "pos",
+    "t", "pos", "ref_w", "rw", "ref_h", "rh", "ref_a", "ref_sar", "rsar", "ref_dar", "rdar",
 ];
+
+/// Does an expression ask for the size of a second input (`scale=rw:rh`)?
+fn names_reference(expr: &str) -> bool {
+    expr.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|w| w.starts_with("ref_") || matches!(w, "rw" | "rh" | "rsar" | "rdar"))
+}
 
 /// Formats the scaler handles natively.
 pub fn scale_formats() -> Vec<PixelFormat> {
@@ -30,10 +36,13 @@ pub fn scale_formats() -> Vec<PixelFormat> {
 
 /// Evaluate the `w` / `h` expressions for an input link (ffmpeg semantics; the results
 /// may still be zero or negative — see [`adjust_dims`]).
-pub fn eval_size(wexpr: &str, hexpr: &str, inp: &LinkInfo) -> Result<(i64, i64)> {
+pub fn eval_size(wexpr: &str, hexpr: &str, inp: &LinkInfo, reference: Option<&LinkInfo>) -> Result<(i64, i64)> {
     let (hs, vs) = util::chroma_shifts(inp.pix_fmt);
     let sar = util::sar_or_one(inp.sar).as_f64();
     let a = inp.width as f64 / inp.height.max(1) as f64;
+    let (rw, rh, rsar) = reference.map_or((f64::NAN, f64::NAN, f64::NAN), |r| {
+        (r.width as f64, r.height as f64, util::sar_or_one(r.sar).as_f64())
+    });
     let mut v = [
         inp.width as f64,
         inp.width as f64,
@@ -53,6 +62,15 @@ pub fn eval_size(wexpr: &str, hexpr: &str, inp: &LinkInfo) -> Result<(i64, i64)>
         0.0,
         0.0,
         f64::NAN,
+        rw,
+        rw,
+        rh,
+        rh,
+        rw / rh,
+        rsar,
+        rsar,
+        rw / rh * rsar,
+        rw / rh * rsar,
     ];
     let we = Expr::parse(wexpr, VARS)?;
     let he = Expr::parse(hexpr, VARS)?;
@@ -199,6 +217,10 @@ fn local_pos(pos: i64, sub: u32) -> f64 {
 type SwsKey = (PixelFormat, usize, usize, ColorInfo, ColorInfo);
 
 pub struct Scale {
+    /// The size expressions name a second input.
+    reference: bool,
+    /// The first input is over.
+    over: bool,
     wexpr: String,
     hexpr: String,
     kernel: Kernel,
@@ -261,6 +283,8 @@ pub fn make(o: &Options) -> Result<Box<dyn Filter>> {
     Expr::parse(&wexpr, VARS)?;
     Expr::parse(&hexpr, VARS)?;
     Ok(Box::new(Scale {
+        reference: names_reference(&wexpr) || names_reference(&hexpr),
+        over: false,
         wexpr,
         hexpr,
         kernel,
@@ -498,13 +522,14 @@ impl Scale {
 
 impl Filter for Scale {
     fn inputs(&self) -> Vec<MediaType> {
-        vec![MediaType::Video]
+        // the second input, if there is one, only says how large it is
+        vec![MediaType::Video; 1 + self.reference as usize]
     }
     fn outputs(&self) -> Vec<MediaType> {
         vec![MediaType::Video]
     }
-    fn accepted_pix_fmts(&self, _pad: usize) -> Option<Vec<PixelFormat>> {
-        Some(scale_formats())
+    fn accepted_pix_fmts(&self, pad: usize) -> Option<Vec<PixelFormat>> {
+        (pad == 0).then(scale_formats)
     }
     fn negotiate_output_pix_fmt(&mut self, input: PixelFormat, want: PixelFormat) -> bool {
         self.want_fmt = mid_format(input, want).map(|_| want);
@@ -520,7 +545,7 @@ impl Filter for Scale {
         if inp.width == 0 || inp.height == 0 {
             return Err(Error::arg("scale: input has no size"));
         }
-        let (w, h) = eval_size(&self.wexpr, &self.hexpr, inp)?;
+        let (w, h) = eval_size(&self.wexpr, &self.hexpr, inp, inputs.get(1))?;
         let (w, h) = adjust_dims(w, h, inp.width, inp.height, self.force_oar, self.divisible)?;
         self.out_w = w;
         self.out_h = h;
@@ -555,7 +580,17 @@ impl Filter for Scale {
         out.color = self.out_color(inp.pix_fmt, self.in_color(inp.color));
         Ok(vec![out])
     }
-    fn push(&mut self, _pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+    fn input_eof(&mut self, pad: usize, _out: &mut FilterOutput) -> Result<()> {
+        self.over |= pad == 0;
+        Ok(())
+    }
+    fn is_done(&self) -> bool {
+        self.reference && self.over
+    }
+    fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
+        if pad > 0 {
+            return Ok(());
+        }
         let mut src = frame.into_video()?;
         if self.out_w == 0 {
             return Err(Error::invalid("scale: not configured"));

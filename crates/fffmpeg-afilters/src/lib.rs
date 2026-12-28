@@ -10,6 +10,7 @@
 //! | [`channels`] | `pan`, `channelmap`, `channelsplit`, `join`, `amerge`, `achannels` |
 //! | [`basic`] | `anull`, `acopy`, `asplit`, `volume`, `atrim`, `asetpts`, `asetrate`, `asettb`, `apad`, `adelay`, `aloop`, `areverse`, `asetnsamples` |
 //! | [`mix`] | `amix`, `afade`, `acrossfade` |
+//! | [`pair`] | `sidechaincompress`, `sidechaingate`, `amultiply`, `aeval` |
 //! | [`tempo`] | `atempo` |
 //! | [`biquad`] | `lowpass`, `highpass`, `bandpass`, `bandreject`, `allpass`, `equalizer`, `bass`, `lowshelf`, `treble`, `highshelf`, `biquad` |
 //! | [`fireq`] | `firequalizer`, `superequalizer` |
@@ -39,12 +40,14 @@ pub mod biquad;
 pub mod channels;
 pub mod fireq;
 pub mod mix;
+pub mod pair;
 pub mod resample;
 mod sine_table;
 pub mod sources;
 pub mod swr;
 pub mod swrmix;
 pub mod tempo;
+pub mod toys;
 
 pub mod analysis;
 pub mod dynamics;
@@ -65,6 +68,8 @@ pub fn register(reg: &mut Registry) {
     channels::register(reg);
     fireq::register(reg);
     mix::register(reg);
+    pair::register(reg);
+    toys::register(reg);
     resample::register(reg);
     sources::register(reg);
     tempo::register(reg);
@@ -94,10 +99,11 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), total, "duplicate filter names");
-        assert_eq!(total, 74, "unexpected number of registered filters");
+        assert_eq!(total, 83, "unexpected number of registered filters");
         for d in &reg.filters {
             let args = match d.name {
                 "pan" => "stereo|c0=c0|c1=c0",
+                "aeval" => "val(0)",
                 "aevalsrc" => "sin(t):d=0.1",
                 "sine" | "anullsrc" | "anoisesrc" => "d=0.1",
                 "chorus" => "0.5:0.9:50|60:0.4|0.32:0.25|0.4:2|1.3",

@@ -90,6 +90,7 @@ pub fn make_fps(o: &Options) -> Result<Box<dyn Filter>> {
     let spec = get(o, &["fps"]).unwrap_or("25");
     let rate = match spec.trim() {
         "source_fps" => Rational::ZERO,
+        "ntsc_film" => Rational::new(24000, 1001),
         s => Rational::parse(s)
             .filter(|r| r.num > 0 && r.den > 0)
             .ok_or_else(|| Error::arg(format!("fps: invalid frame rate '{spec}'")))?,
@@ -161,7 +162,8 @@ impl Fps {
         let end = match f.pts {
             Some(pts) if f.duration > 0 => {
                 let mode = if self.eof_pass { Round::Up } else { self.round };
-                rescale_rnd(pts + f.duration, f.time_base, self.out_tb, mode)
+                let hold = rescale_rnd(f.hold_us, Rational::MICROS, f.time_base, Round::Near);
+                rescale_rnd(pts + f.duration.max(hold), f.time_base, self.out_tb, mode)
             }
             _ => (*p).max(self.next_out) + 1,
         };

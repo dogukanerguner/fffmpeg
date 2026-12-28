@@ -344,7 +344,7 @@ impl Filter for Scale2Ref {
             ("main_hsub", (1u32 << hs) as f64),
             ("main_vsub", (1u32 << vs) as f64),
         ];
-        let (w, h) = scale::eval_size(&substitute(&wexpr, &mvars), &substitute(&hexpr, &mvars), reference)
+        let (w, h) = scale::eval_size(&substitute(&wexpr, &mvars), &substitute(&hexpr, &mvars), reference, None)
             .map_err(|e| Error::arg(format!("scale2ref: {e}")))?;
         let force_oar = match o.get("force_original_aspect_ratio").map(|s| s.trim()) {
             None | Some("disable") | Some("0") => 0,

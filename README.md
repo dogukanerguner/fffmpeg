@@ -99,7 +99,7 @@ C libraries of the same name. Real LAME (LGPL, C) is available behind `--feature
 
 ### Filters
 
-About 175 filters. A selection:
+More than 200 filters. A selection:
 
 * **Video:** `scale`, `crop`, `pad`, `hflip`, `vflip`, `transpose`, `rotate`, `format`, `fps`,
   `setpts`, `trim`, `select`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`,
@@ -238,6 +238,39 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
   `localport`, `ttl`, `reuse`, `broadcast`, `buffer_size`, `fifo_size` and `timeout` (µs), in the URL
   query or as options. MPEG-TS is sent as seven whole packets per datagram (1316 bytes) unless `pkt_size`
   is given; ffmpeg fills 1472 bytes.
+
+#### SRT
+
+`srt://host:port` for input and output, in pure Rust, written from the protocol's Internet-Draft:
+
+```sh
+fffmpeg -re -i in.mp4 -c copy -f mpegts 'srt://host:9000?streamid=publish:live/x&passphrase=...&latency=200000'
+fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
+```
+
+* Caller and listener (one peer), each of them sending or receiving; `connect_timeout` (ms), `listen_timeout`,
+  `timeout` / `rw_timeout` (µs).
+* Live mode: lost packets are sent again, everything is handed out `latency` µs after it was sent (default
+  120 ms, the larger value of the two sides counts; also `rcvlatency`, `peerlatency`), and what comes later than
+  that is dropped (`tlpktdrop`, `snddropdelay`). How much was lost is said at the end.
+* Encryption with a `passphrase`: AES-128, 192 or 256 in counter mode (`pbkeylen`), changing keys
+  (`kmrefreshrate`, `kmpreannounce`). A peer without the right passphrase is refused unless `enforced_encryption`
+  is 0. Passphrases and stream ids are not printed.
+* `streamid`, `payload_size` / `pkt_size` (default 1316), `maxbw`, `inputbw`, `oheadbw`, `mss`, `ffs`, `nakreport`,
+  `linger`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`. Units are ffmpeg's. Options go in the
+  URL's query (percent-encoded) or in front of the URL.
+* `-reconnect 1`, `-f fifo` and `tee` work as for RTMP (see there). A sender that listens waits for the next receiver.
+* At the end the sender waits until everything has arrived and was handed out, at most 5 s (`linger`).
+* Without `-re` a file goes out as fast as SRT allows (1 Gbit/s unless `maxbw` says less), and what the network then
+  loses can only be repaired within the latency: use `-re`, or a latency of seconds.
+
+Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in both roles and directions, with 2 and 10 %
+of the packets lost, and against MediaMTX and SRS.
+
+**Missing**: the rendezvous mode, connection groups (bonding), the packet filter (forward error correction), the
+file and buffer modes (`transtype=file`, `messageapi=0`), AES-GCM, serving several callers from one listener, and
+peers older than SRT 1.3. The first four are refused with an error. `lossmaxttl` and `sndbuf` are accepted and do
+nothing: how long a gap may be one of packets out of order is learned from the stream.
 
 #### Sockets (`tcp://`, `unix:`)
 
@@ -637,8 +670,8 @@ This list is long on purpose.
 
 **Missing entirely**
 
-* Network protocols: `rtmp(s)://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
-  sections above). Everything else is missing: no `rtsp://`, `srt://`, `rtp://`, `rist://`, no MPEG-DASH
+* Network protocols: `rtmp(s)://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
+  sections above). Everything else is missing: no `rtsp://`, `rtp://`, `rist://`, no MPEG-DASH
   (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
@@ -659,8 +692,8 @@ This list is long on purpose.
 Measured by the compatibility corpus (`scripts/compat.py`, see *Testing*). Nothing in this list is silent:
 an option that is accepted without doing what ffmpeg does prints a warning.
 
-* **Accepted with a warning, not implemented**: `-seek_timestamp`, `-display_hflip`, `-display_vflip`,
-  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-force_fps`, `-copy_unknown`, `-benchmark_all`,
+* **Accepted with a warning, not implemented**: `-display_hflip`, `-display_vflip`,
+  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-copy_unknown`, `-benchmark_all`,
   `-debug_ts`, `-print_graphs`, `-dump`, `-hex`, `-recast_media`, `-sdp_file`;
   `-display_rotation` with an angle that is not a multiple of 90°; `-fflags` values other than `bitexact`,
   `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
@@ -709,6 +742,21 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `lastkeyframelocation` are too small by the size of the index.
 * **AAC in WAV or AVI**: ADTS headers are removed and the copy works; ffmpeg refuses. FLAC in WAV can be
   written but not read back.
+* **Stream copy from MP4 to AVI** keeps the frame rate of the video (25/1). ffmpeg writes a rate of 600/1 with empty
+  chunks between the pictures.
+* **`silenceremove=start_silence`** keeps the last samples of the silence in their order; ffmpeg 8.1.2 repeats some and
+  mixes up others.
+* **Filters that are close, not equal** (8-bit input, measured against ffmpeg 8.1.2): `cas` and `vibrance` differ by 1 in
+  some samples, `colorhold` with `blend` by up to 2. `deflicker=mode=median` takes the median; ffmpeg takes one fixed frame of
+  its window. `vignette` with dithering and `noise` use other random numbers. Not supported and refused:
+  `perspective=interpolation=cubic`, `framepack=frameseq`, `vibrance=alternate=1`, `tinterlace=flags`,
+  `lut2=d` other than 8, the sigma options of `atadenoise`.
+* **`overlay`** of a picture whose format has to be converted keeps it without alpha; ffmpeg converts to the format with an
+  (opaque) alpha channel, which FFV1 or PNG output then shows as `yuva444p` or `bgra`.
+* **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
+* **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
+* **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
+  H.264 with a time base of 1/25.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
   milliseconds, different samples.
 * **Scaler**: scaling and pixel format conversion give byte for byte what swscale's portable code gives, up to

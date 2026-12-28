@@ -1114,10 +1114,19 @@ pub fn make_noformat(o: &Options) -> Result<Box<dyn Filter>> {
     make_format_impl(o, true)
 }
 
+/// Is there a `yuvj` name for the full range variant of `f`?
+fn has_full(f: PixelFormat) -> bool {
+    matches!(f, PixelFormat::Yuv420p | PixelFormat::Yuv422p | PixelFormat::Yuv444p)
+}
+
 impl Format {
     fn allowed(&self) -> Vec<PixelFormat> {
         if self.negate {
-            PixelFormat::ALL.iter().copied().filter(|f| !self.list.iter().any(|l| l.0 == *f)).collect()
+            // (`noformat=yuv420p` leaves the full range variant, which ffmpeg then takes)
+            let gone = |f: &PixelFormat| {
+                self.list.contains(&(*f, false)) && (!has_full(*f) || self.list.contains(&(*f, true)))
+            };
+            PixelFormat::ALL.iter().copied().filter(|f| !gone(f)).collect()
         } else if self.list.is_empty() {
             PixelFormat::ALL.to_vec()
         } else {
@@ -1131,6 +1140,7 @@ impl Format {
         let mut c = ColorInfo::UNSPECIFIED;
         if out_fmt.is_yuv() || out_fmt.is_gray() {
             let wants_full = !self.negate && self.list.iter().any(|l| l.0 == out_fmt && l.1);
+            let wants_full = wants_full || (self.negate && has_full(out_fmt) && self.list.contains(&(out_fmt, false)));
             let plain_listed = !self.negate && self.list.iter().any(|l| l.0 == out_fmt && !l.1);
             if self.range != ColorRange::Unspecified {
                 c.range = self.range;

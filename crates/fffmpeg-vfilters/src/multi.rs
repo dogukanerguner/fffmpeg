@@ -463,7 +463,8 @@ impl Overlay {
         let d = self.main_fmt.desc();
         let (hs, vs) = if d.kind == PixelKind::PlanarYuv { (d.log2_cw as u32, d.log2_ch as u32) } else { (0, 0) };
         let fix = |f: f64, s: u32| -> i64 {
-            let i = if f.is_nan() { 0 } else { f.clamp(-1e9, 1e9) as i64 };
+            // (`x='if(cond,10,NAN)'` hides the picture)
+            let i = if f.is_nan() { 1_000_000_000 } else { f.clamp(-1e9, 1e9) as i64 };
             (i >> s) << s
         };
         self.pos = (fix(v[8], hs), fix(v[9], vs));
@@ -1184,12 +1185,15 @@ fn blend_lut(mode: &str, opacity: f64) -> Option<Vec<u8>> {
     let mut lut = vec![0u8; 65536];
     for a in 0..256i32 {
         for b in 0..256i32 {
-            let v = if mode == "normal" {
-                a as f64 * opacity + b as f64 * (1.0 - opacity)
-            } else {
-                a as f64 + (blend_fn(mode, a, b) - a) as f64 * opacity
+            // The fraction is cut off. Two modes leave the range of a byte and wrap, but only
+            // after the opacity was applied.
+            let v = match mode {
+                "normal" => b as f64 + (a - b) as f64 * opacity,
+                "bleach" => a as f64 + (255 - a - b - a) as f64 * opacity,
+                "stain" => a as f64 + (2 * 255 - a - b - a) as f64 * opacity,
+                _ => a as f64 + (blend_fn(mode, a, b) - a) as f64 * opacity,
             };
-            lut[((a << 8) | b) as usize] = v.round().clamp(0.0, 255.0) as u8;
+            lut[((a << 8) | b) as usize] = v as i32 as u8;
         }
     }
     Some(lut)
@@ -1668,7 +1672,15 @@ impl Interleave {
                 }
             }
             match best {
-                Some(i) => out.push((0, Frame::Video(self.queues[i].pop_front().unwrap()))),
+                Some(i) => {
+                    let Some(mut f) = self.queues[i].pop_front() else { return };
+                    if self.n > 1 {
+                        f.pts = f.pts.map(|p| rescale(p, f.time_base, Rational::MICROS));
+                        f.duration = rescale(f.duration, f.time_base, Rational::MICROS);
+                        f.time_base = Rational::MICROS;
+                    }
+                    out.push((0, Frame::Video(f)))
+                }
                 None => return,
             }
         }
@@ -1688,7 +1700,13 @@ impl Filter for Interleave {
         }
         self.queues.iter_mut().for_each(|q| q.clear());
         self.eof.iter_mut().for_each(|e| *e = false);
-        Ok(vec![inputs[0].clone()])
+        let mut out = inputs[0].clone();
+        if self.n > 1 {
+            // frames come as they come
+            out.frame_rate = Rational::ZERO;
+            out.time_base = Rational::MICROS;
+        }
+        Ok(vec![out])
     }
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         if pad >= self.n {
@@ -1725,6 +1743,13 @@ pub struct Tile {
     out: (usize, usize),
     canvas: Option<VideoFrame>,
     count: usize,
+    /// The last frames of a picture that are shown again as the first of the next one.
+    overlap: usize,
+    again: VecDeque<VideoFrame>,
+    /// Cells left empty at the start of the first picture.
+    init_padding: usize,
+    /// Something new was put on the canvas.
+    fresh: bool,
 }
 
 pub fn make_tile(o: &Options) -> Result<Box<dyn Filter>> {
@@ -1738,9 +1763,15 @@ pub fn make_tile(o: &Options) -> Result<Box<dyn Filter>> {
     if nb < 0 || nb as usize > cols * rows {
         return Err(Error::arg("tile: nb_frames must not exceed the layout size"));
     }
-    if util::get_i64(o, &["overlap"], 0)? != 0 || util::get_i64(o, &["init_padding"], 0)? != 0 {
-        return Err(Error::unsupported("tile: overlap / init_padding are not supported"));
-    }
+    let nb = if nb == 0 { cols * rows } else { nb as usize };
+    let part = |name: &str| -> Result<usize> {
+        let v = util::get_i64(o, &[name], 0)?;
+        usize::try_from(v)
+            .ok()
+            .filter(|v| *v < nb)
+            .ok_or_else(|| Error::arg(format!("tile: {name} must be less than {nb}, the number of frames")))
+    };
+    let (overlap, init_padding) = (part("overlap")?, part("init_padding")?);
     let margin = util::get_i64(o, &["margin"], 0)?;
     let padding = util::get_i64(o, &["padding"], 0)?;
     if !(0..=1024).contains(&margin) || !(0..=1024).contains(&padding) {
@@ -1749,23 +1780,47 @@ pub fn make_tile(o: &Options) -> Result<Box<dyn Filter>> {
     Ok(Box::new(Tile {
         cols,
         rows,
-        nb_frames: if nb == 0 { cols * rows } else { nb as usize },
+        nb_frames: nb,
         margin: margin as usize,
         padding: padding as usize,
         rgba: parse_color(get(o, &["color"]).unwrap_or("black"))?,
         cell: (0, 0),
         out: (0, 0),
         canvas: None,
-        count: 0,
+        count: init_padding,
+        overlap,
+        again: VecDeque::new(),
+        init_padding,
+        fresh: false,
     }))
 }
 
 impl Tile {
     fn finish(&mut self, out: &mut FilterOutput) {
-        if let Some(c) = self.canvas.take() {
+        if let Some(c) = self.canvas.take().filter(|_| self.fresh) {
             out.push((0, Frame::Video(c)));
         }
+        self.fresh = false;
         self.count = 0;
+    }
+    fn put(&mut self, f: &VideoFrame) {
+        if self.canvas.is_none() {
+            let mut c = VideoFrame::new(f.format, self.out.0, self.out.1);
+            c.copy_props(f);
+            c.color = f.color;
+            // one tick of the output rate
+            c.duration = f.duration.saturating_mul((self.nb_frames - self.overlap) as i64);
+            let fill = util::fill_color(f.format, &f.color, self.rgba);
+            util::fill_frame(&mut c, &fill);
+            self.canvas = Some(c);
+        }
+        let (col, row) = (self.count % self.cols, self.count / self.cols);
+        let x = self.margin + col * self.cell.0;
+        let y = self.margin + row * self.cell.1;
+        if let Some(c) = &mut self.canvas {
+            util::blit(c, f, x, y);
+        }
+        self.count += 1;
     }
 }
 
@@ -1786,12 +1841,15 @@ impl Filter for Tile {
         let (w, h) = util::check_dims(w as i64, h as i64, "tile")?;
         self.out = (w, h);
         self.canvas = None;
-        self.count = 0;
+        self.count = self.init_padding;
+        self.again.clear();
         let mut out = inp.clone();
         out.width = w;
         out.height = h;
         if inp.frame_rate.num > 0 {
-            out.frame_rate = Rational::new(inp.frame_rate.num, inp.frame_rate.den * self.nb_frames as i64).reduced();
+            out.frame_rate =
+                Rational::new(inp.frame_rate.num, inp.frame_rate.den * (self.nb_frames - self.overlap) as i64)
+                    .reduced();
         }
         Ok(vec![out])
     }
@@ -1804,20 +1862,25 @@ impl Filter for Tile {
         if self.canvas.as_ref().map_or(false, |c| c.format != f.format) {
             self.finish(out);
         }
-        if self.canvas.is_none() {
-            let mut c = VideoFrame::new(f.format, self.out.0, self.out.1);
-            c.copy_props(&f);
-            c.color = f.color;
-            c.duration = f.duration * self.nb_frames as i64;
-            let fill = util::fill_color(f.format, &f.color, self.rgba);
-            util::fill_frame(&mut c, &fill);
-            self.canvas = Some(c);
+        if self.count == 0 && self.overlap > 0 {
+            for old in std::mem::take(&mut self.again) {
+                self.put(&old);
+            }
         }
-        let (col, row) = (self.count % self.cols, self.count / self.cols);
-        let x = self.margin + col * self.cell.0;
-        let y = self.margin + row * self.cell.1;
-        util::blit(self.canvas.as_mut().unwrap(), &f, x, y);
-        self.count += 1;
+        self.put(&f);
+        if !self.fresh {
+            // the picture has the time of the first frame that is new in it
+            if let Some(c) = &mut self.canvas {
+                (c.pts, c.duration) = (f.pts, f.duration.saturating_mul((self.nb_frames - self.overlap) as i64));
+            }
+        }
+        self.fresh = true;
+        if self.overlap > 0 {
+            if self.again.len() == self.overlap {
+                self.again.pop_front();
+            }
+            self.again.push_back(f);
+        }
         if self.count >= self.nb_frames {
             self.finish(out);
         }
@@ -2334,7 +2397,7 @@ mod tests {
         let run =
             |args: &str| run_n("blend", args, &[vec![top.clone()], vec![bottom.clone()]]).1[0].1.planes[0].data.clone();
         assert_eq!(run(""), vec![100, 200, 0, 255]);
-        assert_eq!(run("all_mode=normal:all_opacity=0.5"), vec![75, 150, 15, 133]);
+        assert_eq!(run("all_mode=normal:all_opacity=0.5"), vec![75, 150, 15, 132]);
         assert_eq!(run("all_mode=addition"), vec![150, 255, 30, 255]);
         assert_eq!(run("all_mode=average"), vec![75, 150, 15, 132]);
         assert_eq!(run("all_mode=multiply"), vec![19, 78, 0, 10]);
@@ -2345,7 +2408,7 @@ mod tests {
         assert_eq!(run("all_mode=subtract"), vec![50, 100, 0, 245]);
         assert_eq!(run("all_mode=overlay"), vec![38, 189, 0, 255]);
         assert_eq!(run("all_mode=xor"), vec![100 ^ 50, 200 ^ 100, 30, 255 ^ 10]);
-        assert_eq!(run("all_mode=addition:all_opacity=0.5"), vec![125, 228, 15, 255]);
+        assert_eq!(run("all_mode=addition:all_opacity=0.5"), vec![125, 227, 15, 255]);
         for m in BLEND_MODES {
             let v = run(&format!("all_mode={m}"));
             assert_eq!(v.len(), 4, "{m}");
