@@ -38,6 +38,8 @@ for kind in "va":
         bad.append(f"{kind}: nothing of {len(g)} is known")
         continue
     run, start = g[first:], at[g[first][1]]
+    if kind == "v":
+        run = run[:-4]  # (-t cuts in decoding order: with B pictures some of the last are missing)
     same = sum(1 for i, (_, h) in enumerate(run) if start + i < len(s) and s[start + i][1] == h)
     known = sum(1 for _, h in run if h in at)
     holes = sum(1 for a, b in zip(run, run[1:]) if not 0.4 * step < b[0] - a[0] < 1.6 * step)

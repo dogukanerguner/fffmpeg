@@ -749,7 +749,12 @@ pub fn open(input: Input, options: &fffmpeg_core::Options, describe: Describe) -
         .into_iter()
         .zip(&live.tracks)
         .enumerate()
-        .map(|(i, (p, t))| Stream::new(i, p, Rational::new(1, t.clock as i64)))
+        .map(|(i, (p, t))| {
+            let mut s = Stream::new(i, p, Rational::new(1, t.clock as i64));
+            let times = live.ready.iter().filter(|p| p.stream_index == i).filter_map(|p| p.pts);
+            s.start_time = times.min().map(|v| v + t.shift);
+            s
+        })
         .collect();
     Ok(Box::new(Rtsp { live, streams, metadata }))
 }

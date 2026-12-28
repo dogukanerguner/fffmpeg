@@ -171,18 +171,22 @@ P
     done
     kill $g; wait $g 2> /dev/null ;;
   live555)
-    mkdir -p files && cp h264-aac.mkv h264-opus.mkv files/
-    # (Ubuntu and Debian have no package of it any more)
-    docker run -d --name rtsp-live555 --network host -v "$W/files:/files:ro" -w /files alpine:latest \
-      sh -c "apk add -q live-media-utils && exec live555MediaServer" > /dev/null
-    for _ in $(seq 60); do docker logs rtsp-live555 > live555.log 2>&1; grep -q rtsp:// live555.log && break; sleep 2; done
-    grep -q rtsp:// live555.log || { say "ok   (skipped: live555 does not start: $(tail -1 live555.log))"; docker rm -f rtsp-live555 > /dev/null; continue; }
-    u=$(grep -oE 'rtsp://[^ <]*/' live555.log | head -1); say "     serves at ${u:=rtsp://127.0.0.1:8554/}"
-    for f in h264-aac h264-opus; do
-      COMPARE="-rtsp_transport tcp" pull "live555, $f, TCP" $f.mkv 6 "$u$f.mkv" -rtsp_transport tcp
-      COMPARE="-rtsp_transport udp" pull "live555, $f, UDP" $f.mkv 6 "$u$f.mkv"
-    done
-    docker logs rtsp-live555 > live555.log 2>&1; docker rm -f rtsp-live555 > /dev/null ;;
+    # its example server, which plays test.mkv; from Alpine, the others have no package of it
+    mkdir -p files
+    for f in h264-aac h264-opus h265-opus; do
+      cp $f.mkv files/test.mkv
+      docker run -d --name rtsp-live555 --network host -v "$W/files:/files:ro" -w /files alpine:latest \
+        sh -c "apk add -q live-media-utils && exec testOnDemandRTSPServer" > /dev/null
+      for _ in $(seq 40); do docker logs rtsp-live555 > live555.log 2>&1; grep -q matroska live555.log && break; sleep 1; done
+      u=$(grep -oE 'rtsp://[^" ]*matroska[^" ]*' live555.log | head -1)
+      if [ -n "$u" ]; then
+        COMPARE="-rtsp_transport tcp" pull "live555, $f, TCP" $f.mkv 6 "$u" -rtsp_transport tcp
+        COMPARE="-rtsp_transport udp" pull "live555, $f, UDP" $f.mkv 6 "$u"
+      else
+        say "ok   (skipped: live555 does not start: $(tail -1 live555.log))"
+      fi
+      docker rm -f rtsp-live555 > /dev/null
+    done ;;
   esac
 done
 [ $fail = 0 ] && say "all good" || { for s in $PEERS; do [ -f "$s.log" ] && { echo "--- $s.log"; tail -40 "$s.log"; }; done; }
