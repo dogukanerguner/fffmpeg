@@ -460,6 +460,7 @@ impl Params {
         let mut zerolatency = false;
         let mut psy = true;
         let mut tune_aq = None;
+        let mut tune_ssim = false;
         for t in tune.split([',', '+']).filter(|t| !t.is_empty()) {
             match t {
                 "zerolatency" => zerolatency = true,
@@ -467,7 +468,7 @@ impl Params {
                     psy = false;
                     tune_aq = Some(0.0);
                 }
-                "ssim" => psy = false,
+                "ssim" => (psy, tune_ssim) = (false, true),
                 "film" | "animation" | "grain" | "stillimage" | "fastdecode" => {}
                 other => {
                     return Err(Error::arg(format!(
@@ -779,6 +780,10 @@ impl Params {
                 (false, true) => 2.8,
                 (false, false) => 3.85,
             };
+        }
+        if tune_ssim {
+            // libx264's CRF gives more with this tuning (measured, `veryfast` to `slow`).
+            p.crf_offset -= 0.7;
         }
         // Signal the lowest profile that has the tools in use, like libx264.
         if !p.t8x8 {
