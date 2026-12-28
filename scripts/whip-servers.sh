@@ -4,12 +4,12 @@
 #   scripts/whip-servers.sh path/to/fffmpeg [mediamtx] [gstreamer] [aiortc]
 #
 # mediamtx    pion: pulled again by RTSP; with TLS, passwords, a restart, and lost packets
-# gstreamer   webrtcbin: libnice, OpenSSL, libsrtp (whip-gst.py)
+# gstreamer   webrtcbin: libnice, OpenSSL, libsrtp (whip-gst.py, whip-gst.c)
 # aiortc      its own ICE, OpenSSL, libsrtp (whip-server.py); with lost packets
 #
 # What arrives has to be a piece of the source, without holes, sound and picture in step
-# (rtsp-check.py). Needs ffmpeg, python3, docker and sudo (mediamtx), python3-gi with GStreamer's good
-# and bad plugins and libnice, aiortc and aiohttp. Names and passwords are dummies.
+# (rtsp-check.py). Needs ffmpeg, python3, docker and sudo (mediamtx), a C compiler and GStreamer with
+# its development files, the good and bad plugins and libnice, aiortc and aiohttp. Names and passwords are dummies.
 set -u
 FF=$(realpath "$1"); shift
 PEERS=${*:-mediamtx gstreamer aiortc}
@@ -127,10 +127,11 @@ Y
     for x in a b; do docker logs whip-$x >> $s.log 2>&1; docker rm -f whip-$x > /dev/null; done
     grep ERR $s.log && bad "mediamtx logged errors" ;;
   gstreamer)
-    gst-launch-1.0 --version | tail -1; port=18100
+    gst-inspect-1.0 --version | head -1; port=18100
+    cc -o whip-gst "$HERE/whip-gst.c" $(pkg-config --cflags --libs gstreamer-webrtc-1.0 gstreamer-sdp-1.0) || { bad "whip-gst.c"; continue; }
     for x in "h264-opus" "baseline-opus" "h264-opus -whip_flags dtls_active" "baseline-opus -map 0:v"; do
       set -- $x; port=$((port + 1)); rm -f got.mkv
-      timeout -k 5 60 python3 "$HERE/whip-gst.py" $port got.mkv > $s-$port.log 2>&1 & g=$!
+      timeout -k 5 60 python3 "$HERE/whip-gst.py" $port ./whip-gst got.mkv > $s-$port.log 2>&1 & g=$!
       for _ in $(seq 50); do grep -q ready $s-$port.log && break; sleep 0.2; done
       m="-map 0"; [ $# = 3 ] && [ "$2" = -map ] && m=
       timeout -k 5 40 "$FF" -v verbose -nostdin -re -i "$1.mkv" -t 7 $m -c copy "${@:2}" -f whip http://127.0.0.1:$port/whip > tx.log 2>&1; r=$?

@@ -72,7 +72,8 @@ jobs:
       - if: matrix.protocol == 'whip'
         timeout-minutes: 25
         run: |
-          for i in 1 2 3; do sudo apt-get install -y gstreamer1.0-nice gstreamer1.0-tools gir1.2-gst-plugins-bad-1.0 && break; sleep 30; done
+          for i in 1 2 3; do sudo apt-get install -y gstreamer1.0-nice gstreamer1.0-tools libgstreamer-plugins-bad1.0-dev && break; sleep 30; done
+          sudo apt-get install -y python3-pip || true
           for i in 1 2 3; do sudo pip3 install --break-system-packages --ignore-installed aiortc aiohttp && break; sleep 30; done
       - if: matrix.protocol == 'rtp'
         timeout-minutes: 15

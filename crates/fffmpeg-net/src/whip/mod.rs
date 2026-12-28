@@ -114,7 +114,12 @@ impl Port {
             Ok(s) => (s, true),
             Err(_) => (UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?, false),
         };
-        socket.set_read_timeout(Some(TICK))?;
+        // On Windows a socket must not be used any more after a call on it has timed out.
+        if cfg!(windows) {
+            socket.set_nonblocking(true)?;
+        } else {
+            socket.set_read_timeout(Some(TICK))?;
+        }
         let (r, mut size) = (socket2::SockRef::from(&socket), buffer);
         while r.set_send_buffer_size(size).is_err() && size > 65_536 {
             size /= 2;
@@ -136,8 +141,11 @@ impl Port {
             // it again, and if nothing arrives any more, the checks notice it.
             for _ in 0..5 {
                 match self.socket.send_to(data, to) {
-                    // (macOS: the queue of the interface is full)
-                    Err(e) if e.raw_os_error() == Some(55) && cfg!(target_vendor = "apple") => {
+                    // (macOS: the queue of the interface is full; Windows: the buffer is)
+                    Err(e)
+                        if e.raw_os_error() == Some(55) && cfg!(target_vendor = "apple")
+                            || e.kind() == io::ErrorKind::WouldBlock =>
+                    {
                         std::thread::sleep(Duration::from_millis(1))
                     }
                     _ => break,
@@ -151,8 +159,8 @@ impl Port {
             Ok((n, a)) => Some((n, SocketAddr::new(a.ip().to_canonical(), a.port()))),
             Err(e) => {
                 // (on Windows also that somebody could not be reached)
-                if !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
-                {
+                let waited = matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) && !cfg!(windows);
+                if !waited && e.kind() != io::ErrorKind::Interrupted {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 None
