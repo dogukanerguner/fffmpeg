@@ -106,7 +106,7 @@ impl Refusal {
 
 fn is_live(url: &str) -> bool {
     let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
-    matches!(scheme.as_deref(), Some("rtmp" | "rtmps" | "srt" | "rtsp" | "rtsps"))
+    matches!(scheme.as_deref(), Some("rtmp" | "rtmps" | "srt" | "rtsp" | "rtsps" | "icecast"))
 }
 
 /// An SRT output that waits for its receiver: whoever calls may leave again.

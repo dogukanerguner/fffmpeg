@@ -3,13 +3,15 @@ name: RTMP servers
 # Publishes to and pulls from real servers in containers: MediaMTX, nginx-rtmp and SRS over
 # RTMP, MediaMTX and SRS over SRT; and SRT against ffmpeg with libsrt, also with packet loss.
 # RTSP is pulled from MediaMTX, GStreamer, live555 and a relay of packets that ffmpeg made.
+# "rtp" is all that is sent as RTP (to ffmpeg, GStreamer, MediaMTX), what those send without a
+# server, HTTP tunnels, multicast, and Icecast.
 on:
   workflow_dispatch:
     inputs:
       protocols:
         description: "Which protocols, as a JSON list (Linux)"
         required: false
-        default: '["rtmp", "srt", "rtsp"]'
+        default: '["rtmp", "srt", "rtsp", "rtp"]'
       srt_parts:
         description: "Only these parts of the SRT checks: ffmpeg, rendezvous, mediamtx, srs (empty = all)"
         required: false
@@ -23,7 +25,7 @@ on:
         required: false
         default: '[""]'
   pull_request:
-    paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "crates/fffmpeg-net/src/srt/**", "crates/fffmpeg-net/src/rtsp/**", "crates/fffmpeg-net/src/link.rs", "scripts/rtmp-servers.sh", "scripts/rtsp-*", "scripts/srt-servers.sh", "scripts/srt-wire.py", ".github/workflows/rtmp.yml"]
+    paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "crates/fffmpeg-net/src/srt/**", "crates/fffmpeg-net/src/rtsp/**", "crates/fffmpeg-net/src/link.rs", "scripts/rtmp-servers.sh", "scripts/rtsp-*", "scripts/rtp-servers.sh", "crates/fffmpeg-net/src/icecast.rs", "scripts/srt-servers.sh", "scripts/srt-wire.py", ".github/workflows/rtmp.yml"]
 
 concurrency:
   group: rtmp-${{ github.ref }}
@@ -41,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        protocol: ${{ fromJSON(inputs.protocols || '["rtmp", "srt", "rtsp"]') }}
+        protocol: ${{ fromJSON(inputs.protocols || '["rtmp", "srt", "rtsp", "rtp"]') }}
     name: ${{ matrix.protocol }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -52,8 +54,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg srt-tools
-      - if: matrix.protocol == 'rtsp'
+      - if: matrix.protocol == 'rtsp' || matrix.protocol == 'rtp'
         run: sudo apt-get install -y python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
+      - if: matrix.protocol == 'rtp'
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get install -y icecast2 gstreamer1.0-tools gstreamer1.0-rtsp && (sudo systemctl stop icecast2 || true)
       - run: cargo build --release -p fffmpeg --bin fffmpeg
       - name: Servers
         run: |

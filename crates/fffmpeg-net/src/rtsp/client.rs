@@ -5,6 +5,7 @@ use crate::link::{context, Link};
 use crate::log::verbose;
 use crate::md5::md5;
 use crate::sha256::sha256;
+use crate::url::percent_decoded;
 use fffmpeg_core::io::url_scheme;
 use fffmpeg_core::{Error, Result};
 use std::collections::VecDeque;
@@ -26,25 +27,6 @@ pub struct Url {
     /// Without user name and password: what requests are made for.
     pub plain: String,
     pub login: Option<(String, String)>,
-}
-
-fn percent_decoded(text: &str) -> String {
-    let b = text.as_bytes();
-    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-    while i < b.len() {
-        let code = (b[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten();
-        match code.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            Some(c) => {
-                out.push(c);
-                i += 3;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl Url {

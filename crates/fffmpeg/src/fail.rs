@@ -43,6 +43,7 @@ fn io_parts(e: &std::io::Error) -> (String, u8) {
         && (text.starts_with("rtmp")
             || text.starts_with("rtsp:")
             || text.starts_with("rtp:")
+            || text.starts_with("icecast:")
             || text.starts_with("srt"))
     {
         // These protocols name their URL and the reason; both are printed as the detail

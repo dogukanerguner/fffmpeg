@@ -5408,7 +5408,9 @@ fn run_plan(
     // transcodes some percent of their speed.)
     let live = inputs.iter().any(|i| i.readrate > 0.0)
         || outputs.iter().any(|o| {
-            ["rtmp://", "rtmps://", "srt://", "rtsp://", "rtsps://", "rtp://"].iter().any(|s| o.url.contains(s))
+            ["rtmp://", "rtmps://", "srt://", "rtsp://", "rtsps://", "rtp://", "icecast://"]
+                .iter()
+                .any(|s| o.url.contains(s))
         });
     // Pictures that go from the decoder to libx264 as they are: decoding takes a small part
     // of the time encoding does, so half of the threads keep up, and every thread less is a

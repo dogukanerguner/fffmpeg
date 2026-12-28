@@ -23,8 +23,8 @@ pub fn no_sockets() -> MutexGuard<'static, ()> {
     SPAWN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Free for TCP and for UDP.
-pub fn free_port() -> u16 {
+/// `n` ports in a row, free for TCP and for UDP.
+fn free_ports(n: u32) -> u16 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     static BASE: OnceLock<(TcpListener, u32)> = OnceLock::new();
     let _no_spawn = no_sockets();
@@ -33,11 +33,25 @@ pub fn free_port() -> u16 {
         blocks.find_map(|b| Some((TcpListener::bind(("127.0.0.1", b as u16)).ok()?, b))).expect("a free block of ports")
     });
     loop {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        assert!(n < BLOCK, "all ports of the block are used");
-        let at = ("127.0.0.1", (base + n) as u16);
-        if TcpListener::bind(at).is_ok() && UdpSocket::bind(at).is_ok() {
-            return at.1;
+        let first = NEXT.fetch_add(n, Ordering::Relaxed);
+        assert!(first + n <= BLOCK, "all ports of the block are used");
+        let free = |i| {
+            let at = ("127.0.0.1", (base + first + i) as u16);
+            TcpListener::bind(at).is_ok() && UdpSocket::bind(at).is_ok()
+        };
+        if (0..n).all(free) {
+            return (base + first) as u16;
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn free_port() -> u16 {
+    free_ports(1)
+}
+
+/// With the next one: RTP and its reports.
+#[allow(dead_code)]
+pub fn free_pair() -> u16 {
+    free_ports(2)
 }
