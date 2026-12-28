@@ -1,13 +1,15 @@
 //! Slice data: the syntax of coding tree units (H.265 clause 7.3.8) with prediction and
 //! reconstruction as it is read.
 use crate::cabac::*;
+use crate::filter::{Filter, Lines};
 use crate::inter::Block;
 use crate::intra::Edges;
-use crate::pic::{Motion, Picture, Pixel};
+use crate::pic::{Motion, Picture, Pixel, Shared};
 use crate::ps::{Layout, Pps, Sps};
 use crate::slice::{SliceHeader, SliceType};
 use crate::transform::{Residual, Transform};
 use fffmpeg_core::{Error, Result};
+use std::ops::Range;
 use std::sync::Arc;
 
 pub const MODE_INTER: u8 = 0;
@@ -51,8 +53,10 @@ pub struct Info {
     /// State behind the last slice segment and behind the second block of the last row.
     pub after_segment: Option<(Contexts, i32)>,
     after_second: Option<Contexts>,
-    /// Coding tree blocks decoded.
+    /// Coding tree blocks decoded: all, and by row; rows that are complete and filtered.
     pub done: usize,
+    row_done: Vec<usize>,
+    pub rows: usize,
 }
 
 impl Info {
@@ -82,6 +86,8 @@ impl Info {
             after_segment: None,
             after_second: None,
             done: 0,
+            row_done: vec![0; s.ctb_h],
+            rows: 0,
         }
     }
 
@@ -90,6 +96,29 @@ impl Info {
             && self.mode.len() == self.cb_w * (s.height >> s.log2_min_cb)
             && self.unit_w == s.width / 4
             && self.sao.len() == s.ctb_w * s.ctb_h
+            && self.row_done.len() == s.ctb_h
+    }
+
+    /// Say of a coding tree block that is missing what makes the filters leave it alone.
+    pub fn forget(&mut self, s: &Sps, cx: usize, cy: usize) {
+        fn area(log2: u32, (cx, cy): (usize, usize), size: (usize, usize), mut f: impl FnMut(Range<usize>)) {
+            for y in cy << log2..((cy + 1) << log2).min(size.1) {
+                f(y * size.0 + (cx << log2)..y * size.0 + ((cx + 1) << log2).min(size.0));
+            }
+        }
+        area(s.log2_ctb - s.log2_min_cb, (cx, cy), (self.cb_w, s.height >> s.log2_min_cb), |r| {
+            self.mode[r.clone()].fill(MODE_INTER);
+            self.qp[r.clone()].fill(0);
+            self.untouched[r].fill(false);
+        });
+        area(s.log2_ctb - 2, (cx, cy), (self.unit_w, s.height / 4), |r| {
+            self.coded[r.clone()].fill(false);
+            self.edge_v[r.clone()].fill(0);
+            self.edge_h[r].fill(0);
+        });
+        let ctb = cy * s.ctb_w + cx;
+        self.header[ctb] = 0;
+        self.sao[ctb] = [Sao::default(); 3];
     }
 
     pub fn reset(&mut self) {
@@ -105,6 +134,8 @@ impl Info {
         self.after_segment = None;
         self.after_second = None;
         self.done = 0;
+        self.row_done.fill(0);
+        self.rows = 0;
     }
 }
 
@@ -114,6 +145,25 @@ pub struct Reference {
     pub pic: Arc<Picture>,
     pub poc: i32,
     pub long_term: bool,
+}
+
+/// Buffers of a decoding thread for one kind of samples.
+pub struct Scratch<P> {
+    coeffs: Box<[i16; 1024]>,
+    pub blocks: Box<[Block; 2]>,
+    edges: Box<Edges>,
+    pub lines: Lines<P>,
+}
+
+impl<P: Pixel> Scratch<P> {
+    pub fn new() -> Scratch<P> {
+        Scratch {
+            coeffs: Box::new([0; 1024]),
+            blocks: Box::new([[0; 64 * 64]; 2]),
+            edges: Box::new(Edges { left: [0; 129], top: [0; 129] }),
+            lines: Lines::new(),
+        }
+    }
 }
 
 /// All a slice is decoded with but the picture.
@@ -160,18 +210,20 @@ pub struct SliceDecoder<'a, P: Pixel> {
     pub h: &'a SliceHeader,
     pub refs: &'a [Vec<Reference>; 2],
     /// The samples of the references, which are of the same kind as `planes`.
-    pub ref_planes: [Vec<&'a [Vec<P>; 3]>; 2],
+    pub ref_planes: [Vec<&'a [Shared<P>; 3]>; 2],
     pub poc: i32,
     /// No reference picture comes after the current one.
     pub no_backward: bool,
-    pub planes: &'a mut [Vec<P>; 3],
-    pub size: [(usize, usize); 3],
-    pub motion: &'a mut [Motion],
+    pub pic: &'a Picture,
+    /// Those of `pic`.
+    pub planes: &'a [Shared<P>; 3],
     pub info: &'a mut Info,
     pub(crate) cabac: Cabac<'a>,
     /// The current coding tree block in raster and in tile scan.
     ctb: usize,
     ctb_ts: usize,
+    /// It has been started on.
+    begun: bool,
     /// QP of the last coding unit, and of the current one.
     qp: i32,
     cu_qp: i32,
@@ -181,9 +233,7 @@ pub struct SliceDecoder<'a, P: Pixel> {
     /// The next quantisation group is the first of a slice, a tile or a row with its own state.
     qp_fresh: bool,
     qp_c: [i32; 2],
-    coeffs: Box<[i16; 1024]>,
-    pub blocks: Box<[Block; 2]>,
-    edges: Box<Edges>,
+    pub scratch: &'a mut Scratch<P>,
     scans: &'static Scans,
 }
 
@@ -225,11 +275,11 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
     pub fn new(
         input: &SliceInput<'a>,
         data: &'a [u8],
-        ref_planes: [Vec<&'a [Vec<P>; 3]>; 2],
-        planes: &'a mut [Vec<P>; 3],
-        size: [(usize, usize); 3],
-        motion: &'a mut [Motion],
+        ref_planes: [Vec<&'a [Shared<P>; 3]>; 2],
+        pic: &'a Picture,
+        planes: &'a [Shared<P>; 3],
         info: &'a mut Info,
+        scratch: &'a mut Scratch<P>,
     ) -> SliceDecoder<'a, P> {
         let h = input.header;
         SliceDecoder {
@@ -241,13 +291,14 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             ref_planes,
             poc: input.poc,
             no_backward: input.refs.iter().flatten().all(|r| r.poc <= input.poc),
+            pic,
             planes,
-            size,
-            motion,
             info,
+            scratch,
             cabac: Cabac::new(data, h.data_offset, [0; CONTEXTS]),
             ctb: 0,
             ctb_ts: 0,
+            begun: false,
             qp: h.qp,
             cu_qp: h.qp,
             qp_pred: h.qp,
@@ -255,9 +306,6 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             qp_delta: 0,
             qp_fresh: true,
             qp_c: [0; 2],
-            coeffs: Box::new([0; 1024]),
-            blocks: Box::new([[0; 64 * 64]; 2]),
-            edges: Box::new(Edges { left: [0; 129], top: [0; 129] }),
             scans: scans(),
         }
     }
@@ -285,6 +333,38 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
 
     /// Decode the slice segment.
     pub fn run(&mut self) -> Result<()> {
+        let r = self.blocks();
+        if let (Err(_), Some(addr)) = (&r, self.info.slice_addr.get_mut(self.ctb)) {
+            // the block it ended in counts as missing, unless it is that of another slice
+            if self.begun {
+                *addr = u32::MAX;
+            }
+        }
+        r
+    }
+
+    /// The samples of plane `c` from (x, y) on, to the end of the `h`-th row.
+    #[inline]
+    pub fn samples(&mut self, c: usize, x: usize, y: usize, h: usize) -> &mut [P] {
+        let w = self.pic.size[c].0;
+        // SAFETY: these rows are being decoded and so not published; the only slice of them,
+        // as it borrows the decoder.
+        unsafe { self.planes[c].get_mut(y * w + x..(y + h) * w) }
+    }
+
+    /// Count the current coding tree block, and filter the rows that are complete with it.
+    fn block_done(&mut self) {
+        let cy = self.ctb / self.sps.ctb_w;
+        self.info.done += 1;
+        self.info.row_done[cy] += 1;
+        while self.info.row_done.get(self.info.rows) == Some(&self.sps.ctb_w) {
+            let f = Filter { sps: self.sps, pps: self.pps, layout: self.layout, info: self.info, pic: self.pic };
+            f.row_done(self.planes, self.info.rows, &mut self.scratch.lines);
+            self.info.rows += 1;
+        }
+    }
+
+    fn blocks(&mut self) -> Result<()> {
         let (s, l) = (self.sps, self.layout);
         let total = l.ts_to_rs.len();
         let header = self.info.headers.len() as u16 - 1;
@@ -297,11 +377,15 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             let new_tile = self.ctb_ts == 0 || l.tile_id[l.ts_to_rs[self.ctb_ts - 1] as usize] != tile;
             let row_start = cx == 0 || l.tile_id[self.ctb - 1] != tile;
             let new_row = self.pps.entropy_sync && row_start;
+            self.begun = false;
             if self.info.slice_addr[self.ctb] != u32::MAX {
                 return Err(invalid("block coded twice"));
             }
             self.info.slice_addr[self.ctb] = self.h.slice_addr as u32;
             self.info.header[self.ctb] = header;
+            self.begun = true;
+            // SAFETY: the row of this block is not published yet.
+            unsafe { self.pic.slice_of.get_mut(self.ctb..self.ctb + 1)[0] = header };
             if start {
                 self.cabac.ctx = match self.info.after_segment {
                     _ if new_tile => self.fresh_contexts(),
@@ -326,10 +410,11 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 self.sao(cx, cy);
             }
             self.quadtree(cx << s.log2_ctb, cy << s.log2_ctb, s.log2_ctb, 0)?;
-            self.info.done += 1;
             if self.cabac.overrun() {
                 return Err(invalid("slice data ends early"));
             }
+            self.block_done();
+            self.begun = false;
             let end = self.cabac.terminate();
             if self.pps.entropy_sync {
                 let second = cx > 0 && l.tile_id[self.ctb - 1] == tile && (cx == 1 || l.tile_id[self.ctb - 2] != tile);
@@ -534,7 +619,8 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             let row = unit + r * self.info.unit_w;
             self.info.intra_mode[row..row + units].fill(1);
             if cu.intra {
-                self.motion[row..row + units].fill(Motion::NONE);
+                // SAFETY: blocks of this picture that are not published yet.
+                unsafe { self.pic.motion.get_mut(row..row + units) }.fill(Motion::NONE);
             }
         }
         self.mark_edges(&cu, x, y, size);
@@ -655,10 +741,8 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 0 => (0, luma, self.sps.bit_depth_luma as u32),
                 _ => (1, chroma, self.sps.bit_depth_chroma as u32),
             };
-            let stride = self.size[c].0;
             for row in 0..size >> sub {
-                let from = ((y >> sub) + row) * stride + (x >> sub);
-                for p in &mut self.planes[c][from..from + (size >> sub)] {
+                for p in &mut self.samples(c, x >> sub, (y >> sub) + row, 1)[..size >> sub] {
                     *p = P::new((r.read(depth)? << (full - depth)) as i32);
                 }
             }
@@ -848,7 +932,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let sub = (c > 0) as u32;
         let n = 1usize << log2;
         let (px, py) = (x >> sub, y >> sub);
-        let stride = self.size[c].0;
+        let stride = self.pic.size[c].0;
         let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
         // from the lower left up to the corner and on to the upper right
         let mut line = [0u16; 129];
@@ -859,7 +943,18 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let usable = |d: &Self, xn: i32, yn: i32| {
             d.available(x as i32, y as i32, xn, yn) && !(limit && d.mode_at(xn as usize, yn as usize) != MODE_INTRA)
         };
-        let plane = &self.planes[c];
+        // the row above, which may be filtered by now, and those of the block
+        let log2_ctb = self.sps.log2_ctb - sub;
+        let above: &[P] = match py {
+            0 => &[],
+            // SAFETY (both): rows that are not published, or were not a moment ago when the
+            // lines behind them were decoded; nobody writes to them now.
+            _ if py & ((1 << log2_ctb) - 1) == 0 && self.scratch.lines.rows >= py >> log2_ctb => {
+                self.scratch.lines.line_above(c, py >> log2_ctb, stride)
+            }
+            _ => unsafe { self.planes[c].get((py - 1) * stride..py * stride) },
+        };
+        let rows = unsafe { self.planes[c].get(py * stride..((py + 2 * n) * stride).min(self.planes[c].len())) };
         let (xi, yi) = (x as i32, y as i32);
         let mut any = false;
         for u in 0..units {
@@ -868,23 +963,23 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             if usable(self, xi - 1, yi + 4 * down as i32) {
                 have[u] = true;
                 for i in 0..step {
-                    line[u * step + i] = plane[(py + 2 * n - 1 - u * step - i) * stride + px - 1].get() as u16;
+                    line[u * step + i] = rows[(2 * n - 1 - u * step - i) * stride + px - 1].get() as u16;
                 }
             }
             any |= have[u];
         }
         let corner = usable(self, xi - 1, yi - 1);
         if corner {
-            line[2 * n] = plane[(py - 1) * stride + px - 1].get() as u16;
+            line[2 * n] = above[px - 1].get() as u16;
         }
         any |= corner;
         let mut have_top = [false; 32];
         for u in 0..units {
             if usable(self, xi + 4 * u as i32, yi - 1) {
                 have_top[u] = true;
-                let from = (py - 1) * stride + px + u * step;
+                let from = &above[px + u * step..][..step];
                 for i in 0..step {
-                    line[2 * n + 1 + u * step + i] = plane[from + i].get() as u16;
+                    line[2 * n + 1 + u * step + i] = from[i].get() as u16;
                 }
             }
             any |= have_top[u];
@@ -922,7 +1017,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 }
             }
         }
-        let e = &mut self.edges;
+        let e = &mut self.scratch.edges;
         for i in 0..=2 * n {
             e.left[i] = line[2 * n - i];
             e.top[i] = line[2 * n + i];
@@ -930,7 +1025,8 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         if c == 0 {
             e.smooth(log2, mode, self.sps.strong_intra_smoothing, depth);
         }
-        let dst = &mut self.planes[c][py * stride + px..];
+        // SAFETY: as in `samples`; the slices above are not used any more.
+        let dst = unsafe { self.planes[c].get_mut(py * stride + px..(py + n) * stride) };
         P::predict_intra(dst, stride, e, log2, mode, c == 0 && n < 32, depth);
     }
 
@@ -991,7 +1087,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             4 => &l.m16[matrix][..],
             _ => &l.m32[matrix / 3][..],
         });
-        self.coeffs[..n * n].fill(0);
+        self.scratch.coeffs[..n * n].fill(0);
         let mut coded = [false; 64];
         let wide = n / 4;
         let mut greater1_state = 1u32;
@@ -1132,7 +1228,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 let (px, py) = (bx * 4 + at.0 as usize, by * 4 + at.1 as usize);
                 reach = reach.max(px).max(py);
                 let at = py * n + px;
-                self.coeffs[at] = if cu.lossless {
+                self.scratch.coeffs[at] = if cu.lossless {
                     v as i16
                 } else {
                     let m = factors.map_or(16, |f| f[at] as i64);
@@ -1148,10 +1244,12 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             _ => Transform::Dct,
         };
         let sub = chroma as u32;
-        let stride = self.size[c].0;
+        let stride = self.pic.size[c].0;
         let at = (y >> sub) * stride + (x >> sub);
         let r = Residual { log2, kind, reach: reach + 1 };
-        P::add_residual(&mut self.planes[c][at..], stride, &mut self.coeffs, r, depth);
+        // SAFETY: as in `samples`.
+        let dst = unsafe { self.planes[c].get_mut(at..((y >> sub) + n) * stride) };
+        P::add_residual(dst, stride, &mut self.scratch.coeffs, r, depth);
         Ok(())
     }
 

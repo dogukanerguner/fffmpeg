@@ -39,6 +39,7 @@ fn main() {
         let start = std::time::Instant::now();
         let mut dec =
             HevcDecoder::new(&CodecParameters::video(CodecId::Hevc, 0, 0, PixelFormat::Yuv420p)).expect("decoder");
+        dec.set_threads(std::env::var("THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
         dec.check_hashes(fffmpeg_formats::hash::md5);
         let mut md5 = fffmpeg_formats::hash::Md5::new();
         let (mut frames, mut errors) = (0, Vec::new());
@@ -68,7 +69,7 @@ fn main() {
         }
         drain(&mut dec, &mut frames);
         let sum: String = md5.finish().iter().map(|b| format!("{b:02x}")).collect();
-        let (ok, bad) = dec.checked;
+        let (ok, bad) = dec.checked();
         let name = std::path::Path::new(f).file_stem().unwrap_or_default().to_string_lossy();
         let pass = bad == 0 && errors.is_empty() && frames > 0;
         good += pass as usize;

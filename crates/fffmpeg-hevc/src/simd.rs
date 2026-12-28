@@ -26,6 +26,8 @@ pub trait Kernels: Sized {
     );
     /// Transform coefficients (which are destroyed) and add them to the prediction.
     fn add_residual(dst: &mut [Self], stride: usize, coeffs: &mut [i16; 1024], r: Residual, bit_depth: u32);
+    fn edge_offset(d: &mut [Self], v: &[Self], a: &[Self], b: &[Self], offset: &[i16; 4], bit_depth: u32);
+    fn band_offset(d: &mut [Self], v: &[Self], first: u8, offset: &[i16; 4], bit_depth: u32);
     fn predict_intra(dst: &mut [Self], stride: usize, edges: &Edges, log2: u32, mode: u8, edge: bool, bit_depth: u32);
 }
 
@@ -67,6 +69,10 @@ macro_rules! kernels_for {
             ) = crate::inter::combine;
             fn add_residual(dst: &mut [$p], stride: usize, coeffs: &mut [i16; 1024], r: Residual, bit_depth: u32)
                 = crate::transform::add_residual;
+            fn edge_offset(d: &mut [$p], v: &[$p], a: &[$p], b: &[$p], offset: &[i16; 4], bit_depth: u32)
+                = crate::filter::edge_offset;
+            fn band_offset(d: &mut [$p], v: &[$p], first: u8, offset: &[i16; 4], bit_depth: u32)
+                = crate::filter::band_offset;
             fn predict_intra(
                 dst: &mut [$p], stride: usize, edges: &Edges, log2: u32, mode: u8, edge: bool, bit_depth: u32
             ) = crate::intra::predict;

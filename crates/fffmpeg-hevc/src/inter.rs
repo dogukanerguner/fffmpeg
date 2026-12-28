@@ -31,10 +31,11 @@ type Mid = [i16; ROW * 72];
 /// the taps, and what whole vectors read on top.
 const AREA: usize = 96;
 
-/// A plane to predict from.
+/// A plane to predict from: `data` holds its rows from `first` on, at least all of [`rows`].
 #[derive(Clone, Copy)]
 pub struct Plane<'a, P> {
     pub data: &'a [P],
+    pub first: usize,
     pub w: usize,
     pub h: usize,
 }
@@ -184,6 +185,15 @@ pub fn interpolate_any<P: Pixel + Sample>(
     }
 }
 
+/// The rows of a plane of height `h` that `fetch` takes in: the first, and the one behind.
+#[inline]
+pub fn rows(y: i32, size: usize, mv: Mv, chroma: bool, h: usize) -> (usize, usize) {
+    let (taps, frac) = if chroma { (4, 3) } else { (8, 2) };
+    let first = y + (mv.y as i32 >> frac) - (taps / 2 - 1);
+    let last = h as i32 - 1;
+    (first.clamp(0, last) as usize, (first + size as i32 + taps - 1).clamp(0, last) as usize + 1)
+}
+
 /// Fetch a block of samples for `mv` into `out` (rows of 64; more columns than asked for may
 /// be written). The vector has 2 fractional bits for luma, 3 for chroma.
 #[allow(clippy::too_many_arguments)]
@@ -206,14 +216,14 @@ pub fn fetch<P: Pixel>(
     let (ew, eh) = (size.0 + taps, size.1 + taps);
     let wide = size.0.next_multiple_of(16) + taps;
     let inside = x0 >= 0 && y0 >= 0 && x0 as usize + ew <= src.w && y0 as usize + eh <= src.h;
-    let from = if inside { y0 as usize * src.w + x0 as usize } else { 0 };
+    let from = if inside { (y0 as usize - src.first) * src.w + x0 as usize } else { 0 };
     if inside && from + (eh - 1) * src.w + wide <= src.data.len() {
         return P::interpolate(&src.data[from..], src.w, size, part, chroma, bit_depth, out);
     }
     let mut area = [P::default(); AREA * 72];
     let (mw, mh) = (src.w as i32 - 1, src.h as i32 - 1);
     for (j, to) in area.chunks_exact_mut(AREA).take(eh).enumerate() {
-        let row = (y0 + j as i32).clamp(0, mh) as usize * src.w;
+        let row = ((y0 + j as i32).clamp(0, mh) as usize - src.first) * src.w;
         let line = &src.data[row..row + src.w];
         // the first sample, the row, the last sample
         let left = (-x0).clamp(0, ew as i32) as usize;

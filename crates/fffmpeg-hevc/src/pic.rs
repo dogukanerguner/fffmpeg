@@ -1,6 +1,9 @@
 //! Pictures: sample planes and the motion that later pictures refer to.
 use crate::ps::Sps;
 use crate::simd::Kernels;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 /// A sample of 8 bits, or of up to 16.
 pub trait Pixel: Kernels + Copy + Default + Send + Sync + 'static {
@@ -56,45 +59,195 @@ impl Motion {
 #[derive(Clone, Debug, Default)]
 pub struct SliceRefs(pub [Vec<(i32, bool)>; 2]);
 
-pub enum Samples {
-    Eight([Vec<u8>; 3]),
-    High([Vec<u16>; 3]),
+/// A heap array that is reached through raw pointers only, so that one thread can write
+/// parts of it while others read different parts.
+pub struct Shared<T> {
+    ptr: *mut T,
+    len: usize,
 }
 
-/// Planes without padding; the width of the picture is the distance of the rows.
+// SAFETY: plain memory; who may touch which part when is up to the callers of the unsafe
+// methods, see `Picture`.
+unsafe impl<T: Send> Send for Shared<T> {}
+unsafe impl<T: Sync> Sync for Shared<T> {}
+
+impl<T: Copy> Shared<T> {
+    pub fn new(value: T, len: usize) -> Shared<T> {
+        Shared { ptr: Box::into_raw(vec![value; len].into_boxed_slice()) as *mut T, len }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// # Safety
+    /// Nobody writes to these elements as long as the slice is in use.
+    #[inline]
+    pub unsafe fn get(&self, r: Range<usize>) -> &[T] {
+        assert!(r.start <= r.end && r.end <= self.len);
+        // SAFETY: inside the allocation; no writer by contract.
+        unsafe { std::slice::from_raw_parts(self.ptr.add(r.start), r.end - r.start) }
+    }
+
+    /// # Safety
+    /// Nobody else reads or writes these elements as long as the slice is in use.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn get_mut(&self, r: Range<usize>) -> &mut [T] {
+        assert!(r.start <= r.end && r.end <= self.len);
+        // SAFETY: inside the allocation; the only access by contract.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(r.start), r.end - r.start) }
+    }
+
+    /// # Safety
+    /// Nobody writes to the element at the same time.
+    #[inline]
+    pub unsafe fn at(&self, i: usize) -> T {
+        assert!(i < self.len);
+        // SAFETY: inside the allocation; no writer by contract.
+        unsafe { self.ptr.add(i).read() }
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        // SAFETY: pointer and length are those of the boxed slice it was made from.
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len)) });
+    }
+}
+
+pub enum Samples {
+    Eight([Shared<u8>; 3]),
+    High([Shared<u16>; 3]),
+}
+
+/// Progress of a picture that is finished.
+pub const DONE: usize = usize::MAX;
+
+/// A picture: planes without padding (the width is the distance of the rows) and motion.
+///
+/// It is shared by the thread that decodes it and those that predict from it. There is one
+/// writer, the job of the picture. It publishes how many rows of luma samples are final
+/// (chroma: half of it); others touch only rows below that count, and the motion of coding
+/// tree block rows that are decoded (`motion_rows`). Published rows are not written again,
+/// and the writer in turn takes no mutable slice that has a published row in it. After
+/// `DONE` there is no writer until the decoder reuses the picture as its only owner.
 pub struct Picture {
     pub samples: Samples,
     /// Width and height of the planes.
     pub size: [(usize, usize); 3],
-    pub motion: Vec<Motion>,
+    pub motion: Shared<Motion>,
     /// Width of `motion`.
     pub motion_w: usize,
     /// The slice of every coding tree block, and the references of those slices.
-    pub slice_of: Vec<u16>,
+    pub slice_of: Shared<u16>,
     pub slices: Vec<SliceRefs>,
     pub log2_ctb: u32,
     pub ctb_w: usize,
+    progress: AtomicUsize,
+    /// Somebody may be waiting.
+    waiting: AtomicBool,
+    lock: Mutex<()>,
+    changed: Condvar,
 }
+
+/// The rows behind the last coding tree block row decoded that may still change: three by
+/// deblocking the edge below, and one more that sample adaptive offset looks at.
+pub const PENDING: usize = 4;
 
 impl Picture {
     pub fn new(s: &Sps) -> Picture {
         let chroma = (s.width / 2, s.height / 2);
         let size = [(s.width, s.height), chroma, chroma];
         let samples = if s.bit_depth_luma == 8 && s.bit_depth_chroma == 8 {
-            Samples::Eight(size.map(|(w, h)| vec![0; w * h]))
+            Samples::Eight(size.map(|(w, h)| Shared::new(0, w * h)))
         } else {
-            Samples::High(size.map(|(w, h)| vec![0; w * h]))
+            Samples::High(size.map(|(w, h)| Shared::new(0, w * h)))
         };
-        let motion_w = s.width.div_ceil(4);
+        let motion_w = s.width / 4;
         Picture {
             samples,
             size,
-            motion: vec![Motion::NONE; motion_w * s.height.div_ceil(4)],
+            motion: Shared::new(Motion::NONE, motion_w * (s.height / 4)),
             motion_w,
-            slice_of: vec![0; s.ctb_w * s.ctb_h],
+            slice_of: Shared::new(0, s.ctb_w * s.ctb_h),
             slices: Vec::new(),
             log2_ctb: s.log2_ctb,
             ctb_w: s.ctb_w,
+            progress: AtomicUsize::new(0),
+            waiting: AtomicBool::new(false),
+            lock: Mutex::new(()),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Can pictures of this sequence be decoded into it, and refer to it?
+    pub fn fits(&self, s: &Sps) -> bool {
+        let high = s.bit_depth_luma > 8 || s.bit_depth_chroma > 8;
+        self.size[0] == (s.width, s.height)
+            && self.log2_ctb == s.log2_ctb
+            && matches!(self.samples, Samples::High(_)) == high
+    }
+
+    /// Prepare for another picture.
+    pub fn restart(&mut self, slices: Vec<SliceRefs>) {
+        self.slices = slices;
+        *self.progress.get_mut() = 0;
+        *self.waiting.get_mut() = false;
+    }
+
+    /// `rows` rows of luma are final from now on.
+    pub fn publish(&self, rows: usize) {
+        self.progress.store(rows, Ordering::SeqCst);
+        if self.waiting.swap(false, Ordering::SeqCst) {
+            drop(self.lock.lock().unwrap_or_else(|e| e.into_inner()));
+            self.changed.notify_all();
+        }
+    }
+
+    pub fn finished(&self) -> bool {
+        self.progress.load(Ordering::Acquire) == DONE
+    }
+
+    /// Wait until `rows` rows of luma are final; the number that is.
+    #[inline]
+    pub fn wait(&self, rows: usize) -> usize {
+        let there = self.progress.load(Ordering::Acquire);
+        if there >= rows {
+            there
+        } else {
+            self.block(rows)
+        }
+    }
+
+    #[cold]
+    fn block(&self, rows: usize) -> usize {
+        // (most waits are short)
+        for _ in 0..200 {
+            std::hint::spin_loop();
+            let there = self.progress.load(Ordering::Acquire);
+            if there >= rows {
+                return there;
+            }
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            self.waiting.store(true, Ordering::SeqCst);
+            let there = self.progress.load(Ordering::SeqCst);
+            if there >= rows {
+                return there;
+            }
+            guard = self.changed.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// What `publish` says when the coding tree block row `row` is decoded.
+    pub fn rows_after(&self, row: usize) -> usize {
+        let end = (row + 1) << self.log2_ctb;
+        if end >= self.size[0].1 {
+            DONE
+        } else {
+            end - PENDING
         }
     }
 }
@@ -105,9 +258,13 @@ impl Picture {
         let mut out = Vec::new();
         for c in 0..3 {
             let wide = if c == 0 { s.bit_depth_luma } else { s.bit_depth_chroma } > 8;
-            let v: Vec<u16> = match &self.samples {
-                Samples::Eight(p) => p[c].iter().map(|v| *v as u16).collect(),
-                Samples::High(p) => p[c].clone(),
+            self.wait(DONE);
+            // SAFETY: the picture is finished.
+            let v: Vec<u16> = unsafe {
+                match &self.samples {
+                    Samples::Eight(p) => p[c].get(0..p[c].len()).iter().map(|v| *v as u16).collect(),
+                    Samples::High(p) => p[c].get(0..p[c].len()).to_vec(),
+                }
             };
             match method {
                 0 if wide => out.extend(md5(&v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())),

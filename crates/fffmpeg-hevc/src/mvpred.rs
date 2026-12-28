@@ -3,7 +3,7 @@
 use crate::cabac::*;
 use crate::ctu::{Cu, Part, SliceDecoder, MODE_INTRA};
 use crate::inter::{self, Plane, Weighting};
-use crate::pic::{Motion, Mv, Pixel};
+use crate::pic::{Motion, Mv, Pixel, DONE};
 use crate::slice::SliceType;
 use fffmpeg_core::Result;
 
@@ -117,7 +117,8 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         let stride = self.info.unit_w;
         for r in 0..h / 4 {
             let row = (y / 4 + r) * stride + x / 4;
-            self.motion[row..row + w / 4].fill(motion);
+            // SAFETY: blocks of this picture that are not published yet.
+            unsafe { self.pic.motion.get_mut(row..row + w / 4) }.fill(motion);
         }
         self.predict_inter(x, y, w, h, &motion);
         Ok(merge)
@@ -188,7 +189,8 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         if !there || self.mode_at(x as usize, y as usize) == MODE_INTRA {
             return None;
         }
-        Some(self.motion[y as usize / 4 * self.info.unit_w + x as usize / 4])
+        // SAFETY: a block of this picture, which only this thread writes.
+        Some(unsafe { self.pic.motion.at(y as usize / 4 * self.info.unit_w + x as usize / 4) })
     }
 
     // ------------------------------------------------------------------ merge mode
@@ -346,7 +348,9 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         let col = &self.refs[self.h.collocated_list][self.h.collocated_ref];
         let (x, y) = (x as usize >> 4 << 4, y as usize >> 4 << 4);
         let p = &*col.pic;
-        let m = p.motion[y / 4 * p.motion_w + x / 4];
+        p.wait(p.rows_after(y >> p.log2_ctb));
+        // SAFETY (both): the row of the block is decoded.
+        let m = unsafe { p.motion.at(y / 4 * p.motion_w + x / 4) };
         let k = match m.ref_idx {
             [-1, -1] => return None,
             [-1, _] => 1,
@@ -354,7 +358,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             _ if self.no_backward => l,
             _ => 1 - self.h.collocated_list,
         };
-        let slice = p.slice_of[(y >> p.log2_ctb) * p.ctb_w + (x >> p.log2_ctb)];
+        let slice = unsafe { p.slice_of.at((y >> p.log2_ctb) * p.ctb_w + (x >> p.log2_ctb)) };
         let (poc, long_term) = *p.slices.get(slice as usize)?.0[k].get(m.ref_idx[k] as usize)?;
         let target = &self.refs[l][idx];
         if long_term != target.long_term {
@@ -371,7 +375,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             let sub = (c > 0) as usize;
             let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
             let (px, py, size) = (x >> sub, y >> sub, (w >> sub, h >> sub));
-            let (pw, ph) = self.size[c];
+            let (pw, ph) = self.pic.size[c];
             let mut used = [0; 2];
             let mut n = 0;
             for l in 0..2 {
@@ -379,8 +383,15 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                 if r < 0 {
                     continue;
                 }
-                let plane = Plane { data: &self.ref_planes[l][r as usize][c], w: pw, h: ph };
-                let out = &mut self.blocks[n];
+                let pic = &self.refs[l][r as usize].pic;
+                // the rows the filter takes in, and one more for vectors that read past the block
+                let (first, end) = inter::rows(py as i32, size.1, m.mv[l], c > 0, ph);
+                let there = pic.wait(if end == ph { DONE } else { end << sub }) >> sub;
+                let end = (end + 1).min(there).min(ph);
+                // SAFETY: these rows are published.
+                let data = unsafe { self.ref_planes[l][r as usize][c].get(first * pw..end * pw) };
+                let plane = Plane { data, first, w: pw, h: ph };
+                let out = &mut self.scratch.blocks[n];
                 inter::fetch(plane, px as i32, py as i32, size, m.mv[l], c > 0, depth, out);
                 used[n] = l;
                 n += 1;
@@ -389,8 +400,9 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                 shift: self.h.weight_shift[sub],
                 by_list: used.map(|l| m.ref_idx[l].try_into().map_or((0, 0), |r: usize| t[l][r][c])),
             });
-            let [a, b] = &*self.blocks;
-            let dst = &mut self.planes[c][py * pw + px..];
+            let [a, b] = &*self.scratch.blocks;
+            // SAFETY: as in `samples`.
+            let dst = unsafe { self.planes[c].get_mut(py * pw + px..(py + size.1) * pw) };
             P::combine(dst, pw, size, (a, (n == 2).then_some(b)), weights, depth);
         }
     }

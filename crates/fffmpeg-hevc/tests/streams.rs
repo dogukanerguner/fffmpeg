@@ -60,12 +60,20 @@ fn pictures_have_the_hashes_of_the_encoder() {
         (SMALL, 10, (176, 112), PixelFormat::Yuv420p),
     ];
     for (data, count, size, format) in cases {
-        let mut dec = decoder(&[]);
-        dec.check_hashes(md5);
-        let (frames, errors) = decode(&mut dec, &nals(data));
-        assert_eq!((frames.len(), errors, dec.checked), (count, 0, (count, 0)));
-        assert!(frames.iter().all(|f| (f.width, f.height) == size && f.format == format));
-        assert!(frames[0].key);
+        let mut first = None;
+        for threads in [1, 2, 5, 16] {
+            let mut dec = decoder(&[]);
+            dec.set_threads(threads);
+            dec.check_hashes(md5);
+            let (frames, errors) = decode(&mut dec, &nals(data));
+            assert_eq!((frames.len(), errors, dec.checked()), (count, 0, (count, 0)));
+            assert!(frames.iter().all(|f| (f.width, f.height) == size && f.format == format));
+            assert!(frames[0].key);
+            // frames, order and time stamps do not depend on the threads
+            let all: Vec<_> = frames.into_iter().map(|f| (f.pts, f.planes.into_iter().map(|p| p.data))).collect();
+            let all: Vec<(_, Vec<_>)> = all.into_iter().map(|(t, p)| (t, p.collect())).collect();
+            assert!(*first.get_or_insert_with(|| all.clone()) == all);
+        }
     }
 }
 
@@ -109,7 +117,7 @@ fn a_lost_picture_takes_those_that_refer_to_it_along() {
     let (frames, errors) = decode(&mut dec, &all);
     assert!(errors > 0 && (5..9).contains(&frames.len()), "{} frames, {errors} errors", frames.len());
     // what comes out is right
-    assert_eq!(dec.checked.0, frames.len());
+    assert_eq!(dec.checked().0, frames.len());
 }
 
 #[test]
@@ -156,8 +164,15 @@ fn damage_is_survived() {
                     }
                 }
             }
-            let (frames, _) = decode(&mut decoder(&[]), &all);
-            assert!(frames.len() <= 40, "round {round}");
+            // damage does the same whatever the number of threads
+            let results = [1, 4].map(|threads| {
+                let mut dec = decoder(&[]);
+                dec.set_threads(threads);
+                let (frames, _) = decode(&mut dec, &all);
+                assert!(frames.len() <= 40, "round {round}");
+                frames.into_iter().map(|f| f.planes.into_iter().map(|p| p.data).collect::<Vec<_>>()).collect::<Vec<_>>()
+            });
+            assert!(results[0] == results[1], "round {round}: threads differ");
         }
     }
 }

@@ -55,7 +55,7 @@ fn decode(name: &str, data: &[u8]) -> (String, (usize, usize)) {
     }
     dec.flush().unwrap();
     drain(&mut dec);
-    (sum.finish().iter().map(|b| format!("{b:02x}")).collect(), dec.checked)
+    (sum.finish().iter().map(|b| format!("{b:02x}")).collect(), dec.checked())
 }
 
 #[test]

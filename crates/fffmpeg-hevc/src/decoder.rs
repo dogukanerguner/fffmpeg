@@ -1,10 +1,10 @@
 //! From packets to frames: NAL units, picture order count, reference picture sets, the
 //! decoded picture buffer and its output (H.265 clauses 8.1 to 8.3 and C.5.2).
-use crate::ctu::{Info, Reference, SliceDecoder, SliceInput};
-use crate::filter::Filter;
-use crate::pic::{Picture, Pixel, Samples, SliceRefs};
+use crate::ctu::Reference;
+use crate::pic::{Picture, Samples, SliceRefs, DONE};
 use crate::ps::{Layout, Pps, Sps};
 use crate::slice::{is_idr, is_irap, SliceHeader, SliceType};
+use crate::thread::{Checked, Job, Pool, Slice, Worker};
 use fffmpeg_core::bits::BitReader;
 use fffmpeg_core::h26x::{annexb_nals, is_annexb, length_prefixed_nals, unescape_rbsp};
 use fffmpeg_core::{
@@ -12,12 +12,26 @@ use fffmpeg_core::{
     PixelFormat, Plane, Rational, Result, VideoFrame,
 };
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 const RADL_N: u8 = 6;
 const RASL_N: u8 = 8;
 const RASL_R: u8 = 9;
 const CRA: u8 = 21;
+
+/// Upper bound for the number of decoding threads.
+const MAX_THREADS: usize = 64;
+
+/// Pictures to decode at a time when the caller leaves it to the decoder: some of them wait
+/// for rows of others, so there are a few more than CPUs.
+fn auto_threads(cpus: usize) -> usize {
+    if cpus <= 1 {
+        1
+    } else {
+        cpus + (cpus / 4).max(1)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Marking {
@@ -37,19 +51,18 @@ struct Stored {
     sps: Arc<Sps>,
 }
 
-/// The picture being decoded.
+/// The picture whose slices are being collected.
 struct Current {
     sps: Arc<Sps>,
     pps: Arc<Pps>,
-    layout: Layout,
-    pic: Picture,
-    info: Info,
+    layout: Arc<Layout>,
     poc: i32,
     /// Before, after, long-term: the pictures this one may refer to.
     sets: [Vec<Reference>; 3],
     frame: Option<VideoFrame>,
+    slices: Vec<Slice>,
     /// Slice header for the dependent segments to come.
-    last: Option<SliceHeader>,
+    last: Option<Arc<SliceHeader>>,
     /// Hash type and values of the SEI message.
     hash: Option<(u8, Vec<u8>)>,
     kinds: [bool; 3],
@@ -64,9 +77,16 @@ pub struct HevcDecoder {
     pps: [Option<Arc<Pps>>; 64],
     active: Option<Arc<Sps>>,
     current: Option<Box<Current>>,
-    spare: Option<Info>,
+    /// All pictures there are; those nobody else holds are used again.
+    pictures: Vec<Arc<Picture>>,
     dpb: Vec<Stored>,
-    out: VecDeque<VideoFrame>,
+    /// Frames in output order; their samples are copied when they are taken.
+    out: VecDeque<(VideoFrame, Arc<Picture>, Arc<Sps>)>,
+    /// Pictures decoded at a time, and the threads for it if there are several.
+    threads: usize,
+    pool: Option<Pool>,
+    /// Decodes on the thread of the caller.
+    worker: Worker,
     /// POC of the last picture with TemporalId 0 that others may refer to.
     prev_poc: i32,
     /// The next picture begins a sequence.
@@ -84,8 +104,7 @@ pub struct HevcDecoder {
     /// What went wrong with a picture that ended when the next one began.
     late_error: Option<Error>,
     check: Option<Md5>,
-    /// Pictures whose hash was right, and wrong.
-    pub checked: (usize, usize),
+    checked: Arc<Checked>,
 }
 
 fn invalid(what: &str) -> Error {
@@ -100,9 +119,12 @@ impl HevcDecoder {
             pps: std::array::from_fn(|_| None),
             active: None,
             current: None,
-            spare: None,
+            pictures: Vec::new(),
             dpb: Vec::new(),
             out: VecDeque::new(),
+            threads: 1,
+            pool: None,
+            worker: Worker::default(),
             prev_poc: 0,
             fresh: true,
             skip_leading: true,
@@ -115,7 +137,7 @@ impl HevcDecoder {
             eof: false,
             late_error: None,
             check: None,
-            checked: (0, 0),
+            checked: Default::default(),
         };
         let e = &params.extradata;
         if e.len() >= 23 && e[0] == 1 && !is_annexb(e) {
@@ -126,9 +148,28 @@ impl HevcDecoder {
         Ok(d)
     }
 
-    /// Compare every picture with the hash the stream has for it, and count in `checked`.
+    /// Decode up to `threads` pictures at a time; 0: as suits the machine. For the start of
+    /// a stream.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = match threads {
+            0 => std::thread::available_parallelism().map_or(1, |n| auto_threads(n.get())),
+            n => n,
+        }
+        .min(MAX_THREADS);
+        self.pool = None;
+    }
+
+    /// Compare every picture with the hash the stream has for it, and count.
     pub fn check_hashes(&mut self, md5: Md5) {
         self.check = Some(md5);
+    }
+
+    /// Pictures whose hash was right, and wrong, so far.
+    pub fn checked(&self) -> (usize, usize) {
+        if let Some(p) = &self.pool {
+            p.finish();
+        }
+        (self.checked.right.load(Ordering::Relaxed), self.checked.wrong.load(Ordering::Relaxed))
     }
 
     fn parse_hvcc(&mut self, e: &[u8]) -> Result<()> {
@@ -258,8 +299,8 @@ impl HevcDecoder {
                 (sps, pps)
             }
         };
-        let last = self.current.as_ref().and_then(|c| c.last.as_ref());
-        let header = SliceHeader::parse(data, nal_type, &sps, &pps, last)?;
+        let last = self.current.as_ref().and_then(|c| c.last.as_deref());
+        let header = Arc::new(SliceHeader::parse(data, nal_type, &sps, &pps, last)?);
         if first {
             // (the rest of a picture that cannot be decoded is passed over)
             self.skipping = true;
@@ -270,7 +311,11 @@ impl HevcDecoder {
         let refs = c.ref_lists(&header)?;
         c.last = Some(header.clone());
         c.kinds[header.kind as usize] = true;
-        c.decode(&header, &refs, data)
+        if c.slices.len() >= u16::MAX as usize {
+            return Err(invalid("too many slices"));
+        }
+        c.slices.push(Slice { header, refs, data: data.to_vec() });
+        Ok(())
     }
 
     fn start_picture(
@@ -282,7 +327,7 @@ impl HevcDecoder {
         h: &SliceHeader,
     ) -> Result<()> {
         let irap = is_irap(nal_type);
-        let layout = pps.layout(&sps)?;
+        let layout = Arc::new(pps.layout(&sps)?);
         // a sequence starts: IDR, BLA, or CRA with nothing before it (NoRaslOutputFlag)
         let starts = irap && (nal_type != CRA || self.fresh);
         if irap {
@@ -324,17 +369,14 @@ impl HevcDecoder {
         let sets = sets?;
         let output = h.pic_output && !(self.skip_leading && matches!(nal_type, RASL_N | RASL_R));
         let frame = output.then(|| self.frame(&sps, irap));
-        let mut info = self.spare.take().filter(|i| i.fits(&sps)).unwrap_or_else(|| Info::new(&sps));
-        info.reset();
         self.current = Some(Box::new(Current {
-            pic: Picture::new(&sps),
             sps,
             pps,
             layout,
-            info,
             poc,
             sets,
             frame,
+            slices: Vec::new(),
             last: None,
             hash: None,
             kinds: [false; 3],
@@ -474,9 +516,8 @@ impl HevcDecoder {
         let next = (0..self.dpb.len()).filter(|i| self.dpb[*i].waiting.is_some()).min_by_key(|i| self.dpb[*i].poc);
         let Some(i) = next else { return };
         let p = &mut self.dpb[i];
-        if let Some(mut f) = p.waiting.take() {
-            f.planes = planes(&p.pic, &p.sps);
-            self.out.push_back(f);
+        if let Some(f) = p.waiting.take() {
+            self.out.push_back((f, p.pic.clone(), p.sps.clone()));
         }
         if self.dpb[i].marking == Marking::Unused {
             self.dpb.remove(i);
@@ -489,19 +530,37 @@ impl HevcDecoder {
         }
     }
 
-    fn finish_picture(&mut self) -> Result<()> {
-        let Some(c) = self.current.take() else { return Ok(()) };
-        let mut c = *c;
-        let complete = c.info.done == c.layout.ts_to_rs.len();
-        c.finish();
-        if let (Some(md5), Some((method, want))) = (self.check, &c.hash) {
-            if c.pic.hash(*method, &c.sps, md5).is_some_and(|h| want.starts_with(&h)) {
-                self.checked.0 += 1;
-            } else {
-                self.checked.1 += 1;
+    /// A picture nobody uses, for the slices given.
+    fn picture(&mut self, sps: &Sps, slices: Vec<SliceRefs>) -> Arc<Picture> {
+        self.pictures.retain(|p| Arc::strong_count(p) > 1 || p.fits(sps));
+        for p in &mut self.pictures {
+            if let Some(free) = Arc::get_mut(p) {
+                free.restart(slices);
+                return p.clone();
             }
         }
-        let waiting = c.frame.take().map(|mut f| {
+        let mut p = Picture::new(sps);
+        p.restart(slices);
+        let p = Arc::new(p);
+        self.pictures.push(p.clone());
+        p
+    }
+
+    /// All slices of the current picture are there: decode it, or have it decoded.
+    fn finish_picture(&mut self) -> Result<()> {
+        let Some(c) = self.current.take() else { return Ok(()) };
+        let c = *c;
+        let mut refs: Vec<SliceRefs> = c
+            .slices
+            .iter()
+            .map(|s| SliceRefs([0, 1].map(|l| s.refs[l].iter().map(|r| (r.poc, r.long_term)).collect())))
+            .collect();
+        if refs.is_empty() {
+            refs.push(SliceRefs::default());
+        }
+        let sps = c.sps;
+        let pic = self.picture(&sps, refs);
+        let waiting = c.frame.map(|mut f| {
             f.pict_type = match c.kinds {
                 [true, ..] => PictureType::B,
                 [_, true, _] => PictureType::P,
@@ -509,19 +568,36 @@ impl HevcDecoder {
             };
             f
         });
+        let job = Job {
+            sps: sps.clone(),
+            pps: c.pps,
+            layout: c.layout,
+            pic: pic.clone(),
+            poc: c.poc,
+            slices: c.slices,
+            substitute: c.sets.iter().flatten().next().map(|r| r.pic.clone()),
+            hash: self.check.zip(c.hash).map(|(md5, (method, want))| (method, want, md5, self.checked.clone())),
+        };
+        if self.threads > 1 && self.pool.is_none() {
+            let pool = Pool::new(self.threads);
+            match pool.size() {
+                0 => self.threads = 1,
+                _ => self.pool = Some(pool),
+            }
+        }
+        let result = match &self.pool {
+            Some(pool) => {
+                pool.submit(job);
+                pool.take_error().map_or(Ok(()), Err)
+            }
+            None => self.worker.run(&job, &AtomicBool::new(false)),
+        };
         if waiting.is_some() {
             self.dpb.iter_mut().filter(|p| p.waiting.is_some()).for_each(|p| p.latency += 1);
         }
-        self.spare = Some(c.info);
-        let sps = c.sps;
-        let (pic, poc) = (Arc::new(c.pic), c.poc);
-        self.dpb.push(Stored { pic, poc, marking: Marking::Short, waiting, latency: 0, sps: sps.clone() });
+        self.dpb.push(Stored { pic, poc: c.poc, marking: Marking::Short, waiting, latency: 0, sps: sps.clone() });
         self.bump(&sps, false);
-        if complete {
-            Ok(())
-        } else {
-            Err(invalid("parts of a picture are missing"))
-        }
+        result
     }
 }
 
@@ -535,8 +611,9 @@ fn matrix_of(code: u8) -> ColorMatrix {
     }
 }
 
-/// Copy the visible part of a picture into the planes of a frame.
+/// Copy the visible part of a picture into the planes of a frame, once it is finished.
 fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
+    p.wait(DONE);
     let area = |c: usize| {
         let sub = (c > 0) as usize;
         let (x, y) = (s.crop[0] >> sub, s.crop[2] >> sub);
@@ -546,21 +623,24 @@ fn planes(p: &Picture, s: &Sps) -> Vec<Plane> {
     (0..3)
         .map(|c| {
             let (x, y, w, h) = area(c);
-            let stride = p.size[c].0;
+            let (stride, len) = (p.size[c].0, p.size[c].0 * p.size[c].1);
             match &p.samples {
                 Samples::Eight(d) => {
+                    // SAFETY (both kinds): finished, and not used again while it is held here.
+                    let d = unsafe { d[c].get(0..len) };
                     let mut data = Vec::with_capacity(w * h);
                     for r in y..y + h {
-                        data.extend_from_slice(&d[c][r * stride + x..][..w]);
+                        data.extend_from_slice(&d[r * stride + x..][..w]);
                     }
                     Plane { data, stride: w }
                 }
                 Samples::High(d) => {
+                    let d = unsafe { d[c].get(0..len) };
                     // planes of fewer bits than the format are brought up to it
                     let up = 10 - if c == 0 { s.bit_depth_luma } else { s.bit_depth_chroma } as u32;
                     let mut data = Vec::with_capacity(w * h * 2);
                     for r in y..y + h {
-                        data.extend(d[c][r * stride + x..][..w].iter().flat_map(|v| (v << up).to_le_bytes()));
+                        data.extend(d[r * stride + x..][..w].iter().flat_map(|v| (v << up).to_le_bytes()));
                     }
                     Plane { data, stride: w * 2 }
                 }
@@ -590,74 +670,6 @@ impl Current {
         }
         Ok(lists)
     }
-
-    fn decode(&mut self, h: &SliceHeader, refs: &[Vec<Reference>; 2], data: &[u8]) -> Result<()> {
-        let (index, pic) = (self.pic.slices.len() as u16, &mut self.pic);
-        pic.slices.push(SliceRefs([0, 1].map(|l| refs[l].iter().map(|r| (r.poc, r.long_term)).collect())));
-        if self.info.headers.len() >= u16::MAX as usize {
-            return Err(invalid("too many slices"));
-        }
-        self.info.headers.push(Arc::new(h.clone()));
-        debug_assert_eq!(index as usize + 1, self.info.headers.len());
-        let (sps, pps) = (&*self.sps, &*self.pps);
-        let input = SliceInput { sps, pps, layout: &self.layout, header: h, refs, poc: self.poc };
-        match &mut pic.samples {
-            Samples::Eight(planes) => {
-                run(&input, data, planes, pic.size, &mut pic.motion, &mut self.info, |s| match s {
-                    Samples::Eight(p) => Some(p),
-                    _ => None,
-                })
-            }
-            Samples::High(planes) => {
-                run(&input, data, planes, pic.size, &mut pic.motion, &mut self.info, |s| match s {
-                    Samples::High(p) => Some(p),
-                    _ => None,
-                })
-            }
-        }
-    }
-
-    /// Filter the picture.
-    fn finish(&mut self) {
-        let pic = &mut self.pic;
-        pic.slice_of.copy_from_slice(&self.info.header);
-        if pic.slices.is_empty() {
-            pic.slices.push(SliceRefs::default());
-        }
-        if self.info.headers.is_empty() {
-            return;
-        }
-        let f = Filter {
-            sps: &self.sps,
-            pps: &self.pps,
-            layout: &self.layout,
-            info: &self.info,
-            motion: &pic.motion,
-            slices: &pic.slices,
-        };
-        match &mut pic.samples {
-            Samples::Eight(p) => f.run(p),
-            Samples::High(p) => f.run(p),
-        }
-    }
-}
-
-fn run<P: Pixel>(
-    input: &SliceInput,
-    data: &[u8],
-    planes: &mut [Vec<P>; 3],
-    size: [(usize, usize); 3],
-    motion: &mut [crate::pic::Motion],
-    info: &mut Info,
-    of: impl Fn(&Samples) -> Option<&[Vec<P>; 3]>,
-) -> Result<()> {
-    let mut ref_planes = [Vec::new(), Vec::new()];
-    for (l, out) in ref_planes.iter_mut().enumerate() {
-        for r in &input.refs[l] {
-            out.push(of(&r.pic.samples).ok_or_else(|| invalid("reference picture of another kind"))?);
-        }
-    }
-    SliceDecoder::new(input, data, ref_planes, planes, size, motion, info).run()
 }
 
 impl Decoder for HevcDecoder {
@@ -682,8 +694,15 @@ impl Decoder for HevcDecoder {
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {
-        match self.out.pop_front() {
-            Some(f) => Ok(Frame::Video(f)),
+        // a frame that is still being decoded is worth waiting for only at the end, or when
+        // enough others are under way
+        let ready = self.eof || self.out.len() > self.threads || self.threads == 1;
+        let next = self.out.front().is_some_and(|(_, p, _)| ready || p.finished());
+        match next.then(|| self.out.pop_front()).flatten() {
+            Some((mut f, pic, sps)) => {
+                f.planes = planes(&pic, &sps);
+                Ok(Frame::Video(f))
+            }
             None if self.eof => Err(Error::Eof),
             None => Err(Error::Again),
         }
@@ -696,10 +715,17 @@ impl Decoder for HevcDecoder {
         self.eof = true;
         let r = self.finish_picture();
         self.flush_output();
+        if let Some(pool) = &self.pool {
+            pool.finish();
+            return r.and(pool.take_error().map_or(Ok(()), Err));
+        }
         r
     }
 
     fn reset(&mut self) {
+        if let Some(pool) = &self.pool {
+            pool.cancel();
+        }
         self.current = None;
         self.dpb.clear();
         self.out.clear();
@@ -711,6 +737,10 @@ impl Decoder for HevcDecoder {
 }
 
 /// Factory with the signature the registry expects.
-pub fn make_decoder(params: &CodecParameters, _opts: &Options) -> Result<Box<dyn Decoder>> {
-    Ok(Box::new(HevcDecoder::new(params)?))
+///
+/// Option `threads`: pictures decoded at a time; 0 or absent: as suits the machine.
+pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn Decoder>> {
+    let mut d = HevcDecoder::new(params)?;
+    d.set_threads(opts.get("threads").and_then(|v| v.parse().ok()).unwrap_or(0));
+    Ok(Box::new(d))
 }

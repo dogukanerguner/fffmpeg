@@ -16,6 +16,7 @@ mod pic;
 pub mod ps;
 mod simd;
 pub mod slice;
+mod thread;
 mod transform;
 
 pub use decoder::{make_decoder, HevcDecoder};
