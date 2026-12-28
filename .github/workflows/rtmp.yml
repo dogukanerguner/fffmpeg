@@ -50,7 +50,8 @@ jobs:
         protocol: ${{ fromJSON(inputs.protocols || '["rtmp", "srt", "rtsp", "rtp"]') }}
     name: ${{ matrix.protocol }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # (installing can take 20 minutes when the package mirror is slow)
+    timeout-minutes: 90
     # A run started by hand reports in its summary; only a pull request turns red.
     continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
     steps:

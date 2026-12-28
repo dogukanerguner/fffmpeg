@@ -279,7 +279,7 @@ impl Write for TsWriter {
         }
         self.buf.extend_from_slice(data);
         // A slow stream does not wait for a full packet.
-        let late = self.since.elapsed() > Duration::from_millis(20) && self.buf.len() % 188 == 0;
+        let late = self.since.elapsed() > Duration::from_millis(20) && self.buf.len().is_multiple_of(188);
         self.send(late)?;
         Ok(data.len())
     }

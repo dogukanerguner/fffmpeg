@@ -211,7 +211,7 @@ mod tests {
     fn several() {
         let v = write("A\r\nb", Some([127, 0, 0, 1].into()), "m=video 5000 RTP/AVP 96\r\na=x\r\n");
         assert!(v.contains("s=A  b\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n") && v.ends_with("a=x\r\n"), "{v}");
-        assert_eq!(join(&[v.clone()]), v);
+        assert_eq!(join(std::slice::from_ref(&v)), v);
         let a = write("", Some([239, 0, 0, 1].into()), "m=audio 5002 RTP/AVP 0\r\n");
         let both = parse(&join(&[v, a]));
         assert_eq!((both.address, both.name.as_str()), (None, "A  b"));
