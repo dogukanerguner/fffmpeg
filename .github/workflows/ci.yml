@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, live-r4]
+    branches: [main]
   pull_request:
 
 env:
@@ -12,7 +12,6 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
