@@ -223,6 +223,85 @@ fn parse_pes(d: &[u8]) -> PesParse {
 // Elementary streams
 // ---------------------------------------------------------------------------------
 
+/// Parameter sets of an H.264 or H.265 picture, which become the extradata, and what the
+/// sequence header says.
+fn h26x_headers(p: &mut CodecParameters, hevc: bool, data: &[u8]) -> Option<es::VideoInfo> {
+    if hevc {
+        let (mut extra, mut info) = (Vec::new(), None);
+        for nal in h26x::annexb_nals(data) {
+            let t = nal.first().map_or(0, |h| h >> 1 & 63);
+            if (32..=34).contains(&t) {
+                extra.extend_from_slice(&[0, 0, 0, 1]);
+                extra.extend_from_slice(nal);
+                if t == 33 && info.is_none() {
+                    info = es::parse_hevc_sps(nal).ok();
+                }
+            }
+        }
+        p.extradata = if info.is_some() { extra } else { return None };
+        return info;
+    }
+    let cfg = h26x::AvcConfig::from_annexb(data)?;
+    let sps = h26x::parse_h264_sps(cfg.sps.first()?).ok()?;
+    p.extradata = cfg.to_annexb();
+    let mut vi = es::VideoInfo {
+        width: sps.width,
+        height: sps.height,
+        sar: sps.sar,
+        profile: Some(sps.profile as i32),
+        level: Some(sps.level as i32),
+        ..Default::default()
+    };
+    // These profiles only allow 8-bit 4:2:0 (bit depth 0 = not known here).
+    if matches!(sps.profile, 66 | 77 | 88 | 100) {
+        vi.chroma_format_idc = 1;
+        vi.bit_depth = 8;
+    }
+    if let Some((units, scale)) = sps.timing {
+        vi.frame_rate = Rational::new(scale as i64, units as i64 * 2).reduced();
+    }
+    Some(vi)
+}
+
+/// Fill in the parameters of an H.264 or H.265 stream from the Annex B parameter sets in its
+/// extradata.
+pub fn describe_video(p: &mut CodecParameters) {
+    let sets = p.extradata.clone();
+    let hevc = p.codec_id == CodecId::Hevc;
+    if hevc || p.codec_id == CodecId::H264 {
+        if let Some(vi) = h26x_headers(p, hevc, &sets) {
+            apply(p, &vi);
+        }
+    }
+}
+
+fn apply(p: &mut CodecParameters, vi: &es::VideoInfo) {
+    p.width = vi.width;
+    p.height = vi.height;
+    if vi.frame_rate.num > 0 && vi.frame_rate.den > 0 {
+        p.frame_rate = vi.frame_rate;
+    }
+    if vi.sar.0 > 0 && vi.sar.1 > 0 {
+        p.sar = Rational::new(vi.sar.0 as i64, vi.sar.1 as i64);
+    }
+    p.profile = vi.profile;
+    p.level = vi.level;
+    use fffmpeg_core::PixelFormat::*;
+    p.pix_fmt = match (vi.chroma_format_idc, vi.bit_depth) {
+        (0, 8) => Some(Gray8),
+        (1, 8) => Some(Yuv420p),
+        (2, 8) => Some(Yuv422p),
+        (3, 8) => Some(Yuv444p),
+        (1, 10) => Some(Yuv420p10le),
+        (2, 10) => Some(Yuv422p10le),
+        (3, 10) => Some(Yuv444p10le),
+        (1, 12) => Some(Yuv420p12le),
+        (2, 12) => Some(Yuv422p12le),
+        (3, 12) => Some(Yuv444p12le),
+        _ => None,
+    };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Framing {
     H264,
@@ -780,44 +859,9 @@ impl Es {
         let p = &mut st.params;
         let mut info = None;
         match self.framing {
-            Framing::H264 => {
-                let Some(cfg) = h26x::AvcConfig::from_annexb(data) else { return };
-                let Ok(sps) = h26x::parse_h264_sps(&cfg.sps[0]) else { return };
-                p.extradata = cfg.to_annexb();
-                let mut vi = es::VideoInfo {
-                    width: sps.width,
-                    height: sps.height,
-                    sar: sps.sar,
-                    profile: Some(sps.profile as i32),
-                    level: Some(sps.level as i32),
-                    ..Default::default()
-                };
-                // These profiles only allow 8-bit 4:2:0 (bit depth 0 = not known here).
-                if matches!(sps.profile, 66 | 77 | 88 | 100) {
-                    vi.chroma_format_idc = 1;
-                    vi.bit_depth = 8;
-                }
-                if let Some((units, scale)) = sps.timing {
-                    vi.frame_rate = Rational::new(scale as i64, units as i64 * 2).reduced();
-                }
+            Framing::H264 | Framing::Hevc => {
+                let Some(vi) = h26x_headers(p, self.framing == Framing::Hevc, data) else { return };
                 info = Some(vi);
-            }
-            Framing::Hevc => {
-                let mut extra = Vec::new();
-                for nal in h26x::annexb_nals(data) {
-                    let t = (nal[0] >> 1) & 0x3F;
-                    if (32..=34).contains(&t) {
-                        extra.extend_from_slice(&[0, 0, 0, 1]);
-                        extra.extend_from_slice(nal);
-                        if t == 33 && info.is_none() {
-                            info = es::parse_hevc_sps(nal).ok();
-                        }
-                    }
-                }
-                if info.is_none() {
-                    return;
-                }
-                p.extradata = extra;
             }
             Framing::Mpeg12 => {
                 let mut from = 0;
@@ -865,30 +909,7 @@ impl Es {
             }
         }
         let Some(vi) = info else { return };
-        p.width = vi.width;
-        p.height = vi.height;
-        if vi.frame_rate.num > 0 && vi.frame_rate.den > 0 {
-            p.frame_rate = vi.frame_rate;
-        }
-        if vi.sar.0 > 0 && vi.sar.1 > 0 {
-            p.sar = Rational::new(vi.sar.0 as i64, vi.sar.1 as i64);
-        }
-        p.profile = vi.profile;
-        p.level = vi.level;
-        use fffmpeg_core::PixelFormat::*;
-        p.pix_fmt = match (vi.chroma_format_idc, vi.bit_depth) {
-            (0, 8) => Some(Gray8),
-            (1, 8) => Some(Yuv420p),
-            (2, 8) => Some(Yuv422p),
-            (3, 8) => Some(Yuv444p),
-            (1, 10) => Some(Yuv420p10le),
-            (2, 10) => Some(Yuv422p10le),
-            (3, 10) => Some(Yuv444p10le),
-            (1, 12) => Some(Yuv420p12le),
-            (2, 12) => Some(Yuv422p12le),
-            (3, 12) => Some(Yuv444p12le),
-            _ => None,
-        };
+        apply(p, &vi);
         self.params_done = true;
     }
 

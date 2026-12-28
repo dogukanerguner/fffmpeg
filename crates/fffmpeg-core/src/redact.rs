@@ -5,7 +5,17 @@ use std::sync::RwLock;
 
 const HIDDEN: &str = "***";
 /// Values of a URL's query (or of an option list) that open doors.
-const SECRET_KEYS: [&str; 5] = ["passphrase=", "streamid=", "srt_streamid=", "rtmp_playpath=", "rtmp_conn="];
+const SECRET_KEYS: [&str; 8] = [
+    "passphrase=",
+    "streamid=",
+    "srt_streamid=",
+    "rtmp_playpath=",
+    "rtmp_conn=",
+    // (in the addresses of cameras)
+    "password=",
+    "passwd=",
+    "pwd=",
+];
 /// Command line options with a secret for a value.
 const SECRET_OPTIONS: [&str; 6] =
     ["passphrase", "streamid", "srt_streamid", "rtmp_playpath", "rtmp_conn", "rtmp_subscribe"];
@@ -202,6 +212,7 @@ mod tests {
                 "srt://h:1?mode=caller&passphrase=***&latency=1",
             ),
             ("srt://h:1?streamid=publish:x:user:pw", "srt://h:1?streamid=***"),
+            ("rtsp://me:x@cam:554/a?user=me&password=x1&ch=1", "rtsp://***@cam:554/a?user=me&password=***&ch=1"),
             ("é://x rtmp://h/a/ключ é", "é://x rtmp://h/a/*** é"),
         ] {
             let r = redact(text);
