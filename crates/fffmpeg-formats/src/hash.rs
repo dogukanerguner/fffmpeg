@@ -4,7 +4,9 @@
 //! The text output is ffmpeg compatible so results can be compared with `diff`.
 use crate::hashes::{Murmur3, Ripemd, Sha1, Sha512};
 use fffmpeg_core::sample::channel_layout_name;
-use fffmpeg_core::{rescale, Error, MediaType, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream};
+use fffmpeg_core::{
+    rescale, CodecId, Error, MediaType, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream,
+};
 
 // ---------------------------------------------------------------------------------
 // MD5 (RFC 1321)
@@ -561,9 +563,14 @@ impl Muxer for HashMuxer {
             let _ = write!(h, "#format: frame checksums\n#version: {}\n#hash: {}\n", self.version, a.name());
         }
         for (i, s) in streams.iter().enumerate() {
-            let e = &s.params.extradata;
+            let mut e = &s.params.extradata[..];
             if e.is_empty() {
                 continue;
+            }
+            // Parameter sets that were collected from the stream: ffmpeg's copy of them
+            // begins with a short start code.
+            if e.starts_with(&[0, 0, 0, 1]) && matches!(s.params.codec_id, CodecId::H264 | CodecId::Hevc) {
+                e = &e[1..];
             }
             match per_frame {
                 Some(a) => {
@@ -642,6 +649,11 @@ impl Muxer for HashMuxer {
                     dur,
                     packet.data.len()
                 );
+                // the side data record of trimmed audio: both counts, then two bytes of reasons
+                let trimmed = packet.skip_samples > 0 || packet.discard_padding > 0;
+                let mut trim = [0u8; 10];
+                trim[..4].copy_from_slice(&packet.skip_samples.to_le_bytes());
+                trim[4..8].copy_from_slice(&packet.discard_padding.to_le_bytes());
                 match self.mode {
                     Mode::FrameCrc => {
                         let _ = write!(self.line, "0x{:08x}", adler32_update(0, &packet.data));
@@ -649,16 +661,17 @@ impl Muxer for HashMuxer {
                         if flags != 1 {
                             let _ = write!(self.line, ", F=0x{flags:X}");
                         }
-                        if packet.skip_samples > 0 || packet.discard_padding > 0 {
-                            // the side data record: both counts, then two bytes of reasons
-                            let mut data = [0u8; 10];
-                            data[..4].copy_from_slice(&packet.skip_samples.to_le_bytes());
-                            data[4..8].copy_from_slice(&packet.discard_padding.to_le_bytes());
-                            let crc = adler32_update(0, &data);
-                            let _ = write!(self.line, ", S=1, Skip Samples, {:8}, 0x{crc:08x}", data.len());
+                        if trimmed {
+                            let crc = adler32_update(0, &trim);
+                            let _ = write!(self.line, ", S=1, Skip Samples, {:8}, 0x{crc:08x}", trim.len());
                         }
                     }
-                    Mode::FrameHash(a) => self.line.push_str(&hash_hex(a, &packet.data)),
+                    Mode::FrameHash(a) => {
+                        self.line.push_str(&hash_hex(a, &packet.data));
+                        if trimmed && self.version > 1 {
+                            let _ = write!(self.line, ", S=1, {:8}, {}", trim.len(), hash_hex(a, &trim));
+                        }
+                    }
                     _ => {}
                 }
                 self.line.push('\n');

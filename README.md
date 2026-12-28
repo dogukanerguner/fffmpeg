@@ -99,7 +99,7 @@ C libraries of the same name. Real LAME (LGPL, C) is available behind `--feature
 
 ### Filters
 
-About 175 filters. A selection:
+More than 200 filters. A selection:
 
 * **Video:** `scale`, `crop`, `pad`, `hflip`, `vflip`, `transpose`, `rotate`, `format`, `fps`,
   `setpts`, `trim`, `select`, `overlay`, `hstack`, `vstack`, `xstack`, `blend`, `concat`,
@@ -238,6 +238,39 @@ Not supported: RTMPT, RTMPE, the digest handshake and SWF verification of Adobe'
   `localport`, `ttl`, `reuse`, `broadcast`, `buffer_size`, `fifo_size` and `timeout` (µs), in the URL
   query or as options. MPEG-TS is sent as seven whole packets per datagram (1316 bytes) unless `pkt_size`
   is given; ffmpeg fills 1472 bytes.
+
+#### SRT
+
+`srt://host:port` for input and output, in pure Rust, written from the protocol's Internet-Draft:
+
+```sh
+fffmpeg -re -i in.mp4 -c copy -f mpegts 'srt://host:9000?streamid=publish:live/x&passphrase=...&latency=200000'
+fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
+```
+
+* Caller and listener (one peer), each of them sending or receiving; `connect_timeout` (ms), `listen_timeout`,
+  `timeout` / `rw_timeout` (µs).
+* Live mode: lost packets are sent again, everything is handed out `latency` µs after it was sent (default
+  120 ms, the larger value of the two sides counts; also `rcvlatency`, `peerlatency`), and what comes later than
+  that is dropped (`tlpktdrop`, `snddropdelay`). How much was lost is said at the end.
+* Encryption with a `passphrase`: AES-128, 192 or 256 in counter mode (`pbkeylen`), changing keys
+  (`kmrefreshrate`, `kmpreannounce`). A peer without the right passphrase is refused unless `enforced_encryption`
+  is 0. Passphrases and stream ids are not printed.
+* `streamid`, `payload_size` / `pkt_size` (default 1316), `maxbw`, `inputbw`, `oheadbw`, `mss`, `ffs`, `nakreport`,
+  `linger`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`. Units are ffmpeg's. Options go in the
+  URL's query (percent-encoded) or in front of the URL.
+* `-reconnect 1`, `-f fifo` and `tee` work as for RTMP (see there). A sender that listens waits for the next receiver.
+* At the end the sender waits until everything has arrived and was handed out, at most 5 s (`linger`).
+* Without `-re` a file goes out as fast as SRT allows (1 Gbit/s unless `maxbw` says less), and what the network then
+  loses can only be repaired within the latency: use `-re`, or a latency of seconds.
+
+Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in both roles and directions, with 2 and 10 %
+of the packets lost, and against MediaMTX and SRS.
+
+**Missing**: the rendezvous mode, connection groups (bonding), the packet filter (forward error correction), the
+file and buffer modes (`transtype=file`, `messageapi=0`), AES-GCM, serving several callers from one listener, and
+peers older than SRT 1.3. The first four are refused with an error. `lossmaxttl` and `sndbuf` are accepted and do
+nothing: how long a gap may be one of packets out of order is learned from the stream.
 
 #### Sockets (`tcp://`, `unix:`)
 
@@ -541,34 +574,43 @@ Measured on an Apple M5 (10 cores) against ffmpeg 8.1.2, best of 15 alternating 
 The machine was not idle, and rows moved by up to about ±15 % between two full runs
 (short jobs by more), so treat differences smaller than that as a tie.
 
-**The numbers below are from one Apple Silicon machine; x86-64 differs, most of all in H.264 decoding.** The same benchmark runs on GitHub's Linux runners through the `Bench`
+**The numbers below are from one Apple Silicon machine; x86-64 differs, most of all in H.264 decoding, whose clip here is a static test pattern.** The same benchmark runs on GitHub's Linux runners through the `Bench`
 workflow (`.github/workflows/bench.yml`); the full tables are checked in:
 
 | Machine | ffmpeg | Jobs | ≥10 % faster | within ±10 % | ≥10 % slower | Geometric mean |
 |---|---|---|---|---|---|---|
 | Apple M5, macOS ([table](docs/BENCHMARKS.md)) | 8.1.2 | 39 | 34 | 5 | 0 | 1.87× |
-| AMD EPYC 9V74, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 32 | 30 | 2 | 0 | 2.23× |
-| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 32 | 32 | 0 | 0 | 3.29× |
+| Intel Xeon 6975P-C, 4 vCPU, Linux x86-64 ([table](docs/BENCHMARKS-linux-x86_64.md)) | 8.0.1 | 55 | 51 | 4 | 0 | 1.79× |
+| Neoverse-V3, 4 vCPU, Linux AArch64 ([table](docs/BENCHMARKS-linux-aarch64.md)) | 6.1.1 | 55 | 55 | 0 | 0 | 2.92× |
 
-**The closest jobs on x86-64** (commit `870c7a0`, shared runner, best of 7 runs; GitHub assigns
-the CPU model per run, so compare ratios, not seconds, between runs):
+The Linux tables have more jobs than that of the M5, among them ten that decode H.264 clips of camera pictures.
+(GitHub assigns the CPU model per run, so compare ratios, not seconds, between runs. Best of 7 runs.)
+Their two rows of the native H.264 encoder were measured before its latest speed-up, see
+[H.264 encoding without libx264](#h264-encoding-without-libx264-libfffh264).
 
-| Job | ffmpeg | FFFmpeg | Speed-up |
+**The closest jobs on x86-64:**
+
+| Job | ffmpeg 8.0.1 | FFFmpeg | Speed-up |
 |---|---|---|---|
-| H.264 1080p software decode, one thread | 6.20 s | 5.91 s | 1.05× |
-| 720p → GIF (0.1 s job) | 0.088 s | 0.081 s | 1.08× |
-| H.264 1080p software decode, all cores | 2.59 s | 2.19 s | 1.18× |
+| 1080p → H.264, native encoder vs libx264 (veryfast, CRF 23) | 1.827 s | 1.974 s | 0.93× |
+| 1080p → H.264, native encoder vs libx264 (medium, CRF 23) | 3.892 s | 3.863 s | 1.01× |
+| H.264 decode → null, camera: rush hour 1080p25, CRF 23 (all cores) | 2.168 s | 2.075 s | 1.04× |
+| H.264 decode → null, camera: rush hour 1080p25, CRF 23 (one thread) | 5.313 s | 4.977 s | 1.07× |
+| H.264 decode → null, camera: crowd run 1080p50, CRF 23 (all cores) | 2.149 s | 1.914 s | 1.12× |
 
-No job is 10 % or more behind ffmpeg in this run. **The H.264 rows are from before the decoder handled
-runs of skipped macroblocks as one**; since then, on the same clip against ffmpeg 8 (best of 5 runs):
-1.45× on one thread and 1.52× on all cores of an EPYC 7763, 1.55× and 1.70× of an EPYC 9V45, and
-on AArch64 (ffmpeg 6.1) 1.8× and 1.9×. That clip is a test pattern in which 83 % of the macroblocks are
-skipped. **Where the whole picture moves, the decoder is only a little ahead on x86-64**: 1.06× on one
-thread and 1.23× on all cores of the EPYC 7763 for a panning, noisy clip (AArch64: 1.5× and 1.7×).
-It started at 0.55× before the decoder had SSE2 / SSSE3 / AVX2 kernels; CABAC residual parsing is
-about a third of the time on the first clip, already in assembly and bound by a bit-serial
-dependency chain. Peak memory with many threads is about 1.2× ffmpeg's (128–135 MB against 108 MB at
-10 threads on macOS).
+**H.264 decoding depends on the pictures.** The clip of the M5 table is a test pattern in which 83 % of the
+macroblocks are skipped. On five clips of camera pictures (crowd run at CRF 23 and at 50 Mbit/s, rush hour, ducks,
+a video call; encoded by libx264 `medium`), every decoded frame identical to ffmpeg's:
+
+| Machine | ffmpeg | Test pattern, one thread / all cores | Camera pictures, one thread / all cores (geometric mean) |
+|---|---|---|---|
+| Intel Xeon 6975P-C, 4 vCPU | 8.0.1 | 1.32× / 1.41× | 1.17× (1.07–1.23) / 1.16× (1.04–1.32) |
+| Neoverse-V3, 4 vCPU | 6.1.1 | 1.78× / 2.02× | 1.55× (1.39–1.70) / 1.72× (1.54–1.98) |
+
+On x86-64 the rush hour clip is the closest: 1.07× on one thread and 1.04× on all cores.
+CABAC residual parsing takes between 9 % (rush hour) and 41 % (50 Mbit/s) of the time there; it is already
+in assembly and bound by a bit-serial dependency chain. Peak memory with many threads is about 1.3× ffmpeg's
+(145 MB against 112 MB at 1080p on the ten cores of the M5).
 
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz
@@ -603,12 +645,12 @@ Geometric mean speed-up: audio 2.35×, container 1.49×, video 1.58×, overall 1
 | `atempo=1.25` | 0.24 s | 0.11 s | 2.2× |
 | MJPEG decode, PNG decode, 1080p → 720p lanczos, thumbnail from a seek | | | 2.0–2.1× |
 | 720p → GIF ³, 1080p → 720p bicubic, WAV → Opus (opus-pure vs libopus) ² | | | 1.7–1.8× |
-| **H.264 1080p software decode, one thread** (bit-exact output) | 3.65 s | 2.47 s | 1.47× |
+| **H.264 decode of a static test pattern, one thread** (bit-exact output) | 3.65 s | 2.47 s | 1.47× |
 | AC-3 5.1 → stereo 16 kHz WAV | 0.33 s | 0.22 s | 1.46× |
 | Remuxing (MP4 ↔ MKV, MP4 → TS), jobs of about 40 ms | | | 1.4–1.7× |
 | FLAC decode, EQ + compressor chain | | | 1.4× |
 | 1080p → H.264 software (OpenH264 vs libx264 veryfast) ², PNG encode | | | 1.25× |
-| **H.264 1080p software decode, all cores** (bit-exact output) | 0.90 s | 0.74 s | 1.22× |
+| **H.264 decode of a static test pattern, all cores** (bit-exact output) | 0.90 s | 0.74 s | 1.22× |
 | AudioToolbox AAC encode, upscale, `hstack` graph | | | 1.12–1.16× |
 
 | A tie | |
@@ -631,8 +673,8 @@ This list is long on purpose.
 
 **Missing entirely**
 
-* Network protocols: `rtmp(s)://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
-  sections above). Everything else is missing: no `rtsp://`, `srt://`, `rtp://`, `rist://`, no MPEG-DASH
+* Network protocols: `rtmp(s)://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
+  sections above). Everything else is missing: no `rtsp://`, `rtp://`, `rist://`, no MPEG-DASH
   (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
@@ -653,8 +695,8 @@ This list is long on purpose.
 Measured by the compatibility corpus (`scripts/compat.py`, see *Testing*). Nothing in this list is silent:
 an option that is accepted without doing what ffmpeg does prints a warning.
 
-* **Accepted with a warning, not implemented**: `-seek_timestamp`, `-display_hflip`, `-display_vflip`,
-  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-force_fps`, `-copy_unknown`, `-benchmark_all`,
+* **Accepted with a warning, not implemented**: `-display_hflip`, `-display_vflip`,
+  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-copy_unknown`, `-benchmark_all`,
   `-debug_ts`, `-print_graphs`, `-dump`, `-hex`, `-recast_media`, `-sdp_file`;
   `-display_rotation` with an angle that is not a multiple of 90°; `-fflags` values other than `bitexact`,
   `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
@@ -703,6 +745,21 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `lastkeyframelocation` are too small by the size of the index.
 * **AAC in WAV or AVI**: ADTS headers are removed and the copy works; ffmpeg refuses. FLAC in WAV can be
   written but not read back.
+* **Stream copy from MP4 to AVI** keeps the frame rate of the video (25/1). ffmpeg writes a rate of 600/1 with empty
+  chunks between the pictures.
+* **`silenceremove=start_silence`** keeps the last samples of the silence in their order; ffmpeg 8.1.2 repeats some and
+  mixes up others.
+* **Filters that are close, not equal** (8-bit input, measured against ffmpeg 8.1.2): `cas` and `vibrance` differ by 1 in
+  some samples, `colorhold` with `blend` by up to 2. `deflicker=mode=median` takes the median; ffmpeg takes one fixed frame of
+  its window. `vignette` with dithering and `noise` use other random numbers. Not supported and refused:
+  `perspective=interpolation=cubic`, `framepack=frameseq`, `vibrance=alternate=1`, `tinterlace=flags`,
+  `lut2=d` other than 8, the sigma options of `atadenoise`.
+* **`overlay`** of a picture whose format has to be converted keeps it without alpha; ffmpeg converts to the format with an
+  (opaque) alpha channel, which FFV1 or PNG output then shows as `yuva444p` or `bgra`.
+* **`tile=nb_frames`** fills the unused cells with the background colour; ffmpeg leaves them as they are in memory.
+* **Joined lists** (`-f concat`): FLAC output has the length of all files; ffmpeg writes that of the first one.
+* **Per-packet checksums** (`framecrc`, `framemd5`) of a stream copy show AAC from ADTS or MPEG-TS without its headers and raw
+  H.264 with a time base of 1/25.
 * **`atempo`** and `setpts` chains around it use another algorithm than ffmpeg's: same length to a few
   milliseconds, different samples.
 * **Scaler**: scaling and pixel format conversion give byte for byte what swscale's portable code gives, up to
@@ -731,8 +788,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg mixes such input down to 6.1 instead. ffmpeg's CAF demuxer drops the end of the last packet of ALAC files,
   its own included.
 * **Native H.264 decoder**: frame-threaded, bit-exact with ffmpeg on the test corpus at every thread count, and
-  faster than ffmpeg's decoder in the benchmark above. It holds about 1.6× the memory of ffmpeg's at 10 threads
-  (184 MB against 113 MB at 1080p). Interlaced streams (field pictures, MBAFF and
+  faster than ffmpeg's decoder in the benchmark above. It holds about 1.3× the memory of ffmpeg's on ten cores
+  (145 MB against 112 MB at 1080p). Interlaced streams (field pictures, MBAFF and
   mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
   does not take (10-bit, 4:2:2 / 4:4:4, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is

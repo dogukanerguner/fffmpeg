@@ -27,6 +27,64 @@ r2-sync-setpts-half  # atempo is another algorithm
 r2-tool-stream-size  # `-fs` stops one packet earlier
 r2-trunc-mp3-decode  # ffmpeg returns two concealed frames at the end of a cut file
 r2-trunc-packets-wav  # ffmpeg returns the odd bytes at the end of a cut file
+r3-af-afftdn  # another algorithm
+r3-af-anlmdn  # `anlmdn` is not implemented
+r3-af-asubboost  # `asubboost` is not implemented
+r3-af-deesser  # `deesser` is not implemented
+r3-af-limiter  # the gain falls along another curve before a peak
+r3-af-silenceremove-both  # ffmpeg repeats some samples of start_silence and mixes up others
+r3-af-speechnorm  # `speechnorm` is not implemented
+r3-concat-flac  # ffmpeg writes the length of the first file only
+r3-concat-ss  # native AAC decoder: single samples off by one 16-bit step
+r3-f2-identity  # `identity` is not implemented
+r3-f2-interleave  # the file states the frame rate of the first input, ffmpeg states none
+r3-f2-xfade-slide  # in the first frame of the transition ffmpeg takes one line from outside the picture
+r3-fo-overlay-444  # ffmpeg converts the main picture to a format with an (opaque) alpha channel
+r3-fx-acrusher-4  # computed in 32-bit floats: single samples off by one 16-bit step
+r3-gif-pal-bayer1  # another palette than ffmpeg's
+r3-gif-pal-c16-bayer  # another palette than ffmpeg's
+r3-gif-pal-c32  # another palette than ffmpeg's
+r3-gif-pal-diff  # another palette than ffmpeg's
+r3-gif-pal-floyd  # another palette than ffmpeg's
+r3-gif-pal-heck  # another palette than ffmpeg's
+r3-gif-pal-none  # another palette than ffmpeg's
+r3-gif-pal-sierra  # another palette than ffmpeg's
+r3-gif-text-free  # another palette than ffmpeg's: 27.98 dB from its GIF
+r3-ms-bitplane  # `bitplanenoise` is not implemented
+r3-ms-drmeter  # `drmeter` is not implemented
+r3-ms-entropy  # `entropy` is not implemented
+r3-ms-psnr-stats  # now and then one frame more is compared before `-frames:v` ends the run
+r3-ms-replaygain  # `replaygain` is not implemented
+r3-ms-siti  # `siti` is not implemented
+r3-ms-ssim-stats  # now and then one frame more is compared before `-frames:v` ends the run
+r3-so-amr-no  # no AMR container: refused with another message and status
+r3-so-eac3  # `eac3` is not implemented
+r3-so-g722  # `g722` is not implemented
+r3-so-gsm-no  # no GSM container: refused with another message and status
+r3-so-sbc-no  # `sbc` is not implemented
+r3-so-tta  # `tta` is not implemented
+r3-so-voc  # `voc` is not implemented
+r3-so-wv  # `wv` is not implemented
+r3-sum-framecrc-aac  # the copy of ADTS AAC is listed without its headers, in ticks of the sample rate
+r3-sum-framecrc-gif  # ffmpeg prints the aspect ratio 1:1 as 64/64
+r3-sum-framecrc-h264  # raw H.264 has a time base of 1/25 and times here; ffmpeg has 1/1200000 and none
+r3-sum-framemd5-copy-ts  # the copy of AAC from MPEG-TS is listed without its ADTS headers
+r3-vc-cas  # single samples differ by 1
+r3-vc-chromakey  # ffmpeg's result depends on frames it has filtered before
+r3-vc-colorspace  # `colorspace` is not implemented
+r3-vc-deband  # `deband` is not implemented
+r3-vc-elbg  # `elbg` is not implemented
+r3-vc-histeq  # ffmpeg leaves arbitrary values in the alpha channel, ours has none
+r3-vc-hqx  # `hqx` is not implemented
+r3-vc-noise  # another random number generator
+r3-vc-photosens  # `photosensitivity` is not implemented
+r3-vc-rgbashift  # FFV1 has no 9-bit planar RGB here: written as BGR0
+r3-vc-scale-in-range  # ffmpeg marks the full range picture as limited range in FFV1
+r3-vc-super2xsai  # `super2xsai` is not implemented
+r3-vc-vignette  # the dither is another one
+r3-vc-xbr  # `xbr` is not implemented
+r3-vx-random  # `random` is not implemented
+r3-vx-tile-nb  # ffmpeg leaves the unused cells as they are in memory, ours have the background colour
 rc-map-missing-optional  # default audio of Matroska: Vorbis here, AC-3 in an ffmpeg without libvorbis
 thumb-image-to-webp-q  # this ffmpeg has no libwebp
 thumb-webp  # this ffmpeg has no libwebp

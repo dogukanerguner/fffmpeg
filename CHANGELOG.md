@@ -23,6 +23,8 @@
   -attempt_recovery 1 …`), which is new, also for the outputs of `tee` (`use_fifo`, `fifo_options`).
   `-reconnect 1` retries network errors without end, but stops with an error when the server refuses the stream:
   at once for wrong credentials or an unknown application, after five refusals in a row when the server only hangs up.
+- **`srt://` input and output**, caller and listener, in pure Rust: retransmission, latency, passphrase with AES-128 to
+  256 and key changes, stream ids, ffmpeg's options. No rendezvous mode, bonding, FEC or file mode (see the README).
 - `rtmp://user:password@host/…`: the `adobe` and `llnw` authentication schemes.
 - Transcoding H.264 needs less memory: planes are recycled between decoder and encoder. Live streams (`rtmp(s)://`
   outputs, `-re`) also keep fewer pictures in queues, and decode on half of the cores when the pictures go straight
@@ -30,6 +32,21 @@
 - **On macOS, too, H.264 without `-c:v` is encoded in software** in builds without libx264 (by `libfffh264` at
   CRF 23, `medium`), as ffmpeg does and as on the other platforms. This costs far more CPU time than the hardware
   encoder that was used before; `-c:v h264_videotoolbox` selects that one.
+- 32 more filters: `acrusher`, `aeval`, `amultiply`, `apulsator`, `ashowinfo`, `crossfeed`, `earwax`,
+  `sidechaincompress`, `sidechaingate`; `amplify`, `atadenoise`, `cas`, `colorhold`, `decimate`, `deflicker`, `displace`,
+  `epx`, `fieldorder`, `framepack`, `lut2`, `mix`, `perspective`, `pixelize`, `scroll`, `setfield`, `setparams`,
+  `setrange`, `streamselect`, `telecine`, `tinterlace`, `untile`, `vibrance`. Their 8-bit output is ffmpeg's sample for
+  sample, except where the README says otherwise.
+- Raw PCM in 24 and 32 bits, `-seek_timestamp`, `-write_bext` and the broadcast chunk of WAV files, the skipped samples in
+  `framehash` / `framemd5` / `framecrc`, the encoder delay in MP3 files copied from a list.
+- A list of files (`-f concat`) that is decoded starts every file at the right sample, and the last picture of a list of
+  images or of an AVI file lasts as long as in ffmpeg. A filter graph that lets no picture through gives a file with a
+  header instead of an empty one.
+- `noformat=yuv420p`, `join` with a layout, `interleave`, `separatefields` and `tile=overlap` give ffmpeg's formats, times and
+  rates; an encoder gets the RGB format that the last filter could have worked in.
+- The compatibility corpus has 703 more commands (`corpus-r3.txt`).
+- `-f md5`, `-f hash` and `-f streamhash` keep the frames of a variable-rate input as they are, as in ffmpeg (0.4.0 made the
+  rate constant and could add a frame). `-vsync` applies to all outputs wherever it stands; `-fps_mode` no longer takes numbers.
 - `-output_ts_offset` works (it was ignored); an explicit `-avoid_negative_ts` moves Matroska output by the decode
   times, the `duration` of FLV counts from the first packet, and `ffprobe` shows the length of an MP4 whose
   streams begin apart from the first start to the last end, all as in ffmpeg.
@@ -43,11 +60,17 @@
   ffmpeg 8 (1.15 and 1.23 before); Neoverse-V3: 1.78 and 1.95 times as fast as ffmpeg 6.1 (1.52 and 1.71 before). Where
   the whole picture moves the gain is 4–5 % on one thread and 3–4 % on all cores: 1.06 and 1.23 times as fast as ffmpeg
   on that x86-64 machine.
+- H.264 decoding on all cores works on a quarter more pictures than there are cores (at least one more) when
+  `-threads` is not given, so that pictures waiting for their references leave no core idle. Geometric mean over
+  five clips of camera pictures on four-core CI machines: 1.21 times as fast as ffmpeg 8 on an EPYC 9V74 (0.98
+  before), 1.28–1.30 on EPYC 9V45 (1.03–1.07) and 1.64 times as fast as ffmpeg 6.1 on a Neoverse-N2 (1.31). An Intel
+  Xeon 6975P-C now reaches 1.16.
+- The benchmark decodes H.264 clips of camera pictures as well; the clip it used so far is labelled as what it is,
+  a test pattern in which most of the picture stands still.
 - A native Vorbis decoder replaces the Symphonia and lewton bridges, which remain for floor type 0 (encoders older
   than Vorbis 1.0). 5.1 on four-core CI machines: 2.3 times as fast as ffmpeg on x86-64 and 5.1 times on
   AArch64, with about two thirds of its processor time (the bridge used 1.5–2 times as much as ffmpeg).
 - MP4: the media duration of irregular frame times with B pictures and the timecode track's duration are ffmpeg's.
-
 - Scaler and pixel formats, same results as before, sample for sample (against 0.4.0, 1080p on four-core CI machines):
   - scaling 10-bit video on x86-64 takes 38 to 53 % less CPU time, and less wall time than ffmpeg, which was ahead before;
   - 10 to 8 bits on AArch64 takes 59 to 63 % less CPU time and 50 to 58 % of ffmpeg's wall time (it took two to

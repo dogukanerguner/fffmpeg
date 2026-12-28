@@ -8,6 +8,7 @@ use crate::util::{
     take_planes, O,
 };
 use fffmpeg_core::sample::SampleFormat;
+use fffmpeg_core::sample::{channel_layout_name, channel_mask_layout_name, channel_mask_names};
 use fffmpeg_core::{AudioData, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, Registry, Result};
 use std::f64::consts::FRAC_1_SQRT_2;
 
@@ -760,6 +761,9 @@ struct Join {
     maps: Vec<(usize, String, String)>,
     out_layout: Option<Vec<String>>,
     routes: Vec<Option<(usize, usize)>>,
+    /// Channels of every input, and what they are called once a frame has told.
+    counts: Vec<usize>,
+    names: Vec<Option<Vec<String>>>,
     al: Option<Aligner>,
     rate: u32,
     done: bool,
@@ -776,6 +780,8 @@ fn make_amerge(o: &Options) -> Result<Box<dyn Filter>> {
         maps: Vec::new(),
         out_layout: None,
         routes: Vec::new(),
+        counts: Vec::new(),
+        names: Vec::new(),
         al: None,
         rate: 0,
         done: false,
@@ -807,6 +813,8 @@ fn make_join(o: &Options) -> Result<Box<dyn Filter>> {
         maps,
         out_layout: Some(layout),
         routes: Vec::new(),
+        counts: Vec::new(),
+        names: Vec::new(),
         al: None,
         rate: 0,
         done: false,
@@ -816,75 +824,9 @@ fn make_join(o: &Options) -> Result<Box<dyn Filter>> {
 }
 
 impl Join {
-    fn drain(&mut self, out: &mut FilterOutput) {
-        let Some(al) = self.al.as_mut() else { return };
-        if self.done || !al.ready() {
-            return;
-        }
-        let n = (0..self.n_inputs).map(|i| al.avail(i)).min().unwrap_or(0);
-        if n > 0 {
-            let pts = al.pts();
-            let mut taken: Vec<Vec<Option<Vec<f32>>>> =
-                (0..self.n_inputs).map(|i| al.take(i, n).into_iter().map(Some).collect()).collect();
-            al.advance(n);
-            let mut ch = Vec::with_capacity(self.routes.len());
-            for (k, r) in self.routes.iter().enumerate() {
-                ch.push(match r {
-                    None => vec![0.0; n],
-                    Some((i, c)) => {
-                        let reused = self.routes[k + 1..].contains(r);
-                        if reused {
-                            taken[*i][*c].clone().unwrap_or_default()
-                        } else {
-                            taken[*i][*c].take().unwrap_or_default()
-                        }
-                    }
-                });
-            }
-            let mut merged = audio_frame(ch, self.rate, pts);
-            if let (true, Frame::Audio(a)) = (self.s16, &mut merged) {
-                a.data = AudioData::S16(a.data.to_s16());
-            }
-            out.push((0, merged));
-        }
-        // The merged stream ends with its shortest input.
-        if (0..self.n_inputs).any(|i| al.finished(i)) {
-            self.done = true;
-        }
-    }
-}
-
-impl Filter for Join {
-    fn inputs(&self) -> Vec<MediaType> {
-        vec![MediaType::Audio; self.n_inputs]
-    }
-    fn takes_any_sample_format(&self) -> bool {
-        true
-    }
-    /// The inputs share the sample rate, not the layout.
-    fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
-        (pad != 0).then_some((0, false))
-    }
-    fn audio_format_pref(&self) -> fffmpeg_core::AudioFormatPref {
-        if self.who == "join" {
-            fffmpeg_core::AudioFormatPref::InputPlanar
-        } else {
-            fffmpeg_core::AudioFormatPref::Input
-        }
-    }
-    fn outputs(&self) -> Vec<MediaType> {
-        vec![MediaType::Audio]
-    }
-    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
-        let first = audio_inputs(inputs, self.n_inputs, self.who)?;
-        if inputs.iter().any(|i| i.sample_rate != first.sample_rate) {
-            return Err(Error::arg(format!(
-                "{}: all inputs must have the same sample rate (insert aresample)",
-                self.who
-            )));
-        }
-        self.rate = first.sample_rate;
-        let counts: Vec<usize> = inputs.iter().map(|i| i.channels as usize).collect();
+    /// Decide which channel goes where.
+    fn route(&mut self) -> Result<()> {
+        let counts = &self.counts;
         self.routes.clear();
         match &self.out_layout {
             None => {
@@ -895,7 +837,11 @@ impl Filter for Join {
                 }
             }
             Some(layout) => {
-                let names: Vec<Vec<String>> = counts.iter().map(|&c| input_names(c, None)).collect::<Result<_>>()?;
+                let names: Vec<Vec<String>> = counts
+                    .iter()
+                    .zip(&self.names)
+                    .map(|(&c, n)| n.clone().map_or_else(|| input_names(c, None), Ok))
+                    .collect::<Result<_>>()?;
                 let mut routes: Vec<Option<(usize, usize)>> = vec![None; layout.len()];
                 let mut used: Vec<Vec<bool>> = counts.iter().map(|&c| vec![false; c]).collect();
                 for (idx, ch, dst) in &self.maps {
@@ -939,10 +885,96 @@ impl Filter for Join {
                 self.routes = routes;
             }
         }
+        Ok(())
+    }
+    fn drain(&mut self, out: &mut FilterOutput) {
+        let Some(al) = self.al.as_mut() else { return };
+        if self.done || !al.ready() {
+            return;
+        }
+        let n = (0..self.n_inputs).map(|i| al.avail(i)).min().unwrap_or(0);
+        if n > 0 {
+            let pts = al.pts();
+            let mut taken: Vec<Vec<Option<Vec<f32>>>> =
+                (0..self.n_inputs).map(|i| al.take(i, n).into_iter().map(Some).collect()).collect();
+            al.advance(n);
+            let mut ch = Vec::with_capacity(self.routes.len());
+            for (k, r) in self.routes.iter().enumerate() {
+                ch.push(match r {
+                    None => vec![0.0; n],
+                    Some((i, c)) => {
+                        let reused = self.routes[k + 1..].contains(r);
+                        if reused {
+                            taken[*i][*c].clone().unwrap_or_default()
+                        } else {
+                            taken[*i][*c].take().unwrap_or_default()
+                        }
+                    }
+                });
+            }
+            let mut merged = audio_frame(ch, self.rate, pts);
+            if let Frame::Audio(a) = &mut merged {
+                if self.s16 {
+                    a.data = AudioData::S16(a.data.to_s16());
+                }
+                // the layout that was asked for, where the channel count means another
+                if let Some(names) = &self.out_layout {
+                    let bit = |n: &String| (0..18).find(|b| channel_mask_names(1u64 << b)[0] == n.as_str());
+                    let mask = names.iter().filter_map(bit).fold(0u64, |m, b| m | 1 << b);
+                    if channel_mask_names(mask).len() == names.len()
+                        && channel_mask_layout_name(mask) != channel_layout_name(names.len() as u16)
+                    {
+                        a.channel_mask = mask;
+                    }
+                }
+            }
+            out.push((0, merged));
+        }
+        // The merged stream ends with its shortest input.
+        if (0..self.n_inputs).any(|i| al.finished(i)) {
+            self.done = true;
+        }
+    }
+}
+
+impl Filter for Join {
+    fn inputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio; self.n_inputs]
+    }
+    fn takes_any_sample_format(&self) -> bool {
+        true
+    }
+    /// The inputs share the sample rate, not the layout.
+    fn audio_input_ref(&self, pad: usize) -> Option<(usize, bool)> {
+        (pad != 0).then_some((0, false))
+    }
+    fn audio_format_pref(&self) -> fffmpeg_core::AudioFormatPref {
+        if self.who == "join" {
+            fffmpeg_core::AudioFormatPref::InputPlanar
+        } else {
+            fffmpeg_core::AudioFormatPref::Input
+        }
+    }
+    fn outputs(&self) -> Vec<MediaType> {
+        vec![MediaType::Audio]
+    }
+    fn configure(&mut self, inputs: &[LinkInfo]) -> Result<Vec<LinkInfo>> {
+        let first = audio_inputs(inputs, self.n_inputs, self.who)?;
+        if inputs.iter().any(|i| i.sample_rate != first.sample_rate) {
+            return Err(Error::arg(format!(
+                "{}: all inputs must have the same sample rate (insert aresample)",
+                self.who
+            )));
+        }
+        self.rate = first.sample_rate;
+        let counts: Vec<usize> = inputs.iter().map(|i| i.channels as usize).collect();
+        self.names = vec![None; counts.len()];
+        self.counts = counts;
+        self.route()?;
         if self.routes.is_empty() || self.routes.len() > 64 {
             return Err(Error::arg(format!("{}: unsupported output channel count {}", self.who, self.routes.len())));
         }
-        self.al = Some(Aligner::new(&counts, self.rate));
+        self.al = Some(Aligner::new(&self.counts, self.rate));
         let mut o = first;
         o.channels = self.routes.len() as u16;
         Ok(vec![o])
@@ -950,6 +982,15 @@ impl Filter for Join {
     fn push(&mut self, pad: usize, frame: Frame, out: &mut FilterOutput) -> Result<()> {
         let a = frame.into_audio()?;
         self.s16 &= a.format() == SampleFormat::S16;
+        // the channels of a stream may have other names than its channel count suggests
+        // (`channelsplit` hands out single channels that keep theirs)
+        if a.channel_mask != 0 && self.names.get(pad).is_some_and(|n| n.is_none()) {
+            let names = crate::util::frame_channel_names(a.channels(), a.channel_mask);
+            if names.len() == self.counts[pad] {
+                self.names[pad] = Some(names);
+                self.route()?;
+            }
+        }
         let a = into_f32(Frame::Audio(a))?;
         let al = self.al.as_mut().ok_or_else(|| Error::invalid("filter not configured"))?;
         if !self.done {

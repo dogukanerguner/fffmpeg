@@ -30,6 +30,8 @@ struct Open {
     time_bases: Vec<Rational>,
     /// Largest packet end seen, relative to `origin_us`.
     seen_end_us: i64,
+    /// Per stream: samples of encoder delay in front of its next packet.
+    priming: Vec<u32>,
 }
 
 pub struct ConcatDemuxer {
@@ -171,7 +173,13 @@ impl ConcatDemuxer {
             None => start,
         };
         let time_bases = demuxer.streams().iter().map(|s| s.time_base).collect();
-        Ok(Open { demuxer, origin_us, time_bases, seen_end_us: 0 })
+        // The decoder of the joined stream skips the delay of the first file only.
+        let priming = demuxer
+            .streams()
+            .iter()
+            .map(|s| if i > 0 && e.inpoint_us.is_none() { s.params.initial_padding } else { 0 })
+            .collect();
+        Ok(Open { demuxer, origin_us, time_bases, seen_end_us: 0, priming })
     }
 
     /// Length of entry `i` on the output timeline, if it can be known without reading it.
@@ -190,9 +198,7 @@ impl ConcatDemuxer {
     fn advance(&mut self) -> Result<()> {
         let open = self.open.take().ok_or(Error::Eof)?;
         let e = &self.entries[self.current];
-        let len = Self::planned_len(e, open.demuxer.as_ref())
-            .unwrap_or(open.seen_end_us)
-            .max(if e.duration_us.is_some() || e.outpoint_us.is_some() { 0 } else { open.seen_end_us });
+        let len = Self::planned_len(e, open.demuxer.as_ref()).unwrap_or(open.seen_end_us);
         self.offset_us += len;
         self.current += 1;
         if self.current >= self.entries.len() {
@@ -224,10 +230,18 @@ impl ConcatDemuxer {
         }
         for (a, b) in self.streams.iter().zip(next.demuxer.streams()) {
             if a.params.codec_id != b.params.codec_id {
-                return Err(Error::invalid(format!(
-                    "{}: stream {} is {} but the first file has {} there (all files of a concat list must match)",
-                    self.entries[self.current].path, a.index, b.params.codec_id, a.params.codec_id
-                )));
+                // ffmpeg reads on and leaves it to the decoder to complain
+                crate::log::emit(
+                    crate::log::WARNING,
+                    &format!(
+                        "{} {}: stream {} is {} but the first file has {} there; it will not decode",
+                        crate::fail::ctx("concat"),
+                        self.entries[self.current].path,
+                        a.index,
+                        b.params.codec_id,
+                        a.params.codec_id
+                    ),
+                );
             }
         }
         self.open = Some(next);
@@ -320,6 +334,10 @@ pub fn open(input: Input, options: &Options) -> Result<Box<dyn Demuxer>> {
             s.disposition = Default::default();
             s.duration = total.map(|t| rescale(t, Rational::MICROS, s.time_base));
             s.nb_frames = None;
+            if d.entries[0].inpoint_us.is_some_and(|t| t > 0) {
+                // (the priming samples are not read at all)
+                s.params.initial_padding = 0;
+            }
             s
         })
         .collect();
@@ -428,6 +446,9 @@ impl ConcatDemuxer {
                         p.duration = rescale(p.duration, src_tb, dst_tb);
                     }
                     p.time_base = dst_tb;
+                    if let Some(skip) = open.priming.get_mut(si) {
+                        p.skip_samples = std::mem::take(skip);
+                    }
                     if let Some(t) = ts {
                         let end = t + rescale(p.duration.max(0), dst_tb, Rational::MICROS);
                         if end > open.seen_end_us {
