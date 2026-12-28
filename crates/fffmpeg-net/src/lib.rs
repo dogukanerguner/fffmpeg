@@ -24,6 +24,8 @@ mod md5;
 #[cfg(feature = "sockets")]
 pub mod rtmp;
 #[cfg(feature = "sockets")]
+pub mod rtsp;
+#[cfg(feature = "sockets")]
 pub mod socket;
 pub mod source;
 #[cfg(feature = "sockets")]
@@ -188,6 +190,12 @@ pub const OPTION_NAMES: &[&str] = &[
     "rtmp_swfurl",
     "rtmp_tcurl",
     "tls_verify",
+    "rtsp_transport",
+    "rtsp_flags",
+    "max_delay",
+    "reorder_queue_size",
+    "min_port",
+    "max_port",
     "verify",
     "ca_file",
     "cafile",

@@ -96,6 +96,11 @@ fn hls_segments_open(mut input: fffmpeg_core::Input, opts: &Options) -> Result<B
     (desc.demuxer.unwrap())(input, opts)
 }
 
+#[cfg(all(feature = "network", feature = "mpegts"))]
+fn rtsp_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
+    fffmpeg_net::rtsp::open(input, opts, fffmpeg_mpegts::demux::describe_video)
+}
+
 #[cfg(feature = "hls")]
 fn hls_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
     fffmpeg_net::hls::open(input, opts, hls_segments_open)
@@ -156,6 +161,13 @@ fn build_registry() -> Registry {
     #[cfg(feature = "videotoolbox")]
     fffmpeg_videotoolbox::register(&mut reg);
 
+    #[cfg(all(feature = "network", feature = "mpegts"))]
+    reg.add_format(FormatDesc {
+        probe: Some(fffmpeg_net::rtsp::probe),
+        demuxer: Some(rtsp_open),
+        no_file: true,
+        ..FormatDesc::new("rtsp", "RTSP input")
+    });
     #[cfg(feature = "hls")]
     {
         // http:// and https:// (when built with `network`) and the full HLS demuxer, which

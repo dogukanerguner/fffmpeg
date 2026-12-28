@@ -281,6 +281,10 @@ impl Link {
         Err(io::Error::new(io::ErrorKind::Unsupported, "TLS is not available in this build"))
     }
 
+    pub fn peer(&mut self) -> io::Result<std::net::SocketAddr> {
+        self.sock.tcp().s.peer_addr()
+    }
+
     /// The timeout the user gave.
     pub fn timeout(&self) -> Option<Duration> {
         self.timeout
