@@ -78,7 +78,7 @@ hundreds of people; this project covers the common paths and is honest about the
 |---|---|---|---|---|
 | MP3 / MP2 / MP1 (the MP2 encoder is ours) | ✓ | MP3 | Symphonia, rusty_mp3 | Rust |
 | Vorbis (the decoder is ours; Symphonia and lewton for floor type 0) | ✓ | ✓ | vorbis-enc | Rust |
-| Opus | ✓ | ✓ | opus-pure | Rust |
+| Opus | ✓ | ✓ | opus-pure (a copy with faster kernels, `crates/opus-pure`) | Rust |
 | ALAC (decoder; the encoder is ours) | ✓ | – | Symphonia | Rust |
 | AV1 | ✓ | ✓ | rav1d, rav1e | Rust + assembly |
 | AV1 (encode, when the library is installed) | – | ✓ | SVT-AV1 4.x, found at build time | **C** |
@@ -446,7 +446,7 @@ machines; above 1 is slower), ours / x264:
   FLAC, BMP, TIFF, QOI, …), on by default.
 * **Chunk-parallel audio decoding**: MP3 and AAC files are parsed serially and rendered
   on all cores.
-* **Parallel PNG**: PNG files are compressed in bands on all cores. Files written this way
+* **Parallel PNG**: PNG files are compressed in bands on all cores, by a deflate encoder of our own. Files written this way
   carry a small ancillary chunk (`ffBD`) that lets FFFmpeg decode them in parallel too;
   every other PNG reader ignores it.
 
@@ -831,7 +831,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   multiple of 16. `scale` with the size of its input ignores `flags=`. Another colour matrix, `yuv4xxp16`
   outputs and `p010` with full range are close, not equal.
   In CPU time this costs, against FFFmpeg 0.3.0 whose results were only close: bicubic and Lanczos scaling up to
-  1.4 times as much on AArch64 servers and 1.0 to 1.35 times on x86-64 (downscaling), RGB output scaled 1.3 to 1.5 times.
+  1.4 times as much on AArch64 servers and 1.0 to 1.2 times on x86-64 (downscaling), RGB output scaled 1.35 to 1.55 times.
 * **HLS**: tags inside fMP4 segments are kept when a playlist is copied to another file; ffmpeg drops them.
 
 **Works, with caveats**

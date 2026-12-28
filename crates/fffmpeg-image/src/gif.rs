@@ -188,7 +188,8 @@ pub(crate) fn lzw_encode(min_code: u8, pixels: &[u8], out: &mut Vec<u8>) {
     for &px in it {
         let px = (px & mask) as u32;
         let key = cur << 8 | px;
-        let mut h = ((key + 1).wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize;
+        // (`cur` goes in as it is: the next step waits for this one, `px` is known long before)
+        let mut h = (px.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS) ^ cur << 2) as usize;
         let found = loop {
             let e = table[h];
             if e >> 12 == key {

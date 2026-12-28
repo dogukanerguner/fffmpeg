@@ -1,7 +1,5 @@
 //! CRC-32, Adler-32 and thin wrappers around the pure-Rust inflate / deflate engines.
-use miniz_oxide::deflate::core::{
-    compress_to_output, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus,
-};
+use crate::deflate::Compressor;
 
 const fn make_crc_tables() -> [[u32; 256]; 8] {
     let mut t = [[0u32; 256]; 8];
@@ -171,36 +169,20 @@ pub(crate) fn inflate_zlib_miniz(data: &[u8], expected: usize) -> (Vec<u8>, usiz
 
 /// A reusable raw-deflate compressor.
 pub(crate) struct Deflater {
-    inner: Box<CompressorOxide>,
+    inner: Compressor,
 }
 
 impl Deflater {
-    /// `level` 0..=9; `strategy` as in zlib: 0 default, 1 filtered, 2 Huffman only, 3 RLE.
+    /// `level` 0..=9; `strategy` as in zlib: 0 default, 1 filtered, 2 Huffman only.
     pub(crate) fn new(level: u8, strategy: u8) -> Deflater {
-        let flags = create_comp_flags_from_zip_params(level.min(9) as i32, -15, strategy as i32);
-        Deflater { inner: Box::new(CompressorOxide::new(flags)) }
+        Deflater { inner: Compressor::new(level, strategy == 2) }
     }
 
     /// Compress `data` as a run of raw deflate blocks appended to `out`.
     /// With `finish == false` the output ends on a byte boundary (sync flush) so the
     /// result of another call (or another compressor) can simply be appended.
     pub(crate) fn compress(&mut self, data: &[u8], finish: bool, out: &mut Vec<u8>) {
-        self.inner.reset();
-        let flush = if finish { TDEFLFlush::Finish } else { TDEFLFlush::Sync };
-        let mut pos = 0;
-        loop {
-            let (status, consumed) = compress_to_output(&mut self.inner, &data[pos..], flush, |chunk: &[u8]| {
-                out.extend_from_slice(chunk);
-                true
-            });
-            pos += consumed;
-            match status {
-                TDEFLStatus::Done => break,
-                TDEFLStatus::Okay if pos >= data.len() => break,
-                TDEFLStatus::Okay => continue,
-                _ => break,
-            }
-        }
+        self.inner.compress(data, finish, out);
     }
 }
 

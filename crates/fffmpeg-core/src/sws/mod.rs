@@ -907,25 +907,25 @@ impl Scaler {
         let (lt, ct) = (self.comps[0].v.taps, self.comps[1].v.taps);
         let two = lt == 2 && ct == 2 && !matches!(self.sinks[0], Sink::Planar { .. });
         let one = lt == 1 && ct == 1;
-        let (mut yy, mut uu, mut vv) = ([0i32; BLOCK], [0i32; BLOCK], [0i32; BLOCK]);
+        let mut wide = k.full.then_some([[0i32; BLOCK]; 3]);
         let (mut ly, mut cu, mut cv) = ([0i16; BLOCK], [0u8; BLOCK / 2], [0u8; BLOCK / 2]);
         let (mut r, mut g, mut b, mut a) = ([0u8; BLOCK], [0u8; BLOCK], [0u8; BLOCK], [255u8; BLOCK]);
         let alpha = self.comps.get(3).filter(|_| alpha).map(|c| c.taps(tier, y, &rings[3]));
         for x in (0..dw).step_by(BLOCK) {
             let n = BLOCK.min(dw - x);
-            if k.full {
+            if let Some([yy, uu, vv]) = &mut wide {
                 let (round, cround) = if two { (0, 0) } else { (1 << 9, 1 << 9) };
                 if one {
-                    at(&taps[0], x, n, 0, 12, &mut yy);
-                    at(&taps[1], x, n, -(128 << 19), 12, &mut uu);
-                    at(&taps[2], x, n, -(128 << 19), 12, &mut vv);
-                    for v in [&mut yy, &mut uu, &mut vv] {
+                    at(&taps[0], x, n, 0, 12, yy);
+                    at(&taps[1], x, n, -(128 << 19), 12, uu);
+                    at(&taps[2], x, n, -(128 << 19), 12, vv);
+                    for v in [&mut *yy, &mut *uu, &mut *vv] {
                         v[..n].iter_mut().for_each(|v| *v *= 4);
                     }
                 } else {
-                    at(&taps[0], x, n, round, 10, &mut yy);
-                    at(&taps[1], x, n, cround - (128 << 19), 10, &mut uu);
-                    at(&taps[2], x, n, cround - (128 << 19), 10, &mut vv);
+                    at(&taps[0], x, n, round, 10, yy);
+                    at(&taps[1], x, n, cround - (128 << 19), 10, uu);
+                    at(&taps[2], x, n, cround - (128 << 19), 10, vv);
                 }
                 // luma with 9 more bits than the output
                 let off = k.y_offset << 9;
@@ -953,8 +953,9 @@ impl Scaler {
                     t.from(x).v8(tier, &[0; 8], &mut a[..n]);
                 } else {
                     // (255 / 256 of it: opaque becomes 254)
-                    at(t, x, n, 0, 12, &mut yy);
-                    for (a, v) in a[..n].iter_mut().zip(&yy) {
+                    let mut wide = [0i32; BLOCK];
+                    at(t, x, n, 0, 12, &mut wide);
+                    for (a, v) in a[..n].iter_mut().zip(&wide) {
                         *a = ((v * 255 + (1 << 14)) >> 15).clamp(0, 255) as u8;
                     }
                 }
