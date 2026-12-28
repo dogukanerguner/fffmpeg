@@ -8,8 +8,8 @@
 class FffmpegSource < Formula
   desc "Media toolkit with an ffmpeg-compatible command-line (source build)"
   homepage "https://github.com/dogukanerguner/fffmpeg"
-  url "https://github.com/dogukanerguner/fffmpeg/archive/refs/tags/v0.4.0.tar.gz"
-  sha256 "0b8a83f19cdbe12be85fe474bb55146d93798d957d9816e4edaf8fb6d0f854d2"
+  url "https://github.com/dogukanerguner/fffmpeg/archive/refs/tags/v0.5.0.tar.gz"
+  sha256 "d3da345a6713c602466fe9a637be8221a7024e66bf467cdd0933b6336f9c1d92"
   license any_of: ["MIT", "Apache-2.0"]
   head "https://github.com/dogukanerguner/fffmpeg.git", branch: "main"
 
