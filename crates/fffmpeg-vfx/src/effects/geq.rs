@@ -63,6 +63,11 @@ fn yuv_formats() -> Vec<PixelFormat> {
         Yuv422p16le,
         Yuv420p16le,
         Gray16le,
+        Gray10le,
+        Gray12le,
+        Yuva444p10le,
+        Yuva422p10le,
+        Yuva420p10le,
     ]
 }
 
@@ -175,7 +180,11 @@ impl Src<'_> {
 
 impl crate::common::VideoFilter for Geq {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(if self.rgb { vec![PixelFormat::Gbrp, PixelFormat::Gbrap] } else { yuv_formats() })
+        Some(if self.rgb {
+            crate::common::fmts(&[crate::common::GBR8, crate::common::GBR_DEEP])
+        } else {
+            yuv_formats()
+        })
     }
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
         self.n = 0;

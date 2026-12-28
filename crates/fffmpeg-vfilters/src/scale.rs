@@ -415,7 +415,7 @@ impl Scale {
                     dw,
                     dh,
                     // samples per pixel, with the unused one of bgr0
-                    d.bpp as usize / 8 / fmt.bytes_per_sample(),
+                    (d.bpp as usize).div_ceil(8) / fmt.bytes_per_sample(),
                     self.kernel.into(),
                     crate::resample::CENTERED,
                 ));
@@ -747,6 +747,15 @@ mod tests {
                     let px: Vec<u16> = [51393u16, 25706, 12836, 65535][..3 + fmt.desc().alpha as usize].to_vec();
                     let want: Vec<u8> = px.iter().flat_map(|v| v.to_le_bytes()).collect();
                     assert!(o.to_packed_bytes().chunks_exact(want.len()).all(|p| p == want), "{fmt} {flags}");
+                    continue;
+                }
+                if matches!(fmt, PixelFormat::Gbrp12le | PixelFormat::Gbrap12le) {
+                    // the same: ffmpeg 8.1.2 makes 802 of a blue of 803, whatever the kernel
+                    let px = [1606u16, 802, 3212, 4095];
+                    for (plane, v) in o.planes.iter().zip(px) {
+                        let row = &plane.data[..2 * 50];
+                        assert!(row.chunks_exact(2).all(|p| p == v.to_le_bytes()), "{fmt} {flags} {v}");
+                    }
                     continue;
                 }
                 assert!(o.to_packed_bytes() == want.to_packed_bytes(), "{fmt} {flags}");

@@ -1,5 +1,5 @@
 //! Small YUV-native colour helpers: `limiter`, `colorize`, `monochrome`.
-use crate::common::{self, VideoFilter, PAR_THRESHOLD};
+use crate::common::{self, by_depth, peak, Sample, VideoFilter, PAR_THRESHOLD};
 use fffmpeg_core::{Filter, Options, PixelFormat, Registry, Result, VideoFrame};
 use rayon::prelude::*;
 
@@ -33,25 +33,26 @@ pub fn register(reg: &mut Registry) {
 
 fn make_limiter(o: &Options) -> Result<Box<dyn Filter>> {
     common::check_known("limiter", o, &["min", "max", "planes"])?;
-    let min = common::opt_i64_range(o, &["min"], 0, 0, 65535)?.min(255) as u8;
-    let max = common::opt_i64_range(o, &["max"], 65535, 0, 65535)?.min(255) as u8;
+    let min = common::opt_i64_range(o, &["min"], 0, 0, 65535)? as i32;
+    let max = common::opt_i64_range(o, &["max"], 65535, 0, 65535)? as i32;
     let planes = common::opt_i64_range(o, &["planes"], 15, 0, 15)?;
     Ok(common::wrap(Limiter { min, max, planes }))
 }
 
 struct Limiter {
-    min: u8,
-    max: u8,
+    min: i32,
+    max: i32,
     planes: i64,
 }
 
 impl VideoFilter for Limiter {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
-        let (lo, hi) = (self.min, self.max);
-        if (lo == 0 && hi == 255) || self.planes == 0 {
+        let max = peak(frame.format);
+        let (lo, hi) = (self.min.min(max), self.max.min(max));
+        if (lo == 0 && hi == max) || self.planes == 0 {
             out.push(frame);
             return Ok(());
         }
@@ -61,12 +62,12 @@ impl VideoFilter for Limiter {
                 continue;
             }
             let (w, h) = common::plane_dims(fmt, p, frame.width, frame.height);
-            super::simple_rows(&mut frame.planes[p], w, h, |row| {
-                for v in row {
+            by_depth!(fmt, T => common::par_rows(&mut frame.planes[p], h, |_, row| {
+                for v in &mut T::row_mut(row)[..w] {
                     // max(min(v, hi), lo): the lower bound wins when the range is inverted.
-                    *v = (*v).min(hi).max(lo);
+                    *v = T::put(v.get().min(hi).max(lo));
                 }
-            });
+            }));
         }
         out.push(frame);
         Ok(())
@@ -101,36 +102,37 @@ fn make_colorize(o: &Options) -> Result<Box<dyn Filter>> {
     let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     let u = (b - y) / 1.8556;
     let v = (r - y) / 1.5748;
-    let cy = (y * 219.0).clamp(0.0, 255.0).trunc();
-    let cu = (u * 224.0 + 127.5).clamp(0.0, 255.0) as u8;
-    let cv = (v * 224.0 + 127.5).clamp(0.0, 255.0) as u8;
-    Ok(common::wrap(Colorize { cy, cu, cv, mix }))
+    Ok(common::wrap(Colorize { y, u, v, mix }))
 }
 
 struct Colorize {
-    cy: f32,
-    cu: u8,
-    cv: u8,
+    /// Y'CbCr of the colour: 0..1 and twice -0.5..0.5.
+    y: f32,
+    u: f32,
+    v: f32,
     mix: f32,
 }
 
 impl VideoFilter for Colorize {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::YUV8, common::YUVA8]))
+        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10, common::YUV12, common::YUVA10]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let fmt = frame.format;
         let (w, h) = (frame.width, frame.height);
+        let (max, deep) = (peak(fmt) as f32, fmt.desc().depth > 8);
+        // (the studio span as a part of the 255 steps of eight bits, whatever the depth)
+        let cy = (self.y * 219.0 / 255.0 * max).clamp(0.0, max).trunc();
+        let chroma = |c: f32| (c * 224.0 / 255.0 * max + max / 2.0).clamp(0.0, max) as i32;
+        let (cu, cv) = (chroma(self.u), chroma(self.v));
         if self.mix != 1.0 {
-            let mut lut = [0u8; 256];
-            for (i, v) in lut.iter_mut().enumerate() {
-                *v = (self.cy + (i as f32 - self.cy) * self.mix).clamp(0.0, 255.0) as u8;
-            }
-            super::apply_lut(&mut frame.planes[0], w, h, &lut);
+            let lut: Vec<u16> =
+                (0..=peak(fmt)).map(|i| (cy + (i as f32 - cy) * self.mix).clamp(0.0, max) as u16).collect();
+            common::apply_table(&mut frame.planes[0], w, h, deep, &lut);
         }
         let (cw, ch) = common::plane_dims(fmt, 1, w, h);
-        for (p, val) in [(1usize, self.cu), (2, self.cv)] {
-            super::simple_rows(&mut frame.planes[p], cw, ch, |row| row.fill(val));
+        for (p, val) in [(1usize, cu), (2, cv)] {
+            common::fill_plane(&mut frame.planes[p], cw, ch, deep, val);
         }
         out.push(frame);
         Ok(())
@@ -173,7 +175,7 @@ fn envelope(x: f32) -> f32 {
 
 impl VideoFilter for Monochrome {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::fmts(&[common::YUV8, common::YUVA8]))
+        Some(common::fmts(&[common::YUV8, common::YUVA8, common::YUV10, common::YUV12, common::YUVA10]))
     }
     fn filter(&mut self, mut frame: VideoFrame, out: &mut Vec<VideoFrame>) -> Result<()> {
         let fmt = frame.format;
@@ -183,28 +185,31 @@ impl VideoFilter for Monochrome {
         let (cw, ch) = common::plane_dims(fmt, 1, w, h);
         let (b, r, isize, ihigh) = (self.b, self.r, self.isize, self.ihigh);
         // Luma envelope per level; the chroma distance term needs the pixel's own U/V.
-        let mut env = [0f32; 256];
-        for (i, e) in env.iter_mut().enumerate() {
-            let tt = envelope(i as f32 / 255.0);
-            *e = tt + (1.0 - tt) * ihigh;
-        }
-        {
+        let top = peak(fmt);
+        let max = top as f32;
+        let part = 1.0 / max;
+        let env: Vec<f32> = (0..=top)
+            .map(|i| {
+                let tt = envelope(i as f32 * part);
+                tt + (1.0 - tt) * ihigh
+            })
+            .collect();
+        by_depth!(fmt, T => {
             let (yp, cp) = frame.planes.split_at_mut(1);
             let (up, vp) = (&cp[0], &cp[1]);
             let ys = yp[0].stride.max(1);
             let row = |(y, yrow): (usize, &mut [u8])| {
                 let cy = (y >> sh).min(ch.saturating_sub(1));
-                let urow = &up.data[cy * up.stride..cy * up.stride + cw];
-                let vrow = &vp.data[cy * vp.stride..cy * vp.stride + cw];
-                for (x, px) in yrow[..w].iter_mut().enumerate() {
+                let (urow, vrow) = (T::line(up, cy, cw), T::line(vp, cy, cw));
+                for (x, px) in T::row_mut(yrow)[..w].iter_mut().enumerate() {
                     let cx = (x >> sw).min(cw - 1);
-                    let yv = *px as f32 / 255.0;
-                    let u = urow[cx] as f32 / 255.0 - 0.5;
-                    let v = vrow[cx] as f32 / 255.0 - 0.5;
-                    let t = env[*px as usize];
+                    let yv = px.get() as f32 * part;
+                    let u = urow[cx].get() as f32 * part - 0.5;
+                    let v = vrow[cx].get() as f32 * part - 0.5;
+                    let t = env[px.get().min(top) as usize];
                     let f = (-(((b - u) * (b - u) + (r - v) * (r - v)) * isize).clamp(0.0, 1.0)).exp();
                     let ny = (1.0 - t) * yv + t * f * yv;
-                    *px = (ny * 255.0).round_ties_even().clamp(0.0, 255.0) as u8;
+                    *px = T::put((ny * max).round_ties_even().clamp(0.0, max) as i32);
                 }
             };
             if w * h >= PAR_THRESHOLD {
@@ -212,9 +217,9 @@ impl VideoFilter for Monochrome {
             } else {
                 yp[0].data.chunks_mut(ys).take(h).enumerate().for_each(row);
             }
-        }
+        });
         for p in 1..3 {
-            super::simple_rows(&mut frame.planes[p], cw, ch, |row| row.fill(128));
+            common::fill_plane(&mut frame.planes[p], cw, ch, top > 255, (top + 1) / 2);
         }
         out.push(frame);
         Ok(())

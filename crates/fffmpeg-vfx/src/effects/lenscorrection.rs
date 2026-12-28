@@ -1,7 +1,7 @@
 //! `lenscorrection`: radial (barrel / pincushion) lens distortion correction,
 //! `r_src = r_tgt · (1 + k1·r² + k2·r⁴)`, in 24-bit fixed point per plane.
 use crate::color::Rgba;
-use crate::common::{self, VideoFilter};
+use crate::common::{self, by_depth, Sample, VideoFilter};
 use fffmpeg_core::{ColorMatrix, Filter, LinkInfo, Options, PixelFormat, PixelKind, Registry, Result, VideoFrame};
 use rayon::prelude::*;
 
@@ -120,7 +120,7 @@ fn build_map(w: usize, h: usize, stride: usize, cx: f64, cy: f64, k1: f64, k2: f
 
 impl VideoFilter for LensCorrection {
     fn formats(&self) -> Option<Vec<PixelFormat>> {
-        Some(common::planar8())
+        Some(common::planar())
     }
 
     fn configure(&mut self, input: &LinkInfo) -> Result<LinkInfo> {
@@ -140,7 +140,7 @@ impl VideoFilter for LensCorrection {
         let geom: Vec<(usize, usize, usize)> = (0..np)
             .map(|p| {
                 let (w, h) = common::plane_dims(fmt, p, f.width, f.height);
-                (w, h, f.planes[p].stride)
+                (w, h, f.planes[p].stride / f.format.desc().depth.div_ceil(8) as usize)
             })
             .collect();
         if geom.iter().any(|g| g.2.saturating_mul(g.1) >= OUTSIDE as usize) {
@@ -164,40 +164,41 @@ impl VideoFilter for LensCorrection {
         for p in 0..np {
             let map = &self.maps[p];
             let (w, h) = (map.w, map.h);
-            let fv = fill[p.min(fill.len() - 1)];
-            let src = &f.planes[p];
-            let (sdata, ss) = (&src.data[..], src.stride);
+            let fv = (fill[p.min(fill.len() - 1)] as i32) << (d.depth - 8);
+            by_depth!(fmt, T => {
+            let (fv, sdata, ss) = (T::put(fv), T::row(&f.planes[p].data), map.stride);
             if map.frac.is_empty() {
                 common::par_rows(&mut dst.planes[p], h, |j, row| {
-                    for (o, &ix) in row[..w].iter_mut().zip(&map.idx[j * w..(j + 1) * w]) {
+                    for (o, &ix) in T::row_mut(row)[..w].iter_mut().zip(&map.idx[j * w..(j + 1) * w]) {
                         *o = if ix == OUTSIDE { fv } else { sdata[ix as usize] };
                     }
                 });
             } else {
                 common::par_rows(&mut dst.planes[p], h, |j, row| {
                     let (irow, frow) = (&map.idx[j * w..(j + 1) * w], &map.frac[j * w..(j + 1) * w]);
-                    for ((o, &ix), &fr) in row[..w].iter_mut().zip(irow).zip(frow) {
+                    for ((o, &ix), &fr) in T::row_mut(row)[..w].iter_mut().zip(irow).zip(frow) {
                         *o = if ix == OUTSIDE {
                             fv
                         } else {
                             let ix = ix as usize;
                             let (du, dv) = ((fr >> 16) as u64, (fr & 0xFFFF) as u64);
-                            let p00 = sdata[ix] as u64;
+                            let p00 = sdata[ix].get() as u64;
                             // A zero fraction means "no neighbour on that side".
-                            let p01 = if du != 0 { sdata[ix + 1] as u64 } else { p00 };
+                            let p01 = if du != 0 { sdata[ix + 1].get() as u64 } else { p00 };
                             let (p10, p11) = if dv != 0 {
-                                let a = sdata[ix + ss] as u64;
-                                (a, if du != 0 { sdata[ix + ss + 1] as u64 } else { a })
+                                let a = sdata[ix + ss].get() as u64;
+                                (a, if du != 0 { sdata[ix + ss + 1].get() as u64 } else { a })
                             } else {
                                 (p00, p01)
                             };
                             let top = (65536 - du) * p00 + du * p01;
                             let bot = (65536 - du) * p10 + du * p11;
-                            (((65536 - dv) * top + dv * bot + (1u64 << 31)) >> 32) as u8
+                            T::put((((65536 - dv) * top + dv * bot + (1u64 << 31)) >> 32) as i32)
                         };
                     }
                 });
             }
+            });
         }
         out.push(dst);
         Ok(())

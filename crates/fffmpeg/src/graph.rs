@@ -223,7 +223,6 @@ const TIMELINE: &[&str] = &[
     "allpass",
     "ametadata",
     "anequalizer",
-    "anlmdn",
     "anlmf",
     "anlms",
     "apad",
@@ -238,7 +237,6 @@ const TIMELINE: &[&str] = &[
     "asidedata",
     "asisdr",
     "asoftclip",
-    "asubboost",
     "asubcut",
     "asupercut",
     "asuperpass",
@@ -252,7 +250,6 @@ const TIMELINE: &[&str] = &[
     "crossfeed",
     "crystalizer",
     "dcshift",
-    "deesser",
     "dialoguenhance",
     "dynaudnorm",
     "equalizer",
@@ -263,7 +260,6 @@ const TIMELINE: &[&str] = &[
     "lowshelf",
     "sidechaingate",
     "silenceremove",
-    "speechnorm",
     "stereotools",
     "stereowiden",
     "tiltshelf",
@@ -543,6 +539,16 @@ fn overlay_main_format(
         return if main.desc().alpha && main != Pal8 { Argb } else { Rgb24 };
     }
     let d = main.desc();
+    if (d.kind == PixelKind::PlanarYuv && d.depth > 8) || main == P010le {
+        return match (d.log2_cw, d.log2_ch) {
+            (1, 1) => Yuva420p10le,
+            (1, 0) => Yuva422p10le,
+            _ => Yuva444p10le,
+        };
+    }
+    if d.depth > 8 && matches!(d.kind, PixelKind::PlanarRgb | PixelKind::Gray) {
+        return Yuva444p10le;
+    }
     match (d.kind, d.log2_cw, d.log2_ch) {
         (PixelKind::PlanarYuv | PixelKind::SemiPlanarYuv, 1, 1) => Yuva420p,
         (PixelKind::PlanarYuv | PixelKind::SemiPlanarYuv, 1, 0) => Yuva422p,
@@ -558,11 +564,31 @@ fn overlay_logo_format(main: PixelFormat) -> PixelFormat {
         Yuv420p => Yuva420p,
         Yuv422p => Yuva422p,
         Yuv444p => Yuva444p,
+        Yuv420p10le => Yuva420p10le,
+        Yuv422p10le => Yuva422p10le,
+        Yuv444p10le => Yuva444p10le,
         Gbrp => Gbrap,
         Rgb24 | Bgr24 => Rgba,
         m => m,
     }
 }
+
+/// Filters without a path for gray in ffmpeg that name the full range formats (`yuvj444p`)
+/// among theirs: they get gray pictures as YUV with that range.
+const FULL_GRAY: &[&str] = &[
+    "chromashift",
+    "colorize",
+    "framerate",
+    "hqdn3d",
+    "lutyuv",
+    "monochrome",
+    "mpdecimate",
+    "noise",
+    "signalstats",
+    "siti",
+    "swapuv",
+    "unsharp",
+];
 
 /// Pick the accepted pixel format that loses the least information.
 pub fn choose_pix_fmt(src: PixelFormat, accepted: &[PixelFormat]) -> PixelFormat {
@@ -1073,7 +1099,14 @@ impl Graph {
     /// The formats that input `pad` of node `n` takes for pictures in `have`.
     fn node_accepts(&self, n: usize, pad: usize, have: PixelFormat) -> Option<Vec<PixelFormat>> {
         let node = &self.nodes[n];
-        let accept = node.filter.accepted_pix_fmts(pad)?;
+        let mut accept = node.filter.accepted_pix_fmts(pad)?;
+        if have.is_gray() && FULL_GRAY.contains(&&*node.name) {
+            accept.retain(|f| !f.is_gray());
+        }
+        if node.name == "siti" && have.desc().log2_cw == 0 {
+            // (4:4:4, gray and RGB alike)
+            accept.retain(|f| f.desc().log2_ch == 1);
+        }
         if node.name != "overlay" || node.in_media.len() != 2 {
             return Some(accept);
         }
@@ -1160,7 +1193,16 @@ impl Graph {
                 self.nodes[n].fed[pad] = Some(info.clone());
                 if info.media == MediaType::Video {
                     if let Some(acc) = self.node_accepts(n, pad, info.pix_fmt) {
+                        let gray = info.pix_fmt.is_gray();
                         info.pix_fmt = choose_pix_fmt(info.pix_fmt, &acc);
+                        if gray
+                            && info.pix_fmt.is_yuv()
+                            && info.pix_fmt.desc().depth == 8
+                            && FULL_GRAY.contains(&&*self.nodes[n].name)
+                        {
+                            info.color.range = ColorRange::Full;
+                            self.nodes[n].in_range[pad] = Some(ColorRange::Full);
+                        }
                     }
                 }
                 self.nodes[n].in_info[pad] = Some(info);

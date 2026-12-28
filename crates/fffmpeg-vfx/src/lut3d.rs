@@ -2,7 +2,9 @@
 //! second input): colour grading through a 3D lattice with nearest, trilinear,
 //! tetrahedral (default), pyramid or prism interpolation. 8-bit RGB, values truncated as
 //! the reference does.
-use crate::common::{check_frame, check_known, fmts, normalize_planes, opt, opt_enum, wrap, VideoFilter, GBR8, RGB8};
+use crate::common::{
+    check_frame, check_known, fmts, normalize_planes, opt, opt_enum, wrap, VideoFilter, GBR8, GBR_DEEP, RGB8,
+};
 use fffmpeg_core::{
     Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Registry, Result, VideoFrame,
 };
@@ -293,29 +295,39 @@ impl Lut3 {
         o
     }
 
-    /// Per input level and channel: the lattice coordinate.
-    fn coords(&self) -> [[f32; 256]; 3] {
-        let mut t = [[0f32; 256]; 3];
+    /// Per input level up to `max` and channel: the lattice coordinate.
+    fn coords(&self, max: usize) -> [Vec<f32>; 3] {
+        let mut t: [Vec<f32>; 3] = std::array::from_fn(|_| vec![0f32; max + 1]);
         let n1 = (self.size - 1) as f32;
         for (c, tc) in t.iter_mut().enumerate() {
             let plain = self.min[c] == 0.0 && self.max[c] == 1.0;
             // The sample is normalised first and then scaled to the lattice: the order
             // matters for lattice sizes that are not 2^n + 1.
-            let unit = 1.0f32 / 255.0;
+            let unit = 1.0f32 / max as f32;
             for (v, o) in tc.iter_mut().enumerate() {
                 *o = if plain {
                     (v as f32 * unit) * n1
                 } else {
-                    (((v as f32 / 255.0) - self.min[c]) / (self.max[c] - self.min[c])).clamp(0.0, 1.0) * n1
+                    (((v as f32 / max as f32) - self.min[c]) / (self.max[c] - self.min[c])).clamp(0.0, 1.0) * n1
                 };
             }
         }
         t
     }
 
-    /// Apply to a frame in place (planar GBR or packed RGB, 8 bit).
+    /// Apply to a frame in place (planar GBR, or packed RGB with 8 bits).
     pub fn apply(&self, f: &mut VideoFrame, interp: Interp) {
-        let coords = self.coords();
+        let max = crate::common::peak(f.format);
+        let coords = self.coords(max as usize);
+        if max > 255 {
+            let top = max as f32;
+            crate::colour::map_rgb_deep(f, |p| {
+                let at = |c: usize| coords[c][p[c].min(max) as usize];
+                let o = self.sample(interp, at(0), at(1), at(2)).map(|v| (v * top).clamp(0.0, top) as i32);
+                [o[0], o[1], o[2], p[3]]
+            });
+            return;
+        }
         let (w, h) = (f.width, f.height);
         let to8 = |v: f32| (v * 255.0).clamp(0.0, 255.0) as u8;
         if matches!(f.format, PixelFormat::Gbrp | PixelFormat::Gbrap) {
@@ -366,7 +378,7 @@ impl Lut3 {
 }
 
 fn rgb_formats() -> Vec<PixelFormat> {
-    fmts(&[RGB8, GBR8])
+    fmts(&[RGB8, GBR8, GBR_DEEP])
 }
 
 fn opt_interp(o: &Options) -> Result<Interp> {

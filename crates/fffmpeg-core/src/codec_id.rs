@@ -139,6 +139,7 @@ codec_ids! {
     AdpcmImaWav, "adpcm_ima_wav", Audio, "ADPCM IMA WAV";
     AdpcmImaQt, "adpcm_ima_qt", Audio, "ADPCM IMA QuickTime";
     AdpcmMs, "adpcm_ms", Audio, "ADPCM Microsoft";
+    AdpcmG722, "adpcm_g722", Audio, "G.722 ADPCM";
     AdpcmG726, "adpcm_g726", Audio, "G.726 ADPCM";
     // ---- audio: compressed ----
     Mp1, "mp1", Audio, "MP1 (MPEG audio layer 1)";
@@ -155,6 +156,7 @@ codec_ids! {
     Opus, "opus", Audio, "Opus (Opus Interactive Audio Codec)";
     Speex, "speex", Audio, "Speex";
     WavPack, "wavpack", Audio, "WavPack";
+    Sbc, "sbc", Audio, "SBC (low-complexity subband codec)";
     Tta, "tta", Audio, "TTA (True Audio)";
     Wmav1, "wmav1", Audio, "Windows Media Audio 1";
     Wmav2, "wmav2", Audio, "Windows Media Audio 2";
@@ -203,6 +205,7 @@ impl CodecId {
             "ssa" => CodecId::Ass,
             "vtt" => CodecId::WebVtt,
             "pcm" => CodecId::PcmS16le,
+            "g722" => CodecId::AdpcmG722,
             "raw" | "yuv" => CodecId::RawVideo,
             _ => return None,
         })

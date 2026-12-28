@@ -164,7 +164,7 @@ pub fn plane_infos(fmt: PixelFormat) -> Vec<PlaneInfo> {
         PixelKind::SemiPlanarYuv => vec![full, PlaneInfo { hs: 1, vs: 1, px: 2 * bps }],
         PixelKind::PackedYuv => vec![PlaneInfo { hs: 1, vs: 0, px: 4 }],
         // (from the bits per pixel, which count the unused byte of bgr0)
-        PixelKind::Gray | PixelKind::PackedRgb => vec![PlaneInfo { hs: 0, vs: 0, px: d.bpp as usize / 8 }],
+        PixelKind::Gray | PixelKind::PackedRgb => vec![PlaneInfo { hs: 0, vs: 0, px: (d.bpp as usize).div_ceil(8) }],
         PixelKind::PlanarRgb => vec![full; d.planes as usize],
         PixelKind::Palette => vec![PlaneInfo { hs: 0, vs: 0, px: 1 }],
         PixelKind::Mono => vec![PlaneInfo { hs: 0, vs: 0, px: 1 }],

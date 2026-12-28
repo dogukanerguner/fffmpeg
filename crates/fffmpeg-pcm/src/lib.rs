@@ -12,6 +12,7 @@ pub mod aiff;
 pub mod au;
 pub mod caf;
 mod common;
+pub mod g722;
 pub mod pcm;
 pub mod raw;
 pub mod voc;
@@ -61,6 +62,7 @@ const WAV_CODECS: &[CodecId] = &[
     CodecId::PcmMulaw,
     CodecId::AdpcmImaWav,
     CodecId::AdpcmMs,
+    CodecId::AdpcmG722,
     CodecId::Mp3,
     CodecId::Mp2,
     CodecId::Aac,
@@ -90,6 +92,21 @@ pub fn register(reg: &mut Registry) {
             ..CodecDesc::new(id, id.name(), id.long_name())
         });
     }
+    reg.add_codec(CodecDesc {
+        decoder: Some(g722::make_decoder),
+        encoder: Some(g722::make_encoder),
+        sample_fmts: &[SampleFormat::S16],
+        max_channels: 1,
+        ..CodecDesc::new(CodecId::AdpcmG722, "g722", "G.722 ADPCM")
+    });
+    reg.add_format(FormatDesc {
+        extensions: &["g722", "722"],
+        demuxer: Some(g722::open),
+        muxer: Some(g722::create),
+        default_audio: CodecId::AdpcmG722,
+        codecs: &[CodecId::AdpcmG722],
+        ..FormatDesc::new("g722", "raw G.722")
+    });
 
     reg.add_format(FormatDesc {
         extensions: &["wav", "wave", "bwf", "rf64"],
@@ -144,6 +161,7 @@ pub fn register(reg: &mut Registry) {
             CodecId::PcmF64be,
             CodecId::PcmAlaw,
             CodecId::PcmMulaw,
+            CodecId::AdpcmG722,
         ],
         ..FormatDesc::new("au", "Sun AU")
     });
