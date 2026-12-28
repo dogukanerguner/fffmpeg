@@ -26,6 +26,10 @@ pub struct MeBlock<'a> {
     pub quick: bool,
     /// Take the half-sample step by SAD and only the quarter-sample one by SATD.
     pub hpel_sad: bool,
+    /// A block that is not near this cost by half-sample vectors is not searched further.
+    pub limit: u32,
+    /// Take the first quarter-sample step only to the side of the cheaper half-sample ones.
+    pub qpel_side: bool,
     /// Inclusive motion vector limits in quarter samples.
     pub lo: [i32; 2],
     pub hi: [i32; 2],
@@ -314,8 +318,11 @@ impl MeBlock<'_> {
                 bcost = self.cost_sub::<K, W, H>(mx, my, true);
                 in_satd = true;
             }
+            if step == 1 && in_satd && bcost > self.limit.saturating_add(self.limit / 16) {
+                break;
+            }
             let mut from = (mx, my);
-            for _ in 0..iters {
+            for it in 0..iters {
                 let c = (mx, my);
                 let v = DIAMOND.map(|(dx, dy)| (c.0 + dx * step, c.1 + dy * step));
                 let inside =
@@ -343,7 +350,7 @@ impl MeBlock<'_> {
                     }
                 } else {
                     for (i, v) in v.into_iter().enumerate() {
-                        if step == 1 && iters == 1 && !toward[i] {
+                        if step == 1 && (iters == 1 || it == 0 && self.qpel_side) && !toward[i] {
                             continue;
                         }
                         // Not back to where the last step came from.

@@ -366,7 +366,9 @@ impl RateCtl {
             return (false, 0.0);
         }
         let horizon = ((self.buf_size / per) as usize).clamp(self.plan.len().max(1), self.plan.len().max(250));
-        let p_cost = if slice_type == SLICE_P { cost } else { self.last_cost[SLICE_P as usize].max(cost / 3) };
+        let last_p = self.last_cost[SLICE_P as usize];
+        // After a key picture or a change of scene the next ones have something to go by.
+        let p_cost = if slice_type != SLICE_P || cost > 3 * last_p { last_p.max(cost / 3) } else { cost };
         let i_cost = if slice_type == SLICE_I { cost } else { self.last_cost[SLICE_I as usize].max(p_cost) };
         // Beyond the plan pictures cost what the known ones cost on average.
         let inter = self.plan.iter().filter(|f| f.slice_type != SLICE_I);

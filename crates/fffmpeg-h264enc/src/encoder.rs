@@ -41,6 +41,9 @@ type Looked = (Picture, Arc<LowRes>, Option<Arc<Est>>);
 /// at its end.
 type Coded = (Vec<u8>, Box<crate::cabac::States>);
 
+/// Attempts at a picture with hardly any residual. In the last one all is skipped that can be.
+pub(crate) const MOST_BARE: u8 = 8;
+
 /// A picture between the decisions about it as a whole and its entropy coding.
 struct Job {
     inp: InFrame,
@@ -65,6 +68,9 @@ struct Job {
     /// Look-ahead costs of the macroblock rows, for a rate limit, and the watch over it.
     row_costs: Vec<u64>,
     rows: Option<crate::ratecontrol::Rows>,
+    /// Hardly any residual, see [`FrameEnc::bare`]: the last attempts at a picture that does not
+    /// fit the buffer.
+    bare: u8,
     ref_ids: [Vec<i32>; 2],
     /// QP before the adaptive offsets.
     base_qp: f64,
@@ -536,13 +542,16 @@ impl H264Encoder {
         let mut tries = 0;
         let slice = loop {
             self.set_qp(&mut job);
-            job.rows = self.rc.rows(slice_type, &job.row_costs, job.base_qp);
+            job.rows = if job.bare > 0 { None } else { self.rc.rows(slice_type, &job.row_costs, job.base_qp) };
             self.analyse(std::slice::from_mut(&mut job));
             match self.write(&mut job, tries < 60) {
                 Ok(slice) => break slice,
                 Err(step) => {
                     tries += 1;
-                    job.base_qp = (job.base_qp + step).min(self.last_resort());
+                    job.bare += (job.base_qp >= self.last_resort()) as u8;
+                    // With the highest QP everywhere there is only one way left.
+                    let spent = job.avg_qp > self.p.qmax as f64 - 0.1;
+                    job.base_qp = if spent { f64::MAX } else { job.base_qp + step }.min(self.last_resort());
                 }
             }
         };
@@ -799,6 +808,7 @@ impl H264Encoder {
             refresh,
             row_costs,
             rows: None,
+            bare: 0,
             ref_ids,
             base_qp,
             hint,
@@ -886,6 +896,7 @@ impl H264Encoder {
                         weighted: j.weighted.iter().map(|w| w.as_ref()).collect(),
                         refresh: j.refresh.clone(),
                         rows: j.rows.as_ref(),
+                        bare: j.bare,
                         qp_mb: &j.qp_mb,
                         dsp: self.dsp,
                         qt: quant_tables(),
@@ -1004,7 +1015,7 @@ impl H264Encoder {
             if let Some(rows) = &job.rows {
                 self.rc.learn_unit(job.slice_type, rows.units(), bits);
             }
-            if retry && self.rc.overflows(bits) && job.base_qp < self.last_resort() {
+            if retry && self.rc.overflows(bits) && job.bare < MOST_BARE {
                 return Err(self.rc.retry_step(bits));
             }
             post(self.threads.as_deref());

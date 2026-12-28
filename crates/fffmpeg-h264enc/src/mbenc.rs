@@ -80,6 +80,9 @@ pub struct FrameEnc<'a> {
     pub refresh: Option<Refresh>,
     /// The quantiser follows the size of the picture while it is coded.
     pub rows: Option<&'a crate::ratecontrol::Rows>,
+    /// Not 0: only the DC levels of Intra16x16 macroblocks and of chroma are coded, and the
+    /// higher, the more macroblocks of a P picture are skipped.
+    pub bare: u8,
     /// Quantiser of every macroblock (picture QP plus adaptive offsets).
     pub qp_mb: &'a [u8],
     pub dsp: Dsp,
@@ -298,6 +301,11 @@ pub struct MbEnc<'a> {
     pub(crate) live: Box<Live>,
     at: (usize, usize),
     snap: Box<LumaSnap>,
+    /// The way of intra coding to take, and the one that was best when all were tried.
+    pub(crate) only: Option<u8>,
+    pub(crate) found: Option<u8>,
+    /// A rate-distortion cost above this need not be exact.
+    pub(crate) enough: u64,
     /// Approximate cost (SATD + header bits) accumulated over the row, for statistics.
     pub cost_sum: u64,
     pub n_intra: u32,
@@ -333,6 +341,9 @@ impl<'a> MbEnc<'a> {
                 i4mode: [0; 16],
                 cbp: 0,
             }),
+            only: None,
+            found: None,
+            enough: u64::MAX,
             cost_sum: 0,
             n_intra: 0,
             n_skip: 0,
@@ -523,6 +534,9 @@ impl<'a> MbEnc<'a> {
         let whole = p.quick_intra && self.f.slice_type != SLICE_I && c16 <= self.lambda * 300;
         let first = if p.i4_min.is_some() && p.i8x8 { I8X8 } else { I4X4 };
         for class in [first, if first == I8X8 { I4X4 } else { I8X8 }] {
+            if self.f.bare > 0 {
+                break;
+            }
             if class == I8X8 {
                 if !p.i8x8 || self.last_fresh || (self.f.slice_type != SLICE_I && c16 <= self.lambda * p.i8_min) {
                     continue;
@@ -582,9 +596,16 @@ impl<'a> MbEnc<'a> {
         md.cbp = (md.cbp & 15) | cc;
         (md.class, md.t8x8) = (I16X16, false);
         self.finish_intra(md);
-        let mut best = (I16X16, c16, self.rd_cost(md));
+        let (only, enough) = (self.only, self.enough);
+        let first = match only {
+            None => self.rd_cost(md),
+            Some(I16X16) => 0,
+            _ => u64::MAX,
+        };
+        let mut best = (I16X16, c16, first);
         for class in [I8X8, I4X4] {
-            if !(if class == I8X8 { p.i8x8 && !self.last_fresh } else { p.i4x4 }) {
+            let has = if class == I8X8 { p.i8x8 && !self.last_fresh } else { p.i4x4 };
+            if !has || self.f.bare > 0 || only.is_some_and(|o| o != class) {
                 continue;
             }
             let kept = best.0 != I16X16;
@@ -592,13 +613,15 @@ impl<'a> MbEnc<'a> {
                 self.snapshot(md);
             }
             // Far worse by SATD is worse.
-            let limit = best.1 + best.1 / 4;
+            let limit = if only.is_some() { u32::MAX } else { best.1 + best.1 / 4 };
+            self.enough = enough.min(best.2);
             let cost = if class == I8X8 { self.enc_i8x8(md, limit) } else { self.enc_i4x4(md, limit) };
+            self.enough = enough;
             if let Some(c) = cost {
                 md.cbp = (md.cbp & 15) | cc;
                 (md.class, md.t8x8) = (class, class == I8X8);
                 self.finish_intra(md);
-                let j = self.rd_cost(md);
+                let j = if only.is_some() { 0 } else { self.rd_cost(md) };
                 if j < best.2 {
                     best = (class, c, j);
                     continue;
@@ -607,6 +630,10 @@ impl<'a> MbEnc<'a> {
             if kept {
                 self.restore(md);
             }
+        }
+        self.found = Some(best.0);
+        if best.2 > enough {
+            return None;
         }
         if best.0 == I16X16 {
             self.enc_i16(md, m16);
@@ -651,7 +678,7 @@ impl<'a> MbEnc<'a> {
     /// Do the modes of an intra block compete by rate-distortion cost? What a key picture
     /// gains lasts for the pictures after it.
     fn modes_rd(&self) -> bool {
-        self.rd && (self.f.p.rd_level >= 3 || self.f.p.rd_level == 2 && self.f.slice_type == SLICE_I)
+        self.rd && self.f.p.modes_rd > (self.f.slice_type != SLICE_I) as u8
     }
 
     /// The mode of an intra block with the least rate-distortion cost among the three with the
@@ -691,6 +718,16 @@ impl<'a> MbEnc<'a> {
         }
         predict(dst, win.1 .0);
         win.1
+    }
+
+    /// Squared error of 8x8 luma block `b`, in the unit of [`Self::rd_cost`].
+    fn ssd8(&self, b: usize) -> u64 {
+        let (x, y) = ((b & 1) * 8, (b >> 1) * 8);
+        // SAFETY: the block is inside the macroblock.
+        let d = unsafe {
+            pixel::ssd(self.src[0].add(y * self.ss + x), self.ss, self.rec[0].add(y * self.rs + x), self.rs, 8, 8)
+        };
+        (d as u64) << 8
     }
 
     fn snapshot(&mut self, md: &MbData) {
@@ -820,6 +857,10 @@ impl<'a> MbEnc<'a> {
                 );
                 dc[i] = c[0] as i32;
                 c[0] = 0;
+                if f.bare > 0 {
+                    *c = [0; 16];
+                    continue;
+                }
                 nz[i] = self.quant4(c, &q, 1, 1) as u8;
                 any_ac |= nz[i] != 0;
             }
@@ -939,6 +980,7 @@ impl<'a> MbEnc<'a> {
         let fast = f.p.subme <= 1;
         let modes_rd = self.modes_rd();
         let mut cost = lambda * 4;
+        let mut dist = 0u64;
         let mut cbp = 0u8;
         let w4 = g.mb_w * 4;
         for z in 0..16 {
@@ -1014,6 +1056,12 @@ impl<'a> MbEnc<'a> {
             };
             let nz = self.tq_rec4(x, y, q, &mut md.luma[16 * z..16 * z + 16]);
             st.nnz.set(idx, nz as u8);
+            if self.enough != u64::MAX && z & 3 == 3 {
+                dist += self.ssd8(z >> 2);
+                if dist > self.enough {
+                    return None;
+                }
+            }
             if nz != 0 {
                 cbp |= 1 << (z >> 2);
             }
@@ -1032,6 +1080,7 @@ impl<'a> MbEnc<'a> {
         let fast = f.p.subme <= 1;
         let modes_rd = self.modes_rd();
         let mut cost = lambda * 4;
+        let mut dist = 0u64;
         let mut cbp = 0u8;
         for b in 0..4 {
             let (x, y) = (b & 1, b >> 1);
@@ -1108,6 +1157,12 @@ impl<'a> MbEnc<'a> {
             let lv = &mut md.luma[64 * b..64 * b + 64];
             let nz = self.tq_rec8(x, y, q, lv);
             self.set_nnz8(b, lv, nz);
+            if self.enough != u64::MAX {
+                dist += self.ssd8(b);
+                if dist > self.enough {
+                    return None;
+                }
+            }
             if nz != 0 {
                 cbp |= 1 << b;
             }
@@ -1143,7 +1198,9 @@ impl<'a> MbEnc<'a> {
             let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const u8, self.rsc));
             // SAFETY: the 8x8 chroma block is inside both planes.
             let (dc, mask) = unsafe { self.tq4::<true>(src, rec, &mut coef.0[pl], &q, self.rdoq, 4) };
-            if mask != 0 {
+            if f.bare > 0 {
+                coef.0[pl] = [0; 64];
+            } else if mask != 0 {
                 nz[pl] = std::array::from_fn(|b| ((mask >> (16 * b)) as u16).count_ones() as u8);
             }
             if !intra && mask != 0 {

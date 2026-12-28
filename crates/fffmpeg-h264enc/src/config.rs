@@ -147,6 +147,17 @@ pub struct Params {
     /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
     /// transform sizes; 3 also the motion vectors.
     pub rd_level: u8,
+    /// The modes of intra blocks compete by rate-distortion cost: 0 never, 1 in I pictures, 2
+    /// always.
+    pub modes_rd: u8,
+    /// Intra coding is tried when its SATD cost is at most that of inter coding and one part in
+    /// so many.
+    pub intra_near: u32,
+    /// Candidates within one part in so many of the best get the better quantisation, too
+    /// (0: only the best).
+    pub second_look: u64,
+    /// Try only the quarter-sample steps to the side of the cheaper half-sample ones first.
+    pub qpel_side: bool,
     /// Chroma counts when vectors of P pictures are compared.
     pub chroma_me: bool,
     /// Rate estimates follow the context states through the picture.
@@ -509,6 +520,7 @@ impl Params {
         }
 
         // ---- preset defaults
+        let thorough = !psy || pi >= 8;
         let mut p = Params {
             width,
             height,
@@ -604,6 +616,18 @@ impl Params {
             fast_pskip: true,
             rd: pi >= 2,
             rd_level: [0, 0, 1, 1, 1, 2, 3, 3, 3, 3][pi],
+            // What costs more time than it is worth is left to the slowest presets, and to the tunings
+            // that ask for nothing but quality.
+            modes_rd: if thorough && pi > 5 { 2 } else { (pi >= 5) as u8 },
+            intra_near: if thorough || pi == 4 || pi == 3 {
+                2
+            } else if pi < 3 {
+                5
+            } else {
+                4
+            },
+            second_look: 64,
+            qpel_side: !thorough && pi >= 5,
             chroma_me: pi >= 5,
             adapt: pi >= 4,
             threads: 0,
@@ -933,6 +957,7 @@ impl Params {
                 p.subme = p.subme.min(2);
                 p.trellis = 0;
                 p.rd_level = p.rd_level.min(1);
+                p.modes_rd = 0;
                 p.me = if p.me == MeMethod::Umh { MeMethod::Hex } else { p.me };
                 p.me_wide = p.me_wide.max(12);
                 p.skip_score = p.skip_score.max(3);

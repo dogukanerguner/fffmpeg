@@ -372,7 +372,11 @@ impl<'a> MbEnc<'a> {
         let mut score8 = [0u32; 4];
         // Rate-distortion optimised quantisation has already dropped what is not worth it.
         let dec8 = if self.rdoq { 0 } else { 4 };
-        let (zs4, zs8) = (f.qt.zsad4[self.qp as usize], f.qt.zsad8[self.qp as usize]);
+        let (zs4, zs8) = if f.bare > 0 && !dry {
+            (u32::MAX, u32::MAX)
+        } else {
+            (f.qt.zsad4[self.qp as usize], f.qt.zsad8[self.qp as usize])
+        };
         // For the skip test of the fastest presets it is enough that they very likely do.
         let zq = if dry { zs4 * f.p.skip_sad } else { zs4 };
         // SAD of the four 8x8 quadrants: small ones are known to quantise to nothing.
@@ -711,6 +715,8 @@ impl<'a> MbEnc<'a> {
             wide: p.me_wide,
             quick: p.part_quick && part != PART_16X16,
             hpel_sad: p.hpel_sad,
+            limit: if p.rd_level >= 2 { limit } else { u32::MAX },
+            qpel_side: p.qpel_side,
             lo,
             hi,
         };
@@ -756,6 +762,10 @@ impl<'a> MbEnc<'a> {
                 self.n_skip += 1;
                 return;
             }
+        }
+
+        if f.bare > 0 {
+            return self.encode_bare(md, pskip_ok.then_some(&skip_motion));
         }
 
         // ---- 16x16
@@ -897,6 +907,28 @@ impl<'a> MbEnc<'a> {
         }
     }
 
+    /// Code a macroblock of a P picture that must be small: intra coded with nothing but DC levels,
+    /// or skipped (with motion `skip`) if that is not much further from the source. How much is
+    /// allowed grows with [`FrameEnc::bare`].
+    fn encode_bare(&mut self, md: &mut MbData, skip: Option<&Motion>) {
+        let i16 = self.i16_decide();
+        let _ = self.encode_intra(md, i16, u32::MAX);
+        if let Some(m) = skip {
+            // SAFETY: the macroblock is inside both planes.
+            let far = |s: &Self| unsafe { pixel::satd(s.src[0], s.ss, s.rec[0], s.rs, 16, 16) } as u64;
+            let intra = far(self);
+            self.mc_planes::<LUMA>(m);
+            let allowed = [8, 8, 10, 12, 16, 20, 28, 40][self.f.bare as usize % 8];
+            if self.f.bare >= crate::encoder::MOST_BARE || far(self) * 8 <= intra * allowed {
+                self.enc_skip(md, m);
+                self.n_skip += 1;
+                return;
+            }
+            let _ = self.encode_intra(md, i16, u32::MAX);
+        }
+        self.n_intra += 1;
+    }
+
     /// Code the macroblock as skipped with motion `m`.
     fn enc_skip(&mut self, md: &mut MbData, m: &Motion) {
         self.set_motion_all(m);
@@ -944,6 +976,9 @@ impl<'a> MbEnc<'a> {
                 + pixel::ssd(self.src[1], self.ssc, self.rec[1], self.rsc, 8, 8)
                 + pixel::ssd(self.src[2], self.ssc, self.rec[2], self.rsc, 8, 8)
         };
+        if (d as u64) << 8 > self.enough {
+            return (d as u64) << 8;
+        }
         let mut c = CabacCost::new(&self.live.states);
         let mut cs = CabacMbState::default();
         write_mb_cabac(&mut c, f.st, md, self.mbx, self.mby, &f.env, 0, &mut cs);
@@ -967,9 +1002,11 @@ impl<'a> MbEnc<'a> {
             win = (self.rd_cost(md), 0);
         }
         // Intra coding is worth a try when its SATD cost comes near (measured).
-        let limit = best.cost.saturating_add(best.cost / if self.f.p.subme <= 3 { 5 } else { 2 });
+        let limit = best.cost.saturating_add(best.cost / self.f.p.intra_near);
         let i16 = self.i16_decide();
-        if i16.1 < limit && self.encode_intra(md, i16, limit).is_some() {
+        // (With several candidates it comes after them: it is given up when it cannot win.)
+        let late = level >= 2;
+        if !late && i16.1 < limit && self.encode_intra(md, i16, limit).is_some() {
             let j = self.rd_cost(md);
             if j < win.0 {
                 win = (j, 1);
@@ -988,7 +1025,7 @@ impl<'a> MbEnc<'a> {
         } else {
             // What has been tried, by cost: 0 is skipping, 1 intra coding, 2 and up the inter
             // candidates.
-            let mut trials = [(u64::MAX, 0usize, false); 8];
+            let mut trials = [(u64::MAX, 0usize, false); 10];
             let mut n = 0;
             if win.0 != u64::MAX {
                 (trials[0], n) = ((win.0, win.1 as usize, false), 1);
@@ -997,10 +1034,25 @@ impl<'a> MbEnc<'a> {
             for k in 0..cands.n {
                 if cands.m[k].cost <= near {
                     let m = cands.m[k];
-                    let (j, t8) = self.rd_inter(md, &m, cands.class[k], pskip);
+                    let (j, t8) = self.rd_inter(
+                        md,
+                        &m,
+                        cands.class[k],
+                        pskip,
+                        trials[..n].iter().map(|t| t.0).min().unwrap_or(u64::MAX),
+                    );
                     trials[n] = (j, k + 2, t8);
                     n += 1;
                 }
+            }
+            if late && i16.1 < limit {
+                let least = trials[..n].iter().map(|t| t.0).min().unwrap_or(u64::MAX);
+                self.enough = least.saturating_add(least / 64);
+                if self.encode_intra(md, i16, limit).is_some() {
+                    trials[n] = (self.rd_cost(md), 1, false);
+                    n += 1;
+                }
+                self.enough = u64::MAX;
             }
             let trials = &mut trials[..n];
             trials.sort_by_key(|t| t.0);
@@ -1020,8 +1072,9 @@ impl<'a> MbEnc<'a> {
             // The winner is coded again, with the better quantisation if there is one. That
             // may decide between those that came close.
             let rdoq = std::mem::replace(&mut self.rdoq, self.f.p.trellis > 0);
-            let limit_rd = trials[0].0 + trials[0].0 / 64;
-            let close = if rdoq { 1 } else { trials.iter().take(2).filter(|t| t.0 <= limit_rd).count() };
+            let look = self.f.p.second_look;
+            let limit_rd = trials[0].0 + trials[0].0.checked_div(look).unwrap_or(0);
+            let close = if rdoq || look == 0 { 1 } else { trials.iter().take(2).filter(|t| t.0 <= limit_rd).count() };
             let mut win = (u64::MAX, 0);
             for i in (0..close).rev() {
                 self.code_trial(md, cands, trials[i], (i16, limit), skip, pskip);
@@ -1057,14 +1110,17 @@ impl<'a> MbEnc<'a> {
         match (what, skip) {
             (0, Some(m)) => self.enc_skip(md, m),
             (0 | 1, _) => {
+                self.only = self.found;
                 let _ = self.encode_intra(md, i16, limit);
+                self.only = None;
             }
             _ => self.enc_inter(md, &cands.m[what - 2], cands.class[what - 2], Some(t8), pskip),
         }
     }
 
-    /// Rate-distortion cost of an inter candidate with its better transform size.
-    fn rd_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv) -> (u64, bool) {
+    /// Rate-distortion cost of an inter candidate with its better transform size, if it comes near
+    /// `least`, that of the best so far.
+    fn rd_inter(&mut self, md: &mut MbData, m: &Motion, class: u8, pskip: Mv, least: u64) -> (u64, bool) {
         self.set_motion_all(m);
         self.mc_motion(m);
         // The luma prediction, for a second attempt.
@@ -1076,8 +1132,10 @@ impl<'a> MbEnc<'a> {
         self.enc_inter_residual(md, None);
         self.settle_inter(md, m, class, pskip);
         let t8 = md.t8x8;
+        self.enough = least.saturating_add(least / 16);
         let j = self.rd_cost(md);
-        if !self.f.p.t8x8 || md.cbp & 15 == 0 {
+        self.enough = u64::MAX;
+        if !self.f.p.t8x8 || md.cbp & 15 == 0 || j > least.saturating_add(least / 8) {
             return (j, t8);
         }
         // The other transform; the chroma planes stay as they are.
@@ -1409,7 +1467,7 @@ impl<'a> MbEnc<'a> {
                     self.hint_at(l, r, 0, 1),
                     st.mv[l].get(idx - g.s4 - 1),
                 ];
-                let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands, u32::MAX);
+                let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands, lbest[l].3);
                 let cost = c + lambda * ref_bits(r, nref);
                 if cost < lbest[l].3 {
                     lbest[l] = (r as i8, mv, mvp, cost);
