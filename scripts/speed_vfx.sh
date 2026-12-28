@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# TEMPORARY. The tests of fffmpeg-vfx against the ffmpeg of the system and another one. Never fails.
+out=${1:-vfx-out}; mkdir -p "$out"; rep=$out/report.md; { uname -m; lscpu | grep 'Model name'; } >"$rep"
+t() { echo "### $(ffmpeg -version | head -n 1)" >>"$rep"; cargo test --release -p fffmpeg-vfx --lib --no-fail-fast >"$out/test-$1.log" 2>&1; grep -E "^test result|FAILED$|^error" "$out/test-$1.log" >>"$rep"; }
+t system
+case $(uname -m) in x86_64) a=linux64 ;; *) a=linuxarm64 ;; esac
+for v in 8.1 8.0; do
+    u=https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n$v-latest-$a-gpl-$v.tar.xz
+    mkdir -p "/tmp/ff-$v" && curl -fsSL "$u" -o "/tmp/ff-$v.txz" && tar -xf "/tmp/ff-$v.txz" -C "/tmp/ff-$v" --strip-components=1 || { echo "no build of $v" >>"$rep"; continue; }
+    (export PATH="/tmp/ff-$v/bin:$PATH"; t "$v")
+    break
+done
+cat "$rep"; exit 0

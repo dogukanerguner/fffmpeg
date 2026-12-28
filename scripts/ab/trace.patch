@@ -1,0 +1,133 @@
+diff --git a/crates/fffmpeg-h264/src/pic.rs b/crates/fffmpeg-h264/src/pic.rs
+index 38e3030..bb12401 100644
+--- a/crates/fffmpeg-h264/src/pic.rs
++++ b/crates/fffmpeg-h264/src/pic.rs
+@@ -236,6 +236,7 @@ impl PicBuf {
+             if p >= need {
+                 return p;
+             }
++            let _w = crate::thread::trace::wait(2);
+             guard = self.cond.wait(guard).unwrap_or_else(|e| e.into_inner());
+         }
+     }
+diff --git a/crates/fffmpeg-h264/src/thread.rs b/crates/fffmpeg-h264/src/thread.rs
+index bb851fd..f982822 100644
+--- a/crates/fffmpeg-h264/src/thread.rs
++++ b/crates/fffmpeg-h264/src/thread.rs
+@@ -22,6 +22,58 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+ use std::thread::JoinHandle;
+ 
++/// TEMPORARY: how many workers run, over time, and what the others wait for.
++pub mod trace {
++    use std::sync::Mutex;
++    use std::time::Instant;
++    pub struct T {
++        last: Option<Instant>,
++        first: Option<Instant>,
++        running: i64,
++        hist: [f64; 24],
++        why: [(f64, u64); 6],
++    }
++    static S: Mutex<T> = Mutex::new(T { last: None, first: None, running: 0, hist: [0.0; 24], why: [(0.0, 0); 6] });
++    pub fn change(d: i64) {
++        let mut s = S.lock().unwrap();
++        let now = Instant::now();
++        let (l, r) = (s.last.unwrap_or(now), s.running.clamp(0, 23) as usize);
++        s.hist[r] += (now - l).as_secs_f64();
++        s.last = Some(now);
++        s.first.get_or_insert(now);
++        s.running += d;
++    }
++    pub struct W(usize, Instant, bool);
++    pub fn wait(why: usize) -> W {
++        if why < 3 {
++            change(-1);
++        }
++        W(why, Instant::now(), why < 3)
++    }
++    impl Drop for W {
++        fn drop(&mut self) {
++            if self.2 {
++                change(1);
++            }
++            let mut s = S.lock().unwrap();
++            s.why[self.0].0 += self.1.elapsed().as_secs_f64();
++            s.why[self.0].1 += 1;
++        }
++    }
++    pub fn print() {
++        let s = S.lock().unwrap();
++        let total: f64 = s.hist.iter().sum();
++        if total == 0.0 {
++            return;
++        }
++        let h: Vec<String> = s.hist.iter().enumerate().filter(|h| *h.1 > 0.0).map(|(i, h)| format!("{i}:{:.1}%", h / total * 100.0)).collect();
++        eprintln!("TRACE {total:.3} s, workers running {}", h.join(" "));
++        for (n, w) in ["job", "slice", "rows", "slot(main)", "throttle(main)", "eof(main)"].iter().zip(&s.why) {
++            eprintln!("TRACE wait {n} {:.3} s in {}", w.0, w.1);
++        }
++    }
++}
++
+ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+     m.lock().unwrap_or_else(|e| e.into_inner())
+ }
+@@ -132,6 +184,7 @@ impl Job {
+             if q.closed {
+                 return None;
+             }
++            let _w = trace::wait(1);
+             q = self.cond.wait(q).unwrap_or_else(|e| e.into_inner());
+         }
+     }
+@@ -249,6 +302,7 @@ fn decode_picture(ctx: &mut Ctx, shared: &Shared, job: &Job, pic: Option<&PicBuf
+ 
+ fn worker(shared: Arc<Shared>) {
+     let mut ctx = Box::new(Ctx::new(Dsp::scalar()));
++    trace::change(1);
+     loop {
+         let job = {
+             let mut s = lock(&shared.state);
+@@ -258,8 +312,10 @@ fn worker(shared: Arc<Shared>) {
+                     break j;
+                 }
+                 if s.shutdown {
++                    trace::change(-1);
+                     return;
+                 }
++                let _w = trace::wait(0);
+                 s = shared.work.wait(s).unwrap_or_else(|e| e.into_inner());
+             }
+         };
+@@ -312,6 +368,7 @@ impl Pool {
+     pub fn wait_slot(&self) {
+         let mut s = lock(&self.shared.state);
+         while s.in_flight >= self.size {
++            let _w = trace::wait(3);
+             s = self.shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
+         }
+     }
+@@ -320,6 +377,7 @@ impl Pool {
+     pub fn submit(&self, job: Arc<Job>) {
+         let mut s = lock(&self.shared.state);
+         while s.in_flight >= self.size {
++            let _w = trace::wait(3);
+             s = self.shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
+         }
+         s.in_flight += 1;
+@@ -332,6 +390,7 @@ impl Pool {
+     pub fn wait_job(&self, job: &Job) {
+         let mut s = lock(&self.shared.state);
+         while !job.is_done() {
++            let _w = trace::wait(4);
+             s = self.shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
+         }
+     }
+@@ -372,5 +431,6 @@ impl Drop for Pool {
+         for t in self.threads.drain(..) {
+             let _ = t.join();
+         }
++        trace::print();
+     }
+ }
