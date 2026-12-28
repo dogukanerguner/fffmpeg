@@ -107,6 +107,54 @@ jobs:
             bench-${{ matrix.arch }}.json
           if-no-files-found: warn
 
+  # The native H.264 encoder preset by preset, against libx264 and OpenH264.
+  encoder:
+    name: encoder presets (${{ matrix.arch }})
+    if: github.event.inputs.probe != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.arch }}
+      - name: Install ffmpeg and nasm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg nasm pkg-config
+      - name: Build (release)
+        run: cargo build --release -p fffmpeg
+      # Kept without loss; not in the cache of the other jobs, which must stay small.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/fffmpeg-bench-raw
+          key: bench-raw-clips-1
+      - name: Benchmark
+        run: |
+          python3 scripts/bench.py --encoder --runs 3 --clips ~/.cache/fffmpeg-bench-raw \
+            --out "encoder-${{ matrix.arch }}.md" --json "encoder-${{ matrix.arch }}.json" \
+            --note "GitHub-hosted runner (${{ matrix.os }}), shared hardware: timings are noisy."
+      - name: Report
+        if: always()
+        run: cat "encoder-${{ matrix.arch }}.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: encoder-${{ matrix.arch }}
+          path: |
+            encoder-${{ matrix.arch }}.md
+            encoder-${{ matrix.arch }}.json
+          if-no-files-found: warn
+
   # Where the native H.264 decoder spends its time on this runner: decode time per
   # SIMD tier against ffmpeg, time per kernel, and a sampling profile.
   h264-probe:

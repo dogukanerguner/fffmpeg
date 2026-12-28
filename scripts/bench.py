@@ -5,6 +5,10 @@ Runs the same job with both tools (best wall-clock of N runs), then checks the
 result with ffmpeg as the referee (bit-exact match, or PSNR / size for lossy jobs).
 
     python3 scripts/bench.py [--runs 3] [--only substring] [--out docs/BENCHMARKS.md]
+    python3 scripts/bench.py --encoder [--runs 3] [--only ultrafast,medium]
+
+With --encoder it times the native H.264 encoder preset by preset instead, against
+libx264 (in ffmpeg) and OpenH264 (in fffmpeg), all through the command line.
 
 Inputs are synthesised with ffmpeg into a temp directory, so no media files are needed.
 The exception are the H.264 decode jobs on camera pictures: they use the beginning of
@@ -219,6 +223,110 @@ def camera_clips(cache):
             if os.path.exists(raw):
                 os.remove(raw)
     return have
+
+
+# Presets that --encoder measures, and the fixed settings: equal CRF for the encoders whose
+# scales agree, a fixed quantiser of about the same quality for OpenH264.
+ENC_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"]
+ENC_CRF, ENC_OPENH264_QP = "25", "27"
+
+
+def fetch_start(name, src, w, h, frames, out, opts):
+    """Encode the first `frames` pictures of a public clip into `out`, unless it is there."""
+    if os.path.exists(out):
+        return
+    raw, tmp = out + ".part.y4m", out + ".tmp.mkv"
+    try:
+        end = 400 + frames * (w * h * 3 // 2 + 6)
+        print("fetching the start of %s (%d MiB)" % (src, end >> 20), file=sys.stderr)
+        sh(["curl", "-sfL", "--retry", "4", "-r", "0-%d" % end, "-o", raw, CLIPS_URL + src])
+        sh([FF, "-v", "error", "-y", "-i", raw, "-frames:v", str(frames), "-pix_fmt", "yuv420p", *opts, tmp])
+        os.replace(tmp, out)
+    finally:
+        for f in (raw, tmp):
+            if os.path.exists(f):
+                os.remove(f)
+
+
+def encoder_inputs(d, cache):
+    """Uncompressed pictures for the encoder table as (label, path)."""
+    have = []
+    for name, label, src, w, h, _, _ in CLIPS:
+        frames = 100 if name == "four" else 60
+        kept = os.path.join(cache, "%s-lossless.mkv" % name)
+        out = os.path.join(d, name + ".y4m")
+        try:
+            os.makedirs(cache, exist_ok=True)
+            fetch_start(name, src, w, h, frames, kept, ["-c:v", "libx264", "-preset", "veryfast", "-qp", "0"])
+            sh([FF, "-v", "error", "-y", "-i", kept, "-pix_fmt", "yuv420p", out])
+            have.append((label, out))
+        except (RuntimeError, OSError) as e:
+            print("no camera clip %s: %s" % (name, str(e).splitlines()[-1]), file=sys.stderr)
+    out = os.path.join(d, "pattern.y4m")
+    sh([FF, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=5", "-pix_fmt", "yuv420p", out])
+    return have + [("test pattern 1080p30", out)]
+
+
+def encoder_table(a, d):
+    """Time every preset of libfffh264, libx264 and OpenH264; returns (markdown, results)."""
+    import math
+    presets = [p for p in ENC_PRESETS if not a.only or p in a.only.split(",")]
+    clips = encoder_inputs(d, a.clips or os.path.join(d, "clips"))
+    base = lambda exe, clip: [exe, "-hide_banner", "-v", "error", "-nostats", "-y", "-i", clip]
+    results, geo = [], lambda xs: math.exp(sum(map(math.log, xs)) / len(xs)) if xs else float("nan")
+    for threads, topt in (("one thread", ["-threads", "1"]), ("all threads", [])):
+        for label, clip in clips:
+            cmds = {("openh264", ""): base(FFF, clip) + ["-c:v", "libopenh264", "-qp", ENC_OPENH264_QP, *topt]}
+            for p in presets:
+                rate = ["-preset", p, "-crf", ENC_CRF, *topt]
+                cmds["x264", p] = base(FF, clip) + ["-c:v", "libx264", *rate]
+                cmds["fffh264", p] = base(FFF, clip) + ["-c:v", "libfffh264", *rate]
+            best = {}
+            # Run by run through all of them, so that background load hits all alike.
+            for _ in range(a.runs):
+                for key, cmd in cmds.items():
+                    out = os.path.join(d, "%s-%s.h264" % key)
+                    b, err = timed(cmd + ["-f", "h264", out], 1)
+                    if b is None:
+                        print("%s %s fails on %s: %s" % (*key, label, err.strip().splitlines()[-1:]), file=sys.stderr)
+                    elif key not in best or b[0] < best[key]["wall"]:
+                        best[key] = {"wall": b[0], "cpu": b[1], "size": size(out)}
+            for key, r in best.items():
+                r.update(encoder=key[0], preset=key[1], clip=label, threads=threads)
+                if threads == "all threads":
+                    q = psnr(clip, os.path.join(d, "%s-%s.h264" % key))
+                    r["psnr"] = float(q) if q != "?" else None
+                results.append(r)
+            print("%s, %s: %s" % (label, threads, "  ".join("%s %s %.2fs" % (*k, r["wall"]) for k, r in best.items())), file=sys.stderr)
+    get = {(r["encoder"], r["preset"], r["clip"], r["threads"]): r for r in results}
+
+    def ratio(a_, b_, threads, field="wall"):
+        pairs = [(get.get((*a_, c, threads)), get.get((*b_, c, threads))) for c, _ in clips]
+        return [x[field] / y[field] for x, y in pairs if x and y]
+
+    head = "| Preset | %s |" % " | ".join("%s, one thread | all threads" % n for n in ("against libx264", "against OpenH264", "libx264 against OpenH264"))
+    md = ["# The native H.264 encoder by preset", "",
+          "Generated by `scripts/bench.py --encoder` (best wall-clock time of %d interleaved runs)." % a.runs, "",
+          "* Machine: %s, %d logical cores, %s %s" % (cpu_model(), os.cpu_count(), platform.system(), platform.release()),
+          "* `%s`" % sh([FFF, "-version"]).stdout.decode().splitlines()[0],
+          "* `%s`" % sh([FF, "-version"]).stdout.decode().splitlines()[0]] + (["* Note: " + a.note] if a.note else []) + [
+          "* Clips: %s." % "; ".join(c for c, _ in clips), "",
+          "Encoding time of `libfffh264` relative to the other encoder, geometric mean over the clips (range of the clips);",
+          "below 1 is faster. CRF %s for `libfffh264` and libx264, QP %s for OpenH264, so the latter is not at equal quality." % (
+              ENC_CRF, ENC_OPENH264_QP), "", head, "|---|" + "---:|" * 6]
+    cell = lambda xs: "**%.2f** (%.2f–%.2f)" % (geo(xs), min(xs), max(xs)) if xs else "–"
+    for p in presets:
+        ours, x264, oh = ("fffh264", p), ("x264", p), ("openh264", "")
+        md.append("| `%s` | %s |" % (p, " | ".join(cell(ratio(x, y, t)) for x, y in ((ours, x264), (ours, oh), (x264, oh))
+                                                  for t in ("one thread", "all threads"))))
+    md += ["", "Size and PSNR at the same CRF against libx264 (all threads; for bits at equal quality see `scripts/h264enc-rd.py`):", "",
+           "| Preset | Size | PSNR |", "|---|---:|---:|"]
+    for p in presets:
+        s = ratio(("fffh264", p), ("x264", p), "all threads", "size")
+        q = [(get.get(("fffh264", p, c, "all threads")) or {}, get.get(("x264", p, c, "all threads")) or {}) for c, _ in clips]
+        q = [x["psnr"] - y["psnr"] for x, y in q if x.get("psnr") and y.get("psnr")]
+        md.append("| `%s` | %s | %s |" % (p, "%.2f×" % geo(s) if s else "–", "%+.2f dB" % (sum(q) / len(q)) if q else "–"))
+    return "\n".join(md) + "\n", results
 
 
 def build_inputs(d):
@@ -450,11 +558,21 @@ def main():
                     help="where the encoded camera clips are kept; empty = leave out the jobs that need them")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--note", default="", help="extra line for the report header (e.g. machine conditions)")
+    ap.add_argument("--encoder", action="store_true",
+                    help="time the presets of the native H.264 encoder instead; --only then takes preset names")
     a = ap.parse_args()
     if not os.path.exists(FFF):
         sys.exit("fffmpeg binary not found at %s (cargo build --release)" % FFF)
     d = tempfile.mkdtemp(prefix="fffbench-")
     try:
+        if a.encoder:
+            text, results = encoder_table(a, d)
+            for path, data in ((a.out, text), (a.json, json.dumps(results, indent=1))):
+                if path:
+                    with open(path, "w") as fh:
+                        fh.write(data)
+            print(text)
+            return
         print("generating inputs in", d, file=sys.stderr)
         build_inputs(d)
         results = []
