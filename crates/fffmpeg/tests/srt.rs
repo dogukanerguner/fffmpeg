@@ -163,7 +163,10 @@ fn with_ffmpeg() {
 #[test]
 fn two_outputs() {
     let d = Dir::new("tee");
-    let ports = [free_port(), free_port()];
+    // Both sockets are held until both ports are known: asked one after the other, the system may hand out the same one.
+    let held = [0, 1].map(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
+    let ports = [0, 1].map(|i| held[i].local_addr().unwrap().port());
+    drop(held);
     let rx = [0, 1].map(|i| {
         let args =
             format!("-i srt://127.0.0.1:{}?mode=listener -map 0 -c copy {}", ports[i], d.path(&format!("{i}.ts")));
