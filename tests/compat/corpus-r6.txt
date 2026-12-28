@@ -1,0 +1,61 @@
+# AAC with a program config element, bitstream filters
+
+@r6-pce-adts-decode [audio] near:o.wav
+ffmpeg -y -v error -i $IN/quad.aac -c:a pcm_s16le o.wav
+
+@r6-pce-adts-layout [audio] stdout
+ffprobe -v error -show_entries stream=codec_name,channels,channel_layout,sample_rate -of csv=p=0 $IN/quad.aac
+
+@r6-pce-adts-to-m4a [audio] near:o.m4a
+ffmpeg -y -v error -i $IN/quad.aac -c copy o.m4a
+
+@r6-pce-m4a-to-adts [audio] bytes:o.aac
+ffmpeg -y -v error -i $IN/quad.m4a -c copy o.aac
+
+@r6-pce-m4a-to-ts [audio] near:o.wav
+ffmpeg -y -v error -i $IN/quad.m4a -c copy o.ts; ffmpeg -y -v error -i o.ts -c:a pcm_s16le o.wav
+
+@r6-bsf-noise [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v noise=100 -f framecrc - | grep -v "^#"
+
+@r6-bsf-noise-default [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0 -c copy -bsf noise -f md5 -
+
+@r6-bsf-noise-drop [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v noise=drop='not(key)*eq(mod(n\,3)\,1)' -f framecrc - | grep -v "^#"
+
+@r6-bsf-noise-dropamount [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v noise=dropamount=3:amount=500 -f framecrc - | grep -v "^#"
+
+@r6-bsf-noise-option [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v noise=nope=3 -f md5 -; echo $?
+
+@r6-bsf-unknown [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v nosuch -f md5 -; echo $?
+
+@r6-bsf-bad-expression [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v setts=pts=foo -f md5 -; echo $?
+
+@r6-bsf-setts-offset [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v setts=pts=PTS+512:dts=DTS+512 -f framecrc - | grep -v "^#"
+
+@r6-bsf-setts-rate [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v setts=ts=N:time_base=1/30 -f framecrc - | grep -v "^#"
+
+@r6-bsf-annexb-md5 [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v h264_mp4toannexb -f md5 -
+
+@r6-bsf-dump-extra [bsf] bytes:o.h264
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v h264_mp4toannexb,dump_extra o.h264
+
+@r6-bsf-remove-extra [bsf] bytes:o.h264
+ffmpeg -y -v error -i $IN/src.h264 -map 0:v -c copy -bsf:v remove_extra o.h264
+
+@r6-bsf-filter-units [bsf] bytes:o.h264
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v filter_units=remove_types=6 o.h264
+
+@r6-bsf-filter-units-mp4 [bsf] near:o.mp4
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:v -c copy -bsf:v filter_units=pass_types=1-5\|7\|8 o.mp4
+
+@r6-bsf-wrong-codec [bsf] stdout
+ffmpeg -y -v error -i $IN/src.mp4 -map 0:a -c copy -bsf:a h264_mp4toannexb -f md5 -; echo $?

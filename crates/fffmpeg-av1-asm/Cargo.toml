@@ -1,0 +1,13 @@
+[package]
+name = "fffmpeg-av1-asm"
+description = "FFFmpeg: switches the x86-64 assembly of rav1e and rav1d on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# A feature of a dependency cannot depend on the processor, a dependency can: on x86-64 this
+# (empty) crate turns the assembly on, which needs nasm; on other processors it does nothing.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+rav1e = { version = "0.8.1", default-features = false, features = ["asm"] }
+rav1d = { package = "re_rav1d", version = "0.1.3", default-features = false, features = ["asm"] }

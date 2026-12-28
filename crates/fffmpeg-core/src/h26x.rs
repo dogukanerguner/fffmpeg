@@ -427,6 +427,201 @@ pub fn aac_make_asc(object_type: u8, sample_rate: u32, channels: u8) -> Vec<u8> 
     vec![(object_type << 3) | (idx >> 1), (idx << 7) | (channels << 3)]
 }
 
+/// One coded element of a program config element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AacElement {
+    pub kind: AacElementKind,
+    /// Its instance tag.
+    pub tag: u8,
+    /// Its first (or only) channel in the output.
+    pub first: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AacElementKind {
+    Single,
+    Pair,
+    Lfe,
+}
+
+/// A program_config_element (ISO/IEC 14496-3, 4.4.1.1): the channels of a stream whose
+/// channel configuration is 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AacPce {
+    pub channels: usize,
+    /// Speakers as an ffmpeg channel mask; 0 if the elements do not say, or say what is
+    /// the usual layout of so many channels.
+    pub mask: u64,
+    pub elements: Vec<AacElement>,
+    /// The bits in front of the byte alignment.
+    head: Vec<bool>,
+    comment: Vec<u8>,
+}
+
+impl AacPce {
+    /// Read one, without the element id in front of it. The byte alignment in it counts from
+    /// the start of `r`.
+    pub fn read(r: &mut crate::bits::BitReader) -> Result<AacPce> {
+        let start = r.clone();
+        r.skip(4 + 2 + 4); // instance tag, object type, sampling frequency index
+        let [front, side, back] = [r.read(4)? as usize, r.read(4)? as usize, r.read(4)? as usize];
+        let (lfe, assoc, cc) = (r.read(2)? as usize, r.read(3)? as usize, r.read(4)? as usize);
+        for bits in [4, 4, 3] {
+            // mono and stereo mixdown element, matrix mixdown and pseudo surround
+            if r.read_bit()? {
+                r.read(bits)?;
+            }
+        }
+        let mut pce = AacPce::default();
+        for _ in 0..front + side + back {
+            let kind = if r.read_bit()? { AacElementKind::Pair } else { AacElementKind::Single };
+            pce.elements.push(AacElement { kind, tag: r.read(4)? as u8, first: 0 });
+        }
+        for _ in 0..lfe {
+            pce.elements.push(AacElement { kind: AacElementKind::Lfe, tag: r.read(4)? as u8, first: 0 });
+        }
+        r.skip(4 * assoc + 5 * cc);
+        let mut bits = start;
+        while bits.position() < r.position() {
+            pce.head.push(bits.read_bit()?);
+        }
+        r.align();
+        let len = r.read(8)? as usize;
+        if r.bits_left() < len * 8 {
+            return Err(Error::invalid("aac: truncated program config element"));
+        }
+        pce.comment = (0..len).map(|_| r.read(8).map(|b| b as u8)).collect::<Result<_>>()?;
+        pce.place(front, side);
+        Ok(pce)
+    }
+
+    /// Give the elements their channels: in the order of the speakers if those are clear,
+    /// or as they are listed.
+    fn place(&mut self, front: usize, side: usize) {
+        for e in &mut self.elements {
+            e.first = self.channels;
+            self.channels += if e.kind == AacElementKind::Pair { 2 } else { 1 };
+        }
+        let (f, rest) = self.elements.split_at(front);
+        let (s, rest) = rest.split_at(side);
+        let lfes = rest.iter().filter(|e| e.kind == AacElementKind::Lfe).count();
+        let (b, l) = rest.split_at(rest.len() - lfes);
+        let Some(first_bits) = speakers(f, s, b, l) else { return };
+        let mask = first_bits
+            .iter()
+            .zip(&self.elements)
+            .fold(0u64, |m, (bit, e)| m | if e.kind == AacElementKind::Pair { 3 << bit } else { 1 << bit });
+        // (a pair around another channel: FLC and FRC lie side by side, so do all others)
+        for (e, bit) in self.elements.iter_mut().zip(first_bits) {
+            e.first = (mask & ((1 << bit) - 1)).count_ones() as usize;
+        }
+        use crate::sample::{channel_layout_name, channel_mask_layout_name};
+        if channel_mask_layout_name(mask) != channel_layout_name(self.channels as u16) {
+            self.mask = mask;
+        }
+    }
+
+    /// Write it, without the element id; aligned from the start of `w`.
+    pub fn write(&self, w: &mut crate::bits::BitWriter) {
+        self.head.iter().for_each(|b| w.put_bit(*b));
+        w.align();
+        w.put(8, self.comment.len() as u32);
+        w.put_bytes(&self.comment);
+    }
+
+    /// The one a raw frame begins with.
+    pub fn of_frame(frame: &[u8]) -> Option<AacPce> {
+        let mut r = crate::bits::BitReader::new(frame);
+        (r.read(3).ok()? == 5).then(|| AacPce::read(&mut r).ok()).flatten()
+    }
+
+    /// The element with its id, as a raw frame begins with it.
+    pub fn frame_start(&self) -> Vec<u8> {
+        let mut w = crate::bits::BitWriter::new();
+        w.put(3, 5);
+        self.write(&mut w);
+        w.finish()
+    }
+
+    /// The one in an AudioSpecificConfig with channel configuration 0.
+    pub fn of_config(asc: &[u8]) -> Option<AacPce> {
+        let mut r = crate::bits::BitReader::new(asc);
+        let object = |r: &mut crate::bits::BitReader| match r.read(5) {
+            Ok(31) => r.read(6).map(|v| v + 32),
+            v => v,
+        };
+        let rate = |r: &mut crate::bits::BitReader| match r.read(4) {
+            Ok(15) => r.read(24),
+            v => v,
+        };
+        let ot = object(&mut r).ok()?;
+        rate(&mut r).ok()?;
+        if r.read(4).ok()? != 0 {
+            return None;
+        }
+        if ot == 5 || ot == 29 {
+            rate(&mut r).ok()?;
+            object(&mut r).ok()?;
+        }
+        r.read(1).ok()?;
+        if r.read_bit().ok()? {
+            r.skip(14);
+        }
+        r.read(1).ok()?;
+        AacPce::read(&mut r).ok().filter(|p| p.channels > 0)
+    }
+
+    /// The AudioSpecificConfig of a stream with these channels.
+    pub fn config(&self, object_type: u8, rate_index: u8) -> Vec<u8> {
+        let mut w = crate::bits::BitWriter::new();
+        w.put(5, object_type as u32);
+        w.put(4, rate_index as u32);
+        w.put(4 + 3, 0);
+        self.write(&mut w);
+        w.finish()
+    }
+}
+
+/// The mask bit of the first channel of each element, if the elements are at places that
+/// have a name. ffmpeg knows these: in front the centre and up to two pairs from the outside
+/// in, behind up to two pairs (two single ones count as a pair) and a centre; nothing at the side.
+fn speakers(front: &[AacElement], side: &[AacElement], back: &[AacElement], lfe: &[AacElement]) -> Option<Vec<u32>> {
+    use AacElementKind::{Pair, Single};
+    if !side.is_empty() || lfe.len() > 1 {
+        return None;
+    }
+    let mut bits = Vec::new();
+    let pairs = match front {
+        [c, rest @ ..] if c.kind == Single => {
+            bits.push(2);
+            rest
+        }
+        _ => front,
+    };
+    match pairs {
+        [] => {}
+        [a] if a.kind == Pair => bits.push(0),
+        [a, b] if a.kind == Pair && b.kind == Pair => bits.extend([6, 0]),
+        _ => return None,
+    }
+    let singles = back.iter().rev().take_while(|e| e.kind == Single).count();
+    let whole = &back[..back.len() - singles];
+    let places: &[u32] = match whole.len() + singles / 2 {
+        0 => &[],
+        1 => &[4],
+        2 => &[9, 4],
+        _ => return None,
+    };
+    if whole.iter().any(|e| e.kind == Single) {
+        return None;
+    }
+    bits.extend(&places[..whole.len()]);
+    bits.extend(places[whole.len()..].iter().flat_map(|b| [*b, b + 1]));
+    bits.extend((singles % 2 == 1).then_some(8));
+    bits.extend(lfe.iter().map(|_| 3));
+    Some(bits)
+}
+
 /// Parse (object_type, sample_rate, channels) from an AudioSpecificConfig.
 pub fn aac_parse_asc(asc: &[u8]) -> Result<(u8, u32, u8)> {
     use crate::bits::BitReader;
@@ -443,6 +638,7 @@ pub fn aac_parse_asc(asc: &[u8]) -> Result<(u8, u32, u8)> {
     };
     let ch = r.read(4)? as u8;
     let channels = match ch {
+        0 => AacPce::of_config(asc).map_or(0, |p| p.channels as u8),
         7 => 8,
         c => c,
     };
@@ -470,5 +666,36 @@ mod tests {
         let a = aac_make_asc(2, 44100, 2);
         assert_eq!(a, vec![0x12, 0x10]);
         assert_eq!(aac_parse_asc(&a).unwrap(), (2, 44100, 2));
+    }
+
+    #[test]
+    fn aac_program_config() {
+        use crate::bits::{BitReader, BitWriter};
+        // front: centre and a pair; back: a pair and two single ones; then the low frequencies
+        let mut w = BitWriter::new();
+        for (n, v) in [(4, 0), (2, 1), (4, 3), (4, 2), (4, 0), (4, 3), (2, 1), (3, 0), (4, 0), (3, 0)] {
+            w.put(n, v);
+        }
+        for (pair, tag) in [(0, 0), (1, 0), (1, 1), (0, 1), (0, 2)] {
+            w.put(1, pair);
+            w.put(4, tag);
+        }
+        w.put(4, 0);
+        w.align();
+        w.put(8, 2);
+        w.put_bytes(b"hi");
+        let bytes = w.finish();
+        let pce = AacPce::read(&mut BitReader::new(&bytes)).unwrap();
+        assert_eq!((pce.channels, pce.mask), (8, 0)); // 7.1, the usual one
+        let first: Vec<usize> = pce.elements.iter().map(|e| e.first).collect();
+        assert_eq!(first, [2, 0, 6, 4, 5, 3]);
+        let mut again = BitWriter::new();
+        pce.write(&mut again);
+        assert_eq!(again.finish(), bytes);
+        let asc = pce.config(2, 3);
+        assert_eq!(aac_parse_asc(&asc).unwrap(), (2, 48000, 8));
+        assert_eq!(AacPce::of_config(&asc).unwrap(), pce);
+        assert_eq!(AacPce::of_frame(&pce.frame_start()).unwrap(), pce);
+        assert!(AacPce::read(&mut BitReader::new(&bytes[..bytes.len() - 1])).is_err());
     }
 }

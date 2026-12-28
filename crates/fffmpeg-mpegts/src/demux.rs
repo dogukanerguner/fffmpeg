@@ -941,7 +941,13 @@ impl Es {
                         head += resync(d, 0xFF);
                         continue;
                     };
-                    if cx.probing && !self.params_done {
+                    let pce = d.get(h.header_size..h.frame_size).and_then(fffmpeg_core::h26x::AacPce::of_frame);
+                    if h.channel_config == 0 && !self.params_done && !flush && d.len() < h.frame_size {
+                        // the frame says what the channels are
+                        break;
+                    }
+                    let known = h.channel_config != 0 || pce.is_some();
+                    if cx.probing && !self.params_done && (known || cx.st.params.extradata.is_empty()) {
                         let p = &mut cx.st.params;
                         p.sample_rate = h.sample_rate;
                         p.channels = if h.channel_config == 7 { 8 } else { h.channel_config as u16 };
@@ -949,7 +955,11 @@ impl Es {
                         p.profile = Some(h.object_type as i32 - 1);
                         p.extradata =
                             vec![(h.object_type << 3) | (h.sr_index >> 1), (h.sr_index << 7) | (h.channel_config << 3)];
-                        self.params_done = true;
+                        if let Some(pce) = pce.filter(|_| h.channel_config == 0) {
+                            p.extradata = pce.config(h.object_type, h.sr_index);
+                            (p.channels, p.channel_mask) = (pce.channels as u16, pce.mask);
+                        }
+                        self.params_done = known;
                     }
                     // Another rate or other channels than at the start: the frame keeps its header,
                     // which tells the decoder (two frames that agree, not a damaged one).

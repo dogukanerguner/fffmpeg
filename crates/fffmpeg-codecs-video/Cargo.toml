@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 # Everything in `default` builds with nothing but a C/C++ toolchain (no system
-# libraries, no nasm on aarch64; on x86 the assembly paths are opt-in, see `asm`).
+# libraries, no nasm). The `fffmpeg` crate adds `asm`.
 default = ["openh264", "rav1e", "rav1d", "webp"]
 # VP8 / VP9 decoding is opt-in: both backing crates are very young and have not been audited yet.
 vpx-experimental = ["vp8", "vp9"]
@@ -24,12 +24,13 @@ vp8 = ["dep:vp8-decoder"]
 vp9 = ["dep:filmcraft-vp9"]
 # WebP still images: image-webp (pure Rust, MIT OR Apache-2.0).
 webp = ["dep:image-webp"]
-# x86 / x86_64 only: build the hand-written assembly of rav1e and rav1d. Needs `nasm`
-# on the PATH. (On aarch64 the NEON assembly is always built, with the C compiler.)
-asm = ["rav1e?/asm", "rav1d?/asm"]
+# x86_64 only: build the hand-written assembly of rav1e and rav1d. Needs `nasm` on the PATH.
+# (On aarch64 the NEON assembly is always built, with the C compiler.)
+asm = ["dep:fffmpeg-av1-asm"]
 
 [dependencies]
 fffmpeg-core.workspace = true
+fffmpeg-av1-asm = { path = "../fffmpeg-av1-asm", version = "0.5.1", optional = true }
 openh264 = { version = "0.9.10", optional = true }
 openh264-sys2 = { version = "0.9.10", optional = true }
 libc = { version = "0.2", optional = true }

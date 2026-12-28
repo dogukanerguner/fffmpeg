@@ -63,8 +63,8 @@ jobs:
       - name: Install ffmpeg and optional build inputs
         run: |
           sudo apt-get update
-          # ffmpeg / ffprobe: the opponent and the referee. nasm: lets the bundled
-          # OpenH264 build its x86 assembly (it builds without, only slower).
+          # ffmpeg / ffprobe: the opponent and the referee. nasm: the x86
+          # assembly of OpenH264, rav1e and rav1d, as in the released binaries.
           sudo apt-get install -y ffmpeg nasm pkg-config
           # SVT-AV1: the bridge needs the 4.x ABI. An older distribution package makes
           # the build disable the bridge with a warning, and the benchmark then lists

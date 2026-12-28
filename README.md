@@ -508,14 +508,14 @@ Android) have no prebuilt binary; build from source there.
 cargo install --git https://github.com/dogukanerguner/fffmpeg fffmpeg
 ```
 
-This needs a Rust toolchain and a C/C++ compiler, and installs `fffmpeg` and `fffprobe` to
+This needs a Rust toolchain, a C/C++ compiler and, on x86-64, [`nasm`](https://nasm.us), and installs `fffmpeg` and `fffprobe` to
 `~/.cargo/bin`. A source build picks up SVT-AV1 4.x and x264 when they are installed
 (`brew install svt-av1 x264`, or your distribution's development packages).
 
 ## Building
 
 ```sh
-cargo build --release            # everything (needs a C/C++ compiler for OpenH264 and the AV1 assembly)
+cargo build --release            # everything (needs a C/C++ compiler, and nasm on x86-64)
 cargo build --release --no-default-features --features native   # only the code in this repository
 ```
 
@@ -528,6 +528,7 @@ Feature groups of the `fffmpeg` crate:
 | `native` | ✓ | All containers, filters and the codecs implemented in this repository |
 | `bridges` | ✓ | Third-party codec libraries (Symphonia, Opus, MP3, Vorbis, OpenH264, rav1e, rav1d, SVT-AV1 and libx264 if installed, WebP) |
 | `hardware` | ✓ | VideoToolbox / AudioToolbox on macOS (compiles to nothing elsewhere) |
+| `asm` | ✓ | The x86-64 assembly of rav1e and rav1d; needs `nasm` there, nothing on other processors |
 | `vpx-experimental` | – | Software VP8 / VP9 decoders. Off by default: the two backing crates are very new and have not been audited |
 
 Development happens on macOS / Apple Silicon. Linux and Windows are built in CI; the
@@ -540,8 +541,10 @@ of the kernels; the best tier the CPU supports is detected once at start-up, so 
 binary runs on any x86-64 machine and no `-C target-cpu` flag is needed. All tiers
 produce identical output. `FFFMPEG_SIMD=scalar|sse2|ssse3|sse4.1|avx2` caps the tier
 (for debugging, or to reproduce what an older CPU runs). The bundled OpenH264 builds its
-x86 assembly when `nasm` is on the PATH; rav1e / rav1d assembly on x86 is opt-in
-(`--features fffmpeg-codecs-video/asm`, also needs `nasm`).
+x86 assembly when `nasm` is on the PATH; that of rav1e and rav1d is part of the default
+features, so an x86-64 build stops with a message when `nasm` is missing. To build without it
+(AV1 then decodes about three times slower):
+`cargo build --release --no-default-features --features native,bridges,hardware,network`.
 
 ## Testing
 
@@ -729,8 +732,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
   `-shortest_buf_duration`, `-stdin`; the bitstream filters ffmpeg
-  inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `null`: the muxers do
-  that work). Any other `-bsf` prints a warning and is not applied.
+  inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `vp9_superframe`,
+  `av1_frame_merge`, `extract_extradata`, `null`: the muxers do that work).
+* **Bitstream filters**: `noise`, `setts`, `dump_extra`, `remove_extra` (H.264, HEVC, MPEG-1/2/4), `filter_units` (H.264,
+  HEVC, MPEG-2) and `chomp` are applied to the packets of an output. The others ffmpeg has are refused, as is `-bsf` for an
+  input; `showinfo` and `trace_headers` let the packets pass and print a warning.
 * **Options nothing reads**: a codec, format or filter option that no component of the conversion takes is
   reported ("Option 'x' has not been used for any stream or file … It is ignored.") and the conversion goes
   on. ffmpeg does the same for options of the wrong kind, but rejects names it does not know at all; here an

@@ -69,11 +69,14 @@ signal-hook = { version = "0.3", default-features = false, features = ["iterator
 mimalloc = { version = "0.1", default-features = false }
 
 [features]
-default = ["native", "bridges", "hardware", "network"]
+default = ["native", "bridges", "hardware", "network", "asm"]
 # Everything implemented natively in this repository (pure Rust).
 native = ["pcm", "audio", "jpeg", "image", "mp4", "matroska", "formats", "mpegts", "vfilters", "vfx", "afilters", "aac", "ac3", "ffv1", "h264", "h264enc", "hls"]
 # Codecs bridged from the Rust ecosystem (some compile bundled C/C++).
 bridges = ["codecs-audio", "codecs-video", "svtav1", "x264"]
+# The x86-64 assembly of the AV1 codecs; needs nasm there, nothing elsewhere. Without it AV1
+# decodes about three times slower on x86-64.
+asm = ["fffmpeg-codecs-video?/asm"]
 # Platform hardware codecs (Apple VideoToolbox / AudioToolbox).
 hardware = ["videotoolbox"]
 pcm = ["dep:fffmpeg-pcm"]

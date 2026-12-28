@@ -3,6 +3,7 @@
 //! A media toolkit written in Rust with an ffmpeg-compatible command line.
 //! This crate is the engine: it gathers every format, codec and filter into one
 //! [`Registry`] and runs the threaded transcoding pipeline.
+pub mod bsf;
 pub mod chunked;
 pub mod cli;
 pub mod concat;

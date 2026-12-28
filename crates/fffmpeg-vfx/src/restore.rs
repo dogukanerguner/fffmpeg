@@ -715,7 +715,9 @@ mod tests {
         check("epx", "2", Bgra, 1, 0);
         check("epx", "3", Rgba, 1, 0);
         for args in ["0.4", "-0.7:rbal=2", "1.5:bbal=-1"] {
-            check("vibrance", args, Gbrp, 1, 1);
+            if !differs_before_8("vibrance") {
+                check("vibrance", args, Gbrp, 1, 1);
+            }
         }
         // (the partly grey pixels are up to one off)
         for args in ["red:0.3:0.2", "green:0.4", "color=0x406080:similarity=0.2:blend=0.5"] {

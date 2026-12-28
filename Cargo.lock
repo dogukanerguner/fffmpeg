@@ -577,6 +577,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fffmpeg-av1-asm"
+version = "0.5.1"
+dependencies = [
+ "rav1e",
+ "re_rav1d",
+]
+
+[[package]]
 name = "fffmpeg-codecs-audio"
 version = "0.5.1"
 dependencies = [
@@ -603,6 +611,7 @@ dependencies = [
 name = "fffmpeg-codecs-video"
 version = "0.5.1"
 dependencies = [
+ "fffmpeg-av1-asm",
  "fffmpeg-core",
  "filmcraft-vp9",
  "image-webp",

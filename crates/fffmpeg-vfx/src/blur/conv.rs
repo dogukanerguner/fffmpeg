@@ -454,6 +454,9 @@ mod tests {
             "0m=1 4 6 4 1:0mode=row:0rdiv=0.07:0bias=3.3",
             "0m=1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 1",
         ] {
+            if args.contains("mode=row") && differs_before_8("convolution in rows") {
+                continue;
+            }
             if let Some(db) = assert_matches_ffmpeg("convolution", args, &format!("convolution={args}"), &frames, 100.0)
             {
                 assert!(db.is_infinite());

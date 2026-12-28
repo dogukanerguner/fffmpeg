@@ -133,7 +133,7 @@ impl Framing for Ac3 {
         h.dependent
     }
     const KEEP_TRUNCATED: bool = true;
-    fn params(h: &Ac3Header) -> CodecParameters {
+    fn params(h: &Ac3Header, _buf: &[u8]) -> CodecParameters {
         let id = if h.eac3 { CodecId::Eac3 } else { CodecId::Ac3 };
         let mut p = CodecParameters::audio(id, h.sample_rate, h.channels, SampleFormat::F32);
         p.frame_size = h.samples;
@@ -167,8 +167,8 @@ impl Framing for Hybrid {
     fn continues_packet(h: &Ac3Header) -> bool {
         Ac3::continues_packet(h)
     }
-    fn params(h: &Ac3Header) -> CodecParameters {
-        let mut p = Ac3::params(h);
+    fn params(h: &Ac3Header, _buf: &[u8]) -> CodecParameters {
+        let mut p = Ac3::params(h, _buf);
         p.codec_id = CodecId::Eac3;
         p
     }

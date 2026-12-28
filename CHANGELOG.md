@@ -29,6 +29,13 @@
 - Raw video and y4m are read into the planes of the picture and written from them without a copy in between: `hstack` and
   `vstack` need 7 to 29 % less CPU time, 720p → 1080p into a y4m file 5 to 14 % less, and that with 30 to 38 % less memory.
 - PNG encoding needs 70 to 76 MB for 1080p on four cores (97 to 100 before; ffmpeg 6.1: 113 to 259).
+- AAC whose channels are described by a program config element (channel configuration 0: `quad`, `3.0(back)`, …) opens
+  from ADTS and MPEG-TS, and is written there from MP4 as ffmpeg writes it; `ffprobe` names such layouts as ffmpeg does.
+- `-bsf`: `noise`, `setts`, `dump_extra`, `remove_extra`, `filter_units` and `chomp` are applied, and `h264_mp4toannexb` /
+  `hevc_mp4toannexb` also when the output is a checksum. Other filters of ffmpeg's are refused; so far they left a
+  warning and an unfiltered file. An unknown filter or option ends with ffmpeg's message and exit status.
+- An x86-64 build from source includes the assembly of rav1e and rav1d, as the released binaries do, and needs `nasm`;
+  without it the build stops and says how to go on (AV1 decoded three times slower in such builds, and nothing said so).
 
 ## 0.5.1 — 2026-12-28
 

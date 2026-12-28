@@ -1154,7 +1154,16 @@ mod tests {
 
     #[test]
     fn transitions_match_ffmpeg() {
+        if differs_before_8("the xfade transitions") {
+            return;
+        }
+        // 8.1.4 squeezes with another formula at the very end (whichever compiler built it)
+        let new = ffmpeg_release().is_some_and(|v| v >= (8, 1, 4));
         for (name, _) in TRANSITIONS.iter().skip(1) {
+            if new && name.starts_with("squeeze") {
+                eprintln!("skipping {name}: it changed in ffmpeg 8.1.4");
+                continue;
+            }
             for (fmt, w, h) in [(PixelFormat::Gbrp, 48, 36), (PixelFormat::Yuv444p, 37, 50)] {
                 match against_oracle(name, fmt, w, h) {
                     None => {

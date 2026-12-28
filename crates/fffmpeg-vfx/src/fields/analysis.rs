@@ -702,6 +702,9 @@ mod tests {
 
     #[test]
     fn showinfo_matches_ffmpeg() {
+        if crate::testutil::differs_before_8("the log of showinfo") {
+            return;
+        }
         for fmt in [PixelFormat::Yuv420p, PixelFormat::Yuv444p, PixelFormat::Gray8] {
             let frames = clip(fmt, 66, 50, 3);
             let Some(lines) = ffmpeg_log("showinfo", "showinfo", &frames) else {
@@ -783,6 +786,9 @@ mod tests {
 
     #[test]
     fn blackdetect_matches_ffmpeg() {
+        if crate::testutil::differs_before_8("the log of blackdetect") {
+            return;
+        }
         let frames = black_clip();
         for args in ["d=0.2", "d=0.5:pix_th=0.2", "d=0.1:pic_th=0.5:pix_th=0.3"] {
             let Some(theirs) = ffmpeg_log("blackdetect", &format!("blackdetect={args}"), &frames) else {
@@ -846,6 +852,9 @@ mod tests {
 
     #[test]
     fn cropdetect_matches_ffmpeg() {
+        if crate::testutil::differs_before_8("the log of cropdetect") {
+            return;
+        }
         let mut frames = boxed_clip(8);
         // A stray bright line inside the top border in frame 5 (exercises max_outliers / reset).
         let stride = frames[5].planes[0].stride;

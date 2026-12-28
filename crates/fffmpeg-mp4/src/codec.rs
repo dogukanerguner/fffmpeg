@@ -2,7 +2,7 @@
 //! descriptors (`esds`), hvcC, av1C, vpcC, dOps, dac3/dec3 and friends.
 use crate::boxes::{Rd, W};
 use fffmpeg_core::bits::BitReader;
-use fffmpeg_core::h26x::{unescape_rbsp, AAC_SAMPLE_RATES};
+use fffmpeg_core::h26x::{unescape_rbsp, AacPce, AAC_SAMPLE_RATES};
 use fffmpeg_core::{CodecId, Error, Result};
 
 // ---------------------------------------------------------------------------------
@@ -156,7 +156,11 @@ pub fn parse_asc(asc: &[u8]) -> Result<AscInfo> {
     let mut info = AscInfo { object_type: object_type(&mut r)?, ..Default::default() };
     info.sample_rate = rate(&mut r)?;
     let ch = r.read(4)? as u16;
-    info.channels = if ch == 7 { 8 } else { ch };
+    info.channels = match ch {
+        0 => AacPce::of_config(asc).map_or(0, |p| p.channels as u16),
+        7 => 8,
+        c => c,
+    };
     if info.object_type == 5 || info.object_type == 29 {
         info.ext_sample_rate = rate(&mut r)?;
         if info.object_type == 29 && info.channels == 1 {
