@@ -10,6 +10,14 @@
   (1.45 to 1.55 before), 2.1 to 2.2 times on camera pictures on x86-64 (1.7 before). Sizes change by −2 to +1 %.
 - GIF encoding on x86-64: 1.3 to 1.8 times as fast as ffmpeg (1.0 to 1.25 before), same files. `gblur` there needs 5 to
   8 % less CPU time.
+- Linux on AArch64: `lut3d`, `drawbox` with transparency and `xfade` (`fade`, `dissolve`, `zoomin`) now give the bits of
+  ffmpeg as GCC builds it there. We rounded as Apple's compiler does (a fused multiply-add), which is right only on macOS.
+- HE-AAC v2 decoding uses more than one core for the synthesis: on four cores 1.9 to 2.05 times as fast as ffmpeg 6.1 on
+  x86-64 (1.6 to 1.7 before) and 2.8 to 2.9 times on AArch64 (2.1 to 2.2 before). It needs more CPU time for that, still
+  less than ffmpeg. One thread is as fast as before.
+- Raw video and y4m are read into the planes of the picture and written from them without a copy in between: `hstack` and
+  `vstack` need 9 to 29 % less CPU time, 720p → 1080p into a y4m file 7 to 13 % less, and that with 34 to 38 % less memory.
+- PNG encoding needs 70 to 76 MB for 1080p on four cores (97 to 100 before; ffmpeg 6.1: 113 to 259).
 
 ## 0.5.1 — 2026-12-28
 
