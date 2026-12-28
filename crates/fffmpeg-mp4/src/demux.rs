@@ -1185,6 +1185,17 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn seek(&mut self, ts_us: i64) -> Result<()> {
+        self.seek_to(ts_us, false)
+    }
+
+    fn seek_any(&mut self, ts_us: i64) -> Result<()> {
+        self.seek_to(ts_us, true)
+    }
+}
+
+impl Mp4Demuxer {
+    /// `any`: stay at the sample at the position, even if it is no key frame.
+    fn seek_to(&mut self, ts_us: i64, any: bool) -> Result<()> {
         if !self.input.is_seekable() {
             return Err(Error::unsupported("cannot seek in a non-seekable mp4 input"));
         }
@@ -1202,10 +1213,10 @@ impl Demuxer for Mp4Demuxer {
         let mut i = t.samples.partition_point(|s| s.dts <= target).saturating_sub(1);
         // B-frames: a sample decoded slightly later may still be presented before the target; that
         // never moves the key frame choice forward, so walking back is enough.
-        while i > 0 && !(t.samples[i].key && t.pts(&t.samples[i]) <= target) {
+        while !any && i > 0 && !(t.samples[i].key && t.pts(&t.samples[i]) <= target) {
             i -= 1;
         }
-        if !t.samples[i].key {
+        if !any && !t.samples[i].key {
             if let Some(k) = t.samples.iter().position(|s| s.key) {
                 i = k;
             }
@@ -1225,7 +1236,7 @@ impl Demuxer for Mp4Demuxer {
             }
             let target = rescale(ref_us, Rational::MICROS, Rational::new(1, t.timescale as i64));
             let mut j = t.samples.partition_point(|s| s.dts <= target).saturating_sub(1);
-            while j > 0 && !t.samples[j].key {
+            while !any && j > 0 && !t.samples[j].key {
                 j -= 1;
             }
             t.cur = j;

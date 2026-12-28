@@ -597,7 +597,9 @@ fn open_input(reg: &'static Registry, fo: &FileOpts, index: usize, copyts: bool,
         } else {
             0
         };
-        if let Err(e) = demuxer.seek(start_us + ss - lead) {
+        let any = fo.get("seek2any").is_some_and(|v| v.trim() != "0");
+        let at = start_us + ss - lead;
+        if let Err(e) = if any { demuxer.seek_any(at) } else { demuxer.seek(at) } {
             log_verbose!("{}: seek not available ({e}); reading from the start", fo.url);
             seek_failed = true;
         }

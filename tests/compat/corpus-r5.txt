@@ -1,0 +1,235 @@
+# Fifth batch: `-seek2any`, files that were cut off, measurements, VOC and TTA (see corpus.txt for the format).
+
+@r5-any-copy-0_5 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 0.5 -i $IN/src.mp4 -an -c copy -copyinkf -f framecrc - | grep -v '^#software'
+
+@r5-any-key-0_5 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 0.5 -i $IN/src.mp4 -an -c copy -f framecrc - | grep -v '^#software'
+
+@r5-any-copy-1_48 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 1.48 -i $IN/src.mp4 -an -c copy -copyinkf -f framecrc - | grep -v '^#software'
+
+@r5-any-key-1_48 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 1.48 -i $IN/src.mp4 -an -c copy -f framecrc - | grep -v '^#software'
+
+@r5-any-copy-1_5 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 1.5 -i $IN/src.mp4 -an -c copy -copyinkf -f framecrc - | grep -v '^#software'
+
+@r5-any-key-1_5 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 1.5 -i $IN/src.mp4 -an -c copy -f framecrc - | grep -v '^#software'
+
+@r5-any-copy-1_52 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 1.52 -i $IN/src.mp4 -an -c copy -copyinkf -f framecrc - | grep -v '^#software'
+
+@r5-any-key-1_52 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 1.52 -i $IN/src.mp4 -an -c copy -f framecrc - | grep -v '^#software'
+
+@r5-any-copy-2 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 2 -i $IN/src.mp4 -an -c copy -copyinkf -f framecrc - | grep -v '^#software'
+
+@r5-any-key-2 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 2 -i $IN/src.mp4 -an -c copy -f framecrc - | grep -v '^#software'
+
+@r5-any-copy-3_1 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 3.1 -i $IN/src.mp4 -an -c copy -copyinkf -f framecrc - | grep -v '^#software'
+
+@r5-any-key-3_1 [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 3.1 -i $IN/src.mp4 -an -c copy -f framecrc - | grep -v '^#software'
+
+@r5-any-av [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 1.5 -i $IN/src.mp4 -c copy -f framecrc - | grep -v '^#software'
+
+@r5-any-decode [trim] stdout
+ffmpeg -v error -seek2any 1 -ss 1.5 -i $IN/src.mp4 -an -f framemd5 - | grep -v '^#software'
+
+@r5-cut-wav-99999 [probe] stdout
+head -c 99999 $IN/audio.wav > t.wav; ffprobe -v error -show_entries packet=pts,duration,size:stream=duration_ts -of csv=p=0 t.wav; ffmpeg -v error -i t.wav -f md5 -
+
+@r5-cut-wav-100000 [probe] stdout
+head -c 100000 $IN/audio.wav > t.wav; ffprobe -v error -show_entries packet=pts,duration,size:stream=duration_ts -of csv=p=0 t.wav; ffmpeg -v error -i t.wav -f md5 -
+
+@r5-cut-wav-100001 [probe] stdout
+head -c 100001 $IN/audio.wav > t.wav; ffprobe -v error -show_entries packet=pts,duration,size:stream=duration_ts -of csv=p=0 t.wav; ffmpeg -v error -i t.wav -f md5 -
+
+@r5-cut-wav-100003 [probe] stdout
+head -c 100003 $IN/audio.wav > t.wav; ffprobe -v error -show_entries packet=pts,duration,size:stream=duration_ts -of csv=p=0 t.wav; ffmpeg -v error -i t.wav -f md5 -
+
+@r5-cut-wav-24655 [probe] stdout
+head -c 24655 $IN/audio.wav > t.wav; ffprobe -v error -show_entries packet=pts,duration,size:stream=duration_ts -of csv=p=0 t.wav; ffmpeg -v error -i t.wav -f md5 -
+
+@r5-cut-wav-24653 [probe] stdout
+head -c 24653 $IN/audio.wav > t.wav; ffprobe -v error -show_entries packet=pts,duration,size:stream=duration_ts -of csv=p=0 t.wav; ffmpeg -v error -i t.wav -f md5 -
+
+@r5-cut-wav24 [probe] stdout
+head -c 90001 $IN/a24.wav > t.wav; ffprobe -v error -show_entries packet=pts,duration,size:stream=duration_ts -of csv=p=0 t.wav; ffmpeg -v error -i t.wav -f md5 -
+
+@r5-cut-wav-loop [audio] stdout
+head -c 30001 $IN/audio.wav > t.wav; ffmpeg -v error -stream_loop 2 -i t.wav -f md5 -
+
+@r5-cut-wav-copy [audio] exact:o.wav
+head -c 30001 $IN/audio.wav > t.wav; ffmpeg -y -v error -i t.wav -c copy o.wav
+
+@r5-cut-mp3-25000 [audio] near:o.wav
+head -c 25000 $IN/audio.mp3 > t.mp3; ffmpeg -y -v error -i t.mp3 o.wav
+
+@r5-cut-mp3-25100 [audio] near:o.wav
+head -c 25100 $IN/audio.mp3 > t.mp3; ffmpeg -y -v error -i t.mp3 o.wav
+
+@r5-cut-mp3-25200 [audio] near:o.wav
+head -c 25200 $IN/audio.mp3 > t.mp3; ffmpeg -y -v error -i t.mp3 o.wav
+
+@r5-cut-mp3-29000 [audio] near:o.wav
+head -c 29000 $IN/audio.mp3 > t.mp3; ffmpeg -y -v error -i t.mp3 o.wav
+
+@r5-cut-mp2-10000 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -c:a mp2 -b:a 192k a.mp2; head -c 10000 a.mp2 > t.mp2; ffmpeg -y -v error -i t.mp2 o.wav
+
+@r5-cut-mp2-10100 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -c:a mp2 -b:a 192k a.mp2; head -c 10100 a.mp2 > t.mp2; ffmpeg -y -v error -i t.mp2 o.wav
+
+@r5-cut-mp2-10300 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -c:a mp2 -b:a 192k a.mp2; head -c 10300 a.mp2 > t.mp2; ffmpeg -y -v error -i t.mp2 o.wav
+
+@r5-entropy-normal-yuv420p [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv420p,entropy=mode=normal,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-diff-yuv420p [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv420p,entropy=mode=diff,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-normal-yuv422p [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv422p,entropy=mode=normal,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-diff-yuv422p [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv422p,entropy=mode=diff,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-normal-gbrp [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=gbrp,entropy=mode=normal,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-diff-gbrp [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=gbrp,entropy=mode=diff,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-normal-gray [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=gray,entropy=mode=normal,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-diff-gray [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=gray,entropy=mode=diff,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-normal-yuva420p [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuva420p,entropy=mode=normal,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-diff-yuva420p [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuva420p,entropy=mode=diff,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-normal-yuv420p10le [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv420p10le,entropy=mode=normal,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-entropy-diff-yuv420p10le [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv420p10le,entropy=mode=diff,metadata=print:file=- -frames:v 8 -an -f null -
+
+@r5-siti-yuv420p [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv420p,siti,metadata=print:file=- -frames:v 12 -an -f null -
+
+@r5-siti-yuv422p [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv422p,siti,metadata=print:file=- -frames:v 12 -an -f null -
+
+@r5-siti-yuv420p10le [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=yuv420p10le,siti,metadata=print:file=- -frames:v 12 -an -f null -
+
+@r5-siti-gray [detect] stdout
+ffmpeg -v error -i $IN/src.mp4 -vf format=gray,siti,metadata=print:file=- -frames:v 12 -an -f null -
+
+@r5-siti-summary [detect] stdout
+ffmpeg -hide_banner -i $IN/src.mp4 -vf siti=print_summary=1 -an -f null - 2>&1 | tr '\r' '\n' | grep -A11 'Total frames: [1-9]'
+
+@r5-identity-yuv420p [fcomplex] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]scale=640:360,setsar=1,format=yuv420p[a];[1]scale=640:360,setsar=1,format=yuv420p[b];[a][b]identity,metadata=print:file=-" -an -f null -
+
+@r5-identity-gbrp [fcomplex] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]scale=640:360,setsar=1,format=gbrp[a];[1]scale=640:360,setsar=1,format=gbrp[b];[a][b]identity,metadata=print:file=-" -an -f null -
+
+@r5-identity-yuva420p [fcomplex] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]scale=640:360,setsar=1,format=yuva420p[a];[1]scale=640:360,setsar=1,format=yuva420p[b];[a][b]identity,metadata=print:file=-" -an -f null -
+
+@r5-identity-gray [fcomplex] stdout
+ffmpeg -v error -t 1 -i $IN/src.mp4 -t 1 -i $IN/src2.mp4 -filter_complex "[0]scale=640:360,setsar=1,format=gray[a];[1]scale=640:360,setsar=1,format=gray[b];[a][b]identity,metadata=print:file=-" -an -f null -
+
+@r5-identity-line [fcomplex] stdout
+ffmpeg -t 1 -i $IN/src.mp4 -t 1 -i $IN/src.mp4 -lavfi "[1]noise=alls=0[b];[0][b]identity" -an -f null - 2>&1 | grep -oE 'identity Y.*'
+
+@r5-voc-default [audio] exact:o.voc
+ffmpeg -y -v error -i $IN/audio.wav -t 1 o.voc
+
+@r5-voc-pcm_u8-1 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=mono -ar 22050 -c:a pcm_u8 -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_u8-2 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=stereo -ar 22050 -c:a pcm_u8 -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_u8-6 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=5.1 -ar 22050 -c:a pcm_u8 -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_alaw-1 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=mono -ar 22050 -c:a pcm_alaw -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_alaw-2 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=stereo -ar 22050 -c:a pcm_alaw -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_alaw-6 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=5.1 -ar 22050 -c:a pcm_alaw -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_mulaw-1 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=mono -ar 22050 -c:a pcm_mulaw -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_mulaw-2 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=stereo -ar 22050 -c:a pcm_mulaw -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_mulaw-6 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=5.1 -ar 22050 -c:a pcm_mulaw -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_s16le-1 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=mono -ar 22050 -c:a pcm_s16le -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_s16le-2 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=stereo -ar 22050 -c:a pcm_s16le -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-pcm_s16le-6 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -af aformat=channel_layouts=5.1 -ar 22050 -c:a pcm_s16le -t 1 -bitexact o.voc; tail -c +27 o.voc | head -c 40 | od -An -tx1; ffprobe -v error -show_entries stream=codec_name,sample_rate,channels,duration_ts:format=format_name -of csv=p=0 o.voc; ffmpeg -v error -i o.voc -f md5 -
+
+@r5-voc-packets [probe] stdout
+ffmpeg -y -v error -i $IN/audio.wav -t 1 o.voc; ffprobe -v error -show_packets -show_streams -show_format -of csv=p=0 o.voc
+
+@r5-voc-s24 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -c:a pcm_s24le o.voc
+
+@r5-tta-s16 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -c:a tta -bitexact o.tta; ffmpeg -v error -i o.tta -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.tta -f md5 -
+
+@r5-tta-s24 [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -c:a tta -bitexact o.tta; ffmpeg -v error -i o.tta -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.tta -f md5 -
+
+@r5-tta-u8 [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -sample_fmt u8 -c:a tta -bitexact o.tta; ffmpeg -v error -i o.tta -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.tta -f md5 -
+
+@r5-tta-mono [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -ac 1 -c:a tta -bitexact o.tta; ffmpeg -v error -i o.tta -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.tta -f md5 -
+
+@r5-tta-51 [audio] stdout
+ffmpeg -y -v error -i $IN/a51.wav -c:a tta -bitexact o.tta; ffmpeg -v error -i o.tta -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.tta -f md5 -
+
+@r5-tta-48k [audio] stdout
+ffmpeg -y -v error -i $IN/a48.wav -c:a tta -bitexact o.tta; ffmpeg -v error -i o.tta -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.tta -f md5 -
+
+@r5-tta-8k [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -ar 8000 -ac 1 -c:a tta -bitexact o.tta; ffmpeg -v error -i o.tta -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.tta -f md5 -
+
+@r5-tta-noise [audio] stdout
+ffmpeg -y -v error -f lavfi -i anoisesrc=d=2:a=1:seed=3 -c:a tta -bitexact o.tta; ffmpeg -v error -i o.tta -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.tta -f md5 -
+
+@r5-tta-file [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav -bitexact -metadata title=hi -metadata artist=me o.tta; od -An -tx1 -N 46 o.tta; tail -c 100 o.tta | od -An -tx1; ffprobe -v error -show_entries format_tags:format=format_name,duration:stream=codec_name,sample_fmt,channels,duration_ts,bits_per_raw_sample -of csv=p=0 o.tta
+
+@r5-tta-ss [trim] stdout
+ffmpeg -y -v error -i $IN/audio.wav o.tta; ffmpeg -v error -ss 2.3 -i o.tta -t 1 -f md5 -; ffmpeg -v error -ss 2.3 -i o.tta -c copy -f framecrc - | grep -v '^#software'
+
+@r5-tta-cut [audio] stdout
+ffmpeg -y -v error -i $IN/audio.wav a.tta; head -c 100000 a.tta > t.tta; ffmpeg -v quiet -i t.tta -f md5 -

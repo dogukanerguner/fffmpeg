@@ -1,4 +1,4 @@
-//! `psnr` and `ssim`: two inputs (main, reference); main frames pass through untouched
+//! `psnr`, `ssim` and `identity`: two inputs (main, reference); main frames pass through untouched
 //! while per-frame statistics are collected. The summary line is printed at the end.
 use crate::common::{check_frame, check_known, normalize_planes, opt, planar8};
 use crate::metrics;
@@ -14,6 +14,18 @@ use std::io::Write;
 pub enum Metric {
     Psnr,
     Ssim,
+    /// Share of the samples that are the same.
+    Identity,
+}
+
+impl Metric {
+    fn name(self) -> &'static str {
+        match self {
+            Metric::Psnr => "psnr",
+            Metric::Ssim => "ssim",
+            Metric::Identity => "identity",
+        }
+    }
 }
 
 /// (label, plane index) of every component in ffmpeg's print order.
@@ -36,6 +48,19 @@ fn components(fmt: PixelFormat, upper: bool) -> Vec<(char, usize)> {
     }
 }
 
+/// The share of samples of a plane that are the same in both pictures.
+fn same_samples(a: &VideoFrame, b: &VideoFrame, plane: usize) -> f64 {
+    let (w, h) = crate::common::plane_dims(a.format, plane, a.width, a.height);
+    let (Some(p), Some(q)) = (a.planes.get(plane), b.planes.get(plane)) else { return 0.0 };
+    let same: usize = (0..h)
+        .map(|y| {
+            let (r, s) = (&p.data[y * p.stride..][..w], &q.data[y * q.stride..][..w]);
+            r.iter().zip(s).filter(|(x, y)| x == y).count()
+        })
+        .sum();
+    same as f64 / (w * h).max(1) as f64
+}
+
 /// Accumulated results of a `psnr` / `ssim` run.
 #[derive(Clone, Debug, Default)]
 pub struct CompareStats {
@@ -45,7 +70,7 @@ pub struct CompareStats {
     pub sum: [f64; 4],
     /// psnr: Σ of the per-frame average MSE. ssim: Σ of the per-frame "All".
     pub sum_all: f64,
-    /// psnr only: lowest / highest per-frame average MSE.
+    /// Lowest / highest per-frame average MSE (psnr) or share (identity).
     pub min_mse: f64,
     pub max_mse: f64,
 }
@@ -96,12 +121,10 @@ pub struct Compare {
 
 impl Compare {
     pub fn new(metric: Metric, o: &Options) -> Result<Compare> {
-        let name = if metric == Metric::Psnr { "psnr" } else { "ssim" };
-        check_known(
-            name,
-            o,
-            &["stats_file", "f", "stats_version", "output_max", "eof_action", "shortest", "repeatlast", "ts_sync_mode"],
-        )?;
+        let name = metric.name();
+        let known =
+            ["stats_file", "f", "stats_version", "output_max", "eof_action", "shortest", "repeatlast", "ts_sync_mode"];
+        check_known(name, o, if metric == Metric::Identity { &known[4..] } else { &known })?;
         Ok(Compare {
             metric,
             comps: Vec::new(),
@@ -185,6 +208,20 @@ impl Compare {
                 meta_set(&mut main.metadata, "lavfi.ssim.dB", Self::meta_num(s.all_db()));
                 line.push_str(&format!("All:{:.6} ({:.6})", s.all, s.all_db()));
                 self.stats.sum_all += s.all;
+            }
+            Metric::Identity => {
+                let mut all = 0.0;
+                for &(c, pl) in &self.comps {
+                    let v = same_samples(main, reference, pl);
+                    all += v;
+                    self.stats.sum[pl] += v;
+                    meta_set(&mut main.metadata, &format!("lavfi.identity.identity.{c}"), Self::meta_num(v));
+                }
+                all /= self.comps.len().max(1) as f64;
+                meta_set(&mut main.metadata, "lavfi.identity.identity_avg", Self::meta_num(all));
+                self.stats.sum_all += all;
+                self.stats.min_mse = self.stats.min_mse.min(all);
+                self.stats.max_mse = self.stats.max_mse.max(all);
             }
         }
         self.stats.frames = n;
@@ -276,6 +313,13 @@ impl Compare {
                 }
                 line.push_str(&format!("All:{:.6} ({:.6})", s.sum_all / n, metrics::ssim_db(s.sum_all, n)));
             }
+            Metric::Identity => {
+                line.push_str("identity ");
+                for &(c, pl) in &self.comps {
+                    line.push_str(&format!("{c}:{:.6} ", s.sum[pl] / n));
+                }
+                line.push_str(&format!("average:{:.6} min:{:.6} max:{:.6}", s.sum_all / n, s.min_mse, s.max_mse));
+            }
         }
         Some(line)
     }
@@ -290,7 +334,7 @@ impl Compare {
             }
             self.stats_file = None;
             if let Some(s) = self.summary() {
-                let name = if self.metric == Metric::Psnr { "psnr" } else { "ssim" };
+                let name = self.metric.name();
                 fffmpeg_core::flog::info(name, &s);
             }
         }
@@ -329,7 +373,7 @@ impl Filter for Compare {
             }
         }
         if a.time_base != b.time_base {
-            let name = if self.metric == Metric::Psnr { "psnr" } else { "ssim" };
+            let name = self.metric.name();
             fffmpeg_core::flog::warning(
                 name,
                 &format!(
@@ -338,7 +382,7 @@ impl Filter for Compare {
                 ),
             );
         }
-        self.comps = components(a.pix_fmt, self.metric == Metric::Ssim);
+        self.comps = components(a.pix_fmt, self.metric != Metric::Psnr);
         if let Some(path) = &self.stats_path {
             self.stats_file = Some(if path == "-" {
                 Box::new(std::io::stdout())
@@ -360,7 +404,7 @@ impl Filter for Compare {
         check_frame(&f, Some(&planar8()))?;
         normalize_planes(&mut f);
         if self.comps.is_empty() {
-            self.comps = components(f.format, self.metric == Metric::Ssim);
+            self.comps = components(f.format, self.metric != Metric::Psnr);
         }
         if pad == 0 {
             self.main.push_back(f);
@@ -389,6 +433,10 @@ impl Filter for Compare {
 
 pub fn make_psnr(o: &Options) -> Result<Box<dyn Filter>> {
     Ok(Box::new(Compare::new(Metric::Psnr, o)?))
+}
+
+pub fn make_identity(o: &Options) -> Result<Box<dyn Filter>> {
+    Ok(Box::new(Compare::new(Metric::Identity, o)?))
 }
 
 pub fn make_ssim(o: &Options) -> Result<Box<dyn Filter>> {
@@ -460,6 +508,23 @@ mod tests {
         assert_eq!(c.summary().unwrap(), "PSNR y:inf u:inf v:inf average:inf min:inf max:inf");
         let (c, _) = drive(Metric::Ssim, "", &a, &a);
         assert_eq!(c.summary().unwrap(), "SSIM Y:1.000000 (inf) U:1.000000 (inf) V:1.000000 (inf) All:1.000000 (inf)");
+    }
+
+    #[test]
+    fn identity_counts_equal_samples() {
+        let a = clip(PixelFormat::Yuv420p, 32, 32, 2);
+        let mut b = a.clone();
+        // a quarter of the luma samples of the first picture changes
+        let stride = b[0].planes[0].stride;
+        for y in 0..8 {
+            b[0].planes[0].data[y * stride..][..32].iter_mut().for_each(|v| *v ^= 1);
+        }
+        let (c, _) = drive(Metric::Identity, "", &a, &b);
+        assert_eq!(
+            c.summary().unwrap(),
+            "identity Y:0.875000 U:1.000000 V:1.000000 average:0.958333 min:0.916667 max:1.000000"
+        );
+        assert!(registry().make_filter("identity", "stats_file=x").is_err());
     }
 
     #[test]

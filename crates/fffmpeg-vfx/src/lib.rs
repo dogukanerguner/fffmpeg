@@ -26,6 +26,7 @@ pub mod palette;
 pub mod cadence;
 pub mod delogo;
 pub mod detect;
+mod measure;
 pub mod extra;
 pub mod lut3d;
 pub mod restore;
@@ -55,6 +56,7 @@ pub fn register(reg: &mut Registry) {
     cadence::register(reg);
     delogo::register(reg);
     detect::register(reg);
+    measure::register(reg);
     extra::register(reg);
     lut3d::register(reg);
     restore::register(reg);
