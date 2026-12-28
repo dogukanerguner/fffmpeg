@@ -1,5 +1,6 @@
 //! RTMP URLs and options, with ffmpeg's names and meanings.
 use super::amf::Amf;
+use crate::link::LinkOptions;
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::{Error, Options, Result};
 use std::time::Duration;
@@ -75,6 +76,17 @@ pub struct RtmpOptions {
     pub fourccs: Vec<String>,
     /// For the TLS configuration.
     pub tls: Options,
+}
+
+impl RtmpOptions {
+    pub fn link(&self) -> LinkOptions {
+        LinkOptions {
+            rw_timeout: self.rw_timeout,
+            listen_timeout: self.listen_timeout,
+            tcp_nodelay: self.tcp_nodelay,
+            tls: self.tls.clone(),
+        }
+    }
 }
 
 fn bad(what: impl std::fmt::Display) -> Error {

@@ -118,7 +118,7 @@ enum DecBackend {
     Multi(Box<OpusMSDecoder>),
 }
 
-/// The packet decoder: interleaved output in Vorbis order made planar in native order,
+/// The packet decoder: its output in Vorbis order made planar in native order,
 /// with the gain of the header.
 struct OpusKernel {
     backend: DecBackend,
@@ -129,22 +129,29 @@ struct OpusKernel {
 }
 
 impl Kernel for OpusKernel {
-    fn decode(&mut self, data: &[u8]) -> Result<Pcm> {
-        let n = match &mut self.backend {
-            DecBackend::Single(d) => d.decode(data, MAX_FRAME, &mut self.pcm),
-            DecBackend::Multi(d) => d.decode(data, MAX_FRAME, &mut self.pcm),
-        }
-        .map_err(codec_error)?;
+    fn decode(&mut self, data: &[u8], reuse: Pcm) -> Result<Pcm> {
         let ch = self.channels;
-        let pcm = &self.pcm[..n.min(MAX_FRAME) * ch];
         let gain = self.gain;
-        let mut planes: Pcm = vec![Vec::new(); ch];
-        if ch == 2 {
-            planes[0] = pcm.chunks_exact(2).map(|s| s[0] * gain).collect();
-            planes[1] = pcm.chunks_exact(2).map(|s| s[1] * gain).collect();
-        } else {
-            for (i, &native) in VORBIS_TO_NATIVE[ch].iter().enumerate() {
-                planes[native] = pcm.chunks_exact(ch).map(|s| s[i] * gain).collect();
+        let mut planes = reuse;
+        planes.resize_with(ch, Vec::new);
+        match &mut self.backend {
+            DecBackend::Single(d) => {
+                let n = d.decode(data, MAX_FRAME, &mut self.pcm).map_err(codec_error)?;
+                let pcm = &self.pcm[..n.min(MAX_FRAME) * ch];
+                planes.iter_mut().for_each(Vec::clear);
+                if ch == 2 {
+                    planes[0].extend(pcm.chunks_exact(2).map(|s| s[0] * gain));
+                    planes[1].extend(pcm.chunks_exact(2).map(|s| s[1] * gain));
+                } else {
+                    planes[0].extend(pcm.iter().map(|s| s * gain));
+                }
+            }
+            DecBackend::Multi(d) => {
+                d.decode_planar(data, MAX_FRAME, gain, &mut planes).map_err(codec_error)?;
+                let mut coded = std::mem::replace(&mut planes, vec![Vec::new(); ch]);
+                for (plane, &native) in coded.iter_mut().zip(VORBIS_TO_NATIVE[ch]) {
+                    planes[native] = std::mem::take(plane);
+                }
             }
         }
         Ok(planes)
@@ -204,7 +211,8 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
         } else {
             DecBackend::Multi(Box::new(OpusMSDecoder::new(rate, channels, 1).map_err(init_error)?))
         };
-        Ok(OpusKernel { backend, channels, gain, pcm: vec![0.0; MAX_FRAME * channels] })
+        let pcm = vec![0.0; if head.mapping_family == 0 { MAX_FRAME * channels } else { 0 }];
+        Ok(OpusKernel { backend, channels, gain, pcm })
     };
     let out = DecoderOutput::new(params.initial_padding);
     Ok(Box::new(ParallelDecoder::new(make, channels, out, thread_budget(opts))?))

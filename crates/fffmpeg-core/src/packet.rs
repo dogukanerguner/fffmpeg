@@ -10,6 +10,11 @@ use crate::sample::SampleFormat;
 pub struct Packet {
     pub stream_index: usize,
     pub data: Vec<u8>,
+    /// Raw pictures on their way from or to a file: the planes after the first, which
+    /// then is all that `data` holds. Empty but between demuxers that were asked for it
+    /// ([`crate::Demuxer::split_planes`]) and the decoder, and between the raw video encoder
+    /// with the option `split` and the raw video muxers.
+    pub rest: Vec<Vec<u8>>,
     /// Presentation timestamp in `time_base` units.
     pub pts: Option<i64>,
     /// Decode timestamp in `time_base` units.
@@ -38,6 +43,10 @@ pub struct Packet {
 impl Packet {
     pub fn new(stream_index: usize, data: Vec<u8>) -> Packet {
         Packet { stream_index, data, time_base: Rational::MICROS, ..Default::default() }
+    }
+    /// The bytes of the payload.
+    pub fn size(&self) -> usize {
+        self.data.len() + self.rest.iter().map(Vec::len).sum::<usize>()
     }
     /// Rescale all timestamps to a new time base.
     pub fn rescale_ts(&mut self, to: Rational) {

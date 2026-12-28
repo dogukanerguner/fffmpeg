@@ -2,10 +2,11 @@
 //! with a stream key, which travels wrapped in a key made from the passphrase. Or AES-GCM,
 //! which also notices changes on the way: the drafts name only its numbers and the 16 bytes
 //! of the tag, the rest (nonce, associated data) was found by looking at packets of libsrt.
-use super::packet::{words, HEADER};
+use super::packet::{seq_diff, words, HEADER};
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::{Aes128, Aes192, Aes256};
 use ghash::{universal_hash::UniversalHash, GHash};
+use std::collections::VecDeque;
 
 /// What AES-GCM adds to a payload.
 pub const TAG: usize = 16;
@@ -164,6 +165,9 @@ pub enum KeyError {
 #[derive(Clone, Default)]
 pub struct Keys {
     slots: [Option<Key>; 2],
+    /// Of a receiver: every key with its flag and the packet after which it counts (see
+    /// `read_next`), when there was more than the first.
+    history: VecDeque<(u8, Option<u32>, Key)>,
     /// The flag of the key that encrypts: 1 even, 2 odd.
     pub active: u8,
     /// AES-GCM instead of the counter mode.
@@ -171,11 +175,13 @@ pub struct Keys {
 }
 
 const KM_HEADER: usize = 16;
+/// So many keys are remembered.
+const HISTORY: usize = 64;
 
 impl Keys {
     /// A new even key of `len` bytes.
     pub fn generate(len: usize, gcm: bool) -> std::io::Result<Keys> {
-        let mut keys = Keys { slots: [None, None], active: 1, gcm };
+        let mut keys = Keys { active: 1, gcm, ..Keys::default() };
         keys.renew(1, len, random()?)?;
         Ok(keys)
     }
@@ -252,6 +258,34 @@ impl Keys {
         Ok(())
     }
 
+    /// A message with a further key while packets come in; `last`: the last packets that came
+    /// with either key. The new key takes the place of an older one, but packets with that may
+    /// still be missing, or not handed out: not every sender waits for them. The keys take
+    /// turns, so a packet with the other key lies between those of the old one and of the new.
+    pub fn read_next(&mut self, message: &[u8], passphrase: &str, last: [Option<u32>; 2]) -> Result<(), KeyError> {
+        let old = self.slots.clone();
+        self.read(message, passphrase)?;
+        for (i, (old, new)) in old.into_iter().zip(&self.slots).enumerate() {
+            let Some(new) = new else { continue };
+            let flag = i as u8 + 1;
+            if old.as_ref().is_some_and(|k| k.raw == new.raw && k.salt == new.salt) {
+                continue;
+            }
+            let mut turn = None;
+            if let Some(old) = old {
+                turn = last[1 - i].or(last[i]);
+                if !self.history.iter().any(|k| k.0 == flag) {
+                    self.history.push_back((flag, None, old));
+                }
+            }
+            self.history.push_back((flag, turn, new.clone()));
+        }
+        while self.history.len() > HISTORY {
+            self.history.pop_front();
+        }
+        Ok(())
+    }
+
     /// The length of the keys in bytes.
     pub fn key_len(&self) -> usize {
         self.slots.iter().flatten().next().map_or(0, |k| k.raw.len())
@@ -270,7 +304,9 @@ impl Keys {
 
     /// Decrypt a payload. False: there is no such key, or the packet was changed on its way.
     pub fn open(&self, flag: u8, seq: u32, header: &[u8], payload: &mut Vec<u8>) -> bool {
-        let Some(key) = self.key(flag) else { return false };
+        let counts = |k: &&(u8, Option<u32>, Key)| k.0 == flag && k.1.is_none_or(|turn| seq_diff(seq, turn) > 0);
+        let known = self.history.iter().rev().find(counts).map(|k| &k.2);
+        let Some(key) = known.or(self.key(flag)) else { return false };
         if self.gcm {
             let Some(len) = payload.len().checked_sub(TAG) else { return false };
             let tag = key.tag(seq, header, &payload[..len]);

@@ -2,15 +2,28 @@ name: RTMP servers
 
 # Publishes to and pulls from real servers in containers: MediaMTX, nginx-rtmp and SRS over
 # RTMP, MediaMTX and SRS over SRT; and SRT against ffmpeg with libsrt, also with packet loss.
+# RTSP is pulled from MediaMTX, GStreamer, live555 and a relay of packets that ffmpeg made.
 on:
   workflow_dispatch:
     inputs:
+      protocols:
+        description: "Which protocols, as a JSON list (Linux)"
+        required: false
+        default: '["rtmp", "srt", "rtsp"]'
       srt_parts:
         description: "Only these parts of the SRT checks: ffmpeg, rendezvous, mediamtx, srs (empty = all)"
         required: false
         default: ""
+      stress:
+        description: "Only the stress test on Windows, for so many minutes"
+        required: false
+        default: ""
+      stress_refs:
+        description: "Commits for the stress test, as a JSON list (default: this one)"
+        required: false
+        default: '[""]'
   pull_request:
-    paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "crates/fffmpeg-net/src/srt/**", "scripts/rtmp-servers.sh", "scripts/srt-servers.sh", "scripts/srt-wire.py", ".github/workflows/rtmp.yml"]
+    paths: ["crates/fffmpeg-net/src/rtmp/**", "crates/fffmpeg-formats/src/flv.rs", "crates/fffmpeg-net/src/srt/**", "crates/fffmpeg-net/src/rtsp/**", "crates/fffmpeg-net/src/link.rs", "scripts/rtmp-servers.sh", "scripts/rtsp-*", "scripts/srt-servers.sh", "scripts/srt-wire.py", ".github/workflows/rtmp.yml"]
 
 concurrency:
   group: rtmp-${{ github.ref }}
@@ -24,10 +37,11 @@ env:
 
 jobs:
   servers:
+    if: ${{ !inputs.stress }}
     strategy:
       fail-fast: false
       matrix:
-        protocol: [rtmp, srt]
+        protocol: ${{ fromJSON(inputs.protocols || '["rtmp", "srt", "rtsp"]') }}
     name: ${{ matrix.protocol }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -38,6 +52,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg srt-tools
+      - if: matrix.protocol == 'rtsp'
+        run: sudo apt-get install -y python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
       - run: cargo build --release -p fffmpeg --bin fffmpeg
       - name: Servers
         run: |
@@ -49,6 +65,7 @@ jobs:
 
   # The runner has no ffmpeg of its own, and the tests against it are skipped in ci.yml.
   windows:
+    if: ${{ !inputs.stress && contains(inputs.protocols || 'srt', 'srt') }}
     name: srt on Windows
     runs-on: windows-latest
     timeout-minutes: 40
@@ -73,3 +90,45 @@ jobs:
           bad=0
           for i in 1 2 3 4 5; do cargo test --release -p fffmpeg-net --test srt || bad=1; done
           exit $bad
+
+  # Looks for rare crashes; never red, the log has the findings (WAIT, FAILED, ROUNDS, DUMP).
+  windows-stress:
+    if: ${{ inputs.stress }}
+    name: stress on Windows (${{ matrix.ref || 'this commit' }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ${{ fromJSON(inputs.stress_refs || '[""]') }}
+    env:
+      # As in a release, where the crash of December 2026 was seen, but with symbols.
+      CARGO_PROFILE_RELEASE_LTO: "fat"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+      CARGO_PROFILE_RELEASE_DEBUG: "1"
+      CARGO_PROFILE_RELEASE_STRIP: "none"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          path: code
+      - uses: dtolnay/rust-toolchain@stable
+      - name: What timeouts do to buffers
+        run: cargo run --release -p fffmpeg-net --example waits 120 || true
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+      - name: Stress
+        working-directory: code
+        run: bash ../scripts/windows-stress.sh "${{ inputs.stress }}" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dumps-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/dumps
+          if-no-files-found: ignore
+          retention-days: 5

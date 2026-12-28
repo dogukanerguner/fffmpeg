@@ -22,6 +22,7 @@
 
 mod apng;
 mod bmp;
+mod deflate;
 mod gif;
 mod image2;
 mod pipe;

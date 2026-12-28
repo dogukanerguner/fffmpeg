@@ -71,6 +71,82 @@ struct Dsp {
     work: [[f32; 64]; 6],
 }
 
+impl Dsp {
+    fn new() -> Dsp {
+        Dsp { fft: Fft::new(32), dct: Mdct::new(64), work: [[0.0; 64]; 6] }
+    }
+}
+
+/// The 64 band synthesis QMF of one channel. A time slot depends on itself and on the
+/// `SYN_SLOTS - 1` slots before it, on nothing else.
+struct Synthesis {
+    v: Vec<f32>,
+    v_off: usize,
+}
+
+/// Time slots the window of the synthesis filterbank spans.
+const SYN_SLOTS: usize = 10;
+
+impl Synthesis {
+    fn new() -> Synthesis {
+        Synthesis { v: vec![0.0; SYN_BUF], v_off: SYN_BUF - (1280 - 128) }
+    }
+
+    /// Take in one time slot.
+    #[inline(always)]
+    fn feed(&mut self, x: &QmfFrame, slot: usize, dsp: &mut Dsp) {
+        const SCALE: f32 = 1.0 / (64.0 * PCM_SCALE);
+        let [alt, c, d, ..] = &mut dsp.work;
+        if self.v_off < 128 {
+            self.v.copy_within(0..1280 - 128, SYN_BUF - (1280 - 128));
+            self.v_off = SYN_BUF - (1280 - 128) - 128;
+        } else {
+            self.v_off -= 128;
+        }
+        let (x_re, x_im) = (&x.re[slot], &x.im[slot]);
+        for k in (0..64).step_by(2) {
+            alt[k] = x_im[k];
+            alt[k + 1] = -x_im[k + 1];
+        }
+        // C = DCT-IV(Re X), S[n] = DCT-IV(alternated Im X)[63 - n]
+        dsp.dct.dct4(x_re, c, SCALE);
+        dsp.dct.dct4(alt, d, SCALE);
+        let (lo, hi) = self.v[self.v_off..self.v_off + 128].split_at_mut(64);
+        for n in 0..64 {
+            let s = d[63 - n];
+            lo[n] = s - c[n];
+            hi[63 - n] = s + c[n];
+        }
+    }
+
+    /// Bring the filter into the state it has after the frame `x`.
+    fn prime(&mut self, x: &QmfFrame, dsp: &mut Dsp) {
+        for slot in SLOTS - (SYN_SLOTS - 1)..SLOTS {
+            self.feed(x, slot, dsp);
+        }
+    }
+
+    /// 2048 samples from one frame.
+    fn run(&mut self, x: &QmfFrame, out: &mut [f32], dsp: &mut Dsp) {
+        let t = qmf_tables();
+        for slot in 0..SLOTS {
+            self.feed(x, slot, dsp);
+            let v = &self.v[self.v_off..self.v_off + 1280];
+            let o: &mut [f32; 64] = (&mut out[64 * slot..64 * slot + 64]).try_into().unwrap();
+            let mut acc = [0.0f32; 64];
+            for n in 0..5 {
+                let a: &[f32; 64] = v[256 * n..256 * n + 64].try_into().unwrap();
+                let b: &[f32; 64] = v[256 * n + 192..256 * n + 256].try_into().unwrap();
+                let (wa, wb) = (&t.syn_win[2 * n], &t.syn_win[2 * n + 1]);
+                for k in 0..64 {
+                    acc[k] += a[k] * wa[k] + b[k] * wb[k];
+                }
+            }
+            *o = acc;
+        }
+    }
+}
+
 /// Signal state of one channel.
 struct Channel {
     /// Input delay line: the last 288 samples, then the frame.
@@ -87,8 +163,7 @@ struct Channel {
     /// Gain and noise level history for the smoothing filter.
     g_temp: Vec<[f32; MAX_M]>,
     q_temp: Vec<[f32; MAX_M]>,
-    v: Vec<f32>,
-    v_off: usize,
+    syn: Synthesis,
     x: Box<QmfFrame>,
 }
 
@@ -104,8 +179,7 @@ impl Channel {
             y_tail_im: [[0.0; 64]; 6],
             g_temp: vec![[0.0; MAX_M]; 42],
             q_temp: vec![[0.0; MAX_M]; 42],
-            v: vec![0.0; SYN_BUF],
-            v_off: SYN_BUF - (1280 - 128),
+            syn: Synthesis::new(),
             x: QmfFrame::new(),
         }
     }
@@ -155,45 +229,7 @@ impl Channel {
 
     /// 64 band synthesis QMF of `self.x` into 2048 samples.
     fn synthesis(&mut self, out: &mut [f32], dsp: &mut Dsp) {
-        let t = qmf_tables();
-        const SCALE: f32 = 1.0 / (64.0 * PCM_SCALE);
-        let [alt, c, d, ..] = &mut dsp.work;
-        for slot in 0..SLOTS {
-            if self.v_off < 128 {
-                self.v.copy_within(0..1280 - 128, SYN_BUF - (1280 - 128));
-                self.v_off = SYN_BUF - (1280 - 128) - 128;
-            } else {
-                self.v_off -= 128;
-            }
-            let (x_re, x_im) = (&self.x.re[slot], &self.x.im[slot]);
-            for k in (0..64).step_by(2) {
-                alt[k] = x_im[k];
-                alt[k + 1] = -x_im[k + 1];
-            }
-            // C = DCT-IV(Re X), S[n] = DCT-IV(alternated Im X)[63 - n]
-            dsp.dct.dct4(x_re, c, SCALE);
-            dsp.dct.dct4(alt, d, SCALE);
-            let v = &mut self.v[self.v_off..self.v_off + 1280];
-            {
-                let (lo, hi) = v[..128].split_at_mut(64);
-                for n in 0..64 {
-                    let s = d[63 - n];
-                    lo[n] = s - c[n];
-                    hi[63 - n] = s + c[n];
-                }
-            }
-            let o: &mut [f32; 64] = (&mut out[64 * slot..64 * slot + 64]).try_into().unwrap();
-            let mut acc = [0.0f32; 64];
-            for n in 0..5 {
-                let a: &[f32; 64] = v[256 * n..256 * n + 64].try_into().unwrap();
-                let b: &[f32; 64] = v[256 * n + 192..256 * n + 256].try_into().unwrap();
-                let (wa, wb) = (&t.syn_win[2 * n], &t.syn_win[2 * n + 1]);
-                for k in 0..64 {
-                    acc[k] += a[k] * wa[k] + b[k] * wb[k];
-                }
-            }
-            *o = acc;
-        }
+        self.syn.run(&self.x, out, dsp);
     }
 
     /// High frequency generation and envelope adjustment of one frame into `y`.
@@ -571,7 +607,7 @@ pub(crate) struct SbrSynth {
 impl SbrSynth {
     pub(crate) fn new() -> SbrSynth {
         SbrSynth {
-            dsp: Dsp { fft: Fft::new(32), dct: Mdct::new(64), work: [[0.0; 64]; 6] },
+            dsp: Dsp::new(),
             hf: Box::new(HfScratch {
                 xh_re: vec![[0.0; MAX_M]; 40],
                 xh_im: vec![[0.0; MAX_M]; 40],
@@ -668,55 +704,143 @@ pub(crate) struct StereoJob {
     top: usize,
 }
 
+/// The subband samples of the two channels of a frame.
+struct StereoFrame {
+    a: Box<QmfFrame>,
+    /// `None`: the same as the first channel, now and in all frames before.
+    b: Option<Box<QmfFrame>>,
+}
+
+/// The samples of the two channels of a frame.
+pub(crate) type StereoOut = [Vec<f32>; 2];
+
 /// The second part of [`SbrSynth::mono_to_stereo`]: the parametric stereo tool and the
 /// synthesis filterbanks of the two channels. One per stream, fed in stream order.
+///
+/// Only the tool has to see the frames one after the other. The filterbanks reach back
+/// less than a frame, so that groups of frames can go through them concurrently, each
+/// primed with the frame before it.
 pub(crate) struct StereoBack {
     dsp: Dsp,
-    ch: [Channel; 2],
+    syn: [Synthesis; 2],
     ps: Option<Box<PsSynth>>,
-    /// Both channels have had the same signal so far: the second one is a copy of the
-    /// first, and so would the state of its filterbank be.
+    /// The last frame.
+    last: Option<StereoFrame>,
+    /// `syn` is not in the state after `last`.
+    stale: bool,
+    /// Both channels have had the same signal so far.
     twin: bool,
 }
+
+/// Frames per task of [`StereoBack::finish_all`].
+const STEREO_GROUP: usize = 16;
 
 impl StereoBack {
     pub(crate) fn new() -> StereoBack {
         StereoBack {
-            dsp: Dsp { fft: Fft::new(32), dct: Mdct::new(64), work: [[0.0; 64]; 6] },
-            ch: [Channel::new(), Channel::new()],
+            dsp: Dsp::new(),
+            syn: [Synthesis::new(), Synthesis::new()],
             ps: None,
+            last: None,
+            stale: false,
             twin: true,
         }
     }
 
-    /// Two channels of 2048 samples from one frame.
-    pub(crate) fn finish(&mut self, job: StereoJob, out: [&mut [f32]; 2]) {
-        let [a, b] = &mut self.ch;
-        let [out_a, out_b] = out;
-        a.x = job.x;
-        match (&job.ps, &job.low) {
+    /// The parametric stereo tool.
+    fn upmix(&mut self, job: StereoJob) -> StereoFrame {
+        let mut a = job.x;
+        let b = match (&job.ps, &job.low) {
             (Some(ps), Some(low)) => {
-                if self.twin {
-                    // the filterbank of the second channel catches up
-                    b.v.copy_from_slice(&a.v);
-                    b.v_off = a.v_off;
-                    self.twin = false;
-                }
+                self.twin = false;
+                let mut b = QmfFrame::new();
                 let synth = self.ps.get_or_insert_with(|| Box::new(PsSynth::new()));
-                synth.apply(ps, low, &mut a.x, &mut b.x, job.top);
+                synth.apply(ps, low, &mut a, &mut b, job.top);
+                Some(b)
             }
-            _ if self.twin => {
-                a.synthesis(out_a, &mut self.dsp);
-                out_b.copy_from_slice(out_a);
-                return;
+            _ if self.twin => None,
+            _ => Some(Box::new(QmfFrame { re: a.re, im: a.im })),
+        };
+        StereoFrame { a, b }
+    }
+
+    /// Two channels of 2048 samples from one frame.
+    pub(crate) fn finish(&mut self, job: StereoJob, out: &mut StereoOut) {
+        let was_twin = self.twin;
+        let frame = self.upmix(job);
+        let [syn_a, syn_b] = &mut self.syn;
+        if let Some(last) = &self.last {
+            if self.stale {
+                syn_a.prime(&last.a, &mut self.dsp);
             }
-            _ => {
-                b.x.re = a.x.re;
-                b.x.im = a.x.im;
+            if frame.b.is_some() && (self.stale || was_twin) {
+                syn_b.prime(last.b.as_ref().unwrap_or(&last.a), &mut self.dsp);
             }
         }
-        a.synthesis(out_a, &mut self.dsp);
-        b.synthesis(out_b, &mut self.dsp);
+        self.stale = false;
+        let [out_a, out_b] = out;
+        syn_a.run(&frame.a, out_a, &mut self.dsp);
+        match &frame.b {
+            Some(b) => syn_b.run(b, out_b, &mut self.dsp),
+            None => out_b.copy_from_slice(out_a),
+        }
+        self.last = Some(frame);
+    }
+
+    /// [`StereoBack::finish`] for many frames, on all cores.
+    pub(crate) fn finish_all(&mut self, jobs: Vec<StereoJob>) -> Vec<StereoOut> {
+        let mut out: Vec<StereoOut> = Vec::new();
+        out.resize_with(jobs.len(), Default::default);
+        let mut jobs = jobs.into_iter();
+        rayon::in_place_scope(|s| {
+            for out in out.chunks_mut(STEREO_GROUP) {
+                let last = self.last.take();
+                let frames: Vec<StereoFrame> = jobs.by_ref().take(out.len()).map(|j| self.upmix(j)).collect();
+                self.last = frames.last().map(StereoFrame::copy);
+                s.spawn(move |_| synthesize_group(last, &frames, out));
+            }
+        });
+        self.stale = true;
+        out
+    }
+}
+
+impl StereoFrame {
+    fn copy(&self) -> StereoFrame {
+        let copy = |x: &QmfFrame| Box::new(QmfFrame { re: x.re, im: x.im });
+        StereoFrame { a: copy(&self.a), b: self.b.as_deref().map(copy) }
+    }
+}
+
+/// The filterbanks over consecutive frames that follow the frame `last`.
+fn synthesize_group(last: Option<StereoFrame>, frames: &[StereoFrame], out: &mut [StereoOut]) {
+    let mut dsp = Dsp::new();
+    let mut syn = Synthesis::new();
+    if let Some(last) = &last {
+        syn.prime(&last.a, &mut dsp);
+    }
+    for (f, o) in frames.iter().zip(out.iter_mut()) {
+        o[0] = vec![0.0; 64 * SLOTS];
+        syn.run(&f.a, &mut o[0], &mut dsp);
+    }
+    // the second channel, from the first frame on in which it is one of its own
+    let mut before = last.as_ref();
+    let mut syn: Option<Synthesis> = None;
+    for (f, o) in frames.iter().zip(out.iter_mut()) {
+        let Some(b) = &f.b else {
+            o[1] = o[0].clone();
+            before = Some(f);
+            continue;
+        };
+        let syn = syn.get_or_insert_with(|| {
+            let mut syn = Synthesis::new();
+            if let Some(p) = before {
+                syn.prime(p.b.as_ref().unwrap_or(&p.a), &mut dsp);
+            }
+            syn
+        });
+        o[1] = vec![0.0; 64 * SLOTS];
+        syn.run(b, &mut o[1], &mut dsp);
     }
 }
 

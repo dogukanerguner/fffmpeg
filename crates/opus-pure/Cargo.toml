@@ -1,0 +1,15 @@
+[package]
+name = "opus-pure"
+version = "0.2.7"
+edition = "2024"
+rust-version = "1.88.0"
+description = "Opus codec: opus-pure 0.2.7 with faster kernels (see README.md)"
+license = "BSD-3-Clause"
+repository = "https://github.com/stephenberry/opus-pure"
+publish = false
+
+[features]
+probe = []
+
+[lib]
+bench = false

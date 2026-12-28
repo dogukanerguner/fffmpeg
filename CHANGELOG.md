@@ -12,6 +12,30 @@
   five such clips with `medium`, from 5 % fewer to 2 % more.
 - `-tune ssim` with `libfffh264`: CRF is on libx264's scale (it came out 0.4 dB lower on average).
 - `scripts/bench.py --encoder --only slower,veryslow` times the slowest presets, too.
+- **`rtsp://` and `rtsps://` input**, in pure Rust: H.264, H.265, AAC, Opus and G.711 over UDP or TCP, with
+  authentication, reordering and the sender's clock.
+- `srt://` as receiver decrypts every packet with the key of its time, for senders that change keys too early on a bad
+  network (0.5.0 and libsrt with a small `kmrefreshrate`).
+- `rtmp://` and `udp://` on Windows no longer go on with a socket after a timed out call, which the system does not
+  allow.
+- Values of `password=`, `passwd=` and `pwd=` are masked in all output, as in the addresses of some cameras.
+- Opus 5.1 decoding on x86-64 needs about 30 % less CPU time, as much as ffmpeg 6.1 on four cores (in 0.5.1 1.35 to 1.5
+  times that of ffmpeg 8), and is 2.6 to 2.7 times as fast there (1.8 to 2.0 before); on one thread 1.15 to 1.2 times as
+  fast (0.8 before). On four cores it needs 53 to 56 MB, no more than ffmpeg (57 to 58).
+  WAV → Opus is 1.6 to 1.75 times as fast as ffmpeg with libopus there (1.35 to 1.45 before), with the same bitstream as
+  before. opus-pure is now part of the repository, with these changes (`crates/opus-pure`).
+- PNG files are compressed by a deflate encoder of our own: 2.2 to 2.5 times as fast as ffmpeg on synthetic pictures
+  (1.45 to 1.55 before), 2.1 to 2.2 times on camera pictures on x86-64 (1.7 before). Sizes change by −2 to +1 %.
+- GIF encoding on x86-64: 1.3 to 1.8 times as fast as ffmpeg (1.0 to 1.25 before), same files. `gblur` there needs 5 to
+  8 % less CPU time.
+- Linux on AArch64: `lut3d`, `drawbox` with transparency and `xfade` (`fade`, `dissolve`, `zoomin`) now give the bits of
+  ffmpeg as GCC builds it there. We rounded as Apple's compiler does (a fused multiply-add), which is right only on macOS.
+- HE-AAC v2 decoding uses more than one core for the synthesis: on four cores 1.8 to 2.05 times as fast as ffmpeg 6.1 on
+  x86-64 (1.5 to 1.7 before) and 2.8 to 2.95 times on AArch64 (2.1 to 2.2 before). It needs more CPU time for that, still
+  less than ffmpeg. One thread is as fast as before.
+- Raw video and y4m are read into the planes of the picture and written from them without a copy in between: `hstack` and
+  `vstack` need 7 to 29 % less CPU time, 720p → 1080p into a y4m file 5 to 14 % less, and that with 30 to 38 % less memory.
+- PNG encoding needs 70 to 76 MB for 1080p on four cores (97 to 100 before; ffmpeg 6.1: 113 to 259).
 
 ## 0.5.1 — 2026-12-28
 

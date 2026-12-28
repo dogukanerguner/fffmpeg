@@ -12,14 +12,14 @@ pub mod amf;
 mod auth;
 pub mod chunk;
 mod conn;
-mod link;
 mod options;
 mod session;
 
+use crate::link::context;
 use amf::Amf;
 use chunk::{csid, kind, Message};
 use conn::{Conn, Incoming};
-use fffmpeg_core::{Error, Input, Options, Output, Result};
+use fffmpeg_core::{Input, Options, Output, Result};
 pub use options::{parse_url, RtmpOptions, Target};
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -33,22 +33,13 @@ const POLL_EVERY: Duration = Duration::from_millis(20);
 const FLV_HEADER: usize = 9;
 const TAG_HEAD: usize = 11;
 
-/// Errors of this crate as I/O errors, for the inside of a reader or writer.
-fn to_io(e: Error) -> io::Error {
-    match e {
-        Error::Io(e) => e,
-        Error::InvalidArgument(m) => io::Error::new(io::ErrorKind::InvalidInput, m),
-        e => io::Error::other(e.to_string()),
-    }
-}
-
 fn named(o: &RtmpOptions, e: io::Error) -> io::Error {
     // a server may name the stream it does not want
     let e = match (o.target.playpath.as_str(), e.to_string()) {
         (key, text) if key.len() > 3 && text.contains(key) => io::Error::new(e.kind(), text.replace(key, "***")),
         _ => e,
     };
-    link::context(o.target.shown(), e)
+    context(o.target.shown(), e)
 }
 
 /// `rtmp://` / `rtmps://` output for [`fffmpeg_core::Output::create_with`].
