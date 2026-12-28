@@ -327,7 +327,8 @@ without gaps, and sound and picture as far apart as there.
 * H.264 with B pictures: MediaMTX and GStreamer as receivers move them about 0.13 s against the sound, although they
   leave here in step (`scripts/rtp-reports.py` reads that off the wire). MediaMTX does so with ffmpeg as the sender, too.
   `-bf 0` avoids it.
-* Not checked against another implementation: IPv6, redirections, tunnels through HTTPS, `-reconnect 1` over UDP.
+* Not checked against another implementation: IPv6, redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
+  SHA-256 authentication (only with the example of RFC 7616: MediaMTX asks for MD5).
 
 **Missing**: SRTP, serving players (RTSP output listens to nobody), seeking, MP4A-LATM and other payload formats. These
 are refused with an error or left out with a warning.
