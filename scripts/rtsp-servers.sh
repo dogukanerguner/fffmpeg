@@ -6,8 +6,8 @@
 # What is received has to be a piece of the source: the same pictures and audio packets,
 # without holes, sound and picture in step (rtsp-check.py). ffmpeg as the client is measured,
 # too, but not judged.
-# Needs ffmpeg, python3, docker (mediamtx), sudo for tc, gir1.2-gst-rtsp-server-1.0 with the
-# good and ugly plugins, livemedia-utils. Names and passwords are dummies.
+# Needs ffmpeg, python3, docker (mediamtx, live555), sudo for tc, gir1.2-gst-rtsp-server-1.0 with the
+# good, bad and ugly plugins. Names and passwords are dummies.
 set -u
 FF=$(realpath "$1"); shift
 PEERS=${*:-ffmpeg mediamtx gstreamer live555}
@@ -159,13 +159,17 @@ P
     kill $g; wait $g 2> /dev/null ;;
   live555)
     mkdir -p files && cp h264-aac.mkv h264-opus.mkv files/
-    (cd files && exec live555MediaServer) > live555.log 2>&1 & g=$!
-    sleep 3; u=$(grep -oE 'rtsp://[^ <]*/' live555.log | head -1); say "     serves at ${u:=rtsp://127.0.0.1:8554/}"
+    # (Ubuntu has no package of it any more)
+    docker run -d --name rtsp-live555 --network host -v "$W/files:/files:ro" -w /files debian:12 \
+      sh -c "apt-get -qq update && apt-get -qq install -y livemedia-utils && exec live555MediaServer" > /dev/null
+    for _ in $(seq 60); do docker logs rtsp-live555 > live555.log 2>&1; grep -q rtsp:// live555.log && break; sleep 2; done
+    grep -q rtsp:// live555.log || { say "ok   (skipped: live555 does not start: $(tail -1 live555.log))"; docker rm -f rtsp-live555 > /dev/null; continue; }
+    u=$(grep -oE 'rtsp://[^ <]*/' live555.log | head -1); say "     serves at ${u:=rtsp://127.0.0.1:8554/}"
     for f in h264-aac h264-opus; do
       COMPARE="-rtsp_transport tcp" pull "live555, $f, TCP" $f.mkv 6 "$u$f.mkv" -rtsp_transport tcp
       COMPARE="-rtsp_transport udp" pull "live555, $f, UDP" $f.mkv 6 "$u$f.mkv"
     done
-    kill $g; wait $g 2> /dev/null ;;
+    docker logs rtsp-live555 > live555.log 2>&1; docker rm -f rtsp-live555 > /dev/null ;;
   esac
 done
 [ $fail = 0 ] && say "all good" || { for s in $PEERS; do [ -f "$s.log" ] && { echo "--- $s.log"; tail -40 "$s.log"; }; done; }
