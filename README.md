@@ -283,34 +283,64 @@ Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in all roles
 (`transtype=file`, `messageapi=0`), several callers for an input, and peers older than SRT 1.3. The first three are
 refused with an error.
 
-#### RTSP input
+#### RTSP and RTP
 
-`rtsp://` and `rtsps://`, the way cameras and media servers offer their streams, in pure Rust, written from the RFCs:
+`rtsp://` and `rtsps://`, the way cameras and media servers offer and take their streams, and RTP without a server,
+in pure Rust, written from the RFCs:
 
 ```sh
 fffmpeg -rtsp_transport tcp -i rtsp://user:password@camera/stream -c copy out.mp4
+fffmpeg -re -i in.mp4 -c copy -f rtsp rtsp://server:8554/live           # publish (ANNOUNCE, RECORD)
+fffmpeg -listen_timeout 60 -i rtsp://0.0.0.0:8554/live -c copy out.mp4  # wait for a publisher
+fffmpeg -re -i in.mp4 -map 0:v -c copy -f rtp rtp://host:5004 -map 0:a -c copy -f rtp rtp://host:5006 -sdp_file s.sdp
+fffmpeg -i s.sdp -c copy out.mp4
 ```
 
-* H.264, H.265, AAC, Opus and G.711 (A-law, µ-law). Streams of other kinds, such as a camera's metadata, are left out
-  with a warning.
+* H.264, H.265, AAC, Opus and G.711 (A-law, µ-law), both ways. Incoming streams of other kinds, such as a camera's
+  metadata, are left out with a warning; `-allowed_media_types video` leaves out the sound.
 * `-rtsp_transport udp`, `tcp` (through the control connection) or `udp+tcp`. Without it: UDP, and TCP if the server
-  refuses UDP or nothing arrives within 5 seconds; `-rtsp_flags prefer_tcp` turns that around. `rtsps://` always uses TCP.
+  refuses UDP or, for inputs, nothing arrives within 5 seconds; `-rtsp_flags prefer_tcp` turns that around. For inputs
+  also `udp_multicast`, and `http` / `https`: everything through an HTTP tunnel. `rtsps://` always uses TCP.
 * Datagrams are put in order; a missing one is waited for `max_delay` µs (default 100000) or until
   `reorder_queue_size` (500) wait behind it. A picture without all of its parts is left out. How much was lost is
   said with `-v verbose`.
-* Sound and picture are brought in step with the sender's clock (RTCP reports, `RTP-Info`).
-* Basic and Digest (MD5) authentication; passwords are not printed, and not sent on to another server after a
-  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`).
-* `timeout` / `rw_timeout` (µs; default: 15 seconds for connecting and answers, no limit for media), `buffer_size`,
-  `min_port` / `max_port`, `user_agent`.
+* Sound and picture are brought in step with the sender's clock (RTCP reports, `RTP-Info`), and what is sent has such
+  reports, also when each stream is an output of its own.
+* Basic and Digest (MD5, SHA-256) authentication; passwords are not printed, and not sent on to another server after a
+  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`). As a listener it asks for no password.
+* `timeout` / `rw_timeout` (µs; default: 15 seconds for connecting and answers, no limit for media; `stimeout`, the old
+  name, works too), `buffer_size`, `min_port` / `max_port`, `user_agent`, `pkt_size`; `-reconnect 1` for outputs as with
+  RTMP.
+* `rtp://` takes one stream per output, as in ffmpeg. The session description of all of them goes to the file of
+  `-sdp_file`, or to standard output. `ttl`, `rtcpport`, `localrtpport`, `localaddr`, `pkt_size` in the URL or as
+  options; `payload_type`, `ssrc`, `seq`, `rtpflags` (`skip_rtcp`, `h264_mode0`, `send_bye`). `-f rtp_mpegts` sends a
+  transport stream. An input `rtp://` works for what needs no description: G.711 and MPEG-TS.
+* `.sdp` inputs end with an error after 10 seconds of silence (`-listen_timeout` in seconds), or when the sender says
+  goodbye.
 
-Checked in CI (`scripts/rtsp-servers.sh`) against MediaMTX, GStreamer's RTSP server and live555, and with RTP packets
-made by ffmpeg, over UDP and TCP: H.264 with AAC and Opus and H.265 with Opus everywhere, A-law with MediaMTX and
-ffmpeg's packets. The pictures and audio packets are those of the source, and sound and picture are as far apart as
-with ffmpeg as the client. Not checked against another implementation: µ-law, IPv6, redirections.
+Checked in CI against other implementations, over UDP and TCP: that pictures and audio packets are those of the source,
+without gaps, and sound and picture as far apart as there.
 
-**Missing**: RTSP output, waiting for a sender (`-rtsp_flags listen`), multicast, tunnels through HTTP, SRTP, seeking,
-SHA-256 authentication, MP4A-LATM and other payload formats. These are refused with an error or left out with a warning.
+* Inputs (`scripts/rtsp-servers.sh`): MediaMTX, GStreamer's RTSP server, live555 and ffmpeg's packets.
+* `rtp://` with `.sdp` files (`scripts/rtp-servers.sh`), sending and receiving: ffmpeg and GStreamer. Publishing: to
+  MediaMTX (also `rtsps://`, with a password, over a restart with `-reconnect 1`) and to ffmpeg as the listener.
+  Listening: to ffmpeg and GStreamer's `rtspclientsink`. HTTP tunnel: GStreamer's server and live555. Multicast:
+  GStreamer's server and MediaMTX.
+* H.264 with B pictures: MediaMTX and GStreamer as receivers move them about 0.13 s against the sound, although they
+  leave here in step (`scripts/rtp-reports.py` reads that off the wire). MediaMTX does so with ffmpeg as the sender, too.
+  `-bf 0` avoids it.
+* Not checked against another implementation: IPv6, redirections, tunnels through HTTPS, `-reconnect 1` over UDP, and
+  SHA-256 authentication (only with the example of RFC 7616: MediaMTX asks for MD5).
+
+**Missing**: SRTP, serving players (RTSP output listens to nobody), seeking, MP4A-LATM and other payload formats. These
+are refused with an error or left out with a warning.
+
+#### Icecast output
+
+`-f mp3 icecast://source:password@host:8000/live.mp3`, and `ogg`, `adts` and other formats without a length:
+`content_type` (default: by the ending of the mountpoint, or `audio/mpeg`), `ice_name`, `ice_description`, `ice_genre`,
+`ice_url`, `ice_public`, `password`, `legacy_icecast`, `tls`, `user_agent`. Checked in CI against Icecast 2 with MP3, Opus
+and AAC; `tls` is not.
 
 #### Sockets (`tcp://`, `unix:`)
 
@@ -728,10 +758,9 @@ This list is long on purpose.
 
 **Missing entirely**
 
-* Network protocols: `rtmp(s)://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
-  sections above), `rtsp(s)://` for input. Everything else is missing: no RTSP output, `rtp://`, `rist://`, WebRTC
-  (WHIP), no MPEG-DASH
-  (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
+* Network protocols: `rtmp(s)://`, `rtsp(s)://`, `rtp://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for
+  input and output, `icecast://` for output (see the sections above). Everything else is missing: no SRTP, `rist://`,
+  WebRTC (WHIP), no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
   encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
@@ -760,7 +789,6 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   counts for raw video without filters.
 * `-debug_ts` prints ffmpeg's lines for the demuxer, decoder, filter output, encoder and muxer, without the latencies, the
   `pkt_dts` of a decoder and the second `filter ->` line; sound is decoded in larger pieces, so there are fewer lines for it.
-* `-sdp_file` is refused as ffmpeg refuses it without an RTP output: there is no RTP muxer here.
 * **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,

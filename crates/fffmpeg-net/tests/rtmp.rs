@@ -1,8 +1,12 @@
 //! The RTMP protocol against itself and against scripted peers, in one process.
 #![cfg(feature = "sockets")]
+#[path = "common/ports.rs"]
+mod ports;
+
 use fffmpeg_core::{Input, Options, Output};
 use fffmpeg_net::rtmp::amf::{self, Amf};
 use fffmpeg_net::rtmp::chunk::{ChunkReader, ChunkWriter, Message};
+use ports::free_port;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
@@ -39,10 +43,6 @@ fn flv() -> Vec<u8> {
         f.extend(tag(8, ts, &body[..body.len().min(400)]));
     }
     f
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
 /// Open the connecting side as soon as the listening side is there.
