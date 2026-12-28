@@ -104,6 +104,9 @@ pub struct Params {
     /// Intra 8x8 goes first, and Intra 4x4 is only tried when the best intra cost is still
     /// above this many lambdas (`None`: 4x4 first, always).
     pub i4_min: Option<u32>,
+    /// Intra macroblocks of P pictures are only split where Intra 16x16 costs a good deal,
+    /// and plane prediction is left out: hardly any bits, and noticeably less time.
+    pub quick_intra: bool,
     /// Candidates whose SATD cost is within 1/this of the best are compared by
     /// rate-distortion cost.
     pub rd_near: u32,
@@ -550,6 +553,7 @@ impl Params {
             },
             rd_near: if pi == 5 { 16 } else { 8 },
             i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
+            quick_intra: pi == 0,
             i4_min: if (1..7).contains(&pi) { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
             skip_sad: [4, 5, 1, 1, 1, 1, 1, 1, 1, 1][pi],
