@@ -2,9 +2,10 @@
 use crate::ps::Sps;
 use crate::simd::{Kernels, Native};
 use crate::v8::V8;
+use std::alloc::{alloc, dealloc, handle_alloc_error, Layout};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 /// A sample of 8 bits, or of up to 16.
 pub trait Pixel: Kernels + Native + Copy + Default + Send + Sync + 'static {
@@ -95,6 +96,7 @@ pub struct SliceRefs(pub [Vec<(i32, bool)>; 2]);
 pub struct Shared<T> {
     ptr: *mut T,
     len: usize,
+    _memory: Arc<Memory>,
 }
 
 // SAFETY: plain memory; who may touch which part when is up to the callers of the unsafe
@@ -102,11 +104,85 @@ pub struct Shared<T> {
 unsafe impl<T: Send> Send for Shared<T> {}
 unsafe impl<T: Sync> Sync for Shared<T> {}
 
-impl<T: Copy> Shared<T> {
-    pub fn new(value: T, len: usize) -> Shared<T> {
-        Shared { ptr: Box::into_raw(vec![value; len].into_boxed_slice()) as *mut T, len }
+/// The memory of a picture, which its [`Shared`] arrays are parts of.
+///
+/// Prediction reads rows of some pictures here and there, which are 2 KB and more apart: with
+/// pages of 4 KB nearly every row takes a look into the page tables. So this is one block, and
+/// where Linux has large pages for those who ask it is asked for them.
+struct Memory {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+const LARGE_PAGE: usize = 2 << 20;
+
+impl Memory {
+    /// Uninitialised memory.
+    fn new(size: usize) -> Memory {
+        let large = size >= LARGE_PAGE;
+        let align = if large { LARGE_PAGE } else { 64 };
+        // (a page that would be at least half used is worth having)
+        let size = if large && size % LARGE_PAGE >= LARGE_PAGE / 2 { size.next_multiple_of(LARGE_PAGE) } else { size };
+        let layout = Layout::from_size_align(size.max(1), align).expect("size of a picture");
+        // SAFETY: the size is not zero.
+        let ptr = unsafe { alloc(layout) };
+        if ptr.is_null() {
+            handle_alloc_error(layout);
+        }
+        #[cfg(target_os = "linux")]
+        if large {
+            extern "C" {
+                fn madvise(at: *mut u8, len: usize, advice: i32) -> i32;
+            }
+            const HUGE_PAGE: i32 = 14;
+            // SAFETY: whole pages inside the allocation; it is a hint that changes no contents
+            // (where it is not known it fails, and nothing is lost).
+            unsafe { madvise(ptr, size / LARGE_PAGE * LARGE_PAGE, HUGE_PAGE) };
+        }
+        Memory { ptr, layout }
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this layout, and no array uses it any more.
+        unsafe { dealloc(self.ptr, self.layout) }
+    }
+}
+
+// SAFETY: just an allocation; who may touch what is up to the arrays in it.
+unsafe impl Send for Memory {}
+unsafe impl Sync for Memory {}
+
+/// Hands out parts of a [`Memory`].
+struct Parts {
+    memory: Arc<Memory>,
+    used: usize,
+}
+
+impl Parts {
+    /// What `len` elements take up.
+    fn size<T>(len: usize) -> usize {
+        (len * std::mem::size_of::<T>()).next_multiple_of(64)
     }
 
+    fn array<T: Copy>(&mut self, value: T, len: usize) -> Shared<T> {
+        let at = self.used;
+        self.used += Parts::size::<T>(len);
+        assert!(self.used <= self.memory.layout.size() && std::mem::align_of::<T>() <= 64);
+        // SAFETY: a part of the allocation that nobody else has, aligned to 64 bytes; all of it
+        // is written before it is read.
+        unsafe {
+            let ptr = self.memory.ptr.add(at).cast::<T>();
+            for i in 0..len {
+                ptr.add(i).write(value);
+            }
+            Shared { ptr, len, _memory: self.memory.clone() }
+        }
+    }
+}
+
+impl<T: Copy> Shared<T> {
     pub fn len(&self) -> usize {
         self.len
     }
@@ -137,13 +213,6 @@ impl<T: Copy> Shared<T> {
         assert!(i < self.len);
         // SAFETY: inside the allocation; no writer by contract.
         unsafe { self.ptr.add(i).read() }
-    }
-}
-
-impl<T> Drop for Shared<T> {
-    fn drop(&mut self) {
-        // SAFETY: pointer and length are those of the boxed slice it was made from.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len)) });
     }
 }
 
@@ -210,19 +279,25 @@ impl Picture {
     pub fn new(s: &Sps) -> Picture {
         let chroma = (s.width / 2, s.height / 2);
         let size = [(s.width, s.height), chroma, chroma];
-        let samples = if s.bit_depth_luma == 8 && s.bit_depth_chroma == 8 {
-            Samples::Eight(size.map(|(w, h)| Shared::new(0, w * h)))
-        } else {
-            Samples::High(size.map(|(w, h)| Shared::new(0, w * h)))
-        };
         let motion_w = s.width / 4;
+        let units = motion_w * (s.height / 4);
+        let ctbs = s.ctb_w * s.ctb_h;
+        let high = s.bit_depth_luma > 8 || s.bit_depth_chroma > 8;
+        let bytes: usize = size.iter().map(|(w, h)| Parts::size::<u8>((w * h) << high as u32)).sum();
+        let all = bytes + Parts::size::<Motion>(units) + Parts::size::<u16>(ctbs);
+        let mut parts = Parts { memory: Arc::new(Memory::new(all)), used: 0 };
+        let samples = if !high {
+            Samples::Eight(size.map(|(w, h)| parts.array(0, w * h)))
+        } else {
+            Samples::High(size.map(|(w, h)| parts.array(0, w * h)))
+        };
         Picture {
             samples,
             output: Mutex::new(None),
             size,
-            motion: Shared::new(Motion::NONE, motion_w * (s.height / 4)),
+            motion: parts.array(Motion::NONE, units),
             motion_w,
-            slice_of: Shared::new(0, s.ctb_w * s.ctb_h),
+            slice_of: parts.array(0, ctbs),
             slices: Vec::new(),
             log2_ctb: s.log2_ctb,
             ctb_w: s.ctb_w,
