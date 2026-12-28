@@ -140,6 +140,7 @@ jobs:
           JOBS: ${{ github.event.inputs.only || '' }}
           H264: ${{ contains(github.event.inputs.only, 'threads') && '1' || '' }}
           TESTS: ''
+          AB: ${{ contains(github.event.inputs.only, 'variants') && '1' || '' }}
           BASE: 'speed-r3'
         run: bash scripts/speed_probe.sh probe-out "$RUNS" || true
       - name: Report

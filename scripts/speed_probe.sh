@@ -12,7 +12,7 @@ v3=fffmpeg-0.3.0-$a-unknown-linux-gnu.tar.gz
 mkdir -p target/v3 && curl -fsSL -o target/v3.tgz "https://github.com/${GITHUB_REPOSITORY}/releases/download/v0.3.0/$v3" && tar -xzf target/v3.tgz -C target/v3 \
     && b=$(find target/v3 -name fffmpeg -type f | head -n 1) && [ -n "$b" ] && T+=("v030=$root/$b")
 build new .
-[ -n "${H264:-}" ] || rm -rf scripts/ab
+[ -n "${AB:-}" ] || rm -rf scripts/ab
 if [ -n "${BASE:-}" ]; then git fetch -q --depth 1 origin "$BASE" && git worktree add -q -f target/base-src FETCH_HEAD && build base target/base-src; fi
 for p in scripts/ab/*.patch; do
     [ -f "$p" ] || continue
@@ -23,4 +23,5 @@ PERF=$(find -L /usr/lib/linux-tools* /usr/lib/linux-perf* /usr/bin/perf -maxdept
 sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 >/dev/null 2>&1
 python3 scripts/speed_probe.py "$out" "$runs" "${T[@]}" >>"$rep" 2>"$out/measure.log"
 if [ -n "${H264:-}" ]; then bash scripts/speed_h264.sh "$out" "$runs" >/dev/null 2>&1; cat "$out/h264.md" >>"$rep"; fi
+if [ -n "${AB:-}" ]; then python3 scripts/speed_opus.py 11 "${T[@]}" >>"$rep" 2>>"$out/measure.log"; fi
 cat "$rep"; exit 0
