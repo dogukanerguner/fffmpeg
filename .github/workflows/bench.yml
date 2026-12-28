@@ -75,6 +75,12 @@ jobs:
           ffmpeg -hide_banner -version | head -n 1
       - name: Build (release)
         run: cargo build --release -p fffmpeg
+      # The camera clips of the H.264 decode jobs: fetched and encoded once. Without
+      # them (site not reachable) the benchmark leaves those jobs out.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/fffmpeg-bench
+          key: bench-clips-1-${{ matrix.arch }}
       - name: Benchmark
         env:
           RUNS: ${{ github.event.inputs.runs || '5' }}
