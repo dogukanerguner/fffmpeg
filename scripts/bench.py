@@ -371,6 +371,10 @@ def build_inputs(d):
         p("music_hev2.m4a")], check=False)
     # AV1, 10 s 1080p; left out without the encoder
     sh([FF, "-v", "error", "-y", "-i", p("v1080.y4m"), "-c:v", "libsvtav1", "-preset", "10", "-crf", "30", p("av1.mp4")], check=False)
+    # H.265, 10 s 1080p with 8 and with 10 bits; left out without the encoder
+    for name, fmt in (("hevc8.mp4", "yuv420p"), ("hevc10.mp4", "yuv420p10le")):
+        sh([FF, "-v", "error", "-y", "-i", p("v1080.y4m"), "-c:v", "libx265", "-preset", "fast", "-crf", "26", "-pix_fmt", fmt,
+            "-x265-params", "log-level=error", p(name)], check=False)
     mk("-i", p("v1080.y4m"), "-frames:v", "60", "-c:v", "mjpeg", "-q:v", "3", p("mjpeg.avi"))
     # FFV1 with both entropy coders
     mk("-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "rice", p("ffv1.mkv"))
@@ -427,6 +431,10 @@ def jobs(d, clips=()):
     J.append(Job("1080p → FFV1 (lossless)", ["-i", p("v1080.y4m"), "-c:v", "ffv1"], "offv1.mkv", "lossless-video", p("v1080.y4m"), group=v))
     J.append(Job("1080p → FFV1, range coder", ["-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def"], "offv1r.mkv", "lossless-video",
                  p("v1080.y4m"), group=v))
+    # (the software decoder on both sides, also where the default would be the hardware)
+    for name, bits in (("hevc8.mp4", 8), ("hevc10.mp4", 10)):
+        if os.path.exists(p(name)) and os.path.getsize(p(name)):
+            J.append(Job(f"H.265 1080p {bits}-bit decode → null", ["-c:v", "hevc", "-i", p(name), "-an", "-f", "null"], "-", "same-frames", group=v))
     if os.path.exists(p("av1.mp4")) and os.path.getsize(p("av1.mp4")):
         J.append(Job("AV1 1080p decode → null", ["-i", p("av1.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v))
     J.append(Job("FFV1 1080p decode → null", ["-i", p("ffv1.mkv"), "-f", "null"], "-", "lossless-input", p("v1080.y4m"), group=v))
