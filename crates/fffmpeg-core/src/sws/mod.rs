@@ -163,6 +163,10 @@ enum Sink {
     Packed16 {
         step: usize,
     },
+    /// One byte per pixel, see [`Scaler::small_row`].
+    Packed8 {
+        bgr: bool,
+    },
     /// Planes G, B, R and possibly alpha.
     Planar {
         alpha: bool,
@@ -255,6 +259,8 @@ pub struct Scaler {
     to_rgb: ToRgb,
     /// Eight-bit samples are rounded with [`DITHER`].
     dither: bool,
+    /// One byte per pixel from RGB with a chroma sample per pixel.
+    diffusion: Option<Box<Diffusion>>,
 }
 
 /// Whether the weights of every output add up to `one`.
@@ -382,6 +388,93 @@ pub(crate) const DITHER: [[u8; 8]; 8] = [
     [112, 16, 104, 8, 118, 22, 110, 14],
 ];
 
+/// What is added to the luma before the ramp when RGB with one byte per pixel is made of
+/// halved chroma: for red and green, and for blue.
+const SMALL_DITHER: [[[i16; 8]; 8]; 2] = [
+    [
+        [-10, -18, -4, -12, -11, -19, -5, -13],
+        [-22, 2, -24, 0, -23, 1, -25, -1],
+        [-6, -14, -8, -16, -7, -15, -9, -17],
+        [-27, -3, -21, 3, -26, -2, -20, 4],
+        [-11, -19, -5, -13, -10, -18, -4, -12],
+        [-23, 1, -25, -1, -22, 2, -24, 0],
+        [-7, -15, -9, -17, -6, -14, -8, -16],
+        [-26, -2, -20, 4, -27, -3, -21, 3],
+    ],
+    [
+        [-47, 8, -33, 21, -44, 11, -30, 25],
+        [-10, -29, 3, -15, -7, -25, 7, -12],
+        [-38, 17, -42, 12, -34, 20, -39, 16],
+        [-1, -20, -6, -24, 2, -16, -3, -21],
+        [-45, 10, -31, 24, -46, 9, -32, 23],
+        [-8, -26, 5, -13, -9, -28, 4, -14],
+        [-36, 19, -40, 15, -37, 18, -41, 13],
+        [1, -17, -4, -22, 0, -18, -5, -23],
+    ],
+];
+
+/// RGB with one byte per pixel: `(red, green, blue)` in steps of 36, 36 and 85.
+pub(crate) fn small_rgb(f: PixelFormat) -> Option<bool> {
+    match f {
+        PixelFormat::Rgb8 => Some(false),
+        PixelFormat::Bgr8 => Some(true),
+        _ => None,
+    }
+}
+
+/// The three levels in one byte.
+#[inline(always)]
+fn small_pixel(bgr: bool, [r, g, b]: [u8; 3]) -> u8 {
+    if bgr {
+        b << 6 | g << 3 | r
+    } else {
+        r << 5 | g << 2 | b
+    }
+}
+
+/// Error diffusion of whole pictures to one byte per pixel. The errors of the last row go
+/// into the first one of the next picture, as in swscale, so that a scaler of this kind
+/// belongs to one stream.
+#[derive(Debug)]
+struct Diffusion {
+    rgb: Scaler,
+    bgr: bool,
+    /// Errors of the row above, with one entry more at the left and two at the right.
+    above: Mutex<Vec<[i32; 3]>>,
+}
+
+impl Diffusion {
+    fn run(&self, src: &VideoFrame, dst: &mut VideoFrame) -> bool {
+        let (_, w, h) = self.rgb.dst;
+        let mut rgb = VideoFrame::for_overwrite(PixelFormat::Rgb24, w, h);
+        if !self.rgb.run(src, &mut rgb) {
+            return false;
+        }
+        let mut above = self.above.lock().unwrap_or_else(|e| e.into_inner());
+        above.resize(w + 3, [0; 3]);
+        let (from, to) = (&rgb.planes[0], &mut dst.planes[0]);
+        for (row, out) in from.data.chunks(from.stride).zip(to.data.chunks_mut(to.stride)).take(h) {
+            // `last`: the error of the pixel to the left; `corner`: of the one above it
+            let (mut last, mut corner) = ([0i32; 3], above[0]);
+            for (x, (px, o)) in row.chunks_exact(3).zip(&mut out[..w]).enumerate() {
+                let (up, right) = (above[x + 1], above[x + 2]);
+                let mut level = [0u8; 3];
+                for c in 0..3 {
+                    let v = px[c] as i32 + ((7 * last[c] + corner[c] + 5 * up[c] + 3 * right[c]) >> 4);
+                    let (down, top, step) = if c < 2 { (5, 7, 36) } else { (6, 3, 85) };
+                    let l = (v >> down).clamp(0, top);
+                    level[c] = l as u8;
+                    last[c] = v - l * step;
+                }
+                corner = up;
+                above[x + 1] = last;
+                *o = small_pixel(self.bgr, level);
+            }
+        }
+        true
+    }
+}
+
 impl Scaler {
     /// Whether this module converts between the two formats.
     pub fn supports(src: PixelFormat, dst: PixelFormat) -> bool {
@@ -390,7 +483,9 @@ impl Scaler {
             |f: PixelFormat| planar8(f) || rgb8_layout(f).is_some() || matches!(f, Nv12 | Nv21 | Gray8 | Gbrp | Gbrap);
         let any = |f: PixelFormat| common(f) || deep(f) || deep_planar(f).is_some() || matches!(f, Yuyv422 | Uyvy422);
         let wide = |f: PixelFormat| rgb16(f).is_some();
-        (any(src) || wide(src) || src == Ya8) && (any(dst) || wide(dst)) && !(deep(dst) && deep_bits(dst) == 16)
+        (any(src) || wide(src) || src == Ya8)
+            && (any(dst) || wide(dst) || small_rgb(dst).is_some())
+            && !(deep(dst) && deep_bits(dst) == 16)
     }
 
     /// Prepare the conversion. `None`: a format this module does not handle, or a
@@ -421,6 +516,21 @@ impl Scaler {
         let (mut scw, sch) = (sd.log2_cw as u32, sd.log2_ch as u32);
         let (mut dcw, dch) = (dd.log2_cw as u32, dd.log2_ch as u32);
         let full = d_rgb && (p.full_chroma || dd.kind == PixelKind::PlanarRgb || dw & 1 == 1 || (scw == 0 && sch == 0));
+        if let (Some(bgr), true) = (small_rgb(df), full) {
+            let p = Params { full_chroma: true, ..*p };
+            let rgb = Scaler::new((sf, sw, sh, sc), (PixelFormat::Rgb24, dw, dh, dc), &p)?;
+            let diffusion = Some(Box::new(Diffusion { rgb, bgr, above: Mutex::default() }));
+            let (comps, sinks, to_rgb) = (Vec::new(), Vec::new(), ToRgb::new(&sc, full));
+            return Some(Scaler {
+                src: (sf, sw, sh),
+                dst: (df, dw, dh),
+                comps,
+                sinks,
+                to_rgb,
+                dither: false,
+                diffusion,
+            });
+        }
         if d_rgb && !full {
             dcw = 1;
         }
@@ -591,6 +701,7 @@ impl Scaler {
             PixelFormat::Uyvy422 => vec![Sink::Yuv422 { y: 1, u: 0, v: 2 }],
             _ if dd.kind == PixelKind::PlanarRgb => vec![Sink::Planar { alpha: dd.alpha }],
             _ => match rgb8_layout(df) {
+                _ if small_rgb(df).is_some() => vec![Sink::Packed8 { bgr: df == PixelFormat::Bgr8 }],
                 _ if rgb16(df).is_some() => vec![Sink::Packed16 { step: 3 + dd.alpha as usize }],
                 Some((r, g, b, a, bpp)) => vec![Sink::Packed { r, g, b, a, bpp }],
                 None => (0..dd.planes as usize).map(|i| plane(i, i)).collect(),
@@ -603,7 +714,11 @@ impl Scaler {
         }
         // eight bits of more are dithered, except for RGB
         let dither = (words.is_some_and(|b| b != 14) || deep_planar(sf).is_some()) && !deep(df) && !d_rgb;
-        Some(Scaler { src: (sf, sw, sh), dst: (df, dw, dh), comps, sinks, to_rgb: ToRgb::new(&sc, full), dither })
+        let mut to_rgb = ToRgb::new(&sc, full);
+        if small_rgb(df).is_some() {
+            to_rgb.ramp = to_rgb.ramp.unshifted(to_rgb.y_offset);
+        }
+        Some(Scaler { src: (sf, sw, sh), dst: (df, dw, dh), comps, sinks, to_rgb, dither, diffusion: None })
     }
 
     /// Whether `src` and `dst` have the geometry and the planes this scaler works on.
@@ -627,6 +742,9 @@ impl Scaler {
         if !self.fits(src, dst) {
             return false;
         }
+        if let Some(d) = &self.diffusion {
+            return d.run(src, dst);
+        }
         let id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
         let df = self.dst.0;
         let dh = self.dst.2;
@@ -642,7 +760,7 @@ impl Scaler {
         for &sink in &self.sinks {
             let used: Vec<usize> = match sink {
                 Sink::Plane { plane, .. } | Sink::Pair { plane, .. } => vec![plane],
-                Sink::Packed { .. } | Sink::Packed16 { .. } | Sink::Yuv422 { .. } => vec![0],
+                Sink::Packed { .. } | Sink::Packed8 { .. } | Sink::Packed16 { .. } | Sink::Yuv422 { .. } => vec![0],
                 Sink::Chroma => vec![1, 2],
                 Sink::Planar { alpha } => (0..3 + alpha as usize).collect(),
             };
@@ -813,6 +931,11 @@ impl Scaler {
                         }
                     });
                 }
+                Sink::Packed8 { bgr } => {
+                    self.prepare_all(tier, src, id, y, rings, bytes, words);
+                    let (data, stride) = &mut t.out[0];
+                    self.small_row(tier, y, rings, bgr, &mut data[r * *stride..][..self.dst.1]);
+                }
                 Sink::Packed16 { .. } => {}
                 Sink::Planar { alpha } if deep_planar(self.dst.0).is_some() => {
                     self.prepare_all(tier, src, id, y, rings, bytes, words);
@@ -970,6 +1093,32 @@ impl Scaler {
     ) {
         for (c, ring) in self.comps.iter().zip(rings) {
             c.prepare(tier, src, id, y, ring, bytes, words);
+        }
+    }
+
+    /// Output row `y` of RGB with one byte per pixel from halved chroma: the luma gets an
+    /// ordered dither before it goes through the ramp.
+    fn small_row(&self, tier: cpu::Tier, y: usize, rings: &[Ring; 4], bgr: bool, out: &mut [u8]) {
+        let taps: [Rows<'_>; 3] = std::array::from_fn(|i| self.comps[i].taps(tier, y, &rings[i]));
+        let two = self.comps[0].v.taps == 2 && self.comps[1].v.taps == 2;
+        let (round, dither) = if two { (0, [0; 8]) } else { (1 << 18, [64; 8]) };
+        let (mut ly, mut cu, mut cv) = ([0i16; BLOCK], [0u8; BLOCK / 2], [0u8; BLOCK / 2]);
+        let (mut r, mut g, mut b, mut rest) = ([0u8; BLOCK], [0u8; BLOCK], [0u8; BLOCK], [[0u8; BLOCK]; 2]);
+        let [warm, cold] = SMALL_DITHER.map(|m| m[y & 7]);
+        for (i, out) in out.chunks_mut(BLOCK).enumerate() {
+            let (x, n) = (i * BLOCK, out.len());
+            taps[0].from(x).v16(tier, round, &mut ly[..n]);
+            for (t, out) in [(&taps[1], &mut cu), (&taps[2], &mut cv)] {
+                t.from(x / 2).v8(tier, &dither, &mut out[..n.div_ceil(2)]);
+            }
+            let with = |d: [i16; 8]| std::array::from_fn::<i16, BLOCK, _>(|x| ly[x] + d[x & 7]);
+            let [no_r, no_g] = &mut rest;
+            kernels::ramp(&self.to_rgb.ramp, &with(warm)[..n], &cu, &cv, [&mut r, &mut g, no_g]);
+            kernels::ramp(&self.to_rgb.ramp, &with(cold)[..n], &cu, &cv, [no_r, no_g, &mut b]);
+            for (x, o) in out.iter_mut().enumerate() {
+                let level = |v: u8, add: u16, step: u16| ((v as u16 + add) / step) as u8;
+                *o = small_pixel(bgr, [level(r[x], 29, 36), level(g[x], 29, 36), level(b[x], 53, 85)]);
+            }
         }
     }
 

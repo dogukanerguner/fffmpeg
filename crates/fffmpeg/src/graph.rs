@@ -498,6 +498,8 @@ pub struct Graph {
     tails: usize,
     /// Pictures of another size than expected are let through (`-reinit_filter 0`).
     loose: bool,
+    /// Conversions to formats that remember the picture before, per link.
+    converters: Vec<(Target, pixconv::Converter)>,
     /// What the graph was made from.
     recipe: Vec<Step>,
     /// What [`Graph::set_output_sample_format`] was told.
@@ -762,6 +764,7 @@ impl Graph {
             auto_inserted: 0,
             tails: 0,
             loose: false,
+            converters: Vec::new(),
             formats: Vec::new(),
             recipe: vec![Step::Parse(desc.to_string())],
         };
@@ -1644,7 +1647,14 @@ impl Graph {
     }
 
     /// Convert a frame to what the link expects.
-    fn adapt(&self, t: Target, frame: Frame) -> Result<Frame> {
+    fn adapt(&mut self, t: Target, frame: Frame) -> Result<Frame> {
+        let mut converters = std::mem::take(&mut self.converters);
+        let r = self.adapt_with(&mut converters, t, frame);
+        self.converters = converters;
+        r
+    }
+
+    fn adapt_with(&self, converters: &mut Vec<(Target, pixconv::Converter)>, t: Target, frame: Frame) -> Result<Frame> {
         let Some(exp) = self.expected(t) else { return Ok(frame) };
         match frame {
             Frame::Video(v) => {
@@ -1672,7 +1682,15 @@ impl Graph {
                     let color = ColorInfo { range, ..ColorInfo::UNSPECIFIED };
                     pixconv::convert_with(&v, exp.pix_fmt, color)?
                 } else if v.format != exp.pix_fmt {
-                    pixconv::convert(&v, exp.pix_fmt)?
+                    if pixconv::Converter::remembers(exp.pix_fmt) {
+                        let i = converters.iter().position(|(o, _)| *o == t).unwrap_or_else(|| {
+                            converters.push((t, pixconv::Converter::default()));
+                            converters.len() - 1
+                        });
+                        converters[i].1.convert(&v, exp.pix_fmt)?
+                    } else {
+                        pixconv::convert(&v, exp.pix_fmt)?
+                    }
                 } else {
                     v
                 };

@@ -609,6 +609,7 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
 | `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
 | `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
+| `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate` | 70 | 69 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -718,7 +719,7 @@ The outputs are both valid R128-normalised audio but are not sample-identical.
 ² Different encoders / decoders on the two sides, as labelled. These rows compare what each tool gives you
 by default, not two implementations of the same algorithm; quality and file size differ too (see the full table:
 the OpenH264 encode is 1.3 dB below x264 at the same size).
-³ FFFmpeg computes a palette per frame; ffmpeg's default GIF path uses a fixed palette. FFFmpeg's file is larger.
+³ Same decoded pictures and the same size within 0.1 %.
 
 ## Known limitations
 
@@ -878,7 +879,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **Where ffmpeg goes wrong with more than eight bits**, ours does the same as with eight: `unsharp` (ffmpeg applies 1/256 of the
   amount), `colorlevels` with an input or output black point (it is subtracted 64 times too large), `chromashift` (the alpha
   channel is lost), `crop=exact=1` at odd positions of subsampled chroma (samples are cut in half), and planar RGB that gains or
-  loses an alpha channel (parts of the lines are black). `gblur`, `cas`, `vibrance` and `framerate` differ by 1 in some samples.
+  loses an alpha channel (parts of the lines are black). `gblur`, `cas` and `vibrance` differ by 1 in some samples.
 * **`bwdif`** is several times slower than ffmpeg's; `yadif` is the faster deinterlacer here.
 * **Interlacing flags are not carried on frames**, so `yadif` / `bwdif` with `parity=auto` assume top field first
   and `deint=interlaced` behaves like `deint=all`.
@@ -887,6 +888,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
 * **`siti`** and **`bitplanenoise`**: the summary of `siti` is printed once (ffmpeg
   prints one of no frames first). ffmpeg's `bitplanenoise` looks at memory outside the picture for the first column, so the
   third decimal can differ.
+* **GIF output**: the options `-global_palette` and `-gifimage` are not known, nor are the pixel formats `rgb4_byte` and `bgr4_byte`.
 * `palettegen` / `paletteuse` produce their own palette order and dither patterns, not ffmpeg's.
 * **`loudnorm`** follows ffmpeg's algorithm exactly (ffmpeg 6.1–8.1). With 192 kHz input, and in two-pass linear
   mode at any rate, float output is bit-identical to ffmpeg's and the printed statistics are the same text

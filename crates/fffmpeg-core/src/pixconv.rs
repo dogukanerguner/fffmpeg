@@ -282,6 +282,15 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         yuv420p_to_p010(src, &mut dst);
         return Ok(dst);
     }
+    let only_colors = (src.format, dst_fmt) == (PixelFormat::Bgr8, PixelFormat::Pal8);
+    if let (Some(bgr), true) = (sws::small_rgb(src.format), src.format != dst_fmt && !only_colors) {
+        return convert_with(&widen_small(src, bgr), dst_fmt, dst_color);
+    }
+    if sws::small_rgb(dst_fmt).is_some() || (dst_fmt == PixelFormat::Pal8 && src.format != dst_fmt) {
+        // (error diffusion begins anew with every picture here, see [`Converter`])
+        let mut one = Converter::default();
+        return one.convert(src, dst_fmt);
+    }
     if (same_color && changes_depth(src.format, dst_fmt))
         || (src.color.is_full() && sws::deep(src.format) && dst_fmt == PixelFormat::Gray8)
     {
@@ -318,6 +327,9 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         return Ok(dst);
     }
     if let Some(dst) = planar_rgb_words(src, dst_fmt) {
+        return Ok(dst);
+    }
+    if let Some(dst) = rgb_to_words(src, dst_fmt, color) {
         return Ok(dst);
     }
     if same_matrix && takes_scaler(src, dst_fmt, &color) {
@@ -372,6 +384,155 @@ pub fn convert_with(src: &VideoFrame, dst_fmt: PixelFormat, dst_color: ColorInfo
         pack(inter, &mut dst)?;
     }
     Ok(dst)
+}
+
+/// Conversions of the pictures of one stream, without a change of size. Only those to RGB
+/// with one byte per pixel remember something: the errors of the picture before.
+#[derive(Default)]
+pub struct Converter {
+    small: Option<(Input, sws::Scaler)>,
+}
+
+/// Format, size and colorimetry of a picture, and the format it goes to.
+type Input = (PixelFormat, usize, usize, ColorInfo, PixelFormat);
+
+impl Converter {
+    /// Whether pictures in `format` depend on the ones before.
+    pub fn remembers(format: PixelFormat) -> bool {
+        format == PixelFormat::Pal8 || sws::small_rgb(format).is_some()
+    }
+
+    pub fn convert(&mut self, src: &VideoFrame, format: PixelFormat) -> Result<VideoFrame> {
+        if format == PixelFormat::Pal8 && src.format != format {
+            return Ok(with_fixed_palette(self.convert(src, PixelFormat::Bgr8)?));
+        }
+        if sws::small_rgb(format).is_none() || src.format == format {
+            return convert(src, format);
+        }
+        if !sws::Scaler::supports(src.format, format) {
+            return self.convert(&convert(src, PixelFormat::Rgb24)?, format);
+        }
+        if let Some(doubled) = for_small_rgb(src) {
+            return self.convert(&doubled, format);
+        }
+        let color = resolve_dst_color(src, format, ColorInfo::UNSPECIFIED);
+        let key = (src.format, src.width, src.height, src.color, format);
+        if self.small.as_ref().is_none_or(|(k, _)| *k != key) {
+            let from = (src.format, src.width, src.height, src.color);
+            let to = (format, src.width, src.height, color);
+            let s = sws::Scaler::new(from, to, &sws::Params::default());
+            self.small = Some((key, s.ok_or_else(|| Error::invalid("cannot convert an empty picture"))?));
+        }
+        let mut dst = VideoFrame::for_overwrite(format, src.width, src.height);
+        dst.copy_props(src);
+        dst.color = color;
+        match &self.small {
+            Some((_, s)) if s.run(src, &mut dst) => Ok(dst),
+            _ => Err(Error::invalid("video frame plane is too small for its format")),
+        }
+    }
+}
+
+/// 4:2:0 as 4:2:2 with every chroma row twice: swscale takes the chroma of such pictures as it
+/// is, without a blend of rows, for RGB with one byte per pixel in the same size.
+pub fn for_small_rgb(src: &VideoFrame) -> Option<VideoFrame> {
+    if !matches!(src.format, PixelFormat::Yuv420p | PixelFormat::Yuva420p) || src.width % 2 != 0 {
+        return None;
+    }
+    let mut dst = VideoFrame::new(PixelFormat::Yuv422p, src.width, src.height);
+    dst.copy_props(src);
+    dst.color = src.color;
+    for (p, (to, from)) in dst.planes.iter_mut().zip(&src.planes).enumerate() {
+        let n = to.stride.min(from.stride);
+        for (y, row) in to.data.chunks_mut(to.stride).enumerate() {
+            let at = if p == 0 { y } else { y / 2 } * from.stride;
+            if let Some(line) = from.data.get(at..at + n) {
+                row[..n].copy_from_slice(line);
+            }
+        }
+    }
+    Some(dst)
+}
+
+/// `bgr8` as a picture with a palette: the bytes stay, their colours are written down.
+fn with_fixed_palette(mut picture: VideoFrame) -> VideoFrame {
+    let mut colors = VideoFrame::new(PixelFormat::Pal8, picture.width, picture.height).planes.swap_remove(1);
+    for (i, c) in (0u8..=255).zip(colors.data.chunks_exact_mut(4)) {
+        c.copy_from_slice(&[(i >> 6) * 85, (i >> 3 & 7) * 36, (i & 7) * 36, 255]);
+    }
+    picture.format = PixelFormat::Pal8;
+    picture.planes.truncate(1);
+    picture.planes.push(colors);
+    picture
+}
+
+/// RGB with one byte per pixel as `rgb24`: steps of 36, 36 and 85.
+fn widen_small(src: &VideoFrame, bgr: bool) -> VideoFrame {
+    let mut dst = VideoFrame::new(PixelFormat::Rgb24, src.width, src.height);
+    dst.copy_props(src);
+    dst.color = src.color;
+    let (sp, dp) = (&src.planes[0], &mut dst.planes[0]);
+    for (from, to) in sp.data.chunks(sp.stride.max(1)).zip(dp.data.chunks_mut(dp.stride)) {
+        for (v, o) in from.iter().zip(to.chunks_exact_mut(3)).take(src.width) {
+            let (r, g, b) = if bgr { (v & 7, v >> 3 & 7, v >> 6) } else { (v >> 5, v >> 2 & 7, v & 3) };
+            o.copy_from_slice(&[r * 36, g * 36, b * 85]);
+        }
+    }
+    dst
+}
+
+/// RGB to gray or 4:4:4 with 16 bits in swscale's steps: a weighted sum of 14 bits (16 bits
+/// for 16-bit RGB), brought to 19 bits, to full range for gray, and rounded to 16.
+fn rgb_to_words(src: &VideoFrame, format: PixelFormat, color: ColorInfo) -> Option<VideoFrame> {
+    let gray = format == PixelFormat::Gray16le;
+    if !gray && (format != PixelFormat::Yuv444p16le || color.is_full()) {
+        return None;
+    }
+    let desc = src.format.desc();
+    let bits = desc.depth as u32;
+    let bytes = bits.div_ceil(8) as usize;
+    // plane, first byte and distance of R, G and B
+    let at: [(usize, usize, usize); 3] = match (src.format, rgb8_layout(src.format)) {
+        (PixelFormat::Rgb48le, _) => [(0, 0, 6), (0, 2, 6), (0, 4, 6)],
+        (PixelFormat::Rgba64le, _) => [(0, 0, 8), (0, 2, 8), (0, 4, 8)],
+        (_, Some((r, g, b, _, bpp))) => [(0, r, bpp), (0, g, bpp), (0, b, bpp)],
+        _ if desc.kind == PixelKind::PlanarRgb => [(2, 0, bytes), (0, 0, bytes), (1, 0, bytes)],
+        _ => return None,
+    };
+    let (w, h) = (src.width, src.height);
+    let mut dst = VideoFrame::for_overwrite(format, w, h);
+    dst.copy_props(src);
+    dst.color = color;
+    let weights = sws::rgb_weights(&color).map(|w| w.map(i64::from));
+    for (c, (plane, weights)) in dst.planes.iter_mut().zip(weights).enumerate() {
+        let base = if c == 0 { 16i64 } else { 128 };
+        let (add, shift, up) = match bits {
+            16 => ((base << 23) + (1 << 14), 15, 3),
+            _ => ((base << (7 + bits)) + (1 << bits), bits + 1, 5),
+        };
+        let stride = plane.stride;
+        for_bands(&mut plane.data, stride, h, w * h, |y, row| {
+            let lines = at.map(|(p, first, _)| &src.planes[p].data[y * src.planes[p].stride + first..]);
+            for (x, o) in row.chunks_exact_mut(2).take(w).enumerate() {
+                let sample = |i: usize| {
+                    let k = x * at[i].2;
+                    if bytes == 1 {
+                        lines[i][k] as i64
+                    } else {
+                        u16::from_le_bytes([lines[i][k], lines[i][k + 1]]) as i64
+                    }
+                };
+                let sum: i64 = (0..3).map(|i| weights[i] * sample(i)).sum();
+                let mut v = ((sum + add) >> shift) << up;
+                if gray {
+                    // 4096..60160 to 0..65535, with three bits more
+                    v = (v.min((1 << 19) - 1) * 306429 - 10041161728) >> 18;
+                }
+                o.copy_from_slice(&(((v + 4) >> 3).clamp(0, 65535) as u16).to_le_bytes());
+            }
+        });
+    }
+    Some(dst)
 }
 
 /// Between planar RGB with 10 or 12 bits and packed RGB with 16: bits are dropped, or filled
@@ -1241,28 +1402,8 @@ fn pack(mut it: Inter, dst: &mut VideoFrame) -> Result<()> {
             }
         }
         PixelKind::Palette => {
-            // Fixed 6x6x6 colour cube + grays. (The `palettegen`/`paletteuse` filters do better.)
-            let pal = &mut dst.planes[1].data;
-            for i in 0..216usize {
-                let (r, g, b) = (i / 36, (i / 6) % 6, i % 6);
-                pal[i * 4] = (b * 51) as u8;
-                pal[i * 4 + 1] = (g * 51) as u8;
-                pal[i * 4 + 2] = (r * 51) as u8;
-                pal[i * 4 + 3] = 255;
-            }
-            for i in 216..256usize {
-                let v = ((i - 216) * 255 / 39) as u8;
-                pal[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
-            }
-            let s = dst.planes[0].stride;
-            for y in 0..h {
-                let row = &mut dst.planes[0].data[y * s..(y + 1) * s];
-                for x in 0..w {
-                    let i = y * w + x;
-                    let q = |v: f32| ((v.clamp(0.0, 1.0) * 5.0) + 0.5) as usize;
-                    row[x] = (q(it.c[0][i]) * 36 + q(it.c[1][i]) * 6 + q(it.c[2][i])) as u8;
-                }
-            }
+            // (made of `bgr8`, see `with_fixed_palette`)
+            return Err(Error::unsupported("conversion to a palette"));
         }
     }
     Ok(())
@@ -1271,6 +1412,29 @@ fn pack(mut it: Inter, dst: &mut VideoFrame) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Errors of the last row go on in the next picture, and equal pictures therefore differ.
+    #[test]
+    fn small_rgb_diffuses_from_picture_to_picture() {
+        let mut gray = VideoFrame::new(PixelFormat::Rgb24, 64, 9);
+        gray.planes[0].data.fill(100);
+        let mut stream = Converter::default();
+        let first = stream.convert(&gray, PixelFormat::Bgr8).unwrap();
+        let second = stream.convert(&gray, PixelFormat::Bgr8).unwrap();
+        assert_eq!(first.planes[0].data, convert(&gray, PixelFormat::Bgr8).unwrap().planes[0].data);
+        assert_ne!(first.planes[0].data, second.planes[0].data);
+        // a palette is the same with the colours written down
+        let pal = convert(&gray, PixelFormat::Pal8).unwrap();
+        assert_eq!((pal.format, &pal.planes[0].data), (PixelFormat::Pal8, &first.planes[0].data));
+        assert_eq!(
+            convert(&pal, PixelFormat::Rgb24).unwrap().planes[0].data,
+            convert(&first, PixelFormat::Rgb24).unwrap().planes[0].data
+        );
+        // the mean stays, whichever way the levels go
+        let wide = convert(&second, PixelFormat::Rgb24).unwrap();
+        let mean = wide.planes[0].data.iter().map(|&v| v as usize).sum::<usize>() / wide.planes[0].data.len();
+        assert!((96..=104).contains(&mean), "{mean}");
+    }
 
     fn gradient(fmt: PixelFormat, w: usize, h: usize) -> VideoFrame {
         let mut f = VideoFrame::new(PixelFormat::Rgb24, w, h);
@@ -1301,7 +1465,10 @@ mod tests {
             }
             let back = convert(&f, PixelFormat::Rgb24).unwrap();
             let d = fmt.desc();
-            let lossy = d.log2_cw > 0 || d.log2_ch > 0 || fmt.is_gray() || matches!(d.kind, PixelKind::Palette);
+            let subsampled = d.log2_cw > 0 || d.log2_ch > 0;
+            // (one byte per pixel: see `small_rgb_diffuses_from_picture_to_picture`)
+            let dithered = sws::small_rgb(fmt).is_some();
+            let lossy = subsampled || fmt.is_gray() || matches!(d.kind, PixelKind::Palette) || dithered;
             if !lossy {
                 assert!(max_diff(&reference, &back) <= 3, "{fmt}: {}", max_diff(&reference, &back));
             }

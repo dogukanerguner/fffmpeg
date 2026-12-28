@@ -737,7 +737,15 @@ pub(crate) fn effective_delay(g: Option<Gce>) -> u16 {
 // Encoder
 // ---------------------------------------------------------------------------------
 
+/// What the encoder asks for, as ffmpeg's does: true colour is dithered to the fixed palette
+/// of `bgr8` on its way here.
+pub(crate) const PIX_FMTS: &[PixelFormat] =
+    &[PixelFormat::Bgr8, PixelFormat::Rgb8, PixelFormat::Gray8, PixelFormat::Pal8];
+
+/// What it takes. Pictures handed over in true colour get a palette of their own.
 pub(crate) const ENC_FORMATS: &[PixelFormat] = &[
+    PixelFormat::Bgr8,
+    PixelFormat::Rgb8,
     PixelFormat::Rgb24,
     PixelFormat::Rgba,
     PixelFormat::Bgra,
@@ -771,6 +779,30 @@ struct Picture {
     clear_after: bool,
     dither: bool,
     colors: usize,
+    flags: Flags,
+}
+
+/// `-gifflags`.
+#[derive(Clone, Copy)]
+struct Flags {
+    /// Only the changed part of a picture is written.
+    offsetting: bool,
+    /// Unchanged pixels become transparent.
+    transdiff: bool,
+}
+
+/// The colours of a format with a fixed palette.
+fn fixed_palette(f: PixelFormat) -> Option<[[u8; 3]; 256]> {
+    fn level(v: usize, step: usize) -> u8 {
+        (v * step) as u8
+    }
+    let color: fn(usize) -> [u8; 3] = match f {
+        PixelFormat::Gray8 => |i| [i as u8; 3],
+        PixelFormat::Bgr8 => |i| [level(i & 7, 36), level(i >> 3 & 7, 36), level(i >> 6, 85)],
+        PixelFormat::Rgb8 => |i| [level(i >> 5, 36), level(i >> 2 & 7, 36), level(i & 3, 85)],
+        _ => return None,
+    };
+    Some(std::array::from_fn(color))
 }
 
 /// A payload that is finished or still being encoded on the thread pool.
@@ -805,6 +837,7 @@ struct GifEncoder {
     dither: bool,
     /// Largest palette of a true-colour picture (the transparent entry included).
     colors: usize,
+    flags: Flags,
     /// Previous source picture, `None` when the canvas is cleared / unknown.
     prev: Option<Arc<Vec<u32>>>,
     size: (usize, usize),
@@ -833,6 +866,14 @@ fn resolve(f: &VideoFrame) -> Result<Vec<u32>> {
         }
         Ok(())
     };
+    if let Some(palette) = fixed_palette(f.format) {
+        need(w)?;
+        let lut = palette.map(|[r, g, b]| pack(r, g, b));
+        for y in 0..h {
+            out.extend(p.data[y * p.stride..][..w].iter().map(|&i| lut[i as usize]));
+        }
+        return Ok(out);
+    }
     match f.format {
         PixelFormat::Rgb24 | PixelFormat::Bgr24 => {
             need(w * 3)?;
@@ -860,12 +901,6 @@ fn resolve(f: &VideoFrame) -> Result<Vec<u32>> {
                         pack(c[0], c[1], c[2])
                     }
                 }));
-            }
-        }
-        PixelFormat::Gray8 => {
-            need(w)?;
-            for y in 0..h {
-                out.extend(p.data[y * p.stride..][..w].iter().map(|&v| pack(v, v, v)));
             }
         }
         PixelFormat::Pal8 => {
@@ -910,12 +945,26 @@ fn palettise_indexed(
     let (x0, y0, w, h) = rect;
     let fw = f.width;
     let p = &f.planes[0];
-    let mut palette = vec![0u8; 768];
-    if f.format == PixelFormat::Gray8 {
-        for (i, c) in palette.chunks_exact_mut(3).enumerate() {
-            c.fill(i as u8);
+    if let Some(palette) = fixed_palette(f.format) {
+        // always the whole of it: no picture needs a table of its own
+        let mut idx: Vec<u8> = (y0..y0 + h).flat_map(|y| &p.data[y * p.stride + x0..][..w]).copied().collect();
+        // unchanged pixels take the first index that this part does not use, if there is one
+        let mut trans = None;
+        if let Some(changed) = changed {
+            let mut used = [false; 256];
+            idx.iter().for_each(|&v| used[v as usize] = true);
+            trans = used.iter().position(|u| !u).map(|t| t as u8);
+            if let Some(t) = trans {
+                for (y, row) in (y0..).zip(idx.chunks_exact_mut(w)) {
+                    let mask = &changed[y * fw + x0..][..w];
+                    row.iter_mut().zip(mask).filter(|(_, c)| !**c).for_each(|(v, _)| *v = t);
+                }
+            }
         }
-    } else {
+        return Paletted { x: x0, y: y0, w, h, idx, palette: palette.as_flattened().to_vec(), trans };
+    }
+    let mut palette = vec![0u8; 768];
+    {
         for (c, e) in palette.chunks_exact_mut(3).zip(f.planes[1].data.chunks_exact(4)) {
             c.copy_from_slice(&[e[2], e[1], e[0]]);
         }
@@ -1034,13 +1083,15 @@ fn encode_picture(p: &Picture) -> Vec<u8> {
         }
         if p.clear_after {
             // the whole canvas is wiped after this picture: it must cover all of it
+        } else if !p.flags.offsetting {
+            // the whole picture
         } else if x_min > x_max {
-            // nothing changed: a 1x1 transparent update keeps the timing
-            rect = (0, 0, 1, 1);
+            // nothing changed: a single pixel keeps the timing
+            rect = (w - 1, h - 1, 1, 1);
         } else {
             rect = (x_min, y_min, x_max - x_min + 1, y_max - y_min + 1);
         }
-        changed = Some(mask);
+        changed = Some(mask).filter(|_| p.flags.transdiff);
     }
     // Decoders clear to "transparent" only when the disposed picture declares a
     // transparent index (otherwise to the background colour), so force one.
@@ -1056,7 +1107,14 @@ fn encode_picture(p: &Picture) -> Vec<u8> {
     }
     let mut data = Vec::with_capacity(pal.idx.len() / 2 + 16);
     lzw_encode(bits.max(2), &pal.idx, &mut data);
-    let screen = Screen { width: w, height: h, bg: pal.trans.unwrap_or(0), aspect: 0, gct: Some(&pal.palette) };
+    let fixed = p.indexed.as_ref().is_some_and(|f| f.format != PixelFormat::Pal8);
+    let screen = Screen {
+        width: w,
+        height: h,
+        bg: if fixed { 31 } else { pal.trans.unwrap_or(31) },
+        aspect: 0,
+        gct: Some(&pal.palette),
+    };
     let image = Image {
         gce: Some(Gce { disposal, delay: 0, trans: pal.trans }),
         x: pal.x,
@@ -1114,7 +1172,7 @@ impl Encoder for GifEncoder {
         }
         let cur = resolve(v)?;
         // A picture with holes must not show the previous one through them.
-        let opaque = matches!(v.format, PixelFormat::Rgb24 | PixelFormat::Bgr24 | PixelFormat::Gray8);
+        let opaque = matches!(v.format, PixelFormat::Rgb24 | PixelFormat::Bgr24) || fixed_palette(v.format).is_some();
         let transparent = !opaque && cur.iter().any(|&c| c == 0);
         if let Some(prev) = self.held.take() {
             self.emit(prev, transparent);
@@ -1129,7 +1187,7 @@ impl Encoder for GifEncoder {
         let prev = self.prev.take();
         packet.key = prev.is_none();
         self.prev = if transparent { None } else { Some(cur.clone()) };
-        let indexed = matches!(v.format, PixelFormat::Pal8 | PixelFormat::Gray8).then(|| Arc::new(v.clone()));
+        let indexed = (v.format == PixelFormat::Pal8 || fixed_palette(v.format).is_some()).then(|| Arc::new(v.clone()));
         let picture = Picture {
             size,
             cur,
@@ -1139,6 +1197,7 @@ impl Encoder for GifEncoder {
             clear_after: false,
             dither: self.dither,
             colors: self.colors,
+            flags: self.flags,
         };
         // Nearly every picture is followed by an opaque one: start on that assumption
         // instead of waiting for the next picture (or the end of the stream).
@@ -1184,6 +1243,25 @@ pub(crate) fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         Some(n) if (2..=256).contains(&n) => n,
         Some(n) => return Err(Error::arg(format!("gif: colors must be between 2 and 256, not {n}"))),
     };
+    // (`+a-b` changes the default of both, a plain list replaces it)
+    let (mut offsetting, mut transdiff) = (true, true);
+    if let Some(text) = cfg.options.get("gifflags") {
+        let text = text.trim();
+        if !text.starts_with(['+', '-']) {
+            (offsetting, transdiff) = (false, false);
+        }
+        let mut on = true;
+        for part in text.split_inclusive(['+', '-']) {
+            let name = part.trim_end_matches(['+', '-']);
+            match name {
+                "" | "0" => {}
+                "offsetting" => offsetting = on,
+                "transdiff" => transdiff = on,
+                _ => return Err(Error::arg(format!("gif: unknown flag '{name}' in -gifflags"))),
+            }
+            on = !part.ends_with('-');
+        }
+    }
     // Pictures are encoded on the shared pool unless one thread was asked for or this
     // already is a pool thread (waiting for the pool from inside it could starve it).
     let threads = match cfg.options.get_parsed::<usize>("threads")? {
@@ -1196,6 +1274,7 @@ pub(crate) fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         time_base: cfg.time_base,
         dither,
         colors,
+        flags: Flags { offsetting, transdiff },
         prev: None,
         size: (0, 0),
         held: None,

@@ -29,7 +29,7 @@ pub fn scale_formats() -> Vec<PixelFormat> {
             matches!(
                 f.desc().kind,
                 PixelKind::PlanarYuv | PixelKind::Gray | PixelKind::PackedRgb | PixelKind::PlanarRgb
-            )
+            ) && !matches!(f, PixelFormat::Rgb8 | PixelFormat::Bgr8)
         })
         .collect()
 }
@@ -334,6 +334,8 @@ fn yuv_sibling(like: PixelFormat, log2_cw: u8, log2_ch: u8) -> Option<PixelForma
 /// The format a picture is scaled into on its way to `want`: `want` itself where the
 /// 8-bit scaler converts in the same pass, or where both are planar YUV of one family.
 fn mid_format(input: PixelFormat, want: PixelFormat) -> Option<PixelFormat> {
+    // a palette is made of RGB with one byte per pixel, in a last step
+    let want = if want == PixelFormat::Pal8 { PixelFormat::Bgr8 } else { want };
     let (i, w) = (input.desc(), want.desc());
     if input != want && sws::Scaler::supports(input, want) {
         return Some(want);
@@ -628,7 +630,16 @@ impl Filter for Scale {
                 Some(want) if want != src.format => {
                     let filtered = self.accurate && src.format.is_yuv() && want.is_rgb()
                         || fffmpeg_core::pixconv::takes_scaler(&src, want, &target);
-                    let own = if filtered && self.own_filter() { self.scale_exact(&src, target) } else { None };
+                    // (error diffusion goes on from picture to picture)
+                    let small = matches!(want, PixelFormat::Rgb8 | PixelFormat::Bgr8);
+                    let own = if small {
+                        let doubled = if self.accurate { None } else { fffmpeg_core::pixconv::for_small_rgb(&src) };
+                        self.scale_exact(doubled.as_ref().unwrap_or(&src), target)
+                    } else if filtered && self.own_filter() {
+                        self.scale_exact(&src, target)
+                    } else {
+                        None
+                    };
                     match own {
                         Some(dst) => dst,
                         None => fffmpeg_core::pixconv::convert_with(&src, want, target)?,
@@ -818,7 +829,7 @@ mod tests {
         assert_eq!(ok, Some(true));
         assert_eq!((rgb.format, rgb.width, rgb.height), (PixelFormat::Rgb24, 32, 16));
         // nothing to negotiate for formats the scaler cannot reach in one pass
-        let (ok, v) = run(Some(PixelFormat::Pal8));
+        let (ok, v) = run(Some(PixelFormat::MonoBlack));
         assert_eq!(ok, Some(false));
         assert_eq!(v.format, PixelFormat::Yuv420p);
         // and no conversion when the size stays
