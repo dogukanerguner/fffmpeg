@@ -11,15 +11,16 @@ use fffmpeg_core::{
 use rayon::prelude::*;
 use std::collections::VecDeque;
 
-/// `a * b + c` the way the reference build evaluates it: fused on AArch64 (its compiler
-/// contracts the expression), separate operations elsewhere.
+/// `a * b + c` the way the reference build evaluates it: fused on Apple's AArch64 (Clang
+/// contracts the expression), separate operations elsewhere (also in the builds for AArch64
+/// Linux, which GCC makes).
 #[inline(always)]
 fn madd(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     {
         a.mul_add(b, c)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
     {
         a * b + c
     }

@@ -101,6 +101,9 @@ pub trait Stage: Send {
         drop(deferred);
         self.emit(packet, blocks, out)
     }
+    /// Called with the decoded packets of a batch before they are emitted one by one: a
+    /// chance to finish what was deferred on several cores.
+    fn finish_batch(&mut self, _decoded: &mut [Decoded]) {}
     fn reset(&mut self);
 }
 
@@ -353,9 +356,10 @@ impl<K: Kernel, S: Stage> ChunkedDecoder<K, S> {
             wait = false;
             let batch = self.in_flight.pop_front().unwrap();
             let n = batch.packets.len() - batch.start;
-            let result = result.unwrap_or_else(|| {
+            let mut result = result.unwrap_or_else(|| {
                 Job::<K>::failed(n, Tail { before: vec![K::INITIAL_CARRY; self.cfg.max_warmup], end: K::INITIAL_CARRY })
             });
+            self.stage.finish_batch(&mut result.decoded);
             for (packet, d) in batch.packets[batch.start..].iter().zip(result.decoded) {
                 self.stage.emit_deferred(packet, d.blocks, d.deferred, &mut self.frames);
                 self.errors.extend(d.error);

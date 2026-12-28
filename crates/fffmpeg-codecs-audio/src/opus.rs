@@ -129,26 +129,28 @@ struct OpusKernel {
 }
 
 impl Kernel for OpusKernel {
-    fn decode(&mut self, data: &[u8]) -> Result<Pcm> {
+    fn decode(&mut self, data: &[u8], reuse: Pcm) -> Result<Pcm> {
         let ch = self.channels;
         let gain = self.gain;
-        let mut planes: Pcm = vec![Vec::new(); ch];
+        let mut planes = reuse;
+        planes.resize_with(ch, Vec::new);
         match &mut self.backend {
             DecBackend::Single(d) => {
                 let n = d.decode(data, MAX_FRAME, &mut self.pcm).map_err(codec_error)?;
                 let pcm = &self.pcm[..n.min(MAX_FRAME) * ch];
+                planes.iter_mut().for_each(Vec::clear);
                 if ch == 2 {
-                    planes[0] = pcm.chunks_exact(2).map(|s| s[0] * gain).collect();
-                    planes[1] = pcm.chunks_exact(2).map(|s| s[1] * gain).collect();
+                    planes[0].extend(pcm.chunks_exact(2).map(|s| s[0] * gain));
+                    planes[1].extend(pcm.chunks_exact(2).map(|s| s[1] * gain));
                 } else {
-                    planes[0] = pcm.iter().map(|s| s * gain).collect();
+                    planes[0].extend(pcm.iter().map(|s| s * gain));
                 }
             }
             DecBackend::Multi(d) => {
-                let mut coded: Pcm = vec![Vec::new(); ch];
-                d.decode_planar(data, MAX_FRAME, gain, &mut coded).map_err(codec_error)?;
-                for (plane, &native) in coded.into_iter().zip(VORBIS_TO_NATIVE[ch]) {
-                    planes[native] = plane;
+                d.decode_planar(data, MAX_FRAME, gain, &mut planes).map_err(codec_error)?;
+                let mut coded = std::mem::replace(&mut planes, vec![Vec::new(); ch]);
+                for (plane, &native) in coded.iter_mut().zip(VORBIS_TO_NATIVE[ch]) {
+                    planes[native] = std::mem::take(plane);
                 }
             }
         }

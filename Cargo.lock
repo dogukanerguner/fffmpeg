@@ -547,6 +547,7 @@ version = "0.5.1"
 dependencies = [
  "fffmpeg-audio",
  "fffmpeg-core",
+ "rayon",
  "symphonia",
 ]
 

@@ -13,21 +13,6 @@
 - Pixel formats `rgb8` and `bgr8`, with ffmpeg's dithers; `format=pal8` gives ffmpeg's palette and pixels.
 - RGB to `gray16le` and `yuv444p16le` gives ffmpeg's samples (they were up to 246 too low), and `framerate` with 10 and 12 bits
   those of ffmpeg's `framerate` (up to 4 off).
-- Encoders for E-AC-3, WavPack, G.722 and SBC (the last two write ffmpeg's bytes), decoders for WavPack, G.722 and SBC, and
-  their file formats. TTA in Matroska, read and written.
-- **Filters with 10 and 12 bits per sample.** The blur, colour, deinterlace, field, keying, denoise and analysis filters keep
-  `yuv420p10le` and its relatives, where they went through 8 bits before; `overlay` composes in 10 bits
-  (`format=yuv420p10`, `yuv422p10`, `yuv444p10`, `auto`), and `psnr`, `ssim` and `identity` measure all bits.
-- Pixel formats `yuva420p10le`, `yuva422p10le`, `yuva444p10le`, `gray10le`, `gray12le`, `gbrp10le`, `gbrp12le`, `gbrap10le`
-  and `gbrap12le`, with the scaler and the conversions to and from the others.
-- The filters `colorspace`, `deband`, `hqx`, `xbr`, `super2xsai`, `photosensitivity`, `random`, `replaygain`, `drmeter`,
-  `speechnorm`, `deesser`, `asubboost` and `anlmdn`.
-- `-enc_time_base demux`, `filter`, `-1` and `-2`: `-1` was taken for a time base and left a file with one picture.
-- MP3 files of different sample rates put one behind the other are read to the end; only the first one was heard.
-- `-seek2any` for Matroska and WebM. Font sizes in `mov_text` are read and written.
-- `swapuv` on RGB pictures works on their chroma (it swapped blue and red), blend expressions and modes per component work on
-  RGB pictures, and `siti`, `signalstats` and ten other filters take gray pictures with their full range, as ffmpeg's do.
-- `rotate=ow=rotw(…)` gives ffmpeg's size where it is odd.
 - `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
   was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).
 - `libfffh264 -preset slower` needs 0.7 % fewer bits at equal PSNR in 1 % more time, `veryslow` 1.4 % fewer in 13 % more: 10 %
@@ -45,6 +30,24 @@
 - `rtmp://` and `udp://` on Windows no longer go on with a socket after a timed out call, which the system does not
   allow.
 - Values of `password=`, `passwd=` and `pwd=` are masked in all output, as in the addresses of some cameras.
+- Opus 5.1 decoding on x86-64 needs about 30 % less CPU time, as much as ffmpeg 6.1 on four cores (in 0.5.1 1.35 to 1.5
+  times that of ffmpeg 8), and is 2.6 to 2.7 times as fast there (1.8 to 2.0 before); on one thread 1.15 to 1.2 times as
+  fast (0.8 before). On four cores it needs 53 to 56 MB, no more than ffmpeg (57 to 58).
+- Encoders for E-AC-3, WavPack, G.722 and SBC (the last two write ffmpeg's bytes), decoders for WavPack, G.722 and SBC, and
+  their file formats. TTA in Matroska, read and written.
+- **Filters with 10 and 12 bits per sample.** The blur, colour, deinterlace, field, keying, denoise and analysis filters keep
+  `yuv420p10le` and its relatives, where they went through 8 bits before; `overlay` composes in 10 bits
+  (`format=yuv420p10`, `yuv422p10`, `yuv444p10`, `auto`), and `psnr`, `ssim` and `identity` measure all bits.
+- Pixel formats `yuva420p10le`, `yuva422p10le`, `yuva444p10le`, `gray10le`, `gray12le`, `gbrp10le`, `gbrp12le`, `gbrap10le`
+  and `gbrap12le`, with the scaler and the conversions to and from the others.
+- The filters `colorspace`, `deband`, `hqx`, `xbr`, `super2xsai`, `photosensitivity`, `random`, `replaygain`, `drmeter`,
+  `speechnorm`, `deesser`, `asubboost` and `anlmdn`.
+- `-enc_time_base demux`, `filter`, `-1` and `-2`: `-1` was taken for a time base and left a file with one picture.
+- MP3 files of different sample rates put one behind the other are read to the end; only the first one was heard.
+- `-seek2any` for Matroska and WebM. Font sizes in `mov_text` are read and written.
+- `swapuv` on RGB pictures works on their chroma (it swapped blue and red), blend expressions and modes per component work on
+  RGB pictures, and `siti`, `signalstats` and ten other filters take gray pictures with their full range, as ffmpeg's do.
+- `rotate=ow=rotw(…)` gives ffmpeg's size where it is odd.
 - Opus 5.1 decoding on x86-64 needs a third less CPU time, 0.9 to 1.0 times that of ffmpeg 8 (it was 1.35 to 1.5 times)
   and is 2.7 to 3.1 times as fast on four cores (1.8 to 2.0 before); on one thread 1.1 to 1.2 times as fast (0.8 before).
   WAV → Opus is 1.6 to 1.75 times as fast as ffmpeg with libopus there (1.35 to 1.45 before), with the same bitstream as
@@ -53,6 +56,14 @@
   (1.45 to 1.55 before), 2.1 to 2.2 times on camera pictures on x86-64 (1.7 before). Sizes change by −2 to +1 %.
 - GIF encoding on x86-64: 1.3 to 1.8 times as fast as ffmpeg (1.0 to 1.25 before), same files. `gblur` there needs 5 to
   8 % less CPU time.
+- Linux on AArch64: `lut3d`, `drawbox` with transparency and `xfade` (`fade`, `dissolve`, `zoomin`) now give the bits of
+  ffmpeg as GCC builds it there. We rounded as Apple's compiler does (a fused multiply-add), which is right only on macOS.
+- HE-AAC v2 decoding uses more than one core for the synthesis: on four cores 1.8 to 2.05 times as fast as ffmpeg 6.1 on
+  x86-64 (1.5 to 1.7 before) and 2.8 to 2.95 times on AArch64 (2.1 to 2.2 before). It needs more CPU time for that, still
+  less than ffmpeg. One thread is as fast as before.
+- Raw video and y4m are read into the planes of the picture and written from them without a copy in between: `hstack` and
+  `vstack` need 7 to 29 % less CPU time, 720p → 1080p into a y4m file 5 to 14 % less, and that with 30 to 38 % less memory.
+- PNG encoding needs 70 to 76 MB for 1080p on four cores (97 to 100 before; ffmpeg 6.1: 113 to 259).
 
 ## 0.5.1 — 2026-12-28
 

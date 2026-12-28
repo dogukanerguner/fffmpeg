@@ -197,11 +197,11 @@ fn mix(a: f32, b: f32, m: f32) -> f32 {
 /// `a * b + c` the way the reference computes it on this target.
 #[inline(always)]
 fn madd(a: f32, b: f32, c: f32) -> f32 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
     {
         a.mul_add(b, c)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
     {
         a * b + c
     }

@@ -92,6 +92,8 @@ pub struct Y4mDemuxer {
     streams: Vec<Stream>,
     meta: Metadata,
     frame_size: usize,
+    /// Not empty after `split_planes`.
+    planes: Vec<usize>,
     data_start: u64,
     n: i64,
 }
@@ -150,7 +152,15 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         st.nb_frames = Some(frames);
         st.duration = Some(frames as i64);
     }
-    Ok(Box::new(Y4mDemuxer { input, streams: vec![st], meta: Metadata::new(), frame_size, data_start, n: 0 }))
+    Ok(Box::new(Y4mDemuxer {
+        input,
+        streams: vec![st],
+        meta: Metadata::new(),
+        frame_size,
+        planes: Vec::new(),
+        data_start,
+        n: 0,
+    }))
 }
 
 impl Demuxer for Y4mDemuxer {
@@ -169,8 +179,7 @@ impl Demuxer for Y4mDemuxer {
         if !line.starts_with(b"FRAME") {
             return Err(Error::invalid("y4m: missing FRAME marker"));
         }
-        let data = self.input.read_vec(self.frame_size)?;
-        let mut p = Packet::new(0, data);
+        let mut p = crate::rawvideo::read_picture(&mut self.input, self.frame_size, &self.planes)?;
         p.pts = Some(self.n);
         p.dts = Some(self.n);
         p.duration = 1;
@@ -179,6 +188,9 @@ impl Demuxer for Y4mDemuxer {
         p.pos = Some(pos);
         self.n += 1;
         Ok(p)
+    }
+    fn split_planes(&mut self) {
+        self.planes = crate::rawvideo::plane_sizes(&self.streams[0].params);
     }
     fn seek(&mut self, ts_us: i64) -> Result<()> {
         let tb = self.streams[0].time_base;
@@ -238,8 +250,7 @@ impl Muxer for Y4mMuxer {
         self.out.write(hdr.as_bytes())
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
-        self.out.write(b"FRAME\n")?;
-        self.out.write(&packet.data)
+        crate::rawvideo::write_picture(&mut self.out, b"FRAME\n", packet)
     }
     fn write_trailer(&mut self) -> Result<()> {
         self.out.flush()
