@@ -53,10 +53,12 @@ pub mod analysis;
 pub mod dynamics;
 pub mod loudness;
 pub mod loudnorm;
+pub mod meters;
 
 pub mod denoise;
 pub mod effects;
 pub mod vis;
+pub mod voice;
 
 #[cfg(test)]
 pub mod testutil;
@@ -80,6 +82,8 @@ pub fn register(reg: &mut Registry) {
     denoise::register(reg);
     effects::register(reg);
     vis::register(reg);
+    voice::register(reg);
+    meters::register(reg);
 }
 
 #[cfg(test)]
@@ -99,7 +103,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), total, "duplicate filter names");
-        assert_eq!(total, 83, "unexpected number of registered filters");
+        assert_eq!(total, 89, "unexpected number of registered filters");
         for d in &reg.filters {
             let args = match d.name {
                 "pan" => "stereo|c0=c0|c1=c0",

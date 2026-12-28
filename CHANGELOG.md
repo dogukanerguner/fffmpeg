@@ -21,6 +21,7 @@
 - `-itsscale` counts from the start of the file, and `-copyts -start_at_zero` from the first of the streams that are used.
 - `fffprobe -safe 0` no longer complains about "Unsafe file name".
 - The filters `identity`, `entropy`, `siti` and `bitplanenoise`; VOC files and True Audio (`tta`), read and written.
+- Encoders for E-AC-3, G.722 and SBC (both with ffmpeg's bytes) and WavPack, decoders for the last three, and their file formats.
 - `-seek2any` for MP4 and MOV. The last frame of an MP3 or MP2 file that was cut off is decoded as far as it goes.
 
 ## 0.5.0 — 2026-12-28

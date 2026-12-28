@@ -43,7 +43,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
-| FLAC, MP3, ADTS AAC, AC-3 / E-AC-3 elementary streams | ✓ | ✓ |
+| FLAC, MP3, ADTS AAC, AC-3 / E-AC-3, WavPack, TTA, SBC, G.722 files | ✓ | ✓ |
 | Raw H.264 / HEVC / AV1 OBU / MPEG video | ✓ | ✓ |
 | Image sequences and single images (`image2`), GIF, APNG | ✓ | ✓ |
 | YUV4MPEG, raw video | ✓ | ✓ |
@@ -59,11 +59,13 @@ hundreds of people; this project covers the common paths and is honest about the
 |---|---|---|
 | FLAC | ✓ | ✓ |
 | ALAC encoder (16 / 20 / 24 / 32 bit, up to 8 channels) | – | ✓ |
+| WavPack (lossless: 8 to 32 bit and float, any number of channels; no hybrid or DSD streams) | ✓ | ✓ |
+| G.722, SBC (and mSBC) | ✓ | ✓ |
 | TTA (True Audio; 8 / 16 / 24 bit; in `.tta` files only, not in Matroska) | ✓ | ✓ |
 | AAC-LC | ✓ | ✓ |
 | HE-AAC, HE-AAC v2 (SBR and parametric stereo; mono to 5.1; raw / MP4, ADTS, LATM) | ✓ | — |
 | H.264 / AVC decoder: Baseline, Main, High; 8-bit 4:2:0 progressive; CAVLC + CABAC; frame-threaded; bit-exact with ffmpeg | ✓ | — |
-| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | AC-3 |
+| AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | ✓ (up to 5.1) |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
@@ -679,8 +681,9 @@ This list is long on purpose.
   (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
-  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded) and no
-  E-AC-3 encoder (decoding is native; E-AC-3 enhanced coupling is not supported, as in ffmpeg);
+  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
+  E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
+  frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
   no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
   monochrome (4:0:0) H.264 is not decoded. FFV1 has no version 4 (experimental in ffmpeg), no two-pass
   statistics and no 32-bit or float formats; its frames are all reported as key pictures.

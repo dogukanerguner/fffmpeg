@@ -347,6 +347,10 @@ impl DecClock {
             }
         }
     }
+    /// `samples` samples are left out.
+    pub fn skip(&mut self, samples: usize) {
+        self.since += samples as i64;
+    }
     /// Stamp a frame of `samples` samples.
     pub fn stamp(&mut self, frame: &mut AudioFrame, samples: usize) {
         match self.base {
@@ -387,6 +391,10 @@ impl EncClock {
         if self.anchor.is_none() {
             self.anchor = Some(frame.pts.map_or(0, |p| rescale(p, frame.time_base, self.tb)));
         }
+    }
+    /// That many samples in time base units.
+    pub fn span(&self, samples: usize) -> i64 {
+        rescale(samples as i64, self.rate, self.tb)
     }
     /// Build a packet covering the next `samples` samples.
     pub fn packet(&mut self, data: Vec<u8>, samples: usize) -> Packet {

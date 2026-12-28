@@ -173,6 +173,7 @@ const WAV_TAGS: &[(u16, CodecId)] = &[
     (0x0011, CodecId::AdpcmImaWav),
     (0x0031, CodecId::Gsm),
     (0x0045, CodecId::AdpcmG726),
+    (0x028f, CodecId::AdpcmG722),
     (0x0050, CodecId::Mp2),
     (0x0055, CodecId::Mp3),
     (0x0057, CodecId::AmrNb),
@@ -1393,6 +1394,7 @@ pub fn audio_packet_ns(
             ns(samples, rate)
         }
         CodecId::Ac3 => ns(1536, sample_rate),
+        CodecId::AdpcmG722 => ns(2 * data.len() as u64, sample_rate),
         CodecId::Eac3 => {
             if data.len() < 5 || data[0] != 0x0b || data[1] != 0x77 {
                 return 0;

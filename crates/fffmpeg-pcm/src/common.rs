@@ -44,10 +44,11 @@ impl Chunker {
             CodecId::AdpcmImaWav | CodecId::AdpcmMs => {
                 adpcm::block_samples(params.codec_id, block, params.channels as usize).max(1) as u64
             }
+            CodecId::AdpcmG722 => 2,
             _ => 1,
         };
         // never more than ~1 MiB for absurdly wide frames
-        let frames = if block_samples == 1 { pcm_packet_frames(params.sample_rate) } else { PACKET_FRAMES };
+        let frames = if block_samples <= 2 { pcm_packet_frames(params.sample_rate) } else { PACKET_FRAMES };
         let packet_blocks = (frames / block_samples as usize).min((1 << 20) / block).max(1);
         Chunker {
             input,

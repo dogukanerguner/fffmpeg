@@ -17,6 +17,7 @@ amerge inputs layout_mode
 ametadata mode key value function expr file direct
 amix inputs duration dropout_transition weights normalize
 amovie filename format_name/f stream_index/si seek_point/sp streams/s loop discontinuity dec_threads format_opts
+anlmdn strength/s patch/p research/r output/o smooth/m
 anoisesrc sample_rate/r amplitude/a duration/d color/colour/c seed/s nb_samples/n density
 anull
 anullsrc channel_layout/cl sample_rate/r nb_samples/n duration/d
@@ -32,6 +33,7 @@ asettb expr/tb
 asoftclip type threshold output param oversample
 asplit outputs
 astats length metadata reset measure_perchannel measure_overall
+asubboost dry wet boost decay feedback cutoff slope delay channels
 atempo tempo
 atrim start/starti end/endi start_pts end_pts duration/durationi start_sample end_sample
 avectorscope mode/m rate/r size/s rc gc bc ac rf gf bf af zoom draw scale swap mirror
@@ -68,6 +70,7 @@ cropdetect limit round reset skip reset_count max_outliers mode high low mv_thre
 crystalizer i c
 curves preset master/m red/r green/g blue/b all psfile plot interp
 dcshift shift limitergain
+deesser i m f s
 deflate threshold0 threshold1 threshold2 threshold3
 delogo x y w h show
 despill type mix expand red green blue brightness alpha
@@ -75,6 +78,7 @@ dilation coordinates threshold0 threshold1 threshold2 threshold3
 doubleweave first_field
 drawbox x y width/w height/h color/c thickness/t replace box_source
 drawgrid x y width/w height/h color/c thickness/t replace
+drmeter length
 dynaudnorm framelen/f gausssize/g peak/p maxgain/m targetrms/r coupling/n correctdc/c altboundary/b compress/s threshold/t channels/h overlap/o curve/v
 ebur128 video size meter framelog metadata peak dualmono panlaw target gauge scale integrated range lra_low lra_high sample_peak true_peak
 edgedetect high low mode planes
@@ -149,6 +153,7 @@ pan args
 premultiply planes inplace
 prewitt planes scale delta
 psnr stats_file/f stats_version output_max eof_action shortest repeatlast ts_sync_mode
+replaygain
 reverse
 rgbashift rh rv gh gv bh bv ah av edge
 roberts planes scale delta
@@ -179,6 +184,7 @@ sine frequency/f beep_factor/b sample_rate/r duration/d samples_per_frame
 siti print_summary
 smartblur luma_radius/lr luma_strength/ls luma_threshold/lt chroma_radius/cr chroma_strength/cs chroma_threshold/ct alpha_radius/ar alpha_strength/as alpha_threshold/at
 sobel planes scale delta
+speechnorm peak/p expansion/e compression/c threshold/t raise/r fall/f channels/h invert/i link/l rms/m
 split outputs
 ssim stats_file/f eof_action shortest repeatlast ts_sync_mode
 stereotools level_in level_out balance_in balance_out softclip mutel muter phasel phaser mode slev sbal mlev mpan base delay sclevel phase bmode_in bmode_out

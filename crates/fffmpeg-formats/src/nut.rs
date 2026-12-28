@@ -281,6 +281,7 @@ pub const CODECS: &[CodecId] = &[
     CodecId::Wmav2,
     CodecId::AdpcmMs,
     CodecId::AdpcmImaWav,
+    CodecId::AdpcmG722,
     CodecId::PcmS16le,
     CodecId::PcmS16be,
     CodecId::PcmU8,
@@ -946,6 +947,7 @@ fn audio_samples(p: &CodecParameters, data: &[u8]) -> i64 {
     match p.codec_id {
         CodecId::Mp3 | CodecId::Mp2 | CodecId::Mp1 => MpaHeader::parse(data).map_or(0, |h| h.samples as i64),
         CodecId::Opus => opus_samples(data),
+        CodecId::AdpcmG722 => 2 * data.len() as i64,
         _ => p.frame_size as i64,
     }
 }

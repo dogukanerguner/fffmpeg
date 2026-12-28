@@ -1,0 +1,165 @@
+# Round 6: more audio encoders (WavPack, G.722, SBC, E-AC-3).
+
+@r6-wv-s16 [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/audio.wav -c:a wavpack o.wv
+
+@r6-wv-s24 [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/a24.wav -c:a wavpack o.wv
+
+@r6-wv-51 [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/a51.wav -c:a wavpack o.wv
+
+@r6-wv-mono [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/mono16k.wav -c:a wavpack o.wv
+
+@r6-wv-u8 [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/audio.wav -sample_fmt u8p -c:a wavpack o.wv
+
+@r6-wv-flt [audio] near:o.wv
+ffmpeg -y -v error -i $IN/audio.wav -af volume=0.3:precision=float -sample_fmt fltp -c:a wavpack o.wv
+
+@r6-wv-l4 [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/audio.wav -compression_level 4 -c:a wavpack o.wv
+
+@r6-wv-l8 [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/a24.wav -compression_level 8 -c:a wavpack o.wv
+
+@r6-wv-js [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/audio.wav -joint_stereo 1 -c:a wavpack o.wv
+
+@r6-wv-ac8 [audio] exact:o.wv
+ffmpeg -y -v error -i $IN/audio.wav -ac 8 -c:a wavpack o.wv
+
+@r6-wv-mka [audio] exact:o.mka
+ffmpeg -y -v error -i $IN/a51.wav -c:a wavpack o.mka
+
+@r6-wv-copy [copy] exact:o.wv
+ffmpeg -y -v error -i $IN/a51.wav -c:a wavpack t.mka; ffmpeg -y -v error -i t.mka -c copy o.wv
+
+@r6-wv-ss [trim] stdout
+ffmpeg -y -v error -i $IN/audio.wav -c:a wavpack o.wv; ffmpeg -v error -ss 2.3 -i o.wv -t 1 -f md5 -; ffmpeg -v error -ss 2.3 -i o.wv -c copy -f null -
+
+@r6-wv-probe [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -metadata title=hi -c:a wavpack o.wv; ffprobe -v error -show_entries format_tags=title:format=format_name,duration:stream=codec_name,sample_fmt,channels,duration_ts,bits_per_raw_sample -of csv=p=0 o.wv
+
+@r6-g722-bytes [audio] stdout
+ffmpeg -y -v error -i $IN/mono16k.wav -c:a g722 o.g722; od -An -tx1 -v o.g722 | cksum; ffmpeg -v error -i o.g722 -f md5 -; ffprobe -v error -show_streams o.g722
+
+@r6-g722-wav [audio] stdout
+ffmpeg -y -v error -i $IN/mono16k.wav -c:a g722 o.wav; ffmpeg -v error -i o.wav -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.wav -f md5 -
+
+@r6-g722-au [audio] stdout
+ffmpeg -y -v error -i $IN/mono16k.wav -c:a g722 o.au; ffmpeg -v error -i o.au -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.au -f md5 -
+
+@r6-g722-mkv [audio] stdout
+ffmpeg -y -v error -i $IN/mono16k.wav -c:a g722 o.mkv; ffmpeg -v error -i o.mkv -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.mkv -f md5 -
+
+@r6-g722-nut [audio] stdout
+ffmpeg -y -v error -i $IN/mono16k.wav -c:a g722 o.nut; ffmpeg -v error -i o.nut -c copy -f framemd5 - | grep -v '^#software'; ffmpeg -v error -i o.nut -f md5 -
+
+@r6-g722-stereo [errors] 
+ffmpeg -y -v error -i $IN/audio.wav -ac 2 -c:a g722 o.g722; ffmpeg -y -v error -i $IN/audio.wav -c:a g722 o.wav; ffprobe -v error -show_entries stream=channels,sample_rate -of csv=p=0 o.wav
+
+@r6-sbc-def [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -c:a sbc o.sbc; od -An -tx1 -v o.sbc | cksum
+
+@r6-sbc-200k [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -b:a 200k -c:a sbc o.sbc; od -An -tx1 -v o.sbc | cksum
+
+@r6-sbc-512k [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -b:a 512k -c:a sbc o.sbc; od -An -tx1 -v o.sbc | cksum
+
+@r6-sbc-mono [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -ac 1 -c:a sbc o.sbc; od -An -tx1 -v o.sbc | cksum
+
+@r6-sbc-ms [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -ac 1 -ar 16000 -msbc 1 -c:a sbc o.sbc; od -An -tx1 -v o.sbc | cksum
+
+@r6-sbc-delay [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -sbc_delay 0.005 -c:a sbc o.sbc; od -An -tx1 -v o.sbc | cksum
+
+@r6-sbc-q [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -global_quality 1000 -c:a sbc o.sbc; od -An -tx1 -v o.sbc | cksum
+
+@r6-sbc-48k [audio] stdout
+ffmpeg -y -v error -i $IN/a24.wav -ar 48000 -c:a sbc o.sbc; od -An -tx1 -v o.sbc | cksum
+
+@r6-sbc-dec [audio] near:o.wav:60
+ffmpeg -y -v error -i $IN/audio.wav -c:a sbc t.sbc; ffmpeg -y -v error -i t.sbc o.wav
+
+@r6-eac3-def [audio] lossy:o.eac3
+ffmpeg -y -v error -i $IN/audio.wav -c:a eac3 o.eac3
+
+@r6-eac3-192k [audio] lossy:o.eac3
+ffmpeg -y -v error -i $IN/audio.wav -b:a 192k -c:a eac3 o.eac3
+
+@r6-eac3-64k [audio] lossy:o.eac3
+ffmpeg -y -v error -i $IN/audio.wav -ac 1 -b:a 64k -c:a eac3 o.eac3
+
+@r6-eac3-96k [audio] lossy:o.eac3
+ffmpeg -y -v error -i $IN/audio.wav -ar 32000 -b:a 96k -c:a eac3 o.eac3
+
+@r6-eac3-mp4 [audio] lossy:o.mp4
+ffmpeg -y -v error -i $IN/a51.wav -c:a eac3 -b:a 448k o.mp4
+
+@r6-eac3-mkv [audio] lossy:o.mkv
+ffmpeg -y -v error -i $IN/a51.wav -c:a eac3 -b:a 448k o.mkv
+
+@r6-eac3-ts [audio] lossy:o.ts
+ffmpeg -y -v error -i $IN/a51.wav -c:a eac3 -b:a 448k o.ts
+
+# audio filters
+
+@r6-af-asub-2 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "asubboost=boost=8:decay=0.7:feedback=0.8:cutoff=300:slope=0.9:delay=35" -c:a pcm_s16le o.wav
+
+@r6-af-asub-3 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/a51.wav -af "asubboost=dry=0.5:wet=0.9:channels=FL+FR" -c:a pcm_s16le o.wav
+
+@r6-af-speech-2 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "speechnorm=e=10:r=0.01:f=0.02:c=4:t=0.1" -c:a pcm_s16le o.wav
+
+@r6-af-speech-link [audio] near:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "speechnorm=e=10:r=0.01:link=1" -c:a pcm_s16le o.wav
+
+@r6-af-speech-rms [audio] near:o.wav
+ffmpeg -y -v error -i $IN/mono16k.wav -af "speechnorm=e=20:r=0.1:rms=0.3:p=0.9" -c:a pcm_s16le o.wav
+
+@r6-af-speech-inv [audio] near:o.wav
+ffmpeg -y -v error -i $IN/a24.wav -af "speechnorm=e=4:invert=1:threshold=0.05" -c:a pcm_s16le o.wav
+
+@r6-af-deess-2 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "deesser=i=0.6:m=0.8:f=0.7" -c:a pcm_s16le o.wav
+
+@r6-af-deess-e [audio] near:o.wav
+ffmpeg -y -v error -i $IN/mono16k.wav -af "deesser=i=0.5:s=e" -c:a pcm_s16le o.wav
+
+@r6-af-nlm-2 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/audio.wav -af "anlmdn=s=0.001:p=0.004:r=0.01" -c:a pcm_s16le o.wav
+
+@r6-af-nlm-n [audio] near:o.wav
+ffmpeg -y -v error -i $IN/mono16k.wav -af "anlmdn=s=0.01:o=n" -c:a pcm_s16le o.wav
+
+@r6-af-nlm-i [audio] near:o.wav
+ffmpeg -y -v error -i $IN/a51.wav -af "anlmdn=o=i:m=20" -c:a pcm_s16le o.wav
+
+@r6-ms-dr-audio [filters] stdout
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af drmeter=length=0.7 -f null - 2>&1 | grep 'DR' | sed 's/.*] //'
+
+@r6-ms-dr-a51 [filters] stdout
+ffmpeg -hide_banner -nostats -i $IN/a51.wav -af drmeter=length=0.05 -f null - 2>&1 | grep 'DR' | sed 's/.*] //'
+
+@r6-ms-dr-mono16k [filters] stdout
+ffmpeg -hide_banner -nostats -i $IN/mono16k.wav -af drmeter=length=0.3 -f null - 2>&1 | grep 'DR' | sed 's/.*] //'
+
+@r6-ms-rg-audio [filters] stdout
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af replaygain -f null - 2>&1 | grep track_ | sed 's/.*] //'
+
+@r6-ms-rg-audio-48k [filters] stdout
+ffmpeg -hide_banner -nostats -i $IN/audio.wav -af aresample=48000,replaygain -f null - 2>&1 | grep track_ | sed 's/.*] //'
+
+@r6-ms-rg-a51 [filters] stdout
+ffmpeg -hide_banner -nostats -i $IN/a51.wav -af replaygain -f null - 2>&1 | grep track_ | sed 's/.*] //'
+
+@r6-ms-rg-a24 [filters] stdout
+ffmpeg -hide_banner -nostats -i $IN/a24.wav -af replaygain -f null - 2>&1 | grep track_ | sed 's/.*] //'

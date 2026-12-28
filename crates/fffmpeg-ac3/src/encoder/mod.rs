@@ -263,7 +263,12 @@ impl Ac3Encoder {
         let coupling = coupling_range(mode, band, fbw, rate, bandwidth_code);
         let rematrix = o.get_bool("stereo_rematrixing", true);
 
-        let mut params = CodecParameters::audio(if eac3 { CodecId::Eac3 } else { CodecId::Ac3 }, p.sample_rate, p.channels, SampleFormat::F32);
+        let mut params = CodecParameters::audio(
+            if eac3 { CodecId::Eac3 } else { CodecId::Ac3 },
+            p.sample_rate,
+            p.channels,
+            SampleFormat::F32,
+        );
         params.channel_mask = mask;
         params.bit_rate = bit_rate;
         params.frame_size = FRAME_SIZE as u32;
