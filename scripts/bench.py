@@ -7,6 +7,10 @@ result with ffmpeg as the referee (bit-exact match, or PSNR / size for lossy job
     python3 scripts/bench.py [--runs 3] [--only substring] [--out docs/BENCHMARKS.md]
 
 Inputs are synthesised with ffmpeg into a temp directory, so no media files are needed.
+The exception are the H.264 decode jobs on camera pictures: they use the beginning of
+four public test clips (media.xiph.org), encoded with ffmpeg's libx264. The encoded files
+are kept in --clips DIR (default ~/.cache/fffmpeg-bench); without network access and
+without these files the jobs are left out.
 
 Runs on macOS and Linux. A job that names a codec one of the two tools does not have on
 this machine (for example the Apple VideoToolbox / AudioToolbox codecs on Linux) is
@@ -160,6 +164,63 @@ class Job:
         self.fff_pre, self.ff_pre = fff_pre, ff_pre  # options placed before -i (input options)
 
 
+# Camera clips: name, label, file at CLIPS_URL, width, height, frames to use, times they are repeated.
+CLIPS_URL = "https://media.xiph.org/video/derf/y4m/"
+CLIPS = [
+    ("crowd", "crowd run 1080p50", "crowd_run_1080p50.y4m", 1920, 1080, 120, 5),
+    ("rush", "rush hour 1080p25", "rush_hour_1080p25.y4m", 1920, 1080, 120, 8),
+    ("ducks", "ducks 720p50", "ducks_take_off_420_720p50.y4m", 1280, 720, 120, 8),
+    ("four", "video call 720p60", "FourPeople_1280x720_60.y4m", 1280, 720, 240, 8),
+]
+# Encodes of them: clip, label, libx264 options.
+CLIP_ENCODES = [
+    ("crowd", "CRF 23", ["-crf", "23"]),
+    ("crowd", "50 Mbit/s", ["-b:v", "50M", "-maxrate", "60M", "-bufsize", "60M"]),
+    ("rush", "CRF 23", ["-crf", "23"]),
+    ("ducks", "CRF 23", ["-crf", "23"]),
+    ("four", "CRF 23", ["-crf", "23"]),
+]
+
+
+def camera_labels():
+    """The jobs' labels without the files, to see whether a selection includes them."""
+    labels = {c[0]: c[1] for c in CLIPS}
+    return [("%s, %s" % (labels[clip], enc), "") for clip, enc, _ in CLIP_ENCODES]
+
+
+def camera_clips(cache):
+    """The encoded camera clips as (label, path); fetches and encodes those that are not in `cache`."""
+    os.makedirs(cache, exist_ok=True)
+    have = []
+    for name, label, src, w, h, frames, times in CLIPS:
+        raw = os.path.join(cache, name + ".part.y4m")
+        try:
+            for clip, enc, opts in CLIP_ENCODES:
+                if clip != name:
+                    continue
+                out = os.path.join(cache, "%s-%s.mp4" % (name, re.sub(r"[^a-z0-9]+", "", enc.lower())))
+                if not os.path.exists(out):
+                    if not os.path.exists(raw):
+                        # Only the first frames: the files are gigabytes long.
+                        end = 400 + frames * (w * h * 3 // 2 + 6)
+                        print("fetching the start of %s (%d MiB)" % (src, end >> 20), file=sys.stderr)
+                        sh(["curl", "-sfL", "--retry", "4", "-r", "0-%d" % end, "-o", raw, CLIPS_URL + src])
+                    one, tmp = out + ".one.mp4", out + ".tmp.mp4"
+                    sh([FF, "-v", "error", "-y", "-i", raw, "-frames:v", str(frames), "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                        "-preset", "medium", *opts, one])
+                    # Repeated without encoding again: long enough to time, and every pass starts with a key frame.
+                    sh([FF, "-v", "error", "-y", "-stream_loop", str(times - 1), "-i", one, "-c", "copy", tmp])
+                    os.remove(one)
+                    os.replace(tmp, out)
+                have.append(("%s, %s" % (label, enc), out))
+        except (RuntimeError, OSError) as e:
+            print("no camera clip %s: %s" % (name, str(e).splitlines()[-1]), file=sys.stderr)
+        finally:
+            if os.path.exists(raw):
+                os.remove(raw)
+    return have
+
+
 def build_inputs(d):
     """Synthesise test media with ffmpeg."""
     mk = lambda *a: sh([FF, "-v", "error", "-y", *a])
@@ -207,7 +268,7 @@ def build_inputs(d):
     mk("-i", p("v1080.y4m"), "-frames:v", "30", p("png_in/f_%03d.png"))
 
 
-def jobs(d):
+def jobs(d, clips=()):
     p = lambda f: os.path.join(d, f)
     J = []
     a = "Audio"
@@ -245,7 +306,7 @@ def jobs(d):
     J.append(Job("MKV → MP4 remux (-c copy)", ["-i", p("h264.mkv"), "-c", "copy"], "o.mp4", "copy", p("h264.mp4"), group=c))
     J.append(Job("MP4 → MPEG-TS remux (-c copy)", ["-i", p("h264.mp4"), "-c", "copy"], "o.ts", "copy", p("h264.mp4"), group=c))
     v = "Video"
-    J.append(Job("H.264 1080p software decode → null (all cores)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "none", group=v,
+    J.append(Job("H.264 decode → null, synthetic static pattern 1080p (all cores)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v,
                  fff_pre=["-hwaccel", "none"], ff_pre=["-hwaccel", "none"]))
     J.append(Job("1080p → 720p bicubic scale (raw)", ["-i", p("v1080.y4m"), "-vf", "scale=1280:720"], "o720.y4m", "psnr-cross", group=v))
     J.append(Job("1080p → 720p lanczos scale (raw)", ["-i", p("v1080.y4m"), "-vf", "scale=1280:720:flags=lanczos"], "o720l.y4m",
@@ -269,8 +330,13 @@ def jobs(d):
                  "ohw.mp4", "psnr-scaled", p("h264.mp4"), group=v, fff_args=["-c:v", "h264_videotoolbox"], ff_args=["-c:v", "h264_videotoolbox"]))
     J.append(Job("H.264 → HEVC 1080p (hardware)", ["-i", p("h264.mp4"), "-b:v", "5M", "-an"], "ohevc.mp4", "psnr", p("h264.mp4"), group=v,
                  fff_args=["-c:v", "hevc_videotoolbox"], ff_args=["-c:v", "hevc_videotoolbox"]))
-    J.append(Job("H.264 1080p software decode → null (one thread)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "none", group=v,
+    J.append(Job("H.264 decode → null, synthetic static pattern 1080p (one thread)", ["-i", p("h264.mp4"), "-an", "-f", "null"], "-", "same-frames", group=v,
                  fff_pre=["-hwaccel", "none", "-threads", "1"], ff_pre=["-hwaccel", "none", "-threads", "1"]))
+    for label, path in clips:
+        for threads, opts in (("one thread", ["-threads", "1"]), ("all cores", [])):
+            pre = ["-hwaccel", "none", *opts]
+            J.append(Job("H.264 decode → null, camera: %s (%s)" % (label, threads), ["-i", path, "-an", "-f", "null"], "-", "same-frames",
+                         group=v, fff_pre=pre, ff_pre=pre))
     J.append(Job("1080p → H.264 software (OpenH264 vs libx264 veryfast)", ["-i", p("v1080.y4m"), "-b:v", "4M"], "osw.mp4", "psnr",
                  p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"]))
     for preset in ("veryfast", "medium"):
@@ -341,6 +407,10 @@ def run_job(job, d, runs):
             # fffmpeg decodes the input to the frames of the original
             same = md5_decoded(job.args[1], ["-map", "0:v"], FFF) == md5_decoded(job.ref, ["-map", "0:v"])
             check = "bit-exact ✓" if same else "MISMATCH ✗"
+        elif res.get("fffmpeg") and job.verify == "same-frames":
+            args = ["-map", "0:v", "-fps_mode", "passthrough"]
+            ref, got = md5_decoded(job.args[1], args), md5_decoded(job.args[1], args, FFF)
+            check = "frames identical ✓" if ref == got else "MISMATCH ✗"
         elif res.get("fffmpeg") and job.verify == "copy":
             same = md5_decoded(b, ["-map", "0", "-c", "copy"]) == md5_decoded(a, ["-map", "0", "-c", "copy"]) if res.get("ffmpeg") else False
             dec = md5_decoded(b, ["-map", "0:v"]) == md5_decoded(job.ref, ["-map", "0:v"])
@@ -376,6 +446,8 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--out", default="")
     ap.add_argument("--json", default="")
+    ap.add_argument("--clips", default=os.path.join(os.path.expanduser("~"), ".cache", "fffmpeg-bench"),
+                    help="where the encoded camera clips are kept; empty = leave out the jobs that need them")
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--note", default="", help="extra line for the report header (e.g. machine conditions)")
     a = ap.parse_args()
@@ -386,7 +458,9 @@ def main():
         print("generating inputs in", d, file=sys.stderr)
         build_inputs(d)
         results = []
-        for job in jobs(d):
+        # (fetched only when a selected job uses them)
+        wanted = a.clips and (not a.only or any(a.only.lower() in j.name.lower() for j in jobs(d, camera_labels())))
+        for job in jobs(d, camera_clips(a.clips) if wanted else ()):
             if a.only and a.only.lower() not in job.name.lower():
                 continue
             r = run_job(job, d, a.runs)
