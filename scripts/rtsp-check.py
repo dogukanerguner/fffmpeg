@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""rtsp-check.py SOURCE RECEIVED SECONDS [lossy]: is what was received a piece of the source?
+
+Pictures are compared decoded, sound as packets. From the first one that is the same, all
+have to be there in their order, with times without holes. Prints how far sound and picture
+are apart, compared with the source. "lossy": some may be missing."""
+import subprocess, sys
+
+src, got, secs, lossy = sys.argv[1], sys.argv[2], float(sys.argv[3]), len(sys.argv) > 4
+
+
+def units(path, kind):
+    copy = ["-c", "copy"] if kind == "a" else ["-fps_mode", "passthrough"]
+    cmd = ["ffmpeg", "-v", "quiet", "-i", path, "-map", f"0:{kind}:0", *copy, "-f", "framemd5", "-"]
+    base, out = 1.0, []
+    for l in subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines():
+        if l.startswith("#tb 0: "):
+            n, d = l[7:].split("/")
+            base = int(n) / int(d)
+        elif not l.startswith("#"):
+            f = [x.strip() for x in l.split(",")]
+            out.append((int(f[2]) * base, f[5]))
+    return out
+
+
+bad, say, delay = [], [], {}
+for kind in "va":
+    s, g = units(src, kind), units(got, kind)
+    step = (s[-1][0] - s[0][0]) / (len(s) - 1)
+    at = {}
+    for i, (_, h) in enumerate(s):
+        at.setdefault(h, i)
+    first = next((i for i, (_, h) in enumerate(g) if h in at), None)
+    if first is None:
+        bad.append(f"{kind}: nothing of {len(g)} is known")
+        continue
+    run, start = g[first:], at[g[first][1]]
+    same = sum(1 for i, (_, h) in enumerate(run) if start + i < len(s) and s[start + i][1] == h)
+    known = sum(1 for _, h in run if h in at)
+    holes = sum(1 for a, b in zip(run, run[1:]) if not 0.4 * step < b[0] - a[0] < 1.6 * step)
+    delay[kind] = run[0][0] - s[start][0]
+    say.append(f"{kind} {len(g)} ({known if lossy else same} right, from {start}, {holes} holes)")
+    if len(g) < (secs - 1.5) / step * (0.5 if lossy else 1):
+        bad.append(f"{kind}: too few")
+    if not lossy and (same != len(run) or holes or first > (70 if kind == "v" else 2)):
+        bad.append(f"{kind}: not the same")
+if len(delay) == 2:
+    off = (delay["a"] - delay["v"]) * 1000
+    say.append(f"sound {off:+.0f} ms")
+    if abs(off) > 60:
+        bad.append("not in sync")
+print(", ".join(say), "; ".join(bad))
+sys.exit(1 if bad else 0)
