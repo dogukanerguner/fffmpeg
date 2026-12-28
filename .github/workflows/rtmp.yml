@@ -21,6 +21,10 @@ on:
         description: "Only these parts of the RTP checks: ffmpeg, gstreamer, mediamtx, live555, icecast (empty = all)"
         required: false
         default: ""
+      whip_parts:
+        description: "Only these parts of the WHIP checks: mediamtx, gstreamer, aiortc (empty = all)"
+        required: false
+        default: ""
       stress:
         description: "Only the stress test on Windows, for so many minutes"
         required: false
@@ -82,7 +86,7 @@ jobs:
       - name: Servers
         run: |
           set -o pipefail
-          timeout -k 10 2000 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} ${{ matrix.protocol == 'rtp' && inputs.rtp_parts || '' }} 2>&1 | tee servers.txt
+          timeout -k 10 2000 scripts/${{ matrix.protocol }}-servers.sh target/release/fffmpeg ${{ matrix.protocol == 'srt' && inputs.srt_parts || '' }} ${{ matrix.protocol == 'rtp' && inputs.rtp_parts || '' }} ${{ matrix.protocol == 'whip' && inputs.whip_parts || '' }} 2>&1 | tee servers.txt
       - name: Summary
         if: always()
         run: (echo '```'; grep -E "^(==|ok|FAIL|all good|  )" servers.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true
@@ -117,7 +121,7 @@ jobs:
 
   # The handshake and the socket on another system, against the Windows build of MediaMTX.
   windows-whip:
-    if: ${{ !inputs.stress && contains(inputs.protocols || 'whip', 'whip') }}
+    if: ${{ !inputs.stress && contains(inputs.protocols || 'whip', 'whip') && !inputs.whip_parts }}
     name: whip on Windows
     runs-on: windows-latest
     timeout-minutes: 90
