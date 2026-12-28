@@ -4,7 +4,7 @@ use super::info::{ChapterInfo, Media, ProgramInfo, Scan, SideData, StreamInfo};
 use super::mp4meta;
 use fffmpeg_core::registry::FormatDesc;
 use fffmpeg_core::traits::Demuxer;
-use fffmpeg_core::{CodecId, MediaType, Rational, Stream};
+use fffmpeg_core::{CodecId, MediaType, Metadata, Orientation, Rational, Stream};
 use std::io::Read;
 
 fn head(path: &str, n: usize) -> Vec<u8> {
@@ -585,18 +585,9 @@ fn ogg(media: &mut Media, streams: &[Stream]) {
 /// A stream's rotation (which demuxers report as a `rotate` entry) as a display matrix.
 fn display_matrix(s: &mut StreamInfo) {
     if let Some(i) = s.tags.iter().position(|(k, _)| k == "rotate") {
-        let rot = s.tags.remove(i).1.parse::<i32>();
-        let Ok(rot) = rot else { return };
-        let one = 1 << 16;
-        let m = match rot.rem_euclid(360) {
-            90 => Some([0, one, 0, -one, 0, 0, 0, 0, 1 << 30]),
-            180 => Some([-one, 0, 0, 0, -one, 0, 0, 0, 1 << 30]),
-            270 => Some([0, -one, 0, one, 0, 0, 0, 0, 1 << 30]),
-            _ => None,
-        };
-        if let Some(m) = m {
-            s.side_data.push(SideData::DisplayMatrix(m));
-        }
+        let mut md = Metadata::new();
+        md.set("rotate", s.tags.remove(i).1);
+        s.side_data.push(SideData::DisplayMatrix(Orientation::of(&md).matrix()));
     }
 }
 
@@ -987,6 +978,9 @@ fn psi(path: &str) -> Psi {
 }
 
 fn mpegts(media: &mut Media, path: &str, scan: Option<&Scan>) {
+    for s in &mut media.streams {
+        s.untyped = s.media == MediaType::Data && s.codec_id == CodecId::Unknown;
+    }
     let psi = psi(path);
     remove_tag(&mut media.format.tags, "service_name");
     remove_tag(&mut media.format.tags, "service_provider");

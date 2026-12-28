@@ -663,10 +663,7 @@ impl Mp4Demuxer {
             self.timecode_refs.push((index, trak.tmcd_refs.clone()));
         }
         if st.params.is_video() {
-            let rot = rotation_from_matrix(&trak.matrix);
-            if rot != 0 {
-                st.metadata.set("rotate", rot.to_string());
-            }
+            fffmpeg_core::Orientation::from_matrix(&trak.matrix).store(&mut st.metadata);
         }
         let trex = self.trex.iter().find(|(id, _)| *id == trak.track_id).map(|(_, t)| *t).unwrap_or_default();
         let nb = if samples.is_empty() { 0 } else { trak.sample_count.max(1) as u64 };
@@ -2131,16 +2128,6 @@ fn wvtt_text(sample: &[u8]) -> Option<Vec<u8>> {
     (!out.is_empty()).then_some(out)
 }
 
-/// Clockwise rotation in degrees (0, 90, 180, 270, ...) described by a tkhd matrix.
-fn rotation_from_matrix(m: &[i32; 9]) -> i32 {
-    let (a, b) = (m[0] as f64, m[1] as f64);
-    if a == 0.0 && b == 0.0 {
-        return 0;
-    }
-    let deg = b.atan2(a).to_degrees().round() as i32;
-    deg.rem_euclid(360)
-}
-
 /// Seconds since 1904-01-01 → ISO 8601.
 /// Four bytes the way ffmpeg prints a fourcc: anything unusual as `[n]`.
 fn fourcc_text(v: [u8; 4]) -> String {
@@ -2410,15 +2397,6 @@ fn data_value(tag: &[u8; 4], d: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rotation() {
-        let id = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
-        assert_eq!(rotation_from_matrix(&id), 0);
-        assert_eq!(rotation_from_matrix(&[0, 0x10000, 0, -0x10000, 0, 0, 0, 0, 0x4000_0000]), 90);
-        assert_eq!(rotation_from_matrix(&[-0x10000, 0, 0, 0, -0x10000, 0, 0, 0, 0x4000_0000]), 180);
-        assert_eq!(rotation_from_matrix(&[0, -0x10000, 0, 0x10000, 0, 0, 0, 0, 0x4000_0000]), 270);
-    }
 
     #[test]
     fn dates() {

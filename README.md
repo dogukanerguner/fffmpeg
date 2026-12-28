@@ -520,7 +520,7 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,397 | 2,379 |
 | `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 553 |
-| `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses | 175 | 175 |
+| `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 275 | 275 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 33 | 33 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -651,15 +651,19 @@ This list is long on purpose.
 Measured by the compatibility corpus (`scripts/compat.py`, see *Testing*). Nothing in this list is silent:
 an option that is accepted without doing what ffmpeg does prints a warning.
 
-* **Accepted with a warning, not implemented**: `-display_hflip`, `-display_vflip`,
-  `-isync`, `-frame_drop_threshold`, `-autoscale`, `-copy_unknown`, `-benchmark_all`,
-  `-debug_ts`, `-print_graphs`, `-dump`, `-hex`, `-recast_media`, `-sdp_file`;
-  `-display_rotation` with an angle that is not a multiple of 90°; `-fflags` values other than `bitexact`,
-  `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
+* **Accepted with a warning, not implemented**: `-benchmark_all`, `-print_graphs`, `-dump`, `-hex`, `-recast_media`;
+  `-fflags` values other than `bitexact`, `genpts`, `flush_packets`, `nobuffer`, `autobsf`.
+* **Pictures that change their size on the way** (and sound that changes its rate or channels): the filters start anew and
+  the output keeps its first size, as in ffmpeg. `-noautoscale` lets the size of raw video change; with any other encoder the
+  pictures are scaled all the same, with a warning (ffmpeg writes files whose header does not fit them). `-reinit_filter 0`
+  counts for raw video without filters.
+* `-debug_ts` prints ffmpeg's lines for the demuxer, decoder, filter output, encoder and muxer, without the latencies, the
+  `pkt_dts` of a decoder and the second `filter ->` line; sound is decoded in larger pieces, so there are fewer lines for it.
+* `-sdp_file` is refused as ffmpeg refuses it without an RTP output: there is no RTP muxer here.
 * **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
-  `-shortest_buf_duration`, `-reinit_filter`, `-ignore_unknown`, `-stdin`; the bitstream filters ffmpeg
+  `-shortest_buf_duration`, `-stdin`; the bitstream filters ffmpeg
   inserts by itself (`-bsf aac_adtstoasc`, `h264_mp4toannexb`, `hevc_mp4toannexb`, `null`: the muxers do
   that work). Any other `-bsf` prints a warning and is not applied.
 * **Options nothing reads**: a codec, format or filter option that no component of the conversion takes is

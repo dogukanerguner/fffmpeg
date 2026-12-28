@@ -525,3 +525,307 @@ ffmpeg -v error -i $IN/src.mp4 -vf "scale=iw:ih:flags=accurate_rnd,format=rgb24"
 
 @r4-enc-tb-vfr [rate] stdout
 ffmpeg -y -v error -f lavfi -i testsrc2=s=64x36:r=25:d=1 -vf "settb=1/12800,setpts='trunc(N*512+mod(N,3)*64)'" -fps_mode passthrough -enc_time_base 1/12800 -c:v libx264 -bf 2 o.mp4; ffprobe -v error -show_entries packet=pts,dts,duration -of csv=p=0 o.mp4
+
+# Part two: how a picture is to be shown, streams that change on the way, -isync, -frame_drop_threshold,
+# streams of unknown type.
+
+@r4-show-hflip [input] stdout
+ffmpeg -v error -display_hflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-hflip [input] stdout
+ffmpeg -v error -display_hflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-hflip [mux] stdout
+ffmpeg -y -v error -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-hflip [mux] stdout
+ffmpeg -y -v error -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-vflip [input] stdout
+ffmpeg -v error -display_vflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-vflip [input] stdout
+ffmpeg -v error -display_vflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-vflip [mux] stdout
+ffmpeg -y -v error -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-vflip [mux] stdout
+ffmpeg -y -v error -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-90h [input] stdout
+ffmpeg -v error -display_rotation 90 -display_hflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-90h [input] stdout
+ffmpeg -v error -display_rotation 90 -display_hflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-90h [mux] stdout
+ffmpeg -y -v error -display_rotation 90 -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-90h [mux] stdout
+ffmpeg -y -v error -display_rotation 90 -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-90v [input] stdout
+ffmpeg -v error -display_rotation 90 -display_vflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-90v [input] stdout
+ffmpeg -v error -display_rotation 90 -display_vflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-90v [mux] stdout
+ffmpeg -y -v error -display_rotation 90 -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-90v [mux] stdout
+ffmpeg -y -v error -display_rotation 90 -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-m90v [input] stdout
+ffmpeg -v error -display_rotation -90 -display_vflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-m90v [input] stdout
+ffmpeg -v error -display_rotation -90 -display_vflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-m90v [mux] stdout
+ffmpeg -y -v error -display_rotation -90 -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-m90v [mux] stdout
+ffmpeg -y -v error -display_rotation -90 -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-hv [input] stdout
+ffmpeg -v error -display_hflip -display_vflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-hv [input] stdout
+ffmpeg -v error -display_hflip -display_vflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-hv [mux] stdout
+ffmpeg -y -v error -display_hflip -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-hv [mux] stdout
+ffmpeg -y -v error -display_hflip -display_vflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-30 [input] stdout
+ffmpeg -v error -display_rotation 30 -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-30 [input] stdout
+ffmpeg -v error -display_rotation 30 -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-30 [mux] stdout
+ffmpeg -y -v error -display_rotation 30 -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-30 [mux] stdout
+ffmpeg -y -v error -display_rotation 30 -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-100h [input] stdout
+ffmpeg -v error -display_rotation 100.4 -display_hflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-100h [input] stdout
+ffmpeg -v error -display_rotation 100.4 -display_hflip -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-100h [mux] stdout
+ffmpeg -y -v error -display_rotation 100.4 -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-100h [mux] stdout
+ffmpeg -y -v error -display_rotation 100.4 -display_hflip -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-0_4 [input] stdout
+ffmpeg -v error -display_rotation 0.4 -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-0_4 [input] stdout
+ffmpeg -v error -display_rotation 0.4 -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-180 [input] stdout
+ffmpeg -v error -display_rotation 180 -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-180 [input] stdout
+ffmpeg -v error -display_rotation 180 -i $IN/src.mp4 -filter_complex "[0:v]scale=160:90[v]" -map "[v]" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mp4-180 [mux] stdout
+ffmpeg -y -v error -display_rotation 180 -i $IN/src.mp4 -an -c copy -t 0.2 o.mp4; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mp4; ffmpeg -v error -i o.mp4 -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-mkv-180 [mux] stdout
+ffmpeg -y -v error -display_rotation 180 -i $IN/src.mp4 -an -c copy -t 0.2 o.mkv; ffprobe -v error -show_entries stream_side_data=rotation -of csv=p=0 o.mkv; ffmpeg -v error -i o.mkv -frames:v 1 -f framemd5 - | grep -v '^#software'
+
+@r4-show-off [input] stdout
+ffmpeg -v error -noautorotate -display_hflip -i $IN/src.mp4 -an -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-show-fc-rot [input] stdout
+ffmpeg -v error -i $IN/rot.mp4 -i $IN/logo.png -filter_complex "[0:v][1:v]overlay" -frames:v 2 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-plain [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-off-raw [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -noautoscale -f framemd5 - | grep -v '^#software'
+
+@r4-resize-on [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -autoscale 1 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-reverse [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf reverse -f framemd5 - | grep -v '^#software'
+
+@r4-resize-setpts [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf setpts=N/25/TB -f framemd5 - | grep -v '^#software'
+
+@r4-resize-fps [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf fps=25 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-size [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf scale=100:50 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-tmix [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -vf tmix -f framemd5 - | grep -v '^#software'
+
+@r4-resize-rgb [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -pix_fmt rgb24 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-stack [filters] stdout
+ffmpeg -v error -i $IN/resize.h264 -filter_complex "[0:v]split[a][b];[a][b]hstack" -f framemd5 - | grep -v '^#software'
+
+@r4-resize-no-reinit [filters] stdout
+ffmpeg -v error -reinit_filter 0 -i $IN/resize.h264 -f framemd5 - | grep -v '^#software'
+
+@r4-resize-x264 [filters] near:o.mp4:38
+ffmpeg -y -v error -i $IN/resize.h264 -c:v libx264 -crf 10 o.mp4
+
+@r4-params-aac [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.aac o.wav
+
+@r4-params-af-aac [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.aac -af volume=0.5 -ar 32000 o.wav
+
+@r4-params-ts [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.ts o.wav
+
+@r4-params-af-ts [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.ts -af volume=0.5 -ar 32000 o.wav
+
+# (AC-3 fills what has no bits with noise, which differs behind the change)
+@r4-params-ac3 [audio] lossy:o.wav
+ffmpeg -y -v error -i $IN/params.ac3 o.wav
+
+@r4-params-af-ac3 [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.ac3 -af volume=0.5 -ar 32000 o.wav
+
+@r4-params-copy-ts [audio] near:o.wav
+ffmpeg -y -v error -i $IN/params.ts -c copy o.ts; ffmpeg -y -v error -i o.ts o.wav
+
+@r4-params-copy-aac [audio] stdout
+ffmpeg -y -v error -i $IN/params.aac -c copy -f adts o.aac; cmp o.aac $IN/params.aac; echo $?
+
+@r4-unknown-map [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -map 0 -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-copy [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -map 0 -copy_unknown -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-ignore [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -map 0 -ignore_unknown -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-nomap [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -copy_unknown -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-only [streams] stdout
+ffmpeg -y -v error -i $IN/unknown.ts -map 0:1 -c copy -t 1 o.ts 2>e.txt; echo $?; sed -E 's/ @ 0x[0-9a-f]+//' e.txt; [ -s o.ts ] && ffprobe -v error -show_entries stream=codec_type,codec_name -of csv=p=0 o.ts
+
+@r4-unknown-probe [probe] stdout
+ffprobe -v error -show_entries stream=index,codec_type,codec_name,codec_tag -of csv=p=0 $IN/unknown.ts
+
+@r4-sdp-none [streams] stdout
+ffmpeg -y -v error -sdp_file o.sdp -i $IN/src.mp4 -c copy -t 1 o.mkv 2>&1 | sed -E 's/ @ 0x[0-9a-f]+//'
+
+@r4-isync-second [time] stdout
+ffmpeg -v warning -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-first [time] stdout
+ffmpeg -v warning -isync 1 -i $IN/late10.ts -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-back [time] stdout
+ffmpeg -v warning -isync 1 -i $IN/late14.ts -i $IN/late10.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-missing [time] stdout
+ffmpeg -v warning -isync 5 -i $IN/late14.ts -i $IN/late10.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-self [time] stdout
+ffmpeg -v warning -isync 0 -i $IN/late14.ts -i $IN/late10.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-both [time] stdout
+ffmpeg -v warning -isync 1 -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-copyts [time] stdout
+ffmpeg -v warning -copyts -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-copyts0 [time] stdout
+ffmpeg -v warning -copyts -start_at_zero -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-ss2 [time] stdout
+ffmpeg -v warning -i $IN/late10.ts -isync 0 -ss 1 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-ss1 [time] stdout
+ffmpeg -v warning -ss 1 -i $IN/late10.ts -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-off [time] stdout
+ffmpeg -v warning -i $IN/late10.ts -itsoffset 2 -isync 0 -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-word [time] stdout
+ffmpeg -v warning -isync x -i $IN/late10.ts -i $IN/late14.ts -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-isync-mp4 [time] stdout
+ffmpeg -v warning -i $IN/late10.ts -isync 0 -i $IN/src.mp4 -map 0:v -map 1:v -c copy -f framecrc - 2>&1 | grep -v '^#' | cut -d, -f1-6 | sort
+
+@r4-drop-5-2 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 2 -i $IN/src.mp4 -an -vf scale=64:36 -r 5 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-5-3 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 3 -i $IN/src.mp4 -an -vf scale=64:36 -r 5 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-5-5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 5 -i $IN/src.mp4 -an -vf scale=64:36 -r 5 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-5--0.5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold -0.5 -i $IN/src.mp4 -an -vf scale=64:36 -r 5 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-10-2 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 2 -i $IN/src.mp4 -an -vf scale=64:36 -r 10 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-10-3 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 3 -i $IN/src.mp4 -an -vf scale=64:36 -r 10 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-10-5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 5 -i $IN/src.mp4 -an -vf scale=64:36 -r 10 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-10--0.5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold -0.5 -i $IN/src.mp4 -an -vf scale=64:36 -r 10 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-20-2 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 2 -i $IN/src.mp4 -an -vf scale=64:36 -r 20 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-20-3 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 3 -i $IN/src.mp4 -an -vf scale=64:36 -r 20 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-20-5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 5 -i $IN/src.mp4 -an -vf scale=64:36 -r 20 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-20--0.5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold -0.5 -i $IN/src.mp4 -an -vf scale=64:36 -r 20 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-50-2 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 2 -i $IN/src.mp4 -an -vf scale=64:36 -r 50 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-50-3 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 3 -i $IN/src.mp4 -an -vf scale=64:36 -r 50 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-50-5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold 5 -i $IN/src.mp4 -an -vf scale=64:36 -r 50 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-50--0.5 [rate] stdout
+ffmpeg -v error -frame_drop_threshold -0.5 -i $IN/src.mp4 -an -vf scale=64:36 -r 50 -fps_mode cfr -t 1 -f framemd5 - | grep -v '^#software'
+
+@r4-drop-word [rate] stdout
+ffmpeg -v error -frame_drop_threshold 0x -i $IN/src.mp4 -an -f null - 2>&1
+
+@r4-itsscale-late [time] stdout
+ffmpeg -v error -itsscale 2 -i $IN/late10.ts -map 0:v -c copy -t 1 -f framecrc - | grep -v '^#' | cut -d, -f1-6
+
+@r4-debug-ts-demux [log] stdout
+ffmpeg -y -v info -debug_ts -ss 0.5 -i $IN/src.mp4 -c copy o.mkv 2>&1 | grep ' demuxer' | sed -E 's/ @ 0x[0-9a-f]+//; s/ latency.*//' | grep '^.vi\|^.vo\|^.ao' | sort | head -8
+
+@r4-debug-ts-mux [log] stdout
+ffmpeg -y -v info -debug_ts -ss 0.5 -i $IN/src.mp4 -c copy -t 0.3 o.mkv 2>&1 | grep ' muxer' | sed -E 's/ @ 0x[0-9a-f]+//; s/ latency.*//' | grep '^.vi\|^.vo\|^.ao' | sort | head -8

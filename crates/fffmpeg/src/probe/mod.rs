@@ -15,6 +15,7 @@ use fffmpeg_core::rational::rescale;
 use fffmpeg_core::registry::FormatDesc;
 use fffmpeg_core::traits::Demuxer;
 use fffmpeg_core::{MediaType, Rational, Stream};
+pub use info::display_rotation;
 use info::{Media, StreamInfo, DISPOSITIONS};
 use std::fmt::Write as _;
 
@@ -91,7 +92,7 @@ pub fn describe_stream_info(file: usize, s: &StreamInfo, show_ids: bool) -> Stri
     if let Some((_, l)) = s.tags.iter().find(|(k, _)| k == "language") {
         let _ = write!(line, "({l})");
     }
-    let _ = write!(line, ": {}: {}", capitalize(s.media.name()), s.codec_name);
+    let _ = write!(line, ": {}: {}", capitalize(s.kind()), if s.untyped { "none" } else { &s.codec_name });
     if !s.decoder_name.is_empty() {
         let _ = write!(line, " ({})", s.decoder_name);
     }

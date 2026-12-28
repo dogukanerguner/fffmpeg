@@ -503,6 +503,21 @@ pub struct Graph {
     auto_inserted: usize,
     /// Number of nodes that turned into sources after their inputs ended.
     tails: usize,
+    /// Pictures of another size than expected are let through (`-reinit_filter 0`).
+    loose: bool,
+    /// What the graph was made from.
+    recipe: Vec<Step>,
+    /// What [`Graph::set_output_sample_format`] was told.
+    formats: Vec<(usize, SampleFormat)>,
+}
+
+/// A step of making a [`Graph`].
+enum Step {
+    Parse(String),
+    /// A chain in front of an input.
+    Input(usize, String),
+    /// A chain behind an output.
+    Output(usize, String),
 }
 
 /// The format in which `overlay` composes a main picture in `main` with a picture in `logo`
@@ -723,6 +738,9 @@ impl Graph {
             aresample: reg.filter("aresample").cloned(),
             auto_inserted: 0,
             tails: 0,
+            loose: false,
+            formats: Vec::new(),
+            recipe: vec![Step::Parse(desc.to_string())],
         };
         // (label, node, out pad)
         let mut open_outs: Vec<(String, usize, usize)> = Vec::new();
@@ -958,12 +976,61 @@ impl Graph {
                 *t = Target::Node(base + first, pad);
             }
         }
+        self.recipe.push(Step::Output(o, desc.to_string()));
         Ok(())
+    }
+
+    /// Put a chain of filters in front of input `i`.
+    pub fn extend_input(&mut self, i: usize, desc: &str, reg: &Registry) -> Result<()> {
+        let head = Graph::parse(desc, reg)?;
+        let (&[Target::Node(first, pad)], 1) =
+            (head.inputs.iter().map(|i| i.target).collect::<Vec<_>>().as_slice(), head.outputs.len())
+        else {
+            return Err(Error::arg(format!("'{desc}' is not a simple chain of filters")));
+        };
+        let base = self.nodes.len();
+        let old = std::mem::replace(&mut self.inputs[i].target, Target::Node(base + first, pad));
+        for mut n in head.nodes {
+            for t in &mut n.out_links {
+                *t = match *t {
+                    Target::Node(i, p) => Target::Node(base + i, p),
+                    Target::Output(_) => old,
+                    Target::None => Target::None,
+                };
+            }
+            self.nodes.push(n);
+        }
+        self.recipe.push(Step::Input(i, desc.to_string()));
+        Ok(())
+    }
+
+    /// The sample formats that the audio outputs were told of.
+    pub fn output_sample_formats(&self) -> Vec<(usize, SampleFormat)> {
+        self.formats.clone()
+    }
+
+    /// The same graph as it was before [`Graph::configure`], for pictures or sound of another
+    /// kind than this one was configured for.
+    pub fn renewed(&self, reg: &Registry) -> Result<Graph> {
+        let mut g = Graph::parse("null", reg)?;
+        for step in &self.recipe {
+            match step {
+                Step::Parse(desc) => g = Graph::parse(desc, reg)?,
+                Step::Input(i, desc) => g.extend_input(*i, desc, reg)?,
+                Step::Output(o, desc) => g.extend_output(*o, desc, reg)?,
+            }
+        }
+        for (new, old) in g.outputs.iter_mut().zip(&self.outputs) {
+            new.accept = old.accept.clone();
+            (new.full_range, new.closed) = (old.full_range, old.closed);
+        }
+        Ok(g)
     }
 
     /// Tell the filter that feeds audio output `o` which sample format its frames
     /// will be converted to. Call before [`Graph::configure`].
     pub fn set_output_sample_format(&mut self, o: usize, fmt: SampleFormat) {
+        self.formats.push((o, fmt));
         for n in &mut self.nodes {
             if n.out_links.iter().any(|t| matches!(t, Target::Output(x) if *x == o)) {
                 n.filter.set_output_sample_format(fmt);
@@ -984,6 +1051,12 @@ impl Graph {
             && self.outputs[0].accept.is_none()
             && !self.outputs[0].full_range
             && self.nodes.iter().all(|n| n.name == "null")
+    }
+
+    /// Pass on pictures of any size, if there is no filter that looks at them.
+    pub fn let_sizes_through(&mut self) -> bool {
+        self.loose = self.nodes.iter().all(|n| n.name == "null");
+        self.loose
     }
 
     /// Number of source filters (nodes without inputs).
@@ -1536,6 +1609,9 @@ impl Graph {
         let Some(exp) = self.expected(t) else { return Ok(frame) };
         match frame {
             Frame::Video(v) => {
+                if self.loose && (v.width, v.height) != (exp.width, exp.height) {
+                    return Ok(Frame::Video(v));
+                }
                 if v.width != exp.width || v.height != exp.height {
                     return Err(Error::unsupported(format!(
                         "video size changed mid-stream ({}x{} -> {}x{}); insert a scale filter",

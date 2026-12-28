@@ -44,6 +44,14 @@
 - `libx264` gets the exact times with `-enc_time_base` or without a known frame rate: the decode times ran at a constant rate.
 - `-t 0` and other empty outputs hold no audio frame and work with `libopus` at 44.1 kHz; `-fps_mode drop`; the first of several
   `-vsync` counts where the later ones are numbers; formats without an encoder (`amr`, `gsm`) give ffmpeg's message and status.
+- **The rotation of phone videos counts in `-filter_complex` too** (they were filtered as stored). `-display_hflip` and
+  `-display_vflip`, any angle for `-display_rotation`, and mirrored pictures in MP4 and Matroska files, read and written.
+- A stream may change on the way: pictures of another size, sound of another rate or number of channels (AAC in ADTS and MPEG-TS,
+  AC-3). The filters start anew and the output stays as it began, as in ffmpeg. Such pictures were an error, and raw `.aac` and
+  `.ac3` files ended at the change; in MPEG-TS the sound went on at the wrong pitch. `-noautoscale`, `-reinit_filter 0`.
+- `-isync`, `-frame_drop_threshold`, `-debug_ts`; streams of unknown type in MPEG-TS stop a `-map` that names them unless
+  `-copy_unknown` or `-ignore_unknown` is given; `-sdp_file` without an RTP output is an error.
+- `-itsscale` counts from the start of the file, and `-copyts -start_at_zero` from the first of the streams that are used.
 - `fffprobe -safe 0` no longer complains about "Unsafe file name".
 - `-f md5`, `-f hash` and `-f streamhash` keep the frames of a variable-rate input as they are, as in ffmpeg (0.4.0 made the
   rate constant and could add a frame). `-vsync` applies to all outputs wherever it stands; `-fps_mode` no longer takes numbers.

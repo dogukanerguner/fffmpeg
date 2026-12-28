@@ -633,7 +633,7 @@ fn show_stream(w: &mut Writer, cli: &Cli, s: &StreamInfo, in_program: bool, deco
         Some(p) => w.str("profile", p),
         None => w.opt("profile", "unknown"),
     }
-    w.str("codec_type", s.media.name());
+    w.str("codec_type", s.kind());
     w.str("codec_tag_string", &super::fourcc_string(s.codec_tag));
     w.str("codec_tag", &format!("0x{:04x}", s.codec_tag));
     if let Some(m) = &s.mime {
@@ -803,7 +803,7 @@ fn show_format(w: &mut Writer, cli: &Cli, m: &Media) {
 
 fn show_packet(w: &mut Writer, cli: &Cli, p: &Packet, s: &StreamInfo, side: &PacketSide) {
     w.header(Sec::Packet);
-    w.str("codec_type", s.media.name());
+    w.str("codec_type", s.kind());
     w.int("stream_index", p.stream_index as i64);
     let tb = s.time_base;
     w.ts("pts", p.pts);
@@ -894,7 +894,7 @@ fn show_frame(w: &mut Writer, f: &FrameOut, s: &StreamInfo) {
     }
     let tb = s.time_base;
     w.header(Sec::Frame);
-    w.str("media_type", s.media.name());
+    w.str("media_type", s.kind());
     w.int("stream_index", s.index as i64);
     w.int("key_frame", f.key as i64);
     w.ts("pts", f.pts);

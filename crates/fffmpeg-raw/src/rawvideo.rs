@@ -119,7 +119,8 @@ impl Encoder for RawEncoder {
         let Frame::Video(f) = frame else {
             return Err(Error::invalid("rawvideo encoder: expected video"));
         };
-        if Some(f.format) != self.params.pix_fmt || f.width != self.params.width || f.height != self.params.height {
+        // (`-noautoscale`: pictures of another size make packets of another size)
+        if Some(f.format) != self.params.pix_fmt {
             return Err(Error::invalid("rawvideo encoder: frame does not match the configured format"));
         }
         let pts = f.pts.map(|p| rescale(p, f.time_base, self.time_base)).unwrap_or(self.next_pts);
@@ -138,7 +139,8 @@ impl Encoder for RawEncoder {
         let Frame::Video(f) = frame else {
             return Err(Error::invalid("rawvideo encoder: expected video"));
         };
-        if Some(f.format) != self.params.pix_fmt || f.width != self.params.width || f.height != self.params.height {
+        // (`-noautoscale`: pictures of another size make packets of another size)
+        if Some(f.format) != self.params.pix_fmt {
             return Err(Error::invalid("rawvideo encoder: frame does not match the configured format"));
         }
         let pts = f.pts.map(|p| rescale(p, f.time_base, self.time_base)).unwrap_or(self.next_pts);

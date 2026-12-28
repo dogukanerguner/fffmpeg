@@ -83,6 +83,8 @@ const FLAGS: &[&str] = &[
     "copyinkf",
     "force_fps",
     "autoscale",
+    "display_hflip",
+    "display_vflip",
     "license",
     "colors",
     "dispositions",
@@ -141,6 +143,7 @@ const GLOBALS: &[&str] = &[
     "ignore_unknown",
     "copy_unknown",
     "sdp_file",
+    "frame_drop_threshold",
     "abort_on",
     "copyts",
     "start_at_zero",
@@ -306,6 +309,11 @@ impl CommandLine {
             } else {
                 value
             };
+            if name == "frame_drop_threshold" && value.trim().parse::<f64>().is_err() {
+                return Err(Error::InvalidArgument(format!(
+                    "Expected number for {name} but found: {value}\nError parsing global options: Invalid argument"
+                )));
+            }
             let opt = Opt { name: name.clone(), spec, value };
             if GLOBALS.contains(&name.as_str()) {
                 cl.global.push(opt);

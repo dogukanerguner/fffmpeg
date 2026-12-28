@@ -69,6 +69,8 @@ pub struct StreamInfo {
     pub r_frame_rate: Rational,
     /// The demuxer has found the base rate.
     pub base_known: bool,
+    /// Not even the kind of the stream is known.
+    pub untyped: bool,
     pub avg_frame_rate: Rational,
     pub time_base: Rational,
     pub start_pts: Option<i64>,
@@ -185,6 +187,17 @@ pub struct Media {
     pub streams: Vec<StreamInfo>,
     pub programs: Vec<ProgramInfo>,
     pub chapters: Vec<ChapterInfo>,
+}
+
+impl StreamInfo {
+    /// `video`, `audio`, ...
+    pub fn kind(&self) -> &'static str {
+        if self.untyped {
+            "unknown"
+        } else {
+            self.media.name()
+        }
+    }
 }
 
 /// Rotation in degrees of a display matrix (counter-clockwise positive), NaN when singular.
@@ -938,6 +951,7 @@ fn base_info(s: &Stream, format: &FormatDesc, show_ids: bool) -> StreamInfo {
         id: show_ids.then_some(s.id),
         r_frame_rate: s.base_rate.unwrap_or(rate),
         base_known: s.base_rate.is_some(),
+        untyped: false,
         avg_frame_rate: rate,
         time_base: s.time_base,
         start_pts: s.start_time,
