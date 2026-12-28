@@ -156,6 +156,8 @@ fn iir_rows4(chunk: &mut [f32], w: usize, c: Coef, steps: usize) {
 /// sixteen floats (two AVX or four SSE vectors, which is also what hides the latency
 /// of the recursion: the vectors of a column are independent chains).
 const HB: usize = 16;
+/// The same for the AVX2 kernel: four vectors.
+const HB8: usize = 32;
 
 /// Kernel family of a plane. Only [`Kern::for_tier`] makes one, which is what lets
 /// the dispatchers call the `#[target_feature]` kernels.
@@ -183,10 +185,20 @@ impl Kern {
             Kern::Portable
         }
     }
+
+    /// Rows of a block of the horizontal pass.
+    fn rows(self) -> usize {
+        match self {
+            // (the portable recursion interleaves four rows)
+            Kern::Portable => 4,
+            Kern::Sse2 => HB,
+            Kern::Avx2 => HB8,
+        }
+    }
 }
 
 thread_local! {
-    /// Transposed block of the horizontal kernels (`HB * w` floats), one per worker.
+    /// Transposed block of the horizontal kernels (up to `HB8 * w` floats), one per worker.
     static SCRATCH: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -266,14 +278,14 @@ fn hrows_portable(src: &[u8], ss: usize, chunk: &mut [f32], w: usize, c: Option<
     }
 }
 
-/// Horizontal pass of up to [`HB`] rows (see [`hrows_portable`]) with the kernels of
+/// Horizontal pass of up to [`Kern::rows`] rows (see [`hrows_portable`]) with the kernels of
 /// `kern`.
 fn hrows(kern: Kern, src: &[u8], ss: usize, chunk: &mut [f32], w: usize, c: Option<Coef>, steps: usize) {
     #[cfg(target_arch = "x86_64")]
-    if let (Some(c), true, true) = (c, kern != Kern::Portable, w >= HB && chunk.len() <= HB * w) {
+    if let (Some(c), true, true) = (c, kern != Kern::Portable, w >= HB && chunk.len() <= kern.rows() * w) {
         return SCRATCH.with_borrow_mut(|t| {
-            if t.len() < HB * w {
-                t.resize(HB * w, 0.0);
+            if t.len() < kern.rows() * w {
+                t.resize(kern.rows() * w, 0.0);
             }
             // SAFETY: `Kern::Avx2` only exists when the CPU supports AVX2
             // (`Kern::for_tier`); SSE2 is part of the x86-64 baseline.
@@ -304,8 +316,7 @@ fn gblur_plane(
 ) {
     let (ss, sdata) = (src.stride, &src.data);
     buf.resize(w * h, 0.0);
-    // The portable recursion interleaves four rows, the transposed kernels take HB.
-    let hb = if kern == Kern::Portable { 4 } else { HB };
+    let hb = kern.rows();
     buf.par_chunks_mut(hb * w).enumerate().for_each(|(i, chunk)| {
         hrows(kern, &sdata[i * hb * ss..], ss, chunk, w, ch, steps);
     });
@@ -320,6 +331,11 @@ fn gblur_plane(
             }
             return;
         };
+        #[cfg(target_arch = "x86_64")]
+        if kern == Kern::Avx2 {
+            // SAFETY: `Kern::Avx2` only exists when the CPU supports AVX2 (`Kern::for_tier`).
+            return unsafe { x86::vstrip_avx2(&mut rows, &mut drows, c, steps, post) };
+        }
         for step in 0..steps {
             // The last anti-causal sweep leaves each row final: convert it while it is
             // still in the cache instead of in another pass over the strip.
@@ -356,7 +372,7 @@ mod x86 {
     //! set (always true for SSE2, the x86-64 baseline). Inside, the only unsafe
     //! operations are unaligned loads and stores through slices whose length was
     //! checked by the slice expression next to them.
-    use super::{quant1, Coef, HB};
+    use super::{quant1, Coef, HB, HB8};
     use core::arch::x86_64::*;
 
     #[inline]
@@ -434,11 +450,11 @@ mod x86 {
         [_mm_movelh_ps(t0, t1), _mm_movehl_ps(t1, t0), _mm_movelh_ps(t2, t3), _mm_movehl_ps(t3, t2)]
     }
 
-    /// The up to [`HB`] source rows of a block; missing rows repeat the last one (they
+    /// The up to `N` source rows of a block; missing rows repeat the last one (they
     /// are computed and thrown away).
     #[inline(always)]
-    fn block_rows(src: &[u8], ss: usize, n: usize, w: usize) -> [&[u8]; HB] {
-        let mut rows = [&src[..w]; HB];
+    fn block_rows<const N: usize>(src: &[u8], ss: usize, n: usize, w: usize) -> [&[u8]; N] {
+        let mut rows = [&src[..w]; N];
         for (r, row) in rows.iter_mut().enumerate() {
             let r = r.min(n - 1);
             *row = &src[r * ss..r * ss + w];
@@ -446,8 +462,10 @@ mod x86 {
         rows
     }
 
-    /// Horizontal pass of a block of `chunk.len() / w` rows (1 to [`HB`]), see
-    /// `hrows_portable`. `t` is scratch of at least `HB * w` floats.
+    /// Horizontal pass of a block of `chunk.len() / w` rows (1 to [`HB8`]), see
+    /// `hrows_portable`. `t` is scratch of at least `HB8 * w` floats. Rows are turned on
+    /// their side eight columns at a time, on the way into the first and out of the last
+    /// recursion.
     ///
     /// # Safety
     /// The CPU supports AVX2.
@@ -461,73 +479,155 @@ mod x86 {
         steps: usize,
         t: &mut [f32],
     ) {
+        const G: usize = HB8 / 8;
         let n = chunk.len() / w;
-        assert!((1..=HB).contains(&n) && w >= 1);
-        let t = &mut t[..HB * w];
-        let rows = block_rows(src, ss, n, w);
+        assert!((1..=HB8).contains(&n) && w >= 1 && steps >= 1);
+        let t = &mut t[..HB8 * w];
+        let rows: [&[u8]; HB8] = block_rows(src, ss, n, w);
         let wv = w & !7;
-        // Column `x` of the block goes to `t[x * HB..][..HB]`, row `r` in lane `r`.
+        let (nu, b) = (_mm256_set1_ps(c.nu), _mm256_set1_ps(c.bscale));
+        let zero = _mm256_setzero_ps();
+        // Column `x` of the block goes to `t[x * HB8..][..HB8]`, row `r` in lane `r`.
+        let mut p = [zero; G];
         for x in (0..wv).step_by(8) {
-            for g in 0..2 {
-                let mut v = [_mm256_setzero_ps(); 8];
-                for (i, v) in v.iter_mut().enumerate() {
-                    let s: [u8; 8] = rows[g * 8 + i][x..x + 8].try_into().unwrap();
-                    let b = _mm_cvtsi64_si128(i64::from_le_bytes(s));
-                    *v = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
+            let mut cols = [[zero; 8]; G];
+            for (g, cols) in cols.iter_mut().enumerate() {
+                let mut v = [zero; 8];
+                for (v, row) in v.iter_mut().zip(&rows[g * 8..]) {
+                    let s: [u8; 8] = row[x..x + 8].try_into().unwrap();
+                    let s = _mm_cvtsi64_si128(i64::from_le_bytes(s));
+                    *v = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(s));
                 }
-                for (j, col) in transpose8(v).into_iter().enumerate() {
-                    st8(&mut t[(x + j) * HB + g * 8..], col);
+                *cols = transpose8(v);
+            }
+            for (j, out) in t[x * HB8..][..8 * HB8].as_chunks_mut::<HB8>().0.iter_mut().enumerate() {
+                for g in 0..G {
+                    let v = cols[g][j];
+                    p[g] = if x + j == 0 { _mm256_mul_ps(v, b) } else { _mm256_add_ps(v, _mm256_mul_ps(nu, p[g])) };
+                    st8(&mut out[g * 8..], p[g]);
                 }
             }
         }
         for x in wv..w {
-            for (r, row) in rows.iter().enumerate() {
-                t[x * HB + r] = row[x] as f32;
+            for g in 0..G {
+                let v: [f32; 8] = std::array::from_fn(|i| rows[g * 8 + i][x] as f32);
+                p[g] = if x == 0 { _mm256_mul_ps(ld8(&v), b) } else { _mm256_add_ps(ld8(&v), _mm256_mul_ps(nu, p[g])) };
+                st8(&mut t[x * HB8 + g * 8..], p[g]);
             }
         }
-
-        let (nu, b) = (_mm256_set1_ps(c.nu), _mm256_set1_ps(c.bscale));
-        let last = (w - 1) * HB;
-        for _ in 0..steps {
-            let mut p0 = _mm256_mul_ps(ld8(&t[0..]), b);
-            let mut p1 = _mm256_mul_ps(ld8(&t[8..]), b);
-            st8(&mut t[0..], p0);
-            st8(&mut t[8..], p1);
-            for col in t[HB..].chunks_exact_mut(HB) {
-                p0 = _mm256_add_ps(ld8(&col[0..]), _mm256_mul_ps(nu, p0));
-                p1 = _mm256_add_ps(ld8(&col[8..]), _mm256_mul_ps(nu, p1));
-                st8(&mut col[0..], p0);
-                st8(&mut col[8..], p1);
-            }
-            p0 = _mm256_mul_ps(p0, b);
-            p1 = _mm256_mul_ps(p1, b);
-            st8(&mut t[last..], p0);
-            st8(&mut t[last + 8..], p1);
-            for col in t[..last].chunks_exact_mut(HB).rev() {
-                p0 = _mm256_add_ps(ld8(&col[0..]), _mm256_mul_ps(nu, p0));
-                p1 = _mm256_add_ps(ld8(&col[8..]), _mm256_mul_ps(nu, p1));
-                st8(&mut col[0..], p0);
-                st8(&mut col[8..], p1);
-            }
-        }
-
-        for x in (0..wv).step_by(8) {
-            for g in 0..2 {
-                let mut v = [_mm256_setzero_ps(); 8];
-                for (j, v) in v.iter_mut().enumerate() {
-                    *v = ld8(&t[(x + j) * HB + g * 8..]);
+        for step in 0..steps {
+            if step > 0 {
+                for (x, col) in t.as_chunks_mut::<HB8>().0.iter_mut().enumerate() {
+                    for (g, p) in p.iter_mut().enumerate() {
+                        let v = ld8(&col[g * 8..]);
+                        *p = if x == 0 { _mm256_mul_ps(v, b) } else { _mm256_add_ps(v, _mm256_mul_ps(nu, *p)) };
+                        st8(&mut col[g * 8..], *p);
+                    }
                 }
-                for (i, row) in transpose8(v).into_iter().enumerate() {
-                    let r = g * 8 + i;
-                    if r < n {
-                        st8(&mut chunk[r * w + x..], row);
+            }
+            if step + 1 < steps {
+                for (x, col) in t.as_chunks_mut::<HB8>().0.iter_mut().enumerate().rev() {
+                    for (g, p) in p.iter_mut().enumerate() {
+                        let v = ld8(&col[g * 8..]);
+                        *p = if x == w - 1 { _mm256_mul_ps(v, b) } else { _mm256_add_ps(v, _mm256_mul_ps(nu, *p)) };
+                        st8(&mut col[g * 8..], *p);
                     }
                 }
             }
         }
-        for x in wv..w {
-            for r in 0..n {
-                chunk[r * w + x] = t[x * HB + r];
+        // The way back of the last step.
+        for x in (wv..w).rev() {
+            for g in 0..G {
+                let v = ld8(&t[x * HB8 + g * 8..]);
+                p[g] = if x == w - 1 { _mm256_mul_ps(v, b) } else { _mm256_add_ps(v, _mm256_mul_ps(nu, p[g])) };
+                let mut lanes = [0f32; 8];
+                st8(&mut lanes, p[g]);
+                for r in g * 8..n.min(g * 8 + 8) {
+                    chunk[r * w + x] = lanes[r - g * 8];
+                }
+            }
+        }
+        for x in (0..wv).step_by(8).rev() {
+            let mut cols = [[zero; 8]; G];
+            for (j, col) in t[x * HB8..][..8 * HB8].as_chunks::<HB8>().0.iter().enumerate().rev() {
+                for g in 0..G {
+                    let v = ld8(&col[g * 8..]);
+                    p[g] = if x + j == w - 1 { _mm256_mul_ps(v, b) } else { _mm256_add_ps(v, _mm256_mul_ps(nu, p[g])) };
+                    cols[g][j] = p[g];
+                }
+            }
+            for (g, cols) in cols.into_iter().enumerate() {
+                for (r, row) in (g * 8..n).zip(transpose8(cols)) {
+                    st8(&mut chunk[r * w + x..], row);
+                }
+            }
+        }
+    }
+
+    /// Vertical pass of a strip, and its samples as bytes. 64 columns at a time: their eight
+    /// vectors stay in registers from row to row, and hide the latency of the recursion.
+    ///
+    /// # Safety
+    /// The CPU supports AVX2.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn vstrip_avx2(rows: &mut [&mut [f32]], out: &mut [&mut [u8]], c: Coef, steps: usize, post: f32) {
+        let w = rows[0].len();
+        let mut x = 0;
+        while x + 64 <= w {
+            vcols::<8>(rows, out, x, c, steps, post);
+            x += 64;
+        }
+        while x + 8 <= w {
+            vcols::<1>(rows, out, x, c, steps, post);
+            x += 8;
+        }
+        for x in x..w {
+            let mut col: Vec<f32> = rows.iter().map(|r| r[x]).collect();
+            super::iir_line(&mut col, c, steps);
+            for (out, v) in out.iter_mut().zip(col) {
+                out[x] = quant1(v * post);
+            }
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn vcols<const V: usize>(
+        rows: &mut [&mut [f32]],
+        out: &mut [&mut [u8]],
+        x: usize,
+        c: Coef,
+        steps: usize,
+        post: f32,
+    ) {
+        let (nu, b) = (_mm256_set1_ps(c.nu), _mm256_set1_ps(c.bscale));
+        let (k, lo, hi) = (_mm256_set1_ps(post), _mm256_setzero_ps(), _mm256_set1_ps(255.0));
+        let mut p = [lo; V];
+        for step in 0..steps {
+            for (y, row) in rows.iter_mut().enumerate() {
+                let row = &mut row[x..x + 8 * V];
+                for (p, row) in p.iter_mut().zip(row.as_chunks_mut::<8>().0) {
+                    let v = ld8(row);
+                    *p = if y == 0 { _mm256_mul_ps(v, b) } else { _mm256_add_ps(v, _mm256_mul_ps(nu, *p)) };
+                    st8(row, *p);
+                }
+            }
+            let end = rows.len() - 1;
+            for (y, (row, out)) in rows.iter_mut().zip(out.iter_mut()).enumerate().rev() {
+                let (row, out) = (&mut row[x..x + 8 * V], &mut out[x..x + 8 * V]);
+                for ((p, row), out) in p.iter_mut().zip(row.as_chunks_mut::<8>().0).zip(out.as_chunks_mut::<8>().0) {
+                    let v = ld8(row);
+                    *p = if y == end { _mm256_mul_ps(v, b) } else { _mm256_add_ps(v, _mm256_mul_ps(nu, *p)) };
+                    if step + 1 < steps {
+                        st8(row, *p);
+                    } else {
+                        // (see `quant_avx2`)
+                        let v = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(*p, k), lo), hi);
+                        let i = _mm256_cvtps_epi32(v);
+                        let i = _mm_packs_epi32(_mm256_castsi256_si128(i), _mm256_extracti128_si256::<1>(i));
+                        *out = _mm_cvtsi128_si64(_mm_packus_epi16(i, i)).to_le_bytes();
+                    }
+                }
             }
         }
     }
@@ -539,7 +639,7 @@ mod x86 {
         let n = chunk.len() / w;
         assert!((1..=HB).contains(&n) && w >= 1);
         let t = &mut t[..HB * w];
-        let rows = block_rows(src, ss, n, w);
+        let rows: [&[u8]; HB] = block_rows(src, ss, n, w);
         let wv = w & !3;
         let zero = _mm_setzero_si128();
         for x in (0..wv).step_by(4) {

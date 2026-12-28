@@ -101,7 +101,7 @@ Microsoft mimalloc (MIT) through `libmimalloc-sys`, in the static Linux (musl) b
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | https://github.com/matklad/once_cell |
 | openh264 | 0.9.10 | BSD-2-Clause | https://github.com/ralfbiedert/openh264-rs |
 | openh264-sys2 | 0.9.10 | BSD-2-Clause | https://github.com/ralfbiedert/openh264-rs |
-| opus-pure | 0.2.7 | BSD-3-Clause | https://github.com/stephenberry/opus-pure |
+| opus-pure | 0.2.7, with changes (`crates/opus-pure`) | BSD-3-Clause | https://github.com/stephenberry/opus-pure |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | paste | 1.0.15 | MIT OR Apache-2.0 | https://github.com/dtolnay/paste |
