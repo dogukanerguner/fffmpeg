@@ -50,6 +50,7 @@ pub type BiweightFn = unsafe fn(
 /// untouched. Luma and chroma both take the `tC0` table value; the chroma kernels
 /// clip to `tC0 + 1`.
 pub type LoopFn = unsafe fn(pix: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8);
+pub type LoopPairFn = fffmpeg_h264dsp::LoopPairFn;
 /// `(pix, stride, alpha, beta)`: strong (bS = 4) deblocking of one edge.
 pub type LoopIntraFn = unsafe fn(pix: *mut u8, stride: isize, alpha: i32, beta: i32);
 
@@ -91,6 +92,9 @@ pub struct Dsp {
     /// Chroma edges are 8 samples long (4:2:0).
     pub loop_chroma_v: LoopFn,
     pub loop_chroma_h: LoopFn,
+    /// Both chroma planes at once (same thresholds).
+    pub loop_chroma_pair_v: LoopPairFn,
+    pub loop_chroma_pair_h: LoopPairFn,
     pub loop_chroma_intra_v: LoopIntraFn,
     pub loop_chroma_intra_h: LoopIntraFn,
     /// The entropy decoder may use BMI1, BMI2 and LZCNT instructions (x86-64 only:
@@ -835,6 +839,30 @@ pub unsafe fn loop_chroma_h(pix: *mut u8, stride: isize, alpha: i32, beta: i32, 
     unsafe { loop_chroma(pix, 1, stride, alpha, beta, tc0) }
 }
 
+/// Both chroma planes, horizontal edge.
+///
+/// # Safety
+/// Both planes as for [`loop_chroma_v`].
+pub unsafe fn loop_chroma_pair_v(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8) {
+    // SAFETY: forwarded contract.
+    unsafe {
+        loop_chroma_v(cb, stride, alpha, beta, tc0);
+        loop_chroma_v(cr, stride, alpha, beta, tc0);
+    }
+}
+
+/// Both chroma planes, vertical edge.
+///
+/// # Safety
+/// Both planes as for [`loop_chroma_h`].
+pub unsafe fn loop_chroma_pair_h(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8) {
+    // SAFETY: forwarded contract.
+    unsafe {
+        loop_chroma_h(cb, stride, alpha, beta, tc0);
+        loop_chroma_h(cr, stride, alpha, beta, tc0);
+    }
+}
+
 /// # Safety
 /// As [`loop_chroma_v`].
 pub unsafe fn loop_chroma_intra_v(pix: *mut u8, stride: isize, alpha: i32, beta: i32) {
@@ -878,6 +906,8 @@ impl Dsp {
             loop_luma_intra_h: k.loop_luma_intra_h,
             loop_chroma_v: k.loop_chroma_v,
             loop_chroma_h: k.loop_chroma_h,
+            loop_chroma_pair_v: k.loop_chroma_pair_v,
+            loop_chroma_pair_h: k.loop_chroma_pair_h,
             loop_chroma_intra_v: k.loop_chroma_intra_v,
             loop_chroma_intra_h: k.loop_chroma_intra_h,
             bmi: have_bmi(),
@@ -919,6 +949,8 @@ impl Dsp {
             loop_luma_intra_h,
             loop_chroma_v,
             loop_chroma_h,
+            loop_chroma_pair_v,
+            loop_chroma_pair_h,
             loop_chroma_intra_v,
             loop_chroma_intra_h,
             bmi: false,

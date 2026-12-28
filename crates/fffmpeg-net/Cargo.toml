@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 fffmpeg-core.workspace = true
 aes = "0.8"
+ghash = { version = "0.5", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "1", optional = true }
 socket2 = { version = "0.6", optional = true, features = ["all"] }
@@ -20,7 +21,7 @@ default = ["http", "sockets"]
 # playlists can be read.
 http = ["dep:rustls", "dep:webpki-roots"]
 # The tcp://, unix://, udp://, srt:// and rtmp:// protocols, for input and output.
-sockets = ["dep:socket2", "dep:getrandom"]
+sockets = ["dep:socket2", "dep:getrandom", "dep:ghash"]
 
 [[example]]
 name = "rawsend"

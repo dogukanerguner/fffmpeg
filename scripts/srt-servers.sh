@@ -1,16 +1,17 @@
 #!/bin/bash
 # SRT against other implementations: ffmpeg with libsrt, and servers in containers.
 #
-#   scripts/srt-servers.sh path/to/fffmpeg [ffmpeg] [mediamtx] [srs]
+#   scripts/srt-servers.sh path/to/fffmpeg [ffmpeg] [rendezvous] [mediamtx] [srs]
 #
 # With ffmpeg: whole transfers in both directions and both roles, also over a network that
 # loses packets (tc netem on the loopback interface); every packet has to arrive. Where ffmpeg
-# sends, the last ones may be missing: it closes the connection without waiting for them.
+# sends, the capture of its packets is the measure: it does not send the last ones.
 # With a server: one publishes in real time, the other pulls the stream back while it runs.
-# Needs docker, ffmpeg with libsrt, ffprobe, sudo for tc. Names and passphrases are dummies.
+# Needs docker, ffmpeg with libsrt, srt-live-transmit (srt-tools), ffprobe, sudo for tc. Names and passphrases are dummies.
 set -u
 FF=$(realpath "$1"); shift
-PEERS=${*:-ffmpeg mediamtx srs}
+PEERS=${*:-ffmpeg rendezvous mediamtx srs}
+HERE=$(dirname "$(realpath "$0")")
 W=$(mktemp -d); cd "$W" || exit 2
 SECS=10 # published
 PULL=4  # pulled back meanwhile
@@ -31,12 +32,21 @@ prefix() {
   local s n
   for s in v a; do
     frames src.ts $s > want.txt; frames "$1" $s > have.txt; n=$(wc -l < have.txt)
-    # The very last one may be cut. With losses there can be holes in the last half second:
-    # nobody is there any more to fill them.
     local first; first=$(cmp want.txt have.txt 2> /dev/null | sed -n 's/.*line //p'); first=${first:-$n}
     echo -n "$s $(($(wc -l < want.txt) - n)) (the same up to $first of $n) "
-    [ "$n" -gt 100 ] && [ "$first" -ge $((n - (${LOSSY:-0} * 20 + 4))) ] || return 1
   done
+}
+
+# wire ROLE_OF_THE_SENDER QUERY: did fffmpeg hand out all that ffmpeg had put on the wire (wire.pcap)?
+# What was not sent cannot arrive; what was sent has to, to the last packet.
+wire() {
+  local sent got
+  rm -f wire.ts; sent=$(python3 "$HERE/srt-wire.py" wire.pcap $port "$1" wire.ts 2>&1)
+  got=$(sed -n 's/.*: \([0-9]*\) packets received.*/\1/p' rx.log)
+  echo -n "$sent; $got handed out ($(grep -oE "[0-9]+ packets dropped by kernel" cap.log)); "
+  [ "${sent%% *}" = "$got" ] || return 1
+  case $2 in *passphrase*) return 0 ;; esac
+  [ "$(hash wire.ts)" = "$(hash got.ts)" ] || case $sent in *", 0 missing"*) return 1 ;; esac
 }
 
 # whole NAME SENDER RECEIVER ROLE_OF_THE_SENDER QUERY [report]: every packet, the same bytes
@@ -47,22 +57,28 @@ whole() {
   [ "$role" = listener ] && other=caller
   port=$((port + 1)); rm -f got.ts
   local to="srt://127.0.0.1:$port?mode=$role&connect_timeout=15000&$q" from="srt://127.0.0.1:$port?mode=$other&connect_timeout=15000&$q"
+  local cap=
+  if [ "$judge" = tail ]; then
+    sudo tcpdump -Z root --immediate-mode -s 2000 -i lo -B 16384 -U -w wire.pcap udp port $port 2> cap.log & cap=$!
+    sleep 1
+  fi
   timeout -k 5 60 "$rx" -v verbose -nostdin -y -i "$from" -map 0 -c copy got.ts 2> rx.log & local p=$!
   sleep 0.5
   timeout -k 5 60 "$tx" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$to" 2> tx.log; local rt=$?
-  wait $p; local rr=$?
+  wait $p; local rr=$? missing=
+  [ -n "$cap" ] && { sleep 1.5; sudo kill $cap; wait $cap 2> /dev/null; }
   if [ "$(hash got.ts)" = "$WANT" ] && [ $rt$rr = 00 ]; then
     say "ok   $name: complete"
-  elif [ -n "${LOSSY:-}" ] && [ $rt != 0 ] && [ "$tries" -lt 3 ] && grep -qE "could not connect|Connection to srt" tx.log; then
+  elif [ "$rx" = ffmpeg ] && [ -n "${LOSSY:-}" ] && [ $rt != 0 ] && [ "$tries" -lt 3 ] && grep -qE "could not connect|Connection to srt" tx.log; then
     # The answer to the caller was lost, and ffmpeg listens no more once it has sent it.
     say "     $name: no connection, once more"
     tries=$((tries + 1)); whole "$@"
-  elif [ "$judge" = tail ] && [ $rt$rr = 00 ] && missing=$(prefix got.ts); then
-    say "ok   $name: complete but for the last packets: $missing;$(grep -oE '[0-9]+ packets received.*|[0-9]+ of [0-9]+ packets were lost' rx.log | tr '\n' ' ')"
+  elif [ "$judge" = tail ] && [ $rt$rr = 00 ] && missing=$(wire $role "$q"); then
+    say "ok   $name: all that was sent: $missing without $(prefix got.ts);$(grep -oE '[0-9]+ packets received.*|[0-9]+ of [0-9]+ packets were lost' rx.log | tr '\n' ' ')"
   elif [ "$judge" = report ]; then
     say "ok   $name: (not judged) exits $rt $rr, packets $(packets got.ts)of $(packets src.ts)"
   else
-    bad "$name: exits $rt $rr, packets $(packets got.ts)of $(packets src.ts): $(prefix got.ts) $(tail -2 tx.log) $(tail -2 rx.log)"
+    bad "$name: exits $rt $rr, packets $(packets got.ts)of $(packets src.ts): $missing $(prefix got.ts) $(tail -2 tx.log) $(tail -2 rx.log)"
   fi
 }
 
@@ -100,16 +116,34 @@ for s in $PEERS; do
         whole "ffmpeg as $n sends to fffmpeg" ffmpeg "$FF" $role "$q" tail
       done
     done
+    ffmpeg -v error -nostdin -y -i src.ts -map 0 -c copy -f mpegts ref.ts
+    say "     (the whole stream is $(stat -c %s ref.ts) bytes, $(($(stat -c %s ref.ts) / 1316 + 1)) packets)"
     whole "ffmpeg to ffmpeg, for comparison" ffmpeg ffmpeg caller "" report
     q="passphrase=dummypassphrase&kmrefreshrate=1000&kmpreannounce=300"
     whole "fffmpeg changes keys, ffmpeg receives" "$FF" ffmpeg caller "$q"
     whole "ffmpeg changes keys, fffmpeg receives" ffmpeg "$FF" caller "$q" tail
+    # one listener, three receivers; the last one comes later
+    port=$((port + 1)); u="srt://127.0.0.1:$port"
+    timeout -k 5 60 "$FF" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "$u?mode=listener&max_callers=3" 2> tx.log & p=$!
+    timeout -k 5 60 ffmpeg -v error -nostdin -y -i "$u?connect_timeout=5000" -map 0 -c copy m1.ts 2> m1.log & p1=$!
+    timeout -k 5 60 "$FF" -v error -nostdin -y -i "$u?connect_timeout=5000" -map 0 -c copy m2.ts 2> m2.log & p2=$!
+    sleep 4
+    timeout -k 5 60 ffmpeg -v error -nostdin -y -i "$u" -map 0 -c copy m3.ts 2> m3.log & p3=$!
+    wait $p; r=$?; wait $p1; r=$r$?; wait $p2; r=$r$?; wait $p3; r=$r$?
+    n=$(packets m3.ts); ends() { frames "$1" v | tail -100; }
+    if [ $r = 0000 ] && { [ "$(hash m1.ts)" = "$WANT" ] || [ "$(hash m2.ts)" = "$WANT" ]; } &&
+      for i in 1 2 3; do [ "$(ends m$i.ts)" = "$(ends src.ts)" ] || break; done && [ "$i" = 3 ] && [ "$(ends m3.ts)" = "$(ends src.ts)" ]; then
+      say "ok   fffmpeg serves ffmpeg, fffmpeg and a late ffmpeg: $(packets m1.ts)/ $(packets m2.ts)/ $n"
+    else
+      bad "several callers: exits $r, $(packets m1.ts)/ $(packets m2.ts)/ $n of $(packets src.ts) $(tail -2 tx.log)"
+    fi
     LOSSY=1
-    for loss in 2 10; do
+    for loss in 2 10 30; do
       if sudo tc qdisc replace dev lo root netem loss $loss% delay 20ms 5ms 2> tc.log; then
-        q="latency=800000"
+        q="latency=800000"; [ $loss = 30 ] && q="latency=4000000"
         whole "$loss % loss, fffmpeg to ffmpeg" "$FF" ffmpeg caller "$q"
         whole "$loss % loss, fffmpeg to fffmpeg" "$FF" "$FF" caller "$q"
+        whole "$loss % loss, fffmpeg to fffmpeg, AES-GCM" "$FF" "$FF" caller "$q&passphrase=dummypassphrase&cryptomode=gcm"
         whole "$loss % loss, ffmpeg to fffmpeg" ffmpeg "$FF" caller "$q" tail
         whole "$loss % loss, ffmpeg to ffmpeg" ffmpeg ffmpeg caller "$q" report
       else
@@ -127,6 +161,43 @@ for s in $PEERS; do
         "srt://127.0.0.1:$port?passphrase=dummypassphrase" 2> /dev/null; } 2>&1)
       wait $p; say "     $(basename "$b") sends $SECS s at 6 Mbit/s, encrypted: user and system seconds $t"
     done ;;
+  rendezvous)
+    # both ends call; the other one has an address of its own
+    if ! { sudo ip netns add far && sudo ip link add near0 type veth peer name far0 netns far; } 2> ns.log; then
+      say "ok   (skipped: no network namespaces here: $(head -1 ns.log))"; continue
+    fi
+    sudo ip addr add 10.99.0.1/24 dev near0; sudo ip link set near0 up
+    sudo ip netns exec far ip addr add 10.99.0.2/24 dev far0; sudo ip netns exec far ip link set far0 up
+    far() { sudo ip netns exec far sudo -u "$USER" timeout -k 5 40 "$@"; }
+    # libsrt's own tool; it does not wait for its last packets either, wants a pipe and stays
+    # when that has ended
+    for q in "" "&passphrase=dummypassphrase&pbkeylen=32"; do
+      n="rendezvous with srt-live-transmit${q:+, encrypted}"
+      port=$((port + 1))
+      far srt-live-transmit -q "srt://10.99.0.1:$port?mode=rendezvous$q" file://con > got.ts 2> rx.log & p=$!
+      sleep 1
+      timeout -k 5 40 "$FF" -v error -nostdin -re -i src.ts -map 0 -c copy -f mpegts "srt://10.99.0.2:$port?mode=rendezvous$q" 2> tx.log; r=$?
+      sleep 1; wait $p 2> /dev/null
+      [ $r = 0 ] && [ "$(hash got.ts)" = "$WANT" ] && say "ok   $n, fffmpeg sends: complete" ||
+        bad "$n, fffmpeg sends: exit $r, $(packets got.ts)of $(packets src.ts): $(tail -4 tx.log) $(tail -4 rx.log)"
+      port=$((port + 1)); rm -f got.ts
+      timeout -k 5 40 "$FF" -v error -nostdin -y -i "srt://10.99.0.2:$port?mode=rendezvous$q" -map 0 -c copy got.ts 2> rx.log & p=$!
+      { sleep 3; ffmpeg -v error -re -i src.ts -map 0 -c copy -f mpegts -; } |
+        far timeout 16 srt-live-transmit -q -chunk:1316 file://con "srt://10.99.0.1:$port?mode=rendezvous$q" 2> tx.log
+      wait $p; r=$?
+      [ $r = 0 ] && [ "$(frames got.ts v | head -250)" = "$(frames src.ts v | head -250)" ] && say "ok   $n, fffmpeg receives: without $(prefix got.ts)" ||
+        bad "$n, fffmpeg receives: exit $r, $(packets got.ts)of $(packets src.ts), without $(prefix got.ts): $(tail -4 tx.log) $(tail -4 rx.log)"
+    done
+    # ffmpeg (6.1) cannot do it: it binds its socket to the address of the other end
+    for b in ffmpeg "$FF"; do
+      port=$((port + 1)); rm -f got.ts
+      far ffmpeg -v info -nostdin -y -i "srt://10.99.0.1:$port?mode=rendezvous" -map 0 -c copy got.ts 2> rx.log & p=$!
+      sleep 1
+      timeout -k 5 40 "$b" -v info -nostdin -re -i src.ts -map 0 -c copy -f mpegts "srt://10.99.0.2:$port?mode=rendezvous&connect_timeout=1000" 2> tx.log; r=$?
+      wait $p; r="$r $?"
+      say "     rendezvous of $(basename "$b") with ffmpeg: exits $r, $(packets got.ts)of $(packets src.ts); $(grep -iE 'srt|error|assign' rx.log | grep -v configuration | head -5 | cut -c1-200 | tr '\n' '|') $(grep -iE 'srt|error' tx.log | grep -v configuration | head -4 | cut -c1-200 | tr '\n' '|')"
+    done
+    sudo ip link del near0; sudo ip netns del far ;;
   mediamtx)
     docker run -d --name srt-mediamtx -p 19410:8890/udp bluenviron/mediamtx:latest > /dev/null || { bad "$s does not start"; continue; }
     sleep 5; u="srt://127.0.0.1:19410?streamid"

@@ -55,6 +55,8 @@ pub struct Params {
     pub b_pyramid: bool,
     /// Weight bi-prediction by picture distance.
     pub weightb: bool,
+    /// Explicit weights in P pictures where the brightness changes.
+    pub weightp: bool,
     pub keyint: usize,
     pub min_keyint: usize,
     /// Scene cut sensitivity (0 = off).
@@ -90,7 +92,8 @@ pub struct Params {
     pub hpel_sad: bool,
     /// B partitions use a list when its 16x16 cost is within this many 64ths of the better one's.
     pub list_slack: u32,
-    /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost.
+    /// 16x8 and 8x16 are tried when the 8x8 cost is below this many 64ths of the best cost
+    /// (0: never).
     pub rect_slack: u32,
     /// Partitions are only searched when the 16x16 cost is above this many lambdas, in P
     /// and in B pictures: below there is nothing for their extra bits to gain.
@@ -112,6 +115,9 @@ pub struct Params {
     pub skip_sad: u32,
     /// ... of the macroblock when its decimation score is below this.
     pub skip_score: u32,
+    /// It gives up at once when the SAD of an 8x8 block is this many times the one that surely
+    /// quantises to zero.
+    pub skip_limit: u32,
     /// How much of the mode decision is made by rate-distortion cost (with `rd`):
     /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
     /// transform sizes; 3 also the motion vectors.
@@ -125,6 +131,8 @@ pub struct Params {
     pub threads: usize,
     /// Frames of look-ahead used for frame type decisions and rate control.
     pub lookahead: usize,
+    /// Look at every other macroblock only, when there is no macroblock tree.
+    pub sparse_look: bool,
     pub mbtree: bool,
     /// Strength of the macroblock tree, 1 being the usual one.
     pub tree_strength: f32,
@@ -230,11 +238,9 @@ fn warn_once(line: String) {
 }
 
 /// ffmpeg names of libx264 options for tools this encoder does not have.
-const NO_EFFECT: [&str; 15] = [
+const NO_EFFECT: [&str; 13] = [
     "intra-refresh",
     "nal-hrd",
-    "weightp",
-    "wpredp",
     "slices",
     "slice-max-size",
     "psy-rd",
@@ -250,7 +256,8 @@ const NO_EFFECT: [&str; 15] = [
 
 /// Parameter names of `x264-params` / `x264opts` that name one of our options, and
 /// their ffmpeg spelling.
-const X264_NAMES: [(&str, &str); 51] = [
+const X264_NAMES: [(&str, &str); 52] = [
+    ("weightp", "weightp"),
     ("keyint", "g"),
     ("min-keyint", "keyint_min"),
     ("scenecut", "sc_threshold"),
@@ -305,7 +312,7 @@ const X264_NAMES: [(&str, &str); 51] = [
 ];
 
 /// Parameters x264 knows and this encoder has no counterpart for.
-const X264_NO_EFFECT: [&str; 33] = [
+const X264_NO_EFFECT: [&str; 32] = [
     "annexb",
     "b-bias",
     "bluray-compat",
@@ -338,7 +345,6 @@ const X264_NO_EFFECT: [&str; 33] = [
     "stitchable",
     "sync-lookahead",
     "videoformat",
-    "weightp",
 ];
 
 /// Merge `x264opts` and `x264-params` (`key=value:key=value`) over the other options:
@@ -476,8 +482,7 @@ impl Params {
             sar: cfg.params.sar,
             profile: Profile::High,
             level_idc: 0,
-            // The tools of ultrafast and superfast are those libx264 has there: ultrafast is a
-            // Constrained Baseline stream.
+            // ultrafast is a Constrained Baseline stream, as libx264's is.
             cabac: pi > 0,
             t8x8: pi > 0,
             refs: [1, 1, 1, 2, 2, 3, 4, 5, 6, 6][pi],
@@ -486,6 +491,7 @@ impl Params {
             b_adapt: pi >= 3,
             b_pyramid: true,
             weightb: true,
+            weightp: pi > 0,
             keyint: 250,
             min_keyint: 25,
             scenecut: if pi == 0 { 0 } else { 40 },
@@ -513,34 +519,41 @@ impl Params {
                 MeMethod::Umh,
                 MeMethod::Umh,
             ][pi],
-            me_range: [4, 16, 16, 16, 16, 16, 16, 16, 24, 24][pi],
+            me_range: [8, 16, 16, 12, 16, 12, 12, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
             part_quick: pi < 6,
-            hpel_sad: pi < 6,
-            list_slack: if pi < 5 {
+            hpel_sad: pi < 7,
+            list_slack: if pi == 1 {
+                64
+            } else if pi == 2 {
+                70
+            } else if pi < 5 {
                 77
             } else if pi == 5 {
                 96
             } else {
                 1 << 20
             },
-            rect_slack: if pi < 6 { 66 } else { 72 },
-            me_wide: [255, 255, 12, 10, 8, 8, 6, 4, 4, 4][pi],
-            p8x8: pi >= 1,
+            rect_slack: [0, 0, 66, 66, 66, 66, 72, 72, 72, 72][pi],
+            me_wide: [255, 255, 12, 14, 8, 14, 10, 4, 4, 4][pi],
+            p8x8: true,
             i4x4: true,
             i8x8: true,
-            b8x8: pi >= 1,
+            b8x8: pi >= 2,
             trellis: [0, 0, 0, 0, 1, 1, 1, 2, 2, 2][pi],
             part_min: match pi {
-                2 => [200, 200],
+                0 => [400, 24],
+                1 => [300, 24],
+                2 => [230, 230],
                 5 => [100, 100],
                 _ => [0, 24],
             },
             rd_near: if pi == 5 { 16 } else { 8 },
-            i8_min: if pi == 2 { 200 } else { 0 },
-            i4_min: if (2..6).contains(&pi) { Some(600) } else { None },
+            i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
+            i4_min: if (1..7).contains(&pi) { Some(600) } else { None },
             skip_near: if pi < 6 { 72 } else { u32::MAX },
-            skip_sad: if pi < 2 { 3 } else { 1 },
+            skip_sad: [4, 5, 1, 1, 1, 1, 1, 1, 1, 1][pi],
+            skip_limit: if pi < 2 { 8 } else { u32::MAX },
             skip_score: [6, 6, 3, 3, 3, 1, 1, 1, 1, 1][pi],
             deblock: true,
             deblock_alpha: 0,
@@ -552,6 +565,7 @@ impl Params {
             // `veryfast` looks further ahead than libx264's, which costs next to nothing, and has
             // a gentler tree in return so that still pictures do not gain too much.
             lookahead: [5, 10, 20, 20, 30, 40, 50, 60, 60, 60][pi],
+            sparse_look: pi < 2,
             mbtree: pi > 1,
             tree_strength: if pi == 2 { 0.875 } else { 1.0 },
             crf_offset: [5.8, 5.8, 5.8, 4.85, 5.0, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
@@ -585,6 +599,10 @@ impl Params {
         }
         if let Some(v) = flag(o, &["weightb"])? {
             p.weightb = v;
+        }
+        // libx264's 1 and 2 differ in how references are weighted; here there is one way.
+        if let Some(v) = num::<i32>(o, &["weightp", "wpredp"])? {
+            p.weightp = v > 0;
         }
         if let Some(v) = num::<usize>(o, &["g", "keyint"])? {
             p.keyint = v.max(1);
@@ -743,14 +761,15 @@ impl Params {
         // The decoded picture buffer holds 16 pictures, one of them the referenced B.
         p.refs = p.refs.min(16 - p.b_pyramid as usize);
         p.weightb &= p.bframes > 0;
+        p.weightp &= p.profile != Profile::Baseline && p.keyint > 1;
         if !p.mbtree {
             // Measured with superfast and ultrafast, and with zerolatency (no B pictures).
             p.crf_offset = match (p.aq_strength > 0.0, p.bframes > 0) {
-                (true, true) => 0.0,
+                (true, true) => 0.1,
                 (true, false) if pi < 2 => 1.2,
-                (true, false) => 2.0,
+                (true, false) => 2.5,
                 (false, true) => 2.8,
-                (false, false) => 4.0,
+                (false, false) => 3.85,
             };
         }
         // Signal the lowest profile that has the tools in use, like libx264.

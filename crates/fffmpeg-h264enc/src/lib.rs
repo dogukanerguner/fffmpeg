@@ -14,7 +14,7 @@
 //!   mode (16x16, 8x8, 4x4, chroma); inter partitions down to 8x8 in P and B pictures;
 //!   quarter-sample motion (diamond, hexagon or uneven multi-hexagon search and
 //!   sub-sample refinement); several reference pictures; P skip and spatial direct
-//!   prediction; implicit weighted biprediction; the in-loop deblocking filter.
+//!   prediction; implicit weighted biprediction and explicit weights in P pictures (fades); the in-loop deblocking filter.
 //! * Constant quantiser (`qp`), constant rate factor (`crf`, on libx264's scale), average
 //!   bitrate (`b`) in one pass or two (`pass`, `stats`), and a buffer that is never
 //!   violated (`maxrate` + `bufsize`): every coded picture is measured against the buffer
@@ -31,8 +31,7 @@
 //!
 //! ## What it does not do
 //!
-//! Interlaced coding, 4:2:2 / 4:4:4 / high bit depth, weighted prediction in P pictures
-//! (fades cost more than they need to), partitions below 8x8 in inter macroblocks,
+//! Interlaced coding, 4:2:2 / 4:4:4 / high bit depth, partitions below 8x8 in inter macroblocks,
 //! temporal direct prediction, several slices per picture, HRD signalling and filler data
 //! (`nal-hrd`).
 //!
@@ -75,6 +74,7 @@ pub mod slice;
 pub mod state;
 pub mod syntax;
 pub mod transform;
+mod weight;
 
 pub use encoder::{make_encoder, H264Encoder};
 use fffmpeg_core::{CodecDesc, CodecId, PixelFormat, Registry};

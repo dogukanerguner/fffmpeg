@@ -4,6 +4,9 @@ use crate::intra::{edge4, edge8, pred16, pred_chroma, pred_chroma_dc_split, pred
 use crate::pic::Mv;
 use crate::tables::{BLK_XY, SCAN8};
 
+/// Decoding order number of each 4x4 block in raster order.
+const RASTER: [u8; 16] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15];
+
 /// 4x4 blocks (decoding order) below the first row whose top-right neighbour is already decoded.
 const TOPRIGHT_INNER: u16 = (1 << 2) | (1 << 6) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 14);
 
@@ -686,9 +689,15 @@ impl Ctx {
                         self.add_luma8(b8, y.offset((b8 >> 1) as isize * 8 * ls + (b8 & 1) as isize * 8));
                     }
                 } else {
-                    for blk in 0..16 {
-                        let (bx, by) = BLK_XY[blk];
-                        self.add_luma4(blk, y.offset(by as isize * 4 * ls + bx as isize * 4));
+                    // Only the blocks with coefficients, not a test per block.
+                    let mut coded = coded_blocks(&self.nnz_cache);
+                    while coded != 0 {
+                        let at = coded.trailing_zeros() as usize;
+                        coded &= coded - 1;
+                        self.add_luma4(
+                            RASTER[at] as usize,
+                            y.offset((at >> 2) as isize * 4 * ls + (at & 3) as isize * 4),
+                        );
                     }
                 }
             }

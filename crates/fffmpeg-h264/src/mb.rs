@@ -318,10 +318,7 @@ impl Ctx {
             (dx, self.br.se())
         };
         let mv = Mv { x: (pred.x as i32).wrapping_add(dx) as i16, y: (pred.y as i32).wrapping_add(dy) as i16 };
-        for y in 0..h {
-            let o = idx + 8 * y;
-            self.mv_cache[list][o..o + w].fill(mv);
-        }
+        fill_rect(&mut self.mv_cache[list], idx, w, h, mv);
         Ok(())
     }
 
@@ -344,6 +341,14 @@ impl Ctx {
             if b_slice && CABAC {
                 self.fill_direct_cache_aff();
             }
+        } else if flags & (MB_DIRECT | MB_16X16) != 0 {
+            // One partition: the neighbours of its corners are enough.
+            for l in 0..nl {
+                self.fill_mv_cache_corners(l);
+            }
+            if CABAC && flags & MB_DIRECT == 0 {
+                self.fill_mvd_cache_corners(nl);
+            }
         } else {
             for l in 0..nl {
                 self.fill_mv_cache(l);
@@ -362,6 +367,33 @@ impl Ctx {
             self.pred_direct::<IL>(15);
             direct_bits = 15;
             no_sub8x8 = self.direct_8x8_inference;
+        } else if flags & MB_16X16 != 0 && !(IL && self.mbaff) {
+            // Everything later on reads the motion of a 16x16 partition from its first
+            // block (index 12).
+            for l in 0..nl {
+                let used = flags & (MB_P0L0 << (2 * l)) != 0;
+                self.ref_cache[l][12] = if used { self.read_ref::<CABAC>(l, 12)? } else { REF_NOT_USED };
+            }
+            for l in 0..nl {
+                let mut mvd = [0u8; 2];
+                self.mv_cache[l][12] = if flags & (MB_P0L0 << (2 * l)) != 0 {
+                    let p = self.pred_mv::<IL>(l, 12, 4, self.ref_cache[l][12]);
+                    let (dx, dy) = if CABAC {
+                        let d = self.cabac_mvd(l, 12)?;
+                        mvd = [Self::mvd_abs(d.0), Self::mvd_abs(d.1)];
+                        d
+                    } else {
+                        let dx = self.br.se();
+                        (dx, self.br.se())
+                    };
+                    Mv { x: (p.x as i32).wrapping_add(dx) as i16, y: (p.y as i32).wrapping_add(dy) as i16 }
+                } else {
+                    Mv::ZERO
+                };
+                if CABAC {
+                    self.mvd_tab[l][self.mb_xy] = [mvd; 8];
+                }
+            }
         } else if flags & MB_8X8 != 0 {
             for i in 0..4 {
                 let s = if CABAC {
@@ -441,10 +473,7 @@ impl Ctx {
                         continue;
                     }
                     if st & (SUB_L0 << l) == 0 {
-                        for y in 0..2 {
-                            let o = idx + 8 * y;
-                            self.mv_cache[l][o..o + 2].fill(Mv::ZERO);
-                        }
+                        fill_rect(&mut self.mv_cache[l], idx, 2, 2, Mv::ZERO);
                         if CABAC {
                             self.fill_mvd(l, idx, 2, 2, [0; 2]);
                         }
@@ -485,20 +514,14 @@ impl Ctx {
                 for (p, &(idx, w, h)) in parts.iter().enumerate() {
                     let used = flags & (MB_P0L0 << (p + 2 * l)) != 0;
                     let r = if used { self.read_ref::<CABAC>(l, idx)? } else { REF_NOT_USED };
-                    for y in 0..h {
-                        let o = idx + 8 * y;
-                        self.ref_cache[l][o..o + w].fill(r);
-                    }
+                    fill_rect(&mut self.ref_cache[l], idx, w, h, r);
                 }
             }
             for l in 0..nl {
                 for (p, &(idx, w, h)) in parts.iter().enumerate() {
                     let used = flags & (MB_P0L0 << (p + 2 * l)) != 0;
                     if !used {
-                        for y in 0..h {
-                            let o = idx + 8 * y;
-                            self.mv_cache[l][o..o + w].fill(Mv::ZERO);
-                        }
+                        fill_rect(&mut self.mv_cache[l], idx, w, h, Mv::ZERO);
                         if CABAC {
                             self.fill_mvd(l, idx, w, h, [0; 2]);
                         }
@@ -554,7 +577,9 @@ impl Ctx {
         } else {
             self.write_back_no_motion(1, true);
         }
-        if CABAC && self.mb_type & (MB_DIRECT | MB_SKIP) == 0 {
+        // (A 16x16 partition has stored its differences already.)
+        let stored = self.mb_type & MB_16X16 != 0 && !(IL && self.mbaff);
+        if CABAC && self.mb_type & (MB_DIRECT | MB_SKIP) == 0 && !stored {
             self.write_back_mvd(0);
             if b_slice {
                 self.write_back_mvd(1);
