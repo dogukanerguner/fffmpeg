@@ -39,6 +39,31 @@ use std::time::{Duration, Instant};
 /// Data that does not fill a packet waits so long for more.
 const PARTIAL: Duration = Duration::from_millis(20);
 
+/// How long [`receive`] waits. Not with the timeout of the socket on Windows: there a call can
+/// return at its end although the system still holds the buffer (error 997, "Overlapped I/O
+/// operation is in progress") and writes to it later. A socket that never waits has no such
+/// operations.
+fn set_wait(s: &UdpSocket, time: Duration) -> io::Result<()> {
+    if cfg!(windows) {
+        s.set_nonblocking(true)
+    } else {
+        s.set_read_timeout(Some(time))
+    }
+}
+
+/// The next datagram, if there is one within `time`, which [`set_wait`] knows.
+fn receive(s: &UdpSocket, buf: &mut [u8], time: Duration) -> io::Result<(usize, SocketAddr)> {
+    let start = Instant::now();
+    loop {
+        match s.recv_from(buf) {
+            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::WouldBlock && start.elapsed() < time => {
+                std::thread::sleep(Duration::from_millis(1))
+            }
+            r => return r,
+        }
+    }
+}
+
 struct Net {
     socket: UdpSocket,
 }
@@ -173,9 +198,9 @@ impl Shared {
             };
             if wanted != timeout {
                 timeout = wanted;
-                let _ = self.net.socket.set_read_timeout(Some(timeout));
+                let _ = set_wait(&self.net.socket, timeout);
             }
-            match self.net.socket.recv_from(&mut buf) {
+            match receive(&self.net.socket, &mut buf, timeout) {
                 Ok((n, from)) => self.receive(&buf[..n], from),
                 Err(e)
                     if e.kind() == io::ErrorKind::ConnectionRefused || e.kind() == io::ErrorKind::ConnectionReset =>

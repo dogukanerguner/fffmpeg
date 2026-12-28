@@ -291,8 +291,6 @@ fn silent(e: &io::Error) -> bool {
     use io::ErrorKind::*;
     // (nobody listens there yet: the caller asks again until its time is over)
     matches!(e.kind(), WouldBlock | TimedOut | Interrupted | ConnectionReset | ConnectionRefused)
-        // Windows' other word for a timeout, after a packet that found nobody ("I/O pending")
-        || cfg!(windows) && e.raw_os_error() == Some(997)
 }
 
 /// The handshake in a packet for `own_id`, or in a request for a connection (0).
@@ -361,7 +359,8 @@ fn call(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Estab
     let s = socket(name, o, &addr)?;
     s.connect(&addr.into()).map_err(|e| error(name, "could not set the peer", e))?;
     let s: UdpSocket = s.into();
-    s.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let wait = Duration::from_millis(50);
+    super::set_wait(&s, wait)?;
     let start = Instant::now();
     let own_id = random_u32()? >> 2 | 1;
     let isn = random_u32()? >> 1;
@@ -385,7 +384,7 @@ fn call(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Estab
                     _ => next = Instant::now() + REPEAT,
                 }
             }
-            let n = match s.recv(&mut buf) {
+            let (n, _) = match super::receive(&s, &mut buf, wait) {
                 Ok(n) => n,
                 Err(e) if silent(&e) => {
                     unreachable |= e.kind() == io::ErrorKind::ConnectionRefused;
@@ -594,7 +593,8 @@ fn listen(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Est
     }
     s.bind(&addr.into()).map_err(|e| error(name, &format!("could not listen on {addr}"), e))?;
     let s: UdpSocket = s.into();
-    s.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let wait = Duration::from_millis(100);
+    super::set_wait(&s, wait)?;
     verbose!("{name}: waiting for a caller");
     let door = Listener::new(name, o)?;
     let mut buf = [0u8; 2048];
@@ -605,7 +605,7 @@ fn listen(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Est
         if o.listen_timeout.is_some_and(|t| door.start.elapsed() >= t) {
             return Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name}: nobody called in time")));
         }
-        let (n, from) = match s.recv_from(&mut buf) {
+        let (n, from) = match super::receive(&s, &mut buf, wait) {
             Ok(r) => r,
             Err(e) if silent(&e) => continue,
             Err(e) => return Err(error(name, "could not receive", e)),
@@ -629,7 +629,8 @@ fn meet(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Estab
     s.bind(&local.into()).map_err(|e| error(name, &format!("could not use {local}"), e))?;
     s.connect(&addr.into()).map_err(|e| error(name, "could not set the peer", e))?;
     let s: UdpSocket = s.into();
-    s.set_read_timeout(Some(Duration::from_millis(20)))?;
+    let wait = Duration::from_millis(20);
+    super::set_wait(&s, wait)?;
     if !o.stream_id.is_empty() {
         warning!("{name}: a rendezvous has no stream id, it is not sent");
     }
@@ -668,7 +669,7 @@ fn meet(name: &str, o: &SrtOptions, addr: SocketAddr) -> io::Result<Option<Estab
             }
             next = now + REPEAT;
         }
-        let n = match s.recv(&mut buf) {
+        let (n, _) = match super::receive(&s, &mut buf, wait) {
             Ok(n) => n,
             Err(e) if silent(&e) => continue,
             Err(e) => return Err(error(name, "could not receive", e)),
