@@ -28,7 +28,7 @@ pub mod vsync;
 
 pub use fffmpeg_core as core;
 use fffmpeg_core::traits::{Filter, FilterOutput, LinkInfo};
-use fffmpeg_core::{FilterDesc, FormatDesc, Frame, MediaType, Options, Registry, Result};
+use fffmpeg_core::{CodecId, FilterDesc, FormatDesc, Frame, MediaType, Options, Registry, Result};
 use std::sync::OnceLock;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -103,6 +103,21 @@ fn rtsp_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmp
     fffmpeg_net::rtsp::open(input, opts, fffmpeg_mpegts::demux::describe_video)
 }
 
+#[cfg(all(feature = "network", feature = "mpegts"))]
+fn sdp_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
+    fffmpeg_net::rtsp::open_sdp(input, opts, fffmpeg_mpegts::demux::describe_video)
+}
+
+#[cfg(all(feature = "network", feature = "mpegts"))]
+fn rtp_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
+    fffmpeg_net::rtsp::open_rtp(input, opts, fffmpeg_mpegts::demux::describe_video, fffmpeg_mpegts::demux::open)
+}
+
+#[cfg(all(feature = "network", feature = "mpegts"))]
+fn rtp_mpegts_create(out: fffmpeg_core::Output, opts: &Options) -> Result<Box<dyn fffmpeg_core::Muxer>> {
+    fffmpeg_mpegts::mux::create(fffmpeg_net::rtsp::open_ts_output(out.name(), opts)?, opts)
+}
+
 #[cfg(feature = "hls")]
 fn hls_open(input: fffmpeg_core::Input, opts: &Options) -> Result<Box<dyn fffmpeg_core::Demuxer>> {
     fffmpeg_net::hls::open(input, opts, hls_segments_open)
@@ -169,8 +184,36 @@ fn build_registry() -> Registry {
     reg.add_format(FormatDesc {
         probe: Some(fffmpeg_net::rtsp::probe),
         demuxer: Some(rtsp_open),
+        muxer: Some(fffmpeg_net::rtsp::rtsp_muxer),
+        default_video: CodecId::H264,
+        default_audio: CodecId::Aac,
         no_file: true,
-        ..FormatDesc::new("rtsp", "RTSP input")
+        ..FormatDesc::new("rtsp", "RTSP")
+    });
+    #[cfg(all(feature = "network", feature = "mpegts"))]
+    reg.add_format(FormatDesc {
+        probe: Some(fffmpeg_net::rtsp::probe_rtp),
+        demuxer: Some(rtp_open),
+        muxer: Some(fffmpeg_net::rtsp::rtp_muxer),
+        default_video: CodecId::H264,
+        default_audio: CodecId::PcmMulaw,
+        no_file: true,
+        ..FormatDesc::new("rtp", "RTP")
+    });
+    #[cfg(all(feature = "network", feature = "mpegts"))]
+    reg.add_format(FormatDesc {
+        extensions: &["sdp"],
+        probe: Some(fffmpeg_net::rtsp::probe_sdp),
+        demuxer: Some(sdp_open),
+        ..FormatDesc::new("sdp", "SDP")
+    });
+    #[cfg(all(feature = "network", feature = "mpegts"))]
+    reg.add_format(FormatDesc {
+        muxer: Some(rtp_mpegts_create),
+        default_video: CodecId::H264,
+        default_audio: CodecId::Aac,
+        no_file: true,
+        ..FormatDesc::new("rtp_mpegts", "RTP/MPEG-TS")
     });
     #[cfg(feature = "hls")]
     {

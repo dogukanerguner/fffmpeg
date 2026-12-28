@@ -1,6 +1,10 @@
 //! The `tcp://` and `unix:` protocols at library level, on the loopback interface only.
 #![cfg(feature = "sockets")]
+#[path = "common/ports.rs"]
+mod ports;
+
 use fffmpeg_core::{Error, Input, Options, Output};
+use ports::free_port;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Once;
@@ -29,23 +33,6 @@ fn opts(pairs: &[(&str, &str)]) -> Options {
         o.set(*k, *v);
     }
     o
-}
-
-/// A port for a listener that is created later (by another thread or process). Ports come
-/// from below the range the system hands out for `bind(port 0)` and outgoing connections,
-/// and every call gets a different one: two tests running side by side can never be given
-/// the same port, which asking the system for a free one and closing it cannot promise.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    // programs that run at the same time have ports of their own, too
-    let base = std::process::id() % 100 * 40;
-    loop {
-        let port = (26_000 + base + NEXT.fetch_add(1, Ordering::Relaxed) % 40) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
 }
 
 /// Connect to a listener that another thread is about to create.

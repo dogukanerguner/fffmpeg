@@ -7,6 +7,16 @@
   several pictures at a time. Two camera clips in 1080p with 8 and 10 bits, four CPUs: 1.22–1.76 times as fast as ffmpeg
   6.1 on arm64 (Neoverse-N2), 0.92–0.99 times as fast as ffmpeg 8.0 on x86-64 (EPYC 9V45), where one thread reaches
   0.81–0.92. macOS goes on using the hardware; `-c:v hevc` before `-i` picks this decoder.
+- AAC whose channels are described by a program config element (channel configuration 0: `quad`, `3.0(back)`, …) opens
+  from ADTS and MPEG-TS, and is written there from MP4 as ffmpeg writes it; `ffprobe` names such layouts as ffmpeg does.
+- `-bsf`: `noise`, `setts`, `dump_extra`, `remove_extra`, `filter_units` and `chomp` are applied, and `h264_mp4toannexb` /
+  `hevc_mp4toannexb` also when the output is a checksum. Other filters of ffmpeg's are refused; so far they left a
+  warning and an unfiltered file. An unknown filter or option ends with ffmpeg's message and exit status.
+- An x86-64 build from source includes the assembly of rav1e and rav1d, as the released binaries do, and needs `nasm`;
+  without it the build stops and says how to go on (AV1 decoded three times slower in such builds, and nothing said so).
+
+## 0.6.0 — 2026-12-29
+
 - `libfffh264 -preset slow` takes 10 % less time (0.79 times as long as libx264's on x86-64, 0.59 on arm64, one thread; it
   was 0.88 and 0.65), for 0.4 % more bits at equal PSNR. A crowd scene takes as long as with libx264 (it was 1.13–1.16).
 - `libfffh264 -preset slower` needs 0.7 % fewer bits at equal PSNR in 1 % more time, `veryslow` 1.4 % fewer in 13 % more: 10 %
@@ -18,7 +28,11 @@
 - `-tune ssim` with `libfffh264`: CRF is on libx264's scale (it came out 0.4 dB lower on average).
 - `scripts/bench.py --encoder --only slower,veryslow` times the slowest presets, too.
 - **`rtsp://` and `rtsps://` input**, in pure Rust: H.264, H.265, AAC, Opus and G.711 over UDP or TCP, with
-  authentication, reordering and the sender's clock.
+  authentication, reordering and the sender's clock; also by multicast, through an HTTP tunnel, and as a listener that a
+  sender publishes to (`-listen_timeout 60`, `-rtsp_flags listen`).
+- **RTSP output** (`-f rtsp rtsp://server/live`) and **RTP** without a server: `-f rtp rtp://host:port` with `-sdp_file`,
+  `.sdp` files as inputs, and `-f rtp_mpegts`.
+- **Icecast output**: `-f mp3 icecast://source:password@host:8000/live.mp3`.
 - `srt://` as receiver decrypts every packet with the key of its time, for senders that change keys too early on a bad
   network (0.5.0 and libsrt with a small `kmrefreshrate`).
 - `rtmp://` and `udp://` on Windows no longer go on with a socket after a timed out call, which the system does not
@@ -58,13 +72,6 @@
 - Raw video and y4m are read into the planes of the picture and written from them without a copy in between: `hstack` and
   `vstack` need 7 to 29 % less CPU time, 720p → 1080p into a y4m file 5 to 14 % less, and that with 30 to 38 % less memory.
 - PNG encoding needs 70 to 76 MB for 1080p on four cores (97 to 100 before; ffmpeg 6.1: 113 to 259).
-- AAC whose channels are described by a program config element (channel configuration 0: `quad`, `3.0(back)`, …) opens
-  from ADTS and MPEG-TS, and is written there from MP4 as ffmpeg writes it; `ffprobe` names such layouts as ffmpeg does.
-- `-bsf`: `noise`, `setts`, `dump_extra`, `remove_extra`, `filter_units` and `chomp` are applied, and `h264_mp4toannexb` /
-  `hevc_mp4toannexb` also when the output is a checksum. Other filters of ffmpeg's are refused; so far they left a
-  warning and an unfiltered file. An unknown filter or option ends with ffmpeg's message and exit status.
-- An x86-64 build from source includes the assembly of rav1e and rav1d, as the released binaries do, and needs `nasm`;
-  without it the build stops and says how to go on (AV1 decoded three times slower in such builds, and nothing said so).
 
 ## 0.5.1 — 2026-12-28
 

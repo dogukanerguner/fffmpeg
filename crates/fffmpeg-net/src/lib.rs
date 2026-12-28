@@ -17,6 +17,8 @@ pub mod hls;
 #[cfg(feature = "http")]
 pub mod http;
 #[cfg(feature = "sockets")]
+pub mod icecast;
+#[cfg(feature = "sockets")]
 mod link;
 pub mod log;
 #[cfg(feature = "sockets")]
@@ -25,6 +27,8 @@ mod md5;
 pub mod rtmp;
 #[cfg(feature = "sockets")]
 pub mod rtsp;
+#[cfg(feature = "sockets")]
+mod sha256;
 #[cfg(feature = "sockets")]
 pub mod socket;
 pub mod source;
@@ -84,6 +88,9 @@ pub fn register_protocols() {
         register_output_protocol("unix", socket::open_unix_output);
         register_protocol("udp", udp::open_input);
         register_output_protocol("udp", udp::open_output);
+        register_output_protocol("icecast", icecast::open_output);
+        // (an address for `-f rtp`, not a place for bytes)
+        register_output_protocol("rtp", rtsp::refuse_output);
         register_protocol("srt", srt::open_input);
         register_output_protocol("srt", srt::open_output);
         register_protocol("rtmp", rtmp::open_input);
@@ -196,6 +203,27 @@ pub const OPTION_NAMES: &[&str] = &[
     "reorder_queue_size",
     "min_port",
     "max_port",
+    "stimeout",
+    "content_type",
+    "password",
+    "ice_name",
+    "ice_description",
+    "ice_genre",
+    "ice_url",
+    "ice_public",
+    "legacy_icecast",
+    "tls",
+    "allowed_media_types",
+    "rtpflags",
+    "payload_type",
+    "ssrc",
+    "seq",
+    "cname",
+    "rtcp_port",
+    "local_rtpport",
+    "local_rtcpport",
+    "sdp_flags",
+    "rtp_flags",
     "verify",
     "ca_file",
     "cafile",

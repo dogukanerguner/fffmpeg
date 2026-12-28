@@ -4,6 +4,10 @@
 //! The interoperability tests exchange streams with the system `ffmpeg` in both directions
 //! and skip (pass) when it is not installed.
 #![cfg(all(feature = "network", feature = "pcm", feature = "matroska", feature = "image", feature = "jpeg"))]
+#[path = "../../fffmpeg-net/tests/common/ports.rs"]
+mod ports;
+
+use ports::{free_port, no_sockets};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -69,7 +73,7 @@ fn args<'a>(parts: &[&[&'a str]]) -> Vec<&'a str> {
 }
 
 fn spawn(bin: &str, args: &[&str]) -> Child {
-    let _lock = SPAWN.lock().unwrap();
+    let _lock = no_sockets();
     Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
@@ -119,29 +123,6 @@ fn finish_ok(child: Child, what: &str) -> Output {
 
 fn run_ok(bin: &str, a: &[&str]) -> Output {
     finish_ok(spawn(bin, a), &format!("{bin} {a:?}"))
-}
-
-/// Held while a program is started and while a port is tried out.
-static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// A port for a listener that is created later (by another thread or process). Ports come
-/// from below the range the system hands out for `bind(port 0)` and outgoing connections,
-/// and every call gets a different one: two tests running side by side can never be given
-/// the same port, which asking the system for a free one and closing it cannot promise.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    // programs that run at the same time have ports of their own, too
-    let base = std::process::id() % 120 * 50;
-    loop {
-        let port = (20_000 + base + NEXT.fetch_add(1, Ordering::Relaxed) % 50) as u16;
-        // a program that another test starts at that moment could inherit the socket, and the
-        // port would stay taken for as long as it runs
-        let _no_spawn = SPAWN.lock().unwrap();
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
 }
 
 /// Connect to a process that is about to listen.
@@ -352,7 +333,7 @@ fn every_piped_format_also_works_over_tcp() {
         } else {
             &["-f", "s16le", "pipe:1"]
         };
-        let _lock = SPAWN.lock().unwrap();
+        let _lock = no_sockets();
         let mut pipe_reader = Command::new(FFFMPEG)
             .args(args(&[&["-i", "-"], decode]))
             .stdin(Stdio::piped())
@@ -417,7 +398,7 @@ fn a_slow_stream_is_probed_without_waiting_for_a_large_buffer() {
     let port = free_port();
     let url = format!("tcp://127.0.0.1:{port}?listen");
     let out = d.path("out.pcm");
-    let _lock = SPAWN.lock().unwrap();
+    let _lock = no_sockets();
     let mut child = Command::new(FFFMPEG)
         .args(["-hide_banner", "-nostdin", "-nostats", "-y", "-i", &url, "-f", "s16le", &out])
         .stdin(Stdio::null())

@@ -4,6 +4,10 @@
 //! The interoperability tests exchange streams with the system `ffmpeg` in both directions
 //! and skip (pass) when it is not installed.
 #![cfg(all(feature = "network", feature = "native", feature = "bridges"))]
+#[path = "../../fffmpeg-net/tests/common/ports.rs"]
+mod ports;
+
+use ports::{free_port, no_sockets};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -38,29 +42,8 @@ impl Drop for Dir {
     }
 }
 
-/// Held while a program is started and while a port is tried out.
-static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// See `sockets.rs`: ports below the range the system hands out, each used once. The range
-/// is another one than there, the two run at the same time.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    // programs that run at the same time have ports of their own, too
-    let base = std::process::id() % 200 * 50;
-    loop {
-        let port = (10_000 + base + NEXT.fetch_add(1, Ordering::Relaxed) % 50) as u16;
-        // a program that another test starts at that moment could inherit the socket, and the
-        // port would stay taken for as long as it runs
-        let _no_spawn = SPAWN.lock().unwrap();
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 fn spawn(bin: &str, args: &str) -> Child {
-    let _lock = SPAWN.lock().unwrap();
+    let _lock = no_sockets();
     Command::new(bin)
         .args(["-hide_banner", "-v", "error", "-nostdin", "-y"])
         .args(args.split_whitespace())
@@ -366,7 +349,7 @@ fn stopped_with_q() {
     let rx = spawn(FFFMPEG, &format!("-listen 1 -i {url} -c copy {got}"));
     let start = Instant::now();
     let o = loop {
-        let _lock = SPAWN.lock().unwrap();
+        let _lock = no_sockets();
         let mut tx = Command::new(FFFMPEG)
             .args(["-v", "error", "-re", "-stream_loop", "-1", "-i", source(), "-c", "copy", "-f", "flv", &url])
             .stdin(Stdio::piped())
@@ -422,7 +405,7 @@ fn secrets_are_not_printed() {
     let run = |args: &str, probe: bool| {
         let bin = if probe { env!("CARGO_BIN_EXE_fffprobe") } else { FFFMPEG };
         let report = d.path("report.log");
-        let _lock = SPAWN.lock().unwrap();
+        let _lock = no_sockets();
         let c = Command::new(bin)
             .args(["-v", "debug"])
             .args(args.split_whitespace())

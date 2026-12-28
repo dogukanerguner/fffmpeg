@@ -17,8 +17,8 @@ const SECRET_KEYS: [&str; 8] = [
     "pwd=",
 ];
 /// Command line options with a secret for a value.
-const SECRET_OPTIONS: [&str; 6] =
-    ["passphrase", "streamid", "srt_streamid", "rtmp_playpath", "rtmp_conn", "rtmp_subscribe"];
+const SECRET_OPTIONS: [&str; 7] =
+    ["password", "passphrase", "streamid", "srt_streamid", "rtmp_playpath", "rtmp_conn", "rtmp_subscribe"];
 
 /// What is known to be secret, see [`secret`].
 static KNOWN: RwLock<Vec<String>> = RwLock::new(Vec::new());
