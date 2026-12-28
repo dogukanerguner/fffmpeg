@@ -521,6 +521,7 @@ dependencies = [
  "fffmpeg-formats",
  "fffmpeg-h264",
  "fffmpeg-h264enc",
+ "fffmpeg-hevc",
  "fffmpeg-image",
  "fffmpeg-jpeg",
  "fffmpeg-matroska",
@@ -669,6 +670,15 @@ dependencies = [
  "fffmpeg-core",
  "fffmpeg-h264",
  "fffmpeg-h264dsp",
+]
+
+[[package]]
+name = "fffmpeg-hevc"
+version = "0.5.1"
+dependencies = [
+ "fffmpeg-core",
+ "fffmpeg-formats",
+ "fffmpeg-mp4",
 ]
 
 [[package]]

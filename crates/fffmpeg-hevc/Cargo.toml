@@ -1,0 +1,14 @@
+[package]
+name = "fffmpeg-hevc"
+description = "FFFmpeg: native H.265 / HEVC video decoder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fffmpeg-core.workspace = true
+
+[dev-dependencies]
+fffmpeg-mp4 = { path = "../fffmpeg-mp4" }
+fffmpeg-formats = { path = "../fffmpeg-formats" }

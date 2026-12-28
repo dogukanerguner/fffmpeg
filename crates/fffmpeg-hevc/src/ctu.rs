@@ -1,0 +1,1185 @@
+//! Slice data: the syntax of coding tree units (H.265 clause 7.3.8) with prediction and
+//! reconstruction as it is read.
+use crate::cabac::*;
+use crate::inter::Block;
+use crate::intra::Edges;
+use crate::pic::{Motion, Picture, Pixel};
+use crate::ps::{Layout, Pps, Sps};
+use crate::slice::{SliceHeader, SliceType};
+use crate::transform;
+use fffmpeg_core::{Error, Result};
+use std::sync::Arc;
+
+pub const MODE_INTER: u8 = 0;
+pub const MODE_INTRA: u8 = 1;
+/// Not decoded yet.
+pub const MODE_NONE: u8 = 2;
+
+/// Sample adaptive offset of a block in one plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Sao {
+    /// 0 off, 1 band, 2 edge.
+    pub kind: u8,
+    /// First band, or the direction of the edge.
+    pub class: u8,
+    pub offset: [i16; 4],
+}
+
+/// What is known about the blocks of the picture being decoded.
+pub struct Info {
+    pub cb_w: usize,
+    pub unit_w: usize,
+    /// By smallest coding block.
+    pub skipped: Vec<bool>,
+    pub mode: Vec<u8>,
+    pub depth: Vec<u8>,
+    pub qp: Vec<i8>,
+    /// The loop filters leave the samples alone (lossless or PCM blocks).
+    pub untouched: Vec<bool>,
+    pub any_untouched: bool,
+    /// By 4x4 block: intra prediction mode; a transform block with coefficients; edges at the
+    /// left (1 prediction, 2 transform block) and at the top.
+    pub intra_mode: Vec<u8>,
+    pub coded: Vec<bool>,
+    pub edge_v: Vec<u8>,
+    pub edge_h: Vec<u8>,
+    /// By coding tree block: address of the slice, its header, sample adaptive offset.
+    pub slice_addr: Vec<u32>,
+    pub header: Vec<u16>,
+    pub sao: Vec<[Sao; 3]>,
+    pub headers: Vec<Arc<SliceHeader>>,
+    /// State behind the last slice segment and behind the second block of the last row.
+    pub after_segment: Option<(Contexts, i32)>,
+    after_second: Option<Contexts>,
+    /// Coding tree blocks decoded.
+    pub done: usize,
+}
+
+impl Info {
+    pub fn new(s: &Sps) -> Info {
+        let cb_w = s.width >> s.log2_min_cb;
+        let cbs = cb_w * (s.height >> s.log2_min_cb);
+        let unit_w = s.width / 4;
+        let units = unit_w * (s.height / 4);
+        let ctbs = s.ctb_w * s.ctb_h;
+        Info {
+            cb_w,
+            unit_w,
+            skipped: vec![false; cbs],
+            mode: vec![MODE_NONE; cbs],
+            depth: vec![0; cbs],
+            qp: vec![0; cbs],
+            untouched: vec![false; cbs],
+            any_untouched: false,
+            intra_mode: vec![1; units],
+            coded: vec![false; units],
+            edge_v: vec![0; units],
+            edge_h: vec![0; units],
+            slice_addr: vec![u32::MAX; ctbs],
+            header: vec![0; ctbs],
+            sao: vec![[Sao::default(); 3]; ctbs],
+            headers: Vec::new(),
+            after_segment: None,
+            after_second: None,
+            done: 0,
+        }
+    }
+
+    pub fn fits(&self, s: &Sps) -> bool {
+        self.cb_w == s.width >> s.log2_min_cb
+            && self.mode.len() == self.cb_w * (s.height >> s.log2_min_cb)
+            && self.unit_w == s.width / 4
+            && self.sao.len() == s.ctb_w * s.ctb_h
+    }
+
+    pub fn reset(&mut self) {
+        self.mode.fill(MODE_NONE);
+        self.untouched.fill(false);
+        self.any_untouched = false;
+        self.coded.fill(false);
+        self.edge_v.fill(0);
+        self.edge_h.fill(0);
+        self.slice_addr.fill(u32::MAX);
+        self.sao.fill([Sao::default(); 3]);
+        self.headers.clear();
+        self.after_segment = None;
+        self.after_second = None;
+        self.done = 0;
+    }
+}
+
+/// A reference picture of a slice.
+#[derive(Clone)]
+pub struct Reference {
+    pub pic: Arc<Picture>,
+    pub poc: i32,
+    pub long_term: bool,
+}
+
+/// All a slice is decoded with but the picture.
+pub struct SliceInput<'a> {
+    pub sps: &'a Sps,
+    pub pps: &'a Pps,
+    pub layout: &'a Layout,
+    pub header: &'a SliceHeader,
+    pub refs: &'a [Vec<Reference>; 2],
+    pub poc: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Part {
+    Whole,
+    /// 2NxN, Nx2N, NxN, 2NxnU, 2NxnD, nLx2N, nRx2N
+    Rows,
+    Columns,
+    Quarters,
+    RowsUp,
+    RowsDown,
+    ColumnsLeft,
+    ColumnsRight,
+}
+
+/// The coding unit being decoded.
+#[derive(Clone, Copy)]
+pub struct Cu {
+    pub x: usize,
+    pub y: usize,
+    pub log2: u32,
+    pub part: Part,
+    intra: bool,
+    lossless: bool,
+    luma_modes: [u8; 4],
+    chroma_mode: u8,
+    max_depth: u32,
+}
+
+pub struct SliceDecoder<'a, P: Pixel> {
+    pub sps: &'a Sps,
+    pub pps: &'a Pps,
+    layout: &'a Layout,
+    pub h: &'a SliceHeader,
+    pub refs: &'a [Vec<Reference>; 2],
+    /// The samples of the references, which are of the same kind as `planes`.
+    pub ref_planes: [Vec<&'a [Vec<P>; 3]>; 2],
+    pub poc: i32,
+    /// No reference picture comes after the current one.
+    pub no_backward: bool,
+    pub planes: &'a mut [Vec<P>; 3],
+    pub size: [(usize, usize); 3],
+    pub motion: &'a mut [Motion],
+    pub info: &'a mut Info,
+    pub(crate) cabac: Cabac<'a>,
+    /// The current coding tree block in raster and in tile scan.
+    ctb: usize,
+    ctb_ts: usize,
+    /// QP of the last coding unit, and of the current one.
+    qp: i32,
+    cu_qp: i32,
+    qp_pred: i32,
+    qp_delta_read: bool,
+    qp_delta: i32,
+    /// The next quantisation group is the first of a slice, a tile or a row with its own state.
+    qp_fresh: bool,
+    qp_c: [i32; 2],
+    coeffs: Box<[i32; 1024]>,
+    pub blocks: Box<[Block; 2]>,
+    edges: Box<Edges>,
+    scans: &'static Scans,
+}
+
+/// Scan orders of 4x4 and 8x8 positions (diagonal), and of 2x2, 4x4, 8x8 by kind.
+struct Scans {
+    /// [diagonal, horizontal, vertical][log2]
+    order: [[Vec<(u8, u8)>; 4]; 3],
+}
+
+fn scans() -> &'static Scans {
+    static S: std::sync::OnceLock<Scans> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let raster = |log2: u32| -> Vec<(u8, u8)> {
+            (0..1u8 << log2).flat_map(|y| (0..1u8 << log2).map(move |x| (x, y))).collect()
+        };
+        Scans {
+            order: [
+                std::array::from_fn(|l| crate::ps::diagonal(l as u32)),
+                std::array::from_fn(|l| raster(l as u32)),
+                std::array::from_fn(|l| raster(l as u32).into_iter().map(|(x, y)| (y, x)).collect()),
+            ],
+        }
+    })
+}
+
+fn invalid(what: &str) -> Error {
+    Error::invalid(format!("hevc: {what}"))
+}
+
+/// Order of 4x4 blocks inside a coding tree block.
+#[inline]
+fn z_order(x: usize, y: usize) -> usize {
+    let spread = |v: usize| (v & 1) | (v & 2) << 1 | (v & 4) << 2 | (v & 8) << 3;
+    spread(x >> 2 & 15) | spread(y >> 2 & 15) << 1
+}
+
+impl<'a, P: Pixel> SliceDecoder<'a, P> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        input: &SliceInput<'a>,
+        data: &'a [u8],
+        ref_planes: [Vec<&'a [Vec<P>; 3]>; 2],
+        planes: &'a mut [Vec<P>; 3],
+        size: [(usize, usize); 3],
+        motion: &'a mut [Motion],
+        info: &'a mut Info,
+    ) -> SliceDecoder<'a, P> {
+        let h = input.header;
+        SliceDecoder {
+            sps: input.sps,
+            pps: input.pps,
+            layout: input.layout,
+            h,
+            refs: input.refs,
+            ref_planes,
+            poc: input.poc,
+            no_backward: input.refs.iter().flatten().all(|r| r.poc <= input.poc),
+            planes,
+            size,
+            motion,
+            info,
+            cabac: Cabac::new(data, h.data_offset, [0; CONTEXTS]),
+            ctb: 0,
+            ctb_ts: 0,
+            qp: h.qp,
+            cu_qp: h.qp,
+            qp_pred: h.qp,
+            qp_delta_read: false,
+            qp_delta: 0,
+            qp_fresh: true,
+            qp_c: [0; 2],
+            coeffs: Box::new([0; 1024]),
+            blocks: Box::new([[0; 64 * 64]; 2]),
+            edges: Box::new(Edges { left: [0; 129], top: [0; 129] }),
+            scans: scans(),
+        }
+    }
+
+    fn fresh_contexts(&self) -> Contexts {
+        let init = match (self.h.kind, self.h.cabac_init_flag) {
+            (SliceType::I, _) => 0,
+            (SliceType::P, false) | (SliceType::B, true) => 1,
+            _ => 2,
+        };
+        init_contexts(init, self.h.qp)
+    }
+
+    /// The contexts a row of blocks begins with in a stream for wavefronts.
+    fn row_contexts(&self, x: usize, y: usize) -> Contexts {
+        let size = 1i32 << self.sps.log2_ctb;
+        let (px, py) = ((x as i32) * size, (y as i32) * size);
+        if self.available(px, py, px + size, py - size) {
+            if let Some(c) = self.info.after_second {
+                return c;
+            }
+        }
+        self.fresh_contexts()
+    }
+
+    /// Decode the slice segment.
+    pub fn run(&mut self) -> Result<()> {
+        let (s, l) = (self.sps, self.layout);
+        let total = l.ts_to_rs.len();
+        let header = self.info.headers.len() as u16 - 1;
+        self.ctb_ts = l.rs_to_ts[self.h.segment_addr] as usize;
+        let mut start = true;
+        loop {
+            self.ctb = l.ts_to_rs[self.ctb_ts] as usize;
+            let (cx, cy) = (self.ctb % s.ctb_w, self.ctb / s.ctb_w);
+            let tile = l.tile_id[self.ctb];
+            let new_tile = self.ctb_ts == 0 || l.tile_id[l.ts_to_rs[self.ctb_ts - 1] as usize] != tile;
+            let row_start = cx == 0 || l.tile_id[self.ctb - 1] != tile;
+            let new_row = self.pps.entropy_sync && row_start;
+            if self.info.slice_addr[self.ctb] != u32::MAX {
+                return Err(invalid("block coded twice"));
+            }
+            self.info.slice_addr[self.ctb] = self.h.slice_addr as u32;
+            self.info.header[self.ctb] = header;
+            if start {
+                self.cabac.ctx = match self.info.after_segment {
+                    _ if new_tile => self.fresh_contexts(),
+                    _ if new_row => self.row_contexts(cx, cy),
+                    Some((c, _)) if self.h.dependent => c,
+                    _ => self.fresh_contexts(),
+                };
+                if let (true, Some((_, qp))) = (self.h.dependent, self.info.after_segment) {
+                    self.qp = qp;
+                    self.qp_fresh = false;
+                }
+            } else if new_tile || new_row {
+                if !self.cabac.terminate() {
+                    return Err(invalid("substream does not end"));
+                }
+                self.cabac.start(self.cabac.position());
+                self.cabac.ctx = if new_tile { self.fresh_contexts() } else { self.row_contexts(cx, cy) };
+            }
+            self.qp_fresh |= new_tile || new_row;
+            start = false;
+            if self.h.sao[0] || self.h.sao[1] {
+                self.sao(cx, cy);
+            }
+            self.quadtree(cx << s.log2_ctb, cy << s.log2_ctb, s.log2_ctb, 0)?;
+            self.info.done += 1;
+            if self.cabac.overrun() {
+                return Err(invalid("slice data ends early"));
+            }
+            let end = self.cabac.terminate();
+            if self.pps.entropy_sync {
+                let second = cx > 0 && l.tile_id[self.ctb - 1] == tile && (cx == 1 || l.tile_id[self.ctb - 2] != tile);
+                if second {
+                    self.info.after_second = Some(self.cabac.ctx);
+                }
+            }
+            self.ctb_ts += 1;
+            if end {
+                self.info.after_segment = Some((self.cabac.ctx, self.qp));
+                return Ok(());
+            }
+            if self.ctb_ts == total {
+                return Err(invalid("slice goes on behind the picture"));
+            }
+        }
+    }
+
+    /// Is the block at (xn, yn) decoded, and in the slice and the tile of the block at
+    /// (xc, yc) (6.4.1)?
+    #[inline]
+    pub fn available(&self, xc: i32, yc: i32, xn: i32, yn: i32) -> bool {
+        if xn < 0 || yn < 0 || xn >= self.sps.width as i32 || yn >= self.sps.height as i32 {
+            return false;
+        }
+        let (xc, yc, xn, yn) = (xc as usize, yc as usize, xn as usize, yn as usize);
+        let l = self.sps.log2_ctb;
+        if xc >> l == xn >> l && yc >> l == yn >> l {
+            let m = (1 << l) - 1;
+            return z_order(xn & m, yn & m) <= z_order(xc & m, yc & m);
+        }
+        let n = (yn >> l) * self.sps.ctb_w + (xn >> l);
+        self.info.slice_addr[n] == self.h.slice_addr as u32
+            && self.layout.tile_id[n] == self.layout.tile_id[self.ctb]
+            && self.layout.rs_to_ts[n] < self.ctb_ts as u32
+    }
+
+    #[inline]
+    fn cb_at(&self, x: usize, y: usize) -> usize {
+        (y >> self.sps.log2_min_cb) * self.info.cb_w + (x >> self.sps.log2_min_cb)
+    }
+
+    pub fn mode_at(&self, x: usize, y: usize) -> u8 {
+        self.info.mode[self.cb_at(x, y)]
+    }
+
+    // ------------------------------------------------------------------ sample adaptive offset
+
+    fn sao(&mut self, cx: usize, cy: usize) {
+        let same = |d: &Self, n: usize| {
+            d.info.slice_addr[n] == d.h.slice_addr as u32 && d.layout.tile_id[n] == d.layout.tile_id[d.ctb]
+        };
+        if cx > 0 && same(self, self.ctb - 1) && self.cabac.bin(SAO_MERGE) {
+            self.info.sao[self.ctb] = self.info.sao[self.ctb - 1];
+            return;
+        }
+        let up = self.ctb.wrapping_sub(self.sps.ctb_w);
+        if cy > 0 && same(self, up) && self.cabac.bin(SAO_MERGE) {
+            self.info.sao[self.ctb] = self.info.sao[up];
+            return;
+        }
+        let mut out = [Sao::default(); 3];
+        for c in 0..3 {
+            if !self.h.sao[(c > 0) as usize] {
+                continue;
+            }
+            if c < 2 {
+                out[c].kind = if !self.cabac.bin(SAO_TYPE) { 0 } else { 1 + self.cabac.bypass() as u8 };
+            } else {
+                (out[2].kind, out[2].class) = (out[1].kind, out[1].class);
+            }
+            if out[c].kind == 0 {
+                continue;
+            }
+            let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
+            let max = (1 << (depth.min(10) - 5)) - 1;
+            let mut offset = [0i16; 4];
+            for o in &mut offset {
+                while *o < max && self.cabac.bypass() {
+                    *o += 1;
+                }
+            }
+            if out[c].kind == 1 {
+                for o in &mut offset {
+                    if *o != 0 && self.cabac.bypass() {
+                        *o = -*o;
+                    }
+                }
+                out[c].class = self.cabac.bypass_bits(5) as u8;
+            } else {
+                offset[2] = -offset[2];
+                offset[3] = -offset[3];
+                if c < 2 {
+                    out[c].class = self.cabac.bypass_bits(2) as u8;
+                }
+            }
+            out[c].offset = offset.map(|o| o << (depth - depth.min(10)));
+        }
+        self.info.sao[self.ctb] = out;
+    }
+
+    // ------------------------------------------------------------------ coding units
+
+    fn quadtree(&mut self, x: usize, y: usize, log2: u32, depth: u32) -> Result<()> {
+        let s = self.sps;
+        let size = 1usize << log2;
+        let split = if x + size <= s.width && y + size <= s.height && log2 > s.log2_min_cb {
+            let (xi, yi) = (x as i32, y as i32);
+            let deeper = |d: &Self, xn: i32, yn: i32| {
+                d.available(xi, yi, xn, yn) && d.info.depth[d.cb_at(xn as usize, yn as usize)] as u32 > depth
+            };
+            let ctx = deeper(self, xi - 1, yi) as usize + deeper(self, xi, yi - 1) as usize;
+            self.cabac.bin(SPLIT_CU + ctx)
+        } else {
+            log2 > s.log2_min_cb
+        };
+        if log2 + self.pps.diff_cu_qp_delta_depth >= s.log2_ctb {
+            self.qp_delta_read = false;
+            self.qp_delta = 0;
+            self.start_qp_group(x, y);
+        }
+        if split {
+            let half = size / 2;
+            for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+                if x + dx < s.width && y + dy < s.height {
+                    self.quadtree(x + dx, y + dy, log2 - 1, depth + 1)?;
+                }
+            }
+            return Ok(());
+        }
+        self.coding_unit(x, y, log2, depth)
+    }
+
+    /// Prediction of the quantiser for a quantisation group (8.6.1).
+    fn start_qp_group(&mut self, x: usize, y: usize) {
+        let before = if self.qp_fresh { self.h.qp } else { self.qp };
+        // Groups nest: the outer one begins where its first inner one does, and `qp` is only
+        // changed by coding units, so doing this twice is harmless.
+        let (xi, yi) = (x as i32, y as i32);
+        let l = self.sps.log2_ctb;
+        let near = |d: &Self, xn: i32, yn: i32| {
+            // in the same coding tree block, where all that came before is in the same slice
+            if xn < 0 || yn < 0 || xn >> l != xi >> l || yn >> l != yi >> l {
+                return before;
+            }
+            d.info.qp[d.cb_at(xn as usize, yn as usize)] as i32
+        };
+        self.qp_pred = (near(self, xi - 1, yi) + near(self, xi, yi - 1) + 1) >> 1;
+        self.set_qp();
+    }
+
+    fn set_qp(&mut self) {
+        let offset = 6 * (self.sps.bit_depth_luma as i32 - 8);
+        let qp = (self.qp_pred + self.qp_delta + 52 + 2 * offset).rem_euclid(52 + offset) - offset;
+        self.cu_qp = qp;
+        let offset = 6 * (self.sps.bit_depth_chroma as i32 - 8);
+        let of = |o: i32| {
+            let i = (qp + o).clamp(-offset, 57);
+            offset + chroma_qp(i)
+        };
+        self.qp_c = [of(self.pps.cb_qp_offset + self.h.cb_qp_offset), of(self.pps.cr_qp_offset + self.h.cr_qp_offset)];
+    }
+
+    fn coding_unit(&mut self, x: usize, y: usize, log2: u32, depth: u32) -> Result<()> {
+        let s = self.sps;
+        let size = 1usize << log2;
+        let (xi, yi) = (x as i32, y as i32);
+        let mut cu = Cu {
+            x,
+            y,
+            log2,
+            part: Part::Whole,
+            intra: self.h.kind == SliceType::I,
+            lossless: self.pps.transquant_bypass && self.cabac.bin(TRANSQUANT_BYPASS),
+            luma_modes: [1; 4],
+            chroma_mode: 1,
+            max_depth: 0,
+        };
+        let mut skip = false;
+        if !cu.intra {
+            let skipped = |d: &Self, xn: i32, yn: i32| {
+                d.available(xi, yi, xn, yn) && d.info.skipped[d.cb_at(xn as usize, yn as usize)]
+            };
+            let ctx = skipped(self, xi - 1, yi) as usize + skipped(self, xi, yi - 1) as usize;
+            skip = self.cabac.bin(CU_SKIP + ctx);
+            if !skip {
+                cu.intra = self.cabac.bin(PRED_MODE);
+            }
+        }
+        // (the modes of the parts of this unit look at each other as inside one unit)
+        let min = s.log2_min_cb;
+        let (cbs, at) = (1usize << (log2 - min), self.cb_at(x, y));
+        for r in 0..cbs {
+            let row = at + r * self.info.cb_w;
+            self.info.skipped[row..row + cbs].fill(skip);
+            self.info.mode[row..row + cbs].fill(if cu.intra { MODE_INTRA } else { MODE_INTER });
+            self.info.depth[row..row + cbs].fill(depth as u8);
+        }
+        let units = size / 4;
+        let unit = y / 4 * self.info.unit_w + x / 4;
+        for r in 0..units {
+            let row = unit + r * self.info.unit_w;
+            self.info.intra_mode[row..row + units].fill(1);
+            if cu.intra {
+                self.motion[row..row + units].fill(Motion::NONE);
+            }
+        }
+        self.mark_edges(&cu, x, y, size);
+        let mut pcm = false;
+        if skip {
+            self.prediction_unit(&cu, x, y, size, size, 0, true)?;
+        } else {
+            if !cu.intra || log2 == min {
+                cu.part = self.part_mode(cu.intra, log2);
+            }
+            let mut root = true;
+            if cu.intra {
+                if let Some(p) = s.pcm.filter(|p| cu.part == Part::Whole && (p.log2_min..=p.log2_max).contains(&log2)) {
+                    pcm = self.cabac.terminate();
+                    if pcm {
+                        self.pcm_samples(x, y, size, p.depth_luma as u32, p.depth_chroma as u32)?;
+                    }
+                }
+                if !pcm {
+                    self.intra_modes(&mut cu);
+                }
+                cu.max_depth = s.max_th_depth_intra + (cu.part == Part::Quarters) as u32;
+            } else {
+                let merged = self.prediction_units(&cu)?;
+                if !(cu.part == Part::Whole && merged) {
+                    root = self.cabac.bin(RQT_ROOT_CBF);
+                }
+                cu.max_depth = s.max_th_depth_inter;
+            }
+            if root && !pcm {
+                self.transform_tree(&cu, x, y, x, y, log2, 0, 0, [true; 2])?;
+            }
+        }
+        if cu.lossless || pcm && s.pcm.is_some_and(|p| p.no_loop_filter) {
+            self.info.any_untouched = true;
+            for r in 0..cbs {
+                let row = at + r * self.info.cb_w;
+                self.info.untouched[row..row + cbs].fill(true);
+            }
+        }
+        for r in 0..cbs {
+            let row = at + r * self.info.cb_w;
+            self.info.qp[row..row + cbs].fill(self.cu_qp as i8);
+        }
+        self.qp = self.cu_qp;
+        self.qp_fresh = false;
+        Ok(())
+    }
+
+    /// Note the left and the top edge of a block for the deblocking filter.
+    fn mark_edges(&mut self, cu: &Cu, x: usize, y: usize, size: usize) {
+        let kind = 2;
+        let (inside, unit) = ((x > cu.x, y > cu.y), size == 1 << cu.log2);
+        if self.h.deblocking_disabled {
+            return;
+        }
+        let w = self.info.unit_w;
+        let at = y / 4 * w + x / 4;
+        // Only edges of coding units can be those of slices and tiles.
+        let crosses = |d: &Self, xn: i32, yn: i32| {
+            if xn < 0 || yn < 0 {
+                return false;
+            }
+            let l = d.sps.log2_ctb;
+            let n = (yn as usize >> l) * d.sps.ctb_w + (xn as usize >> l);
+            (d.h.loop_filter_across || d.info.slice_addr[n] == d.h.slice_addr as u32)
+                && (d.pps.loop_filter_across_tiles || d.layout.tile_id[n] == d.layout.tile_id[d.ctb])
+        };
+        if x % 8 == 0 && (inside.0 || unit && crosses(self, x as i32 - 1, y as i32)) {
+            for r in 0..size / 4 {
+                let e = &mut self.info.edge_v[at + r * w];
+                *e = kind.max(*e);
+            }
+        }
+        if y % 8 == 0 && (inside.1 || unit && crosses(self, x as i32, y as i32 - 1)) {
+            for e in &mut self.info.edge_h[at..at + size / 4] {
+                *e = kind.max(*e);
+            }
+        }
+    }
+
+    fn part_mode(&mut self, intra: bool, log2: u32) -> Part {
+        if self.cabac.bin(PART_MODE) {
+            return Part::Whole;
+        }
+        if intra {
+            return Part::Quarters;
+        }
+        let rows = self.cabac.bin(PART_MODE + 1);
+        if log2 == self.sps.log2_min_cb {
+            return match rows {
+                true => Part::Rows,
+                false if log2 == 3 => Part::Columns,
+                false if self.cabac.bin(PART_MODE + 2) => Part::Columns,
+                false => Part::Quarters,
+            };
+        }
+        if !self.sps.amp || self.cabac.bin(PART_MODE + 3) {
+            return if rows { Part::Rows } else { Part::Columns };
+        }
+        match (rows, self.cabac.bypass()) {
+            (true, false) => Part::RowsUp,
+            (true, true) => Part::RowsDown,
+            (false, false) => Part::ColumnsLeft,
+            (false, true) => Part::ColumnsRight,
+        }
+    }
+
+    fn pcm_samples(&mut self, x: usize, y: usize, size: usize, luma: u32, chroma: u32) -> Result<()> {
+        let data = self.cabac.data();
+        let at = self.cabac.position();
+        let bits = size * size * luma as usize + size * size / 2 * chroma as usize;
+        let end = at + bits.div_ceil(8);
+        let bytes = data.get(at..end).ok_or_else(|| invalid("PCM samples end early"))?;
+        let mut r = fffmpeg_core::bits::BitReader::new(bytes);
+        for c in 0..3 {
+            let (sub, depth, full) = match c {
+                0 => (0, luma, self.sps.bit_depth_luma as u32),
+                _ => (1, chroma, self.sps.bit_depth_chroma as u32),
+            };
+            let stride = self.size[c].0;
+            for row in 0..size >> sub {
+                let from = ((y >> sub) + row) * stride + (x >> sub);
+                for p in &mut self.planes[c][from..from + (size >> sub)] {
+                    *p = P::new((r.read(depth)? << (full - depth)) as i32);
+                }
+            }
+        }
+        self.cabac.start(end);
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------ intra prediction modes
+
+    fn intra_modes(&mut self, cu: &mut Cu) {
+        let parts = if cu.part == Part::Quarters { 4 } else { 1 };
+        let size = (1usize << cu.log2) / if parts == 4 { 2 } else { 1 };
+        let mut known = [false; 4];
+        for k in known.iter_mut().take(parts) {
+            *k = self.cabac.bin(PREV_INTRA_LUMA);
+        }
+        for i in 0..parts {
+            let (x, y) = (cu.x + size * (i & 1), cu.y + size * (i >> 1));
+            let index = if known[i] {
+                if !self.cabac.bypass() {
+                    0
+                } else {
+                    1 + self.cabac.bypass() as u32
+                }
+            } else {
+                self.cabac.bypass_bits(5)
+            };
+            let near = |d: &Self, xn: i32, yn: i32, above: bool| -> u8 {
+                if !d.available(x as i32, y as i32, xn, yn)
+                    || d.mode_at(xn as usize, yn as usize) != MODE_INTRA
+                    || above && (yn as usize) < y >> d.sps.log2_ctb << d.sps.log2_ctb
+                {
+                    return 1;
+                }
+                d.info.intra_mode[yn as usize / 4 * d.info.unit_w + xn as usize / 4]
+            };
+            let a = near(self, x as i32 - 1, y as i32, false);
+            let b = near(self, x as i32, y as i32 - 1, true);
+            let mut likely = if a == b {
+                if a < 2 {
+                    [0, 1, 26]
+                } else {
+                    [a, 2 + (a + 29) % 32, 2 + (a - 2 + 1) % 32]
+                }
+            } else {
+                [
+                    a,
+                    b,
+                    if a != 0 && b != 0 {
+                        0
+                    } else if a != 1 && b != 1 {
+                        1
+                    } else {
+                        26
+                    },
+                ]
+            };
+            let mode = if known[i] {
+                likely[index as usize]
+            } else {
+                likely.sort_unstable();
+                likely.iter().fold(index as u8, |m, l| m + (m >= *l) as u8)
+            };
+            cu.luma_modes[i] = mode;
+            let units = size / 4;
+            for r in 0..units {
+                let row = (y / 4 + r) * self.info.unit_w + x / 4;
+                self.info.intra_mode[row..row + units].fill(mode);
+            }
+        }
+        if parts == 1 {
+            cu.luma_modes = [cu.luma_modes[0]; 4];
+        }
+        let luma = cu.luma_modes[0];
+        cu.chroma_mode = if !self.cabac.bin(INTRA_CHROMA) {
+            luma
+        } else {
+            match [0, 26, 10, 1][self.cabac.bypass_bits(2) as usize] {
+                m if m == luma => 34,
+                m => m,
+            }
+        };
+    }
+
+    // ------------------------------------------------------------------ transform units
+
+    /// `parent`: whether the block above in the tree has coefficients of Cb, Cr.
+    #[allow(clippy::too_many_arguments)]
+    fn transform_tree(
+        &mut self,
+        cu: &Cu,
+        x: usize,
+        y: usize,
+        base_x: usize,
+        base_y: usize,
+        log2: u32,
+        depth: u32,
+        index: usize,
+        parent: [bool; 2],
+    ) -> Result<()> {
+        let s = self.sps;
+        let quarters = cu.intra && cu.part == Part::Quarters && depth == 0;
+        let split = if log2 <= s.log2_max_tb && log2 > s.log2_min_tb && depth < cu.max_depth && !quarters {
+            self.cabac.bin(SPLIT_TRANSFORM + 5 - log2 as usize)
+        } else {
+            let inter = s.max_th_depth_inter == 0 && !cu.intra && cu.part != Part::Whole && depth == 0;
+            log2 > s.log2_max_tb || quarters || inter
+        };
+        let mut chroma = [false; 2];
+        for (c, p) in chroma.iter_mut().zip(parent) {
+            // (4x4 luma blocks share the chroma of their parent)
+            *c = p && (log2 == 2 || self.cabac.bin(CBF_CHROMA + depth as usize));
+        }
+        if split {
+            let half = 1usize << (log2 - 1);
+            for i in 0..4 {
+                let (xs, ys) = (x + half * (i & 1), y + half * (i >> 1));
+                self.transform_tree(cu, xs, ys, x, y, log2 - 1, depth + 1, i, chroma)?;
+            }
+            return Ok(());
+        }
+        let luma = if cu.intra || depth != 0 || chroma[0] || chroma[1] {
+            self.cabac.bin(CBF_LUMA + (depth == 0) as usize)
+        } else {
+            true
+        };
+        if depth > 0 {
+            self.mark_edges(cu, x, y, 1 << log2);
+        }
+        if (luma || chroma[0] || chroma[1]) && self.pps.cu_qp_delta && !self.qp_delta_read {
+            self.read_qp_delta()?;
+        }
+        let mode = cu.luma_modes[if cu.part == Part::Quarters {
+            let half = (1usize << cu.log2) / 2;
+            (x >= cu.x + half) as usize + 2 * (y >= cu.y + half) as usize
+        } else {
+            0
+        }];
+        if cu.intra {
+            self.predict_intra(0, x, y, log2, mode);
+        }
+        if luma {
+            let units = (1usize << log2) / 4;
+            for r in 0..units {
+                let row = (y / 4 + r) * self.info.unit_w + x / 4;
+                self.info.coded[row..row + units].fill(true);
+            }
+            self.residual(cu, 0, x, y, log2, mode)?;
+        }
+        let (xc, yc, log2c) = match log2 {
+            2 if index == 3 => (base_x, base_y, 2),
+            2 => return Ok(()),
+            _ => (x, y, log2 - 1),
+        };
+        for c in 0..2 {
+            if cu.intra {
+                self.predict_intra(c + 1, xc, yc, log2c, cu.chroma_mode);
+            }
+            if chroma[c] {
+                self.residual(cu, c + 1, xc, yc, log2c, cu.chroma_mode)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_qp_delta(&mut self) -> Result<()> {
+        let mut v = 0;
+        while v < 5 && self.cabac.bin(CU_QP_DELTA + (v > 0) as usize) {
+            v += 1;
+        }
+        if v == 5 {
+            v += self.cabac.exp_golomb(0) as i32;
+        }
+        let offset = 3 * (self.sps.bit_depth_luma as i32 - 8);
+        if v > 26 + offset {
+            return Err(invalid("QP delta"));
+        }
+        self.qp_delta = if v != 0 && self.cabac.bypass() { -v } else { v };
+        self.qp_delta_read = true;
+        self.set_qp();
+        Ok(())
+    }
+
+    /// `x`, `y` in luma samples; the block has `1 << log2` samples of its plane a side.
+    fn predict_intra(&mut self, c: usize, x: usize, y: usize, log2: u32, mode: u8) {
+        let sub = (c > 0) as u32;
+        let n = 1usize << log2;
+        let (px, py) = (x >> sub, y >> sub);
+        let stride = self.size[c].0;
+        let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
+        // from the lower left up to the corner and on to the upper right
+        let mut line = [0u16; 129];
+        let step = 4usize >> sub;
+        let mut have = [false; 33];
+        let units = 2 * n / step;
+        let limit = self.pps.constrained_intra_pred;
+        let usable = |d: &Self, xn: i32, yn: i32| {
+            d.available(x as i32, y as i32, xn, yn) && !(limit && d.mode_at(xn as usize, yn as usize) != MODE_INTRA)
+        };
+        let plane = &self.planes[c];
+        let (xi, yi) = (x as i32, y as i32);
+        let mut any = false;
+        for u in 0..units {
+            // u-th unit from below
+            let down = units - 1 - u;
+            if usable(self, xi - 1, yi + 4 * down as i32) {
+                have[u] = true;
+                for i in 0..step {
+                    line[u * step + i] = plane[(py + 2 * n - 1 - u * step - i) * stride + px - 1].get() as u16;
+                }
+            }
+            any |= have[u];
+        }
+        let corner = usable(self, xi - 1, yi - 1);
+        if corner {
+            line[2 * n] = plane[(py - 1) * stride + px - 1].get() as u16;
+        }
+        any |= corner;
+        let mut have_top = [false; 32];
+        for u in 0..units {
+            if usable(self, xi + 4 * u as i32, yi - 1) {
+                have_top[u] = true;
+                let from = (py - 1) * stride + px + u * step;
+                for i in 0..step {
+                    line[2 * n + 1 + u * step + i] = plane[from + i].get() as u16;
+                }
+            }
+            any |= have_top[u];
+        }
+        if !any {
+            line[..=4 * n].fill(1 << (depth - 1));
+        } else {
+            // the first sample there is stands for all before it, then each gap repeats the last
+            let first = if let Some(u) = have[..units].iter().position(|h| *h) {
+                u * step
+            } else if corner {
+                2 * n
+            } else {
+                2 * n + 1 + have_top[..units].iter().position(|h| *h).unwrap_or(0) * step
+            };
+            let mut last = line[first];
+            for u in 0..units {
+                if have[u] {
+                    last = line[u * step + step - 1];
+                } else {
+                    line[u * step..u * step + step].fill(last);
+                }
+            }
+            if corner {
+                last = line[2 * n];
+            } else {
+                line[2 * n] = last;
+            }
+            for u in 0..units {
+                let at = 2 * n + 1 + u * step;
+                if have_top[u] {
+                    last = line[at + step - 1];
+                } else {
+                    line[at..at + step].fill(last);
+                }
+            }
+        }
+        let e = &mut self.edges;
+        for i in 0..=2 * n {
+            e.left[i] = line[2 * n - i];
+            e.top[i] = line[2 * n + i];
+        }
+        if c == 0 {
+            e.smooth(log2, mode, self.sps.strong_intra_smoothing, depth);
+        }
+        let dst = &mut self.planes[c][py * stride + px..];
+        e.predict(log2, mode, c == 0 && n < 32, depth, |i, j, v| dst[j * stride + i] = P::new(v as i32));
+    }
+
+    // ------------------------------------------------------------------ residuals
+
+    /// `residual_coding()`, scaling, transformation, and adding it to the prediction.
+    fn residual(&mut self, cu: &Cu, c: usize, x: usize, y: usize, log2: u32, mode: u8) -> Result<()> {
+        const LEVELS: [i32; 6] = [40, 45, 51, 57, 64, 72];
+        /// `ctxIdxMap` of 4x4 blocks
+        const SMALL: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
+        let s = self.sps;
+        let n = 1usize << log2;
+        let chroma = c > 0;
+        let skip =
+            self.pps.transform_skip && !cu.lossless && log2 == 2 && self.cabac.bin(TRANSFORM_SKIP + chroma as usize);
+        // the last coefficient
+        let (offset, shift) =
+            if chroma { (15, log2 - 2) } else { (3 * (log2 - 2) + ((log2 - 1) >> 2), (log2 + 1) >> 2) };
+        let mut prefix = [0u32; 2];
+        for (p, base) in prefix.iter_mut().zip([LAST_X, LAST_Y]) {
+            while *p < 2 * log2 - 1 && self.cabac.bin(base + (offset + (*p >> shift)) as usize) {
+                *p += 1;
+            }
+        }
+        let mut last = [0usize; 2];
+        for (l, p) in last.iter_mut().zip(prefix) {
+            *l = if p > 3 {
+                let bits = (p >> 1) - 1;
+                ((2 + (p & 1)) << bits) as usize + self.cabac.bypass_bits(bits) as usize
+            } else {
+                p as usize
+            };
+        }
+        let scan = match mode {
+            _ if !cu.intra || !(log2 == 2 || log2 == 3 && !chroma) => 0,
+            6..=14 => 2,
+            22..=30 => 1,
+            _ => 0,
+        };
+        if scan == 2 {
+            last.swap(0, 1);
+        }
+        let scans = self.scans;
+        let (blocks, inside) = (&scans.order[scan][log2 as usize - 2], &scans.order[scan][2]);
+        let position = |l: &[(u8, u8)], x: usize, y: usize| l.iter().position(|p| *p == (x as u8, y as u8));
+        let last_block = position(blocks, last[0] >> 2, last[1] >> 2).ok_or_else(|| invalid("coefficient position"))?;
+        let last_pos = position(inside, last[0] & 3, last[1] & 3).unwrap_or(0);
+
+        let qp = if chroma { self.qp_c[c - 1] } else { self.cu_qp + 6 * (s.bit_depth_luma as i32 - 8) };
+        let depth = if chroma { s.bit_depth_chroma } else { s.bit_depth_luma } as u32;
+        let level = LEVELS[qp as usize % 6] << (qp / 6);
+        let down = depth + log2 - 5;
+        let list = s.scaling_list.as_deref().map(|l| self.pps.scaling_list.as_deref().unwrap_or(l));
+        let matrix = c + if cu.intra { 0 } else { 3 };
+        let factors: Option<&[u8]> = list.map(|l| match log2 {
+            2 => &l.m4[matrix][..],
+            3 => &l.m8[matrix][..],
+            4 => &l.m16[matrix][..],
+            _ => &l.m32[matrix / 3][..],
+        });
+        self.coeffs[..n * n].fill(0);
+        let mut coded = [false; 64];
+        let wide = n / 4;
+        let mut greater1_state = 1u32;
+        // rows and columns with coefficients
+        let mut reach = 0usize;
+        for i in (0..=last_block).rev() {
+            let (bx, by) = (blocks[i].0 as usize, blocks[i].1 as usize);
+            let right = bx + 1 < wide && coded[by * wide + bx + 1];
+            let below = by + 1 < wide && coded[(by + 1) * wide + bx];
+            let near = right as u8 | (below as u8) << 1;
+            let mut infer = false;
+            let here = if i < last_block && i > 0 {
+                infer = true;
+                self.cabac.bin(CODED_SUB_BLOCK + (near != 0) as usize + 2 * chroma as usize)
+            } else {
+                true
+            };
+            if !here {
+                continue;
+            }
+            coded[by * wide + bx] = true;
+            let mut found = [0u8; 16];
+            let mut count = 0;
+            let mut from = 15i32;
+            if i == last_block {
+                found[0] = last_pos as u8;
+                count = 1;
+                from = last_pos as i32 - 1;
+            }
+            for k in (0..=from).rev() {
+                let (px, py) = (inside[k as usize].0 as usize, inside[k as usize].1 as usize);
+                let bit = if k > 0 || !infer {
+                    let ctx = if log2 == 2 {
+                        SMALL[py * 4 + px] as usize
+                    } else if k == 0 && i == 0 {
+                        0
+                    } else {
+                        let base = match near {
+                            0 => {
+                                if px + py == 0 {
+                                    2
+                                } else {
+                                    (px + py < 3) as usize
+                                }
+                            }
+                            1 => {
+                                if py == 0 {
+                                    2
+                                } else {
+                                    (py == 1) as usize
+                                }
+                            }
+                            2 => {
+                                if px == 0 {
+                                    2
+                                } else {
+                                    (px == 1) as usize
+                                }
+                            }
+                            _ => 2,
+                        };
+                        if chroma {
+                            base + if log2 == 3 { 9 } else { 12 }
+                        } else {
+                            base + if i > 0 { 3 } else { 0 }
+                                + match (log2, scan) {
+                                    (3, 0) => 9,
+                                    (3, _) => 15,
+                                    _ => 21,
+                                }
+                        }
+                    };
+                    self.cabac.bin(SIG_COEFF + ctx + 27 * chroma as usize)
+                } else {
+                    // nothing else in a block that is coded
+                    true
+                };
+                if bit {
+                    found[count] = k as u8;
+                    count += 1;
+                    infer = false;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            let mut set = if i == 0 || chroma { 0 } else { 2 };
+            if greater1_state == 0 {
+                set += 1;
+            }
+            greater1_state = 1;
+            let mut levels = [1i32; 16];
+            let mut first_greater = None;
+            for (k, l) in levels.iter_mut().enumerate().take(count.min(8)) {
+                let ctx = GREATER1 + set * 4 + greater1_state.min(3) as usize + 16 * chroma as usize;
+                if self.cabac.bin(ctx) {
+                    *l = 2;
+                    greater1_state = 0;
+                    first_greater.get_or_insert(k);
+                } else if greater1_state > 0 {
+                    greater1_state += 1;
+                }
+            }
+            if let Some(k) = first_greater {
+                levels[k] += self.cabac.bin(GREATER2 + set + 4 * chroma as usize) as i32;
+            }
+            let hidden = self.pps.sign_data_hiding && !cu.lossless && found[0] - found[count - 1] > 3;
+            let signs = count - hidden as usize;
+            let sign_bits = self.cabac.bypass_bits(signs as u32) << (16 - signs);
+            let mut rice = 0;
+            let mut sum = 0i32;
+            for k in 0..count {
+                let base = if k >= 8 {
+                    1
+                } else if first_greater.map_or(true, |g| k < g) {
+                    2
+                } else if first_greater == Some(k) {
+                    3
+                } else {
+                    2
+                };
+                if levels[k] == base {
+                    let v = self.remaining(rice);
+                    levels[k] = levels[k].saturating_add(v);
+                    if levels[k] > 3 << rice {
+                        rice = (rice + 1).min(4);
+                    }
+                }
+                sum = sum.wrapping_add(levels[k]);
+                let mut v = levels[k];
+                if sign_bits << k & 0x8000 != 0 {
+                    v = -v;
+                }
+                if hidden && k == count - 1 && sum & 1 != 0 {
+                    v = -v;
+                }
+                let at = inside[found[k] as usize];
+                let (px, py) = (bx * 4 + at.0 as usize, by * 4 + at.1 as usize);
+                reach = reach.max(px).max(py);
+                let at = py * n + px;
+                self.coeffs[at] = if cu.lossless {
+                    v as i16 as i32
+                } else {
+                    let m = factors.map_or(16, |f| f[at] as i64);
+                    let v = v as i16 as i64 * m * level as i64 + (1 << (down - 1));
+                    (v >> down).clamp(-32768, 32767) as i32
+                };
+            }
+        }
+        let block = &mut self.coeffs[..n * n];
+        if skip {
+            transform::skip(block, log2, depth);
+        } else if !cu.lossless {
+            transform::inverse(block, log2, log2 == 2 && !chroma && cu.intra, depth, reach + 1);
+        }
+        let sub = chroma as u32;
+        let stride = self.size[c].0;
+        let at = (y >> sub) * stride + (x >> sub);
+        let max = (1 << depth) - 1;
+        for (j, r) in block.chunks_exact(n).enumerate() {
+            for (d, r) in self.planes[c][at + j * stride..].iter_mut().zip(r) {
+                *d = P::new((d.get() + r).clamp(0, max));
+            }
+        }
+        Ok(())
+    }
+
+    /// `coeff_abs_level_remaining`
+    fn remaining(&mut self, rice: u32) -> i32 {
+        let mut prefix = 0;
+        while prefix < 32 && self.cabac.bypass() {
+            prefix += 1;
+        }
+        if prefix <= 3 {
+            (prefix << rice | self.cabac.bypass_bits(rice)) as i32
+        } else {
+            let bits = (prefix - 3 + rice).min(31);
+            let base = (((1u64 << (prefix - 3)) + 2) << rice) as i64;
+            (base + self.cabac.bypass_bits(bits) as i64).min(i32::MAX as i64 / 2) as i32
+        }
+    }
+}
+
+/// Table 8-10: the chroma quantiser for 4:2:0.
+pub fn chroma_qp(i: i32) -> i32 {
+    match i {
+        ..=29 => i,
+        30..=42 => [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37][i as usize - 30],
+        _ => i - 6,
+    }
+}
