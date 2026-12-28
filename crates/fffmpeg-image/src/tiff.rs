@@ -893,7 +893,8 @@ mod tests {
         ] {
             for comp in ["raw", "packbits", "lzw", "deflate"] {
                 let path = dir.file(&format!("i_{ff}_{comp}.tiff"));
-                assert!(ffmpeg_make(&["-pix_fmt", ff, "-compression_algo", comp], &path, 73, 44), "{ff} {comp}");
+                let width = if fmt.desc().depth == 1 { 72 } else { 73 };
+                assert!(ffmpeg_make(&["-pix_fmt", ff, "-compression_algo", comp], &path, width, 44), "{ff} {comp}");
                 let d = decode(&std::fs::read(&path).unwrap()).unwrap_or_else(|e| panic!("{ff} {comp}: {e}"));
                 let cmp = if fmt == PixelFormat::Pal8 { PixelFormat::Bgra } else { fmt };
                 let got = fffmpeg_core::pixconv::convert(&d, cmp).unwrap().to_packed_bytes();

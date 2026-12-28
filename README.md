@@ -604,8 +604,8 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 | Corpus | Rows | Same as ffmpeg 8.1.2 (macOS arm64) |
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,417 | 2,399 |
-| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 557 |
-| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 670 |
+| `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 558 |
+| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 671 |
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
 | `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
 | `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
