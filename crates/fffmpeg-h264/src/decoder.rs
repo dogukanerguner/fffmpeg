@@ -20,9 +20,6 @@ const POC_HISTORY: usize = 16;
 /// Upper bound for the picture pool: 16 references, 16 delayed pictures, the current
 /// picture and some slack for synthetic ones.
 const MAX_PICTURES: usize = 40;
-/// Frame threading: finished pictures allowed to queue up behind an unfinished one,
-/// beyond one per thread, before new packets wait.
-const QUEUE_SLACK: usize = 2;
 /// Picture buffers that were idle for this many pictures in a row are released.
 const TRIM_WINDOW: usize = 16;
 /// Upper bound for the number of decoding threads.
@@ -1602,16 +1599,16 @@ impl H264Decoder {
     }
 
     /// Frame threading: wait when decoded pictures pile up behind a slow one, so that
-    /// the queue stays bounded.
+    /// the queue stays bounded (one per thread; more take memory and gain nothing).
     fn throttle(&mut self) {
         let Some(pool) = &self.pool else { return };
-        if self.out.len() >= self.threads + QUEUE_SLACK {
+        if self.out.len() >= self.threads {
             if let Some(Output::Pending(job, ..)) = self.out.front() {
                 pool.wait_job(job);
             }
         }
         // The caller does not take the frames: they must not hold on to buffers.
-        if self.out.len() >= 2 * (self.threads + QUEUE_SLACK) {
+        if self.out.len() >= 2 * self.threads {
             self.copy_queued_outputs();
         }
     }
