@@ -60,6 +60,7 @@ colorize hue saturation lightness mix
 colorkey color similarity blend
 colorlevels rimin gimin bimin aimin rimax gimax bimax aimax romin gomin bomin aomin romax gomax bomax aomax preserve
 colormatrix src dst
+colorspace all space range primaries trc format fast dither wpadapt clipgamut iall ispace irange iprimaries itrc
 colortemperature temperature mix pl
 compand attacks decays points soft-knee gain volume delay
 concat n v a unsafe
@@ -70,6 +71,7 @@ cropdetect limit round reset skip reset_count max_outliers mode high low mv_thre
 crystalizer i c
 curves preset master/m red/r green/g blue/b all psfile plot interp
 dcshift shift limitergain
+deband 1thr 2thr 3thr 4thr range/r direction/d blur/b coupling/c
 deesser i m f s
 deflate threshold0 threshold1 threshold2 threshold3
 delogo x y w h show
@@ -107,6 +109,7 @@ highpass frequency/f width_type/t width/w poles/p mix/m channels/c normalize/n t
 highshelf frequency/f width_type/t width/w gain/g poles/p mix/m channels/c normalize/n transform/a precision/r blocksize/b
 histeq strength intensity antibanding
 hqdn3d luma_spatial chroma_spatial luma_tmp chroma_tmp
+hqx n
 hstack inputs shortest
 hue h s H b
 identity eof_action shortest repeatlast ts_sync_mode
@@ -150,9 +153,11 @@ pad width/w height/h x y color eval aspect
 palettegen max_colors reserve_transparent transparency_color stats_mode
 paletteuse dither bayer_scale diff_mode new alpha_threshold debug_kdtree
 pan args
+photosensitivity frames/f threshold/t skip bypass
 premultiply planes inplace
 prewitt planes scale delta
 psnr stats_file/f stats_version output_max eof_action shortest repeatlast ts_sync_mode
+random frames seed
 replaygain
 reverse
 rgbashift rh rv gh gv bh bv ah av edge
@@ -189,6 +194,7 @@ split outputs
 ssim stats_file/f eof_action shortest repeatlast ts_sync_mode
 stereotools level_in level_out balance_in balance_out softclip mutel muter phasel phaser mode slev sbal mlev mpan base delay sclevel phase bmode_in bmode_out
 stereowiden delay feedback crossfeed drymix
+super2xsai
 superequalizer 1b 2b 3b 4b 5b 6b 7b 8b 9b 10b 11b 12b 13b 14b 15b 16b 17b 18b
 swapuv
 tblend c0_mode c1_mode c2_mode c3_mode all_mode c0_expr c1_expr c2_expr c3_expr all_expr c0_opacity c1_opacity c2_opacity c3_opacity all_opacity
@@ -209,6 +215,7 @@ volume volume precision eval replaygain replaygain_preamp replaygain_noclip
 volumedetect
 vstack inputs shortest
 weave first_field
+xbr n
 xfade transition duration offset expr
 xstack inputs layout grid shortest fill
 yadif mode parity deint

@@ -22,6 +22,10 @@ pub const YUV8: &[PixelFormat] = &[
 ];
 /// 8-bit planar YUV with alpha.
 pub const YUVA8: &[PixelFormat] = &[PixelFormat::Yuva420p, PixelFormat::Yuva422p, PixelFormat::Yuva444p];
+/// 10-bit planar YUV.
+pub const YUV10: &[PixelFormat] = &[PixelFormat::Yuv420p10le, PixelFormat::Yuv422p10le, PixelFormat::Yuv444p10le];
+/// 12-bit planar YUV.
+pub const YUV12: &[PixelFormat] = &[PixelFormat::Yuv420p12le, PixelFormat::Yuv422p12le, PixelFormat::Yuv444p12le];
 /// 8-bit packed RGB (with and without alpha).
 pub const RGB8: &[PixelFormat] = &[
     PixelFormat::Rgb24,
@@ -225,6 +229,32 @@ pub fn frame_time(f: &VideoFrame) -> f64 {
     match f.pts {
         Some(p) => fffmpeg_core::rational::ts_to_secs(p, f.time_base),
         None => f64::NAN,
+    }
+}
+
+/// The samples of a plane without padding, whatever their size (`deep`: two bytes each).
+pub fn samples(p: &Plane, w: usize, h: usize, deep: bool) -> Vec<u16> {
+    let mut v = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let line = &p.data[y * p.stride..];
+        if deep {
+            v.extend(line[..2 * w].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+        } else {
+            v.extend(line[..w].iter().map(|b| *b as u16));
+        }
+    }
+    v
+}
+
+/// Write what [`samples`] read.
+pub fn store(p: &mut Plane, w: usize, h: usize, deep: bool, v: &[u16]) {
+    for (y, src) in v.chunks_exact(w.max(1)).take(h).enumerate() {
+        let line = &mut p.data[y * p.stride..];
+        if deep {
+            line[..2 * w].chunks_exact_mut(2).zip(src).for_each(|(d, s)| d.copy_from_slice(&s.to_le_bytes()));
+        } else {
+            line[..w].iter_mut().zip(src).for_each(|(d, s)| *d = *s as u8);
+        }
     }
 }
 
