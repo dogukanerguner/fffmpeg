@@ -40,7 +40,7 @@ use crate::sbr_dsp::{SbrSynth, StereoBack, StereoJob, StereoOut};
 use crate::tables::{SWB_LONG, SWB_SHORT};
 use crate::vlc::{decode_tables, DecodeTables};
 use fffmpeg_audio::chunkdec::{self, ChunkConfig, ChunkedDecoder, Decoded, Kernel, Stage};
-use fffmpeg_core::h26x::AAC_SAMPLE_RATES;
+use fffmpeg_core::h26x::{AacElementKind, AacPce, AAC_SAMPLE_RATES};
 use fffmpeg_core::{
     rescale, AudioData, AudioFrame, CodecParameters, Decoder, Error, Frame, Options, Packet, Rational, Result,
 };
@@ -583,56 +583,20 @@ fn sr_index_for(rate: u32) -> usize {
 
 /// Parse a program_config_element (after its 3-bit id when in-band).
 fn parse_pce(r: &mut BitReader) -> Result<ChannelMap> {
-    r.read(4)?; // element_instance_tag
-    r.read(2)?; // object_type
-    r.read(4)?; // sampling_frequency_index
-    let num_front = r.read(4)? as usize;
-    let num_side = r.read(4)? as usize;
-    let num_back = r.read(4)? as usize;
-    let num_lfe = r.read(2)? as usize;
-    let num_assoc = r.read(3)? as usize;
-    let num_cc = r.read(4)? as usize;
-    if r.read(1)? != 0 {
-        r.read(4)?; // mono_mixdown_element_number
-    }
-    if r.read(1)? != 0 {
-        r.read(4)?; // stereo_mixdown_element_number
-    }
-    if r.read(1)? != 0 {
-        r.read(3)?; // matrix_mixdown_idx, pseudo_surround_enable
-    }
-    let mut map = ChannelMap::default();
-    let mut next = 0usize;
-    for _ in 0..num_front + num_side + num_back {
-        let is_cpe = r.read(1)? != 0;
-        let tag = r.read(4)?;
-        if is_cpe {
-            map.by_tag.push((Kind::Cpe, tag, next));
-            next += 2;
-        } else {
-            map.by_tag.push((Kind::Sce, tag, next));
-            next += 1;
-        }
-    }
-    for _ in 0..num_lfe {
-        let tag = r.read(4)?;
-        map.by_tag.push((Kind::Lfe, tag, next));
-        next += 1;
-    }
-    for _ in 0..num_assoc {
-        r.read(4)?;
-    }
-    for _ in 0..num_cc {
-        r.read(5)?;
-    }
-    r.align();
-    let comment = r.read(8)? as usize;
-    if r.bits_left() < comment * 8 {
-        return Err(Error::invalid("aac: truncated program config element"));
-    }
-    r.skip(comment * 8);
-    map.channels = next;
-    Ok(map)
+    let mut plain = r.plain();
+    let from = plain.position();
+    let pce = AacPce::read(&mut plain)?;
+    r.skip(plain.position() - from);
+    let kind = |k| match k {
+        AacElementKind::Single => Kind::Sce,
+        AacElementKind::Pair => Kind::Cpe,
+        AacElementKind::Lfe => Kind::Lfe,
+    };
+    Ok(ChannelMap {
+        channels: pce.channels,
+        by_tag: pce.elements.iter().map(|e| (kind(e.kind), e.tag as u32, e.first)).collect(),
+        ..Default::default()
+    })
 }
 
 fn parse_asc(asc: &[u8], ignore_sbr: bool) -> Result<Config> {
@@ -849,6 +813,8 @@ struct AacStage {
     stereo: Option<Box<StereoBack>>,
     /// Its output; a frame without an SBR element repeats it.
     stereo_out: StereoOut,
+    /// The speakers a program config element names (0: the usual ones).
+    mask: u64,
 }
 
 /// One frame of priming restores the overlap-add state of AAC-LC.
@@ -2326,6 +2292,7 @@ impl AacStage {
             after_reset: false,
             stereo: None,
             stereo_out: [vec![0.0; 2 * FRAME], vec![0.0; 2 * FRAME]],
+            mask: AacPce::of_config(&params.extradata).map_or(0, |p| p.mask),
         }
     }
 
@@ -2381,6 +2348,9 @@ impl AacStage {
         let rate_tb = Rational::new(1, rate as i64);
         let tb = if self.tb.num > 0 && self.tb.den > 0 { self.tb } else { rate_tb };
         let mut frame = AudioFrame::new(data, rate);
+        if self.mask.count_ones() as usize == frame.channels() as usize {
+            frame.channel_mask = self.mask;
+        }
         frame.pts = Some(self.base_pts + rescale(start, rate_tb, tb));
         frame.time_base = tb;
         out.push_back(Frame::Audio(frame));

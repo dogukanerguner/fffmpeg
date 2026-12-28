@@ -60,7 +60,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - timeout-minutes: 25
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg srt-tools
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg srt-tools nasm
       - if: matrix.protocol == 'rtsp' || matrix.protocol == 'rtp'
         timeout-minutes: 25
         run: sudo apt-get install -y python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav
@@ -90,7 +90,8 @@ jobs:
       - name: ffmpeg with libsrt
         shell: bash
         run: |
-          choco install ffmpeg -y --no-progress | tail -3
+          choco install ffmpeg nasm -y --no-progress | tail -3
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
           ffmpeg -version | head -1
           ffmpeg -hide_banner -protocols | tr -d '\r' | grep -x ' *srt' | sort -u
       - run: cargo test --release -p fffmpeg --test srt -- --nocapture

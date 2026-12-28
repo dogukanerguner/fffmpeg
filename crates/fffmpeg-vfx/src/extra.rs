@@ -1194,8 +1194,10 @@ mod tests {
 
     #[test]
     fn premultiply_matches_ffmpeg() {
-        exact("premultiply", "inplace=1", PixelFormat::Gbrap);
-        exact("premultiply", "inplace=1", PixelFormat::Yuva444p);
+        if !differs_before_8("premultiply") {
+            exact("premultiply", "inplace=1", PixelFormat::Gbrap);
+            exact("premultiply", "inplace=1", PixelFormat::Yuva444p);
+        }
         assert!(registry().make_filter("premultiply", "").is_err());
     }
 

@@ -1638,16 +1638,18 @@ struct AnnexBMuxer {
     out: Output,
     codec: CodecId,
     conv: Option<ToAnnexB>,
+    /// The packets went through `-bsf`: what is not in them was taken out.
+    filtered: bool,
 }
 
-fn create_annexb(out: Output, codec: CodecId) -> Result<Box<dyn Muxer>> {
-    Ok(Box::new(AnnexBMuxer { out, codec, conv: None }))
+fn create_annexb(out: Output, codec: CodecId, opts: &Options) -> Result<Box<dyn Muxer>> {
+    Ok(Box::new(AnnexBMuxer { out, codec, conv: None, filtered: opts.get("bsf_applied").is_some() }))
 }
-pub fn create_h264(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
-    create_annexb(out, CodecId::H264)
+pub fn create_h264(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
+    create_annexb(out, CodecId::H264, opts)
 }
-pub fn create_hevc(out: Output, _opts: &Options) -> Result<Box<dyn Muxer>> {
-    create_annexb(out, CodecId::Hevc)
+pub fn create_hevc(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
+    create_annexb(out, CodecId::Hevc, opts)
 }
 
 impl Muxer for AnnexBMuxer {
@@ -1655,7 +1657,9 @@ impl Muxer for AnnexBMuxer {
         if streams.len() != 1 || streams[0].params.codec_id != self.codec {
             return Err(Error::arg(format!("{}: exactly one {} stream is required", self.codec, self.codec)));
         }
-        self.conv = Some(ToAnnexB::new(self.codec, &streams[0].params.extradata)?);
+        let extradata = &streams[0].params.extradata[..];
+        let known = !self.filtered || fffmpeg_core::h26x::is_mp4_extradata(extradata);
+        self.conv = Some(ToAnnexB::new(self.codec, if known { extradata } else { &[] })?);
         Ok(())
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {

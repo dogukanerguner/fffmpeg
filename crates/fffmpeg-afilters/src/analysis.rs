@@ -1890,6 +1890,9 @@ mod tests {
 
     #[test]
     fn astats_matches_ffmpeg() {
+        if differs_before_8("astats") {
+            return;
+        }
         let rate = 44100;
         let input = test_signal(rate);
         let Some(o) = ffmpeg_filter("astats", &[(rate, &input)], 2, &[]) else { return };
@@ -2078,6 +2081,9 @@ mod tests {
 
     #[test]
     fn silencedetect_matches_ffmpeg() {
+        if differs_before_8("silencedetect") {
+            return;
+        }
         let rate = 44100;
         let input = sil_signal(rate);
         for (args, noise, dur, mono) in

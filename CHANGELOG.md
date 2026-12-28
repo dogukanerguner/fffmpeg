@@ -25,6 +25,18 @@
 - `colorkey` and `colorhold` work with 16 bits on deep pictures, as ffmpeg's do.
 - RGB to `gray16le` and `yuv444p16le` gives ffmpeg's samples (they were up to 246 too low), and `framerate` with 10 and 12 bits
   those of ffmpeg's `framerate` (up to 4 off).
+- **An H.265 / HEVC decoder in pure Rust** (`hevc`): Main and Main 10, on every platform. Until now H.265 was decoded only
+  on macOS, by the system. All 147 streams of the JCT-VC conformance suite for version 1 are bit-exact. It decodes
+  several pictures at a time. Two camera clips in 1080p with 8 and 10 bits, four CPUs: 1.22–1.76 times as fast as ffmpeg
+  6.1 on arm64 (Neoverse-N2), 0.92–0.99 times as fast as ffmpeg 8.0 on x86-64 (EPYC 9V45), where one thread reaches
+  0.81–0.92. macOS goes on using the hardware; `-c:v hevc` before `-i` picks this decoder.
+- AAC whose channels are described by a program config element (channel configuration 0: `quad`, `3.0(back)`, …) opens
+  from ADTS and MPEG-TS, and is written there from MP4 as ffmpeg writes it; `ffprobe` names such layouts as ffmpeg does.
+- `-bsf`: `noise`, `setts`, `dump_extra`, `remove_extra`, `filter_units` and `chomp` are applied, and `h264_mp4toannexb` /
+  `hevc_mp4toannexb` also when the output is a checksum. Other filters of ffmpeg's are refused; so far they left a
+  warning and an unfiltered file. An unknown filter or option ends with ffmpeg's message and exit status.
+- An x86-64 build from source includes the assembly of rav1e and rav1d, as the released binaries do, and needs `nasm`;
+  without it the build stops and says how to go on (AV1 decoded three times slower in such builds, and nothing said so).
 
 ## 0.6.0 — 2026-12-29
 
