@@ -283,6 +283,35 @@ Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in all roles
 (`transtype=file`, `messageapi=0`), several callers for an input, and peers older than SRT 1.3. The first three are
 refused with an error.
 
+#### RTSP input
+
+`rtsp://` and `rtsps://`, the way cameras and media servers offer their streams, in pure Rust, written from the RFCs:
+
+```sh
+fffmpeg -rtsp_transport tcp -i rtsp://user:password@camera/stream -c copy out.mp4
+```
+
+* H.264, H.265, AAC, Opus and G.711 (A-law, µ-law). Streams of other kinds, such as a camera's metadata, are left out
+  with a warning.
+* `-rtsp_transport udp`, `tcp` (through the control connection) or `udp+tcp`. Without it: UDP, and TCP if the server
+  refuses UDP or nothing arrives within 5 seconds; `-rtsp_flags prefer_tcp` turns that around. `rtsps://` always uses TCP.
+* Datagrams are put in order; a missing one is waited for `max_delay` µs (default 100000) or until
+  `reorder_queue_size` (500) wait behind it. A picture without all of its parts is left out. How much was lost is
+  said with `-v verbose`.
+* Sound and picture are brought in step with the sender's clock (RTCP reports, `RTP-Info`).
+* Basic and Digest (MD5) authentication; passwords are not printed, and not sent on to another server after a
+  redirection. `rtsps://` checks the certificate (`-ca_file`, `-tls_verify 0`).
+* `timeout` / `rw_timeout` (µs; default: 15 seconds for connecting and answers, no limit for media), `buffer_size`,
+  `min_port` / `max_port`, `user_agent`.
+
+Checked in CI (`scripts/rtsp-servers.sh`) against MediaMTX, GStreamer's RTSP server and live555, and with RTP packets
+made by ffmpeg, over UDP and TCP: H.264 with AAC and Opus and H.265 with Opus everywhere, A-law with MediaMTX and
+ffmpeg's packets. The pictures and audio packets are those of the source, and sound and picture are as far apart as
+with ffmpeg as the client. Not checked against another implementation: µ-law, IPv6, redirections.
+
+**Missing**: RTSP output, waiting for a sender (`-rtsp_flags listen`), multicast, tunnels through HTTP, SRTP, seeking,
+SHA-256 authentication, MP4A-LATM and other payload formats. These are refused with an error or left out with a warning.
+
 #### Sockets (`tcp://`, `unix:`)
 
 Inputs and outputs can be TCP or Unix domain sockets, connecting or listening, as in ffmpeg:
@@ -335,15 +364,17 @@ number of threads or the platform.
 **CRF is on libx264's scale.** At the same preset and the same CRF (18, 23, 28, 33) the mean PSNR over 15
 clips (352x288 to 1920x1080, 24 to 60 frames/s: film, sports, talking heads, animation, screen
 captures) is within 0.05 dB of libx264's for each preset from `ultrafast` to `veryslow`. Single clips
-differ: the standard deviation is 0.31–0.40 dB from `faster` on, 0.5 dB for `veryfast`, 0.4 dB for `superfast` and
-0.85 dB for `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
+differ: the standard deviation is 0.30–0.40 dB from `faster` on, 0.5 dB for `veryfast`, 0.4 dB for `superfast` and
+0.83 dB for `ultrafast`; the largest difference with `medium` was 1.2 dB. A 16th clip, a noisy night scene, came out
 up to 2 dB lower at CRF 18. The bit rate at the same CRF was 5–11 % lower on average (`superfast` 12 %, `ultrafast`
-34 %); with `medium` 0.70–1.12× for single clips. With `-tune ssim` and `-tune zerolatency` the match is looser.
+34 %); with `medium` 0.70–1.12× for single clips. With `-tune ssim` the mean
+is within 0.03 dB for `veryfast`, `medium` and `slow`, but single clips spread by 1.0–1.2 dB; with `-tune zerolatency` the match is looser, too.
 
 **Fades and flashes** are coded with explicit weights in P pictures from `superfast` on (not in Baseline streams):
 the look-ahead finds the change of brightness and checks that a weight pays. On five clips with fades, a cross-fade
-and flashes this saves 15 to 16 % of the bits at each of `superfast`, `veryfast`, `medium` and `slow`; other clips take
-as many as before. `-weightp 0` turns it off; `1` and `2` mean the same here. B pictures have no weights of their own.
+and flashes this saves 15 to 17 % of the bits at each of `superfast`, `veryfast`, `medium` and `slow`; other clips take
+as many as before. `-weightp 0` turns it off; `1` and `2` mean the same here. B pictures have no weights of their own;
+where the estimates favour it, a fade gets fewer of them (`faster` and slower).
 
 **Bit rate and buffer.** With `-maxrate` / `-bufsize` every coded picture is checked against the buffer and
 coded again if it does not fit, so the buffer never runs empty. The statistics file of `-pass 1` is the
@@ -357,41 +388,43 @@ clips; negative is better), overall PSNR / SSIM:
 
 | `ultrafast` | `superfast` | `veryfast` | `faster` | `fast` | `medium` | `slow` | `slower` | `veryslow` |
 |---|---|---|---|---|---|---|---|---|
-| −37 / −39 % | −12 / −9 % | −6 / −5 % | −3 / −5 % | −3 / −2 % | −4 / −4 % | −6 / −6 % | −9 / −8 % | −7 / −5 % |
+| −37 / −39 % | −12 / −9 % | −6 / −5 % | −3 / −5 % | −3 / −2 % | −4 / −4 % | −6 / −6 % | −10 / −9 % | −9 / −7 % |
 
 From `superfast` on, single clips range from −25 % to +7 % (PSNR), with `medium` from −12 % to +4 %. Against other references (mean of the same 15 clips; OpenH264 with a fixed
 quantiser):
 
 | | against OpenH264 | against x264 `veryfast` | against x264 `medium` | `medium -tune psnr` / `-tune ssim` |
 |---|---|---|---|---|
-| `ultrafast` | **+9 % / +8 %** | +41 % / +69 % | +54 % / +83 % | +73 % PSNR / +97 % SSIM |
+| `ultrafast` | **+10 % / +9 %** | +42 % / +70 % | +55 % / +84 % | +73 % PSNR / +99 % SSIM |
 | `superfast` | −16 % / −28 % | +8 % / +11 % | +19 % / +20 % | +35 % PSNR / +30 % SSIM |
 | `veryfast` | −27 % / −39 % | −6 % / −5 % | +4 % / +3 % | +17 % PSNR / +12 % SSIM |
 | `medium` (default) | −31 % / −42 % | −13 % / −11 % | −4 % / −4 % | +8 % PSNR / +4 % SSIM |
-| `slow` | −34 % / −44 % | −16 % / −14 % | −7 % / −7 % | +4 % PSNR / +1 % SSIM |
+| `slow` | −34 % / −44 % | −16 % / −13 % | −7 % / −7 % | +5 % PSNR / +1 % SSIM |
 
 `ultrafast` stays within Constrained Baseline, as libx264's does (no B pictures, no CABAC, no 8x8 transform), for
 cheap decoding and low delay. OpenH264 uses CABAC by default, which is the whole difference: against
-`-coder cavlc` it needs 4 % fewer bits (PSNR) and 5 % fewer (SSIM). Single clips range from −4 % to +30 % against
+`-coder cavlc` it needed 4 % fewer bits (PSNR) and 5 % fewer (SSIM) in 0.5.1. Single clips range from −4 % to +32 % against
 the default. `superfast` needs fewer bits than OpenH264 on 14 of the 15 clips by PSNR (+2 % on the other) and
 on each by SSIM; `veryfast` and slower on each by both.
 
 Encoding time relative to libx264 at the same preset and CRF 25 (both through the command line; geometric mean of four camera
-clips and a test pattern, 720p and 1080p, on GitHub's 4 vCPU runners, best of three; the range is over three runs;
+clips and a test pattern, 720p and 1080p, on GitHub's 4 vCPU runners, best of three; ranges are over the runs;
 below 1 is faster; `scripts/bench.py --encoder` measures it):
 
-| | x86-64 (Xeon 6975P-C and 8370C), one thread | all threads | arm64 (Neoverse N2), one thread | all threads |
+| | x86-64 (Xeon 6975P-C and 8370C, EPYC 9V45), one thread | all threads | arm64 (Neoverse N2), one thread | all threads |
 |---|---|---|---|---|
-| `ultrafast` | 1.77–1.95 | 1.67–1.79 | 1.28 | 1.16–1.17 |
-| `superfast` | 1.03–1.14 | 1.04–1.10 | 0.85 | 0.81–0.82 |
+| `ultrafast` | 1.62–1.86 | 1.44–1.54 | 1.15–1.16 | 1.05–1.09 |
+| `superfast` | 1.03–1.15 | 1.04–1.10 | 0.84–0.85 | 0.79–0.82 |
 | `veryfast` | 0.84–0.90 | 0.84–0.87 | 0.66 | 0.65–0.67 |
-| `faster` | 0.77–0.86 | 0.76–0.82 | 0.59 | 0.57–0.58 |
-| `fast` | 0.70–0.78 | 0.70–0.74 | 0.52 | 0.49–0.50 |
-| `medium` (default) | 0.79–0.82 | 0.75–0.78 | 0.56 | 0.52–0.53 |
-| `slow` | 0.85–0.91 | 0.84–0.90 | 0.65 | 0.58 |
+| `faster` | 0.77–0.88 | 0.76–0.82 | 0.59 | 0.57–0.58 |
+| `fast` | 0.70–0.80 | 0.70–0.74 | 0.52 | 0.49–0.50 |
+| `medium` (default) | 0.79–0.86 | 0.75–0.78 | 0.56 | 0.52–0.53 |
+| `slow` | 0.76–0.85 | 0.76–0.78 | 0.58–0.59 | 0.52–0.53 |
+| `slower` | 0.88 | 0.88 | 0.59 | 0.53 |
+| `veryslow` | 0.64 | 0.60 | 0.41 | 0.35 |
 
-Single clips differ: on x86-64 the two clips with much motion (a crowd, ducks on water) take up to 1.08 times as long as
-with libx264 with `veryfast` and `faster`, 1.02 times with `medium` and 1.19 times with `slow`; a video conference takes
+Single clips differ: on x86-64 the two clips with much motion (a crowd, ducks on water) take up to 1.12 times as long as
+with libx264 with `veryfast` and `faster`, 1.06 times with `medium` and 1.08 times with `slow`; a video conference takes
 0.5 to 0.7 times as long from `veryfast` to `slow`.
 
 Speed relative to OpenH264 (same clips, machines and runs; CRF 25 against QP 27, so not at equal quality; geometric mean over the
@@ -399,13 +432,15 @@ machines; above 1 is slower), ours / x264:
 
 | | x86-64, one thread | x86-64, all threads | arm64, one thread | arm64, all threads |
 |---|---|---|---|---|
-| `ultrafast` | 1.01 / 0.54 | 0.83 / 0.48 | 0.91 / 0.71 | 0.69 / 0.59 |
+| `ultrafast` | 0.93 / 0.53 | 0.75 / 0.50 | 0.83 / 0.72 | 0.66 / 0.61 |
 | `superfast` | 1.12 / 1.03 | 0.87 / 0.82 | 0.97 / 1.15 | 0.73 / 0.90 |
 | `veryfast` | 1.49 / 1.71 | 1.16 / 1.35 | 1.31 / 1.98 | 0.98 / 1.48 |
 | `faster` | 2.43 / 2.98 | 1.82 / 2.30 | 2.15 / 3.62 | 1.49 / 2.60 |
 | `fast` | 2.87 / 3.88 | 2.14 / 2.98 | 2.43 / 4.67 | 1.69 / 3.42 |
 | `medium` (default) | 3.66 / 4.55 | 2.71 / 3.55 | 3.20 / 5.69 | 2.21 / 4.20 |
-| `slow` | 6.32 / 7.16 | 4.76 / 5.48 | 5.70 / 8.78 | 3.80 / 6.54 |
+| `slow` | 5.78 / 7.15 | 4.12 / 5.35 | 5.20 / 8.90 | 3.54 / 6.73 |
+| `slower` | 11.85 / 13.43 | 8.32 / 9.50 | 9.97 / 16.97 | 6.39 / 11.98 |
+| `veryslow` | 15.41 / 24.09 | 10.66 / 17.72 | 13.27 / 31.99 | 8.28 / 23.79 |
 
 ### Things ffmpeg does not have
 
@@ -692,7 +727,8 @@ This list is long on purpose.
 **Missing entirely**
 
 * Network protocols: `rtmp(s)://`, `srt://`, `http(s)://`, `udp://`, `tcp://` and `unix:` work for input and output (see the
-  sections above). Everything else is missing: no `rtsp://`, `rtp://`, `rist://`, no MPEG-DASH
+  sections above), `rtsp(s)://` for input. Everything else is missing: no RTSP output, `rtp://`, `rist://`, WebRTC
+  (WHIP), no MPEG-DASH
   (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC, ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or

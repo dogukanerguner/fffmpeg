@@ -1,5 +1,4 @@
 //! One connection after the handshake: what comes in, what has to go out, and the timers.
-use super::crypto::Keys;
 use super::handshake::{flag, Connected, CONCLUSION};
 use super::options::SrtOptions;
 use super::packet::{self, control, Control, Packet};
@@ -157,8 +156,7 @@ impl Core {
             }
             // a new key, or the word that ours has come
             control::USER if c.subtype == 3 => {
-                let r = self.rx.keys.get_or_insert_with(Keys::default).read(c.body, &self.passphrase);
-                if r.is_ok() {
+                if self.rx.new_key(c.body, &self.passphrase) {
                     self.control(s, control::USER, 4, 0, c.body, now);
                 }
             }

@@ -1614,14 +1614,14 @@ mod tests {
     #[test]
     fn the_stream_does_not_depend_on_the_platform() {
         let cases: [(&[(&str, &str)], u64); 6] = [
-            (&[("preset", "ultrafast"), ("crf", "23")], 0x666c_e577_548c_22ba),
+            (&[("preset", "ultrafast"), ("crf", "23")], 0x6671_2781_d738_baea),
             (&[("preset", "superfast"), ("crf", "30")], 0xe6d2_d2c7_5ffd_e730),
             (&[("preset", "veryfast"), ("crf", "26")], 0xbda2_f481_1bb7_837a),
             (
                 &[("preset", "medium"), ("b", "250000"), ("maxrate", "300000"), ("bufsize", "300000")],
                 0x2879_8de3_5db1_54c9,
             ),
-            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xe181_f27e_48a3_7a32),
+            (&[("preset", "veryslow"), ("crf", "22"), ("trellis", "1")], 0xaeda_50ca_a38c_bedd),
             (&[("preset", "fast"), ("profile", "baseline"), ("qp", "28")], 0x9467_fb17_f677_3e8e),
         ];
         let got: Vec<u64> = cases

@@ -2,7 +2,7 @@
 //! pings) and commands. What is left for the callers is who says what, and media.
 use super::amf::{self, Amf};
 use super::chunk::{csid, kind, ChunkReader, ChunkWriter, Message};
-use super::link::{context, Link};
+use crate::link::{context, Link};
 use std::io;
 use std::time::{Duration, Instant};
 

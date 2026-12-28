@@ -289,6 +289,15 @@ impl Decider {
         let mut nb = max_b;
         if self.p.b_adapt && max_b > 0 {
             if let Some(anchor) = self.anchor_low.clone() {
+                // In a fade the weights of P pictures predict better than B pictures, which
+                // have none: shorter runs, if the estimates agree.
+                if max_b > 1 && self.est(pool, max_b, &anchor, None).weight.is_some() {
+                    let long = self.structure_cost(pool, &anchor, max_b) as f64 / (max_b + 1) as f64;
+                    let short = self.structure_cost(pool, &anchor, 1) as f64 / 2.0;
+                    if short < 0.97 * long {
+                        max_b = 1;
+                    }
+                }
                 // Compare against coding the same pictures as a chain of P pictures.
                 let chain = |s: &Self, n: usize| -> u64 {
                     (0..=n).map(|k| s.queue[k].adj.as_ref().map_or(0, |e| e.cost)).sum()

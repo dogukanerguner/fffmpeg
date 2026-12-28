@@ -16,11 +16,15 @@
 pub mod hls;
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "sockets")]
+mod link;
 pub mod log;
 #[cfg(feature = "sockets")]
 mod md5;
 #[cfg(feature = "sockets")]
 pub mod rtmp;
+#[cfg(feature = "sockets")]
+pub mod rtsp;
 #[cfg(feature = "sockets")]
 pub mod socket;
 pub mod source;
@@ -46,6 +50,18 @@ fn base64(data: &[u8]) -> String {
         out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
     }
     out
+}
+
+#[cfg(feature = "sockets")]
+/// Errors of this crate as I/O errors, for the inside of a reader or writer.
+fn to_io(e: fffmpeg_core::Error) -> std::io::Error {
+    use fffmpeg_core::Error;
+    use std::io;
+    match e {
+        Error::Io(e) => e,
+        Error::InvalidArgument(m) => io::Error::new(io::ErrorKind::InvalidInput, m),
+        e => io::Error::other(e.to_string()),
+    }
 }
 
 /// Register the `http` and `https` protocols with [`fffmpeg_core::Input::open`] (feature
@@ -174,6 +190,12 @@ pub const OPTION_NAMES: &[&str] = &[
     "rtmp_swfurl",
     "rtmp_tcurl",
     "tls_verify",
+    "rtsp_transport",
+    "rtsp_flags",
+    "max_delay",
+    "reorder_queue_size",
+    "min_port",
+    "max_port",
     "verify",
     "ca_file",
     "cafile",
