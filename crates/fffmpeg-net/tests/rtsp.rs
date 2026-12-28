@@ -1,6 +1,13 @@
-//! RTSP input against a scripted server in the same process.
+//! RTSP, RTP and Icecast against scripted peers in the same process, and against ourselves.
 #![cfg(feature = "sockets")]
-use fffmpeg_core::{CodecParameters, Demuxer, Error, Input, Options, Packet, Rational, Result};
+#[path = "common/ports.rs"]
+mod ports;
+
+use fffmpeg_core::{
+    CodecId, CodecParameters, Demuxer, Error, Input, Metadata, Options, Output, Packet, Rational, Result, Stream,
+};
+use fffmpeg_net::rtsp::{join_descriptions, rtp_muxer, rtsp_muxer};
+use ports::free_port;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::thread::JoinHandle;
@@ -296,4 +303,275 @@ fn silence() {
     assert!(e.contains("timed out") && start.elapsed() < Duration::from_secs(5), "{e}");
     drop(d);
     t.join().unwrap();
+}
+
+/// A picture stream and a sound stream, for the muxers.
+fn sources() -> Vec<Stream> {
+    let mut v = CodecParameters::new(CodecId::H264);
+    v.extradata = vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce];
+    let mut a = CodecParameters::new(CodecId::PcmMulaw);
+    (a.sample_rate, a.channels) = (8000, 1);
+    vec![Stream::new(0, v, Rational::new(1, 25)), Stream::new(1, a, Rational::new(1, 1000))]
+}
+
+/// A quarter of a second: pictures (large ones first), and sound of 40 ms with each.
+fn packets(from: i64) -> Vec<Packet> {
+    let make = |stream_index, data, pts, tb| Packet {
+        stream_index,
+        data,
+        pts: Some(pts),
+        dts: Some(pts),
+        time_base: Rational::new(1, tb),
+        key: pts == from || stream_index == 1,
+        ..Default::default()
+    };
+    let picture = |i: i64| {
+        let mut p = vec![0, 0, 0, 1, if i == from { 0x65 } else { 0x41 }];
+        p.resize(if i == from { 5000 } else { 900 }, 1 + i as u8);
+        p
+    };
+    (from..from + 6).flat_map(|i| [make(0, picture(i), i, 25), make(1, vec![i as u8; 320], i * 40, 1000)]).collect()
+}
+
+fn options(pairs: &[(&str, &str)]) -> Options {
+    let mut o = Options::new();
+    pairs.iter().for_each(|(k, v)| o.set(*k, *v));
+    o
+}
+
+/// What `packets` has to look like on the other side.
+fn check(got: &[Packet], from: i64) {
+    let of = |i: usize| got.iter().filter(|p| p.stream_index == i).collect::<Vec<_>>();
+    let (v, a) = (of(0), of(1));
+    assert_eq!((v.len(), a.len()), (6, 6));
+    let zero = v[0].pts.unwrap();
+    for (i, p) in v.iter().enumerate() {
+        assert_eq!(p.pts.unwrap() - zero, i as i64 * 3600);
+        // (with the parameter sets in front of the first one)
+        assert_eq!(p.data.len(), if i == 0 { 5012 } else { 900 });
+        assert_eq!(p.data.last(), Some(&(1 + from as u8 + i as u8)));
+    }
+    // sound and picture together: 8 samples are 1 ms
+    for (i, p) in a.iter().enumerate() {
+        let off = p.pts.unwrap() * 90 / 8 - (zero + i as i64 * 3600);
+        assert!(off.abs() < 90 * 2, "sound {i} is off by {} ms", off / 90);
+        assert_eq!(p.data, [from as u8 + i as u8; 320]);
+    }
+}
+
+/// From our sender to our listening side.
+#[test]
+fn publish_and_listen() {
+    for transport in ["udp", "tcp"] {
+        let port = free_port();
+        let url = format!("rtsp://127.0.0.1:{port}/live");
+        let there = url.clone();
+        let t = std::thread::spawn(move || {
+            let mut d = open(&there, &[("listen_timeout", "20"), ("timeout", "20000000")]).unwrap();
+            let title = d.metadata().get("title").map(str::to_string);
+            (title, all(&mut *d))
+        });
+        let o = options(&[("rtsp_transport", transport)]);
+        let mut meta = Metadata::new();
+        meta.set("title", "Test");
+        let start = Instant::now();
+        let mut m = loop {
+            let mut m = rtsp_muxer(Output::null(&url), &o).unwrap();
+            match m.write_header(&sources(), &meta) {
+                Ok(()) => break m,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(20), "{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!((m.time_base(0), m.time_base(1)), (Some(Rational::new(1, 90_000)), Some(Rational::new(1, 8000))));
+        for p in packets(3) {
+            m.write_packet(&p).unwrap();
+        }
+        // (over UDP the goodbye of the connection may be faster than the last packet)
+        std::thread::sleep(Duration::from_millis(300));
+        m.write_trailer().unwrap();
+        let (title, got) = t.join().unwrap();
+        assert_eq!(title.as_deref(), Some("Test"));
+        check(&got, 3);
+    }
+}
+
+/// A server that wants no UDP and a password, and what it is told.
+#[test]
+fn publish_to_a_server() {
+    let (port, t) = server(|l, _| {
+        let mut p = Peer::accept(&l);
+        let r = p.next().unwrap();
+        p.answer(&r, "200 OK", "Public: ANNOUNCE\r\n", "");
+        // (the body stays unread until the length is known)
+        let body = |p: &mut Peer, r: &Request| {
+            let mut b = vec![0; r.header("Content-Length").parse().unwrap()];
+            p.s.read_exact(&mut b).unwrap();
+            String::from_utf8(b).unwrap()
+        };
+        let r = p.next().unwrap();
+        assert_eq!((r.method.as_str(), r.header("Content-Type")), ("ANNOUNCE", "application/sdp"));
+        body(&mut p, &r);
+        p.answer(&r, "401 Unauthorized", "WWW-Authenticate: Digest realm=r, nonce=n, algorithm=SHA-256\r\n", "");
+        let r = p.next().unwrap();
+        assert!(r.header("Authorization").contains("algorithm=SHA-256"));
+        let sdp = body(&mut p, &r);
+        p.answer(&r, "200 OK", "", "");
+        let r = p.next().unwrap();
+        assert!(r.header("Transport").contains("client_port=") && r.uri.ends_with("/live/streamid=0"), "{}", r.head);
+        p.answer(&r, "461 Unsupported Transport", "", "");
+        let mut p = Peer::accept(&l);
+        let mut asked = Vec::new();
+        while let Some(r) = p.next() {
+            if r.method == "ANNOUNCE" {
+                body(&mut p, &r);
+            }
+            asked.push(r.method.clone());
+            let t = r.header("Transport");
+            assert!(t.is_empty() || t.contains("/TCP;unicast;interleaved=") && t.contains("mode=record"), "{t}");
+            p.answer(&r, "200 OK", &format!("Session: 5\r\nTransport: {t}\r\n"), "");
+        }
+        (sdp, asked, p.reports)
+    });
+    let url = format!("rtsp://me:dummypassword@127.0.0.1:{port}/live");
+    let mut m = rtsp_muxer(Output::null(&url), &Options::new()).unwrap();
+    m.write_header(&sources(), &Metadata::new()).unwrap();
+    for p in packets(0) {
+        m.write_packet(&p).unwrap();
+    }
+    m.write_trailer().unwrap();
+    let (sdp, asked, frames) = t.join().unwrap();
+    assert!(sdp.contains("m=video 0 RTP/AVP 96\r\n") && sdp.contains("m=audio 0 RTP/AVP 0\r\n"), "{sdp}");
+    assert_eq!(asked, ["OPTIONS", "ANNOUNCE", "SETUP", "SETUP", "RECORD", "TEARDOWN"]);
+    // two reports; the headers, the first picture in four packets, five more; six of sound
+    assert_eq!(frames, 2 + 1 + 4 + 5 + 6);
+}
+
+/// `rtp://`, one output per stream, and the description of both as the input.
+#[test]
+fn description() {
+    let ports = [free_port(), free_port(), free_port(), free_port()];
+    let o = options(&[("rtpflags", "send_bye")]);
+    let mut muxers = Vec::new();
+    for (i, mut s) in sources().into_iter().enumerate() {
+        s.index = 0;
+        let url = format!("rtp://127.0.0.1:{}?rtcpport={}", ports[i * 2], ports[i * 2 + 1]);
+        let mut m = rtp_muxer(Output::null(&url), &o).unwrap();
+        assert!(m.write_header(&sources(), &Metadata::new()).is_err(), "two streams");
+        m.write_header(&[s], &Metadata::new()).unwrap();
+        muxers.push(m);
+    }
+    let text = join_descriptions(&muxers.iter().map(|m| m.description().unwrap()).collect::<Vec<_>>());
+    assert!(text.contains(&format!("m=video {} RTP/AVP 96\r\nc=IN IP4 127.0.0.1\r\n", ports[0])), "{text}");
+    let t = std::thread::spawn(move || {
+        let input = Input::from_memory(text.into_bytes(), "x.sdp");
+        let mut d = fffmpeg_net::rtsp::open_sdp(input, &options(&[("listen_timeout", "20")]), describe).unwrap();
+        all(&mut *d)
+    });
+    // until the sockets are there
+    std::thread::sleep(Duration::from_millis(100));
+    while std::net::UdpSocket::bind(("127.0.0.1", ports[3])).is_ok() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    for p in packets(0) {
+        muxers[p.stream_index].write_packet(&p).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    muxers.iter_mut().for_each(|m| m.write_trailer().unwrap());
+    check(&t.join().unwrap(), 0);
+}
+
+/// Everything through an HTTP connection, or two.
+#[test]
+fn tunnel() {
+    let (port, t) = server(|l, _| {
+        let head = |s: &mut TcpStream| {
+            let (mut b, mut c) = (Vec::new(), [0]);
+            while !b.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut c).unwrap();
+                b.push(c[0]);
+            }
+            String::from_utf8(b).unwrap()
+        };
+        let cookie = |h: &str| h.lines().find_map(|l| l.strip_prefix("x-sessioncookie: ").map(str::to_string));
+        let (mut get, _) = l.accept().unwrap();
+        let a = head(&mut get);
+        assert!(a.starts_with("GET /yard HTTP/1.0\r\n") && a.contains("application/x-rtsp-tunnelled"), "{a}");
+        get.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: application/x-rtsp-tunnelled\r\n\r\n").unwrap();
+        let (mut post, _) = l.accept().unwrap();
+        let b = head(&mut post);
+        assert!(b.starts_with("POST /yard ") && cookie(&a).is_some() && cookie(&a) == cookie(&b), "{b}");
+        let mut asked = Vec::new();
+        let mut c = [0; 4];
+        let mut request = Vec::new();
+        while post.read_exact(&mut c).is_ok() {
+            let word = c.iter().filter(|c| **c != b'=').fold(0u32, |w, c| {
+                let set = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                w << 6 | set.iter().position(|s| s == c).unwrap() as u32
+            });
+            let n = c.iter().filter(|c| **c != b'=').count();
+            let bytes = (word << (6 * (4 - n)) << 8).to_be_bytes();
+            request.extend_from_slice(&bytes[..n - 1]);
+            if request.ends_with(b"\r\n\r\n") {
+                let r = String::from_utf8(std::mem::take(&mut request)).unwrap();
+                let method = r.split(' ').next().unwrap().to_string();
+                let line = |k: &str| r.lines().find(|l| l.starts_with(k)).unwrap_or("").to_string();
+                let body = if method == "DESCRIBE" { SDP } else { "" };
+                let (n, seq, tr) = (body.len(), line("CSeq"), line("Transport"));
+                let sep = if tr.is_empty() { "" } else { "\r\n" };
+                write!(get, "RTSP/1.0 200 OK\r\n{seq}\r\nSession: 1\r\n{tr}{sep}Content-Length: {n}\r\n\r\n{body}")
+                    .unwrap();
+                if method == "PLAY" {
+                    let b = rtp(96, 1, 0, &[0x65, 1]);
+                    get.write_all(&[b'$', 0, 0, b.len() as u8]).unwrap();
+                    get.write_all(&b).unwrap();
+                }
+                let end = method == "TEARDOWN";
+                asked.push(method);
+                if end {
+                    break;
+                }
+            }
+        }
+        asked
+    });
+    let url = format!("rtsp://127.0.0.1:{port}/yard");
+    let mut d = open(&url, &[("rtsp_transport", "http"), ("allowed_media_types", "video")]).unwrap();
+    assert_eq!(d.streams().len(), 1);
+    assert!(d.read_packet().unwrap().key);
+    drop(d);
+    assert_eq!(t.join().unwrap(), ["OPTIONS", "DESCRIBE", "SETUP", "PLAY", "TEARDOWN"]);
+}
+
+/// A source for Icecast: what it says, and what it hears.
+#[test]
+fn icecast() {
+    let (port, t) = server(|l, _| {
+        let mut seen = Vec::new();
+        for answer in ["HTTP/1.1 100 Continue", "HTTP/1.0 403 Mountpoint in use", "HTTP/1.0 401 Unauthorized"] {
+            let mut p = Peer::accept(&l);
+            let r = p.next().unwrap();
+            write!(p.s, "{answer}\r\n\r\n").unwrap();
+            let mut data = Vec::new();
+            let _ = p.s.read_to_end(&mut data);
+            seen.push((r.head, data));
+        }
+        seen
+    });
+    let url = format!("icecast://:dummypassword@127.0.0.1:{port}/live.ogg");
+    let o = options(&[("ice_name", "A\r\nB: c"), ("ice_public", "1")]);
+    let mut out = fffmpeg_net::icecast::open_output(&url, &o).unwrap();
+    out.write_all(b"OggS and so on").unwrap();
+    out.flush().unwrap();
+    drop(out);
+    for want in ["403 Mountpoint in use", "refuses the user or password"] {
+        let e = fffmpeg_net::icecast::open_output(&url, &o).err().unwrap().to_string();
+        assert!(e.contains(want) && !e.contains("dummypassword"), "{e}");
+    }
+    let seen = t.join().unwrap();
+    let (head, data) = &seen[0];
+    assert!(head.starts_with("PUT /live.ogg HTTP/1.1\r\n") && head.contains("\r\nIce-Name: A  B: c\r\n"), "{head}");
+    assert!(head.contains("Content-Type: application/ogg\r\n") && head.contains("Ice-Public: 1\r\n"), "{head}");
+    assert_eq!(data, b"OggS and so on");
 }
