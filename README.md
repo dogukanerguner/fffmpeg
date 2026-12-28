@@ -609,8 +609,8 @@ a video call; encoded by libx264 `medium`), every decoded frame identical to ffm
 
 On x86-64 the rush hour clip is the closest: 1.07× on one thread and 1.04× on all cores.
 CABAC residual parsing takes between 9 % (rush hour) and 41 % (50 Mbit/s) of the time there; it is already
-in assembly and bound by a bit-serial dependency chain. Peak memory with many threads is about 1.3× ffmpeg's
-(145 MB against 112 MB at 1080p on the ten cores of the M5).
+in assembly and bound by a bit-serial dependency chain. Peak memory with many threads is about 1.2× ffmpeg's
+(131 MB against 112 MB at 1080p on the ten cores of the M5).
 
 **Multichannel resampling on x86-64** (EPYC 7763 / EPYC 9V45 runners, ffmpeg 8.0.1, not in the job
 list): float 5.1 → 96 kHz 1.6×, double 5.1 → stereo 44.1 kHz 1.4–1.6×, float 7.1 → stereo 44.1 kHz
@@ -788,8 +788,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg mixes such input down to 6.1 instead. ffmpeg's CAF demuxer drops the end of the last packet of ALAC files,
   its own included.
 * **Native H.264 decoder**: frame-threaded, bit-exact with ffmpeg on the test corpus at every thread count, and
-  faster than ffmpeg's decoder in the benchmark above. It holds about 1.3× the memory of ffmpeg's on ten cores
-  (145 MB against 112 MB at 1080p). Interlaced streams (field pictures, MBAFF and
+  faster than ffmpeg's decoder in the benchmark above. It holds about 1.2× the memory of ffmpeg's on ten cores
+  (131 MB against 112 MB at 1080p). Interlaced streams (field pictures, MBAFF and
   mixes of both) are decoded too: 88 JVT conformance streams and the x264 test set are bit-exact with ffmpeg, and a
   1080i MBAFF clip decoded 1.1–1.2× faster. When fields are lost, concealment differs from ffmpeg's. Streams it
   does not take (10-bit, 4:2:2 / 4:4:4, FMO / ASO) go to VideoToolbox or OpenH264. OpenH264 (`-c:v libopenh264` before `-i`) is about 2× slower per core and is

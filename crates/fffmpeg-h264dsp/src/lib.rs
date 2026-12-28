@@ -62,6 +62,8 @@ pub type BiweightFn = unsafe fn(
 );
 /// bS < 4 edge filter: `(pix, stride, alpha, beta, tc0)`.
 pub type LoopFn = unsafe fn(pix: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8);
+/// bS < 4 filter of the same edge of both chroma planes: `(cb, cr, stride, alpha, beta, tc0)`.
+pub type LoopPairFn = unsafe fn(cb: *mut u8, cr: *mut u8, stride: isize, alpha: i32, beta: i32, tc0: *const i8);
 /// bS == 4 edge filter: `(pix, stride, alpha, beta)`.
 pub type LoopIntraFn = unsafe fn(pix: *mut u8, stride: isize, alpha: i32, beta: i32);
 
@@ -154,6 +156,11 @@ pub struct Dsp {
     pub loop_chroma_v: LoopFn,
     /// As `loop_chroma_v` for the vertical edge left of `pix`, 8 rows.
     pub loop_chroma_h: LoopFn,
+    /// `loop_chroma_v` for an edge of the Cb and the Cr plane with the same
+    /// thresholds. The planes must not overlap.
+    pub loop_chroma_pair_v: LoopPairFn,
+    /// As `loop_chroma_pair_v` for `loop_chroma_h`.
+    pub loop_chroma_pair_h: LoopPairFn,
     /// Chroma bS == 4 filter, horizontal edge, 8 samples.
     pub loop_chroma_intra_v: LoopIntraFn,
     /// Chroma bS == 4 filter, vertical edge, 8 rows.
@@ -184,6 +191,8 @@ impl Dsp {
             loop_luma_intra_h: scalar::loop_luma_intra_h,
             loop_chroma_v: scalar::loop_chroma_v,
             loop_chroma_h: scalar::loop_chroma_h,
+            loop_chroma_pair_v: scalar::loop_chroma_pair_v,
+            loop_chroma_pair_h: scalar::loop_chroma_pair_h,
             loop_chroma_intra_v: scalar::loop_chroma_intra_v,
             loop_chroma_intra_h: scalar::loop_chroma_intra_h,
         }
@@ -213,6 +222,8 @@ impl Dsp {
             loop_luma_intra_h: neon::loop_luma_intra_h,
             loop_chroma_v: neon::loop_chroma_v,
             loop_chroma_h: neon::loop_chroma_h,
+            loop_chroma_pair_v: neon::loop_chroma_pair_v,
+            loop_chroma_pair_h: neon::loop_chroma_pair_h,
             loop_chroma_intra_v: neon::loop_chroma_intra_v,
             loop_chroma_intra_h: neon::loop_chroma_intra_h,
         }

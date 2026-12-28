@@ -308,7 +308,15 @@ impl Pool {
         self.size
     }
 
-    /// Queue a job; blocks while as many jobs as there are workers are unfinished.
+    /// Block while as many jobs as there are workers are unfinished.
+    pub fn wait_slot(&self) {
+        let mut s = lock(&self.shared.state);
+        while s.in_flight >= self.size {
+            s = self.shared.done.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Queue a job; blocks as [`Pool::wait_slot`] does.
     pub fn submit(&self, job: Arc<Job>) {
         let mut s = lock(&self.shared.state);
         while s.in_flight >= self.size {

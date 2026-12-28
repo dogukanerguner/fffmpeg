@@ -13,6 +13,12 @@
   0.74–0.80 times as long as libx264's, for about 0.5 % and 0.2 % more bits than in 0.5.0. The streams of `ultrafast`,
   `superfast`, `veryfast` and `medium` differ from those of 0.5.0.
 - `libfffh264 -tune zerolatency` hands out every picture at once with several threads, too; it was one picture late.
+- H.264 decoding needs 5–7 % less time on camera pictures: less work to set up inter macroblocks and to find the
+  edges that the deblocking filter changes, and Cb and Cr filtered together. The decoder alone, one thread / all cores,
+  same five clips: Intel Xeon 6975P-C 1.23 / 1.23 times as fast as ffmpeg 8 (1.17 / 1.18 before), EPYC 9V74 1.26 / 1.30
+  (1.20 / 1.24), EPYC 7763 1.24 / 1.25 (1.16 / 1.17); Neoverse-N2 1.55 / 1.73 times as fast as ffmpeg 6.1 (1.46 / 1.64).
+  Rush hour, the slowest clip on x86-64, is 8–11 % faster on one thread.
+- H.264 decoding with many threads needs less memory: 131 MB instead of 145 MB at 1080p on ten cores (ffmpeg: 112 MB).
 
 ## 0.5.0 — 2026-12-28
 

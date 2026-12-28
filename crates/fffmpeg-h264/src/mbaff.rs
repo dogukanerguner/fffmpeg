@@ -361,7 +361,7 @@ impl Ctx {
     /// neighbours of the other kind are converted to the units of this macroblock.
     pub fn fill_mv_cache_aff(&mut self, list: usize) {
         let field = self.mb_field;
-        let base = list * self.mbs;
+        let base = list * self.list_mbs;
         // SAFETY: neighbour indices are inside the picture whenever the neighbour type is
         // non-zero; pointers come from the current picture's tables.
         unsafe {
@@ -369,8 +369,8 @@ impl Ctx {
                 if t == 0 {
                     return (REF_UNAVAILABLE, Mv::ZERO);
                 }
-                let mut m = *self.cur_mv.add((base + mb) * 16 + row * 4 + col);
-                let mut r = *self.cur_ref_idx.add((base + mb) * 4 + (row >> 1) * 2 + (col >> 1));
+                let mut m = *self.cur_mv.wrapping_add((base + mb) * 16 + row * 4 + col);
+                let mut r = *self.cur_ref_idx.wrapping_add((base + mb) * 4 + (row >> 1) * 2 + (col >> 1));
                 if r >= 0 {
                     let nb_field = t & MB_FIELD != 0;
                     if field && !nb_field {
