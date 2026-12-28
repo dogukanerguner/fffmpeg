@@ -39,6 +39,13 @@
 - `fffprobe -safe 0` no longer complains about "Unsafe file name".
 - The filters `identity`, `entropy`, `siti` and `bitplanenoise`; VOC files and True Audio (`tta`), read and written.
 - `-seek2any` for MP4 and MOV. The last frame of an MP3 or MP2 file that was cut off is decoded as far as it goes.
+- `srt://`: rendezvous (`mode=rendezvous`), AES-GCM (`cryptomode=gcm`), several receivers at once from one listener
+  (`max_callers`); `sndbuf` and `lossmaxttl` do what they say; everything arrives before a sender hangs up, however
+  much the network loses. A sender with a small `kmrefreshrate` on a bad network no longer changes keys too early,
+  which made the receiver decrypt repeated packets with the wrong one.
+- Transcoding files needs less memory (6–14 % on four-core servers with libx264): the queues of pictures between the stages
+  start short and only grow when a stage runs late, and the H.264 decoder keeps a smaller lead while the encoder has
+  pictures waiting.
 
 ## 0.5.0 — 2026-12-28
 

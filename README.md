@@ -249,29 +249,37 @@ fffmpeg -re -i in.mp4 -c copy -f mpegts 'srt://host:9000?streamid=publish:live/x
 fffmpeg -i 'srt://:9000?mode=listener' -c copy out.ts
 ```
 
-* Caller and listener (one peer), each of them sending or receiving; `connect_timeout` (ms), `listen_timeout`,
-  `timeout` / `rw_timeout` (µs).
+* Caller, listener or `mode=rendezvous` (both ends call each other, from the port that they call; `localaddr` and
+  `localport` say otherwise), each of them sending or receiving; `connect_timeout` (ms, ten times as long for a
+  rendezvous, as in ffmpeg; the rendezvous of ffmpeg 6.1 did not even work between two ffmpegs in our checks, that
+  of libsrt's own tool works with ours), `listen_timeout`, `timeout` / `rw_timeout` (µs), `ipv6only`.
+* `max_callers=N` with a listener that sends (not in ffmpeg): up to N receivers at once, who come and go while the
+  output runs. It starts with the first one. A receiver whose connection is too slow for the stream misses parts of
+  it, the others do not wait.
 * Live mode: lost packets are sent again, everything is handed out `latency` µs after it was sent (default
   120 ms, the larger value of the two sides counts; also `rcvlatency`, `peerlatency`), and what comes later than
   that is dropped (`tlpktdrop`, `snddropdelay`). How much was lost is said at the end.
 * Encryption with a `passphrase`: AES-128, 192 or 256 in counter mode (`pbkeylen`), changing keys
-  (`kmrefreshrate`, `kmpreannounce`). A peer without the right passphrase is refused unless `enforced_encryption`
-  is 0. Passphrases and stream ids are not printed.
+  (`kmrefreshrate`, `kmpreannounce`); `cryptomode=gcm` for AES-GCM, which notices changed packets (checked
+  against libsrt 1.5.4 only, where it is a preview and off by default; ffmpeg has no such option). A peer without the
+  right passphrase is refused unless `enforced_encryption` is 0. Passphrases and stream ids are not printed.
 * `streamid`, `payload_size` / `pkt_size` (default 1316), `maxbw`, `inputbw`, `oheadbw`, `mss`, `ffs`, `nakreport`,
-  `linger`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`. Units are ffmpeg's. Options go in the
-  URL's query (percent-encoded) or in front of the URL.
+  `linger`, `sndbuf`, `rcvbuf`, `lossmaxttl`, `minversion`, `iptos`, `ipttl`, `recv_buffer_size`, `send_buffer_size`.
+  Units are ffmpeg's. Options go in the URL's query (percent-encoded) or in front of the URL.
 * `-reconnect 1`, `-f fifo` and `tee` work as for RTMP (see there). A sender that listens waits for the next receiver.
-* At the end the sender waits until everything has arrived and was handed out, at most 5 s (`linger`).
+* At the end the sender waits until everything has arrived and was handed out (`linger`: at most so many seconds).
+  ffmpeg does not: the last packets that it sends are often lost.
+* How long a gap may just be packets out of order is learned from the stream; with `lossmaxttl=N` it is counted in
+  packets, at most N.
 * Without `-re` a file goes out as fast as SRT allows (1 Gbit/s unless `maxbw` says less), and what the network then
   loses can only be repaired within the latency: use `-re`, or a latency of seconds.
 
-Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in both roles and directions, with 2 and 10 %
-of the packets lost, and against MediaMTX and SRS.
+Checked in CI (`scripts/srt-servers.sh`) against ffmpeg with libsrt in all roles and both directions, with 2, 10 and
+30 % of the packets lost, and against MediaMTX and SRS.
 
-**Missing**: the rendezvous mode, connection groups (bonding), the packet filter (forward error correction), the
-file and buffer modes (`transtype=file`, `messageapi=0`), AES-GCM, serving several callers from one listener, and
-peers older than SRT 1.3. The first four are refused with an error. `lossmaxttl` and `sndbuf` are accepted and do
-nothing: how long a gap may be one of packets out of order is learned from the stream.
+**Missing**: connection groups (bonding), the packet filter (forward error correction), the file and buffer modes
+(`transtype=file`, `messageapi=0`), several callers for an input, and peers older than SRT 1.3. The first three are
+refused with an error.
 
 #### Sockets (`tcp://`, `unix:`)
 

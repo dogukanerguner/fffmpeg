@@ -148,6 +148,7 @@ fn caller_and_listener() {
 #[test]
 fn with_ffmpeg() {
     if !ffmpeg_has_srt() {
+        assert!(std::env::var_os("FFFMPEG_WANT_LIBSRT").is_none(), "no ffmpeg with libsrt");
         eprintln!("skipped: no ffmpeg with libsrt");
         return;
     }
@@ -225,6 +226,6 @@ fn refusals_and_secrets() {
     let run = |url: &str| finish(spawn(FFFMPEG, "error", &format!("-i {} -c copy -f mpegts {url}", source())));
     let o = run(&format!("srt://127.0.0.1:{}?connect_timeout=300", free_port()));
     assert!(!o.status.success() && text(&o).contains("could not connect"), "{}", text(&o));
-    let o = run("srt://127.0.0.1:9?mode=rendezvous");
-    assert!(!o.status.success() && text(&o).contains("rendezvous"), "{}", text(&o));
+    let o = run("srt://127.0.0.1:9?packetfilter=fec,cols:10");
+    assert!(!o.status.success() && text(&o).contains("packet filter"), "{}", text(&o));
 }

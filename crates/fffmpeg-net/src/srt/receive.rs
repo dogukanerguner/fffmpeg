@@ -44,6 +44,10 @@ pub struct Receiver {
     repeat: bool,
     /// Packets overtake each other: a gap is only reported after so many microseconds.
     patience: i64,
+    /// With `lossmaxttl` it is counted in packets behind the gap instead: at most this many ...
+    most_behind: Option<usize>,
+    /// ... and as many as were seen so far.
+    behind: usize,
     /// Gaps that were not reported yet.
     unreported: bool,
     start: Instant,
@@ -86,6 +90,8 @@ impl Receiver {
             drop_late: o.drop_late,
             repeat: o.periodic_nak,
             patience: 0,
+            most_behind: o.loss_max_ttl,
+            behind: 0,
             unreported: false,
             start,
             offset: at.saturating_duration_since(start).as_micros() as i64 - time as i64,
@@ -134,13 +140,18 @@ impl Receiver {
         }
         let time = self.unwrap_time(d.time);
         let mut payload = d.payload.to_vec();
-        if d.key != 0 && !self.keys.as_ref().is_some_and(|k| k.apply(d.key, d.seq, &mut payload)) {
+        if d.key != 0 && !self.keys.as_ref().is_some_and(|k| k.open(d.key, d.seq, d.header, &mut payload)) {
             self.totals.unreadable += 1;
+            // (a changed packet: ask for it again, there may still be time)
+            if self.keys.as_ref().is_some_and(|k| k.gcm) {
+                return None;
+            }
             payload.clear();
         }
         let known = self.slots.len();
+        let tolerant = if self.most_behind.is_some() { self.behind > 0 } else { self.patience > 0 };
         while self.slots.len() <= at {
-            self.slots.push_back(Slot::Missing(now, (self.patience == 0).then_some(now)));
+            self.slots.push_back(Slot::Missing(now, (!tolerant).then_some(now)));
         }
         match self.slots[at] {
             Slot::Here(..) => return None,
@@ -148,6 +159,9 @@ impl Receiver {
             Slot::Missing(since, _) if at < known && !d.retransmitted => {
                 let late = now.saturating_duration_since(since).as_micros() as i64 * 5 / 4;
                 self.patience = self.patience.max(late).min(self.latency / 8);
+                if let Some(most) = self.most_behind {
+                    self.behind = self.behind.max(known - 1 - at).min(most);
+                }
             }
             // (forgotten slowly)
             Slot::Missing(..) if at < known => self.patience -= (self.patience + 63) / 64,
@@ -156,7 +170,7 @@ impl Receiver {
         self.slots[at] = Slot::Here(time, payload);
         self.totals.packets += 1;
         self.since_ack += 1;
-        if at > known && self.patience > 0 {
+        if at > known && tolerant {
             self.unreported = true;
             return None;
         }
@@ -270,11 +284,16 @@ impl Receiver {
         self.unreported = false;
         let patience = Duration::from_micros(self.patience as u64);
         let wait = Duration::from_micros((self.rtt + 4 * self.rtt_var).max(20_000) as u64);
+        let last = self.slots.len().saturating_sub(1);
         for (i, s) in self.slots.iter_mut().enumerate() {
             let Slot::Missing(since, asked) = s else { continue };
             let due = match asked {
                 Some(t) => self.repeat && now.saturating_duration_since(*t) >= wait,
-                None => now.saturating_duration_since(*since) >= patience,
+                None => match self.most_behind {
+                    // (nothing may follow for a long time)
+                    Some(_) => last - i >= self.behind || now.saturating_duration_since(*since) >= wait,
+                    None => now.saturating_duration_since(*since) >= patience,
+                },
             };
             if !due {
                 self.unreported |= asked.is_none();

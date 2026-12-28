@@ -37,8 +37,8 @@ struct Network {
 }
 
 impl Network {
-    /// Of 1000 datagrams `loss` are lost each way; 10 come twice, 10 late.
-    fn new(to: u16, loss: u32) -> Network {
+    /// Of 1000 datagrams `loss` are lost each way; 10 come twice, 10 late. All need `way`.
+    fn new(to: u16, loss: u32, way: Duration) -> Network {
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
         let port = s.local_addr().unwrap().port();
@@ -71,7 +71,10 @@ impl Network {
                     r if r < loss => {
                         l.fetch_add(1, Ordering::Relaxed);
                     }
-                    r if r >= 990 => late.push((Instant::now() + Duration::from_millis(15), to, buf[..n].to_vec())),
+                    r if r >= 990 => {
+                        late.push((Instant::now() + way + Duration::from_millis(15), to, buf[..n].to_vec()))
+                    }
+                    _ if !way.is_zero() => late.push((Instant::now() + way, to, buf[..n].to_vec())),
                     r => {
                         for _ in 0..1 + (r >= 980) as usize {
                             let _ = s.send_to(&buf[..n], to);
@@ -112,8 +115,19 @@ fn write_all(mut o: Output, data: &[u8], rate: usize) {
 
 /// What arrives of `data`. `sender_calls`: the other end listens.
 fn transfer(data: &[u8], sender_calls: bool, tx: &str, rx: &str, loss: u32, rate: usize) -> Vec<u8> {
+    transfer_over(data, sender_calls, tx, rx, (loss, Duration::ZERO), rate)
+}
+
+fn transfer_over(
+    data: &[u8],
+    sender_calls: bool,
+    tx: &str,
+    rx: &str,
+    (loss, way): (u32, Duration),
+    rate: usize,
+) -> Vec<u8> {
     let port = free_port();
-    let net = (loss > 0).then(|| Network::new(port, loss));
+    let net = (loss > 0).then(|| Network::new(port, loss, way));
     let to = net.as_ref().map_or(port, |n| n.port);
     let url = |calls: bool| match calls {
         true => format!("srt://127.0.0.1:{to}"),
@@ -133,7 +147,12 @@ fn transfer(data: &[u8], sender_calls: bool, tx: &str, rx: &str, loss: u32, rate
 fn both_ways_with_and_without_encryption() {
     let d = data(300_001);
     for sender_calls in [true, false] {
-        for q in ["", "passphrase=correct horse", "passphrase=correct horse&pbkeylen=32&payload_size=1456"] {
+        for q in [
+            "",
+            "passphrase=correct horse",
+            "passphrase=correct horse&pbkeylen=32&payload_size=1456&cryptomode=ctr",
+            "passphrase=correct horse&pbkeylen=24&cryptomode=gcm",
+        ] {
             let q = format!("{q}&connect_timeout=20000");
             assert!(transfer(&d, sender_calls, &q, &q, 0, 3_000_000) == d, "{sender_calls} {q}");
         }
@@ -143,10 +162,125 @@ fn both_ways_with_and_without_encryption() {
 #[test]
 fn nothing_is_missing_after_losses() {
     let d = data(4_000_000);
-    let q = "latency=1500000&passphrase=correct horse&connect_timeout=20000&kmrefreshrate=700&kmpreannounce=200";
-    for sender_calls in [true, false] {
-        assert!(transfer(&d, sender_calls, q, q, 50, 1_500_000) == d, "{sender_calls}");
+    let q = "passphrase=correct horse&connect_timeout=20000&kmrefreshrate=700&kmpreannounce=200";
+    for (sender_calls, more, loss) in
+        [(true, "latency=1500000", 50), (false, "latency=1500000&cryptomode=2", 50), (true, "latency=4000000", 300)]
+    {
+        let q = format!("{q}&{more}");
+        assert!(transfer(&d, sender_calls, &q, &q, loss, 1_500_000) == d, "{q}");
     }
+}
+
+#[test]
+fn both_ends_call() {
+    let d = data(500_001);
+    for q in ["", "passphrase=correct horse&pbkeylen=32", "passphrase=correct horse&cryptomode=gcm"] {
+        let (a, b) = (free_port(), free_port());
+        let url = |from: u16, to: u16| format!("srt://127.0.0.1:{to}?mode=rendezvous&localport={from}");
+        let (rx_url, rx) = (url(a, b), options(q));
+        let reader = std::thread::spawn(move || read_all(open_input(&rx_url, &rx).unwrap()));
+        std::thread::sleep(Duration::from_millis(if q.is_empty() { 300 } else { 0 }));
+        write_all(open_output(&url(b, a), &options(q)).unwrap(), &d, 3_000_000);
+        assert!(reader.join().unwrap() == d, "{q}");
+    }
+    let (a, b) = (free_port(), free_port());
+    let url = |from: u16, to: u16, p: &str| {
+        format!("srt://127.0.0.1:{to}?mode=rendezvous&localport={from}&connect_timeout=1000&passphrase={p}")
+    };
+    let other = url(a, b, "correct horse");
+    let reader = std::thread::spawn(move || open_input(&other, &Options::new()).err().unwrap().to_string());
+    let e = open_output(&url(b, a, "another horse"), &Options::new()).err().unwrap().to_string();
+    assert!(e.contains("wrong passphrase"), "{e}");
+    let e = reader.join().unwrap();
+    assert!(e.contains("wrong passphrase"), "{e}");
+}
+
+/// Packets of an old key still have to be sent again when the next but one is due: there are
+/// only two places for keys.
+#[test]
+fn keys_change_slowly_enough() {
+    let d = data(3_000_000);
+    let q = "passphrase=correct horse&connect_timeout=20000&latency=5000000&kmrefreshrate=300&kmpreannounce=100";
+    let got = transfer_over(&d, true, q, q, (200, Duration::from_millis(60)), 1_500_000);
+    assert!(got == d, "{} of {} bytes", got.len(), d.len());
+}
+
+/// Callers come and go while the output runs; every one gets whole packets from then on.
+#[test]
+fn several_callers() {
+    let port = free_port();
+    let url = format!("srt://127.0.0.1:{port}");
+    let q = "passphrase=correct horse&connect_timeout=20000";
+    let reader = |q: &str| {
+        let (url, o) = (url.clone(), options(q));
+        std::thread::spawn(move || read_all(open_input(&url, &o).unwrap()))
+    };
+    let first = reader(q);
+    let listener = format!("{url}?mode=listener&max_callers=3");
+    let mut o = open_output(&listener, &options("passphrase=correct horse")).unwrap();
+    let d = data(1316 * 3000);
+    let start = Instant::now();
+    let (mut second, mut quitter) = (None, None);
+    for (i, p) in d.chunks(1316).enumerate() {
+        std::thread::sleep((start + Duration::from_millis(i as u64)).saturating_duration_since(Instant::now()));
+        match i {
+            300 => {
+                let (url, o) = (url.clone(), options(q));
+                quitter =
+                    Some(std::thread::spawn(move || open_input(&url, &o).unwrap().read_exact(&mut [0; 5000]).unwrap()));
+            }
+            // (the first one listens to the end, the quitter's place is free again)
+            1200 => second = Some(reader(&format!("{q}&cryptomode=gcm"))),
+            1500 => {
+                let e = open_input(&url, &options("passphrase=wrong horse&connect_timeout=3000")).err().unwrap();
+                assert!(e.to_string().contains("wrong passphrase"), "{e}");
+            }
+            _ => {}
+        }
+        o.write(p).unwrap();
+    }
+    let extra = reader(q);
+    std::thread::sleep(Duration::from_millis(200));
+    let e = open_input(&url, &options(q)).err().unwrap().to_string();
+    assert!(e.contains("busy"), "{e}");
+    drop(o);
+    quitter.unwrap().join().unwrap();
+    assert!(first.join().unwrap() == d);
+    let got = second.unwrap().join().unwrap();
+    assert!(got.len() > d.len() / 4 && got.len() < d.len() && got.len() % 1316 == 0, "{}", got.len());
+    assert!(d.ends_with(&got));
+    assert_eq!(extra.join().unwrap(), b"");
+}
+
+/// `lossmaxttl` and `sndbuf` have to change something.
+#[test]
+fn buffers_and_order() {
+    let d = data(3_000_000);
+    let q = "latency=1500000&connect_timeout=20000&lossmaxttl=40&sndbuf=100000";
+    assert!(transfer(&d, true, q, q, 20, 1_500_000) == d);
+
+    // Nobody reads and nothing is confirmed: a small buffer is full sooner.
+    let port = free_port();
+    let listener = std::thread::spawn(move || {
+        let s = format!("srt://127.0.0.1:{port}?mode=listener&rcvbuf=50000&tlpktdrop=0&latency=5000000");
+        let i = open_input(&s, &Options::new()).unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        drop(i);
+    });
+    let q = "connect_timeout=20000&sndbuf=147200&rw_timeout=500000&linger=0&tlpktdrop=0";
+    let mut o = open_output(&format!("srt://127.0.0.1:{port}"), &options(q)).unwrap();
+    let mut taken = 0;
+    let e = loop {
+        match o.write(&[1; 1316]) {
+            Ok(_) => taken += 1,
+            Err(e) => break e.to_string(),
+        }
+    };
+    assert!(e.contains("timed out"), "{e}");
+    // 100 packets here and 33 there
+    assert!((100..=200).contains(&taken), "{taken}");
+    drop(o);
+    listener.join().unwrap();
 }
 
 /// More than the receiver has room for: the sender has to wait for it.
@@ -156,6 +290,17 @@ fn as_fast_as_it_goes() {
     // (time to send again what the system drops on a busy machine)
     let got = transfer(&d, true, "connect_timeout=20000&latency=2000000", "", 0, usize::MAX / 2);
     assert!(got == d, "{} of {}", got.len(), d.len());
+}
+
+/// Packets wait for room at the receiver. That does not count as part of the latency, or there
+/// would be no time to repeat what gets lost.
+#[test]
+fn as_fast_as_it_goes_with_losses() {
+    let d = data(15_000_000);
+    for q in ["", "&passphrase=correct horse&cryptomode=gcm"] {
+        let got = transfer(&d, true, &format!("connect_timeout=20000&latency=1000000{q}"), q, 10, usize::MAX / 2);
+        assert!(got == d, "{} of {}", got.len(), d.len());
+    }
 }
 
 #[test]
