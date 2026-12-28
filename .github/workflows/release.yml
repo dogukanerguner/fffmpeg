@@ -76,6 +76,7 @@ jobs:
       dry_run: ${{ steps.plan.outputs.dry_run }}
       locked: ${{ steps.plan.outputs.locked }}
       matrix: ${{ steps.plan.outputs.matrix }}
+      installer_matrix: ${{ steps.plan.outputs.installer_matrix }}
       count: ${{ steps.plan.outputs.count }}
       has_musl: ${{ steps.plan.outputs.has_musl }}
     steps:
@@ -142,6 +143,10 @@ jobs:
           printf '%s\n' "$matrix" | jq .
           {
             echo "matrix=$matrix"
+            # The installer of the arm64 macOS package is not tested before publishing: that job would need a second
+            # arm64 macOS runner, which GitHub often does not have, and the release would not come out. It is tested
+            # on a Mac after publishing (and by verify-release with its input `macos`).
+            echo "installer_matrix=$(printf '%s' "$matrix" | jq -c '{include: [.include[] | select(.os != "macos-latest")]}')"
             echo "count=$count"
             echo "has_musl=$(printf '%s' "$matrix" | jq '[.include[] | select(.musl)] | length > 0')"
             echo "locked=$locked"
@@ -502,11 +507,13 @@ jobs:
   installers:
     name: installer (${{ matrix.target }})
     needs: [plan, assemble]
+    # (a dry run of the arm64 macOS target alone has nothing to test here)
+    if: fromJSON(needs.plan.outputs.installer_matrix).include[0] != null
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.installer_matrix) }}
     env:
       TAG: ${{ needs.plan.outputs.tag }}
       VERSION: ${{ needs.plan.outputs.version }}
