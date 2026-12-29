@@ -1009,5 +1009,9 @@ mod tests {
         let a = noise(8 * 20);
         let sum = |x: usize, v: u8| (0..8).flat_map(|y| &a[y * 20 + x..][..8]).map(|a| u32::from(a.abs_diff(v))).sum();
         assert_eq!(sums_from(&a, 20, 77, 200), (sum(0, 77), sum(8, 200)));
+        let b = noise(8 * 9);
+        let pairs = (0..64).map(|i| (a[i / 8 * 20 + i % 8], b[i / 8 * 9 + i % 8]));
+        assert_eq!(squares(&a, 20, &b, 9), pairs.map(|(a, b)| u32::from(a.abs_diff(b)).pow(2)).sum());
+        assert_eq!(squares(&[255; 64], 8, &[0; 8], 0), 255 * 255 * 64);
     }
 }

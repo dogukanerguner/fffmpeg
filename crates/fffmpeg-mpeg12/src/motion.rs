@@ -8,15 +8,13 @@ pub(crate) type Block16 = [u8; 256];
 /// better by chance and cost more than they save.)
 const POOR: u32 = 4096;
 
+/// Costs below which what is unlikely to be better is not tried.
+const GOOD: u32 = 1024;
+
 /// Bits of a vector component `d` away from its prediction, roughly.
 #[inline(always)]
 fn bits(d: i32) -> u32 {
-    let d = d.unsigned_abs();
-    if d == 0 {
-        1
-    } else {
-        2 * (32 - d.leading_zeros()) + 1
-    }
+    2 * (32 - d.unsigned_abs().leading_zeros()) + 1
 }
 
 pub(crate) struct Search<'a> {
@@ -117,7 +115,7 @@ impl Search<'_> {
             }
         }
         let mut i = 0;
-        while i < n {
+        while i < n && (i == 0 || cost >= GOOD) {
             let v = [0, 1, 2, 3].map(|k| seen[(i + k) & 7]);
             self.four(v, [0, 1, 2, 3].map(|k| i + k < n), &mut best, &mut cost);
             i += 4;
@@ -131,7 +129,7 @@ impl Search<'_> {
                 let centre = best;
                 let (v, valid) = around(centre, [[step, 0], [-step, 0], [0, step], [0, -step]]);
                 self.four(v, valid, &mut best, &mut cost);
-                if best == centre && step == 2 {
+                if best == centre && step == 2 && cost >= GOOD {
                     // a valley may go down between the arms
                     let (v, valid) = around(centre, [[-2, -2], [2, -2], [-2, 2], [2, 2]]);
                     self.four(v, valid, &mut best, &mut cost);
@@ -165,7 +163,8 @@ impl Search<'_> {
         }
         let side = if costs[1] < costs[0] { 1 } else { -1 };
         let line = if costs[3] < costs[2] { 1 } else { -1 };
-        for d in [[side, line], [-side, line], [side, -line], [-side, -line]] {
+        let corners = [[side, line], [-side, line], [side, -line], [-side, -line]];
+        for d in &corners[..if cost < GOOD { 1 } else { 4 }] {
             let v = [whole[0] + d[0], whole[1] + d[1]];
             if (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
                 let c = self.cost(v, cost);
