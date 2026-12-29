@@ -53,6 +53,9 @@
   as that one.
 - `libfffh264` with a constant bitrate: after a scene change pictures no longer take bits that later ones in the buffer need. With a
   buffer of 1 to 2 s it needs 28 to 31 % fewer bits than libx264 at equal PSNR in a test with scene changes, and its worst picture is 0.7 to 1.4 dB better.
+- `xfade=fade` takes about 40 % less processor time on x86-64 with AVX2; `blend` has AVX2 rows, too.
+- The benchmark deletes the output of a run before the next one. Three jobs with raw video wrote over each other's file, and `blend`
+  and `xfade` waited most of the time for the disk, for ffmpeg and FFFmpeg alike.
 - **`libfffh264` for live streaming**: `-nal-hrd cbr` / `vbr` writes the buffer parameters and picture times into the stream, with
   filler data at a constant bitrate; `-intra-refresh 1` replaces key pictures by a moving column of intra blocks. With small buffers
   the quantiser follows the size of a picture row by row, and a picture that does not fit even with the coarsest one loses residual

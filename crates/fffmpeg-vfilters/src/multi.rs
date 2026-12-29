@@ -2,6 +2,7 @@
 //! interleave, tile, alphamerge, alphaextract, extractplanes.
 use crate::color::parse_color;
 use crate::util::{self, get, plane_infos};
+use fffmpeg_core::cpu::{self, Tier};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::pixconv;
 use fffmpeg_core::{
@@ -1497,7 +1498,7 @@ impl BlendParams {
         // Packed formats have one plane holding every component: one mode for all.
         // (more than eight bits: computed as needed)
         self.fast = (0..if fmt.desc().depth > 8 { 0 } else { planes })
-            .map(|p| fast_blend(&self.modes[p.min(3)]).filter(|_| self.opacity[p.min(3)] >= 1.0))
+            .map(|p| fast_blend(&self.modes[p.min(3)], cpu::tier()).filter(|_| self.opacity[p.min(3)] >= 1.0))
             .collect();
         self.luts = (0..if fmt.desc().depth > 8 { 0 } else { planes })
             .map(|p| blend_lut(&self.modes[p.min(3)], self.opacity[p.min(3)]))
@@ -1603,21 +1604,38 @@ const BLEND_BAND: usize = 16 << 10;
 
 /// The modes that need no division but by 255, at full opacity, as loops that compile to
 /// vector instructions. The others go through a table.
-fn fast_blend(mode: &str) -> Option<BlendRow> {
-    /// `v / 255`, up to 255 * 255
+fn fast_blend(mode: &str, tier: Tier) -> Option<BlendRow> {
+    let _ = tier; // (other targets have one tier only)
+    /// `v / 255`, up to 255 * 255, without leaving 16 bits: twice as many fit in a vector.
     #[inline(always)]
     fn per(v: i32) -> i32 {
-        ((v as u32 * 32897) >> 23) as i32
+        let v = v as u16;
+        (v.wrapping_add(1).wrapping_add(v >> 8) >> 8) as i32
     }
     macro_rules! row {
         (|$a:ident, $b:ident| $f:expr) => {{
-            fn row(top: &mut [u8], bottom: &[u8]) {
+            #[inline(always)]
+            fn portable(top: &mut [u8], bottom: &[u8]) {
                 for (t, &b) in top.iter_mut().zip(bottom) {
                     let ($a, $b) = (*t as i32, b as i32);
                     let v: i32 = $f;
                     *t = v.clamp(0, 255) as u8;
                 }
             }
+            #[cfg(target_arch = "x86_64")]
+            fn avx2(top: &mut [u8], bottom: &[u8]) {
+                #[target_feature(enable = "avx2")]
+                fn row(top: &mut [u8], bottom: &[u8]) {
+                    portable(top, bottom)
+                }
+                debug_assert!(cpu::detected() >= Tier::Avx2);
+                // SAFETY: only chosen (below) if the running CPU supports AVX2.
+                unsafe { row(top, bottom) }
+            }
+            #[cfg(target_arch = "x86_64")]
+            let row: BlendRow = if tier.min(cpu::detected()) >= Tier::Avx2 { avx2 } else { portable };
+            #[cfg(not(target_arch = "x86_64"))]
+            let row: BlendRow = portable;
             row
         }};
     }
@@ -2663,18 +2681,18 @@ mod tests {
     #[test]
     fn blending_without_a_table() {
         let mut n = 0;
-        for mode in BLEND_MODES {
-            let Some(f) = fast_blend(mode) else { continue };
+        for (mode, tier) in BLEND_MODES.iter().flat_map(|m| Tier::ALL.map(|t| (m, t))) {
+            let Some(f) = fast_blend(mode, tier) else { continue };
             n += 1;
             let lut = blend_lut(mode, 1.0).unwrap();
             let bottom: Vec<u8> = (0..=255).collect();
             for a in 0..=255usize {
                 let mut top = vec![a as u8; 256];
                 f(&mut top, &bottom);
-                assert!(top == lut[a << 8..(a + 1) << 8], "{mode} {a}");
+                assert!(top == lut[a << 8..(a + 1) << 8], "{mode} {tier:?} {a}");
             }
         }
-        assert_eq!(n, 19);
+        assert_eq!(n, 19 * Tier::ALL.len());
     }
 
     #[test]

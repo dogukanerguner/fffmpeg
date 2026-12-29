@@ -9,6 +9,7 @@
 //! the arithmetic is done in single precision with truncation, which is what makes the
 //! output identical to the reference for the plain transitions.
 use crate::common::{check_frame, check_known, madd, normalize_planes, opt, opt_time};
+use fffmpeg_core::cpu::{self, Tier};
 use fffmpeg_core::expr::Expr;
 use fffmpeg_core::{
     flog, rescale, Error, Filter, FilterOutput, Frame, LinkInfo, MediaType, Options, PixelFormat, Plane, Rational,
@@ -164,6 +165,19 @@ pub trait Sample: Copy + Send + Sync + Default + PartialEq {
     fn f(self) -> f32;
     /// C's float → integer conversion: truncate (saturating instead of undefined).
     fn from_f(v: f32) -> Self;
+    /// The same for what lies between two samples: one conversion for whole vectors, without the
+    /// checks that each number needs otherwise.
+    fn from_mix(v: f32) -> Self;
+}
+
+/// `v` without its fraction, from 0 to 65535.
+#[allow(clippy::manual_clamp)]
+#[inline(always)]
+fn whole(v: f32) -> i32 {
+    // (`max` makes a number even of a NaN)
+    let v = v.max(0.0).min(65535.0);
+    // SAFETY: finite and within `i32`, see above.
+    unsafe { v.to_int_unchecked::<i32>() }
 }
 impl Sample for u8 {
     #[inline(always)]
@@ -174,6 +188,10 @@ impl Sample for u8 {
     fn from_f(v: f32) -> u8 {
         v as u8
     }
+    #[inline(always)]
+    fn from_mix(v: f32) -> u8 {
+        whole(v).min(255) as u8
+    }
 }
 impl Sample for u16 {
     #[inline(always)]
@@ -183,6 +201,10 @@ impl Sample for u16 {
     #[inline(always)]
     fn from_f(v: f32) -> u16 {
         v as u16
+    }
+    #[inline(always)]
+    fn from_mix(v: f32) -> u16 {
+        whole(v) as u16
     }
 }
 
@@ -274,6 +296,30 @@ where
     }
 }
 
+/// One row of `fade`: `a * m + b * (1 - m)`.
+fn fade_row<T: Sample>(tier: Tier, out: &mut [T], a: &[T], b: &[T], m: f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        fn avx2<T: Sample>(out: &mut [T], a: &[T], b: &[T], m: f32) {
+            fade_row_portable(out, a, b, m)
+        }
+        if tier.min(cpu::detected()) >= Tier::Avx2 {
+            // SAFETY: the running CPU supports AVX2 (`cpu::detected` says so).
+            return unsafe { avx2(out, a, b, m) };
+        }
+    }
+    let _ = tier;
+    fade_row_portable(out, a, b, m)
+}
+
+#[inline(always)]
+fn fade_row_portable<T: Sample>(out: &mut [T], a: &[T], b: &[T], m: f32) {
+    for ((o, &a), &b) in out.iter_mut().zip(a).zip(b) {
+        *o = T::from_mix(mix(a.f(), b.f(), m));
+    }
+}
+
 /// Position in a row / column for the sliding transitions: `(index, from_second)`.
 #[inline(always)]
 fn slide_pos(z: i32, x: usize, n: usize) -> (usize, bool) {
@@ -336,9 +382,7 @@ pub fn render<T: Sample>(tr: Transition, s: &Pair<'_, T>, dst: &mut [Vec<T>], pr
         }
         Fade => fill_rows(dst, w, |p, y, r| {
             let (a, b) = (&s.a[p][y * s.astride..][..r.len()], &s.b[p][y * s.bstride..][..r.len()]);
-            for ((o, &a), &b) in r.iter_mut().zip(a).zip(b) {
-                *o = T::from_f(mix(a.f(), b.f(), pr));
-            }
+            fade_row(cpu::tier(), r, a, b, pr);
         }),
         WipeLeft | WipeRight => {
             // (up to and including column `z` one picture, then the other)
@@ -1057,6 +1101,24 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn fade_on_every_tier() {
+        fn check<T: Sample + std::fmt::Debug>(from: fn(usize) -> T) {
+            let a: Vec<T> = (0..65_537).map(|i| from(i * 40_503)).collect();
+            let b: Vec<T> = (0..65_537).map(from).collect();
+            let mut out = vec![T::default(); a.len()];
+            for m in [0.0, 1.0, 0.5, 1.0 / 3.0, 0.983_333_3, 0.016_666_7, 0.7] {
+                let want: Vec<T> = a.iter().zip(&b).map(|(a, b)| T::from_f(mix(a.f(), b.f(), m))).collect();
+                for tier in Tier::ALL {
+                    fade_row(tier, &mut out, &a, &b, m);
+                    assert!(out == want, "{tier:?} {m}");
+                }
+            }
+        }
+        check(|i| i as u8);
+        check(|i| i as u16);
+    }
 
     fn clip_at(fmt: PixelFormat, w: usize, h: usize, n: usize, seed: usize) -> Vec<VideoFrame> {
         (0..n)
