@@ -121,6 +121,7 @@ pub(crate) fn reconstruct_known<const WIDE: bool, const ADD: bool>(
 }
 
 /// The first pass for the last coefficient being 1 and the only one of its row.
+#[cfg(target_arch = "aarch64")]
 const LAST_ROW: [i32; 8] = {
     let (w, mut r) = ([W7, -W5, W3, -W1, W1, -W3, W5, -W7], [0; 8]);
     let mut x = 0;
@@ -567,7 +568,7 @@ mod tests {
             s ^= s << 5;
             s
         };
-        let mut check = |block: &[i16; 64]| {
+        let check = |block: &[i16; 64]| {
             let places = (0..63).filter(|&i| block[i as usize] != 0).fold(0, |a, b| a | b);
             for add in [false, true] {
                 let old = [if add { 128 } else { 0 }; 64];
