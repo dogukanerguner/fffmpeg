@@ -19,14 +19,16 @@
 //!
 //! ## Same parameters as ffmpeg
 //!
-//! The encoder configures the library exactly as ffmpeg's `libavcodec/libx264.c` does
-//! for the same options: preset `medium` unless given, the library's CRF 23 unless a
-//! rate control option is given, closed GOPs, automatic thread count, a time base of
-//! one frame period with VFR-aware rate control, and so on. With the same pictures and
-//! the same options the coded pictures are therefore the ones ffmpeg produces with the
-//! same libx264 on the same machine, bit for bit. (x264's output depends on its thread
-//! count, which it derives from the number of cores and the picture height; pass
-//! `-threads N` to pin it across machines.)
+//! For the same options the library gets the parameters ffmpeg gives it: preset `medium`
+//! unless another is named, x264's CRF 23 unless a rate control option says otherwise,
+//! closed GOPs, x264's choice of the thread count, time stamps in the clock of the
+//! packets, and so on. This is derived from x264's API (`x264.h`, `x264 --fullhelp`),
+//! ffmpeg's documentation of the options and the parameter string x264 leaves in every
+//! stream ffmpeg makes with it, and it is checked there: `tests/x264_params.rs` of the
+//! `fffmpeg` crate encodes with both programs over a matrix of command lines and requires
+//! the same string and the same bytes. (x264's output depends on its thread count, which
+//! it derives from the number of cores and the picture height; pass `-threads N` to pin
+//! it across machines.)
 //!
 //! ## Options (same names as ffmpeg's `libx264`)
 //!
@@ -40,19 +42,24 @@
 //! | `aq-mode`, `aq-strength`, `psy`, `psy-rd`, `rc-lookahead`, `mbtree` | adaptive quantization, lookahead |
 //! | `me_method` / `motion-est`, `me_range`, `subq`, `trellis`, `cmp`, `partitions`, `direct-pred`, `mixed-refs`, `8x8dct`, `fast-pskip`, `weightb`, `weightp` / `wpredp`, `noise_reduction` | analysis |
 //! | `coder`, `deblock`, `aud`, `nal-hrd`, `slices`, `slice-max-size`, `intra-refresh`, `bluray-compat`, `avcintra-class`, `ssim` | bitstream |
-//! | `flags` | `cgop` (default on), `ildct`, `psnr` |
-//! | `threads`, `thread_type` | 0 / unset: decided by the library, like ffmpeg |
+//! | `flags`, `top` | `cgop` (default on), `ildct`, `psnr`; which field comes first |
+//! | `threads`, `thread_type` | 0 / unset: decided by the library |
 //! | `chroma_sample_location` | `left`, `center`, ... (written to the VUI) |
 //! | `force_key_frames`, `forced-idr` | keyframes at a list of times or by `expr:` (`n`, `n_forced`, `prev_forced_n`, `prev_forced_t`, `t`) |
-//! | `x264opts` | `key=value:key:...` passed to the library; an error stops the encode |
-//! | `x264-params` | `key=value:...` passed to the library last; an error is a warning |
+//! | `x264opts` | `key=value:key:...` passed to the library after the other options; an error stops the encode |
+//! | `x264-params` | `key=value:...` (`\` and `'...'` quote) passed to the library last; a refused value is a warning |
 //! | `pass`, `stats`, `fastfirstpass` | two-pass rate control with the library's statistics file |
 //!
-//! Not supported: `force_key_frames source`, closed-caption and
-//! user-data SEI pass-through, mid-stream reconfiguration.
+//! Where `x264opts` / `x264-params` and an option disagree, the list wins, except for what
+//! x264 can change while it runs (`crf`, `crf_max`, `maxrate` with `bufsize`, the sample
+//! aspect ratio): the stream opens with the value of the list and is coded with that of the
+//! option, as with ffmpeg.
+//!
+//! Not supported: `force_key_frames source`, closed-caption and user-data SEI
+//! pass-through, a chroma location that only the pictures carry.
 //!
 //! Accepted pixel formats: `yuv420p`, `yuv422p`, `yuv444p`, `nv12`, `gray`,
-//! `yuv420p10le`, `yuv422p10le`, `yuv444p10le` (10-bit needs a library built with it).
+//! `yuv420p10le`, `yuv422p10le`, `yuv444p10le`, `gray10le` (10-bit needs a library built with it).
 //!
 //! With `global_header` the parameter sets go into an `avcC` record (extradata), packets
 //! hold length-prefixed NAL units, and the SEI with the encoder settings is put in
@@ -65,6 +72,8 @@ use fffmpeg_core::Registry;
 mod encoder;
 #[cfg(have_x264)]
 mod ffi;
+#[cfg(have_x264)]
+mod params;
 
 /// Priority of `libx264` among the H.264 encoders: ahead of `libopenh264` (0) and the
 /// hardware encoder (10), so `-c:v h264` means libx264 as it does with ffmpeg.

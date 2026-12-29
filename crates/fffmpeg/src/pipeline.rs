@@ -6107,6 +6107,10 @@ fn run_plan(
                         let prefix = o.fo.get_for("passlogfile", st.ident).unwrap_or("ffmpeg2pass");
                         options.set("stats", format!("{prefix}-{si}.log"));
                     }
+                    if let Some(at) = o.fo.get_for("chroma_sample_location", st.ident).filter(|_| enc.name == "libx264")
+                    {
+                        options.set("chroma_sample_location", at);
+                    }
                     if let Some(q) = o.fo.get_for_default("q", st.ident, MediaType::Video) {
                         options.set("q", q);
                     }
