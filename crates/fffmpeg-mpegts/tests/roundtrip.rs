@@ -81,9 +81,10 @@ fn copyts_and_33_bit_wrap() {
     let data = mux_to_memory("mpegts", &streams, &Metadata::new(), &opts(&[("mpegts_copyts", "1")]), &packets);
     let mut d = open_memory(data);
     let got = read_all(d.as_mut());
-    assert_same(&packets, &got, 0, 0);
-    assert_same(&packets, &got, 1, 0);
-    assert!(got.iter().any(|p| p.pts.unwrap() > 1 << 33));
+    // as ffmpeg reads it: the first minute before the counter starts over lies before zero
+    assert_same(&packets, &got, 0, -(1 << 33));
+    assert_same(&packets, &got, 1, -(1 << 33));
+    assert!(got.iter().any(|p| p.pts.unwrap() > 0));
     assert_eq!(d.streams()[0].duration, Some(150 * 3600));
 }
 

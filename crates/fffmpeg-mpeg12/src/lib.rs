@@ -23,14 +23,15 @@ pub use decoder::Mpeg12Decoder;
 pub use encoder::Mpeg12Encoder;
 
 pub fn register(reg: &mut Registry) {
-    for (id, name, about, pix_fmts) in [
-        (CodecId::Mpeg1Video, "mpeg1video", "MPEG-1 video", encoder::FORMATS_1),
-        (CodecId::Mpeg2Video, "mpeg2video", "MPEG-2 video", encoder::FORMATS),
+    for (id, name, about, pix_fmts, frame_rates) in [
+        (CodecId::Mpeg1Video, "mpeg1video", "MPEG-1 video", encoder::FORMATS_1, encoder::RATES_1),
+        (CodecId::Mpeg2Video, "mpeg2video", "MPEG-2 video", encoder::FORMATS, encoder::RATES),
     ] {
         reg.add_codec(CodecDesc {
             decoder: Some(decoder::make_decoder),
             encoder: Some(encoder::make_encoder),
             pix_fmts,
+            frame_rates,
             ..CodecDesc::new(id, name, about)
         });
     }

@@ -114,8 +114,7 @@ impl Sequence {
     pub fn sar(&self) -> Rational {
         let square = Rational::new(1, 1);
         if !self.mpeg2 {
-            let shape = usize::from(self.aspect).checked_sub(1).and_then(|i| crate::encoder::SHAPES.get(i));
-            return shape.map_or(square, |s| Rational::new(s.0, s.1));
+            return fffmpeg_core::mpeg::pel_shape(self.aspect);
         }
         let (n, d) = match self.aspect {
             2 => (4, 3),

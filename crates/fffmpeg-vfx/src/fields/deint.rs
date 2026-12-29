@@ -57,8 +57,8 @@ impl Deint {
         let (Some(prev), Some(cur), Some(next)) = (&self.prev, &self.cur, &self.next) else {
             return;
         };
-        // Without a per-frame flag, auto parity means top field first (ffmpeg's fallback).
-        let tff = if self.parity == -1 { 1 } else { (self.parity ^ 1) as usize };
+        // Auto parity: what the frame says, else top field first (ffmpeg's fallback).
+        let tff = if self.parity == -1 { usize::from(cur.field != 2) } else { (self.parity ^ 1) as usize };
         let half_tb = Rational::new(cur.time_base.num, cur.time_base.den.saturating_mul(2));
         let fields = if self.mode & 1 != 0 { 2 } else { 1 };
         for second in 0..fields {

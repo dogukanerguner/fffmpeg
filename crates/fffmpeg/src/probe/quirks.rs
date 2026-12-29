@@ -267,7 +267,11 @@ pub fn apply(
                 s.time_base = Rational::new(1, 1_200_000);
                 s.start_pts = None;
                 s.duration_ts = None;
-                s.bit_rate = None;
+                if s.codec_id == CodecId::Mpeg1Video {
+                    s.r_frame_rate = Rational::new(avg.num * 2, avg.den).reduced();
+                } else {
+                    s.bit_rate = None;
+                }
             }
             media.format.duration = None;
             media.format.start_time = None;
@@ -293,6 +297,19 @@ pub fn apply(
             }
         }
         _ => {}
+    }
+    if matches!(format.name, "mpeg" | "mpegts") {
+        for s in &mut media.streams {
+            match s.codec_id {
+                // (counted in fields)
+                CodecId::Mpeg1Video => {
+                    let r = s.r_frame_rate;
+                    s.r_frame_rate = Rational::new(r.num * 2, r.den).reduced();
+                }
+                CodecId::Mpeg2Video => s.bit_rate = None,
+                _ => {}
+            }
+        }
     }
     // Cover pictures have the frame rate of their clock, and last as long as the file.
     let length = media.format.duration;

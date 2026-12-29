@@ -17,6 +17,8 @@ pub const DISP_ATTACHED_PIC: u32 = 1 << 10;
 pub enum SideData {
     /// 3x3 matrix in 16.16 / 2.30 fixed point.
     DisplayMatrix([i32; 9]),
+    /// The buffer of the decoder: most bit/s (0: not said), bits.
+    BitRates(i64, i64),
     /// Any other side data: only its type is known.
     Other(String),
 }
@@ -238,6 +240,7 @@ fn ff_format(desc: &FormatDesc, url: &str, first: Option<CodecId>) -> (String, S
         "mp4" | "mov" => ("mov,mp4,m4a,3gp,3g2,mj2", "QuickTime / MOV", true, 100),
         "matroska" | "webm" => ("matroska,webm", "Matroska / WebM", false, 100),
         "mpegts" => ("mpegts", desc.long_name, true, 50),
+        "mpeg" => ("mpeg", desc.long_name, true, 26),
         "wav" => ("wav", desc.long_name, false, 99),
         "mp3" => ("mp3", desc.long_name, false, 51),
         "aac" => ("aac", desc.long_name, false, 51),
@@ -527,6 +530,7 @@ fn video_details(info: &mut StreamInfo, s: &Stream, first: Option<&Packet>, scan
     match p.codec_id {
         CodecId::H264 => h264_details(info, s, data, scan_reorder),
         CodecId::Hevc => hevc_details(info, s, data),
+        CodecId::Mpeg1Video | CodecId::Mpeg2Video => mpeg12_details(info, s, data),
         CodecId::Mjpeg => mjpeg_details(info, data),
         CodecId::Png | CodecId::Apng => png_details(info, data),
         #[cfg(feature = "image")]
@@ -713,6 +717,73 @@ fn h264_details(info: &mut StreamInfo, s: &Stream, first: &[u8], scan_reorder: i
     }
     if !sps.frame_mbs_only {
         info.field_order = Some("tt");
+    }
+}
+
+/// MPEG-1 and MPEG-2 video: what the headers of the first picture say.
+fn mpeg12_details(info: &mut StreamInfo, s: &Stream, first: &[u8]) {
+    let mpeg2 = s.params.codec_id == CodecId::Mpeg2Video;
+    info.has_b_frames = 1;
+    info.color_range = info.color_range.or(Some("tv"));
+    info.field_order = info.field_order.or(Some("progressive"));
+    info.chroma_location = Some(match info.pix_fmt.as_deref() {
+        Some("yuv420p") | None if mpeg2 => "left",
+        Some("yuv420p") | None => "center",
+        _ => "topleft",
+    });
+    (info.coded_width, info.coded_height) = (0, 0);
+    // (a copy that is described before it is made has no picture yet)
+    let data = if first.is_empty() { &s.params.extradata } else { first };
+    let mut limits = None;
+    let mut progressive = true;
+    let mut at = 0;
+    while let Some(i) = data[at..].windows(3).position(|w| w == [0, 0, 1]) {
+        at += i + 3;
+        let mut v = [0u8; 9];
+        let n = (data.len() - at).min(9);
+        v[..n].copy_from_slice(&data[at..at + n]);
+        match (v[0], v[1] >> 4) {
+            (0xb3, _) => {
+                let rate = i64::from(v[5]) << 10 | i64::from(v[6]) << 2 | i64::from(v[7]) >> 6;
+                let size = i64::from(v[7] & 0x1f) << 5 | i64::from(v[8]) >> 3;
+                limits = Some((rate, size));
+                if info.codec_sar.is_none() {
+                    let sar = if mpeg2 { s.params.sar } else { fffmpeg_core::mpeg::pel_shape(v[4] >> 4) };
+                    let sar = if sar.is_valid() && sar.num > 0 { sar.reduced() } else { Rational::new(1, 1) };
+                    info.codec_sar = Some((sar.num, sar.den));
+                }
+            }
+            (0xb5, 1) => {
+                let profile = usize::from(v[1] & 7);
+                info.profile = match (v[1] & 8 != 0, profile) {
+                    (true, _) => Some("4:2:2"),
+                    (_, n) => ["4:2:2", "High", "Spatially Scalable", "SNR Scalable", "Main", "Simple"].get(n).copied(),
+                }
+                .map(str::to_string);
+                info.level = i64::from(v[2] >> 4);
+                progressive = v[2] & 8 != 0;
+                info.has_b_frames = i64::from(v[6] & 0x80 == 0);
+                limits = limits.map(|(rate, size)| {
+                    (rate | (i64::from(v[3] & 0x1f) << 7 | i64::from(v[4]) >> 1) << 18, size | i64::from(v[5]) << 10)
+                });
+            }
+            (0xb5, 8) if !progressive && v[5] & 0x80 == 0 => {
+                // interlaced; a container may have said so already, in its way
+                if info.field_order == Some("progressive") {
+                    info.field_order = Some(if v[4] & 0x80 != 0 { "tt" } else { "bb" });
+                }
+            }
+            (1..=0xaf, _) => break,
+            _ => {}
+        }
+    }
+    if let Some((rate, size)) = limits {
+        // (all ones: not said)
+        let known = rate != 0x3ffff && rate != 0;
+        info.side_data.push(SideData::BitRates(if known { rate * 400 } else { 0 }, size * 16384));
+        if !mpeg2 {
+            info.bit_rate = Some(rate * 400);
+        }
     }
 }
 

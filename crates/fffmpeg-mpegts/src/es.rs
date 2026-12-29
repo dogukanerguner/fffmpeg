@@ -621,6 +621,31 @@ pub fn parse_hevc_sps(nal: &[u8]) -> Result<VideoInfo> {
     Ok(info)
 }
 
+/// The bit rate (bit/s) and the size of the decoder buffer (bytes) of a sequence header, if it
+/// names a rate. `data` as for [`parse_mpeg12_sequence`].
+pub fn mpeg12_limits(data: &[u8]) -> Option<(f64, usize)> {
+    let mut r = BitReader::new(data);
+    r.skip(32);
+    let (mut rate, _, mut size) = (r.read(18).ok()?, r.read(1).ok()?, r.read(10).ok()? as usize);
+    let unknown = rate == 0x3ffff;
+    r.skip(1);
+    for _ in 0..2 {
+        if r.read_bit().ok()? {
+            r.skip(64 * 8);
+        }
+    }
+    r.align();
+    let rest = r.remaining_bytes();
+    if let Some(e) = find_start_code(rest, 0).and_then(|i| rest.get(i + 3..i + 10)) {
+        if e[0] == 0xb5 && e[1] >> 4 == 1 {
+            rate |= (u32::from(e[3] & 0x1f) << 7 | u32::from(e[4] >> 1)) << 18;
+            size |= usize::from(e[5]) << 10;
+        }
+    }
+    let known = rate != 0 && size != 0 && !(unknown && rate == 0x3ffff);
+    known.then_some((f64::from(rate) * 400.0, size * 2048))
+}
+
 /// Parse an MPEG-1/2 sequence header. `data` starts right after the `00 00 01 B3` start code
 /// and may extend into the following headers (to find the sequence extension).
 pub fn parse_mpeg12_sequence(data: &[u8]) -> Result<VideoInfo> {

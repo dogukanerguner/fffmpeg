@@ -14,6 +14,7 @@ pub mod force_key;
 pub mod frame;
 pub mod h26x;
 pub mod io;
+pub mod mpeg;
 pub mod options;
 pub mod orientation;
 pub mod packet;

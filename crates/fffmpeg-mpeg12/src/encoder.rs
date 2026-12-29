@@ -17,6 +17,24 @@ use std::sync::Arc;
 pub static FORMATS: &[PixelFormat] = &[PixelFormat::Yuv420p, PixelFormat::Yuv422p];
 pub static FORMATS_1: &[PixelFormat] = &[PixelFormat::Yuv420p];
 
+macro_rules! rates {
+    ($($n:literal / $d:literal),*) => { &[$(Rational { num: $n, den: $d }),*] };
+}
+/// What `-r` is rounded to: ffmpeg's lists.
+#[rustfmt::skip]
+pub static RATES: &[Rational] = rates![
+    1/1, 2/1, 3/1, 4/1, 5/1, 6/1, 8/1, 9/1, 10/1, 12/1, 15/1, 16/1, 18/1, 20/1, 24/1, 25/1, 30/1, 32/1, 36/1, 40/1,
+    45/1, 48/1, 50/1, 60/1, 72/1, 75/1, 80/1, 90/1, 96/1, 100/1, 120/1, 150/1, 180/1, 200/1, 240/1, 750/1001,
+    800/1001, 960/1001, 1000/1001, 1200/1001, 1250/1001, 1500/1001, 1600/1001, 1875/1001, 2000/1001, 2400/1001,
+    2500/1001, 3000/1001, 3750/1001, 4000/1001, 4800/1001, 5000/1001, 6000/1001, 7500/1001, 8000/1001, 10000/1001,
+    12000/1001, 15000/1001, 20000/1001, 24000/1001, 30000/1001, 60000/1001
+];
+/// (The last four have no code in the standard: they end in an error.)
+#[rustfmt::skip]
+pub static RATES_1: &[Rational] = rates![
+    24000/1001, 24/1, 25/1, 30000/1001, 30/1, 50/1, 60000/1001, 60/1, 15/1, 5/1, 10/1, 12/1
+];
+
 pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     Ok(Box::new(Mpeg12Encoder::new(cfg)?))
 }
@@ -34,6 +52,9 @@ struct Waiting {
 }
 
 pub struct Mpeg12Encoder {
+    /// `-sc_threshold`, in macroblocks: a picture of which more than half and this are intra
+    /// begins a group.
+    cut: f64,
     params: CodecParameters,
     seq: Sequence,
     /// As the pictures begin.
@@ -85,6 +106,22 @@ struct Headers {
     time_code: u64,
     per_second: u64,
     drop: bool,
+    /// Room in every picture for the pointers of a Super Video CD.
+    scan_offset: bool,
+}
+
+/// The number of the picture with the label `hh:mm:ss:ff`, and whether labels are left out
+/// (written with `;` or `.` in front of the last part).
+fn time_code(text: &str, per_second: u64) -> Option<(u64, bool)> {
+    let drop = text.contains([';', '.']);
+    let parts: Vec<u64> = text.split([':', ';', '.']).map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
+    let [h, m, s, f] = parts[..] else { return None };
+    if h > 999 || m > 59 || s > 59 || f >= per_second {
+        return None;
+    }
+    let minutes = h * 60 + m;
+    let n = (minutes * 60 + s) * per_second + f;
+    Some((if drop { n - (minutes - minutes / 10) * (per_second / 15) } else { n }, drop))
 }
 
 impl Mpeg12Encoder {
@@ -122,7 +159,8 @@ impl Mpeg12Encoder {
             }
         };
         let closed = has("cgop");
-        if closed && number("sc_threshold", i64::MIN..=i64::MAX, 0)? < 1_000_000_000 {
+        let cut = number("sc_threshold", i64::MIN..=i64::MAX, 0)?;
+        if closed && cut < 1_000_000_000 {
             return Err(Error::unsupported(format!(
                 "{name}: closed gop with scene change detection are not supported yet, set threshold to 1000000000"
             )));
@@ -212,6 +250,16 @@ impl Mpeg12Encoder {
             buffer: max_rate.map(|m| (m, buffer * 16384.0)),
             constant,
         };
+        let per_second = (fps.round() as u64).max(1);
+        let label = o.get("gop_timecode").or_else(|| o.get("timecode"));
+        let (time_code, drop) = match label {
+            None => (0, number("drop_frame_timecode", 0..=1, 0)? != 0),
+            Some(t) => time_code(t, per_second)
+                .ok_or_else(|| bad(format!("unable to parse timecode '{t}', syntax: hh:mm:ss[:;.]ff")))?,
+        };
+        if drop && !(rate.den == 1001 && rate.num % 30000 == 0) {
+            return Err(bad(String::from("drop frame is only allowed with multiples of 30000/1001 FPS")));
+        }
         let threads = match o.get_parsed::<i64>("threads")? {
             Some(n) if n > 0 => n.min(256) as usize,
             _ => cfg.threads,
@@ -238,6 +286,7 @@ impl Mpeg12Encoder {
         let between = if distance > 1 { number("bf", 0..=16, 0)? as usize } else { 0 };
         let far = if mpeg2 { [1023, 255] } else { [127, 127] };
         let mut e = Mpeg12Encoder {
+            cut: cut as f64 / 30.0,
             headers: Headers {
                 rate_code,
                 rate_extension,
@@ -254,9 +303,10 @@ impl Mpeg12Encoder {
                     v => v == 1,
                 } && mpeg2,
                 video_format: number("video_format", 0..=7, 5)? as u32,
-                time_code: 0,
-                per_second: (fps.round() as u64).max(1),
-                drop: false,
+                time_code,
+                per_second,
+                drop,
+                scan_offset: on("scan_offset")?,
             },
             scan: Scan::new(pic.alternate, &matrices),
             settings: Settings {
@@ -408,6 +458,14 @@ impl Mpeg12Encoder {
         ] {
             w.put(u32::from(flag), 1);
         }
+        if self.headers.scan_offset {
+            // user data: tag, length, two empty pairs of pointers (to be filled in when the
+            // disc is written), and padding
+            w.start_code(0xb2);
+            for b in [0x10, 0x0e, 0, 0x80, 0x81, 0, 0x80, 0x81, 255, 255, 255, 255, 255, 255] {
+                w.put(b, 8);
+            }
+        }
     }
 
     /// A picture came in, or (with `None`) the last one has.
@@ -454,23 +512,34 @@ impl Mpeg12Encoder {
         // the search weighs its vectors with the quantiser that is likely
         set.quantiser = code_of(self.rate.likely(kind), pic.coarse);
         let before = if kind == 1 { &[][..] } else { &self.before[usize::from(kind) - 2] };
+        let (across, down) = self.seq.blocks();
+        let limit = self.cut + (across * down) as f64 / 2.0;
         let run = || {
             let refs = [refs[0].as_deref(), refs[1].as_deref()];
             let (choices, variance) = plan(&self.seq, &pic, &self.scan, &new.planes, refs, before, &set);
+            if kind == 2 && choices.iter().filter(|c| c.intra).count() as f64 > limit {
+                return None;
+            }
             let mut q = self.rate.quantiser(kind, variance);
             loop {
                 let set = Settings { quantiser: code_of(q, pic.coarse), ..set };
                 let coded = frame(&self.seq, &pic, &self.scan, &new.planes, refs, choices.clone(), &set);
                 let Some(next) = self.rate.again(q, (coded.data.len() + HEADERS) as f64 * 8.0) else {
-                    return (coded, q, variance);
+                    return Some((coded, q, variance));
                 };
                 give(coded.recon);
                 q = next;
             }
         };
-        let (coded, q, variance) = match &self.pool {
+        let done = match &self.pool {
             Some(p) => p.install(run),
             None => run(),
+        };
+        let Some((coded, q, variance)) = done else {
+            // another scene: most of it has nothing to do with the picture before
+            self.key = Some(new.number);
+            self.group = self.waiting.front().map_or(new.number, |w| w.number);
+            return self.code(new, 1);
         };
         pic = coded.picture;
         let mut w = Writer::default();
@@ -588,24 +657,6 @@ fn rate_code(rate: Rational, mpeg2: bool) -> Option<(u32, (u32, u32))> {
     None
 }
 
-/// Shapes of a sample in MPEG-1 (pel_aspect_ratio 1 to 14), as ffprobe names them.
-pub(crate) static SHAPES: [(i64, i64); 14] = [
-    (1, 1),
-    (49, 33),
-    (64, 45),
-    (239, 182),
-    (36, 29),
-    (32, 27),
-    (169, 151),
-    (178, 163),
-    (54, 53),
-    (196, 201),
-    (187, 200),
-    (200, 219),
-    (127, 147),
-    (134, 161),
-];
-
 /// The code whose picture shape is nearest.
 fn aspect(seq: &Sequence, sar: Rational) -> u8 {
     if sar.num <= 0 || sar.den <= 0 {
@@ -616,7 +667,7 @@ fn aspect(seq: &Sequence, sar: Rational) -> u8 {
     let shapes: Vec<f64> = if seq.mpeg2 {
         vec![size, 4.0 / 3.0, 16.0 / 9.0, 2.21]
     } else {
-        SHAPES.iter().map(|s| s.0 as f64 / s.1 as f64 * size).collect()
+        fffmpeg_core::mpeg::PEL_SHAPES.iter().map(|s| s.0 as f64 / s.1 as f64 * size).collect()
     };
     let distance = |i: &usize| (shapes[*i] - wanted).abs();
     (0..shapes.len()).min_by(|a, b| distance(a).total_cmp(&distance(b))).unwrap_or(0) as u8 + 1
@@ -780,6 +831,15 @@ mod tests {
             }
         }
         packets
+    }
+
+    #[test]
+    fn labels_of_the_first_picture() {
+        assert_eq!(time_code("01:02:03:04", 25), Some((93079, false)));
+        assert_eq!(time_code("00:01:00;02", 30), Some((1800, true)));
+        assert_eq!(time_code("00:10:00;00", 30), Some((17982, true)));
+        assert_eq!(time_code("bad", 25), None);
+        assert_eq!(time_code("00:00:00:25", 25), None);
     }
 
     #[test]

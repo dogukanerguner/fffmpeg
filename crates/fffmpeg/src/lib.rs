@@ -24,6 +24,7 @@ pub mod probe;
 pub mod segmux;
 #[cfg(feature = "vfx")]
 pub mod subs;
+pub mod target;
 pub mod timing;
 pub mod vsync;
 

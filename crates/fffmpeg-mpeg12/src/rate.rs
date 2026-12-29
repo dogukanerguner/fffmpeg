@@ -61,6 +61,9 @@ pub(crate) struct Rate {
     root: f64,
 }
 
+/// Below this part of the decoder's buffer the pictures take less than comes in.
+const LOW: f64 = 0.4;
+
 fn root(variance: f64) -> f64 {
     variance.max(1.0).powf(0.25)
 }
@@ -110,10 +113,18 @@ impl Rate {
         let Some((rate, size)) = self.w.buffer else { return q };
         let Some((_, each)) = self.last[usize::from(kind)] else { return q };
         let bits = each * root(variance);
-        let mut q = q.max(bits / (self.full * 0.8).max(1.0));
+        // An I picture may take most of what is there. The others live on what comes in, less
+        // while the buffer is low and more while it is high, so that the next one fits.
+        let income = rate / self.w.frame_rate;
+        let level = self.full / (size * LOW);
+        let may = match kind {
+            1 => self.full * 0.7,
+            _ => income * level.min(1.0) + (self.full - size * LOW).max(0.0) * 0.25,
+        };
+        let mut q = q.max(bits / may.min(self.full * 0.8).max(1.0));
         if self.w.constant {
             // what does not fit in any more has to be filled up
-            let least = self.full + rate / self.w.frame_rate - size;
+            let least = self.full + income - size;
             if least > 0.0 {
                 q = q.min(bits / least);
             }

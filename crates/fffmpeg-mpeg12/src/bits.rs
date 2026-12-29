@@ -131,8 +131,8 @@ mod tests {
         for &(n, v) in &items {
             w.put(v, n);
         }
-        assert_eq!(w.bits(), items.iter().map(|i| i.0 as usize).sum::<usize>());
         let data = w.finish();
+        assert_eq!(data.len(), items.iter().map(|i| i.0 as usize).sum::<usize>().div_ceil(8));
         let mut r = Bits::new(&data);
         for &(n, v) in &items {
             assert_eq!(r.get(n), v, "{n} bits");

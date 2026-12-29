@@ -572,6 +572,9 @@ impl<'a> Coder<'a> {
                 out.end = n + 1;
             }
         }
+        if !intra {
+            self.thin(&mut out, coef, recip);
+        }
         if intra {
             let precision = self.job.pic.dc_precision;
             let step = (8 >> precision) as f32;
@@ -579,6 +582,39 @@ impl<'a> Coder<'a> {
             out.end = out.end.max(1);
         }
         out
+    }
+
+    /// Leave out the coefficients at the end that cost more than they gain.
+    fn thin(&self, l: &mut Levels, coef: &[f32; 64], recip: &[f32; 64]) {
+        let codes = &CODES[0].0;
+        // the price of a bit in squared differences
+        let price = (self.scale * self.scale) as f32 * 0.12;
+        let gain = |n: usize, level: i16| {
+            let p = usize::from(self.job.scan.place[n]);
+            let size = f32::from(level.unsigned_abs());
+            let error = coef[p].abs() - (size + 0.5) / recip[p];
+            coef[p] * coef[p] - error * error
+        };
+        while l.end > 0 {
+            let last = l.end - 1;
+            let run = l.level[..last].iter().rev().take_while(|v| **v == 0).count();
+            let first = run == last;
+            let size = usize::from(l.level[last].unsigned_abs());
+            if size > 2 {
+                return;
+            }
+            let bits = match codes[run.min(31)][size].1 {
+                _ if first && run == 0 && size == 1 => 2,
+                0 => 24,
+                n => u32::from(n),
+            };
+            // (a block that stays empty also saves its end and a part of the pattern)
+            if gain(last, l.level[last]) > price * (bits + if first { 4 } else { 0 }) as f32 {
+                return;
+            }
+            l.level[last] = 0;
+            l.end = if first { 0 } else { last - run };
+        }
     }
 
     fn block(&self, w: &mut Writer, m: &mut Memory, i: usize, l: &Levels, intra: bool) {

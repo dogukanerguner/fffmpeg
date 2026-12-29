@@ -10,7 +10,7 @@ use fffmpeg_core::{
 use std::collections::VecDeque;
 
 pub const TS_TIME_BASE: Rational = Rational { num: 1, den: 90000 };
-const WRAP: i64 = 1 << 33;
+pub(crate) const WRAP: i64 = 1 << 33;
 /// How much of the input `open` may look at to find the stream parameters.
 const PROBE_BYTES: u64 = 5 << 20;
 const PROBE_TICKS: i64 = 5 * 90000;
@@ -85,17 +85,19 @@ pub fn probe(p: &ProbeData) -> u32 {
 
 /// Unwraps 33-bit timestamps into a monotonic timeline.
 #[derive(Clone, Debug, Default)]
-struct Clock {
-    reference: Option<i64>,
+pub(crate) struct Clock {
+    pub(crate) reference: Option<i64>,
     /// The next timestamp is taken as the first value not (much) before `reference`.
-    forward: bool,
-    first: Option<i64>,
-    last: i64,
+    pub(crate) forward: bool,
+    pub(crate) first: Option<i64>,
+    pub(crate) last: i64,
 }
 
 impl Clock {
     fn unwrap(&mut self, raw: i64) -> i64 {
         let v = match self.reference {
+            // (a file that begins in the last minute before the counter starts over begins before zero)
+            None if raw >= WRAP - 60 * 90_000 => raw - WRAP,
             None => raw,
             Some(r) => {
                 if self.forward {
@@ -110,7 +112,7 @@ impl Clock {
         v
     }
     /// Unwrap the timestamps of one PES header and advance the reference.
-    fn pes(&mut self, pts: Option<i64>, dts: Option<i64>) -> (Option<i64>, Option<i64>) {
+    pub(crate) fn pes(&mut self, pts: Option<i64>, dts: Option<i64>) -> (Option<i64>, Option<i64>) {
         let d = dts.or(pts).map(|t| self.unwrap(t));
         if let Some(d) = d {
             self.reference = Some(d);
@@ -162,7 +164,7 @@ enum PesParse {
 }
 
 #[inline]
-fn read_ts(b: &[u8]) -> i64 {
+pub(crate) fn read_ts(b: &[u8]) -> i64 {
     (((b[0] >> 1) & 7) as i64) << 30
         | (b[1] as i64) << 22
         | ((b[2] >> 1) as i64) << 15
@@ -303,7 +305,7 @@ fn apply(p: &mut CodecParameters, vi: &es::VideoInfo) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Framing {
+pub(crate) enum Framing {
     H264,
     Hevc,
     Mpeg12,
@@ -320,7 +322,7 @@ enum Framing {
 }
 
 impl Framing {
-    fn is_video(self) -> bool {
+    pub(crate) fn is_video(self) -> bool {
         matches!(self, Framing::H264 | Framing::Hevc | Framing::Mpeg12 | Framing::Mpeg4)
     }
 }
@@ -343,17 +345,17 @@ enum PesState {
 }
 
 /// What the framers need besides the elementary stream state.
-struct Ctx<'a> {
-    st: &'a mut Stream,
-    out: &'a mut VecDeque<Packet>,
-    clock: &'a mut Clock,
-    probing: bool,
+pub(crate) struct Ctx<'a> {
+    pub(crate) st: &'a mut Stream,
+    pub(crate) out: &'a mut VecDeque<Packet>,
+    pub(crate) clock: &'a mut Clock,
+    pub(crate) probing: bool,
 }
 
 #[derive(Clone)]
-struct Es {
-    stream: usize,
-    framing: Framing,
+pub(crate) struct Es {
+    pub(crate) stream: usize,
+    pub(crate) framing: Framing,
     last_cc: u8,
     state: PesState,
     hdr: Vec<u8>,
@@ -372,26 +374,33 @@ struct Es {
     // ---- audio framer ----
     next_ts: Option<i64>,
     // ---- probing / seeking ----
-    params_done: bool,
+    pub(crate) params_done: bool,
     /// The parameters of ADTS frames unlike the first ones.
     other_kind: Option<(u8, u8, u8)>,
-    packets: u64,
-    first_pts: Option<i64>,
-    end_ts: Option<i64>,
+    pub(crate) packets: u64,
+    pub(crate) first_pts: Option<i64>,
+    pub(crate) end_ts: Option<i64>,
     /// End of the latest audio frame whose timestamp came straight from a PES header
     /// (ffmpeg's duration estimate ignores the frames behind it in the same PES).
-    pes_end_ts: Option<i64>,
-    wait_key: bool,
+    pub(crate) pes_end_ts: Option<i64>,
+    pub(crate) wait_key: bool,
     // ---- error tracking (`-fflags +discardcorrupt`) ----
     /// Transport packets of this PID were lost or flagged erroneous since the last emitted
     /// packet: the data being assembled is incomplete.
     damaged: bool,
     /// Drop packets assembled from damaged data instead of passing them on.
     discard_corrupt: bool,
+    // ---- program streams ----
+    /// Packets begin anywhere: nothing counts before the first start of an access unit.
+    seeking: bool,
+    /// The packets do not name the time of every picture: when the one with
+    /// temporal_reference 0 of the group is shown, and the last one shown in it.
+    group: Option<(i64, i64)>,
+    fill_pts: bool,
 }
 
 impl Es {
-    fn new(stream: usize, framing: Framing) -> Es {
+    pub(crate) fn new(stream: usize, framing: Framing) -> Es {
         Es {
             stream,
             framing,
@@ -418,11 +427,14 @@ impl Es {
             wait_key: false,
             damaged: false,
             discard_corrupt: false,
+            seeking: false,
+            group: None,
+            fill_pts: false,
         }
     }
 
     /// Forget all partially assembled data (after a seek).
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.last_cc = 0xFF;
         self.state = PesState::Idle;
         self.hdr.clear();
@@ -438,6 +450,72 @@ impl Es {
         self.next_ts = None;
         self.wait_key = false;
         self.damaged = false;
+        self.seeking = self.fill_pts;
+        self.group = None;
+    }
+
+    /// An elementary stream of a program stream: its packets are cut without regard to the
+    /// access units, and their timestamps belong to the first one that begins in them.
+    pub(crate) fn of_program(stream: usize, framing: Framing) -> Es {
+        Es { seeking: true, fill_pts: true, ..Es::new(stream, framing) }
+    }
+
+    /// The payload of one packet of a program stream.
+    pub(crate) fn program_data(
+        &mut self,
+        mut data: &[u8],
+        (pts, dts): (Option<i64>, Option<i64>),
+        pos: u64,
+        cx: &mut Ctx,
+    ) {
+        let (pts, dts) = cx.clock.pes(pts, dts);
+        if self.framing.is_video() && self.seeking {
+            let mut from = 0;
+            let begins = loop {
+                let Some(i) = find_start_code(data, from) else { return };
+                let Some(&b) = data.get(i + 3) else { return };
+                let start = match self.framing {
+                    Framing::Mpeg12 => matches!(b, 0 | 0xb3 | 0xb8),
+                    Framing::H264 => matches!(b & 31, 1 | 5..=7 | 9),
+                    Framing::Hevc => matches!(b >> 1 & 63, 0..=35 | 39),
+                    _ => matches!(b, 0xb0 | 0xb3 | 0xb5 | 0xb6 | 0..=0x2f),
+                };
+                if start {
+                    break i;
+                }
+                from = i + 3;
+            };
+            data = &data[begins..];
+            self.seeking = false;
+        }
+        if pts.is_some() && self.marks.len() < 1024 {
+            self.marks.push_back(Mark { off: self.buf.len(), pts, dts, pos, rai: false });
+        }
+        self.pes_left = None;
+        self.state = PesState::Payload;
+        self.append(data, cx);
+    }
+
+    /// When a picture is shown whose packet does not say so: by its place in the group.
+    fn place_in_group(&mut self, data: &[u8], pts: Option<i64>) -> Option<i64> {
+        let (mut at, mut new) = (0, false);
+        let number = loop {
+            let i = find_start_code(data, at)?;
+            match data.get(i + 3)? {
+                0xb8 => new = true,
+                0 => break i64::from(u16::from_be_bytes([*data.get(i + 4)?, *data.get(i + 5)?]) >> 6),
+                _ => {}
+            }
+            at = i + 3;
+        };
+        if new {
+            // it goes on after the last picture of the group before
+            self.group = self.group.map(|(_, last)| (last + self.frame_dur, last));
+        }
+        let shown = pts.or_else(|| self.group.map(|g| g.0 + number * self.frame_dur))?;
+        let first = shown - number * self.frame_dur;
+        self.group = Some((first, self.group.map_or(shown, |g| g.1.max(shown))));
+        Some(shown)
     }
 
     fn start_pes(&mut self, h: &PesHead, pos: u64, rai: bool, cx: &mut Ctx) {
@@ -635,7 +713,7 @@ impl Es {
     }
 
     /// End of input: emit whatever is complete.
-    fn flush(&mut self, cx: &mut Ctx) {
+    pub(crate) fn flush(&mut self, cx: &mut Ctx) {
         if self.framing == Framing::Sniff {
             self.sniff(cx, true);
         }
@@ -834,7 +912,7 @@ impl Es {
         if self.frame_dur == 0 {
             let fr = cx.st.params.frame_rate;
             if fr.num > 0 && fr.den > 0 {
-                self.frame_dur = rescale(1, fr.inv(), TS_TIME_BASE);
+                self.frame_dur = 90_000 * fr.den / fr.num;
             }
         }
         let mut pkt = Packet::new(self.stream, data);
@@ -850,6 +928,9 @@ impl Es {
                 }
             }
             None => pkt.dts = self.last_dts.map(|d| d + self.frame_dur),
+        }
+        if self.fill_pts && self.framing == Framing::Mpeg12 && self.frame_dur > 0 {
+            pkt.pts = self.place_in_group(&pkt.data, pkt.pts);
         }
         self.last_dts = pkt.dts;
         self.finish_packet(pkt, cx);
@@ -2062,11 +2143,14 @@ mod tests {
     fn clock_unwraps() {
         let mut c = Clock::default();
         let (p, d) = c.pes(Some(WRAP - 100), Some(WRAP - 200));
-        assert_eq!((p, d), (Some(WRAP - 100), Some(WRAP - 200)));
+        assert_eq!((p, d), (Some(-100), Some(-200)));
         let (p, d) = c.pes(Some(50), None);
-        assert_eq!((p, d), (Some(WRAP + 50), Some(WRAP + 50)));
+        assert_eq!((p, d), (Some(50), Some(50)));
         let (p, _) = c.pes(Some(WRAP - 10), None);
-        assert_eq!(p, Some(WRAP - 10));
+        assert_eq!(p, Some(-10));
+        let mut c = Clock::default();
+        assert_eq!(c.pes(Some(WRAP - 60 * 90_000 - 1), None).0, Some(WRAP - 60 * 90_000 - 1));
+        assert_eq!(c.pes(Some(5), None).0, Some(WRAP + 5));
     }
 
     #[test]
