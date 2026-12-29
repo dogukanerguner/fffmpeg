@@ -341,18 +341,14 @@ impl Job<'_> {
                 continue;
             }
             let mut block = [0i16; 64];
-            if has(INTRA) {
-                self.intra(b, st, i, &mut block)?;
-            } else {
-                self.other(b, st, i, &mut block)?;
-            }
+            let coefs = if has(INTRA) { self.intra(b, st, i, &mut block)? } else { self.other(b, st, i, &mut block)? };
             let (p, first) = if i < 4 { (0, first[0]) } else { (1 + (i & 1), first[1]) };
             let (place, pitch) = places[i];
             let out = &mut band.planes[p][first + place..];
             if has(INTRA) {
-                dct::reconstruct::<WIDE, false>(&block, out, pitch);
+                dct::reconstruct_known::<WIDE, false>(&block, coefs, out, pitch);
             } else {
-                dct::reconstruct::<WIDE, true>(&block, out, pitch);
+                dct::reconstruct_known::<WIDE, true>(&block, coefs, out, pitch);
             }
         }
         Ok(())
@@ -553,7 +549,7 @@ impl Job<'_> {
     }
 
     #[inline(always)]
-    fn intra(&self, b: &mut Bits, st: &mut State, i: usize, block: &mut [i16; 64]) -> Halt<()> {
+    fn intra(&self, b: &mut Bits, st: &mut State, i: usize, block: &mut [i16; 64]) -> Halt<u32> {
         let plane = if i < 4 { 0 } else { 1 + (i & 1) };
         st.dc[plane] += st.tables.dc(b, plane > 0).ok_or(Stop::Damaged)?;
         let dc = st.dc[plane] << (3 - self.pic.dc_precision);
@@ -568,7 +564,7 @@ impl Job<'_> {
     }
 
     #[inline(always)]
-    fn other(&self, b: &mut Bits, st: &State, i: usize, block: &mut [i16; 64]) -> Halt<()> {
+    fn other(&self, b: &mut Bits, st: &State, i: usize, block: &mut [i16; 64]) -> Halt<u32> {
         let steps = &st.steps[if i >= 4 && self.seq.chroma > 1 { 3 } else { 1 }];
         let table = &st.tables.coefficients[0];
         let (mut n, mut sum) = (0, 0);
@@ -587,6 +583,8 @@ impl Job<'_> {
         }
     }
 
+    /// The coefficients of a block from the one at `n` in the scan on; gives their places,
+    /// or-ed (see [`dct::reconstruct_known`]).
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn coefficients<const OTHER: bool, const MPEG2: bool>(
@@ -597,9 +595,10 @@ impl Job<'_> {
         mut n: usize,
         mut sum: i32,
         block: &mut [i16; 64],
-    ) -> Halt<()> {
+    ) -> Halt<u32> {
         // (a copy stays in registers)
         let mut r = *b;
+        let mut places = 0;
         r.fill();
         let mut fresh = true;
         loop {
@@ -636,6 +635,7 @@ impl Job<'_> {
             let step = steps[n & 63];
             let v = saturate(MPEG2, (twice * (step >> 8) as i32) >> 5, sign);
             block[(step & 63) as usize] = v as i16;
+            places |= step;
             sum ^= v;
             n += 1;
             // two codes (of 17 bits at most) are there after filling up
@@ -649,7 +649,8 @@ impl Job<'_> {
         if MPEG2 && sum & 1 == 0 {
             block[63] ^= 1;
         }
-        Ok(())
+        // (bits of the steps above the place do no harm)
+        Ok(places)
     }
 }
 

@@ -33,8 +33,8 @@ pub(crate) trait Cpu: Copy {
     fn levels(v: Self::I) -> [i16; 8];
     /// A bit for each value that is not zero, the first one lowest.
     fn occupied(m: [Self::I; 8]) -> u64;
-    /// [`crate::dct::reconstruct`]
-    fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize);
+    /// [`crate::dct::reconstruct_known`]
+    fn reconstruct<const ADD: bool>(block: &[i16; 64], places: u32, out: &mut [u8], stride: usize);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -101,6 +101,21 @@ pub(crate) use arm::*;
 pub(crate) use portable::*;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::*;
+
+/// Eight rows of eight samples: `v` everywhere, or with `ADD` more by `v`, limited to samples.
+#[inline(always)]
+pub(crate) fn level<const ADD: bool>(v: i32, out: &mut [u8], stride: usize) {
+    assert!(stride < 1 << 24 && out.len() >= stride * 7 + 8);
+    let (more, less) = (v.clamp(0, 255) as u8, (-v).clamp(0, 255) as u8);
+    let (more, less) = (pair(more, 0), pair(less, 0));
+    for y in 0..8 {
+        // SAFETY: `y` is below 8; the length is checked above.
+        unsafe {
+            let to = out.as_mut_ptr().add(y * stride);
+            store::<8>(to, if ADD { shifted(load::<8>(to), more, less) } else { more });
+        }
+    }
+}
 
 /// The absolute differences of 8 rows of 8 samples from `left`, and of the 8 beside from `right`.
 #[inline(always)]
@@ -234,6 +249,12 @@ mod arm {
         unsafe { vcombine_u8(vdup_n_u8(a), vdup_n_u8(b)) }
     }
 
+    /// `a + more - less`, limited after each step.
+    #[inline(always)]
+    pub(crate) fn shifted(a: Row, more: Row, less: Row) -> Row {
+        unsafe { vqsubq_u8(vqaddq_u8(a, more), less) }
+    }
+
     #[inline(always)]
     pub(crate) fn total_of(t: Total) -> u32 {
         unsafe { vaddlvq_u16(vaddq_u16(t.0, t.1)) }
@@ -335,8 +356,8 @@ mod arm {
             }
         }
         #[inline(always)]
-        fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
-            crate::dct::reconstruct::<false, ADD>(block, out, stride);
+        fn reconstruct<const ADD: bool>(block: &[i16; 64], places: u32, out: &mut [u8], stride: usize) {
+            crate::dct::reconstruct_known::<false, ADD>(block, places, out, stride);
         }
     }
 }
@@ -421,6 +442,12 @@ mod x86 {
     #[inline(always)]
     pub(crate) fn pair(a: u8, b: u8) -> Row {
         unsafe { _mm_unpacklo_epi64(_mm_set1_epi8(a as i8), _mm_set1_epi8(b as i8)) }
+    }
+
+    /// `a + more - less`, limited after each step.
+    #[inline(always)]
+    pub(crate) fn shifted(a: Row, more: Row, less: Row) -> Row {
+        unsafe { _mm_subs_epu8(_mm_adds_epu8(a, more), less) }
     }
 
     #[inline(always)]
@@ -541,8 +568,8 @@ mod x86 {
             occupied(m)
         }
         #[inline(always)]
-        fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
-            crate::dct::reconstruct::<false, ADD>(block, out, stride);
+        fn reconstruct<const ADD: bool>(block: &[i16; 64], places: u32, out: &mut [u8], stride: usize) {
+            crate::dct::reconstruct_known::<false, ADD>(block, places, out, stride);
         }
     }
 
@@ -624,8 +651,8 @@ mod x86 {
             occupied(m)
         }
         #[inline(always)]
-        fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
-            crate::dct::reconstruct::<true, ADD>(block, out, stride);
+        fn reconstruct<const ADD: bool>(block: &[i16; 64], places: u32, out: &mut [u8], stride: usize) {
+            crate::dct::reconstruct_known::<true, ADD>(block, places, out, stride);
         }
     }
 }
@@ -699,6 +726,11 @@ mod portable {
         std::array::from_fn(|i| if i < 8 { a } else { b })
     }
 
+    #[inline(always)]
+    pub(crate) fn shifted(a: Row, more: Row, less: Row) -> Row {
+        std::array::from_fn(|i| a[i].saturating_add(more[i]).saturating_sub(less[i]))
+    }
+
     #[derive(Clone, Copy)]
     pub(crate) struct Portable;
 
@@ -760,8 +792,8 @@ mod portable {
             m.iter().flatten().enumerate().fold(0, |b, (i, v)| b | u64::from(*v != 0) << i)
         }
         #[inline(always)]
-        fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
-            crate::dct::reconstruct::<false, ADD>(block, out, stride);
+        fn reconstruct<const ADD: bool>(block: &[i16; 64], places: u32, out: &mut [u8], stride: usize) {
+            crate::dct::reconstruct_known::<false, ADD>(block, places, out, stride);
         }
     }
 }

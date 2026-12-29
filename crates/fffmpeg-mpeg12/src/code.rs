@@ -751,7 +751,7 @@ impl<'a> Coder<'a> {
         let chroma = i >= 4 && self.job.seq.chroma > 1;
         let weight = &self.job.scan.weight[usize::from(!intra) + if chroma { 2 } else { 0 }];
         let mut block = [0i16; 64];
-        let (mut sum, mut left) = (0, l.set);
+        let (mut sum, mut left, mut places) = (0, l.set, 0);
         if intra {
             sum = i32::from(l.level[0]) << (3 - self.job.pic.dc_precision);
             block[0] = sum as i16;
@@ -763,7 +763,9 @@ impl<'a> Coder<'a> {
             let v = i32::from(l.level[n]);
             let twice = v.abs() * 2 + i32::from(!intra);
             let r = saturate(mpeg2, (twice * i32::from(weight[n]) * self.scale) >> 5, v >> 31);
-            block[usize::from(self.job.scan.place[n]) & 63] = r as i16;
+            let place = self.job.scan.place[n] & 63;
+            block[usize::from(place)] = r as i16;
+            places |= u32::from(place);
             sum ^= r;
         }
         if mpeg2 && sum & 1 == 0 {
@@ -772,9 +774,9 @@ impl<'a> Coder<'a> {
         let (p, from, step) = self.place(band.stride, x, i, split);
         let out = &mut band.planes[p][from..];
         if intra {
-            C::reconstruct::<false>(&block, out, step);
+            C::reconstruct::<false>(&block, places, out, step);
         } else {
-            C::reconstruct::<true>(&block, out, step);
+            C::reconstruct::<true>(&block, places, out, step);
         }
     }
 }

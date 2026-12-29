@@ -100,6 +100,53 @@ pub(crate) fn reconstruct<const WIDE: bool, const ADD: bool>(block: &[i16; 64], 
     portable::<ADD>(block, out, stride, DC_ROWS)
 }
 
+/// The coefficients that may not be zero, as the parser knows them: all `place`s, or-ed. The
+/// last one (63) may be 1 besides, which is what the mismatch control makes of a zero.
+#[inline(always)]
+pub(crate) fn reconstruct_known<const WIDE: bool, const ADD: bool>(
+    block: &[i16; 64],
+    places: u32,
+    out: &mut [u8],
+    stride: usize,
+) {
+    if places & 63 == 0 && dc_only::<ADD>(block, out, stride) {
+        return;
+    }
+    // (columns and rows below 4)
+    #[cfg(target_arch = "aarch64")]
+    if places & 0b100_100 == 0 {
+        return arm::reconstruct_low::<ADD>(block, out, stride);
+    }
+    reconstruct::<WIDE, ADD>(block, out, stride)
+}
+
+/// The first pass for the last coefficient being 1 and the only one of its row.
+const LAST_ROW: [i32; 8] = {
+    let (w, mut r) = ([W7, -W5, W3, -W1, W1, -W3, W5, -W7], [0; 8]);
+    let mut x = 0;
+    while x < 8 {
+        r[x] = (w[x] + ROW_BIAS) >> ROW_SHIFT;
+        x += 1;
+    }
+    r
+};
+/// The most that this adds to a sum of the second pass.
+const LAST_MOST: i32 = W1 * 11;
+
+/// A block with a DC coefficient, and perhaps 1 as its last one; false if that would show.
+#[inline(always)]
+fn dc_only<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) -> bool {
+    let dc = i32::from(block[0]);
+    let row = if DC_ROWS { dc << 3 } else { (W4 * dc + ROW_BIAS) >> ROW_SHIFT };
+    let sum = W4 * i32::from(row as i16) + COL_BIAS;
+    let rest = sum & ((1 << COL_SHIFT) - 1);
+    if block[63] != 0 && (block[63] != 1 || rest < LAST_MOST || rest + LAST_MOST >= 1 << COL_SHIFT) {
+        return false;
+    }
+    crate::simd::level::<ADD>(sum >> COL_SHIFT, out, stride);
+    true
+}
+
 #[inline(always)]
 fn portable<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize, dc_rows: bool) {
     for (row, r) in out.chunks_mut(stride).zip(&transform(block, dc_rows)) {
@@ -262,6 +309,82 @@ mod arm {
         }
     }
 
+    /// What the last coefficient, if it is 1, adds to the odd sums of the second pass.
+    const LAST: [[[i32; 8]; 4]; 2] = {
+        let (w, mut t) = ([W7, -W5, W3, -W1], [[[0; 8]; 4]; 2]);
+        let mut i = 0;
+        while i < 32 {
+            t[1][i / 8][i % 8] = w[i / 8] * LAST_ROW[i % 8];
+            i += 1;
+        }
+        t
+    };
+
+    /// [`reconstruct`] for a block with coefficients in the first four columns and rows only,
+    /// and perhaps 1 as the last one.
+    #[inline(always)]
+    pub fn reconstruct_low<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
+        const { assert!(!DC_ROWS) };
+        assert!(stride < 1 << 32 && out.len() >= stride * 7 + 8);
+        let last = &LAST[usize::from(block[63] != 0)];
+        // the sums for four lanes of the coefficients 0 to 3
+        #[inline(always)]
+        fn sums(m: [int16x4_t; 4], bias: i32) -> ([int32x4_t; 4], [int32x4_t; 4]) {
+            // SAFETY: NEON is there on every AArch64 processor.
+            unsafe {
+                let p = vmlal_n_s16(vdupq_n_s32(bias), m[0], W4 as i16);
+                let (c, d) = (vmull_n_s16(m[2], W2 as i16), vmull_n_s16(m[2], W6 as i16));
+                let odd = |a: i32, b: i32| vmlal_n_s16(vmull_n_s16(m[1], a as i16), m[3], b as i16);
+                (
+                    [vaddq_s32(p, c), vaddq_s32(p, d), vsubq_s32(p, d), vsubq_s32(p, c)],
+                    [odd(W1, W3), odd(W3, -W7), odd(W5, -W1), odd(W7, -W5)],
+                )
+            }
+        }
+        // SAFETY: NEON is there on every AArch64 processor; the block has eight rows of eight,
+        // `last` four, and `out` eight samples in each of eight lines.
+        unsafe {
+            let m = [0, 1, 2, 3].map(|k| vld1_s16(block.as_ptr().add(k * 8)));
+            let (e, o) = sums(m, ROW_BIAS);
+            let up = |k: usize| vshrn_n_s32::<ROW_SHIFT>(vaddq_s32(e[k], o[k]));
+            let down = |k: usize| vshrn_n_s32::<ROW_SHIFT>(vsubq_s32(e[k], o[k]));
+            // columns to rows
+            let four = |a: int16x4_t, b, c, d| {
+                let (p, q) = (vtrn1_s16(a, b), vtrn2_s16(a, b));
+                let (r, s) = (vtrn1_s16(c, d), vtrn2_s16(c, d));
+                let wide = |v| vreinterpret_s32_s16(v);
+                let (p, q, r, s) = (wide(p), wide(q), wide(r), wide(s));
+                [vtrn1_s32(p, r), vtrn1_s32(q, s), vtrn2_s32(p, r), vtrn2_s32(q, s)].map(|v| vreinterpret_s16_s32(v))
+            };
+            let (left, right) = (
+                sums(four(up(0), up(1), up(2), up(3)), COL_BIAS),
+                sums(four(down(3), down(2), down(1), down(0)), COL_BIAS),
+            );
+            let mut rows = [vdupq_n_s16(0); 8];
+            for k in 0..4 {
+                let (e, f) = (left.0[k], right.0[k]);
+                let o = vaddq_s32(left.1[k], vld1q_s32(last[k].as_ptr()));
+                let p = vaddq_s32(right.1[k], vld1q_s32(last[k].as_ptr().add(4)));
+                rows[k] = vshrn_high_n_s32::<16>(vshrn_n_s32::<16>(vaddq_s32(e, o)), vaddq_s32(f, p));
+                rows[7 - k] = vshrn_high_n_s32::<16>(vshrn_n_s32::<16>(vsubq_s32(e, o)), vsubq_s32(f, p));
+            }
+            for (y, v) in rows.into_iter().enumerate() {
+                store::<ADD>(vshrq_n_s16::<{ COL_SHIFT - 16 }>(v), out.as_mut_ptr().add(y * stride));
+            }
+        }
+    }
+
+    /// # Safety
+    /// Eight bytes at `to` can be read and written.
+    #[inline(always)]
+    unsafe fn store<const ADD: bool>(v: int16x8_t, to: *mut u8) {
+        // SAFETY: as promised by the caller; NEON is there on every AArch64 processor.
+        unsafe {
+            let v = if ADD { vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(v), vld1_u8(to))) } else { v };
+            vst1_u8(to, vqmovun_s16(v));
+        }
+    }
+
     #[inline(always)]
     pub fn reconstruct<const ADD: bool>(block: &[i16; 64], out: &mut [u8], stride: usize) {
         const { assert!(!DC_ROWS) };
@@ -304,10 +427,7 @@ mod arm {
             let (low, high) = halves(&t, COL_BIAS);
             for y in 0..8 {
                 let v = vshrn_high_n_s32::<16>(vshrn_n_s32::<16>(low[y]), high[y]);
-                let v = vshrq_n_s16::<{ COL_SHIFT - 16 }>(v);
-                let to = out.as_mut_ptr().add(y * stride);
-                let v = if ADD { vreinterpretq_s16_u16(vaddw_u8(vreinterpretq_u16_s16(v), vld1_u8(to))) } else { v };
-                vst1_u8(to, vqmovun_s16(v));
+                store::<ADD>(vshrq_n_s16::<{ COL_SHIFT - 16 }>(v), out.as_mut_ptr().add(y * stride));
             }
         }
     }
@@ -434,6 +554,49 @@ mod tests {
                 both(true, &|o| reconstruct::<true, true>(&block, o, 19));
                 both(false, &|o| reconstruct::<true, false>(&block, o, 19));
             }
+        }
+    }
+
+    /// Every way for few coefficients gives what the whole transform gives.
+    #[test]
+    fn short_ways_are_exact() {
+        let mut s = 9u32;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        let mut check = |block: &[i16; 64]| {
+            let places = (0..63).filter(|&i| block[i as usize] != 0).fold(0, |a, b| a | b);
+            for add in [false, true] {
+                let old = [if add { 128 } else { 0 }; 64];
+                let (mut a, mut b) = (old, old);
+                if add {
+                    portable::<true>(block, &mut a, 8, DC_ROWS);
+                    reconstruct_known::<false, true>(block, places, &mut b, 8);
+                } else {
+                    portable::<false>(block, &mut a, 8, DC_ROWS);
+                    reconstruct_known::<false, false>(block, places, &mut b, 8);
+                }
+                assert_eq!(a, b, "{add} {block:?}");
+            }
+        };
+        for dc in -2048..2048 {
+            for last in 0..2 {
+                let mut block = [0; 64];
+                (block[0], block[63]) = (dc, last);
+                check(&block);
+            }
+        }
+        for round in 0..20_000 {
+            let mut block = [0; 64];
+            for _ in 0..1 + round % 7 {
+                let v = next();
+                block[(v & 3 | (v >> 2 & 3) << 3) as usize] = (v >> 16) as i16 >> [8, 5, 0][round % 3];
+            }
+            block[63] = (next() & 1) as i16;
+            check(&block);
         }
     }
 
