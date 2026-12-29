@@ -20,6 +20,14 @@
   2 % ahead (6 % behind before); these two search longer than the default. **It takes more time** than before, `medium` and `slow` about 13 to
   20 %, `slower` 5 to 10 %, `fast` 11 to 13 %, and still less than libx264: `medium` and `slow` 0.90–0.97 times as long on x86-64 with one
   thread, `slower` 0.90–0.99, and 0.62–0.71 on arm64.
+- **`libx264`: the translation of options into x264's parameters is written anew**, from x264's API, ffmpeg's documentation and the
+  parameter string x264 leaves in every stream; a test compares more than 300 command lines with ffmpeg 8, byte for byte. What was
+  different from ffmpeg and no longer is: `-cmp sad`; interlaced pictures are coded bottom field first unless marked otherwise (and
+  `-top` works); `-me_method` counts in a first pass, and of `-me_method` and `-motion-est` the later one; `x264opts` are not
+  undone by the first pass; the same parameter in `x264opts` / `x264-params` and as option (`crf`, `crf_max`, `maxrate` with
+  `bufsize`, aspect ratio); quoting in `x264-params`; sample aspect ratios with large terms; `-chroma_sample_location` is written
+  into the stream; `-rc_init_occupancy 0`; values out of range are refused; `-pass 2` with `-crf` or `-qp` is refused; `gray10le`.
+  The spellings with underscore (`-aq_mode`, `-psy_rd`, ...), which ffmpeg does not know, are gone.
 - `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
 
 ## 0.6.1 — 2026-12-29
