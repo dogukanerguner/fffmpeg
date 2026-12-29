@@ -69,9 +69,8 @@ const ROOM: usize = 1300;
 
 /// One stream.
 struct Track {
-    /// Buffers for the history, made all at once and used again and again. Hundreds of small blocks
-    /// that come and go between those of the pictures would keep the heap from using large ones
-    /// again (1.9 MB more in an hour).
+    /// Buffers for the history, made all at once and used again and again, not hundreds of small
+    /// blocks that come and go.
     spare: Vec<Vec<u8>>,
     ssrc: u32,
     rollover: Rollover,

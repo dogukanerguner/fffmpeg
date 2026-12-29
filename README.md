@@ -219,9 +219,10 @@ The protocol is implemented here, in Rust, from the published specifications; TL
   supported.
 * **Hours:** `scripts/soak.py` publishes 4 Mbit/s for two hours by RTMP, SRT, RTSP, HLS and WHIP on a runner of GitHub, once
   copied and once encoded with libx264, and starts the server again every 20 minutes (not for HLS). In December 2026 all of them
-  came back five times of five, sound and picture were never more than 33 ms apart, and the memory hardly grew after the
-  first half hour: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB), at most 0.6 MB more in an hour (SRT); the encoded
-  stream by WHIP took 1.4 and 2.0 MB more in an hour (two runs). In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
+  came back every time, sound and picture were never more than 33 ms apart, and the memory hardly grew once the heap had found its
+  size: 14 to 18 MB in all with `-c copy` (ffmpeg: 55 to 59 MB). SRT and WHIP, with 15 restarts in 140 minutes, ten of them in the first
+  20: from minute 25 on 0.02 MB more in an hour by SRT (copied and encoded), 0.03 to 0.3 MB by WHIP copied. The encoded stream by WHIP
+  still takes 1.8 to 1.9 MB more in an hour. In the encoded streams the clocks that begin anew (MPEG-TS after 26.5 hours, RTP,
   FLV after 49.7 days) were set so that they did on the way.
 * **Several outputs:** `-f tee`. Without `use_fifo=1` (or `reconnect=1`) in its brackets a slow server holds up
   the others, as in ffmpeg; `fifo_options=…` takes the options above.
