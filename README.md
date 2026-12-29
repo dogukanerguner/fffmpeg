@@ -887,6 +887,9 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   counts for raw video without filters.
 * `-debug_ts` prints ffmpeg's lines for the demuxer, decoder, filter output, encoder and muxer, without the latencies, the
   `pkt_dts` of a decoder and the second `filter ->` line; sound is decoded in larger pieces, so there are fewer lines for it.
+* **`-shortest`** ends the others where the shortest stream ends. ffmpeg lets through what an encoder with a long lookahead
+  still holds at that moment: 10 to 74 pictures too many with libx264, another number in every run, and none with
+  `-tune zerolatency` or `-shortest_buf_duration 30`, where both write the same.
 * **Several inputs** are read in step: what is ahead of the slowest stream of an output waits, so that packets lie in the
   order of their time in the file and little of them in memory. `-max_interleave_delta` (10 s) ends the wait for a stream only
   where it may really have nothing to say: its input delivers other streams that are so far ahead, or it is live.

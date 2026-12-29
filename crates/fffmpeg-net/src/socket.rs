@@ -454,7 +454,7 @@ pub fn open_tcp_input(url: &str, options: &Options) -> Result<Input> {
 
 /// `tcp://` output for [`fffmpeg_core::Output::create_with`].
 pub fn open_tcp_output(url: &str, options: &Options) -> Result<Output> {
-    Ok(Output::from_writer(Box::new(SocketWriter::new(open_tcp(url, options)?, url)), url))
+    Ok(Output::buffered(Box::new(SocketWriter::new(open_tcp(url, options)?, url)), 0, url))
 }
 
 /// `unix:` input.
@@ -475,7 +475,7 @@ pub fn open_unix_input(url: &str, options: &Options) -> Result<Input> {
 pub fn open_unix_output(url: &str, options: &Options) -> Result<Output> {
     #[cfg(unix)]
     {
-        Ok(Output::from_writer(Box::new(SocketWriter::new(open_unix(url, options)?, url)), url))
+        Ok(Output::buffered(Box::new(SocketWriter::new(open_unix(url, options)?, url)), 0, url))
     }
     #[cfg(not(unix))]
     {
@@ -487,7 +487,7 @@ pub fn open_unix_output(url: &str, options: &Options) -> Result<Output> {
 /// The sending half. Large writes (raw frames) go to the socket as they are; small ones
 /// (container headers, 188-byte transport packets) are gathered, and sent once
 /// [`WRITE_BUF`] bytes are waiting or the oldest of them has waited [`WRITE_LINGER`] when
-/// the next write arrives. A live stream is therefore delayed by at most one packet.
+/// the next write arrives, or when the caller says that nothing follows for now (`flush`).
 pub struct SocketWriter {
     sock: Socket,
     buf: Vec<u8>,
