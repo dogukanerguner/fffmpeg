@@ -4,6 +4,30 @@ pub mod mc;
 use crate::transform::DCT;
 use std::arch::x86_64::*;
 
+/// Factors of two rows of the transform of 32 for `madd`, by half the size `n` of a transform
+/// (2, 4, 8, 16), pair of its odd rows, and column.
+static FACTORS: [[[i32; 16]; 8]; 4] = {
+    let mut all = [[[0; 16]; 8]; 4];
+    let mut level = 0;
+    while level < 4 {
+        let n = 2 << level;
+        // (the odd rows of a smaller transform are `16 / n` apart in that of 32)
+        let unit = 16 / n;
+        let mut i = 0;
+        while i < n / 2 {
+            let mut k = 0;
+            while k < n {
+                let (a, b) = (DCT[(4 * i + 1) * unit][k], DCT[(4 * i + 3) * unit][k]);
+                all[level][i][k] = a as i32 & 0xffff | (b as i32) << 16;
+                k += 1;
+            }
+            i += 1;
+        }
+        level += 1;
+    }
+    all
+};
+
 /// One pass of the inverse transform of `N` (8, 16, 32) for the columns of `src` before
 /// `cols`, which are written as rows; no coefficient lies in rows from `reach` on.
 #[target_feature(enable = "avx2")]
@@ -39,12 +63,11 @@ pub fn dct_pass<const N: usize>(src: &[i16], cols: usize, reach: usize, shift: u
                 count += 1;
                 r += 4 * unit;
             }
+            let level = &FACTORS[n.trailing_zeros() as usize - 1];
             for k in 0..n {
                 let mut odd = _mm256_setzero_si256();
-                for (i, p) in pairs[..count].iter().enumerate() {
-                    let r = (4 * i + 1) * unit * (32 / N);
-                    let f = factors(DCT[r][k], DCT[r + 2 * unit * (32 / N)][k]);
-                    odd = _mm256_add_epi32(odd, _mm256_madd_epi16(*p, f));
+                for (p, f) in pairs[..count].iter().zip(level) {
+                    odd = _mm256_add_epi32(odd, _mm256_madd_epi16(*p, _mm256_set1_epi32(f[k & 15])));
                 }
                 let even = out[k];
                 out[k] = _mm256_add_epi32(even, odd);
