@@ -273,7 +273,7 @@ impl Chooser<'_> {
             Some((v, cost, search.rate(v)))
         };
         let mut best = Choice { intra: true, ..Default::default() };
-        let mut cost = flatness(block, pitch) + ((40 * price) >> 4);
+        let mut cost = u32::MAX;
         let bidirectional = self.job.pic.kind == 3;
         // (a macroblock that goes on like the last one may cost nothing)
         let extra = |dirs: u8| match (bidirectional, last) {
@@ -329,24 +329,30 @@ impl Chooser<'_> {
                 }
             }
         }
+        let own = (40 * price) >> 4;
+        if cost >= own && flatness(block, pitch) + own <= cost {
+            best = Choice { intra: true, ..Default::default() };
+        }
         best
     }
 }
 
 /// The differences from the mean of each 8x8 block: what an intra macroblock has to code.
+#[inline(always)]
 fn flatness(block: &[u8], pitch: usize) -> u32 {
     let mut total = 0;
-    for (by, bx) in [(0, 0), (0, 8), (8, 0), (8, 8)] {
-        let rows = || (by..by + 8).map(|y| &block[y * pitch + bx..][..8]);
-        let mean = (rows().flatten().map(|&v| u32::from(v)).sum::<u32>() + 32) >> 6;
-        total += rows().flatten().map(|&v| u32::from(v).abs_diff(mean)).sum::<u32>();
+    for half in [block, &block[pitch * 8..]] {
+        let (left, right) = crate::simd::sums_from(half, pitch, 0, 0);
+        let mean = |sum: u32| ((sum + 32) >> 6) as u8;
+        let (left, right) = crate::simd::sums_from(half, pitch, mean(left), mean(right));
+        total += left + right;
     }
     total
 }
 
 /// A block after the quantisation.
 struct Levels {
-    /// The coefficients, by columns.
+    /// The coefficients as [`dct::fdct`] gives them.
     coef: [[f32; 8]; 8],
     /// In the order of the scan; what [`Levels::set`] does not name is not valid.
     level: [i16; 64],
@@ -384,7 +390,7 @@ impl<'a> Coder<'a> {
         for (w, r) in recip.iter_mut().enumerate() {
             for n in 0..64 {
                 let place = usize::from(job.scan.place[n]);
-                r[place >> 3][place & 7] = 16.0 / (f32::from(job.scan.weight[w][n]) * scale as f32);
+                r[place >> 3][place & 7] = 16.0 * dct::scale(place) / (f32::from(job.scan.weight[w][n]) * scale as f32);
                 order[place] = n as u8;
             }
         }
@@ -634,7 +640,7 @@ impl<'a> Coder<'a> {
         if intra {
             let precision = self.job.pic.dc_precision;
             let step = (8 >> precision) as f32;
-            let dc = C::store(coef[0])[0];
+            let dc = C::store(coef[0])[0] * dct::scale(0);
             out.level[0] = (dc / step + 0.5).clamp(0.0, ((256 << precision) - 1) as f32) as i16;
             out.set |= 1;
         }
@@ -662,7 +668,8 @@ impl<'a> Coder<'a> {
             };
             let place = usize::from(self.job.scan.place[last]);
             let (coef, recip) = (l.coef[place >> 3][place & 7], recip[place >> 3][place & 7]);
-            let error = coef.abs() - (level as f32 + 0.5) / recip;
+            let scale = dct::scale(place);
+            let (coef, error) = (coef * scale, (coef.abs() - (level as f32 + 0.5) / recip) * scale);
             // (a block that stays empty also saves its end and a part of the pattern)
             if coef * coef - error * error > price * (bits + if first { 4 } else { 0 }) as f32 {
                 return;

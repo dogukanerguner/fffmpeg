@@ -313,31 +313,37 @@ mod arm {
     }
 }
 
-/// `cos((2 i + 1) k pi / 16) / 2`, the first row times `sqrt(1/2)`: the even rows with
-/// their first four columns and the odd ones, which the symmetry leaves.
-const FORWARD: [[f32; 4]; 8] = [
-    [0.353_553_4, 0.353_553_4, 0.353_553_4, 0.353_553_4],
-    [0.490_392_64, 0.415_734_8, 0.277_785_12, 0.097_545_16],
-    [0.461_939_77, 0.191_341_72, -0.191_341_72, -0.461_939_77],
-    [0.415_734_8, -0.097_545_16, -0.490_392_64, -0.277_785_12],
-    [0.353_553_4, -0.353_553_4, -0.353_553_4, 0.353_553_4],
-    [0.277_785_12, -0.490_392_64, 0.097_545_16, 0.415_734_8],
-    [0.191_341_72, -0.461_939_77, 0.461_939_77, -0.191_341_72],
-    [0.097_545_16, -0.277_785_12, 0.415_734_8, -0.490_392_64],
-];
+/// The factors by which [`fdct`] gives a coefficient too large, for the row and for the column:
+/// `sqrt(8)` times `cos(k pi / 16) * sqrt(2)` (without this for k = 0).
+const SCALES: [f32; 8] =
+    [2.828_427_1, 3.923_141, 3.695_518, 3.325_878_4, 2.828_427_1, 2.222_280_9, 1.530_733_7, 0.780_361_3];
 
+/// What a coefficient of [`fdct`] at `place` has to be multiplied with.
+pub(crate) fn scale(place: usize) -> f32 {
+    1.0 / (SCALES[place >> 3] * SCALES[place & 7])
+}
+
+/// One pass of the scaled transform of Arai, Agui and Nakajima (1988), over the first index.
 #[inline(always)]
 fn forward_pass<C: Cpu>(m: [C::F; 8]) -> [C::F; 8] {
     let sum = [C::add(m[0], m[7]), C::add(m[1], m[6]), C::add(m[2], m[5]), C::add(m[3], m[4])];
     let dif = [C::sub(m[0], m[7]), C::sub(m[1], m[6]), C::sub(m[2], m[5]), C::sub(m[3], m[4])];
-    let of = |from: &[C::F; 4], k: usize| {
-        let p = |i: usize| C::mul(from[i], C::splat(FORWARD[k][i]));
-        C::add(C::add(p(0), p(1)), C::add(p(2), p(3)))
-    };
-    [of(&sum, 0), of(&dif, 1), of(&sum, 2), of(&dif, 3), of(&sum, 4), of(&dif, 5), of(&sum, 6), of(&dif, 7)]
+    let times = |v, by: f32| C::mul(v, C::splat(by));
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let (a, b) = (C::add(sum[0], sum[3]), C::add(sum[1], sum[2]));
+    let d = C::sub(sum[0], sum[3]);
+    let c = times(C::add(C::sub(sum[1], sum[2]), d), half);
+    let (e, f, g) = (C::add(dif[3], dif[2]), C::add(dif[2], dif[1]), C::add(dif[1], dif[0]));
+    // cos(3 pi / 8), and it less and more than cos(pi / 8)
+    let turn = times(C::sub(e, g), 0.382_683_43);
+    let (e, g) = (C::add(times(e, 0.541_196_1), turn), C::add(times(g, 1.306_563), turn));
+    let f = times(f, half);
+    let (h, i) = (C::add(dif[0], f), C::sub(dif[0], f));
+    [C::add(a, b), C::add(h, g), C::add(d, c), C::sub(i, e), C::sub(a, b), C::add(i, e), C::sub(d, c), C::sub(h, g)]
 }
 
-/// The forward DCT of a block given by rows, stored by columns as everywhere here.
+/// The forward DCT of a block given by rows, stored by columns as everywhere here; every
+/// coefficient is `1 / scale` times too large.
 #[inline(always)]
 pub(crate) fn fdct<C: Cpu>(rows: [C::F; 8]) -> [C::F; 8] {
     forward_pass::<C>(C::transpose(forward_pass::<C>(rows)))
@@ -352,7 +358,7 @@ mod tests {
     fn forward<C: Cpu>(x: &[[i16; 8]; 8]) -> [f32; 64] {
         let rows = x.map(|r| C::load(&r.map(f32::from)));
         let c = fdct::<C>(rows).map(|c| C::store(c));
-        std::array::from_fn(|i| c[i >> 3][i & 7])
+        std::array::from_fn(|i| c[i >> 3][i & 7] * scale(i))
     }
 
     #[cfg(target_arch = "x86_64")]

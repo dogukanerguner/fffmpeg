@@ -102,6 +102,60 @@ pub(crate) use portable::*;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use x86::*;
 
+/// The absolute differences of 8 rows of 8 samples from `left`, and of the 8 beside from `right`.
+#[inline(always)]
+pub(crate) fn sums_from(a: &[u8], pitch: usize, left: u8, right: u8) -> (u32, u32) {
+    assert!(pitch < 1 << 24 && a.len() >= 7 * pitch + 16);
+    let (from, mut t) = (pair(left, right), nothing());
+    for y in 0..8 {
+        // SAFETY: `y` is below 8; the length is checked above.
+        t = differences(t, unsafe { load::<16>(a.as_ptr().add(y * pitch)) }, from);
+    }
+    halves(t)
+}
+
+/// [`sad`] of 16 rows or fewer at four places of `b` at once, without a limit.
+#[inline(always)]
+pub(crate) fn sad4(a: &[u8], pitch: usize, b: &[u8], at: [usize; 4], stride: usize, h: usize) -> [u32; 4] {
+    let far = pitch.max(stride) < 1 << 24 && (1..=16).contains(&h);
+    let last = at[0].max(at[1]).max(at[2]).max(at[3]);
+    assert!(far && a.len() >= (h - 1) * pitch + 16 && last <= b.len() && b.len() - last >= (h - 1) * stride + 16);
+    let mut t = [nothing(); 4];
+    for y in 0..h {
+        // SAFETY: `y` is below h; the lengths are checked above.
+        let own = unsafe { load::<16>(a.as_ptr().add(y * pitch)) };
+        for (t, at) in t.iter_mut().zip(at) {
+            // SAFETY: as above.
+            *t = differences(*t, own, unsafe { load::<16>(b.as_ptr().add(at + y * stride)) });
+        }
+    }
+    [total_of(t[0]), total_of(t[1]), total_of(t[2]), total_of(t[3])]
+}
+
+/// [`sad`] half a sample to the left, to the right, above and below of `at` in `b`.
+#[inline(always)]
+pub(crate) fn sad_around(a: &[u8], pitch: usize, b: &[u8], at: usize, stride: usize, h: usize) -> [u32; 4] {
+    let far = pitch.max(stride) < 1 << 24 && (1..=16).contains(&h);
+    let inside = at > stride && at <= b.len() && b.len() - at >= h * stride + 17;
+    assert!(far && a.len() >= (h - 1) * pitch + 16 && inside);
+    // SAFETY: from the row above `at` to the one below the block, and one sample to both sides;
+    // the lengths are checked above.
+    let row = |y: usize, x: usize| unsafe { load::<16>(b.as_ptr().add(at - stride - 1 + y * stride + x)) };
+    let mut t = [nothing(); 4];
+    let (mut above, mut own) = (row(0, 1), row(1, 1));
+    for y in 0..h {
+        // SAFETY: `y` is below h; the length is checked above.
+        let a = unsafe { load::<16>(a.as_ptr().add(y * pitch)) };
+        let below = row(y + 2, 1);
+        t[0] = differences(t[0], a, mean(row(y + 1, 0), own));
+        t[1] = differences(t[1], a, mean(own, row(y + 1, 2)));
+        t[2] = differences(t[2], a, mean(above, own));
+        t[3] = differences(t[3], a, mean(own, below));
+        (above, own) = (own, below);
+    }
+    [total_of(t[0]), total_of(t[1]), total_of(t[2]), total_of(t[3])]
+}
+
 #[cfg(target_arch = "aarch64")]
 mod arm {
     // SAFETY (of all blocks): NEON is there on every AArch64 processor; `load` and `store` ask
@@ -166,6 +220,18 @@ mod arm {
     #[inline(always)]
     pub(crate) fn differences(t: Total, a: Row, b: Row) -> Total {
         unsafe { (vabal_u8(t.0, vget_low_u8(a), vget_low_u8(b)), vabal_high_u8(t.1, a, b)) }
+    }
+
+    /// The sums over the first and the last eight columns.
+    #[inline(always)]
+    pub(crate) fn halves(t: Total) -> (u32, u32) {
+        unsafe { (vaddlvq_u16(t.0), vaddlvq_u16(t.1)) }
+    }
+
+    /// Eight times one value and eight times the other.
+    #[inline(always)]
+    pub(crate) fn pair(a: u8, b: u8) -> Row {
+        unsafe { vcombine_u8(vdup_n_u8(a), vdup_n_u8(b)) }
     }
 
     #[inline(always)]
@@ -333,6 +399,18 @@ mod x86 {
     #[inline(always)]
     pub(crate) fn differences(t: Total, a: Row, b: Row) -> Total {
         unsafe { _mm_add_epi32(t, _mm_sad_epu8(a, b)) }
+    }
+
+    /// The sums over the first and the last eight columns.
+    #[inline(always)]
+    pub(crate) fn halves(t: Total) -> (u32, u32) {
+        unsafe { (_mm_cvtsi128_si32(t) as u32, _mm_cvtsi128_si32(_mm_unpackhi_epi64(t, t)) as u32) }
+    }
+
+    /// Eight times one value and eight times the other.
+    #[inline(always)]
+    pub(crate) fn pair(a: u8, b: u8) -> Row {
+        unsafe { _mm_unpacklo_epi64(_mm_set1_epi8(a as i8), _mm_set1_epi8(b as i8)) }
     }
 
     #[inline(always)]
@@ -574,21 +652,32 @@ mod portable {
         std::array::from_fn(|i| ((a[i] + b[i] + 2) >> 2) as u8)
     }
 
-    pub(crate) type Total = u32;
+    pub(crate) type Total = (u32, u32);
 
     #[inline(always)]
     pub(crate) fn nothing() -> Total {
-        0
+        (0, 0)
     }
 
     #[inline(always)]
     pub(crate) fn differences(t: Total, a: Row, b: Row) -> Total {
-        t + a.iter().zip(&b).map(|(a, b)| u32::from(a.abs_diff(*b))).sum::<u32>()
+        let sum = |i: usize| (i..i + 8).map(|i| u32::from(a[i].abs_diff(b[i]))).sum::<u32>();
+        (t.0 + sum(0), t.1 + sum(8))
     }
 
     #[inline(always)]
     pub(crate) fn total_of(t: Total) -> u32 {
+        t.0 + t.1
+    }
+
+    #[inline(always)]
+    pub(crate) fn halves(t: Total) -> (u32, u32) {
         t
+    }
+
+    #[inline(always)]
+    pub(crate) fn pair(a: u8, b: u8) -> Row {
+        std::array::from_fn(|i| if i < 8 { a } else { b })
     }
 
     #[derive(Clone, Copy)]
