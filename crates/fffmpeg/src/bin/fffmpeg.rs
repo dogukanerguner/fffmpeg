@@ -493,6 +493,15 @@ fn resources() -> Option<(f64, f64, u64)> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    GLOBAL.start();
+    let code = transcode();
+    #[cfg(target_os = "macos")]
+    GLOBAL.report();
+    code
+}
+
+fn transcode() -> ExitCode {
     tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cl = match CommandLine::parse(&args) {
