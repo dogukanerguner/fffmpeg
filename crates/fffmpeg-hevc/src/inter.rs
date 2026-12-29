@@ -578,6 +578,12 @@ mod tests {
         predictions::<u8>(8);
         predictions::<u16>(8);
         predictions::<u16>(10);
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::arm::mc::NO_DOT.store(true, std::sync::atomic::Ordering::Relaxed);
+            predictions::<u8>(8);
+            crate::arm::mc::NO_DOT.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(target_arch = "x86_64")]
         {
             // (whichever kernels another test gets meanwhile, their results are the same)

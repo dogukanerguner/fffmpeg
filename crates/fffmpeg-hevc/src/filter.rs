@@ -513,6 +513,10 @@ pub fn edge_offset<P: Pixel>(d: &mut [P], v: &[P], a: &[P], b: &[P], offset: &[i
     let max = ((1 << bit_depth) - 1) as i16;
     let n = d.len();
     let (v, a, b) = (&v[..n], &a[..n], &b[..n]);
+    #[cfg(target_arch = "aarch64")]
+    if crate::arm::sao::edge(d, v, a, b, offset, bit_depth) {
+        return;
+    }
     for i in 0..n {
         let (x, a, b) = (v[i].wide(), a[i].wide(), b[i].wide());
         let k = (x > a) as i16 - (x < a) as i16 + (x > b) as i16 - (x < b) as i16;
@@ -530,6 +534,10 @@ pub fn band_offset<P: Pixel>(d: &mut [P], v: &[P], first: u8, offset: &[i16; 4],
     let max = ((1 << bit_depth) - 1) as i16;
     let n = d.len();
     let v = &v[..n];
+    #[cfg(target_arch = "aarch64")]
+    if crate::arm::sao::band(d, v, first, offset, bit_depth) {
+        return;
+    }
     for i in 0..n {
         let x = v[i].wide();
         let k = ((x >> (bit_depth - 5)) - first as i16) & 31;
@@ -602,6 +610,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn offsets<P: Pixel>(depth: u32) {
+        let mut seed = 3u32;
+        let mut any = move |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (seed >> 16) % n
+        };
+        let max = (1 << depth) - 1;
+        let largest = (1 << (depth.min(10) - 5)) - 1;
+        for round in 0..4000 {
+            let n = 1 + any(64) as usize;
+            // (some rows of samples near each other, at the ends of the range too)
+            let base = [0, max as u32 - 3, any(max as u32 - 3)][any(3) as usize];
+            let mut row = || -> Vec<P> { (0..n).map(|_| P::new((base + any(4)) as i32)).collect() };
+            let (v, a, b) = (row(), row(), row());
+            let offset: [i16; 4] =
+                std::array::from_fn(|_| (any(2 * largest + 1) as i16 - largest as i16) << (depth - depth.min(10)));
+            let first = any(32) as u8;
+            let (mut e, mut d) = (vec![P::default(); n], vec![P::default(); n]);
+            P::edge_offset(&mut e, &v, &a, &b, &offset, depth);
+            P::band_offset(&mut d, &v, first, &offset, depth);
+            for i in 0..n {
+                let (x, a, b) = (v[i].get(), a[i].get(), b[i].get());
+                let by = match (x - a).signum() + (x - b).signum() {
+                    -2 => offset[0],
+                    -1 => offset[1],
+                    1 => offset[2],
+                    2 => offset[3],
+                    _ => 0,
+                };
+                assert_eq!(e[i].get(), (x + by as i32).clamp(0, max), "round {round}: edge, {i} of {n}");
+                let band = (x >> (depth - 5)) - first as i32;
+                let by = offset.get((band & 31) as usize).copied().unwrap_or(0);
+                assert_eq!(d[i].get(), (x + by as i32).clamp(0, max), "round {round}: band, {i} of {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn sample_adaptive_offsets_follow_the_formula() {
+        offsets::<u8>(8);
+        offsets::<u16>(8);
+        offsets::<u16>(10);
+        offsets::<u16>(12);
     }
 
     fn compare<P: Pixel>(depth: u32) {

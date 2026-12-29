@@ -119,6 +119,10 @@ fn dct<const N: usize, const L: usize>(c: &mut [i16], tmp: &mut [i16], reach: us
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if N >= 8 {
+        return crate::arm::transform::both::<N>(c, tmp, reach, 20 - shift);
+    }
     pass::<N, L>(c, reach, reach, 7, tmp);
     pass::<N, L>(tmp, N, reach, shift, c);
 }
@@ -133,7 +137,11 @@ fn four(src: &[i16; 16], m: &[[i16; 4]; 4], shift: u32) -> [i16; 16] {
     {
         crate::x86::four(src, m, shift)
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::arm::transform::four(src, m, shift)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         let mut out = [0i16; 16];
         for n in 0..4 {
@@ -154,6 +162,9 @@ fn four(src: &[i16; 16], m: &[[i16; 4]; 4], shift: u32) -> [i16; 16] {
 /// Add rows of `n` residual samples to the prediction.
 #[inline(always)]
 fn add<P: Pixel, const L: usize>(dst: &mut [P], stride: usize, r: &[i16], n: usize, max: i16) {
+    #[cfg(target_arch = "aarch64")]
+    crate::arm::transform::add(dst, stride, r, n, max);
+    #[cfg(not(target_arch = "aarch64"))]
     for y in 0..n {
         let (d, r) = (&mut dst[y * stride..][..n], &r[y * n..][..n]);
         for (d, r) in d.chunks_exact_mut(L).zip(r.chunks_exact(L)) {
@@ -252,11 +263,18 @@ mod tests {
                     c[y * n + x] = (random() as i16) >> if big { 0 } else { 6 };
                 }
             }
-            let want: Vec<i32> = plain(&c, n, 10).iter().map(|r| (512 + r).clamp(0, 1023)).collect();
-            let mut d = vec![512u16; n * n];
-            let r = Residual { log2, kind: Transform::Dct, reach };
-            <u16 as crate::simd::Kernels>::add_residual(&mut d, n, &mut c, r, 10);
-            assert_eq!(d.iter().map(|v| *v as i32).collect::<Vec<_>>(), want, "{n}x{n}, reach {reach}");
+            fn check<P: Pixel>(c: &[i16; 2048], n: usize, reach: usize, depth: u32) {
+                let half = 1 << (depth - 1);
+                let want: Vec<i32> = plain(c, n, depth).iter().map(|r| (half + r).clamp(0, (1 << depth) - 1)).collect();
+                let mut d = vec![P::new(half); n * n];
+                let r = Residual { log2: n.ilog2(), kind: Transform::Dct, reach };
+                P::add_residual(&mut d, n, &mut c.clone(), r, depth);
+                let got: Vec<i32> = d.iter().map(|v| v.get()).collect();
+                assert_eq!(got, want, "{n}x{n}, reach {reach}, {depth} bits");
+            }
+            check::<u8>(&c, n, reach, 8);
+            check::<u16>(&c, n, reach, 10);
+            check::<u16>(&c, n, reach, 12);
         }
     }
 }
