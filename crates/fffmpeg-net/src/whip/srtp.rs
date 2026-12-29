@@ -83,6 +83,16 @@ fn nonce(salt: &[u8; 12], ssrc: [u8; 4], index: u64) -> aead::Nonce {
     aead::Nonce::assume_unique_for_key(b)
 }
 
+/// Length of the header of RTP with its list of sources and its extension.
+pub fn header(b: &[u8]) -> Option<usize> {
+    let mut n = HEADER + (b.first()? & 15) as usize * 4;
+    if b[0] & 0x10 != 0 {
+        let words = b.get(n + 2..n + 4)?;
+        n += 4 + u16::from_be_bytes([words[0], words[1]]) as usize * 4;
+    }
+    (n <= b.len()).then_some(n)
+}
+
 fn four(b: &[u8]) -> [u8; 4] {
     [b[0], b[1], b[2], b[3]]
 }
@@ -93,8 +103,9 @@ pub struct Context {
     reports: Keys,
     /// The number of the next report.
     next: u32,
-    /// Of the reports received: the highest number, and which of the 64 up to it were there.
-    seen: Option<(u32, u64)>,
+    /// Of the reports received, by their sender: the highest number, and which of the 64 up to it
+    /// were there.
+    seen: Vec<(u32, u32, u64)>,
 }
 
 /// How often the sequence number of a stream has begun anew.
@@ -115,10 +126,42 @@ impl Rollover {
     }
 }
 
+/// Which packets of a source have come.
+#[derive(Default)]
+pub struct Received {
+    /// The highest number, with the turns of its 16 bits.
+    highest: Option<u64>,
+    /// Which of the 128 up to it were there.
+    mask: u128,
+}
+
+impl Received {
+    /// 3.3.1: the whole number of a packet.
+    fn index(&self, seq: u16) -> u64 {
+        let Some(h) = self.highest else { return seq as u64 };
+        let ahead = seq.wrapping_sub(h as u16) as i16 as i64;
+        h.checked_add_signed(ahead).unwrap_or(seq as u64)
+    }
+
+    /// False: it was there before, or is too old to say.
+    fn is_new(&mut self, index: u64) -> bool {
+        let h = self.highest.unwrap_or(index);
+        if index > h || self.highest.is_none() {
+            self.mask = u32::try_from(index - h).ok().and_then(|n| self.mask.checked_shl(n)).unwrap_or(0) | 1;
+            self.highest = Some(index);
+            return true;
+        }
+        let bit = u32::try_from(h - index).ok().and_then(|n| 1u128.checked_shl(n)).unwrap_or(0);
+        let new = bit != 0 && self.mask & bit == 0;
+        self.mask |= bit;
+        new
+    }
+}
+
 impl Context {
     pub fn new(profile: SrtpProfile, key: &[u8; 16], salt: &[u8]) -> Context {
         let keys = |first| Keys::new(profile, key, salt, first);
-        Context { media: keys(0), reports: keys(3), next: 1, seen: None }
+        Context { media: keys(0), reports: keys(3), next: 1, seen: Vec::new() }
     }
 
     /// Both directions from what DTLS has agreed on: what we send, what we receive.
@@ -138,29 +181,54 @@ impl Context {
         Some(if client { (c, s) } else { (s, c) })
     }
 
-    /// Protect a packet that has a header without lists or extensions, as ours do.
+    /// Protect a packet, whose header stays readable.
     pub fn protect(&self, packet: &mut Vec<u8>, rollover: &mut Rollover) {
-        if packet.len() < HEADER {
-            return;
-        }
+        let Some(header) = header(packet) else { return };
         let index = rollover.index(u16::from_be_bytes([packet[2], packet[3]]));
         let ssrc = four(&packet[8..]);
         match &self.media {
             Keys::Cm { cipher, salt, auth } => {
-                keystream(cipher, counter(salt, ssrc, index), &mut packet[HEADER..]);
+                keystream(cipher, counter(salt, ssrc, index), &mut packet[header..]);
                 let mut mac = hmac::Context::with_key(auth);
                 mac.update(packet);
                 mac.update(&((index >> 16) as u32).to_be_bytes());
                 packet.extend_from_slice(&mac.sign().as_ref()[..SHA1_TAG]);
             }
             Keys::Gcm { cipher, salt } => {
-                let (head, body) = packet.split_at_mut(HEADER);
+                let (head, body) = packet.split_at_mut(header);
                 let aad = aead::Aad::from(&head[..]);
                 if let Ok(tag) = cipher.seal_in_place_separate_tag(nonce(salt, ssrc, index), aad, body) {
                     packet.extend_from_slice(tag.as_ref());
                 }
             }
         }
+    }
+
+    /// The packet as it was before its protection. `None`: not from the peer, damaged, or
+    /// received before.
+    pub fn open(&self, packet: &[u8], seen: &mut Received) -> Option<Vec<u8>> {
+        let start = header(packet)?;
+        let index = seen.index(u16::from_be_bytes([packet[2], packet[3]]));
+        let ssrc = four(&packet[8..]);
+        let out = match &self.media {
+            Keys::Cm { cipher, salt, auth } => {
+                let (signed, tag) = packet.split_at_checked(packet.len().checked_sub(SHA1_TAG)?)?;
+                let mut mac = hmac::Context::with_key(auth);
+                mac.update(signed);
+                mac.update(&((index >> 16) as u32).to_be_bytes());
+                same(&mac.sign().as_ref()[..SHA1_TAG], tag).then_some(())?;
+                let mut out = signed.to_vec();
+                keystream(cipher, counter(salt, ssrc, index), out.get_mut(start..)?);
+                out
+            }
+            Keys::Gcm { cipher, salt } => {
+                let (head, body) = packet.split_at(start);
+                let mut body = body.to_vec();
+                let plain = cipher.open_in_place(nonce(salt, ssrc, index), aead::Aad::from(head), &mut body).ok()?;
+                [head, plain].concat()
+            }
+        };
+        seen.is_new(index).then_some(out)
     }
 
     pub fn protect_report(&mut self, report: &mut Vec<u8>) {
@@ -223,13 +291,18 @@ impl Context {
                 (number, [head, plain].concat())
             }
         };
-        self.is_new(word & !ENCRYPTED).then_some(out)
+        self.is_new(u32::from_be_bytes(ssrc), word & !ENCRYPTED).then_some(out)
     }
 
-    /// 3.3.2. (One list for all senders of reports: the numbers are counted per connection.)
-    fn is_new(&mut self, index: u32) -> bool {
-        let Some((high, mask)) = &mut self.seen else {
-            self.seen = Some((index, 1));
+    /// 3.3.2. Every sender counts for itself (3.2.3), and one server can be several: pion reports
+    /// arrivals, losses and wishes for key pictures under different names.
+    fn is_new(&mut self, sender: u32, index: u32) -> bool {
+        let Some((_, high, mask)) = self.seen.iter_mut().find(|s| s.0 == sender) else {
+            // (only the peer gets this far; a list without end it does not get)
+            if self.seen.len() >= 64 {
+                self.seen.remove(0);
+            }
+            self.seen.push((sender, index, 1));
             return true;
         };
         if index > *high {
@@ -296,7 +369,7 @@ mod tests {
     fn gcm() -> Context {
         // (the vectors give the keys of the session, not those they are made from)
         let keys = || Keys::gcm(&array("000102030405060708090a0b0c0d0e0f"), array("51756964 2070726f 2071756f"));
-        Context { media: keys(), reports: keys(), next: 0x5d4, seen: None }
+        Context { media: keys(), reports: keys(), next: 0x5d4, seen: Vec::new() }
     }
 
     /// RFC 7714, 16.1.1 and 17.1.
@@ -349,7 +422,43 @@ mod tests {
                 assert_eq!(from.open_report(&all[50][..n]), None);
             }
             assert!(from.open_report(&all[50]).is_some());
+            // another sender, whose numbers are behind
+            let (mut late, mut other) = (Context::pair(profile, &material, true).unwrap().0, report.clone());
+            other[4] ^= 1;
+            let want = other.clone();
+            late.protect_report(&mut other);
+            assert_eq!((from.open_report(&other), from.open_report(&other)), (Some(want), None));
             assert!(Context::pair(profile, &material[..50], true).is_none());
+        }
+        for profile in [SrtpProfile::AES128_CM_SHA1_80, SrtpProfile::AEAD_AES_128_GCM] {
+            // packets, over the end of their numbers, some with an extension
+            let (to, _) = Context::pair(profile, &material, true).unwrap();
+            let (_, from) = Context::pair(profile, &material, false).unwrap();
+            let (mut count, mut seen) = (Rollover::default(), Received::default());
+            let plain = |i: u16| match i % 2 {
+                0 => [&[0x80, 96][..], &i.to_be_bytes(), &[7; 8], &[i as u8; 40]].concat(),
+                _ => [&[0x90, 96][..], &i.to_be_bytes(), &[7; 8], &[0xbe, 0xde, 0, 1, 1, 2, 3, 4], &[9; 40]].concat(),
+            };
+            let all: Vec<Vec<u8>> = (0..200u16)
+                .map(|i| {
+                    let mut p = plain(65_500u16.wrapping_add(i));
+                    to.protect(&mut p, &mut count);
+                    p
+                })
+                .collect();
+            for (i, ok) in
+                [(0, true), (2, true), (1, true), (1, false), (40, true), (30, true), (190, true), (50, false)]
+            {
+                let want = plain(65_500u16.wrapping_add(i as u16));
+                assert_eq!(from.open(&all[i], &mut seen), ok.then_some(want), "{profile:?} {i}");
+            }
+            for n in 0..all[191].len() {
+                let mut bad = all[191].clone();
+                bad[n] ^= 1;
+                assert_eq!(from.open(&bad, &mut seen), None);
+                assert_eq!(from.open(&all[191][..n], &mut seen), None);
+            }
+            assert!(from.open(&all[191], &mut seen).is_some());
         }
         assert!(Context::pair(SrtpProfile::AEAD_AES_256_GCM, &[0; 88], true).is_none());
     }

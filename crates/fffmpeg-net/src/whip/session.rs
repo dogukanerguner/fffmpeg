@@ -2,10 +2,13 @@
 //! without a clock: ICE finds the way, DTLS agrees on keys, then SRTP goes out and the
 //! server's wishes come in.
 use super::ice::{Ice, Login, Out};
-use super::srtp::{Context, Rollover};
+use super::rate::{self, Rate};
+use super::receive::Receiver;
+use super::srtp::{self, Context, Rollover};
 use super::{cert, crypto};
 use crate::log::verbose;
 use dimpl::{Config, Dtls, DtlsCertificate, Output, SrtpProfile};
+use fffmpeg_core::rate_wish;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +22,8 @@ const KEY_PAUSE: Duration = Duration::from_secs(1);
 /// Neither is a packet sent again, however many reports miss it.
 const REPEAT_PAUSE: Duration = Duration::from_millis(15);
 
+/// Nor more often than this.
+const MOST_REPEATS: u32 = 5;
 /// Copies of it are this far apart, because losses come in groups.
 const COPY_PAUSE: Duration = Duration::from_millis(5);
 
@@ -33,10 +38,29 @@ pub struct Ends {
     pub client: bool,
 }
 
+/// What the server has agreed to for a stream, by its source.
+#[derive(Clone, Copy, Default)]
+pub struct Extras {
+    pub ssrc: u32,
+    /// Payload type and source of what is sent again (RFC 4588).
+    pub again: Option<(u8, u32)>,
+    /// The extensions of the header: a number, and the time at which it is sent.
+    pub numbers: Option<u8>,
+    pub time: Option<u8>,
+}
+
+/// So many bytes at most are added to a packet by all of these.
+pub const EXTRAS: usize = 14;
+
 struct Sent {
     seq: u16,
+    /// As it was sent.
     data: Vec<u8>,
+    /// As it came, if it can be sent again in a stream of its own.
+    plain: Option<Vec<u8>>,
     again: Option<Instant>,
+    /// How often that was.
+    times: u32,
 }
 
 /// One stream.
@@ -44,6 +68,14 @@ struct Track {
     ssrc: u32,
     rollover: Rollover,
     history: VecDeque<Sent>,
+    extras: Extras,
+    /// The number of the next packet of the stream of repetitions, and that one's counter.
+    next: u16,
+    again: Rollover,
+    /// Packets that went out in it, and those of them that were asked for once more.
+    by_other: (u32, u32),
+    /// The server asks for everything again that comes there.
+    is_deaf: bool,
 }
 
 /// What goes out and what of it is lost, second by second.
@@ -104,6 +136,16 @@ pub struct Session {
     asked: bool,
     last_key: Option<Instant>,
     pub resent: u64,
+    extras: Vec<Extras>,
+    /// If we are the ones who watch.
+    receiver: Option<Receiver>,
+    rate: Rate,
+    /// Whether the server says anything about it.
+    is_told: bool,
+    /// The encoder's end, and what it was told last.
+    wish: Arc<rate_wish::Shared>,
+    said: u64,
+    begun: Instant,
     buf: Vec<u8>,
     #[cfg(test)]
     pub material: Vec<u8>,
@@ -121,7 +163,51 @@ impl Session {
     }
 }
 
+/// `packet` with the extensions that the server wants (RFC 8285, the short form).
+fn extend(packet: &[u8], e: &Extras, rate: &mut Rate, time: Duration, now: Instant) -> Vec<u8> {
+    let mut data = Vec::with_capacity(packet.len() + EXTRAS + srtp::OVERHEAD);
+    data.extend_from_slice(&packet[..12]);
+    if e.numbers.is_some() || e.time.is_some() {
+        data[0] |= 0x10;
+        let mut list = Vec::with_capacity(8);
+        if let Some(id) = e.numbers {
+            let n = rate.sent(packet.len() + 28 + 12 + srtp::OVERHEAD, now).to_be_bytes();
+            list.extend([id << 4 | 1, n[0], n[1]]);
+        }
+        if let Some(id) = e.time {
+            // seconds, of which 18 bits are the part behind the point
+            let t = ((time.as_micros() << 18) / 1_000_000) as u32;
+            let [_, a, b, c] = t.to_be_bytes();
+            list.extend([id << 4 | 2, a, b, c]);
+        }
+        list.resize(list.len().next_multiple_of(4), 0);
+        data.extend([0xbe, 0xde, 0, (list.len() / 4) as u8]);
+        data.extend(list);
+    }
+    data.extend_from_slice(&packet[12..]);
+    data
+}
+
 impl Session {
+    /// What the answer of the server has brought.
+    pub fn agree(&mut self, extras: Vec<Extras>) {
+        self.extras = extras;
+    }
+
+    /// The encoder that can make fewer bits.
+    pub fn follow(&mut self, wish: Arc<rate_wish::Shared>) {
+        self.wish = wish;
+    }
+
+    pub fn receive(&mut self, r: Receiver) {
+        self.receiver = Some(r);
+    }
+
+    /// Packets that came only after they were asked for.
+    pub fn repaired(&self) -> u64 {
+        self.receiver.as_ref().map_or(0, |r| r.repaired)
+    }
+
     /// `keep`: so many packets of each stream can be sent again.
     pub fn new(
         ends: Ends,
@@ -165,6 +251,13 @@ impl Session {
             asked: false,
             last_key: None,
             resent: 0,
+            extras: Vec::new(),
+            receiver: None,
+            rate: Rate::new(now),
+            is_told: false,
+            wish: Arc::default(),
+            said: 0,
+            begun: now,
             buf: vec![0; 4096],
             #[cfg(test)]
             material: Vec::new(),
@@ -183,6 +276,8 @@ impl Session {
 
     fn fail(&mut self, why: impl Into<String>) {
         self.failed.get_or_insert(why.into());
+        // (whoever reads from it sees the end)
+        self.receiver = None;
     }
 
     /// What has not come about yet.
@@ -215,7 +310,20 @@ impl Session {
             Some(128..=191) if data.get(1).is_some_and(|t| (192..=223).contains(t)) => {
                 let Some((_, theirs)) = &mut self.keys else { return };
                 if let Some(report) = theirs.open_report(data) {
+                    if let Some(r) = &mut self.receiver {
+                        r.report(&report);
+                    }
                     self.report(&report, now, out);
+                }
+            }
+            Some(128..=191) if data.len() >= 12 => {
+                let (Some((_, theirs)), Some(r)) = (&self.keys, &mut self.receiver) else { return };
+                let ssrc = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
+                let known = r.seen.len();
+                match r.seen(ssrc).and_then(|seen| theirs.open(data, seen)) {
+                    Some(p) => r.packet(p, now),
+                    // (a source that nobody has vouched for does not count)
+                    None => r.seen.truncate(known),
                 }
             }
             _ => {}
@@ -239,6 +347,10 @@ impl Session {
         }
         self.ice.poll(now, out);
         self.traffic.poll(now);
+        self.ask_for_less();
+        for r in self.receiver.as_mut().map(|r| r.wishes(now)).unwrap_or_default() {
+            self.send(true, &r, now, out);
+        }
         while self.later.front().is_some_and(|(due, ..)| *due <= now) {
             out.extend(self.later.pop_front().map(|(_, to, data)| (to, data)));
         }
@@ -301,29 +413,41 @@ impl Session {
     }
 
     /// `packet`: RTP, or a report of ours.
-    pub fn send(&mut self, is_report: bool, packet: &[u8], out: &mut Out) {
+    pub fn send(&mut self, is_report: bool, packet: &[u8], now: Instant, out: &mut Out) {
         let (Some((ours, _)), Some(to)) = (&mut self.keys, self.ice.chosen()) else { return };
         if !self.trusted || self.failed.is_some() || packet.len() < 12 {
             return;
         }
-        let mut data = Vec::with_capacity(packet.len() + super::srtp::OVERHEAD);
-        data.extend_from_slice(packet);
         if is_report {
+            let mut data = Vec::with_capacity(packet.len() + srtp::OVERHEAD);
+            data.extend_from_slice(packet);
             ours.protect_report(&mut data);
             out.push((to, data));
             return;
         }
         let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
         let i = self.tracks.iter().position(|t| t.ssrc == ssrc).unwrap_or_else(|| {
-            self.tracks.push(Track { ssrc, rollover: Rollover::default(), history: VecDeque::new() });
+            self.tracks.push(Track {
+                ssrc,
+                rollover: Rollover::default(),
+                history: VecDeque::new(),
+                extras: self.extras.iter().find(|e| e.ssrc == ssrc).copied().unwrap_or_default(),
+                next: u16::from_be_bytes(super::ice::random()) >> 1,
+                again: Rollover::default(),
+                by_other: (0, 0),
+                is_deaf: false,
+            });
             self.tracks.len() - 1
         });
         let t = &mut self.tracks[i];
+        let mut data = extend(packet, &t.extras, &mut self.rate, now.saturating_duration_since(self.begun), now);
         ours.protect(&mut data, &mut t.rollover);
         if t.history.len() >= self.keep {
             t.history.pop_front();
         }
-        t.history.push_back(Sent { seq: u16::from_be_bytes([packet[2], packet[3]]), data: data.clone(), again: None });
+        let plain = t.extras.again.map(|_| packet.to_vec());
+        let seq = u16::from_be_bytes([packet[2], packet[3]]);
+        t.history.push_back(Sent { seq, data: data.clone(), plain, again: None, times: 0 });
         out.push((to, data));
         self.traffic.sent += 1;
     }
@@ -361,6 +485,17 @@ impl Session {
                         }
                     }
                 }
+                (205, 15) if one.len() >= 20 => {
+                    if let Some(a) = rate::Arrivals::parse(&one[12..]) {
+                        self.is_told = true;
+                        self.rate.arrivals(&a, now);
+                    }
+                }
+                (206, 15) if one.len() >= 20 && !self.is_told => {
+                    if let Some(bits) = rate::remb(&one[12..]) {
+                        self.rate.told(bits, now);
+                    }
+                }
                 // PLI, FIR
                 (206, 1 | 4) => self.asked = true,
                 _ => {}
@@ -374,14 +509,76 @@ impl Session {
         // (they are there without a gap)
         let Some(first) = t.history.front() else { return };
         let Some(p) = t.history.get_mut(seq.wrapping_sub(first.seq) as usize) else { return };
-        if p.again.is_none_or(|a| now.saturating_duration_since(a) >= REPEAT_PAUSE) {
-            self.traffic.lost += p.again.is_none() as u32;
-            p.again = Some(now);
-            self.resent += 1;
+        if p.again.is_some_and(|a| now.saturating_duration_since(a) < REPEAT_PAUSE) || p.times >= MOST_REPEATS {
+            return;
+        }
+        self.traffic.lost += p.again.is_none() as u32;
+        (p.again, p.times) = (Some(now), p.times + 1);
+        self.resent += 1;
+        // Some servers (pion) do not notice what comes in the other stream when they make their lists.
+        // They ask again, and then get it in the first one, by which it is off the list; after a few
+        // of these all goes there at once.
+        let is_second = p.plain.is_some() && p.times > 1 && !t.is_deaf;
+        let copies = if is_second || self.rate.is_tight() { 1 } else { self.traffic.copies() };
+        match p.times {
+            _ if t.is_deaf || p.plain.is_none() => {}
+            1 => t.by_other.0 += 1,
+            2 => t.by_other.1 += 1,
+            _ => {}
+        }
+        t.is_deaf |= t.by_other.1 >= 10 && t.by_other.1 * 2 > t.by_other.0;
+        let again = t.extras.again.filter(|_| p.times == 1 && !t.is_deaf);
+        let (Some((payload, ssrc)), Some(plain)) = (again, &p.plain) else {
+            self.rate.sent_again(p.data.len() * copies as usize);
             out.push((to, p.data.clone()));
-            for i in 1..self.traffic.copies() {
+            for i in 1..copies {
                 self.later.push_back((now + COPY_PAUSE * i, to, p.data.clone()));
             }
+            return;
+        };
+        let Some((ours, _)) = &self.keys else { return };
+        // RFC 4588, 4: the old number is in front of the contents
+        let mut packet = plain.clone();
+        packet.splice(12..12, seq.to_be_bytes());
+        packet[1] = packet[1] & 0x80 | payload;
+        packet[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        for i in 0..copies {
+            let due = now + COPY_PAUSE * i;
+            packet[2..4].copy_from_slice(&t.next.to_be_bytes());
+            t.next = t.next.wrapping_add(1);
+            let mut data = extend(&packet, &t.extras, &mut self.rate, due.saturating_duration_since(self.begun), due);
+            ours.protect(&mut data, &mut t.again);
+            match i {
+                0 => out.push((to, data)),
+                _ => self.later.push_back((due, to, data)),
+            }
+        }
+    }
+
+    /// Tell the encoder what the network can take.
+    fn ask_for_less(&mut self) {
+        let full = self.wish.full.load(Ordering::Relaxed);
+        // (what else goes out: sound and repetitions)
+        let limit = self.rate.limit().map(|l| (l / (1.03 + self.traffic.share)).max(64_000.0) as u64);
+        let say = match limit {
+            Some(l) if full > 0 && l >= full + full / 4 => {
+                self.rate.release();
+                0
+            }
+            l => l.unwrap_or(0),
+        };
+        if say == self.said {
+            return;
+        }
+        self.wish.limit.store(say, Ordering::Relaxed);
+        // (one line for each real change)
+        if say == 0 || self.said == 0 || say.abs_diff(self.said) * 5 > self.said {
+            let who = if full > 0 { "the encoder goes along" } else { "nobody can make fewer bits here" };
+            match say {
+                0 => verbose!("whip: the network takes everything again"),
+                n => verbose!("whip: the network takes about {} kbit/s; {who}", n / 1000),
+            }
+            self.said = say;
         }
     }
 
@@ -396,6 +593,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use super::super::srtp::Received;
     use super::*;
 
     struct Side {
@@ -512,7 +710,7 @@ mod tests {
             run(&mut a, &mut b, &mut now, 1000, &mut || false);
             assert!(!a.s.is_ready() && a.s.failure().unwrap().contains("certificate"));
             let mut out = Out::new();
-            a.s.send(false, &[0x80; 100], &mut out);
+            a.s.send(false, &[0x80; 100], now, &mut out);
             assert!(out.is_empty(), "nothing goes to a stranger");
         }
     }
@@ -525,7 +723,7 @@ mod tests {
             |seq: u16| [&[0x80, 106][..], &seq.to_be_bytes(), &[0, 0, 0, 1, 0, 0, 0, 7], &[seq as u8; 50]].concat();
         let mut sent = Out::new();
         // over the end of the numbers
-        (0..100u16).for_each(|i| a.s.send(false, &packet(65_500u16.wrapping_add(i)), &mut sent));
+        (0..100u16).for_each(|i| a.s.send(false, &packet(65_500u16.wrapping_add(i)), now, &mut sent));
         assert_eq!((sent.len(), sent[0].0, sent[0].1.len()), (100, b.at, 62 + 16));
         // lost: 65535 and 2; 65500 is too long ago, 200 was never there
         let mut nack = vec![0x81, 205, 0, 5, 0, 0, 0, 1, 0, 0, 0, 7];
@@ -536,7 +734,7 @@ mod tests {
         let both = [&nack[..], &pli].concat();
         let ask = |b: &mut Side, a: &mut Side, now| {
             let (mut out, mut back) = (Out::new(), Out::new());
-            b.s.send(true, &both, &mut out);
+            b.s.send(true, &both, now, &mut out);
             a.s.input(b.at, &out[0].1, now, &mut back);
             back.retain(|(_, d)| d[0] >= 128);
             back
@@ -568,6 +766,67 @@ mod tests {
             a.s.input(b.at, d, now, &mut Out::new());
         }
         assert_eq!(a.s.failure(), Some("the server closed the connection"));
+    }
+
+    #[test]
+    fn repetitions_in_a_stream_of_their_own() {
+        let (mut a, mut b, mut now) = two(false, false);
+        let wish = Arc::new(rate_wish::Shared::default());
+        wish.full.store(4_000_000, Ordering::Relaxed);
+        let extras = Extras { ssrc: 7, again: Some((107, 9)), numbers: Some(3), time: Some(2) };
+        a.s.agree(vec![extras]);
+        a.s.follow(wish.clone());
+        run(&mut a, &mut b, &mut now, 1000, &mut || false);
+        let theirs = |b: &Side, d: &[u8]| b.s.keys.as_ref().unwrap().1.open(d, &mut Received::default());
+        let ask = |b: &mut Side, a: &mut Side, now, report: &[u8]| {
+            let (mut out, mut back) = (Out::new(), Out::new());
+            b.s.send(true, report, now, &mut out);
+            a.s.input(b.at, &out[0].1, now, &mut back);
+            back.retain(|(_, d)| d[0] >= 128);
+            back
+        };
+        let mut sent = Out::new();
+        for i in 0..200u8 {
+            let packet = [&[0x80, 0x80 | 106, 0, i, 0, 0, 0, 1, 0, 0, 0, 7][..], &[i; 50]].concat();
+            a.s.send(false, &packet, now, &mut sent);
+        }
+        let plain = theirs(&b, &sent[5].1).unwrap();
+        assert_eq!((plain.len(), &plain[12..20]), (62 + 12, &[0xbe, 0xde, 0, 2, 0x31, 0, 5, 0x22][..]));
+        assert_eq!((plain[23], &plain[24..]), (0, &[5; 50][..]));
+        let nack = [0x81, 205, 0, 3, 0, 0, 0, 1, 0, 0, 0, 7, 0, 150, 0, 0];
+        for round in 0..10 {
+            let back = ask(&mut b, &mut a, now, &nack);
+            now += REPEAT_PAUSE;
+            if round >= MOST_REPEATS {
+                assert!(back.is_empty(), "it is enough");
+                continue;
+            }
+            let d = &back[0].1;
+            if round > 0 {
+                assert_eq!((back.len(), d), (1, &sent[150].1), "who asks again gets the packet itself");
+                continue;
+            }
+            let plain = theirs(&b, d).unwrap();
+            assert_eq!((plain[1], &plain[4..12]), (0x80 | 107, &[0, 0, 0, 1, 0, 0, 0, 9][..]));
+            assert_eq!(&plain[24..], [&[0, 150][..], &[150; 50]].concat());
+        }
+        // half of them did not arrive: the encoder is told
+        now += Duration::from_secs(1);
+        let report = |first: u8, time: u8| {
+            let mut r = vec![0x8f, 205, 0, 6, 0, 0, 0, 1, 0, 0, 0, 7, 0, first, 0, 28, 0, 0, time, 0];
+            r.extend([0xaa, 0xaa, 0xaa, 0xaa]);
+            r.extend([4; 14]);
+            r.extend([0, 0]);
+            r[3] = (r.len() / 4 - 1) as u8;
+            r
+        };
+        for i in 0..7 {
+            ask(&mut b, &mut a, now, &report(i * 28, 100 + i * 6));
+            now += Duration::from_millis(400);
+        }
+        a.s.poll(now, &mut Out::new());
+        let limit = wish.limit.load(Ordering::Relaxed);
+        assert!((64_000..1_000_000).contains(&limit), "{limit}");
     }
 
     #[test]

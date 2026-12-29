@@ -15,6 +15,7 @@ use crate::state::*;
 use crate::transform::quant_tables;
 use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::h26x::AvcConfig;
+use fffmpeg_core::rate_wish::RateWish;
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, Decoder, Encoder, EncoderConfig, Error, Frame, Packet, PixelFormat, Rational,
     Result, VideoFrame,
@@ -157,6 +158,8 @@ pub struct H264Encoder {
     verifier: Option<Verifier>,
     threads: Option<Arc<par::Pool>>,
     rc: RateCtl,
+    /// The network may want fewer bits.
+    wish: RateWish,
     /// `-force_key_frames`.
     forced: ForcedKeys,
     /// The look-ahead estimates costs (needed by some of the enabled tools).
@@ -282,6 +285,7 @@ impl H264Encoder {
         } else {
             None
         };
+        let wish = RateWish::new(&cfg.options, rc.full_rate());
         let use_est = p.scenecut > 0 || (p.b_adapt && p.bframes > 0) || !matches!(p.rc, RateControl::Cqp(_));
         let look_stage = if nthreads >= 3 && !p.zerolatency {
             Some(
@@ -307,6 +311,7 @@ impl H264Encoder {
             last: Default::default(),
             look_stage,
             rc,
+            wish,
             arriving: VecDeque::new(),
             decider: Arc::new(std::sync::Mutex::new(decider)),
             decide_stage,
@@ -507,6 +512,9 @@ impl H264Encoder {
 
     /// Code a decided anchor and the B pictures before it.
     fn encode_group(&mut self, g: Group) -> Result<()> {
+        if let Some(part) = self.wish.changed() {
+            self.rc.set_rate(part);
+        }
         if let Some((plan, to_key)) = g.plan {
             self.rc.set_plan(plan, to_key);
         }

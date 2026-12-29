@@ -52,6 +52,12 @@
 - RTSP publishing: with B pictures the sound was late at servers that go by the arrival of packets (MediaMTX); pictures now leave with
   the sound of their time.
 - WHIP: when the server reports losses, packets are sent again more than once and key pictures no longer leave in one burst.
+- **WHIP: when the network has less room, the encoder makes fewer bits** (libx264, libfffh264, VideoToolbox), and goes up again
+  afterwards. `-whip_flags rtx` sends lost packets again in a stream of their own.
+- **`-f whep -i https://server/live/whep`** watches a stream of a WebRTC server.
+- FLV and RTMP input: streams that run for longer than 49.7 days, or 24.9 days when ffmpeg sends them, go on in the right order
+  where their times begin anew; before, everything after that point was squeezed together.
+- `-rtp_timestamp` for `rtp://`, RTSP and WHIP outputs: the RTP time at the beginning.
 - `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
 - `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
   way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.

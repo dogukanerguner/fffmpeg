@@ -148,6 +148,8 @@ pub struct RateCtl {
     filler: bool,
     max_rate: f64,
     pub fill: f64,
+    /// Bitrate, largest rate and buffer of the options.
+    full: [f64; 3],
     pred: [f64; 3],
     /// Bits by unit of [`Rows`], per picture type.
     unit: [f64; 3],
@@ -207,10 +209,41 @@ impl RateCtl {
             filler: p.filler && vbv,
             max_rate: p.vbv_maxrate as f64,
             fill: p.vbv_bufsize as f64 * p.vbv_init.max(p.vbv_maxrate as f64 / fps / p.vbv_bufsize.max(1) as f64),
+            full: [bitrate, p.vbv_maxrate as f64, p.vbv_bufsize as f64],
             pred: PRED_INIT,
             unit: [1.0; 3],
             last_cost: [0; 3],
             last_qp: 26.0,
+        }
+    }
+
+    /// The rate that can be changed while it runs, 0 if there is none.
+    pub fn full_rate(&self) -> u64 {
+        match self.mode {
+            _ if self.passes.is_some() || self.filler => 0,
+            RateControl::Abr(_) => self.full[0] as u64,
+            _ if self.vbv => self.full[1] as u64,
+            _ => 0,
+        }
+    }
+
+    /// Go on with this part of it.
+    pub fn set_rate(&mut self, part: f64) {
+        let [rate, most, buffer] = self.full.map(|v| v * part);
+        if self.bitrate > 0.0 {
+            // As if it had been so from the beginning: the next picture is coarser at once, and
+            // nothing has to be made up for.
+            let step = rate / self.bitrate;
+            self.bitrate = rate;
+            self.wanted_window *= step;
+            self.total_bits = (self.total_bits - self.wanted_bits) * step;
+            self.wanted_bits = 0.0;
+        }
+        if self.vbv {
+            // (no smaller than one picture)
+            let buffer = buffer.max(most / self.fps);
+            self.fill *= buffer / self.buf_size;
+            (self.max_rate, self.buf_size) = (most, buffer);
         }
     }
 

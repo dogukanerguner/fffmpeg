@@ -181,10 +181,39 @@ struct FlvDemuxer {
     queue: VecDeque<Packet>,
     meta: Option<Amf>,
     duration_us: Option<i64>,
-    /// Seek points: (timestamp in ms, file position of the tag).
-    index: Vec<(i64, u64)>,
+    /// Seek points: (timestamp in ms, file position of the tag, the clock there).
+    index: Vec<(i64, u64, Clock)>,
     data_start: u64,
     video_duration: i64,
+    clock: Clock,
+}
+
+/// Times have 32 bits, which are used up after 49.7 days: then they begin at 0 again. ffmpeg uses
+/// 31 of them and begins again after 24.9 days.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Clock {
+    last: u32,
+    /// What has been left behind.
+    before: i64,
+}
+
+impl Clock {
+    /// `time` without the leap. Anything but a step over an end (within 74 hours on both sides,
+    /// back and forth, because tags are not always in order) is what the file says.
+    fn follow(&mut self, time: u32) -> i64 {
+        const NEAR: i64 = 1 << 28;
+        let (last, now) = (self.last as i64, time as i64);
+        for end in [1i64 << 31, 1 << 32] {
+            let late = end - NEAR..end;
+            if late.contains(&last) && now < NEAR {
+                self.before += end;
+            } else if last < NEAR && late.contains(&now) && self.before >= end {
+                self.before -= end;
+            }
+        }
+        self.last = time;
+        self.before + now
+    }
 }
 
 fn si24(b: &[u8]) -> i64 {
@@ -358,8 +387,9 @@ impl FlvDemuxer {
         let mut h = [0u8; 11];
         self.input.read_exact(&mut h)?;
         let size = ((h[1] as usize) << 16) | ((h[2] as usize) << 8) | h[3] as usize;
-        let ts = ((h[7] as i64) << 24) | ((h[4] as i64) << 16) | ((h[5] as i64) << 8) | h[6] as i64;
-        Ok((h[0], size, ts))
+        let ts = u32::from_be_bytes([h[7], h[4], h[5], h[6]]);
+        let media = matches!(h[0] & 0x1f, TAG_AUDIO | TAG_VIDEO);
+        Ok((h[0], size, if media { self.clock.follow(ts) } else { ts as i64 }))
     }
 
     fn track_for(&mut self, video: bool, codec: CodecId, tag: u32) -> Option<&mut Track> {
@@ -696,7 +726,8 @@ impl FlvDemuxer {
             for (p, t) in pos.iter().zip(times.iter()) {
                 if let (Some(p), Some(t)) = (p.as_f64(), t.as_f64()) {
                     if p >= self.data_start as f64 && (p as u64) < size && t >= 0.0 && t < 1e9 {
-                        self.index.push(((t * 1000.0).round() as i64, p as u64));
+                        let t = (t * 1000.0).round() as i64;
+                        self.index.push((t, p as u64, Clock { last: t as u32, before: t >> 32 << 32 }));
                     }
                 }
             }
@@ -711,7 +742,7 @@ impl FlvDemuxer {
         if !self.input.is_seekable() || size < self.data_start + 15 {
             return None;
         }
-        let here = self.input.tell();
+        let (here, clock) = (self.input.tell(), self.clock);
         let found = (|| -> Result<Option<i64>> {
             self.input.seek(size - 4)?;
             let prev = self.input.read_u32be()? as u64;
@@ -726,6 +757,7 @@ impl FlvDemuxer {
             Ok(Some(ts))
         })();
         let _ = self.input.seek(here);
+        self.clock = clock;
         let last_ms = found.ok().flatten()?;
         let first_ms = self.queue.iter().filter_map(|p| p.dts).min().unwrap_or(0);
         Some((last_ms - first_ms + self.video_duration.max(0)).max(0) * 1000)
@@ -734,6 +766,7 @@ impl FlvDemuxer {
     /// Build the seek index by walking over every tag header of the file.
     fn scan_index(&mut self) -> Result<()> {
         self.input.seek(self.data_start)?;
+        self.clock = Clock::default();
         let has_video = self.video.is_some();
         let mut last = i64::MIN;
         loop {
@@ -755,7 +788,7 @@ impl FlvDemuxer {
                 kind == TAG_AUDIO && ts > last
             };
             if point && ty & 0x20 == 0 {
-                self.index.push((ts, pos));
+                self.index.push((ts, pos, self.clock));
                 last = ts;
             }
             if self.input.skip(size as u64 + 4).is_err() {
@@ -797,6 +830,7 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         index: Vec::new(),
         data_start,
         video_duration: 0,
+        clock: Clock::default(),
     };
     // Read ahead until every announced stream showed up with its configuration.
     let (want_video, want_audio) = (flags & 1 != 0, flags & 4 != 0);
@@ -900,11 +934,10 @@ impl Demuxer for FlvDemuxer {
             self.scan_index()?;
         }
         let target = rescale(ts_us, Rational::MICROS, Rational::MILLIS);
-        let i = self.index.partition_point(|&(t, _)| t <= target);
-        let pos = match self.index.get(i.saturating_sub(1)) {
-            Some(&(_, pos)) => pos,
-            None => self.data_start,
-        };
+        let i = self.index.partition_point(|&(t, ..)| t <= target);
+        let (_, pos, clock) =
+            self.index.get(i.saturating_sub(1)).copied().unwrap_or((0, self.data_start, Clock::default()));
+        self.clock = clock;
         self.queue.clear();
         self.input.seek(pos)
     }
@@ -1726,6 +1759,21 @@ mod tests {
         let mut m = create(SharedBuf::default().output(), &Options::new()).unwrap();
         let s = Stream::new(0, CodecParameters::audio(CodecId::Mp3, 32000, 2, SampleFormat::S16), Rational::MILLIS);
         assert!(m.write_header(&[s], &Metadata::new()).is_err());
+    }
+
+    #[test]
+    fn times_after_seven_weeks() {
+        let mut c = Clock::default();
+        let end = u32::MAX as i64 + 1;
+        let times = [5, 0, u32::MAX - 20, 10, u32::MAX - 5, 30, 1 << 30, 7, u32::MAX - 1, 0];
+        let want = [5, 0, end - 21, end + 10, end - 6, end + 30, end + (1 << 30), end + 7, end - 2, end];
+        assert_eq!(times.map(|t| c.follow(t)), want);
+        // as ffmpeg writes it
+        let (mut c, end) = (Clock::default(), 1i64 << 31);
+        assert_eq!(
+            [9, (1 << 31) - 1, 4, (1 << 31) - 2, 8].map(|t| c.follow(t)),
+            [9, end - 1, end + 4, end - 2, end + 8]
+        );
     }
 
     #[test]
