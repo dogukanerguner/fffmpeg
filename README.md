@@ -1059,8 +1059,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
   the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/mpeg2_idct.rs`), but not the same on both.
 * **MPEG-1 / MPEG-2 speed**: slower than ffmpeg, decoding and encoding. MPEG-2 jobs of `scripts/bench.py` on GitHub's runners with four CPUs, times as fast as
-  ffmpeg: on x86-64 (EPYC 9V45, ffmpeg 8.0.1) decoding 0.26–0.49, encoding 0.28–0.41; on AArch64 (Neoverse-N2, ffmpeg 6.1.1)
-  decoding 0.41–0.87, encoding 0.37–0.71.
+  ffmpeg: on x86-64 (EPYC 9V45 and 7763, ffmpeg 8.0.1) decoding 0.26–0.49, encoding 0.27–0.41; on AArch64 (Neoverse-N2, ffmpeg 6.1.1)
+  decoding 0.39–0.87, encoding 0.35–0.71.
 * **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
   cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
   `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset` and `-force_key_frames` work. No two passes, no
