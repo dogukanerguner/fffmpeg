@@ -250,7 +250,7 @@ impl Job<'_> {
                 (steps.weight[n], steps.place[n]) = (i32::from(*w) * scale, *p & 63);
                 most = most.max(steps.weight[n]);
             }
-            steps.tame = most * (2 * Pair::MOST + 1) >> 5 < 2048;
+            steps.tame = (most * (2 * Pair::MOST + 1)) >> 5 < 2048;
         }
     }
 
@@ -607,13 +607,13 @@ impl Job<'_> {
                 src = src.field(parity);
             }
             let y = t.y >> sy;
-            let base = (band.first * 16 >> sy) * if self.pic.structure == FRAME { 1 } else { 2 };
+            let base = ((band.first * 16) >> sy) * if self.pic.structure == FRAME { 1 } else { 2 };
             let pitch = band.stride[p];
             let line = y * t.step + t.parity - base;
-            let out = &mut band.planes[p][line * pitch + (t.x * 16 >> sx)..];
+            let out = &mut band.planes[p][line * pitch + ((t.x * 16) >> sx)..];
             predict(
                 src,
-                (t.x * 32 >> sx) as i32 + v[0],
+                ((t.x * 32) >> sx) as i32 + v[0],
                 y as i32 * 2 + v[1],
                 16 >> sx,
                 t.h >> sy,

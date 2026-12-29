@@ -462,9 +462,9 @@ fn conceal(job: &Job, planes: &mut Planes, done: &[bool]) {
     for (at, _) in done.iter().enumerate().filter(|d| !*d.1) {
         for p in 0..3 {
             let (sx, sy) = if p == 0 { (0, 0) } else { (sx, sy) };
-            let (x, w) = (at % job.across * 16 >> sx, 16 >> sx);
+            let (x, w) = ((at % job.across * 16) >> sx, 16 >> sx);
             for line in 0..16 >> sy {
-                let line = ((at / job.across * 16 >> sy) + line) * step + parity;
+                let line = (((at / job.across * 16) >> sy) + line) * step + parity;
                 let a = line * planes.stride[p] + x;
                 match job.refs[0] {
                     Some(from) => planes.data[p][a..a + w].copy_from_slice(&from.data[p][a..a + w]),

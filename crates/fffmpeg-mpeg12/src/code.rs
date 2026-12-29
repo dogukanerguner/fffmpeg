@@ -701,7 +701,7 @@ impl<'a> Coder<'a> {
         let (sx, sy) = if p == 0 { (0, 0) } else { shifts(self.job.seq.chroma) };
         let split = split && sy == 0;
         let line = if split { lower } else { lower * 8 };
-        (p, line * stride[p] + (x * 16 >> sx) + bx, if split { stride[p] * 2 } else { stride[p] })
+        (p, line * stride[p] + ((x * 16) >> sx) + bx, if split { stride[p] * 2 } else { stride[p] })
     }
 
     /// Block `i` in the source and its prediction, with the distances of their lines.
@@ -716,7 +716,7 @@ impl<'a> Coder<'a> {
     ) -> (&'b [u8], usize, &'b [u8], usize) {
         let (p, from, step) = self.place(band.stride, x, i, split);
         let (_, sy) = if p == 0 { (0, 0) } else { shifts(self.job.seq.chroma) };
-        let base = (band.first * 16 >> sy) * band.stride[p];
+        let base = ((band.first * 16) >> sy) * band.stride[p];
         let source = &self.source.data[p][base + from..];
         let (pred, pitch) = if intra { (&[0; 8][..], 0) } else { (&band.planes[p][from..], step) };
         (source, step, pred, pitch)
@@ -971,6 +971,6 @@ mod tests {
         let (mut mean, old) = (patch, patch);
         let other = std::array::from_fn(|i| old[255 - i]);
         crate::simd::average(&mut mean, &other);
-        assert!((0..256).all(|i| mean[i] == ((u32::from(old[i]) + u32::from(other[i]) + 1) / 2) as u8));
+        assert!((0..256).all(|i| mean[i] == ((u32::from(old[i]) + u32::from(other[i])).div_ceil(2)) as u8));
     }
 }

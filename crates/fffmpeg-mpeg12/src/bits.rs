@@ -114,7 +114,7 @@ impl Pen {
         debug_assert!(n == 32 || v >> n == 0, "{v:#x} in {n} bits");
         debug_assert!(self.have < 8 && n <= 32);
         self.have += n;
-        self.cache |= u64::from(v) << (64 - self.have & 63);
+        self.cache |= u64::from(v) << ((64 - self.have) & 63);
         if let Some(to) = out.get_mut(*at..).and_then(|o| o.first_chunk_mut::<8>()) {
             *to = self.cache.to_be_bytes();
         }
