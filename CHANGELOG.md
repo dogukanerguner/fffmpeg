@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 — 2026-12-29
+## Unreleased
 
 - **H.264 with 10 bits, without libx264**: `-c:v libx264 -pix_fmt yuv420p10le` (High 10) works with the built-in encoder `libfffh264`, in
   every preset. From `veryfast` to `slow` it needs 1 to 11 % fewer bits than libx264 with 10 bits at the same preset (PSNR, 14 clips
@@ -12,6 +12,9 @@
 - `libfffh264` with many threads codes more of the pictures at the same time from `faster` on: B pictures together with the picture
   after them, and the in-loop filter while the rest of the picture is still being decided. With ten threads (Apple M5, busy with other work)
   that took 2 to 9 % less time from `faster` to `slow`; with four it made no difference. The streams are the same as before.
+
+## 0.7.0 — 2026-12-29
+
 - **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
   interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
   **It is slower than ffmpeg's**, as is our decoder: on x86-64 (against ffmpeg 8.0.1) decoding runs at 0.26–0.49 and encoding at 0.27–0.41 times
