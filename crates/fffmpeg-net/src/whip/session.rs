@@ -1,12 +1,13 @@
 //! What happens on the one UDP port of a WebRTC connection, without the port itself and
 //! without a clock: ICE finds the way, DTLS agrees on keys, then SRTP goes out and the
 //! server's wishes come in.
+use super::fit::{Fit, Kind};
 use super::ice::{Ice, Login, Out};
 use super::rate::{self, Rate};
 use super::receive::Receiver;
 use super::srtp::{self, Context, Rollover};
 use super::{cert, crypto};
-use crate::log::verbose;
+use crate::log::{verbose, warning};
 use dimpl::{Config, Dtls, DtlsCertificate, Output, SrtpProfile};
 use fffmpeg_core::rate_wish;
 use std::collections::VecDeque;
@@ -145,6 +146,8 @@ pub struct Session {
     /// The encoder's end, and what it was told last.
     wish: Arc<rate_wish::Shared>,
     said: u64,
+    /// For streams that nobody can make smaller.
+    fit: Fit,
     begun: Instant,
     buf: Vec<u8>,
     #[cfg(test)]
@@ -257,6 +260,7 @@ impl Session {
             is_told: false,
             wish: Arc::default(),
             said: 0,
+            fit: Fit::default(),
             begun: now,
             buf: vec![0; 4096],
             #[cfg(test)]
@@ -456,8 +460,37 @@ impl Session {
     /// until so many others have come (MediaMTX: 64) must not get those in one burst. (A quarter
     /// faster than the average: with half as much again fewer pictures came through.)
     pub fn pause(&self) -> Option<Duration> {
+        if let Some(room) = self.room() {
+            // (what may wait does so here, where it is not taken for a queue on the way)
+            return Some(Duration::from_secs_f64((1200.0 * 8.0 / (room * 1.15)).min(0.05)));
+        }
         let t = &self.traffic;
         (t.is_lossy() && t.rate > 1.0).then(|| Duration::from_secs_f64((1.0 / (t.rate * 1.25)).min(0.003)))
+    }
+
+    /// The limit for pictures, if there are too many bits and no encoder can make fewer.
+    fn room(&self) -> Option<f64> {
+        let nobody = self.wish.full.load(Ordering::Relaxed) == 0;
+        self.rate.limit().filter(|_| nobody && self.rate.is_tight()).map(|l| (l / 1.03 - 100_000.0).max(64_000.0))
+    }
+
+    /// Whether a picture goes out.
+    pub fn takes(&mut self, size: usize, kind: Kind, now: Instant) -> bool {
+        let room = self.room();
+        let first = self.fit.missing.0 == 0;
+        let takes = self.fit.takes(room, size, kind, now);
+        if !takes && first {
+            let (room, rate) = (room.unwrap_or(0.0) / 1000.0, self.fit.rate() / 1000.0);
+            warning!(
+                "whip: the network takes about {room:.0} kbit/s, the pictures have {rate:.0}: some are left out. \
+                 (An encoder would make fewer bits: -c:v libx264 -b:v ...)"
+            );
+        }
+        if room.is_none() && takes && self.fit.missing.0 > 0 {
+            let (missing, all) = std::mem::take(&mut self.fit.missing);
+            warning!("whip: every picture goes out again; {missing} of {all} were left out");
+        }
+        takes
     }
 
     /// A key picture goes out: whoever asked for one gets it.
@@ -557,7 +590,10 @@ impl Session {
 
     /// Tell the encoder what the network can take.
     fn ask_for_less(&mut self) {
-        let full = self.wish.full.load(Ordering::Relaxed);
+        let full = match self.wish.full.load(Ordering::Relaxed) {
+            0 => self.fit.rate() as u64,
+            n => n,
+        };
         // (what else goes out: sound and repetitions)
         let limit = self.rate.limit().map(|l| (l / (1.03 + self.traffic.share)).max(64_000.0) as u64);
         let say = match limit {
@@ -573,7 +609,10 @@ impl Session {
         self.wish.limit.store(say, Ordering::Relaxed);
         // (one line for each real change)
         if say == 0 || self.said == 0 || say.abs_diff(self.said) * 5 > self.said {
-            let who = if full > 0 { "the encoder goes along" } else { "nobody can make fewer bits here" };
+            let who = match self.wish.full.load(Ordering::Relaxed) {
+                0 => "no encoder can make fewer bits",
+                _ => "the encoder goes along",
+            };
             match say {
                 0 => verbose!("whip: the network takes everything again"),
                 n => verbose!("whip: the network takes about {} kbit/s; {who}", n / 1000),

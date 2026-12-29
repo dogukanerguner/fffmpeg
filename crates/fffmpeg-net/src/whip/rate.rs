@@ -118,6 +118,8 @@ pub struct Rate {
     /// Bits per second at the last cut: there it goes on slowly.
     knee: f64,
     changed: Option<Instant>,
+    /// Windows in a row in which it went on above that.
+    clear: u32,
     /// The queue at the last cut (seconds).
     queue: f64,
     /// Cuts because of losses: how many there were before the first and the last one, and the
@@ -144,6 +146,7 @@ impl Rate {
             limit: None,
             knee: 0.0,
             changed: None,
+            clear: 0,
             queue: f64::MAX,
             trial: None,
             random: None,
@@ -295,12 +298,21 @@ impl Rate {
         if loss > LOSS && !self.is_random(loss, now) {
             return;
         }
+        let is_clean = loss < 0.01;
+        if !is_clean {
+            self.clear = 0;
+        }
         if let Some(l) = &mut self.limit {
-            // Slowly where it was too much the last time.
+            // Slowly where it was too much the last time. Who gets past that without a queue has more
+            // room than before: then faster with every window.
             *l *= match *l / self.knee {
-                0.85..1.1 => 1.02,
-                0.0..1.3 => 1.05,
-                _ => 1.08,
+                0.0..0.85 => 1.08,
+                0.85..1.1 => 1.03,
+                _ if !is_clean => 1.05,
+                _ => {
+                    self.clear += 1;
+                    1.02 + 0.04 * self.clear.min(7) as f64
+                }
             };
         }
     }
@@ -312,7 +324,7 @@ impl Rate {
 
     fn cut(&mut self, to: f64, knee: f64, now: Instant) {
         self.limit = Some(self.limit.map_or(to, |l| l.min(to)).max(LEAST));
-        (self.knee, self.changed, self.random) = (knee, Some(now), None);
+        (self.knee, self.changed, self.random, self.clear) = (knee, Some(now), None, 0);
     }
 
     /// The server has an opinion. It knows only what it gets, so that a number above that is no limit.
@@ -418,6 +430,7 @@ mod tests {
     fn less_room_for_a_while() {
         let s = simulate(150, 2.0, 0, |s| if (20..80).contains(&s) { 1.5e6 } else { 20e6 });
         assert!((0.9e6..1.5e6).contains(&mean(&s[30..80])), "{s:?}");
+        assert!(mean(&s[88..92]) > 3.7e6, "within ten seconds: {s:?}");
         let long = s[30..80].iter().filter(|s| s.1 > 0.6).count();
         assert!(long <= 5, "{long} seconds with a long queue: {s:?}");
         assert!(mean(&s[130..]) > 3.8e6, "back to the top: {s:?}");

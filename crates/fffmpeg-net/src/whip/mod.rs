@@ -19,6 +19,7 @@
 //! the next one has to do.
 mod cert;
 mod crypto;
+mod fit;
 mod ice;
 mod offer;
 mod play;
@@ -568,6 +569,16 @@ impl Muxer for Whip {
         let mut s = c.shared.session();
         if let Some(why) = s.failure() {
             return Err(trouble(io::ErrorKind::BrokenPipe, why));
+        }
+        if video {
+            let kind = match p.key {
+                true => fit::Kind::Key,
+                false if sending.packer.is_free(p) => fit::Kind::Free,
+                false => fit::Kind::Needed,
+            };
+            if !s.takes(p.data.len(), kind, Instant::now()) {
+                return Ok(());
+            }
         }
         if video && p.key {
             s.key_sent(Instant::now());
