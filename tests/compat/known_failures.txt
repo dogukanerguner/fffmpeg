@@ -10,6 +10,9 @@ hls-master-variants  # BANDWIDTH follows the size of the AAC packets
 mp4c-copy-h264-es-mp4  # ffmpeg writes a 1/1200000 time base and loses the last frames; ours has the right times
 mp4c-flag-frag-every-frame  # ffmpeg's audio timestamps are broken here
 opt-default-selection-two-inputs  # default audio of Matroska: Vorbis here, AC-3 in an ffmpeg without libvorbis
+r10-ps-h264  # ffmpeg writes no program stream map and takes its own file for MP3, ours is recognized as H.264
+r10-ps-seek  # ffmpeg loses the first 9 pictures behind the point asked for, ours has them all
+r10-ps-streams  # ffmpeg does not count the last pictures, whose packets carry no time: the duration is up to 0.12 s short
 r2-fc-adelay-mix  # native AAC decoder: single samples off by one 16-bit step
 r2-fc-pip  # native AAC decoder: single samples off by one 16-bit step
 r2-flv-keyframe-index  # ffmpeg's datasize and lastkeyframelocation leave out the index

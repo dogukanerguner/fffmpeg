@@ -254,6 +254,21 @@ def camera_clips(cache):
     return have
 
 
+def camera_mpeg2(clips, d, files=True):
+    """Two of the camera clips as raw video and as MPEG-2 by ffmpeg: (label, raw, MPEG-2)."""
+    have = []
+    for name, label in (("crowd", "crowd run 1080p50"), ("rush", "rush hour 1080p25")):
+        raw, coded = (os.path.join(d, "%s-mpeg2%s" % (name, e)) for e in (".y4m", ".ts"))
+        if files:
+            src = [path for l, path in clips if l == label + ", CRF 23"]
+            if not src:
+                continue
+            sh([FF, "-v", "error", "-y", "-i", src[0], "-an", "-frames:v", "120", raw])
+            sh([FF, "-v", "error", "-y", "-stream_loop", "4", "-i", raw, "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", coded])
+        have.append((label, raw, coded))
+    return have
+
+
 # Presets that --encoder measures, and the fixed settings: equal CRF for the encoders whose
 # scales agree, a fixed quantiser of about the same quality for OpenH264.
 ENC_PRESETS = ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"]
@@ -405,6 +420,7 @@ def build_inputs(d):
         sh([FF, "-v", "error", "-y", "-i", p("v1080.y4m"), "-c:v", "libx265", "-preset", "fast", "-crf", "26", "-pix_fmt", fmt,
             "-x265-params", "log-level=error", p(name)], check=False)
     mk("-i", p("v1080.y4m"), "-frames:v", "60", "-c:v", "mjpeg", "-q:v", "3", p("mjpeg.avi"))
+    mk("-i", p("v1080.y4m"), "-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2", p("mpeg2.ts"))
     # FFV1 with both entropy coders
     mk("-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "rice", p("ffv1.mkv"))
     mk("-i", p("v1080.y4m"), "-c:v", "ffv1", "-coder", "range_def", p("ffv1r.mkv"))
@@ -412,7 +428,7 @@ def build_inputs(d):
     mk("-i", p("v1080.y4m"), "-frames:v", "30", p("png_in/f_%03d.png"))
 
 
-def jobs(d, clips=(), hevc=()):
+def jobs(d, clips=(), hevc=(), mpeg2=()):
     p = lambda f: os.path.join(d, f)
     J = []
     a = "Audio"
@@ -495,6 +511,15 @@ def jobs(d, clips=(), hevc=()):
             pre = ["-c:v", "hevc", *opts]
             J.append(Job("H.265 decode → null, camera: %s (%s)" % (label, threads), ["-i", path, "-an", "-f", "null"], "-", "same-frames",
                          group=v, fff_pre=pre, ff_pre=pre))
+    J.append(Job("MPEG-2 1080p decode → null", ["-i", p("mpeg2.ts"), "-an", "-f", "null"], "-", "same-frames", group=v))
+    J.append(Job("1080p → MPEG-2 (8 Mbit/s, 2 B pictures)", ["-i", p("v1080.y4m"), "-c:v", "mpeg2video", "-b:v", "8M", "-bf", "2"], "om2.ts",
+                 "psnr", p("v1080.y4m"), group=v))
+    for label, raw, coded in mpeg2:
+        for threads, opts in (("one thread", ["-threads", "1"]), ("all cores", [])):
+            J.append(Job("MPEG-2 decode → null, camera: %s (%s)" % (label, threads), ["-i", coded, "-an", "-f", "null"], "-", "same-frames",
+                         group=v, fff_pre=opts, ff_pre=opts))
+            J.append(Job("→ MPEG-2 q=4, camera: %s (%s)" % (label, threads),
+                         ["-i", raw, "-c:v", "mpeg2video", "-q:v", "4", "-bf", "2", *opts], "om2c.ts", "psnr", raw, group=v))
     J.append(Job("1080p → H.264 software (OpenH264 vs libx264 veryfast)", ["-i", p("v1080.y4m"), "-b:v", "4M"], "osw.mp4", "psnr",
                  p("v1080.y4m"), group=v, fff_args=["-c:v", "libopenh264"], ff_args=["-c:v", "libx264", "-preset", "veryfast"]))
     for preset in ("veryfast", "medium"):
@@ -637,8 +662,9 @@ def main():
         wanted = lambda *clips: a.clips and (not a.only or any(a.only.lower() in j.name.lower() and "camera" in j.name for j in jobs(d, *clips)))
         labels = camera_hevc(None, files=False)
         hevc = wanted((), labels)
-        clips = camera_clips(a.clips) if hevc or wanted(camera_labels()) else ()
-        for job in jobs(d, clips, camera_hevc(a.clips) if hevc else ()):
+        mpeg2 = wanted((), (), camera_mpeg2((), d, files=False))
+        clips = camera_clips(a.clips) if hevc or mpeg2 or wanted(camera_labels()) else ()
+        for job in jobs(d, clips, camera_hevc(a.clips) if hevc else (), camera_mpeg2(clips, d) if mpeg2 else ()):
             if a.only and a.only.lower() not in job.name.lower():
                 continue
             r = run_job(job, d, a.runs)

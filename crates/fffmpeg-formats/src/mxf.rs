@@ -10,7 +10,7 @@
 //! with a system item, the picture and the sound that belongs to it. An index table in the
 //! footer says where each of them starts (ST 377-1, clause 11).
 //!
-//! The muxer writes H.264 (ST 381-3) and PCM (ST 382). Its layout of partitions, the order of
+//! The muxer writes MPEG-2 video (ST 381-1), H.264 (ST 381-3) and PCM (ST 382). Its layout of partitions, the order of
 //! the sets and the values of the descriptors follow what ffmpeg's files contain.
 use crate::es::PtsGenerator;
 use crate::nalu::{H264Sps, ToAnnexB};
@@ -43,6 +43,7 @@ const PACKAGE_METADATA: Ul = ul(0x060e2b34_02430101_0d010301_04010201);
 const OP1A: Ul = ul(0x060e2b34_04010101_0d010201_01010900);
 const MULTIPLE_WRAPPINGS: Ul = ul(0x060e2b34_04010103_0d010301_027f0100);
 const AVC_FRAME_WRAPPED: Ul = ul(0x060e2b34_0401010a_0d010301_02106001);
+const MPEG_FRAME_WRAPPED: Ul = ul(0x060e2b34_04010102_0d010301_02046001);
 const WAVE_FRAME_WRAPPED: Ul = ul(0x060e2b34_04010101_0d010301_02060300);
 
 const DATA_TIMECODE: Ul = ul(0x060e2b34_04010101_01030201_01000000);
@@ -84,6 +85,7 @@ const TAGS: &[(u16, u128)] = &[
     (0x320c, 0x060e2b34_01010101_04010301_04000000),
     (0x320d, 0x060e2b34_01010102_04010302_05000000),
     (0x320e, 0x060e2b34_01010101_04010101_01000000),
+    (0x3212, 0x060e2b34_01010102_04010301_06000000),
     (0x3217, 0x060e2b34_01010105_04010302_07000000),
     (0x321a, 0x060e2b34_01010102_04010201_01030100),
     (0x3301, 0x060e2b34_01010102_04010503_0a000000),
@@ -138,6 +140,12 @@ const TAGS: &[(u16, u128)] = &[
     (0x4804, 0x060e2b34_01010102_01040103_00000000),
     (0x4b01, 0x060e2b34_01010102_05300405_00000000),
     (0x4b02, 0x060e2b34_01010102_07020103_01030000),
+    (0x8000, 0x060e2b34_01010105_04010602_010b0000),
+    (0x8003, 0x060e2b34_01010105_04010602_01050000),
+    (0x8004, 0x060e2b34_01010105_04010602_01060000),
+    (0x8006, 0x060e2b34_01010105_04010602_01080000),
+    (0x8007, 0x060e2b34_01010105_04010602_010a0000),
+    (0x8008, 0x060e2b34_01010105_04010602_01090000),
     (0x8100, 0x060e2b34_01010109_06010104_06100000),
     (0x8200, 0x060e2b34_0101010e_04010606_010e0000),
     (0x8201, 0x060e2b34_0101010e_04010606_010a0000),
@@ -166,6 +174,7 @@ mod set {
     pub const TRACK: u8 = 0x3b;
     pub const MULTIPLE: u8 = 0x44;
     pub const AES3: u8 = 0x47;
+    pub const MPEG2: u8 = 0x51;
     pub const AVC: u8 = 0x6e;
 }
 
@@ -347,7 +356,7 @@ impl Timecode {
 }
 
 enum Essence {
-    Video(ToAnnexB),
+    Video(Option<ToAnnexB>),
     /// Sound: what has not been written yet, and bytes per sample of all channels.
     Audio(VecDeque<u8>, usize),
 }
@@ -380,8 +389,18 @@ struct MxfMuxer {
     umid: [u8; 32],
     /// Pictures waiting for their sound.
     waiting: VecDeque<(Vec<u8>, bool, i64)>,
+    /// How many pictures the first one is decoded before it is shown.
+    ahead: Option<usize>,
     units: Vec<Unit>,
     last_key: usize,
+    /// The key picture before that one, and the time of the last.
+    key_before: usize,
+    key_pts: i64,
+    closed: bool,
+    /// The longest group and run of B pictures, and whether every group was closed.
+    longest: (usize, usize),
+    all_closed: bool,
+    run: usize,
     /// Set once the descriptor of the picture is known and the header has been written.
     essence_start: Option<u64>,
     video: Option<VideoInfo>,
@@ -395,6 +414,66 @@ struct VideoInfo {
     profile: u8,
     level: u8,
     format: PixelFormat,
+    /// Of MPEG-2 video.
+    mpeg2: Option<Mpeg2Info>,
+}
+
+#[derive(Clone, Copy)]
+struct Mpeg2Info {
+    bit_rate: u32,
+    low_delay: bool,
+    /// The upper field comes first.
+    upper: bool,
+}
+
+/// The headers in front of the slices of an MPEG-2 picture (ISO/IEC 13818-2, 6.2.2 and 6.2.3).
+#[derive(Default)]
+struct Mpeg2Picture {
+    sequence: Option<u32>,
+    /// Profile and level, progressive, 4:2:2, low delay.
+    extension: Option<(u8, bool, bool, bool)>,
+    closed: bool,
+    kind: u8,
+    upper: bool,
+}
+
+impl Mpeg2Picture {
+    fn read(data: &[u8]) -> Mpeg2Picture {
+        let mut p = Mpeg2Picture::default();
+        let mut at = 0;
+        while let Some(n) = data[at..].windows(3).position(|w| w == [0, 0, 1]) {
+            at += n + 3;
+            let mut v = [0u8; 7];
+            let Some((&code, rest)) = data[at..].split_first() else { break };
+            let n = rest.len().min(7);
+            v[..n].copy_from_slice(&rest[..n]);
+            match (code, v[0] >> 4) {
+                (0xb3, _) => p.sequence = Some(u32::from(v[4]) << 10 | u32::from(v[5]) << 2 | u32::from(v[6]) >> 6),
+                (0xb5, 1) => {
+                    let more = u32::from(v[2] & 0x1f) << 7 | u32::from(v[3]) >> 1;
+                    p.sequence = p.sequence.map(|low| low | more << 18);
+                    p.extension = Some((v[0] << 4 | v[1] >> 4, v[1] & 8 != 0, v[1] & 6 == 4, v[5] & 0x80 != 0));
+                }
+                (0xb8, _) => p.closed = v[3] & 0x40 != 0,
+                (0, _) => p.kind = v[1] >> 3 & 7,
+                (0xb5, 8) => p.upper = v[3] & 0x80 != 0,
+                (1..=0xaf, _) => break,
+                _ => {}
+            }
+        }
+        p
+    }
+
+    /// Index flags (ST 377-1, 11.2.3): random access, sequence header, the two directions of
+    /// prediction.
+    fn flags(&self) -> u8 {
+        match self.kind {
+            2 => 0x22,
+            3 => 0x33,
+            _ if self.sequence.is_none() => 0,
+            _ => 0x40 | u8::from(self.closed) << 7,
+        }
+    }
 }
 
 pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
@@ -407,8 +486,15 @@ pub fn create(out: Output, opts: &Options) -> Result<Box<dyn Muxer>> {
         created: [0; 8],
         umid: [0; 32],
         waiting: VecDeque::new(),
+        ahead: None,
         units: Vec::new(),
         last_key: 0,
+        key_before: 0,
+        key_pts: 0,
+        closed: true,
+        longest: (0, 0),
+        all_closed: true,
+        run: 0,
         essence_start: None,
         video: None,
     }))
@@ -470,7 +556,37 @@ impl VideoInfo {
             profile: sps.profile,
             level: sps.level,
             format: params.pix_fmt.or_else(|| sps.pix_fmt()).unwrap_or(PixelFormat::Yuv420p),
+            mpeg2: None,
         }
+    }
+
+    fn mpeg2(data: &[u8], params: &CodecParameters) -> Result<VideoInfo> {
+        let p = Mpeg2Picture::read(data);
+        let (Some(rate), Some((profile, progressive, full, low_delay))) = (p.sequence, p.extension) else {
+            return Err(Error::invalid("mxf: the first picture has no MPEG-2 sequence header"));
+        };
+        // The picture coding of ST 381-1, by profile and level.
+        let coding = match profile {
+            0x44 => 0x0303_00,
+            0x46 => 0x0503_00,
+            0x82 => 0x0403_00,
+            0x85 => 0x0203_00,
+            _ => 0x0111_00,
+        };
+        // (all ones: a variable rate that is not given)
+        let written = if rate & 0x3ffff == 0x3ffff { 0 } else { rate.saturating_mul(400) };
+        Ok(VideoInfo {
+            coding: ul(0x060e2b34_04010103_04010202_01000000 | coding),
+            interlaced: !progressive,
+            profile,
+            level: 0,
+            format: if full { PixelFormat::Yuv422p } else { PixelFormat::Yuv420p },
+            mpeg2: Some(Mpeg2Info {
+                bit_rate: u32::try_from(params.bit_rate).ok().filter(|b| *b > 0).unwrap_or(written),
+                low_delay,
+                upper: p.upper,
+            }),
+        })
     }
 }
 
@@ -494,8 +610,21 @@ fn picture_flags(data: &[u8], key: bool) -> u8 {
 }
 
 impl MxfMuxer {
+    fn is_mpeg2(&self) -> bool {
+        self.tracks.first().is_some_and(|t| t.params.codec_id == CodecId::Mpeg2Video)
+    }
+
+    /// How the pictures are wrapped.
+    fn wrapping(&self) -> Ul {
+        if self.is_mpeg2() {
+            MPEG_FRAME_WRAPPED
+        } else {
+            AVC_FRAME_WRAPPED
+        }
+    }
+
     fn containers(&self) -> Vec<Ul> {
-        let mut v = vec![AVC_FRAME_WRAPPED];
+        let mut v = vec![self.wrapping()];
         if self.tracks.len() > 1 {
             v.push(WAVE_FRAME_WRAPPED);
             v.push(MULTIPLE_WRAPPINGS);
@@ -602,8 +731,8 @@ impl MxfMuxer {
             s.put(0x4404, &self.created);
             s.batch(0x4403, &ids.iter().map(|n| uid(set::TRACK, *n)).collect::<Vec<_>>());
             if package == 1 {
-                let (kind, n) = if several { (set::MULTIPLE, 0) } else { (set::CDCI, 0) };
-                s.put(0x4701, &uid(kind, n));
+                let kind = if several { set::MULTIPLE } else { self.picture_set() };
+                s.put(0x4701, &uid(kind, 0));
             }
             s.write(out);
             if package == 1 {
@@ -660,8 +789,17 @@ impl MxfMuxer {
         v
     }
 
+    /// The kind of set that describes the pictures.
+    fn picture_set(&self) -> u8 {
+        if self.is_mpeg2() {
+            set::MPEG2
+        } else {
+            set::CDCI
+        }
+    }
+
     fn descriptors(&self, out: &mut Vec<u8>, duration: i64) {
-        let kind_of = |t: &OutTrack| if matches!(t.essence, Essence::Video(_)) { set::CDCI } else { set::AES3 };
+        let kind_of = |t: &OutTrack| if t.params.is_video() { self.picture_set() } else { set::AES3 };
         if self.tracks.len() > 1 {
             let mut s = LocalSet::new(set::MULTIPLE, 0);
             s.ratio(0x3001, self.rate);
@@ -689,6 +827,20 @@ impl MxfMuxer {
             }
             let Some(info) = &self.video else { continue };
             self.picture_descriptor(&mut s, &t.params, info);
+            if let Some(m) = &info.mpeg2 {
+                if info.interlaced {
+                    s.u8(0x3212, if m.upper { 1 } else { 2 });
+                }
+                s.u32(0x8000, m.bit_rate);
+                s.u8(0x8007, info.profile);
+                s.u8(0x8003, m.low_delay.into());
+                s.u8(0x8004, self.all_closed.into());
+                s.u16(0x8006, self.longest.0.min(0xffff) as u16);
+                s.u16(0x8008, self.longest.1.min(0xffff) as u16);
+                s.write(out);
+                continue;
+            }
+            s.batch(0x8100, &[uid(set::AVC, 0)]);
             s.write(out);
             let mut s = LocalSet::new(set::AVC, 0);
             s.u8(0x8200, 0xff);
@@ -703,7 +855,7 @@ impl MxfMuxer {
         // Interlaced pictures are described by the field.
         let fields = if info.interlaced { 2 } else { 1 };
         s.ratio(0x3001, self.rate);
-        s.put(0x3004, &AVC_FRAME_WRAPPED);
+        s.put(0x3004, &self.wrapping());
         s.u32(0x3203, w.next_multiple_of(16));
         s.u32(0x3202, h.next_multiple_of(16) / fields);
         s.u32(0x3205, w);
@@ -721,13 +873,19 @@ impl MxfMuxer {
         s.u32(0x3301, d.depth.into());
         s.u32(0x3302, 1 << d.log2_cw);
         s.u32(0x3308, 1 << d.log2_ch);
-        // (the chroma of H.264 lies at the left unless it says otherwise)
-        s.u8(0x3303, 6);
+        // The chroma of H.264 lies at the left unless it says otherwise. ST 377-1 has no value
+        // for that of progressive 4:2:0 in MPEG-2; that of 4:2:2 is at the first sample.
+        let siting = match (info.mpeg2.is_some(), d.log2_ch, info.interlaced) {
+            (true, 0, _) => 0,
+            (true, _, false) => 0xff,
+            _ => 6,
+        };
+        s.u8(0x3303, siting);
         s.u16(0x3307, 0);
         let up = d.depth.saturating_sub(8);
         let levels: Option<[u32; 3]> = match p.color.range {
-            ColorRange::Unspecified => None,
-            ColorRange::Limited => Some([16 << up, 235 << up, (224 << up) + 1]),
+            ColorRange::Unspecified if info.mpeg2.is_none() => None,
+            ColorRange::Limited | ColorRange::Unspecified => Some([16 << up, 235 << up, (224 << up) + 1]),
             ColorRange::Full => Some([0, (256 << up) - 1, 256 << up]),
         };
         for (tag, v) in [0x3304, 0x3305, 0x3306].into_iter().zip(levels.into_iter().flatten()) {
@@ -760,7 +918,6 @@ impl MxfMuxer {
             s.put(0x321a, &ul(e));
         }
         s.put(0x3201, &info.coding);
-        s.batch(0x8100, &[uid(set::AVC, 0)]);
     }
 
     /// Header and body partition, once the first picture has told what it is.
@@ -786,6 +943,7 @@ impl MxfMuxer {
 
     /// Write the edit units that are complete; `all`: with silence for what is missing.
     fn flush_units(&mut self, all: bool) -> Result<()> {
+        let mut padded = false;
         while !self.waiting.is_empty() {
             let n = self.units.len();
             let sizes: Vec<usize> = self.tracks.iter().map(|t| self.sound_size(n, t)).collect();
@@ -796,6 +954,16 @@ impl MxfMuxer {
             if !ready && !all {
                 break;
             }
+            // `-t` with a copy cuts by decoding time: as many pictures too many as the first is
+            // early. They end with the sound, as in ffmpeg.
+            let silent = |(t, size): (&OutTrack, &usize)| matches!(&t.essence, Essence::Audio(q, _) if q.is_empty() && *size > 0);
+            if all && !padded && self.tracks.iter().zip(&sizes).any(silent) {
+                if self.waiting.len() <= self.ahead.unwrap_or(0) {
+                    self.waiting.clear();
+                    break;
+                }
+                padded = true;
+            }
             let Some((data, key, pts)) = self.waiting.pop_front() else { break };
             self.write_unit(&data, key, pts, &sizes)?;
         }
@@ -805,13 +973,32 @@ impl MxfMuxer {
     fn write_unit(&mut self, picture: &[u8], key: bool, pts: i64, sizes: &[usize]) -> Result<()> {
         let n = self.units.len();
         if self.essence_start.is_none() {
-            self.video = self.tracks.first().map(|t| VideoInfo::h264(picture, &t.params));
+            let params = &self.tracks[0].params;
+            self.video = Some(match params.codec_id {
+                CodecId::Mpeg2Video => VideoInfo::mpeg2(picture, params)?,
+                _ => VideoInfo::h264(picture, params),
+            });
             self.start()?;
         }
+        let mpeg2 = self.is_mpeg2().then(|| Mpeg2Picture::read(picture));
         if key {
-            self.last_key = n;
+            self.key_before = std::mem::replace(&mut self.last_key, n);
+            self.key_pts = pts;
         }
-        let distance = n - self.last_key;
+        let mut from = self.last_key;
+        if let Some(p) = &mpeg2 {
+            if key {
+                self.closed = p.closed;
+                self.all_closed &= p.closed;
+            } else if p.kind == 3 && pts < self.key_pts && !self.closed {
+                // shown before the key picture: needs the group before as well
+                from = self.key_before;
+            }
+            self.run = if p.kind == 3 { self.run + 1 } else { 0 };
+            self.longest.0 = self.longest.0.max(n + 1 - self.last_key);
+            self.longest.1 = self.longest.1.max(self.run);
+        }
+        let distance = n - from;
         let Ok(back) = i8::try_from(-(distance as i64)) else {
             return Err(Error::unsupported(format!(
                 "mxf: the index of the file reaches 128 frames back, but the last key frame is {distance} away; \
@@ -823,7 +1010,7 @@ impl MxfMuxer {
         let mut system = vec![if self.tracks.len() > 1 { 0x5c } else { 0x58 }, rate_code(self.rate).unwrap_or(0), 0];
         system.extend_from_slice(&[0, 0]);
         system.extend_from_slice(&(n as u16).to_be_bytes());
-        system.extend_from_slice(&if self.tracks.len() > 1 { MULTIPLE_WRAPPINGS } else { AVC_FRAME_WRAPPED });
+        system.extend_from_slice(&if self.tracks.len() > 1 { MULTIPLE_WRAPPINGS } else { self.wrapping() });
         system.extend_from_slice(&[0; 17]);
         system.push(0x81);
         system.extend_from_slice(&self.timecode.label(n as i64));
@@ -855,7 +1042,7 @@ impl MxfMuxer {
         self.out.write(&buf)?;
         self.units.push(Unit {
             key: back,
-            flags: picture_flags(picture, key),
+            flags: mpeg2.map_or_else(|| picture_flags(picture, key), |p| p.flags()),
             offset: start - self.essence_start.unwrap_or(start),
             slice,
             pts,
@@ -936,11 +1123,15 @@ impl Muxer for MxfMuxer {
         for (i, s) in streams.iter().enumerate() {
             let p = &s.params;
             let bytes = match p.codec_id {
-                CodecId::H264 => {
+                CodecId::H264 | CodecId::Mpeg2Video => {
+                    let form = match p.codec_id {
+                        CodecId::H264 => Some(ToAnnexB::new(p.codec_id, &p.extradata)?),
+                        _ => None,
+                    };
                     self.tracks.push(OutTrack {
                         params: p.clone(),
                         number: 0x1501_0500,
-                        essence: Essence::Video(ToAnnexB::new(p.codec_id, &p.extradata)?),
+                        essence: Essence::Video(form),
                     });
                     continue;
                 }
@@ -948,8 +1139,9 @@ impl Muxer for MxfMuxer {
                 CodecId::PcmS24le => 3,
                 other => {
                     return Err(Error::unsupported(format!(
-                        "mxf: track {i}: codec {other} is not supported in this container (h264, pcm_s16le, pcm_s24le)"
-                    )))
+                    "mxf: track {i}: codec {other} is not supported in this container (mpeg2video, h264, pcm_s16le, \
+                         pcm_s24le)"
+                )))
                 }
             };
             if p.sample_rate != 48000 {
@@ -982,12 +1174,20 @@ impl Muxer for MxfMuxer {
         };
         match &mut t.essence {
             Essence::Video(form) => {
-                let data = form.convert(&packet.data, packet.key)?;
+                let data = match form {
+                    Some(form) => form.convert(&packet.data, packet.key)?,
+                    None => packet.data.to_vec(),
+                };
                 let pts = packet.pts_or_dts().map_or(self.waiting.len() as i64, |p| {
                     // (fine enough to tell the pictures apart)
                     rescale(p, packet.time_base, Rational::MICROS)
                 });
                 self.waiting.push_back((data, packet.key, pts));
+                let rate = self.rate;
+                self.ahead.get_or_insert_with(|| match (packet.pts, packet.dts) {
+                    (Some(p), Some(d)) => rescale(p - d, packet.time_base, rate.inv()).clamp(0, 16) as usize,
+                    _ => 0,
+                });
             }
             Essence::Audio(q, _) => q.extend(&packet.data),
         }
@@ -1328,6 +1528,8 @@ struct MxfDemuxer {
     metadata: Metadata,
     tracks: Vec<InTrack>,
     ready: VecDeque<Packet>,
+    /// Packets in the order of the file; `None` is a picture whose time is not known yet.
+    waiting: VecDeque<Option<Packet>>,
     /// Finds the order of display where the index does not tell.
     order: Option<PtsGenerator>,
     /// Edit unit in the file → its place in the order of display.
@@ -1451,6 +1653,7 @@ pub fn open(mut input: Input, _opts: &Options) -> Result<Box<dyn Demuxer>> {
         metadata: Metadata::new(),
         tracks: Vec::new(),
         ready: VecDeque::new(),
+        waiting: VecDeque::new(),
         order: None,
         shown: Vec::new(),
         delay: 0,
@@ -1676,7 +1879,20 @@ impl MxfDemuxer {
     fn next_packet(&mut self) -> Result<Packet> {
         loop {
             if let Some(p) = self.order.as_mut().and_then(PtsGenerator::pop) {
-                return Ok(self.place(p));
+                let p = self.place(p);
+                match self.waiting.iter_mut().find(|w| w.is_none()) {
+                    Some(w) => *w = Some(p),
+                    None => self.waiting.push_back(Some(p)),
+                }
+                continue;
+            }
+            // (at the end nothing more is known of a picture that is still missing)
+            while self.ended && matches!(self.waiting.front(), Some(None)) {
+                self.waiting.pop_front();
+            }
+            if let Some(p) = self.waiting.front_mut().and_then(Option::take) {
+                self.waiting.pop_front();
+                return Ok(p);
             }
             if self.ended {
                 return Err(Error::Eof);
@@ -1685,10 +1901,12 @@ impl MxfDemuxer {
                 Ok(Some(p)) if self.streams[p.stream_index].params.is_video() && self.order.is_some() => {
                     if let Some(o) = &mut self.order {
                         o.push(p);
+                        self.waiting.push_back(None);
                     }
                 }
                 Ok(Some(p)) if self.streams[p.stream_index].params.is_video() => return Ok(self.place(p)),
-                Ok(Some(p)) => return Ok(p),
+                Ok(Some(p)) if self.waiting.is_empty() => return Ok(p),
+                Ok(Some(p)) => self.waiting.push_back(Some(p)),
                 Ok(None) => {}
                 Err(Error::Eof) => {
                     self.ended = true;
@@ -1814,6 +2032,7 @@ impl Demuxer for MxfDemuxer {
         let at = self.position(unit).ok_or_else(|| Error::unsupported("mxf: no index to seek with"))?;
         self.input.seek(at)?;
         self.ready.clear();
+        self.waiting.clear();
         self.clip = None;
         self.ended = false;
         if let Some(o) = &mut self.order {
@@ -1930,6 +2149,107 @@ mod tests {
         let first = |n: usize| p.iter().find(|p| p.stream_index == n).unwrap();
         assert_eq!((&first(0).data, first(0).key), (&picture(7, 5), true));
         assert_eq!(first(1).pts, Some(8008));
+    }
+
+    #[test]
+    fn pictures_of_a_cut_end_with_the_sound() {
+        let rate = Rational::new(25, 1);
+        // 12 pictures, decoded two before they are shown
+        let count = |sound: usize| {
+            let out = SharedBuf::default();
+            let mut m = create(out.output(), &Options::new()).unwrap();
+            let mut v = CodecParameters::video(CodecId::H264, 320, 240, PixelFormat::Yuv420p);
+            v.frame_rate = rate;
+            let mut a = CodecParameters::new(CodecId::PcmS16le);
+            (a.sample_rate, a.channels) = (48000, 1);
+            let hz = Rational::new(1, 48000);
+            m.write_header(&[Stream::new(0, v, rate.inv()), Stream::new(1, a, hz)], &Metadata::new()).unwrap();
+            for n in 0..12 {
+                m.write_packet(&Packet {
+                    data: picture(if n == 0 { 7 } else { 1 }, n as u8),
+                    pts: Some(n),
+                    dts: Some(n - 2),
+                    key: n == 0,
+                    time_base: rate.inv(),
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+            let data = vec![1; sound * 1920 * 2];
+            m.write_packet(&Packet { stream_index: 1, data, pts: Some(0), time_base: hz, ..Default::default() })
+                .unwrap();
+            m.write_trailer().unwrap();
+            let mut d = open(Input::from_memory(out.take(), "a.mxf"), &Options::new()).unwrap();
+            packets(&mut *d).iter().filter(|p| p.stream_index == 0).count()
+        };
+        // two too many go; where the sound is really shorter every picture stays
+        assert_eq!([count(12), count(11), count(10), count(9)], [12, 11, 10, 12]);
+    }
+
+    #[test]
+    fn mpeg2_pictures() {
+        // headers of a sequence (720x576, 4:2:0, Main at Main), a group and a picture
+        let picture = |kind: u8, closed: bool| {
+            let mut d = Vec::new();
+            if kind == 1 {
+                d.extend_from_slice(&[0, 0, 1, 0xb3, 0x2d, 0x02, 0x40, 0x13, 0x09, 0xc4, 0x20, 0x38]);
+                d.extend_from_slice(&[0, 0, 1, 0xb5, 0x14, 0x82, 0, 1, 0, 0]);
+                d.extend_from_slice(&[0, 0, 1, 0xb8, 0, 8, 0, u8::from(closed) << 6]);
+            }
+            d.extend_from_slice(&[0, 0, 1, 0, 0, kind << 3, 0, 0]);
+            d.extend_from_slice(&[0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3, 0xc1, 0x80, 0, 0, 1, 1, 9]);
+            d
+        };
+        // (a file: the header is written again at the end)
+        let path = std::env::temp_dir().join(format!("fffmpeg-mxf-mpeg2-{}.mxf", std::process::id()));
+        let mut m = create(Output::create(path.to_str().unwrap()).unwrap(), &Options::new()).unwrap();
+        let rate = Rational::new(25, 1);
+        let mut v = CodecParameters::video(CodecId::Mpeg2Video, 720, 576, PixelFormat::Yuv420p);
+        v.frame_rate = rate;
+        m.write_header(&[Stream::new(0, v, rate.inv())], &Metadata::new()).unwrap();
+        // I P B B, then an open group: I B B P
+        let kinds = [(1, 0), (2, 3), (3, 1), (3, 2), (1, 6), (3, 4), (3, 5), (2, 7)];
+        for (n, (kind, pts)) in kinds.into_iter().enumerate() {
+            m.write_packet(&Packet {
+                data: picture(kind, n == 0),
+                pts: Some(pts),
+                dts: Some(n as i64 - 1),
+                key: kind == 1,
+                time_base: rate.inv(),
+                duration: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        m.write_trailer().unwrap();
+        drop(m);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let at =
+            |what: &[u8]| bytes.windows(what.len()).rposition(|w| w == what).unwrap_or_else(|| panic!("{what:x?}"));
+        // the descriptor in the header that was written last: 10000 * 400 bit/s, MP@ML, not
+        // all groups closed, four pictures in a group, two B pictures in a row
+        at(&[0x80, 0, 0, 4, 0, 0x3d, 0x09, 0]);
+        at(&[0x80, 7, 0, 1, 0x48]);
+        at(&[0x80, 4, 0, 1, 0]);
+        at(&[0x80, 6, 0, 2, 0, 4]);
+        at(&[0x80, 8, 0, 2, 0, 2]);
+        at(&[0x32, 0x12, 0, 1, 1]);
+        // the index: flags and the way back to the key picture
+        let table = &bytes[at(&[0x3f, 0x0a])..];
+        let entries: Vec<(i8, u8)> = table[12..].chunks(15).take(8).map(|e| (e[1] as i8, e[2])).collect();
+        let want = [(0, 0xc0), (-1, 0x22), (-2, 0x33), (-3, 0x33), (0, 0x40), (-5, 0x33), (-6, 0x33), (-3, 0x22)];
+        assert_eq!(entries, want);
+        let mut d = open(Input::from_memory(bytes, "a.mxf"), &Options::new()).unwrap();
+        assert_eq!(d.streams()[0].params.codec_id, CodecId::Mpeg2Video);
+        let shown: Vec<Option<i64>> = packets(&mut *d).iter().map(|p| p.pts).collect();
+        assert_eq!(shown, kinds.map(|k| Some(k.1)));
+        // no sequence header, no file
+        let mut m = create(SharedBuf::default().output(), &Options::new()).unwrap();
+        let mut v = CodecParameters::video(CodecId::Mpeg2Video, 720, 576, PixelFormat::Yuv420p);
+        v.frame_rate = rate;
+        m.write_header(&[Stream::new(0, v, rate.inv())], &Metadata::new()).unwrap();
+        assert!(m.write_packet(&Packet { data: vec![0, 0, 1, 0], ..Default::default() }).is_err());
     }
 
     #[test]

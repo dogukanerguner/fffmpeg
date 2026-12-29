@@ -639,6 +639,7 @@ impl MatroskaDemuxer {
         let mut flags = fffmpeg_core::Disposition::default();
         let mut codec_delay = 0u64;
         let (mut pw, mut ph, mut dw, mut dh, mut dunit) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut interlaced, mut fields) = (false, 0u64);
         let (mut roll, mut yaw) = (0.0f64, 0.0f64);
         let mut color = ColorInfo::UNSPECIFIED;
         let mut raw_fourcc: Vec<u8> = Vec::new();
@@ -669,6 +670,8 @@ impl MatroskaDemuxer {
                         match vid {
                             id::PIXEL_WIDTH => pw = get_uint(v),
                             id::PIXEL_HEIGHT => ph = get_uint(v),
+                            id::FLAG_INTERLACED => interlaced = get_uint(v) == 1,
+                            id::FIELD_ORDER => fields = get_uint(v),
                             id::DISPLAY_WIDTH => dw = get_uint(v),
                             id::DISPLAY_HEIGHT => dh = get_uint(v),
                             id::DISPLAY_UNIT => dunit = get_uint(v),
@@ -817,6 +820,9 @@ impl MatroskaDemuxer {
                 par.pix_fmt = r.pix_fmt;
                 par.color = color;
                 par.bits_per_sample = r.bits;
+                if interlaced && matches!(fields, 1 | 6 | 9 | 14) {
+                    par.field_order = fields as u8;
+                }
                 if dunit == 0 || dunit == 3 {
                     let (w, h) = (par.width as i64, par.height as i64);
                     if dw > 0 && dh > 0 && w > 0 && h > 0 && dw < 1 << 24 && dh < 1 << 24 {

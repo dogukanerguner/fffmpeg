@@ -41,7 +41,8 @@ hundreds of people; this project covers the common paths and is honest about the
 | Matroska / WebM | ✓ | ✓ |
 | MPEG-TS, M2TS | ✓ | ✓ |
 | HLS (read: local and `http(s)://` playlists, VOD and live, MPEG-TS / fMP4 / packed audio segments, AES-128, byte ranges; write: MPEG-TS segments) | ✓ | ✓ |
-| MXF (OP1a; write: H.264 stream copies with PCM; read also MPEG-2 and other codecs by their labels) | ✓ | ✓ |
+| MPEG program streams (`.mpg`, `.vob`; formats `mpeg`, `vob`, `dvd`, `svcd`, `vcd`; `-target`) | ✓ | ✓ |
+| MXF (OP1a; write: MPEG-2 video and H.264 with PCM; read also other codecs by their labels) | ✓ | ✓ |
 | AVI (incl. OpenDML), FLV (incl. enhanced RTMP codecs), IVF | ✓ | ✓ |
 | Ogg (Vorbis, Opus, FLAC, Theora, Speex) | ✓ | ✓ |
 | WAV / RF64 / W64, AIFF, AU, CAF, raw PCM | ✓ | ✓ |
@@ -53,8 +54,7 @@ hundreds of people; this project covers the common paths and is honest about the
 | `concat` lists, `lavfi` virtual inputs | ✓ | – |
 | `segment`, `framemd5`, `framecrc`, `md5`, `hash`, `null` | – | ✓ |
 
-There are no encoders for MPEG-1 / MPEG-2 video, Theora, VP8 and WMV, so formats that need one (`.mpg`, `.vob`, `.wmv`, `.ogv`)
-cannot be written; `.mxf` takes `-c:v copy` of H.264. Encoders for Theora, VP8 and WMV are not planned.
+There are no encoders for Theora, VP8 and WMV, so formats that need one (`.wmv`, `.ogv`) cannot be written. They are not planned.
 
 ### Codecs
 
@@ -73,6 +73,7 @@ cannot be written; `.mxf` takes `-c:v copy` of H.264. Encoders for Theora, VP8 a
 | AC-3, E-AC-3 (up to 7.1 with a dependent substream; Atmos streams decode to their bed) | ✓ | ✓ (up to 5.1) |
 | PCM (all integer / float variants), A-law, µ-law | ✓ | ✓ |
 | ADPCM IMA WAV, ADPCM MS | ✓ | ✓ |
+| MPEG-2 video (4:2:0, 4:2:2 and, decoding only, 4:4:4; frames and fields) and MPEG-1 video; threaded by slice | ✓ | ✓ |
 | JPEG / MJPEG (baseline + progressive decode, baseline encode) | ✓ | ✓ |
 | PNG, APNG, GIF, BMP, PNM family, QOI, TGA, TIFF | ✓ | ✓ |
 | MP2 encoder (MPEG-1 / MPEG-2 layer II, 16 to 48 kHz, mono and stereo) | – | ✓ |
@@ -771,6 +772,7 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 | `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits; AAC with a program config element, bitstream filters | 107 | 106 |
 | `corpus-r8.txt`: the quality of JPEG and MJPEG when none is given | 7 | 7 |
 | `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
+| `corpus-r10.txt`: MPEG-1 and MPEG-2 video, program streams, `-target`, MPEG-2 in MXF | 42 | 39 |
 | `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
@@ -903,8 +905,8 @@ This list is long on purpose.
   SRTP outside of WHIP, no `rist://`, no MPEG-DASH (`.mpd`) input and no DASH output to a server, no SAMPLE-AES / DRM, no HTTP/2.
 * Devices: no camera, microphone or screen capture.
 * Codecs: no HEVC encoder in software, and of H.265 no 14 and 16 bits, no screen content and
-  scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-2 / MPEG-4 Part 2 video decoders or
-  encoders, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
+  scalable extensions; no ProRes or VP8/VP9 *software* codecs; no MPEG-4 Part 2 video decoder or
+  encoder, no DTS / TrueHD audio codecs (those streams can be copied, not transcoded);
   E-AC-3 enhanced coupling is not supported (as in ffmpeg), and the E-AC-3 encoder always writes six blocks per
   frame, so it refuses the bit rates above 2048 words per frame that ffmpeg reaches with shorter frames;
   no VP8/VP9 encoder; no 10-bit or 4:2:2 H.264 outside the macOS system decoder; no HE-AAC encoder, and no down-sampled SBR in the HE-AAC decoder;
@@ -959,7 +961,7 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   encoder. Matroska defaults to Vorbis audio, as ffmpeg built with libvorbis does (a build without it picks
   AC-3; say `-c:a ac3` for that). FLAC files come out a few percent larger than ffmpeg's.
 * **Missing encoders that scripts ask for by name**: `libvpx` / `libvpx-vp9`,
-  `mpeg4`, `mpeg2video`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
+  `mpeg4`, `dnxhd`, software `prores`. The exit status and message are ffmpeg's for a missing
   encoder (status 8, "Encoder not found").
 * **MP4 to a pipe** without `-movflags frag_keyframe+empty_moov` works here (the file is assembled before it
   is written); ffmpeg fails with "muxer does not support non seekable output".
@@ -1065,8 +1067,8 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   channel is lost), `crop=exact=1` at odd positions of subsampled chroma (samples are cut in half), and planar RGB that gains or
   loses an alpha channel (parts of the lines are black).
 * **`bwdif`** is several times slower than ffmpeg's; `yadif` is the faster deinterlacer here.
-* **Interlacing flags are not carried on frames**, so `yadif` / `bwdif` with `parity=auto` assume top field first
-  and `deint=interlaced` behaves like `deint=all`.
+* **Interlacing flags**: `yadif` / `bwdif` with `parity=auto` follow the field order that the MPEG-2 decoder or `setfield` gave
+  to the picture; the other decoders give none, and then they assume top field first; `deint=interlaced` behaves like `deint=all`.
 * **`drawtext`** uses a built-in stroke font unless `fontfile=` is given; there is no text shaping, no lookup by
   font name, and its output has not been compared with ffmpeg's (the reference build has no `drawtext`).
 * **`siti`** and **`bitplanenoise`**: the summary of `siti` is printed once (ffmpeg
@@ -1074,7 +1076,29 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   third decimal can differ.
 * **MXF output** takes what ffmpeg's takes of H.264 and `pcm_s16le` / `pcm_s24le` with 48 kHz. Differences: the index says in which
   order pictures are shown (ffmpeg writes zeros for B pictures and then reads its own files with wrong times), a video longer
-  than its sound is kept whole, with silence, (ffmpeg ends it early), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
+  than its sound is kept whole, with silence, (ffmpeg ends it early; so do we when only the one or two pictures are too many that a
+  copy with `-t` takes for B pictures), and there is no ProRes, DNxHD, DV, JPEG 2000 or FFV1 in MXF yet.
+  With MPEG-2 the longest group of pictures in the descriptor is the real one (ffmpeg writes one more with `-g 1`). No `mxf_d10`.
+* **MPEG-2 decoder**: coefficients are limited to 12 bits before mismatch control, as the standard says (H.262, 7.4.3).
+  ffmpeg leaves this out, so streams that exceed the range (one of the 44 conformance streams tried) decode to other values.
+  ffmpeg's inverse transform differs in the last bit between AArch64 and other processors; ours goes with the processor in the same way, so that
+  the pictures are those of ffmpeg on x86-64 and on AArch64 (`tests/mpeg2_idct.rs`), but not the same on both.
+* **MPEG-1 / MPEG-2 speed**: slower than ffmpeg, decoding and encoding. MPEG-2 jobs of `scripts/bench.py` on GitHub's runners with four CPUs, times as fast as
+  ffmpeg: on x86-64 (EPYC 9V45 and 7763, ffmpeg 8.0.1) decoding 0.26–0.49, encoding 0.27–0.41; on AArch64 (Neoverse-N2, ffmpeg 6.1.1)
+  decoding 0.39–0.87, encoding 0.35–0.71.
+* **MPEG-1 / MPEG-2 encoder**: `-g`, `-bf`, `-q:v`, `-b:v`, `-minrate`, `-maxrate`, `-bufsize`, `-qmin`, `-qmax`, `-qdiff`, `-flags
+  cgop` / `ildct` / `ilme`, `-sc_threshold`, `-dc`, `-intra_vlc`, `-non_linear_quant`, `-alternate_scan`, `-intra_matrix`, `-inter_matrix`,
+  `-seq_disp_ext`, `-video_format`, `-gop_timecode`, `-drop_frame_timecode`, `-scan_offset` and `-force_key_frames` work. No two passes, no
+  `-mpv_flags`, no motion estimation or macroblock decision options, no closed captions. A picture of another scene
+  becomes a key picture, as in ffmpeg, but by a measure of our own (more than half of its macroblocks are better coded without
+  the picture before), so the two do not always agree. Interlaced pictures without a known field order are coded top field first
+  (ffmpeg: bottom).
+* **Program streams**: PCM of 16 bits only, named `pcm_s16be` when read (ffmpeg: `pcm_dvd`, whose packets have a header). H.264 and HEVC get
+  a program stream map, so that they are recognized again (ffmpeg writes none and takes its own files for MP3). All pictures have
+  a presentation time when read; ffmpeg gives none to the second one that starts in a packet. The navigation sectors of the `dvd`
+  format are placeholders, as in ffmpeg. A seek in a program stream starts at the picture asked for (ffmpeg started
+  9 pictures later on a test file), and the duration counts the last pictures (ffmpeg's is up to 0.12 s shorter). `-target dv` and `dv50` are refused.
+* **`fffprobe`** gives the first packet of MPEG-1 and MPEG-2 video in Matroska no decoding time; ffprobe works one out.
 * **Gray JPEG** is written with one component, as gray; ffmpeg writes three with flat chroma (a third larger). ffmpeg and macOS
   read both alike.
 * **GIF output**: the pixel formats `rgb4_byte` and `bgr4_byte` are not known. With `-gifimage 1` ffmpeg

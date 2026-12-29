@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **MPEG-2 and MPEG-1 video encoder** (`-c:v mpeg2video`, `mpeg1video`): I, P and B pictures, 4:2:0 and 4:2:2, progressive and
+  interlaced, `-q:v` or a bitrate (200 kbit/s by default, as in ffmpeg) with `-maxrate`, `-minrate` and `-bufsize`.
+  **It is slower than ffmpeg's**, as is our decoder: on x86-64 (against ffmpeg 8.0.1) decoding runs at 0.26–0.49 and encoding at 0.27–0.41 times
+  ffmpeg's speed, on AArch64 (against ffmpeg 6.1.1) at 0.39–0.87 and 0.35–0.71.
+- **MPEG program streams** are read and written: `.mpg`, `.vob`, `-f mpeg` / `vob` / `dvd` / `svcd` / `vcd`, and
+  `-target [pal-|ntsc-|film-]dvd` / `svcd` / `vcd`.
+- MXF takes MPEG-2 video, and `.mxf`, `.mpg` and `.vob` get ffmpeg's default codecs.
+- `ffprobe` shows profile, level, sample aspect ratio, field order and buffer size of MPEG-1 and MPEG-2 video.
+- MPEG-TS files that begin in the last minute before the time stamps start over have negative times at first, as in ffmpeg.
+- `yadif` and `bwdif` with `parity=auto` follow the field order of the picture.
+- MP4, MOV and Matroska say in which order the fields of interlaced pictures come, and `ffprobe` shows it.
 - **H.265 decoding is faster**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
   as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie
