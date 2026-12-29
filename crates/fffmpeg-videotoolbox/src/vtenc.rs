@@ -28,6 +28,7 @@ use crate::bitstream::{Nal, ParamSets};
 use crate::cf::{self, check, Cf, Dict, LockedPixelBuffer};
 use crate::ffi::*;
 use crate::pixels;
+use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::options::parse_size;
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, ColorRange, Encoder, EncoderConfig, Error, Frame, Packet, PixelFormat, Rational,
@@ -586,8 +587,14 @@ impl Session {
         Cf::from_owned(out).ok_or_else(|| Error::invalid("no pixel buffer"))
     }
 
-    fn encode(&self, image: &Cf, pts: CMTime, duration: CMTime, seq: usize) -> OSStatus {
+    fn encode(&self, image: &Cf, pts: CMTime, duration: CMTime, seq: usize, key: bool) -> OSStatus {
         let mut info = 0u32;
+        let forced = key.then(|| {
+            let mut d = Dict::new();
+            // SAFETY: a constant of the framework.
+            d.set_bool(unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame }, true);
+            d
+        });
         // SAFETY: valid session and pixel buffer (retained by VT for as long as needed).
         unsafe {
             VTCompressionSessionEncodeFrame(
@@ -595,7 +602,7 @@ impl Session {
                 image.as_mut_ptr(),
                 pts,
                 duration,
-                ptr::null(),
+                forced.as_ref().map_or(ptr::null(), |d| d.as_ptr()),
                 seq as *mut c_void,
                 &mut info,
             )
@@ -698,6 +705,7 @@ fn probe_parameter_sets(s: &Settings, fmt: PixelFormat) -> Result<ParamSets> {
         CMTime::new(0, den.clamp(1, i32::MAX as i64) as i32),
         CMTime::new(num, den.clamp(1, i32::MAX as i64) as i32),
         1,
+        false,
     );
     check(st, "VTCompressionSessionEncodeFrame (probe)")?;
     check(session.complete(), "VTCompressionSessionCompleteFrames (probe)")?;
@@ -725,6 +733,8 @@ pub(crate) struct VtEncoder {
     /// Write the parameter sets in-band although global headers were requested.
     inband_fallback: bool,
     next_seq: usize,
+    /// `-force_key_frames`, and what viewers ask for.
+    forced: ForcedKeys,
     /// pts of submitted frames, ascending, not yet used as a dts.
     dts_queue: VecDeque<i64>,
     first_pts: Option<i64>,
@@ -803,6 +813,7 @@ impl VtEncoder {
             sets: ParamSets::default(),
             inband_fallback: false,
             next_seq: 1,
+            forced: ForcedKeys::parse(&cfg.options, kind.name())?,
             dts_queue: VecDeque::new(),
             first_pts: None,
             last_pts: None,
@@ -989,7 +1000,8 @@ impl Encoder for VtEncoder {
         } else {
             CMTime::INVALID
         };
-        let st = self.session.encode(&image, self.cm_time(pts), cm_dur, seq);
+        let key = self.forced.wants_key(pts, self.time_base);
+        let st = self.session.encode(&image, self.cm_time(pts), cm_dur, seq, key);
         if st != 0 {
             self.session.shared.lock().pending.remove(&seq);
             self.dts_queue.pop_back();
