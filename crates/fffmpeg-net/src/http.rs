@@ -772,7 +772,7 @@ pub fn open_output(url: &str, options: &Options) -> Result<fffmpeg_core::Output>
     let headers = client.request_headers(url, &host_of(url));
     let up = client.transport.upload(url, &method, &headers).map_err(|e| connection_error(url, e))?;
     let w = BodyWriter { client, url: url.to_string(), up: Some(up) };
-    Ok(fffmpeg_core::Output::from_writer(Box::new(io::BufWriter::with_capacity(32 * 1024, w)), url))
+    Ok(fffmpeg_core::Output::buffered(Box::new(w), 32 * 1024, url))
 }
 
 /// The `-method` option.

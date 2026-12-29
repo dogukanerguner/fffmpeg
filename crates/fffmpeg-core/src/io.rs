@@ -808,9 +808,53 @@ fn to_io(e: Error) -> io::Error {
 
 enum Sink {
     File(BufWriter<File>),
+    /// A buffer that a [`Flusher`] can empty.
+    Shared(SharedSink),
     Mem(Cursor<Vec<u8>>),
     Stream(Box<dyn Write + Send>),
     Null,
+}
+
+/// What a buffer that is shared with a [`Flusher`] writes to.
+enum Below {
+    File(File),
+    Stream(Box<dyn Write + Send>),
+}
+
+impl Write for Below {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Below::File(f) => f.write(data),
+            Below::Stream(s) => s.write(data),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Below::File(f) => f.flush(),
+            Below::Stream(s) => s.flush(),
+        }
+    }
+}
+
+type SharedSink = std::sync::Arc<std::sync::Mutex<BufWriter<Below>>>;
+
+fn sink(s: &SharedSink) -> std::sync::MutexGuard<'_, BufWriter<Below>> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hands on what an [`Output`] has buffered, for whoever knows that nothing more is there for
+/// now, but does not hold the output itself.
+#[derive(Clone)]
+pub struct Flusher(SharedSink);
+
+impl Flusher {
+    pub fn flush(&self) -> Result<()> {
+        let mut s = sink(&self.0);
+        if !s.buffer().is_empty() {
+            s.flush()?;
+        }
+        Ok(())
+    }
 }
 
 /// Buffered, optionally seekable byte sink.
@@ -823,6 +867,10 @@ pub struct Output {
     name: String,
     /// Told how long the output is, see [`Output::meter`].
     meter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+}
+
+fn shared(size: usize, below: Below) -> Sink {
+    Sink::Shared(std::sync::Arc::new(std::sync::Mutex::new(BufWriter::with_capacity(size, below))))
 }
 
 impl Output {
@@ -852,27 +900,17 @@ impl Output {
             };
         }
         if is_pipe_url(url) {
-            let w = BufWriter::with_capacity(256 * 1024, io::stdout());
-            return Ok(Output {
-                sink: Sink::Stream(Box::new(w)),
-                pos: 0,
-                end: 0,
-                seekable: false,
-                name: "pipe:1".into(),
-                meter: None,
-            });
+            return Ok(Output::buffered(Box::new(io::stdout()), 256 * 1024, "pipe:1"));
         }
         let path = url.strip_prefix("file:").unwrap_or(url);
         let f = File::create(path).map_err(|e| Error::Io(io::Error::new(e.kind(), format!("{path}: {e}"))))?;
         let seekable = f.metadata().map(|m| m.is_file()).unwrap_or(false);
-        Ok(Output {
-            sink: Sink::File(BufWriter::with_capacity(1 << 20, f)),
-            pos: 0,
-            end: 0,
-            seekable,
-            name: url.to_string(),
-            meter: None,
-        })
+        // (somebody reads at the other end of a pipe that has a name)
+        let sink = match seekable {
+            true => Sink::File(BufWriter::with_capacity(1 << 20, f)),
+            false => shared(256 * 1024, Below::File(f)),
+        };
+        Ok(Output { sink, pos: 0, end: 0, seekable, name: url.to_string(), meter: None })
     }
 
     /// In-memory output; retrieve the bytes with [`Output::into_memory`].
@@ -884,6 +922,30 @@ impl Output {
             seekable: true,
             name: "memory".into(),
             meter: None,
+        }
+    }
+
+    /// Writes to `w` in blocks of up to `size` bytes, and what is there when a [`Flusher`] says so.
+    pub fn buffered(w: Box<dyn Write + Send>, size: usize, name: &str) -> Output {
+        let sink = shared(size, Below::Stream(w));
+        Output { sink, pos: 0, end: 0, seekable: false, name: name.to_string(), meter: None }
+    }
+
+    /// The means to empty the buffer from elsewhere. `None`: the output does not collect data, or
+    /// is a file, whose readers can wait; with `files` that has one, too.
+    pub fn flusher(&mut self, files: bool) -> Option<Flusher> {
+        if files && matches!(self.sink, Sink::File(_)) {
+            let Sink::File(f) = std::mem::replace(&mut self.sink, Sink::Null) else { unreachable!() };
+            // (nothing has been written yet, or it goes out here)
+            let size = f.capacity();
+            self.sink = match f.into_inner() {
+                Ok(f) => shared(size, Below::File(f)),
+                Err(e) => Sink::File(e.into_inner()),
+            };
+        }
+        match &self.sink {
+            Sink::Shared(s) => Some(Flusher(s.clone())),
+            _ => None,
         }
     }
 
@@ -925,6 +987,7 @@ impl Output {
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
         match &mut self.sink {
             Sink::File(f) => f.write_all(data)?,
+            Sink::Shared(s) => sink(s).write_all(data)?,
             Sink::Mem(c) => c.write_all(data)?,
             Sink::Stream(s) => s.write_all(data)?,
             Sink::Null => {}
@@ -977,6 +1040,13 @@ impl Output {
             Sink::File(f) if self.seekable => {
                 f.seek(SeekFrom::Start(pos))?;
             }
+            Sink::Shared(s) if self.seekable => {
+                let mut s = sink(s);
+                s.flush()?;
+                if let Below::File(f) = s.get_mut() {
+                    f.seek(SeekFrom::Start(pos))?;
+                }
+            }
             Sink::Mem(c) => {
                 c.seek(SeekFrom::Start(pos))?;
             }
@@ -994,6 +1064,7 @@ impl Output {
     pub fn flush(&mut self) -> Result<()> {
         match &mut self.sink {
             Sink::File(f) => f.flush()?,
+            Sink::Shared(s) => sink(s).flush()?,
             Sink::Mem(_) | Sink::Null => {}
             Sink::Stream(s) => s.flush()?,
         }
@@ -1083,6 +1154,48 @@ mod tests {
         assert_eq!(i.read_u8().unwrap(), data[299_999]);
         assert!(i.read_u8().unwrap_err().is_eof());
     }
+    #[test]
+    fn a_flusher_empties_the_buffer() {
+        #[derive(Clone, Default)]
+        struct Seen(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Seen {
+            fn write(&mut self, d: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(d);
+                Ok(d.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let seen = Seen::default();
+        let mut o = Output::buffered(Box::new(seen.clone()), 100, "t");
+        let f = o.flusher(false).unwrap();
+        o.write(b"abc").unwrap();
+        assert!(seen.0.lock().unwrap().is_empty());
+        f.flush().unwrap();
+        assert_eq!(&seen.0.lock().unwrap()[..], b"abc");
+        assert_eq!(o.tell(), 3);
+        assert!(Output::memory().flusher(true).is_none());
+    }
+
+    #[test]
+    fn a_file_with_a_flusher() {
+        let p = std::env::temp_dir().join(format!("fff-flusher-{}", std::process::id()));
+        let mut o = Output::create(&p.to_string_lossy()).unwrap();
+        assert!(o.flusher(false).is_none());
+        let f = o.flusher(true).unwrap();
+        o.write(b"0123456789").unwrap();
+        f.flush().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"0123456789");
+        o.seek(2).unwrap();
+        o.write(b"xy").unwrap();
+        o.seek_end().unwrap();
+        o.write(b"!").unwrap();
+        drop((o, f));
+        assert_eq!(std::fs::read(&p).unwrap(), b"01xy456789!");
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn reads_of_up_to_a_length() {
         let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
