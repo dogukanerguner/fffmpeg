@@ -63,18 +63,24 @@ fn bits(r: &mut BitReader, n: usize) -> Result<Vec<u8>> {
     for _ in 0..n / 8 {
         out.push(r.read(8)? as u8);
     }
-    if n % 8 != 0 {
+    if !n.is_multiple_of(8) {
         out.push((r.read(n as u32 % 8)? << (8 - n % 8)) as u8);
     }
     Ok(out)
 }
 
 impl Config {
-    /// From a description. Some end behind the configuration of the decoder; what is not
-    /// there is taken for zero.
+    /// From a description. Some end behind the configuration of the decoder; what is not there
+    /// is taken for zero. GStreamer's go on with the extension for SBR (0x2b7) that belongs to
+    /// files; as the kind of frame that would be 2, which does not exist.
     pub fn parse(b: &[u8]) -> Result<Config> {
         let r = &mut BitReader::new(b);
         let (config, version) = Config::head(r)?;
+        let end = r.position();
+        if r.read(11).is_ok_and(|v| v == 0x2b7) {
+            return Ok(config);
+        }
+        r.seek_bits(end);
         match Config::rest(r, version) {
             Err(e @ Error::Unsupported(_)) => Err(e),
             _ => Ok(config),
@@ -214,9 +220,10 @@ mod tests {
         // more than what is needed: left away
         let c = Config::parse(&Config::write(&[0x12, 0x10, 0x56, 0xe5, 0]).unwrap()).unwrap();
         assert_eq!(c.asc, [0x12, 0x10]);
-        // without its end
-        let c = Config::parse(&[0x40, 0, 0x23, 0x10]).unwrap();
-        assert_eq!(c, Config { asc: vec![0x11, 0x88], frames: 1 });
+        // without its end; as GStreamer 1.28 writes it
+        for b in [&[0x40, 0, 0x23, 0x10][..], &[0x40, 0, 0x23, 0x10, 0xad, 0xca, 0]] {
+            assert_eq!(Config::parse(b).unwrap(), Config { asc: vec![0x11, 0x88], frames: 1 });
+        }
         // two streams, ALS, no channels
         for bad in [&[0x40, 0x10, 0x26, 0x10][..], &[0x40, 0, 0xf8, 0x90, 0, 0], &[0x40, 0, 0x26, 0, 0, 0], &[0x40]] {
             assert!(Config::parse(bad).is_err(), "{bad:?}");
