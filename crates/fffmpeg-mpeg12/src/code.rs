@@ -165,23 +165,26 @@ impl Chooser<'_> {
             // SAFETY: the processor has what `run_wide` is compiled for.
             return unsafe { self.run_wide() };
         }
-        self.run_on()
+        self.run_on::<false>()
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
     fn run_wide(&self) -> (Vec<Choice>, f64) {
-        self.run_on()
+        self.run_on::<true>()
     }
 
+    /// `WIDE` promises what `run_wide` is compiled for. (Whatever is called from here has to be
+    /// inlined or to have a wide form of its own: a function or closure that is not inlined is
+    /// compiled for any processor.)
     #[inline(always)]
-    fn run_on(&self) -> (Vec<Choice>, f64) {
+    fn run_on<const WIDE: bool>(&self) -> (Vec<Choice>, f64) {
         let across = self.job.across;
         let mut out: Vec<Choice> = Vec::with_capacity(across);
         let mut left = [[0; 2]; 2];
         let mut variance = 0.0;
         for x in 0..across {
-            let c = self.choose(x, left, out.last());
+            let c = self.choose::<WIDE>(x, left, out.last());
             for (s, flag) in [(0, FORWARD), (1, BACKWARD)] {
                 if c.intra {
                     left[s] = [0, 0];
@@ -199,6 +202,7 @@ impl Chooser<'_> {
     }
 
     /// The variance of the macroblock, less its prediction.
+    #[inline(always)]
     fn left_over(&self, x: usize, c: &Choice) -> f64 {
         let pitch = self.source.stride[0];
         let block = &self.source.data[0][self.row * 16 * pitch + x * 16..];
@@ -221,21 +225,14 @@ impl Chooser<'_> {
                 second = true;
             }
         }
-        let (mut sum, mut squares) = (0i32, 0i32);
-        for (a, b) in block.chunks(pitch).zip(patch.chunks_exact(16)) {
-            for (a, b) in a[..16].iter().zip(b) {
-                let d = i32::from(*a) - i32::from(*b);
-                sum += d;
-                squares += d * d;
-            }
-        }
+        let (sum, squares) = crate::simd::sum_and_squares(block, pitch, &patch, 16);
         let mean = f64::from(sum) / 256.0;
         // (the mean of a prediction's error has to be coded as well)
         f64::from(squares) / 256.0 - if c.intra { mean * mean } else { 0.0 }
     }
 
     #[inline(always)]
-    fn choose(&self, x: usize, left: [[i32; 2]; 2], last: Option<&Choice>) -> Choice {
+    fn choose<const WIDE: bool>(&self, x: usize, left: [[i32; 2]; 2], last: Option<&Choice>) -> Choice {
         let (across, down) = (self.job.across, self.job.down);
         let pitch = self.source.stride[0];
         let block = &self.source.data[0][self.row * 16 * pitch + x * 16..];
@@ -271,7 +268,7 @@ impl Chooser<'_> {
                 reach[1] /= 2;
             }
             let search = Search { from, block, pitch, x: x as i32 * 16, y: y as i32, h, reach, price, near };
-            let (v, cost) = search.run(more);
+            let (v, cost) = search.best::<WIDE>(more);
             Some((v, cost, search.rate(v)))
         };
         let mut best = Choice { intra: true, ..Default::default() };

@@ -91,7 +91,24 @@ impl Search<'_> {
         }
     }
 
-    /// The best vector and its cost.
+    /// The best vector and its cost. `WIDE` promises AVX2 and what goes with it.
+    #[inline(always)]
+    pub fn best<const WIDE: bool>(&self, candidates: &[[i32; 2]]) -> ([i32; 2], u32) {
+        #[cfg(target_arch = "x86_64")]
+        if WIDE {
+            #[allow(unsafe_code)]
+            // SAFETY: as promised.
+            return unsafe { self.run_wide(candidates) };
+        }
+        self.run(candidates)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,lzcnt")]
+    fn run_wide(&self, candidates: &[[i32; 2]]) -> ([i32; 2], u32) {
+        self.run(candidates)
+    }
+
     #[inline(always)]
     pub fn run(&self, candidates: &[[i32; 2]]) -> ([i32; 2], u32) {
         let lim = self.limits();

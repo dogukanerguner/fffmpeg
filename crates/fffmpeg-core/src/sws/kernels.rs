@@ -1123,6 +1123,7 @@ pub fn v_deep(tier: Tier, taps: &[VTap<'_>], bits: u32, out: &mut [u16]) {
     let _ = tier;
     let n = out.len();
     assert!(taps.iter().all(|(r, _)| r.len() >= n));
+    #[allow(unused_mut)] // (it stays on processors without an implementation of its own)
     let mut done = 0;
     #[cfg(target_arch = "x86_64")]
     if tier >= Tier::Avx2 {
