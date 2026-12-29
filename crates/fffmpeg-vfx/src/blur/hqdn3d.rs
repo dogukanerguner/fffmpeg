@@ -110,7 +110,7 @@ impl VideoFilter for Hqdn3d {
         }
         let bytes = fmt.desc().depth.div_ceil(8) as usize;
         let mut dsts: Vec<Plane> =
-            dims.iter().map(|(w, h)| Plane { data: self.pool.take(w * h * bytes), stride: w * bytes }).collect();
+            dims.iter().map(|(w, h)| Plane { data: self.pool.take(w * h * bytes).into(), stride: w * bytes }).collect();
         let up = 16 - fmt.desc().depth as u32;
         let coefs = &self.coefs;
         frame.planes[..n]
@@ -129,7 +129,7 @@ impl VideoFilter for Hqdn3d {
         for (p, pl) in dsts.into_iter().enumerate() {
             if !pl.data.is_empty() {
                 let old = std::mem::replace(&mut frame.planes[p], pl);
-                self.pool.give(old.data);
+                self.pool.give(old.data.reclaim().unwrap_or_default());
             }
         }
         out.push(frame);

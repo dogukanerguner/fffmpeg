@@ -1571,7 +1571,7 @@ mod tests {
                 let end = if pl == 0 { end } else { 128 };
                 let data: Vec<u8> =
                     plane.data.iter().map(|&s| (end + (((s as i32 - end) * gain) >> 6)).clamp(0, 255) as u8).collect();
-                plane.data = data;
+                plane.data = data.into();
             }
             v
         };

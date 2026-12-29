@@ -139,7 +139,7 @@ fn neon(lanes: &mut Lanes, coders: &mut [&mut RangeEncoder; LANES], blocks: [&[[
             let hi = |p: [uint64x2_t; 2]| vreinterpretq_u16_u64(vtrn2q_u64(p[0], p[1]));
             let rows = [lo(e0), lo(o0), lo(e1), lo(o1), hi(e0), hi(o0), hi(e1), hi(o1)];
             for pair in rows.as_chunks::<2>().0 {
-                for &w in pair {
+                let decisions = pair.map(|w| {
                     let bit = vtstq_u16(w, vdupq_n_u16(1));
                     let p = vbicq_u16(w, vdupq_n_u16(1));
                     let one = vuzp2q_u16(
@@ -153,16 +153,26 @@ fn neon(lanes: &mut Lanes, coders: &mut [&mut RangeEncoder; LANES], blocks: [&[[
                     let shift = vandq_u16(small, vdupq_n_u16(8));
                     range = vbslq_u16(small, vshlq_n_u16::<8>(new), new);
                     pending = vaddq_u16(pending, shift);
-                    let (l, s) = (
-                        [vmovl_u16(vget_low_u16(less)), vmovl_high_u16(less)],
-                        [vmovl_u16(vget_low_u16(shift)), vmovl_high_u16(shift)],
-                    );
-                    for i in 0..2 {
-                        let s = [vmovl_u32(vget_low_u32(s[i])), vmovl_high_u32(s[i])];
-                        high[2 * i] =
-                            vshlq_u64(vsubw_u32(high[2 * i], vget_low_u32(l[i])), vreinterpretq_s64_u64(s[0]));
-                        high[2 * i + 1] = vshlq_u64(vsubw_high_u32(high[2 * i + 1], l[i]), vreinterpretq_s64_u64(s[1]));
-                    }
+                    (less, shift)
+                });
+                // Both at once: ((high - a) << s - b) << t = (high << s + t) - ((a << s) + b << t).
+                // What is subtracted is less than the range before, so 32 bits are enough.
+                // Neoverse cores shift, and widen with VMOVL, in only two of their four
+                // vector units: this has few shifts, and widens by interleaving with zeros.
+                let [(a, s), (b, t)] = decisions;
+                let wide = |v: uint16x8_t| {
+                    let zero = vdupq_n_u16(0);
+                    [vreinterpretq_u32_u16(vzip1q_u16(v, zero)), vreinterpretq_u32_u16(vzip2q_u16(v, zero))]
+                };
+                let (a, b, s, t) = (wide(a), wide(b), wide(s), wide(t));
+                for i in 0..2 {
+                    let less = vaddq_u32(vshlq_u32(a[i], vreinterpretq_s32_u32(s[i])), b[i]);
+                    let less = vshlq_u32(less, vreinterpretq_s32_u32(t[i]));
+                    let (shift, zero) = (vaddq_u32(s[i], t[i]), vdupq_n_u32(0));
+                    let first = vreinterpretq_s64_u32(vzip1q_u32(shift, zero));
+                    let second = vreinterpretq_s64_u32(vzip2q_u32(shift, zero));
+                    high[2 * i] = vsubw_u32(vshlq_u64(high[2 * i], first), vget_low_u32(less));
+                    high[2 * i + 1] = vsubw_high_u32(vshlq_u64(high[2 * i + 1], second), less);
                 }
                 let full = vcgtq_u16(pending, vdupq_n_u16(FULL));
                 let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(vmovn_u16(full)));

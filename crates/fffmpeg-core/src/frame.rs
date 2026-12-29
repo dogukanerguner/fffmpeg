@@ -4,12 +4,13 @@ use crate::options::Metadata;
 use crate::pixfmt::{ColorInfo, PixelFormat};
 use crate::rational::Rational;
 use crate::sample::{AudioData, SampleFormat};
+use crate::samples::Samples;
 
 /// One plane of a picture. Rows are `stride` bytes apart; `stride` may exceed the
 /// visible row size.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plane {
-    pub data: Vec<u8>,
+    pub data: Samples,
     pub stride: usize,
 }
 
@@ -94,7 +95,7 @@ impl VideoFrame {
         let planes = (0..n)
             .map(|p| {
                 let stride = format.plane_row_bytes(p, width);
-                Plane { data: vec![0u8; stride * format.plane_height(p, height)], stride }
+                Plane { data: vec![0u8; stride * format.plane_height(p, height)].into(), stride }
             })
             .collect();
         VideoFrame {
@@ -126,7 +127,7 @@ impl VideoFrame {
             let n = p.stride * format.plane_height(i, height);
             // the other planes may end up behind the first (`into_packed_bytes`)
             let room = if i == 0 { format.image_size(width, height) } else { n };
-            p.data = bytes_for_overwrite_in(n, room);
+            p.data = bytes_for_overwrite_in(n, room).into();
         }
         f
     }
@@ -259,7 +260,10 @@ impl VideoFrame {
         if self.planes.is_empty() || self.planes[0].stride != rb0 || self.planes[0].data.len() < size0 {
             return self.to_packed_bytes();
         }
-        let mut out = std::mem::take(&mut self.planes[0].data);
+        if self.planes[0].data.is_lent() {
+            return self.to_packed_bytes();
+        }
+        let mut out = std::mem::take(&mut self.planes[0].data).into_vec();
         out.truncate(size0);
         out.reserve_exact(total.saturating_sub(size0));
         for (i, p) in self.planes.iter().enumerate().skip(1) {
@@ -289,7 +293,7 @@ impl VideoFrame {
         for (i, p) in self.planes.iter_mut().enumerate() {
             p.data.truncate(size(i));
         }
-        Ok(self.planes.into_iter().map(|p| p.data).collect())
+        Ok(self.planes.into_iter().map(|p| p.data.into_vec()).collect())
     }
 
     pub fn write_packed(&self, out: &mut Vec<u8>) {
@@ -318,7 +322,7 @@ impl VideoFrame {
         for p in 0..n {
             let stride = format.plane_row_bytes(p, width);
             let size = stride * format.plane_height(p, height);
-            planes.push(Plane { data: data[off..off + size].to_vec(), stride });
+            planes.push(Plane { data: data[off..off + size].to_vec().into(), stride });
             off += size;
         }
         let mut f = VideoFrame::new(PixelFormat::Gray8, 0, 0);
@@ -341,7 +345,7 @@ impl VideoFrame {
             if data.len() != p.stride * format.plane_height(i, height) {
                 return Err(Error::invalid(format!("raw picture: wrong size of plane {i}")));
             }
-            p.data = data;
+            p.data = data.into();
         }
         Ok(f)
     }
@@ -360,12 +364,12 @@ impl VideoFrame {
         for p in 1..n {
             let stride = format.plane_row_bytes(p, width);
             let size = stride * format.plane_height(p, height);
-            rest.push(Plane { data: data[off..off + size].to_vec(), stride });
+            rest.push(Plane { data: data[off..off + size].to_vec().into(), stride });
             off += size;
         }
         data.truncate(size0);
         let mut planes = Vec::with_capacity(n);
-        planes.push(Plane { data, stride: format.plane_row_bytes(0, width) });
+        planes.push(Plane { data: data.into(), stride: format.plane_row_bytes(0, width) });
         planes.extend(rest);
         let mut f = VideoFrame::new(PixelFormat::Gray8, 0, 0);
         f.format = format;

@@ -142,6 +142,192 @@ di_kernel!(di_s32, f64, i32, fma64, false, |y: f64| y as i32);
 di_kernel!(di_f32, f32, f32, fma32, true, |y: f32| y);
 di_kernel!(di_f64, f64, f64, fma64, true, |y: f64| y);
 
+/// Two channels side by side in single precision, with the results of `di_s16` and `di_f32`.
+///
+/// Every output has to wait for the one before it, which leaves time for a second channel.
+/// The samples are converted in blocks: single ones loaded and stored within the recursion
+/// cost more than the arithmetic. The instructions are spelled out because what compilers
+/// make of the same loop differs by a factor of five.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+mod pair {
+    use super::{Coeffs, Di};
+    #[cfg(target_arch = "aarch64")]
+    use std::arch::aarch64::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    /// Frames converted at a time.
+    const BLOCK: usize = 64;
+
+    #[cfg(target_arch = "aarch64")]
+    type V = float32x2_t;
+    #[cfg(target_arch = "x86_64")]
+    type V = __m128;
+
+    #[inline(always)]
+    fn load(v: &[f32; 2]) -> V {
+        // SAFETY: NEON and SSE2 belong to these architectures, and two values are read.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            vld1_f32(v.as_ptr())
+        }
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_castpd_ps(_mm_load_sd(v.as_ptr().cast()))
+        }
+    }
+
+    #[inline(always)]
+    fn store(to: &mut [f32; 2], v: V) {
+        // SAFETY: NEON and SSE2 belong to these architectures, and two values are written.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            vst1_f32(to.as_mut_ptr(), v)
+        }
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_store_sd(to.as_mut_ptr().cast(), _mm_castps_pd(v))
+        }
+    }
+
+    #[inline(always)]
+    fn mul(a: V, b: V) -> V {
+        // SAFETY: NEON and SSE2 belong to these architectures.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            vmul_f32(a, b)
+        }
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_mul_ps(a, b)
+        }
+    }
+
+    #[inline(always)]
+    fn add(a: V, b: V) -> V {
+        // SAFETY: NEON and SSE2 belong to these architectures.
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            vadd_f32(a, b)
+        }
+        // SAFETY: as above.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            _mm_add_ps(a, b)
+        }
+    }
+
+    /// `a * b + c`, fused where [`crate::util::fma32`] is.
+    #[inline(always)]
+    fn fma(a: V, b: V, c: V) -> V {
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        // SAFETY: NEON belongs to the architecture.
+        unsafe {
+            vfma_f32(c, a, b)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_vendor = "apple")))]
+        add(mul(a, b), c)
+    }
+
+    /// `blend`: always go through the dry/wet sum.
+    pub fn run<S: Copy>(
+        x: [&mut [S]; 2],
+        c: &Coeffs,
+        st: [&mut Di; 2],
+        mix: f64,
+        blend: bool,
+        get: impl Fn(S) -> f32 + Copy,
+        put: impl Fn(f32) -> S + Copy,
+    ) {
+        if blend || mix != 1.0 {
+            body::<S, true>(x, c, st, mix, get, put)
+        } else {
+            body::<S, false>(x, c, st, mix, get, put)
+        }
+    }
+
+    #[inline(always)]
+    fn body<S: Copy, const BLEND: bool>(
+        [x, y]: [&mut [S]; 2],
+        c: &Coeffs,
+        [s, t]: [&mut Di; 2],
+        mix: f64,
+        get: impl Fn(S) -> f32 + Copy,
+        put: impl Fn(f32) -> S + Copy,
+    ) {
+        let [b0, b1, b2, a1, a2] = [c.b0, c.b1, c.b2, -c.a1, -c.a2].map(|v| load(&[v as f32; 2]));
+        let (wet, dry) = (load(&[mix as f32; 2]), load(&[(1.0 - mix) as f32; 2]));
+        let [mut i1, mut i2, mut o1, mut o2] =
+            [[s.i1, t.i1], [s.i2, t.i2], [s.o1, t.o1], [s.o2, t.o2]].map(|v| load(&v.map(|v| v as f32)));
+        for (x, y) in x.chunks_mut(BLOCK).zip(y.chunks_mut(BLOCK)) {
+            let mut frames = [[0.0; 2]; BLOCK];
+            let n = x.len().min(y.len());
+            for ((f, x), y) in frames.iter_mut().zip(x.iter()).zip(y.iter()) {
+                *f = [get(*x), get(*y)];
+            }
+            for f in &mut frames[..n] {
+                let inp = load(f);
+                let sum = fma(inp, b0, fma(i2, b2, mul(i1, b1)));
+                let sum = fma(o1, a1, fma(o2, a2, sum));
+                (i2, i1, o2, o1) = (i1, inp, o1, sum);
+                store(f, if BLEND { add(mul(sum, wet), mul(inp, dry)) } else { sum });
+            }
+            for ((f, x), y) in frames.iter().zip(x.iter_mut()).zip(y.iter_mut()) {
+                (*x, *y) = (put(f[0]), put(f[1]));
+            }
+        }
+        let [i1, i2, o1, o2] = [i1, i2, o1, o2].map(|v| {
+            let mut to = [0.0; 2];
+            store(&mut to, v);
+            to.map(|v| v as f64)
+        });
+        *s = Di { i1: i1[0], i2: i2[0], o1: o1[0], o2: o2[0] };
+        *t = Di { i1: i1[1], i2: i2[1], o1: o1[1], o2: o2[1] };
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The same bits as one channel after the other, across calls and block sizes.
+        #[test]
+        fn same_as_single_channels() {
+            let c = Coeffs { b0: 0.98, b1: -1.9, b2: 0.97, a1: -1.95, a2: 0.96 };
+            let mut seed = 1u32;
+            let mut noise = |n: usize| -> Vec<i16> {
+                let mut next = || {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 16) as i16
+                };
+                (0..n).map(|_| next()).collect()
+            };
+            for mix in [1.0, 0.3] {
+                let (mut a, mut b) = ([Di::default(); 2], [Di::default(); 2]);
+                let (mut fa, mut fb) = (a, b);
+                for n in [0, 1, 63, 64, 65, 1000] {
+                    let old = [noise(n), noise(n)];
+                    let (mut one, mut two) = (old.clone(), old.clone());
+                    one.iter_mut().zip(&mut a).for_each(|(x, st)| super::super::di_s16(x, &c, st, mix));
+                    let ([x, y], [s, t]) = (&mut two, &mut b);
+                    run([x, y], &c, [s, t], mix, false, |v| v as f32, |v| v as i16);
+                    assert_eq!(one, two);
+                    let bits = |v: &[Vec<f32>; 2]| v.clone().map(|v| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+                    let mut one = old.map(|x| x.iter().map(|v| *v as f32 / 32768.0).collect::<Vec<_>>());
+                    let mut two = one.clone();
+                    one.iter_mut().zip(&mut fa).for_each(|(x, st)| super::super::di_f32(x, &c, st, mix));
+                    let ([x, y], [s, t]) = (&mut two, &mut fb);
+                    run([x, y], &c, [s, t], mix, true, |v| v, |v| v);
+                    assert_eq!(bits(&one), bits(&two));
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Lowpass,
@@ -370,6 +556,22 @@ impl FrameDsp for BiquadFilter {
                     }
                 }
             };
+        }
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+        if let ([s, t], [true, true]) = (&mut self.di[..], &self.enabled[..]) {
+            match &mut a.data {
+                AudioData::S16(ch) => {
+                    if let [x, y] = &mut ch[..] {
+                        return pair::run([x, y], &c, [s, t], mix, false, |v| v as f32, |v| v as i16);
+                    }
+                }
+                AudioData::F32(ch) => {
+                    if let [x, y] = &mut ch[..] {
+                        return pair::run([x, y], &c, [s, t], mix, true, |v| v, |v| v);
+                    }
+                }
+                _ => {}
+            }
         }
         match &mut a.data {
             AudioData::S16(ch) => each!(ch, di_s16),

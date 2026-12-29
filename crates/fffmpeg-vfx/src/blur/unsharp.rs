@@ -331,7 +331,7 @@ mod tests {
             for (sx, sy, amount) in [(2, 2, 65536), (1, 4, -78643), (6, 6, 163840), (11, 11, 327680), (11, 1, -131072)]
             {
                 let run = |t: Tier| {
-                    let mut dst = Plane { data: vec![0x55; w * h], stride: w };
+                    let mut dst = Plane { data: vec![0x55; w * h].into(), stride: w };
                     unsharp_plane(t, &src, &mut dst, w, h, Param { sx, sy, amount });
                     dst.data
                 };

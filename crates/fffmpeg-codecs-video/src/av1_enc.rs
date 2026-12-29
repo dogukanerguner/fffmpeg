@@ -306,7 +306,7 @@ fn fill<T: Pixel>(dst: &mut rav1e::Frame<T>, frame: &VideoFrame) {
         } else {
             // The last row is shorter than the stride (allowed by `Plane`): rav1e copies
             // whole strides only, so give it a padded copy.
-            let mut padded = src.data.clone();
+            let mut padded = src.data.to_vec();
             padded.resize(src.stride * rows, 0);
             plane.copy_from_raw_u8(&padded, src.stride, bytes);
         }

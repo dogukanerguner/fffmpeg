@@ -13,6 +13,17 @@
 - **HEIC and AVIF still pictures** are read: photos in tiles come out as one picture, turned, mirrored and cropped as the file
   says, with ffmpeg's samples. `-vf` works on them (ffmpeg refuses it on a picture in tiles). Where a file mirrors first and
   turns then, the picture is that of macOS and the standard; ffmpeg takes both for the same.
+- **AV1 decoding is faster with several threads.** Up to full HD, four pictures are decoded at the same time with four threads,
+  and up to six with more; it was two for four threads. A synthetic clip in 1080p, against ffmpeg 8.0.1 with dav1d on
+  four CPUs: 1.31 times as fast on an Intel Xeon 8573C and 1.40 times on a Neoverse-V3 (a tie before, 0.98 and 0.97 times), with 112
+  and 119 MB of memory (ffmpeg: 112 and 125 MB; 86 and 98 MB before). With one thread the library, rav1d, still takes 4 to 8 % longer than dav1d.
+- Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
+  about 1 % less time; on all cores there is no measurable difference. H.265 takes 1 to 9 % less time and up to 16 % less memory.
+  Against ffmpeg 8.0.1 on four CPUs, H.265 is now 1.05 to 1.12 times as fast with 8 bits and 1.09 to 1.17 times with 10 bits on an
+  Intel Xeon 6975P-C, but no faster on a Xeon 8573C: 0.97 to 1.01 times with 8 bits, 1.00 to 1.08 times with 10 bits.
+- FFV1 encoding with the range coder takes 2 to 4 % less time on a Neoverse-N2: 1.21 times as fast as ffmpeg 8.0.1 (1.17 before).
+- `equalizer`, `highpass` and the other biquad filters work on both channels of a stereo stream at once: a chain of two of them
+  and a compressor needs 7 to 14 % less CPU time.
 - AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
   ffmpeg's time stamps (some were lost or came at the wrong time).
 - `fffprobe`: `avg_frame_rate` of raw H.264, H.265 and MPEG video is 25/1 or what `-framerate` says, `field_order` of H.265 in
@@ -44,6 +55,14 @@
   2 % ahead (6 % behind before); these two search longer than the default. **It takes more time** than before, `medium` and `slow` about 13 to
   20 %, `slower` 5 to 10 %, `fast` 11 to 13 %, and still less than libx264: `medium` and `slow` 0.90–0.97 times as long on x86-64 with one
   thread, `slower` 0.90–0.99, and 0.62–0.71 on arm64.
+- **`libx264`: the translation of options into x264's parameters is written anew**, from x264's API, ffmpeg's documentation and the
+  parameter string x264 leaves in every stream; a test compares more than 300 command lines with ffmpeg 8, byte for byte. What was
+  different from ffmpeg and no longer is: `-cmp sad`; interlaced pictures are coded bottom field first unless marked otherwise (and
+  `-top` works); `-me_method` counts in a first pass, and of `-me_method` and `-motion-est` the later one; `x264opts` are not
+  undone by the first pass; the same parameter in `x264opts` / `x264-params` and as option (`crf`, `crf_max`, `maxrate` with
+  `bufsize`, aspect ratio); quoting in `x264-params`; sample aspect ratios with large terms; `-chroma_sample_location` is written
+  into the stream; `-rc_init_occupancy 0`; values out of range are refused; `-pass 2` with `-crf` or `-qp` is refused; `gray10le`.
+  The spellings with underscore (`-aq_mode`, `-psy_rd`, ...), which ffmpeg does not know, are gone.
 - `-tune psnr` with `libfffh264`: CRF is on libx264's scale within 0.2 dB, as with `-tune ssim`.
 - **MXF** (`.mxf`, operational pattern 1a) is read and written: H.264 by stream copy with `pcm_s16le` or `pcm_s24le`, frame
   wrapped, with an index table, timecode and metadata as in ffmpeg's files.
