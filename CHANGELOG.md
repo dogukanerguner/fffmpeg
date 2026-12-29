@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **MPEG-1 and MPEG-2 video are decoded and encoded faster**, with hand-written code for x86-64 (SSE2, AVX2) and AArch64. Against
+  ffmpeg 8.0.1 on GitHub's runners with four CPUs, MPEG-2 in 1080p: on a Neoverse-N2 decoding is 1.48–1.72 times as fast on all
+  cores and 1.09–1.13 times with one thread, encoding 1.52–1.89 and 1.19–1.34 times; on Intel Xeons (6975P-C, 8370C) decoding
+  1.14–1.32 and 1.03–1.17 times, encoding 1.05–1.39 and 1.00–1.09 times. In 0.7.0 all of these were below 1.
+- JPEG and MJPEG pictures are ffmpeg's to the last bit on x86-64, too, not only on AArch64.
 - **H.265 decoding is faster again on x86-64**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
   in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
   as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64, against ffmpeg
