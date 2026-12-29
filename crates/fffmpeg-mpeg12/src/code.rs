@@ -212,20 +212,11 @@ impl Chooser<'_> {
                     for f in 0..2 {
                         let v = c.mv[f][s];
                         let from = r.source(0).field(c.select[f][s]);
-                        crate::mc::predict::<false>(
-                            from,
-                            px + v[0],
-                            py / 2 + v[1],
-                            16,
-                            8,
-                            &mut patch[f * 16..],
-                            32,
-                            second,
-                        );
+                        crate::mc::predict(from, px + v[0], py / 2 + v[1], 16, 8, &mut patch[f * 16..], 32, second);
                     }
                 } else {
                     let v = c.mv[0][s];
-                    crate::mc::predict::<false>(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, second);
+                    crate::mc::predict(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, second);
                 }
                 second = true;
             }
@@ -310,7 +301,7 @@ impl Chooser<'_> {
             let (px, py) = (x as i32 * 32, self.row as i32 * 32);
             for (s, v, average) in [(0, f, false), (1, b, true)] {
                 if let Some(r) = self.job.refs[s] {
-                    crate::mc::predict::<false>(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, average);
+                    crate::mc::predict(r.source(0), px + v[0], py + v[1], 16, 16, &mut patch, 16, average);
                 }
             }
             let dirs = FORWARD | BACKWARD;

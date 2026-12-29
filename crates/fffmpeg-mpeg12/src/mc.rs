@@ -22,20 +22,10 @@ impl<'a> Source<'a> {
 }
 
 /// Predict `w * h` samples from the position `(x, y)` in half samples; `average` with what
-/// `out` holds already. `SOON`: the next blocks to the
-/// right are likely to come next.
+/// `out` holds already.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn predict<const SOON: bool>(
-    s: Source,
-    x: i32,
-    y: i32,
-    w: usize,
-    h: usize,
-    out: &mut [u8],
-    stride: usize,
-    average: bool,
-) {
+pub(crate) fn predict(s: Source, x: i32, y: i32, w: usize, h: usize, out: &mut [u8], stride: usize, average: bool) {
     let (hx, hy) = ((x & 1) as usize, (y & 1) as usize);
     let (x, y) = (x >> 1, y >> 1);
     let inside = x >= 0
@@ -45,11 +35,6 @@ pub(crate) fn predict<const SOON: bool>(
         && s.data.len() >= (y as usize + h + hy - 1) * s.stride + x as usize + w + hx;
     if inside {
         let from = &s.data[y as usize * s.stride + x as usize..];
-        if SOON && x as usize & 63 < w {
-            // the last one of the next 64 columns (the lines before it were asked for before)
-            crate::simd::soon(from, s.stride, h + hy, 127);
-            crate::simd::soon(out, stride, h, 127);
-        }
         return blend(from, s.stride, hx, hy, w, h, out, stride, average);
     }
     outside(s, (x, y), (hx, hy), (w, h), out, stride, average);
@@ -166,7 +151,7 @@ mod tests {
         let at = |x: i32, y: i32| u32::from(data[(y.clamp(0, 31) * 32 + x.clamp(0, 31)) as usize]);
         for (x, y) in [(8, 8), (9, 8), (8, 9), (9, 9), (-5, -7), (45, 47), (1000, -1000)] {
             let mut out = [0u8; 256];
-            predict::<true>(s, x, y, 16, 16, &mut out, 16, false);
+            predict(s, x, y, 16, 16, &mut out, 16, false);
             for j in 0..16 {
                 for i in 0..16 {
                     let (a, b) = ((x >> 1) + i, (y >> 1) + j);

@@ -540,7 +540,7 @@ impl Job<'_> {
             let pitch = band.stride[p];
             let line = y * t.step + t.parity - base;
             let out = &mut band.planes[p][line * pitch + (t.x * 16 >> sx)..];
-            predict::<true>(
+            predict(
                 src,
                 (t.x * 32 >> sx) as i32 + v[0],
                 y as i32 * 2 + v[1],
