@@ -461,6 +461,7 @@ impl Session {
                     #[cfg(test)]
                     self.material.extend_from_slice(&keys);
                     self.keys = Context::pair(profile, &keys, self.client);
+                    self.ice.settle();
                     if self.keys.is_none() {
                         trouble = Some(format!("the server chose {profile:?}, which was not offered"));
                     }

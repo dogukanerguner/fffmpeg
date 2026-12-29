@@ -213,6 +213,8 @@ pub struct Ice {
     tie: [u8; 8],
     ways: Vec<Way>,
     chosen: Option<SocketAddr>,
+    /// The other side sends there, too: it has understood which one it is.
+    is_settled: bool,
     /// Names that addresses have only here, and the addresses.
     names: Vec<(SocketAddr, SocketAddr)>,
     /// Of the way that is chosen: the last answer.
@@ -221,8 +223,17 @@ pub struct Ice {
 
 impl Ice {
     pub fn new(own: Login, peer: Login, candidates: &[SocketAddr], now: Instant) -> Ice {
-        let mut ice =
-            Ice { own, peer, controlling: true, tie: random(), ways: vec![], chosen: None, names: vec![], heard: now };
+        let mut ice = Ice {
+            own,
+            peer,
+            controlling: true,
+            tie: random(),
+            ways: vec![],
+            chosen: None,
+            is_settled: false,
+            names: vec![],
+            heard: now,
+        };
         candidates.iter().for_each(|c| ice.add(*c, now));
         ice
     }
@@ -242,6 +253,21 @@ impl Ice {
 
     fn real(&self, a: SocketAddr) -> Option<SocketAddr> {
         self.names.iter().find(|n| n.0 == a).map(|n| n.1)
+    }
+
+    pub fn settle(&mut self) {
+        self.is_settled = true;
+    }
+
+    /// Between two checks of the way that is chosen. Until both sides use it, it is named again and
+    /// again: the server may have heard that before it knew that the way works (pion), and then
+    /// waited for the next time.
+    fn pause(&self) -> Duration {
+        if self.is_settled {
+            CONSENT
+        } else {
+            AGAIN * 2
+        }
     }
 
     /// Where to send, once there is a way that both sides have agreed on.
@@ -282,13 +308,14 @@ impl Ice {
                 m.put(USE_CANDIDATE, &[]);
             }
             out.push((self.ways[i].to, m.done(self.peer.password.as_bytes())));
+            let pause = self.pause();
             let w = &mut self.ways[i];
             if w.sent.len() >= 16 {
                 w.sent.remove(0);
             }
             w.sent.push(id);
             match chosen {
-                Some(_) => w.next = now + CONSENT,
+                Some(_) => w.next = now + pause,
                 None => {
                     w.next = now + w.wait;
                     w.wait = (w.wait * 2).min(RARELY);
@@ -340,7 +367,7 @@ impl Ice {
                 let was = std::mem::replace(&mut self.ways[i].works, true);
                 if !self.controlling && self.ways[i].named && self.chosen.is_none() {
                     (self.chosen, self.heard) = (Some(from), now);
-                    self.ways[i].next = now + CONSENT;
+                    self.ways[i].next = now + self.pause();
                 }
                 if !self.controlling || self.chosen.is_some() {
                     return;
@@ -351,7 +378,7 @@ impl Ice {
                     self.ways[i].sent.clear();
                 } else if was && self.ways.iter().position(|w| w.works) == Some(i) {
                     (self.chosen, self.heard) = (Some(from), now);
-                    self.ways[i].next = now + CONSENT;
+                    self.ways[i].next = now + self.pause();
                 }
             }
             _ => {}
