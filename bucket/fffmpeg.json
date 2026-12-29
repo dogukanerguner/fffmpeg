@@ -1,19 +1,19 @@
 {
-    "version": "0.6.0",
+    "version": "0.6.1",
     "description": "Media toolkit written in Rust with an ffmpeg-compatible command line (fffmpeg, fffprobe)",
     "homepage": "https://github.com/dogukanerguner/fffmpeg",
     "license": "MIT|Apache-2.0",
     "notes": "Prebuilt binaries: AV1 is encoded by rav1e and H.264 by OpenH264 (no SVT-AV1, no libx264).",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.6.0/fffmpeg-0.6.0-x86_64-pc-windows-msvc.zip",
-            "hash": "4161eedb305ab9a510f4f0ce5c107ec37137b99fe16d9b0a67659563a127fc42",
-            "extract_dir": "fffmpeg-0.6.0-x86_64-pc-windows-msvc"
+            "url": "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.6.1/fffmpeg-0.6.1-x86_64-pc-windows-msvc.zip",
+            "hash": "6ce2eb19693f88d0d6c5458161b0f63583de013942de5d081a2186e10ccbcfe3",
+            "extract_dir": "fffmpeg-0.6.1-x86_64-pc-windows-msvc"
         },
         "arm64": {
-            "url": "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.6.0/fffmpeg-0.6.0-x86_64-pc-windows-msvc.zip",
-            "hash": "4161eedb305ab9a510f4f0ce5c107ec37137b99fe16d9b0a67659563a127fc42",
-            "extract_dir": "fffmpeg-0.6.0-x86_64-pc-windows-msvc"
+            "url": "https://github.com/dogukanerguner/fffmpeg/releases/download/v0.6.1/fffmpeg-0.6.1-x86_64-pc-windows-msvc.zip",
+            "hash": "6ce2eb19693f88d0d6c5458161b0f63583de013942de5d081a2186e10ccbcfe3",
+            "extract_dir": "fffmpeg-0.6.1-x86_64-pc-windows-msvc"
         }
     },
     "bin": [
