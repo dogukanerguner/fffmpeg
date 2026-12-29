@@ -4,7 +4,7 @@
 //! last lines are kept for the intra prediction of the next one, which works with samples
 //! that are not filtered yet. Then its edges are deblocked, the upper one included. The last
 //! three lines may still change with the edge below, and sample adaptive offset looks at one
-//! more: it runs `PENDING` lines behind (half of that for chroma).
+//! more: it runs `PENDING` lines behind (half of that for chroma with half the lines).
 use crate::ctu::{chroma_qp, Info, Sao, MODE_INTRA};
 use crate::pic::{Motion, Picture, Pixel, Shared, DONE, PENDING};
 use crate::ps::{Layout, Pps, Sps};
@@ -42,7 +42,7 @@ impl<P: Pixel> Lines<P> {
     pub fn restart(&mut self, s: &Sps) {
         self.rows = 0;
         for (c, (u, a)) in self.unfiltered.iter_mut().zip(&mut self.above).enumerate() {
-            let w = s.width >> (c > 0) as u32;
+            let w = if c < s.planes() { s.width >> s.sub(c).0 } else { 0 };
             u.resize(w * s.ctb_h, P::default());
             a.resize(w, P::default());
         }
@@ -68,11 +68,10 @@ impl Filter<'_> {
     pub fn row_done<P: Pixel>(&self, planes: &[Shared<P>; 3], row: usize, lines: &mut Lines<P>) {
         let s = self.sps;
         let last = row + 1 == s.ctb_h;
-        for c in 0..3 {
+        for c in 0..s.planes() {
             let (w, h) = self.pic.size[c];
-            let sub = (c > 0) as u32;
             if !last {
-                let end = ((row + 1) << (s.log2_ctb - sub)).min(h);
+                let end = ((row + 1) << (s.log2_ctb - s.sub(c).1)).min(h);
                 // SAFETY: rows of this picture that are not published (see `Picture`).
                 let line = unsafe { planes[c].get((end - 1) * w..end * w) };
                 lines.unfiltered[c][row * w..(row + 1) * w].copy_from_slice(line);
@@ -83,7 +82,7 @@ impl Filter<'_> {
             self.deblock(planes, vertical, row);
         }
         if s.sao {
-            for c in 0..3 {
+            for c in 0..s.planes() {
                 self.offset_band(&planes[c], c, row, lines);
             }
         }
@@ -155,6 +154,13 @@ impl Filter<'_> {
         // Edges lie on a grid of 8x8 samples, and no coding block is smaller: the two halves
         // of 8 samples of an edge share the coding blocks at its sides.
         let to_cb = |ux: usize, uy: usize| (uy >> (s.log2_min_cb - 2)) * info.cb_w + (ux >> (s.log2_min_cb - 2));
+        // chroma edges lie on such a grid of chroma samples
+        let (sub_x, sub_y) = s.sub(1);
+        let (chroma, sub_along) = match (s.planes(), vertical) {
+            (1, _) => (0, 0),
+            (_, true) => (8 << sub_x, sub_y),
+            (_, false) => (8 << sub_y, sub_x),
+        };
         for uy in (first..end).step_by(2) {
             let line = &edges[uy * w..][..w];
             let other = if vertical { &edges[(uy + 1) * w..][..w] } else { &line[1..] };
@@ -208,23 +214,25 @@ impl Filter<'_> {
                     let limits = (beta, tc(qp, s.bit_depth_luma));
                     P::luma_edge(d, at, s.width, vertical, limits, (on[0], on[1]), keep, s.bit_depth_luma as u32);
                 }
-                if intra && (if vertical { x } else { y }) % 16 == 0 {
-                    let (w, x, y) = (s.width / 2, x / 2, y / 2);
+                if intra && chroma > 0 && (if vertical { x } else { y }) % chroma == 0 {
+                    let (w, x, y) = (s.width >> sub_x, x >> sub_x, y >> sub_y);
+                    // samples for four of luma
+                    let n = 4usize >> sub_along;
                     let (across, along) = if vertical { (1, w) } else { (w, 1) };
                     let max = (1 << s.bit_depth_chroma) - 1;
                     for (c, offset) in [(1, self.pps.cb_qp_offset), (2, self.pps.cr_qp_offset)] {
-                        let tc = tc(chroma_qp(qp + offset), s.bit_depth_chroma);
+                        let tc = tc(chroma_qp(s.chroma_format_idc, qp + offset), s.bit_depth_chroma);
                         if tc == 0 {
                             continue;
                         }
                         let (range, at) = match vertical {
-                            true => (y * w..(y + 4) * w, x),
+                            true => (y * w..(y + 2 * n) * w, x),
                             false => ((y - 2) * w..(y + 2) * w, 2 * w + x),
                         };
                         // SAFETY: rows that are not published yet.
                         let d = unsafe { planes[c].get_mut(range) };
                         for (i, _) in on.iter().enumerate().filter(|(_, on)| **on) {
-                            chroma_edge(d, at + 2 * i * along, across, along, tc, keep, max);
+                            chroma_edge(d, at + n * i * along, (across, along), n, tc, keep, max);
                         }
                     }
                 }
@@ -237,10 +245,10 @@ impl Filter<'_> {
     /// Sample adaptive offset of the lines that became final with coding tree block row `row`.
     fn offset_band<P: Pixel>(&self, plane: &Shared<P>, c: usize, row: usize, lines: &mut Lines<P>) {
         let (s, info) = (self.sps, self.info);
-        let sub = (c > 0) as u32;
+        let (sub_x, sub_y) = s.sub(c);
         let (w, h) = self.pic.size[c];
-        let log2 = s.log2_ctb - sub;
-        let behind = PENDING >> sub;
+        let (log2_x, log2) = (s.log2_ctb - sub_x, s.log2_ctb - sub_y);
+        let behind = PENDING >> sub_y;
         let start = if row == 0 { 0 } else { (row << log2) - behind };
         let end = if row + 1 == s.ctb_h { h } else { ((row + 1) << log2) - behind };
         // SAFETY (all accesses here): the rows from `start` on are not published yet.
@@ -266,7 +274,7 @@ impl Filter<'_> {
                 if sao.kind == 0 || y0 >= y1 {
                     continue;
                 }
-                let (x0, x1) = (cx << log2, ((cx + 1) << log2).min(w));
+                let (x0, x1) = (cx << log2_x, ((cx + 1) << log2_x).min(w));
                 let at = |y: usize| (y - start + 1) * w;
                 if sao.kind == 1 {
                     for y in y0..y1 {
@@ -277,10 +285,10 @@ impl Filter<'_> {
                     self.edge_offset(out, band, (ctb, c), sao, (x0, x1), (y0, y1), start);
                 }
                 if info.any_untouched {
-                    let m = s.log2_min_cb - sub;
+                    let (mx, my) = (s.log2_min_cb - sub_x, s.log2_min_cb - sub_y);
                     for y in y0..y1 {
                         for x in x0..x1 {
-                            if info.untouched[(y >> m) * info.cb_w + (x >> m)] {
+                            if info.untouched[(y >> my) * info.cb_w + (x >> mx)] {
                                 out[(y - start) * w + x] = band[at(y) + x];
                             }
                         }
@@ -310,7 +318,7 @@ impl Filter<'_> {
         start: usize,
     ) {
         let (w, h) = self.pic.size[c];
-        let log2 = self.sps.log2_ctb - (c > 0) as u32;
+        let log2 = self.sps.log2_ctb - self.sps.sub(c).1;
         let top = y0 >> log2 << log2;
         let bottom = (top + (1 << log2)).min(h);
         let (dx, dy) = [(1usize, 0usize), (0, 1), (1, 1), (1, 1)][sao.class as usize];
@@ -454,9 +462,9 @@ pub fn luma_edge<P: Pixel>(
         let (one, limit, half) = (all(1), all(tc), all(tc >> 1));
         let (low, half_low) = (zero.sub(limit), zero.sub(half));
         let (a, b) = (q0.sub(p0), q1.sub(p1));
-        // 9 a - 3 b
-        let three = a.twice().add(a).sub(b);
-        let delta = three.twice().add(three).add(all(8)).shr::<4>();
+        // (9 a - 3 b + 8) >> 4, where 9 a may not fit 16 bits
+        let rest = a.sub(b.twice().add(b)).add(all(8));
+        let delta = a.add(rest.shr::<3>()).shr::<1>();
         let moved = delta.abs().below(all(10 * tc)).and(weak);
         let delta = delta.limit(low, limit);
         // the second sample of a side moves only where the side is smooth
@@ -492,9 +500,17 @@ pub fn luma_edge<P: Pixel>(
     }
 }
 
-/// Two samples along a chroma edge.
-fn chroma_edge<P: Pixel>(d: &mut [P], at: usize, across: usize, along: usize, tc: i32, keep: (bool, bool), max: i32) {
-    for k in 0..2 {
+/// `n` samples along a chroma edge.
+fn chroma_edge<P: Pixel>(
+    d: &mut [P],
+    at: usize,
+    (across, along): (usize, usize),
+    n: usize,
+    tc: i32,
+    keep: (bool, bool),
+    max: i32,
+) {
+    for k in 0..n {
         let o = at + k * along;
         let [p1, p0, q0, q1] = [o - 2 * across, o - across, o, o + across].map(|i| d[i].get());
         let delta = ((((q0 - p0) << 2) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
@@ -699,5 +715,6 @@ mod tests {
         compare::<u8>(8);
         compare::<u16>(8);
         compare::<u16>(10);
+        compare::<u16>(12);
     }
 }

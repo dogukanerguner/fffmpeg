@@ -175,11 +175,10 @@ fn add<P: Pixel, const L: usize>(dst: &mut [P], stride: usize, r: &[i16], n: usi
     }
 }
 
-/// Transform the coefficients of a block (rows of `1 << log2`) and add them.
+/// Transform the coefficients of a block (rows of `1 << log2`) to residual samples.
 #[inline(always)]
-pub fn add_residual<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: Residual, bit_depth: u32) {
+fn transform(c: &mut Coeffs, r: Residual, bit_depth: u32) {
     let n = 1usize << r.log2;
-    let max = ((1 << bit_depth) - 1) as i16;
     let shift = 20 - bit_depth;
     let (c, tmp) = c.split_at_mut(1024);
     match r.kind {
@@ -204,11 +203,60 @@ pub fn add_residual<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: R
             _ => dct::<32, 8>(c, tmp, r.reach, shift),
         },
     }
+}
+
+#[inline(always)]
+fn add_any<P: Pixel>(dst: &mut [P], stride: usize, r: &[i16], n: usize, bit_depth: u32) {
+    let max = ((1 << bit_depth) - 1) as i16;
     if n == 4 {
-        add::<P, 4>(dst, stride, c, n, max)
+        add::<P, 4>(dst, stride, r, n, max)
     } else {
-        add::<P, 8>(dst, stride, c, n, max)
+        add::<P, 8>(dst, stride, r, n, max)
     }
+}
+
+/// Transform the coefficients of a block and add them. They are residual samples then.
+#[inline(always)]
+pub fn add_residual<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: Residual, bit_depth: u32) {
+    transform(c, r, bit_depth);
+    add_any(dst, stride, c, 1 << r.log2, bit_depth);
+}
+
+/// What the range extensions do to residual samples.
+#[derive(Clone, Copy, Default)]
+pub struct Changes<'a> {
+    /// Turned by half a turn (4x4 without a transform).
+    pub rotate: bool,
+    /// Every sample is the difference to the one before it, across or (`true`) down.
+    pub differences: Option<bool>,
+    /// A part of the residual of luma is added: its samples, eighths, and its bit depth.
+    pub luma: Option<(&'a [i16], i32, u32)>,
+}
+
+/// [`add_residual`] with the tools of the range extensions.
+pub fn add_changed<P: Pixel>(dst: &mut [P], stride: usize, c: &mut Coeffs, r: Residual, bit_depth: u32, by: Changes) {
+    let n = 1usize << r.log2;
+    if by.rotate {
+        c[..n * n].reverse();
+    }
+    transform(c, r, bit_depth);
+    let c = &mut c[..n * n];
+    if let Some(down) = by.differences {
+        let (from, back) = if down { (0, n) } else { (1, 1) };
+        for y in down as usize..n {
+            for x in from..n {
+                let at = y * n + x;
+                c[at] = c[at].saturating_add(c[at - back]);
+            }
+        }
+    }
+    if let Some((luma, scale, depth)) = by.luma {
+        for (c, l) in c.iter_mut().zip(luma) {
+            let v = *c as i32 + ((scale * (((*l as i32) << bit_depth) >> depth)) >> 3);
+            *c = v.clamp(-32768, 32767) as i16;
+        }
+    }
+    add_any(dst, stride, c, n, bit_depth);
 }
 
 #[cfg(test)]

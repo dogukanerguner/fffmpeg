@@ -5,9 +5,9 @@ use crate::filter::{Filter, Lines};
 use crate::inter::{Area, Block, NO_BLOCK};
 use crate::intra::Edges;
 use crate::pic::{Motion, Picture, Pixel, Shared};
-use crate::ps::{Layout, Pps, Sps};
+use crate::ps::{Layout, Pps, RangeTools, Sps};
 use crate::slice::{SliceHeader, SliceType};
-use crate::transform::{Coeffs, Residual, Transform};
+use crate::transform::{add_changed, Changes, Coeffs, Residual, Transform};
 use fffmpeg_core::{Error, Result};
 use fffmpeg_h264::cabac::{Cabac as Engine, State};
 use std::ops::Range;
@@ -151,6 +151,8 @@ pub struct Reference {
 /// Buffers of a decoding thread for one kind of samples.
 pub struct Scratch<P> {
     coeffs: Box<Coeffs>,
+    /// The residual of the last luma block, for the prediction of those of chroma.
+    luma: Box<[i16; 1024]>,
     pub blocks: Box<[Block; 3]>,
     pub area: Box<Area<P>>,
     edges: Box<Edges>,
@@ -161,6 +163,7 @@ impl<P: Pixel> Scratch<P> {
     pub fn new() -> Scratch<P> {
         Scratch {
             coeffs: Box::new([0; 2048]),
+            luma: Box::new([0; 1024]),
             blocks: Box::new([NO_BLOCK; 3]),
             area: vec![P::default(); std::mem::size_of::<Area<u8>>()].try_into().unwrap_or_else(|_| unreachable!()),
             edges: Box::new(Edges { left: [0; 129], top: [0; 129] }),
@@ -202,7 +205,9 @@ pub struct Cu {
     intra: bool,
     lossless: bool,
     luma_modes: [u8; 4],
-    chroma_mode: u8,
+    /// By quarter in 4:4:4, else the first; and whether that is the mode of luma.
+    chroma_modes: [u8; 4],
+    chroma_as_luma: [bool; 4],
     max_depth: u32,
 }
 
@@ -239,6 +244,14 @@ pub struct SliceDecoder<'a, P: Pixel> {
     /// The next quantisation group is the first of a slice, a tile or a row with its own state.
     qp_fresh: bool,
     qp_c: [i32; 2],
+    /// Offset of the chroma quantisers a coding unit has chosen, and whether one of the
+    /// current group has.
+    chroma_offset: (i32, i32),
+    chroma_offset_read: bool,
+    /// Residuals need more than what version 1 of the standard has.
+    extended: bool,
+    /// How much of the luma residual the current chroma block gets, in eighths.
+    luma_part: i32,
     pub scratch: &'a mut Scratch<P>,
     scans: &'static Scans,
 }
@@ -363,6 +376,12 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             qp_delta: 0,
             qp_fresh: true,
             qp_c: [0; 2],
+            chroma_offset: (0, 0),
+            chroma_offset_read: false,
+            extended: input.sps.range != RangeTools::default()
+                || input.pps.log2_max_transform_skip > 2
+                || input.pps.cross_component,
+            luma_part: 0,
             scans: scans(),
         }
     }
@@ -553,7 +572,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             return;
         }
         let mut out = [Sao::default(); 3];
-        for c in 0..3 {
+        for c in 0..self.sps.planes() {
             if !self.h.sao[(c > 0) as usize] {
                 continue;
             }
@@ -587,7 +606,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                     out[c].class = self.cabac.bypass_bits(2) as u8;
                 }
             }
-            out[c].offset = offset.map(|o| o << (depth - depth.min(10)));
+            out[c].offset = offset.map(|o| o << self.pps.log2_sao_scale[(c > 0) as usize]);
         }
         self.info.sao[self.ctb] = out;
     }
@@ -611,6 +630,9 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             self.qp_delta_read = false;
             self.qp_delta = 0;
             self.start_qp_group(x, y);
+        }
+        if self.h.cu_chroma_qp_offset && log2 + self.pps.diff_cu_chroma_qp_offset_depth >= s.log2_ctb {
+            self.chroma_offset_read = false;
         }
         if split {
             let half = size / 2;
@@ -649,9 +671,13 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let offset = 6 * (self.sps.bit_depth_chroma as i32 - 8);
         let of = |o: i32| {
             let i = (qp + o).clamp(-offset, 57);
-            offset + chroma_qp(i)
+            offset + chroma_qp(self.sps.chroma_format_idc, i)
         };
-        self.qp_c = [of(self.pps.cb_qp_offset + self.h.cb_qp_offset), of(self.pps.cr_qp_offset + self.h.cr_qp_offset)];
+        let (cb, cr) = self.chroma_offset;
+        self.qp_c = [
+            of(self.pps.cb_qp_offset + self.h.cb_qp_offset + cb),
+            of(self.pps.cr_qp_offset + self.h.cr_qp_offset + cr),
+        ];
     }
 
     fn coding_unit(&mut self, x: usize, y: usize, log2: u32, depth: u32) -> Result<()> {
@@ -666,7 +692,8 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             intra: self.h.kind == SliceType::I,
             lossless: self.pps.transquant_bypass && self.cabac.bin(TRANSQUANT_BYPASS),
             luma_modes: [1; 4],
-            chroma_mode: 1,
+            chroma_modes: [1; 4],
+            chroma_as_luma: [false; 4],
             max_depth: 0,
         };
         let mut skip = false;
@@ -723,7 +750,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 cu.max_depth = s.max_th_depth_inter;
             }
             if root && !pcm {
-                self.transform_tree(&cu, x, y, x, y, log2, 0, 0, [true; 2])?;
+                self.transform_tree(&cu, x, y, x, y, log2, 0, 0, [(s.chroma_format_idc != 0) as u8; 2])?;
             }
         }
         if cu.lossless || pcm && s.pcm.is_some_and(|p| p.no_loop_filter) {
@@ -794,17 +821,19 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
     fn pcm_samples(&mut self, x: usize, y: usize, size: usize, luma: u32, chroma: u32) -> Result<()> {
         let data = self.cabac.data();
         let at = self.cabac.position();
-        let bits = size * size * luma as usize + size * size / 2 * chroma as usize;
+        let ((across, down), planes) = (self.sps.sub(1), self.sps.planes());
+        let bits = size * size * luma as usize + (planes - 1) * ((size >> across) * (size >> down)) * chroma as usize;
         let end = at + bits.div_ceil(8);
         let bytes = data.get(at..end).ok_or_else(|| invalid("PCM samples end early"))?;
         let mut r = fffmpeg_core::bits::BitReader::new(bytes);
-        for c in 0..3 {
-            let (sub, depth, full) = match c {
-                0 => (0, luma, self.sps.bit_depth_luma as u32),
-                _ => (1, chroma, self.sps.bit_depth_chroma as u32),
+        for c in 0..planes {
+            let (depth, full) = match c {
+                0 => (luma, self.sps.bit_depth_luma as u32),
+                _ => (chroma, self.sps.bit_depth_chroma as u32),
             };
-            for row in 0..size >> sub {
-                for p in &mut self.samples(c, x >> sub, (y >> sub) + row, 1)[..size >> sub] {
+            let (across, down) = self.sps.sub(c);
+            for row in 0..size >> down {
+                for p in &mut self.samples(c, x >> across, (y >> down) + row, 1)[..size >> across] {
                     *p = P::new((r.read(depth)? << (full - depth)) as i32);
                 }
             }
@@ -877,20 +906,34 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         if parts == 1 {
             cu.luma_modes = [cu.luma_modes[0]; 4];
         }
-        let luma = cu.luma_modes[0];
-        cu.chroma_mode = if !self.cabac.bin(INTRA_CHROMA) {
-            luma
-        } else {
-            match [0, 26, 10, 1][self.cabac.bypass_bits(2) as usize] {
-                m if m == luma => 34,
-                m => m,
-            }
+        let format = self.sps.chroma_format_idc;
+        let count = match format {
+            0 => 0,
+            3 => parts,
+            _ => 1,
         };
+        for i in 0..count {
+            let luma = cu.luma_modes[i];
+            cu.chroma_as_luma[i] = !self.cabac.bin(INTRA_CHROMA);
+            let mode = if cu.chroma_as_luma[i] {
+                luma
+            } else {
+                match [0, 26, 10, 1][self.cabac.bypass_bits(2) as usize] {
+                    m if m == luma => 34,
+                    m => m,
+                }
+            };
+            cu.chroma_modes[i] = if format == 2 { MODE_422[mode as usize] } else { mode };
+        }
+        if count == 1 {
+            (cu.chroma_modes, cu.chroma_as_luma) = ([cu.chroma_modes[0]; 4], [cu.chroma_as_luma[0]; 4]);
+        }
     }
 
     // ------------------------------------------------------------------ transform units
 
-    /// `parent`: whether the block above in the tree has coefficients of Cb, Cr.
+    /// `parent`: whether the block above in the tree has coefficients of Cb, Cr (in 4:2:2 one
+    /// bit each for the upper and the lower of two squares).
     #[allow(clippy::too_many_arguments)]
     fn transform_tree(
         &mut self,
@@ -902,7 +945,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         log2: u32,
         depth: u32,
         index: usize,
-        parent: [bool; 2],
+        parent: [u8; 2],
     ) -> Result<()> {
         let s = self.sps;
         let quarters = cu.intra && cu.part == Part::Quarters && depth == 0;
@@ -912,11 +955,23 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             let inter = s.max_th_depth_inter == 0 && !cu.intra && cu.part != Part::Whole && depth == 0;
             log2 > s.log2_max_tb || quarters || inter
         };
-        let mut chroma = [false; 2];
+        let format = s.chroma_format_idc;
+        let mut chroma = [0u8; 2];
         for (c, p) in chroma.iter_mut().zip(parent) {
-            // (4x4 luma blocks share the chroma of their parent)
-            *c = p && (log2 == 2 || self.cabac.bin(CBF_CHROMA + depth as usize));
+            // (4x4 luma blocks share the chroma of their parent, unless there is as much of it)
+            *c = if p == 0 || log2 == 2 && format != 3 {
+                p
+            } else {
+                let ctx = if depth < 4 { CBF_CHROMA + depth as usize } else { CBF_CHROMA_DEEP };
+                let first = self.cabac.bin(ctx) as u8;
+                if format == 2 && (!split || log2 == 3) {
+                    first | (self.cabac.bin(ctx) as u8) << 1
+                } else {
+                    first
+                }
+            };
         }
+        let any_chroma = chroma != [0; 2];
         if split {
             let half = 1usize << (log2 - 1);
             for i in 0..4 {
@@ -925,25 +980,26 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             }
             return Ok(());
         }
-        let luma = if cu.intra || depth != 0 || chroma[0] || chroma[1] {
-            self.cabac.bin(CBF_LUMA + (depth == 0) as usize)
-        } else {
-            true
-        };
+        let luma =
+            if cu.intra || depth != 0 || any_chroma { self.cabac.bin(CBF_LUMA + (depth == 0) as usize) } else { true };
         if depth > 0 {
             self.mark_edges(cu, x, y, 1 << log2);
         }
-        if (luma || chroma[0] || chroma[1]) && self.pps.cu_qp_delta && !self.qp_delta_read {
+        if (luma || any_chroma) && self.pps.cu_qp_delta && !self.qp_delta_read {
             self.read_qp_delta()?;
         }
-        let mode = cu.luma_modes[if cu.part == Part::Quarters {
+        if any_chroma && self.h.cu_chroma_qp_offset && !cu.lossless && !self.chroma_offset_read {
+            self.read_chroma_offset();
+        }
+        let part = if cu.part == Part::Quarters {
             let half = (1usize << cu.log2) / 2;
             (x >= cu.x + half) as usize + 2 * (y >= cu.y + half) as usize
         } else {
             0
-        }];
+        };
+        let mode = cu.luma_modes[part];
         if cu.intra {
-            self.predict_intra(0, x, y, log2, mode);
+            self.predict_intra(cu, 0, x, y, log2, mode);
         }
         if luma {
             let units = (1usize << log2) / 4;
@@ -952,19 +1008,79 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             self.residual(cu, 0, x, y, log2, mode)?;
         }
         let (xc, yc, log2c) = match log2 {
+            _ if format == 0 => return Ok(()),
+            _ if format == 3 => (x, y, log2),
             2 if index == 3 => (base_x, base_y, 2),
             2 => return Ok(()),
             _ => (x, y, log2 - 1),
         };
+        // (all quarters have the same mode where they have the chroma in common)
+        let mode = cu.chroma_modes[part];
+        let from_luma = self.pps.cross_component && format == 3 && luma && (!cu.intra || cu.chroma_as_luma[part]);
+        if from_luma {
+            let n = 1usize << (2 * log2);
+            self.scratch.luma[..n].copy_from_slice(&self.scratch.coeffs[..n]);
+        }
         for c in 0..2 {
-            if cu.intra {
-                self.predict_intra(c + 1, xc, yc, log2c, cu.chroma_mode);
-            }
-            if chroma[c] {
-                self.residual(cu, c + 1, xc, yc, log2c, cu.chroma_mode)?;
+            self.luma_part = if from_luma { self.read_luma_part(c) } else { 0 };
+            for half in 0..1 + (format == 2) as usize {
+                // (4:2:2 has all lines: those of chroma count as those of luma)
+                let yc = yc + (half << log2c);
+                if cu.intra {
+                    self.predict_intra(cu, c + 1, xc, yc, log2c, mode);
+                }
+                if chroma[c] >> half & 1 != 0 {
+                    self.residual(cu, c + 1, xc, yc, log2c, mode)?;
+                } else if self.luma_part != 0 {
+                    self.scratch.coeffs[..1 << (2 * log2c)].fill(0);
+                    let r = Residual { log2: log2c, kind: Transform::None, reach: 1 };
+                    self.add_changed(c + 1, xc, yc, r, Changes::default());
+                }
             }
         }
+        self.luma_part = 0;
         Ok(())
+    }
+
+    /// `cross_comp_pred()`: the factor for Cb or Cr.
+    fn read_luma_part(&mut self, c: usize) -> i32 {
+        let mut v = 0;
+        while v < 4 && self.cabac.bin(RES_SCALE_ABS + 4 * c + v) {
+            v += 1;
+        }
+        match v {
+            0 => 0,
+            _ if self.cabac.bin(RES_SCALE_SIGN + c) => -(1 << (v - 1)),
+            _ => 1 << (v - 1),
+        }
+    }
+
+    /// `chroma_qp_offset()`
+    fn read_chroma_offset(&mut self) {
+        let list = &self.pps.chroma_qp_offsets;
+        self.chroma_offset = (0, 0);
+        if self.cabac.bin(CU_CHROMA_QP_OFFSET) {
+            let mut i = 0;
+            while i + 1 < list.len() && self.cabac.bin(CU_CHROMA_QP_OFFSET_IDX) {
+                i += 1;
+            }
+            self.chroma_offset = list[i];
+        }
+        self.chroma_offset_read = true;
+        self.set_qp();
+    }
+
+    /// Add the residual in `scratch.coeffs` with what the range extensions do to it.
+    fn add_changed(&mut self, c: usize, x: usize, y: usize, r: Residual, by: Changes) {
+        let (across, down) = self.sps.sub(c);
+        let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
+        let stride = self.pic.size[c].0;
+        let at = (y >> down) * stride + (x >> across);
+        // SAFETY: as in `samples`.
+        let dst = unsafe { self.planes[c].get_mut(at..((y >> down) + (1 << r.log2)) * stride) };
+        let part = (c > 0 && self.luma_part != 0).then_some(self.luma_part);
+        let luma = part.map(|p| (&self.scratch.luma[..], p, self.sps.bit_depth_luma as u32));
+        add_changed(dst, stride, &mut self.scratch.coeffs, r, depth, Changes { luma, ..by });
     }
 
     fn read_qp_delta(&mut self) -> Result<()> {
@@ -986,14 +1102,14 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
     }
 
     /// `x`, `y` in luma samples; the block has `1 << log2` samples of its plane a side.
-    fn predict_intra(&mut self, c: usize, x: usize, y: usize, log2: u32, mode: u8) {
-        let sub = (c > 0) as u32;
+    fn predict_intra(&mut self, cu: &Cu, c: usize, x: usize, y: usize, log2: u32, mode: u8) {
+        let (across, down) = self.sps.sub(c);
         let n = 1usize << log2;
-        let (px, py) = (x >> sub, y >> sub);
+        let (px, py) = (x >> across, y >> down);
         let stride = self.pic.size[c].0;
         let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
         // the row above, which may be filtered by now, and those of the block
-        let log2_ctb = self.sps.log2_ctb - sub;
+        let log2_ctb = self.sps.log2_ctb - down;
         let above: &[P] = match py {
             0 => &[],
             // SAFETY (both): rows that are not published, or were not a moment ago when the
@@ -1007,15 +1123,16 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let (xi, yi) = (x as i32, y as i32);
         // (where a slice begins in the middle of a row, the block above is that of another slice
         // and the one to its right need not be)
-        let gap = |d: &Self| !d.available(xi, yi, xi, yi - 1) && d.available(xi, yi, xi + ((n as i32) << sub), yi - 1);
+        let gap =
+            |d: &Self| !d.available(xi, yi, xi, yi - 1) && d.available(xi, yi, xi + ((n as i32) << across), yi - 1);
         if self.pps.constrained_intra_pred || !self.around[1] && gap(self) {
             let e = self.patchy_edges(c, (x, y), n, above, rows);
             *self.scratch.edges = e;
         } else {
             // Blocks are decoded in such an order that of those along an edge the first few are
             // there and the rest are not.
-            let step = 4usize >> sub;
-            let run = |usable: &dyn Fn(i32) -> bool| {
+            let run = |sub: u32, usable: &dyn Fn(i32) -> bool| {
+                let step = 4usize >> sub;
                 if !usable(0) {
                     return 0;
                 }
@@ -1025,8 +1142,8 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 }
                 there
             };
-            let left = run(&|d| self.available(xi, yi, xi - 1, yi + d));
-            let top = run(&|d| self.available(xi, yi, xi + d, yi - 1));
+            let left = run(down, &|d| self.available(xi, yi, xi - 1, yi + d));
+            let top = run(across, &|d| self.available(xi, yi, xi + d, yi - 1));
             let corner = self.available(xi, yi, xi - 1, yi - 1);
             let e = &mut *self.scratch.edges;
             for (i, v) in e.left[1..=left].iter_mut().enumerate() {
@@ -1051,22 +1168,22 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             e.top[top + 1..=2 * n].fill(t);
         }
         let e = &mut self.scratch.edges;
-        if c == 0 {
-            e.smooth(log2, mode, self.sps.strong_intra_smoothing, depth);
+        if (c == 0 || self.sps.chroma_format_idc == 3) && !self.sps.range.no_smoothing {
+            e.smooth(log2, mode, c == 0 && self.sps.strong_intra_smoothing, depth);
         }
+        let plain = cu.lossless && self.sps.range.implicit_rdpcm && mode != 1;
         // SAFETY: as in `samples`; the slices above are not used any more.
         let dst = unsafe { self.planes[c].get_mut(py * stride + px..(py + n) * stride) };
-        P::predict_intra(dst, stride, e, log2, mode, c == 0 && n < 32, depth);
+        P::predict_intra(dst, stride, e, log2, mode, c == 0 && n < 32 && !plain, depth);
     }
 
     /// The edges of a block at (x, y) in luma samples where blocks between others may be
     /// missing (8.4.4.2.2).
     fn patchy_edges(&self, c: usize, (x, y): (usize, usize), n: usize, above: &[P], rows: &[P]) -> Edges {
-        let sub = (c > 0) as u32;
-        let (px, stride) = (x >> sub, self.pic.size[c].0);
+        let (across, down) = self.sps.sub(c);
+        let (px, stride) = (x >> across, self.pic.size[c].0);
         let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
         let (xi, yi) = (x as i32, y as i32);
-        let step = 4i32 >> sub;
         let limit = self.pps.constrained_intra_pred;
         let usable = |xn: i32, yn: i32| {
             self.available(xi, yi, xn, yn) && !(limit && self.mode_at(xn as usize, yn as usize) != MODE_INTRA)
@@ -1074,14 +1191,16 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         // from the lower left up to the corner and on to the upper right
         let mut line = [None; 129];
         let n = n as i32;
-        for i in (0..2 * n).step_by(step as usize) {
-            if usable(xi - 1, yi + (i << sub)) {
-                for i in i..i + step {
+        for i in (0..2 * n).step_by(4 >> down) {
+            if usable(xi - 1, yi + (i << down)) {
+                for i in i..i + (4 >> down) {
                     line[(2 * n - 1 - i) as usize] = Some(rows[i as usize * stride + px - 1]);
                 }
             }
-            if usable(xi + (i << sub), yi - 1) {
-                for i in i..i + step {
+        }
+        for i in (0..2 * n).step_by(4 >> across) {
+            if usable(xi + (i << across), yi - 1) {
+                for i in i..i + (4 >> across) {
                     line[(2 * n + 1 + i) as usize] = Some(above[px + i as usize]);
                 }
             }
@@ -1110,15 +1229,16 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
     /// `residual_coding()`, scaling, transformation, and adding it to the prediction.
     #[inline]
     fn residual(&mut self, cu: &Cu, c: usize, x: usize, y: usize, log2: u32, mode: u8) -> Result<()> {
-        if self.cabac.bmi {
-            self.residual_with::<true>(cu, c, x, y, log2, mode)
-        } else {
-            self.residual_with::<false>(cu, c, x, y, log2, mode)
+        match (self.cabac.bmi, self.extended) {
+            (true, false) => self.residual_with::<true, false>(cu, c, x, y, log2, mode),
+            (false, false) => self.residual_with::<false, false>(cu, c, x, y, log2, mode),
+            (true, true) => self.residual_with::<true, true>(cu, c, x, y, log2, mode),
+            (false, true) => self.residual_with::<false, true>(cu, c, x, y, log2, mode),
         }
     }
 
-    /// `BMI`: the processor has BMI2 and LZCNT.
-    fn residual_with<const BMI: bool>(
+    /// `BMI`: the processor has BMI2 and LZCNT. `EXTENDED`: with the range extensions.
+    fn residual_with<const BMI: bool, const EXTENDED: bool>(
         &mut self,
         cu: &Cu,
         c: usize,
@@ -1131,8 +1251,20 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let s = self.sps;
         let n = 1usize << log2;
         let chroma = c > 0;
-        let skip =
-            self.pps.transform_skip && !cu.lossless && log2 == 2 && self.cabac.bin(TRANSFORM_SKIP + chroma as usize);
+        let largest = if EXTENDED { self.pps.log2_max_transform_skip } else { 2 };
+        let skip = self.pps.transform_skip
+            && !cu.lossless
+            && log2 <= largest
+            && self.cabac.bin(TRANSFORM_SKIP + chroma as usize);
+        // without a transform: are the residuals differences, down or across?
+        let (mut differences, plain) = (None, EXTENDED && (skip || cu.lossless));
+        if plain && !cu.intra {
+            if s.range.explicit_rdpcm && self.cabac.bin(EXPLICIT_RDPCM + chroma as usize) {
+                differences = Some(self.cabac.bin(EXPLICIT_RDPCM_DIR + chroma as usize));
+            }
+        } else if plain && s.range.implicit_rdpcm && (mode == 10 || mode == 26) {
+            differences = Some(mode == 26);
+        }
         // the last coefficient
         let (offset, shift) =
             if chroma { (15, log2 - 2) } else { (3 * (log2 - 2) + ((log2 - 1) >> 2), (log2 + 1) >> 2) };
@@ -1152,7 +1284,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             };
         }
         let scan = match mode {
-            _ if !cu.intra || !(log2 == 2 || log2 == 3 && !chroma) => 0,
+            _ if !cu.intra || !(log2 == 2 || log2 == 3 && (!chroma || s.chroma_format_idc == 3)) => 0,
             6..=14 => 2,
             22..=30 => 1,
             _ => 0,
@@ -1176,8 +1308,9 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             2 => &l.m4[matrix][..],
             3 => &l.m8[matrix][..],
             4 => &l.m16[matrix][..],
-            _ => &l.m32[matrix / 3][..],
+            _ => &l.m32[matrix][..],
         });
+        let factors = factors.filter(|_| !(EXTENDED && skip && log2 > 2));
         // a level in place of the coefficient, with the factor of its frequency (16: flat)
         let (level, round) = (level as i64, 1i64 << (down - 1));
         let scale = |v: i32, m: i64| ((v as i16 as i64 * m * level + round) >> down).clamp(-32768, 32767) as i16;
@@ -1199,6 +1332,12 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
         let mut greater1_state = 1usize;
         // rows and columns with coefficients
         let mut reach = 0usize;
+        // one context for the significance of all coefficients
+        let alone = plain && s.range.skip_context;
+        let hiding = self.pps.sign_data_hiding && !cu.lossless && differences.is_none();
+        // the counter that sets the first Rice parameter
+        let counter = RICE + 2 * !chroma as usize + plain as usize;
+        let adaptive = EXTENDED && s.range.persistent_rice;
         for i in (0..=last_block).rev() {
             let (bx, by) = (blocks[i].0 as usize, blocks[i].1 as usize);
             let near = coded[by & 7] as usize >> (bx + 1) & 1 | (coded[(by & 7) + 1] as usize >> bx & 1) << 1;
@@ -1231,6 +1370,8 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                     3 => (if scan == 0 { 9 } else { 15 }) + if i > 0 { 3 } else { 0 },
                     _ => 21 + if i > 0 { 3 } else { 0 },
                 };
+            let (table, base) =
+                if EXTENDED && alone { (&[0; 16], SIG_COEFF_SKIP + chroma as usize) } else { (table, base) };
             // (more than are used, so that no index needs a check)
             let set = <&mut [State; 16]>::try_from(&mut ctx[base..base + 16]).expect("16");
             #[cfg(target_arch = "x86_64")]
@@ -1254,6 +1395,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 } else {
                     // (the DC coefficient has a context of its own)
                     let at = match (log2, i) {
+                        _ if EXTENDED && alone => base,
                         (2, _) => base + table[0] as usize,
                         (_, 0) => SIG_COEFF + if chroma { 27 } else { 0 },
                         _ => base + table[0] as usize,
@@ -1285,7 +1427,7 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             let first = greater.trailing_zeros();
             let greater2 =
                 greater != 0 && e.decode_x::<BMI>(&mut ctx[GREATER2 + set + 4 * chroma as usize]) as u32 != 0;
-            let hidden = self.pps.sign_data_hiding && !cu.lossless && found[0] - found[count - 1] > 3;
+            let hidden = hiding && found[0] - found[count - 1] > 3;
             let signs = count - hidden as usize;
             let mut sign_bits = e.peek_bypass(signs as u32);
             e.take_bypass(sign_bits, signs as u32);
@@ -1307,14 +1449,24 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
                 // those that have a rest: of the first eight the ones at the limit of the flags
                 let limit = greater & !(if greater2 { 0 } else { 1u32.checked_shl(first).unwrap_or(0) });
                 let rest = limit | 0xff00;
-                let mut rice = 0;
+                let mut rice = if adaptive { ctx[counter] as u32 / 4 } else { 0 };
+                let mut first_rest = adaptive;
                 let mut sum = 0i32;
                 for k in 0..count {
                     let mut l = 1 + (greater >> k & 1) as i32 + (greater2 && k as u32 == first) as i32;
                     if rest >> k & 1 != 0 {
-                        l = l.saturating_add(remaining(&mut e, rice));
+                        let more = remaining(&mut e, rice);
+                        l = l.saturating_add(more);
+                        if first_rest {
+                            first_rest = false;
+                            if more >= 3 << rice {
+                                ctx[counter] += 1;
+                            } else if 2 * more < 1 << rice && ctx[counter] > 0 {
+                                ctx[counter] -= 1;
+                            }
+                        }
                         if l > 3 << rice {
-                            rice = (rice + 1).min(4);
+                            rice = if adaptive { (rice + 1).min(24) } else { (rice + 1).min(4) };
                         }
                     }
                     sum = sum.wrapping_add(l);
@@ -1341,19 +1493,33 @@ impl<'a, P: Pixel> SliceDecoder<'a, P> {
             _ if log2 == 2 && !chroma && cu.intra => Transform::Dst,
             _ => Transform::Dct,
         };
-        let sub = chroma as u32;
-        let stride = self.pic.size[c].0;
-        let at = (y >> sub) * stride + (x >> sub);
         let r = Residual { log2, kind, reach: reach + 1 };
+        if EXTENDED && (plain || self.luma_part != 0) {
+            let rotate = plain && s.range.skip_rotation && log2 == 2 && cu.intra;
+            self.add_changed(c, x, y, r, Changes { rotate, differences, luma: None });
+            return Ok(());
+        }
+        let (across, down) = s.sub(c);
+        let stride = self.pic.size[c].0;
+        let at = (y >> down) * stride + (x >> across);
         // SAFETY: as in `samples`.
-        let dst = unsafe { self.planes[c].get_mut(at..((y >> sub) + n) * stride) };
+        let dst = unsafe { self.planes[c].get_mut(at..((y >> down) + n) * stride) };
         P::add_residual(dst, stride, &mut self.scratch.coeffs, r, depth);
         Ok(())
     }
 }
 
-/// Table 8-10: the chroma quantiser for 4:2:0.
-pub fn chroma_qp(i: i32) -> i32 {
+/// Table 8-3: modes for chroma samples that are twice as wide as high.
+const MODE_422: [u8; 35] = [
+    0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28,
+    29, 29, 30, 31,
+];
+
+/// The chroma quantiser (for 4:2:0: table 8-10).
+pub fn chroma_qp(format: u8, i: i32) -> i32 {
+    if format != 1 {
+        return i.min(51);
+    }
     match i {
         ..=29 => i,
         30..=42 => [29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37][i as usize - 30],
