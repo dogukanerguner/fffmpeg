@@ -14,6 +14,12 @@ const W7: i32 = 4520;
 const ROW_SHIFT: i32 = 11;
 const COL_SHIFT: i32 = 20;
 
+/// Whether a row with a DC coefficient only is that times eight. The weight being one short of
+/// 2^14, this differs in the last bit from the full sum. Measured on the pictures of ffmpeg: its
+/// portable transform does so, the one it takes on AArch64 does not. Ours goes with the processor,
+/// too, so that the pictures are the same on each.
+const DC_ROWS: bool = !cfg!(target_arch = "aarch64");
+
 type Lanes = [i32; 8];
 
 #[inline(always)]
@@ -55,8 +61,21 @@ fn pass(m: &[Lanes; 8], bias: i32, shift: i32) -> [Lanes; 8] {
 /// The residual of one block, by rows.
 #[inline(always)]
 pub(crate) fn idct(block: &[i16; 64]) -> [[i16; 8]; 8] {
+    transform(block, DC_ROWS)
+}
+
+#[inline(always)]
+fn transform(block: &[i16; 64], dc_rows: bool) -> [[i16; 8]; 8] {
     let m: [Lanes; 8] = std::array::from_fn(|u| std::array::from_fn(|v| i32::from(block[u * 8 + v])));
-    let a = pass(&m, 1 << (ROW_SHIFT - 1), ROW_SHIFT);
+    let mut a = pass(&m, 1 << (ROW_SHIFT - 1), ROW_SHIFT);
+    if dc_rows {
+        let rest: Lanes = std::array::from_fn(|v| m[1..].iter().fold(0, |s, u| s | u[v]));
+        for row in &mut a {
+            for v in 0..8 {
+                row[v] = if rest[v] == 0 { m[0][v] << 3 } else { row[v] };
+            }
+        }
+    }
     let t: [Lanes; 8] = std::array::from_fn(|v| std::array::from_fn(|x| i32::from(a[x][v] as i16)));
     // the rounding term goes in with the first coefficient, in whole units of it
     let r = pass(&t, W4 * ((1 << (COL_SHIFT - 1)) / W4), COL_SHIFT);
@@ -134,6 +153,21 @@ mod tests {
                 (s >> 23) as i16 - 256
             })
         })
+    }
+
+    #[test]
+    fn rows_with_a_dc_coefficient_only() {
+        // the rows (`v`) 0 and 3 have one coefficient, row 5 has two
+        let mut block = [0; 64];
+        (block[0], block[3], block[5], block[8 + 5]) = (1031, -260, 77, 40);
+        let (a, b) = (transform(&block, true), transform(&block, false));
+        assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1));
+        // 2047 * 8 is 16376, the full sum gives 16375
+        let m: [Lanes; 8] = std::array::from_fn(|u| if u == 0 { [2047; 8] } else { [0; 8] });
+        assert_eq!(pass(&m, 1 << (ROW_SHIFT - 1), ROW_SHIFT)[0][0], 16375);
+        // where no row is alone there is no difference
+        let full: [i16; 64] = std::array::from_fn(|i| (i as i16 * 37 % 101) - 50);
+        assert_eq!(transform(&full, true), transform(&full, false));
     }
 
     #[test]
