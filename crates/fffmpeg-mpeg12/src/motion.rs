@@ -163,8 +163,10 @@ impl Search<'_> {
         }
         let side = if costs[1] < costs[0] { 1 } else { -1 };
         let line = if costs[3] < costs[2] { 1 } else { -1 };
-        let corners = [[side, line], [-side, line], [side, -line], [-side, -line]];
-        for d in &corners[..if cost < GOOD { 1 } else { 4 }] {
+        // (the second one beside the better of the two arms)
+        let next = if costs[0].min(costs[1]) < costs[2].min(costs[3]) { [side, -line] } else { [-side, line] };
+        let corners = [[side, line], next];
+        for d in &corners[..if cost < GOOD { 1 } else { 2 }] {
             let v = [whole[0] + d[0], whole[1] + d[1]];
             if (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
                 let c = self.cost(v, cost);
@@ -174,14 +176,12 @@ impl Search<'_> {
             }
         }
         // a corner that is better may lead on through a valley
-        let mut from = [best[0] - whole[0], best[1] - whole[1]];
-        for _ in 0..if from[0] != 0 && from[1] != 0 { 3 } else { 0 } {
+        let ahead = [best[0] - whole[0], best[1] - whole[1]];
+        for _ in 0..if ahead[0] != 0 && ahead[1] != 0 { 3 } else { 0 } {
             let centre = best;
-            for d in [[-1, 0], [1, 0], [0, -1], [0, 1], [-1, -1], [1, -1], [-1, 1], [1, 1]] {
-                // (not again what the step before has seen)
-                let seen = (from[0] + d[0]).abs() <= 1 && (from[1] + d[1]).abs() <= 1;
+            for d in [ahead, [ahead[0], 0], [0, ahead[1]]] {
                 let v = [centre[0] + d[0], centre[1] + d[1]];
-                if !seen && (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
+                if (0..2).all(|t| v[t] >= lim[t].0 && v[t] <= lim[t].1) {
                     let c = self.cost(v, cost);
                     if c < cost {
                         (best, cost) = (v, c);
@@ -191,7 +191,6 @@ impl Search<'_> {
             if best == centre {
                 break;
             }
-            from = [best[0] - centre[0], best[1] - centre[1]];
         }
         (best, cost)
     }
