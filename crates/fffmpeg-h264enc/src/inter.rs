@@ -77,6 +77,8 @@ fn mvd_bits(mv: Mv, mvp: Mv) -> u32 {
 /// Which planes to predict (bits).
 const LUMA: u8 = 1;
 const CHROMA: u8 = 2;
+/// [`crate::config::Params::rd_near`] of the macroblocks that cost a lot (measured).
+const RD_NEAR_HOT: u32 = 64;
 
 impl<'a> MbEnc<'a> {
     /// Reference index and motion vector of the neighbours A (left), B (above) and C
@@ -365,7 +367,13 @@ impl<'a> MbEnc<'a> {
     pub(crate) fn enc_luma_inter(&mut self, md: &mut MbData, t8: bool, dry: bool) -> u8 {
         let f = self.f;
         let st = f.st;
-        let q = qparams(self.qp, false);
+        let mut q = qparams(self.qp, false);
+        let mut dead = f.qt.dead4[self.qp as usize];
+        if dry && f.p.skip_bias != 16 {
+            // As if a little less rounded to nothing than the plain quantiser drops.
+            q.bias = (1u32 << q.shift) / 64 * f.p.skip_bias;
+            dead = dead.map(|v| (v as i32 * (64 - f.p.skip_bias as i32) / 48) as i16);
+        }
         let mut cbp = 0u8;
         let mut nzmask = 0u16;
         let mut total = 0u32;
@@ -391,8 +399,7 @@ impl<'a> MbEnc<'a> {
                 return 0;
             }
             // SAFETY: as above.
-            alive =
-                unsafe { pixel::alive_quads(self.src[0], self.ss, self.rec[0], self.rs, f.qt.dead4[self.qp as usize]) };
+            alive = unsafe { pixel::alive_quads(self.src[0], self.ss, self.rec[0], self.rs, dead) };
             if alive == 0 {
                 return 0;
             }
@@ -692,12 +699,23 @@ impl<'a> MbEnc<'a> {
         mvp: Mv,
         cands: &[Mv],
         limit: u32,
+        limit_sad: u32,
     ) -> (Mv, u32) {
         let f = self.f;
         let p = f.p;
         let (x4, y4, w4, h4) = part_geom(part, i);
         let (x, y) = ((self.mbx * 16 + x4 * 4) as i32, (self.mby * 16 + y4 * 4) as i32);
         let (lo, hi) = self.limits(x, y, w4 * 4, h4 * 4, if list == 0 { r } else { usize::MAX });
+        // Where the blocks around had nothing of a wide search it is not worth it, but now and then.
+        let mbi = f.st.g.mb(self.mbx, self.mby);
+        let mut wide = p.me_wide;
+        if (self.mbx + self.mby) % p.me_wide_every != 0 {
+            let w = |i: usize| f.st.wide.get(i);
+            if w(mbi - 1) == 1 && w(mbi - f.st.g.smb) == 1 && w(mbi - f.st.g.smb + 1) != 2 {
+                f.st.wide.set(mbi, 1);
+                wide = u32::MAX / 256;
+            }
+        }
         let me = MeBlock {
             // SAFETY: the partition is inside the source macroblock.
             src: unsafe { self.src[0].add(y4 * 4 * self.ss + x4 * 4) },
@@ -712,15 +730,24 @@ impl<'a> MbEnc<'a> {
             h: h4 * 4,
             mvp,
             lambda: self.lambda,
-            wide: p.me_wide,
+            wide,
             quick: p.part_quick && part != PART_16X16,
             hpel_sad: p.hpel_sad,
             limit: if p.rd_level >= 2 { limit } else { u32::MAX },
+            limit_sad: match limit_sad.checked_div(p.sad_near) {
+                Some(more) if limit != u32::MAX => limit_sad.saturating_add(more),
+                _ => u32::MAX,
+            },
             qpel_side: p.qpel_side,
             lo,
             hi,
         };
         let found = me.search(p.me, p.me_range, cands, p.subme);
+        if found.wide > 0 {
+            f.st.wide.set(mbi, found.wide.max(f.st.wide.get(mbi)));
+        }
+        self.last_sad = found.sad;
+        let found = (found.mv, found.cost);
         if found.1 >= limit || !(p.chroma_me && p.subme > 0 && self.rd && f.slice_type == SLICE_P) {
             return found;
         }
@@ -748,13 +775,16 @@ impl<'a> MbEnc<'a> {
 
         // ---- early skip: the prediction at the skip vector leaves no residual
         let mut skip_cost = 0;
+        // What another vector has to beat for the macroblock not to be skipped after all.
+        let mut doubt = 0;
         if p.fast_pskip && pskip_ok {
             self.mc_planes::<LUMA>(&skip_motion);
             if self.rd {
                 // SAFETY: the macroblock is inside both planes.
                 skip_cost = unsafe { pixel::satd(self.src[0], self.ss, self.rec[0], self.rs, 16, 16) };
             }
-            if self.enc_luma_inter(md, false, true) == 0 && self.skips_chroma(&skip_motion) {
+            let sure = self.skips_early(md, &skip_motion);
+            if sure == Some(0) {
                 self.set_motion_all(&skip_motion);
                 md.class = SKIP;
                 md.t8x8 = false;
@@ -762,6 +792,7 @@ impl<'a> MbEnc<'a> {
                 self.n_skip += 1;
                 return;
             }
+            doubt = sure.unwrap_or(0);
         }
 
         if f.bare > 0 {
@@ -773,6 +804,7 @@ impl<'a> MbEnc<'a> {
         let mut best = Motion { cost: u32::MAX, ..skip_motion };
         let mut mv16s = [[0i16; 2]; 16];
         let mut c16s = [u32::MAX; 16];
+        let mut bsad = u32::MAX;
         for r in 0..nref {
             if f.refresh.is_some() {
                 // Nothing within reach that is right?
@@ -794,15 +826,21 @@ impl<'a> MbEnc<'a> {
                 self.hint_at(0, r, 1, 0),
                 self.hint_at(0, r, 0, 1),
             ];
-            let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands, best.cost);
+            let (mv, c) = self.search_part(0, PART_16X16, 0, r, mvp, &cands, best.cost, bsad);
             mv16s[r] = mv;
             let cost = c + lambda * (1 + ref_bits(r, nref));
             c16s[r] = cost;
             if cost < best.cost {
+                bsad = self.last_sad;
                 best.cost = cost;
                 best.refi[0] = [r as i8; 4];
                 best.mv[0] = [mv; 4];
                 best.mvp[0] = [mvp; 4];
+            }
+            if r == 0 && best.cost > doubt && doubt > 0 {
+                self.enc_skip(md, &skip_motion);
+                self.n_skip += 1;
+                return;
             }
         }
         let mut all = Cands::default();
@@ -817,18 +855,19 @@ impl<'a> MbEnc<'a> {
             let mut m8 = Motion { part: PART_8X8, cost: lambda * (5 + 4), ..best };
             for i in 0..4 {
                 let (x4, y4, w4, h4) = part_geom(PART_8X8, i);
-                let mut bp = u32::MAX;
-                for r in 0..nref as i8 {
+                let (mut bp, mut bsad) = (u32::MAX, u32::MAX);
+                for r in std::iter::once(r16).chain((0..nref as i8).filter(|&r| r != r16)) {
                     let c = c16s[r as usize];
                     let close = c != u32::MAX && c as u64 * 64 <= c16 as u64 * p.ref_slack as u64;
                     if r != r16 && !(each && close) {
                         continue;
                     }
                     let mvp = self.part_mvp(0, PART_8X8, i, r);
-                    let (mv, c) = self.search_part(0, PART_8X8, i, r as usize, mvp, &[mv16s[r as usize]], bp);
+                    let (mv, c) = self.search_part(0, PART_8X8, i, r as usize, mvp, &[mv16s[r as usize]], bp, bsad);
                     let c = c + lambda * ref_bits(r as usize, nref);
                     if c < bp {
                         bp = c;
+                        bsad = self.last_sad;
                         m8.refi[0][i] = r;
                         m8.mv[0][i] = mv;
                         m8.mvp[0][i] = mvp;
@@ -853,7 +892,7 @@ impl<'a> MbEnc<'a> {
                     for i in 0..2 {
                         let (x4, y4, w4, h4) = part_geom(part, i);
                         let (a, b) = if part == PART_16X8 { (2 * i, 2 * i + 1) } else { (i, i + 2) };
-                        let mut bp = u32::MAX;
+                        let (mut bp, mut bsad) = (u32::MAX, u32::MAX);
                         let mut last = -1;
                         for r in [r8[a], r8[b]] {
                             if r == last {
@@ -862,10 +901,11 @@ impl<'a> MbEnc<'a> {
                             last = r;
                             let mvp = self.part_mvp(0, part, i, r);
                             let cands = [mv8[a], mv8[b], mv16s[r as usize]];
-                            let (mv, c) = self.search_part(0, part, i, r as usize, mvp, &cands, bp);
+                            let (mv, c) = self.search_part(0, part, i, r as usize, mvp, &cands, bp, bsad);
                             let c = c + lambda * ref_bits(r as usize, nref);
                             if c < bp {
                                 bp = c;
+                                bsad = self.last_sad;
                                 m.refi[0][i] = r;
                                 m.mv[0][i] = mv;
                                 m.mvp[0][i] = mvp;
@@ -1030,7 +1070,9 @@ impl<'a> MbEnc<'a> {
             if win.0 != u64::MAX {
                 (trials[0], n) = ((win.0, win.1 as usize, false), 1);
             }
-            let near = best.cost.saturating_add(best.cost / self.f.p.rd_near);
+            // Where every candidate costs a lot their differences say more.
+            let hot = best.cost > self.lambda.saturating_mul(self.f.p.rd_hot);
+            let near = best.cost.saturating_add(best.cost / if hot { RD_NEAR_HOT } else { self.f.p.rd_near });
             for k in 0..cands.n {
                 if cands.m[k].cost <= near {
                     let m = cands.m[k];
@@ -1135,7 +1177,7 @@ impl<'a> MbEnc<'a> {
         self.enough = least.saturating_add(least / 16);
         let j = self.rd_cost(md);
         self.enough = u64::MAX;
-        if !self.f.p.t8x8 || md.cbp & 15 == 0 || j > least.saturating_add(least / 8) {
+        if !self.f.p.t8x8 || md.cbp & 15 == 0 || j > least.saturating_add(least / self.f.p.t8_near) {
             return (j, t8);
         }
         // The other transform; the chroma planes stay as they are.
@@ -1211,6 +1253,29 @@ impl<'a> MbEnc<'a> {
             }
             self.set_motion(l, x4, y4, w4, h4, m.refi[l][i], m.mv[l][i]);
         }
+    }
+
+    /// The early skip test: does the prediction from `m`, of which luma is in the reconstruction
+    /// plane, leave no residual? Then it is 0 if nothing else is worth trying. Otherwise
+    /// its error is still large enough for another vector to pay, if that brings the SATD cost
+    /// down to the result.
+    fn skips_early(&mut self, md: &mut MbData, m: &Motion) -> Option<u32> {
+        let p = self.f.p;
+        if self.enc_luma_inter(md, false, true) != 0 {
+            return None;
+        }
+        let mut beat = 0;
+        if p.skip_bits > 0 {
+            let (src, ss, rec, rs) = (self.src[0], self.ss, self.rec[0], self.rs);
+            // SAFETY: the macroblock is inside both planes.
+            let ssd = unsafe { pixel::ssd(src, ss, rec, rs, 16, 16) };
+            if ssd as u64 * 16 > p.skip_bits as u64 * self.lambda2 as u64 {
+                // SAFETY: as above.
+                let satd = unsafe { pixel::satd(src, ss, rec, rs, 16, 16) };
+                beat = (satd - satd.checked_div(p.skip_gain)?).max(1);
+            }
+        }
+        self.skips_chroma(m).then_some(beat)
     }
 
     /// The last part of the early skip test: predict chroma, which is only worth it when
@@ -1372,7 +1437,12 @@ impl<'a> MbEnc<'a> {
                 continue;
             }
             mvp[l] = self.part_mvp(l, m.part, i, refs[l]);
-            let (v, c) = self.search_part(l, m.part, i, refs[l] as usize, mvp[l], cands[l], u32::MAX);
+            // The second list has the cost of the first one to come near to.
+            let limit = match best.0.checked_div(self.f.p.list_near) {
+                Some(more) if l == 1 => best.0.saturating_add(more),
+                _ => u32::MAX,
+            };
+            let (v, c) = self.search_part(l, m.part, i, refs[l] as usize, mvp[l], cands[l], limit, u32::MAX);
             mv[l] = v;
             let c = c + lambda * (rbits[l] + if sub { 3 } else { 1 });
             if c < best.0 {
@@ -1417,9 +1487,12 @@ impl<'a> MbEnc<'a> {
         let mut best_class = DIRECT;
         // Cost of direct prediction per 8x8 block.
         let mut d8 = [u32::MAX / 8; 4];
+        // As in P pictures.
+        let mut doubt = 0;
         if direct_ok {
             self.mc_planes::<LUMA>(&direct);
-            if f.p.fast_pskip && self.enc_luma_inter(md, false, true) == 0 && self.skips_chroma(&direct) {
+            let sure = if f.p.fast_pskip { self.skips_early(md, &direct) } else { None };
+            if sure == Some(0) {
                 self.set_motion_all(&direct);
                 md.class = SKIP;
                 md.t8x8 = false;
@@ -1427,6 +1500,7 @@ impl<'a> MbEnc<'a> {
                 self.n_skip += 1;
                 return;
             }
+            doubt = sure.unwrap_or(0);
             for (b, d) in d8.iter_mut().enumerate() {
                 let (x, y) = ((b & 1) * 8, (b >> 1) * 8);
                 // SAFETY: the 8x8 block is inside both planes.
@@ -1452,7 +1526,8 @@ impl<'a> MbEnc<'a> {
         let mut uni = None;
         let mut lbest = [(0i8, [0i16; 2], [0i16; 2], u32::MAX); 2];
         for l in 0..2 {
-            let nref = f.refs[l].len();
+            let nref = if doubt > 0 { 1 } else { f.refs[l].len() };
+            let mut bsad = u32::MAX;
             for r in 0..nref {
                 let mvp = self.part_mvp(l, PART_16X16, 0, r as i8);
                 let cands = [
@@ -1467,9 +1542,10 @@ impl<'a> MbEnc<'a> {
                     self.hint_at(l, r, 0, 1),
                     st.mv[l].get(idx - g.s4 - 1),
                 ];
-                let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands, lbest[l].3);
+                let (mv, c) = self.search_part(l, PART_16X16, 0, r, mvp, &cands, lbest[l].3, bsad);
                 let cost = c + lambda * ref_bits(r, nref);
                 if cost < lbest[l].3 {
+                    bsad = self.last_sad;
                     lbest[l] = (r as i8, mv, mvp, cost);
                 }
             }
@@ -1504,6 +1580,11 @@ impl<'a> MbEnc<'a> {
                 best = bi;
                 best_class = INTER;
             }
+        }
+        if doubt > 0 && best.cost > doubt {
+            self.enc_skip(md, &direct);
+            self.n_skip += 1;
+            return;
         }
         // ---- smaller partitions with the references of the 16x16 winners
         let least = lbest[0].3.min(lbest[1].3);
