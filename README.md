@@ -381,6 +381,8 @@ servers take no profile but baseline: `-profile:v baseline`.
 | `whip_flags dtls_active` | begin the handshake instead of leaving that to the server |
 | `whip_flags rtx` | send lost packets again in a stream of their own (RTX, RFC 4588) if the server agrees. Not the default: MediaMTX passed on 62 % of the pictures with it, 75 % without (10 % lost, 4 Mbit/s) |
 | `cert_file`, `key_file` | a certificate for DTLS (P-256, PKCS#8), default: a new one for every connection |
+| `ice_server` | TURN servers, separated by spaces: `turn:user:password@host:3478`, by TCP with `?transport=tcp`, by TLS with `turns:`. Without it those that the WHIP server names are used |
+| `ice_transport_policy` | `all` (default) or `relay`: only through a TURN server, and our own address is not told |
 | `rtp_timestamp` | RTP time of time 0, default: random |
 | `reconnect 1` | come back when the server was away, as for `rtmp://` |
 
@@ -410,14 +412,18 @@ through a way that had room for 1.5 Mbit/s for half a minute (MediaMTX, two runs
 complaints of the decoder, at about 1.0 Mbit/s; without this response 310 and 325 pictures and 674 complaints. Ten seconds after
 the way is free again it sends 3.2 Mbit/s.
 
-**Missing**: STUN and TURN servers and ICE over TCP (the server has to be reachable by UDP), trickle ICE and ICE restarts,
+**Networks without UDP**: a TURN server (RFC 8656) passes everything on. It is asked at the same time as the direct way is
+tried, and its address is sent to the WHIP server afterwards (trickle ICE). Checked in CI with coturn and MediaMTX by UDP, TCP
+and TLS, and with a firewall rule that drops our UDP to the server. The TURN server has to have an IPv4 address to give.
+
+**Missing**: STUN servers, ICE over TCP without a TURN server, ICE restarts,
 H.265, VP8, VP9 and AV1, and simulcast.
 
 #### WHEP (WebRTC) input
 
 `-f whep -i https://server/path/whep` watches a stream of a WebRTC server (ffmpeg has no such input): H.264 or H.265, and Opus or
 G.711. Missing packets are asked for again and waited for (`-max_delay`, µs, default 400000), and a key picture is asked for at the
-beginning. `authorization`, `handshake_timeout`, `cert_file` and the options of `https://` as for WHIP. Checked in CI
+beginning. `authorization`, `handshake_timeout`, `cert_file`, `ice_server` and the options of `https://` as for WHIP. Checked in CI
 against MediaMTX with H.264, H.265, Opus, PCMU and PCMA; with 5 % of the packets lost every picture still arrived as in the source.
 
 #### Icecast output
