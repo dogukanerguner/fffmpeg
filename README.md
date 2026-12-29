@@ -688,11 +688,14 @@ prebuilt binaries are (`--no-x264`): mostly 4:4:4 results, which `libfffh264` wr
 |---|---|---|
 | `corpus.txt` and the files it is split into | 2,417 | 2,399 |
 | `corpus-r2.txt`: subtitles, DASH / HLS options, FLV, image sequences, covers and tags, graphs with several outputs, chapters, sync and seek options, errors, broken files | 570 | 558 |
-| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 671 |
+| `corpus-r3.txt`: about 200 filters with their options, sources, GIF, hashes, concat lists, more output formats | 703 | 677 |
 | `corpus-r4.txt`: `overlay` formats, alpha channels, scaler flags without a change of size, `alimiter`, empty outputs, frame rate guesses; display matrices, streams that change on the way, `-isync`, `-frame_drop_threshold`, streams of unknown type | 277 | 277 |
 | `corpus-r5.txt`: `-seek2any`, files that were cut off, measurements, VOC and TTA | 75 | 71 |
 | `corpus-r6.txt`: E-AC-3, WavPack, G.722, SBC, the filters new in this version, filters and `overlay` with 10 and 12 bits, `-enc_time_base` | 204 | 199 |
 | `corpus-r7.txt`: GIF, APNG and TIFF as they come out by default, RGB to 16-bit gray and YUV, `pal8`, `framerate`, FFV1 with 10 and 12 bits, keys with 16 bits; AAC with a program config element, bitstream filters | 107 | 106 |
+| `corpus-r8.txt`: the quality of JPEG and MJPEG when none is given | 7 | 7 |
+| `corpus-r9.txt`: MXF, palettes, GIF options, 16-bit `noise` / `gblur` / `cas`, chroma of 16-bit YUV, test sources | 29 | 29 |
+| `corpus-order.txt`: the order of packets in the file with several inputs | 18 | 18 |
 | `corpus-sync.txt`: `-fps_mode` and encoder time stamps of sources with jumps and gaps | 60 | 60 |
 | `corpus-encoders.txt`: ALAC, AC-3, FFV1, MP2 | 45 | 45 |
 
@@ -843,7 +846,11 @@ an option that is accepted without doing what ffmpeg does prints a warning.
   counts for raw video without filters.
 * `-debug_ts` prints ffmpeg's lines for the demuxer, decoder, filter output, encoder and muxer, without the latencies, the
   `pkt_dts` of a decoder and the second `filter ->` line; sound is decoded in larger pieces, so there are fewer lines for it.
-* **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`, `-max_muxing_queue_size`,
+* **Several inputs** are read in step: what is ahead of the slowest stream of an output waits, so that packets lie in the
+  order of their time in the file and little of them in memory. `-max_interleave_delta` (10 s) ends the wait for a stream only
+  where it may really have nothing to say: its input delivers other streams that are so far ahead, or it is live.
+  `-max_muxing_queue_size` and `-muxing_queue_data_threshold` count when the first is given; without it there is no limit.
+* **Accepted as no-ops because nothing here needs them**: `-thread_queue_size`,
   `-filter_threads`, `-filter_complex_threads`, `-hwaccel_output_format`, `-hwaccel_device`,
   `-find_stream_info`, `-cpuflags`, `-cpucount`, `-max_alloc`, `-strict`,
   `-shortest_buf_duration`, `-stdin`; the bitstream filters ffmpeg

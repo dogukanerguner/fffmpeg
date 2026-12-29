@@ -11,5 +11,5 @@ build = "build.rs"
 fffmpeg-core.workspace = true
 
 [dev-dependencies]
-fffmpeg-codecs-video = { path = "../fffmpeg-codecs-video", version = "0.6.0" }
-fffmpeg-matroska = { path = "../fffmpeg-matroska", version = "0.6.0" }
+fffmpeg-codecs-video = { path = "../fffmpeg-codecs-video", version = "0.6.1" }
+fffmpeg-matroska = { path = "../fffmpeg-matroska", version = "0.6.1" }
