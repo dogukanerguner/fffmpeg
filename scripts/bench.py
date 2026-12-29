@@ -947,6 +947,10 @@ def main():
                 continue
             r = run_job(job, d, a.runs)
             results.append(r)
+            if not a.keep:
+                # (raw video of up to 900 MB from each tool: not kept until the end)
+                for tool in ("ffmpeg", "fffmpeg"):
+                    shutil.rmtree(os.path.join(d, "out_" + tool), ignore_errors=True)
             f, g = r.get("ffmpeg"), r.get("fffmpeg")
             if r.get("wrong"):
                 print("%-40s %s" % (r["name"], r["check"]), file=sys.stderr)
