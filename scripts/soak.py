@@ -216,7 +216,10 @@ def main():
     make_source()
     whole = distance("source.mkv")
     server()
-    programs, restarts = [Program(t, e) for t in (FF, "ffmpeg") for e in (False, True)], 0
+    # (that of many distributions has no WHIP)
+    formats = subprocess.run(["ffmpeg", "-v", "quiet", "-muxers"], capture_output=True, text=True).stdout
+    tools = (FF, "ffmpeg") if PROTOCOL != "whip" or " whip " in formats else (FF,)
+    programs, restarts = [Program(t, e) for t in tools for e in (False, True)], 0
     # (between two restarts, the first time soon)
     every = min(10, MINUTES / 6, RESTART / 2)
     next_pull, next_restart, next_say = every / 2, RESTART, 0

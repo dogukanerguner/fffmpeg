@@ -341,6 +341,8 @@ extern "C" {
     #[cfg_attr(x264_build_164, link_name = "x264_encoder_open_164")]
     #[cfg_attr(x264_build_165, link_name = "x264_encoder_open_165")]
     pub fn x264_encoder_open(param: *mut x264_param_t) -> *mut x264_t;
+    pub fn x264_encoder_reconfig(h: *mut x264_t, param: *mut x264_param_t) -> c_int;
+    pub fn x264_encoder_parameters(h: *mut x264_t, param: *mut x264_param_t);
     pub fn x264_encoder_headers(h: *mut x264_t, pp_nal: *mut *mut x264_nal_t, pi_nal: *mut c_int) -> c_int;
     pub fn x264_encoder_encode(
         h: *mut x264_t,

@@ -21,6 +21,7 @@ mod cert;
 mod crypto;
 mod ice;
 mod offer;
+mod rate;
 mod session;
 mod srtp;
 
@@ -30,10 +31,10 @@ use crate::rtsp::pack::Packer;
 use crate::rtsp::send::{Clock, Flags, Sending};
 use crate::url;
 use fffmpeg_core::{
-    force_key, redact, CodecId, Error, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream,
+    force_key, rate_wish, redact, CodecId, Error, Metadata, Muxer, Options, Output, Packet, Rational, Result, Stream,
 };
 use ice::{Login, Out};
-use session::{Ends, Session};
+use session::{Ends, Extras, Session, EXTRAS};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +49,7 @@ const LINGER: Duration = Duration::from_millis(200);
 const BURST: usize = 16;
 const AUDIO: u8 = 111;
 const VIDEO: u8 = 106;
+const AGAIN: u8 = 107;
 
 struct Settings {
     limit: Duration,
@@ -253,6 +255,7 @@ struct Whip {
     connection: Option<Connection>,
     clock: Clock,
     wanted: Arc<AtomicBool>,
+    wish: Arc<rate_wish::Shared>,
     video: Option<usize>,
     last: Option<i64>,
     /// The next packet does not go out before.
@@ -284,6 +287,7 @@ pub fn muxer(out: Output, options: &Options) -> Result<Box<dyn Muxer>> {
         connection: None,
         clock: Clock::default(),
         wanted,
+        wish: options.get(force_key::REQUESTS).map(rate_wish::shared).unwrap_or_default(),
         video: None,
         last: None,
         due: None,
@@ -310,14 +314,19 @@ fn track(s: &Stream, size: usize, base: Option<u32>, cname: &str) -> Result<(Sen
     let (map, format, feedback): (_, _, &[&str]) = if video {
         let [a, b, c] = packer.profile().unwrap_or([0x42, 0xe0, 0x1f]);
         let format = format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id={a:02x}{b:02x}{c:02x}");
-        ("H264/90000", format, &["nack", "nack pli", "ccm fir"])
+        ("H264/90000", format, &["nack", "nack pli", "ccm fir", "transport-cc", "goog-remb"])
     } else {
         let two = (s.params.channels == 2) as u8;
-        ("opus/48000/2", format!("minptime=10;useinbandfec=1;stereo={two};sprop-stereo={two}"), &["nack"])
+        (
+            "opus/48000/2",
+            format!("minptime=10;useinbandfec=1;stereo={two};sprop-stereo={two}"),
+            &["nack", "transport-cc"],
+        )
     };
     let sending = Sending::new(packer, Flags { base, ..Flags::default() }, cname);
     let ssrc = sending.ssrc;
-    Ok((sending, offer::Track { video, payload, map: map.into(), format, feedback, ssrc }))
+    let again = video.then(|| (AGAIN, u32::from_be_bytes(ice::random())));
+    Ok((sending, offer::Track { video, payload, map: map.into(), format, feedback, ssrc, again }))
 }
 
 /// Our own address on the way to the server.
@@ -358,8 +367,8 @@ impl Whip {
         let cname = format!("{:016x}", u64::from_be_bytes(ice::random()));
         let (tracks, offered): (Vec<_>, Vec<_>) = streams
             .iter()
-            // (the tag of SRTP is part of the packet)
-            .map(|s| track(s, o.size - srtp::OVERHEAD, o.base, &cname))
+            // (the tag of SRTP and the extensions are part of the packet)
+            .map(|s| track(s, o.size - srtp::OVERHEAD - EXTRAS, o.base, &cname))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -405,8 +414,25 @@ impl Whip {
             // `passive` is what waits. (An answer must not be `actpass`; who says so waits, too.)
             client: a.setup != "active",
         };
-        let session = Session::new(ends, certificate, o.limit, o.history, self.wanted.clone(), Instant::now())
+        let extras: Vec<Extras> = (offered.iter().zip(&a.sections))
+            .map(|(t, s)| Extras {
+                ssrc: t.ssrc,
+                again: s.again(t.payload).and_then(|p| Some((p, t.again?.1))),
+                numbers: s.extension(offer::NUMBERS),
+                time: s.extension(offer::TIME),
+            })
+            .collect();
+        let mut session = Session::new(ends, certificate, o.limit, o.history, self.wanted.clone(), Instant::now())
             .map_err(|e| trouble(io::ErrorKind::Other, format!("DTLS: {e}")))?;
+        verbose!(
+            "whip: lost packets go {}, {}",
+            if extras.iter().any(|e| e.again.is_some()) { "into a stream of their own" } else { "out as they were" },
+            match extras.iter().any(|e| e.numbers.is_some()) {
+                true => "the server reports what arrives",
+                false => "the server does not report when packets arrive",
+            }
+        );
+        session.agree(extras, self.wish.clone());
         let shared = Arc::new(Shared {
             port,
             session: Mutex::new(session),
@@ -495,7 +521,7 @@ impl Muxer for Whip {
             s.key_sent(Instant::now());
         }
         sending.write(p, &mut self.clock, &mut |report, b| {
-            s.send(report, b, &mut out);
+            s.send(report, b, Instant::now(), &mut out);
             Ok(())
         })?;
         let pause = s.pause();
@@ -516,6 +542,7 @@ impl Muxer for Whip {
 
     fn write_trailer(&mut self) -> Result<()> {
         self.connection = None;
+        self.wish.limit.store(0, Ordering::Relaxed);
         Ok(())
     }
 

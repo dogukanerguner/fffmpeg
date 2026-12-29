@@ -49,7 +49,9 @@
 //! | `pass`, `stats`, `fastfirstpass` | two-pass rate control with the library's statistics file |
 //!
 //! Not supported: `force_key_frames source`, closed-caption and
-//! user-data SEI pass-through, mid-stream reconfiguration.
+//! user-data SEI pass-through, mid-stream reconfiguration other than that of the bitrate when
+//! a live output has less room (`fffmpeg_core::rate_wish`; the library can do it with
+//! `maxrate` and `bufsize`, but not with `nal-hrd`).
 //!
 //! Accepted pixel formats: `yuv420p`, `yuv422p`, `yuv444p`, `nv12`, `gray`,
 //! `yuv420p10le`, `yuv422p10le`, `yuv444p10le` (10-bit needs a library built with it).

@@ -37,6 +37,10 @@ on:
         description: "Only the soak test (scripts/soak.py), for so many minutes"
         required: false
         default: ""
+      whip_loss:
+        description: "Only WHIP through a bad network (scripts/whip-loss.sh): this commit against these, separated by spaces"
+        required: false
+        default: ""
       soak_restart:
         description: "In the soak test the server is started again every so many minutes"
         required: false
@@ -56,7 +60,7 @@ env:
 
 jobs:
   servers:
-    if: ${{ !inputs.stress && !inputs.soak }}
+    if: ${{ !inputs.stress && !inputs.soak && !inputs.whip_loss }}
     strategy:
       fail-fast: false
       matrix:
@@ -101,7 +105,7 @@ jobs:
 
   # The runner has no ffmpeg of its own, and the tests against it are skipped in ci.yml.
   windows:
-    if: ${{ !inputs.stress && !inputs.soak && contains(inputs.protocols || 'srt', 'srt') }}
+    if: ${{ !inputs.stress && !inputs.soak && !inputs.whip_loss && contains(inputs.protocols || 'srt', 'srt') }}
     name: srt on Windows
     runs-on: windows-latest
     timeout-minutes: 40
@@ -130,7 +134,7 @@ jobs:
 
   # The handshake and the socket on another system, against the Windows build of MediaMTX.
   windows-whip:
-    if: ${{ !inputs.stress && !inputs.soak && contains(inputs.protocols || 'whip', 'whip') && !inputs.whip_parts }}
+    if: ${{ !inputs.stress && !inputs.soak && contains(inputs.protocols || 'whip', 'whip') && !inputs.whip_parts && !inputs.whip_loss }}
     name: whip on Windows
     runs-on: windows-latest
     timeout-minutes: 90
@@ -218,7 +222,7 @@ jobs:
         timeout-minutes: 25
         run: |
           printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\n' | sudo tee /etc/apt/apt.conf.d/80retries
-          for i in 1 2 3 4; do sudo apt-get update && sudo apt-get install -y ffmpeg nasm && break; sleep $((i * 20)); done
+          for i in 1 2 3 4; do sudo apt-get update && sudo apt-get install -y ffmpeg nasm libx264-dev && break; sleep $((i * 20)); done
           ffmpeg -version | head -1
       - run: cargo build --release -p fffmpeg --bin fffmpeg
       - name: Soak
@@ -236,3 +240,38 @@ jobs:
             soak/*.log
           if-no-files-found: ignore
           retention-days: 5
+
+  # Builds against each other in one run, because no two runners are alike; never red.
+  whip-loss:
+    if: ${{ inputs.whip_loss }}
+    name: whip through a bad network
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - timeout-minutes: 25
+        run: |
+          printf 'Acquire::Retries "5";\nAcquire::http::Timeout "30";\n' | sudo tee /etc/apt/apt.conf.d/80retries
+          for i in 1 2 3 4; do sudo apt-get update && sudo apt-get install -y ffmpeg nasm libx264-dev && break; sleep $((i * 20)); done
+      - name: Builds
+        env:
+          REFS: ${{ inputs.whip_loss }}
+        run: |
+          mkdir -p builds; cargo build --release -p fffmpeg --bin fffmpeg && cp target/release/fffmpeg builds/new
+          cp scripts/whip-loss.sh scripts/rtsp-check.py builds/
+          for r in $REFS; do
+            git checkout -q "$r" && cargo build --release -p fffmpeg --bin fffmpeg && cp target/release/fffmpeg "builds/$(echo "$r" | tr -c 'a-zA-Z0-9.\n' _)"
+          done
+      - name: Loss
+        timeout-minutes: 90
+        run: |
+          cd builds; all=(); for b in *; do case $b in *.sh|*.py) ;; *) all+=("$b=$b") ;; esac; done
+          bash whip-loss.sh 4 "${all[@]}" 2>&1 | tee ../loss.txt || true
+      - name: Summary
+        if: always()
+        run: (echo '```'; cat loss.txt; echo '```') >> "$GITHUB_STEP_SUMMARY" || true

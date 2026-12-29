@@ -15,6 +15,7 @@ use crate::{log_error, log_info, log_verbose, log_warn};
 use crossbeam_channel::{bounded, Receiver, RecvError, RecvTimeoutError, Sender, TryRecvError};
 use fffmpeg_core::force_key::REQUESTS;
 use fffmpeg_core::options::parse_size;
+use fffmpeg_core::rate_wish::WISHES;
 use fffmpeg_core::rational::{format_time, parse_time, rescale};
 use fffmpeg_core::registry::{CodecDesc, FormatDesc, ProbeData};
 use fffmpeg_core::traits::{Chapter, Decoder, Demuxer, Encoder, EncoderConfig, LinkInfo, Muxer};
@@ -6041,6 +6042,17 @@ fn run_plan(
                             .map(|v| parse_size(v).ok_or_else(|| Error::arg(format!("invalid bitrate '{v}'"))))
                             .transpose()?
                             .unwrap_or(0);
+                    if takes_requests(o) && o.format.name != "rtsp" {
+                        options.set(WISHES, requests_of(o.index));
+                        // libx264 can change its rate later only if it has a buffer from the
+                        // beginning. This one is so large that nothing else comes of it.
+                        let said =
+                            ["maxrate", "bufsize", "x264-params", "x264opts"].iter().any(|k| options.contains(k));
+                        if enc.name == "libx264" && bit_rate > 0 && !said {
+                            options.set("maxrate", bit_rate.saturating_mul(4).to_string());
+                            options.set("bufsize", bit_rate.saturating_mul(8).to_string());
+                        }
+                    }
                     if enc.name.ends_with("_videotoolbox") && o.fo.get_for("c", st.ident) != Some(enc.name) {
                         // Asked for as `libx265` or `hevc`: the defaults are those of a software
                         // encoder, constant quality among them, not VideoToolbox's.

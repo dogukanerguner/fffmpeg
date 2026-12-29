@@ -83,6 +83,16 @@ fn nonce(salt: &[u8; 12], ssrc: [u8; 4], index: u64) -> aead::Nonce {
     aead::Nonce::assume_unique_for_key(b)
 }
 
+/// Length of the header of RTP with its list of sources and its extension.
+pub fn header(b: &[u8]) -> Option<usize> {
+    let mut n = HEADER + (b.first()? & 15) as usize * 4;
+    if b[0] & 0x10 != 0 {
+        let words = b.get(n + 2..n + 4)?;
+        n += 4 + u16::from_be_bytes([words[0], words[1]]) as usize * 4;
+    }
+    (n <= b.len()).then_some(n)
+}
+
 fn four(b: &[u8]) -> [u8; 4] {
     [b[0], b[1], b[2], b[3]]
 }
@@ -138,29 +148,38 @@ impl Context {
         Some(if client { (c, s) } else { (s, c) })
     }
 
-    /// Protect a packet that has a header without lists or extensions, as ours do.
+    /// Protect a packet, whose header stays readable.
     pub fn protect(&self, packet: &mut Vec<u8>, rollover: &mut Rollover) {
-        if packet.len() < HEADER {
-            return;
-        }
+        let Some(header) = header(packet) else { return };
         let index = rollover.index(u16::from_be_bytes([packet[2], packet[3]]));
         let ssrc = four(&packet[8..]);
         match &self.media {
             Keys::Cm { cipher, salt, auth } => {
-                keystream(cipher, counter(salt, ssrc, index), &mut packet[HEADER..]);
+                keystream(cipher, counter(salt, ssrc, index), &mut packet[header..]);
                 let mut mac = hmac::Context::with_key(auth);
                 mac.update(packet);
                 mac.update(&((index >> 16) as u32).to_be_bytes());
                 packet.extend_from_slice(&mac.sign().as_ref()[..SHA1_TAG]);
             }
             Keys::Gcm { cipher, salt } => {
-                let (head, body) = packet.split_at_mut(HEADER);
+                let (head, body) = packet.split_at_mut(header);
                 let aad = aead::Aad::from(&head[..]);
                 if let Ok(tag) = cipher.seal_in_place_separate_tag(nonce(salt, ssrc, index), aad, body) {
                     packet.extend_from_slice(tag.as_ref());
                 }
             }
         }
+    }
+
+    /// The packet that was protected with AES-GCM, if it is genuine.
+    #[cfg(test)]
+    pub fn open(&self, packet: &[u8], index: u64) -> Option<Vec<u8>> {
+        let Keys::Gcm { cipher, salt } = &self.media else { return None };
+        let (head, body) = packet.split_at(header(packet)?);
+        let mut body = body.to_vec();
+        let n = nonce(salt, four(&packet[8..]), index);
+        let plain = cipher.open_in_place(n, aead::Aad::from(head), &mut body).ok()?;
+        Some([head, plain].concat())
     }
 
     pub fn protect_report(&mut self, report: &mut Vec<u8>) {

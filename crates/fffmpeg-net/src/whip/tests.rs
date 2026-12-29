@@ -92,7 +92,7 @@ fn server(active: bool) -> (String, std::thread::JoinHandle<Seen>) {
             }
             if !asked && got.len() > 4 {
                 asked = true;
-                session.send(true, &[0x81, 206, 0, 2, 0, 0, 0, 1, 0, 0, 0, 7], &mut out);
+                session.send(true, &[0x81, 206, 0, 2, 0, 0, 0, 1, 0, 0, 0, 7], Instant::now(), &mut out);
             }
             port.send(&out);
             out.clear();

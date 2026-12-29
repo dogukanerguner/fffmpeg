@@ -12,7 +12,15 @@ pub struct Track {
     pub format: String,
     pub feedback: &'static [&'static str],
     pub ssrc: u32,
+    /// Payload type and source for what is sent again (RFC 4588).
+    pub again: Option<(u8, u32)>,
 }
+
+/// Numbers for all packets of the connection, whose arrival the server reports.
+pub const NUMBERS: &str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01";
+/// The time at which a packet is sent; servers without the above guess from it what the network can take.
+pub const TIME: &str = "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
+const EXTENSIONS: [(u8, &str); 2] = [(2, TIME), (3, NUMBERS)];
 
 pub struct Offer<'a> {
     pub tracks: &'a [Track],
@@ -35,7 +43,8 @@ impl Offer<'_> {
         );
         for (i, t) in self.tracks.iter().enumerate() {
             let (kind, p) = (if t.video { "video" } else { "audio" }, t.payload);
-            s += &format!("m={kind} 9 UDP/TLS/RTP/SAVPF {p}\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\n");
+            let more = t.again.map(|(p, _)| format!(" {p}")).unwrap_or_default();
+            s += &format!("m={kind} 9 UDP/TLS/RTP/SAVPF {p}{more}\r\nc=IN IP4 0.0.0.0\r\na=rtcp:9 IN IP4 0.0.0.0\r\n");
             s += &format!("a=ice-ufrag:{}\r\na=ice-pwd:{}\r\n", self.login.name, self.login.password);
             s += &format!("a=fingerprint:sha-256 {}\r\na=setup:{}\r\n", self.fingerprint, self.setup);
             s += &format!("a=mid:{i}\r\na=sendonly\r\na=msid:{} {kind}\r\na=rtcp-mux\r\na=rtcp-rsize\r\n", self.cname);
@@ -43,7 +52,16 @@ impl Offer<'_> {
             for f in t.feedback {
                 s += &format!("a=rtcp-fb:{p} {f}\r\n");
             }
-            s += &format!("a=ssrc:{} cname:{c}\r\na=ssrc:{} msid:{c} {kind}\r\n", t.ssrc, t.ssrc, c = self.cname);
+            for (id, name) in EXTENSIONS {
+                s += &format!("a=extmap:{id} {name}\r\n");
+            }
+            if let Some((again, ssrc)) = t.again {
+                s += &format!("a=rtpmap:{again} rtx/90000\r\na=fmtp:{again} apt={p}\r\n");
+                s += &format!("a=ssrc-group:FID {} {ssrc}\r\n", t.ssrc);
+            }
+            for ssrc in [t.ssrc].into_iter().chain(t.again.map(|a| a.1)) {
+                s += &format!("a=ssrc:{ssrc} cname:{c}\r\na=ssrc:{ssrc} msid:{c} {kind}\r\n", c = self.cname);
+            }
             for (n, a) in self.hosts.iter().enumerate() {
                 let priority = 126u32 << 24 | (65_535 - n as u32) << 8 | 255;
                 s += &format!("a=candidate:{} 1 udp {priority} {} {} typ host\r\n", n + 1, a.ip(), a.port());
@@ -58,6 +76,25 @@ impl Offer<'_> {
 pub struct Section {
     pub accepted: bool,
     pub payloads: Vec<u8>,
+    /// `a=rtpmap`, `a=fmtp` and `a=extmap`: number and value.
+    maps: Vec<(u8, String)>,
+    formats: Vec<(u8, String)>,
+    extensions: Vec<(u8, String)>,
+}
+
+impl Section {
+    /// The payload type under which the server takes again what it has missed of another one.
+    pub fn again(&self, payload: u8) -> Option<u8> {
+        let is_rtx = |p: &u8| self.maps.iter().any(|(n, m)| n == p && m.to_ascii_lowercase().starts_with("rtx/"));
+        let is_for = |v: &str| v.split(';').any(|w| w.trim().strip_prefix("apt=") == Some(&payload.to_string()));
+        let mut all = self.formats.iter().filter(|(_, v)| is_for(v)).map(|(p, _)| *p);
+        all.find(|p| self.payloads.contains(p) && is_rtx(p))
+    }
+
+    /// The number of an extension of the header, if the server wants it.
+    pub fn extension(&self, name: &str) -> Option<u8> {
+        self.extensions.iter().find(|(n, v)| (1..15).contains(n) && v == name).map(|(n, _)| *n)
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -90,7 +127,7 @@ pub fn parse(text: &str) -> Answer {
             let mut w = value.split_whitespace().skip(1);
             let accepted = w.next().is_some_and(|p| p != "0");
             let payloads = w.skip(1).filter_map(|p| p.parse().ok()).collect();
-            a.sections.push(Section { accepted, payloads });
+            a.sections.push(Section { accepted, payloads, ..Default::default() });
             continue;
         }
         let (name, value) = value.split_once(':').unwrap_or((value, ""));
@@ -107,6 +144,18 @@ pub fn parse(text: &str) -> Answer {
                 if let Some((hash, print)) = value.split_once(' ') {
                     a.fingerprints.push((hash.to_string(), print.trim().to_string()));
                 }
+            }
+            "rtpmap" | "fmtp" | "extmap" => {
+                let Some((n, v)) = value.split_once(' ') else { continue };
+                // (`a=extmap:3/recvonly ...`)
+                let Ok(n) = n.split('/').next().unwrap_or("").parse() else { continue };
+                let Some(s) = a.sections.last_mut() else { continue };
+                let list = match name {
+                    "rtpmap" => &mut s.maps,
+                    "fmtp" => &mut s.formats,
+                    _ => &mut s.extensions,
+                };
+                list.push((n, v.split_whitespace().collect::<Vec<_>>().join(" ")));
             }
             "candidate" => candidates.extend(candidate(value)),
             "inactive" => {
@@ -157,6 +206,7 @@ mod tests {
             format: "a=1".into(),
             feedback: &["nack"],
             ssrc: 5,
+            again: video.then_some((107, 6)),
         };
         let o = Offer {
             tracks: &[t(false, 111), t(true, 106)],
@@ -172,5 +222,10 @@ mod tests {
         let a = parse(&text);
         assert_eq!((a.login, a.candidates), (o.login.clone(), o.hosts.to_vec()));
         assert_eq!(a.sections.iter().map(|s| s.payloads[0]).collect::<Vec<_>>(), [111, 106]);
+        let (sound, picture) = (&a.sections[0], &a.sections[1]);
+        assert_eq!((sound.again(111), picture.again(106), picture.again(107)), (None, Some(107), None));
+        assert_eq!((sound.extension(NUMBERS), picture.extension(TIME)), (Some(3), Some(2)));
+        assert!(text.contains("a=ssrc-group:FID 5 6\r\n") && picture.extension("urn:x").is_none());
+        assert_eq!(parse("m=video 9 X 106 107\na=fmtp:107 apt=106\n").sections[0].again(106), None, "no rtpmap");
     }
 }

@@ -7,6 +7,7 @@ use crate::ffi;
 use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::h26x::{parse_h264_sps, AvcConfig};
 use fffmpeg_core::options::parse_size;
+use fffmpeg_core::rate_wish::RateWish;
 use fffmpeg_core::{
     rescale, CodecId, CodecParameters, ColorMatrix, ColorRange, Encoder, EncoderConfig, Error, Frame, Options, Packet,
     PixelFormat, Rational, Result, VideoFrame,
@@ -782,6 +783,9 @@ pub struct X264Encoder {
     /// The SEI with the encoder settings, which goes in front of the first packet when
     /// the parameter sets live in extradata (as ffmpeg does).
     pending_sei: Vec<u8>,
+    /// The network may want fewer bits than `rates`: bitrate, maxrate and bufsize in kbit.
+    wish: RateWish,
+    rates: [c_int; 3],
     forced: ForcedKeys,
     /// Picture type of a forced keyframe (`forced-idr`).
     forced_type: c_int,
@@ -860,6 +864,16 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
     } else {
         0
     };
+    // What can be changed later: only a rate that answers to a buffer.
+    let rc = &x264_params.0.rc;
+    let rates = [rc.i_bitrate, rc.i_vbv_max_bitrate, rc.i_vbv_buffer_size];
+    let hrd = x264_params.0.i_nal_hrd != 0;
+    let full = match rc.i_rc_method {
+        _ if hrd || rates[1] <= 0 || rates[2] <= 0 => 0,
+        ffi::X264_RC_ABR => bit_rate,
+        ffi::X264_RC_CRF => u64::try_from(rates[1]).unwrap_or(0) * 1000,
+        _ => 0,
+    };
     drop(x264_params);
 
     // ---- stream headers ----
@@ -922,6 +936,8 @@ pub fn make_encoder(cfg: &EncoderConfig) -> Result<Box<dyn Encoder>> {
         last_dts: None,
         stamps: VecDeque::new(),
         pending_sei: sei,
+        wish: RateWish::new(&cfg.options, full),
+        rates,
         forced: ForcedKeys::parse(&cfg.options, "libx264")?,
         forced_type: if opt_bool(&cfg.options, &["forced-idr", "forced_idr"])? == Some(1) {
             ffi::X264_TYPE_IDR
@@ -983,6 +999,24 @@ impl X264Encoder {
         };
         self.next_pts = pts.saturating_add(duration);
         (pts, duration)
+    }
+
+    /// Go on with this part of the bitrate.
+    fn set_rate(&mut self, part: f64) {
+        // SAFETY: all-zero is a valid `x264_param_t`, see `Params::new`.
+        let mut p = unsafe { std::mem::zeroed::<ffi::x264_param_t>() };
+        // SAFETY: a valid handle and a writable structure. The strings in it stay the library's:
+        // they are neither changed nor freed here.
+        unsafe { ffi::x264_encoder_parameters(self.handle.0, &mut p) };
+        let [rate, most, buffer] = self.rates.map(|r| ((r as f64 * part) as c_int).max(1));
+        if p.rc.i_rc_method == ffi::X264_RC_ABR {
+            p.rc.i_bitrate = rate;
+        }
+        (p.rc.i_vbv_max_bitrate, p.rc.i_vbv_buffer_size) = (most, buffer);
+        // SAFETY: as above; the library copies what it takes.
+        if unsafe { ffi::x264_encoder_reconfig(self.handle.0, &mut p) } < 0 {
+            warn_once(format!("[libx264] the bitrate cannot be changed: {}", take_last_error()));
+        }
     }
 
     /// One `x264_encoder_encode` call: with a picture, or without one to drain.
@@ -1085,6 +1119,9 @@ impl Encoder for X264Encoder {
         }
         pic.i_pts = enc_pts;
         pic.i_type = if self.forced.wants_key(enc_pts, self.enc_tb) { self.forced_type } else { ffi::X264_TYPE_AUTO };
+        if let Some(part) = self.wish.changed() {
+            self.set_rate(part);
+        }
         self.stamps.push_back(Stamp { enc_pts, pts, duration });
         self.encode(Some(&mut pic))
     }

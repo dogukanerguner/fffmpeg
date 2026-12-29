@@ -34,7 +34,7 @@ judge() {
   if [ "$3" = 0 ] && [ "$c" = 0 ]; then say "ok   $1: $seen"
   else bad "$1: exit $3: $seen $(grep -vE 'frame=|^ ' "$4" | tail -6 | cut -c1-250 | tr '\n' '|')"; fi
 }
-noted() { grep -oE "encrypted with .*|connected after .*|[0-9]+ packets were sent again" "$1" | tr '\n' ',' | sed 's/^/     (/; s/,$/)\n/'; }
+noted() { grep -oE "encrypted with .*|connected after .*|stream of their own|server reports what arrives|the network takes about [0-9]+ kbit/s|[0-9]+ packets were sent again" "$1" | tr '\n' ',' | sed 's/^/     (/; s/,$/)\n/'; }
 # refused NAME WORDS URL [OPTIONS]: it fails quickly, says why, and shows no password
 refused() {
   timeout 30 "$FF" -v error -nostdin -re -i "${SRC:-h264-opus.mkv}" -t 5 -map 0 -c copy "${@:4}" -f whip "$3" > no.log 2>&1; local r=$?
