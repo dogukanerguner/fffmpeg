@@ -231,6 +231,9 @@ pub struct Recon {
     /// QP rate control gave the picture, before the adaptive offsets.
     pub rc_qp: f32,
     pub is_idr: bool,
+    /// The refresh the picture belongs to, and the macroblock columns that are right from
+    /// here on for a decoder that started with it.
+    pub refresh: (u32, usize),
     /// A B picture other pictures refer to.
     pub is_b: bool,
     /// Brightness and contrast of the source, for weighted prediction.
@@ -260,6 +263,7 @@ impl Recon {
             avg_qp: 0.0,
             rc_qp: 0.0,
             is_idr: false,
+            refresh: (0, 0),
             is_b: false,
             stats: None,
         }

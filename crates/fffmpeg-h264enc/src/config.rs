@@ -29,6 +29,16 @@ pub enum RateControl {
     Abr(u64),
 }
 
+/// Hypothetical reference decoder signalling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hrd {
+    None,
+    /// The bitrate stays below the signalled one.
+    Vbr,
+    /// The bitrate is the signalled one, with filler data where the pictures need less.
+    Cbr,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MeMethod {
     Dia,
@@ -58,6 +68,9 @@ pub struct Params {
     /// Explicit weights in P pictures where the brightness changes.
     pub weightp: bool,
     pub keyint: usize,
+    /// Instead of key pictures, a column of intra macroblocks passes through the P pictures
+    /// every this many pictures (0: off).
+    pub refresh: usize,
     pub min_keyint: usize,
     /// Scene cut sensitivity (0 = off).
     pub scenecut: i32,
@@ -67,6 +80,12 @@ pub struct Params {
     pub pass: u8,
     pub stats: Option<String>,
     pub vbv_bufsize: u64,
+    /// Share of the buffer that is full at the start.
+    pub vbv_init: f64,
+    /// Buffer parameters in the stream.
+    pub hrd: Hrd,
+    /// Pad the stream so that the buffer never runs over.
+    pub filler: bool,
     pub qmin: i32,
     pub qmax: i32,
     pub ip_factor: f32,
@@ -128,6 +147,21 @@ pub struct Params {
     /// 1 skip, intra or the best inter candidate; 2 all near inter candidates with both
     /// transform sizes; 3 also the motion vectors.
     pub rd_level: u8,
+    /// The modes of intra blocks compete by rate-distortion cost: 0 never, 1 in I pictures, 2
+    /// always.
+    pub modes_rd: u8,
+    /// Intra coding is tried when its SATD cost is at most that of inter coding and one part in
+    /// so many.
+    pub intra_near: u32,
+    /// Candidates within one part in so many of the best get the better quantisation, too
+    /// (0: only the best).
+    pub second_look: u64,
+    /// Try only the quarter-sample steps to the side of the cheaper half-sample ones first.
+    pub qpel_side: bool,
+    /// Chroma counts when vectors of P pictures are compared.
+    pub chroma_me: bool,
+    /// Rate estimates follow the context states through the picture.
+    pub adapt: bool,
     pub deblock: bool,
     pub deblock_alpha: i32,
     pub deblock_beta: i32,
@@ -164,6 +198,11 @@ impl Params {
     pub fn log2_max_frame_num(&self) -> u32 {
         8
     }
+    /// Pictures an intra refresh takes: all there are until the next one, if the picture is
+    /// wide enough.
+    pub fn refresh_len(&self) -> usize {
+        self.refresh.min(self.mb_w).min(1 << (self.log2_max_frame_num() - 1))
+    }
     pub fn log2_max_poc_lsb(&self) -> u32 {
         8
     }
@@ -176,27 +215,28 @@ impl Params {
     }
 }
 
-/// `(level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR in kbit/s, vertical MV range in samples)` (Table A-1).
-pub static LEVELS: [(u8, u32, u32, u32, u32, i32); 19] = [
-    (10, 1485, 99, 396, 64, 64),
-    (11, 3000, 396, 900, 192, 128),
-    (12, 6000, 396, 2376, 384, 128),
-    (13, 11880, 396, 2376, 768, 128),
-    (20, 11880, 396, 2376, 2000, 128),
-    (21, 19800, 792, 4752, 4000, 256),
-    (22, 20250, 1620, 8100, 4000, 256),
-    (30, 40500, 1620, 8100, 10000, 256),
-    (31, 108000, 3600, 18000, 14000, 512),
-    (32, 216000, 5120, 20480, 20000, 512),
-    (40, 245760, 8192, 32768, 20000, 512),
-    (41, 245760, 8192, 32768, 50000, 512),
-    (42, 522240, 8704, 34816, 50000, 512),
-    (50, 589824, 22080, 110400, 135000, 512),
-    (51, 983040, 36864, 184320, 240000, 512),
-    (52, 2073600, 36864, 184320, 240000, 512),
-    (60, 4177920, 139264, 696320, 240000, 512),
-    (61, 8355840, 139264, 696320, 480000, 512),
-    (62, 16711680, 139264, 696320, 800000, 512),
+/// `(level_idc, MaxMBPS, MaxFS, MaxDpbMbs, MaxBR in kbit/s, vertical MV range in samples,
+/// MaxCPB in kbit)` (Table A-1).
+pub static LEVELS: [(u8, u32, u32, u32, u32, i32, u32); 19] = [
+    (10, 1485, 99, 396, 64, 64, 175),
+    (11, 3000, 396, 900, 192, 128, 500),
+    (12, 6000, 396, 2376, 384, 128, 1000),
+    (13, 11880, 396, 2376, 768, 128, 2000),
+    (20, 11880, 396, 2376, 2000, 128, 2000),
+    (21, 19800, 792, 4752, 4000, 256, 4000),
+    (22, 20250, 1620, 8100, 4000, 256, 4000),
+    (30, 40500, 1620, 8100, 10000, 256, 10000),
+    (31, 108000, 3600, 18000, 14000, 512, 14000),
+    (32, 216000, 5120, 20480, 20000, 512, 20000),
+    (40, 245760, 8192, 32768, 20000, 512, 25000),
+    (41, 245760, 8192, 32768, 50000, 512, 62500),
+    (42, 522240, 8704, 34816, 50000, 512, 62500),
+    (50, 589824, 22080, 110400, 135000, 512, 135000),
+    (51, 983040, 36864, 184320, 240000, 512, 240000),
+    (52, 2073600, 36864, 184320, 240000, 512, 240000),
+    (60, 4177920, 139264, 696320, 240000, 512, 240000),
+    (61, 8355840, 139264, 696320, 480000, 512, 480000),
+    (62, 16711680, 139264, 696320, 800000, 512, 800000),
 ];
 
 fn opt<'a>(o: &'a Options, names: &[&str]) -> Option<&'a str> {
@@ -244,9 +284,7 @@ fn warn_once(line: String) {
 }
 
 /// ffmpeg names of libx264 options for tools this encoder does not have.
-const NO_EFFECT: [&str; 13] = [
-    "intra-refresh",
-    "nal-hrd",
+const NO_EFFECT: [&str; 11] = [
     "slices",
     "slice-max-size",
     "psy-rd",
@@ -262,7 +300,12 @@ const NO_EFFECT: [&str; 13] = [
 
 /// Parameter names of `x264-params` / `x264opts` that name one of our options, and
 /// their ffmpeg spelling.
-const X264_NAMES: [(&str, &str); 52] = [
+const X264_NAMES: [(&str, &str); 57] = [
+    ("chroma-me", "chroma-me"),
+    ("nal-hrd", "nal-hrd"),
+    ("filler", "filler"),
+    ("vbv-init", "vbv-init"),
+    ("intra-refresh", "intra-refresh"),
     ("weightp", "weightp"),
     ("keyint", "g"),
     ("min-keyint", "keyint_min"),
@@ -318,11 +361,10 @@ const X264_NAMES: [(&str, &str); 52] = [
 ];
 
 /// Parameters x264 knows and this encoder has no counterpart for.
-const X264_NO_EFFECT: [&str; 32] = [
+const X264_NO_EFFECT: [&str; 29] = [
     "annexb",
     "b-bias",
     "bluray-compat",
-    "chroma-me",
     "chromaloc",
     "constrained-intra",
     "cplxblur",
@@ -333,12 +375,10 @@ const X264_NO_EFFECT: [&str; 32] = [
     "dct-decimate",
     "direct",
     "fps",
-    "intra-refresh",
     "log",
     "lookahead-threads",
     "mixed-refs",
     "mvrange",
-    "nal-hrd",
     "nr",
     "open-gop",
     "overscan",
@@ -468,7 +508,8 @@ impl Params {
                     psy = false;
                     tune_aq = Some(0.0);
                 }
-                "ssim" => (psy, tune_ssim) = (false, true),
+                // More adaptive quantisation pays in this measure.
+                "ssim" => (psy, tune_ssim, tune_aq) = (false, true, Some(1.3)),
                 "film" | "animation" | "grain" | "stillimage" | "fastdecode" => {}
                 other => {
                     return Err(Error::arg(format!(
@@ -479,6 +520,7 @@ impl Params {
         }
 
         // ---- preset defaults
+        let thorough = !psy || pi >= 8;
         let mut p = Params {
             width,
             height,
@@ -492,7 +534,7 @@ impl Params {
             // ultrafast is a Constrained Baseline stream, as libx264's is.
             cabac: pi > 0,
             t8x8: pi > 0,
-            refs: [1, 1, 1, 2, 2, 3, 4, 6, 12, 15][pi],
+            refs: [1, 1, 1, 2, 2, if thorough { 4 } else { 3 }, 4, 6, 12, 15][pi],
             bframes: [0, 3, 3, 3, 3, 3, 3, 3, 4, 4][pi],
             // `veryfast` can do without: comparing structures costs 5 % and saves 0.1 % of the bits.
             b_adapt: pi >= 3,
@@ -500,6 +542,7 @@ impl Params {
             weightb: true,
             weightp: pi > 0,
             keyint: 250,
+            refresh: 0,
             min_keyint: 25,
             scenecut: if pi == 0 { 0 } else { 40 },
             rc: RateControl::Crf(23.0),
@@ -507,6 +550,9 @@ impl Params {
             pass: 0,
             stats: None,
             vbv_bufsize: 0,
+            vbv_init: 0.9,
+            hrd: Hrd::None,
+            filler: false,
             qmin: 0,
             qmax: 51,
             ip_factor: 1.4,
@@ -514,18 +560,12 @@ impl Params {
             qcomp: 0.6,
             aq_strength: if pi == 0 { 0.0 } else { 1.0 },
             chroma_qp_offset: if psy && pi >= 4 { -2 } else { 0 },
-            me: [
-                MeMethod::Dia,
-                MeMethod::Dia,
-                MeMethod::Dia,
-                MeMethod::Hex,
-                MeMethod::Hex,
-                MeMethod::Hex,
-                MeMethod::Hex,
-                MeMethod::Umh,
-                MeMethod::Umh,
-                MeMethod::Umh,
-            ][pi],
+            me: match pi {
+                0..=2 => MeMethod::Dia,
+                3 | 4 => MeMethod::Hex,
+                5 | 6 if !thorough => MeMethod::Hex,
+                _ => MeMethod::Umh,
+            },
             me_range: [8, 16, 16, 12, 16, 12, 12, 16, 24, 24][pi],
             subme: [1, 1, 2, 4, 6, 7, 8, 9, 9, 9][pi],
             part_quick: pi < 6,
@@ -556,7 +596,7 @@ impl Params {
                 5 => [100, 100],
                 _ => [0, 24],
             },
-            rd_near: [8, 8, 8, 8, 8, 16, 16, 8, 4, 4][pi],
+            rd_near: [8, 8, 8, 8, 8, if thorough { 16 } else { 24 }, 16, if thorough { 8 } else { 16 }, 4, 4][pi],
             i8_min: if pi == 1 || pi == 2 { 200 } else { 0 },
             quick_intra: pi == 0,
             i4_min: if pi > 0 { Some(600) } else { None },
@@ -570,6 +610,18 @@ impl Params {
             fast_pskip: true,
             rd: pi >= 2,
             rd_level: [0, 0, 1, 1, 1, 2, 3, 3, 3, 3][pi],
+            // What costs more time than it is worth is left to the slowest presets, and to the tunings
+            // that ask for nothing but quality.
+            modes_rd: if thorough && pi > 5 { 2 } else { (pi >= 5) as u8 },
+            intra_near: match pi {
+                0..=2 => 5,
+                5 | 7 if !thorough => 4,
+                _ => 2,
+            },
+            second_look: 64,
+            qpel_side: !thorough && pi >= 5,
+            chroma_me: pi >= 5,
+            adapt: pi >= 4,
             threads: 0,
             // `veryfast` looks further ahead than libx264's, which costs next to nothing, and has
             // a gentler tree in return so that still pictures do not gain too much.
@@ -577,7 +629,7 @@ impl Params {
             sparse_look: pi < 2,
             mbtree: pi > 1,
             tree_strength: if pi == 2 { 0.875 } else { 1.0 },
-            crf_offset: [5.8, 5.8, 5.8, 4.85, 5.0, 5.25, 5.35, 5.2, 5.5, 5.5][pi],
+            crf_offset: [5.8, 5.8, 5.8, 4.85, 4.9, 5.05, 5.2, 5.3, 5.6, 5.6][pi],
             psy,
             annexb: !cfg.global_header,
             aud: false,
@@ -590,7 +642,7 @@ impl Params {
             dump_recon: None,
         };
         if let Some(a) = tune_aq {
-            p.aq_strength = a;
+            p.aq_strength = if pi == 0 { 0.0 } else { a };
         }
 
         // ---- explicit options
@@ -606,6 +658,9 @@ impl Params {
         if let Some(v) = opt(o, &["b-pyramid", "b_pyramid"]) {
             p.b_pyramid = !matches!(v, "none" | "0" | "false");
         }
+        if let Some(v) = flag(o, &["chroma-me"])? {
+            p.chroma_me = v;
+        }
         if let Some(v) = flag(o, &["weightb"])? {
             p.weightb = v;
         }
@@ -620,6 +675,16 @@ impl Params {
             num::<usize>(o, &["keyint_min", "min-keyint"])?.unwrap_or((p.keyint / 10).max(1)).clamp(1, p.keyint);
         if let Some(v) = num::<i32>(o, &["sc_threshold", "scenecut"])? {
             p.scenecut = v.clamp(0, 100);
+        }
+        if flag(o, &["intra-refresh", "intra_refresh"])?.unwrap_or(false) && p.keyint > 1 {
+            // The only key pictures are the first one and forced ones.
+            p.refresh = p.keyint;
+            p.keyint = 1 << 40;
+            p.scenecut = 0;
+            if p.bframes > 0 && opt(o, &["bf", "bframes"]).is_some() {
+                warn_once(String::from("[libfffh264] -intra-refresh works without B pictures: -bf is ignored."));
+            }
+            p.bframes = 0;
         }
         if let Some(v) = num::<i32>(o, &["qmin"])? {
             p.qmin = v.clamp(0, 51);
@@ -781,9 +846,11 @@ impl Params {
                 (false, false) => 3.85,
             };
         }
+        // libx264's CRF gives more with these tunings (measured, `veryfast` to `slow`).
         if tune_ssim {
-            // libx264's CRF gives more with this tuning (measured, `veryfast` to `slow`).
-            p.crf_offset -= 0.7;
+            p.crf_offset -= 1.55;
+        } else if !psy && p.mbtree {
+            p.crf_offset -= 0.45;
         }
         // Signal the lowest profile that has the tools in use, like libx264.
         if !p.t8x8 {
@@ -836,6 +903,37 @@ impl Params {
                 RateControl::Crf(_) => {}
             }
         }
+        let vbv = p.vbv_maxrate > 0 && !matches!(p.rc, RateControl::Cqp(_));
+        if let Some(v) = num::<f64>(o, &["vbv-init", "vbv_init"])? {
+            // Above 1 it is an amount in kbit.
+            let share = if v > 1.0 { v * 1000.0 / p.vbv_bufsize.max(1) as f64 } else { v };
+            p.vbv_init = share.clamp(0.0, 1.0);
+        }
+        p.hrd = match opt(o, &["nal-hrd", "nal_hrd"]).map(|s| s.to_ascii_lowercase()).as_deref() {
+            None | Some("none" | "0" | "-1" | "false") => Hrd::None,
+            Some("vbr" | "1") => Hrd::Vbr,
+            Some("cbr" | "2") => Hrd::Cbr,
+            Some(other) => return Err(Error::arg(format!("libfffh264: unknown nal-hrd '{other}' (none, vbr, cbr)"))),
+        };
+        p.filler = flag(o, &["filler"])?.unwrap_or(false) || p.hrd == Hrd::Cbr;
+        let constant = matches!(p.rc, RateControl::Abr(b) if b == p.vbv_maxrate);
+        if (p.hrd != Hrd::None || p.filler) && !vbv {
+            warn_once(String::from("[libfffh264] nal-hrd and filler need -maxrate and -bufsize: ignored."));
+            (p.hrd, p.filler) = (Hrd::None, false);
+        } else if p.filler && !constant {
+            warn_once(String::from("[libfffh264] A constant bitrate needs -b:v equal to -maxrate: no filler data."));
+            p.filler = false;
+            p.hrd = if p.hrd == Hrd::Cbr { Hrd::Vbr } else { p.hrd };
+        }
+        if p.hrd != Hrd::None {
+            // As the stream can express them.
+            p.vbv_maxrate = (p.vbv_maxrate & !63).max(64);
+            p.vbv_bufsize = (p.vbv_bufsize & !15)
+                .max(((p.vbv_maxrate as f64 / fps.as_f64().max(1.0)).ceil() as u64).next_multiple_of(16));
+            if constant {
+                p.rc = RateControl::Abr(p.vbv_maxrate);
+            }
+        }
         if let Some(v) = num::<u8>(o, &["pass"])? {
             if !(1..=3).contains(&v) {
                 return Err(Error::arg(format!("libfffh264: pass must be 1, 2 or 3 (got {v})")));
@@ -851,6 +949,7 @@ impl Params {
                 p.subme = p.subme.min(2);
                 p.trellis = 0;
                 p.rd_level = p.rd_level.min(1);
+                p.modes_rd = 0;
                 p.me = if p.me == MeMethod::Umh { MeMethod::Hex } else { p.me };
                 p.me_wide = p.me_wide.max(12);
                 p.skip_score = p.skip_score.max(3);
@@ -936,7 +1035,11 @@ impl Params {
         let fs = (p.mb_w * p.mb_h) as u32;
         let mbps = (fs as f64 * fps.as_f64()).ceil() as u32;
         let dpb = fs * crate::headers::dpb_frames(&p);
-        let auto = LEVELS.iter().find(|l| mbps <= l.1 && fs <= l.2 && dpb <= l.3).map_or(62, |l| l.0);
+        // The limits are for the NAL units of a stream; High has a quarter more.
+        let kilo = if p.profile == Profile::High { 1500 } else { 1200 };
+        let (rate, size) = if vbv { (p.vbv_maxrate, p.vbv_bufsize) } else { (0, 0) };
+        let fits = |l: &(u8, u32, u32, u32, u32, i32, u32)| rate <= l.4 as u64 * kilo && size <= l.6 as u64 * kilo;
+        let auto = LEVELS.iter().find(|l| mbps <= l.1 && fs <= l.2 && dpb <= l.3 && fits(l)).map_or(62, |l| l.0);
         p.level_idc = match explicit_level {
             None => auto,
             Some(l) => {
@@ -945,6 +1048,12 @@ impl Params {
                         "[libfffh264] {width}x{height} at {:.2} pictures/s with {} reference pictures needs level {:.1}, not {:.1}.",
                         fps.as_f64(),
                         crate::headers::dpb_frames(&p),
+                        auto as f32 / 10.0,
+                        l.0 as f32 / 10.0
+                    ));
+                } else if !fits(l) {
+                    warn_once(format!(
+                        "[libfffh264] -maxrate {rate} with -bufsize {size} needs level {:.1}, not {:.1}.",
                         auto as f32 / 10.0,
                         l.0 as f32 / 10.0
                     ));
