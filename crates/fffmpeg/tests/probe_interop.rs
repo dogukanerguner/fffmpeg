@@ -230,3 +230,26 @@ fn avi_with_reordered_pictures_from_mp4() {
         assert_eq!(ours, theirs, "{encoder}");
     }
 }
+
+/// Rates of raw streams, and what FLV and AVI say about H.264 and H.265.
+#[test]
+fn rates_and_field_orders() {
+    if !have("ffmpeg") || !have("ffprobe") {
+        return;
+    }
+    let d = dir("rates");
+    let fields = "stream=codec_name,field_order,r_frame_rate,avg_frame_rate,time_base,bit_rate,has_b_frames";
+    for (encoder, raw) in [("libx264", "h264"), ("libx265", "hevc")] {
+        let source = ["-f", "lavfi", "-i", "testsrc2=d=1:s=320x180:r=30", "-pix_fmt", "yuv420p", "-c:v", encoder];
+        if !ffmpeg(&d, &[&source[..], &["a.mp4"]].concat()) {
+            eprintln!("no {encoder}: skipped");
+            continue;
+        }
+        let names = [raw, "flv", "avi", "mkv"].map(|e| format!("{encoder}.{e}"));
+        for n in &names {
+            assert!(ffmpeg(&d, &["-i", "a.mp4", "-c", "copy", n]), "{n}");
+        }
+        let files: Vec<&str> = names.iter().map(String::as_str).collect();
+        same(&d, &files, &[&["-show_entries", fields]]);
+    }
+}
