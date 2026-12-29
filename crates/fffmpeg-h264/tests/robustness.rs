@@ -238,7 +238,7 @@ const THREADS: [usize; 5] = [1, 4, 2, 16, 3];
 
 #[test]
 fn damaged_streams_do_not_panic() {
-    with_watchdog("damaged streams", 900, damaged_streams);
+    with_watchdog("damaged streams", 1800, damaged_streams);
 }
 
 fn damaged_streams() {
@@ -265,6 +265,7 @@ fn damaged_streams() {
             "high10.mp4",
             "-pix_fmt yuv420p10le -c:v libx264 -bf 3 -refs 4 -x264-params b-pyramid=normal:weightp=2:weightb=1",
         ),
+        ("high444.mp4", "-pix_fmt yuv444p -c:v libx264 -bf 2 -refs 3 -slices 2"),
         ("high422.mp4", "-pix_fmt yuv422p10le -c:v libx264 -coder 0 -bf 2 -refs 3 -slices 2"),
         (
             "mbaff422.mp4",
@@ -334,7 +335,7 @@ fn damaged_streams() {
 /// macroblock parsers with arbitrary syntax elements.
 #[test]
 fn random_slice_data_does_not_panic() {
-    with_watchdog("random slice data", 900, random_slice_data);
+    with_watchdog("random slice data", 1800, random_slice_data);
 }
 
 fn random_slice_data() {
@@ -355,6 +356,8 @@ fn random_slice_data() {
         ("high10_cavlc.h264", "-pix_fmt yuv420p10le -c:v libx264 -coder 0 -bf 2 -refs 3"),
         ("mbaff422.h264", "-pix_fmt yuv422p10le -c:v libx264 -flags +ildct+ilme -bf 2 -refs 3"),
         ("high422_cavlc.h264", "-pix_fmt yuv422p -c:v libx264 -coder 0 -bf 2 -refs 3"),
+        ("mbaff444.h264", "-pix_fmt yuv444p10le -c:v libx264 -flags +ildct+ilme -bf 2 -refs 3"),
+        ("high444_cavlc.h264", "-pix_fmt yuv444p -c:v libx264 -coder 0 -bf 2 -refs 3"),
     ];
     let tmp = TempDir::new("random");
     let seed = seed();
@@ -399,7 +402,7 @@ fn random_slice_data() {
 /// Garbage extradata and packets are rejected or ignored.
 #[test]
 fn garbage_input_is_handled() {
-    with_watchdog("garbage input", 900, garbage_input);
+    with_watchdog("garbage input", 1800, garbage_input);
 }
 
 fn garbage_input() {
