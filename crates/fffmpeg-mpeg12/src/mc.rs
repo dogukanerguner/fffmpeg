@@ -85,12 +85,7 @@ fn blend(
     }
 }
 
-/// `N` samples from `at` on.
-#[inline(always)]
-fn row<const N: usize>(d: &[u8], at: usize) -> [u8; N] {
-    *d[at..].first_chunk().expect("N samples")
-}
-
+#[allow(unsafe_code)]
 #[inline(always)]
 fn blend_n<const N: usize, const AVERAGE: bool>(
     from: &[u8],
@@ -100,61 +95,49 @@ fn blend_n<const N: usize, const AVERAGE: bool>(
     out: &mut [u8],
     stride: usize,
 ) {
-    let mut lines = out.chunks_mut(stride).zip(from.chunks(pitch));
-    let mut above = [0u16; N];
-    let mut last = [0u8; N];
-    if half.1 != 0 {
-        if half.0 == 0 {
-            last = row(from, 0);
-        } else {
-            above = sums(from);
+    use crate::simd::{load, mean, mean4, store, sums};
+    if h == 0 {
+        return;
+    }
+    // (no line is so far away that this overflows)
+    let far = pitch.max(stride) < 1 << 24 && h <= 16;
+    assert!(far && from.len() >= (h - 1 + half.1) * pitch + N + half.0 && out.len() >= (h - 1) * stride + N);
+    let (from, out) = (from.as_ptr(), out.as_mut_ptr());
+    // SAFETY: `x` is up to half.0 and `y` below h + half.1, as checked above.
+    let at = |x: usize, y: usize| unsafe { load::<N>(from.add(y * pitch + x)) };
+    // SAFETY: `y` is below h, as checked above.
+    let put = |y: usize, v| unsafe {
+        let to = out.add(y * stride);
+        store::<N>(to, if AVERAGE { mean(load::<N>(to), v) } else { v });
+    };
+    match half {
+        (0, 0) => {
+            for y in 0..h {
+                put(y, at(0, y));
+            }
         }
-        lines = out.chunks_mut(stride).zip(from[pitch..].chunks(pitch));
-    }
-    for _ in 0..h {
-        let Some((o, a)) = lines.next() else { return };
-        let p = match half {
-            (0, 0) => row(a, 0),
-            (_, 0) => mean(&row(a, 0), &row(a, 1)),
-            (0, _) => {
-                let below = row(a, 0);
-                let p = mean(&last, &below);
-                last = below;
-                p
+        (_, 0) => {
+            for y in 0..h {
+                put(y, mean(at(0, y), at(1, y)));
             }
-            _ => {
-                let below = sums(a);
-                let mut p = [0u8; N];
-                for i in 0..N {
-                    p[i] = ((above[i] + below[i] + 2) >> 2) as u8;
-                }
+        }
+        (0, _) => {
+            let mut above = at(0, 0);
+            for y in 0..h {
+                let below = at(0, y + 1);
+                put(y, mean(above, below));
                 above = below;
-                p
             }
-        };
-        let Some(o) = o.first_chunk_mut::<N>() else { return };
-        *o = if AVERAGE { mean(o, &p) } else { p };
+        }
+        _ => {
+            let mut above = sums(at(0, 0), at(1, 0));
+            for y in 0..h {
+                let below = sums(at(0, y + 1), at(1, y + 1));
+                put(y, mean4(above, below));
+                above = below;
+            }
+        }
     }
-}
-
-/// Each sample and the one to its right.
-#[inline(always)]
-fn sums<const N: usize>(a: &[u8]) -> [u16; N] {
-    let (a, b) = (row::<N>(a, 0), row::<N>(a, 1));
-    let mut s = [0u16; N];
-    for i in 0..N {
-        s[i] = u16::from(a[i]) + u16::from(b[i]);
-    }
-    s
-}
-
-#[inline(always)]
-fn mean<const N: usize>(a: &[u8; N], b: &[u8; N]) -> [u8; N] {
-    let mut m = [0; N];
-    for i in 0..N {
-        m[i] = ((u16::from(a[i]) + u16::from(b[i]) + 1) >> 1) as u8;
-    }
-    m
 }
 
 #[cfg(test)]

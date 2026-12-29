@@ -15,6 +15,7 @@ mod header;
 mod mc;
 mod motion;
 mod rate;
+mod simd;
 mod slice;
 mod tables;
 mod vlc;
