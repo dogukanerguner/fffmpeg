@@ -13,6 +13,14 @@
 - **HEIC and AVIF still pictures** are read: photos in tiles come out as one picture, turned, mirrored and cropped as the file
   says, with ffmpeg's samples. `-vf` works on them (ffmpeg refuses it on a picture in tiles). Where a file mirrors first and
   turns then, the picture is that of macOS and the standard; ffmpeg takes both for the same.
+- **AV1 decoding is faster with several threads.** Up to full HD, four pictures are decoded at the same time with four threads,
+  and up to six with more; it was two for four threads. A synthetic clip in 1080p, against ffmpeg 8.0.1 with dav1d on
+  four CPUs: 1.31 times as fast on an Intel Xeon 8573C and 1.40 times on a Neoverse-V3 (a tie before, 0.98 and 0.97 times), with 112
+  and 119 MB of memory (ffmpeg: 112 and 125 MB; 86 and 98 MB before). With one thread the library, rav1d, still takes 4 to 8 % longer than dav1d.
+- Decoded H.264, H.265 and AV1 pictures are handed on without a copy where the width allows it. H.264 with one thread takes
+  about 1 % less time; on all cores there is no measurable difference.
+- `equalizer`, `highpass` and the other biquad filters work on both channels of a stereo stream at once: a chain of two of them
+  and a compressor needs 7 to 14 % less CPU time.
 - AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
   ffmpeg's time stamps (some were lost or came at the wrong time).
 - `fffprobe`: `avg_frame_rate` of raw H.264, H.265 and MPEG video is 25/1 or what `-framerate` says, `field_order` of H.265 in
