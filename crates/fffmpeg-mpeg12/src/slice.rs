@@ -508,7 +508,11 @@ impl Job<'_> {
         block[0] = dc.clamp(-2048, 2047) as i16;
         let weight = &self.scan.weight[if plane > 0 && self.seq.chroma > 1 { 2 } else { 0 }];
         let table = &TABLES.coefficients[usize::from(self.pic.intra_vlc)];
-        self.coefficients::<false>(b, table, weight, st.scale, 1, i32::from(block[0]), block)
+        let sum = i32::from(block[0]);
+        match self.seq.mpeg2 {
+            true => self.coefficients::<false, true>(b, table, weight, st.scale, 1, sum, block),
+            false => self.coefficients::<false, false>(b, table, weight, st.scale, 1, sum, block),
+        }
     }
 
     #[inline(always)]
@@ -519,24 +523,21 @@ impl Job<'_> {
         if b.peek(1) == 1 {
             // the first coefficient has a shorter code for 1, as the block cannot end here
             let v = (3 * i32::from(weight[0]) * st.scale) >> 5;
-            let v = self.finish(v, b.peek(2) & 1 != 0);
+            let v = saturate(self.seq.mpeg2, v, -(b.peek(2) as i32 & 1));
             b.skip(2);
             block[0] = v as i16;
             sum = v;
             n = 1;
         }
-        self.coefficients::<true>(b, table, weight, st.scale, n, sum, block)
-    }
-
-    /// Saturation, the sign, and the mismatch control of MPEG-1.
-    #[inline(always)]
-    fn finish(&self, v: i32, negative: bool) -> i32 {
-        saturate(self.seq.mpeg2, v, negative)
+        match self.seq.mpeg2 {
+            true => self.coefficients::<true, true>(b, table, weight, st.scale, n, sum, block),
+            false => self.coefficients::<true, false>(b, table, weight, st.scale, n, sum, block),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn coefficients<const OTHER: bool>(
+    fn coefficients<const OTHER: bool, const MPEG2: bool>(
         &self,
         b: &mut Bits,
         table: &crate::vlc::Coefficients,
@@ -551,19 +552,18 @@ impl Job<'_> {
         loop {
             r.fill();
             let e = table.peek(&r);
-            n += usize::from(e.run);
-            let (level, negative);
+            n += e.run();
+            let (level, sign);
             if n < 64 {
-                r.drop(u32::from(e.len) - 1);
-                (level, negative) = (i32::from(e.level), r.peek(1) != 0);
-                r.drop(1);
-            } else if e.run == RUN_END {
-                r.drop(u32::from(e.len));
+                r.drop(e.len());
+                (level, sign) = (e.level(), e.sign());
+            } else if e.run() == usize::from(RUN_END) {
+                r.drop(e.len());
                 break;
-            } else if e.run == RUN_ESCAPE {
-                r.drop(u32::from(e.len));
+            } else if e.run() == usize::from(RUN_ESCAPE) {
+                r.drop(e.len());
                 n = n - usize::from(RUN_ESCAPE) + r.get(6) as usize;
-                let v = if self.seq.mpeg2 {
+                let v = if MPEG2 {
                     (r.get(12) as i32) << 20 >> 20
                 } else {
                     match r.get(8) as i8 {
@@ -572,7 +572,7 @@ impl Job<'_> {
                         v => i32::from(v),
                     }
                 };
-                (level, negative) = (v.abs(), v < 0);
+                (level, sign) = (v.abs(), v >> 31);
                 if n > 63 {
                     return Err(Stop::Damaged);
                 }
@@ -580,31 +580,27 @@ impl Job<'_> {
                 return Err(Stop::Damaged);
             }
             let twice = level * 2 + i32::from(OTHER);
-            let v = self.finish((twice * i32::from(weight[n & 63]) * scale) >> 5, negative);
+            let v = saturate(MPEG2, (twice * i32::from(weight[n & 63]) * scale) >> 5, sign);
             block[usize::from(self.scan.place[n & 63] & 63)] = v as i16;
             sum ^= v;
             n += 1;
         }
         r.fill();
         *b = r;
-        if self.seq.mpeg2 && sum & 1 == 0 {
+        if MPEG2 && sum & 1 == 0 {
             block[63] ^= 1;
         }
         Ok(())
     }
 }
 
-/// Saturation, the sign, and the mismatch control of MPEG-1.
+/// Saturation, the sign (0 or -1), and the mismatch control of MPEG-1.
 #[inline(always)]
-pub(crate) fn saturate(mpeg2: bool, mut v: i32, negative: bool) -> i32 {
+pub(crate) fn saturate(mpeg2: bool, mut v: i32, sign: i32) -> i32 {
     if !mpeg2 && v > 0 {
         v = (v - 1) | 1;
     }
-    if negative {
-        -v.min(2048)
-    } else {
-        v.min(2047)
-    }
+    (v.min(2047 - sign) ^ sign) - sign
 }
 
 /// Cut planes into bands of `rows` rows of macroblocks, `across` in each.

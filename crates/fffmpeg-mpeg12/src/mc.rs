@@ -100,40 +100,52 @@ fn blend_n<const N: usize, const AVERAGE: bool>(
     out: &mut [u8],
     stride: usize,
 ) {
-    let lines = out.chunks_mut(stride).take(h).map(|o| o.first_chunk_mut::<N>().expect("N samples"));
-    let store = |o: &mut [u8; N], p: [u8; N]| *o = if AVERAGE { mean(o, &p) } else { p };
-    match half {
-        (0, 0) => lines.zip(from.chunks(pitch)).for_each(|(o, a)| store(o, row(a, 0))),
-        (_, 0) => lines.zip(from.chunks(pitch)).for_each(|(o, a)| store(o, mean(&row(a, 0), &row(a, 1)))),
-        (0, _) => {
-            let mut above = row(from, 0);
-            for (o, a) in lines.zip(from[pitch..].chunks(pitch)) {
-                let below = row(a, 0);
-                store(o, mean(&above, &below));
-                above = below;
-            }
+    let mut lines = out.chunks_mut(stride).zip(from.chunks(pitch));
+    let mut above = [0u16; N];
+    let mut last = [0u8; N];
+    if half.1 != 0 {
+        if half.0 == 0 {
+            last = row(from, 0);
+        } else {
+            above = sums(from);
         }
-        _ => {
-            let sum = |a: &[u8]| {
-                let (a, b) = (row::<N>(a, 0), row::<N>(a, 1));
-                let mut s = [0u16; N];
-                for i in 0..N {
-                    s[i] = u16::from(a[i]) + u16::from(b[i]);
-                }
-                s
-            };
-            let mut above = sum(from);
-            for (o, a) in lines.zip(from[pitch..].chunks(pitch)) {
-                let below = sum(a);
+        lines = out.chunks_mut(stride).zip(from[pitch..].chunks(pitch));
+    }
+    for _ in 0..h {
+        let Some((o, a)) = lines.next() else { return };
+        let p = match half {
+            (0, 0) => row(a, 0),
+            (_, 0) => mean(&row(a, 0), &row(a, 1)),
+            (0, _) => {
+                let below = row(a, 0);
+                let p = mean(&last, &below);
+                last = below;
+                p
+            }
+            _ => {
+                let below = sums(a);
                 let mut p = [0u8; N];
                 for i in 0..N {
                     p[i] = ((above[i] + below[i] + 2) >> 2) as u8;
                 }
-                store(o, p);
                 above = below;
+                p
             }
-        }
+        };
+        let Some(o) = o.first_chunk_mut::<N>() else { return };
+        *o = if AVERAGE { mean(o, &p) } else { p };
     }
+}
+
+/// Each sample and the one to its right.
+#[inline(always)]
+fn sums<const N: usize>(a: &[u8]) -> [u16; N] {
+    let (a, b) = (row::<N>(a, 0), row::<N>(a, 1));
+    let mut s = [0u16; N];
+    for i in 0..N {
+        s[i] = u16::from(a[i]) + u16::from(b[i]);
+    }
+    s
 }
 
 #[inline(always)]

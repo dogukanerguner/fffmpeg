@@ -696,7 +696,7 @@ impl<'a> Coder<'a> {
                 i32::from(v) << (3 - self.job.pic.dc_precision)
             } else {
                 let twice = i32::from(v.unsigned_abs()) * 2 + i32::from(!intra);
-                saturate(mpeg2, (twice * i32::from(weight[n]) * self.scale) >> 5, v < 0)
+                saturate(mpeg2, (twice * i32::from(weight[n]) * self.scale) >> 5, i32::from(v) >> 31)
             };
             block[usize::from(self.job.scan.place[n])] = r as i16;
             sum ^= r;

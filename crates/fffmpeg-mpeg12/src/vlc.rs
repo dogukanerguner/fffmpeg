@@ -27,50 +27,77 @@ impl<const SIZE: usize> Table<SIZE> {
     }
 }
 
-/// A coefficient: the length of its code with the sign, its run and its level.
+/// A coefficient by its code: `length | run << 8 | level << 16 | sign << 24`, the length with
+/// the sign bit, the sign 255 for a negative one.
 #[derive(Clone, Copy)]
-pub(crate) struct Entry {
-    pub len: u8,
-    pub run: u8,
-    pub level: u8,
+pub(crate) struct Entry(u32);
+
+impl Entry {
+    const fn new(len: u8, run: u8, level: u8, sign: u8) -> Entry {
+        Entry(u32::from_le_bytes([len, run, level, sign]))
+    }
+
+    #[inline(always)]
+    pub fn len(self) -> u32 {
+        self.0 & 63
+    }
+
+    #[inline(always)]
+    pub fn run(self) -> usize {
+        (self.0 >> 8 & 255) as usize
+    }
+
+    #[inline(always)]
+    pub fn level(self) -> i32 {
+        (self.0 >> 16 & 255) as i32
+    }
+
+    /// 0, or -1 for a negative level.
+    #[inline(always)]
+    pub fn sign(self) -> i32 {
+        self.0 as i32 >> 31
+    }
 }
 
 /// Runs that are none (no code: [`RUN_NONE`]).
 pub(crate) const RUN_END: u8 = 64;
 pub(crate) const RUN_ESCAPE: u8 = 128;
 const RUN_NONE: u8 = 192;
-const NO_CODE: Entry = Entry { len: 0, run: RUN_NONE, level: 0 };
 
 /// Codes that begin with seven zeros are looked up in `long`.
 pub(crate) struct Coefficients {
-    short: [Entry; 1024],
-    long: [Entry; 512],
+    short: [Entry; 2048],
+    long: [Entry; 1024],
 }
 
 impl Coefficients {
     fn new(list: &[(u16, u8, u8, u8)], end: (u16, u8)) -> Coefficients {
-        let mut t = Coefficients { short: [NO_CODE; 1024], long: [NO_CODE; 512] };
-        let mut set = |code: u16, len: u8, e: Entry| {
-            let table: &mut [Entry] = if len <= 10 { &mut t.short } else { &mut t.long };
-            let free = if len <= 10 { 10 - len } else { 16 - len };
-            let from = usize::from(code) << free;
-            table[from..from + (1 << free)].fill(e);
+        const NO_CODE: Entry = Entry::new(0, RUN_NONE, 0, 0);
+        let mut t = Coefficients { short: [NO_CODE; 2048], long: [NO_CODE; 1024] };
+        // (`len` with the sign)
+        let mut set = |code: usize, len: u8, e: Entry| {
+            let begin = code << (17 - len);
+            let (table, free): (&mut [Entry], _) = if begin >= 1024 { (&mut t.short, 11) } else { (&mut t.long, 17) };
+            let from = begin >> (17 - free);
+            table[from..from + (1 << (free - len))].fill(e);
         };
         for &(code, len, run, level) in list {
-            set(code, len, Entry { len: len + 1, run, level });
+            for sign in 0..2u8 {
+                set(usize::from(code) << 1 | usize::from(sign), len + 1, Entry::new(len + 1, run, level, sign * 255));
+            }
         }
-        set(end.0, end.1, Entry { len: end.1, run: RUN_END, level: 0 });
-        set(ESCAPE.0, ESCAPE.1, Entry { len: ESCAPE.1, run: RUN_ESCAPE, level: 0 });
+        set(end.0.into(), end.1, Entry::new(end.1, RUN_END, 0, 0));
+        set(ESCAPE.0.into(), ESCAPE.1, Entry::new(ESCAPE.1, RUN_ESCAPE, 0, 0));
         t
     }
 
     #[inline(always)]
     pub fn peek(&self, b: &Bits) -> Entry {
-        let next = b.peek(16) as usize;
-        if next >= 512 {
-            self.short[(next >> 6) & 1023]
+        let next = b.peek(11) as usize;
+        if next >= 16 {
+            self.short[next & 2047]
         } else {
-            self.long[next & 511]
+            self.long[b.peek(17) as usize & 1023]
         }
     }
 }
