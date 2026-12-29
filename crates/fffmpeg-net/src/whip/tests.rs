@@ -393,3 +393,40 @@ fn watching() {
     let (head, asked, resent) = server.join().unwrap();
     assert!(head.starts_with("DELETE /live/whip/77 ") && asked && resent >= 1);
 }
+
+#[path = "../../tests/common/counting.rs"]
+mod counting;
+
+/// What a session leaves behind when it is over: nothing. Alone in a process of its own, because
+/// what other tests allocate meanwhile would count, too.
+#[test]
+fn sessions_leave_nothing() {
+    if std::env::var_os("WHIP_ALONE").is_none() {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["whip::tests::sessions_leave_nothing", "--exact", "--nocapture"]).env("WHIP_ALONE", "1");
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        eprintln!("{}", String::from_utf8_lossy(&o.stderr));
+        return;
+    }
+    let session = |n: usize| {
+        let (url, thread) = server(n % 2 == 0);
+        let id = format!("growth {n}");
+        let mut m = muxer(Output::null(&url), &options(&[(force_key::REQUESTS, &id)])).unwrap();
+        m.write_header(&streams(), &Metadata::new()).unwrap();
+        let tb = Rational::new(1, 1000);
+        for i in 0..200 {
+            let data = [&[0, 0, 0, 1, if i == 0 { 0x65 } else { 0x41 }][..], &[7; 4000]].concat();
+            let (pts, key) = (Some(i * 40), i == 0);
+            m.write_packet(&Packet { data, pts, dts: pts, key, time_base: tb, ..Default::default() }).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        m.write_trailer().unwrap();
+        drop(m);
+        thread.join().unwrap();
+        // nobody there
+        let mut m = muxer(Output::null("http://127.0.0.1:9/x"), &options(&[(force_key::REQUESTS, &id)])).unwrap();
+        assert!(m.write_header(&streams(), &Metadata::new()).is_err());
+    };
+    counting::stays_flat(session);
+}
