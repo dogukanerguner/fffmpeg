@@ -38,8 +38,7 @@ fn run(name: &str, ext: &str, src: &str, frames: usize, enc: &str) {
     let file = tmp.path(&format!("in.{ext}"));
     // (4:2:0 with 8 bits unless the case says something else)
     let format = if enc.contains("-pix_fmt") { "" } else { "-pix_fmt yuv420p " };
-    encode(src, frames, &format!("{format}{enc}"), &file)
-        .unwrap_or_else(|e| panic!("{name}: encode failed: {e}"));
+    encode(src, frames, &format!("{format}{enc}"), &file).unwrap_or_else(|e| panic!("{name}: encode failed: {e}"));
     let reference = reference_yuv(&file, &tmp.path("ref.yuv"));
     let (params, packets) = read_packets(&file);
     // Once with the fastest kernels for this machine, once with the scalar reference.

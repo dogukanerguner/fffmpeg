@@ -1,10 +1,10 @@
 //! Motion estimation for one block: integer search (diamond, hexagon or uneven
 //! multi-hexagon) followed by half and quarter sample refinement.
+use super::frame::{ref_planes, Plane, MV_MARGIN};
+use super::pixel::{Base, Kernels};
+use super::px::*;
 use crate::bits::se_len;
 use crate::config::MeMethod;
-use super::frame::{ref_planes, Plane, MV_MARGIN};
-use super::px::*;
-use super::pixel::{Base, Kernels};
 
 /// One block to search for in one reference picture.
 pub struct MeBlock<'a> {

@@ -199,9 +199,21 @@ impl Deblock<'_> {
                                         TC0[ia][bs[3] as usize],
                                     ];
                                     if dir == 0 {
-                                        (self.dsp.all.loop_chroma_h)(pix as *mut u8, bytes(cs), alpha, beta, tc.as_ptr());
+                                        (self.dsp.all.loop_chroma_h)(
+                                            pix as *mut u8,
+                                            bytes(cs),
+                                            alpha,
+                                            beta,
+                                            tc.as_ptr(),
+                                        );
                                     } else {
-                                        (self.dsp.all.loop_chroma_v)(pix as *mut u8, bytes(cs), alpha, beta, tc.as_ptr());
+                                        (self.dsp.all.loop_chroma_v)(
+                                            pix as *mut u8,
+                                            bytes(cs),
+                                            alpha,
+                                            beta,
+                                            tc.as_ptr(),
+                                        );
                                     }
                                 }
                             }

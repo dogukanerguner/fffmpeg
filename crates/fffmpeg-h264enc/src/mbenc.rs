@@ -1,14 +1,14 @@
 //! Macroblock analysis and encoding: prediction, mode decision, transform,
 //! quantisation and reconstruction. The result of a macroblock is its `MbData`
 //! record, its reconstructed samples and its entries in the neighbour arrays.
-use crate::cabac::{Live, States};
-use crate::config::Params;
 use super::frame::{Picture, Recon};
 use super::pixel::{self, Edge};
 use super::px::*;
+use super::transform::*;
+use crate::cabac::{Live, States};
+use crate::config::Params;
 use crate::state::*;
 use crate::syntax::{write_mb_cabac, CabacMbState};
-use super::transform::*;
 use fffmpeg_h264::intra::{edge4, edge8};
 use fffmpeg_h264::tables::{BLK_XY, ZIGZAG4, ZIGZAG8};
 use std::sync::Mutex;

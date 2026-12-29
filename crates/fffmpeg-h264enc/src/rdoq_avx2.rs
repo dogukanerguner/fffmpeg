@@ -1,9 +1,9 @@
 //! [`super::rdoq`] with AVX2: all coding states at once.
-use crate::cabac::{BinCosts, NUM_CTX};
-use super::rdoq::{quant_with, CTX1, CTX2, WEIGHT};
-use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
 use super::px::*;
+use super::rdoq::{quant_with, CTX1, CTX2, WEIGHT};
 use super::transform::MAX_LEVEL;
+use crate::cabac::{BinCosts, NUM_CTX};
+use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
 use fffmpeg_h264::tables::{LAST_CTX_8X8, SIG_CTX_8X8};
 use std::arch::x86_64::*;
 

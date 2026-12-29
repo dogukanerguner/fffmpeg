@@ -3,8 +3,8 @@
 //!
 //! Coefficient blocks are [`Coef`] in raster order (`block[y * N + x]`). The inverse
 //! transforms themselves are the kernels of `fffmpeg-h264dsp`.
-use fffmpeg_h264::tables::{norm8_class, NORM_ADJUST4, NORM_ADJUST8};
 use super::px::*;
+use fffmpeg_h264::tables::{norm8_class, NORM_ADJUST4, NORM_ADJUST8};
 use std::sync::OnceLock;
 
 /// Largest coefficient level the encoder emits. With 8 bits it keeps CAVLC level codes below
@@ -135,7 +135,8 @@ pub fn fdct8(b: &mut [Coef; 64]) {
 /// A 4x4 block in zigzag scan order.
 #[inline(always)]
 pub fn zigzag4(c: &[Coef; 16]) -> [i16; 16] {
-    [c[0], c[1], c[4], c[8], c[5], c[2], c[3], c[6], c[9], c[12], c[13], c[10], c[7], c[11], c[14], c[15]].map(|v| v as i16)
+    [c[0], c[1], c[4], c[8], c[5], c[2], c[3], c[6], c[9], c[12], c[13], c[10], c[7], c[11], c[14], c[15]]
+        .map(|v| v as i16)
 }
 
 /// 4x4 Hadamard transform (used for the Intra16x16 luma DC coefficients), no scaling.
@@ -418,7 +419,13 @@ mod tests {
         };
         for (u, v) in (0..8).flat_map(|u| (0..8).map(move |v| (u, v))) {
             let basis = |k: usize, i: usize| (std::f64::consts::PI * ((2 * i + 1) * k) as f64 / 16.0).cos();
-            let b = std::array::from_fn(|i| if basis(v, i / 8) * basis(u, i % 8) >= 0.0 { MAX as Coef } else { -(MAX as Coef) });
+            let b = std::array::from_fn(|i| {
+                if basis(v, i / 8) * basis(u, i % 8) >= 0.0 {
+                    MAX as Coef
+                } else {
+                    -(MAX as Coef)
+                }
+            });
             check(b);
             check(b.map(|v: Coef| -v));
         }

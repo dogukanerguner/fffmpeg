@@ -856,7 +856,19 @@ impl Params {
         }
         if let Some(v) = opt(o, &["profile"]) {
             let v = v.to_ascii_lowercase();
-            if depth > 8 && matches!(&v[..], "baseline" | "constrained_baseline" | "constrained-baseline" | "main" | "high" | "66" | "77" | "100") {
+            if depth > 8
+                && matches!(
+                    &v[..],
+                    "baseline"
+                        | "constrained_baseline"
+                        | "constrained-baseline"
+                        | "main"
+                        | "high"
+                        | "66"
+                        | "77"
+                        | "100"
+                )
+            {
                 return Err(Error::arg(format!(
                     "libfffh264: profile '{v}' has no {depth}-bit video; use -profile:v high10 or -pix_fmt yuv420p"
                 )));
@@ -1075,7 +1087,8 @@ impl Params {
         };
         // Gray is full range unless it says otherwise.
         p.full_range = c.range == ColorRange::Full
-            || (matches!(cfg.params.pix_fmt, Some(PixelFormat::Gray8 | PixelFormat::Gray10le)) && c.range == ColorRange::Unspecified);
+            || (matches!(cfg.params.pix_fmt, Some(PixelFormat::Gray8 | PixelFormat::Gray10le))
+                && c.range == ColorRange::Unspecified);
 
         // ---- threads
         let threads = num::<usize>(o, &["threads"])?.unwrap_or(cfg.threads);

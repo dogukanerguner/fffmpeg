@@ -1,15 +1,15 @@
 //! Inter macroblocks: motion vector prediction, motion compensation, mode decision
 //! for P and B pictures, and residual coding with coefficient decimation.
-use crate::bits::ue_len;
-use crate::cabac::CabacCost;
 use super::frame::{mc_luma, ref_ptr, Recon};
 use super::mbenc::*;
 use super::me::{mv_limits, MeBlock};
 use super::pixel;
 use super::px::*;
+use super::transform::*;
+use crate::bits::ue_len;
+use crate::cabac::CabacCost;
 use crate::state::*;
 use crate::syntax::{part_geom, write_mb_cabac, CabacMbState};
-use super::transform::*;
 
 type Mv = [i16; 2];
 
@@ -505,9 +505,7 @@ impl<'a> MbEnc<'a> {
                     let c = &mut levels.0[b];
                     dequant8(c, &f.qt.v8[q.m], q.div6);
                     // SAFETY: the 8x8 block is inside the plane.
-                    unsafe {
-                        f.dsp.idct8_add(self.rec[0].add(by * 8 * self.rs + bx * 8), self.rs, c.as_mut_ptr())
-                    };
+                    unsafe { f.dsp.idct8_add(self.rec[0].add(by * 8 * self.rs + bx * 8), self.rs, c.as_mut_ptr()) };
                 }
             } else {
                 for k in 0..4 {
@@ -520,13 +518,7 @@ impl<'a> MbEnc<'a> {
                         let c = &mut levels.0[b].as_chunks_mut::<16>().0[k];
                         dequant4(c, &f.qt.v4[q.m], q.div6, false);
                         // SAFETY: the 4x4 block is inside the plane.
-                        unsafe {
-                            f.dsp.idct4_add(
-                                self.rec[0].add(y * 4 * self.rs + x * 4),
-                                self.rs,
-                                c.as_mut_ptr(),
-                            )
-                        };
+                        unsafe { f.dsp.idct4_add(self.rec[0].add(y * 4 * self.rs + x * 4), self.rs, c.as_mut_ptr()) };
                     }
                 }
             }

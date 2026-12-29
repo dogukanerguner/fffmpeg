@@ -1,10 +1,10 @@
 //! Rate-distortion optimised quantisation: every coefficient chooses between the
 //! two levels around its value, and the block chooses where its last coefficient is,
 //! by squared error plus the estimated CABAC bits.
-use crate::cabac::{BinCosts, NUM_CTX};
-use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
 use super::px::*;
 use super::transform::MAX_LEVEL;
+use crate::cabac::{BinCosts, NUM_CTX};
+use crate::syntax::{ABS_BASE, LAST_BASE, SIG_BASE};
 use fffmpeg_h264::tables::{LAST_CTX_8X8, SIG_CTX_8X8};
 
 /// Weight of one squared quantiser step of error against bits (in 1/256 bit):
@@ -206,8 +206,8 @@ pub(crate) fn quant_with<const N: usize>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::transform::{quant, quant_tables};
+    use super::*;
     use fffmpeg_h264::tables::{ZIGZAG4, ZIGZAG8};
 
     /// The optimised levels never exceed rounding to nearest and never flip a sign.

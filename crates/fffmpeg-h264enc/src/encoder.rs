@@ -1,19 +1,19 @@
 //! The encoder object: picture scheduling, reference management, packet output.
-use crate::bits::write_nal;
-use crate::cabac::CabacEncoder;
-use crate::config::{Hrd, Params, RateControl};
 use super::deblock::Deblock;
 use super::decide::{Decider, Group, InFrame};
 use super::frame::{Picture, Plane, Recon};
+use super::mbenc::{Contexts, FrameEnc, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
+use super::px::*;
+use super::transform::quant_tables;
+use crate::bits::write_nal;
+use crate::cabac::CabacEncoder;
+use crate::config::{Hrd, Params, RateControl};
 use crate::headers::{self, Sei, SliceHeader};
 use crate::lookahead::{self, Est, LowRes};
-use super::mbenc::{Contexts, FrameEnc, MbEnc, Refresh, SLICE_B, SLICE_I, SLICE_P};
 use crate::par;
 use crate::ratecontrol::{FirstPass, RateCtl};
 use crate::slice;
-use super::px::*;
 use crate::state::*;
-use super::transform::quant_tables;
 use fffmpeg_core::force_key::ForcedKeys;
 use fffmpeg_core::h26x::AvcConfig;
 use fffmpeg_core::rate_wish::RateWish;
@@ -1813,8 +1813,7 @@ mod tests {
         assert!(enc.p.full_range);
         for _ in 0..3 {
             let ramp: Vec<u8> = (0..64 * 48).flat_map(|i| (((i % 64 * 4) as Px) << MORE).to_le_bytes()).collect();
-            enc.send_frame(&Frame::Video(VideoFrame::from_packed_bytes(GRAY, 64, 48, &ramp).unwrap()))
-                .unwrap();
+            enc.send_frame(&Frame::Video(VideoFrame::from_packed_bytes(GRAY, 64, 48, &ramp).unwrap())).unwrap();
         }
         enc.flush().unwrap();
         let mut dec = fffmpeg_h264::H264Decoder::with_threads(&enc.params().clone(), 1).unwrap();
