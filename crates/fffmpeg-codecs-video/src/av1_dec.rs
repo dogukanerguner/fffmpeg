@@ -51,6 +51,13 @@ const NO_PTS: i64 = i64::MIN;
 /// Largest picture accepted by default (pixels): 16384 x 16384.
 const DEFAULT_MAX_PIXELS: u32 = 1 << 28;
 
+/// Pictures decoded at the same time, if there are as many threads. Left to itself the library
+/// takes the square root of the number of threads: two pictures for four threads. Up to full
+/// HD those do not keep the threads busy; larger ones have enough rows for all, and each
+/// takes a lot of memory.
+const IN_FLIGHT: c_int = 6;
+const IN_FLIGHT_PIXELS: usize = 1920 * 1088;
+
 /// Owner of a rav1d decoder context.
 struct Context(Option<Dav1dContext>);
 
@@ -102,6 +109,16 @@ pub fn make_decoder(params: &CodecParameters, opts: &Options) -> Result<Box<dyn 
         opt_num::<c_int>(opts, &["frame_delay", "max_frame_delay", "framedelay"])?.unwrap_or(0).clamp(0, 256);
     if opts.get_bool("low_delay", false) {
         frame_delay = 1;
+    }
+    if frame_delay == 0 && params.width * params.height <= IN_FLIGHT_PIXELS {
+        let threads = match threads {
+            0 => std::thread::available_parallelism().map_or(1, |n| n.get()) as c_int,
+            n => n,
+        };
+        // (0, the choice of the library, where it is as good)
+        if threads <= IN_FLIGHT * IN_FLIGHT {
+            frame_delay = threads.min(IN_FLIGHT);
+        }
     }
     let max_pixels = opt_num::<u64>(opts, &["max_pixels"])?.unwrap_or(DEFAULT_MAX_PIXELS as u64);
 
