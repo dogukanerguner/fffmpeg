@@ -183,11 +183,12 @@ pub struct Picture {
 }
 
 impl Picture {
-    pub fn new(mb_w: usize, mb_h: usize, pad: usize) -> Picture {
+    /// `mb_ch`: rows of a macroblock's chroma blocks.
+    pub fn new(mb_w: usize, mb_h: usize, mb_ch: usize, pad: usize) -> Picture {
         Picture {
             y: Plane::new(mb_w * 16, mb_h * 16, pad),
-            u: Plane::new(mb_w * 8, mb_h * 8, pad / 2),
-            v: Plane::new(mb_w * 8, mb_h * 8, pad / 2),
+            u: Plane::new(mb_w * 8, mb_h * mb_ch, pad / 2),
+            v: Plane::new(mb_w * 8, mb_h * mb_ch, pad / 2),
         }
     }
 }
@@ -203,12 +204,21 @@ impl crate::lookahead::Source for Picture {
         pixel::halve_rows(to, a, b);
     }
 
+    fn mb_ch(&self) -> usize {
+        if self.u.h == self.y.h {
+            16
+        } else {
+            8
+        }
+    }
+
     #[inline]
     fn sums(&self, plane: usize, mbx: usize, mby: usize) -> (u32, u32) {
         let (p, n) = [(&self.y, 16), (&self.u, 8), (&self.v, 8)][plane];
-        assert!((mbx + 1) * n <= p.w && (mby + 1) * n <= p.h);
+        let h = if plane == 0 { 16 } else { self.mb_ch() };
+        assert!((mbx + 1) * n <= p.w && (mby + 1) * h <= p.h);
         // SAFETY: the block is inside the plane.
-        unsafe { pixel::var_sums(p.at((mbx * n) as isize, (mby * n) as isize), p.stride, n, n) }
+        unsafe { pixel::var_sums(p.at((mbx * n) as isize, (mby * h) as isize), p.stride, n, h) }
     }
 }
 
@@ -294,11 +304,12 @@ impl Recon {
         [(); 4].map(|_| Plane::new(mb_w * 16, mb_h * 16, PAD))
     }
 
-    pub fn new(mb_w: usize, mb_h: usize) -> Recon {
+    pub fn new(mb_w: usize, mb_h: usize, mb_ch: usize) -> Recon {
         Recon {
             luma: Recon::luma_planes(mb_w, mb_h),
-            u: Plane::new(mb_w * 8, mb_h * 8, PAD / 2),
-            v: Plane::new(mb_w * 8, mb_h * 8, PAD / 2),
+            // (as many rows of chroma as of luma with 4:2:2)
+            u: Plane::new(mb_w * 8, mb_h * mb_ch, PAD * mb_ch / 16),
+            v: Plane::new(mb_w * 8, mb_h * mb_ch, PAD * mb_ch / 16),
             poc: 0,
             frame_num: 0,
             display: 0,
@@ -338,7 +349,7 @@ impl Recon {
         let (y0, y1) = of(&self.luma[0], 16, 3);
         self.luma[0].extend_rows(y0, y1);
         for p in [&self.u, &self.v] {
-            let (y0, y1) = of(p, 8, 1);
+            let (y0, y1) = of(p, p.h / rows, 1);
             p.extend_rows(y0, y1);
         }
         if hpel {

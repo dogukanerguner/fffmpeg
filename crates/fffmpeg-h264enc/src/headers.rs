@@ -50,13 +50,13 @@ pub fn sps(p: &Params) -> Vec<u8> {
     let (set0, set1) = match p.profile {
         Profile::Baseline => (1, 1),
         Profile::Main => (0, 1),
-        Profile::High | Profile::High10 => (0, 0),
+        Profile::High | Profile::High10 | Profile::High422 => (0, 0),
     };
     w.put(8, (set0 << 7) | (set1 << 6));
     w.put(8, p.level_idc as u32);
     w.ue(0);
     if p.profile.idc() >= 100 {
-        w.ue(1); // chroma_format_idc
+        w.ue(p.mb_ch as u32 / 8); // chroma_format_idc
         w.ue(p.depth - 8); // bit_depth_luma_minus8
         w.ue(p.depth - 8); // bit_depth_chroma_minus8
         w.put(1, 0); // qpprime_y_zero_transform_bypass_flag
@@ -73,7 +73,7 @@ pub fn sps(p: &Params) -> Vec<u8> {
     w.ue(p.mb_h as u32 - 1);
     w.put(1, 1); // frame_mbs_only_flag
     w.put(1, 1); // direct_8x8_inference_flag
-    let (cr, cb) = ((p.mb_w * 16 - p.width) / 2, (p.mb_h * 16 - p.height) / 2);
+    let (cr, cb) = ((p.mb_w * 16 - p.width) / 2, (p.mb_h * 16 - p.height) * p.mb_ch / 16);
     if cr != 0 || cb != 0 {
         w.put(1, 1);
         w.ue(0);

@@ -19,6 +19,8 @@ pub trait Source: Sync {
     fn halve(&self, y: usize, to: &mut [u8]);
     /// Sum and sum of squares of the samples of a macroblock in one of the planes.
     fn sums(&self, plane: usize, mbx: usize, mby: usize) -> (u32, u32);
+    /// Rows of a macroblock's chroma blocks.
+    fn mb_ch(&self) -> usize;
 }
 
 /// Half-resolution version of a source picture.
@@ -97,6 +99,7 @@ impl LowRes {
         // ---- intra costs and variances
         let mut intra = vec![0u16; mb_w * mb_h];
         let stats;
+        let chroma = 8 * pic.mb_ch();
         let mut energy = vec![0f32; if aq { mb_w * mb_h } else { 0 }];
         {
             let intra_s = crate::frame::Shared::new(mb_w * mb_h, 0u16);
@@ -120,9 +123,10 @@ impl LowRes {
                                 let (s, ss) = pic.sums(k, mx, my);
                                 sums[k][0] += s as u64;
                                 sums[k][1] += ss as u64;
-                                ss as f32 - (s as f32 * s as f32) / (n * n) as f32
+                                // (4:2:2 chroma counts as much as that of 4:2:0)
+                                (ss as f32 - (s as f32 * s as f32) / n as f32) * if n == 128 { 0.5 } else { 1.0 }
                             };
-                            let v = (var(0, 16) + var(1, 8) + var(2, 8)) / (1 << (2 * S::MORE)) as f32;
+                            let v = (var(0, 256) + var(1, chroma) + var(2, chroma)) / (1 << (2 * S::MORE)) as f32;
                             if aq {
                                 energy_s.set(my * mb_w + mx, crate::fmath::log2((v / 256.0 + 1.0) as f64) as f32);
                             }
@@ -140,7 +144,7 @@ impl LowRes {
                         *t += s;
                     }
                 }
-                Stats::new(sums, mb_w * mb_h * 256, S::MORE)
+                Stats::new(sums, [mb_w * mb_h * 256, mb_w * mb_h * chroma], S::MORE)
             });
             for (i, v) in intra.iter_mut().enumerate() {
                 *v = intra_s.get(i);
@@ -412,7 +416,7 @@ fn estimate_weighted(
         return (est, None);
     }
     let Some(w) = weight::luma(cs, rs) else { return (est, None) };
-    let dsp = crate::px::Dsp::best();
+    let dsp = crate::px::Dsp::best(8);
     // The vectors of `est` have adapted to the wrong brightness, so they only tell for small
     // changes; where the change is plain, the search decides.
     if !cs.differs_much(rs) && !weight_helps(cur, &r.plane, &est, w, &dsp) {

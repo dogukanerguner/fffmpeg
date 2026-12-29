@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 /// The formats of the pictures the encoder takes. Its streams have the first one.
 const FORMAT: PixelFormat = if DEPTH == 8 { PixelFormat::Yuv420p } else { PixelFormat::Yuv420p10le };
+const FORMAT422: PixelFormat = if DEPTH == 8 { PixelFormat::Yuv422p } else { PixelFormat::Yuv422p10le };
 const GRAY: PixelFormat = if DEPTH == 8 { PixelFormat::Gray8 } else { PixelFormat::Gray10le };
 
 /// Compares the encoder's reconstruction with what the native decoder makes of the packets.
@@ -232,6 +233,7 @@ fn deblock<'a>(p: &Params, dsp: Dsp, st: &'a MbState, rec: &'a Recon, ref_ids: &
         alpha_off: p.deblock_alpha * 2,
         beta_off: p.deblock_beta * 2,
         chroma_qp_offset: p.chroma_qp_offset,
+        mb_ch: p.mb_ch,
         ref_ids: ref_ids.clone(),
     }
 }
@@ -359,7 +361,7 @@ impl H264Encoder {
             stage,
             pending: VecDeque::new(),
             ctx_staged: Vec::new(),
-            dsp: Dsp::best(),
+            dsp: Dsp::best(p.mb_ch),
             next_display: 0,
             pts_fifo: VecDeque::new(),
             packets_out: 0,
@@ -390,8 +392,9 @@ impl H264Encoder {
     fn load(&mut self, v: &VideoFrame) -> Result<Picture> {
         let p = &self.p;
         let gray = v.format == GRAY;
-        if v.format != FORMAT && !gray {
-            return Err(Error::unsupported(format!("libfffh264: frame is {}, expected {FORMAT}", v.format)));
+        let format = if p.mb_ch == 16 { FORMAT422 } else { FORMAT };
+        if v.format != format && !(gray && p.mb_ch == 8) {
+            return Err(Error::unsupported(format!("libfffh264: frame is {}, expected {format}", v.format)));
         }
         if v.width != p.width || v.height != p.height {
             return Err(Error::arg(format!(
@@ -400,18 +403,18 @@ impl H264Encoder {
             )));
         }
         let planes = if gray { 1 } else { 3 };
+        let (cw, ch) = p.chroma_size();
         if v.planes.len() < planes {
             return Err(Error::invalid("libfffh264: video frame has too few planes"));
         }
         for (i, pl) in v.planes.iter().take(planes).enumerate() {
-            let (w, h) = if i == 0 { (p.width, p.height) } else { (p.width / 2, p.height / 2) };
+            let (w, h) = if i == 0 { (p.width, p.height) } else { (cw, ch) };
             if pl.stride < w * BYTES || pl.data.len() < pl.stride * (h - 1) + w * BYTES {
                 return Err(Error::invalid(format!("libfffh264: video frame plane {i} is smaller than the picture")));
             }
         }
-        let mut pic = self.pics.pop().unwrap_or_else(|| Picture::new(p.mb_w, p.mb_h, 0));
+        let mut pic = self.pics.pop().unwrap_or_else(|| Picture::new(p.mb_w, p.mb_h, p.mb_ch, 0));
         pic.y.load(&v.planes[0].data, v.planes[0].stride, p.width, p.height);
-        let (cw, ch) = (p.width / 2, p.height / 2);
         if gray {
             let neutral: Vec<u8> = std::iter::repeat_n(MID.to_le_bytes(), cw).flatten().collect();
             pic.u.load(&neutral, 0, cw, ch);
@@ -424,7 +427,7 @@ impl H264Encoder {
     }
 
     fn take_recon(&mut self) -> Recon {
-        self.pool.pop().unwrap_or_else(|| Recon::new(self.p.mb_w, self.p.mb_h))
+        self.pool.pop().unwrap_or_else(|| Recon::new(self.p.mb_w, self.p.mb_h, self.p.mb_ch))
     }
 
     /// Queue a picture with its look-ahead data and encode what is ready.
@@ -470,7 +473,7 @@ impl H264Encoder {
                 let InFrame { pic, .. } = std::mem::replace(
                     &mut frame,
                     InFrame {
-                        pic: Picture::new(0, 0, 0),
+                        pic: Picture::new(0, 0, 8, 0),
                         low: None,
                         adj: None,
                         ests: Vec::new(),
@@ -859,7 +862,7 @@ impl H264Encoder {
             cabac_init_idc: 0,
         };
         Ok(Job {
-            st: self.free_sts.pop().unwrap_or_else(|| Arc::new(MbState::new(self.p.mb_w, self.p.mb_h))),
+            st: self.free_sts.pop().unwrap_or_else(|| Arc::new(MbState::new(self.p.mb_w, self.p.mb_h, self.p.mb_ch))),
             qp_mb: self.free_qp.pop().unwrap_or_else(|| vec![26; nmb]),
             ctx: self.ctx_est[slice_type as usize].clone(),
             inp,
@@ -1183,10 +1186,11 @@ impl H264Encoder {
         // ---- reference storage
         if self.dump.is_some() || self.verifier.is_some() {
             let (w, h) = (self.p.width, self.p.height);
-            let mut yuv = Vec::with_capacity(w * h * 3 / 2 * BYTES);
+            let (cw, ch) = self.p.chroma_size();
+            let mut yuv = Vec::with_capacity((w * h + 2 * cw * ch) * BYTES);
             rec.luma[0].store(&mut yuv, w, h);
-            rec.u.store(&mut yuv, w / 2, h / 2);
-            rec.v.store(&mut yuv, w / 2, h / 2);
+            rec.u.store(&mut yuv, cw, ch);
+            rec.v.store(&mut yuv, cw, ch);
             if let Some(f) = &mut self.dump {
                 f.seek(SeekFrom::Start(inp.display as u64 * yuv.len() as u64))?;
                 f.write_all(&yuv)?;
@@ -1415,13 +1419,14 @@ impl H264Encoder {
                         let (plane, x, y) = if pos < w * h {
                             (0, pos % w, pos / w)
                         } else {
-                            let q = (pos - w * h) % (w * h / 4);
-                            (1 + (pos - w * h) / (w * h / 4), q % (w / 2), q / (w / 2))
+                            let (cw, ch) = self.p.chroma_size();
+                            let q = (pos - w * h) % (cw * ch);
+                            (1 + (pos - w * h) / (cw * ch), q % cw, q / cw)
                         };
                         return Err(Error::invalid(format!(
                             "libfffh264 verify: frame {n} differs from the encoder's reconstruction: plane {plane} at ({x}, {y}), macroblock ({}, {}): decoded {} vs encoder {}",
                             if plane == 0 { x / 16 } else { x / 8 },
-                            if plane == 0 { y / 16 } else { y / 8 },
+                            if plane == 0 { y / 16 } else { y / self.p.mb_ch },
                             got[pos * BYTES],
                             want[pos * BYTES]
                         )));
@@ -2039,6 +2044,60 @@ mod tests {
             };
             assert!(live("1") == live("5"), "preset {preset}: threads change the stream at a constant bitrate");
         }
+    }
+
+    /// 4:2:2: the native decoder reproduces the reconstruction, whatever the number of threads.
+    #[test]
+    fn twice_the_rows_of_chroma() {
+        let (w, h) = (178, 146);
+        let tall = |n: usize| {
+            let f = picture(w, h, n);
+            let mut out = VideoFrame::new(FORMAT422, w, h);
+            for (pl, (d, s)) in out.planes.iter_mut().zip(&f.planes).enumerate() {
+                let (row, rows) = (if pl == 0 { w } else { w / 2 } * BYTES, h);
+                for y in 0..rows {
+                    // (rows of chroma out of order: vertical detail 4:2:0 could not hold)
+                    let from = if pl == 0 { y } else { (y / 2 + (y & 1) * 3).min(h / 2 - 1) };
+                    d.data[y * d.stride..][..row].copy_from_slice(&s.data[from * s.stride..][..row]);
+                }
+            }
+            (out.pts, out.time_base) = (f.pts, f.time_base);
+            out
+        };
+        let cases: &[&[(&str, &str)]] = &[
+            &[("preset", "ultrafast"), ("crf", "23")],
+            &[("preset", "superfast"), ("crf", "30")],
+            &[("preset", "veryfast"), ("crf", "4")],
+            &[("preset", "medium"), ("crf", "20")],
+            &[("preset", "medium"), ("crf", "24"), ("coder", "cavlc")],
+            &[("preset", "slower"), ("qp", "40")],
+        ];
+        for opts in cases {
+            let run = |threads: &str| {
+                let mut o = opts.to_vec();
+                o.extend([("verify", "1"), ("threads", threads)]);
+                let mut cfg = config(w, h, &o);
+                cfg.params.pix_fmt = Some(FORMAT422);
+                let mut enc = H264Encoder::new(&cfg).unwrap();
+                let mut out = Vec::new();
+                for n in 0..12 {
+                    enc.send_frame(&Frame::Video(tall(n))).unwrap_or_else(|e| panic!("{o:?}: {e}"));
+                }
+                enc.flush().unwrap_or_else(|e| panic!("{o:?}: {e}"));
+                while let Ok(p) = enc.receive_packet() {
+                    out.extend_from_slice(&p.data);
+                }
+                out
+            };
+            let one = run("1");
+            assert!(!one.is_empty());
+            assert!(one == run("4"), "{opts:?}");
+        }
+        let mut cfg = config(w, h, &[]);
+        cfg.params.pix_fmt = Some(FORMAT422);
+        cfg.options.set("profile", "high10");
+        let e = H264Encoder::new(&cfg).err().expect("no 4:2:2 in this profile").to_string();
+        assert!(e.contains("high422"), "{e}");
     }
 
     #[test]

@@ -12,6 +12,8 @@ pub struct Deblock<'a> {
     pub alpha_off: i32,
     pub beta_off: i32,
     pub chroma_qp_offset: i32,
+    /// Rows of a macroblock's chroma blocks.
+    pub mb_ch: usize,
     /// Picture identity of every reference index, per list.
     pub ref_ids: [Vec<i32>; 2],
 }
@@ -70,7 +72,9 @@ impl Deblock<'_> {
         let (px, py) = ((mbx * 16) as isize, (mby * 16) as isize);
         let y = self.rec.luma[0].at(px, py);
         let ys = self.rec.luma[0].stride as isize;
-        let c = [self.rec.u.at(px / 2, py / 2), self.rec.v.at(px / 2, py / 2)];
+        let tall = self.mb_ch == 16;
+        let cy = (mby * self.mb_ch) as isize;
+        let c = [self.rec.u.at(px / 2, cy), self.rec.v.at(px / 2, cy)];
         let cs = self.rec.u.stride as isize;
         let cqp = |q: i32| chroma_qp(q, self.chroma_qp_offset) - QP_BD;
         // Inter macroblocks without coefficients and with one motion vector have no
@@ -92,7 +96,11 @@ impl Deblock<'_> {
         for dir in 0..2usize {
             let n_mbi = if dir == 0 { mbi - 1 } else { mbi - g.smb };
             for edge in 0..4usize {
-                if edge > 0 && (uniform || (t8 && edge & 1 == 1)) {
+                // Across the rows of 4:2:2 every edge of luma has one of chroma at the same height,
+                // also where the luma transform is 8x8.
+                let every = tall && dir == 1;
+                let luma = !(t8 && edge & 1 == 1);
+                if edge > 0 && (uniform || !luma && !every) {
                     continue;
                 }
                 let mut bs = [0u8; 4];
@@ -147,7 +155,7 @@ impl Deblock<'_> {
                 let ia = (qpav + self.alpha_off).clamp(0, 51) as usize;
                 let ib = (qpav + self.beta_off).clamp(0, 51) as usize;
                 let (alpha, beta) = (ALPHA[ia] as i32, BETA[ib] as i32);
-                if alpha != 0 && beta != 0 {
+                if luma && alpha != 0 && beta != 0 {
                     // SAFETY: the edge and the samples on both sides of it are inside
                     // the padded plane; `tc` has four entries.
                     unsafe {
@@ -174,7 +182,7 @@ impl Deblock<'_> {
                     }
                 }
                 // ---- chroma
-                if edge & 1 == 0 {
+                if edge & 1 == 0 || every {
                     let qpav = (cqp(qp_p) + cqp(qp) + 1) >> 1;
                     let ia = (qpav + self.alpha_off).clamp(0, 51) as usize;
                     let ib = (qpav + self.beta_off).clamp(0, 51) as usize;
@@ -183,8 +191,11 @@ impl Deblock<'_> {
                         for plane in c {
                             // SAFETY: as for luma.
                             unsafe {
-                                let pix =
-                                    if dir == 0 { plane.add(2 * edge) } else { plane.offset(2 * edge as isize * cs) };
+                                let pix = if dir == 0 {
+                                    plane.add(2 * edge)
+                                } else {
+                                    plane.offset(if every { 4 } else { 2 } * edge as isize * cs)
+                                };
                                 if bs[0] == 4 {
                                     if dir == 0 {
                                         (self.dsp.all.loop_chroma_intra_h)(pix as *mut u8, bytes(cs), alpha, beta);

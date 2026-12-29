@@ -5,7 +5,15 @@ use fffmpeg_core::{ColorMatrix, ColorRange, EncoderConfig, Error, Options, Pixel
 /// Bits per sample of the stream for pictures in this format.
 pub fn depth(format: Option<PixelFormat>) -> u32 {
     match format {
-        Some(PixelFormat::Yuv420p10le | PixelFormat::Gray10le) => 10,
+        Some(PixelFormat::Yuv420p10le | PixelFormat::Yuv422p10le | PixelFormat::Gray10le) => 10,
+        _ => 8,
+    }
+}
+
+/// Rows of a macroblock's chroma blocks for pictures in this format: 8, or 16 with 4:2:2.
+fn chroma_rows(format: Option<PixelFormat>) -> usize {
+    match format {
+        Some(PixelFormat::Yuv422p | PixelFormat::Yuv422p10le) => 16,
         _ => 8,
     }
 }
@@ -16,6 +24,7 @@ pub enum Profile {
     Main,
     High,
     High10,
+    High422,
 }
 
 impl Profile {
@@ -25,6 +34,7 @@ impl Profile {
             Profile::Main => 77,
             Profile::High => 100,
             Profile::High10 => 110,
+            Profile::High422 => 122,
         }
     }
 }
@@ -69,6 +79,8 @@ pub struct Params {
     /// Bits per sample. Quantisers are those of the standard here: with more than 8 bits they
     /// go below 0, by [`Params::qp_bd`].
     pub depth: u32,
+    /// Rows of a macroblock's chroma blocks: 8 with 4:2:0, 16 with 4:2:2.
+    pub mb_ch: usize,
     pub level_idc: u8,
     pub cabac: bool,
     pub t8x8: bool,
@@ -497,13 +509,21 @@ impl Params {
             return Err(Error::unsupported(format!("libfffh264: {width}x{height} is larger than 8192x8192")));
         }
         let depth = depth(cfg.params.pix_fmt);
+        let mb_ch = chroma_rows(cfg.params.pix_fmt);
         let qp_bd = 6 * (depth as i32 - 8);
         match cfg.params.pix_fmt {
             None
-            | Some(PixelFormat::Yuv420p | PixelFormat::Yuv420p10le | PixelFormat::Gray8 | PixelFormat::Gray10le) => {}
+            | Some(
+                PixelFormat::Yuv420p
+                | PixelFormat::Yuv420p10le
+                | PixelFormat::Yuv422p
+                | PixelFormat::Yuv422p10le
+                | PixelFormat::Gray8
+                | PixelFormat::Gray10le,
+            ) => {}
             Some(f) => {
                 return Err(Error::unsupported(format!(
-                    "libfffh264: pixel format {f} is not supported (only yuv420p and yuv420p10le, and gray coded as these); add -pix_fmt yuv420p"
+                    "libfffh264: pixel format {f} is not supported (only yuv420p, yuv422p, yuv420p10le and yuv422p10le, and gray coded as 4:2:0); add -pix_fmt yuv420p"
                 )))
             }
         }
@@ -572,8 +592,15 @@ impl Params {
             fps,
             time_base,
             sar: cfg.params.sar,
-            profile: if depth > 8 { Profile::High10 } else { Profile::High },
+            profile: if mb_ch == 16 {
+                Profile::High422
+            } else if depth > 8 {
+                Profile::High10
+            } else {
+                Profile::High
+            },
             depth,
+            mb_ch,
             level_idc: 0,
             // ultrafast is a Constrained Baseline stream, as libx264's is.
             cabac: pi > 0,
@@ -856,6 +883,11 @@ impl Params {
         }
         if let Some(v) = opt(o, &["profile"]) {
             let v = v.to_ascii_lowercase();
+            if mb_ch == 16 && !matches!(&v[..], "high422" | "122") {
+                return Err(Error::arg(format!(
+                    "libfffh264: profile '{v}' has no 4:2:2 video; use -profile:v high422 or -pix_fmt yuv420p"
+                )));
+            }
             if depth > 8
                 && matches!(
                     &v[..],
@@ -878,11 +910,12 @@ impl Params {
                 "main" | "77" => Profile::Main,
                 "high" | "100" => Profile::High,
                 // (the stream says what it needs: 8 bits stay High)
-                "high10" | "110" if depth > 8 => Profile::High10,
-                "high10" | "110" => Profile::High,
+                "high422" | "122" if mb_ch == 16 => Profile::High422,
+                "high10" | "110" | "high422" | "122" if depth > 8 => Profile::High10,
+                "high10" | "110" | "high422" | "122" => Profile::High,
                 other => {
                     return Err(Error::unsupported(format!(
-                        "libfffh264: profile '{other}' is not supported (baseline, main, high, high10)"
+                        "libfffh264: profile '{other}' is not supported (baseline, main, high, high10, high422)"
                     )))
                 }
             };
@@ -897,7 +930,7 @@ impl Params {
                 p.t8x8 = false;
             }
             Profile::Main => p.t8x8 = false,
-            Profile::High | Profile::High10 => {}
+            Profile::High | Profile::High10 | Profile::High422 => {}
         }
         if !p.t8x8 {
             p.i8x8 = false;
@@ -932,7 +965,7 @@ impl Params {
             p.crf_offset -= 0.45;
         }
         // Signal the lowest profile that has the tools in use, like libx264.
-        if !p.t8x8 && depth == 8 {
+        if !p.t8x8 && depth == 8 && mb_ch == 8 {
             p.profile = if p.cabac || p.bframes > 0 { Profile::Main } else { Profile::Baseline };
         }
 
@@ -1117,8 +1150,10 @@ impl Params {
         let fs = (p.mb_w * p.mb_h) as u32;
         let mbps = (fs as f64 * fps.as_f64()).ceil() as u32;
         let dpb = fs * crate::headers::dpb_frames(&p);
-        // The limits are for the NAL units of a stream; High has a quarter more, High 10 three times as much.
+        // The limits are for the NAL units of a stream; High has a quarter more, High 10 three times as much,
+        // High 4:2:2 four times.
         let kilo = match p.profile {
+            Profile::High422 => 4800,
             Profile::High10 => 3600,
             Profile::High => 1500,
             _ => 1200,
@@ -1148,6 +1183,11 @@ impl Params {
             }
         };
         Ok(p)
+    }
+
+    /// Width and height of the chroma planes.
+    pub fn chroma_size(&self) -> (usize, usize) {
+        (self.width / 2, self.height * self.mb_ch / 16)
     }
 
     /// Vertical motion vector limit of the level, in whole samples.

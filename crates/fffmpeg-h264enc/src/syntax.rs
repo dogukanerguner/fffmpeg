@@ -5,6 +5,7 @@ use crate::mbenc::{SLICE_B, SLICE_I, SLICE_P};
 use crate::state::*;
 use fffmpeg_h264::tables::{BLK_XY, GOLOMB_CBP_INTER, GOLOMB_CBP_INTRA, LAST_CTX_8X8, SIG_CTX_8X8};
 use fffmpeg_h264::vlc::{
+    CHROMA422_DC_TOKEN_BITS, CHROMA422_DC_TOKEN_LEN, CHROMA422_DC_TOTAL_ZEROS_BITS, CHROMA422_DC_TOTAL_ZEROS_LEN,
     CHROMA_DC_TOKEN_BITS, CHROMA_DC_TOKEN_LEN, CHROMA_DC_TOTAL_ZEROS_BITS, CHROMA_DC_TOTAL_ZEROS_LEN, COEFF_TOKEN_BITS,
     COEFF_TOKEN_LEN, RUN_BITS, RUN_LEN, TOTAL_ZEROS_BITS, TOTAL_ZEROS_LEN,
 };
@@ -106,7 +107,8 @@ fn escape(w: &mut BitWriter, rest: u32) {
 }
 
 /// Write one residual block: the levels from `first` on, of `max`, in scan order (those
-/// before and after are ignored). `nc` selects the coefficient token table; -1 = chroma DC.
+/// before and after are ignored). `nc` selects the coefficient token table; -1 = chroma DC
+/// (`max` is 4, or 8 with 4:2:2).
 pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usize, nc: i32) {
     debug_assert!(first + max <= 16);
     let mut mask = (crate::pixel::nonzero16(levels) >> first) & ((1 << max) - 1);
@@ -130,7 +132,9 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usi
         t1 += 1;
     }
     let ti = 4 * n + t1;
-    let (len, bits) = if nc < 0 {
+    let (len, bits) = if nc < 0 && max == 8 {
+        (CHROMA422_DC_TOKEN_LEN[ti], CHROMA422_DC_TOKEN_BITS[ti])
+    } else if nc < 0 {
         (CHROMA_DC_TOKEN_LEN[ti], CHROMA_DC_TOKEN_BITS[ti])
     } else {
         let tab = match nc {
@@ -177,7 +181,9 @@ pub fn cavlc_block(w: &mut BitWriter, levels: &[i16; 16], first: usize, max: usi
         bits = bits << n | v as u64;
     };
     if n < max {
-        if nc < 0 {
+        if nc < 0 && max == 8 {
+            add(CHROMA422_DC_TOTAL_ZEROS_LEN[n - 1][tz], CHROMA422_DC_TOTAL_ZEROS_BITS[n - 1][tz]);
+        } else if nc < 0 {
             add(CHROMA_DC_TOTAL_ZEROS_LEN[n - 1][tz], CHROMA_DC_TOTAL_ZEROS_BITS[n - 1][tz]);
         } else {
             add(TOTAL_ZEROS_LEN[n - 1][tz], TOTAL_ZEROS_BITS[n - 1][tz]);
@@ -318,13 +324,13 @@ pub fn write_mb_cavlc(
     if cc != 0 {
         for pl in 0..2 {
             let mut t = [0; 16];
-            t[..4].copy_from_slice(&md.chroma_dc[pl]);
-            cavlc_block(w, &t, 0, 4, -1);
+            t[..8].copy_from_slice(&md.chroma_dc[pl]);
+            cavlc_block(w, &t, 0, 2 * g.c4, -1);
         }
         if cc == 2 {
             for pl in 0..2 {
-                for b in 0..4 {
-                    let idx = g.b8(mbx * 2 + (b & 1), mby * 2 + (b >> 1));
+                for b in 0..2 * g.c4 {
+                    let idx = g.chroma(mbx, mby, b);
                     let nc = nc_of(st.nnzc[pl].get(idx - 1), st.nnzc[pl].get(idx - g.s8));
                     cavlc_block(w, &md.chroma_ac[pl][b], 1, 15, nc);
                 }
@@ -361,6 +367,8 @@ fn cabac_block_n<S: BinSink, const N: usize>(s: &mut S, cat: usize, levels: &[i1
         last -= 1;
     }
     let (sig, lastb) = (SIG_BASE[cat], LAST_BASE[cat]);
+    // The contexts of a chroma DC position: those of 4:2:2 share them in pairs.
+    let dc8 = |i: usize| if cat == 3 && max == 8 { (i / 2).min(2) } else { i };
     // The non-zero levels, in scan order.
     let mut nzl = [0i16; N];
     let mut n = 0;
@@ -368,7 +376,7 @@ fn cabac_block_n<S: BinSink, const N: usize>(s: &mut S, cat: usize, levels: &[i1
         let (cs, cl) = if cat == 5 {
             (sig + SIG_CTX_8X8[i] as usize, lastb + LAST_CTX_8X8[i] as usize)
         } else {
-            (sig + i, lastb + i)
+            (sig + dc8(i), lastb + dc8(i))
         };
         let nz = l != 0;
         s.bin(cs, nz as u32);
@@ -385,7 +393,7 @@ fn cabac_block_n<S: BinSink, const N: usize>(s: &mut S, cat: usize, levels: &[i1
         let (cs, cl) = if cat == 5 {
             (sig + SIG_CTX_8X8[last] as usize, lastb + LAST_CTX_8X8[last] as usize)
         } else {
-            (sig + last, lastb + last)
+            (sig + dc8(last), lastb + dc8(last))
         };
         s.bin(cs, 1);
         s.bin(cl, 1);
@@ -728,17 +736,17 @@ pub fn write_mb_cabac<S: BinSink>(
     let cc = md.cbp >> 4;
     if cc != 0 {
         for pl in 0..2 {
-            let coded = md.chroma_dc[pl] != [0; 4];
+            let coded = md.chroma_dc[pl] != [0; 8];
             let inc = ((ldc >> (1 + pl)) & 1) + 2 * ((tdc >> (1 + pl)) & 1);
             s.bin(CBF_BASE[3] + inc as usize, coded as u32);
             if coded {
-                cabac_block(s, 3, &md.chroma_dc[pl]);
+                cabac_block(s, 3, &md.chroma_dc[pl][..2 * g.c4]);
             }
         }
         if cc == 2 {
             for pl in 0..2 {
-                for b in 0..4 {
-                    let idx = g.b8(mbx * 2 + (b & 1), mby * 2 + (b >> 1));
+                for b in 0..2 * g.c4 {
+                    let idx = g.chroma(mbx, mby, b);
                     let inc = (flag(st.nnzc[pl].get(idx - 1)) + 2 * flag(st.nnzc[pl].get(idx - g.s8))) as usize;
                     let coded = st.nnzc[pl].get(idx) != 0;
                     s.bin(CBF_BASE[4] + inc, coded as u32);

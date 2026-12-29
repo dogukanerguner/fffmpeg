@@ -46,9 +46,19 @@ pub struct Dsp {
 }
 
 impl Dsp {
-    pub fn best() -> Dsp {
-        let all = fffmpeg_h264::dsp::Dsp::best();
-        Dsp { all: if DEPTH == 8 { all } else { deep::table(&all, DEPTH as u8, false).expect("a supported depth") } }
+    /// The kernels for chroma blocks of `mb_ch` rows in a macroblock.
+    pub fn best(mb_ch: usize) -> Dsp {
+        let mut all = fffmpeg_h264::dsp::Dsp::best();
+        if DEPTH > 8 || mb_ch == 16 {
+            let t = deep::table(&all, DEPTH as u8, mb_ch == 16).expect("a supported depth");
+            if DEPTH == 8 {
+                all.loop_chroma_h = t.loop_chroma_h;
+                all.loop_chroma_intra_h = t.loop_chroma_intra_h;
+            } else {
+                all = t;
+            }
+        }
+        Dsp { all }
     }
 
     /// # Safety
@@ -136,8 +146,14 @@ pub unsafe fn pred16(dst: *mut Px, stride: isize, mode: u8, top: bool, left: boo
 }
 
 /// # Safety
-/// As [`intra::pred_chroma`].
-pub unsafe fn pred_chroma(dst: *mut Px, stride: isize, mode: u8, top: bool, left: bool) {
+/// As [`intra::pred_chroma`], for `rows` (8 or 16) rows.
+pub unsafe fn pred_chroma(dst: *mut Px, stride: isize, rows: usize, mode: u8, top: bool, left: bool) {
     // SAFETY: same contract.
-    unsafe { intra::pred_chroma_px::<Px>(dst, stride, mode, top, left, DEPTH) }
+    unsafe {
+        if rows == 16 {
+            intra::pred_chroma422_px::<Px>(dst, stride, mode, top, [left; 2], DEPTH)
+        } else {
+            intra::pred_chroma_px::<Px>(dst, stride, mode, top, left, DEPTH)
+        }
+    }
 }

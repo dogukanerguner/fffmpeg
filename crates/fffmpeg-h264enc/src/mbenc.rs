@@ -10,7 +10,7 @@ use crate::config::Params;
 use crate::state::*;
 use crate::syntax::{write_mb_cabac, CabacMbState};
 use fffmpeg_h264::intra::{edge4, edge8};
-use fffmpeg_h264::tables::{BLK_XY, ZIGZAG4, ZIGZAG8};
+use fffmpeg_h264::tables::{BLK_XY, CHROMA422_DC_SCAN, ZIGZAG4, ZIGZAG8};
 use std::sync::Mutex;
 
 pub const SLICE_P: u8 = 0;
@@ -477,8 +477,9 @@ impl<'a> MbEnc<'a> {
         self.mby = mby;
         f.st.wide.set(f.st.g.mb(mbx, mby), 0);
         let (px, py) = ((mbx * 16) as isize, (mby * 16) as isize);
-        self.src = [f.src.y.at(px, py), f.src.u.at(px / 2, py / 2), f.src.v.at(px / 2, py / 2)];
-        self.rec = [f.rec.luma[0].at(px, py), f.rec.u.at(px / 2, py / 2), f.rec.v.at(px / 2, py / 2)];
+        let (cx, cy) = (px / 2, (mby * f.p.mb_ch) as isize);
+        self.src = [f.src.y.at(px, py), f.src.u.at(cx, cy), f.src.v.at(cx, cy)];
+        self.rec = [f.rec.luma[0].at(px, py), f.rec.u.at(cx, cy), f.rec.v.at(cx, cy)];
         self.qp = f.qp_mb[mby * f.st.g.mb_w + mbx];
         if let Some(rows) = f.rows {
             if mbx == 0 {
@@ -573,8 +574,8 @@ impl<'a> MbEnc<'a> {
         let (has_top, has_left) = (self.mby > 0, self.mbx > 0);
         // SAFETY: the macroblock's chroma blocks and their available neighbours are inside the planes.
         unsafe {
-            pred_chroma(self.rec[1], self.rsc as isize, cmode, has_top, has_left);
-            pred_chroma(self.rec[2], self.rsc as isize, cmode, has_top, has_left);
+            pred_chroma(self.rec[1], self.rsc as isize, self.f.p.mb_ch, cmode, has_top, has_left);
+            pred_chroma(self.rec[2], self.rsc as isize, self.f.p.mb_ch, cmode, has_top, has_left);
         }
         let cc = self.enc_chroma(md, true);
         md.cbp = (md.cbp & 15) | (cc << 4);
@@ -591,8 +592,8 @@ impl<'a> MbEnc<'a> {
         let (has_top, has_left) = (self.mby > 0, self.mbx > 0);
         // SAFETY: the macroblock's chroma blocks and their available neighbours are inside the planes.
         unsafe {
-            pred_chroma(self.rec[1], self.rsc as isize, cmode, has_top, has_left);
-            pred_chroma(self.rec[2], self.rsc as isize, cmode, has_top, has_left);
+            pred_chroma(self.rec[1], self.rsc as isize, self.f.p.mb_ch, cmode, has_top, has_left);
+            pred_chroma(self.rec[2], self.rsc as isize, self.f.p.mb_ch, cmode, has_top, has_left);
         }
         let cc = self.enc_chroma(md, true) << 4;
         let mbi = self.f.st.g.mb(self.mbx, self.mby);
@@ -822,10 +823,10 @@ impl<'a> MbEnc<'a> {
             }
             // SAFETY: the chroma blocks and their available neighbours are inside the planes.
             let c = unsafe {
-                pred_chroma(self.rec[1], self.rsc as isize, mode, top, left);
-                pred_chroma(self.rec[2], self.rsc as isize, mode, top, left);
-                pixel::satd(self.src[1], self.ssc, self.rec[1], self.rsc, 8, 8)
-                    + pixel::satd(self.src[2], self.ssc, self.rec[2], self.rsc, 8, 8)
+                pred_chroma(self.rec[1], self.rsc as isize, self.f.p.mb_ch, mode, top, left);
+                pred_chroma(self.rec[2], self.rsc as isize, self.f.p.mb_ch, mode, top, left);
+                pixel::satd(self.src[1], self.ssc, self.rec[1], self.rsc, 8, self.f.p.mb_ch)
+                    + pixel::satd(self.src[2], self.ssc, self.rec[2], self.rsc, 8, self.f.p.mb_ch)
             } + self.lambda * crate::bits::ue_len(mode as u32);
             if c < best.1 {
                 best = (mode, c);
@@ -1179,33 +1180,82 @@ impl<'a> MbEnc<'a> {
     /// reconstruction planes). Returns the chroma coded block pattern and updates the
     /// chroma neighbour arrays.
     pub(crate) fn enc_chroma(&mut self, md: &mut MbData, intra: bool) -> u8 {
+        if self.f.p.mb_ch == 16 {
+            self.enc_chroma_n::<16, 128>(md, intra)
+        } else {
+            self.enc_chroma_n::<8, 64>(md, intra)
+        }
+    }
+
+    /// The quantiser of the chroma DC levels.
+    #[inline(always)]
+    pub(crate) fn chroma_dc_q(&self, intra: bool) -> Qp {
+        qparams(self.qpc() + if self.f.p.mb_ch == 16 { 3 } else { 0 }, intra)
+    }
+
+    /// Chroma DC levels in scan order from the DC coefficients of the `n` blocks (the other
+    /// levels are 0).
+    #[inline(always)]
+    pub(crate) fn chroma_dc_levels(&self, dc: &[Coef; 8], n: usize, q: &Qp) -> [i16; 8] {
+        let mf = self.f.qt.mf4[q.m][0] as u32;
+        let mut out = [0i16; 8];
+        if n == 4 {
+            let h = hadamard2(std::array::from_fn(|i| dc[i] as i32));
+            for (o, h) in out.iter_mut().zip(h) {
+                *o = quant_dc(h, mf, q.bias, q.shift) as i16;
+            }
+        } else {
+            let h = hadamard2x4(dc.map(|v| v as i32));
+            for (o, &at) in out.iter_mut().zip(&CHROMA422_DC_SCAN) {
+                *o = quant_dc(h[at as usize], mf, q.bias, q.shift) as i16;
+            }
+        }
+        out
+    }
+
+    /// [`Self::enc_chroma`] for chroma blocks of `H` rows, `N` samples.
+    #[inline(always)]
+    fn enc_chroma_n<const H: usize, const N: usize>(&mut self, md: &mut MbData, intra: bool) -> u8 {
         let f = self.f;
         let st = f.st;
+        let blocks = H / 2;
+        let qd = self.chroma_dc_q(intra);
         let q = qparams(self.qpc(), intra);
-        let (mf, v) = (&f.qt.mf4[q.m], &f.qt.v4[q.m]);
-        let mut coef = Al([[0 as Coef; 64]; 2]);
-        let mut dcl = [[0i16; 4]; 2];
-        let mut nz = [[0u8; 4]; 2];
+        let v = &f.qt.v4[q.m];
+        let mut coef = Al([[0 as Coef; N]; 2]);
+        let mut dcl = [[0i16; 8]; 2];
+        let mut nz = [[0u8; 8]; 2];
         let mut any_ac = false;
         let mut any_dc = 0u8;
         for pl in 0..2 {
             if !intra && !self.rdoq {
-                // SAFETY: the 8x8 chroma block is inside both planes.
-                let sad = unsafe { pixel::sad(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, 8, 8) };
+                // SAFETY: the chroma block is inside both planes.
+                let sad = unsafe { pixel::sad(self.src[1 + pl], self.ssc, self.rec[1 + pl], self.rsc, 8, H) };
                 // No AC coefficient survives below `zsad4`; the DC values are at most the SAD.
                 if sad <= f.qt.zsad4[self.qpc() as usize]
-                    && (sad as u64 * mf[0] as u64 + 2 * q.bias as u64) < (1u64 << (q.shift + 1))
+                    && (sad as u64 * f.qt.mf4[qd.m][0] as u64 + 2 * qd.bias as u64) < (1u64 << (qd.shift + 1))
                 {
                     continue;
                 }
             }
-            let (src, rec) = ((self.src[1 + pl], self.ssc), (self.rec[1 + pl] as *const Px, self.rsc));
-            // SAFETY: the 8x8 chroma block is inside both planes.
-            let (dc, mask) = unsafe { self.tq4::<true>(src, rec, &mut coef.0[pl], &q, self.rdoq, 4) };
+            let mut dc = [0 as Coef; 8];
+            let mut mask = 0;
+            for (k, c) in coef.0[pl].as_chunks_mut::<64>().0.iter_mut().enumerate() {
+                // SAFETY: the chroma block, one or two of 8x8 samples, is inside both planes.
+                let (d, m) = unsafe {
+                    let src = (self.src[1 + pl].add(8 * k * self.ssc), self.ssc);
+                    let rec = (self.rec[1 + pl].add(8 * k * self.rsc) as *const Px, self.rsc);
+                    self.tq4::<true>(src, rec, c, &q, self.rdoq, 4)
+                };
+                dc[4 * k..][..4].copy_from_slice(&d);
+                for (b, nz) in nz[pl][4 * k..][..4].iter_mut().enumerate() {
+                    *nz = ((m >> (16 * b)) as u16).count_ones() as u8;
+                }
+                mask |= m;
+            }
             if f.bare > 0 {
-                coef.0[pl] = [0; 64];
-            } else if mask != 0 {
-                nz[pl] = std::array::from_fn(|b| ((mask >> (16 * b)) as u16).count_ones() as u8);
+                coef.0[pl] = [0; N];
+                nz[pl] = [0; 8];
             }
             if !intra && mask != 0 {
                 // Drop a plane's AC coefficients when they are few and small.
@@ -1214,16 +1264,13 @@ impl<'a> MbEnc<'a> {
                     score += decimate_ac(c);
                 }
                 if score < 7 {
-                    coef.0[pl] = [0; 64];
-                    nz[pl] = [0; 4];
+                    coef.0[pl] = [0; N];
+                    nz[pl] = [0; 8];
                 }
             }
             any_ac |= nz[pl].iter().any(|&n| n != 0);
-            let h = hadamard2(dc.map(|v| v as i32));
-            for b in 0..4 {
-                dcl[pl][b] = quant_dc(h[b], mf[0] as u32, q.bias, q.shift) as i16;
-            }
-            if dcl[pl] != [0; 4] {
+            dcl[pl] = self.chroma_dc_levels(&dc, blocks, &qd);
+            if dcl[pl] != [0; 8] {
                 any_dc |= 2 << pl;
             }
         }
@@ -1238,13 +1285,26 @@ impl<'a> MbEnc<'a> {
         let mbi = st.g.mb(self.mbx, self.mby);
         st.dcf.set(mbi, (st.dcf.get(mbi) & 1) | any_dc);
         for pl in 0..2 {
-            let dcq = if any_dc & (2 << pl) != 0 { idct_dequant_chroma_dc(dcl[pl], v[0], q.div6) } else { [0; 4] };
-            for b in 0..4 {
+            let mut dcq = [0 as Coef; 8];
+            if any_dc & (2 << pl) != 0 {
+                let v0 = f.qt.v4[qd.m][0];
+                if H == 16 {
+                    let mut raster = [0; 8];
+                    for (l, &at) in dcl[pl].iter().zip(&CHROMA422_DC_SCAN) {
+                        raster[at as usize] = *l;
+                    }
+                    dcq = idct_dequant_chroma_dc422(raster, v0, qd.div6);
+                } else {
+                    let d = idct_dequant_chroma_dc(*dcl[pl].first_chunk().unwrap(), v0, qd.div6);
+                    dcq[..4].copy_from_slice(&d);
+                }
+            }
+            for b in 0..blocks {
                 let (x, y) = (b & 1, b >> 1);
                 let c = &mut coef.0[pl].as_chunks_mut::<16>().0[b];
                 let lv = &mut md.chroma_ac[pl][b];
                 lv[1..].copy_from_slice(&zigzag4(c)[1..]);
-                st.nnzc[pl].set(st.g.b8(self.mbx * 2 + x, self.mby * 2 + y), nz[pl][b]);
+                st.nnzc[pl].set(st.g.chroma(self.mbx, self.mby, b), nz[pl][b]);
                 // SAFETY: the 4x4 chroma block is inside the plane.
                 unsafe {
                     let dst = self.rec[1 + pl].add(y * 4 * self.rsc + x * 4);
