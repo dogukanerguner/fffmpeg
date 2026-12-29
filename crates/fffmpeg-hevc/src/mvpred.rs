@@ -393,24 +393,27 @@ impl<P: Pixel> SliceDecoder<'_, P> {
         let mut there = [0; 2];
         for &l in lists {
             let height = self.sps.height;
-            let (_, end) = inter::rows(y as i32, h, m.mv[l], false, height);
+            let (_, end) = inter::rows(y as i32, h, (m.mv[l].x as i32, m.mv[l].y as i32), false, height);
             let rows = if end + 1 >= height { DONE } else { end + 1 };
             there[l] = self.refs[l][m.ref_idx[l] as usize].pic.wait(rows);
         }
-        for c in 0..3 {
-            let sub = (c > 0) as usize;
+        for c in 0..self.sps.planes() {
+            let (chroma, (sub_x, sub_y)) = ((c > 0) as usize, self.sps.sub(c));
             let depth = if c == 0 { self.sps.bit_depth_luma } else { self.sps.bit_depth_chroma } as u32;
-            let (px, py, size) = (x >> sub, y >> sub, (w >> sub, h >> sub));
+            let (px, py, size) = (x >> sub_x, y >> sub_y, (w >> sub_x, h >> sub_y));
+            // (quarters of a sample are two eighths where chroma has all samples)
+            let more = (chroma as u32 - sub_x, chroma as u32 - sub_y);
+            let vector = |l: usize| ((m.mv[l].x as i32) << more.0, (m.mv[l].y as i32) << more.1);
             let (pw, ph) = self.pic.size[c];
             // weights that change nothing are none
             let weight = |l: usize| {
                 let t = self.h.weights.as_ref()?;
                 t[l].get(usize::try_from(m.ref_idx[l]).ok()?).map(|r| r[c])
             };
-            let plain = (1 << self.h.weight_shift[sub], 0);
+            let plain = (1 << self.h.weight_shift[chroma], 0);
             let weighted = self.h.weights.is_some() && lists.iter().any(|l| weight(*l).is_some_and(|w| w != plain));
             let weights = weighted.then(|| Weighting {
-                shift: self.h.weight_shift[sub],
+                shift: self.h.weight_shift[chroma],
                 by_list: [lists[0], lists[lists.len() - 1]].map(|l| weight(l).unwrap_or(plain)),
             });
             // SAFETY: as in `samples`.
@@ -420,8 +423,8 @@ impl<P: Pixel> SliceDecoder<'_, P> {
             for (n, &l) in lists.iter().enumerate() {
                 let r = m.ref_idx[l] as usize;
                 // the rows the filter takes in, and one more for vectors that read past the block
-                let (first, end) = inter::rows(py as i32, size.1, m.mv[l], c > 0, ph);
-                let end = (end + 1).min(there[l] >> sub).min(ph);
+                let (first, end) = inter::rows(py as i32, size.1, vector(l), c > 0, ph);
+                let end = (end + 1).min(there[l] >> sub_y).min(ph);
                 // SAFETY: these rows are published.
                 let data = unsafe { self.ref_planes[l][r][c].get(first * pw..end * pw) };
                 let plane = Plane { data, first, w: pw, h: ph };
@@ -434,7 +437,7 @@ impl<P: Pixel> SliceDecoder<'_, P> {
                     (_, false) => Target::Block(&mut *b),
                 };
                 let spare = Spare { area: &mut *scratch.area, block: &mut *spare };
-                inter::fetch(plane, px as i32, py as i32, size, m.mv[l], c > 0, depth, spare, target);
+                inter::fetch(plane, px as i32, py as i32, size, vector(l), c > 0, depth, spare, target);
             }
             if weights.is_some() {
                 P::combine(dst, pw, size, (a, (lists.len() == 2).then_some(b)), weights, depth);

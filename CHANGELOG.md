@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **H.265 decoding is faster**, with hand-written code for x86-64 (SSE4.1, AVX2, AVX-512) and AArch64. Two camera clips
+  in 1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on AArch64 (Neoverse-N2 and V3) 1.16–1.32 times
+  as fast with 8 bits and one thread, 1.30–1.46 times on all cores, 1.77–1.98 times with 10 bits; on x86-64 (EPYC 7763) a tie
+  with 8 bits (1.03–1.06 times) and 1.07–1.16 times with 10 bits. The decoder alone on an Intel Xeon 6973P-C: 1.03–1.11 times
+  with one thread, 1.09–1.13 times on all cores, for the same CPU time as ffmpeg.
+- **H.265 with 4:0:0, 4:2:2 and 4:4:4 (also RGB), and with 12 bits**, with the tools of the range extensions. 35 of
+  the 49 streams of the range extension conformance suite are bit-exact; the others (14 and 16 bits, extended precision) are
+  refused with a message that says so, as is screen content.
+- **HEIC and AVIF still pictures** are read: photos in tiles come out as one picture, turned, mirrored and cropped as the file
+  says, with ffmpeg's samples. `-vf` works on them (ffmpeg refuses it on a picture in tiles). Where a file mirrors first and
+  turns then, the picture is that of macOS and the standard; ffmpeg takes both for the same.
+- AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
+  ffmpeg's time stamps (some were lost or came at the wrong time).
+- `fffprobe`: `avg_frame_rate` of raw H.264, H.265 and MPEG video is 25/1 or what `-framerate` says, `field_order` of H.265 in
+  FLV and AVI is unknown, and the average rate of AVI streams is that of the stream header, all as in ffprobe.
+- The benchmark table for AArch64 is measured against ffmpeg 8.0.1; so far it was 6.1.1. The geometric mean over all jobs is
+  2.17× (it was 2.92×).
 - **`-`, named pipes, `tcp://`, `unix:` and `http://` outputs get every packet at once**, as with ffmpeg, not in blocks of 256 KB that
   reach a live reader seconds late. `-flush_packets 0` writes full blocks only, `-flush_packets 1` (or `-fflags +flush_packets`)
   flushes files, too.
@@ -16,13 +33,6 @@
 - `-c copy` takes 8 to 28 % less time where the disk is not the limit: packets go to the muxer in groups.
 - `overlay` of pictures without transparency is several times as fast (they were converted with floating-point numbers on the
   way), and `blend`, `xfade`, `ssim`, `psnr` and `lut2` are faster with small pictures.
-- **H.265 software decoding is faster than ffmpeg's on every measured job.** Motion compensation by hand for SSE4.1,
-  AVX2, AVX-512 and NEON; residual parsing, motion vector prediction and deblocking rewritten. Two camera clips in
-  1080p, `fffmpeg` against ffmpeg 8.0 on GitHub's runners with four CPUs: on x86-64 (EPYC 7763 and 9V74) 1.04–1.10
-  times as fast with 8 bits and 1.05–1.18 times with 10 bits; on arm64 (Neoverse-N2) 1.53–1.66 times with 10 bits,
-  and with 8 bits 1.09–1.10 times on all cores and no faster with one thread (0.99–1.00). Not measured on Intel.
-- AVI: H.264 and H.265 with pictures out of order, copied from MP4 by ffmpeg, gives all frames in the right order with
-  ffmpeg's time stamps (some were lost or came at the wrong time).
 - **`libfffh264` for live streaming**: `-nal-hrd cbr` / `vbr` writes the buffer parameters and picture times into the stream, with
   filler data at a constant bitrate; `-intra-refresh 1` replaces key pictures by a moving column of intra blocks. With small buffers
   the quantiser follows the size of a picture row by row, and a picture that does not fit even with the coarsest one loses residual

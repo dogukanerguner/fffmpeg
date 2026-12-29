@@ -58,6 +58,10 @@ fn pictures_have_the_hashes_of_the_encoder() {
         (TOOLS_8, 14, (234, 130), PixelFormat::Yuv420p),
         (TOOLS_10, 10, (200, 120), PixelFormat::Yuv420p10le),
         (SMALL, 10, (176, 112), PixelFormat::Yuv420p),
+        (include_bytes!("data/gray8.hevc"), 6, (152, 88), PixelFormat::Gray8),
+        (include_bytes!("data/s422_10.hevc"), 6, (154, 90), PixelFormat::Yuv422p10le),
+        (include_bytes!("data/s444_12.hevc"), 6, (152, 90), PixelFormat::Yuv444p12le),
+        (include_bytes!("data/gbr8.hevc"), 6, (136, 72), PixelFormat::Gbrp),
     ];
     for (data, count, size, format) in cases {
         let mut first = None;
@@ -67,7 +71,7 @@ fn pictures_have_the_hashes_of_the_encoder() {
             dec.check_hashes(md5);
             let (frames, errors) = decode(&mut dec, &nals(data));
             assert_eq!((frames.len(), errors, dec.checked()), (count, 0, (count, 0)));
-            assert!(frames.iter().all(|f| (f.width, f.height) == size && f.format == format));
+            assert!(frames.iter().all(|f| ((f.width, f.height), f.format) == (size, format)), "{:?}", frames[0].format);
             assert!(frames[0].key);
             // frames, order and time stamps do not depend on the threads
             let all: Vec<_> = frames.into_iter().map(|f| (f.pts, f.planes.into_iter().map(|p| p.data))).collect();

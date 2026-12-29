@@ -101,6 +101,18 @@ static NEXT: Next = {
     Next(t)
 };
 
+/// 2^40 / range, rounded up, for the ranges 256..=511: a dividend of 25 bits times this is
+/// too large by less than 2^-15, and a quotient lies at least 1/511 below the next number.
+static INVERSE: [u64; 256] = {
+    let mut t = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (1u64 << 40).div_ceil(256 + i as u64);
+        i += 1;
+    }
+    t
+};
+
 /// Where each context variable is stored. The significance and last flags of the
 /// residual blocks whose contexts go by position (context indices 105..227 for frame
 /// and 277..399 for field macroblocks) are interleaved: the 61 pairs of a group lie
@@ -376,6 +388,24 @@ impl Cabac {
         self.avail = avail;
         self.pos = pos;
         end as usize - index as usize
+    }
+
+    /// The next `n` bypass bins (up to 16), the first one on top, without taking them: they
+    /// are the digits of the quotient of value and range, which takes one multiplication.
+    #[inline(always)]
+    pub fn peek_bypass(&self, n: u32) -> u32 {
+        debug_assert!(n <= 16);
+        // (below `range` the value has nothing but the bits that follow; at least 24 are there)
+        let inverse = INVERSE[(self.range >> 55) as usize & 255];
+        (((self.value >> (55 - n)) * inverse) >> 40) as u32
+    }
+
+    /// Take `n` bypass bins that are `bins`.
+    #[inline(always)]
+    pub fn take_bypass(&mut self, bins: u32, n: u32) {
+        self.value = self.value.wrapping_sub(bins as u64 * (self.range >> n)) << n;
+        self.avail -= n as i32;
+        self.refill();
     }
 
     /// The arithmetic part of a decision: updates range, value and `state` and returns
@@ -676,5 +706,52 @@ pub fn init_states(states: &mut [State; NUM_CTX], variant: usize, slice_qp: i32)
     for (ctx, mn) in tab.iter().enumerate() {
         let pre = (((mn[0] as i32 * qp) >> 4) + mn[1] as i32).clamp(1, 126);
         states[slot(ctx)] = EXPANDED[if pre <= 63 { (63 - pre) << 1 } else { ((pre - 64) << 1) | 1 } as usize];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bytes without a pattern.
+    fn noise(n: usize) -> Vec<u8> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut byte = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        };
+        // (the first nine bits are an offset below 510)
+        let mut v: Vec<u8> = std::iter::once(0x5a).chain((1..n).map(|_| byte())).collect();
+        v.resize(n + crate::bits::PADDING, 0);
+        v
+    }
+
+    fn engine(data: &[u8]) -> Cabac {
+        let mut e = Cabac::empty();
+        // SAFETY: `noise` puts the padding behind the data.
+        unsafe { e.init(data.as_ptr(), data.len() - crate::bits::PADDING) };
+        e
+    }
+
+    fn same(a: &Cabac, b: &Cabac) {
+        assert_eq!((a.value, a.range, a.avail, a.pos), (b.value, b.range, b.avail, b.pos));
+    }
+
+    #[test]
+    fn bypass_bins_by_division() {
+        let data = noise(60_000);
+        let (mut a, mut b) = (engine(&data), engine(&data));
+        let mut states = [context(20), context(20)];
+        for i in 0..20_000u32 {
+            // (a decision in between, for another range)
+            assert_eq!(a.decode_x::<false>(&mut states[0]), b.decode_x::<false>(&mut states[1]));
+            let n = i % 17;
+            let bins = a.peek_bypass(n);
+            assert_eq!(bins, b.bypass_bits(n), "{n} bins, range {}", b.range >> 55);
+            a.take_bypass(bins, n);
+            same(&a, &b);
+        }
     }
 }

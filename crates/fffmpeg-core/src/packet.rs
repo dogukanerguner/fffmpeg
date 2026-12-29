@@ -258,6 +258,27 @@ pub struct Stream {
     pub base_rate: Option<Rational>,
     pub metadata: Metadata,
     pub disposition: Disposition,
+    /// Samples at the edges of every picture that the container says not to show: top,
+    /// bottom, left, right.
+    pub crop: [usize; 4],
+}
+
+/// Streams whose pictures are the tiles of one (HEIC and AVIF).
+#[derive(Clone, Debug)]
+pub struct TileGrid {
+    pub id: u64,
+    /// The picture: the upper left part of the tiles put together.
+    pub width: usize,
+    pub height: usize,
+    pub coded_width: usize,
+    pub coded_height: usize,
+    /// Stream, and the place of its upper left corner.
+    pub tiles: Vec<(usize, usize, usize)>,
+    /// The picture of the file that is meant to be shown.
+    pub default: bool,
+    pub orientation: crate::Orientation,
+    /// As [`Stream::crop`], of the whole picture.
+    pub crop: [usize; 4],
 }
 
 impl Stream {
@@ -273,6 +294,7 @@ impl Stream {
             base_rate: None,
             metadata: Metadata::new(),
             disposition: Disposition::default(),
+            crop: [0; 4],
         }
     }
     pub fn media_type(&self) -> MediaType {

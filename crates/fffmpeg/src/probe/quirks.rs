@@ -253,17 +253,17 @@ pub fn apply(
             for s in &mut media.streams {
                 // ffmpeg's raw video demuxers count in 1/1200000 and assume 25 frames (50
                 // fields) per second until the stream says otherwise
-                let avg = if s.avg_frame_rate.is_valid() && s.avg_frame_rate.num > 0 {
+                let rate = if s.avg_frame_rate.is_valid() && s.avg_frame_rate.num > 0 {
                     s.avg_frame_rate
                 } else {
                     Rational::new(25, 1)
                 };
-                s.avg_frame_rate = avg;
-                if s.codec_id == CodecId::H264 {
-                    s.r_frame_rate = Rational::new(avg.num * 2, avg.den).reduced();
-                } else {
-                    s.r_frame_rate = avg;
-                }
+                // (the average stays what was assumed, whatever the stream says)
+                s.avg_frame_rate = options.get("framerate").and_then(Rational::parse).unwrap_or(Rational::new(25, 1));
+                s.r_frame_rate = match s.codec_id {
+                    CodecId::H264 => Rational::new(rate.num * 2, rate.den).reduced(),
+                    _ => rate,
+                };
                 s.time_base = Rational::new(1, 1_200_000);
                 s.start_pts = None;
                 s.duration_ts = None;
@@ -617,6 +617,10 @@ fn mov(media: &mut Media, path: &str, format: &FormatDesc, scan: Option<&Scan>) 
                 }
             }
         }
+        if s.time_base.num == s.time_base.den && s.nb_frames == Some(1) {
+            // a still picture (HEIC)
+            s.field_order = None;
+        }
         let Some(t) = movie.as_ref().and_then(|m| m.tracks.iter().find(|t| Some(t.id as u64) == s.id)) else {
             continue;
         };
@@ -784,6 +788,9 @@ fn flv(media: &mut Media, scan: Option<&Scan>) {
         s.codec_tag = 0;
         s.start_pts = scan.and_then(|sc| sc.min_pts[i]);
         s.duration_ts = None;
+        if s.codec_id == CodecId::Hevc {
+            s.field_order = None;
+        }
     }
 }
 
@@ -814,6 +821,18 @@ fn avi(media: &mut Media, scan: Option<&Scan>) {
                 s.duration_ts = None;
             }
             MediaType::Video => {
+                if s.codec_id == CodecId::Hevc {
+                    s.field_order = None;
+                }
+                // the clock of the stream, which may be finer than its pictures
+                if s.time_base.is_valid() && s.time_base.num > 0 {
+                    s.avg_frame_rate = Rational::new(s.time_base.den, s.time_base.num).reduced();
+                }
+                // packets whose pictures may be out of order have no time stamps there
+                if matches!(s.codec_id, CodecId::H264 | CodecId::Hevc) {
+                    s.bit_rate = None;
+                    continue;
+                }
                 // ffmpeg's estimate: the indexed bytes over the time from the first frame
                 // to the last
                 if let (None, Some(sc)) = (s.bit_rate, scan.filter(|sc| sc.full && sc.packets[i] > 1)) {
